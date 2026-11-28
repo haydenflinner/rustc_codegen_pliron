@@ -90,10 +90,11 @@ fn run_src(src: &str) -> (usize, cranelift_codegen::ir::Function) {
     let obj = Value::from_u32(0);
     let noalias: FxHashSet<Value> = [obj].into_iter().collect();
     let scoped = FxHashSet::default();
+    let nocap = FxHashMap::default();
     let deref: FxHashMap<Value, (u64, bool)> = [(obj, (48, true))].into_iter().collect();
     let target = pliron_clif_opt::target::Target::aarch64();
     let mut an = pliron_clif_opt::pipeline::Analysis::default();
-    let k = pliron_clif_opt::loopversion::run(&mut f, &mut an, &noalias, &scoped, &deref, &target, "t");
+    let k = pliron_clif_opt::loopversion::run(&mut f, &mut an, &noalias, &scoped, &nocap, &deref, &target, "t");
     (k, f)
 }
 
@@ -134,15 +135,55 @@ fn structural_object_write_rejects() {
 }
 
 #[test]
+fn mismatched_checked_index_rejects() {
+    // The dominating length check must be for the exact store index. Here
+    // `v2 + 1` is checked while element `v2` is stored: an unrelated (or
+    // off-by-one) length check is not evidence that the digit store stays
+    // inside the heap allocation.
+    let src = SHAPE.replace(
+        "    v42 = load.i64 notrap v41\n    v43 = icmp ult v2, v42\n",
+        "    v42 = load.i64 notrap v41\n    v200 = iconst.i64 1\n    v201 = iadd v2, v200\n    v43 = icmp ult v201, v42\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
+fn arithmetic_object_copy_store_rejects() {
+    // `imul obj, 1` is numerically and provenance-wise the object pointer.
+    // Arithmetic opcodes are not inherently clean address roots.
+    let src = SHAPE.replace(
+        "    store v53, v52\n",
+        "    store v53, v52\n    v210 = iconst.i64 1\n    v211 = imul v0, v210\n    store v53, v211\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
+fn escaped_object_provenance_rejects() {
+    // If the object pointer escaped before the loop, memory may contain a
+    // copy of it; then even innocent-looking index arithmetic can no longer
+    // be separated from object provenance by the local SSA taint proof.
+    let src = SHAPE.replace(
+        "block0(v0: i64, v1: i64):\n    v100 = iconst.i64 0\n",
+        "block0(v0: i64, v1: i64):\n    store v0, v1\n    v100 = iconst.i64 0\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
 fn readonly_object_rejects() {
     unsafe { std::env::set_var("PLIRON_LOOPVERSION", "1") };
     let mut f = cranelift_reader::parse_functions(SHAPE).unwrap().remove(0);
     let obj = Value::from_u32(0);
     let noalias: FxHashSet<Value> = [obj].into_iter().collect();
     let scoped = FxHashSet::default();
+    let nocap = FxHashMap::default();
     let deref: FxHashMap<Value, (u64, bool)> = [(obj, (48, false))].into_iter().collect();
     let target = pliron_clif_opt::target::Target::aarch64();
     let mut an = pliron_clif_opt::pipeline::Analysis::default();
-    let k = pliron_clif_opt::loopversion::run(&mut f, &mut an, &noalias, &scoped, &deref, &target, "t");
+    let k = pliron_clif_opt::loopversion::run(&mut f, &mut an, &noalias, &scoped, &nocap, &deref, &target, "t");
     assert_eq!(k, 0, "{}", f.display());
 }

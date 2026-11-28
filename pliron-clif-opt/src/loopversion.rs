@@ -15,7 +15,14 @@
 //! entry-param rustc-`noalias` object with a nonzero writable `deref`
 //! extent, word-sized elements, the two-block control-flow join shape, no
 //! non-trapping calls in the loop, and no store that can be a structural
-//! object write outside the recognized digit-store merge. It is opt-in
+//! object write outside the recognized digit-store merge. Digit stores are
+//! narrower still: the address must be exactly the representation base plus
+//! `idx * elem_bytes`, and the store must be dominated by the in-bounds edge
+//! of a strict unsigned `idx < len` check of that same SSA index. Running
+//! pointers, selected/zapped addresses, `idx + 1`/end-index checks,
+//! transitive bounds chains, nonzero address immediates, and relational
+//! nested-loop affine shapes (including montgomery's diagonal `i + j`
+//! stores) are rejected rather than half-proved. It is opt-in
 //! (`PLIRON_LOOPVERSION=1`) while the cost/benefit is measured.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
@@ -361,16 +368,71 @@ fn discover_layout(
     None
 }
 
+/// Function-local proof that `obj`'s provenance never leaves SSA tracking:
+/// no store, call operand, return, or opaque operation can have planted a
+/// copy of it in memory. This is the same taint/escape model licm uses for
+/// shelter: an escape can invalidate the proof only when its block can reach
+/// the loop header. Otherwise a load in the loop cannot have observed it.
+fn sheltered_obj_prov(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    pf: &crate::proots::Facts,
+    obj: Value,
+    h: Block,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+) -> Option<loadfwd::ProvEsc> {
+    let cands: FxHashSet<Value> = [obj].into_iter().collect();
+    let pe = loadfwd::provescapes(func, &cands, pf, nocap)?;
+    let &bit = pe.bit.get(&obj)?;
+    // Only an escape that can reach the loop header can make a load inside
+    // the loop a covert copy. This is licm's shelter reachability rule: the
+    // body itself plus every backward-reachable ancestor. Escapes after the
+    // loop (and not around an outer backedge) cannot travel backwards in
+    // time, so they do not invalidate the proof for this loop.
+    let mut reachers: FxHashSet<Block> = [h].into_iter().collect();
+    let mut stack = vec![h];
+    while let Some(b) = stack.pop() {
+        for p in cfg.pred_iter(b) {
+            if reachers.insert(p.block) {
+                stack.push(p.block);
+            }
+        }
+    }
+    if pe.esc.iter().any(|(&b, &m)| m & bit != 0 && reachers.contains(&b)) {
+        return None;
+    }
+    Some(pe)
+}
+
+/// Is `x` free of `obj` provenance under the whole-function shelter proof?
+/// Missing taint means clean: loads and calls launder provenance precisely
+/// because the zero-escape premise says memory cannot contain `obj`.
+fn prov_clean(pe: &loadfwd::ProvEsc, obj: Value, x: Value) -> bool {
+    let Some(&bit) = pe.bit.get(&obj) else {
+        return false;
+    };
+    pe.taint.get(&x).is_none_or(|&m| m & bit == 0)
+}
+
 /// Conservatively clean address root: it cannot be a covert copy of the
 /// versioned object. Other rustc-`noalias` entry params are disjoint by
 /// the caller contract; constants/symbols/frame bases carry no parameter
 /// provenance.
+///
+/// Arithmetic is *not* inherently clean. `imul obj, 1` is the object
+/// pointer bit-for-bit. Multiplies and shifts appear here only because
+/// `addr_arms` treats both operands of a variable `iadd` as possible
+/// pointer bases; in the digit shape one of them is really the integer
+/// index scale. Accept that interpretation only when the whole-function
+/// provenance shelter exists and the arithmetic result is untainted by the
+/// object. Anything else remains unknown and rejects the loop.
 fn clean_root(
     func: &Function,
     noalias: &FxHashSet<Value>,
     scoped_na: &FxHashSet<Value>,
     obj: Value,
     heap_loads: &FxHashSet<Value>,
+    prov: Option<&loadfwd::ProvEsc>,
     x: Value,
 ) -> bool {
     let x = func.dfg.resolve_aliases(x);
@@ -383,21 +445,16 @@ fn clean_root(
     let Some(i) = func.dfg.value_def(x).inst() else {
         return false;
     };
-    matches!(
-        func.dfg.insts[i].opcode(),
+    match func.dfg.insts[i].opcode() {
         Opcode::Iconst
-            | Opcode::SymbolValue
-            | Opcode::FuncAddr
-            | Opcode::StackAddr
-            | Opcode::GetStackPointer
-            | Opcode::GetReturnAddress
-            // A multiply/shift is arithmetic, not provenance-preserving
-            // pointer formation. In the digit shape these are the index
-            // scale terms; treating the product as a base root would make
-            // every digit store look unknown.
-            | Opcode::Imul
-            | Opcode::Ishl
-    )
+        | Opcode::SymbolValue
+        | Opcode::FuncAddr
+        | Opcode::StackAddr
+        | Opcode::GetStackPointer
+        | Opcode::GetReturnAddress => true,
+        Opcode::Imul | Opcode::Ishl => prov.is_some_and(|pe| prov_clean(pe, obj, x)),
+        _ => false,
+    }
 }
 
 /// A trapping cold panic call is the one call shape inside montgomery's
@@ -415,13 +472,99 @@ fn cold_trap_call(func: &Function, i: Inst) -> bool {
     it.next().is_some_and(|n| func.dfg.insts[n].opcode() == Opcode::Trap)
 }
 
-/// Is `store_b` dominated by the in-bounds arm of a length check whose
-/// bound is a load of this object's length field? This is the structural
-/// half of the digit-store proof: the stores admitted below are not just
-/// address-shape merges, they sit behind the container indexing check.
-/// The affine relation between the checked index and the inner-loop write
-/// index is the montgomery-shape subset documented at the top; anything
-/// else is rejected by the merge scan.
+/// Is `base` exactly the representation base (or a pure heap-base load)
+/// and nothing else? The accepted object arm is exactly the inline storage
+/// base; accepted heap arms are exactly offset zero from an in-loop load of
+/// the pointer field. Any other alternative makes the address shape
+/// unknown and rejects the store.
+fn exact_rep_base(
+    func: &Function,
+    ps: &VMap<Value>,
+    pf: &crate::proots::Facts,
+    layout: Layout,
+    heap_loads: &FxHashSet<Value>,
+    base: Value,
+) -> bool {
+    let arms = loadfwd::addr_arms(func, ps, pf, &mut |_, _| None, base);
+    let mut has_heap = false;
+    for &(r, lo, hi) in &arms {
+        let Root::V(x) = r else {
+            return false;
+        };
+        let x = func.dfg.resolve_aliases(x);
+        if x == layout.obj {
+            if lo != layout.inline_off || hi != layout.inline_off {
+                return false;
+            }
+        } else if heap_loads.contains(&x) {
+            if lo != 0 || hi != 0 {
+                return false;
+            }
+            has_heap = true;
+        } else {
+            return false;
+        }
+    }
+    has_heap
+}
+
+/// Exact object offsets that can feed a length-field load address. The
+/// representation join has two object alternatives: the inline length in
+/// the capacity slot and the heap length field. Unlike `addr_arms`' merged
+/// inclusive range, this per-edge recursion rejects any third/unknown
+/// alternative. It is intentionally small: params are the control-flow
+/// join shape; selects and richer arithmetic are rejected.
+fn len_addr_offsets(
+    func: &Function,
+    ps: &VMap<Value>,
+    pf: &crate::proots::Facts,
+    obj: Value,
+    v: Value,
+    depth: usize,
+) -> Option<Vec<i64>> {
+    let v = func.dfg.resolve_aliases(v);
+    if let Some((r, off)) = concrete_off(func, ps, v, 0)
+        && r == obj
+    {
+        return Some(vec![off]);
+    }
+    if depth >= 8 || !matches!(func.dfg.resolved_value_def(v), ValueDef::Param(..)) {
+        return None;
+    }
+    let edges = pf.detail.get(&v)?;
+    if edges.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &(_, _, _, a) in edges {
+        for off in len_addr_offsets(func, ps, pf, obj, a, depth + 1)? {
+            if !out.contains(&off) {
+                out.push(off);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The deliberately narrow digit-store bounds proof.
+///
+/// Accepted shape, exactly:
+///
+/// ```text
+/// idx < len                       ; unsigned, strict
+/// brif ..., in_bounds, ...        ; in_bounds dominates the store
+/// store.iN  ..., base + idx*N     ; N = elem_bytes = store width
+/// ```
+///
+/// `base` itself must decompose to only the representation base accepted
+/// by the layout proof: exact inline-storage object arm and/or offset-zero
+/// heap-pointer load arms. There is no affine slack: no `idx + 1`, no
+/// transitive chain through another variable, no loop-carried or selected
+/// running pointer, no nonzero addressing immediate, and no `<=` end-of-range
+/// check. Those shapes can be correct in particular programs (montgomery's
+/// diagonal loops are), but proving them requires relational nested-loop
+/// arithmetic and no-wrap facts this pass does not have. Rejecting them is
+/// the soundness/conservatism trade this pass is deliberately making.
 fn len_guarded(
     func: &Function,
     ps: &VMap<Value>,
@@ -429,8 +572,28 @@ fn len_guarded(
     dt: &DominatorTree,
     body: &FxHashSet<Block>,
     layout: Layout,
+    heap_loads: &FxHashSet<Value>,
+    store_i: Inst,
     store_b: Block,
 ) -> bool {
+    let InstructionData::Store { args, offset, .. } = func.dfg.insts[store_i] else {
+        return false;
+    };
+    if i32::from(offset) != 0 || u64::from(func.dfg.value_type(args[0]).bytes()) != layout.elem_bytes {
+        return false;
+    }
+    let Some(lin) = loadfwd::lin_form(func, args[1]) else {
+        return false;
+    };
+    if lin.scale != layout.elem_bytes as i64
+        || lin.k != 0
+        || !exact_rep_base(func, ps, pf, layout, heap_loads, lin.base)
+    {
+        return false;
+    }
+    let idx = func.dfg.resolve_aliases(lin.idx);
+
+    // Length-field loads, including the usual control-flow join shape.
     let mut len_loads = FxHashSet::default();
     for &b in body {
         for i in func.layout.block_insts(b) {
@@ -441,34 +604,34 @@ fn len_guarded(
                 len_loads.insert(func.dfg.resolve_aliases(res));
                 continue;
             }
-            // The usual shape loads len through the join param fed by both
-            // representation arms. Decompose that address: one exact arm is
-            // the heap length field at `obj + len_off`.
             if let InstructionData::Load { opcode: Opcode::Load, arg, .. } = func.dfg.insts[i]
                 && loadfwd::notrap(func, i)
-                && loadfwd::addr_arms(func, ps, pf, &mut |_, _| None, arg).iter().any(|&(r, lo, hi)| {
-                    // Same-root exact alternatives are unioned by
-                    // `addr_arms`; the field-join shape discovered above is
-                    // what gives this inclusive range its meaning.
-                    r == Root::V(layout.obj) && lo <= layout.len_off && layout.len_off <= hi
+                && len_addr_offsets(func, ps, pf, layout.obj, arg, 0).is_some_and(|offs| {
+                    offs.contains(&layout.len_off)
+                        && offs.iter().all(|&off| off == layout.len_off || off == layout.cap_off)
                 })
             {
                 len_loads.insert(func.dfg.resolve_aliases(func.dfg.first_result(i)));
             }
         }
     }
+
+    // Find `icmp ult idx, len` whose true arm dominates the store. This is
+    // intentionally not a general inequality engine: the checked index must
+    // be the same SSA value `lin_form` proved is scaled into the address.
     for &b in body {
         for i in func.layout.block_insts(b) {
             let InstructionData::IntCompare {
                 opcode: Opcode::Icmp,
                 cond,
-                args,
+                args: cargs,
             } = func.dfg.insts[i]
             else {
                 continue;
             };
-            if !matches!(cond, IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual)
-                || !len_loads.contains(&func.dfg.resolve_aliases(args[1]))
+            if cond != IntCC::UnsignedLessThan
+                || func.dfg.resolve_aliases(cargs[0]) != idx
+                || !len_loads.contains(&func.dfg.resolve_aliases(cargs[1]))
             {
                 continue;
             }
@@ -504,15 +667,22 @@ fn len_guarded(
 /// they may be a covert object provenance copy.
 fn writes_confined(
     func: &Function,
+    cfg: &ControlFlowGraph,
     ps: &VMap<Value>,
     pf: &crate::proots::Facts,
     dt: &DominatorTree,
+    h: Block,
     body: &FxHashSet<Block>,
     cand: &Candidate,
     noalias: &FxHashSet<Value>,
     scoped_na: &FxHashSet<Value>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
 ) -> bool {
     let obj = cand.layout.obj;
+    // One escape that can reach this loop is enough to make loaded memory a
+    // possible provenance copy. The proof is not a profitability heuristic:
+    // without it every arithmetic root is unknown.
+    let prov = sheltered_obj_prov(func, cfg, pf, obj, h, nocap);
     for &b in body {
         for i in func.layout.block_insts(b) {
             let op = func.dfg.insts[i].opcode();
@@ -530,9 +700,10 @@ fn writes_confined(
             if op != Opcode::Store {
                 continue;
             }
-            let InstructionData::Store { args, .. } = func.dfg.insts[i] else {
+            let InstructionData::Store { args, offset, .. } = func.dfg.insts[i] else {
                 continue;
             };
+            let store_imm = i64::from(i32::from(offset));
             // The object pointer itself may not be stored anywhere: that
             // would give later memory a provenance copy this scan cannot see.
             if loadfwd::concrete(func, ps, args[0]).0 == Root::V(obj) {
@@ -544,6 +715,7 @@ fn writes_confined(
             let mut has_heap = false;
             let mut bad = false;
             for &(r, lo, _) in &arms {
+                let lo = lo.wrapping_add(store_imm);
                 let Root::V(x) = r else {
                     continue;
                 };
@@ -558,12 +730,15 @@ fn writes_confined(
                     }
                 } else if cand.heap_loads.contains(&func.dfg.resolve_aliases(x)) {
                     has_heap = true;
-                } else if !clean_root(func, noalias, scoped_na, obj, &cand.heap_loads, x) {
+                } else if !clean_root(func, noalias, scoped_na, obj, &cand.heap_loads, prov.as_ref(), x) {
                     tracing::debug!(target: "pliron::loopversion", "  store {i} block{} unknown root {:?} arms {:?}", b.as_u32(), x, arms);
                     bad = true;
                 }
             }
-            if bad || (has_obj && !has_heap) || (has_heap && !len_guarded(func, ps, pf, dt, body, cand.layout, b)) {
+            if bad
+                || (has_obj && !has_heap)
+                || (has_heap && !len_guarded(func, ps, pf, dt, body, cand.layout, &cand.heap_loads, i, b))
+            {
                 tracing::debug!(target: "pliron::loopversion", "  reject store {i} block{} obj={has_obj} heap={has_heap} arms {:?}", b.as_u32(), arms);
                 return false;
             }
@@ -867,6 +1042,7 @@ fn try_loop(
     ps: &VMap<Value>,
     noalias: &FxHashSet<Value>,
     scoped_na: &FxHashSet<Value>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
     deref: &FxHashMap<Value, (u64, bool)>,
     target: &Target,
     name: &str,
@@ -1049,7 +1225,7 @@ fn try_loop(
         tests: tests.clone(),
         heap_loads,
     };
-    if !writes_confined(func, ps, pf, dt, &body, &cand, noalias, scoped_na) {
+    if !writes_confined(func, cfg, ps, pf, dt, h, &body, &cand, noalias, scoped_na, nocap) {
         bail!("a write or call is outside the confined shape");
     }
     let Some(repair) = plan_repair(func, cfg, dt, &body) else {
@@ -1088,6 +1264,7 @@ pub fn run(
     an: &mut crate::pipeline::Analysis,
     noalias: &FxHashSet<Value>,
     scoped_na: &FxHashSet<Value>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
     deref: &FxHashMap<Value, (u64, bool)>,
     target: &Target,
     name: &str,
@@ -1117,7 +1294,7 @@ pub fn run(
         let mut did = 0;
         for lp in lps.into_iter().take(MAX_LOOPS) {
             did = try_loop(
-                func, cfg, dt, la, lp, &pf, &ps, noalias, scoped_na, deref, target, name, debug,
+                func, cfg, dt, la, lp, &pf, &ps, noalias, scoped_na, nocap, deref, target, name, debug,
                 &mut seen,
             );
             if did > 0 {

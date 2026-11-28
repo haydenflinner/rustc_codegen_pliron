@@ -3135,6 +3135,7 @@ fn s_loopversion(p: &mut Pipe, an: &mut Analysis) -> usize {
         an,
         p.noalias,
         p.scoped_na,
+        p.nocap,
         p.deref,
         &p.target,
         p.fname,
