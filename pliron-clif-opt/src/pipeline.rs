@@ -3129,6 +3129,49 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
 // Unswitch invariant brifs before bcheck: the constant-folded
 // copies (e.g. a `capacity == 0` early-out in HashMap::get) shrink
 // each version's body and can expose more foldable checks.
+fn s_loopversion(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = loopversion::run(
+        &mut p.clctx.func,
+        an,
+        p.noalias,
+        p.scoped_na,
+        p.deref,
+        &p.target,
+        p.fname,
+    );
+    if k > 0 && p.dump {
+        p.dump("loopversion");
+    }
+    k
+}
+
+// MEASUREMENT-ONLY probe step (PLIRON_MUTX_FOLD, never ship): fold
+// smallvec spill tests in montgomery to constant-true to size the
+// control-flow specialization prize. See mutxfold.rs.
+fn s_mutxfold(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let _ = an;
+    let k = mutxfold::run(&mut p.clctx.func, p.fname);
+    if k > 0 && p.dump {
+        p.dump("mutxfold");
+    }
+    k
+}
+
+fn s_mutxfoldld(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let _ = an;
+    let k = if pliron_cfg::env_is("PLIRON_MUTX_FOLD", "0") || !pliron_cfg::env_set("PLIRON_MUTX_FOLD") {
+        0
+    } else if p.fname.contains("montgomery") {
+        mutxfold::hoist_probe(&mut p.clctx.func)
+    } else {
+        0
+    };
+    if k > 0 && p.dump {
+        p.dump("mutxfoldld");
+    }
+    k
+}
+
 fn s_unswitch(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = bcheck::unswitch(&mut p.clctx.func, an, p.fname);
     if k > 0 && p.dump {
@@ -5523,6 +5566,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             .needs(shape::LOOPS | shape::BPARAM),
         step("selknown", "edgeknown", Gate::Env("PLIRON_SELKNOWN"), s_selknown).needs(shape::CONDBR),
         step("memcmpk", "memcmpk", Gate::Env("PLIRON_MEMCMPK"), s_memcmpk).needs(shape::CALL),
+        cstep("loopversion", "loopversion", Gate::OptIn("PLIRON_LOOPVERSION"), s_loopversion)
+            .needs(shape::LOOPS | shape::CONDBR | shape::MEM),
+        cstep("mutxfold", "mutxfold", Gate::Env("PLIRON_MUTX_FOLD"), s_mutxfold).needs(shape::CONDBR),
         cstep(
             "unswitch",
             "unswitch",
@@ -6364,6 +6410,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // The last sinks and hoists re-create values a dominating block
         // already holds (`idx + 1` on a loop's exit edge next to the
         // counter's own step): one more dominator GVN.
+        // MEASUREMENT-ONLY late probe (PLIRON_MUTX_FOLD_LD): the field
+        // loads only settle into direct v0+K form late — hoist them to
+        // loop preheaders here so the last GVN can clean up. Never ship.
+        cstep("mutxfoldld", "mutxfold", Gate::Env("PLIRON_MUTXFOLDLD_STEP"), s_mutxfoldld).needs(shape::LOOPS),
         step("dgvn3", "dgvn", Gate::Env("PLIRON_LATEGVN"), s_dgvn),
         // That GVN is also what shows a rotated loop's guard to be the
         // test the block's only predecessor just made.

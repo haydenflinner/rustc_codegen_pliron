@@ -1361,7 +1361,7 @@ pub(crate) fn clone_region(
 }
 
 /// `clone_region`, also returning the value map (original -> clone).
-fn clone_region_vm(
+pub(crate) fn clone_region_vm(
     func: &mut Function,
     h: Block,
     region: &FxHashSet<Block>,
@@ -2849,7 +2849,7 @@ fn unswitch_loop(
 
 /// Remove blocks unreachable from the entry, keeping any a surviving
 /// block still references (see `unswitch_loop`'s sweep).
-fn sweep_unreachable(func: &mut Function) {
+pub(crate) fn sweep_unreachable(func: &mut Function) {
     let cfg2 = ControlFlowGraph::with_function(func);
     let mut live: FxHashSet<Block> = FxHashSet::default();
     if let Some(e) = func.layout.entry_block() {
