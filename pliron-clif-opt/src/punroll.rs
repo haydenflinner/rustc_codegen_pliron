@@ -1646,6 +1646,52 @@ fn counted_on() -> bool {
     *ON
 }
 
+/// `PLIRON_PUNROLL_FILL=1` (opt-in): a pure splat fill — every memory
+/// effect in the chain a store of a loop-invariant value, no loads, no
+/// calls — unrolls even when its trip count is unknown. The stores of K
+/// copies are independent, the amortized control flow is the loop's whole
+/// cost (`vec![elem; n]`/`extend_with` fills: ~7 insts/element rolled,
+/// LLVM compiles them ~3), and nothing else in the body can degrade.
+fn fill_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_FILL", "1"));
+    *ON
+}
+
+/// Every memory effect in `chain` is a store of a loop-invariant value.
+/// An in-body `iconst` is invariant (it rematerializes); anything else
+/// defined in the loop is not.
+fn pure_fill(func: &Function, body: &FxHashSet<Block>, chain: &[Block]) -> bool {
+    let mut stores = 0u32;
+    for &b in chain {
+        for i in func.layout.block_insts(b) {
+            let data = &func.dfg.insts[i];
+            let op = data.opcode();
+            if op.is_terminator() {
+                continue;
+            }
+            if let InstructionData::Store { args, .. } = data {
+                let v = func.dfg.resolve_aliases(args[0]);
+                let invariant = iconst(func, v).is_some()
+                    || crate::loopidiom::def_block(func, v).is_none_or(|d| !body.contains(&d));
+                if !invariant {
+                    return false;
+                }
+                stores += 1;
+                continue;
+            }
+            if op.can_store()
+                || op.can_load()
+                || op.is_call()
+                || op.can_trap()
+                || op.other_side_effects()
+            {
+                return false;
+            }
+        }
+    }
+    stores > 0
+}
+
 /// `eb` is ordinary code: not a cold block and not a trap stub.
 ///
 /// A loop that leaves through a data test into warm code is a search
@@ -2515,7 +2561,10 @@ fn run_loop(
     // already vf-wide in the element domain — but a streaming-store loop
     // (cubecl memory_write: 2x256b stores/iter) still amortizes its loop
     // overhead exactly like LLVM's 4x unroll of the same loop.
-    if loop_uses_vectors(func, &chain) && !vec_on() {
+    if loop_uses_vectors(func, &chain)
+        && !vec_on()
+        && !(fill_on() && pure_fill(func, &body, &chain))
+    {
         bail!("vector-typed loop");
     }
     let n_insts = body_insts(func, &chain);
@@ -2631,9 +2680,11 @@ fn run_loop(
             (cnt.step > 0).then(|| b.wrapping_sub(a).wrapping_sub(cnt.d) / cnt.step)
         })();
         if known.is_none_or(|t| t < 2 * k) {
-            if wk < 2 {
+            let fill = fill_on() && pure_fill(func, &body, &chain);
+            if wk < 2 && !fill {
                 bail!("counted loop of unknown length");
             }
+            if wk >= 2 {
             // `PLIRON_PUNROLL_COUNTED_WASM_NOSTORE=1`: only loops that store
             // nothing (reductions and scans: `contains_rng`'s count,
             // `matmul`'s dot product). The bignum loops of dragon's
@@ -2679,6 +2730,7 @@ fn run_loop(
                 bail!("peel first");
             }
             k = k.min(wk);
+            }
         }
     }
     let mut k = match guard_cap(func, cfg, dt, h, &cnt, k, trip) {
