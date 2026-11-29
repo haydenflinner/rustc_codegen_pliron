@@ -240,23 +240,25 @@ found and what moved the numbers.
 
 SPD is measured on the kernels above, which the backend has been tuned
 against for weeks. On real programs it was never tuned on, native code is
-**1.013x slower** than LLVM (geomean of 8; 2026-11-28, 5 interleaved
-rounds, `bench/heldout/run.py`, AC power, Low Power Mode on both sides;
-was 1.054x on 11-13 and 1.076x on 11-11). Three programs are faster
-than LLVM; exact-count/wall-clock divergences cut both ways (html
-executes 6% more instructions yet runs at wall-clock parity, regex the
-inverse) — memory placement, not instruction count:
+**1.006x slower** than LLVM (geomean of 8; 2026-11-29, 5 interleaved
+rounds, `bench/heldout/run.py`, AC power, Low Power Mode on both sides —
+**within noise of wall-clock parity** [0.999,1.012]; was 1.013x on 11-28,
+1.054x on 11-13 and 1.076x on 11-11). Three programs are faster than
+LLVM; exact counts are at or ahead of parity on five programs
+(compression x1.002, regex x0.979, blind-sig x0.993, json x1.004) — the
+residual wall gap is front-end efficiency (branch density/IPC), not
+instruction count:
 
 | program (sightglass) | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
-| blake3-scalar | 4.08 ms | 4.27 ms | 1.045 |
-| blind-sig | 1.85 ms | 1.89 ms | 1.026 |
-| pulldown-cmark | 4.98 ms | 5.13 ms | 1.031 |
-| rust-compression | 3.08 ms | 3.37 ms | 1.093 |
-| rust-html-rewriter | 7.12 ms | 7.07 ms | 0.993 |
-| regex | 3.78 ms | 3.93 ms | 1.039 |
-| rust-json | 4.05 ms | 3.91 ms | 0.965 |
-| rust-protobuf | 6.94 ms | 6.39 ms | 0.921 |
+| blake3-scalar | 4.08 ms | 4.27 ms | 1.047 |
+| blind-sig | 1.85 ms | 1.87 ms | 1.012 |
+| pulldown-cmark | 4.99 ms | 4.97 ms | 0.996 |
+| regex | 3.67 ms | 3.89 ms | 1.059 |
+| rust-compression | 3.12 ms | 3.17 ms | 1.017 |
+| rust-html-rewriter | 6.76 ms | 6.81 ms | 1.008 |
+| rust-json | 4.07 ms | 3.96 ms | 0.972 |
+| rust-protobuf | 6.94 ms | 6.55 ms | 0.944 |
 
 Since the 11-09 measurement `PLIRON_BJALIAS` (default on, afcc31b) removed ~600 dead
 `b .+4` fallthrough branches per binary — eager aliasing of bare-jump
