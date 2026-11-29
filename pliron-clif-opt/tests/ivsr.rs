@@ -227,6 +227,22 @@ fn pick_compiles_both() {
     assert_eq!(k, 2);
     let (a, b) = (a.expect("cost before"), b.expect("cost after"));
     assert!(a[0] > 0.0 && b[0] > 0.0 && a[1] <= a[0] && b[1] <= b[0], "{a:?} {b:?}");
-    assert_eq!(take, b[0] < a[0] && b[1] <= a[1]);
+    assert_eq!(take, pliron_clif_opt::ivsr::cost_take(a, b, 0.0, 0.0, 0.5));
     assert_eq!(take, f.display().to_string() != before.display().to_string());
+}
+
+/// The real musl zopfli invoke-conversion shape: both cost components grow
+/// by the same 0.283 instructions per call, so the loop component is unchanged;
+/// the static-frequency model sees no loop-cost change at all. That is below
+/// the cost noise floor, so the structural every-trip rewrite must still be
+/// taken. A smaller noise window keeps the old strict answer, and a real
+/// once-cost increase (the HistogramPair shape's +1.7) never uses it.
+#[test]
+fn cost_take_accepts_subinstruction_noise() {
+    let a = [922.6768416329323, 366.59843017300955];
+    let b = [922.9598412881169, 366.8814298281941];
+    assert!(pliron_clif_opt::ivsr::cost_take(a, b, 0.0, 0.0, 0.5));
+    assert!(!pliron_clif_opt::ivsr::cost_take(a, b, 0.0, 0.0, 0.2));
+    assert!(!pliron_clif_opt::ivsr::cost_take([238.8, 22.4], [206.9, 24.1], 0.0, 0.0, 0.5));
+    assert!(!pliron_clif_opt::ivsr::cost_take(a, [b[0] + 0.1, b[1]], 0.0, 0.0, 0.5));
 }

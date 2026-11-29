@@ -364,9 +364,36 @@ pub fn pick(func: &mut Function, isa: &dyn cranelift_codegen::isa::TargetIsa, ma
     // loop itself is much cheaper (brotli's HistogramPair compaction:
     // total 238.8 -> 206.9, once 22.4 -> 24.1).
     let slack = pliron_cfg::env_get("PLIRON_IVSR_ONCESLACK").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-    let take = matches!((a, b), (Some(a), Some(b)) if b[0] < a[0] * (1.0 - margin_pct / 100.0) && b[1] <= a[1] + slack);
+    // `PLIRON_IVSR_COSTNOISE=<units>` (default 0.5): do not let a
+    // sub-instruction once-cost reject a rewrite whose weighted loop cost is
+    // no worse. The total/once split separates the static-frequency model's
+    // invented trip counts from work that really happens once per call. In
+    // brotli's converted zopfli shape both costs grow by exactly the same
+    // 0.283 — the loop component is unchanged and the whole penalty is a
+    // fractional once cost — while the measured rewrite removes ~8 insns per
+    // hot iteration. Keep the noise window small so the once-cost guard still
+    // rejects the short loops whose entry multiply or callee save is a real
+    // instruction or more.
+    let noise = pliron_cfg::env_get("PLIRON_IVSR_COSTNOISE").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5);
+    let take = matches!((a, b), (Some(a), Some(b)) if cost_take(a, b, margin_pct, slack, noise));
     if take {
         *func = alt;
     }
     Some((k, a, b, take))
+}
+
+/// The `ivsr::pick` cost comparison. `a`/`b` are `[frequency-weighted,
+/// run-at-most-once]` instruction costs before/after the rewrite. Normally
+/// the weighted total must win by the margin while the once cost stays within
+/// its slack. A second window accepts a sub-`noise` once-cost increase when
+/// the weighted loop component (`total - once`) is no worse: below that
+/// granularity the static frequency cost is noise, while the rewrite's
+/// every-trip structural benefit is not represented in it.
+#[doc(hidden)]
+pub fn cost_take(a: [f64; 2], b: [f64; 2], margin_pct: f64, once_slack: f64, noise: f64) -> bool {
+    let total_win = b[0] < a[0] * (1.0 - margin_pct / 100.0);
+    let once = b[1] <= a[1] + once_slack;
+    let loop_not_worse = b[0] - b[1] <= a[0] - a[1] + 1e-9;
+    let once_noise = b[1] < a[1] + noise;
+    (total_win && once) || (loop_not_worse && once_noise)
 }

@@ -1311,7 +1311,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   backend applies it to a copy after the pipeline, compiles both and keeps
   the copy when its frequency-weighted code (vendored
   `pliron_cost_take`) is smaller and the part that runs once per call is
-  not larger (`ivsr::pick`; `PLIRON_IVSR_MARGIN=<pct>`); `=1` always
+  not larger (`ivsr::pick`; `PLIRON_IVSR_MARGIN=<pct>`), or when the
+  weighted loop component is no worse and any once-cost growth is below
+  `PLIRON_IVSR_COSTNOISE` (default 0.5 instruction per call — fractional
+  setup noise must not reject the structural every-trip win); `=1` always
   rewrites, as a pipeline step after `lsr` (html-rewriter +0.10%: short
   loops where aarch64's `madd` already did the work).
   `BUMPHOIST_INLOOP` keeps vendored Cranelift's `bump_hoist` off a base
