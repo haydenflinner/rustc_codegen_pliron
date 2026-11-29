@@ -685,6 +685,12 @@ pub fn run(ctx: &Context, st: &mut State) {
     run_with(ctx, st, crate::env_is("PLIRON_NOCAP_DEEP", "1"), crate::env_is("PLIRON_NOCAPSUM", "1"))
 }
 
+thread_local! {
+    /// Test-only writefx-lattice override (`run_with`'s environment is a
+    /// one-shot process parse, so tests cannot flip `PLIRON_SRCFWD_WFX`).
+    static TEST_WF_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `run` with the knobs given: `deep` (`PLIRON_NOCAP_DEEP`) and `capsum_on`
 /// (`PLIRON_NOCAPSUM`).
 pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
@@ -707,6 +713,18 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     // reads are kept apart so the default `Capture` run sees what it always
     // did.
     let node_on = deep || capsum_on;
+    // `writefx` is a CapNode consumer of its own (`PLIRON_WRITEFX` for
+    // lowering, `PLIRON_SRCFWD_WFX` for memcpyopt): collect its write
+    // inputs and run the node program for it even when the depth-aware
+    // capture verdicts themselves are off. Capture-only inputs (`retain`,
+    // depth edges, opaque-capture marking) stay under `node_on`; `wf_on`
+    // adds the write inputs plus the frame-slot flows `der` needs —
+    // without those a writefx-only run would miss writes through a
+    // store->load round-trip of the parameter itself.
+    let wf_on = node_on
+        || crate::env_is("PLIRON_WRITEFX", "1")
+        || crate::env_is("PLIRON_SRCFWD_WFX", "1")
+        || TEST_WF_ON.with(|c| c.get());
     let mut node_retain: Vec<(u32, Value)> = Vec::new();
     let mut node_flow: Vec<(Value, Value)> = Vec::new();
     // `CapNode`'s writefx inputs (`wf` rules): writes through pointers and
@@ -876,7 +894,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     // finished). Sound: a frame-confined slot pointer only
                     // feeds loads, stores and GEPs of the same slot.
                     let (sv, dp) = (d.get_operand(ctx, 0), d.get_operand(ctx, 1));
-                    if node_on {
+                    if wf_on {
                         // The write goes through the address operand; a
                         // frame-local one carries no param mask, so
                         // frame-confined stores drop out of `wf` for free.
@@ -887,7 +905,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     // bridge (`int_copy_through_slot_captures`).
                     match crate::sroa::slot_loads(ctx, st, dp, 0, &mut accmemo) {
                         Some(ls) => {
-                            if node_on {
+                            if wf_on {
                                 slot_flows(ctx, st, sv, dp, &ls, &mut via_slot_node, &mut load_ranges, &mut node_flow);
                             }
                             if ls.len() > SLOT_FANOUT {
@@ -912,17 +930,17 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     }
                 } else if is!(AtomicStoreOp) {
                     retain(d.get_operand(ctx, 0));
-                    if node_on {
+                    if wf_on {
                         wstore.push((f, d.get_operand(ctx, 1)));
                     }
                 } else if is!(AtomicRmwOp) {
                     retain(d.get_operand(ctx, 1));
-                    if node_on {
+                    if wf_on {
                         wstore.push((f, d.get_operand(ctx, 0)));
                     }
                 } else if is!(AtomicCmpxchgOp) {
                     retain(d.get_operand(ctx, 2));
-                    if node_on {
+                    if wf_on {
                         wstore.push((f, d.get_operand(ctx, 0)));
                     }
                 } else if is!(CallOp) {
@@ -969,7 +987,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                                     retain(a);
                                     // An unresolved callee may write through
                                     // any argument immediately.
-                                    if node_on {
+                                    if wf_on {
                                         warg.push((f, a));
                                     }
                                 }),
@@ -988,7 +1006,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                             if node_on && st.intrinsics.get(op).map(|s| s.as_str()) != Some("llvm.memset") {
                                 memsrc.push((f, d.get_operand(ctx, 1)));
                             }
-                            if node_on {
+                            if wf_on {
                                 // The write goes through the destination
                                 // (operand 0).
                                 wstore.push((f, d.get_operand(ctx, 0)));
@@ -1002,7 +1020,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                         // write through any of them.
                         _ => d.operands(ctx).for_each(|a| {
                             retain(a);
-                            if node_on {
+                            if wf_on {
                                 warg.push((f, a));
                             }
                         }),
@@ -1013,7 +1031,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                         retain(a);
                         // Inline asm may write memory through any operand;
                         // a return writes nothing itself.
-                        if asm && node_on {
+                        if asm && wf_on {
                             warg.push((f, a));
                         }
                     });
@@ -1131,14 +1149,14 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     // writefx masks from whichever `CapNode` run happens (`wf` is
     // mode-independent): func id -> dirty-param bitmask.
     let mut wfbyid: FxHashMap<u32, u64> = FxHashMap::default();
+    let mut wf_ran = false;
     let mut wfcollect = |q: &CapNode, wfbyid: &mut FxHashMap<u32, u64>| {
-        if wfbyid.is_empty() {
-            for &(f, k) in &q.wf {
-                if k < 64 {
-                    *wfbyid.entry(f).or_insert(0) |= 1 << k;
-                } else {
-                    *wfbyid.entry(f).or_insert(0) |= u64::MAX;
-                }
+        wf_ran = true;
+        for &(f, k) in &q.wf {
+            if k < 64 {
+                *wfbyid.entry(f).or_insert(0) |= 1 << k;
+            } else {
+                *wfbyid.entry(f).or_insert(0) |= u64::MAX;
             }
         }
     };
@@ -1176,6 +1194,14 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     let local_nodes = deep.then(|| node_run(false, &mut ids));
     if let Some(q) = &local_nodes {
         wfcollect(q, &mut wfbyid);
+    }
+    // No depth-aware capture verdicts requested, but a writefx consumer
+    // is on: run the same node program only for its `wf` lattice. The
+    // capture relations it also computes are discarded, so the default
+    // `nocapture` verdicts below are unchanged.
+    if wf_on && !capsum_on && local_nodes.is_none() {
+        let q = node_run(false, &mut ids);
+        wfcollect(&q, &mut wfbyid);
     }
     p.flow.extend(old_slot_flow);
     let trun = std::time::Instant::now();
@@ -1288,7 +1314,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     // writefx: per-bodiey dirty-param masks, bits at or past the param
     // count set (an operand the callee has no param for is writable).
     // Adopted masks for bodiless decls stay, mirroring `nocapture`.
-    if !wfbyid.is_empty() {
+    if wf_ran {
         let nparams: FxHashMap<u32, u32> = p.nparams.iter().copied().collect();
         let mut wf: FxHashMap<String, u64> = FxHashMap::default();
         for s in &bodied {
@@ -1342,6 +1368,14 @@ mod tests {
     }
 
     fn analyze_f_with(input: &str, nparams: usize, deep: bool) -> FxHashSet<u32> {
+        analyze_state_with(input, nparams, deep)
+            .nocapture
+            .get("f")
+            .expect("f analyzed")
+            .clone()
+    }
+
+    fn analyze_state_with(input: &str, nparams: usize, deep: bool) -> State {
         let ctx = &mut Context::new();
         let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect("parse");
         let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
@@ -1386,7 +1420,34 @@ mod tests {
             );
         }
         run_with(ctx, &mut st, deep, false);
-        st.nocapture.get("f").expect("f analyzed").clone()
+        st
+    }
+
+    /// writefx's `der` includes a frame-slot store->load round-trip even
+    /// when only the writefx consumer (not deep/capsum capture analysis)
+    /// enabled the node program. Dropping those flows in a wf-only run
+    /// would call the store through `q` write-clean — the exact depth-0
+    /// write `memcpyopt`'s isolated-source proof depends on seeing.
+    #[test]
+    fn writefx_only_sees_frame_slot_roundtrip_write() {
+        let input = r#"
+        builtin.module @m {
+        ^b():
+          llvm.func @f: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [] {
+          ^e(p: llvm.ptr (0)):
+            one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+            s = llvm.alloca [llvm.ptr (0) x one] : llvm.ptr (0);
+            llvm.store *s <- p;
+            q = llvm.load s : llvm.ptr (0);
+            llvm.store *q <- one;
+            llvm.return
+          }
+        }"#;
+        TEST_WF_ON.with(|c| c.set(true));
+        let st = analyze_state_with(input, 1, false);
+        TEST_WF_ON.with(|c| c.set(false));
+        let mask = st.writefx.get("f").copied().unwrap_or(u64::MAX);
+        assert_ne!(mask & 1, 0, "write through the slot-roundtripped param");
     }
 
     /// `PLIRON_NOCAP_DEEP`: `p` stored into a slot that only `@reads` sees,

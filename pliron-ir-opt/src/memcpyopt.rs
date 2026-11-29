@@ -3122,6 +3122,57 @@ mod tests {
         assert!(!srcfwd_alloca_try(&input, true));
     }
 
+    const GROW_TAIL: &str = "        llvm.cond_br if flag ^loop() else ^exit()\n          ^exit():\n            llvm.return\n        };\n          llvm.func @grow: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> []\n    }\n";
+
+    /// The alloca-source shape with a direct `@grow(src)` call between
+    /// the fill-copy and the temp read. `grow` is nocapture-certified at
+    /// arg0; `mask` is its IPO writefx mask (`None` = no fact). With the
+    /// writefx consumer on and bit0 clear the call is a read-only touch
+    /// and the forwarding stands; every missing or dirty fact keeps the
+    /// old conservative write and must refuse.
+    fn srcfwd_wfx_try(mask: Option<u64>, on: bool, nocap: bool) -> bool {
+        let input = format!(
+            "{HEAD}{SFMC}            c = llvm.call @grow (src) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;\n            r = llvm.load tmp : builtin.integer i64;\n{GROW_TAIL}"
+        )
+        .replace("dst = llvm.alloca", "src = llvm.alloca");
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, _m) = fixture(&input, st, ctx);
+        let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head().unwrap();
+        let tmp = blocks(ctx, f)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .find(|&o| Operation::is_op::<AllocaOp>(o, ctx))
+            .map(|o| o.deref(ctx).get_result(ctx, 0))
+            .unwrap();
+        st.ident_to_sym.insert("grow".to_string(), "grow".to_string());
+        if nocap {
+            st.nocapture.insert("grow".to_string(), [0].into_iter().collect());
+        }
+        if let Some(mask) = mask {
+            st.writefx.insert("grow".to_string(), mask);
+        }
+        TEST_ALLOCA.with(|c| c.set(Some(true)));
+        TEST_WFX.with(|c| c.set(Some(on)));
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        TEST_WFX.with(|c| c.set(None));
+        TEST_ALLOCA.with(|c| c.set(None));
+        ok
+    }
+
+    /// The grow_one pattern: a write-clean nocapture callee does not
+    /// clobber the isolated alloca source. The negative controls are the
+    /// soundness boundary — nocapture alone, writefx absent, or a dirty
+    /// writefx bit all keep the call a write and refuse.
+    #[test]
+    fn srcfwd_writefx_clean_nocap_call_forwarded() {
+        assert!(srcfwd_wfx_try(Some(0), true, true));
+        assert!(!srcfwd_wfx_try(Some(0), false, true), "consumer off");
+        assert!(!srcfwd_wfx_try(Some(1), true, true), "dirty bit");
+        assert!(!srcfwd_wfx_try(None, true, true), "no writefx fact");
+        assert!(!srcfwd_wfx_try(Some(0), true, false), "no nocapture fact");
+    }
+
     /// `PLIRON_SRCFWD_BPSRC` fixture: `sv` is `^loop`'s param — `dst` on
     /// the `^a` route and on the backedge, `dst2` on `^b` — so `sv`
     /// names a different alloca's window per traversal. `BPM` is the
@@ -3648,6 +3699,30 @@ fn srcfwd_wstore() -> bool {
 thread_local! {
     /// `Some(on)` overrides the environment, `None` reads it (tests).
     static TEST_WSTORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `PLIRON_SRCFWD_WFX=1` (opt-in): a call position that is both
+/// nocapture-certified and writefx-clean reads the source but does not
+/// write it for `srcfwd`'s conflict walk. `PLIRON_WRITEFX=1`, the
+/// feature-wide gate, enables the consumer too; `PLIRON_SRCFWD_WFX=0`
+/// keeps it off under that gate. The writefx half is meaningless without
+/// the nocapture half and vice versa here: nocapture keeps the object's
+/// address out of memory (so no depth-1 write can find it), and writefx
+/// covers the depth-0 writes that remain possible.
+fn srcfwd_writefx() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        crate::env_is("PLIRON_SRCFWD_WFX", "1") || crate::env_is("PLIRON_WRITEFX", "1")
+    });
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_SRCFWD_WFX", "0"));
+    if *OFF {
+        return false;
+    }
+    TEST_WFX.with(|c| c.get()).unwrap_or(*ON)
+}
+
+thread_local! {
+    /// `Some(on)` overrides the environment, `None` reads it (tests).
+    static TEST_WFX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `v` as the set of constant `(alloca, byte-offset)` windows it may
@@ -4553,7 +4628,42 @@ fn src_touches(
                         }
                     }))); }
                 }
-                out.entry(op).or_default().push(touch(true, true, base, ext));
+                // `PLIRON_SRCFWD_WFX`: for a local alloca source, a
+                // nocapture-certified position whose callee never writes
+                // through a load-free derivation of the argument is a
+                // read-only touch. The local-alloca restriction is the
+                // caller-side isolation half of the proof: the object is
+                // born in this frame, this walk treats every address
+                // escape as a capture, and `nocap` certifies this position
+                // is not one. Hence no memory anywhere can contain a
+                // pointer into the object for a depth-1+ write to ride;
+                // the first write to it must be depth-0, exactly what
+                // `writefx` over-approximates. rustc's readonly facts are
+                // stronger still (no write through the parameter at all).
+                // Entry-param sources are not presumed isolated: their
+                // pointees existed before the frame, so the same depth-1
+                // proof does not apply from this walk alone.
+                let wfx_clean = |sym: &String| {
+                    ai < 64
+                        && st.writefx
+                            .get(sym)
+                            .is_some_and(|m| m & (1u64 << ai) == 0)
+                };
+                let wf_clean = srcfwd_writefx()
+                    && st.allocas.contains(s)
+                    && (direct || i != 0)
+                    && nocap
+                    && (info.is_some_and(|i| {
+                        i.arg_ro.as_ref().is_some_and(|r| r.get(ai) == Some(&true))
+                            || i.arg_byval_ro.as_ref().is_some_and(|r| r.get(ai) == Some(&true))
+                    }) || c
+                        .get_attr_llvm_call_callee(ctx)
+                        .and_then(|id| st.ident_to_sym.get(AsRef::<str>::as_ref(id.as_ref())))
+                        .is_some_and(wfx_clean)
+                        || const_callees
+                            .as_ref()
+                            .is_some_and(|cs| cs.iter().all(wfx_clean)));
+                out.entry(op).or_default().push(touch(true, !wf_clean, base, ext));
             } else {
                 // A block argument, a select, an integer: the address goes
                 // where this walk does not follow.
