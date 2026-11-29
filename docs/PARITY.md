@@ -245,7 +245,11 @@ rounds, `bench/heldout/run.py`, AC power, Low Power Mode on both sides —
 **within noise of wall-clock parity** [0.999,1.012]; was 1.013x on 11-28,
 1.054x on 11-13 and 1.076x on 11-11). Three programs are faster than
 LLVM; exact counts are at or ahead of parity on five programs
-(compression x1.002, regex x0.979, blind-sig x0.993, json x1.004) — the
+(compression x1.001, regex x0.970, blind-sig x0.993, json x1.005 —
+post-flip combined all-on measurements 2026-11-29, after the
+vstpair/stepsink/invparam_profit+bbnn default-on flips; pulldown-cmark
+moved x1.015 -> x1.019 on invparam_profit's musl exact counts, not
+reproduced in native wall/instructions — see target/flip-report.md) — the
 residual wall gap is front-end efficiency (branch density/IPC), not
 instruction count:
 
