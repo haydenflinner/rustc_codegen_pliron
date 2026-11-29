@@ -1122,6 +1122,15 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     regex's `Utf8Sequences::next`: 136 -> 111 spill stores; held-out
     geomean 1.280 -> 1.264 (5 rounds, interleaved). Test:
     `pliron-clif-opt/tests/ra_callarg_remat.rs` `no_stores_into_remat_only_slots`.
+    `PLIRON_REMATGOT=0` (aarch64 `inst/mod.rs` `remat_got`) excludes
+    `LoadExtNameGot` from `rematerialize`: re-executing the GOT form at a
+    reload is `adrp`+GOT-`ldr` (two instructions, the second a memory
+    load depending on the first) where the spill reload it replaces is a
+    single `ldr`. Re-materializing it also cancels any loop-invariant
+    symbol hoisting under spill pressure (the hoisted vreg spills, the
+    reload re-executes the GOT load inside the loop — exactly the cost
+    the hoist removed). `LoadExtNameNear` (`adrp`+`add`, no memory) is
+    unaffected.
 
 78. Opt-in constant sinking into calling loops (`src/context.rs`
     `const_sink`, aarch64, `PLIRON_CONSTSINK_OLD=1`, shared
