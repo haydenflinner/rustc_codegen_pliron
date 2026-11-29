@@ -3568,13 +3568,42 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             continue;
                         }
-                        let Some(demand) = self.edgehoist_demanded(regalloc, x)
-                        else {
-                            if eh_trace {
-                                eprintln!("EH b{} e=b{} x=b{}: demand", block.index(), ei, xi);
+                        // PLIRON_EH_LIVEIN=0 (measurement control):
+                        // revert to the old conservative vreg-based
+                        // demand analysis that bailed on live-in
+                        // blockparam args. Default 1: the physical
+                        // may-liveness scan `edgehoist_clobbers`.
+                        static EH_LIVEIN: std::sync::OnceLock<bool> =
+                            std::sync::OnceLock::new();
+                        let new_analysis = *EH_LIVEIN
+                            .get_or_init(|| pliron_mode("PLIRON_EH_LIVEIN", 1) != 0);
+                        let mut demand = crate::FxHashSet::default();
+                        if new_analysis {
+                            let writes: crate::FxHashSet<Allocation> = edits
+                                .iter()
+                                .filter_map(|it| {
+                                    let InstOrEdit::Edit(Edit::Move { from, to }) = it else {
+                                        return None;
+                                    };
+                                    (*from != *to).then_some(*to)
+                                })
+                                .collect();
+                            if self.edgehoist_clobbers(regalloc, x, &writes) {
+                                if eh_trace {
+                                    eprintln!("EH b{} e=b{} x=b{}: demand", block.index(), ei, xi);
+                                }
+                                continue;
                             }
-                            continue;
-                        };
+                        } else {
+                            let Some(d) = self.edgehoist_demanded(regalloc, x)
+                            else {
+                                if eh_trace {
+                                    eprintln!("EH b{} e=b{} x=b{}: demand", block.index(), ei, xi);
+                                }
+                                continue;
+                            };
+                            demand = d;
+                        }
                         // The hoisted moves run before B's terminator:
                         // none may write a location the branch itself
                         // reads (aarch64 cbz/tbz test a register; x64
@@ -3595,16 +3624,15 @@ impl<I: VCodeInst> VCode<I> {
                             let InstOrEdit::Edit(Edit::Move { from, to }) = it else {
                                 return true;
                             };
-                            *from != *to
-                                && (demand.contains(to) || br_uses.contains(to))
+                            *from != *to && (br_uses.contains(to) || demand.contains(to))
                         }) {
                             if eh_trace {
                                 eprintln!(
-                                    "EH b{} e=b{} x=b{}: clobber {:?}",
+                                    "EH b{} e=b{} x=b{}: clobber branch-use {:?}",
                                     block.index(),
                                     ei,
                                     xi,
-                                    demand
+                                    br_uses
                                 );
                             }
                             continue;
@@ -5270,16 +5298,17 @@ impl<I: VCodeInst> VCode<I> {
         Some((moves, succs[0], self.block_order.is_indirect_branch_target(block)))
     }
 
-    /// PLIRON EDGEHOIST: locations (pregs or stack slots) that must
-    /// hold particular values at `b`'s entry — the set a hoisted
-    /// edge-block move may not clobber. Walks `b` and its successors
-    /// (bounded): every vreg used before its in-block def reads the
-    /// location it was in at `b`'s entry, and every edit reads its
-    /// source location, so all of those are demanded. A live-in
-    /// vreg bound to a successor's param cannot have its entry
-    /// location named without whole-function liveness, so the
-    /// analysis bails (`None`) — the caller then keeps the edge
-    /// block.
+    /// PLIRON EDGEHOIST measurement control (`PLIRON_EH_LIVEIN=0`): the
+    /// old conservative vreg-based demand analysis, kept verbatim to
+    /// A/B the physical may-liveness scan against it. Locations (pregs
+    /// or stack slots) that must hold particular values at `b`'s entry —
+    /// the set a hoisted edge-block move may not clobber. Walks `b` and
+    /// its successors (bounded): every vreg used before its in-block def
+    /// reads the location it was in at `b`'s entry, and every edit reads
+    /// its source location, so all of those are demanded. A live-in
+    /// vreg bound to a successor's param cannot have its entry location
+    /// named without whole-function liveness, so the analysis bails
+    /// (`None`) — the caller then keeps the edge block.
     fn edgehoist_demanded(
         &self,
         regalloc: &regalloc2::Output,
@@ -5356,6 +5385,141 @@ impl<I: VCodeInst> VCode<I> {
             }
         }
         Some(demand)
+    }
+
+    /// PLIRON EDGEHOIST: may any hoisted write in `writes` clobber a
+    /// location whose contents are read on the exit path starting at `b`?
+    ///
+    /// This is a small forward may-liveness scan over physical locations,
+    /// not vregs. A hoisted move is unsafe only if one of its destination
+    /// pregs/spill slots is read before that location is rewritten on some
+    /// exit path. Scanning physical locations side-steps the old block-param
+    /// problem directly: a live-in value forwarded in place is seen at its
+    /// first downstream use; a forwarded value that is reallocated on an
+    /// edge is seen as the source of that edge's move edit; and a value that
+    /// is neither used nor moved need not be preserved. Uses are tested
+    /// before defs in each instruction/edit, so use-before-def is still
+    /// conservative. The scan is monotonic (bits are only added to block
+    /// inputs) and additionally capped; hitting an unknown shape answers
+    /// `true`, which merely keeps the original edge block.
+    fn edgehoist_clobbers(
+        &self,
+        regalloc: &regalloc2::Output,
+        b: BlockIndex,
+        writes: &crate::FxHashSet<Allocation>,
+    ) -> bool {
+        if writes.is_empty() {
+            return false;
+        }
+        static EHD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ehd = *EHD.get_or_init(|| std::env::var("PLIRON_EH_TRACE").is_ok());
+        static EH_WALK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let scan_cap = *EH_WALK.get_or_init(|| {
+            std::env::var("PLIRON_EH_WALK")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256)
+        });
+
+        let mut inputs: FxHashMap<BlockIndex, crate::FxHashSet<Allocation>> =
+            FxHashMap::default();
+        inputs.insert(b, writes.clone());
+        let mut work: SmallVec<[BlockIndex; 8]> = smallvec![b];
+        let mut scans = 0usize;
+        while let Some(x) = work.pop() {
+            scans += 1;
+            if scans > scan_cap {
+                if ehd {
+                    eprintln!("  EHD b{}: scan cap", x.index());
+                }
+                return true;
+            }
+            let Some(input) = inputs.get(&x).cloned() else {
+                continue;
+            };
+            if input.is_empty() {
+                continue;
+            }
+            let xr = self.block_ranges.get(x.index());
+            if xr.len() == 0 {
+                if ehd {
+                    eprintln!("  EHD b{}: empty", x.index());
+                }
+                return true;
+            }
+            let mut live = input;
+            for it in regalloc.block_insts_and_edits(self, x) {
+                match it {
+                    InstOrEdit::Edit(Edit::Move { from, to }) => {
+                        // A same-location edit is allocator metadata, not a
+                        // machine read/write. Otherwise its source is read
+                        // before its destination is written (the resolver has
+                        // already serialised any parallel-copy cycle).
+                        if from != to {
+                            if live.contains(from) {
+                                if ehd {
+                                    eprintln!(
+                                        "  EHD b{}: edit reads {:?}",
+                                        x.index(),
+                                        from
+                                    );
+                                }
+                                return true;
+                            }
+                            live.remove(to);
+                        }
+                    }
+                    InstOrEdit::Inst(iix) => {
+                        // Conservatively treat all uses as preceding all
+                        // defs in a machine instruction.
+                        for (op, a) in self
+                            .inst_operands(iix)
+                            .iter()
+                            .zip(regalloc.inst_allocs(iix).iter())
+                        {
+                            if op.kind() == OperandKind::Use && live.contains(a) {
+                                if ehd {
+                                    eprintln!(
+                                        "  EHD b{}: inst{} reads {:?}",
+                                        x.index(),
+                                        iix.index(),
+                                        a
+                                    );
+                                }
+                                return true;
+                            }
+                        }
+                        for (op, a) in self
+                            .inst_operands(iix)
+                            .iter()
+                            .zip(regalloc.inst_allocs(iix).iter())
+                        {
+                            if op.kind() == OperandKind::Def {
+                                live.remove(a);
+                            }
+                        }
+                    }
+                }
+            }
+            if live.is_empty() {
+                continue;
+            }
+            for s in self.block_succs(x) {
+                if s.index() >= self.num_blocks() {
+                    // Never happens (regalloc2 blocks are 1:1 with vcode
+                    // blocks), but an unscanned successor is exactly the
+                    // unsound case: answer conservatively.
+                    return true;
+                }
+                let ent = inputs.entry(*s).or_default();
+                let old = ent.len();
+                ent.extend(live.iter().copied());
+                if ent.len() != old {
+                    work.push(*s);
+                }
+            }
+        }
+        false
     }
 
     fn monotonize_inst_offsets(&self, inst_offsets: &mut [CodeOffset], func_body_len: u32) {

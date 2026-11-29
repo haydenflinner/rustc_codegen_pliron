@@ -799,6 +799,32 @@ t_elabloops() {
   PLIRON_ELABLOOPS=1 rustc $BE --edition 2021 tests/selmul/main.rs -o $out/elabloops$exe && $out/elabloops$exe | diff --strip-trailing-cr - tests/selmul/expected.out
 }
 
+t_ehlivein() {
+  # EDGEHOIST's physical may-liveness scan (`edgehoist_clobbers`, default
+  # on) against the old conservative vreg demand analysis it replaced
+  # (`PLIRON_EH_LIVEIN=0` keeps it as a control). The scan accepts an
+  # edge-move hoist whose written location is dead on the exit path even
+  # when the exit forwards values live-in through the loop (the old
+  # analysis bailed on any live-in blockparam arg); on selmul's loops
+  # that is 13 accepted hoists against 1. Pins: output matches stock
+  # both ways (the scan's rejections — a location read before its
+  # rewrite on the exit path — are what keeps it correct), and the scan
+  # binary is strictly smaller than the control's (aarch64, where the
+  # trampolines were measured).
+  PLIRON_EH_LIVEIN=1 rustc $BE --edition 2021 -O tests/selmul/main.rs -o $out/ehlv1$exe && $out/ehlv1$exe | diff --strip-trailing-cr - tests/selmul/expected.out || return 1
+  PLIRON_EH_LIVEIN=0 rustc $BE --edition 2021 -O tests/selmul/main.rs -o $out/ehlv0$exe && $out/ehlv0$exe | diff --strip-trailing-cr - tests/selmul/expected.out || return 1
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_EH_LIVEIN=1 rustc $BE --edition 2021 -O --emit=obj tests/selmul/main.rs -o $out/ehlv1.o || return 1
+  PLIRON_EH_LIVEIN=0 rustc $BE --edition 2021 -O --emit=obj tests/selmul/main.rs -o $out/ehlv0.o || return 1
+  local n1 n0
+  n1=$($llvmod -d $out/ehlv1.o | grep -cE '^\s*[0-9a-f]+:')
+  n0=$($llvmod -d $out/ehlv0.o | grep -cE '^\s*[0-9a-f]+:')
+  if [ -z "$n1" ] || [ -z "$n0" ] || [ "$n1" -ge "$n0" ]; then
+    echo "ehlivein: instructions $n1 with the scan vs $n0 with the old analysis (want fewer)" >&2
+    return 1
+  fi
+}
+
 t_dseunwind() {
   # Stores through `&mut self` before a call that unwinds stay: the caller
   # that catches the panic reads them (dse unwind exits).
@@ -1947,6 +1973,7 @@ want xcgufnptr && t_xcgufnptr
 want xcguhome && t_xcguhome
 want selmul && t_selmul
 want elabloops && t_elabloops
+want ehlivein && t_ehlivein
 # catch_unwind can't intercept stock-std SEH throws on Windows (see `unwind`).
 [[ -z "$exe" ]] && want noret && t_noret
 # Same stock-std SEH limitation as `unwind` above: every check here is a
