@@ -1754,6 +1754,37 @@ fn module_codegen(
             );
         }
     }
+    // `PLIRON_XCGU_OUTCOME=<path>` (measurement-only): seed each copy's
+    // outcome record with its construction size. Ops are counted on the
+    // freshly built bodies, before IR-opt.
+    if crate::env_get("PLIRON_XCGU_OUTCOME").is_some() && !extra.is_empty() {
+        let ctx = cx.pctx.borrow();
+        let mut st = cx.st.borrow_mut();
+        let rows: Vec<(String, u32, u32)> = extra
+            .iter()
+            .map(|&inst| {
+                let sym = tcx.symbol_name(inst).name;
+                let ops0 = st
+                    .funcs
+                    .get(sym)
+                    .map(|f| {
+                        pliron_ir_opt::inline::blocks(&ctx, f.op)
+                            .into_iter()
+                            .map(|b| pliron_ir_opt::inline::ops(&ctx, b).len())
+                            .sum::<usize>()
+                    })
+                    .unwrap_or(0);
+                (sym.to_string(), tcx.size_estimate(inst) as u32, ops0 as u32)
+            })
+            .collect();
+        if st.xcgu_out.is_none() {
+            st.xcgu_out = Some(Default::default());
+        }
+        let out = st.xcgu_out.as_ref().unwrap();
+        for (sym, mir, ops0) in rows {
+            out.borrow_mut().note_define(&sym, mir, ops0);
+        }
+    }
     maybe_create_entry_wrapper::<Builder<'_, '_>>(&cx, cgu);
     if field_order::heat_on() {
         let fns = mono_items.iter().filter_map(|&(m, _)| match m {

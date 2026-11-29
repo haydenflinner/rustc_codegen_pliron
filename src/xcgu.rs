@@ -1398,9 +1398,36 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
             };
         }
     }
-    candidates
+    let out: Vec<Instance<'tcx>> = candidates
         .into_iter()
         .filter(|c| bitset_contains(&emit, *c))
         .map(|c| x.fn_inst(c).expect("xcgu emitted candidate is not a function"))
-        .collect()
+        .collect();
+    // `PLIRON_XCGU_OUTCOME` (measurement-only): admission role rows —
+    // `direct` = directly referenced by this CGU's own items (real demand),
+    // `dep` = closure dependency admitted for coverability. Rows are
+    // deduped in post-processing (`copies` is also consulted by the
+    // promote/home analyses, so a CGU's rows can repeat).
+    if let Some(path) = crate::env_get("PLIRON_XCGU_OUTCOME") {
+        use std::io::Write;
+        let ids: rustc_hash::FxHashMap<Instance<'tcx>, u32> = out
+            .iter()
+            .map(|&i| (i, x.id(MonoItem::Fn(i))))
+            .collect();
+        let mut text = String::new();
+        for (&i, &id) in ids.iter() {
+            let role = if bitset_contains(&direct, id) { "direct" } else { "dep" };
+            text.push_str(&format!(
+                "ADM\t{}\t{}\t{role}\t{}\n",
+                cgu.name(),
+                tcx.symbol_name(i).name,
+                x.size[id as usize]
+            ));
+        }
+        let p = format!("{path}.{}", std::process::id());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+    out
 }

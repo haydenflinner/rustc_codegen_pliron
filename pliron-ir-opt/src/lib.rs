@@ -38,6 +38,7 @@ pub mod retarg;
 pub mod spec;
 pub mod sroa;
 pub mod state;
+pub mod xcguout;
 pub mod types;
 pub mod willreturn;
 pub mod xoridem;

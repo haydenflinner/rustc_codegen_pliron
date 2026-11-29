@@ -1665,6 +1665,24 @@ pub(crate) fn finish_b(
     if env_set("PLIRON_DUMP_OPT") && pliron_cfg::tracing_on() {
         tracing::info!(target: "pliron::dump", "==== {name} (optimized) ====\n{}", print_ir(ctx.get(), module))
     }
+    // `PLIRON_XCGU_OUTCOME=<path>` (measurement-only): the call graph is
+    // final here (the last `dead_fns` ran at the iropt tail); classify
+    // every copy instance and append its row before lowering consumes
+    // the context. Parallel workers serialize on the write mutex.
+    if let Some(path) = env_get("PLIRON_XCGU_OUTCOME")
+        && st.xcgu_out.is_some()
+    {
+        let rows = pliron_ir_opt::xcguout::report_rows(ctx.get(), st);
+        if !rows.is_empty() {
+            use std::io::Write;
+            static W: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _g = W.lock().unwrap();
+            let p = format!("{path}.{}", std::process::id());
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(rows.as_bytes());
+            }
+        }
+    }
     let obj = if cfg.target.is_wasm() {
         wasm::lower_to_wasm_clif(ctx, st, host, name, &cfg.wasm_features, cfg.unwind)
     } else {

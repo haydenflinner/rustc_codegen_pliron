@@ -1883,6 +1883,16 @@ pub fn run(
                     let Some(cs) = direct_callee(ctx, st, op) else {
                         continue;
                     };
+                    // `PLIRON_XCGU_OUTCOME`: the inliner considered this
+                    // copy as a callee (any verdict). One branch per
+                    // scanned site when the env var is off.
+                    if st.xcgu_out.is_some() {
+                        let tracked = st.xcgu_out.as_ref().is_some_and(|o| o.borrow().recs.contains_key(cs.as_str()));
+                        if tracked {
+                            let caller_copy = st.xcgu_made.contains(sym.as_str());
+                            st.xcgu_out.as_ref().unwrap().borrow_mut().note_scan(cs, caller_copy);
+                        }
+                    }
                     // `always_only` profiles `#[inline(always)]` callees
                     // only — the old upfront profiling skipped the rest.
                     if always_only && !st.funcs[cs].always_inline {
@@ -2499,6 +2509,11 @@ pub fn run(
                 blklist.extend(news);
                 if let Some(a) = adj.as_mut() {
                     a.inlined(ctx, st, &sym, &cs);
+                }
+                // `PLIRON_XCGU_OUTCOME`: one branch per inline event when off.
+                if st.xcgu_out.is_some() {
+                    let caller_copy = st.xcgu_made.contains(sym.as_str());
+                    st.xcgu_out.as_ref().unwrap().borrow_mut().note_inline(&cs, &sym, caller_copy);
                 }
                 // `PLIRON_DEADFREE=1`: a local callee whose last call was
                 // just inlined is freed now, as LLVM's inliner deletes it,

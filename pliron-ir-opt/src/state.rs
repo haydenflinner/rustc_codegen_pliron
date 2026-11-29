@@ -577,6 +577,14 @@ pub struct State {
     /// the speculative bodies `PLIRON_INLINE_XCGU_SOLO` and
     /// `PLIRON_INLINE_XCGU_LATE` treat apart.
     pub xcgu_made: SymSet,
+    /// `PLIRON_XCGU_OUTCOME=<path>` (measurement-only, off unless set):
+    /// per-copy-instance fate records. Populated at copy-define time
+    /// (`src/lib.rs`), updated at each successful inline
+    /// (`inline::run`'s apply loop), classified and written at
+    /// `finish_b`. `None` when the env var is absent; every hook is a
+    /// single `if let Some`, so the cost when off is one branch per
+    /// inline event.
+    pub xcgu_out: Option<std::cell::RefCell<crate::xcguout::XcguOut>>,
     /// `PLIRON_XCGUFN_KILL=1`: `dead_fns` may strip `xcgu_copies` entries —
     /// the default exemption exists because copy-to-copy refs can evade
     /// `direct_callee`.
