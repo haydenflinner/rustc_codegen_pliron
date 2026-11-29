@@ -217,6 +217,12 @@ struct Job {
     /// of the pre-inline footprint (post-inline ops ≈ 2×). Approximate
     /// by design: emit/regalloc transients ride on top.
     est_mib: u64,
+    /// `PLIRON_XCGU_SHARE` parallel replication: syms whose copy bodies
+    /// modgen left as predeclared shells, in `extra`-list order. The
+    /// worker replicates them out of the crate-wide template context
+    /// before `finish_pre` (see xcgu_share.rs). Empty when sharing is
+    /// off, forced serial, or this CGU has no shared copies.
+    share_repl: Vec<String>,
 }
 
 enum RunOut {
@@ -413,6 +419,7 @@ pub(crate) fn submit(
     module: Ptr<Operation>,
     prof: &SelfProfilerRef,
     sess: &Session,
+    share_repl: Vec<String>,
 ) -> u32 {
     let cfg = CRATE_CFG
         .with(|c| c.borrow().clone())
@@ -517,6 +524,7 @@ pub(crate) fn submit(
         adopt_all: false,
         iropt: std::time::Duration::ZERO,
         est_mib,
+        share_repl,
     });
     CV.notify_one();
     key
@@ -781,6 +789,23 @@ fn emit_err(emitter: &SharedEmitter, msg: String) {
     DiagCtxt::new(Box::new(emitter.clone())).handle().err(msg);
 }
 
+/// `PLIRON_XCGU_SHARE` parallel replication: fill in the copy bodies
+/// modgen left as shells, before anything downstream can look at them.
+/// Runs on whichever thread executes the job (worker, or the main thread
+/// under mthelp) — the template lock inside serializes the read side
+/// (see xcgu_share.rs).
+fn replicate_share(job: &mut Job) {
+    if job.share_repl.is_empty() {
+        return;
+    }
+    crate::xcgu_share::replicate_job(
+        &mut job.parts.ctx,
+        &mut job.parts.st,
+        job.parts.module,
+        &job.share_repl,
+    );
+}
+
 // r[impl par.pool.stages]
 fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
     let host = WorkerHost {
@@ -790,6 +815,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
     match job.step {
         Step::A => {
             pliron_cfg::mark(&format!("stageA+ {} ord={}", job.name, job.ord));
+            replicate_share(&mut job);
             job.ir = finish_pre(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
@@ -885,6 +911,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             RunOut::Done { key: job.key, out }
         }
         Step::Whole => {
+            replicate_share(&mut job);
             job.ir = finish_pre(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
@@ -944,7 +971,7 @@ fn type_void(ctx: &mut Context) -> TypeHandle {
     VoidType::get(ctx).into()
 }
 
-fn ident(st: &mut State, sym: &str) -> Identifier {
+pub(crate) fn ident(st: &mut State, sym: &str) -> Identifier {
     if let Some(i) = st.sym_to_ident.get(sym) {
         return i.clone();
     }
@@ -968,7 +995,7 @@ fn append_to_module(ctx: &mut Context, module: Ptr<Operation>, op: Ptr<Operation
     m.append_operation(ctx, op, 0);
 }
 
-fn declare_fn_sym(
+pub(crate) fn declare_fn_sym(
     ctx: &mut Context,
     st: &mut State,
     module: Ptr<Operation>,

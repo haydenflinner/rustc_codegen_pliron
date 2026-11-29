@@ -1493,6 +1493,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 cx.module,
                 &tcx.sess.prof,
                 tcx.sess,
+                Vec::new(),
             );
             return PlironModule {
                 obj: Vec::new(),
@@ -1728,10 +1729,15 @@ fn module_codegen(
     }
     let ms_define_mono = thread_cpu_ms() - tphase;
     let tphase = thread_cpu_ms();
+    // `PLIRON_XCGU_SHARE` parallel mode: syms whose templates built fine
+    // but whose replication is deferred to this CGU's cgupool worker, in
+    // `extra` order.
+    let mut share_repl: Vec<String> = Vec::new();
     for &inst in &extra {
         // `PLIRON_XCGU_SHARE`: replicate the body out of the crate-wide
-        // template instead of constructing fresh, when shareable.
-        if xcgu_share::maybe_define(tcx, &mut cx, inst) {
+        // template instead of constructing fresh, when shareable — in the
+        // cgupool worker when the pool is live, right here otherwise.
+        if xcgu_share::maybe_define(tcx, &mut cx, inst, &mut share_repl) {
             continue;
         }
         let data = rustc_middle::mono::MonoItemData {
@@ -1825,6 +1831,7 @@ fn module_codegen(
             cx.module,
             &tcx.sess.prof,
             tcx.sess,
+            share_repl,
         );
         PlironModule {
             obj: Vec::new(),
