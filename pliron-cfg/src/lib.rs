@@ -37,6 +37,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-11-29: vstpair widens repeated invariant adjacent scalar
+    // store pairs (stride-20 unrolled fills, 4-mod-8 alignment gaps
+    // `stp` cannot encode) to one vector store. compression -40,017
+    // exact (stores -60,002, x1.002 -> x1.001); collateral measured
+    // across the portfolio (flip-report): html +17, regex binary
+    // bit-identical, json noise. `PLIRON_VSTPAIR=0` off.
+    "PLIRON_VSTPAIR",
     // 2026-11-28: aarch64 lowering folds `(isub base, K)+off` memory
     // addresses to `[base+(off-K)]` when encodable (vendored Cranelift
     // reads the env directly; this entry documents the default). Exact
