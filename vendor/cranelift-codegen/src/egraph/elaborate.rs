@@ -93,7 +93,59 @@ pub(crate) fn elab_keep_on() -> bool {
 /// lookup arm) through the GOT.
 pub(crate) fn elab_keep_sym_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_SYM").as_deref() == Ok("1"))
+    *ON.get_or_init(|| matches!(std::env::var("PLIRON_ELABKEEP_SYM").as_deref(), Ok("1") | Ok("2")))
+}
+
+/// PLIRON: `PLIRON_ELABKEEP_SYM=2` keeps the vacuous pre-discrimination
+/// behavior for comparison — every zero-operand symbol materialization
+/// keeps its hoist out of every loop. `=1` discriminates: the walk stops
+/// at loops the register pressure cost of the escape exceeds the saving
+/// for (the gates below).
+fn elab_keep_sym_vacuous() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_SYM").as_deref() == Ok("2"))
+}
+
+
+/// PLIRON: `PLIRON_ELABKEEP_SYMLIM` (default 256 instructions; `=0`
+/// unlimited) — the largest loop body a `PLIRON_ELABKEEP_SYM` keep is
+/// hoisted out of, in the incoming function's instructions. The keep
+/// commits a register (or a spill slot) across every loop it escapes;
+/// escaping a scan loop of a few dozen instructions is the brotli
+/// table-base win, but the uncapped walk also escaped inflate's
+/// 1500-instruction main loop — eight nest levels — and the live
+/// range spanned the function, spilling the hot paths
+/// (`decompress` +51k exact, `serialize_str` +79k,
+/// `utf8_valid_up_to` +43k, session rm). Escaping bigger loops saves
+/// less per level (outer loops iterate less) while costing more, so
+/// the cap only needs to separate scan loops from function-sized
+/// ones; `=0` restores the uncapped walk for comparison.
+pub(crate) fn elab_keep_sym_lim() -> u32 {
+    static LIM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIM.get_or_init(|| {
+        std::env::var("PLIRON_ELABKEEP_SYMLIM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+    })
+}
+
+/// PLIRON: `PLIRON_ELABKEEP_SYMU` (default 2; `=1` or `=0` disables the
+/// gate) — the smallest number of distinct blocks
+/// the incoming function uses a kept symbol's result in. One use position
+/// sinks to at most one re-materialization per iteration, so the keep's
+/// upside is marginal even before pressure; the brotli win indexes the
+/// table in two scan arms per iteration. serde's escape scan indexes its
+/// table in one place — and its keep measured net-negative even in a small
+/// nest (`serialize_str` +78k, session ed).
+pub(crate) fn elab_keep_sym_uses() -> u8 {
+    static LIM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LIM.get_or_init(|| {
+        std::env::var("PLIRON_ELABKEEP_SYMU")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// Whether `inst` is a zero-operand symbol materialization
@@ -261,6 +313,10 @@ pub(crate) struct Elaborator<'a> {
     /// before the egraph pass removed it from the layout.
     orig_block: &'a FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
     use_blocks: &'a SecondaryMap<Value, UseBlocks>,
+    /// PLIRON (`PLIRON_ELABKEEP_SYM`): the incoming function's
+    /// instruction count per loop — the loop-body-size pressure proxy
+    /// the symbol keep is capped with.
+    loop_insts: &'a FxHashMap<crate::loop_analysis::Loop, u32>,
     /// The current block into which we are elaborating.
     cur_block: Block,
     /// Values that opt rules have indicated should be rematerialized
@@ -366,6 +422,7 @@ impl<'a> Elaborator<'a> {
         remat_values: &'a FxHashSet<Value>,
         orig_block: &'a FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
         use_blocks: &'a SecondaryMap<Value, UseBlocks>,
+        loop_insts: &'a FxHashMap<crate::loop_analysis::Loop, u32>,
         stats: &'a mut Stats,
         ctrl_plane: &'a mut ControlPlane,
     ) -> Self {
@@ -433,6 +490,7 @@ impl<'a> Elaborator<'a> {
             loop_entries: FxHashMap::default(),
             orig_block,
             use_blocks,
+            loop_insts,
             cur_block: Block::reserved_value(),
             remat_values,
             elab_stack: vec![],
@@ -481,9 +539,11 @@ impl<'a> Elaborator<'a> {
     /// still open; an operand not in that loop is defined on the
     /// dominator chain above the header, as for the stack's own hoists.
     fn keep_out_of_loop(
+        func: &Function,
         loop_analysis: &LoopAnalysis,
         orig_block: &FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
         use_blocks: &SecondaryMap<Value, UseBlocks>,
+        loop_insts: &FxHashMap<Loop, u32>,
         loop_entries: &FxHashMap<Loop, LoopStackEntry>,
         inst: Inst,
         insert_block: Block,
@@ -503,14 +563,41 @@ impl<'a> Elaborator<'a> {
         let mut best = None;
         let mut lp = loop_analysis.innermost_loop(insert_block);
         if dbg {
+            let op = func.dfg.insts[inst].opcode();
+            let uses = func.dfg.inst_results(inst).first().map(|&r| {
+                let ub = use_blocks[r];
+                let mut out = vec![];
+                for k in 0..ub.n.min(3) {
+                    out.push(ub.b[k as usize]);
+                }
+                format!("n{} b{:?}", ub.n, out)
+            });
             eprintln!(
-                "elabkeepdbg {inst}: orig {} insert {} innermost {:?} nargs {}",
+                "elabkeepdbg {inst}: {} orig {} insert {} innermost {:?} nargs {} sym {} uses {:?}",
+                op,
                 orig,
                 insert_block,
                 lp,
-                args.len()
+                args.len(),
+                keep_sym,
+                uses
             );
         }
+        // PLIRON_ELABKEEP_SYMU: too few use positions — the keep's upside
+        // cannot cover its pressure cost. Full veto, same all-or-nothing
+        // reasoning as the size cap.
+        if keep_sym
+            && !elab_keep_sym_vacuous()
+            && elab_keep_sym_uses() > 1
+            && func.dfg.inst_results(inst).first().is_some_and(|&r| use_blocks[r].n < elab_keep_sym_uses())
+        {
+            if dbg {
+                eprintln!("elabkeepdbg {inst}: vetoed by use count");
+            }
+            return None;
+        }
+        let sym_lim = if keep_sym { elab_keep_sym_lim() } else { 0 };
+        let mut sym_capped = false;
         while let Some(l) = lp {
             if (loop_analysis.is_in_loop(*orig, l)
                 // PLIRON_ELABKEEP_SYM: the def-placement rule does not
@@ -524,6 +611,17 @@ impl<'a> Elaborator<'a> {
                 // re-materialization the sink would pay per iteration;
                 // the register pressure trade is what the knob measures.
                 && !keep_sym)
+                // PLIRON_ELABKEEP_SYMLIM: nor does the keep escape a
+                // loop whose body is bigger than the cap. The keep
+                // commits a register across every loop it escapes, and
+                // escaping a big loop saves little (outer loops iterate
+                // less) while the live range spans the hot paths that
+                // then spill. Scan loops are small; the cap keeps them
+                // and stops the function-sized ones.
+                || (keep_sym
+                    && !elab_keep_sym_vacuous()
+                    && sym_lim != 0
+                    && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim)
                 || args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
                 || match wide {
                     _ if keep_const || keep_sym => {
@@ -545,12 +643,20 @@ impl<'a> Elaborator<'a> {
                     None => !ops.iter().any(|&x| use_blocks[x].none_in(loop_analysis, l)),
                 }
             {
+                if keep_sym
+                    && !elab_keep_sym_vacuous()
+                    && sym_lim != 0
+                    && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim
+                {
+                    sym_capped = true;
+                }
                 if dbg {
                     eprintln!(
-                        "elabkeepdbg {inst}: break at {:?}: orig_in {} args_in {}",
+                        "elabkeepdbg {inst}: break at {:?}: orig_in {} args_in {} size {}",
                         l,
                         loop_analysis.is_in_loop(*orig, l),
-                        args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
+                        args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l)),
+                        loop_insts.get(&l).copied().unwrap_or(0)
                     );
                 }
                 break;
@@ -564,8 +670,37 @@ impl<'a> Elaborator<'a> {
             best = Some(e.clone());
             lp = loop_analysis.loop_parent(l);
         }
+        // PLIRON_ELABKEEP_SYMLIM, all-or-nothing: a capped walk yields
+        // no keep at all. Stopping partway lands the def in a bigger
+        // loop's body — live across its hot paths AND still re-
+        // materialized once per outer iteration, which measured worse
+        // than both baseline and the vacuous keep (`decompress` 529k vs
+        // 424k baseline / 475k vacuous, session ed). The escape is only
+        // worth its register when every loop it crosses is small: the
+        // pressure is bounded by the small nest itself, and the def
+        // reaches the preheader of the outermost small loop.
+        if sym_capped {
+            best = None;
+        }
         if dbg {
             eprintln!("elabkeepdbg {inst}: best {:?}", best.as_ref().map(|e| e.hoist_block));
+        }
+        if dbg && keep_sym {
+            // Debug-only loop census: depth of and incoming instruction
+            // count of each loop in the insert block's nest (the
+            // pressure proxy data).
+            let mut lp2 = loop_analysis.innermost_loop(insert_block);
+            while let Some(l) = lp2 {
+                let hdr = loop_analysis.loop_header(l);
+                eprintln!(
+                    "elabkeepdbg loop {:?} hdr {} level {} insts {}",
+                    l,
+                    hdr,
+                    loop_analysis.loop_level(hdr).level(),
+                    loop_insts.get(&l).copied().unwrap_or(0)
+                );
+                lp2 = loop_analysis.loop_parent(l);
+            }
         }
         best
     }
@@ -1188,9 +1323,11 @@ impl<'a> Elaborator<'a> {
 
                     // PLIRON_ELABKEEP: not deeper than the pipeline had it.
                     let (scope_depth, before, insert_block) = match Self::keep_out_of_loop(
+                        self.func,
                         self.loop_analysis,
                         self.orig_block,
                         self.use_blocks,
+                        self.loop_insts,
                         &self.loop_entries,
                         inst,
                         insert_block,

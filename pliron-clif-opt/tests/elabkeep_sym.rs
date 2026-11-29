@@ -117,3 +117,121 @@ fn got_address_stays_out_of_loop() {
         f.display()
     );
 }
+
+/// A dependent-arithmetic padding chain of `n` instructions on an
+/// opaque input, its last value in `w{n}`: nothing an egraph round can
+/// fold or eliminate, so the loop body keeps its size across rounds.
+fn pad(n: usize, input: &str) -> String {
+    // v900+i: value names must be `v`-prefixed for the parser.
+    let mut out = String::new();
+    out.push_str(&format!("    v900 = iadd {input}, {input}\n"));
+    for i in 2..=n {
+        out.push_str(&format!("    v{} = iadd v{}, {input}\n", 900 + i - 1, 900 + i - 2));
+    }
+    out
+}
+
+/// The scan shape, but the scan body is padded past
+/// `PLIRON_ELABKEEP_SYMLIM` (default 128 incoming instructions). The
+/// discrimination must veto the keep: the hoist commits a register
+/// across every loop it escapes, and escaping a big loop costs the hot
+/// paths more than the re-materialization (`decompress` +51k exact in
+/// session rm; partial escapes measured even worse in session ed, so
+/// the veto is all-or-nothing). Without the veto the materialization
+/// lands ahead of the loop exactly as in `got_address_stays_out_of_loop`.
+fn big_scan(padding: usize) -> String {
+    let pad = pad(padding, "v17");
+    let _ = padding;
+    format!(
+        "
+function %f(i64, i64, i64) -> i64 apple_aarch64 {{
+    gv0 = symbol userextname0
+block0(v0: i64, v1: i64, v2: i64):
+    v10 = load.i64 v0
+    v11 = load.i64 v0+8
+    v28 = icmp ult v10, v11
+    brif v28, block2(v10, v11), block8
+
+block8:
+    jump block2(v11, v10)
+
+block2(v12: i64, v13: i64):
+    v3 = iconst.i64 0
+    v30 = symbol_value.i64 gv0
+    brif v13, block3(v12, v3), block6(v3)
+
+block3(v14: i64, v15: i64):
+    v16 = load.i8 v14
+    v17 = uextend.i64 v16
+    v18 = iconst.i64 10
+    v19 = icmp ult v17, v18
+    brif v19, block4, block5
+
+block4:
+    v31 = iadd v30, v14
+    v29 = load.i8 v31
+    v32 = uextend.i64 v29
+{pad}    v23 = iadd v32, v{last}
+    v20 = iconst.i64 1
+    v21 = iadd v14, v20
+    v22 = iadd v15, v23
+    v24 = icmp ne v21, v13
+    brif v24, block3(v21, v22), block6(v22)
+
+block5:
+    jump block6(v15)
+
+block6(v25: i64):
+    return v25
+}}",
+        last = 900 + padding - 1
+    )
+}
+
+fn compile(src: &str) -> Function {
+    let isa = isa();
+    let f: Function = cranelift_reader::parse_functions(src).unwrap().remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.optimize(&*isa, &mut ControlPlane::default()).unwrap();
+    ctx.func
+}
+
+fn sym_def_depth(f: &Function) -> i32 {
+    use cranelift_codegen::dominator_tree::DominatorTree;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    use cranelift_codegen::loop_analysis::LoopAnalysis;
+    let mut cfg = ControlFlowGraph::new();
+    let mut dom = DominatorTree::new();
+    let mut la = LoopAnalysis::new();
+    cfg.compute(f);
+    dom.compute(f, &cfg);
+    la.compute(f, &cfg, &dom);
+    let mut depth = -1;
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            if f.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::SymbolValue {
+                assert!(depth == -1, "sunk and duplicated:\n{}", f.display());
+                depth = la.loop_level(b).level() as i32;
+            }
+        }
+    }
+    depth
+}
+
+#[test]
+fn big_use_loop_vetoes_keep() {
+    // 340 padding + the scan body is well past the default 256 cap.
+    let f = compile(&big_scan(340));
+    // The scan loop nest is far over the cap: no keep, the
+    // materialization sinks to its in-loop use (depth >= 1).
+    assert_eq!(sym_def_depth(&f), 1, "{}", f.display());
+}
+
+#[test]
+fn padded_scan_control_keep_fires() {
+    // The same scan shape at a fraction of the cap: the keep fires as
+    // in the unpadded scan — the veto is about loop size, not the
+    // padding chain's presence.
+    let f = compile(&big_scan(20));
+    assert_eq!(sym_def_depth(&f), 0, "{}", f.display());
+}
