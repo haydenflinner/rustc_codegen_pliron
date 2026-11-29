@@ -8064,9 +8064,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
             };
         // r[impl clif.lower.blackbox]
         if bb {
+            // A non-null fact on the IR-level barrier result is a fact
+            // about the value the barrier returns (`bb_val` seeds it from
+            // the operand leaf's reference layout under PLIRON_BBNN).
+            // `set` does not do `set1`'s fact transfer, and waiting for
+            // jumpthread to look through the CLIF op is too late: the
+            // fact exists only on this result. Carry it onto the CLIF
+            // black_box result here.
+            let nn = self.st.nonnull.contains(op);
             let mut rs = Vals::new();
             for &a in &cargs {
-                rs.push(self.b.ins().black_box(a));
+                let r = self.b.ins().black_box(a);
+                if nn {
+                    self.nonnull.insert(r);
+                }
+                rs.push(r);
             }
             if op.deref(ctx).get_num_results() > 0 {
                 self.set(op, rs);

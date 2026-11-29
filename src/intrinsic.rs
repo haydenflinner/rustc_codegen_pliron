@@ -359,11 +359,21 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                         return IntrinsicResult::Operand(OperandValue::Ref(p));
                     }
                     &OperandValue::Immediate(v) if clif_bb => {
-                        return IntrinsicResult::Operand(OperandValue::Immediate(bb_val(self, v)));
+                        let nn = match layout.backend_repr {
+                            BackendRepr::Scalar(s) => scalar_excludes_null(self, s),
+                            _ => false,
+                        };
+                        return IntrinsicResult::Operand(OperandValue::Immediate(bb_val_nn(self, v, nn)));
                     }
                     &OperandValue::Pair(a, b) if clif_bb => {
-                        let a = bb_val(self, a);
-                        let b = bb_val(self, b);
+                        let (an, bn) = match layout.backend_repr {
+                            BackendRepr::ScalarPair { a, b, .. } => {
+                                (scalar_excludes_null(self, a), scalar_excludes_null(self, b))
+                            }
+                            _ => (false, false),
+                        };
+                        let a = bb_val_nn(self, a, an);
+                        let b = bb_val_nn(self, b, bn);
                         return IntrinsicResult::Operand(OperandValue::Pair(a, b));
                     }
                     _ => {}
@@ -710,10 +720,34 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
 /// FuncOp decl distinct (`declare_fn_sym` dedups by name). `lower.rs`
 /// turns the call into the CLIF `black_box` op, so this is zero-cost.
 // r[impl front.intrinsic.blackbox.names]
+/// Does this scalar's type-level valid range exclude zero? Pointer
+/// scalars only: references, `NonNull` and `Box` carry the fact in their
+/// layout even when the value was bitcast or passed through a coercion
+/// before `black_box`.
+fn scalar_excludes_null(b: &Builder<'_, '_>, s: rustc_abi::Scalar) -> bool {
+    matches!(s.primitive(), rustc_abi::Primitive::Pointer(_)) && !s.valid_range(&**b).contains(0)
+}
+
 fn bb_val(b: &mut Builder<'_, '_>, v: Value) -> Value {
     let ty = b.ty_of(v);
     let sym = format!("__pliron_bbv_{}", bb_ty_tag(b, ty));
     b.call_bb(&sym, ty, &[v])
+}
+
+/// `black_box` returns its input's exact bits. When the input leaf's own
+/// type excludes null (`black_box(&s)`'s `&str` data pointer is the
+/// kernel case), the barrier result is non-null even if the input value
+/// was computed from memory rather than loaded as that typed reference.
+/// Seed the fact on the result op: it only exists after the barrier, so
+/// there is no use-before-assume hazard (`PLIRON_BBNN=1`, opt-in).
+fn bb_val_nn(b: &mut Builder<'_, '_>, v: Value, nn: bool) -> Value {
+    let r = bb_val(b, v);
+    if nn && pliron_cfg::env_is("PLIRON_BBNN", "1") {
+        if let Some(op) = r.defining_op() {
+            b.st.borrow_mut().nonnull.insert(op);
+        }
+    }
+    r
 }
 
 fn bb_ty_tag(b: &Builder<'_, '_>, ty: TypeHandle) -> String {

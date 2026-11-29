@@ -10,7 +10,7 @@
 #   nostd std unwind asm unroll licm loadpre pairfuse edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
-#   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout
+#   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn
 #   partinline solecopy srcfwd rustfacts nopcopy
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
@@ -1661,6 +1661,37 @@ EOF
   return $bad
 }
 
+# r[verify front.intrinsic.blackbox]
+t_bbnn() {
+  # black_box(&str)'s data-pointer leaf is non-null by type. Seeding that
+  # fact through the barrier lets niche fold Chars::next's redundant null
+  # branch after the ptr == end test (chars_alpha's inlined bench shape).
+  rustc $BE --edition 2021 -O -C codegen-units=1 tests/bbnn/main.rs -o $out/bbnn$exe && $out/bbnn$exe
+  PLIRON_BBNN=1 PLIRON_CLIF=4main rustc $BE --edition 2021 -O -C codegen-units=1 tests/bbnn/main.rs -o $out/bbnn-clif$exe 2> $out/bbnn.clif || return 1
+  python3 - "$out/bbnn.clif" <<'PYEOF'
+import re, sys
+s = open(sys.argv[1]).read()
+end = s.rfind(" final ====")
+if end < 0:
+    sys.exit("no final main CLIF dump")
+s = s[s.rfind("==== clif", 0, end):]
+# In the scan-loop head the end test must go straight to the byte load.
+# Before bbnn, its false arm was a second block containing
+# `icmp eq ptr, 0` (the Option<&u8> niche test). Any such two-block pair
+# in main's final dump means the fact did not reach jumpthread.
+pat = re.compile(
+    r"block\d+\(v\d+: i64\):\n"
+    r"\s+v\d+ = icmp(?:\.i64)? eq (v\d+), v\d+\n"
+    r"\s+brif v\d+, block\d+, block\d+\n"
+    r"\n"
+    r"\s+block\d+:\n"
+    r"\s+v\d+ = icmp\.i64 eq \1, v\d+  ; .* = 0"
+)
+if pat.search(s):
+    sys.exit("black_box(&str) niche null test survived PLIRON_BBNN")
+PYEOF
+}
+
 # r[verify iropt.ipo.ret]
 t_retattr() {
   # nnret/retarg must both fire (stats) and never lie (asserts): a wrongly
@@ -1947,6 +1978,7 @@ want maskelimloop && t_maskelimloop
 want spills && t_spills
 want slotpromlt && t_slotpromlt
 want byvalhome && t_byvalhome
+want bbnn && t_bbnn
 want retattr && t_retattr
 want willret && t_willret
 want constcopy && t_constcopy
