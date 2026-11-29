@@ -113,20 +113,16 @@ thread_local! {
     static BOUND: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Bind the calling backend thread to one of the backend arenas (once per
-/// thread; cheap to call on every job). No-op with the flag off.
-pub fn bind_thread() {
-    if BOUND.with(|b| b.replace(true)) {
-        return;
-    }
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn next_arena() -> Option<u32> {
     let a = arenas();
-    if a.is_empty() {
-        return;
-    }
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let mut ind = a[NEXT.fetch_add(1, Ordering::Relaxed) % a.len()];
+    (!a.is_empty()).then(|| a[NEXT.fetch_add(1, Ordering::Relaxed) % a.len()])
+}
+
+fn set_thread_arena(mut ind: u32) -> bool {
     let Some(ctl) = mallctl() else {
-        return;
+        return false;
     };
     // SAFETY: `thread.arena` takes an `unsigned` arena index.
     unsafe {
@@ -136,8 +132,43 @@ pub fn bind_thread() {
             std::ptr::null_mut(),
             (&raw mut ind).cast(),
             std::mem::size_of::<u32>(),
-        )
+        ) == 0
+    }
+}
+
+/// Bind the calling backend thread to one of the backend arenas (once per
+/// thread; cheap to call on every job). No-op with the flag off.
+pub fn bind_thread() {
+    if BOUND.with(|b| b.replace(true)) {
+        return;
+    }
+    let Some(ind) = next_arena() else {
+        return;
     };
+    set_thread_arena(ind);
+}
+
+/// A temporary backend-arena binding, for a long-lived thread that runs one
+/// backend unit and must then resume its caller's allocation behavior (the
+/// rustc main thread helping the CGU pool). The previous arena is restored on
+/// drop, including when the unit panics into a `catch_unwind`.
+pub struct ScopedArena {
+    prev: u32,
+}
+
+impl Drop for ScopedArena {
+    fn drop(&mut self) {
+        set_thread_arena(self.prev);
+    }
+}
+
+/// Bind the calling thread to a backend arena until the returned guard drops.
+/// `None` when jemalloc/the arenas are unavailable or the current arena cannot
+/// be read (in which case no rebinding is attempted).
+pub fn bind_scoped() -> Option<ScopedArena> {
+    let ind = next_arena()?;
+    let prev = thread_arena()?;
+    set_thread_arena(ind).then_some(ScopedArena { prev })
 }
 
 /// The calling thread's current arena index, for tests and diagnostics.

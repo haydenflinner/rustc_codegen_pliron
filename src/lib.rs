@@ -1490,6 +1490,8 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 cx.pctx.into_inner(),
                 cx.st.into_inner(),
                 cx.module,
+                &tcx.sess.prof,
+                tcx.sess,
             );
             return PlironModule {
                 obj: Vec::new(),
@@ -1719,6 +1721,8 @@ fn module_codegen(
             cx.pctx.into_inner(),
             cx.st.into_inner(),
             cx.module,
+            &tcx.sess.prof,
+            tcx.sess,
         );
         PlironModule {
             obj: Vec::new(),

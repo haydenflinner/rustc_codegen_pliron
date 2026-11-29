@@ -43,6 +43,7 @@ use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxt;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OptLevel;
+use rustc_session::Session;
 use rustc_span::fatal_error::FatalErrorMarker;
 
 use crate::context::{Exts, FuncInfo, State};
@@ -405,7 +406,14 @@ pub(crate) fn holding() -> bool {
 /// Hand a finished-define CGU to the pool; returns the `done` key the
 /// owning module waits on in `optimize`.
 // r[impl par.pool.ordinal]
-pub(crate) fn submit(name: String, ctx: Context, st: State, module: Ptr<Operation>) -> u32 {
+pub(crate) fn submit(
+    name: String,
+    ctx: Context,
+    st: State,
+    module: Ptr<Operation>,
+    prof: &SelfProfilerRef,
+    sess: &Session,
+) -> u32 {
     let cfg = CRATE_CFG
         .with(|c| c.borrow().clone())
         .expect("cgupool::begin must run before submit");
@@ -419,10 +427,40 @@ pub(crate) fn submit(name: String, ctx: Context, st: State, module: Ptr<Operatio
     // ordinals, all submitted already, so the cap can't deadlock. Not
     // while holding for the two-phase barrier, which needs every CGU
     // published before any finishes.
-    let mut cap = inflight_cap().min(memcap_cap());
-    while cap > 0 && !g.hold && g.inflight >= cap {
+    // `PLIRON_MTHELP=1`: the inflight cap otherwise turns the main thread's
+    // implicit jobserver token into pure condvar idle. While capped, run one
+    // ordinary pool unit with the same pop/drop-lock/run discipline as a
+    // worker, then re-check; only park when no unit is admissible. The unit is
+    // real backend work that had to run anyway, and inventory stays capped
+    // because the new CGU is still not submitted while it runs.
+    let mthelp = env_is("PLIRON_MTHELP", "1");
+    loop {
+        let cap = inflight_cap().min(memcap_cap());
+        if !(cap > 0 && !g.hold && g.inflight >= cap) {
+            break;
+        }
+        if mthelp {
+            drop(g);
+            let worked = help_once_main(prof, sess);
+            g = STORE.lock().unwrap();
+            if worked {
+                continue;
+            }
+            // Re-check after reacquiring: a worker may have finished while the
+            // lock was down. If still capped and nothing is runnable, the only
+            // useful thing left is the original condvar wait.
+            let cap = inflight_cap().min(memcap_cap());
+            if !(cap > 0 && !g.hold && g.inflight >= cap) {
+                break;
+            }
+            if g.has_runnable() {
+                // A publish/release may have landed while the lock was down;
+                // its notify can be missed before the wait below. Run another
+                // help iteration instead of sleeping past already-runnable work.
+                continue;
+            }
+        }
         g = CV.wait(g).unwrap();
-        cap = inflight_cap().min(memcap_cap());
     }
     g.inflight += 1;
     // A stage-A job's live footprint grows well past its raw context:
@@ -484,19 +522,30 @@ pub(crate) fn submit(name: String, ctx: Context, st: State, module: Ptr<Operatio
     key
 }
 
-/// `optimize`'s side of the store: work jobs until module `key`'s output
-/// exists, then hand it back. Pulling any runnable job — not just the
-/// caller's own — is what makes the facts barrier safe: a token-holding
-/// worker is never blocked while runnable work remains.
-/// Pop one runnable job from `ready`, run it on this thread, and fold
-/// the outcome back into the store (`done`/`published`/`parked`).
-/// Returns `false` when nothing was runnable. Shared by `run_until`'s
-/// wait loop and — through `lower`'s `CGU_STEAL` slot — the phase-(B)
-/// drain, so a thread parked on either queue can lend its core to the
-/// other.
+/// Error reporting for a job caught by `step_once`. Worker threads only have
+/// the shared emitter; the main thread is inside a TyCtxt-bound compile and
+/// can emit through the session directly (the serial path's shape).
+enum ErrSink<'a> {
+    Worker(&'a SharedEmitter),
+    Main(&'a Session),
+}
+
+impl ErrSink<'_> {
+    fn err(&self, msg: String) {
+        match self {
+            ErrSink::Worker(emitter) => emit_err(emitter, msg),
+            ErrSink::Main(sess) => {
+                sess.dcx().err(msg);
+            }
+        }
+    }
+}
+
+/// Pop one runnable job from `ready`, run it on this thread, and fold the
+/// outcome back into the store (`done`/`published`/`parked`). Returns `false`
+/// when nothing was runnable. Never runs the job while holding `STORE`.
 // r[impl par.pool.xneed]
-fn step_once(prof: &SelfProfilerRef, emitter: &SharedEmitter) -> bool {
-    pliron_cfg::jearena::bind_thread();
+fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
     let mut g = STORE.lock().unwrap();
     let Some(job) = g.pop_runnable() else {
         return false;
@@ -556,7 +605,7 @@ fn step_once(prof: &SelfProfilerRef, emitter: &SharedEmitter) -> bool {
         Err(p) => {
             let p = match p.downcast::<HostFatal>() {
                 Ok(hf) => {
-                    emit_err(emitter, hf.0);
+                    errors.err(hf.0);
                     Box::new(FatalErrorMarker) as Box<dyn std::any::Any + Send>
                 }
                 Err(p) => {
@@ -565,7 +614,7 @@ fn step_once(prof: &SelfProfilerRef, emitter: &SharedEmitter) -> bool {
                         .map(String::as_str)
                         .or_else(|| p.downcast_ref::<&str>().copied())
                         .unwrap_or("unknown panic");
-                    emit_err(emitter, format!("pliron worker panic: {msg}"));
+                    errors.err(format!("pliron worker panic: {msg}"));
                     p
                 }
             };
@@ -588,6 +637,37 @@ fn step_once(prof: &SelfProfilerRef, emitter: &SharedEmitter) -> bool {
     }
     CV.notify_all();
     true
+}
+
+/// Worker-side step: the thread belongs to the backend for its whole life, so
+/// a permanent backend-arena binding is correct. Shared by `run_until`'s wait
+/// loop and — through `lower`'s `CGU_STEAL` slot — the phase-(B) drain, so a
+/// thread parked on either queue can lend its core to the other.
+fn step_once(prof: &SelfProfilerRef, emitter: &SharedEmitter) -> bool {
+    pliron_cfg::jearena::bind_thread();
+    step_once_impl(prof, ErrSink::Worker(emitter))
+}
+
+/// Main-thread CGU step while `submit` would otherwise park. `CGU_STEAL` is
+/// deliberately not installed here, so a stage-B fnpool drain cannot
+/// recursively enter the CGU pool on this thread. The caller scopes the
+/// backend-arena binding around the whole help unit.
+fn step_once_main(prof: &SelfProfilerRef, sess: &Session) -> bool {
+    step_once_impl(prof, ErrSink::Main(sess))
+}
+
+/// One main-thread work unit, preferring a whole CGU stage exactly as
+/// `run_until` does and falling back to one shared phase-(B) function job.
+/// The fallback matters at the inflight cap: with enough jobserver tokens all
+/// capped CGUs are already running (so `ready` is empty), while their stage-B
+/// lowering has usually filled the fn pool. `steal_fnjob` catches fn panics
+/// into the owning CGU's result channel, so it needs neither profiler nor
+/// emitter plumbing here; its Cranelift context is a lazily-created TLS reuse
+/// slot, not a context the caller must supply.
+fn help_once_main(prof: &SelfProfilerRef, sess: &Session) -> bool {
+    let _arena = pliron_cfg::jearena::bind_scoped();
+    step_once_main(prof, sess)
+        || (pass_enabled("PLIRON_CGUSTEAL") && pliron_clif_lower::lower::steal_fnjob())
 }
 
 /// Two-phase `optimize`: work jobs until module `key` has published
