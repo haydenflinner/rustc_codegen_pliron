@@ -192,6 +192,14 @@ fn copy_src(
         return None;
     }
     let d = off - o2;
+    // The re-read's normalized location is `(rq, base + d)`; when that
+    // is the querying load's own `(r, off)` the "forwarding" clones the
+    // load onto itself — no bytes are saved, and the rewrite starves the
+    // narrow-extraction branch behind it (brotli's histogram compaction
+    // reloaded idx1/idx2 out of the wide pair copy it sat in).
+    if rq == r && base.wrapping_add(d) == off {
+        return None;
+    }
     // `q`'s own normalization already carries `oq` — the emitted
     // `load (q, off)` covers only the field offset plus the byte delta.
     let offset = i32::try_from(i64::from(i32::from(qo)).checked_add(d)?).ok()?;
@@ -2101,6 +2109,22 @@ fn transfer(
                     if let Some(rw) = rw.as_deref_mut() {
                         rw.push((i, Fwd::V(v)));
                     }
+                } else if *NARROW
+                    && *NARROWFIRST
+                    && ty.is_int()
+                    && !ty.is_vector()
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some((v, shift)) = narrow_src(func, av, r, off, ty.bytes())
+                {
+                    // Extraction before re-reading: when both apply (a
+                    // `store (load s)` covers the location) the register
+                    // halving is strictly better than the copy-source
+                    // load srccopy would emit — brotli's compaction loop
+                    // kept reloading `pairs[i].idx1/idx2` out of memory
+                    // although the wide pair copy holding them was in a
+                    // register already. (Opt-in, see `NARROWFIRST`.)
+                    rw.push((i, Fwd::Narrow { v, shift, mty: ty, signed: false }));
+                    av.insert(loc, res);
                 } else if *SRCCOPY
                     && rw.is_some()
                     && let Some((addr, offset, flags)) = {
@@ -2115,11 +2139,14 @@ fn transfer(
                     ));
                     av.insert(loc, res);
                 } else if *NARROW
+                    && !*NARROWFIRST
                     && ty.is_int()
                     && !ty.is_vector()
                     && let Some(rw) = rw.as_deref_mut()
                     && let Some((v, shift)) = narrow_src(func, av, r, off, ty.bytes())
                 {
+                    // Default order: extraction only where the copy-source
+                    // re-read cannot answer.
                     rw.push((i, Fwd::Narrow { v, shift, mty: ty, signed: false }));
                     av.insert(loc, res);
                 } else if let Some(s) = rw
@@ -2986,6 +3013,18 @@ static NARROW: std::sync::LazyLock<bool> =
 /// forwarding through a stack round-trip.
 static SRCCOPY: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_SRCCOPY", "1"));
+
+/// `PLIRON_LOADFWD_NARROWFIRST=1` (opt-in): try narrow extraction before
+/// the copy-source re-read in the plain-load arm. Narrow-first is strictly
+/// better code when both apply (the register halving beats the reload),
+/// but it is NOT the default: with it on, `tests/neonpair` `addp16`
+/// miscompiles (the scalar-model lane loads of the u16 arrays, all
+/// `load.i16` of copy slots, forward into extraction and the `want`
+/// output collapses to zero — first mismatching step `vecslotfwd` in the
+/// diffcheck pipeline; mechanism not yet root-caused, possibly a latent
+/// narrow-forwarding soundness bug the srccopy-first order was masking).
+static NARROWFIRST: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_NARROWFIRST", "1"));
 
 /// `PLIRON_LOADPRE_CARRY=1`: loop-carried PRE. At a merge, a missing pred
 /// that the merge dominates and that preserves the location all the way

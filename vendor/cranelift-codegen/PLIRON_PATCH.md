@@ -1780,12 +1780,14 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     `invert_cond_br` / `uncond_br_target` (`machinst/mod.rs`, x64 and
     aarch64 impls). Safety: E must be a single `jmp` with no params and
     no non-edit items, not an indirect-branch target, not already
-    merged; `edgehoist_demanded` walks the other successor and its
-    successors (bounded, 8 blocks, per-block use-before-def) collecting
-    every location read at entry — a hoisted `to` colliding, or a
-    live-in value bound to a successor param that can't be named
-    locally, rejects the candidate; a `to` colliding with a preg the
-    branch itself reads (aarch64 cbz/tbz) also rejects. E merges away
+    merged; `edgehoist_clobbers` runs a bounded forward may-liveness scan
+    over the physical locations written by the hoisted edits. A use before
+    a rewrite on any exit path rejects the candidate. Because the scan is
+    over locations rather than vregs, a live-in value forwarded to a
+    successor param needs no special bailout: an edge move names the
+    location when one exists, and otherwise source and param locations
+    agree at the eventual use. A `to` colliding with a preg the branch
+    itself reads (aarch64 cbz/tbz) also rejects. E merges away
     only when physically adjacent AND single-CFG-pred AND free of
     EDGEMERGE/BJALIAS duplicates (`canon_dups`) — a dedup'd edge block
     shares E's label, so merging E would route the dup's preds to H
@@ -2855,3 +2857,23 @@ constants stay free remats, so the exception in `maybe_remat_arg` for
 loops containing a call (the clone costs one instruction, a reload of
 the spilled vreg costs one too) now also compares materialization cost
 against the one-instruction reload.
+
+## `PLIRON_AMODEISUB` (aarch64, opt-in `=1`): `isub` base folding into load/store offsets
+
+`src/isa/aarch64/inst.isle` (amode rule 1 next to the `iadd` fold) and
+`src/isa/aarch64/lower/isle.rs` (`amode_isub_offset`): a load or store
+through `(isub base, K)` with instruction offset `off` folds to
+`[base + (off - K)]` when the result still encodes (the same
+`amode_fold_ok` simm9/scaled-uimm12 test the `iadd` fold uses — negative
+outcomes are the point: `ldur`/`stur` simm9 reaches -256..255). This is
+the mirror image of the post-index sweep's ONEWB writeback: ivsr
+strength-reduces a struct-copy loop onto a pointer IV stepped by the
+copy width, the sweep makes the wide access post-indexed, and the
+out-of-scan uses that LLVM addresses as negative-offset `ldur`
+(`[x6, #-12]`) were materializing `sub x0, x6, #0x10` per iteration
+instead. brotli-7.0.0 `BrotliHistogramCombine`'s compaction loop
+(cluster.rs:202), rust-compression exact-count validation with
+`PLIRON_AMODEISUB=1` (2026-11-28): BrotliHistogramCombine +252k ->
++173.4k (-78.6k executed instructions vs LLVM), total x1.031 -> x1.029;
+regex/rust-json/rust-html-rewriter unchanged. Regression tests:
+`pliron-clif-opt/tests/amodeisub.rs`.

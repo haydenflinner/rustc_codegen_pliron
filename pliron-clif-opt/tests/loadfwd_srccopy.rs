@@ -100,7 +100,33 @@ block0(v0: i64):
     let text = f.display().to_string();
     // Byte 3 of the copy is source byte 3 — `load.i8 v10+3`. The
     // `base+d` form emitted `v10+19`: 16 bytes past the field.
+    // (Extraction-first is the `PLIRON_LOADFWD_NARROWFIRST` opt-in: it
+    // is not the default — see the `NARROWFIRST` comment in loadfwd.rs.)
     assert!(text.contains("v10+3"), "expected source re-read at v10+3:\n{text}");
+}
+
+/// The `copy_src` offset math survives only where extraction can't
+/// answer: a type-punned float re-read of an integer copy. Byte 4..8
+/// of the copy is the source's second word — `load.f32 v10+4`; the
+/// `base+d` form emitted `v10+20`: 16 bytes past the field.
+#[test]
+fn copy_src_float_reoffset() {
+    unsafe { std::env::set_var("PLIRON_LOADFWD_SRCCOPY", "1") };
+    let src = "function %t(i64) -> f32 {
+    ss0 = explicit_slot 8
+block0(v0: i64):
+    v9 = iconst.i64 16
+    v10 = iadd v0, v9  ; v9 = 16
+    v3 = load.i64 notrap v10
+    v1 = stack_addr.i64 ss0
+    store.i64 notrap v3, v1
+    v4 = load.f32 notrap v1+4
+    return v4
+}";
+    let (before, f) = run(src);
+    let f = checked(before, f);
+    let text = f.display().to_string();
+    assert!(text.contains("v10+4"), "expected source re-read at v10+4:\n{text}");
 }
 
 /// Same shape with the byte loads the brotli `sub_match!` buffers emit:
