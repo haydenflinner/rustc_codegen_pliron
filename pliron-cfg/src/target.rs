@@ -171,6 +171,30 @@ impl Target {
         self.is_aarch64()
     }
 
+    /// An immediate offset of `off` bytes on a load or store of
+    /// `access_bytes` bytes still encodes in the instruction's addressing
+    /// mode (no separate add materializes). x64 takes any 32-bit
+    /// displacement; aarch64 the unscaled signed 9-bit window or a
+    /// scaled unsigned 12-bit multiple of the access size; everything
+    /// else the conservative intersection. False on wasm32, whose memarg
+    /// is an unsigned non-wrapping addend of unbounded width (the pass
+    /// that asks — `memrebase` — is a register-pressure rewrite and does
+    /// not run there at all). Uses: `memrebase` (a rebased access keeps
+    /// its one-instruction form).
+    pub const fn amode_offset_fits(&self, access_bytes: u32, off: i64) -> bool {
+        match self.arch {
+            Arch::Wasm32 => false,
+            Arch::X86_64 => off >= -0x8000_0000 && off < 0x8000_0000,
+            _ => {
+                if off >= -256 && off <= 255 {
+                    return true;
+                }
+                let s = access_bytes as i64;
+                s > 0 && off >= 0 && off % s == 0 && off <= 4095 * s
+            }
+        }
+    }
+
     /// Narrow integers (`i8`/`i16`) are kept zero-extended in their
     /// container: the emitter masks after every narrow add, subtract,
     /// multiply and shift, so a narrow value's extension is free and its

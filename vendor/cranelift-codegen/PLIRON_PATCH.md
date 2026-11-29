@@ -2937,3 +2937,63 @@ regalloc spills the loop-spanning vreg — see `target/nm-report.md`; the
 knob stays opt-in until the regalloc side lands. Regression test:
 `pliron-clif-opt/tests/elabkeep_sym.rs`. `PLIRON_ELABKEEP_DEBUG=1` traces
 the keep walk.
+
+Discrimination (session ed, `target/ed-report.md`): the uncapped keep
+committed a register across every loop in the nest — eight levels in
+inflate's `decompress`, including the 3000-instruction main loop — and the
+hot paths spilled for it (`decompress` +51k, `serialize_str` +79k,
+`utf8_valid_up_to` +43k exact). `=1` now discriminates: the walk vetoes
+the keep entirely when any loop in the insert block's nest is bigger than
+`PLIRON_ELABKEEP_SYMLIM` (default 256) incoming instructions, counted once
+per egraph round before pure instructions leave the layout. It is
+all-or-nothing because a partial escape measured worse than both extremes
+(the def lands in a bigger loop's body: live across its hot paths AND
+still re-materialized per outer iteration — `decompress` 529k vs 424k
+baseline / 475k vacuous); a nest of small loops only bounds the pressure
+by construction, and a value used inside a big loop is almost always
+nested in one in these programs. `=2` is the vacuous pre-discrimination
+behavior for comparison.
+
+Second gate, `PLIRON_ELABKEEP_SYMU` (default 2): the keep also vetoes when
+the incoming function uses the materialization's result in fewer than this
+many distinct blocks. One use position sinks to at most one
+re-materialization per iteration, so a single-use keep's upside is
+marginal even before pressure — serde's escape scan indexes its table in
+one place and its keep measured net-negative even in a small nest
+(`serialize_str` +78k, both gates off vs on), while the brotli win indexes
+in two scan arms per iteration. Measured end-to-end (exact counts,
+aarch64-musl callgrind, SYMLIM=256 + SYMU=2 vs baseline): compression
+−60.7k (estbc −60k captured in full, `decompress` exactly baseline), json
+−0.6k noise (was +77k vacuous), html +0.02k noise (was +30k), regex noise.
+Regression tests: the scan shape plus
+`big_use_loop_vetoes_keep`/`padded_scan_control_keep_fires` in
+`pliron-clif-opt/tests/elabkeep_sym.rs` (the veto test fails under `=2`).
+
+## `PLIRON_AMODEMAT=1` (opt-in): keep a materialized `iadd`/`isub` out of the amode fold (2026-11-29)
+
+`src/machinst/lower.rs` (`Lower::has_non_amode_use` exposes the
+`value_non_amode_use` scan added for AMODESHARE), `src/isa/aarch64/lower/isle.rs`
+(`amode_no_fold_imm`), `src/isa/aarch64/inst.isle` (the two `iadd`+iconst
+amode-fold rules and the `isub` one): folding the constant of a base
+`iadd x, K` into the access offset is only free when the sum is nothing
+but addresses. When the sum materializes in a register anyway — a
+non-amode use (compare, arithmetic, branch argument) forces it — the
+fold saves no instruction and only lengthens `x`'s live range. In a
+stepped-cursor loop that is exactly the recurrence-copy force:
+`w = p + 1` is the recurrence step (live to the back edge regardless),
+a rotated read `ldrb [p, #1]` keeps the pre-update cursor alive past
+the step, and the allocator bridges the back edge with a per-iteration
+`mov` (`compress_inner`'s byte loop, 59.5k executions per run,
+`target/bc-report.md`). With the knob the fold is refused when (a) the
+sum has a non-amode use and (b) the access's own offset already encodes
+— when it does not, the fold is the only cheap path (a `p + 4096` base
+accessed at `+3000` encodes only as the merged `+7096`) and blocking it
+would materialize an offset add per access. The companion CLIF step is
+`memrebase` (`pliron-clif-opt/src/rebase.rs`), which rewrites the
+dominated accesses onto the step in the first place; neither half
+changes codegen alone on the census loop (the CLIF rewrite is exactly
+undone by the fold; the fold-block alone leaves the read on the
+pre-update cursor), together they remove the copy: exact
+aarch64-linux-musl counts for rust-compression −59,814 instructions
+program-wide, `compress_inner` −59,498 of them. Regression tests:
+`pliron-clif-opt/tests/memrebase.rs`.

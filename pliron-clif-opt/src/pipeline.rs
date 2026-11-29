@@ -3576,6 +3576,20 @@ fn s_rebase(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_memrebase(p: &mut Pipe, an: &mut Analysis) -> usize {
+    // The equality-test rewrite is sub-gated: exact counts in
+    // rust-compression are a wash (decompress and the Huffman tree
+    // builder gain a little, the zopfli hash walk loses more —
+    // `target/au-report.md`), so it stays measurement infrastructure
+    // until the counted-loop shapes it needs actually fire.
+    let cmp = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_MEMREBASE_CMP", "1"));
+    let k = rebase::run_mem_opts(&mut p.clctx.func, an, p.target, *cmp);
+    if k > 0 && p.dump {
+        p.dump("memrebase");
+    }
+    k
+}
+
 // Edges into a block that only re-tests a condition the edge decides —
 // see `brthread`.
 fn s_brthread(p: &mut Pipe, an: &mut Analysis) -> usize {
@@ -4888,6 +4902,17 @@ fn s_stmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
 fn s_cmpmerge(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = cmpmerge::run(&mut p.clctx.func, an);
     p.stats.merged += k;
+    k
+}
+
+fn s_orcmp(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = orcmp::run(&mut p.clctx.func, an);
+    if k > 0 {
+        p.stats.merged += k;
+        if p.dump {
+            p.dump("orcmp");
+        }
+    }
     k
 }
 
@@ -6405,6 +6430,15 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // a wide-compare fast path on the edge into the first compare
         // block. After ldmerge2 — the same late trees are done.
         step("cmpmerge", "cmpmerge", Gate::OptIn("PLIRON_CMPMERGE"), s_cmpmerge),
+        // Short-circuit compare chains (`brif icmp, T(args), next` xN
+        // with identical exit edges) merge into one block computing
+        // the bor/band of the compares, so aarch64 emits
+        // `cmp; ccmp; …; b.cc` — compression's scan loops. After
+        // cmpmerge: both consume late compare chains, and cmpmerge's
+        // wide-compare fast paths are the better rewrite where they
+        // apply. Opt-in: `PLIRON_ORCMP=1`.
+        step("orcmp", "orcmp", Gate::OptIn("PLIRON_ORCMP"), s_orcmp)
+            .needs(shape::CONDBR),
         // Cold tails identical modulo iconst immediates (error
         // constructions after unrolls) share one param'd copy; each
         // member keeps its block and shrinks to `iconsts; jump M(args)`.
@@ -6512,6 +6546,16 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // mutating step: a later GVN would fold the per-edge copies back
         // into the shared def they came from.
         step("argtail", "argtail", Gate::OptIn("PLIRON_ARGTAIL"), s_argtail).needs(shape::LOOPS),
+        // Memory accesses a rotated loop still reads through the
+        // pre-update cursor re-base onto the recurrence step they are
+        // dominated by (`uload8 p+1` -> `uload8 w+0`), so the pre-update
+        // param dies at the step and the back-edge copy coalesces
+        // (compress_inner's 59.5k-exec `mov x5, x8`). Opt-in:
+        // `PLIRON_MEMREBASE=1`. After argtail: both reshape back-edge
+        // live ranges, and argtail's per-edge copies should settle first.
+        step("memrebase", "memrebase", Gate::OptIn("PLIRON_MEMREBASE"), s_memrebase)
+            .needs(shape::LOOPS | shape::MEM),
+
         // armmerge's `change_to_alias` and the late edge/thread steps
         // leave uniform-input params (every in-edge arg resolving to one
         // root — StdoutLock's write dispatch feeding v750/v778/v142/v143

@@ -48,6 +48,7 @@ pub mod brthread;
 pub mod joincmp;
 pub mod mergethread;
 pub mod cmpmerge;
+pub mod orcmp;
 pub mod selset;
 pub mod selxor;
 pub mod commute;
