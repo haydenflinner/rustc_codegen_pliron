@@ -244,6 +244,211 @@ fn size_limit<'tcx>(tcx: TyCtxt<'tcx>) -> usize {
         )
 }
 
+/// Crate-wide mono-item facts shared by every CGU's copy analysis.
+///
+/// One rustc process compiles one crate with one `TyCtxt` (the same
+/// assumption as `devirt`'s static instance tables), so the interned
+/// rustc values are stored with their lifetime erased and only read back
+/// under the caller's `'tcx`. Building the table walks the crate's
+/// mono-item use closure once; the per-CGU fixpoint then operates on dense
+/// `u32` item ids instead of re-hashing `MonoItem`/`InstanceKind` for
+/// every membership test in every CGU.
+struct MonoTable<'tcx> {
+    ids: FxHashMap<MonoItem<'tcx>, u32>,
+    items: Vec<MonoItem<'tcx>>,
+    /// Item ids of each CGU, in the CGU's own `items()` iteration order.
+    cgu_items: Vec<Vec<u32>>,
+    /// Item-index-major CGU membership bitmatrix, `stride` words per item.
+    stride: usize,
+    membership: Vec<u64>,
+    inlined: Vec<bool>,
+    externs: Vec<bool>,
+    needs_body: Vec<bool>,
+    size: Vec<usize>,
+    used: Vec<Option<Vec<u32>>>,
+    copyable_limit: Vec<std::sync::OnceLock<bool>>,
+    copyable_max: Vec<std::sync::OnceLock<bool>>,
+    limit: usize,
+}
+
+impl<'tcx> MonoTable<'tcx> {
+    fn id(&self, item: MonoItem<'tcx>) -> u32 {
+        *self.ids.get(&item).expect("xcgu mono item outside the use-closure table")
+    }
+
+    fn item(&self, id: u32) -> MonoItem<'tcx> {
+        self.items[id as usize]
+    }
+
+    fn fn_inst(&self, id: u32) -> Option<Instance<'tcx>> {
+        match self.item(id) {
+            MonoItem::Fn(inst) => Some(inst),
+            _ => None,
+        }
+    }
+
+    fn member(&self, id: u32, cgu: usize) -> bool {
+        let bit = id as usize * self.stride + cgu / 64;
+        (self.membership[bit] >> (cgu % 64)) & 1 != 0
+    }
+
+    fn used(&self, id: u32) -> Option<&[u32]> {
+        self.used[id as usize].as_deref()
+    }
+
+    fn copyable(&self, tcx: TyCtxt<'tcx>, id: u32, limit: usize) -> bool {
+        let Some(inst) = self.fn_inst(id) else { return false };
+        if limit == self.limit {
+            *self.copyable_limit[id as usize].get_or_init(|| copyable(tcx, inst, limit))
+        } else if limit == usize::MAX {
+            *self.copyable_max[id as usize].get_or_init(|| copyable(tcx, inst, limit))
+        } else {
+            copyable(tcx, inst, limit)
+        }
+    }
+}
+
+struct MonoTableBuilder<'tcx> {
+    ids: FxHashMap<MonoItem<'tcx>, u32>,
+    items: Vec<MonoItem<'tcx>>,
+    cgu_items: Vec<Vec<u32>>,
+    stride: usize,
+    membership: Vec<u64>,
+    in_partition: Vec<bool>,
+    inlined: Vec<bool>,
+    external_link: Vec<bool>,
+    used: Vec<Option<Vec<u32>>>,
+}
+
+impl<'tcx> MonoTableBuilder<'tcx> {
+    fn intern(&mut self, item: MonoItem<'tcx>) -> u32 {
+        if let Some(&id) = self.ids.get(&item) {
+            return id;
+        }
+        let id = self.items.len() as u32;
+        self.items.push(item);
+        self.ids.insert(item, id);
+        self.membership.resize(self.membership.len() + self.stride, 0);
+        self.in_partition.push(false);
+        self.inlined.push(false);
+        self.external_link.push(false);
+        self.used.push(None);
+        id
+    }
+
+    fn set_member(&mut self, id: u32, cgu: usize) {
+        let bit = id as usize * self.stride + cgu / 64;
+        self.membership[bit] |= 1u64 << (cgu % 64);
+    }
+}
+
+fn build_mono_table<'tcx>(tcx: TyCtxt<'tcx>) -> MonoTable<'tcx> {
+    let parts = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let stride = parts.len().div_ceil(64);
+    let mut b = MonoTableBuilder {
+        ids: FxHashMap::default(),
+        items: Vec::new(),
+        cgu_items: vec![Vec::new(); parts.len()],
+        stride,
+        membership: Vec::new(),
+        in_partition: Vec::new(),
+        inlined: Vec::new(),
+        external_link: Vec::new(),
+        used: Vec::new(),
+    };
+    for (pi, p) in parts.iter().enumerate() {
+        for (&item, data) in p.items() {
+            let id = b.intern(item);
+            b.set_member(id, pi);
+            b.cgu_items[pi].push(id);
+            b.in_partition[id as usize] = true;
+            b.inlined[id as usize] |= data.inlined;
+            b.external_link[id as usize] |= matches!(data.linkage, Linkage::External);
+        }
+    }
+    // Profiled indirect-call targets can include a dependency function
+    // instantiated locally; it need not occur in this crate's partition or
+    // in any direct-use list. Seed those instances so they are interned
+    // before the use-closure walk too.
+    crate::devirt::bodies(tcx).for_each_instance(|inst| {
+        b.intern(MonoItem::Fn(inst));
+    });
+    // Intern the transitive mono-item use closure once. `used` itself is a
+    // rustc query, but converting its items here keeps the per-CGU analysis
+    // from repeating both the query-key traffic and the structural hashing.
+    let mut qi = 0;
+    while qi < b.items.len() {
+        let item = b.items[qi];
+        if let MonoItem::Fn(inst) = item
+            && let Some(us) = used(tcx, inst)
+        {
+            let mut ids = Vec::with_capacity(us.len());
+            for u in us {
+                ids.push(b.intern(u.node));
+            }
+            b.used[qi] = Some(ids);
+        }
+        qi += 1;
+    }
+    let dep = dep_promoted(tcx);
+    let n = b.items.len();
+    let mut externs = vec![false; n];
+    let mut needs = vec![false; n];
+    let mut size = vec![0; n];
+    for (id, &item) in b.items.iter().enumerate() {
+        let promoted = matches!(item, MonoItem::Fn(i) if dep.contains(tcx.symbol_name(i).name));
+        externs[id] = b.in_partition[id] && (b.external_link[id] || promoted);
+        needs[id] = needs_body(tcx, &item);
+        if let MonoItem::Fn(inst) = item {
+            size[id] = tcx.size_estimate(inst);
+        }
+    }
+    MonoTable {
+        ids: b.ids,
+        items: b.items,
+        cgu_items: b.cgu_items,
+        stride,
+        membership: b.membership,
+        inlined: b.inlined,
+        externs,
+        needs_body: needs,
+        size,
+        used: b.used,
+        copyable_limit: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+        copyable_max: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+        limit: size_limit(tcx),
+    }
+}
+
+fn mono_table<'tcx>(tcx: TyCtxt<'tcx>) -> &'tcx MonoTable<'tcx> {
+    static T: std::sync::OnceLock<MonoTable<'static>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| unsafe {
+        std::mem::transmute::<MonoTable<'tcx>, MonoTable<'static>>(build_mono_table(tcx))
+    });
+    unsafe { std::mem::transmute::<&'static MonoTable<'static>, &'tcx MonoTable<'tcx>>(t) }
+}
+
+fn bitset_new(len: usize) -> Vec<u64> {
+    vec![0; len.div_ceil(64)]
+}
+
+fn bitset_contains(bits: &[u64], id: u32) -> bool {
+    (bits[id as usize / 64] >> (id as usize % 64)) & 1 != 0
+}
+
+/// Insert `id`; returns whether it was newly inserted.
+fn bitset_insert(bits: &mut [u64], id: u32) -> bool {
+    let w = id as usize / 64;
+    let m = 1u64 << (id as usize % 64);
+    let had = bits[w] & m != 0;
+    bits[w] |= m;
+    !had
+}
+
+fn bitset_remove(bits: &mut [u64], id: u32) {
+    bits[id as usize / 64] &= !(1u64 << (id as usize % 64));
+}
+
 /// `PLIRON_XCGU_PROMOTE` (default `cold`): symbols of Internal fns defined in exactly
 /// one CGU (not local copies) that some copyable fn calls but that can't
 /// be copied themselves (too big, `#[cold]` chains, ...). Their home CGU
@@ -561,10 +766,6 @@ pub fn degraded<'tcx>(
     })
 }
 
-fn is_promoted<'tcx>(tcx: TyCtxt<'tcx>, m: &MonoItem<'tcx>) -> bool {
-    matches!(m, MonoItem::Fn(i) if dep_promoted(tcx).contains(tcx.symbol_name(*i).name))
-}
-
 /// Instances from other CGUs to define here as internal copies.
 // r[impl par.xcgu.copy]
 pub fn copies<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Instance<'tcx>> {
@@ -768,7 +969,6 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     let depth = crate::env_get("PLIRON_XCGU_DEPTH")
         .and_then(|s| s.parse().ok())
         .unwrap_or(8usize);
-    let ours = cgu.items();
     let parts = tcx.collect_and_partition_mono_items(()).codegen_units;
     // Indirect-call promotion (profile-use build): the profiled targets
     // of a function's indirect-call sites are candidates like its direct
@@ -789,32 +989,31 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     // item count (`PLIRON_XCGU_CAP` overrides; 0 would take none).
     let cap = pliron_cfg::pgo_knob("PLIRON_XCGU_CAP", "100000")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(ours.len());
+        .unwrap_or(cgu.items().len());
     let why = crate::env_get("PLIRON_STATS_XCGU");
+    let x = mono_table(tcx);
+    let nitems = x.items.len();
+    let cg = parts
+        .iter()
+        .position(|p| p.name() == cgu.name())
+        .expect("codegen unit missing from mono-item partition");
+    let in_ours = |id: u32| x.member(id, cg);
     // Size-rejected candidates are otherwise invisible: they never reach
     // `remaining`, so neither `xcgu reject` (fixpoint) nor `xcgu nocopy`
     // (emit) ever names them.
-    let size_report = |c: Instance<'tcx>| {
+    let size_report = |id: u32| {
         if let Some(w) = &why
-            && !copyable(tcx, c, limit)
+            && !x.copyable(tcx, id, limit)
+            && let Some(c) = x.fn_inst(id)
             && with_no_trimmed_paths!(c.to_string()).contains(*w)
             && pliron_cfg::tracing_on()
         {
             tracing::info!(target: "pliron::stats", "xcgu toobig {}: {}",
                 with_no_trimmed_paths!(c.to_string()),
-                tcx.size_estimate(c)
+                x.size[id as usize]
             );
         }
     };
-    let inlined: FxHashSet<MonoItem<'tcx>> = parts
-        .iter()
-        .flat_map(|other| {
-            other
-                .items()
-                .iter()
-                .filter_map(|(&item, data)| data.inlined.then_some(item))
-        })
-        .collect();
     // `PLIRON_XCGU_INLINED` (default on): `inlined=true` deps ignore the
     // size cap. rustc's partitioning already duplicates an inlined body
     // into every CGU that wants it — the cap is what stops *this* CGU's
@@ -822,29 +1021,30 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     // the native 50: `hash_one` never covered, so hashmap's probe loop
     // kept `bl hash_one` twice a lookup).
     let inl_size = crate::env_is("PLIRON_XCGU_INLINED", "1");
-    let mut direct: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
-    let mut frontier = Vec::new();
-    for item in ours.keys() {
-        let MonoItem::Fn(inst) = *item else {
+    let mut direct = bitset_new(nitems);
+    let mut frontier: Vec<u32> = Vec::new();
+    let mut frontier_set = bitset_new(nitems);
+    for &oid in &x.cgu_items[cg] {
+        let Some(inst) = x.fn_inst(oid) else {
             continue;
         };
-        let us = used(tcx, inst);
+        let us = x.used(oid);
         if why.is_some() && us.is_none() && pliron_cfg::tracing_on() {
             tracing::info!(target: "pliron::stats",
                 "xcgu: used() failed for {}", with_no_trimmed_paths!(inst.to_string()));
         }
-        for u in us.unwrap_or(&[]) {
+        for &u in us.unwrap_or(&[]) {
             if let Some(w) = &why
-                && let MonoItem::Fn(c) = u.node
-                && !ours.contains_key(&u.node)
+                && let Some(c) = x.fn_inst(u)
+                && !in_ours(u)
                 && with_no_trimmed_paths!(c.to_string()).contains(*w)
             {
                 tracing::info!(target: "pliron::stats",
                     "xcgu cand {} in {}: copyable={} size={}",
                     with_no_trimmed_paths!(c.to_string()),
                     cgu.name(),
-                    copyable(tcx, c, limit),
-                    tcx.size_estimate(c));
+                    x.copyable(tcx, u, limit),
+                    x.size[u as usize]);
             }
             if let Some(w) = crate::env_get("PLIRON_STATS_XCGU_CALLER").as_deref()
                 && with_no_trimmed_paths!(inst.to_string()).contains(w)
@@ -853,69 +1053,54 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
                     "xcgu dep {} in {} -> {} (ours={})",
                     with_no_trimmed_paths!(inst.to_string()),
                     cgu.name(),
-                    with_no_trimmed_paths!(u.node.to_string()),
-                    ours.contains_key(&u.node));
+                    with_no_trimmed_paths!(x.item(u).to_string()),
+                    in_ours(u));
             }
-            if direct.insert(u.node)
-                && let MonoItem::Fn(c) = u.node
-                && !ours.contains_key(&u.node)
+            if bitset_insert(&mut direct, u)
+                && x.fn_inst(u).is_some()
+                && !in_ours(u)
             {
-                size_report(c);
-                if copyable(tcx, c, limit)
-                    || (inl_size
-                        && inlined.contains(&u.node)
-                        && copyable(tcx, c, usize::MAX))
+                size_report(u);
+                if x.copyable(tcx, u, limit)
+                    || (inl_size && x.inlined[u as usize] && x.copyable(tcx, u, usize::MAX))
                 {
-                    frontier.push(c);
+                    frontier.push(u);
+                    bitset_insert(&mut frontier_set, u);
                 }
             }
         }
     }
     let icp_ok = |name: &str, t: Instance<'tcx>| {
-        let m = MonoItem::Fn(t);
+        let id = x.id(MonoItem::Fn(t));
         let ok = copyable_as(tcx, t, limit, Some(name))
-            || (inl_size && inlined.contains(&m) && copyable(tcx, t, usize::MAX));
+            || (inl_size && x.inlined[id as usize] && x.copyable(tcx, id, usize::MAX));
         if let Some(w) = &why
             && with_no_trimmed_paths!(t.to_string()).contains(*w)
             && pliron_cfg::tracing_on()
         {
             tracing::info!(target: "pliron::stats", "xcgu icp cand {} in {}: copyable={ok} size={}",
-                with_no_trimmed_paths!(t.to_string()), cgu.name(), tcx.size_estimate(t));
+                with_no_trimmed_paths!(t.to_string()), cgu.name(), x.size[id as usize]);
         }
         ok
     };
     if let Some(targets) = icp {
-        for item in ours.keys() {
-            let MonoItem::Fn(inst) = *item else { continue };
+        for &oid in &x.cgu_items[cg] {
+            let Some(inst) = x.fn_inst(oid) else { continue };
             for (name, t) in targets.wanted_by(tcx, inst) {
-                if !ours.contains_key(&MonoItem::Fn(t)) && !frontier.contains(&t) && icp_ok(name, t) {
-                    frontier.push(t);
+                let id = x.id(MonoItem::Fn(t));
+                if !in_ours(id) && !bitset_contains(&frontier_set, id) && icp_ok(name, t) {
+                    frontier.push(id);
+                    bitset_insert(&mut frontier_set, id);
                 }
             }
         }
     }
 
-    // Items bindable without a copy: some partition emits the symbol
-    // externally. An Internal dep (e.g. `RawVecInner::deallocate` under a
-    // `RawVec::drop` copy) can only be satisfied by a copy of its own, so
-    // the frontier must descend into it even though it isn't inlined in
-    // its home CGU — otherwise the dep is unreachable and the parent's
-    // copy dies in the remaining-prune below.
-    let externs: FxHashSet<MonoItem<'tcx>> = parts
-        .iter()
-        .flat_map(|other| {
-            other
-                .items()
-                .iter()
-                .filter(|(item, data)| matches!(data.linkage, Linkage::External) || is_promoted(tcx, item))
-                .map(|(&item, _)| item)
-        })
-        .collect();
     // `seen` seeds with the frontier only: items referenced by our own
     // items are NOT guaranteed-emitted elsewhere (an Internal+inlined
     // mono item can be dead-stripped in its home CGU), so they may still
     // need to become local copies themselves.
-    let mut seen: FxHashSet<MonoItem<'tcx>> = frontier.iter().map(|&c| MonoItem::Fn(c)).collect();
+    let mut seen = frontier_set.clone();
     // `PLIRON_XCGU_XDEPS=1`: also descend into external deps of copies.
     // A copy emitted in a CGU whose caller binds a local copy instead of
     // the home definition keeps its `visible` deps as out-of-line calls,
@@ -923,9 +1108,7 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     // CGU; the home CGU's own copy inlines them. Making the external deps
     // copies too closes that gap at the cost of more emit.
     let xdeps = crate::env_is("PLIRON_XCGU_XDEPS", "1");
-    let mut candidates = Vec::new();
-    let mut refs: FxHashMap<Instance<'tcx>, &[Spanned<MonoItem<'tcx>>]> = FxHashMap::default();
-    let mut needed: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+    let mut candidates: Vec<u32> = Vec::new();
     // `PLIRON_XCGU_GLUEDEPTH` (default on, `=0` off): drop glue does not
     // spend descent depth. Glue calls glue along the type's structure,
     // one mono item per level, and a closure that captures a closure that
@@ -952,46 +1135,43 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
         let mut wi = 0;
         while let Some(&c) = work.get(wi) {
             wi += 1;
-            let Some(us) = used(tcx, c) else {
+            let Some(us) = x.used(c) else {
                 continue;
             };
-            refs.insert(c, us);
             candidates.push(c);
+            let cinst = x.fn_inst(c).expect("xcgu candidate is not a function");
             // A copy brings its indirect-call sites along.
             if let Some(targets) = icp {
-                for (name, t) in targets.wanted_by(tcx, c) {
-                    let m = MonoItem::Fn(t);
-                    if !ours.contains_key(&m) && !seen.contains(&m) && icp_ok(name, t) {
-                        seen.insert(m);
-                        next.push(t);
+                for (name, t) in targets.wanted_by(tcx, cinst) {
+                    let id = x.id(MonoItem::Fn(t));
+                    if !in_ours(id) && !bitset_contains(&seen, id) && icp_ok(name, t) {
+                        bitset_insert(&mut seen, id);
+                        next.push(id);
                     }
                 }
             }
-            for u in us {
-                if !ours.contains_key(&u.node) {
-                    needed.insert(u.node);
-                }
+            for &u in us {
                 // A non-external dep can't bind to another CGU's symbol at
                 // all — it needs a local copy. External deps resolve fine
                 // as calls, so a private copy is only worthwhile when
                 // their home CGU inlined them (the ThinLTO-import shape).
-                if let MonoItem::Fn(c2) = u.node
-                    && !ours.contains_key(&u.node)
-                    && seen.insert(u.node)
-                    && (inlined.contains(&u.node) || !externs.contains(&u.node) || xdeps)
+                if let Some(c2) = x.fn_inst(u)
+                    && !in_ours(u)
+                    && bitset_insert(&mut seen, u)
+                    && (x.inlined[u as usize] || !x.externs[u as usize] || xdeps)
                 {
-                    size_report(c2);
-                    if copyable(tcx, c2, limit)
+                    size_report(u);
+                    if x.copyable(tcx, u, limit)
                         || (inl_size
-                            && inlined.contains(&u.node)
-                            && copyable(tcx, c2, usize::MAX))
+                            && x.inlined[u as usize]
+                            && x.copyable(tcx, u, usize::MAX))
                     {
                         // Glue under glue (or under anything) and what
                         // glue calls stay in this round.
-                        if glue_free && (is_glue(c2) || is_glue(c)) {
-                            work.push(c2);
+                        if glue_free && (is_glue(c2) || is_glue(cinst)) {
+                            work.push(u);
                         } else {
-                            next.push(c2);
+                            next.push(u);
                         }
                     }
                 }
@@ -1000,35 +1180,25 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
         frontier = next;
     }
 
-    let mut visible: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
-    if !needed.is_empty() {
-        for other in parts {
-            for m in &needed {
-                if let Some(d) = other.items().get(m)
-                    && (matches!(d.linkage, Linkage::External) || is_promoted(tcx, m))
-                {
-                    visible.insert(*m);
-                }
-            }
-        }
+    let mut remaining = bitset_new(nitems);
+    for &c in &candidates {
+        bitset_insert(&mut remaining, c);
     }
-
-    let mut remaining: FxHashSet<MonoItem<'tcx>> =
-        candidates.iter().map(|&c| MonoItem::Fn(c)).collect();
     loop {
-        let removed: Vec<(Instance<'tcx>, Vec<MonoItem<'tcx>>)> = candidates
+        let removed: Vec<(u32, Vec<u32>)> = candidates
             .iter()
             .copied()
-            .filter(|c| remaining.contains(&MonoItem::Fn(*c)))
+            .filter(|c| bitset_contains(&remaining, *c))
             .filter_map(|c| {
-                let bad: Vec<_> = refs[&c]
+                let bad: Vec<_> = x.used(c)
+                    .expect("xcgu candidate without cached used items")
                     .iter()
-                    .map(|u| u.node)
+                    .copied()
                     .filter(|m| {
-                        needs_body(tcx, m)
-                            && !ours.contains_key(m)
-                            && !visible.contains(m)
-                            && !remaining.contains(m)
+                        x.needs_body[*m as usize]
+                            && !in_ours(*m)
+                            && !x.externs[*m as usize]
+                            && !bitset_contains(&remaining, *m)
                     })
                     .collect();
                 (!bad.is_empty()).then_some((c, bad))
@@ -1038,35 +1208,37 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
             break;
         }
         for (c, bad) in removed {
-            remaining.remove(&MonoItem::Fn(c));
+            bitset_remove(&mut remaining, c);
             if let Some(w) = &why
-                && with_no_trimmed_paths!(c.to_string()).contains(*w)
+                && let Some(cinst) = x.fn_inst(c)
+                && with_no_trimmed_paths!(cinst.to_string()).contains(*w)
             {
                 let bad: Vec<String> = bad
                     .iter()
-                    .map(|u| {
+                    .map(|&u| {
+                        let um = x.item(u);
                         let home: Vec<String> = parts
                             .iter()
                             .filter_map(|p| {
                                 p.items()
-                                    .get(u)
+                                    .get(&um)
                                     .map(|d| format!("{:?}/inlined={}", d.linkage, d.inlined))
                             })
                             .collect();
-                        let kind = match u {
+                        let kind = match um {
                             MonoItem::Fn(inst) => format!("{:?}", inst.def),
                             _ => "?".into(),
                         };
                         format!(
                             "{} [{kind}] @ {:?}",
-                            with_no_trimmed_paths!(u.to_string()),
+                            with_no_trimmed_paths!(um.to_string()),
                             home
                         )
                     })
                     .collect();
                 if pliron_cfg::tracing_on() {
                     tracing::info!(target: "pliron::stats", "xcgu reject {} in {}: {:?}",
-                        with_no_trimmed_paths!(c.to_string()),
+                        with_no_trimmed_paths!(cinst.to_string()),
                         cgu.name(),
                         bad
                     )
@@ -1082,7 +1254,7 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     // candidate only together with its uncovered dep closure, so the
     // closest callees win the budget and anything cut takes its
     // referrers down with it.
-    let mut emit: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+    let mut emit = bitset_new(nitems);
     // `inlined=true` items admitted by the `PLIRON_XCGU_INLINED` size
     // exemption don't spend the cap: the partitioner already duplicates
     // them into every CGU that asks, so they aren't the unplanned extra
@@ -1108,95 +1280,118 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
         .and_then(|s| s.parse().ok())
         .unwrap_or(0usize);
     let mut charged = 0usize;
+    // Reused closure workspace: `closure_mark[id] == closure_epoch` means
+    // the item is in the current closure. This keeps membership O(1)
+    // without allocating and zeroing a hash table for every candidate.
+    let mut closure_mark = vec![0usize; nitems];
+    let mut closure_epoch = 0usize;
+    let mut closure_list: Vec<u32> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
     for &c in &candidates {
-        let m = MonoItem::Fn(c);
-        if !remaining.contains(&m) || emit.contains(&m) {
+        if !bitset_contains(&remaining, c) || bitset_contains(&emit, c) {
             continue;
         }
-        let mut closure: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
-        let mut stack = vec![m];
+        closure_epoch += 1;
+        let epoch = closure_epoch;
+        closure_list.clear();
+        stack.clear();
+        stack.push(c);
         while let Some(n) = stack.pop() {
-            // `visible` only resolves *deps* (the copy calls the external
-            // symbol) — it must not skip `m` itself: a candidate that is
+            // `externs` only resolves *deps* (the copy calls the external
+            // symbol) — it must not skip `c` itself: a candidate that is
             // External in its home CGU is exactly what a local copy is for
             // (std `hash_one` is External in cgu.0 and needed a body here
             // to inline into hashbrown's probe loop).
-            if ours.contains_key(&n)
-                || (n != m && (visible.contains(&n) || emit.contains(&n)))
-                || !needs_body(tcx, &n)
+            if in_ours(n)
+                || (n != c && (x.externs[n as usize] || bitset_contains(&emit, n)))
+                || !x.needs_body[n as usize]
             {
                 continue;
             }
-            if !remaining.contains(&n) || !closure.insert(n) {
+            if !bitset_contains(&remaining, n) || closure_mark[n as usize] == epoch {
                 continue;
             }
-            if let MonoItem::Fn(inst) = n {
-                stack.extend(refs[&inst].iter().map(|u| u.node));
+            closure_mark[n as usize] = epoch;
+            closure_list.push(n);
+            if x.fn_inst(n).is_some() {
+                stack.extend(
+                    x.used(n)
+                        .expect("xcgu remaining item without cached used items")
+                        .iter()
+                        .copied(),
+                );
             }
         }
-        let coverable = closure.iter().all(|n| match n {
-            MonoItem::Fn(inst) => refs[inst].iter().all(|u| {
-                ours.contains_key(&u.node)
-                    || visible.contains(&u.node)
-                    || emit.contains(&u.node)
-                    || closure.contains(&u.node)
-                    || !needs_body(tcx, &u.node)
-            }),
-            _ => false,
+        let in_closure = |id: u32| closure_mark[id as usize] == epoch;
+        let coverable = closure_list.iter().all(|&n| {
+            if x.fn_inst(n).is_none() {
+                return false;
+            }
+            x.used(n).expect("xcgu closure item without cached used items").iter().all(|&u| {
+                in_ours(u)
+                    || x.externs[u as usize]
+                    || bitset_contains(&emit, u)
+                    || in_closure(u)
+                    || !x.needs_body[u as usize]
+            })
         });
-        let cost = closure
+        let cost = closure_list
             .iter()
-            .filter(|n| match n {
-                MonoItem::Fn(inst) => {
-                    !(inl_size && inlined.contains(n) && !copyable(tcx, *inst, limit))
-                }
-                _ => true,
+            .filter(|&&n| {
+                !(x.fn_inst(n).is_some()
+                    && inl_size
+                    && x.inlined[n as usize]
+                    && !x.copyable(tcx, n, limit))
             })
             .count();
         let tiny = tiny_max > 0
-            && closure.iter().all(|n| match n {
-                MonoItem::Fn(inst) => tcx.size_estimate(*inst) <= tiny_max,
-                _ => false,
+            && closure_list.iter().all(|&n| {
+                x.fn_inst(n).is_some() && x.size[n as usize] <= tiny_max
             });
         if coverable && (tiny || charged + cost <= cap.saturating_add(slack)) {
             if let Some(w) = &why
-                && with_no_trimmed_paths!(c.to_string()).contains(*w)
+                && let Some(cinst) = x.fn_inst(c)
+                && with_no_trimmed_paths!(cinst.to_string()).contains(*w)
                 && pliron_cfg::tracing_on()
             {
+                let closure: Vec<MonoItem<'tcx>> = closure_list.iter().map(|&id| x.item(id)).collect();
                 tracing::info!(target: "pliron::stats", "xcgu emit {} [{:?}] in {} (+{} deps; closure={:?})",
-                    with_no_trimmed_paths!(c.to_string()),
-                    c.def,
+                    with_no_trimmed_paths!(cinst.to_string()),
+                    cinst.def,
                     cgu.name(),
-                    closure.len(),
+                    closure_list.len(),
                     closure,
                 );
             }
             charged += cost;
-            emit.extend(closure);
+            for &n in &closure_list {
+                bitset_insert(&mut emit, n);
+            }
         } else if let Some(w) = &why
-            && with_no_trimmed_paths!(c.to_string()).contains(*w)
+            && let Some(cinst) = x.fn_inst(c)
+            && with_no_trimmed_paths!(cinst.to_string()).contains(*w)
         {
             let hole: Vec<String> = if coverable {
                 vec![format!("cap: {} + {} > {}", charged, cost, cap)]
             } else {
-                closure
+                closure_list
                     .iter()
-                    .filter(|n| match n {
-                        MonoItem::Fn(inst) => !refs[inst].iter().all(|u| {
-                            ours.contains_key(&u.node)
-                                || visible.contains(&u.node)
-                                || emit.contains(&u.node)
-                                || closure.contains(&u.node)
-                                || !needs_body(tcx, &u.node)
-                        }),
-                        _ => true,
+                    .filter(|&&n| {
+                        x.fn_inst(n).is_none()
+                            || !x.used(n).expect("xcgu closure item without cached used items").iter().all(|&u| {
+                                in_ours(u)
+                                    || x.externs[u as usize]
+                                    || bitset_contains(&emit, u)
+                                    || in_closure(u)
+                                    || !x.needs_body[u as usize]
+                            })
                     })
-                    .map(|n| with_no_trimmed_paths!(n.to_string()))
+                    .map(|&n| with_no_trimmed_paths!(x.item(n).to_string()))
                     .collect()
             };
             if pliron_cfg::tracing_on() {
                 tracing::info!(target: "pliron::stats", "xcgu nocopy {} in {}: {:?}",
-                    with_no_trimmed_paths!(c.to_string()),
+                    with_no_trimmed_paths!(cinst.to_string()),
                     cgu.name(),
                     hole
                 )
@@ -1205,6 +1400,7 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     }
     candidates
         .into_iter()
-        .filter(|c| emit.contains(&MonoItem::Fn(*c)))
+        .filter(|c| bitset_contains(&emit, *c))
+        .map(|c| x.fn_inst(c).expect("xcgu emitted candidate is not a function"))
         .collect()
 }

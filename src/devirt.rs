@@ -125,6 +125,14 @@ impl Bodies {
         self.inst.is_empty()
     }
 
+    /// Every instance this table can hand out, under the caller's `'tcx`.
+    /// One rustc process compiles one crate with one `TyCtxt`: see `index`.
+    pub(crate) fn for_each_instance<'tcx>(&self, mut f: impl FnMut(Instance<'tcx>)) {
+        for &i in self.inst.values() {
+            f(unsafe { std::mem::transmute::<Instance<'static>, Instance<'tcx>>(i) });
+        }
+    }
+
     /// The instances worth a body in a CGU that holds `caller`: the
     /// profiled targets of its indirect-call sites, by profiled symbol.
     pub fn wanted_by<'tcx>(
