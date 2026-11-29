@@ -3971,19 +3971,32 @@ fn pre(
                     || op.other_side_effects()
                     || matches!(op, Opcode::AtomicLoad | Opcode::Fence) =>
                 {
-                    // `transfer`'s call arm keeps `iso` roots plus `ncc`
-                    // roots the call can't reach — retain the same set
-                    // here or `st` disagrees with `out`. Same dual
-                    // normalization as `transfer`: the classification
-                    // ran under `na0`, so both names must be in `reach`.
-                    let mut reach: FxHashSet<Root> = FxHashSet::default();
-                    for v in func.dfg.inst_values(i) {
-                        reach.insert(nm.pair(func, ps, na, v).1.0);
-                        reach.insert(nm.n0(func, ps, na0, v).0);
+                    if op.is_call() {
+                        // `transfer`'s call arm keeps `iso` roots plus `ncc`
+                        // roots the call can't reach — retain the same set
+                        // here or `st` disagrees with `out`. Same dual
+                        // normalization as `transfer`: the classification
+                        // ran under `na0`, so both names must be in `reach`.
+                        let mut reach: FxHashSet<Root> = FxHashSet::default();
+                        for v in func.dfg.inst_values(i) {
+                            reach.insert(nm.pair(func, ps, na, v).1.0);
+                            reach.insert(nm.n0(func, ps, na0, v).0);
+                        }
+                        st.retain(|&(r, _, _), _| {
+                            iso.contains(&r) || (ncc.contains(&r) && !reach.contains(&r))
+                        });
+                    } else {
+                        // A non-call memory writer is not a call: it writes
+                        // through its own explicit address operand, so the
+                        // call argument-reachability reasoning does not
+                        // apply. `istore16` of an isolated slot's bytes is
+                        // a direct write to that slot — keeping `iso` locs
+                        // across it forwarded the zero-init of neonpair's
+                        // `addp16` want array past the eight lane stores
+                        // that overwrote it. `transfer`'s catch-all wipes
+                        // everything here; `st` must agree with `out`.
+                        st.clear();
                     }
-                    st.retain(|&(r, _, _), _| {
-                        iso.contains(&r) || (ncc.contains(&r) && !reach.contains(&r))
-                    });
                     clobbered = true;
                 }
                 _ => {}
