@@ -87,6 +87,7 @@ pub mod loopdel;
 pub mod loopversion;
 pub mod loopidiom;
 pub mod lowbit;
+pub mod loopplace;
 pub mod looprot;
 pub mod loopvec;
 pub mod memspec;

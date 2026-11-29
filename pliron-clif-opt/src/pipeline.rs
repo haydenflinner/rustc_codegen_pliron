@@ -5303,6 +5303,10 @@ fn s_brhint(p: &mut Pipe, an: &mut Analysis) -> usize {
     crate::brhint::run(&mut p.clctx.func, an)
 }
 
+fn s_loopplace(p: &mut Pipe, an: &mut Analysis) -> usize {
+    crate::loopplace::run(&mut p.clctx.func, an)
+}
+
 fn s_ivexit(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::scev::exit_values(&mut p.clctx.func, an);
     if k > 0 {
@@ -6537,6 +6541,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Last: static branch hints for emission-time placement
         // (`PLIRON_PLACE=1`); nothing after this may replace a terminator.
         step("brhint", "", Gate::OptIn("PLIRON_BRHINT"), s_brhint).needs(shape::MULTI),
+        // Repair static data guesses that are unreliable inside loops;
+        // layout metadata only, so it is safe after brhint (`PLIRON_LOOPPLACE=1`).
+        step("loopplace", "", Gate::OptIn("PLIRON_LOOPPLACE"), s_loopplace).needs(shape::LOOPS),
     ]
 });
 
