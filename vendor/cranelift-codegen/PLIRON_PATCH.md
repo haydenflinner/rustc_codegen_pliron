@@ -2902,3 +2902,29 @@ memory base encoding 31 denotes SP rather than XZR. Calls, terminators
 and regalloc moves involving either input stop the scan conservatively.
 Regression tests:
 `pliron-clif-opt/tests/postidxneg.rs`.
+
+## Zero-operand symbol materializations keep their hoist (`PLIRON_ELABKEEP_SYM`, opt-in `=1`)
+
+`src/egraph/mod.rs` + `src/egraph/elaborate.rs`: `ELABKEEP`'s `orig_block`
+recording required a non-constant operand, so zero-operand instructions
+were never remembered and `keep_out_of_loop` could not apply to them;
+independently its operand-use rule breaks vacuously on an empty operand
+list, and its def-placement rule is meaningless for them once the egraph
+unions identical copies across sibling loops (the canonical copy can be
+one inside a loop even when licm hoisted every copy). A
+`symbol_value`/`func_addr`/`tls_value` the pipeline LICM hoisted out of a
+loop was thus re-materialized at its in-loop uses — on aarch64 mach-o an
+`adrp`+GOT-`ldr` per iteration per use arm (brotli
+`EstimateBitCostsForLiterals`: the `kBrotliLog2Table` base twice per
+iteration of both bit-cost scan loops, and twice per
+`CompareAndPushToQueue` call; rust-compression exact counts,
+`target/nm-report.md`). With the knob the instructions are recorded like
+any other and both vacuous rules are skipped for them (no operands whose
+live range sinking could protect; per-iteration cost is a memory load —
+never cheaper than the spill reload a kept register pays under pressure).
+Post-egraph the table base sits in both loops' preheaders, but the end-to-end
+win is currently eaten by `PLIRON_REMAT` re-materializing the GOT load when
+regalloc spills the loop-spanning vreg — see `target/nm-report.md`; the
+knob stays opt-in until the regalloc side lands. Regression test:
+`pliron-clif-opt/tests/elabkeep_sym.rs`. `PLIRON_ELABKEEP_DEBUG=1` traces
+the keep walk.

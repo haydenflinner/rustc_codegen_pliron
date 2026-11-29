@@ -732,9 +732,10 @@ fn hoists_inner(
             tracing::debug!(target: "pliron::licm", "licm?   safe={safe} writers_clobbering={nw_w}")
         };
         for &w in writers {
-            if let InstructionData::Store { args, offset, .. } = func.dfg.insts[w]
-                && clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac)
-            {
+            if !clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac) {
+                continue;
+            }
+            if let InstructionData::Store { args, offset, .. } = func.dfg.insts[w] {
                 let (r2, o2) = loadfwd::root(func, ps, na, args[1]);
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::licm", "licm?     clob {} root {r2:?} off {}",
@@ -742,7 +743,11 @@ fn hoists_inner(
                         o2.wrapping_add(i64::from(i32::from(offset)))
                     )
                 };
-            }
+            } else if pliron_cfg::tracing_on() {
+                tracing::debug!(target: "pliron::licm", "licm?     clob {} (non-store)",
+                    func.dfg.display_inst(w)
+                )
+            };
         }
     }
     safe && nw_w == 0
