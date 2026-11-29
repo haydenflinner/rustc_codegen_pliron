@@ -4070,6 +4070,14 @@ fn s_invparam(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_dupweb(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::dupweb::run(&mut p.clctx.func, an);
+    if k > 0 && p.dump {
+        p.dump("dupweb");
+    }
+    k
+}
+
 fn s_edgesel(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = edgesel::run(&mut p.clctx.func);
     if k > 0 && p.dump {
@@ -6204,6 +6212,12 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("selxor", "selxor", Gate::Env("PLIRON_SELXOR"), s_selxor),
         step("cmpcancel", "cmpcancel", Gate::Env("PLIRON_CMPCANCEL"), s_cmpcancel),
         step("invparam", "invparam", Gate::OptIn("PLIRON_INVPARAM"), s_invparam).needs(shape::LOOPS),
+        // Duplicate-param webs after the preheader chain: invparam's
+        // per-level preheaders replicate params, and a pair equal on
+        // every edge only becomes visible once the chain settles.
+        // Default off (PLIRON_DUPWEB): the corpus scan finds the exact
+        // shape almost nowhere hot — measurement instrument first.
+        step("dupweb", "dupweb", Gate::OptIn("PLIRON_DUPWEB"), s_dupweb).needs(shape::BPARAM),
         // Error/merge payloads computed in `b` but used only by one
         // `brif` edge's args (parse_only's `ParseIntError` pack on every
         // digit-validity branch) run unconditionally there — sink them

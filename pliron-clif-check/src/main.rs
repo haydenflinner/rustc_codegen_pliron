@@ -189,6 +189,7 @@ fn main() -> ExitCode {
             bad == 0
         }
         ["report", dir, out] => report_corpus(&isa, Path::new(dir), Path::new(out), &opts),
+        ["dupscan", dir] => dupscan(&isa, Path::new(dir), &opts),
         ["codegen", dir, out] => codegen_corpus(Path::new(dir), Path::new(out), &opts),
         ["xcorpus", a, b, out] => xcorpus::xcorpus(&isa, Path::new(a), Path::new(b), Path::new(out), &opts),
         ["xpair", a, b] => xcorpus::xpair(&*isa, Path::new(a), Path::new(b), &opts),
@@ -822,6 +823,136 @@ fn report_one(isa: &dyn TargetIsa, root: &Path, file: &Path, o: &Opts, steps: &s
         }
     }
     row
+}
+
+
+/// `dupscan <dir>` — pipeline every corpus file, then scan the *final*
+/// function for block-param position pairs that receive the same SSA
+/// value on incoming edges: `same`/`total` per pair with the block's
+/// loop depth. Exact pairs (same == total) are sound merge candidates
+/// webmerge missed; near pairs are diagnostic for congruence-shaped
+/// duplication. One JSON row per file on stdout.
+fn dupscan(isa: &std::sync::Arc<dyn TargetIsa>, dir: &Path, o: &Opts) -> bool {
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    use cranelift_codegen::ir::BlockArg;
+    use cranelift_codegen::loop_analysis::LoopAnalysis;
+    let mut files = Vec::new();
+    collect_clif(dir, &mut files);
+    files.sort();
+    if let Some(only) = &o.only {
+        files.retain(|f| f.file_name().unwrap_or_default().to_string_lossy().contains(only.as_str()));
+    }
+    if o.every > 1 {
+        files = files.into_iter().skip(o.offset).step_by(o.every).collect();
+    }
+    files.truncate(o.limit);
+    std::panic::set_hook(Box::new(|_| {}));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rows = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..o.jobs {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(f) = files.get(i) else { break };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (func, facts) = load(f);
+                    let after = with_pipe(&**isa, func, &facts, |p| {
+                        pipeline::run_pipeline(p);
+                        p.clctx.func.clone()
+                    });
+                    // (target, edges) — every edge with its resolved args.
+                    let mut cfg = ControlFlowGraph::new();
+                    let mut la = LoopAnalysis::new();
+                    let mut dt = cranelift_codegen::dominator_tree::DominatorTree::new();
+                    cfg.compute(&after);
+                    dt.compute(&after, &cfg);
+                    la.compute(&after, &cfg, &dt);
+                    let mut edges: std::collections::BTreeMap<Block, Vec<Vec<Option<cranelift_codegen::ir::Value>>>> = Default::default();
+                    for b in after.layout.blocks() {
+                        for i in after.layout.block_insts(b) {
+                            let dests = after.dfg.insts[i].branch_destination(
+                                &after.dfg.jump_tables,
+                                &after.dfg.exception_tables,
+                            );
+                            for bc in dests {
+                                let t = bc.block(&after.dfg.value_lists);
+                                let args: Vec<Option<cranelift_codegen::ir::Value>> = bc
+                                    .args(&after.dfg.value_lists)
+                                    .map(|a| match a {
+                                        BlockArg::Value(v) => Some(after.dfg.resolve_aliases(v)),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                edges.entry(t).or_default().push(args);
+                            }
+                        }
+                    }
+                    let mut pairs = Vec::new();
+                    for (&t, es) in &edges {
+                        let ps = after.dfg.block_params(t);
+                        if ps.len() < 2 || es.is_empty() {
+                            continue;
+                        }
+                        if es.iter().any(|a| a.len() != ps.len()) {
+                            continue;
+                        }
+                        let depth = la.loop_level(t).level();
+                        for x in 0..ps.len() {
+                            for y in (x + 1)..ps.len() {
+                                if after.dfg.value_type(ps[x]) != after.dfg.value_type(ps[y]) {
+                                    continue;
+                                }
+                                let mut same = 0usize;
+                                let mut passthru = 0usize;
+                                let mut valid = true;
+                                for a in es {
+                                    match (a[x], a[y]) {
+                                        (Some(u), Some(w)) => {
+                                            if u == w {
+                                                same += 1;
+                                            } else if (u == ps[x] || u == ps[y])
+                                                && (w == ps[x] || w == ps[y])
+                                            {
+                                                passthru += 1;
+                                            }
+                                        }
+                                        _ => {
+                                            valid = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if valid && same + passthru == es.len() && same > 0 {
+                                    pairs.push(serde_json::json!({
+                                        "block": t.index(),
+                                        "i": x, "j": y,
+                                        "ty": after.dfg.value_type(ps[x]).to_string(),
+                                        "same": same, "pass": passthru, "total": es.len(),
+                                        "depth": depth,
+                                        "exact": same == es.len(),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    serde_json::json!({
+                        "file": f.file_name().unwrap_or_default().to_string_lossy(),
+                        "pairs": pairs,
+                    })
+                }));
+                if let Ok(r) = r {
+                    rows.lock().unwrap().push(r);
+                }
+            });
+        }
+    });
+    let _ = std::panic::take_hook();
+    let mut rows = rows.into_inner().unwrap();
+    rows.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
+    for r in &rows {
+        println!("{}", serde_json::to_string(r).unwrap());
+    }
+    true
 }
 
 /// `report <dir> <out.json>` — the live-loop workhorse: every corpus
