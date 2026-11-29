@@ -187,3 +187,184 @@ fn readonly_object_rejects() {
     let k = pliron_clif_opt::loopversion::run(&mut f, &mut an, &noalias, &scoped, &nocap, &deref, &target, "t");
     assert_eq!(k, 0, "{}", f.display());
 }
+
+// The relational diagonal shape (montgomery's `z[i + j]` store): the store
+// address is `repbase + i*8 + j*8`, the dominating strict check is on `j`
+// against the zip minimum, and the chain `j < B <= n`, `n + i <= len` with
+// a machine no-wrap fact confines the store to the heap span.
+const DIAG: &str = r##"function %f(i64, i64, i64) {
+block0(v0: i64, v1: i64, v5: i64):
+    v100 = iconst.i64 0
+    jump block1(v100)
+
+block1(v2: i64):
+    v3 = icmp ult v2, v5
+    brif v3, block2, block20
+
+block2:
+    ; X = n + i, with the slice constructor's own overflow check.
+    v200 = iadd v5, v2
+    v201 = icmp ult v200, v2
+    brif v201, block30, block3
+
+block30 cold:
+    trap user250
+
+block3:
+    ; cap test 1 (the repeated spill test).
+    v10 = iconst.i64 40
+    v11 = iadd v0, v10
+    v12 = load.i64 notrap v11
+    v13 = iconst.i64 5
+    v14 = icmp uge v12, v13
+    brif v14, block4, block5
+
+block4:
+    v20 = iconst.i64 8
+    v21 = iadd v0, v20
+    v22 = load.i64 notrap v21
+    v23 = iconst.i64 16
+    v24 = iadd v0, v23
+    jump block6(v22, v24)
+
+block5:
+    v30 = iconst.i64 8
+    v31 = iadd v0, v30
+    v32 = iconst.i64 40
+    v33 = iadd v0, v32
+    jump block6(v31, v33)
+
+block6(v40: i64, v41: i64):
+    ; len = load len-field; range check X <= len dominates everything below.
+    v42 = load.i64 notrap v41
+    v43 = icmp ule v200, v42
+    brif v43, block7, block30
+
+block7:
+    ; zip minimum: la = ((sb + ((X - i) * 8)) - sb) >> 3 collapses to n.
+    v50 = iconst.i64 8
+    v51 = isub v200, v2
+    v52 = imul v51, v50
+    v53 = iadd v40, v52
+    v54 = isub v53, v40
+    v55 = iconst.i64 3
+    v56 = ushr v54, v55
+    v57 = icmp ult v56, v1
+    brif v57, block8(v56), block8(v1)
+
+block8(v60: i64):
+    ; inner loop: j in v61, dominated by the strict ult j < B continuation.
+    v61 = iconst.i64 0
+    jump block9(v61)
+
+block9(v62: i64):
+    v63 = icmp ult v62, v60
+    v70 = imul v2, v50
+    v71 = iadd v40, v70
+    v72 = imul v62, v50
+    v73 = iadd v71, v72
+    v74 = iconst.i64 0
+    v75 = select v63, v73, v74
+    brif v63, block10, block11
+
+block10:
+    v80 = iconst.i64 7
+    store v80, v75
+    v81 = iconst.i64 1
+    v82 = iadd v62, v81
+    jump block9(v82)
+
+block11:
+    ; cap test 2 (the repeated spill test, second instance).
+    v90 = iconst.i64 40
+    v91 = iadd v0, v90
+    v92 = load.i64 notrap v91
+    v93 = iconst.i64 5
+    v94 = icmp uge v92, v93
+    brif v94, block12, block13
+
+block12:
+    v95 = iconst.i64 8
+    v96 = iadd v0, v95
+    v97 = load.i64 notrap v96
+    jump block14(v97)
+
+block13:
+    v98 = iconst.i64 8
+    v99 = iadd v0, v98
+    jump block14(v99)
+
+block14(v110: i64):
+    v111 = iconst.i64 1
+    v112 = iadd v2, v111
+    jump block1(v112)
+
+block20:
+    return
+}
+"##;
+
+#[test]
+fn diagonal_store_versions() {
+    let (k, f) = run_src(DIAG);
+    assert_eq!(k, 1, "{}", f.display());
+    let text = f.display().to_string();
+    assert!(text.contains("uextend.i128"), "{text}");
+    cranelift_codegen::verify_function(&f, &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()))
+        .unwrap_or_else(|e| panic!("{e}\n{}", f.display()));
+}
+
+#[test]
+fn diagonal_wrong_stride_rejects() {
+    // j scaled by 4 where the element size is 8: not a digit store.
+    let src = DIAG.replace("    v72 = imul v62, v50\n", "    v115 = iconst.i64 4\n    v72 = imul v62, v115\n");
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
+fn diagonal_missing_inner_check_rejects() {
+    // No strict `j < B` dominance: the store is bare.
+    let src = DIAG.replace(
+        "    v63 = icmp ult v62, v60\n",
+        "    v63 = icmp ult v1, v60\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
+fn diagonal_missing_nowrap_rejects() {
+    // Without the slice constructor's overflow check the `n + i` sum can
+    // wrap, and the range check on the wrapped value confines nothing.
+    let src = DIAG.replace(
+        "    v201 = icmp ult v200, v2\n    brif v201, block30, block3\n",
+        "    brif v3, block3, block3\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
+fn diagonal_missing_range_check_rejects() {
+    // No `X <= len` dominance: the zip minimum alone proves nothing about
+    // the heap length.
+    let src = DIAG.replace(
+        "    v43 = icmp ule v200, v42\n    brif v43, block7, block30\n",
+        "    brif v3, block7, block7\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}
+
+#[test]
+fn diagonal_unchained_min_input_rejects() {
+    // The zip minimum's input must collapse to the very leaf the range
+    // check sums with `i`. Here it collapses to v1 instead: no relation.
+    let src = DIAG.replace(
+        "    v57 = icmp ult v56, v1\n    brif v57, block8(v56), block8(v1)\n",
+        "    v57 = icmp ult v1, v56\n    brif v57, block8(v1), block8(v1)\n",
+    );
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 0, "{}", f.display());
+}

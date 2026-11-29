@@ -546,6 +546,443 @@ fn len_addr_offsets(
     Some(out)
 }
 
+/// Length-field loads in the loop, including the usual control-flow join
+/// shape. Shared by the strict and the diagonal digit-store proofs.
+fn len_loads_of(
+    func: &Function,
+    ps: &VMap<Value>,
+    pf: &crate::proots::Facts,
+    body: &FxHashSet<Block>,
+    layout: Layout,
+) -> FxHashSet<Value> {
+    let mut len_loads = FxHashSet::default();
+    for &b in body {
+        for i in func.layout.block_insts(b) {
+            if let Some((r, off, res)) = load_obj_field(func, ps, i)
+                && r == layout.obj
+                && off == layout.len_off
+            {
+                len_loads.insert(func.dfg.resolve_aliases(res));
+                continue;
+            }
+            if let InstructionData::Load { opcode: Opcode::Load, arg, .. } = func.dfg.insts[i]
+                && loadfwd::notrap(func, i)
+                && len_addr_offsets(func, ps, pf, layout.obj, arg, 0).is_some_and(|offs| {
+                    offs.contains(&layout.len_off)
+                        && offs.iter().all(|&off| off == layout.len_off || off == layout.cap_off)
+                })
+            {
+                len_loads.insert(func.dfg.resolve_aliases(func.dfg.first_result(i)));
+            }
+        }
+    }
+    len_loads
+}
+
+/// Does a body brif on `cmp` have the edge where the condition is
+/// `want_true` dominate (or equal) `store_b`? Slot 0 of a brif is the
+/// condition-true arm.
+fn cmp_edge_dominates(
+    func: &Function,
+    dt: &DominatorTree,
+    body: &FxHashSet<Block>,
+    cmp: Value,
+    want_true: bool,
+    store_b: Block,
+) -> bool {
+    for &bb in body {
+        let Some(t) = func.layout.last_inst(bb) else {
+            continue;
+        };
+        let InstructionData::Brif { arg, .. } = func.dfg.insts[t] else {
+            continue;
+        };
+        if func.dfg.resolve_aliases(arg) != cmp {
+            continue;
+        }
+        let dests = func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        let slot = if want_true { 0 } else { 1 };
+        if let Some(bc) = dests.get(slot) {
+            let safe = bc.block(&func.dfg.value_lists);
+            if safe == store_b || dt.block_dominates(safe, store_b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Exact integer upper bound of a machine value as a linear form
+/// `k + sum(coef * leaf)` over machine leaf values, coefficients positive.
+/// Soundness of each step relies only on wrapping arithmetic being unable
+/// to *increase* a result: `(a + b) mod 2^W <= a + b`, `(a * c) mod 2^W
+/// <= a * c` for positive `c`, and `ushr` being exact floor division of a
+/// smaller-or-equal operand. The one equality fact is the ring collapse
+/// `isub(iadd(X, Y), X) = Y` — machine-bit equality, hence integer
+/// equality. Anything else leafs out at the value itself (`v <= v`),
+/// which is sound but useless; the diagonal proof below needs the chain
+/// that collapses to a single leaf. All arithmetic is checked: an
+/// overflowed coefficient is no bound.
+fn exact_ub(func: &Function, pf: &crate::proots::Facts, v: Value, depth: u32) -> Option<crate::ivptr::Lin> {
+    use crate::ivptr::Lin;
+    if depth > 8 {
+        return None;
+    }
+    let v = func.dfg.resolve_aliases(v);
+    if let Some(k) = iconst(func, v) {
+        if k >= 0 {
+            return Some(Lin { k, t: Vec::new() });
+        }
+        return None;
+    }
+    let leaf = || Some(Lin { k: 0, t: vec![(v, 1)] });
+    let add = |a: &Lin, b: &Lin| -> Option<Lin> {
+        let mut t = a.t.clone();
+        for &(l, c) in &b.t {
+            match t.iter_mut().find(|(l2, _)| *l2 == l) {
+                Some(e) => e.1 = e.1.checked_add(c)?,
+                None => t.push((l, c)),
+            }
+        }
+        if t.iter().any(|&(_, c)| c <= 0) {
+            return None;
+        }
+        Some(Lin { k: a.k.checked_add(b.k)?, t })
+    };
+    let scale = |a: &Lin, c: i64| -> Option<Lin> {
+        if c <= 0 {
+            return None;
+        }
+        let mut out = Lin { k: a.k.checked_mul(c)?, t: Vec::new() };
+        for &(l, x) in &a.t {
+            out.t.push((l, x.checked_mul(c)?));
+        }
+        Some(out)
+    };
+    // A control-flow min param: `brif ult(x, y), join(x), join(y)` with the
+    // true arm passing x and the false arm y. On the true edge x < y and the
+    // param is x; on the false edge y <= x and the param is y — either way
+    // the param is at most each input. `pf.detail` lists every non-self
+    // in-edge; requiring both edges of one brif (and nothing else) keeps
+    // self-carry and third-edge cases out.
+    let min_inputs = |v: Value| -> Option<Vec<Value>> {
+        let det = pf.detail.get(&v)?;
+        if det.len() != 2 || det[0].0 != det[1].0 || det[0].2 != det[1].2 || det[0].1 == det[1].1 {
+            return None;
+        }
+        let inst = det[0].0;
+        let InstructionData::Brif { arg, .. } = func.dfg.insts[inst] else {
+            return None;
+        };
+        let ci = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst()?;
+        let InstructionData::IntCompare { cond: IntCC::UnsignedLessThan, args: cargs, .. } = func.dfg.insts[ci] else {
+            return None;
+        };
+        let (x, y) = (func.dfg.resolve_aliases(cargs[0]), func.dfg.resolve_aliases(cargs[1]));
+        let mut ins = Vec::new();
+        for &(_, slot, _, a) in det {
+            let a = func.dfg.resolve_aliases(a);
+            if slot == 0 && a == x {
+                ins.push(x);
+            } else if slot == 1 && a == y {
+                ins.push(y);
+            }
+        }
+        (ins.len() == 2).then_some(ins)
+    };
+    let pick = |cands: Vec<Option<Lin>>, leaf: &dyn Fn() -> Option<Lin>| -> Option<Lin> {
+        // All candidates bound the value; prefer the single-leaf form the
+        // diagonal proof needs, then the fewest terms.
+        let mut best: Option<Lin> = None;
+        for u in cands.into_iter().flatten() {
+            let better = match (&best, &u) {
+                (None, _) => true,
+                (Some(b), u) if u.t.len() < b.t.len() => true,
+                _ => false,
+            };
+            if better {
+                best = Some(u);
+            }
+        }
+        best.or_else(leaf)
+    };
+    match func.dfg.value_def(v) {
+        ValueDef::Param(..) => {
+            if let Some(ins) = min_inputs(v) {
+                let cands: Vec<Option<Lin>> = ins.iter().map(|&w| exact_ub(func, pf, w, depth + 1)).collect();
+                return pick(cands, &leaf);
+            }
+            leaf()
+        }
+        ValueDef::Union(..) => leaf(),
+        ValueDef::Result(i, _) => match func.dfg.insts[i] {
+            InstructionData::Binary { opcode: Opcode::Iadd, args } => {
+                let a = exact_ub(func, pf, args[0], depth + 1)?;
+                let b = exact_ub(func, pf, args[1], depth + 1)?;
+                add(&a, &b)
+            }
+            InstructionData::Binary { opcode: Opcode::Isub, args } => {
+                // Ring collapse only: `isub(iadd(P, Q), P) = Q` bit-exact.
+                let (x, y) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+                if let Some(xi) = func.dfg.value_def(x).inst()
+                    && let InstructionData::Binary { opcode: Opcode::Iadd, args: xy } = func.dfg.insts[xi]
+                {
+                    let (p, q) = (func.dfg.resolve_aliases(xy[0]), func.dfg.resolve_aliases(xy[1]));
+                    if p == y {
+                        return exact_ub(func, pf, q, depth + 1);
+                    }
+                    if q == y {
+                        return exact_ub(func, pf, p, depth + 1);
+                    }
+                }
+                leaf()
+            }
+            InstructionData::Binary { opcode: Opcode::Imul, args } => {
+                let (x, c) = if let Some(c) = iconst(func, args[1]) {
+                    (args[0], c)
+                } else if let Some(c) = iconst(func, args[0]) {
+                    (args[1], c)
+                } else {
+                    return leaf();
+                };
+                if !(1..=4096).contains(&c) {
+                    return leaf();
+                }
+                scale(&exact_ub(func, pf, x, depth + 1)?, c)
+            }
+            InstructionData::Binary { opcode: Opcode::Ushr, args } => {
+                let Some(c) = iconst(func, args[1]) else {
+                    return leaf();
+                };
+                if !(0..63).contains(&c) {
+                    return leaf();
+                }
+                let d = 1i64 << c;
+                let u = exact_ub(func, pf, args[0], depth + 1)?;
+                // Exact floor division needs every term divisible: the form
+                // is a sum of non-negative machine integers, so a fully
+                // divisible form shifts down term by term.
+                if u.k % d != 0 || u.t.iter().any(|&(_, x)| x % d != 0) {
+                    return leaf();
+                }
+                let mut out = Lin { k: u.k / d, t: Vec::new() };
+                for &(l, x) in &u.t {
+                    out.t.push((l, x / d));
+                }
+                Some(out)
+            }
+            InstructionData::Binary { opcode: Opcode::Umin, args } => {
+                let cands: Vec<Option<Lin>> = args.iter().map(|&w| exact_ub(func, pf, w, depth + 1)).collect();
+                pick(cands, &leaf)
+            }
+            _ => leaf(),
+        },
+    }
+}
+
+/// The relational diagonal digit-store proof (montgomery's `z[i + j]`).
+///
+/// Accepted shape, exactly:
+///
+/// ```text
+/// j < B                           ; unsigned, strict, dominates the store
+/// B <= m                          ; exact-ub chain (zip min + ring collapse)
+/// X = m + i                       ; iadd chain, PROVEN no-wrap by a
+///                                 ; dominating machine fact X >= addend
+/// X <= len                        ; unsigned, dominates the store
+/// store.iN ..., repbase + i*N + j*N   ; N = elem_bytes, repbase exact
+/// ```
+///
+/// Then the exact total index `i + j` satisfies `i + j < i + B <= i + m
+/// = X <= len` in mathematical integers — every fact is a machine
+/// comparison (exact) or a ring bit-equality — so the byte offset stays
+/// inside the same heap span the strict proof uses, under the same
+/// allocation frame. The select-of-zero address form ifconv produces
+/// (`select c, addr, 0`) is peeled only when the true edge of a brif on
+/// the very same condition dominates the store: on every execution that
+/// reaches the store the select is its true arm.
+#[allow(clippy::too_many_arguments)]
+fn diag_len_guarded(
+    func: &Function,
+    ps: &VMap<Value>,
+    pf: &crate::proots::Facts,
+    dt: &DominatorTree,
+    body: &FxHashSet<Block>,
+    layout: Layout,
+    heap_loads: &FxHashSet<Value>,
+    len_loads: &FxHashSet<Value>,
+    store_i: Inst,
+    store_b: Block,
+) -> bool {
+    let InstructionData::Store { args, offset, .. } = func.dfg.insts[store_i] else {
+        return false;
+    };
+    if i32::from(offset) != 0 || u64::from(func.dfg.value_type(args[0]).bytes()) != layout.elem_bytes {
+        return false;
+    }
+    let mut addr = func.dfg.resolve_aliases(args[1]);
+    // Peel select-of-zero address layers.
+    for _ in 0..4 {
+        let Some(ai) = func.dfg.value_def(addr).inst() else {
+            break;
+        };
+        let InstructionData::Ternary { opcode: Opcode::Select, args: sargs } = func.dfg.insts[ai] else {
+            break;
+        };
+        if iconst(func, sargs[2]) != Some(0) {
+            break;
+        }
+        let c = func.dfg.resolve_aliases(sargs[0]);
+        if !cmp_edge_dominates(func, dt, body, c, true, store_b) {
+            break;
+        }
+        addr = func.dfg.resolve_aliases(sargs[1]);
+    }
+    // addr = (repbase + i*N) + j*N by nested linear forms.
+    let Some(lin1) = loadfwd::lin_form(func, addr) else {
+        return false;
+    };
+    if lin1.scale != layout.elem_bytes as i64 || lin1.k != 0 {
+        return false;
+    }
+    let Some(lin2) = loadfwd::lin_form(func, func.dfg.resolve_aliases(lin1.base)) else {
+        return false;
+    };
+    if lin2.scale != layout.elem_bytes as i64 || lin2.k != 0 || !exact_rep_base(func, ps, pf, layout, heap_loads, lin2.base) {
+        return false;
+    }
+    let iv_i = func.dfg.resolve_aliases(lin2.idx);
+    let iv_j = func.dfg.resolve_aliases(lin1.idx);
+    if iv_i == iv_j {
+        return false;
+    }
+
+    // `icmp ult j, B` whose true arm dominates the store; the exact upper
+    // bound of B must collapse to a single leaf `m`.
+    for &b in body {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: cargs } = func.dfg.insts[i] else {
+                continue;
+            };
+            if cond != IntCC::UnsignedLessThan || func.dfg.resolve_aliases(cargs[0]) != iv_j {
+                continue;
+            }
+            let cmp = func.dfg.first_result(i);
+            if !cmp_edge_dominates(func, dt, body, cmp, true, store_b) {
+                continue;
+            }
+            let bound = func.dfg.resolve_aliases(cargs[1]);
+            let Some(ub) = exact_ub(func, pf, bound, 0) else {
+                continue;
+            };
+            if ub.k != 0 || ub.t.len() != 1 || ub.t[0].1 != 1 {
+                continue;
+            }
+            let m = ub.t[0].0;
+            // `icmp ule X, len` dominating the store, where X's iadd chain
+            // is exactly {m, i}, plus a dominating machine fact that X did
+            // not wrap: machine(X) >= machine(addend) — a wrapped sum is
+            // `exact - 2^W < addend` (exact < addend + 2^W since the other
+            // addend is below 2^W), so `X >= addend` rules wrapping out.
+            for &b2 in body {
+                for i2 in func.layout.block_insts(b2) {
+                    let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: c2, args: cargs2 } = func.dfg.insts[i2] else {
+                        continue;
+                    };
+                    if c2 != IntCC::UnsignedLessThanOrEqual || !len_loads.contains(&func.dfg.resolve_aliases(cargs2[1])) {
+                        continue;
+                    }
+                    let cmp2 = func.dfg.first_result(i2);
+                    if !cmp_edge_dominates(func, dt, body, cmp2, true, store_b) {
+                        continue;
+                    }
+                    let x = func.dfg.resolve_aliases(cargs2[0]);
+                    // Decompose X through iadds into its leaf multiset.
+                    let mut leaves: Vec<Value> = Vec::new();
+                    let mut stack = vec![x];
+                    let mut ok = true;
+                    while let Some(t) = stack.pop() {
+                        let t = func.dfg.resolve_aliases(t);
+                        if leaves.len() + stack.len() >= 8 {
+                            ok = false;
+                            break;
+                        }
+                        match func.dfg.value_def(t).inst() {
+                            Some(ti) if matches!(func.dfg.insts[ti], InstructionData::Binary { opcode: Opcode::Iadd, .. }) => {
+                                let InstructionData::Binary { args: aargs, .. } = func.dfg.insts[ti] else {
+                                    unreachable!()
+                                };
+                                stack.push(aargs[0]);
+                                stack.push(aargs[1]);
+                            }
+                            _ => leaves.push(t),
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    leaves.sort_unstable_by_key(|v| v.as_u32());
+                    let mut want = vec![m, iv_i];
+                    want.sort_unstable_by_key(|v| v.as_u32());
+                    if leaves != want {
+                        continue;
+                    }
+                    // The no-wrap fact for X against either addend.
+                    let mut nowrap = false;
+                    for &b3 in body {
+                        for i3 in func.layout.block_insts(b3) {
+                            let InstructionData::IntCompare { opcode: Opcode::Icmp, cond: c3, args: cargs3 } = func.dfg.insts[i3] else {
+                                continue;
+                            };
+                            let (cx, ca) = (func.dfg.resolve_aliases(cargs3[0]), func.dfg.resolve_aliases(cargs3[1]));
+                            if cx != x || (ca != iv_i && ca != m) {
+                                continue;
+                            }
+                            let cmp3 = func.dfg.first_result(i3);
+                            let dominated = match c3 {
+                                // false arm of `X < a` means X >= a.
+                                IntCC::UnsignedLessThan => cmp_edge_dominates(func, dt, body, cmp3, false, store_b),
+                                // true arm of `X >= a`.
+                                IntCC::UnsignedGreaterThanOrEqual => cmp_edge_dominates(func, dt, body, cmp3, true, store_b),
+                                _ => false,
+                            };
+                            if dominated {
+                                nowrap = true;
+                                break;
+                            }
+                        }
+                        if nowrap {
+                            break;
+                        }
+                    }
+                    if nowrap {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn len_guarded(
+    func: &Function,
+    ps: &VMap<Value>,
+    pf: &crate::proots::Facts,
+    dt: &DominatorTree,
+    body: &FxHashSet<Block>,
+    layout: Layout,
+    heap_loads: &FxHashSet<Value>,
+    store_i: Inst,
+    store_b: Block,
+) -> bool {
+    let len_loads = len_loads_of(func, ps, pf, body, layout);
+    if strict_len_guarded(func, ps, pf, dt, body, layout, heap_loads, store_i, store_b) {
+        return true;
+    }
+    diag_len_guarded(func, ps, pf, dt, body, layout, heap_loads, &len_loads, store_i, store_b)
+}
+
 /// The deliberately narrow digit-store bounds proof.
 ///
 /// Accepted shape, exactly:
@@ -565,7 +1002,7 @@ fn len_addr_offsets(
 /// diagonal loops are), but proving them requires relational nested-loop
 /// arithmetic and no-wrap facts this pass does not have. Rejecting them is
 /// the soundness/conservatism trade this pass is deliberately making.
-fn len_guarded(
+fn strict_len_guarded(
     func: &Function,
     ps: &VMap<Value>,
     pf: &crate::proots::Facts,
@@ -592,29 +1029,7 @@ fn len_guarded(
         return false;
     }
     let idx = func.dfg.resolve_aliases(lin.idx);
-
-    // Length-field loads, including the usual control-flow join shape.
-    let mut len_loads = FxHashSet::default();
-    for &b in body {
-        for i in func.layout.block_insts(b) {
-            if let Some((r, off, res)) = load_obj_field(func, ps, i)
-                && r == layout.obj
-                && off == layout.len_off
-            {
-                len_loads.insert(func.dfg.resolve_aliases(res));
-                continue;
-            }
-            if let InstructionData::Load { opcode: Opcode::Load, arg, .. } = func.dfg.insts[i]
-                && loadfwd::notrap(func, i)
-                && len_addr_offsets(func, ps, pf, layout.obj, arg, 0).is_some_and(|offs| {
-                    offs.contains(&layout.len_off)
-                        && offs.iter().all(|&off| off == layout.len_off || off == layout.cap_off)
-                })
-            {
-                len_loads.insert(func.dfg.resolve_aliases(func.dfg.first_result(i)));
-            }
-        }
-    }
+    let len_loads = len_loads_of(func, ps, pf, body, layout);
 
     // Find `icmp ult idx, len` whose true arm dominates the store. This is
     // intentionally not a general inequality engine: the checked index must
