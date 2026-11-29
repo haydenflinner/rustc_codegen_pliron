@@ -3590,6 +3590,25 @@ fn s_memrebase(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+// Recurrence-copy elimination by same-block reordering — see
+// `rebase::run_stepsink`.
+fn s_stepsink(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let no_nocap = FxHashMap::default();
+    let k = rebase::run_stepsink(
+        &mut p.clctx.func,
+        an,
+        p.target,
+        p.noalias,
+        p.scoped_na,
+        p.deref,
+        if pliron_cfg::env_is("PLIRON_STEPSINK_NCC", "1") { p.nocap } else { &no_nocap },
+    );
+    if k > 0 && p.dump {
+        p.dump("stepsink");
+    }
+    k
+}
+
 // Edges into a block that only re-tests a condition the edge decides —
 // see `brthread`.
 fn s_brthread(p: &mut Pipe, an: &mut Analysis) -> usize {
@@ -4883,6 +4902,22 @@ fn s_copypair(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = copypair::run(&mut p.clctx.func);
     if k > 0 && p.dump {
         p.dump("copypair");
+    }
+    k
+}
+
+fn s_vstpair(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    // aarch64-only for now: the transform is motivated by `stp`'s scaled
+    // immediate missing 4-mod-8 element starts there, and `stur q` is the
+    // unaligned-capable encoding that recovers the store. x64 already has
+    // unaligned integer pair stores as ordinary movs, so the premise does
+    // not transfer directly.
+    if !p.simd || !p.target.is_aarch64() {
+        return 0;
+    }
+    let k = vstpair::run(&mut p.clctx.func);
+    if k > 0 && p.dump {
+        p.dump("vstpair");
     }
     k
 }
@@ -6555,6 +6590,21 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // live ranges, and argtail's per-edge copies should settle first.
         step("memrebase", "memrebase", Gate::OptIn("PLIRON_MEMREBASE"), s_memrebase)
             .needs(shape::LOOPS | shape::MEM),
+        // Same-block reorder of post-step pre-update uses above the
+        // recurrence step (`store p, …` reading the pre-update count
+        // hoisted over the writeback store), so the pre-update param
+        // dies at the step and the back-edge copy coalesces in place —
+        // follow_epsilons' ~439k `mov lr, x21`s. After memrebase: both
+        // attack the same copies, memrebase's rewrite is the strictly
+        // better one when it fires. Opt-in: `PLIRON_STEPSINK=1`.
+        step("stepsink", "stepsink", Gate::OptIn("PLIRON_STEPSINK"), s_stepsink)
+            .needs(shape::LOOPS | shape::MEM),
+        // Repeated invariant adjacent i64 store pairs (the unrolled
+        // 20-byte ZopfliNode fill) -> one vector load feeding `store.i64x2`s.
+        // Runs after memrebase so the final loop addressing has settled;
+        // nothing later rewrites memory shapes. Opt-in: `PLIRON_VSTPAIR=1`.
+        step("vstpair", "vstpair", Gate::OptIn("PLIRON_VSTPAIR"), s_vstpair)
+            .needs(shape::LOAD | shape::STORE),
 
         // armmerge's `change_to_alias` and the late edge/thread steps
         // leave uniform-input params (every in-edge arg resolving to one

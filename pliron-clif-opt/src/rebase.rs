@@ -486,3 +486,441 @@ pub fn run_mem_opts(
     }
     n + m
 }
+
+/// Recurrence-copy elimination by same-block reordering
+/// (`PLIRON_STEPSINK`, opt-in).
+///
+/// A rotated loop's step `w = iadd p, J` is often computed mid-block
+/// with the *pre-update* value `p` still needed below it — a store of
+/// the pre-update count as a value, a compare. Ordered after the def,
+/// the use keeps `p` live across `w`'s def, so the allocator cannot
+/// write the step in place and the back edge pays a copy
+/// (`follow_epsilons`' sparse-set insert: `str x0,[x26,lr,LSL#3]`
+/// dense store, `add x21, lr, #1` step, writeback, `str lr, [x25,…]`
+/// sparse store reading the pre-update len — then `mov lr, x21` at the
+/// join, ~439k executions per regex run; `target/bc-report.md`).
+///
+/// The use is not rebaseable — `p` is stored *as a value*, and
+/// `w - J` costs exactly what the copy does. But the use is almost
+/// always *movable*: SSA values are immutable, so a pure or `notrap`
+/// memory instruction hoists freely across pure arithmetic, and
+/// across other memory ops when provably non-aliasing. Hoisting every
+/// post-step use of `p` in the step's block above the step def makes
+/// `p` die at the def; the step then coalesces in place and the copy
+/// disappears *without* the extra add LLVM pays for the same shape
+/// (LLVM materializes the writeback increment as a dead-end temporary
+/// and re-increments the loop register late — two adds, no mov).
+///
+/// The store-store non-alias proof is scoped: one side must be a
+/// rustc-`noalias` entry param access inside its `deref` extent, the
+/// other side a root that cannot carry the param's provenance — a
+/// sibling `noalias` param, or, when the param's provenance never
+/// escapes the function at all (`provescapes` `esc` empty for its
+/// bit), any instruction result its SSA-taint clears. Without shelter
+/// a loaded pointer could be the param round-tripped through memory,
+/// and the reorder would be unsound.
+pub fn run_stepsink(
+    func: &mut Function,
+    an: &mut Analysis,
+    target: crate::target::Target,
+    noalias: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    deref: &FxHashMap<Value, (u64, bool)>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+) -> usize {
+    if !target.has_regalloc() {
+        return 0;
+    }
+    // Provenance shelter for the alias proof, over every non-scoped
+    // `noalias` entry param. Computed up front: the borrow discipline
+    // keeps `lf_inputs` and `cfg_dt_la` apart, and `provescapes` is
+    // one linear worklist. `None` means the walk overflowed — every
+    // crossing query then fails closed.
+    let shel: Option<crate::loadfwd::ProvEsc> = {
+        let cands: FxHashSet<Value> = noalias
+            .iter()
+            .copied()
+            .filter(|v| !scoped_na.contains(v))
+            .collect();
+        if cands.is_empty() {
+            None
+        } else {
+            let (_cfg, pf, _ps) = an.lf_inputs(func);
+            crate::loadfwd::provescapes(func, &cands, pf, nocap)
+        }
+    };
+    let CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
+    // Recurrence steps, exactly memrebase's detection: `w = iadd/isub
+    // p, J` (const J) passed as a back edge's argument for header
+    // param `p`.
+    let mut steps: Vec<(Inst, Value, Value)> = Vec::new(); // (di, p, wv)
+    for lp in la.loops() {
+        let h = la.loop_header(lp);
+        let params: Vec<Value> = func.dfg.block_params(h).to_vec();
+        if params.is_empty() {
+            continue;
+        }
+        for pred in cfg.pred_iter(h) {
+            if !la.is_in_loop(pred.block, lp) {
+                continue;
+            }
+            let t = pred.inst;
+            if !matches!(func.dfg.insts[t].opcode(), Opcode::Jump | Opcode::Brif) {
+                continue;
+            }
+            for pi in 0..params.len() {
+                let p = func.dfg.resolve_aliases(params[pi]);
+                if !func.dfg.value_type(p).is_int() {
+                    continue;
+                }
+                for bc in func
+                    .dfg
+                    .insts[t]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    if bc.block(&func.dfg.value_lists) != h {
+                        continue;
+                    }
+                    let Some(a) = bc
+                        .args(&func.dfg.value_lists)
+                        .nth(pi)
+                        .and_then(|x| x.as_value())
+                    else {
+                        continue;
+                    };
+                    let a = func.dfg.resolve_aliases(a);
+                    if a == p {
+                        continue;
+                    }
+                    let cranelift_codegen::ir::ValueDef::Result(di, _) = func.dfg.value_def(a)
+                    else {
+                        continue;
+                    };
+                    let Some((base, j)) = const_add(func, di) else {
+                        continue;
+                    };
+                    if func.dfg.resolve_aliases(base) != p || j == 0 {
+                        continue;
+                    }
+                    let wv = func.dfg.inst_results(di)[0];
+                    if !steps.iter().any(|&(d, _, _)| d == di) {
+                        steps.push((di, p, wv));
+                    }
+                }
+            }
+        }
+    }
+    if steps.is_empty() {
+        return 0;
+    }
+    let uses = crate::uses::Uses::new(func);
+    let mut edits: Vec<(Inst, Inst)> = Vec::new(); // (use inst, step def) — move use above def
+    for &(di, p, _wv) in &steps {
+        let Some(blk) = func.layout.inst_block(di) else {
+            continue;
+        };
+        // Positions within the block (pre-edit — the hoists below are
+        // planned against this snapshot and applied after).
+        let pos: FxHashMap<Inst, usize> = func
+            .layout
+            .block_insts(blk)
+            .enumerate()
+            .map(|(k, i)| (i, k))
+            .collect();
+        let Some(&dipos) = pos.get(&di) else { continue };
+        // Classify uses of `p`: post-step uses in the step's block are
+        // hoist candidates; anything else the step dominates is fatal
+        // (can't reorder across blocks); undominated uses are other
+        // incarnations' business.
+        let mut posts: Vec<Inst> = Vec::new();
+        let mut ok = true;
+        for &(b, i) in uses.sites(p) {
+            if i == di {
+                continue;
+            }
+            if !dt.dominates(di, i, &func.layout) {
+                continue;
+            }
+            if b != blk {
+                ok = false;
+                break;
+            }
+            if func.dfg.insts[i].opcode().is_terminator() {
+                ok = false;
+                break;
+            }
+            if pos.get(&i).copied().unwrap_or(0) > dipos {
+                posts.push(i);
+            }
+        }
+        if !ok || posts.is_empty() {
+            continue;
+        }
+        posts.sort_by_key(|i| pos[i]);
+        posts.dedup();
+        if posts.len() > 8 {
+            continue;
+        }
+        let postset: FxHashSet<Inst> = posts.iter().copied().collect();
+        // Each candidate must hoist above the step: operands available
+        // at the step (or produced by an earlier-hoisted candidate),
+        // every crossed instruction either memory-inert or provably
+        // non-aliasing. The hoist is all-or-nothing per step: a partial
+        // hoist is sound but leaves `p` live across the def — churn
+        // without the copy win.
+        let mut step_edits: Vec<(Inst, Inst)> = Vec::new();
+        let mut moved: FxHashSet<Inst> = FxHashSet::default();
+        for &u in &posts {
+            // Movability: pure speculatable, or a `notrap` load/store.
+            let uop = func.dfg.insts[u].opcode();
+            let umem = matches!(
+                func.dfg.insts[u],
+                InstructionData::Load { .. } | InstructionData::Store { .. }
+            ) && crate::loadfwd::notrap(func, u);
+            let upure = !uop.is_terminator()
+                && !uop.can_trap()
+                && !uop.can_load()
+                && !uop.can_store()
+                && !uop.is_call()
+                && !uop.other_side_effects();
+            if !umem && !upure {
+                ok = false;
+                break;
+            }
+            // Operand availability: every operand def dominates the
+            // step, sits earlier in the block, or is itself hoisted.
+            for v in func.dfg.inst_args(u).iter().copied().collect::<Vec<_>>() {
+                let v = func.dfg.resolve_aliases(v);
+                let avail = match func.dfg.value_def(v) {
+                    ValueDef::Result(d, _) => {
+                        // Not the step itself (using `w` pins `u`
+                        // below it), and not a later post-use — but an
+                        // already-approved hoist is fine: it lands
+                        // above the step first.
+                        moved.contains(&d)
+                            || if func.layout.inst_block(d) == Some(blk) {
+                                pos.get(&d).copied().unwrap_or(usize::MAX) < dipos
+                            } else {
+                                dt.dominates(d, di, &func.layout)
+                            }
+                    }
+                    ValueDef::Param(pb, _) => {
+                        pb == blk || dt.dominates(pb, blk, &func.layout)
+                    }
+                    ValueDef::Union(_, _) => false,
+                };
+                if !avail {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            if !umem {
+                moved.insert(u);
+                step_edits.push((u, di));
+                continue;
+            }
+            // Memory op: scan the crossed instructions.
+            let upos = pos[&u];
+            let (uaddr, uoff, uw, ustore) = match mem_site(func, u) {
+                Some(s) => s,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            for x in func.layout.block_insts(blk) {
+                let xpos = pos[&x];
+                if xpos < dipos || xpos >= upos || x == u {
+                    continue;
+                }
+                if postset.contains(&x) && xpos < upos {
+                    // Another hoisted use: relative order is
+                    // preserved by the insertion discipline, so no
+                    // memory interaction is introduced.
+                    continue;
+                }
+                if x == di {
+                    continue; // pure arithmetic
+                }
+                let xop = func.dfg.insts[x].opcode();
+                if xop.is_call()
+                    || xop.other_side_effects()
+                    || xop.is_terminator()
+                    || xop.can_trap()
+                {
+                    ok = false;
+                    break;
+                }
+                let xmem = matches!(
+                    func.dfg.insts[x],
+                    InstructionData::Load { .. } | InstructionData::Store { .. }
+                );
+                if !xmem {
+                    // Atomics, fences, memory-mapped intrinsics: any
+                    // memory effect outside the plain load/store
+                    // formats is uncrossable.
+                    if xop.can_load() || xop.can_store() {
+                        ok = false;
+                        break;
+                    }
+                    continue; // memory-inert
+                }
+                // Two memory ops: a load crossing a load is fine; any
+                // store involvement needs disjointness, and both must
+                // be `notrap` (a trap reorder is observable for the
+                // store side — see the pass doc).
+                let xstore = matches!(func.dfg.insts[x], InstructionData::Store { .. });
+                if !xstore && !ustore {
+                    continue;
+                }
+                if !crate::loadfwd::notrap(func, x) {
+                    ok = false;
+                    break;
+                }
+                let Some((xaddr, xoff, xw, _)) = mem_site(func, x) else {
+                    ok = false;
+                    break;
+                };
+                if !mem_disjoint(func, (uaddr, uoff, uw), (xaddr, xoff, xw), noalias, scoped_na, deref, shel.as_ref()) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            moved.insert(u);
+            step_edits.push((u, di));
+        }
+        if ok && moved.len() == posts.len() {
+            edits.extend(step_edits);
+        }
+    }
+    // Apply: each hoisted inst moves to just before its step def. The
+    // edits of one step are ordered (posts sorted top-down), so the
+    // hoisted keep their relative order — and no edit moves `di`
+    // itself, so the insertion points stay valid across edits.
+    let n = edits.len();
+    for (u, di) in edits {
+        func.layout.remove_inst(u);
+        func.layout.insert_inst(u, di);
+    }
+    if n > 0 {
+        an.invalidate(func);
+    }
+    n
+}
+
+/// `(address value, immediate offset, access width, is-store)` for a
+/// plain load/store-format inst.
+fn mem_site(func: &Function, i: Inst) -> Option<(Value, i64, i64, bool)> {
+    match func.dfg.insts[i] {
+        InstructionData::Load { arg, offset, .. } => {
+            let w = mem_access_bytes(func, i)?;
+            Some((
+                func.dfg.resolve_aliases(arg),
+                i64::from(i32::from(offset)),
+                i64::from(w),
+                false,
+            ))
+        }
+        InstructionData::Store { args, offset, .. } => {
+            let w = mem_access_bytes(func, i)?;
+            Some((
+                func.dfg.resolve_aliases(args[1]),
+                i64::from(i32::from(offset)),
+                i64::from(w),
+                true,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Scoped store/store (store/load) disjointness for `stepsink` — see
+/// the pass doc. `(addr, off, width)` pairs, widths in bytes.
+fn mem_disjoint(
+    func: &Function,
+    a: (Value, i64, i64),
+    b: (Value, i64, i64),
+    noalias: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    deref: &FxHashMap<Value, (u64, bool)>,
+    pe: Option<&crate::loadfwd::ProvEsc>,
+) -> bool {
+    // Constant-offset peel through `iadd`/`ishl`-free chains: enough
+    // for the `rv + K` field-access shape; anything more complex stays
+    // its own root (the taint side of the proof does not care).
+    fn peel(func: &Function, v: Value) -> (Value, i64) {
+        let mut cur = v;
+        let mut k = 0i64;
+        for _ in 0..8 {
+            let ValueDef::Result(d, _) = func.dfg.value_def(cur) else {
+                break;
+            };
+            let Some((base, j)) = const_add(func, d) else {
+                break;
+            };
+            cur = func.dfg.resolve_aliases(base);
+            k = k.wrapping_add(j);
+        }
+        (cur, k)
+    }
+    let (ar, aoff) = peel(func, a.0);
+    let (br, boff) = peel(func, b.0);
+    let (aoff, boff) = (aoff.wrapping_add(a.1), boff.wrapping_add(b.1));
+    if ar == br {
+        // Same root: exact byte-range disjointness only.
+        return aoff + a.2 <= boff || boff + b.2 <= aoff;
+    }
+    // One side a `noalias` entry param access inside its `deref`
+    // extent; the other provably free of its provenance.
+    for ((x, xoff, xw), (y, _yoff, _yw)) in [((ar, aoff, a.2), (br, boff, b.2)), ((br, boff, b.2), (ar, aoff, a.2))] {
+        if !noalias.contains(&x) || scoped_na.contains(&x) {
+            continue;
+        }
+        // Must be an entry param: provenance claims hold function-wide.
+        let entry = match func.layout.entry_block() {
+            Some(e) => e,
+            None => continue,
+        };
+        if !matches!(func.dfg.value_def(x), ValueDef::Param(pb, _) if pb == entry) {
+            continue;
+        }
+        let Some(&(bytes, _w)) = deref.get(&x) else {
+            continue;
+        };
+        if bytes == 0 || xoff < 0 || xoff.wrapping_add(xw) > bytes as i64 {
+            continue;
+        }
+        // The other side: a different non-scoped `noalias` entry param
+        // is disjoint outright; anything else must be provenance-free.
+        if y != x && noalias.contains(&y) && !scoped_na.contains(&y) {
+            return true;
+        }
+        let Some(pe) = pe else { continue };
+        let Some(&bit) = pe.bit.get(&x) else { continue };
+        // Shelter: the param's provenance never externalizes anywhere
+        // in the function, so no loaded/call-returned pointer can be
+        // based on it — SSA `taint` is exact.
+        if pe.esc.values().any(|m| m & bit != 0) {
+            continue;
+        }
+        // Only instruction results are provable this way: a param's
+        // provenance is caller-chosen (`licm`'s rule).
+        if func.dfg.value_def(y).inst().is_none() {
+            continue;
+        }
+        let clean = match pe.taint.get(&y) {
+            Some(&m) => m & bit == 0,
+            None => true,
+        };
+        if clean {
+            return true;
+        }
+    }
+    false
+}
