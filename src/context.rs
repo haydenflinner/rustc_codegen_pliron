@@ -59,6 +59,9 @@ pub struct CodegenCx<'tcx> {
     /// `PLIRON_DEVIRT`: direct-call targets per virtual-call instance
     /// (`devirt::candidates`), or why there are none.
     pub devirt: RefCell<FxHashMap<Instance<'tcx>, Result<crate::devirt::Cands<'tcx>, String>>>,
+    /// `PLIRON_XCGU_SHARE`: the cross-context type/attr interning memo,
+    /// reused across all of this CGU's replications (xcgu_share.rs).
+    pub xcmemo: RefCell<Option<pliron_ir_opt::xclone::XClone>>,
 }
 
 // r[impl front.ir.symbols]
@@ -120,6 +123,7 @@ impl<'tcx> CodegenCx<'tcx> {
             dbg_files: Default::default(),
             dbg_types: Default::default(),
             devirt: Default::default(),
+            xcmemo: Default::default(),
         }
     }
 

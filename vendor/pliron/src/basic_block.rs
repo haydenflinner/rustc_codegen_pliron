@@ -247,6 +247,12 @@ impl BasicBlock {
         };
     }
 
+    /// PLIRON: read the block's label — cross-context body replication
+    /// (`PLIRON_XCGU_SHARE`) copies it verbatim.
+    pub fn label(&self) -> Option<Identifier> {
+        self.label.clone()
+    }
+
     /// Set the block's label.
     /// This corresponds to the [given_name](Named::given_name) of this block.
     pub fn set_label(&mut self, label: Option<Identifier>) {

@@ -1076,7 +1076,9 @@ impl Operation {
 
     /// Get [ConcreteOpInfo], useful for creating a [new](Operation::new) operation
     /// of the same kind.
-    pub(crate) fn concrete_op_info(&self) -> ConcreteOpInfo {
+    /// PLIRON: pub for cross-context body replication (`PLIRON_XCGU_SHARE`)
+    /// — the copier recreates ops generically from this info.
+    pub fn concrete_op_info(&self) -> ConcreteOpInfo {
         self.concrete_op
     }
 

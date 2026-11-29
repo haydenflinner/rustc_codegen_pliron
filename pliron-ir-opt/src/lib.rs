@@ -40,5 +40,6 @@ pub mod sroa;
 pub mod state;
 pub mod xcguout;
 pub mod types;
+pub mod xclone;
 pub mod willreturn;
 pub mod xoridem;

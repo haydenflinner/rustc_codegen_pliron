@@ -42,6 +42,7 @@ mod type_of;
 mod types;
 mod wasm;
 mod xcgu;
+mod xcgu_share;
 
 // CLIF-pass modules live in the stable-Rust `pliron-clif-opt` crate; the
 // glob re-export keeps `crate::<pass>` paths working unchanged.
@@ -1527,7 +1528,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
 /// Unlike wall-clock `Instant`, descheduling under machine load does not
 /// count, so per-phase numbers stay meaningful on a busy host. Falls back to
 /// wall time where thread CPU clocks are unavailable.
-fn thread_cpu_ms() -> f64 {
+pub(crate) fn thread_cpu_ms() -> f64 {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
@@ -1603,7 +1604,7 @@ fn module_codegen(
         && pass_enabled("PLIRON_XCGU")
         && !crate::env_set("PLIRON_HOT")
     {
-        xcgu::copies(tcx, cgu)
+        xcgu_share::copies(tcx, cgu)
     } else {
         Vec::new()
     };
@@ -1728,6 +1729,11 @@ fn module_codegen(
     let ms_define_mono = thread_cpu_ms() - tphase;
     let tphase = thread_cpu_ms();
     for &inst in &extra {
+        // `PLIRON_XCGU_SHARE`: replicate the body out of the crate-wide
+        // template instead of constructing fresh, when shareable.
+        if xcgu_share::maybe_define(tcx, &mut cx, inst) {
+            continue;
+        }
         let data = rustc_middle::mono::MonoItemData {
             inlined: true,
             linkage: rustc_attr_ir::Linkage::Internal,
@@ -1785,6 +1791,18 @@ fn module_codegen(
             out.borrow_mut().note_define(&sym, mir, ops0);
         }
     }
+    // Measurement-only (PLIRON_DUMPPRE=<substr>): print the pre-opt IR of
+    // matching functions, exactly as construction/replication left them.
+    if let Some(want) = crate::env_get("PLIRON_DUMPPRE") {
+        let ctx = cx.pctx.borrow();
+        let st = cx.st.borrow();
+        for (name, f) in st.funcs.iter() {
+            if name.contains(&want) && pliron_ir_opt::has_body(&ctx, f.op) {
+                use pliron::printable::Printable;
+                eprintln!("==== dumppre {cgu_name} {name} ====\n{}", f.op.deref(&ctx).disp(&ctx));
+            }
+        }
+    }
     maybe_create_entry_wrapper::<Builder<'_, '_>>(&cx, cgu);
     if field_order::heat_on() {
         let fns = mono_items.iter().filter_map(|&(m, _)| match m {
@@ -1825,8 +1843,13 @@ fn module_codegen(
     let ms_submit = thread_cpu_ms() - tphase;
     if let Some(path) = env_get("PLIRON_MODGEN_FILE") {
         use std::io::Write;
+        let share_row = if xcgu_share::share_on() {
+            format!(" {}", xcgu_share::share_timing_row())
+        } else {
+            String::new()
+        };
         let line = format!(
-            "modgen {} cxnew {ms_cxnew:.3} xcgu {ms_xcgu:.3} predefx {ms_predef_extra:.3} predefm {ms_predef_mono:.3} defmono {ms_define_mono:.3} defx {ms_define:.3} submit {ms_submit:.3} nx {} nm {} ops {} blk {}\n",
+            "modgen {} cxnew {ms_cxnew:.3} xcgu {ms_xcgu:.3} predefx {ms_predef_extra:.3} predefm {ms_predef_mono:.3} defmono {ms_define_mono:.3} defx {ms_define:.3} submit {ms_submit:.3} nx {} nm {} ops {} blk {}{share_row}\n",
             cgu_name.as_str(), extra.len(), mono_items.len(), ir_ops, ir_blocks
         );
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

@@ -52,3 +52,10 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
 - **Arena pre-sizing** (`src/context.rs`): `Context::reserve_ir`
   pre-reserves the op/block arenas and flat pools; the embedder sizes it
   from the CGU's mono-item count.
+- **Cross-context replication visibility** (`src/operation.rs`,
+  `src/attribute.rs`, `src/basic_block.rs`): `Operation::concrete_op_info`
+  and `ConcreteOpInfo` are pub, `attr_get`/`attr_intern` are pub, and
+  `BasicBlock::label()` is exposed — the access
+  `pliron-ir-opt/src/xclone.rs` needs to rebuild a body in a destination
+  `Context` (`PLIRON_XCGU_SHARE`). Read-only or interning-only; no
+  semantics change.

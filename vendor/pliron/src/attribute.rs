@@ -197,7 +197,8 @@ impl AttrEntry {
 
 /// PLIRON: intern `obj` in `ctx`'s attr store, deduplicating on
 /// `hash_attr`/`eq_attr`.
-pub(crate) fn attr_intern(ctx: &Context, obj: AttrObj) -> AttrInstId {
+// PLIRON: pub for cross-context body replication (`PLIRON_XCGU_SHARE`).
+pub fn attr_intern(ctx: &Context, obj: AttrObj) -> AttrInstId {
     let hash = obj.hash_attr();
     let idx = ctx.attr_store.get_or_create_unique(
         AttrEntry {
@@ -281,7 +282,8 @@ pub(crate) fn intern_attr<T: Attribute>(ctx: &Context, v: T) -> AttrInstId {
 /// PLIRON: resolve `id` to its interned [AttrObj]. The reference
 /// borrows `ctx`'s store, so it outlives any `Ref` borrow of the
 /// containing [crate::operation::Operation].
-pub(crate) fn attr_get<'c>(ctx: &'c Context, id: AttrInstId) -> &'c AttrObj {
+// PLIRON: pub for cross-context body replication (`PLIRON_XCGU_SHARE`).
+pub fn attr_get<'c>(ctx: &'c Context, id: AttrInstId) -> &'c AttrObj {
     &ctx.attr_store
         .unique_store
         .get(id.0 as usize)

@@ -186,7 +186,8 @@ impl Display for OpId {
     }
 }
 
-pub(crate) type ConcreteOpInfo = (fn(Ptr<Operation>) -> OpObj, core::any::TypeId);
+// PLIRON: pub for cross-context body replication (`PLIRON_XCGU_SHARE`).
+pub type ConcreteOpInfo = (fn(Ptr<Operation>) -> OpObj, core::any::TypeId);
 
 /// A wrapper around [Operation] for Op(code) specific work.
 /// All per-instance data must be in the underyling Operation,
