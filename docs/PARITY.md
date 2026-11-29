@@ -255,14 +255,14 @@ instruction count:
 
 | program (sightglass) | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
-| blake3-scalar | 4.08 ms | 4.27 ms | 1.047 |
-| blind-sig | 1.85 ms | 1.87 ms | 1.012 |
-| pulldown-cmark | 4.99 ms | 4.97 ms | 0.996 |
-| regex | 3.67 ms | 3.56 ms | 0.969 (11-29 placefix) |
-| rust-compression | 3.12 ms | 3.17 ms | 1.017 |
-| rust-html-rewriter | 6.76 ms | 6.81 ms | 1.008 |
-| rust-json | 4.07 ms | 3.96 ms | 0.972 |
-| rust-protobuf | 6.94 ms | 6.55 ms | 0.944 |
+| blake3-scalar | 4.10 ms | 4.30 ms | 1.048 |
+| blind-sig | 1.86 ms | 1.89 ms | 1.016 |
+| pulldown-cmark | 5.14 ms | 5.14 ms | 0.999 |
+| regex | 3.75 ms | 3.71 ms | 0.988 |
+| rust-compression | 3.19 ms | 3.36 ms | 1.055 (cycles 1.007 — see note) |
+| rust-html-rewriter | 6.98 ms | 7.05 ms | 1.011 |
+| rust-json | 4.27 ms | 4.05 ms | 0.948 |
+| rust-protobuf | 7.53 ms | 6.94 ms | 0.922 |
 
 `PLIRON_PLACEFIX` (default on, 48a09a65+9e81d291, 11-29) repaired
 the vendored machine-block placement pass, which had been silently
@@ -272,6 +272,17 @@ fell back to raw lowering order). regex `next_state` taken redirects
 -49% (now fewer than LLVM), regex wall ms x0.969 / cycles x0.961
 interleaved-min-9, IPC 3.95->4.09 vs LLVM 4.08 — the regex IPC gap
 is closed. See `history/2026-11-28-grind.md`.
+
+**11-29 clean-window batch (wb-report.md): geomean x0.9974, bootstrap
+95% CI [0.9907, 1.0021] — statistical parity, point estimate slightly
+ahead.** 63 interleaved samples/side/program, repeated-min geomean
+x1.0034. regex confirmed at parity: the earlier x0.969 table entry was
+a placefix-on/off ratio misread, and the x1.059 row before it was a
+stale pre-placefix binary. rust-compression's ms ratio (1.055) diverges
+from its cycles ratio (1.007) — clock/power artifact suspected, the
+compute gap is ~1%; its exact-count parity is x1.001. blake3 (1.048)
+is the remaining real laggard: x1.010 instructions, small mixed
+residual. chars_alpha kernel confirmed fixed: x0.98 cycles vs LLVM.
 
 Since the 11-09 measurement `PLIRON_BJALIAS` (default on, afcc31b) removed ~600 dead
 `b .+4` fallthrough branches per binary — eager aliasing of bare-jump
