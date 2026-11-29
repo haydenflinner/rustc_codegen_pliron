@@ -657,6 +657,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // exact (x1.038 -> x1.033); regex +21 / json +15 / html -40, corpus
     // 7322 functions 0 mismatch. `PLIRON_EDGESEL_REL=0` off.
     "PLIRON_EDGESEL_REL",
+    // 2026-11-28: guard+version specialization of smallvec-spill-test
+    // dispatch loops, with the exact_ub relational affine proof kernel
+    // for diagonal digit stores. blind-sig montgomery -715k exact,
+    // program x1.018 -> x0.993 vs LLVM (ahead); collateral flat
+    // everywhere else (fires only on the shape). Corpus std+regex
+    // zero-mismatch with the knob on; five negative pins reject
+    // near-miss shapes. `PLIRON_LOOPVERSION=0` off.
+    "PLIRON_LOOPVERSION",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.
