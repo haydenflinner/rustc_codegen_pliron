@@ -815,11 +815,18 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // At most 8 CGUs past the start of stage A (2026-10-27-memory2.md).
     // Tuned on a 14-core Mac; `=0` disables the cap.
     ("PLIRON_CGU_ACAP", "8"),
-    // At most 4 CGUs submitted and unfinished: the main thread parks in
-    // `submit` instead of queueing more unoptimized Contexts. syn peak
-    // RSS 1.07->0.75 GB (1.70->1.22x LLVM), regex-syntax 0.55->0.47 GB,
-    // no measurable wall cost (2026-11-06; `=0` disables).
-    ("PLIRON_CGU_INFLIGHT", "4"),
+    // At most 8 CGUs submitted and unfinished: the main thread parks in
+    // `submit` instead of queueing more unoptimized Contexts. Introduced
+    // at 4 on 2026-11-06 (syn peak RSS 1.07->0.75 GB); raised to 8 on
+    // 2026-11-29 after the memory work in between changed the tradeoff:
+    // the cap throttles the serial front half itself, and interleaved
+    // syn/regex-syntax A/Bs showed 4 starves the pool (backend avg 2.88
+    // of 14 cores) while 8 captures ~all of the uncapped wall win (syn
+    // -0.4s, regex -0.2s) at ~90MB below the uncapped peak (syn 864 vs
+    // 952MB). 8 == CGU_ACAP makes the two coincident: deeper inventory
+    // would be raw Contexts that cannot even start growing. `=0`
+    // disables.
+    ("PLIRON_CGU_INFLIGHT", "8"),
     // Waffle loop-rule leaf filter (`1` ⇒ ≤2 calls in the callee).
     // 5.73x → 2.17x on regex-wasm CODE; hash_one-style leaves still inline.
     ("PLIRON_WASM_HOTLEAF", "1"),

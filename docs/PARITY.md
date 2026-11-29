@@ -697,14 +697,19 @@ in the scoreboard and in the linked history files.
 ### Compile memory
 
 - The default-on memory set (`PLIRON_LOWERFREE`, `PLIRON_JEARENA`,
-  `PLIRON_CGU_ACAP=8`, `PLIRON_CGU_INFLIGHT=4`, `PLIRON_DEADFREE`,
+  `PLIRON_CGU_ACAP=8`, `PLIRON_CGU_INFLIGHT=8`, `PLIRON_DEADFREE`,
   `PLIRON_LTUNDEF`; see `pliron-cfg/src/lib.rs`
   `DEFAULT_ON`/`DEFAULT_VALUES`) closed most of the first gap.
   `CGU_INFLIGHT` (default-on since 2026-11-06) bounds the
-  submitted-and-unfinished set at 4 CGUs — the main thread parks in
+  submitted-and-unfinished set — the main thread parks in
   `submit` instead of queueing more unoptimized `Context`s ahead of the
   workers — and cut syn's peak 1.07→0.75 GB (1.70→1.22× LLVM) and
-  regex-syntax's 0.55→0.47 GB with no measured wall cost.
+  regex-syntax's 0.55→0.47 GB. The cap was 4 until 2026-11-29, when
+  interleaved A/Bs showed it starved the worker pool (backend average
+  2.88 of 14 cores; `codegen_to_LLVM_IR` was mostly submit
+  backpressure): the default is now 8, which captures ~all of the
+  uncapped wall win (syn −0.4s, regex-syntax −0.2s by repeated
+  minimums) at ~90 MB below the uncapped peak (syn 864 vs 952 MB).
   Remaining levers: the wasm phase-(A) hump (the whole
   CGU's optimized CLIF is held until waffle translation; translating each
   function inside its pipeline job would release it earlier), and fewer
