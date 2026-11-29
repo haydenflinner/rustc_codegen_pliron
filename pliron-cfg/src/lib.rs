@@ -56,6 +56,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // noise. Corpus: 3564 files zero mismatch under the knob.
     // `PLIRON_STEPSINK=0` off.
     "PLIRON_STEPSINK",
+    // 2026-11-29: sweep constant-decided branches after the inliner
+    // (they were poisoning the bottom-up nounwind scan with dead panic
+    // blocks — blake3's 343 MSG_SCHEDULE[round] checks) and re-run
+    // nounwind conversion. blake3 -317,841 exact (x1.009), blind-sig
+    // -171,139, html -27,518; compression residual +13,917 noise-grade
+    // after the ivsr costnoise fix (89ff5772) eliminated the zopfli
+    // regression. Gate 144 green on the default-on config.
+    // `PLIRON_NOUNWIND2=0` off.
+    "PLIRON_NOUNWIND2",
     // 2026-11-29 (flipped as a pair, the joint chars_alpha fix):
     // INVPARAM_PROFIT refuses frequency-blind mixed loop splits when
     // invariant_count*invariant_edges <= rerouted outer edges (edge
