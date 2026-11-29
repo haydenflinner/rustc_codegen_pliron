@@ -1,4 +1,4 @@
-//! aarch64 amode folding of an `isub` base (`PLIRON_AMODEISUB=1`, opt-in):
+//! aarch64 amode folding of an `isub` base (`PLIRON_AMODEISUB`, default on):
 //! `load (isub base, K)+off` accesses `base + (off - K)` in the same wrapping
 //! ring, so when the difference encodes in the access's addressing mode the
 //! subtraction folds into the immediate — the negative-offset `ldur` LLVM

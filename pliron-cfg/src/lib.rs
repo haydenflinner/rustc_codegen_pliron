@@ -37,6 +37,14 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-11-28: aarch64 lowering folds `(isub base, K)+off` memory
+    // addresses to `[base+(off-K)]` when encodable (vendored Cranelift
+    // reads the env directly; this entry documents the default). Exact
+    // counts at this HEAD: compression -234 total (the diagnosed
+    // BrotliHistogramCombine path is cold), regex -12.2k, html -26.4k,
+    // rust-json -0.1k; the machine-level POSTIDXNEG residue adds no
+    // measurable compression/html win beyond it. `PLIRON_AMODEISUB=0` off.
+    "PLIRON_AMODEISUB",
     // 2026-11-27: isub M,t -> bxor for all-ones M covering t (ranges
     // proof) — NonZero::ilog2's `63 - clz` -> `clz ^ 63` (eor
     // immediate, no movz+sub). With the ctlz_nz range seed and the
