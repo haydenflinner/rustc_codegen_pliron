@@ -212,13 +212,17 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
     /// Facts the LLVM dialect has no field for: `trunc nuw/nsw`, `or
     /// disjoint`, `exact` division, load `range`s, cold switch cases, loop
     /// hints (`pliron_ir_opt::facts` reads them).
-    fn note_op<A: pliron::attribute::Attribute>(&mut self, op: Ptr<Operation>, key: &str, attr: A) {
+    fn note_op<A: pliron::attribute::Attribute>(
+        &mut self,
+        op: Ptr<Operation>,
+        key: pliron::identifier::Identifier,
+        attr: A,
+    ) {
         let c = self.cx.pctx.borrow();
-        let k = pliron::identifier::Identifier::try_new(key.to_string()).unwrap();
-        op.deref_mut(&c).attributes.set(&c, k, attr);
+        op.deref_mut(&c).attributes.set(&c, key, attr);
     }
 
-    fn note(&mut self, v: Value, key: &str) {
+    fn note(&mut self, v: Value, key: pliron::identifier::Identifier) {
         if let Some(op) = v.defining_op() {
             self.note_op(op, key, pliron::builtin::attributes::BoolAttr::new(true));
         }
@@ -519,7 +523,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
             && let Some(op) = self.last_op()
             && Operation::is_op::<SwitchOp>(op, &self.cx.pctx.borrow())
         {
-            self.note_op(op, "pliron_cold_cases", StringAttr::new(cold.join(",")));
+            self.note_op(op, pliron::ident!("pliron_cold_cases"), StringAttr::new(cold.join(",")));
         }
     }
 
@@ -530,7 +534,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         if !loop_hint_attrs.is_empty()
             && let Some(op) = self.last_op()
         {
-            self.note_op(op, "pliron_loop_hints", StringAttr::new(format!("{loop_hint_attrs:?}")));
+            self.note_op(op, pliron::ident!("pliron_loop_hints"), StringAttr::new(format!("{loop_hint_attrs:?}")));
         }
     }
 
@@ -696,19 +700,19 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     /// `or disjoint`: no bit is set in both operands, so it is an add.
     fn or_disjoint(&mut self, a: Value, b: Value) -> Value {
         let v = self.or(a, b);
-        self.note(v, "pliron_disjoint");
+        self.note(v, pliron::ident!("pliron_disjoint"));
         v
     }
     /// `trunc nuw`: zero-extending the result gives back the operand.
     fn unchecked_utrunc(&mut self, v: Value, t: TypeHandle) -> Value {
         let r = self.trunc(v, t);
-        self.note(r, "pliron_trunc_nuw");
+        self.note(r, pliron::ident!("pliron_trunc_nuw"));
         r
     }
     /// `trunc nsw`: sign-extending the result gives back the operand.
     fn unchecked_strunc(&mut self, v: Value, t: TypeHandle) -> Value {
         let r = self.trunc(v, t);
-        self.note(r, "pliron_trunc_nsw");
+        self.note(r, pliron::ident!("pliron_trunc_nsw"));
         r
     }
     fn fmul(&mut self, a: Value, b: Value) -> Value {
@@ -726,7 +730,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     /// `exact`: the division leaves no remainder.
     fn exactudiv(&mut self, a: Value, b: Value) -> Value {
         let v = self.bin::<UDivOp>(a, b);
-        self.note(v, "pliron_exact");
+        self.note(v, pliron::ident!("pliron_exact"));
         v
     }
     fn sdiv(&mut self, a: Value, b: Value) -> Value {
@@ -734,7 +738,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     }
     fn exactsdiv(&mut self, a: Value, b: Value) -> Value {
         let v = self.bin::<SDivOp>(a, b);
-        self.note(v, "pliron_exact");
+        self.note(v, pliron::ident!("pliron_exact"));
         v
     }
     fn fdiv(&mut self, a: Value, b: Value) -> Value {
@@ -979,7 +983,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         // enum tags, `char`, `NonZero`, niches).
         if let Some(op) = load.defining_op() {
             let r = format!("{}:{}", range.start, range.end);
-            self.note_op(op, "pliron_range", StringAttr::new(r));
+            self.note_op(op, pliron::ident!("pliron_range"), StringAttr::new(r));
         }
     }
     fn nonnull_metadata(&mut self, load: Value) {

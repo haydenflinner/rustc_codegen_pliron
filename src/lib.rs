@@ -1113,7 +1113,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
         module_name: &str,
         methods: &[AllocatorMethod],
     ) -> PlironModule {
-        let cx = CodegenCx::new(tcx, module_name);
+        let cx = CodegenCx::new(tcx, module_name, None);
         let usize = cx.type_isize();
         let ptr = cx.type_ptr();
         for method in methods {
@@ -1523,6 +1523,44 @@ impl ExtraBackendMethods for PlironCodegenBackend {
     }
 }
 
+/// Measurement-only: CPU time consumed by the calling thread itself, in ms.
+/// Unlike wall-clock `Instant`, descheduling under machine load does not
+/// count, so per-phase numbers stay meaningful on a busy host. Falls back to
+/// wall time where thread CPU clocks are unavailable.
+fn thread_cpu_ms() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn clock_gettime(clk: i32, ts: *mut [i64; 2]) -> i32;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 16; // macOS <time.h>
+        let mut ts = [0i64; 2];
+        if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return ts[0] as f64 * 1e3 + ts[1] as f64 / 1e6;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn clock_gettime(clk: i32, ts: *mut [i64; 2]) -> i32;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut ts = [0i64; 2];
+        if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return ts[0] as f64 * 1e3 + ts[1] as f64 / 1e6;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        0.0
+    }
+}
+
 // r[impl front.cgu.order]
 fn module_codegen(
     tcx: TyCtxt<'_>,
@@ -1535,8 +1573,12 @@ fn module_codegen(
         .sess
         .prof
         .generic_activity_with_arg("pliron_module", cgu_name.as_str());
+    // Measurement-only phase timers (PLIRON_MODGEN_FILE rows): thread CPU
+    // time, noise-free under machine load. A handful of clock reads per CGU.
+    let tphase = thread_cpu_ms();
     let cgu = tcx.codegen_unit(cgu_name);
-    let mut cx = CodegenCx::new(tcx, cgu_name.as_str());
+    let mut cx = CodegenCx::new(tcx, cgu_name.as_str(), Some(cgu.items().len()));
+    let ms_cxnew = thread_cpu_ms() - tphase;
     cx.st.borrow_mut().cgu = cgu_name.to_string();
     // rustc wants "bitcode" in this CGU's object (an rlib a later -Clto
     // link may read, `-Clinker-plugin-lto`, ...): embed our LTO payload.
@@ -1600,6 +1642,8 @@ fn module_codegen(
     let home_mode = home_mode.map(|m| if m == "skip" { "1" } else { m });
     let extra_set: rustc_hash::FxHashSet<_> =
         if home_mode.is_some() { extra.iter().copied().collect() } else { Default::default() };
+    let ms_xcgu = thread_cpu_ms() - tphase - ms_cxnew;
+    let tphase = thread_cpu_ms();
     for &inst in &extra {
         let sym = tcx.symbol_name(inst).name;
         // `=mono` adds inlined-mono conversion on top of `=all` copy
@@ -1643,6 +1687,8 @@ fn module_codegen(
             rustc_middle::mono::Visibility::Default,
         );
     }
+    let ms_predef_extra = thread_cpu_ms() - tphase;
+    let tphase = thread_cpu_ms();
     for &(mono_item, data) in &mono_items {
         // `inlined` local-copy and `Internal` instances share the same
         // dangling-call hazard as `extra` copies: xcgu copies elsewhere
@@ -1672,11 +1718,15 @@ fn module_codegen(
             data.visibility,
         );
     }
+    let ms_predef_mono = thread_cpu_ms() - tphase;
+    let tphase = thread_cpu_ms();
     let _sdef = tracing::info_span!(target: "pliron::phase", "define").entered();
     let _pgdef = tcx.sess.prof.generic_activity("pliron_define");
     for &(mono_item, data) in &mono_items {
         mono_item.define::<Builder<'_, '_>>(&mut cx, cgu_name.as_str(), data);
     }
+    let ms_define_mono = thread_cpu_ms() - tphase;
+    let tphase = thread_cpu_ms();
     for &inst in &extra {
         let data = rustc_middle::mono::MonoItemData {
             inlined: true,
@@ -1713,6 +1763,9 @@ fn module_codegen(
         field_order::record_cgu(&cx, cgu_name.as_str(), fns.chain(extra.iter().copied()));
     }
     drop(_sdef);
+    let ms_define = thread_cpu_ms() - tphase;
+    let tphase = thread_cpu_ms();
+    let (ir_ops, ir_blocks, _) = cx.pctx.borrow().ir_stats();
     let m = if cgupool::enabled(tcx) {
         // Hand the finished pliron module to the worker pool: IR-opt,
         // the facts merge and CLIF lowering all run off the main thread.
@@ -1734,6 +1787,21 @@ fn module_codegen(
         finish_module(&cx, cgu_name.as_str())
     };
     pliron_cfg::trace("*modgen*", tmod.elapsed().as_secs_f64() * 1e3, cgu_name.as_str());
+    // Measurement-only per-phase rows (no-op unless PLIRON_MODGEN_FILE is
+    // set). Separate from PLIRON_TRACE_FILE: that one logs every pipeline
+    // step (~70MB/compile on syn), and its write overhead would contaminate
+    // the phases being measured.
+    let ms_submit = thread_cpu_ms() - tphase;
+    if let Some(path) = env_get("PLIRON_MODGEN_FILE") {
+        use std::io::Write;
+        let line = format!(
+            "modgen {} cxnew {ms_cxnew:.3} xcgu {ms_xcgu:.3} predefx {ms_predef_extra:.3} predefm {ms_predef_mono:.3} defmono {ms_define_mono:.3} defx {ms_define:.3} submit {ms_submit:.3} nx {} nm {} ops {} blk {}\n",
+            cgu_name.as_str(), extra.len(), mono_items.len(), ir_ops, ir_blocks
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
     ModuleCodegen::new_regular(cgu_name.to_string(), m)
 }
 

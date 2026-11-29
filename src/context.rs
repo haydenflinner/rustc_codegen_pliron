@@ -78,8 +78,21 @@ pub fn map_linkage(l: RLinkage, vis: Visibility) -> Linkage {
 }
 
 impl<'tcx> CodegenCx<'tcx> {
-    pub fn new(tcx: TyCtxt<'tcx>, name: &str) -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>, name: &str, nmonoitems: Option<usize>) -> Self {
         let mut ctx = Context::new();
+        // Pre-reserve the IR arenas/pools for this CGU's expected size:
+        // their doubling growth copies the full contents at every step
+        // (the memmove hotspot in construction profiles), while reserved
+        // but untouched capacity is virtual memory only. ~160 ops per
+        // mono item covers syn's CGUs (84-160, incl. xcgu copies); an
+        // undershoot just falls back to doubling past the reservation.
+        // `nmonoitems` is None for synthetic modules (the allocator shim
+        // has no codegen_unit entry to count).
+        if let Some(nitems) = nmonoitems {
+            if tcx.sess.opts.optimize != rustc_session::config::OptLevel::No {
+                ctx.reserve_ir(nitems * 160 + 4096);
+            }
+        }
         let mname: String = name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
