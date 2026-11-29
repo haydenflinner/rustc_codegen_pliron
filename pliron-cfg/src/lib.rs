@@ -45,6 +45,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // rust-json -0.1k; the machine-level POSTIDXNEG residue adds no
     // measurable compression/html win beyond it. `PLIRON_AMODEISUB=0` off.
     "PLIRON_AMODEISUB",
+    // 2026-11-29: punroll relaxes its cost gate for pure splat-fill
+    // loops (vec![elem; n] shapes): compression -880k exact, the gap
+    // x1.031 -> x1.008. Branch elimination 35% of the win, mov chains
+    // -240k. hq.rs store increase +58k fully explained (stp scaled
+    // offsets need multiple-of-8, stride-20 alternates alignment —
+    // same bytes written, already inside the net). memset difference
+    // was a misread attribution. wasm neutral by default (counted
+    // fills already unrolled via PUNROLL_COUNTED_WASM), positive for
+    // explicit-simd128 long fills. Collateral neutral: regex -66,
+    // html +6, json -785, blind-sig noise. `PLIRON_PUNROLL_FILL=0` off.
+    "PLIRON_PUNROLL_FILL",
     // 2026-11-27: isub M,t -> bxor for all-ones M covering t (ranges
     // proof) — NonZero::ilog2's `63 - clz` -> `clz ^ 63` (eor
     // immediate, no movz+sub). With the ctlz_nz range seed and the
