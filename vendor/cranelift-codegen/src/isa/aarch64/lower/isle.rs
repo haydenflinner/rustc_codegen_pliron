@@ -2315,7 +2315,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             && self.lower_ctx.amode_shareable(val)
     }
 
-    /// PLIRON (`PLIRON_AMODEMAT=1`, opt-in): the `iadd`/`isub` behind a
+    /// PLIRON (`PLIRON_AMODEMAT`, default on, `=0` off): the `iadd`/`isub` behind a
     /// load/store base materializes in a register anyway — a non-amode
     /// use (compare, branch argument, arithmetic) forces it — so folding
     /// its constant into the access offset saves no instruction and only
@@ -2335,7 +2335,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// offset addition instead, a real regression for no liveness win.
     fn amode_no_fold_imm(&mut self, val: Value, ty: Type, offset: i32) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_AMODEMAT").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_AMODEMAT").as_deref() != Ok("0"))
             && self.amode_fold_ok(ty, offset)
             && self.lower_ctx.has_non_amode_use(val)
     }

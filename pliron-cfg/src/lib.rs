@@ -70,6 +70,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // not cost wall time (x1.064 exact was wall parity). regex exact-neutral;
     // its residuals are boundary copies, not layout. `PLIRON_LOOPPLACE=0` off.
     "PLIRON_LOOPPLACE",
+    // 2026-11-29: memrebase re-bases post-update memory uses onto the
+    // stepped pointer (IR-level elimination of the forced recurrence
+    // copy) + amodemat stops folding base constants when a non-amode
+    // use materializes the sum anyway. compression -59,814 exact
+    // (compress_inner -59,498 = exactly the census copy), html -540k
+    // (x0.995), regex +2k noise. cmp rewrite stays sub-gated
+    // (MEMREBASE_CMP=1, net-negative). `PLIRON_MEMREBASE=0`/
+    // `PLIRON_AMODEMAT=0` off.
+    "PLIRON_MEMREBASE",
+    "PLIRON_AMODEMAT",
     // 2026-11-27: isub M,t -> bxor for all-ones M covering t (ranges
     // proof) — NonZero::ilog2's `63 - clz` -> `clz ^ 63` (eor
     // immediate, no movz+sub). With the ctlz_nz range seed and the
