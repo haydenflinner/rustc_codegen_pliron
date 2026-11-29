@@ -258,11 +258,20 @@ instruction count:
 | blake3-scalar | 4.08 ms | 4.27 ms | 1.047 |
 | blind-sig | 1.85 ms | 1.87 ms | 1.012 |
 | pulldown-cmark | 4.99 ms | 4.97 ms | 0.996 |
-| regex | 3.67 ms | 3.89 ms | 1.059 |
+| regex | 3.67 ms | 3.56 ms | 0.969 (11-29 placefix) |
 | rust-compression | 3.12 ms | 3.17 ms | 1.017 |
 | rust-html-rewriter | 6.76 ms | 6.81 ms | 1.008 |
 | rust-json | 4.07 ms | 3.96 ms | 0.972 |
 | rust-protobuf | 6.94 ms | 6.55 ms | 0.944 |
+
+`PLIRON_PLACEFIX` (default on, 48a09a65+9e81d291, 11-29) repaired
+the vendored machine-block placement pass, which had been silently
+inactive for exactly the hot multi-loop functions it matters for
+(empty jump-only loop-chain heads emitted twice; the length-mismatch
+fell back to raw lowering order). regex `next_state` taken redirects
+-49% (now fewer than LLVM), regex wall ms x0.969 / cycles x0.961
+interleaved-min-9, IPC 3.95->4.09 vs LLVM 4.08 — the regex IPC gap
+is closed. See `history/2026-11-28-grind.md`.
 
 Since the 11-09 measurement `PLIRON_BJALIAS` (default on, afcc31b) removed ~600 dead
 `b .+4` fallthrough branches per binary — eager aliasing of bare-jump
