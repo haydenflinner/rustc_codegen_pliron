@@ -2858,7 +2858,7 @@ loops containing a call (the clone costs one instruction, a reload of
 the spilled vreg costs one too) now also compares materialization cost
 against the one-instruction reload.
 
-## `PLIRON_AMODEISUB` (aarch64, opt-in `=1`): `isub` base folding into load/store offsets
+## `PLIRON_AMODEISUB` (aarch64, default on, `=0` off): `isub` base folding into load/store offsets
 
 `src/isa/aarch64/inst.isle` (amode rule 1 next to the `iadd` fold) and
 `src/isa/aarch64/lower/isle.rs` (`amode_isub_offset`): a load or store
@@ -2875,5 +2875,30 @@ instead. brotli-7.0.0 `BrotliHistogramCombine`'s compaction loop
 (cluster.rs:202), rust-compression exact-count validation with
 `PLIRON_AMODEISUB=1` (2026-11-28): BrotliHistogramCombine +252k ->
 +173.4k (-78.6k executed instructions vs LLVM), total x1.031 -> x1.029;
-regex/rust-json/rust-html-rewriter unchanged. Regression tests:
-`pliron-clif-opt/tests/amodeisub.rs`.
+regex/rust-json/rust-html-rewriter unchanged in that first measurement.
+Regression tests: `pliron-clif-opt/tests/amodeisub.rs`. Flipped
+default-on after the 2026-11-28 post-index-negative-offset evaluation:
+compression overlap with `PLIRON_POSTIDXNEG` is complete, and exact
+collateral is positive (regex about -12k, html about -26k, rust-json
+about -0.1k).
+
+## `PLIRON_POSTIDXNEG` (aarch64, opt-in `=1`): single-use `sub` base re-addressing
+
+`src/machinst/mod.rs` (`set_mem_base_offset`, `sub_imm`),
+`src/isa/aarch64/inst/emit.rs` (the aarch64 implementations), and
+`src/machinst/vcode.rs` (the emit-time sweep): a post-index writeback can
+leave an access behind the bumped base in another block, where it is
+materialized as `sub tmp, base, #K; load/store [tmp, #off]`. The access
+is `[base + (off - K)]` in the same wrapping 64-bit address ring. When
+the subtraction result has exactly one use in the whole function
+(instruction operands, branch blockparam arguments and edge moves all
+counted), the difference encodes post-allocation (`simm9` or scaled
+`uimm12`; pair accesses use their scaled `simm7`), and neither input
+register is redefined across the gap, the sweep rebases the memory
+instruction and deletes the subtraction. Plain signed/unsigned-offset
+forms only: `mem_signed_offset` never matches the writeback-defining
+post-index instruction itself. A zero-register base is refused because
+memory base encoding 31 denotes SP rather than XZR. Calls, terminators
+and regalloc moves involving either input stop the scan conservatively.
+Regression tests:
+`pliron-clif-opt/tests/postidxneg.rs`.

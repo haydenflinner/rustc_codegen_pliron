@@ -4951,6 +4951,64 @@ impl MachInstEmit for Inst {
         }
     }
 
+    fn set_mem_base_offset(&mut self, new_base: Reg, off: i64) {
+        let ty = self.mem_type();
+        match self {
+            Inst::LoadP64 { mem, .. }
+            | Inst::StoreP64 { mem, .. }
+            | Inst::LoadP32 { mem, .. }
+            | Inst::StoreP32 { mem, .. }
+            | Inst::FpuLoadP64 { mem, .. }
+            | Inst::FpuStoreP64 { mem, .. }
+            | Inst::FpuLoadP128 { mem, .. }
+            | Inst::FpuStoreP128 { mem, .. } => {
+                if let PairAMode::SignedOffset { simm7, .. } = *mem {
+                    let simm7 = SImm7Scaled::maybe_from_i64(off, simm7.scale_ty)
+                        .expect("pair offset out of range");
+                    *mem = PairAMode::SignedOffset {
+                        reg: new_base,
+                        simm7,
+                    };
+                }
+            }
+            Inst::ULoad8 { mem, .. }
+            | Inst::SLoad8 { mem, .. }
+            | Inst::ULoad16 { mem, .. }
+            | Inst::SLoad16 { mem, .. }
+            | Inst::ULoad32 { mem, .. }
+            | Inst::SLoad32 { mem, .. }
+            | Inst::ULoad64 { mem, .. }
+            | Inst::Store8 { mem, .. }
+            | Inst::Store16 { mem, .. }
+            | Inst::Store32 { mem, .. }
+            | Inst::Store64 { mem, .. }
+            | Inst::FpuLoad16 { mem, .. }
+            | Inst::FpuLoad32 { mem, .. }
+            | Inst::FpuLoad64 { mem, .. }
+            | Inst::FpuLoad128 { mem, .. }
+            | Inst::FpuStore16 { mem, .. }
+            | Inst::FpuStore32 { mem, .. }
+            | Inst::FpuStore64 { mem, .. }
+            | Inst::FpuStore128 { mem, .. } => {
+                let ty = ty.expect("scalar access has a type");
+                *mem = if let Some(simm9) = SImm9::maybe_from_i64(off) {
+                    AMode::Unscaled {
+                        rn: new_base,
+                        simm9,
+                    }
+                } else {
+                    let uimm12 = UImm12Scaled::maybe_from_i64(off, ty)
+                        .expect("mem offset out of range");
+                    AMode::UnsignedOffset {
+                        rn: new_base,
+                        uimm12,
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+
     fn self_add_imm(&self) -> Option<(Reg, i64)> {
         match self {
             Inst::AluRRImm12 {
@@ -4964,6 +5022,24 @@ impl MachInstEmit for Inst {
                 ALUOp::Sub => Some((*rn, -i64::from(imm12.value()))),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    fn sub_imm(&self) -> Option<(Reg, Reg, i64)> {
+        match self {
+            Inst::AluRRImm12 {
+                alu_op: ALUOp::Sub,
+                size: OperandSize::Size64,
+                rd,
+                rn,
+                imm12,
+            } if rd.to_reg() != *rn
+                && rd.to_reg() != zero_reg()
+                && *rn != zero_reg() =>
+            {
+                Some((rd.to_reg(), *rn, i64::from(imm12.value())))
+            }
             _ => None,
         }
     }

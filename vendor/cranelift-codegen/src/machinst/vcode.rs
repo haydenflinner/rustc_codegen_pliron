@@ -3020,6 +3020,9 @@ impl<I: VCodeInst> VCode<I> {
                 .unwrap_or(u64::MAX)
         });
         let mut eh_local = 0u64;
+        // PLIRON POSTIDXNEG: function-global vreg use counts, built at
+        // most once (not once per emitted block).
+        let mut postidxneg_vuse: Option<FxHashMap<usize, u32>> = None;
         let t_loop0 = std::time::Instant::now();
         for (oi, &block) in final_order.iter().enumerate() {
             if merged[block.index()] {
@@ -4356,6 +4359,140 @@ impl<I: VCodeInst> VCode<I> {
                 }
                 self.insts[add_ix.index()] = I::gen_nop(0);
                 squashed[add_ix.index()] = true;
+            }
+
+            // PLIRON (`PLIRON_POSTIDXNEG=1`, opt-in): re-address the
+            // single memory use of `sub tmp, base, #C` as
+            // `[base + (off - C)]` and delete the subtraction. This is
+            // the post-index sweep's out-of-block residue: once the
+            // writeback has made `base` the post-bump pointer, a field
+            // access behind it is materialized as exactly this `sub`;
+            // LLVM uses a negative-offset `ldur`/`stur` instead. The
+            // result vreg must have exactly one use in the whole
+            // function (instruction operands plus branch arguments and
+            // edge moves), so deleting the subtraction cannot strand a
+            // live-out or a second consumer. The gap scan is conservative
+            // about either input being redefined, calls (whose implicit
+            // clobbers are not in `preg_ops`), and regalloc moves. The
+            // target access is a plain signed/unsigned-offset access —
+            // `mem_signed_offset` never matches a writeback form — so it
+            // is never the writeback-defining instruction itself.
+            static POSTIDXNEG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *POSTIDXNEG
+                .get_or_init(|| std::env::var("PLIRON_POSTIDXNEG").as_deref() == Ok("1"))
+            {
+                for k in 0..items.len() {
+                    let InstOrEdit::Inst(six) = items[k] else {
+                        continue;
+                    };
+                    if squashed[six.index()] {
+                        continue;
+                    }
+                    let Some((tmp, base, subimm)) = self.insts[six.index()].sub_imm()
+                    else {
+                        continue;
+                    };
+                    let Some(def_v) = self
+                        .inst_operands(six)
+                        .iter()
+                        .find(|o| o.kind() == OperandKind::Def)
+                        .map(|o| o.vreg().vreg())
+                    else {
+                        continue;
+                    };
+                    let counts = postidxneg_vuse.get_or_insert_with(|| {
+                        let mut m: FxHashMap<usize, u32> = FxHashMap::default();
+                        for op in &self.operands {
+                            if op.kind() == OperandKind::Use {
+                                *m.entry(op.vreg().vreg()).or_default() += 1;
+                            }
+                        }
+                        for ev in &regalloc.edit_vregs {
+                            if let Some(v) = ev {
+                                *m.entry(v.vreg()).or_default() += 1;
+                            }
+                        }
+                        // Branch blockparam arguments are uses too, but
+                        // are not instruction operands in regalloc2's
+                        // model. Counting them twice when an edge move
+                        // also names the same source is conservative
+                        // (it can only make the rewrite refuse).
+                        for b in 0..self.num_blocks() {
+                            let block = BlockIndex::new(b);
+                            let term = self.block_insns(block).last();
+                            if !self.is_branch(term) {
+                                continue;
+                            }
+                            for s in 0..self.block_succs(block).len() {
+                                for a in self.branch_blockparams(block, term, s) {
+                                    *m.entry(a.vreg()).or_default() += 1;
+                                }
+                            }
+                        }
+                        m
+                    });
+                    if counts.get(&def_v).copied() != Some(1) {
+                        continue;
+                    }
+                    let tmp_p = tmp.to_real_reg().map(PReg::from);
+                    let base_p = base.to_real_reg().map(PReg::from);
+                    let mut hit = None;
+                    let mut budget = 64;
+                    for j in k + 1..items.len() {
+                        if budget == 0 {
+                            break;
+                        }
+                        budget -= 1;
+                        match items[j] {
+                            InstOrEdit::Edit(Edit::Move { from, to }) => {
+                                if to.as_reg() == tmp_p
+                                    || to.as_reg() == base_p
+                                    || from.as_reg() == tmp_p
+                                {
+                                    break;
+                                }
+                            }
+                            InstOrEdit::Inst(mix) => {
+                                if squashed[mix.index()] {
+                                    continue;
+                                }
+                                let uses_def_v = self.inst_operands(mix).iter().any(|o| {
+                                    o.kind() == OperandKind::Use && o.vreg().vreg() == def_v
+                                });
+                                if uses_def_v {
+                                    if let Some((mb, off, _)) =
+                                        self.insts[mix.index()].mem_signed_offset()
+                                        && mb == tmp
+                                        && let Some(newoff) = off.checked_sub(subimm)
+                                        && self.insts[mix.index()].mem_offset_ok(newoff)
+                                    {
+                                        hit = Some((mix, newoff));
+                                    }
+                                    break;
+                                }
+                                let (uses, defs) = &preg_ops[mix.index()];
+                                if defs.iter().any(|r| *r == tmp || *r == base)
+                                    || uses.iter().any(|r| *r == tmp)
+                                    || self.insts[mix.index()].call_type() != CallType::None
+                                    || self.insts[mix.index()].is_term() != MachTerminator::None
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let Some((mix, newoff)) = hit else {
+                        continue;
+                    };
+                    self.insts[mix.index()].set_mem_base_offset(base, newoff);
+                    for r in &mut preg_ops[mix.index()].0 {
+                        if *r == tmp {
+                            *r = base;
+                        }
+                    }
+                    self.insts[six.index()] = I::gen_nop(0);
+                    squashed[six.index()] = true;
+                }
             }
 
             t_fuse += ti.elapsed();
