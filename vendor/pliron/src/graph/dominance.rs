@@ -1366,7 +1366,7 @@ mod tests {
     struct ScopeOp;
     impl ScopeOp {
         fn new(ctx: &mut Context) -> ScopeOp {
-            let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 1);
+            let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 1);
             // Create an entry block in the region.
             let region = op.deref(ctx).get_region(ctx, 0);
             let block = BasicBlock::new(ctx, None, vec![]);
@@ -1393,9 +1393,9 @@ mod tests {
         let op_a = Operation::new(
             ctx,
             FuncOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_a.insert_at_back(bb, ctx);
@@ -1403,9 +1403,9 @@ mod tests {
         let op_b = Operation::new(
             ctx,
             FuncOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_b.insert_at_back(bb, ctx);
@@ -1455,9 +1455,9 @@ mod tests {
         let inner_op = Operation::new(
             ctx,
             FuncOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         inner_op.insert_at_back(func.get_entry_block(ctx), ctx);
@@ -1480,9 +1480,9 @@ mod tests {
         let inner_op = Operation::new(
             ctx,
             FuncOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         inner_op.insert_at_back(func.get_entry_block(ctx), ctx);
@@ -1548,9 +1548,9 @@ mod tests {
         let op_a = Operation::new(
             ctx,
             FuncOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_a.insert_at_back(bb, ctx);
@@ -1561,9 +1561,9 @@ mod tests {
         let op_b = Operation::new(
             ctx,
             FuncOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_b.insert_at_back(scope.get_entry_block(ctx), ctx);
@@ -1600,18 +1600,18 @@ mod tests {
         let op_a = Operation::new(
             ctx,
             ScopeOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_a.insert_at_back(entry, ctx);
         let branch = Operation::new(
             ctx,
             BranchOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![b1, b2],
+            &[],
+            &[],
+            &[b1, b2],
             0,
         );
         branch.insert_at_back(entry, ctx);
@@ -1619,9 +1619,9 @@ mod tests {
         let op_b = Operation::new(
             ctx,
             ScopeOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_b.insert_at_back(b1, ctx);
@@ -1629,9 +1629,9 @@ mod tests {
         let op_c = Operation::new(
             ctx,
             ScopeOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_c.insert_at_back(b2, ctx);
@@ -1668,9 +1668,9 @@ mod tests {
         let def_op = Operation::new(
             ctx,
             ScopeOp::get_concrete_op_info(),
-            vec![i64_ty.into()],
-            vec![],
-            vec![],
+            &[i64_ty.into()],
+            &[],
+            &[],
             0,
         );
         def_op.insert_at_back(bb, ctx);
@@ -1678,9 +1678,9 @@ mod tests {
         let use_op = Operation::new(
             ctx,
             ScopeOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         use_op.insert_at_back(bb, ctx);
@@ -1710,9 +1710,9 @@ mod tests {
         let branch = Operation::new(
             ctx,
             BranchOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![arg_block],
+            &[],
+            &[],
+            &[arg_block],
             0,
         );
         branch.insert_at_back(entry, ctx);
@@ -1720,9 +1720,9 @@ mod tests {
         let op_in_arg_block = Operation::new(
             ctx,
             ScopeOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         op_in_arg_block.insert_at_back(arg_block, ctx);

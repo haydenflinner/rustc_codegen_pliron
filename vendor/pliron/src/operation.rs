@@ -335,14 +335,21 @@ pool_src!(RegPtr, Ptr<Region>, op_region_pool, Ptr<Region>, |e, _ctx, _op| {
 
 impl Operation {
     /// Create a new, unlinked (i.e., not in a basic block) operation.
+    /// PLIRON: the operand/result/successor lists are generic over
+    /// `AsRef` slices, so fixed-arity constructors pass stack arrays
+    /// (`&[lhs, rhs]`) and pay no per-op intermediate allocation; owned
+    /// `Vec`s still work unchanged.
     pub fn new(
         ctx: &mut Context,
         concrete_op: ConcreteOpInfo,
-        result_types: Vec<TypeHandle>,
-        operands: Vec<Value>,
-        successors: Vec<Ptr<BasicBlock>>,
+        result_types: impl AsRef<[TypeHandle]>,
+        operands: impl AsRef<[Value]>,
+        successors: impl AsRef<[Ptr<BasicBlock>]>,
         num_regions: usize,
     ) -> Ptr<Operation> {
+        let result_types = result_types.as_ref();
+        let operands = operands.as_ref();
+        let successors = successors.as_ref();
         let f = |self_ptr: Ptr<Operation>| Operation {
             self_ptr,
             concrete_op,
@@ -364,7 +371,7 @@ impl Operation {
             let mut pool = ctx.op_result_pool.borrow_mut();
             pool.reserve(result_types.len());
             let off = pool.len() as u32;
-            for ty in result_types {
+            for &ty in result_types {
                 pool.push(OpResult::new(ctx, ty));
             }
             OpSpan {

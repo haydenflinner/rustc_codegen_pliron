@@ -35,3 +35,20 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
 - **Interface casts** (`src/utils/trait_cast.rs`): the registered
   `(from, to)` pairs can be enumerated, so interface `TypeId`s are
   precomputed once.
+- **Vec-backed small-map spill** (`src/utils/table.rs`): `SmallMap`'s
+  spill backing is a plain insertion-ordered `Vec`, not an indexmap —
+  attribute dictionaries (the only use) reach a handful of entries at
+  most, so linear scans beat hashing string keys outright, and promotion
+  is one small allocation with no indexmap machinery. Iteration order
+  (insertion order) and swap-remove semantics are unchanged.
+- **No-alloc interning hits** (`src/attribute.rs`, `src/type.rs`):
+  attribute and type interning look up the intern tables before boxing
+  the value, so a hit (97% of lookups on real code) neither allocates
+  nor drops.
+- **Slice op constructors** (throughout `src/builtin/`, `pliron-llvm/`):
+  `Operation::new` and op constructors take `&[...]`/impl-`AsRef` slice
+  arguments instead of `Vec`, so call sites with empty or small fixed
+  operand/result/successor lists don't allocate.
+- **Arena pre-sizing** (`src/context.rs`): `Context::reserve_ir`
+  pre-reserves the op/block arenas and flat pools; the embedder sizes it
+  from the CGU's mono-item count.

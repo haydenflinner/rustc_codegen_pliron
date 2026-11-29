@@ -124,6 +124,15 @@ pub trait Type: Printable + Verify + Downcast + Sync + Send + Debug {
         Self: Sized,
     {
         let hash = t.hash_type();
+        // PLIRON: probe the store with the unboxed value first and box
+        // only on a miss — types repeat constantly across a CGU, so the
+        // hit path (the common case) pays no allocation and no drop of a
+        // temporary box. Same dedup direction as the insert path:
+        // new-value `eq_type` stored object.
+        let is = |other: &TypeObj| t.eq_type(&**other.0.borrow());
+        if let Some(idx) = ctx.type_store.get(hash, &is) {
+            return TypedHandle(TypeHandle(idx), PhantomData::<Self>);
+        }
         let idx = ctx.type_store.get_or_create_unique(
             TypeObj(RefCell::new(Box::new(t))),
             hash,

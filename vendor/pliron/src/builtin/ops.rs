@@ -123,9 +123,9 @@ impl Parsable for ModuleOp {
         let op = Operation::new(
             state_stream.state.ctx,
             Self::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
         let mut parser = (
@@ -151,7 +151,7 @@ impl ModuleOp {
     /// The underlying [Operation] is not linked to a [BasicBlock].
     /// The returned module has a single [crate::region::Region] with a single (BasicBlock)[crate::basic_block::BasicBlock].
     pub fn new(ctx: &mut Context, name: Identifier) -> ModuleOp {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 1);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 1);
         let opop = ModuleOp { op };
         opop.set_symbol_name(ctx, name);
 
@@ -184,7 +184,7 @@ impl FuncOp {
     /// The returned function has a single region with an empty `entry` block.
     pub fn new(ctx: &mut Context, name: Identifier, ty: TypedHandle<FunctionType>) -> Self {
         let ty_attr = TypeAttr::new(ty.into());
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 1);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 1);
 
         // Create an empty entry block.
         let arg_types = ty.deref(ctx).arg_types().clone();
@@ -259,9 +259,9 @@ impl Parsable for FuncOp {
         let op = Operation::new(
             state_stream.state.ctx,
             Self::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
 
@@ -377,9 +377,9 @@ impl ConstantOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![],
-            vec![],
+            &[result_type],
+            &[],
+            &[],
             0,
         );
         let op = ConstantOp { op };
@@ -456,9 +456,9 @@ impl ForwardRefOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![ty],
-            vec![],
-            vec![],
+            &[ty],
+            &[],
+            &[],
             0,
         );
         ForwardRefOp { op }

@@ -58,9 +58,9 @@ pub trait BinArithOp: SameOperandsAndResultType + OneResultInterface + NOpdsInte
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![lhs.get_type(ctx)],
-            vec![lhs, rhs],
-            vec![],
+            &[lhs.get_type(ctx)],
+            &[lhs, rhs],
+            &[],
             0,
         );
         Self::from_operation(op)
@@ -411,9 +411,9 @@ pub trait CastOpInterface: OneResultInterface + OneOpdInterface {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![res_type],
-            vec![operand],
-            vec![],
+            &[res_type],
+            &[operand],
+            &[],
             0,
         );
         Self::from_operation(op)

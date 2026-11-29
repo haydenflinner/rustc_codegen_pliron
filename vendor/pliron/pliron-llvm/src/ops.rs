@@ -120,9 +120,9 @@ impl ReturnOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![],
-            value.into_iter().collect(),
-            vec![],
+            &[],
+            value.as_slice(),
+            &[],
             0,
         );
         ReturnOp { op }
@@ -186,7 +186,7 @@ pub struct UnreachableOp;
 impl UnreachableOp {
     /// Create a new [UnreachableOp]
     pub fn new(ctx: &mut Context) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 0);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 0);
         UnreachableOp { op }
     }
 }
@@ -391,9 +391,9 @@ impl ICmpOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![res_ty],
-            vec![lhs, rhs],
-            vec![],
+            &[res_ty],
+            &[lhs, rhs],
+            &[],
             0,
         );
         let op = ICmpOp { op };
@@ -503,9 +503,9 @@ impl AllocaOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![ptr_ty],
-            vec![size],
-            vec![],
+            &[ptr_ty],
+            &[size],
+            &[],
             0,
         );
         let op = AllocaOp { op };
@@ -685,9 +685,9 @@ impl BrOp {
             op: Operation::new(
                 ctx,
                 Self::get_concrete_op_info(),
-                vec![],
+                &[],
                 dest_opds,
-                vec![dest],
+                &[dest],
                 0,
             ),
         }
@@ -731,9 +731,9 @@ impl CondBrOp {
             op: Operation::new(
                 ctx,
                 Self::get_concrete_op_info(),
-                vec![],
+                &[],
                 operands,
-                vec![true_dest, false_dest],
+                &[true_dest, false_dest],
                 0,
             ),
         };
@@ -1125,12 +1125,12 @@ impl SwitchOp {
         let (operands, segment_sizes) = Self::compute_segment_sizes(operand_segments);
 
         let case_dests = cases.iter().map(|case| case.dest);
-        let successors = vec![default_dest].into_iter().chain(case_dests).collect();
+        let successors: Vec<_> = vec![default_dest].into_iter().chain(case_dests).collect();
         let op = SwitchOp {
             op: Operation::new(
                 ctx,
                 Self::get_concrete_op_info(),
-                vec![],
+                &[],
                 operands,
                 successors,
                 0,
@@ -1420,12 +1420,12 @@ impl IndirectBrOp {
         operand_segments.extend(dests.iter().map(|(_, dest_opds)| dest_opds.clone()));
         let (operands, segment_sizes) = Self::compute_segment_sizes(operand_segments);
 
-        let successors = dests.iter().map(|(dest, _)| *dest).collect();
+        let successors: Vec<_> = dests.iter().map(|(dest, _)| *dest).collect();
         let op = IndirectBrOp {
             op: Operation::new(
                 ctx,
                 Self::get_concrete_op_info(),
-                vec![],
+                &[],
                 operands,
                 successors,
                 0,
@@ -1653,9 +1653,9 @@ impl GetElementPtrOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
+            &[result_type],
             opds,
-            vec![],
+            &[],
             0,
         );
         let src_elem_type = TypeAttr::new(src_elem_type);
@@ -1768,9 +1768,9 @@ impl LoadOp {
             op: Operation::new(
                 ctx,
                 Self::get_concrete_op_info(),
-                vec![res_ty],
-                vec![ptr],
-                vec![],
+                &[res_ty],
+                &[ptr],
+                &[],
                 0,
             ),
         }
@@ -1811,9 +1811,9 @@ impl StoreOp {
             op: Operation::new(
                 ctx,
                 Self::get_concrete_op_info(),
-                vec![],
-                vec![value, ptr],
-                vec![],
+                &[],
+                &[value, ptr],
+                &[],
                 0,
             ),
         }
@@ -1865,9 +1865,9 @@ impl AtomicRmwOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![res_ty],
-            vec![ptr, val],
-            vec![],
+            &[res_ty],
+            &[ptr, val],
+            &[],
             0,
         );
         let op = AtomicRmwOp { op };
@@ -1958,9 +1958,9 @@ impl AtomicCmpxchgOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![res_ty],
-            vec![ptr, cmp, new_val],
-            vec![],
+            &[res_ty],
+            &[ptr, cmp, new_val],
+            &[],
             0,
         );
         let op = AtomicCmpxchgOp { op };
@@ -2006,7 +2006,7 @@ impl Verify for FenceOp {
 impl FenceOp {
     /// Create a new [FenceOp].
     pub fn new(ctx: &mut Context, ordering: AtomicOrderingAttr, syncscope: SyncScopeAttr) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 0);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 0);
         let op = FenceOp { op };
         op.set_attr_llvm_fence_ordering(ctx, ordering);
         op.set_syncscope(ctx, syncscope);
@@ -2076,9 +2076,9 @@ impl AtomicLoadOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![res_ty],
-            vec![ptr],
-            vec![],
+            &[res_ty],
+            &[ptr],
+            &[],
             0,
         );
         let op = AtomicLoadOp { op };
@@ -2146,9 +2146,9 @@ impl AtomicStoreOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![],
-            vec![value, ptr],
-            vec![],
+            &[],
+            &[value, ptr],
+            &[],
             0,
         );
         let op = AtomicStoreOp { op };
@@ -2223,9 +2223,9 @@ impl InlineAsmOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_ty],
+            &[result_ty],
             inputs,
-            vec![],
+            &[],
             0,
         );
         let op = InlineAsmOp { op };
@@ -2273,9 +2273,9 @@ impl CallOp {
                 let op = Operation::new(
                     ctx,
                     Self::get_concrete_op_info(),
-                    vec![res_ty],
+                    &[res_ty],
                     args,
-                    vec![],
+                    &[],
                     0,
                 );
                 let op = CallOp { op };
@@ -2287,9 +2287,9 @@ impl CallOp {
                 let op = Operation::new(
                     ctx,
                     Self::get_concrete_op_info(),
-                    vec![res_ty],
+                    &[res_ty],
                     args,
-                    vec![],
+                    &[],
                     0,
                 );
                 CallOp { op }
@@ -2566,9 +2566,9 @@ impl ConstantOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![],
-            vec![],
+            &[result_type],
+            &[],
+            &[],
             0,
         );
         let op = ConstantOp { op };
@@ -2647,9 +2647,9 @@ impl UndefOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![],
-            vec![],
+            &[result_ty],
+            &[],
+            &[],
             0,
         );
         UndefOp { op }
@@ -2677,9 +2677,9 @@ impl PoisonOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![],
-            vec![],
+            &[result_ty],
+            &[],
+            &[],
             0,
         );
         PoisonOp { op }
@@ -2714,9 +2714,9 @@ impl FreezeOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![value],
-            vec![],
+            &[result_ty],
+            &[value],
+            &[],
             0,
         );
         FreezeOp { op }
@@ -2744,9 +2744,9 @@ impl ZeroOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![],
-            vec![],
+            &[result_ty],
+            &[],
+            &[],
             0,
         );
         ZeroOp { op }
@@ -2793,7 +2793,7 @@ pub struct GlobalOp;
 impl GlobalOp {
     /// Create a new [GlobalOp]. An initializer region can be added later if needed.
     pub fn new(ctx: &mut Context, name: Identifier, ty: TypeHandle) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 0);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 0);
         let op = GlobalOp { op };
         op.set_symbol_name(ctx, name);
         op.set_attr_llvm_global_type(ctx, TypeAttr::new(ty));
@@ -3084,9 +3084,9 @@ impl AddressOfOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![],
-            vec![],
+            &[result_type],
+            &[],
+            &[],
             0,
         );
         let op = AddressOfOp { op };
@@ -3202,7 +3202,7 @@ impl Verify for BlockTagOp {
 
 impl BlockTagOp {
     pub fn new(ctx: &mut Context, tag: u64) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 0);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 0);
         let op = Self { op };
         let tag_ty = IntegerType::get(ctx, 64, Signedness::Signless);
         op.set_attr_llvm_block_tag_id(
@@ -3253,9 +3253,9 @@ impl BlockAddressOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![],
-            vec![],
+            &[result_type],
+            &[],
+            &[],
             0,
         );
         let op = Self { op };
@@ -3815,9 +3815,9 @@ impl InsertValueOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![aggregate, value],
-            vec![],
+            &[result_type],
+            &[aggregate, value],
+            &[],
             0,
         );
         let op = InsertValueOp { op };
@@ -3929,9 +3929,9 @@ impl ExtractValueOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![aggregate],
-            vec![],
+            &[result_type],
+            &[aggregate],
+            &[],
             0,
         );
         let op = ExtractValueOp { op };
@@ -4043,9 +4043,9 @@ impl InsertElementOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![vector, element, index],
-            vec![],
+            &[result_type],
+            &[vector, element, index],
+            &[],
             0,
         );
         InsertElementOp { op }
@@ -4120,9 +4120,9 @@ impl ExtractElementOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![vector, index],
-            vec![],
+            &[result_type],
+            &[vector, index],
+            &[],
             0,
         );
         ExtractElementOp { op }
@@ -4228,9 +4228,9 @@ impl ShuffleVectorOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type.into()],
-            vec![vector1, vector2],
-            vec![],
+            &[result_type.into()],
+            &[vector1, vector2],
+            &[],
             0,
         );
 
@@ -4279,9 +4279,9 @@ impl SelectOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_type],
-            vec![cond, true_val, false_val],
-            vec![],
+            &[result_type],
+            &[cond, true_val, false_val],
+            &[],
             0,
         );
         Self { op }
@@ -4398,9 +4398,9 @@ impl FNegOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![arg.get_type(ctx)],
-            vec![arg],
-            vec![],
+            &[arg.get_type(ctx)],
+            &[arg],
+            &[],
             0,
         );
         let op = FNegOp { op };
@@ -4512,9 +4512,9 @@ impl FCmpOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![lhs, rhs],
-            vec![],
+            &[result_ty],
+            &[lhs, rhs],
+            &[],
             0,
         );
         let op = FCmpOp { op };
@@ -4590,9 +4590,9 @@ impl CallIntrinsicOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![res_ty],
+            &[res_ty],
             operands,
-            vec![],
+            &[],
             0,
         );
         let op = CallIntrinsicOp { op };
@@ -4786,9 +4786,9 @@ impl VAArgOp {
         let op = Operation::new(
             ctx,
             Self::get_concrete_op_info(),
-            vec![ty],
-            vec![list],
-            vec![],
+            &[ty],
+            &[list],
+            &[],
             0,
         );
         VAArgOp { op }
@@ -4820,7 +4820,7 @@ impl FuncOp {
     /// Create a new empty [FuncOp].
     pub fn new(ctx: &mut Context, name: Identifier, ty: TypedHandle<FuncType>) -> Self {
         let ty_attr = TypeAttr::new(ty.into());
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 0);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), &[], &[], &[], 0);
         let opop = FuncOp { op };
         opop.set_symbol_name(ctx, name);
         opop.set_attr_llvm_func_type(ctx, ty_attr);
@@ -4920,9 +4920,9 @@ impl Parsable for FuncOp {
         let op = Operation::new(
             state_stream.state.ctx,
             Self::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             0,
         );
 

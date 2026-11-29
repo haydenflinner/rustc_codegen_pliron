@@ -72,6 +72,7 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
+    format,
     string::{String, ToString},
     vec::Vec,
 };
@@ -209,6 +210,74 @@ pub(crate) fn attr_intern(ctx: &Context, obj: AttrObj) -> AttrInstId {
     AttrInstId(u32::try_from(idx).expect("attr store index overflow"))
 }
 
+/// PLIRON: measurement-only tallies behind `PLIRON_ATTR_STATS` — interning
+/// hits/misses, dict sets and promotions, dumped at context drop. Atomics
+/// cost ~1ns per event even when enabled; disabled they cost one relaxed
+/// load of a false flag.
+pub static ATTR_STATS_HIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static ATTR_STATS_MISS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static ATTR_STATS_PROMOTE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static ATTR_STATS_SET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn attr_stats_on() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static ON: AtomicU8 = AtomicU8::new(2);
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        0 => false,
+        _ => {
+            let on = std::env::var_os("PLIRON_ATTR_STATS").is_some();
+            ON.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// PLIRON: measurement-only per-(key, attr-id) set counts behind
+/// `PLIRON_ATTR_STATS` — a mutex'd table, contended but measurement-only.
+static ATTR_KEY_STATS: LazyLock<std::sync::Mutex<alloc::collections::BTreeMap<(String, String), u64>>> =
+    LazyLock::new(|| std::sync::Mutex::new(alloc::collections::BTreeMap::new()));
+
+pub(crate) fn attr_stats_key(key: &Identifier, attr: AttrId) {
+    let mut g = ATTR_KEY_STATS.lock().unwrap();
+    *g.entry((key.to_string(), format!("{}", attr))).or_insert(0) += 1;
+}
+
+/// PLIRON: dump the per-(key, attr-id) table, most frequent first.
+pub fn attr_stats_dump_keys() -> String {
+    let g = ATTR_KEY_STATS.lock().unwrap();
+    let mut rows: Vec<_> = g.iter().collect();
+    rows.sort_by_key(|(_, c)| core::cmp::Reverse(**c));
+    rows.iter()
+        .map(|((k, a), c)| format!("{c} {k} <- {a}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// PLIRON: intern `v` without boxing it on the hit path — probe the
+/// store with the unboxed value first and box only on a miss. The
+/// overwhelmingly common case (the attr value already exists in the
+/// context: overflow-flag combinations, alignments, small integer
+/// constants) then costs one hash + one probe + one `eq_attr`, with no
+/// allocation and no drop of a temporary box.
+pub(crate) fn intern_attr<T: Attribute>(ctx: &Context, v: T) -> AttrInstId {
+    let hash = v.hash_attr();
+    if let Some(idx) = ctx
+        .attr_store
+        .get(hash, &|e: &AttrEntry| v.eq_attr(&*e.obj))
+    {
+        if attr_stats_on() {
+            ATTR_STATS_HIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        return AttrInstId(u32::try_from(idx).expect("attr store index overflow"));
+    }
+    if attr_stats_on() {
+        ATTR_STATS_MISS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    attr_intern(ctx, AttrObj::from(v))
+}
+
 /// PLIRON: resolve `id` to its interned [AttrObj]. The reference
 /// borrows `ctx`'s store, so it outlives any `Ref` borrow of the
 /// containing [crate::operation::Operation].
@@ -241,7 +310,10 @@ fn attr_should_outline_id(ctx: &Context, id: AttrInstId) -> bool {
 }
 
 /// PLIRON: dict values are [AttrInstId] handles into the context attr
-/// store, not per-op [AttrObj]s.
+/// store, not per-op [AttrObj]s. Inline capacity 1: measured on syn,
+/// dicts go straight from 1 to 3+ entries (no exactly-2 dicts — the
+/// promotion count is identical at N=1 and N=2), so a larger inline
+/// capacity would be pure memory cost with no spill reduction.
 pub type AttributeDictContainer = SmallMap<Identifier, AttrInstId, 1>;
 
 /// A dictionary of attributes, mapping keys to attribute objects.
@@ -300,8 +372,14 @@ impl AttributeDict {
     }
 
     /// Set the attribute value for key `k`, interning it in `ctx`.
+    /// PLIRON: `v` is boxed only when the store has no equal attribute
+    /// yet — see [intern_attr].
     pub fn set<T: Attribute>(&mut self, ctx: &Context, k: Identifier, v: T) {
-        self.0.insert(k, attr_intern(ctx, AttrObj::from(v)));
+        if attr_stats_on() {
+            ATTR_STATS_SET.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            attr_stats_key(&k, v.get_attr_id());
+        }
+        self.0.insert(k, intern_attr(ctx, v));
     }
 
     /// Set an already-boxed attribute object for key `k`, interning it.

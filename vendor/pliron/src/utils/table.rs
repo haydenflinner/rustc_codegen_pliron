@@ -598,7 +598,7 @@ pub mod htable {
 
 /// Hash table optimized for the common case of very few entries.
 pub mod smalltable {
-    use alloc::boxed::Box;
+    use alloc::{boxed::Box, vec::Vec};
     use core::{fmt, hash::Hash, mem};
     use indexmap::Equivalent;
 
@@ -612,16 +612,23 @@ pub mod smalltable {
     /// heap-allocated [IMap].
     enum MapRepr<K, V, const N: usize> {
         Inline(SmallVec<[(K, V); N]>),
-        Spilled(Box<IMap<K, V>>),
+        /// PLIRON: the spill backing is a plain insertion-ordered `Vec`,
+        /// not an indexmap. Attribute dictionaries (the only use) reach
+        /// a handful of entries at most, so linear scans beat hashing
+        /// string keys outright, promotion is one small allocation with
+        /// no indexmap machinery, and iteration order — insertion order —
+        /// is identical either way.
+        Spilled(Vec<(K, V)>),
     }
 
-    /// A hash map, with a fast non-cryptographic hasher and deterministic
-    /// iteration order, optimized for the common case of very few entries.
+    /// A map with deterministic (insertion-order) iteration, optimized
+    /// for the common case of very few entries.
     ///
     /// Up to `N` entries are stored inline, in a flat, linearly-scanned
     /// array, with no heap allocation and no hashing. Once an insert
     /// grows the map past `N` entries, it transparently and permanently
-    /// promotes itself to an [IMap]
+    /// promotes itself to a heap `Vec`, still linearly scanned — these
+    /// maps stay small, and a scan beats hashing string keys.
     pub struct SmallMap<K, V, const N: usize>(MapRepr<K, V, N>);
 
     impl<K, V, const N: usize> Default for SmallMap<K, V, N> {
@@ -673,7 +680,7 @@ pub mod smalltable {
         pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
             match &mut self.0 {
                 MapRepr::Inline(v) => v.retain(|(k, v)| f(k, v)),
-                MapRepr::Spilled(m) => m.retain(f),
+                MapRepr::Spilled(m) => m.retain_mut(|(k, v)| f(k, v)),
             }
         }
 
@@ -710,13 +717,14 @@ pub mod smalltable {
     }
 
     impl<K: Hash + Eq, V, const N: usize> SmallMap<K, V, N> {
-        /// Moves from inline storage to a heap-allocated [IMap].
-        fn promote(inline: &mut SmallVec<[(K, V); N]>) -> Box<IMap<K, V>> {
-            let mut map = IMap::with_capacity_and_hasher(inline.len() + 1, FxBuildHasher);
-            for (k, v) in inline.drain(..) {
-                map.insert(k, v);
+        /// Moves from inline storage to a heap-allocated `Vec`.
+        fn promote(inline: &mut SmallVec<[(K, V); N]>) -> Vec<(K, V)> {
+            if crate::attribute::attr_stats_on() {
+                crate::attribute::ATTR_STATS_PROMOTE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
-            Box::new(map)
+            let mut map = Vec::with_capacity(inline.len() + 4);
+            map.extend(inline.drain(..));
+            map
         }
 
         /// Inserts a key-value pair into the map.
@@ -737,12 +745,18 @@ pub mod smalltable {
                         None
                     } else {
                         let mut map = Self::promote(v);
-                        let old = map.insert(key, value);
+                        map.push((key, value));
                         self.0 = MapRepr::Spilled(map);
-                        old
+                        None
                     }
                 }
-                MapRepr::Spilled(map) => map.insert(key, value),
+                MapRepr::Spilled(map) => {
+                    if let Some(i) = map.iter().position(|(k, _)| *k == key) {
+                        return Some(mem::replace(&mut map[i].1, value));
+                    }
+                    map.push((key, value));
+                    None
+                }
             }
         }
 
@@ -753,7 +767,9 @@ pub mod smalltable {
         {
             match &self.0 {
                 MapRepr::Inline(v) => v.iter().find(|(k, _)| key.equivalent(k)).map(|(_, v)| v),
-                MapRepr::Spilled(map) => map.get(key),
+                MapRepr::Spilled(map) => {
+                    map.iter().find(|(k, _)| key.equivalent(k)).map(|(_, v)| v)
+                }
             }
         }
 
@@ -768,7 +784,10 @@ pub mod smalltable {
                     let i = v.iter().position(|(k, _)| key.equivalent(k))?;
                     Some(&mut v[i].1)
                 }
-                MapRepr::Spilled(map) => map.get_mut(key),
+                MapRepr::Spilled(map) => {
+                    let i = map.iter().position(|(k, _)| key.equivalent(k))?;
+                    Some(&mut map[i].1)
+                }
             }
         }
 
@@ -782,7 +801,10 @@ pub mod smalltable {
                     .iter()
                     .find(|(k, _)| key.equivalent(k))
                     .map(|(k, v)| (k, v)),
-                MapRepr::Spilled(map) => map.get_key_value(key),
+                MapRepr::Spilled(map) => map
+                    .iter()
+                    .find(|(k, _)| key.equivalent(k))
+                    .map(|(k, v)| (k, v)),
             }
         }
 
@@ -806,38 +828,26 @@ pub mod smalltable {
                     .iter()
                     .position(|(k, _)| key.equivalent(k))
                     .map(|i| v.swap_remove(i).1),
-                MapRepr::Spilled(map) => map.swap_remove(key),
+                MapRepr::Spilled(map) => map
+                    .iter()
+                    .position(|(k, _)| key.equivalent(k))
+                    .map(|i| map.swap_remove(i).1),
             }
         }
 
         /// Gets the given key's corresponding entry in the map for
         /// in-place manipulation.
+        /// PLIRON: both reprs are insertion-ordered slices now, so the
+        /// entry is a uniform (map, position-or-key) pair with no
+        /// indexmap entry types in the way.
         pub fn entry(&mut self, key: K) -> Entry<'_, K, V, N> {
-            if let MapRepr::Inline(v) = &self.0 {
-                if let Some(index) = v.iter().position(|(k, _)| *k == key) {
-                    let MapRepr::Inline(v) = &mut self.0 else {
-                        unreachable!()
-                    };
-                    return Entry::Occupied(OccupiedEntry(OccupiedEntryRepr::Inline {
-                        vec: v,
-                        index,
-                    }));
-                }
-                return Entry::Vacant(VacantEntry(VacantEntryRepr::Inline {
-                    repr: &mut self.0,
-                    key,
-                }));
-            }
-            let MapRepr::Spilled(map) = &mut self.0 else {
-                unreachable!()
+            let found = match &self.0 {
+                MapRepr::Inline(v) => v.iter().position(|(k, _)| *k == key),
+                MapRepr::Spilled(map) => map.iter().position(|(k, _)| *k == key),
             };
-            match map.entry(key) {
-                indexmap::map::Entry::Occupied(e) => {
-                    Entry::Occupied(OccupiedEntry(OccupiedEntryRepr::Spilled(e)))
-                }
-                indexmap::map::Entry::Vacant(e) => {
-                    Entry::Vacant(VacantEntry(VacantEntryRepr::Spilled(e)))
-                }
+            match found {
+                Some(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
+                None => Entry::Vacant(VacantEntry { map: self, key }),
             }
         }
     }
@@ -905,48 +915,50 @@ pub mod smalltable {
         }
     }
 
-    enum OccupiedEntryRepr<'a, K, V, const N: usize> {
-        Inline {
-            vec: &'a mut SmallVec<[(K, V); N]>,
-            index: usize,
-        },
-        Spilled(indexmap::map::OccupiedEntry<'a, K, V>),
+    /// A view into an occupied entry in a [SmallMap].
+    pub struct OccupiedEntry<'a, K, V, const N: usize> {
+        map: &'a mut SmallMap<K, V, N>,
+        index: usize,
     }
 
-    /// A view into an occupied entry in a [SmallMap].
-    pub struct OccupiedEntry<'a, K, V, const N: usize>(OccupiedEntryRepr<'a, K, V, N>);
-
     impl<'a, K, V, const N: usize> OccupiedEntry<'a, K, V, N> {
+        #[inline]
+        fn pair(&self) -> &(K, V) {
+            match &self.map.0 {
+                MapRepr::Inline(v) => &v[self.index],
+                MapRepr::Spilled(m) => &m[self.index],
+            }
+        }
+
+        #[inline]
+        fn pair_mut(&mut self) -> &mut (K, V) {
+            match &mut self.map.0 {
+                MapRepr::Inline(v) => &mut v[self.index],
+                MapRepr::Spilled(m) => &mut m[self.index],
+            }
+        }
+
         /// Gets a reference to the key in the entry.
         pub fn key(&self) -> &K {
-            match &self.0 {
-                OccupiedEntryRepr::Inline { vec, index } => &vec[*index].0,
-                OccupiedEntryRepr::Spilled(e) => e.key(),
-            }
+            &self.pair().0
         }
 
         /// Gets a reference to the value in the entry.
         pub fn get(&self) -> &V {
-            match &self.0 {
-                OccupiedEntryRepr::Inline { vec, index } => &vec[*index].1,
-                OccupiedEntryRepr::Spilled(e) => e.get(),
-            }
+            &self.pair().1
         }
 
         /// Gets a mutable reference to the value in the entry.
         pub fn get_mut(&mut self) -> &mut V {
-            match &mut self.0 {
-                OccupiedEntryRepr::Inline { vec, index } => &mut vec[*index].1,
-                OccupiedEntryRepr::Spilled(e) => e.get_mut(),
-            }
+            &mut self.pair_mut().1
         }
 
         /// Converts the `OccupiedEntry` into a mutable reference to the
         /// value in the entry with a lifetime bound to the map itself.
         pub fn into_mut(self) -> &'a mut V {
-            match self.0 {
-                OccupiedEntryRepr::Inline { vec, index } => &mut vec[index].1,
-                OccupiedEntryRepr::Spilled(e) => e.into_mut(),
+            match &mut self.map.0 {
+                MapRepr::Inline(v) => &mut v[self.index].1,
+                MapRepr::Spilled(m) => &mut m[self.index].1,
             }
         }
 
@@ -957,32 +969,24 @@ pub mod smalltable {
 
         /// Takes the value out of the entry, and returns it.
         pub fn remove(self) -> V {
-            match self.0 {
-                OccupiedEntryRepr::Inline { vec, index } => vec.swap_remove(index).1,
-                OccupiedEntryRepr::Spilled(e) => e.swap_remove(),
+            match &mut self.map.0 {
+                MapRepr::Inline(v) => v.swap_remove(self.index).1,
+                MapRepr::Spilled(m) => m.swap_remove(self.index).1,
             }
         }
     }
 
-    enum VacantEntryRepr<'a, K, V, const N: usize> {
-        Inline {
-            repr: &'a mut MapRepr<K, V, N>,
-            key: K,
-        },
-        Spilled(indexmap::map::VacantEntry<'a, K, V>),
-    }
-
     /// A view into a vacant entry in a [SmallMap].
-    pub struct VacantEntry<'a, K, V, const N: usize>(VacantEntryRepr<'a, K, V, N>);
+    pub struct VacantEntry<'a, K, V, const N: usize> {
+        map: &'a mut SmallMap<K, V, N>,
+        key: K,
+    }
 
     impl<'a, K, V, const N: usize> VacantEntry<'a, K, V, N> {
         /// Gets a reference to the key that would be used when inserting a
         /// value through the `VacantEntry`.
         pub fn key(&self) -> &K {
-            match &self.0 {
-                VacantEntryRepr::Inline { key, .. } => key,
-                VacantEntryRepr::Spilled(e) => e.key(),
-            }
+            &self.key
         }
     }
 
@@ -990,33 +994,30 @@ pub mod smalltable {
         /// Sets the value of the entry with the `VacantEntry`'s key, and
         /// returns a mutable reference to it.
         pub fn insert(self, value: V) -> &'a mut V {
-            match self.0 {
-                VacantEntryRepr::Inline { repr, key } => {
-                    let needs_promotion = match &*repr {
-                        MapRepr::Inline(v) => v.len() >= N,
-                        MapRepr::Spilled(_) => unreachable!(),
-                    };
-                    if !needs_promotion {
-                        let MapRepr::Inline(v) = repr else {
-                            unreachable!()
-                        };
+            let key = self.key;
+            let map = self.map;
+            match &mut map.0 {
+                MapRepr::Inline(v) => {
+                    if v.len() < N {
                         v.push((key, value));
-                        &mut v.last_mut().unwrap().1
+                        let i = v.len() - 1;
+                        &mut v[i].1
                     } else {
-                        let MapRepr::Inline(v) = &mut *repr else {
+                        let mut spilled = SmallMap::<K, V, N>::promote(v);
+                        spilled.push((key, value));
+                        map.0 = MapRepr::Spilled(spilled);
+                        let MapRepr::Spilled(m) = &mut map.0 else {
                             unreachable!()
                         };
-                        let mut map = SmallMap::<K, V, N>::promote(v);
-                        map.insert(key, value);
-                        *repr = MapRepr::Spilled(map);
-                        let MapRepr::Spilled(map) = repr else {
-                            unreachable!()
-                        };
-                        let index = map.len() - 1;
-                        map.get_index_mut(index).unwrap().1
+                        let i = m.len() - 1;
+                        &mut m[i].1
                     }
                 }
-                VacantEntryRepr::Spilled(e) => e.insert(value),
+                MapRepr::Spilled(m) => {
+                    m.push((key, value));
+                    let i = m.len() - 1;
+                    &mut m[i].1
+                }
             }
         }
     }
@@ -1025,7 +1026,7 @@ pub mod smalltable {
     /// [SmallMap::iter].
     pub enum MapIter<'a, K, V> {
         Inline(core::slice::Iter<'a, (K, V)>),
-        Spilled(indexmap::map::Iter<'a, K, V>),
+        Spilled(core::slice::Iter<'a, (K, V)>),
     }
 
     impl<'a, K, V> Iterator for MapIter<'a, K, V> {
@@ -1034,7 +1035,7 @@ pub mod smalltable {
         fn next(&mut self) -> Option<Self::Item> {
             match self {
                 MapIter::Inline(it) => it.next().map(|(k, v)| (k, v)),
-                MapIter::Spilled(it) => it.next(),
+                MapIter::Spilled(it) => it.next().map(|(k, v)| (k, v)),
             }
         }
 
@@ -1059,7 +1060,7 @@ pub mod smalltable {
     /// [SmallMap::iter_mut].
     pub enum MapIterMut<'a, K, V> {
         Inline(core::slice::IterMut<'a, (K, V)>),
-        Spilled(indexmap::map::IterMut<'a, K, V>),
+        Spilled(core::slice::IterMut<'a, (K, V)>),
     }
 
     impl<'a, K, V> Iterator for MapIterMut<'a, K, V> {
@@ -1068,7 +1069,7 @@ pub mod smalltable {
         fn next(&mut self) -> Option<Self::Item> {
             match self {
                 MapIterMut::Inline(it) => it.next().map(|(k, v)| (&*k, v)),
-                MapIterMut::Spilled(it) => it.next(),
+                MapIterMut::Spilled(it) => it.next().map(|(k, v)| (&*k, v)),
             }
         }
 
@@ -1084,7 +1085,7 @@ pub mod smalltable {
     /// `IntoIterator for SmallMap`.
     pub enum MapIntoIter<K, V, const N: usize> {
         Inline(smallvec::IntoIter<[(K, V); N]>),
-        Spilled(indexmap::map::IntoIter<K, V>),
+        Spilled(alloc::vec::IntoIter<(K, V)>),
     }
 
     impl<K, V, const N: usize> Iterator for MapIntoIter<K, V, N> {
@@ -1112,7 +1113,7 @@ pub mod smalltable {
         fn into_iter(self) -> Self::IntoIter {
             match self.0 {
                 MapRepr::Inline(v) => MapIntoIter::Inline(v.into_iter()),
-                MapRepr::Spilled(map) => MapIntoIter::Spilled((*map).into_iter()),
+                MapRepr::Spilled(map) => MapIntoIter::Spilled(map.into_iter()),
             }
         }
     }

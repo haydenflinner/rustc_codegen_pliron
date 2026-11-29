@@ -250,9 +250,9 @@ mod tests {
                 op: Operation::new(
                     ctx,
                     Self::get_concrete_op_info(),
-                    vec![i64_ty.into()],
-                    vec![],
-                    vec![],
+                    &[i64_ty.into()],
+                    &[],
+                    &[],
                     0,
                 ),
             }
@@ -290,9 +290,9 @@ mod tests {
         let op = Operation::new(
             &mut ctx,
             ZeroOp::get_concrete_op_info(),
-            vec![i64_ty.into(), i64_ty.into(), i64_ty.into()],
-            vec![],
-            vec![],
+            &[i64_ty.into(), i64_ty.into(), i64_ty.into()],
+            &[],
+            &[],
             0,
         );
 

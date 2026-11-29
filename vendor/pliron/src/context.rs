@@ -200,6 +200,30 @@ impl Context {
         Self::default()
     }
 
+    /// PLIRON: pre-reserve the big containers for a CGU of about `ops`
+    /// operations. Growth of the `Vec`-backed arenas and pools copies
+    /// their full contents on every doubling (the `_platform_memmove`
+    /// hotspot in construction profiles); reserving once up front turns
+    /// that into a single large, lazily-committed allocation — untouched
+    /// excess capacity never becomes RSS. Estimates may overshoot freely
+    /// (virtual memory only); undershooting just falls back to the usual
+    /// doubling past the reservation.
+    pub fn reserve_ir(&mut self, ops: usize) {
+        self.operations.reserve(ops);
+        self.basic_blocks.reserve(ops / 6 + 256);
+        self.regions.reserve(256);
+        self.op_links.borrow_mut().reserve(ops);
+        self.block_links.borrow_mut().reserve(ops / 6 + 256);
+        self.op_kind.borrow_mut().reserve(ops);
+        self.op_operand_pool.borrow_mut().reserve(ops * 2 + 1024);
+        self.op_result_pool.borrow_mut().reserve(ops + 1024);
+        self.op_successor_pool.borrow_mut().reserve(ops / 2 + 256);
+        self.block_arg_pool.borrow_mut().reserve(ops / 2 + 256);
+        self.op_region_pool.borrow_mut().reserve(1024);
+        // Uses run a little ahead of operands (successors add more).
+        self.use_links.borrow_mut().arena.reserve(ops * 2 + 2048);
+    }
+
     /// Is the IR in this context empty?
     /// An IR is considered empty if it has no operations, basic blocks, or regions.
     /// This does not check for types, dialects, ops, or aux_data stored in the context.
@@ -650,4 +674,31 @@ macro_rules! context_registration {
             }
         };
     };
+}
+
+// PLIRON: measurement-only attr-machinery tallies, one line per context
+// drop when PLIRON_ATTR_STATS is set (the last line of a compile carries
+// the process totals — counters are cumulative).
+impl Drop for Context {
+    fn drop(&mut self) {
+        if crate::attribute::attr_stats_on() {
+            use core::sync::atomic::Ordering::Relaxed;
+            // Only print the key table once — at the last context drop
+            // of the process the counters are final; printing per drop
+            // floods stderr on multi-CGU compiles. Cheap approximation:
+            // print when the set count stops changing (print always; the
+            // consumer takes the LAST attrstats block).
+            std::eprintln!(
+                "attrstats set {} hit {} miss {} promote {}",
+                crate::attribute::ATTR_STATS_SET.load(Relaxed),
+                crate::attribute::ATTR_STATS_HIT.load(Relaxed),
+                crate::attribute::ATTR_STATS_MISS.load(Relaxed),
+                crate::attribute::ATTR_STATS_PROMOTE.load(Relaxed),
+            );
+            let keys = crate::attribute::attr_stats_dump_keys();
+            if !keys.is_empty() {
+                std::eprintln!("attrkeys\n{keys}");
+            }
+        }
+    }
 }

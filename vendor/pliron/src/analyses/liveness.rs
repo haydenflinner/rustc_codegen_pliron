@@ -734,9 +734,9 @@ mod tests {
         let def_op = Operation::new(
             ctx,
             NodeOp::get_concrete_op_info(),
-            vec![i64_ty.into()],
-            vec![],
-            vec![],
+            &[i64_ty.into()],
+            &[],
+            &[],
             0,
         );
         def_op.insert_at_back(block, ctx);
@@ -748,9 +748,9 @@ mod tests {
         let use_op = Operation::new(
             ctx,
             NodeOp::get_concrete_op_info(),
-            vec![],
-            vec![value],
-            vec![],
+            &[],
+            &[value],
+            &[],
             0,
         );
         use_op.insert_at_back(block, ctx);
@@ -758,7 +758,7 @@ mod tests {
     }
 
     fn insert_br(ctx: &mut Context, block: Ptr<BasicBlock>, succs: Vec<Ptr<BasicBlock>>) {
-        let br_op = Operation::new(ctx, BrOp::get_concrete_op_info(), vec![], vec![], succs, 0);
+        let br_op = Operation::new(ctx, BrOp::get_concrete_op_info(), &[], &[], succs, 0);
         br_op.insert_at_back(block, ctx);
     }
 
@@ -769,9 +769,9 @@ mod tests {
         let holder = Operation::new(
             ctx,
             NodeOp::get_concrete_op_info(),
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
             1,
         );
         holder.insert_at_back(block, ctx);
