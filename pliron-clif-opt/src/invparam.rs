@@ -112,6 +112,24 @@ fn one(func: &mut Function, an: &mut Analysis, done: &mut Vec<cranelift_codegen:
         }
         let covers = |m: &[bool]| m.iter().zip(&inv).all(|(&e, &i)| e || !i);
         let (back, outer): (Vec<_>, Vec<_>) = back.into_iter().partition(|(_, _, a)| covers(&ident(a)));
+        // `PLIRON_INVPARAM_PROFIT=1` (opt-in): a mixed split is a
+        // profitability tradeoff, not a canonicalization. Each inner-loop
+        // back edge stops carrying `inv_count` values, but every outer edge
+        // is rerouted through the new preheader — and when such an edge is
+        // the loop's hot recurrence, the extra header fragments the loop
+        // (chars_alpha's count edge: one colder no-op edge made the count
+        // look invariant while the hot incrementing edges paid the split).
+        // With no frequency information, charge one unit per saved
+        // invariant on each inner edge and one unit per outer edge; ties
+        // keep the single-header form. The all-invariant case (`outer` is
+        // empty) remains a pure invariant-param move and always fires.
+        if !outer.is_empty() && pliron_cfg::env_is("PLIRON_INVPARAM_PROFIT", "1") {
+            let inv_count = inv.iter().filter(|&&x| x).count();
+            if inv_count * back.len() <= outer.len() {
+                done.push(h);
+                continue;
+            }
+        }
         let entry: Vec<(Inst, usize)> = entry.into_iter().chain(outer.into_iter().map(|(i, s, _)| (i, s))).collect();
         let tys: Vec<_> = params.iter().map(|&v| func.dfg.value_type(v)).collect();
         // Preheader with all of the header's params.
