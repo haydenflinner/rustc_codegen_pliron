@@ -56,6 +56,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // explicit-simd128 long fills. Collateral neutral: regex -66,
     // html +6, json -785, blind-sig noise. `PLIRON_PUNROLL_FILL=0` off.
     "PLIRON_PUNROLL_FILL",
+    // 2026-11-29: zero-operand symbol materializations keep their
+    // out-of-loop hoist, discriminated by loop size (SYMLIM=256) and
+    // use-block count (SYMU=2). Compression -60,727 exact; estbc beats
+    // LLVM by 40,521. json/html collateral noise after discrimination
+    // (vacuous keeping was +77k/+30k poison). `PLIRON_ELABKEEP_SYM=0`
+    // off, `=2` vacuous control.
+    "PLIRON_ELABKEEP_SYM",
     // 2026-11-27: isub M,t -> bxor for all-ones M covering t (ranges
     // proof) — NonZero::ilog2's `63 - clz` -> `clz ^ 63` (eor
     // immediate, no movz+sub). With the ctlz_nz range seed and the
