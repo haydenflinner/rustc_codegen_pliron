@@ -1533,7 +1533,19 @@ pub(crate) fn iropt_head(
     // deletions only (monotone rules => stale facts stay conservative),
     // so the only growth sources worth a re-run are the devirt window
     // (`grew`) plus sroa's escape copies adding stores/captures.
-    if (pass_enabled("PLIRON_NOUNWIND") || cfg.coff_eh) && grew {
+    // Constant-decided branches (bounds checks whose indices became
+    // side-table constants in constload) survive the whole post-inline
+    // mid-end otherwise: no pass after the inliner's `simplify_fn` folds
+    // them, and the dead panic blocks poison the bottom-up scans below —
+    // blake3's `compress_in_place` kept 343 of them (`MSG_SCHEDULE[round]`
+    // with `round` a propagated constant), stayed may-unwind, and its
+    // invoke in the fixed-16 `hash1` loop reached CLIF as a `try_call`
+    // the unroller cannot walk. The sweep runs whenever a re-scan does.
+    let rescan = grew || env_is("PLIRON_NOUNWIND2", "1");
+    if rescan {
+        pt!(prof, cgu, "constbr_ir", pliron_ir_opt::cleanup::sweep_const_branches(ctx, st));
+    }
+    if (pass_enabled("PLIRON_NOUNWIND") || cfg.coff_eh) && rescan {
         pt!(prof, cgu, "nounwind2", nounwind::run(ctx, st));
     }
     if pass_enabled("PLIRON_NOWRITE") && (grew || !st.escape_copies.is_empty()) {

@@ -237,6 +237,28 @@ fn fold_const_ops(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize
     n
 }
 
+/// Late constant-branch sweep: `fold_const_ops` + `fold_branches` on
+/// every optimizable body. Exists for the post-inline mid-end: constload
+/// turns constant-table rows into side-table constants long after the
+/// inliner's per-function `simplify_fn` ran, and nothing later folds the
+/// comparisons those constants feed, so constant-decided bounds-check
+/// panic blocks survive the whole mid-end — dead code the bottom-up IPO
+/// scans (nounwind/nowrite/willreturn) cannot ignore, since they scan
+/// every block of a body. Linear: one op pass + one branch pass per body,
+/// `erase_unreachable` only where a branch folded.
+pub fn sweep_const_branches(ctx: &mut Context, st: &mut State) -> usize {
+    let mut n = 0;
+    for s in crate::bodied(ctx, st) {
+        let fop = st.funcs[&s].op;
+        if !crate::opt_body(ctx, st, fop) {
+            continue;
+        }
+        fold_const_ops(ctx, st, fop);
+        n += fold_branches(ctx, st, fop);
+    }
+    n
+}
+
 /// Whether `f`'s CFG has a cycle (a back edge in a DFS from the entry).
 pub fn has_loop(ctx: &Context, f: Ptr<Operation>) -> bool {
     let bs = blocks(ctx, f);

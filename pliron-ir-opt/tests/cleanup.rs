@@ -78,3 +78,115 @@ fn dead_ops_go_and_single_br_pred_blocks_merge() {
     let c2 = clean_fn(ctx, &mut st, &Pure::new(), f);
     assert_eq!((c2.ops, c2.blocks), (0, 0));
 }
+
+// `sweep_const_branches` (the late mid-end sweep): a `cond_br` whose
+// comparison is decided by side-table constants folds, and the abandoned
+// panic block — a plain call to a may-unwind helper under `unreachable` —
+// is erased, which is what the bottom-up `nounwind` inference needs to
+// prove the body clean and drop a caller's invoke edge. Without the sweep
+// the dead panic call keeps the callee may-unwind forever: nothing else
+// in the post-inline pipeline folds constant comparisons or branches.
+// blake3's `compress_in_place` kept 343 such blocks (`MSG_SCHEDULE[round]`
+// with `round` a constant-propagated scalar) and the fixed-16 `hash1`
+// loop stayed a `try_call` the CLIF unroller cannot walk.
+
+use pliron::builtin::op_interfaces::SymbolOpInterface;
+use pliron_ir_opt::state::{ConstVal, Exts, FuncInfo};
+
+const NOUNWIND_SRC: &str = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @panic_bounds: llvm.func <llvm.void(builtin.integer i64) variadic = false> [];
+  llvm.func @callee: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {
+  ^entry(x: builtin.integer i64):
+    idx = llvm.constant <builtin.integer <3: i64>> : builtin.integer i64;
+    len = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+    c = llvm.icmp idx <ULT> len : builtin.integer i8;
+    llvm.cond_br if c ^ok() else ^panic()
+  ^ok():
+    llvm.return x
+  ^panic():
+    p = llvm.call @panic_bounds (idx) : llvm.func <llvm.void(builtin.integer i64) variadic = false>;
+    llvm.unreachable
+  };
+  llvm.func @caller: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {
+  ^entry(x: builtin.integer i64):
+    v = llvm.call @callee (x) : llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>;
+    llvm.return v
+  ^pad():
+    llvm.return x
+  }
+}
+"#;
+
+fn populate(ctx: &Context, m: Ptr<Operation>) -> pliron_ir_opt::state::State {
+    let mut st = pliron_ir_opt::state::State::default();
+    for fop in pliron_ir_opt::inline::blocks(ctx, m)
+        .into_iter()
+        .flat_map(|b| pliron_ir_opt::inline::ops(ctx, b))
+    {
+        let Some(f) = Operation::get_op::<FuncOp>(fop, ctx) else { continue };
+        let sym = f.get_symbol_name(ctx).to_string();
+        st.ident_to_sym.insert(sym.clone(), sym.clone());
+        st.funcs.insert(
+            sym,
+            FuncInfo {
+                op: fop,
+                ty: f.get_type(ctx).into(),
+                linkage: cranelift_module::Linkage::Local,
+                exts: Exts::default(),
+                no_inline: false,
+                always_inline: false,
+                inline_hint: false,
+                cold: false,
+                nounwind: false,
+                odr: false,
+                sret_ty: None,
+                frozen: Vec::new(),
+                noalias: Vec::new(),
+                nonnull: Vec::new(),
+                ret_nonnull: 0,
+                nparams: 1,
+                tail_cc: false,
+            },
+        );
+    }
+    st
+}
+
+// r[verify iropt.cleanup.constbr]
+#[test]
+fn constbr_erases_constant_decided_panic_blocks() {
+    let ctx = &mut Context::new();
+    let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, NOUNWIND_SRC).expect("parse");
+    let m = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+    let mut st = populate(ctx, m);
+    let fop = st.funcs["callee"].op;
+    // The constants are side-table entries, as constload leaves them.
+    let entry = pliron_ir_opt::inline::blocks(ctx, fop)[0];
+    let ops = pliron_ir_opt::inline::ops(ctx, entry);
+    st.consts.insert(ops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(3));
+    st.consts.insert(ops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(7));
+    // The caller's call to `callee` is an invoke unwinding to `pad`.
+    let cop = st.funcs["caller"].op;
+    let call = pliron_ir_opt::inline::blocks(ctx, cop)
+        .into_iter()
+        .flat_map(|b| pliron_ir_opt::inline::ops(ctx, b))
+        .find(|&op| Operation::is_op::<pliron_llvm::ops::CallOp>(op, ctx))
+        .unwrap();
+    let pad = pliron_ir_opt::inline::blocks(ctx, cop)[1];
+    st.invokes.insert(call, (pad, false));
+    // Before the sweep: the dead panic call keeps `callee` may-unwind and
+    // the invoke edge stays.
+    pliron_ir_opt::nounwind::run(ctx, &mut st);
+    assert!(!st.funcs["callee"].nounwind, "panic call must scan as may-unwind");
+    assert!(st.invokes.get(call).is_some(), "invoke converted too early");
+    // The sweep folds the constant-decided branch and erases the block.
+    let n = pliron_ir_opt::cleanup::sweep_const_branches(ctx, &mut st);
+    assert_eq!(n, 1, "one branch folds");
+    assert_eq!(pliron_ir_opt::inline::blocks(ctx, fop).len(), 2, "panic block gone");
+    // Now the inference proves the body and drops the invoke edge.
+    pliron_ir_opt::nounwind::run(ctx, &mut st);
+    assert!(st.funcs["callee"].nounwind, "clean body must prove nounwind");
+    assert!(st.invokes.get(call).is_none(), "invoke of a nounwind callee must convert");
+}
