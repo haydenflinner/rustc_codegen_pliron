@@ -3016,13 +3016,16 @@ static SRCCOPY: std::sync::LazyLock<bool> =
 
 /// `PLIRON_LOADFWD_NARROWFIRST=1` (opt-in): try narrow extraction before
 /// the copy-source re-read in the plain-load arm. Narrow-first is strictly
-/// better code when both apply (the register halving beats the reload),
-/// but it is NOT the default: with it on, `tests/neonpair` `addp16`
-/// miscompiles (the scalar-model lane loads of the u16 arrays, all
-/// `load.i16` of copy slots, forward into extraction and the `want`
-/// output collapses to zero — first mismatching step `vecslotfwd` in the
-/// diffcheck pipeline; mechanism not yet root-caused, possibly a latent
-/// narrow-forwarding soundness bug the srccopy-first order was masking).
+/// better code when both apply (the register halving beats the reload).
+/// It is not the default: the win it was built for (brotli's compaction
+/// loop, compression x1.028 in the cr4 measurement) turned out to be the
+/// copy_src self-copy fix's — with that fix in, srccopy refuses the no-op
+/// self-copy and the narrow fallback below fires anyway, so the reorder
+/// measures neutral (rust-compression retired instructions x1.0005,
+/// 2026-11-28). It also sat on top of the `istore16` PRE miscompile the
+/// self-copy session exposed (neonpair `addp16`; fixed in the pre scan —
+/// non-call memory writers are not calls) — narrow-first only widened
+/// that bug's exposure, it was never the cause. Kept as an opt-in.
 static NARROWFIRST: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_NARROWFIRST", "1"));
 
