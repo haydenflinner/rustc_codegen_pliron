@@ -964,7 +964,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
     // length check in vcode fails, and the whole placement is discarded —
     // exactly the hot multi-loop functions placement matters most for.
     static FIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FIX.get_or_init(|| std::env::var("PLIRON_PLACEFIX").as_deref() == Ok("1")) {
+    if *FIX.get_or_init(|| std::env::var("PLIRON_PLACEFIX").as_deref() != Ok("0")) {
         let mut in_order = vec![false; n];
         for &b in &order {
             in_order[b] = true;

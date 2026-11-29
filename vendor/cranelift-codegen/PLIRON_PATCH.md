@@ -2998,7 +2998,7 @@ aarch64-linux-musl counts for rust-compression −59,814 instructions
 program-wide, `compress_inner` −59,498 of them. Regression tests:
 `pliron-clif-opt/tests/memrebase.rs`.
 
-## `PLIRON_PLACEFIX=1` (opt-in): machine-block placement covers every block exactly once (2026-11-29)
+## `PLIRON_PLACEFIX=0` (opt-out): machine-block placement covers every block exactly once (2026-11-29)
 
 `src/machinst/placement.rs` (`place`): the trailer that appends the
 empty (jump-only) blocks appended them wholesale — but an empty block
