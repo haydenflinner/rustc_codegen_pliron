@@ -82,6 +82,19 @@ fn pow2_stride_stays() {
     assert_eq!(k, 0, "{}", after.display());
 }
 
+/// `PLIRON_IVSR_POW2` (`run_with_pow2`): a 16-byte stride over 4/8-byte
+/// fields cannot fold into an addressing mode, so the pointer-IV rewrite
+/// applies; with the default (`u64::MAX`) it does not.
+#[test]
+fn pow2_stride_rewritten_with_knob() {
+    let src = NODES.replace("iconst.i64 20", "iconst.i64 16");
+    let before = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+    let mut after = before.clone();
+    let k = pliron_clif_opt::ivsr::run_with_pow2(&mut after, &mut Analysis::default(), 0, 16);
+    assert!(k > 0, "{}", after.display());
+    checked(&before, &after);
+}
+
 /// A base defined inside the loop is not invariant: left alone.
 #[test]
 fn variant_base_stays() {

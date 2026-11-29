@@ -74,6 +74,18 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
 
 /// `min_size`: the smallest loop (instructions, inner loops included) taken.
 pub fn run_with(func: &mut Function, an: &mut Analysis, min_size: usize) -> usize {
+    // `PLIRON_IVSR_POW2=<min>` (opt-in experiment): a power-of-two stride of
+    // at least `<min>` is rewritten too. The exemption assumes the scale
+    // folds into the access's addressing mode, but aarch64 scales at most by
+    // the access size: a 16-byte stride over 4/8-byte fields materializes
+    // `lsl`+`add` per trip (brotli's HistogramPair compaction loop).
+    let pow2_min: u64 = pliron_cfg::env_get("PLIRON_IVSR_POW2").and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+    run_with_pow2(func, an, min_size, pow2_min)
+}
+
+/// `pow2_min`: power-of-two strides of at least this are rewritten too
+/// (`u64::MAX`: never, the long-standing rule).
+pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, pow2_min: u64) -> usize {
     let mut groups: Vec<Group> = Vec::new();
     {
         let CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
@@ -203,7 +215,7 @@ pub fn run_with(func: &mut Function, an: &mut Analysis, min_size: usize) -> usiz
                         }
                         let (iv, s) = l.t[0];
                         let Some(&c) = step.get(&iv) else { continue };
-                        if is_pow2(s) || s == 1 || s == -1 {
+                        if s == 1 || s == -1 || (is_pow2(s) && s.unsigned_abs() < pow2_min) {
                             continue;
                         }
                         // A header parameter already stepping by `S*c` is
@@ -345,7 +357,14 @@ pub fn pick(func: &mut Function, isa: &dyn cranelift_codegen::isa::TargetIsa, ma
         if matches!(ok, Ok(true)) { v } else { None }
     };
     let (a, b) = (cost(func), cost(&alt));
-    let take = matches!((a, b), (Some(a), Some(b)) if b[0] < a[0] * (1.0 - margin_pct / 100.0) && b[1] <= a[1]);
+    // `PLIRON_IVSR_ONCESLACK=<units>` (opt-in experiment): the rewrite may
+    // grow the run-once cost by this much when the frequency-weighted total
+    // still wins by the margin. The hard `b[1] <= a[1]` rejects rewrites
+    // whose only once-cost is a spill pair or the entry multiply while the
+    // loop itself is much cheaper (brotli's HistogramPair compaction:
+    // total 238.8 -> 206.9, once 22.4 -> 24.1).
+    let slack = pliron_cfg::env_get("PLIRON_IVSR_ONCESLACK").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let take = matches!((a, b), (Some(a), Some(b)) if b[0] < a[0] * (1.0 - margin_pct / 100.0) && b[1] <= a[1] + slack);
     if take {
         *func = alt;
     }
