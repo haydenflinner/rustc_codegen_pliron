@@ -76,6 +76,7 @@ fn run(
         &FxHashMap::default(),
         &FxHashMap::default(),
         nocap,
+        &FxHashSet::default(),
     )
 }
 

@@ -206,6 +206,39 @@ ascent::ascent! {
     dep(f, x, c, z) <-- pass(f, x, c, z), opaque(c), summary(_);
     dep(f, x, c2, y) <-- pass(f, x, c, z), nparams(c, n), if *z < 3 * *n, dep(c, z, c2, y);
     dep(f, x + 1, c, z) <-- dep(f, x, c, z), if *x % 3 < 2;
+
+    /// Per-param depth-0 write effects (`State::writefx`): `wf(f, i)` =
+    /// `f` may write through a pointer derived from param `i` *without an
+    /// intervening memory load* (`der` — GEPs, bitcasts, phis, frame-slot
+    /// round-trips, but not loads). Writes through memory loaded out of
+    /// the pointee (depth 1+) do not set it, which is exactly what makes
+    /// drop glue clean: it `__rust_dealloc`s buffers *loaded from* the
+    /// object but never writes the object itself.
+    ///
+    /// SOUNDNESS EDGE: this is NOT by itself a proof the pointee object
+    /// is unmodified — a depth-1+ write can land in the object when some
+    /// memory reachable from it contains a pointer back into it. Consumers
+    /// must combine with `nocapture` on the same argument position and
+    /// caller-side isolation of the object memory: then no memory anywhere
+    /// holds a pointer into the object (storing one would be a capture),
+    /// so the first write to it can only come through a load-free
+    /// derivation, which `wf` over-approximates.
+    ///
+    /// `wstore(f, v)`: a write in `f` through pointer `v` (store/atomic
+    /// address, memcpy/memmove/memset destination). `warg(f, v)`: `v` is
+    /// handed to an opaque indirect call, inline asm or an unknown
+    /// intrinsic. Direct calls to bodiless callees ride `arg` + `opaque`.
+    relation wstore(u32, Value);
+    relation warg(u32, Value);
+    /// Adopted cross-CGU facts for bodiless callees (like `capin`).
+    relation wfin(u32, u32);
+    relation wf(u32, u32);
+    wf(f, i) <-- wstore(f, v), der(v, m), for i in bits(*m);
+    wf(f, i) <-- warg(f, v), der(v, m), for i in bits(*m);
+    wf(c, k) <-- wfin(c, k);
+    wf(f, i) <-- arg(f, c, k, v), der(v, m), wf(c, k), for i in bits(*m);
+    wf(f, i) <-- arg(f, c, k, v), der(v, m), nparams(c, n), if *k >= *n, for i in bits(*m);
+    wf(f, i) <-- arg(f, c, _, v), der(v, m), opaque(c), for i in bits(*m);
 }
 
 /// One node's capture summary (`PLIRON_NOCAPSUM`; node `3i + d` is depth
@@ -676,6 +709,10 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     let node_on = deep || capsum_on;
     let mut node_retain: Vec<(u32, Value)> = Vec::new();
     let mut node_flow: Vec<(Value, Value)> = Vec::new();
+    // `CapNode`'s writefx inputs (`wf` rules): writes through pointers and
+    // values handed to opaque callees/asm/unknown intrinsics.
+    let mut wstore: Vec<(u32, Value)> = Vec::new();
+    let mut warg: Vec<(u32, Value)> = Vec::new();
     let mut old_only_retain: Vec<(u32, Value)> = Vec::new();
     let mut ld: Vec<(Value, Value)> = Vec::new();
     let mut memsrc: Vec<(u32, Value)> = Vec::new();
@@ -839,6 +876,12 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     // finished). Sound: a frame-confined slot pointer only
                     // feeds loads, stores and GEPs of the same slot.
                     let (sv, dp) = (d.get_operand(ctx, 0), d.get_operand(ctx, 1));
+                    if node_on {
+                        // The write goes through the address operand; a
+                        // frame-local one carries no param mask, so
+                        // frame-confined stores drop out of `wf` for free.
+                        wstore.push((f, dp));
+                    }
                     // Every load of the slot inherits the stored value's
                     // mask, whatever its type: memory is an int <-> ptr
                     // bridge (`int_copy_through_slot_captures`).
@@ -869,10 +912,19 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     }
                 } else if is!(AtomicStoreOp) {
                     retain(d.get_operand(ctx, 0));
+                    if node_on {
+                        wstore.push((f, d.get_operand(ctx, 1)));
+                    }
                 } else if is!(AtomicRmwOp) {
                     retain(d.get_operand(ctx, 1));
+                    if node_on {
+                        wstore.push((f, d.get_operand(ctx, 0)));
+                    }
                 } else if is!(AtomicCmpxchgOp) {
                     retain(d.get_operand(ctx, 2));
+                    if node_on {
+                        wstore.push((f, d.get_operand(ctx, 0)));
+                    }
                 } else if is!(CallOp) {
                     let args = Operation::get_op::<CallOp>(op, ctx).unwrap().args(ctx);
                     match direct_callee(ctx, st, op) {
@@ -913,7 +965,14 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                                         }
                                     }
                                 }
-                                None => args.into_iter().for_each(retain),
+                                None => args.into_iter().for_each(|a| {
+                                    retain(a);
+                                    // An unresolved callee may write through
+                                    // any argument immediately.
+                                    if node_on {
+                                        warg.push((f, a));
+                                    }
+                                }),
                             }
                         }
                     }
@@ -929,16 +988,35 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                             if node_on && st.intrinsics.get(op).map(|s| s.as_str()) != Some("llvm.memset") {
                                 memsrc.push((f, d.get_operand(ctx, 1)));
                             }
+                            if node_on {
+                                // The write goes through the destination
+                                // (operand 0).
+                                wstore.push((f, d.get_operand(ctx, 0)));
+                            }
                         }
                         Some(n)
                             if n.starts_with("llvm.lifetime.")
                                 || n.starts_with("llvm.dbg.")
                                 || PURE.iter().any(|p| n.starts_with(p)) => {}
-                        // Unknown intrinsic: may retain any operand.
-                        _ => d.operands(ctx).for_each(retain),
+                        // Unknown intrinsic: may retain any operand, and may
+                        // write through any of them.
+                        _ => d.operands(ctx).for_each(|a| {
+                            retain(a);
+                            if node_on {
+                                warg.push((f, a));
+                            }
+                        }),
                     }
                 } else if is!(ReturnOp) || is!(InlineAsmOp) {
-                    d.operands(ctx).for_each(retain);
+                    let asm = is!(InlineAsmOp);
+                    d.operands(ctx).for_each(|a| {
+                        retain(a);
+                        // Inline asm may write memory through any operand;
+                        // a return writes nothing itself.
+                        if asm && node_on {
+                            warg.push((f, a));
+                        }
+                    });
                 }
             }
         }
@@ -966,6 +1044,8 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
         q.arg = p.arg.clone();
         q.slotarg = slotarg.clone();
         q.nparams = p.nparams.clone();
+        q.wstore = wstore.clone();
+        q.warg = warg.clone();
         let known: FxHashSet<u32> = q.nparams.iter().map(|&(c, _)| c).collect();
         let mut opaque: FxHashSet<u32> = FxHashSet::default();
         opaque.extend(q.arg.iter().map(|&(_, c, _, _)| c).filter(|c| !known.contains(c)));
@@ -984,6 +1064,15 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     if !free.is_some_and(|fr| fr.contains(&(DEPTHS * k + d))) {
                         q.capin.push((c, DEPTHS * k + d));
                     }
+                }
+            }
+            // writefx: the adopted mask's set bits, or every param when no
+            // facts were adopted (the callee is then write-opaque, exactly
+            // like `capin` treats it as capturing).
+            let m = st.writefx.get(sym).copied().unwrap_or(u64::MAX);
+            for k in 0..MAX_PARAMS {
+                if m & (1 << k) != 0 {
+                    q.wfin.push((c, k));
                 }
             }
         }
@@ -1039,8 +1128,23 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
         }
         q
     };
+    // writefx masks from whichever `CapNode` run happens (`wf` is
+    // mode-independent): func id -> dirty-param bitmask.
+    let mut wfbyid: FxHashMap<u32, u64> = FxHashMap::default();
+    let mut wfcollect = |q: &CapNode, wfbyid: &mut FxHashMap<u32, u64>| {
+        if wfbyid.is_empty() {
+            for &(f, k) in &q.wf {
+                if k < 64 {
+                    *wfbyid.entry(f).or_insert(0) |= 1 << k;
+                } else {
+                    *wfbyid.entry(f).or_insert(0) |= u64::MAX;
+                }
+            }
+        }
+    };
     if capsum_on {
         let q = node_run(true, &mut ids);
+        wfcollect(&q, &mut wfbyid);
         let names = ids.names();
         let cap: FxHashSet<(u32, u32)> = q.cap.iter().copied().collect();
         let mut deps: FxHashMap<(u32, u32), Vec<(String, String, u32)>> = FxHashMap::default();
@@ -1070,6 +1174,9 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
         }
     }
     let local_nodes = deep.then(|| node_run(false, &mut ids));
+    if let Some(q) = &local_nodes {
+        wfcollect(q, &mut wfbyid);
+    }
     p.flow.extend(old_slot_flow);
     let trun = std::time::Instant::now();
     if local_nodes.is_none() {
@@ -1178,6 +1285,36 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     // `nocap` sets read them for every callee).
     nc.extend(imported);
     st.nocapture = nc.into_iter().collect();
+    // writefx: per-bodiey dirty-param masks, bits at or past the param
+    // count set (an operand the callee has no param for is writable).
+    // Adopted masks for bodiless decls stay, mirroring `nocapture`.
+    if !wfbyid.is_empty() {
+        let nparams: FxHashMap<u32, u32> = p.nparams.iter().copied().collect();
+        let mut wf: FxHashMap<String, u64> = FxHashMap::default();
+        for s in &bodied {
+            let f = ids.id(s);
+            let n = nparams.get(&f).copied().unwrap_or(0).min(64);
+            let tail = if n < 64 { u64::MAX << n } else { 0 };
+            let m = wfbyid.get(&f).copied().unwrap_or(0) | tail;
+            wf.insert(s.clone(), m);
+        }
+        // Adopted masks (`facts_adopt` put them in `st.writefx` before this
+        // run): bodiless decls keep them.
+        for (sym, f) in st.funcs.iter() {
+            if !bodied_set.contains(sym.as_str())
+                && let Some(&m) = st.writefx.get(sym)
+            {
+                wf.insert(sym.clone(), m);
+            }
+            let _ = f;
+        }
+        if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO) {
+            let clean: usize = wf.values().map(|m| (64 - m.count_ones()) as usize).sum();
+            tracing::info!(target: "pliron::stats", "writefx {}: {clean} write-clean params across {} bodies",
+                st.cgu, wf.len());
+        }
+        st.writefx = wf.into_iter().collect();
+    }
 }
 
 // r[verify iropt.ipo.nocapture]

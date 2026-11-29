@@ -508,6 +508,9 @@ fn with_pipe_lts<R>(
         renames: Vec::new(),
                 site_facts: Default::default(),
         nocap: &e7,
+        // No writefx facts ride the corpus headers — empty (no position
+        // is write-clean on replay). PLIRON_WRITEFX is a no-op here.
+        wclean: &Default::default(),
         edge_kills: Vec::new(),
         dbg_slots: &Default::default(),
         fn_names: &fn_names,

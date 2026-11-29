@@ -88,6 +88,7 @@ fn field_load_carried_around_the_loop() {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &nocap,
+        &FxHashSet::default(),
         &deref,
     );
     let loads = field_loads(&f);
@@ -166,6 +167,7 @@ fn load_before_clobbering_call_in_reentered_block_stays() {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &nocap,
+        &FxHashSet::default(),
         &deref,
     );
     let in_b4 = f

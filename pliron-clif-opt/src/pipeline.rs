@@ -279,6 +279,11 @@ pub struct Pipe<'a> {
     /// dominance at the use.
     pub site_facts: jumpthread::SiteFacts,
     pub nocap: &'a FxHashMap<(Inst, u32), u64>,
+    /// (call inst, arg index) pairs the callee never writes through at
+    /// depth 0 (IPO `writefx` + rustc `readonly`): with the position's
+    /// `nocap` certification, an isolated root handed only through such
+    /// positions survives the call (`PLIRON_WRITEFX`, loadfwd).
+    pub wclean: &'a FxHashSet<(Inst, u32)>,
     /// `PLIRON_SM_MARKFLOW`: end markers re-expressed at pipeline entry as
     /// kills on incoming edges, (slot, terminator, destination index) —
     /// they survive passes that delete the marker's block (see
@@ -2730,6 +2735,7 @@ fn s_loadfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
             p.nowrite,
             p.call_frozen,
             p.nocap,
+            p.wclean,
             p.deref,
         );
     }
@@ -3928,6 +3934,7 @@ fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.nowrite,
         p.call_frozen,
         p.nocap,
+        p.wclean,
         p.deref,
     );
     if k > 0 && p.dump {
@@ -6564,6 +6571,7 @@ mod tests {
     let region_parent: pliron::cols::ColMap<Ptr<BasicBlock>, Ptr<BasicBlock>> =
         Default::default();
     let nocap: FxHashMap<(Inst, u32), u64> = Default::default();
+    let wclean: FxHashSet<(Inst, u32)> = Default::default();
     let mut nonnull = nonnull;
     let mut derived = VMap::default();
     let mut frozen = FxHashMap::default();
@@ -6606,6 +6614,7 @@ mod tests {
         renames: Vec::new(),
         site_facts: Default::default(),
         nocap: &nocap,
+        wclean: &wclean,
         edge_kills: Vec::new(),
         dbg_slots: &Default::default(),
         target: crate::target::of_isa(&*isa),

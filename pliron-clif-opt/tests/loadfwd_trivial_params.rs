@@ -92,6 +92,7 @@ fn run(src: &str) -> (Function, Function) {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
+        &FxHashSet::default(),
         &FxHashMap::default(),
     );
     (before, f)

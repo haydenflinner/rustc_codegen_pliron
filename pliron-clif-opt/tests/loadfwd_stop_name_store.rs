@@ -52,6 +52,7 @@ fn run(f: &mut Function) -> usize {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
+        &FxHashSet::default(),
     )
 }
 

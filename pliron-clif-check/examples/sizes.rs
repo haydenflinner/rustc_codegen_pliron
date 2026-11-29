@@ -133,6 +133,7 @@ fn main() {
         renames: Vec::new(),
                 site_facts: Default::default(),
         nocap: &e7,
+        wclean: &Default::default(),
         vfacts: &Default::default(),
         dbg_slots: &Default::default(),
         target: pliron_clif_opt::target::of_isa(&*isa),

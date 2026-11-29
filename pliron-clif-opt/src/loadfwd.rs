@@ -27,6 +27,9 @@ const MAX_ITERS: usize = 32;
 /// `select exhausted, &start, &end`). Splitting is only emitted when both
 /// arm locations forward, so no speculative load is introduced.
 enum Fwd {
+    /// A store re-writing the value the location already holds
+    /// (`PLIRON_RSE`): memory is unchanged, remove it.
+    Remove,
     V(Value),
     Sel { c: Value, t: Value, e: Value },
     /// Bits `shift..shift + bits(mty)` of a wider stored integer `v`,
@@ -1991,6 +1994,8 @@ fn transfer(
     invreg: &mut FxHashMap<Loc, Vec<Region>>,
     rpar: &pliron::cols::ColMap<Region, Region>,
     nw: &FxHashMap<FuncRef, bool>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    wclean: &FxHashSet<(Inst, u32)>,
     bnd: &VMap<u64>,
     pm: &VMap<(Root, i64)>,
     eh: bool,
@@ -2178,6 +2183,20 @@ fn transfer(
                 let ty = func.dfg.value_type(val);
                 let (r, o) = nm.pair(func, ps, na, args[1]).1;
                 let o = o.wrapping_add(i64::from(i32::from(offset)));
+                // `PLIRON_RSE` (opt-in): the location already holds exactly
+                // this value — memory is unchanged, so nothing is killed
+                // and the store itself is dead. Exactness is the whole
+                // test: same root, offset, type and SSA value. (`writefx`
+                // keeping a drop temp's `av` entries across a glue call is
+                // what makes the drain loop's re-build stores redundant.)
+                let redundant = pliron_cfg::env_is("PLIRON_RSE", "1")
+                    && av.get(&(r, o, ty)) == Some(&val);
+                if redundant {
+                    if let Some(rw) = rw.as_deref_mut() {
+                        rw.push((i, Fwd::Remove));
+                    }
+                    continue;
+                }
                 let ms = match r {
                     Root::V(rv) => ms_of(rv, o),
                     _ => None,
@@ -2348,7 +2367,34 @@ fn transfer(
                     // For `*Indirect` insts the callee value rides arg 0 —
                     // a fn pointer, harmless to include.
                     let mut reach: FxHashSet<Root> = FxHashSet::default();
-                    for v in func.dfg.inst_values(i) {
+                    // `PLIRON_WRITEFX` (opt-in, `Pipe::wclean`): an arg
+                    // position the callee never writes through at depth 0
+                    // hands the call no write access to the root the arg
+                    // is based on — given the position's `nocapture`
+                    // certification (which `ncc` classification already
+                    // required) no memory anywhere holds a pointer into
+                    // the root, so a depth-1+ callee write cannot reach it
+                    // either, and the loc survives. Positions without the
+                    // fact contribute their roots exactly as before.
+                    let nargs = func.dfg.inst_args(i).len();
+                    for (k, v) in func.dfg.inst_values(i).enumerate() {
+                        if k < nargs {
+                            let clean = match func.dfg.insts[i] {
+                                InstructionData::Call { .. } | InstructionData::TryCall { .. } => {
+                                    nocap.contains_key(&(i, k as u32))
+                                        && wclean.contains(&(i, k as u32))
+                                }
+                                InstructionData::CallIndirect { .. }
+                                | InstructionData::TryCallIndirect { .. } => {
+                                    k > 0 && nocap.contains_key(&(i, (k - 1) as u32))
+                                        && wclean.contains(&(i, (k - 1) as u32))
+                                }
+                                _ => false,
+                            };
+                            if clean {
+                                continue;
+                            }
+                        }
                         reach.insert(nm.pair(func, ps, na, v).1.0);
                         // `iso`/`ncc` were classified under `na0`
                         // (`noalias` alone); a `ofrozen` stop on an arg
@@ -2430,8 +2476,9 @@ pub fn run(
     nw: &FxHashMap<FuncRef, bool>,
     cfrozen: &FxHashMap<FuncRef, u64>,
     nocap: &FxHashMap<(Inst, u32), u64>,
+    wclean: &FxHashSet<(Inst, u32)>,
 ) -> usize {
-    run_deref(func, cfg, pf, ps, noalias, scoped_na, inv_insts, ofrozen, breg, rpar, nw, cfrozen, nocap, &FxHashMap::default())
+    run_deref(func, cfg, pf, ps, noalias, scoped_na, inv_insts, ofrozen, breg, rpar, nw, cfrozen, nocap, wclean, &FxHashMap::default())
 }
 
 /// `run` with the dereferenceable-parameter facts (`Pipe::deref`), which
@@ -2451,6 +2498,7 @@ pub fn run_deref(
     nw: &FxHashMap<FuncRef, bool>,
     cfrozen: &FxHashMap<FuncRef, u64>,
     nocap: &FxHashMap<(Inst, u32), u64>,
+    wclean: &FxHashSet<(Inst, u32)>,
     deref: &FxHashMap<Value, (u64, bool)>,
 ) -> usize {
     let Some(entry) = func.layout.entry_block() else {
@@ -2670,6 +2718,8 @@ pub fn run_deref(
             &mut invreg,
             rpar,
             nw,
+            nocap,
+            wclean,
             fbnd,
             fpm,
             eh,
@@ -2727,6 +2777,8 @@ pub fn run_deref(
                 &mut invreg,
                 rpar,
                 nw,
+                nocap,
+                wclean,
                 fbnd,
                 fpm,
                 eh,
@@ -2738,8 +2790,14 @@ pub fn run_deref(
     tt("apply", t0);
     let fwd_cnt = fwd.len();
     for (i, f) in fwd {
+        if matches!(f, Fwd::Remove) {
+            // A redundant store: no results, no replacement — just gone.
+            func.layout.remove_inst(i);
+            continue;
+        }
         let r = func.dfg.first_result(i);
         let v = match f {
+            Fwd::Remove => unreachable!(),
             Fwd::V(v) => v,
             Fwd::Sel { c, t, e } => {
                 let ty = func.dfg.value_type(r);
@@ -3548,6 +3606,8 @@ fn pre(
     deref: &FxHashMap<Value, (u64, bool)>,
 ) -> usize {
     let nw: &FxHashMap<FuncRef, bool> = &FxHashMap::default();
+    let nocap: &FxHashMap<(Inst, u32), u64> = &FxHashMap::default();
+    let wclean: &FxHashSet<(Inst, u32)> = &FxHashSet::default();
     let eh = false;
     let has_stops = na.len() > na0.len();
     let reach: FxHashSet<Block> = rpo.iter().copied().collect();
@@ -3622,6 +3682,8 @@ fn pre(
             &mut FxHashMap::default(),
             &pliron::cols::ColMap::default(),
             nw,
+            nocap,
+            wclean,
             bnd,
             pm,
             eh,
@@ -3690,6 +3752,8 @@ fn pre(
             &mut FxHashMap::default(),
             &pliron::cols::ColMap::default(),
             nw,
+            nocap,
+            wclean,
             bnd,
             pm,
             eh,
@@ -3717,6 +3781,8 @@ fn pre(
             &mut FxHashMap::default(),
             &pliron::cols::ColMap::default(),
             nw,
+            nocap,
+            wclean,
             bnd,
             pm,
             eh,

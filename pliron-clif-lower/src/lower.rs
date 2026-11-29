@@ -677,6 +677,7 @@ struct FnJob {
     prof: FxHashMap<ir::Block, u64>,
     lifetimes: Vec<(Vec<ir::StackSlot>, Option<ir::Inst>, ir::Block, bool)>,
     nocap: FxHashMap<(ir::Inst, u32), u64>,
+    wclean: FxHashSet<(ir::Inst, u32)>,
     stubs: rustc_hash::FxHashSet<&'static str>,
     /// `FuncId` index -> declared symbol for the fn's namespace-0
     /// `user_named_funcs` — the step cache keys those indices by
@@ -739,6 +740,7 @@ impl FnJob {
         self.prof = Default::default();
         self.lifetimes = Default::default();
         self.nocap = Default::default();
+        self.wclean = Default::default();
         self.uen_syms = Default::default();
         self.corpus_syms = None;
     }
@@ -770,6 +772,7 @@ impl FnJob {
             prof: FxHashMap::default(),
             lifetimes: Vec::new(),
             nocap: FxHashMap::default(),
+                    wclean: FxHashSet::default(),
             stubs: rustc_hash::FxHashSet::default(),
             uen_syms: FxHashMap::default(),
             corpus_syms: None,
@@ -1124,6 +1127,7 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
                 renames: Vec::new(),
                 site_facts: Default::default(),
                 nocap: &j.nocap,
+                wclean: &j.wclean,
                 edge_kills: Vec::new(),
                 dbg_slots: &j.dbg_slots,
                 target: sh.target,
@@ -2305,6 +2309,7 @@ pub fn lower_module<'a>(
             let prof: FxHashMap<ir::Block, u64>;
             let lifetimes: Vec<(Vec<ir::StackSlot>, Option<ir::Inst>, ir::Block, bool)>;
             let nocap: FxHashMap<(ir::Inst, u32), u64>;
+            let wclean: FxHashSet<(ir::Inst, u32)>;
             let dbg_slots: pliron_clif_opt::dbglabel::DbgSlots;
             let stubs: rustc_hash::FxHashSet<&'static str>;
             {
@@ -2349,6 +2354,7 @@ pub fn lower_module<'a>(
                     nounwind: FxHashSet::default(),
                     lifetimes: Vec::new(),
                     nocap: FxHashMap::default(),
+                    wclean: FxHashSet::default(),
                     va_buf: None,
                     va_fids: std::mem::take(&mut scratch.va_fids),
                     eh_data,
@@ -2444,6 +2450,7 @@ pub fn lower_module<'a>(
                 invariant = std::mem::take(&mut fl.invariant);
                 block_region = std::mem::take(&mut fl.block_region);
                 nocap = std::mem::take(&mut fl.nocap);
+                wclean = std::mem::take(&mut fl.wclean);
                 dbg_slots = std::mem::take(&mut fl.dbg_slots);
                 undef = std::mem::take(&mut fl.undef);
                 // Caller-side operands of `noalias readonly` clone params, in
@@ -2507,6 +2514,7 @@ pub fn lower_module<'a>(
                     prof,
                     lifetimes,
                     nocap,
+                    wclean,
                     stubs,
                     uen_syms,
                     corpus_syms,
@@ -3446,6 +3454,7 @@ pub fn lower_clif_wasm(
             prof,
             lifetimes,
             nocap,
+            wclean,
             undef,
         ) = {
             let b = FunctionBuilder::new(&mut clctx.func, &mut fbc);
@@ -3489,6 +3498,7 @@ pub fn lower_clif_wasm(
                 nounwind: FxHashSet::default(),
                 lifetimes: Vec::new(),
                 nocap: FxHashMap::default(),
+                    wclean: FxHashSet::default(),
                 va_buf: None,
                 va_fids: std::mem::take(&mut scratch.va_fids),
                 eh_data,
@@ -3554,6 +3564,7 @@ pub fn lower_clif_wasm(
                 prof,
                 lifetimes,
                 fl.nocap,
+                fl.wclean,
                 fl.undef,
             )
         };
@@ -3589,6 +3600,7 @@ pub fn lower_clif_wasm(
                 prof,
                 lifetimes,
                 nocap,
+                wclean,
                 stubs: rustc_hash::FxHashSet::default(),
                 uen_syms,
                 corpus_syms,
@@ -4095,6 +4107,12 @@ struct FnLower<'a, 'b> {
     /// slotmerge bounds the use instead of escaping the slot to
     /// function end.
     nocap: FxHashMap<(ir::Inst, u32), u64>,
+    /// (call inst, arg index) pairs the callee provably never writes
+    /// through at depth 0 (IPO `State::writefx` + rustc `readonly`
+    /// operand attrs): with the position's `nocap` certifying no
+    /// retention, an isolated root handed only through such positions
+    /// survives the call unmodified (loadfwd).
+    wclean: FxHashSet<(ir::Inst, u32)>,
     /// Hidden buffer-pointer param of a C-variadic function (`pliron.va.buf`).
     va_buf: Option<ir::Value>,
     /// `__pliron_va8.<sym>` trampoline imports declared for this module.
@@ -8493,6 +8511,30 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         .filter(|&e| e > 0)
                         .unwrap_or(u64::MAX);
                     self.nocap.insert((inst, k as u32), ext);
+                }
+            }
+        }
+        // `PLIRON_WRITEFX` (opt-in): write-clean arg positions — the callee
+        // never writes through a load-free derivation of the operand
+        // (`st.writefx`, the IPO depth-0 write-effects mask), or rustc
+        // stamped the operand `readonly` (a frozen `&T`, or a deduced
+        // read-only by-value param). Sound for keeping an isolated root's
+        // memory across the call only together with the position's
+        // `nocap` certification (no retention => no memory anywhere can
+        // hold a pointer into the root for a depth-1+ write to ride).
+        if pliron_cfg::env_is("PLIRON_WRITEFX", "1") {
+            let wf = callee_sym.as_ref().and_then(|s| self.st.writefx.get(s)).copied();
+            if wf.is_some() || info.arg_ro.is_some() || info.arg_byval_ro.is_some() {
+                for (k, &s) in csrc.iter().enumerate() {
+                    if s == usize::MAX {
+                        continue;
+                    }
+                    let clean = (s < 64 && wf.is_some_and(|m| m & (1u64 << s) == 0))
+                        || info.arg_ro.as_ref().is_some_and(|r| r.get(s) == Some(&true))
+                        || info.arg_byval_ro.as_ref().is_some_and(|r| r.get(s) == Some(&true));
+                    if clean {
+                        self.wclean.insert((inst, k as u32));
+                    }
                 }
             }
         }

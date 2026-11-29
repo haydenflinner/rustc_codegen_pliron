@@ -55,6 +55,7 @@ fn loads(src: &str) -> usize {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
+        &FxHashSet::default(),
     );
     f.layout
         .blocks()

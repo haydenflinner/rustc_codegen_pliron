@@ -43,6 +43,7 @@ fn run(f: &mut Function, breg: &FxHashMap<cranelift_codegen::ir::Block, Ptr<Basi
         &FxHashSet::default(), &FxHashSet::default(),
         ofz, breg, rpar,
         &FxHashMap::default(), &FxHashMap::default(), &FxHashMap::default(),
+        &FxHashSet::default(),
     )
 }
 

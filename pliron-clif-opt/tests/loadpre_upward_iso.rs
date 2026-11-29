@@ -59,6 +59,7 @@ fn field_load_leaves_the_loop_body() {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
+        &FxHashSet::default(),
     );
     assert_eq!(loads_in(&f, 2), 0, "load stayed in the body:\n{}", f.display());
     let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());

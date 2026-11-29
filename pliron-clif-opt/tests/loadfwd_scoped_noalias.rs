@@ -50,6 +50,7 @@ fn run(src: &str, seed: bool) -> usize {
         &na, &sna, &FxHashSet::default(),
         &FxHashMap::default(), &breg, &rpar,
         &FxHashMap::default(), &FxHashMap::default(), &FxHashMap::default(),
+        &FxHashSet::default(),
     );
     loads(&f)
 }
@@ -130,6 +131,7 @@ fn sum_operands(src: &str) -> (Value, Value) {
         &na, &sna, &FxHashSet::default(),
         &FxHashMap::default(), &breg, &rpar,
         &FxHashMap::default(), &FxHashMap::default(), &FxHashMap::default(),
+        &FxHashSet::default(),
     );
     let add = f
         .layout
@@ -255,6 +257,7 @@ fn probe(src: &str) -> (u32, usize) {
             &na, &sna, &FxHashSet::default(),
             &FxHashMap::default(), &breg, &rpar,
             &FxHashMap::default(), &FxHashMap::default(), &FxHashMap::default(),
+        &FxHashSet::default(),
         )
     });
     (hits, loads(&f))

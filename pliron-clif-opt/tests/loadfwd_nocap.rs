@@ -46,6 +46,7 @@ fn run(f: &mut Function, nocap: &FxHashMap<(Inst, u32), u64>) -> usize {
         &FxHashMap::default(),
         &FxHashMap::default(),
         nocap,
+        &FxHashSet::default(),
     )
 }
 

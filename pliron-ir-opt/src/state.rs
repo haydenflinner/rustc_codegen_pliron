@@ -463,6 +463,14 @@ pub struct State {
     /// depth `d` of param `i`), from `PLIRON_NOCAP_DEEP` or adopted from the
     /// crate-wide solve. Only `nocapture` reads it.
     pub freenodes: SymMap<rustc_hash::FxHashSet<u32>>,
+    /// Per-callee depth-0 write effects (nocapture.rs `CapNode::wf`): bit
+    /// `i` set = the function may write through a load-free derivation of
+    /// param `i`. Bits at or past the param count are always set. NOT a
+    /// proof the pointee is unmodified on its own — sound only combined
+    /// with `nocapture` on the position and caller-side isolation of the
+    /// object (see the lattice's soundness note). Lowering turns it into
+    /// per-call-site write-clean arg sets.
+    pub writefx: SymMap<u64>,
     /// Bodies inferred to return a non-null pointer (nnret.rs); lowering
     /// seeds their call results into `FnLower::nonnull` for jumpthread.
     pub nnret: SymSet,
@@ -868,6 +876,9 @@ struct CguFacts {
     nounwind: FxHashMap<CopyKey, u32>,
     /// Per-copy capture summaries, merged param by param (`CapSum::merge`).
     capsum: FxHashMap<CopyKey, Vec<crate::nocapture::CapSum>>,
+    /// Union of per-copy writefx dirty masks (`u64::MAX` poison for a copy
+    /// without a summary: a param any copy may write is dirty).
+    writefx: FxHashMap<CopyKey, u64>,
 }
 
 /// Process-global callee-contract facts merged across codegen units
@@ -918,6 +929,8 @@ impl CguFacts {
         } else {
             nc.clear();
         }
+        // writefx: union of dirty masks; a copy with no summary poisons.
+        *self.writefx.entry(key.clone()).or_insert(0) |= st.writefx.get(sym).copied().unwrap_or(u64::MAX);
         match st.nowrite.get(sym) {
             Some(true) => *self.nowrite_strict.entry(key.clone()).or_default() += 1,
             Some(false) => *self.nowrite_relaxed.entry(key.clone()).or_default() += 1,
@@ -951,6 +964,9 @@ impl CguFacts {
                     self.capsum.insert(s.clone(), v.clone());
                 }
             }
+        }
+        for (s, &m) in &other.writefx {
+            *self.writefx.entry(s.clone()).or_insert(0) |= m;
         }
         for (m, o) in [
             (&mut self.nowrite_strict, &other.nowrite_strict),
@@ -1126,6 +1142,10 @@ impl State {
             }
             if let Some(v) = g.nowrite(&key) {
                 self.nowrite.insert(sym.clone(), v);
+                hit = true;
+            }
+            if let Some(&m) = g.writefx.get(&key) {
+                self.writefx.insert(sym.clone(), m);
                 hit = true;
             }
             if CguFacts::proven(&g.nnret, &g.copies, &key) {

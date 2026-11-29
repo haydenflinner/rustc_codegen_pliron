@@ -64,6 +64,7 @@ fn loads_in_block2(flags: &str) -> usize {
         &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
+        &FxHashSet::default(),
     );
     let b2 = Block::from_u32(2);
     f.layout
