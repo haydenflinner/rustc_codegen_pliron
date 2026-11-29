@@ -44,6 +44,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // across the portfolio (flip-report): html +17, regex binary
     // bit-identical, json noise. `PLIRON_VSTPAIR=0` off.
     "PLIRON_VSTPAIR",
+    // 2026-11-29: stepsink hoists post-step uses of a pre-update
+    // recurrence param above the step def within one block (noalias
+    // deref-extent disjointness for store-store crossings), letting
+    // RA write the step in place — follow_epsilons compile-shape is
+    // strictly better than LLVM's (zero extra insts vs their extra
+    // writeback add). regex -218,341 exact (x0.979 -> x0.974, the
+    // entire delta in follow_epsilons); collateral zero across the
+    // portfolio (flip-report): compression +4 / html +48 with the
+    // pass firing (binaries differ), json bit-identical, all inside
+    // noise. Corpus: 3564 files zero mismatch under the knob.
+    // `PLIRON_STEPSINK=0` off.
+    "PLIRON_STEPSINK",
     // 2026-11-28: aarch64 lowering folds `(isub base, K)+off` memory
     // addresses to `[base+(off-K)]` when encodable (vendored Cranelift
     // reads the env directly; this entry documents the default). Exact
