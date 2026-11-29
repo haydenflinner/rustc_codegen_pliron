@@ -56,6 +56,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // noise. Corpus: 3564 files zero mismatch under the knob.
     // `PLIRON_STEPSINK=0` off.
     "PLIRON_STEPSINK",
+    // 2026-11-29 (flipped as a pair, the joint chars_alpha fix):
+    // INVPARAM_PROFIT refuses frequency-blind mixed loop splits when
+    // invariant_count*invariant_edges <= rerouted outer edges (edge
+    // count is the only frequency proxy there); BBNN seeds nonnull on
+    // black_box pointer leaves whose type layout excludes zero, so the
+    // redundant Option<&u8> niche test in Chars::next dies. Together
+    // chars_alpha 1.342 -> 0.998 cycles vs LLVM (both regressions
+    // independent, both fixes needed, ca-report). Held-out collateral
+    // is a WIN everywhere, not neutral (flip-report, exact counts):
+    // regex -216,911 (x0.975), html -38,942, json -6,102,
+    // compression -3,484 — invparam's blind splits hurt scan loops
+    // portfolio-wide. `PLIRON_INVPARAM_PROFIT=0`/`PLIRON_BBNN=0` off.
+    "PLIRON_INVPARAM_PROFIT",
+    "PLIRON_BBNN",
     // 2026-11-28: aarch64 lowering folds `(isub base, K)+off` memory
     // addresses to `[base+(off-K)]` when encodable (vendored Cranelift
     // reads the env directly; this entry documents the default). Exact
