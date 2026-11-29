@@ -193,10 +193,20 @@ pub fn with_counts<R>(counts: Vec<Option<u64>>, f: impl FnOnce() -> R) -> R {
     r
 }
 
+
+std::thread_local! {
+    /// PLIRON diagnostics: why `analyze` last gave up (`PLIRON_PLACE_DEBUG`).
+    static BAIL: core::cell::RefCell<&'static str> = const { core::cell::RefCell::new("") };
+}
+fn bail<T>(why: &'static str) -> Option<T> {
+    BAIL.with(|b| *b.borrow_mut() = why);
+    None
+}
+
 fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bool>]) -> Option<Freq> {
     let n = succs.len();
     if n < 3 || n > MAX_BLOCKS || cold[entry] {
-        return None;
+        return bail("a1");
     }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for b in 0..n {
@@ -249,7 +259,7 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
         changed = false;
         rounds += 1;
         if rounds > 64 {
-            return None;
+            return bail("a2");
         }
         for &b in rpo.iter().skip(1) {
             let mut new = usize::MAX;
@@ -289,7 +299,7 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
         for &s in &succs[b] {
             if rpo_idx[s] <= rpo_idx[b] {
                 if !dominates(&idom, &rpo_idx, s, b) {
-                    return None;
+                    return bail("a3");
                 }
                 let id = match header_of[s] {
                     Some(id) => id,
@@ -322,7 +332,7 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
                     in_loop[id][x] = true;
                     walk += 1;
                     if walk > MAX_LOOP_WALK {
-                        return None;
+                        return bail("a4");
                     }
                     for &p in &preds[x] {
                         if rpo_idx[p] != usize::MAX {
@@ -607,7 +617,26 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
 /// `None` to keep the old order.
 /// `unlikely[b][k]`: the CLIF hinted successor `k` of `b` unlikely.
 pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], unlikely: &[Vec<bool>]) -> Option<(Vec<usize>, Vec<bool>)> {
-    let Freq { n, preds, rpo, rpo_idx, loops, asc, innermost, in_loop, prob, freq } = analyze(entry, succs, cold, unlikely)?;
+    // PLIRON diagnostics: `PLIRON_PLACE_DEBUG=1` (all functions) or a
+    // substring of the mangled name — print the frequency model, bail
+    // reason, and chosen order to stderr.
+    static DBGF: std::sync::OnceLock<Option<alloc::string::String>> = std::sync::OnceLock::new();
+    let dbg_on = DBGF
+        .get_or_init(|| std::env::var("PLIRON_PLACE_DEBUG").ok())
+        .as_deref()
+        .map(|pat| {
+            let cur = crate::PLIRON_FN_NAME.with(|s| s.borrow().clone());
+            if pat == "1" { true } else { cur.contains(pat) }
+        })
+        .unwrap_or(false);
+    let a = analyze(entry, succs, cold, unlikely);
+    if a.is_none() && dbg_on {
+        let cur = crate::PLIRON_FN_NAME.with(|s| s.borrow().clone());
+        BAIL.with(|b| {
+            std::eprintln!("place: BAIL {} why={} nblocks={}", cur, *b.borrow(), succs.len());
+        });
+    }
+    let Freq { n, preds, rpo, rpo_idx, loops, asc, innermost, in_loop, prob, freq } = a?;
 
     // An empty jump block emits nothing (its label aliases the target), so
     // chains see through it: `res[b]` is the first non-empty block reached.
@@ -928,7 +957,22 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
     for c in rest {
         order.extend(core::mem::take(&mut chains[c]));
     }
-    order.extend((0..n).filter(|&b| empty[b] && !cold[b] && rpo_idx[b] != usize::MAX));
+    // `PLIRON_PLACEFIX` (opt-in): every non-cold block exactly once. An
+    // empty block can itself be a chain head (a jump-only loop forwarder
+    // header), so the empties are not all still waiting for a slot:
+    // appending them wholesale duplicates the ones already placed, the
+    // length check in vcode fails, and the whole placement is discarded —
+    // exactly the hot multi-loop functions placement matters most for.
+    static FIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FIX.get_or_init(|| std::env::var("PLIRON_PLACEFIX").as_deref() == Ok("1")) {
+        let mut in_order = vec![false; n];
+        for &b in &order {
+            in_order[b] = true;
+        }
+        order.extend((0..n).filter(|&b| !cold[b] && !in_order[b]));
+    } else {
+        order.extend((0..n).filter(|&b| empty[b] && !cold[b] && rpo_idx[b] != usize::MAX));
+    }
     if order.first() != Some(&entry) {
         return None;
     }
@@ -1036,8 +1080,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             }
         }
     }
-    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DEBUG.get_or_init(|| std::env::var("PLIRON_PLACE_DEBUG").as_deref() == Ok("1")) {
+    if dbg_on {
         let mut s = alloc::string::String::new();
         for b in 0..n {
             let ss: Vec<alloc::string::String> = succs[b]
@@ -1061,7 +1104,8 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                 ss.join(" ")
             ));
         }
-        s.push_str(&alloc::format!("place: order {:?}\n", order));
+        let cur = crate::PLIRON_FN_NAME.with(|s2| s2.borrow().clone());
+        s.push_str(&alloc::format!("place: order {:?}\nplace: fn {} loops {:?}\n", order, cur, loops.iter().map(|l| (l.header, l.size, l.scale)).collect::<alloc::vec::Vec<_>>()));
         std::eprint!("{}", s);
     }
     Some((order, heads))

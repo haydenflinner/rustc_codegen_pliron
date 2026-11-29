@@ -3029,6 +3029,22 @@ impl<I: VCodeInst> VCode<I> {
                 continue;
             }
             trace!("emitting block {:?}", block);
+            // PLIRON diagnostics: with `PLIRON_PLACE_DEBUG` filtered to
+            // this function, print (order pos, machine block, offset) so
+            // the placement model maps onto the disassembly.
+            static PDBGF: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            if PDBGF
+                .get_or_init(|| std::env::var("PLIRON_PLACE_DEBUG").ok())
+                .as_deref()
+                .map(|pat| {
+                    let cur = crate::PLIRON_FN_NAME.with(|s| s.borrow().clone());
+                    if pat == "1" { !cur.is_empty() } else { cur.contains(pat) }
+                })
+                .unwrap_or(false)
+                && !merged[block.index()]
+            {
+                std::eprintln!("place: emit oi={} b{} off={:#x}", oi, block.index(), buffer.cur_offset());
+            }
             if jt_narrow {
                 buffer.set_jt_tail_bound(Some(jt_suffix[oi]));
             }

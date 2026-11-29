@@ -2997,3 +2997,28 @@ pre-update cursor), together they remove the copy: exact
 aarch64-linux-musl counts for rust-compression −59,814 instructions
 program-wide, `compress_inner` −59,498 of them. Regression tests:
 `pliron-clif-opt/tests/memrebase.rs`.
+
+## `PLIRON_PLACEFIX=1` (opt-in): machine-block placement covers every block exactly once (2026-11-29)
+
+`src/machinst/placement.rs` (`place`): the trailer that appends the
+empty (jump-only) blocks appended them wholesale — but an empty block
+can itself be a chain head (a jump-only loop forwarder header, common
+in loop-heavy code with critical-edge blocks), in which case it was
+already placed inside its loop chain. The duplicate made the order one
+entry longer per such block than vcode's `final_order`, the length
+check in `vcode.rs` rejected the whole placement, and emission fell
+back to raw lowering order: **for exactly the hot multi-loop functions
+placement matters most for, it never ran at all**. regex
+`Fsm::next_state` (237 machine blocks, 8 loops) had three duplicated
+empty headers — scan-loop exit edges interposed in the hot body, a
+taken branch into the scan body per iteration, and an unconditional
+backward trampoline per varint-decoded transition. With the knob the
+tail is built by membership (`!cold && !in_order`), the order is a
+permutation, and the placement is adopted. Exact aarch64-linux-musl
+taken control transfers in regex `next_state`: 914,561 → 466,389
+(−49%, LLVM: 612,774); whole-program instructions 44.57M → 44.42M
+(x0.966 of LLVM); native cycles x1.03 → x1.00 of LLVM.
+`PLIRON_PLACE_DEBUG` now takes a mangled-name substring and prints the
+frequency model, the chosen order, the loop table, and (from
+`vcode.rs`) each block's emitted offset, so the placement model can be
+mapped onto the disassembly.
