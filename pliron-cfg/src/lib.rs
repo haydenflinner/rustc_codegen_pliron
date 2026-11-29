@@ -63,6 +63,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // (vacuous keeping was +77k/+30k poison). `PLIRON_ELABKEEP_SYM=0`
     // off, `=2` vacuous control.
     "PLIRON_ELABKEEP_SYM",
+    // 2026-11-29: clear misleading in-loop scalar-zero brhint unlikely-arm
+    // metadata (the zero test is usually the continue-condition). Wall-clock
+    // compression 1.049 -> 1.027, IPC 4.10 -> 4.18; exact -126k, jumps -120k.
+    // html exact +0.7% but wall-neutral — html exact inflation provably does
+    // not cost wall time (x1.064 exact was wall parity). regex exact-neutral;
+    // its residuals are boundary copies, not layout. `PLIRON_LOOPPLACE=0` off.
+    "PLIRON_LOOPPLACE",
     // 2026-11-27: isub M,t -> bxor for all-ones M covering t (ranges
     // proof) — NonZero::ilog2's `63 - clz` -> `clz ^ 63` (eor
     // immediate, no movz+sub). With the ctlz_nz range seed and the
