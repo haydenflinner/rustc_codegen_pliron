@@ -23,7 +23,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use cranelift_codegen::isa::TargetIsa;
@@ -332,6 +332,42 @@ impl Store {
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
 static CV: Condvar = Condvar::new();
 
+/// Poison-tolerant STORE lock: a panic that escapes while a guard is
+/// held must not turn every later lock into a panic of its own — that
+/// stalls the whole pool into a deadlock with no diagnostic. The pool's
+/// mutations are all transactional field swaps, so continuing on a
+/// poisoned guard is safe; a real corruption still fails downstream.
+fn store_lock() -> std::sync::MutexGuard<'static, Store> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Poison-tolerant condvar wait, same reasoning.
+fn cv_wait(g: std::sync::MutexGuard<'static, Store>) -> std::sync::MutexGuard<'static, Store> {
+    CV.wait(g).unwrap_or_else(|e| e.into_inner())
+}
+
+/// Surface a pooled job's panic to rustc's work loop. `FatalError`
+/// payloads pass through; anything else becomes a `FatalError` — the
+/// panic already printed through the panic hook and `errors.err`
+/// already recorded the diagnostic, and rustc's `spawn_work` maps a
+/// `FatalError` payload to `WorkerFatalError` so the coordinator aborts
+/// codegen cleanly. Resuming an arbitrary payload instead lands the
+/// coordinator in `bug!("worker thread panicked")` — an ICE emit on the
+/// coordinator thread that can deadlock against the main thread's own
+/// concurrent diagnostic emit (emitter-lock/stderr-lock cycle).
+fn propagate_worker_panic(p: Box<dyn std::any::Any + Send>) -> ! {
+    if p.is::<FatalErrorMarker>() {
+        std::panic::resume_unwind(p);
+    }
+    // `resume_unwind` (not `panic_any`): it re-throws without invoking
+    // the panic hook — the hook holds `stderr().lock()` across the whole
+    // ICE report, and every hook execution on a worker thread is another
+    // shot at the emitter-lock/stderr-lock cycle against the main
+    // thread's concurrent emit. The payload swap keeps rustc's
+    // `WorkerFatalError` handling: a plain abort, no coordinator `bug!`.
+    std::panic::resume_unwind(Box::new(FatalErrorMarker))
+}
+
 thread_local! {
     /// Per-crate cfg captured by `begin` (main thread only).
     static CRATE_CFG: RefCell<Option<Arc<CrateCfg>>> = const { RefCell::new(None) };
@@ -355,7 +391,7 @@ pub(crate) fn begin(tcx: TyCtxt<'_>) {
     let cfg = Arc::new(CrateCfg::new(tcx));
     CRATE_CFG.with(|c| *c.borrow_mut() = Some(cfg));
     pliron_ir_opt::state::reset_facts();
-    *STORE.lock().unwrap() = Store {
+    *store_lock() = Store {
         hold: two_phase(tcx),
         ..Store::default()
     };
@@ -406,7 +442,7 @@ fn memcap_cap() -> u32 {
 
 /// Whether this compile holds published jobs for `finish_held`.
 pub(crate) fn holding() -> bool {
-    STORE.lock().unwrap().hold
+    store_lock().hold
 }
 
 /// Hand a finished-define CGU to the pool; returns the `done` key the
@@ -425,7 +461,7 @@ pub(crate) fn submit(
         .with(|c| c.borrow().clone())
         .expect("cgupool::begin must run before submit");
     let participates = cfg.optimize && cfg.xfacts;
-    let mut g = STORE.lock().unwrap();
+    let mut g = store_lock();
     // `PLIRON_CGU_INFLIGHT=N`: block the main thread while N CGUs are
     // submitted and unfinished. Lowering outruns the workers, so without a
     // cap every CGU's IR is resident at once: syn peaked at 2.4 GB in
@@ -449,7 +485,7 @@ pub(crate) fn submit(
         if mthelp {
             drop(g);
             let worked = help_once_main(prof, sess);
-            g = STORE.lock().unwrap();
+            g = store_lock();
             if worked {
                 continue;
             }
@@ -467,7 +503,7 @@ pub(crate) fn submit(
                 continue;
             }
         }
-        g = CV.wait(g).unwrap();
+        g = cv_wait(g);
     }
     g.inflight += 1;
     // A stage-A job's live footprint grows well past its raw context:
@@ -554,7 +590,7 @@ impl ErrSink<'_> {
 /// when nothing was runnable. Never runs the job while holding `STORE`.
 // r[impl par.pool.xneed]
 fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
-    let mut g = STORE.lock().unwrap();
+    let mut g = store_lock();
     let Some(job) = g.pop_runnable() else {
         return false;
     };
@@ -563,7 +599,12 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
     let jest = job.est_mib;
     drop(g);
     let r = catch_unwind(AssertUnwindSafe(|| run_job(job, prof)));
-    g = STORE.lock().unwrap();
+    g = store_lock();
+    // The diagnostic a failed job wants emitted, deferred until after
+    // the lock is dropped: emitting under `g` both orders stderr against
+    // STORE and, on a `sess.dcx()` fatal, would unwind mid-recording and
+    // strand every waiter on this key.
+    let mut post_err = None;
     match r {
         Ok(RunOut::Done { key, out }) => {
             g.done.insert(key, Ok(out));
@@ -613,16 +654,16 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
         Err(p) => {
             let p = match p.downcast::<HostFatal>() {
                 Ok(hf) => {
-                    errors.err(hf.0);
+                    post_err = Some(hf.0);
                     Box::new(FatalErrorMarker) as Box<dyn std::any::Any + Send>
                 }
                 Err(p) => {
-                    let msg = p
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| p.downcast_ref::<&str>().copied())
-                        .unwrap_or("unknown panic");
-                    errors.err(format!("pliron worker panic: {msg}"));
+                    // No `errors.err` here: the panic hook already printed
+                    // the message, and a diagnostic emitted on the main
+                    // thread *while the hook's ICE report runs* is the
+                    // stderr-lock/emitter-lock ABBA deadlock this all
+                    // avoids. rustc aborts the codegen round on the
+                    // `Err` alone (WorkerFatalError → "expected abort").
                     p
                 }
             };
@@ -644,6 +685,10 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
         }
     }
     CV.notify_all();
+    drop(g);
+    if let Some(msg) = post_err {
+        errors.err(msg);
+    }
     true
 }
 
@@ -686,7 +731,7 @@ pub(crate) fn run_until_published(
     prof: &SelfProfilerRef,
     emitter: &SharedEmitter,
 ) -> Option<Finished> {
-    let mut g = STORE.lock().unwrap();
+    let mut g = store_lock();
     loop {
         if g.held.contains_key(&key) {
             return None;
@@ -694,17 +739,23 @@ pub(crate) fn run_until_published(
         if let Some(r) = g.done.remove(&key) {
             return Some(match r {
                 Ok(f) => f,
-                Err(p) => resume_unwind(p),
+                // Drop the lock before unwinding — resuming under the
+                // guard poisons STORE, and every later `lock().unwrap()`
+                // panics, stalling the whole pool into a deadlock.
+                Err(p) => {
+                    drop(g);
+                    propagate_worker_panic(p)
+                }
             });
         }
         drop(g);
         if step_once(prof, emitter) {
-            g = STORE.lock().unwrap();
+            g = store_lock();
             continue;
         }
-        g = STORE.lock().unwrap();
+        g = store_lock();
         if !g.done.contains_key(&key) && !g.held.contains_key(&key) && !g.has_runnable() {
-            g = CV.wait(g).unwrap();
+            g = cv_wait(g);
         }
     }
 }
@@ -715,7 +766,7 @@ pub(crate) fn run_until_published(
 /// outside the LTO barrier (the allocator shim, optimized first).
 pub(crate) fn finish_held(key: u32, all: bool, prof: &SelfProfilerRef, emitter: &SharedEmitter) -> Finished {
     {
-        let mut g = STORE.lock().unwrap();
+        let mut g = store_lock();
         let mut job = g.held.remove(&key).expect("finish_held: module not held");
         job.adopt_all = all;
         g.ready.push_front(job);
@@ -735,7 +786,7 @@ pub(crate) fn run_until(key: u32, prof: &SelfProfilerRef, emitter: &SharedEmitte
     lower::set_cgu_steal(Some(std::rc::Rc::new(move || {
         step_once(&sprof, &sem)
     })));
-    let mut g = STORE.lock().unwrap();
+    let mut g = store_lock();
     let out = loop {
         if let Some(r) = g.done.remove(&key) {
             // Clear before the `resume_unwind` path too — the TLS slot
@@ -743,7 +794,12 @@ pub(crate) fn run_until(key: u32, prof: &SelfProfilerRef, emitter: &SharedEmitte
             lower::set_cgu_steal(None);
             break match r {
                 Ok(f) => f,
-                Err(p) => resume_unwind(p),
+                // Same: unwinding with `g` alive poisons STORE and every
+                // later `lock().unwrap()` panics — the pool's deadlock.
+                Err(p) => {
+                    drop(g);
+                    propagate_worker_panic(p)
+                }
             };
         }
         // CGU work first, then the shared fn pool; park only when both
@@ -754,12 +810,12 @@ pub(crate) fn run_until(key: u32, prof: &SelfProfilerRef, emitter: &SharedEmitte
             || (pass_enabled("PLIRON_CGUSTEAL")
                 && pliron_clif_lower::lower::steal_fnjob())
         {
-            g = STORE.lock().unwrap();
+            g = store_lock();
             continue;
         }
-        g = STORE.lock().unwrap();
+        g = store_lock();
         if !g.done.contains_key(&key) && !g.has_runnable() {
-            g = CV.wait(g).unwrap();
+            g = cv_wait(g);
         }
     };
     out

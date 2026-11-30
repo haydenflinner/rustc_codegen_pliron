@@ -385,7 +385,8 @@ def main():
         return 2
     files = [f for f in a.files.split(",") if f] or changed_files(a.base)
     plan = Plan(g, files, a.tier)
-    load = os.getloadavg()[0]
+    # os.getloadavg is POSIX-only; on Windows assume an idle box.
+    load = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
     a.jobs = max(2, min(a.jobs, int((os.cpu_count() or 4) - load)))
     print(f"quick: tier {a.tier}, {len(files)} changed file(s), load {load:.1f} -> jobs {a.jobs}")
     for f in files[:12]:

@@ -1041,6 +1041,14 @@ pub fn steal_fnjob() -> bool {
 /// Phase (B) of one function: CLIF pipeline, verify, cranelift compile.
 /// Self-contained — everything it touches is `j`/`clctx`/`sh`.
 fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared) {
+    // `PLIRON_DEBUG_PANIC=<substr>`: panic on any job whose name contains
+    // the substring — exercises the pooled-worker panic propagation path
+    // (a panic must abort the compile cleanly, never hang).
+    static DEBUG_PANIC: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| std::env::var("PLIRON_DEBUG_PANIC").ok());
+    if DEBUG_PANIC.as_ref().is_some_and(|s| j.name.contains(s.as_str())) {
+        panic!("PLIRON_DEBUG_PANIC injected panic in {}", j.name);
+    }
     CUR_FN.with(|c| {
         let mut c = c.borrow_mut();
         c.clear();
