@@ -41,6 +41,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   most, so linear scans beat hashing string keys outright, and promotion
   is one small allocation with no indexmap machinery. Iteration order
   (insertion order) and swap-remove semantics are unchanged.
+  `VacantEntry::insert` promotes in two phases so no borrow spans the
+  spill reassignment — NLL problem-case-3, which only rustc >= 1.101
+  accepts; stable builds reject the direct form. The measurement-only
+  `PLIRON_ATTR_STATS` machinery is `std`-gated so the `no_std` build
+  stays clean.
 - **No-alloc interning hits** (`src/attribute.rs`, `src/type.rs`):
   attribute and type interning look up the intern tables before boxing
   the value, so a hit (97% of lookups on real code) neither allocates

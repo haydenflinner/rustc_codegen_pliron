@@ -72,7 +72,7 @@ use crate::{
 };
 use alloc::{
     boxed::Box,
-    format,
+    
     string::{String, ToString},
     vec::Vec,
 };
@@ -228,7 +228,10 @@ pub(crate) fn attr_stats_on() -> bool {
         1 => true,
         0 => false,
         _ => {
+            #[cfg(feature = "std")]
             let on = std::env::var_os("PLIRON_ATTR_STATS").is_some();
+            #[cfg(not(feature = "std"))]
+            let on = false;
             ON.store(on as u8, Ordering::Relaxed);
             on
         }
@@ -237,23 +240,34 @@ pub(crate) fn attr_stats_on() -> bool {
 
 /// PLIRON: measurement-only per-(key, attr-id) set counts behind
 /// `PLIRON_ATTR_STATS` — a mutex'd table, contended but measurement-only.
+#[cfg(feature = "std")]
 static ATTR_KEY_STATS: LazyLock<std::sync::Mutex<alloc::collections::BTreeMap<(String, String), u64>>> =
     LazyLock::new(|| std::sync::Mutex::new(alloc::collections::BTreeMap::new()));
 
+#[cfg(feature = "std")]
 pub(crate) fn attr_stats_key(key: &Identifier, attr: AttrId) {
     let mut g = ATTR_KEY_STATS.lock().unwrap();
-    *g.entry((key.to_string(), format!("{}", attr))).or_insert(0) += 1;
+    *g.entry((key.to_string(), alloc::format!("{}", attr))).or_insert(0) += 1;
 }
 
+#[cfg(not(feature = "std"))]
+pub(crate) fn attr_stats_key(_key: &Identifier, _attr: AttrId) {}
+
 /// PLIRON: dump the per-(key, attr-id) table, most frequent first.
+#[cfg(feature = "std")]
 pub fn attr_stats_dump_keys() -> String {
     let g = ATTR_KEY_STATS.lock().unwrap();
     let mut rows: Vec<_> = g.iter().collect();
     rows.sort_by_key(|(_, c)| core::cmp::Reverse(**c));
     rows.iter()
-        .map(|((k, a), c)| format!("{c} {k} <- {a}"))
+        .map(|((k, a), c)| alloc::format!("{c} {k} <- {a}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(not(feature = "std"))]
+pub fn attr_stats_dump_keys() -> String {
+    String::new()
 }
 
 /// PLIRON: intern `v` without boxing it on the hit path — probe the

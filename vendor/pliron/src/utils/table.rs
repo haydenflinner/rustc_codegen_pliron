@@ -996,22 +996,22 @@ pub mod smalltable {
         pub fn insert(self, value: V) -> &'a mut V {
             let key = self.key;
             let map = self.map;
+            // Two phases, so no borrow of `map.0` is live across the
+            // spill reassignment — NLL problem-case-3, which only
+            // rustc >= 1.101 accepts. `promote` returns an owned Vec,
+            // so the inline borrow ends before the assignment.
+            if matches!(&map.0, MapRepr::Inline(v) if v.len() >= N) {
+                let spilled = match &mut map.0 {
+                    MapRepr::Inline(v) => SmallMap::<K, V, N>::promote(v),
+                    MapRepr::Spilled(_) => unreachable!(),
+                };
+                map.0 = MapRepr::Spilled(spilled);
+            }
             match &mut map.0 {
                 MapRepr::Inline(v) => {
-                    if v.len() < N {
-                        v.push((key, value));
-                        let i = v.len() - 1;
-                        &mut v[i].1
-                    } else {
-                        let mut spilled = SmallMap::<K, V, N>::promote(v);
-                        spilled.push((key, value));
-                        map.0 = MapRepr::Spilled(spilled);
-                        let MapRepr::Spilled(m) = &mut map.0 else {
-                            unreachable!()
-                        };
-                        let i = m.len() - 1;
-                        &mut m[i].1
-                    }
+                    v.push((key, value));
+                    let i = v.len() - 1;
+                    &mut v[i].1
                 }
                 MapRepr::Spilled(m) => {
                     m.push((key, value));
