@@ -167,19 +167,25 @@ fn merge_latches(func: &mut Function, an: &mut crate::pipeline::Analysis, h: Blo
             .collect()
     };
     if latches.len() < 2 || latches.len() > 16 {
+        if pliron_cfg::tracing_on() { tracing::debug!(target: "pliron::looprot", "merge_latches {h}: bail nlatches {}", latches.len()) };
         return false;
     }
     let pool = &func.dfg.value_lists;
     for &(b, i) in &latches {
         if func.layout.last_inst(b) != Some(i) {
+            if pliron_cfg::tracing_on() { tracing::debug!(target: "pliron::looprot", "merge_latches {h}: bail last_inst {b}") };
             return false;
         }
         let arms: Vec<&BlockCall> = match &func.dfg.insts[i] {
             InstructionData::Jump { destination, .. } => vec![destination],
             InstructionData::Brif { blocks, .. } => blocks.iter().filter(|bc| bc.block(pool) == h).collect(),
-            _ => return false,
+            _ => {
+                if pliron_cfg::tracing_on() { tracing::debug!(target: "pliron::looprot", "merge_latches {h}: bail terminator {b}") };
+                return false;
+            }
         };
         if arms.len() != 1 || arms[0].args(pool).any(|a| !matches!(a, BlockArg::Value(_))) {
+            if pliron_cfg::tracing_on() { tracing::debug!(target: "pliron::looprot", "merge_latches {h}: bail arms {b}") };
             return false;
         }
     }
@@ -534,11 +540,92 @@ fn rotate(
         }
     }
 
-    // Params are appended per need[side]; a multi-pred successor can only be
-    // accepted when nothing is live into its region — other preds can't
-    // supply appended params.
+    // A `brif` latch keeps its non-`h` arm: when that arm points at a
+    // successor it stays an edge after rotation and must also provide the
+    // new params. On a live arm the right value is the variable's *current*
+    // value there, which the latch already passes iff the header's own arm
+    // feeds the def into an existing successor param (a peeled exit keeps
+    // `i` and `i + 1` on its two arms — the next-iteration args the latch
+    // passes `h` are NOT the exit value). A provably dead arm (constant
+    // `brif` selecting the `h` arm) takes the def itself — it dominates the
+    // latch, so it is always well-formed and never observed.
+    let mut residual: [Vec<(Inst, bool)>; 2] = [Vec::new(), Vec::new()];
+    for l in &ls {
+        if let InstructionData::Brif { arg, blocks, .. } = &func.dfg.insts[l.inst] {
+            let live_arm = func.dfg.resolved_value_def(*arg).inst().and_then(|d| {
+                match &func.dfg.insts[d] {
+                    InstructionData::UnaryImm { imm, .. } => Some(if imm.bits() != 0 { 0 } else { 1 }),
+                    _ => None,
+                }
+            });
+            for (ai, b) in blocks.iter().enumerate() {
+                let bb = b.block(&func.dfg.value_lists);
+                for side in 0..2 {
+                    if bb == succ[side] {
+                        residual[side].push((l.inst, live_arm.is_some_and(|a| a != ai)));
+                    }
+                }
+            }
+        }
+    }
+    // harm[side][v] = the index of the existing successor param that the
+    // header's arm already feeds `v` into — the reuse path above.
+    let mut harm = [FxHashMap::<Value, usize>::default(), FxHashMap::default()];
     for side in 0..2 {
-        if cfg.pred_iter(succ[side]).count() > 1 && !need[side].is_empty() {
+        for (r, a) in blocks[side].args(&func.dfg.value_lists).enumerate() {
+            if let BlockArg::Value(a) = a {
+                harm[side].insert(func.dfg.resolve_aliases(a), r);
+            }
+        }
+    }
+
+    // Every non-`h` edge into `succ[side]` survives rotation: latch
+    // clones carry each `v` by construction (they clone `h`'s arm), a
+    // dead residual `brif` arm takes an appended arg, and anything else —
+    // a live residual arm or an outside pred — keeps its own args, so it
+    // can only keep a slot whose arg is already `v`. An outside edge
+    // passing `i + 1` where the exit reads `i` (fuzz seed 20107 ran
+    // forever) is a wrong value a `harm` hit alone cannot see.
+    for side in 0..2 {
+        if need[side].is_empty() {
+            continue;
+        }
+        // `v` feeds an existing slot `r`: the edge must already pass `v`
+        // there; `v` becomes an appended param: only a latch clone or a
+        // dead residual arm can feed it — the edge fails either way.
+        let arm_ok = |b: &BlockCall| {
+            need[side].iter().all(|&v| match harm[side].get(&v) {
+                Some(&r) => b.args(&func.dfg.value_lists).nth(r).is_some_and(
+                    |a| matches!(a, BlockArg::Value(x) if func.dfg.resolve_aliases(x) == func.dfg.resolve_aliases(v)),
+                ),
+                None => false,
+            })
+        };
+        let res_ok = residual[side].iter().all(|&(li, dead)| {
+            if dead {
+                return true;
+            }
+            let InstructionData::Brif { blocks, .. } = &func.dfg.insts[li] else {
+                return false;
+            };
+            blocks
+                .iter()
+                .filter(|b| b.block(&func.dfg.value_lists) == succ[side])
+                .all(arm_ok)
+        });
+        let preds_ok = res_ok
+            && cfg.pred_iter(succ[side]).all(|p| {
+                if p.block == h || ls.iter().any(|l| l.block == p.block) {
+                    return true;
+                }
+                func.dfg
+                    .insts[p.inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    .iter()
+                    .filter(|b| b.block(&func.dfg.value_lists) == succ[side])
+                    .all(arm_ok)
+            });
+        if !preds_ok {
             if pliron_cfg::tracing_on()
                 && tracing::enabled!(target: "pliron::looprot", tracing::Level::DEBUG)
             {
@@ -553,6 +640,9 @@ fn rotate(
     }
 
     // New parameters on the successors; the header passes its own values.
+    // A need already carried by an existing param reuses it (the latches'
+    // arms — cloned and residual alike — then carry the right values with
+    // no edits at all).
     let mut repl = [FxHashMap::<Value, Value>::default(), FxHashMap::default()];
     let mut order: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
     for side in 0..2 {
@@ -561,6 +651,10 @@ fn rotate(
             .iter()
             .filter(|v| need[side].contains(v) && appended.insert(*v))
         {
+            if let Some(&r) = harm[side].get(&v) {
+                repl[side].insert(v, func.dfg.block_params(succ[side])[r]);
+                continue;
+            }
             let ty = func.dfg.value_type(v);
             let p = func.dfg.append_block_param(succ[side], ty);
             repl[side].insert(v, p);
@@ -568,6 +662,27 @@ fn rotate(
             let dfg = &mut func.dfg;
             if let InstructionData::Brif { blocks, .. } = &mut dfg.insts[t] {
                 blocks[side].append_argument(v, &mut dfg.value_lists);
+            }
+        }
+    }
+    // Dead residual `brif`-latch arms feed appended params the def itself
+    // (dominates the latch; never observed). Live arms only ever carry
+    // reused needs, which need no args here — verified above.
+    for side in 0..2 {
+        for &(li, dead) in &residual[side] {
+            for &v in &order[side] {
+                if !dead {
+                    continue;
+                }
+                let dfg = &mut func.dfg;
+                let InstructionData::Brif { blocks, .. } = &mut dfg.insts[li] else {
+                    unreachable!()
+                };
+                for b in blocks.iter_mut() {
+                    if b.block(&dfg.value_lists) == succ[side] {
+                        b.append_argument(v, &mut dfg.value_lists);
+                    }
+                }
             }
         }
     }
