@@ -1618,6 +1618,38 @@ fn peelfirst_on() -> bool {
     *ON
 }
 
+/// `PLIRON_PEEL_EXACTFULL=1` (opt-in): a counted loop proved to run at
+/// most eight iterations is peel-first rather than runtime-unrolled. The
+/// exact bound makes the peel a full unroll (the residual is dead), so the
+/// ordinary small-body profitability cap is too narrow: arrayvec's checked
+/// pushes are ~16 chain instructions, but peeling all eight recovers
+/// LLVM's compare-cascade shape.
+fn exactfull_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PEEL_EXACTFULL", "1"));
+    *ON
+}
+
+/// The fact form of the loop's small exact trip bound when the exactfull
+/// peel profitability rule applies. `trip_max_exact` is one above the
+/// maximum trip count, so `9` is the eight-iteration ArrayVec shape.
+fn exactfull_trip(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    h: Block,
+    cnt: &Cnt,
+    n_insts: usize,
+) -> Option<u64> {
+    if !exactfull_on() || n_insts > MAX_BODY {
+        return None;
+    }
+    let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx)?;
+    let m = crate::loopidiom::trip_max_exact(
+        func, cfg, dt, h, iv0, cnt.bound, cnt.step, cnt.le, cnt.eq, cnt.signed,
+    )?;
+    (m > 1 && m <= 9).then_some(m)
+}
+
 thread_local! {
     /// `run_loop` asks `run` to peel the loop before it unrolls it.
     static WANT_PEEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2647,6 +2679,18 @@ fn run_loop(
             None => bail!("no counting test"),
         }
     };
+    // A proved small exact trip is a full peel, not a runtime unroll:
+    // unrolling first puts the whole bounded trip behind a group guard
+    // that only the maximum-length iteration enters and leaves the common
+    // shorter trips in the rolled residual (arrayvec's `0..x%9` pushes).
+    // Ask `run` for the peel while the original rotated shape and its
+    // constant entry IV are still intact.
+    if exactfull_trip(func, cfg, dt, h, &cnt, n_insts).is_some()
+        && !PEELED.with(|s| s.borrow().contains(&h))
+    {
+        WANT_PEEL.with(|c| c.set(true));
+        bail!("peel exact small trip");
+    }
     let exit_bc = texit_bc;
     // `PLIRON_PUNROLL_DWLATCH=1` (default off): in a do-while (not
     // rotated) the latch's conditional backedge is the counting test
@@ -3957,28 +4001,40 @@ fn matv(func: &mut Function, nb: Block, smap: &mut FxHashMap<Value, Seed>, v: Va
     }
 }
 
-/// The trip bound `trip_max` estimates for the latch's counting test, if
-/// the latch is a `brif` continuing to `h` on a counted test, and the
-/// bound that is a fact (`trip_max_exact`), if there is one. Copies are
-/// capped by the first; only the second may drop the residual loop.
+/// The trip bound `trip_max` estimates for the loop's counting test and
+/// the bound that is a fact (`trip_max_exact`), if there is one. The test
+/// may be the latch (do-while) or a mid-chain arm of a rotated loop: in
+/// arrayvec's push loop rotation leaves `iv >= n` in the first body block
+/// while the latch itself is the cold-capacity check. Copies are capped by
+/// the first; only the second may drop the residual loop.
 fn peel_trip_cap(
     func: &Function,
     cfg: &ControlFlowGraph,
     dt: &DominatorTree,
     h: Block,
+    chain: &[Block],
+    mid_exits: &[SideExit],
     latch: Block,
     body: &FxHashSet<Block>,
 ) -> Option<(Option<u64>, Option<u64>, u64)> {
-    let t = func.layout.last_inst(latch)?;
-    let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else { return None };
-    let cpos = blocks.iter().position(|bc| bc.block(&func.dfg.value_lists) == h)?;
-    let ci = func.dfg.resolved_value_def(arg).inst()?;
-    let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: [x, y] } = func.dfg.insts[ci] else {
-        return None;
+    // The backedge's header arguments are the recurrence bindings no
+    // matter which chain block carries the counting test.
+    let lt = func.layout.last_inst(latch)?;
+    let bcs: Vec<BlockCall> = func.dfg.insts[lt]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        .to_vec();
+    let back_bc = match func.dfg.insts[lt] {
+        InstructionData::Jump { .. } => bcs[0],
+        InstructionData::Brif { .. } => {
+            let cp = bcs
+                .iter()
+                .position(|bc| bc.block(&func.dfg.value_lists) == h)?;
+            bcs[cp]
+        }
+        _ => return None,
     };
-    let cond = if cpos == 0 { cond } else { cond.complement() };
     let hparams = func.dfg.block_params(h).to_vec();
-    let cont_args: Vec<Value> = blocks[cpos]
+    let cont_args: Vec<Value> = back_bc
         .args(&func.dfg.value_lists)
         .map(|a| match a {
             BlockArg::Value(v) => Some(func.dfg.resolve_aliases(v)),
@@ -3988,7 +4044,36 @@ fn peel_trip_cap(
     if cont_args.len() != hparams.len() {
         return None;
     }
-    let cnt = find_count(func, h, body, cfg, dt, x, y, cond, &hparams, &cont_args)?;
+
+    let count_at = |b: Block, cpos: usize| -> Option<Cnt> {
+        let t = func.layout.last_inst(b)?;
+        let InstructionData::Brif { arg, .. } = func.dfg.insts[t] else { return None };
+        let ci = func.dfg.resolved_value_def(arg).inst()?;
+        let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: [x, y] } = func.dfg.insts[ci] else {
+            return None;
+        };
+        let cond = if cpos == 0 { cond } else { cond.complement() };
+        find_count(func, h, body, cfg, dt, x, y, cond, &hparams, &cont_args)
+    };
+
+    let mut cnt = None;
+    if matches!(func.dfg.insts[lt], InstructionData::Brif { .. }) {
+        let cpos = bcs
+            .iter()
+            .position(|bc| bc.block(&func.dfg.value_lists) == h)?;
+        cnt = count_at(latch, cpos);
+    }
+    if cnt.is_none() {
+        for e in mid_exits {
+            // `epos` is the out-of-body arm; the other arm continues the
+            // chain, so complementing it gives the continue condition.
+            if let Some(c) = count_at(chain[e.pos], 1 - e.epos) {
+                cnt = Some(c);
+                break;
+            }
+        }
+    }
+    let cnt = cnt?;
     let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx)?;
     // Floor on trips: `bound`'s lower range minus the counter's upper
     // one (`p + d` starts at `iv0 + d`), `step` at a time. Unsigned
@@ -4138,7 +4223,7 @@ fn run_peel(
     // Copies past the loop's trip bound never run (`for i in 1..4` got
     // eight): peel at most that many, which unrolls it fully.
     let (trip_cap, trip_exact, trip_min) =
-        peel_trip_cap(func, cfg, dt, h, latch, &body).unwrap_or((None, None, 0));
+        peel_trip_cap(func, cfg, dt, h, &chain, &mid_exits, latch, &body).unwrap_or((None, None, 0));
     if debug() {
         tracing::debug!(target: "pliron::punroll", "peel {name} block{}: trip_cap {trip_cap:?} trip_exact {trip_exact:?} trip_min {trip_min}", h.as_u32());
     }
@@ -4151,7 +4236,16 @@ fn run_peel(
     // Eight copies cover `from_str`'s short words; a proved smaller
     // cap below still shrinks `k`.
     let digit_full = peel_digit && mul10 && n_insts <= 40;
-    let kmax = if digit_full {
+    // A proved exact small trip count changes the profitability calculus:
+    // peeling the whole bound deletes the residual loop rather than adding
+    // straight-line copies ahead of one. Keep the ordinary 12-inst cap
+    // unless this opt-in is set; then a ≤8-trip loop whose chain fits the
+    // ordinary maximum body size may peel all eight copies (arrayvec's
+    // checked pushes, LLVM's cascade shape).
+    let exact_full = exactfull_on()
+        && trip_exact.is_some_and(|m| m > 1 && m <= 9)
+        && n_insts <= MAX_BODY;
+    let kmax = if digit_full || exact_full {
         8
     } else if n_insts <= 12 {
         8usize

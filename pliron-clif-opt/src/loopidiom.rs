@@ -489,10 +489,14 @@ pub fn val_umax(
     let d = match func.dfg.value_def(v) {
         ValueDef::Param(b, idx) => param_umax(func, cfg, b, idx, g, depth - 1, budget),
         ValueDef::Result(i, _) => match func.dfg.insts[i] {
-            InstructionData::Unary {
-                opcode: Opcode::Uextend,
-                arg,
-            } => Some(um(arg)),
+            InstructionData::Unary { opcode, arg }
+                if matches!(opcode, Opcode::Uextend | Opcode::Ireduce) =>
+            {
+                // A reduction never raises the unsigned ceiling: when the
+                // source fits the narrow type the value is unchanged, and
+                // when it does not the narrow type's own ceiling applies.
+                Some(um(arg))
+            }
             InstructionData::Binary { opcode, args: [a, b] } => match opcode {
                 Opcode::Iadd => um(a).checked_add(um(b)),
                 Opcode::Imul => um(a).checked_mul(um(b)),
@@ -502,7 +506,12 @@ pub fn val_umax(
                 Opcode::Ushr => kv(b).filter(|&s| s < 64).map(|s| um(a) >> s),
                 Opcode::Band => Some(um(a).min(um(b))),
                 Opcode::Udiv => kv(b).filter(|&k| k > 0).map(|k| um(a) / k),
-                Opcode::Isub => sub_cancel(func, cfg, a, b).map(um),
+                Opcode::Urem => kv(b)
+                    .filter(|&k| k > 0)
+                    .map(|k| (k - 1).min(um(a))),
+                Opcode::Isub => sub_cancel(func, cfg, a, b)
+                    .map(um)
+                    .or_else(|| magic_urem_umax(func, a, b)),
                 _ => None,
             },
             _ => None,
@@ -510,6 +519,67 @@ pub fn val_umax(
         _ => None,
     };
     d.map_or(m, |d| m.min(d))
+}
+
+/// `x - (x / d) * d` after divconst/egraph expanded unsigned division to
+/// full-width Granlund--Montgomery magic: recognize the exact no-add shape
+/// and recover the remainder's `0..d` ceiling. The constants are recomputed
+/// rather than trusted pattern-wise; a lookalike sequence that is not the
+/// correct full-width quotient gets no fact. (`is_add` fixups are left
+/// unrecognized: they need the wider quotient shape.)
+fn magic_urem_umax(func: &Function, x: Value, qd: Value) -> Option<u64> {
+    let x = func.dfg.resolve_aliases(x);
+    let qd = func.dfg.resolve_aliases(qd);
+    let ty = func.dfg.value_type(x);
+    if !ty.is_int() || ty.is_vector() || func.dfg.value_type(qd) != ty {
+        return None;
+    }
+    let w = ty.bits();
+    if !matches!(w, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let wmask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    let ubits = |v: Value| iconst(func, v).map(|k| (k as u64) & wmask);
+
+    let qi = func.dfg.value_def(qd).inst()?;
+    let InstructionData::Binary { opcode: Opcode::Imul, args: qargs } = func.dfg.insts[qi] else {
+        return None;
+    };
+    let (q, d) = if let Some(d) = ubits(qargs[1]) {
+        (func.dfg.resolve_aliases(qargs[0]), d)
+    } else if let Some(d) = ubits(qargs[0]) {
+        (func.dfg.resolve_aliases(qargs[1]), d)
+    } else {
+        return None;
+    };
+    if d < 2 || d.is_power_of_two() {
+        return None;
+    }
+
+    // Peel the quotient's final shift. A zero shift is often folded away
+    // entirely; otherwise it must be the magic sequence's shift.
+    let mut q0 = q;
+    let mut shift = 0u32;
+    if let Some(si) = func.dfg.value_def(q).inst()
+        && let InstructionData::Binary { opcode: Opcode::Ushr, args: sargs } = func.dfg.insts[si]
+    {
+        q0 = func.dfg.resolve_aliases(sargs[0]);
+        shift = u32::try_from(ubits(sargs[1])?).ok()?;
+    }
+
+    let hi = func.dfg.value_def(q0).inst()?;
+    let InstructionData::Binary { opcode: Opcode::Umulhi, args: hargs } = func.dfg.insts[hi] else {
+        return None;
+    };
+    let magic = if func.dfg.resolve_aliases(hargs[0]) == x {
+        ubits(hargs[1])?
+    } else if func.dfg.resolve_aliases(hargs[1]) == x {
+        ubits(hargs[0])?
+    } else {
+        return None;
+    };
+    let (want_magic, is_add, want_shift) = crate::divconst::magic_unsigned_lz(d, w, 0);
+    (magic == want_magic && !is_add && shift == want_shift).then_some(d - 1)
 }
 
 /// Max over `b`'s incoming edges of the bound on param `idx`'s argument,

@@ -196,3 +196,74 @@ fn unguarded_length_has_no_small_bound() {
     let m = pliron_clif_opt::loopidiom::trip_max(&f, &cfg, &dt, h, iv0, val(&f, "v48"), 4, false);
     assert!(m.is_none_or(|m| m > 1 << 30), "{m:?}");
 }
+
+/// `x % 9` after the full-width magic expansion, then truncated to i32:
+/// arrayvec's `let n = (x % 9) as u32; for j in 0..n`. Even though the
+/// remainder opcode is gone, the exact magic quotient sequence still proves
+/// the i32 bound is at most 8.
+const SRC_MAGICREM: &str = "
+function %f(i64) -> i32 {
+block0(v0: i64):
+    v1 = iconst.i64 -2049638230412172401
+    v2 = iconst.i64 3
+    v3 = iconst.i64 9
+    v4 = umulhi v0, v1
+    v5 = ushr v4, v2
+    v6 = imul v5, v3
+    v7 = isub v0, v6
+    v8 = ireduce.i32 v7
+    v9 = iconst.i32 0
+    jump block1(v9)
+
+block1(v10: i32):
+    v11 = icmp ult v10, v8
+    brif v11, block2, block3
+
+block2:
+    v12 = iconst.i32 1
+    v13 = iadd v10, v12
+    jump block1(v13)
+
+block3:
+    return v8
+}
+";
+
+#[test]
+fn magic_remainder_bounds_counted_loop() {
+    let f = parse(SRC_MAGICREM);
+    let cfg = ControlFlowGraph::with_function(&f);
+    let dt = DominatorTree::with_function(&f, &cfg);
+    let h = block(1);
+    let iv0 = pliron_clif_opt::loopidiom::entry_arg(&f, &cfg, &dt, h, 0).unwrap();
+    let bound = val(&f, "v8");
+    assert_eq!(
+        pliron_clif_opt::loopidiom::trip_max(&f, &cfg, &dt, h, iv0, bound, 1, false),
+        Some(9)
+    );
+    assert_eq!(
+        pliron_clif_opt::loopidiom::trip_max_exact(&f, &cfg, &dt, h, iv0, bound, 1, false, false, false),
+        Some(9)
+    );
+}
+
+#[test]
+fn lookalike_wrong_magic_has_no_remainder_bound() {
+    // The recognition is not just `x - q*d`: a wrong multiplier is not the
+    // full-width division by 9, so no `<= 8` fact exists.
+    let src = SRC_MAGICREM.replace("-2049638230412172401", "-2049638230412172400");
+    let f = parse(&src);
+    let cfg = ControlFlowGraph::with_function(&f);
+    let dt = DominatorTree::with_function(&f, &cfg);
+    let h = block(1);
+    let iv0 = pliron_clif_opt::loopidiom::entry_arg(&f, &cfg, &dt, h, 0).unwrap();
+    let bound = val(&f, "v8");
+    assert!(
+        pliron_clif_opt::loopidiom::trip_max(&f, &cfg, &dt, h, iv0, bound, 1, false)
+            .is_none_or(|m| m > 1 << 30)
+    );
+    assert!(
+        pliron_clif_opt::loopidiom::trip_max_exact(&f, &cfg, &dt, h, iv0, bound, 1, false, false, false)
+            .is_none_or(|m| m > 1 << 30)
+    );
+}
