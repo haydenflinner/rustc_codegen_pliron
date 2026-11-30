@@ -2467,11 +2467,22 @@ fn why2(ctx: &mut Context, st: &State, a: Value) -> String {
 /// `forward_single_store` on every body; run before `phisimp` so block args
 /// that only ever carry the forwarded value collapse before `split`.
 pub fn forward(ctx: &mut Context, st: &State) {
+    forward_impl(ctx, st, None);
+}
+
+/// `sroa::forward` restricted to a name set — the devirt window's
+/// `sroa-fwd2` cleanup uses it so only bodies the round touched are
+/// re-scanned.
+pub fn forward_in(ctx: &mut Context, st: &State, fns: &FxHashSet<String>) {
+    forward_impl(ctx, st, Some(fns));
+}
+
+fn forward_impl(ctx: &mut Context, st: &State, filt: Option<&FxHashSet<String>>) {
     let funcs: Vec<Ptr<Operation>> = st
         .funcs
-        .values()
-        .map(|f| f.op)
-        .filter(|&f| crate::opt_body(ctx, st, f))
+        .iter()
+        .filter(|(n, f)| filt.is_none_or(|s| s.contains(n.as_str())) && crate::opt_body(ctx, st, f.op))
+        .map(|(_, f)| f.op)
         .collect();
     let n: usize = funcs
         .into_iter()

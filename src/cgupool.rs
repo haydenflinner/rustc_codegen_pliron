@@ -1550,25 +1550,25 @@ pub(crate) fn iropt_head(
                     "domcheck:di",
                     domcheck::run(ctx, st, "devirt-inline")
                 );
+                // The cleanup tail only needs the bodies this round
+                // touched: `owners` took the rewritten calls, `d3.callers`
+                // the inlined code. Whole-module re-runs re-litigate
+                // verdicts the head rounds already made on untouched
+                // bodies — see `sroa::run_in` (tokenize's iterator state
+                // went memory-resident, +12%, on CGU-partition luck).
+                let mut touched = owners.clone();
+                touched.extend(d3.callers.iter().cloned());
                 if pass_enabled("PLIRON_SROA") && pass_enabled("PLIRON_SROA_FWD") {
-                    pt!(prof, cgu, "sroa-fwd2", sroa::forward(ctx, st));
+                    pt!(prof, cgu, "sroa-fwd2", sroa::forward_in(ctx, st, &touched));
                 }
                 if pass_enabled("PLIRON_PHISIMP") && pass_enabled("PLIRON_DEVIRT_PHI") {
-                    pt!(prof, cgu, "phisimp2", phisimp::run(ctx, st));
+                    pt!(prof, cgu, "phisimp2", phisimp::run_in(ctx, st, &touched));
                 }
                 if pass_enabled("PLIRON_SROA") && pass_enabled("PLIRON_DEVIRT_SROA") {
-                    // Only the bodies this round touched need re-splitting:
-                    // `owners` took the rewritten calls, `d3.callers` the
-                    // inlined code. A whole-module re-run re-litigates alloca
-                    // verdicts the head `sroa` already made on untouched
-                    // bodies — see `sroa::run_in` (tokenize's iterator state
-                    // went memory-resident, +12%, on CGU-partition luck).
-                    let mut touched = owners.clone();
-                    touched.extend(d3.callers.iter().cloned());
                     pt!(prof, cgu, "sroa2", sroa::run_in(ctx, st, &touched));
                 }
                 if pass_enabled("PLIRON_DEVIRT_CL") {
-                    pt!(prof, cgu, "constload2", constload::run(ctx, st));
+                    pt!(prof, cgu, "constload2", constload::run_in(ctx, st, &touched));
                 }
                 dumpfn(ctx, st, if round == 0 { "devirt1" } else { "devirt2" });
             } else {

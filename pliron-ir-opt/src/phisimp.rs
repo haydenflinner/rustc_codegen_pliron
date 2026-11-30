@@ -265,11 +265,21 @@ fn run_fn_with(ctx: &mut Context, st: &State, f: Ptr<Operation>, landing: &FxHas
 }
 
 pub fn run(ctx: &mut Context, st: &State) {
+    run_impl(ctx, st, None);
+}
+
+/// `phisimp::run` restricted to a name set — the devirt window's `phisimp2`
+/// cleanup uses it so only bodies the round touched are re-simplified.
+pub fn run_in(ctx: &mut Context, st: &State, fns: &FxHashSet<String>) {
+    run_impl(ctx, st, Some(fns));
+}
+
+fn run_impl(ctx: &mut Context, st: &State, filt: Option<&FxHashSet<String>>) {
     let fns: Vec<_> = st
         .funcs
-        .values()
-        .map(|f| f.op)
-        .filter(|&f| opt_body(ctx, st, f))
+        .iter()
+        .filter(|(n, f)| filt.is_none_or(|s| s.contains(n.as_str())) && opt_body(ctx, st, f.op))
+        .map(|(_, f)| f.op)
         .collect();
     let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(b, _)| b).collect();
     let mut n = 0;

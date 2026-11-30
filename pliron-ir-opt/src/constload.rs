@@ -12,7 +12,7 @@ use pliron::{
     value::Value,
 };
 use pliron_llvm::ops::{GetElementPtrOp, LoadOp};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::opt_body;
 use crate::sroa::{gep_offset, mk_const};
@@ -304,6 +304,17 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
 }
 
 pub fn run(ctx: &mut Context, st: &mut State) {
+    run_impl(ctx, st, None);
+}
+
+/// `constload::run` restricted to a name set — the devirt window's
+/// `constload2` cleanup uses it so only bodies the round touched are
+/// re-scanned.
+pub fn run_in(ctx: &mut Context, st: &mut State, fns: &FxHashSet<String>) {
+    run_impl(ctx, st, Some(fns));
+}
+
+fn run_impl(ctx: &mut Context, st: &mut State, filt: Option<&FxHashSet<String>>) {
     // Nothing folds unless some global is a foldable const image.
     if !any_foldable(st) {
         return;
@@ -311,9 +322,9 @@ pub fn run(ctx: &mut Context, st: &mut State) {
     let mut images = ImageCache::default();
     let fns: Vec<_> = st
         .funcs
-        .values()
-        .map(|f| f.op)
-        .filter(|&f| opt_body(ctx, st, f))
+        .iter()
+        .filter(|(n, f)| filt.is_none_or(|s| s.contains(n.as_str())) && opt_body(ctx, st, f.op))
+        .map(|(_, f)| f.op)
         .collect();
     let mut n = 0;
     for f in fns {
