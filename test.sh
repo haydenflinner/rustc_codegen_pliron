@@ -1928,9 +1928,9 @@ t_lto() {
     done
   done
   # rlib objects carry the LTO payload section; linked images never do.
-  $llvmod -h $d/libbase.rlib | grep -q pliron_lto ||
+  $llvmod -h $d/libbase.rlib | grep -qE "pliron[._]lto" ||
     { echo "lto: no payload section in libbase.rlib" >&2; return 1; }
-  if $llvmod -h $d/main$exe | grep -q pliron_lto; then
+  if $llvmod -h $d/main$exe | grep -qE "pliron[._]lto"; then
     echo "lto: payload section leaked into the executable" >&2; return 1
   fi
   printf '%s\n' '#[unsafe(no_mangle)]' 'pub extern "C" fn lto_entry(x: u32) -> u32 {' \
