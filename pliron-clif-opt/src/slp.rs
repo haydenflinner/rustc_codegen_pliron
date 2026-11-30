@@ -1766,13 +1766,18 @@ fn store_dead(
             continue;
         }
         if o2 == Opcode::Store
+            && r2.0 == ur.0
             && r2.1 <= ur.1
             && matches!(
                 (ur.1.checked_add(i64::from(ur.2)), r2.1.checked_add(i64::from(r2.2))),
                 (Some(ue), Some(re)) if ue <= re
             )
         {
-            return true; // fully covered by a later store
+            // Byte containment is a kill proof only within one object.
+            // `may_overlap` also accepts two different unresolved `V`
+            // roots, but those may be disjoint at runtime; then the later
+            // store overwrites nothing here.
+            return true; // fully covered by a later store in the same object
         }
         return false; // a read or partial write of the bytes
     }
