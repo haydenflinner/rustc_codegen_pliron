@@ -37,6 +37,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-11-30: selective additive x64 latch isolation. Exact x64
+    // callgrind slopes: chars_ascii x1.125 -> x1.000 (24,000,134 vs LLVM
+    // 24,000,774); fib, chars_alpha, tokenize, hashmap, arrayvec, sortw,
+    // strwork and sieve unchanged within exact-count noise. The ordinary
+    // taildup round still runs first, preserving fib's tailrec shape; the
+    // clone requires a shared latch, a constant-step recurrence, and a
+    // non-loop-carriage use of the stepped value. `PLIRON_TAILDUP_LATCH=0`
+    // off.
+    "PLIRON_TAILDUP_LATCH",
     // 2026-11-30: cmpcancel divides power-of-two-scaled zero-extended
     // equality cascades back to the narrow element count when the zext
     // width proves no wrap (arrayvec byte-span scans). With exact stepped
