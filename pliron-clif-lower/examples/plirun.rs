@@ -92,7 +92,8 @@ fn main() {
 
     let mut st = scan::scan(&mut ctx, module);
     let mut adj = None;
-    iropt::inline::run(&mut ctx, &mut st, false, iropt::inline::SMALL_LIMIT, 0, None, false, None, &mut adj);
+    let mode = iropt::inline::Mode { small: false, small_limit: iropt::inline::SMALL_LIMIT, hot: 0 };
+    iropt::inline::run(&mut ctx, &mut st, mode, None, false, None, &mut adj);
     iropt::instcombine::run(&mut ctx, &mut st);
     iropt::memcpyopt::run(&mut ctx, &mut st);
     iropt::phisimp::run(&mut ctx, &mut st);

@@ -84,15 +84,23 @@ fn main() {
         }
     }
     // 3. an unwinding call into a destination that holds a value
-    let mut last = Flow::Return(Val::Int(-1));
-    for i in 10..16u32 {
-        match std::panic::catch_unwind(|| may_panic(black_box(i))) {
-            Ok(v) => last = v,
-            Err(_) => h = mix(h, 99),
-        }
-        if let Flow::Return(Val::Int(x)) = last {
-            h = mix(h, x as u64);
+    // On Windows against a stock (LLVM-built) std, panics are real SEH
+    // throws the emulated-EH invoke path can't intercept — this leg only
+    // holds with a backend-built std (`-Zbuild-std`).
+    #[cfg(not(pliron_stock_seh))]
+    {
+        let mut last = Flow::Return(Val::Int(-1));
+        for i in 10..16u32 {
+            match std::panic::catch_unwind(|| may_panic(black_box(i))) {
+                Ok(v) => last = v,
+                Err(_) => h = mix(h, 99),
+            }
+            if let Flow::Return(Val::Int(x)) = last {
+                h = mix(h, x as u64);
+            }
         }
     }
+    #[cfg(pliron_stock_seh)]
+    let _ = may_panic;
     println!("{h}");
 }

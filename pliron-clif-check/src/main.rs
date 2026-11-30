@@ -1110,7 +1110,23 @@ fn backend_isa() -> std::sync::Arc<dyn TargetIsa> {
     // `CLIF_CHECK_TRIPLE=aarch64-unknown-linux-musl`: another target's ISA
     // and ABI (Linux frees x18), as the held-out builds use.
     let triple = std::env::var("CLIF_CHECK_TRIPLE").unwrap_or_else(|_| "aarch64-apple-darwin".into());
-    fb.set("tls_model", if triple.contains("apple") { "macho" } else { "elf_gd" }).unwrap();
+    // A `host-arch` build has only the host ISA (x86_64-pc-windows-msvc
+    // can't construct aarch64's); fall back to it rather than panic.
+    let isa = cranelift_codegen::isa::lookup_by_name(&triple).unwrap_or_else(|_| {
+        cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).expect("host ISA")
+    });
+    let tname = isa.triple().to_string();
+    fb.set(
+        "tls_model",
+        if tname.contains("windows") {
+            "coff"
+        } else if tname.contains("apple") {
+            "macho"
+        } else {
+            "elf_gd"
+        },
+    )
+    .unwrap();
     // `PLIRON_RA_ALGO=single_pass`: Cranelift's other allocator, to compare.
     // Only the settings flag's own values go there; `greedy`/`mcts`/`fast` are
     // regalloc2 algorithms that `machinst/compile.rs` reads from the env itself.
@@ -1125,10 +1141,7 @@ fn backend_isa() -> std::sync::Arc<dyn TargetIsa> {
         fb.set("regalloc_checker", "true").unwrap();
     }
     let flags = cranelift_codegen::settings::Flags::new(fb);
-    cranelift_codegen::isa::lookup_by_name(&triple)
-        .expect("ISA for CLIF_CHECK_TRIPLE")
-        .finish(flags)
-        .expect("ISA flags")
+    isa.finish(flags).expect("ISA flags")
 }
 
 /// Score vcode text. Each `blockN: ; <clif block>` label (vendored

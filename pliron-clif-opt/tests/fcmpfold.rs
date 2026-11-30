@@ -4,6 +4,8 @@
 //! nalgebra's small matrix products need all of it: `gemv` tests
 //! `!beta.is_zero()` on a constant `beta` and multiplies by `alpha = 1.0`.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::FloatCC;

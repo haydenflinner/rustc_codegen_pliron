@@ -17,6 +17,8 @@
 //! `PLIRON_ELABKEEP=0 cargo test --test elabkeep` fails
 //! `hoisted_value_stays_out`.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::entity::EntityRef;

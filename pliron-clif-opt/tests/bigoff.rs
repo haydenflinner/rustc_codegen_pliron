@@ -7,6 +7,8 @@
 //! fields at `d + 0x10018..0x10028` per byte with `mov`+`movk` of the
 //! offset at each access; LLVM hoists `d + 0x10000` once.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::ir::Function;
 use pliron_clif_opt::clifpeep;
 

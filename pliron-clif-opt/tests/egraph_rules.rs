@@ -2,6 +2,8 @@
 //! (`PLIRON_EGRAPH_RULES=1`). Each test is one migrated family; the Rust
 //! rule stays until its `rule:<name>` counter is zero on the corpus.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Function;

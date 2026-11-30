@@ -172,15 +172,26 @@ fn main() {
         e = e.wrapping_mul(17).wrapping_add(early(&v, s));
     }
     println!("early {e:x}");
-    std::panic::set_hook(Box::new(|_| {}));
-    let mut c = 0u64;
-    for n in [3u64, 10, 20, 14, 5] {
-        match std::panic::catch_unwind(|| cleanup(n)) {
-            Ok(v) => c = c.wrapping_add(v),
-            Err(_) => c = c.wrapping_add(1000),
+    // On Windows against a stock (LLVM-built) std, panics are real SEH
+    // throws the emulated-EH invoke path can't intercept — this leg only
+    // holds with a backend-built std (`-Zbuild-std`).
+    #[cfg(not(pliron_stock_seh))]
+    {
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut c = 0u64;
+        for n in [3u64, 10, 20, 14, 5] {
+            match std::panic::catch_unwind(|| cleanup(n)) {
+                Ok(v) => c = c.wrapping_add(v),
+                Err(_) => c = c.wrapping_add(1000),
+            }
         }
+        println!(
+            "cleanup {c} drops {}",
+            DROPS.load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
-    println!("cleanup {c} drops {}", DROPS.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(pliron_stock_seh)]
+    let _ = (cleanup as fn(u64) -> u64, &DROPS);
     let mut r = 0u64;
     for ctx0 in [0u64, 1] {
         for d in [6u64, 8, 12, 18, 20, 26, 28, 30, 32, 36, 38, 39, 40] {

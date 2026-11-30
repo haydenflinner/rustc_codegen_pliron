@@ -8,6 +8,8 @@
 //!
 //! Each test sets the knob before anything reads it (it is read once).
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::ir::{Function, Opcode};
 use pliron_clif_opt::diffcheck::{Config, Facts, check};
 

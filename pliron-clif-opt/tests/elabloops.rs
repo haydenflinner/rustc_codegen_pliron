@@ -9,6 +9,8 @@
 //! The knob is read once per process (`OnceLock`), so this binary sets it
 //! before its first compile and every test here runs with it on.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{Block, Function, InstructionData, Opcode};

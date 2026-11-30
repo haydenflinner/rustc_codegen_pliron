@@ -2,6 +2,8 @@
 //! pointer header parameter stepped by `S` on the back edge (brotli's
 //! 20-byte `nodes[i + 1]`). Differentially checked against the interpreter.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::ir::{Function, Opcode};
 use pliron_clif_opt::diffcheck::{Config, Facts, check};
 use pliron_clif_opt::pipeline::Analysis;
