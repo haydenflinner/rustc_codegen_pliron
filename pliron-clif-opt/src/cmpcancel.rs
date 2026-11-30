@@ -222,7 +222,7 @@ pub fn run(func: &mut Function) -> usize {
 }
 
 /// [`run`] with the scaled-compare canonicalization chosen by the caller
-/// (`PLIRON_CMPCANCEL_DESCALE`, opt-in in the pipeline).
+/// (`PLIRON_CMPCANCEL_DESCALE`, default-on).
 pub fn run_with(func: &mut Function, descale: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
