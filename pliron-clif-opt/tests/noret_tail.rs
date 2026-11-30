@@ -17,7 +17,15 @@ fn noreturn_trap_dropped_at_function_end() {
     let mut fb = settings::builder();
     fb.set("opt_level", "speed").unwrap();
     // The drop only applies off Windows (`.pdata` needs the tail byte).
-    let isa = isa::lookup("x86_64-unknown-linux-gnu".parse().unwrap())
+    // The triple must be non-Windows AND available in this build: x86 is
+    // not enabled on aarch64 hosts, so pick by host arch.
+    #[cfg(target_arch = "x86_64")]
+    let triple = "x86_64-unknown-linux-gnu";
+    #[cfg(target_arch = "aarch64")]
+    let triple = "aarch64-unknown-linux-gnu";
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let triple = "x86_64-unknown-linux-gnu";
+    let isa = isa::lookup(triple.parse().unwrap())
         .unwrap()
         .finish(settings::Flags::new(fb))
         .unwrap();

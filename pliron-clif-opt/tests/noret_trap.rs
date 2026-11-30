@@ -36,6 +36,18 @@ impl Out {
     }
 }
 
+/// x86 is not enabled in aarch64-host builds, so OS-pinned triples must
+/// follow the host arch (the `.pdata`/DWARF distinction is per-OS, not
+/// per-arch).
+#[cfg(target_arch = "aarch64")]
+const NONWINDOWS_TRIPLE: &str = "aarch64-unknown-linux-gnu";
+#[cfg(not(target_arch = "aarch64"))]
+const NONWINDOWS_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+#[cfg(target_arch = "aarch64")]
+const WINDOWS_TRIPLE: &str = "aarch64-pc-windows-msvc";
+#[cfg(not(target_arch = "aarch64"))]
+const WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
+
 fn compile(src: &str) -> Out {
     compile_for(src, target_lexicon::Triple::host())
 }
@@ -136,7 +148,7 @@ block0(v0: i32):
     call fn0(v0)
     trap user250
 }",
-        "x86_64-unknown-linux-gnu".parse().unwrap(),
+        NONWINDOWS_TRIPLE.parse().unwrap(),
     );
     assert_eq!(o.count(TrapCode::NORETURN_CALL), 0, "{:?}", o.traps);
 }
@@ -156,7 +168,7 @@ block0(v0: i32):
     call fn0(v0)
     trap user250
 }",
-        "x86_64-pc-windows-msvc".parse().unwrap(),
+        WINDOWS_TRIPLE.parse().unwrap(),
     );
     assert_eq!(o.count(TrapCode::NORETURN_CALL), 1, "{:?}", o.traps);
     assert_eq!(
