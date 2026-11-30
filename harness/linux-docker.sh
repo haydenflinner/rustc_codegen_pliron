@@ -10,6 +10,7 @@
 #                                             the pliron backend, diff the outputs
 #   harness/linux-docker.sh testsh [ARGS]     ./test.sh inside the container (TEST_NOBUILD=1)
 #   harness/linux-docker.sh gate [ARGS]       harness/gate.py inside the container
+#   harness/linux-docker.sh kbench [FILTER]   kernel ns/op A/B, llvm vs pliron (both emulated)
 #   harness/linux-docker.sh shell             interactive shell in the container
 #   harness/linux-docker.sh exec CMD...       any command in the container
 #   harness/linux-docker.sh down              remove the container (volumes/artifacts stay)
@@ -209,6 +210,56 @@ case "$cmd" in
     up; xec cat "/src/target/linux-jobs/${2:-build}.log" ;;
   jobs)
     up; xec ls -la /src/target/linux-jobs/ 2>/dev/null || echo "(no jobs yet)" ;;
+  kbench)
+    # kernel A/B: build the kernels bench with stock rustc and the backend
+    # (cargo-cached after the first time), run COUNT epochs of FILTER under
+    # both, print side by side. Both binaries are equally Rosetta-emulated, so
+    # relative ns/op deltas still reflect generated-code quality. For noise
+    # isolation use COUNT=3+ and an idle VM (a running gate/testsh skews it).
+    shift; up
+    filt=${1:-}
+    echo "kbench: building both sides (cargo-cached)..." >&2
+    xec sh -c 'cd /src && cargo rustc -p pliron-bench --bench kernels --profile bench \
+        --message-format json-render-diagnostics 2>/dev/null | \
+        python3 -c "import json,sys
+ex=None
+for line in sys.stdin:
+    try: m=json.loads(line)
+    except ValueError: continue
+    if m.get(\"reason\")==\"compiler-artifact\" and m.get(\"executable\"): ex=m[\"executable\"]
+print(ex or \"\")" > /tmp/kb-llvm.exe' || { echo "kbench: llvm build failed" >&2; exit 1; }
+    xec sh -c 'cd /src && cargo rustc -p pliron-bench --bench kernels --profile bench \
+        --message-format json-render-diagnostics -- -Zcodegen-backend=/src/target/debug/librustc_codegen_pliron.so 2>/dev/null | \
+        python3 -c "import json,sys
+ex=None
+for line in sys.stdin:
+    try: m=json.loads(line)
+    except ValueError: continue
+    if m.get(\"reason\")==\"compiler-artifact\" and m.get(\"executable\"): ex=m[\"executable\"]
+print(ex or \"\")" > /tmp/kb-pliron.exe' || { echo "kbench: pliron build failed" >&2; exit 1; }
+    llvm_exe=$(xec cat /tmp/kb-llvm.exe | tr -d '\r'); pliron_exe=$(xec cat /tmp/kb-pliron.exe | tr -d '\r')
+    [ -n "$llvm_exe" ] && [ -n "$pliron_exe" ] || { echo "kbench: no executable in cargo output" >&2; exit 1; }
+    bt=${BENCHTIME:-0.3s}; ct=${COUNT:-1}
+    xec "$llvm_exe" -benchtime "$bt" -count "$ct" -cpu 1 -benchmem $filt > /tmp/kb-llvm.txt
+    xec "$pliron_exe" -benchtime "$bt" -count "$ct" -cpu 1 -benchmem $filt > /tmp/kb-pliron.txt
+    python3 - /tmp/kb-llvm.txt /tmp/kb-pliron.txt <<'PYEOF'
+import sys
+def rows(p):
+    out = {}
+    for line in open(p):
+        f = line.split()
+        if len(f) >= 4 and f[0].startswith("Benchmark"):
+            out[f[0][len("Benchmark"):].rsplit("-", 1)[0]] = float(f[2])
+    return out
+lv, pl = rows(sys.argv[1]), rows(sys.argv[2])
+for k in sorted(set(lv) | set(pl)):
+    if k in lv and k in pl:
+        print(f"{k:<28} llvm {lv[k]:>14.0f} ns/op   pliron {pl[k]:>14.0f} ns/op   x{pl[k]/lv[k]:.3f}")
+    else:
+        print(f"{k:<28} (missing on one side)")
+print("(ratios under uniform Rosetta emulation; emulation compresses real deltas)")
+PYEOF
+ ;;
   help|*)
     sed -n '3,22p' "$0" ;;
 esac
