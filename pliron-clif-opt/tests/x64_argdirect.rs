@@ -17,7 +17,14 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
 
+/// `PLIRON_ARGDIRECT` is process-wide and the tests in this binary run
+/// in parallel threads: serialize each set-and-compile so one test's
+/// setting cannot leak into the other's compilation (flaky
+/// `single_use_arg_not_detached` on x86-64-linux).
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn asm(clif: &str, argdirect: &str) -> String {
+    let _lock = ENV_LOCK.lock().unwrap();
     unsafe { std::env::set_var("PLIRON_ARGDIRECT", argdirect) };
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
