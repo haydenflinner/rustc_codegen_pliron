@@ -1514,9 +1514,64 @@ t_debuginfo() {
     "$dd" --verify $out/debuginfo-g.o > $out/debuginfo.verify ||
       { cat $out/debuginfo.verify >&2; exit 1; }
   fi
-  local sec=.text; [[ "$(uname -s)" == Darwin ]] && sec=__TEXT,__text
-  "$llvmoc" --dump-section "$sec=$out/debuginfo-g.text" $out/debuginfo-g.o /dev/null
-  "$llvmoc" --dump-section "$sec=$out/debuginfo-nog.text" $out/debuginfo-nog.o /dev/null
+  if [[ "$(uname -s)" == Linux ]]; then
+    # ELF objects use per-function sections (stock LLVM spells them
+    # `.text.<mangled>`; cranelift-object currently repeats `.text.subsection`),
+    # so there is no single `.text` for objcopy to dump.  Concatenate the bytes
+    # of every executable input section in section order instead.  Filtering by
+    # SHF_EXECINSTR keeps the comparison to machine code and is independent of
+    # section names; filtering before concatenating preserves the relative
+    # function order even when debug sections are interspersed.
+    elf_text() {
+      "$py" - "$1" <<'PYEOF'
+import struct
+import sys
+
+data = open(sys.argv[1], "rb").read()
+if data[:4] != b"\x7fELF":
+    raise SystemExit("not an ELF object")
+elf64 = data[4] == 2
+endian = "<" if data[5] == 1 else ">"
+if elf64:
+    shoff = struct.unpack_from(endian + "Q", data, 0x28)[0]
+    shentsize = struct.unpack_from(endian + "H", data, 0x3A)[0]
+    shnum = struct.unpack_from(endian + "H", data, 0x3C)[0]
+    shfmt = endian + "IIQQQQIIQQ"
+else:
+    shoff = struct.unpack_from(endian + "I", data, 0x20)[0]
+    shentsize = struct.unpack_from(endian + "H", data, 0x2E)[0]
+    shnum = struct.unpack_from(endian + "H", data, 0x30)[0]
+    shfmt = endian + "IIIIIIIIII"
+
+def section(i):
+    return struct.unpack_from(shfmt, data, shoff + i * shentsize)
+
+# Extended section numbering keeps the real count in section zero's sh_size.
+if shnum == 0:
+    shnum = section(0)[5]
+
+out = bytearray()
+SHT_NOBITS = 8
+SHF_EXECINSTR = 0x4
+for i in range(shnum):
+    sh = section(i)
+    sh_type, flags, offset, size = sh[1], sh[2], sh[4], sh[5]
+    if flags & SHF_EXECINSTR and sh_type != SHT_NOBITS:
+        # Encode the boundary and alignment as well as the bytes: concatenating
+        # raw section contents alone could hide code moving across a function
+        # boundary or a debug-info-only function alignment change.
+        out += struct.pack("<QQ", size, sh[8])
+        out += data[offset:offset + size]
+sys.stdout.buffer.write(out)
+PYEOF
+    }
+    elf_text $out/debuginfo-g.o > $out/debuginfo-g.text
+    elf_text $out/debuginfo-nog.o > $out/debuginfo-nog.text
+  else
+    local sec=.text; [[ "$(uname -s)" == Darwin ]] && sec=__TEXT,__text
+    "$llvmoc" --dump-section "$sec=$out/debuginfo-g.text" $out/debuginfo-g.o /dev/null
+    "$llvmoc" --dump-section "$sec=$out/debuginfo-nog.text" $out/debuginfo-nog.o /dev/null
+  fi
   cmp -s $out/debuginfo-g.text $out/debuginfo-nog.text || { echo "debuginfo: -g changed the code" >&2; exit 1; }
 }
 
