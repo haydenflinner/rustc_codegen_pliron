@@ -1667,6 +1667,17 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     without the fusion `q` spilled); pulldown-cmark's byte cursor in one,
     its end test, with an `add; b` latch (a plain "skip if read every
     trip" rule kept that latch: +109k executed jumps).
+    x86-64 skips the hoist entirely unless `PLIRON_BUMPHOIST=1` is set
+    explicitly (2026-12-04): the pass exists to expose the aarch64
+    post-index fusion, x64 has no post-index addressing mode, and the
+    hoisted bump only costs a remat `sub` in every other block that reads
+    the base. Measured with callgrind exact instruction counts on
+    x86-64-linux (Rosetta): arrayvec x1.286 -> x1.214 vs LLVM with the
+    hoist off (its `find_all` scan recompute of the cursor per element
+    disappears), sortw x1.135 -> x1.149 (its insertion-sort shift loop
+    loses the folded duplicate bump -- second-order against sortw's
+    intrinsic x1.5 gap in the smallsort hot loop, which needs its own
+    root-cause work).
 
 117. aarch64 `x + (a cc b ? 1 : 0)` to `csinc` (`PLIRON_CINC`, opt-in,
     `=1` on; `isa/aarch64/lower.isle` `iadd_cinc_{r,l}` +

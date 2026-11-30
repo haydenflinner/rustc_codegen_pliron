@@ -225,8 +225,16 @@ impl Context {
 
         // PLIRON: cursor-bump hoisting (see below). Runs after the
         // egraph because its elaborator sinks pure insts toward their
-        // uses and would undo the placement.
-        self.bump_hoist();
+        // uses and would undo the placement. The hoist exists to expose
+        // the aarch64 post-index fusion (PLIRON_PATCH.md #116); x64 has
+        // no post-index addressing mode, so the early bump only costs a
+        // remat `sub` in every other block that reads the base (arrayvec find_all scan, +2 insts/element). Off on x64
+        // unless forced; `PLIRON_BUMPHOIST=0` still disables everywhere.
+        let bh_arch = !matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64);
+        let bh_forced = std::env::var_os("PLIRON_BUMPHOIST").is_some_and(|v| v != "0");
+        if bh_arch || bh_forced {
+            self.bump_hoist();
+        }
 
         // PLIRON: rematerializable-address sinking (see below). Runs
         // after the egraph for the same reason: elaboration hoists a
