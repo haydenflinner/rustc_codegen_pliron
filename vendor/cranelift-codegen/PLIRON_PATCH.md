@@ -3077,3 +3077,22 @@ floating-point FMLA/FMLS encoding is architecturally valid for both
 reached `unreachable` for the 64-bit vector arrangement, killing CubeCL
 JIT compilation when SLP produced f32x2 lane ops. Regression test:
 `pliron-clif-opt/tests/aarch64_f32x2_fmla_elem.rs`.
+
+## Windows x64 `.xdata`: undo the clobber area between `SetFPReg` and `PushNonVol RBP` (2026-11-30)
+
+`src/isa/unwind/winx64.rs` (`create_unwind_info_from_insts`, the
+`UnwindInst::DefineNewFrame` arm): a frame-pointer-mode prolog
+(`push rbp; mov rbp, rsp` — `extern "tail"` calls and
+`preserve_frame_pointers` / `PLIRON_OMIT_FP=0`, i.e. every framed
+function) puts RBP at the saved-FP slot, so the unwind codes must
+restore RSP to that slot before `PushNonVol RBP` pops it. The emitted
+sequence was `SetFPReg` (lands RSP on `FP - frame_offset*16`, the base
+of the clobber area) immediately followed by `PushNonVol RBP` — RSP was
+`clobber_size` bytes short, `RtlVirtualUnwind` read a clobber slot as
+the saved RBP, and the frame walk derailed into garbage return PCs
+(observed: `tests/rusttailcc` under `PLIRON_SEH=1` resumed at a call's
+return PC and looped on its `ud2`). Now a `StackAlloc` of
+`frame_offset*16` is emitted between the two (file order), when the
+clobber span is nonzero. Latent upstream: wasmtime never builds framed
+winx64 functions, so no upstream function exercises the path.
+Regression: `optin:rusttailcc` gate job (`PLIRON_SEH=1`).

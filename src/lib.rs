@@ -1485,9 +1485,14 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 if pliron_cfg::env_is("PLIRON_SEH_TRACE", "1") {
                     {
                         let two = bx.const_uint(i32t, 2);
-                        let ch = bx.alloca(rustc_abi::Size::from_bytes(4), rustc_abi::Align::ONE);
+                        let ch = bx.alloca(rustc_abi::Size::from_bytes(8), rustc_abi::Align::ONE);
                         bx.store(bx.const_uint(i32t, 72), ch, rustc_abi::Align::ONE);
                         bx.call_sym("_write", i32t, &[two, ch, one_u32]);
+                        let eight = bx.const_uint(i32t, 8);
+                        bx.store(tip, ch, rustc_abi::Align::ONE);
+                        bx.call_sym("_write", i32t, &[two, ch, eight]);
+                        bx.store(est, ch, rustc_abi::Align::ONE);
+                        bx.call_sym("_write", i32t, &[two, ch, eight]);
                     }
                 }
                 bx.call_sym("RtlUnwindEx", cx.type_void(), &[est, tip, rec, buf, ctx, hist]);

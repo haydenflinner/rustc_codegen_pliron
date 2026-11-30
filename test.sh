@@ -77,8 +77,11 @@ done
 so=${lib##*.}
 # On Windows the unwind machinery only interoperates when std is also built by
 # us: against the stock LLVM std, panics are real SEH throws our emulated-EH
-# invoke path can't intercept. The unwind test still runs under --sysroot.
-stockcfg=; [[ -n "$exe" ]] && stockcfg="--cfg pliron_stock_seh"
+# invoke path can't intercept. The unwind test still runs under --sysroot —
+# and on Windows under PLIRON_SEH=1, where the real-SEH personality handles
+# stock throws.
+seh=; [[ -n "$exe" && "${PLIRON_SEH:-0}" != "0" ]] && seh=1
+stockcfg=; [[ -n "$exe" && -z "$seh" ]] && stockcfg="--cfg pliron_stock_seh"
 
 t_nostd() {
   # nostd links libc directly on unix; on Windows msvcrt ships with the toolchain.
@@ -610,7 +613,7 @@ t_invokeblk() {
   if grep -q "domcheck after" $out/invokeblk.log; then grep "domcheck after" $out/invokeblk.log | head -3 >&2; return 1; fi
   # The domcheck above is the fix's coverage; the run needs catch_unwind,
   # which can't intercept stock-std SEH throws on Windows (see `unwind`).
-  [[ -n "$exe" ]] && return 0
+  [[ -n "$exe" && -z "$seh" ]] && return 0
   $out/invokeblk$exe 2>/dev/null > $out/invokeblk.out
   printf 'drop 3\n12\ndrop 1000\ncaught true\n' | diff - $out/invokeblk.out
 }
@@ -2057,8 +2060,9 @@ t_mold() {
 
 want nostd && t_nostd
 want std && t_std
-# unwind can't intercept stock-std SEH throws on Windows; --sysroot covers it.
-[[ -z "$exe" ]] && want unwind && t_unwind
+# unwind can't intercept stock-std SEH throws on Windows; --sysroot covers
+# it — or PLIRON_SEH=1, which emits real SEH tables.
+{ [[ -z "$exe" ]] || [[ -n "$seh" ]]; } && want unwind && t_unwind
 # asm test has x86-64 and aarch64 variants; other targets unsupported.
 case "$(uname -m)" in x86_64|aarch64|arm64) want asm && t_asm ;; esac
 want unroll && t_unroll

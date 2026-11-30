@@ -2239,7 +2239,8 @@ Ranked by expected card gain per effort. Each item links its evidence.
 10. **Correctness debt**: real SEH catch on windows-msvc (opt-in
    `PLIRON_SEH=1` since 2026-11-17; validated at runtime on
    x86-64-windows 2026-11-30 — `unwind`/`unwindmem`/`unwindstd`/
-   `invokeblk` all pass — pending aarch64-windows coverage and a bake
+   `invokeblk`/`rusttailcc` all pass; two vendored `.pdata`/`.xdata`
+   bugs fixed en route — pending aarch64-windows coverage and a bake
    period before default-on: `seh-design.md` "Status"); audit
    callee-side IPO on `xcgu` copies for wasm; serialize the remaining
    fact tables in the corpus header.
