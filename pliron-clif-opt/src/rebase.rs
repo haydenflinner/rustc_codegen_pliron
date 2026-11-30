@@ -62,7 +62,7 @@ fn const_add(func: &Function, inst: Inst) -> Option<(Value, i64)> {
         (Some(k), None) if !is_sub => (args[1], k),
         _ => return None,
     };
-    Some((base, if is_sub { -k } else { k }))
+    Some((base, if is_sub { k.wrapping_neg() } else { k }))
 }
 
 pub fn run(func: &mut Function, an: &mut Analysis) -> usize {

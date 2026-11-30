@@ -1,0 +1,14 @@
+; test rebase
+; `isub p, i64::MIN` feeds a memory base: normalizing it to `p + (-K)`
+; negated the constant with overflow (fuzz seed 20215 ICE). Wrapping
+; negation keeps MIN — `isub p, MIN` and `iadd p, MIN` are the same
+; offset — and the pass must not crash.
+; check: v3 = iconst.i64 -9223372036854775808
+function %f(i64) {
+block0(v0: i64):
+    v1 = iconst.i64 -9223372036854775808
+    v2 = isub.i64 v0, v1
+    store.i64 v2, v0
+    v3 = iconst.i64 -9223372036854775808
+    return
+}
