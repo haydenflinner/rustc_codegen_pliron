@@ -1781,6 +1781,23 @@ fn base_touches(
                 continue;
             }
             if !known {
+                // Same escape test as the located-pointer `else` below:
+                // an unlocated derived pointer reaching a value position
+                // (stored to memory above all) publishes `base`'s address
+                // just as much. The wild scan has to run so accesses
+                // through the stored pointer count as touches — seed
+                // 20099 stored a variable-offset `dst` gep into a slot
+                // and later wrote `dst` through the reload, between the
+                // copy and its reader.
+                let positional = Operation::is_op::<LoadOp>(op, ctx)
+                    || (Operation::is_op::<StoreOp>(op, ctx) && i == 1)
+                    || Operation::is_op::<CallOp>(op, ctx)
+                    || st.invokes.contains(op)
+                    || st.intrinsics.get(op).is_some()
+                    || Operation::is_op::<ICmpOp>(op, ctx);
+                if !positional {
+                    escaped = true;
+                }
                 out.insert(op, TouchKind::Other);
                 continue;
             }
@@ -2574,6 +2591,36 @@ mod tests {
     fn unescaped_dst_wild_load_forwarded() {
         let input = format!(
             "{ESC_HEAD}            llvm.store *tmp <- v;\n            p = llvm.load cell : llvm.ptr (0);\n            r = llvm.load p : builtin.integer i64;\n{MC}            llvm.return\n        }}\n    }}\n"
+        );
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = fixture(&input, st, ctx);
+        assert!(try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// Fuzz seed 20099: `dst`'s pointer reached memory through a
+    /// *variable*-offset GEP — `store *cell <- gep(dst, idx)` — an
+    /// unlocated escape. The `!known` subtree marked the store `Other`
+    /// but never ran the wild scan, so the write through the reload
+    /// went unseen between the copy and the reader. Must refuse.
+    #[test]
+    fn unlocated_escaped_dst_write_past_copy_refused() {
+        let input = format!(
+            "{ESC_HEAD}            four = llvm.constant <builtin.integer <3: i32>> : builtin.integer i32;\n            idx = llvm.load cell : builtin.integer i64;\n            g = llvm.gep <builtin.integer i8> (dst, idx)[OperandIdx(1)] : llvm.ptr (0);\n            llvm.store *cell <- g;\n            llvm.store *tmp <- four;\n{MC}            p = llvm.load cell : llvm.ptr (0);\n            llvm.store *p <- four;\n            r = llvm.load tmp : builtin.integer i64;\n            llvm.return\n        }}\n    }}\n"
+        );
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = fixture(&input, st, ctx);
+        assert!(!try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// The same unlocated escape, but nothing reads `cell` back and no
+    /// wild access lands in a window: `dst` is provably untouched where
+    /// it matters — still forwarded.
+    #[test]
+    fn unlocated_escaped_dst_late_reload_forwarded() {
+        let input = format!(
+            "{ESC_HEAD}            four = llvm.constant <builtin.integer <3: i32>> : builtin.integer i32;\n            idx = llvm.load cell : builtin.integer i64;\n            g = llvm.gep <builtin.integer i8> (dst, idx)[OperandIdx(1)] : llvm.ptr (0);\n            llvm.store *cell <- g;\n            llvm.store *tmp <- four;\n{MC}            r = llvm.load tmp : builtin.integer i64;\n            p = llvm.load cell : llvm.ptr (0);\n            llvm.store *p <- four;\n            llvm.return\n        }}\n    }}\n"
         );
         let ctx = &mut Context::new();
         let st = &mut State::default();
