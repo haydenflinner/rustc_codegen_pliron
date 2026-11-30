@@ -721,7 +721,7 @@ in the scoreboard and in the linked history files.
   with x64 all-off (`target/x64misc-report.md`). Remaining exact-count
   x64 laggards: arrayvec x1.206 (items (b) and (d) above), tokenize
   x1.047, chars_ascii x1.125.
-  2026-11-30 arrayvec follow-up (currently opt-in pending final gate):
+  2026-11-30 arrayvec follow-up:
   exact power-of-two-step trips delete the dead residual scan, cmpcancel's
   descale experiment compares the `i32` len directly instead of its
   zero-extended byte count, and looprot's edge-local experiment rotates

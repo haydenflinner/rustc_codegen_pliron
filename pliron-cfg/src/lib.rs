@@ -37,6 +37,22 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-11-30: cmpcancel divides power-of-two-scaled zero-extended
+    // equality cascades back to the narrow element count when the zext
+    // width proves no wrap (arrayvec byte-span scans). With exact stepped
+    // trips, arrayvec x1.198 -> x1.169 exact I/op; fib/hashmap/tokenize/
+    // sieve/chars_alpha collateral unchanged and sortw x1.149 -> x0.997
+    // in the combined sweep. std corpus replays clean under the knob;
+    // gate 145 green. `PLIRON_CMPCANCEL_DESCALE=0` off.
+    "PLIRON_CMPCANCEL_DESCALE",
+    // 2026-11-30: multi-latch looprot admits header live-outs consumed
+    // inside the successor blocks and not forwarded onward (arrayvec's
+    // per-object len load). Mutually exclusive latch copies keep dynamic
+    // work unchanged while avoiding long merged live ranges. arrayvec
+    // x1.169 -> x1.117 exact I/op; edge-off control isolates the win.
+    // std corpus replays clean under the knob; gate 145 green.
+    // `PLIRON_LOOPROT_EDGELOCAL=0` off.
+    "PLIRON_LOOPROT_EDGELOCAL",
     // 2026-11-29: vstpair widens repeated invariant adjacent scalar
     // store pairs (stride-20 unrolled fills, 4-mod-8 alignment gaps
     // `stp` cannot encode) to one vector store. compression -40,017
