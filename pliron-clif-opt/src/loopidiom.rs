@@ -610,6 +610,67 @@ fn sub_cancel_k(func: &Function, cfg: &ControlFlowGraph, a: Value, b: Value) -> 
         .map(|x| (x, c))
 }
 
+/// `v`'s low `lg` bits are zero by construction (modulo the type width):
+/// a constant with those bits clear, a left shift far enough, a multiply
+/// by a factor with those bits clear, or arithmetic over operands with the
+/// same property. This is a divisibility fact in the wrapping ring — what a
+/// power-of-two-step `!=` count needs to land on its bound — and deliberately
+/// not a no-wrap claim about the arithmetic.
+fn aligned_pow2(func: &Function, cfg: &ControlFlowGraph, v: Value, lg: u32, depth: u32) -> bool {
+    if lg == 0 {
+        return true;
+    }
+    let v = fwd_param(func, cfg, v);
+    let ty = func.dfg.value_type(v);
+    if !ty.is_int() || ty.is_vector() || ty.bits() > 64 || lg >= ty.bits() {
+        return false;
+    }
+    let bits = ty.bits();
+    let wmask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let aligned_const = |k: i64| ((k as u64) & wmask).trailing_zeros() >= lg;
+    if let Some(k) = iconst(func, v) {
+        return aligned_const(k);
+    }
+    if depth == 0 {
+        return false;
+    }
+    let Some(i) = func.dfg.value_def(v).inst() else {
+        return false;
+    };
+    match func.dfg.insts[i] {
+        InstructionData::Binary { opcode, args } => {
+            let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+            match opcode {
+                Opcode::Iadd | Opcode::Isub => {
+                    aligned_pow2(func, cfg, a, lg, depth - 1)
+                        && aligned_pow2(func, cfg, b, lg, depth - 1)
+                }
+                Opcode::Imul => {
+                    iconst(func, a).is_some_and(aligned_const)
+                        || iconst(func, b).is_some_and(aligned_const)
+                        || aligned_pow2(func, cfg, a, lg, depth - 1)
+                        || aligned_pow2(func, cfg, b, lg, depth - 1)
+                }
+                Opcode::Ishl => {
+                    if let Some(sh) = iconst(func, b) {
+                        // Cranelift shift counts are modulo the lane width.
+                        let sh = (sh as u64) % u64::from(bits);
+                        if sh >= u64::from(lg) {
+                            return true;
+                        }
+                    }
+                    aligned_pow2(func, cfg, a, lg, depth - 1)
+                }
+                _ => false,
+            }
+        }
+        InstructionData::Unary { opcode: Opcode::Uextend | Opcode::Sextend | Opcode::Ireduce, arg } => {
+            aligned_pow2(func, cfg, arg, lg, depth - 1)
+        }
+        _ => false,
+    }
+}
+
 /// `v`, or — while it is a param of a block with exactly one incoming edge
 /// that is a plain `jump`/`brif` — the value that edge passes (bounded).
 fn fwd_param(func: &Function, cfg: &ControlFlowGraph, v: Value) -> Value {
@@ -760,13 +821,17 @@ pub fn trip_max_exact(
         }
         return None;
     }
-    if step != 1 {
+    let stride_lg = if step == 1 {
+        0
+    } else if step & (step - 1) == 0 {
+        step.trailing_zeros()
+    } else {
         return None;
-    }
+    };
     let g = dom_guards(func, cfg, dt, h);
     let budget = std::cell::Cell::new(256);
     let Some((x, c)) = sub_cancel_k(func, cfg, bound, iv0) else {
-        if eq {
+        if step != 1 || eq {
             return None;
         }
         let b = val_umax(func, cfg, bound, &g, 8, &budget);
@@ -780,6 +845,17 @@ pub fn trip_max_exact(
             None => None,
         };
     };
+    if step != 1 {
+        // A byte-stepped pointer IV over `len << lg` (or `len * 2^lg`)
+        // hits its `!=` end after exactly the element count. The modular
+        // low-bit fact is enough: even if the product wrapped, the wrapped
+        // byte span is still a multiple of the power-of-two step. Without
+        // it peeling leaves a residual that dominating length bounds have
+        // already proved dead (`arrayvec`'s `len <= 8` scans).
+        if c % step != 0 || !aligned_pow2(func, cfg, x, stride_lg, 4) {
+            return None;
+        }
+    }
     let span = val_umax(func, cfg, x, &g, 8, &budget);
     if c > 0 {
         let mut rs = crate::ranges::Ranges::new(func, cfg);
@@ -788,7 +864,7 @@ pub fn trip_max_exact(
             return None;
         }
     }
-    span.checked_add(1)
+    (span / step as u64).checked_add(1)
 }
 
 /// The value header param `idx` of `h` takes on every edge from outside the

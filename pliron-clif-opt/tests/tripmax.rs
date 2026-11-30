@@ -97,6 +97,13 @@ fn slice_loop_bounded_by_len_guard() {
     assert_eq!(iv0, val(&f, "v49"));
     let m = pliron_clif_opt::loopidiom::trip_max(&f, &cfg, &dt, h, iv0, val(&f, "v48"), 4, false);
     assert_eq!(m, Some(9));
+    // The byte span is structurally `len * 4`, so the four-byte step hits
+    // the `!=` bound exactly: this is a fact, not only a cost bound, and a
+    // peel of eight copies may delete the residual loop.
+    assert_eq!(
+        pliron_clif_opt::loopidiom::trip_max_exact(&f, &cfg, &dt, h, iv0, val(&f, "v48"), 4, false, true, false),
+        Some(9)
+    );
 }
 
 /// A peeled counted loop's bound can be an `isub len, 0` cparm leaves

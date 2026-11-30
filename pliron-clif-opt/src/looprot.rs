@@ -458,6 +458,58 @@ fn cheap_multi_liveout(func: &Function, h: Block, v: Value) -> bool {
     }
 }
 
+/// A header live-out whose uses all sit in the successor blocks
+/// themselves and are consumed there, rather than being forwarded onward
+/// as edge arguments. Multi-latch rotation copies the header into mutually
+/// exclusive latches, so the dynamic computation count is unchanged; the
+/// cost to avoid is a long successor-param live range merged across latch
+/// copies. An edge-local value dies before it can create that pressure
+/// (`arrayvec`'s per-object length load is consumed by the slice-end
+/// computation in the body successor).
+fn edge_local_multi_liveout(
+    func: &Function,
+    domtree: &DominatorTree,
+    h: Block,
+    succ: [Block; 2],
+    v: Value,
+    useidx: &crate::uses::Uses,
+) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    let mut any = false;
+    for &(b, i) in useidx.sites(v) {
+        if b == h || !domtree.is_reachable(b) {
+            continue;
+        }
+        if !succ.contains(&b) {
+            return false;
+        }
+        if Some(i) == func.layout.last_inst(b) {
+            match func.dfg.insts[i] {
+                // A jump carries every use onward. A brif may consume its
+                // condition here, but any use in a destination's arguments
+                // forwards the value past the successor.
+                InstructionData::Jump { .. } => return false,
+                InstructionData::Brif { .. } => {
+                    if func.dfg.insts[i]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        .iter()
+                        .flat_map(|bc| bc.args(&func.dfg.value_lists))
+                        .any(|a| matches!(a, BlockArg::Value(x) if func.dfg.resolve_aliases(x) == v))
+                    {
+                        return false;
+                    }
+                }
+                // Returns/calls consume the value in this block. Other
+                // terminators are too unusual to treat as a cheap shape.
+                _ if func.dfg.insts[i].opcode().is_return() || func.dfg.insts[i].opcode().is_call() => {}
+                _ => return false,
+            }
+        }
+        any = true;
+    }
+    any
+}
+
 fn resolved_args(func: &Function, i: Inst) -> Vec<Value> {
     func.dfg
         .inst_values(i)
@@ -532,7 +584,12 @@ fn rotate(
     // only that rematerializable recurrence shape.
     if ls.len() > 1 {
         let params: FxHashSet<Value> = func.dfg.block_params(h).iter().map(|&v| func.dfg.resolve_aliases(v)).collect();
-        if need.iter().flatten().any(|v| !params.contains(v) && !cheap_multi_liveout(func, h, *v)) {
+        let edge_local = pliron_cfg::env_is("PLIRON_LOOPROT_EDGELOCAL", "1");
+        if need.iter().flatten().any(|v| {
+            !params.contains(v)
+                && !cheap_multi_liveout(func, h, *v)
+                && !(edge_local && edge_local_multi_liveout(func, domtree, h, succ, *v, useidx))
+        }) {
             if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::looprot", tracing::Level::DEBUG) {
                 tracing::debug!(target: "pliron::looprot", "looprot {h}: bail multi-latch header value live out");
             }

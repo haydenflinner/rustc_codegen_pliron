@@ -411,3 +411,63 @@ block4:
     pliron_clif_opt::edgesink::run(&mut f);
     verify(&f);
 }
+
+/// `(uextend len << 2) == 12` is `len == 3` in the narrow type when the
+/// zero-extension proves the byte scaling cannot wrap.
+#[test]
+fn cmpcancel_descales_zero_extended_equality_cascades() {
+    let mut func = parse(
+        "
+function %f(i32) -> i32 {
+block0(v0: i32):
+    v1 = uextend.i64 v0
+    v2 = iconst.i64 2
+    v3 = ishl v1, v2
+    v4 = iconst.i64 12
+    v5 = icmp eq v3, v4
+    brif v5, block1, block2
+block1:
+    return v0
+block2:
+    return v0
+}
+",
+    );
+    assert_eq!(cmpcancel::run_with(&mut func, false), 0);
+    assert_eq!(cmpcancel::run_with(&mut func, true), 1);
+    verify(&func);
+    let ci = func
+        .layout
+        .block_insts(block(&func, 0))
+        .find(|&i| func.dfg.insts[i].opcode() == Opcode::Icmp)
+        .unwrap();
+    let InstructionData::IntCompare { args, .. } = func.dfg.insts[ci] else { panic!() };
+    assert_eq!(func.dfg.value_type(args[0]), cranelift_codegen::ir::types::I32, "{}", func.display());
+    assert_eq!(args[0], func.dfg.block_params(block(&func, 0))[0], "{}", func.display());
+    assert_eq!(def_op(&func, args[1]), Some(Opcode::Iconst), "{}", func.display());
+}
+
+/// A non-divisible byte constant is not the same element test: scaling
+/// it down would drop the low bits of the comparison.
+#[test]
+fn cmpcancel_descale_requires_a_divisible_constant() {
+    let mut func = parse(
+        "
+function %f(i32) -> i32 {
+block0(v0: i32):
+    v1 = uextend.i64 v0
+    v2 = iconst.i64 2
+    v3 = ishl v1, v2
+    v4 = iconst.i64 14
+    v5 = icmp ne v3, v4
+    brif v5, block1, block2
+block1:
+    return v0
+block2:
+    return v0
+}
+",
+    );
+    assert_eq!(cmpcancel::run_with(&mut func, true), 0);
+    verify(&func);
+}

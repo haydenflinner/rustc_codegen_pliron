@@ -141,3 +141,51 @@ fn multi_latch_rotation_allows_the_constant_cursor_step() {
         panic!("{m}\n{}", after.display());
     }
 }
+
+/// ArrayVec's object scan: the multi-latch header loads this object's
+/// length and the two successors consume it directly (the hot arm derives
+/// the byte end; the cold arm reports the length). Nothing forwards the
+/// load onward, so rotating the header into the mutually exclusive latches
+/// does not create a long merged live range.
+#[test]
+fn multi_latch_rotation_allows_edge_local_header_loads() {
+    unsafe { std::env::set_var("PLIRON_LOOPROT_EDGELOCAL", "1") };
+    let (before, after, k) = rotate(
+        "function %f(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+    jump block1(v0)
+block1(v4: i64):
+    v5 = load.i32 notrap v4
+    v6 = iconst.i32 9
+    v7 = icmp ult v5, v6
+    brif v7, block2, block3
+block2:
+    v8 = uextend.i64 v5
+    v9 = iconst.i64 4
+    v10 = ishl v8, v9
+    v11 = iadd v4, v10
+    v12 = load.i32 notrap v11
+    v13 = icmp eq v12, v1
+    brif v13, block4, block5
+block3:
+    v14 = uextend.i64 v5
+    v15 = ireduce.i32 v14
+    return v15
+block4:
+    v20 = iconst.i64 36
+    v21 = iadd v4, v20
+    jump block1(v21)
+block5:
+    v22 = iconst.i64 36
+    v23 = iadd v4, v22
+    jump block1(v23)
+}",
+    );
+    assert_eq!(k, 1, "edge-local len load kept the loop unrotated:\n{}", after.display());
+    assert_eq!(jumps_to_header(&before), 3);
+    assert_eq!(jumps_to_header(&after), 1, "latch left jumping to the header:\n{}", after.display());
+    let cfg = Config { trials: 64, ..Config::default() };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("{m}\n{}", after.display());
+    }
+}

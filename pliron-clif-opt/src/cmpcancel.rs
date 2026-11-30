@@ -96,8 +96,134 @@ fn mask(ty: Type, k: i64) -> i64 {
     if bits >= 64 { k } else { k & ((1i64 << bits) - 1) }
 }
 
+/// `v` as `(uextend wide(x)) << lg` (or the equivalent multiply), with
+/// `lg` low zero bits and a proof the scaling cannot wrap the wide type.
+/// Returns the narrow element-count value and the scale log.
+fn scaled_zext(func: &Function, v: Value) -> Option<(Value, u32)> {
+    let v = func.dfg.resolve_aliases(v);
+    let i = func.dfg.value_def(v).inst()?;
+    let InstructionData::Binary { opcode, args } = func.dfg.insts[i] else {
+        return None;
+    };
+    let (zx, lg) = match opcode {
+        Opcode::Ishl => {
+            let sh = iconst(func, func.dfg.resolve_aliases(args[1]))?;
+            if sh < 0 || sh >= 64 {
+                return None;
+            }
+            (func.dfg.resolve_aliases(args[0]), sh as u32)
+        }
+        Opcode::Imul => {
+            let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+            let mut out = None;
+            for (x, kv) in [(a, b), (b, a)] {
+                if let Some(k) = iconst(func, kv)
+                    && k > 0
+                    && k & (k - 1) == 0
+                {
+                    out = Some((x, k.trailing_zeros()));
+                    break;
+                }
+            }
+            out?
+        }
+        _ => return None,
+    };
+    if lg == 0 {
+        return None;
+    }
+    let zi = func.dfg.value_def(zx).inst()?;
+    let InstructionData::Unary { opcode: Opcode::Uextend, arg } = func.dfg.insts[zi] else {
+        return None;
+    };
+    let x = func.dfg.resolve_aliases(arg);
+    let wide = func.dfg.value_type(zx);
+    let narrow = func.dfg.value_type(x);
+    if !wide.is_int() || !narrow.is_int() || wide.is_vector() || narrow.is_vector() {
+        return None;
+    }
+    if narrow.bits() >= wide.bits() || narrow.bits() + lg > wide.bits() {
+        return None;
+    }
+    Some((x, lg))
+}
+
+fn signed_bits(k: u64, bits: u32) -> i64 {
+    if bits >= 64 { k as i64 } else { ((k << (64 - bits)) as i64) >> (64 - bits) }
+}
+
+/// Byte-scaled equality cascades back to element-count compares:
+/// `icmp eq/ne (uextend len << lg), K << lg` is the same test on the
+/// narrow `len` when the zero-extension proves the scale cannot wrap.
+/// This is the slice-of-small-elements shape (`ArrayVec`'s u32 scans):
+/// keeping the byte count live costs a zext+shift per object where LLVM
+/// compares the length directly.
+fn descale_scaled_eqs(func: &mut Function) -> usize {
+    let tests: Vec<Inst> = func
+        .layout
+        .blocks()
+        .flat_map(|b| func.layout.block_insts(b))
+        .filter(|&i| matches!(func.dfg.insts[i], InstructionData::IntCompare { opcode: Opcode::Icmp, .. }))
+        .collect();
+    let mut n = 0;
+    for t in tests {
+        let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[t] else {
+            continue;
+        };
+        if !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+            continue;
+        }
+        let ty = func.dfg.value_type(args[0]);
+        if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+            continue;
+        }
+        let bits = ty.bits();
+        let wmask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let mut rewrite = None;
+        for (sv, kv) in [(args[0], args[1]), (args[1], args[0])] {
+            let Some(k) = iconst(func, func.dfg.resolve_aliases(kv)) else {
+                continue;
+            };
+            let Some((x, lg)) = scaled_zext(func, sv) else {
+                continue;
+            };
+            let cu = (k as u64) & wmask;
+            if cu.trailing_zeros() < lg {
+                continue;
+            }
+            let q = cu >> lg;
+            let xty = func.dfg.value_type(x);
+            if xty.bits() < 64 && q >= (1u64 << xty.bits()) {
+                continue;
+            }
+            rewrite = Some((x, q, xty));
+            break;
+        }
+        let Some((x, q, xty)) = rewrite else {
+            continue;
+        };
+        if !pliron_cfg::bisect("cmpcancel") {
+            continue;
+        }
+        let mut pos = FuncCursor::new(func).at_inst(t);
+        let k = pos.ins().iconst(xty, signed_bits(q, xty.bits()));
+        if let InstructionData::IntCompare { args, .. } = &mut func.dfg.insts[t] {
+            args[0] = x;
+            args[1] = k;
+        }
+        n += 1;
+    }
+    n
+}
+
 /// Returns the number of tests rewritten.
 pub fn run(func: &mut Function) -> usize {
+    run_with(func, pliron_cfg::env_is("PLIRON_CMPCANCEL_DESCALE", "1"))
+}
+
+/// [`run`] with the scaled-compare canonicalization chosen by the caller
+/// (`PLIRON_CMPCANCEL_DESCALE`, opt-in in the pipeline).
+pub fn run_with(func: &mut Function, descale: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     // `iadd x, k` already in the function: (x, k) -> definitions.
@@ -272,6 +398,9 @@ pub fn run(func: &mut Function) -> usize {
             args[1] = nr;
         }
         n += 1;
+    }
+    if descale {
+        n += descale_scaled_eqs(func);
     }
     n
 }

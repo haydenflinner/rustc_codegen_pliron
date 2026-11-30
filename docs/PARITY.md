@@ -707,6 +707,15 @@ in the scoreboard and in the linked history files.
   remaining chars_ascii gap is the shared increment: x64 emits
   `lea`+`mov` where LLVM uses destructive `inc`, because the UTF-8
   slow path also reads the stepped cursor.
+  2026-11-30 arrayvec follow-up (currently opt-in pending final gate):
+  exact power-of-two-step trips delete the dead residual scan, cmpcancel's
+  descale experiment compares the `i32` len directly instead of its
+  zero-extended byte count, and looprot's edge-local experiment rotates
+  the multi-latch object scan whose header len load dies in the successor
+  blocks. Exact x64 I/op moves arrayvec x1.206 → **x1.117** (LLVM
+  24.130M, pliron 26.961M); the rotation-selectivity control is x1.169.
+  Collateral is unchanged on fib/hashmap/tokenize/sieve/chars_alpha and
+  sortw improves x1.149 → **x0.997** from the tripmax/descale side.
 - **CubeCL kernels**: f16 GEMM is the largest gap (per-leaf widen and
   narrow where LLVM keeps packed ops); x86-64 not run.
   [`cubecl-burn.md`](cubecl-burn.md#what-is-next).
