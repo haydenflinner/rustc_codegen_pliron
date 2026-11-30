@@ -1557,7 +1557,15 @@ pub(crate) fn iropt_head(
                     pt!(prof, cgu, "phisimp2", phisimp::run(ctx, st));
                 }
                 if pass_enabled("PLIRON_SROA") && pass_enabled("PLIRON_DEVIRT_SROA") {
-                    pt!(prof, cgu, "sroa2", sroa::run(ctx, st));
+                    // Only the bodies this round touched need re-splitting:
+                    // `owners` took the rewritten calls, `d3.callers` the
+                    // inlined code. A whole-module re-run re-litigates alloca
+                    // verdicts the head `sroa` already made on untouched
+                    // bodies — see `sroa::run_in` (tokenize's iterator state
+                    // went memory-resident, +12%, on CGU-partition luck).
+                    let mut touched = owners.clone();
+                    touched.extend(d3.callers.iter().cloned());
+                    pt!(prof, cgu, "sroa2", sroa::run_in(ctx, st, &touched));
                 }
                 if pass_enabled("PLIRON_DEVIRT_CL") {
                     pt!(prof, cgu, "constload2", constload::run(ctx, st));

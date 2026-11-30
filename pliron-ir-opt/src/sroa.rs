@@ -2174,11 +2174,28 @@ pub fn retry_deferred(ctx: &mut Context, st: &mut State) -> usize {
 }
 
 pub fn run(ctx: &mut Context, st: &mut State) {
+    run_impl(ctx, st, None);
+}
+
+/// `sroa::run` restricted to a set of function names — the devirt window's
+/// `sroa2` cleanup uses this so re-analysis reaches only the bodies that
+/// round actually touched. A whole-module re-run re-litigates allocas the
+/// head `sroa` already refused: an in-between simplification that erases
+/// the blocking access (an out-of-range copy, a dead pin) flips the
+/// verdict, and a split won that way can be worse than the slot it chops —
+/// tokenize's `SplitInternal` state went memory-resident field-by-field
+/// in CGUs whose devirt sites lived in sibling functions (run itself had
+/// none): +12% on the kernel, bimodal across CGU partitionings.
+pub fn run_in(ctx: &mut Context, st: &mut State, fns: &FxHashSet<String>) {
+    run_impl(ctx, st, Some(fns));
+}
+
+fn run_impl(ctx: &mut Context, st: &mut State, filt: Option<&FxHashSet<String>>) {
     let funcs: Vec<Ptr<Operation>> = st
         .funcs
-        .values()
-        .map(|f| f.op)
-        .filter(|&f| crate::opt_body(ctx, st, f))
+        .iter()
+        .filter(|(n, f)| filt.is_none_or(|s| s.contains(n.as_str())) && crate::opt_body(ctx, st, f.op))
+        .map(|(_, f)| f.op)
         .collect();
     for f in funcs {
         run_fn(ctx, st, f);
