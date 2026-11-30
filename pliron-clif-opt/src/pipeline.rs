@@ -2981,7 +2981,12 @@ fn s_ldrot(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Other widths were not timed alone — the wasm build that
     // rotated every width also had `PLIRON_ASSUME_RANGE` and lost
     // chars_ascii, and those two were not split.
-    let pairs = p.target.is_wasm() && config().enabled("PLIRON_LDROT_PAIR");
+    // On native `PLIRON_LDROT_PAIRN=1` opts in: sortw's descending-run
+    // scan drops ~10% (200k-long `v[i]`/`v[i-1]` chain becomes a carried
+    // pair); the rest of the suite is flat. The earlier loopvec-hides-
+    // the-pair loss does not reproduce — the scan is scalar either way.
+    let pairs = config().enabled("PLIRON_LDROT_PAIR")
+        && (p.target.is_wasm() || env_is("PLIRON_LDROT_PAIRN", "1"));
     let k = indvars::rotld(&mut p.clctx.func, an, pairs);
     // Rotation drops the carried load's address chain; its leftover
     // `base + (iv-1)*s` computation is then dead, and a second indvars
