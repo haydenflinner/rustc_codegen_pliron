@@ -841,6 +841,14 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // kernel inside its range. `PLIRON_PUNROLL_COUNTED_WASM=0` off.
     ("PLIRON_PUNROLL_COUNTED_WASM", "4"),
     ("PLIRON_PUNROLL_COUNTED_WASM_FNMAX", "800"),
+    // 2026-11-30: small wasm functions whose loops all have two or more
+    // exits (search loops) skip loop rotation/peeling, keeping the body
+    // below V8's 500-byte inline cutoff. In the dsa module this is what
+    // keeps `memchr_aligned`/`memcmp` at 308/85 bytes instead of
+    // 1,199/548; the wasm kernel module is byte-count neutral (+2 B) and
+    // the chars/contains_rng rows are unchanged under `--perturb=4`.
+    // Counted loops are still unrolled (`wasm_smallfn` stanza). `=0` off.
+    ("PLIRON_WASM_SMALLFN", "120"),
     // 2026-11-17: wasm functions restore the shadow stack pointer once, in
     // a single exit block, instead of before every `return` (2.45
     // restores per function against LLVM's ~1). Quiet-machine kernels

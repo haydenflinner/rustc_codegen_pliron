@@ -1,4 +1,4 @@
-//! `PLIRON_WASM_SMALLFN=<insts>` (opt-in, wasm): a small function whose
+//! `PLIRON_WASM_SMALLFN=<insts>` (default 120, wasm): a small function whose
 //! loops are all search loops skips `looprot`, `looprot2` and `punroll`,
 //! so it stays under V8's 500-byte inlining limit. The data files are the
 //! wasm32 CLIF of `core::slice::memchr::memchr_aligned` (copied into a
@@ -38,8 +38,8 @@ fn shape(file: &str, env: &[(&str, &str)]) -> (usize, usize) {
 
 #[test]
 fn search_loops_stay_rolled_in_a_small_function() {
-    let (n0, l0) = shape("wasm_smallfn_memchr.clif", &[]);
-    let (n1, l1) = shape("wasm_smallfn_memchr.clif", &[("PLIRON_WASM_SMALLFN", "120")]);
+    let (n0, l0) = shape("wasm_smallfn_memchr.clif", &[("PLIRON_WASM_SMALLFN", "0")]);
+    let (n1, l1) = shape("wasm_smallfn_memchr.clif", &[]);
     assert!(n1 * 2 < n0, "insts {n0} -> {n1}");
     // Two byte loops and the two-word body: no peeled copies.
     assert!(l1 <= 4 && l0 > 8, "loads {l0} -> {l1}");
@@ -48,8 +48,8 @@ fn search_loops_stay_rolled_in_a_small_function() {
 #[test]
 fn a_counted_loop_is_still_unrolled() {
     assert_eq!(
-        shape("wasm_smallfn_sum.clif", &[]),
-        shape("wasm_smallfn_sum.clif", &[("PLIRON_WASM_SMALLFN", "120")])
+        shape("wasm_smallfn_sum.clif", &[("PLIRON_WASM_SMALLFN", "0")]),
+        shape("wasm_smallfn_sum.clif", &[])
     );
 }
 
@@ -57,7 +57,7 @@ fn a_counted_loop_is_still_unrolled() {
 #[test]
 fn a_bigger_function_is_left_alone() {
     assert_eq!(
-        shape("wasm_smallfn_memchr.clif", &[]),
+        shape("wasm_smallfn_memchr.clif", &[("PLIRON_WASM_SMALLFN", "0")]),
         shape("wasm_smallfn_memchr.clif", &[("PLIRON_WASM_SMALLFN", "40")])
     );
 }

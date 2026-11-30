@@ -3303,9 +3303,10 @@ fn s_constbr2(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
-/// `PLIRON_WASM_SMALLFN=<insts>` (opt-in, wasm): a function of at most
-/// that many instructions when a loop-duplicating step comes up skips the
-/// step (`looprot`, `looprot2`, `punroll` with its peeling). V8 inlines a
+/// `PLIRON_WASM_SMALLFN=<insts>` (default 120, `=0` off, wasm): a
+/// function of at most that many instructions when a loop-duplicating
+/// step comes up skips the step (`looprot`, `looprot2`, `punroll` with its
+/// peeling). V8 inlines a
 /// wasm callee only up to 500 body bytes (`--wasm-inlining-max-size`);
 /// LLVM's `memchr_aligned` is 294 bytes and its `memcmp` 74, so V8 inlines
 /// both into the string searches of the dsa `dims_page` row, while ours
