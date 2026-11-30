@@ -3175,6 +3175,13 @@ impl MachInstEmit for Inst {
                 };
 
                 let (h, l) = match size {
+                    // PLIRON: `.2s` is a valid arrangement of the
+                    // lane-indexed floating-point FMLA/FMLS encodings;
+                    // SLP produces f32x2 kernels in the CubeCL JIT.
+                    VectorSize::Size32x2 => {
+                        assert!(idx < 2);
+                        (idx >> 1, idx & 1)
+                    }
                     VectorSize::Size32x4 => {
                         assert!(idx < 4);
                         (idx >> 1, idx & 1)

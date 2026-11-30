@@ -3022,3 +3022,13 @@ taken control transfers in regex `next_state`: 914,561 → 466,389
 frequency model, the chosen order, the loop table, and (from
 `vcode.rs`) each block's emitted offset, so the placement model can be
 mapped onto the disassembly.
+
+## aarch64 lane-indexed `fmla`/`fmls` accepts `.2s` (2026-11-29)
+
+`src/isa/aarch64/inst/emit.rs` (`Inst::VecFmlaElem`): the by-element
+floating-point FMLA/FMLS encoding is architecturally valid for both
+`Size32x2` (`.2s`) and `Size32x4` (`.4s`); llvm-mc accepts e.g.
+`fmla v0.2s, v1.2s, v2.s[0]` as `0x0f821020`. The emitter previously
+reached `unreachable` for the 64-bit vector arrangement, killing CubeCL
+JIT compilation when SLP produced f32x2 lane ops. Regression test:
+`pliron-clif-opt/tests/aarch64_f32x2_fmla_elem.rs`.
