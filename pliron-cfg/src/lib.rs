@@ -766,6 +766,13 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // (nops 297k -> 99k, x1.072 -> x1.070), rust-json -126k, regex flat
     // to better, blind-sig flat. `=0` off.
     ("PLIRON_PADJUMP", "2"),
+    // 2026-11-29: the in-process whole-pipeline memcache does not pay
+    // for itself — ct-report hit rates 2.89% syn / 3.96% regex-syntax
+    // (instruction-weighted lower; xcgu-home dedups before lowering),
+    // and the interleaved compile A/B (target/memcache-eval.txt) is
+    // wall-neutral at consistently LOWER RSS without it (syn -23MB,
+    // regex -27MB, regexwasm -8MB). Off by default; `=1` re-enables.
+    ("PLIRON_MEMCACHE", "0"),
     // 2026-11-27: br_table indexed by the raw value with `s` copies of the
     // default target padding the table front (vendored aarch64 lower.isle)
     // — no subtraction, bytes above the highest case escape in `cmp; b.hs`.
