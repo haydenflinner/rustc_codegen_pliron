@@ -2646,7 +2646,17 @@ fn s_tailmergep(p: &mut Pipe, _an: &mut Analysis) -> usize {
 }
 
 fn s_taildup(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    let k = taildup::run(&mut p.clctx.func, p.prof);
+    // `PLIRON_TAILDUP_LATCH` narrows every ordinary taildup round on
+    // x64 to back-edge isolation. The x64 scan loop needs the clone to
+    // exist before the late recurrence/web cleanups; running it only in
+    // the post-esplit fixpoint clones a latch that later passes merge
+    // back together.
+    let latch = p.target.is_x64() && pliron_cfg::env_is("PLIRON_TAILDUP_LATCH", "1");
+    let k = if latch {
+        taildup::run_latch(&mut p.clctx.func, p.prof)
+    } else {
+        taildup::run(&mut p.clctx.func, p.prof)
+    };
     p.stats.dupd += k;
     k
 }
@@ -2659,6 +2669,26 @@ fn s_taildup4(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let mut k = taildup::run(&mut p.clctx.func, p.prof);
     for _ in 0..3 {
         let r = taildup::run(&mut p.clctx.func, p.prof);
+        if r == 0 {
+            break;
+        }
+        k += r;
+    }
+    p.stats.dupd += k;
+    k
+}
+
+// x64-only latch isolation: the same small fixpoint, restricted to
+// latch merges. aarch64 intentionally keeps the historical default —
+// post-index addressing already owns the scan-loop increment there, and
+// the wide clone set measured badly on chars_alpha.
+fn s_taildup_latch(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if !p.target.is_x64() {
+        return 0;
+    }
+    let mut k = taildup::run_latch(&mut p.clctx.func, p.prof);
+    for _ in 0..3 {
+        let r = taildup::run_latch(&mut p.clctx.func, p.prof);
         if r == 0 {
             break;
         }
@@ -6443,6 +6473,15 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // the small brif/return blocks into their jump preds.
         step("taildup4", "", Gate::OptIn("PLIRON_TAILDUP4"), s_taildup4)
             .needs(shape::BLOCKS2),
+        // x64 scan-loop recurrence isolation; opt-in while collateral is
+        // measured. See taildup::run_latch.
+        step(
+            "taildup_latch",
+            "taildup_latch",
+            Gate::OptIn("PLIRON_TAILDUP_LATCH"),
+            s_taildup_latch,
+        )
+        .needs(shape::BLOCKS2),
         // Legality, not optimization: `iconst.i128` reaches isel with no
         // lowering rule and panics. Any pass can mint one, so sweep last.
         Step {

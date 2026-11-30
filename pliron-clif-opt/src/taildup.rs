@@ -48,6 +48,11 @@ pub struct Opts {
     /// Some(..)`). The edge's constant for the parameter still decides
     /// the clone's compare.
     pub store_icmp: bool,
+    /// Only clone loop-latch merges (the hot-backedge isolation shape),
+    /// not arbitrary constant-folding brif edges. `PLIRON_TAILDUP_LATCH`
+    /// uses this with `brif`/`escape`/`edge` for the x64 scan-loop
+    /// recurrence; the wider modes remain independently opt-in.
+    pub latch_only: bool,
 }
 
 /// The parameter index deciding `b`'s `brif`: the condition itself when
@@ -156,7 +161,13 @@ fn candidate(
             n += 1;
         }
     }
-    if n > MAX_INSTS
+    // The rotated scan latch is five real insts (decode-char ASCII
+    // test/extend/count add plus the end compare). Latch isolation is
+    // allowed one more inst than arbitrary tail duplication: the payoff
+    // is removing a back-edge move every iteration, not just a dispatch
+    // hop.
+    let limit = MAX_INSTS + usize::from(opts.latch_only);
+    if n > limit
         && pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::taildup", tracing::Level::DEBUG)
     {
@@ -164,7 +175,7 @@ fn candidate(
             tracing::debug!(target: "pliron::taildup", "taildup: cand {b} too-big {n} (fn {})", func.name)
         };
     }
-    n <= MAX_INSTS
+    n <= limit
 }
 
 /// For each value used in reachable code: the one block using it, or `None`
@@ -767,6 +778,25 @@ pub fn irreducible(func: &Function) -> bool {
     })
 }
 
+/// x64 scan-loop latch isolation (`PLIRON_TAILDUP_LATCH`, opt-in):
+/// clone only latch merges, with the brif-edge machinery and escape
+/// repair that shape needs. Kept separate from the wider taildup modes:
+/// chars_alpha historically regressed on aarch64, while x64 has no
+/// post-index shape to lose and gains the destructive recurrence update.
+pub fn run_latch(func: &mut Function, prof: &FxHashMap<Block, u64>) -> usize {
+    run_opts(
+        func,
+        prof,
+        Opts {
+            brif: true,
+            escape: true,
+            edge: true,
+            latch_only: true,
+            ..Opts::default()
+        },
+    )
+}
+
 /// Returns the number of jumps replaced by a copy of the return block.
 pub fn run(func: &mut Function, prof: &FxHashMap<Block, u64>) -> usize {
     run_opts(
@@ -778,6 +808,7 @@ pub fn run(func: &mut Function, prof: &FxHashMap<Block, u64>) -> usize {
             edge: pliron_cfg::env_is("PLIRON_TAILDUP_EDGE", "1"),
             store: pliron_cfg::env_is("PLIRON_TAILDUP_STORE", "1"),
             store_icmp: pliron_cfg::env_is("PLIRON_TAILDUP_STOREICMP", "1"),
+            latch_only: false,
         },
     )
 }
@@ -904,6 +935,9 @@ pub fn run_opts(func: &mut Function, prof: &FxHashMap<Block, u64>, opts: Opts) -
             // When the second edge's latch clone will take the fallthrough
             // slot anyway, an edge-0 clone is pure duplication — skip it.
             if latch && di == 0 && latches.get(1) == Some(&true) {
+                continue;
+            }
+            if opts.latch_only && !latch {
                 continue;
             }
             // Brif-edge clones only pay when an arg is a constant the cloned
@@ -1322,6 +1356,7 @@ mod tests {
                 edge: true,
                 store: false,
                 store_icmp: false,
+                latch_only: false,
             },
         );
         assert!(n >= 2, "expected both clones, ran {n}:\n{}", func.display());
@@ -1426,6 +1461,7 @@ mod tests {
                 edge: true,
                 store: true,
                 store_icmp: false,
+                latch_only: false,
             },
         );
         assert_eq!(n, 0, "store merge must stay put:\n{}", func.display());
@@ -1440,6 +1476,7 @@ mod tests {
                 edge: true,
                 store: true,
                 store_icmp: true,
+                latch_only: false,
             },
         );
         assert_eq!(n, 1, "only the constant edge clones:\n{}", func.display());
@@ -1546,6 +1583,7 @@ mod tests {
                 edge: true,
                 store: true,
                 store_icmp: true,
+                latch_only: false,
             },
         );
         assert_eq!(n, 1, "the constant edge must clone:\n{}", func.display());
