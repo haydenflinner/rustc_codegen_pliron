@@ -63,20 +63,26 @@ fn width_steps_from_1_to_2_bytes_exactly_at_255_units() {
     let n = 6;
     let mut seen = Vec::new();
     // Grow the last arm one filler at a time. A filler is one 4-byte unit
-    // on aarch64; on x86-64 it is 3 bytes, so the first two arms' return
-    // constants also vary (`mov` encodings of different lengths) to reach every
-    // byte offset.
+    // on aarch64; on x86-64 it is 3 bytes, so two arms' return constants
+    // also vary to reach every byte offset. The constant folds into the
+    // arm's `add` immediate there (imm8 / imm32 / movabs are 3 bytes
+    // apart, and the table entries count bytes), so one arm's tuning
+    // steps are multiples of the filler granularity — two arms' combine
+    // to every residue (the `0` encoding is a byte shorter, two of them
+    // reach the residue one arm cannot). Arms 1 and 2, not 0: x86-64
+    // emits the arms in reverse order, so arm 0 is the last-emitted
+    // block and its size moves no target's entry.
     let (pads, ks): (std::ops::Range<usize>, &[i64]) = if cfg!(target_arch = "x86_64") {
         (50..100, &[0x7f, 0x1_0000_0000, -1, 0])
     } else {
         (200..300, &[0x7f])
     };
     for p in pads {
-        for &k0 in ks {
-            for &k1 in ks {
+        for &k1 in ks {
+            for &k2 in ks {
                 let k = |i: usize| match i {
-                    0 => k0,
                     1 => k1,
+                    2 => k2,
                     _ => hundreds(i),
                 };
                 let code = compile(&table_fn(n, |i| if i == n - 1 { p } else { 3 }, k));
