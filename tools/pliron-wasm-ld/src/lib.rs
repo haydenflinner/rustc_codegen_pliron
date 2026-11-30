@@ -1611,8 +1611,8 @@ pub fn link(args: Vec<String>) -> Result<(), String> {
     let mut out_bytes = module.finish();
     // Post-link: identical-code folding first, while the module is still
     // plain (`addroff`/`brhint` work on its final bytes).
-    // `PLIRON_WASM_ICF=1` (opt-in).
-    if std::env::var_os("PLIRON_WASM_ICF").is_some_and(|v| v == "1") {
+    // `PLIRON_WASM_ICF` (default on, `=0` off).
+    if std::env::var_os("PLIRON_WASM_ICF").is_none_or(|v| v != "0") {
         let t0 = std::time::Instant::now();
         if let Some((b, st)) = icf::fold(&out_bytes)? {
             if std::env::var_os("PLIRON_WASM_LD_VERBOSE").is_some() {

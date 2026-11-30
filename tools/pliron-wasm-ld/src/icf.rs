@@ -1,4 +1,4 @@
-//! Identical-code folding on the linked module (`PLIRON_WASM_ICF=1`).
+//! Identical-code folding on the linked module (`PLIRON_WASM_ICF`, default on).
 //!
 //! The backend emits many byte-identical bodies under different names:
 //! one generic instance per crate that needs it (`quicksort<Hap>` 19

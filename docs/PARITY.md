@@ -1816,8 +1816,7 @@ Opt-ins waiting only on a quiet-machine kernel timing (a detached batch
 times them; flip each that keeps every kernel): `PLIRON_WASM_PEEP_SIMD`,
 `PLIRON_WASM_BRTAB_SHARE`, `PLIRON_WCOAL_EDGE`,
 `PLIRON_MEMCPYOPT_SIBARMS`, `PLIRON_WASM_ONEEXIT`, `PLIRON_WASM_MASKELIM`.
-Blocked on V8 code placement (being investigated): `PLIRON_WASM_ICF`,
-`PLIRON_WASM_NOREALIGN`.
+Blocked on V8 code placement (being investigated): `PLIRON_WASM_NOREALIGN`.
 
 ### Next: wasm code size and robustness (queued 2026-11-16 evening)
 
@@ -2000,6 +1999,16 @@ then a whole dsa build and `bench.mjs` for the result cross-check.
   NOREALIGN's `parse_only` loss (an odd 4-byte loop shift; even shifts
   are fast) is -4.6% vs -4.9%: both neutral once placement is averaged
   (`history/2026-11-17-v8-placement.md`).
+  **Flipped default-on 2026-11-30** after a proper in-linker dsa build
+  (eval/squish/cad, same backend objects): raw wasm 45.05 -> 39.44 MB
+  (-5.62 MB), package 45.26 -> 39.43 MB (-12.9%), 34,575 -> 24,647
+  functions, all 14 measured workloads output-identical. Steady-state
+  time is a small deliberate trade, not a strict win: the VM rows lose
+  roughly 1-2% (they remain faster than LLVM), while the page rows are
+  mixed (`dims` and `live` improve, `compile` and `checks` lose) and
+  `game_asteroids` is unchanged; geomean moves about +1.3% time for the
+  12.9% package reduction; repeated `WebAssembly.compile` medians also improved 47.7 -> 43.1 ms (-9.6%).
+  `PLIRON_WASM_ICF=0` opts out.
 - **N9. Code density: the same function is 1.42x LLVM's bytes, and the
   excess is in small functions** (13,089 functions present in both:
   under 256 B 2.45x, 256 B-1 KB 2.00x, 1-4 KB 1.42x, 4-16 KB 1.29x,

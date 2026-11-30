@@ -18,6 +18,9 @@ struct F {
     global: bool,
     arg: bool,
     calls: Option<&'static str>,
+    /// Distinct dead constant, so default-on ICF cannot fold two
+    /// artificial constructors that are otherwise byte-identical.
+    tag: Option<i32>,
 }
 
 fn f(name: &'static str) -> F {
@@ -26,6 +29,7 @@ fn f(name: &'static str) -> F {
         global: false,
         arg: false,
         calls: None,
+        tag: None,
     }
 }
 
@@ -60,6 +64,10 @@ fn object(funcs: &[F], ctors: &[(Option<u32>, &str)]) -> Vec<u8> {
         if let Some(c) = f.calls {
             let c = imports.iter().position(|i| *i == c).unwrap();
             b.instruction(&we::Instruction::Call(c as u32));
+        }
+        if let Some(tag) = f.tag {
+            b.instruction(&we::Instruction::I32Const(tag));
+            b.instruction(&we::Instruction::Drop);
         }
         if f.arg {
             b.instruction(&we::Instruction::LocalGet(0));
@@ -192,8 +200,8 @@ fn link(test: &str, objects: &[Vec<u8>], args: &[&str]) -> Linked {
 /// 10 and 65535 in the second.
 fn two_objects(extra: Option<F>) -> Vec<Vec<u8>> {
     let mut a = vec![
-        f("c_default_a"),
-        f("c_20"),
+        F { tag: Some(1), ..f("c_default_a") },
+        F { tag: Some(2), ..f("c_20") },
         F {
             global: true,
             arg: true,
@@ -204,7 +212,10 @@ fn two_objects(extra: Option<F>) -> Vec<Vec<u8>> {
     vec![
         object(&a, &[(None, "c_default_a"), (Some(20), "c_20")]),
         object(
-            &[f("c_10"), f("c_default_b")],
+            &[
+                F { tag: Some(3), ..f("c_10") },
+                F { tag: Some(4), ..f("c_default_b") },
+            ],
             &[(Some(10), "c_10"), (None, "c_default_b")],
         ),
     ]

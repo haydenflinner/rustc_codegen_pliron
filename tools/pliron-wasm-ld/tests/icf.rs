@@ -1,4 +1,4 @@
-//! Identical-code folding (`icf::fold`, `PLIRON_WASM_ICF=1`) on
+//! Identical-code folding (`icf::fold`, `PLIRON_WASM_ICF`) on
 //! hand-built linked modules: what folds, what must not, and that the
 //! result validates with every reference pointing at a kept body.
 
