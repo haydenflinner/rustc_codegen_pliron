@@ -1689,6 +1689,24 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     loses the folded duplicate bump -- second-order against sortw's
     intrinsic x1.5 gap in the smallsort hot loop, which needs its own
     root-cause work).
+    The pass is phased per ISA (2026-11-30, second commit): phase 1 HOIST
+    moves the latch bump into the header, phase 2a FOLD merges duplicate
+    bumps (header copies and the elaborator's per-successor copies,
+    including the latch's own), phase 2b REMAT rewrites remaining base
+    uses to `q ∓ k`. `PLIRON_BUMPHOIST_HOIST` / `_FOLD` / `_REMAT`
+    override each phase; `PLIRON_BUMPHOIST` non-zero still forces all
+    three. Defaults are `!x64` for all three — including the fold: the
+    x64 fold-on experiment measured zero effect on every kernel (exact
+    counts identical to base on sortw/arrayvec/tokenize/sieve/hashmap)
+    because the fold is architecturally downstream of the hoist — with
+    no hoisted copy in the header there is no duplicate to fold into
+    (the egraph's GVN merges redundant pure copies; its elaborator only
+    re-duplicates into blocks that have uses). Positive control:
+    `PLIRON_POSTIDX_DEBUG=1` on the sortw repro fires bumphoist in 3
+    functions with legacy forcing, zero times fold-only. The sortw
+    x1.149 regression itself did not reproduce at dc32c8d7 (x0.997
+    without any bump phase — the loop shapes changed underneath, see
+    target/x64misc-report.md).
 
 117. aarch64 `x + (a cc b ? 1 : 0)` to `csinc` (`PLIRON_CINC`, opt-in,
     `=1` on; `isa/aarch64/lower.isle` `iadd_cinc_{r,l}` +
