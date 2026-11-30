@@ -536,9 +536,15 @@
 ;; below can delegate to `amode_imm_reg_reg_shift`, or something like that.
 (attr to_amode (veri chain))
 (decl to_amode (MemFlagsData Value Offset32) SyntheticAmode)
+;; PLIRON: true when the outermost address sum materializes in a register
+;; anyway (a compare/edge/arithmetic use), making decomposition into the
+;; access's base/displacement a pure live-range lengthening.
+(decl pure pliron_amode_sum_materializes (Value) bool)
+(extern constructor pliron_amode_sum_materializes pliron_amode_sum_materializes)
 (rule 0 (to_amode flags base offset)
-        (amode_imm_reg flags base offset))
-(rule 1 (to_amode flags (iadd _ x y) offset)
+        (Amode.ImmReg offset base flags))
+(rule 1 (to_amode flags v @ (iadd _ x y) offset)
+        (if-let false (pliron_amode_sum_materializes v))
         (to_amode_add flags x y offset))
 
 (rule 2

@@ -88,3 +88,46 @@ block0(v0: i64, v1: i64):
     );
     assert!(!a.contains("-0x30(%rsi, %rdi)") && !a.contains("-0x30(%rdi, %rsi)"), "{a}");
 }
+
+/// The outermost address sum follows the same rule. Here `v2 = v0 + 36`
+/// is the load base and also feeds a compare, so it materializes regardless:
+/// the load must use that register with offset 0x20, not refold through the
+/// pre-update input as `0x44(%rdi)` and keep the old cursor live.
+#[test]
+fn outermost_sum_with_nonaddress_use_materializes() {
+    let a = asm(
+        "
+function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v9 = iconst.i64 36
+    v2 = iadd v0, v9
+    v3 = load.i64 v2+32
+    v4 = icmp eq v2, v1
+    v5 = uextend.i64 v4
+    v6 = iadd v3, v5
+    return v6
+}",
+    );
+    assert!(!a.contains("0x44(%rdi)"), "{a}");
+    assert!(a.contains("0x20("), "{a}");
+}
+
+/// Memory-only multi-use address sums still decompose: no register is needed
+/// for the sum otherwise, and x64 can fold both pieces into each access.
+#[test]
+fn outermost_memory_only_sum_still_folds() {
+    let a = asm(
+        "
+function %f(i64) -> i64 {
+block0(v0: i64):
+    v9 = iconst.i64 36
+    v2 = iadd v0, v9
+    v3 = load.i64 v2+32
+    v4 = load.i64 v2+36
+    v5 = iadd v3, v4
+    return v5
+}",
+    );
+    assert!(a.contains("0x44(%rdi)"), "{a}");
+    assert!(a.contains("0x48(%rdi)"), "{a}");
+}

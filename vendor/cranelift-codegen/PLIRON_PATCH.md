@@ -1962,7 +1962,16 @@ the sum; plain `ushr` lowering zero-extends first. They now require
      false, so the sum materializes and the lea reads its register
      — `leal -0x30(%rdx), %r10d` + `cmpl` + `leal (%r10,%rdx,2)`,
      LLVM's exact shape. The use count is `value_direct_uses`
-     (direct, not the transitive `value_ir_uses`). New accessor:
+     (direct, not the transitive `value_ir_uses`). 2026-11-30
+     refinement: the outermost `to_amode` `iadd` decomposition now
+     uses the same knob but the sharper `has_non_amode_use` test —
+     when a compare/edge/arithmetic use already forces the sum into a
+     register, refolding the access through its pre-add input is a
+     pure live-range lengthening. This is the arrayvec outer-cursor
+     recurrence copy (`lea step; …; mov` → one in-place `add`); the
+     fallback constructs `Amode.ImmReg` directly because
+     `amode_imm_reg` would recursively undo the refusal. Memory-only
+     multi-use address sums still decompose. New accessor:
      `Lower::value_single_direct_use` (machinst/lower.rs).
      Regression: `pliron-clif-opt/tests/x64_suamode.rs` (+ `_off`).
 

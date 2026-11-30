@@ -42,3 +42,24 @@ block0(v0: i64, v1: i64):
     assert!(a.contains("-0x30(%rdi, %rsi)"), "{a}");
     assert_eq!(a.matches("-0x30(").count(), 2, "{a}");
 }
+
+/// Negative control for the outermost-address refinement: with the knob
+/// off the same materialized sum is decomposed through the old cursor as
+/// `0x44(%rdi)`, which is exactly the shape the default-on test rejects.
+#[test]
+fn outermost_materialized_sum_folds_stock() {
+    let a = asm(
+        "
+function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v9 = iconst.i64 36
+    v2 = iadd v0, v9
+    v3 = load.i64 v2+32
+    v4 = icmp eq v2, v1
+    v5 = uextend.i64 v4
+    v6 = iadd v3, v5
+    return v6
+}",
+    );
+    assert!(a.contains("0x44(%rdi)"), "{a}");
+}

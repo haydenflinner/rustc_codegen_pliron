@@ -685,6 +685,17 @@ in the scoreboard and in the linked history files.
   default-on) — LLVM's vector-IV form; `sum(50M)` measures
   ~5.4 ms vs LLVM ~6.8 ms (was ~11.7 ms with per-group
   splat+iota+psubq).
+  2026-11-30 Linux/Rosetta exact-callgrind follow-up: extending
+  `SUAMODE` to an outermost address sum that already materializes for
+  a non-address use removes the arrayvec stepped-cursor copy; arrayvec
+  improved x1.214 → **x1.206** exact I/op (x1.286 before the earlier
+  x64 `bump_hoist` gating). The same x64 change is a broad exact-count
+  win: tokenize x1.134 → **x1.047**, sieve x0.980 → **x0.873**,
+  strwork x1.040 → **x1.024**; sortw/chars_ascii are unchanged and
+  hashmap pays a small x1.041 → x1.043 regression. Residual arrayvec
+  item (c) is closed; item (b) (len scaled to bytes for the unrolled
+  compare cascade) and item (d) (LLVM exploits the ≤8 trip bound to
+  delete the residual loop) remain.
 - **CubeCL kernels**: f16 GEMM is the largest gap (per-leaf widen and
   narrow where LLVM keeps packed ops); x86-64 not run.
   [`cubecl-burn.md`](cubecl-burn.md#what-is-next).
