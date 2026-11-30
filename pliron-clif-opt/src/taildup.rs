@@ -103,6 +103,165 @@ fn cond_param(func: &Function, b: Block, icmp_ok: bool) -> Option<usize> {
     })
 }
 
+/// Uses of one value outside the latch-forwarding edge being cloned:
+/// any ordinary instruction operand, or a branch argument anywhere else.
+/// The scan is one pass over the function; a per-candidate scan would
+/// make the pass quadratic on merge-heavy functions.
+struct LatchUses {
+    ordinary: FxHashSet<Value>,
+    branch: FxHashMap<Value, Vec<(Block, Inst, usize, Block)>>,
+}
+
+fn latch_uses(func: &Function) -> LatchUses {
+    let mut ordinary = FxHashSet::default();
+    let mut branch: FxHashMap<Value, Vec<(Block, Inst, usize, Block)>> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            for &v in func.dfg.inst_args(i) {
+                ordinary.insert(func.dfg.resolve_aliases(v));
+            }
+            for (side, bc) in func
+                .dfg
+                .insts[i]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                .iter()
+                .enumerate()
+            {
+                let dst = bc.block(&func.dfg.value_lists);
+                for a in bc.args(&func.dfg.value_lists) {
+                    if let Some(v) = a.as_value() {
+                        branch
+                            .entry(func.dfg.resolve_aliases(v))
+                            .or_default()
+                            .push((b, i, side, dst));
+                    }
+                }
+            }
+        }
+    }
+    LatchUses { ordinary, branch }
+}
+
+/// Is `p -> r` the hot edge of a shared latch whose cloning can isolate
+/// a constant-step loop recurrence? The scan-loop win has all of:
+///
+/// * `r` merges several preds — otherwise the clone is pure duplication
+///   (and a private clone would recursively match the same shape);
+/// * an argument is forwarded through `r` to a loop-header recurrence;
+/// * the recurrence is either the direct `header +/- K` form or the
+///   rotated scan form whose header carries both cursor and stepped
+///   cursor, with the `+/- K` step inside `r`;
+/// * the stepped value has a use outside this forwarding edge (the UTF-8
+///   slow path's continuation cursor). Without that second use the
+///   recurrence is already eligible for the destructive/edge-tail forms,
+///   and cloning only perturbs its layout (chars_alpha's count).
+fn profitable_latch(
+    func: &Function,
+    uses: &LatchUses,
+    cfg: &ControlFlowGraph,
+    domtree: &DominatorTree,
+    p: Block,
+    r: Block,
+    dest: &BlockCall,
+    edge: usize,
+) -> bool {
+    if cfg.pred_iter(r).nth(1).is_none() {
+        return false;
+    }
+    if func.layout.last_inst(r).is_none() {
+        return false;
+    }
+    let rt = func.layout.last_inst(r).unwrap();
+    let pt = func.layout.last_inst(p);
+    let rparams = func.dfg.block_params(r);
+    for bc in func
+        .dfg
+        .insts[rt]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+    {
+        let h = bc.block(&func.dfg.value_lists);
+        if !domtree.block_dominates(h, p) {
+            continue;
+        }
+        let hparams = func.dfg.block_params(h);
+        for (hi, ha) in bc.args(&func.dfg.value_lists).enumerate() {
+            let Some(hv) = ha.as_value() else { continue };
+            let hv = func.dfg.resolve_aliases(hv);
+            let Some(ri) = rparams
+                .iter()
+                .position(|&rp| func.dfg.resolve_aliases(rp) == hv)
+            else {
+                continue;
+            };
+            let rp = rparams[ri];
+            let Some(a) = dest
+                .args(&func.dfg.value_lists)
+                .nth(ri)
+                .and_then(|x| x.as_value())
+            else {
+                continue;
+            };
+            let a = func.dfg.resolve_aliases(a);
+            let extra = uses.ordinary.contains(&a)
+                || uses.branch.get(&a).is_some_and(|sites| {
+                    sites.iter().any(|&(b, i, side, d)| {
+                        !(b == p && Some(i) == pt && side == edge && d == r)
+                    })
+                });
+            if !extra {
+                continue;
+            }
+
+            // Direct form: this edge already passes `header +/- K` for
+            // the same header parameter (the post-ivmerge shape).
+            if let ValueDef::Result(di, _) = func.dfg.value_def(a) {
+                if let Some((base, k)) = crate::rebase::const_add(func, di) {
+                    if k != 0
+                        && hparams.get(hi).is_some_and(|&hp| {
+                            func.dfg.resolve_aliases(base) == func.dfg.resolve_aliases(hp)
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // Rotated scan form: the header carries both the cursor and
+            // its already-stepped value. This edge passes the stepped
+            // header param into `r`; `r` forwards it as the next cursor
+            // and recomputes `param + K` for the stepped header param.
+            // Cloning `r` puts that step on the hot edge. Requiring the
+            // two distinct header slots keeps an ordinary one-slot
+            // counted recurrence (whose step is already mergeable) out.
+            if let ValueDef::Param(ah, step_hi) = func.dfg.value_def(a) {
+                if ah != h || step_hi == hi {
+                    continue;
+                }
+                let Some(stepped) = bc
+                    .args(&func.dfg.value_lists)
+                    .nth(step_hi)
+                    .and_then(|x| x.as_value())
+                    .map(|v| func.dfg.resolve_aliases(v))
+                else {
+                    continue;
+                };
+                let ValueDef::Result(di, _) = func.dfg.value_def(stepped) else {
+                    continue;
+                };
+                if func.layout.inst_block(di) != Some(r) {
+                    continue;
+                }
+                if let Some((base, k)) = crate::rebase::const_add(func, di) {
+                    if k != 0 && func.dfg.resolve_aliases(base) == func.dfg.resolve_aliases(rp) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn plain_store(op: Opcode) -> bool {
     matches!(op, Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32)
 }
@@ -859,6 +1018,7 @@ pub fn run_opts(func: &mut Function, prof: &FxHashMap<Block, u64>, opts: Opts) -
         tracing::debug!(target: "pliron::taildup", "taildup: IRREDUCIBLE at entry (fn {})", func.name);
     }
     let mut uses = use_blocks(func, &domtree);
+    let latch_use_info = opts.latch_only.then(|| latch_uses(func));
     let rets: FxHashSet<Block> = func
         .layout
         .blocks()
@@ -937,8 +1097,27 @@ pub fn run_opts(func: &mut Function, prof: &FxHashMap<Block, u64>, opts: Opts) -
             if latch && di == 0 && latches.get(1) == Some(&true) {
                 continue;
             }
-            if opts.latch_only && !latch {
-                continue;
+            if opts.latch_only {
+                if !latch {
+                    continue;
+                }
+                if !profitable_latch(
+                    func,
+                    latch_use_info.as_ref().unwrap(),
+                    &cfg,
+                    &domtree,
+                    p,
+                    r,
+                    &dest,
+                    di,
+                ) {
+                    if pliron_cfg::tracing_on()
+                        && tracing::enabled!(target: "pliron::taildup", tracing::Level::DEBUG)
+                    {
+                        tracing::debug!(target: "pliron::taildup", "taildup: skip {p}->{r} edge {di}: unprofitable-latch (fn {})", func.name);
+                    }
+                    continue;
+                }
             }
             // Brif-edge clones only pay when an arg is a constant the cloned
             // body can fold — otherwise it's pure dispatch-chain duplication.

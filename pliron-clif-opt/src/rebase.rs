@@ -36,7 +36,7 @@ const MAX_DEFS: usize = 64;
 /// `(base, signed K)` for `iadd base, K` / `isub base, K` (signed so
 /// `isub` records `-K`); `isub K, base` and all-const forms do not
 /// match. The const operand must materialize as `iconst`.
-fn const_add(func: &Function, inst: Inst) -> Option<(Value, i64)> {
+pub(crate) fn const_add(func: &Function, inst: Inst) -> Option<(Value, i64)> {
     let (args, is_sub) = match func.dfg.insts[inst] {
         InstructionData::Binary {
             opcode: Opcode::Iadd,

@@ -2645,20 +2645,28 @@ fn s_tailmergep(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
-fn s_taildup(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    // `PLIRON_TAILDUP_LATCH` narrows every ordinary taildup round on
-    // x64 to back-edge isolation. The x64 scan loop needs the clone to
-    // exist before the late recurrence/web cleanups; running it only in
-    // the post-esplit fixpoint clones a latch that later passes merge
-    // back together.
-    let latch = p.target.is_x64() && pliron_cfg::env_is("PLIRON_TAILDUP_LATCH", "1");
-    let k = if latch {
-        taildup::run_latch(&mut p.clctx.func, p.prof)
-    } else {
-        taildup::run(&mut p.clctx.func, p.prof)
-    };
+fn s_taildup_impl(p: &mut Pipe, latch_scan: bool) -> usize {
+    let mut k = taildup::run(&mut p.clctx.func, p.prof);
+    if latch_scan && p.target.is_x64() && pliron_cfg::env_is("PLIRON_TAILDUP_LATCH", "1") {
+        k += taildup::run_latch(&mut p.clctx.func, p.prof);
+    }
     p.stats.dupd += k;
     k
+}
+
+fn s_taildup(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    s_taildup_impl(p, false)
+}
+
+fn s_taildup_scan(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    // `PLIRON_TAILDUP_LATCH` adds one selective x64 back-edge isolation
+    // scan to the late ordinary round; it must not replace the ordinary
+    // round (plain return-tail duplication exposes fib's tail-recursive
+    // shape). taildup3 is late enough for the scan latch to have shrunk
+    // below the candidate cap and still early enough that webmerge and
+    // the recurrence cleanup can use the isolated edge. Keeping this to
+    // one round avoids tripling taildup's compile-time cost.
+    s_taildup_impl(p, true)
 }
 
 // Late fixpoint for the post-egraph run: cloning a merge block into a
@@ -6267,7 +6275,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // shrink under MAX_INSTS after the late folds — clone them last so the
         // loop's hot tail lands on the fallthrough edge instead of a `jmp`
         // per iteration (chars_*/tokenize dispatch).
-        step("taildup3", "", Gate::Flag(FlagId::Taildup), s_taildup).needs(shape::BLOCKS2),
+        step("taildup3", "", Gate::Flag(FlagId::Taildup), s_taildup_scan).needs(shape::BLOCKS2),
         // taildup's per-edge clones leave congruent `iadd`/`isub` args on a
         // shared successor — one more merge round after the last clone step.
         step(
