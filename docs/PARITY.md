@@ -217,14 +217,17 @@ Open on this program:
   (1,122 vs 208), `char::is_contained_in` 39 vs 0 (1,010 vs 193). Two
   causes: search loops that `looprot` and `punroll`'s peel copy eight
   times (memchr, memcmp, `CharSearcher`: `PLIRON_WASM_SMALLFN=120`,
-  opt-in, keeps them rolled: 340 and 116 bytes, a string-search driver
-  1.33x -> 1.14x), and inlining into small callers (the drop glue,
+  default on since 2026-11-30, keeps them rolled: 308 and 85 bytes in
+  the dsa module, a string-search driver 1.33x -> 1.14x), and inlining
+  into small callers (the drop glue,
   `Parser::at`: `PLIRON_INLINE_V8CAP=90`, opt-in, refuses an inline that
   takes a small caller with several call sites and few calls of its own
   past about 115 lean ops, V8's 500 bytes; the driver with both knobs
   1.109 -> 1.042, V8CAP alone 1.324 -> 1.343; kernels geomean 0.927 both
   ways; rapier2d's object: 15 functions drop under 500 bytes, 19 cross
-  over, +2.5% bytes, so the rule trades as well as it fixes).
+  over, +2.5% bytes. The 2026-11-30 omission bench then showed the cap
+  pair costing about 2 MiB of package for no game/dims win, so V8CAP
+  stays opt-in).
   `~/code/dsa/pliron-bench/v8inl.py LLVM.wasm OURS.wasm
   [profiles]` lists the class. The dsa row is
   pending (the dsa tree did not build on 11-17).
@@ -942,7 +945,7 @@ cross-check (the LLVM side must be built from the same dsa HEAD:
 `bench.mjs` refuses otherwise).
 
 1. **N1, the wasm loop-site inline bonus** (in progress 2026-11-17).
-2. **`game_asteroids` 1.39x against LLVM** (2026-11-17: `PLIRON_FCMPFOLD`, `PLIRON_FMUL1`, `PLIRON_UNROLL2` landed opt-in, see "Held-out wasm program"; flip once the dsa row is timed; next lever: inlining nalgebra's products), the worst like-for-like dsa
+2. **`game_asteroids` 1.39x against LLVM** (2026-11-17: `PLIRON_FCMPFOLD`, `PLIRON_FMUL1`, `PLIRON_UNROLL2` landed opt-in; the FP folds flipped default-on on 2026-11-30 after the dsa omission bench; next lever: inlining nalgebra's products), the worst like-for-like dsa
    row (rapier2d's soft-FEM assembly and solve). Profile both sides
    (`~/code/dsa/pliron-bench/prof.sh game_asteroids`, `cmpprof.py`, `hot.sh`), find
    the top functions by self time and what our code does worse there
