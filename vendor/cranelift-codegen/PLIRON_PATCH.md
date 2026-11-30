@@ -2054,7 +2054,7 @@ may-trap store could be removed as dead. `process_inst` now skips both
 for accesses with a trap code. (The `black_box` op no longer depends on
 this on wasm, see `src/wasm.rs` `P::BlackBox`; `read_volatile` does.)
 
-## `PLIRON_FCMPFOLD=1`, `PLIRON_FMUL1=1` (opt-in): float constant rules (2026-11-17)
+## `PLIRON_FCMPFOLD`, `PLIRON_FMUL1` (default on since 2026-11-30, `=0` off): float constant rules (2026-11-17)
 
 `src/opts/pliron.isle` (`fcmpfold`, `fmul1`), `src/opts.rs`
 (`pliron_fcmpfold_on`, `pliron_fmul1_on`, `f32_cmp_fold`,

@@ -48,11 +48,11 @@ fn constant_fcmp_alone_keeps_the_loop() {
 /// Without the fold the late step has no decided trip either.
 #[test]
 fn late_unroll_alone_keeps_the_loop() {
-    assert!(final_brifs(&[("PLIRON_UNROLL2", "1")]) >= 1);
+    assert!(final_brifs(&[("PLIRON_FCMPFOLD", "0"), ("PLIRON_UNROLL2", "1")]) >= 1);
 }
 
-/// The default: `unroll2` on, `fcmpfold` off.
+/// The default: `unroll2` and `fcmpfold` are both on.
 #[test]
-fn default_keeps_the_loops() {
-    assert!(final_brifs(&[]) >= 1);
+fn default_takes_the_gemv_nest_apart() {
+    assert_eq!(final_brifs(&[]), 0);
 }

@@ -1,4 +1,4 @@
-//! `PLIRON_FCMPFOLD=1` and `PLIRON_FMUL1=1` (both opt-in): the egraph
+//! `PLIRON_FCMPFOLD` and `PLIRON_FMUL1` (default on, `=0` off): the egraph
 //! rules of `opts/pliron.isle` (`fcmpfold`, `fmul1`) and the constant
 //! `fcmp` that `jumpthread::eval` (so `unroll`'s trip walk) now decides.
 //! nalgebra's small matrix products need all of it: `gemv` tests

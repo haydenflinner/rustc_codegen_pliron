@@ -682,6 +682,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // the others unchanged; native kernel `varint_postcard` -0.25%; the
     // wasm kernel module is byte-identical. `=0` off.
     "PLIRON_UNROLL2",
+    // 2026-11-30: stock LLVM performs both folds at the Rust surface: a
+    // constant `fcmp` is constant-folded and `x * 1.0` is `x` (the NaN
+    // result keeps a NaN; Rust does not guarantee its payload). The
+    // omission experiment on the dsa wasm program (2026-11-30) has the FP
+    // rules saving both time and size: without them
+    // game_asteroids was 1.129x LLVM vs 1.109x with the full set, and the
+    // package was 34 KiB larger. `=0` off.
+    "PLIRON_FCMPFOLD",
+    "PLIRON_FMUL1",
     // 2026-11-17 (PARITY item 9): `PLIRON_LICM_GTE` on native too (it was
     // on for wasm as `PLIRON_LICM_GTE_WASM`, which still works). Exact
     // counts: regex -57.2k (-0.11%), rust-json and blind-sig within noise,
