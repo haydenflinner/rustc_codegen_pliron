@@ -1165,3 +1165,60 @@ Unit tests `pliron-clif-opt/tests/x64_flagdup.rs` (same-block reuse,
 operand rewrite, intervening flag writer). The lea->add regression
 itself is regalloc-shape-dependent and can't be forced from CLIF —
 pinned by the cmp3 e2e stanza.
+
+## 2026-11-29: re-measure on Windows (backend `3a6ddb89`)
+
+Fresh full-suite run on the Windows box (msvc) after pulling `dfed24b9`
+plus upstream `8f4d10de` (slp store-kill fix, aarch64 fmla encoding,
+vendor-pliron SmallMap build fixes).
+
+**flag_kind ICE (gate blocker).** Every backend compile on
+x86_64-pc-windows-msvc ICE'd in `vcode.rs` emit: the vendored x64
+`flag_kind` (FLAGDUP) unwraps `to_real_reg()` on cmp/test operand regs,
+but TAILDUP's `td_items` pre-pass scans `self.insts` *before*
+`apply_allocs` rewrites vregs — aarch64 never hit it because
+`flag_kind` is a trait method defaulting to `Other` there, only x64
+overrides it. The panic also exposed that a pooled-worker panic in
+`pliron_clif_lower`'s `fn_pool` deadlocks rustc instead of propagating
+(the emit-time panic prints, then every thread waits). Fix: a sentinel
+`PReg::new(PReg::MAX, RegClass::Int)` for non-real operands — the
+pre-pass only reads the `Cmp` discriminant, and emit-path call sites
+always see real regs (`GprMem::Gpr` fields get Reg-constraint
+allocations, never stack slots), so dedup keys are unaffected.
+
+**Suite state.** `cargo test` all green after: plirun example updated
+for the inliner's `Mode` struct; `clif-check`'s `backend_isa` falls
+back to `Triple::host()` with `coff` TLS on windows; seven
+pliron-clif-opt tests that hardcode the aarch64 ISA got the sibling
+`cfg(target_arch)` gate. `harness/gate.py`: 139 jobs green.
+
+**Stanza/platform fixes in test.sh** (`3a6ddb89`): python selection
+(`python3` resolves to the Store-alias stub here; probe `python3`,
+`python`, `py` by running `-c pass`); `nm` → `llvm-nm`; xcguhome counts
+`work` defs across `--emit obj` per-CGU objects (PEs have no symbol
+table); xfactsplugin skips the thin-LTO link on windows-msvc (no `-r`
+link); evictspan is aarch64-CLIF only (`apple_aarch64` sig); loopalign
+tolerates the `cond_fallthrough` head exclusion (verified by a
+`PLIRON_PLACE=0` leg — pads still emit); inlinelean needs
+`PLIRON_INLINE_LEANCOST_PCT=40` on Windows (the fixture mul is ~30.2%
+lean here, just over the default 30); inlinerecx's `defaulted` sites
+reject on score/ineligible before `rec-chain` is consulted (accept
+count check kept, rec-chain grep skipped on Windows); sretnosync and
+edgemerge got `not(pliron_stock_seh)` gates around their catch_unwind
+legs with a Windows-pinned checksum/expected file.
+
+**Parity card 2026-11-29** (`harness/parity.py`, no COR leg): **93**
+overall — SPD 104 (native geomean **0.991** over 19 kernels, wasm
+**0.891** over 16), CMP 110 (0.874 over 5 inputs), MEM 65 (1.626 RSS),
+SIZ 62 (1.693; wasm module 1.60 = 152 vs 95 KiB), STK 93 (**1.106**,
+regex-syntax 333 shared fns). Against the last x86-64 card: STK 1.218
+→ 1.106, native ~1.09 → 0.991, wasm ~1.01 → 0.891. Native worst:
+tokenize 1.12, hashmap 1.15, chars_ascii 1.21; native best:
+contains_rng 0.66. Wasm `iterw` 0.51 / `matmul` 0.49 / `parse_only`
+0.76 (V8 inlining shape wins). `tokenize` regressed vs the ~0.93
+follow-up — worth a look on the next pass.
+
+**Still open:** the `fn_pool` panic deadlock (pooled-worker panic hangs
+rustc rather than propagating) — latent, no longer triggered since the
+flag_kind fix; `bench/run.sh:93` empty-command noise when no benchstat
+binary exists (cosmetic, parity.py parses the raw txt medians).

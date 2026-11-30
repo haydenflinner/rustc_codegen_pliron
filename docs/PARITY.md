@@ -62,7 +62,7 @@ nightly-2026-10-22.
 
 Correctness inputs: crates tier 1 run in the default `--deps stock` mode
 (the crates' own code only); the UI input is the 2026-10-27 stage-2
-self-host run. x86-64 was last measured 2026-10-22. The fuzz suite did
+self-host run. x86-64 was last measured 2026-11-29. The fuzz suite did
 not run for this card (no rustlantis generator on the machine).
 
 What moved since the 2026-11-13 card: SPD 0.962 -> 0.897, wasm 1.019
@@ -617,6 +617,17 @@ in the scoreboard and in the linked history files.
   fastcall-lane args; was 1.556 after honest `__chkstk`/probe
   accounting). Session log: `history/x64-notes.md` "Windows x64
   session".
+  **2026-11-29 full-suite re-run on the same box** (backend
+  `3a6ddb89`): card **93** (no COR leg) — SPD 104 (native geomean
+  **0.991** over 19 kernels, wasm **0.891** over 16), CMP 110 (0.874),
+  MEM 65 (1.626), SIZ 62 (1.693; wasm module 1.60 = 152 vs 95 KiB),
+  STK **1.106** (1.218 →). Native worst: `tokenize` 1.12, `hashmap`
+  1.15, `chars_ascii` 1.21; best `contains_rng` 0.66. Wasm `iterw`
+  0.51 / `matmul` 0.49 / `parse_only` 0.76 (V8 inlining-shape wins).
+  The run first needed the x64 emit `flag_kind` fix: TAILDUP's
+  pre-pass scans the still-vreg stream and `to_real_reg()` unwrapped
+  on every cmp/test — a panic aarch64 never saw (`flag_kind` defaults
+  to `Other` there). Notes: `history/x64-notes.md` "2026-11-29".
   2026-12 follow-ups on the same box: `tokenize` ~**0.91** (faster
   than LLVM — `ASSUMENN` seeds the cursor's nonnull through
   `assume(!ptr.is_null())`'s `xor`-peeled form, killing the
