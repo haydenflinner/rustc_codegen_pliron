@@ -1668,7 +1668,7 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     its end test, with an `add; b` latch (a plain "skip if read every
     trip" rule kept that latch: +109k executed jumps).
     x86-64 skips the hoist entirely unless `PLIRON_BUMPHOIST=1` is set
-    explicitly (2026-12-04): the pass exists to expose the aarch64
+    explicitly (2026-11-30): the pass exists to expose the aarch64
     post-index fusion, x64 has no post-index addressing mode, and the
     hoisted bump only costs a remat `sub` in every other block that reads
     the base. Measured with callgrind exact instruction counts on
