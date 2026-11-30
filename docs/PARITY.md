@@ -930,10 +930,17 @@ in the scoreboard and in the linked history files.
 ### Correctness
 
 - **windows-msvc catch.** With stock std, `catch_unwind` in pliron-built
-  code cannot catch a real SEH throw; EH is emulated and works only when
-  std is backend-built. Design for real SEH catch:
-  [`seh-design.md`](seh-design.md) (opt-in `PLIRON_SEH=1`, untested at
-  runtime).
+  code cannot catch a real SEH throw unless built `PLIRON_SEH=1`; EH is
+  emulated and works only when std is backend-built. Design for real
+  SEH catch: [`seh-design.md`](seh-design.md) (opt-in `PLIRON_SEH=1`).
+  Validated on Windows 2026-11-30: `unwind`, `unwindmem`, `unwindstd`
+  and `invokeblk` all pass under `PLIRON_SEH=1` with stock std —
+  needed the `keep_tail_trap` vendored-Cranelift fix (a
+  `PLIRON_NORETUDF`-dropped `ud2` left a call's return PC exactly at a
+  `.pdata` `EndAddress`, so `RtlLookupFunctionEntry` missed the frame
+  and the OS unwind derailed into a `ud2` loop). Remaining before
+  default-on: the same validation on aarch64-windows plus a bake
+  period.
 - **IPO on `xcgu` copies vs the wasm linker's name fold.**
   `pliron-wasm-ld` folds same-named bodies across objects and keeps the
   smallest, which is sound only if every copy keeps the generic
@@ -2230,9 +2237,10 @@ Ranked by expected card gain per effort. Each item links its evidence.
    9 hits / 806 lookups on regex-syntax with `codegen-units=8` (~1%) —
    its value is confined to crates whose generics duplicate across CGUs.
 10. **Correctness debt**: real SEH catch on windows-msvc (opt-in
-   `PLIRON_SEH=1` since 2026-11-17, tables checked on cross-built
-   objects, needs a Windows run before it can go default:
-   `seh-design.md` "Status"); audit
+   `PLIRON_SEH=1` since 2026-11-17; validated at runtime on
+   x86-64-windows 2026-11-30 — `unwind`/`unwindmem`/`unwindstd`/
+   `invokeblk` all pass — pending aarch64-windows coverage and a bake
+   period before default-on: `seh-design.md` "Status"); audit
    callee-side IPO on `xcgu` copies for wasm; serialize the remaining
    fact tables in the corpus header.
 11. **Re-measure x86-64** (Windows and Linux), native and CubeCL.

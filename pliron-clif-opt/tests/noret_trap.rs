@@ -1,11 +1,13 @@
 //! `TrapCode::NORETURN_CALL` (`PLIRON_NORETTRAP=1` lowering): the trap after
 //! a call that cannot return is dropped at emission — when code follows
-//! it, and, under `PLIRON_NORETUDF=1` (default), at a function end too —
-//! while an ordinary trap (`user2`, a may-return callee) is kept.
+//! it, and, under `PLIRON_NORETUDF=1` (default) on non-Windows targets, at
+//! a function end too — while an ordinary trap (`user2`, a may-return
+//! callee) is kept.
 //! A `try_call` whose continuation is such a lone trap emits nothing after
 //! the call, and its dead continuation block emits nothing either.
 //!
-//! Compiles for the host ISA and reads the trap and call-site records.
+//! Compiles for the host ISA (or a pinned triple where the assertion is
+//! OS-specific) and reads the trap and call-site records.
 //! On an Apple-silicon Mac the x86-64 leg runs under Rosetta:
 //! `cargo test --target x86_64-apple-darwin -p pliron-clif-opt --test noret_trap`.
 
@@ -35,9 +37,13 @@ impl Out {
 }
 
 fn compile(src: &str) -> Out {
+    compile_for(src, target_lexicon::Triple::host())
+}
+
+fn compile_for(src: &str, triple: target_lexicon::Triple) -> Out {
     let mut fb = settings::builder();
     fb.set("opt_level", "speed").unwrap();
-    let isa = isa::lookup(target_lexicon::Triple::host())
+    let isa = isa::lookup(triple)
         .unwrap()
         .finish(settings::Flags::new(fb))
         .unwrap();
@@ -94,9 +100,17 @@ block6:
 fn noreturn_trap_dropped_when_code_follows() {
     let o = compile(&three_sites("user250"));
     let n = o.count(TrapCode::NORETURN_CALL);
-    // Under `PLIRON_NORETUDF` (default on) every one drops, the
-    // function-end one included.
-    assert_eq!(n, 0, "{} NORETURN_CALL traps kept: {:?}", n, o.traps);
+    // Under `PLIRON_NORETUDF` (default on) every one drops on
+    // non-Windows, the function-end one included. On Windows the trap
+    // ending the emitted function stays so the `.pdata` range covers
+    // the call's return address.
+    if cfg!(windows) {
+        assert_eq!(n, 1, "{} NORETURN_CALL traps kept: {:?}", n, o.traps);
+        assert_eq!(o.after_call(TrapCode::NORETURN_CALL), 1, "{:?}", o.traps);
+        assert!(o.ret_addrs.iter().all(|&r| r < o.len), "{:?}", o.ret_addrs);
+    } else {
+        assert_eq!(n, 0, "{} NORETURN_CALL traps kept: {:?}", n, o.traps);
+    }
     assert_eq!(o.ret_addrs.len(), 3);
 }
 
@@ -111,9 +125,10 @@ fn ordinary_trap_after_call_kept() {
 
 #[test]
 fn noreturn_trap_dropped_at_function_end() {
-    // `PLIRON_NORETUDF` default: unwind lookups use `ret_addr - 1`, so
-    // the `bl`'s own address still resolves to this frame.
-    let o = compile(
+    // `PLIRON_NORETUDF` default on a non-Windows target: unwind lookups
+    // use `ret_addr - 1`, so the call's own address still resolves to
+    // this frame.
+    let o = compile_for(
         "function %f(i32) {
     sig0 = (i32)
     fn0 = %die sig0
@@ -121,8 +136,39 @@ block0(v0: i32):
     call fn0(v0)
     trap user250
 }",
+        "x86_64-unknown-linux-gnu".parse().unwrap(),
     );
     assert_eq!(o.count(TrapCode::NORETURN_CALL), 0, "{:?}", o.traps);
+}
+
+#[test]
+// r[verify clif.vendor.noretudf.win]
+fn noreturn_trap_kept_at_function_end_windows() {
+    // Windows `RtlLookupFunctionEntry` matches the raw return PC against
+    // `[begin, end)` — no `ret_addr - 1`. A call at a function's end must
+    // keep a byte after it or the frame resolves to nothing and the
+    // OS unwind derails.
+    let o = compile_for(
+        "function %f(i32) {
+    sig0 = (i32)
+    fn0 = %die sig0
+block0(v0: i32):
+    call fn0(v0)
+    trap user250
+}",
+        "x86_64-pc-windows-msvc".parse().unwrap(),
+    );
+    assert_eq!(o.count(TrapCode::NORETURN_CALL), 1, "{:?}", o.traps);
+    assert_eq!(
+        o.after_call(TrapCode::NORETURN_CALL),
+        1,
+        "{:?} / {:?}",
+        o.traps,
+        o.ret_addrs
+    );
+    // The kept byte pushes the function end past the return address:
+    // `[begin, end)` covers it.
+    assert!(o.ret_addrs.iter().all(|&r| r < o.len), "{:?}", o.ret_addrs);
 }
 
 #[test]

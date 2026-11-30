@@ -247,6 +247,15 @@ pub struct VCode<I: VCodeInst> {
     pub(crate) sigs: SigSet,
 
     log2_min_function_alignment: u8,
+
+    /// PLIRON: set for targets whose unwind lookup is `ret_addr`-exact
+    /// (Windows `.pdata`: `BeginAddress <= ControlPc < EndAddress`, not
+    /// `ret_addr - 1` as DWARF consumers do). A call at the function's
+    /// very end must keep a following byte (the `NORETURN_CALL` trap) or
+    /// its return address lands one byte past `EndAddress` and
+    /// `RtlLookupFunctionEntry` misses the entry entirely, derailing the
+    /// stack walk.
+    pub keep_tail_trap: bool,
 }
 
 std::thread_local! {
@@ -1741,6 +1750,7 @@ impl<I: VCodeInst> VCode<I> {
             constants,
             debug_value_labels: vec![],
             log2_min_function_alignment,
+            keep_tail_trap: false,
         }
     }
 
@@ -4694,15 +4704,22 @@ impl<I: VCodeInst> VCode<I> {
                         // PLIRON: drop a `NORETURN_CALL` trap that sits at
                         // the return address of the call just before it
                         // (no regalloc edit, pad or island in between),
-                        // as LLVM's `NoTrapAfterNoreturn` does. The last
-                        // block keeps it so the return address stays
-                        // inside the function, unless `PLIRON_NORETUDF=1`
-                        // drops it too: unwinders look up call sites at
-                        // `ret_addr - 1`, which still lands on the `bl`.
+                        // as LLVM's `NoTrapAfterNoreturn` does. When code
+                        // follows, the return address lands inside the
+                        // next block either way. The last block keeps it
+                        // so the return address stays inside the function,
+                        // unless `PLIRON_NORETUDF=1` drops it too: DWARF
+                        // unwinders look up call sites at `ret_addr - 1`,
+                        // which still lands on the `bl`. `keep_tail_trap`
+                        // targets (Windows `.pdata`) look up
+                        // `begin <= ControlPc < end` instead and always
+                        // keep it — a call at the very end leaves its
+                        // return address outside the RUNTIME_FUNCTION.
                         static NORETUDF: std::sync::OnceLock<bool> =
                             std::sync::OnceLock::new();
                         if (code_follows
-                            || *NORETUDF.get_or_init(|| pliron_mode("PLIRON_NORETUDF", 1) != 0))
+                            || (*NORETUDF.get_or_init(|| pliron_mode("PLIRON_NORETUDF", 1) != 0)
+                                && !self.keep_tail_trap))
                             && self.insts[iix.index()].trap_code()
                                 == Some(crate::ir::TrapCode::NORETURN_CALL)
                             && iix.index() > brange.start
@@ -5403,6 +5420,17 @@ impl<I: VCodeInst> VCode<I> {
 
         // Store metadata about frame layout in the MachBuffer.
         buffer.set_frame_layout(self.abi.frame_slot_metadata());
+
+        // PLIRON: on `keep_tail_trap` targets the function may not end at
+        // a call's return address — the `.pdata` entry must contain it.
+        // Whichever elision (dead blocks, `code_follows` trap drops)
+        // emptied the tail, append the trap opcode so `EndAddress` covers
+        // the return address.
+        if self.keep_tail_trap
+            && buffer.last_call_ret_addr() == Some(buffer.cur_offset())
+        {
+            buffer.put_data(I::TRAP_OPCODE);
+        }
 
         let ti = std::time::Instant::now();
         let buf = buffer.finish(&self.constants, ctrl_plane);

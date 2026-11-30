@@ -35,10 +35,19 @@ semantics, fine for Rust.
 
 ## Pieces
 
-Status (2026-11-17): pieces 1-4 are implemented behind `PLIRON_SEH=1`
-(opt-in, windows-msvc x64 only) and checked statically on cross-compiled
-objects (`--features cross-x86`, see `platforms.md`); **no runtime test
-yet** (no Windows box or wine on the dev machine). Piece 5 waits on one.
+Status (2026-11-30): pieces 1-4 are implemented behind `PLIRON_SEH=1`
+(opt-in, windows-msvc x64 only) and **validated at runtime on
+x86-64-windows**: `tests/unwind`, `unwindmem`, `unwindstd` and
+`invokeblk` all pass against stock std without the `pliron_stock_seh`
+skip-cfg — `catch_unwind` catches a real stock-std SEH throw with
+correct drops and payload. That surfaced one vendored-Cranelift bug,
+now fixed: `PLIRON_NORETUDF` dropped the `ud2` after a call ending a
+function, leaving its return PC exactly at the `.pdata`
+`EndAddress` (exclusive) — `RtlLookupFunctionEntry` missed the frame,
+the OS unwind derailed into a `ud2` loop and the personality was never
+invoked. `VCode::keep_tail_trap` (Windows triples) keeps the tail
+trap. Remaining before default-on: aarch64-windows coverage and a
+bake period. Piece 5 (default-on) is otherwise unblocked.
 What landed, and where it departs from the plan below:
 
 - The personality is built in pliron IR in `codegen_allocator`

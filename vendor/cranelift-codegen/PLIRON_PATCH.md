@@ -978,12 +978,23 @@ the sum; plain `ushr` lowering zero-extends first. They now require
       `machine_code_cfg_info`.
     `PLIRON_NORETUDF` (default on; `=0` off) additionally drops the
     last-block `NORETURN_CALL` trap: the call's return address then
-    points past the function, but unwind lookups use `ret_addr - 1`,
-    which still lands on the `bl` (LLVM emits no trap there either).
+    points past the function, but DWARF unwind lookups use
+    `ret_addr - 1`, which still lands on the `bl` (LLVM emits no trap
+    there either). Not on Windows: `RUNTIME_FUNCTION::EndAddress` is
+    exclusive and `RtlLookupFunctionEntry` matches the raw return PC
+    against `[begin, end)`, so a call ending a function resolves to no
+    entry, the frame is treated as a leaf and the OS unwind derails
+    (observed: a multi-frame `catch_unwind` dispatch looped on a `ud2`
+    and the personality was never invoked). `VCode::keep_tail_trap`
+    (set from the triple in `machinst::compile::compile`) keeps the
+    last-block trap and, after the emit loop, appends `TRAP_OPCODE`
+    whenever the buffer still ends at a call's return address (e.g.
+    `continuation_elide` followed by only dead/zero-byte blocks).
     −1.1 KB and −323 `udf`s on regex-syntax. Covered by `optin:` gate
     runs of `noret`, `unwind` and `unwindstd`.
     Tests: `pliron-clif-opt/tests/noret_trap.rs` (trap and call-site
-    records; x86-64 under Rosetta with `--target x86_64-apple-darwin`).
+    records, incl. the pinned-windows-triple tail-keep case; x86-64
+    under Rosetta with `--target x86_64-apple-darwin`).
 
 66. Egraph elaboration: loop stack by loop nest (`PLIRON_ELABLOOPS=1`,
     opt-in; `src/egraph/elaborate.rs`, `Elaborator::start_block`). The

@@ -1393,9 +1393,21 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 let isz = cx.type_isize();
                 let i8t = cx.type_i8();
                 let a1 = rustc_abi::Align::ONE;
+                let one_u32 = bx.const_uint(i32t, 1);
                 let rec = bx.get_param(0);
                 let est = bx.get_param(1);
                 let dc = bx.get_param(3);
+                if pliron_cfg::env_is("PLIRON_SEH_DECLINE", "1") {
+                    bx.ret(bx.const_uint(i32t, 0));
+                }
+                if pliron_cfg::env_is("PLIRON_SEH_TRACE", "1") {
+                    {
+                        let two = bx.const_uint(i32t, 2);
+                        let ch = bx.alloca(rustc_abi::Size::from_bytes(4), rustc_abi::Align::ONE);
+                        bx.store(bx.const_uint(i32t, 62), ch, rustc_abi::Align::ONE);
+                        bx.call_sym("_write", i32t, &[two, ch, one_u32]);
+                    }
+                }
                 let decline = bx.append_sibling_block("decline");
                 let fla = bx.gep(i8t, rec, &[bx.const_uint(isz, 4)]);
                 let fl = bx.load(i32t, fla, a1);
@@ -1470,6 +1482,14 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 let ctx = bx.load(ptr, ctxp, a1);
                 let histp = bx.gep(i8t, dc, &[bx.const_uint(isz, 64)]);
                 let hist = bx.load(ptr, histp, a1);
+                if pliron_cfg::env_is("PLIRON_SEH_TRACE", "1") {
+                    {
+                        let two = bx.const_uint(i32t, 2);
+                        let ch = bx.alloca(rustc_abi::Size::from_bytes(4), rustc_abi::Align::ONE);
+                        bx.store(bx.const_uint(i32t, 72), ch, rustc_abi::Align::ONE);
+                        bx.call_sym("_write", i32t, &[two, ch, one_u32]);
+                    }
+                }
                 bx.call_sym("RtlUnwindEx", cx.type_void(), &[est, tip, rec, buf, ctx, hist]);
                 bx.ret(bx.const_uint(i32t, 1));
                 bx.switch_to_block(next);
@@ -1479,6 +1499,14 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 bx.store(n1, nv, a1);
                 bx.br(scan);
                 bx.switch_to_block(decline);
+                if pliron_cfg::env_is("PLIRON_SEH_TRACE", "1") {
+                    {
+                        let two = bx.const_uint(i32t, 2);
+                        let ch = bx.alloca(rustc_abi::Size::from_bytes(4), rustc_abi::Align::ONE);
+                        bx.store(bx.const_uint(i32t, 46), ch, rustc_abi::Align::ONE);
+                        bx.call_sym("_write", i32t, &[two, ch, one_u32]);
+                    }
+                }
                 bx.ret(bx.const_uint(i32t, 1));
             }
         }

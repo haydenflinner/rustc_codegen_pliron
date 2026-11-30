@@ -1,7 +1,8 @@
-//! `PLIRON_NORETUDF=1`: the `NORETURN_CALL` trap ending a function drops
-//! too — unwind lookups use `ret_addr - 1`, which still lands on the
-//! call. Own test binary: the flag caches in a `OnceLock` at first
-//! emission, so the env var must be set before any other test compiles.
+//! `PLIRON_NORETUDF=1`: on non-Windows targets the `NORETURN_CALL` trap
+//! ending a function drops too — unwind lookups use `ret_addr - 1`,
+//! which still lands on the call. Own test binary: the flag caches in a
+//! `OnceLock` at first emission, so the env var must be set before any
+//! other test compiles.
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::TrapCode;
@@ -15,7 +16,8 @@ fn noreturn_trap_dropped_at_function_end() {
     unsafe { std::env::set_var("PLIRON_NORETUDF", "1") };
     let mut fb = settings::builder();
     fb.set("opt_level", "speed").unwrap();
-    let isa = isa::lookup(target_lexicon::Triple::host())
+    // The drop only applies off Windows (`.pdata` needs the tail byte).
+    let isa = isa::lookup("x86_64-unknown-linux-gnu".parse().unwrap())
         .unwrap()
         .finish(settings::Flags::new(fb))
         .unwrap();
