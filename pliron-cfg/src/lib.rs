@@ -777,6 +777,20 @@ pub const DEFAULT_ON: &[&str] = &[
 /// the same way `env_is` sees `DEFAULT_ON`. Kill switch for a cap is
 /// usually `=0` (off).
 pub const DEFAULT_VALUES: &[(&str, &str)] = &[
+    // 2026-11-30: after `PLIRON_UNROLL2` (already default), a late bunroll
+    // round that admits loops containing loops (body cap 256, block cap 32,
+    // up to 3 outermost-first rounds), so nests whose inner bounds become
+    // constant in each outer copy flatten. wasm evidence (dsa omission
+    // study): game_asteroids +5.4%, vm_mandelbrot +2.5%, live_page +1.8%
+    // slower when omitted; marginal module cost +113 KB of 39 MB (+0.29%)
+    // at HEAD defaults, concentrated in rapier2d/literate-wasm — 201 of 236
+    // crates byte-identical. Native held-out: runtime neutral on all seven
+    // programs (idle-controlled interleaved), byte-identical outputs, text
+    // size worst +0.73% (pulldown-cmark, one function), compile time/RSS
+    // unchanged on syn/regex/kernels; biggest-crate peak RSS on the dsa
+    // build bounded (+1.4 GB of an 8.1 GB baseline worst case, no nonlinear
+    // blowup). Study: target/bunroll-study-report.md. `=0` off.
+    ("PLIRON_UNROLL2_BUNROLL", "256"),
     // 2026-11-27: a pad of 2+ instructions ahead of a block starts with a
     // jump over it (vendored vcode.rs): the nops keep the head's alignment
     // but stop executing on the fallthrough entry. Count-safe by
