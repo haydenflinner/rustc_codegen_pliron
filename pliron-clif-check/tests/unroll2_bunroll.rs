@@ -122,7 +122,8 @@ fn the_nest_is_taken_apart() {
 
 #[test]
 fn without_the_late_bunroll_the_nest_stays() {
-    let (loops, bad) = run(&[("PLIRON_UNROLL2", "1")]);
+    // Explicit 0: the knob is a valued default now, so env-absence means on.
+    let (loops, bad) = run(&[("PLIRON_UNROLL2", "1"), ("PLIRON_UNROLL2_BUNROLL", "0")]);
     assert_eq!(bad, 0);
     assert!(loops >= 2, "{loops} back edges");
 }
