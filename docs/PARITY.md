@@ -707,6 +707,20 @@ in the scoreboard and in the linked history files.
   remaining chars_ascii gap is the shared increment: x64 emits
   `lea`+`mov` where LLVM uses destructive `inc`, because the UTF-8
   slow path also reads the stepped cursor.
+  Later the same day: **sortw is at parity on x64** — exact x0.997
+  I/op (96.16M vs LLVM 96.45M). The x1.149 control above is stale:
+  one-knob bisects prove `ldrot` adjacent-pair rotation (default-on
+  native) is what fixed it (`PLIRON_LDROT_PAIRN=0 PLIRON_LDROT_PAIR=0`
+  reproduces x1.149 exactly; `PLIRON_BUNROLL=0` and
+  `PLIRON_TAILDUP_LATCH=0` change nothing) — insertion-sort shift
+  loops are adjacent load/store pair copies. The queued bump-fold
+  follow-up measured a documented no-op: the fold is architecturally
+  downstream of the hoist (no header bump copy exists without it, even
+  in the unrotated shape), so the per-phase knobs
+  (`PLIRON_BUMPHOIST_HOIST/_FOLD/_REMAT`) landed behavior-preserving
+  with x64 all-off (`target/x64misc-report.md`). Remaining exact-count
+  x64 laggards: arrayvec x1.206 (items (b) and (d) above), tokenize
+  x1.047, chars_ascii x1.125.
   2026-11-30 arrayvec follow-up (currently opt-in pending final gate):
   exact power-of-two-step trips delete the dead residual scan, cmpcancel's
   descale experiment compares the `i32` len directly instead of its
