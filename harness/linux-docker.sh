@@ -57,7 +57,7 @@ ensure_image() {
   docker build --platform linux/amd64 -t "$IMAGE" - <<'EOF'
 FROM --platform=linux/amd64 debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates gcc g++ binutils git python3 procps xz-utils file time \
+    curl ca-certificates gcc g++ binutils git python3 procps xz-utils file time nodejs \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh \
@@ -65,7 +65,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh 
     && rm /tmp/rustup.sh
 RUN rustup toolchain install nightly-2026-10-22 --profile minimal \
     --component rustc-dev,rust-src,llvm-tools-preview \
-    && rustup default nightly-2026-10-22
+    && rustup default nightly-2026-10-22 \
+    && rustup target add wasm32-unknown-unknown
 RUN rustc --version && rustc --print target-list | grep -x x86_64-unknown-linux-gnu
 EOF
 }
