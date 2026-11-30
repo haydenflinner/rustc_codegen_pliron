@@ -88,3 +88,56 @@ fn every_latch_takes_the_test() {
         panic!("{m}\n{}", after.display());
     }
 }
+
+/// `Chars::next`'s scan shape: the header speculatively computes the
+/// cursor step used by several decode-width latches. That one cheap
+/// recurrence must not block multi-latch rotation.
+const STEPPED_SCAN: &str = "function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iadd v0, v1
+    jump block1(v0, v2)
+block1(v4: i64, v5: i64):
+    v6 = icmp eq v4, v3
+    v8 = iconst.i64 1
+    v9 = iadd v4, v8
+    brif v6, block9(v5), block2
+block2:
+    v7 = uload8.i64 notrap v4
+    v10 = iconst.i64 32
+    v11 = bor v7, v10
+    v12 = iconst.i64 97
+    v13 = isub v11, v12
+    v14 = iconst.i64 26
+    v15 = icmp ult v13, v14
+    brif v15, block3, block4
+block3:
+    v16 = iconst.i64 31
+    v17 = band v7, v16
+    jump block1(v9, v17)
+block4:
+    v18 = iconst.i64 48
+    v19 = icmp ult v7, v18
+    brif v19, block5, block6
+block5:
+    v20 = iconst.i64 7
+    v21 = band v7, v20
+    jump block1(v9, v21)
+block6:
+    v22 = iconst.i64 -1
+    jump block1(v9, v22)
+block9(v30: i64):
+    return v30
+}";
+
+#[test]
+fn multi_latch_rotation_allows_the_constant_cursor_step() {
+    let (before, after, k) = rotate(STEPPED_SCAN);
+    assert_eq!(k, 1, "scan step kept the loop unrotated:\n{}", after.display());
+    assert_eq!(jumps_to_header(&before), 4);
+    assert_eq!(jumps_to_header(&after), 1, "latch left jumping to the header:\n{}", after.display());
+    let cfg = Config { trials: 64, ..Config::default() };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("{m}\n{}", after.display());
+    }
+}

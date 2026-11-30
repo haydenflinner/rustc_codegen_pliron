@@ -8,7 +8,7 @@
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::CondCode;
-use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Value};
+use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Value};
 use cranelift_codegen::loop_analysis::LoopAnalysis;
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -422,6 +422,36 @@ fn multi_max() -> usize {
     pliron_cfg::env_get("PLIRON_LOOPROT_MULTI").and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 
+/// A header-computed value cheap enough to reproduce in every latch of a
+/// multi-latch rotation: a constant, or the loop cursor's constant-step
+/// recurrence (`cursor +/- K`). Anything larger can carry real loop state
+/// through successor params and is left unrotated.
+fn cheap_multi_liveout(func: &Function, h: Block, v: Value) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    let Some(i) = func.dfg.value_def(v).inst() else {
+        return false;
+    };
+    if func.layout.inst_block(i) != Some(h) {
+        return false;
+    }
+    match func.dfg.insts[i] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, .. } => true,
+        InstructionData::Binary { opcode: op @ (Opcode::Iadd | Opcode::Isub), args } => {
+            let hparam = |x: Value| {
+                matches!(func.dfg.value_def(func.dfg.resolve_aliases(x)), cranelift_codegen::ir::ValueDef::Param(b, _) if b == h)
+            };
+            let konst = |x: Value| {
+                func.dfg
+                    .value_def(func.dfg.resolve_aliases(x))
+                    .inst()
+                    .is_some_and(|d| matches!(func.dfg.insts[d], InstructionData::UnaryImm { opcode: Opcode::Iconst, .. }))
+            };
+            (hparam(args[0]) && konst(args[1])) || (op == Opcode::Iadd && hparam(args[1]) && konst(args[0]))
+        }
+        _ => false,
+    }
+}
+
 fn resolved_args(func: &Function, i: Inst) -> Vec<Value> {
     func.dfg
         .inst_values(i)
@@ -486,13 +516,17 @@ fn rotate(
     }
 
     // Several latches (`PLIRON_LOOPROT_MULTI`): only a header that is the
-    // exit test. A value it computes and the loop reads past it (brotli's
-    // `is_mostly_utf8` keeps its accumulator `size_utf8 += n` there) would
-    // be recomputed in every latch and carried into the successors as a
-    // block parameter from each copy: compression +0.49%.
+    // exit test. A value it computes and the loop reads past it becomes a
+    // successor parameter merged across every latch copy. That is a bad
+    // trade for arbitrary header work (brotli's `is_mostly_utf8` keeps its
+    // accumulator `size_utf8 += n` there: compression +0.49%), but the
+    // common scan-loop step is different: `cursor + K` and its constant are
+    // one cheap recurrence computation, exactly one latch executes per
+    // trip, and rotation removes the unconditional back-edge jump. Allow
+    // only that rematerializable recurrence shape.
     if ls.len() > 1 {
         let params: FxHashSet<Value> = func.dfg.block_params(h).iter().map(|&v| func.dfg.resolve_aliases(v)).collect();
-        if need.iter().flatten().any(|v| !params.contains(v)) {
+        if need.iter().flatten().any(|v| !params.contains(v) && !cheap_multi_liveout(func, h, *v)) {
             if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::looprot", tracing::Level::DEBUG) {
                 tracing::debug!(target: "pliron::looprot", "looprot {h}: bail multi-latch header value live out");
             }

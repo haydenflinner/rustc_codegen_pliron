@@ -696,6 +696,16 @@ in the scoreboard and in the linked history files.
   item (c) is closed; item (b) (len scaled to bytes for the unrolled
   compare cascade) and item (d) (LLVM exploits the ≤8 trip bound to
   delete the residual loop) remain.
+  Follow-up the same day: `ovkill2` folds the constant branches it
+  creates, and multi-latch `looprot` admits a constant-step cursor
+  recurrence while still refusing arbitrary header liveouts. The UTF-8
+  scan loop in `chars_ascii` rotates: exact x64 I/op **x1.250 →
+  x1.125** (LLVM 24.002M, pliron 27.002M). Exact-count controls are
+  unchanged (hashmap x1.041, sortw x1.149, tokenize x1.047, sieve
+  x0.873, strwork x1.024, chars_alpha x0.952, fib x0.993). The
+  remaining chars_ascii gap is the shared increment: x64 emits
+  `lea`+`mov` where LLVM uses destructive `inc`, because the UTF-8
+  slow path also reads the stepped cursor.
 - **CubeCL kernels**: f16 GEMM is the largest gap (per-leaf widen and
   narrow where LLVM keeps packed ops); x86-64 not run.
   [`cubecl-burn.md`](cubecl-burn.md#what-is-next).

@@ -3425,7 +3425,35 @@ fn s_csweep2(p: &mut Pipe, _an: &mut Analysis) -> usize {
 fn s_ovkill2(p: &mut Pipe, an: &mut Analysis) -> usize {
     let cfg = an.cfg(&p.clctx.func);
     let k = clifpeep::ovkill(&mut p.clctx.func, cfg);
-    if k > 0 && p.dump {
+    if k > 0 {
+        // A bound-decided check often leaves `brif` on a constant
+        // (`Chars::next`'s dead None arm). Fold those edges now when one is
+        // on a loop back edge: looprot2 otherwise sees the dead exit arms as
+        // extra predecessors and refuses the multi-latch scan-loop rotation.
+        // Leave unrelated constant branches for the usual threading cleanup;
+        // folding them here perturbs edgehoist's late block shapes.
+        let exposes_rot = !pliron_cfg::env_is("PLIRON_OVKILL2_FOLD", "0") && {
+            let (_, dt) = an.cfg_dt(&p.clctx.func);
+            p.clctx.func.layout.blocks().any(|b| {
+                let Some(t) = p.clctx.func.layout.last_inst(b) else {
+                    return false;
+                };
+                let InstructionData::Brif { arg, blocks, .. } = p.clctx.func.dfg.insts[t] else {
+                    return false;
+                };
+                let k = p.clctx.func.dfg.value_def(p.clctx.func.dfg.resolve_aliases(arg)).inst().is_some_and(|d| {
+                    matches!(p.clctx.func.dfg.insts[d], InstructionData::UnaryImm { opcode: Opcode::Iconst, .. })
+                });
+                k && blocks.iter().any(|c| {
+                    dt.block_dominates(c.block(&p.clctx.func.dfg.value_lists), b)
+                })
+            })
+        };
+        if exposes_rot && jumpthread::fold_const_branches(&mut p.clctx.func) > 0 {
+            jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+            jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+            an.invalidate(&p.clctx.func);
+        }
         p.dump("ovkill2");
     }
     k
