@@ -65,6 +65,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // regression. Gate 144 green on the default-on config.
     // `PLIRON_NOUNWIND2=0` off.
     "PLIRON_NOUNWIND2",
+    // 2026-11-30: ldrot rotates adjacent `v[i]`/`v[i-1]` i64 load
+    // pairs into a carried pair on native too (wasm already did via
+    // `PLIRON_LDROT_PAIR`). sortw's descending-run scan drops ~10%
+    // wall on x86-64 Windows (LLVM carries the pair already); the rest
+    // of the bench suite is flat and the syn corpus replays clean
+    // under the knob. The older ~17% loopvec-hides-the-pair note does
+    // not reproduce — the scan is scalar either way now.
+    // `PLIRON_LDROT_PAIRN=0` off; `PLIRON_LDROT_PAIR=0` kills pairs on
+    // both targets.
+    "PLIRON_LDROT_PAIRN",
     // 2026-11-29 (flipped as a pair, the joint chars_alpha fix):
     // INVPARAM_PROFIT refuses frequency-blind mixed loop splits when
     // invariant_count*invariant_edges <= rerouted outer edges (edge

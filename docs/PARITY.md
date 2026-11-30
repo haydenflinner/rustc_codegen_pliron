@@ -541,15 +541,16 @@ in the scoreboard and in the linked history files.
   Profile: `harness/v8/{cpuprof,hotw,mcode}.sh`.
   **`sortw`:** the hot path is `ipnsort`'s descending-run scan
   (`v[i]` vs `v[i-1]` over the reversed 200k array). `ldrot`
-  already knew that pair. It skips the pair on native because
-  rotating it hides the loads from `loopvec`: the pass comment
-  records ~17% on native sortw's run scan. That native number
-  was not re-run here. The same pass also bailed when the index
-  was still a stack store. `PLIRON_LDROT_PAIR` (wasm default,
-  `=0` off) rotates i64 pairs and ignores an isolated stack
-  store. Native stays off so that loopvec result is left in
-  place; the stack-store exception was timed on wasm only, and
-  there is no native number saying it would be slower.
+  already knew that pair. Native now rotates it too
+  (`PLIRON_LDROT_PAIRN`, default on since 2026-11-30, `=0` off):
+  the earlier "~17% loss hiding the pair from `loopvec`" note
+  does not reproduce — the scan is scalar with or without the
+  rotation, and the carried pair takes sortw ~10% off wall on
+  x86-64 Windows (standalone runner 6.86→5.83 ms; bench kernel
+  ~7.05→~6.5 ms), LLVM-side parity. `PLIRON_LDROT_PAIR` (`=0`
+  off) still rotates i64 pairs and ignores an isolated stack
+  store; it is now the shared killswitch for both targets.
+  Exact-I/op re-measure on Linux is open (was x1.149).
   Wasm `--layouts=3`: sortw **1.007×** (6.147 vs 6.091 ms; was
   1.29×, then 1.11× after i64 `ldrot`). Only i64 pairs: the
   dumped ipnsort body had no vector compare, and that is the
