@@ -2152,69 +2152,11 @@ impl<I: VCodeInst> VCode<I> {
         static ALIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let align_loops =
             *ALIGN.get_or_init(|| std::env::var("PLIRON_ALIGN").map_or(true, |v| v != "0"));
-        let mut loop_head = vec![false; self.num_blocks()];
-        // Emission position of each loop head's last back-edge source.
-        let mut loop_end = vec![0usize; self.num_blocks()];
-        let mut order_of = vec![usize::MAX; self.num_blocks()];
-        if align_loops {
-            for (i, &b) in final_order.iter().enumerate() {
-                order_of[b.index()] = i;
-            }
-            for (pred, range) in self.block_succ_range.iter() {
-                for succ in &self.block_succs[range] {
-                    let s = succ.index();
-                    // PLIRON: under placement, a head whose layout
-                    // predecessor branches conditionally into it is not
-                    // padded: the pad would turn that fallthrough into a
-                    // taken branch plus a jump.
-                    let cond_fallthrough = chain_heads.is_some() && order_of[s] > 0 && {
-                        let p = final_order[order_of[s] - 1];
-                        let pr = self.block_succ_range.get(p.index());
-                        let ps = &self.block_succs[pr];
-                        // Through empty jump-only blocks (label-aliased):
-                        // a critical edge to the head goes via one.
-                        let reaches = |t: BlockIndex| -> bool {
-                            let mut t = t;
-                            for _ in 0..8 {
-                                if t.index() == s {
-                                    return true;
-                                }
-                                let r = self.block_ranges.get(t.index());
-                                let tr = self.block_succ_range.get(t.index());
-                                let ts = &self.block_succs[tr];
-                                if r.len() == 1 && ts.len() == 1 && ra_edits_per_block[t.index()] == 0 {
-                                    t = ts[0];
-                                } else {
-                                    return false;
-                                }
-                            }
-                            false
-                        };
-                        ps.len() >= 2 && ps.iter().any(|&t| reaches(t))
-                    };
-                    if s < self.num_blocks()
-                        && order_of[s] <= order_of[pred]
-                        && !cond_fallthrough
-                        && (self.block_order.is_back_edge_target(BlockIndex::new(s))
-                            || chain_heads.as_ref().is_some_and(|h| h[s]))
-                    {
-                        loop_head[s] = true;
-                        loop_end[s] = loop_end[s].max(order_of[pred]);
-                    }
-                }
-            }
-        }
-
-        // PLIRON (`PLIRON_ALIGNFT`): emission positions covered by an
-        // emitted backward edge — the span of a loop. The pad that
-        // aligns a head is executed by the edge that *falls into* it;
-        // a source inside such a span runs that edge once per
-        // enclosing-loop trip, not once per loop entry, so the pad is
-        // a per-trip cost there. `=1` drops the raised alignment for a
-        // head whose fallthrough entry is hot like that; `=2` keeps it
-        // and covers the pad with a `b` to the head (one executed
-        // instruction instead of the pad's NOPs). Default 2 since
-        // 2026-11-26; `=0` disables.
+        // PLIRON (`PLIRON_ALIGNFT`): `=1` drops the raised alignment for a
+        // head whose fallthrough entry is hot; `=2` keeps it and covers
+        // the pad with a jump to the head. Default 2 since 2026-11-26;
+        // `=0` disables. Read ahead of the loop scan: the span table below
+        // is built when either mechanism is on.
         static ALIGNFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let alignft = *ALIGNFT.get_or_init(|| {
             std::env::var("PLIRON_ALIGNFT")
@@ -2222,8 +2164,21 @@ impl<I: VCodeInst> VCode<I> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2)
         });
+        let mut loop_head = vec![false; self.num_blocks()];
+        // Emission position of each loop head's last back-edge source.
+        let mut loop_end = vec![0usize; self.num_blocks()];
+        let mut order_of = vec![usize::MAX; self.num_blocks()];
+        // PLIRON (`PLIRON_ALIGNFT`): emission positions covered by an
+        // emitted backward edge — the span of a loop. The
+        // conditional-fallthrough skip below uses it to tell a hot in-loop
+        // fallthrough (the pad would be a per-trip cost) from a
+        // once-per-loop-entry one (the pad is negligible there, so the
+        // head keeps its alignment).
         let mut loop_span: Vec<i32> = vec![];
-        if alignft != 0 {
+        if align_loops || alignft != 0 {
+            for (i, &b) in final_order.iter().enumerate() {
+                order_of[b.index()] = i;
+            }
             let nhot = final_order.len() - cold_blocks.len();
             loop_span.resize(final_order.len() + 1, 0);
             for (pred, range) in self.block_succ_range.iter() {
@@ -2268,6 +2223,70 @@ impl<I: VCodeInst> VCode<I> {
                 *v = run;
             }
         }
+        if align_loops {
+            for (pred, range) in self.block_succ_range.iter() {
+                for succ in &self.block_succs[range] {
+                    let s = succ.index();
+                    // PLIRON: under placement, a head whose layout
+                    // predecessor branches conditionally into it is not
+                    // padded when that fallthrough is hot — the pad would
+                    // run once per loop trip (regex `follow_epsilons`,
+                    // +24% on the function). The skip is hotness-aware:
+                    // when the predecessor sits outside every loop span
+                    // the fallthrough runs once per loop entry, the pad
+                    // is negligible, and the head keeps its alignment
+                    // (x86-64 `spin()`'s remainder loop was left at
+                    // 0x...7 by the unconditional skip — the x64
+                    // jump-cover of `PLIRON_ALIGNFT=2` needs fixed-size
+                    // instructions, so this skip is the only protection
+                    // x64 has, and it must not reach cold entries).
+                    let cond_fallthrough = chain_heads.is_some()
+                        && order_of[s] > 0
+                        && loop_span[order_of[s] - 1] > 0
+                        && {
+                        let p = final_order[order_of[s] - 1];
+                        let pr = self.block_succ_range.get(p.index());
+                        let ps = &self.block_succs[pr];
+                        // Through empty jump-only blocks (label-aliased):
+                        // a critical edge to the head goes via one.
+                        let reaches = |t: BlockIndex| -> bool {
+                            let mut t = t;
+                            for _ in 0..8 {
+                                if t.index() == s {
+                                    return true;
+                                }
+                                let r = self.block_ranges.get(t.index());
+                                let tr = self.block_succ_range.get(t.index());
+                                let ts = &self.block_succs[tr];
+                                if r.len() == 1 && ts.len() == 1 && ra_edits_per_block[t.index()] == 0 {
+                                    t = ts[0];
+                                } else {
+                                    return false;
+                                }
+                            }
+                            false
+                        };
+                        ps.len() >= 2 && ps.iter().any(|&t| reaches(t))
+                    };
+                    if s < self.num_blocks()
+                        && order_of[s] <= order_of[pred]
+                        && !cond_fallthrough
+                        && (self.block_order.is_back_edge_target(BlockIndex::new(s))
+                            || chain_heads.as_ref().is_some_and(|h| h[s]))
+                    {
+                        loop_head[s] = true;
+                        loop_end[s] = loop_end[s].max(order_of[pred]);
+                    }
+                }
+            }
+        }
+
+        // PLIRON (`PLIRON_ALIGNFT`, read above): the pad that aligns a
+        // head is executed by the edge that *falls into* it; a source
+        // inside such a span runs that edge once per enclosing-loop
+        // trip, not once per loop entry, so the pad is a per-trip cost
+        // there. `loop_span` stays empty when both `PLIRON_ALIGN` and
+        // `PLIRON_ALIGNFT` are off; every consumer below is then off too.
 
         // Compute/save info we need for the prologue: clobbers and
         // number of spillslots.

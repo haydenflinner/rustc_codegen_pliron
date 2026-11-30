@@ -2623,6 +2623,20 @@ removed the same pads but cost +0.8% cycles from the lost alignment,
 so `=1` is kept only as a diagnostic. pulldown-cmark and blake3-scalar
 within noise.
 
+Addendum (2026-11-30): the analysis-phase conditional-fallthrough skip
+(patch 98's "aligned like loop heads unless entered by a conditional
+fallthrough") is now hotness-aware: it reads the same `loop_span` table
+(hoisted — computed whenever alignment or ALIGNFT is on, not only
+under ALIGNFT) and skips the pad only when the layout predecessor's
+emission position is inside a loop span. The unconditional skip was
+the only protection x86-64 has (the jump-cover needs fixed-size
+instructions for the pad accounting), and it also fired on heads whose
+fallthrough entry is *cold* — x64-linux `tests/loopalign`'s remainder
+loop was entered once per call from the unrolled preamble's last exit
+test and sat at 0x...7 unaligned. Cold entries now keep the pad (a few
+NOPs once per loop entry) on every ISA; hot in-loop entries are skipped
+exactly as before. Oracle: `test.sh loopalign` on x86-64-linux.
+
 ## `PLIRON_PADJUMP` (default `2` since 2026-11-27; `=0` off): cover large pads with a jump
 
 `src/machinst/vcode.rs` (`VCode::emit`), same site as `PLIRON_ALIGNFT`.
