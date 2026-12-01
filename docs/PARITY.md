@@ -730,6 +730,15 @@ in the scoreboard and in the linked history files.
   24.130M, pliron 26.961M); the rotation-selectivity control is x1.169.
   Collateral is unchanged on fib/hashmap/tokenize/sieve/chars_alpha and
   sortw improves x1.149 → **x0.997** from the tripmax/descale side.
+  2026-12-01: magic-expanded unsigned remainders recover their small
+  ceiling, rotated mid-chain counting tests are visible to peel, and an
+  exact ≤8-trip counted loop peels its whole bound. arrayvec exact x64
+  I/op moves x1.117 → **x0.929** (LLVM 24,127,501; pliron 26,961,343 →
+  22,409,370). The whole delta is push_iter (17,289,706 → 12,737,783);
+  sum_all/find_all exact counts are unchanged. The same-build
+  exactfull-off control is 23,143,791 (x0.959), so the full peel adds
+  the last 734,421 I/op of the win. Kernel collateral is small exact-count
+  noise (mostly ±0.2%; deterministic x64 strwork callgrind +0.001%).
 - **CubeCL kernels**: f16 GEMM is the largest gap (per-leaf widen and
   narrow where LLVM keeps packed ops); x86-64 not run.
   [`cubecl-burn.md`](cubecl-burn.md#what-is-next).

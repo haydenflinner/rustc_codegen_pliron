@@ -37,6 +37,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-01: exact small counted loops peel their whole bound rather
+    // than stopping at the ordinary four-copy body cap. arrayvec exact x64
+    // I/op 26,961,343 -> 22,409,370 (LLVM 24,127,501; x1.117 -> x0.929),
+    // entirely in push_iter; sum_all/find_all exact counts unchanged. The
+    // same-build exactfull-off control is 23,143,791 (x0.959), so the full
+    // peel itself contributes the last 734,421 I/op. Quick with the knob
+    // explicitly enabled and the full 145-job gate were green; collateral
+    // kernel exact movement is within ±0.2% except a host-counter strwork
+    // reading refuted by deterministic x64 callgrind (+0.001%).
+    // `PLIRON_PEEL_EXACTFULL=0` off.
+    "PLIRON_PEEL_EXACTFULL",
     // 2026-11-30: selective additive x64 latch isolation. Exact x64
     // callgrind slopes: chars_ascii x1.125 -> x1.000 (24,000,134 vs LLVM
     // 24,000,774); fib, chars_alpha, tokenize, hashmap, arrayvec, sortw,

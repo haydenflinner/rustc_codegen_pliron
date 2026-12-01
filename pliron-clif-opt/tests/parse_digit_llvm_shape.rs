@@ -259,11 +259,31 @@ block3(v4: i32):
 /// `PLIRON_PEEL_DIGIT=1` peels the proved trip instead.
 fn fat_digit_loop_src() -> String {
     let mut s = digit_loop_src().to_string();
+    // Twenty pure ops put the chain past exactfull's ordinary MAX_BODY
+    // (24) but still under PEEL_DIGIT's 40-instruction allowance, so the
+    // test keeps measuring the digit-specific knob rather than the
+    // default exact-small-trip peel.
     let extra = "\
     v40 = iadd v16, v16
     v41 = iadd v40, v16
     v42 = iadd v41, v16
     v43 = iadd v42, v16
+    v44 = iadd v43, v16
+    v45 = iadd v44, v16
+    v46 = iadd v45, v16
+    v47 = iadd v46, v16
+    v48 = iadd v47, v16
+    v49 = iadd v48, v16
+    v50 = iadd v49, v16
+    v51 = iadd v50, v16
+    v52 = iadd v51, v16
+    v53 = iadd v52, v16
+    v54 = iadd v53, v16
+    v55 = iadd v54, v16
+    v56 = iadd v55, v16
+    v57 = iadd v56, v16
+    v58 = iadd v57, v16
+    v59 = iadd v58, v16
 ";
     s = s.replacen(
         "    v19 = iconst.i32 10\n",
