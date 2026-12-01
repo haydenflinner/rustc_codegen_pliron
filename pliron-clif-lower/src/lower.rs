@@ -2344,6 +2344,9 @@ pub fn lower_module<'a>(
                     noret_next: 0,
                     noret_last: 0,
                     wasm: false,
+                    // Native emission legalizes vector memory ops in
+                    // Cranelift regardless of the target's SIMD.
+                    vec128: true,
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
                     stubs: rustc_hash::FxHashSet::default(),
@@ -3488,6 +3491,11 @@ pub fn lower_clif_wasm(
                 noret_next: 0,
                 noret_last: 0,
                 wasm: true,
+                // The simd128 target feature, as `lower_clif_wasm`'s `simd`
+                // parameter and `Pipe::simd`: without it the waffle emitter
+                // has no scalar fallback for vector memory ops, so the
+                // memcpy/memset expansion must not build any.
+                vec128: simd,
                 exn: None,
                 vars: std::mem::take(&mut scratch.vars),
                 stubs: rustc_hash::FxHashSet::default(),
@@ -4058,6 +4066,17 @@ struct FnLower<'a, 'b> {
     /// Lowering for the wasm backend (i32 pointers, wasm32 C ABI): 128-bit
     /// libcall results go through a hidden sret pointer arg.
     wasm: bool,
+    /// 128-bit vector memory ops may appear in the emitted code: wasm's
+    /// `simd128` target feature (`wasm::target_features`, the same fact
+    /// `Pipe::simd` carries). True on every native target — Cranelift
+    /// legalizes vector loads/stores regardless of the host's SIMD — so
+    /// this only gates the memcpy/memset inline expansion's wide chunks
+    /// (`mem_chunks`, `small_copy_or_call`), which must stay scalar on a
+    /// wasm build without `simd128`: a `v128.load`/`v128.store` there
+    /// produces a module whose instructions its own `target_features`
+    /// section disclaims (rustc's `cfg!(target_feature = "simd128")` is
+    /// the same fact, and engines validating without simd128 reject it).
+    vec128: bool,
     exn: Option<cranelift_frontend::Variable>,
     /// Promoted allocas (sroa.rs): one variable per scalar leaf.
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
@@ -8620,7 +8639,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
     /// the same effect from value-profiling the size (`MemOPSizeOpt`,
     /// -6% cycles on pulldown-cmark under its profile).
     fn small_copy_or_call(&mut self, memcpy: bool, dst: ir::Value, src: ir::Value, n: ir::Value, small: bool) {
-        let t = if crate::pass_enabled("PLIRON_SIMD") {
+        // `vec128`: without simd128 a wasm module may not carry the vector
+        // memory ops the wide chunk emits (see the field's comment).
+        let t = if crate::pass_enabled("PLIRON_SIMD") && self.vec128 {
             clt::I8X16
         } else {
             clt::I64
@@ -9264,7 +9285,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     // slotprom field splitting — use scalar chunks when the
                     // copy touches a stack slot.
                     let scalar = self.slot_derived(a[0]) || self.slot_derived(a[1]);
-                    let vals: Vec<_> = mem_chunks(n as u64, !scalar)
+                    let vals: Vec<_> = mem_chunks(n as u64, !scalar && self.vec128)
                         .into_iter()
                         .map(|(o, t)| (o, self.b.ins().load(t, mf, a[1], o)))
                         .collect();
@@ -9340,7 +9361,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     let mf = self.plain_mf(op);
                     let mut splat = None;
                     let scalar = self.slot_derived(a[0]);
-                    for (o, t) in mem_chunks(n as u64, !scalar) {
+                    for (o, t) in mem_chunks(n as u64, !scalar && self.vec128) {
                         let v = if t.is_vector() {
                             *splat.get_or_insert_with(|| {
                                 let b = self.b.ins().iconst(clt::I8, byte as i64);

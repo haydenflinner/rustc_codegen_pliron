@@ -9,7 +9,7 @@
 # --only runs only the comma-listed test names:
 #   nostd std unwind asm unroll licm loadpre pairfuse edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
-#   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
+#   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn
 #   partinline solecopy srcfwd rustfacts nopcopy
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
@@ -565,6 +565,27 @@ t_maskelimloop() {
   n_old=$(wasm-objdump -d $out/maskelimloop_old.o | awk '/<big_sub>:/{p=1} p' | grep -c 'i32.const 255' || true)
   if [ "$n_opt" -ne 0 ] || [ "$n_old" -eq 0 ]; then
     echo "maskelimloop: & 255 in big_sub: $n_opt with the fix, $n_old without (want 0, >0)" >&2
+    return 1
+  fi
+}
+
+t_wasmv128() {
+  # simd128 hygiene: constant-size memcpy/memset expand inline with scalar
+  # chunks unless the module has the simd128 feature — a v128 memory op in a
+  # module whose target_features section omits simd128 fails validation on
+  # engines without it (and contradicts the guest's cfg!). With
+  # `-Ctarget-feature=+simd128` the wide chunks must appear.
+  command -v wasm-objdump >/dev/null || { echo "wasmv128: no wasm-objdump, skipped" >&2; return 0; }
+  rustc $BE --crate-type=lib --edition 2024 -O --target wasm32-unknown-unknown \
+    --emit obj -o $out/wasmv128_plain.o tests/wasmv128/lib.rs || return 1
+  rustc $BE --crate-type=lib --edition 2024 -O --target wasm32-unknown-unknown \
+    -Ctarget-feature=+simd128 \
+    --emit obj -o $out/wasmv128_simd.o tests/wasmv128/lib.rs || return 1
+  local n_plain n_simd
+  n_plain=$(wasm-objdump -d $out/wasmv128_plain.o | grep -cE 'v128\.|i8x16\.|i16x8\.|i32x4\.|i64x2\.|f32x4\.|f64x2\.' || true)
+  n_simd=$(wasm-objdump -d $out/wasmv128_simd.o | grep -cE 'v128\.|i8x16\.' || true)
+  if [ "$n_plain" -ne 0 ] || [ "$n_simd" -eq 0 ]; then
+    echo "wasmv128: v128 ops $n_plain without simd128, $n_simd with (want 0, >0)" >&2
     return 1
   fi
 }
@@ -2093,6 +2114,7 @@ want inlinecm && t_inlinecm
 want inlinelean && t_inlinelean
 want inlinev8cap && t_inlinev8cap
 want maskelimloop && t_maskelimloop
+want wasmv128 && t_wasmv128
 want spills && t_spills
 want slotpromlt && t_slotpromlt
 want byvalhome && t_byvalhome
