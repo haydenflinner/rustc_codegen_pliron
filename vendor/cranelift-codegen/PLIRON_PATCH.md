@@ -1324,13 +1324,14 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     compression +0.004%, the rest within 0.02%. `PLIRON_X30=1|2` stays
     opt-in: with X17, `=1` takes blake3 `compress_in_place` -669k but
     costs pulldown +0.42%; `=2` helps pulldown but costs blind-sig.
-96. Alignment knobs (opt-in, measured neutral or worse): `PLIRON_LOOPALIGN=<bytes>`
-    (power of two, default 16; `machinst/vcode.rs` loop heads, which ask
-    the function for that alignment above 32) and `PLIRON_FNALIGN=<bytes>`
-    (aarch64 preferred function alignment, default 32,
-    `aarch64/inst/mod.rs`). Across 3 function orders x 4 stack pads:
-    loop heads at 32/64 cost regex 2.5%/4% (NOPs on inner-loop entry);
-    64-byte functions are within noise.
+96. Alignment knobs: `PLIRON_LOOPALIGN=<bytes>` (power of two, default
+    16; `machinst/vcode.rs` loop heads) and `PLIRON_FNALIGN=<bytes>`
+    (aarch64 preferred function alignment, `aarch64/inst/mod.rs`).
+    Across 3 function orders x 4 stack pads loop heads at 32/64 cost
+    regex 2.5%/4% (NOPs on inner-loop entry); 64-byte functions are
+    within noise. The aarch64 function default is 16, the minimum that
+    keeps buffer-relative 16-byte loop pads aligned; 32 cost regex-syntax
+    about 9.7 KB of inter-function padding without a measured runtime win.
 97. regalloc2 decision logging hook (debug): `lib.rs` re-exports
     `regalloc2::set_explain` as `ra_set_explain`; `machinst/compile.rs`
     dumps the pre-regalloc VCode when regalloc2's explain flag is set, so

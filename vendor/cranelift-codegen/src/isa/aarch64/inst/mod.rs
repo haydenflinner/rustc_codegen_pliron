@@ -1533,8 +1533,11 @@ impl MachInst for Inst {
     }
 
     fn function_alignment() -> FunctionAlignment {
-        // We use 32-byte alignment for performance reasons, but for correctness
-        // we would only need 4-byte alignment.
+        // Correctness needs only 4-byte alignment. Prefer 16: pliron's
+        // loop-head padding is buffer-relative, so the function alignment
+        // must be at least the 16-byte loop alignment for those pads to
+        // mean anything. 32-byte entry alignment cost regex-syntax about
+        // 9.7 KB of inter-function padding with no measured runtime win.
         // `PLIRON_FNALIGN=<bytes>` overrides the preferred alignment.
         static FA: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let preferred = *FA.get_or_init(|| {
@@ -1542,7 +1545,7 @@ impl MachInst for Inst {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|v: &u32| v.is_power_of_two())
-                .unwrap_or(32)
+                .unwrap_or(16)
         });
         FunctionAlignment {
             minimum: 4,
