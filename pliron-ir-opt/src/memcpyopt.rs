@@ -526,6 +526,78 @@ fn move_start_marker(
     true
 }
 
+/// The `dst`-reader mirror scan, shared by the coverage and dominance
+/// paths of `try_forward`: the transform drops `m`'s write, so a `dst`
+/// read sees the last write among {plain `dst` writes, `m`} before it —
+/// after the rebase, among {plain `dst` writes, `tmp` writers}. Walking
+/// backward from each op that may read the copy range, the first
+/// byte-changing touch must be `m` (the reader sits in the copied window)
+/// or a plain `dst` write (it hides anything earlier). A `tmp` writer
+/// there means the write sat between `m` and the reader — its new bytes
+/// would leak into `dst` ahead of schedule. Pure reads are transparent
+/// (they change nothing) and `Other` is too — it may not write, so it
+/// can't cut the route — while calls and escapes are seeded like plain
+/// readers: their own consistency is proven by their own backward scan.
+/// Routes reaching pred-less blocks leave `dst` alloca-undef on both
+/// sides. Returns the refusal reason, `None` when every route is clean.
+///
+/// The scan is byte-insensitive: a `tmp` writer of even one byte of the
+/// copy range refuses a reader of disjoint bytes on the same route. That
+/// is the cover path's original conservatism, kept for the dominance path
+/// — a read of `dst` ahead of its copy is rare in rustc's IR, and the
+/// alternative (per-byte route sets) costs exactly the complexity the
+/// mirror scan exists to avoid.
+fn dst_reader_scan(
+    ctx: &Context,
+    touch: &Touches,
+    wset: &FxHashSet<Ptr<Operation>>,
+) -> Option<&'static str> {
+    let mut rseen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
+        FxHashSet::default();
+    let mut stack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
+    for (&r, &kind) in touch {
+        if kind == TouchKind::Write {
+            continue;
+        }
+        if let Some(rb) = r.deref(ctx).get_parent_block() {
+            stack.push((rb, Some(r)));
+        }
+    }
+    let mut steps = 0usize;
+    while let Some((b, upto)) = stack.pop() {
+        if !rseen.insert((b, upto)) {
+            continue;
+        }
+        let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        let end = upto
+            .and_then(|u| ops.iter().position(|&o| o == u))
+            .unwrap_or(ops.len());
+        let mut cut = false;
+        for &o in ops[..end].iter().rev() {
+            steps += 1;
+            if steps > 8192 {
+                return Some("route scan over budget");
+            }
+            if wset.contains(&o) {
+                return Some("tmp write reaches a dst reader after the copy");
+            }
+            // `m` is `Write` — a reader in the copied window stops
+            // there; a plain `dst` write hides anything earlier.
+            // `Read` and `Other` are transparent: neither provably
+            // writes the bytes.
+            if let Some(&TouchKind::Write) = touch.get(&o) {
+                cut = true;
+                break;
+            }
+        }
+        if cut {
+            continue;
+        }
+        stack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+    }
+    None
+}
+
 /// Forward `m = memcpy|memmove(dst, tmp, n)` where `tmp` is an `n`-byte
 /// alloca: rebase every `tmp`-rooted pointer to `dbase + doff` and drop
 /// `m`, the temp and its markers. Each writer's bytes then land in `dst`
@@ -963,65 +1035,33 @@ fn try_forward(
                 why!("sret dst: the caller may see it between a writer and the copy ({e})");
             }
         }
-        // `dst` readers get the mirror check: the transform drops `m`'s
-        // write, so a `dst` read sees the last write among {plain `dst`
-        // writes, `m`} before it — after the rebase, among {plain `dst`
-        // writes, `tmp` writers}. Walking backward from each op that may
-        // read the copy range, the first byte-changing touch must be `m`
-        // (the reader sits in the copied window) or a plain `dst` write
-        // (it hides anything earlier). A `tmp` writer there means the
-        // write sat between `m` and the reader — its new bytes would
-        // leak into `dst` ahead of schedule. Pure reads are transparent
-        // (they change nothing) and `Other` is too — it may not write,
-        // so it can't cut the route — while calls and escapes are
-        // seeded like plain readers: their own consistency is proven by
-        // their own backward scan. Routes reaching pred-less blocks
-        // leave `dst` alloca-undef on both sides.
-        let mut rseen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
-            FxHashSet::default();
-        let mut stack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
-        for (&r, &kind) in &touch {
-            if kind == TouchKind::Write {
-                continue;
-            }
-            if let Some(rb) = r.deref(ctx).get_parent_block() {
-                stack.push((rb, Some(r)));
-            }
-        }
-        while let Some((b, upto)) = stack.pop() {
-            if !rseen.insert((b, upto)) {
-                continue;
-            }
-            let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
-            let end = upto
-                .and_then(|u| ops.iter().position(|&o| o == u))
-                .unwrap_or(ops.len());
-            let mut cut = false;
-            for &o in ops[..end].iter().rev() {
-                steps += 1;
-                if steps > 8192 {
-                    why!("route scan over budget");
-                }
-                if wset.contains(&o) {
-                    why!("tmp write reaches a dst reader after the copy");
-                }
-                // `m` is `Write` — a reader in the copied window stops
-                // there; a plain `dst` write hides anything earlier.
-                // `Read` and `Other` are transparent: neither provably
-                // writes the bytes.
-                if let Some(&TouchKind::Write) = touch.get(&o) {
-                    cut = true;
-                    break;
-                }
-            }
-            if cut {
-                continue;
-            }
-            stack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+        // `dst` readers get the mirror check — see `dst_reader_scan`.
+        if let Some(e) = dst_reader_scan(ctx, &touch, &wset) {
+            why!("{e}");
         }
     } else if !all_dom {
         why!("writer does not dominate the copy");
     } else {
+        // `dst` readers get the same mirror check the coverage path
+        // runs — the dominance window and wrap scans below only constrain
+        // routes through `m` or back to it, not routes that bypass the
+        // copy: writers unconditional early in a loop iteration with the
+        // copy conditional in the same iteration run on every REJECTED
+        // iteration too, and rebased they overwrite the last-accepted
+        // bytes a post-loop `dst` read must still see (parry2d's
+        // `Bvh::find_best`: the leaf temp written by eight partial stores
+        // unpacking the multi-value closure return, the copy into
+        // `best_val` guarded by the cost compare — every rejected leaf
+        // clobbered the accepted payload). The scan is over the whole
+        // copy range, so it needs the range's own touch set — the
+        // per-writer windows below only cover each writer's bytes.
+        let wset: FxHashSet<Ptr<Operation>> = writers.iter().map(|&(w, _, _)| w).collect();
+        let Some(dtouch) = base_touches(ctx, st, dbase, size, doff, n) else {
+            why!("dst use-cone not fully walkable");
+        };
+        if let Some(e) = dst_reader_scan(ctx, &dtouch, &wset) {
+            why!("{e}");
+        }
         // Between a writer and `m`, nothing may touch the range that writer
         // commits to `dst` — it would observe the early write. Ops outside
         // the range keep reading `dst`'s old bytes, which is what they saw
@@ -2551,6 +2591,88 @@ mod tests {
         assert_ne!(head, HEAD);
         let input = format!(
             "{head}            r = llvm.load tmp : builtin.integer i64;\n            llvm.store *dst <- v;\n{TAIL}"
+        );
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = fixture(&input, st, ctx);
+        assert!(!try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    const COND_HEAD: &str = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void () variadic = false> [] {
+          ^entry():
+            eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+            tmp = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+            dst = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+            tmp8 = llvm.gep <builtin.integer i8> (tmp, eight)[OperandIdx(1)] : llvm.ptr (0);
+            v = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+            flag = llvm.constant <builtin.integer <1: i1>> : builtin.integer i1;
+            llvm.br ^loop()
+          ^loop():
+    "#;
+
+    /// `fixture` registers 8-byte allocas and an 8-byte copy; the
+    /// conditional-loop shapes need 16-byte slots (two partial 8-byte
+    /// writers) and a 16-byte copy, so the tables are re-registered here.
+    fn cond_fixture(body: &str, ctx: &mut Context, st: &mut State) -> (Ptr<Operation>, Ptr<Operation>) {
+        let input = format!("{COND_HEAD}{body}            llvm.return\n        }}\n    }}\n");
+        let (f, m) = fixture(&input, st, ctx);
+        for b in blocks(ctx, f) {
+            for o in ops(ctx, b) {
+                if Operation::is_op::<AllocaOp>(o, ctx) {
+                    st.allocas.insert(o.deref(ctx).get_result(ctx, 0), (16, 8));
+                }
+                if Operation::is_op::<GetElementPtrOp>(o, ctx) {
+                    st.consts.insert(o.deref(ctx).get_operand(ctx, 1), crate::state::ConstVal::Bits(8));
+                }
+            }
+        }
+        st.consts.insert(m.deref(ctx).get_operand(ctx, 2), crate::state::ConstVal::Bits(16));
+        (f, m)
+    }
+
+    /// parry2d `Bvh::find_best`: partial writers of `tmp` early in a loop
+    /// iteration, the `memcpy(dst, tmp)` conditional in the same
+    /// iteration, `dst` read after the loop. On a rejected iteration the
+    /// writers run but the copy does not — rebased, they overwrite the
+    /// last ACCEPTED bytes the exit read must still see. The dominance
+    /// path's window and wrap scans both pass (nothing touches `dst`
+    /// between writer and copy; the wrap scan cuts at the writer inside
+    /// the same iteration) — only the `dst`-reader mirror scan sees the
+    /// bypassing route. Must refuse.
+    #[test]
+    fn cond_copy_in_loop_partial_writers_refused() {
+        let body = "            llvm.store *tmp <- v;\n            llvm.store *tmp8 <- v;\n            llvm.cond_br if flag ^accept() else ^skip()\n          ^accept():\n            m = llvm.call_intrinsic @\"llvm.memcpy\" (dst, tmp, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            llvm.br ^merge()\n          ^skip():\n            llvm.br ^merge()\n          ^merge():\n            llvm.cond_br if flag ^loop() else ^exit()\n          ^exit():\n            r = llvm.load dst : builtin.integer i64;\n";
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = cond_fixture(body, ctx, st);
+        assert!(!try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// Control: the same shape with the copy unconditional — every
+    /// iteration copies, so the exit read sees the last iteration's
+    /// copied bytes either way and the early writes are never observed.
+    /// Must forward (validates the fixture).
+    #[test]
+    fn uncond_copy_in_loop_partial_writers_forwarded() {
+        let body = "            llvm.store *tmp <- v;\n            llvm.store *tmp8 <- v;\n            m = llvm.call_intrinsic @\"llvm.memcpy\" (dst, tmp, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            llvm.cond_br if flag ^loop() else ^exit()\n          ^exit():\n            r = llvm.load dst : builtin.integer i64;\n";
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = cond_fixture(body, ctx, st);
+        assert!(try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// Full-range-writer control: the same conditional copy in a loop,
+    /// but `tmp` written by one full-range store, which takes the
+    /// coverage path — its scans already refuse. The writers' partialness
+    /// is exactly what used to admit the unsound forward.
+    #[test]
+    fn cond_copy_in_loop_full_writer_refused() {
+        let input = format!(
+            "{HEAD}            llvm.store *tmp <- v;\n            llvm.cond_br if flag ^accept() else ^skip()\n          ^accept():\n{MC}            llvm.br ^merge()\n          ^skip():\n            llvm.br ^merge()\n          ^merge():\n            llvm.cond_br if flag ^loop() else ^xit()\n          ^xit():\n            r = llvm.load dst : builtin.integer i64;\n            llvm.return\n        }}\n    }}\n"
         );
         let ctx = &mut Context::new();
         let st = &mut State::default();
