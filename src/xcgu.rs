@@ -1024,6 +1024,13 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     let mut direct = bitset_new(nitems);
     let mut frontier: Vec<u32> = Vec::new();
     let mut frontier_set = bitset_new(nitems);
+    // Direct-use counts from this CGU's own items: the admission-order
+    // priority. A copy's value is the call sites it unlocks *here*; the
+    // cap's first-come order otherwise spends the budget on whatever the
+    // partitioner happened to list first (std `hash_one` lost hashmap's
+    // cgu.1 cap 228+13>224 to singleton copies while having four hot
+    // callers in the CGU).
+    let mut usecount = vec![0usize; nitems];
     for &oid in &x.cgu_items[cg] {
         let Some(inst) = x.fn_inst(oid) else {
             continue;
@@ -1034,6 +1041,7 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
                 "xcgu: used() failed for {}", with_no_trimmed_paths!(inst.to_string()));
         }
         for &u in us.unwrap_or(&[]) {
+            usecount[u as usize] += 1;
             if let Some(w) = &why
                 && let Some(c) = x.fn_inst(u)
                 && !in_ours(u)
@@ -1247,6 +1255,15 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
         }
     }
 
+    // Admit in descending direct-use order (stable: the partitioner's
+    // order breaks ties). The cap is a fixed budget; spending it on the
+    // copies this CGU calls most is strictly better than the arbitrary
+    // order, and a displaced copy is by construction one fewer sites
+    // wait on.
+    // `PLIRON_XCGU_USEORDER=1` (opt-in pending measurement).
+    if crate::env_is("PLIRON_XCGU_USEORDER", "1") {
+        candidates.sort_by_key(|&c| std::cmp::Reverse(usecount[c as usize]));
+    }
     // The emit set must stay ref-closed: a caller emitted without its
     // copy deps leaves dangling refs (stage2: 257 undefined symbols —
     // `take(cap)` kept BFS-front callers while cutting their callee
@@ -1363,7 +1380,15 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
                     closure,
                 );
             }
-            charged += cost;
+            // A tiny closure is admitted past the cap because it "costs
+            // ~nothing to copy and optimize" — charging it anyway pushed
+            // `charged` over the cap by itself, after which no real copy
+            // could ever fit again in this CGU (std `hash_one`'s 13-item
+            // SipHash closure in hashmap's cgu.1: `cap: 232 + 13 > 224`,
+            // the 232 already over 224 on tiny charges alone).
+            if !tiny {
+                charged += cost;
+            }
             for &n in &closure_list {
                 bitset_insert(&mut emit, n);
             }

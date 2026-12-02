@@ -211,7 +211,69 @@ fn live_edges(ctx: &Context, k: &Known, t: Ptr<Operation>) -> Vec<(Ptr<BasicBloc
 
 /// `callee`'s surviving ops and calls when called with `actuals`.
 pub fn spec_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, actuals: &[Value]) -> SpecCost {
-    cost_of(ctx, st, callee, actuals, None)
+    // `PLIRON_INLINE_SPECMEM=1` (opt-in): store-to-load constant
+    // forwarding through non-escaped slots — see `cost_of`.
+    cost_of(ctx, st, callee, actuals, None, crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
+}
+
+/// [`spec_cost`] with the memory forwarding explicit: the testable entry
+/// (the `PLIRON_INLINE_SPECMEM` environment is process-wide, so a unit
+/// test cannot toggle it without racing the other tests).
+pub fn spec_cost_mem(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    specmem: bool,
+) -> SpecCost {
+    cost_of(ctx, st, callee, actuals, None, specmem)
+}
+
+/// `p` resolved to (alloca, constant byte offset): a plain alloca or a
+/// constant-offset `getelementptr`/`bitcast` chain on one.
+fn slot_base(ctx: &Context, st: &State, mut p: Value, alias: &FxHashMap<Value, Value>) -> Option<(Value, i64)> {
+    let mut off: i64 = 0;
+    for _ in 0..16 {
+        if st.allocas.contains(p) {
+            return Some((p, off));
+        }
+        if let Some(&a) = alias.get(&p) {
+            p = a;
+            continue;
+        }
+        let op = p.defining_op()?;
+        if Operation::is_op::<BitcastOp>(op, ctx) {
+            p = op.deref(ctx).get_operand(ctx, 0);
+            continue;
+        }
+        if Operation::is_op::<GetElementPtrOp>(op, ctx) {
+            off = off.checked_add(crate::sroa::gep_offset(ctx, st, op)?)?;
+            p = op.deref(ctx).get_operand(ctx, 0);
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// `p` reaches an alloca through any gep/bitcast chain (constant or not):
+/// the escape scan's version of [`slot_base`], returning the base.
+fn reaches_alloca(ctx: &Context, st: &State, mut p: Value, alias: &FxHashMap<Value, Value>) -> Option<Value> {
+    for _ in 0..16 {
+        if st.allocas.contains(p) {
+            return Some(p);
+        }
+        if let Some(&a) = alias.get(&p) {
+            p = a;
+            continue;
+        }
+        let op = p.defining_op()?;
+        if !(Operation::is_op::<GetElementPtrOp>(op, ctx) || Operation::is_op::<BitcastOp>(op, ctx)) {
+            return None;
+        }
+        p = op.deref(ctx).get_operand(ctx, 0);
+    }
+    None
 }
 
 /// `p` is a local slot's address: an `alloca`, or a constant-offset
@@ -244,7 +306,7 @@ fn slot_addr(ctx: &Context, st: &State, mut p: Value) -> bool {
 /// machine code for std's thin wrappers: `drop_glue::<RawVec<u8>>` is 63
 /// ops and ten instructions, `if cap != 0 { __rust_dealloc(ptr, cap, 1) }`.
 pub fn lean_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, pure: &crate::cleanup::Pure) -> SpecCost {
-    cost_of(ctx, st, callee, &[], Some(pure))
+    cost_of(ctx, st, callee, &[], Some(pure), crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
 }
 
 fn cost_of(
@@ -253,6 +315,7 @@ fn cost_of(
     callee: Ptr<Operation>,
     actuals: &[Value],
     lean: Option<&crate::cleanup::Pure>,
+    specmem: bool,
 ) -> SpecCost {
     let bs = blocks(ctx, callee);
     let Some(&entry) = bs.first() else { return SpecCost::default() };
@@ -264,6 +327,9 @@ fn cost_of(
     }
     // Predecessor counts over the whole CFG: a block param is only known
     // through a block's sole edge (back edges keep loop headers unknown).
+    // `specmem` (opt-in `PLIRON_INLINE_SPECMEM=1`, threaded in as a
+    // parameter so tests can exercise it — the environment is
+    // process-wide): memory-carried constants fold like SSA ones.
     let mut npred: FxHashMap<Ptr<BasicBlock>, usize> = FxHashMap::default();
     for &b in &bs {
         for op in b.deref(ctx).iter(ctx) {
@@ -275,6 +341,93 @@ fn cost_of(
             }
         }
     }
+    // Block-param aliases: rustc's MIR lowering threads allocas through
+    // block arguments (`entry` allocates, then brs to a block taking the
+    // slot pointers as params), which hides the slot from `slot_base`.
+    // A param of a single-predecessor block is exactly the value the one
+    // incoming edge carries — resolve through it. Sound regardless of
+    // constants: this is control-flow structure, not value knowledge.
+    let mut alias: FxHashMap<Value, Value> = FxHashMap::default();
+    if specmem {
+        for &b in &bs {
+            for op in b.deref(ctx).iter(ctx) {
+                if op.deref(ctx).get_num_successors() == 0 {
+                    continue;
+                }
+                let o = Operation::get_op_dyn(op, ctx);
+                let Some(br) = op_cast::<dyn BranchOpInterface>(&*o) else { continue };
+                for i in 0..op.deref(ctx).get_num_successors() {
+                    let s = op.deref(ctx).get_successor(ctx, i);
+                    if npred.get(&s).copied() != Some(1) {
+                        continue;
+                    }
+                    for (prm, a) in s.deref(ctx).arguments(ctx).zip(br.successor_operands(ctx, i)) {
+                        if prm != a {
+                            alias.entry(prm).or_insert(a);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Allocas whose address escapes a direct load/store/gep/bitcast use
+    // (a call operand, a stored value, a phi input, ...) are not tracked:
+    // anything may clobber them.
+    let mut escaped: FxHashSet<Value> = FxHashSet::default();
+    for &b in &bs {
+        for op in b.deref(ctx).iter(ctx) {
+            if !specmem {
+                continue;
+            }
+            // Control-flow ops hand values to successor blocks as params;
+            // the hand-off itself escapes nothing — every downstream use
+            // of the param is scanned through `alias` (this is exactly the
+            // case the alias resolution exists for: MIR lowering threads
+            // the hasher-state allocas through block arguments).
+            if op.deref(ctx).get_num_successors() > 0 {
+                continue;
+            }
+            let is_gep = Operation::is_op::<GetElementPtrOp>(op, ctx)
+                || Operation::is_op::<BitcastOp>(op, ctx);
+            let is_load = Operation::is_op::<LoadOp>(op, ctx);
+            let is_store = Operation::is_op::<StoreOp>(op, ctx);
+            for i in 0..op.deref(ctx).get_num_operands() {
+                let v = op.deref(ctx).get_operand(ctx, i);
+                let benign = (is_load && i == 0)
+                    || (is_store && i == 1)
+                    || (is_gep && i == 0)
+                    || st.intrinsics.get(op).is_some_and(|n| {
+                        matches!(
+                            n.as_str(),
+                            "llvm.memcpy" | "llvm.memmove" | "llvm.memset"
+                        ) || n.starts_with("llvm.lifetime")
+                            || n.starts_with("llvm.dbg")
+                    });
+                if !benign && let Some(base) = reaches_alloca(ctx, st, v, &alias) {
+                    escaped.insert(base);
+                }
+            }
+        }
+    }
+    // Store-to-load forwarding through untracked-escape local slots:
+    // (alloca, byte offset, bit width) -> value. The callee's own constant
+    // initialization (a fresh hasher's `len = 0`, a tag, a discriminant)
+    // is invisible to the SSA-value walk because it round-trips through
+    // memory; post-inline SROA undoes exactly that round-trip, so the
+    // branches it controls really do fold — std `hash_one`'s SipHash tail
+    // machinery is ~2/3 of the raw op count and all of it dies.
+    let mut mem: FxHashMap<(Value, i64, u32), u128> = FxHashMap::default();
+    // PLIRON_INLINE_COSTTRACE=<substr>: per-callee walk counters.
+    static COSTTRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let trace = COSTTRACE.get_or_init(|| crate::env_get("PLIRON_INLINE_COSTTRACE").unwrap_or_default().to_string());
+    let tracing = !trace.is_empty()
+        && st.funcs.iter().find(|(_, f)| f.op == callee).is_some_and(|(n, _)| n.contains(trace.as_str()));
+    let fname = if tracing {
+        st.funcs.iter().find(|(_, f)| f.op == callee).map(|(n, _)| n.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (mut n_memcpy, mut n_dissolved, mut n_fwd, mut n_stored) = (0usize, 0usize, 0usize, 0usize);
     let mut live: FxHashSet<Ptr<BasicBlock>> = [entry].into_iter().collect();
     let mut cost = SpecCost::default();
     // `lean`: the counted pure ops, in visit order, for the dead-op pass.
@@ -318,6 +471,113 @@ fn cost_of(
                 if free_op(ctx, st, op) {
                     continue;
                 }
+                // memcpy/memmove between non-escaped slots copies the
+                // tracked entries across (rustc's MIR lowering moves
+                // aggregates like the hasher state through a chain of
+                // temporary copies before the initialized one reaches its
+                // final slot; memcpyopt/SROA dissolve the chain after
+                // inlining, so the copy itself is no code). memset just
+                // clobbers. An unresolvable copy kills the destination's
+                // entries: it may write anything.
+                if specmem
+                    && matches!(
+                        st.intrinsics.get(op).map(|n| n.as_str()),
+                        Some("llvm.memcpy" | "llvm.memmove" | "llvm.memset")
+                    )
+                {
+                    let is_set = st.intrinsics.get(op).map(|n| n.as_str()) == Some("llvm.memset");
+                    let d = op.deref(ctx).get_operand(ctx, 0);
+                    let src = op.deref(ctx).get_operand(ctx, 1);
+                    let len = op.deref(ctx).get_operand(ctx, 2);
+                    let len = k.get(len).map(|l| l as i64);
+                    let ds = slot_base(ctx, st, d, &alias);
+                    let ss = slot_base(ctx, st, src, &alias);
+                    let mut dissolved = false;
+                    if let Some((db, doff)) = ds {
+                        if !escaped.contains(&db) {
+                            match (len, is_set) {
+                                (Some(l), _) => {
+                                    let bytes = |wb: u32| (i64::from(wb) + 7) / 8;
+                                    let snap: Vec<((Value, i64, u32), u128)> =
+                                        mem.iter().map(|(&k, &v)| (k, v)).collect();
+                                    mem.retain(|&(b, o, w), _| {
+                                        b != db || o + bytes(w) <= doff || o >= doff + l
+                                    });
+                                    if !is_set && let Some((sb, soff)) = ss {
+                                        if !escaped.contains(&sb) {
+                                            for ((b, o, w), v) in snap {
+                                                if b == sb && o >= soff && o + bytes(w) <= soff + l {
+                                                    mem.insert((db, o - soff + doff, w), v);
+                                                }
+                                            }
+                                        }
+                                        dissolved = true;
+                                    } else if is_set {
+                                        dissolved = true;
+                                    }
+                                }
+                                (None, _) => {
+                                    mem.retain(|&(b, _, _), _| b != db);
+                                }
+                            }
+                        }
+                    } else if let Some(base) = reaches_alloca(ctx, st, d, &alias) {
+                        mem.retain(|&(b, _, _), _| b != base);
+                    }
+                    n_memcpy += 1;
+                    if dissolved {
+                        n_dissolved += 1;
+                        continue;
+                    }
+                    if tracing {
+                        tracing::info!(
+                            target: "pliron::inline_cost",
+                            "costtrace-memcpy {fname}: ds={:?} ss={:?} len={:?} esc_d={}",
+                            ds, ss, len, ds.is_some_and(|(b, _)| escaped.contains(&b))
+                        );
+                    }
+                }
+                // Store-to-load forwarding through non-escaped slots (see
+                // `mem` above): a forwarded load is no code at all — the
+                // constant replaces it — so it folds like `eval` does.
+                if specmem && Operation::is_op::<LoadOp>(op, ctx) && !st.volatile.contains(op) {
+                    let addr = op.deref(ctx).get_operand(ctx, 0);
+                    if let Some((base, off)) = slot_base(ctx, st, addr, &alias) {
+                        let r = op.deref(ctx).get_result(ctx, 0);
+                        if let Some(wb) = width(ctx, r)
+                            && let Some(&v) = mem.get(&(base, off, wb))
+                        {
+                            k.map.insert(r, v);
+                            n_fwd += 1;
+                            continue;
+                        }
+                    }
+                }
+                if specmem && Operation::is_op::<StoreOp>(op, ctx) && !st.volatile.contains(op) {
+                    let val = op.deref(ctx).get_operand(ctx, 0);
+                    let addr = op.deref(ctx).get_operand(ctx, 1);
+                    let bytes = |wb: u32| (i64::from(wb) + 7) / 8;
+                    if let Some((base, off)) = slot_base(ctx, st, addr, &alias) {
+                        if !escaped.contains(&base) {
+                            let mine = crate::types::size_align(ctx, val.get_type(ctx)).0.max(1) as i64;
+                            // A store of anything overlapping retires the
+                            // entries it covers, then a known value records.
+                            mem.retain(|&(b, o, w), _| {
+                                b != base || o + bytes(w) <= off || o >= off + mine
+                            });
+                            if let Some(wb) = width(ctx, val)
+                                && let Some(v) = k.get(val)
+                            {
+                                mem.insert((base, off, wb), v & mask(wb));
+                                n_stored += 1;
+                            }
+                        }
+                    } else if let Some(base) = reaches_alloca(ctx, st, addr, &alias) {
+                        // A store through a variable offset of the slot:
+                        // anything it holds may be clobbered.
+                        mem.retain(|&(b, _, _), _| b != base);
+                    }
+                }
                 if let Some(v) = eval(ctx, &k, op) {
                     let r = op.deref(ctx).get_result(ctx, 0);
                     k.map.insert(r, v);
@@ -346,6 +606,13 @@ fn cost_of(
         if !progressed {
             break;
         }
+    }
+    if tracing {
+        tracing::info!(
+            target: "pliron::inline_cost",
+            "costtrace {fname}: n={} ncalls={} memcpy={n_memcpy}/{n_dissolved} fwd={n_fwd} stored={n_stored} escaped={} live={}/{} specmem={specmem}",
+            cost.n, cost.ncalls, escaped.len(), live.len(), bs.len()
+        );
     }
     // Dead pure ops, users before definitions (visit order is close to
     // dominance order; a use around a loop is missed and stays counted).

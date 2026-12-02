@@ -115,3 +115,58 @@ fn lean_cost_leaves_out_slot_traffic_and_dead_ops() {
     st.allocas.insert(slot, (4, 4));
     assert_eq!(lean_cost(ctx, &st, f, &pure), SpecCost { n: 2, ncalls: 0 });
 }
+
+// `specmem` (`PLIRON_INLINE_SPECMEM`): a constant that round-trips
+// through a local slot folds exactly like an SSA constant — post-inline
+// SROA undoes the round-trip, so the branch the load feeds really does
+// die. Exercised through `spec_cost_mem` because the environment variable
+// is process-wide and a test cannot toggle it without racing.
+const MEM_SRC: &str = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @h: llvm.func <builtin.integer i32() variadic = false> [] {
+  ^entry_block_1_0():
+    one = llvm.constant <builtin.integer <1: i32>> : builtin.integer i32;
+    zero = llvm.constant <builtin.integer <0: i32>> : builtin.integer i32;
+    s = llvm.alloca [builtin.integer i32 x one]  : llvm.ptr (0);
+    llvm.store *s <- zero ;
+    v = llvm.load s  : builtin.integer i32;
+    c = llvm.icmp v <EQ> zero : builtin.integer i1;
+    llvm.cond_br if c ^block_2_0() else ^block_3_0()
+  ^block_2_0():
+    a1 = llvm.add v, one <{nsw=false,nuw=false}>: builtin.integer i32;
+    a2 = llvm.mul a1, a1 <{nsw=false,nuw=false}>: builtin.integer i32;
+    a3 = llvm.xor a2, v : builtin.integer i32;
+    a4 = llvm.sub a3, one <{nsw=false,nuw=false}>: builtin.integer i32;
+    llvm.return a4
+  ^block_3_0():
+    llvm.return v
+  }
+}
+"#;
+
+#[test]
+fn mem_carried_constants_fold_with_specmem() {
+    use pliron_ir_opt::inline_cost::spec_cost_mem;
+    let ctx = &mut Context::new();
+    let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, MEM_SRC).expect("parse");
+    let m = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+    let f = funcs(ctx, m)[0];
+    let fops = pliron_ir_opt::inline::ops(ctx, pliron_ir_opt::inline::blocks(ctx, f)[0]);
+    let mut st = State::default();
+    // f's `one` and `zero`.
+    st.consts.insert(fops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+    st.consts.insert(fops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(0));
+    // The slot is a local alloca.
+    st.allocas.insert(fops[2].deref(ctx).get_result(ctx, 0), (4, 4));
+
+    // Without specmem the load is opaque: store, load, icmp, cond_br, the
+    // four-op arm with its return, the other return.
+    let plain = spec_cost_mem(ctx, &st, f, &[], false);
+    // With specmem the store's zero forwards into the load, the compare
+    // folds true and the small arm is dead; the folded arithmetic in the
+    // live arm goes too.
+    let mem = spec_cost_mem(ctx, &st, f, &[], true);
+    assert!(mem.n < plain.n, "specmem {mem:?} should beat plain {plain:?}");
+    assert_eq!(mem, SpecCost { n: 2, ncalls: 0 });
+}

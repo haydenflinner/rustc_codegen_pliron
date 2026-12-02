@@ -1603,6 +1603,13 @@ pub fn run(
     // percent (default 147: code-free ops are ~32% of the raw count the
     // thresholds were tuned on). Replaces the fold/mem bonuses.
     let spec = model && crate::env_is("PLIRON_INLINE_SPEC", "1");
+    // `PLIRON_INLINE_SPECMIN=1` (opt-in): size the callee as
+    // min(raw count, specialized cost) — the accurate walk can only ever
+    // *remove* ops that provably die post-inline, so unlike `SPEC` this
+    // never rejects a callee the raw model accepts: it is a strictly
+    // additive waiver for bodies whose size is memory-carried noise
+    // (std `hash_one`'s SipHash state init is 931 raw ops, ~150 real).
+    let specmin = model && crate::env_is("PLIRON_INLINE_SPECMIN", "1");
     let spec_scale: usize =
         crate::env_get("PLIRON_INLINE_SPEC_SCALE").and_then(|s| s.parse().ok()).unwrap_or(147);
     let mut spec_cache: FxHashMap<(String, Vec<Option<u128>>), crate::inline_cost::SpecCost> = FxHashMap::default();
@@ -2104,7 +2111,7 @@ pub fn run(
                         t = t.max(limit.saturating_mul(pgo_hot));
                     }
                     // The callee's size at this site: specialized (`spec`) or raw.
-                    let (sn, scalls) = if spec {
+                    let mut spec_sized = |args: &[Value]| {
                         let key: Vec<Option<u128>> = args
                             .iter()
                             .map(|a| match st.consts.get(*a) {
@@ -2113,10 +2120,21 @@ pub fn run(
                                 _ => None,
                             })
                             .collect();
-                        let sc = *spec_cache
+                        *spec_cache
                             .entry((cs.clone(), key))
-                            .or_insert_with(|| crate::inline_cost::spec_cost(ctx, st, ci.op, &args));
+                            .or_insert_with(|| crate::inline_cost::spec_cost(ctx, st, ci.op, args))
+                    };
+                    let (sn, scalls) = if spec {
+                        let sc = spec_sized(&args);
                         (sc.n.saturating_mul(spec_scale) / 100, sc.ncalls)
+                    } else if specmin {
+                        let sc = spec_sized(&args);
+                        let specn = sc.n.saturating_mul(spec_scale) / 100;
+                        if specn < ci.n {
+                            (specn, sc.ncalls)
+                        } else {
+                            (ci.n, ci.ncalls)
+                        }
                     } else {
                         (ci.n, ci.ncalls)
                     };
