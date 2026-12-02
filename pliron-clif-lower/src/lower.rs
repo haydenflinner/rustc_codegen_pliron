@@ -2315,7 +2315,7 @@ pub fn lower_module<'a>(
             >;
             let region_nn: FxHashMap<cranelift_codegen::ir::Value, Vec<Ptr<BasicBlock>>>;
             let block_region: FxHashMap<ir::Block, Ptr<BasicBlock>>;
-            let prof: FxHashMap<ir::Block, u64>;
+            let mut prof: FxHashMap<ir::Block, u64>;
             let lifetimes: Vec<(Vec<ir::StackSlot>, Option<ir::Inst>, ir::Block, bool)>;
             let nocap: FxHashMap<(ir::Inst, u32), u64>;
             let wclean: FxHashSet<(ir::Inst, u32)>;
@@ -2475,6 +2475,20 @@ pub fn lower_module<'a>(
                     .iter()
                     .filter_map(|(&cb, &rb)| st.prof_bcount.get(rb).map(|&c| (cb, c)))
                     .collect();
+                // `PLIRON_PGO_COLDFN=1` (opt-in): a function the profile
+                // never saw run (no nonzero block count) contributes no
+                // counts at all — zero is no information, not coldness
+                // evidence, and the CLIF consumers (loop passes keying on
+                // `prof == Some(&0)`, placement, spill weights) must treat
+                // it as unprofiled. Cold-marking a whole never-run body
+                // cost tokenize +23% and, jointly with the loop passes,
+                // sortw +20% exact instructions under a hashmap+hmget-only
+                // profile (target/pginline-report.md).
+                if pliron_cfg::env_is("PLIRON_PGO_COLDFN", "1")
+                    && !prof.values().any(|&c| c > 0)
+                {
+                    prof.clear();
+                }
                 retake_scratch!(
                     scratch, fl, vals, cconst, blocks, frefs, cfrefs, gvs, vars, bool01, va_fids,
                     opnds, succs
@@ -9853,12 +9867,22 @@ fn cold_blocks(
 ) -> rustc_hash::FxHashSet<Ptr<BasicBlock>> {
     let mut cold = rustc_hash::FxHashSet::default();
     let term = |b: Ptr<BasicBlock>| b.deref(ctx).iter(ctx).last().unwrap();
+    // `PLIRON_PGO_COLDFN=1` (opt-in): count-0 blocks are cold-marked only
+    // when the function itself ran in the profile (nonzero entry count).
+    // A count-0 block in a function the profile never saw is no
+    // information, not coldness evidence — marking the whole body cold
+    // deoptimizes code that can run hot in production (tokenize +23%
+    // exact instructions under a hashmap+hmget-only profile;
+    // target/pginline-report.md).
+    let fn_ran = !pliron_cfg::env_is("PLIRON_PGO_COLDFN", "1")
+        || crate::pgo::block_count(st, pblocks[0]).is_some_and(|c| c > 0);
     for &b in pblocks {
         let hit = b.deref(ctx).iter(ctx).any(|op| {
             Operation::is_op::<UnreachableOp>(op, ctx)
                 || crate::inline::direct_callee(ctx, st, op)
                     .is_some_and(|s| st.funcs.get(s).is_some_and(|f| f.cold))
         }) || (!pliron_cfg::env_is("PLIRON_PGO_COLD", "0")
+            && fn_ran
             && crate::pgo::block_count(st, b).is_some_and(|c| c == 0));
         if hit {
             cold.insert(b);

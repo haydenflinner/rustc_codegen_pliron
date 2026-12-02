@@ -1942,7 +1942,19 @@ pub fn run(
                     // `PLIRON_PGO_INLINE=0`: ablation, the inliner ignores
                     // callsite counts.
                     let site_count = if pgo_inline { crate::pgo::block_count(st, b) } else { None };
-                    if pgo_coldsite && !f.always_inline && site_count == Some(0) {
+                    // `PLIRON_PGO_COLDFN=1` (opt-in): the never-ran reject
+                    // applies only in functions the profile actually saw run
+                    // (nonzero entry count). A count-0 block in a hot caller
+                    // is genuine cold evidence; a count-0 block in a caller
+                    // the profile never saw is no information at all — the
+                    // reject there vetoes the static loop-glue assembly of
+                    // code that may run hot in production (the kernels bench
+                    // profiled on hashmap+hmget ran tokenize's scan loop
+                    // through out-of-line per-character iterator calls:
+                    // 6.6x exact instructions; target/pginline-report.md).
+                    let coldfn = crate::env_is("PLIRON_PGO_COLDFN", "1")
+                        && !crate::pgo::func_count(st, caller).is_some_and(|c| c > 0);
+                    if pgo_coldsite && !coldfn && !f.always_inline && site_count == Some(0) {
                         pliron_cfg::remark!("inline", sym, cs; "reject (cold callsite: profile count 0)");
                         if verbose {
                             if pliron_cfg::tracing_on() {

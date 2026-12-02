@@ -472,6 +472,8 @@ targets among the vtables the crate instantiates (`src/devirt.rs`).
 | `PLIRON_PGO_ATOMIC=1` | `atomicrmw` counter ops instead of load/add/store (races lose counts by default, same as LLVM) |
 | `PLIRON_PGO_LOOP=0` | the CLIF loop passes ignore the profile (ablation) |
 | `PLIRON_PGO_EXPECT=0` / `PLIRON_PGO_INLINE=0` / `PLIRON_PGO_COLD=0` | ablations: no branch expectations from the profile / the inliner ignores call-site counts / zero-count blocks are not marked cold |
+| `PLIRON_PGO_COLDSITE=0` | ablation: never-ran call sites stay inlinable |
+| `PLIRON_PGO_COLDFN=1` | zero count is coldness evidence only where the profile saw the function run: the never-ran-callsite reject and the count-0 cold marking apply only in functions with a nonzero entry count, and never-run functions contribute no counts to the CLIF pipeline at all. Default off pending the held-out matrix; on a hashmap+hmget-only profile of the kernels bench it eliminates the unprofiled-kernel catastrophe exactly (tokenize 503.6m -> 76.1m executed instructions, sortw 285.3m -> 96.2m) with the profiled kernels unchanged — `target/pginline-report.md` |
 | `PLIRON_PGO_BUNDLE=0` | the bundle above stays off |
 
 ## Non-goals (for now)
