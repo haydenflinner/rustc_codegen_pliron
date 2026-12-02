@@ -526,74 +526,200 @@ fn move_start_marker(
     true
 }
 
+/// Insert `[lo, hi)` into a sorted, coalesced half-open interval set.
+/// The use-cone walk caps the number of accesses feeding these sets, so
+/// the quadratic-looking insertion stays bounded by that same small cap.
+fn range_insert(rs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+    if lo >= hi {
+        return;
+    }
+    rs.push((lo, hi));
+    rs.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(rs.len());
+    for &(a, b) in rs.iter() {
+        match out.last_mut() {
+            Some(x) if a <= x.1 => x.1 = x.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    *rs = out;
+}
+
+/// Does `[lo, hi)` intersect the interval set?
+fn range_overlaps(rs: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+    rs.iter().any(|&(a, b)| lo < b && a < hi)
+}
+
+/// Remove `[lo, hi)` from the sorted, coalesced interval set.
+fn range_subtract(rs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+    if lo >= hi {
+        return;
+    }
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(rs.len() + 1);
+    for &(a, b) in rs.iter() {
+        if hi <= a || b <= lo {
+            out.push((a, b));
+            continue;
+        }
+        if a < lo {
+            out.push((a, lo.min(b)));
+        }
+        if hi < b {
+            out.push((hi.max(a), b));
+        }
+    }
+    *rs = out;
+}
+
+/// A route state's at-risk bytes are exact while they stay small. Past
+/// this cap collapse them to their hull: that adds bytes to the scan
+/// (conservative — it can only refuse) and keeps one memcpy's route
+/// state bounded independent of how fragmentation alternates in a loop.
+const MAX_ROUTE_RANGES: usize = 16;
+
+/// Fixed per-copy budget for the mirror dataflow. The cap makes the
+/// pass linear in the number of memcpy candidates; 32768 is enough for
+/// the large loop-shaped held-out functions to reach their fixed point
+/// (the old byte-blind scan used 8192 for a less precise per-route walk).
+const DST_SCAN_BUDGET: usize = 32768;
+
+fn cap_route_ranges(rs: &mut Vec<(u64, u64)>) {
+    if rs.len() > MAX_ROUTE_RANGES {
+        let hull = (rs.first().unwrap().0, rs.last().unwrap().1);
+        rs.clear();
+        rs.push(hull);
+    }
+}
+
+/// Union `add` into a normalized interval set; returns whether it grew.
+fn add_ranges(rs: &mut Vec<(u64, u64)>, add: &[(u64, u64)]) -> bool {
+    let before = rs.clone();
+    for &(lo, hi) in add {
+        range_insert(rs, lo, hi);
+    }
+    cap_route_ranges(rs);
+    *rs != before
+}
+
 /// The `dst`-reader mirror scan, shared by the coverage and dominance
 /// paths of `try_forward`: the transform drops `m`'s write, so a `dst`
 /// read sees the last write among {plain `dst` writes, `m`} before it —
 /// after the rebase, among {plain `dst` writes, `tmp` writers}. Walking
-/// backward from each op that may read the copy range, the first
-/// byte-changing touch must be `m` (the reader sits in the copied window)
-/// or a plain `dst` write (it hides anything earlier). A `tmp` writer
-/// there means the write sat between `m` and the reader — its new bytes
-/// would leak into `dst` ahead of schedule. Pure reads are transparent
-/// (they change nothing) and `Other` is too — it may not write, so it
-/// can't cut the route — while calls and escapes are seeded like plain
-/// readers: their own consistency is proven by their own backward scan.
-/// Routes reaching pred-less blocks leave `dst` alloca-undef on both
-/// sides. Returns the refusal reason, `None` when every route is clean.
+/// backward from each op that may read the copy range, a route carries
+/// the reader bytes no later `dst` write seen on that route provably
+/// hides. `m` writes the whole copy and hides them all; a plain `dst`
+/// write subtracts exactly the byte ranges it writes. A `tmp` writer
+/// overlapping any byte still at risk means the write sat between the
+/// hiding write (or the copy) and the reader — its new bytes would leak
+/// into `dst` ahead of schedule. Pure reads are transparent (they change
+/// nothing) and `Other` is too — it may not write, so it can't hide a
+/// byte — while calls and escapes are seeded like plain readers: their
+/// own consistency is proven by their own backward scan. Routes reaching
+/// pred-less blocks leave `dst` alloca-undef on both sides. Returns the
+/// refusal reason, `None` when every route is clean.
 ///
-/// The scan is byte-insensitive: a `tmp` writer of even one byte of the
-/// copy range refuses a reader of disjoint bytes on the same route. That
-/// is the cover path's original conservatism, kept for the dominance path
-/// — a read of `dst` ahead of its copy is rare in rustc's IR, and the
-/// alternative (per-byte route sets) costs exactly the complexity the
-/// mirror scan exists to avoid.
+/// Byte precision matters in both directions. Treating a one-byte `dst`
+/// store as hiding the whole route was unsound: the unhidden bytes of a
+/// larger post-loop read still saw rejected-iteration `tmp` writes
+/// (`tests/pwritecut`). Subtracting only covered bytes also keeps the
+/// old intended precision: a read completely hidden by a later partial
+/// write can still forward. Interval subtraction is linear in the tiny
+/// interval list, route states are capped by `MAX_ROUTE_RANGES`, and the
+/// op budget below is a fixed per-copy constant.
 fn dst_reader_scan(
     ctx: &Context,
     touch: &Touches,
-    wset: &FxHashSet<Ptr<Operation>>,
+    writers: &[(Ptr<Operation>, u64, u64)],
+    m: Ptr<Operation>,
+    n: u64,
 ) -> Option<&'static str> {
-    let mut rseen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
-        FxHashSet::default();
-    let mut stack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
-    for (&r, &kind) in touch {
-        if kind == TouchKind::Write {
-            continue;
-        }
-        if let Some(rb) = r.deref(ctx).get_parent_block() {
-            stack.push((rb, Some(r)));
+    let mut wmap: FxHashMap<Ptr<Operation>, Vec<(u64, u64)>> = FxHashMap::default();
+    for &(w, lo, hi) in writers {
+        range_insert(wmap.entry(w).or_default(), lo, hi);
+    }
+
+    // Backward byte dataflow over blocks. `out[b]` is the union, at the
+    // end of `b`, of reader bytes not yet provably hidden by a later
+    // `dst` write on some suffix. Unioning at control-flow joins is the
+    // right precision for this question: the property is existential
+    // over routes and bytes, and the transfer through a block applies
+    // the writes common to that block's suffix. Scanning backward, a
+    // reader adds the bytes it may read, a located write subtracts only
+    // the bytes it must write, and `m` clears the whole copy range.
+    let mut out: FxHashMap<Ptr<BasicBlock>, Vec<(u64, u64)>> = FxHashMap::default();
+    let mut work: Vec<Ptr<BasicBlock>> = Vec::new();
+    let mut inwork: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    for (&r, access) in touch {
+        if access.kind != TouchKind::Write {
+            if let Some(rb) = r.deref(ctx).get_parent_block() {
+                if inwork.insert(rb) {
+                    work.push(rb);
+                }
+            }
         }
     }
+
     let mut steps = 0usize;
-    while let Some((b, upto)) = stack.pop() {
-        if !rseen.insert((b, upto)) {
-            continue;
-        }
+    while let Some(b) = work.pop() {
+        inwork.remove(&b);
+        let mut bytes = out.get(&b).cloned().unwrap_or_default();
         let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
-        let end = upto
-            .and_then(|u| ops.iter().position(|&o| o == u))
-            .unwrap_or(ops.len());
-        let mut cut = false;
-        for &o in ops[..end].iter().rev() {
+        let first_reader = ops
+            .iter()
+            .position(|o| touch.get(o).is_some_and(|a| a.kind != TouchKind::Write));
+        for (pos, o) in ops.iter().copied().enumerate().rev() {
             steps += 1;
-            if steps > 8192 {
+            if steps > DST_SCAN_BUDGET {
                 return Some("route scan over budget");
             }
-            if wset.contains(&o) {
-                return Some("tmp write reaches a dst reader after the copy");
+            if let Some(wr) = wmap.get(&o) {
+                if wr.iter().any(|&(lo, hi)| range_overlaps(&bytes, lo, hi)) {
+                    return Some("tmp write reaches a dst reader after the copy");
+                }
             }
-            // `m` is `Write` — a reader in the copied window stops
-            // there; a plain `dst` write hides anything earlier.
-            // `Read` and `Other` are transparent: neither provably
-            // writes the bytes.
-            if let Some(&TouchKind::Write) = touch.get(&o) {
-                cut = true;
+            if o == m {
+                bytes.clear();
+                continue;
+            }
+            let Some(access) = touch.get(&o) else {
+                continue;
+            };
+            match access.kind {
+                TouchKind::Write => {
+                    for &(lo, hi) in &access.ranges {
+                        range_subtract(&mut bytes, lo, hi);
+                    }
+                    cap_route_ranges(&mut bytes);
+                }
+                TouchKind::Read | TouchKind::Other => {
+                    // `Other` may observe through an unlocated or
+                    // otherwise unknown extent, so it is a reader of the
+                    // whole copy. A pure reader with any unknown access
+                    // is conservative in the same way; otherwise use
+                    // exactly the ranges `base_touches` placed in it.
+                    if access.kind == TouchKind::Other || access.unknown {
+                        add_ranges(&mut bytes, &[(0, n)]);
+                    } else {
+                        let rs = access.ranges.clone();
+                        add_ranges(&mut bytes, &rs);
+                    }
+                }
+            }
+            // Once the propagated bytes are gone and the earliest reader
+            // in this block has been seeded, earlier ops cannot affect
+            // any reader whose suffix passes through this block.
+            if bytes.is_empty() && first_reader.is_none_or(|r| pos <= r) {
                 break;
             }
         }
-        if cut {
+        if bytes.is_empty() {
             continue;
         }
-        stack.extend(b.preds(ctx).into_iter().map(|p| (p, None)));
+        for p in b.preds(ctx) {
+            if add_ranges(out.entry(p).or_default(), &bytes) && inwork.insert(p) {
+                work.push(p);
+            }
+        }
     }
     None
 }
@@ -1036,7 +1162,7 @@ fn try_forward(
             }
         }
         // `dst` readers get the mirror check — see `dst_reader_scan`.
-        if let Some(e) = dst_reader_scan(ctx, &touch, &wset) {
+        if let Some(e) = dst_reader_scan(ctx, &touch, &writers, m, n) {
             why!("{e}");
         }
     } else if !all_dom {
@@ -1055,11 +1181,10 @@ fn try_forward(
         // clobbered the accepted payload). The scan is over the whole
         // copy range, so it needs the range's own touch set — the
         // per-writer windows below only cover each writer's bytes.
-        let wset: FxHashSet<Ptr<Operation>> = writers.iter().map(|&(w, _, _)| w).collect();
         let Some(dtouch) = base_touches(ctx, st, dbase, size, doff, n) else {
             why!("dst use-cone not fully walkable");
         };
-        if let Some(e) = dst_reader_scan(ctx, &dtouch, &wset) {
+        if let Some(e) = dst_reader_scan(ctx, &dtouch, &writers, m, n) {
             why!("{e}");
         }
         // Between a writer and `m`, nothing may touch the range that writer
@@ -1113,7 +1238,7 @@ fn try_forward(
                         cut = true;
                         break;
                     }
-                    if o != m && t.get(&o).is_some_and(|&k| k != TouchKind::Read) {
+                    if o != m && t.get(&o).is_some_and(|a| a.kind != TouchKind::Read) {
                         why!("dst changed on a route that reaches the copy again");
                     }
                 }
@@ -1228,7 +1353,7 @@ fn try_forward(
                         cut = true;
                         break;
                     }
-                    if t.get(&o).is_some_and(|&k| k != TouchKind::Read) {
+                    if t.get(&o).is_some_and(|a| a.kind != TouchKind::Read) {
                         why!("dst changed on a route from the copy to a post-copy read");
                     }
                 }
@@ -1754,9 +1879,60 @@ enum TouchKind {
     Other,
 }
 
+/// One op's accesses of the queried range. `ranges` are half-open byte
+/// intervals relative to the query's `off` (not to `base`); they are
+/// exact for a pure `Read`/`Write` access kind. `unknown` means at least
+/// one access had no statically placed extent. `Other` is deliberately
+/// opaque as a byte range: it may be a merged read+write or an escape,
+/// so callers seed it as a whole-range possible reader and never use it
+/// as a hiding write.
+#[derive(Clone)]
+struct BaseTouch {
+    kind: TouchKind,
+    ranges: Vec<(u64, u64)>,
+    unknown: bool,
+}
+
+impl BaseTouch {
+    fn new(kind: TouchKind, range: Option<(u64, u64)>) -> Self {
+        let mut ranges = Vec::new();
+        if kind != TouchKind::Other {
+            if let Some((lo, hi)) = range {
+                ranges.push((lo, hi));
+            }
+        }
+        BaseTouch { kind, ranges, unknown: kind == TouchKind::Other || range.is_none() }
+    }
+}
+
+/// Merge one located (or unknown) access into `op`'s touch. Mixed
+/// read/write access becomes `Other`, whose range precision is abandoned
+/// rather than guessed.
+fn record_touch(
+    out: &mut Touches,
+    op: Ptr<Operation>,
+    kind: TouchKind,
+    range: Option<(u64, u64)>,
+) {
+    if let Some(e) = out.get_mut(&op) {
+        if e.kind == TouchKind::Other || e.kind != kind {
+            e.kind = TouchKind::Other;
+            e.ranges.clear();
+            e.unknown = true;
+        } else {
+            match range {
+                Some((lo, hi)) => range_insert(&mut e.ranges, lo, hi),
+                None => e.unknown = true,
+            }
+        }
+        return;
+    }
+    out.insert(op, BaseTouch::new(kind, range));
+}
+
 /// Every op that may touch the range, classified — `Read` and `Other`
 /// may observe the bytes, `Write` and `Other` may change them.
-type Touches = FxHashMap<Ptr<Operation>, TouchKind>;
+type Touches = FxHashMap<Ptr<Operation>, BaseTouch>;
 
 /// Every op that may touch bytes `[off, off+len)` of the alloca `base`,
 /// walked through GEP chains (`None` = the walk overflowed or the base's
@@ -1801,7 +1977,7 @@ fn base_touches(
             if Operation::is_op::<GetElementPtrOp>(op, ctx) {
                 if i != 0 {
                     // The pointer is an index — it escapes as a scalar.
-                    out.insert(op, TouchKind::Other);
+                    record_touch(&mut out, op, TouchKind::Other, None);
                     escaped = true;
                     continue;
                 }
@@ -1838,7 +2014,7 @@ fn base_touches(
                 if !positional {
                     escaped = true;
                 }
-                out.insert(op, TouchKind::Other);
+                record_touch(&mut out, op, TouchKind::Other, None);
                 continue;
             }
             // Byte range of the access, when it is statically known.
@@ -1880,11 +2056,18 @@ fn base_touches(
                 }
                 (None, TouchKind::Other)
             };
-            if range.is_none_or(|(lo, n)| lo < off + len && off < lo.saturating_add(n)) {
-                let e = out.entry(op).or_insert(kind);
-                if *e != kind {
-                    *e = TouchKind::Other;
+            match range {
+                Some((lo, width)) => {
+                    // Clip the access to the query and record it relative
+                    // to `off`; a zero-width access touches nothing.
+                    let qend = off.saturating_add(len);
+                    let a = lo.max(off);
+                    let b = lo.saturating_add(width).min(qend);
+                    if a < b {
+                        record_touch(&mut out, op, kind, Some((a - off, b - off)));
+                    }
                 }
+                None => record_touch(&mut out, op, kind, None),
             }
         }
     }
@@ -1936,7 +2119,7 @@ fn base_touches(
                         || Operation::is_op::<AtomicStoreOp>(op, ctx)
                 };
                 if wild {
-                    out.insert(op, TouchKind::Other);
+                    record_touch(&mut out, op, TouchKind::Other, None);
                 }
             }
         }
@@ -2650,6 +2833,44 @@ mod tests {
         let st = &mut State::default();
         let (f, m) = cond_fixture(body, ctx, st);
         assert!(!try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// The partial-write-cut blind spot: the reject arm writes only byte
+    /// 0 of `dst`, while the exit read is bytes [0, 8). The byte-blind
+    /// scan cut at that store and never saw the rejected iteration's
+    /// `tmp` writer behind it, although bytes [1, 8) are not hidden.
+    /// Must refuse.
+    #[test]
+    fn cond_copy_in_loop_partial_dst_write_refused() {
+        let body = "            llvm.store *tmp <- v;\n            llvm.store *tmp8 <- v;\n            llvm.cond_br if flag ^accept() else ^skip()\n          ^accept():\n            m = llvm.call_intrinsic @\"llvm.memcpy\" (dst, tmp, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            llvm.br ^merge()\n          ^skip():\n            b = llvm.constant <builtin.integer <9: i8>> : builtin.integer i8;\n            llvm.store *dst <- b;\n            llvm.br ^merge()\n          ^merge():\n            llvm.cond_br if flag ^loop() else ^exit()\n          ^exit():\n            r = llvm.load dst : builtin.integer i64;\n";
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = cond_fixture(body, ctx, st);
+        assert!(!try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// Precision control: the same one-byte reject-arm store completely
+    /// hides a one-byte exit read, so no `tmp` byte can leak into that
+    /// reader. Must still forward.
+    #[test]
+    fn cond_copy_in_loop_hidden_byte_read_forwarded() {
+        let body = "            llvm.store *tmp <- v;\n            llvm.store *tmp8 <- v;\n            llvm.cond_br if flag ^accept() else ^skip()\n          ^accept():\n            m = llvm.call_intrinsic @\"llvm.memcpy\" (dst, tmp, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            llvm.br ^merge()\n          ^skip():\n            b = llvm.constant <builtin.integer <9: i8>> : builtin.integer i8;\n            llvm.store *dst <- b;\n            llvm.br ^merge()\n          ^merge():\n            llvm.cond_br if flag ^loop() else ^exit()\n          ^exit():\n            r = llvm.load dst : builtin.integer i8;\n";
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = cond_fixture(body, ctx, st);
+        assert!(try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// Precision control: an eight-byte reject-arm store hides the whole
+    /// eight-byte exit read even though it covers only half the copy.
+    /// Must still forward.
+    #[test]
+    fn cond_copy_in_loop_hidden_wide_read_forwarded() {
+        let body = "            llvm.store *tmp <- v;\n            llvm.store *tmp8 <- v;\n            llvm.cond_br if flag ^accept() else ^skip()\n          ^accept():\n            m = llvm.call_intrinsic @\"llvm.memcpy\" (dst, tmp, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            llvm.br ^merge()\n          ^skip():\n            llvm.store *dst <- v;\n            llvm.br ^merge()\n          ^merge():\n            llvm.cond_br if flag ^loop() else ^exit()\n          ^exit():\n            r = llvm.load dst : builtin.integer i64;\n";
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = cond_fixture(body, ctx, st);
+        assert!(try_forward(ctx, st, f, &mut None, &mut None, &[], m));
     }
 
     /// Control: the same shape with the copy unconditional — every
@@ -4380,15 +4601,15 @@ fn srcfwd_one(
                 // walked through the block params that carry them
                 // (`base_touches` follows `succ_param`; `src_touches`
                 // would call the branch operand itself an escape).
-                let mut out: Touches = FxHashMap::default();
+                let mut out: FxHashMap<Ptr<Operation>, TouchKind> = FxHashMap::default();
                 for &(b, o) in edges {
                     let sz = st.allocas.get(b).map(|x| x.0).unwrap_or(0);
                     let Some(t2) = base_touches(ctx, st, b, sz, o, n) else {
                         sfno!(name, "source walk budget");
                     };
                     for (op, k) in t2 {
-                        let e = out.entry(op).or_insert(k);
-                        if *e != k {
+                        let e = out.entry(op).or_insert(k.kind);
+                        if *e != k.kind {
                             *e = TouchKind::Other;
                         }
                     }

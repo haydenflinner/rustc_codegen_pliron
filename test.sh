@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn
-#   partinline solecopy srcfwd rustfacts nopcopy
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -1065,6 +1065,14 @@ t_fragcopyout() {
   PLIRON_SROA_FRAGCOPY_OUT=0 rustc $BE --edition 2021 -O tests/fragcopyout/main.rs -o $out/fragcopyout$exe && [[ "$($out/fragcopyout$exe)" == "$want" ]]
 }
 
+t_pwritecut() {
+  # memcpyopt's dst-reader scan must not let a partial dst write on the
+  # copy-bypassing arm hide the tmp writes behind it: rejected leaves may
+  # update x, not tear the rest of the accepted leaf.
+  rustc $BE --edition 2021 -O tests/pwritecut/main.rs -o $out/pwritecut$exe &&
+    $out/pwritecut$exe | diff --strip-trailing-cr - tests/pwritecut/expected.out
+}
+
 t_nopcopy() {
   # PLIRON_MEMCPYOPT_NOPCOPY=1 (opt-in): erase `memcpy`/`memmove` whose dst
   # and src resolve to the same `(base, offset)`. `phisimp` binding a
@@ -1685,16 +1693,16 @@ t_immsynth() {
     "$llvmod" -d --no-show-raw-insn $out/immsynthpin.o > $out/immsynthpin.dis
     local fn n
     for fn in serde_backslash serde_himask serde_lomask; do
-      awk "/${fn}.*>:\$/{p=1;next} /^\$/{p=0} p" $out/immsynthpin.dis > $out/immsynthpin.$fn
+      awk "/${fn}.*>:\$/{p=1;next} p { print; if (\$0 ~ /[[:space:]]ret([[:space:]]|$)/) exit }" $out/immsynthpin.dis > $out/immsynthpin.$fn
       n=$(grep -cE "^\s*[0-9a-f]+:" $out/immsynthpin.$fn)
       # 2 materialization instructions + ret = 3 lines.
       [[ -n "$n" && "$n" -le 3 ]] || { echo "immsynth: $fn materializes in more than 2 instructions ($n)" >&2; return 1; }
     done
-    awk '/random_u64.*>:$/{p=1;next} /^$/{p=0} p' $out/immsynthpin.dis > $out/immsynthpin.random
+    awk '/random_u64.*>:$/{p=1;next} p { print; if ($0 ~ /[[:space:]]ret([[:space:]]|$)/) exit }' $out/immsynthpin.dis > $out/immsynthpin.random
     n=$(grep -cE "^\s*[0-9a-f]+:" $out/immsynthpin.random)
     # 4 slice instructions + ret = 5 lines; the invariant is it never gets LONGER.
     [[ -n "$n" && "$n" -le 5 ]] || { echo "immsynth: random u64 regressed past 4 instructions ($n)" >&2; return 1; }
-    awk '/exact_mask.*>:$/{p=1;next} /^$/{p=0} p' $out/immsynthpin.dis > $out/immsynthpin.mask
+    awk '/exact_mask.*>:$/{p=1;next} p { print; if ($0 ~ /[[:space:]]ret([[:space:]]|$)/) exit }' $out/immsynthpin.dis > $out/immsynthpin.mask
     n=$(grep -cE "^\s*[0-9a-f]+:" $out/immsynthpin.mask)
     [[ -n "$n" && "$n" -le 2 ]] || { echo "immsynth: exact logical immediate not a single orr ($n)" >&2; return 1; }
   fi
@@ -2175,6 +2183,7 @@ want sretnosync && t_sretnosync
 want bigtmp && t_bigtmp
 want fragcopyout && t_fragcopyout
 want nopcopy && t_nopcopy
+want pwritecut && t_pwritecut
 want shrinkwrap && t_shrinkwrap
 want sibcall && t_sibcall
 want x18 && t_x18
