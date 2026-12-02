@@ -1304,9 +1304,39 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
     let mut closure_epoch = 0usize;
     let mut closure_list: Vec<u32> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
+    // `PLIRON_XCGU_ONLY=<substr>` (EXPERIMENT-ONLY, never default-on):
+    // admit only candidates whose name contains the substring — the
+    // narrowest possible hand-admission for discriminator measurements
+    // (does inlining `hash_one` alone win hashmap / cost hmget?). Deps
+    // are unaffected: they ride in the admitted candidate's closure.
+    let only = crate::env_get("PLIRON_XCGU_ONLY");
+    // `PLIRON_XCGU_NOT=<substr>` (EXPERIMENT-ONLY): the inverse filter —
+    // matching items leave `remaining` entirely, so they can neither be
+    // admitted nor ride into another candidate's closure as a dep (the
+    // closures that need them stay coverable only when the item is
+    // external — exactly the no-copy semantics the experiment wants).
+    if let Some(o) = crate::env_get("PLIRON_XCGU_NOT") {
+        for &c in &candidates {
+            if x.fn_inst(c)
+                .map(|i| with_no_trimmed_paths!(i.to_string()).contains(o))
+                .unwrap_or(false)
+            {
+                bitset_remove(&mut remaining, c);
+            }
+        }
+    }
     for &c in &candidates {
         if !bitset_contains(&remaining, c) || bitset_contains(&emit, c) {
             continue;
+        }
+        if let Some(o) = only {
+            let nm = x
+                .fn_inst(c)
+                .map(|i| with_no_trimmed_paths!(i.to_string()))
+                .unwrap_or_default();
+            if !nm.contains(o) {
+                continue;
+            }
         }
         closure_epoch += 1;
         let epoch = closure_epoch;
