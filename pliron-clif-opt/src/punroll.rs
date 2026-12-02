@@ -3469,6 +3469,64 @@ pub(crate) fn resolve_affine(
     }
 }
 
+/// `v` resolved through in-body single-valued joins: a param of an
+/// in-body block whose every incoming edge binds the *same* value
+/// resolves to that value (recursively). This is the shape the
+/// multi-latch merge (`PLIRON_LOOPROT_MERGE`) leaves for the slots the
+/// arms carry unchanged: the merged latch forwards its own params to
+/// `h`, so a loop-invariant bound the unmerged latches read as `h`'s
+/// param reaches the merged latch's test as the join's param instead —
+/// fed the same `h` param on every arm edge. Exact-value identity is
+/// value-correct (not just invariance): whatever the edges bind, the
+/// param equals it at runtime. Divergent edges (a genuinely carried
+/// slot) fail the resolution. Fuel caps degenerate param cycles.
+fn resolve_join_value(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    h: Block,
+    body: &FxHashSet<Block>,
+    v: Value,
+    fuel: usize,
+) -> Option<Value> {
+    let mut v = func.dfg.resolve_aliases(v);
+    let mut fuel = fuel;
+    while let cranelift_codegen::ir::ValueDef::Param(b, j) = func.dfg.value_def(v) {
+        // `h` params are terminals (the invariant check reads them
+        // slot-wise); out-of-body params are terminals too.
+        if b == h || !body.contains(&b) {
+            return Some(v);
+        }
+        if fuel == 0 {
+            return None;
+        }
+        fuel -= 1;
+        let mut merged = None;
+        for p in cfg.pred_iter(b) {
+            if !body.contains(&p.block) {
+                // A second entry — the param is not a single value.
+                return None;
+            }
+            for bc in func.dfg.insts[p.inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if bc.block(&func.dfg.value_lists) != b {
+                    continue;
+                }
+                let BlockArg::Value(a) = bc.args(&func.dfg.value_lists).nth(j)? else {
+                    return None;
+                };
+                let a = func.dfg.resolve_aliases(a);
+                if merged.is_some_and(|m| m != a) {
+                    return None;
+                }
+                merged = Some(a);
+            }
+        }
+        v = merged?;
+    }
+    Some(v)
+}
+
 /// `find_count`'s counterpart for region latches: `a cc bound` where `a`
 /// resolves (through in-body params) to `hparam + d` stepping `+s` on
 /// *every* backedge in `backedges`, `bound` loop-invariant. Also accepts
@@ -3516,8 +3574,23 @@ pub(crate) fn latch_count(
         let step = step?;
         // Bound must be loop-invariant: defined outside the body, or a
         // header param passed back unchanged on every backedge (usable
-        // at hu as hu's own param).
-        let b = func.dfg.resolve_aliases(b);
+        // at hu as hu's own param). The merged latch's test reads the
+        // join's pass-through params, so both the bound and the
+        // backedge args are first resolved through single-valued joins
+        // (`PLIRON_LOOPROT_MERGE`; without a merge the resolution is the
+        // identity and this is the old check verbatim).
+        // `PLIRON_PUNROLL_JOIN` (opt-in, measuring for default): the
+        // through-join read; `=0`-style fallback is the pre-fix shape
+        // where only raw values are examined.
+        let join = pliron_cfg::env_is("PLIRON_PUNROLL_JOIN", "1");
+        let rjv = |v: Value| -> Option<Value> {
+            if join {
+                resolve_join_value(func, cfg, h, body, v, 16)
+            } else {
+                Some(func.dfg.resolve_aliases(v))
+            }
+        };
+        let b = rjv(b)?;
         let mut bpidx = None;
         if let Some(bi) = func.dfg.value_def(b).inst() {
             let bb = func.layout.inst_block(bi)?;
@@ -3536,7 +3609,7 @@ pub(crate) fn latch_count(
                 backedges.iter().all(|bc| {
                     matches!(
                         bc.args(&func.dfg.value_lists).nth(q),
-                        Some(BlockArg::Value(v)) if func.dfg.resolve_aliases(v) == b
+                        Some(BlockArg::Value(v)) if rjv(v) == Some(b)
                     )
                 })
             };
