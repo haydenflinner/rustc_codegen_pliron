@@ -1430,6 +1430,50 @@ fn split(
             );
         }
     }
+    // `PLIRON_SROA_MOVEWHOLE=0` off: a large aggregate moved whole and
+    // only lightly field-accessed stays whole even when its slices are
+    // aligned words. `PINWHOLE` covers the pinned/sret shape and
+    // `FRAGCOPY` the byte-fragmented one; neither covers regex-syntax's
+    // 224-byte `GroupState` (`{i64, [27 x i64]}`), whose first word is
+    // tested a few times while the whole object is memcpy'd in and out.
+    // Split, those words become SSA values at every block edge — dozens
+    // of block parameters, zero moves and scalar copies — where the
+    // memory copy is a few vector moves. wasm32 measured no size win and
+    // a small regression: without architectural register allocation the
+    // scalar slices already become locals, so restricting this to targets
+    // with regalloc is a measurement gate, not an ISA-specific transform.
+    // The direct-access cap keeps aggregates the function actually
+    // computes on (arrays, hot fields) scalarized; the touched-slice cap
+    // keeps the pass-through shape (most of the object merely copied)
+    // memory-resident.
+    let word: u64 = crate::env_get("PLIRON_SROA_FRAGWORD")
+        .and_then(|v| v.parse().ok())
+        .filter(|w: &u64| w.is_power_of_two())
+        .unwrap_or(st.target.word_bytes());
+    if st.target.has_regalloc() && !crate::env_is("PLIRON_SROA_MOVEWHOLE", "0") {
+        let whole_copy = acc
+            .iter()
+            .any(|x| matches!(x.kind, Kind::Copy { n, .. } if x.off == 0 && n == size));
+        let mut touched = vec![false; sl.len()];
+        let mut direct = 0usize;
+        for x in &acc {
+            if !matches!(x.kind, Kind::Load | Kind::Store) || x.flow {
+                continue;
+            }
+            direct += 1;
+            let n = access_ty(ctx, x).map(|t| size_align(ctx, t).0).unwrap_or(size);
+            for (i, sx) in sl.iter().enumerate() {
+                if x.off < sx.off + sx.size && sx.off < x.off + n {
+                    touched[i] = true;
+                }
+            }
+        }
+        let nt = touched.iter().filter(|&&t| t).count();
+        let pieces: Vec<(u64, u64)> = sl.iter().map(|x| (x.off, x.size)).collect();
+        if whole_copy && move_whole_stays_whole(size, &pieces, direct, nt, word) {
+            return refuse(st, a, "movewhole");
+        }
+    }
     // `PLIRON_SROA_FRAGCOPY=<k>` (default 8, `=0` off): an aggregate that
     // is copied whole, that direct accesses cut into more pieces than it
     // has words (at least two of them off word boundaries), and that sees
@@ -2614,6 +2658,25 @@ fn forward_single_store_d(
     n
 }
 
+/// `PLIRON_SROA_MOVEWHOLE`: a large whole-copied aggregate stays whole
+/// when direct loads/stores touch at most a third of its pieces and are
+/// light overall (at most two per piece). A pure copy temporary has no
+/// direct accesses and is better scalarized: SSA forwarding can erase the
+/// temporary copy entirely. `size`/`word` are bytes.
+fn move_whole_stays_whole(
+    size: u64,
+    pieces: &[(u64, u64)],
+    direct: usize,
+    touched: usize,
+    word: u64,
+) -> bool {
+    size >= 8 * word
+        && pieces.len() >= 8
+        && direct != 0
+        && touched * 3 <= pieces.len()
+        && direct <= 2 * pieces.len()
+}
+
 /// `PLIRON_SROA_FRAGCOPY`: a whole-copied aggregate of `size` bytes cut
 /// into `pieces` (`(offset, size)`) with `direct` loads and stores stays
 /// whole: more pieces than words, at least two of them not a whole word
@@ -2643,6 +2706,23 @@ mod tests {
         assert!(!frag_copy_stays_whole(64, &words, 16 * 8 + 1, 8, 8));
         // Counted in 4-byte words (wasm32) the same array is whole words.
         assert!(!frag_copy_stays_whole(64, &words, 32, 8, 4));
+    }
+
+    /// regex-syntax's aligned 224-byte `GroupState` is the positive
+    /// movewhole shape; small aggregates, many touched fields, hot direct
+    /// access and pure copy temporaries stay scalarized.
+    #[test]
+    fn move_whole_rule() {
+        let group: Vec<(u64, u64)> = (0..28).map(|i| (8 * i, 8)).collect();
+        assert!(move_whole_stays_whole(224, &group, 8, 1, 8));
+        assert!(!move_whole_stays_whole(56, &group[..7], 4, 1, 8));
+        assert!(!move_whole_stays_whole(224, &group, 8, 10, 8));
+        assert!(!move_whole_stays_whole(224, &group, 57, 1, 8));
+        assert!(!move_whole_stays_whole(224, &group, 0, 0, 8));
+        // The same size threshold is in target words: 32 bytes on a
+        // 4-byte-word target is as large as 64 bytes on a 8-byte one.
+        let words4: Vec<(u64, u64)> = (0..8).map(|i| (4 * i, 4)).collect();
+        assert!(move_whole_stays_whole(32, &words4, 3, 1, 4));
     }
 
     use pliron::builtin::ops::ModuleOp;
