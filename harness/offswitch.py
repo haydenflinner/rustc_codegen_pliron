@@ -21,6 +21,10 @@ editing this script:
 IR-pass switches (src/cgupool.rs) are not covered: corpora are recorded
 after the IR passes.
 
+`PLIRON_UNSAFE_*` is never an off switch: those knobs opt back into an
+unguarded/unsound behavior for bisection, and are filtered out even if a
+future read site uses `pass_enabled` by mistake.
+
 A corpus under a `wasm-*` name is replayed as wasm32 (`PLIRON_CLIF_WASM=1`),
 as the gate does. Defaults: the std corpus of the main checkout, every 4th
 function. Uses target/debug/clif-check (`PLIRON_PROFILE=fast`: target/fast;
@@ -66,7 +70,7 @@ def switches():
         for n in re.findall(r'"(PLIRON_[A-Z0-9_]+)"', body):
             if f'"{n}"' in text:
                 names.add(n)
-    return sorted(names)
+    return sorted(n for n in names if not n.startswith("PLIRON_UNSAFE_"))
 
 
 def run(clif_check, corpus, every, jobs, env_extra, out):

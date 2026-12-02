@@ -303,11 +303,13 @@ enum Op {
     Exit,
 }
 
-/// `PLIRON_DSE_UNWIND=0`: treat calls as never unwinding (the pre-fix,
-/// unsound behavior) — only for measuring what the unwind exits cost.
+/// `PLIRON_UNSAFE_DSE_UNWIND=1`: treat calls as never unwinding (the
+/// pre-fix, unsound behavior) — only for measuring what the unwind exits
+/// cost. The unwind-exit guard is unconditional otherwise; the old
+/// `PLIRON_DSE_UNWIND=0` bypass is gone deliberately.
 fn no_unwind_env() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| pliron_cfg::env_is("PLIRON_DSE_UNWIND", "0"))
+    *V.get_or_init(|| pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_DSE_UNWIND"))
 }
 
 /// Resolve every inst's demand effect in `order`'s reachable blocks.

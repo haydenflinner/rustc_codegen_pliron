@@ -5,7 +5,7 @@
 // and gives it to the array that lives in between, which overwrites the
 // moved fields (mimas `install_assoc`, 2026-11-16; the struct's other
 // fields are written after the marker, which hides the stale marker from
-// slotmerge's own check). `PLIRON_MEMCPYOPT_DSTMARK=0` puts the bug back.
+// slotmerge's own check). `PLIRON_UNSAFE_MEMCPYOPT_DSTMARK=1` puts the bug back.
 use std::hint::black_box;
 
 struct Holder {

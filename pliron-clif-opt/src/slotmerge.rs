@@ -2570,10 +2570,12 @@ pub fn run_with(
         }
     }
     // Drop every marker of a slot the code contradicts; a marked slot
-    // whose address escaped then counts as escaped after all.
-    // `PLIRON_SM_STALECHECK=0` trusts the markers as before.
+    // whose address escaped then counts as escaped after all. This is a
+    // correctness guard: unconditional. The old `PLIRON_SM_STALECHECK=0`
+    // bypass is gone deliberately; `PLIRON_UNSAFE_SM_STALECHECK=1` trusts
+    // the markers as before for bisection only.
     let mut ek_ok: Vec<(StackSlot, Inst, u32)> = edge_kills.to_vec();
-    if markflow && crate::pass_enabled("PLIRON_SM_STALECHECK") {
+    if markflow && !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_SM_STALECHECK") {
         if crate::env_is("PLIRON_SM_KILLSLIDE", "1") {
             slide_kills(func, &ipos, &reads, &writes, &starts, &mut kills);
         }
@@ -2947,7 +2949,9 @@ pub fn run_with(
     // considered with 0xA5 bytes wherever the analysis says it is dead —
     // so a wrong interval reads garbage at its first stale access, in
     // every run, whether or not a merge would have reused the bytes.
-    if crate::env_set("PLIRON_SM_POISON") {
+    // Exact opt-in: this checker rewrites memory, so `=0` in a bulk
+    // experiment must not count as presence.
+    if pliron_cfg::env_is("PLIRON_SM_POISON", "1") {
         return poison_dead(func, &order, &bfirst, &blast, &succ_map, &iv, &segs, &escaped, crate::target::ptr_type(target));
     }
 

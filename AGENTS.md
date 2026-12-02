@@ -30,7 +30,21 @@ Read it before picking a task.
    (`env_is("PLIRON_X", "1")`), then flip on in a separate commit once
    the gate and the corpus are clean, by adding the name to
    `DEFAULT_ON` (or a value to `DEFAULT_VALUES`) in `pliron-cfg/src/lib.rs`.
-   Every pass keeps a `PLIRON_<PASS>=0` off switch.
+   Every pass keeps a `PLIRON_<PASS>=0` off switch. Knobs are one of
+   three classes: **optimization/feature gates** may be switched off;
+   **observability knobs** report, count or check (explicit diagnostic
+   instrumentation is fine) but are not what makes the default pipeline
+   sound; **correctness guards are unconditional** and must not have a
+   `PLIRON_X=0` escape hatch. If a bisection probe
+   needs the pre-fix unsound behavior, expose it only as exact
+   `PLIRON_UNSAFE_<NAME>=1` (`pliron_cfg::unsafe_enabled`), never via
+   `DEFAULT_ON`, and keep bulk `PLIRON_*=0` matrices/filter scripts from
+   enumerating the `PLIRON_UNSAFE_` prefix. The legacy measurement-only
+   probes `PLIRON_MUTX_FOLD*` and `PLIRON_DUPWEB_HACK*` predate the
+   namespace; keep them affirmative opt-ins (never default-on) and use
+   the `PLIRON_UNSAFE_` form for new probes or guard bypasses. A normal
+   `=0` experiment may lose optimization or hide diagnostics, but must
+   not manufacture a miscompile.
 3. **A miscompile fix ships with a regression test**, and the test must
    fail without the fix (check it). Pass unit tests live next to the
    pass or in `pliron-clif-opt/tests/`; end-to-end ones are `test.sh`
@@ -401,7 +415,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   compares every function by symbol: A against B and A against the CLIF
   pipeline's output for B (stale lifetime markers show only there).
   Functions whose call sets differ (inlining, devirt) are skipped.
-  Names `mcrdwrap::build` with `PLIRON_MEMCPYOPT_RDWRAP=0`; no false
+  Names `mcrdwrap::build` with `PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1`; no false
   positive on the wasm kernels + std for `PLIRON_MEMCPYOPT=0`; on the
   full dsa corpus 77 not yet explained (0.3% of pairs compared, mostly
   serde/bincode `Deserialize` instances: compare a memcpyopt change's
@@ -502,6 +516,13 @@ time, memory, code size, stack frames) in ~20 min and writes
 - `PLIRON_OPT_FNS=lo..hi|~substr|@file` (`!` inverts),
   `PLIRON_OPT_FNS_LOG=<file>` — per-function optimization selection.
 - `PLIRON_OPT_BISECT=N`, `PLIRON_OPT_BISECT_DEBUG=1` — transform budget.
+- `PLIRON_UNSAFE_*=1` — bisection-only bypasses of correctness guards:
+  `PLIRON_UNSAFE_JTSTALE` (jumpthread back-edge staleness),
+  `PLIRON_UNSAFE_SM_STALECHECK` (slotmerge stale lifetime markers),
+  `PLIRON_UNSAFE_MEMCPYOPT_RDWRAP` (post-copy reader wrap scan),
+  `PLIRON_UNSAFE_MEMCPYOPT_DSTMARK` (destination lifetime markers) and
+  `PLIRON_UNSAFE_DSE_UNWIND` (treat calls as never unwinding). Never
+  default these; never enumerate them in bulk-off sweeps.
 - `PLIRON_MEMCPYOPT_PATHWIN=0`, `PLIRON_CONSTCOPY2=0` — off switches
   for the 2026-11-16 dsa round
   (`docs/history/2026-11-16-wasm-night.md`, "dsa, performance"), each
@@ -513,8 +534,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   afternoon: the wasm emitter expands constant copies of at most 16
   bytes instead of emitting `memory.copy`. (The corruption once blamed
   on it was a waffle rematerialization bug, fixed in `5d703d0`.)
-- `PLIRON_MEMCPYOPT_RDWRAP=0` — memcpyopt without the loop-wrap scan
-  of post-copy readers (a miscompile, for bisecting only: a temporary
+- `PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1` — memcpyopt without the loop-wrap
+  scan of post-copy readers (a miscompile, for bisecting only: a temporary
   read again inside a loop that changes the copy's destination;
   `docs/history/2026-11-16-memcpyopt-reader-wrap.md`, stanza
   `mcrdwrap`). `PLIRON_TRACE=pliron::memcpyopt=debug` names the

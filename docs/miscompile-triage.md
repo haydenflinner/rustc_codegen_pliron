@@ -147,7 +147,7 @@ interpreter can compare them:
 harness/xcorpus.py --off PLIRON_MEMCPYOPT=0              # wasm kernels + std, ~2 min
 harness/xcorpus.py --off PLIRON_SROA=0 std               # natively
 harness/xcorpus.py --off PLIRON_MEMCPYOPT=0 rs tests/mcrdwrap/main.rs
-harness/xcorpus.py --off PLIRON_MEMCPYOPT=0 --on PLIRON_MEMCPYOPT_RDWRAP=0 rs tests/mcrdwrap/main.rs
+harness/xcorpus.py --off PLIRON_MEMCPYOPT=0 --on PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1 rs tests/mcrdwrap/main.rs
 # by hand, any two corpora (PLIRON_CLIF_WASM=1 for wasm ones):
 clif-check xcorpus <dirA> <dirB> out.json --pipeline [--fn SUBSTR] [--trials N] [--every N]
 clif-check xpair a.clif b.clif --pipeline [--print]       # one pair, the replay line of a report
@@ -200,7 +200,7 @@ What the cross-build mode adds to the checker (`diffcheck::check_cross`):
 
 Default 256 trials (`report` uses 16; on a dsa-sized corpus pass
 `--trials 64 --every 4`, 256 takes hours). Acceptance, 2026-11-16: with
-`PLIRON_MEMCPYOPT_RDWRAP=0` it names `mcrdwrap::build` (call 5,
+`PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1` it names `mcrdwrap::build` (call 5,
 `core::fmt::write`, reads `{cap 0, ptr 1, len 0}` in A and `body`'s
 header in B: the second iteration's `String` starts as a copy of
 another) and is clean on the fixed tree; `docs/history/2026-11-16-xcorpus.md`

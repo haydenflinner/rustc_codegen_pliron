@@ -14,7 +14,7 @@ BUILD (default `wasm`):
 
 `--off` settings go to side A (the reference), `--on` settings to both
 sides (the build under test: a bug switch such as
-PLIRON_MEMCPYOPT_DSTMARK=0 shows that the check finds it). Corpora go to
+PLIRON_UNSAFE_MEMCPYOPT_DSTMARK=1 shows that the check finds it). Corpora go to
 target/xcorpus/<tag>/{a,b} (`--tag`, default from the settings), the
 report to target/xcorpus/<tag>/report.json; `--keep` reuses corpora that
 are there. CHECK ARGS reach clif-check (`--trials N`, `--fn SUBSTR`,

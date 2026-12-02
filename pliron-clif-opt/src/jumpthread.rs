@@ -2472,7 +2472,10 @@ pub(crate) fn round<'a>(
     let kb_on = crate::pass_enabled("PLIRON_KBITS");
     let range2 = crate::pass_enabled("PLIRON_RANGE2");
     let bodyk = crate::pass_enabled("PLIRON_BODYK");
-    let stale_chk = crate::pass_enabled("PLIRON_JTSTALE");
+    // Correctness guard: unconditional. The old `PLIRON_JTSTALE=0`
+    // bypass is gone deliberately; `PLIRON_UNSAFE_JTSTALE=1` is the
+    // self-describing bisection-only escape hatch.
+    let stale_chk = !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_JTSTALE");
     let dbg = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::jumpthread", tracing::Level::DEBUG);
     let def_block = |v: Value| match func.dfg.value_def(v) {

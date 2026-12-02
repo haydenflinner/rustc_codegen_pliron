@@ -1312,6 +1312,17 @@ pub fn env_is(var: &str, v: &str) -> bool {
     config().is(var, v)
 }
 
+/// `PLIRON_UNSAFE_<X> == "1"` — opt in to a deliberately unsound or
+/// unguarded behavior for bisection/measurement. Correctness guards are
+/// unconditional in pass code; this is the only sanctioned bypass. These
+/// names are never in `DEFAULT_ON`, and tools that build `PLIRON_*=0`
+/// matrices must exclude the prefix by construction.
+// r[impl par.cfg.unsafe]
+pub fn unsafe_enabled(var: &str) -> bool {
+    debug_assert!(var.starts_with("PLIRON_UNSAFE_"));
+    env_is(var, "1")
+}
+
 /// `PLIRON_<X>` raw value.
 pub fn env_get(var: &str) -> Option<&'static str> {
     config().get(var)
@@ -1624,6 +1635,12 @@ mod fn_sel_tests {
         assert_eq!(fn_hash(""), 0xcbf29ce4);
         assert_eq!(fn_hash("main"), fn_hash("main"));
         assert_ne!(fn_hash("main"), fn_hash("mains"));
+    }
+
+    #[test]
+    fn unsafe_knobs_are_never_defaulted() {
+        assert!(!DEFAULT_ON.iter().any(|v| v.starts_with("PLIRON_UNSAFE_")));
+        assert!(!DEFAULT_VALUES.iter().any(|(v, _)| v.starts_with("PLIRON_UNSAFE_")));
     }
 
     // r[verify par.cfg.opt-fns]

@@ -2188,7 +2188,7 @@ then a whole dsa build and `bench.mjs` for the result cross-check.
 Landed 2026-11-16 evening: the `Target` facts struct, the off-switch
 sweep (`harness/offswitch.py`, N4), and the IR-pass differential
 checker (`clif-check xcorpus`, `harness/xcorpus.py`). The checker
-catches the reintroduced `PLIRON_MEMCPYOPT_RDWRAP=0` bug and is quiet
+catches the reintroduced `PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1` bug and is quiet
 on the kernels+std corpus, but on dsa it still reports 24 mismatches in
 a 1-in-4 sample of the `memcpyopt` ablation (12 are a stub artefact in
 `<[(FieldKey, Expr)]>::to_vec`, 12 undiagnosed) and one dsa function,

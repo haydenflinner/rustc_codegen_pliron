@@ -1256,9 +1256,11 @@ fn try_forward(
     // Under the writer-cut rule the route scan has already proven the
     // same property for every reader, so these checks are only needed
     // when it did not run.
-    // `PLIRON_MEMCPYOPT_RDWRAP=0`: without the wrap scan of post-copy
-    // readers below (the rule until 2026-11-16; for bisecting only).
-    let rdwrap = pliron_cfg::pass_enabled("PLIRON_MEMCPYOPT_RDWRAP");
+    // Correctness guard: unconditional. The old
+    // `PLIRON_MEMCPYOPT_RDWRAP=0` bypass is gone deliberately;
+    // `PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1` selects the rule until
+    // 2026-11-16 (no wrap scan of post-copy readers) for bisection only.
+    let rdwrap = !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_MEMCPYOPT_RDWRAP");
     for &(r, ro, rh) in &readers {
         if cover {
             continue;
@@ -1377,10 +1379,12 @@ fn try_forward(
     // every consumer, cutting at writers; a marker on the way (or a scan
     // over budget) drops all of `dst`'s markers, which leaves the slot
     // live wherever its bytes are used.
-    // `PLIRON_MEMCPYOPT_DSTMARK=0` skips this: a miscompile, kept (like
-    // `PLIRON_MEMCPYOPT_RDWRAP=0`) for bisecting and to show the IR-pass
-    // differential check (`harness/xcorpus.py`) finding it.
-    if st.allocas.get(dbase).is_some() && pliron_cfg::pass_enabled("PLIRON_MEMCPYOPT_DSTMARK") {
+    // Correctness guard: unconditional. The old
+    // `PLIRON_MEMCPYOPT_DSTMARK=0` bypass is gone deliberately;
+    // `PLIRON_UNSAFE_MEMCPYOPT_DSTMARK=1` skips the check and miscompiles
+    // (like `PLIRON_UNSAFE_MEMCPYOPT_RDWRAP=1`) for bisecting and to
+    // show the IR-pass differential check (`harness/xcorpus.py`) finding it.
+    if st.allocas.get(dbase).is_some() && !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_MEMCPYOPT_DSTMARK") {
         let dmarks: FxHashSet<Ptr<Operation>> = dbase
             .uses_iter(ctx)
             .map(|u| u.user_op())
