@@ -152,6 +152,71 @@ pub fn run_with(
 /// x22; mov x1, x19; mov x22, x25; mov x28, x23` every trip, +17%).
 /// `PLIRON_RA2_XBLOCK=1` does not remove the pairs.
 ///
+/// Is the multi-latch loop's carried state cheap to merge? The merged
+/// latch is another join for every header parameter. When the arms pass
+/// different arbitrary values in several slots, regalloc has to resolve
+/// that parallel move through a block whose only purpose is the join;
+/// pulldown-cmark's `unescape` pays a register rotation per trip. Scan
+/// loops are different: most slots pass the same value on every arm, and
+/// the slots that differ are the cursor/count recurrence itself — either
+/// carried unchanged or stepped by a constant. Those phis coalesce back
+/// into the recurrence, so removing the unconditional back-edge jump is
+/// not bought with a rotation.
+///
+/// The test is deliberately syntactic and conservative: a differing slot
+/// must be `param` or `param +/- K` on *every* back edge. Anything else
+/// (a data-dependent carry, a call result, a variable-width increment)
+/// leaves the loop unmerged. `PLIRON_LOOPROT_MERGE_BROAD=1` restores the
+/// unfiltered transform for measurements.
+fn merge_scan_shape(func: &Function, h: Block, latches: &[(Block, Inst)]) -> bool {
+    let pool = &func.dfg.value_lists;
+    let hparams = func.dfg.block_params(h);
+    let mut edge_args: Vec<Vec<Value>> = Vec::with_capacity(latches.len());
+    for &(_, i) in latches {
+        let arm = match &func.dfg.insts[i] {
+            InstructionData::Jump { destination, .. } if destination.block(pool) == h => Some(destination),
+            InstructionData::Brif { blocks, .. } => blocks.iter().find(|bc| bc.block(pool) == h),
+            _ => None,
+        };
+        let Some(arm) = arm else { return false };
+        let args: Option<Vec<Value>> = arm
+            .args(pool)
+            .map(|a| a.as_value().map(|v| func.dfg.resolve_aliases(v)))
+            .collect();
+        let Some(args) = args else { return false };
+        if args.len() != hparams.len() {
+            return false;
+        }
+        edge_args.push(args);
+    }
+
+    for (slot, &hp) in hparams.iter().enumerate() {
+        let hp = func.dfg.resolve_aliases(hp);
+        let vals: Vec<Value> = edge_args.iter().map(|args| args[slot]).collect();
+        if vals.iter().all(|&v| v == vals[0]) {
+            continue;
+        }
+        let simple = vals.iter().all(|&v| {
+            if v == hp {
+                return true;
+            }
+            let Some(di) = func.dfg.value_def(v).inst() else {
+                return false;
+            };
+            crate::rebase::const_add(func, di).is_some_and(|(base, _)| {
+                func.dfg.resolve_aliases(base) == hp
+            })
+        });
+        if !simple {
+            if pliron_cfg::tracing_on() {
+                tracing::debug!(target: "pliron::looprot", "merge_latches {h}: bail carried state slot{slot}")
+            };
+            return false;
+        }
+    }
+    true
+}
+
 /// Only when every back edge is a `jump`, or one arm of a `brif`, at
 /// the end of its block with plain value arguments. Returns whether
 /// the CFG changed.
@@ -188,6 +253,9 @@ fn merge_latches(func: &mut Function, an: &mut crate::pipeline::Analysis, h: Blo
             if pliron_cfg::tracing_on() { tracing::debug!(target: "pliron::looprot", "merge_latches {h}: bail arms {b}") };
             return false;
         }
+    }
+    if !pliron_cfg::env_is("PLIRON_LOOPROT_MERGE_BROAD", "1") && !merge_scan_shape(func, h, &latches) {
+        return false;
     }
     if !pliron_cfg::bisect("looprot") {
         return false;
@@ -901,4 +969,86 @@ pub fn uses(func: &Function, v: Value) -> usize {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two scan arms step the same cursor by a constant; one also steps the
+    /// count. Every differing carried slot is recurrence-shaped, so the
+    /// latches may be merged.
+    const SCAN_MERGE: &str = "function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iadd v0, v1
+    jump block1(v0, v2)
+block1(v4: i64, v5: i64):
+    v6 = icmp eq v4, v3
+    brif v6, block9(v5), block2
+block2:
+    v7 = uload8.i64 notrap v4
+    v8 = icmp eq v7, v2
+    brif v8, block3, block4
+block3:
+    v10 = iconst.i64 1
+    v11 = iadd v4, v10
+    jump block1(v11, v5)
+block4:
+    v12 = iconst.i64 1
+    v13 = iadd v4, v12
+    v14 = iadd v5, v12
+    jump block1(v13, v14)
+block9(v15: i64):
+    return v15
+}";
+
+    /// The cursor is still a constant-step recurrence, but the second
+    /// carried slot is arbitrary data state on one arm. Merging it creates
+    /// the register-rotation join that made `unescape` slower.
+    const STATE_NO_MERGE: &str = "function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iadd v0, v1
+    jump block1(v0, v2)
+block1(v4: i64, v5: i64):
+    v6 = icmp eq v4, v3
+    brif v6, block9(v5), block2
+block2:
+    v7 = uload8.i64 notrap v4
+    v8 = icmp eq v7, v2
+    brif v8, block3, block4
+block3:
+    v10 = iconst.i64 1
+    v11 = iadd v4, v10
+    jump block1(v11, v5)
+block4:
+    v12 = iconst.i64 1
+    v13 = iadd v4, v12
+    v14 = iconst.i64 33
+    v15 = imul v5, v14
+    v16 = iadd v15, v7
+    jump block1(v13, v16)
+block9(v17: i64):
+    return v17
+}";
+
+    fn try_merge(src: &str) -> (bool, Function) {
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let h = func.layout.blocks().nth(1).unwrap();
+        let changed = merge_latches(&mut func, &mut crate::pipeline::Analysis::default(), h);
+        (changed, func)
+    }
+
+    #[test]
+    fn merge_latches_accepts_constant_step_scan_state() {
+        let (changed, func) = try_merge(SCAN_MERGE);
+        assert!(changed, "scan recurrence latches were not merged:\n{}", func.display());
+    }
+
+    #[test]
+    fn merge_latches_rejects_divergent_data_state() {
+        let (changed, func) = try_merge(STATE_NO_MERGE);
+        assert!(!changed, "data-state latches merged despite the profitability gate:\n{}", func.display());
+    }
 }
