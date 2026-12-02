@@ -10,7 +10,7 @@
 #   nostd std unwind asm unroll licm loadpre pairfuse edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
-#   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn
+#   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
@@ -342,6 +342,58 @@ t_bittab() {
   # [lo, max] interval, so sparse sets take the interval's holes (rustc's
   # check_const_closure matched `kw::Fn` against {Move,Static,Use}).
   rustc $BE --edition 2021 -O -C codegen-units=1 tests/bittab/main.rs -o $out/bittab$exe && $out/bittab$exe
+}
+
+# r[verify lower.trunc-i1-mask]
+t_booltrunc() {
+  # trunc-to-i1 of a bool byte load must keep its `band 1` even though rustc
+  # marks the load `!range [0,2)`: the byte load can stop being a byte load
+  # when loadfwd/slotprom rewrite its producer into wide-word extraction, and
+  # the elided mask was the only thing zeroing the upper bits (the stage2
+  # `impl_is_of_trait` miscompile — a false bool returned as `byte1 | junk<<8`
+  # and the caller's full-word branch took the trait-impl path on an inherent
+  # impl). Native callers test byte-precision here, so the oracle is the CLIF.
+  rustc $BE --edition 2021 -O -C codegen-units=1 tests/booltrunc/main.rs -o $out/booltrunc$exe && $out/booltrunc$exe
+  PLIRON_CLIF=extract rustc $BE --edition 2021 -O -C codegen-units=1 tests/booltrunc/main.rs -o $out/booltrunc-clif$exe 2> $out/booltrunc.clif || return 1
+  "$py" - "$out/booltrunc.clif" <<'PYEOF'
+import re, sys
+s = open(sys.argv[1]).read()
+# First dump of extract only (before any pipeline step): the byte load must
+# not reach the return unmasked — a `band` with constant 1 has to sit on the
+# path. Pre-fix the load result was returned directly (`return v<load>`).
+end = s.find("==== clif", s.find("==== clif") + 1)
+first = s[s.find("==== clif"):end if end > 0 else len(s)]
+m = re.search(r"(v\d+) = load\.i8[^\n]*\n(?:.*\n)*?\s+return \1\n", first)
+if m:
+    sys.exit("bool byte load reaches the return without a bit-0 mask")
+if not re.search(r"band v\d+, v\d+  ; v\d+ = 1\n\s+return v\d+\n", first) \
+   and not re.search(r"v\d+ = band v\d+, v\d+  ; v\d+ = 1", first):
+    sys.exit("no band-1 mask on the bool trunc path")
+PYEOF
+  # The mask must also survive the whole pipeline: vrp/mask01 can logically
+  # prove `band x, 1` redundant from rustc's `!range` fact on the load, but
+  # dropping it is the same type-vs-physical-bits confusion one level down
+  # (the fact is a memory-contents fact, silent about the register once
+  # slotprom rewrites the producer into extraction). `PLIRON_VFACTS=1` runs
+  # the facts-reading `vrpf` ahead of the pipeline — pre-hardening it folded
+  # the mask away before the rewrite and the bool went out dirty again.
+  for vf in 0 1; do
+    PLIRON_VFACTS=$vf PLIRON_CLIF=extract PLIRON_CLIF_STEPS=1 rustc $BE --edition 2021 -O -C codegen-units=1 tests/booltrunc/main.rs -o $out/booltrunc-vf$vf$exe 2> $out/booltrunc-vf$vf.steps || return 1
+    "$py" - "$out/booltrunc-vf$vf.steps" <<'PYEOF'
+import re, sys
+s = open(sys.argv[1]).read()
+# Last pipeline dump of extract: the return's operand must be a band-1
+# result (the byte extraction path `ushr`/`ireduce` feeding the return
+# unmasked is the dirty-bool crime shape).
+last = s[s.rfind("==== clif"):]
+m = re.search(r"return (v\d+)\n", last)
+if not m:
+    sys.exit("no return in the final dump")
+ret = m.group(1)
+if not re.search(re.escape(ret) + r" = band v\d+, v\d+", last):
+    sys.exit("final return operand is not a band-1 mask result")
+PYEOF
+  done
 }
 
 t_polsw() {
@@ -2127,6 +2179,7 @@ want spills && t_spills
 want slotpromlt && t_slotpromlt
 want byvalhome && t_byvalhome
 want bbnn && t_bbnn
+want booltrunc && t_booltrunc
 want retattr && t_retattr
 want willret && t_willret
 want constcopy && t_constcopy

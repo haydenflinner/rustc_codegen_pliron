@@ -392,7 +392,6 @@ fn dce(ctx: &mut Context, st: &mut State, pure: &Pure, f: Ptr<Operation>) -> usi
         let opnds: Vec<Value> = op.deref(ctx).operands(ctx).collect();
         st.nonnull.remove(op);
         st.inbounds.remove(op);
-        st.bool01.remove(op);
         st.invariant.remove(op);
         st.frozen_loads.remove(op);
         st.volatile.remove(op);

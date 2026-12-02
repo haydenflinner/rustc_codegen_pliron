@@ -474,8 +474,6 @@ pub struct State {
     /// Bodies inferred to return a non-null pointer (nnret.rs); lowering
     /// seeds their call results into `FnLower::nonnull` for jumpthread.
     pub nnret: SymSet,
-    /// Loads rustc marked `!range [0, 2)` (`bool`s): already 0 or 1.
-    pub bool01: ColSet<Ptr<Operation>>,
     /// Args inside inlined clones that bind a `noalias readonly` callee
     /// param (`inline.rs`): arg → (leaf within the arg, dereferenceable
     /// bytes, region id). The pointee is frozen only for the clone's
@@ -731,7 +729,6 @@ impl State {
         self.invokes.retain(lo);
         self.volatile.retain(lo);
         self.nonnull.retain(lo);
-        self.bool01.retain(lo);
         self.frozen_loads.retain(lo);
         self.invariant.retain(lo);
         self.inline_hist.retain(lo);

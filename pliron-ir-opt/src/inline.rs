@@ -423,7 +423,6 @@ const OP_PROF_EDGES: u16 = 1 << 4;
 const OP_VOLATILE: u16 = 1 << 5;
 const OP_NONNULL: u16 = 1 << 6;
 const OP_INBOUNDS: u16 = 1 << 7;
-const OP_BOOL01: u16 = 1 << 8;
 const OP_FROZEN_LOADS: u16 = 1 << 9;
 const OP_RETURN: u16 = 1 << 10;
 
@@ -556,9 +555,6 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             }
             if st.inbounds.contains(op) {
                 m |= OP_INBOUNDS;
-            }
-            if st.bool01.contains(op) {
-                m |= OP_BOOL01;
             }
             if st.frozen_loads.contains(op) {
                 m |= OP_FROZEN_LOADS;
@@ -4373,9 +4369,6 @@ fn inline_call(
         }
         if m & OP_INBOUNDS != 0 {
             st.inbounds.insert(new);
-        }
-        if m & OP_BOOL01 != 0 {
-            st.bool01.insert(new);
         }
         if m & OP_FROZEN_LOADS != 0 {
             st.frozen_loads.insert(new, remap(st.frozen_loads[op]));

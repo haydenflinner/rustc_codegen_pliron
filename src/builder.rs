@@ -972,13 +972,6 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     }
 
     fn range_metadata(&mut self, load: Value, range: WrappingRange) {
-        if range.start == 0
-            && range.end == 1
-            && crate::pass_enabled("PLIRON_BOOLRANGE")
-            && let Some(op) = load.defining_op()
-        {
-            self.st.borrow_mut().bool01.insert(op);
-        }
         // Every range, as `pliron_range = "start:end"` (wrapping, inclusive:
         // enum tags, `char`, `NonZero`, niches).
         if let Some(op) = load.defining_op() {

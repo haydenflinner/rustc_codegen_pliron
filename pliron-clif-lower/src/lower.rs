@@ -2352,7 +2352,6 @@ pub fn lower_module<'a>(
                     stubs: rustc_hash::FxHashSet::default(),
                     nonnull: FxHashSet::default(),
                     vfacts: Default::default(),
-                    bool01: std::mem::take(&mut scratch.bool01),
                     derived: pliron_clif_opt::vmap::VMap::default(),
                     frozen: FxHashMap::default(),
                     noalias: FxHashSet::default(),
@@ -2490,8 +2489,8 @@ pub fn lower_module<'a>(
                     prof.clear();
                 }
                 retake_scratch!(
-                    scratch, fl, vals, cconst, blocks, frefs, cfrefs, gvs, vars, bool01, va_fids,
-                    opnds, succs
+                    scratch, fl, vals, cconst, blocks, frefs, cfrefs, gvs, vars, va_fids, opnds,
+                    succs
                 );
             }
             if !deferred.is_empty() {
@@ -3515,7 +3514,6 @@ pub fn lower_clif_wasm(
                 stubs: rustc_hash::FxHashSet::default(),
                 nonnull: FxHashSet::default(),
                 vfacts: Default::default(),
-                bool01: std::mem::take(&mut scratch.bool01),
                 derived: pliron_clif_opt::vmap::VMap::default(),
                 frozen: FxHashMap::default(),
                 noalias: FxHashSet::default(),
@@ -3574,8 +3572,8 @@ pub fn lower_clif_wasm(
                 .filter_map(|(&cb, &rb)| st.prof_bcount.get(rb).map(|&c| (cb, c)))
                 .collect();
             retake_scratch!(
-                scratch, fl, vals, cconst, blocks, frefs, cfrefs, gvs, vars, bool01, va_fids,
-                opnds, succs
+                scratch, fl, vals, cconst, blocks, frefs, cfrefs, gvs, vars, va_fids, opnds,
+                succs
             );
             (
                 fl.nonnull,
@@ -4100,8 +4098,6 @@ struct FnLower<'a, 'b> {
     nonnull: FxHashSet<cranelift_codegen::ir::Value>,
     /// rustc's load ranges and no-wrap flags (`pliron_clif_opt::vfacts`).
     vfacts: pliron_clif_opt::vfacts::VFacts,
-    /// Results of `bool` loads known to be 0 or 1.
-    bool01: FxHashSet<cranelift_codegen::ir::Value>,
     /// Inbounds GEP result → base (null only if the base is).
     derived: pliron_clif_opt::vmap::VMap<cranelift_codegen::ir::Value>,
     /// Entry params pointing at frozen memory → dereferenceable bytes.
@@ -4221,7 +4217,6 @@ struct FlScratch {
     cfrefs: FxHashMap<FuncId, FuncRef>,
     gvs: FxHashMap<DataId, GlobalValue>,
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
-    bool01: FxHashSet<ir::Value>,
     va_fids: FxHashMap<String, FuncId>,
     opnds: Vec<Value>,
     succs: Vec<Ptr<BasicBlock>>,
@@ -7024,9 +7019,17 @@ impl<'a, 'b> FnLower<'a, 'b> {
             let dts = self.ty_leaves(self.res_ty(op));
             let mut r = Vals::new();
             for (x, &(_, t)) in xs.into_iter().zip(dts.iter()) {
-                let v = if is!(TruncOp) && dst_w == 1 && self.bool01.contains(&x) {
-                    self.resize(x, clt::I8, false)
-                } else if is!(TruncOp) && dst_w == 1 {
+                // trunc-to-i1 always materializes bit 0. rustc's `!range
+                // [0,2)` on a bool byte load is a logical fact about memory
+                // contents, not a physical-bits guarantee: a later CLIF pass
+                // can rewrite the byte load's producer into shift/trunc
+                // extraction of a wider word (loadfwd forwarding into a
+                // wide-store memcpy source, then slotprom promoting it) —
+                // the same logical i8 value with garbage in the upper bits.
+                // The mask skipped on that premise reached bool return
+                // registers dirty and broke callers branching on the full
+                // word (the stage2 `impl_is_of_trait` miscompile).
+                let v = if is!(TruncOp) && dst_w == 1 {
                     let x = self.resize(x, clt::I8, false);
                     self.b.ins().band_imm_u(x, 1)
                 } else if is!(SExtOp) && src_w == 1 {
@@ -7333,9 +7336,6 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     };
                 }
                 self.nonnull.insert(r[0]);
-            }
-            if r.len() == 1 && self.st.bool01.contains(op) {
-                self.bool01.insert(r[0]);
             }
             // rustc's `range` on the load (`pliron_clif_opt::vfacts`)
             if r.len() == 1

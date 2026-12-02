@@ -83,6 +83,19 @@ fn collect(
 ) -> Vec<Fix> {
     let mut fixes: Vec<Fix> = Vec::new();
     let mut rs = Ranges::new(func, cfg).with_facts(facts);
+    // Lazily built fact-free ranges for the `band` drop. A range narrowed
+    // by rustc's `!range` load facts or by branch-edge compare facts is a
+    // LOGICAL fact about the value; it says nothing about the physical
+    // upper bits once loadfwd/slotprom rewrite the producer into
+    // `ireduce(ushr wide)` extraction arithmetic — the same logical i8,
+    // physically dirty. `band x, 1` on a bool is the only materialization
+    // of the physical bit at an ABI boundary, so the fold may consult
+    // only what the producing machine op itself guarantees (icmp/select/
+    // band chains are compositionally machine-boolean; loads and
+    // extractions never have narrow structural ranges). Facts/edge-narrowed
+    // ranges dropping this mask was the booltrunc/stage2 `impl_is_of_trait`
+    // miscompile one level down (docs/history/2026-11-28-grind.md).
+    let mut rs_structural: Option<Ranges> = None;
     // Lazily built — only the `urem` compare fold consults it, and only
     // when the divisor's range does not already prove the trap dead.
     let mut uses: Option<crate::uses::Uses> = None;
@@ -203,7 +216,9 @@ fn collect(
                                     (Some(k), _) => (y, k as u64 & wmask),
                                     _ => continue,
                                 };
-                                let r = rs.at(func, dt, v, b);
+                                let r = rs_structural
+                                    .get_or_insert_with(|| Ranges::new(func, cfg))
+                                    .def(func, v);
                                 if cover(r.uhi) & !k == 0 {
                                     fixes.push(Fix::Alias(res, v));
                                 }

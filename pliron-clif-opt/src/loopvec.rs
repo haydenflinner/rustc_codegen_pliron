@@ -165,8 +165,11 @@ struct CondTerm {
 
 enum Widen {
     /// `delta = (x as acc_ty) & mask` — `delta` holds the extend's operand
-    /// (or the extending-load result itself); `mask` is an optional
-    /// post-widen `band` constant, kept lane-wise (`(x as w) & k`).
+    /// (or the extending-load result itself). When `mask` can be reproduced
+    /// at element width (always for unsigned lanes; reproducible above-element
+    /// bits for signed lanes), emission applies it to each element lane
+    /// *before* the widening sum — bitwise-and does not distribute over the
+    /// pairwise adds.
     Add { signed: bool, mask: Option<i64> },
     /// `delta = (a as acc_ty) * (b as acc_ty)` — a widening dot product,
     /// which aarch64 folds to `sdot`/`usdot` through the pairwise-add tree.
@@ -205,7 +208,7 @@ impl Reduc {
             return 1;
         }
         match &self.widen {
-            Some(Widen::Add { mask: None, .. }) | Some(Widen::Cnt) => 2,
+            Some(Widen::Add { .. }) | Some(Widen::Cnt) => 2,
             Some(Widen::Mul { chain: true, .. }) => 4,
             _ => 1,
         }
@@ -3767,7 +3770,7 @@ fn widen_delta(
             }
             let dbg = pliron_cfg::tracing_on()
                 && tracing::enabled!(target: "pliron::loopvec", tracing::Level::DEBUG);
-            let (x, signed) = match ext_of(func, d, &mut ext_insts) {
+            let (x, mut signed) = match ext_of(func, d, &mut ext_insts) {
                 Some(x) => x,
                 // `cnt += select(pred, 1, 0)` with no widening cast: the
                 // acc-typed value is already a lane bool. A bare `0`/`1`
@@ -3783,6 +3786,35 @@ fn widen_delta(
                     return false;
                 }
             };
+            // Emission applies the constant mask at element width before the
+            // widening sum. That is exact for an unsigned extension of any
+            // mask: the high lanes are zero either way. For a signed extension
+            // look at the mask bits above the element width. All zero makes
+            // the masked lane a zero-extension (the element sign bit itself
+            // may be either way — zero-extension preserves it). All ones plus
+            // a kept element sign bit makes it a sign-extension. Anything
+            // else genuinely depends on the widened sign bits and cannot be
+            // masked before the pairwise sum.
+            if signed && let Some(k) = mask {
+                let ebits = elem.bits();
+                let abits = r.aty.bits();
+                debug_assert!(ebits < abits && abits <= 64);
+                let amask = if abits == 64 { u64::MAX } else { (1u64 << abits) - 1 };
+                let ku = (k as u64) & amask;
+                let above_mask = (u64::MAX << ebits) & amask;
+                let above = ku & above_mask;
+                let signbit = 1u64 << (ebits - 1);
+                if above == 0 {
+                    signed = false;
+                } else if above != above_mask || ku & signbit == 0 {
+                    if dbg {
+                        if pliron_cfg::tracing_on() {
+                            tracing::debug!(target: "pliron::loopvec", "widen_delta: signed mask {k:#x} not element-reproducible")
+                        };
+                    }
+                    return false;
+                }
+            }
             let mut ok = vec![r.upd];
             ok.extend(r.aux.iter().copied());
             ok.extend(chain.iter().copied());
@@ -4390,26 +4422,8 @@ fn lane_bits(pos: &FuncCursor, v: Value) -> u32 {
     pos.func.dfg.value_type(v).lane_type().bits()
 }
 
-/// Widen `v`'s lanes to `aty` width via the `uwiden_low/high`+`iadd_pairwise`
-/// chain — on aarch64 each level folds to `uaddlp`/`saddlp`. The last level
-/// uses a plain `iadd` of the widened halves: `iadd_pairwise` isn't defined
-/// at i64 lanes, and the lane partition is irrelevant since `ve` sums all
-/// lanes anyway.
-fn widen_vec(pos: &mut FuncCursor, signed: bool, mut v: Value, aty: Type) -> Value {
-    let abits = aty.bits();
-    loop {
-        let lb = lane_bits(pos, v);
-        debug_assert!(lb < abits);
-        let (wl, wh) = widen_halves(pos, signed, v);
-        if 2 * lb == abits {
-            return pos.ins().iadd(wl, wh);
-        }
-        v = pos.ins().iadd_pairwise(wl, wh);
-    }
-}
-
-/// `widen_vec` chained onto the accumulator pair: the last level emits
-/// `iadd(accs[0], wl)` / `iadd(accs[1], wh)` so each add folds to a widening
+/// The widening-sum tree chained onto the accumulator pair: the last level
+/// emits `iadd(accs[0], wl)` / `iadd(accs[1], wh)` so each add folds to a widening
 /// add (`uaddw`/`saddw` + `*2`) with the acc as its wide operand, and the two
 /// halves land on separate accumulators to keep the dependency chain short.
 /// The intermediate levels still pairwise-sum.
@@ -5383,10 +5397,12 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             };
             let sp = splits[k];
             let accs = &vaccs[k][g * sp..(g + 1) * sp];
-            // An unmasked widening iadd reduction chains the widened halves
-            // onto the accs directly (`uaddw`/`saddw` fold); a masked delta
-            // must be summed before `band`, so it keeps the detached form.
-            if let Some(Widen::Add { signed, mask: None }) = &r.widen {
+            // A widening iadd reduction chains the widened halves onto the
+            // accs directly (`uaddw`/`saddw` fold). Its scalar `band` mask is
+            // applied at element lanes first: `sum((x as wide) & k)` is not
+            // `(sum(x as wide)) & k`, and the widening tree starts summing
+            // adjacent lanes immediately.
+            if let Some(Widen::Add { signed, mask: cmask }) = &r.widen {
                 let mut v = emit_val(
                     &mut pos,
                     p,
@@ -5398,6 +5414,22 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                     0,
                 );
                 v = mask(&mut pos, &mut vmap, &mut splats, &mut smemo, &addrs, v);
+                if let Some(k) = cmask {
+                    // Only the element-width low bits participate after the
+                    // analysis above. Materialize them in iconst's canonical
+                    // sign-extended form; the wide mask's upper bits must not
+                    // leak into a narrow `iconst` immediate.
+                    let ebits = p.elem.bits();
+                    debug_assert!(ebits < 64);
+                    let emask = (1u64 << ebits) - 1;
+                    let mut ke = (*k as u64) & emask;
+                    if ke & (1u64 << (ebits - 1)) != 0 {
+                        ke |= !emask;
+                    }
+                    let kk = pos.ins().iconst(p.elem, ke as i64);
+                    let sp = pos.ins().splat(p.vt, kk);
+                    v = pos.ins().band(v, sp);
+                }
                 let (lo, hi) =
                     widen_vec_into(&mut pos, *signed, v, r.aty, accs.try_into().unwrap(), x64);
                 back_accs[k].push(lo);
@@ -5454,35 +5486,18 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                 continue;
             }
             let acc = accs[0];
-            let vd = match &r.widen {
-                None | Some(Widen::Add { .. }) => {
-                    let mut v = emit_val(
-                        &mut pos,
-                        p,
-                        &mut vmap,
-                        &mut splats,
-                        &mut smemo,
-                        &addrs,
-                        r.delta,
-                        0,
-                    );
-                    v = mask(&mut pos, &mut vmap, &mut splats, &mut smemo, &addrs, v);
-                    match &r.widen {
-                        Some(Widen::Add { signed, mask }) => {
-                            let v = widen_vec(&mut pos, *signed, v, r.aty);
-                            if let Some(k) = mask {
-                                let kk = pos.ins().iconst(r.aty, *k);
-                                let sp = pos.ins().splat(r.vty(), kk);
-                                pos.ins().band(v, sp)
-                            } else {
-                                v
-                            }
-                        }
-                        _ => v,
-                    }
-                }
-                Some(Widen::Mul { .. }) | Some(Widen::Cnt) => unreachable!(),
-            };
+            debug_assert!(r.widen.is_none(), "all widening forms are handled above");
+            let mut vd = emit_val(
+                &mut pos,
+                p,
+                &mut vmap,
+                &mut splats,
+                &mut smemo,
+                &addrs,
+                r.delta,
+                0,
+            );
+            vd = mask(&mut pos, &mut vmap, &mut splats, &mut smemo, &addrs, vd);
             back_accs[k].push(red_emit(&mut pos, r.op, acc, vd));
         }
     }
