@@ -37,6 +37,18 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-02: zero profile count is coldness evidence only where the
+    // profile saw the function run (the never-ran-callsite reject, the
+    // count-0 cold marking and the CLIF prof feed are all gated on a
+    // nonzero entry count). Kernels exact x64 callgrind under a
+    // hashmap+hmget-only profile: tokenize 503.6m -> 76.1m I/op (= plain
+    // baseline), sortw 285.3m -> 96.2m (= baseline), hot kernels identical
+    // to stock PGO. Held-out pulldown-cmark on its own representative
+    // profile: +0.6% instructions (noise-level time) — the price of
+    // treating never-run functions as no-information; asymmetric against
+    // the 6.6x unprofiled-code catastrophe it removes.
+    // target/pginline-report.md. `PLIRON_PGO_COLDFN=0` off.
+    "PLIRON_PGO_COLDFN",
     // 2026-12-01: exact small counted loops peel their whole bound rather
     // than stopping at the ordinary four-copy body cap. arrayvec exact x64
     // I/op 26,961,343 -> 22,409,370 (LLVM 24,127,501; x1.117 -> x0.929),
