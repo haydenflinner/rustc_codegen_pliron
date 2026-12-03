@@ -406,9 +406,14 @@ fn uen_remaps<'x>(
         // all: an empty remap is trivially valid either way (this is
         // also what keeps leaf functions hittable across CGUs — a
         // tabled producer emits `names=[]` for them).
-        return (p.uen_syms.is_empty() || params.user_named_funcs().is_empty()).then(Vec::new);
+        let ok = p.uen_syms.is_empty() || params.user_named_funcs().is_empty();
+        if !ok {
+            log("uen-fail-verbatim");
+        }
+        return ok.then(Vec::new);
     }
     if names.len() != params.user_named_funcs().len() {
+        log("uen-fail-len");
         return None;
     }
     params
@@ -784,9 +789,38 @@ fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
         .iter()
         .find(|v| v.ran.iter().map(String::as_str).eq(ran.iter().copied()) && reads_ok(&v.reads))
     else {
+        // Measurement instrumentation (2026-12-03, hotpatch scoping): which
+        // half of the variant match failed. Tracing-only, no behavior change.
+        if let Some(v0) = variants.first() {
+            if !v0.ran.iter().map(String::as_str).eq(ran.iter().copied()) {
+                log("pipe-apply-fail-ran");
+                log_fn("pipe-apply-fail-ran", p);
+            } else if let Some((k, want, got)) = v0
+                .reads
+                .iter()
+                .find(|(k, v)| config().get(k.as_str()) != v.as_deref())
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.clone().unwrap_or_else(|| "<unset>".into()),
+                        config().get(k.as_str()).unwrap_or("<unset>").to_string(),
+                    )
+                })
+            {
+                log(&format!("pipe-apply-fail-reads {k} stored={want} now={got}"));
+                log_fn("pipe-apply-fail-reads", p);
+            } else {
+                log("pipe-apply-fail-multi");
+                log_fn("pipe-apply-fail-multi", p);
+            }
+        } else {
+            log("pipe-apply-fail-empty");
+        }
         return false;
     };
     if !apply_named(p, v.func.clone(), &v.derived, &v.names) {
+        log("pipe-apply-fail-uen");
+        log_fn("pipe-apply-fail-uen", p);
         return false;
     }
     for &(d, w) in &v.facts {
