@@ -3115,3 +3115,30 @@ return PC and looped on its `ud2`). Now a `StackAlloc` of
 clobber span is nonzero. Latent upstream: wasmtime never builds framed
 winx64 functions, so no upstream function exercises the path.
 Regression: `optin:rusttailcc` gate job (`PLIRON_SEH=1`).
+
+## aarch64 128-bit atomics (2026-12-03)
+
+`src/isa/aarch64/{inst.isle,lower.isle}`, `src/isa/aarch64/inst/{args.rs,emit.rs,emit_tests.rs,mod.rs}`,
+and `src/isa/aarch64/lower/isle.rs`: port wasmtime PR #14475 ("cranelift:
+Add 128-bit atomics support for AArch64", merge commit
+`89b18a7b3fab8e8d2826a1ef8bdb7bb867a7fc09`) plus the small post-PR
+operand-constraint fix now in upstream main.
+
+`atomic_load.i128` lowers to an acquire exclusive-pair loop that stores the
+same value back (`ldaxp`/`stxp`) so the load participates in the modification
+order; `atomic_store.i128` to a `ldxp`/`stlxp` retry loop; every i128 RMW to a
+fixed-register `ldaxp`/op/`stlxp` loop; i128 CAS to the analogous baseline loop,
+with the upstream LSE `caspal` fast path under `use_lse`. This also restores
+the prerequisite upstream `AtomicCAS128`/`AtomicCAS128Args`/`casp` encoding
+infrastructure missing from the vendored base. Trap metadata is attached at
+each memory access inside the retry loops, as in the upstream patches.
+
+Unlike the original PR head, `LoadAcquire128`'s two result registers and its
+store-status scratch are early defs. Ordinary defs let regalloc reuse the
+address register; contention then makes a failed `stxp` write status 1 into
+that register and retries the load at address 1 (observed end-to-end as a
+bus error in the contended test). Current upstream main contains the same
+correction. Regression: `test.sh --only=atomic128` covers both limbs,
+load/store/CAS/RMW variants, and 4-thread contended `fetch_add`; the old
+pliron handwritten aarch64 atomic-stub diversion in `pliron-clif-lower` is
+removed so this test exercises native Cranelift lowering.

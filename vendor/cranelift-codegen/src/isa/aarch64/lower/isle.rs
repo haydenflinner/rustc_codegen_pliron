@@ -25,7 +25,7 @@ use crate::{
     },
     isa::aarch64::abi::AArch64MachineDeps,
     isa::aarch64::inst::SImm7Scaled,
-    isa::aarch64::inst::args::{ShiftOp, ShiftOpShiftImm},
+    isa::aarch64::inst::args::{AtomicCAS128Args, ShiftOp, ShiftOpShiftImm},
     machinst::{
         CallArgList, CallRetList, InstOutput, MachInst, VCodeConstant, VCodeConstantData,
         abi::ArgPair, ty_bits,
@@ -43,6 +43,8 @@ type BoxReturnCallIndInfo = Box<ReturnCallInfo<Reg>>;
 type VecMachLabel = Vec<MachLabel>;
 type BoxExternalName = Box<ExternalName>;
 type VecArgPair = Vec<ArgPair>;
+// PLIRON: boxed operand bundle for the upstream aarch64 `casp` fast path.
+type BoxAtomicCAS128Args = Box<AtomicCAS128Args>;
 
 /// The main entry point for lowering with ISLE.
 pub(crate) fn lower(
@@ -1471,6 +1473,30 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         }
     }
 
+    // PLIRON: constructor used by the ISLE `lse_atomic_cas_128` helper.
+    fn atomic_cas_128_args(
+        &mut self,
+        rd_lo: WritableReg,
+        rd_hi: WritableReg,
+        rs_lo: Reg,
+        rs_hi: Reg,
+        rt_lo: Reg,
+        rt_hi: Reg,
+        rn: Reg,
+        flags: MemFlagsData,
+    ) -> BoxAtomicCAS128Args {
+        Box::new(AtomicCAS128Args {
+            rd_lo,
+            rd_hi,
+            rs_lo,
+            rs_hi,
+            rt_lo,
+            rt_hi,
+            rn,
+            flags,
+        })
+    }
+
     fn use_dotprod(&mut self, _: Inst) -> Option<()> {
         if self.backend.isa_flags.has_dotprod() {
             Some(())
@@ -1618,7 +1644,8 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// This is target-word-size dependent.  And it excludes booleans and reftypes.
     fn valid_atomic_transaction(&mut self, ty: Type) -> Option<Type> {
         match ty {
-            I8 | I16 | I32 | I64 => Some(ty),
+            // PLIRON: I128 is the wasmtime PR #14475 aarch64 atomics port.
+            I8 | I16 | I32 | I64 | I128 => Some(ty),
             _ => None,
         }
     }

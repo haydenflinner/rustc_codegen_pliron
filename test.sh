@@ -7,7 +7,7 @@
 # `mold` checkout) — and runs it via docker/qemu.
 # Links with the pure-Rust `wild` linker when it is on PATH (cargo install wild-linker).
 # --only runs only the comma-listed test names:
-#   nostd std unwind asm unroll licm loadpre pairfuse edgespec cparm celim
+#   nostd std unwind asm unroll licm loadpre pairfuse zext128 atomic128 edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
@@ -144,6 +144,21 @@ t_zext128() {
   # the narrow value — a raw W register can carry shl/eor/mul garbage in
   # bits 16..32 (rustlantis seed 24 miscompiled -65535 as -5439487).
   rustc $BE --edition 2021 -O tests/zext128/main.rs -o $out/zext128$exe && $out/zext128$exe
+}
+
+t_atomic128() {
+  # i128 atomics must lower natively (aarch64 ldaxp/stlxp loops or LSE
+  # casp; x64 cmpxchg16b), preserve both limbs, and stay correct under
+  # contended fetch_add. AtomicU128 is still a nightly feature.
+  rustc $BE --edition 2021 -O tests/atomic128/main.rs -o $out/atomic128$exe && \
+    $out/atomic128$exe | diff --strip-trailing-cr - <(echo atomic128 ok) || return 1
+  # LSE-capable aarch64 hosts otherwise exercise only the casp fast path for
+  # CAS. Force it off too so the fixed-register ldaxp/stlxp baseline loop is
+  # covered end-to-end (x64 already has its own cmpxchg16b implementation).
+  if [[ "$(rustc -vV | sed -n 's/host: //p')" == aarch64-* ]]; then
+    rustc $BE --edition 2021 -O -Ctarget-feature=-lse tests/atomic128/main.rs -o $out/atomic128-nolse$exe && \
+      $out/atomic128-nolse$exe | diff --strip-trailing-cr - <(echo atomic128 ok)
+  fi
 }
 
 t_edgespec() {
@@ -2178,6 +2193,7 @@ want licm && t_licm
 want loadpre && t_loadpre
 want pairfuse && t_pairfuse
 want zext128 && t_zext128
+want atomic128 && t_atomic128
 want edgespec && t_edgespec
 want cparm && t_cparm
 want celim && t_celim

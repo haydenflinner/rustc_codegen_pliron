@@ -302,7 +302,6 @@ pub struct Lowered {
     ids: FxHashMap<String, Sym>,
     verbatim_syms: Vec<String>,
     custom_secs: Vec<CustomSec>,
-    asm_stubs: rustc_hash::FxHashSet<&'static str>,
     hot_asm: String,
     /// `-g`: each defined function's srcloc ranges (`State::dbg`).
     pub dbg_fns: Vec<crate::dwarf::FnLines>,
@@ -317,16 +316,12 @@ impl Lowered {
         }
     }
 
-    /// Assembly the module still needs (`asm!`, hot thunks, atomic stubs,
-    /// va trampolines): object emitters splice it in, a JIT must provide
-    /// these symbols itself or reject the module.
-    pub fn pending_asm(&self, st: &State, macho: bool) -> String {
+    /// Assembly the module still needs (`asm!`, hot thunks, va trampolines):
+    /// object emitters splice it in, a JIT must provide these symbols itself
+    /// or reject the module.
+    pub fn pending_asm(&self, st: &State, _macho: bool) -> String {
         let va_asm: String = VA_TRAMPS.with(|v| v.borrow_mut().drain().collect());
-        let mut asm = format!("{}\n{}\n{va_asm}", st.asm, self.hot_asm);
-        for s in &self.asm_stubs {
-            asm.push_str(&atomic_stub_asm(s, macho));
-        }
-        asm
+        format!("{}\n{}\n{va_asm}", st.asm, self.hot_asm)
     }
 }
 
@@ -678,7 +673,6 @@ struct FnJob {
     lifetimes: Vec<(Vec<ir::StackSlot>, Option<ir::Inst>, ir::Block, bool)>,
     nocap: FxHashMap<(ir::Inst, u32), u64>,
     wclean: FxHashSet<(ir::Inst, u32)>,
-    stubs: rustc_hash::FxHashSet<&'static str>,
     /// `FuncId` index -> declared symbol for the fn's namespace-0
     /// `user_named_funcs` — the step cache keys those indices by
     /// symbol and remaps replayed variants across CGUs.
@@ -773,7 +767,6 @@ impl FnJob {
             lifetimes: Vec::new(),
             nocap: FxHashMap::default(),
                     wclean: FxHashSet::default(),
-            stubs: rustc_hash::FxHashSet::default(),
             uen_syms: FxHashMap::default(),
             corpus_syms: None,
             sh,
@@ -2098,7 +2091,6 @@ pub fn lower_module<'a>(
     );
     let mut fbc = FunctionBuilderContext::new();
     let mut clctx = m.make_context();
-    let mut asm_stubs = rustc_hash::FxHashSet::default();
     let mut stats = crate::pipeline::Stats::default();
     let fn_flags = crate::pipeline::FnFlags {
         jumpthread: st.jumpthread,
@@ -2320,7 +2312,6 @@ pub fn lower_module<'a>(
             let nocap: FxHashMap<(ir::Inst, u32), u64>;
             let wclean: FxHashSet<(ir::Inst, u32)>;
             let dbg_slots: pliron_clif_opt::dbglabel::DbgSlots;
-            let stubs: rustc_hash::FxHashSet<&'static str>;
             {
                 let b = FunctionBuilder::new(&mut clctx.func, &mut fbc);
                 let mut fl = FnLower {
@@ -2349,8 +2340,7 @@ pub fn lower_module<'a>(
                     vec128: true,
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
-                    stubs: rustc_hash::FxHashSet::default(),
-                    nonnull: FxHashSet::default(),
+                nonnull: FxHashSet::default(),
                     vfacts: Default::default(),
                     derived: pliron_clif_opt::vmap::VMap::default(),
                     frozen: FxHashMap::default(),
@@ -2446,7 +2436,6 @@ pub fn lower_module<'a>(
                 }
                 fl.b.finalize(cfg);
                 t_fin += tl3.elapsed();
-                asm_stubs.extend(fl.stubs.iter().copied());
                 nonnull = std::mem::take(&mut fl.nonnull);
                 vfacts = std::mem::take(&mut fl.vfacts);
                 derived = std::mem::take(&mut fl.derived);
@@ -2469,7 +2458,6 @@ pub fn lower_module<'a>(
                 // while the binding clone runs — loadfwd's scoped immunity.
                 operand_frozen = operand_frozen_of(fl.st, &fl.vals, &fl.cconst);
                 region_nn = region_nn_of(fl.st, &fl.vals, &fl.cconst);
-                stubs = std::mem::take(&mut fl.stubs);
                 prof = block_region
                     .iter()
                     .filter_map(|(&cb, &rb)| st.prof_bcount.get(rb).map(|&c| (cb, c)))
@@ -2540,8 +2528,7 @@ pub fn lower_module<'a>(
                     lifetimes,
                     nocap,
                     wclean,
-                    stubs,
-                    uen_syms,
+                uen_syms,
                     corpus_syms,
                     sh: shared.clone(),
                     stats: crate::pipeline::Stats::default(),
@@ -2705,7 +2692,6 @@ pub fn lower_module<'a>(
     }
     for j in emit.iter().map(|&i| &jobs[i]) {
         stats.merge(&j.stats);
-        asm_stubs.extend(j.stubs.iter().copied());
         let Some(code) = &j.code else {
             let n = &j.name;
             // Known capacity limits are a backend limitation, not a bug:
@@ -2883,7 +2869,6 @@ pub fn lower_module<'a>(
         ids,
         verbatim_syms,
         custom_secs,
-        asm_stubs,
         hot_asm: crate::hot::thunks_wrap(
             &hot_asm,
             macho,
@@ -3511,7 +3496,6 @@ pub fn lower_clif_wasm(
                 vec128: simd,
                 exn: None,
                 vars: std::mem::take(&mut scratch.vars),
-                stubs: rustc_hash::FxHashSet::default(),
                 nonnull: FxHashSet::default(),
                 vfacts: Default::default(),
                 derived: pliron_clif_opt::vmap::VMap::default(),
@@ -3630,7 +3614,6 @@ pub fn lower_clif_wasm(
                 lifetimes,
                 nocap,
                 wclean,
-                stubs: rustc_hash::FxHashSet::default(),
                 uen_syms,
                 corpus_syms,
                 sh: shared.clone(),
@@ -3870,46 +3853,6 @@ fn parse_macho_section(section: &str) -> (&str, &str, u32) {
     (seg, sec, flags)
 }
 
-/// 16-byte atomic helpers for aarch64: Cranelift can't lower i128 atomic ops
-/// there, so loads go through `ldaxp`/`stlxp` and RMW/CAS through `ldxp`/`stlxp`
-/// loops. All three take pointers so the CAS retry loop can stay in CLIF:
-///   __pliron_a64_atomic_ld_16(x0=ptr, x1=out16)
-///   __pliron_a64_atomic_st_16(x0=ptr, x1=&val16)
-///   __pliron_a64_atomic_cas_16(x0=ptr, x1=&expected in/out16, x2=&desired16) -> w0
-fn atomic_stub_asm(name: &str, macho: bool) -> String {
-    // rsasm knows no exclusive loads/stores, so they're emitted as .word.
-    // Local labels get per-stub names to stay unique when combined.
-    let body = match name {
-        // ldaxp x2,x3,[x0]; stlxp w8,x2,x3,[x0]; retry; stp x2,x3,[x1]
-        "__pliron_a64_atomic_ld_16" => concat!(
-            "Lald_1: .word 0xc87f8c02\n.word 0xc8288c02\ncbnz w8, Lald_1\n",
-            "stp x2, x3, [x1]\nret\n"
-        ),
-        // ldp x2,x3,[x1]; ldxp x6,x7,[x0]; stlxp w8,x2,x3,[x0]; retry
-        "__pliron_a64_atomic_st_16" => concat!(
-            "ldp x2, x3, [x1]\nLast_1: .word 0xc87f1c06\n.word 0xc8288c02\n",
-            "cbnz w8, Last_1\nret\n"
-        ),
-        // x4:x5 = expected, x9:x10 = desired; CAS loop, fail writes back current
-        "__pliron_a64_atomic_cas_16" => concat!(
-            ".word 0xc87f1424\nldp x9, x10, [x2]\n",
-            "Lacas_1: .word 0xc87f1c06\ncmp x6, x4\nb.ne Lacas_2\ncmp x7, x5\nb.ne Lacas_2\n",
-            ".word 0xc828a809\ncbnz w8, Lacas_1\nmov w0, #1\nret\n",
-            "Lacas_2: .word 0xd5033f5f\nstp x6, x7, [x1]\nmov w0, #0\nret\n"
-        ),
-        _ => unreachable!("unknown atomic stub {name}"),
-    };
-    if macho {
-        format!(
-            ".section __TEXT,__text,regular,pure_instructions\n.private_extern {name}\n{name}:\n{body}"
-        )
-    } else {
-        format!(
-            ".section .text.{name},\"ax\",@progbits\n.globl {name}\n.hidden {name}\n.type {name},@function\n{name}:\n{body}.size {name}, .-{name}\n.text\n"
-        )
-    }
-}
-
 /// Immutable, relocation-free data objects of 2..=4096 bytes, by `DataId`
 /// index (see `Pipe::const_tables`). (From 2 bytes, not 16, since
 /// `memcmpk` reads short literals: `starts_with(b"\xFF\xFE")`.)
@@ -4092,8 +4035,6 @@ struct FnLower<'a, 'b> {
     exn: Option<cranelift_frontend::Variable>,
     /// Promoted allocas (sroa.rs): one variable per scalar leaf.
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
-    /// 16-byte atomic helper stubs this function needs (aarch64 only).
-    stubs: rustc_hash::FxHashSet<&'static str>,
     /// Results of `!nonnull` memory loads.
     nonnull: FxHashSet<cranelift_codegen::ir::Value>,
     /// rustc's load ranges and no-wrap flags (`pliron_clif_opt::vfacts`).
@@ -6298,141 +6239,6 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.ins().iconcat(lo, hi)
     }
 
-    /// Cranelift can't lower 16-byte atomic ops on aarch64: route them through
-    /// the `ldxp`/`stlxp` assembly stubs emitted by `lower_to_object`.
-    fn needs_atomic_stub(&self, t: ClType) -> bool {
-        t == clt::I128
-            && matches!(
-                self.m.isa().triple().architecture,
-                target_lexicon::Architecture::Aarch64(_)
-            )
-    }
-
-    fn atomic_load_stub(&mut self, p: ir::Value, o: u64) -> ir::Value {
-        let tmp = self.slot(16, 16);
-        let p = if o > 0 {
-            self.b.ins().iadd_imm_s(p, o as i64)
-        } else {
-            p
-        };
-        self.stubs.insert("__pliron_a64_atomic_ld_16");
-        self.libcall(
-            "__pliron_a64_atomic_ld_16",
-            &[clt::I64, clt::I64],
-            &[],
-            &[p, tmp],
-        );
-        self.b
-            .ins()
-            .load(clt::I128, MemFlagsData::trusted(), tmp, 0)
-    }
-
-    fn atomic_store_stub(&mut self, p: ir::Value, o: u64, v: ir::Value) {
-        let tmp = self.slot(16, 16);
-        self.b.ins().store(MemFlagsData::trusted(), v, tmp, 0);
-        let p = if o > 0 {
-            self.b.ins().iadd_imm_s(p, o as i64)
-        } else {
-            p
-        };
-        self.stubs.insert("__pliron_a64_atomic_st_16");
-        self.libcall(
-            "__pliron_a64_atomic_st_16",
-            &[clt::I64, clt::I64],
-            &[],
-            &[p, tmp],
-        );
-    }
-
-    fn atomic_cas_stub(&mut self, op: Ptr<Operation>, p: ir::Value, c: ir::Value, n: ir::Value) {
-        let mf = MemFlagsData::trusted();
-        let exp = self.slot(16, 16);
-        let des = self.slot(16, 16);
-        self.b.ins().store(mf, c, exp, 0);
-        self.b.ins().store(mf, n, des, 0);
-        self.stubs.insert("__pliron_a64_atomic_cas_16");
-        let ok = self.libcall(
-            "__pliron_a64_atomic_cas_16",
-            &[clt::I64, clt::I64, clt::I64],
-            &[clt::I8],
-            &[p, exp, des],
-        )[0];
-        let old = self.b.ins().load(clt::I128, mf, exp, 0);
-        self.set(op, smallvec![old, ok]);
-    }
-
-    fn atomic_rmw_stub(
-        &mut self,
-        op: Ptr<Operation>,
-        p: ir::Value,
-        v: ir::Value,
-        k: cranelift_codegen::ir::AtomicRmwOp,
-    ) {
-        use cranelift_codegen::ir::AtomicRmwOp as R;
-        let mf = MemFlagsData::trusted();
-        let exp = self.slot(16, 16);
-        let des = self.slot(16, 16);
-        self.stubs.insert("__pliron_a64_atomic_ld_16");
-        self.stubs.insert("__pliron_a64_atomic_cas_16");
-        self.libcall(
-            "__pliron_a64_atomic_ld_16",
-            &[clt::I64, clt::I64],
-            &[],
-            &[p, exp],
-        );
-        let retry = self.b.create_block();
-        let done = self.b.create_block();
-        self.b.ins().jump(retry, &[]);
-        self.b.switch_to_block(retry);
-        let old = self.b.ins().load(clt::I128, mf, exp, 0);
-        let new = match k {
-            R::Xchg => v,
-            R::Add => self.b.ins().iadd(old, v),
-            R::Sub => self.b.ins().isub(old, v),
-            R::And => self.b.ins().band(old, v),
-            R::Nand => {
-                let a = self.b.ins().band(old, v);
-                self.b.ins().bnot(a)
-            }
-            R::Or => self.b.ins().bor(old, v),
-            R::Xor => self.b.ins().bxor(old, v),
-            // aarch64 lowers no i128 select/minmax: compare hi, then lo on tie.
-            R::Smax => self.minmax128(IntCC::SignedGreaterThan, old, v),
-            R::Smin => self.minmax128(IntCC::SignedLessThan, old, v),
-            R::Umax => self.minmax128(IntCC::UnsignedGreaterThan, old, v),
-            R::Umin => self.minmax128(IntCC::UnsignedLessThan, old, v),
-        };
-        self.b.ins().store(mf, new, des, 0);
-        let ok = self.libcall(
-            "__pliron_a64_atomic_cas_16",
-            &[clt::I64, clt::I64, clt::I64],
-            &[clt::I8],
-            &[p, exp, des],
-        )[0];
-        self.b.ins().brif(ok, done, &[], retry, &[]);
-        self.b.switch_to_block(done);
-        let r = self.b.ins().load(clt::I128, mf, exp, 0);
-        self.set1(op, r);
-    }
-
-    /// `a cc b ? a : b` for i128 via i64 halves; `cc` selects hi-word ordering,
-    /// the lo word always compares unsigned.
-    fn minmax128(&mut self, cc: IntCC, a: ir::Value, b: ir::Value) -> ir::Value {
-        let (a_lo, a_hi) = self.b.ins().isplit(a);
-        let (b_lo, b_hi) = self.b.ins().isplit(b);
-        let hi = self.b.ins().icmp(cc, a_hi, b_hi);
-        let eq = self.b.ins().icmp(IntCC::Equal, a_hi, b_hi);
-        let lo_cc = match cc {
-            IntCC::SignedGreaterThan | IntCC::UnsignedGreaterThan => IntCC::UnsignedGreaterThan,
-            _ => IntCC::UnsignedLessThan,
-        };
-        let lo = self.b.ins().icmp(lo_cc, a_lo, b_lo);
-        let c = self.b.ins().select(eq, lo, hi);
-        let lo = self.b.ins().select(c, a_lo, b_lo);
-        let hi = self.b.ins().select(c, a_hi, b_hi);
-        self.b.ins().iconcat(lo, hi)
-    }
-
     /// `llvm.aarch64.neon.{umaxp,uminp,smaxp,sminp,addp}` on 128-bit
     /// integer vectors, inline: the even and the odd lanes of `a ++ b`
     /// (two `shuffle`s, `uzp1`/`uzp2` on aarch64) combined lane by lane.
@@ -7314,9 +7120,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .ty_leaves(self.res_ty(op))
                 .iter()
                 .map(|&(o, t)| {
-                    if atomic && self.needs_atomic_stub(t) {
-                        self.atomic_load_stub(p, o)
-                    } else if atomic && t.is_float() {
+                    if atomic && t.is_float() {
                         let it = ClType::int(t.bits() as u16).unwrap();
                         let x = self.b.ins().atomic_load(it, MemFlagsData::trusted(), p);
                         self.b.ins().bitcast(t, MemFlagsData::new(), x)
@@ -7370,9 +7174,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             // Volatile store: no `notrap`, so no pass may kill or move it
             // (see the LoadOp branch above) — no fence bracket needed.
             for (v, &(o, t)) in vs.into_iter().zip(lv.iter()) {
-                if is!(AtomicStoreOp) && self.needs_atomic_stub(t) {
-                    self.atomic_store_stub(p, o, v);
-                } else if is!(AtomicStoreOp) {
+                if is!(AtomicStoreOp) {
                     let v = if t.is_float() {
                         let it = ClType::int(t.bits() as u16).unwrap();
                         self.b.ins().bitcast(it, MemFlagsData::new(), v)
@@ -7411,23 +7213,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 _ => unreachable!(),
             };
             let t = self.b.func.dfg.value_type(v);
-            if self.needs_atomic_stub(t) {
-                self.atomic_rmw_stub(op, p, v, k);
-            } else {
-                let r = self.b.ins().atomic_rmw(t, MemFlagsData::trusted(), k, p, v);
-                self.set1(op, r);
-            }
+            let r = self.b.ins().atomic_rmw(t, MemFlagsData::trusted(), k, p, v);
+            self.set1(op, r);
         } else if is!(AtomicCmpxchgOp) {
             let p = self.get1(opnds[0]);
             let c = self.get1(opnds[1]);
             let n = self.get1(opnds[2]);
-            if self.needs_atomic_stub(self.b.func.dfg.value_type(c)) {
-                self.atomic_cas_stub(op, p, c, n);
-            } else {
-                let old = self.b.ins().atomic_cas(MemFlagsData::trusted(), p, c, n);
-                let ok = self.b.ins().icmp(IntCC::Equal, old, c);
-                self.set(op, smallvec![old, ok]);
-            }
+            let old = self.b.ins().atomic_cas(MemFlagsData::trusted(), p, c, n);
+            let ok = self.b.ins().icmp(IntCC::Equal, old, c);
+            self.set(op, smallvec![old, ok]);
         } else if is!(FenceOp) {
             self.b.ins().fence();
         } else if is!(GetElementPtrOp) {
