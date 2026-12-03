@@ -9085,7 +9085,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "llvm.memcpy" | "llvm.memmove" => {
                 if let Some(n) = self
                     .const_int(opnds[2])
-                    .filter(|n| (0..=small_mem_cap(self.wasm)).contains(n))
+                    .filter(|n| (0..=small_mem_cap(self.wasm, self.st.target.is_x64())).contains(n))
                 {
                     // Load everything before storing, so this is also a valid memmove.
                     let mf = self.plain_mf(op);
@@ -9163,7 +9163,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "llvm.memset" => {
                 let n = self
                     .const_int(opnds[2])
-                    .filter(|n| (0..=small_mem_cap(self.wasm)).contains(n));
+                    .filter(|n| (0..=small_mem_cap(self.wasm, self.st.target.is_x64())).contains(n));
                 if let (Some(n), Some(c)) = (n, self.const_int(opnds[1])) {
                     let byte = c as u8 as u64;
                     let mf = self.plain_mf(op);
@@ -9799,13 +9799,22 @@ const SMALL_MEM: i128 = 128;
 /// wasm the copy the call path emits is a single `memory.copy` bulk-memory
 /// instruction — what LLVM emits there even for a 136-byte constant copy —
 /// with no call overhead to beat, so inlining is pure size cost.
-fn small_mem_cap(wasm: bool) -> i128 {
+fn small_mem_cap(wasm: bool, x64: bool) -> i128 {
     if wasm {
         return SMALL_MEM;
     }
+    // 2026-12-03: target-dependent inline-copy cap (exact callgrind evidence,
+    // target/smallmem-x64-report.md + smallmem-report.md). aarch64 256 =
+    // LLVM-aarch64's own inline/call boundary exactly (313 syn call sites
+    // -> 0, per-size-identical counts). x64 160: LLVM-x64-linux inlines to
+    // 128, but inlining wins speed at every size measured (-42..-64%, even
+    // under adversarial xmm pressure — glibc's memcpy dispatch cost grows
+    // with size); 160 captures the dense rustc-node cluster 136-160 (84%
+    // of the band population) at a population/vector boundary, while
+    // 193-256 costs the worst per-site bytes. `PLIRON_SMALLMEM=<n>` overrides.
     crate::env_get("PLIRON_SMALLMEM")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(SMALL_MEM)
+        .unwrap_or(if x64 { 160 } else { 256 })
 }
 
 fn mem_chunks(n: u64, wide_ok: bool) -> Vec<(i32, ClType)> {
