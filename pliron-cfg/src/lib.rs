@@ -37,6 +37,14 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-03: per-slice passthrough discrimination — slices of a
+    // scalarized aggregate that only round-trip memory->SSA-phi->memory
+    // (never computed on) stay in memory instead of threading block params.
+    // Evidence (commit e27943df): syn .text -3,072 B, regex-syntax -48,
+    // mov-xzr -13%/-9%, parser-stress exact instructions neutral; gate
+    // 151/151 swept with the knob on; fuzz 49/49 knob-on. Zeroing-in on
+    // LLVM's xzr-direct shape one slice at a time. `=0` off.
+    "PLIRON_SROA_PERSLICE",
     // 2026-12-03: vector copies join copypair shapes + a second copypair
     // round after stepsink. The egraph2 elaborator re-places readonly
     // can_move loads next to their uses, interleaving ldr q/str q so
