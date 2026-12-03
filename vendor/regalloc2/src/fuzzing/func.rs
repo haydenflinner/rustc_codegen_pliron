@@ -5,7 +5,7 @@
 
 use crate::{
     domtree, postorder, Allocation, Block, Function, Inst, InstRange, MachineEnv, Operand,
-    OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, RegClass, VReg,
+    OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, RegAllocError, RegClass, VReg,
 };
 
 use alloc::vec::Vec;
@@ -57,6 +57,7 @@ pub struct Func {
     num_vregs: usize,
     reftype_vregs: Vec<VReg>,
     debug_value_labels: Vec<(VReg, Inst, Inst, u32)>,
+    cold_blocks: Vec<bool>,
     /// PLIRON: answers for the hooks Cranelift implements (`block_hotness`,
     /// `block_is_cold`, `is_remat`, `no_param_merge`,
     /// `multi_spillslot_named_by_last_slot`), filled under
@@ -85,7 +86,8 @@ impl Function for Func {
     }
 
     fn block_is_cold(&self, block: Block) -> bool {
-        self.hints.cold.get(block.index()).copied().unwrap_or(false)
+        self.cold_blocks[block.index()]
+            || self.hints.cold.get(block.index()).copied().unwrap_or(false)
     }
 
     fn is_remat(&self, vreg: usize) -> bool {
@@ -187,6 +189,10 @@ impl Function for Func {
             RegClass::Vector => 2,
         }
     }
+
+    fn is_block_cold(&self, block: Block) -> bool {
+        self.block_is_cold(block)
+    }
 }
 
 struct FuncBuilder {
@@ -211,6 +217,7 @@ impl FuncBuilder {
                 num_vregs: 0,
                 reftype_vregs: vec![],
                 debug_value_labels: vec![],
+                cold_blocks: vec![],
                 hints: Hints::default(),
             },
             insts_per_block: vec![],
@@ -226,6 +233,7 @@ impl FuncBuilder {
         self.f.block_succs.push(vec![]);
         self.f.block_params_in.push(vec![]);
         self.f.block_params_out.push(vec![]);
+        self.f.cold_blocks.push(false);
         self.insts_per_block.push(vec![]);
         b
     }
@@ -439,8 +447,10 @@ pub struct Options {
     pub fixed_regs: bool,
     pub fixed_nonallocatable: bool,
     pub clobbers: bool,
+    pub fixed_def_clobbers: bool,
     pub reftypes: bool,
     pub callsite_ish_constraints: bool,
+    pub cold_blocks: bool,
     pub num_blocks: RangeInclusive<usize>,
     pub num_vregs_per_block: RangeInclusive<usize>,
     pub num_uses_per_inst: RangeInclusive<usize>,
@@ -461,8 +471,10 @@ impl Options {
         fixed_regs: false,
         fixed_nonallocatable: false,
         clobbers: false,
+        fixed_def_clobbers: false,
         reftypes: false,
         callsite_ish_constraints: false,
+        cold_blocks: false,
         num_blocks: 1..=100,
         num_vregs_per_block: 5..=15,
         num_uses_per_inst: 0..=10,
@@ -526,6 +538,12 @@ impl Func {
             builder.add_edge(Block::new(pred), Block::new(succ));
         }
         builder.compute_doms();
+
+        if opts.cold_blocks {
+            for block in 0..num_blocks {
+                builder.f.cold_blocks[block] = u.ratio(1, 4)?;
+            }
+        }
 
         let alloc_vreg = |builder: &mut FuncBuilder, u: &mut Unstructured| {
             let vreg = VReg::new(builder.f.num_vregs, RegClass::arbitrary(u)?);
@@ -662,6 +680,22 @@ impl Func {
                     )));
                 }
 
+                if opts.fixed_def_clobbers && bool::arbitrary(u)? {
+                    // Exercise an impossible fixed output, not just allocatable functions.
+                    for operand in &operands {
+                        if let (
+                            OperandKind::Def,
+                            OperandPos::Late,
+                            OperandConstraint::FixedReg(preg),
+                        ) = (operand.kind(), operand.pos(), operand.constraint())
+                        {
+                            if preg.hw_enc() < 32 {
+                                clobbers.push(preg);
+                            }
+                        }
+                    }
+                }
+
                 builder.add_inst(
                     Block::new(block),
                     InstData {
@@ -744,6 +778,20 @@ impl Func {
 
         Ok(builder.finalize())
     }
+
+    /// An allocation error implied by the generated function's constraints.
+    pub fn expected_fail(&self) -> Option<RegAllocError> {
+        let fixed_def_clobber = self.insts.iter().any(|inst| {
+            inst.clobbers
+                .iter()
+                .any(|&preg| inst.operands.iter().any(has_fixed_def_with(preg)))
+        });
+        if fixed_def_clobber {
+            Some(RegAllocError::TooManyLiveRegs)
+        } else {
+            None
+        }
+    }
 }
 
 impl core::fmt::Debug for Func {
@@ -777,10 +825,11 @@ impl core::fmt::Debug for Func {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let cold = if self.cold_blocks[i] { " cold" } else { "" };
             write!(
                 f,
-                "  block{}({}): # succs:{:?} preds:{:?}\n",
-                i, params_in, succs, preds
+                "  block{}({}){}: # succs:{:?} preds:{:?}\n",
+                i, params_in, cold, succs, preds
             )?;
             for inst in blockrange.iter() {
                 write!(

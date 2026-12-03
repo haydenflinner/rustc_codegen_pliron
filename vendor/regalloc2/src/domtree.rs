@@ -12,10 +12,8 @@
 //   TR-06-33870
 //   https://www.cs.rice.edu/~keith/EMBED/dom.pdf
 
-
-use alloc::vec::Vec;
-
 use crate::{Block, VecExt};
+use alloc::vec::Vec;
 
 // Helper
 fn merge_sets(

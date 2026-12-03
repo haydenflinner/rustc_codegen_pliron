@@ -280,55 +280,6 @@ pub(crate) fn rematw_minusses() -> usize {
     8
 }
 
-/// PLIRON: `PLIRON_RA2_COLDSPLIT=1` (opt-in): carve the cold blocks whose
-/// call clobbers block a caller-saved register out of a hot bundle (see
-/// `Env::try_cold_split` in `ion/process.rs`).
-pub(crate) fn coldsplit_on() -> bool {
-    #[cfg(feature = "std")]
-    {
-        coldsplit_mode() != 0
-    }
-    #[cfg(not(feature = "std"))]
-    false
-}
-
-/// PLIRON: `PLIRON_RA2_COLDSPLIT=<mode>`: 0/unset off, 1 both triggers
-/// of `Env::try_cold_split`, 2 only the callee-saved trigger, 3 only the
-/// no-register trigger (2 and 3 are for taking the effect apart).
-pub(crate) fn coldsplit_mode() -> u8 {
-    #[cfg(feature = "std")]
-    {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| {
-            std::env::var("PLIRON_RA2_COLDSPLIT")
-                .ok()
-                .and_then(|v| v.parse::<u8>().ok())
-                .filter(|m| *m <= 3)
-                .unwrap_or(0)
-        })
-    }
-    #[cfg(not(feature = "std"))]
-    0
-}
-
-/// PLIRON: `PLIRON_RA2_COLDSPLIT_RATIO=<K>` (default 16, at least 2): a
-/// block is cold for a bundle when its frequency (`CFGInfo::hot_bonus`)
-/// is at most `1/K` of the hottest block the bundle has a use or def in.
-pub(crate) fn coldsplit_ratio() -> f32 {
-    #[cfg(feature = "std")]
-    {
-        static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        *K.get_or_init(|| {
-            std::env::var("PLIRON_RA2_COLDSPLIT_RATIO")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|k| k.is_finite())
-                .map_or(16.0, |k| k.max(2.0))
-        })
-    }
-    #[cfg(not(feature = "std"))]
-    16.0
-}
 
 /// PLIRON: a numeric `PLIRON_RA2_*` knob read once.
 #[cfg(feature = "std")]
@@ -478,48 +429,6 @@ pub(crate) fn region_ratio() -> f32 {
     }
     #[cfg(not(feature = "std"))]
     1.0
-}
-
-/// PLIRON: `PLIRON_RA2_COLDSPLIT_BIAS=<f>` (default 1.0): multiplier on
-/// the cold split's cost when it is compared with the cost of opening a
-/// callee-saved register (see `Env::try_cold_split`); below 1 splits
-/// more, above 1 less.
-pub(crate) fn coldsplit_bias() -> f32 {
-    #[cfg(feature = "std")]
-    {
-        static B: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        *B.get_or_init(|| {
-            std::env::var("PLIRON_RA2_COLDSPLIT_BIAS")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|b| b.is_finite() && *b >= 0.0)
-                .unwrap_or(1.0)
-        })
-    }
-    #[cfg(not(feature = "std"))]
-    1.0
-}
-
-/// PLIRON: `PLIRON_RA2_COLDSPLIT_COLDDIV=<d>` (default 64, at least 1):
-/// for the cold split, a block the frontend marked cold
-/// (`Function::block_is_cold`) counts at `1/d` of its block frequency.
-/// The static frequencies give a cold-marked arm 1/33 of its
-/// predecessor (a layout weight), which inside a loop is still about
-/// twice the entry block's frequency.
-pub(crate) fn coldsplit_colddiv() -> f32 {
-    #[cfg(feature = "std")]
-    {
-        static D: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        *D.get_or_init(|| {
-            std::env::var("PLIRON_RA2_COLDSPLIT_COLDDIV")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|d| d.is_finite())
-                .map_or(64.0, |d| d.max(1.0))
-        })
-    }
-    #[cfg(not(feature = "std"))]
-    64.0
 }
 
 /// PLIRON: `PLIRON_RA2_NOPINMERGE` (default on, `=0` off): refuse
@@ -2293,14 +2202,6 @@ pub trait Function {
         None
     }
 
-    /// PLIRON: did the frontend mark this block cold (a panic path, a
-    /// call of a `#[cold]` function, the unlikely arm of a hint, a block
-    /// the profile never saw)? `PLIRON_RA2_COLDSPLIT` divides such a
-    /// block's frequency by `PLIRON_RA2_COLDSPLIT_COLDDIV`.
-    fn block_is_cold(&self, _block: Block) -> bool {
-        false
-    }
-
     // --------------
     // Spills/reloads
     // --------------
@@ -2338,6 +2239,28 @@ pub trait Function {
     /// other applications.
     fn allow_multiple_vreg_defs(&self) -> bool {
         false
+    }
+
+    /// PLIRON: legacy name for upstream's `is_block_cold` hook. Our
+    /// pre-0.15.3 COLDSPLIT experiment introduced this name and Cranelift
+    /// implements it; keep it as the override point so that integration
+    /// continues to feed upstream cold splitting without a cranelift edit.
+    /// New users should override `is_block_cold` instead.
+    fn block_is_cold(&self, _block: Block) -> bool {
+        false
+    }
+
+    /// Is the given block cold, i.e. rarely executed?
+    ///
+    /// The allocator may use this as a hint to keep spills, reloads, and
+    /// other moves out of hot code and in cold blocks instead. It does not
+    /// affect correctness.
+    ///
+    /// PLIRON: the upstream default is `false`; here it delegates to the
+    /// legacy `block_is_cold` hook for backward compatibility with our
+    /// vendored Cranelift integration.
+    fn is_block_cold(&self, block: Block) -> bool {
+        self.block_is_cold(block)
     }
 }
 

@@ -13,7 +13,6 @@ use smallvec::{smallvec, SmallVec};
 #[derive(Debug, Default)]
 pub struct CFGInfoCtx {
     visited: Vec<bool>,
-    block_to_rpo: Vec<Option<u32>>,
     backedge: Vec<u32>,
 }
 
@@ -21,8 +20,6 @@ pub struct CFGInfoCtx {
 pub struct CFGInfo {
     /// Postorder traversal of blocks.
     pub postorder: Vec<Block>,
-    /// Domtree parents, indexed by block.
-    pub domtree: Vec<Block>,
     /// For each instruction, the block it belongs to.
     pub insn_block: Vec<Block>,
     /// For each block, the first instruction.
@@ -37,6 +34,10 @@ pub struct CFGInfo {
     /// indices. Otherwise, it will be approximate, but should still
     /// be usable for heuristic purposes.
     pub approx_loop_depth: Vec<u32>,
+    /// Whether each block is cold.
+    pub cold: Vec<bool>,
+    /// Is any block cold?
+    pub any_cold: bool,
     /// PLIRON: back edges `(header, source)` by block index (dominance-checked
     /// under `PLIRON_RA2_LOOPDEPTH=1`), for `PLIRON_RA2_LOOPSPLIT`'s
     /// innermost-cycle split.
@@ -49,16 +50,6 @@ pub struct CFGInfo {
     /// under `PLIRON_RA2_FREQ` the frontend's block frequency scaled; see
     /// `init`).
     pub hot_bonus: Vec<f32>,
-    /// PLIRON (`PLIRON_RA2_COLDSPLIT`): `clobber_prefix[i]` is the number
-    /// of instructions before `i` that have clobbers (length
-    /// `num_insts + 1`), so "does `[a, b)` contain a clobber" is one
-    /// subtraction. Empty unless the knob is on.
-    pub clobber_prefix: Vec<u32>,
-    /// PLIRON (`PLIRON_RA2_COLDSPLIT`): per block, `hot_bonus` with the
-    /// frontend's cold marks applied (`coldsplit_colddiv`): the
-    /// frequencies the cold split tests and costs with. Empty unless the
-    /// knob is on.
-    pub cold_freq: Vec<f32>,
 }
 
 impl CFGInfo {
@@ -80,14 +71,23 @@ impl CFGInfo {
             |block| f.block_succs(block),
         )?;
 
-        domtree::calculate(
-            nb,
-            |block| f.block_preds(block),
-            &self.postorder,
-            &mut ctx.block_to_rpo,
-            &mut self.domtree,
-            f.entry_block(),
-        );
+        // PLIRON: upstream 0.15.3 removed the always-on CFG domtree as a
+        // compile-time win. LOOPDEPTH is opt-in, so recompute that tree only
+        // when its dominance-checked back-edge test is enabled; the default
+        // allocator keeps upstream's cheaper CFG construction.
+        let true_back = loopdepth_on();
+        let mut domtree = Vec::new();
+        if true_back {
+            let mut block_to_rpo = Vec::new();
+            domtree::calculate(
+                nb,
+                |block| f.block_preds(block),
+                &self.postorder,
+                &mut block_to_rpo,
+                &mut domtree,
+                f.entry_block(),
+            );
+        }
 
         let insn_block = self.insn_block.repopulate(f.num_insts(), Block::invalid());
         let block_entry = self
@@ -97,22 +97,10 @@ impl CFGInfo {
             .block_exit
             .repopulate(nb, ProgPoint::before(Inst::invalid()));
         let (backedge_in, backedge_out) = ctx.backedge.repopulate(nb * 2, 0).split_at_mut(nb);
+        let cold = self.cold.repopulate(nb, false);
+        let mut any_cold = false;
         let mut back_edges = core::mem::take(&mut self.back_edges);
         back_edges.clear();
-
-        // PLIRON (`PLIRON_RA2_COLDSPLIT`): where the clobbers are.
-        self.clobber_prefix.clear();
-        if crate::coldsplit_on() {
-            self.clobber_prefix.reserve(f.num_insts() + 1);
-            let mut n = 0u32;
-            self.clobber_prefix.push(0);
-            for inst in 0..f.num_insts() {
-                if f.inst_clobbers(Inst::new(inst)) != crate::PRegSet::empty() {
-                    n += 1;
-                }
-                self.clobber_prefix.push(n);
-            }
-        }
 
         for block in 0..f.num_blocks() {
             let block = Block::new(block);
@@ -121,6 +109,9 @@ impl CFGInfo {
             }
             block_entry[block.index()] = ProgPoint::before(f.block_insns(block).first());
             block_exit[block.index()] = ProgPoint::after(f.block_insns(block).last());
+            let block_is_cold = f.is_block_cold(block);
+            cold[block.index()] = block_is_cold;
+            any_cold |= block_is_cold;
 
             // Check critical edge condition: if there is more than
             // one predecessor, each must have only one successor
@@ -161,11 +152,9 @@ impl CFGInfo {
             // looked like a back edge: regex's `next_state` reached "depth"
             // 12, every use weight saturated at the bundle cap, and ties
             // decided which hot value kept a register.
-            let true_back = loopdepth_on();
             for &succ in f.block_succs(block) {
                 if succ.index() <= block.index()
-                    && (!true_back
-                        || domtree::dominates(&self.domtree[..], succ, block))
+                    && (!true_back || domtree::dominates(&domtree[..], succ, block))
                 {
                     backedge_in[succ.index()] += 1;
                     backedge_out[block.index()] += 1;
@@ -173,6 +162,8 @@ impl CFGInfo {
                 }
             }
         }
+
+        self.any_cold = any_cold;
 
         // Shortest spans first; each block takes the first span covering
         // it. `next` skips filled blocks (path-halving union-find), so the
@@ -265,7 +256,11 @@ impl CFGInfo {
             }
         }
         for block in 0..nb {
-            let depth = core::cmp::min(10, approx_loop_depth[block] as usize);
+            let depth = if cold[block] {
+                0
+            } else {
+                core::cmp::min(10, approx_loop_depth[block] as usize)
+            };
             let by_depth: f32 = (0..depth).fold(1000.0, |a, _| a * 4.0);
             let bonus = match f.block_hotness(Block::new(block)) {
                 Some(fr) if mode == 5 && max_at_depth[depth] > 0.0 => {
@@ -278,20 +273,20 @@ impl CFGInfo {
             };
             hot_bonus.push(bonus);
         }
-        self.cold_freq.clear();
-        if crate::coldsplit_on() {
-            let div = crate::coldsplit_colddiv();
-            for block in 0..nb {
-                let h = self.hot_bonus[block];
-                self.cold_freq.push(if f.block_is_cold(Block::new(block)) { h / div } else { h });
-            }
-        }
 
         Ok(())
     }
 
-    pub fn dominates(&self, a: Block, b: Block) -> bool {
-        domtree::dominates(&self.domtree[..], a, b)
+    /// The loop depth to use when weighing spill costs in `block`.
+    ///
+    /// Cold blocks are weighted as if they were outside of every loop, so that
+    /// their uses don't make hot code pay to keep values in registers.
+    pub fn spill_weight_loop_depth(&self, block: Block) -> u32 {
+        if self.cold[block.index()] {
+            0
+        } else {
+            self.approx_loop_depth[block.index()]
+        }
     }
 }
 

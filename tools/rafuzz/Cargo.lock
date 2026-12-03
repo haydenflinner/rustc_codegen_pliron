@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "regalloc2"
-version = "0.15.2"
+version = "0.15.4"
 dependencies = [
  "allocator-api2",
  "arbitrary",

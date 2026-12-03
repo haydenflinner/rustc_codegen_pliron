@@ -1221,7 +1221,7 @@ dependencies = [
  "combine",
  "downcast-rs",
  "dyn-clone",
- "hashbrown 0.17.1",
+ "hashbrown 0.14.5",
  "hi_sparse_bitset",
  "indexmap",
  "inventory",
@@ -1499,7 +1499,7 @@ checksum = "dc3f51d3a1399f13fa081d97345d0fdf08597fe78558fc8539d0e67412f83b26"
 
 [[package]]
 name = "regalloc2"
-version = "0.15.2"
+version = "0.15.4"
 dependencies = [
  "allocator-api2",
  "bumpalo",

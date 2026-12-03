@@ -512,7 +512,7 @@ impl<'a, F: Function> Env<'a, F> {
                     }
                     Some(b) => {
                         let at = self.ctx.cfginfo.block_entry[b];
-                        let tail = self.cold_split_range(cur.index, at);
+                        let tail = self.split_range_at(cur.index, at);
                         cur.range.to = at;
                         if lab {
                             reg_part.push(cur);
@@ -556,7 +556,6 @@ impl<'a, F: Function> Env<'a, F> {
                 if cbundle[c].is_invalid() {
                     let piece = self.ctx.bundles.add(self.ctx.scratch_bump.clone());
                     self.ctx.bundles[piece].spillset = spillset;
-                    self.ctx.bundles[piece].cold_split = self.ctx.bundles[bundle].cold_split;
                     self.ctx.bundles[piece].region_blocks = infos.len() as u32;
                     cbundle[c] = piece;
                     locals.push(piece);
@@ -592,7 +591,7 @@ impl<'a, F: Function> Env<'a, F> {
                     .iter()
                     .any(|u| u.pos < lead_to)
             {
-                let tail = self.cold_split_range(cur.index, lead_to);
+                let tail = self.split_range_at(cur.index, lead_to);
                 cur.range.to = lead_to;
                 self.ctx.ranges[cur.index].bundle = spill;
                 self.ctx.bundles[spill].ranges.push(cur);
@@ -611,7 +610,7 @@ impl<'a, F: Function> Env<'a, F> {
                     .iter()
                     .any(|u| u.pos >= trail_from)
             {
-                let tail = self.cold_split_range(cur.index, trail_from);
+                let tail = self.split_range_at(cur.index, trail_from);
                 cur.range.to = trail_from;
                 trail = Some(LiveRangeListEntry {
                     range: self.ctx.ranges[tail].range,
@@ -620,7 +619,6 @@ impl<'a, F: Function> Env<'a, F> {
             }
             let piece = self.ctx.bundles.add(self.ctx.scratch_bump.clone());
             self.ctx.bundles[piece].spillset = spillset;
-            self.ctx.bundles[piece].cold_split = self.ctx.bundles[bundle].cold_split;
             self.ctx.ranges[cur.index].bundle = piece;
             self.ctx.bundles[piece].ranges.push(cur);
             locals.push(piece);

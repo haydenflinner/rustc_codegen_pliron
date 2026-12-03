@@ -204,10 +204,6 @@ pub struct LiveBundle {
     pub prio: u32, // recomputed after every bulk update
     pub spill_weight_and_props: u32,
     pub limit: Option<u8>,
-    /// PLIRON (`PLIRON_RA2_COLDSPLIT`): this bundle is a piece (hot
-    /// remainder or cold region) of a cold-region split, or was split off
-    /// one; the rule does not apply to it again.
-    pub cold_split: bool,
     /// PLIRON (`PLIRON_RA2_REGION`): the register part of a region split
     /// records the block count of the bundle it was cut from; it is
     /// region-split again only while it has fewer blocks (LLVM's
@@ -328,10 +324,6 @@ pub struct SpillSet {
     pub spill_bundle: LiveBundleIndex,
     pub required: bool,
     pub splits: u8,
-    /// PLIRON (`PLIRON_RA2_COLDSPLIT`): the spill bundle holds ranges a
-    /// cold split put on the stack; its second-chance register must not
-    /// be a callee-saved one nobody else uses (`spill.rs`).
-    pub cold_spill: bool,
     /// PLIRON (`PLIRON_RA2_REGION`): region splits done on bundles of this
     /// spillset (capped by `PLIRON_RA2_REGION_MAX`).
     pub region_count: u8,
@@ -452,7 +444,6 @@ impl LiveBundles {
             prio: 0,
             spill_weight_and_props: 0,
             limit: None,
-            cold_split: false,
             region_blocks: 0,
             minclus: false,
         })
@@ -1070,6 +1061,7 @@ pub struct Stats {
     pub splits_conflicts: usize,
     pub splits_defs: usize,
     pub splits_all: usize,
+    pub splits_cold: usize,
     pub final_liverange_count: usize,
     pub final_bundle_count: usize,
     pub spill_bundle_count: usize,

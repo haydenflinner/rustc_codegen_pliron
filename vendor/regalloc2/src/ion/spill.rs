@@ -51,18 +51,11 @@ impl<'a, F: Function> Env<'a, F> {
             let limit = self.bundles[bundle].limit.map(|l| l as usize);
             for preg in RegTraversalIter::new(self.env, class, None, hint, bundle.index(), limit) {
                 trace!("trying bundle {:?} to preg {:?}", bundle, preg);
-                // PLIRON (`PLIRON_RA2_COLDSPLIT`): ranges a cold split put
-                // on the stack to keep a callee-saved register closed do
-                // not open one here either.
-                if self.ctx.spillsets[self.ctx.bundles[bundle].spillset].cold_spill
-                    && !self.env.preferred_regs_by_class[class as u8 as usize].contains(preg)
-                    && self.ctx.pregs[preg.index()].allocations.btree.is_empty()
-                {
-                    continue;
-                }
                 let preg_idx = PRegIndex::new(preg.index());
+                // Only a conflict-free register is taken, so stop at the
+                // first conflict with a nonzero spill weight.
                 if let AllocRegResult::Allocated(_) =
-                    self.try_to_allocate_bundle_to_reg(bundle, preg_idx, None, &mut scratch)
+                    self.try_to_allocate_bundle_to_reg(bundle, preg_idx, Some(0), &mut scratch)
                 {
                     self.ctx.output.stats.spill_bundle_reg_success += 1;
                     success = true;
