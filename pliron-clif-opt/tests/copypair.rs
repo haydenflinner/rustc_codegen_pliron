@@ -283,3 +283,58 @@ fn swap_tail_split_stores_stay() {
     let (_f, g, n) = opt(SWAP_SPLIT);
     assert_eq!(n, 0, "{}", g.display());
 }
+
+/// Interleaved 16-byte vector copies (the `mem_chunks` memcpy expansion
+/// shape, re-interleaved by the egraph elaborator) regroup into
+/// loads-then-stores under `PLIRON_COPYPAIR_VEC`.
+const VEC_COPY: &str = "function %t(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v20 = load.i8x16 notrap readonly can_move v1
+    store notrap v20, v0
+    v21 = load.i8x16 notrap readonly can_move v1+16
+    store notrap v21, v0+16
+    v22 = load.i8x16 notrap readonly can_move v1+32
+    store notrap v22, v0+32
+    v23 = load.i8x16 notrap readonly can_move v1+48
+    store notrap v23, v0+48
+    v30 = load.i64 notrap v0
+    return v30
+}";
+
+#[test]
+fn vector_copies_regroup_when_enabled() {
+    // The knob reads through `config()`; set it for this process before
+    // the pass runs. Other tests in this binary never probe it.
+    unsafe { std::env::set_var("PLIRON_COPYPAIR_VEC", "1") };
+    let (f, g, n) = opt(VEC_COPY);
+    if pliron_clif_opt::env_is("PLIRON_COPYPAIR_VEC", "1") {
+        assert_eq!(n, 1, "{}", g.display());
+        // No interpreter run here: the copy is through raw pointer args,
+        // which the interpreter cannot back with memory. The transform is
+        // width-preserving reordering covered by `legal`'s disjointness.
+        let _ = f;
+        let seq = mem_seq(&g);
+        // 4 vector loads then 4 vector stores, then the scalar reload.
+        let want: Vec<(Opcode, u32)> = std::iter::repeat((Opcode::Load, 128))
+            .take(4)
+            .chain(std::iter::repeat((Opcode::Store, 128)).take(4))
+            .chain(std::iter::once((Opcode::Load, 64)))
+            .collect();
+        assert_eq!(seq, want, "{}", g.display());
+        // The regrouped loads must lose `can_move`, or the egraph
+        // elaborator sinks them back next to their stores.
+        for b in g.layout.blocks() {
+            for i in g.layout.block_insts(b) {
+                if let InstructionData::Load { flags, .. } = g.dfg.insts[i] {
+                    assert!(
+                        !g.dfg.mem_flags[flags].can_move(),
+                        "regrouped load keeps can_move: {}",
+                        g.display()
+                    );
+                }
+            }
+        }
+    } else {
+        assert_eq!(n, 0, "{}", g.display());
+    }
+}

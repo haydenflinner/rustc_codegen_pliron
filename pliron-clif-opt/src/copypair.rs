@@ -325,7 +325,15 @@ fn as_pair(func: &Function, uses: &FxHashMap<Value, u32>, l: Inst, s: Inst) -> O
         return None;
     }
     let ty = func.dfg.value_type(v);
-    if ty != types::I64 && ty != types::I64X2 {
+    // `PLIRON_COPYPAIR_VEC=1` (opt-in): 16-byte vector copies join the
+    // regrouping. `mem_chunks` emits a constant-size memcpy as i8x16
+    // pieces, but the egraph elaborator then re-places every load next
+    // to its single use, and the run reaches the emitter interleaved
+    // `ldr q; str q` — one instruction pair per 16 bytes where LLVM's
+    // `ldp q/stp q` cover 32. The regroup is width-preserving (no
+    // merging), so lane order and endianness are irrelevant here.
+    let vec_ok = vec_copies() && ty.is_vector() && ty.bytes() == 16;
+    if ty != types::I64 && ty != types::I64X2 && !vec_ok {
         return None;
     }
     let lflags = func.dfg.mem_flags[lf];
@@ -341,6 +349,11 @@ fn as_pair(func: &Function, uses: &FxHashMap<Value, u32>, l: Inst, s: Inst) -> O
         ld: mk_acc(func, arg, i32::from(loff), lflags),
         st: mk_acc(func, sbase, i32::from(soff), sflags),
     })
+}
+
+/// `PLIRON_COPYPAIR_VEC` probe (see `as_pair`); `config()` memoizes.
+fn vec_copies() -> bool {
+    crate::env_is("PLIRON_COPYPAIR_VEC", "1")
 }
 
 /// Returns the number of runs rewritten.

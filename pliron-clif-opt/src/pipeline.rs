@@ -6681,6 +6681,16 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // better one when it fires. Opt-in: `PLIRON_STEPSINK=1`.
         step("stepsink", "stepsink", Gate::OptIn("PLIRON_STEPSINK"), s_stepsink)
             .needs(shape::LOOPS | shape::MEM),
+        // Second copypair run, after egraph2: constant-size memcpy
+        // expansions enter the pipeline already grouped (loads first,
+        // stores second) but carry no `can_move` protection, so the
+        // egraph2 elaborator re-places every load next to its single
+        // use and the run reaches the emitter interleaved — unpairable.
+        // The first copypair (before ldmerge) predates that damage and
+        // cannot recognize the still-grouped shape; this run sees the
+        // interleaved shape it is built for. Opt-in: `PLIRON_COPYPAIR2=1`.
+        step("copypair2", "copypair", Gate::OptIn("PLIRON_COPYPAIR2"), s_copypair)
+            .needs(shape::STORE),
         // Repeated invariant adjacent i64 store pairs (the unrolled
         // 20-byte ZopfliNode fill) -> one vector load feeding `store.i64x2`s.
         // Runs after memrebase so the final loop addressing has settled;
