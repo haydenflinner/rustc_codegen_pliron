@@ -4089,21 +4089,14 @@ impl MachInstEmit for Inst {
                 ref targets,
                 checked,
             } => {
-                // PLIRON (`PLIRON_JT_DIRECT`, default on, `=0` off): the deferred narrow
-                // table indexes with `ridx` itself (`uxtw`), so the index is
-                // neither copied (`!checked`) nor clamped to zero after the
-                // bounds branch (`csel`, a Spectre mitigation LLVM does not
-                // emit for native code). One instruction per dispatch:
-                // lol_html's `tag_name_state` switches on every byte.
+                // PLIRON (`PLIRON_JT_DIRECT`, default on, `=0` off): with an
+                // unreachable/unchecked default, the deferred narrow table
+                // indexes with `ridx` itself (`uxtw`) rather than copying it.
+                // Checked tables must use the clamped `rtmp2`: wasmtime#14826
+                // makes that clamp the only default-target path.
                 static JT_DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let direct = *JT_DIRECT.get_or_init(|| std::env::var("PLIRON_JT_DIRECT").as_deref() != Ok("0"))
                     && sink.can_defer_jump_table(LabelUse::Adr21);
-                if !checked && !direct {
-                    // PLIRON: unreachable default. The index is in range,
-                    // so just copy it into rtmp2 (32-bit: `ridx` is
-                    // zero-extended).
-                    Inst::Mov { size: OperandSize::Size32, rd: rtmp2, rm: ridx }.emit(sink, emit_info, state);
-                }
                 // This sequence is *one* instruction in the vcode, and is expanded only here at
                 // emission time, because we cannot allow the regalloc to insert spills/reloads in
                 // the middle; we depend on hardcoded PC-rel addressing below.
@@ -4146,6 +4139,9 @@ impl MachInstEmit for Inst {
                 'jt: {
                     if sink.can_defer_jump_table(LabelUse::Adr21) {
                         let (r1, r2) = (rtmp1.to_reg(), rtmp2.to_reg());
+                        // A checked index is the clamped `rtmp2` even under
+                        // PLIRON_JT_DIRECT; the unchecked/UB form may use
+                        // the original index register directly.
                         let ix = if direct && !checked { ridx } else { r2 };
                         let uxtw = Some(ExtendOp::UXTW);
                         let enc = |op: u32, scaled: bool| -> SmallVec<[u8; 8]> {
@@ -4181,13 +4177,13 @@ impl MachInstEmit for Inst {
                             targets: vec![],
                         }
                         .emit(sink, emit_info, state);
-                        // PLIRON: wasmtime#14826 adaptation (rebase rewrite):
-                        // the clamp above selects index `targets.len()` for the
-                        // default case, so the default target must be the final
-                        // deferred-table entry even in the narrow form.
                         let mut table_targets: SmallVec<[MachLabel; 16]> =
                             targets.iter().copied().collect();
-                        table_targets.push(default);
+                        if checked {
+                            // PLIRON: wasmtime#14826: the clamp above uses
+                            // index `targets.len()` for the default case.
+                            table_targets.push(default);
+                        }
                         sink.defer_jump_table(MachDeferredJumpTable {
                             targets: table_targets,
                             table_use: (table_off, LabelUse::Adr21),
@@ -4229,9 +4225,16 @@ impl MachInstEmit for Inst {
                         targets: vec![],
                     };
                     inst.emit(sink, emit_info, state);
-                    // Emit jump table (table of 32-bit offsets).
+                    // Emit jump table (table of 32-bit offsets). PLIRON:
+                    // wasmtime#14826: a checked table carries the default
+                    // target in its final entry, where the clamp above can
+                    // select it without any range-limited default branch.
                     let jt_off = sink.cur_offset();
-                    for &target in targets.iter() {
+                    for target in targets
+                        .iter()
+                        .copied()
+                        .chain(checked.then_some(default))
+                    {
                         let word_off = sink.cur_offset();
                         // off_into_table is an addend here embedded in the label to be later patched
                         // at the end of codegen. The offset is initially relative to this jump table
