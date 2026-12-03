@@ -2567,6 +2567,15 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.value_max_pressure[val] <= max
     }
 
+    /// PLIRON: does `val` have a use that cannot fold into a memory
+    /// addressing mode (an arithmetic/branch/compare operand, or the
+    /// stored value rather than the address)? Such a value materializes
+    /// in a register regardless of what the memory accesses do. Uses:
+    /// the aarch64 `amode` iconst fold (`PLIRON_AMODEMAT`).
+    pub fn has_non_amode_use(&self, val: Value) -> bool {
+        self.value_non_amode_use[val]
+    }
+
     /// Retrieve immediate data given a handle.
     pub fn get_immediate_data(&self, imm: Immediate) -> &ConstantData {
         self.f.dfg.immediates.get(imm).unwrap()

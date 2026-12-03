@@ -4478,6 +4478,30 @@
 (decl pure partial test_and_compare_bit_const (Type u64) u8)
 (extern constructor test_and_compare_bit_const test_and_compare_bit_const)
 
+;; PLIRON (`PLIRON_CCMP`, default on): a `brif` of a `bor`/`band` tree
+;; of three or more integer compares — the shape clif-opt's `orcmp`
+;; pass emits for scan-loop equality chains — is one flag chain
+;; `cmp; ccmp; …; b.cc` (n+1 instructions for n compares) instead of a
+;; `cmp; cset` pair per compare plus `orr` links and a final test
+;; (3n+2). Two-leaf trees already fuse through the `is_nonzero_cmp`
+;; pair rules; the `ProducesFlags` enum cannot express longer chains,
+;; so the extern emits the whole sequence itself. Links may mix i32
+;; and i64 compares — each `ccmp` carries its own width, NZCV is
+;; width-agnostic. The analyzer is pure and declines anything but a
+;; homogeneous tree of 32/64-bit `icmp` leaves, falling through to the
+;; base `brif` rule. Priority above the `tbz`/`tbnz` rules: those
+;; shapes are `band`s of non-compare values, which the analysis
+;; declines in one step, and the rare true overlap (`band` of an
+;; `icmp` with a power-of-two constant) is equally correct either way.
+(type CcmpBrChain extern (enum))
+(decl pure partial ccmp_br_analyze (Value) CcmpBrChain)
+(extern constructor ccmp_br_analyze ccmp_br_analyze)
+(decl ccmp_br_emit (CcmpBrChain MachLabel MachLabel) Unit)
+(extern constructor ccmp_br_emit ccmp_br_emit)
+(rule 3 (lower_branch (brif val _ _) (two_targets taken not_taken))
+  (if-let chain (ccmp_br_analyze val))
+  (ccmp_br_emit chain taken not_taken))
+
 ;;; Rules for `jump` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower_branch (jump _) (single_target label))
