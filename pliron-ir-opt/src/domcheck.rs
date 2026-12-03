@@ -262,6 +262,67 @@ impl Dom {
         let i = self.rpo_idx(b)?;
         (self.idom[i] != i).then(|| self.order[self.idom[i]])
     }
+
+    /// Natural-loop nesting depth per reachable block (0 = outside all
+    /// loops, 1 = a top-level loop body). An edge `b -> s` with `s`
+    /// dominating `b` is a back edge; a loop's body is `header` plus the
+    /// backward predecessor walk from its latches, latches grouped by
+    /// header so a multi-latch loop counts once. Profitability input
+    /// only (sroa's movewhole frequency weighting): irreducible overlap
+    /// can overcount a depth — never a correctness input. The backward
+    /// walks are edge-scan bounded at 64x the block count; past the
+    /// budget the loops found so far stand (a tracing note names the
+    /// function at the caller).
+    pub fn loop_depths(&self, ctx: &Context, st: &State) -> FxHashMap<Ptr<BasicBlock>, u32> {
+        let mut depth: FxHashMap<Ptr<BasicBlock>, u32> = FxHashMap::default();
+        let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
+        let mut latches: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
+        let mut budget = 64 * self.order.len() + 64;
+        'edges: for &b in &self.order {
+            for s in succs(ctx, st, b) {
+                if budget == 0 {
+                    break 'edges;
+                }
+                budget -= 1;
+                if self.contains(s) {
+                    preds.entry(s).or_default().push(b);
+                    if self.dominates(s, b) {
+                        latches.entry(s).or_default().push(b);
+                    }
+                }
+            }
+        }
+        if budget == 0 {
+            return depth;
+        }
+        'loops: for (header, ls) in &latches {
+            let mut body: rustc_hash::FxHashSet<Ptr<BasicBlock>> =
+                [*header].into_iter().collect();
+            let mut stack: Vec<Ptr<BasicBlock>> =
+                ls.iter().copied().filter(|&l| l != *header).collect();
+            for &l in &stack {
+                body.insert(l);
+            }
+            while let Some(n) = stack.pop() {
+                if let Some(ps) = preds.get(&n) {
+                    for i in 0..ps.len() {
+                        if budget == 0 {
+                            break 'loops;
+                        }
+                        budget -= 1;
+                        let p = ps[i];
+                        if self.contains(p) && body.insert(p) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            for m in body {
+                *depth.entry(m).or_insert(0) += 1;
+            }
+        }
+        depth
+    }
 }
 
 /// `a` strictly dominates `b` — same block settled by op order, others
@@ -355,4 +416,77 @@ mod tests {
         assert!(dom.contains(pad), "landing pad of a non-terminator invoke is unreachable");
         assert!(dom.dominates(entry, pad));
     }
+}
+
+#[cfg(test)]
+mod looptests {
+    use super::*;
+    use crate::inline::{blocks, ops};
+    use pliron::builtin::ops::ModuleOp;
+    use pliron::irfmt::parsers::spaced;
+    use pliron::op::Op;
+    use pliron::parsable::parse_from_str;
+    use pliron_llvm::ops::FuncOp;
+
+    fn dom_of(ctx: &mut Context, st: &State, input: &str) -> (Dom, Ptr<Operation>) {
+        let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+        let f = blocks(ctx, mop.get_operation())
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+            .unwrap();
+        (Dom::new(ctx, st, f).unwrap(), f)
+    }
+
+    /// Natural-loop nesting depth: a nested pair (inner body depth 2,
+    /// outer-only blocks depth 1), a two-latch loop (counts once) and
+    /// code outside loops.
+    #[test]
+    fn loop_nesting_depths() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void (builtin.integer i1) variadic = false> [] {
+          ^entry(c: builtin.integer i1):
+            llvm.br ^h1()
+          ^h1():
+            llvm.cond_br if c ^pre() else ^x1()
+          ^pre():
+            llvm.br ^h2()
+          ^h2():
+            llvm.cond_br if c ^b2() else ^x2()
+          ^b2():
+            llvm.br ^h2()
+          ^x2():
+            llvm.br ^h1()
+          ^x1():
+            llvm.cond_br if c ^h3() else ^out()
+          ^h3():
+            llvm.cond_br if c ^l1() else ^out()
+          ^l1():
+            llvm.br ^h3()
+          ^out():
+            llvm.return
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let st = State::default();
+        let (dom, f) = dom_of(ctx, &st, input);
+        let bs = blocks(ctx, f);
+        let depth = dom.loop_depths(ctx, &st);
+        let d = |i: usize| depth.get(&bs[i]).copied().unwrap_or(0);
+        assert_eq!(d(0), 0, "entry outside loops");
+        assert_eq!(d(1), 1, "h1 outer header");
+        assert_eq!(d(2), 1, "pre inner preheader, outer body only");
+        assert_eq!(d(3), 2, "h2 nested header");
+        assert_eq!(d(4), 2, "b2 inner latch");
+        assert_eq!(d(5), 1, "x2 outer latch, outside inner");
+        assert_eq!(d(6), 0, "x1 past the outer loop");
+        assert_eq!(d(7), 1, "h3 two-latch loop header counts once");
+        assert_eq!(d(8), 1, "l1 second latch of the same loop");
+        assert_eq!(d(9), 0, "out");
+    }
+
 }

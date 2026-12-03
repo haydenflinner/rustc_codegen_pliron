@@ -1239,6 +1239,7 @@ fn split(
     alloca: Ptr<Operation>,
     made: &mut Vec<Ptr<Operation>>,
     cfg_dirty: &mut bool,
+    loopdepths: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>,
 ) -> bool {
     let a = alloca.deref(ctx).get_result(ctx, 0);
     let Some(&(size, align)) = st.allocas.get(a) else {
@@ -1471,7 +1472,80 @@ fn split(
         let nt = touched.iter().filter(|&&t| t).count();
         let pieces: Vec<(u64, u64)> = sl.iter().map(|x| (x.off, x.size)).collect();
         if whole_copy && move_whole_stays_whole(size, &pieces, direct, nt, word) {
-            return refuse(st, a, "movewhole");
+            // `PLIRON_SROA_MWLW=<base>` (default 1024, `=1` the
+            // unweighted rule): an access at loop-nesting depth `d`
+            // counts `base^d` against the direct-access cap — a field
+            // read inside the parse loop pays the memory round trip
+            // every iteration, where the same read on a construction or
+            // error path runs once. regex-syntax's parser stress (12k
+            // parses) executed +0.6-0.7% more instructions with the
+            // unweighted rule for -31.6k syn bytes; the populations
+            // separate cleanly by loop depth (target/movewhole2-report):
+            // 91% of syn's firing allocas have no in-loop access at all,
+            // while regex-syntax's hot ones cluster in the parse loop —
+            // and even a single depth-1 access there is per-character
+            // hot, so the default base makes any in-loop direct access
+            // disqualify (the cap is at most 2*64 pieces). Measured:
+            // syn keeps -30.1k of the bytes; the parser-stress cost
+            // drops to +0.2% — the residual is interprocedural heat
+            // (loop-free callees invoked per character show only
+            // depth-0 accesses), which an intra-procedural rule can't
+            // see. Depths are natural-loop nesting from
+            // `domcheck::Dom::loop_depths`, memoized once per function
+            // in `loopdepths`; a block the analysis can't place counts
+            // as depth 0. Profitability only: both outcomes are correct.
+            let base: u32 = crate::env_get("PLIRON_SROA_MWLW")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1024)
+                .max(1);
+            let mut wdirect = direct;
+            let mut hist: Vec<u32> = Vec::new();
+            if base > 1 || pliron_cfg::tracing_on() {
+                if loopdepths.is_none() {
+                    let f = alloca_fn(ctx, alloca);
+                    *loopdepths = Some(
+                        crate::domcheck::Dom::new(ctx, st, f)
+                            .map(|d| d.loop_depths(ctx, st))
+                            .unwrap_or_default(),
+                    );
+                }
+                let ld = loopdepths.as_ref().unwrap();
+                for x in &acc {
+                    if !matches!(x.kind, Kind::Load | Kind::Store) || x.flow {
+                        continue;
+                    }
+                    hist.push(
+                        x.op
+                            .deref(ctx)
+                            .get_parent_block()
+                            .and_then(|b| ld.get(&b).copied())
+                            .unwrap_or(0),
+                    );
+                }
+                wdirect = mw_wdirect(base as usize, &hist);
+            }
+            if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::sroa", tracing::Level::INFO) {
+                let fop = alloca_fn(ctx, alloca);
+                let name = st.funcs.iter().find(|(_, f)| f.op == fop).map(|(n, _)| n.as_str()).unwrap_or("?");
+                let cdepths: Vec<u32> = acc
+                    .iter()
+                    .filter(|x| matches!(x.kind, Kind::Copy { .. }))
+                    .map(|x| {
+                        x.op
+                            .deref(ctx)
+                            .get_parent_block()
+                            .and_then(|b| loopdepths.as_ref().and_then(|ld| ld.get(&b)).copied())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let keep = wdirect <= 2 * pieces.len();
+                tracing::info!(target: "pliron::sroa",
+                    "movewhole {name} {size} B, {} pieces, {direct} direct ({wdirect} weighted), {nt} touched, accdepths {hist:?}, copydepths {cdepths:?} -> {}",
+                    pieces.len(), if keep { "whole" } else { "split" });
+            }
+            if wdirect <= 2 * pieces.len() {
+                return refuse(st, a, "movewhole");
+            }
         }
     }
     // `PLIRON_SROA_FRAGCOPY=<k>` (default 8, `=0` off): an aggregate that
@@ -2131,6 +2205,11 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
     // have retried, plus the ops `split` created, which sat just
     // before their parent in the scan. Order is preserved exactly.
     let bname = crate::bisect_name(st, f);
+    // Loop-nesting depths for movewhole's frequency weighting: computed
+    // at most once per function, on the first firing candidate. Not
+    // invalidated by `cfg_dirty` splices — it feeds a profitability
+    // heuristic only.
+    let mut loopdepths = None;
     for _round in 0..3 {
         let mut changed = false;
         let mut retry = Vec::new();
@@ -2140,7 +2219,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
             let mut cfg_dirty = false;
             // One PLIRON_OPT_BISECT unit per split attempt.
             changed |= crate::bisect_in("sroa", &bname)
-                && split(ctx, st, op, &mut made, &mut cfg_dirty);
+                && split(ctx, st, op, &mut made, &mut cfg_dirty, &mut loopdepths);
             dom_stale |= cfg_dirty;
             retry.extend(made.drain(..));
             if st.allocas.contains(a) {
@@ -2191,6 +2270,7 @@ pub fn retry_deferred(ctx: &mut Context, st: &mut State) -> usize {
         .collect::<Vec<_>>()
     {
         let bname = crate::bisect_name(st, f);
+        let mut loopdepths = None;
         for op in allocas(ctx, f) {
             let a = op.deref(ctx).get_result(ctx, 0);
             if !st.sroa_defer.contains(a) || !st.allocas.contains(a) {
@@ -2200,8 +2280,8 @@ pub fn retry_deferred(ctx: &mut Context, st: &mut State) -> usize {
             let mut cfg_dirty = false;
             // NB `a`/`op` may dangle after `split` (it erases an alloca
             // whose uses all retargeted) — don't touch them here.
-            let ok =
-                crate::bisect_in("sroa", &bname) && split(ctx, st, op, &mut made, &mut cfg_dirty);
+            let ok = crate::bisect_in("sroa", &bname)
+                && split(ctx, st, op, &mut made, &mut cfg_dirty, &mut loopdepths);
             n += usize::from(ok);
             for op in made {
                 // Slice allocas the rewrite never wired up are dead.
@@ -2658,6 +2738,20 @@ fn forward_single_store_d(
     n
 }
 
+/// `PLIRON_SROA_MWLW` frequency weighting: an access at loop-nesting
+/// depth `d` counts `base^d` (depth capped at 8 against overflow). The
+/// direct-access cap is at most 2*64 pieces, so the default base 1024
+/// makes one in-loop access outvote any cold-access population.
+fn mw_wdirect(base: usize, depths: &[u32]) -> usize {
+    // Saturating throughout: several deep-nest accesses each counting
+    // `base^8` would overflow a plain sum in a debug build (fuzz seed
+    // 3441) — the count is a cap comparison, never arithmetic.
+    depths
+        .iter()
+        .map(|&d| base.saturating_pow(d.min(8)))
+        .fold(0usize, usize::saturating_add)
+}
+
 /// `PLIRON_SROA_MOVEWHOLE`: a large whole-copied aggregate stays whole
 /// when direct loads/stores touch at most a third of its pieces and are
 /// light overall (at most two per piece). A pure copy temporary has no
@@ -2723,6 +2817,25 @@ mod tests {
         // 4-byte-word target is as large as 64 bytes on a 8-byte one.
         let words4: Vec<(u64, u64)> = (0..8).map(|i| (4 * i, 4)).collect();
         assert!(move_whole_stays_whole(32, &words4, 3, 1, 4));
+    }
+
+    /// `PLIRON_SROA_MWLW` weights: depth-0 accesses count one each at any
+    /// base; the default base makes one in-loop access outweigh the whole
+    /// direct-access cap (at most 2*64 = 128), deeper nests saturate
+    /// instead of overflowing.
+    #[test]
+    fn move_whole_weighting() {
+        assert_eq!(mw_wdirect(1024, &[0, 0, 0]), 3);
+        assert_eq!(mw_wdirect(1, &[0, 2, 3]), 3);
+        assert!(mw_wdirect(1024, &[0, 1]) > 2 * 64);
+        assert!(mw_wdirect(1024, &[2]) > 2 * 64);
+        // Deep nests saturate rather than wrap: still disqualifying.
+        assert!(mw_wdirect(1024, &[30]) > 2 * 64);
+        // Several saturating terms must not overflow the sum itself
+        // (fuzz seed 3441 panicked in a debug build without it).
+        assert!(mw_wdirect(1024, &[8, 8, 8]) > 2 * 64);
+        // A small base weights without disqualifying outright.
+        assert_eq!(mw_wdirect(4, &[0, 1, 2]), 1 + 4 + 16);
     }
 
     use pliron::builtin::ops::ModuleOp;
