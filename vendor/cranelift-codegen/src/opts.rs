@@ -398,17 +398,19 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         *ON.get_or_init(|| std::env::var("PLIRON_EGRAPH_RULES").as_deref() != Ok("0"))
     }
 
-    /// PLIRON: `PLIRON_FCMPFOLD=1` (opt-in), the `fcmpfold` rules of
-    /// `opts/pliron.isle`.
+    /// PLIRON: `PLIRON_FCMPFOLD` (default on, `=0` off), the `fcmpfold`
+    /// rules of `opts/pliron.isle`. This vendored crate cannot link
+    /// `pliron-cfg`, so keep the default in sync with `DEFAULT_ON` there.
     fn pliron_fcmpfold_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_FCMPFOLD").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_FCMPFOLD").as_deref() != Ok("0"))
     }
 
-    /// PLIRON: `PLIRON_FMUL1=1` (opt-in), the `fmul1` rules.
+    /// PLIRON: `PLIRON_FMUL1` (default on, `=0` off), the `fmul1` rules;
+    /// keep in sync with `pliron-cfg`'s `DEFAULT_ON`.
     fn pliron_fmul1_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_FMUL1").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_FMUL1").as_deref() != Ok("0"))
     }
 
     /// PLIRON: `PLIRON_XREDUCE` (on by default since 2026-11-26;
