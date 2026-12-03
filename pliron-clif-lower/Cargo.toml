@@ -13,12 +13,12 @@ pliron-llvm = { path = "../vendor/pliron/pliron-llvm", default-features = false,
 # Exact pins: cranelift releases demand the same version across siblings, and
 # our vendored codegen is 0.135.5 — a caret req could resolve a newer sibling
 # and split the codegen package in a foreign workspace.
-cranelift-codegen = { version = "=0.135.5", default-features = false, features = ["std", "unwind", "host-arch", "timing"] }
-cranelift-frontend = "=0.135.5"
-cranelift-module = "=0.135.5"
-cranelift-object = "=0.135.5"
+cranelift-codegen = { version = "=0.136.7", default-features = false, features = ["std", "unwind", "host-arch", "timing"] }
+cranelift-frontend = "=0.136.7"
+cranelift-module = "=0.136.7"
+cranelift-object = "=0.136.7"
 target-lexicon = "0.13"
-object = { version = "0.39", default-features = false, features = ["std", "read_core", "write", "elf", "macho"] }
+object = { version = "0.40", default-features = false, features = ["std", "read_core", "write", "elf", "macho"] }
 smallvec = "1"
 pliron-clif-opt = { path = "../pliron-clif-opt" }
 pliron-ir-opt = { path = "../pliron-ir-opt" }
@@ -29,5 +29,5 @@ rustc_apfloat = "0.2"
 
 [dev-dependencies]
 # `plirun` example: replay a dumped `.pliron` module through the clif path.
-cranelift-native = "=0.135.5"
+cranelift-native = "=0.136.7"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
