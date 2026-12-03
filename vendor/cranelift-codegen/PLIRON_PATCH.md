@@ -3142,3 +3142,39 @@ correction. Regression: `test.sh --only=atomic128` covers both limbs,
 load/store/CAS/RMW variants, and 4-thread contended `fetch_add`; the old
 pliron handwritten aarch64 atomic-stub diversion in `pliron-clif-lower` is
 removed so this test exercises native Cranelift lowering.
+## aarch64 zero-store fold (`PLIRON_XZRFOLD`, default on since 2026-12-03, `=0` off)
+
+`src/machinst/mod.rs` (trait hooks), `src/isa/aarch64/inst/mod.rs` (aarch64
+implementations), `src/machinst/vcode.rs` (the scan and emission integration):
+stores of a materialized zero fold to the architectural zero register and the
+materialization dies — `orr xN, xzr, xzr; str xN, [sp, #off]` becomes a single
+`str xzr, [sp, #off]`, with adjacent pairs fusing to `stp xzr, xzr` through the
+existing EDITPAIR path. Targets the threaded-zero spill storms zfresh leaves in
+edge blocks (measured: syn -2,288 B, regex-syntax -752 B machine code, strictly
+fewer dynamic instructions).
+
+`xzr_fold_scan` in vcode.rs runs in `emit` after `post_alloc`, in the
+`reload_cse` walk shape. First pass: backward preg liveness (per-block
+upward-exposed-use / written-anywhere sets, fixpoint iteration). Second pass:
+track each preg whose in-block def is a zero materialization
+(`pliron_zero_def` — `orr xN,xzr,xzr` or `movz xN,#0`); if every read of the
+preg before its next write is a foldable store — an edit move to a spill slot,
+or the data operand of a plain integer store (`pliron_int_store_data`, never
+atomic/writeback/FP forms) — the store is rewritten to source the zero
+register and the def emits nothing. A chain with no reads at all is a dead
+materialization and dies the same way. Chains still open at block end fold
+only when the preg is not live-out: the preg physically holds zero there, and
+the dataflow's pass-through propagation makes any downstream observation an
+upward-exposed read somewhere — the precise soundness condition, since an
+identity-homed blockparam continuation emits no edit and is otherwise
+invisible. Edit rewrites go into a cloned `regalloc2::Output` (the
+`edit_vregs` side table stays parallel); stream-store data operands rewrite
+inside emission's `apply_allocs` closure keyed by operand ordinal, so operand
+metadata is untouched; dead defs ride the existing `squashed` skip path so the
+inst-level peepholes never match them as producers. Uses scan before clobbers
+in both passes: a call's clobber would otherwise finalize a chain before the
+call's own fixed-use argument (the zero being passed) poisons it — the original
+miscompile. Debug value labels deliberately do not gate the fold: codegen must
+be `-g`-invariant (the debuginfo stanza checks it) and the vreg-to-location
+mapping is untouched. aarch64-only: x64 has no architectural zero register and
+`mov [mem], imm32` is larger than `xor`+store.

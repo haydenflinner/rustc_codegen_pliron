@@ -1455,6 +1455,50 @@ impl MachInst for Inst {
         Some(4)
     }
 
+    // PLIRON XZRFOLD: the two zero-materialization idioms. `movz` of a
+    // zero immediate is zero at any shift; `orr` of the zero register
+    // with itself is zero at either width (a 32-bit def zero-extends).
+    fn pliron_zero_def(&self) -> bool {
+        match self {
+            Inst::AluRRR {
+                alu_op: ALUOp::Orr,
+                rn,
+                rm,
+                ..
+            } if *rn == zero_reg() && *rm == zero_reg() => true,
+            Inst::MovWide {
+                op: MoveWideOp::MovZ,
+                imm,
+                ..
+            } if imm.bits == 0 => true,
+            _ => false,
+        }
+    }
+
+    // PLIRON XZRFOLD: xzr — reg 31 reads as zero in the data operand of
+    // any integer load/store (and wzr for the narrow forms).
+    fn pliron_zero_reg() -> Option<regalloc2::PReg> {
+        Some(regalloc2::PReg::new(31, RegClass::Int))
+    }
+
+    // PLIRON XZRFOLD: plain integer stores. Excluded on purpose: the
+    // pre/post-indexed writeback forms (`StorePre`/`StorePost` — the
+    // data position is not a plain read), the load-store pair's FP
+    // variants, and every atomic form (`stlr`, atomic RMW sequences)
+    // is a different inst variant, so none of them can match here.
+    fn pliron_int_store_data(&self) -> Option<(Reg, Option<Reg>)> {
+        match self {
+            Inst::Store8 { rd, .. }
+            | Inst::Store16 { rd, .. }
+            | Inst::Store32 { rd, .. }
+            | Inst::Store64 { rd, .. } => Some((*rd, None)),
+            Inst::StoreP64 { rt, rt2, .. } | Inst::StoreP32 { rt, rt2, .. } => {
+                Some((*rt, Some(*rt2)))
+            }
+            _ => None,
+        }
+    }
+
     fn rematerialize(&self, dst: Writable<Reg>) -> Option<Inst> {
         match self {
             Inst::MovWide { op, imm, size, .. } => Some(Inst::MovWide { op: *op, rd: dst, imm: *imm, size: *size }),
