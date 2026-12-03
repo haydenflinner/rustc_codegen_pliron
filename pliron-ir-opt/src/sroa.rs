@@ -1498,10 +1498,33 @@ fn split(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1024)
                 .max(1);
+            // `PLIRON_SROA_MWCW` (default 0 = off): copy-side amplification
+            // of the cap, the other half of the per-entry ratio. The strict
+            // loop-depth rule above weights only the accesses, which is
+            // conservative in one direction: it disqualifies whenever an
+            // access is in a loop even when the whole-copies feeding the
+            // aggregate sit in the SAME loops — but scalarizing then pays
+            // the per-piece copy expansion every iteration too, so the
+            // per-entry copies x pieces vs accesses ratio is unchanged
+            // and staying whole is correct. syn's ENTIRE strict-rule split
+            // population (17/17 shapes) is such same-depth cases. `=1`
+            // scales the cap by base^max-copy-depth (relative-depth
+            // semantics: split only when the accesses sit deeper than the
+            // copies); `=2` sums the per-copy weights (the copies x pieces
+            // doctrine literally, including copy multiplicity — which
+            // overcounts when several copies are return-path fan-out
+            // rather than dynamic multiplicity). Frequency cancels in the
+            // ratio, so IPO heat adds nothing here: it shifts both sides
+            // by the same per-function constant.
+            let cwmode: u32 = crate::env_get("PLIRON_SROA_MWCW")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let mut wdirect = direct;
+            let mut cw = 1usize;
             let mut hist: Vec<u32> = Vec::new();
+            let mut cdepths: Vec<u32> = Vec::new();
             let mut fheat = 0;
-            if base > 1 || pliron_cfg::tracing_on() {
+            if base > 1 || cwmode > 0 || pliron_cfg::tracing_on() {
                 let fop = alloca_fn(ctx, alloca);
                 if loopdepths.is_none() {
                     *loopdepths = Some(
@@ -1521,40 +1544,41 @@ fn split(
                 // the exact unweighted control because this block is skipped.
                 fheat = st.fnheat.get(&fop).copied().unwrap_or(0);
                 let ld = loopdepths.as_ref().unwrap();
+                let depth_of = |x: &Access| {
+                    x.op
+                        .deref(ctx)
+                        .get_parent_block()
+                        .and_then(|b| ld.get(&b).copied())
+                        .unwrap_or(0)
+                };
                 for x in &acc {
                     if !matches!(x.kind, Kind::Load | Kind::Store) || x.flow {
                         continue;
                     }
-                    let d = x
-                        .op
-                        .deref(ctx)
-                        .get_parent_block()
-                        .and_then(|b| ld.get(&b).copied())
-                        .unwrap_or(0);
-                    hist.push(crate::ipoheat::effective_depth(d, fheat));
+                    hist.push(crate::ipoheat::effective_depth(depth_of(x), fheat));
                 }
                 wdirect = mw_wdirect(base as usize, &hist);
+                for x in &acc {
+                    if matches!(x.kind, Kind::Copy { .. }) {
+                        cdepths.push(crate::ipoheat::effective_depth(depth_of(x), fheat));
+                    }
+                }
+                cw = mw_copyweight(base as usize, &cdepths, cwmode);
             }
+            // The cap is saturating throughout: a hot copy multiplies it
+            // by base^8-scale factors, and the product must not wrap into
+            // a small cap that splits everything (the mirror image of the
+            // seed-3441 sum overflow).
+            let cap = (2 * pieces.len()).saturating_mul(cw);
             if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::sroa", tracing::Level::INFO) {
                 let fop = alloca_fn(ctx, alloca);
                 let name = st.funcs.iter().find(|(_, f)| f.op == fop).map(|(n, _)| n.as_str()).unwrap_or("?");
-                let cdepths: Vec<u32> = acc
-                    .iter()
-                    .filter(|x| matches!(x.kind, Kind::Copy { .. }))
-                    .map(|x| {
-                        x.op
-                            .deref(ctx)
-                            .get_parent_block()
-                            .and_then(|b| loopdepths.as_ref().and_then(|ld| ld.get(&b)).copied())
-                            .unwrap_or(0)
-                    })
-                    .collect();
-                let keep = wdirect <= 2 * pieces.len();
+                let keep = wdirect <= cap;
                 tracing::info!(target: "pliron::sroa",
-                    "movewhole {name} {size} B, {} pieces, {direct} direct ({wdirect} weighted), {nt} touched, heat {fheat}, accdepths {hist:?}, copydepths {cdepths:?} -> {}",
+                    "movewhole {name} {size} B, {} pieces, {direct} direct ({wdirect} weighted), {nt} touched, heat {fheat}, accdepths {hist:?}, copydepths {cdepths:?}, cw {cw}, cap {cap} -> {}",
                     pieces.len(), if keep { "whole" } else { "split" });
             }
-            if wdirect <= 2 * pieces.len() {
+            if wdirect <= cap {
                 return refuse(st, a, "movewhole");
             }
         }
@@ -2763,6 +2787,28 @@ fn mw_wdirect(base: usize, depths: &[u32]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+/// `PLIRON_SROA_MWCW` copy-side cap amplification, the denominator of the
+/// per-entry ratio: scalarizing turns every whole-copy execution into one
+/// load+store per piece, so copies nested in loops inflate what splitting
+/// costs per entry exactly as in-loop accesses inflate what staying whole
+/// costs. `mode` 0 is off (weight 1, the strict access-only rule); 1 is
+/// the hottest single copy (`base^max` — relative-depth semantics, immune
+/// to return-path fan-out); 2 sums the per-copy weights (the copies x
+/// pieces doctrine literally, multiplicity included). Saturating
+/// throughout — the weight is a cap multiplier, never arithmetic.
+fn mw_copyweight(base: usize, depths: &[u32], mode: u32) -> usize {
+    let w = |d: &u32| base.saturating_pow((*d).min(8));
+    match mode {
+        0 => 1,
+        1 => depths.iter().map(w).max().unwrap_or(1).max(1),
+        _ => depths
+            .iter()
+            .map(w)
+            .fold(0usize, usize::saturating_add)
+            .max(1),
+    }
+}
+
 /// `PLIRON_SROA_MOVEWHOLE`: a large whole-copied aggregate stays whole
 /// when direct loads/stores touch at most a third of its pieces and are
 /// light overall (at most two per piece). A pure copy temporary has no
@@ -2847,6 +2893,31 @@ mod tests {
         assert!(mw_wdirect(1024, &[8, 8, 8]) > 2 * 64);
         // A small base weights without disqualifying outright.
         assert_eq!(mw_wdirect(4, &[0, 1, 2]), 1 + 4 + 16);
+    }
+
+    /// `PLIRON_SROA_MWCW` copy weights: mode 0 is the strict access-only
+    /// rule (weight 1 whatever the copies do); mode 1 amplifies by the
+    /// hottest copy only, so copies at the accesses' own depth excuse them
+    /// and return-path fan-out counts once; mode 2 sums, so copy
+    /// multiplicity scales the cap. Saturation cannot wrap.
+    #[test]
+    fn move_whole_copyweight() {
+        // Off: no amplification ever.
+        assert_eq!(mw_copyweight(1024, &[0, 3, 8], 0), 1);
+        assert_eq!(mw_copyweight(1024, &[], 0), 1);
+        // Max mode: the hottest single copy sets the weight.
+        assert_eq!(mw_copyweight(1024, &[0, 0], 1), 1);
+        assert_eq!(mw_copyweight(1024, &[0, 1], 1), 1024);
+        assert_eq!(mw_copyweight(1024, &[1, 1, 1], 1), 1024);
+        assert_eq!(mw_copyweight(1024, &[], 1), 1);
+        // Sum mode: multiplicity counts.
+        assert_eq!(mw_copyweight(1024, &[0, 0, 0], 2), 3);
+        assert_eq!(mw_copyweight(1024, &[0, 1], 2), 1025);
+        assert_eq!(mw_copyweight(4, &[0, 1, 2], 2), 1 + 4 + 16);
+        // Deep nests saturate rather than wrap; the sum of saturating
+        // terms saturates too (seed-3441 lesson).
+        assert!(mw_copyweight(1024, &[8, 8, 8], 2) > 2 * 64);
+        assert_eq!(mw_copyweight(usize::MAX, &[8], 1), usize::MAX);
     }
 
     /// `PLIRON_IPOHEAT`: entry heat adds to the access's local loop depth
