@@ -9291,7 +9291,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "llvm.memcpy" | "llvm.memmove" => {
                 if let Some(n) = self
                     .const_int(opnds[2])
-                    .filter(|n| (0..=SMALL_MEM).contains(n))
+                    .filter(|n| (0..=small_mem_cap(self.wasm)).contains(n))
                 {
                     // Load everything before storing, so this is also a valid memmove.
                     let mf = self.plain_mf(op);
@@ -9369,7 +9369,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "llvm.memset" => {
                 let n = self
                     .const_int(opnds[2])
-                    .filter(|n| (0..=SMALL_MEM).contains(n));
+                    .filter(|n| (0..=small_mem_cap(self.wasm)).contains(n));
                 if let (Some(n), Some(c)) = (n, self.const_int(opnds[1])) {
                     let byte = c as u8 as u64;
                     let mf = self.plain_mf(op);
@@ -9996,6 +9996,23 @@ fn rpo_split(
 /// (unaligned scalar loads/stores) instead of calling libc.
 /// Constant-size memcpy/memmove/memset up to this many bytes are expanded inline.
 const SMALL_MEM: i128 = 128;
+
+/// The constant-size inline-expansion cap: `PLIRON_SMALLMEM` when set,
+/// `SMALL_MEM` otherwise. LLVM inlines constant copies up to 256 bytes on
+/// aarch64 (its smallest memcpy calls in the syn corpus are 264 bytes;
+/// 256 = eight `ldp q`/`stp q` pairs), and the COPYPAIR_VEC/COPYPAIR2
+/// regrouping gives the expansion the same pair shape. Native only: on
+/// wasm the copy the call path emits is a single `memory.copy` bulk-memory
+/// instruction — what LLVM emits there even for a 136-byte constant copy —
+/// with no call overhead to beat, so inlining is pure size cost.
+fn small_mem_cap(wasm: bool) -> i128 {
+    if wasm {
+        return SMALL_MEM;
+    }
+    crate::env_get("PLIRON_SMALLMEM")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(SMALL_MEM)
+}
 
 fn mem_chunks(n: u64, wide_ok: bool) -> Vec<(i32, ClType)> {
     let mut v = Vec::new();

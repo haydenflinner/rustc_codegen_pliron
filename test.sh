@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
-#   partinline solecopy srcfwd rustfacts nopcopy pwritecut
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -1821,6 +1821,33 @@ t_constcopy() {
     { echo "constcopy: no alloca replaced on defaults" >&2; return 1; }
 }
 
+# r[verify lower.smallmem]
+t_smallmem() {
+  # PLIRON_SMALLMEM=256: constant-size memcpy/memmove/memset in the 129-256B
+  # band expand inline (native; wasm keeps memory.copy) instead of calling
+  # libc. Overlapping memmove both directions, plain copies and memsets
+  # across the band, output pinned across stock, default and the knob.
+  # Shape: with the knob the 136B probe has no mem* call, the 264B probe
+  # keeps one; default is the reverse.
+  local pin
+  rustc --edition 2021 -O tests/smallmem/main.rs -o $out/smallmem-stock$exe || return 1
+  pin=$($out/smallmem-stock$exe) || return 1
+  PLIRON_SMALLMEM=128 rustc $BE --edition 2021 -O tests/smallmem/main.rs -o $out/smallmem0$exe &&
+      [[ "$($out/smallmem0$exe)" == "$pin" ]] || return 1
+  PLIRON_SMALLMEM=256 rustc $BE --edition 2021 -O tests/smallmem/main.rs -o $out/smallmem1$exe &&
+      [[ "$($out/smallmem1$exe)" == "$pin" ]] || { echo "smallmem: knob-on output differs" >&2; return 1; }
+  [[ -x "$llvmod" ]] || { echo "smallmem: no llvm-objdump, shape legs skipped" >&2; return 0; }
+  PLIRON_SMALLMEM=128 rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/smallmem/main.rs -o $out/smallmem0.o 2>/dev/null || return 1
+  PLIRON_SMALLMEM=256 rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/smallmem/main.rs -o $out/smallmem1.o 2>/dev/null || return 1
+  local c136_off c136_on c264_on
+  c136_off=$($llvmod -dr --no-show-raw-insn $out/smallmem0.o 2>/dev/null | sed -n '/smallmem_cp136>:/,/^$/p' | grep -cE 'memmove|memcpy' || true)
+  c136_on=$($llvmod -dr --no-show-raw-insn $out/smallmem1.o 2>/dev/null | sed -n '/smallmem_cp136>:/,/^$/p' | grep -cE 'memmove|memcpy' || true)
+  c264_on=$($llvmod -dr --no-show-raw-insn $out/smallmem1.o 2>/dev/null | sed -n '/smallmem_cp264>:/,/^$/p' | grep -cE 'memmove|memcpy' || true)
+  [[ "$c136_off" -ge 1 ]] || { echo "smallmem: default cp136 has no mem* call ($c136_off)" >&2; return 1; }
+  [[ "$c136_on" -eq 0 ]] || { echo "smallmem: knob-on cp136 still calls mem* ($c136_on)" >&2; return 1; }
+  [[ "$c264_on" -ge 1 ]] || { echo "smallmem: knob-on cp264 lost its mem* call" >&2; return 1; }
+}
+
 # r[verify iropt.ipo.willreturn]
 t_willret() {
   # willreturn must deny loops and recursion (Rust has no forward-progress
@@ -2183,6 +2210,7 @@ want booltrunc && t_booltrunc
 want retattr && t_retattr
 want willret && t_willret
 want constcopy && t_constcopy
+want smallmem && t_smallmem
 want shift128k && t_shift128k
 want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2
