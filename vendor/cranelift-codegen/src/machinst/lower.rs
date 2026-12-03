@@ -889,7 +889,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             any = true;
             let val = results[i];
             let ty = self.f.dfg.value_type(val);
-            let (_, tys) = I::rc_for_type(ty).unwrap_or_default();
+            let (_, tys) = I::rc_for_type(&ty).unwrap_or_default();
             let mut detached: SmallVec<[Reg; 2]> = smallvec![];
             for (j, &r) in regs.regs().iter().enumerate() {
                 let reg_ty = tys.get(j).copied().unwrap_or(ty);
@@ -962,7 +962,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     fn ret_copy_regs(&mut self, regs: ValueRegs<Reg>, val: Value) -> ValueRegs<Reg> {
         let val = self.f.dfg.resolve_aliases(val);
         let ty = self.f.dfg.value_type(val);
-        let (_, tys) = I::rc_for_type(ty).unwrap_or_default();
+        let (_, tys) = I::rc_for_type(&ty).unwrap_or_default();
         let mut out: SmallVec<[Reg; 2]> = smallvec![];
         for (i, &r) in regs.regs().iter().enumerate() {
             let reg_ty = tys.get(i).copied().unwrap_or(ty);
