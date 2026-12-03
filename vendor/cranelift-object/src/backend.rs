@@ -592,6 +592,29 @@ impl Module for ObjectModule {
             section
         };
 
+        let align = std::cmp::max(align.unwrap_or(1), self.isa.symbol_alignment());
+        let offset = match *init {
+            Init::Uninitialized => {
+                panic!("data is not initialized yet");
+            }
+            Init::Zeros { size } => self
+                .object
+                .add_symbol_bss(symbol, section, size as u64, align),
+            Init::Bytes { ref contents } => self
+                .object
+                .add_symbol_data(symbol, section, &contents, align),
+        };
+
+        // PLIRON: the Mach-O `used` mutation must run AFTER the symbol is
+        // placed in its section. object 0.40's `symbol_flags_mut` freezes a
+        // concrete `n_type` computed from the symbol's CURRENT section into
+        // `symbol.flags`, and the writer then emits it verbatim instead of
+        // recomputing from the final section as 0.39 did. Mutating before
+        // `add_symbol_data`/`add_symbol_bss` froze `N_UNDF|N_EXT` (the
+        // not-yet-defined state) while `n_sect` still pointed at the real
+        // section — an nlist the linker reads as a common symbol, so every
+        // `#[used]` data object (e.g. `__rustc_proc_macro_decls`) lost its
+        // contents and relocations to dead stripping.
         if used {
             match self.object.format() {
                 object::BinaryFormat::Elf => match self.object.section_flags_mut(section) {
@@ -606,19 +629,6 @@ impl Module for ObjectModule {
                 _ => unreachable!(),
             }
         }
-
-        let align = std::cmp::max(align.unwrap_or(1), self.isa.symbol_alignment());
-        let offset = match *init {
-            Init::Uninitialized => {
-                panic!("data is not initialized yet");
-            }
-            Init::Zeros { size } => self
-                .object
-                .add_symbol_bss(symbol, section, size as u64, align),
-            Init::Bytes { ref contents } => self
-                .object
-                .add_symbol_data(symbol, section, &contents, align),
-        };
         if !relocs.is_empty() {
             self.relocs.push(SymbolRelocs {
                 section,
