@@ -1660,7 +1660,7 @@
 ;; `vpmaxq_u8(a, b)` / `vpaddq_*` as the lane-wise op of the even and the odd
 ;; lanes of `a ++ b` (two shuffles, `uzp1` and `uzp2`); one `umaxp`/`addp`
 ;; does it (memchr's NEON search loop tests its compare results with
-;; `vpmaxq_u8(x, x)`). Opt-in: `PLIRON_PAIRWISE_ISLE=1`. Either operand
+;; `vpmaxq_u8(x, x)`). Default on, `PLIRON_PAIRWISE_ISLE=0` off. Either operand
 ;; order: the egraph may commute.
 (decl pure pliron_pairwise_isle () bool)
 (extern constructor pliron_pairwise_isle pliron_pairwise_isle)
