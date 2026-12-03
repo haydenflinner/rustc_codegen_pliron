@@ -5537,6 +5537,7 @@
 ;; to the input's and emit no machine code (like a same-class `bitcast`).
 (rule (lower (black_box _ x))
       x)
+
 ;; pliron wide vectors: F32X8 lives in ymm (AVX), F32X16 in zmm (AVX-512F).
 ;; Only emitted by hosts that set `WIDE_VECTOR_BITS`; lane access goes
 ;; through 128-bit chunks.
