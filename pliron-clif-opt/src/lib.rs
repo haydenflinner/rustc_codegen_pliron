@@ -112,6 +112,7 @@ pub mod slotprov;
 pub mod slotprom;
 pub mod slp;
 pub mod splink;
+pub mod namecanon;
 pub mod stepcache;
 pub mod stmerge;
 pub mod stubhoist;

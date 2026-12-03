@@ -374,6 +374,7 @@ fn uen_names(
     if p.uen_syms.is_empty() {
         return Some(Vec::new());
     }
+    let canon = crate::namecanon::Canon::of(p.fname);
     params
         .user_named_funcs()
         .values()
@@ -381,7 +382,15 @@ fn uen_names(
             if n.namespace != 0 {
                 Some(None)
             } else {
-                p.uen_syms.get(&n.index).cloned().map(Some)
+                // Canonicalized like the keys: a hit compares these
+                // against the consumer's equally-canonicalized symbols,
+                // so the crate disambiguator's rename can't break the
+                // remap either. The remap installs the consumer's REAL
+                // symbols — emitted objects are unaffected.
+                p.uen_syms
+                    .get(&n.index)
+                    .map(|s| canon.apply(s).into_owned())
+                    .map(Some)
             }
         })
         .collect()
@@ -416,6 +425,13 @@ fn uen_remaps<'x>(
         log("uen-fail-len");
         return None;
     }
+    // Stored names are canonical (producer side); match them against
+    // this module's symbols canonicalized the same way. Producer and
+    // consumer of a hit are the same logical function, so both strip
+    // the same disambiguator — the comparison is exact either way, and
+    // canonicalization is injective (namecanon.rs), so a canonical
+    // match identifies exactly one real symbol.
+    let canon = crate::namecanon::Canon::of(p.fname);
     params
         .user_named_funcs()
         .iter()
@@ -428,7 +444,7 @@ fn uen_remaps<'x>(
             let (&idx, _) = p
                 .uen_syms
                 .iter()
-                .find(|(_, s)| s.as_str() == sym.as_str())?;
+                .find(|(_, s)| canon.apply(s).as_ref() == sym.as_str())?;
             Some((
                 uref,
                 UserExternalName {
@@ -444,17 +460,24 @@ fn uen_remaps<'x>(
 /// module-local FuncIds — substitute the declared symbol so identical
 /// bodies in different CGUs key alike. Without a table the raw index
 /// stands in; table-less contexts only see verbatim variants anyway.
+/// The symbol is canonicalized (`Canon`) so the local crate's
+/// disambiguator — which renames with `-Cmetadata`/crate name,
+/// not with the code — doesn't key.
 #[derive(Hash)]
 enum UKey<'x> {
-    Sym(&'x str),
+    Sym(std::borrow::Cow<'x, str>),
     Raw(u32, u32),
 }
 
-fn uen_key<'x>(n: &cranelift_codegen::ir::UserExternalName, p: &'x Pipe) -> UKey<'x> {
+fn uen_key<'x>(
+    n: &cranelift_codegen::ir::UserExternalName,
+    p: &'x Pipe,
+    canon: &'x crate::namecanon::Canon,
+) -> UKey<'x> {
     if n.namespace == 0
         && let Some(sym) = p.uen_syms.get(&n.index)
     {
-        UKey::Sym(sym)
+        UKey::Sym(canon.apply(sym))
     } else {
         UKey::Raw(n.namespace, n.index)
     }
@@ -534,8 +557,9 @@ fn state_hash(p: &Pipe) -> [u8; 32] {
     p.clctx.func.stencil.hash(&mut h);
     let params = &p.clctx.func.params;
     params.base_srcloc().hash(&mut h);
+    let canon = crate::namecanon::Canon::of(p.fname);
     for name in params.user_named_funcs().values() {
-        uen_key(name, p).hash(&mut h);
+        uen_key(name, p, &canon).hash(&mut h);
     }
     seq_hash(&mut h, p.derived.iter().map(|(a, b)| (a, *b)));
     h.0.finalize().into()
@@ -668,7 +692,11 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // splits otherwise-identical keys — `fname` is what must not
     // change hands: two stencils may be identical across functions and
     // a hit must never replay a decision made for a different self.
-    p.fname.hash(&mut h);
+    // Canonicalized: rustc's crate disambiguator in the mangling
+    // renames with `-Cmetadata`/crate name but carries no meaning a
+    // step can act on —
+    // name *identity* is preserved exactly (see namecanon.rs).
+    crate::namecanon::Canon::of(p.fname).apply(p.fname).hash(&mut h);
     (
         p.tcfg.default_call_conv,
         p.tcfg.pointer_width,
@@ -684,6 +712,22 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // one (uncached output would diverge either way).
     p.target.hash(&mut h);
     (p.simd, p.cmp64, p.has_eh, p.dump, p.verify_full, p.unopt).hash(&mut h);
+    // Data-object bytes a step can fold from (`memcmpk`/`bytescan`/
+    // `constload` read `const_tables` through namespace-1 references).
+    // The index alone is module-local numbering: across an edit the
+    // same index can hold different bytes, so the bytes must key too —
+    // a hit replaying a fold of the old initializer is a silent
+    // miscompile. Only entries the function can name are observable:
+    // folding needs the reference, and the reference is in `params`.
+    // (PrimaryMap iteration order is stable, like `state_hash`.)
+    for n in p.clctx.func.params.user_named_funcs().values() {
+        if n.namespace != 0
+            && let Some(bytes) = p.const_tables.get(&n.index)
+        {
+            (n.namespace, n.index, bytes.len()).hash(&mut h);
+            h.0.update(bytes);
+        }
+    }
     let r = h.0.finalize().into();
     an.fnh = Some(r);
     r
@@ -992,10 +1036,19 @@ pub fn pipeline_store(
         draws,
         names: Vec::new(),
     };
-    if mem_on()
-        && let Some(names) = uen_names(p, &variant.func.1)
-    {
-        variant.names = names;
+    // The symbol table is what lets a variant cross module numbering —
+    // the disk tier needs it exactly like the mem tier. `None` means a
+    // name couldn't be resolved: the variant's indices belong to this
+    // module alone and it must not publish anywhere (a verbatim disk
+    // variant can never apply to a function with callees anyway —
+    // storing it only wasted bytes). The claim then drops unfilled and
+    // any waiter computes for itself, which is correct.
+    let Some(names) = uen_names(p, &variant.func.1) else {
+        log("pipe-store-unresolvable");
+        return;
+    };
+    variant.names = names;
+    if mem_on() {
         let mut variants: Vec<PipeVariant> =
             mem_ready(&k).map(|v| v.as_ref().clone()).unwrap_or_default();
         match variants
