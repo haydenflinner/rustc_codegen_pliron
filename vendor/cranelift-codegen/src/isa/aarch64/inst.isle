@@ -4023,6 +4023,41 @@
 (decl pure narrowext_clean (Value) bool)
 (extern constructor narrowext_clean narrowext_clean)
 
+;; PLIRON (`PLIRON_BFUSE`, default on): bitfield fusion — `(x>>k)&m`,
+;; `(x&m)<<k`, and `bor` field assembly → `ubfx`/`ubfiz`/`bfi`.
+(decl pure bfuse_on () bool)
+(extern constructor bfuse_on bfuse_on)
+(decl pure partial bf_imm_u8 (u64) u8)
+(extern constructor bf_imm_u8 bf_imm_u8)
+(decl pure partial bf_ubfx_imms (Type u64 u64) u8)
+(extern constructor bf_ubfx_imms bf_ubfx_imms)
+(decl pure partial bf_field_imms (Type u64 u64) u8)
+(extern constructor bf_field_imms bf_field_imms)
+(decl pure partial bf_ubfiz_immr (Type u64) u8)
+(extern constructor bf_ubfiz_immr bf_ubfiz_immr)
+(decl pure partial bf_ubfiz_imms (Type u64 u64) u8)
+(extern constructor bf_ubfiz_imms bf_ubfiz_imms)
+(decl pure partial bf_field_ubfiz_imms (Type u64 u64) u8)
+(extern constructor bf_field_ubfiz_imms bf_field_ubfiz_imms)
+(decl pure bf_disjoint_lowfield (Value u64 u64) bool)
+(extern constructor bf_disjoint_lowfield bf_disjoint_lowfield)
+(decl pure bf_disjoint_mask (Value u64) bool)
+(extern constructor bf_disjoint_mask bf_disjoint_mask)
+
+;; `ubfm` — unsigned bitfield move (`ubfiz`/`ubfx`/`lsl`/`lsr` aliases).
+;; PLIRON (rebase rewrite): upstream 0.136 has its own `BitfieldMove`/
+;; `BitfieldMoveMod` MInsts (wasmtime#14187) with UImm6 immediates; our
+;; variants are dropped and these constructors are externs converting the
+;; u8 immediates of the fusion rules into upstream's types. The ISLE-visible
+;; signatures are unchanged, so all `ubfm`/`bfm` use sites are unaffected.
+(decl ubfm (OperandSize Reg u8 u8) Reg)
+(extern constructor ubfm ubfm)
+
+;; `bfm` — insert a bitfield into an existing register (`bfi` alias).
+;; `rd_in` is a tied operand (modifies in place).
+(decl bfm (OperandSize Reg Reg u8 u8) Reg)
+(extern constructor bfm bfm)
+
 ;; Place a `Value` into a register, sign extending it to 32-bits
 (attr put_in_reg_sext32 (veri chain))
 (attr put_in_reg_sext32 (veri chain))
