@@ -16,6 +16,19 @@
 //! imports, unresolved indirect calls and callers/callees in sibling CGUs add
 //! no edge. Missing edges under-estimate heat (the conservative direction for
 //! SROA's memory-resident movewhole rule); they never affect correctness.
+//!
+//! Real execution counts (`PLIRON_PGO_USE`) override the static lattice per
+//! function where a fingerprint-matched profile record exists — the documented
+//! correct source for frequency information that static analysis provably
+//! cannot supply (frequency separation in recursive code is a workload
+//! property). `PLIRON_IPOHEAT_PGO=0` ablates the overlay. MEASURED NEGATIVE
+//! (target/pgoheat-report.md, 2026-11-28): the overlay correctly identifies
+//! the per-character parse helpers static analysis cannot (20 exact
+//! whole->split flips, zero wrong ones) and still does not help — the
+//! whole-vs-split tradeoff is a per-entry copies x pieces vs accesses ratio
+//! that invocation frequency cancels out of, so frequency is the wrong input
+//! for this consumer. Kept as opt-in measurement infrastructure; do not
+//! default-on.
 
 use pliron::context::Context;
 use pliron::linked_list::ContainsLinkedList;
@@ -196,6 +209,44 @@ fn cyclic_edges(edges: &[(u32, u32, u32)]) -> FxHashSet<(u32, u32)> {
         .collect()
 }
 
+/// Map a profiled entry count onto the heat lattice (pure, unit-tested).
+///
+/// `entry` is the function's entry count from a matched profile record,
+/// `hot` the profile's hot count (the 99%-coverage block threshold — a
+/// scale-invariant hotness line: training reps multiply every count
+/// alike, and the ratio is what matters). The lattice is effectively
+/// binary at the consumer (`effective_depth` discounts two levels, so
+/// only heat >= 3 heats a
+/// depth-0 access): the bands are hot (>= hot), nearly-hot (within a
+/// factor 4 — entry counts of once-per-iteration helpers sit below the
+/// inner-loop block counts that dominate the hot threshold by roughly
+/// the loop trip count), ran-but-not-hot (2, neutral), and
+/// trained-never-entered (1, cold-neutral). Saturating arithmetic
+/// throughout: counts are u64 and the fuzzer catches overflows.
+///
+/// The COLDFN doctrine shapes the contract: a function absent from the
+/// profile is no-information and the caller keeps the static lattice
+/// heat instead (this function is never even consulted); a function
+/// present with entry 0 never ran in training. For this consumer the
+/// cold direction is byte-favorable and dynamically conservative only
+/// if training was representative — the same bet every PGO consumer
+/// makes, and the reason the profile must be trained on the workload.
+pub fn count_heat(entry: u64, hot: u64) -> u32 {
+    if entry == 0 {
+        return 1;
+    }
+    if entry >= hot {
+        return CAP;
+    }
+    // Within a factor 4 of hot: nearly-hot. `hot` is a block-count
+    // statistic dominated by innermost loop bodies; a helper entered
+    // once per iteration of such a loop sits below it by the trip count.
+    if entry.saturating_mul(4) >= hot {
+        return 3;
+    }
+    2
+}
+
 /// Compute CGU-local function-entry heat into `State::fnheat`.
 // r[impl iropt.ipo.heat]
 pub fn run(ctx: &Context, st: &mut State) {
@@ -261,12 +312,37 @@ pub fn run(ctx: &Context, st: &mut State) {
     }
     p.run();
     let byid: FxHashMap<u32, u32> = p.heat.iter().map(|(f, h)| (*f, h.0)).collect();
+    // Real execution counts override the static lattice where the profile
+    // has information (`PLIRON_IPOHEAT_PGO=0` ablates: pure static heat in
+    // a profile build). Per the COLDFN doctrine the override is per
+    // function: a matched profile record is frequency evidence, its
+    // absence is no-information and keeps the static answer — never
+    // coldness. `st.prof` holds only fingerprint-matched records, so a
+    // stale or uninstantiated body falls back the same way.
+    let counts_on = !crate::env_is("PLIRON_IPOHEAT_PGO", "0") && st.prof_hot.is_some();
+    let hot = st.prof_hot.unwrap_or(0);
+    let trace_on = pliron_cfg::tracing_on()
+        && tracing::enabled!(target: "pliron::ipoheat", tracing::Level::INFO);
+    let mut ncounted = 0usize;
     let mut hist = [0usize; CAP as usize + 1];
     for s in &bodied {
-        let h = byid.get(&ids.id(s)).copied().unwrap_or(0).min(CAP);
+        let fop = st.funcs[s].op;
+        let sh = byid.get(&ids.id(s)).copied().unwrap_or(0).min(CAP);
+        let mut h = sh;
+        if counts_on
+            && let Some(pf) = st.prof.get(fop)
+            && let Some(&entry) = pf.blocks.first()
+        {
+            h = count_heat(entry, hot);
+            ncounted += 1;
+            if trace_on && h != sh {
+                tracing::info!(target: "pliron::ipoheat",
+                    "count-heat {s}: entry {entry} hot {hot} -> {h} (static {sh})");
+            }
+        }
         hist[h as usize] += 1;
         if h > 1 {
-            st.fnheat.insert(st.funcs[s].op, h);
+            st.fnheat.insert(fop, h);
         }
         crate::dump_fact("ipoheat", s, &h);
     }
@@ -278,9 +354,10 @@ pub fn run(ctx: &Context, st: &mut State) {
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
     {
         tracing::info!(target: "pliron::stats",
-            "ipoheat {}: {} bodies, heat hist 0..{} {:?}, {} above-neutral",
+            "ipoheat {}: {} bodies ({} profiled), heat hist 0..{} {:?}, {} above-neutral",
             st.cgu,
             bodied.len(),
+            ncounted,
             CAP,
             hist,
             hist.iter().skip(2).sum::<usize>()
@@ -481,6 +558,27 @@ mod tests {
         }"#;
         let st = analyze(input);
         assert_eq!(heat(&st, "rec"), 0);
+    }
+
+    /// The count mapping: zero count is cold-neutral, hot is the cap,
+    /// the nearly-hot band reaches a factor 4 below the hot count, and
+    /// the arithmetic saturates instead of wrapping.
+    #[test]
+    fn count_heat_bands() {
+        assert_eq!(count_heat(0, 1000), 1, "trained-never-entered is cold-neutral");
+        assert_eq!(count_heat(1, 1000), 2, "ran but far below hot is neutral");
+        assert_eq!(count_heat(249, 1000), 2);
+        assert_eq!(count_heat(250, 1000), 3, "within 4x of hot is nearly-hot");
+        assert_eq!(count_heat(999, 1000), 3);
+        assert_eq!(count_heat(1000, 1000), CAP, "at the hot count is hot");
+        assert_eq!(count_heat(u64::MAX, 1000), CAP);
+        // Saturation: entry*4 must not wrap below hot.
+        assert_eq!(count_heat(u64::MAX / 2, u64::MAX), 3, "half of hot is nearly-hot, not hot");
+        assert_eq!(count_heat(1 << 60, 1 << 62), 3, "exactly hot/4 is inside the band");
+        assert_eq!(count_heat(1, u64::MAX), 2);
+        // A degenerate hot count of 0/1 still never wraps or panics.
+        assert_eq!(count_heat(0, 0), 1);
+        assert_eq!(count_heat(1, 0), CAP);
     }
 
     /// Heat is additive at one site before saturation and never wraps.
