@@ -519,15 +519,6 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rn);
             collector.reg_reuse_def(rd, 0); // `rn` == `rd`.
         }
-        Inst::UBfm { rd, rn, .. } => {
-            collector.reg_use(rn);
-            collector.reg_def(rd);
-        }
-        Inst::Bfm { rd, rn, rd_in, .. } => {
-            collector.reg_use(rn);
-            collector.reg_use(rd_in);
-            collector.reg_reuse_def(rd, 1); // `rd_in` == `rd`.
-        }
         Inst::MovWide { rd, .. } => {
             collector.reg_def(rd);
         }
@@ -1614,8 +1605,8 @@ impl MachInst for Inst {
             }
             Inst::AluRRRR { rn, rm, ra, .. } => ok(rn) && ok(rm) && ok(ra),
             Inst::AluRRImm12 { rn, .. } | Inst::AluRRImmLogic { rn, .. } | Inst::AluRRImmShift { rn, .. } => ok(rn),
-            Inst::BitRR { rn, .. } | Inst::Extend { rn, .. } | Inst::UBfm { rn, .. } => ok(rn),
-            Inst::Bfm { rn, rd_in, .. } => ok(rn) && ok(rd_in),
+            Inst::BitRR { rn, .. } | Inst::Extend { rn, .. } | Inst::BitfieldMove { rn, .. } => ok(rn),
+            Inst::BitfieldMoveMod { rn, ri, .. } => ok(rn) && ok(ri),
             Inst::Mov { rm, .. } => ok(rm),
             Inst::MovWide { .. } | Inst::MovK { .. } | Inst::CSet { .. } | Inst::CSetm { .. } => true,
             Inst::CSel { rn, rm, .. } | Inst::CSNeg { rn, rm, .. } | Inst::CSInc { rn, rm, .. } => ok(rn) && ok(rm),
@@ -3448,12 +3439,31 @@ impl Inst {
                 immr,
                 imms,
             } => {
-                let op = bfm_op.op_str();
                 let rd = pretty_print_ireg(rd.to_reg(), size);
                 let rn = pretty_print_ireg(rn, size);
-                let immr = immr.pretty_print(0);
-                let imms = imms.pretty_print(0);
-                format!("{op} {rd}, {rn}, {immr}, {imms}")
+                if bfm_op == BfmOp::UBfm {
+                    // PLIRON: print the architectural aliases our bitfield
+                    // fusion tests key on (`ubfiz`/`ubfx`, plus the shift
+                    // special cases), as the pre-rebase UBfm variant did.
+                    // Upstream prints the generic `ubfm` form; the encodings
+                    // are identical.
+                    let bits = u32::from(size.bits());
+                    let (immr, imms) = (u32::from(immr.value()), u32::from(imms.value()));
+                    if imms == bits - 1 && immr > 0 {
+                        format!("lsr {rd}, {rn}, #{immr}")
+                    } else if immr == imms + 1 {
+                        format!("lsl {rd}, {rn}, #{}", bits - immr)
+                    } else if immr > imms {
+                        format!("ubfiz {rd}, {rn}, #{}, #{}", bits - immr, imms + 1)
+                    } else {
+                        format!("ubfx {rd}, {rn}, #{immr}, #{}", imms + 1 - immr)
+                    }
+                } else {
+                    let op = bfm_op.op_str();
+                    let immr = immr.pretty_print(0);
+                    let imms = imms.pretty_print(0);
+                    format!("{op} {rd}, {rn}, {immr}, {imms}")
+                }
             }
             &Inst::BitfieldMoveMod {
                 size,

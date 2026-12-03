@@ -4125,7 +4125,6 @@ impl MachInstEmit for Inst {
                     Inst::Csdb.emit(sink, emit_info, state);
                 }
                 }
-                }
 
                 // PLIRON: deferred narrow table (`PLIRON_JT_NARROW=1`). The
                 // table goes after all code; `MachBuffer::finish` picks 1-,
@@ -4956,8 +4955,8 @@ impl MachInstEmit for Inst {
                 | Inst::MovWide { .. }
                 | Inst::MovK { .. }
                 | Inst::Extend { .. }
-                | Inst::UBfm { .. }
-                | Inst::Bfm { .. }
+                | Inst::BitfieldMove { .. }
+                | Inst::BitfieldMoveMod { .. }
                 | Inst::FpuMove32 { .. }
                 | Inst::FpuMove64 { .. }
                 | Inst::FpuMove128 { .. }
@@ -5351,8 +5350,8 @@ impl MachInstEmit for Inst {
             | Inst::MovWide { .. }
             | Inst::MovK { .. }
             | Inst::Extend { .. }
-            | Inst::UBfm { .. }
-            | Inst::Bfm { .. }
+            | Inst::BitfieldMove { .. }
+            | Inst::BitfieldMoveMod { .. }
             | Inst::Nop0
             | Inst::Nop4
             | Inst::ULoad8 { .. }

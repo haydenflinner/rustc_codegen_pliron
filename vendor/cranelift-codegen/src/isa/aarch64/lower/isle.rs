@@ -2247,8 +2247,6 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         SImm9::maybe_from_i64(off).is_some() || UImm12Scaled::maybe_from_i64(off, ty).is_some()
     }
 
-    /// PLIRON (`PLIRON_MINMAXIMM=1`): min/max against a small constant
-    /// compares with the immediate (and selects `xzr` for zero).
     /// PLIRON (`PLIRON_PAIRWISE_ISLE`, default on, `=0` off): `umax`/`iadd` of a vector's even
     /// and odd lanes (`uzp1`/`uzp2` shuffles) as one `umaxp`/`addp`.
     fn pliron_pairwise_isle(&mut self) -> bool {
@@ -2256,10 +2254,6 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_PAIRWISE_ISLE").as_deref() != Ok("0"))
     }
 
-    fn pliron_minmax_imm(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_MINMAXIMM").as_deref() != Ok("0"))
-    }
 
     /// PLIRON (`PLIRON_UNCHECKDIV=1`, opt-in): MIR's `Assert` dominates every
     /// `/`/`%`, so the `cbz`+trap `trap_if_zero_divisor`/`trap_if_div_overflow`
@@ -2931,12 +2925,13 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     }
 
     /// `(x<<k)&m` as `ubfiz` mask form: imms = w-1.
-    fn ubfm(&mut self, size: OperandSize, src: Reg, immr: u8, imms: u8) -> Reg {
+    fn ubfm(&mut self, size: &OperandSize, src: Reg, immr: u8, imms: u8) -> Reg {
+        let size = *size;
         let ty = if size.is64() { types::I64 } else { types::I32 };
-        let dst = self.lower_ctx.temp_writable_reg(ty);
+        let dst = self.temp_writable_reg(ty);
         self.emit(&MInst::BitfieldMove {
             size,
-            bfm_op: crate::isa::aarch64::inst::args::BfmOp::UBfm,
+            bfm_op: generated_code::BfmOp::UBfm,
             rd: dst,
             rn: src,
             immr: UImm6::maybe_from_u8(immr).expect("ubfm immr is in range"),
@@ -2945,9 +2940,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         dst.to_reg()
     }
 
-    fn bfm(&mut self, size: OperandSize, src: Reg, rd_in: Reg, immr: u8, imms: u8) -> Reg {
+    fn bfm(&mut self, size: &OperandSize, src: Reg, rd_in: Reg, immr: u8, imms: u8) -> Reg {
+        let size = *size;
         let ty = if size.is64() { types::I64 } else { types::I32 };
-        let dst = self.lower_ctx.temp_writable_reg(ty);
+        let dst = self.temp_writable_reg(ty);
         self.emit(&MInst::BitfieldMoveMod {
             size,
             rd: dst,
@@ -3011,4 +3007,3 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         self.backend.flags.is_pic()
     }
 }
-
