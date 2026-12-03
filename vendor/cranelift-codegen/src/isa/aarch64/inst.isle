@@ -5660,7 +5660,7 @@
   (CondResult.Cond (tst_imm $I32 val (u64_into_imm_logic $I32 255)) (Cond.Ne)))
 ;; PLIRON (`PLIRON_NARROWEXT=1`): a narrow value whose register is already
 ;; zero-extended tests as-is — `cbnz w` instead of `tst #0xff` / `uxth`.
-(rule 4 (is_nonzero val @ (value_type (fits_in_16 _)))
+(rule 20 (is_nonzero val @ (value_type (fits_in_16 _)))
   (if-let true (narrowext_on 8))
   (if-let true (val_already_extended (ArgumentExtension.Uext) val))
   (CondResult.NotZero val (OperandSize.Size32)))
@@ -5672,13 +5672,13 @@
 ;; materialises for its other uses and the extra `tst` would be a loss.
 (decl pure partial narrowext_tst_mask (Value u64) u64)
 (extern constructor narrowext_tst_mask narrowext_tst_mask)
-(rule 5 (is_nonzero val @ (maybe_uextend inner @ (ireduce _ y)))
+(rule 21 (is_nonzero val @ (maybe_uextend inner @ (ireduce _ y)))
   (if-let false (value_has_multiple_uses val))
   (if-let false (value_has_multiple_uses inner))
   (if-let m (narrowext_tst_mask inner 0xFFFFFFFFFFFFFFFF))
   (if-let mi (imm_logic_from_u64 $I32 m))
   (CondResult.Cond (tst_imm $I32 (lo_reg y) mi) (Cond.Ne)))
-(rule 5 (is_nonzero val @ (maybe_uextend inner @ (band _ inner2 @ (ireduce _ y)
+(rule 21 (is_nonzero val @ (maybe_uextend inner @ (band _ inner2 @ (ireduce _ y)
                                                         (u64_from_iconst k))))
   (if-let false (value_has_multiple_uses val))
   (if-let false (value_has_multiple_uses inner))
@@ -5686,7 +5686,7 @@
   (if-let m (narrowext_tst_mask inner k))
   (if-let mi (imm_logic_from_u64 $I32 m))
   (CondResult.Cond (tst_imm $I32 (lo_reg y) mi) (Cond.Ne)))
-(rule 6 (is_nonzero val @ (maybe_uextend inner @ (band _ (u64_from_iconst k)
+(rule 22 (is_nonzero val @ (maybe_uextend inner @ (band _ (u64_from_iconst k)
                                                         inner2 @ (ireduce _ y))))
   (if-let false (value_has_multiple_uses val))
   (if-let false (value_has_multiple_uses inner))

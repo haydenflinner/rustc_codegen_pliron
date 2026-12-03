@@ -4068,12 +4068,12 @@
 ;; — instead of materializing the value into a register for `test`. The
 ;; `uextend` form covers `icmp ne (uextend byte), 0`: zero-extension means
 ;; the extended value is nonzero exactly when the loaded bytes are.
-(rule 3 (is_nonzero (and (value_type (ty_int (fits_in_64 ty)))
+(rule 20 (is_nonzero (and (value_type (ty_int (fits_in_64 ty)))
                          (sinkable_load_exact sl)))
       (CondResult.CC (x64_cmp_mem ty (sink_load_to_gpr_mem sl)
                                    (RegMemImm.Imm 0))
                      (CC.NZ)))
-(rule 4 (is_nonzero (uextend _ (and (value_type (ty_int (fits_in_64 ty)))
+(rule 21 (is_nonzero (uextend _ (and (value_type (ty_int (fits_in_64 ty)))
                                     (sinkable_load_exact sl))))
       (CondResult.CC (x64_cmp_mem ty (sink_load_to_gpr_mem sl)
                                    (RegMemImm.Imm 0))
