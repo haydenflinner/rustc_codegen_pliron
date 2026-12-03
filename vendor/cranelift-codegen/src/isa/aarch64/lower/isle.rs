@@ -1996,8 +1996,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     fn targets_jt_space(&mut self, elements: &BoxVecMachLabel) -> CodeOffset {
         // calculate the number of bytes needed for the jumptable sequence:
         // 4 bytes per instruction, with 8 instructions base + the size of
-        // the jumptable more.
-        (4 * (8 + elements.len())).try_into().unwrap()
+        // the jumptable more. PLIRON: wasmtime#14826 appends the default
+        // target as one final entry in checked tables (conservatively
+        // reserve it for unchecked ones too).
+        (4 * (8 + elements.len() + 1)).try_into().unwrap()
     }
 
     fn min_fp_value(&mut self, signed: bool, in_bits: u8, out_bits: u8) -> Reg {

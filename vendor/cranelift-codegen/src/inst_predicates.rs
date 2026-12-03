@@ -173,17 +173,21 @@ pub(crate) fn visit_block_succs<F: FnMut(Inst, Block, bool)>(
                 let pool = &f.dfg.value_lists;
                 let table = &f.stencil.dfg.jump_tables[*table];
 
-                // The default block is reached via a direct conditional branch,
-                // so it is not part of the table. We visit the default block
-                // first explicitly, to mirror the traversal order of
-                // `JumpTableData::all_branches`, and transitively the order of
-                // `InstructionData::branch_destination`.
+                // PLIRON: aarch64 (wasmtime#14826) and x64 both clamp an
+                // out-of-range index to a final table entry containing the
+                // default target, so even the default edge is reached by the
+                // indirect table branch. Mark it as a table target: this is
+                // what emits `bti j` at the block when BTI is enabled, and it
+                // conservatively keeps indirect targets out of duplication
+                // transforms. We visit the default block first explicitly, to
+                // mirror the traversal order of `JumpTableData::all_branches`,
+                // and transitively the order of `InstructionData::branch_destination`.
                 //
                 // Additionally, this case is why we are unable to replace this
                 // whole function with a loop over `branch_destination`: we need
                 // to report which branch targets come from the table vs the
                 // default.
-                visit(inst, table.default_block().block(pool), false);
+                visit(inst, table.default_block().block(pool), true);
 
                 for dest in table.as_slice() {
                     visit(inst, dest.block(pool), true);

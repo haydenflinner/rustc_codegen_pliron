@@ -9,9 +9,10 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa};
 
-/// Table slots past the `n` arms: x86-64 keeps the default as a last
-/// entry (lowering clamps the index to it); aarch64 branches around.
-pub const DEFAULT_SLOTS: usize = if cfg!(target_arch = "x86_64") { 1 } else { 0 };
+/// Table slots past the `n` arms: both x86-64 and aarch64 keep the default
+/// as a final entry and clamp the index to it (aarch64 since the
+/// wasmtime#14826 backport).
+pub const DEFAULT_SLOTS: usize = 1;
 /// Entry unit in bytes (instruction alignment).
 pub const SCALE: u32 = if cfg!(target_arch = "x86_64") { 1 } else { 4 };
 
@@ -107,12 +108,22 @@ pub fn compile_func(func: cranelift_codegen::ir::Function) -> Code {
 
 /// `opt_level`: `none`, `speed`, `speed_and_size`.
 pub fn compile_func_opt(func: cranelift_codegen::ir::Function, opt_level: &str) -> Code {
+    compile_func_opts(func, opt_level, &[])
+}
+
+/// Like [`compile_func_opt`], plus ISA-specific `(name, value)` settings.
+pub fn compile_func_opts(
+    func: cranelift_codegen::ir::Function,
+    opt_level: &str,
+    isa_settings: &[(&str, &str)],
+) -> Code {
     let mut fb = settings::builder();
     fb.set("opt_level", opt_level).unwrap();
-    let isa = isa::lookup(target_lexicon::Triple::host())
-        .unwrap()
-        .finish(settings::Flags::new(fb))
-        .unwrap();
+    let mut ib = isa::lookup(target_lexicon::Triple::host()).unwrap();
+    for &(name, value) in isa_settings {
+        ib.set(name, value).unwrap();
+    }
+    let isa = ib.finish(settings::Flags::new(fb)).unwrap();
     let mut ctx = Context::for_function(func);
     let code = ctx
         .compile(&*isa, &mut ControlPlane::default())
@@ -173,9 +184,9 @@ mod arch {
         w & 0xffff_fc1f == 0xd61f_0000
     }
 
-    /// `cmp wN, #n; b.hs; [csel;] adr; ldr{b,h,}; adr; add; br`; the table
-    /// length is the `cmp` immediate. The `csel` clamp is gone under
-    /// `PLIRON_JT_DIRECT` (default on).
+    /// `cmp wN, #n; mov/csel clamp; adr; ldr{b,h,}; adr; add; br`; the
+    /// non-default table length is the `cmp` immediate, with the default in
+    /// one final slot. `PLIRON_JT_DIRECT` affects only unchecked tables now.
     pub fn decode_all(code: &Code) -> Vec<Dispatch> {
         let mut out = Vec::new();
         for i in 6..code.bytes.len() / 4 {
@@ -198,7 +209,7 @@ mod arch {
             let cmp = if is_cmp(at(6)) || i < 7 { at(6) } else { at(7) };
             assert!(is_cmp(cmp), "expected cmp w, #imm");
             let n = ((cmp >> 10) & 0xfff) as usize;
-            let entries = read_entries(code, table, width, n);
+            let entries = read_entries(code, table, width, n + DEFAULT_SLOTS);
             out.push(Dispatch {
                 dispatch: 4 * (i - 4),
                 width,

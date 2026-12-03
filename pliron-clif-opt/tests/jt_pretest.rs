@@ -1,7 +1,8 @@
 //! `PLIRON_SWITCH_PRETEST=1` (vendored Cranelift, aarch64 only): a
 //! `br_table` on a narrow `(c - s) mod W` index is padded with `s` copies
 //! of the default target and indexed by the raw value — the bounds check
-//! is `cmp x, #(s+n); b.hs default` with no subtraction. These tests
+//! is `cmp x, #(s+n)` plus the clamp-to-default-table-entry with no
+//! subtraction. These tests
 //! compile byte switches for the host, run every byte value through the
 //! machine code, and decode the dispatch to check the padding is there
 //! (and points at the default) — failing without the lowering rules.
@@ -62,19 +63,19 @@ fn padded_table_indexes_the_raw_byte() {
     let code = compile(&byte_switch(n));
     check_runs(&code);
     let d = decode_dispatch(&code).expect("no deferred dispatch");
-    // 9 padding entries in front of the 6 real ones, all pointing at the
-    // default target (the same entry value the holes would encode).
-    assert_eq!(d.entries.len(), n + 9, "table not padded: {:?}", d.entries);
+    // 9 padding entries in front of the 6 real ones, plus the final default
+    // entry selected by the out-of-range clamp.
+    assert_eq!(d.entries.len(), n + 9 + DEFAULT_SLOTS, "table not padded: {:?}", d.entries);
     let targets = d.targets();
-    let default = d.base; // the default block is the first thing after the dispatch
-    let _ = default;
-    // The first 9 entries share one target and it is the target of no
+    let default = *targets.last().unwrap();
+    // The first 9 entries are the default target and it is the target of no
     // real entry (the arms alternate two distinct other targets).
     let pad: std::collections::HashSet<usize> = targets[..9].iter().copied().collect();
     assert_eq!(pad.len(), 1, "padding entries disagree: {targets:?}");
-    let real: std::collections::HashSet<usize> = targets[9..].iter().copied().collect();
+    assert_eq!(pad.iter().next().unwrap(), &default, "padding must be the default target");
+    let real: std::collections::HashSet<usize> = targets[9..targets.len() - 1].iter().copied().collect();
     assert_eq!(real.len(), 2, "arms should alternate two targets: {targets:?}");
-    assert!(!real.contains(pad.iter().next().unwrap()), "padding must be the default target");
+    assert!(!real.contains(&default), "real entries must not be the default target");
 }
 
 #[test]
@@ -85,5 +86,5 @@ fn iadd_form_pads_too() {
     let code = compile(&src);
     check_runs(&code);
     let d = decode_dispatch(&code).expect("no deferred dispatch");
-    assert_eq!(d.entries.len(), 15, "table not padded: {:?}", d.entries);
+    assert_eq!(d.entries.len(), 15 + DEFAULT_SLOTS, "table not padded: {:?}", d.entries);
 }

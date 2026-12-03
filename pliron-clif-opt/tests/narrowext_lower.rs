@@ -210,7 +210,11 @@ block1(v4: i64):
         .split("jt_entries [")
         .nth(1)
         .unwrap()
-        .trim_end_matches(']')
+        // The pretty-printer now also names the final default-entry target
+        // after the list (`...] ; default labelN`).
+        .split(']')
+        .next()
+        .unwrap()
         .split(", ")
         .collect();
     assert_eq!(entries.len(), 5, "{a}");

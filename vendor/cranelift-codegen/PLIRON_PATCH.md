@@ -1281,8 +1281,8 @@ the sum; plain `ushr` lowering zero-extends first. They now require
     rules in `x64/lower.isle` and `aarch64/lower.isle`, `checked` field on
     aarch64 `JTSequence`): a `br_table` whose default block starts with
     `trap user2` (pliron's `unreachable`) has an out-of-range index as UB,
-    so it skips the bounds clamp (x64 `cmp; cmov`; aarch64 `cmp; b.hs;
-    csel; csdb`, replaced by one `mov`). Test:
+    so it skips the bounds clamp (x64 `cmp; cmov`; aarch64 `cmp` plus the
+    default-entry clamp, replaced by one `mov`). Test:
     `pliron-clif-opt/tests/switch_dead_default.rs`.
 93. Reload CSE (`PLIRON_RELOADCSE=0` disables, `machinst/vcode.rs` `reload_cse`, run
     with reload PRE as `post_alloc` at emission and under
@@ -2362,13 +2362,15 @@ elaboration put a bit test's 64-bit mask back into lol_html's
 ## Jump tables index with the unclamped index (`PLIRON_JT_DIRECT`, default on since 2026-11-22, `=0` off)
 
 `src/isa/aarch64/inst/emit.rs` (`JTSequence`): with the deferred narrow
-table, the entry load indexes with `ridx` itself (`uxtw`); the copy into
-`rtmp2` (unchecked tables) and the Spectre clamp `csel rtmp2, xzr, ridx,
-hs` after the bounds branch are not emitted. LLVM emits no such clamp for
-native code.
+table and an unchecked (unreachable-default) jump table, the entry load
+indexes with `ridx` itself (`uxtw`); the copy into `rtmp2` is not emitted.
+Checked tables originally skipped the Spectre clamp in the same way, but
+the wasmtime#14826 backport (below) makes the clamp to the final default
+entry mandatory for correctness, so the knob now affects only unchecked
+tables.
 
-`PLIRON_JT_DIRECT` exact non-nop: pulldown -0.342%, protobuf -0.138%, html
--0.093%, json -0.039%, the rest flat.
+Original measurement of the broader form: pulldown -0.342%, protobuf
+-0.138%, html -0.093%, json -0.039%, the rest flat.
 
 ## Loop chains stay together (`PLIRON_LOOPCHAIN=1`, opt-in)
 
@@ -3178,3 +3180,41 @@ miscompile. Debug value labels deliberately do not gate the fold: codegen must
 be `-g`-invariant (the debuginfo stanza checks it) and the vreg-to-location
 mapping is untouched. aarch64-only: x64 has no architectural zero register and
 `mov [mem], imm32` is larger than `xor`+store.
+
+## aarch64 `br_table` default target rides the final table entry (wasmtime#14826 / GHSA-mghf-wjfp-p5xm backport, 2026-12-03)
+
+`src/isa/aarch64/inst/emit.rs` (`JTSequence`), `inst.isle`,
+`inst/mod.rs`, `lower/isle.rs`, and `src/inst_predicates.rs`: upstream
+wasmtime PR #14826 adapted
+to the local checked/unchecked and deferred-table forms. A checked
+`JTSequence` no longer emits `b.hs default`. That conditional branch has
+only +/-1MiB of range, while the inline table is part of the same atomic
+macro-instruction and can exceed that range, leaving no island inside it
+where a veneer can be materialized; release patching then truncated the
+displacement and jumped to a wrong target. The emitter now materializes
+`targets.len()`, uses the flags from the existing unsigned bounds
+comparison to `csel` the index to that final slot when out of bounds,
+and appends the default label as the final entry of both the stock
+inline table and the deferred narrow table. This reproduces upstream's
+semantics while preserving patch 92's unchecked dead-default form: an
+unchecked table has UB out of range, emits no compare/clamp, and does
+not grow the extra entry. `PLIRON_JT_DIRECT` consequently applies only
+to unchecked tables. `targets_jt_space` reserves the extra entry. Because the default edge is
+now indirect, `visit_block_succs` marks it as a table target; when BTI is
+enabled the default block therefore receives the same `bti j` block start
+as every ordinary table target. Regression for that interaction:
+`pliron-clif-opt/tests/jt_bti.rs`.
+
+Also from the upstream review: aarch64 `LabelUse::patch` range checks
+are unconditional `assert!`s rather than `debug_assert!`s, so any
+remaining out-of-range label patch is a compile-time failure instead of
+silent wrong code in release builds.
+
+Regression: `pliron-clif-opt/tests/jt_huge_default.rs` forces the
+inline form and compiles/executes a repeated-target `br_table` whose
+inline entries exceed 1MiB; it asserts the absence of the old `b.hs`
+and checks in-range plus unsigned-out-of-range indices. The existing
+`jt_narrow*`/`jt_pretest` machine-code tests cover the deferred form and
+were updated for the final default slot. x64 already used the
+clamped-index/final-default-entry shape with 32-bit rip-relative table
+entries and is not in this bug class.
