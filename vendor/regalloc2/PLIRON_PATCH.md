@@ -1,9 +1,19 @@
 # Why regalloc2 is vendored
 
-Vendored from crates.io regalloc2 0.15.2. Changes, each marked `PLIRON:`: the
-spill-priority change below (default on), and the runtime knobs
-`PLIRON_RA2_XBLOCK` and `PLIRON_RA2_MERGEDEPTH` (default off; sections
-further down). The spill priority: in `src/ion/process.rs` it divides the spill weight by
+Vendored from crates.io regalloc2 0.15.4 (upstream commit
+`1d49a549294b242255e3fac949d410b1612f72a2`; sync rework 2026-12-04). The
+original patch series was extracted from 0.15.2 and replayed patch-by-patch
+onto 0.15.4. Keep/drop decisions from that rebase: local frequency, region,
+use-cluster, post-opt and greedy/MCTS work is retained; the experimental
+`PLIRON_RA2_COLDSPLIT` fork is deliberately dropped in favour of upstream's
+native cold splitting (including the 0.15.4 quadratic-use-list fix); the
+opt-in LOOPDEPTH dominance test now builds its domtree lazily so the default
+allocator keeps upstream's cheaper CFG construction. Upstream's
+`Function::is_block_cold` defaults to the legacy `block_is_cold` hook for
+compatibility with the vendored Cranelift implementation. Changes, each
+marked `PLIRON:`: the spill-priority change below (default on), and the
+runtime knobs `PLIRON_RA2_XBLOCK` and `PLIRON_RA2_MERGEDEPTH` (default off;
+sections further down). The spill priority: in `src/ion/process.rs` it divides the spill weight by
 `4 * isqrt(len)` instead of `len`, so long-lived values with many uses (e.g.
 `self` across a large inlined lexer function) keep a register. Build with
 `RA2_LINEAR=1` in the environment to get upstream behavior back.
@@ -314,33 +324,6 @@ loop states that way on every call. Static, release held-out binaries:
 stack loads -4.3% (pulldown-cmark), -3.5% (regex), -3.6%
 (rust-compression); stores -0.7..-1.3%. Checked with `PLIRON_RA_CHECK=1`.
 
-## `PLIRON_RA2_COLDSPLIT=1` (runtime, opt-in): cut cold call blocks out of a hot bundle
-
-`src/ion/process.rs` (`try_cold_split` with the rule in its doc comment,
-`cold_split_range`, `cold_remainder_fits`, two hooks in `process_bundle`,
-flag inheritance in `split_and_requeue_bundle`), `src/cfg.rs`
-(`CFGInfo::clobber_prefix`, `cold_freq`, filled only under the knob),
-`src/ion/data_structures.rs` (`LiveBundle::cold_split`,
-`SpillSet::cold_spill`), `src/ion/spill.rs` (a `cold_spill` spill bundle
-does not open an unused callee-saved register at second chance),
-`src/lib.rs` (`Function::block_is_cold`, `coldsplit_on`/`_mode`/`_ratio`/
-`_colddiv`/`_bias`). Cranelift implements `block_is_cold` from its cold
-block marks (`machinst/vcode.rs`).
-
-When a bundle is given a callee-saved register that nothing else uses,
-or gets no register at all, the cold blocks in which it is live across a
-clobbering instruction are cut out of it at block boundaries; the cold
-part goes to the spill slot (uses inside become minimal bundles), the
-rest stays one bundle and takes a caller-saved register. The first case
-is cost-tested against 2 x entry frequency and requires that the rest
-fits a caller-saved register. `=2`/`=3` select one trigger;
-`PLIRON_RA2_COLDSPLIT_RATIO` (16), `_COLDDIV` (64), `_BIAS` (1.0).
-`tests/coldsplit/main.rs` shows the pattern (6 -> 0 saved registers
-around a `#[cold]` call in a loop). Held-out programs: prologue
-callee-saved saves -0.1..-5.1%, retired instructions unchanged
-(0.993..1.007); `PLIRON_RA_CHECK=1` clean. See
-`docs/history/2026-11-13-six-features.md` section 5 for the accounting.
-
 ## `PLIRON_RA2_REHOME` (runtime, default `2`; `0` off, `1` loop latches only): a value's register in a block that only joins
 
 `src/ion/rehome.rs` (new), called from `Env::run` (`src/ion/mod.rs`)
@@ -417,7 +400,8 @@ the fuzzer).
 `LiveBundle::region_blocks` and `SpillSet::region_count`
 (`src/ion/data_structures.rs`), knobs in `src/lib.rs` (`region_on`,
 `region_mode`, `region_k`, `region_use_cap`, `region_max_blocks`,
-`region_ratio`, `region_max`); `cold_split_range` is now `pub(crate)`.
+`region_ratio`, `region_max`); the generic range-cutting primitive is
+`split_range_at`.
 
 LLVM's `RAGreedy::tryRegionSplit` with `SpillPlacement`, solved exactly.
 When a bundle must split, every block it is live in is a node labelled R

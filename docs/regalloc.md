@@ -77,7 +77,7 @@ fitness 0.20 → COLOR+PROOFCOLOR 0.30; rafuzz 2k green. Do not flip
 default — remaining `above_opt` is live-K + temp (proof graph ignores
 edit temps). Log: `docs/history/2026-11-18-ra-raproof-learn.md`.
 
-The allocator is regalloc2 0.15.2, vendored with PLIRON patches
+The allocator is regalloc2 0.15.4, vendored with PLIRON patches
 (`vendor/regalloc2/PLIRON_PATCH.md`), behind Cranelift's machinst glue
 (`vendor/cranelift-codegen/src/machinst`: `compile.rs` runs it,
 `vcode.rs` holds the post-allocation rewrites: remat through
@@ -94,7 +94,7 @@ the options of upstream's `ion` fuzz target, plus
 
 - answers for the hooks Cranelift implements (block frequencies, cold
   blocks, remat vregs, unmerged block params, slot naming), so
-  `PLIRON_RA2_FREQ`, `_COLDSPLIT`, the remat weight and the
+  `PLIRON_RA2_FREQ`, upstream cold splitting, the remat weight and the
   `no_param_merge` path run at all (upstream's generator leaves them at
   the trait defaults; one seed in five still does, for upstream's exact
   shape);
