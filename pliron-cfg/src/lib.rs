@@ -825,6 +825,20 @@ pub const DEFAULT_ON: &[&str] = &[
 /// the same way `env_is` sees `DEFAULT_ON`. Kill switch for a cap is
 /// usually `=0` (off).
 pub const DEFAULT_VALUES: &[(&str, &str)] = &[
+    // 2026-12-03: copy-side amplification of the movewhole access cap —
+    // the other half of the per-entry ratio (copies x pieces vs accesses).
+    // The strict loop-depth rule was conservative in one direction: it
+    // split same-depth shapes where the whole-copies sit in the SAME loops
+    // as the accesses, though scalarizing pays its copy expansion every
+    // iteration too. syn's ENTIRE strict-rule split population was such
+    // cases (17/17). Monotonic by construction: cw >= 1 always, so it can
+    // only expand stay-whole, never split what the strict rule kept.
+    // Evidence (commit 708001ea, target/movewhole3-report.md): syn
+    // recovers the FULL -31,664 B original byte win (strict kept -30,112);
+    // 17/24 parser-stress rounds below strict baseline, mean -0.14%, no
+    // regression beyond noise; gate green on default AND on a full
+    // PLIRON_SROA_MWCW=1 sweep. `=0` off (strict rule), `=2` per-copy sum.
+    ("PLIRON_SROA_MWCW", "1"),
     // 2026-11-30: after `PLIRON_UNROLL2` (already default), a late bunroll
     // round that admits loops containing loops (body cap 256, block cap 32,
     // up to 3 outermost-first rounds), so nests whose inner bounds become
