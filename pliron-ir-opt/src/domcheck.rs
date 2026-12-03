@@ -48,7 +48,7 @@ fn mid_invoke(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<String> {
     None
 }
 
-fn succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>> {
+pub(crate) fn succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>> {
     let mut v = Vec::new();
     // An invoke is a non-terminator CallOp (`call; br then`) whose landing
     // pad lives in `st.invokes`, so every op is looked up; successor lists

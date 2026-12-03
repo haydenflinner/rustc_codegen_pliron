@@ -474,6 +474,12 @@ pub struct State {
     /// Bodies inferred to return a non-null pointer (nnret.rs); lowering
     /// seeds their call results into `FnLower::nonnull` for jumpthread.
     pub nnret: SymSet,
+    /// Static entry heat by function op (`PLIRON_IPOHEAT`, ipoheat.rs):
+    /// CGU-local, capped loop-depth-like call-frequency evidence. Missing
+    /// entries mean cold/unknown (0); 1 is neutral entry frequency and only
+    /// values above 1 are stored. Keyed by op rather than symbol so sroa's
+    /// per-alloca profitability lookup is one hash probe.
+    pub fnheat: FxHashMap<Ptr<Operation>, u32>,
     /// Args inside inlined clones that bind a `noalias readonly` callee
     /// param (`inline.rs`): arg → (leaf within the arg, dereferenceable
     /// bytes, region id). The pointee is frozen only for the clone's

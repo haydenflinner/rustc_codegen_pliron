@@ -1500,27 +1500,38 @@ fn split(
                 .max(1);
             let mut wdirect = direct;
             let mut hist: Vec<u32> = Vec::new();
+            let mut fheat = 0;
             if base > 1 || pliron_cfg::tracing_on() {
+                let fop = alloca_fn(ctx, alloca);
                 if loopdepths.is_none() {
-                    let f = alloca_fn(ctx, alloca);
                     *loopdepths = Some(
-                        crate::domcheck::Dom::new(ctx, st, f)
+                        crate::domcheck::Dom::new(ctx, st, fop)
                             .map(|d| d.loop_depths(ctx, st))
                             .unwrap_or_default(),
                     );
                 }
+                // `PLIRON_IPOHEAT=1` (opt-in): entry heat propagated over
+                // the CGU-local direct call graph adds to the access's own
+                // loop depth. A loop-free parser helper invoked once per
+                // character then carries loop-crossing frequency evidence.
+                // Because IPO heat is an upper bound over a partial call
+                // graph, the consumer discounts the first crossing and uses
+                // only stronger evidence. Missing heat is cold/unknown;
+                // `PLIRON_SROA_MWLW=1` remains
+                // the exact unweighted control because this block is skipped.
+                fheat = st.fnheat.get(&fop).copied().unwrap_or(0);
                 let ld = loopdepths.as_ref().unwrap();
                 for x in &acc {
                     if !matches!(x.kind, Kind::Load | Kind::Store) || x.flow {
                         continue;
                     }
-                    hist.push(
-                        x.op
-                            .deref(ctx)
-                            .get_parent_block()
-                            .and_then(|b| ld.get(&b).copied())
-                            .unwrap_or(0),
-                    );
+                    let d = x
+                        .op
+                        .deref(ctx)
+                        .get_parent_block()
+                        .and_then(|b| ld.get(&b).copied())
+                        .unwrap_or(0);
+                    hist.push(crate::ipoheat::effective_depth(d, fheat));
                 }
                 wdirect = mw_wdirect(base as usize, &hist);
             }
@@ -1540,7 +1551,7 @@ fn split(
                     .collect();
                 let keep = wdirect <= 2 * pieces.len();
                 tracing::info!(target: "pliron::sroa",
-                    "movewhole {name} {size} B, {} pieces, {direct} direct ({wdirect} weighted), {nt} touched, accdepths {hist:?}, copydepths {cdepths:?} -> {}",
+                    "movewhole {name} {size} B, {} pieces, {direct} direct ({wdirect} weighted), {nt} touched, heat {fheat}, accdepths {hist:?}, copydepths {cdepths:?} -> {}",
                     pieces.len(), if keep { "whole" } else { "split" });
             }
             if wdirect <= 2 * pieces.len() {
@@ -2836,6 +2847,23 @@ mod tests {
         assert!(mw_wdirect(1024, &[8, 8, 8]) > 2 * 64);
         // A small base weights without disqualifying outright.
         assert_eq!(mw_wdirect(4, &[0, 1, 2]), 1 + 4 + 16);
+    }
+
+    /// `PLIRON_IPOHEAT`: entry heat adds to the access's local loop depth
+    /// before the same weighting. Heat at or below 2 is neutral/warm
+    /// entry-frequency evidence; IPO heat must exceed the first loop crossing
+    /// before it is as disqualifying as exact intra-procedural loop depth.
+    /// Missing heat (0) is the old intra-procedural weighting, and saturation
+    /// cannot wrap the arithmetic.
+    #[test]
+    fn move_whole_heat_weighting() {
+        use crate::ipoheat::effective_depth;
+        assert_eq!(effective_depth(2, 0), 2);
+        assert_eq!(mw_wdirect(1024, &[effective_depth(0, 0)]), 1);
+        assert_eq!(mw_wdirect(1024, &[effective_depth(0, 1)]), 1);
+        assert_eq!(mw_wdirect(1024, &[effective_depth(0, 2)]), 1);
+        assert!(mw_wdirect(1024, &[effective_depth(0, 3)]) > 2 * 64);
+        assert!(mw_wdirect(1024, &[effective_depth(u32::MAX - 1, 4)]) > 2 * 64);
     }
 
     use pliron::builtin::ops::ModuleOp;

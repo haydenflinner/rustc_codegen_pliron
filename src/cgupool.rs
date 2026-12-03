@@ -1492,6 +1492,14 @@ pub(crate) fn iropt_head(
     if pass_enabled("PLIRON_MEMCPYOPT") {
         pt!(prof, cgu, "srcfwd", memcpyopt::run_srcfwd(ctx, st));
     }
+    // `PLIRON_IPOHEAT=1` (opt-in): propagate CGU-local static call
+    // frequency for sroa's movewhole frequency weighting. After the inline
+    // rounds (the graph is mostly final) and immediately before its only
+    // consumer; later devirt can only add edges this run did not see, an
+    // under-estimate in the conservative direction for a profitability input.
+    if env_is("PLIRON_IPOHEAT", "1") {
+        pt!(prof, cgu, "ipoheat", pliron_ir_opt::ipoheat::run(ctx, st));
+    }
     if pass_enabled("PLIRON_SROA") {
         pt!(prof, cgu, "sroa", sroa::run(ctx, st));
         pt!(prof, cgu, "domcheck:sroa", domcheck::run(ctx, st, "sroa"));
