@@ -2,14 +2,19 @@
 //! stepcache key stability across local-crate edits.
 //!
 //! rustc embeds a crate disambiguator (`Cs<base62>_` at a crate-root
-//! path of a v0 mangling) in every crate-local symbol, and it changes
-//! on ANY edit of the crate — including a comment. Keyed verbatim,
-//! that renames every local symbol in every cache key and invalidates
-//! 100% of the disk stepcache on any recompile (measured in
-//! target/hotpatch-report.md: 1 hit / 4003 misses after one comment
-//! line). `Canon` rewrites the disambiguators found in the compiled
-//! function's own mangled name to marker bytes, so keys are stable
-//! across recompiles of the same logical function.
+//! path of a v0 mangling) in every crate-local symbol. The
+//! disambiguator hashes the crate name and `-Cmetadata`, NOT the
+//! content — measured on this toolchain it is byte-stable across
+//! in-place dev-loop edits (comment or body), so it does not itself
+//! invalidate edit recompile keys. But it renames wholesale when the
+//! metadata or crate instance changes (multi-instance workspaces,
+//! `-Cmetadata` flips), and keyed verbatim it is pure noise either
+//! way: it carries no meaning a pipeline step can act on. `Canon`
+//! rewrites the disambiguators found in the compiled function's own
+//! mangled name to marker bytes, so keys name the logical symbol
+//! identity exactly. Proven end-to-end: identical content compiled
+//! under two `-Cmetadata` values (every local symbol renamed) hits
+//! 203/203 with byte-identical objects (target/stepcacheunlock-report.md).
 //!
 //! Why scan `p.fname` for every long `Cs<base62>_`: the local crate's
 //! hash shows up in a function's own mangling in several positions —
@@ -47,8 +52,8 @@
 //!   symbols can never share a canonical form. This holds *whatever*
 //!   patterns are chosen: extraction quality affects hit rate only.
 //! - **Only hashes present in the function's own name strip.** The
-//!   local crate's disambiguator is the only one that renames across
-//!   edits, and `p.fname` is ground truth for it. A plain foreign shim
+//!   local crate's disambiguator is the one that can rename for the
+//!   same logical function, and `p.fname` is ground truth for it. A plain foreign shim
 //!   whose mangling mentions no local types keeps callee hashes
 //!   verbatim — hit-rate loss in a rare case, never wrong.
 //!
@@ -72,8 +77,9 @@ const MIN_DIGITS: usize = 4;
 /// least MIN_DIGITS base62 digits, `_` terminator. Returns them in
 /// order of first occurrence, deduplicated. Positional order is what
 /// makes pattern→marker assignment consistent across recompiles of
-/// the same logical function: edits change the local hash's digits
-/// but not the mangling's structure, so the scan order is stable.
+/// the same logical function: a `-Cmetadata` change rewrites the
+/// hash's digits but not the mangling's structure, so the scan order
+/// is stable.
 fn scan_pats(fname: &str) -> Vec<String> {
     // Cheap gate: only v0 symbols carry this encoding at all. Legacy
     // or bare names scan to empty either way; this documents intent.
