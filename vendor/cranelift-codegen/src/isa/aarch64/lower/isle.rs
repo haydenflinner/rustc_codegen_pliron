@@ -2250,12 +2250,12 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         Imm12::maybe_from_u64(i64::from(off).unsigned_abs())
     }
 
-    /// PLIRON (`PLIRON_AMODEISUB=1`, opt-in): `offset - y` for the `isub`
-    /// amode fold (see `amode` in `inst.isle`), only when the difference
-    /// encodes in the access's addressing mode.
+    /// PLIRON (`PLIRON_AMODEISUB`, default on, `=0` off): `offset - y` for
+    /// the `isub` amode fold (see `amode` in `inst.isle`), only when the
+    /// difference encodes in the access's addressing mode.
     fn amode_isub_offset(&mut self, ty: Type, off: i32, y: i32) -> Option<i32> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_AMODEISUB").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_AMODEISUB").as_deref() != Ok("0")) {
             return None;
         }
         let new = off.checked_sub(y)?;
