@@ -2,8 +2,8 @@
 //! for this whole test binary): `PLIRON_EDGECONST` (constant branch
 //! arguments materialized on their edges), `PLIRON_DUPPARAM` (duplicate
 //! block parameters), `PLIRON_AMODENEG` (negative amode offsets as `sub`),
-//! `PLIRON_MINMAXIMM` (min/max against an immediate), `PLIRON_ARGPARAM`
-//! (entry parameters passed straight on to a call are not copied first).
+//! `PLIRON_ARGPARAM` (entry parameters passed straight on to a call are
+//! not copied first). The min/max immediate shape is upstream 0.136's.
 
 #![cfg(target_arch = "aarch64")]
 
@@ -16,7 +16,7 @@ fn asm(clif: &str) -> String {
     // The knobs are read once per process; every test here wants them on.
     // SAFETY: set before any compile in this binary, by every test alike.
     unsafe {
-        for k in ["PLIRON_EDGECONST", "PLIRON_DUPPARAM", "PLIRON_AMODENEG", "PLIRON_MINMAXIMM", "PLIRON_ARGPARAM"] {
+        for k in ["PLIRON_EDGECONST", "PLIRON_DUPPARAM", "PLIRON_AMODENEG", "PLIRON_ARGPARAM"] {
             std::env::set_var(k, "1");
         }
     }
@@ -139,7 +139,16 @@ block0(v0: i64):
 #[test]
 fn smax_zero_uses_xzr() {
     let a = asm(SMAX);
-    assert!(a.contains("xzr") && !a.contains("movz"), "zero materialized:\n{a}");
+    let cmp_imm = a
+        .lines()
+        .any(|l| l.trim_start().starts_with("cmp x") && l.contains("#0"));
+    let csel_xzr = a
+        .lines()
+        .any(|l| l.trim_start().starts_with("csel x") && l.contains("xzr"));
+    assert!(
+        cmp_imm && csel_xzr && !a.contains("movz"),
+        "want `cmp x?, #0` + `csel ..., xzr`, no zero materialization:\n{a}"
+    );
 }
 
 /// A wrapper passing `(0, a, b, c, d)` on: one parallel move, no scratch

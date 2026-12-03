@@ -72,7 +72,8 @@ block1(v4: i64):
 
 block2(v8: i64):
     v9 = isub v8, v20
-    store notrap v5, v9
+    v12 = iconst.i32 91
+    store notrap v12, v9
     jump block3(v8)
 
 block3(v10: i64):
