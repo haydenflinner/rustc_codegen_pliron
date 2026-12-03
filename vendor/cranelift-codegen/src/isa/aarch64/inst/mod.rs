@@ -119,7 +119,7 @@ pub struct ReturnCallInfo<T> {
 // two-instruction memory-loading remat it replaces.
 fn remat_got() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_REMATGOT").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("PLIRON_REMATGOT").as_deref() == Ok("1"))
 }
 
 fn count_zero_half_words(mut value: u64, num_half_words: u8) -> usize {
