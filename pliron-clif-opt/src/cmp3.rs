@@ -78,16 +78,27 @@ impl Vs {
             Vs::Top => Vs::Top,
             Vs::Bot => Vs::one(k),
             Vs::S(n, mut a) => {
-                if a[..n as usize].contains(&k) {
-                    return self;
+                let n = n as usize;
+                // Four entries do not justify the slice/search/sort
+                // machinery: keep this as straight-line integer work.
+                let mut i = 0;
+                while i < n {
+                    if a[i] == k {
+                        return self;
+                    }
+                    i += 1;
                 }
-                if n as usize == NSET {
+                if n == NSET {
                     return Vs::Top;
                 }
-                a[n as usize] = k;
                 // Keep sorted so equal sets compare equal.
-                a[..n as usize + 1].sort_unstable();
-                Vs::S(n + 1, a)
+                let mut at = n;
+                while at > 0 && a[at - 1] > k {
+                    a[at] = a[at - 1];
+                    at -= 1;
+                }
+                a[at] = k;
+                Vs::S((n + 1) as u8, a)
             }
         }
     }
@@ -220,20 +231,21 @@ fn edge_arg(func: &Function, t: Inst, d: usize, ix: usize) -> Option<Value> {
     a.as_value().map(|v| func.dfg.resolve_aliases(v))
 }
 
-/// Narrow `s` (the set of `a`) by edge `(t, d)`'s own branch test when
-/// it's `brif (icmp cc a, K)`.
-fn narrow(func: &Function, s: Vs, a: Value, t: Inst, d: usize) -> Vs {
-    let Vs::S(..) = s else { return s };
+/// The branch test of edge terminator `t`, as `(cc, compared value, K)`.
+fn edge_test(func: &Function, t: Inst) -> Option<(IntCC, Value, u64)> {
     let InstructionData::Brif { arg, .. } = func.dfg.insts[t] else {
-        return s;
+        return None;
     };
     let c = func.dfg.resolve_aliases(arg);
-    let Some(ci) = func.dfg.value_def(c).inst() else {
-        return s;
-    };
-    let Some((cc, x, k)) = icmp_k(func, ci) else {
-        return s;
-    };
+    let ci = func.dfg.value_def(c).inst()?;
+    icmp_k(func, ci)
+}
+
+/// Narrow `s` (the set of `a`) by an edge's own branch test when it is
+/// `brif (icmp cc a, K)` and `(t, d)` selects the matching arm.
+fn narrow_test(test: Option<(IntCC, Value, u64)>, func: &Function, s: Vs, a: Value, d: usize) -> Vs {
+    let Vs::S(..) = s else { return s };
+    let Some((cc, x, k)) = test else { return s };
     if x != a {
         return s;
     }
@@ -250,6 +262,7 @@ pub(crate) struct Sets {
     idx: FxHashMap<Value, u32>,
     vals: Vec<Value>,
     cur: Vec<Vs>,
+    tests: FxHashMap<(Inst, usize), Option<(IntCC, Value, u64)>>,
 }
 
 impl Sets {
@@ -262,12 +275,23 @@ impl Sets {
         leaf(func, v).unwrap_or(Vs::Top)
     }
 
+    fn narrow(&self, func: &Function, s: Vs, a: Value, t: Inst, d: usize) -> Vs {
+        narrow_test(self.tests.get(&(t, d)).copied().flatten(), func, s, a, d)
+    }
+
     pub(crate) fn build(func: &Function, edges: &Edges) -> Sets {
         let entry = func.layout.entry_block();
+        let mut tests: FxHashMap<(Inst, usize), Option<(IntCC, Value, u64)>> = FxHashMap::default();
+        for es in edges.values() {
+            for &(t, d) in es {
+                tests.entry((t, d)).or_insert_with(|| edge_test(func, t));
+            }
+        }
         let mut s = Sets {
             idx: FxHashMap::default(),
             vals: Vec::new(),
             cur: Vec::new(),
+            tests,
         };
         let mut users: Vec<Vec<u32>> = Vec::new();
         let mut stack: Vec<Value> = Vec::new();
@@ -343,7 +367,7 @@ impl Sets {
                     let Some(a) = edge_arg(func, t, d, ix) else {
                         return Vs::Top;
                     };
-                    acc = acc.join(narrow(func, self.get(func, a), a, t, d));
+                    acc = acc.join(self.narrow(func, self.get(func, a), a, t, d));
                     if acc == Vs::Top {
                         break;
                     }
@@ -711,7 +735,7 @@ fn try_push(
         if reaches(func, a, p) {
             return false;
         }
-        let s = narrow(func, sets.get(func, a), a, t, d);
+        let s = sets.narrow(func, sets.get(func, a), a, t, d);
         if qs.iter().all(|q| decide(q, s, aw).is_some()) {
             score -= nslots - 1;
         } else if let Some(g) = constructor(func, a) {
@@ -743,7 +767,7 @@ fn try_push(
     // Per edge: compute each slot's value before the terminator.
     for (ei, &(t, d)) in es.iter().enumerate() {
         let a = args[ei];
-        let s = narrow(func, sets.get(func, a), a, t, d);
+        let s = sets.narrow(func, sets.get(func, a), a, t, d);
         let first_new = func.dfg.num_insts();
         let mut vals: Vec<Value> = Vec::with_capacity(qrep.len());
         for q in &qrep {

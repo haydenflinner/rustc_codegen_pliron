@@ -268,3 +268,30 @@ fn loop_arg_reads_param() {
     let (f, g, _) = opt(LOOP_ARG_READS_PARAM);
     check2(&f, &g, 2);
 }
+
+/// A monotonically increasing recurrence must not be folded as though its
+/// final exit test were always true. The back edge passes `iv + 1` and the
+/// test itself is `(iv + 1) < 40`; edge narrowing must not reduce the
+/// recurrence below the cap and smuggle the exit arm into the value set.
+const IV_EXIT: &str = "function %t() -> i64 {
+block0:
+    v0 = iconst.i64 0
+    jump block1(v0)
+
+block1(v10: i64):
+    v11 = iconst.i64 1
+    v12 = iadd v10, v11
+    v13 = iconst.i64 40
+    v14 = icmp ult v12, v13
+    brif v14, block1(v12), block2(v12)
+
+block2(v20: i64):
+    return v20
+}";
+
+#[test]
+fn iv_exit_test_not_folded() {
+    let (f, g, _) = opt(IV_EXIT);
+    assert!(g.display().to_string().contains("icmp ult"), "{}", g.display());
+    assert_eq!(run(&f, &[]), run(&g, &[]));
+}
