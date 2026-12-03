@@ -108,6 +108,36 @@ fn nocap_call_receiving_the_root_still_clobbers() {
     assert_eq!(loads(&f), 2, "{}", f.display());
 }
 
+
+// The invoke form must answer the same way as the plain-call form above:
+// its normal destination reads post-call memory, not the pre-call value.
+#[test]
+fn nocap_try_call_receiving_the_root_still_clobbers() {
+    let mut f = parse(
+        "function %f(i64) -> i64 {
+            ss0 = explicit_slot 8
+            sig0 = (i64)
+            fn0 = %g sig0
+
+        block0(v0: i64):
+            v1 = stack_addr.i64 ss0
+            v3 = load.i64 notrap v1
+            try_call fn0(v1), sig0, block2(), [ default: block3(exn0) ]
+
+        block2:
+            v4 = load.i64 notrap v1
+            v5 = iadd v3, v4
+            return v5
+
+        block3(v10: i64) cold:
+            return v10
+        }",
+    );
+    let nocap: FxHashMap<(Inst, u32), u64> = [(calls(&f)[0], 0)].into_iter().map(|k| (k, u64::MAX)).collect();
+    run(&mut f, &nocap);
+    assert_eq!(loads(&f), 2, "{}", f.display());
+}
+
 // A call handed only ss1 leaves ss0's cached value available: the callee
 // holds no lasting alias that could reach it. The trailing `call fn0(v1)`
 // is what makes ss0 an ncc root — and correctly kills it for v6.

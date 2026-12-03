@@ -2434,7 +2434,19 @@ fn transfer(
                         let keep = iso.contains(&r)
                             || (ncc.contains(&r) && !reach.contains(&r))
                             || invs.contains(&(r, o, t));
+                        // The freeze is a derived fact (inline leaf
+                        // resolution, region tags across block merges);
+                        // the handoff is the physical one. A call holding
+                        // a pointer based on the frozen root in a
+                        // write-capable position may write the pointee
+                        // through it — cmp3 `Sets::build`'s join fold,
+                        // where the accumulator slot's own address is the
+                        // callee's sret out-pointer — and when the two
+                        // facts conflict the handoff wins, exactly the
+                        // rule `ncc` already follows and the call-arm
+                        // analogue of `kill`'s `own`.
                         let kreg = !keep
+                            && !reach.contains(&r)
                             && cur.is_some_and(|cur| {
                                 invreg
                                     .get(&(r, o, t))
