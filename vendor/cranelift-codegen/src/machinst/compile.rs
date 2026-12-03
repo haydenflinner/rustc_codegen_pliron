@@ -41,6 +41,14 @@ pub fn compile<B: LowerBackend + TargetIsa>(
         lower.lower(b, ctrl_plane)?
     };
 
+    // PLIRON: Windows `.pdata` unwind lookups need every call's return
+    // address inside the function's `RUNTIME_FUNCTION` — keep a trap byte
+    // after any call that would otherwise sit at the function's end.
+    vcode.keep_tail_trap = matches!(
+        b.triple().operating_system,
+        target_lexicon::OperatingSystem::Windows
+    );
+
     log::debug!(
         "Number of lowered vcode instructions: {}",
         vcode.num_insts()
