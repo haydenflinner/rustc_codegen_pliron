@@ -1062,9 +1062,14 @@ impl<'a> EgraphPass<'a> {
                     // operands, but its hoist is kept too.
                     // `PLIRON_ELABKEEP_C2`: so is a two-plus-instruction
                     // constant's (a bit-test mask licm hoisted).
+                    // `PLIRON_ELABKEEP_SYM`: and a zero-operand symbol
+                    // materialization's (`symbol_value`/`func_addr`/
+                    // `tls_value` — a GOT load per re-materialization,
+                    // never a free remat).
                     if !kept_ops.is_empty()
                         || elaborate::wide_const(ctx.func, inst)
                         || (elaborate::elab_keep_c2_on() && elaborate::const_cost(ctx.func, inst) >= 2)
+                        || elaborate::keep_sym_inst(ctx.func, inst)
                     {
                         self.orig_block.insert(inst, (block, kept_ops));
                     }
