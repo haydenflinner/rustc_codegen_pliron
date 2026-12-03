@@ -433,6 +433,37 @@ pub trait MachInst: Clone + Debug {
         None
     }
 
+    /// PLIRON XZRFOLD: whether this instruction is a single-instruction
+    /// integer-zero materialization whose result register the emission
+    /// sweep may drop once every read of it has been rewritten to the
+    /// architectural zero register (`orr xN, xzr, xzr` / `movz xN, #0`
+    /// on aarch64). Any width: a 32-bit zero-def still leaves the whole
+    /// 64-bit register zero on targets where the zero register reads as
+    /// either width. Conservative default.
+    fn pliron_zero_def(&self) -> bool {
+        false
+    }
+
+    /// PLIRON XZRFOLD: the architectural integer zero register, if the
+    /// target has one usable as the data operand of a plain integer
+    /// store (aarch64 xzr). `None` where no such register exists (x64):
+    /// the zero-store fold does not apply.
+    fn pliron_zero_reg() -> Option<PReg> {
+        None
+    }
+
+    /// PLIRON XZRFOLD: the data-operand register(s) of a plain integer
+    /// store — one for `str`, two for `stp` — or `None` for anything
+    /// else. Only forms whose data operand may be the architectural
+    /// zero register with unchanged semantics: no atomics, no
+    /// writeback/pre/post-index forms, no FP/vector stores. The value
+    /// substitution is bit-exact (zero for zero), so memory flags do
+    /// not affect validity. Post-regalloc scan use: the vreg(s) in the
+    /// data fields, matched against operand vregs.
+    fn pliron_int_store_data(&self) -> Option<(Reg, Option<Reg>)> {
+        None
+    }
+
     /// Generate a store of an immediate 64-bit integer to a register. Used by
     /// the control plane to generate random instructions.
     fn gen_imm_u64(_value: u64, _dst: Writable<Reg>) -> Option<Self> {

@@ -1142,6 +1142,372 @@ impl<I: VCodeInst> VCode<I> {
         Some(out)
     }
 
+    /// PLIRON XZRFOLD (`PLIRON_XZRFOLD=0` off, default on): fold stores
+    /// of a materialized zero into direct zero-register stores, and drop
+    /// the materialization. Post-alloc scan in the `reload_cse` shape
+    /// (blocks in vcode order, edits interleaved by program point, inst
+    /// operands zipped with their allocations): track each preg whose
+    /// in-block def is a zero materialization (`pliron_zero_def` —
+    /// aarch64 `orr xN, xzr, xzr` / `movz xN, #0`); the preg provably
+    /// holds integer zero until its next write. If every read of the
+    /// preg in that window is a foldable store — an edit move to a
+    /// spill slot (the edge-copy storm shape: the store is emitted from
+    /// the edit as `str xN, [sp]`, and rewriting the edit's source to
+    /// the zero register makes it `str xzr, [sp]`) or the data operand
+    /// of a plain integer store inst (`pliron_int_store_data`) — then
+    /// the materialization itself is dead and skipped at emission. A
+    /// chain with no reads at all before the preg's rewrite is a plain
+    /// dead materialization and skipped the same way. Anything else
+    /// (register moves, ALU uses, calls, address operands, block end)
+    /// poisons the chain: nothing is rewritten. The substitution is
+    /// bit-exact — the stored value is zero either way — so memory
+    /// flags do not matter, but the ISA hook never matches atomic,
+    /// writeback or FP/vector store forms in the first place.
+    ///
+    /// Soundness notes: chains never cross block boundaries, so the
+    /// emission order's deviations from vcode order (placement,
+    /// EDGEHOIST's edit motion, TAILDUP's replay) cannot move a use
+    /// ahead of the def — both are stream insts or same-block edits,
+    /// and stream defs always precede the terminator the edits attach
+    /// to. Bails out entirely with debug value labels (same as
+    /// reload_cse): the dropped materialization would read as garbage
+    /// in a debugger. Linear: one operand/edit pass per function.
+    ///
+    /// Returns `(zskip, zuses, zedits)`: inst indices whose emission is
+    /// skipped, `(inst, operand-ordinal)` stream-store data uses to
+    /// rewrite to the zero register inside `apply_allocs`, and edit
+    /// indices whose `from` becomes the zero register's allocation.
+    pub(crate) fn xzr_fold_scan(
+        &self,
+        ra: &regalloc2::Output,
+    ) -> (
+        Vec<bool>,
+        crate::FxHashSet<(u32, u32)>,
+        crate::FxHashSet<u32>,
+    ) {
+        let empty = || {
+            (
+                Vec::new(),
+                crate::FxHashSet::default(),
+                crate::FxHashSet::default(),
+            )
+        };
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_XZRFOLD").as_deref() != Ok("0")) {
+            return empty();
+        }
+        // Debug value labels are deliberately NOT a bail condition:
+        // codegen must be identical with and without `-g` (the debuginfo
+        // stanza checks it), and the fold is value-preserving — the
+        // vreg-to-location mapping regalloc computed is untouched, so
+        // locations stay accurate except for the narrow window in which a
+        // label-tracked user variable IS the constant zero sitting in the
+        // materialization preg (a debugger would read the preg before the
+        // zero was stored). Same tradeoff the inst-skipping peepholes
+        // already make: correctness of the machine never depends on the
+        // labels.
+        if I::pliron_zero_reg().is_none() {
+            return empty();
+        }
+
+        // Preg liveness, for chain termination at block ends. A chain
+        // still open at the end of its block means the preg physically
+        // holds zero there; the fold is exact iff no successor reads the
+        // preg before rewriting it — and because inter-block value flow
+        // at the machine level is purely physical, *any* upward-exposed
+        // read of the preg downstream is a read of that zero, whatever
+        // vreg it belongs to. Standard backward dataflow over per-block
+        // upward-exposed-use / written-anywhere sets, iterated to a
+        // fixpoint; pass-throughs need no explicit handling because
+        // `liveout - def` propagates through blocks that never mention
+        // the preg. Invisible events are safe by direction: a missed
+        // write (prologue/epilogue fiddling) only grows liveness, which
+        // only refuses folds. Anything that would read a preg outside
+        // the operand/edit model would be unsound for every other
+        // consumer of `inst_clobbers`/operand scanning too.
+        let nb = self.num_blocks();
+        let mut usebefore: Vec<PRegSet> = Vec::with_capacity(nb);
+        let mut defset: Vec<PRegSet> = Vec::with_capacity(nb);
+        for b in 0..nb {
+            let mut useb = PRegSet::empty();
+            let mut def = PRegSet::empty();
+            // A read of a preg with no earlier write in the block is
+            // upward-exposed: it may observe a value that flows in.
+            macro_rules! use_of {
+                ($a:expr) => {
+                    if let Some(p) = $a {
+                        if !def.contains(p) {
+                            useb = useb.with(p);
+                        }
+                    }
+                };
+            }
+            let r = self.block_ranges.get(b);
+            let mut e = ra
+                .edits
+                .partition_point(|&(p, _)| p < ProgPoint::before(InsnIndex::new(r.start)));
+            for i in r.clone() {
+                let ii = InsnIndex::new(i);
+                macro_rules! edit {
+                    ($ei:expr) => {
+                        let Edit::Move { from, to } = ra.edits[$ei].1;
+                        if from != to {
+                            use_of!(from.as_reg());
+                            if let Some(tp) = to.as_reg() {
+                                def = def.with(tp);
+                            }
+                        }
+                    };
+                }
+                while e < ra.edits.len() && ra.edits[e].0 <= ProgPoint::before(ii) {
+                    edit!(e);
+                    e += 1;
+                }
+                for (op, a) in self.operands[self.operand_ranges.get(i)]
+                    .iter()
+                    .zip(ra.inst_allocs(ii))
+                {
+                    if op.kind() == OperandKind::Use {
+                        use_of!(a.as_reg());
+                    }
+                }
+                // Clobbers (and defs below) are writes, which take
+                // effect after the inst's uses are read — order them
+                // after the use scan so a use of a live-in preg in a
+                // clobbering inst (a call arg) still counts as
+                // upward-exposed.
+                for p in self.inst_clobbers(ii) {
+                    def = def.with(p);
+                }
+                for (op, a) in self.operands[self.operand_ranges.get(i)]
+                    .iter()
+                    .zip(ra.inst_allocs(ii))
+                {
+                    if op.kind() == OperandKind::Def {
+                        if let Some(p) = a.as_reg() {
+                            def = def.with(p);
+                        }
+                    }
+                }
+                while e < ra.edits.len() && ra.edits[e].0 <= ProgPoint::after(ii) {
+                    edit!(e);
+                    e += 1;
+                }
+            }
+            usebefore.push(useb);
+            defset.push(def);
+        }
+        // Backward fixpoint: liveout[b] = union of livein[succs];
+        // livein[b] = usebefore[b] | (liveout[b] - defset[b]).
+        let mut livein = usebefore.clone();
+        let mut liveout: Vec<PRegSet> = vec![PRegSet::empty(); nb];
+        let mut converged = false;
+        for _ in 0..64 {
+            let mut changed = false;
+            for b in (0..nb).rev() {
+                let mut out = PRegSet::empty();
+                let range = self.block_succ_range.get(b);
+                for &s in &self.block_succs[range] {
+                    if s.index() < nb {
+                        out.union_from(livein[s.index()]);
+                    }
+                }
+                // livein[b] = usebefore[b] | (out - defset[b])
+                let mut inn = usebefore[b];
+                for p in out {
+                    if !defset[b].contains(p) {
+                        inn = inn.with(p);
+                    }
+                }
+                if inn != livein[b] || out != liveout[b] {
+                    livein[b] = inn;
+                    liveout[b] = out;
+                    changed = true;
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return empty();
+        }
+
+        let mut zskip = vec![false; self.insts.len()];
+        let mut zuses = crate::FxHashSet::default();
+        let mut zedits = crate::FxHashSet::default();
+        let mut any = false;
+
+        enum UseRef {
+            Stream(u32, u32),
+            Edit(u32),
+        }
+        struct Chain {
+            def: u32,
+            uses: Vec<UseRef>,
+            bad: bool,
+        }
+
+        for b in 0..self.num_blocks() {
+            let mut chains: crate::FxHashMap<PReg, Chain> = crate::FxHashMap::default();
+            // Finish a chain at the end of its window (the preg's next
+            // write). A clean chain folds: the def is skipped even with
+            // no uses at all (a dead materialization). Chains still open
+            // at a block boundary are simply dropped: the preg may be
+            // live-out with unseen readers.
+            macro_rules! finish {
+                ($c:expr) => {
+                    let c: Chain = $c;
+                    if !c.bad {
+                        zskip[c.def as usize] = true;
+                        any = true;
+                        for u in c.uses {
+                            match u {
+                                UseRef::Stream(ii, ord) => {
+                                    zuses.insert((ii, ord));
+                                }
+                                UseRef::Edit(e) => {
+                                    zedits.insert(e);
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            macro_rules! clobber {
+                ($p:expr) => {
+                    if let Some(c) = chains.remove(&$p) {
+                        finish!(c);
+                    }
+                };
+            }
+
+            let r = self.block_ranges.get(b);
+            let mut e = ra
+                .edits
+                .partition_point(|&(p, _)| p < ProgPoint::before(InsnIndex::new(r.start)));
+            for i in r.clone() {
+                let ii = InsnIndex::new(i);
+                // Edits before (then after) this inst, in progpoint
+                // order. A move reads `from` before writing `to`.
+                macro_rules! edit {
+                    ($ei:expr) => {
+                        let Edit::Move { from, to } = ra.edits[$ei].1;
+                        if from != to {
+                            if let Some(fp) = from.as_reg() {
+                                if let Some(c) = chains.get_mut(&fp) {
+                                    if to.as_stack().is_some() {
+                                        c.uses.push(UseRef::Edit($ei as u32));
+                                    } else {
+                                        c.bad = true;
+                                    }
+                                }
+                            }
+                            if let Some(tp) = to.as_reg() {
+                                clobber!(tp);
+                            }
+                        }
+                    };
+                }
+                while e < ra.edits.len() && ra.edits[e].0 <= ProgPoint::before(ii) {
+                    edit!(e);
+                    e += 1;
+                }
+                let ops = &self.operands[self.operand_ranges.get(i)];
+                let allocs = ra.inst_allocs(ii);
+                // Uses first: an inst reads its uses before writing
+                // defs, and regalloc never shares a preg between an
+                // early def and a use of the same inst.
+                let data = self.insts[i].pliron_int_store_data();
+                for (k, (op, a)) in ops.iter().zip(allocs).enumerate() {
+                    if op.kind() != OperandKind::Use {
+                        continue;
+                    }
+                    let Some(p) = a.as_reg() else { continue };
+                    let Some(c) = chains.get_mut(&p) else { continue };
+                    // Foldable only as the data operand of a plain
+                    // integer store, unambiguous: the store's data vreg
+                    // must be this operand's vreg, and no other use
+                    // operand of the inst may share it (a `str xN,
+                    // [xN]` shape — the address position must never
+                    // take the zero register, where reg 31 reads as
+                    // sp).
+                    let foldable = match (c.bad, data) {
+                        (false, Some((d1, d2))) => {
+                            let dv = op.vreg();
+                            let is_data = Reg::from_virtual_reg(dv) == d1
+                                || d2.is_some_and(|d2| Reg::from_virtual_reg(dv) == d2);
+                            is_data && {
+                                let mut n = 0;
+                                for op2 in ops.iter() {
+                                    if op2.kind() == OperandKind::Use && op2.vreg() == dv {
+                                        n += 1;
+                                    }
+                                }
+                                n == 1
+                            }
+                        }
+                        _ => false,
+                    };
+                    if foldable {
+                        c.uses.push(UseRef::Stream(i as u32, k as u32));
+                    } else {
+                        c.bad = true;
+                    }
+                }
+                // Uses are read before the inst's clobbers/defs take
+                // effect, so clobber processing comes after the use
+                // scan above: a call whose fixed-use arg sits in a
+                // chained preg must poison the chain before the call's
+                // clobber would finalize it as dead.
+                for p in self.inst_clobbers(ii) {
+                    clobber!(p);
+                }
+                let mut zero_def_preg = None;
+                for (op, a) in ops.iter().zip(allocs) {
+                    if op.kind() != OperandKind::Def {
+                        continue;
+                    }
+                    if let Some(p) = a.as_reg() {
+                        clobber!(p);
+                        if self.insts[i].pliron_zero_def() {
+                            zero_def_preg = Some(p);
+                        }
+                    }
+                }
+                if let Some(p) = zero_def_preg {
+                    chains.insert(
+                        p,
+                        Chain {
+                            def: i as u32,
+                            uses: Vec::new(),
+                            bad: false,
+                        },
+                    );
+                }
+                while e < ra.edits.len() && ra.edits[e].0 <= ProgPoint::after(ii) {
+                    edit!(e);
+                    e += 1;
+                }
+            }
+            // Block end: a chain still open means the preg physically
+            // holds zero there. It folds iff the preg is not live-out —
+            // no successor reads it before rewriting it, so the zero is
+            // unobservable. Live-out (or unknown) chains are dropped.
+            for (p, c) in chains {
+                if !liveout[b].contains(p) {
+                    finish!(c);
+                }
+            }
+        }
+
+        if !any {
+            return empty();
+        }
+        (zskip, zuses, zedits)
+    }
+
     /// PLIRON: `reload_pre` repeated while it moves something, up to
     /// `PLIRON_RELOADPRE_ROUNDS` (default 3) times: a reload moved into a
     /// preheader that is itself in a loop can move again.
@@ -2006,6 +2372,30 @@ impl<I: VCodeInst> VCode<I> {
             }
             None => regalloc,
         };
+        // PLIRON XZRFOLD: scan zero-def chains against the final edit
+        // list, then rewrite the foldable edit sources to the zero
+        // register's allocation (a clone, like reload_cse's). `zskip`
+        // drops the dead materializations at emission; `zuses` rewrites
+        // stream-store data operands inside `apply_allocs`.
+        let (zskip, zuses, zedits) = self.xzr_fold_scan(regalloc);
+        let zreg = I::pliron_zero_reg();
+        let pre_out_xzr;
+        let regalloc = if !zedits.is_empty() {
+            let mut out = regalloc.clone();
+            if let Some(zr) = zreg {
+                let zalloc = Allocation::reg(zr);
+                for (ei, (_, ed)) in out.edits.iter_mut().enumerate() {
+                    if zedits.contains(&(ei as u32)) {
+                        let Edit::Move { from, .. } = ed;
+                        *from = zalloc;
+                    }
+                }
+            }
+            pre_out_xzr = out;
+            &pre_out_xzr
+        } else {
+            regalloc
+        };
         let mut buffer = MachBuffer::new();
         // PLIRON: `PLIRON_PLACE_PHASE` (measurement aid, 0 = off).
         let phase = super::pliron_place_phase();
@@ -2403,6 +2793,12 @@ impl<I: VCodeInst> VCode<I> {
             _ => Default::default(),
         };
         let mut squashed = vec![false; self.insts.len()];
+        // PLIRON XZRFOLD: dead zero materializations ride the same
+        // skip path as pair-fusion victims — squashing keeps the
+        // inst-level peepholes from matching them as producers.
+        for (i, z) in zskip.iter().enumerate() {
+            squashed[i] = *z;
+        }
         let mut applied = vec![false; self.insts.len()];
 
         if !self.debug_value_labels.is_empty() {
@@ -3470,12 +3866,29 @@ impl<I: VCodeInst> VCode<I> {
                 let mut allocs = regalloc.inst_allocs(iix).iter();
                 let (mut uses, mut defs): (SmallVec<[Reg; 4]>, SmallVec<[Reg; 4]>) =
                     (smallvec![], smallvec![]);
+                // PLIRON XZRFOLD: ordinal of the operand the visitor is
+                // invoked for — the same sequence `xzr_fold_scan`
+                // enumerated — so a marked stream-store data use takes
+                // the architectural zero register instead of its
+                // allocation (the operand is still yielded and still
+                // consumes its allocation entry; only the written value
+                // changes).
+                let mut zord = 0u32;
                 insts[iix.index()].get_operands(
                     &mut |reg: &mut Reg, constraint, kind, _pos| {
                         let alloc =
                             allocs.next().expect("enough allocations for all operands");
+                        let this_ord = zord;
+                        zord += 1;
 
-                        if let Some(alloc) = alloc.as_reg() {
+                        if !zuses.is_empty()
+                            && zuses.contains(&(iix.index() as u32, this_ord))
+                            && kind == OperandKind::Use
+                        {
+                            if let Some(zr) = zreg {
+                                *reg = Reg::from(zr);
+                            }
+                        } else if let Some(alloc) = alloc.as_reg() {
                             let alloc: Reg = alloc.into();
                             if let OperandConstraint::FixedReg(rreg) = constraint {
                                 debug_assert_eq!(Reg::from(rreg), alloc);
