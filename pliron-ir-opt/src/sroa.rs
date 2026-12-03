@@ -257,6 +257,17 @@ fn sroa_pine() -> bool {
 thread_local! {
     /// `Some(on)` overrides the environment, `None` reads it (tests).
     static TEST_PINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// `Some(on)` overrides the environment, `None` reads it (tests).
+    static TEST_PERSLICE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `PLIRON_SROA_PERSLICE=1` (opt-in): per-slice passthrough discrimination —
+/// a slice whose SSA values would only ever round-trip memory->SSA->memory
+/// stays memory-resident even when sibling slices promote. See `split`.
+fn sroa_perslice() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::env_is("PLIRON_SROA_PERSLICE", "1"));
+    TEST_PERSLICE.with(|c| c.get()).unwrap_or(*ON)
 }
 
 /// A direct call to `core::ptr`'s drop glue (`drop_glue`/`drop_in_place`,
@@ -1239,7 +1250,11 @@ fn split(
     alloca: Ptr<Operation>,
     made: &mut Vec<Ptr<Operation>>,
     cfg_dirty: &mut bool,
-    loopdepths: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>,
+    #[allow(clippy::type_complexity)]
+    loopdepths: &mut Option<(
+        crate::domcheck::Dom,
+        FxHashMap<Ptr<BasicBlock>, u32>,
+    )>,
 ) -> bool {
     let a = alloca.deref(ctx).get_result(ctx, 0);
     let Some(&(size, align)) = st.allocas.get(a) else {
@@ -1527,11 +1542,11 @@ fn split(
             if base > 1 || cwmode > 0 || pliron_cfg::tracing_on() {
                 let fop = alloca_fn(ctx, alloca);
                 if loopdepths.is_none() {
-                    *loopdepths = Some(
-                        crate::domcheck::Dom::new(ctx, st, fop)
-                            .map(|d| d.loop_depths(ctx, st))
-                            .unwrap_or_default(),
-                    );
+                    *loopdepths = crate::domcheck::Dom::new(ctx, st, fop)
+                        .map(|d| {
+                            let ld = d.loop_depths(ctx, st);
+                            (d, ld)
+                        });
                 }
                 // `PLIRON_IPOHEAT=1` (opt-in): entry heat propagated over
                 // the CGU-local direct call graph adds to the access's own
@@ -1543,7 +1558,7 @@ fn split(
                 // `PLIRON_SROA_MWLW=1` remains
                 // the exact unweighted control because this block is skipped.
                 fheat = st.fnheat.get(&fop).copied().unwrap_or(0);
-                let ld = loopdepths.as_ref().unwrap();
+                let ld = &loopdepths.as_ref().unwrap().1;
                 let depth_of = |x: &Access| {
                     x.op
                         .deref(ctx)
@@ -1754,6 +1769,247 @@ fn split(
         eprintln!("SROADBG size={size} acc={} slices={}", kinds.join(" "), sls.join(" "));
     }
 
+    // `PLIRON_SROA_PERSLICE=1` (opt-in): per-slice passthrough discrimination.
+    // The whole-alloca rules above decide whether the aggregate splits at all;
+    // this decides *which slices* of it promote. A slice whose values never
+    // feed computation — every read is a copy-out or a direct load whose
+    // result is only ever stored back into memory — gains nothing from SSA:
+    // promoted, its value rides block params across every merge between the
+    // write and the reconstitution store (regex-syntax pop_group's GroupState
+    // threaded 27 of 28 fields through one merge purely to store them back;
+    // the mov-xzr/spill storm of target/zeromat-report.md), while memory is
+    // the natural merge point and the reconstitution stays copypair-
+    // vectorizable memory-to-memory traffic. A slice is passthrough when:
+    //   - it is neither pinned nor bad (pinned/flow slices keep the existing
+    //     pin_a rules — v1 does not touch the sync machinery);
+    //   - every direct load overlapping it exactly covers it and its result's
+    //     uses are all store-value operands (any arithmetic, compare, cast,
+    //     call or address use is computation);
+    //   - every direct store overlapping it exactly covers it (a subint store
+    //     is a read-modify-write — the read half is computation);
+    //   - its accesses span more than one block (same-block write->read
+    //     forwards cleanly in SSA — memory would be pure loss);
+    //   - no access overlapping it sits inside a natural loop (raw
+    //     intraprocedural depth, NOT ipoheat-effective: the hot merge-crossing
+    //     construction functions like pop_group are loop-free callees, and a
+    //     hot copy-out would pay a memory round trip per iteration against a
+    //     loop-invariant SSA value).
+    // Copies, memsets and escape copies are memory-bound in both worlds and
+    // don't discriminate either way. Passthrough slices share one span alloca
+    // (contiguity keeps the reconstitution copies vectorizable; the object is
+    // escape_copies-protected so a later round can't re-split it).
+    let mut keepmem = vec![false; sl.len()];
+    if sroa_perslice() && st.target.has_regalloc() {
+        for (i, s) in sl.iter().enumerate() {
+            keepmem[i] = !s.pinned && !bad[i];
+        }
+        let mut firstb: Vec<Option<Ptr<BasicBlock>>> = vec![None; sl.len()];
+        let mut multi = vec![false; sl.len()];
+        let mut writes: Vec<Vec<Ptr<Operation>>> = vec![Vec::new(); sl.len()];
+        let mut reads: Vec<Vec<Ptr<Operation>>> = vec![Vec::new(); sl.len()];
+        for x in &acc {
+            if x.flow || matches!(x.kind, Kind::Flow { .. } | Kind::Pin { .. }) {
+                continue;
+            }
+            let (xoff, xn) = match x.kind {
+                Kind::Load | Kind::Store => (
+                    x.off,
+                    access_ty(ctx, x).map(|t| size_align(ctx, t).0).unwrap_or(0),
+                ),
+                Kind::Copy { n, .. } | Kind::Set { n, .. } => (x.off, n),
+                // An escape copy reads the whole object into a fresh temp.
+                Kind::Escape { .. } => (0, size),
+                // Skipped by the guard above; zero width never overlaps.
+                Kind::Pin { .. } | Kind::Flow { .. } => (x.off, 0),
+            };
+            let b = x.op.deref(ctx).get_parent_block();
+            for (i, s) in sl.iter().enumerate() {
+                if !keepmem[i] || !(xoff < s.off + s.size && s.off < xoff + xn) {
+                    continue;
+                }
+                match (firstb[i], b) {
+                    (None, b) => firstb[i] = b,
+                    (Some(b0), b) if Some(b0) != b => multi[i] = true,
+                    _ => {}
+                }
+                match x.kind {
+                    Kind::Store | Kind::Set { .. } => writes[i].push(x.op),
+                    Kind::Copy { dst: true, .. } => writes[i].push(x.op),
+                    Kind::Load => reads[i].push(x.op),
+                    Kind::Copy { dst: false, .. } | Kind::Escape { .. } => reads[i].push(x.op),
+                    _ => {}
+                }
+                match x.kind {
+                    Kind::Load => {
+                        if x.off != s.off || xn != s.size {
+                            keepmem[i] = false;
+                            continue;
+                        }
+                        let r = x.op.deref(ctx).get_result(ctx, 0);
+                        let passthrough = r
+                            .uses_iter(ctx)
+                            .all(|u| Operation::is_op::<StoreOp>(u.user_op(), ctx) && u.find_index(ctx) == 0);
+                        if !passthrough {
+                            keepmem[i] = false;
+                        }
+                    }
+                    Kind::Store => {
+                        if x.off != s.off || xn != s.size {
+                            keepmem[i] = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for i in 0..sl.len() {
+            if !multi[i] {
+                keepmem[i] = false;
+            }
+        }
+        // Hot guard: any access inside a natural loop disqualifies. Computed
+        // only when a candidate survives — one memoized domtree per function.
+        if keepmem.iter().any(|&k| k) {
+            let fop = alloca_fn(ctx, alloca);
+            if loopdepths.is_none() {
+                *loopdepths = crate::domcheck::Dom::new(ctx, st, fop)
+                    .map(|d| {
+                        let ld = d.loop_depths(ctx, st);
+                        (d, ld)
+                    });
+            }
+            let ld = &loopdepths.as_ref().unwrap().1;
+            for x in &acc {
+                if x.flow || matches!(x.kind, Kind::Flow { .. } | Kind::Pin { .. }) {
+                    continue;
+                }
+                let d = x
+                    .op
+                    .deref(ctx)
+                    .get_parent_block()
+                    .and_then(|b| ld.get(&b).copied())
+                    .unwrap_or(0);
+                // `PLIRON_SROA_PERSLICE_IPO` (default on): fold IPO entry
+                // heat into the depth — a loop-free constructor invoked
+                // once per parse character is hot even though every block
+                // is depth 0 intraprocedurally. `=0` is the raw-depth
+                // experiment.
+                let hot = if !crate::env_is("PLIRON_SROA_PERSLICE_IPO", "0") {
+                    let fheat = st.fnheat.get(&fop).copied().unwrap_or(0);
+                    crate::ipoheat::effective_depth(d, fheat) > 0
+                } else {
+                    d > 0
+                };
+                if !hot {
+                    continue;
+                }
+                let (xoff, xn) = match x.kind {
+                    Kind::Load | Kind::Store => (
+                        x.off,
+                        access_ty(ctx, x).map(|t| size_align(ctx, t).0).unwrap_or(0),
+                    ),
+                    Kind::Copy { n, .. } | Kind::Set { n, .. } => (x.off, n),
+                    Kind::Escape { .. } => (0, size),
+                    Kind::Pin { .. } | Kind::Flow { .. } => (x.off, 0),
+                };
+                for (i, s) in sl.iter().enumerate() {
+                    if xoff < s.off + s.size && s.off < xoff + xn {
+                        keepmem[i] = false;
+                    }
+                }
+            }
+        }
+        // Never written at all: every read is undefined bytes. In SSA an
+        // undef costs nothing (it materializes at the use, and with no
+        // definition anywhere there is nothing to thread through a merge);
+        // memory-resident it is a real load of uninitialised stack plus the
+        // store — strictly worse in every shape.
+        for i in 0..sl.len() {
+            if writes[i].is_empty() && !reads[i].is_empty() {
+                keepmem[i] = false;
+            }
+        }
+        // No-threading test: a slice with exactly one write whose op
+        // dominates every read has a single SSA definition reaching all
+        // uses — no merge ever threads it, SSA forwarding is free and
+        // memory residence is pure cost (the constructor shape: one memset
+        // or one copy-in, straight-line reads below it). Everything else —
+        // writes on several paths, a conditional write the reads escape, a
+        // read of never-written state merging write with undef — is the
+        // population whose SSA values ride block params.
+        if keepmem.iter().any(|&k| k) {
+            let fop = alloca_fn(ctx, alloca);
+            if loopdepths.is_none() {
+                *loopdepths = crate::domcheck::Dom::new(ctx, st, fop)
+                    .map(|d| {
+                        let ld = d.loop_depths(ctx, st);
+                        (d, ld)
+                    });
+            }
+            if let Some((dom, _)) = loopdepths.as_ref() {
+                let op_dom = |a: Ptr<Operation>, b: Ptr<Operation>| {
+                    if a == b {
+                        return false;
+                    }
+                    let (Some(ab), Some(bb)) = (
+                        a.deref(ctx).get_parent_block(),
+                        b.deref(ctx).get_parent_block(),
+                    ) else {
+                        return false;
+                    };
+                    if ab == bb {
+                        let mut cur = a.get_next(ctx);
+                        while let Some(op) = cur {
+                            if op == b {
+                                return true;
+                            }
+                            cur = op.get_next(ctx);
+                        }
+                        return false;
+                    }
+                    dom.dominates(ab, bb)
+                };
+                for (i, ws) in writes.iter().enumerate() {
+                    if !keepmem[i] || ws.len() != 1 {
+                        continue;
+                    }
+                    let w = ws[0];
+                    if reads[i].iter().all(|&r| op_dom(w, r)) {
+                        keepmem[i] = false;
+                    }
+                }
+            }
+        }
+        // Every slice passthrough: the split would expand each copy into
+        // per-slice load/store pairs for zero promoted slices — pure static
+        // loss against the original memcpy. The aggregate stays whole.
+        if keepmem.iter().all(|&k| k) {
+            return refuse(st, a, "perslice (all passthrough)");
+        }
+        if pliron_cfg::tracing_on()
+            && keepmem.iter().any(|&k| k)
+            && tracing::enabled!(target: "pliron::sroa", tracing::Level::INFO)
+        {
+            let fop = alloca_fn(ctx, alloca);
+            let name = st
+                .funcs
+                .iter()
+                .find(|(_, f)| f.op == fop)
+                .map(|(n, _)| n.as_str())
+                .unwrap_or("?");
+            let km: Vec<u64> = sl
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keepmem[*i])
+                .map(|(_, s)| s.off)
+                .collect();
+            tracing::info!(target: "pliron::sroa",
+                "perslice {name} {size} B, {} slices, {} memory-resident at {km:?}",
+                sl.len(),
+                km.len());
+        }
+    }
+
     let count = alloca.deref(ctx).get_operand(ctx, 0);
     let i8t: TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
     // `PLIRON_LTUNDEF=1`: the parent's `llvm.lifetime` markers also bound
@@ -1835,12 +2091,46 @@ fn split(
     } else {
         None
     };
+    // The passthrough span: one memory object covering every keepmem slice,
+    // so adjacent reconstitution traffic stays contiguous (copypair can
+    // widen it). `pt_lo` rounds down to the alloca's own alignment, keeping
+    // each slice's relative offset — and so its effective alignment — what
+    // it was in the original object.
+    let (mut pt_lo, mut pt_hi) = (u64::MAX, 0u64);
+    for (i, s) in sl.iter().enumerate() {
+        if keepmem[i] {
+            pt_lo = pt_lo.min(s.off);
+            pt_hi = pt_hi.max(s.off + s.size);
+        }
+    }
+    if pt_lo < pt_hi && align.is_power_of_two() {
+        pt_lo &= !(align - 1);
+    }
+    let pt_a = if pt_lo < pt_hi {
+        let arr = ArrayType::get(ctx, i8t, pt_hi - pt_lo).into();
+        let op = AllocaOp::new(ctx, arr, count, 0).get_operation();
+        op.insert_before(ctx, alloca);
+        made.push(op);
+        let v = op.deref(ctx).get_result(ctx, 0);
+        st.allocas.insert(v, (pt_hi - pt_lo, align.max(1)));
+        // Memory-resident by design: a later round re-splitting it would
+        // undo the discrimination (a small enough span is trivially
+        // promotable).
+        st.escape_copies.insert(v);
+        inherit_markers(ctx, st, a, v);
+        Some(v)
+    } else {
+        None
+    };
     let new: Vec<Value> = sl
         .iter()
         .enumerate()
         .map(|(i, s)| {
             if s.pinned && !syncable[i] {
                 return ptr_plus(ctx, st, pin_a.unwrap(), s.off - pin_lo, alloca);
+            }
+            if keepmem[i] {
+                return ptr_plus(ctx, st, pt_a.unwrap(), s.off - pt_lo, alloca);
             }
             let arr = ArrayType::get(ctx, i8t, s.size).into();
             let op = AllocaOp::new(ctx, arr, count, 0).get_operation();
@@ -3044,6 +3334,187 @@ mod tests {
         let st = &mut State::default();
         let (a, m) = lt_fixture(&input, st, ctx);
         assert!(!lt_marker_bounded(ctx, st, &mut None, a, m));
+    }
+
+    /// `PLIRON_SROA_PERSLICE`: in a split aggregate, a field whose reads
+    /// only ever feed stores back to memory (plus the bytes only a
+    /// memset/copy ever touch) stays memory-resident in the shared span
+    /// object, while a computed sibling field promotes. Without the
+    /// discrimination every slice promotes.
+    #[test]
+    fn perslice_passthrough_stays_memory() {
+        // Zero-init memset in entry, field stores in entry/bb1, whole-copy
+        // out in bb2; field0's load feeds a compare (computation), field1's
+        // load feeds only a store to memory (passthrough).
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void () variadic = false> [] {
+          ^entry():
+            c32 = llvm.constant <builtin.integer <32: i64>> : builtin.integer i64;
+            zero = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+            p = llvm.alloca [builtin.integer i8 x c32] : llvm.ptr (0);
+            dst = llvm.alloca [builtin.integer i8 x c32] : llvm.ptr (0);
+            v = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+            ms = llvm.call_intrinsic @"llvm.memset" (p, zero, c32) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+            llvm.store *p <- v;
+            llvm.br ^bb1()
+          ^bb1():
+            eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            p8 = llvm.gep <builtin.integer i8> (p, eight)[OperandIdx(1)] : llvm.ptr (0);
+            llvm.store *p8 <- v;
+            llvm.br ^bb2()
+          ^bb2():
+            mc = llvm.call_intrinsic @"llvm.memcpy" (dst, p, c32) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+            r0 = llvm.load p : builtin.integer i64;
+            cmp0 = llvm.icmp r0 <EQ> v : builtin.integer i8;
+            p8b = llvm.gep <builtin.integer i8> (p, eight)[OperandIdx(1)] : llvm.ptr (0);
+            r1 = llvm.load p8b : builtin.integer i64;
+            llvm.store *dst <- r1;
+            llvm.return
+          }
+        }
+        "#;
+        let build = |st: &mut State, ctx: &mut Context| {
+            let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect("parse");
+            let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+            let f = blocks(ctx, mop.get_operation())
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+                .unwrap();
+            let mut allocs = Vec::new();
+            for b in blocks(ctx, f) {
+                for o in ops(ctx, b) {
+                    if Operation::is_op::<AllocaOp>(o, ctx) {
+                        st.allocas.insert(o.deref(ctx).get_result(ctx, 0), (32, 8));
+                        allocs.push(o);
+                    }
+                    if Operation::is_op::<GetElementPtrOp>(o, ctx) {
+                        st.consts.insert(o.deref(ctx).get_operand(ctx, 1), ConstVal::Bits(8));
+                    }
+                    if Operation::is_op::<CallIntrinsicOp>(o, ctx) {
+                        let name = if o.deref(ctx).get_operand(ctx, 1).get_type(ctx)
+                            == IntegerType::get(ctx, 8, Signedness::Signless).into()
+                        {
+                            st.consts.insert(o.deref(ctx).get_operand(ctx, 1), ConstVal::Bits(0));
+                            "llvm.memset"
+                        } else {
+                            "llvm.memcpy"
+                        };
+                        st.intrinsics.insert(o, name.to_string());
+                        st.consts.insert(o.deref(ctx).get_operand(ctx, 2), ConstVal::Bits(32));
+                    }
+                }
+            }
+            allocs[0]
+        };
+        // Control (knob off): every slice promotes — 4 slice allocas.
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let pa = build(st, ctx);
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        TEST_PERSLICE.with(|c| c.set(Some(false)));
+        assert!(split(ctx, st, pa, &mut made, &mut dirty, &mut ld));
+        TEST_PERSLICE.with(|c| c.set(None));
+        assert_eq!(st.promoted.len(), 4, "control: all four slices promote");
+        // On: only the computed field0 slice promotes; the rest share the
+        // span object (one escape_copies-protected memory alloca).
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let pa = build(st, ctx);
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        TEST_PERSLICE.with(|c| c.set(Some(true)));
+        assert!(split(ctx, st, pa, &mut made, &mut dirty, &mut ld));
+        TEST_PERSLICE.with(|c| c.set(None));
+        assert_eq!(
+            st.promoted.len(),
+            3,
+            "the computed field and the write-once gap bytes promote; the \
+             passthrough field1 alone stays memory"
+        );
+        assert!(
+            !st.escape_copies.is_empty(),
+            "passthrough slices share a protected memory span"
+        );
+    }
+
+    /// Same shape but the passthrough field's load feeds a compare:
+    /// computation, so every slice promotes even with the knob on.
+    #[test]
+    fn perslice_computed_use_promotes() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void () variadic = false> [] {
+          ^entry():
+            c32 = llvm.constant <builtin.integer <32: i64>> : builtin.integer i64;
+            zero = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+            p = llvm.alloca [builtin.integer i8 x c32] : llvm.ptr (0);
+            dst = llvm.alloca [builtin.integer i8 x c32] : llvm.ptr (0);
+            v = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+            ms = llvm.call_intrinsic @"llvm.memset" (p, zero, c32) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+            llvm.store *p <- v;
+            llvm.br ^bb1()
+          ^bb1():
+            eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            p8 = llvm.gep <builtin.integer i8> (p, eight)[OperandIdx(1)] : llvm.ptr (0);
+            llvm.store *p8 <- v;
+            llvm.br ^bb2()
+          ^bb2():
+            mc = llvm.call_intrinsic @"llvm.memcpy" (dst, p, c32) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+            r0 = llvm.load p : builtin.integer i64;
+            cmp0 = llvm.icmp r0 <EQ> v : builtin.integer i8;
+            p8b = llvm.gep <builtin.integer i8> (p, eight)[OperandIdx(1)] : llvm.ptr (0);
+            r1 = llvm.load p8b : builtin.integer i64;
+            cmp = llvm.icmp r1 <EQ> v : builtin.integer i8;
+            llvm.return
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+        let f = blocks(ctx, mop.get_operation())
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+            .unwrap();
+        let mut allocs = Vec::new();
+        for b in blocks(ctx, f) {
+            for o in ops(ctx, b) {
+                if Operation::is_op::<AllocaOp>(o, ctx) {
+                    st.allocas.insert(o.deref(ctx).get_result(ctx, 0), (32, 8));
+                    allocs.push(o);
+                }
+                if Operation::is_op::<GetElementPtrOp>(o, ctx) {
+                    st.consts.insert(o.deref(ctx).get_operand(ctx, 1), ConstVal::Bits(8));
+                }
+                if Operation::is_op::<CallIntrinsicOp>(o, ctx) {
+                    let name = if o.deref(ctx).get_operand(ctx, 1).get_type(ctx)
+                        == IntegerType::get(ctx, 8, Signedness::Signless).into()
+                    {
+                        st.consts.insert(o.deref(ctx).get_operand(ctx, 1), ConstVal::Bits(0));
+                        "llvm.memset"
+                    } else {
+                        "llvm.memcpy"
+                    };
+                    st.intrinsics.insert(o, name.to_string());
+                    st.consts.insert(o.deref(ctx).get_operand(ctx, 2), ConstVal::Bits(32));
+                }
+            }
+        }
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        TEST_PERSLICE.with(|c| c.set(Some(true)));
+        assert!(split(ctx, st, allocs[0], &mut made, &mut dirty, &mut ld));
+        TEST_PERSLICE.with(|c| c.set(None));
+        assert_eq!(
+            st.promoted.len(),
+            4,
+            "the computed fields promote, and the write-once gap bytes have \
+             no merge to thread through either"
+        );
     }
 
     /// `PLIRON_SROA_PINE`: a `drop_glue` operand pins only the callee's
