@@ -230,11 +230,13 @@ impl Context {
         // no post-index addressing mode, so the early bump only costs a
         // remat `sub` in every other block that reads the base (arrayvec find_all scan, +2 insts/element). Off on x64
         // unless forced; `PLIRON_BUMPHOIST=0` still disables everywhere.
-        let bh_arch = !matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64);
-        let bh_forced = std::env::var_os("PLIRON_BUMPHOIST").is_some_and(|v| v != "0");
-        if bh_arch || bh_forced {
-            self.bump_hoist();
-        }
+        // The pass is phased (hoist / dup-fold / remat — see `bump_hoist`);
+        // the x64 skip is per-phase inside, so the pure-win dup fold can
+        // run there without the harmful hoist.
+        self.bump_hoist(matches!(
+            isa.triple().architecture,
+            target_lexicon::Architecture::X86_64
+        ));
 
         // PLIRON: rematerializable-address sinking (see below). Runs
         // after the egraph for the same reason: elaboration hoists a
@@ -561,7 +563,7 @@ impl Context {
     /// (they're dominated by the original block). Runs after the
     /// egraph because its elaborator sinks pure insts toward their
     /// uses and would undo the placement.
-    fn bump_hoist(&mut self) {
+    fn bump_hoist(&mut self, x64: bool) {
         use crate::ir::{Block, Inst, InstructionData, Opcode, Value, ValueDef};
         use crate::{FxHashMap, FxHashSet};
 
@@ -570,6 +572,44 @@ impl Context {
         if !*ENABLED.get_or_init(|| {
             std::env::var_os("PLIRON_BUMPHOIST").is_none_or(|v| v != "0")
         }) {
+            return;
+        }
+
+        // PLIRON: per-phase enables (2026-11-30). The pass does three
+        // separable things: phase 1 HOIST moves the latch's cursor bump
+        // `iadd p,k` into the header; phase 2a FOLD merges duplicate
+        // copies of the same bump (in the header, and the elaborator's
+        // per-successor copies in dominated blocks — including the
+        // latch's own) into one; phase 2b REMAT rewrites remaining uses
+        // of the base `p` to `q ∓ k` recomputed in the using block.
+        // Hoist and remat exist for the aarch64 post-index fusion: the
+        // remat spends an `add/sub` per use to drop the base's live
+        // range, which only pays when the memory op then fuses the
+        // bump. x64 has no post-index mode — there both are pure loss
+        // (arrayvec find_all, +2 insts/element) — while the fold is a
+        // pure instruction-count win on any ISA (sortw's insertion-sort
+        // shift loops: the latch bump and the egraph's header copy
+        // merge into one add per element moved).
+        // `PLIRON_BUMPHOIST` set non-zero forces every phase on (the
+        // pre-split behavior). Per-phase overrides
+        // `PLIRON_BUMPHOIST_HOIST` / `_FOLD` / `_REMAT` beat the arch
+        // defaults. Defaults: hoist/remat on everywhere but x64; fold
+        // on everywhere but x64 (the x64 flip is measured separately —
+        // target/x64misc-report.md).
+        static PHASES: std::sync::OnceLock<(Option<bool>, Option<bool>, Option<bool>, bool)> =
+            std::sync::OnceLock::new();
+        let &(h_env, f_env, r_env, forced) = PHASES.get_or_init(|| {
+            (
+                std::env::var_os("PLIRON_BUMPHOIST_HOIST").map(|v| v != "0"),
+                std::env::var_os("PLIRON_BUMPHOIST_FOLD").map(|v| v != "0"),
+                std::env::var_os("PLIRON_BUMPHOIST_REMAT").map(|v| v != "0"),
+                std::env::var_os("PLIRON_BUMPHOIST").is_some_and(|v| v != "0"),
+            )
+        });
+        let do_hoist = forced || h_env.unwrap_or(!x64);
+        let do_fold = forced || f_env.unwrap_or(!x64);
+        let do_remat = forced || r_env.unwrap_or(!x64);
+        if !do_hoist && !do_fold && !do_remat {
             return;
         }
 
@@ -738,6 +778,11 @@ impl Context {
             return;
         }
         let mut moved = 0;
+        if !do_hoist {
+            // The scan above still ran: it populates `inloop_keep`, the
+            // cost-model set phase 2's remat also honors.
+            cand.clear();
+        }
         for (i, h) in cand {
             let b = self.func.layout.inst_block(i).unwrap();
             // `h` must dominate the site so the moved read of `p` sees
@@ -846,7 +891,14 @@ impl Context {
         let mut remats = 0;
         let mut aliased = false;
         for (&p, &h) in membase.iter() {
-            if inloop_keep.contains(&p) {
+            // The cost model weighs blocks that would pay the remat
+            // `sub` every trip — with neither hoist nor remat active
+            // there is nothing to weigh: the bare dup fold is a pure
+            // win for any base, cost-model or not.
+            if inloop_keep.contains(&p) && (do_hoist || do_remat) {
+                continue;
+            }
+            if !do_fold && !do_remat {
                 continue;
             }
             let mut kept: Option<(Inst, Value, i64, bool)> = None;
@@ -901,13 +953,15 @@ impl Context {
             let Some((binst, qres, k, is_sub)) = kept else {
                 continue;
             };
-            for d in dups {
-                let dres = self.func.dfg.first_result(d);
-                self.func.layout.remove_inst(d);
-                self.func.dfg.detach_inst_results(d);
-                self.func.dfg.change_to_alias(dres, qres);
-                moved += 1;
-                aliased = true;
+            if do_fold {
+                for d in dups {
+                    let dres = self.func.dfg.first_result(d);
+                    self.func.layout.remove_inst(d);
+                    self.func.dfg.detach_inst_results(d);
+                    self.func.dfg.change_to_alias(dres, qres);
+                    moved += 1;
+                    aliased = true;
+                }
             }
             // Uses of `p` that would keep it live: any inst in another
             // block, plus insts in `h` strictly after the kept bump.
@@ -977,15 +1031,17 @@ impl Context {
                     }
                 }
             }
-            for d in far_dups {
-                let dres = self.func.dfg.first_result(d);
-                self.func.layout.remove_inst(d);
-                self.func.dfg.detach_inst_results(d);
-                self.func.dfg.change_to_alias(dres, qres);
-                moved += 1;
-                aliased = true;
+            if do_fold {
+                for d in far_dups {
+                    let dres = self.func.dfg.first_result(d);
+                    self.func.layout.remove_inst(d);
+                    self.func.dfg.detach_inst_results(d);
+                    self.func.dfg.change_to_alias(dres, qres);
+                    moved += 1;
+                    aliased = true;
+                }
             }
-            if per_block.is_empty() && h_uses.is_empty() {
+            if !do_remat || (per_block.is_empty() && h_uses.is_empty()) {
                 continue;
             }
             let ty = self.func.dfg.value_type(qres);
