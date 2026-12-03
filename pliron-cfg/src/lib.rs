@@ -37,6 +37,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-03: vector copies join copypair shapes + a second copypair
+    // round after stepsink. The egraph2 elaborator re-places readonly
+    // can_move loads next to their uses, interleaving ldr q/str q so
+    // pair fusion never fires on memcpy pieces; the late run regroups
+    // exactly that shape (regrouped loads drop can_move). Width-preserving
+    // reorder only — no lane reinterpretation. Evidence (commit 8340c202):
+    // regex-syntax -240 B, syn -1,552 B, kernels unchanged; isolated 128B
+    // copy 17 -> 9 instructions, LLVM's grouped ldp q/stp q shape; heldout
+    // protobuf/regex runtime neutral (fires in cold copy code). Gate
+    // 148/148 green swept with both on. `PLIRON_COPYPAIR_VEC=0` /
+    // `PLIRON_COPYPAIR2=0` off.
+    "PLIRON_COPYPAIR_VEC",
+    "PLIRON_COPYPAIR2",
     // 2026-12-02: zero profile count is coldness evidence only where the
     // profile saw the function run (the never-ran-callsite reject, the
     // count-0 cold marking and the CLIF prof feed are all gated on a
