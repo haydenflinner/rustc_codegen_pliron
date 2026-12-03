@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.96.0"
 name = "cranelift-jit"
-version = "0.135.5"
+version = "0.136.7"
 authors = ["The Cranelift Project Developers"]
 build = false
 autolib = false
@@ -49,7 +49,7 @@ version = "1.0.103"
 default-features = false
 
 [dependencies.cranelift-codegen]
-version = "0.135.5"
+version = "0.136.7"
 features = [
     "unwind",
     "std",
@@ -57,17 +57,17 @@ features = [
 default-features = false
 
 [dependencies.cranelift-control]
-version = "0.135.5"
+version = "0.136.7"
 default-features = false
 
 [dependencies.cranelift-entity]
-version = "0.135.5"
+version = "0.136.7"
 
 [dependencies.cranelift-module]
-version = "0.135.5"
+version = "0.136.7"
 
 [dependencies.cranelift-native]
-version = "0.135.5"
+version = "0.136.7"
 
 [dependencies.libc]
 version = "0.2.185"
@@ -87,20 +87,20 @@ version = "3.0.2"
 version = "0.13.5"
 
 [dependencies.wasmtime-jit-icache-coherence]
-version = "=48.0.5"
+version = "=49.0.7"
 package = "wasmtime-internal-jit-icache-coherence"
 
 [dependencies.wasmtime-unwinder]
-version = "=48.0.5"
+version = "=49.0.7"
 features = ["cranelift"]
 optional = true
 package = "wasmtime-internal-unwinder"
 
 [dev-dependencies.cranelift-entity]
-version = "0.135.5"
+version = "0.136.7"
 
 [dev-dependencies.cranelift-frontend]
-version = "0.135.5"
+version = "0.136.7"
 
 [target."cfg(windows)".dependencies.windows-sys]
 version = "0.61.2"

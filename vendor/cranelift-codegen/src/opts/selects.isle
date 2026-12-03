@@ -23,26 +23,24 @@
     (bmask ty cmp))
 
 ;; Transform select-of-icmp into {u,s}{min,max} instructions where possible.
-;; Restricted to register-width ints: scalar min/max has no lowering for
-;; wider types (i128) on any target, while `icmp`/`select` do.
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (sgt _ x y) x y)) (smax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (sge _ x y) x y)) (smax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (ugt _ x y) x y)) (umax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (uge _ x y) x y)) (umax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (slt _ x y) x y)) (smin ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (sle _ x y) x y)) (smin ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (ult _ x y) x y)) (umin ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (ule _ x y) x y)) (umin ty x y))
+(rule (simplify (select ty (sgt _ x y) x y)) (smax ty x y))
+(rule (simplify (select ty (sge _ x y) x y)) (smax ty x y))
+(rule (simplify (select ty (ugt _ x y) x y)) (umax ty x y))
+(rule (simplify (select ty (uge _ x y) x y)) (umax ty x y))
+(rule (simplify (select ty (slt _ x y) x y)) (smin ty x y))
+(rule (simplify (select ty (sle _ x y) x y)) (smin ty x y))
+(rule (simplify (select ty (ult _ x y) x y)) (umin ty x y))
+(rule (simplify (select ty (ule _ x y) x y)) (umin ty x y))
 
 ;; These are the same rules as above, but when the operands for select are swapped
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (slt _ x y) y x)) (smax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (sle _ x y) y x)) (smax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (ult _ x y) y x)) (umax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (ule _ x y) y x)) (umax ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (sgt _ x y) y x)) (smin ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (sge _ x y) y x)) (smin ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (ugt _ x y) y x)) (umin ty x y))
-(rule (simplify (select (and (fits_in_64 ty) (ty_int _)) (uge _ x y) y x)) (umin ty x y))
+(rule (simplify (select ty (slt _ x y) y x)) (smax ty x y))
+(rule (simplify (select ty (sle _ x y) y x)) (smax ty x y))
+(rule (simplify (select ty (ult _ x y) y x)) (umax ty x y))
+(rule (simplify (select ty (ule _ x y) y x)) (umax ty x y))
+(rule (simplify (select ty (sgt _ x y) y x)) (smin ty x y))
+(rule (simplify (select ty (sge _ x y) y x)) (smin ty x y))
+(rule (simplify (select ty (ugt _ x y) y x)) (umin ty x y))
+(rule (simplify (select ty (uge _ x y) y x)) (umin ty x y))
 
 ;; Transform bitselect-of-icmp into {u,s}{min,max} instructions where possible.
 (rule (simplify (bitselect ty @ (multi_lane _ _) (sgt _ x y) x y)) (smax ty x y))
@@ -88,6 +86,13 @@
                            (sextend ty a @ (value_type small))
                            (sextend ty b @ (value_type small))))
       (sextend ty (select small cond a b)))
+
+;; select(c, ~x, ~y) --> ~select(c, x, y)
+(rule (simplify (select ty c (bnot ty x) (bnot ty y))) (bnot ty (select ty c x y)))
+
+;; select(c, -x, -y) --> -select(c, x, y)
+;; Lifts arithmetic negation outside of select.
+(rule (simplify (select ty c (ineg ty x) (ineg ty y))) (ineg ty (select ty c x y)))
 
 (rule (simplify (select ty (sgt _ x (iconst_u ty 0)) x (ineg ty x))) (subsume (iabs ty x)))
 (rule (simplify (select ty (sge _ x (iconst_u ty 0)) x (ineg ty x))) (subsume (iabs ty x)))
@@ -195,3 +200,15 @@
 (rule (simplify (select ty x (eq ty z y) (eq ty y (iconst_u cty p)))) (eq ty y (select cty x z (iconst_u cty p))))
 (rule (simplify (select ty x (eq ty y z) (eq ty (iconst_u cty p) y))) (eq ty y (select cty x z (iconst_u cty p))))
 (rule (simplify (select ty x (eq ty y z) (eq ty y (iconst_u cty p)))) (eq ty y (select cty x z (iconst_u cty p))))
+
+;; (x == y) ? 0 : (x - y) ==> x - y
+(rule (simplify (select ty (eq cty x y) (all_zero ty) (isub ty x y)))
+      (isub ty x y))
+
+;; (c ? y : z) + (c ? z : y) ==> z + y
+(rule (simplify (iadd ty (select ty c y z) (select ty c z y)))
+      (iadd ty z y))
+
+;; (x != y) ? (x - y) : 0 ==> x - y
+(rule (simplify (select ty (ne cty x y) (isub ty x y) (all_zero ty)))
+      (isub ty x y))

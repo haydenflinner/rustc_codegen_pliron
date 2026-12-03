@@ -41,78 +41,6 @@ impl From<StackAMode> for AMode {
 
 // Returns the size of stack space needed to store the
 // `clobbered_callee_saved` registers.
-
-/// PLIRON: one callee-save slot of the clobber area, in upstream's push
-/// order (push `k` sits at `clobber_size - 16 * (k + 1)` above the bottom
-/// of the area).
-enum SaveSlot {
-    Int(Reg),
-    IntPair(Reg, Reg),
-    Vec(Reg),
-    VecPair(Reg, Reg),
-}
-
-/// PLIRON: `PLIRON_A64_FLATSAVE=0` keeps upstream's pre-indexed pushes.
-/// Otherwise callee saves are stored at fixed offsets after one `sp`
-/// adjustment (LLVM's prologue shape): each `stp ..., [sp, #-16]!` writes
-/// `sp` back, so a six-pair save (and its post-indexed restore) is a serial
-/// chain through `sp`. serde_json's `skip_to_escape` spent most of its
-/// early-return path in that chain.
-fn flat_save_slots(
-    call_conv: isa::CallConv,
-    frame_layout: &FrameLayout,
-) -> Option<Vec<SaveSlot>> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("PLIRON_A64_FLATSAVE").as_deref() != Ok("0"))
-        || call_conv == isa::CallConv::PreserveAll
-        || frame_layout.setup_area_size == 0
-        || frame_layout.tail_args_size != frame_layout.incoming_args_size
-    {
-        return None;
-    }
-    let (clobbered_int, clobbered_vec) = frame_layout.clobbered_callee_saves_by_class();
-    let mut v = Vec::new();
-    let ints = clobbered_int.chunks_exact(2);
-    if let [rd] = ints.remainder() {
-        v.push(SaveSlot::Int(rd.to_reg().into()));
-    }
-    for p in ints.rev() {
-        v.push(SaveSlot::IntPair(p[0].to_reg().into(), p[1].to_reg().into()));
-    }
-    let vecs = clobbered_vec.chunks_exact(2);
-    if let [rd] = vecs.remainder() {
-        v.push(SaveSlot::Vec(rd.to_reg().into()));
-    }
-    for p in vecs.rev() {
-        v.push(SaveSlot::VecPair(p[0].to_reg().into(), p[1].to_reg().into()));
-    }
-    (v.len() as u32 * 16 == frame_layout.clobber_size && !v.is_empty()).then_some(v)
-}
-
-/// Bytes the flat save allocates at once: the clobber area, plus the fixed
-/// frame when every save slot stays within `stp`'s +504 offset range.
-/// PLIRON (`PLIRON_A64_PUSHFOLD`, default on, `=0` off): with no fixed frame in the
-/// flat allocation (`alloc == clobber_size`), the save at offset 0 is a
-/// pre-indexed store that does the `sub sp`, and its restore a
-/// post-indexed load that does the `add sp`: `str x19, [sp, #-16]!` for
-/// `sub sp, sp, #16; str x19, [sp]` (LLVM's form). Same layout, same
-/// unwind offsets (the frame pointer defines the CFA).
-fn pushfold(slot: &SaveSlot, alloc: u32, clobber: u32) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_A64_PUSHFOLD").as_deref() != Ok("0"))
-        && alloc == clobber
-        && match slot {
-            SaveSlot::Int(_) | SaveSlot::Vec(_) => alloc <= 256,
-            SaveSlot::IntPair(..) | SaveSlot::VecPair(..) => alloc <= 504,
-        }
-}
-
-fn flat_alloc(frame_layout: &FrameLayout) -> (u32, bool) {
-    let fixed = frame_layout.fixed_frame_storage_size + frame_layout.outgoing_args_size;
-    let total = frame_layout.clobber_size + fixed;
-    if total <= 504 { (total, true) } else { (frame_layout.clobber_size, false) }
-}
-
 fn compute_clobber_size(
     call_conv: isa::CallConv,
     clobbered_callee_saves: &[Writable<RealReg>],
@@ -307,7 +235,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
                 );
             }
 
-            let (rcs, reg_types) = Inst::rc_for_type(param.value_type)?;
+            let (rcs, reg_types) = Inst::rc_for_type(&param.value_type)?;
 
             if let ir::ArgumentPurpose::StructReturn = param.purpose {
                 assert!(
@@ -668,36 +596,20 @@ impl ABIMachineSpec for AArch64MachineDeps {
             };
             ret.push(adj_inst);
         } else {
-            // PLIRON (`PLIRON_X16`): chain `imm12` `add`/`sub` forms — no
-            // scratch register at all, so this is safe at any point after
-            // regalloc: under `PLIRON_X16` x16 (`spilltmp`) may hold a
-            // live allocated value, e.g. at the shrink-wrap save point
-            // mid-function or beside a call's return-value sequence. Each
-            // `Imm12` chunk covers up to 0xfff000 plus a trailing plain
-            // 12-bit remainder, so all frame sizes in practice take 1-2
-            // instructions — the `load_constant` + extended `add` it
-            // replaces costs the same or more.
-            let mut left = amount;
-            while left > 0 {
-                let hi = left & !0xfff;
-                let chunk = if hi > 0xfff000 {
-                    0xfff000
-                } else if hi != 0 {
-                    hi
-                } else {
-                    left
-                };
-                let imm12 = Imm12::maybe_from_u64(chunk)
-                    .expect("chunk is a plain or shifted-12 12-bit value");
-                ret.push(Inst::AluRRImm12 {
-                    alu_op,
-                    size: OperandSize::Size64,
-                    rd: writable_stack_reg(),
-                    rn: stack_reg(),
-                    imm12,
-                });
-                left -= chunk;
-            }
+            let tmp = writable_spilltmp_reg();
+            // `gen_sp_reg_adjust` is called after regalloc2, so it's acceptable to reuse `tmp` for
+            // intermediates in `load_constant`.
+            let const_inst = Inst::load_constant(tmp, amount);
+            let adj_inst = Inst::AluRRRExtend {
+                alu_op,
+                size: OperandSize::Size64,
+                rd: writable_stack_reg(),
+                rn: stack_reg(),
+                rm: tmp.to_reg(),
+                extendop: ExtendOp::UXTX,
+            };
+            ret.extend(const_inst);
+            ret.push(adj_inst);
         }
         ret
     }
@@ -925,76 +837,6 @@ impl ABIMachineSpec for AArch64MachineDeps {
             });
         }
 
-        if let Some(slots) = flat_save_slots(call_conv, frame_layout) {
-            let (alloc, with_fixed) = flat_alloc(frame_layout);
-            let below = alloc - frame_layout.clobber_size;
-            let n = slots.len() as u32;
-            // The slot at offset 0 is the last one.
-            let fold = pushfold(&slots[n as usize - 1], alloc, frame_layout.clobber_size);
-            if !fold {
-                insts.extend(Self::gen_sp_reg_adjust(-(alloc as i32)));
-            }
-            let order: Vec<usize> =
-                if fold { core::iter::once(n as usize - 1).chain(0..n as usize - 1).collect() } else { (0..n as usize).collect() };
-            for k in order {
-                let slot = &slots[k];
-                let off = i64::from(below + frame_layout.clobber_size - 16 * (k as u32 + 1));
-                let clobber_offset = 16 * (n - 1 - k as u32);
-                let pre = fold && k == n as usize - 1;
-                let pair = |ty| {
-                    if pre {
-                        PairAMode::SPPreIndexed { simm7: SImm7Scaled::maybe_from_i64(-i64::from(alloc), ty).unwrap() }
-                    } else {
-                        PairAMode::SignedOffset { reg: regs::stack_reg(), simm7: SImm7Scaled::maybe_from_i64(off, ty).unwrap() }
-                    }
-                };
-                let one = || {
-                    if pre {
-                        AMode::SPPreIndexed { simm9: SImm9::maybe_from_i64(-i64::from(alloc)).unwrap() }
-                    } else {
-                        AMode::SPOffset { off }
-                    }
-                };
-                let (inst, saved): (Inst, SmallVec<[(Reg, u32); 2]>) = match *slot {
-                    SaveSlot::Int(rd) => (
-                        Inst::Store64 { rd, mem: one(), flags: MemFlagsData::trusted() },
-                        smallvec![(rd, 0)],
-                    ),
-                    SaveSlot::IntPair(rt, rt2) => (
-                        Inst::StoreP64 { rt, rt2, mem: pair(types::I64), flags: MemFlagsData::trusted() },
-                        smallvec![(rt, 0), (rt2, 8)],
-                    ),
-                    SaveSlot::Vec(rd) => (
-                        Inst::FpuStore64 { rd, mem: one(), flags: MemFlagsData::trusted() },
-                        smallvec![(rd, 0)],
-                    ),
-                    SaveSlot::VecPair(rt, rt2) => (
-                        Inst::FpuStoreP64 { rt, rt2, mem: pair(F64), flags: MemFlagsData::trusted() },
-                        smallvec![(rt, 0), (rt2, 8)],
-                    ),
-                };
-                insts.push(inst);
-                if flags.unwind_info() {
-                    for (r, d) in saved {
-                        insts.push(Inst::Unwind {
-                            inst: UnwindInst::SaveReg {
-                                clobber_offset: clobber_offset + d,
-                                reg: r.to_real_reg().unwrap(),
-                            },
-                        });
-                    }
-                }
-            }
-            let stack_size = frame_layout.fixed_frame_storage_size + frame_layout.outgoing_args_size;
-            if !with_fixed && stack_size > 0 {
-                insts.extend(Self::gen_sp_reg_adjust(-(stack_size as i32)));
-            }
-            if flags.unwind_info() && stack_size > 0 {
-                insts.push(Inst::Unwind { inst: UnwindInst::StackAlloc { size: stack_size } });
-            }
-            return insts;
-        }
-
         // We use pre-indexed addressing modes here, rather than the possibly
         // more efficient "subtract sp once then used fixed offsets" scheme,
         // because (i) we cannot necessarily guarantee that the offset of a
@@ -1183,54 +1025,6 @@ impl ABIMachineSpec for AArch64MachineDeps {
         let mut insts = SmallVec::new();
         let (clobbered_int, clobbered_vec) = frame_layout.clobbered_callee_saves_by_class();
 
-        if let Some(slots) = flat_save_slots(call_conv, frame_layout) {
-            let (alloc, with_fixed) = flat_alloc(frame_layout);
-            let stack_size = frame_layout.fixed_frame_storage_size + frame_layout.outgoing_args_size;
-            if !with_fixed && stack_size > 0 {
-                insts.extend(Self::gen_sp_reg_adjust(stack_size as i32));
-            }
-            let below = alloc - frame_layout.clobber_size;
-            let n = slots.len();
-            let fold = pushfold(&slots[n - 1], alloc, frame_layout.clobber_size);
-            for (k, slot) in slots.iter().enumerate() {
-                let off = i64::from(below + frame_layout.clobber_size - 16 * (k as u32 + 1));
-                let post = fold && k == n - 1;
-                let pair = |ty| {
-                    if post {
-                        PairAMode::SPPostIndexed { simm7: SImm7Scaled::maybe_from_i64(i64::from(alloc), ty).unwrap() }
-                    } else {
-                        PairAMode::SignedOffset { reg: regs::stack_reg(), simm7: SImm7Scaled::maybe_from_i64(off, ty).unwrap() }
-                    }
-                };
-                let one = || {
-                    if post {
-                        AMode::SPPostIndexed { simm9: SImm9::maybe_from_i64(i64::from(alloc)).unwrap() }
-                    } else {
-                        AMode::SPOffset { off }
-                    }
-                };
-                let w = |r: Reg| Writable::from_reg(r);
-                insts.push(match *slot {
-                    SaveSlot::Int(rd) => {
-                        Inst::ULoad64 { rd: w(rd), mem: one(), flags: MemFlagsData::trusted() }
-                    }
-                    SaveSlot::IntPair(rt, rt2) => {
-                        Inst::LoadP64 { rt: w(rt), rt2: w(rt2), mem: pair(types::I64), flags: MemFlagsData::trusted() }
-                    }
-                    SaveSlot::Vec(rd) => {
-                        Inst::FpuLoad64 { rd: w(rd), mem: one(), flags: MemFlagsData::trusted() }
-                    }
-                    SaveSlot::VecPair(rt, rt2) => {
-                        Inst::FpuLoadP64 { rt: w(rt), rt2: w(rt2), mem: pair(F64), flags: MemFlagsData::trusted() }
-                    }
-                });
-            }
-            if !fold {
-                insts.extend(Self::gen_sp_reg_adjust(alloc as i32));
-            }
-            return insts;
-        }
-
         // Free the fixed frame if necessary.
         let stack_size = frame_layout.fixed_frame_storage_size + frame_layout.outgoing_args_size;
         if stack_size > 0 {
@@ -1382,67 +1176,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
         }
     }
 
-    fn get_machine_env(flags: &settings::Flags, call_conv: isa::CallConv) -> &MachineEnv {
-        // No function context: `num_insts` 0 never narrows the env for
-        // size (the veneer reserve below). Allocation for real functions
-        // goes through `Callee::machine_env`, which passes the vcode
-        // instruction count.
-        Self::get_machine_env_calls(false, true, 0, flags, call_conv)
-    }
-
-    /// PLIRON: x17 (`PLIRON_X17`) and the link register (`PLIRON_X30`) join
-    /// the allocatable set. Under `PLIRON_X30=2` the link register only
-    /// in a function that sets up a frame record anyway (it makes a
-    /// regular call, or frame pointers are preserved): in a frameless leaf
-    /// it would add the frame record (rust-json +46k executed instructions
-    /// in one `Deserialize` leaf under `=1`).
-    ///
-    /// With `PLIRON_X16` *and* `PLIRON_X17` both set, a function large
-    /// enough to need an out-of-range `b` veneer keeps both IP registers
-    /// reserved instead (`ip_regs_allocatable`): the veneer must `br`
-    /// through some register, and none is provably dead at a branch edge
-    /// when both are allocatable.
-    fn get_machine_env_calls(
-        _has_wide: bool,
-        has_calls: bool,
-        num_insts: usize,
-        flags: &settings::Flags,
-        _call_conv: isa::CallConv,
-    ) -> &MachineEnv {
-        let lr = match x30_mode() {
-            1 => true,
-            2 => has_calls || flags.preserve_frame_pointers(),
-            _ => false,
-        };
-        let x18 = x18_allocatable();
-        let (x16, x17) = ip_regs_allocatable(x16_allocatable(), x17_allocatable(), num_insts);
-        if x17 || lr || x18 || x16 {
-            // pinned | x16 | x17 | lr | x18 → 32 slots
-            static ENVS: [std::sync::OnceLock<MachineEnv>; 32] =
-                [const { std::sync::OnceLock::new() }; 32];
-            let pinned = flags.enable_pinned_reg();
-            let key = usize::from(pinned) * 16
-                + usize::from(x16) * 8
-                + usize::from(x17) * 4
-                + usize::from(lr) * 2
-                + usize::from(x18);
-            return ENVS[key].get_or_init(|| {
-                let mut env = create_reg_env(pinned);
-                if x17 {
-                    env.preferred_regs_by_class[0].add(xreg_preg(17));
-                }
-                if x16 {
-                    env.preferred_regs_by_class[0].add(xreg_preg(16));
-                }
-                if x18 {
-                    env.preferred_regs_by_class[0].add(xreg_preg(18));
-                }
-                if lr {
-                    env.preferred_regs_by_class[0].add(xreg_preg(30));
-                }
-                env
-            });
-        }
+    fn get_machine_env(flags: &settings::Flags, _call_conv: isa::CallConv) -> &MachineEnv {
         if flags.enable_pinned_reg() {
             static MACHINE_ENV: MachineEnv = create_reg_env(true);
             &MACHINE_ENV
@@ -1453,30 +1187,37 @@ impl ABIMachineSpec for AArch64MachineDeps {
     }
 
     fn get_regs_clobbered_by_call(call_conv: isa::CallConv, is_exception: bool) -> PRegSet {
-        let mut set = clobbers_by_conv(call_conv, is_exception);
-        if x30_allocatable() {
-            // `bl`/`blr` write the link register.
-            set.add(xreg_preg(30));
+        match (call_conv, is_exception) {
+            (isa::CallConv::Tail, true) => ALL_CLOBBERS,
+            (isa::CallConv::Winch, true) => ALL_CLOBBERS,
+            (isa::CallConv::Winch, false) => WINCH_CLOBBERS,
+            // Note that "PreserveAll" actually preserves nothing at
+            // the callsite if used for a `try_call`, because the
+            // unwinder ABI for `try_call`s is still "no clobbered
+            // register restores" for this ABI (so as to work with
+            // Wasmtime).
+            (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
+            (isa::CallConv::SystemV, _) => DEFAULT_AAPCS_CLOBBERS,
+            // On Mach-O, the compact unwind info properly describes how are callee-save
+            // registers restored during unwinding.
+            (isa::CallConv::AppleAarch64, true) => DEFAULT_AAPCS_CLOBBERS,
+            (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
+            (_, false) => DEFAULT_AAPCS_CLOBBERS,
+            (_, true) => panic!("unimplemented clobbers for exn abi of {call_conv:?}"),
         }
-        // PLIRON: when `x18_allocatable()` (Linux ELF only) it sits in
-        // `preferred_regs_by_class` — a caller-saved scratch like x30 —
-        // so calls clobber it. Without this a `bl` reported x18
-        // preserved while any callee may use it (the 2026-11-18 blake3
-        // stack-overflow repro). PreserveAll and Winch callees cannot
-        // touch it (contract / never allocated there).
-        if x18_allocatable()
-            && !matches!(call_conv, isa::CallConv::PreserveAll | isa::CallConv::Winch)
-        {
-            set.add(xreg_preg(18));
-        }
-        set
     }
 
     fn get_ext_mode(
         call_conv: isa::CallConv,
         specified: ir::ArgumentExtension,
+        location: ABIArgLocation,
     ) -> ir::ArgumentExtension {
-        if call_conv == isa::CallConv::AppleAarch64 {
+        // Apple's AArch64 ABI only requires the caller to sign/zero-extend
+        // arguments in registers; stack-passed arguments use their natural
+        // (possibly sub-word) size and are not extended. See "Pass arguments
+        // to functions correctly" in:
+        // https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms
+        if call_conv == isa::CallConv::AppleAarch64 && location == ABIArgLocation::Reg {
             specified
         } else {
             ir::ArgumentExtension::None
@@ -1495,7 +1236,6 @@ impl ABIMachineSpec for AArch64MachineDeps {
         fixed_frame_storage_size: u32,
         outgoing_args_size: u32,
     ) -> FrameLayout {
-        let lr_clobbered = regs.iter().any(|r| r.to_reg() == link_reg().to_real_reg().unwrap());
         let mut regs: Vec<Writable<RealReg>> = regs
             .iter()
             .cloned()
@@ -1531,15 +1271,8 @@ impl ABIMachineSpec for AArch64MachineDeps {
                 || fixed_frame_storage_size > 0
                 || outgoing_args_size > 0;
 
-        // `PLIRON_X30`: a body that allocates the link register needs the
-        // frame record to save and restore it.
-        let uses_lr = x30_allocatable() && lr_clobbered;
-
         // Compute linkage frame size.
-        let setup_area_size = if needs_linkage_frame
-            || uses_lr
-            || function_calls == FunctionCalls::Regular
-        {
+        let setup_area_size = if needs_linkage_frame || function_calls == FunctionCalls::Regular {
             16 // FP, LR
         } else {
             0
@@ -1908,64 +1641,10 @@ const fn all_clobbers() -> PRegSet {
         .with(vreg_preg(31))
 }
 
-fn clobbers_by_conv(call_conv: isa::CallConv, is_exception: bool) -> PRegSet {
-    match (call_conv, is_exception) {
-        (isa::CallConv::Tail, true) => ALL_CLOBBERS,
-        (isa::CallConv::Winch, true) => ALL_CLOBBERS,
-        (isa::CallConv::Winch, false) => WINCH_CLOBBERS,
-        // Note that "PreserveAll" actually preserves nothing at
-        // the callsite if used for a `try_call`, because the
-        // unwinder ABI for `try_call`s is still "no clobbered
-        // register restores" for this ABI (so as to work with
-        // Wasmtime).
-        (isa::CallConv::PreserveAll, true) => ALL_CLOBBERS,
-        (isa::CallConv::SystemV, _) => DEFAULT_AAPCS_CLOBBERS,
-        // On Mach-O, the compact unwind info properly describes how are callee-save
-        // registers restored during unwinding.
-        (isa::CallConv::AppleAarch64, true) => DEFAULT_AAPCS_CLOBBERS,
-        (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
-        (_, false) => DEFAULT_AAPCS_CLOBBERS,
-        (_, true) => panic!("unimplemented clobbers for exn abi of {call_conv:?}"),
-    }
-}
-
 const DEFAULT_AAPCS_CLOBBERS: PRegSet = default_aapcs_clobbers();
 const WINCH_CLOBBERS: PRegSet = winch_clobbers();
 const ALL_CLOBBERS: PRegSet = all_clobbers();
 const NO_CLOBBERS: PRegSet = PRegSet::empty();
-
-/// PLIRON (`PLIRON_X16`/`PLIRON_X17`): the IP registers that join the
-/// allocatable set for a function whose lowered vcode has `num_insts`
-/// instructions. With both knobs set, an out-of-range intra-function `b`
-/// veneer (`LabelUse::Branch26`, ±128MiB) has no provably-dead register
-/// to carry the far target: `br` has no memory-indirect form, and a
-/// register borrowed for the target cannot be restored after the
-/// branch. So a function large enough to possibly out-range `b` keeps
-/// both IP registers reserved — upstream's env exactly — and every
-/// veneer variant then finds its scratch dead at the branch edge.
-///
-/// `num_insts` bounds the emitted buffer generously: each vcode
-/// instruction emits at most `Inst::worst_case_size` (44 bytes) plus
-/// `worst_case_island_growth` (128 bytes) of veneer/constant/trap
-/// state, plus a bounded number of regalloc-inserted edit moves (each a
-/// spill/reload expansion of a few instructions) and a few bytes of
-/// jump-table data per target; 1KiB per instruction covers all of it
-/// with a wide margin, so below `VENEER_POSSIBLE_INSTS` no buffer can
-/// reach `b`'s range. When only one knob is set the other IP register
-/// is already reserved and the veneer needs nothing.
-fn ip_regs_allocatable(x16: bool, x17: bool, num_insts: usize) -> (bool, bool) {
-    /// Bytes of emitted code each vcode instruction may contribute —
-    /// several times the ~240-byte worst case including regalloc edits.
-    const EMITTED_PER_INST_BOUND: u64 = 1024;
-    /// Instructions at which a buffer may out-range `b`'s ±128MiB
-    /// reach (`LabelUse::Branch26::max_pos_range` is `(1 << 27) - 1`).
-    const VENEER_POSSIBLE_INSTS: u64 = (1 << 27) / EMITTED_PER_INST_BOUND;
-    if x16 && x17 && num_insts as u64 >= VENEER_POSSIBLE_INSTS {
-        (false, false)
-    } else {
-        (x16, x17)
-    }
-}
 
 const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
     const fn preg(r: Reg) -> PReg {
@@ -2060,29 +1739,4 @@ const fn create_reg_env(enable_pinned_reg: bool) -> MachineEnv {
     }
 
     env
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ip_regs_allocatable;
-
-    /// With both IP knobs set, a function large enough to out-range `b`
-    /// keeps both IP registers reserved so a far-branch veneer always
-    /// finds dead scratch registers (the `PLIRON_X16` residual);
-    /// everything below that count allocates both.
-    #[test]
-    fn ip_regs_allocatable_size_gate() {
-        const LIMIT: usize = ((1 << 27) / 1024) as usize;
-        // Below the limit both join the env unchanged.
-        assert_eq!(ip_regs_allocatable(true, true, 0), (true, true));
-        assert_eq!(ip_regs_allocatable(true, true, LIMIT - 1), (true, true));
-        // At/above it both are reserved, even though both knobs are on.
-        assert_eq!(ip_regs_allocatable(true, true, LIMIT), (false, false));
-        assert_eq!(ip_regs_allocatable(true, true, usize::MAX), (false, false));
-        // A single knob never narrows: the other IP register is already
-        // reserved, so the veneer always has dead scratch.
-        assert_eq!(ip_regs_allocatable(true, false, usize::MAX), (true, false));
-        assert_eq!(ip_regs_allocatable(false, true, usize::MAX), (false, true));
-        assert_eq!(ip_regs_allocatable(false, false, usize::MAX), (false, false));
-    }
 }

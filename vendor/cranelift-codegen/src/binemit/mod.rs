@@ -26,7 +26,13 @@ pub enum Reloc {
     Abs8,
     /// x86 PC-relative 4-byte
     X86PCRel4,
-    /// x86 call to PC-relative 4-byte
+    /// x86 call to PC-relative 4-byte.
+    ///
+    /// This relocation is only ever applied to the displacement of a `call`
+    /// or `jmp` instruction, never to address materialization (e.g. `lea`,
+    /// which uses [`Reloc::X86PCRel4`] instead). Consumers may therefore
+    /// redirect the control transfer through a veneer when the target is out
+    /// of range of the 32-bit displacement.
     X86CallPCRel4,
     /// x86 call to PLT-relative 4-byte
     X86CallPLTRel4,
@@ -49,10 +55,6 @@ pub enum Reloc {
 
     /// Elf x86_64 32 bit signed PC relative offset to two GOT entries for GD symbol.
     ElfX86_64TlsGd,
-
-    /// Elf x86_64 32 bit signed PC relative offset to the GOT entry holding an
-    /// IE symbol's offset from the thread pointer.
-    ElfX86_64GotTpOff,
 
     /// Mach-O x86_64 32 bit signed PC relative offset to a `__thread_vars` entry.
     MachOX86_64Tlv,
@@ -165,7 +167,6 @@ impl fmt::Display for Reloc {
             Self::RiscvPCRelHi20 => write!(f, "RiscvPCRelHi20"),
             Self::RiscvPCRelLo12I => write!(f, "RiscvPCRelLo12I"),
             Self::ElfX86_64TlsGd => write!(f, "ElfX86_64TlsGd"),
-            Self::ElfX86_64GotTpOff => write!(f, "ElfX86_64GotTpOff"),
             Self::MachOX86_64Tlv => write!(f, "MachOX86_64Tlv"),
             Self::MachOAarch64TlsAdrPage21 => write!(f, "MachOAarch64TlsAdrPage21"),
             Self::MachOAarch64TlsAdrPageOff12 => write!(f, "MachOAarch64TlsAdrPageOff12"),

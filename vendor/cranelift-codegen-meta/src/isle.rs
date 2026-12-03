@@ -188,7 +188,6 @@ pub fn get_isle_compilations(
                         src_opts.join("spaceship.isle"),
                         src_opts.join("spectre.isle"),
                         src_opts.join("vector.isle"),
-                        src_opts.join("pliron.isle"),
                     ],
                 ]
                 .concat(),

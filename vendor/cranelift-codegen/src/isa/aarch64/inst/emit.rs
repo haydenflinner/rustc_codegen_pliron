@@ -7,81 +7,16 @@ use crate::isa::aarch64;
 use crate::isa::aarch64::inst::*;
 use crate::trace;
 
-/// PLIRON (`PLIRON_X16`): the emit-time scratch register for address
-/// computation, and whether it must be preserved. Without the knob this
-/// is `x16` (`spilltmp_reg`), which regalloc never hands out. With it,
-/// x16 may hold a live value (x17 likewise — allocated, or pinned as a
-/// `return_call_indirect` destination), so the borrowed register is
-/// saved to the transient 16-byte slot below `sp` for the duration of
-/// the computation — the same convention as branch veneers, where a
-/// pre/post-indexed pair makes the slot real allocated stack between
-/// the save and the restore. `avoid` holds the registers the sequence
-/// still reads after borrowing or that the post-access restore would
-/// destroy (the mode's base register, the access's value/destination);
-/// the first free candidate is borrowed. `x29` (`fp`) is the last
-/// resort: it never appears in `avoid` when both IP registers do, and
-/// the save/restore makes any non-`sp` register safe to borrow.
-pub fn emit_scratch_reg(avoid: &[Reg]) -> (Reg, bool) {
-    if !x16_allocatable() {
-        return (spilltmp_reg(), false);
-    }
-    for cand in [spilltmp_reg(), tmp2_reg(), fp_reg()] {
-        if !avoid.contains(&cand) {
-            return (cand, true);
-        }
-    }
-    unreachable!("emit scratch: x16, x17 and fp all in the avoid set")
-}
-
-/// `emit_scratch_reg` with the addressing mode's base register added to
-/// the caller's avoid set.
-fn emit_scratch_reg_avoid(basereg: Reg, avoid: &[Reg]) -> (Reg, bool) {
-    let mut avoids: SmallVec<[Reg; 3]> = SmallVec::with_capacity(avoid.len() + 1);
-    avoids.push(basereg);
-    avoids.extend_from_slice(avoid);
-    emit_scratch_reg(&avoids)
-}
-
-/// `str tmp, [sp, #-16]!`: borrow an IP register as the emit scratch.
-pub(crate) fn emit_scratch_save(tmp: Reg) -> Inst {
-    Inst::Store64 {
-        rd: tmp,
-        mem: AMode::SPPreIndexed {
-            simm9: SImm9::maybe_from_i64(-16).unwrap(),
-        },
-        flags: MemFlagsData::trusted(),
-    }
-}
-
-/// `ldr tmp, [sp], #16`: hand the borrowed scratch back.
-pub(crate) fn emit_scratch_restore(tmp: Reg) -> Inst {
-    Inst::ULoad64 {
-        rd: Writable::from_reg(tmp),
-        mem: AMode::SPPostIndexed {
-            simm9: SImm9::maybe_from_i64(16).unwrap(),
-        },
-        flags: MemFlagsData::trusted(),
-    }
-}
-
 /// Memory addressing mode finalization: convert "special" modes (e.g.,
 /// generic arbitrary stack offset) into real addressing modes, possibly by
 /// emitting some helper instructions that come immediately before the use
 /// of this amode.
-///
-/// PLIRON: returns `(pre_insts, amode, post_insts)`. Under `PLIRON_X16`
-/// the address scratch may be an allocated (live) register, borrowed via
-/// `emit_scratch_reg`; the restore must come *after* the instruction
-/// that uses the computed address, so it travels separately as
-/// `post_insts` (empty unless borrowed).
 pub fn mem_finalize(
     sink: Option<&mut MachBuffer<Inst>>,
     mem: &AMode,
     access_ty: Type,
     state: &EmitState,
-    avoid: &[Reg],
-) -> (SmallVec<[Inst; 4]>, AMode, SmallVec<[Inst; 2]>) {
-    let no_post: SmallVec<[Inst; 2]> = smallvec![];
+) -> (SmallVec<[Inst; 4]>, AMode) {
     match mem {
         &AMode::RegOffset { off, .. }
         | &AMode::SPOffset { off }
@@ -122,87 +57,22 @@ pub fn mem_finalize(
 
             if let Some(simm9) = SImm9::maybe_from_i64(off) {
                 let mem = AMode::Unscaled { rn: basereg, simm9 };
-                (smallvec![], mem, no_post)
+                (smallvec![], mem)
             } else if let Some(uimm12) = UImm12Scaled::maybe_from_i64(off, access_ty) {
                 let mem = AMode::UnsignedOffset {
                     rn: basereg,
                     uimm12,
                 };
-                (smallvec![], mem, no_post)
-            } else if u64::try_from(off)
-                .ok()
-                .and_then(|o| {
-                    // A borrowed scratch (PLIRON_X16: save always) bumps
-                    // `sp` down 16 for its slot, so an `sp` base needs
-                    // `off + 16` to fit — check the bumped value here or
-                    // the `expect` below fires for `off` in (4079,4095].
-                    Imm12::maybe_from_u64(if x16_allocatable() && basereg == stack_reg() {
-                        o + 16
-                    } else {
-                        o
-                    })
-                })
-                .is_some()
-            {
-                // PLIRON: an offset an `add` immediate holds (a 16-byte
-                // vector slot at an offset that is not a multiple of 16,
-                // past the unscaled range): `add tmp, base, #off` and a
-                // plain `[tmp]`, not `mov tmp, #off` and `[base, tmp,
-                // sxtx]`. Same count, one register read less on the
-                // access, and a form every tool decodes (valgrind does
-                // not know the extended-register `ldr q`).
-                let (tmp, save) = emit_scratch_reg_avoid(basereg, avoid);
-                let tmp = Writable::from_reg(tmp);
-                // While borrowed, `sp` sits 16 lower: an `sp`-relative
-                // base needs the offset bumped by the slot's size.
-                let off = if save && basereg == stack_reg() {
-                    off + 16
-                } else {
-                    off
-                };
-                let imm12 = Imm12::maybe_from_u64(off as u64)
-                    .expect("the bump is small and aligned");
-                let mut pre: SmallVec<[Inst; 4]> = smallvec![];
-                let mut post: SmallVec<[Inst; 2]> = smallvec![];
-                if save {
-                    pre.push(emit_scratch_save(tmp.to_reg()));
-                    post.push(emit_scratch_restore(tmp.to_reg()));
-                }
-                pre.push(Inst::AluRRImm12 {
-                    alu_op: ALUOp::Add,
-                    size: OperandSize::Size64,
-                    rd: tmp,
-                    rn: basereg,
-                    imm12,
-                });
-                (
-                    pre,
-                    AMode::UnsignedOffset { rn: tmp.to_reg(), uimm12: UImm12Scaled::zero(access_ty) },
-                    post,
-                )
+                (smallvec![], mem)
             } else {
-                // PLIRON: `[base, tmp]` (the LSL form, no shift) instead
-                // of `[base, tmp, sxtx]`. With a 64-bit index the two
-                // address the same byte, the base may be SP in both, and
-                // valgrind decodes only this one for `ldr q` (regex's
-                // `ExecBuilder::build` has a 14KB frame: `ldr q0, [sp,
-                // x16, sxtx]` stopped callgrind with SIGILL).
-                let (tmp, save) = emit_scratch_reg_avoid(basereg, avoid);
-                let off = if save && basereg == stack_reg() {
-                    off + 16
-                } else {
-                    off
-                };
-                let mut pre = Inst::load_constant(Writable::from_reg(tmp), off as u64);
-                let mut post: SmallVec<[Inst; 2]> = smallvec![];
-                if save {
-                    pre.insert(0, emit_scratch_save(tmp));
-                    post.push(emit_scratch_restore(tmp));
-                }
+                let tmp = writable_spilltmp_reg();
                 (
-                    pre,
-                    AMode::RegReg { rn: basereg, rm: tmp },
-                    post,
+                    Inst::load_constant(tmp, off as u64),
+                    AMode::RegExtended {
+                        rn: basereg,
+                        rm: tmp.to_reg(),
+                        extendop: ExtendOp::SXTX,
+                    },
                 )
             }
         }
@@ -210,14 +80,14 @@ pub fn mem_finalize(
         AMode::Const { addr } => {
             let sink = match sink {
                 Some(sink) => sink,
-                None => return (smallvec![], mem.clone(), no_post),
+                None => return (smallvec![], mem.clone()),
             };
             let label = sink.get_label_for_constant(*addr);
             let label = MemLabel::Mach(label);
-            (smallvec![], AMode::Label { label }, no_post)
+            (smallvec![], AMode::Label { label })
         }
 
-        _ => (smallvec![], mem.clone(), no_post),
+        _ => (smallvec![], mem.clone()),
     }
 }
 
@@ -393,9 +263,6 @@ fn enc_ldst_reg(
     rd: Reg,
 ) -> u32 {
     let s_bit = if s_bit { 1 } else { 0 };
-    // PLIRON: keep the whitelist — the ldst-register option field only
-    // permits uxtw/sxtw/sxtx/lsl; uxtb/uxth/sxtb/sxth encodings trap at
-    // runtime (verified on Apple Silicon).
     let extend_bits = match extendop {
         Some(ExtendOp::UXTW) => 0b010,
         Some(ExtendOp::SXTW) => 0b110,
@@ -461,7 +328,7 @@ fn enc_vec_rrr_long(
     q: u32,
     u: u32,
     size: u32,
-    opc: u32,
+    bit14: u32,
     rm: Reg,
     rn: Reg,
     rd: Writable<Reg>,
@@ -469,13 +336,13 @@ fn enc_vec_rrr_long(
     debug_assert_eq!(q & 0b1, q);
     debug_assert_eq!(u & 0b1, u);
     debug_assert_eq!(size & 0b11, size);
-    debug_assert_eq!(opc & 0b111111, opc);
+    debug_assert_eq!(bit14 & 0b1, bit14);
 
-    0b0_0_0_01110_00_1_00000_000000_00000_00000
+    0b0_0_0_01110_00_1_00000_100000_00000_00000
         | q << 30
         | u << 29
         | size << 22
-        | opc << 10
+        | bit14 << 14
         | (machreg_to_vec(rm) << 16)
         | (machreg_to_vec(rn) << 5)
         | machreg_to_vec(rd.to_reg())
@@ -548,6 +415,15 @@ fn enc_ccmp_imm(size: OperandSize, rn: Reg, imm: UImm5, nzcv: NZCV, cond: Cond) 
         | cond.bits() << 12
         | machreg_to_gpr(rn) << 5
         | nzcv.bits()
+}
+
+impl BfmOp {
+    fn opc(self) -> u8 {
+        match self {
+            BfmOp::UBfm => 0b10,
+            BfmOp::SBfm => 0b00,
+        }
+    }
 }
 
 fn enc_bfm(opc: u8, size: OperandSize, rd: Writable<Reg>, rn: Reg, immr: u8, imms: u8) -> u32 {
@@ -754,33 +630,6 @@ fn enc_ldaxr(ty: Type, rt: Writable<Reg>, rn: Reg) -> u32 {
         | machreg_to_gpr(rt.to_reg())
 }
 
-// PLIRON: exclusive-pair encoders for wasmtime PR #14475 i128 atomics.
-fn enc_ldaxp(ty: Type, rt: Writable<Reg>, rt2: Writable<Reg>, rn: Reg) -> u32 {
-    let sz = match ty {
-        I64 => 0b1,
-        I32 => 0b0,
-        _ => unreachable!(),
-    };
-    0b10_0010000_1_1_11111_1_00000_00000_00000
-        | (sz << 30)
-        | (machreg_to_gpr(rt2.to_reg()) << 10)
-        | (machreg_to_gpr(rn) << 5)
-        | machreg_to_gpr(rt.to_reg())
-}
-
-fn enc_ldxp(ty: Type, rt: Writable<Reg>, rt2: Writable<Reg>, rn: Reg) -> u32 {
-    let sz = match ty {
-        I64 => 0b1,
-        I32 => 0b0,
-        _ => unreachable!(),
-    };
-    0b10_0010000_1_1_11111_0_00000_00000_00000
-        | (sz << 30)
-        | (machreg_to_gpr(rt2.to_reg()) << 10)
-        | (machreg_to_gpr(rn) << 5)
-        | machreg_to_gpr(rt.to_reg())
-}
-
 fn enc_stlxr(ty: Type, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
     let sz = match ty {
         I64 => 0b11,
@@ -796,34 +645,6 @@ fn enc_stlxr(ty: Type, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
         | machreg_to_gpr(rt)
 }
 
-fn enc_stlxp(ty: Type, rs: Writable<Reg>, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
-    let sz = match ty {
-        I64 => 0b1,
-        I32 => 0b0,
-        _ => unreachable!(),
-    };
-    0b10_0010000_0_1_00000_1_00000_00000_00000
-        | (sz << 30)
-        | (machreg_to_gpr(rs.to_reg()) << 16)
-        | (machreg_to_gpr(rt2) << 10)
-        | (machreg_to_gpr(rn) << 5)
-        | machreg_to_gpr(rt)
-}
-
-fn enc_stxp(ty: Type, rs: Writable<Reg>, rt: Reg, rt2: Reg, rn: Reg) -> u32 {
-    let sz = match ty {
-        I64 => 0b1,
-        I32 => 0b0,
-        _ => unreachable!(),
-    };
-    0b10_0010000_0_1_00000_0_00000_00000_00000
-        | (sz << 30)
-        | (machreg_to_gpr(rs.to_reg()) << 16)
-        | (machreg_to_gpr(rt2) << 10)
-        | (machreg_to_gpr(rn) << 5)
-        | machreg_to_gpr(rt)
-}
-
 fn enc_cas(size: u32, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
     debug_assert_eq!(size & 0b11, size);
 
@@ -834,8 +655,6 @@ fn enc_cas(size: u32, rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
         | machreg_to_gpr(rt)
 }
 
-// PLIRON: upstream aarch64 `caspal` encoder for the i128 atomic-CAS
-// LSE fast path (wasmtime PR #14475).
 fn enc_casp(rs: Writable<Reg>, rt: Reg, rn: Reg) -> u32 {
     debug_assert_eq!(machreg_to_gpr(rs.to_reg()) & 1, 0);
     debug_assert_eq!(machreg_to_gpr(rt) & 1, 0);
@@ -922,12 +741,6 @@ impl EmitInfo {
     pub fn new(flags: settings::Flags, isa_flags: aarch64::settings::Flags) -> Self {
         Self { flags, isa_flags }
     }
-}
-
-/// PLIRON: `PLIRON_PROBE_SP` (default on): the stack-probe loop moves `sp`.
-fn pliron_probe_sp() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_PROBE_SP").map_or(true, |v| v != "0"))
 }
 
 impl MachInstEmit for Inst {
@@ -1176,8 +989,7 @@ impl MachInstEmit for Inst {
             | &Inst::FpuLoad128 { rd, ref mem, flags } => {
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_insts, mem, mem_post) =
-                    mem_finalize(Some(sink), &mem, access_ty, state, &[rd.to_reg()]);
+                let (mem_insts, mem) = mem_finalize(Some(sink), &mem, access_ty, state);
 
                 for inst in mem_insts.into_iter() {
                     inst.emit(sink, emit_info, state);
@@ -1297,9 +1109,6 @@ impl MachInstEmit for Inst {
                         let reg = stack_reg();
                         sink.put4(enc_ldst_simm9(op, simm9, 0b01, reg, rd));
                     }
-                    &AMode::PostIndex { rn, simm9 } => {
-                        sink.put4(enc_ldst_simm9(op, simm9, 0b01, rn, rd));
-                    }
                     // Eliminated by `mem_finalize()` above.
                     &AMode::SPOffset { .. }
                     | &AMode::FPOffset { .. }
@@ -1309,11 +1118,6 @@ impl MachInstEmit for Inst {
                     | &AMode::RegOffset { .. } => {
                         panic!("Should not see {mem:?} here!")
                     }
-                }
-
-                // PLIRON: restore the borrowed scratch (`PLIRON_X16`).
-                for inst in mem_post.into_iter() {
-                    inst.emit(sink, emit_info, state);
                 }
             }
 
@@ -1327,10 +1131,7 @@ impl MachInstEmit for Inst {
             | &Inst::FpuStore128 { rd, ref mem, flags } => {
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                // `rd` is the stored value: the scratch must not clobber
-                // it (`PLIRON_X16`).
-                let (mem_insts, mem, mem_post) =
-                    mem_finalize(Some(sink), &mem, access_ty, state, &[rd]);
+                let (mem_insts, mem) = mem_finalize(Some(sink), &mem, access_ty, state);
 
                 for inst in mem_insts.into_iter() {
                     inst.emit(sink, emit_info, state);
@@ -1404,9 +1205,6 @@ impl MachInstEmit for Inst {
                         let reg = stack_reg();
                         sink.put4(enc_ldst_simm9(op, simm9, 0b01, reg, rd));
                     }
-                    &AMode::PostIndex { rn, simm9 } => {
-                        sink.put4(enc_ldst_simm9(op, simm9, 0b01, rn, rd));
-                    }
                     // Eliminated by `mem_finalize()` above.
                     &AMode::SPOffset { .. }
                     | &AMode::FPOffset { .. }
@@ -1417,66 +1215,6 @@ impl MachInstEmit for Inst {
                         panic!("Should not see {mem:?} here!")
                     }
                 }
-
-                // PLIRON: restore the borrowed scratch (`PLIRON_X16`).
-                for inst in mem_post.into_iter() {
-                    inst.emit(sink, emit_info, state);
-                }
-            }
-
-            &Inst::LoadPost {
-                op,
-                rd,
-                rwb: _,
-                rn,
-                simm9,
-                flags,
-            } => {
-                let op = match op {
-                    LoadPostOp::ULoad8 => 0b0011100001,
-                    LoadPostOp::SLoad8 => 0b0011100010,
-                    LoadPostOp::ULoad16 => 0b0111100001,
-                    LoadPostOp::SLoad16 => 0b0111100010,
-                    LoadPostOp::ULoad32 => 0b1011100001,
-                    LoadPostOp::SLoad32 => 0b1011100010,
-                    LoadPostOp::ULoad64 => 0b1111100001,
-                    LoadPostOp::FpuLoad16 => 0b0111110001,
-                    LoadPostOp::FpuLoad32 => 0b1011110001,
-                    LoadPostOp::FpuLoad64 => 0b1111110001,
-                    LoadPostOp::FpuLoad128 => 0b0011110011,
-                };
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                sink.put4(enc_ldst_simm9(op, simm9, 0b01, rn, rd.to_reg()));
-            }
-
-            &Inst::StorePost {
-                op,
-                rt,
-                rwb: _,
-                rn,
-                simm9,
-                flags,
-            } => {
-                let op = match op {
-                    StorePostOp::Store8 => 0b0011100000,
-                    StorePostOp::Store16 => 0b0111100000,
-                    StorePostOp::Store32 => 0b1011100000,
-                    StorePostOp::Store64 => 0b1111100000,
-                    StorePostOp::FpuStore16 => 0b0111110000,
-                    StorePostOp::FpuStore32 => 0b1011110000,
-                    StorePostOp::FpuStore64 => 0b1111110000,
-                    StorePostOp::FpuStore128 => 0b0011110010,
-                };
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                sink.put4(enc_ldst_simm9(op, simm9, 0b01, rn, rt));
             }
 
             &Inst::StoreP64 {
@@ -1503,10 +1241,6 @@ impl MachInstEmit for Inst {
                     &PairAMode::SPPostIndexed { simm7 } => {
                         assert_eq!(simm7.scale_ty, I64);
                         let reg = stack_reg();
-                        sink.put4(enc_ldst_pair(0b1010100010, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::PostIndex { reg, simm7 } => {
-                        assert_eq!(simm7.scale_ty, I64);
                         sink.put4(enc_ldst_pair(0b1010100010, simm7, reg, rt, rt2));
                     }
                 }
@@ -1539,77 +1273,6 @@ impl MachInstEmit for Inst {
                         assert_eq!(simm7.scale_ty, I64);
                         let reg = stack_reg();
                         sink.put4(enc_ldst_pair(0b1010100011, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::PostIndex { reg, simm7 } => {
-                        assert_eq!(simm7.scale_ty, I64);
-                        sink.put4(enc_ldst_pair(0b1010100011, simm7, reg, rt, rt2));
-                    }
-                }
-            }
-            &Inst::StoreP32 {
-                rt,
-                rt2,
-                ref mem,
-                flags,
-            } => {
-                let mem = mem.clone();
-                if let Some(trap_code) = flags.trap_code() {
-                    // Register the offset at which the actual store instruction starts.
-                    sink.add_trap(trap_code);
-                }
-                match &mem {
-                    &PairAMode::SignedOffset { reg, simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        sink.put4(enc_ldst_pair(0b0010100100, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::SPPreIndexed { simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        let reg = stack_reg();
-                        sink.put4(enc_ldst_pair(0b0010100110, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::SPPostIndexed { simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        let reg = stack_reg();
-                        sink.put4(enc_ldst_pair(0b0010100010, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::PostIndex { reg, simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        sink.put4(enc_ldst_pair(0b0010100010, simm7, reg, rt, rt2));
-                    }
-                }
-            }
-            &Inst::LoadP32 {
-                rt,
-                rt2,
-                ref mem,
-                flags,
-            } => {
-                let rt = rt.to_reg();
-                let rt2 = rt2.to_reg();
-                let mem = mem.clone();
-                if let Some(trap_code) = flags.trap_code() {
-                    // Register the offset at which the actual load instruction starts.
-                    sink.add_trap(trap_code);
-                }
-
-                match &mem {
-                    &PairAMode::SignedOffset { reg, simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        sink.put4(enc_ldst_pair(0b0010100101, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::SPPreIndexed { simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        let reg = stack_reg();
-                        sink.put4(enc_ldst_pair(0b0010100111, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::SPPostIndexed { simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        let reg = stack_reg();
-                        sink.put4(enc_ldst_pair(0b0010100011, simm7, reg, rt, rt2));
-                    }
-                    &PairAMode::PostIndex { reg, simm7 } => {
-                        assert_eq!(simm7.scale_ty, I32);
-                        sink.put4(enc_ldst_pair(0b0010100011, simm7, reg, rt, rt2));
                     }
                 }
             }
@@ -1655,10 +1318,6 @@ impl MachInstEmit for Inst {
                         let reg = stack_reg();
                         sink.put4(enc_ldst_vec_pair(opc, 0b01, true, simm7, reg, rt, rt2));
                     }
-                    &PairAMode::PostIndex { reg, simm7 } => {
-                        assert!(simm7.scale_ty == F64 || simm7.scale_ty == I8X16);
-                        sink.put4(enc_ldst_vec_pair(opc, 0b01, true, simm7, reg, rt, rt2));
-                    }
                 }
             }
             &Inst::FpuStoreP64 {
@@ -1701,10 +1360,6 @@ impl MachInstEmit for Inst {
                         let reg = stack_reg();
                         sink.put4(enc_ldst_vec_pair(opc, 0b01, false, simm7, reg, rt, rt2));
                     }
-                    &PairAMode::PostIndex { reg, simm7 } => {
-                        assert!(simm7.scale_ty == F64 || simm7.scale_ty == I8X16);
-                        sink.put4(enc_ldst_vec_pair(opc, 0b01, false, simm7, reg, rt, rt2));
-                    }
                 }
             }
             &Inst::Mov { size, rd, rm } => {
@@ -1717,12 +1372,7 @@ impl MachInstEmit for Inst {
                         // should never MOV to XZR.
                         assert!(rd.to_reg() != stack_reg());
 
-                        if rd.to_reg() == rm {
-                            // PLIRON: a 64-bit self-move is a no-op. ISLE's
-                            // `pliron_copy64` (coldargs' rebind copy) leaves
-                            // one whenever regalloc puts both sides in the
-                            // same register.
-                        } else if rm == stack_reg() {
+                        if rm == stack_reg() {
                             // We can't use ORR here, so use an `add rd, sp, #0` instead.
                             let imm12 = Imm12::maybe_from_u64(0).unwrap();
                             sink.put4(enc_arith_rr_imm12(
@@ -1790,10 +1440,6 @@ impl MachInstEmit for Inst {
             }
             &Inst::CSNeg { rd, rn, rm, cond } => {
                 sink.put4(enc_csel(rd, rn, rm, cond, 1, 1));
-            }
-            // PLIRON:
-            &Inst::CSInc { rd, rn, rm, cond } => {
-                sink.put4(enc_csel(rd, rn, rm, cond, 0, 1));
             }
             &Inst::CSet { rd, cond } => {
                 sink.put4(enc_csel(rd, zero_reg(), zero_reg(), cond.invert(), 0, 1));
@@ -1881,7 +1527,14 @@ impl MachInstEmit for Inst {
                     },
                     _ => None,
                 };
-
+                let zero_ext = match op {
+                    AtomicRMWLoopOp::Umin | AtomicRMWLoopOp::Umax => match ty {
+                        I16 => Some(ExtendOp::UXTH),
+                        I8 => Some(ExtendOp::UXTB),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 // sxt{b|h} the loaded result if necessary.
                 if sign_ext.is_some() {
                     let (_, from_bits) = sign_ext.unwrap();
@@ -1934,8 +1587,7 @@ impl MachInstEmit for Inst {
                             _ => unreachable!(),
                         };
 
-                        if sign_ext.is_some() {
-                            let (extendop, _) = sign_ext.unwrap();
+                        if let Some(extendop) = sign_ext.map(|(op, _)| op).or(zero_ext) {
                             Inst::AluRRRExtend {
                                 alu_op: ALUOp::SubS,
                                 size,
@@ -2010,189 +1662,6 @@ impl MachInstEmit for Inst {
                 ));
                 sink.use_label_at_offset(br_offset, again_label, LabelUse::Branch19);
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic RMW loop.
-            &Inst::AtomicRMW128Loop { op, flags, .. } => {
-                /* Emit this:
-                     again:
-                      ldaxp       x27, x23, [x25]
-                      op          x28, x21, x27, x23, x26, x22 // op is adds,subc,and,orr,eor
-                      stlxp       w24, x28, [x25]
-                      cbnz        x24, again
-
-                   Operand conventions:
-                      IN:  x25 (addr), x26 (low bytes of op), x22 (high bytes of op)
-                      OUT: x27 (low bytes of old value), x23 (high bytes of old value), x24 (trashed), x28 (trashed), x21 (trashed)
-
-                   It is unfortunate that, per the ARM documentation, x28 cannot be used for
-                   both the store-data and success-flag operands of stlxr.  This causes the
-                   instruction's behaviour to be "CONSTRAINED UNPREDICTABLE", so we use x24
-                   instead for the success-flag.
-                */
-                // TODO: We should not hardcode registers here, a better idea would be to
-                // pass some scratch registers in the AtomicRMWLoop pseudo-instruction, and use those
-                let xzr = zero_reg();
-                let x21 = xreg(21);
-                let x22 = xreg(22);
-                let x23 = xreg(23);
-                let x24 = xreg(24);
-                let x25 = xreg(25);
-                let x26 = xreg(26);
-                let x27 = xreg(27);
-                let x28 = xreg(28);
-                let x21wr = writable_xreg(21);
-                let x23wr = writable_xreg(23);
-                let x24wr = writable_xreg(24);
-                let x27wr = writable_xreg(27);
-                let x28wr = writable_xreg(28);
-                let again_label = sink.get_label();
-
-                // again:
-                sink.bind_label(again_label, &mut state.ctrl_plane);
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                sink.put4(enc_ldaxp(I64, x27wr, x23wr, x25)); // ldaxp x27, x23, [x25]
-
-                match op {
-                    AtomicRMWLoopOp::Xchg => {} // do nothing
-                    AtomicRMWLoopOp::Smax
-                    | AtomicRMWLoopOp::Umax
-                    | AtomicRMWLoopOp::Smin
-                    | AtomicRMWLoopOp::Umin => {
-                        // cmp x27, x26
-                        // sbcs xzr, x23, x22
-                        // csel.op x21, x22, x23
-                        // csel.op x28, x26, x27
-
-                        let cond = match op {
-                            AtomicRMWLoopOp::Smax => Cond::Lt,
-                            AtomicRMWLoopOp::Umax => Cond::Lo,
-                            AtomicRMWLoopOp::Smin => Cond::Ge,
-                            AtomicRMWLoopOp::Umin => Cond::Hs,
-                            _ => unreachable!(),
-                        };
-
-                        Inst::AluRRR {
-                            alu_op: ALUOp::SubS,
-                            size: OperandSize::Size64,
-                            rd: writable_zero_reg(),
-                            rn: x27,
-                            rm: x26,
-                        }
-                        .emit(sink, emit_info, state);
-
-                        Inst::AluRRR {
-                            alu_op: ALUOp::SbcS,
-                            size: OperandSize::Size64,
-                            rd: writable_zero_reg(),
-                            rn: x23,
-                            rm: x22,
-                        }
-                        .emit(sink, emit_info, state);
-
-                        Inst::CSel {
-                            cond,
-                            rd: x21wr,
-                            rn: x22,
-                            rm: x23,
-                        }
-                        .emit(sink, emit_info, state);
-
-                        Inst::CSel {
-                            cond,
-                            rd: x28wr,
-                            rn: x26,
-                            rm: x27,
-                        }
-                        .emit(sink, emit_info, state);
-                    }
-                    _ => {
-                        let (op_lo, op_hi) = match op {
-                            // adds x28, x27, x26
-                            // adc x21, x23, x22
-                            AtomicRMWLoopOp::Add => (ALUOp::AddS, ALUOp::Adc),
-                            // subs x28, x27, x26
-                            // sbc x21, x23, x22
-                            AtomicRMWLoopOp::Sub => (ALUOp::SubS, ALUOp::Sbc),
-                            // and x28, x27, x26
-                            // and x21, x23, x22
-                            AtomicRMWLoopOp::And | AtomicRMWLoopOp::Nand => {
-                                (ALUOp::And, ALUOp::And)
-                            }
-                            // orr x28, x27, x26
-                            // orr x21, x23, x22
-                            AtomicRMWLoopOp::Orr => (ALUOp::Orr, ALUOp::Orr),
-                            // eor x28, x27, x26
-                            // eor x21, x23, x22
-                            AtomicRMWLoopOp::Eor => (ALUOp::Eor, ALUOp::Eor),
-                            _ => unreachable!(),
-                        };
-
-                        Inst::AluRRR {
-                            alu_op: op_lo,
-                            size: OperandSize::Size64,
-                            rd: x28wr,
-                            rn: x27,
-                            rm: x26,
-                        }
-                        .emit(sink, emit_info, state);
-
-                        Inst::AluRRR {
-                            alu_op: op_hi,
-                            size: OperandSize::Size64,
-                            rd: x21wr,
-                            rn: x23,
-                            rm: x22,
-                        }
-                        .emit(sink, emit_info, state);
-
-                        if op == AtomicRMWLoopOp::Nand {
-                            // mvn x28, x28
-                            // mvn x21, x21
-
-                            Inst::AluRRR {
-                                alu_op: ALUOp::OrrNot,
-                                size: OperandSize::Size64,
-                                rd: x28wr,
-                                rn: xzr,
-                                rm: x28,
-                            }
-                            .emit(sink, emit_info, state);
-
-                            Inst::AluRRR {
-                                alu_op: ALUOp::OrrNot,
-                                size: OperandSize::Size64,
-                                rd: x21wr,
-                                rn: xzr,
-                                rm: x21,
-                            }
-                            .emit(sink, emit_info, state);
-                        }
-                    }
-                }
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                if op == AtomicRMWLoopOp::Xchg {
-                    sink.put4(enc_stlxp(I64, x24wr, x26, x22, x25)); // stlxp w24, x26, x22, [x25]
-                } else {
-                    sink.put4(enc_stlxp(I64, x24wr, x28, x21, x25)); // stlxp w24, x28, x21, [x25]
-                }
-
-                // cbnz w24, again
-                // Note, we're actually testing x24, and relying on the default zero-high-half
-                // rule in the assignment that `stlxp` does.
-                let br_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(again_label),
-                    CondBrKind::NotZero(x24, OperandSize::Size64),
-                ));
-                sink.use_label_at_offset(br_offset, again_label, LabelUse::Branch19);
-            }
             &Inst::AtomicCAS {
                 rd,
                 rs,
@@ -2216,7 +1685,6 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_cas(size, rd, rt, rn));
             }
-            // PLIRON: upstream aarch64 `caspal` emission (wasmtime PR #14475).
             Inst::AtomicCAS128 { args } => {
                 let &AtomicCAS128Args {
                     rd_lo,
@@ -2314,133 +1782,6 @@ impl MachInstEmit for Inst {
                 // out:
                 sink.bind_label(out_label, &mut state.ctrl_plane);
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic CAS loop.
-            &Inst::AtomicCAS128Loop { flags, .. } => {
-                /* Emit this:
-                    again:
-                     ldaxp       x27, x21, [x25]
-                     cmp         x27, x26
-                     b.ne        keep
-                     cmp         x21, x23
-                     b.ne        keep
-                     stlxp       w24, x28, x22, [x25]
-                     cbnz        w24, again
-                     b           out
-                    keep:
-                     stlxp       w24, x27, x21, [x25]
-                     cbnz        w24, again
-                    out:
-
-                  Operand conventions:
-                     IN:  x25 (addr), x26 (low bytes of expected value), x23 (high bytes of expected value), x28 (low bytes of replacement value), x22 (high bytes of replacement value)
-                     OUT: x27 (low bytes of old value), x21 (high bytes of old value), x24 (trashed)
-                */
-                let x21 = xreg(21);
-                let x22 = xreg(22);
-                let x23 = xreg(23);
-                let x24 = xreg(24);
-                let x25 = xreg(25);
-                let x26 = xreg(26);
-                let x27 = xreg(27);
-                let x28 = xreg(28);
-                let xzrwr = writable_zero_reg();
-                let x21wr = writable_xreg(21);
-                let x24wr = writable_xreg(24);
-                let x27wr = writable_xreg(27);
-                let again_label = sink.get_label();
-                let keep_label = sink.get_label();
-                let out_label = sink.get_label();
-
-                // again:
-                sink.bind_label(again_label, &mut state.ctrl_plane);
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // ldaxp x27, x21, [x25]
-                sink.put4(enc_ldaxp(I64, x27wr, x21wr, x25));
-
-                // cmp x27, x26
-                Inst::AluRRR {
-                    alu_op: ALUOp::SubS,
-                    size: OperandSize::Size64,
-                    rd: xzrwr,
-                    rn: x27,
-                    rm: x26,
-                }
-                .emit(sink, emit_info, state);
-
-                // b.ne keep
-                let br_keep_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(keep_label),
-                    CondBrKind::Cond(Cond::Ne),
-                ));
-                sink.use_label_at_offset(br_keep_offset, keep_label, LabelUse::Branch19);
-
-                // cmp x21, x23
-                Inst::AluRRR {
-                    alu_op: ALUOp::SubS,
-                    size: OperandSize::Size64,
-                    rd: xzrwr,
-                    rn: x21,
-                    rm: x23,
-                }
-                .emit(sink, emit_info, state);
-
-                // b.ne keep
-                let br_keep_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(keep_label),
-                    CondBrKind::Cond(Cond::Ne),
-                ));
-                sink.use_label_at_offset(br_keep_offset, keep_label, LabelUse::Branch19);
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // stlxp w24, x28, x22, [x25]
-                sink.put4(enc_stlxp(I64, x24wr, x28, x22, x25));
-
-                // cbnz w24, again
-                let br_again_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(again_label),
-                    CondBrKind::NotZero(x24, OperandSize::Size64),
-                ));
-                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
-
-                // b out
-                let b_out_offset = sink.cur_offset();
-                sink.put4(enc_jump26(
-                    0b000101,
-                    BranchTarget::Label(out_label).as_offset26_or_zero(),
-                ));
-                sink.use_label_at_offset(b_out_offset, out_label, LabelUse::Branch26);
-
-                // keep:
-                sink.bind_label(keep_label, &mut state.ctrl_plane);
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // stlxp w24, x27, x21, [x25]
-                sink.put4(enc_stlxp(I64, x24wr, x27, x21, x25));
-
-                // cbnz w24, again
-                let br_again_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(again_label),
-                    CondBrKind::NotZero(x24, OperandSize::Size64),
-                ));
-                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
-
-                // out:
-                sink.bind_label(out_label, &mut state.ctrl_plane);
-            }
             &Inst::LoadAcquire {
                 access_ty,
                 rt,
@@ -2453,41 +1794,6 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_ldar(access_ty, rt, rn));
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic load.
-            &Inst::LoadAcquire128 {
-                rt1,
-                rt2,
-                rn,
-                scratch,
-                flags,
-            } => {
-                let again_label = sink.get_label();
-
-                // again:
-                sink.bind_label(again_label, &mut state.ctrl_plane);
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // ldaxp rt1, rt2, [rn]
-                sink.put4(enc_ldaxp(I64, rt1, rt2, rn));
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // stxp scratch, rt1, rt2, [rn]
-                sink.put4(enc_stxp(I64, scratch, rt1.to_reg(), rt2.to_reg(), rn));
-
-                // cbnz scratch, again.
-                let br_again_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(again_label),
-                    CondBrKind::NotZero(scratch.to_reg(), OperandSize::Size64),
-                ));
-                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
-            }
             &Inst::StoreRelease {
                 access_ty,
                 rt,
@@ -2499,41 +1805,6 @@ impl MachInstEmit for Inst {
                 }
 
                 sink.put4(enc_stlr(access_ty, rt, rn));
-            }
-            // PLIRON: wasmtime PR #14475 128-bit atomic store.
-            &Inst::StoreRelease128 {
-                rt1,
-                rt2,
-                rn,
-                scratch,
-                flags,
-            } => {
-                let again_label = sink.get_label();
-
-                // again:
-                sink.bind_label(again_label, &mut state.ctrl_plane);
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // ldxp xzr, scratch, [rn]
-                sink.put4(enc_ldxp(I64, writable_zero_reg(), scratch, rn));
-
-                if let Some(trap_code) = flags.trap_code() {
-                    sink.add_trap(trap_code);
-                }
-
-                // stlxp scratch, rt1, rt2, [rn]
-                sink.put4(enc_stlxp(I64, scratch, rt1, rt2, rn));
-
-                // cbnz scratch, again.
-                let br_again_offset = sink.cur_offset();
-                sink.put4(enc_conditional_br(
-                    BranchTarget::Label(again_label),
-                    CondBrKind::NotZero(scratch.to_reg(), OperandSize::Size64),
-                ));
-                sink.use_label_at_offset(br_again_offset, again_label, LabelUse::Branch19);
             }
             &Inst::Fence {} => {
                 sink.put4(enc_dmb_ish()); // dmb ish
@@ -2552,8 +1823,6 @@ impl MachInstEmit for Inst {
             }
             &Inst::FpuMoveFromVec { rd, rn, idx, size } => {
                 let (imm5, shift, mask) = match size.lane_size() {
-                    // PLIRON: `dup h<d>, v<n>.h[i]` for packed-f16 lane reads.
-                    ScalarSize::Size16 => (0b00010, 2, 0b111),
                     ScalarSize::Size32 => (0b00100, 3, 0b011),
                     ScalarSize::Size64 => (0b01000, 4, 0b001),
                     _ => unimplemented!(),
@@ -2591,19 +1860,6 @@ impl MachInstEmit for Inst {
                     FPUOp1::Cvt64To32 => {
                         debug_assert_eq!(size, ScalarSize::Size64);
                         0b000_11110_01_1_000100_10000
-                    }
-                    // PLIRON: fcvt s<d>, h<n> / fcvt h<d>, s<n>. The ftype
-                    // field (bits 23:22) names the *source* precision and is
-                    // injected below from `size`; opc (bits 16:15) names the
-                    // destination: bits 20:15 are `0001` + opc (00 = s, 11 = h), the same
-                    // layout as Cvt64To32 (000100) / Cvt32To64 (000101).
-                    FPUOp1::Cvt16To32 => {
-                        debug_assert_eq!(size, ScalarSize::Size16);
-                        0b000_11110_00_1_000100_10000
-                    }
-                    FPUOp1::Cvt32To16 => {
-                        debug_assert_eq!(size, ScalarSize::Size32);
-                        0b000_11110_00_1_000111_10000
                     }
                 };
                 let top22 = top22 | size.ftype() << 12;
@@ -2867,9 +2123,6 @@ impl MachInstEmit for Inst {
                     VecShiftImmOp::Ushr => (true, 0b_001_011110_0000_000_000001_00000_00000_u32),
                     VecShiftImmOp::Sshr => (true, 0b_000_011110_0000_000_000001_00000_00000_u32),
                     VecShiftImmOp::Shl => (false, 0b_000_011110_0000_000_010101_00000_00000_u32),
-                    // immh selects the destination lane size; the shift is
-                    // encoded like a right shift on that size.
-                    VecShiftImmOp::Shrn => (true, 0b_000_011110_0000_000_100001_00000_00000_u32),
                 };
                 if size.is_128bits() {
                     template |= 0b1 << 30;
@@ -3381,33 +2634,19 @@ impl MachInstEmit for Inst {
                 alu_op,
                 high_half,
             } => {
-                let (u, size, opc) = match alu_op {
-                    VecRRRLongOp::Smull8 => (0b0, 0b00, 0b110000),
-                    VecRRRLongOp::Smull16 => (0b0, 0b01, 0b110000),
-                    VecRRRLongOp::Smull32 => (0b0, 0b10, 0b110000),
-                    VecRRRLongOp::Umull8 => (0b1, 0b00, 0b110000),
-                    VecRRRLongOp::Umull16 => (0b1, 0b01, 0b110000),
-                    VecRRRLongOp::Umull32 => (0b1, 0b10, 0b110000),
-                    // PLIRON: widening add — `Vd = Vn + widen(Vm half)`.
-                    VecRRRLongOp::Saddw8 => (0b0, 0b00, 0b000100),
-                    VecRRRLongOp::Saddw16 => (0b0, 0b01, 0b000100),
-                    VecRRRLongOp::Saddw32 => (0b0, 0b10, 0b000100),
-                    VecRRRLongOp::Uaddw8 => (0b1, 0b00, 0b000100),
-                    VecRRRLongOp::Uaddw16 => (0b1, 0b01, 0b000100),
-                    VecRRRLongOp::Uaddw32 => (0b1, 0b10, 0b000100),
-                    // PLIRON: widening add of two narrow operands.
-                    VecRRRLongOp::Saddl8 => (0b0, 0b00, 0b000000),
-                    VecRRRLongOp::Saddl16 => (0b0, 0b01, 0b000000),
-                    VecRRRLongOp::Saddl32 => (0b0, 0b10, 0b000000),
-                    VecRRRLongOp::Uaddl8 => (0b1, 0b00, 0b000000),
-                    VecRRRLongOp::Uaddl16 => (0b1, 0b01, 0b000000),
-                    VecRRRLongOp::Uaddl32 => (0b1, 0b10, 0b000000),
+                let (u, size, bit14) = match alu_op {
+                    VecRRRLongOp::Smull8 => (0b0, 0b00, 0b1),
+                    VecRRRLongOp::Smull16 => (0b0, 0b01, 0b1),
+                    VecRRRLongOp::Smull32 => (0b0, 0b10, 0b1),
+                    VecRRRLongOp::Umull8 => (0b1, 0b00, 0b1),
+                    VecRRRLongOp::Umull16 => (0b1, 0b01, 0b1),
+                    VecRRRLongOp::Umull32 => (0b1, 0b10, 0b1),
                 };
                 sink.put4(enc_vec_rrr_long(
                     high_half as u32,
                     u,
                     size,
-                    opc,
+                    bit14,
                     rm,
                     rn,
                     rd,
@@ -3422,19 +2661,16 @@ impl MachInstEmit for Inst {
                 high_half,
             } => {
                 debug_assert_eq!(rd.to_reg(), ri);
-                let (u, size) = match alu_op {
-                    VecRRRLongModOp::Umlal8 => (0b1, 0b00),
-                    VecRRRLongModOp::Umlal16 => (0b1, 0b01),
-                    VecRRRLongModOp::Umlal32 => (0b1, 0b10),
-                    VecRRRLongModOp::Smlal8 => (0b0, 0b00),
-                    VecRRRLongModOp::Smlal16 => (0b0, 0b01),
-                    VecRRRLongModOp::Smlal32 => (0b0, 0b10),
+                let (u, size, bit14) = match alu_op {
+                    VecRRRLongModOp::Umlal8 => (0b1, 0b00, 0b0),
+                    VecRRRLongModOp::Umlal16 => (0b1, 0b01, 0b0),
+                    VecRRRLongModOp::Umlal32 => (0b1, 0b10, 0b0),
                 };
                 sink.put4(enc_vec_rrr_long(
                     high_half as u32,
                     u,
                     size,
-                    0b100000,
+                    bit14,
                     rm,
                     rn,
                     rd,
@@ -3471,23 +2707,7 @@ impl MachInstEmit for Inst {
                     _ => false,
                 };
 
-                // PLIRON: packed-f16 ops encode in the "three same (fp16)"
-                // space — different opcodes, no sz bit — so they bypass the
-                // `enc_float_size` injection below.
-                let (top11, bit15_10) = if is_float
-                    && size.lane_size() == ScalarSize::Size16
-                {
-                    match alu_op {
-                        VecALUOp::Fadd => (0b000_01110_010, 0b000101),
-                        VecALUOp::Fsub => (0b000_01110_110, 0b000101),
-                        VecALUOp::Fmul => (0b001_01110_010, 0b000111),
-                        VecALUOp::Fdiv => (0b001_01110_010, 0b001111),
-                        VecALUOp::Fmax => (0b000_01110_010, 0b001101),
-                        VecALUOp::Fmin => (0b000_01110_110, 0b001101),
-                        _ => unreachable!("no fp16 vector encoding for {alu_op:?}"),
-                    }
-                } else {
-                    match alu_op {
+                let (top11, bit15_10) = match alu_op {
                     VecALUOp::Sqadd => (0b000_01110_00_1 | enc_size << 1, 0b000011),
                     VecALUOp::Sqsub => (0b000_01110_00_1 | enc_size << 1, 0b001011),
                     VecALUOp::Uqadd => (0b001_01110_00_1 | enc_size << 1, 0b000011),
@@ -3566,9 +2786,8 @@ impl MachInstEmit for Inst {
                     VecALUOp::Uzp2 => (0b01001110_00_0 | enc_size << 1, 0b010110),
                     VecALUOp::Trn1 => (0b01001110_00_0 | enc_size << 1, 0b001010),
                     VecALUOp::Trn2 => (0b01001110_00_0 | enc_size << 1, 0b011010),
-                    }
                 };
-                let top11 = if is_float && size.lane_size() != ScalarSize::Size16 {
+                let top11 = if is_float {
                     top11 | size.enc_float_size() << 1
                 } else {
                     top11
@@ -3584,19 +2803,12 @@ impl MachInstEmit for Inst {
                 size,
             } => {
                 debug_assert_eq!(rd.to_reg(), ri);
-                let (q, enc_size) = size.enc_size();
+                let (q, _enc_size) = size.enc_size();
 
                 let (top11, bit15_10) = match alu_op {
                     VecALUModOp::Bsl => (0b001_01110_01_1, 0b000111),
-                    // PLIRON: f16 lanes use the fp16 three-same space.
-                    VecALUModOp::Fmla if size.lane_size() == ScalarSize::Size16 => {
-                        (0b000_01110_010, 0b000011)
-                    }
                     VecALUModOp::Fmla => {
                         (0b000_01110_00_1 | (size.enc_float_size() << 1), 0b110011)
-                    }
-                    VecALUModOp::Fmls if size.lane_size() == ScalarSize::Size16 => {
-                        (0b000_01110_110, 0b000011)
                     }
                     VecALUModOp::Fmls => {
                         (0b000_01110_10_1 | (size.enc_float_size() << 1), 0b110011)
@@ -3606,24 +2818,9 @@ impl MachInstEmit for Inst {
                     // so it is baked into top11; only Q (from `size`) is variable.
                     // top11 (Q=0) | q<<9 with bit15_10 yields 0x4E809400 for .4S/.16B.
                     VecALUModOp::Sdot => (0b000_01110_10_0, 0b100101),
-                    // UDOT Vd.4S, Vn.16B, Vm.16B (FEAT_DotProd). Same as SDOT
-                    // but with the unsigned bit (bit 29) set — top11 +0b100000000.
-                    VecALUModOp::Udot => (0b001_01110_10_0, 0b100101),
                     // USDOT Vd.4S, Vn.16B, Vm.16B (FEAT_I8MM). Same shape as
                     // SDOT; only the opcode field differs.
                     VecALUModOp::Usdot => (0b000_01110_10_0, 0b100111),
-                    // MLA Vd.<T>, Vn.<T>, Vm.<T> — integer multiply-accumulate,
-                    // element size in bits 23:22 like `mul` (no .2d).
-                    VecALUModOp::Mla => {
-                        debug_assert_ne!(size, VectorSize::Size64x2);
-                        (0b000_01110_00_1 | enc_size << 1, 0b100101)
-                    }
-                    // MLS Vd.<T>, Vn.<T>, Vm.<T> — same as MLA but with the
-                    // unsigned bit (bit 29) set — top11 +0b100000000.
-                    VecALUModOp::Mls => {
-                        debug_assert_ne!(size, VectorSize::Size64x2);
-                        (0b001_01110_00_1 | enc_size << 1, 0b100101)
-                    }
                 };
                 sink.put4(enc_vec_rrr(top11 | q << 9, rm, bit15_10, rn, rd));
             }
@@ -3647,13 +2844,6 @@ impl MachInstEmit for Inst {
                 };
 
                 let (h, l) = match size {
-                    // PLIRON: `.2s` is a valid arrangement of the
-                    // lane-indexed floating-point FMLA/FMLS encodings;
-                    // SLP produces f32x2 kernels in the CubeCL JIT.
-                    VectorSize::Size32x2 => {
-                        assert!(idx < 2);
-                        (idx >> 1, idx & 1)
-                    }
                     VectorSize::Size32x4 => {
                         assert!(idx < 4);
                         (idx >> 1, idx & 1)
@@ -3773,18 +2963,35 @@ impl MachInstEmit for Inst {
                 from_bits,
                 to_bits,
             } => {
-                let (opc, size) = if signed {
-                    (0b00, OperandSize::from_bits(to_bits))
+                let (bfm_op, size) = if signed {
+                    (BfmOp::SBfm, OperandSize::from_bits(to_bits))
                 } else {
-                    (0b10, OperandSize::Size32)
+                    (BfmOp::UBfm, OperandSize::Size32)
                 };
+                let opc = bfm_op.opc();
                 sink.put4(enc_bfm(opc, size, rd, rn, 0, from_bits - 1));
             }
-            &Inst::UBfm { rd, rn, immr, imms, size } => {
-                sink.put4(enc_bfm(0b10, size, rd, rn, immr, imms));
+            &Inst::BitfieldMove {
+                size,
+                bfm_op,
+                rd,
+                rn,
+                immr,
+                imms,
+            } => {
+                let opc = bfm_op.opc();
+                sink.put4(enc_bfm(opc, size, rd, rn, immr.value(), imms.value()));
             }
-            &Inst::Bfm { rd, rn, rd_in: _, immr, imms, size } => {
-                sink.put4(enc_bfm(0b01, size, rd, rn, immr, imms));
+            &Inst::BitfieldMoveMod {
+                size,
+                rd,
+                ri,
+                rn,
+                immr,
+                imms,
+            } => {
+                debug_assert_eq!(rd.to_reg(), ri);
+                sink.put4(enc_bfm(0b01, size, rd, rn, immr.value(), imms.value()));
             }
             &Inst::Jump { ref dest } => {
                 let off = sink.cur_offset();
@@ -3859,21 +3066,10 @@ impl MachInstEmit for Inst {
                 // If this is a try-call, jump to the continuation
                 // (normal-return) block.
                 if let Some(try_call) = info.try_call_info.as_ref() {
-                    if try_call.continuation_elide {
-                        // PLIRON: the callee cannot return (`TrapCode::NORETURN_CALL`)
-                        // and code follows: no trap, no jump.
-                    } else if let Some(trap_code) = try_call.continuation_trap {
-                        // The continuation is a lone `trap`: emit it
-                        // inline (`bl; udf`) instead of jumping to a
-                        // cold block.
-                        let trap = Inst::Udf { trap_code };
-                        trap.emit(sink, emit_info, state);
-                    } else {
-                        let jmp = Inst::Jump {
-                            dest: BranchTarget::Label(try_call.continuation),
-                        };
-                        jmp.emit(sink, emit_info, state);
-                    }
+                    let jmp = Inst::Jump {
+                        dest: BranchTarget::Label(try_call.continuation),
+                    };
+                    jmp.emit(sink, emit_info, state);
                 }
 
                 // We produce an island above if needed, so disable
@@ -3917,21 +3113,10 @@ impl MachInstEmit for Inst {
                 // If this is a try-call, jump to the continuation
                 // (normal-return) block.
                 if let Some(try_call) = info.try_call_info.as_ref() {
-                    if try_call.continuation_elide {
-                        // PLIRON: the callee cannot return (`TrapCode::NORETURN_CALL`)
-                        // and code follows: no trap, no jump.
-                    } else if let Some(trap_code) = try_call.continuation_trap {
-                        // The continuation is a lone `trap`: emit it
-                        // inline (`bl; udf`) instead of jumping to a
-                        // cold block.
-                        let trap = Inst::Udf { trap_code };
-                        trap.emit(sink, emit_info, state);
-                    } else {
-                        let jmp = Inst::Jump {
-                            dest: BranchTarget::Label(try_call.continuation),
-                        };
-                        jmp.emit(sink, emit_info, state);
-                    }
+                    let jmp = Inst::Jump {
+                        dest: BranchTarget::Label(try_call.continuation),
+                    };
+                    jmp.emit(sink, emit_info, state);
                 }
 
                 // We produce an island above if needed, so disable
@@ -4058,179 +3243,91 @@ impl MachInstEmit for Inst {
                 rtmp2,
                 default,
                 ref targets,
-                checked,
+                ..
             } => {
-                // PLIRON (`PLIRON_JT_DIRECT`, default on, `=0` off): with an
-                // unreachable/unchecked default, the deferred narrow table
-                // indexes with `ridx` itself (`uxtw`) rather than copying it.
-                // Checked tables must use the clamped `rtmp2`: wasmtime#14826
-                // makes that clamp the only default-target path.
-                static JT_DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let direct = *JT_DIRECT.get_or_init(|| std::env::var("PLIRON_JT_DIRECT").as_deref() != Ok("0"))
-                    && sink.can_defer_jump_table(LabelUse::Adr21);
                 // This sequence is *one* instruction in the vcode, and is expanded only here at
                 // emission time, because we cannot allow the regalloc to insert spills/reloads in
                 // the middle; we depend on hardcoded PC-rel addressing below.
 
-                if checked {
-                    // PLIRON: backport of upstream wasmtime#14826
-                    // (GHSA-mghf-wjfp-p5xm). Do not branch to the default
-                    // target: `b.hs` has only +/-1MiB of range, while the
-                    // inline table in this atomic sequence can be larger
-                    // than that, leaving no point at which a veneer can be
-                    // inserted. The default target is instead the final
-                    // table entry (index `targets.len()`), and out-of-range
-                    // indices clamp to it. The flags come from the lowering's
-                    // unsigned comparison of `ridx` with `targets.len()`, so
-                    // `lo` means in-bounds. The select is also the Spectre
-                    // mitigation formerly performed by zeroing the index.
-                    let default_index = u64::try_from(targets.len()).unwrap();
-                    for inst in Inst::load_constant(rtmp2, default_index) {
-                        inst.emit(sink, emit_info, state);
-                    }
-                    let inst = Inst::CSel {
-                        rd: rtmp2,
-                        cond: Cond::Lo,
-                        rn: ridx,
-                        rm: rtmp2.to_reg(),
-                    };
+                // The default target is stored as the last entry in the
+                // jump table (at index `targets.len()`), and we clamp the
+                // index to that entry when it is out of bounds. This avoids
+                // any conditional branch to the default target: such a
+                // branch would have limited range, and the inline jump
+                // table that follows it can be arbitrarily large.
+                //
+                // The flags are set by a prior comparison of `ridx` against
+                // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
+                let default_index = u64::try_from(targets.len()).unwrap();
+                for inst in Inst::load_constant(rtmp2, default_index) {
                     inst.emit(sink, emit_info, state);
-                    // Prevent any data value speculation if spectre mitigations are
-                    // enabled.
-                    if emit_info.flags.enable_table_access_spectre_mitigation()
-                        && emit_info.isa_flags.use_csdb()
-                    {
-                        Inst::Csdb.emit(sink, emit_info, state);
-                    }
-                } else if !direct {
-                    // PLIRON: unreachable default. The index is in range,
-                    // so just copy it into rtmp2 (32-bit: `ridx` is
-                    // zero-extended).
-                    Inst::Mov { size: OperandSize::Size32, rd: rtmp2, rm: ridx }.emit(sink, emit_info, state);
+                }
+                // Clamp the index: in-bounds indices are kept, and
+                // out-of-bounds indices select the default entry. This is
+                // also the Spectre mitigation, since there is no
+                // conditional branch to mispredict.
+                let inst = Inst::CSel {
+                    rd: rtmp2,
+                    cond: Cond::Lo,
+                    rn: ridx,
+                    rm: rtmp2.to_reg(),
+                };
+                inst.emit(sink, emit_info, state);
+                // Prevent any data value speculation if spectre mitigations are
+                // enabled.
+                if emit_info.flags.enable_table_access_spectre_mitigation()
+                    && emit_info.isa_flags.use_csdb()
+                {
+                    Inst::Csdb.emit(sink, emit_info, state);
                 }
 
-                // PLIRON: deferred narrow table (`PLIRON_JT_NARROW=1`). The
-                // table goes after all code; `MachBuffer::finish` picks 1-,
-                // 2- or 4-byte entries holding (target - lowest target) / 4
-                // and patches the three placeholders below:
-                //   adr  rtmp1, table
-                //   ldr{b,h,} wtmp2, [rtmp1, wtmp2, uxtw #{0,1,2}]
-                //   adr  rtmp1, lowest_target
-                //   add  rtmp1, rtmp1, rtmp2, lsl #2
-                //   br   rtmp1
-                'jt: {
-                    if sink.can_defer_jump_table(LabelUse::Adr21) {
-                        let (r1, r2) = (rtmp1.to_reg(), rtmp2.to_reg());
-                        // A checked index is the clamped `rtmp2` even under
-                        // PLIRON_JT_DIRECT; the unchecked/UB form may use
-                        // the original index register directly.
-                        let ix = if direct && !checked { ridx } else { r2 };
-                        let uxtw = Some(ExtendOp::UXTW);
-                        let enc = |op: u32, scaled: bool| -> SmallVec<[u8; 8]> {
-                            SmallVec::from_slice(
-                                &enc_ldst_reg(op, r1, ix, scaled, uxtw, r2).to_le_bytes(),
-                            )
-                        };
-                        let load_enc = [
-                            enc(0b0011100001, false),
-                            enc(0b0111100001, true),
-                            enc(0b1011100001, true),
-                        ];
-                        let table_off = sink.cur_offset();
-                        sink.put4(enc_adr(0, rtmp1));
-                        let load_off = sink.cur_offset();
-                        sink.put_data(&load_enc[2]);
-                        let base_off = sink.cur_offset();
-                        sink.put4(enc_adr(0, rtmp1));
-                        Inst::AluRRRShift {
-                            alu_op: ALUOp::Add,
-                            size: OperandSize::Size64,
-                            rd: rtmp1,
-                            rn: r1,
-                            rm: r2,
-                            shiftop: ShiftOpAndAmt::new(
-                                ShiftOp::LSL,
-                                ShiftOpShiftImm::maybe_from_shift(2).unwrap(),
-                            ),
-                        }
-                        .emit(sink, emit_info, state);
-                        Inst::IndirectBr {
-                            rn: r1,
-                            targets: vec![],
-                        }
-                        .emit(sink, emit_info, state);
-                        let mut table_targets: SmallVec<[MachLabel; 16]> =
-                            targets.iter().copied().collect();
-                        if checked {
-                            // PLIRON: wasmtime#14826: the clamp above uses
-                            // index `targets.len()` for the default case.
-                            table_targets.push(default);
-                        }
-                        sink.defer_jump_table(MachDeferredJumpTable {
-                            targets: table_targets,
-                            table_use: (table_off, LabelUse::Adr21),
-                            base_use: (base_off, LabelUse::Adr21),
-                            load_off,
-                            load_enc,
-                            scale: 4,
-                        });
-                        break 'jt;
-                    }
-
-                    // Load address of jump table
-                    let inst = Inst::Adr { rd: rtmp1, off: 16 };
-                    inst.emit(sink, emit_info, state);
-                    // Load value out of jump table
-                    let inst = Inst::SLoad32 {
-                        rd: rtmp2,
-                        mem: AMode::reg_plus_reg_scaled_extended(
-                            rtmp1.to_reg(),
-                            rtmp2.to_reg(),
-                            ExtendOp::UXTW,
-                        ),
-                        flags: MemFlagsData::trusted(),
-                    };
-                    inst.emit(sink, emit_info, state);
-                    // Add base of jump table to jump-table-sourced block offset
-                    let inst = Inst::AluRRR {
-                        alu_op: ALUOp::Add,
-                        size: OperandSize::Size64,
-                        rd: rtmp1,
-                        rn: rtmp1.to_reg(),
-                        rm: rtmp2.to_reg(),
-                    };
-                    inst.emit(sink, emit_info, state);
-                    // Branch to computed address. (`targets` here is only used for successor queries
-                    // and is not needed for emission.)
-                    let inst = Inst::IndirectBr {
-                        rn: rtmp1.to_reg(),
-                        targets: vec![],
-                    };
-                    inst.emit(sink, emit_info, state);
-                    // Emit jump table (table of 32-bit offsets). PLIRON:
-                    // wasmtime#14826: a checked table carries the default
-                    // target in its final entry, where the clamp above can
-                    // select it without any range-limited default branch.
-                    let jt_off = sink.cur_offset();
-                    for target in targets
-                        .iter()
-                        .copied()
-                        .chain(checked.then_some(default))
-                    {
-                        let word_off = sink.cur_offset();
-                        // off_into_table is an addend here embedded in the label to be later patched
-                        // at the end of codegen. The offset is initially relative to this jump table
-                        // entry; with the extra addend, it'll be relative to the jump table's start,
-                        // after patching.
-                        let off_into_table = word_off - jt_off;
-                        sink.use_label_at_offset(word_off, target, LabelUse::PCRel32);
-                        sink.put4(off_into_table);
-                    }
-
-                    // Lowering produces an EmitIsland before using a JTSequence, so we can safely
-                    // disable the worst-case-size check in this case.
-                    start_off = sink.cur_offset();
+                // Load address of jump table
+                let inst = Inst::Adr { rd: rtmp1, off: 16 };
+                inst.emit(sink, emit_info, state);
+                // Load value out of jump table
+                let inst = Inst::SLoad32 {
+                    rd: rtmp2,
+                    mem: AMode::reg_plus_reg_scaled_extended(
+                        rtmp1.to_reg(),
+                        rtmp2.to_reg(),
+                        ExtendOp::UXTW,
+                    ),
+                    flags: MemFlagsData::trusted(),
+                };
+                inst.emit(sink, emit_info, state);
+                // Add base of jump table to jump-table-sourced block offset
+                let inst = Inst::AluRRR {
+                    alu_op: ALUOp::Add,
+                    size: OperandSize::Size64,
+                    rd: rtmp1,
+                    rn: rtmp1.to_reg(),
+                    rm: rtmp2.to_reg(),
+                };
+                inst.emit(sink, emit_info, state);
+                // Branch to computed address. (`targets` here is only used for successor queries
+                // and is not needed for emission.)
+                let inst = Inst::IndirectBr {
+                    rn: rtmp1.to_reg(),
+                    targets: vec![],
+                };
+                inst.emit(sink, emit_info, state);
+                // Emit jump table (table of 32-bit offsets), with the
+                // default target as the final entry.
+                let jt_off = sink.cur_offset();
+                for &target in targets.iter().chain(core::iter::once(&default)) {
+                    let word_off = sink.cur_offset();
+                    // off_into_table is an addend here embedded in the label to be later patched
+                    // at the end of codegen. The offset is initially relative to this jump table
+                    // entry; with the extra addend, it'll be relative to the jump table's start,
+                    // after patching.
+                    let off_into_table = word_off - jt_off;
+                    sink.use_label_at_offset(word_off, target, LabelUse::PCRel32);
+                    sink.put4(off_into_table);
                 }
+
+                // Lowering produces an EmitIsland before using a JTSequence, so we can safely
+                // disable the worst-case-size check in this case.
+                start_off = sink.cur_offset();
             }
             &Inst::LoadExtNameGot { rd, ref name } => {
                 // See this CE Example for the variations of this with and without BTI & PAUTH
@@ -4311,10 +3408,7 @@ impl MachInstEmit for Inst {
             }
             &Inst::LoadAddr { rd, ref mem } => {
                 let mem = mem.clone();
-                // `rd` must not be the borrowed scratch (`PLIRON_X16`):
-                // the post-access restore would overwrite the result.
-                let (mem_insts, mem, mem_post) =
-                    mem_finalize(Some(sink), &mem, I8, state, &[rd.to_reg()]);
+                let (mem_insts, mem) = mem_finalize(Some(sink), &mem, I8, state);
                 for inst in mem_insts.into_iter() {
                     inst.emit(sink, emit_info, state);
                 }
@@ -4324,8 +3418,6 @@ impl MachInstEmit for Inst {
                         let r = rn;
                         (r, Some((rm, extendop)), 0)
                     }
-                    // PLIRON: `mem_finalize`'s large-offset form (patch 132).
-                    AMode::RegReg { rn, rm } => (rn, Some((rm, ExtendOp::UXTX)), 0),
                     AMode::Unscaled { rn, simm9 } => {
                         let r = rn;
                         (r, None, simm9.value())
@@ -4379,30 +3471,9 @@ impl MachInstEmit for Inst {
                     // that no other instructions will be inserted here (we're emitting directly),
                     // and a live range of `tmp2` should not span this instruction, so this use
                     // should otherwise be correct.
-                    //
-                    // With `PLIRON_X17`, x17 is allocatable, so use `rd` (written here
-                    // anyway) unless it is also the base. With `PLIRON_X16` too,
-                    // `spilltmp` is also allocatable, so the base-is-destination case
-                    // borrows a register via `emit_scratch_reg` instead.
-                    let (tmp, save) = if !x17_allocatable() {
-                        debug_assert!(rd.to_reg() != tmp2_reg());
-                        debug_assert!(reg != tmp2_reg());
-                        (writable_tmp2_reg(), false)
-                    } else if rd.to_reg() != reg {
-                        (rd, false)
-                    } else if !x16_allocatable() {
-                        debug_assert!(reg != spilltmp_reg());
-                        (writable_spilltmp_reg(), false)
-                    } else {
-                        // Both IP registers are allocatable and the
-                        // destination is the base register: borrow a
-                        // scratch for the constant materialization.
-                        let (tmp, save) = emit_scratch_reg(&[rd.to_reg()]);
-                        if save {
-                            emit_scratch_save(tmp).emit(sink, emit_info, state);
-                        }
-                        (Writable::from_reg(tmp), save)
-                    };
+                    debug_assert!(rd.to_reg() != tmp2_reg());
+                    debug_assert!(reg != tmp2_reg());
+                    let tmp = writable_tmp2_reg();
                     for insn in Inst::load_constant(tmp, abs_offset).into_iter() {
                         insn.emit(sink, emit_info, state);
                     }
@@ -4414,15 +3485,6 @@ impl MachInstEmit for Inst {
                         rm: tmp.to_reg(),
                     };
                     add.emit(sink, emit_info, state);
-                    if save {
-                        emit_scratch_restore(tmp.to_reg()).emit(sink, emit_info, state);
-                    }
-                }
-
-                // PLIRON: restore the scratch `mem_finalize` borrowed
-                // (`PLIRON_X16`).
-                for inst in mem_post.into_iter() {
-                    inst.emit(sink, emit_info, state);
                 }
             }
             &Inst::Paci { key } => {
@@ -4623,47 +3685,15 @@ impl MachInstEmit for Inst {
                     imm12: step,
                 }
                 .emit(sink, emit_info, state);
-                // PLIRON: move `sp` with the probe and store at `[sp]`
-                // (`PLIRON_PROBE_SP=0` restores the store below `sp`).
-                // Upstream writes `[sp, start]` with `sp` unmoved; the
-                // kernel grows the stack for that, but valgrind only
-                // extends it for accesses at or above `sp`, so any
-                // program with a frame of more than three guard pages
-                // died under valgrind with SIGSEGV in the prologue
-                // (rust-compression's `main`, 17KB; the unrolled probes
-                // already move `sp`, wasmtime#7454). One more
-                // instruction a page, and one after the loop to put
-                // `sp` back (`start` is minus the distance moved).
-                let move_sp = pliron_probe_sp();
-                if move_sp {
-                    Inst::AluRRImm12 {
-                        alu_op: ALUOp::Sub,
-                        size: OperandSize::Size64,
-                        rd: regs::writable_stack_reg(),
+                Inst::Store32 {
+                    rd: regs::zero_reg(),
+                    mem: AMode::RegReg {
                         rn: regs::stack_reg(),
-                        imm12: step,
-                    }
-                    .emit(sink, emit_info, state);
-                    Inst::Store32 {
-                        rd: regs::zero_reg(),
-                        mem: AMode::UnsignedOffset {
-                            rn: regs::stack_reg(),
-                            uimm12: UImm12Scaled::zero(I32),
-                        },
-                        flags: MemFlagsData::trusted(),
-                    }
-                    .emit(sink, emit_info, state);
-                } else {
-                    Inst::Store32 {
-                        rd: regs::zero_reg(),
-                        mem: AMode::RegReg {
-                            rn: regs::stack_reg(),
-                            rm: start.to_reg(),
-                        },
-                        flags: MemFlagsData::trusted(),
-                    }
-                    .emit(sink, emit_info, state);
+                        rm: start.to_reg(),
+                    },
+                    flags: MemFlagsData::trusted(),
                 }
+                .emit(sink, emit_info, state);
                 Inst::AluRRR {
                     alu_op: ALUOp::AddS,
                     size: OperandSize::Size64,
@@ -4681,17 +3711,6 @@ impl MachInstEmit for Inst {
                 }
                 .emit(sink, emit_info, state);
                 sink.bind_label(loop_end, &mut state.ctrl_plane);
-                if move_sp {
-                    Inst::AluRRRExtend {
-                        alu_op: ALUOp::Sub,
-                        size: OperandSize::Size64,
-                        rd: regs::writable_stack_reg(),
-                        rn: regs::stack_reg(),
-                        rm: start.to_reg(),
-                        extendop: ExtendOp::UXTX,
-                    }
-                    .emit(sink, emit_info, state);
-                }
             }
         }
 
@@ -4709,832 +3728,6 @@ impl MachInstEmit for Inst {
 
     fn pretty_print_inst(&self, state: &mut Self::State) -> String {
         self.print_with_state(state)
-    }
-
-    fn fuse_with_next(&self, next: &Self, state: &Self::State) -> Option<Self> {
-        // A load/store's byte displacement, if it uses a simple
-        // `[rn + imm]` form — unsigned scaled or unscaled-signed, since
-        // pair offsets are signed anyway. The virtual stack-relative
-        // modes (`SlotOffset`, `SPOffset`, `FPOffset`, `IncomingArg`)
-        // and `RegOffset` are resolved exactly as `mem_finalize` will
-        // later do during this inst's own emission: the frame layout is
-        // final by emit time, so `adj`/`basereg` match. (Out-of-range
-        // resolved offsets simply fail the simm7 check below, same as
-        // a far register offset.)
-        fn uoff(mem: &AMode, state: &EmitState) -> Option<(Reg, i64)> {
-            match *mem {
-                AMode::UnsignedOffset { rn, uimm12 } => Some((rn, i64::from(uimm12.value()))),
-                AMode::Unscaled { rn, simm9 } => Some((rn, i64::from(simm9.value()))),
-                AMode::RegOffset { rn, off } => Some((rn, off)),
-                AMode::SPOffset { off } => Some((stack_reg(), off)),
-                AMode::FPOffset { off } => Some((fp_reg(), off)),
-                AMode::IncomingArg { off } => {
-                    let frame_layout = state.frame_layout();
-                    let resolved = i64::from(
-                        frame_layout.setup_area_size
-                            + frame_layout.tail_args_size
-                            + frame_layout.clobber_size
-                            + frame_layout.fixed_frame_storage_size
-                            + frame_layout.outgoing_args_size,
-                    ) - off;
-                    Some((stack_reg(), resolved))
-                }
-                AMode::SlotOffset { off } => {
-                    let adj = i64::from(state.frame_layout().outgoing_args_size);
-                    Some((stack_reg(), off + adj))
-                }
-                _ => None,
-            }
-        }
-        // Two accesses on adjacent `scale`-byte slots of the same base
-        // make an ldp/stp pair; `swap` says the second inst addressed
-        // the lower slot, so its register goes first.
-        fn pair_amode(
-            m1: &AMode,
-            m2: &AMode,
-            scale_ty: Type,
-            state: &EmitState,
-        ) -> Option<(PairAMode, bool)> {
-            let (r1, o1) = uoff(m1, state)?;
-            let (r2, o2) = uoff(m2, state)?;
-            if r1 != r2 {
-                return None;
-            }
-            // PLIRON: also try an fp-relative base when sp-resolution is
-            // in play — deep spillslots are beyond `ldp`/`stp`'s simm7
-            // from sp but sit just below fp (the clobber area). High-index
-            // slots are within ±512 of fp there.
-            let mut cands: SmallVec<[(Reg, i64, i64); 2]> = SmallVec::new();
-            cands.push((r1, o1, o2));
-            if r1 == stack_reg() && state.frame_layout().setup_area_size > 0 {
-                let s2f = i64::from(state.frame_layout().sp_to_fp());
-                cands.push((fp_reg(), o1 - s2f, o2 - s2f));
-            }
-            for (r, a, b) in cands {
-                let size = i64::from(scale_ty.bytes());
-                let (base, swap) = if b == a + size {
-                    (a, false)
-                } else if a == b + size {
-                    (b, true)
-                } else {
-                    continue;
-                };
-                if let Some(simm7) = SImm7Scaled::maybe_from_i64(base, scale_ty) {
-                    return Some((PairAMode::SignedOffset { reg: r, simm7 }, swap));
-                }
-            }
-            None
-        }
-        match (self, next) {
-            (
-                &Inst::FpuLoad128 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::FpuLoad128 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 || r1.to_reg() == r2.to_reg() {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, I8X16, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::FpuLoadP128 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::FpuLoad64 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::FpuLoad64 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 || r1.to_reg() == r2.to_reg() {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, F64, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::FpuLoadP64 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::ULoad64 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::ULoad64 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 || r1.to_reg() == r2.to_reg() {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, I64, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::LoadP64 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::ULoad32 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::ULoad32 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 || r1.to_reg() == r2.to_reg() {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, I32, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::LoadP32 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::FpuStore128 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::FpuStore128 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, I8X16, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::FpuStoreP128 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::FpuStore64 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::FpuStore64 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, F64, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::FpuStoreP64 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::Store64 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::Store64 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, I64, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::StoreP64 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            (
-                &Inst::Store32 { rd: r1, mem: ref m1, flags: f1 },
-                &Inst::Store32 { rd: r2, mem: ref m2, flags: f2 },
-            ) => {
-                if f1 != f2 {
-                    return None;
-                }
-                let (mem, swap) = pair_amode(m1, m2, I32, state)?;
-                let (rt, rt2) = if swap { (r2, r1) } else { (r1, r2) };
-                Some(Inst::StoreP32 {
-                    rt,
-                    rt2,
-                    mem,
-                    flags: f1,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn pair_fusion_crossable(&self) -> bool {
-        // Pure register dataflow: no memory access, no flag reads or
-        // writes that ordering with a store could disturb, no control
-        // flow, traps or calls. (Flag-computing ALU ops like `subs`
-        // still commute with stores — stores don't touch NZCV — and
-        // the caller's hazard check covers data registers.)
-        matches!(
-            self,
-            Inst::AluRRR { .. }
-                | Inst::AluRRRR { .. }
-                | Inst::AluRRImm12 { .. }
-                | Inst::AluRRImmLogic { .. }
-                | Inst::AluRRImmShift { .. }
-                | Inst::AluRRRShift { .. }
-                | Inst::AluRRRExtend { .. }
-                | Inst::BitRR { .. }
-                | Inst::Mov { .. }
-                | Inst::MovWide { .. }
-                | Inst::MovK { .. }
-                | Inst::Extend { .. }
-                | Inst::UBfm { .. }
-                | Inst::Bfm { .. }
-                | Inst::FpuMove32 { .. }
-                | Inst::FpuMove64 { .. }
-                | Inst::FpuMove128 { .. }
-                | Inst::FpuMoveFromVec { .. }
-                | Inst::FpuExtend { .. }
-                | Inst::FpuRR { .. }
-                | Inst::FpuRRR { .. }
-                | Inst::FpuRRI { .. }
-                | Inst::FpuRRIMod { .. }
-                | Inst::FpuRRRR { .. }
-                | Inst::FpuToInt { .. }
-                | Inst::IntToFpu { .. }
-                | Inst::FpuRound { .. }
-                | Inst::MovToFpu { .. }
-                | Inst::FpuMoveFPImm { .. }
-                | Inst::MovToVec { .. }
-                | Inst::MovFromVec { .. }
-                | Inst::MovFromVecSigned { .. }
-                | Inst::VecDup { .. }
-                | Inst::VecDupFromFpu { .. }
-                | Inst::VecDupFPImm { .. }
-                | Inst::VecDupImm { .. }
-                | Inst::VecExtend { .. }
-                | Inst::VecMovElement { .. }
-                | Inst::VecRRLong { .. }
-                | Inst::VecRRNarrowLow { .. }
-                | Inst::VecRRNarrowHigh { .. }
-                | Inst::VecRRPair { .. }
-                | Inst::VecRRRLong { .. }
-                | Inst::VecRRRLongMod { .. }
-                | Inst::VecRRPairLong { .. }
-                | Inst::VecRRR { .. }
-                | Inst::VecRRRMod { .. }
-                | Inst::VecFmlaElem { .. }
-                | Inst::VecMisc { .. }
-                | Inst::VecLanes { .. }
-                | Inst::VecShiftImm { .. }
-                | Inst::VecShiftImmMod { .. }
-                | Inst::VecExtract { .. }
-                | Inst::VecTbl { .. }
-                | Inst::VecTblExt { .. }
-        )
-    }
-
-    fn mem_signed_offset(&self) -> Option<(Reg, i64, Type)> {
-        // A load/store inst on a plain signed-offset register base:
-        // (base reg, byte offset, scale type for writeback immediates).
-        match self {
-            Inst::LoadP64 { mem, .. } | Inst::StoreP64 { mem, .. } => match mem {
-                &PairAMode::SignedOffset { reg, simm7 } => {
-                    Some((reg, i64::from(simm7.value), I64))
-                }
-                _ => None,
-            },
-            Inst::LoadP32 { mem, .. } | Inst::StoreP32 { mem, .. } => match mem {
-                &PairAMode::SignedOffset { reg, simm7 } => {
-                    Some((reg, i64::from(simm7.value), I32))
-                }
-                _ => None,
-            },
-            Inst::FpuLoadP64 { mem, .. } | Inst::FpuStoreP64 { mem, .. } => match mem {
-                &PairAMode::SignedOffset { reg, simm7 } => {
-                    Some((reg, i64::from(simm7.value), F64))
-                }
-                _ => None,
-            },
-            Inst::FpuLoadP128 { mem, .. } | Inst::FpuStoreP128 { mem, .. } => match mem {
-                &PairAMode::SignedOffset { reg, simm7 } => {
-                    Some((reg, i64::from(simm7.value), I8X16))
-                }
-                _ => None,
-            },
-            Inst::ULoad8 { mem, .. }
-            | Inst::SLoad8 { mem, .. }
-            | Inst::ULoad16 { mem, .. }
-            | Inst::SLoad16 { mem, .. }
-            | Inst::ULoad32 { mem, .. }
-            | Inst::SLoad32 { mem, .. }
-            | Inst::ULoad64 { mem, .. }
-            | Inst::Store8 { mem, .. }
-            | Inst::Store16 { mem, .. }
-            | Inst::Store32 { mem, .. }
-            | Inst::Store64 { mem, .. }
-            | Inst::FpuLoad16 { mem, .. }
-            | Inst::FpuLoad32 { mem, .. }
-            | Inst::FpuLoad64 { mem, .. }
-            | Inst::FpuLoad128 { mem, .. }
-            | Inst::FpuStore16 { mem, .. }
-            | Inst::FpuStore32 { mem, .. }
-            | Inst::FpuStore64 { mem, .. }
-            | Inst::FpuStore128 { mem, .. } => {
-                let ty = self.mem_type().unwrap();
-                let (rn, off) = match mem {
-                    &AMode::Unscaled { rn, simm9 } => (rn, i64::from(simm9.value)),
-                    &AMode::UnsignedOffset { rn, uimm12 } => {
-                        (rn, i64::from(uimm12.value()))
-                    }
-                    &AMode::RegOffset { rn, off } => (rn, off),
-                    _ => return None,
-                };
-                Some((rn, off, ty))
-            }
-            _ => None,
-        }
-    }
-
-    fn post_index_imm_ok(&self, wb: i64) -> bool {
-        let ty = match self {
-            Inst::LoadP64 { .. } | Inst::StoreP64 { .. } => I64,
-            Inst::LoadP32 { .. } | Inst::StoreP32 { .. } => I32,
-            Inst::FpuLoadP64 { .. } | Inst::FpuStoreP64 { .. } => F64,
-            Inst::FpuLoadP128 { .. } | Inst::FpuStoreP128 { .. } => I8X16,
-            _ => return SImm9::maybe_from_i64(wb).is_some(),
-        };
-        SImm7Scaled::maybe_from_i64(wb, ty).is_some()
-    }
-
-    fn set_post_index(&mut self, wb: i64) {
-        // Post-index writeback with `Rn ∈ {Rt, Rt2}` is constrained
-        // unpredictable — the sweep must not put such a pair in a
-        // writeback chain.
-        let defs_base = match self {
-            Inst::LoadP64 { rt, rt2, mem, .. }
-            | Inst::LoadP32 { rt, rt2, mem, .. }
-            | Inst::FpuLoadP64 { rt, rt2, mem, .. }
-            | Inst::FpuLoadP128 { rt, rt2, mem, .. } => match &*mem {
-                &PairAMode::SignedOffset { reg, .. } => {
-                    rt.to_reg() == reg || rt2.to_reg() == reg
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        match self {
-            Inst::LoadP64 { mem, .. }
-            | Inst::StoreP64 { mem, .. }
-            | Inst::LoadP32 { mem, .. }
-            | Inst::StoreP32 { mem, .. }
-            | Inst::FpuLoadP64 { mem, .. }
-            | Inst::FpuStoreP64 { mem, .. }
-            | Inst::FpuLoadP128 { mem, .. }
-            | Inst::FpuStoreP128 { mem, .. } => {
-                if let PairAMode::SignedOffset { reg, simm7 } = *mem {
-                    debug_assert!(!defs_base);
-                    let simm7 = SImm7Scaled::maybe_from_i64(wb, simm7.scale_ty)
-                        .expect("post-index writeback out of range");
-                    *mem = PairAMode::PostIndex { reg, simm7 };
-                }
-            }
-            _ => {
-                if self.mem_type().is_none() {
-                    return;
-                }
-                let mem = match self {
-                    Inst::ULoad8 { mem, .. }
-                    | Inst::SLoad8 { mem, .. }
-                    | Inst::ULoad16 { mem, .. }
-                    | Inst::SLoad16 { mem, .. }
-                    | Inst::ULoad32 { mem, .. }
-                    | Inst::SLoad32 { mem, .. }
-                    | Inst::ULoad64 { mem, .. }
-                    | Inst::Store8 { mem, .. }
-                    | Inst::Store16 { mem, .. }
-                    | Inst::Store32 { mem, .. }
-                    | Inst::Store64 { mem, .. }
-                    | Inst::FpuLoad16 { mem, .. }
-                    | Inst::FpuLoad32 { mem, .. }
-                    | Inst::FpuLoad64 { mem, .. }
-                    | Inst::FpuLoad128 { mem, .. }
-                    | Inst::FpuStore16 { mem, .. }
-                    | Inst::FpuStore32 { mem, .. }
-                    | Inst::FpuStore64 { mem, .. }
-                    | Inst::FpuStore128 { mem, .. } => mem,
-                    _ => return,
-                };
-                let rn = match *mem {
-                    AMode::Unscaled { rn, .. }
-                    | AMode::UnsignedOffset { rn, .. }
-                    | AMode::RegOffset { rn, .. } => rn,
-                    _ => return,
-                };
-                let simm9 =
-                    SImm9::maybe_from_i64(wb).expect("post-index writeback out of range");
-                *mem = AMode::PostIndex { rn, simm9 };
-            }
-        }
-    }
-
-    fn flag_twin_candidate(&self) -> bool {
-        match self {
-            Inst::AluRRR { alu_op: ALUOp::Add | ALUOp::Sub, rd, .. }
-            | Inst::AluRRImm12 { alu_op: ALUOp::Add | ALUOp::Sub, rd, .. }
-            | Inst::AluRRRR { alu_op: ALUOp3::MAdd, rd, .. } => rd.to_reg() != zero_reg(),
-            _ => false,
-        }
-    }
-
-    fn flag_twin(&self, later: &Self) -> Option<Self> {
-        let flags_op = |op: ALUOp| match op {
-            ALUOp::Add => Some(ALUOp::AddS),
-            ALUOp::Sub => Some(ALUOp::SubS),
-            _ => None,
-        };
-        match (self, later) {
-            (
-                &Inst::AluRRR { alu_op, size, rd, rn, rm },
-                &Inst::AluRRR { alu_op: op2, size: size2, rd: rd2, rn: rn2, rm: rm2 },
-            ) if rd2.to_reg() == zero_reg() && size2 == size && Some(op2) == flags_op(alu_op) => {
-                // Addition commutes (the carry of `a + b` is that of
-                // `b + a`); subtraction's operands must match in order.
-                let same = (rn2, rm2) == (rn, rm) || (alu_op == ALUOp::Add && (rn2, rm2) == (rm, rn));
-                same.then_some(Inst::AluRRR { alu_op: op2, size, rd, rn, rm })
-            }
-            (
-                &Inst::AluRRImm12 { alu_op, size, rd, rn, imm12 },
-                &Inst::AluRRImm12 { alu_op: op2, size: size2, rd: rd2, rn: rn2, imm12: imm2 },
-            ) if rd2.to_reg() == zero_reg()
-                && size2 == size
-                && rn2 == rn
-                && (imm2.bits, imm2.shift12) == (imm12.bits, imm12.shift12)
-                && Some(op2) == flags_op(alu_op) =>
-            {
-                Some(Inst::AluRRImm12 { alu_op: op2, size, rd, rn, imm12 })
-            }
-            _ => None,
-        }
-    }
-
-    fn madd_mul_operands(&self) -> Option<(Reg, Reg, Reg)> {
-        match self {
-            &Inst::AluRRRR { alu_op: ALUOp3::MAdd, rd, rn, rm, ra, .. }
-                if rd.to_reg() != zero_reg() =>
-            {
-                Some((rn, rm, ra))
-            }
-            _ => None,
-        }
-    }
-
-    fn mul_def_with_operands(&self, rn: Reg, rm: Reg) -> Option<Reg> {
-        match self {
-            // A scalar `imul` lowers as `madd rd, a, b, xzr` (printed `mul`).
-            &Inst::AluRRRR { alu_op: ALUOp3::MAdd, rd, rn: mrn, rm: mrm, ra, .. }
-                if ra == zero_reg() && ((mrn, mrm) == (rn, rm) || (mrn, mrm) == (rm, rn)) =>
-            {
-                Some(rd.to_reg())
-            }
-            _ => None,
-        }
-    }
-
-    fn flag_twin_madd(&self, later: &Self, mulres: Reg) -> Option<Self> {
-        match (self, later) {
-            (
-                &Inst::AluRRRR { alu_op: ALUOp3::MAdd, size, rd, ra, .. },
-                &Inst::AluRRR { alu_op: ALUOp::AddS, size: size2, rd: rd2, rn: x, rm: y },
-            ) if rd2.to_reg() == zero_reg()
-                && size2 == size
-                && ((x == mulres && y == ra) || (y == mulres && x == ra)) =>
-            {
-                Some(Inst::AluRRR { alu_op: ALUOp::AddS, size, rd, rn: mulres, rm: ra })
-            }
-            _ => None,
-        }
-    }
-
-    fn flag_tested_reg(&self) -> Option<Reg> {
-        match self {
-            Inst::CondBr { kind, .. } | Inst::TrapIf { kind, .. } => match kind {
-                // `cbz`/`cbnz` on `xzr` have a fixed direction regardless
-                // of any flags — not a flag test.
-                &CondBrKind::Zero(rn, _) | &CondBrKind::NotZero(rn, _)
-                    if rn != zero_reg() =>
-                {
-                    Some(rn)
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn flag_test_on_cset(&self, cs: &Self) -> Option<Self> {
-        let tested = self.flag_tested_reg()?;
-        // `cset rd, cc` = `cc ? 1 : 0`; `csetm rd, cc` = `cc ? -1 : 0` —
-        // both nonzero iff `cc` holds.
-        let cc = match cs {
-            &Inst::CSet { rd, cond } | &Inst::CSetm { rd, cond }
-                if rd.to_reg() == tested =>
-            {
-                cond
-            }
-            _ => return None,
-        };
-        let kind = |k: &CondBrKind| match k {
-            CondBrKind::NotZero(..) => Some(CondBrKind::Cond(cc)),
-            CondBrKind::Zero(..) => Some(CondBrKind::Cond(cc.invert())),
-            _ => None,
-        };
-        match self {
-            &Inst::CondBr { taken, not_taken, kind: k } => {
-                Some(Inst::CondBr { taken, not_taken, kind: kind(&k)? })
-            }
-            &Inst::TrapIf { kind: k, trap_code } => {
-                Some(Inst::TrapIf { kind: kind(&k)?, trap_code })
-            }
-            _ => None,
-        }
-    }
-
-    fn flag_cc_branch(&self) -> bool {
-        matches!(
-            self,
-            Inst::CondBr { kind: CondBrKind::Cond(_), .. }
-                | Inst::TrapIf { kind: CondBrKind::Cond(_), .. }
-        )
-    }
-
-    fn flag_zero_test(&self) -> Option<Reg> {
-        match self {
-            // `cmp rn, #0`.
-            &Inst::AluRRImm12 { alu_op: ALUOp::SubS, rd, rn, imm12, .. }
-                if rd.to_reg() == zero_reg()
-                    && imm12.bits == 0
-                    && !imm12.shift12 =>
-            {
-                Some(rn)
-            }
-            // `tst rn, rn` (`ands xzr, rn, rn`).
-            &Inst::AluRRR { alu_op: ALUOp::AndS, rd, rn, rm, .. }
-                if rd.to_reg() == zero_reg() && rn == rm =>
-            {
-                Some(rn)
-            }
-            // `tst rn, #mask` with bit 0 set — on the 0/1 a `cset`
-            // produces this is the nonzero test.
-            &Inst::AluRRImmLogic { alu_op: ALUOp::AndS, rd, rn, imml, .. }
-                if rd.to_reg() == zero_reg() && (imml.value() & 1) == 1 =>
-            {
-                Some(rn)
-            }
-            _ => None,
-        }
-    }
-
-    fn flag_branch_cset_fuse(&self, s: &Self, cs: &Self) -> Option<Self> {
-        let zr = s.flag_zero_test()?;
-        // `cset rd, cc` = `cc ? 1 : 0`; `csetm rd, cc` = `cc ? -1 : 0` —
-        // both nonzero iff `cc` holds.
-        let cc = match cs {
-            &Inst::CSet { rd, cond } | &Inst::CSetm { rd, cond }
-                if rd.to_reg() == zr =>
-            {
-                cond
-            }
-            _ => return None,
-        };
-        let map = |k: &CondBrKind| match k {
-            CondBrKind::Cond(Cond::Ne) => Some(CondBrKind::Cond(cc)),
-            CondBrKind::Cond(Cond::Eq) => Some(CondBrKind::Cond(cc.invert())),
-            _ => None,
-        };
-        match self {
-            &Inst::CondBr { taken, not_taken, kind: k } => {
-                Some(Inst::CondBr { taken, not_taken, kind: map(&k)? })
-            }
-            &Inst::TrapIf { kind: k, trap_code } => {
-                Some(Inst::TrapIf { kind: map(&k)?, trap_code })
-            }
-            _ => None,
-        }
-    }
-
-    fn nzcv_free(&self) -> bool {
-        let quiet = |op: ALUOp| {
-            !matches!(
-                op,
-                ALUOp::AddS | ALUOp::SubS | ALUOp::AndS | ALUOp::Adc | ALUOp::AdcS | ALUOp::Sbc | ALUOp::SbcS
-            )
-        };
-        match self {
-            Inst::AluRRR { alu_op, .. }
-            | Inst::AluRRImm12 { alu_op, .. }
-            | Inst::AluRRImmLogic { alu_op, .. }
-            | Inst::AluRRImmShift { alu_op, .. }
-            | Inst::AluRRRShift { alu_op, .. }
-            | Inst::AluRRRExtend { alu_op, .. } => quiet(*alu_op),
-            Inst::AluRRRR { .. }
-            | Inst::BitRR { .. }
-            | Inst::Mov { .. }
-            | Inst::MovWide { .. }
-            | Inst::MovK { .. }
-            | Inst::Extend { .. }
-            | Inst::UBfm { .. }
-            | Inst::Bfm { .. }
-            | Inst::Nop0
-            | Inst::Nop4
-            | Inst::ULoad8 { .. }
-            | Inst::SLoad8 { .. }
-            | Inst::ULoad16 { .. }
-            | Inst::SLoad16 { .. }
-            | Inst::ULoad32 { .. }
-            | Inst::SLoad32 { .. }
-            | Inst::ULoad64 { .. }
-            | Inst::Store8 { .. }
-            | Inst::Store16 { .. }
-            | Inst::Store32 { .. }
-            | Inst::Store64 { .. }
-            | Inst::StoreP64 { .. }
-            | Inst::LoadP64 { .. }
-            | Inst::FpuLoad32 { .. }
-            | Inst::FpuLoad64 { .. }
-            | Inst::FpuLoad128 { .. }
-            | Inst::FpuStore32 { .. }
-            | Inst::FpuStore64 { .. }
-            | Inst::FpuStore128 { .. }
-            // Post-index forms (patch 90's writeback loads/stores):
-            // the address update is a plain add, no flags.
-            | Inst::StorePost { .. }
-            | Inst::LoadPost { .. } => true,
-            _ => false,
-        }
-    }
-
-    fn mem_offset_ok(&self, off: i64) -> bool {
-        match self {
-            Inst::LoadP64 { mem, .. }
-            | Inst::StoreP64 { mem, .. }
-            | Inst::LoadP32 { mem, .. }
-            | Inst::StoreP32 { mem, .. }
-            | Inst::FpuLoadP64 { mem, .. }
-            | Inst::FpuStoreP64 { mem, .. }
-            | Inst::FpuLoadP128 { mem, .. }
-            | Inst::FpuStoreP128 { mem, .. } => match mem {
-                PairAMode::SignedOffset { simm7, .. } => {
-                    SImm7Scaled::maybe_from_i64(off, simm7.scale_ty).is_some()
-                }
-                _ => false,
-            },
-            _ => match (self.mem_signed_offset(), self.mem_type()) {
-                (Some(_), Some(ty)) => {
-                    SImm9::maybe_from_i64(off).is_some()
-                        || UImm12Scaled::maybe_from_i64(off, ty).is_some()
-                }
-                _ => false,
-            },
-        }
-    }
-
-    fn set_mem_offset(&mut self, off: i64) {
-        let ty = self.mem_type();
-        match self {
-            Inst::LoadP64 { mem, .. }
-            | Inst::StoreP64 { mem, .. }
-            | Inst::LoadP32 { mem, .. }
-            | Inst::StoreP32 { mem, .. }
-            | Inst::FpuLoadP64 { mem, .. }
-            | Inst::FpuStoreP64 { mem, .. }
-            | Inst::FpuLoadP128 { mem, .. }
-            | Inst::FpuStoreP128 { mem, .. } => {
-                if let PairAMode::SignedOffset { reg, simm7 } = *mem {
-                    let simm7 = SImm7Scaled::maybe_from_i64(off, simm7.scale_ty)
-                        .expect("pair offset out of range");
-                    *mem = PairAMode::SignedOffset { reg, simm7 };
-                }
-            }
-            Inst::ULoad8 { mem, .. }
-            | Inst::SLoad8 { mem, .. }
-            | Inst::ULoad16 { mem, .. }
-            | Inst::SLoad16 { mem, .. }
-            | Inst::ULoad32 { mem, .. }
-            | Inst::SLoad32 { mem, .. }
-            | Inst::ULoad64 { mem, .. }
-            | Inst::Store8 { mem, .. }
-            | Inst::Store16 { mem, .. }
-            | Inst::Store32 { mem, .. }
-            | Inst::Store64 { mem, .. }
-            | Inst::FpuLoad16 { mem, .. }
-            | Inst::FpuLoad32 { mem, .. }
-            | Inst::FpuLoad64 { mem, .. }
-            | Inst::FpuLoad128 { mem, .. }
-            | Inst::FpuStore16 { mem, .. }
-            | Inst::FpuStore32 { mem, .. }
-            | Inst::FpuStore64 { mem, .. }
-            | Inst::FpuStore128 { mem, .. } => {
-                let rn = match *mem {
-                    AMode::Unscaled { rn, .. }
-                    | AMode::UnsignedOffset { rn, .. }
-                    | AMode::RegOffset { rn, .. } => rn,
-                    _ => return,
-                };
-                let ty = ty.expect("scalar access has a type");
-                *mem = if let Some(simm9) = SImm9::maybe_from_i64(off) {
-                    AMode::Unscaled { rn, simm9 }
-                } else {
-                    let uimm12 = UImm12Scaled::maybe_from_i64(off, ty)
-                        .expect("mem offset out of range");
-                    AMode::UnsignedOffset { rn, uimm12 }
-                };
-            }
-            _ => {}
-        }
-    }
-
-    fn set_mem_base_offset(&mut self, new_base: Reg, off: i64) {
-        let ty = self.mem_type();
-        match self {
-            Inst::LoadP64 { mem, .. }
-            | Inst::StoreP64 { mem, .. }
-            | Inst::LoadP32 { mem, .. }
-            | Inst::StoreP32 { mem, .. }
-            | Inst::FpuLoadP64 { mem, .. }
-            | Inst::FpuStoreP64 { mem, .. }
-            | Inst::FpuLoadP128 { mem, .. }
-            | Inst::FpuStoreP128 { mem, .. } => {
-                if let PairAMode::SignedOffset { simm7, .. } = *mem {
-                    let simm7 = SImm7Scaled::maybe_from_i64(off, simm7.scale_ty)
-                        .expect("pair offset out of range");
-                    *mem = PairAMode::SignedOffset {
-                        reg: new_base,
-                        simm7,
-                    };
-                }
-            }
-            Inst::ULoad8 { mem, .. }
-            | Inst::SLoad8 { mem, .. }
-            | Inst::ULoad16 { mem, .. }
-            | Inst::SLoad16 { mem, .. }
-            | Inst::ULoad32 { mem, .. }
-            | Inst::SLoad32 { mem, .. }
-            | Inst::ULoad64 { mem, .. }
-            | Inst::Store8 { mem, .. }
-            | Inst::Store16 { mem, .. }
-            | Inst::Store32 { mem, .. }
-            | Inst::Store64 { mem, .. }
-            | Inst::FpuLoad16 { mem, .. }
-            | Inst::FpuLoad32 { mem, .. }
-            | Inst::FpuLoad64 { mem, .. }
-            | Inst::FpuLoad128 { mem, .. }
-            | Inst::FpuStore16 { mem, .. }
-            | Inst::FpuStore32 { mem, .. }
-            | Inst::FpuStore64 { mem, .. }
-            | Inst::FpuStore128 { mem, .. } => {
-                let ty = ty.expect("scalar access has a type");
-                *mem = if let Some(simm9) = SImm9::maybe_from_i64(off) {
-                    AMode::Unscaled {
-                        rn: new_base,
-                        simm9,
-                    }
-                } else {
-                    let uimm12 = UImm12Scaled::maybe_from_i64(off, ty)
-                        .expect("mem offset out of range");
-                    AMode::UnsignedOffset {
-                        rn: new_base,
-                        uimm12,
-                    }
-                };
-            }
-            _ => {}
-        }
-    }
-
-    fn self_add_imm(&self) -> Option<(Reg, i64)> {
-        match self {
-            Inst::AluRRImm12 {
-                alu_op,
-                rd,
-                rn,
-                imm12,
-                ..
-            } if rd.to_reg() == *rn => match alu_op {
-                ALUOp::Add => Some((*rn, i64::from(imm12.value()))),
-                ALUOp::Sub => Some((*rn, -i64::from(imm12.value()))),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn sub_imm(&self) -> Option<(Reg, Reg, i64)> {
-        match self {
-            Inst::AluRRImm12 {
-                alu_op: ALUOp::Sub,
-                size: OperandSize::Size64,
-                rd,
-                rn,
-                imm12,
-            } if rd.to_reg() != *rn
-                && rd.to_reg() != zero_reg()
-                && *rn != zero_reg() =>
-            {
-                Some((rd.to_reg(), *rn, i64::from(imm12.value())))
-            }
-            _ => None,
-        }
     }
 }
 

@@ -91,18 +91,14 @@ impl UnwindCode {
                     )
                 };
                 writer.write_u8(*instruction_offset);
-                // The encoded offset is in units of 8 bytes for GPR saves and
-                // 16 bytes for XMM saves (matching LLVM's emission); the small
-                // form holds it in a u16.
-                let scale = if is_xmm { 16 } else { 8 };
-                let scaled_stack_offset = stack_offset / scale;
+                let scaled_stack_offset = stack_offset / 16;
                 if scaled_stack_offset <= u16::MAX as u32 {
                     writer.write_u8((*reg << 4) | (op_small as u8));
                     writer.write_u16_le(scaled_stack_offset as u16);
                 } else {
                     writer.write_u8((*reg << 4) | (op_large as u8));
-                    writer.write_u16_le(scaled_stack_offset as u16);
-                    writer.write_u16_le((scaled_stack_offset >> 16) as u16);
+                    writer.write_u16_le(*stack_offset as u16);
+                    writer.write_u16_le((stack_offset >> 16) as u16);
                 }
             }
             Self::StackAlloc {
@@ -145,10 +141,7 @@ impl UnwindCode {
                 }
             }
             Self::SaveXmm { stack_offset, .. } | Self::SaveReg { stack_offset, .. } => {
-                // Emit decides small vs far on the *scaled* offset (8-byte
-                // units for GPR saves, 16-byte for XMM); count the same way.
-                let scale = if matches!(self, Self::SaveXmm { .. }) { 16 } else { 8 };
-                if *stack_offset / scale <= u16::MAX as u32 {
+                if *stack_offset <= u16::MAX as u32 {
                     2
                 } else {
                     3
@@ -263,28 +256,7 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<crate::machinst::
                 offset_downward_to_clobbers,
                 ..
             } => {
-                // The UNWIND_INFO FrameOffset field is scaled by 16 and only
-                // four bits wide.
-                frame_register_offset = ensure_unwind_offset(offset_downward_to_clobbers / 16)?;
-                if frame_register_offset > 15 {
-                    warn!("clobber area too large to describe with a frame register");
-                    return Err(CodegenError::CodeTooLarge);
-                }
-                // PLIRON: `SetFPReg` lands RSP at the base of the clobber
-                // area (`FP - frame_offset*16`), but the `PushNonVol RBP`
-                // that follows must pop the saved FP *above* it. Between
-                // the two (in file order: this alloc right after
-                // `SetFPReg`), undo the clobber area so RSP reaches the
-                // saved-FP slot. Without it `RtlVirtualUnwind` reads a
-                // clobber slot as the saved RBP and the whole walk
-                // derails.
-                let clobber_span = u32::from(frame_register_offset) * 16;
-                if clobber_span >= 8 {
-                    unwind_codes.push(UnwindCode::StackAlloc {
-                        instruction_offset,
-                        size: clobber_span,
-                    });
-                }
+                frame_register_offset = ensure_unwind_offset(offset_downward_to_clobbers)?;
                 unwind_codes.push(UnwindCode::SetFPReg { instruction_offset });
             }
             &UnwindInst::StackAlloc { size } => {
@@ -322,15 +294,10 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<crate::machinst::
         max_unwind_offset = instruction_offset;
     }
 
-    // A frame register is present only when the prologue established one:
-    // frameless functions emit no `SetFPReg` and unwind relative to RSP.
-    let has_fp = unwind_codes
-        .iter()
-        .any(|c| matches!(c, UnwindCode::SetFPReg { .. }));
     Ok(UnwindInfo {
         flags: 0,
         prologue_size: max_unwind_offset,
-        frame_register: has_fp.then_some(UNWIND_RBP_REG),
+        frame_register: Some(UNWIND_RBP_REG),
         frame_register_offset,
         unwind_codes,
     })

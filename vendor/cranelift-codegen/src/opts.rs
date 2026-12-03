@@ -201,6 +201,19 @@ where
 impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     isle_common_prelude_methods!();
 
+    fn zero_constant(&mut self, ty: Type) -> Constant {
+        let data = vec![0; ty.bytes() as usize];
+        self.ctx.func.dfg.constants.insert(data.into())
+    }
+
+    fn f16_zero(&mut self) -> Ieee16 {
+        Ieee16::with_bits(0)
+    }
+
+    fn ty_vector(&mut self, ty: Type) -> Option<Type> {
+        ty.is_vector().then_some(ty)
+    }
+
     type inst_data_value_etor_returns = InstDataEtorIter<'a, 'b, 'c>;
 
     fn inst_data_value_etor(&mut self, eclass: Value, returns: &mut InstDataEtorIter<'a, 'b, 'c>) {
@@ -251,16 +264,6 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         self.ctx.func.dfg.value_type(val)
     }
 
-    fn pliron_remat_saddr(&mut self) -> Option<()> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        ON.get_or_init(|| std::env::var("PLIRON_REMAT_SADDR").as_deref() != Ok("0"))
-            .then_some(())
-    }
-
-    fn pliron_remat_call(&mut self) -> Option<()> {
-        crate::egraph::elaborate::remat_call_on().then_some(())
-    }
-
     fn resolve_jump_table_entry(&mut self, table: JumpTable, index: u64) -> BlockCall {
         let jt_data = &self.ctx.func.dfg.jump_tables[table];
         let entries = jt_data.as_slice();
@@ -298,175 +301,35 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         }
     }
 
-    /// PLIRON: remat is only profitable when the immediate encodes in a
-    /// single instruction — `iconst.i64` can cost a `movz`+`movk` chain
-    /// per use on aarch64, so rematerializing it inside a loop beats
-    /// pinning a vreg only for tiny immediates. `u16` (movz) or
-    /// sign-extended-`i16` (mov/movn) are one insn on every target.
-    fn imm64_remat_cheap(&mut self, ty: Type, imm: Imm64) -> Option<()> {
-        let v = self.i64_sextend_imm64(ty, imm);
-        (v == i64::from(v as u16) || v == i64::from(v as i16)).then_some(())
-    }
-
-    /// PLIRON: remat only pays when the op+imm still lowers to one
-    /// instruction — rematerializing `bxor v, 0x7465...` keeps the
-    /// constant in a register *and* re-xors it per use, a strict loss
-    /// versus keeping the result in a vreg. aarch64 add/sub take a
-    /// 12-bit immediate, optionally shifted left 12 (negative is a
-    /// sub-form swap); conservative for targets with wider immediate
-    /// fields, which only lose a neutral remat.
-    /// PLIRON: `opts/pliron.isle` rules (migrated clifpeep rewrites).
-    /// Default since 11-04; `PLIRON_EGRAPH_RULES=0` disables.
-    /// PLIRON (`PLIRON_MINCMP`, default on, `=0` off): `min(x, y) > y` and its
-    /// mirrors fold to false (`opts/pliron.isle`).
-    fn pliron_lowbits_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_LOWBITS").as_deref() != Ok("0"))
-    }
-
-    fn pliron_lowbits_mask(&mut self, k: u64, c: u64, m: u64) -> bool {
-        let t = k.trailing_zeros();
-        if k == 0 || t == 0 || t >= 64 {
-            return false;
-        }
-        // `m` is `-(2^s)`: ones from bit `s` up.
-        let s = m.trailing_zeros();
-        if s == 0 || s > t || m != (!0u64) << s {
-            return false;
-        }
-        c < (1u64 << s)
-    }
-
-    fn pliron_lowbits_nowrap(&mut self, k: u64, c: u64) -> bool {
-        let t = k.trailing_zeros();
-        k != 0 && t > 0 && t < 64 && c > 0 && c < (1u64 << t)
-    }
-
-    fn pliron_shl_factor(&mut self, sh: u64) -> u64 {
-        if sh > 0 && sh < 64 { 1u64 << sh } else { 0 }
-    }
-
-    fn pliron_mincmp_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_MINCMP").as_deref() != Ok("0"))
-    }
-
-    fn pliron_rules_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_EGRAPH_RULES").as_deref() != Ok("0"))
-    }
-
-    /// PLIRON: `PLIRON_FCMPFOLD` (default on, `=0` off), the `fcmpfold`
-    /// rules of `opts/pliron.isle`. This vendored crate cannot link
-    /// `pliron-cfg`, so keep the default in sync with `DEFAULT_ON` there.
-    fn pliron_fcmpfold_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_FCMPFOLD").as_deref() != Ok("0"))
-    }
-
-    /// PLIRON: `PLIRON_FMUL1` (default on, `=0` off), the `fmul1` rules;
-    /// keep in sync with `pliron-cfg`'s `DEFAULT_ON`.
-    fn pliron_fmul1_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_FMUL1").as_deref() != Ok("0"))
-    }
-
-    /// PLIRON: `PLIRON_XREDUCE` (on by default since 2026-11-26;
-    /// `=0` disables), the `xreduce` rules of
-    /// `opts/pliron.isle`: `ireduce` leftovers of the packed-field
-    /// deposit/extract chains sroa leaves in scalarized key code.
-    fn pliron_xreduce_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_XREDUCE").as_deref() != Ok("0"))
-    }
-
-    /// `x << k` keeps no bit below `n` when the effective shift — the
-    /// amount modulo the word width, CLIF's masking semantics — is at
-    /// least `n`.
-    fn pliron_ishl_clears(&mut self, n: u64, sbits: u64, k: u64) -> bool {
-        sbits > 0 && n > 0 && n <= sbits && k % sbits >= n
-    }
-
-    /// `x & m` keeps no bit below `n` when `m` clears them all.
-    fn pliron_band_clears(&mut self, n: u64, m: u64) -> bool {
-        n > 0 && n < 64 && m & ((1u64 << n) - 1) == 0
-    }
-
-    /// `(x & m) | (y << k)` reads as `y` alone in `[k, k+n)` when `m`
-    /// clears that window and it lies inside the `sbits`-wide word (a
-    /// wider window would have lost `y`'s top bits at the `ishl`).
-    fn pliron_field_clear(&mut self, n: u64, k: u64, m: u64, sbits: u64) -> bool {
-        if n == 0 || k >= sbits || sbits > 64 || k + n > sbits {
-            return false;
-        }
-        m & (((1u128 << n) - 1) << k) as u64 == 0
-    }
-
-    fn f32_cmp_fold(&mut self, cc: &FloatCC, a: Ieee32, b: Ieee32) -> u64 {
-        pliron_fcmp(
-            *cc,
-            f64::from(f32::from_bits(a.bits())),
-            f64::from(f32::from_bits(b.bits())),
-        )
-    }
-
-    fn f64_cmp_fold(&mut self, cc: &FloatCC, a: Ieee64, b: Ieee64) -> u64 {
-        pliron_fcmp(*cc, f64::from_bits(a.bits()), f64::from_bits(b.bits()))
-    }
-
-    fn imm64_addsub_imm(&mut self, ty: Type, imm: Imm64) -> Option<()> {
-        let v = self.i64_sextend_imm64(ty, imm).unsigned_abs();
-        (v <= 0xfff || (v & 0xfff == 0 && v <= 0xfff_000)).then_some(())
-    }
-
-    /// PLIRON: aarch64 logical-immediate encodability — the value must
-    /// be a replicated `e`-bit pattern (`e` a power of two up to the
-    /// type width) that is one cyclic run of set bits (a run of ones,
-    /// possibly rotated). All-ones is unencodable; all-zero folds
-    /// earlier. Vector and >64-bit types reject: their `band`/`bxor`
-    /// with a materialized constant is never a single instruction.
-    fn imm64_logic_imm(&mut self, ty: Type, imm: Imm64) -> Option<()> {
-        if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
-            return None;
-        }
-        let w = ty.bits();
-        let v = if w == 64 {
-            self.i64_sextend_imm64(ty, imm) as u64
-        } else {
-            (self.i64_sextend_imm64(ty, imm) as u64) & ((1u64 << w) - 1)
+    fn all_zero_etor(&mut self, (ty, inst_data): (Type, InstructionData)) -> Option<Type> {
+        let is_all_zero = match inst_data {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryIeee16 {
+                opcode: Opcode::F16const,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryIeee32 {
+                opcode: Opcode::F32const,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryIeee64 {
+                opcode: Opcode::F64const,
+                imm,
+            } => imm.bits() == 0,
+            InstructionData::UnaryConst {
+                opcode: Opcode::F128const | Opcode::Vconst,
+                constant_handle,
+            } => {
+                let constant = self.ctx.func.dfg.constants.get(constant_handle);
+                constant.len() == ty.bytes() as usize && constant.iter().all(|&byte| byte == 0)
+            }
+            _ => false,
         };
-        for e in [2u32, 4, 8, 16, 32, 64] {
-            if e > w {
-                break;
-            }
-            let (p, rep) = if e == 64 {
-                (v, v)
-            } else {
-                let m = (1u64 << e) - 1;
-                let p = v & m;
-                // Replicate `p` across `w` bits.
-                let mut rep = 0u64;
-                for _ in 0..(w / e) {
-                    rep = (rep << e) | p;
-                }
-                (p, rep)
-            };
-            if rep != v {
-                continue;
-            }
-            // One cyclic run of set bits: exactly two 0<->1
-            // transitions in the ring.
-            let rot = if e == 64 {
-                v.rotate_left(1)
-            } else {
-                let m = (1u64 << e) - 1;
-                ((p << 1) & m) | (p >> (e - 1))
-            };
-            if (p ^ rot).count_ones() == 2 {
-                return Some(());
-            }
-        }
-        None
+
+        is_all_zero.then_some(ty)
     }
 
     fn remat(&mut self, value: Value) -> Value {
@@ -585,28 +448,4 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
             shift_by: shift_by.try_into().unwrap(),
         }
     }
-}
-
-/// PLIRON: `fcmp cc, a, b` on two constants (f32 operands widened, which
-/// is exact), with `FloatCC`'s semantics: an unordered pair satisfies
-/// exactly the `Unordered*` codes, `Unordered` and `NotEqual`.
-fn pliron_fcmp(cc: FloatCC, a: f64, b: f64) -> u64 {
-    use core::cmp::Ordering::*;
-    let o = a.partial_cmp(&b);
-    u64::from(match cc {
-        FloatCC::Ordered => o.is_some(),
-        FloatCC::Unordered => o.is_none(),
-        FloatCC::Equal => o == Some(Equal),
-        FloatCC::NotEqual => o != Some(Equal),
-        FloatCC::OrderedNotEqual => matches!(o, Some(Less | Greater)),
-        FloatCC::UnorderedOrEqual => matches!(o, None | Some(Equal)),
-        FloatCC::LessThan => o == Some(Less),
-        FloatCC::LessThanOrEqual => matches!(o, Some(Less | Equal)),
-        FloatCC::GreaterThan => o == Some(Greater),
-        FloatCC::GreaterThanOrEqual => matches!(o, Some(Greater | Equal)),
-        FloatCC::UnorderedOrLessThan => matches!(o, None | Some(Less)),
-        FloatCC::UnorderedOrLessThanOrEqual => matches!(o, None | Some(Less | Equal)),
-        FloatCC::UnorderedOrGreaterThan => matches!(o, None | Some(Greater)),
-        FloatCC::UnorderedOrGreaterThanOrEqual => matches!(o, None | Some(Greater | Equal)),
-    })
 }

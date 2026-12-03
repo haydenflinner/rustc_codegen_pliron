@@ -20,15 +20,15 @@
 //! Here `Block1` and `Block2` would each have a single predecessor denoted as `(Block0, brif)`,
 //! while `Block3` would have a single predecessor denoted as `(Block1, jump block3)`.
 
-use crate::entity::EntityRef;
+use crate::bforest;
+use crate::entity::SecondaryMap;
 use crate::inst_predicates;
 use crate::ir::{Block, Function, Inst};
 use crate::timing;
-use alloc::vec::Vec;
+use core::mem;
 
 /// A basic block denoted by its enclosing Block and last instruction.
-/// PLIRON: `Copy`+`Clone` added — stored flat in the CSR arrays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct BlockPredecessor {
     /// Enclosing Block key.
     pub block: Block,
@@ -43,37 +43,35 @@ impl BlockPredecessor {
     }
 }
 
+/// A container for the successors and predecessors of some Block.
+#[derive(Clone, Default)]
+struct CFGNode {
+    /// Instructions that can branch or jump to this block.
+    ///
+    /// This maps branch instruction -> predecessor block which is redundant since the block containing
+    /// the branch instruction is available from the `layout.inst_block()` method. We store the
+    /// redundant information because:
+    ///
+    /// 1. Many `pred_iter()` consumers want the block anyway, so it is handily available.
+    /// 2. The `invalidate_block_successors()` may be called *after* branches have been removed from
+    ///    their block, but we still need to remove them form the old block predecessor map.
+    ///
+    /// The redundant block stored here is always consistent with the CFG successor lists, even after
+    /// the IR has been edited.
+    pub predecessors: bforest::Map<Inst, Block>,
+
+    /// Set of blocks that are the targets of branches and jumps in this block.
+    /// The set is ordered by block number, indicated by the `()` comparator type.
+    pub successors: bforest::Set<Block>,
+}
+
 /// The Control Flow Graph maintains a mapping of blocks to their predecessors
 /// and successors where predecessors are basic blocks and successors are
 /// basic blocks.
-///
-/// PLIRON: edge storage is flat CSR (`*_off` + packed arrays) instead of
-/// the original per-block bforest maps/sets. Iteration order is preserved:
-/// successors come out sorted by block number, predecessors sorted by
-/// branch instruction — the same order the bforest comparators produced.
-/// Rebuilding reuses the Vec capacities across `compute` calls, which
-/// matters because pliron's optimizer rebuilds the CFG tens of times per
-/// function.
 pub struct ControlFlowGraph {
-    /// Canonical edge list `(from, branch_inst, to)`. `build` leaves it
-    /// sorted by `(to, inst)`; `recompute_block` patches a block's
-    /// out-edges and rebuilds.
-    edges: Vec<(Block, Inst, Block)>,
-    /// CSR: `succs[succ_off[b]..succ_off[b+1]]` are `b`'s successors in
-    /// block order. Length `nblocks + 1`.
-    succ_off: Vec<u32>,
-    succs: Vec<Block>,
-    /// CSR: `preds[pred_off[b]..pred_off[b+1]]` are `b`'s predecessors in
-    /// branch-inst order. Length `nblocks + 1`.
-    pred_off: Vec<u32>,
-    preds: Vec<BlockPredecessor>,
-    /// `build` scatter space: the edge list grouped by source block, then
-    /// the counting-sort cursor for the pass that moves it back into
-    /// `edges` grouped by destination. Both keep capacity across
-    /// `compute` calls.
-    scratch: Vec<(Block, Inst, Block)>,
-    cur: Vec<u32>,
-    nblocks: u32,
+    data: SecondaryMap<Block, CFGNode>,
+    pred_forest: bforest::MapForest<Inst, Block>,
+    succ_forest: bforest::SetForest<Block>,
     valid: bool,
 }
 
@@ -81,29 +79,18 @@ impl ControlFlowGraph {
     /// Allocate a new blank control flow graph.
     pub fn new() -> Self {
         Self {
-            edges: Vec::new(),
-            succ_off: Vec::new(),
-            succs: Vec::new(),
-            pred_off: Vec::new(),
-            preds: Vec::new(),
-            scratch: Vec::new(),
-            cur: Vec::new(),
-            nblocks: 0,
+            data: SecondaryMap::new(),
             valid: false,
+            pred_forest: bforest::MapForest::new(),
+            succ_forest: bforest::SetForest::new(),
         }
     }
 
     /// Clear all data structures in this control flow graph.
-    ///
-    /// PLIRON: keeps the backing Vec capacities so a following `compute`
-    /// reallocates nothing.
     pub fn clear(&mut self) {
-        self.edges.clear();
-        self.succ_off.clear();
-        self.succs.clear();
-        self.pred_off.clear();
-        self.preds.clear();
-        self.nblocks = 0;
+        self.data.clear();
+        self.pred_forest.clear();
+        self.succ_forest.clear();
         self.valid = false;
     }
 
@@ -119,127 +106,33 @@ impl ControlFlowGraph {
     /// This will clear and overwrite any information already stored in this data structure.
     pub fn compute(&mut self, func: &Function) {
         let _tt = timing::flowgraph();
-        self.edges.clear();
+        self.clear();
+        self.data.resize(func.dfg.num_blocks());
+
         for block in &func.layout {
-            inst_predicates::visit_block_succs(func, block, |inst, dest, _| {
-                self.edges.push((block, inst, dest));
-            });
+            self.compute_block(func, block);
         }
-        self.build(func.dfg.num_blocks() as u32);
+
         self.valid = true;
     }
 
-    /// Rebuild the CSR tables from `edges`.
-    ///
-    /// PLIRON: counting-sorts the edge list by block index (O(E + B))
-    /// instead of two whole-list comparison sorts. Per-block segments are
-    /// then sorted by `(inst, to)` / `inst` — a block names at most a
-    /// handful of destinations, so these stay tiny — producing exactly the
-    /// order the old tuple sorts did, and leaving `edges` grouped by
-    /// destination block as before.
-    fn build(&mut self, nblocks: u32) {
-        self.nblocks = nblocks;
-        let nb = nblocks as usize;
-        let ne = self.edges.len();
+    fn compute_block(&mut self, func: &Function, block: Block) {
+        inst_predicates::visit_block_succs(func, block, |inst, dest, _| {
+            self.add_edge(block, inst, dest);
+        });
+    }
 
-        // Pass 1: group edges by source block. `succ_off` starts as the
-        // out-degree histogram + prefix sum; `cur` is the moving cursor.
-        self.succ_off.clear();
-        self.succ_off.resize(nb + 1, 0);
-        for &(from, _, _) in &self.edges {
-            self.succ_off[from.index() + 1] += 1;
+    fn invalidate_block_successors(&mut self, block: Block) {
+        // Temporarily take ownership because we need mutable access to self.data inside the loop.
+        // Unfortunately borrowck cannot see that our mut accesses to predecessors don't alias
+        // our iteration over successors.
+        let mut successors = mem::replace(&mut self.data[block].successors, Default::default());
+        for succ in successors.iter(&self.succ_forest) {
+            self.data[succ]
+                .predecessors
+                .retain(&mut self.pred_forest, |_, &mut e| e != block);
         }
-        for i in 1..=nb {
-            self.succ_off[i] += self.succ_off[i - 1];
-        }
-        self.cur.clear();
-        self.cur.extend_from_slice(&self.succ_off);
-        self.scratch.clear();
-        self.scratch
-            .resize(ne, (Block::new(0), Inst::new(0), Block::new(0)));
-        for &e in &self.edges {
-            let c = &mut self.cur[e.0.index()];
-            self.scratch[*c as usize] = e;
-            *c += 1;
-        }
-
-        // Successors: within a source's segment sort by (inst, to) and
-        // drop duplicate edges — a block may name the same destination
-        // more than once through one branch instruction (brif with
-        // identical arms, br_table repeats), matching the old Set's
-        // deduplication and block ordering.
-        self.succs.clear();
-        for b in 0..nb {
-            let s = self.succ_off[b] as usize;
-            let e = self.succ_off[b + 1] as usize;
-            // Overwrite the raw histogram offset with the final (deduped)
-            // start: entries are consumed left-to-right before index
-            // `b + 1` is itself rewritten next iteration.
-            self.succ_off[b] = self.succs.len() as u32;
-            let seg = &mut self.scratch[s..e];
-            seg.sort_unstable_by_key(|&(_, inst, to)| (inst, to));
-            let mut prev = None;
-            for &(_, inst, to) in seg.iter() {
-                if prev != Some((inst, to)) {
-                    self.succs.push(to);
-                    prev = Some((inst, to));
-                }
-            }
-        }
-        self.succ_off[nb] = self.succs.len() as u32;
-
-        // Pass 2: regroup the (already source-grouped) edges by
-        // destination block back into `edges`. `pred_off` starts as the
-        // in-degree histogram + prefix sum. An edge may name a block that
-        // is not in `dfg`'s block range — it can't be represented in the
-        // CSR arrays, and the old offsets version couldn't reach it
-        // either, so skip it in both passes.
-        self.pred_off.clear();
-        self.pred_off.resize(nb + 1, 0);
-        for &(_, _, to) in &self.scratch {
-            let ti = to.index();
-            if ti < nb {
-                self.pred_off[ti + 1] += 1;
-            }
-        }
-        for i in 1..=nb {
-            self.pred_off[i] += self.pred_off[i - 1];
-        }
-        self.cur.clear();
-        self.cur.extend_from_slice(&self.pred_off);
-        for i in 0..ne {
-            let e = self.scratch[i];
-            let ti = e.2.index();
-            if ti >= nb {
-                continue;
-            }
-            let c = &mut self.cur[ti];
-            self.edges[*c as usize] = e;
-            *c += 1;
-        }
-        self.edges.truncate(self.pred_off[nb] as usize);
-
-        // Predecessors: within a destination's segment sort by branch
-        // inst and dedupe — a branch table can name a destination
-        // repeatedly through one instruction, which the old
-        // `Map<Inst, Block>` stored once. Iteration stays in branch-inst
-        // order.
-        self.preds.clear();
-        for b in 0..nb {
-            let s = self.pred_off[b] as usize;
-            let e = self.pred_off[b + 1] as usize;
-            self.pred_off[b] = self.preds.len() as u32;
-            let seg = &mut self.edges[s..e];
-            seg.sort_unstable_by_key(|&(_, inst, _)| inst);
-            let mut prev = None;
-            for &(from, inst, _) in seg.iter() {
-                if prev != Some(inst) {
-                    self.preds.push(BlockPredecessor::new(from, inst));
-                    prev = Some(inst);
-                }
-            }
-        }
-        self.pred_off[nb] = self.preds.len() as u32;
+        successors.clear(&mut self.succ_forest);
     }
 
     /// Recompute the control flow graph of `block`.
@@ -248,40 +141,30 @@ impl ControlFlowGraph {
     /// from `block` while leaving edges to `block` intact. Its functionality a subset of that of the
     /// more expensive `compute`, and should be used when we know we don't need to recompute the CFG
     /// from scratch, but rather that our changes have been restricted to specific blocks.
-    ///
-    /// PLIRON: the CSR tables make single-block range patching awkward,
-    /// so this refreshes the block's out-edges in `edges` and rebuilds
-    /// the arrays — still just O(E), and nothing calls it hot.
     pub fn recompute_block(&mut self, func: &Function, block: Block) {
         debug_assert!(self.is_valid());
-        self.edges.retain(|&(from, _, _)| from != block);
-        inst_predicates::visit_block_succs(func, block, |inst, dest, _| {
-            self.edges.push((block, inst, dest));
-        });
-        self.build(self.nblocks);
+        self.invalidate_block_successors(block);
+        self.compute_block(func, block);
+    }
+
+    fn add_edge(&mut self, from: Block, from_inst: Inst, to: Block) {
+        self.data[from]
+            .successors
+            .insert(to, &mut self.succ_forest, &());
+        self.data[to]
+            .predecessors
+            .insert(from_inst, from, &mut self.pred_forest, &());
     }
 
     /// Get an iterator over the CFG predecessors to `block`.
     pub fn pred_iter(&self, block: Block) -> PredIter<'_> {
-        let b = block.index();
-        if b + 1 >= self.pred_off.len() {
-            return [].iter().copied();
-        }
-        self.preds[self.pred_off[b] as usize..self.pred_off[b + 1] as usize]
-            .iter()
-            .copied()
+        PredIter(self.data[block].predecessors.iter(&self.pred_forest))
     }
 
     /// Get an iterator over the CFG successors to `block`.
     pub fn succ_iter(&self, block: Block) -> SuccIter<'_> {
         debug_assert!(self.is_valid());
-        let b = block.index();
-        if b + 1 >= self.succ_off.len() {
-            return [].iter().copied();
-        }
-        self.succs[self.succ_off[b] as usize..self.succ_off[b + 1] as usize]
-            .iter()
-            .copied()
+        self.data[block].successors.iter(&self.succ_forest)
     }
 
     /// Get an iterator over all blocks this control-flow graph has storage for,
@@ -291,7 +174,7 @@ impl ControlFlowGraph {
     /// block that was created but never inserted, or has since been removed);
     /// such blocks have no predecessors or successors in the graph.
     pub fn blocks(&self) -> impl ExactSizeIterator<Item = Block> + '_ {
-        (0..self.nblocks).map(|i| Block::new(i as usize))
+        self.data.keys()
     }
 
     /// Get the number of blocks this control-flow graph has storage for.
@@ -300,7 +183,7 @@ impl ControlFlowGraph {
     /// computed from, and is an upper bound on the block indices appearing in
     /// the graph.
     pub fn num_blocks(&self) -> usize {
-        self.nblocks as usize
+        self.blocks().len()
     }
 
     /// Check if the CFG is in a valid state.
@@ -316,10 +199,18 @@ impl ControlFlowGraph {
 /// An iterator over block predecessors. The iterator type is `BlockPredecessor`.
 ///
 /// Each predecessor is an instruction that branches to the block.
-pub type PredIter<'a> = core::iter::Copied<core::slice::Iter<'a, BlockPredecessor>>;
+pub struct PredIter<'a>(bforest::MapIter<'a, Inst, Block>);
+
+impl<'a> Iterator for PredIter<'a> {
+    type Item = BlockPredecessor;
+
+    fn next(&mut self) -> Option<BlockPredecessor> {
+        self.0.next().map(|(i, e)| BlockPredecessor::new(e, i))
+    }
+}
 
 /// An iterator over block successors. The iterator type is `Block`.
-pub type SuccIter<'a> = core::iter::Copied<core::slice::Iter<'a, Block>>;
+pub type SuccIter<'a> = bforest::SetIter<'a, Block>;
 
 #[cfg(test)]
 mod tests {

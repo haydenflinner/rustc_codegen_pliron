@@ -2964,23 +2964,6 @@ impl<'a> Parser<'a> {
                     offset,
                 }
             }
-            // PLIRON: `vscatter flags x, p, idx+off` — three values plus offset.
-            InstructionFormat::Scatter => {
-                let flags = self.optional_memflags()?;
-                let flags = ctx.function.dfg.mem_flags.insert(flags).unwrap();
-                let arg = self.match_value("expected SSA value operand")?;
-                self.match_token(Token::Comma, "expected ',' between operands")?;
-                let addr = self.match_value("expected SSA value address")?;
-                self.match_token(Token::Comma, "expected ',' between operands")?;
-                let idx = self.match_value("expected SSA value operand")?;
-                let offset = self.optional_offset32()?;
-                InstructionData::Scatter {
-                    opcode,
-                    flags,
-                    args: [arg, addr, idx],
-                    offset,
-                }
-            }
             InstructionFormat::Trap => {
                 let code = self.match_enum("expected trap code")?;
                 InstructionData::Trap { opcode, code }

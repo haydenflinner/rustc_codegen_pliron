@@ -270,11 +270,6 @@ pub struct MachBuffer<I: VCodeInst> {
     data: SmallVec<[u8; 1024]>,
     /// The required alignment of this buffer.
     min_alignment: u32,
-    /// PLIRON: placement phase (`PLIRON_PLACE_PHASE`, see
-    /// [`crate::pliron_place_phase`]): the function will start this many
-    /// bytes past a multiple of its alignment, so `align_to` aligns
-    /// `offset + phase`. 0 outside the measurement knob.
-    pliron_phase: u32,
     /// Any relocations referring to this code. Note that only *external*
     /// relocations are tracked here; references to labels within the buffer are
     /// resolved before emission.
@@ -365,12 +360,6 @@ pub struct MachBuffer<I: VCodeInst> {
     /// containing a function body, this allows interpretation of
     /// runtime state given a view of an active stack frame.
     frame_layout: Option<MachBufferFrameLayout>,
-    /// PLIRON: jump tables to write at `finish` (see `MachDeferredJumpTable`).
-    deferred_jts: Vec<MachDeferredJumpTable<I>>,
-    /// PLIRON: upper bound on the bytes the rest of the function (code,
-    /// islands, deferred tables) can add after the current block starts;
-    /// `None` when jump-table deferral is off. Set by `VCode::emit`.
-    jt_tail_bound: Option<u64>,
 }
 
 impl MachBufferFinalized<Stencil> {
@@ -515,7 +504,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         MachBuffer {
             data: SmallVec::new(),
             min_alignment: I::function_alignment().minimum,
-            pliron_phase: 0,
             relocs: SmallVec::new(),
             traps: SmallVec::new(),
             call_sites: SmallVec::new(),
@@ -542,103 +530,6 @@ impl<I: VCodeInst> MachBuffer<I> {
             used_constants: Default::default(),
             open_patchable: false,
             frame_layout: None,
-            deferred_jts: Vec::new(),
-            jt_tail_bound: None,
-        }
-    }
-
-    /// PLIRON: set the bound on what the rest of the function can still emit
-    /// (see `jt_tail_bound`); `None` turns jump-table deferral off.
-    pub fn set_jt_tail_bound(&mut self, bound: Option<u64>) {
-        self.jt_tail_bound = bound;
-    }
-
-    /// PLIRON: may the ISA emit a deferred jump table here, whose two
-    /// address placeholders use `kind`? True when every target and the
-    /// table (written after everything else) are provably in `kind`'s range
-    /// from anywhere in the function emitted so far or still to come.
-    pub fn can_defer_jump_table(&self, kind: I::LabelUse) -> bool {
-        let Some(tail) = self.jt_tail_bound else {
-            return false;
-        };
-        let reach = u64::from(kind.max_pos_range().min(kind.max_neg_range()));
-        u64::from(self.cur_offset()) + tail < reach
-    }
-
-    /// PLIRON: the bytes emitted so far (scratch-buffer encodings).
-    pub fn emitted_bytes(&self) -> &[u8] {
-        &self.data
-    }
-
-    /// PLIRON: record a deferred jump table (see `MachDeferredJumpTable`).
-    pub fn defer_jump_table(&mut self, jt: MachDeferredJumpTable<I>) {
-        debug_assert!(jt.load_enc.iter().all(|e| e.len() == jt.load_enc[0].len()));
-        self.deferred_jts.push(jt);
-    }
-
-    /// PLIRON: write the deferred jump tables at the end of the buffer and
-    /// patch their dispatch sequences. Runs after the last island: every
-    /// label is bound and no branch can be chomped or moved any more.
-    fn emit_deferred_jump_tables(&mut self) {
-        static FORCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        // `PLIRON_JT_WIDTH=2|4`: minimum entry width (tests drive every encoding).
-        let min_w = *FORCE.get_or_init(|| {
-            std::env::var("PLIRON_JT_WIDTH")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1)
-        });
-        for jt in mem::take(&mut self.deferred_jts) {
-            let offs: SmallVec<[CodeOffset; 16]> = jt
-                .targets
-                .iter()
-                .map(|&l| {
-                    let o = self.resolve_label_offset(l);
-                    assert_ne!(o, UNKNOWN_LABEL_OFFSET, "jump-table target never bound");
-                    o
-                })
-                .collect();
-            let base = offs.iter().copied().min().unwrap_or(0);
-            let max_unit = offs
-                .iter()
-                .map(|&o| {
-                    assert_eq!((o - base) % jt.scale, 0, "misaligned jump-table target");
-                    (o - base) / jt.scale
-                })
-                .max()
-                .unwrap_or(0);
-            let (w, wi) = if max_unit <= 0xff && min_w <= 1 {
-                (1u32, 0)
-            } else if max_unit <= 0xffff && min_w <= 2 {
-                (2, 1)
-            } else {
-                (4, 2)
-            };
-            self.align_to(w);
-            let tab = self.cur_offset();
-            for &o in &offs {
-                let u = (o - base) / jt.scale;
-                match w {
-                    1 => self.put1(u as u8),
-                    2 => self.put2(u as u16),
-                    _ => self.put4(u),
-                }
-            }
-            let enc = &jt.load_enc[wi];
-            self.data[jt.load_off as usize..][..enc.len()].copy_from_slice(enc);
-            for (off, kind, target) in [
-                (jt.table_use.0, jt.table_use.1, tab),
-                (jt.base_use.0, jt.base_use.1, base),
-            ] {
-                let ok = if target >= off {
-                    target - off <= kind.max_pos_range()
-                } else {
-                    off - target <= kind.max_neg_range()
-                };
-                assert!(ok, "deferred jump table out of {kind:?} range");
-                let end = (off + kind.patch_size()) as usize;
-                kind.patch(&mut self.data[off as usize..end], off, target);
-            }
         }
     }
 
@@ -702,22 +593,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         // Post-invariant: as for `put1()`.
     }
 
-    /// PLIRON: require the whole function to start at a multiple of
-    /// `align` (so intra-function offsets map to absolute cache lines).
-    pub fn require_alignment(&mut self, align: u32) {
-        self.min_alignment = self.min_alignment.max(align);
-    }
-
-    /// PLIRON: set the placement phase (see the field).
-    pub fn set_pliron_phase(&mut self, phase: u32) {
-        self.pliron_phase = phase;
-    }
-
-    /// PLIRON: the placement phase (see the field).
-    pub fn pliron_phase(&self) -> u32 {
-        self.pliron_phase
-    }
-
     /// Align up to the given alignment.
     pub fn align_to(&mut self, align_to: CodeOffset) {
         trace!("MachBuffer: align to {}", align_to);
@@ -725,7 +600,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             align_to.is_power_of_two(),
             "{align_to} is not a power of two"
         );
-        while (self.cur_offset() + self.pliron_phase) & (align_to - 1) != 0 {
+        while self.cur_offset() & (align_to - 1) != 0 {
             self.put1(0);
         }
 
@@ -870,18 +745,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         self.optimize_branches(ctrl_plane);
 
         // Post-invariant: by `optimize_branches()` (see argument there).
-    }
-
-    /// PLIRON: make `label`, which is never bound, resolve to wherever
-    /// `target` resolves. Used to drop a block whose code would repeat
-    /// another block's exactly (`PLIRON_EDGEMERGE`). An alias is never in
-    /// a labels-at-tail or labels-at-branch list, so the invariants above
-    /// hold; `target` must not resolve back to `label`.
-    pub fn alias_label(&mut self, label: MachLabel, target: MachLabel) {
-        debug_assert_eq!(self.label_offsets[label.0 as usize], UNKNOWN_LABEL_OFFSET);
-        debug_assert_eq!(self.label_aliases[label.0 as usize], UNKNOWN_LABEL);
-        debug_assert_ne!(label, target);
-        self.label_aliases[label.0 as usize] = target;
     }
 
     /// Lazily clear `labels_at_tail` if the tail offset has moved beyond the
@@ -1769,8 +1632,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         let _tt = timing::vcode_emit_finish();
 
         self.finish_emission_maybe_forcing_veneers(ForceVeneers::No, ctrl_plane);
-        // PLIRON: after the last island (nothing left to place or move).
-        self.emit_deferred_jump_tables();
 
         let alignment = self.finish_constants(constants);
 
@@ -1888,11 +1749,6 @@ impl<I: VCodeInst> MachBuffer<I> {
         });
     }
 
-    /// PLIRON: the return address of the most recent call-site record.
-    pub fn last_call_ret_addr(&self) -> Option<CodeOffset> {
-        self.call_sites.last().map(|c| c.ret_addr)
-    }
-
     /// Add a call-site record at the current offset.
     pub fn add_call_site(&mut self) {
         self.add_try_call_site(None, core::iter::empty());
@@ -1986,6 +1842,23 @@ impl<I: VCodeInst> MachBuffer<I> {
 
         stack_map.finalize(emit_state.frame_layout().sp_to_sized_stack_slots());
         self.user_stack_maps.push((return_addr, span, stack_map));
+    }
+
+    /// Push a user stack map whose offsets are already relative to the stack
+    /// pointer at the safepoint, with an explicitly provided frame size.
+    pub fn push_user_stack_map_sp_relative(
+        &mut self,
+        return_addr: CodeOffset,
+        frame_size: u32,
+        stack_map: ir::UserStackMap,
+    ) {
+        debug_assert!(
+            self.user_stack_maps
+                .last()
+                .map_or(true, |(prev_addr, _, _)| *prev_addr < return_addr),
+        );
+        self.user_stack_maps
+            .push((return_addr, frame_size, stack_map));
     }
 
     /// Push a debug tag associated with the current buffer offset.
@@ -2231,31 +2104,6 @@ struct MachLabelTrap {
     code: TrapCode,
     /// An optional source location to assign for this trap.
     loc: Option<RelSourceLoc>,
-}
-
-/// PLIRON: a jump table whose entries are written after all code and islands
-/// (`PLIRON_JT_NARROW=1`), when every target's final offset is known, so each
-/// table gets the narrowest entry width its target span allows.
-///
-/// The dispatch sequence (emitted by the ISA) has three placeholders the
-/// buffer patches at `finish`: the table-address instruction (`table_use`,
-/// patched as a label use to the table's start), the entry load (`load_off`,
-/// overwritten with `load_enc[w]` for width 1/2/4), and the base-address
-/// instruction (`base_use`, patched to the lowest target). Entry `i` holds
-/// `(target_i - base) / scale`, unsigned.
-pub struct MachDeferredJumpTable<I: VCodeInst> {
-    /// Target labels, in index order.
-    pub targets: SmallVec<[MachLabel; 16]>,
-    /// Offset and kind of the label use that materializes the table address.
-    pub table_use: (CodeOffset, I::LabelUse),
-    /// Offset and kind of the label use that materializes the base address.
-    pub base_use: (CodeOffset, I::LabelUse),
-    /// Offset of the entry load.
-    pub load_off: CodeOffset,
-    /// The entry-load encodings for 1-, 2- and 4-byte entries; all the same length.
-    pub load_enc: [SmallVec<[u8; 8]>; 3],
-    /// The unit entries count in (instruction alignment).
-    pub scale: CodeOffset,
 }
 
 /// A fixup to perform on the buffer once code is emitted. Fixups always refer

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.96.0"
 name = "cranelift-reader"
-version = "0.135.5"
+version = "0.136.7"
 authors = ["The Cranelift Project Developers"]
 build = false
 autolib = false
@@ -38,7 +38,7 @@ features = ["std"]
 default-features = false
 
 [dependencies.cranelift-codegen]
-version = "0.135.5"
+version = "0.136.7"
 features = ["unwind"]
 default-features = false
 
@@ -51,7 +51,7 @@ version = "0.13.5"
 features = ["std"]
 
 [dev-dependencies.cranelift-codegen]
-version = "0.135.5"
+version = "0.136.7"
 features = [
     "unwind",
     "x86",
