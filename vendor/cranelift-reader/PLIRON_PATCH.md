@@ -1,4 +1,4 @@
-# Vendored cranelift-reader 0.135.5
+# Vendored cranelift-reader 0.136.7
 
 Local changes vs the crates.io release, all marked `PLIRON:`:
 
