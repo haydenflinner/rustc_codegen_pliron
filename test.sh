@@ -1085,6 +1085,21 @@ t_cmp3() {
   PLIRON_CMP3=1 rustc $BE --edition 2021 tests/cmp3/main.rs -o $out/cmp3$exe && [[ "$($out/cmp3$exe)" == $want ]]
 }
 
+t_floatminmax() {
+  # f32/f64 `max`/`min` bit-exactness: the `maximum_number_nsz`/
+  # `minimum_number_nsz` intrinsics must reach the `llvm.maxnum`/`minnum`
+  # lowering chain, not the fallback MIR body — the fallback is spec-legal
+  # but returns the second operand on ±0 ties where stock (aarch64
+  # `fmaxnm`) deterministically orders +0 > -0. Checksum pinned from stock;
+  # the test also self-asserts the spec-determined NaN cases. Legs:
+  # defaults, inline chain force-on, kill-switch (libm libcalls), -O0-ish.
+  local want=6599552506581394963
+  rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
+  PLIRON_FMINMAX=1 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
+  PLIRON_FMINMAX=0 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
+  PLIRON_FMINMAX=1 rustc $BE --edition 2021 tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]]
+}
+
 t_sretnosync() {
   # PLIRON_SROA_SRETNOSYNC=1 (opt-in): sroa skips the writeback of a split
   # temporary before a call whose only pin on it is its whole sret argument
@@ -2276,6 +2291,7 @@ want cvariadic && t_cvariadic
 want narrowlsr && t_narrowlsr
 want narrowext && t_narrowext
 want cmp3 && t_cmp3
+want floatminmax && t_floatminmax
 want sretnosync && t_sretnosync
 want bigtmp && t_bigtmp
 want fragcopyout && t_fragcopyout

@@ -138,6 +138,18 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                 | "fmuladdf64" | "fmuladdf128" => "llvm.fma",
                 "minimumf16" | "minimumf32" | "minimumf64" | "minimumf128" => "llvm.minimum",
                 "maximumf16" | "maximumf32" | "maximumf64" | "maximumf128" => "llvm.maximum",
+                // f32/f64 `f32::max`/`min` (IEEE maximumNumber modulo signed
+                // zeros). Without this they fall back to the generic MIR body
+                // `if x.is_nan() || y >= x { y } else { x }`, which is
+                // spec-correct but returns the *second* operand for ±0 ties
+                // where stock LLVM's `fmaxnm` deterministically orders
+                // +0 > -0 — bit-divergent output on signed zeros. The
+                // `llvm.maxnum` chain (`fminmax_num` -> clif `fmax` ->
+                // aarch64 hardware `fmax`) orders zeros the way stock does.
+                // f16/f128 stay on the `fminimum_num*`/`fmaximum_num*`
+                // libcalls below: the inline chain has no f128 lowering.
+                "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => "llvm.minnum",
+                "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => "llvm.maxnum",
                 _ => return None,
             })
         };
