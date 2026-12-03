@@ -3704,13 +3704,13 @@ fn emit_merged_custom_sections(
     // Group by parsed (segment, section) name; the merged kind must satisfy
     // every member.
     let mut order: Vec<String> = Vec::new();
-    let mut groups: FxHashMap<String, (bool, bool, u32)> = FxHashMap::default();
+    let mut groups: FxHashMap<String, (bool, bool, macho::SectionFlags)> = FxHashMap::default();
     for (_, _, _, relocs, writable, _, secname, _) in &globals {
         let (seg, sec, flags) = parse_macho_section(secname);
         let key = format!("{seg},{sec}");
         let e = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
-            (false, false, 0)
+            (false, false, macho::S_REGULAR.to_flags())
         });
         e.0 |= *writable;
         e.1 |= !relocs.is_empty();
@@ -3728,7 +3728,7 @@ fn emit_merged_custom_sections(
         };
         let (seg, sec) = key.split_once(',').unwrap();
         let sid = obj.add_section(seg.as_bytes().to_vec(), sec.as_bytes().to_vec(), kind);
-        obj.section_mut(sid).flags = object::SectionFlags::MachO { flags };
+        obj.section_mut(sid).flags = object::SectionFlags::MachO { flags, reserved2: 0 };
         sections.insert(key.clone(), sid);
     }
     for (name, bytes, align, relocs, _, used, secname, linkage) in globals {
@@ -3755,7 +3755,7 @@ fn emit_merged_custom_sections(
         };
         obj.set_symbol_data(sym, sid, off, bytes.len() as u64);
         if used {
-            if let SymbolFlags::MachO { n_desc } = obj.symbol_flags_mut(sym) {
+            if let SymbolFlags::MachO { n_desc, .. } = obj.symbol_flags_mut(sym) {
                 *n_desc |= macho::N_NO_DEAD_STRIP;
             }
         }
@@ -3784,9 +3784,9 @@ fn emit_merged_custom_sections(
 /// `#[link_section]` values carry the full `seg,sec[,type[,attrs]]` Mach-O
 /// form; split the name out and translate the flags (same table as
 /// cranelift-object's parse_section).
-fn parse_macho_section(section: &str) -> (&str, &str, u32) {
+fn parse_macho_section(section: &str) -> (&str, &str, object::macho::SectionFlags) {
     use object::macho::*;
-    const TYPES: &[(&str, u32)] = &[
+    const TYPES: &[(&str, SectionType)] = &[
         ("regular", S_REGULAR),
         ("zerofill", S_ZEROFILL),
         ("cstring_literals", S_CSTRING_LITERALS),
@@ -3812,7 +3812,7 @@ fn parse_macho_section(section: &str) -> (&str, &str, u32) {
             S_THREAD_LOCAL_INIT_FUNCTION_POINTERS,
         ),
     ];
-    const ATTRS: &[(&str, u32)] = &[
+    const ATTRS: &[(&str, SectionFlags)] = &[
         ("pure_instructions", S_ATTR_PURE_INSTRUCTIONS),
         ("no_toc", S_ATTR_NO_TOC),
         ("strip_static_syms", S_ATTR_STRIP_STATIC_SYMS),
@@ -3824,7 +3824,7 @@ fn parse_macho_section(section: &str) -> (&str, &str, u32) {
     let mut parts = section.split(',');
     let seg = parts.next().unwrap();
     let Some(sec) = parts.next() else {
-        return ("", section, 0);
+        return ("", section, S_REGULAR.to_flags());
     };
     // No type given: LLVM reuses the section MCObjectFileInfo predefined
     // under that name, so `__DATA,__mod_init_func` (the `ctor` crate's
@@ -3838,7 +3838,8 @@ fn parse_macho_section(section: &str) -> (&str, &str, u32) {
         .iter()
         .find(|(n, _)| *n == ty)
         .unwrap_or_else(|| panic!("unsupported Mach-O section type `{ty}` in `{section}`"))
-        .1;
+        .1
+        .to_flags();
     if let Some(attrs) = parts.next() {
         for a in attrs.split('+') {
             flags |= ATTRS

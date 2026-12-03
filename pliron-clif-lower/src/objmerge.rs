@@ -50,30 +50,34 @@ pub fn assemble_into(out: &mut write::Object<'static>, asm: &str, x86: bool) {
     }
     if macho {
         let f = object::read::macho::MachOFile64::<object::Endianness>::parse(&*bytes).unwrap();
-        splice(&f, out, x86);
+        splice(&f, out);
     } else if coff {
         let f = object::read::coff::CoffFile::<&[u8], object::pe::ImageFileHeader>::parse(&*bytes)
             .unwrap();
-        splice(&f, out, x86);
+        splice(&f, out);
     } else {
         let f = object::read::elf::ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
-        splice(&f, out, x86);
+        splice(&f, out);
     }
 }
 
 // r[impl native.asm.splice]
-fn splice<'d, O>(f: &O, out: &mut write::Object<'static>, x86: bool)
+fn splice<'d, O>(f: &O, out: &mut write::Object<'static>)
 where
     O: object::Object<'d>,
 {
     let mut secs: FxHashMap<SectionIndex, SectionId> = FxHashMap::default();
     for s in f.sections() {
         let name = s.name_bytes().unwrap();
-        let kind = if name == b".eh_frame" && x86 {
-            SectionKind::Elf(object::elf::SHT_X86_64_UNWIND)
-        } else {
-            s.kind()
-        };
+        let kind = s.kind();
+        // object 0.39 represented an unrecognised ELF sh_type as
+        // `SectionKind::Elf(sh_type)`; object 0.40 reads it as Unknown and
+        // carries the exact type in `SectionFlags::Elf` instead. Keep those
+        // sections (notably x86-64 `.eh_frame`/SHT_X86_64_UNWIND): the flags
+        // copied below make the writer emit the original sh_type.
+        let elf_custom = out.format() == BinaryFormat::Elf
+            && kind == SectionKind::Unknown
+            && matches!(s.flags(), object::SectionFlags::Elf { .. });
         // `object` calls Mach-O `__DATA,__mod_init_func` Unknown, but the
         // ctor pointer it holds is the reason the asm exists — keep it by
         // name. Its S_MOD_INIT_FUNC_POINTERS flags pass through below.
@@ -90,8 +94,8 @@ where
                 | SectionKind::UninitializedData
                 | SectionKind::Tls
                 | SectionKind::UninitializedTls
-                | SectionKind::Elf(_)
-        ) || coff_named
+        ) || elf_custom
+            || coff_named
             || (out.format() == BinaryFormat::MachO
                 && matches!(&*name, b"__mod_init_func" | b"__hot_slots" | b"__hot_layout" | b"__hot_marks" | b"__hot_thunks")))
             && (s.size() > 0 || coff_named);
@@ -169,7 +173,9 @@ where
             object::SymbolFlags::Elf { st_info, st_other } => {
                 object::SymbolFlags::Elf { st_info, st_other }
             }
-            object::SymbolFlags::MachO { n_desc } => object::SymbolFlags::MachO { n_desc },
+            object::SymbolFlags::MachO { n_type, n_desc } => {
+                object::SymbolFlags::MachO { n_type, n_desc }
+            }
             _ => object::SymbolFlags::None,
         };
         let new = write::Symbol {
@@ -298,7 +304,8 @@ pub fn add_lto_section(out: &mut write::Object<'static>, payload: &[u8]) {
     match format {
         BinaryFormat::Elf => {
             out.section_mut(id).flags = object::SectionFlags::Elf {
-                sh_flags: object::elf::SHF_EXCLUDE as u64,
+                sh_type: object::elf::SHT_PROGBITS,
+                sh_flags: object::elf::SHF_EXCLUDE,
             }
         }
         BinaryFormat::Coff => {
