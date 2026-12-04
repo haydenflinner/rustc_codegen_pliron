@@ -4409,6 +4409,25 @@
         (if-let true (amode_fold_ok ty new_offset))
         (amode_no_more_iconst ty y new_offset))
 
+;; PLIRON (`PLIRON_AMODEISUB=1`, opt-in): the `isub` mirror of
+;; the `iadd` fold above: `load (isub base, K)+off` accesses
+;; `base + (off - K)` in the same wrapping ring, so when `off - K` still
+;; encodes the subtraction folds into the access's immediate and a
+;; single-use `isub` never materializes. The shape a negative-stepped
+;; pointer IV leaves behind: ivsr's post-indexed scan pointer is bumped
+;; ahead of the field accesses, which re-base as `isub step, stride`
+;; (brotli's HistogramPair compaction loop paid one `sub` per filtered
+;; field per iteration where LLVM uses negative-offset `ldur`).
+(rule 1 (amode ty (isub _ x (i32_from_iconst y)) offset)
+        (if-let new_offset (amode_isub_offset ty offset y))
+        (amode_no_more_iconst ty x new_offset))
+
+;; `offset - y` when the difference encodes in an access amode (the
+;; fold is only sound then — see `amode_fold_ok`), `PLIRON_AMODEISUB`
+;; permitting.
+(decl pure partial amode_isub_offset (Type i32 i32) i32)
+(extern constructor amode_isub_offset amode_isub_offset)
+
 ;; PLIRON: an `iadd base, K` is only folded into
 ;; the access offset when the sum still encodes (`simm9` / scaled
 ;; `uimm12`); otherwise the sum stays a register (pliron's lcse made it
