@@ -12,7 +12,7 @@ use crate::inst_predicates::{is_mergeable_for_egraph, is_pure_for_egraph};
 use crate::ir::{
     Block, DataFlowGraph, Function, Inst, InstructionData, Type, Value, ValueDef, ValueListPool,
 };
-use crate::loop_analysis::LoopAnalysis;
+use crate::loop_analysis::{Loop, LoopAnalysis};
 use crate::opts::IsleContext;
 use crate::opts::generated_code::SkeletonInstSimplification;
 use crate::scoped_hash_map::{Entry as ScopedEntry, ScopedHashMap};
@@ -127,6 +127,12 @@ pub struct EgraphPass<'a> {
     /// PLIRON (`PLIRON_ELABKEEP`): where the incoming function used each
     /// value.
     use_blocks: SecondaryMap<Value, elaborate::UseBlocks>,
+    /// PLIRON (`PLIRON_ELABKEEP_SYM`): the incoming function's
+    /// instruction count per loop, charged to every enclosing loop —
+    /// the loop-body-size pressure proxy `keep_out_of_loop` caps the
+    /// symbol keep with. Computed before pure instructions leave the
+    /// layout, so elaboration order cannot bias it.
+    loop_insts: FxHashMap<Loop, u32>,
     keep_on: bool,
     /// Stats collected while we run this pass.
     pub(crate) stats: Stats,
@@ -810,6 +816,7 @@ impl<'a> EgraphPass<'a> {
             remat_values: FxHashSet::default(),
             orig_block: FxHashMap::default(),
             use_blocks: SecondaryMap::new(),
+            loop_insts: FxHashMap::default(),
             keep_on: false,
         }
     }
@@ -880,7 +887,20 @@ impl<'a> EgraphPass<'a> {
         // PLIRON (`PLIRON_ELABKEEP`): the blocks in which the incoming
         // function uses each value (up to three; more is "everywhere").
         if elaborate::elab_keep_on() && self.loop_analysis.loops().next().is_some() {
+            let sym_sizes = elaborate::elab_keep_sym_on();
             for block in self.func.layout.blocks() {
+                // PLIRON_ELABKEEP_SYM: the loop-body-size pressure proxy.
+                // Charge the block's instructions to every enclosing loop;
+                // O(insts x depth) once per function, and only when the
+                // symbol keep is on.
+                if sym_sizes {
+                    let n = self.func.layout.block_insts(block).count() as u32;
+                    let mut lp = self.loop_analysis.innermost_loop(block);
+                    while let Some(l) = lp {
+                        *self.loop_insts.entry(l).or_insert(0) += n;
+                        lp = self.loop_analysis.loop_parent(l);
+                    }
+                }
                 for inst in self.func.layout.block_insts(block) {
                     for v in self.func.dfg.inst_values(inst) {
                         let v = self.func.dfg.resolve_aliases(v);
@@ -1326,6 +1346,7 @@ impl<'a> EgraphPass<'a> {
             &self.remat_values,
             &self.orig_block,
             &self.use_blocks,
+            &self.loop_insts,
             &mut self.stats,
             self.ctrl_plane,
         );
