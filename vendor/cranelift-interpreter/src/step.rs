@@ -7,6 +7,7 @@ use crate::state::{InterpreterFunctionRef, MemoryError, State};
 use crate::value::{DataValueExt, ValueConversionKind, ValueError, ValueResult};
 use cranelift_codegen::data_value::DataValue;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::Ieee16;
 use cranelift_codegen::ir::{
     AbiParam, AtomicRmwOp, Block, BlockArg, BlockCall, Endianness, ExternalName, FuncRef, Function,
     InstructionData, Opcode, TrapCode, Type, Value as ValueRef, types,
@@ -213,10 +214,7 @@ where
 
     let calculate_addr =
         |addr_ty: Type, imm: DataValue, args: SmallVec<[DataValue; 1]>| -> ValueResult<u64> {
-            // PLIRON: mem-op offsets are signed displacements (Offset32);
-            // sign-extend like real codegen. Upstream zero-extends, so
-            // `load v38-16` computed v38 + 0xFFFFFF0 and trapped.
-            let imm = imm.convert(ValueConversionKind::SignExtend(addr_ty))?;
+            let imm = imm.convert(ValueConversionKind::ZeroExtend(addr_ty))?;
             let args = args
                 .into_iter()
                 .map(|v| v.convert(ValueConversionKind::ZeroExtend(addr_ty)))
@@ -486,13 +484,8 @@ where
                 Opcode::Sload8 => (types::I8, Some(ValueConversionKind::SignExtend(ctrl_ty))),
                 Opcode::Uload16 => (types::I16, Some(ValueConversionKind::ZeroExtend(ctrl_ty))),
                 Opcode::Sload16 => (types::I16, Some(ValueConversionKind::SignExtend(ctrl_ty))),
-                // PLIRON: `uload32`/`sload32` always produce an i64; their
-                // controlling type is the *address* type. Upstream extends
-                // to `ctrl_ty`, which is only right when addresses are
-                // 64-bit: with i32 addresses (wasm32) the result stayed an
-                // I32 and every use downstream saw the wrong type.
-                Opcode::Uload32 => (types::I32, Some(ValueConversionKind::ZeroExtend(types::I64))),
-                Opcode::Sload32 => (types::I32, Some(ValueConversionKind::SignExtend(types::I64))),
+                Opcode::Uload32 => (types::I32, Some(ValueConversionKind::ZeroExtend(ctrl_ty))),
+                Opcode::Sload32 => (types::I32, Some(ValueConversionKind::SignExtend(ctrl_ty))),
                 Opcode::Uload8x8
                 | Opcode::Sload8x8
                 | Opcode::Uload16x4
@@ -771,9 +764,6 @@ where
         Opcode::Bor => binary(DataValueExt::or, arg(0), arg(1))?,
         Opcode::Bxor => binary(DataValueExt::xor, arg(0), arg(1))?,
         Opcode::Bnot => unary(DataValueExt::not, arg(0))?,
-        // PLIRON: `black_box` is the identity at run time; its opacity only
-        // exists for the optimizer.
-        Opcode::BlackBox => assign(arg(0)),
         Opcode::Rotl => binary(DataValueExt::rotl, arg(0), shift_amt(ctrl_ty, arg(1))?)?,
         Opcode::Rotr => binary(DataValueExt::rotr, arg(0), shift_amt(ctrl_ty, arg(1))?)?,
         Opcode::Ishl => binary(DataValueExt::shl, arg(0), shift_amt(ctrl_ty, arg(1))?)?,
@@ -791,9 +781,6 @@ where
             assign(DataValueExt::sub(count, DataValueExt::int(1, ctrl_ty)?)?)
         }
         Opcode::Ctz => unary(DataValueExt::trailing_zeros, arg(0))?,
-        // PLIRON: vendored cranelift-codegen adds `ctz_nonzero`; for the
-        // defined (nonzero) inputs it is `ctz`.
-        Opcode::CtzNonzero => unary(DataValueExt::trailing_zeros, arg(0))?,
         Opcode::Popcnt => {
             let count = if arg(0).ty().is_int() {
                 arg(0).count_ones()?
@@ -907,20 +894,6 @@ where
         Opcode::Floor => unary(DataValueExt::floor, arg(0))?,
         Opcode::Trunc => unary(DataValueExt::trunc, arg(0))?,
         Opcode::Nearest => unary(DataValueExt::nearest, arg(0))?,
-        // PLIRON PATCH: upstream maps scalar<->vector bitcasts lane by lane, so
-        // `bitcast.i64x2 (i128)` came back as one i64 scalar. Reinterpret the bytes.
-        Opcode::Bitcast
-            if {
-                let input_ty = inst_context.type_of(inst_context.args()[0]).unwrap();
-                input_ty.bytes() == ctrl_ty.bytes()
-                    && (input_ty.is_vector() != ctrl_ty.is_vector()
-                        || input_ty.lane_count() != ctrl_ty.lane_count())
-            } =>
-        {
-            let mut buf = [0u8; 16];
-            arg(0).write_to_slice_le(&mut buf);
-            assign(DataValue::read_from_slice_le(&buf, ctrl_ty))
-        }
         Opcode::Bitcast | Opcode::ScalarToVector => {
             let input_ty = inst_context.type_of(inst_context.args()[0]).unwrap();
             let lanes = &if input_ty.is_vector() {
@@ -1153,6 +1126,14 @@ where
             )?;
             let bits = |x: DataValue| -> ValueResult<u64> {
                 Ok(match ctrl_ty.lane_type() {
+                    types::F16 => {
+                        let v = if inst.opcode() == Opcode::FcvtFromUint {
+                            x.into_int_unsigned()? as f32
+                        } else {
+                            x.into_int_signed()? as f32
+                        };
+                        Ieee16::from_f32_rne(v).bits() as u64
+                    }
                     types::F32 => (if inst.opcode() == Opcode::FcvtFromUint {
                         x.into_int_unsigned()? as f32
                     } else {
@@ -1175,13 +1156,6 @@ where
                 ctrl_ty,
             )?)
         }
-        Opcode::FvpromoteF16
-        | Opcode::FvdemoteF16
-        | Opcode::FvpromoteF16Lo
-        | Opcode::FvpromoteF16Hi
-        | Opcode::FvdemoteF16Pair
-        | Opcode::FvpromoteBf16
-        | Opcode::FvdemoteBf16 => unimplemented!("f16 vector casts"),
         Opcode::FvpromoteLow => {
             let in_ty = inst_context.type_of(inst_context.args()[0]).unwrap();
             assert_eq!(in_ty, types::F32X4);
@@ -1326,128 +1300,6 @@ where
         Opcode::IaddPairwise => {
             assign(binary_pairwise(arg(0), arg(1), ctrl_ty, DataValueExt::add)?)
         }
-        // PLIRON: pairwise dot products (see cranelift-codegen-meta ops).
-        Opcode::Sdot => {
-            let xs = extractlanes(&arg(0), arg(0).ty())?;
-            let ys = extractlanes(&arg(1), arg(1).ty())?;
-            let out = xs
-                .chunks(2)
-                .zip(ys.chunks(2))
-                .map(|(a, b)| {
-                    let v = a[0].clone().into_int_signed()?
-                        * b[0].clone().into_int_signed()?
-                        + a[1].clone().into_int_signed()?
-                            * b[1].clone().into_int_signed()?;
-                    DataValueExt::int(v, ctrl_ty.lane_type())
-                })
-                .collect::<ValueResult<SimdVec<DataValue>>>()?;
-            assign(vectorizelanes(&out, ctrl_ty)?)
-        }
-        Opcode::Udot => {
-            let xs = extractlanes(&arg(0), arg(0).ty())?;
-            let ys = extractlanes(&arg(1), arg(1).ty())?;
-            let out = xs
-                .chunks(2)
-                .zip(ys.chunks(2))
-                .map(|(a, b)| {
-                    // unsigned x * signed y, saturating to the output lane
-                    let v = (a[0].clone().into_int_unsigned()? as i128)
-                        * b[0].clone().into_int_signed()?
-                        + (a[1].clone().into_int_unsigned()? as i128)
-                            * b[1].clone().into_int_signed()?;
-                    let bits = ctrl_ty.lane_bits() as i128;
-                    let v = v.clamp(-(1 << (bits - 1)), (1 << (bits - 1)) - 1);
-                    DataValueExt::int(v, ctrl_ty.lane_type())
-                })
-                .collect::<ValueResult<SimdVec<DataValue>>>()?;
-            assign(vectorizelanes(&out, ctrl_ty)?)
-        }
-        Opcode::Vswizzle => {
-            // PLIRON: a[i] = x[idx[i] mod N].
-            let xs = extractlanes(&arg(0), ctrl_ty)?;
-            let idxs = extractlanes(&arg(1), arg(1).ty())?;
-            let n = xs.len() as u128;
-            let out = idxs
-                .into_iter()
-                .map(|i| {
-                    let j = (i.into_int_unsigned()? % n) as usize;
-                    Ok(xs[j].clone())
-                })
-                .collect::<ValueResult<SimdVec<DataValue>>>()?;
-            assign(vectorizelanes(&out, ctrl_ty)?)
-        }
-        Opcode::Vswizzle2 => {
-            // PLIRON: idx selects across x ++ y (vpermt2* semantics).
-            let xs = extractlanes(&arg(0), ctrl_ty)?;
-            let ys = extractlanes(&arg(1), ctrl_ty)?;
-            let idxs = extractlanes(&arg(2), arg(2).ty())?;
-            let table: Vec<DataValue> = xs.into_iter().chain(ys).collect();
-            let n = table.len() as u128;
-            let out = idxs
-                .into_iter()
-                .map(|i| {
-                    let j = (i.into_int_unsigned()? % n) as usize;
-                    Ok(table[j].clone())
-                })
-                .collect::<ValueResult<SimdVec<DataValue>>>()?;
-            assign(vectorizelanes(&out, ctrl_ty)?)
-        }
-        Opcode::UdotAcc => {
-            let accs = extractlanes(&arg(0), ctrl_ty)?;
-            let xs = extractlanes(&arg(1), arg(1).ty())?;
-            let ys = extractlanes(&arg(2), arg(2).ty())?;
-            let out = accs
-                .into_iter()
-                .zip(xs.chunks(4).zip(ys.chunks(4)))
-                .map(|(acc, (a, b))| {
-                    let mut v = acc.into_int_signed()?;
-                    for i in 0..4 {
-                        v += (a[i].clone().into_int_unsigned()? as i128)
-                            * b[i].clone().into_int_signed()?;
-                    }
-                    DataValueExt::int(v, ctrl_ty.lane_type())
-                })
-                .collect::<ValueResult<SimdVec<DataValue>>>()?;
-            assign(vectorizelanes(&out, ctrl_ty)?)
-        }
-        // PLIRON: `vgather.ty flags addr, idx, off`: a[i] = load(p + idx[i]*E + off)
-        // (HW sign-extends the index lanes, so use signed math).
-        Opcode::Vgather => {
-            let lane_ty = ctrl_ty.lane_type();
-            let mem_flags = resolve_memflags();
-            let base = calculate_addr(types::I64, imm(), smallvec![arg(0)])?;
-            let scale = (lane_ty.bits() / 8) as i128;
-            let idxs = extractlanes(&arg(1), arg(1).ty())?;
-            let mut out: SimdVec<DataValue> = SmallVec::with_capacity(idxs.len());
-            for idx in idxs {
-                let ea = base.wrapping_add((idx.into_int_signed()? * scale) as u64);
-                match Address::try_from(ea)
-                    .and_then(|addr| state.checked_load(addr, lane_ty, mem_flags))
-                {
-                    Ok(v) => out.push(v),
-                    Err(e) => return Ok(ControlFlow::Trap(memerror_to_trap(e))),
-                }
-            }
-            assign(vectorizelanes(&out, ctrl_ty)?)
-        }
-        // PLIRON: `vscatter flags x, p, idx, off`: store x[i] at p + idx[i]*E + off.
-        Opcode::Vscatter => {
-            let lane_ty = ctrl_ty.lane_type();
-            let mem_flags = resolve_memflags();
-            let base = calculate_addr(types::I64, imm(), smallvec![arg(1)])?;
-            let scale = (lane_ty.bits() / 8) as i128;
-            let xs = extractlanes(&arg(0), ctrl_ty)?;
-            let idxs = extractlanes(&arg(2), arg(2).ty())?;
-            for (x, idx) in xs.into_iter().zip(idxs) {
-                let ea = base.wrapping_add((idx.into_int_signed()? * scale) as u64);
-                if let Err(e) = Address::try_from(ea)
-                    .and_then(|addr| state.checked_store(addr, x, mem_flags))
-                {
-                    return Ok(ControlFlow::Trap(memerror_to_trap(e)));
-                }
-            }
-            ControlFlow::Continue
-        }
         Opcode::ExtractVector => {
             unimplemented!("ExtractVector not supported");
         }
@@ -1459,19 +1311,6 @@ where
         Opcode::X86Pmulhrsw => unimplemented!("X86Pmulhrsw"),
         Opcode::X86Pmaddubsw => unimplemented!("X86Pmaddubsw"),
         Opcode::X86Cvtt2dq => unimplemented!("X86Cvtt2dq"),
-        // PLIRON: vendored cranelift-codegen adds `x86_psadbw`.
-        Opcode::X86Psadbw => {
-            let (DataValue::V128(x), DataValue::V128(y)) = (arg(0), arg(1)) else {
-                unreachable!()
-            };
-            let sad = |r: std::ops::Range<usize>| -> u64 {
-                r.map(|i| (x[i] as i32 - y[i] as i32).unsigned_abs() as u64).sum()
-            };
-            let mut out = [0u8; 16];
-            out[..8].copy_from_slice(&sad(0..8).to_le_bytes());
-            out[8..].copy_from_slice(&sad(8..16).to_le_bytes());
-            assign(DataValue::V128(out))
-        }
         Opcode::StackSwitch => unimplemented!("StackSwitch"),
 
         Opcode::TryCall => unimplemented!("TryCall"),

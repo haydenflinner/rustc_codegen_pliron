@@ -35,7 +35,7 @@ mod emit_tests;
 
 pub use crate::isa::aarch64::lower::isle::generated_code::{
     ALUOp, ALUOp3, AMode, APIKey, AtomicRMWLoopOp, AtomicRMWOp, BfmOp, BitOp, BranchTargetType,
-    FPUOp1, FPUOp2, FPUOp3, FpuRoundMode, FpuToIntOp, IntToFpuOp, LoadPostOp, MInst as Inst, MoveWideOp, StorePostOp,
+    FPUOp1, FPUOp2, FPUOp3, FpuRoundMode, FpuToIntOp, IntToFpuOp, MInst as Inst, MoveWideOp,
     VecALUModOp, VecALUOp, VecExtendOp, VecLanesOp, VecMisc2, VecPairOp, VecRRLongOp,
     VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp, VecRRRLongOp, VecShiftImmModOp, VecShiftImmOp,
 };
@@ -100,26 +100,6 @@ pub struct ReturnCallInfo<T> {
     pub key: Option<APIKey>,
     /// Whether pointer-auth return addresses are signed even without frame setup.
     pub sign_return_address_all: bool,
-    /// PLIRON: FASTCC (`machinst/abi.rs`) — the registers the callee may
-    /// write before it returns, when it is a direct call to a function
-    /// compiled earlier in this object whose set was recorded; `None`
-    /// otherwise. The callee returns to this function's caller, so its
-    /// writes belong to this function's own set.
-    pub pliron_clobbers: Option<regalloc2::PRegSet>,
-    /// PLIRON: the call's calling convention (`PLIRON_SIBCALL_IND`) —
-    /// `collect_operands` picks the indirect target's pinned register
-    /// from it.
-    pub call_conv: CallConv,
-}
-
-// PLIRON: whether a spilled GOT-load vreg is re-materialized
-// (`adrp`+GOT-`ldr`) at its reloads. Default on (upstream behavior);
-// `PLIRON_REMATGOT=0` excludes the form from `rematerialize` — the
-// reload is then a single spill `ldr`, strictly cheaper than the
-// two-instruction memory-loading remat it replaces.
-fn remat_got() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_REMATGOT").as_deref() == Ok("1"))
 }
 
 fn count_zero_half_words(mut value: u64, num_half_words: u8) -> usize {
@@ -343,26 +323,6 @@ impl Inst {
             Inst::FpuStore32 { .. } => Some(F32),
             Inst::FpuStore64 { .. } => Some(F64),
             Inst::FpuStore128 { .. } => Some(I8X16),
-            Inst::LoadPost { op, .. } => Some(match op {
-                LoadPostOp::ULoad8 | LoadPostOp::SLoad8 => I8,
-                LoadPostOp::ULoad16 | LoadPostOp::SLoad16 => I16,
-                LoadPostOp::ULoad32 | LoadPostOp::SLoad32 => I32,
-                LoadPostOp::ULoad64 => I64,
-                LoadPostOp::FpuLoad16 => F16,
-                LoadPostOp::FpuLoad32 => F32,
-                LoadPostOp::FpuLoad64 => F64,
-                LoadPostOp::FpuLoad128 => I8X16,
-            }),
-            Inst::StorePost { op, .. } => Some(match op {
-                StorePostOp::Store8 => I8,
-                StorePostOp::Store16 => I16,
-                StorePostOp::Store32 => I32,
-                StorePostOp::Store64 => I64,
-                StorePostOp::FpuStore16 => F16,
-                StorePostOp::FpuStore32 => F32,
-                StorePostOp::FpuStore64 => F64,
-                StorePostOp::FpuStore128 => I8X16,
-            }),
             _ => None,
         }
     }
@@ -390,11 +350,6 @@ fn memarg_operands(memarg: &mut AMode, collector: &mut impl OperandVisitor) {
         AMode::RegOffset { rn, .. } => {
             collector.reg_use(rn);
         }
-        // Created post-allocation: the writeback def is implied to be
-        // `rn` itself, so only the use is declared.
-        AMode::PostIndex { rn, .. } => {
-            collector.reg_use(rn);
-        }
         AMode::Const { .. } => {}
     }
 }
@@ -402,9 +357,6 @@ fn memarg_operands(memarg: &mut AMode, collector: &mut impl OperandVisitor) {
 fn pairmemarg_operands(pairmemarg: &mut PairAMode, collector: &mut impl OperandVisitor) {
     match pairmemarg {
         PairAMode::SignedOffset { reg, .. } => {
-            collector.reg_use(reg);
-        }
-        PairAMode::PostIndex { reg, .. } => {
             collector.reg_use(reg);
         }
         PairAMode::SPPreIndexed { .. } | PairAMode::SPPostIndexed { .. } => {}
@@ -467,36 +419,12 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rd);
             memarg_operands(mem, collector);
         }
-        Inst::LoadPost {
-            rd, rwb, rn, ..
-        } => {
-            collector.reg_def(rd);
-            collector.reg_use(rn);
-            collector.reg_reuse_def(rwb, 1); // `rwb` == `rn` (operand 1).
-        }
-        Inst::StorePost {
-            rt, rwb, rn, ..
-        } => {
-            collector.reg_use(rt);
-            collector.reg_use(rn);
-            collector.reg_reuse_def(rwb, 1); // `rwb` == `rn` (operand 1).
-        }
         Inst::StoreP64 { rt, rt2, mem, .. } => {
             collector.reg_use(rt);
             collector.reg_use(rt2);
             pairmemarg_operands(mem, collector);
         }
         Inst::LoadP64 { rt, rt2, mem, .. } => {
-            collector.reg_def(rt);
-            collector.reg_def(rt2);
-            pairmemarg_operands(mem, collector);
-        }
-        Inst::StoreP32 { rt, rt2, mem, .. } => {
-            collector.reg_use(rt);
-            collector.reg_use(rt2);
-            pairmemarg_operands(mem, collector);
-        }
-        Inst::LoadP32 { rt, rt2, mem, .. } => {
             collector.reg_def(rt);
             collector.reg_def(rt2);
             pairmemarg_operands(mem, collector);
@@ -532,12 +460,6 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rn);
             collector.reg_use(rm);
         }
-        // PLIRON:
-        Inst::CSInc { rd, rn, rm, .. } => {
-            collector.reg_def(rd);
-            collector.reg_use(rn);
-            collector.reg_use(rm);
-        }
         Inst::CSet { rd, .. } | Inst::CSetm { rd, .. } => {
             collector.reg_def(rd);
         }
@@ -563,30 +485,6 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_fixed_def(scratch1, xreg(24));
             if *op != AtomicRMWLoopOp::Xchg {
                 collector.reg_fixed_def(scratch2, xreg(28));
-            }
-        }
-        // PLIRON: wasmtime PR #14475 128-bit atomic RMW operand pinning.
-        Inst::AtomicRMW128Loop {
-            op,
-            addr,
-            operand_lo,
-            operand_hi,
-            oldval_lo,
-            oldval_hi,
-            scratch1,
-            scratch2,
-            scratch3,
-            ..
-        } => {
-            collector.reg_fixed_use(addr, xreg(25));
-            collector.reg_fixed_use(operand_lo, xreg(26));
-            collector.reg_fixed_use(operand_hi, xreg(22));
-            collector.reg_fixed_def(oldval_lo, xreg(27));
-            collector.reg_fixed_def(oldval_hi, xreg(23));
-            collector.reg_fixed_def(scratch1, xreg(24));
-            if *op != AtomicRMWLoopOp::Xchg {
-                collector.reg_fixed_def(scratch2, xreg(28));
-                collector.reg_fixed_def(scratch3, xreg(21));
             }
         }
         Inst::AtomicRMW { rs, rt, rn, .. } => {
@@ -635,63 +533,13 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_fixed_def(oldval, xreg(27));
             collector.reg_fixed_def(scratch, xreg(24));
         }
-        // PLIRON: wasmtime PR #14475 128-bit atomic CAS operand pinning.
-        Inst::AtomicCAS128Loop {
-            addr,
-            expected_lo,
-            expected_hi,
-            replacement_lo,
-            replacement_hi,
-            oldval_lo,
-            oldval_hi,
-            scratch,
-            ..
-        } => {
-            collector.reg_fixed_use(addr, xreg(25));
-            collector.reg_fixed_use(expected_lo, xreg(26));
-            collector.reg_fixed_use(expected_hi, xreg(23));
-            collector.reg_fixed_use(replacement_lo, xreg(28));
-            collector.reg_fixed_use(replacement_hi, xreg(22));
-            collector.reg_fixed_def(oldval_lo, xreg(27));
-            collector.reg_fixed_def(oldval_hi, xreg(21));
-            collector.reg_fixed_def(scratch, xreg(24));
-        }
         Inst::LoadAcquire { rt, rn, .. } => {
             collector.reg_use(rn);
             collector.reg_def(rt);
         }
-        Inst::LoadAcquire128 {
-            rt1,
-            rt2,
-            rn,
-            scratch,
-            ..
-        } => {
-            collector.reg_use(rn);
-            // PLIRON: these registers are written to in a retry loop so
-            // their register assignment can't reuse `rn`; otherwise a failed
-            // store-back corrupts the address retried by the loop. (Matches
-            // current upstream's post-#14475 fix.)
-            collector.reg_early_def(rt1);
-            collector.reg_early_def(rt2);
-            collector.reg_early_def(scratch);
-        }
         Inst::StoreRelease { rt, rn, .. } => {
             collector.reg_use(rn);
             collector.reg_use(rt);
-        }
-        // PLIRON: wasmtime PR #14475 128-bit atomic store operands.
-        Inst::StoreRelease128 {
-            rt1,
-            rt2,
-            rn,
-            scratch,
-            ..
-        } => {
-            collector.reg_use(rn);
-            collector.reg_use(rt1);
-            collector.reg_use(rt2);
-            collector.reg_early_def(scratch);
         }
         Inst::Fence {} | Inst::Csdb {} => {}
         Inst::FpuMove32 { rd, rn } => {
@@ -1042,17 +890,7 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             // This shouldn't be a fixed register constraint, but it's not clear how to pick a
             // register that won't be clobbered by the callee-save restore code emitted with a
             // return_call_indirect.
-            // PLIRON (`PLIRON_SIBCALL_IND`): `x1` is only free under the
-            // `tail` convention — it is an argument register on the
-            // platform conventions. `x17` (`tmp2`) is never an argument
-            // register and the restore sequence above does not write it
-            // (`gen_sp_reg_adjust` uses `x16`/`spilltmp` only).
-            let preg = if info.call_conv == CallConv::Tail {
-                xreg(1)
-            } else {
-                xreg(17)
-            };
-            collector.reg_fixed_use(&mut info.dest, preg);
+            collector.reg_fixed_use(&mut info.dest, xreg(1));
             for CallArgPair { vreg, preg } in &mut info.uses {
                 collector.reg_fixed_use(vreg, *preg);
             }
@@ -1210,53 +1048,6 @@ impl MachInst for Inst {
         }
     }
 
-    fn trap_code(&self) -> Option<crate::ir::TrapCode> {
-        match self {
-            Inst::Udf { trap_code } => Some(*trap_code),
-            _ => None,
-        }
-    }
-
-    fn noreturn_continuation(&self) -> Option<MachLabel> {
-        let tci = match self {
-            Inst::Call { info, .. } => info.try_call_info.as_ref(),
-            Inst::CallInd { info, .. } => info.try_call_info.as_ref(),
-            _ => None,
-        }?;
-        (tci.continuation_trap == Some(crate::ir::TrapCode::NORETURN_CALL))
-            .then_some(tci.continuation)
-    }
-
-    fn elide_noreturn_continuation(&mut self) -> bool {
-        let tci = match self {
-            Inst::Call { info, .. } => info.try_call_info.as_mut(),
-            Inst::CallInd { info, .. } => info.try_call_info.as_mut(),
-            _ => None,
-        };
-        match tci {
-            Some(t) if t.continuation_trap == Some(crate::ir::TrapCode::NORETURN_CALL) => {
-                t.continuation_elide = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn pliron_call_half_clobbered() -> regalloc2::PRegSet {
-        let mut s = regalloc2::PRegSet::empty();
-        for r in 8..=15u8 {
-            s.add(crate::isa::aarch64::inst::regs::vreg_preg(r));
-        }
-        s
-    }
-
-    fn pliron_tail_clobbers(&self) -> Option<regalloc2::PRegSet> {
-        match self {
-            Inst::ReturnCall { info } => info.pliron_clobbers,
-            _ => None,
-        }
-    }
-
     fn call_type(&self) -> CallType {
         match self {
             Inst::Call { .. }
@@ -1267,40 +1058,6 @@ impl MachInst for Inst {
             Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } => CallType::TailCall,
 
             _ => CallType::None,
-        }
-    }
-
-    fn cond_br_targets(&self) -> Option<(MachLabel, MachLabel)> {
-        match self {
-            Inst::CondBr {
-                taken, not_taken, ..
-            } => Some((taken.as_label()?, not_taken.as_label()?)),
-            _ => None,
-        }
-    }
-
-    fn set_cond_br_taken(&mut self, l: MachLabel) {
-        if let Inst::CondBr { taken, .. } = self {
-            *taken = BranchTarget::Label(l);
-        }
-    }
-
-    fn invert_cond_br(&mut self) {
-        if let Inst::CondBr {
-            taken,
-            not_taken,
-            kind,
-        } = self
-        {
-            *kind = kind.invert();
-            core::mem::swap(taken, not_taken);
-        }
-    }
-
-    fn uncond_br_target(&self) -> Option<MachLabel> {
-        match self {
-            Inst::Jump { dest } => dest.as_label(),
-            _ => None,
         }
     }
 
@@ -1329,7 +1086,6 @@ impl MachInst for Inst {
             | &Inst::SLoad32 { .. }
             | &Inst::ULoad64 { .. }
             | &Inst::LoadP64 { .. }
-            | &Inst::LoadP32 { .. }
             | &Inst::FpuLoad16 { .. }
             | &Inst::FpuLoad32 { .. }
             | &Inst::FpuLoad64 { .. }
@@ -1341,13 +1097,10 @@ impl MachInst for Inst {
             | &Inst::Store32 { .. }
             | &Inst::Store64 { .. }
             | &Inst::StoreP64 { .. }
-            | &Inst::StoreP32 { .. }
             | &Inst::FpuStore16 { .. }
             | &Inst::FpuStore32 { .. }
             | &Inst::FpuStore64 { .. }
-            | &Inst::FpuStore128 { .. }
-            | &Inst::LoadPost { .. }
-            | &Inst::StorePost { .. } => true,
+            | &Inst::FpuStore128 { .. } => true,
             // TODO: verify this carefully
             _ => false,
         }
@@ -1438,207 +1191,6 @@ impl MachInst for Inst {
         }
     }
 
-    fn gen_zero(ty: Type, dst: Writable<Reg>) -> Option<Inst> {
-        // PLIRON: use ORR of the architectural zero register with
-        // itself. This encodes as the usual `mov rd, xzr` alias but,
-        // unlike the canonical move pseudo-inst, is legal in vcode: a
-        // real register may not be the source of a coalescable move.
-        if !ty.is_int() || ty.bits() > 64 {
-            return None;
-        }
-        Some(Inst::AluRRR {
-            alu_op: ALUOp::Orr,
-            size: OperandSize::from_bits(ty.bits() as usize),
-            rd: dst,
-            rn: zero_reg(),
-            rm: zero_reg(),
-        })
-    }
-
-    fn fixed_inst_size() -> Option<CodeOffset> {
-        Some(4)
-    }
-
-    // PLIRON XZRFOLD: the two zero-materialization idioms. `movz` of a
-    // zero immediate is zero at any shift; `orr` of the zero register
-    // with itself is zero at either width (a 32-bit def zero-extends).
-    fn pliron_zero_def(&self) -> bool {
-        match self {
-            Inst::AluRRR {
-                alu_op: ALUOp::Orr,
-                rn,
-                rm,
-                ..
-            } if *rn == zero_reg() && *rm == zero_reg() => true,
-            Inst::MovWide {
-                op: MoveWideOp::MovZ,
-                imm,
-                ..
-            } if imm.bits == 0 => true,
-            _ => false,
-        }
-    }
-
-    // PLIRON XZRFOLD: xzr — reg 31 reads as zero in the data operand of
-    // any integer load/store (and wzr for the narrow forms).
-    fn pliron_zero_reg() -> Option<regalloc2::PReg> {
-        Some(regalloc2::PReg::new(31, RegClass::Int))
-    }
-
-    // PLIRON XZRFOLD: plain integer stores. Excluded on purpose: the
-    // pre/post-indexed writeback forms (`StorePre`/`StorePost` — the
-    // data position is not a plain read), the load-store pair's FP
-    // variants, and every atomic form (`stlr`, atomic RMW sequences)
-    // is a different inst variant, so none of them can match here.
-    fn pliron_int_store_data(&self) -> Option<(Reg, Option<Reg>)> {
-        match self {
-            Inst::Store8 { rd, .. }
-            | Inst::Store16 { rd, .. }
-            | Inst::Store32 { rd, .. }
-            | Inst::Store64 { rd, .. } => Some((*rd, None)),
-            Inst::StoreP64 { rt, rt2, .. } | Inst::StoreP32 { rt, rt2, .. } => {
-                Some((*rt, Some(*rt2)))
-            }
-            _ => None,
-        }
-    }
-
-    fn rematerialize(&self, dst: Writable<Reg>) -> Option<Inst> {
-        match self {
-            Inst::MovWide { op, imm, size, .. } => Some(Inst::MovWide { op: *op, rd: dst, imm: *imm, size: *size }),
-            Inst::LoadExtNameNear { name, offset, .. } => {
-                Some(Inst::LoadExtNameNear { rd: dst, name: name.clone(), offset: *offset })
-            }
-            // PLIRON: unlike a constant or a near-symbol address
-            // (`adrp`+`add`, no memory), re-materializing a GOT load
-            // re-executes `adrp`+GOT-`ldr` — two instructions, the second
-            // a memory load depending on the first — where the spill
-            // reload it replaces is a single `ldr` (one memory access,
-            // no dependency chain). The remat is strictly worse per
-            // reload; its only upside is dropping the dead spill store
-            // (once per activation, cold) when every read is a remat
-            // reload. `PLIRON_REMATGOT=0` excludes the form: reloads
-            // become plain spill loads and the store is kept.
-            // `LoadExtNameNear` stays: it is register-free ALU work like
-            // a constant. The spill-weight discount never covered either
-            // symbol form (`rematerialize_cheap` below), so the allocator
-            // does not preferentially spill these — the exclusion only
-            // changes what a reload costs when one happens.
-            Inst::LoadExtNameGot { name, .. } if remat_got() => {
-                Some(Inst::LoadExtNameGot { rd: dst, name: name.clone() })
-            }
-            // Vector and FP immediates (`movi`/`mvni`/`fmov #imm`): the
-            // escape-scan splats serde_json and memchr spill across calls
-            // (every q register is caller-saved).
-            Inst::VecDupImm { imm, invert, size, .. } => {
-                Some(Inst::VecDupImm { rd: dst, imm: *imm, invert: *invert, size: *size })
-            }
-            Inst::VecDupFPImm { imm, size, .. } => Some(Inst::VecDupFPImm { rd: dst, imm: *imm, size: *size }),
-            Inst::FpuMoveFPImm { imm, size, .. } => Some(Inst::FpuMoveFPImm { rd: dst, imm: *imm, size: *size }),
-            // A bitmask immediate: `orr rd, xzr, #imm`.
-            Inst::AluRRImmLogic { alu_op: ALUOp::Orr, size, rn, imml, .. } if *rn == zero_reg() => {
-                Some(Inst::AluRRImmLogic { alu_op: ALUOp::Orr, size: *size, rd: dst, rn: *rn, imml: *imml })
-            }
-            // A fixed stack-slot/arg address (`add xd, sp|fp, #off` after
-            // `mem_finalize`): LLVM remats frame-index forms the same
-            // way; the reg/label modes read a register and can't remat.
-            Inst::LoadAddr { mem, .. }
-                if matches!(
-                    mem,
-                    AMode::SPOffset { .. }
-                        | AMode::FPOffset { .. }
-                        | AMode::SlotOffset { .. }
-                        | AMode::IncomingArg { .. }
-                ) =>
-            {
-                Some(Inst::LoadAddr { rd: dst, mem: mem.clone() })
-            }
-            _ => None,
-        }
-    }
-
-    // Spill-weight remat only (LLVM/Go/GCC): immediates, not symbol loads.
-    // `LoadExtNameNear`/`Got` stay rematerializable on reload.
-    fn rematerialize_cheap(&self) -> bool {
-        match self {
-            Inst::MovWide { .. }
-            | Inst::VecDupImm { .. }
-            | Inst::VecDupFPImm { .. }
-            | Inst::FpuMoveFPImm { .. } => true,
-            Inst::AluRRImmLogic {
-                alu_op: ALUOp::Orr,
-                rn,
-                ..
-            } if *rn == zero_reg() => true,
-            Inst::LoadAddr {
-                mem:
-                    AMode::SPOffset { .. }
-                    | AMode::FPOffset { .. }
-                    | AMode::SlotOffset { .. }
-                    | AMode::IncomingArg { .. },
-                ..
-            } => true,
-            _ => false,
-        }
-    }
-
-    fn pliron_frame_free(&self) -> bool {
-        let ok = |r: &Reg| *r != stack_reg() && *r != fp_reg() && *r != link_reg();
-        let am = |m: &AMode| match m {
-            AMode::RegReg { rn, .. }
-            | AMode::RegScaled { rn, .. }
-            | AMode::RegScaledExtended { rn, .. }
-            | AMode::RegExtended { rn, .. }
-            | AMode::Unscaled { rn, .. }
-            | AMode::UnsignedOffset { rn, .. } => ok(rn),
-            _ => false,
-        };
-        match self {
-            Inst::Nop0 | Inst::Nop4 | Inst::Jump { .. } | Inst::CondBr { .. } | Inst::TestBitAndBranch { .. } => true,
-            Inst::TrapIf { .. } | Inst::Udf { .. } | Inst::Csdb | Inst::JTSequence { .. } => true,
-            // Pseudo-instructions with no code of their own (argument
-            // definitions are fixed-register operands, checked by the
-            // allocation scan).
-            Inst::Args { .. } | Inst::DummyUse { .. } | Inst::SequencePoint { .. } => true,
-            Inst::AluRRR { rn, rm, .. } | Inst::AluRRRShift { rn, rm, .. } | Inst::AluRRRExtend { rn, rm, .. } => {
-                ok(rn) && ok(rm)
-            }
-            Inst::AluRRRR { rn, rm, ra, .. } => ok(rn) && ok(rm) && ok(ra),
-            Inst::AluRRImm12 { rn, .. } | Inst::AluRRImmLogic { rn, .. } | Inst::AluRRImmShift { rn, .. } => ok(rn),
-            Inst::BitRR { rn, .. } | Inst::Extend { rn, .. } | Inst::BitfieldMove { rn, .. } => ok(rn),
-            Inst::BitfieldMoveMod { rn, ri, .. } => ok(rn) && ok(ri),
-            Inst::Mov { rm, .. } => ok(rm),
-            Inst::MovWide { .. } | Inst::MovK { .. } | Inst::CSet { .. } | Inst::CSetm { .. } => true,
-            Inst::CSel { rn, rm, .. } | Inst::CSNeg { rn, rm, .. } | Inst::CSInc { rn, rm, .. } => ok(rn) && ok(rm),
-            Inst::CCmp { rn, rm, .. } => ok(rn) && ok(rm),
-            Inst::CCmpImm { rn, .. } => ok(rn),
-            Inst::LoadExtNameGot { .. } | Inst::LoadExtNameNear { .. } => true,
-            Inst::VecDupImm { .. } | Inst::VecDupFPImm { .. } | Inst::FpuMoveFPImm { .. } => true,
-            Inst::ULoad8 { mem, .. }
-            | Inst::SLoad8 { mem, .. }
-            | Inst::ULoad16 { mem, .. }
-            | Inst::SLoad16 { mem, .. }
-            | Inst::ULoad32 { mem, .. }
-            | Inst::SLoad32 { mem, .. }
-            | Inst::ULoad64 { mem, .. }
-            | Inst::Store8 { mem, .. }
-            | Inst::Store16 { mem, .. }
-            | Inst::Store32 { mem, .. }
-            | Inst::Store64 { mem, .. }
-            | Inst::FpuLoad64 { mem, .. }
-            | Inst::FpuStore64 { mem, .. }
-            | Inst::FpuLoad128 { mem, .. }
-            | Inst::FpuStore128 { mem, .. } => am(mem),
-            Inst::LoadP64 { mem, .. } | Inst::StoreP64 { mem, .. } => {
-                matches!(mem, PairAMode::SignedOffset { reg, .. } if ok(reg))
-            }
-            Inst::LoadP32 { mem, .. } | Inst::StoreP32 { mem, .. } => {
-                matches!(mem, PairAMode::SignedOffset { reg, .. } if ok(reg))
-            }
-            _ => false,
-        }
-    }
-
     fn worst_case_size() -> CodeOffset {
         // The maximum size, in bytes, of any `Inst`'s emitted code. We have at least one case of
         // an 8-instruction sequence (saturating int-to-float conversions) with three embedded
@@ -1677,23 +1229,11 @@ impl MachInst for Inst {
     }
 
     fn function_alignment() -> FunctionAlignment {
-        // Correctness needs only 4-byte alignment. Prefer 16: pliron's
-        // loop-head padding is buffer-relative, so the function alignment
-        // must be at least the 16-byte loop alignment for those pads to
-        // mean anything. 32-byte entry alignment cost regex-syntax about
-        // 9.7 KB of inter-function padding with no measured runtime win.
-        // `PLIRON_FNALIGN=<bytes>` overrides the preferred alignment.
-        static FA: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let preferred = *FA.get_or_init(|| {
-            std::env::var("PLIRON_FNALIGN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|v: &u32| v.is_power_of_two())
-                .unwrap_or(16)
-        });
+        // We use 32-byte alignment for performance reasons, but for correctness
+        // we would only need 4-byte alignment.
         FunctionAlignment {
             minimum: 4,
-            preferred,
+            preferred: 32,
         }
     }
 }
@@ -1701,13 +1241,8 @@ impl MachInst for Inst {
 //=============================================================================
 // Pretty-printing of instructions.
 
-fn mem_finalize_for_show(
-    mem: &AMode,
-    access_ty: Type,
-    state: &EmitState,
-    avoid: &[Reg],
-) -> (String, String) {
-    let (mem_insts, mem, mem_post) = mem_finalize(None, mem, access_ty, state, avoid);
+fn mem_finalize_for_show(mem: &AMode, access_ty: Type, state: &EmitState) -> (String, String) {
+    let (mem_insts, mem) = mem_finalize(None, mem, access_ty, state);
     let mut mem_str = mem_insts
         .into_iter()
         .map(|inst| inst.print_with_state(&mut EmitState::default()))
@@ -1717,15 +1252,7 @@ fn mem_finalize_for_show(
         mem_str += " ; ";
     }
 
-    let mut mem = mem.pretty_print(access_ty.bytes() as u8);
-    if !mem_post.is_empty() {
-        mem += " ; ";
-        mem += &mem_post
-            .into_iter()
-            .map(|inst| inst.print_with_state(&mut EmitState::default()))
-            .collect::<Vec<_>>()
-            .join(" ; ");
-    }
+    let mem = mem.pretty_print(access_ty.bytes() as u8);
     (mem_str, mem)
 }
 
@@ -1816,26 +1343,13 @@ impl Inst {
                 ref imm12,
             } => {
                 let op = op_name(alu_op);
-                let rd_reg = rd.to_reg();
+                let rd = pretty_print_ireg(rd.to_reg(), size);
                 let rn = pretty_print_ireg(rn, size);
 
                 if imm12.bits == 0 && alu_op == ALUOp::Add && size.is64() {
                     // special-case MOV (used for moving into SP).
-                    let rd = pretty_print_ireg(rd_reg, size);
                     format!("mov {rd}, {rn}")
-                } else if rd_reg == zero_reg() {
-                    // PLIRON: flag-setting ops into the zero register are
-                    // `cmp`/`cmn`/`tst`-class aliases; keep the mnemonic
-                    // readable instead of `adds xzr, ...`.
-                    let imm12 = imm12.pretty_print(0);
-                    let alias = match alu_op {
-                        ALUOp::AddS => "cmn",
-                        ALUOp::SubS => "cmp",
-                        _ => op,
-                    };
-                    format!("{alias} {rn}, {imm12}")
                 } else {
-                    let rd = pretty_print_ireg(rd_reg, size);
                     let imm12 = imm12.pretty_print(0);
                     format!("{op} {rd}, {rn}, {imm12}")
                 }
@@ -1931,11 +1445,10 @@ impl Inst {
                     _ => unreachable!(),
                 };
 
-                let rd_reg = rd.to_reg();
-                let rd = pretty_print_ireg(rd_reg, size);
+                let rd = pretty_print_ireg(rd.to_reg(), size);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[rd_reg]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
 
                 format!("{mem_str}{op} {rd}, {mem}")
             }
@@ -1959,75 +1472,12 @@ impl Inst {
                     _ => unreachable!(),
                 };
 
+                let rd = pretty_print_ireg(rd, size);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[rd]);
-                let rd = pretty_print_ireg(rd, size);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
 
                 format!("{mem_str}{op} {rd}, {mem}")
-            }
-            &Inst::LoadPost {
-                op,
-                rd,
-                rwb,
-                rn,
-                simm9,
-                ..
-            } => {
-                let (op_str, size) = match op {
-                    LoadPostOp::ULoad8 => ("ldrb", OperandSize::Size32),
-                    LoadPostOp::SLoad8 => ("ldrsb", OperandSize::Size64),
-                    LoadPostOp::ULoad16 => ("ldrh", OperandSize::Size32),
-                    LoadPostOp::SLoad16 => ("ldrsh", OperandSize::Size64),
-                    LoadPostOp::ULoad32 => ("ldr", OperandSize::Size32),
-                    LoadPostOp::SLoad32 => ("ldrsw", OperandSize::Size64),
-                    LoadPostOp::ULoad64 => ("ldr", OperandSize::Size64),
-                    LoadPostOp::FpuLoad16 => ("ldr", OperandSize::Size64),
-                    LoadPostOp::FpuLoad32 => ("ldr", OperandSize::Size64),
-                    LoadPostOp::FpuLoad64 => ("ldr", OperandSize::Size64),
-                    LoadPostOp::FpuLoad128 => ("ldr", OperandSize::Size64),
-                };
-                let rd = match op {
-                    LoadPostOp::FpuLoad16 | LoadPostOp::FpuLoad32
-                    | LoadPostOp::FpuLoad64 | LoadPostOp::FpuLoad128 => {
-                        pretty_print_reg(rd.to_reg())
-                    }
-                    _ => pretty_print_ireg(rd.to_reg(), size),
-                };
-                let rn = pretty_print_reg(rn);
-                let wb = pretty_print_reg(rwb.to_reg());
-                let simm9 = simm9.pretty_print(8);
-                format!("{op_str} {rd}, [{rn}], {simm9} ; wb={wb}")
-            }
-            &Inst::StorePost {
-                op,
-                rt,
-                rwb,
-                rn,
-                simm9,
-                ..
-            } => {
-                let (op_str, size) = match op {
-                    StorePostOp::Store8 => ("strb", OperandSize::Size32),
-                    StorePostOp::Store16 => ("strh", OperandSize::Size32),
-                    StorePostOp::Store32 => ("str", OperandSize::Size32),
-                    StorePostOp::Store64 => ("str", OperandSize::Size64),
-                    StorePostOp::FpuStore16 => ("str", OperandSize::Size64),
-                    StorePostOp::FpuStore32 => ("str", OperandSize::Size64),
-                    StorePostOp::FpuStore64 => ("str", OperandSize::Size64),
-                    StorePostOp::FpuStore128 => ("str", OperandSize::Size64),
-                };
-                let rt = match op {
-                    StorePostOp::FpuStore16 | StorePostOp::FpuStore32
-                    | StorePostOp::FpuStore64 | StorePostOp::FpuStore128 => {
-                        pretty_print_reg(rt)
-                    }
-                    _ => pretty_print_ireg(rt, size),
-                };
-                let rn = pretty_print_reg(rn);
-                let wb = pretty_print_reg(rwb.to_reg());
-                let simm9 = simm9.pretty_print(8);
-                format!("{op_str} {rt}, [{rn}], {simm9} ; wb={wb}")
             }
             &Inst::StoreP64 {
                 rt, rt2, ref mem, ..
@@ -2043,24 +1493,6 @@ impl Inst {
             } => {
                 let rt = pretty_print_ireg(rt.to_reg(), OperandSize::Size64);
                 let rt2 = pretty_print_ireg(rt2.to_reg(), OperandSize::Size64);
-                let mem = mem.clone();
-                let mem = mem.pretty_print_default();
-                format!("ldp {rt}, {rt2}, {mem}")
-            }
-            &Inst::StoreP32 {
-                rt, rt2, ref mem, ..
-            } => {
-                let rt = pretty_print_ireg(rt, OperandSize::Size32);
-                let rt2 = pretty_print_ireg(rt2, OperandSize::Size32);
-                let mem = mem.clone();
-                let mem = mem.pretty_print_default();
-                format!("stp {rt}, {rt2}, {mem}")
-            }
-            &Inst::LoadP32 {
-                rt, rt2, ref mem, ..
-            } => {
-                let rt = pretty_print_ireg(rt.to_reg(), OperandSize::Size32);
-                let rt2 = pretty_print_ireg(rt2.to_reg(), OperandSize::Size32);
                 let mem = mem.clone();
                 let mem = mem.pretty_print_default();
                 format!("ldp {rt}, {rt2}, {mem}")
@@ -2118,14 +1550,6 @@ impl Inst {
                 let rm = pretty_print_ireg(rm, OperandSize::Size64);
                 let cond = cond.pretty_print(0);
                 format!("csneg {rd}, {rn}, {rm}, {cond}")
-            }
-            // PLIRON:
-            &Inst::CSInc { rd, rn, rm, cond } => {
-                let rd = pretty_print_ireg(rd.to_reg(), OperandSize::Size64);
-                let rn = pretty_print_ireg(rn, OperandSize::Size64);
-                let rm = pretty_print_ireg(rm, OperandSize::Size64);
-                let cond = cond.pretty_print(0);
-                format!("csinc {rd}, {rn}, {rm}, {cond}")
             }
             &Inst::CSet { rd, cond } => {
                 let rd = pretty_print_ireg(rd.to_reg(), OperandSize::Size64);
@@ -2229,44 +1653,6 @@ impl Inst {
                     scratch2,
                 )
             }
-            // PLIRON: wasmtime PR #14475 pseudo-instruction printing.
-            &Inst::AtomicRMW128Loop {
-                op,
-                addr,
-                operand_lo,
-                operand_hi,
-                oldval_lo,
-                oldval_hi,
-                scratch1,
-                scratch2,
-                scratch3,
-                ..
-            } => {
-                let op = match op {
-                    AtomicRMWLoopOp::Add => "add",
-                    AtomicRMWLoopOp::Sub => "sub",
-                    AtomicRMWLoopOp::Eor => "eor",
-                    AtomicRMWLoopOp::Orr => "orr",
-                    AtomicRMWLoopOp::And => "and",
-                    AtomicRMWLoopOp::Nand => "nand",
-                    AtomicRMWLoopOp::Smin => "smin",
-                    AtomicRMWLoopOp::Smax => "smax",
-                    AtomicRMWLoopOp::Umin => "umin",
-                    AtomicRMWLoopOp::Umax => "umax",
-                    AtomicRMWLoopOp::Xchg => "xchg",
-                };
-                let addr = pretty_print_ireg(addr, OperandSize::Size64);
-                let operand_lo = pretty_print_ireg(operand_lo, OperandSize::Size64);
-                let operand_hi = pretty_print_ireg(operand_hi, OperandSize::Size64);
-                let oldval_lo = pretty_print_ireg(oldval_lo.to_reg(), OperandSize::Size64);
-                let oldval_hi = pretty_print_ireg(oldval_hi.to_reg(), OperandSize::Size64);
-                let scratch1 = pretty_print_ireg(scratch1.to_reg(), OperandSize::Size64);
-                let scratch2 = pretty_print_ireg(scratch2.to_reg(), OperandSize::Size64);
-                let scratch3 = pretty_print_ireg(scratch3.to_reg(), OperandSize::Size64);
-                format!(
-                    "atomic_rmw_128_loop_{op} addr={addr} operand_lo={operand_lo} operand_hi={operand_hi} oldval_lo={oldval_lo} oldval_hi={oldval_hi} scratch1={scratch1} scratch2={scratch2} scratch3={scratch3}",
-                )
-            }
             &Inst::AtomicCAS {
                 rd, rs, rt, rn, ty, ..
             } => {
@@ -2330,29 +1716,6 @@ impl Inst {
                     scratch,
                 )
             }
-            &Inst::AtomicCAS128Loop {
-                addr,
-                expected_lo,
-                expected_hi,
-                replacement_lo,
-                replacement_hi,
-                oldval_lo,
-                oldval_hi,
-                scratch,
-                ..
-            } => {
-                let addr = pretty_print_ireg(addr, OperandSize::Size64);
-                let expected_lo = pretty_print_ireg(expected_lo, OperandSize::Size64);
-                let expected_hi = pretty_print_ireg(expected_hi, OperandSize::Size64);
-                let replacement_lo = pretty_print_ireg(replacement_lo, OperandSize::Size64);
-                let replacement_hi = pretty_print_ireg(replacement_hi, OperandSize::Size64);
-                let oldval_lo = pretty_print_ireg(oldval_lo.to_reg(), OperandSize::Size64);
-                let oldval_hi = pretty_print_ireg(oldval_hi.to_reg(), OperandSize::Size64);
-                let scratch = pretty_print_ireg(scratch.to_reg(), OperandSize::Size64);
-                format!(
-                    "atomic_cas_128_loop addr={addr}, expected_lo={expected_lo}, expected_hi={expected_hi}, replacement_lo={replacement_lo}, replacement_hi={replacement_hi}, oldval_lo={oldval_lo}, oldval_hi={oldval_hi}, scratch={scratch}",
-                )
-            }
             &Inst::LoadAcquire {
                 access_ty, rt, rn, ..
             } => {
@@ -2368,19 +1731,6 @@ impl Inst {
                 let rt = pretty_print_ireg(rt.to_reg(), size);
                 format!("{op} {rt}, [{rn}]")
             }
-            &Inst::LoadAcquire128 {
-                rt1,
-                rt2,
-                rn,
-                scratch,
-                ..
-            } => {
-                let rt1 = pretty_print_ireg(rt1.to_reg(), OperandSize::Size64);
-                let rt2 = pretty_print_ireg(rt2.to_reg(), OperandSize::Size64);
-                let rn = pretty_print_ireg(rn, OperandSize::Size64);
-                let scratch = pretty_print_ireg(scratch.to_reg(), OperandSize::Size64);
-                format!("load_acquire_128 {rt1}, {rt2}, [{rn}], scratch={scratch}")
-            }
             &Inst::StoreRelease {
                 access_ty, rt, rn, ..
             } => {
@@ -2395,19 +1745,6 @@ impl Inst {
                 let rn = pretty_print_ireg(rn, OperandSize::Size64);
                 let rt = pretty_print_ireg(rt, size);
                 format!("{op} {rt}, [{rn}]")
-            }
-            &Inst::StoreRelease128 {
-                rt1,
-                rt2,
-                rn,
-                scratch,
-                ..
-            } => {
-                let rt1 = pretty_print_ireg(rt1, OperandSize::Size64);
-                let rt2 = pretty_print_ireg(rt2, OperandSize::Size64);
-                let rn = pretty_print_ireg(rn, OperandSize::Size64);
-                let scratch = pretty_print_ireg(scratch.to_reg(), OperandSize::Size64);
-                format!("store_release_128 {rt1}, {rt2}, [{rn}], scratch={scratch}")
             }
             &Inst::Fence {} => {
                 format!("dmb ish")
@@ -2451,15 +1788,10 @@ impl Inst {
                     FPUOp1::Neg => "fneg",
                     FPUOp1::Sqrt => "fsqrt",
                     FPUOp1::Cvt32To64 | FPUOp1::Cvt64To32 => "fcvt",
-                    // PLIRON
-                    FPUOp1::Cvt16To32 | FPUOp1::Cvt32To16 => "fcvt",
                 };
                 let dst_size = match fpu_op {
                     FPUOp1::Cvt32To64 => ScalarSize::Size64,
                     FPUOp1::Cvt64To32 => ScalarSize::Size32,
-                    // PLIRON
-                    FPUOp1::Cvt16To32 => ScalarSize::Size32,
-                    FPUOp1::Cvt32To16 => ScalarSize::Size16,
                     _ => size,
                 };
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), dst_size);
@@ -2555,21 +1887,21 @@ impl Inst {
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), ScalarSize::Size16);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}ldr {rd}, {mem}")
             }
             &Inst::FpuLoad32 { rd, ref mem, .. } => {
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), ScalarSize::Size32);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}ldr {rd}, {mem}")
             }
             &Inst::FpuLoad64 { rd, ref mem, .. } => {
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), ScalarSize::Size64);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}ldr {rd}, {mem}")
             }
             &Inst::FpuLoad128 { rd, ref mem, .. } => {
@@ -2577,28 +1909,28 @@ impl Inst {
                 let rd = "q".to_string() + &rd[1..];
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}ldr {rd}, {mem}")
             }
             &Inst::FpuStore16 { rd, ref mem, .. } => {
                 let rd = pretty_print_vreg_scalar(rd, ScalarSize::Size16);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}str {rd}, {mem}")
             }
             &Inst::FpuStore32 { rd, ref mem, .. } => {
                 let rd = pretty_print_vreg_scalar(rd, ScalarSize::Size32);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}str {rd}, {mem}")
             }
             &Inst::FpuStore64 { rd, ref mem, .. } => {
                 let rd = pretty_print_vreg_scalar(rd, ScalarSize::Size64);
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}str {rd}, {mem}")
             }
             &Inst::FpuStore128 { rd, ref mem, .. } => {
@@ -2606,7 +1938,7 @@ impl Inst {
                 let rd = "q".to_string() + &rd[1..];
                 let mem = mem.clone();
                 let access_ty = self.mem_type().unwrap();
-                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state, &[]);
+                let (mem_str, mem) = mem_finalize_for_show(&mem, access_ty, state);
                 format!("{mem_str}str {rd}, {mem}")
             }
             &Inst::FpuLoadP64 {
@@ -3015,10 +2347,7 @@ impl Inst {
                     VecALUModOp::Fmls => ("fmls", size),
                     // Note: the real operand arrangement is .4s, .16b, .16b;
                     // this debug print renders all lanes as .4s.
-                    VecALUModOp::Mla => ("mla", size),
-                    VecALUModOp::Mls => ("mls", size),
                     VecALUModOp::Sdot => ("sdot", VectorSize::Size32x4),
-                    VecALUModOp::Udot => ("udot", VectorSize::Size32x4),
                     VecALUModOp::Usdot => ("usdot", VectorSize::Size32x4),
                 };
                 let rd = pretty_print_vreg_vector(rd.to_reg(), size);
@@ -3091,92 +2420,9 @@ impl Inst {
                     (VecRRRLongOp::Umull32, true) => {
                         ("umull2", VectorSize::Size64x2, VectorSize::Size32x4)
                     }
-                    (VecRRRLongOp::Saddw8, false) => {
-                        ("saddw", VectorSize::Size16x8, VectorSize::Size8x8)
-                    }
-                    (VecRRRLongOp::Saddw8, true) => {
-                        ("saddw2", VectorSize::Size16x8, VectorSize::Size8x16)
-                    }
-                    (VecRRRLongOp::Saddw16, false) => {
-                        ("saddw", VectorSize::Size32x4, VectorSize::Size16x4)
-                    }
-                    (VecRRRLongOp::Saddw16, true) => {
-                        ("saddw2", VectorSize::Size32x4, VectorSize::Size16x8)
-                    }
-                    (VecRRRLongOp::Saddw32, false) => {
-                        ("saddw", VectorSize::Size64x2, VectorSize::Size32x2)
-                    }
-                    (VecRRRLongOp::Saddw32, true) => {
-                        ("saddw2", VectorSize::Size64x2, VectorSize::Size32x4)
-                    }
-                    (VecRRRLongOp::Uaddw8, false) => {
-                        ("uaddw", VectorSize::Size16x8, VectorSize::Size8x8)
-                    }
-                    (VecRRRLongOp::Uaddw8, true) => {
-                        ("uaddw2", VectorSize::Size16x8, VectorSize::Size8x16)
-                    }
-                    (VecRRRLongOp::Uaddw16, false) => {
-                        ("uaddw", VectorSize::Size32x4, VectorSize::Size16x4)
-                    }
-                    (VecRRRLongOp::Uaddw16, true) => {
-                        ("uaddw2", VectorSize::Size32x4, VectorSize::Size16x8)
-                    }
-                    (VecRRRLongOp::Uaddw32, false) => {
-                        ("uaddw", VectorSize::Size64x2, VectorSize::Size32x2)
-                    }
-                    (VecRRRLongOp::Uaddw32, true) => {
-                        ("uaddw2", VectorSize::Size64x2, VectorSize::Size32x4)
-                    }
-                    (VecRRRLongOp::Saddl8, false) => {
-                        ("saddl", VectorSize::Size16x8, VectorSize::Size8x8)
-                    }
-                    (VecRRRLongOp::Saddl8, true) => {
-                        ("saddl2", VectorSize::Size16x8, VectorSize::Size8x16)
-                    }
-                    (VecRRRLongOp::Saddl16, false) => {
-                        ("saddl", VectorSize::Size32x4, VectorSize::Size16x4)
-                    }
-                    (VecRRRLongOp::Saddl16, true) => {
-                        ("saddl2", VectorSize::Size32x4, VectorSize::Size16x8)
-                    }
-                    (VecRRRLongOp::Saddl32, false) => {
-                        ("saddl", VectorSize::Size64x2, VectorSize::Size32x2)
-                    }
-                    (VecRRRLongOp::Saddl32, true) => {
-                        ("saddl2", VectorSize::Size64x2, VectorSize::Size32x4)
-                    }
-                    (VecRRRLongOp::Uaddl8, false) => {
-                        ("uaddl", VectorSize::Size16x8, VectorSize::Size8x8)
-                    }
-                    (VecRRRLongOp::Uaddl8, true) => {
-                        ("uaddl2", VectorSize::Size16x8, VectorSize::Size8x16)
-                    }
-                    (VecRRRLongOp::Uaddl16, false) => {
-                        ("uaddl", VectorSize::Size32x4, VectorSize::Size16x4)
-                    }
-                    (VecRRRLongOp::Uaddl16, true) => {
-                        ("uaddl2", VectorSize::Size32x4, VectorSize::Size16x8)
-                    }
-                    (VecRRRLongOp::Uaddl32, false) => {
-                        ("uaddl", VectorSize::Size64x2, VectorSize::Size32x2)
-                    }
-                    (VecRRRLongOp::Uaddl32, true) => {
-                        ("uaddl2", VectorSize::Size64x2, VectorSize::Size32x4)
-                    }
-                };
-                // Widening adds (`saddw`/`uaddw`) take the wide accumulator
-                // as `Vn`; the multiplies' `Vn` is narrow like `Vm`.
-                let rn_size = match alu_op {
-                    VecRRRLongOp::Saddw8
-                    | VecRRRLongOp::Saddw16
-                    | VecRRRLongOp::Saddw32
-                    | VecRRRLongOp::Uaddw8
-                    | VecRRRLongOp::Uaddw16
-                    | VecRRRLongOp::Uaddw32 => dest_size,
-                    _ => src_size,
                 };
                 let rd = pretty_print_vreg_vector(rd.to_reg(), dest_size);
-                let rn = pretty_print_vreg_vector(rn, rn_size);
+                let rn = pretty_print_vreg_vector(rn, src_size);
                 let rm = pretty_print_vreg_vector(rm, src_size);
                 format!("{op} {rd}, {rn}, {rm}")
             }
@@ -3206,24 +2452,6 @@ impl Inst {
                     }
                     (VecRRRLongModOp::Umlal32, true) => {
                         ("umlal2", VectorSize::Size64x2, VectorSize::Size32x4)
-                    }
-                    (VecRRRLongModOp::Smlal8, false) => {
-                        ("smlal", VectorSize::Size16x8, VectorSize::Size8x8)
-                    }
-                    (VecRRRLongModOp::Smlal8, true) => {
-                        ("smlal2", VectorSize::Size16x8, VectorSize::Size8x16)
-                    }
-                    (VecRRRLongModOp::Smlal16, false) => {
-                        ("smlal", VectorSize::Size32x4, VectorSize::Size16x4)
-                    }
-                    (VecRRRLongModOp::Smlal16, true) => {
-                        ("smlal2", VectorSize::Size32x4, VectorSize::Size16x8)
-                    }
-                    (VecRRRLongModOp::Smlal32, false) => {
-                        ("smlal", VectorSize::Size64x2, VectorSize::Size32x2)
-                    }
-                    (VecRRRLongModOp::Smlal32, true) => {
-                        ("smlal2", VectorSize::Size64x2, VectorSize::Size32x4)
                     }
                 };
                 let rd = pretty_print_vreg_vector(rd.to_reg(), dest_size);
@@ -3286,14 +2514,13 @@ impl Inst {
                 size,
                 imm,
             } => {
-                let (op, nsize) = match op {
-                    VecShiftImmOp::Shl => ("shl", size),
-                    VecShiftImmOp::Ushr => ("ushr", size),
-                    VecShiftImmOp::Sshr => ("sshr", size),
-                    VecShiftImmOp::Shrn => ("shrn", VectorSize::from_lane_size(size.lane_size().widen(), true)),
+                let op = match op {
+                    VecShiftImmOp::Shl => "shl",
+                    VecShiftImmOp::Ushr => "ushr",
+                    VecShiftImmOp::Sshr => "sshr",
                 };
                 let rd = pretty_print_vreg_vector(rd.to_reg(), size);
-                let rn = pretty_print_vreg_vector(rn, nsize);
+                let rn = pretty_print_vreg_vector(rn, size);
                 format!("{op} {rd}, {rn}, #{imm}")
             }
             &Inst::VecShiftImmMod {
@@ -3439,31 +2666,12 @@ impl Inst {
                 immr,
                 imms,
             } => {
+                let op = bfm_op.op_str();
                 let rd = pretty_print_ireg(rd.to_reg(), size);
                 let rn = pretty_print_ireg(rn, size);
-                if bfm_op == BfmOp::UBfm {
-                    // PLIRON: print the architectural aliases our bitfield
-                    // fusion tests key on (`ubfiz`/`ubfx`, plus the shift
-                    // special cases), as the pre-rebase UBfm variant did.
-                    // Upstream prints the generic `ubfm` form; the encodings
-                    // are identical.
-                    let bits = u32::from(size.bits());
-                    let (immr, imms) = (u32::from(immr.value()), u32::from(imms.value()));
-                    if imms == bits - 1 && immr > 0 {
-                        format!("lsr {rd}, {rn}, #{immr}")
-                    } else if immr == imms + 1 {
-                        format!("lsl {rd}, {rn}, #{}", bits - immr)
-                    } else if immr > imms {
-                        format!("ubfiz {rd}, {rn}, #{}, #{}", bits - immr, imms + 1)
-                    } else {
-                        format!("ubfx {rd}, {rn}, #{immr}, #{}", imms + 1 - immr)
-                    }
-                } else {
-                    let op = bfm_op.op_str();
-                    let immr = immr.pretty_print(0);
-                    let imms = imms.pretty_print(0);
-                    format!("{op} {rd}, {rn}, {immr}, {imms}")
-                }
+                let immr = immr.pretty_print(0);
+                let imms = imms.pretty_print(0);
+                format!("{op} {rd}, {rn}, {immr}, {imms}")
             }
             &Inst::BitfieldMoveMod {
                 size,
@@ -3636,41 +2844,23 @@ impl Inst {
                 ridx,
                 rtmp1,
                 rtmp2,
-                checked,
+                ..
             } => {
                 let ridx = pretty_print_reg(ridx);
                 let rtmp1 = pretty_print_reg(rtmp1.to_reg());
                 let rtmp2 = pretty_print_reg(rtmp2.to_reg());
                 let default_target = BranchTarget::Label(default).pretty_print(0);
-                let guard = if checked {
-                    // PLIRON: wasmtime#14826 clamp form (no default branch).
-                    format!(
-                        "mov {rtmp2}, #{} ; csel {rtmp2}, {ridx}, {rtmp2}, lo ; csdb ; ",
-                        targets.len()
-                    )
-                } else {
-                    format!("mov {rtmp2}, {ridx} ; ")
-                };
+                let num_targets = targets.len();
                 format!(
-                    concat!(
-                        "{}",
-                        "adr {}, pc+16 ; ",
-                        "ldrsw {}, [{}, {}, uxtw #2] ; ",
-                        "add {}, {}, {} ; ",
-                        "br {} ; ",
-                        "jt_entries {:?} ; default {}"
-                    ),
-                    guard,
-                    rtmp1,
-                    rtmp2,
-                    rtmp1,
-                    rtmp2,
-                    rtmp1,
-                    rtmp1,
-                    rtmp2,
-                    rtmp1,
-                    targets,
-                    default_target
+                    "mov {rtmp2}, #{num_targets} ; \
+                     csel {rtmp2}, {ridx}, {rtmp2}, lo ; \
+                     csdb ; \
+                     adr {rtmp1}, pc+16 ; \
+                     ldrsw {rtmp2}, [{rtmp1}, {rtmp2}, uxtw #2] ; \
+                     add {rtmp1}, {rtmp1}, {rtmp2} ; \
+                     br {rtmp1} ; \
+                     jt_entries {targets:?} ; \
+                     default {default_target}"
                 )
             }
             &Inst::LoadExtNameGot { rd, ref name } => {
@@ -3699,16 +2889,13 @@ impl Inst {
                 // expansion stage (i.e., legalization, but without the slow edit-in-place
                 // of the existing legalization framework).
                 let mem = mem.clone();
-                let (mem_insts, mem, mem_post) =
-                    mem_finalize(None, &mem, I8, state, &[rd.to_reg()]);
+                let (mem_insts, mem) = mem_finalize(None, &mem, I8, state);
                 let mut ret = String::new();
                 for inst in mem_insts.into_iter() {
                     ret.push_str(&inst.print_with_state(&mut EmitState::default()));
                 }
                 let (reg, index_reg, offset) = match mem {
                     AMode::RegExtended { rn, rm, extendop } => (rn, Some((rm, extendop)), 0),
-                    // PLIRON: `mem_finalize`'s large-offset form (patch 132).
-                    AMode::RegReg { rn, rm } => (rn, Some((rm, ExtendOp::UXTX)), 0),
                     AMode::Unscaled { rn, simm9 } => (rn, None, simm9.value()),
                     AMode::UnsignedOffset { rn, uimm12 } => (rn, None, uimm12.value() as i32),
                     _ => panic!("Unsupported case for LoadAddr: {mem:?}"),
@@ -3744,25 +2931,7 @@ impl Inst {
                     };
                     ret.push_str(&add.print_with_state(&mut EmitState::default()));
                 } else {
-                    // Mirror the `emit` side: `tmp2` when x17 is not
-                    // allocatable, `rd` when it is and is not the base,
-                    // a borrowed scratch otherwise (`PLIRON_X16`).
-                    let (tmp, save) = if !x17_allocatable() {
-                        (writable_tmp2_reg(), false)
-                    } else if rd.to_reg() != reg {
-                        (rd, false)
-                    } else if !x16_allocatable() {
-                        (writable_spilltmp_reg(), false)
-                    } else {
-                        let (tmp, save) = emit_scratch_reg(&[rd.to_reg()]);
-                        if save {
-                            ret.push_str(
-                                &emit_scratch_save(tmp)
-                                    .print_with_state(&mut EmitState::default()),
-                            );
-                        }
-                        (Writable::from_reg(tmp), save)
-                    };
+                    let tmp = writable_spilltmp_reg();
                     for inst in Inst::load_constant(tmp, abs_offset).into_iter() {
                         ret.push_str(&inst.print_with_state(&mut EmitState::default()));
                     }
@@ -3774,15 +2943,6 @@ impl Inst {
                         rm: tmp.to_reg(),
                     };
                     ret.push_str(&add.print_with_state(&mut EmitState::default()));
-                    if save {
-                        ret.push_str(
-                            &emit_scratch_restore(tmp.to_reg())
-                                .print_with_state(&mut EmitState::default()),
-                        );
-                    }
-                }
-                for inst in mem_post.into_iter() {
-                    ret.push_str(&inst.print_with_state(&mut EmitState::default()));
                 }
                 ret
             }
@@ -3909,9 +3069,6 @@ impl MachInstLabelUse for LabelUse {
     /// Perform the patch.
     fn patch(self, buffer: &mut [u8], use_offset: CodeOffset, label_offset: CodeOffset) {
         let pc_rel = (label_offset as i64) - (use_offset as i64);
-        // PLIRON: wasmtime#14826 review feedback: an out-of-range patch is
-        // never correct code. Stop compilation rather than silently
-        // truncating the displacement in a release build.
         assert!(pc_rel <= self.max_pos_range() as i64);
         assert!(pc_rel >= -(self.max_neg_range() as i64));
         let pc_rel = pc_rel as u32;
@@ -3965,18 +3122,13 @@ impl MachInstLabelUse for LabelUse {
     fn veneer_size(self) -> CodeOffset {
         match self {
             LabelUse::Branch14 | LabelUse::Branch19 => 4,
-            LabelUse::Branch26 if regs::x17_allocatable() || regs::x16_allocatable() => 28,
             LabelUse::Branch26 => 20,
             _ => unreachable!(),
         }
     }
 
     fn worst_case_veneer_size() -> CodeOffset {
-        if regs::x17_allocatable() || regs::x16_allocatable() {
-            28
-        } else {
-            20
-        }
+        20
     }
 
     /// Generate a veneer into the buffer, given that this veneer is at `veneer_offset`, and return
@@ -4005,69 +3157,6 @@ impl MachInstLabelUse for LabelUse {
             // available. Otherwise for intra-function jumps we also reserve
             // x16/x17 as spill-style registers. In both cases these are
             // available for us to use.
-            // With `PLIRON_X17`, x17 may hold a live value across an
-            // intra-function jump, so the veneer saves it below sp around its use.
-            // With `PLIRON_X16` also set, x16 may be live likewise, and
-            // the branch-target register is left holding the target at
-            // the destination: an indirect-branch veneer cannot preserve
-            // every register (this is why the ABI reserves IP regs). That
-            // combination is safe anyway: `get_machine_env_calls`
-            // (`ip_regs_allocatable` in `abi.rs`) keeps both IP registers
-            // reserved in any function large enough to out-range `b`, so
-            // wherever this veneer can actually fire neither register
-            // holds an allocated value. `bl` call sites (the other
-            // Branch26 user) have dead scratch registers regardless.
-            // Forced-veneer debug emission (`force_veneers`, no in-tree
-            // users) is the one hole: it would generate this veneer for
-            // an in-range `b` in a small function where x16 is live.
-            LabelUse::Branch26 if regs::x17_allocatable() => {
-                let tmp1 = regs::spilltmp_reg();
-                let tmp1_w = regs::writable_spilltmp_reg();
-                let tmp2 = regs::tmp2_reg();
-                let tmp2_w = regs::writable_tmp2_reg();
-                // str x17, [sp, #-16]!
-                let save = 0xf81f0ff1u32;
-                // ldrsw x16, 20
-                let ldr = emit::enc_ldst_imm19(0b1001_1000, 20 / 4, tmp1);
-                // adr x17, 16
-                let adr = emit::enc_adr(16, tmp2_w);
-                // add x16, x16, x17
-                let add = emit::enc_arith_rrr(0b10001011_000, 0, tmp1_w, tmp1, tmp2);
-                // ldr x17, [sp], #16
-                let restore = 0xf84107f1u32;
-                // br x16
-                let br = emit::enc_br(tmp1);
-                for (i, w) in [save, ldr, adr, add, restore, br].into_iter().enumerate() {
-                    buffer[i * 4..i * 4 + 4].clone_from_slice(&u32::to_le_bytes(w));
-                }
-                (veneer_offset + 24, LabelUse::PCRel32)
-            }
-            // `PLIRON_X16` only: x16 may hold a live value across an
-            // intra-function jump (x17 is not allocatable), so the veneer
-            // saves x16 below sp and keeps the target in x17. Mirror of
-            // the `PLIRON_X17` variant with the roles swapped.
-            LabelUse::Branch26 if regs::x16_allocatable() => {
-                let tmp1 = regs::spilltmp_reg();
-                let tmp1_w = regs::writable_spilltmp_reg();
-                let tmp2 = regs::tmp2_reg();
-                let tmp2_w = regs::writable_tmp2_reg();
-                // str x16, [sp, #-16]!
-                let save = 0xf81f0ff0u32;
-                // ldrsw x17, 20
-                let ldr = emit::enc_ldst_imm19(0b1001_1000, 20 / 4, tmp2);
-                // adr x16, 16
-                let adr = emit::enc_adr(16, tmp1_w);
-                // add x17, x17, x16
-                let add = emit::enc_arith_rrr(0b10001011_000, 0, tmp2_w, tmp2, tmp1);
-                // ldr x16, [sp], #16
-                let restore = 0xf84107f0u32;
-                // br x17
-                let br = emit::enc_br(tmp2);
-                for (i, w) in [save, ldr, adr, add, restore, br].into_iter().enumerate() {
-                    buffer[i * 4..i * 4 + 4].clone_from_slice(&u32::to_le_bytes(w));
-                }
-                (veneer_offset + 24, LabelUse::PCRel32)
-            }
             LabelUse::Branch26 => {
                 let tmp1 = regs::spilltmp_reg();
                 let tmp1_w = regs::writable_spilltmp_reg();
@@ -4102,10 +3191,14 @@ impl MachInstLabelUse for LabelUse {
     }
 }
 
-#[test]
-#[cfg(target_pointer_width = "64")]
-fn inst_size_test() {
-    // This test will help with unintentionally growing the size
-    // of the Inst enum.
-    assert_eq!(48, core::mem::size_of::<Inst>());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inst_size_test() {
+        // This test will help with unintentionally growing the size
+        // of the Inst enum.
+        assert_eq!(32, core::mem::size_of::<Inst>());
+    }
 }

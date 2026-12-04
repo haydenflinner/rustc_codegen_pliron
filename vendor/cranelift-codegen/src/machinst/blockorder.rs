@@ -63,7 +63,7 @@
 use crate::dominator_tree::DominatorTree;
 use crate::entity::SecondaryMap;
 use crate::inst_predicates::visit_block_succs;
-use crate::ir::{Block, BlockArg, Function, Inst, Opcode};
+use crate::ir::{Block, Function, Inst, Opcode};
 use crate::{FxHashMap, FxHashSet};
 use crate::{machinst::*, trace};
 
@@ -88,18 +88,6 @@ pub struct BlockLoweringOrder {
     /// which is used by VCode emission to sink the blocks at the last
     /// moment (when we actually emit bytes into the MachBuffer).
     cold_blocks: FxHashSet<BlockIndex>,
-    /// PLIRON: (block, successor index) pairs the CLIF marked unlikely
-    /// (`Layout::unlikely_arm`), for emission-time placement.
-    unlikely_succs: FxHashSet<(BlockIndex, usize)>,
-    /// PLIRON: profile count per lowered block (`Layout::prof_count` of
-    /// its CLIF block; none for critical-edge blocks).
-    prof_counts: Vec<Option<u64>>,
-    /// PLIRON: targets of true dominance back-edges (loop headers, and
-    /// the critical-edge blocks materialized for such edges). Edges
-    /// that merely point backward in emission order — e.g. merge
-    /// blocks pulled early by hot-path chaining — are excluded so
-    /// their padding doesn't execute on the fallthrough path.
-    back_edge_targets: FxHashSet<BlockIndex>,
     /// Lowered blocks that are indirect branch targets.
     indirect_branch_targets: FxHashSet<BlockIndex>,
 }
@@ -167,9 +155,6 @@ impl BlockLoweringOrder {
         // Step 1: compute the in-edge and out-edge count of every block.
         let mut block_in_count = SecondaryMap::with_default(0);
         let mut block_out_count = SecondaryMap::with_default(0);
-        // PLIRON: predecessor lists for the chained-order loop heuristic.
-        let mut block_preds: SecondaryMap<Block, SmallVec<[Block; 4]>> =
-            SecondaryMap::with_default(SmallVec::new());
 
         // Block successors are stored as `LoweredBlocks` to simplify the construction of
         // `lowered_succs` in the final result. Initially, all entries are `Orig` values, and are
@@ -184,7 +169,6 @@ impl BlockLoweringOrder {
             visit_block_succs(f, block, |_, succ, from_table| {
                 block_out_count[block] += 1;
                 block_in_count[succ] += 1;
-                block_preds[succ].push(block);
                 block_succs.push(LoweredBlock::Orig { block: succ });
 
                 if from_table {
@@ -215,374 +199,9 @@ impl BlockLoweringOrder {
         // Step 2: walk the postorder from the domtree in reverse to produce our desired node
         // lowering order, identifying critical edges to split along the way.
 
-        // PLIRON: walk a chained order instead of plain RPO. The
-        // domtree's `.rev()` DFS heuristic posts a brif's *second*
-        // successor first, which lands its subtree at the far end of
-        // the emitted order — in rustc-style dispatch code
-        // (`brif unusual, common`) that's the hot edge, so every
-        // iteration pays an unconditional branch. Instead, start
-        // chains at RPO positions and greedily extend each block with
-        // its preferred fallthrough successor: a non-cold forward edge
-        // whose idom dominates-or-equals this block (preserving the
-        // dominator-before-block property lowering relies on),
-        // preferring merge points — dispatch preds converge on the hot
-        // continuation. `PLIRON_BCHAIN=0` disables.
-        static BCHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let bchain = *BCHAIN
-            .get_or_init(|| std::env::var("PLIRON_BCHAIN").map_or(true, |v| v != "0"));
-
-        static BCHAIN_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let bchain_debug =
-            *BCHAIN_DEBUG.get_or_init(|| std::env::var_os("PLIRON_BCHAIN_DEBUG").is_some());
-
-        let mut orig_order: Vec<Block> = Vec::new();
-        if bchain {
-            let rpo: Vec<Block> = domtree.cfg_rpo().copied().collect();
-            // PLIRON: a block whose own terminator reaches a dominator is
-            // a loop latch — preferring it as the fallthrough puts the
-            // loop's hot spine on the not-taken side of the brif, so an
-            // iteration pays only the latch's own back-edge branch.
-            let mut is_latch = SecondaryMap::with_default(false);
-            for &block in &rpo {
-                let range = block_succ_range[block].clone();
-                is_latch[block] = block_succs[range]
-                    .iter()
-                    .any(|lb| domtree.block_dominates(lb.orig_block().unwrap(), block));
-            }
-            // PLIRON (`PLIRON_LOOPFT=0` disables): a succ that can
-            // reach a back-edge latch keeps the function's loop work
-            // on the straight-line fetch path — a leaf/return arm
-            // gets out-of-lined instead. On recursive hot loops the
-            // alternative is a taken front-end redirect per
-            // non-leaf call (~1.4x on fib where the leaf arm is the
-            // *less* dynamic-work arm but won the in-count tie).
-            let loopft = std::env::var("PLIRON_LOOPFT").as_deref() != Ok("0");
-            let mut reaches_latch = SecondaryMap::with_default(false);
-            if loopft {
-                let mut stack: Vec<Block> = Vec::new();
-                for &block in &rpo {
-                    if is_latch[block] {
-                        reaches_latch[block] = true;
-                        stack.push(block);
-                    }
-                }
-                while let Some(b) = stack.pop() {
-                    for &p in &block_preds[b] {
-                        if !reaches_latch[p] {
-                            reaches_latch[p] = true;
-                            stack.push(p);
-                        }
-                    }
-                }
-            }
-            let mut best_succ = SecondaryMap::with_default(
-                crate::packed_option::PackedOption::<Block>::default(),
-            );
-            // PLIRON (`PLIRON_CHAINJOIN=0` disables): when two of a
-            // brif's successors form a diamond — the join's other
-            // predecessor is the sibling arm — prefer the arm over the
-            // join despite its lower in-count. Emitting `block, arm,
-            // join` makes *both* edges fallthrough (the arm's closing
-            // jump included); emitting `block, join, ..., arm` forces
-            // two taken branches on every trip through the arm —
-            // `iter().filter`'s keep-block landed out-of-line, costing
-            // a `ja`+`jmp` per kept element in `iterw`.
-            // Read per function so tests can toggle it within one
-            // process.
-            let chainjoin = std::env::var("PLIRON_CHAINJOIN").as_deref() != Ok("0");
-            for &block in &rpo {
-                let range = block_succ_range[block].clone();
-                let mut pick: Option<Block> = None;
-                let mut pick_in = 0;
-                let mut pick_rank = 0;
-                let mut pick_latch = false;
-                let mut pick_reach = false;
-                let mut pick_njoin = false;
-                for lb in &block_succs[range] {
-                    let succ = lb.orig_block().unwrap();
-                    if f.is_effectively_cold(succ) || domtree.block_dominates(succ, block) {
-                        continue;
-                    }
-                    let idom = match domtree.idom(succ) {
-                        Some(d) if domtree.block_dominates(d, block) => d,
-                        _ => continue,
-                    };
-                    // Succ preference, highest first:
-                    // - a succ that dominates a predecessor of `block` is
-                    //   on a cycle back to it — the loop body past a head's
-                    //   exit check. `brif done, exit-merge, continue`
-                    //   should fall through to the body, not the exit.
-                    // - a domtree child — a continuation only reachable
-                    //   through this block, including merges fully inside
-                    //   its region (dispatch preds converge on the hot
-                    //   continuation).
-                    // - a shared merge whose region extends outside
-                    //   `block`'s subtree — adjacent only as a last resort;
-                    //   pulling it in scatters the region.
-                    // In-count breaks ties within a class, and a latch
-                    // beats a non-latch of the same count.
-                    // PLIRON_CHAINJOIN: `succ` is a diamond join when a
-                    // sibling successor `p` of `block` also jumps to it
-                    // — but only when that sibling is itself a viable
-                    // chain target (non-cold, not a back edge, idom
-                    // reachable); with a cold arm the join is the real
-                    // continuation and stays preferred.
-                    let djoin = chainjoin
-                        && block_preds[succ].iter().any(|&p| {
-                            p != block
-                                && block_succs[block_succ_range[block].clone()]
-                                    .iter()
-                                    .any(|lb| lb.orig_block() == Some(p))
-                                && !f.is_effectively_cold(p)
-                                && !domtree.block_dominates(p, block)
-                                && domtree
-                                    .idom(p)
-                                    .is_some_and(|d| domtree.block_dominates(d, block))
-                        });
-                    // The rank-2 loop-spine bonus ("dominates a
-                    // predecessor of `block`") applies to a diamond join
-                    // too — every trip around the loop flows through
-                    // it — but placing the arm between `block` and the
-                    // join keeps the spine contiguous anyway, so the
-                    // join must not outrank the arm on it.
-                    let rank = if djoin {
-                        // Cap, don't promote: an outside-region merge
-                        // stays rank 0.
-                        1.min(
-                            if block_preds[block]
-                                .iter()
-                                .any(|&p| domtree.block_dominates(succ, p))
-                            {
-                                2
-                            } else if idom == block {
-                                1
-                            } else {
-                                0
-                            },
-                        )
-                    } else if block_preds[block]
-                        .iter()
-                        .any(|&p| domtree.block_dominates(succ, p))
-                    {
-                        2
-                    } else if idom == block {
-                        1
-                    } else {
-                        0
-                    };
-                    let latch = is_latch[succ];
-                    let reach = reaches_latch[succ];
-                    let njoin = !djoin;
-                    if pick.is_none()
-                        || rank > pick_rank
-                        || (rank == pick_rank
-                            && ((latch && !pick_latch)
-                                || (latch == pick_latch
-                                    && ((reach && !pick_reach)
-                                        || (reach == pick_reach
-                                            && ((njoin && !pick_njoin)
-                                                || (njoin == pick_njoin
-                                                    && block_in_count[succ] >= pick_in)))))))
-                    {
-                        pick = Some(succ);
-                        pick_in = block_in_count[succ];
-                        pick_rank = rank;
-                        pick_latch = latch;
-                        pick_reach = reach;
-                        pick_njoin = njoin;
-                    }
-                }
-                if let Some(s) = pick {
-                    best_succ[block] = s.into();
-                    if bchain_debug {
-                        eprintln!(
-                            "bchain {} {block}: pick {s} rank={pick_rank} latch={pick_latch} in={pick_in}",
-                            f.name
-                        );
-                    }
-                }
-            }
-            let mut emitted = FxHashSet::default();
-            // PLIRON (`PLIRON_LOOPCHAIN=1`, opt-in): a loop's chains stay
-            // together. Chains start at RPO positions, so a loop body
-            // chain that RPO reaches after the loop's exit blocks was laid
-            // out behind them, and a value split at a call in an exit
-            // block took its second register over that loop body too (the
-            // linear ranges cover every block after the split): lol_html's
-            // `tag_name_state` copied its input slice to `x4`/`x5` and back
-            // on every byte. After a chain inside a loop, the loop's
-            // remaining chains follow (in RPO, inner loops first), then
-            // the enclosing loop's, before anything outside.
-            static LOOPCHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            static EXITLAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let loopchain =
-                *LOOPCHAIN.get_or_init(|| std::env::var("PLIRON_LOOPCHAIN").as_deref() == Ok("1"));
-            // Emits the chain from `start`; returns its last block.
-            let emit_chain = |start: Block, emitted: &mut FxHashSet<Block>, orig_order: &mut Vec<Block>| -> Block {
-                let mut cur = start;
-                let mut last = start;
-                while emitted.insert(cur) {
-                    orig_order.push(cur);
-                    last = cur;
-                    cur = match best_succ[cur].expand() {
-                        Some(next) => next,
-                        None => break,
-                    };
-                }
-                last
-            };
-            if loopchain {
-                let cfg = crate::flowgraph::ControlFlowGraph::with_function(f);
-                let mut la = crate::loop_analysis::LoopAnalysis::new();
-                la.compute(f, &cfg, domtree);
-                // Per loop, its blocks (inner loops' included) in RPO.
-                let mut queue: FxHashMap<crate::loop_analysis::Loop, (Vec<Block>, usize)> = FxHashMap::default();
-                for &b in &rpo {
-                    let mut l = la.innermost_loop(b);
-                    while let Some(x) = l {
-                        queue.entry(x).or_default().0.push(b);
-                        l = la.loop_parent(x);
-                    }
-                }
-                let nest = |b: Block, above: Option<crate::loop_analysis::Loop>| {
-                    // Loops of `b` strictly inside `above`, outermost first.
-                    let mut v: SmallVec<[crate::loop_analysis::Loop; 4]> = SmallVec::new();
-                    let mut l = la.innermost_loop(b);
-                    while let Some(x) = l {
-                        if Some(x) == above {
-                            break;
-                        }
-                        v.push(x);
-                        l = la.loop_parent(x);
-                    }
-                    v.reverse();
-                    v
-                };
-                let mut stack: Vec<crate::loop_analysis::Loop> = Vec::new();
-                for &block in &rpo {
-                    if emitted.contains(&block) {
-                        continue;
-                    }
-                    let last = emit_chain(block, &mut emitted, &mut orig_order);
-                    stack.extend(nest(last, None));
-                    while let Some(&l) = stack.last() {
-                        let (q, c) = queue.get_mut(&l).unwrap();
-                        while *c < q.len() && emitted.contains(&q[*c]) {
-                            *c += 1;
-                        }
-                        if *c == q.len() {
-                            stack.pop();
-                            continue;
-                        }
-                        let nb = q[*c];
-                        *c += 1;
-                        let last = emit_chain(nb, &mut emitted, &mut orig_order);
-                        // The chain may leave `l`: only loops inside `l` that
-                        // its last block is in.
-                        if la.is_in_loop(last, l) {
-                            stack.extend(nest(last, Some(l)));
-                        }
-                    }
-                }
-            } else if *EXITLAST.get_or_init(|| std::env::var("PLIRON_EXITLAST").as_deref() == Ok("1")) {
-                // PLIRON (`PLIRON_EXITLAST=1`, opt-in): a chain that starts
-                // outside every loop and ends in a function exit (`return`,
-                // `return_call`, a trap) goes after everything else, so it
-                // does not separate a loop's chains (the narrow form of
-                // `PLIRON_LOOPCHAIN`). Only a chain none of whose blocks
-                // dominates a block outside it, so the dominator-first order
-                // lowering relies on holds (deferring others broke SSA in
-                // `dtoa_short::restrict_prec`).
-                let cfg = crate::flowgraph::ControlFlowGraph::with_function(f);
-                let mut la = crate::loop_analysis::LoopAnalysis::new();
-                la.compute(f, &cfg, domtree);
-                let exits = |b: Block| -> bool {
-                    let Some(t) = f.layout.last_inst(b) else { return false };
-                    let op = f.dfg.insts[t].opcode();
-                    op.is_return() || op == crate::ir::Opcode::ReturnCall
-                        || op == crate::ir::Opcode::ReturnCallIndirect || op.is_terminator() && op.can_trap() && !op.is_branch()
-                };
-                // Deferred chains, blocks in order. They are claimed at
-                // once (in `emitted`), so no later chain flows into one of
-                // their blocks ahead of its dominator.
-                let mut deferred: Vec<Block> = Vec::new();
-                // Loops whose header is placed and some block is not: an
-                // exit chain placed now would split such a loop's body.
-                let mut remaining: FxHashMap<crate::loop_analysis::Loop, u32> = FxHashMap::default();
-                for &b in &rpo {
-                    let mut l = la.innermost_loop(b);
-                    while let Some(x) = l {
-                        *remaining.entry(x).or_default() += 1;
-                        l = la.loop_parent(x);
-                    }
-                }
-                let mut open: u32 = 0;
-                let mut placed = 0usize;
-                let note = |order: &[Block], placed: &mut usize, remaining: &mut FxHashMap<crate::loop_analysis::Loop, u32>, open: &mut u32| {
-                    for &b in &order[*placed..] {
-                        if let Some(h) = la.is_loop_header(b) {
-                            if remaining[&h] > 0 {
-                                *open += 1;
-                            }
-                        }
-                        let mut l = la.innermost_loop(b);
-                        while let Some(x) = l {
-                            let r = remaining.get_mut(&x).unwrap();
-                            *r -= 1;
-                            // The header precedes its body, so a loop that
-                            // empties here was counted open at its header.
-                            if *r == 0 {
-                                *open -= 1;
-                            }
-                            l = la.loop_parent(x);
-                        }
-                    }
-                    *placed = order.len();
-                };
-                for &block in &rpo {
-                    if emitted.contains(&block) {
-                        continue;
-                    }
-                    // Walk the would-be chain without emitting it.
-                    let mut cur = block;
-                    let mut last = block;
-                    let mut seen: SmallVec<[Block; 8]> = SmallVec::new();
-                    while !emitted.contains(&cur) && !seen.contains(&cur) && seen.len() < 64 {
-                        seen.push(cur);
-                        last = cur;
-                        match best_succ[cur].expand() {
-                            Some(n) => cur = n,
-                            None => break,
-                        }
-                    }
-                    // Deferring must keep every block after its
-                    // dominator: no block of the chain may dominate a
-                    // block outside it.
-                    let closed = seen.iter().all(|&c| domtree.children(c).all(|k| seen.contains(&k)));
-                    let whole = !best_succ[last].expand().is_some_and(|n| !emitted.contains(&n) && !seen.contains(&n));
-                    if open > 0 && la.innermost_loop(block).is_none() && exits(last) && closed && whole && !orig_order.is_empty() {
-                        for &c in &seen {
-                            emitted.insert(c);
-                            deferred.push(c);
-                        }
-                        continue;
-                    }
-                    let _ = emit_chain(block, &mut emitted, &mut orig_order);
-                    note(&orig_order, &mut placed, &mut remaining, &mut open);
-                }
-                orig_order.extend(deferred);
-            } else {
-                for &block in &rpo {
-                    let _ = emit_chain(block, &mut emitted, &mut orig_order);
-                }
-            }
-        } else {
-            orig_order.extend(domtree.cfg_rpo().copied());
-        }
-
         let mut lowered_order = Vec::new();
         let mut blockindex_by_block = SecondaryMap::with_default(BlockIndex::invalid());
-        for &block in &orig_order {
+        for &block in domtree.cfg_rpo() {
             let idx = BlockIndex::new(lowered_order.len());
             lowered_order.push(LoweredBlock::Orig { block });
             blockindex_by_block[block] = idx;
@@ -597,48 +216,16 @@ impl BlockLoweringOrder {
                 // elimination.
                 let succs = ctrl_plane.shuffled(block_succs[range].iter_mut().enumerate());
 
-                // PLIRON: `br_table` entries that pass the same block call
-                // (same target, same args) share one split-edge block
-                // instead of one identical `mov*; b` block each. The
-                // duplicates' table entries point at the shared block; its
-                // jump takes the first entry's args (equal by construction).
-                // `Lower::lower_branch_blockparam_args` keeps the vcode CFG
-                // free of the repeated successor. `PLIRON_EDGEDEDUP` (default on).
-                let dedup_dests = if edge_dedup_enabled() {
-                    f.layout.last_inst(block).and_then(|inst| {
-                        let data = &f.dfg.insts[inst];
-                        (data.opcode() == Opcode::BrTable).then(|| {
-                            data.branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)
-                        })
-                    })
-                } else {
-                    None
-                };
-                let mut seen_calls: FxHashMap<(Block, SmallVec<[BlockArg; 4]>), LoweredBlock> =
-                    FxHashMap::default();
-
                 for (succ_ix, lb) in succs {
                     let succ = lb.orig_block().unwrap();
                     if block_in_count[succ] > 1 {
                         // Mutate the successor to be a critical edge, as `block` has multiple
                         // edges leaving it, and `succ` has multiple edges entering it.
-                        let edge = LoweredBlock::CriticalEdge {
+                        *lb = LoweredBlock::CriticalEdge {
                             pred: block,
                             succ,
                             succ_idx: succ_ix as u32,
                         };
-                        if let Some(dests) = dedup_dests {
-                            let call = &dests[succ_ix];
-                            let pool = &f.dfg.value_lists;
-                            debug_assert_eq!(call.block(pool), succ);
-                            let key = (succ, call.args(pool).collect());
-                            if let Some(&shared) = seen_calls.get(&key) {
-                                *lb = shared;
-                                continue;
-                            }
-                            seen_calls.insert(key, edge);
-                        }
-                        *lb = edge;
                         lowered_order.push(*lb);
                     }
                 }
@@ -657,20 +244,7 @@ impl BlockLoweringOrder {
         // first.
         let mut lowered_succ_indices = Vec::new();
         let mut cold_blocks = FxHashSet::default();
-        let mut unlikely_succs = FxHashSet::default();
-        let prof_counts: Vec<Option<u64>> = lowered_order
-            .iter()
-            .map(|lb| match lb {
-                &LoweredBlock::Orig { block } => f.layout.prof_count(block).map(|c| c.min(u64::MAX - 1)),
-                // A critical-edge block runs exactly as often as its edge:
-                // `u64::MAX` tells the frequency estimator to look through
-                // it to its successor. (A real block without a count gets
-                // no such treatment: its count is simply unknown.)
-                _ => Some(u64::MAX),
-            })
-            .collect();
         let mut indirect_branch_targets = FxHashSet::default();
-        let mut back_edge_targets = FxHashSet::default();
         let lowered_succ_ranges =
             Vec::from_iter(lowered_order.iter().enumerate().map(|(ix, lb)| {
                 let bindex = BlockIndex::new(ix);
@@ -680,24 +254,11 @@ impl BlockLoweringOrder {
                     // determining the block order already.
                     &LoweredBlock::Orig { block } => {
                         let range = block_succ_range[block].clone();
-                        lowered_succ_indices.extend(block_succs[range].iter().map(|lb| {
-                            // PLIRON: tag dominance back-edge targets —
-                            // the succ's CLIF block dominates this pred.
-                            let s = match lb {
-                                LoweredBlock::Orig { block: s } => *s,
-                                LoweredBlock::CriticalEdge { succ, .. } => *succ,
-                            };
-                            if domtree.block_dominates(s, block) {
-                                back_edge_targets.insert(lb_to_bindex[lb]);
-                            }
-                            lb_to_bindex[lb]
-                        }));
+                        lowered_succ_indices
+                            .extend(block_succs[range].iter().map(|lb| lb_to_bindex[lb]));
 
                         if f.is_effectively_cold(block) {
                             cold_blocks.insert(bindex);
-                        }
-                        if let Some(arm) = f.layout.unlikely_arm(block) {
-                            unlikely_succs.insert((bindex, arm as usize));
                         }
 
                         if indirect_branch_target_clif_blocks.contains(&block) {
@@ -714,12 +275,9 @@ impl BlockLoweringOrder {
 
                     // Critical edges won't have successor information in block_succ_range, but
                     // they only have a single known successor to record anyway.
-                    &LoweredBlock::CriticalEdge { pred, succ, .. } => {
+                    &LoweredBlock::CriticalEdge { succ, .. } => {
                         let succ_index = lb_to_bindex[&LoweredBlock::Orig { block: succ }];
                         lowered_succ_indices.push(succ_index);
-                        if domtree.block_dominates(succ, pred) {
-                            back_edge_targets.insert(succ_index);
-                        }
 
                         // Edges inherit indirect branch and cold block metadata from their
                         // successor.
@@ -745,9 +303,6 @@ impl BlockLoweringOrder {
             lowered_succ_ranges,
             blockindex_by_block,
             cold_blocks,
-            unlikely_succs,
-            prof_counts,
-            back_edge_targets,
             indirect_branch_targets,
         };
 
@@ -778,23 +333,6 @@ impl BlockLoweringOrder {
     /// Determine whether the given lowered-block index is cold.
     pub fn is_cold(&self, block: BlockIndex) -> bool {
         self.cold_blocks.contains(&block)
-    }
-
-    /// PLIRON: the block's profile count, if recorded.
-    pub fn prof_count(&self, block: BlockIndex) -> Option<u64> {
-        self.prof_counts.get(block.index()).copied().flatten()
-    }
-
-    /// PLIRON: is successor `idx` of `block` hinted unlikely?
-    pub fn is_unlikely_succ(&self, block: BlockIndex, idx: usize) -> bool {
-        self.unlikely_succs.contains(&(block, idx))
-    }
-
-    /// PLIRON: whether the given lowered-block index is the target of
-    /// a dominance back-edge (a loop header, or the critical-edge
-    /// block materialized for such an edge).
-    pub fn is_back_edge_target(&self, block: BlockIndex) -> bool {
-        self.back_edge_targets.contains(&block)
     }
 
     /// Determine whether the given lowered block index is an indirect branch
@@ -945,11 +483,4 @@ mod test {
         assert!(order.lowered_order[8].in_edge().is_none());
         assert!(order.lowered_order[8].out_edge().is_none());
     }
-}
-
-/// PLIRON: `PLIRON_EDGEDEDUP` (default on; `=0` off) shares one split-edge
-/// block among the `br_table` entries that pass the same block call.
-pub(crate) fn edge_dedup_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_EDGEDEDUP").as_deref() != Ok("0"))
 }

@@ -1,10 +1,9 @@
 //! X86_64-bit Instruction Set Architecture.
 
-pub use self::inst::{
-    AtomicRmwSeqOp, EmitInfo, EmitState, Inst, WIDE_VECTOR_BITS, NATIVE_FP16, NATIVE_BF16, args, external, high_xmm_regs, wide_vector_bits,
-};
+pub use self::inst::{AtomicRmwSeqOp, EmitInfo, EmitState, Inst, args, external};
 
 use super::{OwnedTargetIsa, TargetIsa};
+use crate::MachBufferFinalized;
 use crate::dominator_tree::DominatorTree;
 use crate::ir::{self, Function, Type, types};
 #[cfg(feature = "unwind")]
@@ -12,12 +11,11 @@ use crate::isa::unwind::systemv;
 use crate::isa::x64::settings as x64_settings;
 use crate::isa::{Builder as IsaBuilder, FunctionAlignment, IsaFlagsHashKey};
 use crate::machinst::{
-    CompiledCodeStencil, MachInst, MachTextSectionBuilder, Reg, SigSet, TextSectionBuilder, VCode,
-    compile,
+    CompiledCode, CompiledCodeStencil, MachInst, MachTextSectionBuilder, Reg, SigSet,
+    TextSectionBuilder, VCode, compile,
 };
 use crate::result::{CodegenError, CodegenResult};
 use crate::settings::{self as shared_settings, Flags};
-use crate::{Final, MachBufferFinalized};
 use alloc::string::String;
 use alloc::{borrow::ToOwned, boxed::Box, vec::Vec};
 use core::fmt;
@@ -66,13 +64,6 @@ impl X64Backend {
         regalloc_ctx: &mut regalloc2::Ctx,
         ctrl_plane: &mut ControlPlane,
     ) -> CodegenResult<VCode<inst::Inst>> {
-        // PLIRON: tell the ABI layer whether this is a Windows target so
-        // `CallConv::Tail` keeps xmm8-15 callee-saved (see
-        // `abi::tail_winxmm`). Thread-local so mixed-triple processes are
-        // still per-function correct.
-        abi::pliron_set_x64_windows(
-            self.triple.operating_system == target_lexicon::OperatingSystem::Windows,
-        );
         // This performs lowering to VCode, register-allocates the code, computes
         // block layout and finalizes branches. The result is ready for binary emission.
         let emit_info = EmitInfo::new(self.flags.clone(), self.x64_flags.clone());
@@ -110,13 +101,13 @@ impl TargetIsa for X64Backend {
             crate::trace!("disassembly:\n{}", disasm);
         }
 
-        Ok(CompiledCodeStencil {
+        Ok(CompiledCodeStencil(CompiledCode {
             buffer,
             vcode: emit_result.disasm,
             value_labels_ranges,
             bb_starts: emit_result.bb_offsets,
             bb_edges: emit_result.bb_edges,
-        })
+        }))
     }
 
     fn flags(&self) -> &Flags {
@@ -232,7 +223,7 @@ impl TargetIsa for X64Backend {
 
 /// Emit unwind info for an x86 target.
 pub fn emit_unwind_info(
-    buffer: &MachBufferFinalized<Final>,
+    buffer: &MachBufferFinalized,
     kind: crate::isa::unwind::UnwindInfoKind,
 ) -> CodegenResult<Option<crate::isa::unwind::UnwindInfo>> {
     #[cfg(feature = "unwind")]

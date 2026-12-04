@@ -448,7 +448,7 @@ impl Module for ObjectModule {
         info!("defining function {}: {}", func_id, ctx.func.display());
 
         let res = ctx.compile(self.isa(), ctrl_plane)?;
-        let alignment = res.buffer.alignment as u64;
+        let alignment = res.buffer.min_alignment as u64;
 
         let compiled = ctx.compiled_code().unwrap();
         #[cfg(feature = "unwind")]
@@ -604,17 +604,14 @@ impl Module for ObjectModule {
                 .object
                 .add_symbol_data(symbol, section, &contents, align),
         };
+        if !relocs.is_empty() {
+            self.relocs.push(SymbolRelocs {
+                section,
+                offset,
+                relocs,
+            });
+        }
 
-        // PLIRON: the Mach-O `used` mutation must run AFTER the symbol is
-        // placed in its section. object 0.40's `symbol_flags_mut` freezes a
-        // concrete `n_type` computed from the symbol's CURRENT section into
-        // `symbol.flags`, and the writer then emits it verbatim instead of
-        // recomputing from the final section as 0.39 did. Mutating before
-        // `add_symbol_data`/`add_symbol_bss` froze `N_UNDF|N_EXT` (the
-        // not-yet-defined state) while `n_sect` still pointed at the real
-        // section — an nlist the linker reads as a common symbol, so every
-        // `#[used]` data object (e.g. `__rustc_proc_macro_decls`) lost its
-        // contents and relocations to dead stripping.
         if used {
             match self.object.format() {
                 object::BinaryFormat::Elf => match self.object.section_flags_mut(section) {
@@ -628,13 +625,6 @@ impl Module for ObjectModule {
                 },
                 _ => unreachable!(),
             }
-        }
-        if !relocs.is_empty() {
-            self.relocs.push(SymbolRelocs {
-                section,
-                offset,
-                relocs,
-            });
         }
         Ok(())
     }
@@ -661,13 +651,7 @@ impl ObjectModule {
         }
         *defined = true;
 
-        // PLIRON: honor the ISA's preferred function alignment so that
-        // intra-function loop-header alignment is meaningful in the final
-        // object (the buffer's minimum is often 1, which scatters
-        // functions at arbitrary offsets).
-        let align = alignment
-            .max(self.isa.symbol_alignment())
-            .max(u64::from(self.isa.function_alignment().preferred));
+        let align = alignment.max(self.isa.symbol_alignment());
         let section = if self.per_function_section {
             // FIXME pass empty symbol name once add_subsection produces `.text` as section name
             // instead of `.text.` when passed an empty symbol name. (object#748) Until then pass
@@ -677,19 +661,7 @@ impl ObjectModule {
         } else {
             self.object.section_id(StandardSection::Text)
         };
-        // PLIRON: `PLIRON_PLACE_PHASE=<bytes>` (measurement aid, default 0):
-        // the function starts `bytes` past a 64-byte boundary, behind a pad
-        // that is never executed; the emitter aligned its loops and
-        // constants for that address (`cranelift_codegen::pliron_place_phase`).
-        let phase = u64::from(cranelift_codegen::pliron_place_phase());
-        let offset = if phase > 0 {
-            let align = align.max(64);
-            self.object
-                .append_section_data(section, &vec![0u8; phase as usize], align);
-            self.object.add_symbol_data(symbol, section, bytes, 4)
-        } else {
-            self.object.add_symbol_data(symbol, section, bytes, align)
-        };
+        let offset = self.object.add_symbol_data(symbol, section, bytes, align);
 
         if !relocs.is_empty() {
             self.relocs.push(SymbolRelocs {
@@ -925,18 +897,6 @@ impl ObjectModule {
                 );
                 RelocationFlags::Elf {
                     r_type: object::elf::R_X86_64_TLSGD,
-                }
-            }
-            // PLIRON: initial-exec TLS (`tls_model = "elf_ie"`), see
-            // cranelift-codegen PLIRON_PATCH.md item 3.
-            Reloc::ElfX86_64GotTpOff => {
-                assert_eq!(
-                    self.object.format(),
-                    object::BinaryFormat::Elf,
-                    "ElfX86_64GotTpOff is not supported for this file format"
-                );
-                RelocationFlags::Elf {
-                    r_type: object::elf::R_X86_64_GOTTPOFF,
                 }
             }
             Reloc::MachOX86_64Tlv => {

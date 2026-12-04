@@ -91,9 +91,6 @@ pub enum Feature {
     avx2,
     avx512f,
     avx512vl,
-    avx512fp16,
-    avx512bf16,
-    avx512bw,
     avx512dq,
     avx512bitalg,
     avx512vbmi,
@@ -101,6 +98,7 @@ pub enum Feature {
     fma,
     avx_vnni,
     avx512vnni,
+    apx,
 }
 
 /// List all CPU features.
@@ -127,9 +125,6 @@ pub const ALL_FEATURES: &[Feature] = &[
     Feature::avx2,
     Feature::avx512f,
     Feature::avx512vl,
-    Feature::avx512fp16,
-    Feature::avx512bf16,
-    Feature::avx512bw,
     Feature::avx512dq,
     Feature::avx512bitalg,
     Feature::avx512vbmi,
@@ -137,6 +132,7 @@ pub const ALL_FEATURES: &[Feature] = &[
     Feature::fma,
     Feature::avx_vnni,
     Feature::avx512vnni,
+    Feature::apx,
 ];
 
 impl fmt::Display for Feature {

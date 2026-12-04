@@ -109,9 +109,7 @@ use crate::settings::ProbestackStrategy;
 use crate::{ir, isa};
 use crate::{machinst::*, trace};
 use alloc::boxed::Box;
-use core::cell::Cell;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use regalloc2::{MachineEnv, PReg, PRegSet};
 use smallvec::smallvec;
 
@@ -595,34 +593,6 @@ pub trait ABIMachineSpec {
     /// Get the ABI-dependent MachineEnv for managing register allocation.
     fn get_machine_env(flags: &settings::Flags, call_conv: isa::CallConv) -> &MachineEnv;
 
-    /// PLIRON: per-function variant of `get_machine_env`, letting a backend
-    /// narrow the allocatable set for this particular function. `has_wide`
-    /// is whether the function's CLIF values include a vector wider than
-    /// 256 bits. Default: ignore it.
-    fn get_machine_env_for(
-        _has_wide: bool,
-        flags: &settings::Flags,
-        call_conv: isa::CallConv,
-    ) -> &MachineEnv {
-        Self::get_machine_env(flags, call_conv)
-    }
-
-    /// PLIRON: `get_machine_env_for` that also knows whether the function
-    /// makes a regular (non-tail) call, so it sets up a frame record anyway
-    /// (aarch64 `PLIRON_X30=2`), and how many instructions the lowered
-    /// vcode holds, so a backend can keep a register out of the allocatable
-    /// set only where its emit-time use could go wrong in a huge function
-    /// (aarch64 IP-register branch veneers). Default: ignore them.
-    fn get_machine_env_calls(
-        has_wide: bool,
-        _has_calls: bool,
-        _num_insts: usize,
-        flags: &settings::Flags,
-        call_conv: isa::CallConv,
-    ) -> &MachineEnv {
-        Self::get_machine_env_for(has_wide, flags, call_conv)
-    }
-
     /// Get all caller-save registers, that is, registers that we expect
     /// not to be saved across a call to a callee with the given ABI.
     fn get_regs_clobbered_by_call(
@@ -696,19 +666,6 @@ pub struct CallInfo<T> {
 pub struct TryCallInfo {
     /// The target to jump to on a normal returhn.
     pub continuation: MachLabel,
-    /// If the continuation block consists of exactly one `trap`
-    /// instruction (and the edge carries no arguments), the trap code
-    /// to materialize inline after the call instead of jumping to the
-    /// block: `callq; ud2` rather than `callq; jmp shared_ud2`. Shared
-    /// trap blocks are effectively cold and sink in the block order, so
-    /// the jump never becomes a fallthrough; emitting the trap in place
-    /// is both smaller and one fewer branch.
-    pub continuation_trap: Option<crate::ir::TrapCode>,
-    /// PLIRON: emit nothing for the normal-return edge. Set at emission
-    /// (`MachInst::elide_noreturn_continuation`) only when
-    /// `continuation_trap` is `TrapCode::NORETURN_CALL` and more code
-    /// follows in the function.
-    pub continuation_elide: bool,
     /// Exception tags to catch and corresponding destination labels.
     pub exception_handlers: Box<[TryCallHandler]>,
 }
@@ -1093,114 +1050,6 @@ impl core::ops::Index<Sig> for SigSet {
     }
 }
 
-std::thread_local! {
-    static PLIRON_LAST_FRAME: core::cell::Cell<[u32; 5]> = const { core::cell::Cell::new([0; 5]) };
-}
-
-std::thread_local! {
-    /// PLIRON: the layout score of the function compiled last on this
-    /// thread (`VCode::emit` under `PLIRON_LAYOUT_STATS`/`PLIRON_REMARKS`):
-    /// entry count, taken jumps, taken branches, block executions, floor,
-    /// backward jumps, backward branches.
-    pub(crate) static PLIRON_LAST_LAYOUT: core::cell::Cell<Option<[f64; 7]>> = const { core::cell::Cell::new(None) };
-}
-
-/// PLIRON: take the layout score of the function compiled last on this
-/// thread, if it had profile counts.
-pub fn pliron_last_layout() -> Option<[f64; 7]> {
-    PLIRON_LAST_LAYOUT.with(|c| c.take())
-}
-
-/// PLIRON: the frame of the last function this thread compiled:
-/// `[stack slots, spill slots, clobber saves, outgoing args, fixed
-/// storage (slots + spills, aligned)]` in bytes.
-pub fn pliron_last_frame() -> [u32; 5] {
-    PLIRON_LAST_FRAME.with(|c| c.get())
-}
-
-// PLIRON: FASTCC (`PLIRON_FASTCC=1`, set up by `pliron-clif-lower`) — a
-// private calling convention for local functions, as per-callee clobber
-// sets ("interprocedural register allocation").
-//
-// Recorded: after regalloc, `VCode::emit` computes the set of registers the
-// function's machine code may write (`VCode::pliron_written_regs`: every def
-// allocation, every regalloc move destination, and the clobber set of every
-// instruction including its calls — so the set is transitive: a call to a
-// callee with a reduced set contributes that reduced set, any other call the
-// ABI's full caller-saved set). A function with a tail call records nothing.
-// The embedder takes it with `pliron_fastcc_end`.
-//
-// Consumed: before compiling a caller the embedder installs the sets of the
-// already-compiled callees it may bind to (`pliron_fastcc_begin`, keyed by
-// `UserExternalName`); the aarch64 lowering of a direct, non-`try_call`,
-// non-patchable `call` intersects the call's ABI clobber set with the
-// callee's set (`lower/isle.rs::gen_call_info`), adding back the registers
-// the call sequence itself writes. The feature only ever shrinks what the
-// caller assumes destroyed, so a recorded set must be a superset of what the
-// callee destroys; registers the ABI makes the callee preserve are untouched
-// (they are not in the ABI clobber set to begin with).
-std::thread_local! {
-    static PLIRON_FASTCC_CALLEES: core::cell::RefCell<Option<crate::FxHashMap<(u32, u32), PRegSet>>> =
-        const { core::cell::RefCell::new(None) };
-    static PLIRON_FASTCC_WRITTEN: core::cell::Cell<Option<PRegSet>> =
-        const { core::cell::Cell::new(None) };
-}
-
-/// PLIRON: an opaque set of machine registers a compiled function may
-/// write (FASTCC, see the comment above).
-#[derive(Clone, Copy, Debug)]
-pub struct PlironRegSet(PRegSet);
-
-impl PlironRegSet {
-    /// Number of registers in the set (diagnostics).
-    pub fn len(&self) -> u32 {
-        self.0.len()
-    }
-
-    /// Whether the set holds the integer (`float == false`) or
-    /// float/vector register with hardware encoding `enc` (diagnostics:
-    /// how many of the ABI's caller-saved registers a call leaves alone).
-    pub fn contains_enc(&self, enc: usize, float: bool) -> bool {
-        let class = if float { regalloc2::RegClass::Float } else { regalloc2::RegClass::Int };
-        self.0.contains(regalloc2::PReg::new(enc, class))
-    }
-}
-
-/// PLIRON: FASTCC — start recording on this thread: the next function
-/// compiled here may bind its direct calls to `callees`
-/// (`(namespace, index)` of the callee's `UserExternalName` and that
-/// callee's recorded set) and has its own written-register set recorded.
-/// Pair with [`pliron_fastcc_end`].
-pub fn pliron_fastcc_begin(callees: impl IntoIterator<Item = ((u32, u32), PlironRegSet)>) {
-    let map = callees.into_iter().map(|(k, v)| (k, v.0)).collect();
-    PLIRON_FASTCC_CALLEES.with(|c| *c.borrow_mut() = Some(map));
-    PLIRON_FASTCC_WRITTEN.with(|c| c.set(None));
-}
-
-/// PLIRON: FASTCC — stop recording on this thread and take the set of the
-/// function compiled since [`pliron_fastcc_begin`]. `None`: nothing was
-/// compiled, or the function has no usable set (it contains a tail call).
-pub fn pliron_fastcc_end() -> Option<PlironRegSet> {
-    PLIRON_FASTCC_CALLEES.with(|c| *c.borrow_mut() = None);
-    PLIRON_FASTCC_WRITTEN.with(|c| c.take()).map(PlironRegSet)
-}
-
-/// PLIRON: FASTCC — whether this thread is between `begin` and `end`.
-pub(crate) fn pliron_fastcc_recording() -> bool {
-    PLIRON_FASTCC_CALLEES.with(|c| c.borrow().is_some())
-}
-
-/// PLIRON: FASTCC — `VCode::emit` hands over the compiled function's set.
-pub(crate) fn pliron_fastcc_record(set: Option<PRegSet>) {
-    PLIRON_FASTCC_WRITTEN.with(|c| c.set(set));
-}
-
-/// PLIRON: FASTCC — the recorded set of callee `(namespace, index)`, if
-/// the embedder installed one for the function being compiled.
-pub(crate) fn pliron_fastcc_callee(namespace: u32, index: u32) -> Option<PRegSet> {
-    PLIRON_FASTCC_CALLEES.with(|c| c.borrow().as_ref()?.get(&(namespace, index)).copied())
-}
-
 /// Structure describing the layout of a function's stack frame.
 #[derive(Clone, Debug, Default)]
 pub struct FrameLayout {
@@ -1351,13 +1200,6 @@ pub struct Callee<M: ABIMachineSpec> {
     /// registers and keep nothing live after this sequence of instructions.
     stack_limit: Option<(Reg, SmallInstVec<M::I>)>,
 
-    /// PLIRON: whether the function's CLIF values include a vector wider
-    /// than 256 bits (a 512-bit value); used by `machine_env` for
-    /// per-function register-env selection.
-    has_wide_vector: bool,
-    /// PLIRON: the body makes a regular call (see `get_machine_env_calls`).
-    has_calls: bool,
-
     _mach: PhantomData<M>,
 }
 
@@ -1381,19 +1223,6 @@ fn checked_round_up(val: u32, mask: u32) -> Option<u32> {
     Some(val.checked_add(mask)? & !mask)
 }
 
-// PLIRON: per-function frame-pointer bisect. `PLIRON_FN_DUMP=1` prints each
-// function's ordinal and name as its Callee is created; `PLIRON_FP_RANGE=a:b`
-// keeps a frame pointer for ordinals in [a,b); `PLIRON_FP_FNS=x,y` keeps one
-// for functions whose name contains any listed substring.
-static PLIRON_FN_COUNTER: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-    static PLIRON_FORCE_FP: Cell<bool> = const { Cell::new(false) };
-}
-
-pub(crate) fn pliron_force_fp() -> bool {
-    PLIRON_FORCE_FP.with(|c| c.get())
-}
-
 impl<M: ABIMachineSpec> Callee<M> {
     /// Create a new body ABI instance.
     pub fn new(
@@ -1403,76 +1232,6 @@ impl<M: ABIMachineSpec> Callee<M> {
         sigs: &SigSet,
     ) -> CodegenResult<Self> {
         trace!("ABI: func signature {:?}", f.signature);
-        // PLIRON: whether any value's vector type is wider than 256 bits;
-        // the x64 backend uses it to keep zmm16-31 out of functions whose
-        // values are all narrow, where parking a narrow vreg in a high
-        // register miscompiles (see PLIRON patch 49).
-        let has_wide_vector = f
-            .dfg
-            .values()
-            .any(|v| f.dfg.value_type(v).is_vector() && f.dfg.value_type(v).bits() > 256);
-        // PLIRON: whether the body makes a regular call (aarch64
-        // `PLIRON_X30=2`: then the frame record saves the link register
-        // anyway, and allocating it costs nothing more).
-        let has_calls = f.layout.blocks().any(|b| {
-            f.layout.block_insts(b).any(|i| {
-                matches!(
-                    f.dfg.insts[i].opcode(),
-                    crate::ir::Opcode::Call
-                        | crate::ir::Opcode::CallIndirect
-                        | crate::ir::Opcode::TryCall
-                        | crate::ir::Opcode::TryCallIndirect
-                )
-            })
-        });
-        // PLIRON: `PLIRON_X30=3` (aarch64, the default): also a leaf of at least
-        // `PLIRON_X30_MIN` (default 256) instructions counts here: such a
-        // body spills and sets up a frame record anyway (blake3's
-        // `compress_in_place`), while small leaves stay frameless (`=1`
-        // cost rust-json and pulldown-cmark there).
-        let has_calls = has_calls || {
-            static BIG: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-            BIG.get_or_init(|| {
-                matches!(std::env::var("PLIRON_X30").as_deref(), Ok("3") | Err(_)).then(|| {
-                    std::env::var("PLIRON_X30_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
-                })
-            })
-            .is_some_and(|min| {
-                let mut n = 0usize;
-                for b in f.layout.blocks() {
-                    n += f.layout.block_insts(b).count();
-                    if n >= min {
-                        return true;
-                    }
-                }
-                false
-            })
-        };
-
-        {
-            static FN_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            static FP_FNS: std::sync::OnceLock<Option<alloc::string::String>> =
-                std::sync::OnceLock::new();
-            static FP_RANGE: std::sync::OnceLock<Option<alloc::string::String>> =
-                std::sync::OnceLock::new();
-            let ord = PLIRON_FN_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let name = alloc::format!("{}", f.name);
-            if *FN_DUMP.get_or_init(|| std::env::var_os("PLIRON_FN_DUMP").is_some()) {
-                eprintln!("fn {ord}: {name}");
-            }
-            let fp_fns = FP_FNS.get_or_init(|| std::env::var("PLIRON_FP_FNS").ok());
-            let mut force = fp_fns.as_deref().map_or(false, |pats| {
-                pats.split(',').any(|p| !p.is_empty() && name.contains(p))
-            });
-            if let Some(range) = FP_RANGE.get_or_init(|| std::env::var("PLIRON_FP_RANGE").ok()) {
-                if let Some((a, b)) = range.split_once(':') {
-                    if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
-                        force |= ord >= a && ord < b;
-                    }
-                }
-            }
-            PLIRON_FORCE_FP.with(|c| c.set(force));
-        }
 
         let flags = isa.flags().clone();
         let sig = sigs.abi_sig_for_signature(&f.signature);
@@ -1583,8 +1342,6 @@ impl<M: ABIMachineSpec> Callee<M> {
             flags,
             isa_flags: isa_flags.clone(),
             stack_limit,
-            has_wide_vector,
-            has_calls,
             _mach: PhantomData,
         })
     }
@@ -1802,21 +1559,8 @@ impl<M: ABIMachineSpec> Callee<M> {
     }
 
     /// Get the ABI-dependent MachineEnv for managing register allocation.
-    ///
-    /// PLIRON: `num_insts` is the lowered vcode's instruction count (all
-    /// callers have the vcode in scope); backends may narrow the
-    /// allocatable set for very large functions (see
-    /// `get_machine_env_calls`).
-    pub fn machine_env(&self, num_insts: usize) -> &MachineEnv {
-        // PLIRON: pass the per-function wide-vector signal so backends can
-        // narrow the env (see `get_machine_env_for`).
-        M::get_machine_env_calls(
-            self.has_wide_vector,
-            self.has_calls,
-            num_insts,
-            &self.flags,
-            self.call_conv,
-        )
+    pub fn machine_env(&self) -> &MachineEnv {
+        M::get_machine_env(&self.flags, self.call_conv)
     }
 
     /// The offsets of all sized stack slots (not spill slots) for debuginfo purposes.
@@ -1860,16 +1604,8 @@ impl<M: ABIMachineSpec> Callee<M> {
                 } => {
                     // However, we have to respect the extension mode for stack
                     // slots, or else we grab the wrong bytes on big-endian.
-                    // PLIRON: Apple-packed argument slots are only `ty` wide
-                    // (a `u16` at +8, an `i8` at +0xa): a word-sized load
-                    // would read the neighbouring arguments' bytes as the
-                    // "extension".
-                    let cc = sigs[self.sig].call_conv;
-                    let ext = if cc == isa::CallConv::AppleAarch64 {
-                        ArgumentExtension::None
-                    } else {
-                        M::get_ext_mode(cc, extension, ABIArgLocation::Stack)
-                    };
+                    let ext =
+                        M::get_ext_mode(sigs[self.sig].call_conv, extension, ABIArgLocation::Stack);
                     let ty =
                         if ext != ArgumentExtension::None && M::word_bits() > ty_bits(ty) as u32 {
                             M::word_type()
@@ -1937,9 +1673,6 @@ impl<M: ABIMachineSpec> Callee<M> {
         idx: usize,
         from_regs: ValueRegs<Reg>,
         vregs: &mut VRegAllocator<M::I>,
-        // PLIRON: the value is known zero-extended already; a register
-        // `uext` slot then takes it as-is (see `Lower::gen_return`).
-        skip_uext: bool,
     ) -> (SmallVec<[RetPair; 2]>, SmallInstVec<M::I>) {
         let mut reg_pairs = smallvec![];
         let mut ret = smallvec![];
@@ -1959,11 +1692,6 @@ impl<M: ABIMachineSpec> Callee<M> {
                                 ABIArgLocation::Reg,
                             );
                             let vreg = match (ext, from_bits) {
-                                (ir::ArgumentExtension::Uext, n)
-                                    if n < word_bits && skip_uext && n <= 16 =>
-                                {
-                                    from_reg
-                                }
                                 (ir::ArgumentExtension::Uext, n)
                                 | (ir::ArgumentExtension::Sext, n)
                                     if n < word_bits =>
@@ -2088,10 +1816,6 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// up all arguments, as well as a `CallArgList` list representing
     /// the arguments passed in registers.  The latter need to be added
     /// as constraints to the actual call instruction.
-    /// PLIRON: `skip_uext[i]` (indexed parallel to `args`) marks arg `i`'s
-    /// source register as already zero-extended to its narrow width; a
-    /// `uext` register slot then takes the source reg as-is (mirroring
-    /// `gen_copy_regs_to_retval`'s `skip_uext`). Pass `&[]` when unknown.
     pub fn gen_call_args(
         &self,
         sigs: &SigSet,
@@ -2100,7 +1824,6 @@ impl<M: ABIMachineSpec> Callee<M> {
         is_tail_call: bool,
         flags: &settings::Flags,
         vregs: &mut VRegAllocator<M::I>,
-        skip_uext: &[bool],
     ) -> (CallArgList, SmallInstVec<M::I>) {
         let mut uses: CallArgList = smallvec![];
         let mut insts = smallvec![];
@@ -2122,12 +1845,9 @@ impl<M: ABIMachineSpec> Callee<M> {
         let word_bits = M::word_bits() as usize;
 
         if is_tail_call {
-            // PLIRON: a platform-ABI sibling call (`PLIRON_SIBCALL=1`) has
-            // no stack arguments on either side (`sibcall` step), so the
-            // `tail` convention's incoming-argument bookkeeping is empty.
-            debug_assert!(
-                self.call_conv == isa::CallConv::Tail
-                    || (self.call_conv.supports_tail_calls() && stack_arg_space == 0),
+            debug_assert_eq!(
+                self.call_conv,
+                isa::CallConv::Tail,
                 "Can only do `return_call`s from within a `tail` calling convention function"
             );
         }
@@ -2190,33 +1910,12 @@ impl<M: ABIMachineSpec> Callee<M> {
                             ABIArgSlot::Reg { ty, extension, .. } => {
                                 (ty, extension, ABIArgLocation::Reg)
                             }
-                            // PLIRON: an Apple-packed stack argument slot is
-                            // only `ty` wide; widening to the word and storing
-                            // 8 bytes clobbered the next arguments and the
-                            // caller's frame above the outgoing area (an `i8
-                            // uext` at sp+0xa zeroed two bytes of a by-ref
-                            // array copy at sp+0x10: rustlantis seed 2598).
-                            ABIArgSlot::Stack { ty, .. } if call_conv == isa::CallConv::AppleAarch64 => {
-                                (ty, ir::ArgumentExtension::None, ABIArgLocation::Stack)
-                            }
                             ABIArgSlot::Stack { ty, extension, .. } => {
                                 (ty, extension, ABIArgLocation::Stack)
                             }
                         };
                         let ext = M::get_ext_mode(call_conv, extension, arg_loc);
-                        // PLIRON: a register arg whose source already
-                        // holds the zero-extended form (PLIRON_NARROWEXT
-                        // bit 512; x64 extends this to i32 via
-                        // `PLIRON_ARGUEXT`) needs no `uxtb`/`uxth`/`movl`;
-                        // stack slots still widen so the outgoing slot's
-                        // bytes are fully defined. `skip_uext` is only
-                        // populated for widths the backend approved.
-                        let clean = matches!(*slot, ABIArgSlot::Reg { .. })
-                            && ext == ir::ArgumentExtension::Uext
-                            && ty_bits(ty) < word_bits
-                            && skip_uext.get(idx).copied().unwrap_or(false);
-                        let (vreg, ty) = if !clean
-                            && ext != ir::ArgumentExtension::None
+                        let (vreg, ty) = if ext != ir::ArgumentExtension::None
                             && ty_bits(ty) < word_bits
                         {
                             assert_eq!(word_rc, from_reg.class());
@@ -2469,8 +2168,9 @@ impl<M: ABIMachineSpec> Callee<M> {
         // after the register allocator has run and thus cannot have register allocator-inserted
         // references to SP offsets.)
 
-        let callee_pop_size = if callee_conv == isa::CallConv::Tail {
-            // The tail calling convention has callees pop stack arguments.
+        let callee_pop_size = if matches!(callee_conv, isa::CallConv::Tail | isa::CallConv::Winch) {
+            // The tail and Winch calling conventions have callees pop stack
+            // arguments.
             stack_arg_space
         } else {
             0
@@ -2564,17 +2264,6 @@ impl<M: ABIMachineSpec> Callee<M> {
             return Err(CodegenError::ImplLimitExceeded);
         }
 
-        // PLIRON: remember this frame's breakdown for `pliron_last_frame`.
-        PLIRON_LAST_FRAME.with(|c| {
-            c.set([
-                self.stackslots_size,
-                bytes * spillslots as u32,
-                frame_layout.clobber_size,
-                frame_layout.outgoing_args_size,
-                frame_layout.fixed_frame_storage_size,
-            ])
-        });
-
         self.frame_layout = Some(frame_layout);
         Ok(())
     }
@@ -2598,41 +2287,16 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// This should include any stack frame or other setup necessary to use the
     /// other methods (`load_arg`, `store_retval`, and spillslot accesses.)
     pub fn gen_prologue(&self) -> SmallInstVec<M::I> {
-        let mut insts = self.gen_prologue_setup();
-        insts.extend(self.gen_prologue_body());
-        insts
-    }
-
-    /// PLIRON: the frame-record half of the prologue (shrink-wrapping
-    /// emits it at entry and `gen_prologue_body` at the save point).
-    pub fn gen_prologue_setup(&self) -> SmallInstVec<M::I> {
-        M::gen_prologue_frame_setup(self.call_conv, &self.flags, &self.isa_flags, self.frame_layout())
-    }
-
-    /// PLIRON: an epilogue for a return before the save point: tear down
-    /// the frame record and return, no callee-save restores.
-    pub fn gen_epilogue_frame_only(&self) -> SmallInstVec<M::I> {
-        let frame_layout = self.frame_layout();
-        let mut insts: SmallInstVec<M::I> =
-            M::gen_epilogue_frame_restore(self.call_conv, &self.flags, &self.isa_flags, frame_layout);
-        insts.extend(M::gen_return(self.call_conv, &self.isa_flags, frame_layout));
-        insts
-    }
-
-    /// PLIRON: whether the stack check / probe sequence would be empty
-    /// (shrink-wrapping does not move them).
-    pub fn pliron_no_stack_checks(&self) -> bool {
-        let fl = self.frame_layout();
-        let total = fl.clobber_size + fl.fixed_frame_storage_size + fl.outgoing_args_size + fl.setup_area_size;
-        self.stack_limit.is_none()
-            && (!self.flags.enable_probestack() || total < (1 << self.flags.probestack_size_log2()))
-    }
-
-    /// The prologue after the frame record: stack checks, callee saves,
-    /// frame allocation.
-    pub fn gen_prologue_body(&self) -> SmallInstVec<M::I> {
         let frame_layout = self.frame_layout();
         let mut insts = smallvec![];
+
+        // Set up frame.
+        insts.extend(M::gen_prologue_frame_setup(
+            self.call_conv,
+            &self.flags,
+            &self.isa_flags,
+            &frame_layout,
+        ));
 
         // The stack limit check needs to cover all the stack adjustments we
         // might make, up to the next stack limit check in any function we
@@ -2957,8 +2621,8 @@ impl TryCallInfo {
         layout: &FrameLayout,
     ) -> impl Iterator<Item = MachExceptionHandler> {
         self.exception_handlers.iter().map(|handler| match handler {
-            TryCallHandler::Tag(tag, label) => MachExceptionHandler::Tag(*tag, *label),
-            TryCallHandler::Default(label) => MachExceptionHandler::Default(*label),
+            TryCallHandler::Tag(tag, label) => MachExceptionHandler::Tag(*tag, LabelOrOffset::from(*label)),
+            TryCallHandler::Default(label) => MachExceptionHandler::Default(LabelOrOffset::from(*label)),
             TryCallHandler::Context(reg) => {
                 let loc = if let Some(spillslot) = reg.to_spillslot() {
                     // The spillslot offset is relative to the "fixed

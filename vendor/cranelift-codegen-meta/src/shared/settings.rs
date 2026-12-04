@@ -124,7 +124,7 @@ pub(crate) fn define() -> SettingGroup {
         "tls_model",
         "Defines the model used to perform TLS accesses.",
         "",
-        vec!["none", "elf_gd", "macho", "coff", "elf_ie"],
+        vec!["none", "elf_gd", "macho", "coff"],
     );
 
     settings.add_enum(

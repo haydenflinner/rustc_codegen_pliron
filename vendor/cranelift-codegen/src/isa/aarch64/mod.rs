@@ -6,7 +6,6 @@ use crate::isa::aarch64::settings as aarch64_settings;
 #[cfg(feature = "unwind")]
 use crate::isa::unwind::systemv;
 use crate::isa::{Builder as IsaBuilder, FunctionAlignment, IsaFlagsHashKey, TargetIsa};
-#[cfg(feature = "unwind")]
 use crate::machinst::CompiledCode;
 use crate::machinst::{
     CompiledCodeStencil, MachInst, MachTextSectionBuilder, Reg, SigSet, TextSectionBuilder, VCode,
@@ -93,13 +92,13 @@ impl TargetIsa for AArch64Backend {
             log::debug!("disassembly:\n{disasm}");
         }
 
-        Ok(CompiledCodeStencil {
+        Ok(CompiledCodeStencil(CompiledCode {
             buffer,
             vcode: emit_result.disasm,
             value_labels_ranges,
             bb_starts: emit_result.bb_offsets,
             bb_edges: emit_result.bb_edges,
-        })
+        }))
     }
 
     fn name(&self) -> &'static str {
@@ -269,12 +268,6 @@ pub fn isa_builder(triple: Triple) -> IsaBuilder {
         triple,
         setup: aarch64_settings::builder(),
         constructor: |triple, shared_flags, builder| {
-            // PLIRON: x18 allocatable on Linux ELF (LLVM); reserved elsewhere.
-            let linux = matches!(
-                triple.operating_system,
-                target_lexicon::OperatingSystem::Linux
-            );
-            inst::regs::set_x18_linux_default(linux);
             let isa_flags = aarch64_settings::Flags::new(&shared_flags, builder);
             let backend = AArch64Backend::new_with_flags(triple, shared_flags, isa_flags);
             Ok(backend.wrapped())

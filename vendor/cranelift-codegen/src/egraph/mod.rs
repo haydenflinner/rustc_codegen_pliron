@@ -1,6 +1,6 @@
 //! Support for egraphs represented in the DataFlowGraph.
 
-use crate::{FxHashMap, FxHashSet};
+use crate::FxHashSet;
 use crate::alias_analysis::{AliasAnalysis, MemoryState, OptResult};
 use crate::branch_to_trap::BranchToTrapAnalysis;
 use crate::ctxhash::{CtxEq, CtxHash, NullCtx};
@@ -12,7 +12,7 @@ use crate::inst_predicates::{is_mergeable_for_egraph, is_pure_for_egraph};
 use crate::ir::{
     Block, DataFlowGraph, Function, Inst, InstructionData, Type, Value, ValueDef, ValueListPool,
 };
-use crate::loop_analysis::{Loop, LoopAnalysis};
+use crate::loop_analysis::LoopAnalysis;
 use crate::opts::IsleContext;
 use crate::opts::generated_code::SkeletonInstSimplification;
 use crate::scoped_hash_map::{Entry as ScopedEntry, ScopedHashMap};
@@ -27,7 +27,7 @@ use cranelift_entity::{EntitySet, SecondaryMap};
 use smallvec::SmallVec;
 
 mod cost;
-pub(crate) mod elaborate;
+mod elaborate;
 
 /// An iterator that yields blocks in a depth-first pre-order traversal of the
 /// dominator tree, where each node's children are visited in order of
@@ -120,20 +120,6 @@ pub struct EgraphPass<'a> {
     /// Which Values do we want to rematerialize in each block where
     /// they're used?
     remat_values: FxHashSet<Value>,
-    /// PLIRON (`PLIRON_ELABKEEP`): the block each pure instruction was in
-    /// before it was taken out of the layout; see
-    /// `Elaborator::keep_out_of_loop`.
-    orig_block: FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
-    /// PLIRON (`PLIRON_ELABKEEP`): where the incoming function used each
-    /// value.
-    use_blocks: SecondaryMap<Value, elaborate::UseBlocks>,
-    /// PLIRON (`PLIRON_ELABKEEP_SYM`): the incoming function's
-    /// instruction count per loop, charged to every enclosing loop —
-    /// the loop-body-size pressure proxy `keep_out_of_loop` caps the
-    /// symbol keep with. Computed before pure instructions leave the
-    /// layout, so elaboration order cannot bias it.
-    loop_insts: FxHashMap<Loop, u32>,
-    keep_on: bool,
     /// Stats collected while we run this pass.
     pub(crate) stats: Stats,
 }
@@ -245,7 +231,6 @@ where
                 debug_assert_eq!(self.func.dfg.inst_results(inst).len(), 1);
                 let result = self.func.dfg.first_result(inst);
                 self.value_to_opt_value[result] = orig_result;
-                self.stats.renames.push((orig_result, result, false));
                 self.available_block[result] = self.available_block[orig_result];
             }
             orig_result
@@ -305,9 +290,6 @@ where
                 depth,
             );
             self.value_to_opt_value[result] = opt_value;
-            if opt_value != result {
-                self.stats.renames.push((opt_value, result, false));
-            }
             opt_value
         }
     }
@@ -538,7 +520,6 @@ where
                             // Hit in GVN map -- reuse value.
                             self.stats.skeleton_inst_gvn += 1;
                             self.value_to_opt_value[result] = orig_result;
-                            self.stats.renames.push((orig_result, result, false));
                             self.available_block[result] = self.available_block[orig_result];
                             trace!(" -> merges result {} to {}", result, orig_result);
                         }
@@ -580,7 +561,6 @@ where
                     inst, result, new_result
                 );
                 self.value_to_opt_value[result] = new_result;
-                self.stats.renames.push((new_result, result, false));
                 self.available_block[result] = self.available_block[new_result];
                 Some(SkeletonInstSimplification::Remove)
             }
@@ -814,20 +794,11 @@ impl<'a> EgraphPass<'a> {
             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
             stats: Stats::default(),
             remat_values: FxHashSet::default(),
-            orig_block: FxHashMap::default(),
-            use_blocks: SecondaryMap::new(),
-            loop_insts: FxHashMap::default(),
-            keep_on: false,
         }
     }
 
     /// Run the process.
-    ///
-    /// PLIRON: returns `remove_pure_and_optimize`'s
-    /// `cfg_maybe_changed` — the only edge-changing phase — so callers
-    /// can recompute dominator/loop analyses just when terminators
-    /// moved (this pass already recomputes `cfg` itself in that case).
-    pub fn run(&mut self) -> bool {
+    pub fn run(&mut self) {
         let cfg_maybe_changed = self.remove_pure_and_optimize();
 
         trace!("egraph built:\n{}\n", self.func.display());
@@ -858,7 +829,6 @@ impl<'a> EgraphPass<'a> {
         self.elaborate();
 
         log::trace!("stats: {:#?}", self.stats);
-        cfg_maybe_changed
     }
 
     /// Remove pure nodes from the `Layout` of the function, ensuring
@@ -884,32 +854,6 @@ impl<'a> EgraphPass<'a> {
     /// Returns whether we may have modified the CFG (i.e. rewrote a
     /// terminator).
     fn remove_pure_and_optimize(&mut self) -> bool {
-        // PLIRON (`PLIRON_ELABKEEP`): the blocks in which the incoming
-        // function uses each value (up to three; more is "everywhere").
-        if elaborate::elab_keep_on() && self.loop_analysis.loops().next().is_some() {
-            let sym_sizes = elaborate::elab_keep_sym_on();
-            for block in self.func.layout.blocks() {
-                // PLIRON_ELABKEEP_SYM: the loop-body-size pressure proxy.
-                // Charge the block's instructions to every enclosing loop;
-                // O(insts x depth) once per function, and only when the
-                // symbol keep is on.
-                if sym_sizes {
-                    let n = self.func.layout.block_insts(block).count() as u32;
-                    let mut lp = self.loop_analysis.innermost_loop(block);
-                    while let Some(l) = lp {
-                        *self.loop_insts.entry(l).or_insert(0) += n;
-                        lp = self.loop_analysis.loop_parent(l);
-                    }
-                }
-                for inst in self.func.layout.block_insts(block) {
-                    for v in self.func.dfg.inst_values(inst) {
-                        let v = self.func.dfg.resolve_aliases(v);
-                        self.use_blocks[v].add(block);
-                    }
-                }
-            }
-            self.keep_on = true;
-        }
         let mut cursor = FuncCursor::new(self.func);
 
         // Set to `true` if any skeleton simplification rewrites a terminator and
@@ -1015,26 +959,6 @@ impl<'a> EgraphPass<'a> {
                     cursor.func.dfg.display_inst(inst),
                 );
 
-                // PLIRON_ELABKEEP: the operands as the pipeline wrote them
-                // (constants aside), before they become eclass values.
-                let mut kept_ops: SmallVec<[Value; 3]> = SmallVec::new();
-                if self.keep_on {
-                    for v in cursor.func.dfg.inst_values(inst) {
-                        let v = cursor.func.dfg.resolve_aliases(v);
-                        let is_const = cursor.func.dfg.value_def(v).inst().is_some_and(|d| {
-                            matches!(
-                                cursor.func.dfg.insts[d].opcode(),
-                                crate::ir::Opcode::Iconst
-                                    | crate::ir::Opcode::F32const
-                                    | crate::ir::Opcode::F64const
-                            )
-                        });
-                        if !is_const && kept_ops.len() < 3 {
-                            kept_ops.push(v);
-                        }
-                    }
-                }
-
                 // Rewrite args of *all* instructions using the
                 // value-to-opt-value map.
                 cursor.func.dfg.map_inst_values(inst, |arg| {
@@ -1077,22 +1001,6 @@ impl<'a> EgraphPass<'a> {
                 };
 
                 if is_pure_for_egraph(ctx.func, inst) {
-                    // PLIRON: remember where the pipeline had it.
-                    // `PLIRON_ELABKEEP_WIDE`: a wide constant has no
-                    // operands, but its hoist is kept too.
-                    // `PLIRON_ELABKEEP_C2`: so is a two-plus-instruction
-                    // constant's (a bit-test mask licm hoisted).
-                    // `PLIRON_ELABKEEP_SYM`: and a zero-operand symbol
-                    // materialization's (`symbol_value`/`func_addr`/
-                    // `tls_value` — a GOT load per re-materialization,
-                    // never a free remat).
-                    if !kept_ops.is_empty()
-                        || elaborate::wide_const(ctx.func, inst)
-                        || (elaborate::elab_keep_c2_on() && elaborate::const_cost(ctx.func, inst) >= 2)
-                        || elaborate::keep_sym_inst(ctx.func, inst)
-                    {
-                        self.orig_block.insert(inst, (block, kept_ops));
-                    }
                     // Insert into GVN map and optimize any new nodes
                     // inserted (recursively performing this work for
                     // any nodes the optimization rules produce).
@@ -1114,6 +1022,13 @@ impl<'a> EgraphPass<'a> {
                     }
                 }
             }
+
+            // Save this block's exit state, so that any of its successors for
+            // which it is the sole predecessor can inherit that exit state
+            // directly instead of falling back to the initial (and possibly
+            // outdated, after optimizations) initial block-input snapshot.
+            self.alias_analysis
+                .finish_scope(block, alias_analysis_state);
         }
         cfg_maybe_changed
     }
@@ -1337,9 +1252,6 @@ impl<'a> EgraphPass<'a> {
             &self.domtree,
             self.loop_analysis,
             &self.remat_values,
-            &self.orig_block,
-            &self.use_blocks,
-            &self.loop_insts,
             &mut self.stats,
             self.ctrl_plane,
         );
@@ -1404,15 +1316,6 @@ impl<'a> CtxHash<(Type, InstructionData)> for GVNContext<'a> {
 /// Statistics collected during egraph-based processing.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stats {
-    /// PLIRON: `(survivor, original, is_clone)` value pairs the pass
-    /// created. A clone (elaboration's `clone_inst`, remat) is the same
-    /// instruction re-issued on the original's paths; a merge or rewrite
-    /// (GVN to an earlier equal value, a rule's replacement) makes the
-    /// survivor the original's value at the original's uses only. The
-    /// pipeline carries facts keyed on the original accordingly: site
-    /// facts (derived/non-null) go to clones outright and to merges only
-    /// under its site rule. Taken by the pipeline after the pass.
-    pub renames: Vec<(Value, Value, bool)>,
     pub(crate) pure_inst: u64,
     pub(crate) pure_inst_deduped: u64,
     pub(crate) pure_inst_subsume: u64,

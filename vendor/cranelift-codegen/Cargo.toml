@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.96.0"
+rust-version = "1.97.0"
 name = "cranelift-codegen"
-version = "0.136.7"
+version = "0.137.3"
 authors = ["The Cranelift Project Developers"]
 build = "build.rs"
 autolib = false
@@ -126,23 +126,23 @@ optional = true
 default-features = false
 
 [dependencies.cranelift-assembler-x64]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.cranelift-bforest]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.cranelift-bitset]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.cranelift-codegen-shared]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.cranelift-control]
-version = "0.136.7"
+version = "0.137.3"
 default-features = false
 
 [dependencies.cranelift-entity]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.gimli]
 version = "0.33.0"
@@ -172,7 +172,7 @@ optional = true
 default-features = false
 
 [dependencies.pulley-interpreter]
-version = "=49.0.7"
+version = "=50.0.3"
 optional = true
 
 [dependencies.regalloc2]
@@ -210,7 +210,7 @@ optional = true
 version = "0.13.5"
 
 [dependencies.wasmtime-core]
-version = "=49.0.7"
+version = "=50.0.3"
 package = "wasmtime-internal-core"
 
 [dev-dependencies.criterion]
@@ -239,10 +239,10 @@ version = "1.11.0"
 version = "3.1.1"
 
 [build-dependencies.cranelift-codegen-meta]
-version = "0.136.7"
+version = "0.137.3"
 
 [build-dependencies.cranelift-isle]
-version = "=0.136.7"
+version = "=0.137.3"
 
 [lints.clippy]
 allow_attributes_without_reason = "warn"

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.96.0"
+rust-version = "1.97.0"
 name = "cranelift-codegen-meta"
-version = "0.136.7"
+version = "0.137.3"
 authors = ["The Cranelift Project Developers"]
 build = false
 autolib = false
@@ -39,19 +39,19 @@ name = "cranelift_codegen_meta"
 path = "src/lib.rs"
 
 [dependencies.cranelift-assembler-x64-meta]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.cranelift-codegen-shared]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.cranelift-srcgen]
-version = "0.136.7"
+version = "0.137.3"
 
 [dependencies.heck]
 version = "0.5.0"
 
 [dependencies.pulley-interpreter]
-version = "=49.0.7"
+version = "=50.0.3"
 optional = true
 
 [lints.clippy]

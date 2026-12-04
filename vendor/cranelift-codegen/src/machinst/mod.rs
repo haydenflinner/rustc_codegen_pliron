@@ -60,7 +60,7 @@ use core::fmt::Debug;
 use core::num::NonZeroU8;
 use cranelift_control::ControlPlane;
 use cranelift_entity::PrimaryMap;
-use regalloc2::{PReg, VReg};
+use regalloc2::VReg;
 use smallvec::{SmallVec, smallvec};
 
 #[cfg(feature = "enable-serde")]
@@ -256,8 +256,6 @@ pub use vcode::*;
 pub mod compile;
 pub use compile::*;
 pub mod blockorder;
-/// PLIRON: chain-based block placement (`PLIRON_PLACE=1`).
-pub mod placement;
 pub use blockorder::*;
 pub mod abi;
 pub use abi::*;
@@ -282,55 +280,6 @@ pub trait MachInst: Clone + Debug {
     /// If this is a simple move, return the (source, destination) tuple of registers.
     fn is_move(&self) -> Option<(Writable<Reg>, Reg)>;
 
-    /// PLIRON FLAGDUP: how this instruction interacts with the target's
-    /// condition flags at emit time; see `FlagKind`. The default is
-    /// `Other` (unknown flag effects), which makes the emit-time
-    /// flag-recompute elision a no-op for targets that do not implement
-    /// the query.
-    fn flag_kind(&self) -> FlagKind {
-        FlagKind::Other
-    }
-
-    /// PLIRON EDGEHOIST: the `(taken, not_taken)` labels of a
-    /// two-target conditional branch, if this is one. Both edges carry
-    /// their successor's blockparams; the emitter may hoist a pure
-    /// edit block off the taken edge and retarget it.
-    fn cond_br_targets(&self) -> Option<(MachLabel, MachLabel)> {
-        None
-    }
-
-    /// PLIRON EDGEHOIST: retarget the taken label of a two-target
-    /// conditional branch. Only called when `cond_br_targets` matched.
-    fn set_cond_br_taken(&mut self, _taken: MachLabel) {}
-
-    /// PLIRON EDGEHOIST: invert a conditional branch's sense and swap
-    /// its targets (`b.cc T, F` becomes `b.!cc F, T`).
-    fn invert_cond_br(&mut self) {}
-
-    /// PLIRON EDGEHOIST: the target of an unconditional direct branch,
-    /// if this is one.
-    fn uncond_br_target(&self) -> Option<MachLabel> {
-        None
-    }
-
-    /// PLIRON FLAGX: if this is a conditional branch on the target's
-    /// flag register, the `(taken, not_taken)` labels plus the flag
-    /// bits each edge proves, as `(mask, value)` pairs over the
-    /// target's flag-bit numbering (x64: CF=1, ZF=2, SF=4, OF=8,
-    /// PF=16). Used to propagate known flag state across a
-    /// single-predecessor edge.
-    fn flag_branch(&self) -> Option<FlagBranch> {
-        None
-    }
-
-    /// PLIRON FLAGX: for a flag-reading conditional inst (cmov-class),
-    /// evaluate its condition under the known flag bits `(mask, vals)`:
-    /// `Some(outcome)` when the mask covers every flag the condition
-    /// needs, `None` otherwise (or when this inst has no flag cc).
-    fn flag_cc_eval(&self, _mask: u8, _vals: u8) -> Option<bool> {
-        None
-    }
-
     /// Is this a terminator (branch or ret)? If so, return its type
     /// (ret/uncond/cond) and target if applicable.
     fn is_term(&self) -> MachTerminator;
@@ -348,42 +297,6 @@ pub trait MachInst: Clone + Debug {
     /// for normal calls that return to the caller, and `CallType::TailCall`
     /// for tail calls that don't return to the caller.
     fn call_type(&self) -> CallType;
-
-    /// PLIRON: FASTCC — for a tail call, the registers its callee may
-    /// write, when known (see `VCode::pliron_written_regs`). `None`: not
-    /// known, or not a tail call.
-    fn pliron_tail_clobbers(&self) -> Option<regalloc2::PRegSet> {
-        None
-    }
-
-    /// PLIRON (`PLIRON_A64_HALFCLOB`): registers a call clobbers only above
-    /// their low 64 bits under the platform ABI (aarch64: `v8`-`v15`), so a
-    /// value of at most 64 bits survives a call in them. Empty: none.
-    fn pliron_call_half_clobbered() -> regalloc2::PRegSet {
-        regalloc2::PRegSet::empty()
-    }
-
-    /// PLIRON: the trap code of an unconditional trap (`is_trap`), if the
-    /// backend records one. Used to find `TrapCode::NORETURN_CALL` traps
-    /// that emission may drop.
-    fn trap_code(&self) -> Option<crate::ir::TrapCode> {
-        None
-    }
-
-    /// PLIRON: if this is a `try_call` whose normal-return continuation is
-    /// a lone `TrapCode::NORETURN_CALL` trap emitted inline after the call,
-    /// mark it to emit nothing there instead and return true.
-    fn elide_noreturn_continuation(&mut self) -> bool {
-        false
-    }
-
-    /// PLIRON: the continuation label of a `try_call` whose normal-return
-    /// destination is a lone `TrapCode::NORETURN_CALL` trap. That trap is
-    /// emitted inline after the call (or elided), so the call never
-    /// branches to the label: the edge is dead.
-    fn noreturn_continuation(&self) -> Option<MachLabel> {
-        None
-    }
 
     /// Should this instruction's clobber-list be included in the
     /// clobber-set?
@@ -424,46 +337,6 @@ pub trait MachInst: Clone + Debug {
     /// control flow.
     fn gen_jump(target: MachLabel) -> Self;
 
-    /// PLIRON: materialize integer zero in one register with the
-    /// backend's preferred single-instruction zero idiom. This is used
-    /// to re-materialize zero block/call operands close to their use
-    /// rather than forcing one shared zero vreg through regalloc copies.
-    /// Backends without such a form return `None`.
-    fn gen_zero(_ty: Type, _dst: Writable<Reg>) -> Option<Self> {
-        None
-    }
-
-    /// PLIRON XZRFOLD: whether this instruction is a single-instruction
-    /// integer-zero materialization whose result register the emission
-    /// sweep may drop once every read of it has been rewritten to the
-    /// architectural zero register (`orr xN, xzr, xzr` / `movz xN, #0`
-    /// on aarch64). Any width: a 32-bit zero-def still leaves the whole
-    /// 64-bit register zero on targets where the zero register reads as
-    /// either width. Conservative default.
-    fn pliron_zero_def(&self) -> bool {
-        false
-    }
-
-    /// PLIRON XZRFOLD: the architectural integer zero register, if the
-    /// target has one usable as the data operand of a plain integer
-    /// store (aarch64 xzr). `None` where no such register exists (x64):
-    /// the zero-store fold does not apply.
-    fn pliron_zero_reg() -> Option<PReg> {
-        None
-    }
-
-    /// PLIRON XZRFOLD: the data-operand register(s) of a plain integer
-    /// store — one for `str`, two for `stp` — or `None` for anything
-    /// else. Only forms whose data operand may be the architectural
-    /// zero register with unchanged semantics: no atomics, no
-    /// writeback/pre/post-index forms, no FP/vector stores. The value
-    /// substitution is bit-exact (zero for zero), so memory flags do
-    /// not affect validity. Post-regalloc scan use: the vreg(s) in the
-    /// data fields, matched against operand vregs.
-    fn pliron_int_store_data(&self) -> Option<(Reg, Option<Reg>)> {
-        None
-    }
-
     /// Generate a store of an immediate 64-bit integer to a register. Used by
     /// the control plane to generate random instructions.
     fn gen_imm_u64(_value: u64, _dst: Writable<Reg>) -> Option<Self> {
@@ -493,40 +366,6 @@ pub trait MachInst: Clone + Debug {
     /// alignment occurs.
     fn align_basic_block(offset: CodeOffset) -> CodeOffset {
         offset
-    }
-
-    /// PLIRON: a copy of this instruction writing `dst` instead, if it is
-    /// a cheap, side-effect-free, single-instruction definition with no
-    /// register inputs (a constant or a symbol address). Emission uses it
-    /// to rematerialize a spilled value at a reload instead of loading it
-    /// from its spill slot (regalloc2 cannot rematerialize).
-    fn rematerialize(&self, _dst: Writable<Reg>) -> Option<Self> {
-        None
-    }
-
-    /// PLIRON: whether a rematerializable def is cheap enough for the
-    /// spill-*weight* discount (`PLIRON_RA2_REMATW` / `is_remat`). LLVM's
-    /// `isTriviallyReMaterializable`, Go's rematerializeable, and GCC
-    /// LRA all restrict this to constants / FP-relative forms — not GOT
-    /// or near symbol loads (those are still rematted on reload via
-    /// `rematerialize`, but must not look "free" to the allocator).
-    /// Default off; backends that rematerialize override.
-    fn rematerialize_cheap(&self) -> bool {
-        false
-    }
-
-    /// PLIRON: whether this instruction can run before the callee saves
-    /// and frame allocation (shrink-wrapping): it touches no stack slot,
-    /// `sp`, `fp` or `lr`, and is not a call. Conservative default.
-    fn pliron_frame_free(&self) -> bool {
-        false
-    }
-
-    /// PLIRON: the size of every instruction when the encoding is fixed
-    /// (aarch64: 4), so emission can estimate a loop's byte size from its
-    /// instruction count. `None` for variable-length encodings.
-    fn fixed_inst_size() -> Option<CodeOffset> {
-        None
     }
 
     /// What is the worst-case instruction size emitted by this instruction type?
@@ -628,45 +467,6 @@ pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self>;
 }
 
-/// PLIRON FLAGDUP: how an instruction interacts with the target's
-/// condition flags at emit time. `VCode::emit` uses this to elide a
-/// compare/test whose identical flag state is still live: the compare
-/// was emitted earlier in the block, only flag-preserving insts
-/// intervened, and none of its operand pregs were rewritten.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlagKind {
-    /// Establishes the condition flags by comparing operands identified
-    /// by `key` (which encodes the operation's form and any immediates)
-    /// over the operand pregs `a` and `b` (`a == b` for one-operand
-    /// forms). A later `Cmp` with the same `key` and unchanged `a`/`b`
-    /// recomputes these exact flags and may be elided.
-    Cmp { key: u64, a: PReg, b: PReg },
-    /// Provably does not write condition flags (moves, loads, lea,
-    /// cmov, setcc, nops, ...). It may still rewrite a compare's
-    /// operand pregs, which the emitter checks separately.
-    Neutral,
-    /// May write flags (arithmetic, unmodelled cmp/test forms) or makes
-    /// flag state unknowable (calls, block boundaries, terminators).
-    /// Conservatively the default for every target and inst.
-    Other,
-}
-
-/// PLIRON FLAGX: a flag-register conditional branch and the flag bits
-/// each of its outgoing edges proves, as `(mask, value)` pairs (x64
-/// bits: CF=1, ZF=2, SF=4, OF=8, PF=16). A successor entered through
-/// `taken` has `taken_bits` proven; through `not_taken`, `fall_bits`.
-#[derive(Clone, Copy, Debug)]
-pub struct FlagBranch {
-    /// The branch-taken target.
-    pub taken: MachLabel,
-    /// The fallthrough/not-taken target.
-    pub not_taken: MachLabel,
-    /// `(mask, value)` flag bits proven on the taken edge.
-    pub taken_bits: (u8, u8),
-    /// `(mask, value)` flag bits proven on the not-taken edge.
-    pub fall_bits: (u8, u8),
-}
-
 /// Classification of call instruction types for granular analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallType {
@@ -746,156 +546,6 @@ pub trait MachInstEmit: MachInst {
 
     /// Pretty-print the instruction.
     fn pretty_print_inst(&self, state: &mut Self::State) -> String;
-
-    /// Attempt to fuse this instruction with a following instruction
-    /// into a single instruction (e.g., an `ldp`/`stp` register pair).
-    /// Called during emission with lookahead; both instructions carry
-    /// allocated registers at that point. On `Some`, the caller replaces
-    /// this instruction with the result and squashes the partner to a
-    /// zero-size nop. `state` gives access to the finalized frame
-    /// layout so virtual stack addressing modes can be resolved to
-    /// concrete `[sp/fp + imm]` offsets.
-    fn fuse_with_next(&self, _next: &Self, _state: &Self::State) -> Option<Self> {
-        None
-    }
-
-    /// Whether a pair-fused load/store may be emitted before this
-    /// instruction — pure register dataflow with no memory access,
-    /// control flow, trap, call or other hidden state. Register
-    /// read/write hazards are checked separately by the caller.
-    fn pair_fusion_crossable(&self) -> bool {
-        false
-    }
-
-    /// If this is a load/store on a signed-offset register base,
-    /// return `(base, byte_offset, access_ty)` describing the memory
-    /// access a post-indexed rewrite would replace.
-    fn mem_signed_offset(&self) -> Option<(Reg, i64, Type)> {
-        None
-    }
-
-    /// Whether `wb` bytes is encodable as this instruction's post-index
-    /// writeback immediate.
-    fn post_index_imm_ok(&self, _wb: i64) -> bool {
-        false
-    }
-
-    /// Rewrite this instruction to access `[base]` and write back
-    /// `base + wb` bytes (post-indexed addressing). `wb` must have been
-    /// validated by the caller.
-    fn set_post_index(&mut self, _wb: i64) {}
-
-    /// PLIRON: whether this load/store (a `mem_signed_offset` access)
-    /// can be re-addressed to `[base + off]` with no helper
-    /// instructions — the post-index sweep runs after register
-    /// allocation, so an offset that would need a scratch register is
-    /// refused.
-    fn mem_offset_ok(&self, _off: i64) -> bool {
-        false
-    }
-
-    /// PLIRON: re-address this load/store to `[base + off]`. `off` must
-    /// have passed `mem_offset_ok`.
-    fn set_mem_offset(&mut self, _off: i64) {}
-
-    /// PLIRON: re-address this load/store to `[new_base + off]`, changing
-    /// the base register as well as the immediate. `off` must have passed
-    /// `mem_offset_ok`.
-    fn set_mem_base_offset(&mut self, _new_base: Reg, _off: i64) {}
-
-    /// If this instruction is `add rd, rn, #imm` with `rd == rn`,
-    /// return `(rn, imm)`.
-    fn self_add_imm(&self) -> Option<(Reg, i64)> {
-        None
-    }
-
-    /// PLIRON: if this instruction is a 64-bit `sub rd, rn, #imm` with
-    /// `rd != rn` and no flags result, return `(rd, rn, imm)`.
-    fn sub_imm(&self) -> Option<(Reg, Reg, i64)> {
-        None
-    }
-
-    /// PLIRON: this instruction computes a value whose flags a later
-    /// instruction might recompute (see `flag_twin`).
-    fn flag_twin_candidate(&self) -> bool {
-        false
-    }
-
-    /// PLIRON: if `later` sets exactly the flags this instruction's
-    /// operation would set, on the same operands, and writes no
-    /// register, the flag-setting form of this instruction (which then
-    /// replaces both). Register hazards are checked by the caller.
-    fn flag_twin(&self, _later: &Self) -> Option<Self> {
-        None
-    }
-
-    /// PLIRON: if this instruction is `madd rd, a, b, c` (the
-    /// `iadd (imul a, b), c` fusion), return `(a, b, c)` — the
-    /// multiplicands and the addend — for the madd+carry twin.
-    fn madd_mul_operands(&self) -> Option<(Reg, Reg, Reg)> {
-        None
-    }
-
-    /// PLIRON: if this instruction is `mul rd, a, b` with `{a, b} ==
-    /// {rn, rm}` (either order), return `rd` — for the madd+carry twin.
-    fn mul_def_with_operands(&self, _rn: Reg, _rm: Reg) -> Option<Reg> {
-        None
-    }
-
-    /// PLIRON: this is `madd rd, a, b, c` and `later` is
-    /// `cmn {mulres, c}` where `mulres`'s def is a `mul` on the same
-    /// multiplicands (the caller proves both): `adds rd, mulres, c`
-    /// computes the same sum and the same flags the `cmn` set.
-    fn flag_twin_madd(&self, _later: &Self, _mulres: Reg) -> Option<Self> {
-        None
-    }
-
-    /// PLIRON: this instruction is a conditional branch or conditional
-    /// trap that tests a register for zero/nonzero (`cbz`/`cbnz`-family
-    /// — the shape a materialized flag takes when nothing keeps the
-    /// machine condition). Return the tested register.
-    fn flag_tested_reg(&self) -> Option<Reg> {
-        None
-    }
-
-    /// PLIRON: `self` is a `flag_tested_reg` branch/trap and `cs` is
-    /// `rd = cset{,m} cc` (a flag materialized into a register) whose
-    /// `rd` is exactly the tested register: return the form that tests
-    /// the machine condition directly (`b.cc` / conditional trap on
-    /// `cc`, inverted where the register test was). The caller proves
-    /// nzcv survives unchanged from `cs` to `self`.
-    fn flag_test_on_cset(&self, _cs: &Self) -> Option<Self> {
-        None
-    }
-
-    /// PLIRON: this instruction is a conditional branch or conditional
-    /// trap that tests the target's condition flags directly (`b.cc`).
-    fn flag_cc_branch(&self) -> bool {
-        false
-    }
-
-    /// PLIRON: this instruction sets the condition flags by testing a
-    /// register for nonzero-ness (`tst`/`cmp #0` forms): return the
-    /// tested register. The produced Z flag is `reg == 0`.
-    fn flag_zero_test(&self) -> Option<Reg> {
-        None
-    }
-
-    /// PLIRON: `self` is a `flag_cc_branch`, `s` is a `flag_zero_test`
-    /// of `cs`'s dest where `cs` is `rd = cset{,m} cc`: return the
-    /// branch that tests `cc` directly — the zero test and the
-    /// materialization collapse into the flag `cs` sampled. The caller
-    /// proves nothing on (cs, branch) writes flags besides `s` and
-    /// that `rd` still holds `cs`'s value.
-    fn flag_branch_cset_fuse(&self, _s: &Self, _cs: &Self) -> Option<Self> {
-        None
-    }
-
-    /// PLIRON: this instruction neither reads nor writes the condition
-    /// flags, and has no control flow (conservative: `false`).
-    fn nzcv_free(&self) -> bool {
-        false
-    }
 }
 
 /// A trait describing the emission state carried between MachInsts when
@@ -930,9 +580,9 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
 /// code (as bytes) and a disassembly, if requested.
 #[derive(PartialEq, Debug, Clone)]
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
-pub struct CompiledCodeBase<T: CompilePhase> {
+pub struct CompiledCode {
     /// Machine code.
-    pub buffer: MachBufferFinalized<T>,
+    pub buffer: MachBufferFinalized,
     /// Disassembly, if requested.
     pub vcode: Option<String>,
     /// Debug info: value labels to registers/stackslots at code offsets.
@@ -951,20 +601,22 @@ pub struct CompiledCodeBase<T: CompilePhase> {
     pub bb_edges: Vec<(CodeOffset, CodeOffset)>,
 }
 
+/// Result of compiling a `FunctionStencil`, before applying `FunctionParameters` onto it.
+///
+/// Only used internally, in a transient manner, for the incremental compilation cache.
+#[derive(PartialEq, Debug, Clone)]
+#[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
+pub struct CompiledCodeStencil(pub(crate) CompiledCode);
+
 impl CompiledCodeStencil {
     /// Apply function parameters to finalize a stencil into its final form.
-    pub fn apply_params(self, params: &FunctionParameters) -> CompiledCode {
-        CompiledCode {
-            buffer: self.buffer.apply_base_srcloc(params.base_srcloc()),
-            vcode: self.vcode,
-            value_labels_ranges: self.value_labels_ranges,
-            bb_starts: self.bb_starts,
-            bb_edges: self.bb_edges,
-        }
+    pub fn apply_params(mut self, params: &FunctionParameters) -> CompiledCode {
+        self.0.buffer.apply_base_srcloc(params.base_srcloc());
+        self.0
     }
 }
 
-impl<T: CompilePhase> CompiledCodeBase<T> {
+impl CompiledCode {
     /// Get a `CodeInfo` describing section sizes from this compilation result.
     pub fn code_info(&self) -> CodeInfo {
         CodeInfo {
@@ -1099,18 +751,7 @@ impl<T: CompilePhase> CompiledCodeBase<T> {
             anyhow::format_err!("{err}")
         }
     }
-}
 
-/// Result of compiling a `FunctionStencil`, before applying `FunctionParameters` onto it.
-///
-/// Only used internally, in a transient manner, for the incremental compilation cache.
-pub type CompiledCodeStencil = CompiledCodeBase<Stencil>;
-
-/// `CompiledCode` in its final form (i.e. after `FunctionParameters` have been applied), ready for
-/// consumption.
-pub type CompiledCode = CompiledCodeBase<Final>;
-
-impl CompiledCode {
     /// If available, return information about the code layout in the
     /// final machine code: the offsets (in bytes) of each basic-block
     /// start, and all basic-block edges.
@@ -1204,24 +845,4 @@ pub trait TextSectionBuilder {
     /// Completes this text section, filling out any final details, and returns
     /// the bytes of the text section.
     fn finish(&mut self, ctrl_plane: &mut ControlPlane) -> Vec<u8>;
-}
-
-/// PLIRON: `PLIRON_PLACE_PHASE=<bytes>` (a measurement aid, default 0 =
-/// off; a multiple of 4 below 64, anything else is 0). Every function is
-/// placed `bytes` past a 64-byte boundary (`cranelift-object` pads ahead of
-/// its symbol; the pad is never executed) and the emitter aligns loop
-/// heads, the 64-byte loop rule and constants on those real addresses. The
-/// code is the default's, laid out as if `bytes` of code preceded it: the
-/// loop pads (executed `nop`s on fall-through entries) and every cache-line
-/// crossing change, nothing else. `harness/placement.py` builds copies of
-/// a program under several phases to measure what placement alone moves.
-pub fn pliron_place_phase() -> u32 {
-    static P: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *P.get_or_init(|| {
-        std::env::var("PLIRON_PLACE_PHASE")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v % 4 == 0 && v < 64)
-            .unwrap_or(0)
-    })
 }

@@ -7,7 +7,7 @@ use crate::ctxhash::NullCtx;
 use crate::dominator_tree::DominatorTree;
 use crate::hash_map::Entry as HashEntry;
 use crate::inst_predicates::is_pure_for_egraph;
-use crate::ir::{Block, Function, Inst, Opcode, Value, ValueDef};
+use crate::ir::{Block, Function, Inst, Value, ValueDef};
 use crate::loop_analysis::{Loop, LoopAnalysis};
 use crate::scoped_hash_map::ScopedHashMap;
 use crate::trace;
@@ -16,262 +16,6 @@ use alloc::vec::Vec;
 use cranelift_control::ControlPlane;
 use cranelift_entity::{EntitySet, SecondaryMap, packed_option::ReservedValue};
 use smallvec::{SmallVec, smallvec};
-
-/// PLIRON: `PLIRON_REMATCALL` (default on; `=0` turns it off) — see
-/// `Elaborator::call_loops` and the `iconst` rule in `opts/remat.isle`.
-pub(crate) fn remat_call_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_REMATCALL").as_deref() != Ok("0"))
-}
-
-/// PLIRON: `PLIRON_ELABLOOPS=1` (opt-in) — rebuild the loop stack from
-/// the loop nest of each block instead of popping entries when the
-/// domtree preorder leaves a loop. See `Elaborator::start_block`.
-pub(crate) fn elab_loops_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(std::env::var("PLIRON_ELABLOOPS").as_deref(), Ok("1") | Ok("2"))
-    })
-}
-
-/// PLIRON: `PLIRON_ELABHOT=1` (opt-in) — a narrow part of
-/// `PLIRON_ELABLOOPS=1`: a block that lost its own loop's stack entry
-/// to the pop-on-leave rule gets it back when the loop contains no
-/// call and the block runs on every completed iteration (it dominates
-/// each latch). See `Elaborator::start_block`. Opt-in: with no trip
-/// count to go by it hoists out of loops that make a trip or less
-/// (pulldown-cmark +0.5% executed instructions, exact count).
-pub(crate) fn elab_hot_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABHOT").as_deref() == Ok("1"))
-}
-
-/// PLIRON: `PLIRON_ELABKEEP` (default on; `=0` off) — elaboration does
-/// not move a pure instruction into a loop the incoming function had it
-/// outside of. See `Elaborator::keep_out_of_loop`.
-/// PLIRON (`PLIRON_ELABKEEP_WIDE`, default on, `=0` off): an `iconst` that takes
-/// three or four `mov`/`movk` instructions on a 64-bit target (three or
-/// more 16-bit chunks that are neither all zeros nor all ones, and no
-/// repeating pattern a logical immediate could encode) stays where the
-/// pipeline hoisted it, ahead of the loop, when the incoming function used
-/// it outside the loop only (its users were hoisted with it: a division's
-/// magic multiplier and its `umulhi`, which followed the constant back into
-/// lol_html's `init_items` loop). `ELABKEEP`'s operand rule never holds for a
-/// constant. Keeping every wide constant hoisted (also bit-test masks used
-/// in the loop) cost pulldown +0.45%.
-pub(crate) fn wide_const(func: &Function, inst: Inst) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_WIDE").as_deref() != Ok("0")) {
-        return false;
-    }
-    let crate::ir::InstructionData::UnaryImm { opcode: crate::ir::Opcode::Iconst, imm } = func.dfg.insts[inst] else {
-        return false;
-    };
-    let v = imm.bits() as u64;
-    let chunks = |x: u64| (0..4).filter(|i| (x >> (16 * i)) & 0xffff != 0).count();
-    let n = chunks(v).min(chunks(!v));
-    // A repeating 2-, 4-, 8-, 16- or 32-bit pattern may be a logical
-    // immediate (one instruction): leave those to the old rule.
-    let repeats = [32u32, 16, 8, 4, 2].iter().any(|&p| v.rotate_right(p) == v);
-    n >= 3 && !repeats
-}
-
-pub(crate) fn elab_keep_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP").as_deref() != Ok("0"))
-}
-
-/// PLIRON (`PLIRON_ELABKEEP_SYM`, default on, `=0` off): a zero-operand
-/// `symbol_value`/`func_addr`/`tls_value` keeps the pipeline's out-of-loop
-/// placement too. Materializing one is an `adrp`+`add` at best and an
-/// `adrp`+GOT-load or a TLV sequence at worst — never a free remat, and
-/// strictly worse per iteration than the spill reload a kept register
-/// would pay under pressure. `ELABKEEP`'s orig_block recording required a
-/// non-constant operand, which these instructions never have, so the keep
-/// never applied to them: a table base licm hoisted out of brotli's
-/// bit-cost loop was re-materialized per iteration (twice, once per
-/// lookup arm) through the GOT.
-pub(crate) fn elab_keep_sym_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("PLIRON_ELABKEEP_SYM").as_deref(), Ok("0")))
-}
-
-/// PLIRON: `PLIRON_ELABKEEP_SYM=2` keeps the vacuous pre-discrimination
-/// behavior for comparison — every zero-operand symbol materialization
-/// keeps its hoist out of every loop. `=1` discriminates: the walk stops
-/// at loops the register pressure cost of the escape exceeds the saving
-/// for (the gates below).
-fn elab_keep_sym_vacuous() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_SYM").as_deref() == Ok("2"))
-}
-
-
-/// PLIRON: `PLIRON_ELABKEEP_SYMLIM` (default 256 instructions; `=0`
-/// unlimited) — the largest loop body a `PLIRON_ELABKEEP_SYM` keep is
-/// hoisted out of, in the incoming function's instructions. The keep
-/// commits a register (or a spill slot) across every loop it escapes;
-/// escaping a scan loop of a few dozen instructions is the brotli
-/// table-base win, but the uncapped walk also escaped inflate's
-/// 1500-instruction main loop — eight nest levels — and the live
-/// range spanned the function, spilling the hot paths
-/// (`decompress` +51k exact, `serialize_str` +79k,
-/// `utf8_valid_up_to` +43k, session rm). Escaping bigger loops saves
-/// less per level (outer loops iterate less) while costing more, so
-/// the cap only needs to separate scan loops from function-sized
-/// ones; `=0` restores the uncapped walk for comparison.
-pub(crate) fn elab_keep_sym_lim() -> u32 {
-    static LIM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIM.get_or_init(|| {
-        std::env::var("PLIRON_ELABKEEP_SYMLIM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
-    })
-}
-
-/// PLIRON: `PLIRON_ELABKEEP_SYMU` (default 2; `=1` or `=0` disables the
-/// gate) — the smallest number of distinct blocks
-/// the incoming function uses a kept symbol's result in. One use position
-/// sinks to at most one re-materialization per iteration, so the keep's
-/// upside is marginal even before pressure; the brotli win indexes the
-/// table in two scan arms per iteration. serde's escape scan indexes its
-/// table in one place — and its keep measured net-negative even in a small
-/// nest (`serialize_str` +78k, session ed).
-pub(crate) fn elab_keep_sym_uses() -> u8 {
-    static LIM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LIM.get_or_init(|| {
-        std::env::var("PLIRON_ELABKEEP_SYMU")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    })
-}
-
-/// Whether `inst` is a zero-operand symbol materialization
-/// `PLIRON_ELABKEEP_SYM` keeps hoisted.
-pub(crate) fn keep_sym_inst(func: &Function, inst: Inst) -> bool {
-    elab_keep_sym_on()
-        && matches!(
-            func.dfg.insts[inst].opcode(),
-            crate::ir::Opcode::SymbolValue | crate::ir::Opcode::FuncAddr | crate::ir::Opcode::TlsValue
-        )
-}
-
-/// PLIRON (`PLIRON_ELABKEEP_C2`, opt-in): an `iconst` that needs two or
-/// more instructions to materialize keeps the hoist the pipeline gave it
-/// even when its uses sit inside the loop. `ELABKEEP`'s operand rule
-/// never holds for a constant (no operands), and the wide-const rule
-/// only covers three/four-instruction constants whose uses are all
-/// outside the loop, so a two-instruction bit-test mask licm hoisted was
-/// rematerialized per iteration: lol_html's lexer paid `movz`+`movk` per
-/// byte dispatched. A one-instruction constant is a genuinely free remat
-/// and keeps sinking; two or more instructions cost more per iteration
-/// than the spill/reload a kept register would ever pay.
-pub(crate) fn elab_keep_c2_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_C2").as_deref() == Ok("1"))
-}
-
-/// Materialization cost of an `iconst` in aarch64 instructions (0 for a
-/// non-constant): one for the movz/movn single-slice forms and logical
-/// immediates, otherwise the movz/movn + movk chain length. Mirrors the
-/// `one_inst` rule of `const_sink` in context.rs.
-pub(crate) fn const_cost(func: &Function, inst: Inst) -> usize {
-    let crate::ir::InstructionData::UnaryImm { opcode: crate::ir::Opcode::Iconst, imm } = func.dfg.insts[inst] else {
-        return 0;
-    };
-    let ty = func.dfg.ctrl_typevar(inst);
-    let bits = ty.bits();
-    if bits > 64 {
-        return 4;
-    }
-    let m = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-    let v = imm.bits() as u64 & m;
-    #[cfg(feature = "arm64")]
-    let bitmask = crate::isa::aarch64::inst::ImmLogic::maybe_from_u64(
-        v,
-        if bits > 32 { crate::ir::types::I64 } else { crate::ir::types::I32 },
-    )
-    .is_some();
-    #[cfg(not(feature = "arm64"))]
-    let bitmask = false;
-    let chunks = |x: u64| (0..4).filter(|i| (x >> (16 * i)) & 0xffff != 0).count();
-    let n = chunks(v).min(chunks(!v & m));
-    if n <= 1 || bitmask {
-        1
-    } else {
-        n
-    }
-}
-
-/// PLIRON (`PLIRON_ELABKEEP`): the blocks that use a value in the
-/// function the egraph pass was given, up to three.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct UseBlocks {
-    n: u8,
-    b: [u32; 3],
-}
-
-impl UseBlocks {
-    pub(crate) fn add(&mut self, block: Block) {
-        use cranelift_entity::EntityRef;
-        let x = block.index() as u32;
-        let n = self.n as usize;
-        if n > 3 || self.b[..n].contains(&x) {
-            return;
-        }
-        if n < 3 {
-            self.b[n] = x;
-        }
-        self.n += 1;
-    }
-
-    /// Known to have no use in loop `lp`.
-    fn none_in(&self, la: &LoopAnalysis, lp: Loop) -> bool {
-        use cranelift_entity::EntityRef;
-        self.n <= 3 && self.b[..self.n as usize].iter().all(|&x| !la.is_in_loop(Block::new(x as usize), lp))
-    }
-}
-
-/// PLIRON: `PLIRON_ELABLOOPS=2` (opt-in) — `=1`, pressure-aware: a cheap
-/// invariant is not hoisted out of a loop that contains a call. Hoisted,
-/// it is live across the whole loop, so across the call: it takes a
-/// callee-saved register for the loop's duration or is spilled and
-/// reloaded every iteration, to save one ALU instruction per iteration.
-/// (`=1` cost `strwork` spills that way; relax's allocator makes the same
-/// trade from the other side, recomputing cheap values after a call
-/// instead of keeping them in a callee-saved register.) Loops without
-/// calls hoist as under `=1`: caller-saved registers are free there
-/// (parse_only's `ptr + len` end pointer). See the hoist-level choice in
-/// `Elaborator::process_elab_stack`.
-pub(crate) fn elab_loops_pressure() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABLOOPS").as_deref() == Ok("2"))
-}
-
-/// One instruction with register operands that costs about a cycle:
-/// what `PLIRON_ELABLOOPS=2` would rather recompute than keep across a
-/// call.
-fn cheap_to_recompute(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::Iadd
-            | Opcode::Isub
-            | Opcode::Ineg
-            | Opcode::Band
-            | Opcode::Bor
-            | Opcode::Bxor
-            | Opcode::Bnot
-            | Opcode::Ishl
-            | Opcode::Ushr
-            | Opcode::Sshr
-            | Opcode::Uextend
-            | Opcode::Sextend
-            | Opcode::Ireduce
-            | Opcode::Icmp
-    )
-}
 
 pub(crate) struct Elaborator<'a> {
     func: &'a mut Function,
@@ -303,20 +47,32 @@ pub(crate) struct Elaborator<'a> {
     /// Map from Value to the best (lowest-cost) Value in its eclass
     /// (tree of union value-nodes).
     value_to_best_value: SecondaryMap<Value, BestEntry>,
-    /// Stack of blocks and loops in current elaboration path.
+    /// Stack of loops whose headers dominate the current elaboration
+    /// path, outermost first.
     loop_stack: SmallVec<[LoopStackEntry; 8]>,
-    /// PLIRON (`PLIRON_ELABLOOPS=1`): the stack entry of every loop
-    /// whose header has been visited, so `start_block` can rebuild
-    /// `loop_stack` from a block's loop nest.
-    loop_entries: FxHashMap<Loop, LoopStackEntry>,
-    /// PLIRON (`PLIRON_ELABKEEP`): where each pure instruction was
-    /// before the egraph pass removed it from the layout.
-    orig_block: &'a FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
-    use_blocks: &'a SecondaryMap<Value, UseBlocks>,
-    /// PLIRON (`PLIRON_ELABKEEP_SYM`): the incoming function's
-    /// instruction count per loop — the loop-body-size pressure proxy
-    /// the symbol keep is capped with.
-    loop_insts: &'a FxHashMap<crate::loop_analysis::Loop, u32>,
+    /// How many of the entries in `loop_stack` actually contain the current
+    /// block in their loop.
+    ///
+    /// Valid LICM hoisting targets are `loop_stack[..active_loop_depth]`.
+    ///
+    /// This is not *strictly* necessary for correctness, and we could hoist to
+    /// anything in `loop_stack` because they all dominate the block we are
+    /// currently elaborating, but this prevents us from hoisting instructions
+    /// from loop-exit blocks to loop-header blocks, which (1) wouldn't cut down
+    /// on the number of times they're executed, and in fact could make them go
+    /// from being executed zero times (if we exit the loop through a different
+    /// loop-exit block) to executed once in the header, and (2) would make us
+    /// hoist cold code out of blocks that terminate with a trap into loop
+    /// headers.
+    active_loop_depth: usize,
+    /// For each loop currently on `loop_stack`, its index in that stack;
+    /// `NOT_ON_LOOP_STACK` for every other loop.
+    ///
+    /// This lets us compute `active_loop_depth` with a single walk up the loop
+    /// tree, rather than testing each entry of `loop_stack` for membership in
+    /// turn, which would be quadratic in the depth of the loop nest because
+    /// `LoopAnalysis::is_in_loop` itself walks the loop tree.
+    loop_stack_index: SecondaryMap<Loop, u32>,
     /// The current block into which we are elaborating.
     cur_block: Block,
     /// Values that opt rules have indicated should be rematerialized
@@ -331,15 +87,6 @@ pub(crate) struct Elaborator<'a> {
     block_stack: Vec<BlockStackEntry>,
     /// Copies of values that have been rematerialized.
     remat_copies: FxHashMap<(Block, Value), Value>,
-    /// PLIRON: under `PLIRON_REMATCALL=1`, the loops whose body (inner
-    /// loops included) contains a call. A remat clone into such a loop
-    /// costs one cheap instruction per iteration next to a call, while
-    /// the hoisted value it replaces lives across that call in a
-    /// callee-saved register or a spill slot.
-    call_loops: FxHashSet<Loop>,
-    /// PLIRON (`PLIRON_ELABHOT`): each loop's latches (in-loop
-    /// predecessors of its header).
-    loop_latches: FxHashMap<Loop, SmallVec<[Block; 2]>>,
     /// Stats for various events during egraph processing, to help
     /// with optimization of this infrastructure.
     stats: &'a mut Stats,
@@ -347,6 +94,10 @@ pub(crate) struct Elaborator<'a> {
     /// correct results when our heuristics make bad decisions.
     ctrl_plane: &'a mut ControlPlane,
 }
+
+/// Sentinel for `Elaborator::loop_stack_index`: this loop is not currently on
+/// the loop stack.
+const NOT_ON_LOOP_STACK: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BestEntry(Cost, Value);
@@ -410,8 +161,15 @@ enum ElabStackEntry {
 
 #[derive(Clone, Debug)]
 enum BlockStackEntry {
+    /// Elaborate the given block.
     Elaborate { block: Block, idom: Option<Block> },
-    Pop,
+
+    /// Leave the subtree we just finished elaborating.
+    Pop {
+        /// Truncate `loop_stack` back to `loop_depth`, the depth it had when we
+        /// entered this subtree.
+        loop_depth: usize,
+    },
 }
 
 impl<'a> Elaborator<'a> {
@@ -420,9 +178,6 @@ impl<'a> Elaborator<'a> {
         domtree: &'a DominatorTree,
         loop_analysis: &'a LoopAnalysis,
         remat_values: &'a FxHashSet<Value>,
-        orig_block: &'a FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
-        use_blocks: &'a SecondaryMap<Value, UseBlocks>,
-        loop_insts: &'a FxHashMap<crate::loop_analysis::Loop, u32>,
         stats: &'a mut Stats,
         ctrl_plane: &'a mut ControlPlane,
     ) -> Self {
@@ -430,279 +185,24 @@ impl<'a> Elaborator<'a> {
         let mut value_to_best_value =
             SecondaryMap::with_default(BestEntry(Cost::infinity(), Value::reserved_value()));
         value_to_best_value.resize(num_values);
-        let mut call_loops = FxHashSet::default();
-        if remat_call_on() || elab_loops_pressure() {
-            for block in func.layout.blocks() {
-                let Some(mut lp) = loop_analysis.innermost_loop(block) else {
-                    continue;
-                };
-                if call_loops.contains(&lp)
-                    || !func
-                        .layout
-                        .block_insts(block)
-                        .any(|i| func.dfg.insts[i].opcode().is_call())
-                {
-                    continue;
-                }
-                loop {
-                    if !call_loops.insert(lp) {
-                        break;
-                    }
-                    match loop_analysis.loop_parent(lp) {
-                        Some(p) => lp = p,
-                        None => break,
-                    }
-                }
-            }
-        }
-        let mut loop_latches: FxHashMap<Loop, SmallVec<[Block; 2]>> = FxHashMap::default();
-        if elab_hot_on() && loop_analysis.loops().next().is_some() {
-            for block in func.layout.blocks() {
-                if loop_analysis.innermost_loop(block).is_none() {
-                    continue;
-                }
-                let Some(t) = func.layout.last_inst(block) else {
-                    continue;
-                };
-                for bc in func.dfg.insts[t]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                {
-                    let dest = bc.block(&func.dfg.value_lists);
-                    if let Some(lp) = loop_analysis.is_loop_header(dest)
-                        && loop_analysis.is_in_loop(block, lp)
-                    {
-                        let l = loop_latches.entry(lp).or_default();
-                        if !l.contains(&block) {
-                            l.push(block);
-                        }
-                    }
-                }
-            }
-        }
         Self {
             func,
             domtree,
             loop_analysis,
-            loop_latches,
             value_to_elaborated_value: ScopedHashMap::with_capacity(num_values),
             value_to_best_value,
             loop_stack: smallvec![],
-            loop_entries: FxHashMap::default(),
-            orig_block,
-            use_blocks,
-            loop_insts,
+            active_loop_depth: 0,
+            loop_stack_index: SecondaryMap::with_default(NOT_ON_LOOP_STACK),
             cur_block: Block::reserved_value(),
             remat_values,
             elab_stack: vec![],
             elab_result_stack: vec![],
             block_stack: vec![],
             remat_copies: FxHashMap::default(),
-            call_loops,
             stats,
             ctrl_plane,
         }
-    }
-
-    /// PLIRON (`PLIRON_ELABKEEP`): the entry of the outermost loop that
-    /// holds `insert_block`, where elaboration is about to put `inst`,
-    /// but did not hold the block the incoming function had `inst` in.
-    ///
-    /// Elaboration places a pure value at its first use in the domtree
-    /// preorder and hoists it as far as `loop_stack` reaches. That stack
-    /// loses a loop's entry as soon as the preorder visits a block
-    /// outside the loop, and a loop's exit and cold blocks are domtree
-    /// children of loop blocks, so they often come before the rest of
-    /// the body: every body block visited after them places its
-    /// invariants at their use. The pipeline's LICM had put them ahead of
-    /// the loop; they came back inside it, once per using block, and
-    /// their operands stayed live around the loop instead (a rotated
-    /// loop's end pointer `base + len * 8`, recomputed in each latch with
-    /// `base` and `len` held in callee-saved registers across the call:
-    /// `tests/parity/prog_loop.rs`, why `PLIRON_LOOPROT_MERGE` lost).
-    /// `PLIRON_ELABLOOPS=1` restores every entry, which also hoists what
-    /// the pipeline deliberately left on a conditional path of a loop
-    /// (pulldown-cmark +2.4% instructions); this only refuses to undo a
-    /// hoist the pipeline made, and of those only the ones that cost no
-    /// register: an instruction with an operand the loop does not use
-    /// otherwise (`use_blocks`: the operand had no use inside the loop in
-    /// the incoming function). Placed in the loop, the instruction is
-    /// what keeps that operand alive through it; hoisted, its result
-    /// takes the operand's place. An instruction whose operands the
-    /// loop needs anyway (`b as u8` next to tests of `b`) adds a live
-    /// value instead, and keeping every hoist cost pulldown-cmark 1.3M
-    /// instructions (`parse_block`, +0.9M) for the 0.9M it gained in
-    /// `scan_list_marker`. Instructions the rewrite rules created have
-    /// no original block and are placed as before.
-    ///
-    /// The hoist block dominates `insert_block` (it is the immediate
-    /// dominator of a header of a loop that holds it) and its scope is
-    /// still open; an operand not in that loop is defined on the
-    /// dominator chain above the header, as for the stack's own hoists.
-    fn keep_out_of_loop(
-        func: &Function,
-        loop_analysis: &LoopAnalysis,
-        orig_block: &FxHashMap<Inst, (Block, SmallVec<[Value; 3]>)>,
-        use_blocks: &SecondaryMap<Value, UseBlocks>,
-        loop_insts: &FxHashMap<Loop, u32>,
-        loop_entries: &FxHashMap<Loop, LoopStackEntry>,
-        inst: Inst,
-        insert_block: Block,
-        args: &[ElaboratedValue],
-        wide: Option<Value>,
-        keep_const: bool,
-        keep_sym: bool,
-    ) -> Option<LoopStackEntry> {
-        static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dbg = *DBG.get_or_init(|| std::env::var_os("PLIRON_ELABKEEP_DEBUG").is_some());
-        let Some((orig, ops)) = orig_block.get(&inst) else {
-            if dbg {
-                eprintln!("elabkeepdbg {inst}: not recorded in orig_block");
-            }
-            return None;
-        };
-        let mut best = None;
-        let mut lp = loop_analysis.innermost_loop(insert_block);
-        if dbg {
-            let op = func.dfg.insts[inst].opcode();
-            let uses = func.dfg.inst_results(inst).first().map(|&r| {
-                let ub = use_blocks[r];
-                let mut out = vec![];
-                for k in 0..ub.n.min(3) {
-                    out.push(ub.b[k as usize]);
-                }
-                format!("n{} b{:?}", ub.n, out)
-            });
-            eprintln!(
-                "elabkeepdbg {inst}: {} orig {} insert {} innermost {:?} nargs {} sym {} uses {:?}",
-                op,
-                orig,
-                insert_block,
-                lp,
-                args.len(),
-                keep_sym,
-                uses
-            );
-        }
-        // PLIRON_ELABKEEP_SYMU: too few use positions — the keep's upside
-        // cannot cover its pressure cost. Full veto, same all-or-nothing
-        // reasoning as the size cap.
-        if keep_sym
-            && !elab_keep_sym_vacuous()
-            && elab_keep_sym_uses() > 1
-            && func.dfg.inst_results(inst).first().is_some_and(|&r| use_blocks[r].n < elab_keep_sym_uses())
-        {
-            if dbg {
-                eprintln!("elabkeepdbg {inst}: vetoed by use count");
-            }
-            return None;
-        }
-        let sym_lim = if keep_sym { elab_keep_sym_lim() } else { 0 };
-        let mut sym_capped = false;
-        while let Some(l) = lp {
-            if (loop_analysis.is_in_loop(*orig, l)
-                // PLIRON_ELABKEEP_SYM: the def-placement rule does not
-                // apply to a zero-operand symbol materialization. The
-                // egraph unions the identical copies licm left ahead of
-                // sibling loops into one value, and which copy becomes
-                // canonical is arbitrary — it can be one inside a loop
-                // even when every input copy sat in a preheader. The
-                // materialization is pure and per-use costs a memory
-                // load, so keeping the hoist is never worse than the
-                // re-materialization the sink would pay per iteration;
-                // the register pressure trade is what the knob measures.
-                && !keep_sym)
-                // PLIRON_ELABKEEP_SYMLIM: nor does the keep escape a
-                // loop whose body is bigger than the cap. The keep
-                // commits a register across every loop it escapes, and
-                // escaping a big loop saves little (outer loops iterate
-                // less) while the live range spans the hot paths that
-                // then spill. Scan loops are small; the cap keeps them
-                // and stops the function-sized ones.
-                || (keep_sym
-                    && !elab_keep_sym_vacuous()
-                    && sym_lim != 0
-                    && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim)
-                || args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
-                || match wide {
-                    _ if keep_const || keep_sym => {
-                        // PLIRON_ELABKEEP_C2: a constant whose
-                        // materialization is two or more instructions is
-                        // not a free remat — uses inside the loop do not
-                        // sink it (only the def/arg placement rules above
-                        // can).
-                        // PLIRON_ELABKEEP_SYM: a zero-operand
-                        // symbol/tls/func materialization neither — it has
-                        // no operands the rule could measure, and its
-                        // per-iteration cost is a load, not an ALU op.
-                        false
-                    }
-                    // A wide constant keeps its hoist only where the
-                    // incoming function used it outside the loop alone
-                    // (its users were hoisted with it).
-                    Some(r) => !use_blocks[r].none_in(loop_analysis, l),
-                    None => !ops.iter().any(|&x| use_blocks[x].none_in(loop_analysis, l)),
-                }
-            {
-                if keep_sym
-                    && !elab_keep_sym_vacuous()
-                    && sym_lim != 0
-                    && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim
-                {
-                    sym_capped = true;
-                }
-                if dbg {
-                    eprintln!(
-                        "elabkeepdbg {inst}: break at {:?}: orig_in {} args_in {} size {}",
-                        l,
-                        loop_analysis.is_in_loop(*orig, l),
-                        args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l)),
-                        loop_insts.get(&l).copied().unwrap_or(0)
-                    );
-                }
-                break;
-            }
-            let Some(e) = loop_entries.get(&l) else {
-                if dbg {
-                    eprintln!("elabkeepdbg {inst}: no entry for {:?}, break", l);
-                }
-                break;
-            };
-            best = Some(e.clone());
-            lp = loop_analysis.loop_parent(l);
-        }
-        // PLIRON_ELABKEEP_SYMLIM, all-or-nothing: a capped walk yields
-        // no keep at all. Stopping partway lands the def in a bigger
-        // loop's body — live across its hot paths AND still re-
-        // materialized once per outer iteration, which measured worse
-        // than both baseline and the vacuous keep (`decompress` 529k vs
-        // 424k baseline / 475k vacuous, session ed). The escape is only
-        // worth its register when every loop it crosses is small: the
-        // pressure is bounded by the small nest itself, and the def
-        // reaches the preheader of the outermost small loop.
-        if sym_capped {
-            best = None;
-        }
-        if dbg {
-            eprintln!("elabkeepdbg {inst}: best {:?}", best.as_ref().map(|e| e.hoist_block));
-        }
-        if dbg && keep_sym {
-            // Debug-only loop census: depth of and incoming instruction
-            // count of each loop in the insert block's nest (the
-            // pressure proxy data).
-            let mut lp2 = loop_analysis.innermost_loop(insert_block);
-            while let Some(l) = lp2 {
-                let hdr = loop_analysis.loop_header(l);
-                eprintln!(
-                    "elabkeepdbg loop {:?} hdr {} level {} insts {}",
-                    l,
-                    hdr,
-                    loop_analysis.loop_level(hdr).level(),
-                    loop_insts.get(&l).copied().unwrap_or(0)
-                );
-                lp2 = loop_analysis.loop_parent(l);
-            }
-        }
-        best
     }
 
     fn start_block(&mut self, idom: Option<Block>, block: Block) {
@@ -714,53 +214,6 @@ impl<'a> Elaborator<'a> {
             self.value_to_elaborated_value.depth()
         );
 
-        // PLIRON_ELABLOOPS=1: the loop stack is the loop nest of `block`.
-        // The pop-on-leave rule below drops a loop's entry as soon as the
-        // domtree preorder visits a block outside the loop — and a loop's
-        // exit block is dominated by its header, so it can come before the
-        // rest of the body among the header's domtree children. Every
-        // later body block then sees no entry for its own loop, and its
-        // invariants are placed in the body (parse_only's `ptr + len` end
-        // pointer recomputed per digit). Headers are visited before their
-        // bodies (they dominate them), so the entry recorded at the header
-        // is always available; the hoist block still dominates every body
-        // block, so the scoped-map depth it carries is still open.
-        if elab_loops_on() {
-            self.loop_stack.clear();
-            let mut chain: SmallVec<[Loop; 8]> = smallvec![];
-            let mut lp = self.loop_analysis.innermost_loop(block);
-            while let Some(l) = lp {
-                chain.push(l);
-                lp = self.loop_analysis.loop_parent(l);
-            }
-            for &l in chain.iter().rev() {
-                if self.loop_analysis.loop_header(l) == block {
-                    if let Some(idom) = idom {
-                        let e = LoopStackEntry {
-                            lp: l,
-                            hoist_block: idom,
-                            scope_depth: (self.value_to_elaborated_value.depth() - 1) as u32,
-                        };
-                        self.loop_entries.insert(l, e.clone());
-                        self.loop_stack.push(e);
-                    }
-                } else if let Some(e) = self.loop_entries.get(&l) {
-                    self.loop_stack.push(e.clone());
-                }
-            }
-            trace!("block {}: loop stack is {:?}", block, self.loop_stack);
-            self.cur_block = block;
-            return;
-        }
-
-        // Pop any loop levels we're no longer in.
-        while let Some(inner_loop) = self.loop_stack.last() {
-            if self.loop_analysis.is_in_loop(block, inner_loop.lp) {
-                break;
-            }
-            self.loop_stack.pop();
-        }
-
         // Note that if the *entry* block is a loop header, we will
         // not make note of the loop here because it will not have an
         // immediate dominator. We must disallow this case because we
@@ -769,7 +222,7 @@ impl<'a> Elaborator<'a> {
         // and loop depths will not match.
         if let Some(idom) = idom {
             if let Some(lp) = self.loop_analysis.is_loop_header(block) {
-                let e = LoopStackEntry {
+                self.loop_stack.push(LoopStackEntry {
                     lp,
                     // Any code hoisted out of this loop will have code
                     // placed in `idom`, and will have def mappings
@@ -777,37 +230,15 @@ impl<'a> Elaborator<'a> {
                     // level.
                     hoist_block: idom,
                     scope_depth: (self.value_to_elaborated_value.depth() - 1) as u32,
-                };
-                if elab_hot_on() || elab_keep_on() {
-                    self.loop_entries.insert(lp, e.clone());
-                }
-                self.loop_stack.push(e);
+                });
+
+                debug_assert_eq!(self.loop_stack_index[lp], NOT_ON_LOOP_STACK);
+                self.loop_stack_index[lp] = u32::try_from(self.loop_stack.len() - 1).unwrap();
+
                 trace!(
                     " -> loop header, pushing; depth now {}",
                     self.loop_stack.len()
                 );
-            } else if elab_hot_on()
-                && let Some(lp) = self.loop_analysis.innermost_loop(block)
-                && self.loop_stack.last().is_none_or(|e| e.lp != lp)
-                && !self.call_loops.contains(&lp)
-                && let Some(e) = self.loop_entries.get(&lp)
-                && self.loop_latches.get(&lp).is_some_and(|ls| {
-                    ls.iter().all(|&l| self.domtree.block_dominates(block, l))
-                })
-            {
-                // PLIRON_ELABHOT: the domtree preorder visited one of the
-                // loop's exit blocks before `block` and popped the loop
-                // (see the `PLIRON_ELABLOOPS=1` note above). `block` runs
-                // on every completed iteration of a call-free loop, so an
-                // invariant placed here costs an instruction per trip and
-                // a register either way: hoist as if the entry were still
-                // there. Blocks on conditional paths keep the popped
-                // stack — their invariants stay next to their use
-                // (`ELABLOOPS=1` hoists those too: pulldown-cmark +2.4%
-                // executed instructions). The header dominates `block`,
-                // so the hoist block's scope is still open.
-                self.loop_stack.push(e.clone());
-                trace!(" -> restored popped loop entry; depth now {}", self.loop_stack.len());
             }
         } else {
             debug_assert!(
@@ -816,9 +247,36 @@ impl<'a> Elaborator<'a> {
             );
         }
 
-        trace!("block {}: loop stack is {:?}", block, self.loop_stack);
+        self.active_loop_depth = self.find_active_loop_depth(block);
+
+        trace!(
+            "block {}: loop stack is {:?}, active depth {}",
+            block, self.loop_stack, self.active_loop_depth
+        );
 
         self.cur_block = block;
+    }
+
+    /// Find the active loop depth for a new block.
+    ///
+    /// Not every block dominated by a loop header is inside that loop: a block
+    /// that cannot reach the backedge, such as one that only traps or returns,
+    /// is dominated by the header but is not a member of the natural loop. This
+    /// function finds how much of the loop stack actually contains this block;
+    /// the rest is not available to hoist out of.
+    ///
+    /// Returns `depth` where every loop in `self.loop_stack[..depth]` contains
+    /// `block`.
+    fn find_active_loop_depth(&self, block: Block) -> usize {
+        let mut lp = self.loop_analysis.innermost_loop(block);
+        while let Some(l) = lp {
+            let index = self.loop_stack_index[l];
+            if index != NOT_ON_LOOP_STACK {
+                return index as usize + 1;
+            }
+            lp = self.loop_analysis.loop_parent(l);
+        }
+        0
     }
 
     fn topo_sorted_values(&self) -> Vec<Value> {
@@ -1018,8 +476,6 @@ impl<'a> Elaborator<'a> {
         remat_values: &FxHashSet<Value>,
         func: &mut Function,
         remat_copies: &mut FxHashMap<(Block, Value), Value>,
-        loop_analysis: &LoopAnalysis,
-        call_loops: &FxHashSet<Loop>,
         insert_block: Block,
         before: Inst,
         arg: &mut ElaboratedValue,
@@ -1032,84 +488,6 @@ impl<'a> Elaborator<'a> {
         // currently rematerialized. Right now we don't do this, to
         // avoid the need for another fixpoint loop here.
         if arg.in_block != insert_block && remat_values.contains(&arg.value) {
-            // PLIRON: never remat into a deeper loop — the clone
-            // executes once per iteration, strictly more often than
-            // the def, so it loses to keeping the value in a vreg no
-            // matter how cheap the materialization (a radix constant
-            // deduped above the word loop got re-sunk into every
-            // per-digit block).
-            //
-            // PLIRON_REMATCALL=1: both loop rules give way when the use's
-            // loop contains a call — an extra cheap op per iteration next
-            // to a call beats the value's trip across it.
-            //
-            // PLIRON_ELABKEEP_C2: the exception prices a one-instruction
-            // remat against a one-instruction reload. A constant needing
-            // two or more instructions (a bit-test mask's `movz`+`movk`)
-            // costs more per iteration rematerialized than reloaded, so
-            // the loop rules apply to it even in a calling loop.
-            let expensive_const = elab_keep_c2_on()
-                && func
-                    .dfg
-                    .value_def(arg.value)
-                    .inst()
-                    .is_some_and(|d| const_cost(func, d) >= 2);
-            let callful = !expensive_const
-                && loop_analysis
-                    .innermost_loop(insert_block)
-                    .is_some_and(|l| call_loops.contains(&l));
-            if !callful
-                && loop_analysis.loop_level(insert_block).level()
-                    > loop_analysis.loop_level(arg.in_block).level()
-            {
-                return false;
-            }
-            // PLIRON_REMATLOOP (default off; `=1` restores): remat into
-            // another block of the def's own loop. The def already runs
-            // every trip, so the copy is a second execution per iteration
-            // to shorten one live range (parse_only's `byte - '0'`
-            // recomputed past the digit test). Default-off: parse_only
-            // 1.14 → 1.05 with SELCHAIN/MULCARRY/STEPCMP; sieve layout-
-            // checked clean (2026-10-27-slow-kernels.md).
-            static REMATLOOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !callful
-                && !*REMATLOOP.get_or_init(|| {
-                    std::env::var("PLIRON_REMATLOOP").as_deref() == Ok("1")
-                })
-                && let Some(lp) = loop_analysis.innermost_loop(arg.in_block)
-                && loop_analysis.innermost_loop(insert_block) == Some(lp)
-            {
-                return false;
-            }
-            // PLIRON (default since 2026-11-13; `PLIRON_REMAT_CARRIED=1`
-            // restores the remat): no remat of a
-            // value its own block passes on as a branch argument. Remat
-            // pays when it lets the *result* die at the end of its block;
-            // a loop counter's step (`i + 1`, handed to the header) is
-            // live out regardless, so a clone on the exit edge only keeps
-            // the old `i` alive past the step. The two then overlap, the
-            // header's parameter cannot share a register with its
-            // argument, and every iteration pays a `mov` and a `b`
-            // (pulldown-cmark `scan_ch`: 8 instructions a trip, 6 without
-            // the clone).
-            static CARRIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*CARRIED.get_or_init(|| std::env::var("PLIRON_REMAT_CARRIED").as_deref() == Ok("1"))
-                && let Some(def) = func.dfg.value_def(arg.value).inst()
-                && !func.dfg.inst_args(def).is_empty()
-                && let Some(t) = func.layout.last_inst(arg.in_block)
-            {
-                let carried = func.dfg.insts[t]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                    .iter()
-                    .any(|bc| {
-                        bc.args(&func.dfg.value_lists).any(|a| {
-                            matches!(a, crate::ir::BlockArg::Value(v) if func.dfg.resolve_aliases(v) == arg.value)
-                        })
-                    });
-                if carried {
-                    return false;
-                }
-            }
             let new_value = match remat_copies.entry((insert_block, arg.value)) {
                 HashEntry::Occupied(o) => *o.get(),
                 HashEntry::Vacant(v) => {
@@ -1118,7 +496,6 @@ impl<'a> Elaborator<'a> {
                     let new_inst = func.dfg.clone_inst(inst);
                     func.layout.insert_inst(new_inst, before);
                     let new_result = func.dfg.inst_results(new_inst)[0];
-                    stats.renames.push((new_result, arg.value, true));
                     *v.insert(new_result)
                 }
             };
@@ -1242,20 +619,21 @@ impl<'a> Elaborator<'a> {
                     // placing too much register pressure on the entire
                     // function. This is modeled with the `.saturating_sub(1)`
                     // as the default if there's otherwise no maximum.
+                    let active_loop_depth = self.active_loop_depth;
                     let loop_hoist_level = arg_values
                         .iter()
                         .map(|&value| {
-                            // Find the outermost loop level at which
-                            // the value's defining block *is not* a
-                            // member. This is the loop-nest level
-                            // whose hoist-block we hoist to.
-                            let hoist_level = self
-                                .loop_stack
+                            // Find the outermost loop level whose
+                            // hoist-block this value is already
+                            // available at. This is the loop-nest
+                            // level whose hoist-block we hoist to.
+                            let hoist_level = self.loop_stack[..active_loop_depth]
                                 .iter()
                                 .position(|loop_entry| {
-                                    !self.loop_analysis.is_in_loop(value.in_block, loop_entry.lp)
+                                    self.domtree
+                                        .block_dominates(value.in_block, loop_entry.hoist_block)
                                 })
-                                .unwrap_or(self.loop_stack.len());
+                                .unwrap_or(active_loop_depth);
                             trace!(
                                 " -> arg: elab_value {:?} hoist level {:?}",
                                 value, hoist_level
@@ -1263,28 +641,10 @@ impl<'a> Elaborator<'a> {
                             hoist_level
                         })
                         .max()
-                        .unwrap_or(self.loop_stack.len().saturating_sub(1));
-                    // PLIRON_ELABLOOPS=2: a cheap op stops below the
-                    // innermost enclosing loop that has a call.
-                    let loop_hoist_level = if elab_loops_pressure()
-                        && loop_hoist_level < self.loop_stack.len()
-                        && cheap_to_recompute(self.func.dfg.insts[inst].opcode())
-                    {
-                        let mut k = self.loop_stack.len();
-                        while k > loop_hoist_level
-                            && !self.call_loops.contains(&self.loop_stack[k - 1].lp)
-                        {
-                            k -= 1;
-                        }
-                        k
-                    } else {
-                        loop_hoist_level
-                    };
+                        .unwrap_or(active_loop_depth.saturating_sub(1));
                     trace!(
                         " -> loop hoist level: {:?}; cur loop depth: {:?}, loop_stack: {:?}",
-                        loop_hoist_level,
-                        self.loop_stack.len(),
-                        self.loop_stack,
+                        loop_hoist_level, active_loop_depth, self.loop_stack,
                     );
 
                     // We know that this is a pure inst, because
@@ -1297,7 +657,7 @@ impl<'a> Elaborator<'a> {
                     // block *unless* we hoist above a loop when all
                     // args are loop-invariant (and this op is pure).
                     let (scope_depth, before, insert_block) = if loop_hoist_level
-                        == self.loop_stack.len()
+                        >= active_loop_depth
                     {
                         // Depends on some value at the current
                         // loop depth, or remat forces it here:
@@ -1321,29 +681,6 @@ impl<'a> Elaborator<'a> {
                         (data.scope_depth as usize, before, data.hoist_block)
                     };
 
-                    // PLIRON_ELABKEEP: not deeper than the pipeline had it.
-                    let (scope_depth, before, insert_block) = match Self::keep_out_of_loop(
-                        self.func,
-                        self.loop_analysis,
-                        self.orig_block,
-                        self.use_blocks,
-                        self.loop_insts,
-                        &self.loop_entries,
-                        inst,
-                        insert_block,
-                        arg_values,
-                        wide_const(self.func, inst).then(|| self.func.dfg.first_result(inst)),
-                        elab_keep_c2_on() && const_cost(self.func, inst) >= 2,
-                        keep_sym_inst(self.func, inst),
-                    ) {
-                        Some(e) => {
-                            self.stats.elaborate_licm_hoist += 1;
-                            let before = self.func.layout.last_inst(e.hoist_block).unwrap();
-                            (e.scope_depth as usize, before, e.hoist_block)
-                        }
-                        None => (scope_depth, before, insert_block),
-                    };
-
                     trace!(
                         " -> decided to place: before {} insert_block {}",
                         before, insert_block
@@ -1360,8 +697,6 @@ impl<'a> Elaborator<'a> {
                             &self.remat_values,
                             &mut self.func,
                             &mut self.remat_copies,
-                            self.loop_analysis,
-                            &self.call_loops,
                             insert_block,
                             before,
                             arg_value,
@@ -1412,7 +747,6 @@ impl<'a> Elaborator<'a> {
                                 scope_depth,
                             );
 
-                            self.stats.renames.push((new_result, result, true));
                             self.value_to_best_value[new_result] = best_result;
 
                             trace!(
@@ -1510,8 +844,6 @@ impl<'a> Elaborator<'a> {
                     &self.remat_values,
                     &mut self.func,
                     &mut self.remat_copies,
-                    self.loop_analysis,
-                    &self.call_loops,
                     block,
                     inst,
                     &mut new_arg,
@@ -1556,7 +888,9 @@ impl<'a> Elaborator<'a> {
         while let Some(top) = self.block_stack.pop() {
             match top {
                 BlockStackEntry::Elaborate { block, idom } => {
-                    self.block_stack.push(BlockStackEntry::Pop);
+                    self.block_stack.push(BlockStackEntry::Pop {
+                        loop_depth: self.loop_stack.len(),
+                    });
                     self.value_to_elaborated_value.increment_depth();
 
                     self.elaborate_block(&mut elab_values, idom, block);
@@ -1577,8 +911,12 @@ impl<'a> Elaborator<'a> {
                     // we can't `.rev()` above.)
                     self.block_stack[block_stack_end..].reverse();
                 }
-                BlockStackEntry::Pop => {
+                BlockStackEntry::Pop { loop_depth } => {
                     self.value_to_elaborated_value.decrement_depth();
+                    for entry in &self.loop_stack[loop_depth..] {
+                        self.loop_stack_index[entry.lp] = NOT_ON_LOOP_STACK;
+                    }
+                    self.loop_stack.truncate(loop_depth);
                 }
             }
         }

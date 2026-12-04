@@ -37,11 +37,15 @@ pub enum CallConv {
     AppleAarch64,
     /// Specialized convention for the probestack function.
     Probestack,
-    /// The winch calling convention, not ABI-stable.
+    /// Internal calling convention for Winch-generated functions.
+    /// Cranelift-generated trampolines use the same convention to
+    /// interoperate with them. This convention is not ABI-stable.
     ///
-    /// The main difference to SystemV is that the winch calling convention
-    /// defines no callee-save registers, and restricts the number of return
-    /// registers to one integer, and one floating point.
+    /// Callees reclaim their aligned incoming stack-argument area
+    /// before returning.
+    ///
+    /// Only the last result is returned in a register; any preceding
+    /// results are written to the return area in memory.
     Winch,
     /// Calling convention optimized for callsite efficiency, at the
     /// cost of the callee. It does so by not clobbering any
@@ -88,12 +92,6 @@ impl CallConv {
     pub fn supports_tail_calls(&self) -> bool {
         match self {
             CallConv::Tail => true,
-            // PLIRON: sibling calls (`PLIRON_SIBCALL`, default on): the platform ABIs
-            // of aarch64 may `return_call` a callee with no stack
-            // arguments from a function with none (`pliron-clif-opt`'s
-            // `sibcall` step guarantees both; nothing in the backend
-            // checks it).
-            CallConv::SystemV | CallConv::AppleAarch64 => pliron_sibcall(),
             _ => false,
         }
     }
@@ -106,11 +104,6 @@ impl CallConv {
             | CallConv::Winch
             | CallConv::PreserveAll
             | CallConv::AppleAarch64 => true,
-            // PLIRON: `try_call` to a Windows fastcall callee (`PLIRON_SEH`,
-            // rustc_codegen_pliron's real SEH catch). No payload registers:
-            // the SEH personality passes the exception through memory, and
-            // `RtlUnwindEx` restores the nonvolatile registers at the pad.
-            CallConv::WindowsFastcall => true,
             _ => false,
         }
     }
@@ -170,11 +163,4 @@ impl str::FromStr for CallConv {
             _ => Err(()),
         }
     }
-}
-
-/// PLIRON: `PLIRON_SIBCALL` (default on, `=0` off) — platform-ABI
-/// functions may `return_call` (see [`CallConv::supports_tail_calls`]).
-pub fn pliron_sibcall() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_SIBCALL").as_deref() != Ok("0"))
 }
