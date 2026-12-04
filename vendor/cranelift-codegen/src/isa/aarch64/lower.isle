@@ -1833,10 +1833,15 @@
       (extend x false (ty_bits in) (ty_bits out)))
 
 ;; PLIRON: `icmp`/`fcmp` materialize as `cset`/`fcset`, which already write a
-;; full-width 0/1 — re-extending that result is a dead instruction.
-(rule uextend_icmp 0 (lower (uextend (fits_in_64 _) x @ (icmp _ _ _ _)))
+;; full-width 0/1 — re-extending that result is a dead instruction. When the
+;; compare is transitively multi-use, prefer that shared materialization over
+;; upstream's direct lowering below: the use-state analysis otherwise treats
+;; the compare as non-unique and emits it once here and once at its own def.
+(rule uextend_icmp 2 (lower (uextend (fits_in_64 _) x @ (icmp _ _ _ _)))
+      (if-let true (value_has_multiple_uses x))
       (put_in_reg x))
-(rule uextend_fcmp 0 (lower (uextend (fits_in_64 _) x @ (fcmp _ _ _ _)))
+(rule uextend_fcmp 2 (lower (uextend (fits_in_64 _) x @ (fcmp _ _ _ _)))
+      (if-let true (value_has_multiple_uses x))
       (put_in_reg x))
 
 ;; PLIRON (`PLIRON_NARROWEXT=1`): any i8/i16 whose register is already
@@ -3472,13 +3477,16 @@
       (lse_atomic_cas addr src1 src2 ty flags))
 
 (attr rule lse_atomic_cas_i128 (tag atomics))
-(rule lse_atomic_cas_i128 2 (lower (and (use_lse)
+(rule lse_atomic_cas_i128 3 (lower (and (use_lse)
                   (atomic_cas $I128 (little_or_native_endian flags) addr expect replace)))
       (lse_atomic_cas_128 addr expect replace flags))
 
 (rule (lower (and (atomic_cas (valid_atomic_transaction ty) (little_or_native_endian flags) addr src1 src2)))
       (atomic_cas_loop addr src1 src2 ty flags))
 
+;; PLIRON: wasmtime PR #14475 i128 atomic CAS. The exclusive-load/store
+;; fallback is still needed when LSE is disabled; the LSE form above is the
+;; upstream-native caspal path.
 (rule 2 (lower (and (atomic_cas $I128 (little_or_native_endian flags) addr expect replace)))
       (atomic_cas_128_loop addr expect replace flags))
 
