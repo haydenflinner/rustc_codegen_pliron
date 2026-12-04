@@ -2349,8 +2349,8 @@ pub(crate) fn define(
         "#,
             &formats.unary,
         )
-        .operands_in(vec![Operand::new("x", iB)])
-        .operands_out(vec![Operand::new("a", iB)]),
+        .operands_in(&[Operand::new("x", iB)])
+        .operands_out(&[Operand::new("a", iB)]),
     );
 
     ig.push(
@@ -2989,8 +2989,8 @@ pub(crate) fn define(
             "#,
             &formats.binary,
         )
-        .operands_in(vec![Operand::new("x", I8x16), Operand::new("y", I8x16)])
-        .operands_out(vec![Operand::new("a", I64x2)]),
+        .operands_in(&[Operand::new("x", I8x16), Operand::new("y", I8x16)])
+        .operands_out(&[Operand::new("a", I64x2)]),
     );
 
     // PLIRON: pairwise integer dot products — the quantized-inference
@@ -3049,11 +3049,11 @@ pub(crate) fn define(
         "#,
             &formats.binary,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("x", I16xN),
             Operand::new("y", I16xN),
         ])
-        .operands_out(vec![Operand::new("a", &I16xN.merge_lanes())]),
+        .operands_out(&[Operand::new("a", &I16xN.merge_lanes())]),
     );
 
     ig.push(
@@ -3069,11 +3069,11 @@ pub(crate) fn define(
         "#,
             &formats.binary,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("x", I8xN),
             Operand::new("y", I8xN),
         ])
-        .operands_out(vec![Operand::new("a", &I8xN.merge_lanes())]),
+        .operands_out(&[Operand::new("a", &I8xN.merge_lanes())]),
     );
 
     ig.push(
@@ -3089,7 +3089,7 @@ pub(crate) fn define(
         "#,
             &formats.ternary,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("acc", I32xN),
             // x/y are free typevars: the 4x lane-count relation to acc
             // can't be expressed one derived level down, so lowering
@@ -3097,7 +3097,7 @@ pub(crate) fn define(
             Operand::new("x", I8xN),
             Operand::new("y", I8xN2),
         ])
-        .operands_out(vec![Operand::new("a", I32xN)]),
+        .operands_out(&[Operand::new("a", I32xN)]),
     );
 
     // PLIRON: runtime-index swizzles. `vswizzle` picks each result lane
@@ -3139,11 +3139,11 @@ pub(crate) fn define(
         "#,
             &formats.binary,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("x", PermVec),
             Operand::new("idx", IdxVec),
         ])
-        .operands_out(vec![Operand::new("a", PermVec)]),
+        .operands_out(&[Operand::new("a", PermVec)]),
     );
 
     // PLIRON: vector gather/scatter. `vgather` collects result lanes
@@ -3183,13 +3183,13 @@ pub(crate) fn define(
         "#,
             &formats.store,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("MemFlags", &imm.memflags),
             Operand::new("p", iAddr),
             Operand::new("idx", GatherIdx),
             Operand::new("Offset", &imm.offset32).with_doc("Byte offset from base address"),
         ])
-        .operands_out(vec![Operand::new("a", GatherVec)])
+        .operands_out(&[Operand::new("a", GatherVec)])
         .can_load(),
     );
 
@@ -3205,7 +3205,7 @@ pub(crate) fn define(
         "#,
             &formats.scatter,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("MemFlags", &imm.memflags),
             Operand::new("x", GatherVec),
             Operand::new("p", iAddr),
@@ -3227,12 +3227,12 @@ pub(crate) fn define(
         "#,
             &formats.ternary,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("x", PermVec),
             Operand::new("y", PermVec),
             Operand::new("idx", IdxVec),
         ])
-        .operands_out(vec![Operand::new("a", PermVec)]),
+        .operands_out(&[Operand::new("a", PermVec)]),
     );
 
     ig.push(
@@ -3346,8 +3346,8 @@ pub(crate) fn define(
         "#,
             &formats.unary,
         )
-        .operands_in(vec![Operand::new("x", &F32Vec.half_width())])
-        .operands_out(vec![Operand::new("a", F32Vec)]),
+        .operands_in(&[Operand::new("x", &F32Vec.half_width())])
+        .operands_out(&[Operand::new("a", F32Vec)]),
     );
 
     ig.push(
@@ -3358,8 +3358,8 @@ pub(crate) fn define(
         "#,
             &formats.unary,
         )
-        .operands_in(vec![Operand::new("x", &F16Vec.double_width())])
-        .operands_out(vec![Operand::new("a", F16Vec)]),
+        .operands_in(&[Operand::new("x", &F16Vec.double_width())])
+        .operands_out(&[Operand::new("a", F16Vec)]),
     );
 
     ig.push(
@@ -3370,8 +3370,8 @@ pub(crate) fn define(
         "#,
             &formats.unary,
         )
-        .operands_in(vec![Operand::new("x", &F32Vec.half_width())])
-        .operands_out(vec![Operand::new("a", F32Vec)]),
+        .operands_in(&[Operand::new("x", &F32Vec.half_width())])
+        .operands_out(&[Operand::new("a", F32Vec)]),
     );
 
     ig.push(
@@ -3382,8 +3382,8 @@ pub(crate) fn define(
         "#,
             &formats.unary,
         )
-        .operands_in(vec![Operand::new("x", &F16Vec.double_width())])
-        .operands_out(vec![Operand::new("a", F16Vec)]),
+        .operands_in(&[Operand::new("x", &F16Vec.double_width())])
+        .operands_out(&[Operand::new("a", F16Vec)]),
     );
 
     for (name, half) in [("fvpromote_f16_lo", "low"), ("fvpromote_f16_hi", "high")] {
@@ -3393,8 +3393,8 @@ pub(crate) fn define(
                 &format!("Convert the {half} half of the f16 lanes of `x` to f32 (exact)."),
                 &formats.unary,
             )
-            .operands_in(vec![Operand::new("x", &F32Vec.split_lanes())])
-            .operands_out(vec![Operand::new("a", F32Vec)]),
+            .operands_in(&[Operand::new("x", &F32Vec.split_lanes())])
+            .operands_out(&[Operand::new("a", F32Vec)]),
         );
     }
 
@@ -3407,8 +3407,8 @@ pub(crate) fn define(
         "#,
             &formats.binary,
         )
-        .operands_in(vec![Operand::new("x", F32Vec), Operand::new("y", F32Vec)])
-        .operands_out(vec![Operand::new("a", &F32Vec.split_lanes())]),
+        .operands_in(&[Operand::new("x", F32Vec), Operand::new("y", F32Vec)])
+        .operands_out(&[Operand::new("a", &F32Vec.split_lanes())]),
     );
 
     let F64x2 = &TypeVar::new(
@@ -3839,10 +3839,10 @@ pub(crate) fn define(
         "#,
             &formats.unary,
         )
-        .operands_in(vec![
+        .operands_in(&[
             Operand::new("x", Any).with_doc("Value to make opaque"),
         ])
-        .operands_out(vec![
+        .operands_out(&[
             Operand::new("a", Any).with_doc("The same value, opaque to the optimizer"),
         ])
         .can_store()

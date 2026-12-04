@@ -340,6 +340,8 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         };
 
         is_all_zero.then_some(ty)
+    }
+
     /// PLIRON: remat is only profitable when the immediate encodes in a
     /// single instruction — `iconst.i64` can cost a `movz`+`movk` chain
     /// per use on aarch64, so rematerializing it inside a loop beats
