@@ -82,7 +82,7 @@ pub(crate) fn elab_keep_on() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP").as_deref() != Ok("0"))
 }
 
-/// PLIRON (`PLIRON_ELABKEEP_SYM`, opt-in `=1`): a zero-operand
+/// PLIRON (`PLIRON_ELABKEEP_SYM`, default on, `=0` off): a zero-operand
 /// `symbol_value`/`func_addr`/`tls_value` keeps the pipeline's out-of-loop
 /// placement too. Materializing one is an `adrp`+`add` at best and an
 /// `adrp`+GOT-load or a TLV sequence at worst — never a free remat, and
@@ -94,7 +94,7 @@ pub(crate) fn elab_keep_on() -> bool {
 /// lookup arm) through the GOT.
 pub(crate) fn elab_keep_sym_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("PLIRON_ELABKEEP_SYM").as_deref(), Ok("1") | Ok("2")))
+    *ON.get_or_init(|| !matches!(std::env::var("PLIRON_ELABKEEP_SYM").as_deref(), Ok("0")))
 }
 
 /// PLIRON: `PLIRON_ELABKEEP_SYM=2` keeps the vacuous pre-discrimination
