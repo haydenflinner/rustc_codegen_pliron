@@ -3005,14 +3005,14 @@ impl<I: VCodeInst> VCode<I> {
 
         static EPROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let eprof = *EPROF.get_or_init(|| std::env::var_os("PLIRON_EPROF").is_some());
-        let mut t_inst = std::time::Duration::ZERO;
-        let mut t_island = std::time::Duration::ZERO;
+        let t_inst = std::cell::Cell::new(std::time::Duration::ZERO);
+        let t_island = std::cell::Cell::new(std::time::Duration::ZERO);
         let mut t_allocs = std::time::Duration::ZERO;
         let mut t_loop = std::time::Duration::ZERO;
         let mut t_items = std::time::Duration::ZERO;
         let mut t_apply = std::time::Duration::ZERO;
         let mut t_fuse = std::time::Duration::ZERO;
-        let mut n_islands = 0u32;
+        let n_islands = std::cell::Cell::new(0u32);
 
         // PLIRON: `PLIRON_JT_NARROW` (default on; `=0` off) lets the ISA defer
         // jump tables to the end of the buffer (narrow entries,
@@ -3665,10 +3665,38 @@ impl<I: VCodeInst> VCode<I> {
             }
             assert_eq!(buffer.cur_offset(), new_offset);
 
-            let mut do_emit = |inst: &I,
-                           disasm: &mut String,
-                           buffer: &mut MachBuffer<I>,
-                           state: &mut I::State| {
+            // The buffer maintains its deadline invariant per-`MachInst`:
+            // after each instruction, ensure that the worst-case end of any
+            // island the buffer might emit lies before the soonest deadline,
+            // even after the next instruction.
+            //
+            // PLIRON: eprof counters live in `Cell`s so the closures stay
+            // non-`mut` while instrumenting (upstream 0.138 split `do_emit`
+            // into `emit_inst` + `emit_island_if_needed`; nested mutable
+            // closures could not also be called directly).
+            let emit_island_if_needed = |buffer: &mut MachBuffer<I>, state: &mut I::State| {
+                let lookahead = I::worst_case_size() + I::worst_case_island_growth();
+                if eprof {
+                    let ti = std::time::Instant::now();
+                    if buffer.island_needed(lookahead) {
+                        n_islands.set(n_islands.get() + 1);
+                        let jump_around = buffer.get_label();
+                        I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
+                        buffer.emit_island(0, state.ctrl_plane_mut());
+                        buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                    }
+                    t_island.set(t_island.get() + ti.elapsed());
+                } else if buffer.island_needed(lookahead) {
+                    let jump_around = buffer.get_label();
+                    I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
+                    buffer.emit_island(0, state.ctrl_plane_mut());
+                    buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                }
+            };
+            let emit_inst = |inst: &I,
+                             disasm: &mut String,
+                             buffer: &mut MachBuffer<I>,
+                             state: &mut I::State| {
                 // PLIRON FLAGDUP: keep the tracked flag state in sync for
                 // every inst funnelling through here — stream insts, RA
                 // edit moves/spills/reloads/remats, island jumps, and
@@ -3696,31 +3724,17 @@ impl<I: VCodeInst> VCode<I> {
                 if eprof {
                     let ti = std::time::Instant::now();
                     inst.emit(buffer, &self.emit_info, state);
-                    t_inst += ti.elapsed();
+                    t_inst.set(t_inst.get() + ti.elapsed());
                 } else {
                     inst.emit(buffer, &self.emit_info, state);
                 }
-                // The buffer maintains its deadline invariant per-`MachInst`:
-                // after each instruction, ensure that the worst-case end of
-                // any island the buffer might emit lies before the soonest
-                // deadline, even after the next instruction.
-                let lookahead = I::worst_case_size() + I::worst_case_island_growth();
-                if eprof {
-                    let ti = std::time::Instant::now();
-                    if buffer.island_needed(lookahead) {
-                        n_islands += 1;
-                        let jump_around = buffer.get_label();
-                        I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
-                        buffer.emit_island(0, state.ctrl_plane_mut());
-                        buffer.bind_label(jump_around, state.ctrl_plane_mut());
-                    }
-                    t_island += ti.elapsed();
-                } else if buffer.island_needed(lookahead) {
-                    let jump_around = buffer.get_label();
-                    I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
-                    buffer.emit_island(0, state.ctrl_plane_mut());
-                    buffer.bind_label(jump_around, state.ctrl_plane_mut());
-                }
+            };
+            let do_emit = |inst: &I,
+                           disasm: &mut String,
+                           buffer: &mut MachBuffer<I>,
+                           state: &mut I::State| {
+                emit_inst(inst, disasm, buffer, state);
+                emit_island_if_needed(buffer, state);
             };
 
             // Is this the first block? Emit the prologue directly if so.
@@ -5490,9 +5504,12 @@ impl<I: VCodeInst> VCode<I> {
                                 );
                             }
 
+                            // Place post-position tags at the instruction's
+                            // end, before any island that follows it.
                             if debug_tag_pos == MachDebugTagPos::Post {
                                 place_debug_tags(&self, debug_tag_pos, &mut buffer);
                             }
+                            emit_island_if_needed(&mut buffer, &mut state);
 
                             if let Some(stack_map_disasm) = stack_map_disasm {
                                 disasm.push_str(&stack_map_disasm);
@@ -5856,6 +5873,11 @@ impl<I: VCodeInst> VCode<I> {
             );
         }
         if eprof {
+            // PLIRON: the Cell counters (upstream 0.138 split-closure
+            // adaptation) print through plain shadow bindings.
+            let t_inst = t_inst.get();
+            let t_island = t_island.get();
+            let n_islands = n_islands.get();
             eprintln!(
                 "eprof frame={t_frame:?} loop={t_loop:?} items={t_items:?} apply={t_apply:?} fuse={t_fuse:?} inst={t_inst:?} allocs={t_allocs:?} island={t_island:?}({n_islands}) obr={t_obr:?} fin={t_fin:?} ep={ep_mem}/{ep_next}/{ep_dir}/{ep_fused} r2r={ep_r2r} mcp={mcp_dead} td={td_count} tdp={tdp} tda={tda}"
             );

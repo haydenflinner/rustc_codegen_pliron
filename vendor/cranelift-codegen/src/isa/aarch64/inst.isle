@@ -239,14 +239,6 @@
         (imm MoveWideConst)
         (size OperandSize))
 
-       ;; A sign- or zero-extend operation.
-       (Extend
-        (rd WritableReg)
-        (rn Reg)
-        (signed bool)
-        (from_bits u8)
-        (to_bits u8))
-
         ;; A bitfield move instruction, either UBFM or SBFM.
         ;; The BFM instruction is instead encoded as BitfieldMoveMod.
         (BitfieldMove
@@ -338,7 +330,6 @@
         (scratch1 WritableReg)
         (scratch2 WritableReg))
 
-       ;; PLIRON: 128-bit atomics ported from wasmtime PR #14475.
        ;; A synthetic insn, which is a 128-bit load-linked store-conditional loop, that has the
        ;; overall effect of atomically modifying a memory location in a particular way.  Because we
        ;; have no way to explain to the regalloc about earlyclobber registers, this instruction has
@@ -384,7 +375,6 @@
         (oldval WritableReg)
         (scratch WritableReg))
 
-       ;; PLIRON: 128-bit atomic CAS loop (wasmtime PR #14475).
        ;; Similar to AtomicRMW128Loop, a 128-bit compare-and-swap operation implemented using a load-linked
        ;; store-conditional loop, with acquire-release semantics.
        ;; Note that the operand conventions, although very similar to AtomicRMW128Loop, are different:
@@ -445,7 +435,6 @@
         (rn Reg)
         (flags MemFlagsData))
 
-       ;; PLIRON: 128-bit atomic load (wasmtime PR #14475).
        ;; Read 128 bits from address `rn` and put the lower and upper halves in `rt1` and `rt2`
        ;; respectively.
        ;; This instruction is sequentially consistent.
@@ -464,7 +453,6 @@
         (rn Reg)
         (flags MemFlagsData))
 
-       ;; PLIRON: 128-bit atomic store (wasmtime PR #14475).
        ;; Write 128 bits from `rt1` and `rt2` to address `rn`.
        ;; This instruction is sequentially consistent.
        (StoreRelease128
@@ -1160,7 +1148,15 @@
        ;; means that the internal codegen can't use these registers.
        (StackProbeLoop (start WritableReg)
                        (end Reg)
-                       (step Imm12))))
+                       (step Imm12))
+
+       ;; A load whose result is discarded; `context` is pinned to x0, `dst`
+       ;; to x9, and `next_load_ptr` to x10.
+       (InterruptPoll (dst WritableReg)
+                            (load_ptr Reg)
+                            (context Reg)
+                            (trap_code TrapCode)
+                            (next_load_ptr WritableReg))))
 
 (spec (MInst.AluRRImmLogic alu_op size rd rn imml)
       (provide
@@ -1351,7 +1347,6 @@
 
 ;; Leaves currently without specs: excluded from verification via todo.
 (attr MInst.Udf (tag TODO))
-(attr MInst.BitfieldMove (tag TODO))
 
 ;; An ALU operation. This can be paired with several instruction formats
 ;; below (see `Inst`) in any combination.
@@ -1865,10 +1860,11 @@
     (Abs)
     (Neg)
     (Sqrt)
+    (Cvt16To32)
     (Cvt32To64)
     (Cvt64To32)
     ;; PLIRON: half <-> single converts (fcvt s,h / fcvt h,s).
-    (Cvt16To32)
+    ;; (`Cvt16To32` is upstream since 0.138; only the narrowing half is pliron.)
     (Cvt32To16)
 ))
 
@@ -2437,6 +2433,13 @@
 (decl u8_into_uimm5 (u8) UImm5)
 (extern constructor u8_into_uimm5 u8_into_uimm5)
 
+(spec (u8_into_uimm6 n)
+      (provide (= result (extract 5 0 n)))
+      (require (bvult n #x40))
+)
+(decl u8_into_uimm6 (u8) UImm6)
+(extern constructor u8_into_uimm6 u8_into_uimm6)
+
 (spec (u8_into_imm12 n)
       (provide
             (not (:shift12 result))
@@ -2541,11 +2544,12 @@
 
 (spec (integral_ty ty)
       (provide (= result ty))
-      (match (or
-            (= (:bits result) 8)
-            (= (:bits result) 16)
-            (= (:bits result) 32)
-            (= (:bits result) 64))))
+      (match (= (:lanes result) 1)
+             (or
+                  (= (:bits result) 8)
+                  (= (:bits result) 16)
+                  (= (:bits result) 32)
+                  (= (:bits result) 64))))
 (decl integral_ty (Type) Type)
 (extern extractor integral_ty integral_ty)
 
@@ -2694,7 +2698,9 @@
 (decl writable_link_reg () WritableReg)
 (extern constructor writable_link_reg writable_link_reg)
 
-(spec (writable_zero_reg) (provide (= result #x00000000)))
+; The zero register is a write sink here: it is only used as the destination of
+; flag-setting instructions, so its value is not modeled.
+(spec (writable_zero_reg) (provide true))
 (decl writable_zero_reg () WritableReg)
 (extern constructor writable_zero_reg writable_zero_reg)
 
@@ -2813,6 +2819,14 @@
 (rule (fpu_cmp size rn rm)
       (ProducesFlags.ProducesFlagsSideEffect
        (MInst.FpuCmp size rn rm)))
+
+;; Half-precision conversions are available even without FEAT_FP16 arithmetic.
+(rule 1 (fpu_cmp (ScalarSize.Size16) rn rm)
+      (if-let false (use_fp16))
+      (ProducesFlags.ProducesFlagsSideEffect
+        (MInst.FpuCmp (ScalarSize.Size32)
+          (fpu_rr (FPUOp1.Cvt16To32) rn (ScalarSize.Size16))
+          (fpu_rr (FPUOp1.Cvt16To32) rm (ScalarSize.Size16)))))
 
 ;; Helper for emitting `MInst.VecLanes` instructions.
 (decl vec_lanes (VecLanesOp Reg VectorSize) Reg)
@@ -3202,18 +3216,42 @@
             (_ Unit (emit (MInst.FpuMoveFromVec dst rn idx size))))
         dst))
 
-;; Helper for emitting `MInst.Extend` instructions.
+;; Helper for emitting instructions that perform zero-/sign-extension.
 (attr extend (veri chain))
 (decl extend (Reg bool u8 u8) Reg)
-(rule (extend rn signed from_bits to_bits)
+(rule extend_mov 1 (extend rn false 32 64)
       (let ((dst WritableReg (temp_writable_reg $I64))
-            (_ Unit (emit (MInst.Extend dst rn signed from_bits to_bits))))
+            (_ Unit (emit (MInst.Mov (OperandSize.Size32) dst rn))))
         dst))
+(rule extend_bfm 0 (extend rn signed from_bits to_bits)
+      (let ((dst WritableReg (temp_writable_reg $I64))
+            (size OperandSize (extend_bfm_size signed to_bits))
+            (bfm_op BfmOp (extend_bfm_op signed))
+            (immr UImm6 (u8_into_uimm6 0))
+            (imms UImm6 (u8_into_uimm6 (u8_sub from_bits 1)))
+            (_ Unit (emit (MInst.BitfieldMove size bfm_op dst rn immr imms))))
+        dst))
+
+;; Helper for `extend` to select the BFM operation
+(attr extend_bfm_op (veri chain))
+(decl extend_bfm_op (bool) BfmOp)
+(rule (extend_bfm_op true) (BfmOp.SBfm))
+(rule (extend_bfm_op false) (BfmOp.UBfm))
+
+;; Helper for `extend` to select the operand size
+(attr extend_bfm_size (veri chain))
+(decl extend_bfm_size (bool u8) OperandSize)
+(attr rule extend_bfm_size_64 (veri priority))
+(rule extend_bfm_size_64 1 (extend_bfm_size true 64) (OperandSize.Size64))
+(rule 0 (extend_bfm_size _ _) (OperandSize.Size32))
 
 ;; Helper for emitting `MInst.BitfieldMove` instructions.
 (attr bitfield_move (veri chain))
 (decl bitfield_move (Type BfmOp Reg UImm6 UImm6) Reg)
-(rule (bitfield_move ty bfm_op rn immr imms)
+;; TODO: `MInst.BitfieldMove`'s generated spec only covers the extend
+;; immediates, so the general `sbfm`/`ubfm` rules can't verify yet.
+(attr rule bitfield_move_inst (tag TODO))
+(rule bitfield_move_inst (bitfield_move ty bfm_op rn immr imms)
       (let ((dst WritableReg (temp_writable_reg ty))
             (_ Unit (emit (MInst.BitfieldMove (operand_size ty) bfm_op dst rn immr imms))))
         dst))
@@ -3247,7 +3285,6 @@
             (_ Unit (emit (MInst.LoadAcquire ty dst addr flags))))
         dst))
 
-;; PLIRON: helper for the wasmtime PR #14475 128-bit atomic load.
 ;; Helper for emitting `MInst.LoadAcquire128` instructions.
 (decl load_acquire_128 (MemFlagsData Reg) ValueRegs)
 (rule (load_acquire_128 flags addr)
@@ -3262,7 +3299,6 @@
 (rule (store_release ty flags src addr)
       (SideEffectNoResult.Inst (MInst.StoreRelease ty src addr flags)))
 
-;; PLIRON: helper for the wasmtime PR #14475 128-bit atomic store.
 ;; Helper for emitting `MInst.StoreRelease128` instructions.
 (decl store_release_128 (MemFlagsData ValueRegs Reg) SideEffectNoResult)
 (rule (store_release_128 flags src addr)
@@ -4304,21 +4340,22 @@
 (attr trap_if_div_overflow (veri chain))
 (decl trap_if_div_overflow (Type Reg Reg Reg) Reg)
 (rule (trap_if_div_overflow ty xcheck x y)
-      (let (
-          ;; Check RHS is -1.
-          (_ Unit (emit (MInst.AluRRImm12 (ALUOp.AddS) (operand_size ty) (writable_zero_reg) y (u8_into_imm12 1))))
-
-          ;; Check LHS is min_value, by subtracting 1 from the possibly-shifted
-          ;; value and branching if there is overflow.
-          (_ Unit (emit (MInst.CCmpImm (size_from_ty ty)
-                                       xcheck
-                                       (u8_into_uimm5 1)
-                                       (nzcv false false false false)
-                                       (Cond.Eq))))
-          (_ Unit (emit (MInst.TrapIf (cond_br_cond (Cond.Vs))
-                                      (trap_code_integer_overflow))))
-        )
-        x))
+      ;; Check RHS is -1, then check LHS is min_value by subtracting 1 from the
+      ;; possibly-shifted value, and trap if there is overflow.
+      ;; The checks are chained through the flags, so the trap is conditioned on both.
+      ;; The trap defines no register: `x` is passed through unchanged.
+      (with_flags_reg
+        (ProducesFlags.ProducesFlagsTwiceSideEffect
+          (MInst.AluRRImm12 (ALUOp.AddS) (operand_size ty) (writable_zero_reg) y (u8_into_imm12 1))
+          (MInst.CCmpImm (size_from_ty ty)
+                         xcheck
+                         (u8_into_uimm5 1)
+                         (nzcv false false false false)
+                         (Cond.Eq)))
+        (ConsumesFlags.ConsumesFlagsReturnsReg
+          (MInst.TrapIf (cond_br_cond (Cond.Vs))
+                        (trap_code_integer_overflow))
+          x)))
 
 ;; PLIRON (`PLIRON_UNCHECKDIV=1`): see `trap_if_zero_divisor` above — MIR's
 ;; Assert already rejects INT_MIN/-1, so the ccmp/vs trap is dead.
@@ -4536,8 +4573,8 @@
 
 (rule 3
       (amode ty (stack_addr _ slot offset1) offset2)
-      (AMode.SlotOffset
-       (abi_stackslot_offset_into_slot_region slot offset1 offset2)))
+      (if-let slot_offset (abi_stackslot_offset_into_slot_region slot offset1 offset2))
+      (AMode.SlotOffset slot_offset))
 
 (attr amode_no_more_iconst (veri chain))
 (decl amode_no_more_iconst (Type Value i32) AMode)
@@ -5069,7 +5106,6 @@
             (_ Unit (emit (MInst.AtomicRMWLoop ty op flags addr operand dst scratch1 scratch2))))
         dst))
 
-;; PLIRON: helper for the wasmtime PR #14475 128-bit atomic RMW loop.
 ;; Helper for emitting `MInst.AtomicRMW128Loop` instructions.
 ;; - Make sure that both args are in virtual regs, since in effect
 ;; we have to do a parallel copy to get them safely to the AtomicRMW input
@@ -5108,7 +5144,6 @@
             (_ Unit (emit (MInst.AtomicCASLoop ty flags addr expect replace dst scratch))))
         dst))
 
-;; PLIRON: helper for the wasmtime PR #14475 128-bit atomic CAS loop.
 ;; Helper for emitting `MInst.AtomicCASLoop` instructions.
 ;; This is very similar to, but not identical to, the AtomicRmw case.
 ;; Make sure that all three args are in virtual regs.  See corresponding comment
@@ -6752,6 +6787,7 @@
 (attr f16const (tag TODO))
 (attr fcvt_to_uint_sat (tag TODO))
 (attr get_return_address (tag TODO))
+(attr interrupt_poll (tag TODO))
 (attr lower_bmask (tag TODO))
 (attr nop (tag TODO))
 (attr invalid_reg (tag TODO))
@@ -6766,7 +6802,41 @@
 (attr uadd_overflow (tag TODO))
 (attr usub_overflow (tag TODO))
 (attr vhigh_bits (tag TODO))
-(attr with_flags (tag TODO))
+;; `with_flags` is verified by its spec, but its rules are not: `ProducesFlags` and
+;; `ConsumesFlags` are modeled as structs, so the rules cannot match on their
+;; variants.
+(attr rule with_flags_paired_results (tag TODO))
+(attr rule with_flags_producer_result_only (tag TODO))
+(attr rule with_flags_producer_result_only_noop (tag TODO))
+(attr rule with_flags_producer_reg_noop (tag TODO))
+(attr rule with_flags_consumer_reg (tag TODO))
+(attr rule with_flags_opportunistic_def_consumer_reg (tag TODO))
+(attr rule with_flags_consumer_twice (tag TODO))
+(attr rule with_flags_opportunistic_def_consumer_twice (tag TODO))
+(attr rule with_flags_consumer_four (tag TODO))
+(attr rule with_flags_opportunistic_def_consumer_four (tag TODO))
+(attr rule with_flags_opportunistic_def2_consumer_reg (tag TODO))
+(attr rule with_flags_opportunistic_def2_consumer_twice (tag TODO))
+(attr rule with_flags_opportunistic_def2_consumer_four (tag TODO))
+(attr rule with_flags_producer_twice_reg (tag TODO))
+(attr rule with_flags_producer_twice_consumer_twice (tag TODO))
+(attr rule with_flags_producer_twice_consumer_four (tag TODO))
+;; Terms without specs, used by flag-consuming lowerings.
+(attr first_result (tag TODO))
+(attr fpu_csel (tag TODO))
+(attr ConsumesFlags.ConsumesFlagsTwiceReturnsValueRegs (tag TODO))
+(attr vany_true (tag TODO))
+(attr ashr_from_u64 (tag TODO))
+;; The lowerings below fail verification, or reach terms that do not have a spec
+;; yet. Previously they were excluded as a side effect of `with_flags` being
+;; `TODO`.
+(attr rule uextend_icmp_int (tag TODO))
+(attr rule icmp_int (tag TODO))
+(attr rule umul_overflow_fits_in_16 (tag TODO))
+(attr rule umul_overflow_i32 (tag TODO))
+(attr rule umul_overflow_i64 (tag TODO))
+(attr rule smul_overflow_fits_in_16 (tag TODO))
+(attr rule smul_overflow_i32 (tag TODO))
 (attr get_exception_handler_address (tag TODO))
 (attr lo_reg (tag TODO))
 (attr produces_flags_ignore (tag TODO))

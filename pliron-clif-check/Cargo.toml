@@ -12,10 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 pliron-clif-opt = { path = "../pliron-clif-opt" }
-cranelift-codegen = { version = "=0.137.3", default-features = false, features = ["std", "host-arch"] }
+cranelift-codegen = { version = "=0.138.0", default-features = false, features = ["std", "host-arch"] }
 regalloc2 = "0.15.2"
-cranelift-module = "=0.137.3"
-cranelift-reader = "=0.137.3"
+cranelift-module = "=0.138.0"
+cranelift-reader = "=0.138.0"
 rustc-hash = "2"
 serde_json = "1"
 target-lexicon = "0.13"

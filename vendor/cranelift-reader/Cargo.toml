@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.97.0"
 name = "cranelift-reader"
-version = "0.137.3"
+version = "0.138.0"
 authors = ["The Cranelift Project Developers"]
 build = false
 autolib = false
@@ -38,7 +38,7 @@ features = ["std"]
 default-features = false
 
 [dependencies.cranelift-codegen]
-version = "0.137.3"
+version = "0.138.0"
 features = ["unwind"]
 default-features = false
 
@@ -51,7 +51,7 @@ version = "0.13.5"
 features = ["std"]
 
 [dev-dependencies.cranelift-codegen]
-version = "0.137.3"
+version = "0.138.0"
 features = [
     "unwind",
     "x86",

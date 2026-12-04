@@ -1482,6 +1482,7 @@ where
             assign(DataValue::V128(out))
         }
         Opcode::StackSwitch => unimplemented!("StackSwitch"),
+        Opcode::InterruptPoll => unimplemented!("InterruptPoll"),
 
         Opcode::TryCall => unimplemented!("TryCall"),
         Opcode::TryCallIndirect => unimplemented!("TryCallIndirect"),

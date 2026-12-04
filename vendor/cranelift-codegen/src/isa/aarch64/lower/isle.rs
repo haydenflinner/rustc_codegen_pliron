@@ -1665,7 +1665,6 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// This is target-word-size dependent.  And it excludes booleans and reftypes.
     fn valid_atomic_transaction(&mut self, ty: Type) -> Option<Type> {
         match ty {
-            // PLIRON: I128 is the wasmtime PR #14475 aarch64 atomics port.
             I8 | I16 | I32 | I64 | I128 => Some(ty),
             _ => None,
         }
@@ -1865,6 +1864,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
 
     fn u8_into_uimm5(&mut self, x: u8) -> UImm5 {
         UImm5::maybe_from_u8(x).unwrap()
+    }
+
+    fn u8_into_uimm6(&mut self, x: u8) -> UImm6 {
+        UImm6::maybe_from_u8(x).unwrap()
     }
 
     fn u8_into_imm12(&mut self, x: u8) -> Imm12 {
@@ -3005,5 +3008,217 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
 
     fn is_pic(&mut self) -> bool {
         self.backend.flags.is_pic()
+    }
+}
+#[cfg(test)]
+mod immsynth_tests {
+    use super::*;
+
+    /// The movz/movn/movk baseline length for a normalized value, with
+    /// logical-immediate synthesis disabled: what upstream cranelift would
+    /// have emitted. The invariant of the whole transform is that no plan is
+    /// ever longer than this.
+    fn baseline_len(value: u64, size: OperandSize) -> usize {
+        movwide_plan(value, size).len()
+    }
+
+    fn check(value: u64, size: OperandSize) -> Vec<SynthStep> {
+        let plan = synth_plan(value, size);
+        assert!(
+            !plan.is_empty(),
+            "empty plan for {value:#x} ({size:?})"
+        );
+        assert_eq!(
+            value,
+            eval_synth_steps(&plan),
+            "plan for {value:#018x} ({size:?}) does not reproduce the value: {plan:?}"
+        );
+        assert!(
+            plan.len() <= baseline_len(value, size),
+            "plan for {value:#018x} ({size:?}) is longer than the movz/movn/movk baseline: {plan:?}"
+        );
+        plan
+    }
+
+    #[test]
+    fn serde_json_swar_constants() {
+        // The three constants of serde_json's skip_to_escape: LLVM
+        // materializes each in two instructions.
+        for value in [
+            0x5c5c5c5c5c5c5c5cu64,
+            0xfefefefefefefeffu64,
+            0xdfdfdfdfdfdfdfe0u64,
+        ] {
+            let plan = check(value, OperandSize::Size64);
+            assert!(
+                plan.len() <= 2,
+                "serde constant {value:#018x} should materialize in <= 2 instructions, got {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_constants() {
+        // (value, maximum acceptable plan length)
+        let cases: &[(u64, usize)] = &[
+            // Exact logical immediates: one instruction.
+            (0x0101010101010101, 1),
+            (0x8080808080808080, 1),
+            (0x7f7f7f7f7f7f7f7f, 1),
+            (0x2222222222222222, 1),
+            (0xfefefefefefefefe, 1),
+            (0xdfdfdfdfdfdfdfdf, 1),
+            (0xfffffffffffffffe, 1),
+            (0x00000000ffffffff, 1),
+            // Two-instruction forms.
+            (0x5c5c5c5c5c5c5c5c, 2), // orr | orr
+            (0xfefefefefefefeff, 2), // orr + movk
+            (0xdfdfdfdfdfdfdfe0, 2), // orr + movk
+            // Repeated byte/halfword/deviating patterns must beat the
+            // four-instruction slice sequence.
+            (0x01010101010101ff, 2),
+            (0xdeadbeefdeadbeef, 3), // identical halves: movz/movk + orr-shift
+        ];
+        for &(value, max_len) in cases {
+            let plan = check(value, OperandSize::Size64);
+            assert!(
+                plan.len() <= max_len,
+                "{value:#018x}: expected <= {max_len} instructions, got {}: {plan:?}",
+                plan.len()
+            );
+        }
+    }
+
+    #[test]
+    fn small_constants_unaffected() {
+        for value in [
+            0u64,
+            1,
+            42,
+            0xffff,
+            0x10000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            0xffff_0000_0000,
+        ] {
+            let size = if value >> 32 == 0 {
+                OperandSize::Size32
+            } else {
+                OperandSize::Size64
+            };
+            let plan = check(value, size);
+            assert_eq!(
+                plan.len(),
+                baseline_len(value, size),
+                "small constant {value:#x} should keep the baseline sequence: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn random_u64_correctness_and_never_regress() {
+        // xorshift64* PRNG, deterministic seed.
+        let mut state = 0x243f6a8885a308d3u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545f4914f6cdd1d)
+        };
+        let mut improved = 0usize;
+        let mut total = 0usize;
+        for _ in 0..200_000 {
+            let value = next();
+            let size = if value >> 32 == 0 {
+                OperandSize::Size32
+            } else {
+                OperandSize::Size64
+            };
+            let plan = check(value, size);
+            total += 1;
+            if plan.len() < baseline_len(value, size) {
+                improved += 1;
+            }
+        }
+        // Random u64s almost never benefit; this is a regression-tripwire
+        // for pathological behavior rather than a target. It is fine for
+        // this to be zero.
+        let _ = improved;
+        let _ = total;
+    }
+
+    #[test]
+    fn structured_u64_correctness() {
+        // Patterned values: repeated bytes with deviations, runs, masks.
+        let mut tested = 0usize;
+        for byte in 0..=255u64 {
+            let rep = byte
+                .wrapping_mul(0x0101010101010101);
+            // The plain repetition.
+            if rep >> 32 != 0 {
+                check(rep, OperandSize::Size64);
+            } else {
+                check(rep, OperandSize::Size32);
+            }
+            tested += 1;
+            // Deviations in each byte position.
+            for pos in 0..8u32 {
+                let dev = rep ^ (0x5au64 << (pos * 8));
+                check(dev, OperandSize::Size64);
+                tested += 1;
+            }
+        }
+        // Contiguous runs of ones at every position and length.
+        for len in 1..64u32 {
+            for pos in 0..=(64 - len) {
+                let mask = if len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << len) - 1) << pos
+                };
+                check(mask, OperandSize::Size64);
+                check(!mask, OperandSize::Size64);
+                tested += 2;
+            }
+        }
+        // Random 32-bit values.
+        let mut state = 0xdeadbeefu64;
+        for _ in 0..20_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let value = state >> 32;
+            check(value, OperandSize::Size32);
+            tested += 1;
+        }
+        let _ = tested;
+    }
+
+    #[test]
+    fn exact_logical_immediates_single_instruction() {
+        // A selection of valid logical immediates of assorted element sizes:
+        // each must materialize in exactly one instruction.
+        for value in [
+            0xffu64,
+            0xff00,
+            0xffff,
+            0xffff0000ffff,
+            0x1111111111111111,
+            0x5555555555555555,
+            0x3333333333333333,
+            0xf0f0f0f0f0f0f0f0,
+            0xff000000000000ff,
+            0x8000000000000001,
+        ] {
+            let size = if value >> 32 == 0 {
+                OperandSize::Size32
+            } else {
+                OperandSize::Size64
+            };
+            let plan = check(value, size);
+            assert_eq!(
+                plan.len(),
+                1,
+                "logical immediate {value:#018x} should be one instruction: {plan:?}"
+            );
+        }
     }
 }

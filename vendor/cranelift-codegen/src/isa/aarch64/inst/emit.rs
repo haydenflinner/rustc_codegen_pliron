@@ -763,7 +763,6 @@ fn enc_ldaxr(ty: Type, rt: Writable<Reg>, rn: Reg) -> u32 {
         | machreg_to_gpr(rt.to_reg())
 }
 
-// PLIRON: exclusive-pair encoders for wasmtime PR #14475 i128 atomics.
 fn enc_ldaxp(ty: Type, rt: Writable<Reg>, rt2: Writable<Reg>, rn: Reg) -> u32 {
     let sz = match ty {
         I64 => 0b1,
@@ -1882,8 +1881,8 @@ impl MachInstEmit for Inst {
                 let size = OperandSize::from_ty(ty);
                 let sign_ext = match op {
                     AtomicRMWLoopOp::Smin | AtomicRMWLoopOp::Smax => match ty {
-                        I16 => Some((ExtendOp::SXTH, 16)),
-                        I8 => Some((ExtendOp::SXTB, 8)),
+                        I16 => Some(ExtendOp::SXTH),
+                        I8 => Some(ExtendOp::SXTB),
                         _ => None,
                     },
                     _ => None,
@@ -1897,16 +1896,8 @@ impl MachInstEmit for Inst {
                     _ => None,
                 };
                 // sxt{b|h} the loaded result if necessary.
-                if sign_ext.is_some() {
-                    let (_, from_bits) = sign_ext.unwrap();
-                    Inst::Extend {
-                        rd: x27wr,
-                        rn: x27,
-                        signed: true,
-                        from_bits,
-                        to_bits: size.bits(),
-                    }
-                    .emit(sink, emit_info, state);
+                if let Some(op) = sign_ext {
+                    Inst::gen_extend(x27wr, x27, op, size).emit(sink, emit_info, state);
                 }
 
                 match op {
@@ -1948,7 +1939,7 @@ impl MachInstEmit for Inst {
                             _ => unreachable!(),
                         };
 
-                        if let Some(extendop) = sign_ext.map(|(op, _)| op).or(zero_ext) {
+                        if let Some(extendop) = sign_ext.or(zero_ext) {
                             Inst::AluRRRExtend {
                                 alu_op: ALUOp::SubS,
                                 size,
@@ -2023,7 +2014,6 @@ impl MachInstEmit for Inst {
                 ));
                 sink.use_label_at_offset(br_offset, again_label, LabelUse::Branch19);
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic RMW loop.
             &Inst::AtomicRMW128Loop { op, flags, .. } => {
                 /* Emit this:
                      again:
@@ -2257,7 +2247,7 @@ impl MachInstEmit for Inst {
                 /* Emit this:
                     again:
                      ldaxr{,b,h} x/w27, [x25]
-                     cmp         x27, x/w26 uxt{b,h}
+                     cmp         x/w27, x/w26 uxt{b,h}
                      b.ne        out
                      stlxr{,b,h} w24, x/w28, [x25]
                      cbnz        x24, again
@@ -2288,14 +2278,20 @@ impl MachInstEmit for Inst {
                 // ldaxr x27, [x25]
                 sink.put4(enc_ldaxr(ty, x27wr, x25));
 
-                // The top 32-bits are zero-extended by the ldaxr so we don't
-                // have to use UXTW, just the x-form of the register.
-                let (bit21, extend_op) = match ty {
-                    I8 => (0b1, 0b000000),
-                    I16 => (0b1, 0b001000),
-                    _ => (0b0, 0b000000),
+                // The top 32-bits are zero-extended by the ldaxr so for I64
+                // we don't have to use UXTW, just the x-form of the
+                // register. I8/I16 use UXTB/UXTH to only compare their
+                // respective widths, and I32 uses the w-form of the
+                // register (`sf` cleared) to only compare the low 32 bits,
+                // since the expected value may have garbage in its upper
+                // 32 bits (e.g. left behind by an `ireduce`).
+                let (sf, bit21, extend_op) = match ty {
+                    I8 => (0b1, 0b1, 0b000000),
+                    I16 => (0b1, 0b1, 0b001000),
+                    I32 => (0b0, 0b0, 0b000000),
+                    _ => (0b1, 0b0, 0b000000),
                 };
-                let bits_31_21 = 0b111_01011_000 | bit21;
+                let bits_31_21 = (sf << 10) | 0b011_01011_000 | bit21;
                 // cmp x27, x26 (== subs xzr, x27, x26)
                 sink.put4(enc_arith_rrr(bits_31_21, extend_op, xzrwr, x27, x26));
 
@@ -2326,7 +2322,6 @@ impl MachInstEmit for Inst {
                 // out:
                 sink.bind_label(out_label, &mut state.ctrl_plane);
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic CAS loop.
             &Inst::AtomicCAS128Loop { flags, .. } => {
                 /* Emit this:
                     again:
@@ -2465,7 +2460,6 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_ldar(access_ty, rt, rn));
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic load.
             &Inst::LoadAcquire128 {
                 rt1,
                 rt2,
@@ -2512,7 +2506,6 @@ impl MachInstEmit for Inst {
 
                 sink.put4(enc_stlr(access_ty, rt, rn));
             }
-            // PLIRON: wasmtime PR #14475 128-bit atomic store.
             &Inst::StoreRelease128 {
                 rt1,
                 rt2,
@@ -2596,6 +2589,10 @@ impl MachInstEmit for Inst {
                     FPUOp1::Abs => 0b000_11110_00_1_000001_10000,
                     FPUOp1::Neg => 0b000_11110_00_1_000010_10000,
                     FPUOp1::Sqrt => 0b000_11110_00_1_000011_10000,
+                    FPUOp1::Cvt16To32 => {
+                        debug_assert_eq!(size, ScalarSize::Size16);
+                        0b000_11110_11_1_000100_10000
+                    }
                     FPUOp1::Cvt32To64 => {
                         debug_assert_eq!(size, ScalarSize::Size32);
                         0b000_11110_00_1_000101_10000
@@ -3742,57 +3739,6 @@ impl MachInstEmit for Inst {
             &Inst::MovFromNZCV { rd } => {
                 sink.put4(0xd53b4200 | machreg_to_gpr(rd.to_reg()));
             }
-            &Inst::Extend {
-                rd,
-                rn,
-                signed: false,
-                from_bits: 1,
-                to_bits,
-            } => {
-                assert!(to_bits <= 64);
-                // Reduce zero-extend-from-1-bit to:
-                // - and rd, rn, #1
-                // Note: This is special cased as UBFX may take more cycles
-                // than AND on smaller cores.
-                let imml = ImmLogic::maybe_from_u64(1, I32).unwrap();
-                Inst::AluRRImmLogic {
-                    alu_op: ALUOp::And,
-                    size: OperandSize::Size32,
-                    rd,
-                    rn,
-                    imml,
-                }
-                .emit(sink, emit_info, state);
-            }
-            &Inst::Extend {
-                rd,
-                rn,
-                signed: false,
-                from_bits: 32,
-                to_bits: 64,
-            } => {
-                let mov = Inst::Mov {
-                    size: OperandSize::Size32,
-                    rd,
-                    rm: rn,
-                };
-                mov.emit(sink, emit_info, state);
-            }
-            &Inst::Extend {
-                rd,
-                rn,
-                signed,
-                from_bits,
-                to_bits,
-            } => {
-                let (bfm_op, size) = if signed {
-                    (BfmOp::SBfm, OperandSize::from_bits(to_bits))
-                } else {
-                    (BfmOp::UBfm, OperandSize::Size32)
-                };
-                let opc = bfm_op.opc();
-                sink.put4(enc_bfm(opc, size, rd, rn, 0, from_bits - 1));
-            }
             &Inst::BitfieldMove {
                 size,
                 bfm_op,
@@ -3985,8 +3931,31 @@ impl MachInstEmit for Inst {
             &Inst::ReturnCallInd { ref info } => {
                 emit_return_call_common_sequence(sink, emit_info, state, info);
 
+                // Indirect tail calls must use x16 or x17 when BTI is enabled
+                // so that they are compatible with the callee's `BTI C`
+                // landing pad. Other registers are only accepted by `BTI J`,
+                // which is not a valid landing pad for a function entry.
+                //
+                // x16 is the spill-temp register, which by Cranelift
+                // convention we are allowed to use as a scratch register
+                // within one VCode inst, so this is safe.
+                let dest = if emit_info.isa_flags.use_bti() {
+                    let dest = xreg(16);
+                    if info.dest != dest {
+                        Inst::Mov {
+                            size: OperandSize::Size64,
+                            rd: writable_xreg(16),
+                            rm: info.dest,
+                        }
+                        .emit(sink, emit_info, state);
+                    }
+                    dest
+                } else {
+                    info.dest
+                };
+
                 Inst::IndirectBr {
-                    rn: info.dest,
+                    rn: dest,
                     targets: vec![],
                 }
                 .emit(sink, emit_info, state);
@@ -4720,6 +4689,31 @@ impl MachInstEmit for Inst {
                     .emit(sink, emit_info, state);
                 }
             }
+
+            &Inst::InterruptPoll {
+                dst,
+                load_ptr,
+                trap_code,
+                ..
+            } => {
+                // Record the address of the load in the trap table so a signal
+                // handler can later distinguish whether a segfault is its
+                // fault.
+                sink.add_trap(trap_code);
+
+                // Emit `ldr dst, [load_ptr]`. Reuse the `dst` address as the
+                // destination of the dead load, since we are clobbering it
+                // anyway.
+                Inst::ULoad64 {
+                    rd: dst,
+                    mem: AMode::UnsignedOffset {
+                        rn: load_ptr,
+                        uimm12: UImm12Scaled::zero(I64),
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+            }
         }
 
         let end_off = sink.cur_offset();
@@ -4964,7 +4958,6 @@ impl MachInstEmit for Inst {
                 | Inst::Mov { .. }
                 | Inst::MovWide { .. }
                 | Inst::MovK { .. }
-                | Inst::Extend { .. }
                 | Inst::BitfieldMove { .. }
                 | Inst::BitfieldMoveMod { .. }
                 | Inst::FpuMove32 { .. }
@@ -5359,7 +5352,6 @@ impl MachInstEmit for Inst {
             | Inst::Mov { .. }
             | Inst::MovWide { .. }
             | Inst::MovK { .. }
-            | Inst::Extend { .. }
             | Inst::BitfieldMove { .. }
             | Inst::BitfieldMoveMod { .. }
             | Inst::Nop0

@@ -1946,7 +1946,7 @@ impl<I: VCodeInst> MachBuffer<I> {
         });
     }
 
-    /// Add a patchable call record at the current offset The actual
+    /// Add a patchable call record at the current offset. The actual
     /// call is expected to have been emitted; the VCodeInst trait
     /// specifies how to NOP it out, and we carry that information to
     /// the finalized Machbuffer.
@@ -2140,6 +2140,11 @@ impl MachBufferFinalized {
     /// Get the list of trap records for this code.
     pub fn traps(&self) -> &[MachTrap] {
         &self.traps[..]
+    }
+
+    /// Get the unwind instructions and their code offsets for this code.
+    pub fn unwind_info(&self) -> &[(CodeOffset, UnwindInst)] {
+        &self.unwind_info[..]
     }
 
     /// Get the user stack map metadata for this code.

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.97.0"
 name = "cranelift-interpreter"
-version = "0.137.3"
+version = "0.138.0"
 authors = ["The Cranelift Project Developers"]
 build = false
 autolib = false
@@ -34,12 +34,12 @@ name = "cranelift_interpreter"
 path = "src/lib.rs"
 
 [dependencies.cranelift-codegen]
-version = "0.137.3"
+version = "0.138.0"
 features = ["unwind"]
 default-features = false
 
 [dependencies.cranelift-entity]
-version = "0.137.3"
+version = "0.138.0"
 
 [dependencies.log]
 version = "0.4.28"
@@ -53,10 +53,10 @@ features = ["union"]
 version = "2.0.17"
 
 [dev-dependencies.cranelift-frontend]
-version = "0.137.3"
+version = "0.138.0"
 
 [dev-dependencies.cranelift-reader]
-version = "0.137.3"
+version = "0.138.0"
 
 [target.x86_64-pc-windows-gnu.dependencies.libm]
 version = "0.2.16"

@@ -8,10 +8,10 @@ license = "MIT OR Apache-2.0"
 ascent = { version = "0.8", default-features = false }
 pliron-cfg = { path = "../pliron-cfg" }
 pliron = { path = "../vendor/pliron", default-features = false, features = ["std"] }
-cranelift-codegen = { version = "=0.137.3", default-features = false, features = ["std", "incremental-cache"] }
-cranelift-module = "=0.137.3"
-cranelift-interpreter = "=0.137.3"
-cranelift-frontend = "=0.137.3"
+cranelift-codegen = { version = "=0.138.0", default-features = false, features = ["std", "incremental-cache"] }
+cranelift-module = "=0.138.0"
+cranelift-interpreter = "=0.138.0"
+cranelift-frontend = "=0.138.0"
 target-lexicon = "0.13"
 rustc-hash = "2"
 smallvec = "1"
@@ -23,5 +23,5 @@ sha2 = "0.11"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-cranelift-reader = "=0.137.3"
+cranelift-reader = "=0.138.0"
 libc = "0.2"

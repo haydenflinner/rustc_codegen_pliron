@@ -829,7 +829,7 @@
 (rule iabs_64 2 (lower (iabs $I64 x))
       (abs (OperandSize.Size64) x))
 
-(rule iabs_8_16_32 1 (lower (iabs (fits_in_32 ty) x))
+(rule iabs_8_16_32 1 (lower (iabs (fits_in_32 (ty_int ty)) x))
       (abs (OperandSize.Size32) (put_in_reg_sext32 x)))
 
 ; `rustc` implementation.
@@ -988,7 +988,7 @@
 
 ;;;; Rules for `fpromote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (fpromote $F64 x))
+(rule (lower (fpromote $F64 x @ (value_type $F32)))
       (fpu_rr (FPUOp1.Cvt32To64) x (ScalarSize.Size32)))
 
 ;; PLIRON: f16 -> f32 is `fcvt s, h`.
@@ -997,7 +997,7 @@
 
 ;;;; Rules for `fdemote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (fdemote $F32 x))
+(rule (lower (fdemote $F32 x @ (value_type $F64)))
       (fpu_rr (FPUOp1.Cvt64To32) x (ScalarSize.Size64)))
 
 ;; PLIRON: f32 -> f16 is `fcvt h, s`.
@@ -1349,7 +1349,7 @@
 ;;;; Rules for `ineg` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; `i64` and smaller.
-(rule ineg_base_case 1 (lower (ineg (fits_in_64 ty) x))
+(rule ineg_base_case 1 (lower (ineg (fits_in_64 (ty_int ty)) x))
       (sub ty (zero_reg) x))
 
 ;; `i128`
@@ -1359,10 +1359,7 @@
 ;; vectors.
 (rule (lower (ineg (ty_vec128 ty) x))
       (neg x (vector_size ty)))
-;; PLIRON: 64-bit integer vectors too (`neg` on `.8b/.4h/.2s`): slp
-;; builds `ineg.i32x2` and nothing matched it (brotli `FindBlocks` under
-;; a profile: "should be implemented in ISLE").
-(rule -1 (lower (ineg (ty_vec64_int ty) x))
+(rule -1 (lower (ineg (ty_vec64 ty) x))
       (neg x (vector_size ty)))
 
 ;;;; Rules for `imul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -1582,7 +1579,7 @@
 (rule smulhi_64 1 (lower (smulhi $I64 x y))
       (smulh $I64 x y))
 
-(rule smulhi_fits_in_32 (lower (smulhi (fits_in_32 ty) x y))
+(rule smulhi_fits_in_32 (lower (smulhi (fits_in_32 (ty_int ty)) x y))
       (let ((x64 Reg (put_in_reg_sext64 x))
             (y64 Reg (put_in_reg_sext64 y))
             (mul Reg (madd $I64 x64 y64 (zero_reg)))
@@ -1594,7 +1591,7 @@
 (rule umulhi_64 1 (lower (umulhi $I64 x y))
       (umulh $I64 x y))
 
-(rule umulhi_fits_in_32 (lower (umulhi (fits_in_32 ty) x y))
+(rule umulhi_fits_in_32 (lower (umulhi (fits_in_32 (ty_int ty)) x y))
       (let (
           (x64 Reg (put_in_reg_zext64 x))
           (y64 Reg (put_in_reg_zext64 y))
@@ -1869,10 +1866,9 @@
 ;;
 ;; This does not hold true for vector comparisons, which instead produce a
 ;; per-lane mask of either all ones or zeroes. rather than 0 or 1.
-(rule 1 (lower (uextend (fits_in_64 _) (icmp _ cond x @ (value_type (ty_int _)) y)))
+(rule uextend_icmp_int 1 (lower (uextend (fits_in_64 _) (icmp _ cond x @ (value_type (ty_int _)) y)))
       (lower_cond_result_bool (emit_icmp cond x y)))
 (rule 2 (lower (uextend (fits_in_64 _) (fcmp _ cond x @ (value_type $F16) y)))
-      (if-let true (use_fp16))
       (lower_cond_result_bool (emit_fcmp cond x y)))
 (rule 1 (lower (uextend (fits_in_64 _) (fcmp _ cond x @ (value_type $F32) y)))
       (lower_cond_result_bool (emit_fcmp cond x y)))
@@ -2146,13 +2142,13 @@
 ;; anything CLIF-wise and this should compile down to a `bor` operation. Leave
 ;; that edge case to the mid-end and only lower to `extr` here.
 (rule extr_32_or_64 5 (lower
-  (bor (ty_32_or_64 ty) (ishl _ x (u8_from_iconst xs)) (ushr _ y (u8_from_iconst ys))))
+  (bor (ty_32_or_64 (ty_int ty)) (ishl _ x (u8_from_iconst xs)) (ushr _ y (u8_from_iconst ys))))
   (if-let true (u64_eq (ty_bits ty) (u64_wrapping_add xs ys)))
   (if-let true (u64_gt xs 0))
   (if-let true (u64_gt ys 0))
   (a64_extr ty x y (imm_shift_from_u8 ys)))
 (rule extr_32_or_64_2 5 (lower
-  (bor (ty_32_or_64 ty) (ushr _ y (u8_from_iconst ys)) (ishl _ x (u8_from_iconst xs))))
+  (bor (ty_32_or_64 (ty_int ty)) (ushr _ y (u8_from_iconst ys)) (ishl _ x (u8_from_iconst xs))))
   (if-let true (u64_eq (ty_bits ty) (u64_wrapping_add xs ys)))
   (if-let true (u64_gt xs 0))
   (if-let true (u64_gt ys 0))
@@ -2456,7 +2452,7 @@
 ;;;; Rules for `ishl` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; Shift for i8/i16/i32.
-(rule ishl_fits_in_32 -1 (lower (ishl (fits_in_32 ty) x y))
+(rule ishl_fits_in_32 -1 (lower (ishl (fits_in_32 (ty_int ty)) x y))
       (do_shift (ALUOp.Lsl) ty x y))
 
 ;; Shift for i64.
@@ -2501,15 +2497,12 @@
         (sshl x shift size)))
 (rule -2 (lower (ishl (ty_vec128 ty) x (iconst _ (u64_from_imm64 n))))
         (ushl_vec_imm x (shift_masked_imm ty n) (vector_size ty)))
-;; PLIRON: 64-bit integer vectors (I8X8, I16X4, I32X2) take the same
-;; instructions on the `.8b/.4h/.2s` arrangements; upstream only matched
-;; 128-bit types and rejected zmij's `ushr.i32x2` outright.
-(rule -11 (lower (ishl (ty_vec64_int ty) x y))
+(rule -5 (lower (ishl (ty_vec64 ty) x y))
       (let ((size VectorSize (vector_size ty))
             (masked_shift_amt Reg (and_imm $I32 (lo_reg y) (shift_mask ty)))
             (shift Reg (vec_dup masked_shift_amt size)))
         (sshl x shift size)))
-(rule -10 (lower (ishl (ty_vec64_int ty) x (iconst _ (u64_from_imm64 n))))
+(rule -4 (lower (ishl (ty_vec64 ty) x (iconst _ (u64_from_imm64 n))))
         (ushl_vec_imm x (shift_masked_imm ty n) (vector_size ty)))
 
 (decl pure shift_masked_imm (Type u64) u8)
@@ -2559,7 +2552,7 @@
 ;;;; Rules for `ushr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; Shift for i8/i16/i32.
-(rule ushr_fits_in_32 -1 (lower (ushr (fits_in_32 ty) x y))
+(rule ushr_fits_in_32 -1 (lower (ushr (fits_in_32 (ty_int ty)) x y))
       (do_shift (ALUOp.Lsr) ty (put_in_reg_zext32 x) y))
 
 ;; PLIRON (`PLIRON_NARROWEXT` bit 32): a `ushr.i8/i16` on an already
@@ -2610,15 +2603,14 @@
 (rule -2 (lower (ushr (ty_vec128 ty) x (iconst _ (u64_from_imm64 n))))
           (if-let 0 (shift_masked_imm ty n))
           x)
-;; PLIRON: 64-bit integer vectors, as for `ishl`.
-(rule -12 (lower (ushr (ty_vec64_int ty) x y))
+(rule -7 (lower (ushr (ty_vec64 ty) x y))
       (let ((size VectorSize (vector_size ty))
             (masked_shift_amt Reg (and_imm $I32 (lo_reg y) (shift_mask ty)))
             (shift Reg (vec_dup (sub $I64 (zero_reg) masked_shift_amt) size)))
         (ushl x shift size)))
-(rule -11 (lower (ushr (ty_vec64_int ty) x (iconst _ (u64_from_imm64 n))))
+(rule -6 (lower (ushr (ty_vec64 ty) x (iconst _ (u64_from_imm64 n))))
          (ushr_vec_imm x (shift_masked_imm ty n) (vector_size ty)))
-(rule -10 (lower (ushr (ty_vec64_int ty) x (iconst _ (u64_from_imm64 n))))
+(rule -5 (lower (ushr (ty_vec64 ty) x (iconst _ (u64_from_imm64 n))))
           (if-let 0 (shift_masked_imm ty n))
           x)
 
@@ -2652,7 +2644,7 @@
 ;;;; Rules for `sshr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; Shift for i8/i16/i32.
-(rule sshr_fits_in_32 -4 (lower (sshr (fits_in_32 ty) x y))
+(rule sshr_fits_in_32 -4 (lower (sshr (fits_in_32 (ty_int ty)) x y))
       (do_shift (ALUOp.Asr) ty (put_in_reg_sext32 x) y))
 
 ;; Shift for i64.
@@ -2696,15 +2688,14 @@
 (rule -1 (lower (sshr (ty_vec128 ty) x (iconst _ (u64_from_imm64 n))))
           (if-let 0 (shift_masked_imm ty n))
           x)
-;; PLIRON: 64-bit integer vectors, as for `ishl`.
-(rule -12 (lower (sshr (ty_vec64_int ty) x y))
+(rule -7 (lower (sshr (ty_vec64 ty) x y))
       (let ((size VectorSize (vector_size ty))
             (masked_shift_amt Reg (and_imm $I32 (lo_reg y) (shift_mask ty)))
             (shift Reg (vec_dup (sub $I64 (zero_reg) masked_shift_amt) size)))
         (sshl x shift size)))
-(rule -11 (lower (sshr (ty_vec64_int ty) x (iconst _ (u64_from_imm64 n))))
+(rule -6 (lower (sshr (ty_vec64 ty) x (iconst _ (u64_from_imm64 n))))
           (sshr_vec_imm x (shift_masked_imm ty n) (vector_size ty)))
-(rule -10 (lower (sshr (ty_vec64_int ty) x (iconst _ (u64_from_imm64 n))))
+(rule -5 (lower (sshr (ty_vec64 ty) x (iconst _ (u64_from_imm64 n))))
           (if-let 0 (shift_masked_imm ty n))
           x)
 
@@ -3189,7 +3180,6 @@
           (value_reg (float_cmp_zero_swap cond rn vec_size))))
 
 (rule 5 (lower (fcmp _ cond x @ (value_type $F16) y))
-      (if-let true (use_fp16))
       (lower_cond_result_bool (emit_fcmp cond x y)))
 (rule 0 (lower (fcmp _ cond x @ (value_type $F32) y))
   (lower_cond_result_bool (emit_fcmp cond x y)))
@@ -3232,7 +3222,7 @@
         (rm Reg (put_in_reg y)))
    (vec_cmp rn rm in_ty cond)))
 
-(rule -2 (lower (icmp _ cond x @ (value_type (ty_int _)) y))
+(rule icmp_int -2 (lower (icmp _ cond x @ (value_type (ty_int _)) y))
   (lower_cond_result_bool (emit_icmp cond x y)))
 
 ;; Helper to put a `CondResult` into a general register.
@@ -3368,7 +3358,7 @@
 (rule (lower (splat ty (iconst _ (u64_from_imm64 n))))
       (splat_const n (vector_size ty)))
 
-(rule (lower (splat ty x @ (load _ (mem_flags_data flags) _ _)))
+(rule (lower (splat ty x @ (load _ (little_or_native_endian flags) _ _)))
       (if-let mem_op (is_sinkable_inst x))
       (let ((addr Reg (sink_load_into_addr (lane_type ty) mem_op)))
             (ld1r addr (vector_size ty) flags)))
@@ -3376,7 +3366,6 @@
 ;;;; Rules for `AtomicLoad` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 (rule (lower (atomic_load (valid_atomic_transaction ty) (little_or_native_endian flags) addr))
       (load_acquire ty flags addr))
-;; PLIRON: wasmtime PR #14475 i128 atomic load.
 ;; Lower 128-bit `atomic_load` through a special case
 (rule 1 (lower (atomic_load $I128 (little_or_native_endian flags) addr))
       (load_acquire_128 flags addr))
@@ -3386,7 +3375,6 @@
                 src @ (value_type (valid_atomic_transaction ty))
                 addr))
       (side_effect (store_release ty flags src addr)))
-;; PLIRON: wasmtime PR #14475 i128 atomic store.
 ;; Lower 128-bit `atomic_store` through a special case
 (rule 1 (lower (atomic_store (little_or_native_endian flags)
                 src @ (value_type $I128)
@@ -3447,7 +3435,6 @@
 (rule (lower (atomic_rmw (valid_atomic_transaction ty) (little_or_native_endian flags) (AtomicRmwOp.Xchg) addr src))
       (atomic_rmw_loop (AtomicRMWLoopOp.Xchg) addr src ty flags))
 
-;; PLIRON: wasmtime PR #14475 i128 atomic RMW loops.
 (rule 2 (lower (atomic_rmw $I128 (little_or_native_endian flags) (AtomicRmwOp.Add) addr src))
       (atomic_rmw_128_loop (AtomicRMWLoopOp.Add) addr src flags))
 (rule 2 (lower (atomic_rmw $I128 (little_or_native_endian flags) (AtomicRmwOp.Sub) addr src))
@@ -3590,6 +3577,21 @@
 
 (rule (lower (symbol_value _ (symbol_value_data extname dist offset)))
       (load_ext_name (box_external_name extname) offset dist))
+
+;;;; Rules for `interrupt_poll` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (interrupt_poll _ load_ptr context trap_code))
+      (let ((load_ptr Reg (put_in_reg load_ptr))
+            (context Reg (put_in_reg context))
+            (dst WritableReg (temp_writable_reg $I64))
+            (next_load_ptr WritableReg (temp_writable_reg $I64))
+            (_ Unit (emit (MInst.InterruptPoll
+                              dst
+                              load_ptr
+                              context
+                              trap_code
+                              next_load_ptr))))
+       (output_reg next_load_ptr)))
 
 ;;; Rules for `get_{frame,stack}_pointer` and `get_return_address` ;;;;;;;;;;;;;
 
@@ -4059,6 +4061,14 @@
 (rule (lower (stack_addr _ stack_slot offset))
       (compute_stack_addr stack_slot offset))
 
+;; An offset too large to fold into the stack slot's address computation is
+;; added separately.
+(rule 1 (lower (stack_addr _ stack_slot offset))
+      (if-let large_offset (abi_stackslot_large_offset stack_slot offset))
+      (add $I64
+           (compute_stack_addr stack_slot (i32_to_offset32 0))
+           (imm $I64 (ImmExtend.Sign) (i64_cast_unsigned large_offset))))
+
 ;;; Rules for `vhigh_bits` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; All three sequences use one integer temporary and two vector
@@ -4386,7 +4396,7 @@
 ;; mul out, a_ext, b_ext
 ;; cmp out, out, uxt{b,h}
 ;; cset of, ne
-(rule 1 (lower (umul_overflow (fits_in_16 ty) a b))
+(rule umul_overflow_fits_in_16 1 (lower (umul_overflow (fits_in_16 ty) a b))
        (let ((extend ExtendOp (lower_extend_op ty (ArgumentExtension.Uext)))
 
              (a_uext Reg (put_in_reg_zext32 a))
@@ -4402,7 +4412,7 @@
 ;; umull out, a, b
 ;; cmp out, out, uxtw
 ;; cset of, ne
-(rule 2 (lower (umul_overflow $I32 a b))
+(rule umul_overflow_i32 2 (lower (umul_overflow $I32 a b))
        (let (
              (out Reg (umaddl a b (zero_reg)))
              (out_of Reg (with_flags_reg
@@ -4416,7 +4426,7 @@
 ;; umulh tmp, a, b
 ;; cmp tmp, #0
 ;; cset of, ne
-(rule 2 (lower (umul_overflow $I64 a b))
+(rule umul_overflow_i64 2 (lower (umul_overflow $I64 a b))
        (let (
              (out Reg (madd $I64 a b (zero_reg)))
              (tmp Reg (umulh $I64 a b))
@@ -4450,7 +4460,7 @@
 ;; mul out, a_ext, b_ext
 ;; cmp out, out, sxt{b,h}
 ;; cset of, ne
-(rule 1 (lower (smul_overflow (fits_in_16 ty) a b))
+(rule smul_overflow_fits_in_16 1 (lower (smul_overflow (fits_in_16 ty) a b))
        (let ((extend ExtendOp (lower_extend_op ty (ArgumentExtension.Sext)))
 
              (a_sext Reg (put_in_reg_sext32 a))
@@ -4466,7 +4476,7 @@
 ;; smull out, a, b
 ;; cmp out, out, sxtw
 ;; cset of, ne
-(rule 2 (lower (smul_overflow $I32 a b))
+(rule smul_overflow_i32 2 (lower (smul_overflow $I32 a b))
        (let (
              (out Reg (smaddl a b (zero_reg)))
              (out_of Reg (with_flags_reg
