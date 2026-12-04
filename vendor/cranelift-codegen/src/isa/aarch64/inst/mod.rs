@@ -574,6 +574,30 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 collector.reg_fixed_def(scratch2, xreg(28));
             }
         }
+        // PLIRON: wasmtime PR #14475 128-bit atomic RMW operand pinning.
+        Inst::AtomicRMW128Loop {
+            op,
+            addr,
+            operand_lo,
+            operand_hi,
+            oldval_lo,
+            oldval_hi,
+            scratch1,
+            scratch2,
+            scratch3,
+            ..
+        } => {
+            collector.reg_fixed_use(addr, xreg(25));
+            collector.reg_fixed_use(operand_lo, xreg(26));
+            collector.reg_fixed_use(operand_hi, xreg(22));
+            collector.reg_fixed_def(oldval_lo, xreg(27));
+            collector.reg_fixed_def(oldval_hi, xreg(23));
+            collector.reg_fixed_def(scratch1, xreg(24));
+            if *op != AtomicRMWLoopOp::Xchg {
+                collector.reg_fixed_def(scratch2, xreg(28));
+                collector.reg_fixed_def(scratch3, xreg(21));
+            }
+        }
         Inst::AtomicRMW { rs, rt, rn, .. } => {
             collector.reg_use(rs);
             collector.reg_def(rt);
@@ -620,13 +644,63 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_fixed_def(oldval, xreg(27));
             collector.reg_fixed_def(scratch, xreg(24));
         }
+        // PLIRON: wasmtime PR #14475 128-bit atomic CAS operand pinning.
+        Inst::AtomicCAS128Loop {
+            addr,
+            expected_lo,
+            expected_hi,
+            replacement_lo,
+            replacement_hi,
+            oldval_lo,
+            oldval_hi,
+            scratch,
+            ..
+        } => {
+            collector.reg_fixed_use(addr, xreg(25));
+            collector.reg_fixed_use(expected_lo, xreg(26));
+            collector.reg_fixed_use(expected_hi, xreg(23));
+            collector.reg_fixed_use(replacement_lo, xreg(28));
+            collector.reg_fixed_use(replacement_hi, xreg(22));
+            collector.reg_fixed_def(oldval_lo, xreg(27));
+            collector.reg_fixed_def(oldval_hi, xreg(21));
+            collector.reg_fixed_def(scratch, xreg(24));
+        }
         Inst::LoadAcquire { rt, rn, .. } => {
             collector.reg_use(rn);
             collector.reg_def(rt);
         }
+        Inst::LoadAcquire128 {
+            rt1,
+            rt2,
+            rn,
+            scratch,
+            ..
+        } => {
+            collector.reg_use(rn);
+            // PLIRON: these registers are written to in a retry loop so
+            // their register assignment can't reuse `rn`; otherwise a failed
+            // store-back corrupts the address retried by the loop. (Matches
+            // current upstream's post-#14475 fix.)
+            collector.reg_early_def(rt1);
+            collector.reg_early_def(rt2);
+            collector.reg_early_def(scratch);
+        }
         Inst::StoreRelease { rt, rn, .. } => {
             collector.reg_use(rn);
             collector.reg_use(rt);
+        }
+        // PLIRON: wasmtime PR #14475 128-bit atomic store operands.
+        Inst::StoreRelease128 {
+            rt1,
+            rt2,
+            rn,
+            scratch,
+            ..
+        } => {
+            collector.reg_use(rn);
+            collector.reg_use(rt1);
+            collector.reg_use(rt2);
+            collector.reg_early_def(scratch);
         }
         Inst::Fence {} | Inst::Csdb {} => {}
         Inst::FpuMove32 { rd, rn } => {
@@ -2120,6 +2194,44 @@ impl Inst {
                     scratch2,
                 )
             }
+            // PLIRON: wasmtime PR #14475 pseudo-instruction printing.
+            &Inst::AtomicRMW128Loop {
+                op,
+                addr,
+                operand_lo,
+                operand_hi,
+                oldval_lo,
+                oldval_hi,
+                scratch1,
+                scratch2,
+                scratch3,
+                ..
+            } => {
+                let op = match op {
+                    AtomicRMWLoopOp::Add => "add",
+                    AtomicRMWLoopOp::Sub => "sub",
+                    AtomicRMWLoopOp::Eor => "eor",
+                    AtomicRMWLoopOp::Orr => "orr",
+                    AtomicRMWLoopOp::And => "and",
+                    AtomicRMWLoopOp::Nand => "nand",
+                    AtomicRMWLoopOp::Smin => "smin",
+                    AtomicRMWLoopOp::Smax => "smax",
+                    AtomicRMWLoopOp::Umin => "umin",
+                    AtomicRMWLoopOp::Umax => "umax",
+                    AtomicRMWLoopOp::Xchg => "xchg",
+                };
+                let addr = pretty_print_ireg(addr, OperandSize::Size64);
+                let operand_lo = pretty_print_ireg(operand_lo, OperandSize::Size64);
+                let operand_hi = pretty_print_ireg(operand_hi, OperandSize::Size64);
+                let oldval_lo = pretty_print_ireg(oldval_lo.to_reg(), OperandSize::Size64);
+                let oldval_hi = pretty_print_ireg(oldval_hi.to_reg(), OperandSize::Size64);
+                let scratch1 = pretty_print_ireg(scratch1.to_reg(), OperandSize::Size64);
+                let scratch2 = pretty_print_ireg(scratch2.to_reg(), OperandSize::Size64);
+                let scratch3 = pretty_print_ireg(scratch3.to_reg(), OperandSize::Size64);
+                format!(
+                    "atomic_rmw_128_loop_{op} addr={addr} operand_lo={operand_lo} operand_hi={operand_hi} oldval_lo={oldval_lo} oldval_hi={oldval_hi} scratch1={scratch1} scratch2={scratch2} scratch3={scratch3}",
+                )
+            }
             &Inst::AtomicCAS {
                 rd, rs, rt, rn, ty, ..
             } => {
@@ -2183,6 +2295,29 @@ impl Inst {
                     scratch,
                 )
             }
+            &Inst::AtomicCAS128Loop {
+                addr,
+                expected_lo,
+                expected_hi,
+                replacement_lo,
+                replacement_hi,
+                oldval_lo,
+                oldval_hi,
+                scratch,
+                ..
+            } => {
+                let addr = pretty_print_ireg(addr, OperandSize::Size64);
+                let expected_lo = pretty_print_ireg(expected_lo, OperandSize::Size64);
+                let expected_hi = pretty_print_ireg(expected_hi, OperandSize::Size64);
+                let replacement_lo = pretty_print_ireg(replacement_lo, OperandSize::Size64);
+                let replacement_hi = pretty_print_ireg(replacement_hi, OperandSize::Size64);
+                let oldval_lo = pretty_print_ireg(oldval_lo.to_reg(), OperandSize::Size64);
+                let oldval_hi = pretty_print_ireg(oldval_hi.to_reg(), OperandSize::Size64);
+                let scratch = pretty_print_ireg(scratch.to_reg(), OperandSize::Size64);
+                format!(
+                    "atomic_cas_128_loop addr={addr}, expected_lo={expected_lo}, expected_hi={expected_hi}, replacement_lo={replacement_lo}, replacement_hi={replacement_hi}, oldval_lo={oldval_lo}, oldval_hi={oldval_hi}, scratch={scratch}",
+                )
+            }
             &Inst::LoadAcquire {
                 access_ty, rt, rn, ..
             } => {
@@ -2198,6 +2333,19 @@ impl Inst {
                 let rt = pretty_print_ireg(rt.to_reg(), size);
                 format!("{op} {rt}, [{rn}]")
             }
+            &Inst::LoadAcquire128 {
+                rt1,
+                rt2,
+                rn,
+                scratch,
+                ..
+            } => {
+                let rt1 = pretty_print_ireg(rt1.to_reg(), OperandSize::Size64);
+                let rt2 = pretty_print_ireg(rt2.to_reg(), OperandSize::Size64);
+                let rn = pretty_print_ireg(rn, OperandSize::Size64);
+                let scratch = pretty_print_ireg(scratch.to_reg(), OperandSize::Size64);
+                format!("load_acquire_128 {rt1}, {rt2}, [{rn}], scratch={scratch}")
+            }
             &Inst::StoreRelease {
                 access_ty, rt, rn, ..
             } => {
@@ -2212,6 +2360,19 @@ impl Inst {
                 let rn = pretty_print_ireg(rn, OperandSize::Size64);
                 let rt = pretty_print_ireg(rt, size);
                 format!("{op} {rt}, [{rn}]")
+            }
+            &Inst::StoreRelease128 {
+                rt1,
+                rt2,
+                rn,
+                scratch,
+                ..
+            } => {
+                let rt1 = pretty_print_ireg(rt1, OperandSize::Size64);
+                let rt2 = pretty_print_ireg(rt2, OperandSize::Size64);
+                let rn = pretty_print_ireg(rn, OperandSize::Size64);
+                let scratch = pretty_print_ireg(scratch.to_reg(), OperandSize::Size64);
+                format!("store_release_128 {rt1}, {rt2}, [{rn}], scratch={scratch}")
             }
             &Inst::Fence {} => {
                 format!("dmb ish")
@@ -3883,14 +4044,10 @@ impl MachInstLabelUse for LabelUse {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inst_size_test() {
-        // This test will help with unintentionally growing the size
-        // of the Inst enum.
-        assert_eq!(32, core::mem::size_of::<Inst>());
-    }
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn inst_size_test() {
+    // This test will help with unintentionally growing the size
+    // of the Inst enum.
+    assert_eq!(48, core::mem::size_of::<Inst>());
 }
