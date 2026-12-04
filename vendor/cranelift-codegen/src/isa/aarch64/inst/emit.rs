@@ -3425,29 +3425,27 @@ impl MachInstEmit for Inst {
                 rtmp2,
                 default,
                 ref targets,
-                ..
+                checked,
             } => {
+                if !checked {
+                    // PLIRON: unreachable default. The index is in range,
+                    // so just copy it into rtmp2 (32-bit: `ridx` is
+                    // zero-extended).
+                    Inst::Mov { size: OperandSize::Size32, rd: rtmp2, rm: ridx }.emit(sink, emit_info, state);
+                }
                 // This sequence is *one* instruction in the vcode, and is expanded only here at
                 // emission time, because we cannot allow the regalloc to insert spills/reloads in
                 // the middle; we depend on hardcoded PC-rel addressing below.
 
-                // The default target is stored as the last entry in the
-                // jump table (at index `targets.len()`), and we clamp the
-                // index to that entry when it is out of bounds. This avoids
-                // any conditional branch to the default target: such a
-                // branch would have limited range, and the inline jump
-                // table that follows it can be arbitrarily large.
-                //
-                // The flags are set by a prior comparison of `ridx` against
-                // `targets.len()`; "lo" (unsigned less-than) means in-bounds.
+                // PLIRON: rebase adaptation — with wasmtime#14826 upstream,
+                // a checked table clamps the index to the final default entry
+                // (no conditional default branch at all); the unchecked form
+                // keeps the bare `mov` above.
+                if checked {
                 let default_index = u64::try_from(targets.len()).unwrap();
                 for inst in Inst::load_constant(rtmp2, default_index) {
                     inst.emit(sink, emit_info, state);
                 }
-                // Clamp the index: in-bounds indices are kept, and
-                // out-of-bounds indices select the default entry. This is
-                // also the Spectre mitigation, since there is no
-                // conditional branch to mispredict.
                 let inst = Inst::CSel {
                     rd: rtmp2,
                     cond: Cond::Lo,
@@ -3461,6 +3459,7 @@ impl MachInstEmit for Inst {
                     && emit_info.isa_flags.use_csdb()
                 {
                     Inst::Csdb.emit(sink, emit_info, state);
+                }
                 }
 
                 // PLIRON: deferred narrow table (`PLIRON_JT_NARROW=1`). The
