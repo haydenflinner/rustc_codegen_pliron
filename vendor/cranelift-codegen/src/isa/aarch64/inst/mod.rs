@@ -3648,7 +3648,7 @@ impl Inst {
                         "ldrsw {}, [{}, {}, uxtw #2] ; ",
                         "add {}, {}, {} ; ",
                         "br {} ; ",
-                        "jt_entries {:?}"
+                        "jt_entries {:?} ; default {}"
                     ),
                     guard,
                     rtmp1,
@@ -3659,7 +3659,8 @@ impl Inst {
                     rtmp1,
                     rtmp2,
                     rtmp1,
-                    targets
+                    targets,
+                    default_target
                 )
             }
             &Inst::LoadExtNameGot { rd, ref name } => {
@@ -3898,6 +3899,9 @@ impl MachInstLabelUse for LabelUse {
     /// Perform the patch.
     fn patch(self, buffer: &mut [u8], use_offset: CodeOffset, label_offset: CodeOffset) {
         let pc_rel = (label_offset as i64) - (use_offset as i64);
+        // PLIRON: wasmtime#14826 review feedback: an out-of-range patch is
+        // never correct code. Stop compilation rather than silently
+        // truncating the displacement in a release build.
         assert!(pc_rel <= self.max_pos_range() as i64);
         assert!(pc_rel >= -(self.max_neg_range() as i64));
         let pc_rel = pc_rel as u32;

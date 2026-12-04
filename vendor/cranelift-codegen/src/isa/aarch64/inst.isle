@@ -6280,9 +6280,10 @@
 ;; br rA
 ;; jt: [N target entries] [default entry]
 ;;
+;; PLIRON: wasmtime#14826: there is deliberately no conditional branch to
+;; the default target. `b.hs` has limited range and the inline jump table
+;; may be arbitrarily large, so the default rides the table instead.
 ;; The flags must be set by a comparison of `rIndex` against `N`.
-;; There is deliberately no conditional branch to the default target:
-;; its range would be limited, and the inline jump table may be large.
 ;;
 ;; This must be *one* instruction in the vcode because
 ;; we cannot allow regalloc to insert any spills/fills
