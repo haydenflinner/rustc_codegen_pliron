@@ -112,6 +112,16 @@ pub struct ReturnCallInfo<T> {
     pub call_conv: CallConv,
 }
 
+// PLIRON: whether a spilled GOT-load vreg is re-materialized
+// (`adrp`+GOT-`ldr`) at its reloads. Default on (upstream behavior);
+// `PLIRON_REMATGOT=0` excludes the form from `rematerialize` — the
+// reload is then a single spill `ldr`, strictly cheaper than the
+// two-instruction memory-loading remat it replaces.
+fn remat_got() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_REMATGOT").as_deref() != Ok("0"))
+}
+
 fn count_zero_half_words(mut value: u64, num_half_words: u8) -> usize {
     let mut count = 0;
     for _ in 0..num_half_words {
@@ -1390,7 +1400,24 @@ impl MachInst for Inst {
             Inst::LoadExtNameNear { name, offset, .. } => {
                 Some(Inst::LoadExtNameNear { rd: dst, name: name.clone(), offset: *offset })
             }
-            Inst::LoadExtNameGot { name, .. } => Some(Inst::LoadExtNameGot { rd: dst, name: name.clone() }),
+            // PLIRON: unlike a constant or a near-symbol address
+            // (`adrp`+`add`, no memory), re-materializing a GOT load
+            // re-executes `adrp`+GOT-`ldr` — two instructions, the second
+            // a memory load depending on the first — where the spill
+            // reload it replaces is a single `ldr` (one memory access,
+            // no dependency chain). The remat is strictly worse per
+            // reload; its only upside is dropping the dead spill store
+            // (once per activation, cold) when every read is a remat
+            // reload. `PLIRON_REMATGOT=0` excludes the form: reloads
+            // become plain spill loads and the store is kept.
+            // `LoadExtNameNear` stays: it is register-free ALU work like
+            // a constant. The spill-weight discount never covered either
+            // symbol form (`rematerialize_cheap` below), so the allocator
+            // does not preferentially spill these — the exclusion only
+            // changes what a reload costs when one happens.
+            Inst::LoadExtNameGot { name, .. } if remat_got() => {
+                Some(Inst::LoadExtNameGot { rd: dst, name: name.clone() })
+            }
             // Vector and FP immediates (`movi`/`mvni`/`fmov #imm`): the
             // escape-scan splats serde_json and memchr spill across calls
             // (every q register is caller-saved).
