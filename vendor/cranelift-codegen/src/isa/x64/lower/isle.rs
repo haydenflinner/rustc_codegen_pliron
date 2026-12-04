@@ -559,6 +559,18 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         mul_lea_shift(c)
     }
 
+    /// pliron: the outermost `iadd` behind an amode has a non-address
+    /// use, so it materializes in a register regardless. Decomposing it
+    /// into the access's base/displacement then saves no instruction and
+    /// keeps the pre-add input live alongside the materialized sum — in
+    /// a stepped-cursor loop that is exactly the forced recurrence copy.
+    /// Under `PLIRON_X64_SUAMODE` (default on) refuse that decomposition;
+    /// memory-only multi-use addresses still decompose (no register is
+    /// otherwise needed). `=0` keeps the stock unconditional form.
+    fn pliron_amode_sum_materializes(&mut self, v: Value) -> bool {
+        su_amode_enabled() && self.lower_ctx.has_non_amode_use(v)
+    }
+
     /// pliron: `iadd x, K` as an amode operand. Under
     /// `PLIRON_X64_SUAMODE=1` the `to_amode_add` displacement fold
     /// fires only when the sum has ≤1 direct use — a multi-use result
