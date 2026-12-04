@@ -1569,7 +1569,15 @@ impl MachInst for Inst {
     // state — a missed dedup, never a wrong flag reuse.
     fn flag_kind(&self) -> FlagKind {
         use asm::inst::Inst as I;
-        let preg = |r: Reg| -> PReg { PReg::from(r.to_real_reg().unwrap()) };
+        // PLIRON: operands are still vregs when the TAILDUP pre-pass
+        // (`vcode.rs` `td_items`) scans the pre-regalloc stream — it
+        // only needs the `Cmp` discriminant, so an out-of-ISA sentinel
+        // is fine there; every emit-path call site sees real regs.
+        let preg = |r: Reg| -> PReg {
+            r.to_real_reg()
+                .map(PReg::from)
+                .unwrap_or_else(|| PReg::new(PReg::MAX, RegClass::Int))
+        };
         macro_rules! regreg {
             ($i:expr, $rm:ident, $r:ident, $tag:expr) => {
                 match &$i.$rm {
