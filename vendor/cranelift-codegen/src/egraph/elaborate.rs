@@ -35,6 +35,31 @@ pub(crate) fn elab_loops_on() -> bool {
     })
 }
 
+/// PLIRON: `PLIRON_ELABPOP` (default on; `=0` restores upstream 0.137
+/// loop-stack semantics) — keep the pre-0.137 lossy loop stack: pop
+/// every entry whose loop does not contain the block being entered, skip
+/// the domtree-subtree truncation in `Pop`, and compute hoist levels
+/// with the membership test over the full stack. Upstream 0.137 keeps
+/// each loop's entry for the header's whole domtree subtree and bounds
+/// hoisting by `active_loop_depth` instead, so scan-loop invariants the
+/// pipeline (or the egraph's rewrites) produced in the body are hoisted
+/// to the preheader. Measured on the held-out suite at the 0.137.3
+/// boundary (target/rebase-clif2-attribution-report.md), that wider
+/// hoisting is a strict regression for this pipeline: the hoisted values
+/// stay live across the whole loop and evict the scan loop's own working
+/// set, which then costs a spill reload plus a re-materialization chain
+/// per iteration (regex `follow_epsilons` +14% self instructions,
+/// `next_state` +14%; rust-json `visit_map` +15%; the lossy shape is
+/// also why LLVM's aggressive-LICM instruction counts in the same loops
+/// match 0.137 upstream rather than the pre-0.137 pipeline). This only
+/// ever hoists *less* than upstream, so it cannot miscompile; the
+/// upstream behavior remains available under `PLIRON_ELABPOP=0` for
+/// comparison and future pressure-aware cost model work.
+pub(crate) fn elab_pop_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABPOP").as_deref() != Ok("0"))
+}
+
 /// PLIRON: `PLIRON_ELABHOT=1` (opt-in) — a narrow part of
 /// `PLIRON_ELABLOOPS=1`: a block that lost its own loop's stack entry
 /// to the pop-on-leave rule gets it back when the loop contains no
@@ -793,6 +818,22 @@ impl<'a> Elaborator<'a> {
             return;
         }
 
+        // PLIRON_ELABPOP (default on): pre-0.137 loop-stack lifetime.
+        // Pop every entry whose loop does not contain this block. An
+        // exit block ordered before the rest of the body in the domtree
+        // preorder then costs the remaining body blocks the loop's
+        // entry, exactly as upstream behaved before the subtree
+        // truncation replaced this lazy pop.
+        if elab_pop_on() {
+            while let Some(inner_loop) = self.loop_stack.last() {
+                if self.loop_analysis.is_in_loop(block, inner_loop.lp) {
+                    break;
+                }
+                self.loop_stack_index[inner_loop.lp] = NOT_ON_LOOP_STACK;
+                self.loop_stack.pop();
+            }
+        }
+
         // Note that if the *entry* block is a loop header, we will
         // not make note of the loop here because it will not have an
         // immediate dominator. We must disallow this case because we
@@ -1306,28 +1347,47 @@ impl<'a> Elaborator<'a> {
                     // function. This is modeled with the `.saturating_sub(1)`
                     // as the default if there's otherwise no maximum.
                     let active_loop_depth = self.active_loop_depth;
-                    let loop_hoist_level = arg_values
-                        .iter()
-                        .map(|&value| {
-                            // Find the outermost loop level whose
-                            // hoist-block this value is already
-                            // available at. This is the loop-nest
-                            // level whose hoist-block we hoist to.
-                            let hoist_level = self.loop_stack[..active_loop_depth]
-                                .iter()
-                                .position(|loop_entry| {
-                                    self.domtree
-                                        .block_dominates(value.in_block, loop_entry.hoist_block)
-                                })
-                                .unwrap_or(active_loop_depth);
-                            trace!(
-                                " -> arg: elab_value {:?} hoist level {:?}",
-                                value, hoist_level
-                            );
-                            hoist_level
-                        })
-                        .max()
-                        .unwrap_or(active_loop_depth.saturating_sub(1));
+                    let loop_hoist_level = if elab_pop_on() {
+                        // PLIRON_ELABPOP (default on): the pre-0.137
+                        // hoist level computation — full-stack scan with
+                        // the loop-membership test and a length-based
+                        // fallback, no active-depth restriction.
+                        arg_values
+                            .iter()
+                            .map(|&value| {
+                                self.loop_stack
+                                    .iter()
+                                    .position(|loop_entry| {
+                                        !self.loop_analysis.is_in_loop(value.in_block, loop_entry.lp)
+                                    })
+                                    .unwrap_or(self.loop_stack.len())
+                            })
+                            .max()
+                            .unwrap_or(self.loop_stack.len().saturating_sub(1))
+                    } else {
+                        arg_values
+                            .iter()
+                            .map(|&value| {
+                                // Find the outermost loop level whose
+                                // hoist-block this value is already
+                                // available at. This is the loop-nest
+                                // level whose hoist-block we hoist to.
+                                let hoist_level = self.loop_stack[..active_loop_depth]
+                                    .iter()
+                                    .position(|loop_entry| {
+                                        self.domtree
+                                            .block_dominates(value.in_block, loop_entry.hoist_block)
+                                    })
+                                    .unwrap_or(active_loop_depth);
+                                trace!(
+                                    " -> arg: elab_value {:?} hoist level {:?}",
+                                    value, hoist_level
+                                );
+                                hoist_level
+                            })
+                            .max()
+                            .unwrap_or(active_loop_depth.saturating_sub(1))
+                    };
                     // PLIRON_ELABLOOPS=2: a cheap op stops below the
                     // innermost enclosing loop that has a call.
                     let loop_hoist_level = if elab_loops_pressure()
@@ -1358,9 +1418,14 @@ impl<'a> Elaborator<'a> {
                     // place the instruction. This is the current
                     // block *unless* we hoist above a loop when all
                     // args are loop-invariant (and this op is pure).
-                    let (scope_depth, before, insert_block) = if loop_hoist_level
-                        >= active_loop_depth
-                    {
+                    let (scope_depth, before, insert_block) = if if elab_pop_on() {
+                        // PLIRON_ELABPOP (default on): the pre-0.137
+                        // no-hoist condition, against the full stack
+                        // length.
+                        loop_hoist_level == self.loop_stack.len()
+                    } else {
+                        loop_hoist_level >= active_loop_depth
+                    } {
                         // Depends on some value at the current
                         // loop depth, or remat forces it here:
                         // place it at the current location.
@@ -1648,7 +1713,10 @@ impl<'a> Elaborator<'a> {
                     // as a domtree-subtree stack, so `loop_depth` is not a
                     // valid length to restore here (the rebuilt stack can be
                     // shorter than the depth captured for an ancestor).
-                    if !elab_loops_on() {
+                    // PLIRON_ELABPOP (default on): pre-0.137 there was
+                    // no truncation at all; the lazy pop in
+                    // `start_block` owns entry lifetime in that mode.
+                    if !elab_loops_on() && !elab_pop_on() {
                         for entry in &self.loop_stack[loop_depth..] {
                             self.loop_stack_index[entry.lp] = NOT_ON_LOOP_STACK;
                         }
