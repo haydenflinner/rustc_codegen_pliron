@@ -3704,7 +3704,7 @@ impl MachInstEmit for Inst {
                 'jt: {
                     if sink.can_defer_jump_table(LabelUse::Adr21) {
                         let (r1, r2) = (rtmp1.to_reg(), rtmp2.to_reg());
-                        let ix = if direct { ridx } else { r2 };
+                        let ix = if direct && !checked { ridx } else { r2 };
                         let uxtw = Some(ExtendOp::UXTW);
                         let enc = |op: u32, scaled: bool| -> SmallVec<[u8; 8]> {
                             SmallVec::from_slice(
