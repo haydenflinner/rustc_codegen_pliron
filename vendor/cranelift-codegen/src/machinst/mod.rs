@@ -767,9 +767,20 @@ pub trait MachInstEmit: MachInst {
     /// have passed `mem_offset_ok`.
     fn set_mem_offset(&mut self, _off: i64) {}
 
+    /// PLIRON: re-address this load/store to `[new_base + off]`, changing
+    /// the base register as well as the immediate. `off` must have passed
+    /// `mem_offset_ok`.
+    fn set_mem_base_offset(&mut self, _new_base: Reg, _off: i64) {}
+
     /// If this instruction is `add rd, rn, #imm` with `rd == rn`,
     /// return `(rn, imm)`.
     fn self_add_imm(&self) -> Option<(Reg, i64)> {
+        None
+    }
+
+    /// PLIRON: if this instruction is a 64-bit `sub rd, rn, #imm` with
+    /// `rd != rn` and no flags result, return `(rd, rn, imm)`.
+    fn sub_imm(&self) -> Option<(Reg, Reg, i64)> {
         None
     }
 
