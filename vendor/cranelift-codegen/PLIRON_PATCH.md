@@ -51,6 +51,13 @@ release in the 0.137 line. Decisions taken at conflicts:
 - additive upstream/pliron unions were taken for the aarch64 bitfield-move
   port, ISLE priority renumbers, mid-end simplification rules, and the
   assembler/codegen-meta generated-table infrastructure.
+- **aarch64 unchecked inline jump-table index copy: deliberate pliron
+  divergence.** Upstream clamps every table unconditionally, so its inline
+  load index `rtmp2` is always written. Pliron's unchecked dead-default fast
+  path skips that clamp; the `else if !direct` copy of `ridx` into `rtmp2`
+  is therefore load-bearing whenever the table falls back to the inline form.
+  This is not upstreamable as-is and must survive future rebases.
+  Regression: `pliron-clif-opt/tests/jt_unchecked_inline.rs`.
 
 Compile integration followed upstream's final metadata API: exception-handler
 entries are `MachExceptionHandler` values whose `LabelOrOffset` has been
@@ -3259,7 +3266,10 @@ and appends the default label as the final entry of both the stock
 inline table and the deferred narrow table. This reproduces upstream's
 semantics while preserving patch 92's unchecked dead-default form: an
 unchecked table has UB out of range, emits no compare/clamp, and does
-not grow the extra entry. `PLIRON_JT_DIRECT` consequently applies only
+not grow the extra entry. Because it emits no clamp, its non-direct form
+must still copy `ridx` into `rtmp2`; that copy is a deliberate divergence
+from upstream, where the unconditional clamp always writes `rtmp2`.
+`PLIRON_JT_DIRECT` consequently applies only
 to unchecked tables. `targets_jt_space` reserves the extra entry. Because the default edge is
 now indirect, `visit_block_succs` marks it as a table target; when BTI is
 enabled the default block therefore receives the same `bti j` block start
@@ -3274,7 +3284,10 @@ silent wrong code in release builds.
 Regression: `pliron-clif-opt/tests/jt_huge_default.rs` forces the
 inline form and compiles/executes a repeated-target `br_table` whose
 inline entries exceed 1MiB; it asserts the absence of the old `b.hs`
-and checks in-range plus unsigned-out-of-range indices. The existing
+and checks in-range plus unsigned-out-of-range indices.
+`pliron-clif-opt/tests/jt_unchecked_inline.rs` covers the separate
+unchecked inline fallback and asserts the adjacent copy into the table-load
+index register. The existing
 `jt_narrow*`/`jt_pretest` machine-code tests cover the deferred form and
 were updated for the final default slot. x64 already used the
 clamped-index/final-default-entry shape with 32-bit rip-relative table

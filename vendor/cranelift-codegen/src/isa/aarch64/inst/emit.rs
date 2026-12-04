@@ -4103,27 +4103,37 @@ impl MachInstEmit for Inst {
 
                 // PLIRON: rebase adaptation — with wasmtime#14826 upstream,
                 // a checked table clamps the index to the final default entry
-                // (no conditional default branch at all); the unchecked form
-                // keeps the bare `mov` above.
+                // (no conditional default branch at all).
                 if checked {
-                let default_index = u64::try_from(targets.len()).unwrap();
-                for inst in Inst::load_constant(rtmp2, default_index) {
+                    let default_index = u64::try_from(targets.len()).unwrap();
+                    for inst in Inst::load_constant(rtmp2, default_index) {
+                        inst.emit(sink, emit_info, state);
+                    }
+                    let inst = Inst::CSel {
+                        rd: rtmp2,
+                        cond: Cond::Lo,
+                        rn: ridx,
+                        rm: rtmp2.to_reg(),
+                    };
                     inst.emit(sink, emit_info, state);
-                }
-                let inst = Inst::CSel {
-                    rd: rtmp2,
-                    cond: Cond::Lo,
-                    rn: ridx,
-                    rm: rtmp2.to_reg(),
-                };
-                inst.emit(sink, emit_info, state);
-                // Prevent any data value speculation if spectre mitigations are
-                // enabled.
-                if emit_info.flags.enable_table_access_spectre_mitigation()
-                    && emit_info.isa_flags.use_csdb()
-                {
-                    Inst::Csdb.emit(sink, emit_info, state);
-                }
+                    // Prevent any data value speculation if spectre mitigations are
+                    // enabled.
+                    if emit_info.flags.enable_table_access_spectre_mitigation()
+                        && emit_info.isa_flags.use_csdb()
+                    {
+                        Inst::Csdb.emit(sink, emit_info, state);
+                    }
+                } else if !direct {
+                    // PLIRON: deliberate upstream divergence. Upstream always
+                    // clamps, so it always writes `rtmp2`; pliron's unchecked
+                    // dead-default fast path emits no clamp, making this copy
+                    // the only write of the inline form's index register.
+                    Inst::Mov {
+                        size: OperandSize::Size32,
+                        rd: rtmp2,
+                        rm: ridx,
+                    }
+                    .emit(sink, emit_info, state);
                 }
 
                 // PLIRON: deferred narrow table (`PLIRON_JT_NARROW=1`). The
