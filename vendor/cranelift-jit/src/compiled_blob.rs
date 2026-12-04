@@ -169,8 +169,31 @@ impl CompiledBlob {
                 }
                 Reloc::X86PCRel4 => {
                     let what = relocation_target_addr(name, addend);
-                    let pcrel = i32::try_from((what as isize) - (at as isize)).unwrap();
-                    unsafe { write_unaligned(at as *mut i32, pcrel) };
+                    match i32::try_from((what as isize) - (at as isize)) {
+                        Ok(pcrel) => unsafe { write_unaligned(at as *mut i32, pcrel) },
+                        Err(e) if kind == Reloc::X86PCRel4 => {
+                            panic!("out of range X86PCRel4 relocation: {e}")
+                        }
+                        Err(_) => {
+                            // Out-of-range call: retarget it to a veneer at the
+                            // end of the function that jumps through an
+                            // absolute address (`jmp [rip]; dq target`).
+                            let veneer_idx = next_veneer_idx;
+                            next_veneer_idx += 1;
+                            assert!(veneer_idx <= self.veneer_count);
+                            let veneer = unsafe {
+                                self.ptr.byte_add(self.size + veneer_idx * VENEER_SIZE)
+                            };
+                            unsafe {
+                                write_unaligned(veneer.cast::<u16>(), 0x25ff);
+                                write_unaligned(veneer.byte_add(2).cast::<u32>(), 0);
+                                write_unaligned(veneer.byte_add(6).cast::<u64>(), what as u64);
+                            }
+                            let pcrel =
+                                i32::try_from((veneer as isize) - (at as isize)).unwrap();
+                            unsafe { write_unaligned(at as *mut i32, pcrel) };
+                        }
+                    }
                 }
                 Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4 => {
                     // These relocations are applied to the 32-bit displacement of a `call`
