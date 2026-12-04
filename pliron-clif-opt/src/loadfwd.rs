@@ -209,7 +209,7 @@ fn copy_src(
         flags = flags.with_endianness(e);
     }
     if sdata.aligned() && d % bytes == 0 {
-        flags = flags.with_aligned();
+        flags = flags.with_aligned(true);
     }
     Some((q, offset, flags))
 }

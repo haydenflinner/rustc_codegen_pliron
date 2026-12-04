@@ -11122,7 +11122,7 @@ pub fn frozen_loads(func: &mut Function, frozen: &rustc_hash::FxHashMap<Value, u
         let nf = func
             .dfg
             .mem_flags
-            .insert_unchecked(d.with_readonly().with_can_move());
+            .insert_unchecked(d.with_readonly(true).with_can_move(true));
         if let InstructionData::Load { flags, .. } = &mut func.dfg.insts[i] {
             *flags = nf;
         }
@@ -11130,7 +11130,7 @@ pub fn frozen_loads(func: &mut Function, frozen: &rustc_hash::FxHashMap<Value, u
         if let Ok(off) = i32::try_from(lo) {
             // Without `can_move` the egraph keeps the load where we put it
             // instead of sinking it back to its (in-loop) uses.
-            let hf = func.dfg.mem_flags.insert_unchecked(d.with_readonly());
+            let hf = func.dfg.mem_flags.insert_unchecked(d.with_readonly(true));
             hoist.push((i, opcode, base, off, hf));
         }
     }

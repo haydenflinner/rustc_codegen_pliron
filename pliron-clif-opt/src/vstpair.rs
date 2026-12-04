@@ -125,7 +125,7 @@ fn wide_flags(f: MemFlagsData) -> MemFlagsData {
         nf = nf.with_notrap();
     }
     if f.readonly() {
-        nf = nf.with_readonly();
+        nf = nf.with_readonly(true);
     }
     nf
 }
