@@ -899,6 +899,16 @@ impl ObjectModule {
                     r_type: object::elf::R_X86_64_TLSGD,
                 }
             }
+            Reloc::ElfX86_64GotTpOff => {
+                assert_eq!(
+                    self.object.format(),
+                    object::BinaryFormat::Elf,
+                    "ElfX86_64GotTpOff is not supported for this file format"
+                );
+                RelocationFlags::Elf {
+                    r_type: object::elf::R_X86_64_GOTTPOFF,
+                }
+            }
             Reloc::MachOX86_64Tlv => {
                 assert_eq!(
                     self.object.format(),
