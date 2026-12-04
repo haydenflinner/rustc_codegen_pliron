@@ -635,6 +635,82 @@ fn ccmp_chain(
     })
 }
 
+/// PLIRON (`PLIRON_CCMP`, default on): analysis result for a `brif`
+/// of a `bor`/`band` tree of three or more integer compares — the
+/// shape clif-opt's `orcmp` pass emits for scan-loop equality chains.
+/// The whole tree lowers to one flag chain `cmp; ccmp; …; b.cc`:
+/// link `j` evaluates its compare only when the chain so far hasn't
+/// decided the outcome (`guard` = the previous link's cond, inverted
+/// for `or`), and forces the constant NZCV otherwise, so the final
+/// `b.cc` on the last compare's own condition reads the combined
+/// result. Links carry their own operand width, so mixed i32/i64
+/// chains fuse without width canonicalization.
+pub(crate) struct CcmpBrChain {
+    or: bool,
+    leaves: Vec<(condcodes::IntCC, Value, Value)>,
+}
+
+/// `v` as one compare leaf of a ccmp branch chain: an `icmp` of
+/// 32/64-bit integer operands (`ccmp`'s reg/reg form), possibly behind
+/// the `uextend` a value-context bool combination carries.
+fn ccmp_br_leaf(
+    dfg: &crate::ir::DataFlowGraph,
+    v: Value,
+) -> Option<(condcodes::IntCC, Value, Value)> {
+    let v = dfg.resolve_aliases(v);
+    let inst = dfg.value_def(v).inst()?;
+    match &dfg.insts[inst] {
+        InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            cond,
+            args,
+        } => {
+            let ty = dfg.value_type(args[0]);
+            if ty != I32 && ty != I64 {
+                return None;
+            }
+            Some((*cond, args[0], args[1]))
+        }
+        InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } => ccmp_br_leaf(dfg, *arg),
+        _ => None,
+    }
+}
+
+/// Flatten the `bor`/`band` tree rooted at `v` into compare leaves.
+/// Every internal node must be the root's own bool op; anything else
+/// (or a non-compare leaf) fails the whole chain.
+fn ccmp_br_flatten(
+    dfg: &crate::ir::DataFlowGraph,
+    v: Value,
+    or: bool,
+    leaves: &mut Vec<(condcodes::IntCC, Value, Value)>,
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if let Some(leaf) = ccmp_br_leaf(dfg, v) {
+        leaves.push(leaf);
+        return true;
+    }
+    let v = dfg.resolve_aliases(v);
+    let Some(inst) = dfg.value_def(v).inst() else {
+        return false;
+    };
+    let want = if or { Opcode::Bor } else { Opcode::Band };
+    if let InstructionData::Binary { opcode, args } = &dfg.insts[inst] {
+        if *opcode == want {
+            return ccmp_br_flatten(dfg, args[0], or, leaves, budget)
+                && ccmp_br_flatten(dfg, args[1], or, leaves, budget);
+        }
+    }
+    false
+}
+
 pub struct ExtendedValue {
     val: Value,
     extend: ExtendOp,
@@ -2286,6 +2362,31 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             && self.lower_ctx.amode_shareable(val)
     }
 
+    /// PLIRON (`PLIRON_AMODEMAT=1`, opt-in): the `iadd`/`isub` behind a
+    /// load/store base materializes in a register anyway — a non-amode
+    /// use (compare, branch argument, arithmetic) forces it — so folding
+    /// its constant into the access offset saves no instruction and only
+    /// lengthens the *input* operand's live range. In a stepped-cursor
+    /// loop that is exactly the recurrence-copy force: `w = p + 1` is the
+    /// step (live to the back edge regardless), the rotated byte read is
+    /// `ldrb [p, #1]`, and the fold keeps `p` live past the step
+    /// (`compress_inner`'s per-byte `mov`); using the materialized `w`
+    /// lets the pre-update cursor die at the step. Uses
+    /// `Lower::has_non_amode_use`; the fall-through keeps the sum whole
+    /// through the `amode_share` rules.
+    ///
+    /// Scoped to accesses whose own `offset` already encodes: when it
+    /// does not, the constant fold is the *only* cheap path (a base
+    /// like `p + 4096` accessed at `+3000` — the sum `+7096` encodes
+    /// while neither piece does) and blocking it materializes the
+    /// offset addition instead, a real regression for no liveness win.
+    fn amode_no_fold_imm(&mut self, val: Value, ty: Type, offset: i32) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_AMODEMAT").as_deref() == Ok("1"))
+            && self.amode_fold_ok(ty, offset)
+            && self.lower_ctx.has_non_amode_use(val)
+    }
+
     /// PLIRON: `PLIRON_CARRYCINC` (default on), see `lower.isle`.
     fn carry_cinc_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2676,6 +2777,105 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         }
         let regs = generated_code::constructor_lower_select(self, ty, &cr, rn, rm);
         self.output(regs)
+    }
+
+    /// PLIRON (`PLIRON_CCMP`, default on): recognize a `brif` condition
+    /// that is a `bor`/`band` tree of three or more integer compares.
+    /// Two-leaf trees are left to the `is_nonzero_cmp` rules, which
+    /// fuse them through the `ProducesFlags` pair; longer chains don't
+    /// fit that enum, so they get their own lowering here. Pure: no
+    /// emission, no register materialization.
+    fn ccmp_br_analyze(&mut self, val: Value) -> Option<CcmpBrChain> {
+        if !ccmp_on() {
+            return None;
+        }
+        let dfg = self.lower_ctx.dfg();
+        let v = dfg.resolve_aliases(val);
+        let inst = dfg.value_def(v).inst()?;
+        let or = match &dfg.insts[inst] {
+            InstructionData::Binary {
+                opcode: Opcode::Bor,
+                ..
+            } => true,
+            InstructionData::Binary {
+                opcode: Opcode::Band,
+                ..
+            } => false,
+            _ => return None,
+        };
+        let mut leaves = Vec::new();
+        let mut budget = 32;
+        if !ccmp_br_flatten(dfg, v, or, &mut leaves, &mut budget) {
+            return None;
+        }
+        if leaves.len() < 3 || leaves.len() > 8 {
+            return None;
+        }
+        Some(CcmpBrChain { or, leaves })
+    }
+
+    /// PLIRON: emit `cmp; ccmp; …; b.cc` for an analyzed compare chain.
+    /// Every operand register is materialized before the first
+    /// flag-producing instruction, and the chain plus the branch are
+    /// emitted back-to-back inside this one constructor, so nothing can
+    /// interleave into the flag dependency (regalloc only inserts
+    /// flagless moves/loads/stores). The invariant the links maintain:
+    /// after link `j`, the flags encode "chain so far" as the truth of
+    /// link `j`'s own condition — for `or` a link evaluates its compare
+    /// only when the previous cond is false and forces NZCV satisfying
+    /// its own cond otherwise; `and` is the mirror image.
+    fn ccmp_br_emit(
+        &mut self,
+        chain: &CcmpBrChain,
+        taken: MachLabel,
+        not_taken: MachLabel,
+    ) -> Unit {
+        let mut ops: Vec<(OperandSize, Reg, Reg, Cond)> = Vec::with_capacity(chain.leaves.len());
+        for &(cc, x, y) in &chain.leaves {
+            let ty = self.lower_ctx.dfg().value_type(x);
+            let size = match ty {
+                I32 => OperandSize::Size32,
+                I64 => OperandSize::Size64,
+                _ => unreachable!("ccmp_br_leaf gates operand widths"),
+            };
+            // Materialization may emit extension/constant instructions;
+            // all of it must land before the first flag producer.
+            let rn = self.put_in_reg(x);
+            let rm = self.put_in_reg(y);
+            ops.push((size, rn, rm, lower_condcode(cc)));
+        }
+        let (size0, rn0, rm0, mut prev_cond) = ops[0];
+        self.emit(&MInst::AluRRR {
+            alu_op: ALUOp::SubS,
+            size: size0,
+            rd: writable_zero_reg(),
+            rn: rn0,
+            rm: rm0,
+        });
+        let mut last_cond = prev_cond;
+        for &(size, rn, rm, cond) in &ops[1..] {
+            let nzcv = nzcv_for_cond(&cond, chain.or)
+                .expect("icmp condition codes are never al/nv");
+            let guard = if chain.or {
+                prev_cond.invert()
+            } else {
+                prev_cond
+            };
+            self.emit(&MInst::CCmp {
+                size,
+                rn,
+                rm,
+                nzcv,
+                cond: guard,
+            });
+            prev_cond = cond;
+            last_cond = cond;
+        }
+        self.emit(&MInst::CondBr {
+            taken: BranchTarget::Label(taken),
+            not_taken: BranchTarget::Label(not_taken),
+            kind: CondBrKind::Cond(last_cond),
+        });
     }
 
     /// PLIRON bitfield fusion (`PLIRON_BFUSE`, default on): `(x>>k)&m`,

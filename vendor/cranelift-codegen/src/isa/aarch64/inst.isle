@@ -4400,13 +4400,15 @@
 
 (rule 0 (amode ty val offset)
         (amode_no_more_iconst ty val offset))
-(rule 1 (amode ty (iadd _ x (i32_from_iconst y)) offset)
+(rule 1 (amode ty v @ (iadd _ x (i32_from_iconst y)) offset)
         (if-let new_offset (i32_checked_add y offset))
         (if-let true (amode_fold_ok ty new_offset))
+        (if-let false (amode_no_fold_imm v ty offset))
         (amode_no_more_iconst ty x new_offset))
-(rule 2 (amode ty (iadd _ (i32_from_iconst x) y) offset)
+(rule 2 (amode ty v @ (iadd _ (i32_from_iconst x) y) offset)
         (if-let new_offset (i32_checked_add x offset))
         (if-let true (amode_fold_ok ty new_offset))
+        (if-let false (amode_no_fold_imm v ty offset))
         (amode_no_more_iconst ty y new_offset))
 
 ;; PLIRON (`PLIRON_AMODEISUB=1`, opt-in): the `isub` mirror of
@@ -4418,8 +4420,9 @@
 ;; ahead of the field accesses, which re-base as `isub step, stride`
 ;; (brotli's HistogramPair compaction loop paid one `sub` per filtered
 ;; field per iteration where LLVM uses negative-offset `ldur`).
-(rule 1 (amode ty (isub _ x (i32_from_iconst y)) offset)
+(rule 1 (amode ty v @ (isub _ x (i32_from_iconst y)) offset)
         (if-let new_offset (amode_isub_offset ty offset y))
+        (if-let false (amode_no_fold_imm v ty offset))
         (amode_no_more_iconst ty x new_offset))
 
 ;; `offset - y` when the difference encodes in an access amode (the
@@ -4523,6 +4526,15 @@
 ;; Opt-in: `PLIRON_AMODESHARE=1` enables.
 (decl pure amode_share_ok (Value) bool)
 (extern constructor amode_share_ok amode_share_ok)
+
+;; PLIRON (`PLIRON_AMODEMAT=1`, opt-in): the `iadd`/`isub` behind a
+;; load/store base materializes anyway (a non-amode use forces its
+;; register), so folding its constant into the access offset saves no
+;; instruction and only lengthens the input operand's live range — in a
+;; stepped-cursor loop that is the recurrence-copy force. True means
+;; the fold must NOT happen.
+(decl pure amode_no_fold_imm (Value Type i32) bool)
+(extern constructor amode_no_fold_imm amode_no_fold_imm)
 
 (rule 9 (amode_no_more_iconst ty v @ (iadd _ _ _) offset)
         (if-let true (amode_share_ok v))
