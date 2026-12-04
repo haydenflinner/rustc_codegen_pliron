@@ -320,6 +320,11 @@ pub struct MachBuffer<I: VCodeInst> {
 
     // --- emission-pass state:
     //
+    /// PLIRON: placement phase (`PLIRON_PLACE_PHASE`, see
+    /// [`crate::pliron_place_phase`]): the function will start this many
+    /// bytes past a multiple of its alignment, so `align_to` aligns
+    /// `offset + phase`. 0 outside the measurement knob.
+    pliron_phase: u32,
     /// The current source location in progress (after `start_srcloc()` and
     /// before `end_srcloc()`).  This is a (start_offset, src_loc) tuple.
     cur_srcloc: Option<(CodeOffset, RelSourceLoc)>,
@@ -592,6 +597,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             constants: Default::default(),
             used_constants: Default::default(),
             open_patchable: false,
+            pliron_phase: 0,
             deferred_jts: Vec::new(),
             jt_tail_bound: None,
         }
@@ -760,6 +766,16 @@ impl<I: VCodeInst> MachBuffer<I> {
         self.min_alignment = self.min_alignment.max(align);
     }
 
+    /// PLIRON: set the placement phase (see the field).
+    pub fn set_pliron_phase(&mut self, phase: u32) {
+        self.pliron_phase = phase;
+    }
+
+    /// PLIRON: the placement phase (see the field).
+    pub fn pliron_phase(&self) -> u32 {
+        self.pliron_phase
+    }
+
     /// Align up to the given alignment.
     pub fn align_to(&mut self, align_to: CodeOffset) {
         trace!("MachBuffer: align to {}", align_to);
@@ -767,7 +783,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             align_to.is_power_of_two(),
             "{align_to} is not a power of two"
         );
-        while self.cur_offset() & (align_to - 1) != 0 {
+        while (self.cur_offset() + self.pliron_phase) & (align_to - 1) != 0 {
             self.put1(0);
         }
 
