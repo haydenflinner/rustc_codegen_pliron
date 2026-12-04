@@ -4178,8 +4178,14 @@ struct FlScratch {
 impl<'a, 'b> FnLower<'a, 'b> {
     /// Flags for a plain load/store. Non-volatile accesses to invalid memory are UB
     /// (as in LLVM), so at -O they need no trap record and may be removed or reordered.
+    /// Volatile accesses carry Cranelift 0.138's real `volatile` memory flag:
+    /// the vendored alias analysis treats one as a fence (never forwarded
+    /// through, removed or merged), replacing the 0.137-series may-trap hack
+    /// — a volatile access still gets no `notrap` on top of that.
     fn plain_mf(&self, op: Ptr<Operation>) -> MemFlagsData {
-        if self.st.notrap && !self.st.volatile.contains(op) {
+        if self.st.volatile.contains(op) {
+            MemFlagsData::new().with_volatile(true)
+        } else if self.st.notrap {
             MemFlagsData::new().with_notrap()
         } else {
             MemFlagsData::new()
