@@ -781,6 +781,9 @@ where
             assign(DataValueExt::sub(count, DataValueExt::int(1, ctrl_ty)?)?)
         }
         Opcode::Ctz => unary(DataValueExt::trailing_zeros, arg(0))?,
+        // PLIRON: vendored cranelift-codegen adds `ctz_nonzero`; for the
+        // defined (nonzero) inputs it is `ctz`.
+        Opcode::CtzNonzero => unary(DataValueExt::trailing_zeros, arg(0))?,
         Opcode::Popcnt => {
             let count = if arg(0).ty().is_int() {
                 arg(0).count_ones()?
@@ -894,6 +897,20 @@ where
         Opcode::Floor => unary(DataValueExt::floor, arg(0))?,
         Opcode::Trunc => unary(DataValueExt::trunc, arg(0))?,
         Opcode::Nearest => unary(DataValueExt::nearest, arg(0))?,
+        // PLIRON PATCH: upstream maps scalar<->vector bitcasts lane by lane, so
+        // `bitcast.i64x2 (i128)` came back as one i64 scalar. Reinterpret the bytes.
+        Opcode::Bitcast
+            if {
+                let input_ty = inst_context.type_of(inst_context.args()[0]).unwrap();
+                input_ty.bytes() == ctrl_ty.bytes()
+                    && (input_ty.is_vector() != ctrl_ty.is_vector()
+                        || input_ty.lane_count() != ctrl_ty.lane_count())
+            } =>
+        {
+            let mut buf = [0u8; 16];
+            arg(0).write_to_slice_le(&mut buf);
+            assign(DataValue::read_from_slice_le(&buf, ctrl_ty))
+        }
         Opcode::Bitcast | Opcode::ScalarToVector => {
             let input_ty = inst_context.type_of(inst_context.args()[0]).unwrap();
             let lanes = &if input_ty.is_vector() {
@@ -1311,6 +1328,19 @@ where
         Opcode::X86Pmulhrsw => unimplemented!("X86Pmulhrsw"),
         Opcode::X86Pmaddubsw => unimplemented!("X86Pmaddubsw"),
         Opcode::X86Cvtt2dq => unimplemented!("X86Cvtt2dq"),
+        // PLIRON: vendored cranelift-codegen adds `x86_psadbw`.
+        Opcode::X86Psadbw => {
+            let (DataValue::V128(x), DataValue::V128(y)) = (arg(0), arg(1)) else {
+                unreachable!()
+            };
+            let sad = |r: std::ops::Range<usize>| -> u64 {
+                r.map(|i| (x[i] as i32 - y[i] as i32).unsigned_abs() as u64).sum()
+            };
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&sad(0..8).to_le_bytes());
+            out[8..].copy_from_slice(&sad(8..16).to_le_bytes());
+            assign(DataValue::V128(out))
+        }
         Opcode::StackSwitch => unimplemented!("StackSwitch"),
 
         Opcode::TryCall => unimplemented!("TryCall"),
