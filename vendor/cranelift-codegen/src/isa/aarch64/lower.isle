@@ -1837,10 +1837,10 @@
 ;; compare is transitively multi-use, prefer that shared materialization over
 ;; upstream's direct lowering below: the use-state analysis otherwise treats
 ;; the compare as non-unique and emits it once here and once at its own def.
-(rule uextend_icmp 2 (lower (uextend (fits_in_64 _) x @ (icmp _ _ _ _)))
+(rule uextend_icmp 3 (lower (uextend (fits_in_64 _) x @ (icmp _ _ _ _)))
       (if-let true (value_has_multiple_uses x))
       (put_in_reg x))
-(rule uextend_fcmp 2 (lower (uextend (fits_in_64 _) x @ (fcmp _ _ _ _)))
+(rule uextend_fcmp 3 (lower (uextend (fits_in_64 _) x @ (fcmp _ _ _ _)))
       (if-let true (value_has_multiple_uses x))
       (put_in_reg x))
 

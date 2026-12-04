@@ -697,8 +697,6 @@ impl<I: VCodeInst> MachBuffer<I> {
             }
         }
     }
-        }
-    }
 
     /// Current offset from start of buffer.
     pub fn cur_offset(&self) -> CodeOffset {
