@@ -6,7 +6,7 @@ mod gcc_except_table;
 
 use cranelift_codegen::ir::{AbiParam, Endianness, Signature, types};
 use cranelift_codegen::isa::unwind::UnwindInfo;
-use cranelift_codegen::{CompiledCode, FinalizedMachExceptionHandler};
+use cranelift_codegen::{CompiledCode, MachExceptionHandler};
 use cranelift_module::{DataDescription, DataId, FuncId, FuncOrDataId, Linkage, Module};
 use cranelift_object::ObjectProduct;
 use gcc_except_table::*;
@@ -232,7 +232,7 @@ impl UnwindContext {
                     });
                 }
                 for &h in cs.exception_handlers {
-                    let FinalizedMachExceptionHandler::Tag(tag, lp) = h else {
+                    let MachExceptionHandler::Tag(tag, lp) = h else {
                         unreachable!()
                     };
                     let action_entry = match tag.as_u32() {
@@ -243,7 +243,7 @@ impl UnwindContext {
                     t.call_sites.0.push(CallSite {
                         start,
                         length: 1,
-                        landing_pad: u64::from(lp),
+                        landing_pad: u64::from(lp.as_offset()),
                         action_entry,
                     });
                 }
@@ -519,8 +519,8 @@ fn seh_scopes(code: &CompiledCode) -> Vec<[u32; 3]> {
     let mut out = Vec::new();
     for cs in code.buffer.call_sites() {
         for &h in cs.exception_handlers {
-            if let FinalizedMachExceptionHandler::Tag(_, lp) = h {
-                out.push([cs.ret_addr - 1, cs.ret_addr + 1, lp]);
+            if let MachExceptionHandler::Tag(_, lp) = h {
+                out.push([cs.ret_addr - 1, cs.ret_addr + 1, lp.as_offset()]);
             }
         }
     }

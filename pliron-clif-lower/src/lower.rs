@@ -2733,7 +2733,7 @@ pub fn lower_module<'a>(
             .collect();
         m.define_function_bytes(
             j.id,
-            u64::from(code.buffer.alignment).max(j.align),
+            u64::from(code.buffer.min_alignment).max(j.align),
             code.buffer.data(),
             &relocs,
         )
@@ -2747,8 +2747,8 @@ pub fn lower_module<'a>(
                     .buffer
                     .get_srclocs_sorted()
                     .iter()
-                    .filter(|r| !r.loc.is_default())
-                    .map(|r| (r.start, r.end, r.loc.bits()))
+                    .filter(|r| !r.loc.as_abs().is_default())
+                    .map(|r| (r.start, r.end, r.loc.as_abs().bits()))
                     .collect(),
                 vars: dbg_slot_vars(&j.func, code),
                 labels: dbg_label_ranges(&**isa, code),
