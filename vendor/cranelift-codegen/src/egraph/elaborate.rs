@@ -82,6 +82,31 @@ pub(crate) fn elab_keep_on() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP").as_deref() != Ok("0"))
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_SYM`, opt-in `=1`): a zero-operand
+/// `symbol_value`/`func_addr`/`tls_value` keeps the pipeline's out-of-loop
+/// placement too. Materializing one is an `adrp`+`add` at best and an
+/// `adrp`+GOT-load or a TLV sequence at worst — never a free remat, and
+/// strictly worse per iteration than the spill reload a kept register
+/// would pay under pressure. `ELABKEEP`'s orig_block recording required a
+/// non-constant operand, which these instructions never have, so the keep
+/// never applied to them: a table base licm hoisted out of brotli's
+/// bit-cost loop was re-materialized per iteration (twice, once per
+/// lookup arm) through the GOT.
+pub(crate) fn elab_keep_sym_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_SYM").as_deref() == Ok("1"))
+}
+
+/// Whether `inst` is a zero-operand symbol materialization
+/// `PLIRON_ELABKEEP_SYM` keeps hoisted.
+pub(crate) fn keep_sym_inst(func: &Function, inst: Inst) -> bool {
+    elab_keep_sym_on()
+        && matches!(
+            func.dfg.insts[inst].opcode(),
+            crate::ir::Opcode::SymbolValue | crate::ir::Opcode::FuncAddr | crate::ir::Opcode::TlsValue
+        )
+}
+
 /// PLIRON (`PLIRON_ELABKEEP_C2`, opt-in): an `iconst` that needs two or
 /// more instructions to materialize keeps the hoist the pipeline gave it
 /// even when its uses sit inside the loop. `ELABKEEP`'s operand rule
@@ -503,20 +528,52 @@ impl<'a> Elaborator<'a> {
         args: &[ElaboratedValue],
         wide: Option<Value>,
         keep_const: bool,
+        keep_sym: bool,
     ) -> Option<LoopStackEntry> {
-        let (orig, ops) = orig_block.get(&inst)?;
+        static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dbg = *DBG.get_or_init(|| std::env::var_os("PLIRON_ELABKEEP_DEBUG").is_some());
+        let Some((orig, ops)) = orig_block.get(&inst) else {
+            if dbg {
+                eprintln!("elabkeepdbg {inst}: not recorded in orig_block");
+            }
+            return None;
+        };
         let mut best = None;
         let mut lp = loop_analysis.innermost_loop(insert_block);
+        if dbg {
+            eprintln!(
+                "elabkeepdbg {inst}: orig {} insert {} innermost {:?} nargs {}",
+                orig,
+                insert_block,
+                lp,
+                args.len()
+            );
+        }
         while let Some(l) = lp {
-            if loop_analysis.is_in_loop(*orig, l)
+            if (loop_analysis.is_in_loop(*orig, l)
+                // PLIRON_ELABKEEP_SYM: the def-placement rule does not
+                // apply to a zero-operand symbol materialization. The
+                // egraph unions the identical copies licm left ahead of
+                // sibling loops into one value, and which copy becomes
+                // canonical is arbitrary — it can be one inside a loop
+                // even when every input copy sat in a preheader. The
+                // materialization is pure and per-use costs a memory
+                // load, so keeping the hoist is never worse than the
+                // re-materialization the sink would pay per iteration;
+                // the register pressure trade is what the knob measures.
+                && !keep_sym)
                 || args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
                 || match wide {
-                    _ if keep_const => {
+                    _ if keep_const || keep_sym => {
                         // PLIRON_ELABKEEP_C2: a constant whose
                         // materialization is two or more instructions is
                         // not a free remat — uses inside the loop do not
                         // sink it (only the def/arg placement rules above
                         // can).
+                        // PLIRON_ELABKEEP_SYM: a zero-operand
+                        // symbol/tls/func materialization neither — it has
+                        // no operands the rule could measure, and its
+                        // per-iteration cost is a load, not an ALU op.
                         false
                     }
                     // A wide constant keeps its hoist only where the
@@ -526,11 +583,27 @@ impl<'a> Elaborator<'a> {
                     None => !ops.iter().any(|&x| use_blocks[x].none_in(loop_analysis, l)),
                 }
             {
+                if dbg {
+                    eprintln!(
+                        "elabkeepdbg {inst}: break at {:?}: orig_in {} args_in {}",
+                        l,
+                        loop_analysis.is_in_loop(*orig, l),
+                        args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
+                    );
+                }
                 break;
             }
-            let Some(e) = loop_entries.get(&l) else { break };
+            let Some(e) = loop_entries.get(&l) else {
+                if dbg {
+                    eprintln!("elabkeepdbg {inst}: no entry for {:?}, break", l);
+                }
+                break;
+            };
             best = Some(e.clone());
             lp = loop_analysis.loop_parent(l);
+        }
+        if dbg {
+            eprintln!("elabkeepdbg {inst}: best {:?}", best.as_ref().map(|e| e.hoist_block));
         }
         best
     }
@@ -1186,6 +1259,7 @@ impl<'a> Elaborator<'a> {
                         arg_values,
                         wide_const(self.func, inst).then(|| self.func.dfg.first_result(inst)),
                         elab_keep_c2_on() && const_cost(self.func, inst) >= 2,
+                        keep_sym_inst(self.func, inst),
                     ) {
                         Some(e) => {
                             self.stats.elaborate_licm_hoist += 1;
