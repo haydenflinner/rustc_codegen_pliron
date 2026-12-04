@@ -8,8 +8,8 @@ license = "MIT OR Apache-2.0"
 pliron-cfg = { path = "../pliron-cfg" }
 pliron = { path = "../vendor/pliron", default-features = false, features = ["std"] }
 pliron-llvm = { path = "../vendor/pliron/pliron-llvm", default-features = false, features = ["std"] }
-cranelift-codegen = { version = "=0.136.7", default-features = false, features = ["std"] }
-cranelift-module = "=0.136.7"
+cranelift-codegen = { version = "=0.137.3", default-features = false, features = ["std"] }
+cranelift-module = "=0.137.3"
 indexmap = "2"
 egg = "0.10"
 rustc-hash = "2"

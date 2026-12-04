@@ -21,9 +21,9 @@ path = "lib.rs"
 anyhow = { version = "1.0.104", features = ["std"] }
 bitflags = { version = "2.13.2", default-features = false, features = ["std"] }
 byteorder = { version = "1.5.0", features = ["std"] }
-cranelift-bitset = { version = "0.136.7", default-features = false, features = ["enable-serde"] }
-cranelift-codegen = { version = "0.136.7", default-features = false, features = ["enable-serde", "gimli", "host-arch", "incremental-cache", "postcard", "serde", "serde_derive", "sha2", "std", "timing", "unwind"] }
-cranelift-entity = { version = "0.136.7", default-features = false, features = ["enable-serde", "serde", "serde_derive"] }
+cranelift-bitset = { version = "0.137.3", default-features = false, features = ["enable-serde"] }
+cranelift-codegen = { version = "0.137.3", default-features = false, features = ["enable-serde", "gimli", "host-arch", "incremental-cache", "postcard", "serde", "serde_derive", "sha2", "std", "timing", "unwind"] }
+cranelift-entity = { version = "0.137.3", default-features = false, features = ["enable-serde", "serde", "serde_derive"] }
 hashbrown = { version = "0.17.1", features = ["allocator-api2", "default-hasher", "equivalent", "inline-more", "raw-entry", "serde"] }
 indexmap = { version = "2.14.2", features = ["std"] }
 libc = { version = "0.2.190", features = ["std"] }
