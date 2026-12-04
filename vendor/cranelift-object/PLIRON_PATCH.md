@@ -1,6 +1,6 @@
 # Why cranelift-object is vendored
 
-Vendored from crates.io cranelift-object 0.137.3 for three changes, each
+Vendored from crates.io cranelift-object 0.138.0 for three changes, each
 marked `PLIRON:` in `src/backend.rs`. They serve patches described in
 `vendor/cranelift-codegen/PLIRON_PATCH.md`:
 
@@ -13,7 +13,7 @@ marked `PLIRON:` in `src/backend.rs`. They serve patches described in
   past a 64-byte boundary behind a never-executed pad (measurement aid,
   default 0 = off; cranelift-codegen item 135).
 
-0.137.3 sync note: the 0.136.7 local Mach-O `N_NO_DEAD_STRIP` ordering fix is
+0.138.0 sync note: the 0.136.7 local Mach-O `N_NO_DEAD_STRIP` ordering fix is
 dropped as upstreamed. Upstream now applies the mutation after
 `add_symbol_data`/`add_symbol_bss`, avoiding object 0.40's frozen
 `N_UNDF|N_EXT` type for `#[used]` data (the proc_macro dylib failure fixed

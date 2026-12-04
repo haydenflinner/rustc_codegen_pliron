@@ -1,4 +1,4 @@
-# Vendored cranelift-assembler-x64 0.137.3
+# Vendored cranelift-assembler-x64 0.138.0
 
 Runtime assembler crate — no source changes of its own. Vendored only so its
 build-dep `cranelift-assembler-x64-meta` resolves to the vendored copy (see

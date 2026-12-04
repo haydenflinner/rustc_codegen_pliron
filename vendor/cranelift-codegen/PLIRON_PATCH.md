@@ -1,15 +1,45 @@
-# Vendored cranelift-codegen 0.137.3
+# Vendored cranelift-codegen 0.138.0
 
 Vendored (like `vendor/regalloc2`) only for small x64 backend changes we want
 tight control over; each is marked `PLIRON:` in the source. Submit upstream
 once proven out on the stage2 benchmark, then drop this copy.
 
-## 0.137.3 rebase sync point (2026-12-03)
+## 0.138.0 rebase sync point (2026-12-04)
+
+The same pliron patch series was replayed onto pristine crates.io 0.138.0 and
+integrated after the workspace compile/fix loop. The numbered entries below
+remain the patch log; this section and the 0.137 sync-point notes together
+are authoritative for what is present. Rebase-specific integration decisions:
+
+- **upstream structure and API migrations stay upstream.** In particular,
+  `MemFlagsData` carries the new volatile bit (`volatile` is mutually
+  exclusive with `readonly`/`can_move` and is verifier-enforced), the
+  boolean memflag setters take an explicit `enabled` argument, and the ISLE
+  `InstDataEtorIter` yields the instruction controlling type rather than a
+  result type. pliron code migrated to those APIs instead of reinstating the
+  0.137 forms.
+- **`opts/pliron.isle` uses the 0.138 `has_type` idiom where a compare's
+  result type is needed.** Compare constructors still receive the controlling
+  operand type. This affects the constant-producing `mincmp`, `lowbits`, and
+  floating-point compare folds; equality-movement rewrite rules that only
+  move compares did not need structural changes.
+- **volatile memory accesses are real volatile accesses.** Lowering no longer
+  encodes volatility with the old `can_move` marker. Consequently no pliron
+  volatile access is also `notrap`; ordinary nonvolatile accesses keep their
+  prior trap flags.
+- upstream's new aarch64 `bitfield_move.isle` and `mov.isle` sources are part
+  of the 0.138 base and are tracked as upstream files, not pliron patches.
+
+The historical 0.137.3 sync-point discussion below is retained because most
+structural decisions are unchanged; read version references there as applying
+to the replayed series unless this section says otherwise.
 
 The 406-commit patch series was extracted patch-at-a-time from the 0.136.7
-vendor tree, replayed onto pristine crates.io 0.137.3, and integrated after a
-workspace compile/fix loop. 0.137.3 is the base because it is the final patch
-release in the 0.137 line. Decisions taken at conflicts:
+vendor tree and first replayed onto pristine crates.io 0.137.3; the present
+tree is the subsequent replay of that series onto crates.io 0.138.0, integrated
+after another workspace compile/fix loop. The conflict decisions below were
+taken at the 0.137 boundary and still apply unless the 0.138 notes above say
+otherwise:
 
 - **MachBuffer/CompiledCode rewrite: upstream structure kept.** Compile-phase
   generics stay out of `MachBufferInner`; upstream's `CompiledCodeStencil`
@@ -67,7 +97,7 @@ are absolute `MaybeRelSourceLoc`s after `CompiledCodeStencil::apply_params`.
 
 The numbered entries below are the historical patch log. Entries describing
 mechanisms dropped or rewritten above are kept for measurement provenance;
-this sync-point section is authoritative for what is present in the 0.137.3
+this sync-point section is authoritative for what is present in the 0.138.0
 tree.
 
 1. `src/isa/x64/abi.rs`: every x64 function, not only leaves, gets no

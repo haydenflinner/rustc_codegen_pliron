@@ -1,6 +1,6 @@
 # Why cranelift-codegen-meta is vendored
 
-Vendored from crates.io cranelift-codegen-meta 0.137.3 so new CLIF
+Vendored from crates.io cranelift-codegen-meta 0.138.0 so new CLIF
 opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
 
 1. `sdot`, `udot`, `udot_acc` pairwise dot-product opcodes (marked

@@ -1,4 +1,4 @@
-# Vendored cranelift-assembler-x64-meta 0.137.3
+# Vendored cranelift-assembler-x64-meta 0.138.0
 
 Build-time instruction tables for `cranelift-assembler-x64`. Vendored to add
 encodings upstream doesn't define; changes are marked `PLIRON:` in source.

@@ -1,4 +1,4 @@
-# Patches vs crates.io cranelift-jit 0.137.3
+# Patches vs crates.io cranelift-jit 0.138.0
 
 ## `src/compiled_blob.rs`: x64 call veneers
 

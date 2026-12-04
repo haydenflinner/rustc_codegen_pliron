@@ -1,6 +1,6 @@
 # Why cranelift-interpreter is vendored
 
-Vendored from crates.io cranelift-interpreter 0.137.3 because its `step`
+Vendored from crates.io cranelift-interpreter 0.138.0 because its `step`
 matches `Opcode` exhaustively, and the vendored cranelift-codegen adds
 `x86_psadbw`, `ctz_nonzero`, `sdot`/`udot`/`udot_acc` and `vswizzle`/`vswizzle2`.
 Changes, all in `src/step.rs`:
