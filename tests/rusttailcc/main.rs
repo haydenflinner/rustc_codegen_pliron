@@ -33,6 +33,16 @@ struct CrateOf<'a> {
 }
 
 #[inline(never)]
+extern "tail" fn crate_sum(c: CrateOf<'static>, extra: u64) -> u64 {
+    c.golden_delicious + c.rome.iter().sum::<u64>() + extra + c.jonagold.map_or(1, |p| *p)
+}
+
+#[inline(never)]
+extern "tail" fn crate_sum_become(c: CrateOf<'static>, extra: u64) -> u64 {
+    become crate_sum(c, extra)
+}
+
+#[inline(never)]
 extern "tail" fn oven_explosion() {
     panic!("bad time");
 }
@@ -103,6 +113,18 @@ fn main() {
         &[],
     );
     assert_eq!(pie, (2292, 403.64201234, 50, 160));
+    assert_eq!(
+        crate_sum_become(
+            CrateOf {
+                mcintosh: 150.0,
+                golden_delicious: 185,
+                jonagold: None,
+                rome: [180, 182, 184, 186, 188, 190, 192, 194, 196, 198, 200, 202],
+            },
+            8,
+        ),
+        2486,
+    );
     assert_eq!(tail_become(10), 31);
     let p: extern "tail" fn(u64) -> u64 = local_tail;
     assert_eq!(p(5), 12);

@@ -161,7 +161,18 @@ pub fn make_sig(ctx: &Context, fn_ty: TypeHandle, exts: &Exts, cc: CallConv) -> 
         // a sane ceiling (huge `repr(align)` types exceed Cranelift's
         // implementation limits) drop the marker and pass the leaves.
         ArgExt::ByVal(n) => {
-            if n <= (1 << 20) && STRUCT_ARG_OK.load(std::sync::atomic::Ordering::Relaxed) {
+            // Cranelift 0.138 rejects StructArgument in `return_call`
+            // lowering (`debug_assert!(!is_tail_call)` in the copy path:
+            // the copies target the caller's incoming argument area, which
+            // a tail call has no frame for). Byval arguments of tail-cc
+            // signatures pass as plain pointers instead, exactly the
+            // aarch64/Windows behavior — both ends are pliron code, and
+            // rustc already hands the callee its own copy for by-move
+            // indirect args.
+            if n <= (1 << 20)
+                && cc != CallConv::Tail
+                && STRUCT_ARG_OK.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 AbiParam::special(t, ArgumentPurpose::StructArgument(n.next_multiple_of(8)))
             } else {
                 p
