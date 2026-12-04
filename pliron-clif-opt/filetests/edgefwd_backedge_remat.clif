@@ -1,0 +1,33 @@
+; test edgefwd
+; A latch forwarder whose four pure instructions feed the loop header's
+; edge arguments. The ultimate target block1 dominates the forwarder's
+; predecessor block2, so this edge closes the loop. edgefwd must not
+; rematerialize the recurrence into block2 and delete the forwarder: the
+; dedicated latch edge block is shape later loop passes depend on.
+; check: jump block3(v20, v23)
+; check: block3(v30: i64, v31: i64):
+function %edgefwd_backedge_remat(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    jump block1(v0, v1)
+
+block1(v10: i64, v11: i64):
+    v12 = icmp ne v10, v11
+    brif v12, block2(v10, v11), block4(v11)
+
+block2(v20: i64, v21: i64):
+    v24 = uload8.i32 notrap v20
+    v22 = iconst.i64 1
+    v23 = iadd v21, v22
+    jump block3(v20, v23)
+
+block3(v30: i64, v31: i64):
+    v32 = iconst.i64 7
+    v33 = iadd v31, v32
+    v34 = band v33, v32
+    v35 = ishl v33, v34
+    jump block1(v30, v35)
+
+block4(v40: i64):
+    return v40
+}

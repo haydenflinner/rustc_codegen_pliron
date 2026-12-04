@@ -357,8 +357,22 @@ fn remat_round(func: &mut Function, cfg: &ControlFlowGraph, renames: &mut Vec<(V
         }
         let params = func.dfg.block_params(b).to_vec();
         let preds: Vec<(Block, Inst)> = cfg.pred_iter(b).map(|p| (p.block, p.inst)).collect();
+        // If the jump target dominates a predecessor, that predecessor's
+        // edge reaches back to an already-entered loop header. Collapsing
+        // the forwarder there is not the acyclic edge cleanup this round is
+        // for: it deletes the dedicated latch edge block that mergechain and
+        // loop rotation use, and moving the recurrence's arithmetic into the
+        // predecessor can leave a materially worse loop shape (regex's
+        // varint reader). This is deliberately not limited to arithmetic
+        // bodies: even a constant-only forwarder is the same CFG edge block,
+        // and the narrower guard was instruction-neutral on the heldout
+        // portfolio.
+        let guard_backedge = pliron_cfg::env_is("PLIRON_EDGEFWD_BACKEDGE_GUARD", "1");
         for (pb, pinst) in preds {
             if pb == b {
+                continue;
+            }
+            if guard_backedge && domtree.block_dominates(t, pb) {
                 continue;
             }
             let dests: Vec<BlockCall> = func.dfg.insts[pinst]

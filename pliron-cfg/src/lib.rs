@@ -37,6 +37,18 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-03: edgefwd declines to clone a pure forwarder body into an
+    // edge whose jump target dominates the predecessor — a loop-closing edge.
+    // The clone deletes the dedicated latch edge block that mergechain/loop
+    // rotation use; in regex's varint reader it directly caused the
+    // post-rebase residual. A constant-only-body narrowing was measured too:
+    // deterministic aarch64-linux callgrind put it within +473/-399
+    // instructions of the uniform guard per program, so the simpler CFG rule
+    // stays uniform. Totals versus the old behavior: regex x0.992171
+    // (-352,063), pulldown-cmark x0.996051 (-181,425), rust-json x0.999848
+    // (-7,072), rust-protobuf x0.999612 (-24,126), rust-html-rewriter
+    // x0.999476 (-48,297). `PLIRON_EDGEFWD_BACKEDGE_GUARD=0` off.
+    "PLIRON_EDGEFWD_BACKEDGE_GUARD",
     // 2026-12-03: per-slice passthrough discrimination — slices of a
     // scalarized aggregate that only round-trip memory->SSA-phi->memory
     // (never computed on) stay in memory instead of threading block params.
