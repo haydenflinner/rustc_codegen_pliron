@@ -4170,6 +4170,8 @@ impl MachInstEmit for Inst {
                 | Inst::MovWide { .. }
                 | Inst::MovK { .. }
                 | Inst::Extend { .. }
+                | Inst::UBfm { .. }
+                | Inst::Bfm { .. }
                 | Inst::FpuMove32 { .. }
                 | Inst::FpuMove64 { .. }
                 | Inst::FpuMove128 { .. }
@@ -4409,6 +4411,8 @@ impl MachInstEmit for Inst {
             | Inst::MovWide { .. }
             | Inst::MovK { .. }
             | Inst::Extend { .. }
+            | Inst::UBfm { .. }
+            | Inst::Bfm { .. }
             | Inst::Nop0
             | Inst::Nop4
             | Inst::ULoad8 { .. }

@@ -489,6 +489,15 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_use(rn);
             collector.reg_reuse_def(rd, 0); // `rn` == `rd`.
         }
+        Inst::UBfm { rd, rn, .. } => {
+            collector.reg_use(rn);
+            collector.reg_def(rd);
+        }
+        Inst::Bfm { rd, rn, rd_in, .. } => {
+            collector.reg_use(rn);
+            collector.reg_use(rd_in);
+            collector.reg_reuse_def(rd, 1); // `rd_in` == `rd`.
+        }
         Inst::MovWide { rd, .. } => {
             collector.reg_def(rd);
         }
@@ -1323,7 +1332,8 @@ impl MachInst for Inst {
             }
             Inst::AluRRRR { rn, rm, ra, .. } => ok(rn) && ok(rm) && ok(ra),
             Inst::AluRRImm12 { rn, .. } | Inst::AluRRImmLogic { rn, .. } | Inst::AluRRImmShift { rn, .. } => ok(rn),
-            Inst::BitRR { rn, .. } | Inst::Extend { rn, .. } => ok(rn),
+            Inst::BitRR { rn, .. } | Inst::Extend { rn, .. } | Inst::UBfm { rn, .. } => ok(rn),
+            Inst::Bfm { rn, rd_in, .. } => ok(rn) && ok(rd_in),
             Inst::Mov { rm, .. } => ok(rm),
             Inst::MovWide { .. } | Inst::MovK { .. } | Inst::CSet { .. } | Inst::CSetm { .. } => true,
             Inst::CSel { rn, rm, .. } | Inst::CSNeg { rn, rm, .. } | Inst::CSInc { rn, rm, .. } => ok(rn) && ok(rm),
