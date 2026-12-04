@@ -1643,10 +1643,17 @@ impl<'a> Elaborator<'a> {
                 }
                 BlockStackEntry::Pop { loop_depth } => {
                     self.value_to_elaborated_value.decrement_depth();
-                    for entry in &self.loop_stack[loop_depth..] {
-                        self.loop_stack_index[entry.lp] = NOT_ON_LOOP_STACK;
+                    // PLIRON_ELABLOOPS=1: `start_block` rebuilds the loop
+                    // stack from each block's nest rather than maintaining it
+                    // as a domtree-subtree stack, so `loop_depth` is not a
+                    // valid length to restore here (the rebuilt stack can be
+                    // shorter than the depth captured for an ancestor).
+                    if !elab_loops_on() {
+                        for entry in &self.loop_stack[loop_depth..] {
+                            self.loop_stack_index[entry.lp] = NOT_ON_LOOP_STACK;
+                        }
+                        self.loop_stack.truncate(loop_depth);
                     }
-                    self.loop_stack.truncate(loop_depth);
                 }
             }
         }
