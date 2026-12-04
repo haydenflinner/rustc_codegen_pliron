@@ -270,6 +270,21 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<crate::machinst::
                     warn!("clobber area too large to describe with a frame register");
                     return Err(CodegenError::CodeTooLarge);
                 }
+                // PLIRON: `SetFPReg` lands RSP at the base of the clobber
+                // area (`FP - frame_offset*16`), but the `PushNonVol RBP`
+                // that follows must pop the saved FP *above* it. Between
+                // the two (in file order: this alloc right after
+                // `SetFPReg`), undo the clobber area so RSP reaches the
+                // saved-FP slot. Without it `RtlVirtualUnwind` reads a
+                // clobber slot as the saved RBP and the whole walk
+                // derails.
+                let clobber_span = u32::from(frame_register_offset) * 16;
+                if clobber_span >= 8 {
+                    unwind_codes.push(UnwindCode::StackAlloc {
+                        instruction_offset,
+                        size: clobber_span,
+                    });
+                }
                 unwind_codes.push(UnwindCode::SetFPReg { instruction_offset });
             }
             &UnwindInst::StackAlloc { size } => {
