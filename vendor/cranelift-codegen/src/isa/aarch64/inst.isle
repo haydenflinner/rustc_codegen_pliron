@@ -4527,7 +4527,7 @@
 (decl pure amode_share_ok (Value) bool)
 (extern constructor amode_share_ok amode_share_ok)
 
-;; PLIRON (`PLIRON_AMODEMAT=1`, opt-in): the `iadd`/`isub` behind a
+;; PLIRON (`PLIRON_AMODEMAT`, default on, `=0` off): the `iadd`/`isub` behind a
 ;; load/store base materializes anyway (a non-amode use forces its
 ;; register), so folding its constant into the access offset saves no
 ;; instruction and only lengthens the input operand's live range — in a
