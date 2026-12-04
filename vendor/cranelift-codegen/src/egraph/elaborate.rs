@@ -13,6 +13,7 @@ use crate::scoped_hash_map::ScopedHashMap;
 use crate::trace;
 use crate::{FxHashMap, FxHashSet};
 use alloc::vec::Vec;
+use core::mem;
 use cranelift_control::ControlPlane;
 use cranelift_entity::{EntitySet, SecondaryMap, packed_option::ReservedValue};
 use smallvec::{SmallVec, smallvec};
@@ -22,6 +23,14 @@ use smallvec::{SmallVec, smallvec};
 pub(crate) fn remat_call_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PLIRON_REMATCALL").as_deref() != Ok("0"))
+}
+
+/// PLIRON: `PLIRON_ELABLOOPS=1` (opt-in) — rebuild the loop stack from
+/// the loop nest of each block instead of popping entries when the
+/// domtree preorder leaves a loop. See `Elaborator::start_block`.
+pub(crate) fn elab_loops_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABLOOPS").as_deref() == Ok("1"))
 }
 
 pub(crate) struct Elaborator<'a> {
@@ -80,6 +89,10 @@ pub(crate) struct Elaborator<'a> {
     /// turn, which would be quadratic in the depth of the loop nest because
     /// `LoopAnalysis::is_in_loop` itself walks the loop tree.
     loop_stack_index: SecondaryMap<Loop, u32>,
+    /// PLIRON (`PLIRON_ELABLOOPS=1`): the stack entry of every loop
+    /// whose header has been visited, so `start_block` can rebuild
+    /// `loop_stack` from a block's loop nest.
+    loop_entries: FxHashMap<Loop, LoopStackEntry>,
     /// The current block into which we are elaborating.
     cur_block: Block,
     /// Values that opt rules have indicated should be rematerialized
@@ -232,6 +245,7 @@ impl<'a> Elaborator<'a> {
             loop_stack: smallvec![],
             active_loop_depth: 0,
             loop_stack_index: SecondaryMap::with_default(NOT_ON_LOOP_STACK),
+            loop_entries: FxHashMap::default(),
             cur_block: Block::reserved_value(),
             remat_values,
             elab_stack: vec![],
@@ -252,6 +266,47 @@ impl<'a> Elaborator<'a> {
             self.loop_stack.len(),
             self.value_to_elaborated_value.depth()
         );
+
+        // PLIRON_ELABLOOPS=1: the loop stack is the loop nest of `block`.
+        // Upstream's explicit domtree-subtree truncation still loses a loop's
+        // entry when an exit block is visited before the rest of the body.
+        // Rebuild from the entries recorded at loop headers when opted in.
+        if elab_loops_on() {
+            for entry in mem::take(&mut self.loop_stack) {
+                self.loop_stack_index[entry.lp] = NOT_ON_LOOP_STACK;
+            }
+            let mut chain: SmallVec<[Loop; 8]> = smallvec![];
+            let mut lp = self.loop_analysis.innermost_loop(block);
+            while let Some(l) = lp {
+                chain.push(l);
+                lp = self.loop_analysis.loop_parent(l);
+            }
+            for &l in chain.iter().rev() {
+                if self.loop_analysis.loop_header(l) == block {
+                    if let Some(idom) = idom {
+                        let e = LoopStackEntry {
+                            lp: l,
+                            hoist_block: idom,
+                            scope_depth: (self.value_to_elaborated_value.depth() - 1) as u32,
+                        };
+                        self.loop_entries.insert(l, e.clone());
+                        self.loop_stack.push(e);
+                    }
+                } else if let Some(e) = self.loop_entries.get(&l) {
+                    self.loop_stack.push(e.clone());
+                }
+            }
+            for (i, entry) in self.loop_stack.iter().enumerate() {
+                self.loop_stack_index[entry.lp] = u32::try_from(i).unwrap();
+            }
+            self.active_loop_depth = self.find_active_loop_depth(block);
+            trace!(
+                "block {}: loop stack is {:?}, active depth {}",
+                block, self.loop_stack, self.active_loop_depth
+            );
+            self.cur_block = block;
+            return;
+        }
 
         // Note that if the *entry* block is a loop header, we will
         // not make note of the loop here because it will not have an
