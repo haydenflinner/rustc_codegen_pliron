@@ -813,7 +813,10 @@ in the scoreboard and in the linked history files.
   ~55 MB each on syn; `history/2026-11-06-siz-mem-attribution.md`).
   Fresh attribution 2026-12-06 (`history/2026-12-06-compile-memory.md`):
   ctime reproduces at geomean 1.519 (regex-wasm 1.759, regex-syntax
-  1.628, syn 1.431 / 255 MiB absolute). xfacts keys and `MEMCACHE` are
+  1.628, syn 1.431 / 255 MiB absolute). With both opt-in representation
+  levers (`PLIRON_IRCOMPACT` + `PLIRON_CONSTINTER`) the fresh five-input
+  ctime geomean is 1.412; syn is 1.275 / 163 MiB absolute. xfacts keys
+  and `MEMCACHE` are
   not the gap; parallel live CGU IR inventory is. `INFLIGHT=4` proves
   the inventory term (-196 MiB on syn) but costs too much wall;
   stage-B-first scheduling and `MEMCAP=700` were measured and rejected.
@@ -831,9 +834,11 @@ in the scoreboard and in the linked history files.
   about a third of syn's gap to LLVM. It is deterministic and
   gate-clean but not byte-identical (syn text -672 B), because shared
   constant identity changes downstream optimization; runtime no-loss
-  evidence is still missing, so it remains opt-in. The next structural
-  levers are span-garbage prevention, slot-arena high water, and the
-  dead unique constant shells that erasure alone cannot reclaim.
+  evidence is still missing, so it remains opt-in. Dead-shell sweeping
+  was measured as only single-digit MiB upside and rejected; slot-arena
+  compaction needs a global operation/value identity remap or a stable
+  value-id representation, so the next tractable structural lever is
+  span-garbage prevention rather than a boundary compactor.
 
 ### Code size
 

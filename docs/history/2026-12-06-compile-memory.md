@@ -179,7 +179,9 @@ sharing, `test.sh constinter` compares the optimized tests/std program's
 output, the ordinary gate is green at 155 jobs, and the same 155-job
 gate is green with `PLIRON_CONSTINTER=1` exported through every leg.
 Runtime no-loss evidence has not been measured yet, so the knob stays
-opt-in.
+opt-in. The quiet-machine runtime measurement for `PLIRON_IRCOMPACT`,
+`PLIRON_CONSTINTER`, and both together is queued as Orca automation
+`2e032318-ba82-4a76-af99-57274b21f389` for 2026-12-07 01:00 EST.
 
 At publish 19,902 of the 28,964 interned shells have no IR or
 global/aggregate use (18,980 distinct constants). Sweeping them is not
@@ -189,6 +191,55 @@ storage remains. That dead-unique residue becomes profitable only after
 slot/pool compaction or a representation that never gives constants an
 operation shell.
 
+## Dead shells and slot arenas: bounded negative
+
+The next two remainder items were measured rather than implemented.
+After interning, syn's whole compile has 19,902 unused constant shells
+at publish (18,980 distinct constants). Even charging several hundred
+bytes per shell for the inline operation slot, result node, use/def
+metadata and side-table entry, perfect early erasure is only a
+single-digit MiB ceiling across all of syn's CGUs. Erasing them at the
+stage-A/B boundary does not release even that: slotmap storage is
+high-water storage and the result pools are append-only. Erasing earlier
+can help only when later operations reuse the vacated slots, while much
+of the dead-constant population is produced after the post-inline high
+water. A sweep is therefore complexity and debug-info escape analysis
+for a noise-level memory return; it was rejected.
+
+Slot-arena compaction is the large term but is not a bounded local
+compactor. Moving a live operation down into a vacant slot changes its
+`Ptr<Operation>`; because every result `Value` embeds that defining
+operation pointer, the move changes value identities too. Those keys are
+stored throughout the IR use lists, operands, constants (including
+nested aggregates), function/global records, debug notes, profile tables
+and the pass `State` side tables. A correct compactor would need a
+global operation-and-value remap with no missed owner, or a redesign in
+which `Value` uses a stable id independent of the operation slot. It
+also cannot reduce the stage-A high-water peak when placed at the
+boundary; it would only shrink parked CGUs. That is a representation
+design project, not a memory-lane patch.
+
+## Combined-lever ctime geomean
+
+A fresh three-run `harness/ctime.py` with `PLIRON_IRCOMPACT=1` and
+`PLIRON_CONSTINTER=1` measured all five inputs at rev `70ae36b1bc`.
+Peak RSS is the median child `wait4` peak; daytime wall times were noisy
+and are not evidence here.
+
+| input | LLVM peak | combined peak | RSS ratio | prior ratio |
+|---|---:|---:|---:|---:|
+| kernels | 152.5 MiB | 197.0 MiB | 1.291 | 1.391 |
+| kernels-wasm | 128.9 MiB | 171.2 MiB | 1.328 | 1.418 |
+| regex-syntax | 284.6 MiB | 452.3 MiB | 1.589 | 1.628 |
+| regex-wasm | 253.8 MiB | 410.7 MiB | 1.618 | 1.759 |
+| syn | 595.0 MiB | 758.4 MiB | 1.275 | 1.431 |
+| **geomean** |  |  | **1.412** | **1.519** |
+
+Thus the two opt-in representation levers close about 0.106 of the
+1.519 memory geomean ratio, with syn's absolute gap to LLVM down to
+163 MiB in this measurement. They remain opt-in until the queued runtime
+no-loss measurement completes.
+
 Longer-term structural levers, in order:
 
 1. make span rewrites reuse storage or collect spans incrementally, so
@@ -196,9 +247,10 @@ Longer-term structural levers, in order:
    without its copy cost or too-late placement);
 2. compact the slot arenas or make vacant slots cheap (hard: `Ptr` keys
    are embedded throughout the IR and side tables);
-3. collect dead unique constant shells or represent constants without
-   one `UndefOp` per distinct constant value (hard: `Value` currently
-   requires an operation or block definition);
+3. represent constants without one `UndefOp` per distinct constant
+   value (hard: `Value` currently requires an operation or block
+   definition; sweeping dead unique shells alone is the bounded negative
+   above);
 4. reduce post-inline op count; constants as separate ops are part of
    the 1.29M-vs-LLVM's ~160k-instruction disparity already noted in the
    October memory notes.
