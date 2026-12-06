@@ -52,8 +52,9 @@ not a separate landed waiver.
 
 Follow-on probe: `PLIRON_INLINE_LEANCOST_PCT=35` on top of the flipped
 hotwarm waiver was not a further win. The combination kept
-`assemble_operator` at 10,136 B and changed only 20 functions for +3,603 B
-module growth (3,351,782 -> 3,354,369 B); placement timing was 54.710 ms
+`assemble_operator` at 10,136 B and changed only 20 functions for +3,603 B of
+net function-size churn and +2,587 B of total module growth
+(3,351,782 -> 3,354,369 B); placement timing was 54.710 ms
 against 54.630 ms for hotwarm alone in the same run, with LLVM 47.158 ms.
 The older pct35-only artifact only looked faster because it independently
 admitted the same `wrap_mut` constructor. Relaxing the lean/raw ratio from
