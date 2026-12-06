@@ -74,7 +74,7 @@ def snapshot_backend(keyed=False):
 def wait_resources(a):
     quiet = 0
     while True:
-        action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree)
+        action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree, min_swapfree=a.min_swapfree)
         if action == "ok":
             print(f"[{time.strftime('%H:%M:%S')}] resources: {why}", flush=True)
             return True
@@ -100,7 +100,7 @@ def run_guarded(cmd, a, label, env):
             return p.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree)
+        action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree, min_swapfree=a.min_swapfree)
         try:
             if action == "wait" and not stopped:
                 os.killpg(p.pid, signal.SIGSTOP)
@@ -217,6 +217,7 @@ def main():
         p.add_argument("--env", action="append", default=[], help="extra K=V for the runner")
         p.add_argument("--max-load", type=float, default=36.0)
         p.add_argument("--min-memfree", type=int, default=0, help="stand down below this macOS memory-free percent")
+        p.add_argument("--min-swapfree", type=int, default=0, help="stand down below this macOS swap-free percent")
         if name == "rustlantis":
             p.add_argument("--window", type=int, default=100)
             p.add_argument("--jobs", type=int, default=3)

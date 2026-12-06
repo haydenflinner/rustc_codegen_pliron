@@ -24,6 +24,21 @@ def memory_free_percent():
     return int(m.group(1)) if m else None
 
 
+def swap_free_percent():
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.check_output(["sysctl", "vm.swapusage"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    nums = re.findall(r"=\s*([0-9]+(?:\.[0-9]+)?)M", out)
+    if len(nums) < 3:
+        return None
+    total, free = float(nums[0]), float(nums[2])
+    return 100.0 * free / total if total else None
+
+
 def load1():
     try:
         return os.getloadavg()[0]
@@ -31,7 +46,7 @@ def load1():
         return 0.0
 
 
-def check(root, min_disk_gb=10.0, max_load=0.0, min_memfree=0):
+def check(root, min_disk_gb=10.0, max_load=0.0, min_memfree=0, min_swapfree=0):
     free = shutil.disk_usage(root).free / (1 << 30)
     if free < min_disk_gb:
         return "stop", f"disk free {free:.1f}GiB below {min_disk_gb:g}GiB floor"
@@ -41,7 +56,12 @@ def check(root, min_disk_gb=10.0, max_load=0.0, min_memfree=0):
     mem = memory_free_percent()
     if min_memfree and mem is not None and mem < min_memfree:
         return "wait", f"memory free {mem}% below {min_memfree}%"
+    swap = swap_free_percent()
+    if min_swapfree and swap is not None and swap < min_swapfree:
+        return "wait", f"swap free {swap:.0f}% below {min_swapfree}%"
     detail = f"disk {free:.1f}GiB load1 {load:.1f}"
     if mem is not None:
         detail += f" memfree {mem}%"
+    if swap is not None:
+        detail += f" swapfree {swap:.0f}%"
     return "ok", detail

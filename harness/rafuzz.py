@@ -403,7 +403,7 @@ def cmd_loop(a):
         pending = set()
         while True:
             while len(pending) < a.jobs and not (deadline and time.time() > deadline):
-                action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree)
+                action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree, min_swapfree=a.min_swapfree)
                 if action != "ok":
                     if action == "stop":
                         log.say(f"loop STOP: {why}")
@@ -470,6 +470,7 @@ def main():
     ap.add_argument("--clif-check", default="")
     ap.add_argument("--max-load", type=float, default=0.0, help="loop: stand down above this load1 (0 disables)")
     ap.add_argument("--min-memfree", type=int, default=0, help="loop: stand down below this macOS memory-free percent")
+    ap.add_argument("--min-swapfree", type=int, default=0, help="loop: stand down below this macOS swap-free percent")
     ap.add_argument("--if-changed", action="store_true",
                     help="quick: skip unless vendor/regalloc2, machinst or the fuzzer changed since main")
     a = ap.parse_args()

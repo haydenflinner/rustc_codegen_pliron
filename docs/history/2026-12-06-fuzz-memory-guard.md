@@ -35,9 +35,9 @@ failure:
   guard is tripped and resumes it when pressure clears.
 
 The standing chains were restarted with high stand-down thresholds
-(48-54% kernel memory-free depending on lane). At the time of writing the
-machine was at ~49% with multi-GB swap growth, so all lanes were correctly
-waiting rather than fuzzing. rafuzz additionally has a tiny shell wrapper
+(48-54% kernel memory-free depending on lane, plus a 10% swap-free floor).
+At the time of writing the machine was at ~49% memory-free with only ~5% of
+swap free, so all lanes were correctly waiting rather than fuzzing. rafuzz additionally has a tiny shell wrapper
 that rechecks once a minute if the Python loop itself is killed.
 
 Consequence: coverage is intentionally zero during memory pressure. That
