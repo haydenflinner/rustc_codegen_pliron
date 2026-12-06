@@ -1387,10 +1387,11 @@ pub fn run(
     // while the kernel regression shape is a hot closure called inside the
     // benchmarking loop. Merging sequential loops is the LLVM shape; moving
     // a loop into a loop is not.
-    // `=5` narrows that waiver to call-dense glue: at least three warm
-    // calls, and at least one warm call per hundred warm ops. Iterator
-    // adapter bodies clear that bar easily; allocator and arithmetic loops
-    // do not (dlmalloc `sys_alloc`: 2 warm calls in 1,103 warm ops).
+    // `=5` narrows that waiver to large call-dense glue: at least 800 ops,
+    // three warm calls, and one warm call per hundred warm ops. Iterator
+    // adapter bodies clear that bar; allocator and arithmetic loops do not
+    // (dlmalloc `sys_alloc`: 2 warm calls in 1,103 warm ops), and small
+    // control loops keep mode 3's one-loop bar.
     let once_manyloops = once_mode == "4" || once_mode == "5";
     let once_calldense = once_mode == "5";
     // `PLIRON_INLINE_FANIN=<m>` (0 = off; default 8 via DEFAULT_VALUES):
@@ -2062,7 +2063,7 @@ pub fn run(
                                         .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                                         .contains(&b)
                                         || (once_calldense
-                                            && !(ci.nwarm >= 3 && ci.nwarm.saturating_mul(100) >= ci.nwarm_ops))
+                                            && !(ci.n >= 800 && ci.nwarm >= 3 && ci.nwarm.saturating_mul(100) >= ci.nwarm_ops))
                                 } else {
                                     took_loop
                                         || !loops
