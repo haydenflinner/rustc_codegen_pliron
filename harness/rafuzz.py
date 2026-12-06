@@ -38,6 +38,9 @@ regalloc2 and machinst sources read that are missing from the table.
 """
 import argparse, concurrent.futures as cf, hashlib, json, os, random, re, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import memguard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "rafuzz")
 RAFUZZ_DIR = os.path.join(ROOT, "tools", "rafuzz")
@@ -391,10 +394,27 @@ def cmd_loop(a):
             f"seed {st['next_seed']}, clif-check {cc if os.path.exists(cc) else '(missing: ra2 only)'}")
     stats = {"ra2_runs": 0, "clif_runs": 0, "fail_runs": 0}
     k = 0
+    pause_logged = False
     with cf.ThreadPoolExecutor(a.jobs) as ex:
         pending = set()
         while True:
             while len(pending) < a.jobs and not (deadline and time.time() > deadline):
+                action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree)
+                if action != "ok":
+                    if action == "stop":
+                        log.say(f"loop STOP: {why}")
+                        deadline = time.time() - 1
+                        break
+                    # Do not add work during memory/load pressure. Drain the
+                    # one low-intensity job already running, then re-check.
+                    if not pause_logged:
+                        log.say(f"loop waiting: {why}")
+                        pause_logged = True
+                    if not pending:
+                        time.sleep(60)
+                        continue
+                    break
+                pause_logged = False
                 k += 1
                 if os.path.exists(cc) and k % a.clif_share == 0:
                     corpus, every = CLIF_SETS[(k // a.clif_share) % len(CLIF_SETS)]
@@ -440,6 +460,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=0, help="seeds per ra2 run (loop 20000, quick 1500)")
     ap.add_argument("--clif-share", type=int, default=4, help="loop: every Kth run is a CLIF run")
     ap.add_argument("--clif-check", default="")
+    ap.add_argument("--max-load", type=float, default=0.0, help="loop: stand down above this load1 (0 disables)")
+    ap.add_argument("--min-memfree", type=int, default=0, help="loop: stand down below this macOS memory-free percent")
     ap.add_argument("--if-changed", action="store_true",
                     help="quick: skip unless vendor/regalloc2, machinst or the fuzzer changed since main")
     a = ap.parse_args()

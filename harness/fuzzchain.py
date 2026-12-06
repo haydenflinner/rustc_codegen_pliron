@@ -11,9 +11,13 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import memguard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "fuzzchain")
@@ -67,34 +71,47 @@ def snapshot_backend(keyed=False):
     return dst
 
 
-def resources():
-    """(ok, why): leave enough disk for other lanes and don't add rustc load to
-    an already saturated machine."""
-    free = shutil.disk_usage(ROOT).free / (1 << 30)
-    try:
-        import re
-        nums = re.findall(r"[0-9]+(?:\\.[0-9]+)?", subprocess.check_output(["sysctl", "-n", "vm.loadavg"], text=True))
-        load = float(nums[0]) if nums else 0.0
-    except Exception:
-        load = 0.0
-    if free < 10:
-        return False, f"disk free {free:.1f}GiB below 10GiB floor"
-    if load > 36:
-        return False, f"load1 {load:.1f} above 36"
-    return True, f"disk {free:.1f}GiB load1 {load:.1f}"
-
-
-def wait_resources():
+def wait_resources(a):
+    quiet = 0
     while True:
-        ok, why = resources()
-        if ok:
+        action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree)
+        if action == "ok":
             print(f"[{time.strftime('%H:%M:%S')}] resources: {why}", flush=True)
             return True
-        if why.startswith("disk"):
+        if action == "stop":
             print(f"[{time.strftime('%H:%M:%S')}] STOP: {why}", flush=True)
             return False
-        print(f"[{time.strftime('%H:%M:%S')}] waiting: {why}", flush=True)
+        # Stand down rather than compete with memory pressure: log the first
+        # transition and then roughly once per hour while paused.
+        if quiet % 60 == 0:
+            print(f"[{time.strftime('%H:%M:%S')}] waiting: {why}", flush=True)
+        quiet += 1
         time.sleep(60)
+
+
+def run_guarded(cmd, a, label, env):
+    """Run one batch, SIGSTOPing its process group while the machine is under
+    memory/load pressure and resuming it when the guard clears. The chain thus
+    stands down instead of asking earlyoom to choose a victim."""
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, start_new_session=True)
+    stopped = False
+    while True:
+        try:
+            return p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree)
+        try:
+            if action == "wait" and not stopped:
+                os.killpg(p.pid, signal.SIGSTOP)
+                stopped = True
+                print(f"[{time.strftime('%H:%M:%S')}] {label}: paused child ({why})", flush=True)
+            elif action == "ok" and stopped:
+                os.killpg(p.pid, signal.SIGCONT)
+                stopped = False
+                print(f"[{time.strftime('%H:%M:%S')}] {label}: resumed child ({why})", flush=True)
+        except ProcessLookupError:
+            pass
 
 
 def copy_results(label, start, end):
@@ -111,7 +128,7 @@ def rustlantis(a):
         print(f"{a.label}: already failed at seed {st.get('failed_seed')}; not restarting", flush=True)
         return 1
     for _ in range(a.rounds):
-        if not wait_resources():
+        if not wait_resources(a):
             st["status"] = "stopped-resource"
             save_state(a.label, st)
             return 2
@@ -123,14 +140,14 @@ def rustlantis(a):
                "--fuzz-seeds", f"{start}:{end}"]
         print(f"[{time.strftime('%H:%M:%S')}] {a.label}: seeds [{start}..{end}) jobs={a.jobs}", flush=True)
         t = time.time()
-        r = subprocess.run(cmd, cwd=ROOT, env=env)
+        rc = run_guarded(cmd, a, a.label, env)
         copy_results(a.label, start, end)
         st["rounds"] = st.get("rounds", 0) + 1
-        if r.returncode:
-            st.update(status="failed", failed_seed=start, failed_range=[start, end], rc=r.returncode)
+        if rc:
+            st.update(status="failed", failed_seed=start, failed_range=[start, end], rc=rc)
             save_state(a.label, st)
-            print(f"[{time.strftime('%H:%M:%S')}] {a.label}: FAIL rc={r.returncode} range [{start}..{end}); stopping", flush=True)
-            return r.returncode
+            print(f"[{time.strftime('%H:%M:%S')}] {a.label}: FAIL rc={rc} range [{start}..{end}); stopping", flush=True)
+            return rc
         st["next"] = end
         st["status"] = "running"
         save_state(a.label, st)
@@ -146,7 +163,7 @@ def wasm(a):
         print(f"{a.label}: already failed at seed {st.get('failed_seed')}; not restarting", flush=True)
         return 1
     for _ in range(a.rounds):
-        if not wait_resources():
+        if not wait_resources(a):
             st["status"] = "stopped-resource"
             save_state(a.label, st)
             return 2
@@ -156,8 +173,8 @@ def wasm(a):
         cmd = ["bash", "tests/wasm/fuzz.sh", str(seed), str(a.batch)]
         print(f"[{time.strftime('%H:%M:%S')}] {a.label}: wasm seed {seed} batch={a.batch}", flush=True)
         t = time.time()
-        r = subprocess.run(cmd, cwd=ROOT, env=env)
-        if r.returncode:
+        rc = run_guarded(cmd, a, a.label, env)
+        if rc:
             faildir = os.path.join(OUT, "failures", f"wasm-{seed}")
             os.makedirs(faildir, exist_ok=True)
             artifacts = [("target/wasm-fuzz/crate/lib.rs", "lib.rs"),
@@ -167,10 +184,10 @@ def wasm(a):
                 src = os.path.join(ROOT, rel)
                 if os.path.exists(src):
                     shutil.copy2(src, os.path.join(faildir, outname))
-            st.update(status="failed", failed_seed=seed, rc=r.returncode)
+            st.update(status="failed", failed_seed=seed, rc=rc)
             save_state(a.label, st)
-            print(f"[{time.strftime('%H:%M:%S')}] {a.label}: FAIL rc={r.returncode} seed {seed}; artifacts in {faildir}", flush=True)
-            return r.returncode
+            print(f"[{time.strftime('%H:%M:%S')}] {a.label}: FAIL rc={rc} seed {seed}; artifacts in {faildir}", flush=True)
+            return rc
         st["next"] = seed + 1
         st["rounds"] = st.get("rounds", 0) + 1
         st["status"] = "running"
@@ -198,6 +215,8 @@ def main():
         p.add_argument("--start", type=int, required=True)
         p.add_argument("--rounds", type=int, default=1000000)
         p.add_argument("--env", action="append", default=[], help="extra K=V for the runner")
+        p.add_argument("--max-load", type=float, default=36.0)
+        p.add_argument("--min-memfree", type=int, default=0, help="stand down below this macOS memory-free percent")
         if name == "rustlantis":
             p.add_argument("--window", type=int, default=100)
             p.add_argument("--jobs", type=int, default=3)
