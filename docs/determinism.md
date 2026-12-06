@@ -74,16 +74,18 @@ regex-syntax objects are byte-identical (`DEADFREE` on), as they are with
 The memory knobs of 2026-10-27 (docs/history/2026-10-27-memory2.md) are in
 this class: `PLIRON_LOWERFREE` frees a CGU's IR earlier, `PLIRON_JEARENA`
 changes which jemalloc arena holds an allocation and when freed pages go
-back to the OS, and `PLIRON_CGU_ACAP=N` delays the start of stage A. None
-may change a byte. `test.sh lowerfree` compares every CGU object of
-tests/std built with `PLIRON_LOWERFREE=0 PLIRON_JEARENA=0` against the
+back to the OS, `PLIRON_CGU_ACAP=N` delays the start of stage A, and
+`PLIRON_IRCOMPACT=1` only changes where entries sit inside a CGU's private
+span pools. None may change a byte. `test.sh lowerfree` compares every
+CGU object of tests/std built with `PLIRON_LOWERFREE=0 PLIRON_JEARENA=0` against the
 default build; the `lowerfree-wasm` stanza does the same for the wasm
 bench kernels (run it by name: the gate's stanza scan does not match the
 hyphen, so neither the gate nor `quick.py` runs it). `detcheck.py`'s `acap2`
 variant checks the CGU cap. Its `memfree` variant sets
 `PLIRON_LOWERFREE=1 PLIRON_JEARENA=1`, which are now the defaults
 (`pliron-cfg` `DEFAULT_ON`), so it compares the default build with itself
-and checks nothing.
+and checks nothing. `test.sh ircompact` does the same object comparison
+for the span-pool compactor.
 
 ### R4. No output order from unordered iteration
 

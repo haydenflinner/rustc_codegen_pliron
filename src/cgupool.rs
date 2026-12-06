@@ -891,6 +891,15 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 FactsMode::Publish(job.ord),
             );
             job.iropt += t.elapsed();
+            if env_is("PLIRON_IRCOMPACT", "1") {
+                let dropped = job.parts.ctx.compact_ir_pools();
+                if pliron_cfg::env_set("PLIRON_MEM_MARK") {
+                    pliron_cfg::mark(&format!(
+                        "ircompact {} dropped-result/operand/succ/barg/region={dropped:?}",
+                        job.name
+                    ));
+                }
+            }
             job.step = Step::B;
             pliron_cfg::mark(&format!("publish {} ord={} ir={:?}", job.name, job.ord, job.parts.ctx.ir_stats()));
             if pliron_cfg::env_set("PLIRON_MEM_MARK") {

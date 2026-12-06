@@ -819,9 +819,14 @@ in the scoreboard and in the linked history files.
   stage-B-first scheduling and `MEMCAP=700` were measured and rejected.
   The largest reducible representation term is orphaned append-only
   span-pool entries plus slot-arena high water inside each post-inline
-  `Context`; span-pool compaction at the stage-A/B boundary is the next
-  lever, with constants' orphan `UndefOp` placeholders the harder
-  structural remainder.
+  `Context`. `PLIRON_IRCOMPACT=1` is the validated opt-in boundary
+  compactor: on syn it drops 3.70M orphaned pool entries (69%) and is
+  byte-identical, but median peak RSS falls only 26.7 MiB (853.0 ->
+  826.3) with a possible small wall cost, because much of the peak is
+  stage-A high water before the boundary and the untouched op/block slot
+  arenas now dominate. It remains opt-in; the next lever is preventing
+  span garbage or attacking slot-arena high water, with constants'
+  orphan `UndefOp` placeholders the harder structural remainder.
 
 ### Code size
 

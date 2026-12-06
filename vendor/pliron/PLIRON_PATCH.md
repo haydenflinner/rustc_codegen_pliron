@@ -57,6 +57,12 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
 - **Arena pre-sizing** (`src/context.rs`): `Context::reserve_ir`
   pre-reserves the op/block arenas and flat pools; the embedder sizes it
   from the CGU's mono-item count.
+- **Span-pool compaction** (`src/context.rs`): at a pass boundary
+  `Context::compact_ir_pools` rebuilds each flat span pool with only the
+  entries live spans still reference, rewriting span offsets but not the
+  entries' order or contents. Empty spans can carry stale nonzero offsets;
+  they receive any valid compacted offset because they own no entries.
+  The embedder invokes it under `PLIRON_IRCOMPACT=1`.
 - **Cross-context replication visibility** (`src/operation.rs`,
   `src/attribute.rs`, `src/basic_block.rs`): `Operation::concrete_op_info`
   and `ConcreteOpInfo` are pub, `attr_get`/`attr_intern` are pub, and

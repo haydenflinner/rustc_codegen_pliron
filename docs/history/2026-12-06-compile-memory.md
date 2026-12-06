@@ -79,19 +79,72 @@ old entries, and erased ops never return their pool entries. This is
 the largest reducible representation cost inside a CGU short of reducing
 op count itself.
 
-The next lever is therefore span-pool compaction at the stage-A/stage-B
-boundary: preserve every live span's contents and order, rewrite only
-pool offsets, and drop orphaned entries. This should be representation
-only — `Value` identity is `(defining entity, uid)` rather than pool
-position, and use identity is the independent `use_uid` — but it needs a
-validated implementation and byte-identical corpus evidence before it
-can land. An attempted implementation in this lane could not even be
-compiled to completion while earlyoom was killing release `rustc` jobs,
-so it was reverted rather than landed unvalidated.
+## Span-pool compaction result (`PLIRON_IRCOMPACT=1`, opt-in)
+
+The boundary compactor landed as an opt-in memory-layout probe. It sorts
+each Context's live spans by old pool offset, moves their entries to the
+front of a fresh pool without changing contents or relative order, and
+rewrites only span offsets. Empty spans are the subtle case: they own no
+entries but can carry a stale nonzero offset, so they must still be
+rewritten to any in-bounds offset without disturbing the scan over
+non-empty spans. `pliron-ir-opt/tests/ircompact.rs` covers operand-span
+orphans, a nonzero-offset empty block-argument span, byte-identical
+printing, slice bounds, and idempotence.
+
+Correctness evidence on syn: a release compile with the knob completes,
+and the emitted `libsyn.rlib` is byte-identical to the default compile
+(SHA-256 `ee13c465…c4d7`, text bytes 1,088,420 in both). The first real
+compile did ICE before the empty-span fix — exactly the validation this
+surgery needed. The gate is green both normally and with
+`PLIRON_IRCOMPACT=1` exported, and the new `test.sh ircompact`
+stanza compiles tests/std at eight CGUs, checks the
+compactor ran, and compares every object byte-for-byte against the
+default build.
+
+The pool garbage is enormous. Summed over syn's 16 CGUs at publish:
+
+| pool | entries before | entries after | dropped |
+|---|---:|---:|---:|
+| operands | 2,849,951 | 735,569 | 2,114,382 |
+| results | 1,705,662 | 727,047 | 978,615 |
+| successors | 495,548 | 148,722 | 346,826 |
+| block args | 281,160 | 23,221 | 257,939 |
+
+That is 3.70M orphaned entries out of 5.33M, about 69%. Per large CGU
+this is roughly 12-15 MiB of dirty pool memory (for example cgu.10's
+operand+result+block-arg pools go from about 14 MiB to about 3 MiB by
+the capacity accounting). The operation/block slot arenas, use slots,
+and dense side tables are untouched and now dominate the remaining
+Context memory.
+
+Five alternating release-compile runs of syn (median; output hash was
+identical in every pair checked):
+
+| variant | peak RSS | wall |
+|---|---:|---:|
+| default | 853.0 MiB | 3.07 s |
+| `PLIRON_IRCOMPACT=1` | 826.3 MiB | 3.21 s |
+
+So the validated median win is 26.7 MiB (3.1% of process peak, about a
+tenth of syn's 255 MiB gap to LLVM), with a possible small wall cost
+(0.15 s median, but timing noise is large). This is not enough evidence
+for a default flip. It stays opt-in.
+
+The ceiling is structural: several single-run footprints reach their
+maximum during stage-A itself (`sroa`/`xfacts`, before the boundary
+compaction can run), so compacting at the boundary mostly helps parked
+and stage-B overlap rather than the stage-A high-water mark. Moving
+compaction earlier would miss spans orphaned by later passes and still
+would not compact the much larger operation/block slot arenas. The next
+real memory lever is therefore not more copies of this compactor; it is
+either preventing span garbage at rewrite time or attacking slot-arena
+high water.
 
 Longer-term structural levers, in order:
 
-1. compact or otherwise collect the flat span pools (above);
+1. make span rewrites reuse storage or collect spans incrementally, so
+   the garbage is never created (harder than boundary compaction but
+   without its copy cost or too-late placement);
 2. compact the slot arenas or make vacant slots cheap (hard: `Ptr` keys
    are embedded throughout the IR and side tables);
 3. represent constants without one orphan `UndefOp` per constant value

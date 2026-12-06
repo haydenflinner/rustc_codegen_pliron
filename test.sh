@@ -866,6 +866,23 @@ t_lowerfree() {
   diff <($out/lowerfree-stock$exe 2>&1 | sed -E "$tid") <($out/lowerfree$exe 2>&1 | sed -E "$tid")
 }
 
+# r[verify iropt.ircompact]
+# r[verify par.det.throttle]
+t_ircompact() {
+  # PLIRON_IRCOMPACT rebuilds each CGU's span pools at the stage-A/B
+  # boundary. The rewrite is representation-only, so every CGU object must
+  # be byte-identical to the default build, and the trace must show the
+  # compactor actually ran.
+  local f
+  rm -rf $out/ircompact-off $out/ircompact-on $out/ircompact.log
+  rustc $BE --edition 2024 -O -C codegen-units=8 --emit obj --out-dir $out/ircompact-off tests/std/main.rs || return 1
+  PLIRON_IRCOMPACT=1 PLIRON_MEM_MARK=1 PLIRON_TRACE_FILE=$out/ircompact.log rustc $BE --edition 2024 -O -C codegen-units=8 --emit obj --out-dir $out/ircompact-on tests/std/main.rs || return 1
+  grep -q "ircompact .*dropped-result" $out/ircompact.log || { echo "ircompact: compactor did not run" >&2; return 1; }
+  for f in $out/ircompact-off/*.o; do
+    cmp $f $out/ircompact-on/${f##*/} || { echo "ircompact: ${f##*/} differs from the default build" >&2; return 1; }
+  done
+}
+
 t_lowerfree_wasm() {
   # The wasm path of PLIRON_LOWERFREE: the emitter reads its signatures and
   # link/custom sections from the Context before lowering, so the Context
@@ -2300,6 +2317,7 @@ want mcrdwrap && t_mcrdwrap
 want xfactsplugin && t_xfactsplugin
 want deadfree && t_deadfree
 want lowerfree && t_lowerfree
+want ircompact && t_ircompact
 want lowerfree-wasm && t_lowerfree_wasm
 want xcgurot && t_xcgurot
 want xcgufnptr && t_xcgufnptr
