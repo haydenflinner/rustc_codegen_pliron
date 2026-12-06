@@ -65,6 +65,11 @@ Correctness inputs: crates tier 1 run in the default `--deps stock` mode
 self-host run. x86-64 was last measured 2026-11-29. The fuzz suite did
 not run for this card (no rustlantis generator on the machine).
 
+2026-12-06 spot re-measure, SIZ only (not a full card rewrite): the
+five-input machine-code geomean is 1.503 and the existing wasm bench
+module ratio is 1.607, for a card-style 1.520; see
+`history/2026-12-06-code-size.md`.
+
 What moved since the 2026-11-13 card: SPD 0.962 -> 0.897, wasm 1.019
 -> 0.922 (the 2026-11-16 wasm work: `history/2026-11-16-wasm-night.md`)
 and native 0.908 -> 0.873 (not worked on that night; two of its
@@ -932,6 +937,19 @@ in the scoreboard and in the linked history files.
   shims always elect since they survive inlining regardless.
   `=1`/`=all`/`=0` keep the older copy modes.
   `history/2026-11-06-xcgu-dedup.md`.
+
+  Fresh artifact attribution 2026-12-06
+  (`history/2026-12-06-code-size.md`): current five-input machine-code
+  geomean is 1.503, or 1.520 including the 1.607 wasm bench module.
+  kernels remains worst at 1.906, but its once-large byte-identical
+  xcgu-copy term is now below 1 KB; the net +26.5 KB is concentrated
+  in out-of-line hashbrown/sort/kernel bodies and inlining shape.
+  `PLIRON_XCGU=0` removes 9.9 KB mostly by removing profitable
+  caller specialization, so it is not a no-loss lever. regex-syntax
+  still has ~11.8 KB of byte-identical repeated fmt monomorphs, but
+  lowering `XCGU_MONOMIN` grows total text (100: +5.4 KB, 1: +43.6
+  KB) because owner defs survive even where copies inline away; the
+  open dedup lever is survivor-aware, not blanket election.
 - **Emulated-EH tax (measured 2026-11-12, x86-64 COFF).** On a
   call-heavy probe (5254 B vs 2437 B LLVM = 2.16x, 1226 vs 694
   insts): every maythrow call site pays `load __pliron_eh.flag;
