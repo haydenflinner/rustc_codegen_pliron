@@ -621,6 +621,28 @@ t_inlinev8cap() {
   fi
 }
 
+t_inlineonce4() {
+  # PLIRON_INLINE_ONCE=4 (wasm): a caller that was loop-free before the
+  # site can absorb more than one looped single-caller callee; a call
+  # already inside a loop still cannot. Remarks decide.
+  local f cnt
+  for f in once3 once4; do
+    rm -f $out/inlineonce4_$f.rem.*
+    if [ $f = once4 ]; then mode=4; else mode=3; fi
+    PLIRON_INLINE_ONCE_WASM=$mode PLIRON_REMARKS=$out/inlineonce4_$f.rem \
+      rustc $BE --crate-type=lib --edition 2021 -O -C codegen-units=1 --target wasm32-unknown-unknown \
+        --emit obj -o $out/inlineonce4_$f.o tests/inlineonce4/lib.rs || return 1
+  done
+  cnt() { awk -F '\t' -v c="$1" -v m="$2" -v file="$3" '$1 == "inline" && index($2, c) && index($3, m) && $4 ~ /reject \(score\)/ { n++ } END { print n+0 }' $out/inlineonce4_$3.rem.*; }
+  local a3 b3 c3 a4 b4 c4
+  a3=$(cnt drive 5loopa once3); b3=$(cnt drive 5loopb once3); c3=$(cnt spin 5loopc once3)
+  a4=$(cnt drive 5loopa once4); b4=$(cnt drive 5loopb once4); c4=$(cnt spin 5loopc once4)
+  if [ $((a3 + b3)) -eq 0 ] || [ "$a4" -ne 0 ] || [ "$b4" -ne 0 ] || [ "$c4" -eq 0 ]; then
+    echo "inlineonce4: score rejects drive loopa/loopb mode3=$a3/$b3 mode4=$a4/$b4, spin loopc mode4=$c4 (want one of first pair >0, 0, 0, >0)" >&2
+    return 1
+  fi
+}
+
 t_maskelimloop() {
   # PLIRON_WASM_MASKELIM: no `& 255` left on the bignum borrow carried
   # around `big_sub`'s limb loop (the mask fixpoint starts operators at 0
@@ -2248,6 +2270,7 @@ want sroa && t_sroa
 want inlinecm && t_inlinecm
 want inlinelean && t_inlinelean
 want inlinev8cap && t_inlinev8cap
+want inlineonce4 && t_inlineonce4
 want maskelimloop && t_maskelimloop
 want wasmv128 && t_wasmv128
 want spills && t_spills

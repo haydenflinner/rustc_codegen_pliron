@@ -64,7 +64,7 @@ ALIAS = {
     "constdedup": ["std"],
     "pipeline": CORE + ["slotmerge", "loopvec"],
     "lib": CORE,
-    "inline": ["inlinecm", "inlinerec", "inlinerecx", "std", "sroa"],
+    "inline": ["inlinecm", "inlinerec", "inlinerecx", "inlineonce4", "std", "sroa"],
     "sroa": ["sroa", "sretnosync", "fragcopyout"],
     "memcpyopt": ["sroa", "std", "mcrdwrap", "bigtmp"],
     "xcgu": ["xcgurot", "xcgufnptr", "std"],

@@ -1380,6 +1380,14 @@ pub fn run(
     // is a local that escapes to calls instead of a `noalias` out
     // parameter.
     let once_oneloop = once_mode == "3";
+    // `PLIRON_INLINE_ONCE=4` (opt-in): like `=3`, but a loop-free call
+    // site may absorb any number of looped single-caller callees. The bar
+    // is the site, not the whole caller: construction bodies such as
+    // `ResolvedAdt::new` run several looped iterator closures in sequence,
+    // while the kernel regression shape is a hot closure called inside the
+    // benchmarking loop. Merging sequential loops is the LLVM shape; moving
+    // a loop into a loop is not.
+    let once_manyloops = once_mode == "4";
     // `PLIRON_INLINE_FANIN=<m>` (0 = off; default 8 via DEFAULT_VALUES):
     // a callee is inlined at a plain site only while `its size x its
     // remaining call sites <= m x the site's threshold` — a fat helper
@@ -2040,14 +2048,20 @@ pub fn run(
                                 && *has_loop
                                     .entry(cs.clone())
                                     .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty()))
-                            && !(once_oneloop
+                            && !((once_oneloop || once_manyloops)
                                 && *has_loop
                                     .entry(cs.clone())
                                     .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty())
-                                && (took_loop
-                                    || !loops
+                                && if once_manyloops {
+                                    loops
                                         .get_or_insert_with(|| loop_blocks(ctx, st, caller))
-                                        .is_empty())));
+                                        .contains(&b)
+                                } else {
+                                    took_loop
+                                        || !loops
+                                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                            .is_empty()
+                                }));
                     // `PLIRON_INLINE_WASM_COLD=<n>` (small mode only; unset =
                     // `limit`): flat non-loop threshold. Loop-site `hot`x still
                     // uses `limit` so `hash_one` (~926) keeps inlining at
