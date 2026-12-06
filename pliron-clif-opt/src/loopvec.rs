@@ -4385,8 +4385,8 @@ fn red_identity(op: Opcode, elem: Type) -> i64 {
         Opcode::Iadd | Opcode::Bor | Opcode::Bxor | Opcode::Umax => 0,
         Opcode::Imul => 1,
         Opcode::Band | Opcode::Umin => mask,
-        Opcode::Smin => mask >> 1,
-        Opcode::Smax => (mask >> 1) + 1, // = INT_MIN once sign-extended
+        Opcode::Smin => ((mask as u64) >> 1) as i64,
+        Opcode::Smax => (((mask as u64) >> 1) + 1) as i64, // = INT_MIN once sign-extended
         _ => unreachable!(),
     }
 }
