@@ -633,8 +633,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   1.281 (+LEANCOST) / 1.240 (+BUNROLL) / 1.197 (both); the wasm kernel
   module is byte-identical with `UNROLL2_BUNROLL`, LEANCOST changes
   `quicksort` and dlmalloc's `free`.
-  `PLIRON_INLINE_LEANCOST_FP=<n>` (opt-in, 2026-12-06) narrows the
-  lean-cost waiver to callees carrying at least `n` floating-point
+  `PLIRON_INLINE_LEANCOST_FP=<n>` (default 4 with `LEANCOST=2`,
+  2026-12-06) narrows the lean-cost waiver to callees carrying at least `n` floating-point
   arithmetic ops; the evidence is constant-size numeric kernels, while
   the unqualified waiver also moved integer/memory scaffolding. At
   `LEANCOST=2, LEANCOST_FP=4` the wasm kernel module is byte-identical

@@ -917,6 +917,15 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // html -0.149%, the rest flat. `=1` also across dominator scopes,
     // `=0` off. Gate/crates not run.
     ("PLIRON_CSE_SYM", "2"),
+    // 2026-12-06: the lean-cost waiver only for a callee with at least
+    // four floating-point arithmetic ops. The unqualified waiver reached
+    // nalgebra's constant-size products but also integer/memory scaffolding
+    // (mixed dsa rows, +107K package); the FP shape keeps the rapier2d
+    // soft-FEM win (driver 1.248 -> 1.179 against LLVM, placement-perturbed)
+    // while the wasm kernel module stays byte-identical. `=0` off either
+    // half; the FP gate alone does not waive anything.
+    ("PLIRON_INLINE_LEANCOST", "2"),
+    ("PLIRON_INLINE_LEANCOST_FP", "4"),
     // 2026-11-21: the inliner charges no `call_w` for the cold calls of a
     // callee with no warm call whose ops fit the base limit
     // (`Vec::extend_trusted`). Exact counts: html -0.179%, pulldown

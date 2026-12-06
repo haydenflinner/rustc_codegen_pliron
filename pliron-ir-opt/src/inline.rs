@@ -1734,7 +1734,8 @@ pub fn run(
     } else {
         crate::env_get("PLIRON_INLINE_LEAN").and_then(|s| s.parse().ok()).unwrap_or(0)
     };
-    // `PLIRON_INLINE_LEANCOST=<w>` (opt-in, `0` off): a callee with at
+    // `PLIRON_INLINE_LEANCOST=<w>` (default 2 with the FP shape gate,
+    // `0` off): a callee with at
     // most `w` warm calls scores by its `lean_cost` (constant branches
     // folded; slot loads/stores, jumps, allocas, markers and dead compares
     // free) when that is below the threshold its raw count missed.
@@ -1754,7 +1755,7 @@ pub fn run(
     // code, are not).
     let leancost_pct: usize =
         crate::env_get("PLIRON_INLINE_LEANCOST_PCT").and_then(|s| s.parse().ok()).unwrap_or(30);
-    // `PLIRON_INLINE_LEANCOST_FP=<n>` (opt-in, default 0 = no shape
+    // `PLIRON_INLINE_LEANCOST_FP=<n>` (default 4, `0` = no shape
     // gate): the lean-cost waiver applies only to a callee carrying at
     // least n floating-point arithmetic ops. The evidence for the waiver
     // is constant-size numeric kernels (nalgebra's matrix products); the

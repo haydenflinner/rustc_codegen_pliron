@@ -1,9 +1,9 @@
 # 2026-12-06: FP-shaped lean-cost inlining
 
-`PLIRON_INLINE_LEANCOST_FP=<n>` is an opt-in shape gate on
-`PLIRON_INLINE_LEANCOST`: the callee must carry at least `n` scalar
+`PLIRON_INLINE_LEANCOST_FP=<n>` is the shape gate on
+`PLIRON_INLINE_LEANCOST`: the callee must carry at least `n`
 floating-point arithmetic ops. The count rides the inliner's existing
-linear `callee_info` walk and is not even made when the knob is unset.
+linear `callee_info` walk.
 The point is to keep the nalgebra constant-size-product waiver without
 the broad waiver's integer/memory-scaffolding collateral (the 2026-11-29
 rejection: narrow game win, mixed rows, +107K package).
@@ -32,3 +32,12 @@ driver) without touching the benchmark kernels. `tests/inlinelean` now
 mirrors nalgebra's `#[inline(always)]` BLAS helper chain and carries the
 same scaffolded product in f32 and i32: with the FP gate the f32 product
 is accepted and the i32 one stays a call.
+
+Full dsa build at `fcdee4d8c6a5` (features eval,squish,cad): the FP-gated
+module is 41,825,900 bytes against 41,820,447 with the waiver off (+5,453),
+and every bench workload returned the same value on LLVM, off and FP-gated
+builds. The machine was too loaded for a timing verdict (load 18-25;
+three-round ranges routinely 0.9-1.6): `game_asteroids` read 1.295 -> 1.277
+by best round, while unrelated rows moved both ways as placement noise.
+Compile-wall comparison was invalidated by a first build-lock timeout;
+the uninterrupted FP-gated wasm32 rebuild was 329 s at `-j3`.
