@@ -1784,8 +1784,11 @@ pub fn run(
     // 2) call sites, is refused unless the callee is call-sized
     // (`PLIRON_INLINE_V8CAP_TINY`, default 8 lean ops): the caller stops
     // being one V8 can inline at those sites (`drop_glue::<DecKind>` with
-    // `drop_glue::<Literal>` inlined: 523 bytes, LLVM's 239).
-    let v8cap: usize = if small && !always_only {
+    // `drop_glue::<Literal>` inlined: 523 bytes, LLVM's 239). Free inlines
+    // are exempt for now: refusing one always leaves a body static inlining
+    // would have removed, a size cost shared callees do not pay. A callee
+    // already over the cap is exempt too: V8 could not inline it either way.
+    let v8cap: usize = if st.target.is_wasm() && small && !always_only {
         crate::env_get("PLIRON_INLINE_V8CAP").and_then(|s| s.parse().ok()).unwrap_or(0)
     } else {
         0
@@ -2440,6 +2443,7 @@ pub fn run(
                         "reject (cap)"
                     } else if v8cap > 0
                         && !f.always_inline
+                        && !free
                         && adj
                             .as_ref()
                             .and_then(|a| a.callers_of.get(sym.as_str()))
@@ -2456,7 +2460,11 @@ pub fn run(
                             // A call-dense caller is a dispatcher, not a leaf:
                             // keeping it small only moves its callees into
                             // each of its callers (dragon's `mul_pow10`).
-                            ccalls <= v8cap_calls && cl <= v8cap && cl + ce > v8cap && ce > v8cap_tiny
+                            ccalls <= v8cap_calls
+                                && cl <= v8cap
+                                && cl + ce > v8cap
+                                && ce > v8cap_tiny
+                                && ce <= v8cap
                         }
                     {
                         "reject (v8cap)"
