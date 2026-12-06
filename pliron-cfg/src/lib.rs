@@ -1125,6 +1125,14 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // (montgomery ~1.7k). `=0` no size cap. Foldhash `build_state` is a
     // few hundred.
     ("PLIRON_WIDE128_FNMAX", "512"),
+    // 2026-12-06, wasm small mode: keep a shared callee out of a caller
+    // the inline would push past V8's ~500-byte dynamic-inlining cutoff.
+    // The refined rule skips free inlines (tokenize otherwise loses 34%)
+    // and callees already over the cap. kernels --perturb=8: geomean
+    // 0.998, hmget -4.5%, no loser; dsa package -160 KB, focus best
+    // geomean 1.090 -> 1.078 with all results equal.
+    ("PLIRON_INLINE_V8CAP", "90"),
+    ("PLIRON_INLINE_V8CAP_SITES", "1"),
     // Single-site free inline threshold, x the inline limit (2026-11-02:
     // pulldown's `parse_line` closure, 4,594 ops, inlines; pulldown -2%).
     ("PLIRON_INLINE_FREEMUL", "12"),

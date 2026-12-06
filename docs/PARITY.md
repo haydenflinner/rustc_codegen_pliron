@@ -1028,7 +1028,7 @@ cross-check (the LLVM side must be built from the same dsa HEAD:
    cost that does not count free ops (`inline_cost::spec_cost` is
    native-only), allocas whose loads/stores SROA removes, or constant-trip
    loops at their unrolled size; check hmget/tokenize (no kernel may lose).
-4. **`dims_page` 1.2x** (2026-12-06: `PLIRON_INLINE_DROPLIM_WASM=16` flipped default-on for the drop-glue push-over half — wasm kernels byte-identical, dsa package -1.58 MB, focus-row best geomean 1.104 -> 1.078 with `crdt_edits` 1.031 -> 0.937 and `dims_page` neutral at 1.17; the residual dims visitor/`ResolvedAdt` class remains open): same method; the
+4. **`dims_page` 1.2x** (2026-12-06: two push-over caps flipped default-on: `PLIRON_INLINE_DROPLIM_WASM=16` for the drop-glue half — wasm kernels byte-identical, dsa package -1.58 MB — and refined `PLIRON_INLINE_V8CAP=90`/`SITES=1` for shared small callees — kernels geomean 0.998 with `hmget` -4.5% and no loser, dsa package another -160 KB, focus best geomean 1.090 -> 1.078. `dims_page` is still about 1.15-1.17; the residual visitor/`ResolvedAdt` large-body mesh remains open): same method; the
    self-time join first.
 5. **`contains_rng` +9.5% on wasm** (an honest gap since the `black_box`
    fix: its bounds are no longer constants). Compare with LLVM's wasm and
