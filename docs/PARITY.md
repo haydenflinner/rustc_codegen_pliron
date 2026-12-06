@@ -42,54 +42,54 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-11-16**, aarch64-apple-darwin, backend `6c7fd69`,
-nightly-2026-10-22.
+**Last measured 2026-12-06**, aarch64-apple-darwin,
+nightly-2026-10-22. MEM/SIZ/STK are backend `57e69a0f`; SPD/CMP retain
+the last quiet-machine measurements because the 12-06 full run happened
+under heavy daytime load (see below).
 
-**Overall 95** (2026-11-13: 94, 2026-11-07: 94, 2026-10-30: 95).
+**Overall 97** (2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **108** | **105** | **73** | **67** | **83** | **100** |
+| **108** | **105** | **70** | **70** | **98** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.897 | 108 | native 0.873 · wasm 0.922 |
-| CMP compile time | 15 | 0.930 | 105 | 5 inputs |
-| MEM compile memory | 10 | 1.454 | 73 | peak RSS, 5 inputs |
-| SIZ code size | 10 | 1.580 | 67 | machine code, 5 inputs + wasm module 1.83 |
-| STK stack frames | 15 | 1.259 | 83 | regex-syntax, 337 shared fns |
-| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (same day) |
+| SPD runtime speed | 30 | 0.897 | 108 | native 0.873 · wasm 0.922 (quiet 11-16) |
+| CMP compile time | 15 | 0.930 | 105 | 5 inputs (quiet 11-16) |
+| MEM compile memory | 10 | 1.519 | 70 | peak RSS, 5 inputs (12-06) |
+| SIZ code size | 10 | 1.514 | 70 | machine code, 5 inputs + wasm module 1.57 (12-06) |
+| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (12-06) |
+| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (11-16 run) |
 
-Correctness inputs: crates tier 1 run in the default `--deps stock` mode
-(the crates' own code only); the UI input is the 2026-10-27 stage-2
-self-host run. x86-64 was last measured 2026-11-29. The fuzz suite did
-not run for this card (no rustlantis generator on the machine).
+Correctness inputs: the 11-16 crates tier 1 run in the default
+`--deps stock` mode (the crates' own code only); the UI input is the
+2026-10-27 stage-2 self-host run. x86-64 was last measured 2026-11-29.
+No fresh correctness-suite artifacts existed in this worktree on 12-06,
+so COR retains that clean input rather than treating missing artifacts
+as a regression.
 
-2026-12-06 spot re-measure, SIZ only (not a full card rewrite): the
-five-input machine-code geomean is 1.503 and the existing wasm bench
-module ratio is 1.607, for a card-style 1.520; see
-`history/2026-12-06-code-size.md`.
+What moved since the 2026-11-16 card: SIZ 1.580 -> **1.514** (the wasm
+bench module is 1.83 -> **1.57**, 95 KiB LLVM vs 149 KiB pliron; the
+five-input machine-code geomean is 1.503), STK 1.259 -> **1.022** as the
+stack-frame work landed after that card is finally captured, and MEM
+1.454 -> **1.519** on the default pipeline. The memory improvement
+levers landed on 12-06 (`PLIRON_IRCOMPACT`, `PLIRON_CONSTINTER`) are
+opt-in and therefore correctly absent from this MEM number; their
+combined opt-in measurement was 1.412. The new size lever
+`PLIRON_XCGU_HOME_DATA` is likewise opt-in and absent from SIZ.
 
-What moved since the 2026-11-13 card: SPD 0.962 -> 0.897, wasm 1.019
--> 0.922 (the 2026-11-16 wasm work: `history/2026-11-16-wasm-night.md`)
-and native 0.908 -> 0.873 (not worked on that night; two of its
-transforms, the memcpyopt path window and the second constant-copy
-run, apply to native too, and nothing regressed). SIZ 1.519 -> 1.580
-and MEM 1.424 -> 1.454 are worse and were not attributed: the wasm
-bench module was 183.2 KB when the 11-16 session started and is 178.4
-KB now, so that part grew between the two cards, not during it. CMP
-0.918 -> 0.930 is inside the machine's noise. STK is where the 11-13
-card left it (1.260 then: the two `driftsort_main` monomorphs have 8 KB
-frames against LLVM's 4 KB because the `memcpyopt` memset/sret-temp
-sink stopped firing there, suspected to be the `frag_copy_stays_whole`
-SROA rule; the rest is `visit_`/`parse_` spill traffic). **Later on
-2026-11-17 STK moved 1.264 -> 1.043** (`harness/frames.py`, not yet a
-card): the cause was memcpyopt's "tmp could promote" guard, not
-FRAGCOPY (`PLIRON_MEMCPYOPT_BIGTMP`), plus `PLIRON_SM_KILLSLIDE` and
-`PLIRON_SROA_FRAGCOPY_OUT=64`; see "Stack frames" below and
-`history/2026-11-17-stk.md`.
+A full `harness/parity.py` run was executed on 12-06, but the machine
+was heavily loaded (load roughly 40-155, including unrelated emulator
+and browser jobs). Its wall-time lanes are not scoreboard truth:
+native `varint_postcard` measured 2.988 while `tokenize` measured 0.423,
+and wasm `matmul` measured 0.461. SPD and CMP therefore retain the last
+quiet-machine values instead of replacing them with noise. The raw run
+is in `target/parity/summary.md`; the mixed-card decision and the
+noise-immune measurements are documented in
+`history/2026-12-06-parity-card.md`.
 
-**Native kernels** (benchfmt + benchstat, pliron vs LLVM measured minutes earlier):
+**Native kernels** (benchfmt + benchstat, quiet 2026-11-16 measurement):
 
 | kernel | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
@@ -113,7 +113,7 @@ FRAGCOPY (`PLIRON_MEMCPYOPT_BIGTMP`), plus `PLIRON_SM_KILLSLIDE` and
 | varint | 4.266 ms | 4.346 ms | 1.019 |
 | varint_postcard | 4.088 ms | 3.532 ms | 0.864 ◄ faster |
 
-**wasm kernels** (node, interleaved rounds):
+**wasm kernels** (node, interleaved rounds, quiet 2026-11-16 measurement):
 
 | kernel | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
@@ -135,7 +135,7 @@ FRAGCOPY (`PLIRON_MEMCPYOPT_BIGTMP`), plus `PLIRON_SM_KILLSLIDE` and
 | tokenize | 5.033 ms | 4.407 ms | 0.875 ◄ faster |
 <!-- SCOREBOARD:END -->
 
-The wasm table above is one interleaved `parity.py` run. The
+The wasm table above is the quiet 2026-11-16 interleaved `parity.py` run. The
 layout-averaged `node bench/wasm/run.mjs llvm.wasm pliron.wasm
 --layouts=3 --best` on the same commit gives geomean 0.928 with strwork
 +6.5%, hmget +6.0%, hashmap +2.8%, nbody +1.0%, sortw +0.6%, chars_mixed
