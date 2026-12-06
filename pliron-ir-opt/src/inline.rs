@@ -137,9 +137,19 @@ fn warm_ops_bound(limit: usize, lb: usize) -> usize {
 }
 
 /// Small mode's warm-call-sparse loop waiver: the calls that run each
-/// iteration stay leaf-ish, and the warm body itself fits the loop bonus.
-fn warm_loop_leafish(nwarm: usize, nwarm_ops: usize, limit: usize, lb: usize, loop_calls: usize) -> bool {
-    nwarm <= loop_calls && nwarm_ops <= warm_ops_bound(limit, lb)
+/// iteration stay leaf-ish, the warm body itself fits the loop bonus,
+/// and the callee is numeric floating-point work rather
+/// than parser or iterator glue (tokenize's zero-warm-call scaffolding
+/// loses 25% when the unshaped waiver pastes it).
+fn warm_loop_leafish(
+    nwarm: usize,
+    nwarm_ops: usize,
+    fp: usize,
+    limit: usize,
+    lb: usize,
+    loop_calls: usize,
+) -> bool {
+    nwarm <= loop_calls && nwarm_ops <= warm_ops_bound(limit, lb) && fp >= 4
 }
 
 /// rustc's drop paths (`drop_in_place<T>` monomorphizations lower to the
@@ -1427,9 +1437,10 @@ pub fn run(
             .unwrap_or(0)
     };
     // `PLIRON_INLINE_HOTWARM=<m>` (opt-in): small mode's loop-site bonus
-    // may treat a callee as leaf-ish when its warm calls are leaf-ish, its
-    // warm body fits the loop bonus, and its size times the number of
-    // distinct caller functions stays within `m` times the base threshold.
+    // may treat a numeric callee as leaf-ish when its warm calls are
+    // leaf-ish, its warm body fits the loop bonus, and its size times the
+    // number of distinct caller functions stays within `m` times the base
+    // threshold.
     // rapier2d's fixed-matrix `wrap_mut` closure is 847 ops with 13 cold
     // panic calls but zero warm calls; a bounded warm fan-in waiver inlines
     // it into the `array::from_fn` loops while broadly shared numeric glue
@@ -2346,7 +2357,7 @@ pub fn run(
                     } else if hot > 1
                         && (ci.ncalls <= 2
                             || (hot_warm != 0
-                                && warm_loop_leafish(ci.nwarm, ci.nwarm_ops, limit, lb, loop_calls)
+                                && warm_loop_leafish(ci.nwarm, ci.nwarm_ops, ci.fp, limit, lb, loop_calls)
                                 && adj
                                     .as_ref()
                                     .and_then(|a| a.caller_fns(cs.as_str()))
@@ -4594,10 +4605,11 @@ mod coldkeep_tests {
     #[test]
     fn warm_loop_leafish_uses_warm_calls_and_warm_body() {
         use super::warm_loop_leafish;
-        assert!(warm_loop_leafish(0, 773, 512, 8, 2));
-        assert!(warm_loop_leafish(2, 352, 320, 8, 2));
-        assert!(!warm_loop_leafish(3, 352, 320, 8, 2));
-        assert!(!warm_loop_leafish(0, 1537, 512, 8, 2));
+        assert!(warm_loop_leafish(0, 773, 9, 512, 8, 2));
+        assert!(warm_loop_leafish(2, 352, 4, 320, 8, 2));
+        assert!(!warm_loop_leafish(3, 352, 9, 320, 8, 2));
+        assert!(!warm_loop_leafish(0, 1537, 9, 512, 8, 2));
+        assert!(!warm_loop_leafish(0, 773, 0, 512, 8, 2));
     }
 
     #[test]
