@@ -6,9 +6,14 @@
 // inside its own loop, so mode 4 still keeps that callee out of line.
 #![no_std]
 
+#[inline(never)]
+fn bump(x: u64) -> u64 {
+    x.rotate_left(5) ^ 0x9e37_79b9_7f4a_7c15
+}
+
 macro_rules! churn {
     ($x:ident, $($k:literal),+) => {
-        $($x = $x.wrapping_mul($k | 1).rotate_left(($k % 13) as u32) ^ $x.wrapping_add($k);)+
+        $($x = bump($x.wrapping_mul($k | 1).rotate_left(($k % 13) as u32) ^ $x.wrapping_add($k));)+
     };
 }
 

@@ -626,19 +626,20 @@ t_inlineonce4() {
   # site can absorb more than one looped single-caller callee; a call
   # already inside a loop still cannot. Remarks decide.
   local f cnt
-  for f in once3 once4; do
+  for f in once3 once4 once5; do
     rm -f $out/inlineonce4_$f.rem.*
-    if [ $f = once4 ]; then mode=4; else mode=3; fi
+    mode=${f#once}
     PLIRON_INLINE_ONCE_WASM=$mode PLIRON_REMARKS=$out/inlineonce4_$f.rem \
       rustc $BE --crate-type=lib --edition 2021 -O -C codegen-units=1 --target wasm32-unknown-unknown \
         --emit obj -o $out/inlineonce4_$f.o tests/inlineonce4/lib.rs || return 1
   done
   cnt() { awk -F '\t' -v c="$1" -v m="$2" -v file="$3" '$1 == "inline" && index($2, c) && index($3, m) && $4 ~ /reject \(score\)/ { n++ } END { print n+0 }' $out/inlineonce4_$3.rem.*; }
-  local a3 b3 c3 a4 b4 c4
+  local a3 b3 c3 a4 b4 c4 a5 b5 c5
   a3=$(cnt drive 5loopa once3); b3=$(cnt drive 5loopb once3); c3=$(cnt spin 5loopc once3)
   a4=$(cnt drive 5loopa once4); b4=$(cnt drive 5loopb once4); c4=$(cnt spin 5loopc once4)
-  if [ $((a3 + b3)) -eq 0 ] || [ "$a4" -ne 0 ] || [ "$b4" -ne 0 ] || [ "$c4" -eq 0 ]; then
-    echo "inlineonce4: score rejects drive loopa/loopb mode3=$a3/$b3 mode4=$a4/$b4, spin loopc mode4=$c4 (want one of first pair >0, 0, 0, >0)" >&2
+  a5=$(cnt drive 5loopa once5); b5=$(cnt drive 5loopb once5); c5=$(cnt spin 5loopc once5)
+  if [ $((a3 + b3)) -eq 0 ] || [ "$a4" -ne 0 ] || [ "$b4" -ne 0 ] || [ "$c4" -eq 0 ] || [ "$a5" -ne 0 ] || [ "$b5" -ne 0 ] || [ "$c5" -eq 0 ]; then
+    echo "inlineonce4: score rejects drive loopa/loopb mode3=$a3/$b3 mode4=$a4/$b4 mode5=$a5/$b5, spin loopc mode4/5=$c4/$c5 (want one of first pair >0, 0, 0, 0, 0, >0)" >&2
     return 1
   fi
 }
