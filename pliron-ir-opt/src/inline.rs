@@ -138,8 +138,8 @@ fn warm_ops_bound(limit: usize, lb: usize) -> usize {
 
 /// Small mode's warm-call-sparse loop waiver: the calls that run each
 /// iteration stay leaf-ish, the warm body itself fits the loop bonus,
-/// and the callee is numeric floating-point work rather
-/// than parser or iterator glue (tokenize's zero-warm-call scaffolding
+/// and the callee is numeric floating-point work rather than parser or
+/// iterator glue (tokenize's zero-warm-call scaffolding
 /// loses 25% when the unshaped waiver pastes it).
 fn warm_loop_leafish(
     nwarm: usize,
@@ -1436,9 +1436,9 @@ pub fn run(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
     };
-    // `PLIRON_INLINE_HOTWARM=<m>` (opt-in): small mode's loop-site bonus
-    // may treat a numeric callee as leaf-ish when its warm calls are
-    // leaf-ish, its warm body fits the loop bonus, and its size times the
+    // `PLIRON_INLINE_HOTWARM=<m>` (default 2, `=0` off): small mode's
+    // loop-site bonus may treat a numeric callee as leaf-ish when its warm
+    // calls are leaf-ish, its warm body fits the loop bonus, and its size times the
     // number of distinct caller functions stays within `m` times the base
     // threshold.
     // rapier2d's fixed-matrix `wrap_mut` closure is 847 ops with 13 cold

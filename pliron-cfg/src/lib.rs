@@ -926,6 +926,11 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // half; the FP gate alone does not waive anything.
     ("PLIRON_INLINE_LEANCOST", "2"),
     ("PLIRON_INLINE_LEANCOST_FP", "4"),
+    // 2026-12-06: warm-leaf numeric constructors in wasm loops may use
+    // the hot inline bonus while distinct-caller fan-in stays within 2x.
+    // rapier2d fixed matrices: driver 56.129 -> 54.906 ms, module -11.4K;
+    // wasm kernels byte-identical. `=0` off.
+    ("PLIRON_INLINE_HOTWARM", "2"),
     // 2026-11-21: the inliner charges no `call_w` for the cold calls of a
     // callee with no warm call whose ops fit the base limit
     // (`Vec::extend_trusted`). Exact counts: html -0.179%, pulldown

@@ -8,28 +8,43 @@ small wasm mode's loop bonus required at most two total calls. Waffle inlined
 the helper too late for the caller's scalarization passes, so the fixed
 matrices still crossed memory at the helper boundary.
 
-`PLIRON_INLINE_HOTWARM=<m>` is the opt-in waiver. In small mode, a loop-site
-callee whose warm calls fit the leafish rule and whose warm ops fit the
-existing loop-bonus budget may use the hot threshold when `size * distinct
-caller functions <= m * base threshold`. Counting distinct caller functions,
-not every constructor site, keeps one hot FEM caller from being priced as if
-its fixed-size constructor closures were shared module-wide glue; the caller
-cap still bounds the local paste. At `m=8` the wrapper inlines.
+`PLIRON_INLINE_HOTWARM=<m>` is the warm-leaf waiver. In small mode, a
+loop-site callee may use the hot threshold when its warm calls fit the
+leafish rule, its warm ops fit the existing loop-bonus budget, it carries at
+least four floating-point arithmetic ops, and `size * distinct caller
+functions <= m * base threshold`. Counting distinct caller functions, not
+every constructor site, keeps one hot FEM caller from being priced as if its
+fixed-size constructor closures were shared module-wide glue; the caller cap
+still bounds the local paste.
 
-Driver evidence (`target/astdrv`, checksums identical, placement medians):
+The shape and fan-in bounds are evidence-driven, not decoration:
+
+- the first unshaped `m=8` probe inlined the wrapper and reduced
+  `assemble_operator`, but in the wasm kernel module it changed only
+  `tokenize` (920 -> 714 bytes) and `--perturb=4 --best` timed that kernel
+  4.245 -> 5.266 ms (+24.6%, range +24.0..+24.6; geomean 1.015). Requiring
+  four floating-point arithmetic ops keeps the rapier constructor (`fp=9`)
+  and excludes that parser glue;
+- with the FP shape but loose `m=8`, the driver improved further while the
+  module grew by about 60 KB through shared numeric helper collateral;
+- tightening to `m=2` keeps the wrapper admission and essentially all of the
+  driver win while the module is instead smaller than baseline.
+
+Final driver evidence (`target/astdrv`, checksums identical, placement
+medians):
 
 - baseline: module 3,363,153 B, `assemble_operator` 11,804 B, 5,876 ops,
-  656 memory ops (418 f32 / 123 i64), 19 calls; 56.188 ms
-  (55.84..56.33), 1.182x LLVM's 47.534 ms;
-- `PLIRON_INLINE_HOTWARM=8`: module 3,320,006 B (-43,147 B),
-  `assemble_operator` 10,071 B, 5,001 ops, 518 memory ops (282 f32 /
-  144 i64), 15 calls; 55.825 ms (55.74..56.61), 1.174x LLVM.
+  656 memory ops (418 f32 / 123 i64), 19 calls; 56.129 ms
+  (56.03..57.23), 1.189x LLVM's 47.206 ms;
+- `PLIRON_INLINE_HOTWARM=2`: module 3,351,782 B (-11,371 B),
+  `assemble_operator` 10,136 B, 5,048 ops, 523 memory ops (290 f32 /
+  138 i64), 15 calls; 54.906 ms (54.58..54.95), 1.163x LLVM.
 
-The gain is small but repeatable across the evening's interleaved runs; the
-larger `PLIRON_INLINE_LEANCOST_PCT=35` probe remains faster (~54.6-54.9 ms),
-so this does not close the residual memory-shuffle gap. Exploratory broader
-waivers were rejected: an FP-only unrestricted warm waiver added about 145 KB
-of module collateral, and `PLIRON_MEMCPYOPT2` after phisimp did not change
-`assemble_operator` while adding module size. The hotwarm knob is therefore
-opt-in; before any default flip, build and measure the wasm kernels with the
-usual no-kernel-loses rule.
+The wasm kernel module at `PLIRON_INLINE_HOTWARM=2` is byte-identical to the
+baseline (`153,223` bytes, sha256 `476361db77c48fafae192f84a51cef4f25bcd246
+ef10bcfce7875d6b18f59aa3`), so no kernel can lose. The flip is therefore
+default-on. This closes item 2 only as a partial: the driver is still about
+1.16x LLVM, and the remaining `i64` memory traffic/control overhead says the
+small matrices are not yet fully register-resident. The equal-shaped but
+slightly faster `LEANCOST_PCT=35` probe remains a follow-on cost-model clue,
+not a separate landed waiver.
