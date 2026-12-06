@@ -1044,6 +1044,12 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // regex-syntax .text 356,016->346,064 (-2.8%), wasm obj -1.0%,
     // kernels flat. `=0` off.
     ("PLIRON_INLINE_DROPLIM", "64"),
+    // wasm-only drop-glue cap: keeping the recursive glue mesh out of
+    // line leaves its pieces under V8's 500-byte inline cutoff. wasm
+    // kernels byte-identical; dsa package -1.58 MB, focus-row best
+    // geomean 1.104 -> 1.078 with results equal (2026-12-06).
+    // `PLIRON_INLINE_DROPLIM_WASM=0` off.
+    ("PLIRON_INLINE_DROPLIM_WASM", "16"),
     // Waffle single-callsite inline cap (src/wasm.rs). 15: slight win
     // over 25 on regex-wasm post-WTREEREMAT; 10 is a wash. Prior 100.
     ("PLIRON_WASM_SOLO", "15"),
