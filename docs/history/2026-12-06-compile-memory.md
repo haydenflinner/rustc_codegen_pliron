@@ -140,6 +140,55 @@ real memory lever is therefore not more copies of this compactor; it is
 either preventing span garbage at rewrite time or attacking slot-arena
 high water.
 
+## Constant interning result (`PLIRON_CONSTINTER=1`, opt-in)
+
+Quick reconnaissance chose constants over slot-arena compaction. At
+publish every one of syn's 378,480 `State::consts` entries was an
+unlinked `UndefOp` shell, but there were only 27,764 distinct
+`(type, ConstVal)` keys: 350,716 shells, 92.7%, were duplicates. The
+slot arenas' raw capacity is not a clean dirty-memory measure because
+`reserve_ir` deliberately leaves untouched virtual capacity; the live
+floating constant shells were the proven resident term. (Arena vacancy
+still matters, but it needs a measurement that distinguishes high-water
+slots from never-touched reservation.)
+
+The opt-in interner hashes `(type, ConstVal)` and reuses an identical
+live undef shell after comparing the full payload, so hash collisions
+are only probes. It is representation sharing, not a rewrite of any
+use. On syn the constant census falls from 378,480 shells (27,764
+unique) to 28,964 (27,730 unique); the live operation count falls by
+exactly the 349,516 shells removed, 968,533 -> 619,017 (-36.1%). The
+small remaining duplicate population comes from paths that copy or
+annotate constants outside the central constructor.
+
+Five alternating release-compile runs of syn:
+
+| variant | median peak RSS | median wall | output |
+|---|---:|---:|---|
+| default | 853.7 MiB | 3.89 s | SHA-256 `ee13c465…c4d7`, text 1,088,420 B |
+| `PLIRON_CONSTINTER=1` | 767.9 MiB | 3.66 s | SHA-256 `95d7c4db…c4d7`, text 1,087,748 B |
+
+The median memory win is 85.8 MiB, 10.1% of process peak and about a
+third of syn's gap to LLVM. The wall improvement is directional only
+under daytime machine noise. Output is deterministic but not
+byte-identical: sharing constant operand identity changes what
+downstream optimization can see, and in this measurement removes 672
+text bytes. Correctness evidence is therefore end-to-end rather than
+byte identity: the unit test covers same/different type and payload
+sharing, `test.sh constinter` compares the optimized tests/std program's
+output, the ordinary gate is green at 155 jobs, and the same 155-job
+gate is green with `PLIRON_CONSTINTER=1` exported through every leg.
+Runtime no-loss evidence has not been measured yet, so the knob stays
+opt-in.
+
+At publish 19,902 of the 28,964 interned shells have no IR or
+global/aggregate use (18,980 distinct constants). Sweeping them is not
+by itself a memory lever: erasing an op only vacates a slotmap slot and
+orphans its result-pool entry, while the arena and pool high-water
+storage remains. That dead-unique residue becomes profitable only after
+slot/pool compaction or a representation that never gives constants an
+operation shell.
+
 Longer-term structural levers, in order:
 
 1. make span rewrites reuse storage or collect spans incrementally, so
@@ -147,8 +196,9 @@ Longer-term structural levers, in order:
    without its copy cost or too-late placement);
 2. compact the slot arenas or make vacant slots cheap (hard: `Ptr` keys
    are embedded throughout the IR and side tables);
-3. represent constants without one orphan `UndefOp` per constant value
-   (hard: `Value` currently requires an operation or block definition);
+3. collect dead unique constant shells or represent constants without
+   one `UndefOp` per distinct constant value (hard: `Value` currently
+   requires an operation or block definition);
 4. reduce post-inline op count; constants as separate ops are part of
    the 1.29M-vs-LLVM's ~160k-instruction disparity already noted in the
    October memory notes.

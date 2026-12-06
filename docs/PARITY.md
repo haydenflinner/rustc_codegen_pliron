@@ -824,9 +824,16 @@ in the scoreboard and in the linked history files.
   byte-identical, but median peak RSS falls only 26.7 MiB (853.0 ->
   826.3) with a possible small wall cost, because much of the peak is
   stage-A high water before the boundary and the untouched op/block slot
-  arenas now dominate. It remains opt-in; the next lever is preventing
-  span garbage or attacking slot-arena high water, with constants'
-  orphan `UndefOp` placeholders the harder structural remainder.
+  arenas now dominate. The larger follow-on is `PLIRON_CONSTINTER=1`:
+  syn had 378,480 constant undef shells at publish but only 27,764
+  distinct constants. Interning removes 349,516 live shell ops (-36.1%
+  of arena ops) and cuts median peak RSS 85.8 MiB (853.7 -> 767.9),
+  about a third of syn's gap to LLVM. It is deterministic and
+  gate-clean but not byte-identical (syn text -672 B), because shared
+  constant identity changes downstream optimization; runtime no-loss
+  evidence is still missing, so it remains opt-in. The next structural
+  levers are span-garbage prevention, slot-arena high water, and the
+  dead unique constant shells that erasure alone cannot reclaim.
 
 ### Code size
 

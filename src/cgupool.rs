@@ -35,8 +35,8 @@ use pliron::identifier::Identifier;
 use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::printable::Printable;
-use pliron::r#type::{TypeHandle, TypedHandle};
-use pliron_llvm::ops::FuncOp;
+use pliron::r#type::{TypeHandle, Typed, TypedHandle};
+use pliron_llvm::ops::{FuncOp, UndefOp};
 use pliron_llvm::types::{FuncType, PointerType, VoidType};
 use rustc_codegen_ssa::back::write::SharedEmitter;
 use rustc_data_structures::profiling::SelfProfilerRef;
@@ -904,6 +904,49 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             pliron_cfg::mark(&format!("publish {} ord={} ir={:?}", job.name, job.ord, job.parts.ctx.ir_stats()));
             if pliron_cfg::env_set("PLIRON_MEM_MARK") {
                 pliron_cfg::mark(&format!("ctxmem {} {}", job.name, job.parts.ctx.mem_report()));
+                // Memory attribution: constants' undef shells, their
+                // duplicate ratio, and the unused part a boundary sweep
+                // could collect. `escaped` covers the non-IR edges
+                // through global initializers and aggregate constants.
+                {
+                    use rustc_hash::FxHashSet;
+                    let ctx = &job.parts.ctx;
+                    let st = &job.parts.st;
+                    let mut escaped = FxHashSet::default();
+                    escaped.extend(st.globals.values().filter_map(|g| g.init));
+                    for c in st.consts.values() {
+                        if let crate::context::ConstVal::Agg(vs) = c {
+                            escaped.extend(vs.iter().copied());
+                        }
+                    }
+                    let (mut total, mut undef, mut unused) = (0usize, 0usize, 0usize);
+                    let mut keys = FxHashSet::default();
+                    let mut ukeys = FxHashSet::default();
+                    let mut unused_keys = FxHashSet::default();
+                    for (v, cv) in st.consts.iter() {
+                        total += 1;
+                        let key = (v.get_type(ctx), cv);
+                        keys.insert(key);
+                        let is_undef = v
+                            .defining_op()
+                            .is_some_and(|op| Operation::is_op::<UndefOp>(op, ctx));
+                        if is_undef {
+                            undef += 1;
+                            ukeys.insert(key);
+                            if !v.is_used(ctx) && !escaped.contains(&v) {
+                                unused += 1;
+                                unused_keys.insert(key);
+                            }
+                        }
+                    }
+                    pliron_cfg::mark(&format!(
+                        "constmem {} total={total} uniq={} undef={undef} undefuniq={} unused={unused} unuseduniq={}",
+                        job.name,
+                        keys.len(),
+                        ukeys.len(),
+                        unused_keys.len(),
+                    ));
+                }
                 // Ops per function with a body, and what is unreachable
                 // from the CGU's own emitted (non-local or used) symbols.
                 let ctx = &job.parts.ctx;

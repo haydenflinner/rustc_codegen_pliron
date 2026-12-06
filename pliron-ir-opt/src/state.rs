@@ -187,9 +187,9 @@ impl Extend<String> for SymSet {
     }
 }
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConstVal {
     /// Raw little-endian bits of a scalar of the value's type.
     Bits(u128),
@@ -364,6 +364,13 @@ pub struct State {
     /// `false` (may unwind) in unit tests.
     pub panic_abort: bool,
     pub consts: ColMap<Value, ConstVal>,
+    /// `PLIRON_CONSTINTER`: hash of `(type, ConstVal)` to the undef-shell
+    /// values with that hash. Candidates are compared against `consts`
+    /// before reuse, so a collision only costs a probe. Constant values
+    /// are immutable and context-wide; sharing one shell is the same
+    /// representation LLVM's constants use, while the shell still gives
+    /// operands an ordinary SSA `Value` to reference.
+    pub const_intern: FxHashMap<u64, SmallVec<[Value; 1]>>,
     pub funcs: SymMap<FuncInfo>,
     pub globals: SymMap<GlobalInfo>,
     /// Bytes of immutable, `Freeze`, relocation-free statics this CGU only

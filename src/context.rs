@@ -14,7 +14,7 @@ use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed, TypedHandle};
 use pliron::value::Value;
-use pliron_llvm::ops::{FuncOp, GlobalOp, UndefOp};
+use pliron_llvm::ops::{FuncOp, GlobalOp};
 use pliron_llvm::types::FuncType;
 use rustc_abi::{HasDataLayout, TargetDataLayout, VariantIdx};
 use rustc_attr_ir::Linkage as RLinkage;
@@ -129,13 +129,9 @@ impl<'tcx> CodegenCx<'tcx> {
 
     // r[impl front.ir.consts]
     pub fn new_value(&self, ty: TypeHandle, cv: ConstVal) -> Value {
-        let v = {
-            let mut ctx = self.pctx.borrow_mut();
-            let op = UndefOp::new(&mut ctx, ty).get_operation();
-            op.deref(&ctx).get_result(&ctx, 0)
-        };
-        self.st.borrow_mut().consts.insert(v, cv);
-        v
+        let mut ctx = self.pctx.borrow_mut();
+        let mut st = self.st.borrow_mut();
+        pliron_ir_opt::sroa::mk_const(&mut ctx, &mut st, ty, cv)
     }
 
     pub fn cval(&self, v: Value) -> Option<ConstVal> {

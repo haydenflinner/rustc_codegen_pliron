@@ -1140,10 +1140,36 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
     Ok(typed)
 }
 
-pub fn mk_const(ctx: &mut Context, st: &mut State, ty: TypeHandle, cv: ConstVal) -> Value {
+fn mk_const_raw(ctx: &mut Context, st: &mut State, ty: TypeHandle, cv: ConstVal) -> Value {
     let op = UndefOp::new(ctx, ty).get_operation();
     let v = op.deref(ctx).get_result(ctx, 0);
     st.consts.insert(v, cv);
+    v
+}
+
+/// Make the undef shell carrying `cv`, or reuse an identical live shell
+/// under `PLIRON_CONSTINTER=1`. Constants are immutable and have no
+/// location-sensitive semantics; the shell exists only to give the
+/// side-table constant an SSA `Value`, so sharing it is representation
+/// reuse, not a rewrite of any use.
+pub fn mk_const(ctx: &mut Context, st: &mut State, ty: TypeHandle, cv: ConstVal) -> Value {
+    if !crate::env_is("PLIRON_CONSTINTER", "1") {
+        return mk_const_raw(ctx, st, ty, cv);
+    }
+    use core::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    ty.hash(&mut h);
+    cv.hash(&mut h);
+    let key = h.finish();
+    if let Some(cands) = st.const_intern.get(&key) {
+        for &v in cands {
+            if v.is_live(ctx) && v.get_type(ctx) == ty && st.consts.get(v) == Some(&cv) {
+                return v;
+            }
+        }
+    }
+    let v = mk_const_raw(ctx, st, ty, cv);
+    st.const_intern.entry(key).or_default().push(v);
     v
 }
 
