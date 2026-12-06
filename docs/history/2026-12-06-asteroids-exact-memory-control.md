@@ -142,3 +142,25 @@ sret/in-place return placement are the second adjacent term.
 No runtime timing conclusion is drawn here; daytime machine load makes
 timing unreliable. The evidence above is exact instruction counts and
 static wasm shape.
+
+## Bounded-round closeout: do not patch this as a budget problem
+
+A further structural check of the existing `bun1024` artifact closes the
+small version of the nested exact-trip idea. The loop count barely moved
+(22 -> 21) while the body grew by 1,558 ops and every important class
+grew with it. The unroller is copying controlled iterations, not
+rewriting a provably exact nested counted nest into acyclic straight-line
+code. The missing transform would have to prove the inner and outer
+constant trip structure, remove both control skeletons in the same
+rewrite, and only then let memory forwarding/scalar replacement see
+constant-indexed fixed arrays. That is a new loop transform plus its
+correctness scaffolding, not a bounded relaxation of `bunroll`'s budget;
+landing a partial version predictably repeats the cap-1024 result.
+
+The item-2 thread is therefore closed as attribution-complete rather
+than transformed: the residual is explicit small-matrix memory/control/
+index work, scalar fp and native regalloc are ruled out as primary
+causes, blanket bunroll is a negative, slotprom cap eviction is a
+negative, and the remaining fix is design-scale. Fresh effort is better
+spent on the comparably sized `dims_page` wasm residual unless someone
+takes the loop-transform project as its own lane.

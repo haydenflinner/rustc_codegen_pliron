@@ -212,8 +212,11 @@ Open on this program:
   scalar fp and not primarily native regalloc. Blanket bunroll and
   slotprom cap eviction are measured negatives. The open lever is
   nested exact-trip straightening together with small-fixed-matrix
-  scalarization, plus helper-boundary copy elision. The dsa row is
-  pending: the dsa tree did not build on 11-17.
+  scalarization, plus helper-boundary copy elision. A bounded closeout
+  found no small landable transform: this needs a design-scale exact
+  counted-nest straightener, so the thread is attribution-complete and
+  fresh effort should go to the comparably sized dims_page residual.
+  The dsa row is pending: the dsa tree did not build on 11-17.
 - `dims_page` (1.18 on 11-17, `pkg-pliron-flip` vs `pkg-llvm-n9`): the
   gap is mostly small functions V8 inlines on LLVM's side and cannot on
   ours. V8 inlines a wasm callee only up to 500 body bytes
