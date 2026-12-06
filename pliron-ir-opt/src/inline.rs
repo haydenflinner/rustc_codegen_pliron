@@ -136,6 +136,12 @@ fn warm_ops_bound(limit: usize, lb: usize) -> usize {
     limit.saturating_add(limit.saturating_mul(lb) / 4)
 }
 
+/// Small mode's warm-call-sparse loop waiver: the calls that run each
+/// iteration stay leaf-ish, and the warm body itself fits the loop bonus.
+fn warm_loop_leafish(nwarm: usize, nwarm_ops: usize, limit: usize, lb: usize, loop_calls: usize) -> bool {
+    nwarm <= loop_calls && nwarm_ops <= warm_ops_bound(limit, lb)
+}
+
 /// rustc's drop paths (`drop_in_place<T>` monomorphizations lower to the
 /// `4core3ptr9drop_glue` v0 fragment; same test as `memcpyopt`'s).
 /// `is_drop_glue` for other passes' diagnostics.
@@ -951,6 +957,17 @@ impl Adj {
         Some(v.len().saturating_sub(k))
     }
 
+    /// Distinct caller functions of `c` for small mode's warm-loop waiver.
+    /// Fixed-size constructor closures often have several sites in one hot
+    /// caller; the caller cap bounds that local paste, while sharing across
+    /// caller functions is the module-wide fan-in the waiver must price.
+    pub fn caller_fns(&self, c: &str) -> Option<usize> {
+        // Cross-CGU copies count even when `solo` discounts them from the
+        // site count: `solo` records a number of sites, not which distinct
+        // copy functions own them, and overcounting is the safe side here.
+        Some(self.callers_of.get(c)?.iter().collect::<FxHashSet<_>>().len())
+    }
+
     /// Bookkeeping for `solo`: `caller`'s entry under `c` was added (`add`)
     /// or removed.
     fn solo_note(&mut self, st: &State, caller: &str, c: &str, add: bool) {
@@ -1409,6 +1426,17 @@ pub fn run(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
     };
+    // `PLIRON_INLINE_HOTWARM=<m>` (opt-in): small mode's loop-site bonus
+    // may treat a callee as leaf-ish when its warm calls are leaf-ish, its
+    // warm body fits the loop bonus, and its size times the number of
+    // distinct caller functions stays within `m` times the base threshold.
+    // rapier2d's fixed-matrix `wrap_mut` closure is 847 ops with 13 cold
+    // panic calls but zero warm calls; a bounded warm fan-in waiver inlines
+    // it into the `array::from_fn` loops while broadly shared numeric glue
+    // stays out of line.
+    let hot_warm: usize = crate::env_get("PLIRON_INLINE_HOTWARM")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     // `PLIRON_INLINE_CLEAN=1`: DCE + block merge on each caller once its
     // inlining is done, before it is cloned into its own callers.
     let pure = (!always_only && crate::env_is("PLIRON_INLINE_CLEAN", "1"))
@@ -1436,7 +1464,7 @@ pub fn run(
             .unwrap_or(0)
     };
     let pair_mul: usize = 2;
-    if once || callers.is_some() || st.deadfree || fanin > 0 || pair > 0 {
+    if once || callers.is_some() || st.deadfree || fanin > 0 || hot_warm > 0 || pair > 0 {
         adj.get_or_insert_with(|| Adj::build(ctx, st));
     }
     let single: FxHashSet<String> = if once {
@@ -2316,7 +2344,15 @@ pub fn run(
                             cost = sn;
                         }
                     } else if hot > 1
-                        && ci.ncalls <= 2
+                        && (ci.ncalls <= 2
+                            || (hot_warm != 0
+                                && warm_loop_leafish(ci.nwarm, ci.nwarm_ops, limit, lb, loop_calls)
+                                && adj
+                                    .as_ref()
+                                    .and_then(|a| a.caller_fns(cs.as_str()))
+                                    .is_some_and(|n| {
+                                        sn.saturating_mul(n) <= t.saturating_mul(hot_warm)
+                                    })))
                         && (hot_cap == 0
                             || cost <= hot_cap_min
                             || st.inline_hot_copies.get(&(sym.to_string(), cs.to_string())).copied().unwrap_or(0)
@@ -4553,6 +4589,15 @@ mod coldkeep_tests {
         assert!(352 > warm_ops_bound(320, 0));
         // `PLIRON_INLINE_LOOP=0` restores the old base-limit bound.
         assert_eq!(warm_ops_bound(320, 0), 320);
+    }
+
+    #[test]
+    fn warm_loop_leafish_uses_warm_calls_and_warm_body() {
+        use super::warm_loop_leafish;
+        assert!(warm_loop_leafish(0, 773, 512, 8, 2));
+        assert!(warm_loop_leafish(2, 352, 320, 8, 2));
+        assert!(!warm_loop_leafish(3, 352, 320, 8, 2));
+        assert!(!warm_loop_leafish(0, 1537, 512, 8, 2));
     }
 
     #[test]
