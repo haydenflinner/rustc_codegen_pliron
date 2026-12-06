@@ -1635,9 +1635,20 @@ pub fn run(
     // and landing-pad paths into every site (regex-syntax `pop_class_op`,
     // +518 insns over LLVM). `free` sites stay exempt: the out-of-line copy
     // dies there, so inlining can't grow the crate.
-    let droplim: usize = crate::env_get("PLIRON_INLINE_DROPLIM")
+    // `PLIRON_INLINE_DROPLIM_WASM=<n>` overrides it on wasm. V8 inlines a
+    // hot callee up to 500 wasm body bytes itself, so glue kept out of
+    // line below that size still reaches its hot callers; past it, the
+    // recursive glue mesh only pushes callers over the same cutoff.
+    let droplim_base: usize = crate::env_get("PLIRON_INLINE_DROPLIM")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let droplim: usize = if st.target.is_wasm() {
+        crate::env_get("PLIRON_INLINE_DROPLIM_WASM")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(droplim_base)
+    } else {
+        droplim_base
+    };
     // `PLIRON_INLINE_GLUET=<n>` (opt-in): a drop-glue callee's threshold is
     // at least n, applied after the default-on `DROPLIM` cap (64), which
     // otherwise takes it back. Glue is priced by its warm ops plus 20 per warm call, so
