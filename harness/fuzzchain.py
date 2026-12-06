@@ -160,12 +160,13 @@ def wasm(a):
         if r.returncode:
             faildir = os.path.join(OUT, "failures", f"wasm-{seed}")
             os.makedirs(faildir, exist_ok=True)
-            for p in ("target/wasm-fuzz/crate/lib.rs",
-                      "target/wasm-fuzz/p/wasm32-unknown-unknown/release/wasmfuzz.wasm",
-                      "target/wasm-fuzz/s/wasm32-unknown-unknown/release/wasmfuzz.wasm"):
-                src = os.path.join(ROOT, p)
+            artifacts = [("target/wasm-fuzz/crate/lib.rs", "lib.rs"),
+                         ("target/wasm-fuzz/p/wasm32-unknown-unknown/release/wasmfuzz.wasm", "pliron.wasm"),
+                         ("target/wasm-fuzz/s/wasm32-unknown-unknown/release/wasmfuzz.wasm", "stock.wasm")]
+            for rel, outname in artifacts:
+                src = os.path.join(ROOT, rel)
                 if os.path.exists(src):
-                    shutil.copy2(src, os.path.join(faildir, os.path.basename(p)))
+                    shutil.copy2(src, os.path.join(faildir, outname))
             st.update(status="failed", failed_seed=seed, rc=r.returncode)
             save_state(a.label, st)
             print(f"[{time.strftime('%H:%M:%S')}] {a.label}: FAIL rc={r.returncode} seed {seed}; artifacts in {faildir}", flush=True)

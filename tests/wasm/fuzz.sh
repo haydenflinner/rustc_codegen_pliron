@@ -40,11 +40,11 @@ if [ "${KEEP_PLIRON:-0}" != 1 ]; then rm -rf "$W/p"; fi
   RUSTFLAGS="-Zcodegen-backend=$BE -Clinker=$LD $FEAT ${PLIRON_RUSTFLAGS:-}" CARGO_TARGET_DIR=$W/p \
   cargo build -q --release --target wasm32-unknown-unknown \
     -Zbuild-std=core,compiler_builtins -Zbuild-std-features=compiler-builtins-mem 2>&1 | grep -E "^error|^wvec: vectorized|^pliron-wasm" | head -400) || true
-if [ ! -f "$W/s/wasm32-unknown-unknown/release/wasmfuzz.wasm" ] || [ "${KEEP_STOCK:-0}" != 1 ]; then
-  rm -rf "$W/s"
-  (cd "$W/crate" && RUSTFLAGS="$FEAT" CARGO_TARGET_DIR=$W/s \
-    cargo build -q --release --target wasm32-unknown-unknown \
-      -Zbuild-std=core,compiler_builtins -Zbuild-std-features=compiler-builtins-mem 2>&1 | grep -E "^error" -A8 | head -30) || true
-fi
+# KEEP_STOCK=1 keeps cargo's dependency cache, but cargo still rebuilds the
+# generated crate itself when lib.rs changes (essential across seed chains).
+if [ "${KEEP_STOCK:-0}" != 1 ]; then rm -rf "$W/s"; fi
+(cd "$W/crate" && RUSTFLAGS="$FEAT" CARGO_TARGET_DIR=$W/s \
+  cargo build -q --release --target wasm32-unknown-unknown \
+    -Zbuild-std=core,compiler_builtins -Zbuild-std-features=compiler-builtins-mem 2>&1 | grep -E "^error" -A8 | head -30) || true
 node tests/wasm/fuzz/fuzz.mjs "$W/p/wasm32-unknown-unknown/release/wasmfuzz.wasm" \
   "$W/s/wasm32-unknown-unknown/release/wasmfuzz.wasm"
