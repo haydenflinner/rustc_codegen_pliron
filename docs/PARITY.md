@@ -811,6 +811,17 @@ in the scoreboard and in the linked history files.
   The remaining peak is live data, not allocator retention: CGU
   `Context`s parked at stage B hold their post-inline form (~2× ops,
   ~55 MB each on syn; `history/2026-11-06-siz-mem-attribution.md`).
+  Fresh attribution 2026-12-06 (`history/2026-12-06-compile-memory.md`):
+  ctime reproduces at geomean 1.519 (regex-wasm 1.759, regex-syntax
+  1.628, syn 1.431 / 255 MiB absolute). xfacts keys and `MEMCACHE` are
+  not the gap; parallel live CGU IR inventory is. `INFLIGHT=4` proves
+  the inventory term (-196 MiB on syn) but costs too much wall;
+  stage-B-first scheduling and `MEMCAP=700` were measured and rejected.
+  The largest reducible representation term is orphaned append-only
+  span-pool entries plus slot-arena high water inside each post-inline
+  `Context`; span-pool compaction at the stage-A/B boundary is the next
+  lever, with constants' orphan `UndefOp` placeholders the harder
+  structural remainder.
 
 ### Code size
 
