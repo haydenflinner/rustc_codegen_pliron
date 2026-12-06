@@ -40,8 +40,9 @@ medians):
   `assemble_operator` 10,136 B, 5,048 ops, 523 memory ops (290 f32 /
   138 i64), 15 calls; 54.906 ms (54.58..54.95), 1.163x LLVM.
 
-The wasm kernel module at `PLIRON_INLINE_HOTWARM=2` is byte-identical to the
-baseline (`153,223` bytes, sha256 `476361db77c48fafae192f84a51cef4f25bcd246
+The wasm kernel module at `PLIRON_INLINE_HOTWARM=2` is byte-identical both
+to the pre-flip reference and to a same-backend `PLIRON_INLINE_HOTWARM=0`
+build (`153,223` bytes, sha256 `476361db77c48fafae192f84a51cef4f25bcd246
 ef10bcfce7875d6b18f59aa3`), so no kernel can lose. The flip is therefore
 default-on. This closes item 2 only as a partial: the driver is still about
 1.16x LLVM, and the remaining `i64` memory traffic/control overhead says the
