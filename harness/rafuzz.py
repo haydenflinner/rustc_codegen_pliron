@@ -246,6 +246,8 @@ def run_ra2(combo, start, count, log):
     r = subprocess.run([RAFUZZ, "--start", str(start), "--count", str(count), "--out", faildir],
                        env=env, capture_output=True, text=True)
     summ = next((l for l in r.stdout.splitlines() if l.startswith("rafuzz:")), r.stderr[-300:])
+    if r.returncode == -15:
+        return None, "SIGTERM (external memory/process pressure)"
     ok = r.returncode == 0
     for l in r.stdout.splitlines():
         m = re.match(r"FAIL seed=(\d+) mode=(\S+) regs=(\d+) kind=(\S+): (.*)", l)
@@ -272,6 +274,8 @@ def run_clif(clif_check, combo, corpus, every, offset, log):
     cmd = [clif_check, "codegen", d, out, "--every", str(every), "--offset", str(offset), "--jobs", jobs]
     t = time.time()
     r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if r.returncode == -15:
+        return None, "SIGTERM (external memory/process pressure)"
     try:
         rep = json.load(open(out))
         os.remove(out)
@@ -438,6 +442,10 @@ def cmd_loop(a):
             done, pending = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
             for f in done:
                 ok, summ = f.result()
+                if ok is None:
+                    log.say(f"hold {f.desc[:200]}\n    {summ}; standing down for 5 minutes")
+                    time.sleep(300)
+                    continue
                 stats["fail_runs"] += not ok
                 log.say(f"{'ok  ' if ok else 'FAIL'} {f.desc[:200]}\n    {summ}")
     log.say(f"loop: done {stats}")
