@@ -949,7 +949,15 @@ in the scoreboard and in the linked history files.
   still has ~11.8 KB of byte-identical repeated fmt monomorphs, but
   lowering `XCGU_MONOMIN` grows total text (100: +5.4 KB, 1: +43.6
   KB) because owner defs survive even where copies inline away; the
-  open dedup lever is survivor-aware, not blanket election.
+  open dedup lever is survivor-aware, not blanket election. Follow-up
+  artifact inspection found the cheap half: regex's repeated fmt bodies
+  already had elected hidden owners, but `home_copies` kept data-held
+  (vtable) copies local for late devirt-inline visibility. Opt-in
+  `PLIRON_XCGU_HOME_DATA=1` converts them and cuts regex text 362,012
+  -> 349,820 B (kernels -500 B); default flip awaits counter-based
+  runtime no-loss evidence. The remaining unelected-small-copy problem
+  is global symbol liveness across CGU boundaries and is documented as
+  design-scale in `history/2026-12-06-code-size.md`.
 - **Emulated-EH tax (measured 2026-11-12, x86-64 COFF).** On a
   call-heavy probe (5254 B vs 2437 B LLVM = 2.16x, 1226 vs 694
   insts): every maythrow call site pays `load __pliron_eh.flag;

@@ -1107,10 +1107,16 @@ pub fn home_copies(ctx: &mut Context, st: &mut State) -> usize {
     //
     // Except a copy a global's init data names (a vtable slot, a fn
     // table): `constload` later folds a `load` of that global to a `Sym`
-    // operand and `devirt` aims a brand-new call at it — a caller that
-    // can't exist yet but needs the body to still be here. `addressof`
-    // uses in code already resolve through `indirect_callee` today, so
-    // only data-held `Sym` consts can produce such late callers.
+    // operand and `devirt` aims a brand-new call at it. Keeping the copy
+    // local preserves that late devirt-inline opportunity; converting it
+    // is still link-correct because the hidden home definition remains,
+    // but the call can no longer inline locally. `PLIRON_XCGU_HOME_DATA=1`
+    // (opt-in) chooses the size win: regex-syntax's repeated Debug/fmt
+    // monomorphs were exactly these data-held copies (2026-12-06:
+    // 362,012 -> 349,820 text bytes, duplicate fmt bodies bound to their
+    // elected owners). `addressof` uses in code already resolve through
+    // `indirect_callee` today, so only data-held `Sym` consts can produce
+    // such late callers.
     let mut data: FxHashSet<Value> = st.globals.values().filter_map(|g| g.init).collect();
     for c in st.consts.values() {
         if let ConstVal::Agg(vs) = c {
@@ -1133,7 +1139,7 @@ pub fn home_copies(ctx: &mut Context, st: &mut State) -> usize {
             (f.linkage == Linkage::Local
                 && has_body(ctx, f.op)
                 && !st.dead_fns.contains(n.as_str())
-                && !data_taken.contains(n))
+                && (!data_taken.contains(n) || crate::env_is("PLIRON_XCGU_HOME_DATA", "1")))
             .then(|| (n.clone(), f.op))
         })
         .collect();

@@ -1290,6 +1290,22 @@ t_partinline() {
   done
 }
 
+t_vtablehome() {
+  # PLIRON_XCGU_HOME_DATA=1 (opt-in): a shared mono item named by vtable
+  # data still converts to its elected owner after inlining. Besides the
+  # output check, linking this four-CGU binary proves the undefined
+  # non-owner references resolve to the hidden owner in the rlib-style
+  # object set.
+  rustc --edition 2021 -O tests/vtablehome/main.rs -o $out/vtablehome-stock$exe 2>/dev/null || return 1
+  local v i=0
+  for v in " CGU=4" "PLIRON_XCGU_HOME_DATA=1 CGU=4"; do
+    i=$((i + 1))
+    env ${v% CGU=*} rustc $BE --edition 2021 -O -C codegen-units=${v##*CGU=} tests/vtablehome/main.rs -o $out/vtablehome$i$exe 2>/dev/null || return 1
+    [[ -n "$exe" ]] && continue
+    diff <($out/vtablehome-stock$exe) <($out/vtablehome$i$exe) || { echo "vtablehome: output differs ($v)" >&2; return 1; }
+  done
+}
+
 t_rustfacts() {
   # rustc's facts the builder used to drop (`unchecked_*` nsw/nuw, `trunc`
   # flags, `or disjoint`, `exact` division, load `range`s, alignment, cold
@@ -2378,6 +2394,7 @@ want x18 && t_x18
 want x16 && t_x16
 want halfclob && t_halfclob
 want partinline && t_partinline
+want vtablehome && t_vtablehome
 want solecopy && t_solecopy
 want srcfwd && t_srcfwd
 want rustfacts && t_rustfacts
