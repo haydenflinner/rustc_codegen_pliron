@@ -50,3 +50,36 @@ an artifact of the whole astdrv build. The objects and linker output are
 under `target/linkaudit/` locally (not committed). This is the regression
 oracle: a correct fix makes the same direct two-object link succeed
 without `--allow-multiple-definition`.
+
+## Binding fix, same day
+
+LLVM's corresponding rapier object explains why stock rustc does not hit
+the collision: its downstream copy is still hidden-global, but LLVM has
+renamed it with a `.llvm.<number>` suffix. pliron's mono-home election
+instead reused the dependency's unsuffixed symbol, so the upstream archive
+and downstream archive each carried a strong hidden definition of it.
+Hidden controls dynamic visibility only; at static archive-link time it is
+still global.
+
+The fix is in `inlined_home` election: concrete dependency `Item`
+instances (`!def_id.is_local()` with empty generic args) are not eligible
+to be elected as downstream homes. Their rustc CGU-private copies remain
+internal/local, while crate-local CGU-private copies and dependency
+instantiations the dependency cannot already export keep the existing
+mono-home dedup semantics.
+
+Validation:
+
+- rapier2d rebuilt for aarch64-linux-musl with the fixed backend; no
+  definition of the Triangle `project_local_point_and_get_location`
+  remains in the rapier archive.
+- Extracting the fixed rapier `cgu.13` object and linking it directly
+  with the original parry `cgu.00` object succeeds in both orders without
+  `--allow-multiple-definition` (the original pair failed both ways).
+- New `xcgulink` test stanza: a small dependency crate elects a canonical
+  hidden-external `bigcopy`, while a downstream crate exercises rustc's
+  CGU-private copies. The stanza checks no downstream object defines the
+  dependency symbol as global and then performs the direct relocatable
+  object link. With a pre-fix backend the stanza fails with
+  `xcgulink: downstream copy promoted to the dependency's global symbol`;
+  with the fixed backend it passes.

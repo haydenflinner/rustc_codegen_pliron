@@ -969,6 +969,33 @@ t_xcguhome() {
   [ "$n1" = 1 ] && [ "$n0" -gt 1 ] && [ "$na" = 1 ] && [ "$nm" = 1 ]
 }
 
+t_xcgulink() {
+  # A concrete dependency item already has a canonical hidden-external
+  # definition in the dependency archive. rustc's CGU-private inlined
+  # copies downstream may survive as local definitions, but HOME=mono must
+  # never promote one under the dependency's symbol: hidden is still a
+  # strong global at static archive-link time. MONOMIN=0 makes the small
+  # method large enough for the mono-home election; the direct relocatable
+  # link is the two-object duplicate-symbol oracle.
+  local d=$out/xcgulink member
+  rm -rf "$d"; mkdir -p "$d/depobj" "$d/appobj"
+  PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=4 --crate-type rlib tests/xcgulink/dep.rs -o "$d/libdep.rlib" || return 1
+  member=$("$llvmnm" -A --defined-only "$d/libdep.rlib" 2>/dev/null | sed -n 's/^[^:]*:\([^:]*\):.* T .*bigcopy.*$/\1/p' | head -1)
+  [[ -n "$member" ]] || { echo "xcgulink: dependency has no canonical bigcopy definition" >&2; return 1; }
+  (cd "$d/depobj" && "$llvmar" x ../libdep.rlib "$member") || return 1
+  PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/appobj" tests/xcgulink/main.rs --extern dep="$d/libdep.rlib" || return 1
+  if "$llvmnm" --defined-only "$d"/appobj/*.o 2>/dev/null | grep -q ' T .*bigcopy'; then
+    echo "xcgulink: downstream copy promoted to the dependency's global symbol" >&2
+    return 1
+  fi
+  # Windows link.exe has no useful relocatable-link mode here; the binding
+  # check above is the regression oracle there.
+  if [[ -z "$exe" ]]; then
+    ld -r "$d/depobj/$member" "$d"/appobj/*.o -o "$d/linked.o" >"$d/ld.log" 2>&1 || { cat "$d/ld.log" >&2; return 1; }
+  fi
+  PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcgulink/main.rs --extern dep="$d/libdep.rlib" -o "$d/xcgulink$exe" && "$d/xcgulink$exe"
+}
+
 t_selmul() {
   # Late select-chain folds, the madd carry, the stepped exit compare and
   # same-loop remat (all opt-in): output must match stock LLVM rustc's.
@@ -2354,6 +2381,7 @@ want lowerfree-wasm && t_lowerfree_wasm
 want xcgurot && t_xcgurot
 want xcgufnptr && t_xcgufnptr
 want xcguhome && t_xcguhome
+want xcgulink && t_xcgulink
 want selmul && t_selmul
 want elabloops && t_elabloops
 want ehlivein && t_ehlivein

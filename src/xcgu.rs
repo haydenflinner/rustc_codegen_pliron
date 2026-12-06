@@ -539,6 +539,20 @@ pub fn inlined_home<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashMap<String, Strin
         for p in parts {
             for (&item, data) in p.items() {
                 let MonoItem::Fn(inst) = item else { continue };
+                // A concrete dependency item already has a canonical
+                // definition in its own crate. Electing a downstream
+                // inlined copy as a hidden-external home reuses that
+                // dependency's symbol, and archives then contain two
+                // strong hidden definitions of it (hidden is still
+                // global at static-link time). Leave those copies
+                // internal; home election is for this crate's own
+                // CGU-private copies and for dependency instantiations
+                // the dependency cannot already export.
+                if inst.args.is_empty()
+                    && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
+                {
+                    continue;
+                }
                 let e = h
                     .entry(tcx.symbol_name(inst).name.to_string())
                     .or_default();
