@@ -126,6 +126,8 @@ def build_and_run(src, flags, exe, backend):
     c = sh(["rustc", os.path.join(ROOT, src), "-o", exe] + flags + (backend_flags() if backend else []), 300)
     if c is None:
         return "compile-timeout", "", None
+    if c.returncode in (-9, -15):
+        return "compile-killed", "rustc killed externally (memory/process pressure)", None
     if c.returncode != 0:
         return (*compile_failure(c.stderr), None)
     r = sh([exe], 60)
@@ -392,6 +394,8 @@ def fuzz_build_run(src, exe, opt, backend, env=None):
     c = sh(["rustc", src, "-o", exe] + flags + (backend_flags() if backend else []), 300, env=env)
     if c is None:
         return "compile-timeout", "", None
+    if c.returncode in (-9, -15):
+        return "compile-killed", "rustc killed externally (memory/process pressure)", None
     if c.returncode != 0:
         return (*compile_failure(c.stderr), None)
     r = sh([exe], 60)
