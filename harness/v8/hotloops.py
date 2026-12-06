@@ -4,10 +4,14 @@
 # wasm offsets of the source positions inside it and the wasm ops there.
 import sys,re,collections,bisect
 log,code,od,fidx=sys.argv[1:5]; top=int(sys.argv[5]) if len(sys.argv)>5 else 14
-sec=[];cur=None;mode=None
+sec=[];cur=None;mode=None;widx=None
 for l in open(code,errors='replace'):
+    if l.startswith('index: '):
+        try: widx=int(l.split()[1])
+        except ValueError: widx=None
+        continue
     if l.startswith('compiler:'):
-        cur={'ins':[],'pos':[]} if 'TurboFan' in l else None
+        cur={'ins':[],'pos':[]} if 'TurboFan' in l and widx==int(fidx) else None
         if cur is not None: sec.append(cur)
         mode=None; continue
     if cur is None: continue

@@ -205,10 +205,15 @@ Open on this program:
   (opt-in, 2026-11-17) make them straight-line; on a rapier2d driver
   (`$TMPDIR/astdrv`, four squish-style Neo-Hookean FEM bodies, 60
   steps) pliron/LLVM goes 1.57 -> 1.37 (load 7, checksums equal), `assemble_operator` self time
-  761 -> 328 ms against LLVM's 173. What is left there: the products are
-  calls (the IR inliner sees nalgebra's unsimplified 2,294-op bodies;
-  LLVM inlines the 33-instruction result), so the loops around them
-  stay. The dsa row is pending: the dsa tree did not build on 11-17.
+  761 -> 328 ms against LLVM's 173. With the later hot/warm inlining
+  the wasm driver is about 1.163x LLVM; exact-count attribution
+  (`history/2026-12-06-asteroids-exact-memory-control.md`) says the
+  remaining function delta is explicit memory/control/index work, not
+  scalar fp and not primarily native regalloc. Blanket bunroll and
+  slotprom cap eviction are measured negatives. The open lever is
+  nested exact-trip straightening together with small-fixed-matrix
+  scalarization, plus helper-boundary copy elision. The dsa row is
+  pending: the dsa tree did not build on 11-17.
 - `dims_page` (1.18 on 11-17, `pkg-pliron-flip` vs `pkg-llvm-n9`): the
   gap is mostly small functions V8 inlines on LLVM's side and cannot on
   ours. V8 inlines a wasm callee only up to 500 body bytes
