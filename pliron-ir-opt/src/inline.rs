@@ -24,8 +24,9 @@ use pliron::r#type::{Typed, TypedHandle};
 use pliron::value::Value;
 use pliron_llvm::ops::{
     AddrSpaceCastOp, AllocaOp, AtomicCmpxchgOp, AtomicLoadOp, AtomicRmwOp, AtomicStoreOp,
-    BitcastOp, BrOp, CallIntrinsicOp, CallOp, CondBrOp, ConstantOp, ExtractValueOp, FreezeOp, FuncOp, GetElementPtrOp,
-    IndirectBrOp, InsertValueOp, LoadOp, PoisonOp, ReturnOp, StoreOp, SwitchOp, UndefOp,
+    BitcastOp, BrOp, CallIntrinsicOp, CallOp, CondBrOp, ConstantOp, ExtractValueOp, FAddOp, FDivOp, FMulOp,
+    FNegOp, FSubOp, FreezeOp, FuncOp, GetElementPtrOp, IndirectBrOp, InsertValueOp, LoadOp, PoisonOp,
+    ReturnOp, StoreOp, SwitchOp, UndefOp,
     UnreachableOp,
 };
 use pliron_llvm::types::FuncType;
@@ -291,6 +292,9 @@ struct CInfo {
     mem: Vec<u32>,
     /// Per-param other foldable uses.
     fold: Vec<u32>,
+    /// Floating-point arithmetic ops in the body (the numeric-work shape
+    /// `PLIRON_INLINE_LEANCOST_FP` looks for).
+    fp: usize,
 }
 
 /// Legality plus the body facts the callsite score needs, from ONE walk of
@@ -308,6 +312,7 @@ fn callee_info(
     limit: usize,
     bonus: usize,
     fold: usize,
+    count_fp: bool,
 ) -> Option<CInfo> {
     let f = &st.funcs[sym];
     if f.no_inline || f.linkage == Linkage::Preemptible || !has_body(ctx, f.op) {
@@ -317,7 +322,8 @@ fn callee_info(
         };
         return None;
     }
-    let (mut n, mut ncalls, mut nwarm, mut nwarm_ops, mut eh) = (0usize, 0usize, 0usize, 0usize, false);
+    let (mut n, mut ncalls, mut nwarm, mut nwarm_ops, mut eh, mut fp) =
+        (0usize, 0usize, 0usize, 0usize, false, 0usize);
     let mut dvirt_tgt = Vec::new();
     let mut cond_roots = Vec::new();
     for b in blocks_iter(ctx, f.op) {
@@ -333,6 +339,15 @@ fn callee_info(
             }
             n += 1;
             bn += 1;
+            if count_fp {
+                fp += usize::from(
+                    Operation::is_op::<FAddOp>(op, ctx)
+                        || Operation::is_op::<FSubOp>(op, ctx)
+                        || Operation::is_op::<FMulOp>(op, ctx)
+                        || Operation::is_op::<FDivOp>(op, ctx)
+                        || Operation::is_op::<FNegOp>(op, ctx),
+                );
+            }
             if intr.is_some_and(|s| s.starts_with("llvm.va_") || s.starts_with("pliron.va."))
                 || direct_callee(ctx, st, op).is_some_and(|c| c == sym)
             {
@@ -386,6 +401,7 @@ fn callee_info(
         conds: Vec::new(),
         mem: Vec::new(),
         fold: Vec::new(),
+        fp,
     };
     let want = if model {
         n <= limit.saturating_mul(MAX_T)
@@ -1738,6 +1754,15 @@ pub fn run(
     // code, are not).
     let leancost_pct: usize =
         crate::env_get("PLIRON_INLINE_LEANCOST_PCT").and_then(|s| s.parse().ok()).unwrap_or(30);
+    // `PLIRON_INLINE_LEANCOST_FP=<n>` (opt-in, default 0 = no shape
+    // gate): the lean-cost waiver applies only to a callee carrying at
+    // least n floating-point arithmetic ops. The evidence for the waiver
+    // is constant-size numeric kernels (nalgebra's matrix products); the
+    // broad waiver also moved integer/memory scaffolding and cost package
+    // size for mixed results (2026-11-29), so this restricts the experiment
+    // to the shape it was built for.
+    let leancost_fp: usize =
+        crate::env_get("PLIRON_INLINE_LEANCOST_FP").and_then(|s| s.parse().ok()).unwrap_or(0);
     // `PLIRON_INLINE_V8CAP=<lean ops>` (opt-in, wasm only): V8 inlines a
     // wasm callee only up to 500 body bytes (`--wasm-inlining-max-size`),
     // about 115 `lean_cost` ops (rapier2d's 2,401 functions: median 4.4
@@ -1774,7 +1799,7 @@ pub fn run(
         ($sym:expr) => {
             infos.insert(
                 $sym.to_string(),
-                callee_info(ctx, st, $sym, model, limit, bonus, fold),
+                callee_info(ctx, st, $sym, model, limit, bonus, fold, leancost_fp > 0),
             );
         };
     }
@@ -1905,7 +1930,7 @@ pub fn run(
                         let ti = std::time::Instant::now();
                         infos.insert(
                             cs.clone(),
-                            callee_info(ctx, st, cs, model, limit, bonus, fold),
+                            callee_info(ctx, st, cs, model, limit, bonus, fold, leancost_fp > 0),
                         );
                         t_info += ti.elapsed().as_secs_f64() * 1e3;
                     }
@@ -2359,6 +2384,7 @@ pub fn run(
                         && !f.cold
                         && cost > t
                         && ci.nwarm <= w
+                        && ci.fp >= leancost_fp
                     {
                         let lc = *lean_memo
                             .entry(cs.clone())
@@ -2490,8 +2516,8 @@ pub fn run(
                         "accept"
                     };
                     if why != "accept" {
-                        pliron_cfg::remark!("inline", sym, cs; "{why} n={} calls={} warm={}/{} cost={cost} t={t} size={size} cap={cap} grown={grown} growth={growth} lean={}",
-                            ci.n, ci.ncalls, ci.nwarm, ci.nwarm_ops, if lean_n == usize::MAX { -1 } else { lean_n as i64 });
+                        pliron_cfg::remark!("inline", sym, cs; "{why} n={} calls={} warm={}/{} fp={} cost={cost} t={t} size={size} cap={cap} grown={grown} growth={growth} lean={}",
+                            ci.n, ci.ncalls, ci.nwarm, ci.nwarm_ops, ci.fp, if lean_n == usize::MAX { -1 } else { lean_n as i64 });
                     }
                     if verbose {
                         if pliron_cfg::tracing_on() {
@@ -2921,7 +2947,7 @@ fn left_stats(
                     "self"
                 } else if let Some(ci) = infos
                     .entry(cs.clone())
-                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold))
+                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false))
                     .as_ref()
                 {
                     if ci.eh && st.invokes.contains(op) {

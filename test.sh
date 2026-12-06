@@ -574,23 +574,28 @@ t_inlinecm() {
 
 t_inlinelean() {
   # PLIRON_INLINE_LEANCOST: a nalgebra-shaped `Mat::mul` (hundreds of raw
-  # ops, about a quarter of them real) is inlined into `assemble` under a
-  # small limit only with the knob; outputs must match stock rustc either way.
-  # The lean-share gate (PLIRON_INLINE_LEANCOST_PCT, default 30) differs
-  # by platform op mix: on Windows the fixture's mul is ~30.2% lean.
-  local f pct=30; [[ -n "$exe" ]] && pct=40
-  for f in off on; do
+  # ops, about a third of them real once its inline(always) BLAS helpers
+  # are inside) is inlined into `assemble` under a small limit only with
+  # the knob. PLIRON_INLINE_LEANCOST_FP=4 keeps the waiver for that
+  # floating-point kernel but not for the same scaffolded shape on i32.
+  local f lc fp
+  for f in off on fp; do
     rm -f $out/inlinelean_$f.rem.*
-    if [ $f = on ]; then lc=2; else lc=0; fi
-    PLIRON_INLINE=32 PLIRON_INLINE_LEANCOST=$lc PLIRON_INLINE_LEANCOST_PCT=$pct PLIRON_REMARKS=$out/inlinelean_$f.rem \
+    lc=2; fp=0; [ $f = off ] && lc=0; [ $f = fp ] && fp=4
+    PLIRON_INLINE=32 PLIRON_INLINE_LEANCOST=$lc PLIRON_INLINE_LEANCOST_PCT=40 PLIRON_INLINE_LEANCOST_FP=$fp PLIRON_REMARKS=$out/inlinelean_$f.rem \
       rustc $BE --edition 2021 -O -C codegen-units=1 tests/inlinelean/main.rs -o $out/inlinelean_$f$exe &&
       $out/inlinelean_$f$exe | diff --strip-trailing-cr - tests/inlinelean/expected.out || return 1
   done
-  local k_off k_on
-  k_off=$(cat $out/inlinelean_off.rem.* | grep '8assemble' | grep 'E3mul' | grep -c 'reject (score)' || true)
-  k_on=$(cat $out/inlinelean_on.rem.* | grep '8assemble' | grep 'E3mul' | grep -c 'reject (score)' || true)
-  if [ "$k_off" -eq 0 ] || [ "$k_on" -ne 0 ]; then
-    echo "inlinelean: Mat::mul score rejects in assemble: $k_off without the knob, $k_on with it (want >0, 0)" >&2
+  # Remarks name only refusals. The callee pattern anchored at `_RINvMs`
+  # is the matrix method itself, not one of its `from_fn` closures.
+  cnt_reject() {
+    awk -F '\t' -v c="$1" -v m="$2" '$1 == "inline" && index($2, c) && $3 ~ "^_RINvMs" && index($3, m) && $4 ~ /reject \(score\)/ { n++ } END { print n+0 }' $out/inlinelean_$3.rem.*
+  }
+  local f_off f_on f_fp i_off i_on i_fp
+  f_off=$(cnt_reject 8assemble E3mul off); f_on=$(cnt_reject 8assemble E3mul on); f_fp=$(cnt_reject 8assemble E3mul fp)
+  i_off=$(cnt_reject 9iassemble E4imul off); i_on=$(cnt_reject 9iassemble E4imul on); i_fp=$(cnt_reject 9iassemble E4imul fp)
+  if [ "$f_off" -eq 0 ] || [ "$f_on" -ne 0 ] || [ "$f_fp" -ne 0 ] || [ "$i_off" -eq 0 ] || [ "$i_on" -ne 0 ] || [ "$i_fp" -eq 0 ]; then
+    echo "inlinelean: rejects float off/on/fp=$f_off/$f_on/$f_fp int=$i_off/$i_on/$i_fp (want >0/0/0 and >0/0/>0)" >&2
     return 1
   fi
 }
