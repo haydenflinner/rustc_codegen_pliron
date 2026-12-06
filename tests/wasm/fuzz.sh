@@ -35,7 +35,7 @@ opt-level = 3
 [workspace]
 EOF
 python3 tests/wasm/fuzz/gen.py "$SEED" "$COUNT" "$W/crate/lib.rs" 2>/dev/null || python tests/wasm/fuzz/gen.py "$SEED" "$COUNT" "$W/crate/lib.rs"
-rm -rf "$W/p"
+if [ "${KEEP_PLIRON:-0}" != 1 ]; then rm -rf "$W/p"; fi
 (cd "$W/crate" && \
   RUSTFLAGS="-Zcodegen-backend=$BE -Clinker=$LD $FEAT ${PLIRON_RUSTFLAGS:-}" CARGO_TARGET_DIR=$W/p \
   cargo build -q --release --target wasm32-unknown-unknown \

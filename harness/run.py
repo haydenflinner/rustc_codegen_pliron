@@ -650,7 +650,8 @@ def main():
     for suite in args.suite or TIERS[args.tier]:
         res = SUITES[suite](args)
         os.makedirs(os.path.join(OUT, suite), exist_ok=True)
-        with open(os.path.join(OUT, suite, "results.json"), "w") as f:
+        rname = os.environ.get("PLIRON_FUZZ_RESULTS", "results.json") if suite == "fuzz" else "results.json"
+        with open(os.path.join(OUT, suite, rname), "w") as f:
             json.dump(res, f, indent=1, sort_keys=True)
         bad += compare(suite, res, args)
     ices = sorted(set(os.listdir(ICES)) - ices_before)
