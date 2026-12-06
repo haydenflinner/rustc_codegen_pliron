@@ -171,7 +171,7 @@ macro_rules! minmax_test {
                         let t: ir::Type = $vecty;
                         let a = b.ins().load(t, MemFlagsData::trusted(), inp, 0);
                         let c = b.ins().load(t, MemFlagsData::trusted(), inp, 16);
-                        vecsel::fminmax_num(b, max, a, c)
+                        vecsel::fminmax_num(b, max, a, c, false)
                     });
                     let mut zeros = Vec::new();
                     for p in 0..n {
@@ -220,7 +220,7 @@ fn minmax_mixed_zero_matches_libm() {
             let code = compile(opt, |b, inp| {
                 let a = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 0);
                 let c = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 16);
-                vecsel::fminmax_num(b, max, a, c)
+                vecsel::fminmax_num(b, max, a, c, false)
             });
             for (x, y) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
                 let mut inp = [0u8; 32];
@@ -235,6 +235,30 @@ fn minmax_mixed_zero_matches_libm() {
                 if got.is_sign_negative() != want.is_sign_negative() {
                     eprintln!("note: opt={opt} max={max} {x:?} {y:?}: got {got:?}, std {want:?}");
                 }
+            }
+        }
+    }
+}
+
+/// wasm's stock nsz minnum/maxnum lowering chooses the second operand on a
+/// zero tie; pin that explicit mode independently of the host fmax hardware.
+#[test]
+fn minmax_tie_second_zero() {
+    for opt in OPTS {
+        for max in [false, true] {
+            let code = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, true)
+            });
+            for (x, y) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
+                let mut inp = [0u8; 32];
+                inp[..4].copy_from_slice(&x.to_le_bytes());
+                inp[16..20].copy_from_slice(&y.to_le_bytes());
+                let mut out = [0u8; 16];
+                run(&code, &inp, &mut out);
+                let got = f32::from_le_bytes(out[..4].try_into().unwrap());
+                assert_eq!(got.to_bits(), y.to_bits(), "opt={opt} max={max} {x:?} {y:?}");
             }
         }
     }

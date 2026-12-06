@@ -24,14 +24,14 @@ pub fn bitcast_to(b: &mut FunctionBuilder, t: Type, x: ir::Value) -> ir::Value {
 /// `max`) on a scalar or one native vector leaf: Cranelift `fmin`/`fmax`
 /// propagate NaN, so pick the other operand where exactly one side is NaN.
 /// 64-bit vectors (f32x2) have no `bitselect` lowering and go lane by lane.
-pub fn fminmax_num(b: &mut FunctionBuilder, max: bool, x: ir::Value, y: ir::Value) -> ir::Value {
+pub fn fminmax_num(b: &mut FunctionBuilder, max: bool, x: ir::Value, y: ir::Value, tie_second_zero: bool) -> ir::Value {
     let t = b.func.dfg.value_type(x);
     if t.is_vector() && t.bits() < 128 {
         let mut r = None;
         for i in 0..t.lane_count() {
             let xl = b.ins().extractlane(x, i as u8);
             let yl = b.ins().extractlane(y, i as u8);
-            let l = fminmax_num(b, max, xl, yl);
+            let l = fminmax_num(b, max, xl, yl, tie_second_zero);
             r = Some(match r {
                 None => b.ins().splat(t, l),
                 Some(v) => b.ins().insertlane(v, l, i as u8),
@@ -39,7 +39,24 @@ pub fn fminmax_num(b: &mut FunctionBuilder, max: bool, x: ir::Value, y: ir::Valu
         }
         return r.unwrap();
     }
-    let m = if max { b.ins().fmax(x, y) } else { b.ins().fmin(x, y) };
+    let m = if tie_second_zero {
+        // wasm stock LLVM lowers the nsz maxnum/minnum intrinsics as an
+        // ordered compare + select, so equal operands choose the second one.
+        // The wasm `fmax`/`fmin` instructions instead canonicalize opposite
+        // zeros to +0 for max and -0 for min (seed 121's f32 reduction).
+        let cc = if max { FloatCC::GreaterThan } else { FloatCC::LessThan };
+        let c = b.ins().fcmp(cc, x, y);
+        if t.is_vector() {
+            let c = bitcast_to(b, t, c);
+            b.ins().bitselect(c, x, y)
+        } else {
+            b.ins().select(c, x, y)
+        }
+    } else if max {
+        b.ins().fmax(x, y)
+    } else {
+        b.ins().fmin(x, y)
+    };
     let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
     let yn = b.ins().fcmp(FloatCC::Unordered, y, y);
     if t.is_vector() {

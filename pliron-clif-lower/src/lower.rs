@@ -7571,7 +7571,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
     /// IEEE `minNum`/`maxNum` on a scalar or a native vector leaf: `fmin`/`fmax`
     /// propagate NaN, so pick the other operand where one side is NaN.
     fn fminmax_num(&mut self, max: bool, a: ir::Value, b: ir::Value) -> ir::Value {
-        pliron_clif_opt::vecsel::fminmax_num(&mut self.b, max, a, b)
+        pliron_clif_opt::vecsel::fminmax_num(&mut self.b, max, a, b, self.st.target.is_wasm())
     }
 
     fn spill_vec(&mut self, v: Value, a: &Vals) -> (ir::Value, u64) {

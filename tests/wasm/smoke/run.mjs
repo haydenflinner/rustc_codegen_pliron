@@ -41,6 +41,17 @@ const rows = [
   rows.push(["bb_keep(41)", e.bb_keep(41), 41]);
   rows.push(["bb_keep: volatile reloads in the module", vol >= 1, true]);
 }
+// LLVM's wasm nsz minnum/maxnum lowering chooses the second operand on a
+// zero tie; wasm f32.max/fmin canonicalize zeros instead (fuzz seed 121).
+for (const [nm, f, a, b] of [
+  ["fops32 max(+0,-0)", e.fops32, 0, -0], ["fops32 max(-0,+0)", e.fops32, -0, 0],
+  ["fops32 min(+0,-0)", e.fops32, 0, -0], ["fops32 min(-0,+0)", e.fops32, -0, 0],
+  ["fops64 max(+0,-0)", e.fops64, 0, -0], ["fops64 max(-0,+0)", e.fops64, -0, 0],
+  ["fops64 min(+0,-0)", e.fops64, 0, -0], ["fops64 min(-0,+0)", e.fops64, -0, 0],
+]) {
+  const op = nm.includes("max") ? 12 : 11;
+  rows.push([nm, Object.is(f(a, b, op), b), true]);
+}
 // raw.rs (compiled unoptimized): narrowed value used on both sides of a store.
 for (const n of [0n, 7n, 31n, 99n, 100n, 657n, 7811n, 9999n]) {
   const div = Number(n) * 5243 >>> 19;
