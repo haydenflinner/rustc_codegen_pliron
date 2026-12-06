@@ -414,21 +414,48 @@ _STOCK_SIG = None
 
 
 def _stock_sig():
-    """Cache key for stock-side fuzz results: the generator binary and the
-    pinned rustc. Both are fixed between most runs, so the stock half of a
-    seed (generate + 2 stock compiles + 2 runs, half its cost) is computed
-    once per seed and reused by every later run, gate and quick alike."""
+    """Cache key for stock-side fuzz results: the pinned rustc. The generated
+    source itself is validated separately by content hash, so rebuilding the
+    same generator no longer invalidates every cached seed."""
     global _STOCK_SIG
     if _STOCK_SIG is None:
-        st = os.stat(GENERATE) if os.path.exists(GENERATE) else None
         rv = subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout
-        _STOCK_SIG = hashlib.sha256(
-            f"{st.st_size if st else 0}:{int(st.st_mtime) if st else 0}:{rv}".encode()).hexdigest()[:16]
+        _STOCK_SIG = hashlib.sha256(rv.encode()).hexdigest()[:16]
     return _STOCK_SIG
+
+
+def _src_sha(src):
+    return hashlib.sha256(src.encode()).hexdigest()[:16]
 
 
 def _tup(x):
     return (x[0], x[1], tuple(x[2]) if x[2] is not None else None)
+
+
+def _cache_valid(cached, src_text):
+    """Whether a stock-cache entry describes exactly this generated program.
+
+    v2 entries key the rustc build and a hash of the generated source. v1
+    entries keyed generator size+mtime instead, so rebuilding the generator
+    invalidated them all; accept one only when its embedded source is exact
+    (the pin has not changed since v1 was introduced). Exact source equality
+    is the part that matters for the oracle either way.
+    """
+    if cached.get("v") == 2:
+        return cached.get("sig") == _stock_sig() and cached.get("src_sha") == _src_sha(src_text)
+    return cached.get("src") == src_text
+
+
+def _write_stock_cache(cpath, src_text, refs):
+    """Compact v2 cache entry: source is regenerated cheaply, so keep only its
+    hash and the two stock results (a few hundred bytes, not ~300 KiB)."""
+    if refs["stock0"][2] is None or refs["stockO"][2] is None:
+        return
+    os.makedirs(os.path.dirname(cpath), exist_ok=True)
+    tmp = f"{cpath}.{os.getpid()}"
+    json.dump({"v": 2, "sig": _stock_sig(), "src_sha": _src_sha(src_text),
+               "stock0": refs["stock0"], "stockO": refs["stockO"]}, open(tmp, "w"))
+    os.replace(tmp, cpath)
 
 
 def _fuzz_one(seed, matrix=False):
@@ -437,35 +464,30 @@ def _fuzz_one(seed, matrix=False):
     os.makedirs(d, exist_ok=True)
     src = os.path.join(d, "p.rs")
     cpath = os.path.join(OUT, "fuzz-stock", f"{seed}.json")
+    # `generate` reads config.toml from its cwd, i.e. the rustlantis root.
+    g = sh([GENERATE, str(seed)], 120, cwd=os.path.dirname(os.path.dirname(os.path.dirname(GENERATE))))
+    if g is None or g.returncode != 0:
+        return name, "generate-error", (g.stderr if g else "timeout")[-300:]
+    with open(src, "w") as f:
+        f.write(g.stdout)
     cached = None
     if not os.environ.get("PLIRON_FUZZ_NOCACHE"):
         try:
-            cached = json.load(open(cpath))
-            if cached.get("sig") != _stock_sig():
-                cached = None
+            c = json.load(open(cpath))
+            if _cache_valid(c, g.stdout):
+                cached = c
         except (OSError, ValueError):
             cached = None
     if cached:
-        with open(src, "w") as f:
-            f.write(cached["src"])
         refs = {"stock0": _tup(cached["stock0"]), "stockO": _tup(cached["stockO"])}
+        if cached.get("v") != 2:
+            _write_stock_cache(cpath, g.stdout, refs)
     else:
-        # `generate` reads config.toml from its cwd, i.e. the rustlantis root.
-        g = sh([GENERATE, str(seed)], 120, cwd=os.path.dirname(os.path.dirname(os.path.dirname(GENERATE))))
-        if g is None or g.returncode != 0:
-            return name, "generate-error", (g.stderr if g else "timeout")[-300:]
-        with open(src, "w") as f:
-            f.write(g.stdout)
         refs = {}
         for tag, opt in (("stock0", "O0"), ("stockO", "O")):
             refs[tag] = fuzz_build_run(src, os.path.join(d, f"p.{tag}"), opt, False)
         # Only cache complete references (a stock timeout is not a reference).
-        if refs["stock0"][2] is not None and refs["stockO"][2] is not None:
-            os.makedirs(os.path.dirname(cpath), exist_ok=True)
-            tmp = f"{cpath}.{os.getpid()}"
-            json.dump({"sig": _stock_sig(), "src": g.stdout, "stock0": refs["stock0"],
-                       "stockO": refs["stockO"]}, open(tmp, "w"))
-            os.replace(tmp, cpath)
+        _write_stock_cache(cpath, g.stdout, refs)
     for tag, opt in (("pliron0", "O0"), ("plironO", "O")):
         refs[tag] = fuzz_build_run(src, os.path.join(d, f"p.{tag}"), opt, True)
     s0, sO, p0, pO = refs["stock0"], refs["stockO"], refs["pliron0"], refs["plironO"]
