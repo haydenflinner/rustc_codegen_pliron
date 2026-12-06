@@ -1065,8 +1065,9 @@ cross-check (the LLVM side must be built from the same dsa HEAD:
    -4.8% -> -6.1%, `strwork` +4.2% -> +4.5% (ranges overlap), every
    other kernel within its range, geomean 0.942 -> 0.897; plain K=4 in
    the same session: `strwork` +4.5% -> +6.1%. Corpus replays (wasm
-   bench, dsa every 8th) clean. Proposed flip: `COUNTED_WASM=4` with
-   `COUNTED_WASM_FNMAX=800`.
+   bench, dsa every 8th) clean. **Landed default-on in `2477ca01`:
+   `COUNTED_WASM=4` with `COUNTED_WASM_FNMAX=800`; verified still in
+   `DEFAULT_VALUES` on 2026-12-06, so this item is closed.**
 6. **N7, the default hmget +5% / 102 vs 96 TurboFan instructions per
    lookup**: `invparam` splits the lookup loop into two headers (the
    memory base reloads at both), the hash expression has two extra
@@ -1084,9 +1085,9 @@ cross-check (the LLVM side must be built from the same dsa HEAD:
    other kernel within its range, geomean 0.897 -> 0.891. Step
    diffcheck on the kernels and corpus replays (std, clcg every 8th,
    wasm bench, wasm dsa every 8th) clean. `PLIRON_INVPARAM=0` on top
-   adds nothing measurable (`sieve` looked worse). Proposed flip:
-   `PLIRON_XORCANCEL` default on (it is target-independent; native was
-   not timed). Remaining difference: our wasm keeps more values in locals
+   adds nothing measurable (`sieve` looked worse). **Landed default-on in
+   `85ddf535`; verified still in `DEFAULT_ON` on 2026-12-06, so the
+   xorcancel step of this item is closed.** Remaining difference: our wasm keeps more values in locals
    (`local.get`/`set` 98/37 against LLVM's 64/6 in the loop), N9 #4.
    **Locals, later 2026-11-17:** unchanged by `BLKHOIST`/`WCOAL_EDGE`.
    No `local.set x; local.get x` pair is left for `wpeep`; the sets come
