@@ -47,3 +47,17 @@ rejected as `iv` are cursor-shaped fixed array loops; teaching late
 `bunroll` their induction form (or otherwise exposing their constant
 trip without cloning the large outer product body) is the plausible next
 step, but it was not implemented in this bounded exploration.
+
+Follow-up IR evidence narrowed the shuffle further. In the final CLIF,
+`assemble_operator` still carries hundreds of explicit slots; the live
+small-matrix temporaries include a 36-byte slot and a 72-byte aggregate.
+One representative 36-byte temporary is written as four f32 values, its
+address is passed to a remaining helper call, and the 36-byte result is
+then reloaded as integer words and stored into the FEM object. That is
+not primarily a loop-unroll failure: the small matrix is materialized in
+memory because a helper boundary forces memory representation, after
+which copy elision can only shuffle the words. The truer lever is to
+inline or scalarize the remaining small fixed-matrix helper calls (and
+then let slotprom/loadfwd keep the values in registers); cursor-form
+`bunroll` remains useful afterward for the fixed loops, but it is not
+the first-order cause of the mem-to-mem traffic.
