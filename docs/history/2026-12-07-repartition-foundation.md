@@ -119,7 +119,10 @@ now +72 bytes (+0.27%) over identity after ownership consolidation. That is
 not a dedup win: object bytes still grow by about 21.5 KB and the slots are
 badly imbalanced. It does show that correct copy ownership repairs most of
 the naive prototype's text overhead, while leaving the cost problem exactly
-where the spike said it was.
+where the spike said it was. The object-byte growth is mostly not code in
+this build: the section comparison is `__debug_info` +13,766, `__const`
++2,333, `__debug_line` +2,012, `__debug_ranges` -1,120, `__debug_abbrev`
++404, with `__text` the +72 above.
 
 Two calibration probes are already informative:
 
@@ -164,8 +167,9 @@ re-enabling the upstream-shaped `xcgu::copies` scan:
 - Incremental compilation, wasm, blind devirt, and LTO interaction remain
   excluded or unresolved as recorded in the spike document.
 - The object count and slot names are still upstream-owned.
-- The object-byte growth needs explanation item by item; text alone can hide
-  retained metadata, unwind, relocations, or dead external bodies.
+- The object-byte growth is mostly debug/constant metadata on memchr, but it
+  still needs explanation item by item; text alone can hide retained unwind,
+  relocations, or dead external bodies.
 - The lane's honest success criterion remains measured enablement. Even the
   ownership correctness result is useful if size is neutral, but the current
   branch has not yet demonstrated a size win.

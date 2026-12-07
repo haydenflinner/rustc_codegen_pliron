@@ -11,7 +11,7 @@ bindings. `identity` is the control: same ownership path, no root movement.
 The memchr default is the spike's falsification case; fetch it once with
 `harness/crates.py --only memchr` if target/crates/src is empty.
 """
-import argparse, glob, os, pathlib, shutil, subprocess, sys, tempfile
+import argparse, collections, glob, os, pathlib, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "harness"))
@@ -72,14 +72,17 @@ def rlib_for(crate, target_dir):
     return max(hits, key=os.path.getmtime)
 
 
-def section_text(objdump, obj):
+def section_sizes(objdump, obj):
     out = subprocess.check_output([objdump, "--section-headers", obj], text=True)
-    total = 0
+    sizes = collections.Counter()
     for line in out.splitlines():
         p = line.split()
-        if len(p) >= 3 and p[1] in ("__text", ".text"):
-            total += int(p[2], 16)
-    return total
+        if len(p) >= 3 and p[0].isdigit():
+            try:
+                sizes[p[1]] += int(p[2], 16)
+            except ValueError:
+                pass
+    return sizes
 
 
 def measure(rlib, ar, objdump, nm):
@@ -88,7 +91,9 @@ def measure(rlib, ar, objdump, nm):
         subprocess.check_call([ar, "x", os.path.abspath(rlib)], cwd=td,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         objs = sorted(str(p) for p in pathlib.Path(td).glob("*.o"))
-        slots = [section_text(objdump, o) for o in objs]
+        per_obj = [section_sizes(objdump, o) for o in objs]
+        slots = [s["__text"] + s[".text"] for s in per_obj]
+        sections = sum(per_obj, collections.Counter())
         nbytes = sum(os.path.getsize(o) for o in objs)
         # `nm -A`: file address type name. Uppercase bindings are global;
         # W is mergeable/weak and U is undefined. A repeated remaining strong
@@ -106,7 +111,7 @@ def measure(rlib, ar, objdump, nm):
                         defs.setdefault(p[3], set()).add(p[0].rsplit(":", 1)[0])
         dups = sorted(s for s, files in defs.items() if len(files) > 1)
         return {"objects": len(objs), "text": sum(slots), "slots": slots,
-                "object_bytes": nbytes, "duplicate_strong": dups}
+                "object_bytes": nbytes, "duplicate_strong": dups, "sections": sections}
     finally:
         shutil.rmtree(td)
 
@@ -148,6 +153,12 @@ def main():
             delta = f" vs identity {d:+d} ({100*d/base['text']:+.2f}%)"
         print(f"{mode}: text={row['text']} objects={row['objects']} object-bytes={row['object_bytes']} slots={row['slots']}{delta}")
         print(f"  duplicate-strong={len(row['duplicate_strong'])} target={row['target_dir']} log={row['log']}")
+        if base and mode not in ("identity", "off"):
+            deltas = [(name, row["sections"].get(name, 0) - base["sections"].get(name, 0))
+                      for name in set(row["sections"]) | set(base["sections"])]
+            top = sorted((x for x in deltas if x[1]), key=lambda x: abs(x[1]), reverse=True)[:5]
+            if top:
+                print("  section-delta-vs-identity " + " ".join(f"{n}{d:+d}" for n, d in top))
     return 0
 
 
