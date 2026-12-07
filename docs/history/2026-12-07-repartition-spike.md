@@ -369,6 +369,10 @@ backend:
 - Incremental probe: with `-C incremental=...`, `PLIRON_REPART=1` emits no
   repartition plan and the output remains correct; this confirms the
   documented disable switch rather than incremental compatibility.
+- Identity probe: `PLIRON_REPART=identity` on `tests/xcguhome` reassigned
+  0/21 roots, added 0 closure copies, and produced the expected output, so
+  the mode is a usable control for separating ownership-table overhead from
+  movement.
 
 This is not yet gate evidence for the branch as a whole; it is evidence
 that the prototype seam is coherent.
@@ -388,6 +392,17 @@ claim: the prototype currently disables speculative xcgu extra copies, so
 the comparison confounds ownership/regrouping with a missing optimization.
 Likewise the object balance changed (default max/min slot text 2,166/240;
 repart 1,247/172), showing that the fixed-slot contents really did move.
+
+The memchr control is more informative because `identity` uses the same
+ownership path with no movement. With eight forced slots, memchr's summed
+object `__TEXT` was 48,081 bytes upstream, 48,257 with
+`PLIRON_REPART=identity`, and 53,026 with `PLIRON_REPART=1` (+9.9% over
+identity). Slot text sizes went from upstream `[4872..8496]` and identity
+`[4968..8496]` to `[1040, 1203, 2140, 4876, 7521, 8714, 12158, 15374]`:
+the naive MIR-size greedy plan both added 146 closure copies and badly
+misestimated emitted-text cost. That negative result is useful evidence —
+the ownership seam works, but MIR size is not the backend cost model, and
+copy cost must be part of placement rather than repaired after it.
 
 ### What the prototype does not yet prove
 
