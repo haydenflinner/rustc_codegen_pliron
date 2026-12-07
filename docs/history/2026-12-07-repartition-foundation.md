@@ -173,3 +173,45 @@ re-enabling the upstream-shaped `xcgu::copies` scan:
 - The lane's honest success criterion remains measured enablement. Even the
   ownership correctness result is useful if size is neutral, but the current
   branch has not yet demonstrated a size win.
+
+## Item-level calibration, same day
+
+The first calibration pass is now implemented end to end. With
+`PLIRON_REPART_DUMP=items` the plan emits one tracing row per planned
+function occurrence: slot, symbol, rustc MIR size estimate, inlined/root
+state, linkage, visibility, and copy role. `harness/repart_size.py` reads
+those rows, extracts the objects, infers per-symbol text bytes from sorted
+text-symbol addresses and the object section end, filters Mach-O `ltmp` and
+backend helper symbols, and correlates the two size series. The inferred
+symbol bytes sum exactly to measured section text on memchr, so the object
+side of the comparison is internally consistent; remaining error is padding
+or helper bytes being charged to the preceding real symbol.
+
+The memchr answer is decisive enough to falsify MIR-size-with-simple-
+calibration as the cost model:
+
+| mode | rows | live rows | all-row Pearson | live-row Pearson | inferred text | section text |
+|---|---:|---:|---:|---:|---:|---:|
+| identity | 137 | 19 | 0.046 | 0.281 | 26,520 | 26,520 |
+| repart | 262 | 21 | -0.003 | 0.054 | 26,592 | 26,592 |
+
+Most planned local copies produce zero object text because they inline away
+or are erased: 117 of 120 identity local copies and 241 of 245 repartitioned
+local copies. Survival is therefore the dominant first-order variable, and
+among the few survivors rustc's MIR size estimate still does not rank
+emitted text usefully. Examples include small MIR estimates corresponding
+to multi-kilobyte emitted search routines after inlining and optimization.
+A calibrated linear scaling of MIR size cannot repair that; the model needs
+lowered-size estimation or an optimization-aware proxy, plus an explicit
+survival probability for each copy role.
+
+This is a negative calibration result, not a failed measurement hook. It
+explains why the greedy movement remains text-neutral rather than winning:
+the copies that disappear are free in final text but may have paid compile
+time, while the few surviving owners/copies dominate emitted bytes. The next
+cost-model input should be measured operation/lowering size before dead-copy
+erasure, joined to these post-object bytes by `(slot, symbol)`; copy benefit
+must then be modeled as survival-weighted local optimization value minus
+owner retention and duplicate emission cost. The hard ownership invariant
+still held throughout: duplicate strong mono-item bindings were zero in
+every measured mode.

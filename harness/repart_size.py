@@ -11,7 +11,7 @@ bindings. `identity` is the control: same ownership path, no root movement.
 The memchr default is the spike's falsification case; fetch it once with
 `harness/crates.py --only memchr` if target/crates/src is empty.
 """
-import argparse, collections, glob, os, pathlib, shutil, subprocess, sys, tempfile
+import argparse, collections, glob, math, os, pathlib, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "harness"))
@@ -45,6 +45,7 @@ def build(crate, mode, target_dir, units, extra_env):
             del env[k]
     env.update(extra_env)
     env["PLIRON_STATS"] = "1"
+    env["PLIRON_REPART_DUMP"] = "items"
     env["CARGO_TARGET_DIR"] = target_dir
     env["RUSTC_WRAPPER"] = ""
     if mode != "off":
@@ -85,6 +86,118 @@ def section_sizes(objdump, obj):
     return sizes
 
 
+def parse_plan(log):
+    rows = []
+    rx = re.compile(r"repart item slot=(\S+) sym=(\S+) mir=(\d+) inlined=(\w+) linkage=(\S+) vis=(\S+) role=(\S+)")
+    try:
+        text = open(log).read()
+    except OSError:
+        return rows
+    for m in rx.finditer(text):
+        rows.append({"slot": m.group(1), "sym": m.group(2), "mir": int(m.group(3)),
+                     "inlined": m.group(4) == "true", "linkage": m.group(5),
+                     "vis": m.group(6), "role": m.group(7)})
+    return rows
+
+
+def infer_symbol_sizes(nm, obj, text_size):
+    try:
+        out = subprocess.check_output([nm, "--defined-only", obj], text=True, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        return {}
+    rows = []
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 3 and p[1] in ("t", "T"):
+            try:
+                addr = int(p[0], 16)
+            except ValueError:
+                continue
+            # Mach-O object temporaries and backend helper symbols can carry
+            # text-looking bindings outside __text. They are not mono items
+            # and, worse, would corrupt next-symbol size inference.
+            if addr < text_size and "ltmp" not in p[2] and not p[2].lstrip("_").startswith("pliron_"):
+                rows.append((addr, p[2]))
+    by_addr = collections.defaultdict(list)
+    for addr, sym in rows:
+        by_addr[addr].append(sym)
+    addrs = sorted(by_addr)
+    sizes = {}
+    for i, addr in enumerate(addrs):
+        end = addrs[i + 1] if i + 1 < len(addrs) else text_size
+        # Aliases share one body. Charge it to the first name and give the
+        # rest zero rather than double-counting one emitted body.
+        for j, sym in enumerate(sorted(by_addr[addr])):
+            sizes[sym] = max(0, end - addr) if j == 0 else 0
+    return sizes
+
+
+def rank(xs):
+    order = sorted(range(len(xs)), key=lambda i: xs[i])
+    out = [0.0] * len(xs)
+    i = 0
+    while i < len(xs):
+        j = i + 1
+        while j < len(xs) and xs[order[j]] == xs[order[i]]:
+            j += 1
+        r = (i + j - 1) / 2 + 1
+        for k in range(i, j):
+            out[order[k]] = r
+        i = j
+    return out
+
+
+def corr(xs, ys):
+    if len(xs) < 2:
+        return float("nan")
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if not vx or not vy:
+        return float("nan")
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(vx * vy)
+
+
+def calibration(rows, objects):
+    if not rows:
+        return None
+    by_slot = collections.defaultdict(dict)
+    for obj in objects:
+        for sym, size in obj["symbols"].items():
+            for slot in {r["slot"] for r in rows}:
+                if slot in obj["file"]:
+                    by_slot[slot][sym] = size
+                    # Mach-O adds one leading underscore to externally visible
+                    # Rust symbol names.
+                    if sym.startswith("_"):
+                        by_slot[slot].setdefault(sym[1:], size)
+    pairs = []
+    missing_role = collections.Counter()
+    for r in rows:
+        size = by_slot.get(r["slot"], {}).get(r["sym"], 0)
+        pairs.append((r, size))
+        if not size:
+            missing_role[r["role"]] += 1
+    xs = [r["mir"] for r, _ in pairs]
+    ys = [size for _, size in pairs]
+    pear = corr(xs, ys)
+    spear = corr(rank(xs), rank(ys))
+    live_pairs = [(r["mir"], z) for r, z in pairs if z]
+    live_pear = corr([x for x, _ in live_pairs], [z for _, z in live_pairs])
+    inferred = sum(z for _, z in pairs)
+    bins = [(0, 0), (1, 19), (20, 99), (100, 399), (400, 9999)]
+    lines = []
+    for lo, hi in bins:
+        q = [(r, z) for r, z in pairs if lo <= r["mir"] <= hi]
+        if q:
+            live = sum(z > 0 for _, z in q)
+            mean = sum(z for _, z in q) / len(q)
+            lines.append(f"{lo}-{hi}:n{len(q)}/live{live}/mean{mean:.0f}")
+    return {"n": len(pairs), "pearson": pear, "spearman": spear,
+            "live_n": len(live_pairs), "live_pearson": live_pear, "inferred": inferred,
+            "bins": " ".join(lines), "missing": dict(missing_role)}
+
+
 def measure(rlib, ar, objdump, nm):
     td = tempfile.mkdtemp(prefix="repart-size-")
     try:
@@ -93,6 +206,8 @@ def measure(rlib, ar, objdump, nm):
         objs = sorted(str(p) for p in pathlib.Path(td).glob("*.o"))
         per_obj = [section_sizes(objdump, o) for o in objs]
         slots = [s["__text"] + s[".text"] for s in per_obj]
+        object_rows = [{"file": os.path.basename(o), "symbols": infer_symbol_sizes(nm, o, slots[i])}
+                       for i, o in enumerate(objs)]
         sections = sum(per_obj, collections.Counter())
         nbytes = sum(os.path.getsize(o) for o in objs)
         # `nm -A`: file address type name. Uppercase bindings are global;
@@ -111,7 +226,8 @@ def measure(rlib, ar, objdump, nm):
                         defs.setdefault(p[3], set()).add(p[0].rsplit(":", 1)[0])
         dups = sorted(s for s, files in defs.items() if len(files) > 1)
         return {"objects": len(objs), "text": sum(slots), "slots": slots,
-                "object_bytes": nbytes, "duplicate_strong": dups, "sections": sections}
+                "object_bytes": nbytes, "duplicate_strong": dups, "sections": sections,
+                "objects_detail": object_rows}
     finally:
         shutil.rmtree(td)
 
@@ -143,6 +259,7 @@ def main():
         row = measure(rlib_for(args.crate, td), ar, objdump, nm)
         row["target_dir"] = td
         row["log"] = log
+        row["plan"] = parse_plan(log)
         rows[mode] = row
 
     base = rows.get("identity") or rows.get("off")
@@ -159,6 +276,10 @@ def main():
             top = sorted((x for x in deltas if x[1]), key=lambda x: abs(x[1]), reverse=True)[:5]
             if top:
                 print("  section-delta-vs-identity " + " ".join(f"{n}{d:+d}" for n, d in top))
+        cal = calibration(row.get("plan", []), row.get("objects_detail", []))
+        if cal:
+            print(f"  calibration rows={cal['n']} live={cal['live_n']} pearson={cal['pearson']:.3f} live-pearson={cal['live_pearson']:.3f} spearman={cal['spearman']:.3f} inferred-text={cal['inferred']} zero-by-role={cal['missing']}")
+            print(f"  mir-bins {cal['bins']}")
     return 0
 
 

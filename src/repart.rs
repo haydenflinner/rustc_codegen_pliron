@@ -516,18 +516,38 @@ pub(crate) fn dump<'tcx>(tcx: TyCtxt<'tcx>) {
     if !active(tcx) || crate::env_get("PLIRON_REPART_DUMP").is_none() {
         return;
     }
+    // `module_codegen` calls this once per slot. The plan is global, so emit
+    // it once per rustc process rather than duplicating every row per CGU.
+    static EMITTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if EMITTED.set(()).is_err() {
+        return;
+    }
     let p = plan(tcx);
     tracing::info!(target: "pliron::stats", "repart plan: moved={}/{} slots={} copies={} homes={} nonowner-copies={} linkable={}",
         p.moved, p.movable, p.order.len(), p.copies_added, p.homes.len(), p.home_copies.len(), p.linkable.len());
+    let items_dump = crate::env_get("PLIRON_REPART_DUMP").is_some_and(|v| v != "0" && v != "slots");
     for name in &p.order {
-        let n = p.by_slot.get(name).map_or(0, Vec::len);
-        let size: usize = p
-            .by_slot
-            .get(name)
-            .into_iter()
-            .flatten()
-            .map(|(_, d)| d.size_estimate)
-            .sum();
-        tracing::info!(target: "pliron::stats", "repart slot {name}: items={n} mir-size={size}");
+        let Some(items) = p.by_slot.get(name) else { continue };
+        let size: usize = items.iter().map(|(_, d)| d.size_estimate).sum();
+        tracing::info!(target: "pliron::stats", "repart slot {name}: items={} mir-size={size}", items.len());
+        if !items_dump {
+            continue;
+        }
+        for &(item, data) in items {
+            let MonoItem::Fn(inst) = item else { continue };
+            let sym = tcx.symbol_name(inst).name;
+            let role = if p.homes.get(sym) == Some(name) {
+                "home"
+            } else if p.home_copies.contains(&(name.clone(), sym.to_string())) {
+                "nonowner-copy"
+            } else if data.inlined {
+                "local-copy"
+            } else {
+                "root"
+            };
+            tracing::info!(target: "pliron::stats",
+                "repart item slot={name} sym={sym} mir={} inlined={} linkage={:?} vis={:?} role={role}",
+                data.size_estimate, data.inlined, data.linkage, data.visibility);
+        }
     }
 }
