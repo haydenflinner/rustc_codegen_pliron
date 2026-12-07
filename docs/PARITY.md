@@ -97,7 +97,7 @@ measured in the same hour as a control.
   `iterw` about 0.60, `arrayvec` about 0.87 and `varint_postcard` about
   0.80 (improvements).
 - MEM 1.519 -> 1.523, SIZ and STK unchanged from 12-06. The opt-in
-  memory levers (`PLIRON_IRCOMPACT`, `PLIRON_CONSTINTER`, combined 1.412)
+  memory lever (`PLIRON_CONSTINTER`; `PLIRON_IRCOMPACT` is now default-on)
   and the opt-in size lever `PLIRON_XCGU_HOME_DATA` are not in these
   numbers.
 
@@ -855,16 +855,19 @@ in the scoreboard and in the linked history files.
   Fresh attribution 2026-12-06 (`history/2026-12-06-compile-memory.md`):
   ctime reproduces at geomean 1.519 (regex-wasm 1.759, regex-syntax
   1.628, syn 1.431 / 255 MiB absolute). With both opt-in representation
-  levers (`PLIRON_IRCOMPACT` + `PLIRON_CONSTINTER`) the fresh five-input
-  ctime geomean is 1.412; syn is 1.275 / 163 MiB absolute. xfacts keys
+  levers the fresh five-input
+  ctime geomean was 1.412; syn was 1.275 / 163 MiB absolute.
+  `PLIRON_IRCOMPACT` is now default-on (2026-12-07) after exact output
+  identity evidence; `PLIRON_CONSTINTER` remains opt-in because of the
+  wasm matmul cost below. xfacts keys
   and `MEMCACHE` are
   not the gap; parallel live CGU IR inventory is. `INFLIGHT=4` proves
   the inventory term (-196 MiB on syn) but costs too much wall;
   stage-B-first scheduling and `MEMCAP=700` were measured and rejected.
   The largest reducible representation term is orphaned append-only
   span-pool entries plus slot-arena high water inside each post-inline
-  `Context`. `PLIRON_IRCOMPACT=1` is the validated opt-in boundary
-  compactor: on syn it drops 3.70M orphaned pool entries (69%) and is
+  `Context`. `PLIRON_IRCOMPACT` is the default-on boundary compactor
+  (opt-in until 2026-12-07): on syn it drops 3.70M orphaned pool entries (69%) and is
   byte-identical, but median peak RSS falls only 26.7 MiB (853.0 ->
   826.3) with a possible small wall cost, because much of the peak is
   stage-A high water before the boundary and the untouched op/block slot
@@ -876,8 +879,8 @@ in the scoreboard and in the linked history files.
   gate-clean but not byte-identical (syn text -672 B), because shared
   constant identity changes downstream optimization. Runtime was
   measured 2026-12-07 (`history/2026-12-07-memory-flip-runtime.md`):
-  `IRCOMPACT` changes no generated code on the native or wasm kernels;
-  `CONSTINTER` is no-loss on the native kernels (`hmget` -2.85%
+  `IRCOMPACT` changes no generated code on the native or wasm kernels
+  and is default-on; `CONSTINTER` is no-loss on the native kernels (`hmget` -2.85%
   instructions) but costs wasm `matmul` +12% (0.46x -> 0.52x LLVM), so
   it remains opt-in until that is fixed or it is flipped native-only
   after a held-out run. Dead-shell sweeping

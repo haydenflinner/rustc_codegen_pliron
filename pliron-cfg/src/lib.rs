@@ -37,6 +37,12 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-07: compact orphaned append-only IR pool entries at the
+    // post-inline CGU boundary. Native kernel output is identical (0 of
+    // 1513 functions differ), wasm output is byte-identical, and syn peak
+    // RSS drops 26.7 MiB by construction; the compaction runs once per
+    // CGU rather than adding an optimization tradeoff. `=0` off.
+    "PLIRON_IRCOMPACT",
     // 2026-12-03: edgefwd declines to clone a pure forwarder body into an
     // edge whose jump target dominates the predecessor — a loop-closing edge.
     // The clone deletes the dedicated latch edge block that mergechain/loop
