@@ -846,8 +846,13 @@ in the scoreboard and in the linked history files.
   of arena ops) and cuts median peak RSS 85.8 MiB (853.7 -> 767.9),
   about a third of syn's gap to LLVM. It is deterministic and
   gate-clean but not byte-identical (syn text -672 B), because shared
-  constant identity changes downstream optimization; runtime no-loss
-  evidence is still missing, so it remains opt-in. Dead-shell sweeping
+  constant identity changes downstream optimization. Runtime was
+  measured 2026-12-07 (`history/2026-12-07-memory-flip-runtime.md`):
+  `IRCOMPACT` changes no generated code on the native or wasm kernels;
+  `CONSTINTER` is no-loss on the native kernels (`hmget` -2.85%
+  instructions) but costs wasm `matmul` +12% (0.46x -> 0.52x LLVM), so
+  it remains opt-in until that is fixed or it is flipped native-only
+  after a held-out run. Dead-shell sweeping
   was measured as only single-digit MiB upside and rejected; slot-arena
   compaction needs a global operation/value identity remap or a stable
   value-id representation, so the next tractable structural lever is
