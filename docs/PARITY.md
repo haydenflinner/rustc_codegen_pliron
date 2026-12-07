@@ -814,14 +814,22 @@ in the scoreboard and in the linked history files.
   native: thin leaf 0.409 s stock → **0.238 s** (0.58×), large leaf
   0.670 s → 0.627 s, both ASLR-safe via rebase-blob extension and a
   writable `__DATA` pad. `history/2026-11-06-inc-ld.md`.
-- **Regression since the 2026-11-16 card (measured 2026-12-07, not
-  bisected).** `ctime` geomean 0.930 -> 0.99, CPU time 1.50x -> 1.77x
+- **Regression since the 2026-11-16 card (measured and attributed
+  2026-12-07).** `ctime` geomean 0.930 -> 0.99, CPU time 1.50x -> 1.77x
   LLVM; the 11-16 backend rebuilt and timed interleaved in the same hour
   still gives 0.926. syn +11% wall and +39% CPU, regex-syntax +12% and
-  +32%, `kernels-wasm` +38% wall for +11% CPU (a serial phase),
-  regex-wasm +3%; the native kernels crate is 23% faster. About 1,750
-  commits lie between, among them `PLIRON_IVSR=2`'s scratch compiles and
-  the regalloc post-passes. `history/2026-12-07-quiet-parity.md`.
+  +32%, `kernels-wasm` +38% wall for +11% CPU, regex-wasm +3%; the
+  native kernels crate is 23% faster. End-to-end CPU attribution on syn
+  (+4.1 s child CPU against the 11-16 backend) rules out a one-knob
+  regression: disabling the broad post-11-16 CLIF/IR default-on surface
+  plus the new regalloc features recovers only ~1.5 s, with regalloc
+  alone ~0.5 s; the rest is growth in already-enabled passes, ordering,
+  and the IR/CLIF shapes they hand one another. `PLIRON_IVSR=2` is not
+  the main term. The next lane is exact CPU-time pass/analysis
+  attribution, then cached-analysis and shape-gate work in
+  `jumpthread`/`loadfwd`/`vrp`/the merge family rather than reverting
+  runtime wins. `history/2026-12-07-quiet-parity.md`,
+  `history/2026-12-07-cmp-attribution.md`.
 - History: `history/2026-10-20-compile-time-worklist.md`,
   `history/2026-10-27-ctime.md`,
   `history/2026-11-06-round-trip-parity.md`,
@@ -2350,9 +2358,15 @@ Ranked by expected card gain per effort. Each item links its evidence.
    remaining lever is `black_box` materialisation; `uxtb` after
    `zeroext` bool call results (trust the callee's extension on Apple
    arm64) is worth its own look elsewhere.
-9. **Compile time on giant functions**: per-instruction cost of the top
-   CLIF steps; sharing pliron-IR results for live `xcgu` copies. The
-   existing `PLIRON_MEMCACHE` whole-pipeline cache measured 2026-11-11:
+9. **Compile time on giant functions / the 11-16 regression**:
+   per-instruction cost of the top CLIF steps; exact CPU attribution and
+   analysis-cache reuse in `jumpthread`, `loadfwd`/`scopedfwd`, `vrp`
+   and the merge family; sharing pliron-IR results for live `xcgu`
+   copies. The regression attribution is
+   `history/2026-12-07-cmp-attribution.md`: no one-knob cause, regalloc
+   ~0.5 s of syn's +4.1 s CPU, broad new optimization surface ~1.5 s,
+   the rest existing-pass/order/shape growth. The existing
+   `PLIRON_MEMCACHE` whole-pipeline cache measured 2026-11-11:
    9 hits / 806 lookups on regex-syntax with `codegen-units=8` (~1%) —
    its value is confined to crates whose generics duplicate across CGUs.
 10. **Correctness debt**: real SEH catch on windows-msvc (opt-in
