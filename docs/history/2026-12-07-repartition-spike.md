@@ -283,3 +283,147 @@ The spike should be measurable even if the first plan is conservative:
 - Can incremental reuse remain useful if the plan records only per-slot
   input edges, or does any global plan inherently invalidate all slots?
   This needs an experiment, not intuition.
+
+## Prototype state later on 2026-12-07
+
+A first end-to-end seam prototype exists behind explicit opt-in
+`PLIRON_REPART=1` (`src/repart.rs`). It keeps rustc's CGU count and object
+names, flattens ordinary non-inlined function roots into one pool, pins
+interface/exactly-once items, and greedily reassigns movable roots over the
+same slots using rustc's MIR size estimate. `PLIRON_REPART=identity` keeps
+upstream placement while using the same ownership tables. The mode is
+inactive for incremental compilation, wasm targets, blind `PLIRON_DEVIRT`
+builds (whose target promotion table is still upstream-shaped), and one-CGU
+crates.
+
+### The important new feasibility fact
+
+The first naive version moved only roots. It failed at link time with
+undefined internal symbols: upstream's `inlined=true` local copies are not
+optimization decoration, they are part of how the upstream partition makes
+every object self-contained. Moving a root can carry a reference into a
+slot that never needed that copy before. Therefore “treat the partition as
+advisory” is impossible unless copy placement is owned at the same time;
+there is no correct root-only repartitioning layer.
+
+The prototype therefore adds a required-copy closure after root placement:
+for every body assigned to a slot, walk `items_of_instance`, keep bodies
+already present or linkable, and materialize missing copyable Rust-ABI
+callees as explicit internal local copies. The copy predicate is split from
+xcgu's profitability heuristic: coldness and size do not make a required
+copy illegal, while non-Rust ABI, explicit symbol interface, naked/used/
+allocator/thread-local/EII/std-internal items do. Statics and `global_asm!`
+cannot be copied; hitting an unrepresentable dependency currently abandons
+all movement for the crate rather than risking a wrong object. That
+all-or-nothing fallback is deliberately conservative spike behavior, not a
+design recommendation.
+
+### Ownership failure reproduced, then removed by construction
+
+The first closure version linked but produced duplicate strong hidden
+symbols in some configurations. The cause was exactly the split-ownership
+hazard this spike is meant to expose: xcgu's `dep_promoted`/copyable
+promotion scans still reasoned over upstream membership, while the backend
+plan had created additional planned copies. Several objects then promoted
+their own copy of the same symbol hidden-external. In repartitioned mode
+the prototype now bypasses those scans; mono-copy promotions come only
+from the plan-aligned `inlined_home` owner table. Non-owner planned copies
+are marked as copy occurrences and sent back to the owner after inlining.
+Blind devirt keeps its own upstream-shaped promotion table, so the two
+experiments are disjoint for now. This is the small but real
+ownership-seam proof: placement, copy occurrence, promotion, and home
+election now come from one table.
+
+Concrete dependency items remain pinned and are never elected as downstream
+hidden-external homes. `tests/xcgulink` passes with `PLIRON_REPART=1`,
+including its direct two-object relocatable-link oracle.
+
+### Correctness evidence collected
+
+All of these were run non-incrementally on macOS/aarch64 with the debug
+backend:
+
+- `test.sh --only=repart`: passes. The stanza requires the trace oracle
+  that at least one movable root changed slots, runs `tests/xcguhome`
+  output unchanged, and reruns the xcgulink archive-link oracle under
+  `PLIRON_REPART=1`.
+- `PLIRON_REPART=1 test.sh --only=xcgulink,xcgurot,xcgufnptr,asm,unwind`:
+  passes.
+- `PLIRON_REPART=1 test.sh --only=lto,debuginfo,dbgnested,o0std`: passes.
+- `PLIRON_REPART=1 PLIRON_CGUPAR=0 test.sh --only=std,xcgulink`: passes,
+  so the seam is not dependent on the pooled finishing path.
+- `PLIRON_REPART=1 test.sh --only=pgo,repart`: passes, including the
+  profile-generate/use loop. `-Clto=thin` on the small repartitioned test
+  also links and runs, but rustc downgrades it to pliron's fat-LTO path
+  with the existing “ThinLTO is not supported” warning, so true thin LTO
+  remains unproven rather than validated.
+- `tests/xcguhome` with `-C codegen-units=8`: 13/21 movable roots were
+  reassigned and output matched the oracle.
+- `tests/std` with `-C codegen-units=8`: 303/337 movable roots were
+  reassigned and the binary ran successfully.
+- memchr 2.8.3 `cargo test --release` through `harness/crates.py` under
+  `PLIRON_REPART=1`: stock 136/0, pliron 136/0, no pliron-only failures.
+  With `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` the result was again stock
+  136/0, pliron 136/0, no pliron-only failures. A separate forced
+  `-C codegen-units=8` lib build reassigned 96/123 movable roots.
+- Incremental probe: with `-C incremental=...`, `PLIRON_REPART=1` emits no
+  repartition plan and the output remains correct; this confirms the
+  documented disable switch rather than incremental compatibility.
+
+This is not yet gate evidence for the branch as a whole; it is evidence
+that the prototype seam is coherent.
+
+### Measurement hooks and first census
+
+`PLIRON_STATS=1` prints a one-line plan summary (`moved/movable`, slot
+count, closure-copy count). `PLIRON_REPART_DUMP=1` adds per-slot item and
+MIR-size census lines. `PLIRON_REPART` is intentionally a keyed backend
+path input; `PLIRON_REPART_DUMP` is reporting-only and ignored by
+`harness/backend_path.py`.
+
+On `tests/xcguhome` with eight forced slots, summing Mach-O `__TEXT` over
+objects gave 6,775 bytes for the default backend and 5,609 for
+`PLIRON_REPART=1`. This is only a hook sanity check, not a performance
+claim: the prototype currently disables speculative xcgu extra copies, so
+the comparison confounds ownership/regrouping with a missing optimization.
+Likewise the object balance changed (default max/min slot text 2,166/240;
+repart 1,247/172), showing that the fixed-slot contents really did move.
+
+### What the prototype does not yet prove
+
+- It does not subsume speculative xcgu copy placement. `extra` copies are
+  disabled in repartitioned mode because their input membership is still
+  upstream-shaped. The next real step is to express the xcgu fixpoint over
+  planned slots, ideally with dense mono-item ids rather than duplicate
+  query walks.
+- It does not implement a backend cost model. MIR size greedy balancing is
+  a wire-format proof. The useful next measurement is survival-weighted IR
+  size or post-inline operation count, not more MIR heuristics.
+- It does not solve incremental. Honest dependency edges for a global plan
+  would likely invalidate all slots on broad input changes; a useful
+  incremental design probably needs backend-owned whole-crate work products
+  or a custom driver, not piecemeal reuse of upstream CGU objects.
+- It does not change slot count or object count. That requires replacing
+  more of `rustc_codegen_ssa::base::codegen_crate`/async-codegen behavior.
+- It does not yet address fn-ABI-granularity attribute desync. Centralized
+  linkage/copy ownership is a prerequisite for owning call rewrites, but
+  the prototype does no new call rewriting.
+- The all-or-nothing copy-closure fallback is crude. A production-shaped
+  algorithm should compute dependency affinity before assignment and move
+  or pin strongly coupled roots as a group.
+
+## Spike assessment
+
+For fixed-shape, non-incremental native compilation there is no hard
+blocker found. The backend can reinterpret upstream CGUs as object slots,
+move ordinary roots, and keep linking correct if — and only if — copy
+placement and symbol ownership move behind the same boundary. That “if” is
+the main spike result: partitioning cannot be half-owned. The correct lane
+is not a small repartitioning patch on top of xcgu; it is a replacement
+mono-item ownership plan that xcgu's speculative copies become a client of.
+
+The direction is worth a real lane if the user values the ownership cleanup
+and future size/dedup decisions enough to accept a non-incremental-first
+design. It is not worth doing as a subtle incremental-compatible patch:
+that path appears to preserve the wrong ownership boundary while giving up
+most of incremental reuse anyway.

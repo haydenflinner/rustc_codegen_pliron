@@ -37,6 +37,7 @@ mod context;
 mod intrinsic;
 mod lto;
 mod simd;
+mod repart;
 mod target;
 mod type_of;
 mod types;
@@ -1633,10 +1634,12 @@ fn module_codegen(
             cx.st.borrow_mut().asm.push_str(&t);
         }
     }
-    let mono_items = cgu.items_in_deterministic_order(tcx);
+    let mono_items = repart::items(tcx, cgu);
+    repart::dump(tcx);
     let mut extra = if tcx.sess.opts.optimize != OptLevel::No
         && pass_enabled("PLIRON_XCGU")
         && !crate::env_set("PLIRON_HOT")
+        && !repart::active(tcx)
     {
         xcgu_share::copies(tcx, cgu)
     } else {
@@ -1655,7 +1658,7 @@ fn module_codegen(
     // pliron-wasm-ld, untested here.
     let home_mode = env_get("PLIRON_XCGU_HOME")
         .filter(|_| !extra.is_empty() && !tcx.sess.target.is_like_wasm);
-    let mono_home = env_get("PLIRON_XCGU_HOME") == Some("mono")
+    let mono_home = (env_get("PLIRON_XCGU_HOME") == Some("mono") || repart::active(tcx))
         && !tcx.sess.target.is_like_wasm;
     // `=skip`: don't make degraded copies whose home is linkable at all, so
     // the inliner never inlines a body whose callees are calls here and the
