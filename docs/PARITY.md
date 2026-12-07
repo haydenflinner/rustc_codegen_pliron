@@ -42,52 +42,71 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-12-06**, aarch64-apple-darwin,
-nightly-2026-10-22. MEM/SIZ/STK are backend `57e69a0f`; SPD/CMP retain
-the last quiet-machine measurements because the 12-06 full run happened
-under heavy daytime load (see below).
+**Last measured 2026-12-07**, aarch64-apple-darwin,
+nightly-2026-10-22, backend `32158c7b`. The card is mixed-date on
+purpose: wasm runtime, CMP, MEM, SIZ and STK are the 12-07 runs; native
+runtime keeps the quiet 2026-11-16 table (its geomean has not moved
+outside that lane's run-to-run spread, see below); COR is the 11-16
+crates run.
 
-**Overall 97** (2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
+**Overall 97** (2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94,
+2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **108** | **105** | **70** | **70** | **98** | **100** |
+| **109** | **101** | **70** | **70** | **98** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.897 | 108 | native 0.873 · wasm 0.922 (quiet 11-16) |
-| CMP compile time | 15 | 0.930 | 105 | 5 inputs (quiet 11-16) |
-| MEM compile memory | 10 | 1.519 | 70 | peak RSS, 5 inputs (12-06) |
-| SIZ code size | 10 | 1.514 | 70 | machine code, 5 inputs + wasm module 1.57 (12-06) |
-| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (12-06) |
+| SPD runtime speed | 30 | 0.882 | 109 | native 0.873 (quiet 11-16) · wasm 0.890 (12-07) |
+| CMP compile time | 15 | 0.991 | 101 | 5 inputs (12-07) |
+| MEM compile memory | 10 | 1.523 | 70 | peak RSS, 5 inputs (12-07) |
+| SIZ code size | 10 | 1.514 | 70 | machine code, 5 inputs + wasm module 1.57 (12-07, same bytes as 12-06) |
+| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (12-07) |
 | COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (11-16 run) |
 
 Correctness inputs: the 11-16 crates tier 1 run in the default
 `--deps stock` mode (the crates' own code only); the UI input is the
 2026-10-27 stage-2 self-host run. x86-64 was last measured 2026-11-29.
-No fresh correctness-suite artifacts existed in this worktree on 12-06,
-so COR retains that clean input rather than treating missing artifacts
-as a regression.
+No fresh correctness-suite artifacts exist in this worktree, so COR
+retains that clean input rather than treating missing artifacts as a
+regression.
 
-What moved since the 2026-11-16 card: SIZ 1.580 -> **1.514** (the wasm
-bench module is 1.83 -> **1.57**, 95 KiB LLVM vs 149 KiB pliron; the
-five-input machine-code geomean is 1.503), STK 1.259 -> **1.022** as the
-stack-frame work landed after that card is finally captured, and MEM
-1.454 -> **1.519** on the default pipeline. The memory improvement
-levers landed on 12-06 (`PLIRON_IRCOMPACT`, `PLIRON_CONSTINTER`) are
-opt-in and therefore correctly absent from this MEM number; their
-combined opt-in measurement was 1.412. The new size lever
-`PLIRON_XCGU_HOME_DATA` is likewise opt-in and absent from SIZ.
+How the 12-07 numbers were judged (`history/2026-12-07-quiet-parity.md`):
+`harness/parity.py` ran twice between 04:20 and 04:47 on a machine with
+60-76% of its CPU idle (three to four cores of Spotlight and browser
+work, no other builds), and the 2026-11-16 backend was rebuilt and
+measured in the same hour as a control.
 
-A full `harness/parity.py` run was executed on 12-06, but the machine
-was heavily loaded (load roughly 40-155, including unrelated emulator
-and browser jobs). Its wall-time lanes are not scoreboard truth:
-native `varint_postcard` measured 2.988 while `tokenize` measured 0.423,
-and wasm `matmul` measured 0.461. SPD and CMP therefore retain the last
-quiet-machine values instead of replacing them with noise. The raw run
-is in `target/parity/summary.md`; the mixed-card decision and the
-noise-immune measurements are documented in
-`history/2026-12-06-parity-card.md`.
+- **CMP 0.930 -> 0.991 is a real regression.** The two runs gave 1.010
+  and 0.991, an interleaved 7-round A/B 0.985, and the 11-16 backend
+  still measures 0.926 on the same machine in the same hour. By input
+  (today / 11-16 backend, wall): syn 1.22 / 1.10, regex-syntax 1.12 /
+  1.00, kernels-wasm 0.99 / 0.72, regex-wasm 0.92 / 0.89, kernels 0.75 /
+  0.97. Not bisected.
+- **wasm 0.922 -> 0.890**: both runs 0.890, and an independent
+  `--perturb=8` run at 01:20 gave 0.893. `matmul` 0.731 -> 0.468 carries
+  most of it; `parse_only` (0.888 -> 0.949) and `sieve` (0.967 -> 1.018)
+  went the other way.
+- **Native stays 0.873.** The two runs gave 0.887 and 0.864, and the
+  11-16 backend measured 0.891 that hour: the lane repeats to about
+  +-1.5% on the geomean and +-5% on a kernel, and today's backend is
+  inside that. Individual kernels did move against the 11-16 backend on
+  both runs, so those rows of the table below are stale:
+  `chars_ascii` now about 0.65 and `sortw` about 0.99 (regressions),
+  `iterw` about 0.60, `arrayvec` about 0.87 and `varint_postcard` about
+  0.80 (improvements).
+- MEM 1.519 -> 1.523, SIZ and STK unchanged from 12-06. The opt-in
+  memory levers (`PLIRON_IRCOMPACT`, `PLIRON_CONSTINTER`, combined 1.412)
+  and the opt-in size lever `PLIRON_XCGU_HOME_DATA` are not in these
+  numbers.
+
+Since the 2026-11-16 card: SIZ 1.580 -> 1.514 (wasm bench module 1.83 ->
+1.57, 95 KiB LLVM vs 149 KiB pliron; five-input machine-code geomean
+1.503), STK 1.259 -> 1.022, MEM 1.454 -> 1.523, CMP 0.930 -> 0.991, wasm
+runtime 0.922 -> 0.890. The 12-06 full run happened under heavy load
+(load 40-155) and its timing lanes were never used
+(`history/2026-12-06-parity-card.md`).
 
 **Native kernels** (benchfmt + benchstat, quiet 2026-11-16 measurement):
 
@@ -113,31 +132,32 @@ noise-immune measurements are documented in
 | varint | 4.266 ms | 4.346 ms | 1.019 |
 | varint_postcard | 4.088 ms | 3.532 ms | 0.864 ◄ faster |
 
-**wasm kernels** (node, interleaved rounds, quiet 2026-11-16 measurement):
+**wasm kernels** (node, interleaved rounds, 2026-12-07, second of two runs; the first gave the same geomean):
 
 | kernel | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
-| chars_alpha | 3.279 ms | 2.809 ms | 0.846 ◄ faster |
-| chars_ascii | 1.673 ms | 1.259 ms | 0.743 ◄ faster |
-| chars_mixed | 12.763 ms | 12.476 ms | 0.993 |
-| contains_rng | 3.336 ms | 3.329 ms | 1.000 |
-| eqbug | 0.093 ms | 0.090 ms | 0.968 ◄ faster |
-| fib | 6.325 ms | 5.933 ms | 0.937 ◄ faster |
-| hashmap | 45.278 ms | 46.349 ms | 1.023 |
-| hmget | 7.847 ms | 8.279 ms | 1.054 ▲ slower |
-| iterw | 45.752 ms | 35.556 ms | 0.777 ◄ faster |
-| matmul | 21.116 ms | 15.426 ms | 0.731 ◄ faster |
-| nbody | 57.878 ms | 58.431 ms | 1.010 |
-| parse_only | 262.750 ms | 232.967 ms | 0.888 ◄ faster |
-| sieve | 9.595 ms | 9.216 ms | 0.967 ◄ faster |
-| sortw | 4.138 ms | 4.134 ms | 1.002 |
-| strwork | 11.894 ms | 12.215 ms | 1.028 |
-| tokenize | 5.033 ms | 4.407 ms | 0.875 ◄ faster |
+| chars_alpha | 3.049 ms | 2.659 ms | 0.868 ◄ faster |
+| chars_ascii | 1.613 ms | 1.210 ms | 0.750 ◄ faster |
+| chars_mixed | 12.835 ms | 12.801 ms | 1.001 |
+| contains_rng | 3.387 ms | 3.351 ms | 0.989 |
+| eqbug | 0.096 ms | 0.096 ms | 0.995 |
+| fib | 6.605 ms | 6.098 ms | 0.930 ◄ faster |
+| hashmap | 45.962 ms | 44.905 ms | 0.979 |
+| hmget | 7.930 ms | 7.647 ms | 0.957 ◄ faster |
+| iterw | 46.538 ms | 35.848 ms | 0.772 ◄ faster |
+| matmul | 21.395 ms | 10.004 ms | 0.468 ◄ faster |
+| nbody | 58.386 ms | 59.019 ms | 1.010 |
+| parse_only | 265.336 ms | 252.265 ms | 0.949 ◄ faster |
+| sieve | 9.447 ms | 9.700 ms | 1.018 |
+| sortw | 4.223 ms | 4.123 ms | 0.976 |
+| strwork | 12.396 ms | 12.282 ms | 0.991 |
+| tokenize | 5.118 ms | 4.191 ms | 0.816 ◄ faster |
 <!-- SCOREBOARD:END -->
 
-The wasm table above is the quiet 2026-11-16 interleaved `parity.py` run. The
+The wasm table above is the 2026-12-07 interleaved `parity.py` run. The
+numbers in this paragraph are older: on the 2026-11-16 commit the
 layout-averaged `node bench/wasm/run.mjs llvm.wasm pliron.wasm
---layouts=3 --best` on the same commit gives geomean 0.928 with strwork
+--layouts=3 --best` gave geomean 0.928 with strwork
 +6.5%, hmget +6.0%, hashmap +2.8%, nbody +1.0%, sortw +0.6%, chars_mixed
 +0.4% behind and the other ten ahead by 3 to 27%. Behind LLVM: strwork
 (`dragon::format_exact`), hmget and hashmap (a few percent more moves
@@ -794,6 +814,14 @@ in the scoreboard and in the linked history files.
   native: thin leaf 0.409 s stock → **0.238 s** (0.58×), large leaf
   0.670 s → 0.627 s, both ASLR-safe via rebase-blob extension and a
   writable `__DATA` pad. `history/2026-11-06-inc-ld.md`.
+- **Regression since the 2026-11-16 card (measured 2026-12-07, not
+  bisected).** `ctime` geomean 0.930 -> 0.99, CPU time 1.50x -> 1.77x
+  LLVM; the 11-16 backend rebuilt and timed interleaved in the same hour
+  still gives 0.926. syn +11% wall and +39% CPU, regex-syntax +12% and
+  +32%, `kernels-wasm` +38% wall for +11% CPU (a serial phase),
+  regex-wasm +3%; the native kernels crate is 23% faster. About 1,750
+  commits lie between, among them `PLIRON_IVSR=2`'s scratch compiles and
+  the regalloc post-passes. `history/2026-12-07-quiet-parity.md`.
 - History: `history/2026-10-20-compile-time-worklist.md`,
   `history/2026-10-27-ctime.md`,
   `history/2026-11-06-round-trip-parity.md`,
@@ -967,8 +995,16 @@ in the scoreboard and in the linked history files.
   already had elected hidden owners, but `home_copies` kept data-held
   (vtable) copies local for late devirt-inline visibility. Opt-in
   `PLIRON_XCGU_HOME_DATA=1` converts them and cuts regex text 362,012
-  -> 349,820 B (kernels -500 B); default flip awaits counter-based
-  runtime no-loss evidence. The remaining unelected-small-copy problem
+  -> 349,820 B (kernels -500 B). Runtime was measured 2026-12-07
+  (`history/2026-12-07-quiet-parity.md`): the native kernels keep the
+  same code (1,602 identical function bodies, six vtable shims move
+  CGU) and the wasm kernel module is byte-identical, but exact counts on
+  the held-out programs show one real loss, rust-html-rewriter +0.014%
+  (`Token::into_bytes` no longer inlines a 4-instruction `call_mut`
+  shim at 16 sites), and linked text moves only -6.0 KB over the eight
+  programs with blind-sig +1.2 KB and pulldown +0.6 KB. It stays
+  opt-in; the loss and both growths are small data-held copies, so a
+  size floor on the conversion is the untested fix. The remaining unelected-small-copy problem
   is global symbol liveness across CGU boundaries and is documented as
   design-scale in `history/2026-12-06-code-size.md`.
 - **Emulated-EH tax (measured 2026-11-12, x86-64 COFF).** On a
