@@ -46,6 +46,7 @@ def build(crate, mode, target_dir, units, extra_env):
     env.update(extra_env)
     env["PLIRON_STATS"] = "1"
     env["PLIRON_REPART_DUMP"] = "items"
+    env["RUSTUP_TOOLCHAIN"] = open(os.path.join(ROOT, "rust-toolchain.toml")).read().split('channel = "')[1].split('"')[0]
     env["CARGO_TARGET_DIR"] = target_dir
     env["RUSTC_WRAPPER"] = ""
     if mode != "off":
@@ -65,7 +66,9 @@ def build(crate, mode, target_dir, units, extra_env):
 
 
 def rlib_for(crate, target_dir):
-    name = os.path.basename(crate).split("-")[0].replace("-", "_")
+    base = os.path.basename(crate)
+    base = re.sub(r"-\d+(?:\.\d+)*(?:[+.-].*)?$", "", base)
+    name = base.replace("-", "_")
     hits = glob.glob(os.path.join(target_dir, "release", "deps", f"lib{name}-*.rlib"))
     hits += glob.glob(os.path.join(target_dir, "release", f"lib{name}.rlib"))
     if not hits:
@@ -88,15 +91,30 @@ def section_sizes(objdump, obj):
 
 def parse_plan(log):
     rows = []
-    rx = re.compile(r"repart item slot=(\S+) sym=(\S+) mir=(\d+) inlined=(\w+) linkage=(\S+) vis=(\S+) role=(\S+)")
     try:
         text = open(log).read()
     except OSError:
         return rows
-    for m in rx.finditer(text):
-        rows.append({"slot": m.group(1), "sym": m.group(2), "mir": int(m.group(3)),
-                     "inlined": m.group(4) == "true", "linkage": m.group(5),
-                     "vis": m.group(6), "role": m.group(7)})
+    for line in text.splitlines():
+        if "repart item " not in line:
+            continue
+        row = {}
+        for tok in line.split("repart item ", 1)[1].split():
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            row[k] = v
+        if not all(k in row for k in ("slot", "sym", "mir", "inlined", "linkage", "vis", "role")):
+            continue
+        row["mir"] = int(row["mir"])
+        row["inlined"] = row["inlined"] == "true"
+        # Structural measurement keys appended by src/repart.rs. Keep them
+        # numeric so feature/survival joins need no per-field plumbing.
+        for k in ("occ", "blocks", "stmts", "mcalls", "icalls", "loopy", "uses", "wuses",
+                  "callers", "rcallers", "ccallers", "dcallers", "drcallers", "dccallers", "inl", "cold", "glue", "traitimpl"):
+            if k in row:
+                row[k] = int(row[k])
+        rows.append(row)
     return rows
 
 
