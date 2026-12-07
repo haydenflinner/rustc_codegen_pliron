@@ -18,6 +18,14 @@ use rustc_middle::ty::{InstanceKind, TyCtxt};
 pub(crate) struct Plan<'tcx> {
     by_slot: FxHashMap<String, Vec<(MonoItem<'tcx>, MonoItemData)>>,
     order: Vec<String>,
+    /// Symbol -> slot holding the single elected hidden-external definition
+    /// of a shared internal/inlined implementation.
+    homes: FxHashMap<String, String>,
+    /// `(slot, symbol)` local copies that may be erased to imports after
+    /// inlining because `homes` guarantees their definition elsewhere.
+    home_copies: FxHashSet<(String, String)>,
+    /// Symbols whose planned definition is visible across object boundaries.
+    linkable: FxHashSet<String>,
     moved: usize,
     movable: usize,
     copies_added: usize,
@@ -110,6 +118,121 @@ fn identity_slots<'tcx>(
         .collect()
 }
 
+/// Elect and apply the plan's symbol ownership before codegen starts.
+///
+/// The elected owner is promoted in `MonoItemData` itself; non-owner copies
+/// stay local bodies until `home_copies` has given inlining its chance. That
+/// ordering is deliberate: predefinition never has to consult a mutable
+/// side table, and erasure happens before ABI-rewriting passes, so an import
+/// can never inherit facts or attributes computed for a differently shaped
+/// rewritten copy.
+fn apply_ownership<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    order: &[String],
+    slots: &mut [Vec<(MonoItem<'tcx>, MonoItemData)>],
+) -> (FxHashMap<String, String>, FxHashSet<(String, String)>, FxHashSet<String>) {
+    // sym -> (root holder, first inlined holder, holders, any inlined,
+    //         always-elect, max size)
+    let mut h: FxHashMap<String, (Option<String>, Option<String>, u32, bool, bool, usize)> =
+        FxHashMap::default();
+    for (name, items) in order.iter().zip(slots.iter()) {
+        for &(item, data) in items {
+            let MonoItem::Fn(inst) = item else { continue };
+            // A concrete dependency item already has a canonical archive
+            // definition upstream. It is never eligible to become our
+            // hidden-external home; doing so was the xcgulink duplicate-
+            // symbol bug.
+            if inst.args.is_empty()
+                && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
+            {
+                continue;
+            }
+            let e = h.entry(tcx.symbol_name(inst).name.to_string()).or_default();
+            e.2 += 1;
+            e.4 |= matches!(
+                inst.def,
+                InstanceKind::Shim(rustc_middle::ty::ShimKind::DropGlue(_, _))
+            );
+            e.5 = e.5.max(data.size_estimate);
+            if data.inlined {
+                e.1.get_or_insert_with(|| name.clone());
+                e.3 = true;
+            } else {
+                e.0 = Some(name.clone());
+            }
+        }
+    }
+    let limit = crate::env_get("PLIRON_XCGU_MONOMIN")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200);
+    let homes: FxHashMap<String, String> = h
+        .into_iter()
+        .filter(|(_, (_, _, n, any_inlined, always, size))| {
+            *any_inlined && (*always || *size >= limit) && *n >= 2
+        })
+        .filter_map(|(s, (root, inl, _, _, _, _))| root.or(inl).map(|o| (s, o)))
+        .collect();
+
+    let mut home_copies = FxHashSet::default();
+    let mut strong_defs: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    for (name, items) in order.iter().zip(slots.iter_mut()) {
+        for &mut (item, ref mut data) in items.iter_mut() {
+            let MonoItem::Fn(inst) = item else { continue };
+            let sym = tcx.symbol_name(inst).name.to_string();
+            let owner = homes.get(&sym);
+            if owner == Some(name) && data.linkage == Linkage::Internal {
+                // The plan owns this promotion: exactly one occurrence may
+                // become hidden-external. Hidden does not make a static-link
+                // symbol local, so every other occurrence must remain local
+                // (or be erased to an import later).
+                data.linkage = Linkage::External;
+                data.visibility = Visibility::Hidden;
+            } else if owner.is_some_and(|o| o != name)
+                && data.inlined
+                && data.linkage == Linkage::Internal
+            {
+                home_copies.insert((name.clone(), sym));
+            }
+        }
+    }
+
+    // Validate the ownership invariant before any object is emitted: at most
+    // one strong global definition per symbol. Weak/ODR and linkonce forms
+    // are mergeable by the linker and retain upstream semantics.
+    let mut linkable = FxHashSet::default();
+    for (name, items) in order.iter().zip(slots.iter()) {
+        for &(item, data) in items {
+            let MonoItem::Fn(inst) = item else { continue };
+            let sym = tcx.symbol_name(inst).name.to_string();
+            match data.linkage {
+                Linkage::External => {
+                    strong_defs.entry(sym.clone()).or_default().push(name.clone());
+                    linkable.insert(sym);
+                }
+                Linkage::WeakAny | Linkage::WeakODR | Linkage::LinkOnceAny | Linkage::LinkOnceODR => {
+                    linkable.insert(sym);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (sym, defs) in strong_defs {
+        assert!(
+            defs.len() <= 1,
+            "repart ownership invariant violated: strong symbol {sym} defined in {defs:?}"
+        );
+    }
+    for (slot, sym) in &home_copies {
+        let owner = homes.get(sym).expect("home copy without owner");
+        assert_ne!(owner, slot, "home copy elected as its own owner: {sym}");
+        assert!(
+            linkable.contains(sym),
+            "home copy owner is not linkable across objects: {sym}"
+        );
+    }
+    (homes, home_copies, linkable)
+}
+
 fn finish_plan<'tcx>(
     tcx: TyCtxt<'tcx>,
     order: Vec<String>,
@@ -118,6 +241,7 @@ fn finish_plan<'tcx>(
     movable: usize,
     copies_added: usize,
 ) -> Plan<'tcx> {
+    let (homes, home_copies, linkable) = apply_ownership(tcx, &order, &mut slots);
     for s in &mut slots {
         s.sort_by_cached_key(|&(item, _)| sym(tcx, item));
     }
@@ -129,6 +253,9 @@ fn finish_plan<'tcx>(
     Plan {
         by_slot,
         order,
+        homes,
+        home_copies,
+        linkable,
         moved,
         movable,
         copies_added,
@@ -315,11 +442,13 @@ fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
             "repart: copy closure cannot be represented; using upstream placement");
         return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
     }
+    let p = finish_plan(tcx, order, slots, moved, movable_len, copies_added);
     if pliron_cfg::tracing_on() {
         tracing::info!(target: "pliron::stats",
-            "repart: {moved}/{movable_len} movable roots reassigned across {n} slots, {copies_added} closure copies");
+            "repart: {moved}/{movable_len} movable roots reassigned across {n} slots, {copies_added} closure copies, {} elected homes, {} non-owner copies",
+            p.homes.len(), p.home_copies.len());
     }
-    finish_plan(tcx, order, slots, moved, movable_len, copies_added)
+    p
 }
 
 fn plan<'tcx>(tcx: TyCtxt<'tcx>) -> &'tcx Plan<'tcx> {
@@ -353,48 +482,22 @@ pub(crate) fn items<'tcx>(
 /// occurrence is either local or an import.
 pub(crate) fn inlined_home<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashMap<String, String> {
     static M: std::sync::OnceLock<FxHashMap<String, String>> = std::sync::OnceLock::new();
-    M.get_or_init(|| {
-        let p = plan(tcx);
-        // sym -> (root holder, first inlined holder, holders, any inlined,
-        //         always-elect, max size)
-        let mut h: FxHashMap<String, (Option<String>, Option<String>, u32, bool, bool, usize)> =
-            FxHashMap::default();
-        for name in &p.order {
-            let Some(items) = p.by_slot.get(name) else {
-                continue;
-            };
-            for &(item, data) in items {
-                let MonoItem::Fn(inst) = item else { continue };
-                if inst.args.is_empty()
-                    && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
-                {
-                    continue;
-                }
-                let e = h.entry(tcx.symbol_name(inst).name.to_string()).or_default();
-                e.2 += 1;
-                e.4 |= matches!(
-                    inst.def,
-                    InstanceKind::Shim(rustc_middle::ty::ShimKind::DropGlue(_, _))
-                );
-                e.5 = e.5.max(data.size_estimate);
-                if data.inlined {
-                    e.1.get_or_insert_with(|| name.clone());
-                    e.3 = true;
-                } else {
-                    e.0 = Some(name.clone());
-                }
-            }
-        }
-        let limit = crate::env_get("PLIRON_XCGU_MONOMIN")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(200);
-        h.into_iter()
-            .filter(|(_, (_, _, n, any_inlined, always, size))| {
-                *any_inlined && (*always || *size >= limit) && *n >= 2
-            })
-            .filter_map(|(s, (root, inl, _, _, _, _))| root.or(inl).map(|o| (s, o)))
-            .collect()
-    })
+    M.get_or_init(|| plan(tcx).homes.clone())
+}
+
+/// Whether this slot's occurrence of `sym` is a non-owner copy that may be
+/// erased to an import after inlining. This is the plan-native replacement
+/// for deriving the same fact indirectly from `inlined_home` at codegen time.
+pub(crate) fn home_copy<'tcx>(tcx: TyCtxt<'tcx>, slot: &str, sym: &str) -> bool {
+    active(tcx) && plan(tcx).home_copies.contains(&(slot.to_string(), sym.to_string()))
+}
+
+/// The symbols whose planned definitions can satisfy references from another
+/// object. In repart mode this replaces the upstream-membership-shaped
+/// `xcgu::home_linkable` table.
+pub(crate) fn home_linkable<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
+    static L: std::sync::OnceLock<FxHashSet<String>> = std::sync::OnceLock::new();
+    L.get_or_init(|| plan(tcx).linkable.clone())
 }
 
 /// Symbols promoted hidden-external under the backend-owned plan. Unlike
@@ -414,8 +517,8 @@ pub(crate) fn dump<'tcx>(tcx: TyCtxt<'tcx>) {
         return;
     }
     let p = plan(tcx);
-    tracing::info!(target: "pliron::stats", "repart plan: moved={}/{} slots={} copies={}",
-        p.moved, p.movable, p.order.len(), p.copies_added);
+    tracing::info!(target: "pliron::stats", "repart plan: moved={}/{} slots={} copies={} homes={} nonowner-copies={} linkable={}",
+        p.moved, p.movable, p.order.len(), p.copies_added, p.homes.len(), p.home_copies.len(), p.linkable.len());
     for name in &p.order {
         let n = p.by_slot.get(name).map_or(0, Vec::len);
         let size: usize = p

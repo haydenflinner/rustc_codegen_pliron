@@ -741,6 +741,9 @@ fn dep_promoted<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
 /// not `Internal` (or promoted to hidden-external). A copy of one that
 /// inlining left called can go back to calling the home definition.
 pub fn home_linkable<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
+    if crate::repart::active(tcx) {
+        return crate::repart::home_linkable(tcx);
+    }
     static H: std::sync::OnceLock<FxHashSet<String>> = std::sync::OnceLock::new();
     H.get_or_init(|| {
         let parts = tcx.collect_and_partition_mono_items(()).codegen_units;

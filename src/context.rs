@@ -592,6 +592,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
         // only the home definition may go hidden-external, or two objects
         // define the same symbol.
         let (linkage, visibility) = if matches!(linkage, RLinkage::Internal)
+            && !crate::repart::active(self.tcx)
             && crate::xcgu::promoted(self.tcx).contains(symbol_name)
             && !self.st.borrow().xcgu_extra.contains(symbol_name)
         {

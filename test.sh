@@ -1007,6 +1007,18 @@ t_repart() {
   PLIRON_REPART=1 PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcguhome/main.rs -o "$d/xcguhome$exe" 2>"$d/trace.log" || return 1
   "$d/xcguhome$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
   grep -Eq 'repart: [1-9][0-9]*/[0-9]+ movable roots reassigned' "$d/trace.log" || { echo "repart: no movable roots reassigned" >&2; return 1; }
+  # Object-level ownership oracle: hidden-external homes are still global to
+  # the static linker, so no strong uppercase binding may repeat across the
+  # slot objects. Weak/ODR symbols keep upstream's mergeable semantics.
+  mkdir -p "$d/obj"
+  PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/obj" tests/xcguhome/main.rs 2>"$d/objbuild.log" || return 1
+  local dupbind
+  dupbind=$("$llvmnm" -A --defined-only "$d/obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
+  [[ -z "$dupbind" ]] || { echo "repart: duplicate strong object binding: $dupbind" >&2; return 1; }
+  # ABI-rewrite coverage across a repartitioned multi-CGU build: sroa's
+  # pinned/extent shapes are the regression corpus for the stage2 CallInfo
+  # desync class, here with cross-slot copies and elected homes enabled.
+  PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa$exe" && "$d/sroa$exe" >/dev/null || return 1
   (export PLIRON_REPART=1; t_xcgulink)
 }
 
