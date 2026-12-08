@@ -39,6 +39,7 @@ regalloc2 and machinst sources read that are missing from the table.
 import argparse, concurrent.futures as cf, hashlib, json, os, random, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fuzzchain
 import memguard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -363,6 +364,7 @@ def cmd_quick(a):
 
 def cmd_loop(a):
     global RAFUZZ
+    start_rev = fuzzchain.head_rev()
     build_rafuzz()
     RAFUZZ = snapshot(RAFUZZ, "rafuzz")
     log = Log(os.path.join(OUT, "loop.log"))
@@ -403,6 +405,11 @@ def cmd_loop(a):
         pending = set()
         while True:
             while len(pending) < a.jobs and not (deadline and time.time() > deadline):
+                if fuzzchain.head_rev() != start_rev:
+                    if not pending:
+                        log.say("loop: checkout updated; restarting with the new harness")
+                        return fuzzchain.RESTART_UPDATE
+                    break
                 action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree, min_swapfree=a.min_swapfree)
                 if action != "ok":
                     if action == "stop":
@@ -469,8 +476,8 @@ def main():
     ap.add_argument("--clif-share", type=int, default=4, help="loop: every Kth run is a CLIF run")
     ap.add_argument("--clif-check", default="")
     ap.add_argument("--max-load", type=float, default=0.0, help="loop: stand down above this load1 (0 disables)")
-    ap.add_argument("--min-memfree", type=int, default=0, help="loop: stand down below this macOS memory-free percent")
-    ap.add_argument("--min-swapfree", type=int, default=0, help="loop: stand down below this macOS swap-free percent")
+    ap.add_argument("--min-memfree", type=int, default=0, help="loop: stand down below this memory-free percent")
+    ap.add_argument("--min-swapfree", type=int, default=0, help="loop: stand down below this swap-free percent")
     ap.add_argument("--if-changed", action="store_true",
                     help="quick: skip unless vendor/regalloc2, machinst or the fuzzer changed since main")
     a = ap.parse_args()

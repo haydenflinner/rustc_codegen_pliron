@@ -7,6 +7,7 @@ Standard output is intended to be redirected to target/fuzzchain/<label>.log;
 the process itself survives shell/turn boundaries when started with nohup.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +24,46 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "fuzzchain")
 LIB = "librustc_codegen_pliron.dll" if os.name == "nt" else (
     "librustc_codegen_pliron.dylib" if sys.platform == "darwin" else "librustc_codegen_pliron.so")
+RESTART_UPDATE = 75
+
+
+def head_rev():
+    r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+@contextlib.contextmanager
+def batch_lock(exclusive=False):
+    """Serialize checkout updates against rustlantis/wasm batches.
+
+    Batches share the lock; the updater takes it exclusively while it advances
+    the checkout and rebuilds. The lock is advisory inside this lane, but every
+    long-running chain and the updater use it, so an update never replaces the
+    repo or target/debug underneath a live batch."""
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "batch.lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def updated_since(start_rev):
+    return start_rev and head_rev() != start_rev
+
+
+def restart_if_updated(a, st, start_rev):
+    if not updated_since(start_rev):
+        return False
+    st["status"] = "restart-update"
+    save_state(a.label, st)
+    print(f"{a.label}: checkout updated; restarting with the new harness", flush=True)
+    return True
 
 
 def state_path(label):
@@ -129,6 +170,7 @@ def copy_results(label, start, end):
 
 def rustlantis(a):
     st = load_state(a.label, a.start)
+    start_rev = head_rev()
     if st.get("status") == "failed":
         print(f"{a.label}: already failed at seed {st.get('failed_seed')}; not restarting", flush=True)
         return 1
@@ -137,16 +179,21 @@ def rustlantis(a):
             st["status"] = "stopped-resource"
             save_state(a.label, st)
             return 2
-        snapshot_backend(False)
-        start, end = st["next"], st["next"] + a.window
-        env = dict(os.environ, PLIRON_PROFILE="fuzzchain-backend", PLIRON_FUZZ_JOBS=str(a.jobs),
-                   PLIRON_FUZZ_RESULTS=f"results-{a.label}.json", **a.env)
-        cmd = [sys.executable, "-I", "harness/run.py", "--suite", "fuzz", "--no-build", "--fail-fast",
-               "--fuzz-seeds", f"{start}:{end}"]
-        print(f"[{time.strftime('%H:%M:%S')}] {a.label}: seeds [{start}..{end}) jobs={a.jobs}", flush=True)
-        t = time.time()
-        rc = run_guarded(cmd, a, a.label, env)
-        copy_results(a.label, start, end)
+        if restart_if_updated(a, st, start_rev):
+            return RESTART_UPDATE
+        with batch_lock():
+            if restart_if_updated(a, st, start_rev):
+                return RESTART_UPDATE
+            snapshot_backend(False)
+            start, end = st["next"], st["next"] + a.window
+            env = dict(os.environ, PLIRON_PROFILE="fuzzchain-backend", PLIRON_FUZZ_JOBS=str(a.jobs),
+                       PLIRON_FUZZ_RESULTS=f"results-{a.label}.json", **a.env)
+            cmd = [sys.executable, "-I", "harness/run.py", "--suite", "fuzz", "--no-build", "--fail-fast",
+                   "--fuzz-seeds", f"{start}:{end}"]
+            print(f"[{time.strftime('%H:%M:%S')}] {a.label}: seeds [{start}..{end}) jobs={a.jobs}", flush=True)
+            t = time.time()
+            rc = run_guarded(cmd, a, a.label, env)
+            copy_results(a.label, start, end)
         st["rounds"] = st.get("rounds", 0) + 1
         if rc:
             st.update(status="failed", failed_seed=start, failed_range=[start, end], rc=rc)
@@ -164,6 +211,7 @@ def rustlantis(a):
 
 def wasm(a):
     st = load_state(a.label, a.start)
+    start_rev = head_rev()
     if st.get("status") == "failed":
         print(f"{a.label}: already failed at seed {st.get('failed_seed')}; not restarting", flush=True)
         return 1
@@ -172,13 +220,18 @@ def wasm(a):
             st["status"] = "stopped-resource"
             save_state(a.label, st)
             return 2
-        backend = snapshot_backend(True)
-        seed = st["next"]
-        env = dict(os.environ, BACKEND=backend, KEEP_STOCK="1", KEEP_PLIRON="1", **a.env)
-        cmd = ["bash", "tests/wasm/fuzz.sh", str(seed), str(a.batch)]
-        print(f"[{time.strftime('%H:%M:%S')}] {a.label}: wasm seed {seed} batch={a.batch}", flush=True)
-        t = time.time()
-        rc = run_guarded(cmd, a, a.label, env)
+        if restart_if_updated(a, st, start_rev):
+            return RESTART_UPDATE
+        with batch_lock():
+            if restart_if_updated(a, st, start_rev):
+                return RESTART_UPDATE
+            backend = snapshot_backend(True)
+            seed = st["next"]
+            env = dict(os.environ, BACKEND=backend, KEEP_STOCK="1", KEEP_PLIRON="1", **a.env)
+            cmd = ["bash", "tests/wasm/fuzz.sh", str(seed), str(a.batch)]
+            print(f"[{time.strftime('%H:%M:%S')}] {a.label}: wasm seed {seed} batch={a.batch}", flush=True)
+            t = time.time()
+            rc = run_guarded(cmd, a, a.label, env)
         if rc:
             faildir = os.path.join(OUT, "failures", f"wasm-{seed}")
             os.makedirs(faildir, exist_ok=True)
@@ -221,8 +274,8 @@ def main():
         p.add_argument("--rounds", type=int, default=1000000)
         p.add_argument("--env", action="append", default=[], help="extra K=V for the runner")
         p.add_argument("--max-load", type=float, default=36.0)
-        p.add_argument("--min-memfree", type=int, default=0, help="stand down below this macOS memory-free percent")
-        p.add_argument("--min-swapfree", type=int, default=0, help="stand down below this macOS swap-free percent")
+        p.add_argument("--min-memfree", type=int, default=0, help="stand down below this memory-free percent")
+        p.add_argument("--min-swapfree", type=int, default=0, help="stand down below this swap-free percent")
         if name == "rustlantis":
             p.add_argument("--window", type=int, default=100)
             p.add_argument("--jobs", type=int, default=3)
