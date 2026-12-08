@@ -165,6 +165,105 @@ so this is not a blocker for a first fixed-seed chain, but chain migration
 should either add a `/proc/meminfo` implementation or consciously accept the
 weaker guard.
 
+## syn inputs for repartition/COSTHOMES validation
+
+There are two distinct syn inputs; do not conflate them:
+
+1. `/root/syn` is a full git checkout of `dtolnay/syn` at tag `2.0.119`
+   (commit `3295f9e9841785ac88a5e558c884854d5fb7d67f`). Unlike the
+   crates.io registry copy, it contains `tests/features`, the unpublished
+   `syn-test-suite` dev-dependency, so Cargo dependency resolution succeeds.
+   Its large rust-lang/rust parser corpus is materialized at
+   `/root/syn/tests/rust` at commit
+   `77cf889bc178ddb44d6a1c78e5a820b5abb31d8d` (416 MiB unpacked). Treat
+   `/root/syn` as a shared read-only input checkout.
+2. `harness/ctime.py`'s `syn` input is the registry source under
+   `/root/.cargo/registry/src/*/syn-2.*` plus direct-rustc builds of only
+   `proc-macro2`, `quote` and `unicode-ident`, with syn's default
+   features plus `full` passed as direct `--cfg feature="..."` arguments. It
+   deliberately bypasses Cargo, so it does not need `syn-test-suite` or
+   `tests/rust`. The repartition branch's `harness/repart_inputs.py` reuses
+   this input shape.
+
+First-time input setup, once per host:
+
+```sh
+ssh big-vps '
+  git clone https://github.com/dtolnay/syn.git /root/syn
+  cd /root/syn
+  git checkout 2.0.119
+
+  rev=77cf889bc178ddb44d6a1c78e5a820b5abb31d8d
+  mkdir -p tests/rust
+  curl -L --retry 3 -o /root/syn-rust-tests.tar.gz \
+    "https://github.com/rust-lang/rust/archive/$rev.tar.gz"
+  tar -xzf /root/syn-rust-tests.tar.gz --strip-components=1 -C tests/rust
+  printf "%s\n" "$rev" > tests/rust/COMMIT
+  rm /root/syn-rust-tests.tar.gz
+'
+```
+
+Then populate Cargo's cache through the pinned shell. `cargo fetch` resolves
+the full workspace, including dev-dependencies, even though a plain build
+compiles only syn's normal dependencies:
+
+```sh
+ssh big-vps 'cd /root/pliron-<lane> &&
+  nix develop --command sh -c "cd /root/syn && cargo fetch"'
+```
+
+A Cargo/offline proof that the full checkout itself builds through pliron is:
+
+```sh
+ssh big-vps 'cd /root/pliron-<lane> &&
+  nix develop --command sh -c "
+    nice -n 10 cargo build -p rustc_codegen_pliron &&
+    BE=$(python3 harness/backend_path.py) &&
+    cd /root/syn &&
+    CARGO_TARGET_DIR=/root/pliron-<lane>/target/syn-cargo-proof \
+    RUSTC_WRAPPER= \
+    RUSTFLAGS=\"-Zcodegen-backend=$BE -C codegen-units=8\" \
+    nice -n 10 cargo build -q --release --offline --features full
+  "'
+```
+
+The output rlib is `/root/pliron-<lane>/target/syn-cargo-proof/release/libsyn.rlib`.
+Use a target directory inside the lane checkout, not a shared `/root/syn-target*`,
+when more than one lane may run the proof.
+
+Proven on 2026-12-08 at pliron `cedd5f7c`: the Cargo/offline build of
+`/root/syn` through a debug pliron backend produced a 4.8 MiB
+`libsyn.rlib`, and the direct `ctime.py` input produced a 7,671,858-byte
+`libsyn.rlib`. The cold lane backend build took 13m52s while co-tenant load
+was around 50; the syn compiles themselves are small compared with that
+bootstrap cost.
+
+A smaller smoke that uses exactly `harness/ctime.py`'s direct-rustc syn input
+is:
+
+```sh
+ssh big-vps 'cd /root/pliron-<lane> &&
+  nix develop --command sh -c "nice -n 10 python3 harness/ctime.py --only syn --runs 1 --debug-dylib"'
+```
+
+On the repartition branch, the COSTHOMES validation itself is expected to be
+driven from that lane's own checkout with the direct input harness:
+
+```sh
+ssh big-vps 'cd /root/pliron-repart &&
+  flock /root/pliron-repart.repart.lock \
+    nix develop --command sh -c "nice -n 10 python3 harness/repart_inputs.py \
+      --input syn --modes identity,on --codegen-units 8 --prefix target/repart-cost-syn \
+      --env identity:PLIRON_REPART_COSTHOMES=1 \
+      --env on:PLIRON_REPART_COSTHOMES=1"'
+```
+
+That last command is the lane handoff recipe, not something every lane should
+run: `repart_inputs.py` lives on the repartition branch and the repartition
+lane owns `/root/pliron-repart`. The build writes one output tree per mode as
+`target/repart-cost-syn-identity` and `target/repart-cost-syn-on`, with rustc
+logs beside them as `target/repart-cost-syn-<mode>-build.log`.
+
 ## Running fuzz chains
 
 Fuzz chains belong in the fuzz lane's own checkout, normally
