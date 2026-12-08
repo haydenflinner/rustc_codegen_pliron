@@ -20,7 +20,7 @@
 //! is left alone.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::ir::{Function, Inst, InstBuilder, InstructionData, Opcode, Value};
+use cranelift_codegen::ir::{Function, Inst, InstBuilder, InstructionData, Opcode, Value, types};
 use rustc_hash::FxHashMap;
 
 const MAX_LEAVES: usize = 32;
@@ -108,7 +108,14 @@ pub fn run(func: &mut Function) -> usize {
         let mut pos = FuncCursor::new(func).at_inst(root);
         match keep.len() {
             0 => {
-                pos.func.replace(root).iconst(ty, 0);
+                if ty == types::I128 {
+                    // `iconst.i128` has no legal imm64 form (and no isel
+                    // rule); the pipeline's i128 constants are limb pairs.
+                    let z = pos.ins().iconst(types::I64, 0);
+                    pos.func.replace(root).iconcat(z, z);
+                } else {
+                    pos.func.replace(root).iconst(ty, 0);
+                }
             }
             1 => {
                 // `x | x` is `x`; the egraph folds it to the leaf.

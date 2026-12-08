@@ -33,7 +33,7 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
-    Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, Value,
+    Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef,
 };
 use rustc_hash::FxHashMap;
 
@@ -52,6 +52,19 @@ fn iconst(func: &Function, v: Value) -> Option<i64> {
 
 fn plain_store(op: Opcode) -> bool {
     matches!(op, Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32)
+}
+
+/// `v` is defined by the merge block itself — a parameter or one of its
+/// instruction results. A backedge passing such a value into the merge is
+/// a loop-carried recurrence: copying the merge body into that edge cannot
+/// bind the recurrence's input because the definition the input refers to
+/// is one of the copies being made, not a value that dominates the edge.
+fn defined_in(func: &Function, r: Block, v: Value) -> bool {
+    match func.dfg.resolved_value_def(func.dfg.resolve_aliases(v)) {
+        ValueDef::Result(i, _) => func.layout.inst_block(i) == Some(r),
+        ValueDef::Param(b, _) => b == r,
+        _ => false,
+    }
 }
 
 /// One incoming edge: the predecessor's terminator, the destination slot,
@@ -128,6 +141,9 @@ fn plan(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, r: Block, u
                 continue;
             }
             let args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+            if args.iter().any(|a| matches!(a, BlockArg::Value(v) if defined_in(func, r, *v))) {
+                return None;
+            }
             let c = match k {
                 Some(k) => match args.get(k) {
                     Some(BlockArg::Value(v)) => iconst(func, *v)?,

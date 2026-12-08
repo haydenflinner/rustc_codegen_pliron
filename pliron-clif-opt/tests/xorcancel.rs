@@ -78,3 +78,20 @@ fn tree_without_repeats_is_left_alone() {
     assert_eq!(pliron_clif_opt::xorcancel::run(&mut f), 0);
     assert_eq!(count(&f, Opcode::Bxor), n);
 }
+
+/// A fully cancelled i128 tree still needs a zero, but `iconst.i128` is
+/// not legal input to the verifier/isel: emit the zero as limbs.
+#[test]
+fn i128_zero_is_not_iconst() {
+    let mut f = cranelift_reader::parse_functions("function %f(i128) -> i128 {
+block0(v0: i128):
+    v1 = bxor v0, v0
+    return v1
+}")
+    .unwrap()
+    .remove(0);
+    assert_eq!(pliron_clif_opt::xorcancel::run(&mut f), 1, "{}", f.display());
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verify_function(&f, &flags).unwrap_or_else(|e| panic!("{e}\n{}", f.display()));
+    assert!(!f.display().to_string().contains("iconst.i128"), "{}", f.display());
+}

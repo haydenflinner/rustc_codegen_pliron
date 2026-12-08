@@ -81,3 +81,28 @@ block6:
     assert!(k >= 1, "{}", after.display());
     checked(&before, &after);
 }
+
+/// A loop header can be a small constant-decided merge and still be
+/// untouchable: its latch passes the header's own value back as a block
+/// argument. Copying the header into that backedge leaves the copied
+/// recurrence reading the removed header's value.
+#[test]
+fn loop_carried_self_arg_stays() {
+    let (_before, after, k) = run("function %f(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i8 1
+    jump block1(v1, v1, v2)
+block1(v10: i64, v11: i64, v12: i8):
+    v20 = iadd v10, v11
+    brif v12, block2, block3
+block2:
+    v30 = iadd v20, v0
+    v31 = iconst.i8 0
+    jump block1(v20, v20, v31)
+block3:
+    return v20
+}");
+    assert_eq!(k, 0, "loop-carried self reference threaded
+{}", after.display());
+}
