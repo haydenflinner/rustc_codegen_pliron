@@ -149,6 +149,7 @@ The right next lane is structural compile-time work rather than a revert:
    should reduce current-base CPU without simply returning generated
    code toward the slower 11-16 shape.
 
-Raw measurement artifacts are in `target/cmp-*.json` and
-`target/cmp-*.log` in the working tree used for the study; the scratch
-old checkout is `target/cmp-old`.
+Raw measurement artifacts were harvested from the retired working tree into
+`docs/history/2026-12-07-cmp-attribution-artifacts/`; the scratch old checkout
+was `target/cmp-old` there and is not preserved. The frozen exact-CPU
+follow-up state is in `2026-12-08-cmp-cpu-attribution-freeze.md`.
