@@ -182,6 +182,10 @@ These are real host/toolchain divergences, not backend passes to fake:
 First cold setup on the shared box: backend dependency build about 5m47s;
 gate build leg about 36s after that. The first `--jobs 2 --record` gate ran
 155 jobs in 734s while the box also had puffin/vite/Chromium and nix-cache
-load. Warm gates are expected to be shorter because unit-test binaries and
-corpora already exist; measure and update this section after the first green
-x86_64-linux run.
+load. The first fully green x86_64-linux gate ran 153 jobs in 676.1s at
+`5e162fd8`, using `PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py
+--jobs 2`; the fuzz regression leg was 485.8s of that total. Machine load
+during the run was roughly 15-23 from co-tenants plus the gate itself, so
+676s is a realistic shared-box warm-gate cost rather than a quiet-machine
+lower bound. A standalone fuzz regression rerun with the same settings was
+green in 418.9s.
