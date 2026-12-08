@@ -153,9 +153,36 @@ checkout, started after no other gate or fuzz runner is using that checkout.
 A second migration gap: the fuzzchain memory/swap backstop in
 `harness/memguard.py` is currently macOS-only (`memory_pressure` and
 `sysctl vm.swapusage`). On Linux it still enforces disk and load limits, but
-memory and swap pressure checks are no-ops. big-vps has 62GB RAM, so this is
-not a blocker for a first fixed-seed chain, but chain migration should either
-add a `/proc/meminfo` implementation or consciously accept the weaker guard.
+memory and swap pressure checks are no-ops. big-vps has 62GB RAM and no swap,
+so this is not a blocker for a first fixed-seed chain, but chain migration
+should either add a `/proc/meminfo` implementation or consciously accept the
+weaker guard.
+
+## Running fuzz chains
+
+Fuzz chains belong in the fuzz lane's own checkout, normally
+`/root/pliron-fuzz`. Keep them niced, bounded to two compile workers, and
+under that lane's lock. One rustlantis chain launcher looks like:
+
+```sh
+ssh big-vps 'cd /root/pliron-fuzz &&
+  mkdir -p target/fuzzchain &&
+  nohup flock /root/pliron-fuzz.chain.lock \
+    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/fuzzchain.py rustlantis --label x86-main --start 20000 --jobs 2" \
+    >> target/fuzzchain/x86-main.log 2>&1 < /dev/null &'
+```
+
+Chain state, copied results, backend snapshots and failure artifacts remain
+under `/root/pliron-fuzz/target/fuzzchain/`; the log is
+`target/fuzzchain/x86-main.log`. The chain advances a seed window at a time
+and stops on the first failing batch. Use a new label rather than mutating
+an old chain's state file. Before starting one, check `ps` for an existing
+`fuzzchain.py` in the same checkout and inspect `uptime`; the lock prevents
+exact duplicates but does not make an already overloaded box fast.
+
+The same pattern applies to `harness/fuzzchain.py wasm`, but migrate
+rustlantis first: it is the simpler chain operationally, while wasm seeds
+rebuild/link more often and produce larger artifacts.
 
 ## x86_64-linux divergences
 
