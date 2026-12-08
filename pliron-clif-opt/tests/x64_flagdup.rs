@@ -15,8 +15,15 @@ use cranelift_codegen::settings::{self, Configurable};
 /// `PLIRON_*` knobs are process-global; tests that flip them serialize.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn asm(clif: &str, gate: &str) -> String {
-    unsafe { std::env::set_var("PLIRON_FLAGDUP", gate) };
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn asm_env(clif: &str, gate: &str, fx: &str) -> String {
+    unsafe {
+        std::env::set_var("PLIRON_FLAGDUP", gate);
+        std::env::set_var("PLIRON_FLAGX", fx);
+    }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     let isa = cranelift_codegen::isa::lookup_by_name("x86_64")
@@ -30,16 +37,16 @@ fn asm(clif: &str, gate: &str) -> String {
     ctx.compiled_code().unwrap().vcode.clone().unwrap()
 }
 
+fn asm(clif: &str, gate: &str) -> String {
+    asm_env(clif, gate, "0")
+}
+
 // FLAGX (`PLIRON_FLAGX=1`, opt-in): propagate the tracked compare and
 // the flag bits a conditional predecessor's edges prove across a
 // single-predecessor block boundary; a `cmov` whose condition the
 // proven bits decide (false) is elided.
 fn asm_fx(clif: &str, fx: &str) -> String {
-    unsafe {
-        std::env::set_var("PLIRON_FLAGDUP", "1");
-        std::env::set_var("PLIRON_FLAGX", fx)
-    };
-    asm(clif, "1")
+    asm_env(clif, "1", fx)
 }
 
 fn count(asm: &str, mnem: &str) -> usize {
@@ -54,7 +61,7 @@ fn count(asm: &str, mnem: &str) -> usize {
 // flags stay valid across the cmovs/movs between them.
 #[test]
 fn icmp_multi_use() {
-    let _env = ENV_LOCK.lock().unwrap();
+    let _env = env_lock();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -80,7 +87,7 @@ block2:
 // flags from the first `cmp` describe the *old* `v1`.
 #[test]
 fn operand_rewrite_keeps() {
-    let _env = ENV_LOCK.lock().unwrap();
+    let _env = env_lock();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -113,7 +120,7 @@ block2:
 // second: `isub` clobbers the flags the first `cmp` established.
 #[test]
 fn flag_writer_keeps() {
-    let _env = ENV_LOCK.lock().unwrap();
+    let _env = env_lock();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -141,7 +148,7 @@ block2:
 // is provably live — it stays.
 #[test]
 fn edge_cc_folds_cmov() {
-    let _env = ENV_LOCK.lock().unwrap();
+    let _env = env_lock();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -169,7 +176,7 @@ block2:
 // the cmov; block5 is single-pred and still folds.
 #[test]
 fn multi_pred_keeps_cmov() {
-    let _env = ENV_LOCK.lock().unwrap();
+    let _env = env_lock();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
