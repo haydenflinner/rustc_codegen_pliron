@@ -22,7 +22,9 @@ Two separate parity gaps were present:
    the reduction in the scalar iteration order instead. Opposite-zero ties
    are ordering-sensitive, so the remaining mismatch is vector reduction
    reassociation/order parity rather than the scalar min/max instruction
-   semantics. This is the deep part and is not fixed here.
+   semantics. Seed 584 later closed the classification: that ordering
+   divergence is accepted as nsz-licensed and excluded in the fuzz generator;
+   see `2026-12-08-wasm-seed584.md`.
 
 Regression coverage landed with the scalar lowering fix:
 

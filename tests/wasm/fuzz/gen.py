@@ -157,7 +157,7 @@ def kernel(i):
             "let a = unsafe { &A[off as usize..off as usize + n as usize] };",
             f"let mut acc: {t} = {init};",
             "for &x in a { let v = " + e + f"; acc = {opx}; }}",
-            ("acc.to_bits() as u32" if t in FLT else "acc as u32"),
+            ("(acc + 0.0).to_bits() as u32" if t in FLT else "acc as u32"),
         ]
     elif form == "window":
         e = expr(t, d, ["x", "y", "z"])
