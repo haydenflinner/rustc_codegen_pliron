@@ -121,7 +121,13 @@ SOURCES = ["vendor/regalloc2/src", "vendor/cranelift-codegen/src/machinst"]
 # Seeds that once failed (ra2 leg), replayed by `quick` under every quick combination.
 # 82467, 93016: PLIRON_RA2_RELOADCOPY retargeted a reload into a copy's
 # destination that was a fixed stack slot posing as a register.
-REGRESS = [82467, 93016, 11344, 23300]
+# 37147028: PLIRON_RA_ALGO=mcts + PLIRON_RA_MCTS_TOPM=4 + PLIRON_RA_PROOFCOLOR=1
+# left an interfering pair on the same preg when the forbid_sets conflict cleanup
+# only ran one pass.
+REGRESS = [82467, 93016, 11344, 23300, 37147028]
+REGRESS_COMBOS = [
+    (37147028, {"PLIRON_RA_ALGO": "mcts", "PLIRON_RA_MCTS_TOPM": "4", "PLIRON_RA_PROOFCOLOR": "1"}),
+]
 CLIF_CHECK_ENV = {"PLIRON_RA_CHECK": "1", "PLIRON_RELOADPRE_CHECK": "1"}
 # (corpus, every) for the loop's CLIF leg; `quick` uses smoke every 4.
 CLIF_SETS = [("std", 4), ("smoke", 2), ("clcg", 16), ("html", 8)]
@@ -346,6 +352,8 @@ def cmd_quick(a):
             tasks.append((f"ra2 {combo_str(c)}", ex.submit(run_ra2, c, 1_000_000, a.seeds, log)))
             for s in REGRESS:
                 tasks.append((f"ra2 regress {s}", ex.submit(run_ra2, c, s, 1, log)))
+        for s, c in REGRESS_COMBOS:
+            tasks.append((f"ra2 regress {s}", ex.submit(run_ra2, c, s, 1, log)))
         cc = a.clif_check or default_clif_check()
         if os.path.exists(cc):
             for c in ({}, allon("clif")):

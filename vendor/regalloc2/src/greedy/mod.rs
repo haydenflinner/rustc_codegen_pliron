@@ -1217,6 +1217,7 @@ fn color<F: Function>(
             &mut spillslots,
             env,
             &is_param,
+            forbid_sets,
             |iv| single_block(iv),
         );
     }
@@ -1226,32 +1227,40 @@ fn color<F: Function>(
     // PLIRON: with exact liveness (`forbid_sets`) the interference graph is
     // the whole truth; the linear first..last overlap below would undo every
     // multi-block home (a loop-carried value overlaps half the function).
+    // Iterate to a fixpoint: a single pass that spills only the lowest-weight
+    // conflicting neighbor can leave a heavier conflicting pair untouched if
+    // both vertices also conflicted with lighter neighbors.
     let mut progress = forbid_sets.is_none();
     if forbid_sets.is_some() {
         let mut iv_of = vec![usize::MAX; n];
         for (j, iv) in intervals.iter().enumerate() {
             iv_of[iv.vreg.vreg()] = j;
         }
-        for iv in intervals.iter() {
-            let v = iv.vreg.vreg();
-            let Some(r) = assign.get(v).copied().flatten().and_then(|a| a.as_reg()) else {
-                continue;
-            };
-            let mut loser = v;
-            let mut conflict = false;
-            for &u in interfere.get(v).map(|s| s.as_slice()).unwrap_or(&[]) {
-                if u >= n || iv_of[u] == usize::MAX || intervals[iv_of[u]].class != iv.class {
+        let mut any = true;
+        while any {
+            any = false;
+            for iv in intervals.iter() {
+                let v = iv.vreg.vreg();
+                let Some(r) = assign.get(v).copied().flatten().and_then(|a| a.as_reg()) else {
                     continue;
-                }
-                if assign[u].and_then(|a| a.as_reg()) == Some(r) {
-                    conflict = true;
-                    if intervals[iv_of[u]].weight < intervals[iv_of[loser]].weight {
-                        loser = u;
+                };
+                let mut loser = v;
+                let mut conflict = false;
+                for &u in interfere.get(v).map(|s| s.as_slice()).unwrap_or(&[]) {
+                    if u >= n || iv_of[u] == usize::MAX || intervals[iv_of[u]].class != iv.class {
+                        continue;
+                    }
+                    if assign[u].and_then(|a| a.as_reg()) == Some(r) {
+                        conflict = true;
+                        if intervals[iv_of[u]].weight < intervals[iv_of[loser]].weight {
+                            loser = u;
+                        }
                     }
                 }
-            }
-            if conflict {
-                spill(&mut assign, &mut spillslots, loser);
+                if conflict {
+                    spill(&mut assign, &mut spillslots, loser);
+                    any = true;
+                }
             }
         }
     }
@@ -1365,6 +1374,7 @@ fn proof_recolor<F: Function>(
     spillslots: &mut usize,
     env: &MachineEnv,
     is_param: &[bool],
+    forbid_sets: Option<&[PRegSet]>,
     single_block: impl Fn(&Interval) -> bool,
 ) -> ProofPrefs {
     let spill_one = |assign: &mut [Option<Allocation>], spillslots: &mut usize, v: usize| {
@@ -1432,7 +1442,8 @@ fn proof_recolor<F: Function>(
             };
             let clobbered = clobbers_in_range(func, iv);
             let foreign = foreign_fixed_in_range(func, iv);
-            if clobbered.iter().any(|x| *x == p) || foreign.iter().any(|x| *x == p) {
+            let forbidden = forbid_sets.is_some_and(|fs| v < fs.len() && fs[v].contains(p));
+            if forbidden || clobbered.iter().any(|x| *x == p) || foreign.iter().any(|x| *x == p) {
                 if assign
                     .get(v)
                     .copied()
