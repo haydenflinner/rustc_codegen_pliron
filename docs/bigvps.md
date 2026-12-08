@@ -99,8 +99,11 @@ ssh big-vps 'cd /persist/pliron/rustc_codegen_pliron &&
   git fetch origin &&
   git checkout <branch> &&
   git reset --hard origin/<branch> &&
-  nix develop --command sh -c "nice -n 10 python3 harness/gate.py --jobs 2"'
+  nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2"'
 ```
+
+`PLIRON_FUZZ_JOBS=2` matters: gate `--jobs` bounds the number of gate legs,
+but the fuzz runner has its own default of up to eight compile workers.
 
 Gate logs and the machine-readable summary stay on the server:
 
@@ -151,6 +154,11 @@ These are real host/toolchain divergences, not backend passes to fake:
   outside the default gate as upstream designed.
 - rustlantis output is generator-version-sensitive. Use the pinned
   `dba16ba` checkout described above; do not casually update it.
+- rustlantis compile timeouts can be co-tenancy artifacts. The regression
+  seed 3938 timeout observed here happened while machine load was above 35;
+  the same seed passed when run uninterrupted. Treat a lone timeout under
+  extreme load as infrastructure noise and rerun it before investigating the
+  backend.
 
 ## Good-citizen rules
 
