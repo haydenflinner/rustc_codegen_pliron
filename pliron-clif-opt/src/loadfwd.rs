@@ -62,7 +62,10 @@ fn narrow_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Opt
             && t2.bytes() > bytes
             && func.dfg.value_type(v) == t2
             && o2 <= off
-            && off + i64::from(bytes) <= o2 + i64::from(t2.bytes()))
+            && off
+                .checked_add(i64::from(bytes))
+                .zip(o2.checked_add(i64::from(t2.bytes())))
+                .is_some_and(|(end, cov_end)| end <= cov_end))
         .then(|| (v, ((off - o2) * 8) as u32))
     })
 }
@@ -174,7 +177,14 @@ fn copy_src(
     let bytes = i64::from(mty.bytes());
     let (v, o2, t2) = av
         .iter()
-        .filter(|(l, _)| l.0 == r && l.1 <= off && off + bytes <= l.1 + i64::from(l.2.bytes()))
+        .filter(|(l, _)| {
+            l.0 == r
+                && l.1 <= off
+                && off
+                    .checked_add(bytes)
+                    .zip(l.1.checked_add(i64::from(l.2.bytes())))
+                    .is_some_and(|(end, cov_end)| end <= cov_end)
+        })
         .max_by_key(|(l, _)| (i64::from(l.2.bytes()), l.1))
         .map(|(l, &v)| (v, l.1, l.2))?;
     let ValueDef::Result(si, _) = func.dfg.value_def(func.dfg.resolve_aliases(v)) else {
@@ -3306,7 +3316,12 @@ fn edge_pre_inner(
     let in_deref = |loc: Loc| -> bool {
         let size = i64::from(loc.2.bytes());
         match loc.0 {
-            Root::V(r) => deref.get(&r).is_some_and(|&(bytes, _)| loc.1 >= 0 && loc.1 + size <= bytes as i64),
+            Root::V(r) => deref.get(&r).is_some_and(|&(bytes, _)| {
+                u64::try_from(loc.1)
+                    .ok()
+                    .and_then(|o| o.checked_add(size as u64))
+                    .is_some_and(|e| e <= bytes)
+            }),
             _ => false,
         }
     };

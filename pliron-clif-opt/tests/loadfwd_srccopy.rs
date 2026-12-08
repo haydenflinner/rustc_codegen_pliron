@@ -148,3 +148,24 @@ block0(v0: i64, v1: i64):
     let (before, f) = run(src);
     checked(before, f);
 }
+
+/// Regression for rustlantis seed 202817: pointer arithmetic with a huge
+/// constant offset near `i64::MAX` must not overflow `off + bytes` in
+/// `narrow_src` or `copy_src`.
+#[test]
+fn near_i64_max_offset_no_overflow() {
+    unsafe { std::env::set_var("PLIRON_LOADFWD_SRCCOPY", "1") };
+    let src = "function %t(i64) -> i64, i32, f32 {
+block0(v0: i64):
+    v1 = iconst.i64 0x7ffffffffffffffc
+    v2 = iadd v0, v1
+    v3 = load.i64 notrap v2
+    v4 = load.i32 notrap v2+2
+    v5 = load.f32 notrap v2+2
+    return v3, v4, v5
+}";
+    let (_before, f) = run(src);
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verify_function(&f, &flags).unwrap_or_else(|e| panic!("{e}\n{}", f.display()));
+}
+
