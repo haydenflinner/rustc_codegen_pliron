@@ -171,7 +171,7 @@ macro_rules! minmax_test {
                         let t: ir::Type = $vecty;
                         let a = b.ins().load(t, MemFlagsData::trusted(), inp, 0);
                         let c = b.ins().load(t, MemFlagsData::trusted(), inp, 16);
-                        vecsel::fminmax_num(b, max, a, c, false)
+                        vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::CanonicalZero)
                     });
                     let mut zeros = Vec::new();
                     for p in 0..n {
@@ -220,7 +220,7 @@ fn minmax_mixed_zero_matches_libm() {
             let code = compile(opt, |b, inp| {
                 let a = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 0);
                 let c = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 16);
-                vecsel::fminmax_num(b, max, a, c, false)
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::CanonicalZero)
             });
             for (x, y) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
                 let mut inp = [0u8; 32];
@@ -249,7 +249,7 @@ fn minmax_tie_second_zero() {
             let code = compile(opt, |b, inp| {
                 let a = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 0);
                 let c = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 16);
-                vecsel::fminmax_num(b, max, a, c, true)
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::WasmTieSecond)
             });
             for (x, y) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
                 let mut inp = [0u8; 32];
@@ -259,6 +259,41 @@ fn minmax_tie_second_zero() {
                 run(&code, &inp, &mut out);
                 let got = f32::from_le_bytes(out[..4].try_into().unwrap());
                 assert_eq!(got.to_bits(), y.to_bits(), "opt={opt} max={max} {x:?} {y:?}");
+            }
+        }
+    }
+}
+
+/// x86 stock LLVM's numeric core also chooses the second operand on a zero
+/// tie, but its NaN repair chooses the first operand when both sides are NaN.
+#[test]
+fn minmax_x86_tie_second_zero() {
+    for opt in OPTS {
+        for max in [false, true] {
+            let code = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::X86TieSecond)
+            });
+            for (x, y) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
+                let mut inp = [0u8; 32];
+                inp[..4].copy_from_slice(&x.to_le_bytes());
+                inp[16..20].copy_from_slice(&y.to_le_bytes());
+                let mut out = [0u8; 16];
+                run(&code, &inp, &mut out);
+                let got = f32::from_le_bytes(out[..4].try_into().unwrap());
+                assert_eq!(got.to_bits(), y.to_bits(), "zero opt={opt} max={max} {x:?} {y:?}");
+            }
+            let n1 = f32::from_bits(0x7fc00001);
+            let n2 = f32::from_bits(0x7fc00002);
+            for (x, y, want) in [(n1, n2, n1), (n1, 1.0, 1.0), (1.0, n2, 1.0)] {
+                let mut inp = [0u8; 32];
+                inp[..4].copy_from_slice(&x.to_le_bytes());
+                inp[16..20].copy_from_slice(&y.to_le_bytes());
+                let mut out = [0u8; 16];
+                run(&code, &inp, &mut out);
+                let got = f32::from_le_bytes(out[..4].try_into().unwrap());
+                assert_eq!(got.to_bits(), want.to_bits(), "nan opt={opt} max={max} {x:?} {y:?}");
             }
         }
     }
