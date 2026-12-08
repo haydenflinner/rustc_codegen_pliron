@@ -1032,7 +1032,7 @@ t_repart() {
   # pinned/extent shapes are the regression corpus for the stage2 CallInfo
   # desync class, here with cross-slot copies and elected homes enabled.
   PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa$exe" && "$d/sroa$exe" >/dev/null || return 1
-  (export PLIRON_REPART=1; t_xcgulink)
+  (export PLIRON_REPART=1; out="$d" t_xcgulink)
 }
 
 t_selmul() {
