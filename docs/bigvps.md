@@ -224,7 +224,10 @@ These are real host/toolchain divergences, not backend passes to fake:
   `dba16ba` checkout described above; do not casually update it.
 - rustlantis compile timeouts can be co-tenancy artifacts. The regression
   seed 3938 timeout observed here happened while machine load was above 35;
-  the same seed passed when run uninterrupted. Treat a lone timeout under
+  the same seed passed when run uninterrupted. During the first per-lane
+  validation, load reached the 60-78 range and individual niced rustc
+  processes received only about 20% of a CPU, so a 300s wall-clock compile
+  timeout was only about 60 CPU-seconds of work. Treat a lone timeout under
   extreme load as infrastructure noise and rerun it before investigating the
   backend.
 
