@@ -20,18 +20,46 @@ pub fn bitcast_to(b: &mut FunctionBuilder, t: Type, x: ir::Value) -> ir::Value {
     b.ins().bitcast(t, mf, x)
 }
 
+/// Which host stock-LLVM lowering `llvm.minnum`/`llvm.maxnum` must mirror.
+///
+/// The nsz intrinsics leave an opposite-signed-zero tie free, but pliron's
+/// parity target is bit-identical output. The NaN-select shape is part of the
+/// lowering too: exactly one NaN must lose to the number on every target,
+/// while the payload chosen when both operands are NaN is a target artifact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MinmaxSemantics {
+    /// Cranelift `fmin`/`fmax` canonicalize opposite zeros (-0 for min, +0
+    /// for max) and propagate NaN; the wrapper selects the non-NaN operand.
+    /// This is the aarch64 stock shape observed through `fminnm`/`fmaxnm`.
+    CanonicalZero,
+    /// x86 stock LLVM uses `minsd`/`maxsd` (or the scalar/packed forms) as
+    /// the numeric core: an ordered-equal tie chooses the second operand. A
+    /// NaN second operand selects the first; a NaN first operand falls
+    /// through the core to the second; when both are NaN the first wins.
+    X86TieSecond,
+    /// wasm stock LLVM lowers the nsz intrinsics as ordered compare+select:
+    /// ties choose the second operand, and the two-sided NaN repair makes
+    /// the second operand win when both are NaN.
+    WasmTieSecond,
+}
+
 /// IEEE `minNum`/`maxNum` (LLVM `llvm.minnum`/`llvm.maxnum`, Rust `f32::min`/
-/// `max`) on a scalar or one native vector leaf: Cranelift `fmin`/`fmax`
-/// propagate NaN, so pick the other operand where exactly one side is NaN.
-/// 64-bit vectors (f32x2) have no `bitselect` lowering and go lane by lane.
-pub fn fminmax_num(b: &mut FunctionBuilder, max: bool, x: ir::Value, y: ir::Value, tie_second_zero: bool) -> ir::Value {
+/// `max`) on a scalar or one native vector leaf. 64-bit vectors (f32x2) have
+/// no `bitselect` lowering and go lane by lane.
+pub fn fminmax_num(
+    b: &mut FunctionBuilder,
+    max: bool,
+    x: ir::Value,
+    y: ir::Value,
+    sem: MinmaxSemantics,
+) -> ir::Value {
     let t = b.func.dfg.value_type(x);
     if t.is_vector() && t.bits() < 128 {
         let mut r = None;
         for i in 0..t.lane_count() {
             let xl = b.ins().extractlane(x, i as u8);
             let yl = b.ins().extractlane(y, i as u8);
-            let l = fminmax_num(b, max, xl, yl, tie_second_zero);
+            let l = fminmax_num(b, max, xl, yl, sem);
             r = Some(match r {
                 None => b.ins().splat(t, l),
                 Some(v) => b.ins().insertlane(v, l, i as u8),
@@ -39,12 +67,15 @@ pub fn fminmax_num(b: &mut FunctionBuilder, max: bool, x: ir::Value, y: ir::Valu
         }
         return r.unwrap();
     }
-    let m = if tie_second_zero {
-        // wasm stock LLVM lowers the nsz maxnum/minnum intrinsics as an
-        // ordered compare + select, so equal operands choose the second one.
-        // The wasm `fmax`/`fmin` instructions instead canonicalize opposite
-        // zeros to +0 for max and -0 for min (seed 121's f32 reduction).
-        let cc = if max { FloatCC::GreaterThan } else { FloatCC::LessThan };
+    let ordered_select = |b: &mut FunctionBuilder| {
+        // Equal operands choose the second one. With an unordered compare the
+        // false arm is also the second operand, which is exactly what the
+        // x86/wasm numeric cores need before their target-specific NaN repair.
+        let cc = if max {
+            FloatCC::GreaterThan
+        } else {
+            FloatCC::LessThan
+        };
         let c = b.ins().fcmp(cc, x, y);
         if t.is_vector() {
             let c = bitcast_to(b, t, c);
@@ -52,21 +83,33 @@ pub fn fminmax_num(b: &mut FunctionBuilder, max: bool, x: ir::Value, y: ir::Valu
         } else {
             b.ins().select(c, x, y)
         }
-    } else if max {
-        b.ins().fmax(x, y)
-    } else {
-        b.ins().fmin(x, y)
     };
-    let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+    let m = match sem {
+        MinmaxSemantics::CanonicalZero if max => b.ins().fmax(x, y),
+        MinmaxSemantics::CanonicalZero => b.ins().fmin(x, y),
+        MinmaxSemantics::X86TieSecond | MinmaxSemantics::WasmTieSecond => ordered_select(b),
+    };
     let yn = b.ins().fcmp(FloatCC::Unordered, y, y);
     if t.is_vector() {
-        let xn = bitcast_to(b, t, xn);
         let yn = bitcast_to(b, t, yn);
         let r = b.ins().bitselect(yn, x, m);
-        b.ins().bitselect(xn, y, r)
+        match sem {
+            MinmaxSemantics::X86TieSecond => r,
+            MinmaxSemantics::CanonicalZero | MinmaxSemantics::WasmTieSecond => {
+                let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+                let xn = bitcast_to(b, t, xn);
+                b.ins().bitselect(xn, y, r)
+            }
+        }
     } else {
         let r = b.ins().select(yn, x, m);
-        b.ins().select(xn, y, r)
+        match sem {
+            MinmaxSemantics::X86TieSecond => r,
+            MinmaxSemantics::CanonicalZero | MinmaxSemantics::WasmTieSecond => {
+                let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+                b.ins().select(xn, y, r)
+            }
+        }
     }
 }
 

@@ -5,9 +5,9 @@
 // `fmaxnm`) and the parity goal is bit-identical output. A backend that
 // compiles the intrinsics' fallback MIR body (`if x.is_nan() || y >= x { y }
 // else { x }`) returns the *second* operand on ties instead. The checksum is
-// pinned from stock rustc; NaN-vs-number cases are spec-determined (the
-// number wins), normal-value cases are spec-determined, the ±0 cases are the
-// parity regression.
+// pinned per host from stock rustc; NaN-vs-number cases are spec-determined
+// (the number wins), normal-value cases are spec-determined, and the ±0 and
+// both-NaN payload cases are the host-parity regression.
 use std::hint::black_box;
 
 #[inline(never)]
@@ -88,12 +88,22 @@ fn main() {
     assert_eq!(black_box(f32::NAN).min(black_box(2.0)).to_bits(), 2.0f32.to_bits());
     assert_eq!(black_box(1.5f64).max(black_box(2.5)), 2.5);
     assert_eq!(black_box(1.5f64).min(black_box(2.5)), 1.5);
-    // The parity pins: stock orders zeros deterministically.
-    assert_eq!(black_box(0.0f64).max(black_box(-0.0)).to_bits(), 0.0f64.to_bits());
-    assert_eq!(black_box(-0.0f64).max(black_box(0.0)).to_bits(), 0.0f64.to_bits());
-    assert_eq!(black_box(0.0f64).min(black_box(-0.0)).to_bits(), (-0.0f64).to_bits());
-    assert_eq!(black_box(-0.0f64).min(black_box(0.0)).to_bits(), (-0.0f64).to_bits());
-    assert_eq!(black_box(0.0f32).max(black_box(-0.0f32)).to_bits(), 0.0f32.to_bits());
-    assert_eq!(black_box(0.0f32).min(black_box(-0.0f32)).to_bits(), (-0.0f32).to_bits());
+    // The parity pins: aarch64 stock canonicalizes zero ties (+0 for max,
+    // -0 for min); x86 stock's min/max instructions choose the second input.
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(black_box(0.0f64).max(black_box(-0.0)).to_bits(), 0.0f64.to_bits());
+        assert_eq!(black_box(-0.0f64).max(black_box(0.0)).to_bits(), 0.0f64.to_bits());
+        assert_eq!(black_box(0.0f64).min(black_box(-0.0)).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(black_box(-0.0f64).min(black_box(0.0)).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(black_box(0.0f32).max(black_box(-0.0f32)).to_bits(), 0.0f32.to_bits());
+        assert_eq!(black_box(0.0f32).min(black_box(-0.0f32)).to_bits(), (-0.0f32).to_bits());
+    } else if cfg!(target_arch = "x86_64") {
+        assert_eq!(black_box(0.0f64).max(black_box(-0.0)).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(black_box(-0.0f64).max(black_box(0.0)).to_bits(), 0.0f64.to_bits());
+        assert_eq!(black_box(0.0f64).min(black_box(-0.0)).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(black_box(-0.0f64).min(black_box(0.0)).to_bits(), 0.0f64.to_bits());
+        assert_eq!(black_box(0.0f32).max(black_box(-0.0f32)).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(black_box(0.0f32).min(black_box(-0.0f32)).to_bits(), (-0.0f32).to_bits());
+    }
     println!("{h}");
 }

@@ -313,10 +313,10 @@ These are real host/toolchain divergences, not backend passes to fake:
   x86_64-linux: the prebuilt core references Rust's internal unwind
   personality symbol through ELF DWARF metadata. `test.sh` probes stock rustc
   and skips the stanza when stock cannot link it.
-- `floatminmax`'s checked-in zero-tie pin is aarch64 stock semantics. x86
-  stock uses the second operand on a tie (`maxsd`/`minsd`); the stanza probes
-  stock and skips on x86. Teaching pliron x86 tie-second semantics is a real
-  backend parity TODO, not an environment issue.
+- `floatminmax`'s zero-tie pin is target-specific stock semantics. x86
+  stock uses the second operand on a tie (`maxsd`/`minsd`) and the first NaN
+  when both inputs are NaN; aarch64 stock canonicalizes zero ties. The stanza
+  probes stock and accepts either known oracle.
 - `pliron-clif-opt/tests/x64_loopft.rs` exposes a real x86_64-linux block
   placement divergence: the loop arm remains first even with
   `PLIRON_LOOPFT=0`. Those two tests are marked ignored only on

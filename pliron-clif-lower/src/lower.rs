@@ -7568,10 +7568,18 @@ impl<'a, 'b> FnLower<'a, 'b> {
         }
     }
 
-    /// IEEE `minNum`/`maxNum` on a scalar or a native vector leaf: `fmin`/`fmax`
-    /// propagate NaN, so pick the other operand where one side is NaN.
+    /// IEEE `minNum`/`maxNum` on a scalar or a native vector leaf, using the
+    /// zero-tie and NaN-payload shape stock LLVM emits for this target.
     fn fminmax_num(&mut self, max: bool, a: ir::Value, b: ir::Value) -> ir::Value {
-        pliron_clif_opt::vecsel::fminmax_num(&mut self.b, max, a, b, self.st.target.is_wasm())
+        use pliron_clif_opt::vecsel::MinmaxSemantics;
+        let sem = if self.st.target.is_wasm() {
+            MinmaxSemantics::WasmTieSecond
+        } else if self.st.target.is_x64() {
+            MinmaxSemantics::X86TieSecond
+        } else {
+            MinmaxSemantics::CanonicalZero
+        };
+        pliron_clif_opt::vecsel::fminmax_num(&mut self.b, max, a, b, sem)
     }
 
     fn spill_vec(&mut self, v: Value, a: &Vals) -> (ir::Value, u64) {

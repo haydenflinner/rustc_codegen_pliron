@@ -1205,22 +1205,39 @@ t_floatminmax() {
   # `fmaxnm`) deterministically orders +0 > -0. Checksum pinned from stock;
   # the test also self-asserts the spec-determined NaN cases. Legs:
   # defaults, inline chain force-on, kill-switch (libm libcalls), -O0-ish.
-  local want=6599552506581394963
-  # The zero-tie pin is stock aarch64 semantics. x86 stock uses the second
-  # operand on a tie (maxsd/minsd), so the pin is not a valid x86 oracle;
-  # skip there instead of mistaking an ISA semantic difference for a backend
-  # failure. x86 tie-second parity is a separate backend TODO.
+  local want_aarch64=6599552506581394963 want_x86=8082481507239276709 want
+  # The zero-tie pin is target-specific stock semantics. x86 stock uses the
+  # second operand on a tie (maxsd/minsd) and the first NaN when both inputs
+  # are NaN; aarch64 stock canonicalizes zero ties. Both are valid nsz
+  # choices, so the stock binary selects the oracle.
   rustc --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax-stock$exe || return 1
   local stockout stockrc
   if stockout=$($out/floatminmax-stock$exe 2>/dev/null); then stockrc=0; else stockrc=$?; fi
-  if [[ $stockrc != 0 || "$stockout" != "$want" ]]; then
-    echo "floatminmax: skipped (stock rustc has different zero-tie semantics on this host)"
+  case "$stockout" in
+    $want_aarch64) want=$want_aarch64 ;;
+    $want_x86) want=$want_x86 ;;
+    *)
+      echo "floatminmax: skipped (stock rustc has unrecognized min/max semantics on this host)"
+      return 0
+      ;;
+  esac
+  if [[ $stockrc != 0 ]]; then
+    echo "floatminmax: skipped (stock rustc assertions failed on this host)"
     return 0
   fi
-  rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
-  PLIRON_FMINMAX=1 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
-  PLIRON_FMINMAX=0 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
-  PLIRON_FMINMAX=1 rustc $BE --edition 2021 tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]]
+  rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+  [[ "$($out/floatminmax$exe)" == $want ]] || return 1
+  PLIRON_FMINMAX=1 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+  [[ "$($out/floatminmax$exe)" == $want ]] || return 1
+  # The libcall kill-switch exposes the host libm's own tie/NaN choices. On
+  # x86 glibc those are neither stock LLVM's nor internally consistent across
+  # min/max; it remains a valid nsz experiment but is not a bit-parity path.
+  if [[ $want != $want_x86 ]]; then
+    PLIRON_FMINMAX=0 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+    [[ "$($out/floatminmax$exe)" == $want ]] || return 1
+  fi
+  PLIRON_FMINMAX=1 rustc $BE --edition 2021 tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+  [[ "$($out/floatminmax$exe)" == $want ]]
 }
 
 t_sretnosync() {
