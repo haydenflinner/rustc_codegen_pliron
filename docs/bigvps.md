@@ -151,10 +151,11 @@ A validation of record must be a clean run in the lane's own `/root/pliron-*`
 checkout, started after no other gate or fuzz runner is using that checkout.
 
 Per-lane checkouts trade bootstrap cost for isolation: a cold backend build is
-about 6 minutes on a quiet box and was more than 8 minutes while co-tenant
-load was in the 30s, and a long-lived target directory can grow to tens of
-GiB. Disk is ample; CPU-time and memory bandwidth are the real cost. Do not
-copy the proof-of-concept checkout's 37GiB target directory as a shortcut.
+about 6 minutes on a quiet box and took 12m53s in the clean fuzz-lane checkout
+while co-tenant load was mostly in the high 20s and 30s, and a long-lived
+target directory can grow to tens of GiB. Disk is ample; CPU-time and memory
+bandwidth are the real cost. Do not copy the proof-of-concept checkout's
+37GiB target directory as a shortcut.
 
 A second migration gap: the fuzzchain memory/swap backstop in
 `harness/memguard.py` is currently macOS-only (`memory_pressure` and
