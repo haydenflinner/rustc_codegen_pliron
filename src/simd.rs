@@ -1432,6 +1432,273 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            "llvm.x86.sse3.ldu.dq" | "llvm.x86.avx.ldu.dq.256" => {
+                Some(self.load(ret, a(0), rustc_abi::Align::ONE))
+            }
+            "llvm.x86.sse2.pmulh.w"
+            | "llvm.x86.avx2.pmulh.w"
+            | "llvm.x86.sse2.pmulhu.w"
+            | "llvm.x86.avx2.pmulhu.w" => {
+                let signed = !name.contains("pmulhu");
+                let (i32t, i16t) = (self.type_i32(), self.type_i16());
+                let sh16 = self.const_i32(16);
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, y) in xs.into_iter().zip(ys) {
+                    let (xw, yw) = if signed {
+                        (self.sext(x, i32t), self.sext(y, i32t))
+                    } else {
+                        (self.zext(x, i32t), self.zext(y, i32t))
+                    };
+                    let p = self.mul(xw, yw);
+                    let hi = self.lshr(p, sh16);
+                    out.push(self.trunc(hi, i16t));
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
+                let i32t = self.type_i32();
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len() / 2);
+                for i in 0..xs.len() / 2 {
+                    let a0 = self.sext(xs[2 * i], i32t);
+                    let b0 = self.sext(ys[2 * i], i32t);
+                    let p0 = self.mul(a0, b0);
+                    let a1 = self.sext(xs[2 * i + 1], i32t);
+                    let b1 = self.sext(ys[2 * i + 1], i32t);
+                    let p1 = self.mul(a1, b1);
+                    out.push(self.add(p0, p1));
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.sse2.packsswb.128"
+            | "llvm.x86.avx2.packsswb"
+            | "llvm.x86.sse2.packssdw.128"
+            | "llvm.x86.avx2.packssdw"
+            | "llvm.x86.sse2.packuswb.128"
+            | "llvm.x86.avx2.packuswb"
+            | "llvm.x86.sse41.packusdw"
+            | "llvm.x86.avx2.packusdw" => {
+                let is_wb = name.contains("wb");
+                let is_us = name.contains("packus");
+                let (in_ty, out_ty, lo, hi): (TypeHandle, TypeHandle, i64, i64) = if is_wb {
+                    if is_us {
+                        (self.type_i16(), self.type_i8(), 0, 255)
+                    } else {
+                        (self.type_i16(), self.type_i8(), -128, 127)
+                    }
+                } else if is_us {
+                    (self.type_i32(), self.type_i16(), 0, 65535)
+                } else {
+                    (self.type_i32(), self.type_i16(), -32768, 32767)
+                };
+                let c_lo = self.const_int(in_ty, lo);
+                let c_hi = self.const_int(in_ty, hi);
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let in_elem_bytes = if is_wb { 2 } else { 4 };
+                let chunks = (xs.len() * in_elem_bytes) / 16;
+                let per = xs.len() / chunks;
+                let mut out = Vec::with_capacity(xs.len() * 2);
+                for ch in 0..chunks {
+                    for src in [&xs, &ys] {
+                        for &x in &src[ch * per..(ch + 1) * per] {
+                            let lt = self.icmp(IntPredicate::IntSLT, x, c_lo);
+                            let c1 = self.select(lt, c_lo, x);
+                            let gt = self.icmp(IntPredicate::IntSGT, c1, c_hi);
+                            let c2 = self.select(gt, c_hi, c1);
+                            out.push(self.trunc(c2, out_ty));
+                        }
+                    }
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.avx2.permd" | "llvm.x86.avx2.permps" => {
+                let one = rustc_abi::Align::ONE;
+                let slot = self.alloca(rustc_abi::Size::from_bytes(32), one);
+                self.store(a(0), slot, one);
+                let et = self.element_type(ret);
+                let isz = self.type_isize();
+                let mask7 = self.const_i32(7);
+                let two = self.const_usize(2);
+                let idxs = self.arg_lanes(&args[1]);
+                let mut out = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    let lane = self.and(idx, mask7);
+                    let lane = self.zext(lane, isz);
+                    let off = self.shl(lane, two);
+                    let p = self.inbounds_ptradd(slot, off);
+                    out.push(self.load(et, p, one));
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.avx2.psllv.d"
+            | "llvm.x86.avx2.psllv.d.256"
+            | "llvm.x86.avx2.psllv.q"
+            | "llvm.x86.avx2.psllv.q.256"
+            | "llvm.x86.avx2.psrlv.d"
+            | "llvm.x86.avx2.psrlv.d.256"
+            | "llvm.x86.avx2.psrlv.q"
+            | "llvm.x86.avx2.psrlv.q.256"
+            | "llvm.x86.avx2.psrav.d"
+            | "llvm.x86.avx2.psrav.d.256" => {
+                let is_q = name.contains(".q");
+                let bits = if is_q { 64i64 } else { 32i64 };
+                let et = if is_q { self.type_i64() } else { self.type_i32() };
+                let c_bits = self.const_int(et, bits);
+                let c_mask = self.const_int(et, bits - 1);
+                let c_zero = self.const_int(et, 0);
+                let (xs, cs) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, c) in xs.into_iter().zip(cs) {
+                    let oob = self.icmp(IntPredicate::IntUGE, c, c_bits);
+                    if name.contains("psrav") {
+                        let sh = self.select(oob, c_mask, c);
+                        out.push(self.ashr(x, sh));
+                    } else {
+                        let sh = self.and(c, c_mask);
+                        let res = if name.contains("psllv") {
+                            self.shl(x, sh)
+                        } else {
+                            self.lshr(x, sh)
+                        };
+                        out.push(self.select(oob, c_zero, res));
+                    }
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.aesni.aesenc"
+            | "llvm.x86.aesni.aesenc.256"
+            | "llvm.x86.aesni.aesenc.512"
+            | "llvm.x86.aesni.aesenclast"
+            | "llvm.x86.aesni.aesenclast.256"
+            | "llvm.x86.aesni.aesenclast.512"
+            | "llvm.x86.aesni.aesdec"
+            | "llvm.x86.aesni.aesdec.256"
+            | "llvm.x86.aesni.aesdec.512"
+            | "llvm.x86.aesni.aesdeclast"
+            | "llvm.x86.aesni.aesdeclast.256"
+            | "llvm.x86.aesni.aesdeclast.512" => {
+                let bytes: u64 = if name.ends_with(".512") {
+                    64
+                } else if name.ends_with(".256") {
+                    32
+                } else {
+                    16
+                };
+                let helper = if name.contains("aesenclast") {
+                    "pliron.aesenclast"
+                } else if name.contains("aesenc") {
+                    "pliron.aesenc"
+                } else if name.contains("aesdeclast") {
+                    "pliron.aesdeclast"
+                } else {
+                    "pliron.aesdec"
+                };
+                let stub = self.cx.llvm_intrinsic_stub(helper);
+                let one = rustc_abi::Align::ONE;
+                let sz = rustc_abi::Size::from_bytes(bytes);
+                let sa = self.alloca(sz, one);
+                let sk = self.alloca(sz, one);
+                let so = self.alloca(sz, one);
+                self.store(a(0), sa, one);
+                self.store(a(1), sk, one);
+                let void = self.type_void();
+                for off in (0..bytes).step_by(16) {
+                    let o = self.const_usize(off);
+                    let pa = self.inbounds_ptradd(sa, o);
+                    let pk = self.inbounds_ptradd(sk, o);
+                    let po = self.inbounds_ptradd(so, o);
+                    self.call_sym(&stub, void, &[pa, pk, po]);
+                }
+                Some(self.load(ret, so, one))
+            }
+            "llvm.x86.aesni.aesimc" => {
+                let stub = self.cx.llvm_intrinsic_stub("pliron.aesimc");
+                let one = rustc_abi::Align::ONE;
+                let sz = rustc_abi::Size::from_bytes(16);
+                let si = self.alloca(sz, one);
+                let so = self.alloca(sz, one);
+                self.store(a(0), si, one);
+                let void = self.type_void();
+                self.call_sym(&stub, void, &[si, so]);
+                Some(self.load(ret, so, one))
+            }
+            "llvm.x86.aesni.aeskeygenassist" => {
+                let stub = self.cx.llvm_intrinsic_stub("pliron.aeskeygenassist0");
+                let one = rustc_abi::Align::ONE;
+                let sz = rustc_abi::Size::from_bytes(16);
+                let si = self.alloca(sz, one);
+                let so = self.alloca(sz, one);
+                self.store(a(0), si, one);
+                let void = self.type_void();
+                self.call_sym(&stub, void, &[si, so]);
+                let i32t = self.type_i32();
+                let rcon = self.zext(a(1), i32t);
+                for off in [4u64, 12u64] {
+                    let o = self.const_usize(off);
+                    let p = self.inbounds_ptradd(so, o);
+                    let w = self.load(i32t, p, one);
+                    let xw = self.xor(w, rcon);
+                    self.store(xw, p, one);
+                }
+                Some(self.load(ret, so, one))
+            }
+            "llvm.x86.addcarry.64" | "llvm.x86.subborrow.64" => {
+                let is_sub = name.contains("subborrow");
+                let (i8t, i64t, i128t) = (self.type_i8(), self.type_i64(), self.type_i128());
+                let cin_nz = self.nonzero(a(0));
+                let cin = self.zext(cin_nz, i128t);
+                let av = self.zext(a(1), i128t);
+                let bv = self.zext(a(2), i128t);
+                let res128 = if is_sub {
+                    let t = self.sub(av, bv);
+                    self.sub(t, cin)
+                } else {
+                    let t = self.add(av, bv);
+                    self.add(t, cin)
+                };
+                let sum = self.trunc(res128, i64t);
+                let sh64 = self.const_uint_big(i128t, 64);
+                let hi = self.lshr(res128, sh64);
+                let hi8 = self.trunc(hi, i8t);
+                let one8 = self.const_u8(1);
+                let cout = self.and(hi8, one8);
+                let out_layout = self.layout_of(ret_rty);
+                let (f0, f1) = if out_layout.fields.offset(0) <= out_layout.fields.offset(1) {
+                    (cout, sum)
+                } else {
+                    (sum, cout)
+                };
+                let agg = self.const_undef(ret);
+                let agg = self.insert_value(agg, f0, 0);
+                let agg = self.insert_value(agg, f1, 1);
+                Some(agg)
+            }
+            "llvm.x86.avx512.vpmadd52l.uq.256"
+            | "llvm.x86.avx512.vpmadd52h.uq.256"
+            | "llvm.x86.avx512.vpmadd52l.uq.512"
+            | "llvm.x86.avx512.vpmadd52h.uq.512" => {
+                let is_hi = name.contains("vpmadd52h");
+                let (i64t, i128t) = (self.type_i64(), self.type_i128());
+                let mask52 = self.const_uint_big(i128t, (1u128 << 52) - 1);
+                let sh52 = self.const_uint_big(i128t, 52);
+                let zs = self.arg_lanes(&args[0]);
+                let xs = self.arg_lanes(&args[1]);
+                let ys = self.arg_lanes(&args[2]);
+                let mut out = Vec::with_capacity(zs.len());
+                for ((z, x), y) in zs.into_iter().zip(xs).zip(ys) {
+                    let xz = self.zext(x, i128t);
+                    let yz = self.zext(y, i128t);
+                    let xl = self.and(xz, mask52);
+                    let yl = self.and(yz, mask52);
+                    let prod = self.mul(xl, yl);
+                    let part = if is_hi { self.lshr(prod, sh52) } else { prod };
+                    let masked = self.and(part, mask52);
+                    let addend = self.trunc(masked, i64t);
+                    out.push(self.add(z, addend));
+                }
+                Some(self.build_vec(ret, out))
+            }
             _ => None,
         }
     }

@@ -31,6 +31,7 @@ fn main() {
     clmul();
     fcmp();
     minmax_prefetch();
+    x86_crypto_simd();
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -299,4 +300,74 @@ fn main() {
         println!("crc32 ok");
     }
     neon_stubs();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_crypto_simd() {
+    use std::arch::x86_64::*;
+    if is_x86_feature_detected!("sse3") {
+        #[target_feature(enable = "sse3")]
+        unsafe fn f() {
+            let buf: [u8; 20] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(1));
+            let v: [u8; 16] = core::mem::transmute(_mm_lddqu_si128(buf.as_ptr().add(3).cast()));
+            assert_eq!(&v[..], &buf[3..19]);
+            let a = _mm_setr_epi16(-32768, 32767, -1000, 12345, 0, -1, 20000, -20000);
+            let b = _mm_setr_epi16(-32768, 32767, 2000, -23456, 55, -1, 30000, 30000);
+            let hw: [i16; 8] = core::mem::transmute(_mm_mulhi_epi16(a, b));
+            assert_eq!(hw, [16384, 16383, -31, -4419, 0, 0, 9155, -9156]);
+            let huw: [u16; 8] = core::mem::transmute(_mm_mulhi_epu16(a, b));
+            assert_eq!(huw, [16384, 16383, 1969, 7926, 0, 65534, 9155, 20844]);
+            let swb: [i8; 16] = core::mem::transmute(_mm_packs_epi16(a, b));
+            assert_eq!(swb, [-128, 127, -128, 127, 0, -1, 127, -128, -128, 127, 127, -128, 55, -1, 127, 127]);
+        }
+        unsafe { f(); }
+    }
+    if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn f() {
+            let buf: [u8; 40] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+            let v: [u8; 32] = core::mem::transmute(_mm256_lddqu_si256(buf.as_ptr().add(5).cast()));
+            assert_eq!(&v[..], &buf[5..37]);
+            let d0 = _mm256_setr_epi32(-100000, -32768, 0, 32767, 100000, -1, 65535, 70000);
+            let d1 = _mm256_setr_epi32(5, -5, 40000, -40000, 123, -123, 32768, -32769);
+            let sdw: [i16; 16] = core::mem::transmute(_mm256_packs_epi32(d0, d1));
+            assert_eq!(sdw, [-32768, -32768, 0, 32767, 5, -5, 32767, -32768, 32767, -1, 32767, 32767, 123, -123, 32767, -32768]);
+            let vals = _mm256_setr_epi32(10, 20, 30, 40, 50, 60, 70, 80);
+            let idxs = _mm256_setr_epi32(7, 0, 5, 2, 11, 8, 3, 6);
+            let perm: [i32; 8] = core::mem::transmute(_mm256_permutevar8x32_epi32(vals, idxs));
+            assert_eq!(perm, [80, 10, 60, 30, 40, 10, 40, 70]);
+            let sh = _mm256_setr_epi32(0, 1, 7, 31, 32, 100, 4, 16);
+            let sll: [u32; 8] = core::mem::transmute(_mm256_sllv_epi32(vals, sh));
+            assert_eq!(sll, [10, 40, 3840, 0, 0, 0, 1120, 5242880]);
+            let srl: [u32; 8] = core::mem::transmute(_mm256_srlv_epi32(vals, sh));
+            assert_eq!(srl, [10, 10, 0, 0, 0, 0, 4, 0]);
+        }
+        unsafe { f(); }
+    }
+    if is_x86_feature_detected!("aes") {
+        #[target_feature(enable = "aes")]
+        unsafe fn f() {
+            let st = _mm_setr_epi32(0x3243f6a8_u32 as i32, 0x885a308d_u32 as i32, 0x313198a2_u32 as i32, 0xe0370734_u32 as i32);
+            let rk = _mm_setr_epi32(0x2b7e1516_u32 as i32, 0x28aed2a6_u32 as i32, 0xabf71588_u32 as i32, 0x09cf4f3c_u32 as i32);
+            let kga: [u8; 16] = core::mem::transmute(_mm_aeskeygenassist_si128(rk, 0x01));
+            assert_eq!(kga, [0x24, 0xb5, 0xe4, 0x34, 0xb4, 0xe4, 0x34, 0x24, 0xeb, 0x84, 0x8a, 0x01, 0x85, 0x8a, 0x01, 0xeb]);
+            let enc = _mm_aesenc_si128(st, rk);
+            let encl = _mm_aesenclast_si128(enc, rk);
+            let imc = _mm_aesimc_si128(rk);
+            let dec = _mm_aesdec_si128(encl, imc);
+            let decl = _mm_aesdeclast_si128(dec, rk);
+            assert_eq!(core::mem::transmute::<__m128i, [u8; 16]>(enc), [0xa3, 0x6c, 0x15, 0x6c, 0x6f, 0x95, 0xff, 0x55, 0x76, 0x54, 0x6b, 0xa9, 0xb3, 0xcd, 0xa0, 0x48]);
+            assert_eq!(core::mem::transmute::<__m128i, [u8; 16]>(encl), [0x1c, 0x3f, 0x01, 0x79, 0x0e, 0xf2, 0x4e, 0x78, 0xb0, 0xa8, 0xae, 0x57, 0x51, 0x1f, 0xd9, 0xda]);
+            assert_eq!(core::mem::transmute::<__m128i, [u8; 16]>(imc), [0x7b, 0xeb, 0xbf, 0x79, 0x4d, 0xcc, 0xba, 0xc9, 0xdd, 0x97, 0x3b, 0xb0, 0x51, 0x3d, 0xd3, 0x0a]);
+            assert_eq!(core::mem::transmute::<__m128i, [u8; 16]>(dec), [0x8f, 0x3f, 0xd1, 0x47, 0x52, 0x5c, 0x16, 0x27, 0x8c, 0xd5, 0x92, 0x81, 0x1c, 0xe0, 0x54, 0x1b]);
+            assert_eq!(core::mem::transmute::<__m128i, [u8; 16]>(decl), [0x65, 0xb5, 0x0a, 0x16, 0xee, 0xf7, 0x53, 0xb9, 0x78, 0xb2, 0xa6, 0xef, 0xf8, 0xfa, 0x30, 0x1f]);
+        }
+        unsafe { f(); }
+    }
+    let mut out = 0u64;
+    let c = _addcarry_u64(1, u64::MAX, 0, &mut out);
+    assert_eq!((c, out), (1, 0));
+    let b = _subborrow_u64(0, 0, 1, &mut out);
+    assert_eq!((b, out), (1, u64::MAX));
+    println!("x86_crypto_simd ok");
 }

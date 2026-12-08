@@ -185,6 +185,42 @@ impl<'tcx> CodegenCx<'tcx> {
             "pliron.clmul64" if x86 => {
                 "    movq xmm0, rdi\n    movq xmm1, rsi\n    pclmulqdq xmm0, xmm1, 0\n    movdqu [rdx], xmm0\n    ret\n".into()
             }
+            "pliron.aesenc" if x86 && win64 => {
+                "    movdqu xmm0, [rcx]\n    movdqu xmm1, [rdx]\n    aesenc xmm0, xmm1\n    movdqu [r8], xmm0\n    ret\n".into()
+            }
+            "pliron.aesenc" if x86 => {
+                "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    aesenc xmm0, xmm1\n    movdqu [rdx], xmm0\n    ret\n".into()
+            }
+            "pliron.aesenclast" if x86 && win64 => {
+                "    movdqu xmm0, [rcx]\n    movdqu xmm1, [rdx]\n    aesenclast xmm0, xmm1\n    movdqu [r8], xmm0\n    ret\n".into()
+            }
+            "pliron.aesenclast" if x86 => {
+                "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    aesenclast xmm0, xmm1\n    movdqu [rdx], xmm0\n    ret\n".into()
+            }
+            "pliron.aesdec" if x86 && win64 => {
+                "    movdqu xmm0, [rcx]\n    movdqu xmm1, [rdx]\n    aesdec xmm0, xmm1\n    movdqu [r8], xmm0\n    ret\n".into()
+            }
+            "pliron.aesdec" if x86 => {
+                "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    aesdec xmm0, xmm1\n    movdqu [rdx], xmm0\n    ret\n".into()
+            }
+            "pliron.aesdeclast" if x86 && win64 => {
+                "    movdqu xmm0, [rcx]\n    movdqu xmm1, [rdx]\n    aesdeclast xmm0, xmm1\n    movdqu [r8], xmm0\n    ret\n".into()
+            }
+            "pliron.aesdeclast" if x86 => {
+                "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    aesdeclast xmm0, xmm1\n    movdqu [rdx], xmm0\n    ret\n".into()
+            }
+            "pliron.aesimc" if x86 && win64 => {
+                "    movdqu xmm0, [rcx]\n    aesimc xmm0, xmm0\n    movdqu [rdx], xmm0\n    ret\n".into()
+            }
+            "pliron.aesimc" if x86 => {
+                "    movdqu xmm0, [rdi]\n    aesimc xmm0, xmm0\n    movdqu [rsi], xmm0\n    ret\n".into()
+            }
+            "pliron.aeskeygenassist0" if x86 && win64 => {
+                "    movdqu xmm0, [rcx]\n    aeskeygenassist xmm0, xmm0, 0\n    movdqu [rdx], xmm0\n    ret\n".into()
+            }
+            "pliron.aeskeygenassist0" if x86 => {
+                "    movdqu xmm0, [rdi]\n    aeskeygenassist xmm0, xmm0, 0\n    movdqu [rsi], xmm0\n    ret\n".into()
+            }
             "llvm.x86.sse2.pause" if x86 => "    pause\n    ret\n".into(),
             "llvm.x86.avx.vzeroupper" if x86 => "    vzeroupper\n    ret\n".into(),
             "llvm.x86.avx.vzeroall" if x86 => "    vzeroall\n    ret\n".into(),
