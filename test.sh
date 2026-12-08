@@ -86,6 +86,13 @@ stockcfg=; [[ -n "$exe" && -z "$seh" ]] && stockcfg="--cfg pliron_stock_seh"
 t_nostd() {
   # nostd links libc directly on unix; on Windows msvcrt ships with the toolchain.
   local lc=-lc; [[ -n "$exe" ]] && lc=
+  # ELF hosts link the prebuilt core's unwind personality reference even with
+  # -Cpanic=abort. When stock rustc cannot link this direct-rustc nostd shape
+  # (x86_64-unknown-linux-gnu is one), there is no meaningful backend leg.
+  if ! rustc --edition 2024 -Cpanic=abort ${lc:+-Clink-arg=$lc} tests/nostd/main.rs -o $out/nostd-stock$exe 2> $out/nostd-stock.err; then
+    echo "nostd: skipped (stock rustc cannot link this host's prebuilt core)"
+    return 0
+  fi
   rustc $BE --edition 2024 -Cpanic=abort ${lc:+-Clink-arg=$lc} tests/nostd/main.rs -o $out/nostd$exe && $out/nostd$exe
 }
 
@@ -149,7 +156,13 @@ t_zext128() {
 t_atomic128() {
   # i128 atomics must lower natively (aarch64 ldaxp/stlxp loops or LSE
   # casp; x64 cmpxchg16b), preserve both limbs, and stay correct under
-  # contended fetch_add. AtomicU128 is still a nightly feature.
+  # contended fetch_add. AtomicU128 is still a nightly feature and std only
+  # exposes it on targets whose baseline has 128-bit atomics (not x86_64
+  # Linux). Probe stock rustc rather than keying the skip to one target name.
+  if ! rustc --edition 2021 -O tests/atomic128/main.rs -o $out/atomic128-stock$exe 2> $out/atomic128-stock.err; then
+    echo "atomic128: skipped (stock std has no 128-bit atomics on this host)"
+    return 0
+  fi
   rustc $BE --edition 2021 -O tests/atomic128/main.rs -o $out/atomic128$exe && \
     $out/atomic128$exe | diff --strip-trailing-cr - <(echo atomic128 ok) || return 1
   # LSE-capable aarch64 hosts otherwise exercise only the casp fast path for
@@ -1193,6 +1206,17 @@ t_floatminmax() {
   # the test also self-asserts the spec-determined NaN cases. Legs:
   # defaults, inline chain force-on, kill-switch (libm libcalls), -O0-ish.
   local want=6599552506581394963
+  # The zero-tie pin is stock aarch64 semantics. x86 stock uses the second
+  # operand on a tie (maxsd/minsd), so the pin is not a valid x86 oracle;
+  # skip there instead of mistaking an ISA semantic difference for a backend
+  # failure. x86 tie-second parity is a separate backend TODO.
+  rustc --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax-stock$exe || return 1
+  local stockout stockrc
+  if stockout=$($out/floatminmax-stock$exe 2>/dev/null); then stockrc=0; else stockrc=$?; fi
+  if [[ $stockrc != 0 || "$stockout" != "$want" ]]; then
+    echo "floatminmax: skipped (stock rustc has different zero-tie semantics on this host)"
+    return 0
+  fi
   rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
   PLIRON_FMINMAX=1 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \
   PLIRON_FMINMAX=0 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe && [[ "$($out/floatminmax$exe)" == $want ]] && \

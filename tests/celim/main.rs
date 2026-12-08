@@ -30,7 +30,10 @@ fn main() {
         c.args(["/c", "echo"]);
         c
     } else {
-        Command::new("/bin/echo")
+        // NixOS has /bin/sh but no /bin/echo.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "echo"]);
+        c
     };
     for j in 0..30 {
         c.env(format!("VAR_{j}"), format!("v{j}"));
