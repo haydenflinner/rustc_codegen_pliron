@@ -37,16 +37,24 @@ def batch_lock(exclusive=False):
     """Serialize checkout updates against rustlantis/wasm batches.
 
     Batches share the lock; the updater takes it exclusively while it advances
-    the checkout and rebuilds. The lock is advisory inside this lane, but every
-    long-running chain and the updater use it, so an update never replaces the
-    repo or target/debug underneath a live batch."""
+    the checkout and rebuilds. A turnstile lock makes that writer visible to
+    new readers while it waits: Linux flock does not order blocked shared and
+    exclusive waiters, and otherwise continuously overlapping batches can keep
+    the updater queued forever. The lock is advisory inside this lane, but
+    every long-running chain and the updater use it, so an update never
+    replaces the repo or target/debug underneath a live batch."""
     if os.name == "nt":
         yield
         return
     import fcntl
     os.makedirs(OUT, exist_ok=True)
-    with open(os.path.join(OUT, "batch.lock"), "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+    with open(os.path.join(OUT, "batch.lock"), "a") as f, \
+            open(os.path.join(OUT, "batch-turnstile.lock"), "a") as turnstile:
+        fcntl.flock(turnstile, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        finally:
+            fcntl.flock(turnstile, fcntl.LOCK_UN)
         try:
             yield
         finally:
