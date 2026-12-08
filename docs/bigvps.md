@@ -8,10 +8,17 @@ other lanes may be serving vite and running headless Chromium at any time.
 ## Host layout
 
 - SSH: `ssh big-vps` (non-interactive auth already configured on the mac)
-- repo: `/persist/pliron/rustc_codegen_pliron`
-- rustlantis: `/persist/pliron/rustlantis` (sibling layout expected by
-  `harness/run.py`)
-- persistent storage: `/persist`; use it for checkouts and large target dirs
+- per-lane repos: `/root/pliron-<lane>` (for example `/root/pliron-bigvps`
+  and `/root/pliron-fuzz`). Every lane owns exactly one mutable checkout;
+  never run two gates or fuzz chains in the same checkout.
+- legacy shared repo: `/persist/pliron/rustc_codegen_pliron`. This was the
+  first proof-of-concept checkout and is now a reference, not a workspace.
+- rustlantis: `/root/rustlantis`, pinned at `dba16ba`. This is shared as a
+  read-only generator installation (the binary reads `config.toml` from its
+  own root); a lane that needs to modify or rebuild rustlantis must copy it
+  first. `harness/run.py` finds it as the sibling of `/root/pliron-<lane>`.
+- persistent storage: `/persist`; large scratch may live there, but pliron
+  working checkouts can use `/root` because both filesystems have ample space.
 - shared nix artifact cache: `/persist/cache` (used by other lanes too; do not
   reorganize or garbage-collect it unilaterally)
 
@@ -56,11 +63,9 @@ Generic glibc rustup binaries are not needed and are not part of this solution.
 
 ```sh
 ssh big-vps
-mkdir -p /persist/pliron
-cd /persist/pliron
-git clone https://github.com/haydenflinner/rustc_codegen_pliron.git
-cd rustc_codegen_pliron
-git checkout bigvps-setup   # or main once merged
+git clone https://github.com/haydenflinner/rustc_codegen_pliron.git /root/pliron-<lane>
+cd /root/pliron-<lane>
+git checkout main
 
 # Build and smoke-test the backend.
 nix develop --command cargo build
@@ -75,19 +80,24 @@ nix develop --command sh -c '
 
 Expected output includes `bigvps-ok`.
 
-For fuzz regression seeds, clone and build rustlantis as the repo sibling. Use
-the pre-generic-`fma` revision: the pinned nightly knows `fmaf64`/`fmaf32`,
-not the later generic `core::intrinsics::fma` spelling.
+For fuzz regression seeds, install rustlantis as `/root/rustlantis`, the
+shared read-only generator sibling of the per-lane checkouts. Use the
+pre-generic-`fma` revision: the pinned nightly knows `fmaf64`/`fmaf32`, not
+the later generic `core::intrinsics::fma` spelling.
 
 ```sh
-cd /persist/pliron
+cd /root
 git clone https://github.com/cbeuw/rustlantis.git
 cd rustlantis
 git checkout dba16ba
 cp config.toml.example config.toml
-cd /persist/pliron/rustc_codegen_pliron
-nix develop --command sh -c 'cd /persist/pliron/rustlantis && cargo build --release --bin generate'
+cd /root/pliron-<lane>
+nix develop --command sh -c 'cd /root/rustlantis && cargo build --release --bin generate'
 ```
+
+Do not rebuild this shared installation after it exists. If a lane needs a
+different rustlantis revision or patchset, copy `/root/rustlantis` into that
+lane's own area and set `PLIRON_FUZZ_GENERATOR` to the copy's binary.
 
 ## Running a gate from the mac
 
@@ -95,12 +105,17 @@ Push the branch first, then update the remote checkout and run the gate:
 
 ```sh
 git push origin <branch>
-ssh big-vps 'cd /persist/pliron/rustc_codegen_pliron &&
+ssh big-vps 'cd /root/pliron-bigvps &&
   git fetch origin &&
   git checkout <branch> &&
   git reset --hard origin/<branch> &&
-  nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2"'
+  flock /root/pliron-bigvps.gate.lock \
+    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2"'
 ```
+
+Substitute the lane's own checkout and lock path for `/root/pliron-bigvps`.
+The lock serializes accidental duplicate invocations within one lane; it is
+not a substitute for giving each lane its own checkout.
 
 `PLIRON_FUZZ_JOBS=2` matters: gate `--jobs` bounds the number of gate legs,
 but the fuzz runner has its own default of up to eight compile workers.
@@ -108,20 +123,73 @@ but the fuzz runner has its own default of up to eight compile workers.
 Gate logs and the machine-readable summary stay on the server:
 
 ```sh
-ssh big-vps 'cat /persist/pliron/rustc_codegen_pliron/target/gate/summary.json'
-scp -r big-vps:/persist/pliron/rustc_codegen_pliron/target/gate ./target/gate-bigvps
+ssh big-vps 'cat /root/pliron-bigvps/target/gate/summary.json'
+scp -r big-vps:/root/pliron-bigvps/target/gate ./target/gate-bigvps
 ```
 
 On a fresh checkout, record the small smoke/std corpora once:
 
 ```sh
-ssh big-vps 'cd /persist/pliron/rustc_codegen_pliron &&
-  nix develop --command sh -c "nice -n 10 python3 harness/gate.py --jobs 2 --record"'
+ssh big-vps 'cd /root/pliron-bigvps &&
+  flock /root/pliron-bigvps.gate.lock \
+    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2 --record"'
 ```
 
 Subsequent gates do not need `--record` unless the corpora should be refreshed.
 The larger `clcg` corpus is not recorded by default; record it explicitly with
 `harness/corpus.sh clcg` if that coverage is wanted.
+
+## Shared-host workflow frictions
+
+The first validation attempt proved why checkout sharing is disallowed: two
+ssh-driven gates overlapped for about a minute in
+`/persist/pliron/rustc_codegen_pliron`. The second run recreated
+`target/gate`, deleting the first run's `unit.log`; the first then recorded a
+false-looking unit failure whose log could not even be inspected. Treat any
+result from that shared checkout during the transition as a smoke signal only.
+A validation of record must be a clean run in the lane's own `/root/pliron-*`
+checkout, started after no other gate or fuzz runner is using that checkout.
+
+Per-lane checkouts trade bootstrap cost for isolation: a cold backend build is
+about 6 minutes on a quiet box and took 12m53s in the clean fuzz-lane checkout
+while co-tenant load was mostly in the high 20s and 30s, and a long-lived
+target directory can grow to tens of GiB. Disk is ample; CPU-time and memory
+bandwidth are the real cost. Do not copy the proof-of-concept checkout's
+37GiB target directory as a shortcut.
+
+A second migration gap: the fuzzchain memory/swap backstop in
+`harness/memguard.py` is currently macOS-only (`memory_pressure` and
+`sysctl vm.swapusage`). On Linux it still enforces disk and load limits, but
+memory and swap pressure checks are no-ops. big-vps has 62GB RAM and no swap,
+so this is not a blocker for a first fixed-seed chain, but chain migration
+should either add a `/proc/meminfo` implementation or consciously accept the
+weaker guard.
+
+## Running fuzz chains
+
+Fuzz chains belong in the fuzz lane's own checkout, normally
+`/root/pliron-fuzz`. Keep them niced, bounded to two compile workers, and
+under that lane's lock. One rustlantis chain launcher looks like:
+
+```sh
+ssh big-vps 'cd /root/pliron-fuzz &&
+  mkdir -p target/fuzzchain &&
+  nohup flock /root/pliron-fuzz.chain.lock \
+    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/fuzzchain.py rustlantis --label x86-main --start 20000 --jobs 2" \
+    >> target/fuzzchain/x86-main.log 2>&1 < /dev/null &'
+```
+
+Chain state, copied results, backend snapshots and failure artifacts remain
+under `/root/pliron-fuzz/target/fuzzchain/`; the log is
+`target/fuzzchain/x86-main.log`. The chain advances a seed window at a time
+and stops on the first failing batch. Use a new label rather than mutating
+an old chain's state file. Before starting one, check `ps` for an existing
+`fuzzchain.py` in the same checkout and inspect `uptime`; the lock prevents
+exact duplicates but does not make an already overloaded box fast.
+
+The same pattern applies to `harness/fuzzchain.py wasm`, but migrate
+rustlantis first: it is the simpler chain operationally, while wasm seeds
+rebuild/link more often and produce larger artifacts.
 
 ## x86_64-linux divergences
 
@@ -156,7 +224,10 @@ These are real host/toolchain divergences, not backend passes to fake:
   `dba16ba` checkout described above; do not casually update it.
 - rustlantis compile timeouts can be co-tenancy artifacts. The regression
   seed 3938 timeout observed here happened while machine load was above 35;
-  the same seed passed when run uninterrupted. Treat a lone timeout under
+  the same seed passed when run uninterrupted. During the first per-lane
+  validation, load reached the 60-78 range and individual niced rustc
+  processes received only about 20% of a CPU, so a 300s wall-clock compile
+  timeout was only about 60 CPU-seconds of work. Treat a lone timeout under
   extreme load as infrastructure noise and rerun it before investigating the
   backend.
 
@@ -171,8 +242,9 @@ These are real host/toolchain divergences, not backend passes to fake:
 4. Nix store/cache writes can be large on first use. A `nix copy` process
    writing `/persist/cache` may be another lane or the post-build hook; do not
    kill it just because it is using CPU.
-5. Keep large scratch data under `/persist/pliron` or the repo `target/`, not
-   `/tmp` or the small root home.
+5. Keep large scratch data under the lane checkout's `target/` or `/persist`,
+   not `/tmp`. `/root/pliron-*` checkouts are themselves fine: the root
+   filesystem has ample space.
 6. Do not hide failures in expectations. If a failure is co-tenant noise,
    rerun and say so; if it is an arch/backend divergence, document it here or
    in the test/expectation that records it.
@@ -189,3 +261,14 @@ during the run was roughly 15-23 from co-tenants plus the gate itself, so
 676s is a realistic shared-box warm-gate cost rather than a quiet-machine
 lower bound. A standalone fuzz regression rerun with the same settings was
 green in 418.9s.
+
+The first clean per-lane validation of a real migration branch ran in
+`/root/pliron-fuzz` at `4a9c164f` with `PLIRON_FUZZ_JOBS=2 nice -n 10
+python3 harness/gate.py --full --jobs 2 --record`: 156/156 jobs passed in
+3378.2s (56.3 minutes) while other lanes drove load into the 60-78 range.
+That wall-time includes a cold 773.3s build, cold 753.1s unit-test binary
+compilation/execution, corpus recording, the full wasm sysroot leg (1198.6s)
+and fuzz regression (1492.9s). Treat it as proof of correctness under extreme
+co-tenancy, not as the steady-state gate cost: a warm default gate remains
+about 11 minutes, and a warm `--full` gate should be substantially cheaper
+than this cold first run.
