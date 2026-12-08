@@ -86,6 +86,7 @@ IGNORED = frozenset({
     "PLIRON_TRACE_FILE",        # trace-event sink (pliron-cfg trace/mark)
     "PLIRON_STATS",             # pliron::stats target, egraph stats line
     "PLIRON_TIMING",            # pliron::timing target, Cranelift pass timer
+    "PLIRON_TIMING_CPU",        # thread-CPU form of the step timer
     "PLIRON_VERSION",           # prints the source revision
     "PLIRON_MCPROF",            # memcache counters
     "PLIRON_CACHE_LOG",         # step-cache log
