@@ -136,10 +136,55 @@ directly asks Cargo to resolve the unpackaged `syn-test-suite` dev-dependency.
 `harness/ctime.py` already knows the correct direct-rustc dependency setup;
 that should be reused rather than treating the Cargo failure as a syn result.
 
+## Direct ctime-input measurements (end-of-lane frozen state)
+
+The dead lane's last uncommitted edit was a coherent measurement harness,
+`harness/repart_inputs.py`, plus the matching direct-output rlib fallback in
+`harness/repart_survival.py`. It reuses `harness/ctime.py`'s direct-rustc
+input setup, so syn no longer goes through Cargo's unpackaged
+`syn-test-suite` resolution path. The harness had already run successfully
+before the lane froze; these are its frozen `target/repart-direct-*.out`
+results, preserved here before the worktree was retired.
+
+Eight CGUs, release rlibs, byte counts only:
+
+| input | mode | text | object bytes | duplicate strong |
+|---|---|---:|---:|---:|
+| kernels | identity | 41,868 | 114,776 | 0 |
+| kernels | repart | 47,312 (**+5,444 / +13.00%**) | 169,512 | 0 |
+| syn | identity | 722,896 | 1,978,056 | 0 |
+| syn | repart | 701,960 (**-20,936 / -2.90%**) | 2,292,488 | 0 |
+
+The frozen invocation was not recorded. `repart_inputs.py` clears all
+inherited `PLIRON_*` variables and only applies `--env` arguments, while its
+default is plain `PLIRON_REPART=1`; no small non-glue elected homes appear in
+either item dump, so `PLIRON_REPART_COSTHOMES` had no visible effect in these
+two runs whether or not it was passed. Treat these as baseline-repartition
+evidence, not as a verdict on the cost-home rule.
+
+Read honestly, the first direct-input matrix is mixed and mostly negative:
+syn's text shrinks by 2.90%, but its object bytes grow by 314,432; kernels
+grow in both text (+13.00%) and object bytes (+54,736). The ownership
+invariant held (`duplicate-strong=0` in every mode). Calibration still says
+MIR size is not a cost model: live-row Pearson is 0.574/0.668 for
+kernels/syn repartitioned, but most copies still vanish and survival remains
+the first-order term. The kernels regression is the clearest evidence that
+the current movement rule is not ready for enablement.
+
+Validation commands:
+
+```sh
+python3 harness/repart_inputs.py --input kernels --modes identity,on \
+  --codegen-units 8 --prefix target/repart-direct-kernels
+python3 harness/repart_inputs.py --input syn --modes identity,on \
+  --codegen-units 8 --prefix target/repart-direct-syn
+```
+
 ## Next estimator work
 
-1. Validate the same features on syn/kernels using the `ctime.py` input
-   setup; regex+memchr are not enough for a default flip.
+1. Syn/kernels now have baseline direct-input measurements above: regex+memchr
+   are no longer the only inputs, but the mixed/negative result means the
+   cost model still needs feature-level validation before any default flip.
 2. Add pre-opt IR op counts per ordinary repartitioned occurrence. MIR shape
    got the first structural classes, but conditional bytes for large direct
    survivors are still coarse.

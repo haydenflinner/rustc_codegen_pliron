@@ -34,7 +34,10 @@ def estimate(r):
 def load_mode(crate, prefix, mode):
     td = os.path.abspath(prefix + '-' + mode)
     rows = repart_size.parse_plan(td + '-build.log')
-    m = repart_size.measure(repart_size.rlib_for(crate, td),
+    rlib = os.path.join(td, 'lib' + os.path.basename(crate).replace('-', '_') + '.rlib')
+    if not os.path.exists(rlib):
+        rlib = repart_size.rlib_for(crate, td)
+    m = repart_size.measure(rlib,
         repart_size.llvm_tool('llvm-ar'), repart_size.llvm_tool('llvm-objdump'),
         repart_size.llvm_tool('llvm-nm'))
     slots = {r['slot'] for r in rows}
