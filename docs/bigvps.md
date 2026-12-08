@@ -157,39 +157,48 @@ target directory can grow to tens of GiB. Disk is ample; CPU-time and memory
 bandwidth are the real cost. Do not copy the proof-of-concept checkout's
 37GiB target directory as a shortcut.
 
-A second migration gap: the fuzzchain memory/swap backstop in
-`harness/memguard.py` is currently macOS-only (`memory_pressure` and
-`sysctl vm.swapusage`). On Linux it still enforces disk and load limits, but
-memory and swap pressure checks are no-ops. big-vps has 62GB RAM and no swap,
-so this is not a blocker for a first fixed-seed chain, but chain migration
-should either add a `/proc/meminfo` implementation or consciously accept the
-weaker guard.
+The fuzzchain memory/swap backstop in `harness/memguard.py` reads macOS
+`memory_pressure`/`sysctl vm.swapusage` on the mac and Linux `/proc/meminfo`
+on big-vps. Linux memory pressure is `MemAvailable / MemTotal`; zero total
+swap means there is no swap constraint, not artificial pressure. Run chains
+with `--min-memfree 10` there so they stand down before a co-tenant workload
+or the chains themselves push the host toward the OOM killer.
 
 ## Running fuzz chains
 
 Fuzz chains belong in the fuzz lane's own checkout, normally
 `/root/pliron-fuzz`. Keep them niced, bounded to two compile workers, and
-under that lane's lock. One rustlantis chain launcher looks like:
+memory-guarded. The fleet launcher starts the updater, the native and eqedge
+rustlantis chains, the wasm chain, and rafuzz, each with its own lock and log:
 
 ```sh
-ssh big-vps 'cd /root/pliron-fuzz &&
-  mkdir -p target/fuzzchain &&
-  nohup flock /root/pliron-fuzz.chain.lock \
-    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/fuzzchain.py rustlantis --label x86-main --start 20000 --jobs 2" \
-    >> target/fuzzchain/x86-main.log 2>&1 < /dev/null &'
+ssh big-vps 'cd /root/pliron-fuzz && bash harness/fuzzfleet.sh start'
 ```
 
-Chain state, copied results, backend snapshots and failure artifacts remain
-under `/root/pliron-fuzz/target/fuzzchain/`; the log is
-`target/fuzzchain/x86-main.log`. The chain advances a seed window at a time
-and stops on the first failing batch. Use a new label rather than mutating
-an old chain's state file. Before starting one, check `ps` for an existing
-`fuzzchain.py` in the same checkout and inspect `uptime`; the lock prevents
-exact duplicates but does not make an already overloaded box fast.
+Do not start a second fleet in the same checkout. `flock -n` makes duplicate
+services fail into their own log rather than queue behind the live one. Chain
+state, copied results, backend snapshots, service PID files and failure
+artifacts remain under `/root/pliron-fuzz/target/fuzzchain/`; rafuzz state is
+under `target/rafuzz/`. Inspect the fleet with:
 
-The same pattern applies to `harness/fuzzchain.py wasm`, but migrate
-rustlantis first: it is the simpler chain operationally, while wasm seeds
-rebuild/link more often and produce larger artifacts.
+```sh
+ssh big-vps 'cd /root/pliron-fuzz && bash harness/fuzzfleet.sh status'
+```
+
+`harness/fuzzupdate.py` is the update discipline. It polls `origin/main`,
+takes `target/fuzzchain/batch.lock` exclusively so rustlantis/wasm batches are
+not running, fast-forwards the checkout, rebuilds `rustc_codegen_pliron` and
+`clif-check`, and records `target/fuzzchain/updater.json`. The chains snapshot
+the backend only inside the shared batch lock; when they see the new HEAD at a
+boundary they exit 75 and `harness/fuzzservice.sh` restarts them with the new
+harness. rafuzz uses snapshotted binaries, drains its small running jobs, then
+restarts the same way.
+
+The chains stop on the first failing batch. Use a new label rather than
+mutating an old chain's state file when intentionally restarting coverage.
+Treat rustlantis compile timeouts under extreme co-tenant load as noise until
+rerun, per the divergence notes below, but do not erase or restart a state
+marked `failed` without triaging it.
 
 ## x86_64-linux divergences
 
