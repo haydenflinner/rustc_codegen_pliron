@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
-#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -1007,6 +1007,32 @@ t_xcgulink() {
     ld -r "$d/depobj/$member" "$d"/appobj/*.o -o "$d/linked.o" >"$d/ld.log" 2>&1 || { cat "$d/ld.log" >&2; return 1; }
   fi
   PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcgulink/main.rs --extern dep="$d/libdep.rlib" -o "$d/xcgulink$exe" && "$d/xcgulink$exe"
+}
+
+t_repart() {
+  # PLIRON_REPART seam proof: backend-owned root assignment must actually
+  # move roots, still run the cross-CGU copy program correctly, and preserve
+  # the xcgulink archive-link oracle (no downstream hidden-external copy of
+  # a dependency's canonical symbol). The trace line is the movement oracle;
+  # the link itself is the duplicate-symbol oracle.
+  local d=$out/repart
+  rm -rf "$d"; mkdir -p "$d"
+  PLIRON_REPART=1 PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcguhome/main.rs -o "$d/xcguhome$exe" 2>"$d/trace.log" || return 1
+  "$d/xcguhome$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
+  grep -Eq 'repart: [1-9][0-9]*/[0-9]+ movable roots reassigned' "$d/trace.log" || { echo "repart: no movable roots reassigned" >&2; return 1; }
+  # Object-level ownership oracle: hidden-external homes are still global to
+  # the static linker, so no strong uppercase binding may repeat across the
+  # slot objects. Weak/ODR symbols keep upstream's mergeable semantics.
+  mkdir -p "$d/obj"
+  PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/obj" tests/xcguhome/main.rs 2>"$d/objbuild.log" || return 1
+  local dupbind
+  dupbind=$("$llvmnm" -A --defined-only "$d/obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
+  [[ -z "$dupbind" ]] || { echo "repart: duplicate strong object binding: $dupbind" >&2; return 1; }
+  # ABI-rewrite coverage across a repartitioned multi-CGU build: sroa's
+  # pinned/extent shapes are the regression corpus for the stage2 CallInfo
+  # desync class, here with cross-slot copies and elected homes enabled.
+  PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa$exe" && "$d/sroa$exe" >/dev/null || return 1
+  (export PLIRON_REPART=1; t_xcgulink)
 }
 
 t_selmul() {
@@ -2423,6 +2449,7 @@ want xcgurot && t_xcgurot
 want xcgufnptr && t_xcgufnptr
 want xcguhome && t_xcguhome
 want xcgulink && t_xcgulink
+want repart && t_repart
 want selmul && t_selmul
 want elabloops && t_elabloops
 want ehlivein && t_ehlivein

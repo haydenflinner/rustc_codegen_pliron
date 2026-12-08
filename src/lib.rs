@@ -37,6 +37,7 @@ mod context;
 mod intrinsic;
 mod lto;
 mod simd;
+mod repart;
 mod target;
 mod type_of;
 mod types;
@@ -1633,10 +1634,12 @@ fn module_codegen(
             cx.st.borrow_mut().asm.push_str(&t);
         }
     }
-    let mono_items = cgu.items_in_deterministic_order(tcx);
+    let mono_items = repart::items(tcx, cgu);
+    repart::dump(tcx);
     let mut extra = if tcx.sess.opts.optimize != OptLevel::No
         && pass_enabled("PLIRON_XCGU")
         && !crate::env_set("PLIRON_HOT")
+        && !repart::active(tcx)
     {
         xcgu_share::copies(tcx, cgu)
     } else {
@@ -1655,7 +1658,7 @@ fn module_codegen(
     // pliron-wasm-ld, untested here.
     let home_mode = env_get("PLIRON_XCGU_HOME")
         .filter(|_| !extra.is_empty() && !tcx.sess.target.is_like_wasm);
-    let mono_home = env_get("PLIRON_XCGU_HOME") == Some("mono")
+    let mono_home = (env_get("PLIRON_XCGU_HOME") == Some("mono") || repart::active(tcx))
         && !tcx.sess.target.is_like_wasm;
     // `=skip`: don't make degraded copies whose home is linkable at all, so
     // the inliner never inlines a body whose callees are calls here and the
@@ -1733,14 +1736,19 @@ fn module_codegen(
             if let rustc_middle::mono::MonoItem::Fn(inst) = mono_item {
                 let sym = tcx.symbol_name(inst).name.to_string();
                 cx.st.borrow_mut().xcgu_copies.insert(sym.clone());
-                // `PLIRON_XCGU_HOME=mono`: this CGU isn't the elected
-                // owner — suppress the `promoted` flip on its own decl
-                // (`xcgu_extra`) and send the body back to an import of
-                // the owner's def after inlining (`xcgu_home`).
-                if mono_home && data.inlined
-                    && xcgu::inlined_home(tcx).get(sym.as_str())
-                        .is_some_and(|owner| owner != cgu_name.as_str())
-                {
+                // Non-owner copies may go back to an import of the owner's
+                // definition after inlining (`xcgu_home`). In the legacy path
+                // `xcgu_extra` also suppresses the predefine-time promotion
+                // flip; in repart mode the plan wrote final linkage already
+                // and these sets are only copy-role metadata for the IR passes.
+                let nonowner_copy = if repart::active(tcx) {
+                    repart::home_copy(tcx, cgu_name.as_str(), sym.as_str())
+                } else {
+                    mono_home && data.inlined
+                        && xcgu::inlined_home(tcx).get(sym.as_str())
+                            .is_some_and(|owner| owner != cgu_name.as_str())
+                };
+                if nonowner_copy {
                     cx.st.borrow_mut().xcgu_extra.insert(sym.clone());
                     cx.st.borrow_mut().xcgu_home.insert(sym);
                 }

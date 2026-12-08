@@ -184,7 +184,7 @@ fn coldpath_free() -> bool {
     *N.get_or_init(|| crate::env_is("PLIRON_XCGU_COLDPATH", "1"))
 }
 
-fn used<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Option<&'tcx [Spanned<MonoItem<'tcx>>]> {
+pub(crate) fn used<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Option<&'tcx [Spanned<MonoItem<'tcx>>]> {
     tcx.items_of_instance((inst, CollectionMode::UsedItems))
         .ok()
         .map(|(u, _)| u)
@@ -201,7 +201,7 @@ fn used<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Option<&'tcx [Spanned<
 /// `codegen_intrinsic_call` lowers to `llvm.fshl`/`llvm.fshr` at every
 /// callsite — without the exemption `std::intrinsics::rotate_left` inside
 /// SipHash makes `hash_one`'s copy closure uncoverable.
-fn needs_body<'tcx>(tcx: TyCtxt<'tcx>, m: &MonoItem<'tcx>) -> bool {
+pub(crate) fn needs_body<'tcx>(tcx: TyCtxt<'tcx>, m: &MonoItem<'tcx>) -> bool {
     let MonoItem::Fn(inst) = m else {
         return true;
     };
@@ -458,6 +458,9 @@ fn bitset_remove(bits: &mut [u64], id: u32) {
 /// were internal to one CGU, and pulldown's `HtmlWriter::run` called it
 /// at 30 sites. Computed once per crate.
 pub fn promoted<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
+    if crate::repart::active(tcx) {
+        return crate::repart::promoted(tcx);
+    }
     static P: std::sync::OnceLock<FxHashSet<String>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         let mut out = dep_promoted(tcx).clone();
@@ -523,6 +526,9 @@ pub fn promoted<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
 /// (`promoted`) while the other partitions' copies, suppressed in
 /// `xcgu_extra`, become `Import`s in `home_copies`.
 pub fn inlined_home<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashMap<String, String> {
+    if crate::repart::active(tcx) {
+        return crate::repart::inlined_home(tcx);
+    }
     static M: std::sync::OnceLock<FxHashMap<String, String>> = std::sync::OnceLock::new();
     M.get_or_init(|| {
         let parts = tcx.collect_and_partition_mono_items(()).codegen_units;
@@ -735,6 +741,9 @@ fn dep_promoted<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
 /// not `Internal` (or promoted to hidden-external). A copy of one that
 /// inlining left called can go back to calling the home definition.
 pub fn home_linkable<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
+    if crate::repart::active(tcx) {
+        return crate::repart::home_linkable(tcx);
+    }
     static H: std::sync::OnceLock<FxHashSet<String>> = std::sync::OnceLock::new();
     H.get_or_init(|| {
         let parts = tcx.collect_and_partition_mono_items(()).codegen_units;

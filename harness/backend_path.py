@@ -94,6 +94,7 @@ IGNORED = frozenset({
     "PLIRON_OPT_BISECT_DEBUG",  # names bisect units (PLIRON_OPT_BISECT itself is in the key)
     "PLIRON_OPT_FNS_LOG",       # lists selected functions (PLIRON_OPT_FNS itself is in the key)
     "PLIRON_MEM_MARK",          # footprint marks
+    "PLIRON_REPART_DUMP",       # repartition slot census (PLIRON_REPART itself is in the key)
 })
 # Deliberately NOT ignored although they do not change code when they pass:
 # checkers (`PLIRON_VERIFY`, `PLIRON_DIFFCHECK*`, `PLIRON_RA_CHECK`,
