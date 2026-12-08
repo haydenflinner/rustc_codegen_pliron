@@ -242,8 +242,9 @@ These are real host/toolchain divergences, not backend passes to fake:
 4. Nix store/cache writes can be large on first use. A `nix copy` process
    writing `/persist/cache` may be another lane or the post-build hook; do not
    kill it just because it is using CPU.
-5. Keep large scratch data under `/persist/pliron` or the repo `target/`, not
-   `/tmp` or the small root home.
+5. Keep large scratch data under the lane checkout's `target/` or `/persist`,
+   not `/tmp`. `/root/pliron-*` checkouts are themselves fine: the root
+   filesystem has ample space.
 6. Do not hide failures in expectations. If a failure is co-tenant noise,
    rerun and say so; if it is an arch/backend divergence, document it here or
    in the test/expectation that records it.
@@ -260,3 +261,14 @@ during the run was roughly 15-23 from co-tenants plus the gate itself, so
 676s is a realistic shared-box warm-gate cost rather than a quiet-machine
 lower bound. A standalone fuzz regression rerun with the same settings was
 green in 418.9s.
+
+The first clean per-lane validation of a real migration branch ran in
+`/root/pliron-fuzz` at `4a9c164f` with `PLIRON_FUZZ_JOBS=2 nice -n 10
+python3 harness/gate.py --full --jobs 2 --record`: 156/156 jobs passed in
+3378.2s (56.3 minutes) while other lanes drove load into the 60-78 range.
+That wall-time includes a cold 773.3s build, cold 753.1s unit-test binary
+compilation/execution, corpus recording, the full wasm sysroot leg (1198.6s)
+and fuzz regression (1492.9s). Treat it as proof of correctness under extreme
+co-tenancy, not as the steady-state gate cost: a warm default gate remains
+about 11 minutes, and a warm `--full` gate should be substantially cheaper
+than this cold first run.
