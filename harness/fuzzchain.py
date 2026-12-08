@@ -102,7 +102,12 @@ def run_guarded(cmd, a, label, env):
             pass
         action, why = memguard.check(ROOT, max_load=a.max_load, min_memfree=a.min_memfree, min_swapfree=a.min_swapfree)
         try:
-            if action == "wait" and not stopped:
+            # Load throttles only at batch boundaries. SIGSTOPping for load
+            # alone freezes the child while its inner subprocess timeouts keep
+            # running, manufacturing false generate and compile timeouts.
+            # Memory/swap pressure is the case where stopping is better than
+            # letting earlyoom choose a victim.
+            if action == "wait" and not stopped and ("memory" in why or "swap" in why):
                 os.killpg(p.pid, signal.SIGSTOP)
                 stopped = True
                 print(f"[{time.strftime('%H:%M:%S')}] {label}: paused child ({why})", flush=True)
