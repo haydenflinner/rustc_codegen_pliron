@@ -12,6 +12,9 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
 
+/// `PLIRON_*` knobs are process-global; tests that flip them serialize.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn asm(clif: &str, gate: &str) -> String {
     unsafe { std::env::set_var("PLIRON_FLAGDUP", gate) };
     let mut b = settings::builder();
@@ -51,6 +54,7 @@ fn count(asm: &str, mnem: &str) -> usize {
 // flags stay valid across the cmovs/movs between them.
 #[test]
 fn icmp_multi_use() {
+    let _env = ENV_LOCK.lock().unwrap();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -76,6 +80,7 @@ block2:
 // flags from the first `cmp` describe the *old* `v1`.
 #[test]
 fn operand_rewrite_keeps() {
+    let _env = ENV_LOCK.lock().unwrap();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -108,6 +113,7 @@ block2:
 // second: `isub` clobbers the flags the first `cmp` established.
 #[test]
 fn flag_writer_keeps() {
+    let _env = ENV_LOCK.lock().unwrap();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -135,6 +141,7 @@ block2:
 // is provably live — it stays.
 #[test]
 fn edge_cc_folds_cmov() {
+    let _env = ENV_LOCK.lock().unwrap();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
@@ -162,6 +169,7 @@ block2:
 // the cmov; block5 is single-pred and still folds.
 #[test]
 fn multi_pred_keeps_cmov() {
+    let _env = ENV_LOCK.lock().unwrap();
     let clif = "
 function %f(i64, i64, i64, i64) -> i64 {
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
