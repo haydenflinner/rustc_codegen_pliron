@@ -8,10 +8,17 @@ other lanes may be serving vite and running headless Chromium at any time.
 ## Host layout
 
 - SSH: `ssh big-vps` (non-interactive auth already configured on the mac)
-- repo: `/persist/pliron/rustc_codegen_pliron`
-- rustlantis: `/persist/pliron/rustlantis` (sibling layout expected by
-  `harness/run.py`)
-- persistent storage: `/persist`; use it for checkouts and large target dirs
+- per-lane repos: `/root/pliron-<lane>` (for example `/root/pliron-bigvps`
+  and `/root/pliron-fuzz`). Every lane owns exactly one mutable checkout;
+  never run two gates or fuzz chains in the same checkout.
+- legacy shared repo: `/persist/pliron/rustc_codegen_pliron`. This was the
+  first proof-of-concept checkout and is now a reference, not a workspace.
+- rustlantis: `/root/rustlantis`, pinned at `dba16ba`. This is shared as a
+  read-only generator installation (the binary reads `config.toml` from its
+  own root); a lane that needs to modify or rebuild rustlantis must copy it
+  first. `harness/run.py` finds it as the sibling of `/root/pliron-<lane>`.
+- persistent storage: `/persist`; large scratch may live there, but pliron
+  working checkouts can use `/root` because both filesystems have ample space.
 - shared nix artifact cache: `/persist/cache` (used by other lanes too; do not
   reorganize or garbage-collect it unilaterally)
 
@@ -56,11 +63,9 @@ Generic glibc rustup binaries are not needed and are not part of this solution.
 
 ```sh
 ssh big-vps
-mkdir -p /persist/pliron
-cd /persist/pliron
-git clone https://github.com/haydenflinner/rustc_codegen_pliron.git
-cd rustc_codegen_pliron
-git checkout bigvps-setup   # or main once merged
+git clone https://github.com/haydenflinner/rustc_codegen_pliron.git /root/pliron-<lane>
+cd /root/pliron-<lane>
+git checkout main
 
 # Build and smoke-test the backend.
 nix develop --command cargo build
@@ -75,19 +80,24 @@ nix develop --command sh -c '
 
 Expected output includes `bigvps-ok`.
 
-For fuzz regression seeds, clone and build rustlantis as the repo sibling. Use
-the pre-generic-`fma` revision: the pinned nightly knows `fmaf64`/`fmaf32`,
-not the later generic `core::intrinsics::fma` spelling.
+For fuzz regression seeds, install rustlantis as `/root/rustlantis`, the
+shared read-only generator sibling of the per-lane checkouts. Use the
+pre-generic-`fma` revision: the pinned nightly knows `fmaf64`/`fmaf32`, not
+the later generic `core::intrinsics::fma` spelling.
 
 ```sh
-cd /persist/pliron
+cd /root
 git clone https://github.com/cbeuw/rustlantis.git
 cd rustlantis
 git checkout dba16ba
 cp config.toml.example config.toml
-cd /persist/pliron/rustc_codegen_pliron
-nix develop --command sh -c 'cd /persist/pliron/rustlantis && cargo build --release --bin generate'
+cd /root/pliron-<lane>
+nix develop --command sh -c 'cd /root/rustlantis && cargo build --release --bin generate'
 ```
+
+Do not rebuild this shared installation after it exists. If a lane needs a
+different rustlantis revision or patchset, copy `/root/rustlantis` into that
+lane's own area and set `PLIRON_FUZZ_GENERATOR` to the copy's binary.
 
 ## Running a gate from the mac
 
@@ -95,12 +105,17 @@ Push the branch first, then update the remote checkout and run the gate:
 
 ```sh
 git push origin <branch>
-ssh big-vps 'cd /persist/pliron/rustc_codegen_pliron &&
+ssh big-vps 'cd /root/pliron-bigvps &&
   git fetch origin &&
   git checkout <branch> &&
   git reset --hard origin/<branch> &&
-  nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2"'
+  flock /root/pliron-bigvps.gate.lock \
+    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2"'
 ```
+
+Substitute the lane's own checkout and lock path for `/root/pliron-bigvps`.
+The lock serializes accidental duplicate invocations within one lane; it is
+not a substitute for giving each lane its own checkout.
 
 `PLIRON_FUZZ_JOBS=2` matters: gate `--jobs` bounds the number of gate legs,
 but the fuzz runner has its own default of up to eight compile workers.
@@ -108,20 +123,39 @@ but the fuzz runner has its own default of up to eight compile workers.
 Gate logs and the machine-readable summary stay on the server:
 
 ```sh
-ssh big-vps 'cat /persist/pliron/rustc_codegen_pliron/target/gate/summary.json'
-scp -r big-vps:/persist/pliron/rustc_codegen_pliron/target/gate ./target/gate-bigvps
+ssh big-vps 'cat /root/pliron-bigvps/target/gate/summary.json'
+scp -r big-vps:/root/pliron-bigvps/target/gate ./target/gate-bigvps
 ```
 
 On a fresh checkout, record the small smoke/std corpora once:
 
 ```sh
-ssh big-vps 'cd /persist/pliron/rustc_codegen_pliron &&
-  nix develop --command sh -c "nice -n 10 python3 harness/gate.py --jobs 2 --record"'
+ssh big-vps 'cd /root/pliron-bigvps &&
+  flock /root/pliron-bigvps.gate.lock \
+    nix develop --command sh -c "PLIRON_FUZZ_JOBS=2 nice -n 10 python3 harness/gate.py --jobs 2 --record"'
 ```
 
 Subsequent gates do not need `--record` unless the corpora should be refreshed.
 The larger `clcg` corpus is not recorded by default; record it explicitly with
 `harness/corpus.sh clcg` if that coverage is wanted.
+
+## Shared-host workflow frictions
+
+The first validation attempt proved why checkout sharing is disallowed: two
+ssh-driven gates overlapped for about a minute in
+`/persist/pliron/rustc_codegen_pliron`. The second run recreated
+`target/gate`, deleting the first run's `unit.log`; the first then recorded a
+false-looking unit failure whose log could not even be inspected. Treat any
+result from that shared checkout during the transition as a smoke signal only.
+A validation of record must be a clean run in the lane's own `/root/pliron-*`
+checkout, started after no other gate or fuzz runner is using that checkout.
+
+A second migration gap: the fuzzchain memory/swap backstop in
+`harness/memguard.py` is currently macOS-only (`memory_pressure` and
+`sysctl vm.swapusage`). On Linux it still enforces disk and load limits, but
+memory and swap pressure checks are no-ops. big-vps has 62GB RAM, so this is
+not a blocker for a first fixed-seed chain, but chain migration should either
+add a `/proc/meminfo` implementation or consciously accept the weaker guard.
 
 ## x86_64-linux divergences
 
