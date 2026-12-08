@@ -2347,6 +2347,9 @@ fn minmax(pos: &mut FuncCursor, inst: Inst) -> bool {
         return false;
     }
     let ty = f.dfg.value_type(f.dfg.first_result(inst));
+    if opcode == Opcode::Bitselect && !ty.is_vector() {
+        return false;
+    }
     let w = if ty.is_vector() {
         ty.lane_bits()
     } else {
@@ -2369,7 +2372,7 @@ fn minmax(pos: &mut FuncCursor, inst: Inst) -> bool {
     };
     let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
     let ku = |k: i64| k as u64 & mask;
-    let ks = |k: i64| ((k as u64 & mask) << (64 - w) as i64) >> (64 - w);
+    let ks = |k: i64| -> i64 { (((k as u64 & mask) << (64 - w)) as i64) >> (64 - w) };
 
     // select(icmp cc a b, t, f): try both arm orders — swapping arms and
     // complementing cc is the same function.
@@ -15120,4 +15123,33 @@ mod tests {
         let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
         assert_eq!(carrychain(&mut func), 0, "\n{}", func.display());
     }
+
+    /// Regression for wasm fuzz seed 4181 (`k15`): in `minmax`, `ks` cast the
+    /// shift count instead of the shifted value, so `ks(-1)` evaluated as
+    /// `u64::MAX` and `ks(K1) <= ks(-1)` falsely held for positive `K1`,
+    /// collapsing `x <= K1 ? smin(x, -1) : K1` into `smin(x, K1)` and
+    /// dropping `.min(-1)`.
+    #[test]
+    fn minmax_nested_signed_negative_k2() {
+        let src = "function %f(i64) -> i64 {
+        block0(v0: i64):
+            v1 = iconst.i64 -1
+            v2 = smin v0, v1
+            v3 = iconst.i64 100
+            v4 = icmp sle v0, v3
+            v5 = select v4, v2, v3
+            return v5
+        }";
+        let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut after = before.clone();
+        run(&mut after, false);
+        let cfg = crate::diffcheck::Config {
+            trials: 128,
+            ..crate::diffcheck::Config::default()
+        };
+        if let Err(m) = crate::diffcheck::check(&before, &after, &crate::diffcheck::Facts::default(), &cfg) {
+            panic!("minmax miscompiled signed nested clamp: {m}\n{}", after.display());
+        }
+    }
 }
+
