@@ -5664,7 +5664,7 @@ fn peep_body_opts(
             // const0 compares that collapse to a single op.
             let cmp0: Option<u8> = match (b[s], b[s2]) {
                 (0x41, 0x4d) if b[s + 1..e] == [0x00] => Some(0x45), // i32.le_u 0 -> eqz
-                (0x42, 0x59) if b[s + 1..e] == [0x00] => Some(0x50), // i64.le_u 0 -> eqz
+                (0x42, 0x58) if b[s + 1..e] == [0x00] => Some(0x50), // i64.le_u 0 -> eqz
                 _ => None,
             };
             if let Some(z) = cmp0 {
@@ -6088,6 +6088,28 @@ mod wpeep_tests {
                 && !has_seq(&out, &[0x43, 0x00, 0x00, 0x80, 0x3f, 0x22, 0x00]),
             "f32 producer wrote i32 local: {out:02x?}"
         );
+    }
+
+    /// `i64.ge_s` is opcode `0x59`; `i64.le_u` is `0x58`. Only the
+    /// unsigned <=-zero form is equality to zero — seed 395's signed
+    /// nonnegative test must survive untouched.
+    #[test]
+    fn cmp0_i64_ge_s_is_not_le_u() {
+        let signed = body_typed(
+            &[(1, 0x7e)],
+            &[0x20, 0x00, 0x42, 0x00, 0x59, 0x1a],
+        );
+        let out = peep_body_opts(&signed, &[], &[], 0, &opts(false, false)).unwrap();
+        assert!(has_seq(&out, &[0x42, 0x00, 0x59]), "ge_s folded: {out:02x?}");
+        assert!(!has_seq(&out, &[0x20, 0x00, 0x50]), "ge_s became eqz: {out:02x?}");
+
+        let unsigned = body_typed(
+            &[(1, 0x7e)],
+            &[0x20, 0x00, 0x42, 0x00, 0x58, 0x1a],
+        );
+        let out = peep_body_opts(&unsigned, &[], &[], 0, &opts(false, false)).unwrap();
+        assert!(has_seq(&out, &[0x20, 0x00, 0x50]), "le_u 0 not eqz: {out:02x?}");
+        assert!(!has_seq(&out, &[0x42, 0x00, 0x58]), "le_u kept: {out:02x?}");
     }
 
     // Emit-loop micro-folds: `i64.load*; i32.wrap_i64` keeps only the
