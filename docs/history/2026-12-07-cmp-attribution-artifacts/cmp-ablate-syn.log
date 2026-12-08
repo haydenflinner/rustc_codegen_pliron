@@ -1,0 +1,14 @@
+0 base rc 0 wall 3.049 cpu 15.554
+0 noivsr rc 0 wall 3.013 cpu 15.389
+0 noscoped rc 0 wall 2.866 cpu 15.372
+0 nobunroll rc 0 wall 3.037 cpu 15.737
+0 nomwcw rc 0 wall 2.974 cpu 15.552
+0 nofragcopy rc 0 wall 3.135 cpu 15.408
+0 nowarmcallw rc 0 wall 2.977 cpu 15.493
+0 noleancost rc 0 wall 2.991 cpu 15.566
+0 nohotwarm rc 0 wall 3.183 cpu 15.4
+0 nolooprotmulti rc 0 wall 2.861 cpu 15.37
+0 rapost0 rc 0 wall 3.014 cpu 15.334
+0 raregion0 rc 0 wall 2.915 cpu 15.18
+0 rause0 rc 0 wall 3.145 cpu 15.483
+0 ramaxsplit1 rc 0 wall 3.108 cpu 15.503
