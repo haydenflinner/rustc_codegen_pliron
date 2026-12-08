@@ -406,11 +406,21 @@ fn trip(
     // (a slice iterator's cursor): `p == end` is decided by the offsets.
     let mut sym: FxHashMap<Value, (Value, i64)> = FxHashMap::default();
     let (mut b, mut args) = (h, entry);
-    let (mut visits, mut insts) = (0, 0);
+    let (mut visits, mut steps, mut insts) = (0, 0, 0);
+    // Cap total simulated block visits so an inner cycle inside `body`
+    // that never returns to `h` (with constant-folded or empty ops so
+    // `insts` never grows) cannot spin forever (rustlantis seed 308218).
+    let max_steps = max_iters()
+        .saturating_mul(body.len().clamp(1, 128))
+        .max(max_iters().saturating_mul(max_iters()));
     loop {
         if !body.contains(&b) {
             let out = args.iter().map(|v| *map.get(v).unwrap_or(v)).collect();
             return Some((b, out, map));
+        }
+        steps += 1;
+        if steps > max_steps {
+            return why("steps");
         }
         if b == h {
             visits += 1;
@@ -1205,3 +1215,43 @@ fn bound_ub(
     }
     Some(k / cnt.step + i64::from(cnt.le) + 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for rustlantis seed 308218: a loop body containing an inner
+    /// constant-folded cycle that never returns to the outer header must bail
+    /// out of `trip` instead of spinning forever.
+    #[test]
+    fn inner_cycle_bails_without_hanging() {
+        let src = "function %f(i32) -> i32 {
+        block0(v0: i32):
+            v1 = iconst.i32 0
+            jump block1(v1)
+        block1(v2: i32):
+            v3 = iconst.i32 1
+            v4 = iadd v2, v3
+            v5 = iconst.i32 10
+            v6 = icmp ult v4, v5
+            brif v6, block2(v4), block4(v4)
+        block2(v7: i32):
+            v8 = iconst.i32 1
+            v9 = icmp eq v8, v8
+            brif v9, block2(v7), block1(v7)
+        block4(v10: i32):
+            return v10
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let changed = run(
+            &mut func,
+            &mut an,
+            &FxHashSet::default(),
+            &VMap::default(),
+            &FxHashMap::default(),
+        );
+        assert_eq!(changed, 0);
+    }
+}
+
