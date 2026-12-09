@@ -289,21 +289,6 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<crate::machinst::
                         size: offset_downward_to_clobbers,
                     });
                 }
-                // PLIRON: `SetFPReg` lands RSP at the base of the clobber
-                // area (`FP - frame_offset*16`), but the `PushNonVol RBP`
-                // that follows must pop the saved FP *above* it. Between
-                // the two (in file order: this alloc right after
-                // `SetFPReg`), undo the clobber area so RSP reaches the
-                // saved-FP slot. Without it `RtlVirtualUnwind` reads a
-                // clobber slot as the saved RBP and the whole walk
-                // derails.
-                let clobber_span = u32::from(frame_register_offset) * 16;
-                if clobber_span >= 8 {
-                    unwind_codes.push(UnwindCode::StackAlloc {
-                        instruction_offset,
-                        size: clobber_span,
-                    });
-                }
                 unwind_codes.push(UnwindCode::SetFPReg { instruction_offset });
             }
             &UnwindInst::StackAlloc { size } => {
@@ -370,4 +355,61 @@ fn ensure_unwind_offset(offset: u32) -> CodegenResult<u8> {
         return Err(CodegenError::CodeTooLarge);
     }
     Ok(offset as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machinst::{Reg, RegClass};
+
+    struct DummyMapper;
+    impl RegisterMapper<Reg> for DummyMapper {
+        fn map(reg: Reg) -> MappedRegister {
+            MappedRegister::Int(reg.to_real_reg().unwrap().hw_enc())
+        }
+    }
+
+    #[test]
+    fn define_new_frame_emits_single_clobber_alloc() {
+        let insts = [
+            (1, UnwindInst::PushFrameRegs { offset_upward_to_caller_sp: 16 }),
+            (
+                4,
+                UnwindInst::DefineNewFrame {
+                    offset_upward_to_caller_sp: 16,
+                    offset_downward_to_clobbers: 32,
+                },
+            ),
+        ];
+        let info = create_unwind_info_from_insts::<DummyMapper>(&insts).unwrap();
+        let allocs: Vec<u32> = info
+            .unwind_codes
+            .iter()
+            .filter_map(|c| match *c {
+                UnwindCode::StackAlloc { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(allocs, vec![32], "must emit exactly one clobber-area StackAlloc");
+        assert_eq!(info.frame_register, Some(UNWIND_RBP_REG));
+        assert_eq!(info.frame_register_offset, 2);
+    }
+
+    #[test]
+    fn frameless_push_reg_emits_push_nonvol_without_fp() {
+        let r12 = Reg::from(regalloc2::PReg::new(12, RegClass::Int));
+        let insts = [
+            (2, UnwindInst::PushReg { reg: r12 }),
+            (6, UnwindInst::StackAlloc { size: 40 }),
+        ];
+        let info = create_unwind_info_from_insts::<DummyMapper>(&insts).unwrap();
+        assert_eq!(info.frame_register, None);
+        assert_eq!(
+            info.unwind_codes,
+            vec![
+                UnwindCode::PushRegister { instruction_offset: 2, reg: 12 },
+                UnwindCode::StackAlloc { instruction_offset: 6, size: 40 },
+            ]
+        );
+    }
 }

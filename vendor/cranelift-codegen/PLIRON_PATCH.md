@@ -27,6 +27,11 @@ are authoritative for what is present. Rebase-specific integration decisions:
   encodes volatility with the old `can_move` marker. Consequently no pliron
   volatile access is also `notrap`; ordinary nonvolatile accesses keep their
   prior trap flags.
+- **x64 `winx64.rs` clobber-area alloc: dropped duplicate PLIRON patch.**
+  Upstream 0.138.0 added the same `if offset_downward_to_clobbers > 0 {
+  StackAlloc }` in `DefineNewFrame`; keeping the replayed PLIRON `clobber_span`
+  alloc emitted it twice and broke real Windows SEH unwinding
+  (`optin:rusttailcc` under `PLIRON_SEH=1`).
 - upstream's new aarch64 `bitfield_move.isle` and `mov.isle` sources are part
   of the 0.138 base and are tracked as upstream files, not pliron patches.
 

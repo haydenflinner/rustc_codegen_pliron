@@ -639,6 +639,12 @@ pub fn lower_to_object(
     if let Some(p) = &st.lto_payload {
         crate::objmerge::add_lto_section(&mut product.object, p);
     }
+    // MSVC `link.exe /DEBUG` hangs when handed a 0-section COFF object (e.g.,
+    // an empty CGU after `PLIRON_REPART=affinity` coalesces all roots into
+    // other slots). `section_id` is idempotent and ensures at least `.text`.
+    if isa.triple().binary_format == target_lexicon::BinaryFormat::Coff {
+        let _ = product.object.section_id(object::write::StandardSection::Text);
+    }
     let mut bytes = product.emit().unwrap();
     if macho && dwarf {
         crate::dwarf::fix_macho_text_addrs(&mut bytes);
