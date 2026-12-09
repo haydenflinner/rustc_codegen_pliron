@@ -515,6 +515,71 @@ pub fn promoted<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashSet<String> {
     })
 }
 
+/// True if `inst` mentions at least one `DefId` local to the current crate
+/// (its own item/shim `DefId`, or any type/const/trait `DefId` inside `inst`).
+///
+/// By acyclicity of the crate dependency DAG, at most one crate in a static
+/// link can contain a local `DefId` in a given `Instance` (and therefore in
+/// its mangled symbol name). Promoting an `inlined` CGU-private copy to a
+/// strong hidden-external home (`Linkage::Hidden`) is collision-free across
+/// `.rlib` archives iff `crate_owns_symbol(tcx, inst)` is true: upstream
+/// concrete items with erased lifetime args (e.g. `impl<'w> BundleInserter<'w>
+/// { #[inline(always)] fn after_insert(..) }` in `bevy_ecs`) and upstream
+/// generics/shims instantiated solely over primitive or upstream types have no
+/// local `DefId` here and must stay `Internal`.
+pub(crate) fn crate_owns_symbol<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
+    use rustc_middle::ty::{
+        ExistentialPredicate, Ty, TyKind, TypeSuperVisitable, TypeVisitable, TypeVisitor,
+    };
+    use std::ops::ControlFlow;
+
+    if inst.def_id().is_local() {
+        return true;
+    }
+    let _ = tcx;
+
+    struct LocalDefFinder;
+    impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for LocalDefFinder {
+        type Result = ControlFlow<()>;
+
+        fn visit_ty(&mut self, t: Ty<'tcx>) -> Self::Result {
+            match *t.kind() {
+                TyKind::Adt(def, _) if def.did().is_local() => return ControlFlow::Break(()),
+                TyKind::Foreign(did)
+                | TyKind::FnDef(did, _)
+                | TyKind::Closure(did, _)
+                | TyKind::CoroutineClosure(did, _)
+                | TyKind::Coroutine(did, _)
+                | TyKind::CoroutineWitness(did, _)
+                    if did.is_local() =>
+                {
+                    return ControlFlow::Break(());
+                }
+                TyKind::Dynamic(preds, _) => {
+                    for pred in preds.iter() {
+                        match pred.skip_binder() {
+                            ExistentialPredicate::Trait(tr) if tr.def_id.is_local() => {
+                                return ControlFlow::Break(());
+                            }
+                            ExistentialPredicate::Projection(proj) if proj.def_id.is_local() => {
+                                return ControlFlow::Break(());
+                            }
+                            ExistentialPredicate::AutoTrait(did) if did.is_local() => {
+                                return ControlFlow::Break(());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            t.super_visit_with(self)
+        }
+    }
+
+    inst.visit_with(&mut LocalDefFinder).is_break()
+}
+
 /// `PLIRON_XCGU_HOME=mono`: rustc gives every partition that reaches an
 /// `inlined` mono item its own `Internal` copy ("CGU-private copies" —
 /// shared generics and drop glue), and each copy emits a `non-external`
@@ -545,18 +610,14 @@ pub fn inlined_home<'tcx>(tcx: TyCtxt<'tcx>) -> &'static FxHashMap<String, Strin
         for p in parts {
             for (&item, data) in p.items() {
                 let MonoItem::Fn(inst) = item else { continue };
-                // A concrete dependency item already has a canonical
-                // definition in its own crate. Electing a downstream
-                // inlined copy as a hidden-external home reuses that
-                // dependency's symbol, and archives then contain two
-                // strong hidden definitions of it (hidden is still
-                // global at static-link time). Leave those copies
-                // internal; home election is for this crate's own
-                // CGU-private copies and for dependency instantiations
-                // the dependency cannot already export.
-                if inst.args.is_empty()
-                    && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
-                {
+                // Only elect a strong hidden-external home for instances
+                // owned by this crate (mentioning at least one local DefId).
+                // Upstream concrete items (including those with lifetime args
+                // like `BundleInserter<'w>::after_insert`) and upstream
+                // generics instantiated solely over upstream/primitive types
+                // can produce identical mangled symbols in multiple crates,
+                // colliding as duplicate strong symbols at static-link time.
+                if !crate_owns_symbol(tcx, inst) {
                     continue;
                 }
                 let e = h

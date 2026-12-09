@@ -6,8 +6,24 @@ macro_rules! use_mod {
     ($m:ident, $k:expr) => {
         pub mod $m {
             #[inline(never)]
+            fn call_life<'a>(
+                f: fn(&dep::WithLife<'a>, u64) -> u64,
+                w: &dep::WithLife<'a>,
+                x: u64,
+            ) -> u64 {
+                std::hint::black_box(f)(w, x)
+            }
+            #[inline(never)]
             pub fn go(x: u64) -> u64 {
-                dep::Q::bigcopy(&dep::Tri, x ^ $k)
+                let v = x ^ $k;
+                let w = dep::WithLife(&v);
+                let a = dep::Q::bigcopy(&dep::Tri, v);
+                let b = w.biglife(v);
+                let c = dep::biggen(&dep::Tri, v);
+                // Also take function pointers so the CGUs retain out-of-line
+                // references (forcing `inlined_home` election if misclassified).
+                let gp = std::hint::black_box(dep::biggen::<dep::Tri> as fn(&dep::Tri, u64) -> u64);
+                a ^ b ^ c ^ call_life(dep::WithLife::biglife, &w, v) ^ gp(&dep::Tri, v)
             }
         }
     };

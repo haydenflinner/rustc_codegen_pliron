@@ -74,11 +74,11 @@ fn movable_root<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemDat
     {
         return false;
     }
-    // A concrete dependency item is already defined by the dependency's
-    // archive. Moving it is not useful, and downstream ownership must never
-    // be confused with that canonical definition (tests/xcgulink).
-    if inst.args.is_empty() && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
-    {
+    // Only move/promote symbols owned by this crate (`crate_owns_symbol`):
+    // upstream concrete items (including lifetime-parameterized ones) and
+    // upstream generics instantiated solely over upstream/primitive types
+    // can appear with identical symbol names in other crates (tests/xcgulink).
+    if !crate::xcgu::crate_owns_symbol(tcx, inst) {
         return false;
     }
     let a = tcx.codegen_instance_attrs(inst.def);
@@ -321,13 +321,10 @@ fn apply_ownership<'tcx>(
     for (name, items) in order.iter().zip(slots.iter()) {
         for &(item, data) in items {
             let MonoItem::Fn(inst) = item else { continue };
-            // A concrete dependency item already has a canonical archive
-            // definition upstream. It is never eligible to become our
-            // hidden-external home; doing so was the xcgulink duplicate-
-            // symbol bug.
-            if inst.args.is_empty()
-                && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
-            {
+            // Only instances owned by this crate may become a strong
+            // hidden-external home; upstream-only symbols can collide across
+            // static `.rlib` archives (tests/xcgulink).
+            if !crate::xcgu::crate_owns_symbol(tcx, inst) {
                 continue;
             }
             let e = h.entry(tcx.symbol_name(inst).name.to_string()).or_default();
@@ -821,8 +818,8 @@ impl AffinityUf {
     }
 }
 
-fn is_concrete_nonlocal_dep<'tcx>(inst: Instance<'tcx>) -> bool {
-    inst.args.is_empty() && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
+fn is_concrete_nonlocal_dep<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
+    !crate::xcgu::crate_owns_symbol(tcx, inst)
 }
 
 /// Call-graph-affinity repartitioning (`PLIRON_REPART=affinity`).
@@ -1508,7 +1505,7 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                     if !eligible {
                         continue;
                     }
-                    if is_concrete_nonlocal_dep(inst) || !copyable_required(tcx, inst) {
+                    if is_concrete_nonlocal_dep(tcx, inst) || !copyable_required(tcx, inst) {
                         continue;
                     }
                     cands.push((su, v));

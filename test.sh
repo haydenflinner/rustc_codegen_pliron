@@ -999,7 +999,7 @@ t_xcgulink() {
   [[ -n "$member" ]] || { echo "xcgulink: dependency has no canonical bigcopy definition" >&2; return 1; }
   (cd "$d/depobj" && "$llvmar" x ../libdep.rlib "$member") || return 1
   PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/appobj" tests/xcgulink/main.rs --extern dep="$d/libdep.rlib" || return 1
-  if "$llvmnm" --defined-only "$d"/appobj/*.o 2>/dev/null | grep -q ' T .*bigcopy'; then
+  if "$llvmnm" --defined-only "$d"/appobj/*.o 2>/dev/null | grep -qE ' T .*(bigcopy|biglife|biggen)'; then
     echo "xcgulink: downstream copy promoted to the dependency's global symbol" >&2
     return 1
   fi
