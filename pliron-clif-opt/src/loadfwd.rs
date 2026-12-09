@@ -948,17 +948,112 @@ fn lin_disjoint(lx: Lin, kx: i64, nx: i64, ly: Lin, ky: i64, ny: i64) -> bool {
     d >= nx && (1i128 << 64) - d >= ny
 }
 
+/// Base roots that a dynamic-offset store address `v` may derive from
+/// (through `iadd`, `isub`, `select`, `black_box`, aliases, `param_src`).
+/// Used by `kill`'s `own` check so an indexed store into a slot or root
+/// (`stack_addr ss + i * 8`) is recognized as a write through that root
+/// rather than a store through an unrelated pointer — otherwise stale
+/// region-frozen (`invreg`) or `!invariant.load` (`invs`) immunities
+/// shelter the slot's bytes against its own indexed writes.
+fn store_own_roots(
+    func: &Function,
+    ps: &VMap<Value>,
+    na: &FxHashSet<Value>,
+    v: Value,
+) -> Vec<Root> {
+    fn rec(
+        func: &Function,
+        ps: &VMap<Value>,
+        na: &FxHashSet<Value>,
+        v: Value,
+        depth: u32,
+        out: &mut Vec<Root>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let mut push = |r: Root| {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        };
+        if na.contains(&v) {
+            push(Root::V(v));
+            if let (Root::S(ss), _) = concrete(func, ps, v) {
+                push(Root::S(ss));
+            }
+        }
+        let v = psrc(ps, na, func, v);
+        if na.contains(&v) {
+            push(Root::V(v));
+            if let (Root::S(ss), _) = concrete(func, ps, v) {
+                push(Root::S(ss));
+            }
+        }
+        let Some(i) = func.dfg.value_def(v).inst() else {
+            push(Root::V(v));
+            return;
+        };
+        match func.dfg.insts[i] {
+            InstructionData::StackAddr { stack_slot, .. } => push(Root::S(stack_slot)),
+            InstructionData::Unary {
+                opcode: Opcode::BlackBox,
+                arg,
+            } => rec(func, ps, na, arg, depth - 1, out),
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args: [a, b],
+            } => {
+                let is_const = |x: Value| {
+                    let x = func.dfg.resolve_aliases(x);
+                    func.dfg
+                        .value_def(x)
+                        .inst()
+                        .is_some_and(|d| func.dfg.insts[d].opcode() == Opcode::Iconst)
+                };
+                if is_const(b) {
+                    rec(func, ps, na, a, depth - 1, out);
+                } else if is_const(a) {
+                    rec(func, ps, na, b, depth - 1, out);
+                } else {
+                    rec(func, ps, na, a, depth - 1, out);
+                    rec(func, ps, na, b, depth - 1, out);
+                }
+            }
+            InstructionData::Binary {
+                opcode: Opcode::Isub,
+                args: [a, _],
+            } => rec(func, ps, na, a, depth - 1, out),
+            InstructionData::Ternary {
+                opcode: Opcode::Select,
+                args: [_, t, e],
+            } => {
+                rec(func, ps, na, t, depth - 1, out);
+                rec(func, ps, na, e, depth - 1, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    rec(func, ps, na, v, 8, &mut out);
+    out
+}
+
 /// Kill the locations a store of `ty` at `(r, o)` may overwrite. `ms`,
 /// when set, is a proven `(root, minimum offset)` for the store's
 /// address (from `root_min` through bounded addends): the store then
 /// also can't reach any loc in that root ending at or below `ms`'s
 /// offset — `base + 8 + 8*i` can't hit `base + 0` when `i ≥ 0`.
+/// `own_roots` lists base roots that a dynamic-offset store address
+/// derives from, so `invs`/`invreg` cannot shelter a root from its own
+/// indexed writes.
 pub fn kill(
     av: &mut Avail,
     r: Root,
     o: i64,
     ty: Type,
     ms: Option<(Root, i64)>,
+    own_roots: &[Root],
     iso: &FxHashSet<Root>,
     ncc: &FxHashSet<Root>,
     invs: &FxHashSet<Loc>,
@@ -976,11 +1071,14 @@ pub fn kill(
     av.retain(|&(r2, o2, t2), _| {
         // Both immunities below are about stores through *other*
         // pointers. A store through the loc's own root that overlaps it
+        // (or a variable-offset store derived from the loc's own root)
         // is a real write (the region tag can be stale: CFG merging left
         // smallvec `into_iter`'s `set_len(0)` store in a block still
         // tagged with the inlined `len(&self)` clone — double drop) or
         // UB; killing is sound either way.
-        let own = r == r2 && !(o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes())));
+        let own = (r == r2
+            && !(o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes()))))
+            || own_roots.contains(&r2);
         // An `!invariant.load` location holds the same value for the
         // load's whole scope: a write to it through another pointer would
         // be UB, so such a store can't clobber it.
@@ -2302,13 +2400,20 @@ fn transfer(
                     },
                     _ => Vec::new(),
                 };
-                kill(av, r, o, ty, ms, iso, ncc, invs, cur, invreg, rpar);
+                let own_roots: Vec<Root> = if matches!(r, Root::V(_))
+                    && (!invs.is_empty() || !invreg.is_empty())
+                {
+                    store_own_roots(func, ps, na, args[1])
+                } else {
+                    Vec::new()
+                };
+                kill(av, r, o, ty, ms, &own_roots, iso, ncc, invs, cur, invreg, rpar);
                 // `na` includes `ofrozen` stops but `iso`/`ncc` classify
                 // under `na0` — the same memory can carry two root names.
                 // Kill under the `na0` name too or the store dodges the
                 // classification it was made under.
                 if r0 != r || o0 != o {
-                    kill(av, r0, o0, ty, None, iso, ncc, invs, cur, invreg, rpar);
+                    kill(av, r0, o0, ty, None, &own_roots, iso, ncc, invs, cur, invreg, rpar);
                 }
                 // Locs kept under an `ofrozen` stop name (`kill_stops`).
                 let stop0 = |x: Value| {
@@ -2343,11 +2448,18 @@ fn transfer(
                             Root::V(arv) => ms_of(arv, oa),
                             _ => None,
                         };
-                        kill(av, ra, oa, ty, ms, iso, ncc, invs, cur, invreg, rpar);
+                        let aown: Vec<Root> = if matches!(ra, Root::V(_))
+                            && (!invs.is_empty() || !invreg.is_empty())
+                        {
+                            store_own_roots(func, ps, na, a)
+                        } else {
+                            Vec::new()
+                        };
+                        kill(av, ra, oa, ty, ms, &aown, iso, ncc, invs, cur, invreg, rpar);
                         let (ra0, oa0) = nm.n0(func, ps, na0, a);
                         let oa0 = oa0.wrapping_add(o);
                         if ra0 != ra || oa0 != oa {
-                            kill(av, ra0, oa0, ty, None, iso, ncc, invs, cur, invreg, rpar);
+                            kill(av, ra0, oa0, ty, None, &aown, iso, ncc, invs, cur, invreg, rpar);
                         }
                         if has_stops {
                             kill_stops(av, (ra0, oa0, ty), &stop0, iso, ncc, &imm);
@@ -4383,6 +4495,107 @@ mod tests {
             arms,
             vec![(Root::V(func.dfg.resolve_aliases(acc)), i64::MIN, i64::MAX)],
             "over-cap decomposition must give up wild, not truncate"
+        );
+    }
+
+    /// Regression test for self-host `cmp3::Sets::build` miscompile:
+    /// an indexed store `store val, (stack_addr ss + (idx << 3))` writes
+    /// into `ss` itself, so it must NOT be sheltered by an `!invariant.load`
+    /// or region-frozen (`ofrozen`) entry on `ss + 8` — otherwise a
+    /// subsequent reload of `ss + 8` forwards the stale pre-store value.
+    #[test]
+    fn indexed_store_kills_invariant_and_frozen_slot_loads() {
+        use cranelift_codegen::ir::MemFlagsData;
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64)); // idx
+        sig.params.push(AbiParam::new(types::I64)); // val
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let ss = func.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+            32,
+            3,
+        ));
+        let b = func.dfg.make_block();
+        func.layout.append_block(b);
+        let idx = func.dfg.append_block_param(b, types::I64);
+        let val = func.dfg.append_block_param(b, types::I64);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b);
+        let p_froz = cur.ins().stack_addr(types::I64, ss, 0);
+        let _init_ld = cur.ins().load(types::I64, MemFlagsData::trusted(), p_froz, 8);
+        let inv_inst = cur.func.dfg.value_def(_init_ld).inst().unwrap();
+
+        let base = cur.ins().stack_addr(types::I64, ss, 0);
+        let z = cur.ins().iconst(types::I64, 0);
+        cur.ins().store(MemFlagsData::trusted(), z, base, 0);
+        cur.ins().store(MemFlagsData::trusted(), z, base, 8);
+        let sh = cur.ins().iconst(types::I64, 3);
+        let off = cur.ins().ishl(idx, sh);
+        let elem_ptr = cur.ins().iadd(base, off);
+        cur.ins().store(MemFlagsData::trusted(), val, elem_ptr, 0);
+        let reload = cur.ins().load(types::I64, MemFlagsData::trusted(), base, 8);
+        let reload_inst = cur.func.dfg.value_def(reload).inst().unwrap();
+        cur.ins().return_(&[reload]);
+
+        // Case 1: `!invariant.load` on `ss + 8` must not shelter `ss + 8` from `store val, ss + idx*8`.
+        let mut f1 = func.clone();
+        let cfg1 = ControlFlowGraph::with_function(&f1);
+        let pf1 = crate::proots::facts(&f1);
+        let ps1 = crate::proots::alias_of(&pf1);
+        let mut inv1 = FxHashSet::default();
+        inv1.insert(inv_inst);
+        run(
+            &mut f1,
+            &cfg1,
+            &pf1,
+            &ps1,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &inv1,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &pliron::cols::ColMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashSet::default(),
+        );
+        assert!(
+            f1.layout.inst_block(reload_inst).is_some(),
+            "indexed store into ss must kill ss+8 even when an earlier load was !invariant.load"
+        );
+
+        // Case 2: region-frozen (`ofrozen`) on `p_froz` must not shelter `ss + 8` from `store val, ss + idx*8`.
+        let mut f2 = func;
+        let cfg2 = ControlFlowGraph::with_function(&f2);
+        let pf2 = crate::proots::facts(&f2);
+        let ps2 = crate::proots::alias_of(&pf2);
+        let mut ctx = pliron::context::Context::new();
+        let reg = pliron::basic_block::BasicBlock::new(&mut ctx, None, vec![]);
+        let mut ofz = FxHashMap::default();
+        ofz.insert(p_froz, vec![(32u64, reg)]);
+        let mut breg = FxHashMap::default();
+        breg.insert(b, reg);
+        run(
+            &mut f2,
+            &cfg2,
+            &pf2,
+            &ps2,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &ofz,
+            &breg,
+            &pliron::cols::ColMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashSet::default(),
+        );
+        assert!(
+            f2.layout.inst_block(reload_inst).is_some(),
+            "indexed store into ss must kill ss+8 even when ss was marked region-frozen"
         );
     }
 }

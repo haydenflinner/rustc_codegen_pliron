@@ -1157,6 +1157,7 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
                 dump: j.dump,
                 verify_full,
                 since_reap: false,
+                slots_merged: false,
                 unopt: j.unopt,
                 stats: &mut j.stats,
                 carry_log: Vec::new(),

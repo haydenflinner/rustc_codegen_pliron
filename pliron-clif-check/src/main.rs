@@ -536,6 +536,7 @@ fn with_pipe_lts<R>(
         // backend (a failing step panics; `report` records it as `panic`).
         verify_full: pliron_cfg::env_is("PLIRON_VERIFY", "full"),
         since_reap: false,
+        slots_merged: false,
         unopt: false,
         stats: &mut stats,
         carry_log: Vec::new(),

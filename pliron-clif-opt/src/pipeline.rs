@@ -314,6 +314,12 @@ pub struct Pipe<'a> {
     /// ran. `post_sweep`'s whole-function DCE+fold walks are gated on
     /// this — with nothing mutated they can only re-scan clean IR.
     pub since_reap: bool,
+    /// `slotmerge` merged at least two disjoint-lifetime stack slots
+    /// into one physical `StackSlot`. Pre-merge `operand_frozen` and
+    /// `!invariant.load` facts on stack slots are no longer valid for
+    /// the merged physical slot (e.g., `vecslotfwd` running `loadfwd2`
+    /// after `slotmerge`).
+    pub slots_merged: bool,
     pub stats: &'a mut Stats,
     /// Every `(d, w)` pair `carry_one` applied, in order — the
     /// stepcache's fact-delta record (replaying the pairs reproduces
@@ -2061,6 +2067,9 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         }
         k
     };
+    if s.name == "slotmerge" && k > 0 {
+        p.slots_merged = true;
+    }
     if let Some(t0) = t0 {
         let d = t0.elapsed();
         *slot += d;
@@ -4026,6 +4035,18 @@ fn s_seltest(p: &mut Pipe, an: &mut Analysis) -> usize {
 fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
     let breg_now = live_block_region(p);
     let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
+    // After `slotmerge` reuses a physical `StackSlot` for distinct-lifetime
+    // locals, pre-merge `!invariant.load` and `operand_frozen` facts can
+    // alias a merged slot (including through `select`/block-param pointers),
+    // falsely sheltering writes to the reused slot (self-host `cmp3::Sets::build`
+    // via `s_vecslotfwd`). Drop both when running post-`slotmerge`.
+    let empty_inv = FxHashSet::default();
+    let empty_ofz = FxHashMap::default();
+    let (invariant, operand_frozen) = if p.slots_merged {
+        (&empty_inv, &empty_ofz)
+    } else {
+        (p.invariant, &*p.operand_frozen)
+    };
     let k = loadfwd::run_deref(
         &mut p.clctx.func,
         cfg,
@@ -4033,8 +4054,8 @@ fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
         ps,
         p.noalias,
         p.scoped_na,
-        p.invariant,
-        p.operand_frozen,
+        invariant,
+        operand_frozen,
         &breg_now,
         p.region_parent,
         p.nowrite,
@@ -5105,6 +5126,9 @@ fn s_slotmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
         slotmerge::CUR_FN.with(|c| *c.borrow_mut() = p.fname.to_string());
     }
     let k = slotmerge::run_with(&mut p.clctx.func, p.nowrite, p.lifetimes, p.nocap, &p.edge_kills, &p.target);
+    if k > 0 {
+        p.slots_merged = true;
+    }
     if smdbg {
         let after: u64 = p
             .clctx
@@ -6835,6 +6859,7 @@ mod tests {
         verify_full: false,
         unopt: false,
         since_reap: false,
+        slots_merged: false,
         stats: &mut stats,
         carry_log: Vec::new(),
         fn_names: &[],

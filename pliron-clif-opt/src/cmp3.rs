@@ -860,3 +860,65 @@ pub fn run(func: &mut Function, dom: &DominatorTree) -> usize {
     }
     n
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName};
+    use cranelift_codegen::isa::CallConv;
+
+    /// Regression test for self-host `cmp3::Sets::build` miscompile:
+    /// `uextend(icmp ne x, -1)` takes values in `{0, 1}` (both 0 and 1),
+    /// so `icmp eq (uextend (icmp ne x, -1)), 1` must NOT fold to a constant.
+    #[test]
+    fn uextend_of_icmp_keeps_both_0_and_1() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I8));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let b = func.dfg.make_block();
+        func.layout.append_block(b);
+        let x = func.dfg.append_block_param(b, types::I32);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b);
+        let m1 = cur.ins().iconst(types::I32, -1);
+        let c = cur.ins().icmp(IntCC::NotEqual, x, m1);
+        let ext = cur.ins().uextend(types::I32, c);
+        let one = cur.ins().iconst(types::I32, 1);
+        let res = cur.ins().icmp(IntCC::Equal, ext, one);
+        cur.ins().return_(&[res]);
+
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dom = DominatorTree::with_function(&func, &cfg);
+        let edges = edges_of(&func);
+        let sets = Sets::build(&func, &edges);
+        assert_eq!(sets.get(&func, ext), Vs::S(2, [0, 1, 0, 0]));
+        let n = run(&mut func, &dom);
+        assert_eq!(n, 0, "icmp eq {{0, 1}}, 1 must not fold to a constant");
+    }
+
+    #[test]
+    fn uextend_of_icmp_folds_impossible_compare() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I8));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let b = func.dfg.make_block();
+        func.layout.append_block(b);
+        let x = func.dfg.append_block_param(b, types::I32);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b);
+        let m1 = cur.ins().iconst(types::I32, -1);
+        let c = cur.ins().icmp(IntCC::NotEqual, x, m1);
+        let ext = cur.ins().uextend(types::I32, c);
+        let two = cur.ins().iconst(types::I32, 2);
+        let res = cur.ins().icmp(IntCC::Equal, ext, two);
+        cur.ins().return_(&[res]);
+
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dom = DominatorTree::with_function(&func, &cfg);
+        let n = run(&mut func, &dom);
+        assert!(n > 0, "icmp eq {{0, 1}}, 2 must fold to 0");
+    }
+}
