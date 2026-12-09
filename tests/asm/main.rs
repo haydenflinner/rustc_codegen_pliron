@@ -319,6 +319,20 @@ fn x86_crypto_simd() {
             assert_eq!(huw, [16384, 16383, 1969, 7926, 0, 65534, 9155, 20844]);
             let swb: [i8; 16] = core::mem::transmute(_mm_packs_epi16(a, b));
             assert_eq!(swb, [-128, 127, -128, 127, 0, -1, 127, -128, -128, 127, 127, -128, 55, -1, 127, 127]);
+            let sx: __m128i = core::mem::transmute([10u8, 20, 30, 40, 255, 0, 100, 200, 0, 1, 2, 3, 4, 5, 6, 7]);
+            let sy: __m128i = core::mem::transmute([15u8, 10, 30, 50, 0, 255, 50, 150, 10, 10, 10, 10, 10, 10, 10, 10]);
+            let sad: [u64; 2] = core::mem::transmute(_mm_sad_epu8(sx, sy));
+            assert_eq!(sad, [635, 52]);
+        }
+        unsafe { f(); }
+    }
+    if is_x86_feature_detected!("ssse3") {
+        #[target_feature(enable = "ssse3")]
+        unsafe fn f() {
+            let u: __m128i = core::mem::transmute([255u8, 255, 255, 255, 10, 20, 200, 100, 0, 1, 2, 3, 4, 5, 6, 7]);
+            let s: __m128i = core::mem::transmute([127i8, 127, -128, -128, 3, -2, 1, -3, 5, -5, 10, 20, -1, 2, 0, -1]);
+            let m: [i16; 8] = core::mem::transmute(_mm_maddubs_epi16(u, s));
+            assert_eq!(m, [32767, -32768, -10, -100, -5, 80, 6, -7]);
         }
         unsafe { f(); }
     }
@@ -341,6 +355,27 @@ fn x86_crypto_simd() {
             assert_eq!(sll, [10, 40, 3840, 0, 0, 0, 1120, 5242880]);
             let srl: [u32; 8] = core::mem::transmute(_mm256_srlv_epi32(vals, sh));
             assert_eq!(srl, [10, 10, 0, 0, 0, 0, 4, 0]);
+            let sx: __m256i = core::mem::transmute([
+                10u8, 20, 30, 40, 255, 0, 100, 200, 0, 1, 2, 3, 4, 5, 6, 7,
+                255, 255, 0, 0, 1, 2, 3, 4, 50, 50, 50, 50, 50, 50, 50, 50,
+            ]);
+            let sy: __m256i = core::mem::transmute([
+                15u8, 10, 30, 50, 0, 255, 50, 150, 10, 10, 10, 10, 10, 10, 10, 10,
+                0, 0, 255, 255, 1, 2, 3, 4, 49, 51, 48, 52, 47, 53, 46, 54,
+            ]);
+            let sad: [u64; 4] = core::mem::transmute(_mm256_sad_epu8(sx, sy));
+            assert_eq!(sad, [635, 52, 1020, 20]);
+            let u: __m256i = core::mem::transmute([
+                255u8, 255, 255, 255, 10, 20, 200, 100, 0, 1, 2, 3, 4, 5, 6, 7,
+                250, 250, 250, 250, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            ]);
+            let s: __m256i = core::mem::transmute([
+                127i8, 127, -128, -128, 3, -2, 1, -3, 5, -5, 10, 20, -1, 2, 0, -1,
+                127, 127, -128, -128, 2, 3, -1, 1, 4, -4, 5, -5, 1, 1, -2, 2,
+            ]);
+            let m: [i16; 16] = core::mem::transmute(_mm256_maddubs_epi16(u, s));
+            assert_eq!(m, [32767, -32768, -10, -100, -5, 80, 6, -7, 32767, -32768, 28, 1, -4, -5, 27, 2]);
+            _mm256_zeroupper();
         }
         unsafe { f(); }
     }

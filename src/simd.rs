@@ -1471,6 +1471,52 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            "llvm.x86.ssse3.pmadd.ub.sw.128" | "llvm.x86.avx2.pmadd.ub.sw" => {
+                // Pairwise unsigned-byte * signed-byte, sum adjacent pairs,
+                // signed-saturate to i16 (Intel SDM PMADDUBSW/VPMADDUBSW).
+                let (i32t, i16t) = (self.type_i32(), self.type_i16());
+                let c_lo = self.const_int(i32t, -32768);
+                let c_hi = self.const_int(i32t, 32767);
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len() / 2);
+                for i in 0..xs.len() / 2 {
+                    let a0 = self.zext(xs[2 * i], i32t);
+                    let b0 = self.sext(ys[2 * i], i32t);
+                    let p0 = self.mul(a0, b0);
+                    let a1 = self.zext(xs[2 * i + 1], i32t);
+                    let b1 = self.sext(ys[2 * i + 1], i32t);
+                    let p1 = self.mul(a1, b1);
+                    let sum = self.add(p0, p1);
+                    let lt = self.icmp(IntPredicate::IntSLT, sum, c_lo);
+                    let c1 = self.select(lt, c_lo, sum);
+                    let gt = self.icmp(IntPredicate::IntSGT, c1, c_hi);
+                    let c2 = self.select(gt, c_hi, c1);
+                    out.push(self.trunc(c2, i16t));
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" => {
+                // Sum of 8 unsigned-byte absolute differences per 64-bit lane,
+                // zero-extended to i64 (Intel SDM PSADBW/VPSADBW).
+                let i64t = self.type_i64();
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len() / 8);
+                for i in 0..xs.len() / 8 {
+                    let mut acc = self.const_int(i64t, 0);
+                    for j in 0..8 {
+                        let x = self.zext(xs[8 * i + j], i64t);
+                        let y = self.zext(ys[8 * i + j], i64t);
+                        let lt = self.icmp(IntPredicate::IntULT, x, y);
+                        let d1 = self.sub(y, x);
+                        let d2 = self.sub(x, y);
+                        let diff = self.select(lt, d1, d2);
+                        acc = self.add(acc, diff);
+                    }
+                    out.push(acc);
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.avx.vzeroupper" => Some(self.const_undef(ret)),
             "llvm.x86.sse2.packsswb.128"
             | "llvm.x86.avx2.packsswb"
             | "llvm.x86.sse2.packssdw.128"

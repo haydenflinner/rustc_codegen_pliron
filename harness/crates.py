@@ -151,6 +151,8 @@ def fetch(name, ver):
 
 
 def dylib(profile):
+    if os.name == "nt":
+        return os.path.join(ROOT, "target", profile, "rustc_codegen_pliron.dll")
     ext = "dylib" if sys.platform == "darwin" else "so"
     return os.path.join(ROOT, "target", profile, f"librustc_codegen_pliron.{ext}")
 
@@ -190,7 +192,7 @@ def run_tests(src, side, args, lib, jobs, timeout, release, deps_stock=False):
         env["RUSTC_ICE"] = os.path.join(OUT, "ices")
         os.makedirs(env["RUSTC_ICE"], exist_ok=True)
     elif side == "pliron":
-        flag = f"-Zcodegen-backend={lib}"
+        flag = f"-Zcodegen-backend={lib.replace(os.sep, '/')}"
         env["RUSTFLAGS"] = flag
         env["RUSTDOCFLAGS"] = flag
         env["RUSTC_ICE"] = os.path.join(OUT, "ices")

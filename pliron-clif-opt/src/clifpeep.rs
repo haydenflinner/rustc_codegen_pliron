@@ -942,6 +942,13 @@ fn dem64_m32(pos: &mut FuncCursor, v32: &FxHashMap<Value, Value>, v: Value) -> V
     if let Some(&x) = v32.get(&v) {
         return x;
     }
+    let vt = f.dfg.value_type(v);
+    if vt == types::I32 {
+        return v;
+    }
+    if vt.is_int() && !vt.is_vector() && vt.bits() < 32 {
+        return pos.ins().uextend(types::I32, v);
+    }
     if let Some(d) = f.dfg.value_def(v).inst() {
         match f.dfg.insts[d] {
             InstructionData::Unary {
@@ -1034,6 +1041,20 @@ fn dem64_emit(func: &mut Function, v32: &mut FxHashMap<Value, Value>, v: Value) 
                 // `iconcat(lo, hi)` packs i32 halves — the low word
                 // is `lo` verbatim.
                 pos.func.dfg.resolve_aliases(args[0])
+            } else if matches!(opcode, Opcode::Ishl | Opcode::Ushr) {
+                let a = dem64_m32(&mut pos, v32, args[0]);
+                // Shift counts in CLIF may already be narrow (i8/i16/i32);
+                // keep them as-is rather than emitting an invalid ireduce.i32.
+                let raw_b = pos.func.dfg.resolve_aliases(args[1]);
+                let b = if pos.func.dfg.value_type(raw_b).bits() <= 32 {
+                    raw_b
+                } else {
+                    dem64_m32(&mut pos, v32, raw_b)
+                };
+                match opcode {
+                    Opcode::Ishl => pos.ins().ishl(a, b),
+                    _ => pos.ins().ushr(a, b),
+                }
             } else {
                 let a = dem64_m32(&mut pos, v32, args[0]);
                 let b = dem64_m32(&mut pos, v32, args[1]);
@@ -1044,8 +1065,6 @@ fn dem64_emit(func: &mut Function, v32: &mut FxHashMap<Value, Value>, v: Value) 
                     Opcode::Iadd => pos.ins().iadd(a, b),
                     Opcode::Isub => pos.ins().isub(a, b),
                     Opcode::Imul => pos.ins().imul(a, b),
-                    Opcode::Ishl => pos.ins().ishl(a, b),
-                    Opcode::Ushr => pos.ins().ushr(a, b),
                     Opcode::Umin => pos.ins().umin(a, b),
                     Opcode::Umax => pos.ins().umax(a, b),
                     _ => return,
@@ -15149,6 +15168,42 @@ mod tests {
         };
         if let Err(m) = crate::diffcheck::check(&before, &after, &crate::diffcheck::Facts::default(), &cfg) {
             panic!("minmax miscompiled signed nested clamp: {m}\n{}", after.display());
+        }
+    }
+
+    /// Regression for makepad-zune-jpeg (`BitStream::decode_mcu_ac_first`):
+    /// `dem64` demoting `ishl.i64`/`ushr.i64` whose shift count is already a
+    /// narrow integer (`i32` or `i8`) must not emit `ireduce.i32` on it.
+    #[test]
+    fn dem64_narrow_shift_amount() {
+        let src = "function %f(i32, i32, i8) -> i32 {
+        block0(v0: i32, v1: i32, v2: i8):
+            v3 = uextend.i64 v0
+            v4 = iconst.i32 15
+            v5 = band v1, v4
+            v6 = ishl v3, v5
+            v7 = iconst.i8 7
+            v8 = band v2, v7
+            v9 = ushr v6, v8
+            v10 = ireduce.i32 v9
+            return v10
+        }";
+        let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut after = before.clone();
+        run(&mut after, false);
+        let flags = cranelift_codegen::settings::Flags::new(
+            cranelift_codegen::settings::builder(),
+        );
+        cranelift_codegen::verify_function(&after, &flags)
+            .unwrap_or_else(|e| panic!("verifier failed:\n{e}\n{}", after.display()));
+        let cfg = crate::diffcheck::Config {
+            trials: 128,
+            ..crate::diffcheck::Config::default()
+        };
+        if let Err(m) =
+            crate::diffcheck::check(&before, &after, &crate::diffcheck::Facts::default(), &cfg)
+        {
+            panic!("dem64 narrow shift miscompiled: {m}\n{}", after.display());
         }
     }
 }
