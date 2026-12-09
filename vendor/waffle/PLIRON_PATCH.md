@@ -66,9 +66,14 @@ even when `block_end_live` says it is dead there — a short-lived
 value whose true range sits only in such a hole then gets a fresh
 local. The pass rebuilds a local-interference graph from precise
 per-block SSA liveness and greedily recolors same-type locals
-(entry-param indices stay fixed). On kernels-wasm: 764→636 locals
-(−17%), CODE −345 B. Default on; `PLIRON_WCOAL_HOLES=0` or
-`PLIRON_WCOAL=0` kills.
+(entry-param indices stay fixed). All block parameters of a block
+are marked interfering with all live-in locals and pairwise with
+every sibling parameter before any parameter is removed from the live
+set, so a dead block parameter cannot share a local with a live
+sibling parameter and clobber it on incoming edge transfers
+(`pulldown-cmark` `cgu=1` `GenericShunt::next`). On kernels-wasm:
+764→636 locals (−17%), CODE −345 B. Default on; `PLIRON_WCOAL_HOLES=0`
+or `PLIRON_WCOAL=0` kills.
 
 ## `src/backend/stackify.rs` — SelectJoin / brif-fork / WBRIF
 

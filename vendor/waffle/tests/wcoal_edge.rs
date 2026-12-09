@@ -170,9 +170,58 @@ fn run(on: bool, shape: Shape) -> usize {
     bytes.len()
 }
 
+/// dead_sibling(n, x): `loop(i, dead, acc)` where `dead` is an unused middle
+/// blockparam of the same type as `acc` (passed 0 on entry and 0 on backedge).
+/// `coalesce_holes` must mark `dead` interfering with `acc` so `dead` cannot
+/// share `acc`'s local and clobber `acc` on incoming edge copies
+/// (`pulldown-cmark` `cgu=1` `GenericShunt::next`).
+fn dead_sibling(module: &mut Module) -> (Signature, FunctionBody) {
+    let sig = sig2(module);
+    let mut b = FunctionBody::new(module, sig);
+    let e = b.entry;
+    let (n, x) = (b.blocks[e].params[0].1, b.blocks[e].params[1].1);
+    let z = k(&mut b, e, 0);
+    let lp = b.add_block();
+    let body = b.add_block();
+    let exit = b.add_block();
+    let i = b.add_blockparam(lp, Type::I32);
+    let _dead = b.add_blockparam(lp, Type::I32);
+    let acc = b.add_blockparam(lp, Type::I32);
+    let lt = op(&mut b, lp, Operator::I32LtU, i, n);
+    let one = k(&mut b, body, 1);
+    let z2 = k(&mut b, body, 0);
+    let i1 = op(&mut b, body, Operator::I32Add, i, one);
+    let acc1 = op(&mut b, body, Operator::I32Add, acc, i1);
+    b.set_terminator(e, Terminator::Br { target: to(lp, vec![z, z, x]) });
+    b.set_terminator(
+        lp,
+        Terminator::CondBr {
+            cond: lt,
+            if_true: to(body, vec![]),
+            if_false: to(exit, vec![]),
+        },
+    );
+    b.set_terminator(body, Terminator::Br { target: to(lp, vec![i1, z2, acc1]) });
+    b.set_terminator(exit, Terminator::Return { values: vec![acc] });
+    (sig, b)
+}
+
+fn dead_sibling_ref(n: u32, x: u32) -> u32 {
+    let mut acc = x;
+    for i in 0..n {
+        acc = acc.wrapping_add(i + 1);
+    }
+    acc
+}
+
 #[test]
 fn edge_coalescing_keeps_semantics() {
-    for shape in [(fib as fn(&mut Module) -> (Signature, FunctionBody), fib_ref as fn(u32, u32) -> u32), (late, late_ref), (join, join_ref)] {
+    for shape in [
+        (fib as fn(&mut Module) -> (Signature, FunctionBody), fib_ref as fn(u32, u32) -> u32),
+        (late, late_ref),
+        (join, join_ref),
+        (dead_sibling, dead_sibling_ref),
+    ] {
         let off = run(false, shape);
         let on = run(true, shape);
         assert!(on <= off, "edge coalescing grew the body: {} > {}", on, off);

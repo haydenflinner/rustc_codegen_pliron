@@ -757,8 +757,25 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            for &(_, param) in self.body.blocks[block].params.iter().rev() {
+            // PLIRON: all block params of `block` are written simultaneously
+            // by every incoming edge transfer. Mark every param against all
+            // live-in locals AND pairwise against every sibling param BEFORE
+            // deleting any param from `state`, so a dead param cannot be
+            // colored to the same local as a live sibling param and clobber
+            // it on the edge copy (pulldown-cmark cgu=1 GenericShunt::next).
+            for &(_, param) in &self.body.blocks[block].params {
                 state.mark_against_live(&mut inter, &self.results, param);
+            }
+            for (idx, &(_, p1)) in self.body.blocks[block].params.iter().enumerate() {
+                for &(_, p2) in &self.body.blocks[block].params[idx + 1..] {
+                    for &l1 in &self.results.values[p1] {
+                        for &l2 in &self.results.values[p2] {
+                            HoleLive::mark_pair(&mut inter, l1, l2);
+                        }
+                    }
+                }
+            }
+            for &(_, param) in &self.body.blocks[block].params {
                 state.del_val(&self.results, param);
             }
         }
