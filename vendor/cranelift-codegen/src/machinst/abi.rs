@@ -289,8 +289,10 @@ pub enum ABIArgLocation {
 pub enum StackAMode {
     /// Offset into the current frame's argument area.
     IncomingArg(i64, u32),
-    /// Offset within the stack slots in the current frame.
+    /// Offset within the sized/dynamic stack slots in the current frame.
     Slot(i64),
+    /// PLIRON: offset within the spill slots area of the current frame.
+    SpillSlot(i64),
     /// Offset into the callee frame's argument area.
     OutgoingArg(i64),
 }
@@ -302,6 +304,9 @@ impl StackAMode {
                 StackAMode::IncomingArg(off.checked_add(i64::from(offset)).unwrap(), *size)
             }
             StackAMode::Slot(off) => StackAMode::Slot(off.checked_add(i64::from(offset)).unwrap()),
+            StackAMode::SpillSlot(off) => {
+                StackAMode::SpillSlot(off.checked_add(i64::from(offset)).unwrap())
+            }
             StackAMode::OutgoingArg(off) => {
                 StackAMode::OutgoingArg(off.checked_add(i64::from(offset)).unwrap())
             }
@@ -515,6 +520,13 @@ pub trait ABIMachineSpec {
     /// across all backends.
     fn maximum_frame_size() -> u32 {
         1 << 30 // 1 GiB
+    }
+
+    /// PLIRON: place regalloc spill slots at the bottom of the fixed frame
+    /// (below sized stack slots) so spills hit short `disp8(%rsp)` encodings
+    /// even when local structs push `stackslots_size` past 128 B.
+    fn spills_first() -> bool {
+        false
     }
 
     /// Generate the usual frame-setup sequence for this architecture: e.g.,
@@ -1247,6 +1259,15 @@ pub struct FrameLayout {
     /// The size of all stackslots.
     pub stackslots_size: u32,
 
+    /// PLIRON: offset of sized/dynamic stackslots from the start of fixed frame
+    /// storage (0 when stackslots come first; aligned spill-area bytes when
+    /// `spills_first` is true).
+    pub stackslots_offset: u32,
+
+    /// PLIRON: whether spill slots live at `[0 .. stackslots_offset)` below
+    /// sized stack slots.
+    pub spills_first: bool,
+
     /// Stack size to be reserved for outgoing arguments, if used by
     /// the current ABI, or 0 otherwise.  After gen_clobber_save and
     /// before gen_clobber_restore, the stack pointer points to the
@@ -1285,17 +1306,19 @@ impl FrameLayout {
 
     /// Get the offset from the SP to the sized stack slots area.
     pub fn sp_to_sized_stack_slots(&self) -> u32 {
-        self.outgoing_args_size
+        self.outgoing_args_size + self.stackslots_offset
     }
 
-    /// Get the offset of a spill slot from SP.
+    /// Get the offset of a spill slot from the start of the fixed frame area.
     pub fn spillslot_offset(&self, spillslot: SpillSlot) -> i64 {
         // Offset from beginning of spillslot area.
         let islot = spillslot.index() as i64;
         let spill_off = islot * self.word_bytes as i64;
-        let sp_off = self.stackslots_size as i64 + spill_off;
-
-        sp_off
+        if self.spills_first {
+            spill_off
+        } else {
+            self.stackslots_size as i64 + spill_off
+        }
     }
 
     /// Get the offset from SP up to FP.
@@ -2594,14 +2617,29 @@ impl<M: ABIMachineSpec> Callee<M> {
     ) -> CodegenResult<()> {
         let bytes = M::word_bytes();
         let mask = M::stack_align(self.call_conv) - 1;
-        let total_stacksize = u32::try_from(spillslots)
+        let spillslot_bytes = u32::try_from(spillslots)
             .ok()
-            .and_then(|spillslots| spillslots.checked_mul(bytes))
-            .and_then(|spillslot_bytes| self.stackslots_size.checked_add(spillslot_bytes))
-            // Align the stack.
-            .and_then(|size| checked_round_up(size, mask))
+            .and_then(|s| s.checked_mul(bytes))
             .ok_or(CodegenError::ImplLimitExceeded)?;
-        let frame_layout = M::compute_frame_layout(
+        let spills_first =
+            M::spills_first() && spillslot_bytes > 0 && spillslot_bytes <= 128 && self.stackslots_size > 128;
+        let stackslots_offset = if spills_first && self.stackslots_size > 0 {
+            checked_round_up(spillslot_bytes, mask).ok_or(CodegenError::ImplLimitExceeded)?
+        } else {
+            0
+        };
+        let total_stacksize = if spills_first && self.stackslots_size > 0 {
+            stackslots_offset
+                .checked_add(self.stackslots_size)
+                .and_then(|size| checked_round_up(size, mask))
+                .ok_or(CodegenError::ImplLimitExceeded)?
+        } else {
+            self.stackslots_size
+                .checked_add(spillslot_bytes)
+                .and_then(|size| checked_round_up(size, mask))
+                .ok_or(CodegenError::ImplLimitExceeded)?
+        };
+        let mut frame_layout = M::compute_frame_layout(
             self.call_conv,
             &self.flags,
             self.signature(),
@@ -2613,6 +2651,8 @@ impl<M: ABIMachineSpec> Callee<M> {
             total_stacksize,
             self.outgoing_args_size,
         );
+        frame_layout.stackslots_offset = stackslots_offset;
+        frame_layout.spills_first = spills_first;
 
         if Self::frame_layout_exceeds_limit(&frame_layout, M::maximum_frame_size()) {
             return Err(CodegenError::ImplLimitExceeded);
@@ -2843,7 +2883,7 @@ impl<M: ABIMachineSpec> Callee<M> {
         let sp_off = self.get_spillslot_offset(to_slot);
         trace!("gen_spill: {from_reg:?} into slot {to_slot:?} at offset {sp_off}");
 
-        let from = StackAMode::Slot(sp_off);
+        let from = StackAMode::SpillSlot(sp_off);
         <M>::gen_store_stack(from, Reg::from(from_reg), ty)
     }
 
@@ -2855,7 +2895,7 @@ impl<M: ABIMachineSpec> Callee<M> {
         let sp_off = self.get_spillslot_offset(from_slot);
         trace!("gen_reload: {to_reg:?} from slot {from_slot:?} at offset {sp_off}");
 
-        let from = StackAMode::Slot(sp_off);
+        let from = StackAMode::SpillSlot(sp_off);
         <M>::gen_load_stack(from, to_reg.map(Reg::from), ty)
     }
 
@@ -2868,7 +2908,7 @@ impl<M: ABIMachineSpec> Callee<M> {
     pub fn frame_slot_metadata(&self) -> MachBufferFrameLayout {
         let frame_to_fp_offset = self.sp_to_fp_offset();
         let mut stackslots = SecondaryMap::with_capacity(self.sized_stackslots.len());
-        let storage_area_base = self.frame_layout().outgoing_args_size;
+        let storage_area_base = self.frame_layout().sp_to_sized_stack_slots();
         for (slot, storage_area_offset) in &self.sized_stackslots {
             stackslots[slot] = MachBufferStackSlot {
                 offset: storage_area_base.checked_add(*storage_area_offset).unwrap(),
@@ -2986,7 +3026,7 @@ impl<T> CallInfo<T> {
                                 one_part_load_ty,
                             ));
                             emit(M::gen_store_stack(
-                                StackAMode::Slot(
+                                StackAMode::SpillSlot(
                                     i64::from(stackslots_size)
                                         + i64::from(M::word_bytes())
                                             * ((spillslot.index() as i64) + (part as i64)),

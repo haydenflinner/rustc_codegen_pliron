@@ -274,6 +274,23 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<Reg>>(
                     CallFrameInstruction::Aarch64SetPointerAuth { return_addresses },
                 ));
             }
+            &UnwindInst::PushReg { reg } => {
+                let reg = mr
+                    .map(reg.into())
+                    .map_err(|e| CodegenError::RegisterMappingError(e))?;
+                cfa_offset += 8;
+                if !has_fp {
+                    instructions.push((
+                        instruction_offset,
+                        CallFrameInstruction::CfaOffset(cfa_offset as i32),
+                    ));
+                    clobber_offset_to_cfa = cfa_offset;
+                }
+                instructions.push((
+                    instruction_offset,
+                    CallFrameInstruction::Offset(reg, -(cfa_offset as i32)),
+                ));
+            }
         }
     }
 

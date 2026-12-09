@@ -523,8 +523,10 @@ t_slotpromlt() {
   # And `PLIRON_ZFRESH` (default 3 since 2026-11-28): the fresh zero
   # materializations at edges replace exactly the zero-copy moves XBLOCK
   # eliminated here — 1459 -> 1457 with either one alone, no further
-  # drop combined.
-  local _ra_off="PLIRON_RA2_REGION=0 PLIRON_RA2_SPILLHOIST=0 PLIRON_RA2_POSTOPT=0 PLIRON_LF_TRIVPHI=0 PLIRON_LICM_DOMCOND=0 PLIRON_MEMFAST_SMALL=0 PLIRON_BUMPHOIST=0 PLIRON_EDGESEL=0 PLIRON_ZFRESH=0"
+  # drop combined. And `PLIRON_PEEL_BLIND` (default off since 2026-12-09):
+  # stopping blind peeling shrinks `slotprom_lt` from 1459 -> 1402
+  # instructions and removes the duplicated loop moves XBLOCK measured.
+  local _ra_off="PLIRON_RA2_REGION=0 PLIRON_RA2_SPILLHOIST=0 PLIRON_RA2_POSTOPT=0 PLIRON_LF_TRIVPHI=0 PLIRON_LICM_DOMCOND=0 PLIRON_MEMFAST_SMALL=0 PLIRON_BUMPHOIST=0 PLIRON_EDGESEL=0 PLIRON_ZFRESH=0 PLIRON_PEEL_BLIND=1"
   env $_ra_off PLIRON_RA2_XBLOCK=0 PLIRON_SPILLCSE=0 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl0.o
   env $_ra_off PLIRON_RA2_XBLOCK=1 PLIRON_SPILLCSE=0 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl3.o
   env $_ra_off PLIRON_RA2_XBLOCK=0 PLIRON_SPILLCSE=1 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl4.o
@@ -1283,8 +1285,11 @@ t_sretnosync() {
   local want=16546534420139252717
   # Windows skips the unwinding leg (stock-SEH catch_unwind); the hash differs.
   [[ -n "$stockcfg" ]] && want=3536152279510845128
+  # `Flow` has 19 scalar slices ([Val; 8] + tag + target + n), above the
+  # default `PLIRON_SROA_MAXSLICES=16` cap; raise the slice cap on the
+  # opt-in trace leg so SROA splits `Flow` and exercises SRETNOSYNC.
   rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe && [[ "$($out/sretnosync$exe)" == $want ]] && \
-  PLIRON_SROA_SRETNOSYNC=1 PLIRON_TRACE=pliron::sroa=debug rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe 2> $out/sretnosync.log && [[ "$($out/sretnosync$exe)" == $want ]] && \
+  PLIRON_SROA_MAXSLICES=32 PLIRON_SROA_SRETNOSYNC=1 PLIRON_TRACE=pliron::sroa=debug rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe 2> $out/sretnosync.log && [[ "$($out/sretnosync$exe)" == $want ]] && \
   { grep -aq 'sret writeback skipped' $out/sretnosync.log || { echo "sretnosync: no writeback skipped" >&2; false; }; } && \
   PLIRON_SROA_SRETNOSYNC=0 rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe && [[ "$($out/sretnosync$exe)" == $want ]]
 }

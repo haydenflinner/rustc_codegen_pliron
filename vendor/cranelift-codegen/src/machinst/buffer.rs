@@ -325,6 +325,10 @@ pub struct MachBuffer<I: VCodeInst> {
     /// bytes past a multiple of its alignment, so `align_to` aligns
     /// `offset + phase`. 0 outside the measurement knob.
     pliron_phase: u32,
+    /// PLIRON: NOP alignment pads `(start, end, align)` emitted before aligned
+    /// loop headers so `relax_short_branches` can resize them to keep exact
+    /// loop alignment when earlier branches shrink.
+    align_pads: SmallVec<[(CodeOffset, CodeOffset, CodeOffset); 4]>,
     /// The current source location in progress (after `start_srcloc()` and
     /// before `end_srcloc()`).  This is a (start_offset, src_loc) tuple.
     cur_srcloc: Option<(CodeOffset, RelSourceLoc)>,
@@ -392,6 +396,9 @@ pub struct MachBuffer<I: VCodeInst> {
     /// islands, deferred tables) can add after the current block starts;
     /// `None` when jump-table deferral is off. Set by `VCode::emit`.
     jt_tail_bound: Option<u64>,
+    /// PLIRON: set once any label fixup has been patched into `self.data`;
+    /// guards `relax_short_branches` so bytes are never shifted after patching.
+    any_fixup_patched: bool,
 }
 
 /// Bulk data that is common between `MachBuffer` and
@@ -598,8 +605,10 @@ impl<I: VCodeInst> MachBuffer<I> {
             used_constants: Default::default(),
             open_patchable: false,
             pliron_phase: 0,
+            align_pads: SmallVec::new(),
             deferred_jts: Vec::new(),
             jt_tail_bound: None,
+            any_fixup_patched: false,
         }
     }
 
@@ -607,6 +616,20 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// (see `jt_tail_bound`); `None` turns jump-table deferral off.
     pub fn set_jt_tail_bound(&mut self, bound: Option<u64>) {
         self.jt_tail_bound = bound;
+    }
+
+    /// PLIRON: record a pure-NOP alignment pad `[start, end)` targeting
+    /// `align`-byte alignment (power of two) so `relax_short_branches` can
+    /// preserve the target block's alignment after earlier branches shrink.
+    pub fn record_align_pad(&mut self, start: CodeOffset, end: CodeOffset, align: CodeOffset) {
+        debug_assert!(align.is_power_of_two() && align > 1 && start <= end);
+        if let Some(last) = self.align_pads.last_mut() {
+            if last.1 == start && start == end {
+                last.2 = last.2.max(align);
+                return;
+            }
+        }
+        self.align_pads.push((start, end, align));
     }
 
     /// PLIRON: may the ISA emit a deferred jump table here, whose two
@@ -1100,6 +1123,9 @@ impl<I: VCodeInst> MachBuffer<I> {
         //    (end of buffer)
         self.data.truncate(b.start as usize);
         self.pending_fixup_records.truncate(b.fixup);
+        while self.align_pads.last().is_some_and(|p| p.1 > b.start || p.0 >= b.start) {
+            self.align_pads.pop();
+        }
 
         // Trim srclocs and debug tags now past the end of the buffer.
         while let Some(last_srcloc) = self.srclocs.last_mut() {
@@ -1739,6 +1765,7 @@ impl<I: VCodeInst> MachBuffer<I> {
                     "patching in-range! slice = {slice:?}; offset = {offset:#x}; label_offset = {label_offset:#x}"
                 );
                 kind.patch(slice, offset, label_offset);
+                self.any_fixup_patched = true;
             }
         } else {
             // If the offset of this label is not known at this time then
@@ -1814,6 +1841,307 @@ impl<I: VCodeInst> MachBuffer<I> {
         assert!(self.pending_fixup_records.is_empty());
     }
 
+    /// PLIRON: shrink in-range x86-64 `jmp rel32` (5 B) and `jcc rel32` (6 B)
+    /// branches to 2-byte `rel8` encodings (`EB rel8` / `7x rel8`) before label
+    /// fixups, deferred jump tables, and constants are emitted. Preserves any
+    /// recorded loop-header alignment pads (`align_pads`) by resizing each pad's
+    /// multi-byte NOPs in lockstep, then verifies every shrunk branch fits in
+    /// `[-128, 127]` under the post-alignment layout (monotonically un-relaxing
+    /// any branch pushed out of range by a grown pad). `PLIRON_X64_SHORTJMP=0`
+    /// disables.
+    fn relax_short_branches(&mut self) {
+        use crate::machinst::ShortBranchKind;
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_SHORTJMP").map_or(true, |v| v != "0")
+        });
+        if !*ON
+            || self.any_fixup_patched
+            || !self.fixup_records.is_empty()
+            || !self.used_constants.is_empty()
+            || self.pending_fixup_records.is_empty()
+        {
+            return;
+        }
+        struct Cand {
+            fixup_idx: usize,
+            start: CodeOffset,
+            end: CodeOffset,
+            shrink: u32,
+            kind: ShortBranchKind,
+            orig_target: CodeOffset,
+        }
+        let mut cands: Vec<Cand> = Vec::new();
+        for (fixup_idx, fixup) in self.pending_fixup_records.iter().enumerate() {
+            let Some(kind) = fixup.kind.short_branch_kind() else {
+                continue;
+            };
+            let orig_target = self.resolve_label_offset(fixup.label);
+            if orig_target == UNKNOWN_LABEL_OFFSET {
+                continue;
+            }
+            let (start, end, shrink) = match kind {
+                ShortBranchKind::X64Jmp => (fixup.offset - 1, fixup.offset + 4, 3),
+                ShortBranchKind::X64Jcc => (fixup.offset - 2, fixup.offset + 4, 4),
+            };
+            if orig_target > start && orig_target < end {
+                continue;
+            }
+            cands.push(Cand {
+                fixup_idx,
+                start,
+                end,
+                shrink,
+                kind,
+                orig_target,
+            });
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_unstable_by_key(|c| c.start);
+        debug_assert!(cands.windows(2).all(|w| w[0].end <= w[1].start));
+
+        #[derive(Clone, Copy)]
+        enum EvKind {
+            Branch(usize),
+            Pad(usize),
+        }
+        struct Ev {
+            start: CodeOffset,
+            end: CodeOffset,
+            kind: EvKind,
+        }
+        let pads = &self.align_pads;
+        let mut events: Vec<Ev> = Vec::with_capacity(cands.len() + pads.len());
+        for (i, c) in cands.iter().enumerate() {
+            events.push(Ev {
+                start: c.start,
+                end: c.end,
+                kind: EvKind::Branch(i),
+            });
+        }
+        for (i, &(pstart, pend, _)) in pads.iter().enumerate() {
+            events.push(Ev {
+                start: pstart,
+                end: pend,
+                kind: EvKind::Pad(i),
+            });
+        }
+        events.sort_unstable_by_key(|e| (e.start, e.end, matches!(e.kind, EvKind::Branch(_))));
+        debug_assert!(events.windows(2).all(|w| w[0].end <= w[1].start));
+
+        let phase = self.pliron_phase;
+        let mut shrunk = vec![false; cands.len()];
+        let mut ev_delta_after = vec![0i64; events.len() + 1];
+        let mut pad_new_len = vec![0u32; pads.len()];
+
+        let compute_layout = |shrunk: &[bool],
+                              ev_delta_after: &mut [i64],
+                              pad_new_len: &mut [u32]| {
+            let mut delta = 0i64;
+            ev_delta_after[0] = 0;
+            for (k, ev) in events.iter().enumerate() {
+                match ev.kind {
+                    EvKind::Branch(ci) => {
+                        if shrunk[ci] {
+                            delta -= cands[ci].shrink as i64;
+                        }
+                    }
+                    EvKind::Pad(pi) => {
+                        let (pstart, pend, align) = pads[pi];
+                        let new_start = (pstart as i64 + delta) as u32;
+                        let new_end = ((new_start + phase + align - 1) & !(align - 1)) - phase;
+                        let new_len = new_end - new_start;
+                        pad_new_len[pi] = new_len;
+                        let old_len = pend - pstart;
+                        delta += (new_len as i64) - (old_len as i64);
+                    }
+                }
+                ev_delta_after[k + 1] = delta;
+            }
+        };
+
+        let map_start = |off: CodeOffset, ev_delta_after: &[i64]| -> CodeOffset {
+            let idx = events.partition_point(|ev| match ev.kind {
+                EvKind::Branch(_) => ev.end <= off,
+                EvKind::Pad(_) => ev.start <= off,
+            });
+            (off as i64 + ev_delta_after[idx]) as CodeOffset
+        };
+        let map_end = |off: CodeOffset, ev_delta_after: &[i64]| -> CodeOffset {
+            let idx = events.partition_point(|ev| match ev.kind {
+                EvKind::Branch(_) => ev.end <= off,
+                EvKind::Pad(_) => ev.end < off,
+            });
+            (off as i64 + ev_delta_after[idx]) as CodeOffset
+        };
+
+        // Phase 1: greedily shrink in-range branches (bounded passes so
+        // pad-induced oscillation can never spin).
+        for _ in 0..16 {
+            compute_layout(&shrunk, &mut ev_delta_after, &mut pad_new_len);
+            let mut changed = false;
+            for i in 0..cands.len() {
+                if shrunk[i] {
+                    continue;
+                }
+                let c = &cands[i];
+                let new_start = map_start(c.start, &ev_delta_after);
+                let new_target = map_start(c.orig_target, &ev_delta_after);
+                let disp: i64 = if c.orig_target >= c.end {
+                    (new_target as i64) - (new_start as i64 + (c.end - c.start) as i64)
+                } else {
+                    (new_target as i64) - (new_start as i64 + 2)
+                };
+                if (-128..=127).contains(&disp) {
+                    shrunk[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Phase 2: monotonically un-relax any shrunk branch whose exact
+        // post-alignment displacement fell outside `[-128, 127]` (e.g., if a
+        // crossing alignment pad grew after an earlier branch shrunk).
+        loop {
+            compute_layout(&shrunk, &mut ev_delta_after, &mut pad_new_len);
+            let mut repaired = false;
+            for i in 0..cands.len() {
+                if !shrunk[i] {
+                    continue;
+                }
+                let c = &cands[i];
+                let new_start = map_start(c.start, &ev_delta_after);
+                let new_target = map_start(c.orig_target, &ev_delta_after);
+                let disp: i64 = (new_target as i64) - (new_start as i64 + 2);
+                if !(-128..=127).contains(&disp) {
+                    shrunk[i] = false;
+                    repaired = true;
+                }
+            }
+            if !repaired {
+                break;
+            }
+        }
+        if !shrunk.iter().any(|&b| b) {
+            return;
+        }
+
+        let final_len = (self.inner.data.len() as i64 + *ev_delta_after.last().unwrap()) as usize;
+        let mut new_data: SmallVec<[u8; 1024]> = SmallVec::with_capacity(final_len);
+        let emit_x64_nops = |out: &mut SmallVec<[u8; 1024]>, mut n: usize| {
+            const NOPS: [&[u8]; 9] = [
+                &[0x90],
+                &[0x66, 0x90],
+                &[0x0f, 0x1f, 0x00],
+                &[0x0f, 0x1f, 0x40, 0x00],
+                &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+                &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+                &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+                &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+                &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ];
+            while n > 0 {
+                let k = n.min(9);
+                out.extend_from_slice(NOPS[k - 1]);
+                n -= k;
+            }
+        };
+
+        let mut cur = 0usize;
+        let mut is_shrunk_fixup = vec![false; self.pending_fixup_records.len()];
+        for ev in &events {
+            match ev.kind {
+                EvKind::Branch(ci) => {
+                    if !shrunk[ci] {
+                        continue;
+                    }
+                    let c = &cands[ci];
+                    is_shrunk_fixup[c.fixup_idx] = true;
+                    new_data.extend_from_slice(&self.inner.data[cur..c.start as usize]);
+                    match c.kind {
+                        ShortBranchKind::X64Jmp => {
+                            debug_assert_eq!(self.inner.data[c.start as usize], 0xE9);
+                            new_data.push(0xEB);
+                            new_data.push(0x00);
+                        }
+                        ShortBranchKind::X64Jcc => {
+                            debug_assert_eq!(self.inner.data[c.start as usize], 0x0F);
+                            let op2 = self.inner.data[c.start as usize + 1];
+                            debug_assert_eq!(op2 & 0xF0, 0x80);
+                            new_data.push(0x70 | (op2 & 0x0F));
+                            new_data.push(0x00);
+                        }
+                    }
+                    cur = c.end as usize;
+                }
+                EvKind::Pad(pi) => {
+                    let (pstart, pend, _) = pads[pi];
+                    let new_len = pad_new_len[pi] as usize;
+                    if new_len == (pend - pstart) as usize {
+                        continue;
+                    }
+                    new_data.extend_from_slice(&self.inner.data[cur..pstart as usize]);
+                    emit_x64_nops(&mut new_data, new_len);
+                    cur = pend as usize;
+                }
+            }
+        }
+        new_data.extend_from_slice(&self.inner.data[cur..]);
+        debug_assert_eq!(new_data.len(), final_len);
+        self.inner.data = new_data;
+
+        for (fi, f) in self.pending_fixup_records.iter_mut().enumerate() {
+            if !is_shrunk_fixup[fi] {
+                f.offset = map_start(f.offset, &ev_delta_after);
+            }
+        }
+        for (i, c) in cands.iter().enumerate() {
+            if shrunk[i] {
+                let f = &mut self.pending_fixup_records[c.fixup_idx];
+                f.offset = map_start(c.start, &ev_delta_after) + 1;
+                f.kind = f.kind.to_short_rel8().unwrap();
+            }
+        }
+        for o in &mut self.label_offsets {
+            if *o != UNKNOWN_LABEL_OFFSET {
+                *o = map_start(*o, &ev_delta_after);
+            }
+        }
+        for jt in &mut self.deferred_jts {
+            jt.table_use.0 = map_start(jt.table_use.0, &ev_delta_after);
+            jt.base_use.0 = map_start(jt.base_use.0, &ev_delta_after);
+            jt.load_off = map_start(jt.load_off, &ev_delta_after);
+        }
+        for t in &mut self.inner.traps {
+            t.offset = map_start(t.offset, &ev_delta_after);
+        }
+        for r in &mut self.inner.relocs {
+            r.offset = map_start(r.offset, &ev_delta_after);
+        }
+        for cs in &mut self.inner.call_sites {
+            cs.ret_addr = map_end(cs.ret_addr, &ev_delta_after);
+        }
+        for pcs in &mut self.inner.patchable_call_sites {
+            pcs.ret_addr = map_end(pcs.ret_addr, &ev_delta_after);
+        }
+        for dt in &mut self.inner.debug_tags {
+            dt.offset = map_end(dt.offset, &ev_delta_after);
+        }
+        for sm in &mut self.inner.user_stack_maps {
+            sm.0 = map_end(sm.0, &ev_delta_after);
+        }
+        for ui in &mut self.inner.unwind_info {
+            ui.0 = map_end(ui.0, &ev_delta_after);
+        }
+        for sl in &mut self.inner.srclocs {
+            sl.start = map_start(sl.start, &ev_delta_after);
+            sl.end = map_end(sl.end, &ev_delta_after).max(sl.start);
+        }
+    }
+
     /// Finish any deferred emissions and/or fixups.
     pub fn finish(
         mut self,
@@ -1822,6 +2150,7 @@ impl<I: VCodeInst> MachBuffer<I> {
     ) -> MachBufferFinalized {
         let _tt = timing::vcode_emit_finish();
 
+        self.relax_short_branches();
         self.finish_emission_maybe_forcing_veneers(ForceVeneers::No, ctrl_plane);
         // PLIRON: after the last island (nothing left to place or move).
         self.emit_deferred_jump_tables();

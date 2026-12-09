@@ -560,10 +560,16 @@ pub enum SyntheticAmode {
         offset: u32,
     },
 
-    /// A (virtual) offset to the slot area of the function frame, which lies just above the
-    /// outgoing arguments.
+    /// A (virtual) offset to the sized/dynamic stack-slot area of the function frame.
     SlotOffset {
-        /// The offset into the slot area.
+        /// The offset into the stack-slot area.
+        simm32: i32,
+    },
+
+    /// PLIRON: a (virtual) offset to the regalloc spill-slot area of the function
+    /// frame (just above `outgoing_args_size` when `spills_first` is enabled).
+    SpillOffset {
+        /// The offset into the spill-slot area.
         simm32: i32,
     },
 
@@ -581,6 +587,10 @@ impl SyntheticAmode {
         SyntheticAmode::SlotOffset { simm32 }
     }
 
+    pub(crate) fn spill_offset(simm32: i32) -> Self {
+        SyntheticAmode::SpillOffset { simm32 }
+    }
+
     /// Add the registers mentioned by `self` to `collector`.
     pub(crate) fn get_operands(&mut self, collector: &mut impl OperandVisitor) {
         match self {
@@ -588,7 +598,7 @@ impl SyntheticAmode {
             SyntheticAmode::IncomingArg { .. } => {
                 // Nothing to do; the base is known and isn't involved in regalloc.
             }
-            SyntheticAmode::SlotOffset { .. } => {
+            SyntheticAmode::SlotOffset { .. } | SyntheticAmode::SpillOffset { .. } => {
                 // Nothing to do; the base is SP and isn't involved in regalloc.
             }
             SyntheticAmode::ConstantOffset(_) => {}
@@ -602,7 +612,7 @@ impl SyntheticAmode {
             SyntheticAmode::IncomingArg { .. } => {
                 // Nothing to do; the base is known and isn't involved in regalloc.
             }
-            SyntheticAmode::SlotOffset { .. } => {
+            SyntheticAmode::SlotOffset { .. } | SyntheticAmode::SpillOffset { .. } => {
                 // Nothing to do; the base is SP and isn't involved in regalloc.
             }
             SyntheticAmode::ConstantOffset(_) => {}
@@ -633,6 +643,10 @@ impl SyntheticAmode {
                 }
             }
             SyntheticAmode::SlotOffset { simm32 } => {
+                let off = *simm32 as i64 + i64::from(frame.sp_to_sized_stack_slots());
+                Amode::imm_reg(off.try_into().expect("invalid sp offset"), regs::rsp())
+            }
+            SyntheticAmode::SpillOffset { simm32 } => {
                 let off = *simm32 as i64 + i64::from(frame.outgoing_args_size);
                 Amode::imm_reg(off.try_into().expect("invalid sp offset"), regs::rsp())
             }
@@ -647,6 +661,7 @@ impl SyntheticAmode {
             SyntheticAmode::Real(addr) => addr.aligned(),
             &SyntheticAmode::IncomingArg { .. }
             | SyntheticAmode::SlotOffset { .. }
+            | SyntheticAmode::SpillOffset { .. }
             | SyntheticAmode::ConstantOffset { .. } => true,
         }
     }
@@ -656,7 +671,9 @@ impl SyntheticAmode {
         let mut ret = self.clone();
         match &mut ret {
             SyntheticAmode::Real(amode) => *amode = amode.offset(offset)?,
-            SyntheticAmode::SlotOffset { simm32 } => *simm32 = simm32.checked_add(offset)?,
+            SyntheticAmode::SlotOffset { simm32 } | SyntheticAmode::SpillOffset { simm32 } => {
+                *simm32 = simm32.checked_add(offset)?
+            }
             // `amode_offset` is used only in i128.load/store which
             // takes a synthetic amode from `to_amode`; `to_amode` can
             // only produce Real or SlotOffset amodes, never
@@ -689,6 +706,9 @@ impl PrettyPrint for SyntheticAmode {
             }
             SyntheticAmode::SlotOffset { simm32 } => {
                 format!("rsp({} + virtual offset)", *simm32)
+            }
+            SyntheticAmode::SpillOffset { simm32 } => {
+                format!("rsp({} + spill offset)", *simm32)
             }
             SyntheticAmode::ConstantOffset(c) => format!("const({})", c.as_u32()),
         }

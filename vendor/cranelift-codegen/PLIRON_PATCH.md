@@ -3351,3 +3351,46 @@ entries and is not in this bug class.
     length-based fallback and no-hoist condition); it only ever hoists
     less than upstream, so it cannot miscompile, and the pre-rebase
     `elabkeep`/`elabkeep_sym` oracles pin it unchanged.
+
+71. x64 zero-extend to 64-bit (`src/isa/x64/inst.isle`,
+    `src/isa/x64/inst/mod.rs`): emit `movzbl`/`movzwl` instead of
+    `movzbq`/`movzwq` for `ExtMode::BQ` and `ExtMode::WQ` (matching the
+    existing `ExtMode::LQ -> movl`), dropping the redundant `REX.W` prefix
+    byte (Intel SDM 3.4.1.1: 32-bit GPR writes zero-extend to 64 bits).
+
+72. x64 spill slots placed near RSP (`PLIRON_X64_SPILLFIRST`, default on,
+    `=0` restores; `src/machinst/abi.rs`, `src/isa/x64/{abi.rs,inst/{args,emit,external}.rs}`,
+    plus `StackAMode::SpillSlot` and `FrameLayout::{stackslots_offset,spills_first}`
+    fields on the other ISAs): when `spillslot_bytes > 0 && spillslot_bytes <= 128`
+    and `stackslots_size > 128`, place spill slots before sized stack slots
+    in the fixed frame so every spill reload/store uses a 1-byte `disp8`
+    offset instead of a 4-byte `disp32` without pushing small stackslots out
+    of `disp8`.
+
+73. x64 frameless callee-save `push`/`pop` (`PLIRON_X64_PUSHPOP`, default on,
+    `=0` restores; `src/isa/unwind.rs`, `src/isa/unwind/{systemv,winx64,winarm64}.rs`,
+    `src/isa/x64/abi.rs`): in frameless functions (`setup_area_size == 0`),
+    save/restore GPR callee-saved registers with `pushq`/`popq` (1-2 bytes
+    each) instead of `sub rsp` + `mov [rsp+disp], reg` / `mov reg, [rsp+disp]`
+    + `add rsp` (5-8 bytes each), eliminating `sub`/`add rsp` entirely when
+    `rest_size == 0` and dropping the redundant 16-byte pre-round of
+    `clobber_size` before the overall alignment pad. New
+    `UnwindInst::PushReg { reg }` emits DWARF `CfaOffset`+`Offset` in
+    `systemv.rs` and `UWOP_PUSH_NONVOL` in `winx64.rs`. Measured on x86-64:
+    `kernels` -5.2%, `regex-syntax` -4.2%, `syn` -5.9%.
+
+74. x64 fixed-point `rel8` short-branch relaxation (`PLIRON_X64_SHORTJMP`,
+    default on, `=0` restores; `src/machinst/{mod,buffer,vcode}.rs`,
+    `src/isa/x64/inst/{mod,emit}.rs`): new `ShortBranchKind::{X64Jmp, X64Jcc}`
+    and `LabelUse::{JmpRel32Short, JccRel32Short, JmpRel8}` with unconditional
+    `assert!((-128..=127).contains(&disp))`. `MachBuffer::relax_short_branches()`
+    runs at the start of `finish()` (when no fixups are patched and no
+    inline constants are pending), shrinking in-range `E9 rel32` to `EB rel8`
+    (-3 B) and `0F 8x rel32` to `7x rel8` (-4 B), resizing any recorded
+    `PLIRON_LOOPALIGN` pure-NOP pads (`align_pads`) in lockstep with Intel SDM
+    multi-byte NOPs to preserve loop-header alignment, monotonically
+    un-relaxing any branch pushed outside `[-128, 127]` by a grown pad, and
+    shifting `pending_fixup_records`, `label_offsets`, `deferred_jts`,
+    `traps`, `relocs`, `call_sites`, `patchable_call_sites`, `debug_tags`,
+    `user_stack_maps`, `unwind_info`, and `srclocs`. Measured on x86-64:
+    `kernels` -4.4%, `regex-syntax` -3.2%, `syn` -4.2%.

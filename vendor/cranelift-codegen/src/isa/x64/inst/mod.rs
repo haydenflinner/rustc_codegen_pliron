@@ -204,10 +204,8 @@ impl Inst {
             RegMem::Mem { addr } => asm::GprMem::Mem(addr.into()),
         };
         let inst = match ext_mode {
-            ExtMode::BL => asm::inst::movzbl_rm::new(dst, src).into(),
-            ExtMode::BQ => asm::inst::movzbq_rm::new(dst, src).into(),
-            ExtMode::WL => asm::inst::movzwl_rm::new(dst, src).into(),
-            ExtMode::WQ => asm::inst::movzwq_rm::new(dst, src).into(),
+            ExtMode::BL | ExtMode::BQ => asm::inst::movzbl_rm::new(dst, src).into(),
+            ExtMode::WL | ExtMode::WQ => asm::inst::movzwl_rm::new(dst, src).into(),
             ExtMode::LQ => {
                 // This instruction selection may seem strange but is correct in
                 // 64-bit mode: section 3.4.1.1 of the Intel manual says that
@@ -2267,6 +2265,15 @@ pub enum LabelUse {
     /// next instruction (so the size of the payload -- 4 bytes -- is subtracted from the payload).
     JmpRel32,
 
+    /// PLIRON: `E9 rel32` unconditional jump eligible for `rel8` relaxation.
+    JmpRel32Short,
+
+    /// PLIRON: `0F 8x rel32` conditional jump eligible for `rel8` relaxation.
+    JccRel32Short,
+
+    /// PLIRON: relaxed 8-bit PC-relative branch (`EB rel8` or `7x rel8`).
+    JmpRel8,
+
     /// A 32-bit offset from location of relocation itself, added to the existing value at that
     /// location.
     PCRel32,
@@ -2277,19 +2284,31 @@ impl MachInstLabelUse for LabelUse {
 
     fn max_pos_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x7fff_ffff,
+            LabelUse::JmpRel32
+            | LabelUse::JmpRel32Short
+            | LabelUse::JccRel32Short
+            | LabelUse::PCRel32 => 0x7fff_ffff,
+            LabelUse::JmpRel8 => 128,
         }
     }
 
     fn max_neg_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x8000_0000,
+            LabelUse::JmpRel32
+            | LabelUse::JmpRel32Short
+            | LabelUse::JccRel32Short
+            | LabelUse::PCRel32 => 0x8000_0000,
+            LabelUse::JmpRel8 => 127,
         }
     }
 
     fn patch_size(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 4,
+            LabelUse::JmpRel32
+            | LabelUse::JmpRel32Short
+            | LabelUse::JccRel32Short
+            | LabelUse::PCRel32 => 4,
+            LabelUse::JmpRel8 => 1,
         }
     }
 
@@ -2297,14 +2316,23 @@ impl MachInstLabelUse for LabelUse {
         let pc_rel = (label_offset as i64) - (use_offset as i64);
         debug_assert!(pc_rel <= self.max_pos_range() as i64);
         debug_assert!(pc_rel >= -(self.max_neg_range() as i64));
-        let pc_rel = pc_rel as u32;
         match self {
-            LabelUse::JmpRel32 => {
+            LabelUse::JmpRel32 | LabelUse::JmpRel32Short | LabelUse::JccRel32Short => {
+                let pc_rel = pc_rel as u32;
                 let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
                 let value = pc_rel.wrapping_add(addend).wrapping_sub(4);
                 buffer.copy_from_slice(&value.to_le_bytes()[..]);
             }
+            LabelUse::JmpRel8 => {
+                let disp = pc_rel - 1;
+                assert!(
+                    (-128..=127).contains(&disp),
+                    "x64 JmpRel8 out of range: {disp} (use={use_offset}, target={label_offset})"
+                );
+                buffer[0] = (disp as i8) as u8;
+            }
             LabelUse::PCRel32 => {
+                let pc_rel = pc_rel as u32;
                 let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
                 let value = pc_rel.wrapping_add(addend);
                 buffer.copy_from_slice(&value.to_le_bytes()[..]);
@@ -2313,15 +2341,11 @@ impl MachInstLabelUse for LabelUse {
     }
 
     fn supports_veneer(self) -> bool {
-        match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => false,
-        }
+        false
     }
 
     fn veneer_size(self) -> CodeOffset {
-        match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0,
-        }
+        0
     }
 
     fn worst_case_veneer_size() -> CodeOffset {
@@ -2329,16 +2353,27 @@ impl MachInstLabelUse for LabelUse {
     }
 
     fn generate_veneer(self, _: &mut [u8], _: CodeOffset) -> (CodeOffset, LabelUse) {
-        match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => {
-                panic!("Veneer not supported for JumpRel32 label-use.");
-            }
-        }
+        panic!("Veneer not supported for x64 label-use {self:?}.");
     }
 
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self> {
         match (reloc, addend) {
             (Reloc::X86PCRel4 | Reloc::X86CallPCRel4, -4) => Some(LabelUse::JmpRel32),
+            _ => None,
+        }
+    }
+
+    fn short_branch_kind(self) -> Option<crate::machinst::ShortBranchKind> {
+        match self {
+            LabelUse::JmpRel32Short => Some(crate::machinst::ShortBranchKind::X64Jmp),
+            LabelUse::JccRel32Short => Some(crate::machinst::ShortBranchKind::X64Jcc),
+            _ => None,
+        }
+    }
+
+    fn to_short_rel8(self) -> Option<Self> {
+        match self {
+            LabelUse::JmpRel32Short | LabelUse::JccRel32Short => Some(LabelUse::JmpRel8),
             _ => None,
         }
     }

@@ -3560,6 +3560,7 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
             // PLIRON: loop headers get 16-byte alignment.
+            let mut pad_align: u32 = 0;
             if loop_head[block.index()] && !(alignft == 1 && hot_fall) {
                 // PLIRON: emitted size of the loop body (insts × inst
                 // size), for the size gates below.
@@ -3601,6 +3602,7 @@ impl<I: VCodeInst> VCode<I> {
                     });
                     new_offset = new_offset
                         .max(((buffer.cur_offset() + phase + la - 1) & !(la - 1)) - phase);
+                    pad_align = la;
                     if la > 32 {
                         buffer.require_alignment(la);
                     }
@@ -3658,12 +3660,20 @@ impl<I: VCodeInst> VCode<I> {
             if cost_nopad {
                 pad_cum += new_offset - buffer.cur_offset();
             }
+            let pad_start = buffer.cur_offset();
             while new_offset > buffer.cur_offset() {
                 // Pad with NOPs up to the aligned block offset.
                 let nop = I::gen_nop((new_offset - buffer.cur_offset()) as usize);
                 nop.emit(&mut buffer, &self.emit_info, &mut Default::default());
             }
             assert_eq!(buffer.cur_offset(), new_offset);
+            if pad_align > 1
+                && !pad_starts_jump
+                && block != self.entry
+                && I::fixed_inst_size().is_none()
+            {
+                buffer.record_align_pad(pad_start, new_offset, pad_align);
+            }
 
             // The buffer maintains its deadline invariant per-`MachInst`:
             // after each instruction, ensure that the worst-case end of any

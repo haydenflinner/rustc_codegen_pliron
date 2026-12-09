@@ -648,6 +648,28 @@ pub trait MachInstLabelUse: Clone + Copy + Debug + Eq {
     /// This returns `None` if the relocation doesn't have a corresponding
     /// representation for the target architecture.
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self>;
+
+    /// PLIRON: if this label-use is a relaxable long branch (x64 `jmp rel32` or
+    /// `jcc rel32`), return its branch kind so `MachBuffer::finish` can shrink
+    /// in-range branches to 2-byte `rel8` encodings.
+    fn short_branch_kind(self) -> Option<ShortBranchKind> {
+        None
+    }
+
+    /// PLIRON: the corresponding 1-byte `rel8` label-use after shrinking.
+    fn to_short_rel8(self) -> Option<Self> {
+        None
+    }
+}
+
+/// PLIRON: branch encoding families eligible for `MachBuffer` short-branch
+/// relaxation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortBranchKind {
+    /// x86-64 `E9 rel32` (5 B) -> `EB rel8` (2 B), shrinks by 3 B.
+    X64Jmp,
+    /// x86-64 `0F 8x rel32` (6 B) -> `7x rel8` (2 B), shrinks by 4 B.
+    X64Jcc,
 }
 
 /// PLIRON FLAGDUP: how an instruction interacts with the target's

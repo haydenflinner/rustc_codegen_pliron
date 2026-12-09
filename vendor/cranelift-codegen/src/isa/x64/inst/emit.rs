@@ -32,7 +32,7 @@ fn emit_signed_cvt(
 fn one_way_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     let cond_start = sink.cur_offset();
     let cond_disp_off = cond_start + 2;
-    sink.use_label_at_offset(cond_disp_off, label, LabelUse::JmpRel32);
+    sink.use_label_at_offset(cond_disp_off, label, LabelUse::JccRel32Short);
     emit_jcc_no_offset(sink, cc);
     debug_assert_eq!(sink.cur_offset(), cond_disp_off + 4);
 }
@@ -44,7 +44,7 @@ fn cond_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     let cond_disp_off = cond_start + 2;
     let cond_end = cond_start + 6;
 
-    sink.use_label_at_offset(cond_disp_off, label, LabelUse::JmpRel32);
+    sink.use_label_at_offset(cond_disp_off, label, LabelUse::JccRel32Short);
     // FIXME: ideally this `inverted` calculation would go through the external
     // assembler, but for now it's left done manually.
     let inverted: [u8; 6] = [0x0F, 0x80 + (cc.invert().get_enc()), 0x00, 0x00, 0x00, 0x00];
@@ -81,6 +81,7 @@ fn emit_jcc_no_offset(sink: &mut MachBuffer<Inst>, cc: CC) {
         sink,
         incoming_arg_offset: 0,
         slot_offset: 0,
+        spill_offset: 0,
     });
 }
 
@@ -90,13 +91,14 @@ fn uncond_jmp(sink: &mut MachBuffer<Inst>, label: MachLabel) {
     let uncond_disp_off = uncond_start + 1;
     let uncond_end = uncond_start + 5;
 
-    sink.use_label_at_offset(uncond_disp_off, label, LabelUse::JmpRel32);
+    sink.use_label_at_offset(uncond_disp_off, label, LabelUse::JmpRel32Short);
     sink.add_uncond_branch(uncond_start, uncond_end, label);
 
     asm::inst::jmp_d32::new(0).encode(&mut external::AsmCodeSink {
         sink,
         incoming_arg_offset: 0,
         slot_offset: 0,
+        spill_offset: 0,
     });
     debug_assert_eq!(sink.cur_offset(), uncond_disp_off + 4);
     debug_assert_eq!(sink.cur_offset(), uncond_end);
@@ -456,8 +458,13 @@ pub(crate) fn emit(
                 sink.add_patchable_call_site(sink.cur_offset() - start);
             } else {
                 // Load any stack-carried return values.
+                let spill_base = if state.frame_layout().spills_first {
+                    0
+                } else {
+                    state.frame_layout().stackslots_size
+                };
                 call_info.emit_retval_loads::<X64ABIMachineSpec, _, _>(
-                    state.frame_layout().stackslots_size,
+                    spill_base,
                     |inst| inst.emit(sink, info, state),
                     |_space_needed| None,
                 );
@@ -548,8 +555,13 @@ pub(crate) fn emit(
             }
 
             // Load any stack-carried return values.
+            let spill_base = if state.frame_layout().spills_first {
+                0
+            } else {
+                state.frame_layout().stackslots_size
+            };
             call_info.emit_retval_loads::<X64ABIMachineSpec, _, _>(
-                state.frame_layout().stackslots_size,
+                spill_base,
                 |inst| inst.emit(sink, info, state),
                 |_space_needed| None,
             );
@@ -1996,7 +2008,8 @@ pub(crate) fn emit(
                             },
                     )
                     .unwrap(),
-                    slot_offset: i32::try_from(frame.outgoing_args_size).unwrap(),
+                    slot_offset: i32::try_from(frame.sp_to_sized_stack_slots()).unwrap(),
+                    spill_offset: i32::try_from(frame.outgoing_args_size).unwrap(),
                 },
             );
         }

@@ -790,6 +790,58 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         let stack_size = frame_layout.fixed_frame_storage_size
             + frame_layout.clobber_size
             + frame_layout.outgoing_args_size;
+        let (ints, floats) = frame_layout.clobbered_callee_saves_by_class();
+        // PLIRON: in frameless functions, save callee-saved GPRs with 1-2B
+        // `pushq` instructions instead of 8B `movq disp32(%rsp)` stores, then
+        // allocate only the remaining frame (`rest_size`).
+        if frameless && pliron_x64_pushpop() && !ints.is_empty() {
+            let int_bytes = (ints.len() as u32) * 8;
+            for reg in ints {
+                let r_reg = reg.to_reg();
+                insts.push(Inst::External {
+                    inst: asm::inst::pushq_o::new(Gpr::unwrap_new(r_reg.into())).into(),
+                });
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::PushReg { reg: r_reg },
+                    });
+                }
+            }
+            let rest_size = stack_size - int_bytes;
+            if rest_size > 0 {
+                let rsp = Writable::from_reg(regs::rsp());
+                let rest_size_i = i32::try_from(rest_size)
+                    .expect("`rest_size` is too large to fit in a 32-bit immediate");
+                insts.push(Inst::subq_mi(rsp, rest_size_i));
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::StackAlloc { size: rest_size },
+                    });
+                }
+            }
+            let clobber_offset =
+                frame_layout.fixed_frame_storage_size + frame_layout.outgoing_args_size;
+            let mut cur_offset = 0u32;
+            for reg in floats {
+                let r_reg = reg.to_reg();
+                let off = cur_offset;
+                cur_offset += 16;
+                insts.push(Inst::store(
+                    types::I8X16,
+                    r_reg.into(),
+                    Amode::imm_reg(i32::try_from(off + clobber_offset).unwrap(), regs::rsp()),
+                ));
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::SaveReg {
+                            clobber_offset: off + clobber_offset,
+                            reg: r_reg,
+                        },
+                    });
+                }
+            }
+            return insts;
+        }
         if stack_size > 0 {
             let rsp = Writable::from_reg(regs::rsp());
             let stack_size_i = i32::try_from(stack_size)
@@ -852,6 +904,43 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         frame_layout: &FrameLayout,
     ) -> SmallVec<[Self::I; 16]> {
         let mut insts = SmallVec::new();
+
+        let frameless = frame_layout.setup_area_size == 0;
+        let (ints, floats) = frame_layout.clobbered_callee_saves_by_class();
+        if frameless && pliron_x64_pushpop() && !ints.is_empty() {
+            let clobber_offset =
+                frame_layout.fixed_frame_storage_size + frame_layout.outgoing_args_size;
+            let mut cur_offset = 0u32;
+            for reg in floats {
+                let rreg = reg.to_reg();
+                insts.push(Inst::load(
+                    types::I8X16,
+                    Amode::imm_reg((cur_offset + clobber_offset).try_into().unwrap(), regs::rsp()),
+                    Writable::from_reg(rreg.into()),
+                    ExtKind::None,
+                ));
+                cur_offset += 16;
+            }
+            let stack_size = frame_layout.fixed_frame_storage_size
+                + frame_layout.clobber_size
+                + frame_layout.outgoing_args_size;
+            let int_bytes = (ints.len() as u32) * 8;
+            let rest_size = stack_size - int_bytes;
+            if rest_size > 0 {
+                let rsp = Writable::from_reg(regs::rsp());
+                let rest_size_i = i32::try_from(rest_size)
+                    .expect("`rest_size` is too large to fit in a 32-bit immediate");
+                insts.push(Inst::addq_mi(rsp, rest_size_i));
+            }
+            for reg in ints.iter().rev() {
+                let rreg = reg.to_reg();
+                insts.push(Inst::External {
+                    inst: asm::inst::popq_o::new(Writable::from_reg(Gpr::unwrap_new(rreg.into())))
+                        .into(),
+                });
+            }
+            return insts;
+        }
 
         // Restore regs by loading from offsets of RSP. We compute the offset from
         // the same base as above in clobber_save, as RSP won't change between the
@@ -1024,6 +1113,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         specified
     }
 
+    fn spills_first() -> bool {
+        pliron_x64_spillfirst()
+    }
+
     fn compute_frame_layout(
         call_conv: CallConv,
         flags: &settings::Flags,
@@ -1071,9 +1164,6 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // registers will be unique (there are no dups).
         regs.sort_unstable();
 
-        // Compute clobber size.
-        let clobber_size = compute_clobber_size(&regs);
-
         // Compute setup area size: RBP + return address. PLIRON: when frame
         // pointers are not required, omit `push rbp; mov rbp, rsp` entirely and
         // address everything RSP-relative (as LLVM does). The only remaining
@@ -1089,6 +1179,25 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             && !crate::machinst::abi::pliron_force_fp();
         let setup_area_size = if frameless { 0 } else { 16 };
 
+        // Compute clobber size. When frameless `push`/`pop` is active, GPR
+        // saves are pushed right below the return address and don't need a
+        // separate round-up to 16 before the overall 16-byte alignment pad
+        // below (so an odd number of pushed GPRs absorbs the entry 8-byte
+        // misalignment with zero `sub rsp`).
+        let mut clobber_size = if frameless && pliron_x64_pushpop() {
+            let mut sz = 0u32;
+            for reg in &regs {
+                match reg.to_reg().class() {
+                    RegClass::Int => sz += 8,
+                    RegClass::Float => sz += 16,
+                    RegClass::Vector => unreachable!(),
+                }
+            }
+            sz
+        } else {
+            compute_clobber_size(&regs)
+        };
+
         // With a frame pointer, `push rbp` absorbs the odd 8 bytes of the
         // pushed return address and `stack_size` is a multiple of 16. Without
         // one, the frame must carry those 8 bytes itself so RSP is 16-aligned
@@ -1097,7 +1206,6 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // `outgoing_args_size`: the clobber area base must stay 16-aligned or
         // vector saves land on odd offsets that `UWOP_SAVE_XMM128`'s
         // 16-byte-unit offset can't represent.
-        let mut clobber_size = clobber_size;
         if frameless && function_calls != FunctionCalls::None {
             let total = fixed_frame_storage_size + clobber_size + outgoing_args_size;
             clobber_size += (8u32.wrapping_sub(total)) % 16;
@@ -1112,6 +1220,8 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             clobber_size,
             fixed_frame_storage_size,
             stackslots_size,
+            stackslots_offset: 0,
+            spills_first: false,
             outgoing_args_size,
             clobbered_callee_saves: regs,
             function_calls,
@@ -1153,6 +1263,11 @@ impl From<StackAMode> for SyntheticAmode {
                 let off = i32::try_from(off)
                     .expect("Offset in Slot is greater than 2GB; should hit impl limit first");
                 SyntheticAmode::slot_offset(off)
+            }
+            StackAMode::SpillSlot(off) => {
+                let off = i32::try_from(off)
+                    .expect("Offset in SpillSlot is greater than 2GB; should hit impl limit first");
+                SyntheticAmode::spill_offset(off)
             }
             StackAMode::OutgoingArg(off) => {
                 let off = i32::try_from(off).expect(
@@ -1327,6 +1442,20 @@ thread_local! {
 
 pub(crate) fn pliron_set_x64_windows(is_windows: bool) {
     PLIRON_X64_WINDOWS.with(|c| c.set(is_windows));
+}
+
+fn pliron_x64_spillfirst() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("PLIRON_X64_SPILLFIRST").map_or(true, |v| v != "0")
+    });
+    *ON
+}
+
+fn pliron_x64_pushpop() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("PLIRON_X64_PUSHPOP").map_or(true, |v| v != "0")
+    });
+    *ON
 }
 
 fn tail_winxmm() -> bool {
@@ -1681,6 +1810,8 @@ mod tests {
             clobber_size: 0,
             fixed_frame_storage_size: total_relevant_fields_sum,
             stackslots_size: 0,
+            stackslots_offset: 0,
+            spills_first: false,
             outgoing_args_size: 0,
             clobbered_callee_saves: Vec::new(),
             function_calls: crate::machinst::FunctionCalls::None,

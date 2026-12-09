@@ -212,6 +212,11 @@ pub enum UnwindInst {
         /// Whether return addresses (hold in LR) contain a pointer-authentication code.
         return_addresses: bool,
     },
+    /// PLIRON: a single nonvolatile GPR was pushed onto the stack (`pushq reg` on x64).
+    PushReg {
+        /// The pushed register.
+        reg: RealReg,
+    },
 }
 
 #[cfg(feature = "unwind")]

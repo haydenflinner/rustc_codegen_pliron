@@ -186,8 +186,11 @@ const COLD_W: usize = 2;
 /// bound; a single callsite never budgets more than this.
 const MAX_T: usize = 32;
 /// Default per-caller budget (x the base limit) of non-free inlined ops
-/// (`PLIRON_INLINE_GROWTH`).
-const GROWTH_MULT: usize = 25;
+/// (`PLIRON_INLINE_GROWTH`; `PLIRON_INLINE_GROWTH=8000` restores the old
+/// `25x` cap). At `4x` (`1280` ops at `limit=320`), hot loop leaves like
+/// `hash_one` (~930 ops) still inline, while large dispatchers in
+/// `regex-syntax` stop absorbing thousands of repeated cold ops (-5.2% size).
+const GROWTH_MULT: usize = 4;
 
 pub fn blocks(ctx: &Context, f: Ptr<Operation>) -> Vec<Ptr<BasicBlock>> {
     // Bodiless `llvm.func` ops (extern decls like `rust_eh_personality`)
@@ -1540,14 +1543,14 @@ pub fn run(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let mut dup: FxHashMap<String, usize> = FxHashMap::default();
-    // `PLIRON_INLINE_LOOPY=<n>` (small mode; 0/unset = off): a callee over
-    // `n` ops with loops of its own, called outside every caller loop,
-    // stays out of line unless free. Its loops amortize the call; each
-    // inlined copy only adds code (`mul_pow10` took five 414-op
-    // `mul_digits` copies under the flat `WASM_LIMIT`).
+    // `PLIRON_INLINE_LOOPY=<n>` (small mode; default 100 on wasm -O, 0 on
+    // -Os/-Oz or explicit `=0`): a callee over `n` ops with loops of its own,
+    // called outside every caller loop, stays out of line unless free. Its
+    // loops amortize the call; each inlined copy only adds code (`mul_pow10`
+    // took five 414-op `mul_digits` copies under the flat `WASM_LIMIT`).
     let loopy_min: usize = crate::env_get("PLIRON_INLINE_LOOPY")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(if small && hot > 1 { 100 } else { 0 });
     // `PLIRON_INLINE_LOOPY_NATIVE=1` (opt-in): the same rule outside small
     // mode. A looping callee pasted into a non-loop site moves its loop
     // into a bigger frame (serde's escape loop in `serialize_field`, regex's
@@ -1866,6 +1869,27 @@ pub fn run(
     let growth: usize = crate::env_get("PLIRON_INLINE_GROWTH")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| limit.saturating_mul(GROWTH_MULT));
+    // `PLIRON_INLINE_WASM_GROWTH=<n>` (wasm -O; default 2000, 0 = off):
+    // per-caller cap on non-free, non-loop-hot ops absorbed in small mode,
+    // preventing cold dispatchers (`dragon::mul_pow10`, `Formatter::pad_*`,
+    // `dlmalloc::dispose_chunk`) from absorbing thousands of ops while leaving
+    // hot-loop leaves (`hash_one`) and single-caller closures untouched.
+    let wasm_growth: usize = if small && hot > 1 {
+        crate::env_get("PLIRON_INLINE_WASM_GROWTH")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2000)
+    } else {
+        0
+    };
+    let wasm_loopbase = small && hot > 1 && crate::pass_enabled("PLIRON_INLINE_WASM_LOOPBASE");
+    let wasm_loopwarm: usize = crate::env_get("PLIRON_INLINE_WASM_LOOPWARM")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let wasm_cold_explicit: Option<usize> = if small {
+        crate::env_get("PLIRON_INLINE_WASM_COLD").and_then(|s| s.parse().ok())
+    } else {
+        None
+    };
     // Callee infos are computed lazily at first use — a filtered round
     // profiles only the callees its callers actually reference.
     let mut infos: FxHashMap<String, Option<CInfo>> = FxHashMap::default();
@@ -2128,16 +2152,16 @@ pub fn run(
                     // reject that exempted all loop blocks left Parser::bump
                     // through at t=512 and grew CODE +19 KiB.
                     let cold = if small {
-                        let explicit = crate::env_get("PLIRON_INLINE_WASM_COLD")
-                            .and_then(|s| s.parse().ok());
                         if coldkeep {
                             if wasm_cold_keep(cs) {
-                                explicit.unwrap_or(limit)
+                                wasm_cold_explicit.unwrap_or(limit)
                             } else {
-                                explicit.unwrap_or(keep_thresh)
+                                wasm_cold_explicit.unwrap_or(keep_thresh)
                             }
+                        } else if hot > 1 {
+                            wasm_cold_explicit.unwrap_or_else(|| limit.min(160))
                         } else {
-                            explicit.unwrap_or(limit)
+                            wasm_cold_explicit.unwrap_or(limit)
                         }
                     } else {
                         limit
@@ -2389,6 +2413,19 @@ pub fn run(
                         // regressed `tokenize` ~30% at `hot=2`.
                         t = t.max(limit.saturating_mul(hot));
                         hot_raised = true;
+                    } else if wasm_loopbase
+                        && ci.nwarm <= wasm_loopwarm
+                        && loops
+                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                            .contains(&b)
+                    {
+                        // Warm-leaf loop sites (e.g. `Chars::next` with 3 cold
+                        // panic calls and 0 warm calls, `from_ascii_bytes_radix_impl`
+                        // with 4 cold calls and 0 warm calls) keep the base wasm
+                        // limit even when non-loop sites use the tighter `wasm_cold`
+                        // cap, without letting call-heavy parser/visitor dispatchers
+                        // inline inside `while` loops in regex-wasm.
+                        t = t.max(limit);
                     }
                     // A callee with landing pads may go into an invoke whose pad is a
                     // cleanup: its `_Unwind_Resume` becomes an invoke of that pad. Not
@@ -2559,6 +2596,13 @@ pub fn run(
                         "reject (fanin)"
                     } else if model && !free && !hot_site && !lean && grown + sn > growth {
                         "reject (growth)"
+                    } else if wasm_growth > 0
+                        && !free
+                        && !hot_raised
+                        && !f.always_inline
+                        && grown + sn > wasm_growth
+                    {
+                        "reject (wasm-growth)"
                     } else if maxdup > 0
                         && !f.always_inline
                         && dup.get(cs).copied().unwrap_or(0) >= maxdup
@@ -2572,7 +2616,9 @@ pub fn run(
                                 .n;
                             *cl += ce;
                         }
-                        if model && !free && !lean {
+                        if (model && !free && !lean)
+                            || (wasm_growth > 0 && !free && !hot_raised && !f.always_inline)
+                        {
                             grown += sn;
                         }
                         if maxdup > 0 {
@@ -4627,5 +4673,14 @@ mod coldkeep_tests {
         assert!(!is_drop_glue(
             "_RNvMs7_NtCscu5Z4uCmBC0_5alloc5boxedINtB5_3BoxNtNtCs31JiNmLaWF1_12regex_syntax3ast8ClassSetE3newBL_"
         ));
+    }
+
+    #[test]
+    fn growth_mult_keeps_hash_one_under_cap() {
+        // Default native growth budget = 4 * 320 = 1280 ops: leaves `hash_one`
+        // (~930 ops) inside budget while capping multi-thousand-op cold bloat.
+        assert_eq!(super::GROWTH_MULT, 4);
+        assert!(320 * super::GROWTH_MULT >= 1000);
+        assert!(320 * super::GROWTH_MULT <= 1600);
     }
 }

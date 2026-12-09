@@ -310,6 +310,9 @@ pub(crate) fn create_unwind_info_from_insts(
                 );
                 unwind_codes.push(UnwindCode::PacSignLr);
             }
+            &UnwindInst::PushReg { .. } => {
+                unreachable!("PushReg is x64-only");
+            }
         }
     }
 

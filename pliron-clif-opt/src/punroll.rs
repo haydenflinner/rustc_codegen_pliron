@@ -4318,6 +4318,22 @@ fn run_peel(
     let exact_full = exactfull_on()
         && trip_exact.is_some_and(|m| m > 1 && m <= 9)
         && n_insts <= MAX_BODY;
+    // `PLIRON_PEEL_BLIND=1` (opt-in): peel unknown-trip loops 4-8x ahead of a
+    // residual loop. Measured: blind peeling adds +10-11% code size on syn,
+    // kernels, and kernels-wasm (+4-5% on regex-syntax/regex-wasm) while
+    // slowing Hashmap/Iterw/Sieve/Strwork; only bounded/exact-trip loops
+    // (`arrayvec`), `* 10` Horner digit loops (`parse_only`), and PGO-measured
+    // loops earn peeling back.
+    let blind_peel = pliron_cfg::env_is("PLIRON_PEEL_BLIND", "1");
+    let has_bound = digit_full
+        || mul10
+        || exact_full
+        || trip_exact.is_some()
+        || trip_cap.is_some_and(|m| m <= 8)
+        || trip.is_some();
+    if !blind_peel && !has_bound {
+        bail!("unknown-trip loop (PLIRON_PEEL_BLIND=1)");
+    }
     let kmax = if digit_full || exact_full {
         8
     } else if n_insts <= 12 {
@@ -8249,5 +8265,97 @@ mod tests {
         if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
             panic!("halving produced invalid IR: {e}\n{}", func.display());
         }
+    }
+
+    #[test]
+    fn peel_skips_unknown_trip_by_default_but_peels_mul10() {
+        // Unknown-trip non-mul10 loop: must not be blind-peeled by default.
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig.clone());
+        let entry = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, h, exit] {
+            func.layout.append_block(b);
+        }
+        let n = func.dfg.append_block_param(entry, types::I64);
+        let init = func.dfg.append_block_param(entry, types::I64);
+        let i = func.dfg.append_block_param(h, types::I64);
+        let acc = func.dfg.append_block_param(h, types::I64);
+        let out = func.dfg.append_block_param(exit, types::I64);
+        FuncCursor::new(&mut func)
+            .at_bottom(entry)
+            .ins()
+            .jump(h, &[BlockArg::Value(n), BlockArg::Value(init)]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        let one = cur.ins().iconst(types::I64, 1);
+        let ni = cur.ins().isub(i, one);
+        let nacc = cur.ins().iadd(acc, i);
+        let c = cur.ins().icmp_imm_s(IntCC::NotEqual, ni, 0);
+        cur.ins().brif(
+            c,
+            h,
+            &[BlockArg::Value(ni), BlockArg::Value(nacc)],
+            exit,
+            &[BlockArg::Value(nacc)],
+        );
+        FuncCursor::new(&mut func).at_bottom(exit).ins().return_(&[out]);
+        let mut cfg = ControlFlowGraph::with_function(&func);
+        let mut dt = DominatorTree::with_function(&func, &cfg);
+        let mut la = LoopAnalysis::new();
+        la.compute(&func, &cfg, &dt);
+        let lp = la.loops().next().unwrap();
+        let hdr = la.loop_header(lp);
+        assert_eq!(
+            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "unknown_trip", None, false),
+            None,
+            "unknown-trip loop should not blind-peel when PLIRON_PEEL_BLIND is unset"
+        );
+
+        // `* 10` Horner digit loop: still peeled even without a static trip bound.
+        let mut func2 = Function::with_name_signature(UserFuncName::user(0, 1), sig);
+        let e2 = func2.dfg.make_block();
+        let h2 = func2.dfg.make_block();
+        let x2 = func2.dfg.make_block();
+        for b in [e2, h2, x2] {
+            func2.layout.append_block(b);
+        }
+        let n2 = func2.dfg.append_block_param(e2, types::I64);
+        let init2 = func2.dfg.append_block_param(e2, types::I64);
+        let i2 = func2.dfg.append_block_param(h2, types::I64);
+        let acc2 = func2.dfg.append_block_param(h2, types::I64);
+        let out2 = func2.dfg.append_block_param(x2, types::I64);
+        FuncCursor::new(&mut func2)
+            .at_bottom(e2)
+            .ins()
+            .jump(h2, &[BlockArg::Value(n2), BlockArg::Value(init2)]);
+        let mut cur = FuncCursor::new(&mut func2).at_bottom(h2);
+        let one = cur.ins().iconst(types::I64, 1);
+        let ten = cur.ins().iconst(types::I64, 10);
+        let ni = cur.ins().isub(i2, one);
+        let mul = cur.ins().imul(acc2, ten);
+        let nacc = cur.ins().iadd(mul, i2);
+        let c = cur.ins().icmp_imm_s(IntCC::NotEqual, ni, 0);
+        cur.ins().brif(
+            c,
+            h2,
+            &[BlockArg::Value(ni), BlockArg::Value(nacc)],
+            x2,
+            &[BlockArg::Value(nacc)],
+        );
+        FuncCursor::new(&mut func2).at_bottom(x2).ins().return_(&[out2]);
+        cfg.compute(&func2);
+        dt.compute(&func2, &cfg);
+        la.compute(&func2, &cfg, &dt);
+        let lp2 = la.loops().next().unwrap();
+        let hdr2 = la.loop_header(lp2);
+        assert_eq!(
+            run_peel(&mut func2, &cfg, &dt, &la, lp2, hdr2, "mul10", None, true),
+            Some(()),
+            "Horner *10 loop should still peel"
+        );
     }
 }

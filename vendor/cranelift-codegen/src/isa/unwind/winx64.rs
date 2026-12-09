@@ -337,6 +337,15 @@ pub(crate) fn create_unwind_info_from_insts<MR: RegisterMapper<crate::machinst::
             &UnwindInst::Aarch64SetPointerAuth { .. } => {
                 unreachable!("no aarch64 on x64");
             }
+            &UnwindInst::PushReg { reg } => match MR::map(reg.into()) {
+                MappedRegister::Int(reg) => {
+                    unwind_codes.push(UnwindCode::PushRegister {
+                        instruction_offset,
+                        reg,
+                    });
+                }
+                MappedRegister::Xmm(_) => unreachable!("PushReg only supports GPRs"),
+            },
         }
         max_unwind_offset = instruction_offset;
     }

@@ -691,6 +691,8 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             clobber_size,
             fixed_frame_storage_size,
             stackslots_size,
+            stackslots_offset: 0,
+            spills_first: false,
             outgoing_args_size,
             clobbered_callee_saves: regs,
             function_calls,

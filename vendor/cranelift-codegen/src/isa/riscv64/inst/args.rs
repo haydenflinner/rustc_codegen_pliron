@@ -205,7 +205,7 @@ impl From<StackAMode> for AMode {
                 AMode::IncomingArg(i64::from(stack_args_size) - offset)
             }
             StackAMode::OutgoingArg(offset) => AMode::SPOffset(offset),
-            StackAMode::Slot(offset) => AMode::SlotOffset(offset),
+            StackAMode::Slot(offset) | StackAMode::SpillSlot(offset) => AMode::SlotOffset(offset),
         }
     }
 }

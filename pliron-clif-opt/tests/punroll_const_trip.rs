@@ -37,6 +37,9 @@ fn stores(f: &Function) -> usize {
 }
 
 fn unroll(src: &str) -> Function {
+    // Exercise blind unknown-trip peeling vs the constant-trip cap; default
+    // blind-peel gating is covered by `punroll::tests::peel_skips_unknown_trip_by_default_but_peels_mul10`.
+    unsafe { std::env::set_var("PLIRON_PEEL_BLIND", "1") };
     let mut f = cranelift_reader::parse_functions(src).unwrap().remove(0);
     pliron_clif_opt::punroll::run(&mut f, &mut Analysis::default(), "t", &Default::default(), false);
     f

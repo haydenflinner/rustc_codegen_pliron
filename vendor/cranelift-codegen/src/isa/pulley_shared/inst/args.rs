@@ -182,7 +182,7 @@ impl Amode {
                             + frame_layout.outgoing_args_size;
                         i64::from(sp_offset) - offset
                     }
-                    StackAMode::Slot(offset) => {
+                    StackAMode::Slot(offset) | StackAMode::SpillSlot(offset) => {
                         offset + i64::from(state.frame_layout().outgoing_args_size)
                     }
                     StackAMode::OutgoingArg(offset) => *offset,

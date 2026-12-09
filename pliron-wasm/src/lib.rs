@@ -249,6 +249,15 @@ impl Obj {
     }
 }
 
+struct LinkDatum {
+    name: String,
+    flags: u8,
+    align: u32,
+    bytes: Vec<u8>,
+    relocs: Vec<(u32, bool, String, i32)>,
+    prio: Option<u32>,
+}
+
 /// What the module tail reads from the pliron `Context`: the `pliron.link`
 /// section and the `#[link_section]` custom sections. Serialized before
 /// CLIF lowering so `PLIRON_LOWERFREE` can drop the `Context` once phase
@@ -258,12 +267,10 @@ struct ModTail {
     /// `pliron.link` function entries `(name, flags)`; serialized at emit
     /// time so `PLIRON_WASM_GC` can leave dropped functions out.
     link_funcs: Vec<(String, u8)>,
-    /// `pliron.link` data entries, already serialized (count first).
-    link_data: Vec<u8>,
-    /// `PLIRON_WASM_GC`: functions whose address escapes at the IR level
-    /// (`address_taken`: `Sym` consts in global initializers — the data
-    /// relocations above — and `llvm.addressof` ops). Empty when off.
-    taken: FxHashSet<String>,
+    /// `pliron.link` data entries, kept structured until emit so `PLIRON_WASM_GC`
+    /// can trace exact post-`winline` function/data reachability and drop dead
+    /// `Local` data objects along with dead `Local` functions.
+    link_data: Vec<LinkDatum>,
     custom: Vec<(String, Vec<u8>)>,
 }
 
@@ -272,11 +279,6 @@ impl ModTail {
     fn new(ctx: &Context, st: &State) -> Self {
         let link_funcs = link_funcs(ctx, st);
         let link_data = link_data(ctx, st);
-        let taken = if pliron_cfg::env_is("PLIRON_WASM_GC", "1") {
-            pliron_ir_opt::address_taken(ctx, st)
-        } else {
-            FxHashSet::default()
-        };
         // `#[link_section = "name"]` statics are wasm custom sections, which
         // the linker concatenates (wasm-bindgen's `__wasm_bindgen_unstable`
         // metadata).
@@ -297,13 +299,12 @@ impl ModTail {
         ModTail {
             link_funcs,
             link_data,
-            taken,
             custom,
         }
     }
 
-    /// The `pliron.link` payload without the functions in `dropped`.
-    fn link(&self, dropped: &FxHashSet<String>) -> Vec<u8> {
+    /// The `pliron.link` payload without dropped functions or dead data objects.
+    fn link(&self, dropped: &FxHashSet<String>, live_data: Option<&[bool]>) -> Vec<u8> {
         let mut out = Vec::new();
         let fs: Vec<_> = self
             .link_funcs
@@ -315,7 +316,39 @@ impl ModTail {
             put_str(&mut out, n);
             out.push(*flags);
         }
-        out.extend_from_slice(&self.link_data);
+        let ds: Vec<&LinkDatum> = self
+            .link_data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| live_data.is_none_or(|l| l[*i]))
+            .map(|(_, d)| d)
+            .collect();
+        put_u32(&mut out, ds.len() as u32);
+        let mut prios: Vec<(u32, u32)> = Vec::new();
+        for (di, d) in ds.into_iter().enumerate() {
+            if let Some(p) = d.prio.filter(|&p| p != INIT_PRIO_DEFAULT) {
+                prios.push((di as u32, p));
+            }
+            put_str(&mut out, &d.name);
+            out.push(d.flags);
+            put_u32(&mut out, d.align);
+            put_u32(&mut out, d.bytes.len() as u32);
+            out.extend_from_slice(&d.bytes);
+            put_u32(&mut out, d.relocs.len() as u32);
+            for (off, is_func, sym, addend) in &d.relocs {
+                put_u32(&mut out, *off);
+                out.push(*is_func as u8);
+                put_str(&mut out, sym);
+                out.extend_from_slice(&addend.to_le_bytes());
+            }
+        }
+        if !prios.is_empty() {
+            put_u32(&mut out, prios.len() as u32);
+            for (di, p) in prios {
+                put_u32(&mut out, di);
+                put_u32(&mut out, p);
+            }
+        }
         out
     }
 }
@@ -366,24 +399,37 @@ fn emit_obj(
     }
     pliron_cfg::mark(&format!("wasm-winline {name}"));
     let t0 = std::time::Instant::now();
-    // `PLIRON_WASM_GC=1`: drop `Local` functions nothing in this module
-    // references any more — mostly callees `winline` spliced into every
-    // caller. LLVM's GlobalDCE removes these before the object is
-    // written; without it the object (and an rlib's members) carries
-    // bodies the final link's GC drops anyway.
-    let dropped = if pliron_cfg::env_is("PLIRON_WASM_GC", "1") {
-        wgc(&mut o, &tail.taken, st, name)
+    // `PLIRON_WASM_GC=1`: drop `Local` functions and `Local` data objects
+    // nothing in this module references any more — mostly callees `winline`
+    // spliced into every caller and unused local vtables/consts. LLVM's
+    // GlobalDCE removes these before the object is written; without it the
+    // object (and an rlib's members) carries bodies the final link's GC
+    // drops anyway.
+    let (dropped, live_data) = if pliron_cfg::env_is("PLIRON_WASM_GC", "1") {
+        let (d, ld) = wgc(&mut o, &tail.link_data, st, name);
+        (d, Some(ld))
     } else {
-        FxHashSet::default()
+        (FxHashSet::default(), None)
     };
 
     // Only import functions that are actually called; GOT.func globals
     // name their targets, so they don't need an import.
     let mut called = vec![false; o.funcs.len()];
     for f in &o.funcs {
-        for v in f.body.iter().flat_map(|b| b.values.values()) {
-            if let ValueDef::Operator(O::Call { function_index }, ..) = v {
-                called[function_index.index()] = true;
+        let Some(b) = f.body.as_ref() else {
+            continue;
+        };
+        for blk in reachable_blocks(b) {
+            for &iv in &b.blocks[blk].insts {
+                match b.values[iv] {
+                    ValueDef::Operator(O::Call { function_index }, ..) => {
+                        called[function_index.index()] = true;
+                    }
+                    ValueDef::Operator(O::RefFunc { func_index }, ..) => {
+                        called[func_index.index()] = true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -403,7 +449,7 @@ fn emit_obj(
         order[first_def..]
             .sort_by_key(|&i| pliron_clif_lower::pgo::fnorder_key(st, &o.funcs[i].name));
     }
-    let mut remap = vec![0usize; o.funcs.len()];
+    let mut remap = vec![usize::MAX; o.funcs.len()];
     for (new, &old) in order.iter().enumerate() {
         remap[old] = new;
     }
@@ -413,8 +459,24 @@ fn emit_obj(
     for d in &mut decls {
         if let Some(b) = d.body.as_mut() {
             for v in b.values.values_mut() {
-                if let ValueDef::Operator(O::Call { function_index }, ..) = v {
-                    *function_index = Func::new(remap[function_index.index()]);
+                match v {
+                    ValueDef::Operator(O::Call { function_index }, ..) => {
+                        let new = remap[function_index.index()];
+                        if new != usize::MAX {
+                            *function_index = Func::new(new);
+                        } else {
+                            *v = ValueDef::None;
+                        }
+                    }
+                    ValueDef::Operator(O::RefFunc { func_index }, ..) => {
+                        let new = remap[func_index.index()];
+                        if new != usize::MAX {
+                            *func_index = Func::new(new);
+                        } else {
+                            *v = ValueDef::None;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -552,7 +614,11 @@ fn emit_obj(
     // Branch hints (`PLIRON_WASM_BRHINT`) run in pliron-wasm-ld on the
     // linked module — per-CGU indices are not final and locate_code
     // fails on relocatable objects.
-    custom_section(&mut bytes, "pliron.link", &tail.link(&dropped));
+    custom_section(
+        &mut bytes,
+        "pliron.link",
+        &tail.link(&dropped, live_data.as_deref()),
+    );
     let mut tf = Vec::new();
     leb(&mut tf, features.len() as u32);
     for f in features {
@@ -9170,9 +9236,11 @@ fn inline_site(
         body.blocks[nb].terminator = remap_term(&callee.blocks[cb].terminator, &bmap, &src);
     }
 
-    // Retire the call value: route its uses to the join blockparams.
+    // Retire the call value: route its uses to the join blockparams and clear
+    // the dead Call operator from `body.values` (so 0-result and multi-result
+    // calls don't leave phantom `O::Call` entries in the arena).
     match jparams.len() {
-        0 => {}
+        0 => body.values[call_v] = ValueDef::None,
         1 => body.values[call_v] = ValueDef::Alias(jparams[0]),
         _ => {
             for v in body.values.iter() {
@@ -9184,6 +9252,7 @@ fn inline_site(
                     body.values[v] = ValueDef::Alias(jparams[i]);
                 }
             }
+            body.values[call_v] = ValueDef::None;
         }
     }
 }
@@ -9641,12 +9710,17 @@ fn call_sccs(funcs: &[FDecl]) -> Vec<u32> {
     let n = funcs.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, f) in funcs.iter().enumerate() {
+        let Some(b) = f.body.as_ref() else {
+            continue;
+        };
         let mut seen: FxHashSet<usize> = FxHashSet::default();
-        for v in f.body.iter().flat_map(|b| b.values.values()) {
-            if let ValueDef::Operator(O::Call { function_index }, ..) = v {
-                let t = function_index.index();
-                if seen.insert(t) {
-                    succ[i].push(t);
+        for blk in reachable_blocks(b) {
+            for &iv in &b.blocks[blk].insts {
+                if let ValueDef::Operator(O::Call { function_index }, ..) = b.values[iv] {
+                    let t = function_index.index();
+                    if seen.insert(t) {
+                        succ[i].push(t);
+                    }
                 }
             }
         }
@@ -9803,16 +9877,21 @@ fn winline(funcs: &mut [FDecl], verbose: bool, sp: waffle::Global) {
         // Calls *inside* each body (`PLIRON_WASM_HOTLEAF`'s leaf test).
         let mut ncalls = vec![0u32; funcs.len()];
         for (fi, f) in funcs.iter().enumerate() {
-            for v in f.body.iter().flat_map(|b| b.values.values()) {
-                match v {
-                    ValueDef::Operator(O::Call { function_index }, ..) => {
-                        calls[function_index.index()] += 1;
-                        ncalls[fi] += 1;
+            let Some(b) = f.body.as_ref() else {
+                continue;
+            };
+            for blk in reachable_blocks(b) {
+                for &iv in &b.blocks[blk].insts {
+                    match b.values[iv] {
+                        ValueDef::Operator(O::Call { function_index }, ..) => {
+                            calls[function_index.index()] += 1;
+                            ncalls[fi] += 1;
+                        }
+                        ValueDef::Operator(O::RefFunc { func_index }, ..) => {
+                            refs[func_index.index()] += 1;
+                        }
+                        _ => {}
                     }
-                    ValueDef::Operator(O::RefFunc { func_index }, ..) => {
-                        refs[func_index.index()] += 1;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -10022,22 +10101,97 @@ fn winline(funcs: &mut [FDecl], verbose: bool, sp: waffle::Global) {
     }
 }
 
-/// `PLIRON_WASM_GC=1`: module-level dead-function elimination after
-/// `winline` (LLVM's GlobalDCE for the object). Roots are every defined
-/// function that is not `Local`, every function whose address escapes
-/// (`address_taken`: `Sym` consts in global initializers — the
-/// `pliron.link` data relocations — and `llvm.addressof` ops) and every
-/// `GOT.func.<sym>` global this module imported. Edges are `call` and
-/// `ref.func` operands of live bodies. Unmarked bodies are dropped
-/// (`body = None` with no caller: never imported, never emitted) and
-/// their names returned so `link_section` leaves them out too. Mirrors
-/// the roots/edges of `pliron-wasm-ld`'s GC, so this only removes what
-/// the final link would have removed anyway.
+fn reachable_blocks(b: &FunctionBody) -> Vec<WBlock> {
+    let mut seen = vec![false; b.blocks.len()];
+    let mut out = Vec::new();
+    if b.entry.index() >= seen.len() {
+        return out;
+    }
+    let mut wl = vec![b.entry];
+    seen[b.entry.index()] = true;
+    while let Some(blk) = wl.pop() {
+        out.push(blk);
+        let mut push = |t: WBlock| {
+            let idx = t.index();
+            if idx < seen.len() && !seen[idx] {
+                seen[idx] = true;
+                wl.push(t);
+            }
+        };
+        match &b.blocks[blk].terminator {
+            Terminator::Br { target } => push(target.block),
+            Terminator::CondBr {
+                if_true, if_false, ..
+            } => {
+                push(if_true.block);
+                push(if_false.block);
+            }
+            Terminator::Select {
+                targets, default, ..
+            } => {
+                for t in targets {
+                    push(t.block);
+                }
+                push(default.block);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `PLIRON_WASM_GC=1`: module-level dead-function & dead-data elimination after
+/// `winline` (LLVM's GlobalDCE for the object). Mirrors `pliron-wasm-ld`'s GC:
+/// roots are non-`Local` defined functions, non-`Local` / `.init_array` /
+/// `#[used(linker)]` data objects, alias targets, and `asm`-mentioned symbols.
+/// Edges are reachable `call` / `ref.func` / `GOT.func` / `GOT.mem` operands
+/// inside live waffle bodies and relocations inside live data objects. Unmarked
+/// functions and data objects are dropped, and unused `GOT.*` global imports
+/// are compacted so `pliron-wasm-ld` never sees dangling GOT references to
+/// dropped locals.
 // r[impl wasm.obj.gc]
-fn wgc(o: &mut Obj, taken: &FxHashSet<String>, st: &State, name: &str) -> FxHashSet<String> {
-    let n = o.funcs.len();
-    let mut live = vec![false; n];
-    let mut wl: Vec<usize> = Vec::new();
+fn wgc(
+    o: &mut Obj,
+    link_data: &[LinkDatum],
+    st: &State,
+    name: &str,
+) -> (FxHashSet<String>, Vec<bool>) {
+    enum Work {
+        Func(usize),
+        Data(usize),
+    }
+    let nf = o.funcs.len();
+    let nd = link_data.len();
+    let mut live_f = vec![false; nf];
+    let mut live_d = vec![false; nd];
+    let mut wl: Vec<Work> = Vec::new();
+    let data_by_name: FxHashMap<&str, usize> = link_data
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.name.as_str(), i))
+        .collect();
+    let mut global_got: Vec<Option<(bool, String)>> = vec![None; o.m.globals.len()];
+    for imp in &o.m.imports {
+        if let ImportKind::Global(g) = imp.kind {
+            if imp.module == "GOT.func" {
+                global_got[g.index()] = Some((true, imp.name.clone()));
+            } else if imp.module == "GOT.mem" {
+                global_got[g.index()] = Some((false, imp.name.clone()));
+            }
+        }
+    }
+    let mark_f = |i: usize, live_f: &mut [bool], wl: &mut Vec<Work>| {
+        if i < live_f.len() && !live_f[i] {
+            live_f[i] = true;
+            wl.push(Work::Func(i));
+        }
+    };
+    let mark_d = |di: usize, live_d: &mut [bool], wl: &mut Vec<Work>| {
+        if di < live_d.len() && !live_d[di] {
+            live_d[di] = true;
+            wl.push(Work::Data(di));
+        }
+    };
     let mut defined = 0usize;
     for (i, f) in o.funcs.iter().enumerate() {
         if f.body.is_none() {
@@ -10048,38 +10202,169 @@ fn wgc(o: &mut Obj, taken: &FxHashSet<String>, st: &State, name: &str) -> FxHash
             .funcs
             .get(&f.name)
             .is_some_and(|fi| fi.linkage == Linkage::Local);
-        if !local || taken.contains(&f.name) || o.got.contains_key(&(true, f.name.clone())) {
-            live[i] = true;
-            wl.push(i);
+        if !local || st.asm.contains(f.name.as_str()) {
+            mark_f(i, &mut live_f, &mut wl);
         }
     }
-    while let Some(i) = wl.pop() {
-        let Some(b) = o.funcs[i].body.as_ref() else {
-            continue;
-        };
-        for v in b.values.values() {
-            let t = match v {
-                ValueDef::Operator(O::Call { function_index }, ..) => function_index.index(),
-                ValueDef::Operator(O::RefFunc { func_index }, ..) => func_index.index(),
-                _ => continue,
-            };
-            if !live[t] {
-                live[t] = true;
-                wl.push(t);
+    for (di, d) in link_data.iter().enumerate() {
+        if (d.flags & (1 | INIT_ARRAY | USED)) != 0 {
+            mark_d(di, &mut live_d, &mut wl);
+        }
+    }
+    for (_, target, _) in &st.aliases {
+        if let Some(&fi) = o.fidx.get(target) {
+            mark_f(fi, &mut live_f, &mut wl);
+        }
+        if let Some(&di) = data_by_name.get(target.as_str()) {
+            mark_d(di, &mut live_d, &mut wl);
+        }
+    }
+    while let Some(item) = wl.pop() {
+        match item {
+            Work::Func(i) => {
+                let Some(b) = o.funcs[i].body.as_ref() else {
+                    continue;
+                };
+                for blk in reachable_blocks(b) {
+                    for &iv in &b.blocks[blk].insts {
+                        match &b.values[iv] {
+                            ValueDef::Operator(O::Call { function_index }, ..) => {
+                                mark_f(function_index.index(), &mut live_f, &mut wl);
+                            }
+                            ValueDef::Operator(O::RefFunc { func_index }, ..) => {
+                                mark_f(func_index.index(), &mut live_f, &mut wl);
+                            }
+                            ValueDef::Operator(
+                                O::GlobalGet { global_index } | O::GlobalSet { global_index },
+                                ..,
+                            ) => {
+                                if let Some((is_func, sym)) =
+                                    global_got.get(global_index.index()).and_then(|x| x.as_ref())
+                                {
+                                    if *is_func {
+                                        if let Some(&fi) = o.fidx.get(sym) {
+                                            mark_f(fi, &mut live_f, &mut wl);
+                                        } else if let Some(&di) = data_by_name.get(sym.as_str()) {
+                                            mark_d(di, &mut live_d, &mut wl);
+                                        }
+                                    } else if let Some(&di) = data_by_name.get(sym.as_str()) {
+                                        mark_d(di, &mut live_d, &mut wl);
+                                    } else if let Some(&fi) = o.fidx.get(sym) {
+                                        mark_f(fi, &mut live_f, &mut wl);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Work::Data(di) => {
+                for (_, is_func, sym, _) in &link_data[di].relocs {
+                    if *is_func {
+                        if let Some(&fi) = o.fidx.get(sym) {
+                            mark_f(fi, &mut live_f, &mut wl);
+                        } else if let Some(&dj) = data_by_name.get(sym.as_str()) {
+                            mark_d(dj, &mut live_d, &mut wl);
+                        }
+                    } else if let Some(&dj) = data_by_name.get(sym.as_str()) {
+                        mark_d(dj, &mut live_d, &mut wl);
+                    } else if let Some(&fi) = o.fidx.get(sym) {
+                        mark_f(fi, &mut live_f, &mut wl);
+                    }
+                }
             }
         }
     }
     let mut dropped = FxHashSet::default();
     for (i, f) in o.funcs.iter_mut().enumerate() {
-        if f.body.is_some() && !live[i] {
+        if f.body.is_some() && !live_f[i] {
             f.body = None;
             dropped.insert(f.name.clone());
         }
     }
-    if pliron_cfg::tracing_on() {
-        tracing::info!(target: "pliron::stats", "wasmgc {name}: dropped {} of {defined} fns", dropped.len());
+    // Compact unused `GOT.*` global imports so `pliron-wasm-ld` doesn't see
+    // dangling `GOT.func`/`GOT.mem` entries for dropped `Local` symbols.
+    let mut used_g = vec![false; o.m.globals.len()];
+    for (gi, got) in global_got.iter().enumerate() {
+        if got.is_none() {
+            used_g[gi] = true;
+        }
     }
-    dropped
+    for f in &o.funcs {
+        let Some(b) = f.body.as_ref() else {
+            continue;
+        };
+        for blk in reachable_blocks(b) {
+            for &iv in &b.blocks[blk].insts {
+                if let ValueDef::Operator(
+                    O::GlobalGet { global_index } | O::GlobalSet { global_index },
+                    ..,
+                ) = b.values[iv]
+                {
+                    used_g[global_index.index()] = true;
+                }
+            }
+        }
+    }
+    if used_g.iter().any(|&u| !u) {
+        let mut gmap: Vec<Option<Global>> = vec![None; o.m.globals.len()];
+        let mut new_globals = waffle::entity::EntityVec::default();
+        for (gi, gd) in o.m.globals.values().enumerate() {
+            if used_g[gi] {
+                let ng = new_globals.push(gd.clone());
+                gmap[gi] = Some(ng);
+            }
+        }
+        o.m.globals = new_globals;
+        o.m.imports.retain_mut(|imp| match &mut imp.kind {
+            ImportKind::Global(g) => {
+                if let Some(ng) = gmap[g.index()] {
+                    *g = ng;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => true,
+        });
+        o.sp = gmap[o.sp.index()].expect("wgc: __stack_pointer dropped");
+        o.got.retain(|_, g| {
+            if let Some(ng) = gmap[g.index()] {
+                *g = ng;
+                true
+            } else {
+                false
+            }
+        });
+        for f in &mut o.funcs {
+            let Some(b) = f.body.as_mut() else {
+                continue;
+            };
+            for v in b.values.values_mut() {
+                if let ValueDef::Operator(
+                    O::GlobalGet { global_index } | O::GlobalSet { global_index },
+                    ..,
+                ) = v
+                {
+                    if let Some(ng) = gmap[global_index.index()] {
+                        *global_index = ng;
+                    } else {
+                        *v = ValueDef::None;
+                    }
+                }
+            }
+        }
+    }
+    if pliron_cfg::tracing_on() {
+        let dropped_d = live_d.iter().filter(|&&l| !l).count();
+        tracing::info!(
+            target: "pliron::stats",
+            "wasmgc {name}: dropped {} of {defined} fns, {dropped_d} of {nd} data",
+            dropped.len()
+        );
+    }
+    (dropped, live_d)
 }
 
 fn leb(out: &mut Vec<u8>, mut v: u32) {
@@ -10165,60 +10450,46 @@ fn link_funcs(ctx: &Context, st: &State) -> Vec<(String, u8)> {
         .collect()
 }
 
-/// The data half of `pliron.link` (count first), see `link_funcs`.
-fn link_data(ctx: &Context, st: &State) -> Vec<u8> {
-    let mut out = Vec::new();
-    let gs: Vec<_> = st
-        .globals
+/// The data half of `pliron.link`, kept structured until emit so `wgc` can
+/// trace live data relocations and drop unreachable `Local` data objects.
+fn link_data(ctx: &Context, st: &State) -> Vec<LinkDatum> {
+    st.globals
         .iter()
         .filter(|(n, g)| {
             g.init.is_some() && !st.funcs.contains_key(*n) && custom_section_name(g).is_none()
         })
-        .collect();
-    put_u32(&mut out, gs.len() as u32);
-    // (data index, priority) of the `.init_array.N` entries.
-    let mut prios: Vec<(u32, u32)> = Vec::new();
-    for (di, (n, g)) in gs.into_iter().enumerate() {
-        let init = g.init.unwrap();
-        let (size, _) = size_align(ctx, init.get_type(ctx));
-        let mut bytes = vec![0u8; size as usize];
-        let mut relocs = Vec::new();
-        write_const(ctx, st, init, 0, &mut bytes, &mut relocs);
-        put_str(&mut out, n);
-        let l = if g.linkage == Linkage::Import {
-            Linkage::Export
-        } else {
-            g.linkage
-        };
-        let prio = g.section.as_deref().and_then(init_array_priority);
-        prios.extend(
-            prio.filter(|&p| p != INIT_PRIO_DEFAULT)
-                .map(|p| (di as u32, p)),
-        );
-        out.push(link_flags(l) | if prio.is_some() { INIT_ARRAY } else { 0 } | if g.used {
-            USED
-        } else {
-            0
-        });
-        put_u32(&mut out, g.align.max(1) as u32);
-        put_u32(&mut out, bytes.len() as u32);
-        out.extend_from_slice(&bytes);
-        put_u32(&mut out, relocs.len() as u32);
-        for (off, sym, addend) in relocs {
-            put_u32(&mut out, off as u32);
-            out.push(st.funcs.contains_key(&sym) as u8);
-            put_str(&mut out, &sym);
-            out.extend_from_slice(&(addend as i32).to_le_bytes());
-        }
-    }
-    if !prios.is_empty() {
-        put_u32(&mut out, prios.len() as u32);
-        for (di, p) in prios {
-            put_u32(&mut out, di);
-            put_u32(&mut out, p);
-        }
-    }
-    out
+        .map(|(n, g)| {
+            let init = g.init.unwrap();
+            let (size, _) = size_align(ctx, init.get_type(ctx));
+            let mut bytes = vec![0u8; size as usize];
+            let mut relocs = Vec::new();
+            write_const(ctx, st, init, 0, &mut bytes, &mut relocs);
+            let l = if g.linkage == Linkage::Import {
+                Linkage::Export
+            } else {
+                g.linkage
+            };
+            let prio = g.section.as_deref().and_then(init_array_priority);
+            let flags = link_flags(l)
+                | if prio.is_some() { INIT_ARRAY } else { 0 }
+                | if g.used { USED } else { 0 };
+            let relocs = relocs
+                .into_iter()
+                .map(|(off, sym, addend)| {
+                    let is_func = st.funcs.contains_key(&sym);
+                    (off as u32, is_func, sym, addend as i32)
+                })
+                .collect();
+            LinkDatum {
+                name: n.clone(),
+                flags,
+                align: g.align.max(1) as u32,
+                bytes,
+                relocs,
+                prio,
+            }
+        })
+        .collect()
 }
 
 /// When no stack slots were ever allocated, the save/align/restore dance
@@ -10653,6 +10924,180 @@ mod mask_elim_tests {
     fn mask_of_wide_block_param_stays() {
         let (mut b, _) = body(false);
         assert_eq!(mask_elim(&mut b), 0);
+    }
+
+    #[test]
+    fn wgc_strips_inlined_void_callee_dead_data_and_unused_got() {
+        use pliron::builtin::ops::FuncOp;
+        use pliron::builtin::types::{FunctionType, UnitType};
+        use pliron::op::Op;
+        use pliron_ir_opt::state::{Exts, FuncInfo};
+
+        let mut m = Module::empty();
+        let mem = m.memories.push(MemoryData {
+            initial_pages: 0,
+            maximum_pages: None,
+            segments: vec![],
+        });
+        let table = m.tables.push(TableData {
+            ty: WT::FuncRef,
+            initial: 0,
+            max: None,
+            func_elements: None,
+        });
+        let mut o = Obj {
+            m,
+            sigs: FxHashMap::default(),
+            funcs: Vec::new(),
+            fidx: FxHashMap::default(),
+            got: FxHashMap::default(),
+            sp: Global::invalid(),
+            table,
+            mem,
+        };
+        o.sp = o.import_global("env", "__stack_pointer", true);
+        let g_dead = o.got_at(false, "dead_ro");
+        let g_live = o.got_at(false, "live_ro");
+
+        let void_sig = o.sig(SignatureData {
+            params: vec![WT::I32],
+            returns: vec![],
+        });
+        let i32_sig = o.sig(SignatureData {
+            params: vec![],
+            returns: vec![WT::I32],
+        });
+
+        // Local void callee: stores 1 to ptr param, then returns.
+        let mut callee_b = FunctionBody::new(&o.m, void_sig);
+        let p = callee_b.blocks[callee_b.entry].params[0].1;
+        let one = callee_b.add_op(callee_b.entry, O::I32Const { value: 1 }, &[], &[WT::I32]);
+        let _ = callee_b.add_op(
+            callee_b.entry,
+            O::I32Store {
+                memory: MemoryArg {
+                    align: 2,
+                    offset: 0,
+                    memory: mem,
+                },
+            },
+            &[p, one],
+            &[],
+        );
+        callee_b.set_terminator(callee_b.entry, Terminator::Return { values: vec![] });
+
+        // Exported caller: gets g_live, calls void callee(g_live), returns g_live.
+        let mut caller_b = FunctionBody::new(&o.m, i32_sig);
+        let ptr = caller_b.add_op(
+            caller_b.entry,
+            O::GlobalGet {
+                global_index: g_live,
+            },
+            &[],
+            &[WT::I32],
+        );
+        let _ = caller_b.add_op(
+            caller_b.entry,
+            O::Call {
+                function_index: Func::from(0u32),
+            },
+            &[ptr],
+            &[],
+        );
+        caller_b.set_terminator(caller_b.entry, Terminator::Return { values: vec![ptr] });
+
+        o.funcs.push(FDecl {
+            name: "local_void_callee".into(),
+            sig: void_sig,
+            body: Some(callee_b),
+            always: true,
+            hint: true,
+            no_inline: false,
+        });
+        o.fidx.insert("local_void_callee".into(), 0);
+        o.funcs.push(FDecl {
+            name: "exported_caller".into(),
+            sig: i32_sig,
+            body: Some(caller_b),
+            always: false,
+            hint: false,
+            no_inline: false,
+        });
+        o.fidx.insert("exported_caller".into(), 1);
+
+        // Inline the void callee into caller (verifies splice clears ValueDef::None).
+        winline(&mut o.funcs, false, o.sp);
+
+        let link_data = vec![
+            LinkDatum {
+                name: "dead_ro".into(),
+                flags: 0, // local data
+                align: 1,
+                bytes: vec![0xAA; 16],
+                relocs: vec![],
+                prio: None,
+            },
+            LinkDatum {
+                name: "live_ro".into(),
+                flags: 0, // local data, reachable via g_live
+                align: 1,
+                bytes: vec![0xBB; 16],
+                relocs: vec![],
+                prio: None,
+            },
+        ];
+
+        let mut st = State::default();
+        let mut ctx = pliron::context::Context::new();
+        let unit_ty = UnitType::get(&mut ctx).into();
+        let dummy_fn_ty = FunctionType::get(&mut ctx, vec![], vec![unit_ty]);
+        let dummy_op = FuncOp::new(&mut ctx, "dummy".try_into().unwrap(), dummy_fn_ty).get_operation();
+        let mk_info = |linkage| FuncInfo {
+            op: dummy_op,
+            ty: dummy_fn_ty.into(),
+            linkage,
+            exts: Exts::default(),
+            no_inline: false,
+            always_inline: false,
+            inline_hint: false,
+            cold: false,
+            nounwind: false,
+            odr: false,
+            sret_ty: None,
+            frozen: vec![],
+            noalias: vec![],
+            nonnull: vec![],
+            ret_nonnull: 0,
+            nparams: 0,
+            tail_cc: false,
+        };
+        st.funcs.insert("local_void_callee".into(), mk_info(Linkage::Local));
+        st.funcs.insert("exported_caller".into(), mk_info(Linkage::Export));
+
+        let (dropped, live_d) = wgc(&mut o, &link_data, &st, "test");
+        assert!(dropped.contains("local_void_callee"), "inlined void callee should be dropped");
+        assert!(o.funcs[0].body.is_none(), "dropped callee body must be cleared");
+        assert!(o.funcs[1].body.is_some(), "exported caller must stay live");
+        assert_eq!(live_d, vec![false, true], "dead_ro dropped, live_ro kept");
+        assert!(
+            !o.m.imports.iter().any(|i| i.name == "dead_ro"),
+            "unused GOT.mem dead_ro import should be compacted"
+        );
+        let new_live_g = o.got[&(false, "live_ro".to_string())];
+        assert!(new_live_g.index() < g_live.index(), "g_live should compact down");
+        let _ = g_dead;
+        // Verify caller's GlobalGet was remapped to new_live_g.
+        let body = o.funcs[1].body.as_ref().unwrap();
+        let got_refs: Vec<Global> = body
+            .blocks
+            .values()
+            .flat_map(|bl| bl.insts.iter())
+            .filter_map(|&v| match body.values[v] {
+                ValueDef::Operator(O::GlobalGet { global_index }, _, _) => Some(global_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got_refs, vec![new_live_g]);
     }
 }
 

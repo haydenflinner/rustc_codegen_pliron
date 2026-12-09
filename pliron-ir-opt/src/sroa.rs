@@ -33,7 +33,7 @@ use crate::types::{TyK, classify, leaves, size_align, struct_offsets};
 
 /// The largest alloca sroa scalarizes (memcpyopt's `BIGTMP` rule reads it).
 pub(crate) const MAX_SIZE: u64 = 512;
-const MAX_SLICES: usize = 64;
+const MAX_SLICES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -1127,10 +1127,12 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
     if typed.is_empty() {
         return Err("no typed slices");
     }
-    // `PLIRON_SROA_MAXSLICES=N` (default 64): refuse to scalarize an alloca
-    // with more typed slices than N — a by-value aggregate split into a
-    // dozen scalars is then moved slice by slice (and spilled/moved slice
-    // by slice at every block edge) instead of staying one memcpy.
+    // `PLIRON_SROA_MAXSLICES=N` (default 16): refuse to scalarize an alloca
+    // with more typed slices than N — a by-value aggregate split into dozens
+    // of scalars is then moved slice by slice (and spilled/moved slice by
+    // slice at every block edge) instead of staying one memcpy. 16 preserves
+    // 16-word crypto/hash states while cutting x86-64 syn -6.6% and
+    // regex-syntax -3.5% with zero hot-kernel codegen change.
     let max_slices = crate::env_get("PLIRON_SROA_MAXSLICES")
         .and_then(|v| v.parse().ok())
         .unwrap_or(MAX_SLICES);

@@ -258,7 +258,7 @@ impl From<StackAMode> for MemArg {
             StackAMode::IncomingArg(off, stack_args_size) => MemArg::IncomingArgOffset {
                 off: off - stack_args_size as i64,
             },
-            StackAMode::Slot(off) => MemArg::SlotOffset { off },
+            StackAMode::Slot(off) | StackAMode::SpillSlot(off) => MemArg::SlotOffset { off },
             StackAMode::OutgoingArg(off) => MemArg::OutgoingArgOffset { off },
         }
     }
@@ -1035,6 +1035,8 @@ impl ABIMachineSpec for S390xMachineDeps {
             clobber_size,
             fixed_frame_storage_size,
             stackslots_size,
+            stackslots_offset: 0,
+            spills_first: false,
             outgoing_args_size,
             clobbered_callee_saves: regs,
             function_calls,

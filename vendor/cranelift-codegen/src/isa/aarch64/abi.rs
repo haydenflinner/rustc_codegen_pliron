@@ -33,7 +33,7 @@ impl From<StackAMode> for AMode {
             StackAMode::IncomingArg(off, stack_args_size) => AMode::IncomingArg {
                 off: i64::from(stack_args_size) - off,
             },
-            StackAMode::Slot(off) => AMode::SlotOffset { off },
+            StackAMode::Slot(off) | StackAMode::SpillSlot(off) => AMode::SlotOffset { off },
             StackAMode::OutgoingArg(off) => AMode::SPOffset { off },
         }
     }
@@ -1608,6 +1608,8 @@ impl ABIMachineSpec for AArch64MachineDeps {
             clobber_size,
             fixed_frame_storage_size,
             stackslots_size,
+            stackslots_offset: 0,
+            spills_first: false,
             outgoing_args_size,
             clobbered_callee_saves: regs,
             function_calls,
