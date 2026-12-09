@@ -42,35 +42,52 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-12-07**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `32158c7b`. The card is mixed-date on
-purpose: wasm runtime, CMP, MEM, SIZ and STK are the 12-07 runs; native
-runtime keeps the quiet 2026-11-16 table (its geomean has not moved
-outside that lane's run-to-run spread, see below); COR is the 11-16
-crates run.
+**Last measured 2026-12-08**, aarch64-apple-darwin,
+nightly-2026-10-22, backend `c6d07c11`. All six categories were measured
+on 12-08 (two full `parity.py` runs plus fresh tier-1 `crates.py` 20/20
+on both macOS and `big-vps`); the native kernel table below retains the
+quiet 2026-11-16 breakdown (12-08 run 2 native geomean `0.876` sits
+inside its run-to-run spread; see `history/2026-12-08-scorecard-and-fuzz-fixes.md`).
 
-**Overall 97** (2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94,
-2026-11-07: 94).
+**Overall 97** (2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95,
+2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **109** | **101** | **70** | **70** | **98** | **100** |
+| **109** | **99** | **72** | **70** | **98** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.882 | 109 | native 0.873 (quiet 11-16) · wasm 0.890 (12-07) |
-| CMP compile time | 15 | 0.991 | 101 | 5 inputs (12-07) |
-| MEM compile memory | 10 | 1.523 | 70 | peak RSS, 5 inputs (12-07) |
-| SIZ code size | 10 | 1.514 | 70 | machine code, 5 inputs + wasm module 1.57 (12-07, same bytes as 12-06) |
-| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (12-07) |
-| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (11-16 run) |
+| SPD runtime speed | 30 | 0.883 | 109 | native 0.876 · wasm 0.891 (12-08 run 2) |
+| CMP compile time | 15 | 1.007 | 99 | 5 inputs (12-08 run 2; run 1: 1.001 / 100) |
+| MEM compile memory | 10 | 1.481 | 72 | peak RSS, 5 inputs (12-08, both runs; down from 1.523 / 70 via default-on `PLIRON_IRCOMPACT`) |
+| SIZ code size | 10 | 1.514 | 70 | machine code, 5 inputs + wasm module 1.57 (12-08, unchanged) |
+| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (12-08, unchanged) |
+| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (12-08 run on macOS and `big-vps`) |
 
-Correctness inputs: the 11-16 crates tier 1 run in the default
-`--deps stock` mode (the crates' own code only); the UI input is the
-2026-10-27 stage-2 self-host run. x86-64 was last measured 2026-11-29.
-No fresh correctness-suite artifacts exist in this worktree, so COR
-retains that clean input rather than treating missing artifacts as a
-regression.
+Correctness inputs: fresh 2026-12-08 tier-1 `crates.py` runs in the
+default `--deps stock` mode (20/20 crates, 0 pliron-only on both
+`aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`); the UI input is
+the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`,
+`c6d07c11`)** was measured 2026-12-08/09 UTC: **Overall 91** — SPD **106**
+(`0.922`: native `0.965`, wasm `0.880`), CMP **84** (`1.255`), MEM **65**
+(`1.625`), SIZ **63** (`1.672`, wasm module `1.58`), STK **94** (`1.079`,
+334 shared fns), COR **100** (`1.000`, 20/20 crates). Windows x86-64 was
+last measured 2026-11-29.
+
+What moved on 12-08 (`history/2026-12-08-scorecard-and-fuzz-fixes.md`):
+- **MEM `1.523` (70) -> `1.481` (72)**: repeatable across both 12-08
+  runs after `d3e5131a` enabled IR pool compaction (`PLIRON_IRCOMPACT`)
+  by default. The opt-in `PLIRON_CONSTINTER` and `PLIRON_XCGU_HOME_DATA`
+  levers are still default-off.
+- **COR refreshed 11-16 -> 12-08**: 20/20 tier-1 crates clean on both
+  macOS and `big-vps`, plus five fuzz/gate correctness fixes landed
+  (`ae9869e8`..`c6d07c11`, `big-vps` gate 154/154 green).
+- **SPD / CMP / SIZ / STK steady vs 12-07**: run 1 (`c566e3f8`) gave
+  Overall 96 (`native 0.899`, `wasm 0.892`, `CMP 1.001`), run 2
+  (`c6d07c11`) gave Overall 97 (`native 0.876`, `wasm 0.891`,
+  `CMP 1.007`); SIZ (`1.514`, 149 vs 95 KiB wasm module) and STK
+  (`1.022`) are unchanged.
 
 How the 12-07 numbers were judged (`history/2026-12-07-quiet-parity.md`):
 `harness/parity.py` ran twice between 04:20 and 04:47 on a machine with
@@ -81,25 +98,21 @@ measured in the same hour as a control.
 - **CMP 0.930 -> 0.991 is a real regression.** The two runs gave 1.010
   and 0.991, an interleaved 7-round A/B 0.985, and the 11-16 backend
   still measures 0.926 on the same machine in the same hour. By input
-  (today / 11-16 backend, wall): syn 1.22 / 1.10, regex-syntax 1.12 /
+  (12-07 / 11-16 backend, wall): syn 1.22 / 1.10, regex-syntax 1.12 /
   1.00, kernels-wasm 0.99 / 0.72, regex-wasm 0.92 / 0.89, kernels 0.75 /
   0.97. Not bisected.
-- **wasm 0.922 -> 0.890**: both runs 0.890, and an independent
-  `--perturb=8` run at 01:20 gave 0.893. `matmul` 0.731 -> 0.468 carries
-  most of it; `parse_only` (0.888 -> 0.949) and `sieve` (0.967 -> 1.018)
-  went the other way.
-- **Native stays 0.873.** The two runs gave 0.887 and 0.864, and the
-  11-16 backend measured 0.891 that hour: the lane repeats to about
-  +-1.5% on the geomean and +-5% on a kernel, and today's backend is
-  inside that. Individual kernels did move against the 11-16 backend on
-  both runs, so those rows of the table below are stale:
+- **wasm 0.922 -> 0.890**: both 12-07 runs 0.890 (12-08: 0.892 / 0.891),
+  and an independent `--perturb=8` run at 01:20 gave 0.893. `matmul`
+  0.731 -> 0.468 carries most of it; `parse_only` (0.888 -> 0.949) and
+  `sieve` (0.967 -> 1.018) went the other way.
+- **Native stays ~0.873.** The two 12-07 runs gave 0.887 and 0.864 (12-08:
+  0.899 and 0.876), and the 11-16 backend measured 0.891 that hour: the
+  lane repeats to about +-1.5% on the geomean and +-5% on a kernel, and
+  today's backend is inside that. Individual kernels did move against the
+  11-16 backend on both runs, so those rows of the table below are stale:
   `chars_ascii` now about 0.65 and `sortw` about 0.99 (regressions),
   `iterw` about 0.60, `arrayvec` about 0.87 and `varint_postcard` about
   0.80 (improvements).
-- MEM 1.519 -> 1.523, SIZ and STK unchanged from 12-06. The opt-in
-  memory lever (`PLIRON_CONSTINTER`; `PLIRON_IRCOMPACT` is now default-on)
-  and the opt-in size lever `PLIRON_XCGU_HOME_DATA` are not in these
-  numbers.
 
 Since the 2026-11-16 card: SIZ 1.580 -> 1.514 (wasm bench module 1.83 ->
 1.57, 95 KiB LLVM vs 149 KiB pliron; five-input machine-code geomean
@@ -665,6 +678,14 @@ in the scoreboard and in the linked history files.
   pre-pass scans the still-vreg stream and `to_real_reg()` unwrapped
   on every cmp/test — a panic aarch64 never saw (`flag_kind` defaults
   to `Other` there). Notes: `history/x64-notes.md` "2026-11-29".
+  **2026-12-08/09 UTC x86-64 Linux (`big-vps`, `c6d07c11`)**: card **91**
+  — SPD **106** (native geomean **0.965** over 19 kernels, wasm **0.880**
+  over 16), CMP **84** (1.255), MEM **65** (1.625), SIZ **63** (1.672;
+  wasm module 1.58 = 150 vs 95 KiB), STK **94** (1.079), COR **100**
+  (20/20 tier-1 crates, 0 pliron-only). Native outliers: `chars_ascii`
+  1.998, `nbody` 1.108, `sieve` 1.097; wins: `iterw` 0.421, `eqbug`
+  0.803, `chars_alpha` 0.806, `contains_rng` 0.820. Notes:
+  `history/2026-12-08-scorecard-and-fuzz-fixes.md`.
   2026-12 follow-ups on the same box: `tokenize` ~**0.91** (faster
   than LLVM — `ASSUMENN` seeds the cursor's nonnull through
   `assume(!ptr.is_null())`'s `xor`-peeled form, killing the
