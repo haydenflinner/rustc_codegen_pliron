@@ -2594,7 +2594,13 @@ pub fn run(
                             .contains(&b)
                     {
                         "reject (fanin)"
-                    } else if model && !free && !hot_site && !lean && grown + sn > growth {
+                    } else if model
+                        && !free
+                        && !hot_site
+                        && !lean
+                        && !f.always_inline
+                        && grown + sn > growth
+                    {
                         "reject (growth)"
                     } else if wasm_growth > 0
                         && !free
@@ -2616,7 +2622,7 @@ pub fn run(
                                 .n;
                             *cl += ce;
                         }
-                        if (model && !free && !lean)
+                        if (model && !free && !lean && !f.always_inline)
                             || (wasm_growth > 0 && !free && !hot_raised && !f.always_inline)
                         {
                             grown += sn;
