@@ -753,39 +753,58 @@ fn hoists_inner(
     safe && nw_w == 0
 }
 
-/// `PLIRON_LICM_GTE=1`: the `notrap` loads that execute every time the
-/// loop is entered, before anything else can happen. Starting at the
-/// header, follow the straight line of blocks a plain `jump` leads to
-/// inside the loop (never back to the header) and collect loads until the
-/// first instruction that can keep the rest from running: a call (it may
-/// not return, or unwind), a return, a trapping instruction other than a
-/// `notrap` memory access, or a conditional terminator.
+fn may_exit_or_trap(func: &Function, i: Inst) -> bool {
+    let op = func.dfg.insts[i].opcode();
+    op.is_call()
+        || op.is_return()
+        || op.is_terminator()
+        || op.other_side_effects()
+        || (op.can_trap() && !loadfwd::notrap(func, i))
+}
+
+/// True if nothing in `b` strictly before `target` can unwind, exit, trap, or
+/// observe side effects that prevent `target` from executing whenever `b` is
+/// entered.
+fn safe_at_block_head(func: &Function, b: Block, target: Inst) -> bool {
+    for j in func.layout.block_insts(b) {
+        if j == target {
+            return true;
+        }
+        if may_exit_or_trap(func, j) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Non-terminator instructions that execute every time the loop is entered,
+/// before anything else can happen. Starting at the header, follow the
+/// straight line of blocks a plain `jump` leads to inside the loop (never back
+/// to the header) and collect instructions until the first instruction that can
+/// keep the rest from running: a call (it may not return, or unwind), a return,
+/// a trapping instruction other than a `notrap` memory access, an instruction
+/// with other side effects, or a conditional terminator.
 ///
-/// Hoisting such a load to the loop's entry edge is not speculation. The
-/// entry edge runs only when the header runs next, so the load would have
-/// executed on the first iteration with the same (loop-invariant)
-/// address, and nothing before it in that iteration could have stopped
-/// it or called out. The value is a separate matter: the caller's clobber
-/// scan still requires no loop write to reach the location. A load
-/// behind any branch (or after a call) inside the loop is not collected:
-/// whether it runs depends on that iteration.
-fn guaranteed_loads(func: &Function, h: Block, body: &FxHashSet<Block>) -> FxHashSet<Inst> {
+/// Hoisting such an instruction to the loop's entry edge is not speculation:
+/// the entry edge runs only when the header runs next, so the instruction would
+/// have executed on the first iteration before anything could stop it or call
+/// out. Any instruction outside this set is speculatively hoisted when moved to
+/// the preheader, so site-scoped facts (`!nonnull`, `inbounds` `derived`,
+/// `vfacts` load ranges / `nuw` / `nsw`) must be demoted/dropped on it.
+fn guaranteed_insts(func: &Function, h: Block, body: &FxHashSet<Block>) -> FxHashSet<Inst> {
     const MAX_CHAIN: usize = 64;
     let mut out = FxHashSet::default();
     let mut cur = h;
     for _ in 0..MAX_CHAIN {
         for i in func.layout.block_insts(cur) {
             let op = func.dfg.insts[i].opcode();
-            if op == Opcode::Load && loadfwd::notrap(func, i) {
-                out.insert(i);
-                continue;
-            }
             if op.is_terminator() {
                 break;
             }
-            if op.is_call() || op.is_return() || (op.can_trap() && !loadfwd::notrap(func, i)) {
+            if may_exit_or_trap(func, i) {
                 return out;
             }
+            out.insert(i);
         }
         let Some(t) = func.layout.last_inst(cur) else {
             return out;
@@ -825,6 +844,7 @@ fn run_loop(
     pe: Option<&loadfwd::ProvEsc>,
     gte_on: bool,
     press_off: bool,
+    mut speculated: Option<&mut FxHashMap<Inst, (Block, bool)>>,
 ) -> usize {
     let h = la.loop_header(lp);
     // `shel`: the `noalias` entry params whose provenance can't escape
@@ -949,10 +969,12 @@ fn run_loop(
             _ => false,
         }
     };
-    let gte = if gte_on { guaranteed_loads(func, h, &body) } else { FxHashSet::default() };
+    let gte_all = guaranteed_insts(func, h, &body);
+    let empty_gte = FxHashSet::default();
+    let gte = if gte_on { &gte_all } else { &empty_gte };
     if debug && !gte.is_empty() {
         if pliron_cfg::tracing_on() {
-            tracing::debug!(target: "pliron::licm", "licm gte {h:?} of {}: {} loads", func.name, gte.len())
+            tracing::debug!(target: "pliron::licm", "licm gte {h:?} of {}: {} insts", func.name, gte.len())
         };
     }
     // The loop's memory-writing instructions, for load-hoist checks.
@@ -1160,6 +1182,14 @@ fn run_loop(
                         .collect();
                     for (a, r) in func.dfg.inst_args_mut(i).iter_mut().zip(args) {
                         *a = r;
+                    }
+                    if !gte_all.contains(&i)
+                        && let Some(spec) = speculated.as_deref_mut()
+                    {
+                        let at_head = safe_at_block_head(func, b, i);
+                        // Keep the earliest original block if nested loops
+                        // hoist `i` more than once in the same pass.
+                        spec.entry(i).or_insert((b, at_head));
                     }
                     func.layout.remove_inst(i);
                     func.layout.insert_inst(i, anchor.or(ph_inst).unwrap());
@@ -2082,6 +2112,35 @@ pub fn run(
     // `bool` is `press_off` alone, which is what the tests pass.
     opts: impl Into<LicmOpts>,
 ) -> usize {
+    run_spec(
+        func, an, noalias, scoped_na, deref, nw, cfrozen, nounwind, scoped, breg, rpar, ofz, nocap,
+        nashel, opts, None,
+    )
+}
+
+/// Like [`run`], also recording every instruction speculatively hoisted out of
+/// its original block as `inst -> (orig_block, safe_at_block_head)` so the
+/// pipeline can drop/demote site-scoped facts (`!nonnull`, `inbounds`,
+/// `vfacts` load ranges and no-wrap flags).
+#[allow(clippy::too_many_arguments)]
+pub fn run_spec(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    noalias: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    deref: &FxHashMap<Value, (u64, bool)>,
+    nw: &FxHashMap<FuncRef, bool>,
+    cfrozen: &FxHashMap<FuncRef, u64>,
+    nounwind: &FxHashSet<FuncRef>,
+    scoped: &FxHashMap<Inst, pliron::context::Ptr<pliron::basic_block::BasicBlock>>,
+    breg: &FxHashMap<Block, pliron::context::Ptr<pliron::basic_block::BasicBlock>>,
+    rpar: &pliron::cols::ColMap<pliron::context::Ptr<pliron::basic_block::BasicBlock>, pliron::context::Ptr<pliron::basic_block::BasicBlock>>,
+    ofz: &FxHashMap<Value, Vec<(u64, pliron::context::Ptr<pliron::basic_block::BasicBlock>)>>,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    nashel: bool,
+    opts: impl Into<LicmOpts>,
+    mut speculated: Option<&mut FxHashMap<Inst, (Block, bool)>>,
+) -> usize {
     let opts: LicmOpts = opts.into();
     let press_off = opts.press_off;
     let mut la = LoopAnalysis::new();
@@ -2189,6 +2248,7 @@ pub fn run(
             run_loop(
                 func, &ps, &stop, noalias, cfg, dt, &la, lp, iso_l, &escapes, deref, scoped_na, nw, nounwind, debug,
                 scoped, breg, rpar, ofz, pe.as_ref(), gte_on, press_off,
+                speculated.as_deref_mut(),
             )
         };
         n += n2;

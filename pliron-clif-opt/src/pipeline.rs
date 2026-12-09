@@ -226,7 +226,7 @@ pub struct Pipe<'a> {
     pub func_id: FuncId,
     pub nonnull: &'a mut FxHashSet<Value>,
     /// rustc's load ranges and no-wrap flags (`vfacts`).
-    pub vfacts: &'a crate::vfacts::VFacts,
+    pub vfacts: &'a mut crate::vfacts::VFacts,
     pub derived: &'a mut VMap<Value>,
     pub frozen: &'a mut FxHashMap<Value, u64>,
     pub noalias: &'a mut FxHashSet<Value>,
@@ -1327,7 +1327,7 @@ fn corpus_dump(p: &mut Pipe) {
         stub_extent: Default::default(),
         undef: None,
         lifetime_starts: None,
-        vfacts: Some(p.vfacts),
+        vfacts: Some(&*p.vfacts),
     };
     // Extra replay facts `diffcheck-facts` can't express: the per-callee
     // nocapture arg positions (a `(Inst, arg)` set on `Pipe`) re-keyed by
@@ -1712,7 +1712,7 @@ fn facts_of<'a>(p: &'a Pipe) -> crate::diffcheck::Facts<'a> {
         stub_extent: crate::diffcheck::stub_extents(&p.clctx.func, |i, k| p.nocap.get(&(i, k)).copied()),
         undef: None,
         lifetime_starts: None,
-        vfacts: Some(p.vfacts),
+        vfacts: Some(&*p.vfacts),
     }
 }
 
@@ -3047,6 +3047,34 @@ fn s_ldrot(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+/// Drop/demote site-scoped value facts on instructions speculatively hoisted
+/// out of their original block (e.g. by LICM hoisting a `!nonnull` load out of
+/// an enum-variant arm into a loop preheader).
+///
+/// Leaving a speculated `!nonnull` load in `p.nonnull` lets a later `loadfwd2`
+/// CSE the loop's raw discriminant load with the hoisted load, after which
+/// `edgespec`/`nullfold2` folds away the niche variant arm (observed in
+/// `rapier3d::dynamics::ccd::sweeps::sweep_fast_body`, deleting `FullBvh`).
+/// When `at_block_head` is true, `nonnull` and `derived` are demoted into
+/// `p.site_facts` anchored at `orig_block`, preserving guarded-arm null folds
+/// without poisoning the preheader or sibling arms; `vfacts` load ranges and
+/// `nuw`/`nsw` flags are dropped outright.
+fn demote_speculated(p: &mut Pipe, speculated: &FxHashMap<Inst, (Block, bool)>) {
+    use cranelift_codegen::ir::ProgramPoint;
+    for (&inst, &(orig_block, at_block_head)) in speculated {
+        for &v in p.clctx.func.dfg.inst_results(inst) {
+            if p.nonnull.remove(&v) && at_block_head {
+                p.site_facts.add_nonnull(v, ProgramPoint::Block(orig_block));
+            }
+            if let Some(base) = p.derived.remove(&v) && at_block_head {
+                p.site_facts.add_derived(v, base, ProgramPoint::Block(orig_block));
+            }
+            p.vfacts.range.remove(&v);
+            p.vfacts.nw.remove(&v);
+        }
+    }
+}
+
 fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
     // `PLIRON_LICM_DOMCOND=1`: fold branches a dominating check decides
     // before LICM looks for escapes. regex's `follow_epsilons` asserts
@@ -3067,7 +3095,8 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
     }
     let breg_now = live_block_region(p);
     let no_nocap = FxHashMap::default();
-    let k = licm::run(
+    let mut speculated: FxHashMap<Inst, (Block, bool)> = FxHashMap::default();
+    let k = licm::run_spec(
         &mut p.clctx.func,
         an,
         p.noalias,
@@ -3089,7 +3118,11 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
             gte: p.target.is_wasm() && pliron_cfg::env_is("PLIRON_LICM_GTE_WASM", "1"),
             slotprov: p.target.is_wasm() && pliron_cfg::env_is("PLIRON_LICM_SLOTPROV_WASM", "1"),
         },
+        Some(&mut speculated),
     );
+    if !speculated.is_empty() {
+        demote_speculated(p, &speculated);
+    }
     // Hoisting can expose `base + iv` adds whose base was loop-internal
     // at indvars time; stepping them into params evicts the base's live
     // range from the loop.
@@ -5704,7 +5737,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // share destinations here, before edge duplication. Opt-in.
         step("switchadapt", "switchadapt", Gate::OptIn("PLIRON_SWITCHADAPT"), s_switchadapt)
             .needs(shape::SWITCH),
-        cstep("licm", "licm", Gate::Flag(FlagId::Licm), s_licm)
+        step("licm", "licm", Gate::Flag(FlagId::Licm), s_licm)
             .needs(shape::LOOPS)
             .creates_all(),
         step("revnorm", "revnorm", Gate::Env("PLIRON_REVNORM"), s_revnorm).needs(shape::LOOPS),
@@ -5775,7 +5808,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // their len/min/carry parts are invariant in every enclosing loop
         // but the only licm already ran. matmul's guard re-evaluates
         // `min(n-1, len)` and the offset chain ~n² times; hoist it.
-        cstep("licm2", "licm", Gate::Flag(FlagId::Licm), s_licm)
+        step("licm2", "licm", Gate::Flag(FlagId::Licm), s_licm)
             .needs(shape::LOOPS)
             .creates_all(),
         step("switchmap", "", Gate::Env("PLIRON_SWITCHMAP"), s_switchmap).needs(shape::SWITCH),
@@ -5843,7 +5876,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // hoist could not move (e.g. bcheck's versioned loop header: the
         // thread-base chain is cloned K times into the unrolled group and
         // would recompute per iteration).
-        cstep("licm3", "", Gate::Flag(FlagId::Licm), s_licm)
+        step("licm3", "", Gate::Flag(FlagId::Licm), s_licm)
             .needs(shape::LOOPS)
             .creates_all(),
         // Merge identical constants across dominated blocks — unroll/clone
@@ -6804,6 +6837,7 @@ mod tests {
     let nocap: FxHashMap<(Inst, u32), u64> = Default::default();
     let wclean: FxHashSet<(Inst, u32)> = Default::default();
     let mut nonnull = nonnull;
+    let mut vfacts = crate::vfacts::VFacts::default();
     let mut derived = VMap::default();
     let mut frozen = FxHashMap::default();
     let mut noalias = FxHashSet::default();
@@ -6825,7 +6859,7 @@ mod tests {
         func_id: FuncId::from_u32(0),
         uen_syms: &uen_syms,
         nonnull: &mut nonnull,
-        vfacts: &Default::default(),
+        vfacts: &mut vfacts,
         derived: &mut derived,
         frozen: &mut frozen,
         noalias: &mut noalias,
@@ -6972,6 +7006,88 @@ mod tests {
                 p.nonnull.contains(&v2),
                 "same-block result->result carry dropped a covered fact"
             );
+        });
+    }
+
+    /// Speculatively hoisting a `!nonnull` load (or a `vfacts`-ranged load)
+    /// out of a guarded variant arm into a loop preheader must drop it from
+    /// `p.nonnull` / `p.vfacts` and demote `nonnull` to `p.site_facts` at its
+    /// original arm. Otherwise a later `loadfwd2` CSEs the loop's raw niche
+    /// discriminant load with the hoisted load, and `fold_nulls_late` deletes
+    /// the null-niche variant arm (`rapier3d::dynamics::ccd::sweeps::sweep_fast_body`).
+    #[test]
+    fn licm_speculative_hoist_demotes_nonnull_and_vfacts() {
+        let src = r#"
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    jump block1(v2, v2)
+
+block1(v3: i64, v4: i64):
+    v5 = icmp ult v3, v1
+    brif v5, block2, block6
+
+block2:
+    v6 = load.i64 notrap v0
+    brif v6, block3, block4
+
+block3:
+    v7 = load.i64 notrap v0
+    v8 = load.i8 notrap v0+8
+    v9 = uextend.i64 v8
+    v10 = iadd v7, v9
+    v11 = iadd v4, v10
+    jump block5(v11)
+
+block4:
+    v12 = iconst.i64 99
+    v13 = iadd v4, v12
+    jump block5(v13)
+
+block5(v14: i64):
+    v15 = iconst.i64 1
+    v16 = iadd v3, v15
+    jump block1(v16, v14)
+
+block6:
+    return v4
+}
+"#;
+        let func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let v = |n: u32| Value::from_u32(n);
+        let (v0, v6, v7, v8) = (v(0), v(6), v(7), v(8));
+        let mut nonnull = FxHashSet::default();
+        nonnull.insert(v7);
+        with_test_pipe("licm_spec_demote", func, nonnull, |p| {
+            p.deref.insert(v0, (16, false));
+            p.vfacts.range.insert(v8, (8, 0, 1));
+            let mut an = Analysis::default();
+            let k = s_licm(p, &mut an);
+            assert!(k > 0, "expected LICM to hoist invariant loads from deref pointer");
+            assert!(
+                !p.nonnull.contains(&v7),
+                "speculatively hoisted !nonnull load stayed in global p.nonnull"
+            );
+            assert!(
+                p.site_facts.nonnull.contains_key(&v7),
+                "expected hoisted !nonnull load to be demoted to site_facts at its original arm"
+            );
+            assert!(
+                !p.vfacts.range.contains_key(&v8),
+                "speculatively hoisted ranged load kept its global vfacts.range"
+            );
+            // Even if loadfwd2 aliases the raw discriminant load `v6` to `v7`,
+            // `fold_nulls_late` must NOT fold `brif v6, block3, block4`!
+            let _ = s_loadfwd2(p, &mut an);
+            carry_aliases(p, &mut an);
+            let folds = jumpthread::fold_nulls_late(
+                &mut p.clctx.func,
+                p.nonnull,
+                p.derived,
+                &p.site_facts,
+            );
+            assert_eq!(folds, 0, "discriminant branch must not fold via speculated !nonnull load");
+            let _ = v6;
         });
     }
 }

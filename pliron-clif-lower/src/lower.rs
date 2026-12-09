@@ -1124,7 +1124,7 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
                 func_id: j.id,
                 uen_syms: &j.uen_syms,
                 nonnull: &mut j.nonnull,
-                vfacts: &j.vfacts,
+                vfacts: &mut j.vfacts,
                 derived: &mut j.derived,
                 frozen: &mut j.frozen,
                 noalias: &mut j.noalias,

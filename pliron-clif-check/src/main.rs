@@ -474,6 +474,7 @@ fn with_pipe_lts<R>(
         }
     }
     let mut fact_bits = cranelift_codegen::entity::SecondaryMap::new();
+    let mut vfacts = facts.vfacts.clone();
     let uen_syms = Default::default();
     let wasm_mode = pliron_cfg::env_is("PLIRON_CLIF_WASM", "1");
     pliron_clif_opt::diffcheck::set_ptr32(wasm_mode);
@@ -487,7 +488,7 @@ fn with_pipe_lts<R>(
         func_id,
         uen_syms: &uen_syms,
         nonnull: &mut nonnull,
-        vfacts: &facts.vfacts,
+        vfacts: &mut vfacts,
         derived: &mut derived,
         frozen: &mut frozen,
         noalias: &mut noalias,
