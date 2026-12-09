@@ -3399,3 +3399,14 @@ entries and is not in this bug class.
     `traps`, `relocs`, `call_sites`, `patchable_call_sites`, `debug_tags`,
     `user_stack_maps`, `unwind_info`, and `srclocs`. Measured on x86-64:
     `kernels` -4.4%, `regex-syntax` -3.2%, `syn` -4.2%.
+
+75. `DataFlowGraph::clone_inst` deep-clones jump and exception tables
+    (`src/ir/dfg.rs`): `InstructionData::deep_clone` only cloned inline
+    `ValueList` operands, leaving `BranchTable`'s `JumpTable` handle and
+    `TryCall`/`TryCallIndirect`'s `ExceptionTable` handle aliased between the
+    original and cloned instructions. Mutating block arguments on one copy
+    (e.g. `apply_param_drops` after `taildup`) double-edited the shared
+    `BlockCall` `ValueList`, causing OOB panics (`ravif` in `image`) and
+    miscompiled EH edges (`hashbrown` `RawTable::clone_from` under
+    `PLIRON_SEH=1`). `clone_inst` now pushes deep-cloned `JumpTableData` /
+    `ExceptionTableData` entries. Regression: `dfg::tests::cloning_tables`.

@@ -1442,10 +1442,34 @@ fn promote(
                 }
                 InstructionData::Call { func_ref, .. } => {
                     unwind_call |= !nounwind.contains(&func_ref);
+                    if let Some(s) = shel {
+                        for &a in func.dfg.inst_args(i) {
+                            if let Some(&m) = s.pe.taint.get(&func.dfg.resolve_aliases(a)) {
+                                tainted |= m;
+                            }
+                        }
+                    }
                     continue;
                 }
                 InstructionData::CallIndirect { .. } => {
                     unwind_call = true;
+                    if let Some(s) = shel {
+                        for &a in func.dfg.inst_args(i) {
+                            if let Some(&m) = s.pe.taint.get(&func.dfg.resolve_aliases(a)) {
+                                tainted |= m;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                InstructionData::TryCall { .. } | InstructionData::TryCallIndirect { .. } => {
+                    if let Some(s) = shel {
+                        for &a in func.dfg.inst_args(i) {
+                            if let Some(&m) = s.pe.taint.get(&func.dfg.resolve_aliases(a)) {
+                                tainted |= m;
+                            }
+                        }
+                    }
                     continue;
                 }
                 _ => {
@@ -1461,17 +1485,18 @@ fn promote(
             // `V` — may-alias as far as the group scan is concerned.
             let (r, o) = loadfwd::norm_root(func, ps, na, addr.0);
             let o = o.wrapping_add(i64::from(addr.1));
+            // An access through a `live` candidate's derived address
+            // (`v1+i` — `s.head[h]` in `compress_inner`, or a `scoped_na`
+            // derived from `v1`) reaches its pointee at another offset or
+            // root: no loc on `v1` may promote.
+            if let Some(s) = shel
+                && let Root::V(x) = r
+                && let Some(&m) = s.pe.taint.get(&x)
+            {
+                let own = s.pe.bit.get(&x).copied().unwrap_or(0);
+                tainted |= m & !own;
+            }
             if !cand.contains(&r) {
-                // An access through a `live` candidate's derived address
-                // (`v1+i` — `s.head[h]` in `compress_inner`) reaches its
-                // pointee at an unknown offset: no loc on it may
-                // promote.
-                if let Some(s) = shel
-                    && let Root::V(x) = r
-                    && let Some(&m) = s.pe.taint.get(&x)
-                {
-                    tainted |= m;
-                }
                 // An operand-frozen access is never a candidate: the scope
                 // is re-entered each iteration, so its reads must see the
                 // previous iteration's stores, which promotion would hold
@@ -3476,5 +3501,96 @@ mod tests {
              free too — the worst case under pressure is a reload per use, \
              the same cost the unhoisted load pays (`=1` keeps refusing)"
         );
+    }
+
+    /// A sheltered `noalias` root passed to a `nocap` call inside the loop
+    /// does not escape (`provescapes` keeps it in `shel.live`), so the callee
+    /// can still read and write `*v0` during the call. `promote` must NOT
+    /// promote `(V(v0), off)` into an SSA register across that call (rayon
+    /// `WalkTreePrefix` / `walk_tree_prefix_degree5`).
+    #[test]
+    fn sheltered_noalias_nocap_call_does_not_promote() {
+        use cranelift_codegen::ir::{ExtFuncData, ExternalName};
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+
+        let mut csig = Signature::new(CallConv::Fast);
+        csig.params.push(AbiParam::new(types::I64));
+        let csig_ref = func.import_signature(csig);
+        let callee = func.import_function(ExtFuncData {
+            name: ExternalName::testcase("callee"),
+            signature: csig_ref,
+            colocated: false,
+            patchable: false,
+        });
+
+        let b0 = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let done = func.dfg.make_block();
+        for b in [b0, h, done] {
+            func.layout.append_block(b);
+        }
+        let v0 = func.dfg.append_block_param(b0, types::I64);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+        let c0 = cur.ins().iconst(types::I64, 0);
+        cur.ins().jump(h, &[c0.into()]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        let iv = cur.func.dfg.append_block_param(h, types::I64);
+        cur.ins()
+            .store(MemFlagsData::new().with_notrap(), iv, v0, 0);
+        let call_i = cur.ins().call(callee, &[v0]);
+        let _x = cur
+            .ins()
+            .load(types::I64, MemFlagsData::new().with_notrap(), v0, 0);
+        let iv1 = cur.ins().iadd_imm_s(iv, 1);
+        let cond = cur.ins().icmp_imm_s(IntCC::UnsignedLessThan, iv1, 10);
+        cur.ins().brif(cond, h, &[iv1.into()], done, &[]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(done);
+        cur.ins().return_(&[]);
+
+        let na: FxHashSet<Value> = [v0].into_iter().collect();
+        let mut deref = FxHashMap::default();
+        deref.insert(v0, (64, true));
+        let mut nounwind = FxHashSet::default();
+        nounwind.insert(callee);
+        let mut nocap = FxHashMap::default();
+        nocap.insert((call_i, 0u32), 0u64);
+
+        let mut an = crate::pipeline::Analysis::default();
+        run(
+            &mut func,
+            &mut an,
+            &na,
+            &FxHashSet::default(),
+            &deref,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &nounwind,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &pliron::cols::ColMap::default(),
+            &FxHashMap::default(),
+            &nocap,
+            true,
+            false,
+        );
+        let stores_in_loop = func
+            .layout
+            .block_insts(h)
+            .filter(|&i| matches!(func.dfg.insts[i], InstructionData::Store { .. }))
+            .count();
+        assert_eq!(
+            stores_in_loop, 1,
+            "store to sheltered noalias root passed to nocap call must stay in loop:\n{}",
+            func.display()
+        );
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
+            panic!("licm produced invalid IR: {e}\n{}", func.display());
+        }
     }
 }

@@ -5497,6 +5497,8 @@ pub fn webmerge_ctx(
                     || !tj.is_int()
                     || ti.bits() >= tj.bits()
                     || pmap.contains_key(&ps[i])
+                    || pend.contains_key(&i)
+                    || param_drops.contains(&ps[i])
                     || cands.iter().any(|&(x, _)| x == i)
                 {
                     continue;
@@ -5522,7 +5524,7 @@ pub fn webmerge_ctx(
         }
         for (ix, rk) in cands {
             let p = ps[ix];
-            if pmap.contains_key(&p) {
+            if pmap.contains_key(&p) || param_drops.contains(&p) {
                 continue;
             }
             let resolved = crate::proots::resolve_p(

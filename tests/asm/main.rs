@@ -323,6 +323,31 @@ fn x86_crypto_simd() {
             let sy: __m128i = core::mem::transmute([15u8, 10, 30, 50, 0, 255, 50, 150, 10, 10, 10, 10, 10, 10, 10, 10]);
             let sad: [u64; 2] = core::mem::transmute(_mm_sad_epu8(sx, sy));
             assert_eq!(sad, [635, 52]);
+            let shv = _mm_setr_epi32(-16, 0x12345678, 100, i32::MIN);
+            let cnt = _mm_setr_epi32(2, 0, 99, 99);
+            let srl: [u32; 4] = core::mem::transmute(_mm_srl_epi32(shv, cnt));
+            assert_eq!(srl, [0x3ffffffc, 0x048d159e, 25, 0x20000000]);
+            let sra: [i32; 4] = core::mem::transmute(_mm_sra_epi32(shv, cnt));
+            assert_eq!(sra, [-4, 0x048d159e, 25, -536870912]);
+            let sll: [u32; 4] = core::mem::transmute(_mm_sll_epi32(shv, cnt));
+            assert_eq!(sll, [0xffffffc0, 0x48d159e0, 400, 0]);
+            let big = _mm_setr_epi32(32, 0, 0, 0);
+            let srl0: [u32; 4] = core::mem::transmute(_mm_srl_epi32(shv, big));
+            assert_eq!(srl0, [0, 0, 0, 0]);
+            let fv = _mm_setr_ps(2.0, 4.0, -8.0, 0.5);
+            let rcp: [f32; 4] = core::mem::transmute(_mm_rcp_ps(fv));
+            for (got, want) in rcp.iter().zip([0.5f32, 0.25, -0.125, 2.0]) {
+                assert!((got - want).abs() < 1e-3, "rcp: {got} vs {want}");
+            }
+            let rsq: [f32; 4] = core::mem::transmute(_mm_rsqrt_ps(_mm_setr_ps(1.0, 4.0, 16.0, 0.25)));
+            for (got, want) in rsq.iter().zip([1.0f32, 0.5, 0.25, 2.0]) {
+                assert!((got - want).abs() < 1e-3, "rsqrt: {got} vs {want}");
+            }
+            let cv = _mm_setr_ps(1.5, 2.5, -2.5, f32::NAN);
+            let rne: [i32; 4] = core::mem::transmute(_mm_cvtps_epi32(cv));
+            assert_eq!(rne, [2, 2, -2, i32::MIN]);
+            let trn: [i32; 4] = core::mem::transmute(_mm_cvttps_epi32(_mm_setr_ps(1.9, -1.9, 3e9, -3e9)));
+            assert_eq!(trn, [1, -1, i32::MIN, i32::MIN]);
         }
         unsafe { f(); }
     }
@@ -333,6 +358,11 @@ fn x86_crypto_simd() {
             let s: __m128i = core::mem::transmute([127i8, 127, -128, -128, 3, -2, 1, -3, 5, -5, 10, 20, -1, 2, 0, -1]);
             let m: [i16; 8] = core::mem::transmute(_mm_maddubs_epi16(u, s));
             assert_eq!(m, [32767, -32768, -10, -100, -5, 80, 6, -7]);
+            let pa = _mm_setr_epi16(10, -20, 30, i16::MIN, 0, 5, -7, 100);
+            let pb = _mm_setr_epi16(-1, -5, 0, -1, 3, 2, 0, 1);
+            let ps: [i16; 8] = core::mem::transmute(_mm_sign_epi16(pa, pb));
+            assert_eq!(ps, [-10, 20, 0, i16::MIN, 0, 5, 0, 100]);
+            _mm_pause();
         }
         unsafe { f(); }
     }

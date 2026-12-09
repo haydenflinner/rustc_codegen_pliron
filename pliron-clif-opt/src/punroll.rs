@@ -1629,9 +1629,51 @@ fn exactfull_on() -> bool {
     *ON
 }
 
-/// The fact form of the loop's small exact trip bound when the exactfull
-/// peel profitability rule applies. `trip_max_exact` is one above the
-/// maximum trip count, so `9` is the eight-iteration ArrayVec shape.
+/// Provable maximum number of body iterations for a counting test `cnt`,
+/// adjusting `trip_max_exact` for `cnt.d` (whether the test checks `p`
+/// directly or `p + step`).
+///
+/// `trip_max_exact(iv0, bound, step, ...)` returns `(bound - iv0) / step + 1`,
+/// which is the exact maximum iteration count when `cnt.d == 0` (e.g. a
+/// pre-incremented IV starting at 1 tested with `p < 3`, which executes 3
+/// iterations: `p = 1, 2, 3`). When `cnt.d == cnt.step` (`p + step < bound`),
+/// iteration 0 already tests `iv0 + step`, so the maximum iteration count is
+/// one smaller (`(m - 1).max(1)`). Other `cnt.d` offsets return `None`.
+fn exact_max_trips(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    h: Block,
+    iv0: Value,
+    cnt: &Cnt,
+) -> Option<u64> {
+    if cnt.d != 0 && cnt.d != cnt.step {
+        return None;
+    }
+    let m = crate::loopidiom::trip_max_exact(
+        func, cfg, dt, h, iv0, cnt.bound, cnt.step, cnt.le, cnt.eq, cnt.signed,
+    )?;
+    if cnt.d == 0 {
+        Some(m)
+    } else {
+        if cnt.eq && m <= 1 {
+            return None;
+        }
+        if !cnt.eq
+            && let Some(a) = iconst(func, iv0)
+        {
+            let w = func.dfg.value_type(func.dfg.resolve_aliases(iv0)).bits();
+            let smax = if w >= 64 { i64::MAX } else { (1i64 << (w - 1)) - 1 };
+            if a.checked_add(cnt.step).is_none_or(|e| e > smax) {
+                return None;
+            }
+        }
+        Some(m.saturating_sub(1).max(1))
+    }
+}
+
+/// The fact form of the loop's small exact max trip count when the exactfull
+/// peel profitability rule applies (`1..=8` covers the 8-iteration ArrayVec shape).
 fn exactfull_trip(
     func: &Function,
     cfg: &ControlFlowGraph,
@@ -1644,10 +1686,8 @@ fn exactfull_trip(
         return None;
     }
     let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx)?;
-    let m = crate::loopidiom::trip_max_exact(
-        func, cfg, dt, h, iv0, cnt.bound, cnt.step, cnt.le, cnt.eq, cnt.signed,
-    )?;
-    (m > 1 && m <= 9).then_some(m)
+    let max_trips = exact_max_trips(func, cfg, dt, h, iv0, cnt)?;
+    (max_trips >= 1 && max_trips <= 8).then_some(max_trips)
 }
 
 thread_local! {
@@ -4089,7 +4129,7 @@ fn peel_trip_cap(
     mid_exits: &[SideExit],
     latch: Block,
     body: &FxHashSet<Block>,
-) -> Option<(Option<u64>, Option<u64>, u64)> {
+) -> Option<(Option<u64>, Option<u64>, bool, u64)> {
     // The backedge's header arguments are the recurrence bindings no
     // matter which chain block carries the counting test.
     let lt = func.layout.last_inst(latch)?;
@@ -4136,6 +4176,7 @@ fn peel_trip_cap(
             .position(|bc| bc.block(&func.dfg.value_lists) == h)?;
         cnt = count_at(latch, cpos);
     }
+    let from_latch = cnt.is_some();
     if cnt.is_none() {
         for e in mid_exits {
             // `epos` is the out-of-body arm; the other arm continues the
@@ -4163,10 +4204,8 @@ fn peel_trip_cap(
         })
         .unwrap_or(0);
     let cap = crate::loopidiom::trip_max(func, cfg, dt, h, iv0, cnt.bound, cnt.step, cnt.le);
-    let exact = crate::loopidiom::trip_max_exact(
-        func, cfg, dt, h, iv0, cnt.bound, cnt.step, cnt.le, cnt.eq, cnt.signed,
-    );
-    Some((cap, exact, min))
+    let exact = exact_max_trips(func, cfg, dt, h, iv0, &cnt);
+    Some((cap, exact, from_latch, min))
 }
 
 /// `(ulo, uhi)` of `v` at block `h`: `Ranges::at`, decomposed one level
@@ -4295,10 +4334,11 @@ fn run_peel(
         .sum();
     // Copies past the loop's trip bound never run (`for i in 1..4` got
     // eight): peel at most that many, which unrolls it fully.
-    let (trip_cap, trip_exact, trip_min) =
-        peel_trip_cap(func, cfg, dt, h, &chain, &mid_exits, latch, &body).unwrap_or((None, None, 0));
+    let (trip_cap, trip_exact, exact_from_latch, trip_min) =
+        peel_trip_cap(func, cfg, dt, h, &chain, &mid_exits, latch, &body)
+            .unwrap_or((None, None, false, 0));
     if debug() {
-        tracing::debug!(target: "pliron::punroll", "peel {name} block{}: trip_cap {trip_cap:?} trip_exact {trip_exact:?} trip_min {trip_min}", h.as_u32());
+        tracing::debug!(target: "pliron::punroll", "peel {name} block{}: trip_cap {trip_cap:?} trip_exact {trip_exact:?} from_latch {exact_from_latch} trip_min {trip_min}", h.as_u32());
     }
     // `* 10` Horner: the ordinary caps (12 insts → k=4, 16 branch sites)
     // leave `from_str`'s digit loop half-unrolled plus a residual the
@@ -4316,7 +4356,7 @@ fn run_peel(
     // ordinary maximum body size may peel all eight copies (arrayvec's
     // checked pushes, LLVM's cascade shape).
     let exact_full = exactfull_on()
-        && trip_exact.is_some_and(|m| m > 1 && m <= 9)
+        && trip_exact.is_some_and(|m| m >= 1 && m <= 8)
         && n_insts <= MAX_BODY;
     // `PLIRON_PEEL_BLIND=1` (opt-in): peel unknown-trip loops 4-8x ahead of a
     // residual loop. Measured: blind peeling adds +10-11% code size on syn,
@@ -4356,13 +4396,10 @@ fn run_peel(
     if let Some(m) = trip_cap {
         k = k.min(usize::try_from(m).unwrap_or(usize::MAX)).max(1);
     }
-    // `trip_exact` counts one above the provable maximum: copies past
-    // `m - 1` can never run — emit exactly that many (`from_str`'s
-    // `len <= 8` digit loop wants 8 — LLVM's 7-mul shared Horner).
+    // `trip_exact` is the provable maximum number of body executions: copies
+    // past `m` can never run — emit at most `m`.
     if let Some(m) = trip_exact {
-        k = k
-            .min(usize::try_from(m.saturating_sub(1)).unwrap_or(usize::MAX))
-            .max(1);
+        k = k.min(usize::try_from(m).unwrap_or(usize::MAX)).max(1);
     }
     // Copies past the measured average mostly do not run either.
     if let Some(t) = trip {
@@ -4378,13 +4415,11 @@ fn run_peel(
     {
         bail!("min trip above peel width");
     }
-    // `trip_max` rounds up by one. When we've peeled at least that bound
-    // minus the round-up, the residual continue is dead under the
-    // dominating guards — LLVM's full unroll (digit `from_str`).
-    // Only a bound that is a fact may delete the loop: `trip_max` is a
-    // cost estimate (stanza `willret`: `while i != 0 { i += 2 }` lost
-    // its loop on a "one trip" estimate).
-    let full_unroll = trip_exact.is_some_and(|m| (k as u64).saturating_add(1) >= m);
+    // Replacing the last copy's latch `brif` with an unconditional jump to
+    // `lexit` is sound only when `trip_exact` proved `k` covers every
+    // possible iteration AND the counting test IS the latch's own `brif`
+    // (a mid-chain counting test does not make a separate latch exit taken).
+    let full_unroll = exact_from_latch && trip_exact.is_some_and(|m| (k as u64) >= m);
     for &b in &chain {
         let insts: Vec<Inst> = func.layout.block_insts(b).collect();
         for &i in &insts[..insts.len() - 1] {
@@ -8357,5 +8392,83 @@ mod tests {
             Some(()),
             "Horner *10 loop should still peel"
         );
+    }
+
+    /// Pre-incremented IV (`v0=0, v1=1; store; brif (v1 < 3), h(v1, v1+1), exit`):
+    /// `cnt.d == 0` so `trip_max_exact(1, 3, 1) == 3` is the EXACT trip count
+    /// (iterations `v0 = 0, 1, 2`), NOT one above it. `run_peel` previously
+    /// subtracted 1 (`k = 2`) and unconditionally jumped to `exit` after copy 1,
+    /// dropping iteration 2 (`image` `interleave_planes` / `planar.tiff`).
+    #[test]
+    fn peel_preincremented_iv_d0_keeps_all_trips() {
+        use cranelift_codegen::ir::MemFlagsData;
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let e = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let x = func.dfg.make_block();
+        for b in [e, h, x] {
+            func.layout.append_block(b);
+        }
+        let dst = func.dfg.append_block_param(e, types::I64);
+        let i_cur = func.dfg.append_block_param(h, types::I64);
+        let i_next = func.dfg.append_block_param(h, types::I64);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(e);
+        let c0 = cur.ins().iconst(types::I64, 0);
+        let c1 = cur.ins().iconst(types::I64, 1);
+        let c3 = cur.ins().iconst(types::I64, 3);
+        cur.ins()
+            .jump(h, &[BlockArg::Value(c0), BlockArg::Value(c1)]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        let addr = cur.ins().iadd(dst, i_cur);
+        cur.ins()
+            .store(MemFlagsData::new().with_notrap(), i_cur, addr, 0);
+        let cond = cur.ins().icmp(IntCC::UnsignedLessThan, i_next, c3);
+        let one = cur.ins().iconst(types::I64, 1);
+        let i_next2 = cur.ins().iadd(i_next, one);
+        cur.ins().brif(
+            cond,
+            h,
+            &[BlockArg::Value(i_next), BlockArg::Value(i_next2)],
+            x,
+            &[],
+        );
+
+        FuncCursor::new(&mut func).at_bottom(x).ins().return_(&[]);
+
+        let mut cfg = ControlFlowGraph::new();
+        cfg.compute(&func);
+        let mut dt = DominatorTree::new();
+        dt.compute(&func, &cfg);
+        let mut la = LoopAnalysis::new();
+        la.compute(&func, &cfg, &dt);
+        let lp = la.loops().next().unwrap();
+        let hdr = la.loop_header(lp);
+        assert_eq!(
+            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "preinc_d0", None, false),
+            Some(()),
+        );
+        // Count stores reachable from entry (excluding dead original header `h`).
+        cfg.compute(&func);
+        dt.compute(&func, &cfg);
+        let reachable_stores: usize = func
+            .layout
+            .blocks()
+            .filter(|&b| dt.is_reachable(b))
+            .flat_map(|b| func.layout.block_insts(b))
+            .filter(|&i| matches!(func.dfg.insts[i], InstructionData::Store { .. }))
+            .count();
+        assert_eq!(
+            reachable_stores, 3,
+            "all 3 iterations must survive full peel:\n{}",
+            func.display()
+        );
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
+            panic!("punroll produced invalid IR: {e}\n{}", func.display());
+        }
     }
 }

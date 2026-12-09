@@ -1333,7 +1333,33 @@ impl DataFlowGraph {
         // If the `inst_data` has a reference to a ValueList, clone it
         // as well, because we can't share these (otherwise mutating
         // one would affect the other).
-        let inst_data = inst_data.deep_clone(&mut self.value_lists);
+        let mut inst_data = inst_data.deep_clone(&mut self.value_lists);
+        // PLIRON: JumpTable and ExceptionTable handles are likewise owned by
+        // one instruction — sharing them across cloned insts causes mutations
+        // (e.g. `apply_param_drops` removing block args) to double-edit the
+        // same `BlockCall` `ValueList`. Deep-clone the table and its calls.
+        match &mut inst_data {
+            InstructionData::BranchTable { table, .. } => {
+                let def = self.jump_tables[*table]
+                    .default_block()
+                    .deep_clone(&mut self.value_lists);
+                let orig: alloc::vec::Vec<_> = self.jump_tables[*table].as_slice().to_vec();
+                let entries: alloc::vec::Vec<_> = orig
+                    .into_iter()
+                    .map(|bc| bc.deep_clone(&mut self.value_lists))
+                    .collect();
+                *table = self
+                    .jump_tables
+                    .push(crate::ir::JumpTableData::new(def, &entries));
+            }
+            InstructionData::TryCall { exception, .. }
+            | InstructionData::TryCallIndirect { exception, .. } => {
+                let orig = self.exception_tables[*exception].clone();
+                let cloned = orig.deep_clone(&mut self.value_lists);
+                *exception = self.exception_tables.push(cloned);
+            }
+            _ => {}
+        }
         let new_inst = self.make_inst(inst_data);
         // Get the controlling type variable.
         let ctrl_typevar = self.ctrl_typevar(inst);
@@ -2078,5 +2104,80 @@ mod tests {
         let call_inst_dup = func.dfg.clone_inst(call_inst);
         func.dfg.inst_args_mut(call_inst)[0] = v2;
         assert_eq!(v1, func.dfg.inst_args(call_inst_dup)[0]);
+    }
+
+    #[test]
+    fn cloning_tables() {
+        use crate::ir::{BlockArg, BlockCall, ExceptionTableData, InstBuilder, JumpTableData};
+
+        let mut func = Function::new();
+        let sig = func.import_signature(Signature::new(crate::isa::CallConv::SystemV));
+        let ext = func.import_function(crate::ir::ExtFuncData {
+            name: crate::ir::ExternalName::testcase("f"),
+            signature: sig,
+            colocated: false,
+            patchable: false,
+        });
+        let b0 = func.dfg.make_block();
+        let b1 = func.dfg.make_block();
+        let b2 = func.dfg.make_block();
+        let b3 = func.dfg.make_block();
+        func.dfg.append_block_param(b1, types::I32);
+        func.dfg.append_block_param(b2, types::I32);
+        let mut pos = FuncCursor::new(&mut func);
+        pos.insert_block(b0);
+        let v1 = pos.ins().iconst(types::I32, 0);
+        let v2 = pos.ins().iconst(types::I32, 1);
+
+        // JumpTable deep-clone: mutating the original's BlockCall args must not
+        // affect the cloned br_table's jump table.
+        let def_bc = BlockCall::new(b1, [BlockArg::Value(v1)], &mut pos.func.dfg.value_lists);
+        let ent_bc = BlockCall::new(b2, [BlockArg::Value(v1)], &mut pos.func.dfg.value_lists);
+        let jt = pos.func.dfg.jump_tables.push(JumpTableData::new(def_bc, &[ent_bc]));
+        let bt = pos.ins().br_table(v1, jt);
+        let bt_dup = pos.func.dfg.clone_inst(bt);
+        let InstructionData::BranchTable { table: jt_dup, .. } = pos.func.dfg.insts[bt_dup] else {
+            panic!("expected br_table");
+        };
+        assert_ne!(jt, jt_dup);
+        pos.func.dfg.jump_tables[jt]
+            .as_mut_slice()[0]
+            .set_arg(0, BlockArg::Value(v2), &mut pos.func.dfg.value_lists);
+        assert_eq!(
+            pos.func.dfg.jump_tables[jt_dup].as_slice()[0]
+                .args(&pos.func.dfg.value_lists)
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![BlockArg::Value(v1)]
+        );
+
+        // ExceptionTable deep-clone: mutating the original's normal/handler
+        // BlockCall args must not affect the cloned try_call's exception table.
+        let norm_bc = BlockCall::new(b1, [BlockArg::Value(v1)], &mut pos.func.dfg.value_lists);
+        let exn_bc = BlockCall::new(b2, [BlockArg::Value(v1)], &mut pos.func.dfg.value_lists);
+        let _ = b3;
+        let et = pos.func.dfg.exception_tables.push(ExceptionTableData::new(
+            sig,
+            norm_bc,
+            [crate::ir::ExceptionTableItem::Default(exn_bc)],
+        ));
+        let tc = pos.ins().try_call(ext, &[], et);
+        let tc_dup = pos.func.dfg.clone_inst(tc);
+        let InstructionData::TryCall {
+            exception: et_dup, ..
+        } = pos.func.dfg.insts[tc_dup]
+        else {
+            panic!("expected try_call");
+        };
+        assert_ne!(et, et_dup);
+        pos.func.dfg.exception_tables[et]
+            .normal_return_mut()
+            .set_arg(0, BlockArg::Value(v2), &mut pos.func.dfg.value_lists);
+        assert_eq!(
+            pos.func.dfg.exception_tables[et_dup]
+                .normal_return()
+                .args(&pos.func.dfg.value_lists)
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![BlockArg::Value(v1)]
+        );
     }
 }

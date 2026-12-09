@@ -4522,7 +4522,36 @@ fn inline_call(
             }
         }
         if m & OP_INTRINSICS != 0 {
-            st.intrinsics.insert(new, st.intrinsics[op].clone());
+            let iname = &st.intrinsics[op];
+            // Funclet EH (`cleanup_ret None` on Windows/wasm) rethrows via
+            // `pliron.eh.rethrow; unreachable`. When inlined into an invoke
+            // callsite, rethrowing would escape past the caller's landing pad
+            // (`ScopeGuard` drops skipped in hashbrown/rayon under PLIRON_SEH=1);
+            // branch straight to the caller's pad instead (matching `cleanup_ret
+            // Some(bb)`).
+            if iname == "pliron.eh.rethrow"
+                && let Some((caller_lp, _)) = unwind
+                && caller_lp.deref(ctx).get_num_arguments() == 0
+            {
+                let blk = new.deref(ctx).get_parent_block().unwrap();
+                let mut tail = Vec::new();
+                let mut seen = false;
+                for bop in blk.deref(ctx).iter(ctx) {
+                    if bop == new {
+                        seen = true;
+                    }
+                    if seen {
+                        tail.push(bop);
+                    }
+                }
+                let br = BrOp::new(ctx, caller_lp, vec![]).get_operation();
+                br.insert_before(ctx, new);
+                for top in tail {
+                    Operation::erase(top, ctx);
+                }
+                continue;
+            }
+            st.intrinsics.insert(new, iname.clone());
         }
         if m & OP_RMW != 0 {
             st.rmw.insert(new, st.rmw[op].clone());

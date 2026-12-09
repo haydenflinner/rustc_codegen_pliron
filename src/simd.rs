@@ -1516,7 +1516,27 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
-            "llvm.x86.avx.vzeroupper" => Some(self.const_undef(ret)),
+            "llvm.x86.avx.vzeroupper" | "llvm.x86.sse2.pause" => Some(self.const_undef(ret)),
+            "llvm.x86.ssse3.psign.b.128"
+            | "llvm.x86.ssse3.psign.w.128"
+            | "llvm.x86.ssse3.psign.d.128"
+            | "llvm.x86.avx2.psign.b"
+            | "llvm.x86.avx2.psign.w"
+            | "llvm.x86.avx2.psign.d" => {
+                // Negate a if b < 0, zero if b == 0, keep a if b > 0 (Intel SDM PSIGN).
+                let et = self.element_type(ret);
+                let zero = self.const_int(et, 0);
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, y) in xs.into_iter().zip(ys) {
+                    let neg_x = self.sub(zero, x);
+                    let lt0 = self.icmp(IntPredicate::IntSLT, y, zero);
+                    let eq0 = self.icmp(IntPredicate::IntEQ, y, zero);
+                    let t = self.select(lt0, neg_x, x);
+                    out.push(self.select(eq0, zero, t));
+                }
+                Some(self.build_vec(ret, out))
+            }
             "llvm.x86.sse2.packsswb.128"
             | "llvm.x86.avx2.packsswb"
             | "llvm.x86.sse2.packssdw.128"
@@ -1609,6 +1629,146 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         };
                         out.push(self.select(oob, c_zero, res));
                     }
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.sse2.psll.w"
+            | "llvm.x86.sse2.psll.d"
+            | "llvm.x86.sse2.psll.q"
+            | "llvm.x86.avx2.psll.w"
+            | "llvm.x86.avx2.psll.d"
+            | "llvm.x86.avx2.psll.q"
+            | "llvm.x86.sse2.psrl.w"
+            | "llvm.x86.sse2.psrl.d"
+            | "llvm.x86.sse2.psrl.q"
+            | "llvm.x86.avx2.psrl.w"
+            | "llvm.x86.avx2.psrl.d"
+            | "llvm.x86.avx2.psrl.q"
+            | "llvm.x86.sse2.psra.w"
+            | "llvm.x86.sse2.psra.d"
+            | "llvm.x86.avx2.psra.w"
+            | "llvm.x86.avx2.psra.d"
+            | "llvm.x86.sse2.pslli.w"
+            | "llvm.x86.sse2.pslli.d"
+            | "llvm.x86.sse2.pslli.q"
+            | "llvm.x86.avx2.pslli.w"
+            | "llvm.x86.avx2.pslli.d"
+            | "llvm.x86.avx2.pslli.q"
+            | "llvm.x86.sse2.psrli.w"
+            | "llvm.x86.sse2.psrli.d"
+            | "llvm.x86.sse2.psrli.q"
+            | "llvm.x86.avx2.psrli.w"
+            | "llvm.x86.avx2.psrli.d"
+            | "llvm.x86.avx2.psrli.q"
+            | "llvm.x86.sse2.psrai.w"
+            | "llvm.x86.sse2.psrai.d"
+            | "llvm.x86.avx2.psrai.w"
+            | "llvm.x86.avx2.psrai.d" => {
+                // Uniform lane shifts: immediate forms take an i32 count;
+                // vector forms read an unsigned 64-bit count from the low 64
+                // bits of the 128-bit count operand (Intel SDM PSLL/PSRL/PSRA).
+                let (bits, et) = if name.ends_with(".w") {
+                    (16i64, self.type_i16())
+                } else if name.ends_with(".q") {
+                    (64i64, self.type_i64())
+                } else {
+                    (32i64, self.type_i32())
+                };
+                let i64t = self.type_i64();
+                let is_imm = name.contains("pslli") || name.contains("psrli") || name.contains("psrai");
+                let cnt64 = if is_imm {
+                    self.zext(a(1), i64t)
+                } else {
+                    let cs = self.arg_lanes(&args[1]);
+                    let n_lo = (64 / bits) as usize;
+                    let mut acc = self.const_int(i64t, 0);
+                    for (k, &lane) in cs.iter().take(n_lo).enumerate() {
+                        let w = if bits == 64 { lane } else { self.zext(lane, i64t) };
+                        let shifted = if k == 0 {
+                            w
+                        } else {
+                            let sh = self.const_int(i64t, (k as i64) * bits);
+                            self.shl(w, sh)
+                        };
+                        acc = self.or(acc, shifted);
+                    }
+                    acc
+                };
+                let oob = self.icmp(IntPredicate::IntUGE, cnt64, self.const_int(i64t, bits));
+                let c_zero = self.const_int(et, 0);
+                let is_ra = name.contains("psra");
+                let is_ll = name.contains("psll");
+                let sh = if is_ra {
+                    let s64 = self.select(oob, self.const_int(i64t, bits - 1), cnt64);
+                    if bits == 64 { s64 } else { self.trunc(s64, et) }
+                } else {
+                    let m64 = self.and(cnt64, self.const_int(i64t, bits - 1));
+                    if bits == 64 { m64 } else { self.trunc(m64, et) }
+                };
+                let xs = self.arg_lanes(&args[0]);
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    if is_ra {
+                        out.push(self.ashr(x, sh));
+                    } else {
+                        let res = if is_ll { self.shl(x, sh) } else { self.lshr(x, sh) };
+                        out.push(self.select(oob, c_zero, res));
+                    }
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.sse.rcp.ps"
+            | "llvm.x86.avx.rcp.ps.256"
+            | "llvm.x86.sse.rcp.ss"
+            | "llvm.x86.sse.rsqrt.ps"
+            | "llvm.x86.avx.rsqrt.ps.256"
+            | "llvm.x86.sse.rsqrt.ss" => {
+                let f32t = self.type_f32();
+                let one = self.bitcast(self.const_i32(1.0_f32.to_bits() as i32), f32t);
+                let is_rsqrt = name.contains("rsqrt");
+                let is_ss = name.ends_with(".ss");
+                let xs = self.arg_lanes(&args[0]);
+                let mut out = Vec::with_capacity(xs.len());
+                for (i, x) in xs.into_iter().enumerate() {
+                    if is_ss && i > 0 {
+                        out.push(x);
+                    } else {
+                        let d = if is_rsqrt {
+                            self.intrinsic("llvm.sqrt", f32t, &[x])
+                        } else {
+                            x
+                        };
+                        out.push(self.fdiv(one, d));
+                    }
+                }
+                Some(self.build_vec(ret, out))
+            }
+            "llvm.x86.sse2.cvtps2dq"
+            | "llvm.x86.avx.cvt.ps2dq.256"
+            | "llvm.x86.sse2.cvttps2dq"
+            | "llvm.x86.avx.cvtt.ps2dq.256" => {
+                // Convert packed f32 -> i32 (round-to-nearest-even or truncate).
+                // Out-of-range or NaN lanes yield 0x8000_0000 (i32::MIN).
+                let (f32t, i32t) = (self.type_f32(), self.type_i32());
+                let lo = self.bitcast(self.const_i32((-2147483648.0_f32).to_bits() as i32), f32t);
+                let hi = self.bitcast(self.const_i32(2147483648.0_f32.to_bits() as i32), f32t);
+                let zero = self.bitcast(self.const_i32(0), f32t);
+                let indef = self.const_i32(i32::MIN);
+                let trunc = name.contains("cvtt");
+                let xs = self.arg_lanes(&args[0]);
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    let v = if trunc {
+                        x
+                    } else {
+                        self.intrinsic("llvm.roundeven", f32t, &[x])
+                    };
+                    let ge = self.fcmp(RealPredicate::RealOGE, v, lo);
+                    let lt = self.fcmp(RealPredicate::RealOLT, v, hi);
+                    let ok = self.and(ge, lt);
+                    let safe = self.select(ok, v, zero);
+                    let iv = self.fptosi(safe, i32t);
+                    out.push(self.select(ok, iv, indef));
                 }
                 Some(self.build_vec(ret, out))
             }

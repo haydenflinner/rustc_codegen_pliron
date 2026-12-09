@@ -926,6 +926,34 @@ impl<'a> ExprParser<'a> {
         match tok.kind {
             TokKind::Int(v) => {
                 cur.advance();
+                // Rust `stringify!($id f)` / `stringify!($id b)` (e.g. graviola /
+                // s2n-bignum) emits whitespace between the numeric label and `f`/`b`;
+                // GAS and LLVM MC accept this as a directional local label ref.
+                if self.dialect == Dialect::Gas
+                    && let Ok(n) = u32::try_from(v)
+                    && let TokKind::Ident(d) = cur.peek().kind
+                    && let Some(dir) = match self.interner.get(d) {
+                        "f" | "F" => Some(LocalDir::Forward),
+                        "b" | "B" => Some(LocalDir::Backward),
+                        _ => None,
+                    }
+                {
+                    let dt = cur.advance();
+                    let mut e = self
+                        .arena
+                        .alloc(ExprKind::LocalRef(n, dir), tok.span.to(dt.span));
+                    if let TokKind::Ident(m) = cur.peek().kind
+                        && let Some(mname) = self.interner.get(m).strip_prefix('@')
+                        && split_modifier(&format!("x@{mname}")).is_some()
+                    {
+                        let t = cur.advance();
+                        let modifier = self.interner.intern(&mname.to_ascii_lowercase());
+                        e = self
+                            .arena
+                            .alloc(ExprKind::Modifier(modifier, e), tok.span.to(t.span));
+                    }
+                    return Some(e);
+                }
                 Some(self.arena.alloc(ExprKind::Int(v), tok.span))
             }
             // A NASM string used as a number packs its first eight bytes
@@ -1355,5 +1383,48 @@ mod tests {
     fn reports_missing_paren() {
         let e = eval_str("(1 + 2", &[]).unwrap_err();
         assert!(e.contains("expected `)`"), "{e}");
+    }
+
+    #[test]
+    fn spaced_local_label_ref() {
+        for (src, want_n, want_dir) in [
+            ("2 f", 2, LocalDir::Forward),
+            ("3 b", 3, LocalDir::Backward),
+            ("42 F", 42, LocalDir::Forward),
+            ("7 B", 7, LocalDir::Backward),
+        ] {
+            let mut sm = SourceMap::new();
+            let f = sm.add("t.s", src);
+            let mut interner = Interner::new();
+            let mut diags = DiagBag::new();
+            let mut toks = Vec::new();
+            {
+                let mut pool = LitPool::new();
+                let mut lx = Lexer::new(&sm, f, LexConfig::for_dialect(Dialect::Gas));
+                loop {
+                    let t = lx.next_token(&mut interner, &mut pool, &mut diags);
+                    if matches!(t.kind, TokKind::Eof | TokKind::Eol) {
+                        break;
+                    }
+                    toks.push(t);
+                }
+            }
+            let mut arena = ExprArena::new();
+            let mut cur = Cursor::new(&toks);
+            let mut p = ExprParser {
+                arena: &mut arena,
+                interner: &mut interner,
+                diags: &mut diags,
+                dollar_is_here: false,
+                star_is_here: false,
+                dialect: Dialect::Gas,
+                bit_dot: false,
+                strings: None,
+            };
+            let id = p.parse(&mut cur).expect("should parse");
+            assert!(!diags.has_errors(), "{src}: {}", diags.render(&sm, false));
+            assert!(cur.at_end(), "{src}: trailing token");
+            assert_eq!(arena.get(id).kind, ExprKind::LocalRef(want_n, want_dir));
+        }
     }
 }
