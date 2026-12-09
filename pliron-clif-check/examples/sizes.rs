@@ -98,6 +98,7 @@ fn main() {
     let mut fact_bits = cranelift_codegen::entity::SecondaryMap::new();
     let uen_syms = Default::default();
     let mut scoped_na = Default::default();
+    let mut vfacts = facts.vfacts.clone();
     let mut p = Pipe {
         const_tables: &pipeline::EMPTY_TABLES,
         region_nn: &pipeline::EMPTY_RNN,
@@ -134,7 +135,7 @@ fn main() {
                 site_facts: Default::default(),
         nocap: &e7,
         wclean: &Default::default(),
-        vfacts: &Default::default(),
+        vfacts: &mut vfacts,
         dbg_slots: &Default::default(),
         target: pliron_clif_opt::target::of_isa(&*isa),
         tcfg: isa.frontend_config(),
@@ -144,6 +145,7 @@ fn main() {
         flags: &flags,
         dump: false,
         verify_full: false,
+        slots_merged: false,
         stats: &mut stats,
         carry_log: Vec::new(),
         cur_step: "",
