@@ -43,51 +43,58 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-08**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `c6d07c11`. All six categories were measured
-on 12-08 (two full `parity.py` runs plus fresh tier-1 `crates.py` 20/20
-on both macOS and `big-vps`); the native kernel table below retains the
-quiet 2026-11-16 breakdown (12-08 run 2 native geomean `0.876` sits
-inside its run-to-run spread; see `history/2026-12-08-scorecard-and-fuzz-fixes.md`).
+nightly-2026-10-22, backend `1c21e5bf` (`PLIRON_REPART=affinity`
+defaulted on). All six categories were measured on 12-08 (`parity.py`
+native 19 kernels + `ctime` + `stack`, plus fresh tier-1 `crates.py`
+20/20 on both macOS and `big-vps`; `wasm` is unchanged because `repart`
+is native-only); the native kernel table below retains the quiet
+2026-11-16 breakdown (12-08 `1c21e5bf` native geomean `0.881` sits
+inside its run-to-run spread; see `history/2026-12-08-repart-affinity.md`).
 
-**Overall 97** (2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95,
-2026-11-13: 94, 2026-11-07: 94).
+**Overall 98** (2026-12-08 pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97,
+2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **109** | **99** | **72** | **70** | **98** | **100** |
+| **109** | **100** | **76** | **79** | **98** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.883 | 109 | native 0.876 · wasm 0.891 (12-08 run 2) |
-| CMP compile time | 15 | 1.007 | 99 | 5 inputs (12-08 run 2; run 1: 1.001 / 100) |
-| MEM compile memory | 10 | 1.481 | 72 | peak RSS, 5 inputs (12-08, both runs; down from 1.523 / 70 via default-on `PLIRON_IRCOMPACT`) |
-| SIZ code size | 10 | 1.514 | 70 | machine code, 5 inputs + wasm module 1.57 (12-08, unchanged) |
-| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (12-08, unchanged) |
+| SPD runtime speed | 30 | 0.886 | 109 | native 0.881 · wasm 0.891 (`1c21e5bf`) |
+| CMP compile time | 15 | 0.997 | 100 | 5 inputs (`1c21e5bf`; kernels 0.95x, syn 1.01x, regex-wasm 0.93x) |
+| MEM compile memory | 10 | 1.400 | 76 | peak RSS, 5 inputs (`1c21e5bf`; down from 1.481 / 72 via default-on `PLIRON_REPART=affinity`) |
+| SIZ code size | 10 | 1.337 | 79 | machine code, 5 inputs + wasm module 1.57 (`1c21e5bf`; native 3-input geomean 1.163x, syn 0.903x LLVM) |
+| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (unchanged) |
 | COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (12-08 run on macOS and `big-vps`) |
 
 Correctness inputs: fresh 2026-12-08 tier-1 `crates.py` runs in the
 default `--deps stock` mode (20/20 crates, 0 pliron-only on both
 `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`); the UI input is
 the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`,
-`c6d07c11`)** was measured 2026-12-08/09 UTC: **Overall 91** — SPD **106**
-(`0.922`: native `0.965`, wasm `0.880`), CMP **84** (`1.255`), MEM **65**
-(`1.625`), SIZ **63** (`1.672`, wasm module `1.58`), STK **94** (`1.079`,
-334 shared fns), COR **100** (`1.000`, 20/20 crates). Windows x86-64 was
-last measured 2026-11-29.
+`1c21e5bf`)** was measured 2026-12-09 UTC: **Overall 92** — SPD **105**
+(`0.928`: native `0.989`, wasm `0.872` under background `rafuzz` load),
+CMP **83** (`1.272`; `syn` `1.337 -> 1.068x`), MEM **69** (`1.544`,
+down from `1.625` / `65`; `syn` RSS `939 -> 747 MB`), SIZ **70**
+(`1.506`, down from `1.672` / `63`; `kernels` `-30%`, `syn` `-14%`,
+wasm module `1.58`), STK **94** (`1.079`, 334 shared fns), COR **100**
+(`1.000`, 20/20 crates). Windows x86-64 was last measured 2026-11-29.
 
-What moved on 12-08 (`history/2026-12-08-scorecard-and-fuzz-fixes.md`):
-- **MEM `1.523` (70) -> `1.481` (72)**: repeatable across both 12-08
-  runs after `d3e5131a` enabled IR pool compaction (`PLIRON_IRCOMPACT`)
-  by default. The opt-in `PLIRON_CONSTINTER` and `PLIRON_XCGU_HOME_DATA`
-  levers are still default-off.
-- **COR refreshed 11-16 -> 12-08**: 20/20 tier-1 crates clean on both
-  macOS and `big-vps`, plus five fuzz/gate correctness fixes landed
-  (`ae9869e8`..`c6d07c11`, `big-vps` gate 154/154 green).
-- **SPD / CMP / SIZ / STK steady vs 12-07**: run 1 (`c566e3f8`) gave
-  Overall 96 (`native 0.899`, `wasm 0.892`, `CMP 1.001`), run 2
-  (`c6d07c11`) gave Overall 97 (`native 0.876`, `wasm 0.891`,
-  `CMP 1.007`); SIZ (`1.514`, 149 vs 95 KiB wasm module) and STK
-  (`1.022`) are unchanged.
+What moved on 12-08 (`history/2026-12-08-repart-affinity.md`,
+`history/2026-12-08-scorecard-and-fuzz-fixes.md`):
+- **SIZ `1.514` (70) -> `1.337` (79), MEM `1.481` (72) -> `1.400` (76),
+  CMP `1.007` (99) -> `0.997` (100), Overall `97 -> 98`** after
+  `1c21e5bf` defaulted `PLIRON_REPART=affinity` on (backend-owned
+  call-graph CGU repartitioning + private-root internalization +
+  targeted cut-edge copies, replacing legacy `xcgu` on non-incremental
+  optimized native multi-CGU builds). Native 3-input SIZ dropped from
+  `1.492x` to `1.163x` LLVM on macOS (`kernels 1.271x`, `regex-syntax
+  1.372x`, `syn 0.903x` LLVM — 10% smaller than LLVM) and `SIZ` jumped
+  `1.672 -> 1.506` (`63 -> 70`) on x86-64 (`big-vps` gate 152/152
+  green). The 3 wasm SIZ inputs (`1.50–1.57x`) remain untouched.
+- **Earlier 12-08 (`c6d07c11`)**: `PLIRON_IRCOMPACT` moved MEM
+  `1.523 -> 1.481` (`70 -> 72`), plus five fuzz/gate correctness fixes
+  landed (`ae9869e8`..`c6d07c11`). The opt-in `PLIRON_CONSTINTER` and
+  `PLIRON_XCGU_HOME_DATA` levers are still default-off.
 
 How the 12-07 numbers were judged (`history/2026-12-07-quiet-parity.md`):
 `harness/parity.py` ran twice between 04:20 and 04:47 on a machine with
