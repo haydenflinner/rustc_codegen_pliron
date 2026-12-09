@@ -4117,9 +4117,23 @@ fn matv(func: &mut Function, nb: Block, smap: &mut FxHashMap<Value, Seed>, v: Va
 /// The trip bound `trip_max` estimates for the loop's counting test and
 /// the bound that is a fact (`trip_max_exact`), if there is one. The test
 /// may be the latch (do-while) or a mid-chain arm of a rotated loop: in
+/// Which chain block carries the exact counting exit when `peel_trip_cap`
+/// proves an exact maximum trip count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactSite {
+    None,
+    /// The latch block's own `brif` is the exact counting exit.
+    Latch,
+    /// `chain[pos]` (a mid-chain exit) is the exact counting exit.
+    Mid(usize),
+}
+
+/// Counting-exit bounds for `peel_loop`: `(trip_cap, trip_exact, exact_site,
+/// trip_min)`. Checks the latch `brif` first, then each mid-chain exit —
 /// arrayvec's push loop rotation leaves `iv >= n` in the first body block
 /// while the latch itself is the cold-capacity check. Copies are capped by
-/// the first; only the second may drop the residual loop.
+/// the first; only the exact counting exit itself may fold away the residual
+/// loop on the last peeled copy.
 fn peel_trip_cap(
     func: &Function,
     cfg: &ControlFlowGraph,
@@ -4129,7 +4143,7 @@ fn peel_trip_cap(
     mid_exits: &[SideExit],
     latch: Block,
     body: &FxHashSet<Block>,
-) -> Option<(Option<u64>, Option<u64>, bool, u64)> {
+) -> Option<(Option<u64>, Option<u64>, ExactSite, u64)> {
     // The backedge's header arguments are the recurrence bindings no
     // matter which chain block carries the counting test.
     let lt = func.layout.last_inst(latch)?;
@@ -4170,19 +4184,23 @@ fn peel_trip_cap(
     };
 
     let mut cnt = None;
+    let mut site = ExactSite::None;
     if matches!(func.dfg.insts[lt], InstructionData::Brif { .. }) {
         let cpos = bcs
             .iter()
             .position(|bc| bc.block(&func.dfg.value_lists) == h)?;
         cnt = count_at(latch, cpos);
+        if cnt.is_some() {
+            site = ExactSite::Latch;
+        }
     }
-    let from_latch = cnt.is_some();
     if cnt.is_none() {
         for e in mid_exits {
             // `epos` is the out-of-body arm; the other arm continues the
             // chain, so complementing it gives the continue condition.
             if let Some(c) = count_at(chain[e.pos], 1 - e.epos) {
                 cnt = Some(c);
+                site = ExactSite::Mid(e.pos);
                 break;
             }
         }
@@ -4205,7 +4223,7 @@ fn peel_trip_cap(
         .unwrap_or(0);
     let cap = crate::loopidiom::trip_max(func, cfg, dt, h, iv0, cnt.bound, cnt.step, cnt.le);
     let exact = exact_max_trips(func, cfg, dt, h, iv0, &cnt);
-    Some((cap, exact, from_latch, min))
+    Some((cap, exact, if exact.is_some() { site } else { ExactSite::None }, min))
 }
 
 /// `(ulo, uhi)` of `v` at block `h`: `Ranges::at`, decomposed one level
@@ -4334,11 +4352,11 @@ fn run_peel(
         .sum();
     // Copies past the loop's trip bound never run (`for i in 1..4` got
     // eight): peel at most that many, which unrolls it fully.
-    let (trip_cap, trip_exact, exact_from_latch, trip_min) =
+    let (trip_cap, trip_exact, exact_site, trip_min) =
         peel_trip_cap(func, cfg, dt, h, &chain, &mid_exits, latch, &body)
-            .unwrap_or((None, None, false, 0));
+            .unwrap_or((None, None, ExactSite::None, 0));
     if debug() {
-        tracing::debug!(target: "pliron::punroll", "peel {name} block{}: trip_cap {trip_cap:?} trip_exact {trip_exact:?} from_latch {exact_from_latch} trip_min {trip_min}", h.as_u32());
+        tracing::debug!(target: "pliron::punroll", "peel {name} block{}: trip_cap {trip_cap:?} trip_exact {trip_exact:?} site {exact_site:?} trip_min {trip_min}", h.as_u32());
     }
     // `* 10` Horner: the ordinary caps (12 insts → k=4, 16 branch sites)
     // leave `from_str`'s digit loop half-unrolled plus a residual the
@@ -4415,11 +4433,15 @@ fn run_peel(
     {
         bail!("min trip above peel width");
     }
-    // Replacing the last copy's latch `brif` with an unconditional jump to
-    // `lexit` is sound only when `trip_exact` proved `k` covers every
-    // possible iteration AND the counting test IS the latch's own `brif`
-    // (a mid-chain counting test does not make a separate latch exit taken).
-    let full_unroll = exact_from_latch && trip_exact.is_some_and(|m| (k as u64) >= m);
+    // Replacing the last copy's counting `brif` with an unconditional jump to
+    // its exit is sound when `trip_exact` proved `k` covers every possible
+    // iteration — fold only the exact counting exit itself (`ExactSite::Latch`
+    // or `ExactSite::Mid(pos)`), never a separate latch exit.
+    let full_site = if trip_exact.is_some_and(|m| (k as u64) >= m) {
+        exact_site
+    } else {
+        ExactSite::None
+    };
     for &b in &chain {
         let insts: Vec<Inst> = func.layout.block_insts(b).collect();
         for &i in &insts[..insts.len() - 1] {
@@ -4776,7 +4798,7 @@ fn run_peel(
                             .at_bottom(nb)
                             .ins()
                             .jump(cblks[kk + 1][0], &[]);
-                    } else if full_unroll {
+                    } else if full_site == ExactSite::Latch {
                         if let Some(ebc) = lexit {
                             let ex = eargs(func, nb, &mut smap, ebc);
                             let eblk = ebc.block(&func.dfg.value_lists);
@@ -4792,9 +4814,19 @@ fn run_peel(
                 }
                 InstructionData::Brif { arg: c, .. } if mpos.contains_key(&i) => {
                     let e = &mid_exits[mpos[&i]];
+                    let ex = eargs(func, nb, &mut smap, e.exit_bc);
+                    if full_site == ExactSite::Mid(i) && kk + 1 >= k {
+                        FuncCursor::new(func)
+                            .at_bottom(nb)
+                            .ins()
+                            .jump(e.cone.seblk, &ex);
+                        for &dead_b in &cblks[kk][i + 1..] {
+                            func.layout.remove_block(dead_b);
+                        }
+                        break;
+                    }
                     let carg = matv(func, nb, &mut smap, c);
                     pend = sargs(func, &smap, e.cont_bc);
-                    let ex = eargs(func, nb, &mut smap, e.exit_bc);
                     let nxtblk = cblks[kk][i + 1];
                     let mut pos = FuncCursor::new(func).at_bottom(nb);
                     if e.epos == 0 {
@@ -4809,7 +4841,7 @@ fn run_peel(
                     let ebc = lexit.unwrap();
                     let ex = eargs(func, nb, &mut smap, ebc);
                     let eblk = ebc.block(&func.dfg.value_lists);
-                    if full_unroll && kk + 1 >= k {
+                    if full_site == ExactSite::Latch && kk + 1 >= k {
                         FuncCursor::new(func).at_bottom(nb).ins().jump(eblk, &ex);
                     } else {
                         let (ctgt, cargs) = if kk + 1 < k {
