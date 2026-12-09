@@ -1,11 +1,20 @@
-//! Backend-owned mono-item slot assignment (`PLIRON_REPART`, spike).
+//! Backend-owned mono-item slot assignment (`PLIRON_REPART`, default `affinity`).
 //!
 //! rustc still chooses the CGU count and names. This module treats those as
-//! object slots, flattens their ordinary function roots into one pool, pins
-//! interface/exactly-once items to the upstream slot, and assigns movable
-//! roots greedily by the partition's size estimate. It is deliberately a
-//! seam prototype: the cost model is rustc's estimate, not pliron's, and
-//! incremental compilation keeps the upstream assignment.
+//! object slots, pins interface/exactly-once items and non-movable roots to
+//! their upstream slots, and reassigns movable roots across slots:
+//! - `affinity` (default): builds the crate's transitive direct-call and
+//!   shared-helper graph, clusters coupled callers/callees (prioritizing
+//!   single-caller private functions), internalizes non-exported roots whose
+//!   references all land in one slot, drops orphaned upstream `inlined` copies
+//!   while restoring direct-call `inlined` helpers and bounded cut-edge
+//!   micro-copies, and elects single hidden-external owners for shared copies.
+//! - `1`: greedy size-balanced prototype.
+//! - `identity`: upstream placement through the repart ownership path.
+//! - `0` / `off`: disables repartitioning and falls back to legacy `xcgu`.
+//!
+//! Incremental builds, `-O0`, wasm, `PLIRON_HOT`, and `PLIRON_DEVIRT` keep the
+//! upstream assignment.
 
 use std::cmp::Reverse;
 
@@ -33,14 +42,17 @@ pub(crate) struct Plan<'tcx> {
 }
 
 pub(crate) fn requested() -> bool {
-    crate::env_get("PLIRON_REPART").is_some_and(|v| v != "0")
+    crate::env_get("PLIRON_REPART").is_some_and(|v| v != "0" && v != "off")
 }
 
-/// Repartitioning is an explicit non-incremental experiment. Reuse is keyed
-/// by upstream CGU names, while a global plan can move inputs across those
-/// names; silently mixing the two would make reuse evidence meaningless.
+/// Repartitioning is non-incremental and optimization-only: incremental reuse
+/// is keyed by upstream CGU names, `-O0` does not inline (so call-graph
+/// clustering and cut-edge copies only add overhead), and `PLIRON_HOT`
+/// disables cross-CGU reshuffling.
 pub(crate) fn active<'tcx>(tcx: TyCtxt<'tcx>) -> bool {
     requested()
+        && tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+        && !crate::env_set("PLIRON_HOT")
         && tcx.sess.opts.incremental.is_none()
         && !tcx.sess.target.is_like_wasm
         // Blind devirt has its own upstream-membership promotion table;
@@ -302,9 +314,9 @@ fn apply_ownership<'tcx>(
     FxHashSet<(String, String)>,
     FxHashSet<String>,
 ) {
-    // sym -> (root holder, first inlined holder, holders, any inlined,
-    //         always-elect, max size)
-    let mut h: FxHashMap<String, (Option<String>, Option<String>, u32, bool, bool, usize)> =
+    // sym -> (root holder, root is already non-Internal, first inlined holder,
+    //         holders, any inlined, always-elect, max size)
+    let mut h: FxHashMap<String, (Option<String>, bool, Option<String>, u32, bool, bool, usize)> =
         FxHashMap::default();
     for (name, items) in order.iter().zip(slots.iter()) {
         for &(item, data) in items {
@@ -319,17 +331,20 @@ fn apply_ownership<'tcx>(
                 continue;
             }
             let e = h.entry(tcx.symbol_name(inst).name.to_string()).or_default();
-            e.2 += 1;
-            e.4 |= matches!(
+            e.3 += 1;
+            e.5 |= matches!(
                 inst.def,
                 InstanceKind::Shim(rustc_middle::ty::ShimKind::DropGlue(_, _))
             );
-            e.5 = e.5.max(data.size_estimate);
+            e.6 = e.6.max(data.size_estimate);
             if data.inlined {
-                e.1.get_or_insert_with(|| name.clone());
-                e.3 = true;
+                e.2.get_or_insert_with(|| name.clone());
+                e.4 = true;
             } else {
                 e.0 = Some(name.clone());
+                if data.linkage != Linkage::Internal {
+                    e.1 = true;
+                }
             }
         }
     }
@@ -340,20 +355,16 @@ fn apply_ownership<'tcx>(
     let homes: FxHashMap<String, String> = if cost_model {
         let estimates = occurrence_estimates(tcx, order, slots);
         h.into_iter()
-            .filter(|(_, (_, _, n, any_inlined, _, _))| *any_inlined && *n >= 2)
-            .filter_map(|(s, (root, inl, _, _, always, size))| {
-                root.or(inl).map(|o| (s, o, always, size))
+            .filter(|(_, (_, _, _, n, any_inlined, _, _))| *any_inlined && *n >= 2)
+            .filter_map(|(s, (root, root_ext, inl, _, _, always, size))| {
+                root.or(inl).map(|o| (s, o, root_ext, always, size))
             })
-            .filter(|(s, owner, always, size)| {
-                // Keep the established glue/size floor: regex identity loses
-                // about 6.5 KB if even the unconditional glue homes are
-                // removed. The new decision is additive and deliberately
-                // conservative: only high-confidence copy classes (address-
-                // held trait methods and inline(never) bodies, represented
-                // by benefit <= 200 permille) count toward the dedup value;
-                // ordinary direct-call copies still carry too much local
-                // optimization value for a first placement rule.
-                if *always || *size >= limit {
+            .filter(|(s, owner, root_ext, always, size)| {
+                // Keep the established glue/size floor, plus zero-cost homes
+                // where an already-external root exists in the owner slot
+                // (so surviving cut-edge micro-copies erase back to imports
+                // without promoting anything new).
+                if *root_ext || *always || *size >= limit {
                     return true;
                 }
                 let mut duplicate_numer = 0usize;
@@ -383,14 +394,14 @@ fn apply_ownership<'tcx>(
                 let owner_cost = if owner_is_required_root { 0 } else { body_bytes };
                 duplicate_numer > owner_cost.saturating_mul(1_000_000)
             })
-            .map(|(s, owner, _, _)| (s, owner))
+            .map(|(s, owner, _, _, _)| (s, owner))
             .collect()
     } else {
         h.into_iter()
-            .filter(|(_, (_, _, n, any_inlined, always, size))| {
-                *any_inlined && (*always || *size >= limit) && *n >= 2
+            .filter(|(_, (_, root_ext, _, n, any_inlined, always, size))| {
+                *any_inlined && (*root_ext || *always || *size >= limit) && *n >= 2
             })
-            .filter_map(|(s, (root, inl, _, _, _, _))| root.or(inl).map(|o| (s, o)))
+            .filter_map(|(s, (root, _, inl, _, _, _, _))| root.or(inl).map(|o| (s, o)))
             .collect()
     };
 
@@ -667,14 +678,13 @@ fn direct_call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> FxHashSet
 /// abandoned when one cannot be represented safely.
 fn add_copy_closure<'tcx>(
     tcx: TyCtxt<'tcx>,
+    crate_items: &FxHashMap<MonoItem<'tcx>, MonoItemData>,
     slots: &mut [Vec<(MonoItem<'tcx>, MonoItemData)>],
     copies_added: &mut usize,
 ) -> bool {
     let mut linkable: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
-    let mut known_data: FxHashMap<MonoItem<'tcx>, MonoItemData> = FxHashMap::default();
     for s in slots.iter() {
         for &(item, data) in s {
-            known_data.entry(item).or_insert(data);
             if data.linkage != Linkage::Internal {
                 linkable.insert(item);
             }
@@ -690,7 +700,11 @@ fn add_copy_closure<'tcx>(
             {
                 for u in us {
                     let need = u.node;
+                    // Items absent from all CGUs in this crate (`!crate_items`)
+                    // were excluded by rustc's collector because they are
+                    // already defined and linkable in an upstream crate / extern.
                     if !crate::xcgu::needs_body(tcx, &need)
+                        || !crate_items.contains_key(&need)
                         || present.contains(&need)
                         || linkable.contains(&need)
                     {
@@ -707,12 +721,7 @@ fn add_copy_closure<'tcx>(
                             rustc_middle::ty::print::with_no_trimmed_paths!(dep.to_string()));
                         return false;
                     }
-                    let mut data = known_data.get(&need).copied().unwrap_or(MonoItemData {
-                        inlined: true,
-                        linkage: Linkage::Internal,
-                        visibility: Visibility::Default,
-                        size_estimate: tcx.size_estimate(dep),
-                    });
+                    let mut data = crate_items[&need];
                     data.inlined = true;
                     data.linkage = Linkage::Internal;
                     data.visibility = Visibility::Default;
@@ -727,7 +736,875 @@ fn add_copy_closure<'tcx>(
     true
 }
 
+/// Walk a static's evaluated initializer (including nested memory allocations
+/// and vtables) to find all functions it references. Returns `None` if the
+/// initializer cannot be evaluated or contains an unhandled global allocation,
+/// in which case callers fall back conservatively for that slot.
+fn static_referenced_fns<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+) -> Option<FxHashSet<MonoItem<'tcx>>> {
+    use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc};
+    let root = tcx.eval_static_initializer(def_id).ok()?;
+    let mut out: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+    let mut seen: FxHashSet<AllocId> = FxHashSet::default();
+    let mut work: Vec<ConstAllocation<'tcx>> = vec![root];
+    while let Some(alloc) = work.pop() {
+        for (_, prov) in alloc.inner().provenance().ptrs().iter() {
+            let id = prov.alloc_id();
+            if !seen.insert(id) {
+                continue;
+            }
+            match tcx.global_alloc(id) {
+                GlobalAlloc::Function { instance } => {
+                    out.insert(MonoItem::Fn(instance));
+                }
+                GlobalAlloc::Memory(a) => work.push(a),
+                GlobalAlloc::VTable(ty, dyn_ty) => {
+                    let vid = tcx.vtable_allocation((
+                        ty,
+                        dyn_ty
+                            .principal()
+                            .map(|p| tcx.instantiate_bound_regions_with_erased(p)),
+                    ));
+                    if seen.insert(vid) {
+                        work.push(tcx.global_alloc(vid).unwrap_memory());
+                    }
+                }
+                GlobalAlloc::Static(_) | GlobalAlloc::TypeId { .. } => {}
+                #[allow(unreachable_patterns)]
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
+}
+
+struct AffinityUf {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    pin: Vec<Option<usize>>,
+}
+
+impl AffinityUf {
+    fn new(sizes: Vec<usize>, pins: Vec<Option<usize>>) -> Self {
+        let n = sizes.len();
+        Self {
+            parent: (0..n).collect(),
+            size: sizes,
+            pin: pins,
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> usize {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return ra;
+        }
+        let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        self.parent[drop] = keep;
+        self.size[keep] = self.size[keep].saturating_add(self.size[drop]);
+        if self.pin[keep].is_none() {
+            self.pin[keep] = self.pin[drop];
+        }
+        keep
+    }
+}
+
+fn is_concrete_nonlocal_dep<'tcx>(inst: Instance<'tcx>) -> bool {
+    inst.args.is_empty() && matches!(inst.def, InstanceKind::Item(def_id) if !def_id.is_local())
+}
+
+/// Call-graph-affinity repartitioning (`PLIRON_REPART=affinity`).
+///
+/// Unlike the naive load-scattering prototype (which splits callers from
+/// callees across slots and forces copy-closure/object bloat), this builds the
+/// crate's direct-call and shared-callee graph, agglomeratively clusters
+/// coupled callers and callees under a balanced per-slot size cap, drops
+/// orphaned upstream `inlined` copies, promotes moved `Internal` roots only
+/// when another slot actually references them, and adds bounded direct-call
+/// cut-edge micro-copies (`PLIRON_REPART_CUTCOPY`, default 80 MIR stmts) for
+/// tiny hot callees that remain split across slots.
+fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
+    let parts = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let n = parts.len();
+    let order: Vec<String> = parts
+        .iter()
+        .map(|p| p.name().as_str().to_string())
+        .collect();
+
+    let mut pinned_nonfn: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); n];
+    let mut upstream_inlined: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); n];
+    let mut was_upstream_inlined: FxHashMap<MonoItem<'tcx>, MonoItemData> = FxHashMap::default();
+    let mut known_data: FxHashMap<MonoItem<'tcx>, MonoItemData> = FxHashMap::default();
+
+    struct Root<'tcx> {
+        item: MonoItem<'tcx>,
+        data: MonoItemData,
+        orig: usize,
+        pinned: Option<usize>,
+        sym: String,
+        inline: u8,
+        cold: bool,
+        size: usize,
+    }
+    let mut roots: Vec<Root<'tcx>> = Vec::new();
+    let mut root_id: FxHashMap<MonoItem<'tcx>, usize> = FxHashMap::default();
+    let mut opaque_slot = vec![false; n];
+    let mut static_refs: Vec<FxHashSet<MonoItem<'tcx>>> = vec![FxHashSet::default(); n];
+    let mut internal_nonfn_slot: FxHashMap<MonoItem<'tcx>, usize> = FxHashMap::default();
+
+    for (pi, p) in parts.iter().enumerate() {
+        let dead_cgu = p.is_code_coverage_dead_code_cgu();
+        for (&item, &data) in p.items() {
+            known_data.entry(item).or_insert(data);
+            if data.inlined && !dead_cgu {
+                upstream_inlined[pi].push((item, data));
+                was_upstream_inlined.entry(item).or_insert(data);
+                continue;
+            }
+            let MonoItem::Fn(inst) = item else {
+                pinned_nonfn[pi].push((item, data));
+                if data.linkage == Linkage::Internal {
+                    internal_nonfn_slot.insert(item, pi);
+                }
+                match item {
+                    MonoItem::Static(def_id) => {
+                        if let Some(fns) = static_referenced_fns(tcx, def_id) {
+                            static_refs[pi].extend(fns);
+                        } else {
+                            opaque_slot[pi] = true;
+                        }
+                    }
+                    MonoItem::GlobalAsm(_) => opaque_slot[pi] = true,
+                    MonoItem::Fn(_) => unreachable!(),
+                }
+                continue;
+            };
+            let pinned = if dead_cgu || !movable_root(tcx, item, data) {
+                Some(pi)
+            } else {
+                None
+            };
+            let a = tcx.codegen_instance_attrs(inst.def);
+            let inline = match a.inline {
+                InlineAttr::Hint => 1,
+                InlineAttr::Always | InlineAttr::Force { .. } => 2,
+                InlineAttr::Never => 3,
+                _ => 0,
+            };
+            let cold = a.flags.contains(F::COLD);
+            let id = roots.len();
+            root_id.insert(item, id);
+            roots.push(Root {
+                item,
+                data,
+                orig: pi,
+                pinned,
+                sym: sym(tcx, item),
+                inline,
+                cold,
+                size: data.size_estimate.max(1),
+            });
+        }
+    }
+
+    let num_roots = roots.len();
+
+    // Collect direct calls and `used` dependencies transitively through
+    // `inlined: true` wrappers (e.g. `SplitWhitespace::count -> fold ->
+    // IsNotEmpty::call_mut`, `vec! -> from_elem -> Vec::extend_with`).
+    // Each unique `inlined` helper is scanned at most once.
+    let mut inlined_direct_cache: FxHashMap<MonoItem<'tcx>, Vec<MonoItem<'tcx>>> =
+        FxHashMap::default();
+    let mut inlined_used_cache: FxHashMap<MonoItem<'tcx>, Vec<MonoItem<'tcx>>> =
+        FxHashMap::default();
+    let get_direct = |item: MonoItem<'tcx>,
+                      cache: &mut FxHashMap<MonoItem<'tcx>, Vec<MonoItem<'tcx>>>|
+     -> Vec<MonoItem<'tcx>> {
+        if let Some(v) = cache.get(&item) {
+            return v.clone();
+        }
+        let v: Vec<MonoItem<'tcx>> = match item {
+            MonoItem::Fn(inst) => direct_call_insts(tcx, inst)
+                .into_iter()
+                .map(MonoItem::Fn)
+                .collect(),
+            _ => Vec::new(),
+        };
+        cache.insert(item, v.clone());
+        v
+    };
+    let get_used = |item: MonoItem<'tcx>,
+                    cache: &mut FxHashMap<MonoItem<'tcx>, Vec<MonoItem<'tcx>>>|
+     -> Vec<MonoItem<'tcx>> {
+        if let Some(v) = cache.get(&item) {
+            return v.clone();
+        }
+        let v: Vec<MonoItem<'tcx>> = match item {
+            MonoItem::Fn(inst) => crate::xcgu::used(tcx, inst)
+                .unwrap_or(&[])
+                .iter()
+                .map(|x| x.node)
+                .filter(|m| crate::xcgu::needs_body(tcx, m))
+                .collect(),
+            _ => Vec::new(),
+        };
+        cache.insert(item, v.clone());
+        v
+    };
+
+    let mut root_direct: Vec<FxHashSet<MonoItem<'tcx>>> = Vec::with_capacity(num_roots);
+    let mut root_used: Vec<Vec<MonoItem<'tcx>>> = Vec::with_capacity(num_roots);
+    let mut direct_in_deg = vec![0usize; num_roots];
+    let mut used_in_deg = vec![0usize; num_roots];
+    let mut inlined_callers: FxHashMap<MonoItem<'tcx>, Vec<usize>> = FxHashMap::default();
+
+    for u in 0..num_roots {
+        let r_item = roots[u].item;
+        // Transitive direct calls through `inlined: true` intermediates.
+        let mut dset: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+        let mut seen_inl: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+        let mut work: Vec<MonoItem<'tcx>> = get_direct(r_item, &mut inlined_direct_cache);
+        while let Some(callee) = work.pop() {
+            if let Some(&v) = root_id.get(&callee) {
+                if v != u && dset.insert(callee) {
+                    direct_in_deg[v] += 1;
+                }
+            } else if known_data.get(&callee).is_some_and(|d| d.inlined)
+                && seen_inl.insert(callee)
+            {
+                inlined_callers.entry(callee).or_default().push(u);
+                work.extend(get_direct(callee, &mut inlined_direct_cache));
+            }
+        }
+
+        // Transitive `used` dependencies through `inlined: true` intermediates
+        // so `foreign_ref` never misses a reference from an `inlined` copy to
+        // a moved `Internal` root, and any root referencing a local `Internal`
+        // static/global-asm is pinned to that static's slot.
+        let mut uset: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+        let mut seen_u: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+        let mut uwork: Vec<MonoItem<'tcx>> = get_used(r_item, &mut inlined_used_cache);
+        while let Some(dep) = uwork.pop() {
+            if let Some(&ps) = internal_nonfn_slot.get(&dep) {
+                if roots[u].pinned.is_none() {
+                    roots[u].pinned = Some(ps);
+                }
+            } else if let Some(&v) = root_id.get(&dep) {
+                if v != u && uset.insert(dep) {
+                    used_in_deg[v] += 1;
+                }
+            } else if known_data.get(&dep).is_some_and(|d| d.inlined) && seen_u.insert(dep) {
+                uwork.extend(get_used(dep, &mut inlined_used_cache));
+            }
+        }
+
+        root_direct.push(dset);
+        root_used.push(uset.into_iter().collect());
+    }
+    let movable_len = roots.iter().filter(|r| r.pinned.is_none()).count();
+
+    // Authoritative set of symbols exported outside this crate (non-generic
+    // reachable items + `-C share-generics` exported generics). Any movable
+    // root outside this set that ends up with zero cross-slot references can
+    // be internalized back to `Linkage::Internal`, recovering `cgu=1`-style
+    // dead-fn elimination and intra-CGU ABI optimization.
+    let mut exported_syms: FxHashSet<String> = FxHashSet::default();
+    for &(esym, _) in tcx.exported_non_generic_symbols(rustc_hir::def_id::LOCAL_CRATE) {
+        exported_syms.insert(esym.symbol_name_for_local_instance(tcx).name.to_string());
+    }
+    for &(esym, _) in tcx.exported_generic_symbols(rustc_hir::def_id::LOCAL_CRATE) {
+        exported_syms.insert(esym.symbol_name_for_local_instance(tcx).name.to_string());
+    }
+    let single_caller_priv: Vec<bool> = (0..num_roots)
+        .map(|v| {
+            direct_in_deg[v] == 1
+                && used_in_deg[v] <= 1
+                && !exported_syms.contains(&roots[v].sym)
+                && movable_root(tcx, roots[v].item, roots[v].data)
+        })
+        .collect();
+
+    // Build weighted undirected affinity edges between roots.
+    let mut edge_map: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+    let mut add_edge = |a: usize, b: usize, w: usize| {
+        if a == b || w == 0 {
+            return;
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        *edge_map.entry(key).or_insert(0) += w;
+    };
+
+    for u in 0..num_roots {
+        for &callee in &root_direct[u] {
+            let Some(&v) = root_id.get(&callee) else {
+                continue;
+            };
+            if v == u {
+                continue;
+            }
+            let w = if single_caller_priv[v] && roots[v].inline != 3 {
+                // Single-caller private function: reuniting it with its sole
+                // caller enables internalization + inlining + dead-fn erasure.
+                4_000
+            } else {
+                let base = if roots[v].inline == 2 || roots[v].size <= 80 {
+                    2_000
+                } else if roots[v].inline != 3 && roots[v].size <= 200 {
+                    800
+                } else if roots[v].inline != 3 {
+                    200
+                } else {
+                    40
+                };
+                let mut w = (base / direct_in_deg[v].max(1)).max(1);
+                if roots[v].data.linkage == Linkage::Internal {
+                    w = w.saturating_mul(2);
+                }
+                w
+            };
+            add_edge(u, v, w);
+        }
+        for &dep in &root_used[u] {
+            let Some(&v) = root_id.get(&dep) else {
+                continue;
+            };
+            if v == u || root_direct[u].contains(&dep) {
+                continue;
+            }
+            let w = (25 / used_in_deg[v].max(1)).max(1);
+            add_edge(u, v, w);
+        }
+    }
+
+    // Co-locate roots that share medium/large `inlined` helpers (e.g.
+    // hashbrown probe loops) so those generics are lowered in one slot rather
+    // than duplicated across several.
+    for (helper, mut callers) in inlined_callers {
+        callers.sort_unstable();
+        callers.dedup();
+        let deg = callers.len();
+        if !(2..=8).contains(&deg) {
+            continue;
+        }
+        let h_size = known_data.get(&helper).map_or(0, |d| d.size_estimate);
+        if h_size < 15 {
+            continue;
+        }
+        let w = (h_size.min(200) * 4 / deg).max(1);
+        for pair in callers.windows(2) {
+            add_edge(pair[0], pair[1], w);
+        }
+    }
+
+    // Initialize Union-Find: merge pinned roots sharing the same fixed slot.
+    let mut uf = AffinityUf::new(
+        roots.iter().map(|r| r.size).collect(),
+        roots.iter().map(|r| r.pinned).collect(),
+    );
+    let mut slot_rep: Vec<Option<usize>> = vec![None; n];
+    for u in 0..num_roots {
+        if let Some(pi) = roots[u].pinned {
+            if let Some(rep) = slot_rep[pi] {
+                slot_rep[pi] = Some(uf.union(rep, u));
+            } else {
+                slot_rep[pi] = Some(u);
+            }
+        }
+    }
+    // Add static-referenced roots as strong affinity to the static's slot when
+    // that slot already has a pinned root.
+    for pi in 0..n {
+        if let Some(rep) = slot_rep[pi] {
+            for &fn_item in &static_refs[pi] {
+                if let Some(&v) = root_id.get(&fn_item) {
+                    add_edge(rep, v, 500);
+                }
+            }
+        }
+    }
+
+    let total_size: usize = roots.iter().map(|r| r.size).sum();
+    let min_cap = crate::env_get("PLIRON_REPART_MINCAP")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1_200usize);
+    let cap = (total_size.saturating_mul(115) / (100 * n.max(1))).max(min_cap);
+    let tiny_cap = cap.saturating_mul(135) / 100;
+    let single_cap = cap.saturating_mul(160) / 100;
+
+    let mut edges: Vec<(usize, usize, usize)> = edge_map
+        .into_iter()
+        .map(|((a, b), w)| (a, b, w))
+        .collect();
+    edges.sort_by(|&(a1, b1, w1), &(a2, b2, w2)| {
+        w2.cmp(&w1)
+            .then_with(|| roots[a1].sym.cmp(&roots[a2].sym))
+            .then_with(|| roots[b1].sym.cmp(&roots[b2].sym))
+    });
+
+    for &(a, b, w) in &edges {
+        let ra = uf.find(a);
+        let rb = uf.find(b);
+        if ra == rb {
+            continue;
+        }
+        if let (Some(pa), Some(pb)) = (uf.pin[ra], uf.pin[rb])
+            && pa != pb
+        {
+            continue;
+        }
+        let merged_size = uf.size[ra].saturating_add(uf.size[rb]);
+        let limit = if w >= 4_000 {
+            single_cap
+        } else if w >= 1_000 && uf.size[ra].min(uf.size[rb]) <= 80 {
+            tiny_cap
+        } else {
+            cap
+        };
+        if merged_size <= limit {
+            uf.union(ra, rb);
+        }
+    }
+
+    // Group roots into their final clusters.
+    let mut cluster_members: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for u in 0..num_roots {
+        cluster_members.entry(uf.find(u)).or_default().push(u);
+    }
+
+    // Compute slot loads from pinned clusters and non-fn pinned items.
+    let mut loads: Vec<usize> = pinned_nonfn
+        .iter()
+        .map(|s| s.iter().map(|(_, d)| d.size_estimate).sum())
+        .collect();
+    let mut root_slot = vec![0usize; num_roots];
+    let mut unpinned_clusters: Vec<(usize, usize, String)> = Vec::new();
+
+    for (&rep, members) in &cluster_members {
+        if let Some(pi) = uf.pin[rep] {
+            loads[pi] = loads[pi].saturating_add(uf.size[rep]);
+            for &u in members {
+                root_slot[u] = pi;
+            }
+        } else {
+            let first_sym = members
+                .iter()
+                .map(|&u| roots[u].sym.as_str())
+                .min()
+                .unwrap_or("")
+                .to_string();
+            unpinned_clusters.push((rep, uf.size[rep], first_sym));
+        }
+    }
+
+    // Build adjacency list over roots for slot-affinity tie-breaking during LPT.
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_roots];
+    for &(a, b, w) in &edges {
+        adj[a].push((b, w));
+        adj[b].push((a, w));
+    }
+    let mut placed = vec![false; num_roots];
+    for (&rep, members) in &cluster_members {
+        if uf.pin[rep].is_some() {
+            for &u in members {
+                placed[u] = true;
+            }
+        }
+    }
+
+    unpinned_clusters.sort_by(|(r1, s1, n1), (r2, s2, n2)| {
+        s2.cmp(s1).then_with(|| n1.cmp(n2)).then_with(|| r1.cmp(r2))
+    });
+
+    let assign_cap = cap.saturating_mul(125) / 100;
+    for (rep, csize, _) in unpinned_clusters {
+        let members = &cluster_members[&rep];
+        let mut slot_aff = vec![0usize; n];
+        for &u in members {
+            for &(nb, w) in &adj[u] {
+                if placed[nb] {
+                    slot_aff[root_slot[nb]] = slot_aff[root_slot[nb]].saturating_add(w);
+                }
+            }
+            for pi in 0..n {
+                if static_refs[pi].contains(&roots[u].item) {
+                    slot_aff[pi] = slot_aff[pi].saturating_add(500);
+                }
+            }
+        }
+        // Prefer the highest-affinity slot that stays within `assign_cap`;
+        // otherwise pick the globally least-loaded slot (breaking ties by
+        // affinity, then slot index).
+        let dst = (0..n)
+            .filter(|&i| loads[i].saturating_add(csize) <= assign_cap && slot_aff[i] > 0)
+            .max_by(|&a, &b| {
+                slot_aff[a]
+                    .cmp(&slot_aff[b])
+                    .then_with(|| loads[b].cmp(&loads[a]))
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap_or_else(|| {
+                (0..n)
+                    .min_by(|&a, &b| {
+                        loads[a]
+                            .cmp(&loads[b])
+                            .then_with(|| slot_aff[b].cmp(&slot_aff[a]))
+                            .then_with(|| a.cmp(&b))
+                    })
+                    .unwrap_or(0)
+            });
+        loads[dst] = loads[dst].saturating_add(csize);
+        for &u in members {
+            root_slot[u] = dst;
+            placed[u] = true;
+        }
+    }
+
+    // Assemble slots: pinned non-fn items, assigned roots, and static-needed
+    // upstream `inlined` items (dropping orphaned upstream `inlined` copies).
+    let mut slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = pinned_nonfn;
+    let mut moved = 0usize;
+    for u in 0..num_roots {
+        let dst = root_slot[u];
+        if roots[u].pinned.is_none() && dst != roots[u].orig {
+            moved += 1;
+        }
+        slots[dst].push((roots[u].item, roots[u].data));
+    }
+    for pi in 0..n {
+        if opaque_slot[pi] {
+            let mut present: FxHashSet<MonoItem<'tcx>> =
+                slots[pi].iter().map(|&(it, _)| it).collect();
+            for &(item, data) in &upstream_inlined[pi] {
+                if present.insert(item) {
+                    slots[pi].push((item, data));
+                }
+            }
+        } else if !static_refs[pi].is_empty() {
+            let mut present: FxHashSet<MonoItem<'tcx>> =
+                slots[pi].iter().map(|&(it, _)| it).collect();
+            for &fn_item in &static_refs[pi] {
+                if !root_id.contains_key(&fn_item)
+                    && let Some(&data) = known_data.get(&fn_item)
+                    && data.inlined
+                    && present.insert(fn_item)
+                {
+                    slots[pi].push((fn_item, data));
+                }
+            }
+        }
+    }
+
+    // Restore rustc's own `inlined: true` copies for directly-called items into
+    // whichever slot their callers actually landed in. In `-C share-generics`
+    // library crates, generic `#[inline]` methods (e.g. `SmallVec::index`,
+    // `Vec::push`, `ZipImpl::new`) have one `External`/`WeakODR` canonical root
+    // in one CGU and `inlined: true` copies in every calling CGU. Dropping the
+    // `inlined` copies without re-materializing them on direct-call edges turns
+    // every cross-CGU call to those `#[inline]` generics into an out-of-line
+    // call. Address/vtable-only references (like `Debug::fmt` in vtables) are
+    // intentionally skipped when a linkable root exists, and any surviving
+    // restored copy is erased back to an import by `apply_ownership::home_copies`.
+    for su in 0..n {
+        let mut present: FxHashSet<MonoItem<'tcx>> =
+            slots[su].iter().map(|&(it, _)| it).collect();
+        let mut i = 0;
+        while i < slots[su].len() {
+            let cur = slots[su][i].0;
+            i += 1;
+            if !matches!(cur, MonoItem::Fn(_)) {
+                continue;
+            }
+            for callee in get_direct(cur, &mut inlined_direct_cache) {
+                if present.contains(&callee) || !crate::xcgu::needs_body(tcx, &callee) {
+                    continue;
+                }
+                let Some(&inl_data) = was_upstream_inlined.get(&callee) else {
+                    continue;
+                };
+                let MonoItem::Fn(inst) = callee else {
+                    continue;
+                };
+                if !copyable_required(tcx, inst) {
+                    continue;
+                }
+                let is_never = matches!(
+                    tcx.codegen_instance_attrs(inst.def).inline,
+                    InlineAttr::Never
+                );
+                let has_linkable_root = root_id
+                    .get(&callee)
+                    .is_some_and(|&v| roots[v].data.linkage != Linkage::Internal);
+                if is_never && has_linkable_root {
+                    continue;
+                }
+                let mut d = inl_data;
+                d.inlined = true;
+                d.linkage = Linkage::Internal;
+                d.visibility = Visibility::Default;
+                present.insert(callee);
+                slots[su].push((callee, d));
+            }
+        }
+    }
+
+    // Minimal promotion of `Internal` roots: only promote an `Internal` root
+    // in slot `dst` to `External/Hidden` if at least one OTHER slot references
+    // it (via any item in another slot, a root's transitive `used` set, a
+    // `Static`, or an opaque slot).
+    let mut foreign_ref = vec![false; num_roots];
+    for (su, s) in slots.iter().enumerate() {
+        for &(item, _) in s {
+            if !matches!(item, MonoItem::Fn(_)) {
+                continue;
+            }
+            for dep in get_used(item, &mut inlined_used_cache) {
+                if let Some(&v) = root_id.get(&dep)
+                    && root_slot[v] != su
+                {
+                    foreign_ref[v] = true;
+                }
+            }
+            for callee in get_direct(item, &mut inlined_direct_cache) {
+                if let Some(&v) = root_id.get(&callee)
+                    && root_slot[v] != su
+                {
+                    foreign_ref[v] = true;
+                }
+            }
+        }
+    }
+    for u in 0..num_roots {
+        let su = root_slot[u];
+        for &dep in &root_used[u] {
+            if let Some(&v) = root_id.get(&dep)
+                && root_slot[v] != su
+            {
+                foreign_ref[v] = true;
+            }
+        }
+        for &callee in &root_direct[u] {
+            if let Some(&v) = root_id.get(&callee)
+                && root_slot[v] != su
+            {
+                foreign_ref[v] = true;
+            }
+        }
+    }
+    for pi in 0..n {
+        if opaque_slot[pi] {
+            for u in 0..num_roots {
+                if roots[u].orig == pi && root_slot[u] != pi {
+                    foreign_ref[u] = true;
+                }
+            }
+        } else {
+            for &fn_item in &static_refs[pi] {
+                if let Some(&v) = root_id.get(&fn_item)
+                    && root_slot[v] != pi
+                {
+                    foreign_ref[v] = true;
+                }
+            }
+        }
+    }
+
+    for (su, s) in slots.iter().enumerate() {
+        for &(item, _) in s {
+            if let Some(&v) = root_id.get(&item)
+                && root_slot[v] != su
+            {
+                foreign_ref[v] = true;
+            }
+        }
+    }
+
+    let any_opaque = opaque_slot.iter().any(|&b| b);
+    let do_internalize = !any_opaque && !crate::env_is("PLIRON_REPART_INTERNALIZE", "0");
+    let mut internalized = 0usize;
+    let mut linkable_items: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+    for s in slots.iter_mut() {
+        for &mut (item, ref mut data) in s.iter_mut() {
+            if let Some(&u) = root_id.get(&item)
+                && !data.inlined
+            {
+                if data.linkage == Linkage::Internal && foreign_ref[u] {
+                    data.linkage = Linkage::External;
+                    data.visibility = Visibility::Hidden;
+                } else if do_internalize
+                    && data.linkage == Linkage::External
+                    && !foreign_ref[u]
+                    && !exported_syms.contains(&roots[u].sym)
+                    && movable_root(tcx, item, *data)
+                {
+                    data.linkage = Linkage::Internal;
+                    data.visibility = Visibility::Default;
+                    internalized += 1;
+                }
+            }
+            if data.linkage != Linkage::Internal {
+                linkable_items.insert(item);
+            }
+        }
+    }
+
+    // Plan-owned cut-edge micro-copies: for tiny inlineable direct callees
+    // still split across a slot boundary, materialize a local `Internal` copy
+    // in the calling slot so hot loops can inline across the cut. Because the
+    // owner root is linkable, `apply_ownership` records the copy in
+    // `home_copies` so any surviving copy erases back to a home import.
+    let cut_limit = crate::env_get("PLIRON_REPART_CUTCOPY")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80usize);
+    let mut cut_copies = 0usize;
+    if cut_limit > 0 {
+        let mut slot_present: Vec<FxHashSet<MonoItem<'tcx>>> = slots
+            .iter()
+            .map(|s| s.iter().map(|&(it, _)| it).collect())
+            .collect();
+        // Collect candidate `(dst_slot, callee_root_id)` pairs deterministically.
+        // Only copy cross-slot callees that are genuinely inline-profitable
+        // across CGUs: `#[inline(always)]`, `#[inline]` within `cut_limit`,
+        // tiny unannotated wrappers (<= 20 MIR stmts), or true leaves
+        // (`xcgu::leaf_copyable`). Non-`#[inline]`, non-leaf recursive helpers
+        // (e.g. `syn`'s AST sub-parsers) stay out-of-line instead of bloating
+        // callers by +165 KB across CGUs.
+        let mut leaf_cache: Vec<Option<bool>> = vec![None; num_roots];
+        let mut cands: Vec<(usize, usize)> = Vec::new();
+        for (su, s) in slots.iter().enumerate() {
+            for &(item, _) in s {
+                if !matches!(item, MonoItem::Fn(_)) {
+                    continue;
+                }
+                for callee in get_direct(item, &mut inlined_direct_cache) {
+                    let Some(&v) = root_id.get(&callee) else {
+                        continue;
+                    };
+                    if root_slot[v] == su || slot_present[su].contains(&callee) {
+                        continue;
+                    }
+                    if roots[v].inline == 3 || roots[v].cold {
+                        continue;
+                    }
+                    let MonoItem::Fn(inst) = roots[v].item else {
+                        continue;
+                    };
+                    let eligible = roots[v].inline == 2
+                        || (roots[v].inline == 1 && roots[v].size <= cut_limit)
+                        || roots[v].size <= 20
+                        || *leaf_cache[v]
+                            .get_or_insert_with(|| crate::xcgu::leaf_copyable(tcx, inst, roots[v].size));
+                    if !eligible {
+                        continue;
+                    }
+                    if is_concrete_nonlocal_dep(inst) || !copyable_required(tcx, inst) {
+                        continue;
+                    }
+                    cands.push((su, v));
+                }
+            }
+        }
+        cands.sort_by(|&(s1, v1), &(s2, v2)| {
+            s1.cmp(&s2).then_with(|| roots[v1].sym.cmp(&roots[v2].sym))
+        });
+        cands.dedup();
+        let closure_budget = cut_limit.saturating_mul(3).max(240);
+        for (su, v) in cands {
+            let root_item = roots[v].item;
+            if slot_present[su].contains(&root_item) {
+                continue;
+            }
+            // Transactional check: verify all non-linkable transitive deps of
+            // `root_item` are copyable and stay within `closure_budget`.
+            let mut batch: Vec<(MonoItem<'tcx>, MonoItemData)> = Vec::new();
+            let mut seen_batch: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
+            let mut first = roots[v].data;
+            first.inlined = true;
+            first.linkage = Linkage::Internal;
+            first.visibility = Visibility::Default;
+            batch.push((root_item, first));
+            seen_batch.insert(root_item);
+            let mut total_batch_size = first.size_estimate;
+            let mut ok = true;
+            let mut bi = 0;
+            while bi < batch.len() && ok {
+                let cur = batch[bi].0;
+                bi += 1;
+                if let MonoItem::Fn(inst) = cur
+                    && let Some(us) = crate::xcgu::used(tcx, inst)
+                {
+                    for u in us {
+                        let need = u.node;
+                        if !crate::xcgu::needs_body(tcx, &need)
+                            || !known_data.contains_key(&need)
+                            || slot_present[su].contains(&need)
+                            || seen_batch.contains(&need)
+                            || linkable_items.contains(&need)
+                        {
+                            continue;
+                        }
+                        let MonoItem::Fn(dep) = need else {
+                            ok = false;
+                            break;
+                        };
+                        if !copyable_required(tcx, dep) {
+                            ok = false;
+                            break;
+                        }
+                        let mut d = known_data[&need];
+                        d.inlined = true;
+                        d.linkage = Linkage::Internal;
+                        d.visibility = Visibility::Default;
+                        total_batch_size = total_batch_size.saturating_add(d.size_estimate);
+                        if total_batch_size > closure_budget && roots[v].inline != 2 {
+                            ok = false;
+                            break;
+                        }
+                        seen_batch.insert(need);
+                        batch.push((need, d));
+                    }
+                }
+            }
+            if ok {
+                for (it, d) in batch {
+                    slot_present[su].insert(it);
+                    slots[su].push((it, d));
+                    cut_copies += 1;
+                }
+            }
+        }
+    }
+
+    let mut copies_added = cut_copies;
+    if !add_copy_closure(tcx, &known_data, &mut slots, &mut copies_added) {
+        tracing::info!(target: "pliron::stats",
+            "repart(affinity): copy closure cannot be represented; using upstream placement");
+        return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
+    }
+    let p = finish_plan(tcx, order, slots, moved, movable_len, copies_added);
+    if pliron_cfg::tracing_on() {
+        tracing::info!(target: "pliron::stats",
+            "repart(affinity): {moved}/{movable_len} movable roots reassigned across {n} slots, {internalized} internalized, {cut_copies} cut copies, {copies_added} total copies, {} elected homes, {} non-owner copies",
+            p.homes.len(), p.home_copies.len());
+    }
+    p
+}
+
 fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
+    if crate::env_get("PLIRON_REPART") == Some("affinity") {
+        return build_affinity_plan(tcx);
+    }
     let parts = tcx.collect_and_partition_mono_items(()).codegen_units;
     let n = parts.len();
     let order: Vec<String> = parts
@@ -736,9 +1613,11 @@ fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         .collect();
     let mut slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); n];
     let mut movable: Vec<(MonoItem<'tcx>, MonoItemData, usize)> = Vec::new();
+    let mut crate_items: FxHashMap<MonoItem<'tcx>, MonoItemData> = FxHashMap::default();
 
     for (pi, p) in parts.iter().enumerate() {
         for (&item, &data) in p.items() {
+            crate_items.entry(item).or_insert(data);
             // Coverage's dead-code CGU is a semantic container in LLVM's
             // backend. Pliron does not consume that marker yet, but moving
             // items out of it would make a future consumer wrong by design.
@@ -794,7 +1673,7 @@ fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
     }
 
     let mut copies_added = 0;
-    if !add_copy_closure(tcx, &mut slots, &mut copies_added) {
+    if !add_copy_closure(tcx, &crate_items, &mut slots, &mut copies_added) {
         tracing::info!(target: "pliron::stats",
             "repart: copy closure cannot be represented; using upstream placement");
         return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);

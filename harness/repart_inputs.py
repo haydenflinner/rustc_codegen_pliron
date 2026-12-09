@@ -20,7 +20,9 @@ def build_input(name, args, mode, target_dir, units, extra_env):
     env['PLIRON_REPART_DUMP'] = 'items'
     env['RUSTUP_TOOLCHAIN'] = ctime.TOOLCHAIN
     env['RUSTC_ICE'] = os.path.join(ctime.ROOT, 'target/ices')
-    if mode != 'off':
+    if mode == 'off':
+        env['PLIRON_REPART'] = '0'
+    else:
         env['PLIRON_REPART'] = {'identity': 'identity', 'on': '1'}.get(mode, mode)
     be = backend_path.backend_path(env=env)
     os.makedirs(target_dir, exist_ok=True)

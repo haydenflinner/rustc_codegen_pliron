@@ -1067,6 +1067,20 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // Always-inline waffle bodies (src/wasm.rs). 6: −~0.4 KiB regex-wasm
     // vs default 12 with no observed runtime hit on hash kernels.
     ("PLIRON_WASM_TINY", "6"),
+    // 2026-12-08: backend-owned call-graph-affinity CGU repartitioning,
+    // replacing legacy `xcgu` on non-incremental optimized native multi-CGU
+    // builds. Clusters coupled callers/callees (prioritizing single-caller
+    // private functions), internalizes non-exported roots reunited with all
+    // callers in one slot, drops orphaned upstream `inlined` copies while
+    // restoring direct-call `inlined` helpers and bounded cut-edge leaf/hint
+    // micro-copies, and erases surviving non-owner copies to home imports.
+    // Measured on aarch64-apple-darwin (kernels/regex-syntax/syn): SIZ
+    // 1.492x -> 1.156x LLVM (-22.5%; syn 0.891x), CMP 1.320x -> 1.116x
+    // (-15.5%; syn 0.842x), MEM 1.425x -> 1.319x (-7.4%); 19-kernel native
+    // runtime 0.971-0.978x vs legacy xcgu; 8-program heldout runtime neutral
+    // (1.015 [0.994, 1.045]) with 7/8 binaries smaller; 20/20 tier-1 crates
+    // clean. `PLIRON_REPART=0` restores legacy `xcgu`.
+    ("PLIRON_REPART", "affinity"),
     // Duplicate-less copies: every shared `inlined` mono item keeps one
     // owner definition; the other partitions' copies convert to imports
     // after inlining, as does every `extra` copy whose home is linkable

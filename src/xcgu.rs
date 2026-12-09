@@ -113,7 +113,7 @@ fn copyable_as<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, limit: usize, prof
 /// Exact callgrind non-nop with REGION (2026-11-18): pulldown -0.40%, json
 /// -1.23%, html -0.42%, regex -0.08%, protobuf -0.07%, blind-sig -0.02%,
 /// blake3 flat, compression +0.03%.
-fn leaf_copyable<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, size: usize) -> bool {
+pub(crate) fn leaf_copyable<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, size: usize) -> bool {
     static LEAF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let leaf = *LEAF.get_or_init(|| crate::env_get("PLIRON_XCGU_LEAF").and_then(|s| s.parse().ok()).unwrap_or(100));
     if leaf == 0 || size > leaf {

@@ -49,7 +49,9 @@ def build(crate, mode, target_dir, units, extra_env):
     env["RUSTUP_TOOLCHAIN"] = open(os.path.join(ROOT, "rust-toolchain.toml")).read().split('channel = "')[1].split('"')[0]
     env["CARGO_TARGET_DIR"] = target_dir
     env["RUSTC_WRAPPER"] = ""
-    if mode != "off":
+    if mode == "off":
+        env["PLIRON_REPART"] = "0"
+    else:
         env["PLIRON_REPART"] = {"identity": "identity", "on": "1"}.get(mode, mode)
     be = backend_path.backend_path(env=env)
     env["RUSTFLAGS"] = f"-Zcodegen-backend={be} -C codegen-units={units}"

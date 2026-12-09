@@ -942,19 +942,19 @@ t_xcgufnptr() {
 }
 
 t_xcguhome() {
-  # PLIRON_XCGU_HOME: degraded copies inlining left called go back to the
-  # home definition. Output matches stock rustc's either way; with HOME the
-  # never-inlined `work` (which calls a cold, uncopyable fn) is defined
-  # once, not once per calling CGU. `PLIRON_XCGU_PROMOTE=copyable` +
-  # `HOME=all` additionally promotes the homes of copied items to
-  # hidden-external and sends every surviving copy home; `HOME=mono` does
-  # the same and also elects one owner partition for each shared
-  # `inlined` mono item (rustc's "CGU-private copies").
+  # PLIRON_XCGU_HOME (legacy xcgu path, PLIRON_REPART=0): degraded copies
+  # inlining left called go back to the home definition. Output matches stock
+  # rustc's either way; with HOME the never-inlined `work` (which calls a
+  # cold, uncopyable fn) is defined once, not once per calling CGU.
+  # `PLIRON_XCGU_PROMOTE=copyable` + `HOME=all` additionally promotes the
+  # homes of copied items to hidden-external and sends every surviving copy
+  # home; `HOME=mono` does the same and also elects one owner partition for
+  # each shared `inlined` mono item (rustc's "CGU-private copies").
   local n0 n1 na nm
-  PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=0 rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhome0$exe && $out/xcguhome0$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
-  PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhome1$exe && $out/xcguhome1$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
-  PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhomea$exe && $out/xcguhomea$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
-  PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhomem$exe && $out/xcguhomem$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
+  PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=0 rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhome0$exe && $out/xcguhome0$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
+  PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhome1$exe && $out/xcguhome1$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
+  PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhomea$exe && $out/xcguhomea$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
+  PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhomem$exe && $out/xcguhomem$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
   if [[ -n "$exe" ]]; then
     # PE binaries carry no symbol table; count `work` definitions
     # across the per-CGU object files instead.
@@ -962,10 +962,10 @@ t_xcguhome() {
     for leg in 0 1 a m; do
       oo=$out/xcguhome-obj$leg; rm -rf "$oo"; mkdir -p "$oo"
       case $leg in
-        0) PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=0 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-        1) PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-        a) PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-        m) PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+        0) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=0 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+        1) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+        a) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+        m) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
       esac
     done
     n0=$("$llvmnm" --defined-only $out/xcguhome-obj0/*.o | grep -c '1a4work')
@@ -1010,29 +1010,35 @@ t_xcgulink() {
 }
 
 t_repart() {
-  # PLIRON_REPART seam proof: backend-owned root assignment must actually
-  # move roots, still run the cross-CGU copy program correctly, and preserve
-  # the xcgulink archive-link oracle (no downstream hidden-external copy of
-  # a dependency's canonical symbol). The trace line is the movement oracle;
-  # the link itself is the duplicate-symbol oracle.
-  local d=$out/repart
-  rm -rf "$d"; mkdir -p "$d"
+  # PLIRON_REPART (default `affinity`, plus greedy `1`): backend-owned root
+  # assignment must actually move roots, internalize reunited private roots
+  # in affinity mode, keep zero duplicate strong object bindings, still run
+  # cross-CGU / ABI-rewrite programs correctly, and preserve the xcgulink
+  # archive-link oracle (no downstream hidden-external copy of a dependency's
+  # canonical symbol).
+  local d=$out/repart dupbind
+  rm -rf "$d"; mkdir -p "$d/aff-obj" "$d/g1-obj"
+  # Default (`affinity`) mode: trace proves affinity ran, moved roots, and
+  # internalized private roots reunited with their callers.
+  env -u PLIRON_REPART PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcguhome/main.rs -o "$d/xcguhome-aff$exe" 2>"$d/trace-aff.log" || return 1
+  "$d/xcguhome-aff$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
+  grep -Eq 'repart\(affinity\): [1-9][0-9]*/[0-9]+ movable roots reassigned' "$d/trace-aff.log" || { echo "repart(affinity): no movable roots reassigned" >&2; cat "$d/trace-aff.log" >&2; return 1; }
+  grep -Eq 'repart\(affinity\): .* [1-9][0-9]* internalized,' "$d/trace-aff.log" || { echo "repart(affinity): no private roots internalized" >&2; cat "$d/trace-aff.log" >&2; return 1; }
+  env -u PLIRON_REPART rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/aff-obj" tests/xcguhome/main.rs 2>"$d/objbuild-aff.log" || return 1
+  dupbind=$("$llvmnm" -A --defined-only "$d/aff-obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
+  [[ -z "$dupbind" ]] || { echo "repart(affinity): duplicate strong object binding: $dupbind" >&2; return 1; }
+  env -u PLIRON_REPART rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa-aff$exe" && "$d/sroa-aff$exe" >/dev/null || return 1
+  (unset PLIRON_REPART; out="$d/aff-link" t_xcgulink) || return 1
+
+  # Greedy mode (`PLIRON_REPART=1`) seam check.
   PLIRON_REPART=1 PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcguhome/main.rs -o "$d/xcguhome$exe" 2>"$d/trace.log" || return 1
   "$d/xcguhome$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
   grep -Eq 'repart: [1-9][0-9]*/[0-9]+ movable roots reassigned' "$d/trace.log" || { echo "repart: no movable roots reassigned" >&2; return 1; }
-  # Object-level ownership oracle: hidden-external homes are still global to
-  # the static linker, so no strong uppercase binding may repeat across the
-  # slot objects. Weak/ODR symbols keep upstream's mergeable semantics.
-  mkdir -p "$d/obj"
-  PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/obj" tests/xcguhome/main.rs 2>"$d/objbuild.log" || return 1
-  local dupbind
-  dupbind=$("$llvmnm" -A --defined-only "$d/obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
+  PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 --emit obj --out-dir "$d/g1-obj" tests/xcguhome/main.rs 2>"$d/objbuild.log" || return 1
+  dupbind=$("$llvmnm" -A --defined-only "$d/g1-obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
   [[ -z "$dupbind" ]] || { echo "repart: duplicate strong object binding: $dupbind" >&2; return 1; }
-  # ABI-rewrite coverage across a repartitioned multi-CGU build: sroa's
-  # pinned/extent shapes are the regression corpus for the stage2 CallInfo
-  # desync class, here with cross-slot copies and elected homes enabled.
   PLIRON_REPART=1 rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa$exe" && "$d/sroa$exe" >/dev/null || return 1
-  (export PLIRON_REPART=1; out="$d" t_xcgulink)
+  (export PLIRON_REPART=1; out="$d/g1-link" t_xcgulink)
 }
 
 t_selmul() {
