@@ -4582,13 +4582,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.cconst.clear();
     }
 
-    /// `PLIRON_SEH=1` (opt-in, docs/seh-design.md): invokes are real
-    /// `try_call`s that `__pliron_seh_personality` claims through the
-    /// `.xdata` scope table, and throws are real `_CxxThrowException`s; the
-    /// TLS slot only carries what the personality stashed (`pliron.eh.exn`
-    /// at +8, the copied `Exception` at +16, its ThrowInfo at `SEH_TI`).
+    /// `PLIRON_SEH` (default on for COFF unwind; `=0` for emulated TLS EH,
+    /// docs/seh-design.md): invokes are real `try_call`s that
+    /// `__pliron_seh_personality` claims through the `.xdata` scope table,
+    /// and throws are real `_CxxThrowException`s; the TLS slot only carries
+    /// what the personality stashed (`pliron.eh.exn` at +8, the copied
+    /// `Exception` at +16, its ThrowInfo at `SEH_TI`).
     fn seh(&self) -> bool {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_SEH", "1"));
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::pass_enabled("PLIRON_SEH"));
         self.eh_data.is_some() && !self.wasm && *ON
     }
 

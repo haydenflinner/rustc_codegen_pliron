@@ -35,7 +35,9 @@ semantics, fine for Rust.
 
 ## Pieces
 
-Status (2026-11-30): pieces 1-4 are implemented behind `PLIRON_SEH=1`
+Status (2026-12-10): **default-on** on `x86_64-pc-windows-msvc` (`PLIRON_SEH=0` opts back into emulated TLS EH). Full Windows `harness/gate.py` passes **152 / 152** (plus `ripgrep`, `hashbrown`, `burn`, `rayon`, `makepad-studio`, and 12 core crates).
+
+Prior note (2026-11-30): pieces 1-4 are implemented behind `PLIRON_SEH=1`
 (opt-in, windows-msvc x64 only) and **validated at runtime on
 x86-64-windows**: `tests/unwind`, `unwindmem`, `unwindstd`,
 `invokeblk` and `rusttailcc` all pass against stock std without the

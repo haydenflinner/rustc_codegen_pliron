@@ -59,11 +59,11 @@ Compiled via `pliron` → Cranelift → `waffle`, linked with pure-Rust `tools/p
 
 ---
 
-## Windows x86-64 MSVC (`x86_64-pc-windows-msvc`, `PLIRON_SEH=1`)
+## Windows x86-64 MSVC (`x86_64-pc-windows-msvc`, native SEH default-on)
 
 | Suite / Project | Result | Notes |
 |---|---|---|
-| `harness/gate.py` (`PLIRON_SEH=1`) | **152 / 152 passed** | All unit, SEH unwind, `slotpromlt`, `waffle`, `xcgulink`, `repart`, `fuzzreg`, `rafuzz`, PGO, poison & opt-in jobs pass |
+| `harness/gate.py` (default native SEH) | **152 / 152 passed** | All unit, SEH unwind, `slotpromlt`, `waffle`, `xcgulink`, `repart`, `fuzzreg`, `rafuzz`, PGO, poison & opt-in jobs pass (`PLIRON_SEH=0` opt-out for emulated EH) |
 | `ripgrep` (`--release`) | **1,360 passed, 0 failed** | Full Windows test suite |
 | `hashbrown` (`0.17.1`, `--release`) | **387 passed, 0 failed** | SIMD SwissTable + SEH unwinding |
 | `burn` (`core`/`tensor`/`ndarray`/`nn`, `--release`) | **168 passed, 0 failed** | Deep-learning tensor stack |

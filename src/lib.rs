@@ -1365,7 +1365,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                     section: None,
                 },
             );
-            if pliron_cfg::env_is("PLIRON_SEH", "1") {
+            if pliron_cfg::pass_enabled("PLIRON_SEH") {
                 // docs/seh-design.md: SEH personality named by .xdata
                 // EHANDLER. Handler data = {u32 n, {u32 begin, u32 end,
                 // u32 target}[n]}, image-relative code addresses; claim when

@@ -174,7 +174,7 @@ impl UnwindContext {
             x86_macho,
             coff,
             pdata: Vec::new(),
-            seh: coff && unwind && crate::env_is("PLIRON_SEH", "1"),
+            seh: coff && unwind && crate::pass_enabled("PLIRON_SEH"),
             seh_personality: None,
         }
     }
