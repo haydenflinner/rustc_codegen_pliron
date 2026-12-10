@@ -25,8 +25,8 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::{
-    Block, BlockArg, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, StackSlot,
-    Type, Value, ValueDef, types,
+    Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode,
+    StackSlot, Type, Value, ValueDef, types,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -298,6 +298,114 @@ pub fn kills_of(
     out
 }
 
+/// Split any multi-predecessor destination of a `try_call`/`try_call_indirect`
+/// that has a `nocap` operand so `single_pred_dests` holds.
+///
+/// Under Windows `PLIRON_SEH=1`, exception trampolines have no `TryCallExn`
+/// payload param (the exception pointer is loaded from TLS), so earlier CFG
+/// simplification (`jumpthread`) collapses unused trampolines directly into
+/// shared cleanup landing pads. Without per-edge trampolines, `slotprom`
+/// treats every `nocap` `&mut` slot passed to such a `try_call` as escaped.
+/// Any trampoline that receives no reload or promoted param is undone in
+/// [`undo_unused_splits`].
+fn split_try_call_dests(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+) -> Vec<(Inst, usize, Block, BlockCall, usize, usize)> {
+    if nocap.is_empty() {
+        return Vec::new();
+    }
+    let nocap_insts: FxHashSet<Inst> = nocap.keys().map(|&(i, _)| i).collect();
+    let mut todo: Vec<(Inst, usize)> = Vec::new();
+    for b in func.layout.blocks() {
+        let Some(i) = func.layout.last_inst(b) else { continue };
+        if !matches!(
+            func.dfg.insts[i].opcode(),
+            Opcode::TryCall | Opcode::TryCallIndirect
+        ) || !nocap_insts.contains(&i)
+            || single_pred_dests(func, cfg, i)
+        {
+            continue;
+        }
+        let dfg = &func.dfg;
+        let bcs = dfg.insts[i].branch_destination(&dfg.jump_tables, &dfg.exception_tables);
+        for (di, bc) in bcs.iter().enumerate() {
+            let dest = bc.block(&dfg.value_lists);
+            if cfg.pred_iter(dest).count() > 1 {
+                todo.push((i, di));
+            }
+        }
+    }
+    let mut splits = Vec::with_capacity(todo.len());
+    for (i, di) in todo {
+        let orig_bc = func.dfg.insts[i]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[di];
+        let dest = orig_bc.block(&func.dfg.value_lists);
+        let orig_args: Vec<BlockArg> = orig_bc.args(&func.dfg.value_lists).collect();
+        let dest_param_tys: Vec<Type> = func
+            .dfg
+            .block_params(dest)
+            .iter()
+            .map(|&p| func.dfg.value_type(p))
+            .collect();
+        let nb = func.dfg.make_block();
+        func.layout.append_block(nb);
+        if di > 0 {
+            func.layout.set_cold(nb);
+        }
+        let mut nb_in: Vec<BlockArg> = Vec::new();
+        let mut dest_out: Vec<BlockArg> = Vec::with_capacity(orig_args.len());
+        for (idx, a) in orig_args.iter().copied().enumerate() {
+            match a {
+                BlockArg::TryCallRet(_) | BlockArg::TryCallExn(_) => {
+                    let p = func.dfg.append_block_param(nb, dest_param_tys[idx]);
+                    nb_in.push(a);
+                    dest_out.push(BlockArg::Value(p));
+                }
+                BlockArg::Value(_) => dest_out.push(a),
+            }
+        }
+        let orig_nparams = nb_in.len();
+        let orig_nargs = orig_args.len();
+        let dfg = &mut func.dfg;
+        let new_bc = BlockCall::new(nb, nb_in, &mut dfg.value_lists);
+        dfg.insts[i]
+            .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[di] =
+            new_bc;
+        FuncCursor::new(func)
+            .at_bottom(nb)
+            .ins()
+            .jump(dest, &dest_out);
+        splits.push((i, di, nb, orig_bc, orig_nparams, orig_nargs));
+    }
+    splits
+}
+
+fn undo_unused_splits(
+    func: &mut Function,
+    splits: Vec<(Inst, usize, Block, BlockCall, usize, usize)>,
+) {
+    for (i, di, nb, orig_bc, orig_nparams, orig_nargs) in splits {
+        if func.layout.block_insts(nb).count() != 1
+            || func.dfg.block_params(nb).len() != orig_nparams
+        {
+            continue;
+        }
+        let Some(j) = func.layout.first_inst(nb) else { continue };
+        let InstructionData::Jump { destination, .. } = func.dfg.insts[j] else { continue };
+        if destination.args(&func.dfg.value_lists).count() != orig_nargs {
+            continue;
+        }
+        let dfg = &mut func.dfg;
+        dfg.insts[i]
+            .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[di] =
+            orig_bc;
+        func.layout.remove_inst(j);
+        func.layout.remove_block(nb);
+    }
+}
+
 /// [`run`], with lifetime kills and an optional block-frequency estimate
 /// (`weight`, for the sync cost check). A promoted field is not live
 /// across a kill of its slot. A kill acts as a store of "undefined": liveness
@@ -305,6 +413,47 @@ pub fn kills_of(
 /// into the next iteration), and a read after it, before any store, sees
 /// the field's undef value.
 pub fn run_lt(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    keep_keyed: bool,
+    dbg_slots: &crate::dbglabel::DbgSlots,
+    kills: &[Kill],
+    weight: Option<&FxHashMap<Block, u32>>,
+    target: &crate::target::Target,
+) -> usize {
+    let splits = split_try_call_dests(func, cfg, nocap);
+    let owned_cfg;
+    let cfg = if splits.is_empty() {
+        cfg
+    } else {
+        owned_cfg = ControlFlowGraph::with_function(func);
+        &owned_cfg
+    };
+    let owned_weight;
+    let weight = if splits.is_empty() {
+        weight
+    } else if let Some(w) = weight {
+        let mut mw = w.clone();
+        for &(i, di, nb, _, _, _) in &splits {
+            let cw = func
+                .layout
+                .inst_block(i)
+                .and_then(|b| w.get(&b).copied())
+                .unwrap_or(1);
+            mw.insert(nb, if di > 0 { (cw / 8).max(1) } else { cw });
+        }
+        owned_weight = mw;
+        Some(&owned_weight)
+    } else {
+        None
+    };
+    let n = run_lt_inner(func, cfg, nocap, keep_keyed, dbg_slots, kills, weight, target);
+    undo_unused_splits(func, splits);
+    n
+}
+
+fn run_lt_inner(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     nocap: &FxHashMap<(Inst, u32), u64>,
@@ -2420,5 +2569,89 @@ mod tests {
             let cfg = ControlFlowGraph::with_function(&func);
             assert!(run(&mut func, &cfg, &nocap, false, &Default::default(), &crate::target::Target::host()) > 0);
         }
+    }
+
+    /// Two `try_call`s sharing a single unwind landing pad (the shape Windows
+    /// `PLIRON_SEH=1` leaves after `jumpthread` collapses empty TLS-exn
+    /// trampolines): `slotprom` splits the shared unwind edge so the `nocap`
+    /// slot still promotes, and verifies clean IR.
+    #[test]
+    fn try_call_shared_unwind_pad_promotes_nocap_slot() {
+        use cranelift_codegen::ir::{BlockCall, ExceptionTableData, ExceptionTableItem, ExceptionTag};
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut csig = Signature::new(CallConv::SystemV);
+        csig.params.push(AbiParam::new(types::I64));
+        let sr = func.import_signature(csig);
+        let uref = func.declare_imported_user_function(
+            cranelift_codegen::ir::UserExternalName::new(0, 1),
+        );
+        let ext = func.dfg.ext_funcs.push(cranelift_codegen::ir::ExtFuncData {
+            name: cranelift_codegen::ir::ExternalName::user(uref),
+            signature: sr,
+            colocated: false,
+            patchable: false,
+        });
+        let ss = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let b0 = func.dfg.make_block();
+        let b1 = func.dfg.make_block();
+        let b2 = func.dfg.make_block();
+        let lp = func.dfg.make_block();
+        for b in [b0, b1, b2, lp] {
+            func.layout.append_block(b);
+        }
+        let v0 = func.dfg.append_block_param(b0, types::I64);
+        let flags = MemFlagsData::new().with_notrap();
+
+        let bc_b1 = BlockCall::new(b1, [], &mut func.dfg.value_lists);
+        let bc_lp1 = BlockCall::new(lp, [], &mut func.dfg.value_lists);
+        let et1 = func.dfg.exception_tables.push(ExceptionTableData::new(
+            sr,
+            bc_b1,
+            [ExceptionTableItem::Tag(
+                ExceptionTag::with_number(0).unwrap(),
+                bc_lp1,
+            )],
+        ));
+        let bc_b2 = BlockCall::new(b2, [], &mut func.dfg.value_lists);
+        let bc_lp2 = BlockCall::new(lp, [], &mut func.dfg.value_lists);
+        let et2 = func.dfg.exception_tables.push(ExceptionTableData::new(
+            sr,
+            bc_b2,
+            [ExceptionTableItem::Tag(
+                ExceptionTag::with_number(0).unwrap(),
+                bc_lp2,
+            )],
+        ));
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+        let a = cur.ins().stack_addr(types::I64, ss, 0);
+        cur.ins().store(flags, v0, a, 0);
+        let c1 = cur.ins().try_call(ext, &[a], et1);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
+        let x1 = cur.ins().load(types::I64, flags, a, 0);
+        let x2 = cur.ins().iadd_imm_s(x1, 1);
+        cur.ins().store(flags, x2, a, 0);
+        let c2 = cur.ins().try_call(ext, &[a], et2);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b2);
+        let r = cur.ins().load(types::I64, flags, a, 0);
+        cur.ins().return_(&[r]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(lp);
+        let r2 = cur.ins().load(types::I64, flags, a, 0);
+        cur.ins().return_(&[r2]);
+
+        let mut nocap = empty_nocap();
+        nocap.insert((c1, 0), 8);
+        nocap.insert((c2, 0), 8);
+        let cfg = ControlFlowGraph::with_function(&func);
+        assert!(!single_pred_dests(&func, &cfg, c1));
+        let n = run(&mut func, &cfg, &nocap, false, &Default::default(), &crate::target::Target::host());
+        assert!(n > 0, "expected shared-lp try_call slot to promote:\n{func}");
+        verify(&func);
     }
 }
