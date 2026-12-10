@@ -1939,6 +1939,8 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     if !matches!(s.gate, Gate::Always)
         && (p.unopt
             || (p.clctx.func.dfg.num_insts() > giant_max()
+                && !((s.name == "slotmerge" || s.name == "deadslot")
+                    && !env_is("PLIRON_GIANT_SLOTMERGE", "0"))
                 && !giant_steps().iter().any(|n| n == s.name)))
     {
         return;
@@ -5158,7 +5160,27 @@ fn s_slotmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     if env_set("PLIRON_SM_INFO_FN") || env_set("PLIRON_SM_INFO") {
         slotmerge::CUR_FN.with(|c| *c.borrow_mut() = p.fname.to_string());
     }
-    let k = slotmerge::run_with(&mut p.clctx.func, p.nowrite, p.lifetimes, p.nocap, &p.edge_kills, &p.target);
+    let k = if p.clctx.func.dfg.num_insts() > giant_max()
+        && !env_is("PLIRON_GIANT_SLOTMERGE", "0")
+    {
+        slotmerge::run_giant(
+            &mut p.clctx.func,
+            p.nowrite,
+            p.lifetimes,
+            p.nocap,
+            &p.edge_kills,
+            &p.target,
+        )
+    } else {
+        slotmerge::run_with(
+            &mut p.clctx.func,
+            p.nowrite,
+            p.lifetimes,
+            p.nocap,
+            &p.edge_kills,
+            &p.target,
+        )
+    };
     if k > 0 {
         p.slots_merged = true;
     }
@@ -6561,7 +6583,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             creates: shape::CREATED,
             gate: Gate::Always,
             run: |p, _an| {
-                let reap = p.since_reap;
+                // `post_sweep` is an optimization sweep; don't let giant-mode
+                // `slotmerge`/`deadslot` setting `since_reap` trigger it on
+                // 100k+ inst functions (only the `iconst128_sweep` lowering runs).
+                let reap = p.since_reap && p.clctx.func.dfg.num_insts() <= giant_max();
                 p.since_reap = false;
                 clifpeep::iconst128(&mut p.clctx.func, reap, p.target.is_x64())
             },

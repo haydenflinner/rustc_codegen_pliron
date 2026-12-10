@@ -29,7 +29,8 @@ use cranelift_codegen::ir::{
     Value, ValueDef, instructions::CallInfo,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 
 /// Is `v` an `iconst` of literal zero? `coldargs` disguises its cold-arg
 /// rebinds as `umulhi x, 0` — a provable 0 whose result doesn't observe
@@ -68,6 +69,7 @@ fn propagate(
     mut inq: FxHashSet<Inst>,
     contains: Option<&Vec<FxHashSet<StackSlot>>>,
     skip_loads: bool,
+    ptr_bits: u32,
 ) {
     while let Some(i) = wl.pop_front() {
         inq.remove(&i);
@@ -102,7 +104,32 @@ fn propagate(
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
             {
                 let blk = bc.block(&func.dfg.value_lists);
+                // Total bits of sub-pointer integer `TryCallRet` params on this
+                // edge: if `< ptr_bits`, none of them can carry a pointer (not
+                // even split across returns — e.g. `fn(&T) -> i32` returning an
+                // `ir::Value` handle, which otherwise tainted every downstream
+                // container in Cranelift's ISLE matchers).
+                let subptr_ret_bits: u32 = if skip_loads && !call_slots.is_empty() {
+                    bc.args(&func.dfg.value_lists)
+                        .enumerate()
+                        .filter_map(|(k, ba)| {
+                            matches!(ba, BlockArg::TryCallRet(_)).then(|| {
+                                func.dfg.block_params(blk).get(k).map(|&p| {
+                                    let ty = func.dfg.value_type(p);
+                                    if !ty.is_float() && ty.bits() < ptr_bits {
+                                        ty.bits()
+                                    } else {
+                                        0
+                                    }
+                                })
+                            })?
+                        })
+                        .fold(0u32, u32::saturating_add)
+                } else {
+                    u32::MAX
+                };
                 for (k, ba) in bc.args(&func.dfg.value_lists).enumerate() {
+                    let is_ret = matches!(ba, BlockArg::TryCallRet(_));
                     let src: Vec<StackSlot> = match ba {
                         BlockArg::Value(v) => map[func.dfg.resolve_aliases(v)].clone(),
                         // A normal-return payload can be the arg pointer
@@ -120,8 +147,12 @@ fn propagate(
                         continue;
                     };
                     // A float param can't hold a pointer or a byte image
-                    // of one; every other param type can carry them.
-                    if func.dfg.value_type(p).is_float() {
+                    // of one; a narrow integer call return (`subptr_ret_bits
+                    // < ptr_bits`) can't hold a pointer either.
+                    let pty = func.dfg.value_type(p);
+                    if pty.is_float()
+                        || (skip_loads && is_ret && pty.bits() < ptr_bits && subptr_ret_bits < ptr_bits)
+                    {
                         continue;
                     }
                     let mut grew = false;
@@ -180,8 +211,31 @@ fn propagate(
         if acc.is_empty() {
             continue;
         }
+        let is_call = func.dfg.insts[i].opcode().is_call();
+        let subptr_call_bits: u32 = if skip_loads && is_call {
+            func.dfg
+                .inst_results(i)
+                .iter()
+                .map(|&r| {
+                    let ty = func.dfg.value_type(r);
+                    if !ty.is_float() && ty.bits() < ptr_bits {
+                        ty.bits()
+                    } else {
+                        0
+                    }
+                })
+                .fold(0u32, u32::saturating_add)
+        } else {
+            u32::MAX
+        };
         for &r in func.dfg.inst_results(i) {
             let r = func.dfg.resolve_aliases(r);
+            if skip_loads && is_call {
+                let rty = func.dfg.value_type(r);
+                if rty.is_float() || (rty.bits() < ptr_bits && subptr_call_bits < ptr_bits) {
+                    continue;
+                }
+            }
             let mut grew = false;
             for &s in &acc {
                 if !map[r].contains(&s) {
@@ -1702,6 +1756,34 @@ pub fn run_with(
     edge_kills: &[(StackSlot, Inst, u32)],
     target: &crate::target::Target,
 ) -> usize {
+    run_impl(func, nowrite, lifetimes, nocap, edge_kills, target, false)
+}
+
+/// Fast O(N log N) convex-marked mode for giant functions (`> PLIRON_GIANT_MAX`
+/// insts, e.g. Cranelift's ISLE `constructor_simplify`). Skips O(N * S)
+/// bitset dataflow, validates `StorageLive`/`StorageDead` markers with
+/// dominator + bounded-DFS escape-kill checks, uses start markers for loop
+/// freshness, and colors convex intervals with an O(S log S) sweep-line.
+pub fn run_giant(
+    func: &mut Function,
+    nowrite: &FxHashMap<FuncRef, bool>,
+    lifetimes: &[(Vec<StackSlot>, Option<Inst>, Block, bool)],
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    edge_kills: &[(StackSlot, Inst, u32)],
+    target: &crate::target::Target,
+) -> usize {
+    run_impl(func, nowrite, lifetimes, nocap, edge_kills, target, true)
+}
+
+fn run_impl(
+    func: &mut Function,
+    nowrite: &FxHashMap<FuncRef, bool>,
+    lifetimes: &[(Vec<StackSlot>, Option<Inst>, Block, bool)],
+    nocap: &FxHashMap<(Inst, u32), u64>,
+    edge_kills: &[(StackSlot, Inst, u32)],
+    target: &crate::target::Target,
+    giant: bool,
+) -> usize {
     let wide = nocap_by_callee(func, nocap);
     let nocap = wide.as_ref().unwrap_or(nocap);
     // A resume reached through a `try_call` (a callee's, inlined at a call
@@ -1835,7 +1917,8 @@ pub fn run_with(
             wl.push_back(i);
         }
     }
-    propagate(func, &users, &mut derived, wl, inq, None, true);
+    let ptr_bits = crate::target::ptr_type(target).bits();
+    propagate(func, &users, &mut derived, wl, inq, None, true, ptr_bits);
 
     // `from_bytes` seeds: every load's results carry the byte image of
     // the slot its address derives from — an aggregate copy moves
@@ -1862,7 +1945,7 @@ pub fn run_with(
             wl.push_back(i);
         }
     }
-    propagate(func, &users, &mut from_bytes, wl, inq, None, false);
+    propagate(func, &users, &mut from_bytes, wl, inq, None, false, ptr_bits);
 
     // Per-slot use positions and live interval [lo, hi] (`u32::MAX` hi is
     // normalized to `last` afterwards).
@@ -1899,12 +1982,27 @@ pub fn run_with(
     let mut marked = vec![false; nslots];
     let mut mark_lost = vec![false; nslots];
     let mut marker_pos: Vec<Option<u32>> = Vec::new();
+    let convex_mark = giant;
+    let mark_on = convex_mark || crate::env_is("PLIRON_SLOTMERGE_MARK", "1");
     // `PLIRON_SM_MARKFLOW=1` (with MARK): only end markers count, as kills
     // — (slot, block, position, exact anchor) — and a forward dataflow
     // from every use decides where an escaped slot is live (`mark_flow`).
-    let markflow = crate::env_is("PLIRON_SLOTMERGE_MARK", "1") && pliron_cfg::env_is("PLIRON_SM_MARKFLOW", "1");
+    let markflow = !giant
+        && crate::env_is("PLIRON_SLOTMERGE_MARK", "1")
+        && pliron_cfg::env_is("PLIRON_SM_MARKFLOW", "1");
     let mut kills: Vec<(StackSlot, Block, u32, bool)> = Vec::new();
-    if crate::env_is("PLIRON_SLOTMERGE_MARK", "1") {
+    // Per-slot resolved singleton marker sites for giant convex-marked validation.
+    let mut start_sites: Vec<Vec<(Block, u32)>> = if convex_mark {
+        vec![Vec::new(); nslots]
+    } else {
+        Vec::new()
+    };
+    let mut end_sites: Vec<Vec<(Block, u32, bool)>> = if convex_mark {
+        vec![Vec::new(); nslots]
+    } else {
+        Vec::new()
+    };
+    if mark_on {
         let (mut single, mut multi, mut none, mut lost) = (0u32, 0u32, 0u32, 0u32);
         let mut lost_start = 0u32;
         marker_pos.reserve(lifetimes.len());
@@ -1938,6 +2036,20 @@ pub fn run_with(
                     } else {
                         marked[s.index()] = true;
                         single += 1;
+                        if convex_mark {
+                            let (mb, mpos, at_head) = match anchor {
+                                &Some(i) if func.layout.inst_block(i).is_some() => {
+                                    let ib = func.layout.inst_block(i).unwrap();
+                                    (ib, if *start { ipos[i] + 1 } else { ipos[i] }, false)
+                                }
+                                _ => (*b, bfirst[*b], true),
+                            };
+                            if *start {
+                                start_sites[s.index()].push((mb, mpos));
+                            } else {
+                                end_sites[s.index()].push((mb, mpos, at_head));
+                            }
+                        }
                     }
                 }
                 [] => none += 1,
@@ -1995,6 +2107,9 @@ pub fn run_with(
         } else {
             for s in 0..nslots {
                 marked[s] &= !mark_lost[s];
+                if convex_mark {
+                    marked[s] &= !start_sites[s].is_empty() && !end_sites[s].is_empty();
+                }
             }
         }
         if info_on() {
@@ -2013,9 +2128,17 @@ pub fn run_with(
     // switches): escaped whatever their markers say.
     let mut hard_esc: Vec<StackSlot> = Vec::new();
     let mut esc_seen = vec![false; nslots];
+    let mut esc_insts: Vec<Vec<Inst>> = if convex_mark {
+        vec![Vec::new(); nslots]
+    } else {
+        Vec::new()
+    };
     macro_rules! escape {
         ($s:expr, $i:expr) => {{
             esc_seen[$s.index()] = true;
+            if convex_mark {
+                esc_insts[$s.index()].push($i);
+            }
             if !marked[$s.index()] {
                 iv[$s.index()].1 = u32::MAX;
                 escaped[$s.index()] = true;
@@ -2202,7 +2325,7 @@ pub fn run_with(
                 }
             }
         }
-        propagate(func, &users, &mut derived, wl2, inq2, Some(&contains), true);
+        propagate(func, &users, &mut derived, wl2, inq2, Some(&contains), true, ptr_bits);
         if grew == 0 {
             break;
         }
@@ -2550,7 +2673,7 @@ pub fn run_with(
         }
     }
     let mut segs: Vec<Option<Vec<(u32, u32)>>> = vec![None; nslots];
-    let flowiv = crate::env_is("PLIRON_SM_FLOWIV", "1");
+    let flowiv = !giant && crate::env_is("PLIRON_SM_FLOWIV", "1");
     // Exactly placed start markers: dead just after the anchor, or just
     // before the first inst of the block they head. Kills for `use_flow`;
     // without FLOWIV they still tell `stale_markers` where a new life
@@ -2686,21 +2809,35 @@ pub fn run_with(
     // A's header. cranelift's `compute_use_states` lost a 72-byte
     // iterator slot that way (`PLIRON_SM_POISON` found it). Close the
     // spans: A grows to cover any span whose header sits inside it.
-    loop {
-        let mut grew = false;
-        for a in 0..spans.len() {
-            for b in 0..spans.len() {
-                let (alo, ahi) = spans[a];
-                let (blo, bhi) = spans[b];
-                if alo <= blo && blo <= ahi && bhi > ahi {
-                    spans[a].1 = bhi;
-                    grew = true;
-                }
+    // Deduplicate by `lo` (keeping max `hi`) and close right-to-left with
+    // a monotonic stack in O(M log M).
+    if spans.len() > 1 {
+        spans.sort_unstable();
+        let mut dedup: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (lo, hi) in spans {
+            if let Some(last_sp) = dedup.last_mut()
+                && last_sp.0 == lo
+            {
+                last_sp.1 = last_sp.1.max(hi);
+            } else {
+                dedup.push((lo, hi));
             }
         }
-        if !grew {
-            break;
+        let mut stack: Vec<(u32, u32)> = Vec::new();
+        for sp in dedup.iter_mut().rev() {
+            let mut hi = sp.1;
+            while let Some(&(blo, bhi)) = stack.last() {
+                if blo <= hi {
+                    hi = hi.max(bhi);
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            sp.1 = hi;
+            stack.push((sp.0, hi));
         }
+        spans = dedup;
     }
     if info_on() {
         let mut big: Vec<(u32, u32)> = spans.clone();
@@ -2713,7 +2850,8 @@ pub fn run_with(
             big.iter().rev().take(6).collect::<Vec<_>>()
         );
     }
-    if !spans.is_empty() {
+    let mut used_in_div = vec![false; nslots];
+    if !spans.is_empty() || convex_mark {
         let cfg = ControlFlowGraph::with_function(func);
         let dt = DominatorTree::with_function(func, &cfg);
         // A read of a container is a read of every slot whose address it
@@ -2729,43 +2867,327 @@ pub fn run_with(
                 }
             }
         }
-        for (s, e) in iv.iter_mut().enumerate() {
-            // Marked slots too: a marker window is measured in the same RPO
-            // positions, so a loop body placed past the exit still needs
-            // the span (selmul `parse_only`'s `black_box(&mut acc)` under
-            // PLIRON_SLOTMERGE_MARK + poison). A flow-tracked slot's
-            // liveness already went round every back edge.
-            if segs[s].is_some() {
-                continue;
+        // In giant convex-marked mode, validate every slot's markers before
+        // trusting them for loop freshness or escape exemption:
+        //  1. `start_ok[s]`: single resolved `StorageLive` dominates every
+        //     read/write/via/escape of `s` (anti-stale guard).
+        //  2. For marked-escaped slots (`esc_seen[s]`): also require no access
+        //     dominated by an `end` marker, and verify via bounded DFS from
+        //     each escape that every normal (`reaches_return`) path hits an
+        //     `end` marker before leaving `[iv[s].0, iv[s].1]`. Paths entering
+        //     strictly diverging/unwind-only blocks (`!reaches_return`) can
+        //     never return to normal blocks, so keeping `used_in_div` slots in
+        //     a separate coloring pool guarantees no merged neighbor can ever
+        //     execute during unwinding.
+        let mut start_ok = vec![false; nslots];
+        if convex_mark {
+            let mut preds: SecondaryMap<Block, Vec<Block>> = SecondaryMap::new();
+            let mut reaches_return: SecondaryMap<Block, bool> = SecondaryMap::new();
+            let mut rq: VecDeque<Block> = VecDeque::new();
+            for &b in &order {
+                for &succ in &succ_map[b] {
+                    preds[succ].push(b);
+                }
+                if let Some(last_i) = func.layout.last_inst(b) {
+                    let op = func.dfg.insts[last_i].opcode();
+                    if op.is_return() {
+                        reaches_return[b] = true;
+                        rq.push_back(b);
+                    }
+                }
             }
-            for &(lo, hi) in &spans {
-                if !uses[s].iter().any(|&p| lo <= p && p <= hi) {
+            while let Some(b) = rq.pop_front() {
+                for &p in &preds[b] {
+                    if !reaches_return[p] {
+                        reaches_return[p] = true;
+                        rq.push_back(p);
+                    }
+                }
+            }
+            let mut cm_ok = 0u32;
+            let mut cm_ok_div = 0u32;
+            let mut cm_rej_len = 0u32;
+            let mut cm_rej_dom = 0u32;
+            let mut cm_rej_after = 0u32;
+            let mut cm_rej_leak = 0u32;
+            let mut shown_rej = 0u32;
+            let mut bfs_vis: FxHashSet<Block> = FxHashSet::default();
+            let mut bfs_q: VecDeque<Block> = VecDeque::new();
+            for s in 0..nslots {
+                if iv[s].0 == u32::MAX {
                     continue;
                 }
-                // A read after the span sees bytes any trip may have
-                // written: partial in-loop writes accumulate across trips
-                // (smallsort's bidirectional merge fills its scratch one
-                // element per trip at each end; the copy-back after the
-                // loop reads it all), so they are live across the back
-                // edge — unless a whole-slot write in or after the span
-                // dominates the read and supersedes them.
-                let fresh = reads[s].iter().chain(&via[s]).all(|&r| {
-                    let rp = ipos[r];
-                    if rp < lo {
-                        return true;
+                for &u in reads[s]
+                    .iter()
+                    .chain(&writes[s])
+                    .chain(&via[s])
+                    .chain(&esc_insts[s])
+                {
+                    if func
+                        .layout
+                        .inst_block(u)
+                        .is_some_and(|ub| !reaches_return[ub])
+                    {
+                        used_in_div[s] = true;
+                        break;
                     }
-                    let after = rp > hi;
-                    writes[s].iter().any(|&w| {
-                        let wp = ipos[w];
-                        lo <= wp
-                            && (after || wp <= hi)
-                            && covers_slot(func, w, StackSlot::from_u32(s as u32))
-                            && dt.dominates(w, r, &func.layout)
+                }
+                if mark_lost[s] || start_sites[s].len() != 1 {
+                    if marked[s] && esc_seen[s] {
+                        marked[s] = false;
+                        escaped[s] = true;
+                        iv[s].1 = last;
+                        cm_rej_len += 1;
+                    }
+                    continue;
+                }
+                let (sb, spos) = start_sites[s][0];
+                let st_dom = |u: Inst| -> bool {
+                    let Some(ub) = func.layout.inst_block(u) else {
+                        return false;
+                    };
+                    if sb == ub {
+                        spos <= ipos[u]
+                    } else {
+                        dt.dominates(sb, ub, &func.layout)
+                    }
+                };
+                let bad_dom = reads[s]
+                    .iter()
+                    .chain(&writes[s])
+                    .chain(&via[s])
+                    .chain(&esc_insts[s])
+                    .copied()
+                    .find(|&u| !st_dom(u));
+                start_ok[s] = bad_dom.is_none();
+                if !(marked[s] && esc_seen[s]) {
+                    continue;
+                }
+                if let Some(u) = bad_dom {
+                    if info_on() && shown_rej < 5 {
+                        shown_rej += 1;
+                        eprintln!(
+                            "sm-info: cm-rej-dom ss{s} start=({sb},{spos}) u={u}({:?},{}) {}",
+                            func.layout.inst_block(u),
+                            ipos[u],
+                            func.dfg.display_inst(u)
+                        );
+                    }
+                    marked[s] = false;
+                    escaped[s] = true;
+                    iv[s].1 = last;
+                    cm_rej_dom += 1;
+                    continue;
+                }
+                let after_end = |u: Inst| -> bool {
+                    let Some(ub) = func.layout.inst_block(u) else {
+                        return true;
+                    };
+                    let up = ipos[u];
+                    end_sites[s].iter().any(|&(eb, epos, at_head)| {
+                        if eb == ub {
+                            if at_head { up >= epos } else { up > epos }
+                        } else {
+                            dt.dominates(eb, ub, &func.layout)
+                        }
                     })
-                });
-                if !fresh {
-                    e.0 = e.0.min(lo);
-                    e.1 = e.1.max(hi);
+                };
+                if let Some(u) = reads[s]
+                    .iter()
+                    .chain(&writes[s])
+                    .chain(&via[s])
+                    .chain(&esc_insts[s])
+                    .copied()
+                    .find(|&u| after_end(u))
+                {
+                    if info_on() && shown_rej < 5 {
+                        shown_rej += 1;
+                        eprintln!(
+                            "sm-info: cm-rej-after ss{s} ends={:?} u={u}({:?},{}) {}",
+                            end_sites[s],
+                            func.layout.inst_block(u),
+                            ipos[u],
+                            func.dfg.display_inst(u)
+                        );
+                    }
+                    marked[s] = false;
+                    escaped[s] = true;
+                    iv[s].1 = last;
+                    cm_rej_after += 1;
+                    continue;
+                }
+                let (slo, shi) = iv[s];
+                let mut leak = false;
+                let mut hit_div = false;
+                'esc_check: for &e in &esc_insts[s] {
+                    let Some(be) = func.layout.inst_block(e) else {
+                        leak = true;
+                        break;
+                    };
+                    let ep = ipos[e];
+                    if end_sites[s]
+                        .iter()
+                        .any(|&(eb, epos, at_head)| eb == be && !at_head && epos >= ep)
+                    {
+                        continue;
+                    }
+                    let from_normal = reaches_return[be];
+                    bfs_vis.clear();
+                    bfs_q.clear();
+                    for &succ in &succ_map[be] {
+                        if bfs_vis.insert(succ) {
+                            bfs_q.push_back(succ);
+                        }
+                    }
+                    while let Some(b) = bfs_q.pop_front() {
+                        if end_sites[s].iter().any(|&(eb, _, _)| eb == b) {
+                            continue;
+                        }
+                        if from_normal && !used_in_div[s] && !reaches_return[b] {
+                            hit_div = true;
+                            continue;
+                        }
+                        if bfirst[b] < slo || blast[b] > shi {
+                            leak = true;
+                            break 'esc_check;
+                        }
+                        for &succ in &succ_map[b] {
+                            if bfs_vis.insert(succ) {
+                                if bfs_vis.len() > 64 {
+                                    leak = true;
+                                    break 'esc_check;
+                                }
+                                bfs_q.push_back(succ);
+                            }
+                        }
+                    }
+                }
+                if leak {
+                    if info_on() && shown_rej < 5 {
+                        shown_rej += 1;
+                        eprintln!(
+                            "sm-info: cm-rej-leak ss{s} iv=({slo},{shi}) div={} ends={:?} escs={}",
+                            used_in_div[s],
+                            end_sites[s],
+                            esc_insts[s].len()
+                        );
+                    }
+                    marked[s] = false;
+                    escaped[s] = true;
+                    iv[s].1 = last;
+                    cm_rej_leak += 1;
+                } else {
+                    cm_ok += 1;
+                    if hit_div {
+                        cm_ok_div += 1;
+                    }
+                }
+            }
+            // Propagate escaped status through `contains` (if a container
+            // failed validation, its contained slots must stay escaped too).
+            loop {
+                let mut changed = false;
+                for d in 0..nslots {
+                    if !escaped[d] {
+                        continue;
+                    }
+                    for &s in &contains[d] {
+                        if s.index() < nslots && !escaped[s.index()] {
+                            escaped[s.index()] = true;
+                            marked[s.index()] = false;
+                            if iv[s.index()].0 != u32::MAX {
+                                iv[s.index()].1 = last;
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if info_on() {
+                let ndiv = used_in_div.iter().filter(|&&x| x).count();
+                eprintln!(
+                    "sm-info: convex-mark: {cm_ok} escaped-ok ({cm_ok_div} via-div), \
+                     {cm_rej_len} rej-len, {cm_rej_dom} rej-dom, {cm_rej_after} rej-after, \
+                     {cm_rej_leak} rej-leak, {ndiv} used-in-div"
+                );
+            }
+        }
+        if !spans.is_empty() {
+            let mut prefix_max_hi: Vec<u32> = Vec::with_capacity(spans.len());
+            let mut mx = 0u32;
+            for &(_, hi) in &spans {
+                mx = mx.max(hi);
+                prefix_max_hi.push(mx);
+            }
+            for (s, e) in iv.iter_mut().enumerate() {
+                // Marked slots too: a marker window is measured in the same RPO
+                // positions, so a loop body placed past the exit still needs
+                // the span (selmul `parse_only`'s `black_box(&mut acc)` under
+                // PLIRON_SLOTMERGE_MARK + poison). A flow-tracked slot's
+                // liveness already went round every back edge.
+                if e.0 == u32::MAX || escaped[s] || segs[s].is_some() {
+                    continue;
+                }
+                let u = &mut uses[s];
+                if u.is_empty() {
+                    continue;
+                }
+                u.sort_unstable();
+                u.dedup();
+                let u_lo = u[0];
+                let u_hi = *u.last().unwrap();
+                let hi_idx = spans.partition_point(|&(lo, _)| lo <= u_hi);
+                for k in (0..hi_idx).rev() {
+                    if prefix_max_hi[k] < u_lo {
+                        break;
+                    }
+                    let (lo, hi) = spans[k];
+                    if hi < u_lo {
+                        continue;
+                    }
+                    let uidx = u.partition_point(|&p| p < lo);
+                    if !u.get(uidx).is_some_and(|&p| p <= hi) {
+                        continue;
+                    }
+                    // A verified single `StorageLive` inside `[lo, hi]` that
+                    // dominates every access of `s` wipes any prior trip's
+                    // bytes before any read on this trip (including multi-field
+                    // struct/enum temporaries that lack a single whole-slot
+                    // store).
+                    let start_fresh = convex_mark
+                        && start_ok[s]
+                        && start_sites[s]
+                            .first()
+                            .is_some_and(|&(_, spos)| lo <= spos && spos <= hi);
+                    // A read after the span sees bytes any trip may have
+                    // written: partial in-loop writes accumulate across trips
+                    // (smallsort's bidirectional merge fills its scratch one
+                    // element per trip at each end; the copy-back after the
+                    // loop reads it all), so they are live across the back
+                    // edge — unless a whole-slot write in or after the span
+                    // dominates the read and supersedes them.
+                    let fresh = start_fresh
+                        || reads[s].iter().chain(&via[s]).all(|&r| {
+                            let rp = ipos[r];
+                            if rp < lo {
+                                return true;
+                            }
+                            let after = rp > hi;
+                            writes[s].iter().any(|&w| {
+                                let wp = ipos[w];
+                                lo <= wp
+                                    && (after || wp <= hi)
+                                    && covers_slot(func, w, StackSlot::from_u32(s as u32))
+                                    && dt.dominates(w, r, &func.layout)
+                            })
+                        });
+                    if !fresh {
+                        e.0 = e.0.min(lo);
+                        e.1 = e.1.max(hi);
+                    }
                 }
             }
         }
@@ -2957,7 +3379,7 @@ pub fn run_with(
 
     // `PLIRON_SM_COALESCE=1`: copy coalescing (LLVM MemCpyOpt's stack
     // move). D -> (S, copy window, the window's (load, store) pairs).
-    let coalesce = crate::env_is("PLIRON_SM_COALESCE", "1");
+    let coalesce = !giant && crate::env_is("PLIRON_SM_COALESCE", "1");
     let coal = if coalesce {
         copy_groups(func, &order, &ipos, &users, &derived, &iv, &segs, &escaped, &esc_seen)
     } else {
@@ -2974,7 +3396,7 @@ pub fn run_with(
     // regions are then tested by segment overlap, since `end < lo` only
     // holds for members taken in `lo` order. Ties go by `lo`, so a copy
     // source still precedes its same-size destination for coalescing.
-    let bysize = crate::env_is("PLIRON_SM_BYSIZE", "1");
+    let bysize = !giant && crate::env_is("PLIRON_SM_BYSIZE", "1");
     let mut cand: Vec<(std::cmp::Reverse<u32>, u32, StackSlot)> = (0..nslots)
         .map(|s| StackSlot::from_u32(s as u32))
         .filter(|&s| iv[s.index()].0 != u32::MAX && !escaped[s.index()])
@@ -3020,6 +3442,87 @@ pub fn run_with(
     // destinations that joined their source's region.
     let mut reg_of: FxHashMap<StackSlot, usize> = FxHashMap::default();
     let mut coalesced: Vec<StackSlot> = Vec::new();
+    if !segs_on {
+        // O(S log S) sweep-line interval coloring for convex intervals sorted
+        // by `lo`: active regions live in a min-heap by `end`, expired regions
+        // move into per-alignment `BTreeSet<(rsize, region_idx)>` buckets.
+        // Best-fit picks the smallest free region with `rsize >= size` and
+        // `ralign >= align`; in `giant` mode, if none fits, we reuse the
+        // largest free region and grow its size/alignment (which the rewrite
+        // below already applies), achieving optimal chromatic-number packing
+        // without O(S * R) `bysize` scans.
+        //
+        // In `convex_mark` mode we color `!used_in_div` and `used_in_div` in
+        // separate pools so normal-path slots that unwind without StorageDead
+        // can never share storage with any slot touched on an unwind path.
+        let pools: &[bool] = if convex_mark { &[false, true] } else { &[false] };
+        for &div_pool in pools {
+            let mut active: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+            let mut free: [BTreeSet<(u32, usize)>; 32] = std::array::from_fn(|_| BTreeSet::new());
+            for &(_, _, s) in &cand {
+                if convex_mark && used_in_div[s.index()] != div_pool {
+                    continue;
+                }
+                let (lo, hi) = iv[s.index()];
+                let (size, align) = {
+                    let d = &func.sized_stack_slots[s];
+                    (d.size, d.align_shift)
+                };
+                while let Some(&Reverse((end, r))) = active.peek() {
+                    if end < lo {
+                        active.pop();
+                        let ra = (regions[r].2 as usize).min(31);
+                        free[ra].insert((regions[r].1, r));
+                    } else {
+                        break;
+                    }
+                }
+                let al = (align as usize).min(31);
+                let mut best: Option<(usize, usize, u32)> = None; // (r, bucket_a, rsize)
+                for a in al..32 {
+                    if let Some(&(rsize, r)) = free[a].range((size, 0)..).next()
+                        && (a < 31 || regions[r].2 >= align)
+                        && best.is_none_or(|(_, _, bs)| rsize < bs)
+                    {
+                        best = Some((r, a, rsize));
+                    }
+                }
+                if best.is_none() && giant {
+                    // Reuse the largest free region (growing its size/align).
+                    let mut grow_best: Option<(usize, usize, u32, bool)> = None;
+                    for a in 0..32 {
+                        if let Some(&(rsize, r)) = free[a].last() {
+                            let ok_align = regions[r].2 >= align;
+                            if grow_best.is_none_or(|(_, _, bs, ba)| (rsize, ok_align) > (bs, ba)) {
+                                grow_best = Some((r, a, rsize, ok_align));
+                            }
+                        }
+                    }
+                    if let Some((r, a, rsize, _)) = grow_best {
+                        best = Some((r, a, rsize));
+                    }
+                }
+                let best = best.filter(|_| sm_take());
+                match best {
+                    Some((r, a, old_sz)) => {
+                        free[a].remove(&(old_sz, r));
+                        rep.insert(s, regions[r].3);
+                        regions[r].0 = hi;
+                        regions[r].1 = regions[r].1.max(size);
+                        regions[r].2 = regions[r].2.max(align);
+                        active.push(Reverse((hi, r)));
+                    }
+                    None => {
+                        let r = regions.len();
+                        rep.insert(s, s);
+                        reg_of.insert(s, r);
+                        regions.push((hi, size, align, s));
+                        active.push(Reverse((hi, r)));
+                    }
+                }
+            }
+        }
+    } else {
     for (_, _, s) in cand {
         let (lo, hi) = iv[s.index()];
         let mine: Vec<(u32, u32)> = segs[s.index()].clone().unwrap_or_else(|| vec![(lo, hi)]);
@@ -3142,6 +3645,7 @@ pub fn run_with(
                 wins.push(Vec::new());
             }
         }
+    }
     }
     if info_on() {
         let ncand = rep.len();
@@ -3442,5 +3946,222 @@ fn covers_slot(func: &Function, w: Inst, s: StackSlot) -> bool {
             });
             a.first().and_then(|&d| base_off(d)) == Some(0) && len.is_some_and(|n| n >= size)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::condcodes::IntCC;
+    use cranelift_codegen::ir::{
+        AbiParam, ExtFuncData, ExternalName, InstBuilder, MemFlagsData, Signature, StackSlotData,
+        StackSlotKind, UserExternalName, UserFuncName, types,
+    };
+    use cranelift_codegen::isa::CallConv;
+
+    fn nonzero_slot_bytes(func: &Function) -> (usize, u32) {
+        let mut n = 0;
+        let mut bytes = 0;
+        for d in func.sized_stack_slots.values() {
+            if d.size > 0 {
+                n += 1;
+                bytes += d.size;
+            }
+        }
+        (n, bytes)
+    }
+
+    /// Multi-field slots inside a loop (written by partial field stores, so
+    /// `covers_slot` is false) still merge in `run_giant` when their
+    /// `StorageLive` markers sit inside the loop and dominate all uses.
+    #[test]
+    fn giant_start_marker_fresh_merges_multifield_slots_in_loop() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let s0 = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        let s1 = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        let entry = func.dfg.make_block();
+        let hdr = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, hdr, exit] {
+            func.layout.append_block(b);
+        }
+        let n_in = func.dfg.append_block_param(entry, types::I64);
+        let i_p = func.dfg.append_block_param(hdr, types::I64);
+        let acc_p = func.dfg.append_block_param(hdr, types::I64);
+        let ret_p = func.dfg.append_block_param(exit, types::I64);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let a0 = cur.ins().stack_addr(types::I64, s0, 0);
+        let a1 = cur.ins().stack_addr(types::I64, s1, 0);
+        let z = cur.ins().iconst(types::I64, 0);
+        cur.ins().jump(hdr, &[BlockArg::Value(n_in), BlockArg::Value(z)]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(hdr);
+        let st0_anchor = cur.ins().iconst(types::I64, 1);
+        cur.ins().store(MemFlagsData::new(), i_p, a0, 0);
+        cur.ins().store(MemFlagsData::new(), acc_p, a0, 8);
+        let l0 = cur.ins().load(types::I64, MemFlagsData::new(), a0, 0);
+        let l0b = cur.ins().load(types::I64, MemFlagsData::new(), a0, 8);
+        let sum0 = cur.ins().iadd(l0, l0b);
+        let end0_anchor = cur.ins().iadd(sum0, st0_anchor);
+        cur.ins().store(MemFlagsData::new(), end0_anchor, a1, 0);
+        cur.ins().store(MemFlagsData::new(), i_p, a1, 8);
+        let l1 = cur.ins().load(types::I64, MemFlagsData::new(), a1, 0);
+        let l1b = cur.ins().load(types::I64, MemFlagsData::new(), a1, 8);
+        let sum1 = cur.ins().iadd(l1, l1b);
+        let next_i = cur.ins().isub(i_p, st0_anchor);
+        let cond = cur.ins().icmp_imm(IntCC::NotEqual, next_i, 0);
+        cur.ins().brif(
+            cond,
+            hdr,
+            &[BlockArg::Value(next_i), BlockArg::Value(sum1)],
+            exit,
+            &[BlockArg::Value(sum1)],
+        );
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(exit);
+        cur.ins().return_(&[ret_p]);
+
+        let inst_of = |f: &Function, v: Value| f.dfg.value_def(v).unwrap_inst();
+        let lifetimes = vec![
+            (vec![s0], Some(inst_of(&func, st0_anchor)), hdr, true),
+            (vec![s0], Some(inst_of(&func, end0_anchor)), hdr, false),
+            (vec![s1], Some(inst_of(&func, end0_anchor)), hdr, true),
+            (vec![s1], Some(inst_of(&func, sum1)), hdr, false),
+        ];
+        let m = run_giant(
+            &mut func,
+            &FxHashMap::default(),
+            &lifetimes,
+            &FxHashMap::default(),
+            &[],
+            &crate::target::Target::host(),
+        );
+        assert_eq!(m, 1);
+        assert_eq!(nonzero_slot_bytes(&func), (1, 16));
+    }
+
+    /// Sweep-line coloring in `run_giant` reuses an expired small slot for a
+    /// later, larger disjoint slot and grows the representative size/alignment.
+    #[test]
+    fn giant_sweepline_grows_expired_region() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let s0 = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let s1 = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
+        let b0 = func.dfg.make_block();
+        func.layout.append_block(b0);
+        let v0 = func.dfg.append_block_param(b0, types::I64);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+        let a0 = cur.ins().stack_addr(types::I64, s0, 0);
+        let a1 = cur.ins().stack_addr(types::I64, s1, 0);
+        cur.ins().store(MemFlagsData::new(), v0, a0, 0);
+        let x0 = cur.ins().load(types::I64, MemFlagsData::new(), a0, 0);
+        cur.ins().store(MemFlagsData::new(), x0, a1, 0);
+        let x1 = cur.ins().load(types::I64, MemFlagsData::new(), a1, 0);
+        cur.ins().return_(&[x1]);
+
+        let m = run_giant(
+            &mut func,
+            &FxHashMap::default(),
+            &[],
+            &FxHashMap::default(),
+            &[],
+            &crate::target::Target::host(),
+        );
+        assert_eq!(m, 1);
+        assert_eq!(nonzero_slot_bytes(&func), (1, 32));
+        assert_eq!(func.sized_stack_slots[s0].align_shift, 4);
+    }
+
+    /// `run_giant` merges marked-escaped slots whose escape paths all hit
+    /// `StorageDead` inside `[lo, hi]`, and rejects slots with a leaking path
+    /// or a stale post-`StorageDead` access.
+    #[test]
+    fn giant_convex_mark_merges_closed_escape_and_rejects_leaks_and_stale() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut csig = Signature::new(CallConv::SystemV);
+        csig.params.push(AbiParam::new(types::I64));
+        let sr = func.import_signature(csig);
+        let uref = func.declare_imported_user_function(UserExternalName::new(0, 1));
+        let ext = func.dfg.ext_funcs.push(ExtFuncData {
+            name: ExternalName::user(uref),
+            signature: sr,
+            colocated: false,
+            patchable: false,
+        });
+        let sa = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3));
+        let sb = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3));
+        let sleak = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3));
+        let sstale = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3));
+
+        let b0 = func.dfg.make_block();
+        let b1 = func.dfg.make_block();
+        let b2 = func.dfg.make_block();
+        for b in [b0, b1, b2] {
+            func.layout.append_block(b);
+        }
+        let v0 = func.dfg.append_block_param(b0, types::I64);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+        let aa = cur.ins().stack_addr(types::I64, sa, 0);
+        let ab = cur.ins().stack_addr(types::I64, sb, 0);
+        let al = cur.ins().stack_addr(types::I64, sleak, 0);
+        let as_ = cur.ins().stack_addr(types::I64, sstale, 0);
+
+        // sa: closed escape in b0
+        let sa_start = cur.ins().iconst(types::I64, 1);
+        let sa_call = cur.ins().call(ext, &[aa]);
+        // sb: disjoint closed escape in b0
+        let sb_start = cur.ins().iconst(types::I64, 2);
+        let sb_call = cur.ins().call(ext, &[ab]);
+        // sstale: access AFTER StorageDead in b0
+        let st_start = cur.ins().iconst(types::I64, 3);
+        let st_call = cur.ins().call(ext, &[as_]);
+        let _st_after = cur.ins().load(types::I64, MemFlagsData::new(), as_, 0);
+        // sleak: escapes in b0, StorageDead only in b1, NOT in b2
+        let lk_start = cur.ins().iconst(types::I64, 4);
+        let _lk_call = cur.ins().call(ext, &[al]);
+        let cond = cur.ins().icmp_imm(IntCC::NotEqual, v0, 0);
+        cur.ins().brif(cond, b1, &[], b2, &[]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
+        let lk_end = cur.ins().iconst(types::I64, 5);
+        cur.ins().jump(b2, &[]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b2);
+        let _other = cur.ins().call(ext, &[v0]);
+        cur.ins().return_(&[v0]);
+
+        let inst_of = |f: &Function, v: Value| f.dfg.value_def(v).unwrap_inst();
+        let lifetimes = vec![
+            (vec![sa], Some(inst_of(&func, sa_start)), b0, true),
+            (vec![sa], Some(sa_call), b0, false),
+            (vec![sb], Some(inst_of(&func, sb_start)), b0, true),
+            (vec![sb], Some(sb_call), b0, false),
+            (vec![sstale], Some(inst_of(&func, st_start)), b0, true),
+            (vec![sstale], Some(st_call), b0, false),
+            (vec![sleak], Some(inst_of(&func, lk_start)), b0, true),
+            (vec![sleak], Some(inst_of(&func, lk_end)), b1, false),
+        ];
+        let m = run_giant(
+            &mut func,
+            &FxHashMap::default(),
+            &lifetimes,
+            &FxHashMap::default(),
+            &[],
+            &crate::target::Target::host(),
+        );
+        // Only sa + sb merge (1 merge); sleak and sstale remain escaped.
+        assert_eq!(m, 1);
+        assert_eq!(nonzero_slot_bytes(&func), (3, 72));
     }
 }

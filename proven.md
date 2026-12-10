@@ -2,7 +2,7 @@
 
 Verified `--release` test suites, flagship binaries/examples, self-hosting, WebAssembly, and Windows MSVC results for `rustc_codegen_pliron`. All runs use the pliron → Cranelift codegen backend with no LLVM (`-Zcodegen-backend=librustc_codegen_pliron.{so,dll} -Cpanic=unwind`).
 
-Last verified at commit `6d0628e3` (rustc `1.101.0-nightly`).
+Last verified on `main` (rustc `1.101.0-nightly`).
 
 ---
 
@@ -39,7 +39,7 @@ Last verified at commit `6d0628e3` (rustc `1.101.0-nightly`).
 
 | Target | Result | Notes |
 |---|---|---|
-| Stage-2 `rustc_codegen_pliron` (`--release`) | **Built & verified** | Stage-1 pliron compiles Stage-2 `librustc_codegen_pliron.so`; Stage-2 compiles `cranelift-codegen` + `pliron` + `pliron-clif-opt --release` and passes **221/221** `pliron-clif-opt` unit tests (with `RUST_MIN_STACK=67108864` due to `constructor_simplify` giant-fn stack frame) |
+| Stage-2 `rustc_codegen_pliron` (`--release`) | **Built & verified** | Stage-1 pliron compiles Stage-2 `librustc_codegen_pliron.so`; Stage-2 compiles `cranelift-codegen` + `pliron` + `pliron-clif-opt --release` and passes **226/226** `pliron-clif-opt` unit tests on default 2 MB threads (no `RUST_MIN_STACK`; giant-fn `slotmerge` cuts `constructor_simplify` fixed frame from ~448 KB to 153.7 KB) |
 | Stage-2 determinism & core tests | **Byte-identical `.o` + 24/24 `./test.sh`** | Exact object-file match on `tests/{licm,unwindstd,asm}` |
 | Stage-2 full `rustc` (`selfhost/verify.sh --stage2-only`) | **21,710 UI tests passed** | Builds `core` and `std`; only 6 deep-recursion stack-overflow diffs vs stage1 |
 
@@ -63,7 +63,7 @@ Compiled via `pliron` → Cranelift → `waffle`, linked with pure-Rust `tools/p
 
 | Suite / Project | Result | Notes |
 |---|---|---|
-| `harness/gate.py` (`PLIRON_SEH=1`) | **151 / 152 passed** | All unit, SEH unwind, `waffle`, `xcgulink`, `repart`, `fuzzreg`, `rafuzz`, PGO, poison & opt-in jobs pass (`slotpromlt` is a SysV register-count spill check) |
+| `harness/gate.py` (`PLIRON_SEH=1`) | **152 / 152 passed** | All unit, SEH unwind, `slotpromlt`, `waffle`, `xcgulink`, `repart`, `fuzzreg`, `rafuzz`, PGO, poison & opt-in jobs pass |
 | `ripgrep` (`--release`) | **1,360 passed, 0 failed** | Full Windows test suite |
 | `hashbrown` (`0.17.1`, `--release`) | **387 passed, 0 failed** | SIMD SwissTable + SEH unwinding |
 | `burn` (`core`/`tensor`/`ndarray`/`nn`, `--release`) | **168 passed, 0 failed** | Deep-learning tensor stack |
