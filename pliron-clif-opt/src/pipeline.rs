@@ -1959,7 +1959,10 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             .entered()
     });
     let _pg = p.prof_hook.map(|h| h(s.name));
-    let t0 = pliron_cfg::step_timing_on().then(std::time::Instant::now);
+    let cpu0 = pliron_cfg::step_cpu_timing_on()
+        .then(pliron_cfg::thread_cpu_time)
+        .flatten();
+    let t0 = (cpu0.is_none() && pliron_cfg::step_timing_on()).then(std::time::Instant::now);
     // A step whose required shape bits are absent cannot apply — skip it
     // before any cache lookup. Evaluated on the current state rather than
     // at selection time: earlier steps can create a later step's shape
@@ -2028,7 +2031,11 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             p.seed_derived_bits();
             an.invalidate(&p.clctx.func);
         }
-        if let Some(t0) = t0 {
+        if let Some(c0) = cpu0 {
+            if let Some(c1) = pliron_cfg::thread_cpu_time() {
+                *slot += c1.saturating_sub(c0);
+            }
+        } else if let Some(t0) = t0 {
             *slot += t0.elapsed();
         }
         return;
@@ -2052,7 +2059,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         p.clctx.func.layout.blocks().filter(|b| !p.prof.contains_key(b)).count()
     };
     let cover0 = (*COVER && !p.prof.is_empty()).then(|| uncounted(p));
-    let size0 = t0.map(|_| {
+    let size0 = (cpu0.is_some() || t0.is_some()).then(|| {
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count())
     });
@@ -2072,8 +2079,12 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     if s.name == "slotmerge" && k > 0 {
         p.slots_merged = true;
     }
-    if let Some(t0) = t0 {
-        let d = t0.elapsed();
+    let dt = if let Some(c0) = cpu0 {
+        pliron_cfg::thread_cpu_time().map(|c1| c1.saturating_sub(c0))
+    } else {
+        t0.map(|t0| t0.elapsed())
+    };
+    if let Some(d) = dt {
         *slot += d;
         trace(s.name, d.as_secs_f64() * 1e3, p.fname);
         // Some steps report 0 after removing blocks: count a size change

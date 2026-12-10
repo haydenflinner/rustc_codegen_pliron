@@ -1103,6 +1103,9 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
     }
     let tron = pliron_cfg::tracing_on();
     let _sfn = tron.then(|| tracing::info_span!(target: "pliron::fn", "fn", name = j.name).entered());
+    let cpu_pipe = pliron_cfg::step_cpu_timing_on()
+        .then(pliron_cfg::thread_cpu_time)
+        .flatten();
     let tpipe = std::time::Instant::now();
     let _spipe = tron.then(|| tracing::info_span!(target: "pliron::pipeline", "pipeline").entered());
     let _pgpipe = sh.prof.activity("pliron_pipeline", Some(n));
@@ -1223,8 +1226,11 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
     drop(_spipe);
     // `*pipeline*`/`*compile*` pseudo-steps in `timing` split the
     // per-function total for the tier-1 cache sizing question.
-    *j.stats.timing.entry("*pipeline*").or_default() += tpipe.elapsed();
-    pliron_cfg::trace("*pipeline*", tpipe.elapsed().as_secs_f64() * 1e3, n);
+    let dpipe = cpu_pipe
+        .and_then(|c0| pliron_cfg::thread_cpu_time().map(|c1| c1.saturating_sub(c0)))
+        .unwrap_or_else(|| tpipe.elapsed());
+    *j.stats.timing.entry("*pipeline*").or_default() += dpipe;
+    pliron_cfg::trace("*pipeline*", dpipe.as_secs_f64() * 1e3, n);
     if j.dump {
         if pliron_cfg::tracing_on() {
             tracing::info!(target: "pliron::dump", "==== clif {n} final ====\n{}", clctx.func.display())
@@ -1297,6 +1303,9 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
     // Narrow vectors (i8x8 from core_simd masks): ISLE lowers only
     // 128-bit ops. When emit names an unsupported vector type,
     // scalarize every inst touching it and retry.
+    let cpu_comp = pliron_cfg::step_cpu_timing_on()
+        .then(pliron_cfg::thread_cpu_time)
+        .flatten();
     let tcomp = std::time::Instant::now();
     let _scomp = tron.then(|| tracing::info_span!(target: "pliron::pipeline", "compile").entered());
     let _pgcomp = sh.prof.activity("pliron_compile", Some(n));
@@ -1404,8 +1413,11 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
         cranelift_codegen::ra_set_explain(false);
     }
     drop(_scomp);
-    *j.stats.timing.entry("*compile*").or_default() += tcomp.elapsed();
-    pliron_cfg::trace("*compile*", tcomp.elapsed().as_secs_f64() * 1e3, n);
+    let dcomp = cpu_comp
+        .and_then(|c0| pliron_cfg::thread_cpu_time().map(|c1| c1.saturating_sub(c0)))
+        .unwrap_or_else(|| tcomp.elapsed());
+    *j.stats.timing.entry("*compile*").or_default() += dcomp;
+    pliron_cfg::trace("*compile*", dcomp.as_secs_f64() * 1e3, n);
     // Cranelift's own pass profiler: `emit:<pass>` pseudo-steps show
     // where inside `compile` (vcode lower/emit, regalloc) time goes.
     if pliron_cfg::env_set("PLIRON_TIMING")

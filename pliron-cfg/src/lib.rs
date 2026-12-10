@@ -1384,6 +1384,42 @@ pub fn mark_step_timing() {
     STEP_TIMING.store(true, Ordering::Relaxed);
 }
 
+/// Measurement-only: CPU time consumed by the calling thread itself.
+/// Unlike wall-clock `Instant`, descheduling under machine load does not
+/// count, so per-pass numbers stay meaningful on a busy host. Returns
+/// `None` where a thread CPU clock is unavailable.
+pub fn thread_cpu_time() -> Option<std::time::Duration> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        unsafe extern "C" {
+            fn clock_gettime(clk: i32, ts: *mut [i64; 2]) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+        #[cfg(target_os = "linux")]
+        const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+        let mut ts = [0i64; 2];
+        if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0
+            && ts[0] >= 0
+            && ts[1] >= 0
+            && ts[1] < 1_000_000_000
+        {
+            return Some(std::time::Duration::new(ts[0] as u64, ts[1] as u32));
+        }
+    }
+    None
+}
+
+/// Whether per-step thread-CPU reads are requested (`PLIRON_TIMING_CPU`).
+/// This is reporting-only and independent from `PLIRON_TIMING`'s wall
+/// clock; when both are set the CPU value is the one accumulated.
+#[inline]
+pub fn step_cpu_timing_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| env_set("PLIRON_TIMING_CPU"));
+    *ON
+}
+
 /// Whether per-step wall-clock reads are worth paying. Off in a plain
 /// rustc compile (no subscriber path can print `pliron::timing` and no
 /// trace file is open): ~2 clock reads per step per function saved.
@@ -1744,5 +1780,19 @@ mod fn_sel_tests {
         assert!(matches!(parse_fn_sel("0..0x100000000"), Some((false, FnSel::Range(0, 0x1_0000_0000)))));
         assert!(matches!(parse_fn_sel("!~drop"), Some((true, FnSel::Sub(s))) if s == "drop"));
         assert!(parse_fn_sel("12").is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn thread_cpu_time_is_monotonic_and_advances() {
+        let t0 = thread_cpu_time().expect("CLOCK_THREAD_CPUTIME_ID available");
+        let mut acc = 0u64;
+        for i in 0..200_000u64 {
+            acc = acc.wrapping_add(std::hint::black_box(i));
+        }
+        std::hint::black_box(acc);
+        let t1 = thread_cpu_time().expect("CLOCK_THREAD_CPUTIME_ID available");
+        assert!(t1 >= t0, "thread CPU time went backwards: {t0:?} -> {t1:?}");
+        assert!(t1 > t0, "thread CPU time did not advance across busy loop: {t0:?}");
     }
 }
