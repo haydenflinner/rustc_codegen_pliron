@@ -12,6 +12,7 @@ rustc MIR → rustc_codegen_ssa → pliron LLVM dialect → Cranelift → cranel
 Optimizations: pliron-IR passes in `pliron-ir-opt/` (inlining, SROA, IPO summaries, ...) and CLIF passes in `pliron-clif-opt/` (the step list is `pipeline.rs::DEFAULT`).
 
 **Status and work list: [`docs/PARITY.md`](docs/PARITY.md)** (runtime and compile-time parity with LLVM, native and wasm).
+**Proven ecosystem & platform results: [`proven.md`](proven.md)** (verified `--release` test suites across Linux x86-64, Windows MSVC, WASM32-WASIP1, and Stage-2 self-hosting).
 Working on the code: [`AGENTS.md`](AGENTS.md).
 
 ## Usage
