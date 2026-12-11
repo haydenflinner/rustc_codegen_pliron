@@ -7,7 +7,9 @@ marked `PLIRON:` in `src/backend.rs`. They serve patches described in
 - `Reloc::ElfX86_64GotTpOff` maps to `R_X86_64_GOTTPOFF`, for initial-exec
   ELF TLS (`tls_model = "elf_ie"`, item 3).
 - `define_function_inner` raises each function symbol's alignment to the
-  ISA's `function_alignment().preferred`, so buffer-relative loop-header
+  ISA's `function_alignment().preferred` (now 16 on x64; wider only when
+  the function buffer requests it, for example a `PLIRON_LOOPALIGN=32`
+  loop or explicit function alignment), so buffer-relative loop-header
   alignment (item 16) holds in the final image.
 - `define_function_inner` places a function `PLIRON_PLACE_PHASE` bytes
   past a 64-byte boundary behind a never-executed pad (measurement aid,

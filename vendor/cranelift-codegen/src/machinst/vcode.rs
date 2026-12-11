@@ -3603,7 +3603,7 @@ impl<I: VCodeInst> VCode<I> {
                     new_offset = new_offset
                         .max(((buffer.cur_offset() + phase + la - 1) & !(la - 1)) - phase);
                     pad_align = la;
-                    if la > 32 {
+                    if la > 16 {
                         buffer.require_alignment(la);
                     }
                 }

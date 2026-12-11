@@ -3685,8 +3685,8 @@
 ;; `add mem, {reg,imm}`
 (rule store_x64_add_mem 3 (lower
        (store (little_or_native_endian flags)
-              (iadd (ty_32_or_64 ty) (and
-                               (sinkable_load sink)
+              (iadd (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset))
                               src2)
               addr
@@ -3698,9 +3698,9 @@
 ;; `add mem, {reg,imm}` with args swapped
 (rule 2 (lower
        (store (little_or_native_endian flags)
-              (iadd (ty_32_or_64 ty) src2
+              (iadd (fits_in_64 ty) src2
                               (and
-                               (sinkable_load sink)
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset)))
               addr
               offset))
@@ -3711,8 +3711,8 @@
 ;; `sub mem, {reg,imm}`
 (rule 2 (lower
        (store (little_or_native_endian flags)
-              (isub (ty_32_or_64 ty) (and
-                               (sinkable_load sink)
+              (isub (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset))
                               src2)
               addr
@@ -3724,8 +3724,8 @@
 ;; `and mem, {reg,imm}`
 (rule 3 (lower
        (store (little_or_native_endian flags)
-              (band (ty_32_or_64 ty) (and
-                               (sinkable_load sink)
+              (band (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset))
                               src2)
               addr
@@ -3737,9 +3737,9 @@
 ;; `and mem, {reg,imm}` with args swapped
 (rule 2 (lower
        (store (little_or_native_endian flags)
-              (band (ty_32_or_64 ty) src2
+              (band (fits_in_64 ty) src2
                               (and
-                               (sinkable_load sink)
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset)))
               addr
               offset))
@@ -3750,8 +3750,8 @@
 ;; `or mem, {reg,imm}`
 (rule 3 (lower
        (store (little_or_native_endian flags)
-              (bor (ty_32_or_64 ty) (and
-                               (sinkable_load sink)
+              (bor (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset))
                               src2)
               addr
@@ -3763,9 +3763,9 @@
 ;; `or mem, {reg,imm}` with args swapped
 (rule 2 (lower
        (store (little_or_native_endian flags)
-              (bor (ty_32_or_64 ty) src2
+              (bor (fits_in_64 ty) src2
                               (and
-                               (sinkable_load sink)
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset)))
               addr
               offset))
@@ -3776,8 +3776,8 @@
 ;; Xor mem, reg
 (rule 3 (lower
        (store (little_or_native_endian flags)
-              (bxor (ty_32_or_64 ty) (and
-                               (sinkable_load sink)
+              (bxor (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset))
                               src2)
               addr
@@ -3789,9 +3789,9 @@
 ;; Xor mem, reg with args swapped
 (rule 2 (lower
        (store (little_or_native_endian flags)
-              (bxor (ty_32_or_64 ty) src2
+              (bxor (fits_in_64 ty) src2
                               (and
-                               (sinkable_load sink)
+                               (sinkable_load_exact sink)
                                (load _ (mem_flags_data flags) addr offset)))
               addr
               offset))

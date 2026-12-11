@@ -269,7 +269,7 @@ is local, else through the PLT) instead of a GOT load plus `call *reg`.
     than a few fetch lines gains nothing from the 16-byte head). A
     companion fix lives in vendored
     `cranelift-object` (`backend.rs`): `define_function_inner` maxes the
-    ISA's `function_alignment().preferred` (32 on x64) into symbol
+    ISA's `function_alignment().preferred` into symbol
     alignment — the buffer minimum is usually 1, so without it functions
     land at arbitrary offsets and buffer-relative 16-alignment means
     nothing in the final image.
@@ -3410,3 +3410,28 @@ entries and is not in this bug class.
     miscompiled EH edges (`hashbrown` `RawTable::clone_from` under
     `PLIRON_SEH=1`). `clone_inst` now pushes deep-cloned `JumpTableData` /
     `ExceptionTableData` entries. Regression: `dfg::tests::cloning_tables`.
+
+76. x64 density alignment and memory-operand CISC folds (2026-12-11):
+    `x64/inst/mod.rs` lowers the preferred function alignment from 32 to
+    16 bytes (`PLIRON_FNALIGN` still overrides it); 32-byte entry alignment
+    was unconditional padding even in functions without a wide aligned loop.
+    `machinst/vcode.rs` now raises `buffer.min_alignment` for every
+    `PLIRON_LOOPALIGN` greater than 16 (previously only greater than 32),
+    so functions that actually emit a 32-byte aligned loop still request a
+    32-byte symbol while ordinary functions stay 16-byte aligned like LLVM.
+    In `x64/lower.isle` the load+ALU+store RMW folds use
+    `sinkable_load_exact` and cover i8/i16 as well as i32/i64 for
+    add/sub/and/or/xor; in `x64/inst.isle` a masked single-use load in a
+    nonzero test folds to `test r/m, imm` through the new `x64_test_mem`
+    helper. Single-use zero-extending `uload8/16/32` values in equality
+    comparisons fold to exact-width `cmp r/m, imm` or, when the other
+    operand is independently proven zero-extended to the same width,
+    `cmp r/m, reg`; ordered comparisons are not narrowed. Constants cover
+    the full unsigned memory width (`u8`/`u16`/`u32`); high immediates use
+    raw-width compare encodings while small positive constants keep the
+    shorter sign-extended forms. Masked nonzero tests of those loads
+    similarly fold to exact-width `test r/m, imm`; mask bits above the
+    zero-extended load width are irrelevant. Exact-width i8/i16 masked
+    loads use the same raw-width immediate forms, avoiding the signed
+    narrow immediate extractors for values such as 255/65535. Regression:
+    `pliron-clif-opt/tests/x64_cisc_memop.rs`.

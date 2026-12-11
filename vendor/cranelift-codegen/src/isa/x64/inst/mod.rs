@@ -2104,11 +2104,24 @@ impl MachInst for Inst {
     }
 
     fn function_alignment() -> FunctionAlignment {
+        // PLIRON: prefer 16-byte function alignment, as LLVM does. The
+        // loop-head padding in `machinst/vcode.rs` is buffer-relative, so
+        // 16 is the minimum useful entry alignment; raising every function
+        // to 32 bytes is pure inter-function padding for functions without
+        // a wider aligned loop. `PLIRON_FNALIGN=<bytes>` overrides the
+        // preferred alignment; `PLIRON_LOOPALIGN=32` raises only functions
+        // that actually emit such a loop through `min_alignment`.
+        static FA: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let preferred = *FA.get_or_init(|| {
+            std::env::var("PLIRON_FNALIGN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &u32| v.is_power_of_two())
+                .unwrap_or(16)
+        });
         FunctionAlignment {
             minimum: 1,
-            // Change the alignment from 16-bytes to 32-bytes for better performance.
-            // fix-8573: https://github.com/bytecodealliance/wasmtime/issues/8573
-            preferred: 32,
+            preferred,
         }
     }
 

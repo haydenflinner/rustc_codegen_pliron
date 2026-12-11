@@ -11,7 +11,9 @@ use super::{MergeableLoadSize, is_int_or_ref_ty, is_mergeable_load, lower_to_amo
 use crate::ir::condcodes::{FloatCC, IntCC};
 use crate::ir::immediates::*;
 use crate::ir::types::*;
-use crate::ir::{BlockCall, Inst, InstructionData, LibCall, Opcode, TrapCode, Value, ValueList};
+use crate::ir::{
+    BlockCall, Endianness, Inst, InstructionData, LibCall, Opcode, TrapCode, Value, ValueList,
+};
 use crate::isa::x64::X64Backend;
 use crate::isa::x64::inst::{ReturnCallInfo, args::*, regs};
 use crate::isa::x64::lower::{InsnInput, emit_vm_call};
@@ -72,6 +74,99 @@ pub struct SinkableLoad32(SinkableLoad);
 pub struct SinkableLoad64(SinkableLoad);
 #[derive(Clone)]
 pub struct SinkableLoad128(SinkableLoad);
+
+/// PLIRON: bounded proof that the mathematical value of `v` is zero above
+/// `bits - 1`. This is a semantic proof only (unlike the sinkability
+/// predicates): the producing instruction may have any number of uses. It is
+/// used to narrow equality compares of zero-extending narrow loads.
+fn zero_ext_at_most(
+    dfg: &crate::ir::DataFlowGraph,
+    val: Value,
+    bits: u16,
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let val = dfg.resolve_aliases(val);
+    let crate::ir::ValueDef::Result(inst, _) = dfg.value_def(val) else {
+        return false;
+    };
+    let fits_const = |imm: u64| imm < (1u64 << bits);
+    match &dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => fits_const(imm.bits() as u64),
+        InstructionData::Load { opcode, .. } => match opcode {
+            Opcode::Uload8 => bits >= 8,
+            Opcode::Uload16 => bits >= 16,
+            Opcode::Uload32 => bits >= 32,
+            _ => false,
+        },
+        InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } => dfg.value_type(*arg).bits() <= u32::from(bits),
+        InstructionData::Unary {
+            opcode: Opcode::BlackBox,
+            arg,
+        } => zero_ext_at_most(dfg, *arg, bits, budget),
+        InstructionData::Binary {
+            opcode: Opcode::Band,
+            args,
+        } => {
+            let [a, b] = *args;
+            zero_ext_at_most(dfg, a, bits, budget) || zero_ext_at_most(dfg, b, bits, budget)
+        }
+        InstructionData::Binary {
+            opcode: Opcode::Bor | Opcode::Bxor,
+            args,
+        } => {
+            let [a, b] = *args;
+            zero_ext_at_most(dfg, a, bits, budget) && zero_ext_at_most(dfg, b, bits, budget)
+        }
+        _ => false,
+    }
+}
+
+/// PLIRON: a sinkable zero-extending narrow load whose in-memory access
+/// is exactly `bits` wide (`uload8/16/32`), regardless of the wider CLIF
+/// integer type it extends into. Unlike `sinkable_load_exact`, this is
+/// not a license to read the result type's width; callers must use an
+/// exactly `bits`-wide memory operand and a comparison/operation whose
+/// zero-extension semantics they have accounted for.
+fn sinkable_zext_load(ctx: &mut Lower<MInst>, inst: Inst, bits: u16) -> Option<SinkableLoad> {
+    if ctx.num_inputs(inst) != 1 {
+        return None;
+    }
+    if let Some(flags) = ctx.memflags(inst) {
+        if flags.explicit_endianness() == Some(Endianness::Big) {
+            return None;
+        }
+    }
+    let want = match bits {
+        8 => Opcode::Uload8,
+        16 => Opcode::Uload16,
+        32 => Opcode::Uload32,
+        _ => return None,
+    };
+    if let &InstructionData::Load { opcode, offset, .. } = ctx.data(inst) {
+        if opcode != want {
+            return None;
+        }
+        return Some(SinkableLoad {
+            inst,
+            addr_input: InsnInput {
+                insn: inst,
+                input: 0,
+            },
+            offset: offset.into(),
+        });
+    }
+    None
+}
 
 /// Generate the sized-operand helpers for one GPR width. Invoked inside
 /// the `impl generated_code::Context for IsleContext` block.
@@ -699,6 +794,34 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             }
         }
         None
+    }
+
+    fn sinkable_zext_load_8(&mut self, val: Value) -> Option<SinkableLoad8> {
+        let inst = self.is_sinkable_inst(val)?;
+        sinkable_zext_load(self.lower_ctx, inst, 8).map(SinkableLoad8)
+    }
+
+    fn sinkable_zext_load_16(&mut self, val: Value) -> Option<SinkableLoad16> {
+        let inst = self.is_sinkable_inst(val)?;
+        sinkable_zext_load(self.lower_ctx, inst, 16).map(SinkableLoad16)
+    }
+
+    fn sinkable_zext_load_32(&mut self, val: Value) -> Option<SinkableLoad32> {
+        let inst = self.is_sinkable_inst(val)?;
+        sinkable_zext_load(self.lower_ctx, inst, 32).map(SinkableLoad32)
+    }
+
+    /// Equality and inequality are the only comparisons that can be narrowed
+    /// from a zero-extended value to its memory width without knowing the
+    /// other operand's upper bits (the constant forms separately range-check
+    /// their immediate).
+    fn pliron_intcc_eq_ne(&mut self, cc: &IntCC) -> bool {
+        matches!(cc, IntCC::Equal | IntCC::NotEqual)
+    }
+
+    fn pliron_zero_ext_at_most(&mut self, val: Value, bits: u16) -> bool {
+        let mut budget = 12;
+        zero_ext_at_most(self.lower_ctx.dfg(), val, bits, &mut budget)
     }
 
     // Width-tagged sinkable-load extractors. Each only fires when the `Value`
