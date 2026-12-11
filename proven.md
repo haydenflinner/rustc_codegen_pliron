@@ -10,7 +10,10 @@ Last verified on `main` (rustc `1.101.0-nightly`).
 
 | Suite / Project | Result | Category / Notes |
 |---|---|---|
-| `harness/gate.py` (full compiler gate) | **152 / 152 passed** | Unit tests, fuzz regressions (`fuzzreg`, `rafuzz`), PGO, LTO, WASM smoke, poison & opt-in matrices |
+| `harness/gate.py` (full compiler gate) | **153 / 153 passed** | Unit tests, fuzz regressions (`fuzzreg`, `rafuzz`), PGO, cross-crate pliron-IR LTO, WASM smoke, poison & opt-in matrices (incl. `optin:o0std` w/ `PLIRON_TPDE=1`) |
+| Cross-crate pliron-IR fat LTO (`-Clto`) | **Verified (`tests/lto` + `regex 1.13.2`)** | Pre-iropt postcard IR (`LtoPayload` v2) merged across crates with internalization & BFS reachability pruning: inlines & constant-folds cross-crate loops to zero calls; merges 7-crate `regex 1.13.2` graph (7,042 fns, 1,197 dead fns + 545 globals pruned) cleanly |
+| `-O0` dev-build speed & `PLIRON_TPDE=1` | **9.1× less backend CPU (`syn -O0`)** | Fixed `-O0` running `-O3` CLIF passes + enabled Cranelift `Fastalloc`; opt-in single-pass x86-64 ELF prototype (`PLIRON_TPDE=1`) compiles 68.8% of `o0std` (1,575/2,289 fns) and 66.1% of `syn -O0` (4,228/6,398 fns), cutting `*compile*` CPU −31.6% and `*pipeline*` CPU −51.6% |
+| Stack frames (`harness/frames.py --input syn`) | **0.796× LLVM (`146,616 B` vs `184,280 B`)** | `sret`-GEP `memcpyopt` forwarding + `slotmerge` `sret` write-only & unwritten-padding marker preservation cut `trailer_helper` −576 B (`1,624 -> 1,048 B`), `parse_expr` −144 B (`1,464 -> 1,320 B`), and `GenericParam::clone` (`664 B -> <50 B`) |
 | 25 Tier 1/2 ecosystem crates + `syn` | **7,278 passed, 0 pliron-only** | `harness/crates.py` corpus (`serde`, `regex`, `toml`, `rand`, `rayon`, `hashbrown`, `memchr`, `aho-corasick`, `flate2`, `zstd`, `brotli`, `pulldown-cmark`, `syn`, etc.) |
 | `ripgrep` | **1,389 passed, 0 failed** | Full search tool + CLI test suite |
 | `bevy` (`bevy_ecs`, `bevy_math`, full engine + `example "empty"`) | **1,023 + 84 passed, 0 pliron-only; `empty` EXIT=0** | 3 `bevy_ecs` `#[cfg(debug_assertions)]` `debug_assert!` tests do not panic under `--release`; full workspace compiles, links, and runs |
@@ -63,7 +66,7 @@ Compiled via `pliron` → Cranelift → `waffle`, linked with pure-Rust `tools/p
 
 | Suite / Project | Result | Notes |
 |---|---|---|
-| `harness/gate.py` (default native SEH) | **152 / 152 passed** | All unit, SEH unwind, `slotpromlt`, `waffle`, `xcgulink`, `repart`, `fuzzreg`, `rafuzz`, PGO, poison & opt-in jobs pass (`PLIRON_SEH=0` opt-out for emulated EH) |
+| `harness/gate.py` (default native SEH) | **153 / 153 passed** | All unit, SEH unwind, `slotpromlt`, `waffle`, `xcgulink`, `repart`, `fuzzreg`, `rafuzz`, PGO, poison & opt-in jobs pass (`PLIRON_SEH=0` opt-out for emulated EH) |
 | `ripgrep` (`--release`) | **1,360 passed, 0 failed** | Full Windows test suite |
 | `hashbrown` (`0.17.1`, `--release`) | **387 passed, 0 failed** | SIMD SwissTable + SEH unwinding |
 | `burn` (`core`/`tensor`/`ndarray`/`nn`, `--release`) | **168 passed, 0 failed** | Deep-learning tensor stack |
