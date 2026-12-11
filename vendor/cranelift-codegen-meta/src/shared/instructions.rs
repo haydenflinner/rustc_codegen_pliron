@@ -542,6 +542,108 @@ fn define_simd_lane_access(
         .operands_out(&[Operand::new("a", I8x16or32)]),
     );
 
+    let I8x32 = &TypeVar::new(
+        "I8x32",
+        "A SIMD vector type consisting of 32 lanes of 8-bit integers",
+        TypeSetBuilder::new()
+            .ints(8..8)
+            .simd_lanes(32..32)
+            .includes_scalars(false)
+            .build(),
+    );
+    let I32x8 = &TypeVar::new(
+        "I32x8",
+        "A SIMD vector type consisting of 8 lanes of 32-bit integers",
+        TypeSetBuilder::new()
+            .ints(32..32)
+            .simd_lanes(8..8)
+            .includes_scalars(false)
+            .build(),
+    );
+    let I64x4 = &TypeVar::new(
+        "I64x4",
+        "A SIMD vector type consisting of 4 lanes of 64-bit integers",
+        TypeSetBuilder::new()
+            .ints(64..64)
+            .simd_lanes(4..4)
+            .includes_scalars(false)
+            .build(),
+    );
+
+    // PLIRON: immediate AVX2 permutes used by the 256-bit shuffle lowering.
+    // `x86_vpalignr` follows the machine operand order: the first input is
+    // the high half of each per-lane concatenation and the second input is
+    // the low half.
+    ig.push(
+        Inst::new(
+            "x86_vpalignr",
+            r#"
+        AVX2 `vpalignr` on two 256-bit byte vectors.
+
+        Within each 128-bit lane, concatenates the first input as the high
+        bytes with the second input as the low bytes, shifts the 32-byte
+        concatenation right by the immediate byte count, and keeps the low
+        16 bytes.
+            "#,
+            &formats.ternary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I8x32),
+            Operand::new("y", I8x32),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I8x32)]),
+    );
+
+    ig.push(
+        Inst::new(
+            "x86_vperm2i128",
+            r#"
+        AVX2 `vperm2i128`: select the two 128-bit result halves from the
+        four 128-bit halves of two 256-bit inputs using the immediate.
+            "#,
+            &formats.ternary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x4),
+            Operand::new("y", I64x4),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I64x4)]),
+    );
+
+    ig.push(
+        Inst::new(
+            "x86_vpermq_imm",
+            r#"
+        AVX2 `vpermq`: permute the four 64-bit lanes of one 256-bit input
+        using the immediate.
+            "#,
+            &formats.binary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x4),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I64x4)]),
+    );
+
+    ig.push(
+        Inst::new(
+            "x86_vpshufd_imm",
+            r#"
+        AVX2 `vpshufd`: permute the four 32-bit lanes independently within
+        each 128-bit half of one 256-bit input using the immediate.
+            "#,
+            &formats.binary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I32x8),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I32x8)]),
+    );
+
     ig.push(
         Inst::new(
             "insertlane",

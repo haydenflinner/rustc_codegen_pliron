@@ -5785,6 +5785,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_egraph,
             site: std::sync::OnceLock::new(),
         },
+        // The first tailrec visit predates loadfwd/slotprom/egraph, which
+        // expose the direct recursive-arm return by merging the base-case
+        // join and leave only no-op bitcasts around the accumulator.
+        step("tailrec2", "tailrec", Gate::Flag(FlagId::Tailrec), s_tailrec).needs(shape::CALL),
         // Trips that loadfwd/egraph just made constant (`s_unroll2`).
         Step {
             name: "unroll2",

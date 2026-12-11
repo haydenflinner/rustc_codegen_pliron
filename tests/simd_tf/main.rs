@@ -169,11 +169,22 @@ mod x64 {
         let pq = _mm256_permute4x64_epi64::<0b00_10_01_11>(vq);
         let vd = _mm256_loadu_si256(d.as_ptr() as *const __m256i);
         let pd = _mm256_permutevar8x32_epi32(vd, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0));
+        // Immediate cross-lane and per-128-bit-lane permutes. These were
+        // fully scalarized before the native ymm shuffle lowering.
+        let p2 = _mm256_permute2x128_si256::<0x21>(vq, vd);
+        let al = _mm256_alignr_epi8::<3>(vq, vd);
+        let sd = _mm256_shuffle_epi32::<0b00_10_01_11>(vd);
         let mut oq = [0u64; 4];
         let mut od = [0u32; 8];
+        let mut ox = [0u64; 12];
         _mm256_storeu_si256(oq.as_mut_ptr() as *mut __m256i, pq);
         _mm256_storeu_si256(od.as_mut_ptr() as *mut __m256i, pd);
-        oq.iter().fold(0u64, |a, x| a.rotate_left(11) ^ x) ^ od.iter().fold(0u64, |a, x| a.rotate_left(7) ^ *x as u64)
+        _mm256_storeu_si256(ox.as_mut_ptr() as *mut __m256i, p2);
+        _mm256_storeu_si256(ox.as_mut_ptr().add(4) as *mut __m256i, al);
+        _mm256_storeu_si256(ox.as_mut_ptr().add(8) as *mut __m256i, sd);
+        oq.iter().fold(0u64, |a, x| a.rotate_left(11) ^ x)
+            ^ od.iter().fold(0u64, |a, x| a.rotate_left(7) ^ *x as u64)
+            ^ ox.iter().fold(0u64, |a, x| a.rotate_left(5) ^ x)
     }
 
     // Must never inline avx2_ops into baseline caller.

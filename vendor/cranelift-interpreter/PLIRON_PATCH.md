@@ -2,10 +2,12 @@
 
 Vendored from crates.io cranelift-interpreter 0.138.0 because its `step`
 matches `Opcode` exhaustively, and the vendored cranelift-codegen adds
-`x86_psadbw`, `ctz_nonzero`, `sdot`/`udot`/`udot_acc` and `vswizzle`/`vswizzle2`.
+`x86_psadbw`, `ctz_nonzero`, `sdot`/`udot`/`udot_acc`, `vswizzle`/`vswizzle2`, and the x86 immediate 256-bit permutes.
 Changes, all in `src/step.rs`:
 
-- arms for those opcodes (marked `PLIRON:`); the dot-product arms
+- arms for those opcodes (marked `PLIRON:`), with the immediate-permute
+  arms unimplemented like the other machine-specific x86 shuffle opcodes;
+  the dot-product arms
   compute the pairwise/quad sums lane-wise, 128-bit only like the
   rest of this interpreter;
 - `vgather`/`vscatter` arms (marked `PLIRON:`): per-lane

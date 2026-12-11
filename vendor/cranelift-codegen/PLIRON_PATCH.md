@@ -3431,3 +3431,11 @@ entries and is not in this bug class.
     upper half). This keeps AVX2 kernels from leaving dirty ymm upper
     state for SSE baseline callers. The encoding itself is the custom
     zero-operand assembler form documented in the assembler patch files.
+
+36. x64 AVX2 immediate 256-bit permutes (`src/isa/x64/lower.isle`):
+    lower the narrow `x86_vpalignr`, `x86_vperm2i128`, `x86_vpermq_imm`,
+    and `x86_vpshufd_imm` CLIF ops to their generated ymm assembler forms.
+    `pliron-clif-lower` recognizes constant lane-aligned byte shuffle masks
+    as one of these machine permutes where possible and otherwise falls
+    back to a memory/shuffle correctness floor, so unrecognized masks do
+    not force incorrect splitting or scalarization.

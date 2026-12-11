@@ -101,6 +101,11 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         self.native(ty) && crate::types::size_align(&self.cx.pctx.borrow(), ty).0 == 16
     }
 
+    /// Whether `ty` is an exact 256-bit native vector (32 bytes).
+    fn exact_256(&self, ty: TypeHandle) -> bool {
+        self.native(ty) && crate::types::size_align(&self.cx.pctx.borrow(), ty).0 == 32
+    }
+
     fn lane(&mut self, v: Value, i: u64) -> Value {
         let idx = self.const_i32(i as i32);
         self.extract_element(v, idx)
@@ -1172,20 +1177,23 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         .collect()
                 };
                 let in_ty = self.val_ty(a(0));
-                if ids.len() as u64 == n
-                    && self.exact_128(in_ty)
-                    && self.exact_128(ret)
-                    && (16u64).is_multiple_of(n)
-                {
-                    let eb = (16 / n) as usize;
-                    let mut mask = [0u8; 16];
+                let bytes = if self.exact_128(in_ty) && self.exact_128(ret) {
+                    16
+                } else if self.exact_256(in_ty) && self.exact_256(ret) {
+                    32
+                } else {
+                    0
+                };
+                if bytes != 0 && ids.len() as u64 == n && (bytes as u64).is_multiple_of(n) {
+                    let eb = bytes / n as usize;
+                    let mut mask = vec![0u8; bytes];
                     for (j, &raw_k) in ids.iter().enumerate() {
                         let k = if raw_k < 2 * n { raw_k as usize } else { 0 };
                         for b in 0..eb {
                             mask[j * eb + b] = (k * eb + b) as u8;
                         }
                     }
-                    let mut sym = String::with_capacity("pliron.vshuffle.".len() + 32);
+                    let mut sym = String::with_capacity("pliron.vshuffle.".len() + 2 * bytes);
                     sym.push_str("pliron.vshuffle.");
                     for byte in mask {
                         const HEX: &[u8; 16] = b"0123456789abcdef";

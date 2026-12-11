@@ -5273,6 +5273,22 @@
       (if-let true (use_avx2))
       (x64_vpshufb_y src mask))
 
+;; PLIRON: immediate AVX2 cross-lane/128-bit-lane permutes. The first
+;; vpalignr input is the high half of each per-lane concatenation, matching
+;; the machine operand order and the CLIF opcode's documentation.
+(rule (lower (x86_vpalignr $I8X32 hi lo (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vpalignr_yi hi lo imm))
+(rule (lower (x86_vperm2i128 $I64X4 x y (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vperm2i128_yi x y imm))
+(rule (lower (x86_vpermq_imm $I64X4 x (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vpermq_yi x imm))
+(rule (lower (x86_vpshufd_imm $I32X8 x (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vpshufd_yi x imm))
+
 ;; A helper function to generate either the `pshufb` instruction or a libcall to
 ;; the `X86Pshufb` libcall. Note that the libcall is not exactly the most
 ;; performant thing in the world so this is primarily here for completeness

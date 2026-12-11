@@ -2108,7 +2108,7 @@ fn collect_vec256(ctx: &Context, ty: TypeHandle, out: &mut FxHashSet<(TypeHandle
 }
 
 fn avx2_wide_intrinsic_ok(n: &str) -> bool {
-    if n.starts_with("pliron.vcmp.") {
+    if n.starts_with("pliron.vcmp.") || n.starts_with("pliron.vshuffle.") {
         return true;
     }
     if matches!(
@@ -4396,6 +4396,15 @@ fn marker_can_step_over(func: &ir::Function, i: ir::Inst) -> bool {
 /// True when Cranelift's x86-64 ISLE lowers `shuffle(a, b, mask)` using pure
 /// baseline SSE2 instructions (`punpck*`, `pshufd`, `shufps`, `pshuflw`,
 /// `pshufhw`) without falling back to the `X86Pshufb` JIT libcall.
+fn shuffle256_mask(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64, "256-bit shuffle mask must be 32 bytes");
+    let mut mask = [0u8; 32];
+    for (i, slot) in mask.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    mask
+}
+
 fn sse2_native_shuffle(mask: &[u8; 16]) -> bool {
     let raw = u128::from_le_bytes(*mask);
     if matches!(
@@ -7899,6 +7908,245 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.ins().band_imm_s(p, -(align as i64))
     }
 
+    /// Copy a static 32-byte two-source shuffle through memory. `ap` and
+    /// `bp` each point at one contiguous 32-byte input image. This is the
+    /// correctness floor for masks that none of the AVX2 immediate permute
+    /// patterns below recognize; recognized hot shapes never take this path.
+    fn shuffle256_memory(
+        &mut self,
+        ap: ir::Value,
+        bp: ir::Value,
+        mask: &[u8; 32],
+        rts: &[(u64, ClType)],
+    ) -> Vals {
+        let out = self.slot(32, 32);
+        for (j, &m) in mask.iter().enumerate() {
+            debug_assert!(m < 64, "256-bit shuffle byte index out of range");
+            let (base, off) = if m < 32 { (ap, m) } else { (bp, m - 32) };
+            let x = self
+                .b
+                .ins()
+                .load(clt::I8, MemFlagsData::trusted(), base, off as i32);
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), x, out, j as i32);
+        }
+        rts.iter()
+            .map(|&(o, t)| {
+                self.b
+                    .ins()
+                    .load(t, MemFlagsData::trusted(), out, o as i32)
+            })
+            .collect()
+    }
+
+    /// One native 256-bit immediate shuffle. Recognize the AVX2 forms that
+    /// matter in practice before falling back to a byte-accurate memory
+    /// implementation: `vperm2i128`, `vpermq`, lane-local `vpshufd`,
+    /// per-lane `vpalignr`, and one/two-source lane-local `vpshufb`.
+    fn vshuffle256(&mut self, hex: &str, a: &[ir::Value], rt: ClType) -> ir::Value {
+        let mut mask = shuffle256_mask(hex);
+        // One-source portable shuffles pass the same SSA vector twice. Use
+        // first-source numbering for them; this also exposes the vpermq and
+        // vpshufd patterns below.
+        if a[0] == a[1] {
+            for m in &mut mask {
+                if *m >= 32 {
+                    *m -= 32;
+                }
+            }
+        }
+        let finish = |s: &mut Self, t: ClType, x: ir::Value| {
+            if t == rt { x } else { s.bitcast_to(rt, x) }
+        };
+
+        // vperm2i128: each output 16-byte half is one complete 16-byte input
+        // half. Bits 0/1 select the low half and bits 4/5 the high half.
+        let halfsel = |h: usize| {
+            let base = mask[16 * h];
+            if base % 16 == 0
+                && base < 64
+                && (1..16).all(|k| mask[16 * h + k] == base + k as u8)
+            {
+                Some(base / 16)
+            } else {
+                None
+            }
+        };
+        if let (Some(lo), Some(hi)) = (halfsel(0), halfsel(1)) {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I64X4, a[0])
+            };
+            let y = if self.b.func.dfg.value_type(a[1]) == clt::I64X4 {
+                a[1]
+            } else {
+                self.bitcast_to(clt::I64X4, a[1])
+            };
+            let imm = lo | (hi << 4);
+            let r = self.b.ins().x86_vperm2i128(x, y, imm);
+            return finish(self, clt::I64X4, r);
+        }
+
+        // vpermq: an arbitrary qword permutation of one 256-bit input.
+        let mut qsels = [0u8; 4];
+        let is_permq = (0..4).all(|q| {
+            let base = mask[8 * q];
+            if base >= 32 || base % 8 != 0 {
+                return false;
+            }
+            if !(1..8).all(|k| mask[8 * q + k] == base + k as u8) {
+                return false;
+            }
+            qsels[q] = base / 8;
+            true
+        });
+        if is_permq {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I64X4, a[0])
+            };
+            let imm = qsels[0] | (qsels[1] << 2) | (qsels[2] << 4) | (qsels[3] << 6);
+            let r = self.b.ins().x86_vpermq_imm(x, imm);
+            return finish(self, clt::I64X4, r);
+        }
+
+        // vpshufd: the same four-dword permutation independently in each
+        // 128-bit half, sourced only from the first input.
+        let mut dsels = [u8::MAX; 4];
+        let is_pshufd = (0..8).all(|d| {
+            let base = mask[4 * d];
+            if base >= 32 || base % 4 != 0 {
+                return false;
+            }
+            if !(1..4).all(|k| mask[4 * d + k] == base + k as u8) {
+                return false;
+            }
+            let g = base / 4;
+            let (h, p) = (d / 4, d % 4);
+            if g / 4 != h as u8 {
+                return false;
+            }
+            let sel = g % 4;
+            if dsels[p] == u8::MAX {
+                dsels[p] = sel;
+                true
+            } else {
+                dsels[p] == sel
+            }
+        });
+        if is_pshufd {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I32X8 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I32X8, a[0])
+            };
+            let imm = dsels[0] | (dsels[1] << 2) | (dsels[2] << 4) | (dsels[3] << 6);
+            let r = self.b.ins().x86_vpshufd_imm(x, imm);
+            return finish(self, clt::I32X8, r);
+        }
+
+        let a8 = if self.b.func.dfg.value_type(a[0]) == clt::I8X32 {
+            a[0]
+        } else {
+            self.bitcast_to(clt::I8X32, a[0])
+        };
+        let b8 = if self.b.func.dfg.value_type(a[1]) == clt::I8X32 {
+            a[1]
+        } else {
+            self.bitcast_to(clt::I8X32, a[1])
+        };
+
+        // vpalignr: per 128-bit lane, output is low[imm..15] followed by
+        // high[0..imm-1]. Try both assignments of the shuffle sources to the
+        // low/high machine operands.
+        let fits_alignr = |low_is_a: bool, n: u8| {
+            (0..2).all(|h| {
+                (0..16).all(|j| {
+                    let pos = j + n as usize;
+                    let (src, off) = if pos < 16 {
+                        (low_is_a, pos)
+                    } else {
+                        (!low_is_a, pos - 16)
+                    };
+                    let base = if src { 0 } else { 32 } + 16 * h;
+                    mask[16 * h + j] as usize == base + off
+                })
+            })
+        };
+        let mut alignr = None;
+        'alignr: for low_is_a in [false, true] {
+            for n in 1..16u8 {
+                if fits_alignr(low_is_a, n) {
+                    alignr = Some((low_is_a, n));
+                    break 'alignr;
+                }
+            }
+        }
+        if let Some((low_is_a, n)) = alignr {
+            let (hi, lo) = if low_is_a { (b8, a8) } else { (a8, b8) };
+            let r = self.b.ins().x86_vpalignr(hi, lo, n);
+            return finish(self, clt::I8X32, r);
+        }
+
+        // Lane-local byte shuffle: each output 128-bit half reads only the
+        // corresponding half of either input. Two vpshufb invocations with
+        // high-bit-zeroing masks cover mixed two-source cases; a single one
+        // suffices when only one source is used.
+        let mut mask_a = [0x80u8; 32];
+        let mut mask_b = [0x80u8; 32];
+        let mut use_a = false;
+        let mut use_b = false;
+        let lane_local = (0..32).all(|j| {
+            let m = mask[j];
+            if m >= 64 || (m % 32) / 16 != (j / 16) as u8 {
+                return false;
+            }
+            if m < 32 {
+                mask_a[j] = m % 16;
+                use_a = true;
+            } else {
+                mask_b[j] = m % 16;
+                use_b = true;
+            }
+            true
+        });
+        if lane_local {
+            let shuf = |s: &mut Self, x: ir::Value, cm: &[u8; 32]| {
+                let c = s.b.func.dfg.constants.insert(cm.as_slice().into());
+                let cmv = s.b.ins().vconst(clt::I8X32, c);
+                s.b.ins().x86_pshufb(x, cmv)
+            };
+            let r = match (use_a, use_b) {
+                (true, false) => shuf(self, a8, &mask_a),
+                (false, true) => shuf(self, b8, &mask_b),
+                (true, true) => {
+                    let x = shuf(self, a8, &mask_a);
+                    let y = shuf(self, b8, &mask_b);
+                    self.b.ins().bor(x, y)
+                }
+                (false, false) => unreachable!(),
+            };
+            return finish(self, clt::I8X32, r);
+        }
+
+        // Correctness floor for a fully general cross-lane byte shuffle.
+        // This path is deliberately simple; the recognized shapes above cover
+        // the x86 intrinsic and common portable-SIMD forms.
+        let ta = self.b.func.dfg.value_type(a[0]);
+        let tb = self.b.func.dfg.value_type(a[1]);
+        let ap = self.slot(32, 32);
+        let bp = self.slot(32, 32);
+        self.b.ins().store(MemFlagsData::trusted(), a[0], ap, 0);
+        self.b.ins().store(MemFlagsData::trusted(), a[1], bp, 0);
+        debug_assert_eq!(ta.bytes(), 32);
+        debug_assert_eq!(tb.bytes(), 32);
+        let layout = [(0, rt)];
+        self.shuffle256_memory(ap, bp, &mask, &layout)[0]
+    }
+
     /// A `pliron.v*` op on vectors split into several native parts.
     fn split_vec_op(&mut self, op: Ptr<Operation>, name: &str, opnds: &[Value], k: usize) {
         let ops: Vec<Vals> = opnds.iter().map(|v| self.get(*v)).collect();
@@ -7907,6 +8155,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .map(|x| if x.len() == 1 { x[0] } else { x[j] })
                 .collect()
         };
+        if let Some(hex) = name.strip_prefix("pliron.vshuffle.") {
+            if hex.len() == 64 {
+                let mask = shuffle256_mask(hex);
+                let (ap, _) = self.spill_vec(opnds[0], &ops[0]);
+                let (bp, _) = self.spill_vec(opnds[1], &ops[1]);
+                let rts = self.ty_leaves(self.res_ty(op));
+                let r = self.shuffle256_memory(ap, bp, &mask, &rts);
+                return self.set(op, r);
+            }
+        }
         if name == "pliron.vswizzle" {
             // Cross-lane fallback when the type stayed split: perform the
             // index math in memory. The wide path below is one vpermd/vpermps;
@@ -8082,6 +8340,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vfcvt_from_sint" => self.b.ins().fcvt_from_sint(rt, a[0]),
             "pliron.vfcvt_from_uint" => self.b.ins().fcvt_from_uint(rt, a[0]),
             n if let Some(hex) = n.strip_prefix("pliron.vshuffle.") => {
+                if hex.len() == 64 {
+                    return self.vshuffle256(hex, a, rt);
+                }
                 let mut mask = [0u8; 16];
                 for (i, slot) in mask.iter_mut().enumerate() {
                     *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
