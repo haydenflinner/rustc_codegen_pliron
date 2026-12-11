@@ -3438,4 +3438,6 @@ entries and is not in this bug class.
     `pliron-clif-lower` recognizes constant lane-aligned byte shuffle masks
     as one of these machine permutes where possible and otherwise falls
     back to a memory/shuffle correctness floor, so unrecognized masks do
-    not force incorrect splitting or scalarization.
+    not force incorrect splitting or scalarization. Also complete the
+    256-bit fcmp condition matrix by composing OrderedNotEqual and
+    UnorderedOrEqual from the AVX comparison predicates.
