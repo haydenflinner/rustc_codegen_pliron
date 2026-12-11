@@ -37,3 +37,9 @@ Submit upstream once proven, then drop this copy.
    +avx512vl for ymm-index forms). All `.custom(Encode)` — emitted via
    `emit_vsib` in cranelift-assembler-x64. Feeds `vgather`/`vscatter`
    (cranelift-codegen patch 28).
+
+6. `src/instructions/wide.rs`: AVX2 lane/byte permute encodings —
+   `vpshufb` Y, `vpalignr` YI, `vperm2i128` YI, and immediate `vpermq`
+   YI. These complete the 256-bit encodings needed by the x64 AVX2
+   lowering work; the shuffle/permute ISLE users are added incrementally
+   with their correctness proofs.

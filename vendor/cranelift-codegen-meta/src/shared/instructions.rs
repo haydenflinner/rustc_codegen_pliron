@@ -507,6 +507,16 @@ fn define_simd_lane_access(
         .operands_out(&[Operand::new("a", I8x16)]),
     );
 
+    let I8x16or32 = &TypeVar::new(
+        "I8x16or32",
+        "A SIMD vector type consisting of 16 or 32 lanes of 8-bit integers",
+        TypeSetBuilder::new()
+            .ints(8..8)
+            .simd_lanes(16..32)
+            .includes_scalars(false)
+            .build(),
+    );
+
     ig.push(
         Inst::new(
             "x86_pshufb",
@@ -515,7 +525,8 @@ fn define_simd_lane_access(
 
         This instruction will permute the 8-bit lanes of `x` with the indices
         specified in `y`. Each lane in the mask, `y`, uses the bottom four
-        bits for selecting the lane from `x` unless the most significant bit
+        bits for selecting a lane within its own 128-bit half of `x` unless
+        the most significant bit
         is set, in which case the lane is zeroed. The output vector will have
         the following contents when the element of `y` is in these ranges:
 
@@ -525,10 +536,10 @@ fn define_simd_lane_access(
             &formats.binary,
         )
         .operands_in(&[
-            Operand::new("x", I8x16).with_doc("Vector to modify by re-arranging lanes"),
-            Operand::new("y", I8x16).with_doc("Mask for re-arranging lanes"),
+            Operand::new("x", I8x16or32).with_doc("Vector to modify by re-arranging lanes"),
+            Operand::new("y", I8x16or32).with_doc("Mask for re-arranging lanes"),
         ])
-        .operands_out(&[Operand::new("a", I8x16)]),
+        .operands_out(&[Operand::new("a", I8x16or32)]),
     );
 
     ig.push(

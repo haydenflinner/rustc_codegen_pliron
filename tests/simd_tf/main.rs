@@ -124,7 +124,56 @@ mod x64 {
         let shuf = _mm256_shuffle_epi8(va, vm);
         let mut out = [0u64; 4];
         _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, shuf);
-        out[0] ^ out[1].rotate_left(7) ^ out[2].rotate_left(17) ^ out[3].rotate_left(29) ^ (x.count_ones() as u64)
+        let mask = _mm256_movemask_epi8(shuf) as u32 as u64;
+        out[0] ^ out[1].rotate_left(7) ^ out[2].rotate_left(17) ^ out[3].rotate_left(29) ^ mask.rotate_left(31) ^ (x.count_ones() as u64)
+    }
+
+    #[inline(never)]
+    pub fn spill_sink(x: u64) -> u64 {
+        std::hint::black_box(x).rotate_left(13) ^ 0x9e37
+    }
+
+    // f32x8 arithmetic plus enough live vectors across calls to exercise
+    // 32-byte spill/reload slots. The checksum is compared against LLVM.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avx2_float_spills(a: [f32; 8], b: [f32; 8]) -> u64 {
+        let x = _mm256_loadu_ps(a.as_ptr());
+        let y = _mm256_loadu_ps(b.as_ptr());
+        let add = _mm256_add_ps(x, y);
+        let sub = _mm256_sub_ps(x, y);
+        let mul = _mm256_mul_ps(add, sub);
+        let div = _mm256_div_ps(add, _mm256_add_ps(y, _mm256_set1_ps(3.0)));
+        let min = _mm256_min_ps(mul, div);
+        let max = _mm256_max_ps(mul, div);
+        let sqrt = _mm256_sqrt_ps(_mm256_add_ps(min, max));
+        let bitwise = _mm256_xor_ps(mul, div);
+        let mut h = 0u64;
+        // Calls with many live vector values force ymm spills/reloads.
+        h ^= spill_sink(a[0].to_bits() as u64);
+        h ^= spill_sink(b[7].to_bits() as u64);
+        let mut out = [0f32; 8];
+        for v in [add, sub, mul, div, min, max, sqrt, bitwise] {
+            _mm256_storeu_ps(out.as_mut_ptr(), v);
+            for z in out {
+                h = h.rotate_left(9) ^ z.to_bits() as u64;
+            }
+        }
+        h
+    }
+
+    // Cross-lane/128-bit-lane permutes: correctness coverage even when a
+    // shape is not yet profitable enough to keep as one native ymm value.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avx2_permute_ops(q: [u64; 4], d: [u32; 8]) -> u64 {
+        let vq = _mm256_loadu_si256(q.as_ptr() as *const __m256i);
+        let pq = _mm256_permute4x64_epi64::<0b00_10_01_11>(vq);
+        let vd = _mm256_loadu_si256(d.as_ptr() as *const __m256i);
+        let pd = _mm256_permutevar8x32_epi32(vd, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0));
+        let mut oq = [0u64; 4];
+        let mut od = [0u32; 8];
+        _mm256_storeu_si256(oq.as_mut_ptr() as *mut __m256i, pq);
+        _mm256_storeu_si256(od.as_mut_ptr() as *mut __m256i, pd);
+        oq.iter().fold(0u64, |a, x| a.rotate_left(11) ^ x) ^ od.iter().fold(0u64, |a, x| a.rotate_left(7) ^ *x as u64)
     }
 
     // Must never inline avx2_ops into baseline caller.
@@ -166,5 +215,13 @@ fn main() {
                              15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
         println!("{:016x}", x64::baseline_dispatch(black_box(false), a32, m32, black_box(0xdead_beef_cafe_babe)));
         println!("{:016x}", x64::baseline_dispatch(black_box(true), a32, m32, black_box(0xdead_beef_cafe_babe)));
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let fa = black_box([1.5f32, -2.5, 3.25, -0.5, 8.0, -13.0, 21.0, 0.25]);
+            let fb = black_box([2.0f32, -2.5, 1.0, 0.5, -4.0, 5.0, -7.0, 11.0]);
+            let q = black_box([0x1111u64, 0x2222, 0x3333, 0x4444]);
+            let d = black_box([10u32, 20, 30, 40, 50, 60, 70, 80]);
+            println!("{:016x}", unsafe { x64::avx2_float_spills(fa, fb) });
+            println!("{:016x}", unsafe { x64::avx2_permute_ops(q, d) });
+        }
     }
 }

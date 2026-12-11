@@ -5265,9 +5265,13 @@
 
 ;; Rules for `x86_pshufb` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (x86_pshufb _ src mask))
+(rule (lower (x86_pshufb $I8X16 src mask))
       (if-let true (has_ssse3))
       (x64_pshufb src mask))
+
+(rule (lower (x86_pshufb $I8X32 src mask))
+      (if-let true (use_avx2))
+      (x64_vpshufb_y src mask))
 
 ;; A helper function to generate either the `pshufb` instruction or a libcall to
 ;; the `X86Pshufb` libcall. Note that the libcall is not exactly the most
@@ -5689,11 +5693,23 @@
 (rule (lower (vhigh_bits _ val @ (value_type (multi_lane 8 16))))
       (x64_pmovmskb val))
 
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 8 32))))
+      (if-let true (use_avx2))
+      (x64_vpmovmskb_y val))
+
 (rule (lower (vhigh_bits _ val @ (value_type (multi_lane 32 4))))
       (x64_movmskps val))
 
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 32 8))))
+      (if-let true (has_avx))
+      (x64_vmovmskps_y val))
+
 (rule (lower (vhigh_bits _ val @ (value_type (multi_lane 64 2))))
       (x64_movmskpd val))
+
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 64 4))))
+      (if-let true (has_avx))
+      (x64_vmovmskpd_y val))
 
 ;; There is no x86 instruction for extracting the high bit of 16-bit lanes so
 ;; here we:
@@ -5706,6 +5722,17 @@
             (tmp Xmm (x64_packsswb src src))
             (tmp Gpr (x64_pmovmskb tmp)))
         (x64_shrq_mi tmp 8)))
+
+;; Same trick at 256 bits, but AVX2 packs within each 128-bit half:
+;; the desired bits are positions 8..15 and 16..23 of the duplicated mask.
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 16 16))))
+      (if-let true (use_avx2))
+      (let ((src Xmm val)
+            (tmp Xmm (x64_vpacksswb_y src src))
+            (tmp Gpr (x64_vpmovmskb_y tmp))
+            (lo Gpr (x64_and $I64 (x64_shrq_mi tmp 8) (RegMemImm.Imm 0xff)))
+            (hi Gpr (x64_and $I64 (x64_shrq_mi tmp 16) (RegMemImm.Imm 0xff))))
+        (x64_or $I64 lo (x64_shlq_mi hi 8))))
 
 ;; Rules for `iconcat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

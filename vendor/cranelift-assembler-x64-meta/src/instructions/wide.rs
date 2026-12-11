@@ -287,6 +287,12 @@ pub fn list() -> Vec<Inst> {
         inst("vpsrlq", fmt("ZI", [w(xmm1), r(xmm_m512), r(imm8)]), z(Full)._66()._0f().w1().op(0x73).digit(2).ib(), (_64b | compat) & avx512f),
         inst("vpsraq", fmt("ZI", [w(xmm1), r(xmm_m512), r(imm8)]), z(Full)._66()._0f().w1().op(0x72).digit(4).ib(), (_64b | compat) & avx512f),
 
+        // pliron: byte/128-bit-lane permutes at 256.
+        inst("vpshufb", fmt("Y", [w(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().op(0x00).r(), (_64b | compat) & avx2),
+        inst("vpalignr", fmt("YI", [w(xmm1), r(xmm2), r(xmm_m256), r(imm8)]), y()._66()._0f3a().ib().op(0x0F), (_64b | compat) & avx2),
+        inst("vperm2i128", fmt("YI", [w(xmm1), r(xmm2), r(xmm_m256), r(imm8)]), y()._66()._0f3a().op(0x46).r().ib(), (_64b | compat) & avx2),
+        inst("vpermq", fmt("YI", [w(xmm1), r(xmm_m256), r(imm8)]), y()._66()._0f3a().w1().op(0x00).r().ib(), (_64b | compat) & avx2),
+
         // pliron: flag/mask extractors and test at 256.
         inst("vpmovmskb", fmt("Y", [w(r32), r(xmm2)]), y()._66()._0f().op(0xD7).r(), (_64b | compat) & avx2),
         inst("vmovmskps", fmt("Y", [w(r32), r(xmm2)]), y()._0f().op(0x50).r(), (_64b | compat) & avx),

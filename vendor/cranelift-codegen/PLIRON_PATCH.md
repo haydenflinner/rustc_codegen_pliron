@@ -3410,3 +3410,17 @@ entries and is not in this bug class.
     miscompiled EH edges (`hashbrown` `RawTable::clone_from` under
     `PLIRON_SEH=1`). `clone_inst` now pushes deep-cloned `JumpTableData` /
     `ExceptionTableData` entries. Regression: `dfg::tests::cloning_tables`.
+
+76. x64 per-function wide-vector moves and AVX2 byte masks
+    (`src/lib.rs`, `src/isa/x64/inst/mod.rs`, `src/isa/x64/lower.isle`):
+    `WIDE_VECTOR_BITS` remains the process ceiling, but compilation can
+    install a thread-local width matching the widest vector value in the
+    function being compiled. Register-allocation moves, spills, reloads,
+    and spill-slot sizing therefore use ymm width only inside functions
+    that actually carry 256-bit CLIF values; baseline SSE2 callers in a
+    crate containing `#[target_feature(enable = "avx2")]` functions keep
+    xmm moves. Adds I8X32 `x86_pshufb` lowering through AVX2 `vpshufb`
+    and 256-bit `vhigh_bits` rules for i8x32/i32x8/i64x4/i16x16
+    (`vpmovmskb`/`vmovmskps`/`vmovmskpd`, with the i16 duplicate-bit
+    compression). `pliron-clif-lower` installs the width/vector-return
+    facts around `Context::compile`.

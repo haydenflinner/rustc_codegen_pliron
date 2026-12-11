@@ -68,6 +68,42 @@ std::thread_local! {
     pub static PLIRON_FN_NAME: core::cell::RefCell<alloc::string::String> = core::cell::RefCell::new(alloc::string::String::new());
 }
 
+// PLIRON: per-thread vector width for backends whose widest register move
+// depends on the function being compiled. This lives outside the x64
+// module so the backend-independent lowering crate can install it even in
+// builds where cranelift's x86 backend itself is not enabled.
+std::thread_local! {
+    static PLIRON_THREAD_VECTOR_BITS: core::cell::Cell<Option<u32>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Install this thread's vector-move width, returning the previous override.
+pub fn pliron_set_thread_vector_width(bits: Option<u32>) -> Option<u32> {
+    PLIRON_THREAD_VECTOR_BITS.with(|c| c.replace(bits))
+}
+
+/// This thread's vector-move width override, if any.
+pub fn pliron_thread_vector_width() -> Option<u32> {
+    PLIRON_THREAD_VECTOR_BITS.with(|c| c.get())
+}
+
+
+std::thread_local! {
+    static PLIRON_THREAD_VECTOR_RET: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
+
+/// Install whether the function compiling on this thread returns a wide
+/// vector in a register (so `vzeroupper` would destroy its result).
+pub fn pliron_set_thread_vector_ret(v: bool) -> bool {
+    PLIRON_THREAD_VECTOR_RET.with(|c| c.replace(v))
+}
+
+/// Whether the function compiling on this thread returns a wide vector.
+pub fn pliron_thread_vector_ret() -> bool {
+    PLIRON_THREAD_VECTOR_RET.with(|c| c.get())
+}
+
 /// PLIRON: name the function this thread compiles next (debug output).
 pub fn pliron_set_fn_name(name: &str) {
     PLIRON_FN_NAME.with(|n| {

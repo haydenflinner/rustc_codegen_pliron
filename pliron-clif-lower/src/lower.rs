@@ -21,7 +21,7 @@ use pliron::basic_block::BasicBlock;
 use pliron::builtin::op_interfaces::{BranchOpInterface, CallOpCallable, CallOpInterface};
 use pliron::context::{Context, Ptr};
 use pliron::linked_list::ContainsLinkedList;
-use pliron::op::op_cast;
+use pliron::op::{Op, op_cast};
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
@@ -1396,10 +1396,52 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
         cranelift_codegen::ra_set_explain(true);
     }
     let fn_isa = sh.fn_isa(j.target_features);
+    // PLIRON: regalloc-inserted vector moves use one width per function.
+    // Pick it from the optimized CLIF itself rather than the process-wide
+    // target-feature ceiling: an AVX2 runtime-dispatch callee may carry
+    // 256-bit values while its SSE2 callers in the same crate must keep
+    // xmm-sized moves/spills. The override is thread-local because CGU
+    // compilation is parallel.
+    let vec_move_bits = if sh.x64 {
+        let widest = clctx
+            .func
+            .dfg
+            .values()
+            .map(|v| clctx.func.dfg.value_type(v))
+            .filter(|t| t.is_vector())
+            .map(|t| t.bits())
+            .max()
+            .unwrap_or(0);
+        match widest {
+            0..=128 => 128,
+            129..=256 => 256,
+            _ => 512,
+        }
+    } else {
+        128
+    };
+    let wide_vec_ret = clctx
+        .func
+        .signature
+        .returns
+        .iter()
+        .any(|p| p.value_type.is_vector() && p.value_type.bits() > 128);
+    struct VecWidthGuard(Option<u32>, bool);
+    impl Drop for VecWidthGuard {
+        fn drop(&mut self) {
+            cranelift_codegen::pliron_set_thread_vector_width(self.0);
+            cranelift_codegen::pliron_set_thread_vector_ret(self.1);
+        }
+    }
     // r[impl clif.lower.vecretry]
     let mut vec_retry = 0;
     let defr = loop {
         let defr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let old = cranelift_codegen::pliron_set_thread_vector_width(
+                sh.x64.then_some(vec_move_bits),
+            );
+            let old_ret = cranelift_codegen::pliron_set_thread_vector_ret(wide_vec_ret);
+            let _guard = VecWidthGuard(old, old_ret);
             clctx
                 .compile(fn_isa, &mut ControlPlane::default())
                 .map(|_| ())
@@ -2032,6 +2074,173 @@ fn finish_jobs(
     jobs
 }
 
+// PLIRON: conservative per-CGU planner for one-leaf 256-bit AVX2 vectors.
+//
+// Type leaves are a property of the pliron type, not of an individual
+// function, so a type may be widened only if every use of it in this CGU is
+// inside AVX2-enabled code. The scan additionally rejects vector types in
+// non-local/address-taken function signatures (their machine ABI may be
+// fixed outside this CGU) and operations without a known 256-bit x64
+// lowering. This is deliberately conservative: a missed type simply keeps
+// the old pair-of-xmm representation.
+fn avx2_lane_bits(ctx: &Context, e: TypeHandle) -> Option<u32> {
+    match classify(ctx, e) {
+        TyK::Int(w @ (8 | 16 | 32 | 64)) => Some(w),
+        TyK::F32 => Some(32),
+        TyK::F64 => Some(64),
+        _ => None,
+    }
+}
+
+fn collect_vec256(ctx: &Context, ty: TypeHandle, out: &mut FxHashSet<(TypeHandle, u64)>) {
+    match classify(ctx, ty) {
+        TyK::Vector(e, n) if crate::types::wide_avx2_candidate(ctx, e, n as u64) => {
+            out.insert((e, n as u64));
+        }
+        TyK::Array(e, _) => collect_vec256(ctx, e, out),
+        TyK::Struct(fs, _) => {
+            for f in fs {
+                collect_vec256(ctx, f, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn avx2_wide_intrinsic_ok(n: &str) -> bool {
+    if n.starts_with("pliron.vcmp.") {
+        return true;
+    }
+    if matches!(
+        n,
+        "pliron.vbitselect"
+            | "pliron.vhigh_bits"
+            | "pliron.vpshufb"
+            | "pliron.vsplat"
+            | "pliron.vshl"
+            | "pliron.vshr.u"
+            | "pliron.vshr.s"
+            | "pliron.vsadd_sat"
+            | "pliron.vuadd_sat"
+            | "pliron.vssub_sat"
+            | "pliron.vusub_sat"
+            | "pliron.vsmin"
+            | "pliron.vsmax"
+            | "pliron.vumin"
+            | "pliron.vumax"
+    ) {
+        return true;
+    }
+    [
+        "llvm.sqrt",
+        "llvm.fabs",
+        "llvm.floor",
+        "llvm.ceil",
+        "llvm.trunc",
+        "llvm.roundeven",
+        "llvm.minnum",
+        "llvm.maxnum",
+        "llvm.fma",
+        "llvm.fmuladd",
+    ]
+    .iter()
+    .any(|k| n == *k || n.strip_prefix(k).is_some_and(|r| r.starts_with('.')))
+}
+
+fn avx2_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) -> bool {
+    let id = Operation::get_opid(op, ctx);
+    macro_rules! any {
+        ($($t:ty),*) => { false $(|| id == <$t>::get_opid_static())* };
+    }
+    if any!(
+        LoadOp, StoreOp, FreezeOp, BrOp, CondBrOp, ReturnOp, ConstantOp, ZeroOp, PoisonOp,
+        UndefOp, ExtractValueOp, InsertValueOp, ExtractElementOp, InsertElementOp, BitcastOp,
+        SelectOp, AddOp, SubOp, AndOp, OrOp, XorOp, ICmpOp, FAddOp, FSubOp, FMulOp, FDivOp,
+        FNegOp, FCmpOp
+    ) {
+        return true;
+    }
+    let lane = avx2_lane_bits(ctx, key.0).unwrap_or(0);
+    // AVX2 has no byte-lane vector multiply or byte-lane vector shift.
+    if any!(MulOp) {
+        return matches!(lane, 16 | 32);
+    }
+    if any!(ShlOp, LShrOp, AShrOp) {
+        return matches!(lane, 16 | 32 | 64);
+    }
+    if let Some(c) = Operation::get_op::<CallIntrinsicOp>(op, ctx) {
+        let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
+        return avx2_wide_intrinsic_ok(&n);
+    }
+    false
+}
+
+fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::collections::HashSet<(TypeHandle, u64)> {
+    if isa.triple().architecture != target_lexicon::Architecture::X86_64
+        || !crate::env_is("PLIRON_AVX2_YMM", "1")
+    {
+        return Default::default();
+    }
+    let base_avx2 = isa
+        .isa_flags()
+        .iter()
+        .find(|f| f.name == "has_avx2")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let taken = address_taken(ctx, st);
+    let mut ok: std::collections::HashMap<(TypeHandle, u64), bool> = Default::default();
+    fn note(
+        ctx: &Context,
+        ok: &mut std::collections::HashMap<(TypeHandle, u64), bool>,
+        ty: TypeHandle,
+        good: bool,
+    ) {
+        let mut keys = FxHashSet::default();
+        collect_vec256(ctx, ty, &mut keys);
+        for k in keys {
+            *ok.entry(k).or_insert(true) &= good;
+        }
+    }
+    for (name, f) in &st.funcs {
+        if !has_body(ctx, f.op) {
+            continue;
+        }
+        let avx2 = base_avx2 || f.target_features & crate::iropt::state::tf::AVX2 != 0;
+        // A vector in a signature crosses a machine ABI boundary. Permit it
+        // only for local AVX2 functions whose address cannot escape; the use
+        // scan below still rejects a baseline caller in this CGU.
+        if let TyK::Func(ret, args, _) = classify(ctx, f.ty) {
+            let sig_ok = avx2 && f.linkage == Linkage::Local && !taken.contains(name);
+            for t in args.into_iter().chain([ret]) {
+                note(ctx, &mut ok, t, sig_ok);
+            }
+        }
+        for r in f.op.deref(ctx).regions(ctx) {
+            for b in r.deref(ctx).iter(ctx) {
+                for op in b.deref(ctx).iter(ctx) {
+                    let o = op.deref(ctx);
+                    let tys: Vec<_> = o
+                        .operands(ctx)
+                        .chain(o.results(ctx))
+                        .map(|v| v.get_type(ctx))
+                        .collect();
+                    let mut keys = FxHashSet::default();
+                    for t in tys {
+                        collect_vec256(ctx, t, &mut keys);
+                    }
+                    for k in keys {
+                        let good = avx2 && avx2_wide_op_ok(ctx, op, k);
+                        *ok.entry(k).or_insert(true) &= good;
+                    }
+                }
+            }
+        }
+    }
+    ok.into_iter()
+        .filter_map(|(k, good)| good.then_some(k))
+        .collect()
+}
+
 /// Declare and define every function and global of `ctx`'s module in `m`
 /// (an `ObjectModule`, a `JITModule`, ...).
 #[allow(clippy::too_many_arguments)]
@@ -2048,6 +2257,7 @@ pub fn lower_module<'a>(
 ) -> Lowered {
     let ctx: &Context = ctx_slot.get();
     VA_TRAMPS.with(|v| v.borrow_mut().clear());
+    crate::types::set_wide_avx2(scan_avx2_wide(ctx, st, isa));
     let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
     let cc = isa.default_call_conv();
     STRUCT_ARG_OK.store(

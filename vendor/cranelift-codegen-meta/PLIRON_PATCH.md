@@ -32,3 +32,7 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
    `arguments_mut`, `typevar_operand` (`src/gen_inst.rs`). Non-generic
    generated methods don't inline cross-crate in dev builds; these are
    among the hottest calls in the opt pipeline.
+
+4. `x86_pshufb` accepts I8X32 as well as I8X16 (the typevar is now
+   `I8x16or32`), matching AVX2's lane-local-in-128-bit-halves semantics.
+   Generic `swizzle` remains strict I8X16.

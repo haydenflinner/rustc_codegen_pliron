@@ -1352,12 +1352,27 @@ pub static NATIVE_FP16: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 pub static NATIVE_BF16: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Widest vector register class pliron may use (128 / 256 / 512 bits).
+///
+/// This is the process-wide ceiling. The actual width used for moves and
+/// spills is per-function: `set_thread_wide_vector_bits` installs the
+/// width of the widest vector value in the function currently compiling
+/// on this thread. That split is what lets one crate contain baseline
+/// SSE2 callers and `#[target_feature(enable = "avx2")]` callees: the
+/// AVX2 function moves/spills ymm values whole, while a baseline function
+/// never emits a VEX move merely because another translation-unit entry
+/// needed one.
 pub static WIDE_VECTOR_BITS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(128);
 
-/// See [`WIDE_VECTOR_BITS`].
-pub fn wide_vector_bits() -> u32 {
+/// The process-wide vector-width ceiling, ignoring any per-thread override.
+pub fn max_wide_vector_bits() -> u32 {
     WIDE_VECTOR_BITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Width of the vector moves/spills for the function compiling on this
+/// thread (falling back to the process-wide ceiling outside compilation).
+pub fn wide_vector_bits() -> u32 {
+    crate::pliron_thread_vector_width().unwrap_or_else(max_wide_vector_bits)
 }
 
 // PLIRON FLAGDUP: mnemonics that provably leave x86 condition flags
