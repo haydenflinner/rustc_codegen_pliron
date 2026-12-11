@@ -177,7 +177,7 @@ of base with the harness's intervals. Opt-in: the
 depth hoist already lands on loop entries, and the cases where a
 colder boundary exists further back did not pay.
 
-## `PLIRON_RA2_FREQ=0..5` (runtime; 3 is the default, `=0` off): block-frequency spill weights
+## `PLIRON_RA2_FREQ=0..5` (runtime; unset = 5 on x64-sized register files, 3 elsewhere, `=0` off): block-frequency spill weights
 
 `Function::block_hotness(block) -> Option<f32>` (default `None`) lets the
 frontend hand in each block's execution frequency relative to the entry
@@ -242,6 +242,24 @@ rounds): mode 3 + `LOOPSPLIT`/`LOOPDEPTH` 0.998 [0.994, 1.003], mode 4
 1.003 [0.997, 1.007], mode 5 1.004 [0.999, 1.009], A/A 0.996 [0.985,
 1.000]; nothing beats mode 3 outside the floor, the split knobs stay
 opt-in.
+
+2026-12-11 x64 update: the default is now register-file-size dependent.
+Ion counts the allocatable integer-class registers in its `MachineEnv`;
+at most 16 (x64 SysV: 15 with rbp/r15 free) selects demote-only mode 5,
+while larger files keep mode 3. This avoids repeating the aarch64-tuned
+tradeoff on a register file with half as many GPRs. Explicit
+`PLIRON_RA2_FREQ` values still override the default. Linux x86-64
+spillbench (syn/toml/regex/miniz/sha2/tiny-skia/hashbrown, static
+objdump census) against mode 3: `%rsp` references 118,882 -> 114,832
+(-4,050, -3.4%), `.text` 2,752,979 -> 2,720,051 bytes (-32,928,
+-1.2%), `compress_inner` 253 -> 244 `%rsp` references and frame
+`sub $0x148` -> `sub $0x138`; PikeVM symbols 2,865 -> 1,980. The one
+watched counterexample, toml_edit, moves 4,169 -> 4,222 (+53).
+Interleaved wall/CPU-time medians on the shared x64 VPS were neutral
+to slightly favorable: compress 0.971-0.986x, regex 0.985-0.990x,
+toml 0.980-0.991x, syn 0.994-1.014x (the sign flipped between rounds on
+the heavily loaded machine). The large static/code-size reduction is the
+reason for the x64 default rather than a claimed runtime win.
 
 ## `PLIRON_RA2_NOPINMERGE` (runtime, default on, `=0` off): don't spread a fixed pin through merges
 

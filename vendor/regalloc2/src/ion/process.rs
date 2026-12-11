@@ -1608,6 +1608,7 @@ impl<'a, F: Function> Env<'a, F> {
                             OperandConstraint::Reg,
                             hot,
                             /* is_def = */ true,
+                            self.ctx.cfginfo.freq_multiplicative(),
                         )
                         .to_int();
                         if lowest_cost_split_conflict_cost.is_none()
@@ -1639,6 +1640,7 @@ impl<'a, F: Function> Env<'a, F> {
                             OperandConstraint::Reg,
                             hot,
                             /* is_def = */ true,
+                            self.ctx.cfginfo.freq_multiplicative(),
                         )
                         .to_int();
 

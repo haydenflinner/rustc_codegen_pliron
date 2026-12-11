@@ -1841,11 +1841,12 @@ impl<I: VCodeInst> VCode<I> {
     }
 
     /// PLIRON: fill `block_freq` (see the field) before regalloc when
-    /// `PLIRON_RA2_FREQ` is set: the same graph, cold marks and branch
-    /// hints the emission-time placement uses.
+    /// `PLIRON_RA2_FREQ` is nonzero/unset: the same graph, cold marks and
+    /// branch hints the emission-time placement uses.
     pub fn compute_block_freq(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // Unset = on (regalloc2's mode 3); `PLIRON_RA2_FREQ=0` turns it off.
+        // Unset = on (regalloc2's register-file-dependent default);
+        // `PLIRON_RA2_FREQ=0` turns it off.
         if !*ON.get_or_init(|| std::env::var("PLIRON_RA2_FREQ").map_or(true, |v| v != "0")) {
             return;
         }
