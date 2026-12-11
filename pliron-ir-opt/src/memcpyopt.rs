@@ -30,7 +30,7 @@ use pliron::basic_block::BasicBlock;
 use crate::domcheck::Dom;
 use crate::opt_body;
 use crate::sroa::{const_int, gep_offset};
-use crate::state::{ArgExt, State};
+use crate::state::{ArgExt, ConstVal, State};
 use crate::types::size_align;
 
 /// `PLIRON_TRACE=pliron::memcpyopt=debug`: why a copy was not forwarded.
@@ -738,6 +738,7 @@ fn dst_reader_scan(
 /// the same check); no op touches `dst`'s copy range between a writer
 /// and `m` (it would see the write early); and `tmp`'s use-cone is only
 /// reads and writes inside `[0, n)` through constant GEPs.
+#[cfg(test)]
 fn try_forward(
     ctx: &mut Context,
     st: &mut State,
@@ -745,6 +746,21 @@ fn try_forward(
     dom: &mut Option<Dom>,
     pin: &mut Option<IncMap>,
     sret_args: &[Value],
+    m: Ptr<Operation>,
+) -> bool {
+    try_forward_sret(ctx, st, f, dom, pin, sret_args, 0, 1, m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_forward_sret(
+    ctx: &mut Context,
+    st: &mut State,
+    f: Ptr<Operation>,
+    dom: &mut Option<Dom>,
+    pin: &mut Option<IncMap>,
+    sret_args: &[Value],
+    sret_size: u64,
+    sret_align: u64,
     m: Ptr<Operation>,
 ) -> bool {
     if st.volatile.contains(m)
@@ -781,13 +797,19 @@ fn try_forward(
     if readers.iter().any(|r| writers.iter().any(|w| w.0 == r.0)) {
         why!("self-copy through the temp");
     }
-    // Where `tmp`'s range lands in `dst`: the caller's `sret` arg at
-    // offset 0, or a constant-offset field of an alloca it fits inside.
+    // Where `tmp`'s range lands in `dst`: the caller's `sret` arg (at
+    // offset 0 or a constant-offset aligned field inside it), or a
+    // constant-offset field of an alloca it fits inside.
     // `PLIRON_MEMCPYOPT_NOALIASDST=1`: also into the pointee of one of the
     // function's own `noalias` parameters (`&mut T`), see `noalias_dst`.
+    let talign = st.allocas.get(src).map(|x| x.1).unwrap_or(1);
     let mut param_dst: Option<u64> = None;
-    let (dbase, doff) = if sret_args.contains(&dst) {
-        (dst, 0)
+    let mut sret_gep_dst = false;
+    let (dbase, doff) = if let Some((sb, off)) =
+        sret_dst(ctx, st, sret_args, dst, n, talign, sret_size, sret_align)
+    {
+        sret_gep_dst = off > 0;
+        (sb, off)
     } else if let Some((p, off, size)) = noalias_dst(ctx, st, f, dst, n) {
         param_dst = Some(size);
         (p, off)
@@ -852,7 +874,7 @@ fn try_forward(
                     continue;
                 }
                 if crate::types::leaf_is_ptr(ctx, x.get_type(ctx)).contains(&true) {
-                    if !(disjoint(ctx, st, inc_of(ctx, f, pin), sret_args, x, dst)
+                    if !(disjoint(ctx, st, inc_of(ctx, f, pin), sret_args, f, x, dst)
                         || (param_dst.is_some() && alloca_bases(ctx, st, inc_of(ctx, f, pin), x).is_some()))
                     {
                         why!("call writer's arg may alias dst");
@@ -905,7 +927,7 @@ fn try_forward(
             let x = w.deref(ctx).operands(ctx).nth(1).unwrap();
             if alloca_bases(ctx, st, inc_of(ctx, f, pin), x)
                 .is_some_and(|bs| bs.contains(&src))
-                || !(disjoint(ctx, st, inc_of(ctx, f, pin), sret_args, x, dst)
+                || !(disjoint(ctx, st, inc_of(ctx, f, pin), sret_args, f, x, dst)
                     || (param_dst.is_some() && alloca_bases(ctx, st, inc_of(ctx, f, pin), x).is_some()))
             {
                 why!("copy writer's src may alias dst");
@@ -934,6 +956,14 @@ fn try_forward(
         }
         if let Some(e) = exits_between(ctx, st, &writers, m) {
             why!("noalias dst: the caller may see it between a writer and the copy ({e})");
+        }
+    } else if sret_gep_dst {
+        // An sret slot is dead on unwind (the caller never reads it unless
+        // the callee returns normally), so unwinds between a writer and `m`
+        // are unobservable — only normal `return` paths that bypass `m` are
+        // forbidden, lest a written variant payload leak onto another arm.
+        if let Some(e) = returns_between(ctx, st, &writers, m) {
+            why!("sret gep dst: normal return between a writer and the copy ({e})");
         }
     }
     let mut all_touch = None;
@@ -1583,6 +1613,107 @@ fn inc_value(ctx: &Context, t: Ptr<Operation>, si: usize, k: usize) -> Option<Va
 /// inlined callee's parameter (`State::region_noalias`, a clone-entry
 /// block argument) holds for the inlined body only, and its copies and
 /// writers may well sit outside it.
+/// Match `dst` as `sret` (at offset 0) or a constant-offset, aligned field
+/// inside an `sret` entry parameter (`gep(sret, off)` — Rust enum payloads
+/// returned by value). Offset-0 matches unconditionally (preserving legacy
+/// behavior); non-zero offsets require known bounds and alignment.
+#[allow(clippy::too_many_arguments)]
+fn sret_dst(
+    ctx: &Context,
+    st: &State,
+    sret_args: &[Value],
+    dst: Value,
+    n: u64,
+    talign: u64,
+    sret_size: u64,
+    sret_align: u64,
+) -> Option<(Value, u64)> {
+    if sret_args.contains(&dst) {
+        return Some((dst, 0));
+    }
+    if sret_args.is_empty() {
+        return None;
+    }
+    let mut v = dst;
+    let mut off: i64 = 0;
+    for _ in 0..16 {
+        match v.defining_op() {
+            Some(d) if Operation::is_op::<GetElementPtrOp>(d, ctx) => {
+                off = off.checked_add(gep_offset(ctx, st, d)?)?;
+                v = d.deref(ctx).get_operand(ctx, 0);
+            }
+            Some(_) => return None,
+            None => break,
+        }
+    }
+    if !sret_args.contains(&v) {
+        return None;
+    }
+    let off = u64::try_from(off).ok()?;
+    if off == 0 {
+        return Some((v, 0));
+    }
+    (sret_size > 0
+        && off.checked_add(n)? <= sret_size
+        && talign > 0
+        && sret_align >= talign
+        && off % talign == 0)
+        .then_some((v, off))
+}
+
+/// Like `exits_between`, but checks only normal `ReturnOp`s (including any
+/// reachable through `invoke` landing pads): an `sret` buffer is dead on
+/// unwind out of the function, so only normal returns bypassing `m` can
+/// observe an early write into `sret + doff`.
+fn returns_between(
+    ctx: &Context,
+    st: &State,
+    writers: &[(Ptr<Operation>, u64, u64)],
+    m: Ptr<Operation>,
+) -> Option<&'static str> {
+    let mut seen: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    let mut steps = 0usize;
+    let mut stack: Vec<Option<Ptr<Operation>>> = writers.iter().map(|&(w, _, _)| w.get_next(ctx)).collect();
+    for &(w, _, _) in writers {
+        if let Some(&(lp, _)) = st.invokes.get(w)
+            && seen.insert(lp)
+        {
+            stack.push(lp.deref(ctx).iter(ctx).next());
+        }
+    }
+    while let Some(start) = stack.pop() {
+        let mut cur = start;
+        let mut last = None;
+        while let Some(o) = cur {
+            steps += 1;
+            if steps > 8192 {
+                return Some("budget");
+            }
+            if o == m {
+                last = None;
+                break;
+            }
+            if Operation::is_op::<pliron_llvm::ops::ReturnOp>(o, ctx) {
+                return Some("return");
+            }
+            if let Some(&(lp, _)) = st.invokes.get(o)
+                && seen.insert(lp)
+            {
+                stack.push(lp.deref(ctx).iter(ctx).next());
+            }
+            last = Some(o);
+            cur = o.get_next(ctx);
+        }
+        let Some(t) = last else { continue };
+        for s in t.deref(ctx).successors(ctx) {
+            if seen.insert(s) {
+                stack.push(s.deref(ctx).iter(ctx).next());
+            }
+        }
+    }
+    None
+}
+
 fn noalias_dst(
     ctx: &Context,
     st: &State,
@@ -1850,22 +1981,65 @@ fn alloca_bases_d(
 /// against the caller's `sret` argument (a caller-owned pointer cannot
 /// address this frame). Two `sret`-side pointers may alias each other —
 /// not disjoint.
+/// Peel GEPs (constant or dynamic) to the underlying pointer root.
+fn peel_geps(ctx: &Context, mut v: Value) -> Value {
+    for _ in 0..16 {
+        match v.defining_op() {
+            Some(d) if Operation::is_op::<GetElementPtrOp>(d, ctx) => {
+                v = d.deref(ctx).get_operand(ctx, 0);
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// True when `x` and `dst` are provably disjoint: distinct allocas, or
+/// either an alloca / distinct entry parameter / global against the
+/// caller's `sret` argument (or GEP thereof) — LLVM/Rust `sret` is
+/// `noalias` with all other parameters, globals, and local allocas.
 fn disjoint(
     ctx: &Context,
     st: &State,
     inc: Option<&IncMap>,
     sret_args: &[Value],
+    f: Ptr<Operation>,
     x: Value,
     dst: Value,
 ) -> bool {
+    let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head();
+    let xr = peel_geps(ctx, x);
+    let dr = peel_geps(ctx, dst);
+    let x_sret = sret_args.contains(&xr);
+    let d_sret = sret_args.contains(&dr);
+    let other_from_sret = |root: Value, sret_root: Value| -> bool {
+        if root == sret_root {
+            return false;
+        }
+        // Distinct entry parameter (e.g. `&self` in `Clone::clone(sret, self)`)
+        if root.defining_op().is_none() && root.defining_block() == entry {
+            return true;
+        }
+        // Global symbol address cannot alias the caller's stack sret buffer.
+        if matches!(st.consts.get(root), Some(ConstVal::Sym { .. }))
+            || root
+                .defining_op()
+                .is_some_and(|d| Operation::is_op::<pliron_llvm::ops::AddressOfOp>(d, ctx))
+        {
+            return true;
+        }
+        false
+    };
     match (
         alloca_bases(ctx, st, inc, x),
         alloca_bases(ctx, st, inc, dst),
-        sret_args.contains(&x),
-        sret_args.contains(&dst),
+        x_sret,
+        d_sret,
     ) {
         (Some(a), Some(b), _, _) => a.is_disjoint(&b),
         (Some(_), _, _, true) | (_, Some(_), true, _) => true,
+        (_, _, false, true) if other_from_sret(xr, dr) => true,
+        (_, _, true, false) if other_from_sret(dr, xr) => true,
         _ => false,
     }
 }
@@ -2528,9 +2702,23 @@ pub fn run(ctx: &mut Context, st: &mut State) {
     let funcs: Vec<_> = st
         .funcs
         .iter()
-        .map(|(name, f)| (f.op, f.exts.params.clone(), trace.then(|| name.clone())))
+        .map(|(name, f)| {
+            let sret_sz = if f.exts.sret_size > 0 {
+                f.exts.sret_size
+            } else {
+                f.sret_ty.map(|t| size_align(ctx, t).0).unwrap_or(0)
+            };
+            let sret_al = f.sret_ty.map(|t| size_align(ctx, t).1).unwrap_or(1);
+            (
+                f.op,
+                f.exts.params.clone(),
+                sret_sz,
+                sret_al,
+                trace.then(|| name.clone()),
+            )
+        })
         .collect();
-    for (f, params, name) in funcs {
+    for (f, params, sret_size, sret_align, name) in funcs {
         if !opt_body(ctx, st, f) {
             continue;
         }
@@ -2561,7 +2749,17 @@ pub fn run(ctx: &mut Context, st: &mut State) {
                 {
                     continue;
                 }
-                n += try_forward(ctx, st, f, &mut dom, &mut pin, &sret_args, op) as usize;
+                n += try_forward_sret(
+                    ctx,
+                    st,
+                    f,
+                    &mut dom,
+                    &mut pin,
+                    &sret_args,
+                    sret_size,
+                    sret_align,
+                    op,
+                ) as usize;
             }
         }
     }
@@ -3290,6 +3488,57 @@ mod tests {
         assert!(!na_forward(&body, false, 8, true));
         assert!(!na_forward(&body, true, 8, false));
         assert!(!na_forward(&body, true, 4, true));
+    }
+
+    /// Forwarding into an aligned constant-offset GEP of `sret` (`gep(sret, 8)`):
+    /// succeeds when within bounds and alignment, even across a may-unwind call
+    /// (sret is dead on unwind), and refuses when misaligned (`#[repr(packed)]`)
+    /// or out of bounds.
+    #[test]
+    fn sret_gep_dst_forwarded_and_checked() {
+        let run_case = |gep_off: i32, sret_size: u64, sret_align: u64, tmp_align: u64| {
+            let input = format!(
+                r#"
+        builtin.module @m {{
+        ^block_0_0():
+          llvm.func @t: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [] {{
+          ^entry(p: llvm.ptr (0)):
+            eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            tmp = llvm.alloca [builtin.integer i8 x eight] : llvm.ptr (0);
+            v = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+            off = llvm.constant <builtin.integer <{gep_off}: i64>> : builtin.integer i64;
+            dst = llvm.gep <builtin.integer i8> (p, off)[OperandIdx(1)] : llvm.ptr (0);
+            llvm.store *tmp <- v;
+            c = llvm.call @g () : llvm.func <llvm.void () variadic = false>;
+            m = llvm.call_intrinsic @"llvm.memcpy" (dst, tmp, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+            llvm.return
+          }};
+          llvm.func @g: llvm.func <llvm.void () variadic = false> []
+        }}
+"#
+            );
+            let ctx = &mut Context::new();
+            let st = &mut State::default();
+            let (f, m) = fixture(&input, st, ctx);
+            let tmp = m.deref(ctx).get_operand(ctx, 1);
+            st.allocas.insert(tmp, (8, tmp_align));
+            let dst = m.deref(ctx).get_operand(ctx, 0);
+            if let Some(gep_op) = dst.defining_op() {
+                st.consts.insert(
+                    gep_op.deref(ctx).get_operand(ctx, 1),
+                    ConstVal::Bits(gep_off as u128),
+                );
+            }
+            let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head().unwrap();
+            let p = entry.deref(ctx).get_argument(ctx, 0);
+            try_forward_sret(ctx, st, f, &mut None, &mut None, &[p], sret_size, sret_align, m)
+        };
+        // Aligned + in-bounds (e.g. enum payload at sret + 8): forwarded even across may-unwind call.
+        assert!(run_case(8, 16, 8, 8));
+        // Misaligned offset (e.g. #[repr(packed)] at sret + 1 with tmp_align = 8): refused.
+        assert!(!run_case(1, 16, 8, 8));
+        // Out of sret bounds: refused.
+        assert!(!run_case(12, 16, 8, 4));
     }
 
     /// A call that may unwind between the redirected writer and the copy:

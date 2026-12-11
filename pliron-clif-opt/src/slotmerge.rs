@@ -1960,6 +1960,13 @@ fn run_impl(
     // re-initialized each trip, so its plain use window already suffices.
     let mut reads: Vec<Vec<Inst>> = vec![Vec::new(); nslots];
     let mut writes: Vec<Vec<Inst>> = vec![Vec::new(); nslots];
+    // Any slot that may be written by any store, call, atomic, or side-effect
+    // (including multi-slot pointer stores that `writes[s]` skips). A non-escaping
+    // slot with `!maybe_written[s]` has zero writes anywhere in the function, so
+    // any remaining loads read uninitialized enum-padding bytes (e.g. after
+    // `loadfwd`+`dse` eliminated the payload stores) and cannot contradict a
+    // lifetime marker.
+    let mut maybe_written: Vec<bool> = vec![false; nslots];
     let dbg = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::slotmerge", tracing::Level::DEBUG);
     let mut esc: Vec<(StackSlot, Inst)> = Vec::new();
@@ -2420,15 +2427,27 @@ fn run_impl(
                                         for &s in &ds {
                                             use_at(&mut iv, &mut uses, s, pos);
                                         }
-                                        // A mem* dst arg definitely writes
-                                        // its (single) pointee; other args
-                                        // may observe stale bytes.
-                                        if nokeep && k == 0 {
+                                        // A mem* dst arg or unaliased `sret` out-param
+                                        // definitely writes its (single) pointee without
+                                        // reading prior bytes; other args may observe
+                                        // stale bytes.
+                                        let sret_write = sret
+                                            && k == 0
+                                            && ds.len() == 1
+                                            && !cargs[1..].iter().any(|&oa| {
+                                                derived[func.dfg.resolve_aliases(oa)]
+                                                    .contains(&ds[0])
+                                            });
+                                        if (nokeep && k == 0) || sret_write {
+                                            for &s in &ds {
+                                                maybe_written[s.index()] = true;
+                                            }
                                             if let &[s] = ds.as_slice() {
                                                 writes[s.index()].push(i);
                                             }
                                         } else {
                                             for &s in &ds {
+                                                maybe_written[s.index()] = true;
                                                 reads[s.index()].push(i);
                                             }
                                         }
@@ -2474,11 +2493,30 @@ fn run_impl(
                                         }
                                     }
                                 }
-                                CallInfo::Indirect(_, cargs) => {
+                                CallInfo::Indirect(sig, cargs) => {
+                                    let sret = func.dfg.signatures[sig]
+                                        .params
+                                        .first()
+                                        .is_some_and(|p| {
+                                            p.purpose == ArgumentPurpose::StructReturn
+                                        });
                                     for (k, &a) in cargs.iter().enumerate() {
-                                        for &s in &derived[func.dfg.resolve_aliases(a)] {
+                                        let ds = derived[func.dfg.resolve_aliases(a)].clone();
+                                        let sret_write = sret
+                                            && k == 0
+                                            && ds.len() == 1
+                                            && !cargs[1..].iter().any(|&oa| {
+                                                derived[func.dfg.resolve_aliases(oa)]
+                                                    .contains(&ds[0])
+                                            });
+                                        for &s in &ds {
                                             use_at(&mut iv, &mut uses, s, pos);
-                                            reads[s.index()].push(i);
+                                            maybe_written[s.index()] = true;
+                                            if sret_write {
+                                                writes[s.index()].push(i);
+                                            } else {
+                                                reads[s.index()].push(i);
+                                            }
                                             if !nocap.contains_key(&(i, k as u32)) {
                                                 escape_deep!(contains, s, i);
                                             } else {
@@ -2546,6 +2584,7 @@ fn run_impl(
                                 writes[s.index()].push(i);
                             }
                             for &s in arg_slots(1) {
+                                maybe_written[s.index()] = true;
                                 use_at(&mut iv, &mut uses, s, pos);
                             }
                         }
@@ -2553,6 +2592,7 @@ fn run_impl(
                         Opcode::AtomicRmw | Opcode::AtomicCas => {
                             let dst: Vec<StackSlot> = arg_slots(0).to_vec();
                             for &s in &dst {
+                                maybe_written[s.index()] = true;
                                 use_at(&mut iv, &mut uses, s, pos);
                                 reads[s.index()].push(i);
                             }
@@ -2580,6 +2620,7 @@ fn run_impl(
                         _ => {
                             for k in 0..args.len() {
                                 for &s in arg_slots(k) {
+                                    maybe_written[s.index()] = true;
                                     use_at(&mut iv, &mut uses, s, pos);
                                     reads[s.index()].push(i);
                                     escape!(s, i);
@@ -2702,7 +2743,20 @@ fn run_impl(
         if crate::env_is("PLIRON_SM_KILLSLIDE", "1") {
             slide_kills(func, &ipos, &reads, &writes, &starts, &mut kills);
         }
-        let stale = stale_markers(func, &order, &bfirst, &ipos, &uses, &reads, &writes, &kills, edge_kills, &starts);
+        let mut stale = stale_markers(func, &order, &bfirst, &ipos, &uses, &reads, &writes, &kills, edge_kills, &starts);
+        for s in 0..nslots {
+            if stale[s]
+                && !maybe_written[s]
+                && !escaped[s]
+                && !esc_seen[s]
+                && reads[s].iter().all(|&i| {
+                    let op = func.dfg.insts[i].opcode();
+                    op.can_load() && !op.can_store() && !op.is_call()
+                })
+            {
+                stale[s] = false;
+            }
+        }
         let gone = |s: StackSlot| stale.get(s.index()).copied().unwrap_or(false);
         kills.retain(|k| !gone(k.0));
         ek_ok.retain(|k| k.2 == KILL_ALL || !gone(k.0));
@@ -4163,5 +4217,86 @@ mod tests {
         // Only sa + sb merge (1 merge); sleak and sstale remain escaped.
         assert_eq!(m, 1);
         assert_eq!(nonzero_slot_bytes(&func), (3, 72));
+    }
+
+    #[test]
+    fn unwritten_padding_slot_and_sret_call_merge_in_loop() {
+        use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, ExtFuncData, ExternalName, Signature};
+        use cranelift_codegen::isa::CallConv;
+
+        let mut func = Function::new();
+        func.signature = Signature::new(CallConv::SystemV);
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+
+        // Callee taking StructReturn out-param (write-only).
+        let mut sret_sig = Signature::new(CallConv::SystemV);
+        sret_sig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
+        let sr = func.import_signature(sret_sig);
+        let uref = func.declare_imported_user_function(cranelift_codegen::ir::UserExternalName::new(0, 0));
+        let ext = func.dfg.ext_funcs.push(ExtFuncData {
+            name: ExternalName::user(uref),
+            signature: sr,
+            colocated: false,
+            patchable: false,
+        });
+
+        let s_sret = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 136, 3));
+        let s_pad = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 136, 3));
+
+        let b0 = func.dfg.make_block();
+        let b1 = func.dfg.make_block();
+        let b2 = func.dfg.make_block();
+        let b3 = func.dfg.make_block();
+        for b in [b0, b1, b2, b3] {
+            func.layout.append_block(b);
+        }
+        let v_cond = func.dfg.append_block_param(b0, types::I64);
+        let v_dst = func.dfg.append_block_param(b0, types::I64);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+        let a_sret = cur.ins().stack_addr(types::I64, s_sret, 0);
+        let a_pad = cur.ins().stack_addr(types::I64, s_pad, 0);
+        cur.ins().jump(b1, &[]);
+
+        // Loop header -> body (b2) or post-loop (b3).
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
+        let c1 = cur.ins().icmp_imm(IntCC::NotEqual, v_cond, 0);
+        cur.ins().brif(c1, b2, &[], b3, &[]);
+
+        // Loop body: s_sret written by StructReturn call, read, then end-killed
+        // (no start marker). Loops back to b1: without the sret write-only rule,
+        // `stale_markers` flags the backedge end-kill -> call as stale.
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b2);
+        let _call = cur.ins().call(ext, &[a_sret]);
+        let ld1 = cur.ins().load(types::I64, MemFlagsData::new(), a_sret, 0);
+        let sret_end = cur.ins().store(MemFlagsData::new(), ld1, v_dst, 0);
+        cur.ins().jump(b1, &[]);
+
+        // Post-loop: s_pad has start + unwritten padding load + end (zero writes).
+        // Without the never-written guard, `stale_markers` flags start -> load.
+        let mut cur = FuncCursor::new(&mut func).at_bottom(b3);
+        let pad_start = cur.ins().iconst(types::I64, 1);
+        let ld_pad = cur.ins().load(types::I64, MemFlagsData::new(), a_pad, 40);
+        let pad_end = cur.ins().store(MemFlagsData::new(), ld_pad, v_dst, 8);
+        cur.ins().return_(&[v_cond]);
+
+        let inst_of = |f: &Function, v: Value| f.dfg.value_def(v).unwrap_inst();
+        let lifetimes = vec![
+            (vec![s_sret], Some(sret_end), b2, false),
+            (vec![s_pad], Some(inst_of(&func, pad_start)), b3, true),
+            (vec![s_pad], Some(pad_end), b3, false),
+        ];
+        let m = run(
+            &mut func,
+            &FxHashMap::default(),
+            &lifetimes,
+            &FxHashMap::default(),
+            &crate::target::Target::host(),
+        );
+        // Both slots keep their markers and merge into one 136-byte slot.
+        assert_eq!(m, 1);
+        assert_eq!(nonzero_slot_bytes(&func), (1, 136));
     }
 }
