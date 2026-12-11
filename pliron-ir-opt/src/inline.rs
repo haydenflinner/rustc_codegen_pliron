@@ -180,6 +180,74 @@ const FOLD_USE: usize = 25;
 /// the actual is a local slot or a constant address: the inlined loads/stores
 /// become direct (SROA/`loadfwd`/`constload` material).
 const MEM_USE: usize = 20;
+/// Shape-aware caps for the use bonuses. The bonus models the few accesses
+/// whose addressing/slot traffic inlining can actually resolve; past a small
+/// per-arg count the remaining accesses are work either way, and an unbounded
+/// per-site sum lets memory-carried parser combinators buy thresholds LLVM
+/// never gives them (`PLIRON_INLINE_SHAPE`).
+const MEM_USE_ARG_CAP: u32 = 4;
+const FOLD_USE_ARG_CAP: u32 = 8;
+
+/// One bounded use bonus (`MEM_USE` or `FOLD_USE`): at most `arg_cap`
+/// credited uses per argument, and at most `site_cap` threshold units per
+/// callsite. The counts are already linear in the callee's parameter list.
+fn capped_use_save(
+    args: impl Iterator<Item = u32>,
+    weight: usize,
+    arg_cap: u32,
+    site_cap: usize,
+) -> usize {
+    args.map(|n| n.min(arg_cap) as usize)
+        .fold(0usize, |a, n| a.saturating_add(n.saturating_mul(weight)))
+        .min(site_cap)
+}
+
+/// Warm IR ops per warm call below which a call-carrying body looks like a
+/// parser combinator rather than a memory/compute loop. Measured shapes in
+/// the crate-size corpus: winnow/toml combinators sit at 70-116 ops/call,
+/// while hashbrown's `rehash_in_place` is 276 and miniz's `transfer` 349.
+const COMBINATOR_OPS_PER_CALL: usize = 160;
+
+/// The threshold multiplier a `#[inline]` callee earns at one site under
+/// `PLIRON_INLINE_SHAPE`. rustc's hint means "small or hot leaf": keep the
+/// full multiplier for leaf-ish bodies, sparse-call hot loops, and loop sites.
+/// Dense warm-call traffic with EH scaffolding — the parser/combinator
+/// shape — or a dense wide warm-call DAG at a plain non-loop site gets
+/// LLVM's much smaller hint band instead. `hint` remains the explicit
+/// ceiling, so `PLIRON_INLINE_HINT=2` still means no callee gets more than 2x.
+fn combinator_shape_parts(
+    nwarm: usize,
+    nwarm_ops: usize,
+    eh: bool,
+    in_loop: bool,
+) -> bool {
+    // Dense warm-call traffic is the parser/combinator shape: the body mostly
+    // forwards parser state between calls, so inlining one level only exposes
+    // another call-carrying body. Sparse calls in a large warm body are hot
+    // memory/compute work (hashbrown's rehash, miniz's `transfer`); reducing
+    // their hint leaves the loop body out of line and grows leaf-heavy crates.
+    let dense_calls =
+        nwarm > 0 && nwarm_ops < nwarm.saturating_mul(COMBINATOR_OPS_PER_CALL);
+    !in_loop && dense_calls && (eh || nwarm >= 6)
+}
+
+fn shaped_hint_parts(
+    hint: usize,
+    nwarm: usize,
+    nwarm_ops: usize,
+    eh: bool,
+    in_loop: bool,
+) -> usize {
+    if combinator_shape_parts(nwarm, nwarm_ops, eh, in_loop) {
+        hint.min(2)
+    } else {
+        hint
+    }
+}
+
+fn shaped_hint_mul(hint: usize, ci: &CInfo, in_loop: bool) -> usize {
+    shaped_hint_parts(hint, ci.nwarm, ci.nwarm_ops, ci.eh, in_loop)
+}
 /// `#[cold]` callees pollute the caller's hot layout: cost doubles.
 const COLD_W: usize = 2;
 /// Threshold cap (x the base limit) so the bonus terms can't grow without
@@ -1343,7 +1411,10 @@ fn callees(ctx: &Context, st: &State, sym: &str) -> Vec<String> {
 ///   `PLIRON_INLINE_LOOPCALLS` warm calls of its own, default 2: calls that
 ///   can run, not `#[cold]` or noreturn panics (`PLIRON_INLINE_WARMCALLS=0`
 ///   counts every call); brotli's `EvaluateNode` has 18 calls, one of them
-///   warm) — all capped at `MAX_T`x the base.
+///   warm) — all capped at `MAX_T`x the base. With `PLIRON_INLINE_SHAPE`,
+///   the `#[inline]` multiplier is shape-aware: sparse-call leaves and loop
+///   sites keep the full hint, while dense warm-call combinators use the
+///   smaller LLVM-like band and bounded fold/memory use credit.
 /// - `PLIRON_INLINE_GROWTH` (default `GROWTH_MULT`x the base) caps the
 ///   non-free ops one caller may absorb; `PLIRON_INLINE_CALLER_MAX` still
 ///   bounds total size. `small` disables every bonus and the budget.
@@ -1540,6 +1611,12 @@ pub fn run(
     let hint: usize = crate::env_get("PLIRON_INLINE_HINT")
         .and_then(|s| s.parse().ok())
         .unwrap_or(if small { 0 } else { 4 });
+    // `PLIRON_INLINE_SHAPE` (default on; `=0` off): shape-aware `#[inline]`
+    // hint multipliers and bounded FOLD_USE/MEM_USE credits.
+    // The two `=0` sub-switches bisect the hint and use-credit halves.
+    let shape = crate::env_is("PLIRON_INLINE_SHAPE", "1");
+    let shape_hint = shape && !crate::env_is("PLIRON_INLINE_SHAPEHINT", "0");
+    let shape_cap = shape && !crate::env_is("PLIRON_INLINE_SHAPECAP", "0");
     // Cap how many sites may inline one callee per run — a fat helper
     // cloned into every caller duplicates its body module-wide
     // (`PLIRON_INLINE_MAXDUP`; 0 = unbounded). `#[inline(always)]`
@@ -2262,8 +2339,19 @@ pub fn run(
                     {
                         t = t.max(limit.saturating_mul(fold));
                     }
+                    let in_loop = if (shape_hint && f.inline_hint) || shape_cap {
+                        loops
+                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                            .contains(&b)
+                    } else {
+                        false
+                    };
+                    let mut hint_mul = hint;
+                    if shape_hint && f.inline_hint {
+                        hint_mul = shaped_hint_mul(hint, ci, in_loop);
+                    }
                     if hint > 1 && f.inline_hint {
-                        t = t.max(limit.saturating_mul(hint));
+                        t = t.max(limit.saturating_mul(hint_mul));
                     }
                     // PGO: a callsite the profile proves runs is worth
                     // more code growth than a static guess.
@@ -2371,16 +2459,48 @@ pub fn run(
                             cost = ci.nwarm_ops.saturating_add(ci.nwarm.saturating_mul(call_w));
                         }
                         let mut save = 0usize;
-                        for (i, a) in args.iter().enumerate().filter(|_| !spec) {
-                            if const_arg(st, a) {
-                                save = save.saturating_add(
-                                    FOLD_USE * ci.fold.get(i).copied().unwrap_or(0) as usize,
-                                );
-                            }
-                            if const_arg(st, a) || st.allocas.contains(*a) {
-                                save = save.saturating_add(
-                                    MEM_USE * ci.mem.get(i).copied().unwrap_or(0) as usize,
-                                );
+                        // Cap the use credit at combinator-shaped non-loop
+                        // sites, whether or not rustc wrote `#[inline]`. Hot
+                        // leaf/memory bodies (tiny-skia's pipeline stages,
+                        // hashbrown's rehash, miniz's `transfer`) keep the
+                        // legacy credit: it models
+                        // real register/slot traffic there, and capping it
+                        // recreates the leaf-crate size regression the shape
+                        // split is meant to avoid.
+                        if shape_cap
+                            && !spec
+                            && combinator_shape_parts(ci.nwarm, ci.nwarm_ops, ci.eh, in_loop)
+                        {
+                            let fold_save = capped_use_save(
+                                args.iter().enumerate().filter_map(|(i, a)| {
+                                    const_arg(st, a).then(|| ci.fold.get(i).copied().unwrap_or(0))
+                                }),
+                                FOLD_USE,
+                                FOLD_USE_ARG_CAP,
+                                limit / 2,
+                            );
+                            let mem_save = capped_use_save(
+                                args.iter().enumerate().filter_map(|(i, a)| {
+                                    (const_arg(st, a) || st.allocas.contains(*a))
+                                        .then(|| ci.mem.get(i).copied().unwrap_or(0))
+                                }),
+                                MEM_USE,
+                                MEM_USE_ARG_CAP,
+                                limit / 2,
+                            );
+                            save = fold_save.saturating_add(mem_save);
+                        } else {
+                            for (i, a) in args.iter().enumerate().filter(|_| !spec) {
+                                if const_arg(st, a) {
+                                    save = save.saturating_add(
+                                        FOLD_USE * ci.fold.get(i).copied().unwrap_or(0) as usize,
+                                    );
+                                }
+                                if const_arg(st, a) || st.allocas.contains(*a) {
+                                    save = save.saturating_add(
+                                        MEM_USE * ci.mem.get(i).copied().unwrap_or(0) as usize,
+                                    );
+                                }
                             }
                         }
                         t = t.saturating_add(save);
@@ -4825,5 +4945,43 @@ mod coldkeep_tests {
         assert_eq!(super::GROWTH_MULT, 4);
         assert!(320 * super::GROWTH_MULT >= 1000);
         assert!(320 * super::GROWTH_MULT <= 1600);
+    }
+
+    #[test]
+    fn shaped_hint_keeps_leaves_and_loop_sites_generous() {
+        use super::shaped_hint_parts;
+        assert_eq!(shaped_hint_parts(4, 0, 0, false, false), 4);
+        assert_eq!(shaped_hint_parts(4, 6, 600, true, true), 4);
+        // Sparse warm calls in a large body are memory-loop work and keep
+        // the full hint even when EH scaffolding is present.
+        assert_eq!(shaped_hint_parts(4, 3, 828, true, false), 4);
+        assert_eq!(shaped_hint_parts(4, 1, 349, true, false), 4);
+        // Dense warm-call parser combinators drop to LLVM's hint band.
+        assert_eq!(shaped_hint_parts(4, 6, 682, true, false), 2);
+        assert_eq!(shaped_hint_parts(4, 14, 975, true, false), 2);
+        assert_eq!(shaped_hint_parts(4, 6, 600, false, false), 2);
+        assert_eq!(shaped_hint_parts(3, 6, 600, false, false), 2);
+        assert_eq!(shaped_hint_parts(1, 0, 0, false, false), 1);
+    }
+
+    #[test]
+    fn use_save_is_capped_per_arg_and_per_site() {
+        use super::{capped_use_save, FOLD_USE, FOLD_USE_ARG_CAP, MEM_USE, MEM_USE_ARG_CAP};
+        assert_eq!(
+            capped_use_save([100].into_iter(), MEM_USE, MEM_USE_ARG_CAP, usize::MAX),
+            4 * MEM_USE
+        );
+        assert_eq!(
+            capped_use_save([100].into_iter(), FOLD_USE, FOLD_USE_ARG_CAP, usize::MAX),
+            8 * FOLD_USE
+        );
+        assert_eq!(
+            capped_use_save([4, 4, 4, 4].into_iter(), MEM_USE, MEM_USE_ARG_CAP, 160),
+            160
+        );
+        assert_eq!(
+            capped_use_save([1, 2].into_iter(), MEM_USE, MEM_USE_ARG_CAP, usize::MAX),
+            3 * MEM_USE
+        );
     }
 }
