@@ -6821,6 +6821,13 @@ impl<I: VCodeInst> RegallocFunction for VCode<I> {
         self.abi.get_spillslot_size(regclass) as usize
     }
 
+    // PLIRON: x64's rsp-relative spill slots are cheapest nearest the bottom
+    // of the spill area; the same static frame-layout preference names that
+    // target. AArch64 keeps the fp-oriented high-slot pairing layout.
+    fn spillslots_prefer_low(&self) -> bool {
+        <I::ABIMachineSpec as ABIMachineSpec>::spills_first()
+    }
+
     fn allow_multiple_vreg_defs(&self) -> bool {
         // At least the s390x backend requires this, because the
         // `Loop` pseudo-instruction aggregates all Operands so pinned

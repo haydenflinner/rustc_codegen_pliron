@@ -17,12 +17,34 @@ use super::{
     SpillSlotIndex,
 };
 use crate::{
-    ion::data_structures::CodeRange, Allocation, Ctx, Edit, Function, FxHashMap, FxHashSet,
+    ion::data_structures::CodeRange, Allocation, Ctx, Edit, Function, FxHashMap, FxHashSet, Inst,
     InstPosition, RegClass, SpillSlot,
 };
 use alloc::vec;
 use alloc::vec::Vec;
 use smallvec::SmallVec;
+
+/// PLIRON (`PLIRON_RA2_SLOTLIVE`): sort and coalesce overlapping or
+/// adjoining live ranges, preserving holes. Slot sharing may use a hole,
+/// but never a point covered by one of these pieces.
+fn coalesce_ranges(l: &mut Vec<CodeRange>) {
+    if l.is_empty() {
+        return;
+    }
+    l.sort_unstable_by_key(|r| r.from);
+    let mut w = 0;
+    for i in 1..l.len() {
+        if l[i].from <= l[w].to {
+            if l[i].to > l[w].to {
+                l[w].to = l[i].to;
+            }
+        } else {
+            w += 1;
+            l[w] = l[i];
+        }
+    }
+    l.truncate(w + 1);
+}
 
 impl<'a, F: Function> Env<'a, F> {
     pub fn try_allocating_regs_for_spilled_bundles(&mut self) {
@@ -124,22 +146,7 @@ impl<'a, F: Function> Env<'a, F> {
             }
         }
         for l in out.iter_mut() {
-            if l.is_empty() {
-                continue;
-            }
-            l.sort_unstable_by_key(|r| r.from);
-            let mut w = 0;
-            for i in 1..l.len() {
-                if l[i].from <= l[w].to {
-                    if l[i].to > l[w].to {
-                        l[w].to = l[i].to;
-                    }
-                } else {
-                    w += 1;
-                    l[w] = l[i];
-                }
-            }
-            l.truncate(w + 1);
+            coalesce_ranges(l);
         }
         out
     }
@@ -261,6 +268,126 @@ impl<'a, F: Function> Env<'a, F> {
     }
 }
 
+/// PLIRON: first aligned `need`-word free range in `used`, bottom-up.
+fn first_fit(used: &[bool], need: usize, align: usize) -> Option<usize> {
+    let mut i = 0;
+    while i + need <= used.len() {
+        if i % align == 0 && used[i..i + need].iter().all(|&u| !u) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// PLIRON: apply a slot-word permutation everywhere a stack allocation
+/// appears. The caller must have validated every reference against `new_of`'s
+/// extent map first; a missing entry means "keep the old word" here only so an
+/// unpicked padding word is harmless.
+fn apply_slot_remap(ctx: &mut Ctx, new_of: &FxHashMap<u32, u32>) {
+    let remap = |a: &mut Allocation| {
+        if let Some(sl) = a.as_stack() {
+            if let Some(&ni) = new_of.get(&(sl.index() as u32)) {
+                *a = Allocation::stack(SpillSlot::new(ni as usize));
+            }
+        }
+    };
+    for (_, edit) in ctx.output.edits.iter_mut() {
+        let Edit::Move { from, to } = edit;
+        remap(from);
+        remap(to);
+    }
+    for a in ctx.output.allocs.iter_mut() {
+        remap(a);
+    }
+    for (_, _, _, a) in ctx.output.debug_locations.iter_mut() {
+        remap(a);
+    }
+    for sd in ctx.spillslots.iter_mut() {
+        remap(&mut sd.alloc);
+    }
+    for class in 0..3 {
+        for a in ctx.extra_spillslots_by_class[class].iter_mut() {
+            remap(a);
+        }
+    }
+}
+
+/// PLIRON: bottom-up placement of `(slot word, word size, hotness)` entries.
+/// Hottest first; equal-hot larger sizes first (less fragmentation), then the
+/// old word for determinism. The result is an injective relocation inside
+/// `[0, total)` respecting each slot's power-of-two size/alignment.
+fn bottom_up_hot_layout(
+    total: usize,
+    slots: &[(u32, u32, f32)],
+) -> Option<FxHashMap<u32, u32>> {
+    let mut order = slots.to_vec();
+    order.sort_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(core::cmp::Ordering::Equal)
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0))
+    });
+    let mut used = vec![false; total];
+    let mut new_of: FxHashMap<u32, u32> = FxHashMap::default();
+    for (slot, size, _) in order {
+        let size = size as usize;
+        let base = first_fit(&used, size, size)?;
+        new_of.insert(slot, base as u32);
+        for u in &mut used[base..base + size] {
+            *u = true;
+        }
+    }
+    Some(new_of)
+}
+
+/// PLIRON: on frameless rsp-relative x64 the low end of the spill area is the
+/// cheap end (`disp8` covers the first sixteen 8-byte words), unlike AArch64's
+/// fp-relative pairing window at the top. Rank every slot by frequency-weighted
+/// references — both inserted spill/reload edits and stack operands of real
+/// instructions — and pack the ranking bottom-up. This is a pure permutation,
+/// just like the pairing layout below.
+fn slot_hot_layout<F: Function>(func: &F, ctx: &mut Ctx, info: &FxHashMap<u32, (u32, u8)>) {
+    let mut hot: FxHashMap<u32, f32> = FxHashMap::default();
+    fn tally(
+        a: &Allocation,
+        info: &FxHashMap<u32, (u32, u8)>,
+        hot: &mut FxHashMap<u32, f32>,
+        weight: f32,
+    ) {
+        if let Some(sl) = a.as_stack() {
+            let s = sl.index() as u32;
+            if info.contains_key(&s) {
+                *hot.entry(s).or_insert(0.0) += weight;
+            }
+        }
+    }
+
+    for inst in 0..func.num_insts() {
+        let inst = Inst::new(inst);
+        let block = ctx.cfginfo.insn_block[inst.index()].index();
+        let weight = ctx.cfginfo.hot_bonus[block];
+        for a in ctx.output.inst_allocs(inst) {
+            tally(a, info, &mut hot, weight);
+        }
+    }
+    for (p, edit) in &ctx.output.edits {
+        let block = ctx.cfginfo.insn_block[p.inst().index()].index();
+        let weight = ctx.cfginfo.hot_bonus[block];
+        let Edit::Move { from, to } = edit;
+        tally(from, info, &mut hot, weight);
+        tally(to, info, &mut hot, weight);
+    }
+
+    let weighted: Vec<(u32, u32, f32)> = info
+        .iter()
+        .map(|(&slot, &(size, _))| (slot, size, hot.get(&slot).copied().unwrap_or(0.0)))
+        .collect();
+    if let Some(new_of) = bottom_up_hot_layout(ctx.output.num_spillslots, &weighted) {
+        apply_slot_remap(ctx, &new_of);
+    }
+}
+
 /// PLIRON (`PLIRON_RA2_SLOTPAIR=1`, opt-in): repack spill-slot word
 /// indices so that same-direction spill/reload edits emitted at the
 /// same program-point gap get adjacent slots, which lets ISA pair
@@ -323,6 +450,11 @@ pub fn slot_pair_layout<F: Function>(func: &F, ctx: &mut Ctx) {
             .iter()
             .all(|(_, _, _, a)| all_known(a))
     {
+        return;
+    }
+
+    if func.spillslots_prefer_low() {
+        slot_hot_layout(func, ctx, &info);
         return;
     }
 
@@ -454,16 +586,6 @@ pub fn slot_pair_layout<F: Function>(func: &F, ctx: &mut Ctx) {
     let total = ctx.output.num_spillslots;
     let mut used = vec![false; total];
     let mut new_of: FxHashMap<u32, u32> = FxHashMap::default();
-    let first_fit = |used: &[bool], need: usize, align: usize| -> Option<usize> {
-        let mut i = 0;
-        while i + need <= used.len() {
-            if i % align == 0 && used[i..i + need].iter().all(|&u| !u) {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    };
     let first_fit_top = |used: &[bool], need: usize, align: usize| -> Option<usize> {
         if need > used.len() {
             return None;
@@ -524,31 +646,92 @@ pub fn slot_pair_layout<F: Function>(func: &F, ctx: &mut Ctx) {
         }
     }
 
-    // Apply the permutation everywhere a stack allocation appears.
-    let remap = |a: &mut Allocation| {
-        if let Some(sl) = a.as_stack() {
-            if let Some(&ni) = new_of.get(&(sl.index() as u32)) {
-                *a = Allocation::stack(SpillSlot::new(ni as usize));
+    apply_slot_remap(ctx, &new_of);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placed(total: usize, slots: &[(u32, u32, f32)]) -> Vec<(u32, u32)> {
+        let map = bottom_up_hot_layout(total, slots).unwrap();
+        let mut got: Vec<(u32, u32)> = map.into_iter().collect();
+        got.sort_unstable();
+        got
+    }
+
+    #[test]
+    fn hot_slots_pack_bottom_up_by_weight() {
+        // Old words are irrelevant: the hottest slot gets word 0, then the
+        // next hottest, independently of allocation order.
+        let got = placed(
+            4,
+            &[(0, 1, 1.0), (1, 1, 100.0), (2, 1, 50.0), (3, 1, 0.0)],
+        );
+        assert_eq!(got, vec![(0, 2), (1, 0), (2, 1), (3, 3)]);
+    }
+
+    #[test]
+    fn multiword_slots_keep_alignment_without_blocking_hot_singles() {
+        // Two hot one-word spills take words 0 and 1; the colder two-word
+        // slot then takes the first aligned free pair at 2..3.
+        let got = placed(
+            8,
+            &[(0, 2, 1.0), (2, 1, 10.0), (3, 1, 9.0), (4, 1, 0.0)],
+        );
+        assert_eq!(got, vec![(0, 2), (2, 0), (3, 1), (4, 4)]);
+    }
+
+    #[test]
+    fn hot_layout_is_injective_and_in_range() {
+        let input: Vec<(u32, u32, f32)> = (0..12)
+            .map(|i| (i * 2, 2, (37 - i) as f32))
+            .collect();
+        let map = bottom_up_hot_layout(32, &input).unwrap();
+        let mut words = vec![false; 32];
+        for &(slot, size, _) in &input {
+            let base = map[&slot] as usize;
+            assert_eq!(base % size as usize, 0);
+            assert!(base + size as usize <= 32);
+            for w in base..base + size as usize {
+                assert!(!words[w], "word {} reused", w);
+                words[w] = true;
             }
         }
-    };
-    for (_, edit) in ctx.output.edits.iter_mut() {
-        let Edit::Move { from, to } = edit;
-        remap(from);
-        remap(to);
     }
-    for a in ctx.output.allocs.iter_mut() {
-        remap(a);
-    }
-    for (_, _, _, a) in ctx.output.debug_locations.iter_mut() {
-        remap(a);
-    }
-    for sd in ctx.spillslots.iter_mut() {
-        remap(&mut sd.alloc);
-    }
-    for class in 0..3 {
-        for a in ctx.extra_spillslots_by_class[class].iter_mut() {
-            remap(a);
+
+    fn lr(from: u32, to: u32) -> CodeRange {
+        CodeRange {
+            from: crate::ProgPoint::from_index(from),
+            to: crate::ProgPoint::from_index(to),
         }
     }
+
+    #[test]
+    fn slotlive_coalesces_overlap_but_preserves_holes() {
+        let mut rs = vec![lr(30, 40), lr(0, 10), lr(5, 15), lr(20, 25)];
+        coalesce_ranges(&mut rs);
+        let got: Vec<(u32, u32)> = rs.iter().map(|r| (r.from.to_index(), r.to.to_index())).collect();
+        assert_eq!(got, vec![(0, 15), (20, 25), (30, 40)]);
+    }
+
+    #[test]
+    fn slotlive_btree_admits_exact_holes_and_rejects_overlap() {
+        use alloc::collections::BTreeMap;
+        let pieces = [lr(0, 10), lr(20, 30)];
+        let mut bt: BTreeMap<LiveRangeKey, usize> = BTreeMap::new();
+        for (i, r) in pieces.iter().enumerate() {
+            assert!(bt.insert(LiveRangeKey::from_range(r), i).is_none());
+        }
+        // A range wholly in the hole fits; ranges touching either piece do not.
+        for r in [lr(10, 20), lr(12, 18)] {
+            assert!(!bt.contains_key(&LiveRangeKey::from_range(&r)));
+        }
+        for r in [lr(8, 12), lr(19, 21), lr(25, 35), lr(5, 25)] {
+            assert!(bt.contains_key(&LiveRangeKey::from_range(&r)));
+        }
+        // Endpoints are half-open: abutting occupants may share the slot.
+        assert!(!bt.contains_key(&LiveRangeKey::from_range(&lr(30, 35))));
+    }
+
 }

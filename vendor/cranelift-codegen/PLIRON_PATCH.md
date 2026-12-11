@@ -3435,3 +3435,19 @@ entries and is not in this bug class.
     loads use the same raw-width immediate forms, avoiding the signed
     narrow immediate extractors for values such as 255/65535. Regression:
     `pliron-clif-opt/tests/x64_cisc_memop.rs`.
+
+77. x64 spills-first frames without the 128-byte spill-area cap
+    (2026-12-11): `machinst/abi.rs` now places the spill area before
+    explicit stackslots whenever the target's `spills_first` hook is on,
+    there is at least one spill byte, and there is at least one explicit
+    stackslot byte. The old additional `spillslot_bytes <= 128 &&
+    stackslots_size > 128` condition inverted the worst high-pressure
+    frames: beyond sixteen spill words every spill moved above the locals
+    and into disp32 `%rsp` addressing. `stackslots_offset` remains rounded
+    up from the full spill area by the target stack-alignment mask, so
+    explicit-slot alignment and the existing x64 return-value `spill_base`
+    adjustment are unchanged. The matching regalloc2 hook implementation in
+    `machinst/vcode.rs` reports `spillslots_prefer_low` from
+    `I::ABIMachineSpec::spills_first()`; x64 is the only current true
+    implementation, so AArch64 keeps high/fp-oriented spill pairing.
+    Regression: `pliron-clif-opt/tests/x64_spill_layout.rs`.

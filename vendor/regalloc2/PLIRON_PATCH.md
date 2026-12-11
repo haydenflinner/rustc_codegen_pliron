@@ -768,3 +768,43 @@ hole. Because `any`-constrained uses migrate into the coverage's use
 list (and a use must attach to the one piece covering it), an entry
 that has one is no longer clustered at all; such uses break clusters
 anyway, so this only widens the break distance.
+
+## x64 bottom-up hot spill-slot layout + `PLIRON_RA2_SLOTLIVE` default (2026-12-11)
+
+`src/lib.rs` (`Function::spillslots_prefer_low`, `slotlive_on`),
+`src/ion/spill.rs` (`bottom_up_hot_layout`, `slot_hot_layout`),
+`src/ion/spillhoist.rs`: the slot-pairing repack now has a target-dependent
+low-end form. Cranelift answers the hook from the x64 `spills_first` frame
+policy; when it is set, every spill slot is weighted by the sum of
+`CFGInfo::hot_bonus` over the spill/reload edits and real instruction
+operands that reference it, then all slots are packed bottom-up from word 0
+(hottest first, power-of-two size/alignment preserved). This replaces the
+AArch64-oriented high-end chain placement only on targets that opt in;
+AArch64 keeps `first_fit_top` for `ldp`/`stp`. The permutation is validated
+against every stack reference (including multi-word and extra spill slots)
+before it is applied and is rewritten consistently in edits, operand
+allocations, debug locations and the internal spill-slot table.
+
+`PLIRON_RA2_SLOTLIVE` is now default-on (`=0` restores extent-only slot
+sharing). Its spillhoist interaction is guarded explicitly: when live-range
+sharing is active, a hoist candidate is rejected unless the exact occupant
+intervals of its slot contain no other spillset overlapping
+`After(def)..end-of-vreg` (multi-spillset or fragmented candidates are
+conservatively rejected, and the per-candidate interval scan is capped).
+This is stronger than the old disjoint-extent reasoning, which no longer
+proves that a hoisted store cannot clobber another value sharing the slot.
+`PLIRON_RA_CHECK=1 harness/rafuzz.py quick --jobs 2` with
+`PLIRON_RA2_SLOTLIVE=1`: pass (1500 seeds x 4 combinations plus regression
+seeds; the fresh worktree had no saved CLIF corpus).
+
+Measured on the x64 miniz_oxide+regex-automata spill bench (one CGU,
+release; baseline -> low-hot layout -> low-hot+SLOTLIVE): miniz `.text`
+95,546 -> 93,225 -> 93,289 B, rsp memory operands 4,801 -> 4,801 -> 4,812,
+disp32 operands 3,445 -> 2,724 -> 2,706; regex-automata `.text` 942,841 ->
+920,076 -> 915,721 B, rsp memory operands 45,195 -> 45,195 -> 45,354,
+disp32 operands 28,519 -> 21,333 -> 19,710. `compress_inner` distinct rsp
+homes 42 -> 42 -> 39 and disp32 169 -> 96 -> 94; PikeVM `search_imp`
+distinct homes 91 -> 91 -> 58 and disp32 2,051 -> 1,103 -> 1,065;
+BoundedBacktracker `search_imp` 41 -> 41 -> 35 and 679 -> 290 -> 249.
+Combined `.text` saving is 29,377 B (about 3 B per disp32 memory operand
+converted to disp8); the deterministic runtime checksum matches.
