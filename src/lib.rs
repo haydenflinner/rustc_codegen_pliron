@@ -36,6 +36,7 @@ mod consts;
 mod context;
 mod intrinsic;
 mod lto;
+mod lto_ir;
 mod simd;
 mod repart;
 mod target;
@@ -95,6 +96,8 @@ pub struct PlironModule {
     pub obj: Vec<u8>,
     pub ir: String,
     pub asm: String,
+    /// Postcard-encoded pre-iropt pliron IR for real cross-crate fat LTO.
+    pub lto_ir: Option<Vec<u8>>,
     /// `Some` while this module's finish work is queued in `cgupool`;
     /// `optimize` resolves it into `obj`/`ir`/`asm` on a worker thread.
     pub pending: Option<u32>,
@@ -762,7 +765,7 @@ pub(crate) use pt;
 fn finish_module(cx: &CodegenCx<'_>, name: &str) -> PlironModule {
     let cfg = cgupool::CrateCfg::new(cx.tcx);
     let (ctx, st) = (&mut *cx.pctx.borrow_mut(), &mut *cx.st.borrow_mut());
-    let ir = cgupool::finish_pre(ctx, st, cx.module, name, &cfg);
+    let (ir, lto_ir) = cgupool::finish_pre(ctx, st, cx.module, name, &cfg);
     let mut iropt = std::time::Duration::ZERO;
     if cfg.optimize {
         let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
@@ -783,11 +786,22 @@ fn finish_module(cx: &CodegenCx<'_>, name: &str) -> PlironModule {
         sess: cx.tcx.sess,
         prof: Arc::new(RustcProf(cx.tcx.sess.prof.clone())),
     };
-    let fin = cgupool::finish_b(lower::CtxSlot::Ref(ctx), st, cx.module, name, &cfg, &host, ir, iropt);
+    let fin = cgupool::finish_b(
+        lower::CtxSlot::Ref(ctx),
+        st,
+        cx.module,
+        name,
+        &cfg,
+        &host,
+        ir,
+        lto_ir,
+        iropt,
+    );
     PlironModule {
         obj: fin.obj,
         ir: fin.ir,
         asm: fin.asm,
+        lto_ir: fin.lto_ir,
         pending: None,
     }
 }
@@ -1536,6 +1550,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 obj: Vec::new(),
                 ir: String::new(),
                 asm: String::new(),
+                lto_ir: None,
                 pending: Some(pending),
             };
         }
@@ -1881,6 +1896,7 @@ fn module_codegen(
             obj: Vec::new(),
             ir: String::new(),
             asm: String::new(),
+            lto_ir: None,
             pending: Some(pending),
         }
     } else {
@@ -1963,13 +1979,18 @@ impl WriteBackendMethods for PlironCodegenBackend {
         cgcx: &CodegenContext,
         shared_emitter: &SharedEmitter,
         _tm_factory: TargetMachineFactoryFn<Self>,
-        // No internalization yet: every symbol stays as visible as it was
-        // in its own object, and the final link's dead-stripping prunes.
-        _exported_symbols_for_lto: &[String],
+        exported_symbols_for_lto: &[String],
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
-        lto::fat(sess, cgcx, shared_emitter, each_linked_rlib_for_lto, modules)
+        lto::fat(
+            sess,
+            cgcx,
+            shared_emitter,
+            exported_symbols_for_lto,
+            each_linked_rlib_for_lto,
+            modules,
+        )
     }
 
     // r[impl par.facts.thin-claim]
@@ -2037,6 +2058,7 @@ impl WriteBackendMethods for PlironCodegenBackend {
         module.module_llvm.obj = fin.obj;
         module.module_llvm.ir = fin.ir;
         module.module_llvm.asm = fin.asm;
+        module.module_llvm.lto_ir = fin.lto_ir;
     }
 
     fn optimize_and_codegen_thin(
@@ -2053,12 +2075,12 @@ impl WriteBackendMethods for PlironCodegenBackend {
         };
         let module = if let Some(key) = pending_key(data) {
             let fin = cgupool::finish_held(key, true, prof, shared_emitter);
-            PlironModule { obj: fin.obj, ir: fin.ir, asm: fin.asm, pending: None }
+            PlironModule { obj: fin.obj, ir: fin.ir, asm: fin.asm, lto_ir: fin.lto_ir, pending: None }
         } else {
             // Finished outright (not a pool participant): its object.
             let p = lto::LtoPayload::decode(data).expect("thin-local module payload");
             let obj = p.objects.into_iter().next().map(|o| o.bytes).unwrap_or_default();
-            PlironModule { obj, ir: String::new(), asm: String::new(), pending: None }
+            PlironModule { obj, ir: String::new(), asm: String::new(), lto_ir: p.ir, pending: None }
         };
         if pliron_cfg::env_set("PLIRON_THIN_DEBUG") {
             eprintln!("thin: {} held={} obj={}B", thin.name(), pending_key(data).is_some(), module.obj.len());
@@ -2085,6 +2107,7 @@ impl WriteBackendMethods for PlironCodegenBackend {
             module.module_llvm.obj = fin.obj;
             module.module_llvm.ir = fin.ir;
             module.module_llvm.asm = fin.asm;
+            module.module_llvm.lto_ir = fin.lto_ir;
         }
         let emit_obj = config.emit_obj != EmitObj::None;
         if emit_obj {
@@ -2106,12 +2129,15 @@ impl WriteBackendMethods for PlironCodegenBackend {
             b.extend(key.to_le_bytes());
             return PlironBuffer(b);
         }
-        // Pre-LTO module files (incremental + -Clto): the object by value.
+        // Pre-LTO module files (incremental + -Clto): the object by value + IR.
         PlironBuffer(
-            lto::LtoPayload::new(vec![lto::LtoObject {
-                name: String::new(),
-                bytes: module.obj,
-            }])
+            lto::LtoPayload::with_ir(
+                vec![lto::LtoObject {
+                    name: String::new(),
+                    bytes: module.obj,
+                }],
+                module.lto_ir,
+            )
             .encode(),
         )
     }

@@ -2330,6 +2330,36 @@ t_lto() {
   $r -O -Clto --crate-type staticlib $d/slib.rs $ext -o $d/libslib.a &&
     cc $d/cmain.c $d/libslib.a -lpthread -ldl -lm -o $d/cmain &&
     [[ "$($d/cmain 2>/dev/null | tail -1)" == "278 266" ]] || { echo "lto: staticlib leg failed" >&2; return 1; }
+  # Real cross-crate IR-LTO verification: a non-#[inline] loop in crate `xc`
+  # is internalized, inlined across the crate boundary into `lto_fold`, and
+  # constant-folded down to zero calls under `-O -Clto`.
+  cat > $d/xc.rs <<'RS'
+pub fn cross_crate_loop_hash(mut x: u64, n: u32) -> u64 {
+    let mut i = 0u32;
+    let mut acc = 0x1234_5678u64;
+    while i < n {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        acc ^= x.rotate_left(17);
+        acc = acc.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        i += 1;
+    }
+    acc ^ x
+}
+RS
+  cat > $d/xmain.rs <<'RS'
+#[unsafe(no_mangle)]
+pub extern "C" fn lto_fold() -> u64 {
+    xc::cross_crate_loop_hash(42, 4)
+}
+fn main() { println!("{}", lto_fold()); }
+RS
+  $r -O --crate-type rlib --crate-name xc $d/xc.rs -o $d/libxc.rlib &&
+    $r -O -Clto --extern xc=$d/libxc.rlib $d/xmain.rs -o $d/xmain$exe &&
+    [[ "$($d/xmain$exe)" == "5168389895274775474" ]] ||
+    { echo "lto: cross-crate IR-LTO fold failed" >&2; return 1; }
+  if $llvmod -d --disassemble-symbols=lto_fold $d/xmain$exe 2>/dev/null | grep -qE "\b(call|callq|bl)\b"; then
+    echo "lto: lto_fold was not inlined across crate boundary" >&2; return 1
+  fi
 }
 
 # r[verify wasm.pipeline]

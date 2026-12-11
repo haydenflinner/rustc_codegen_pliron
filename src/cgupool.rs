@@ -85,6 +85,8 @@ pub(crate) struct CrateCfg {
     pub fmt: pgo::ObjFmt,
     /// Indirect-call promotion (`PLIRON_DEVIRT` in a profile build).
     pub icp: Option<crate::devirt::IcpCfg>,
+    /// Building with `-Clto` (fat LTO): keep serialized pre-iropt IR on `Finished`.
+    pub fat_lto: bool,
 }
 
 impl CrateCfg {
@@ -138,6 +140,48 @@ impl CrateCfg {
                 .contains(&rustc_span::Symbol::intern("sse4.2")),
             fmt,
             icp: crate::devirt::IcpCfg::new(tcx),
+            fat_lto: sess.lto() == rustc_session::config::Lto::Fat,
+        }
+    }
+
+    /// Construct a `CrateCfg` directly from a `Session` for the merged fat-LTO
+    /// module (which runs after `TyCtxt` is gone).
+    pub fn for_lto(sess: &Session, tailcalls: bool) -> Self {
+        let wasm = sess.target.arch == rustc_target::spec::Arch::Wasm32;
+        let optimize = sess.opts.optimize != OptLevel::No;
+        let unwind = sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind;
+        let binary_format = sess.target.options.binary_format;
+        let fmt = match binary_format {
+            rustc_target::spec::BinaryFormat::MachO => pgo::ObjFmt::MachO,
+            rustc_target::spec::BinaryFormat::Coff => pgo::ObjFmt::Coff,
+            rustc_target::spec::BinaryFormat::Wasm => pgo::ObjFmt::Wasm,
+            _ => pgo::ObjFmt::Elf,
+        };
+        let emit_ir = sess
+            .opts
+            .output_types
+            .contains_key(&rustc_session::config::OutputType::LlvmAssembly)
+            || env_set("PLIRON_DUMP");
+        CrateCfg {
+            optimize,
+            xfacts: false,
+            target: crate::target::of(sess),
+            unwind,
+            coff_eh: binary_format == rustc_target::spec::BinaryFormat::Coff && unwind,
+            emit_ir,
+            hot: false,
+            isa: if wasm {
+                None
+            } else {
+                Some(crate::build_isa(sess, tailcalls || env_set("PLIRON_TAILCALL")))
+            },
+            wasm_features: Vec::new(),
+            sse42: sess
+                .internal_target_features
+                .contains(&rustc_span::Symbol::intern("sse4.2")),
+            fmt,
+            icp: None,
+            fat_lto: false,
         }
     }
 }
@@ -170,6 +214,7 @@ pub(crate) struct Finished {
     pub obj: Vec<u8>,
     pub ir: String,
     pub asm: String,
+    pub lto_ir: Option<Vec<u8>>,
 }
 
 /// xfacts behavior at the merge point in [`iropt_head`].
@@ -201,6 +246,7 @@ struct Job {
     parts: Parts,
     step: Step,
     ir: String,
+    lto_ir: Option<Vec<u8>>,
     /// Stage-B wait set: participant ordinals this CGU must see
     /// published before adopting facts — the ords that own a symbol it
     /// declares without a body (see `Store::owners`). Under
@@ -556,6 +602,7 @@ pub(crate) fn submit(
         parts: Parts { ctx, st, module },
         step,
         ir: String::new(),
+        lto_ir: None,
         needs: Vec::new(),
         adopt_all: false,
         iropt: std::time::Duration::ZERO,
@@ -872,13 +919,15 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
         Step::A => {
             pliron_cfg::mark(&format!("stageA+ {} ord={}", job.name, job.ord));
             replicate_share(&mut job);
-            job.ir = finish_pre(
+            let (ir, lto_ir) = finish_pre(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
                 job.parts.module,
                 &job.name,
                 &job.cfg,
             );
+            job.ir = ir;
+            job.lto_ir = lto_ir;
             let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
             let _pgiro = prof.generic_activity("pliron_iropt");
             let t = std::time::Instant::now();
@@ -1013,6 +1062,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 &job.cfg,
                 &host,
                 job.ir,
+                job.lto_ir,
                 job.iropt,
             );
             pliron_cfg::mark(&format!("doneB {} ord={}", job.name, job.ord));
@@ -1020,13 +1070,15 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
         }
         Step::Whole => {
             replicate_share(&mut job);
-            job.ir = finish_pre(
+            let (ir, lto_ir) = finish_pre(
                 &mut job.parts.ctx,
                 &mut job.parts.st,
                 job.parts.module,
                 &job.name,
                 &job.cfg,
             );
+            job.ir = ir;
+            job.lto_ir = lto_ir;
             if job.cfg.optimize {
                 let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
                 let _pgiro = prof.generic_activity("pliron_iropt");
@@ -1058,6 +1110,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 &job.cfg,
                 &host,
                 job.ir,
+                job.lto_ir,
                 job.iropt,
             );
             RunOut::Done { key: job.key, out }
@@ -1182,7 +1235,16 @@ pub(crate) fn finish_pre(
     module: Ptr<Operation>,
     name: &str,
     cfg: &CrateCfg,
-) -> String {
+) -> (String, Option<Vec<u8>>) {
+    let lto_ir = if (st.lto_payload.is_some() || cfg.fat_lto) && pass_enabled("PLIRON_LTO_IR") {
+        let encoded = crate::lto_ir::encode_module(ctx, st, module);
+        if let (Some(bytes), Some(slot)) = (&encoded, st.lto_payload.as_mut()) {
+            *slot = crate::lto::embedded_payload_with_ir(bytes.clone());
+        }
+        encoded
+    } else {
+        None
+    };
     let ir = if cfg.emit_ir {
         print_ir(ctx, module)
     } else {
@@ -1293,7 +1355,7 @@ pub(crate) fn finish_pre(
             st.asm.push_str(&a);
         }
     }
-    ir
+    (ir, lto_ir)
 }
 
 /// IR-opt through the xfacts point. `facts` picks the merge mode; a
@@ -1814,6 +1876,7 @@ pub(crate) fn iropt_tail(
 
 /// Post-iropt: the `*iropt*` timing line, the `PLIRON_DUMP_OPT` print,
 /// then CLIF lowering (native object or wasm module).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_b(
     ctx: lower::CtxSlot<'_>,
     st: &mut State,
@@ -1822,6 +1885,7 @@ pub(crate) fn finish_b(
     cfg: &CrateCfg,
     host: &dyn lower::Host,
     ir: String,
+    lto_ir: Option<Vec<u8>>,
     iropt: std::time::Duration,
 ) -> Finished {
     pliron_cfg::trace("*iropt*", iropt.as_secs_f64() * 1e3, name);
@@ -1860,5 +1924,5 @@ pub(crate) fn finish_b(
         )
     };
     let asm = std::mem::take(&mut st.asm);
-    Finished { obj, ir, asm }
+    Finished { obj, ir, asm, lto_ir }
 }

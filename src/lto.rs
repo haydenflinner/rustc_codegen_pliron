@@ -29,13 +29,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
-use object::{Object as _, ObjectSection as _};
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use rustc_codegen_ssa::back::rmeta_link;
 use rustc_codegen_ssa::back::write::{CodegenContext, FatLtoInput, SharedEmitter};
 use rustc_codegen_ssa::{CompiledModule, ModuleKind};
+use rustc_hash::FxHashSet;
 use rustc_session::Session;
-use rustc_session::config::OutputType;
+use rustc_session::config::{OptLevel, OutputType};
 use rustc_target::spec::{Cc, LinkerFlavor, Lld};
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +50,7 @@ const MAGIC: &[u8; 8] = b"PLIRLTO\0";
 /// Bump on any change to [`LtoPayload`]'s layout: postcard is not
 /// self-describing, and cargo does not rebuild dependencies when only the
 /// backend dylib changed, so stale rlibs must be detected, not misread.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The per-module LTO "bitcode" of the pliron backend.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -58,6 +60,10 @@ pub struct LtoPayload {
     /// Native objects carried by value (`serialize_module`). Empty in an
     /// embedded section: the object holding the section is the code.
     pub objects: Vec<LtoObject>,
+    /// Postcard-encoded pre-iropt pliron LLVM-dialect module ([`crate::lto_ir::SerModule`])
+    /// for real cross-crate LTO. `None` when IR serialization is disabled or
+    /// the module uses a construct that stays native (e.g. `global_asm!`, `-g`).
+    pub ir: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -71,6 +77,15 @@ impl LtoPayload {
         LtoPayload {
             version: VERSION,
             objects,
+            ir: None,
+        }
+    }
+
+    pub fn with_ir(objects: Vec<LtoObject>, ir: Option<Vec<u8>>) -> Self {
+        LtoPayload {
+            version: VERSION,
+            objects,
+            ir,
         }
     }
 
@@ -100,6 +115,11 @@ pub fn embedded_payload() -> Vec<u8> {
     LtoPayload::new(Vec::new()).encode()
 }
 
+/// Embedded payload carrying serialized pre-iropt pliron IR for cross-crate LTO.
+pub fn embedded_payload_with_ir(ir: Vec<u8>) -> Vec<u8> {
+    LtoPayload::with_ir(Vec::new(), Some(ir)).encode()
+}
+
 /// The embedded payload of a native object, if it has a readable one. An
 /// unreadable one (another backend version's) is skipped: the object's
 /// own native code is always a valid input.
@@ -123,13 +143,39 @@ fn object_payload(obj: &[u8], what: &dyn std::fmt::Display) -> Result<Option<Lto
     }
 }
 
-/// `optimize_and_codegen_fat_lto`: one relocatable object holding the
-/// local modules and every LTO-participating upstream rlib's Rust objects.
+/// Collect undefined symbols referenced by a native object (e.g. stock `libstd`
+/// calling back into `main`, allocator shims, or panic hooks) so IR-LTO
+/// internalization never hides them.
+fn collect_native_undefs(obj: &[u8], out: &mut FxHashSet<String>) {
+    let Ok(f) = object::File::parse(obj) else {
+        return;
+    };
+    let macho = f.format() == object::BinaryFormat::MachO;
+    for sym in f.symbols() {
+        if sym.is_undefined()
+            && let Ok(name) = sym.name()
+            && !name.is_empty()
+        {
+            let clean = if macho {
+                name.strip_prefix('_').unwrap_or(name)
+            } else {
+                name
+            };
+            out.insert(clean.to_string());
+        }
+    }
+}
+
+/// `optimize_and_codegen_fat_lto`: merge all pliron-IR modules (local CGUs +
+/// pliron-compiled upstream rlibs) into one whole-program pliron module, run
+/// `pliron-ir-opt` + lowering once, and partial-link (`ld -r`) with any
+/// remaining non-pliron native objects (e.g. stock LLVM `libstd`).
 // r[impl native.lto.fat]
 pub fn fat(
     sess: &Session,
     cgcx: &CodegenContext,
     shared_emitter: &SharedEmitter,
+    exported_symbols_for_lto: &[String],
     each_linked_rlib_for_lto: &[PathBuf],
     modules: Vec<FatLtoInput<PlironCodegenBackend>>,
 ) -> CompiledModule {
@@ -170,14 +216,32 @@ pub fn fat(
         dcx.fatal(format!("creating {}: {e}", dir.display()));
     }
 
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut put = |stem: &str, bytes: &[u8]| {
-        // Index prefix: member names are unique per rlib, not globally.
-        let p = dir.join(format!("{}-{}", inputs.len(), file_name(stem)));
-        if let Err(e) = std::fs::write(&p, bytes) {
-            dcx.fatal(format!("writing {}: {e}", p.display()));
+    let ir_lto_on = pliron_cfg::pass_enabled("PLIRON_LTO_IR")
+        && sess.opts.debuginfo == rustc_session::config::DebugInfo::None;
+    let mut ser_mods: Vec<crate::lto_ir::SerModule> = Vec::new();
+    let mut native_objs: Vec<(String, Vec<u8>)> = Vec::new();
+
+    let try_take_ir = |label: &str,
+                       ir: Option<Vec<u8>>,
+                       fallback_obj: Vec<u8>,
+                       ser_mods: &mut Vec<crate::lto_ir::SerModule>,
+                       native_objs: &mut Vec<(String, Vec<u8>)>| {
+        if ir_lto_on
+            && let Some(ir_bytes) = ir
+        {
+            match crate::lto_ir::decode_module(&ir_bytes) {
+                Ok(m) => {
+                    ser_mods.push(m);
+                    return;
+                }
+                Err(e) => {
+                    if pliron_cfg::tracing_on() {
+                        tracing::warn!(target: "pliron::lto", "{label}: falling back to native obj: {e}");
+                    }
+                }
+            }
         }
-        inputs.push(p);
+        native_objs.push((label.to_string(), fallback_obj));
     };
 
     for m in modules {
@@ -186,8 +250,21 @@ pub fn fat(
                 if let Some(key) = m.module_llvm.pending.take() {
                     let fin = crate::cgupool::run_until(key, &sess.prof, shared_emitter);
                     m.module_llvm.obj = fin.obj;
+                    m.module_llvm.lto_ir = fin.lto_ir;
                 }
-                put(&format!("{}.o", m.name), &m.module_llvm.obj);
+                let ir = m.module_llvm.lto_ir.take().or_else(|| {
+                    object_payload(&m.module_llvm.obj, &m.name)
+                        .ok()
+                        .flatten()
+                        .and_then(|p| p.ir)
+                });
+                try_take_ir(
+                    &format!("{}.o", m.name),
+                    ir,
+                    m.module_llvm.obj,
+                    &mut ser_mods,
+                    &mut native_objs,
+                );
             }
             FatLtoInput::Serialized { name, bitcode_path } => {
                 let data = std::fs::read(&bitcode_path).unwrap_or_else(|e| {
@@ -196,8 +273,15 @@ pub fn fat(
                 let p = LtoPayload::decode(&data).unwrap_or_else(|e| {
                     dcx.fatal(format!("LTO input {}: {e}", bitcode_path.display()))
                 });
-                for o in p.objects {
-                    put(&format!("{name}{}.o", o.name), &o.bytes);
+                if ir_lto_on
+                    && let Some(ir_bytes) = p.ir
+                    && let Ok(sm) = crate::lto_ir::decode_module(&ir_bytes)
+                {
+                    ser_mods.push(sm);
+                } else {
+                    for o in p.objects {
+                        native_objs.push((format!("{name}{}.o", o.name), o.bytes));
+                    }
                 }
             }
         }
@@ -230,17 +314,90 @@ pub fn fat(
                 ));
             }
             let what = format!("{}({mname})", rlib.display());
-            match object_payload(bytes, &what) {
-                // Ours: the object holding the payload is the code (a
-                // future payload version adds IR to optimize instead).
-                Ok(Some(_)) => ours += 1,
-                // No payload: a native object from another backend (the
-                // LLVM-built std) or one built without embedded bitcode.
-                Ok(None) => {}
+            let ir = match object_payload(bytes, &what) {
+                Ok(Some(p)) => {
+                    ours += 1;
+                    p.ir
+                }
+                Ok(None) => None,
                 Err(e) => dcx.fatal(format!("{what}: {e}")),
-            }
-            put(&mname, bytes);
+            };
+            try_take_ir(&mname, ir, bytes.to_vec(), &mut ser_mods, &mut native_objs);
         }
+    }
+
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut put = |stem: &str, bytes: &[u8]| {
+        // Index prefix: member names are unique per rlib, not globally.
+        let p = dir.join(format!("{}-{}", inputs.len(), file_name(stem)));
+        if let Err(e) = std::fs::write(&p, bytes) {
+            dcx.fatal(format!("writing {}: {e}", p.display()));
+        }
+        inputs.push(p);
+    };
+
+    // Real cross-crate pliron-IR LTO: merge all decoded pliron modules into one
+    // whole-program module, optimize & lower once, then partial-link with any
+    // remaining native objects (stock LLVM libstd, asm-bearing modules, etc.).
+    if !ser_mods.is_empty() {
+        let exported: FxHashSet<String> = exported_symbols_for_lto.iter().cloned().collect();
+        let mut native_undefs: FxHashSet<String> = FxHashSet::default();
+        for (_, obj) in &native_objs {
+            collect_native_undefs(obj, &mut native_undefs);
+        }
+        let optimize = sess.opts.optimize != OptLevel::No;
+        let (mut ctx, module, mut st, any_tail_cc, summary) = crate::lto_ir::merge_modules(
+            &ser_mods,
+            &exported,
+            &native_undefs,
+            crate::target::of(sess),
+            optimize,
+        )
+        .unwrap_or_else(|e| dcx.fatal(format!("pliron IR LTO merge failed: {e}")));
+        drop(ser_mods);
+        if pliron_cfg::tracing_on() {
+            tracing::info!(target: "pliron::lto", "IR LTO {name}: {summary}");
+        }
+        if pliron_cfg::env_is("PLIRON_LTO_STATS", "1") {
+            eprintln!("pliron-lto {name}: {summary}, {} native objs", native_objs.len());
+        }
+        let cfg = crate::cgupool::CrateCfg::for_lto(sess, any_tail_cc);
+        let (ir_txt, _) = crate::cgupool::finish_pre(&mut ctx, &mut st, module, &name, &cfg);
+        let mut iropt_dur = std::time::Duration::ZERO;
+        if cfg.optimize {
+            let t = std::time::Instant::now();
+            crate::cgupool::iropt_head(
+                &mut ctx,
+                &mut st,
+                &sess.prof,
+                &name,
+                &cfg,
+                crate::cgupool::FactsMode::Skip,
+            );
+            crate::cgupool::iropt_tail(&mut ctx, &mut st, &sess.prof, &name, &cfg, None);
+            iropt_dur = t.elapsed();
+        }
+        let host = crate::RustcHost {
+            sess,
+            prof: Arc::new(crate::RustcProf(sess.prof.clone())),
+        };
+        let mut ctx_opt = Some(ctx);
+        let fin = crate::cgupool::finish_b(
+            crate::lower::CtxSlot::Own(&mut ctx_opt),
+            &mut st,
+            module,
+            &name,
+            &cfg,
+            &host,
+            ir_txt,
+            None,
+            iropt_dur,
+        );
+        put(&format!("{name}.pliron_lto.o"), &fin.obj);
+    }
+
+    for (stem, bytes) in &native_objs {
+        put(stem, bytes);
     }
     drop(put);
 
