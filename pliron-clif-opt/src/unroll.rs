@@ -24,11 +24,12 @@ const MAX_ITERS: usize = 32;
 
 fn max_iters() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
+    let v = *V.get_or_init(|| {
         crate::env_get("PLIRON_UNROLL_ITERS")
             .and_then(|v| v.parse().ok())
             .unwrap_or(MAX_ITERS)
-    })
+    });
+    v.min(ROUND_ITERS.with(|c| c.get()))
 }
 /// Cap on instructions emitted into the straight-line replacement block —
 /// the whole loop is gone, so the cost is pure code size. Must cover
@@ -57,8 +58,30 @@ const LATE_INSTS: usize = 256;
 const LATE_LOOPS: usize = 32;
 
 thread_local! {
-    /// `max_insts` for the round in progress (`run_opts`).
+    /// `max_insts` for the round in progress (`run_opts` / `run_late`).
     static ROUND_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// `max_iters` for the round in progress (`run_late`).
+    static ROUND_ITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Tight late pure-loop unroll (post-`mergechain`/pre-`egraph2`): unrolls
+/// small branchless constant-trip loops that only became branchless after
+/// `ifconv2` + `cmp3` + `mergechain` (e.g. `core::slice::binary_search` over
+/// static Unicode/lookup tables like `regex_syntax::is_word_character`).
+/// Capped at 16 iterations and 256 emitted insts, pure-only (no calls).
+pub fn run_late(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    loads: &FxHashSet<Value>,
+    derived: &VMap<Value>,
+    prof: &FxHashMap<Block, u64>,
+) -> usize {
+    ROUND_CAP.with(|c| c.set(LATE_INSTS));
+    ROUND_ITERS.with(|c| c.set(16));
+    let n = run_round(func, an, loads, derived, prof, false, true, MAX_LOOPS);
+    ROUND_CAP.with(|c| c.set(usize::MAX));
+    ROUND_ITERS.with(|c| c.set(usize::MAX));
+    n
 }
 
 pub fn run(
@@ -1252,6 +1275,44 @@ mod tests {
             &FxHashMap::default(),
         );
         assert_eq!(changed, 0);
+    }
+
+    /// `run_late` fully unrolls a branchless constant-size halving binary-search
+    /// loop (`size = 796; size -= size >> 1; while size >= 2`).
+    #[test]
+    fn late_unrolls_constant_binary_search() {
+        let src = "function %f(i64, i32) -> i64 {
+        block0(v0: i64, v1: i32):
+            v2 = iconst.i64 796
+            v3 = iconst.i64 0
+            jump block1(v2, v3)
+        block1(v4: i64, v5: i64):
+            v6 = iconst.i64 1
+            v7 = ushr v4, v6
+            v8 = iadd v5, v7
+            v9 = iconst.i64 3
+            v10 = ishl v8, v9
+            v11 = iadd v0, v10
+            v12 = load.i32 notrap v11
+            v13 = isub v4, v7
+            v14 = iconst.i64 2
+            v15 = icmp uge v13, v14
+            v16 = icmp ule v12, v1
+            v17 = select v16, v8, v5
+            brif v15, block1(v13, v17), block2(v17)
+        block2(v18: i64):
+            return v18
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let changed = run_late(
+            &mut func,
+            &mut an,
+            &FxHashSet::default(),
+            &VMap::default(),
+            &FxHashMap::default(),
+        );
+        assert_eq!(changed, 1);
     }
 }
 

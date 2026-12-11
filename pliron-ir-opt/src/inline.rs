@@ -2024,6 +2024,25 @@ pub fn run(
                     if always_only && !st.funcs[cs].always_inline {
                         continue;
                     }
+                    // Never inline a callee that requires target features the
+                    // caller lacks (matches LLVM's `areInlineCompatible`, prevents
+                    // leaking AVX2/SSSE3/etc. ops into baseline functions).
+                    if !crate::state::tf::inline_ok(
+                        st.funcs[&sym].target_features,
+                        st.funcs[cs].target_features,
+                    ) {
+                        pliron_cfg::remark!("inline", sym, cs; "reject (target_feature)");
+                        if verbose && pliron_cfg::tracing_on() {
+                            tracing::debug!(
+                                target: "pliron::inline",
+                                "inline {}: {sym} -> {cs}: reject (target_feature caller={:#x} callee={:#x})",
+                                st.cgu,
+                                st.funcs[&sym].target_features,
+                                st.funcs[cs].target_features,
+                            );
+                        }
+                        continue;
+                    }
                     if !infos.contains_key(cs) {
                         let ti = std::time::Instant::now();
                         infos.insert(
@@ -2599,7 +2618,27 @@ pub fn run(
                         && !hot_site
                         && !lean
                         && !f.always_inline
-                        && grown + sn > growth
+                        && grown + sn
+                            > if ci.nwarm == 0
+                                && !f.cold
+                                && ci.n <= limit
+                                && ((f.inline_hint
+                                    && ci.n <= 200
+                                    && ci.op
+                                        .deref(ctx)
+                                        .get_region(ctx, 0)
+                                        .deref(ctx)
+                                        .iter(ctx)
+                                        .nth(1)
+                                        .is_none())
+                                    || loops
+                                        .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                        .contains(&b))
+                            {
+                                growth.saturating_mul(4)
+                            } else {
+                                growth
+                            }
                     {
                         "reject (growth)"
                     } else if wasm_growth > 0
@@ -3092,6 +3131,8 @@ fn left_stats(
                     "preemptible"
                 } else if cs == sym {
                     "self"
+                } else if !crate::state::tf::inline_ok(f.target_features, g.target_features) {
+                    "target_feature"
                 } else if let Some(ci) = infos
                     .entry(cs.clone())
                     .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false))

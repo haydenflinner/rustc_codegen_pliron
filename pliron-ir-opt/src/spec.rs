@@ -199,6 +199,7 @@ mod tests {
                     ret_nonnull: 0,
                     nparams: 1,
                     tail_cc: false,
+                    target_features: 0,
                 },
             );
             // `llvm.constant` args become `st.consts` entries; `live` and
@@ -291,6 +292,7 @@ mod tests {
                     ret_nonnull: 0,
                     nparams: 1,
                     tail_cc: false,
+                    target_features: 0,
                 },
             );
             // `llvm.constant` args become `st.consts` entries; `live` and

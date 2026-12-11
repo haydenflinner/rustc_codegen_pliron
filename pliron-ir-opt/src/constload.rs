@@ -5,13 +5,22 @@
 
 use cranelift_module::Linkage;
 use pliron::{
+    builtin::{
+        attributes::StringAttr,
+        types::{IntegerType, Signedness},
+    },
     context::{Context, Ptr},
     linked_list::ContainsLinkedList,
+    op::Op,
     operation::Operation,
     r#type::{TypeHandle, Typed},
     value::Value,
 };
-use pliron_llvm::ops::{GetElementPtrOp, LoadOp};
+use pliron_llvm::{
+    op_interfaces::AlignableOpInterface,
+    ops::{CallIntrinsicOp, GetElementPtrOp, LoadOp, StoreOp},
+    types::{FuncType, VoidType},
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::opt_body;
@@ -244,7 +253,103 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
         .flat_map(|b| b.deref(ctx).iter(ctx).collect::<Vec<_>>())
         .collect();
     for op in ops {
-        if !Operation::is_op::<LoadOp>(op, ctx) || st.volatile.contains(op) {
+        if st.volatile.contains(op) {
+            continue;
+        }
+        // Fold `llvm.memcpy(dst, @const_global + off, n)` when the source
+        // bytes are all known and reloc-free: 1/2/4/8-byte copies become
+        // constant stores (align 1), larger uniform copies (e.g. zero-init
+        // `[CONST; N]` arrays like `tiny-skia`'s `TRANSPARENT`) become
+        // `llvm.memset` so SROA/loadfwd/SLP see the constants instead of
+        // repeated GOT loads.
+        if st.intrinsics.get(op).map(|s| s.as_str()) == Some("llvm.memcpy") {
+            let (dst, src, len_v) = {
+                let o = op.deref(ctx);
+                (o.get_operand(ctx, 0), o.get_operand(ctx, 1), o.get_operand(ctx, 2))
+            };
+            let Some(len) = crate::sroa::const_int(ctx, st, len_v)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+            else {
+                continue;
+            };
+            let Some((sym, off)) = sym_off(ctx, st, src) else {
+                continue;
+            };
+            let Some(off_u) = usize::try_from(off).ok() else {
+                continue;
+            };
+            let img = images.0.entry(sym.clone()).or_insert_with(|| {
+                let g = st.globals.get(&sym)?;
+                if g.mutable || g.tls || matches!(g.linkage, Linkage::Import | Linkage::Preemptible)
+                {
+                    return None;
+                }
+                let mut img = Image::default();
+                image(ctx, st, g.init?, &mut img)?;
+                Some(img)
+            });
+            let Some(img) = img.as_ref() else { continue };
+            let Some(bytes) = img.bytes.get(off_u..off_u.saturating_add(len)) else {
+                continue;
+            };
+            if img.relocs.keys().any(|&k| k >= off_u && k < off_u + len) {
+                continue;
+            }
+            if bytes.iter().any(|b| b.is_none()) {
+                continue;
+            }
+            if matches!(len, 1 | 2 | 4 | 8) {
+                if !crate::bisect_in("constload", "") {
+                    continue;
+                }
+                let mut buf = [0u8; 16];
+                for (i, b) in bytes.iter().enumerate() {
+                    buf[i] = b.unwrap();
+                }
+                let bits = u128::from_le_bytes(buf);
+                let ity: TypeHandle =
+                    IntegerType::get(ctx, (len * 8) as u32, Signedness::Signless).into();
+                let k = mk_const(ctx, st, ity, ConstVal::Bits(bits));
+                let st_op = StoreOp::new(ctx, k, dst);
+                st_op.set_alignment(ctx, 1);
+                st_op.get_operation().insert_before(ctx, op);
+                st.intrinsics.remove(op);
+                Operation::erase(op, ctx);
+                n += 1;
+                continue;
+            }
+            let first = bytes[0].unwrap();
+            if bytes.iter().all(|&b| b == Some(first)) {
+                if !crate::bisect_in("constload", "") {
+                    continue;
+                }
+                let i8_ty: TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
+                let val = mk_const(ctx, st, i8_ty, ConstVal::Bits(first as u128));
+                let void_ty: TypeHandle = VoidType::get(ctx).into();
+                let fty = FuncType::get(
+                    ctx,
+                    void_ty,
+                    vec![dst.get_type(ctx), i8_ty, len_v.get_type(ctx)],
+                    false,
+                );
+                let ms = CallIntrinsicOp::new(
+                    ctx,
+                    StringAttr::new("llvm.memset".to_string()),
+                    fty,
+                    vec![dst, val, len_v],
+                )
+                .get_operation();
+                ms.insert_before(ctx, op);
+                st.intrinsics.insert(ms, "llvm.memset".to_string());
+                st.intrinsics.remove(op);
+                Operation::erase(op, ctx);
+                n += 1;
+                continue;
+            }
+            continue;
+        }
+        if !Operation::is_op::<LoadOp>(op, ctx) {
             continue;
         }
         let Some((sym, off)) = sym_off(ctx, st, op.deref(ctx).get_operand(ctx, 0)) else {

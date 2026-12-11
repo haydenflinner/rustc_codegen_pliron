@@ -148,6 +148,7 @@ fn populate(ctx: &Context, m: Ptr<Operation>) -> pliron_ir_opt::state::State {
                 ret_nonnull: 0,
                 nparams: 1,
                 tail_cc: false,
+                target_features: 0,
             },
         );
     }

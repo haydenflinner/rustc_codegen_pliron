@@ -2534,6 +2534,26 @@ fn unroll_round(p: &mut Pipe, an: &mut Analysis, pure_only: bool) -> usize {
 // clean up after the early `unroll` run again on the straight-line
 // result: `loadfwd` (the per-element stores become values), `slotprom`,
 // `dse` and the `egraph`.
+fn s_unroll3(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = unroll::run_late(&mut p.clctx.func, an, p.nonnull, p.derived, p.prof);
+    if k > 0 {
+        if config().enabled("PLIRON_UNROLL_CLEANUP") {
+            jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+            let ucfg = ControlFlowGraph::with_function(&p.clctx.func);
+            for _ in 0..4 {
+                let p2 = jumpthread::remove_dead_params(&mut p.clctx.func, &ucfg)
+                    + jumpthread::fold_same_target_brifs(&mut p.clctx.func);
+                let i = jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+                if p2 + i == 0 {
+                    break;
+                }
+            }
+        }
+        p.dump("unroll3");
+    }
+    k
+}
+
 fn s_unroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Loops with a call or a `black_box` stay (`unroll::run_opts`).
     let mut k = unroll_round(p, an, true);
@@ -3355,6 +3375,28 @@ fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
 fn s_slp(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = slp::run(&mut p.clctx.func, an, p.noalias, p.simd, p.target.is_x64());
     p.dump("slp");
+    k
+}
+
+/// Post-`mergechain` store-seeded SLP pass: unrolled straight-line array ops
+/// (such as `u16x16` / `[T; 16]` pipelines) only land in a single block with
+/// forwarded constants after `loadfwd2` + `mergechain`. When SLP packs any
+/// stores here, immediately run `loadfwd` + `dse` so temporary stack copies
+/// disappear before `egraph2`.
+fn s_slp2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = slp::run_stores(&mut p.clctx.func, an, p.noalias, p.simd, p.target.is_x64());
+    if k > 0 {
+        p.dump("slp2");
+        an.invalidate(&p.clctx.func);
+        let f = s_loadfwd2(p, an);
+        if f > 0 {
+            an.invalidate(&p.clctx.func);
+        }
+        let d = s_dse2(p, an);
+        if d > 0 {
+            an.invalidate(&p.clctx.func);
+        }
+    }
     k
 }
 
@@ -6098,6 +6140,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // jtround so the edge constants thread.
         step("cmp3", "cmp3", Gate::OptIn("PLIRON_CMP3"), s_cmp3).needs(shape::TESTC),
         step("mergechain", "", Gate::Env("PLIRON_LATESPEC"), s_mergechain).needs(shape::MULTI),
+        cstep("slp2", "slp", Gate::Flag(FlagId::Slp), s_slp2)
+            .needs(shape::SLP)
+            .creates_all(),
         // Short-circuit `&&`/`||` block pairs collapse to one `brif` on
         // `band`/`bor` of the conditions — the flag-chained form aarch64
         // `ccmp` lowering consumes. Before jtround so the merged band
@@ -6535,6 +6580,16 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // constants decide through the body, once the late steps made those
         // constants (foldhash's `sponge_len` joins after `wide128b`).
         step("mergethread2", "", Gate::OptIn("PLIRON_MERGETHREAD2"), s_mergethread2).needs(shape::CONDBR),
+        // Tight late pure-loop unroll for loops that became branchless in
+        // `ifconv2`/`cmp3`/`mergechain` (e.g. static `binary_search` tables).
+        step(
+            "unroll3",
+            "unroll",
+            Gate::All(&[JT, Gate::Env("PLIRON_UNROLL"), Gate::OptIn("PLIRON_UNROLL2")]),
+            s_unroll3,
+        )
+        .needs(shape::LOOPS)
+        .creates_all(),
         Step {
             name: "egraph2",
             bisect: Some("egraph2"),

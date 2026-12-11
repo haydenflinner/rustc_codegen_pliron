@@ -1,0 +1,170 @@
+// Per-function #[target_feature] ISA propagation, inline-guard safety, and
+// native x86-64 / portable SIMD intrinsic lowering. Prints deterministic
+// checksums that must match stock LLVM on every target.
+#![feature(portable_simd)]
+use std::hint::black_box;
+use std::simd::num::{SimdFloat, SimdInt, SimdUint};
+use std::simd::prelude::*;
+use std::simd::StdFloat;
+
+#[inline(never)]
+fn portable_ops(
+    a: f32x4,
+    b: f32x4,
+    c: f64x2,
+    d: f64x2,
+    u8a: u8x16,
+    u8b: u8x16,
+    i16a: i16x8,
+    i16b: i16x8,
+) -> u64 {
+    let mut h = 0u64;
+    for v in [
+        a.abs(),
+        a.abs().sqrt(),
+        a.floor(),
+        a.ceil(),
+        a.trunc(),
+        a.round_ties_even(),
+        -b,
+    ] {
+        for x in v.to_array() {
+            h = h.rotate_left(7) ^ x.to_bits() as u64;
+        }
+    }
+    for v in [c.abs(), c.abs().sqrt(), c.floor(), c.ceil(), c.trunc(), -d] {
+        for x in v.to_array() {
+            h = h.rotate_left(11) ^ x.to_bits();
+        }
+    }
+    for v in [
+        u8a.saturating_add(u8b),
+        u8a.saturating_sub(u8b),
+        u8a.simd_min(u8b),
+        u8a.simd_max(u8b),
+    ] {
+        for x in v.to_array() {
+            h = h.rotate_left(5) ^ x as u64;
+        }
+    }
+    for v in [
+        i16a.saturating_add(i16b),
+        i16a.saturating_sub(i16b),
+        i16a.simd_min(i16b),
+        i16a.simd_max(i16b),
+        -i16a,
+        i16a * i16b,
+    ] {
+        for x in v.to_array() {
+            h = h.rotate_left(9) ^ (x as u16 as u64);
+        }
+    }
+    h
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x64 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn sse2_ops(a: [f32; 4], b: [f32; 4], c: [i16; 8], d: [i16; 8]) -> u64 {
+        let va = _mm_loadu_ps(a.as_ptr());
+        let vb = _mm_loadu_ps(b.as_ptr());
+        let vmin = _mm_min_ps(va, vb);
+        let vmax = _mm_max_ps(va, vb);
+        let vcmplt = _mm_cmplt_ps(va, vb);
+        let vcmpneq = _mm_cmpneq_ps(va, vb);
+        let vcmpunord = _mm_cmpunord_ps(va, vb);
+        let vcmpord = _mm_cmpord_ps(va, vb);
+        let vtrunc = _mm_cvttps_epi32(va);
+        let vround = _mm_cvtps_epi32(va);
+
+        let vc = _mm_loadu_si128(c.as_ptr() as *const __m128i);
+        let vd = _mm_loadu_si128(d.as_ptr() as *const __m128i);
+        let vsll = _mm_slli_epi16::<3>(vc);
+        let vsrl = _mm_srli_epi16::<4>(vc);
+        let vsra = _mm_srai_epi16::<5>(vc);
+        let vpack_s = _mm_packs_epi16(vc, vd);
+        let vpack_u = _mm_packus_epi16(vc, vd);
+        let vmadd = _mm_madd_epi16(vc, vd);
+        let vsad = _mm_sad_epu8(vpack_u, vpack_s);
+
+        let mut out = [0u32; 4];
+        let mut h = 0u64;
+        for f in [vmin, vmax, vcmplt, vcmpneq, vcmpunord, vcmpord] {
+            _mm_storeu_ps(out.as_mut_ptr() as *mut f32, f);
+            for x in out {
+                h = h.rotate_left(7) ^ x as u64;
+            }
+        }
+        for iv in [vtrunc, vround, vsll, vsrl, vsra, vpack_s, vpack_u, vmadd, vsad] {
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, iv);
+            for x in out {
+                h = h.rotate_left(13) ^ x as u64;
+            }
+        }
+        h
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn ssse3_ops(a: [u8; 16], mask: [u8; 16]) -> u64 {
+        let va = _mm_loadu_si128(a.as_ptr() as *const __m128i);
+        let vm = _mm_loadu_si128(mask.as_ptr() as *const __m128i);
+        let shuf = _mm_shuffle_epi8(va, vm);
+        let maddubs = _mm_maddubs_epi16(va, vm);
+        let mut out = [0u64; 2];
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_xor_si128(shuf, maddubs));
+        out[0] ^ out[1].rotate_left(19)
+    }
+
+    #[target_feature(enable = "avx2,popcnt")]
+    pub unsafe fn avx2_ops(a: [u8; 32], mask: [u8; 32], x: u64) -> u64 {
+        let va = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
+        let vm = _mm256_loadu_si256(mask.as_ptr() as *const __m256i);
+        let shuf = _mm256_shuffle_epi8(va, vm);
+        let mut out = [0u64; 4];
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, shuf);
+        out[0] ^ out[1].rotate_left(7) ^ out[2].rotate_left(17) ^ out[3].rotate_left(29) ^ (x.count_ones() as u64)
+    }
+
+    // Must never inline avx2_ops into baseline caller.
+    #[inline(never)]
+    pub fn baseline_dispatch(run_avx2: bool, a: [u8; 32], m: [u8; 32], x: u64) -> u64 {
+        if run_avx2 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt") {
+            unsafe { avx2_ops(a, m, x) }
+        } else {
+            x.wrapping_mul(0x9e3779b97f4a7c15)
+        }
+    }
+}
+
+fn main() {
+    let a = black_box(f32x4::from_array([1.5, -2.5, 3.25, -0.5]));
+    let b = black_box(f32x4::from_array([2.0, -2.5, 1.0, 0.5]));
+    let c = black_box(f64x2::from_array([4.75, -9.25]));
+    let d = black_box(f64x2::from_array([1.5, 2.5]));
+    let u8a = black_box(u8x16::from_array([0, 1, 10, 200, 250, 255, 128, 127, 42, 99, 5, 6, 7, 8, 9, 10]));
+    let u8b = black_box(u8x16::from_array([1, 255, 20, 100, 10, 1, 128, 129, 42, 100, 250, 6, 8, 7, 1, 200]));
+    let i16a = black_box(i16x8::from_array([-32768, -100, -1, 0, 1, 100, 32767, 12345]));
+    let i16b = black_box(i16x8::from_array([-10, 200, -32768, 5, 32767, -50, 10, -20000]));
+    println!("{:016x}", portable_ops(a, b, c, d, u8a, u8b, i16a, i16b));
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let fa = black_box([1.5f32, -2.5, 0.0, f32::NAN]);
+        let fb = black_box([2.5f32, -2.5, -0.0, 1.0]);
+        let ia = black_box([-300i16, 0, 127, 128, 255, 256, 32767, -32768]);
+        let ib = black_box([10i16, -20, 30, -40, 50, -60, 70, -80]);
+        println!("{:016x}", unsafe { x64::sse2_ops(fa, fb, ia, ib) });
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            let sa = black_box([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            let sm = black_box([15, 0x80, 13, 12, 0xff, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+            println!("{:016x}", unsafe { x64::ssse3_ops(sa, sm) });
+        }
+        let a32 = black_box([1u8; 32]);
+        let m32 = black_box([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0x80,
+                             15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        println!("{:016x}", x64::baseline_dispatch(black_box(false), a32, m32, black_box(0xdead_beef_cafe_babe)));
+        println!("{:016x}", x64::baseline_dispatch(black_box(true), a32, m32, black_box(0xdead_beef_cafe_babe)));
+    }
+}

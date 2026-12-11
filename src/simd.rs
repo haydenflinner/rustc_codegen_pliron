@@ -84,6 +84,16 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         }
     }
 
+    /// Whether `ty` is a native vector whose total width is a multiple of 128 bits
+    /// (128/256/512 bits — excludes 64-bit vectors that x64 ISLE lacks).
+    fn native_128(&self, ty: TypeHandle) -> bool {
+        if !self.native(ty) {
+            return false;
+        }
+        let (sz, _) = crate::types::size_align(&self.cx.pctx.borrow(), ty);
+        sz >= 16 && sz.is_multiple_of(16)
+    }
+
     fn lane(&mut self, v: Value, i: u64) -> Value {
         let idx = self.const_i32(i as i32);
         self.extract_element(v, idx)
@@ -780,7 +790,11 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // Per-lane emulation of memchr's `vshrn_n_u16` (a shift
                 // then a narrowing cast) dominated serde_json's escape
                 // scan (`skip_to_escape`: 1,322 instructions vs LLVM's 181).
-                if self.native(ret) && !e.float && matches!(op, "shl" | "shr") && self.aarch64() {
+                if self.native(ret)
+                    && !e.float
+                    && matches!(op, "shl" | "shr")
+                    && (self.aarch64() || self.native_128(ret))
+                {
                     if let Some(k) = self.splat_lane(a(1)) {
                         let name = match (op, e.signed) {
                             ("shl", _) => "pliron.vshl",
@@ -801,12 +815,24 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 if self.native(ret) {
                     let (x, y) = (a(0), a(1));
+                    let eb = self.elem_bits(self.element_type(ret));
                     let r = match (op, e.float) {
                         ("add", false) => Some(self.add(x, y)),
                         ("sub", false) => Some(self.sub(x, y)),
+                        ("mul", false) if eb >= 16 && self.native_128(ret) => Some(self.mul(x, y)),
                         ("and", false) => Some(self.and(x, y)),
                         ("or", false) => Some(self.or(x, y)),
                         ("xor", false) => Some(self.xor(x, y)),
+                        ("min", false) if eb <= 32 && self.native_128(ret) => Some(self.intrinsic(
+                            if e.signed { "pliron.vsmin" } else { "pliron.vumin" },
+                            ret,
+                            &[x, y],
+                        )),
+                        ("max", false) if eb <= 32 && self.native_128(ret) => Some(self.intrinsic(
+                            if e.signed { "pliron.vsmax" } else { "pliron.vumax" },
+                            ret,
+                            &[x, y],
+                        )),
                         ("add", true) => Some(self.fadd(x, y)),
                         ("sub", true) => Some(self.fsub(x, y)),
                         ("mul", true) => Some(self.fmul(x, y)),
@@ -825,6 +851,18 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "saturating_add" | "saturating_sub" => {
+                if self.native_128(ret)
+                    && !e.float
+                    && matches!(self.elem_bits(self.element_type(ret)), 8 | 16)
+                {
+                    let name = match (base, e.signed) {
+                        ("saturating_add", true) => "pliron.vsadd_sat",
+                        ("saturating_add", false) => "pliron.vuadd_sat",
+                        ("saturating_sub", true) => "pliron.vssub_sat",
+                        _ => "pliron.vusub_sat",
+                    };
+                    return Some(self.intrinsic(name, ret, &[a(0), a(1)]));
+                }
                 let sym = if base == "saturating_add" {
                     "add"
                 } else {
@@ -841,6 +879,14 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "neg" => {
+                if self.native_128(ret) {
+                    if e.float {
+                        return Some(self.fneg(a(0)));
+                    } else {
+                        let z = self.const_null(ret);
+                        return Some(self.sub(z, a(0)));
+                    }
+                }
                 let xs = self.arg_lanes(&args[0]);
                 let out = xs
                     .into_iter()
@@ -855,6 +901,14 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     "round_ties_even" => "llvm.roundeven".to_string(),
                     o => format!("llvm.{o}"),
                 };
+                if self.native_128(ret)
+                    && matches!(
+                        base,
+                        "fabs" | "fsqrt" | "floor" | "ceil" | "trunc" | "round_ties_even"
+                    )
+                {
+                    return Some(self.intrinsic(&i, ret, &[a(0)]));
+                }
                 let et = self.element_type(ret);
                 let xs = self.arg_lanes(&args[0]);
                 let out = xs
@@ -1226,6 +1280,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         let a = |i: usize| args[i].immediate();
         match name {
             "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vpshufb", ret, &[a(0), a(1)]));
+                }
                 // out[i] = b[i] & 0x80 ? 0 : a[16 * (i / 16) + (b[i] & 15)]
                 let (n, _) = self.elem_of(ret_rty);
                 let one = rustc_abi::Align::ONE;
@@ -1345,6 +1402,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | "llvm.x86.avx.max.pd.256"
             | "llvm.x86.avx512.max.ps.512"
             | "llvm.x86.avx512.max.pd.512" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vfmax_x86", ret, &[a(0), a(1)]));
+                }
                 // maxps returns the second operand unless a > b (NaNs, +-0).
                 let (_n, _) = self.elem_of(ret_rty);
                 let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
@@ -1361,6 +1421,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | "llvm.x86.avx.min.pd.256"
             | "llvm.x86.avx512.min.ps.512"
             | "llvm.x86.avx512.min.pd.512" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vfmin_x86", ret, &[a(0), a(1)]));
+                }
                 // minps returns the second operand unless a < b (NaNs, +-0).
                 let (_n, _) = self.elem_of(ret_rty);
                 let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
@@ -1400,6 +1463,33 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // Predicates 16..31 only differ in signaling, so the low 4 bits suffice.
                 let imm = self.const_to_opt_u128(a(2), false)? as u8 & 0xf;
                 let pred = X86_CMP[imm as usize];
+                if self.native_128(ret) {
+                    let pstr = match pred {
+                        RealPredicateFalse => return Some(self.const_null(ret)),
+                        RealPredicateTrue => {
+                            let (n, _) = self.elem_of(ret_rty);
+                            let et = self.element_type(ret);
+                            let it = self.type_ix(if name.contains(".ps") { 32 } else { 64 });
+                            let ones = self.bitcast(self.const_int(it, -1), et);
+                            return Some(self.build_vec(ret, vec![ones; n as usize]));
+                        }
+                        RealOEQ => "eq",
+                        RealUNE => "ne",
+                        RealOLT => "lt",
+                        RealOLE => "le",
+                        RealOGT => "gt",
+                        RealOGE => "ge",
+                        RealUNO => "uno",
+                        RealORD => "ord",
+                        RealONE => "one",
+                        RealUEQ => "ueq",
+                        RealULT => "ult",
+                        RealULE => "ule",
+                        RealUGT => "ugt",
+                        RealUGE => "uge",
+                    };
+                    return Some(self.intrinsic(&format!("pliron.vcmp.{pstr}.f"), ret, &[a(0), a(1)]));
+                }
                 let (_n, _) = self.elem_of(ret_rty);
                 let et = self.element_type(ret);
                 let it = self.type_ix(if name.contains(".ps") { 32 } else { 64 });
@@ -1457,6 +1547,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vpmaddwd", ret, &[a(0), a(1)]));
+                }
                 let i32t = self.type_i32();
                 let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
                 let mut out = Vec::with_capacity(xs.len() / 2);
@@ -1472,6 +1565,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "llvm.x86.ssse3.pmadd.ub.sw.128" | "llvm.x86.avx2.pmadd.ub.sw" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vpmaddubsw", ret, &[a(0), a(1)]));
+                }
                 // Pairwise unsigned-byte * signed-byte, sum adjacent pairs,
                 // signed-saturate to i16 (Intel SDM PMADDUBSW/VPMADDUBSW).
                 let (i32t, i16t) = (self.type_i32(), self.type_i16());
@@ -1496,6 +1592,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vpsadbw", ret, &[a(0), a(1)]));
+                }
                 // Sum of 8 unsigned-byte absolute differences per 64-bit lane,
                 // zero-extended to i64 (Intel SDM PSADBW/VPSADBW).
                 let i64t = self.type_i64();
@@ -1545,6 +1644,14 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | "llvm.x86.avx2.packuswb"
             | "llvm.x86.sse41.packusdw"
             | "llvm.x86.avx2.packusdw" => {
+                if self.native_128(ret) {
+                    let op = if name.contains("packus") {
+                        "pliron.vunarrow"
+                    } else {
+                        "pliron.vsnarrow"
+                    };
+                    return Some(self.intrinsic(op, ret, &[a(0), a(1)]));
+                }
                 let is_wb = name.contains("wb");
                 let is_us = name.contains("packus");
                 let (in_ty, out_ty, lo, hi): (TypeHandle, TypeHandle, i64, i64) = if is_wb {
@@ -1676,6 +1783,64 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 };
                 let i64t = self.type_i64();
                 let is_imm = name.contains("pslli") || name.contains("psrli") || name.contains("psrai");
+                let is_ra = name.contains("psra");
+                let is_ll = name.contains("psll");
+                if self.native_128(ret) {
+                    let vop = if is_ra {
+                        "pliron.vshr.s"
+                    } else if is_ll {
+                        "pliron.vshl"
+                    } else {
+                        "pliron.vshr.u"
+                    };
+                    if is_imm
+                        && let Some(k) = self.const_to_opt_u128(a(1), false)
+                    {
+                        if k >= bits as u128 {
+                            return Some(if is_ra {
+                                let sh = self.const_i32((bits - 1) as i32);
+                                self.intrinsic(vop, ret, &[a(0), sh])
+                            } else {
+                                self.const_null(ret)
+                            });
+                        }
+                        let sh = self.const_i32(k as i32);
+                        return Some(self.intrinsic(vop, ret, &[a(0), sh]));
+                    }
+                    let cnt64 = if is_imm {
+                        self.zext(a(1), i64t)
+                    } else {
+                        let cs = self.arg_lanes(&args[1]);
+                        let n_lo = (64 / bits) as usize;
+                        let mut acc = self.const_int(i64t, 0);
+                        for (k, &lane) in cs.iter().take(n_lo).enumerate() {
+                            let w = if bits == 64 { lane } else { self.zext(lane, i64t) };
+                            let shifted = if k == 0 {
+                                w
+                            } else {
+                                let sh = self.const_int(i64t, (k as i64) * bits);
+                                self.shl(w, sh)
+                            };
+                            acc = self.or(acc, shifted);
+                        }
+                        acc
+                    };
+                    let oob = self.icmp(IntPredicate::IntUGE, cnt64, self.const_int(i64t, bits));
+                    let i32t = self.type_i32();
+                    if is_ra {
+                        let s64 = self.select(oob, self.const_int(i64t, bits - 1), cnt64);
+                        let sh = self.trunc(s64, i32t);
+                        return Some(self.intrinsic(vop, ret, &[a(0), sh]));
+                    } else {
+                        let m64 = self.and(cnt64, self.const_int(i64t, bits - 1));
+                        let sh = self.trunc(m64, i32t);
+                        let res = self.intrinsic(vop, ret, &[a(0), sh]);
+                        let in_range = self.not(oob);
+                        let keep = self.sext(in_range, et);
+                        let mask = self.intrinsic("pliron.vsplat", ret, &[keep]);
+                        return Some(self.and(res, mask));
+                    }
+                }
                 let cnt64 = if is_imm {
                     self.zext(a(1), i64t)
                 } else {
@@ -1749,12 +1914,21 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | "llvm.x86.avx.cvtt.ps2dq.256" => {
                 // Convert packed f32 -> i32 (round-to-nearest-even or truncate).
                 // Out-of-range or NaN lanes yield 0x8000_0000 (i32::MIN).
+                let trunc = name.contains("cvtt");
+                if self.native_128(ret) {
+                    let src = if trunc {
+                        a(0)
+                    } else {
+                        let ft = self.val_ty(a(0));
+                        self.intrinsic("llvm.roundeven", ft, &[a(0)])
+                    };
+                    return Some(self.intrinsic("pliron.vcvtt_s32", ret, &[src]));
+                }
                 let (f32t, i32t) = (self.type_f32(), self.type_i32());
                 let lo = self.bitcast(self.const_i32((-2147483648.0_f32).to_bits() as i32), f32t);
                 let hi = self.bitcast(self.const_i32(2147483648.0_f32.to_bits() as i32), f32t);
                 let zero = self.bitcast(self.const_i32(0), f32t);
                 let indef = self.const_i32(i32::MIN);
-                let trunc = name.contains("cvtt");
                 let xs = self.arg_lanes(&args[0]);
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs {

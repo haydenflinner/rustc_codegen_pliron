@@ -230,6 +230,7 @@ pub fn scan(ctx: &mut Context, module: Ptr<Operation>) -> State {
                     ret_nonnull: 0,
                     nparams,
                     tail_cc: false,
+                    target_features: 0,
                 },
             );
             st.ident_to_sym.insert(name.clone(), name.clone());

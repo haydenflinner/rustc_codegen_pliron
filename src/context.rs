@@ -222,6 +222,7 @@ impl<'tcx> CodegenCx<'tcx> {
                 ret_nonnull: 0,
                 nparams: 0,
                 tail_cc: false,
+                target_features: 0,
             },
         );
         op
@@ -289,15 +290,30 @@ impl<'tcx> CodegenCx<'tcx> {
 
     fn mark_attrs(&self, sym: &str, instance: Instance<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) {
         use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as F;
-        let cold = self
-            .tcx
-            .codegen_instance_attrs(instance.def)
-            .flags
-            .contains(F::COLD);
+        let attrs = self.tcx.codegen_instance_attrs(instance.def);
+        let cold = attrs.flags.contains(F::COLD);
+        let tf_bits = if attrs.target_features.is_empty() {
+            0
+        } else {
+            let mut fn_mask = 0u32;
+            for tf in &attrs.target_features {
+                fn_mask |= pliron_ir_opt::state::tf::mask_for_name(tf.name.as_str());
+            }
+            if fn_mask != 0 {
+                let mut crate_mask = 0u32;
+                for &s in &self.tcx.sess.internal_target_features {
+                    crate_mask |= pliron_ir_opt::state::tf::mask_for_name(s.as_str());
+                }
+                fn_mask & !(crate_mask & !pliron_ir_opt::state::tf::OTHER)
+            } else {
+                0
+            }
+        };
         if let Some(f) = self.st.borrow_mut().funcs.get_mut(sym) {
             f.cold |= cold;
             f.nounwind |= !fn_abi.can_unwind;
             f.tail_cc |= fn_abi.conv == rustc_abi::CanonAbi::RustTail;
+            f.target_features |= tf_bits;
             (f.frozen, f.noalias, f.nonnull, f.nparams) = frozen_params(fn_abi);
             f.ret_nonnull = ret_nonnull(fn_abi);
         }

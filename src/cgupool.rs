@@ -1200,6 +1200,7 @@ pub(crate) fn declare_fn_sym(
             ret_nonnull: 0,
             nparams: 0,
             tail_cc: false,
+            target_features: 0,
         },
     );
     op

@@ -1181,6 +1181,7 @@ mod tests {
                     ret_nonnull: 0,
                     nparams: 1,
                     tail_cc: false,
+                    target_features: 0,
                 },
             );
             // `llvm.constant` results -> st.consts entries.

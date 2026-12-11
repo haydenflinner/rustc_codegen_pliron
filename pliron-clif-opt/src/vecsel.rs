@@ -113,8 +113,7 @@ pub fn fminmax_num(
     }
 }
 
-/// `pliron.vcmp.<p>.f` predicate (`p` as `eq ne lt le gt ge`): LLVM `oeq une
-/// olt ole ogt oge`.
+/// `pliron.vcmp.<p>.f` predicate: ordered/unordered float compares.
 pub fn vcmp_float_cc(p: &str) -> FloatCC {
     match p {
         "eq" => FloatCC::Equal,
@@ -122,6 +121,15 @@ pub fn vcmp_float_cc(p: &str) -> FloatCC {
         "lt" => FloatCC::LessThan,
         "le" => FloatCC::LessThanOrEqual,
         "gt" => FloatCC::GreaterThan,
+        "ge" => FloatCC::GreaterThanOrEqual,
+        "uno" => FloatCC::Unordered,
+        "ord" => FloatCC::Ordered,
+        "one" => FloatCC::OrderedNotEqual,
+        "ueq" => FloatCC::UnorderedOrEqual,
+        "ult" => FloatCC::UnorderedOrLessThan,
+        "ule" => FloatCC::UnorderedOrLessThanOrEqual,
+        "ugt" => FloatCC::UnorderedOrGreaterThan,
+        "uge" => FloatCC::UnorderedOrGreaterThanOrEqual,
         _ => FloatCC::GreaterThanOrEqual,
     }
 }

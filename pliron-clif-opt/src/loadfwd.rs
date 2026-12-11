@@ -18,7 +18,7 @@ use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 
-const MAX_ENTRIES: usize = 64;
+const MAX_ENTRIES: usize = 512;
 const MAX_ITERS: usize = 32;
 
 /// A forwarded load's replacement: an available value, or a select of the
@@ -36,6 +36,12 @@ enum Fwd {
     /// extended to the load's result type when it differs (`uloadN`/
     /// `sloadN`, `signed` for the latter). Little-endian.
     Narrow { v: Value, shift: u32, mty: Type, signed: bool },
+    /// Constant bytes sliced out of an available `vconst` vector store
+    /// (e.g. `u16x16::splat(8)` spilled as `vconst` then read lane-by-lane).
+    Const { bits: u64, mty: Type, signed: bool },
+    /// Same-size vector value reinterpreted via a little-endian `bitcast`
+    /// (e.g. SLP `store.i16x8` forwarded to a memcpy `load.i64x2`).
+    Bitcast(Value),
     /// Re-read `rty`-typed `op` bytes from `(addr, offset)` — the
     /// covering store's value is itself a `load` and the source bytes
     /// are still available, so the stack round-trip is bypassed (LLVM
@@ -67,6 +73,96 @@ fn narrow_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Opt
                 .zip(o2.checked_add(i64::from(t2.bytes())))
                 .is_some_and(|(end, cov_end)| end <= cov_end))
         .then(|| (v, ((off - o2) * 8) as u32))
+    })
+}
+
+/// Extract the little-endian bytes of a compile-time constant vector value
+/// (`Vconst` or `Splat` of `Iconst`/`F32const`/`F64const`, peeling `Bitcast`).
+fn const_vec_bytes(func: &Function, v: Value) -> Option<([u8; 16], usize)> {
+    let mut cur = func.dfg.resolve_aliases(v);
+    for _ in 0..4 {
+        let d = func.dfg.value_def(cur).inst()?;
+        match func.dfg.insts[d] {
+            InstructionData::UnaryConst {
+                opcode: Opcode::Vconst,
+                constant_handle,
+            } => {
+                let data = func.dfg.constants.get(constant_handle).as_slice();
+                if data.len() > 16 {
+                    return None;
+                }
+                let mut out = [0u8; 16];
+                out[..data.len()].copy_from_slice(data);
+                return Some((out, data.len()));
+            }
+            InstructionData::Unary {
+                opcode: Opcode::Splat,
+                arg,
+            } => {
+                let vty = func.dfg.value_type(cur);
+                let vbytes = vty.bytes() as usize;
+                let lane = func.dfg.resolve_aliases(arg);
+                let lty = func.dfg.value_type(lane);
+                let esz = lty.bytes() as usize;
+                if vbytes > 16 || !matches!(esz, 1 | 2 | 4 | 8) || vbytes % esz != 0 {
+                    return None;
+                }
+                let ld = func.dfg.value_def(lane).inst()?;
+                let bits: u64 = match func.dfg.insts[ld] {
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } if lty.is_int() => imm.bits() as u64,
+                    InstructionData::UnaryIeee32 {
+                        opcode: Opcode::F32const,
+                        imm,
+                    } if lty == cranelift_codegen::ir::types::F32 => u64::from(imm.bits()),
+                    InstructionData::UnaryIeee64 {
+                        opcode: Opcode::F64const,
+                        imm,
+                    } if lty == cranelift_codegen::ir::types::F64 => imm.bits(),
+                    _ => return None,
+                };
+                let lb = bits.to_le_bytes();
+                let mut out = [0u8; 16];
+                for chunk in out[..vbytes].chunks_exact_mut(esz) {
+                    chunk.copy_from_slice(&lb[..esz]);
+                }
+                return Some((out, vbytes));
+            }
+            InstructionData::Unary {
+                opcode: Opcode::Bitcast,
+                arg,
+            } => {
+                cur = func.dfg.resolve_aliases(arg);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Little-endian constant bytes covering `[off, off + bytes)` of root `r`
+/// from an available `vconst` or `splat(const)` vector store.
+fn vconst_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Option<u64> {
+    if !matches!(bytes, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    av.iter().find_map(|(&(r2, o2, t2), &v)| {
+        if r2 != r || !t2.is_vector() || func.dfg.value_type(v) != t2 || o2 > off {
+            return None;
+        }
+        let end = off.checked_add(i64::from(bytes))?;
+        let cov_end = o2.checked_add(i64::from(t2.bytes()))?;
+        if end > cov_end {
+            return None;
+        }
+        let (data, len) = const_vec_bytes(func, v)?;
+        let start = usize::try_from(off - o2).ok()?;
+        let slice = data.get(..len)?.get(start..start + bytes as usize)?;
+        let mut buf = [0u8; 8];
+        buf[..bytes as usize].copy_from_slice(slice);
+        Some(u64::from_le_bytes(buf))
     })
 }
 
@@ -2217,6 +2313,28 @@ fn transfer(
                     if let Some(rw) = rw.as_deref_mut() {
                         rw.push((i, Fwd::V(v)));
                     }
+                } else if ty.is_vector()
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some(&v) = av.iter().find_map(|(&(r2, o2, t2), v)| {
+                        (r2 == r
+                            && o2 == off
+                            && t2.is_vector()
+                            && t2.bytes() == ty.bytes()
+                            && func.dfg.value_type(*v) == t2)
+                            .then_some(v)
+                    })
+                {
+                    rw.push((i, Fwd::Bitcast(v)));
+                    av.insert(loc, res);
+                } else if *NARROW
+                    && !ty.is_vector()
+                    && (ty.is_int() || ty == types::F32 || ty == types::F64)
+                    && ty.bits() <= 64
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some(bits) = vconst_src(func, av, r, off, ty.bytes())
+                {
+                    rw.push((i, Fwd::Const { bits, mty: ty, signed: false }));
+                    av.insert(loc, res);
                 } else if *NARROW
                     && *NARROWFIRST
                     && ty.is_int()
@@ -2241,10 +2359,24 @@ fn transfer(
                         copy_src(func, ps, na, nm, av, r2, o2, ty)
                     }
                 {
-                    rw.as_deref_mut().unwrap().push((
-                        i,
-                        Fwd::SrcLoad { op: Opcode::Load, addr, offset, rty: ty, flags },
-                    ));
+                    let (sr, so) = nm.pair(func, ps, na, addr).1;
+                    let soff = so.wrapping_add(i64::from(offset));
+                    if *NARROW
+                        && !ty.is_vector()
+                        && (ty.is_int() || ty == types::F32 || ty == types::F64)
+                        && ty.bits() <= 64
+                        && let Some(bits) = vconst_src(func, av, sr, soff, ty.bytes())
+                    {
+                        rw.as_deref_mut().unwrap().push((
+                            i,
+                            Fwd::Const { bits, mty: ty, signed: false },
+                        ));
+                    } else {
+                        rw.as_deref_mut().unwrap().push((
+                            i,
+                            Fwd::SrcLoad { op: Opcode::Load, addr, offset, rty: ty, flags },
+                        ));
+                    }
                     av.insert(loc, res);
                 } else if *NARROW
                     && !*NARROWFIRST
@@ -2287,7 +2419,9 @@ fn transfer(
                 let (r, o) = nm.pair(func, ps, na, arg).1;
                 let off = o.wrapping_add(i64::from(i32::from(offset)));
                 let hit = av.get(&(r, off, mty)).map(|&v| (v, 0)).or_else(|| narrow_src(func, av, r, off, mty.bytes()));
-                if let Some((v, shift)) = hit {
+                if let Some(bits) = vconst_src(func, av, r, off, mty.bytes()) {
+                    rw.as_deref_mut().unwrap().push((i, Fwd::Const { bits, mty, signed }));
+                } else if let Some((v, shift)) = hit {
                     rw.as_deref_mut().unwrap().push((i, Fwd::Narrow { v, shift, mty, signed }));
                 } else if *SRCCOPY
                     && let Some((addr, offset, flags)) = {
@@ -2479,7 +2613,8 @@ fn transfer(
                 for (l, v) in lin_keep {
                     av.insert(l, v);
                 }
-                if av.len() < MAX_ENTRIES {
+                let is_vconst_store = ty.is_vector() && const_vec_bytes(func, val).is_some();
+                if av.len() < MAX_ENTRIES || is_vconst_store {
                     av.insert((r, o, ty), val);
                     // A store through a scoped stop is also a store to the
                     // caller's name of that memory.
@@ -2985,6 +3120,32 @@ pub fn run_deref(
                     x = if signed { pos.ins().sextend(rty, x) } else { pos.ins().uextend(rty, x) };
                 }
                 x
+            }
+            Fwd::Bitcast(v) => {
+                let rty = func.dfg.value_type(r);
+                let mut pos = cranelift_codegen::cursor::FuncCursor::new(func).at_inst(i);
+                use cranelift_codegen::cursor::Cursor;
+                let mf = cranelift_codegen::ir::MemFlagsData::new()
+                    .with_endianness(cranelift_codegen::ir::Endianness::Little);
+                pos.ins().bitcast(rty, mf, v)
+            }
+            Fwd::Const { bits, mty, signed } => {
+                let rty = func.dfg.value_type(r);
+                let mut pos = cranelift_codegen::cursor::FuncCursor::new(func).at_inst(i);
+                use cranelift_codegen::cursor::Cursor;
+                if mty == types::F32 {
+                    pos.ins().f32const(f32::from_bits(bits as u32))
+                } else if mty == types::F64 {
+                    pos.ins().f64const(f64::from_bits(bits))
+                } else if rty == mty {
+                    pos.ins().iconst(mty, bits as i64)
+                } else if signed {
+                    let sh = 64 - mty.bits();
+                    let sext = ((bits as i64) << sh) >> sh;
+                    pos.ins().iconst(rty, sext)
+                } else {
+                    pos.ins().iconst(rty, bits as i64)
+                }
             }
             Fwd::SrcLoad { op, addr, offset, rty, flags } => {
                 let mut pos = cranelift_codegen::cursor::FuncCursor::new(func).at_inst(i);
@@ -4597,5 +4758,80 @@ mod tests {
             f2.layout.inst_block(reload_inst).is_some(),
             "indexed store into ss must kill ss+8 even when ss was marked region-frozen"
         );
+    }
+
+    #[test]
+    fn forwards_scalar_from_vconst_store() {
+        let src = "function %f() -> i32 {
+            ss0 = explicit_slot 16
+        block0:
+            v0 = stack_addr.i64 ss0
+            v1 = vconst.i8x16 0x00112233445566778899aabbccddeeff
+            store notrap v1, v0
+            v2 = load.i32 notrap v0+4
+            return v2
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let pf = crate::proots::facts(&func);
+        let ps = crate::proots::alias_of(&pf);
+        let n = run(
+            &mut func,
+            &cfg,
+            &pf,
+            &ps,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &pliron::cols::ColMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashSet::default(),
+        );
+        assert!(n >= 1, "expected scalar load from vconst store to forward");
+        let text = format!("{func}");
+        assert!(!text.contains("load.i32"), "load should be folded to iconst:\n{text}");
+        assert!(text.contains("iconst.i32"), "expected iconst:\n{text}");
+    }
+
+    #[test]
+    fn forwards_scalar_from_splat_const_store() {
+        let src = "function %f() -> i32 {
+            ss0 = explicit_slot 16
+        block0:
+            v0 = stack_addr.i64 ss0
+            v1 = iconst.i32 0x12345678
+            v2 = splat.i32x4 v1
+            store notrap v2, v0
+            v3 = load.i32 notrap v0+8
+            return v3
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let pf = crate::proots::facts(&func);
+        let ps = crate::proots::alias_of(&pf);
+        let n = run(
+            &mut func,
+            &cfg,
+            &pf,
+            &ps,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &pliron::cols::ColMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashSet::default(),
+        );
+        assert!(n >= 1, "expected scalar load from splat(const) store to forward");
+        let text = format!("{func}");
+        assert!(!text.contains("load.i32"), "load should be folded to iconst:\n{text}");
+        assert!(text.contains("0x1234_5678"), "expected splat constant lane:\n{text}");
     }
 }

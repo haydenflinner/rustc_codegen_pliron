@@ -839,6 +839,57 @@ impl Ranges {
                 break;
             }
         }
+        if depth < MAX_TRANS_DEPTH {
+            // Peel single-source block params (`param_src`): when a param
+            // always equals one dominating value `s`, refine with `s`'s
+            // block-refined range (e.g. `iadd(band(pos, 0x7fff), len)`
+            // threaded across a split bounds-check block in `miniz_oxide`).
+            let mut dv = v;
+            for _ in 0..8 {
+                if let Some(&src) = self.param_src.get(&dv)
+                    && src != dv
+                {
+                    dv = func.dfg.resolve_aliases(src);
+                } else {
+                    break;
+                }
+            }
+            if dv != v {
+                let rf = self.at_d(func, dt, dv, at, depth + 1);
+                if let Some(m) = r.meet(&rf) {
+                    r = m;
+                }
+            } else if let ValueDef::Result(i, _) = func.dfg.value_def(v) {
+                let refined = match func.dfg.insts[i] {
+                    InstructionData::Binary {
+                        opcode: op @ (Opcode::Iadd | Opcode::Isub),
+                        args: [x, y],
+                    } => {
+                        let a = self.at_d(func, dt, x, at, depth + 1);
+                        let b = self.at_d(func, dt, y, at, depth + 1);
+                        let kb = b.is_const();
+                        if op == Opcode::Iadd && kb.is_none() && a.is_const().is_some() {
+                            self.binary(bits, op, b, a, a.is_const())
+                        } else {
+                            self.binary(bits, op, a, b, kb)
+                        }
+                    }
+                    InstructionData::Unary {
+                        opcode: Opcode::Uextend,
+                        arg,
+                    } => {
+                        let a = self.at_d(func, dt, arg, at, depth + 1);
+                        Some(Range::unsigned(bits, a.ulo, a.uhi))
+                    }
+                    _ => None,
+                };
+                if let Some(rf) = refined
+                    && let Some(m) = r.meet(&rf)
+                {
+                    r = m;
+                }
+            }
+        }
         if depth == 0 {
             self.at_memo.insert((v, at), r);
         }
@@ -871,16 +922,86 @@ impl Ranges {
         if !func.dfg.value_is_valid(x) || !func.dfg.value_is_valid(y) {
             return None;
         }
-        let (cc, other) = if x == v {
-            (cc, y)
+        let (cc, other, sub_k) = if x == v {
+            (cc, y, 0u64)
         } else if y == v {
-            (cc.swap_args(), x)
+            (cc.swap_args(), x, 0u64)
         } else {
-            return None;
+            // Back-propagate `(v - k) <u C` / `(v - k) <=u C` / `(v - k) == C`
+            // (including `v + (-k)` after egraph canonicalization).
+            let m = umask(bits);
+            let sub_of = |cand: Value| -> Option<u64> {
+                let raw = func.dfg.resolve_aliases(cand);
+                if width(func.dfg.value_type(raw)) != Some(bits) {
+                    return None;
+                }
+                let di = func.dfg.value_def(raw).inst()?;
+                let (base, k) = match func.dfg.insts[di] {
+                    InstructionData::Binary {
+                        opcode: Opcode::Isub,
+                        args: [a, b],
+                    } => {
+                        let k = (iconst(func, b)? as u64) & m;
+                        (func.dfg.resolve_aliases(a), k)
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args: [a, b],
+                    } => {
+                        if let Some(c) = iconst(func, b) {
+                            (func.dfg.resolve_aliases(a), (c.wrapping_neg() as u64) & m)
+                        } else if let Some(c) = iconst(func, a) {
+                            (func.dfg.resolve_aliases(b), (c.wrapping_neg() as u64) & m)
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+                if k == 0 {
+                    return None;
+                }
+                let mapped = arg_map.get(&base).copied().unwrap_or(base);
+                (func.dfg.value_is_valid(mapped) && mapped == v).then_some(k)
+            };
+            // Match against the pre-renamed icmp operands (`x`/`y` already
+            // checked != v; if `x` wasn't renamed by `arg_map`, inspect it).
+            let InstructionData::IntCompare { args: [rx, ry], .. } = func.dfg.insts[ci] else {
+                return None;
+            };
+            if let Some(k) = sub_of(rx) {
+                (cc, y, k)
+            } else if let Some(k) = sub_of(ry) {
+                (cc.swap_args(), x, k)
+            } else {
+                return None;
+            }
         };
         let cc = if arm { cc } else { cc.complement() };
         let o = ob(self, func, other);
         let m = umask(bits);
+        if sub_k != 0 {
+            // Modular interval inversion: for `0 < k <= m` and `k + hi <= m`,
+            // `(v - k) mod 2^bits <= hi` holds iff `v in [k, k + hi]` (no
+            // separate `v >= k` needed since `v < k` wraps to `>= 2^bits - k > hi`).
+            return match cc {
+                IntCC::Equal => {
+                    let lo = (o.ulo as u128).checked_add(sub_k as u128)?;
+                    let hi = (o.uhi as u128).checked_add(sub_k as u128)?;
+                    (hi <= m as u128).then(|| Range::unsigned(bits, lo as u64, hi as u64))
+                }
+                IntCC::UnsignedLessThan => {
+                    let hi = o.uhi.checked_sub(1)?;
+                    let top = (sub_k as u128) + (hi as u128);
+                    (top <= m as u128).then(|| Range::unsigned(bits, sub_k, top as u64))
+                }
+                IntCC::UnsignedLessThanOrEqual => {
+                    let top = (sub_k as u128) + (o.uhi as u128);
+                    (top <= m as u128).then(|| Range::unsigned(bits, sub_k, top as u64))
+                }
+                _ => None,
+            };
+        }
         Some(match cc {
             IntCC::Equal => o,
             // `x != k` tightens one side only when k sits at a domain
@@ -1452,3 +1573,77 @@ pub fn bits_of(ty: Type) -> Option<u32> {
 }
 
 pub const I8: Type = types::I8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(v - 1) <u 258` proves `v in [1, 258]`, and through block-refined
+    /// `iadd` + single-source `param_src`, proves both `(pos & 0x7fff) + v - 1 < 0x8102`
+    /// and `(pos & 0x7fff) + v < 0x8102` (the `miniz_oxide` `find_match` guard).
+    #[test]
+    fn sub_const_backprop_and_param_src_iadd() {
+        let src = "function %f(i64, i64) -> i8 {
+        block0(v0: i64, v1: i64):
+            v2 = iconst.i64 -1
+            v3 = iadd v1, v2
+            v4 = iconst.i64 258
+            v5 = icmp uge v3, v4
+            brif v5, block1, block2
+        block1:
+            v6 = iconst.i8 0
+            return v6
+        block2:
+            v7 = iconst.i64 0x7fff
+            v8 = band v0, v7
+            v9 = iadd v8, v1
+            v10 = iadd v9, v2
+            jump block3(v9, v10)
+        block3(v11: i64, v12: i64):
+            v13 = iconst.i64 0x8102
+            v14 = icmp ult v11, v13
+            v15 = icmp ult v12, v13
+            v16 = band v14, v15
+            return v16
+        }";
+        let func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dt = DominatorTree::with_function(&func, &cfg);
+        let mut rs = Ranges::new(&func, &cfg);
+        let b3 = func.layout.blocks().nth(3).unwrap();
+        let params = func.dfg.block_params(b3);
+        let r_sum = rs.at(&func, &dt, params[0], b3);
+        let r_sum_m1 = rs.at(&func, &dt, params[1], b3);
+        assert_eq!((r_sum.ulo, r_sum.uhi), (1, 0x8101));
+        assert_eq!((r_sum_m1.ulo, r_sum_m1.uhi), (0, 0x8100));
+        assert_eq!(decide(IntCC::UnsignedLessThan, &r_sum, &Range::konst(64, 0x8102)), Some(true));
+        assert_eq!(decide(IntCC::UnsignedLessThan, &r_sum_m1, &Range::konst(64, 0x8102)), Some(true));
+    }
+
+    /// `(v + 1) <u 258` wraps across `u64::MAX` (`v == u64::MAX` gives `0 < 258`)
+    /// so modular inversion must NOT claim `v <= 257`.
+    #[test]
+    fn add_const_wrapping_not_falsely_narrowed() {
+        let src = "function %f(i64) -> i64 {
+        block0(v0: i64):
+            v1 = iconst.i64 1
+            v2 = iadd v0, v1
+            v3 = iconst.i64 258
+            v4 = icmp ult v2, v3
+            brif v4, block1, block2
+        block1:
+            return v0
+        block2:
+            return v1
+        }";
+        let func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dt = DominatorTree::with_function(&func, &cfg);
+        let mut rs = Ranges::new(&func, &cfg);
+        let b0 = func.layout.entry_block().unwrap();
+        let v0 = func.dfg.block_params(b0)[0];
+        let b1 = func.layout.blocks().nth(1).unwrap();
+        let r = rs.at(&func, &dt, v0, b1);
+        assert_eq!(r.uhi, u64::MAX);
+    }
+}

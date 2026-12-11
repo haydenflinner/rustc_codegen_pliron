@@ -123,7 +123,12 @@ impl Uses<'_> {
 }
 
 /// Max recursion depth when packing operand trees.
-const MAX_DEPTH: usize = 6;
+const MAX_DEPTH: usize = 16;
+
+/// Shift opcodes whose vector form takes `(vec, scalar_shift_amt)`.
+fn is_shift(op: Opcode) -> bool {
+    matches!(op, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr)
+}
 
 /// Lane-wise opcodes that map to a vector form of the same opcode.
 pub(crate) fn vecable(op: Opcode) -> bool {
@@ -178,6 +183,12 @@ fn writer(func: &Function, i: Inst) -> bool {
 enum Pack {
     /// All lanes share one scalar value.
     Splat(Value),
+    /// All lanes are compile-time constants packed into one `vconst` literal.
+    VConst(Vec<u8>),
+    /// Scalar shift amount shared across all lanes (arg 1 of `Ishl`/`Ushr`/`Sshr`).
+    Scalar(Value),
+    /// Constant scalar shift amount (re-materialized at emit point).
+    ConstScalar(Type, i64),
     /// Lanes are adjacent `load`s from `base + off + i*esz`.
     Load {
         base: Value,
@@ -340,6 +351,10 @@ struct Ctx<'a> {
     /// `members ∪ dead` — those are the scalar lanes that stop being
     /// observable once the member stores go away.
     tree: FxHashSet<Inst>,
+    /// Lazy `(param_src, isolated_roots)` + `noalias` for proving non-escaping
+    /// stack slots disjoint from pointer parameters in `analyze`.
+    na: &'a FxHashSet<Value>,
+    ps_iso: &'a mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
 }
 
 impl Ctx<'_> {
@@ -387,9 +402,16 @@ impl Ctx<'_> {
             .iter()
             .map(|&v| self.func.dfg.resolve_aliases(v))
             .collect();
-        // All lanes identical → splat (any dominating scalar def).
-        if vals.iter().all(|&v| v == vals[0]) {
-            return self.avail(vals[0]).then_some(Pack::Splat(vals[0]));
+        // All lanes identical → splat (any dominating scalar def); checked
+        // ahead of `pack_vconst` so uniform `splat(const)` stays visible to
+        // `splink` and avoids a `.rodata` literal load for `splat(0)`.
+        if vals.iter().all(|&v| v == vals[0]) && self.avail(vals[0]) {
+            return Some(Pack::Splat(vals[0]));
+        }
+        // All lanes compile-time constants → single `vconst` (handles separate
+        // `iconst` defs per lane, non-dominating consts, and per-lane tables).
+        if let Some(bytes) = pack_vconst(self.func, &vals) {
+            return Some(Pack::VConst(bytes));
         }
         // Failed packs must not leak `tloads`/`tree` entries — a stale
         // load would be treated as re-emitted when it isn't.
@@ -397,39 +419,123 @@ impl Ctx<'_> {
         let r = self
             .pack_loads(&vals)
             .or_else(|| self.pack_ops(&vals, depth));
-        if r.is_none() {
-            self.tloads.truncate(snap.0);
-            self.tree = snap.1;
-            self.min_load = snap.2;
+        if r.is_some() {
+            return r;
         }
-        r
+        self.tloads.truncate(snap.0);
+        self.tree = snap.1;
+        self.min_load = snap.2;
+        // Gather arbitrary dominating scalars into a vector leaf when deeper
+        // inside an arithmetic tree (e.g. stride-4 pixel channel extracts
+        // feeding multi-op `u16x8` blending in `source_over_rgba`). Profitability
+        // (`ops >= gathers * 3`) is checked in `analyze`.
+        if depth >= 1
+            && vals.len() <= 8
+            && vals.iter().all(|&v| self.avail(v))
+        {
+            return Some(Pack::Gather(vals));
+        }
+        None
     }
 
-    /// All lanes are `load` insts of the same element type/flags at
-    /// consecutive addresses `lin + i*esz` in one block. Lane 0's raw
-    /// address value plus its own immediate becomes the merged access —
-    /// the linear constant is already baked into it.
+    /// Peel one lane value to an underlying `load` in this block: either a
+    /// direct `load.T` or a little-endian subword extract `ireduce.T(load.W)`
+    /// / `ireduce.T(ushr(load.W, iconst (8*k)))` produced by `loadfwd`
+    /// narrowing a wider struct/array copy.
+    fn load_lane(
+        &self,
+        v: Value,
+    ) -> Option<(Inst, usize, Value, i64, MemFlagsData, Type, SmallVec<[Inst; 3]>)> {
+        let (inst, ipos) = self.inst_in_block(v)?;
+        let ty = self.func.dfg.value_type(v);
+        if let InstructionData::Load {
+            opcode: Opcode::Load,
+            arg,
+            offset,
+            flags: f,
+        } = self.func.dfg.insts[inst]
+        {
+            let fl = self.func.dfg.mem_flags[f];
+            if !fl.notrap() {
+                return None;
+            }
+            let mut extra = SmallVec::new();
+            extra.push(inst);
+            return Some((inst, ipos, arg, i64::from(offset), fl, ty, extra));
+        }
+        // Subword extract from a wider integer load: `ireduce(load)` or
+        // `ireduce(ushr(load, iconst (8*k)))`.
+        if let InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg: red_arg,
+        } = self.func.dfg.insts[inst]
+        {
+            let mut extra = SmallVec::new();
+            extra.push(inst);
+            let mut cur = self.func.dfg.resolve_aliases(red_arg);
+            let mut byte_shift = 0i64;
+            if let Some((sh_inst, _)) = self.inst_in_block(cur)
+                && let InstructionData::Binary {
+                    opcode: Opcode::Ushr,
+                    args: [src, amt],
+                } = self.func.dfg.insts[sh_inst]
+            {
+                let k = iconst_val(self.func, amt)?;
+                if k < 0 || k % 8 != 0 {
+                    return None;
+                }
+                byte_shift = k / 8;
+                extra.push(sh_inst);
+                cur = self.func.dfg.resolve_aliases(src);
+            }
+            let (ld_inst, ld_pos) = self.inst_in_block(cur)?;
+            let InstructionData::Load {
+                opcode: Opcode::Load,
+                arg,
+                offset,
+                flags: f,
+            } = self.func.dfg.insts[ld_inst]
+            else {
+                return None;
+            };
+            let fl = self.func.dfg.mem_flags[f];
+            if !fl.notrap()
+                || fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+            {
+                return None;
+            }
+            let wty = self.func.dfg.value_type(cur);
+            if !wty.is_int()
+                || wty.is_vector()
+                || byte_shift + i64::from(ty.bytes()) > i64::from(wty.bytes())
+            {
+                return None;
+            }
+            extra.push(ld_inst);
+            return Some((
+                ld_inst,
+                ld_pos,
+                arg,
+                i64::from(offset) + byte_shift,
+                fl,
+                ty,
+                extra,
+            ));
+        }
+        None
+    }
+
+    /// All lanes are `load` insts (or subword extracts from wide loads) of
+    /// the same element type/flags at consecutive addresses `lin + i*esz`
+    /// in one block. Lane 0's raw address value plus its own immediate
+    /// becomes the merged access — the linear constant is already baked into it.
     fn pack_loads(&mut self, vals: &[Value]) -> Option<Pack> {
         let n = vals.len();
         let mut first = None;
         let mut esz = 0i64;
         let mut flags = None;
         for (i, &v) in vals.iter().enumerate() {
-            let (inst, ipos) = self.inst_in_block(v)?;
-            let InstructionData::Load {
-                opcode: Opcode::Load,
-                arg,
-                offset,
-                flags: f,
-            } = self.func.dfg.insts[inst]
-            else {
-                return None;
-            };
-            let fl = self.func.dfg.mem_flags[f];
-            if !fl.notrap() {
-                return None;
-            }
-            let ty = self.func.dfg.value_type(v);
+            let (inst, ipos, arg, imm_off, fl, ty, extra) = self.load_lane(v)?;
             let e = i64::from(ty.bytes());
             match (esz, flags) {
                 (0, None) => {
@@ -440,14 +546,14 @@ impl Ctx<'_> {
                 _ => return None,
             }
             let (key, koff) = lin(self.func, arg)?;
-            let off = koff + i64::from(offset);
+            let off = koff + imm_off;
             match first {
-                None => first = Some((arg, i64::from(offset), key.clone(), off)),
+                None => first = Some((arg, imm_off, key.clone(), off)),
                 Some((_, _, ref k0, o0)) if *k0 == key && off == o0 + i as i64 * esz => {}
                 _ => return None,
             }
             self.tloads.push((inst, ipos, (key, off), e));
-            self.tree.insert(inst);
+            self.tree.extend(extra);
             self.min_load = self.min_load.min(ipos);
         }
         // The merged vector access must be 8 or 16 bytes.
@@ -477,7 +583,11 @@ impl Ctx<'_> {
             let o = self.func.dfg.insts[inst].opcode();
             let t = self.func.dfg.value_type(v);
             match (op, ty) {
-                (None, None) if vecable(o) => {
+                (None, None) if vecable(o) || is_shift(o) => {
+                    // Cranelift has no `imul.i8x16`.
+                    if o == Opcode::Imul && t.bytes() == 1 {
+                        return None;
+                    }
                     op = Some(o);
                     ty = Some(t);
                 }
@@ -486,18 +596,37 @@ impl Ctx<'_> {
             }
             insts.push(inst);
         }
+        let op = op?;
+        let ty = ty?;
         let nargs = self.func.dfg.inst_args(insts[0]).len();
         let mut args = Vec::with_capacity(nargs);
         for j in 0..nargs {
             let col: Vec<Value> = insts
                 .iter()
-                .map(|&i| self.func.dfg.inst_args(i)[j])
+                .map(|&i| self.func.dfg.resolve_aliases(self.func.dfg.inst_args(i)[j]))
                 .collect();
-            args.push(self.pack(&col, depth + 1)?);
+            if is_shift(op) && j == 1 {
+                // Vector shift takes a single scalar shift amount; Cranelift
+                // masks integer shift counts modulo the lane bit-width.
+                let mask = u64::from(ty.bits()) - 1;
+                if let Some(k) = const_int(self.func, col[0], 4).map(|k| k & mask)
+                    && col
+                        .iter()
+                        .all(|&v| const_int(self.func, v, 4).map(|x| x & mask) == Some(k))
+                {
+                    args.push(Pack::ConstScalar(self.func.dfg.value_type(col[0]), k as i64));
+                } else if col.iter().all(|&v| v == col[0]) && self.avail(col[0]) {
+                    args.push(Pack::Scalar(col[0]));
+                } else {
+                    return None;
+                }
+            } else {
+                args.push(self.pack(&col, depth + 1)?);
+            }
         }
         self.tree.extend(insts.iter().copied());
         Some(Pack::Op {
-            op: op?,
+            op,
             args,
             row: usize::MAX,
         })
@@ -699,12 +828,141 @@ fn iconst_val(func: &Function, v: Value) -> Option<i64> {
     }
 }
 
+/// Evaluate a constant integer expression (`iconst`, or constant `ushr`/`ishl`/
+/// `ireduce`/`uextend`/`sextend`/`band` chains produced by `loadfwd` narrowing
+/// a wide constant store before `egraph` folds them). Returns zero-extended bits
+/// masked to `v`'s bit width.
+fn const_int(func: &Function, v: Value, depth: usize) -> Option<u64> {
+    if depth == 0 {
+        return None;
+    }
+    let v = func.dfg.resolve_aliases(v);
+    let ty = func.dfg.value_type(v);
+    if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+        return None;
+    }
+    let mask = if ty.bits() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ty.bits()) - 1
+    };
+    let ValueDef::Result(inst, 0) = func.dfg.try_resolved_value_def(v)? else {
+        return None;
+    };
+    match func.dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some((imm.bits() as u64) & mask),
+        InstructionData::Unary {
+            opcode: Opcode::Ireduce | Opcode::Uextend,
+            arg,
+        } => Some(const_int(func, arg, depth - 1)? & mask),
+        InstructionData::Unary {
+            opcode: Opcode::Sextend,
+            arg,
+        } => {
+            let src_bits = func.dfg.value_type(arg).bits();
+            let raw = const_int(func, arg, depth - 1)?;
+            let sh = 64 - src_bits;
+            let sext = ((raw << sh) as i64 >> sh) as u64;
+            Some(sext & mask)
+        }
+        InstructionData::Binary {
+            opcode: Opcode::Ushr,
+            args: [a, b],
+        } => {
+            let av = const_int(func, a, depth - 1)?;
+            let bv = const_int(func, b, depth - 1)?;
+            let sh = (bv as u32) & (ty.bits() - 1);
+            Some((av >> sh) & mask)
+        }
+        InstructionData::Binary {
+            opcode: Opcode::Ishl,
+            args: [a, b],
+        } => {
+            let av = const_int(func, a, depth - 1)?;
+            let bv = const_int(func, b, depth - 1)?;
+            let sh = (bv as u32) & (ty.bits() - 1);
+            Some(av.wrapping_shl(sh) & mask)
+        }
+        InstructionData::Binary {
+            opcode: Opcode::Band,
+            args: [a, b],
+        } => Some((const_int(func, a, depth - 1)? & const_int(func, b, depth - 1)?) & mask),
+        _ => None,
+    }
+}
+
+/// If every lane in `vals` is a scalar compile-time constant (`iconst`,
+/// `f32const`, `f64const`, or constant bit-extract expression), pack their
+/// little-endian bytes for `vconst`.
+fn pack_vconst(func: &Function, vals: &[Value]) -> Option<Vec<u8>> {
+    let ty = func.dfg.value_type(vals[0]);
+    let esz = ty.bytes() as usize;
+    if !matches!(esz, 1 | 2 | 4 | 8) || (esz * vals.len() != 8 && esz * vals.len() != 16) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(esz * vals.len());
+    for &v in vals {
+        let bits: u64 = if ty.is_int() {
+            const_int(func, v, 4)?
+        } else {
+            let ValueDef::Result(inst, 0) = func.dfg.try_resolved_value_def(v)? else {
+                return None;
+            };
+            match func.dfg.insts[inst] {
+                InstructionData::UnaryIeee32 {
+                    opcode: Opcode::F32const,
+                    imm,
+                } if ty == cranelift_codegen::ir::types::F32 => u64::from(imm.bits()),
+                InstructionData::UnaryIeee64 {
+                    opcode: Opcode::F64const,
+                    imm,
+                } if ty == cranelift_codegen::ir::types::F64 => imm.bits(),
+                _ => return None,
+            }
+        };
+        bytes.extend_from_slice(&bits.to_le_bytes()[..esz]);
+    }
+    Some(bytes)
+}
+
+/// Count `(vector_ops, gather_leaves)` in a packed tree for gather profitability.
+fn pack_ops_gathers(p: &Pack) -> (usize, usize) {
+    match p {
+        Pack::Gather(_) => (0, 1),
+        Pack::Op { args, .. } => {
+            let mut ops = 1usize;
+            let mut gathers = 0usize;
+            for a in args {
+                let (o, g) = pack_ops_gathers(a);
+                ops += o;
+                gathers += g;
+            }
+            (ops, gathers)
+        }
+        Pack::Store2 { data, .. } => pack_ops_gathers(data),
+        _ => (0, 0),
+    }
+}
+
 /// Emit a packed operand tree at the cursor; returns the vector value.
 /// `rows`, when given, records the emitted vector for each `Pack::Op` whose
 /// `row` index is valid (xpack extracts lane values from these).
 fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec<Value>>) -> Value {
     match p {
         Pack::Splat(v) => pos.ins().splat(vt, *v),
+        Pack::VConst(bytes) => {
+            let ch = pos
+                .func
+                .dfg
+                .constants
+                .insert(cranelift_codegen::ir::ConstantData::from(bytes.as_slice()));
+            pos.ins().vconst(vt, ch)
+        }
+        Pack::Scalar(v) => *v,
+        Pack::ConstScalar(ty, k) => pos.ins().iconst(*ty, *k),
         Pack::Gather(vals) => {
             let mut v = pos.ins().splat(vt, vals[0]);
             for (k, &x) in vals.iter().enumerate().skip(1) {
@@ -780,6 +1038,9 @@ fn emit_op(pos: &mut FuncCursor, op: Opcode, v: &[Value]) -> Value {
         (Opcode::Sqrt, [a]) => i.sqrt(*a),
         (Opcode::Ineg, [a]) => i.ineg(*a),
         (Opcode::Bnot, [a]) => i.bnot(*a),
+        (Opcode::Ishl, [a, b]) => i.ishl(*a, *b),
+        (Opcode::Ushr, [a, b]) => i.ushr(*a, *b),
+        (Opcode::Sshr, [a, b]) => i.sshr(*a, *b),
         _ => unreachable!("vecable"),
     }
 }
@@ -829,7 +1090,8 @@ fn try_block<'d>(
     an: &crate::pipeline::Analysis,
     uses: &mut Option<Uses<'d>>,
     dead_set: &'d std::cell::RefCell<FxHashSet<Inst>>,
-    _na: &FxHashSet<Value>,
+    na: &FxHashSet<Value>,
+    ps_iso: &mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
     block: Block,
     x64: bool,
     pos: &mut PosMap,
@@ -837,161 +1099,229 @@ fn try_block<'d>(
     insts_buf: &mut Vec<Inst>,
     stores: &mut Vec<StoreInfo>,
 ) -> usize {
-    insts_buf.clear();
-    insts_buf.extend(func.layout.block_insts(block));
-    let insts = &*insts_buf;
-    // Collect scalar stores.
-    stores.clear();
-    let stores = &mut *stores;
-    for &i in insts {
-        let InstructionData::Store {
-            opcode: Opcode::Store,
-            args,
-            offset,
-            flags,
-        } = func.dfg.insts[i]
-        else {
-            continue;
-        };
-        let fl = func.dfg.mem_flags[flags];
-        if !fl.notrap() {
-            continue;
-        }
-        let val = func.dfg.resolve_aliases(args[0]);
-        let ty = func.dfg.value_type(val);
-        if ty.is_vector() || !matches!(ty.bytes(), 1 | 2 | 4 | 8) {
-            continue;
-        }
-        let Some((key, off)) = lin(func, args[1]) else {
-            continue;
-        };
-        stores.push(StoreInfo {
-            inst: i,
-            pos: 0, // filled below
-            val,
-            arg: func.dfg.resolve_aliases(args[1]),
-            key,
-            off: off + i64::from(offset),
-            imm: i64::from(offset),
-            flags: fl,
-            ty,
-        });
-    }
-    if stores.len() < 2 {
-        return 0;
-    }
-    pos.load(&insts);
-    for s in stores.iter_mut() {
-        s.pos = pos_at(pos, s.inst);
-    }
-    // Group by (linear terms, elem type, flags); within each, find
-    // consecutive-offset runs of exactly `16/esz` or `8/esz` lanes. A
-    // Vec-scan over the few distinct keys beats cloning every store's
-    // key into a map entry.
-    let mut by_key: Vec<(SmallVec<[(Value, i64); 8]>, Type, MemFlagsData, Vec<&StoreInfo>)> = Vec::new();
-    for s in stores.iter() {
-        match by_key
-            .iter_mut()
-            .find(|(k, t, f, _)| *t == s.ty && *f == s.flags && *k == s.key)
-        {
-            Some(g) => g.3.push(s),
-            None => by_key.push((s.key.clone(), s.ty, s.flags, vec![s])),
-        }
-    }
-    let mut changed = 0;
-    taken.reset();
-    for (_, _, _, g) in &mut by_key {
-        g.sort_by_key(|s| s.off);
-        let esz = i64::from(g[0].ty.bytes());
-        for &lanes in &[16 / esz, 8 / esz] {
-            if lanes < 2 || lanes > 16 {
+    let mut total_changed = 0;
+    for _round in 0..64 {
+        let mut round_changed = 0;
+        insts_buf.clear();
+        insts_buf.extend(func.layout.block_insts(block));
+        let insts = &*insts_buf;
+        // Collect scalar stores.
+        stores.clear();
+        let stores = &mut *stores;
+        for &i in insts {
+            let InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                offset,
+                flags,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let fl = func.dfg.mem_flags[flags];
+            if !fl.notrap() {
                 continue;
             }
-            // x64 ISLE only lowers 128-bit vectors — 8-byte packs
-            // (i32x2, f32x2, i8x8, ...) reach emit as `unimplemented`.
-            if x64 && lanes * esz != 16 {
+            let val = func.dfg.resolve_aliases(args[0]);
+            let ty = func.dfg.value_type(val);
+            if ty.is_vector() || !matches!(ty.bytes(), 1 | 2 | 4 | 8) {
                 continue;
             }
-            let mut run: Vec<&StoreInfo> = Vec::new();
-            for &s in g.iter() {
-                if taken.is(s.inst) {
+            let Some((key, off)) = lin(func, args[1]) else {
+                continue;
+            };
+            stores.push(StoreInfo {
+                inst: i,
+                pos: 0, // filled below
+                val,
+                arg: func.dfg.resolve_aliases(args[1]),
+                key,
+                off: off + i64::from(offset),
+                imm: i64::from(offset),
+                flags: fl,
+                ty,
+            });
+        }
+        if stores.len() < 2 {
+            break;
+        }
+        pos.load(insts);
+        for s in stores.iter_mut() {
+            s.pos = pos_at(pos, s.inst);
+        }
+        // Group by (linear terms, elem type, flags) and partition into
+        // temporal waves in `pos` order: whenever an offset repeats, start a
+        // new wave so an earlier unpackable write to a reused stack slot
+        // (e.g. `tiny-skia`'s `load_8888` + 4 `source_over` channels sharing
+        // `tmp`) never shadows a later packable store group at the same offsets.
+        let mut by_key: Vec<(
+            SmallVec<[(Value, i64); 8]>,
+            Type,
+            MemFlagsData,
+            Vec<Vec<&StoreInfo>>,
+        )> = Vec::new();
+        for s in stores.iter() {
+            match by_key
+                .iter_mut()
+                .find(|(k, t, f, _)| *t == s.ty && *f == s.flags && *k == s.key)
+            {
+                Some(g) => match g.3.last_mut() {
+                    Some(w) if w.iter().all(|x| x.off != s.off) => w.push(s),
+                    _ => g.3.push(vec![s]),
+                },
+                None => by_key.push((s.key.clone(), s.ty, s.flags, vec![vec![s]])),
+            }
+        }
+        taken.reset();
+        'outer: for (_, _, _, waves) in &mut by_key {
+          for g in waves.iter_mut() {
+            g.sort_by_key(|s| s.off);
+            let esz = i64::from(g[0].ty.bytes());
+            for &lanes in &[16 / esz, 8 / esz] {
+                if lanes < 2 || lanes > 16 {
                     continue;
                 }
-                match run.last() {
-                    None => run.push(s),
-                    // Checked: an offset at the top of the i64 range has no
-                    // adjacent next lane (fuzz seeds 5042/5542 overflowed).
-                    Some(&last) if last.off.checked_add(esz) == Some(s.off) => run.push(s),
-                    Some(&last) if s.off == last.off => continue, // overwritten
-                    _ => {
-                        run.clear();
-                        run.push(s);
-                    }
+                // x64 ISLE only lowers 128-bit vectors — 8-byte packs
+                // (i32x2, f32x2, i8x8, ...) reach emit as `unimplemented`.
+                if x64 && lanes * esz != 16 {
+                    continue;
                 }
-                if run.len() == lanes as usize && i32::try_from(run[0].imm).is_ok() {
-                    let emit = run.iter().map(|s| s.pos).min().unwrap();
-                    let us = uses.get_or_insert_with(|| Uses {
-                        shared: an.uses(func),
-                        dead: dead_set,
-                        extra: FxHashMap::default(),
-                        covers: FxHashMap::default(),
-                        snap: func.dfg.num_insts(),
-                    });
-                    let plan = Ctx {
-                        func: &*func,
-                        domtree,
-                        pos,
-                        insts: &insts,
-                        block,
-                        emit,
-                        min_load: usize::MAX,
-                        uses: &*us,
-                        members: run.iter().map(|s| s.inst).collect(),
-                        tloads: Vec::new(),
-                        tree: FxHashSet::default(),
+                let mut run: Vec<&StoreInfo> = Vec::new();
+                for &s in g.iter() {
+                    if taken.is(s.inst) {
+                        continue;
                     }
-                    .analyze(&run);
-                    if let Some((p, vt)) = plan {
-                        let emit_inst = insts[emit];
-                        let mut cur = FuncCursor::new(func).at_inst(emit_inst);
-                        let vec = emit_pack(&mut cur, vt, &p, None);
-                        cur.ins().store(
-                            wide_flags(run[0].flags),
-                            vec,
-                            run[0].arg,
-                            run[0].imm as i32, // checked above
-                        );
-                        for s in &run {
-                            // Drop the removed store's use entries so the
-                            // map stays fresh for later blocks.
-                            uses.as_mut().unwrap().remove(s.inst);
-                            cur.func.layout.remove_inst(s.inst);
-                            cur.func.dfg.clear_results(s.inst);
-                        }
-                        changed += run.len();
-                        for s in &run {
-                            taken.set(s.inst);
+                    match run.last() {
+                        None => run.push(s),
+                        // Checked: an offset at the top of the i64 range has no
+                        // adjacent next lane (fuzz seeds 5042/5542 overflowed).
+                        Some(&last) if last.off.checked_add(esz) == Some(s.off) => run.push(s),
+                        Some(&last) if s.off == last.off => continue, // overwritten
+                        _ => {
+                            run.clear();
+                            run.push(s);
                         }
                     }
-                    run.clear();
+                    if run.len() == lanes as usize && i32::try_from(run[0].imm).is_ok() {
+                        let first_pos = run.iter().map(|s| s.pos).min().unwrap();
+                        let last_pos = run.iter().map(|s| s.pos).max().unwrap();
+                        let us = uses.get_or_insert_with(|| Uses {
+                            shared: an.uses(func),
+                            dead: dead_set,
+                            extra: FxHashMap::default(),
+                            covers: FxHashMap::default(),
+                            snap: func.dfg.num_insts(),
+                        });
+                        let mut chosen = None;
+                        for &emit in &[first_pos, last_pos] {
+                            if emit == last_pos && last_pos == first_pos {
+                                continue;
+                            }
+                            let plan = Ctx {
+                                func: &*func,
+                                domtree,
+                                pos,
+                                insts,
+                                block,
+                                emit,
+                                min_load: usize::MAX,
+                                uses: &*us,
+                                members: run.iter().map(|s| s.inst).collect(),
+                                tloads: Vec::new(),
+                                tree: FxHashSet::default(),
+                                na,
+                                ps_iso,
+                            }
+                            .analyze(&run);
+                            if let Some(pl) = plan {
+                                chosen = Some((emit, pl));
+                                break;
+                            }
+                        }
+                        if let Some((emit, (p, vt, extracts))) = chosen {
+                            let emit_inst = insts[emit];
+                            let mut cur = FuncCursor::new(func).at_inst(emit_inst);
+                            let vec = emit_pack(&mut cur, vt, &p, None);
+                            cur.ins().store(
+                                wide_flags(run[0].flags),
+                                vec,
+                                run[0].arg,
+                                run[0].imm as i32, // checked above
+                            );
+                            // Materialize `extractlane`s while `emit_inst` is
+                            // still anchored in the block, then alias the
+                            // extracted scalar defs and remove their dead insts.
+                            let mut ext_vals: Vec<(Value, Value, Inst, u32)> =
+                                Vec::with_capacity(extracts.len());
+                            for &(v, lane, def_inst) in &extracts {
+                                let old = cur.func.dfg.resolve_aliases(v).index() as u32;
+                                let ex = cur.ins().extractlane(vec, lane);
+                                ext_vals.push((v, ex, def_inst, old));
+                            }
+                            for s in &run {
+                                // Drop the removed store's use entries so the
+                                // map stays fresh for later blocks.
+                                uses.as_mut().unwrap().remove(s.inst);
+                                cur.func.layout.remove_inst(s.inst);
+                                cur.func.dfg.clear_results(s.inst);
+                            }
+                            let mut re_alias: Vec<(u32, u32)> = Vec::with_capacity(ext_vals.len());
+                            for &(v, ex, def_inst, old) in &ext_vals {
+                                uses.as_mut().unwrap().remove(def_inst);
+                                cur.func.layout.remove_inst(def_inst);
+                                cur.func.dfg.clear_results(def_inst);
+                                cur.func.dfg.change_to_alias(v, ex);
+                                dead_set.borrow_mut().insert(def_inst);
+                                re_alias.push((old, cur.func.dfg.resolve_aliases(v).index() as u32));
+                            }
+                            uses.as_mut().unwrap().note_apply(cur.func, &re_alias);
+                            round_changed += run.len();
+                            for s in &run {
+                                taken.set(s.inst);
+                            }
+                            // Rescan the block so newly emitted vector loads/stores
+                            // are visible in exact layout order to subsequent groups.
+                            break 'outer;
+                        }
+                        run.clear();
+                    }
                 }
             }
+          }
+        }
+        total_changed += round_changed;
+        if round_changed == 0 {
+            break;
         }
     }
-    changed
+    total_changed
 }
 
 impl Ctx<'_> {
-    /// Packed insts whose every use sits inside `members ∪ dead`: the
-    /// scalar lanes that become unobservable once the member stores are
-    /// replaced (their leftover copies may read post-vstore bytes
-    /// harmlessly — nothing looks at the result). Least fixpoint over the
-    /// small pack subgraph.
-    fn dead_tree(&self) -> FxHashSet<Inst> {
+    /// `u` is strictly dominated by the emit point (`insts[self.emit]`):
+    /// an `extractlane` emitted at `emit` legally dominates `u`.
+    fn use_after_emit(&self, u: Inst) -> bool {
+        let Some(ub) = self.func.layout.inst_block(u) else {
+            return false;
+        };
+        if ub == self.block {
+            pos_get(self.pos, u).is_some_and(|p| p > self.emit)
+        } else {
+            self.domtree.block_dominates(self.block, ub)
+        }
+    }
+
+    /// Packed insts whose every use sits inside `members ∪ dead` (or whose
+    /// result is redirected to an `extractlane`): the scalar lanes that
+    /// become unobservable once the member stores are replaced.
+    fn dead_tree(&self, extracted: &FxHashSet<Inst>) -> FxHashSet<Inst> {
         let mut dead: FxHashSet<Inst> = self.tree.clone();
         loop {
             let mut gone = Vec::new();
             for &i in &dead {
+                if extracted.contains(&i) {
+                    continue;
+                }
                 let live = self.func.dfg.inst_results(i).iter().any(|&r| {
                     self.uses
                         .iter(r.index())
@@ -1010,13 +1340,106 @@ impl Ctx<'_> {
         }
     }
 
-    /// Validate one candidate store group; returns the packed tree and its
-    /// vector type for the caller to emit.
-    fn analyze(mut self, run: &[&StoreInfo]) -> Option<(Pack, Type)> {
-        // Stored values may only be used by the group stores.
-        let vals: Vec<Value> = run.iter().map(|s| s.val).collect();
-        for &v in &vals {
-            if !self.uses.iter(v.index()).all(|u| self.members.contains(&u)) {
+    /// Linear address + byte size of a `Load`/`Store` inst (if analyzable).
+    fn inst_lin(&self, i: Inst) -> Option<(Lin, i64, bool)> {
+        match self.func.dfg.insts[i] {
+            InstructionData::Load {
+                opcode: Opcode::Load,
+                arg,
+                offset,
+                ..
+            } => {
+                let (k, o) = lin(self.func, arg)?;
+                let sz = i64::from(self.func.dfg.value_type(self.func.dfg.inst_results(i)[0]).bytes());
+                Some(((k, o + i64::from(offset)), sz, false))
+            }
+            InstructionData::Store {
+                opcode: Opcode::Store,
+                args,
+                offset,
+                ..
+            } => {
+                let (k, o) = lin(self.func, args[1])?;
+                let sz = i64::from(self.func.dfg.value_type(args[0]).bytes());
+                Some(((k, o + i64::from(offset)), sz, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// True if memory access `ia` (linear form `la`, size `sa`) is provably
+    /// disjoint from memory access `ib` (linear form `lb`, size `sb`), using
+    /// either linear-offset comparison or `loadfwd::isolated` root disjointness.
+    fn mem_disjoint(
+        &mut self,
+        ia: Inst,
+        la: &Lin,
+        sa: i64,
+        ib: Inst,
+        lb: &Lin,
+        sb: i64,
+    ) -> bool {
+        if lin_disjoint(self.func, &la.0, la.1, sa, &lb.0, lb.1, sb) {
+            return true;
+        }
+        let func = self.func;
+        let na = self.na;
+        let (ps, iso) = {
+            let e = self.ps_iso.get_or_insert_with(|| {
+                let m = crate::loadfwd::param_src(func);
+                let iso = crate::loadfwd::isolated(
+                    func,
+                    na,
+                    &m,
+                    &FxHashMap::default(),
+                    &FxHashSet::default(),
+                );
+                (m, iso)
+            });
+            (&e.0, &e.1)
+        };
+        if let (Some(ma), Some(mb)) = (mem_range(func, ps, na, ia), mem_range(func, ps, na, ib)) {
+            return !may_overlap(ma, mb, iso);
+        }
+        false
+    }
+
+    /// Validate one candidate store group; returns the packed tree, its
+    /// vector type, and any `(val, lane, def_inst)` needing `extractlane`
+    /// for uses outside the store group.
+    fn analyze(mut self, run: &[&StoreInfo]) -> Option<(Pack, Type, Vec<(Value, u8, Inst)>)> {
+        let vals: Vec<Value> = run
+            .iter()
+            .map(|s| self.func.dfg.resolve_aliases(s.val))
+            .collect();
+        // All-constant stores (e.g. zero-init `[0u16; 16]` where `iconst 0`
+        // feeds 128 stores) or >=4-lane splats don't duplicate scalar ops when
+        // their scalar def has other uses; skip 2-lane non-const splats (no
+        // net instruction savings).
+        let cheap_leaf = pack_vconst(self.func, &vals).is_some()
+            || (vals.len() >= 4 && vals.iter().all(|&v| v == vals[0]));
+        let mut need_extract: Vec<(Value, u8)> = Vec::new();
+        if !cheap_leaf {
+            let mut seen_vals = FxHashSet::default();
+            let mut all_distinct = true;
+            for (lane, &v) in vals.iter().enumerate() {
+                if !seen_vals.insert(v) {
+                    all_distinct = false;
+                }
+                let mut ext = false;
+                for u in self.uses.iter(v.index()) {
+                    if !self.members.contains(&u) {
+                        if !self.use_after_emit(u) {
+                            return None;
+                        }
+                        ext = true;
+                    }
+                }
+                if ext {
+                    need_extract.push((v, lane as u8));
+                }
+            }
+            if !need_extract.is_empty() && !all_distinct {
                 return None;
             }
         }
@@ -1026,12 +1449,44 @@ impl Ctx<'_> {
         }
         // Pack the stored-value tree.
         let p = self.pack(&vals, 0)?;
+        // Only accept gathered scalar leaves when the vector arithmetic tree
+        // above them saves more work than the `splat + insertlane` sequence
+        // costs (at least 3 vector ops per gather leaf).
+        let (nops, ngathers) = pack_ops_gathers(&p);
+        if ngathers > 0 && nops < ngathers * 3 {
+            return None;
+        }
+        // Validate any outside-used stored values: only extract when we packed
+        // a real multi-op arithmetic tree (`nops >= 2`), each extracted value
+        // is a packed inst in `self.tree`, and none of its outside uses sits
+        // inside `self.tree`.
+        let mut extracts: Vec<(Value, u8, Inst)> = Vec::new();
+        let mut extracted_insts: FxHashSet<Inst> = FxHashSet::default();
+        if !need_extract.is_empty() {
+            if nops < 2 {
+                return None;
+            }
+            for &(v, lane) in &need_extract {
+                let ValueDef::Result(di, 0) = self.func.dfg.try_resolved_value_def(v)? else {
+                    return None;
+                };
+                if !self.tree.contains(&di) {
+                    return None;
+                }
+                if self.uses.iter(v.index()).any(|u| self.tree.contains(&u)) {
+                    return None;
+                }
+                extracts.push((v, lane, di));
+                extracted_insts.insert(di);
+            }
+        }
         // Store span: between the first and last member store, only pure
-        // insts, group members, and packed loads (re-executed at `emit`,
-        // ordered below) may appear — anything else the merge would
-        // cross is a hazard.
+        // insts, group members, packed loads, and loads/stores provably
+        // disjoint from the group stores (and for stores, also disjoint from
+        // packed loads) may appear.
+        let first_pos = run.iter().map(|s| s.pos).min().unwrap();
         let last_pos = run.iter().map(|s| s.pos).max().unwrap();
-        for pp in self.emit + 1..last_pos {
+        for pp in first_pos + 1..last_pos {
             let i = self.insts[pp];
             if self.members.contains(&i) || !side_effecting(self.func, i) {
                 continue;
@@ -1039,7 +1494,26 @@ impl Ctx<'_> {
             if self.tloads.iter().any(|&(t, ..)| t == i) {
                 continue;
             }
-            return None;
+            let Some((il, isz, is_store)) = self.inst_lin(i) else {
+                return None;
+            };
+            // Intervening load or store must be disjoint from every member store.
+            for s in run {
+                let sl: Lin = (s.key.clone(), s.off);
+                if !self.mem_disjoint(i, &il, isz, s.inst, &sl, i64::from(s.ty.bytes())) {
+                    return None;
+                }
+            }
+            // An intervening store must also be disjoint from every packed load
+            // that moves earlier to `emit`.
+            if is_store && pp >= self.emit {
+                let tloads = self.tloads.clone();
+                for &(li, lp, ref la, le) in &tloads {
+                    if lp > pp && !self.mem_disjoint(i, &il, isz, li, la, le) {
+                        return None;
+                    }
+                }
+            }
         }
         // Packed loads vs member stores. The vector load reads at `emit`
         // — before the vector store — so a member store that may overlap
@@ -1049,33 +1523,45 @@ impl Ctx<'_> {
         // inst left behind would then read post-vstore bytes — it must
         // die with the tree. Disjoint pairs need nothing.
         let mut dead: Option<FxHashSet<Inst>> = None;
-        for &(li, lp, ref la, le) in &self.tloads {
+        let tloads = self.tloads.clone();
+        for &(li, lp, ref la, le) in &tloads {
             for s in run {
                 let se = i64::from(s.ty.bytes());
-                if lin_disjoint(self.func, &la.0, la.1, le, &s.key, s.off, se) {
+                let sl: Lin = (s.key.clone(), s.off);
+                if self.mem_disjoint(li, la, le, s.inst, &sl, se) {
                     continue;
                 }
                 if s.pos < lp {
                     return None;
                 }
                 if lp > self.emit {
-                    let d = dead.get_or_insert_with(|| self.dead_tree());
+                    let d = dead.get_or_insert_with(|| self.dead_tree(&extracted_insts));
                     if !d.contains(&li) {
                         return None;
                     }
                 }
             }
         }
-        // Writer check between the earliest packed load and the emit point.
+        // Writer check between the earliest packed load and the emit point:
+        // intervening stores provably disjoint from all packed loads are safe.
         if self.min_load != usize::MAX {
             for pp in self.min_load + 1..self.emit {
-                if writer(self.func, self.insts[pp]) {
+                let i = self.insts[pp];
+                if self.members.contains(&i) || !writer(self.func, i) {
+                    continue;
+                }
+                let Some((il, isz, true)) = self.inst_lin(i) else {
                     return None;
+                };
+                for &(li, lp, ref la, le) in &tloads {
+                    if lp < pp && !self.mem_disjoint(i, &il, isz, li, la, le) {
+                        return None;
+                    }
                 }
             }
         }
         let lanes = vals.len() as u32;
-        Some((p, run[0].ty.by(lanes)?))
+        Some((p, run[0].ty.by(lanes)?, extracts))
     }
 }
 
@@ -1086,6 +1572,29 @@ pub fn run(
     na: &FxHashSet<Value>,
     simd: bool,
     x64: bool,
+) -> usize {
+    run_inner(func, an, na, simd, x64, true)
+}
+
+/// Store-seeded half of [`run`] only (no xpack): cheap post-`mergechain`
+/// sweep for unrolled straight-line array ops whose blocks just merged.
+pub fn run_stores(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+) -> usize {
+    run_inner(func, an, na, simd, x64, false)
+}
+
+fn run_inner(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+    do_xpack: bool,
 ) -> usize {
     if !simd {
         return 0;
@@ -1111,6 +1620,7 @@ pub fn run(
     let mut insts_buf: Vec<Inst> = Vec::new();
     let mut stores_buf: Vec<StoreInfo> = Vec::new();
     let mut changed = 0;
+    let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
     for block in func.layout.blocks().collect::<Vec<_>>() {
         changed += try_block(
             func,
@@ -1119,6 +1629,7 @@ pub fn run(
             &mut uses,
             &dead_set,
             na,
+            &mut ps,
             block,
             x64,
             &mut pos,
@@ -1133,13 +1644,13 @@ pub fn run(
     // snapshot just re-fetches the shared one; `dead` persists.
     if changed > 0 {
         uses = None;
+        ps = None;
     }
-    if crate::pass_enabled("PLIRON_XPACK") {
+    if do_xpack && crate::pass_enabled("PLIRON_XPACK") {
         // `param_src` walks the whole function (CFG + param alias
         // facts); xpack's applies never touch block params, so one
         // map serves every block — built on the first block that
         // reaches the plan stage, not for every `slp` call.
-        let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
         for block in func.layout.blocks().collect::<Vec<_>>() {
             changed += xpack_block(
                 func,
@@ -1625,9 +2136,9 @@ impl X<'_> {
     /// port pressure is worth insts.
     fn col_cost(&mut self, p: &mut Pack) -> (usize, usize) {
         match p {
-            Pack::Splat(_) | Pack::Load { .. } => (1, 0),
+            Pack::Splat(_) | Pack::VConst(_) | Pack::Load { .. } | Pack::ConstScalar(_, _) => (1, 0),
             Pack::Gather(_) => (2, 0),
-            Pack::Vec(_) => (0, 0),
+            Pack::Vec(_) | Pack::Scalar(_) => (0, 0),
             Pack::Store2 { data, .. } => {
                 let (e, n) = self.col_cost(data);
                 (1 + e, 1 + n)
@@ -1953,11 +2464,12 @@ fn finish_plan(
     // (they may not sink).
     fn leaf_walk(x: &X<'_>, p: &Pack, leaf_defs: &mut FxHashSet<Inst>) {
         match p {
-            Pack::Splat(v) | Pack::Vec(v) | Pack::Load { base: v, .. } => {
+            Pack::Splat(v) | Pack::Scalar(v) | Pack::Vec(v) | Pack::Load { base: v, .. } => {
                 if let Some(d) = x.def(*v) {
                     leaf_defs.insert(d);
                 }
             }
+            Pack::VConst(_) | Pack::ConstScalar(_, _) => {}
             Pack::Gather(vs) => {
                 for &v in vs {
                     if let Some(d) = x.def(v) {
@@ -2689,9 +3201,10 @@ fn xpack_block<'d>(
 /// All scalar values a pack's emitted insts will read.
 fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
     match p {
-        Pack::Splat(v) | Pack::Vec(v) => {
+        Pack::Splat(v) | Pack::Scalar(v) | Pack::Vec(v) => {
             out.insert(func.dfg.resolve_aliases(*v));
         }
+        Pack::VConst(_) | Pack::ConstScalar(_, _) => {}
         Pack::Load { base, .. } => {
             out.insert(func.dfg.resolve_aliases(*base));
         }
@@ -2710,5 +3223,169 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
             pack_vals(data, func, out);
             out.insert(func.dfg.resolve_aliases(*base));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vectorizes an 8-lane `i16` shift-and-add tree (`((a * b) + 255) >> 8`),
+    /// including `Pack::VConst` constants and constant-scalar shift amounts.
+    #[test]
+    fn packs_i16x8_div255_with_shift_and_vconst() {
+        let src = "function %f(i64, i64, i64) {
+        block0(v0: i64, v1: i64, v2: i64):
+            v10 = iconst.i16 255
+            v11 = iconst.i16 8
+            v20 = load.i16 notrap v0+0
+            v21 = load.i16 notrap v0+2
+            v22 = load.i16 notrap v0+4
+            v23 = load.i16 notrap v0+6
+            v24 = load.i16 notrap v0+8
+            v25 = load.i16 notrap v0+10
+            v26 = load.i16 notrap v0+12
+            v27 = load.i16 notrap v0+14
+            v30 = load.i16 notrap v1+0
+            v31 = load.i16 notrap v1+2
+            v32 = load.i16 notrap v1+4
+            v33 = load.i16 notrap v1+6
+            v34 = load.i16 notrap v1+8
+            v35 = load.i16 notrap v1+10
+            v36 = load.i16 notrap v1+12
+            v37 = load.i16 notrap v1+14
+            v40 = imul v20, v30
+            v41 = imul v21, v31
+            v42 = imul v22, v32
+            v43 = imul v23, v33
+            v44 = imul v24, v34
+            v45 = imul v25, v35
+            v46 = imul v26, v36
+            v47 = imul v27, v37
+            v50 = iadd v40, v10
+            v51 = iadd v41, v10
+            v52 = iadd v42, v10
+            v53 = iadd v43, v10
+            v54 = iadd v44, v10
+            v55 = iadd v45, v10
+            v56 = iadd v46, v10
+            v57 = iadd v47, v10
+            v60 = ushr v50, v11
+            v61 = ushr v51, v11
+            v62 = ushr v52, v11
+            v63 = ushr v53, v11
+            v64 = ushr v54, v11
+            v65 = ushr v55, v11
+            v66 = ushr v56, v11
+            v67 = ushr v57, v11
+            store notrap v60, v2+0
+            store notrap v61, v2+2
+            store notrap v62, v2+4
+            store notrap v63, v2+6
+            store notrap v64, v2+8
+            store notrap v65, v2+10
+            store notrap v66, v2+12
+            store notrap v67, v2+14
+            return
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 8);
+        let text = format!("{func}");
+        assert!(text.contains("load.i16x8"), "expected vector load:\n{text}");
+        assert!(
+            text.contains("splat.i16x8") || text.contains("vconst.i16x8"),
+            "expected splat/vconst 255:\n{text}"
+        );
+        assert!(text.contains("ushr"), "expected vector ushr:\n{text}");
+    }
+
+    /// Vectorizes an 8-lane `i16` blend whose lanes interleave stores (needing
+    /// the `last_pos` emit fallback) and whose shift counts & constants come
+    /// from `loadfwd`-narrowed `ushr(iconst, 16*k)` expressions.
+    #[test]
+    fn packs_i16x8_narrowed_const_shift_and_last_pos() {
+        let src = "function %f(i64, i64, i64) {
+            ss0 = explicit_slot 16
+        block0(v0: i64, v1: i64, v2: i64):
+            v100 = stack_addr.i64 ss0
+            v101 = iconst.i64 0x0008000800080008
+            v102 = iconst.i64 0x00ff00ff00ff00ff
+            v103 = iconst.i64 16
+            v104 = iconst.i64 32
+            v105 = iconst.i64 48
+            v20 = load.i16 notrap v0+0
+            v21 = load.i16 notrap v0+2
+            v22 = load.i16 notrap v0+4
+            v23 = load.i16 notrap v0+6
+            v24 = load.i16 notrap v0+8
+            v25 = load.i16 notrap v0+10
+            v26 = load.i16 notrap v0+12
+            v27 = load.i16 notrap v0+14
+            v30 = load.i16 notrap v1+0
+            v31 = load.i16 notrap v1+2
+            v32 = load.i16 notrap v1+4
+            v33 = load.i16 notrap v1+6
+            v34 = load.i16 notrap v1+8
+            v35 = load.i16 notrap v1+10
+            v36 = load.i16 notrap v1+12
+            v37 = load.i16 notrap v1+14
+            ; lane 0 stored BEFORE lanes 1..7 compute their narrowed constants
+            v200 = ireduce.i16 v102
+            v210 = imul v20, v30
+            v220 = iadd v210, v200
+            v230 = ushr v220, v101
+            store notrap v230, v100+0
+            ; lanes 1..7 use narrowed shifts and constants defined mid-span
+            v111 = ushr v102, v103
+            v201 = ireduce.i16 v111
+            v121 = ushr v101, v103
+            v211 = imul v21, v31
+            v221 = iadd v211, v201
+            v231 = ushr v221, v121
+            store notrap v231, v100+2
+            v112 = ushr v102, v104
+            v202 = ireduce.i16 v112
+            v122 = ushr v101, v104
+            v212 = imul v22, v32
+            v222 = iadd v212, v202
+            v232 = ushr v222, v122
+            store notrap v232, v100+4
+            v113 = ushr v102, v105
+            v203 = ireduce.i16 v113
+            v123 = ushr v101, v105
+            v213 = imul v23, v33
+            v223 = iadd v213, v203
+            v233 = ushr v223, v123
+            store notrap v233, v100+6
+            v214 = imul v24, v34
+            v224 = iadd v214, v200
+            v234 = ushr v224, v101
+            store notrap v234, v100+8
+            v215 = imul v25, v35
+            v225 = iadd v215, v201
+            v235 = ushr v225, v121
+            store notrap v235, v100+10
+            v216 = imul v26, v36
+            v226 = iadd v216, v202
+            v236 = ushr v226, v122
+            store notrap v236, v100+12
+            v217 = imul v27, v37
+            v227 = iadd v217, v203
+            v237 = ushr v227, v123
+            store notrap v237, v100+14
+            v300 = load.i64x2 notrap v100
+            store notrap v300, v2
+            return
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 8);
+        let text = format!("{func}");
+        assert!(text.contains("vconst.i16x8"), "expected vconst 255:\n{text}");
+        assert!(text.contains("ushr"), "expected vector ushr:\n{text}");
+        assert!(!text.contains("insertlane"), "must not gather constants:\n{text}");
     }
 }

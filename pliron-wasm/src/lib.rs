@@ -11070,6 +11070,7 @@ mod mask_elim_tests {
             ret_nonnull: 0,
             nparams: 0,
             tail_cc: false,
+            target_features: 0,
         };
         st.funcs.insert("local_void_callee".into(), mk_info(Linkage::Local));
         st.funcs.insert("exported_caller".into(), mk_info(Linkage::Export));

@@ -708,6 +708,8 @@ struct FnJob {
     /// `PLIRON_FASTCC` second phase (`fastcc_compile`): `run_job` only
     /// compiles the parked CLIF, with these callee sets installed.
     fcc: Option<FccJob>,
+    /// Per-function extra `#[target_feature]` bitmask (`FuncInfo::target_features`).
+    target_features: u32,
 }
 
 /// One function's `PLIRON_FASTCC` compile: in, the clobber sets of its
@@ -793,6 +795,7 @@ impl FnJob {
             dump: false,
             unopt: true,
             fcc: None,
+            target_features: 0,
         }
     }
 }
@@ -825,6 +828,10 @@ struct JobShared {
     /// `-g`: functions carry source locations (see `dbg_const_srclocs`).
     dbg: bool,
     isa: Arc<dyn TargetIsa>,
+    /// Derived per-function `TargetIsa`s keyed by `tf::isa_key(...)` for
+    /// functions with extra `#[target_feature]` attributes beyond the crate
+    /// baseline. Empty in CGUs with no per-function target features.
+    fn_isas: FxHashMap<u32, Arc<dyn TargetIsa>>,
     /// `State::target`, handed on to every job's `Pipe`.
     target: crate::target::Target,
     tcfg: TargetFrontendConfig,
@@ -851,6 +858,60 @@ struct JobShared {
     /// `PLIRON_FASTCC=1`: `run_job` stops after the CLIF pipeline; the
     /// Cranelift compile runs callee-first in [`fastcc_compile`].
     fastcc: bool,
+}
+
+impl JobShared {
+    /// Effective `TargetIsa` for a function with extra `target_features` mask.
+    fn fn_isa(&self, mask: u32) -> &dyn TargetIsa {
+        if mask == 0 || self.fn_isas.is_empty() {
+            return &*self.isa;
+        }
+        let arch = self.isa.triple().architecture;
+        let x64 = arch == target_lexicon::Architecture::X86_64;
+        let aarch64 = matches!(arch, target_lexicon::Architecture::Aarch64(_));
+        let vex_ok = !crate::env_is("PLIRON_X64_VEX", "0");
+        let key = crate::iropt::state::tf::isa_key(mask, x64, aarch64, vex_ok);
+        self.fn_isas.get(&key).map_or(&*self.isa, |i| &**i)
+    }
+}
+
+/// Build per-function `TargetIsa`s for every distinct non-zero extra feature
+/// mask present in `st.funcs`, preserving all base flags from `isa`.
+fn build_fn_isas(
+    isa: &Arc<dyn TargetIsa>,
+    st: &State,
+) -> FxHashMap<u32, Arc<dyn TargetIsa>> {
+    use cranelift_codegen::settings::Configurable;
+    let mut out = FxHashMap::default();
+    if crate::env_is("PLIRON_TF_ISA", "0") {
+        return out;
+    }
+    let arch = isa.triple().architecture;
+    let x64 = arch == target_lexicon::Architecture::X86_64;
+    let aarch64 = matches!(arch, target_lexicon::Architecture::Aarch64(_));
+    let vex_ok = !crate::env_is("PLIRON_X64_VEX", "0");
+    if !x64 && !aarch64 {
+        return out;
+    }
+    for f in st.funcs.values() {
+        let key = crate::iropt::state::tf::isa_key(f.target_features, x64, aarch64, vex_ok);
+        if key == 0 || out.contains_key(&key) {
+            continue;
+        }
+        let Ok(mut b) = cranelift_codegen::isa::lookup(isa.triple().clone()) else {
+            continue;
+        };
+        for v in isa.isa_flags() {
+            let _ = b.set(v.name, &v.value_string());
+        }
+        for flag in crate::iropt::state::tf::clif_flags(key, x64, aarch64, vex_ok) {
+            let _ = b.enable(flag);
+        }
+        if let Ok(derived) = b.finish(isa.flags().clone()) {
+            out.insert(key, derived);
+        }
+    }
+    out
 }
 
 /// One queued function job: the declaration index (phase (C) re-orders
@@ -1122,7 +1183,7 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
                 region_nn: &j.region_nn,
                 cur_step: "",
                 clctx,
-                isa: &*sh.isa,
+                isa: sh.fn_isa(j.target_features),
                 fname: n,
                 func_id: j.id,
                 uen_syms: &j.uen_syms,
@@ -1334,12 +1395,13 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
         eprintln!("ra2x: ==== {n} ====");
         cranelift_codegen::ra_set_explain(true);
     }
+    let fn_isa = sh.fn_isa(j.target_features);
     // r[impl clif.lower.vecretry]
     let mut vec_retry = 0;
     let defr = loop {
         let defr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             clctx
-                .compile(&*sh.isa, &mut ControlPlane::default())
+                .compile(fn_isa, &mut ControlPlane::default())
                 .map(|_| ())
                 .map_err(|e| e.inner)
         }));
@@ -2269,11 +2331,13 @@ pub fn lower_module<'a>(
     } else {
         FxHashSet::default()
     };
+    let fn_isas = build_fn_isas(&isa, st);
     // Read-only job inputs, owned so `FnJob`s are `'static` and can ride
     // the process-wide pool.
     let shared = Arc::new(JobShared {
         dbg: st.dbg.is_some(),
         isa: isa.clone(),
+        fn_isas,
         target: st.target,
         tcfg: cfg,
         simd,
@@ -2602,6 +2666,7 @@ pub fn lower_module<'a>(
                     dump: crate::env_get("PLIRON_CLIF").is_some_and(|f| n.contains(f)),
                     unopt: st.unopt || st.dead_unopt.contains(n),
                     fcc: None,
+                    target_features: f.target_features,
                 },
             );
             m.clear_context(&mut clctx);
@@ -3511,6 +3576,7 @@ pub fn lower_clif_wasm(
     let shared = Arc::new(JobShared {
         dbg: st.dbg.is_some(),
         isa: isa.clone(),
+        fn_isas: FxHashMap::default(),
         target: st.target,
         tcfg: cfg,
         simd,
@@ -3716,6 +3782,7 @@ pub fn lower_clif_wasm(
                 dump: crate::env_get("PLIRON_CLIF").is_some_and(|s| n.contains(&s)),
                 unopt: st.unopt || st.dead_unopt.contains(n),
                 fcc: None,
+                target_features: 0,
             },
         );
         m.clear_context(&mut clctx);
@@ -7608,6 +7675,38 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vshl" => self.b.ins().ishl(a[0], a[1]),
             "pliron.vshr.u" => self.b.ins().ushr(a[0], a[1]),
             "pliron.vshr.s" => self.b.ins().sshr(a[0], a[1]),
+            // Native x86 / portable SIMD ops mapped directly to Cranelift vector insts.
+            "pliron.vpshufb" => self.b.ins().x86_pshufb(a[0], a[1]),
+            "pliron.vfmin_x86" => {
+                // Exact x86 minps/minpd semantics: returns y unless x < y.
+                // Matches Cranelift lower.isle rule `bitselect(bitcast(fcmp(lt, x, y)), x, y)`.
+                let c = self.b.ins().fcmp(FloatCC::LessThan, a[0], a[1]);
+                let c = pliron_clif_opt::vecsel::bitcast_to(&mut self.b, rt, c);
+                self.b.ins().bitselect(c, a[0], a[1])
+            }
+            "pliron.vfmax_x86" => {
+                // Exact x86 maxps/maxpd semantics: returns y unless x > y (i.e. y < x).
+                let c = self.b.ins().fcmp(FloatCC::LessThan, a[1], a[0]);
+                let c = pliron_clif_opt::vecsel::bitcast_to(&mut self.b, rt, c);
+                self.b.ins().bitselect(c, a[0], a[1])
+            }
+            "pliron.vcvtt_s32" => self.b.ins().x86_cvtt2dq(rt, a[0]),
+            "pliron.vsnarrow" => self.b.ins().snarrow(a[0], a[1]),
+            "pliron.vunarrow" => self.b.ins().unarrow(a[0], a[1]),
+            "pliron.vpmaddwd" => self.b.ins().sdot(a[0], a[1]),
+            // Cranelift's `x86_pmaddubsw(x, y)` lowers to `(x64_pmaddubsw y x)`
+            // (taking signed bytes first, unsigned bytes second), opposite to
+            // Intel/LLVM `pmadd.ub.sw(unsigned, signed)` — swap operands here.
+            "pliron.vpmaddubsw" => self.b.ins().x86_pmaddubsw(a[1], a[0]),
+            "pliron.vpsadbw" => self.b.ins().x86_psadbw(a[0], a[1]),
+            "pliron.vsadd_sat" => self.b.ins().sadd_sat(a[0], a[1]),
+            "pliron.vuadd_sat" => self.b.ins().uadd_sat(a[0], a[1]),
+            "pliron.vssub_sat" => self.b.ins().ssub_sat(a[0], a[1]),
+            "pliron.vusub_sat" => self.b.ins().usub_sat(a[0], a[1]),
+            "pliron.vsmin" => self.b.ins().smin(a[0], a[1]),
+            "pliron.vsmax" => self.b.ins().smax(a[0], a[1]),
+            "pliron.vumin" => self.b.ins().umin(a[0], a[1]),
+            "pliron.vumax" => self.b.ins().umax(a[0], a[1]),
             // Truncate each lane to half width: mask to the low half (so
             // the saturating `unarrow` is exact), narrow into a 128-bit
             // vector, keep its low 64 bits (`rt` is a 64-bit vector).

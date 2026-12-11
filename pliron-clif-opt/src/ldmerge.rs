@@ -71,20 +71,36 @@ fn iconst(func: &Function, v: Value) -> Option<i64> {
     }
 }
 
-/// `v` as a narrow unsigned load: `uloadN`, or `uextend (load.iN)`.
+/// `v` as a narrow unsigned load: `uloadN`, `uextend (load.iN)`, or
+/// `ireduce.T (uloadN)` where `T` is at least `N` bytes wide (truncating
+/// only zero upper bits).
 /// Returns (load inst, base, offset, width in bytes, flags).
 fn narrow_load(func: &Function, v: Value) -> Option<(Inst, Value, i64, i64, MemFlagsData)> {
     let v = func.dfg.resolve_aliases(v);
+    let dest_bytes = i64::from(func.dfg.value_type(v).bytes());
     let ValueDef::Result(mut i, 0) = func.dfg.value_def(v) else {
         return None;
     };
-    if let InstructionData::Unary {
-        opcode: Opcode::Uextend,
-        arg,
-    } = func.dfg.insts[i]
-        && let ValueDef::Result(li, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg))
-    {
-        i = li;
+    let mut reduced = false;
+    match func.dfg.insts[i] {
+        InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } => {
+            if let ValueDef::Result(li, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg)) {
+                i = li;
+            }
+        }
+        InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg,
+        } => {
+            if let ValueDef::Result(li, 0) = func.dfg.value_def(func.dfg.resolve_aliases(arg)) {
+                i = li;
+                reduced = true;
+            }
+        }
+        _ => {}
     }
     match func.dfg.insts[i] {
         InstructionData::Load {
@@ -97,14 +113,19 @@ fn narrow_load(func: &Function, v: Value) -> Option<(Inst, Value, i64, i64, MemF
                 Opcode::Uload8 => 1,
                 Opcode::Uload16 => 2,
                 Opcode::Uload32 => 4,
-                Opcode::Load => match func.dfg.value_type(func.dfg.first_result(i)) {
-                    t if t == types::I8 => 1,
-                    t if t == types::I16 => 2,
-                    t if t == types::I32 => 4,
-                    _ => return None,
-                },
+                Opcode::Load if !reduced => {
+                    match func.dfg.value_type(func.dfg.first_result(i)) {
+                        t if t == types::I8 => 1,
+                        t if t == types::I16 => 2,
+                        t if t == types::I32 => 4,
+                        _ => return None,
+                    }
+                }
                 _ => return None,
             };
+            if reduced && dest_bytes < w {
+                return None;
+            }
             Some((
                 i,
                 func.dfg.resolve_aliases(arg),
@@ -434,4 +455,30 @@ pub fn run(func: &mut Function) -> usize {
         });
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_ireduce_uload8_pair() {
+        let src = "function %f(i64) -> i16 {
+        block0(v0: i64):
+            v1 = uload8.i32 notrap v0
+            v2 = uload8.i32 notrap v0+1
+            v3 = ireduce.i16 v1
+            v4 = ireduce.i16 v2
+            v5 = iconst.i16 8
+            v6 = ishl v4, v5
+            v7 = bor v3, v6
+            return v7
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let merged = run(&mut func);
+        assert_eq!(merged, 1);
+        let text = format!("{func}");
+        assert!(text.contains("load.i16 notrap little"), "expected merged i16 load:\n{text}");
+        assert!(!text.contains("uload8"), "old uload8s should be dead:\n{text}");
+    }
 }

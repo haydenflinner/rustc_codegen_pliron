@@ -1928,6 +1928,18 @@ t_simdshift() {
   fi
 }
 
+t_simd_tf() {
+  # Per-function #[target_feature] ISA propagation, inline-guard safety, and
+  # native x86-64 / portable SIMD intrinsic lowering must match stock rustc.
+  rustc --edition 2021 -O tests/simd_tf/main.rs -o $out/simd_tf_stock$exe || return 1
+  local want
+  want="$($out/simd_tf_stock$exe | tr -d '\r')" || return 1
+  rustc $BE --edition 2021 -O tests/simd_tf/main.rs -o $out/simd_tf$exe &&
+      [[ "$($out/simd_tf$exe | tr -d '\r')" == "$want" ]] &&
+  rustc $BE --edition 2021 tests/simd_tf/main.rs -o $out/simd_tf0$exe &&
+      [[ "$($out/simd_tf0$exe | tr -d '\r')" == "$want" ]] || return 1
+}
+
 # r[verify clif.lower.shift128k]
 t_shift128k() {
   # i128 shifts by a constant lower as 64-bit halves; the generic path
@@ -2470,6 +2482,7 @@ want shift128k && t_shift128k
 want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2
 want simdshift && t_simdshift
+want simd_tf && t_simd_tf
 want invokeblk && t_invokeblk
 # resumehoist looks for inlined `_Unwind_Resume` invokes; on Windows MIR
 # resumes lower to `pliron.eh.rethrow` via cleanup_ret (funclet path), so

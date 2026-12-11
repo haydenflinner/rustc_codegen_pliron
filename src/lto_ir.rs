@@ -211,6 +211,7 @@ pub struct SerFunc {
     pub ret_nonnull: u64,
     pub nparams: usize,
     pub tail_cc: bool,
+    pub target_features: u32,
     pub body: Option<SerBody>,
 }
 
@@ -1006,6 +1007,7 @@ pub fn encode_module(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Opti
             ret_nonnull: f.ret_nonnull,
             nparams: f.nparams,
             tail_cc: f.tail_cc,
+            target_features: f.target_features,
             body,
         });
     }
@@ -1943,6 +1945,7 @@ pub fn merge_modules(
                 ret_nonnull: f.ret_nonnull,
                 nparams: f.nparams,
                 tail_cc: f.tail_cc,
+                target_features: f.target_features,
             },
         );
         if w.has_body {
