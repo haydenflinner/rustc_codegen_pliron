@@ -2,7 +2,39 @@
 
 Verified `--release` test suites, flagship binaries/examples, self-hosting, WebAssembly, and Windows MSVC results for `rustc_codegen_pliron`. All runs use the pliron → Cranelift codegen backend with no LLVM (`-Zcodegen-backend=librustc_codegen_pliron.{so,dll} -Cpanic=unwind`).
 
-Last verified on `main` (rustc `1.101.0-nightly`).
+Last verified on `main` (`81102180`, rustc `1.101.0-nightly`).
+
+---
+
+## Three-Machine Release Scorecard (`81102180`, pliron / LLVM)
+
+Parity card (`harness/parity.py`, weighted log scale: `100 + 50·log2(LLVM/pliron)`, `100` = LLVM parity, `< 1.0×` = pliron faster/smaller). Native kernel runtime on macOS and Linux verified via 3-round interleaved A/B runs on the compiled `pliron-bench` binaries to eliminate E-core and frequency-scaling skew.
+
+| Machine & Target | Overall | SPD (runtime) | CMP (`-O` compile) | Dev `-O0 -g` (`syn`) | MEM (peak RSS) | SIZ (code size) | STK (`regex-syntax` / `syn`) | COR |
+|---|---|---|---|---|---|---|---|---|
+| **macOS arm64** (`Apple M3 Max`, 14C / 36 GB, `aarch64-apple-darwin`) | **101** | **109** (`0.884×`: native **`0.870×`** · wasm **`0.899×`**) | **110** (**`0.871×`**; `syn` `0.97×`) | **`0.676×`** (`1.69s` vs `2.49s` med; `1.50s` vs `1.63s` best) | **80** (`1.321×`) | **88** (`1.182×`; `syn` **`0.799×`**) | **97** (`1.041×` / **`0.806×`**) | **100** |
+| **Windows x86-64 MSVC** (`Core i7-12700K`, 12C/20T / 32 GB, `x86_64-pc-windows-msvc`) | **99** | **101** (native **`0.980×`**) | **120** (**`0.760×`**; faster on all 5 inputs, `syn` `0.81×`) | **`0.911×`** (`1.75s` vs `1.92s`) | **76** (`1.389×`) | **88** (`1.183×`; `syn` **`0.749×`**) | **95** (`1.072×` / **`0.881×`**) | **100** (`153/153` gate) |
+| **Linux x86-64** (`Core i7-7700`, 4C/8T / 62 GB, `x86_64-unknown-linux-gnu`) | **96** | **106** (`0.929×`: native **`0.979×`** · wasm **`0.882×`**) | **93** (`1.098×`; `syn` `1.07×`, `kernels` `0.99×`) | **`0.909×`** (`2.12s` vs `2.34s`, TPDE `99.66%`) | **72** (`1.466×`) | **84** (`1.241×`; `syn` **`0.863×`**) | **94** (`1.087×` / **`0.796×`**) | **100** (`153/153` gate) |
+
+### Real-World 8-Crate Application Benchmark (`x86_64-unknown-linux-gnu`, `big-vps`, `81102180`)
+
+One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157`, `toml 0.8.23`, `regex 1.13.2`, `flate2 1.1.11` pure-Rust `miniz_oxide`, `sha2 0.10.9`, `tiny-skia 0.12.0`, `hashbrown 0.17.2`), compiled end-to-end with stock LLVM vs Pliron, 5 interleaved A/B trials with exact output checksum verification:
+
+- **Dev clean build (`cargo build`, `-O0 -g`, TPDE default-on)**: **Pliron `11.16s` vs LLVM `11.74s` (`0.951×` — 4.9% faster than LLVM)**
+- **Release clean build (`cargo build --release`, `-O3`)**: Pliron `38.70s` vs LLVM `27.06s` (`1.430×`); binary `.text`: `6.20 MB` vs `4.16 MB` (`1.490×`)
+
+| Workload | Description | LLVM (ms) | Pliron (ms) | Pliron / LLVM | Parity |
+|---|---|---:|---:|---:|---|
+| `syn_parse` | Parse all of `syn/src/*.rs` (~50 kLOC) × 4 | 340.98 | 362.77 | **1.064×** | exact |
+| `hashbrown_100k` | 100k inserts + 100k lookups × 8 (`hashbrown 0.17.2`) | 14.26 | 16.20 | **1.136×** | exact |
+| `serde_json` | Parse & re-serialize `syn.json` (~100 KB) × 120 | 75.80 | 90.05 | **1.188×** | exact |
+| `sha256` | Pure-Rust SHA-256 over 435 KB × 200 (`sha2 0.10.9`) | 352.30 | 430.66 | **1.222×** | exact |
+| `flate2_deflate` | Pure-Rust DEFLATE compress + decompress 435 KB × 15 | 203.61 | 267.69 | **1.315×** | exact |
+| `toml_roundtrip` | Parse & serialize `Cargo.lock` × 60 (`toml 0.8.23`) | 126.08 | 166.22 | **1.318×** | exact |
+| `regex_search` | 4 regexes over 435 KB `lower.rs` × 15 (`regex 1.13.2`) | 295.97 | 415.91 | **1.405×** | exact |
+| `tiny_skia_2d` | 512×512 anti-aliased Bezier fill + stroke × 150 | 24.23 | 105.63 | 4.360× | exact *(AVX2 rasterizer)* |
+| **Geomean (7 general Rust apps)** | Excluding explicit AVX2 rasterizer (`tiny_skia_2d`) | — | — | **1.226×** | **7/7 exact** |
+| **Geomean (all 8 apps)** | Including `tiny_skia_2d` | — | — | **1.441×** | **8/8 exact** |
 
 ---
 
