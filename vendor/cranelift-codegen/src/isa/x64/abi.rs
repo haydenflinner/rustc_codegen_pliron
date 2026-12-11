@@ -672,7 +672,22 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             let stack_bytes_to_pop = u16::try_from(stack_bytes_to_pop).unwrap();
             asm::inst::retq_i::new(stack_bytes_to_pop).into()
         };
-        smallvec![Inst::External { inst }]
+        // Avoid AVX->SSE transition stalls in callers/callees. Do not clear
+        // when this function returns a wide vector in a register: that would
+        // zero the upper half of the result itself.
+        if _isa_flags.has_avx()
+            && super::inst::wide_vector_bits() >= 256
+            && !crate::pliron_thread_vector_ret()
+        {
+            smallvec![
+                Inst::External {
+                    inst: asm::inst::vzeroupper_zo::new().into(),
+                },
+                Inst::External { inst }
+            ]
+        } else {
+            smallvec![Inst::External { inst }]
+        }
     }
 
     fn gen_probestack(insts: &mut SmallInstVec<Self::I>, frame_size: u32) {

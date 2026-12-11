@@ -101,9 +101,9 @@ pub fn list() -> Vec<Inst> {
         inst("vminpd", fmt("Z", [w(xmm1), r(xmm2), r(xmm_m512)]), z(Full)._66()._0f().w1().op(0x5D).r(), (_64b | compat) & avx512f),
         inst("vmaxpd", fmt("Y", [w(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f().op(0x5F).r(), (_64b | compat) & avx),
         inst("vmaxpd", fmt("Z", [w(xmm1), r(xmm2), r(xmm_m512)]), z(Full)._66()._0f().w1().op(0x5F).r(), (_64b | compat) & avx512f),
-        inst("vsqrtpd", fmt("Y", [w(xmm1), r(xmm_m256)]), y()._66()._0f().op(0x59).r(), (_64b | compat) & avx),
-        inst("vsqrtpd", fmt("Z", [w(xmm1), r(xmm_m512)]), z(Full)._66()._0f().w1().op(0x59).r(), (_64b | compat) & avx512f),
-        inst("vfmadd213pd", fmt("Y", [rw(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().op(0xA8).r(), (_64b | compat) & fma),
+        inst("vsqrtpd", fmt("Y", [w(xmm1), r(xmm_m256)]), y()._66()._0f().op(0x51).r(), (_64b | compat) & avx),
+        inst("vsqrtpd", fmt("Z", [w(xmm1), r(xmm_m512)]), z(Full)._66()._0f().w1().op(0x51).r(), (_64b | compat) & avx512f),
+        inst("vfmadd213pd", fmt("Y", [rw(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().w1().op(0xA8).r(), (_64b | compat) & fma),
         inst("vfmadd213pd", fmt("Z", [rw(xmm1), r(xmm2), r(xmm_m512)]), z(Full)._66()._0f38().w1().op(0xA8).r(), (_64b | compat) & avx512f),
 
         // pliron: missing packed-single ops (min/max/sqrt) at 256/512.
@@ -111,8 +111,8 @@ pub fn list() -> Vec<Inst> {
         inst("vminps", fmt("Z", [w(xmm1), r(xmm2), r(xmm_m512)]), z(Full)._0f().w0().op(0x5D).r(), (_64b | compat) & avx512f),
         inst("vmaxps", fmt("Y", [w(xmm1), r(xmm2), r(xmm_m256)]), y()._0f().op(0x5F).r(), (_64b | compat) & avx),
         inst("vmaxps", fmt("Z", [w(xmm1), r(xmm2), r(xmm_m512)]), z(Full)._0f().w0().op(0x5F).r(), (_64b | compat) & avx512f),
-        inst("vsqrtps", fmt("Y", [w(xmm1), r(xmm_m256)]), y()._0f().op(0x59).r(), (_64b | compat) & avx),
-        inst("vsqrtps", fmt("Z", [w(xmm1), r(xmm_m512)]), z(Full)._0f().w0().op(0x59).r(), (_64b | compat) & avx512f),
+        inst("vsqrtps", fmt("Y", [w(xmm1), r(xmm_m256)]), y()._0f().op(0x51).r(), (_64b | compat) & avx),
+        inst("vsqrtps", fmt("Z", [w(xmm1), r(xmm_m512)]), z(Full)._0f().w0().op(0x51).r(), (_64b | compat) & avx512f),
 
         // pliron: vector conversions at 256/512 (fcvt family, fvpromote/fdemote, swiden/uwiden inputs).
         inst("vcvtdq2ps", fmt("Y", [w(xmm1), r(xmm_m256)]), y()._0f().op(0x5B).r(), (_64b | compat) & avx),
@@ -139,15 +139,15 @@ pub fn list() -> Vec<Inst> {
         inst("vrndscalepd", fmt("ZI", [w(xmm1), r(xmm_m512), r(imm8)]), z(Full)._66()._0f3a().w1().op(0x09).r().ib(), (_64b | compat) & avx512f),
 
         // pliron: lane broadcasts for `splat` at 256; d/q at 512, b/w need AVX512BW.
-        inst("vpbroadcastb", fmt("Y", [w(xmm1), r(xmm_m8)]), y()._66()._0f38().w0().op(0x7A).r(), (_64b | compat) & avx2),
-        inst("vpbroadcastw", fmt("Y", [w(xmm1), r(xmm_m16)]), y()._66()._0f38().w0().op(0x7B).r(), (_64b | compat) & avx2),
-        inst("vpbroadcastd", fmt("Y", [w(xmm1), r(xmm_m32)]), y()._66()._0f38().w0().op(0x7C).r(), (_64b | compat) & avx2),
-        inst("vpbroadcastq", fmt("Y", [w(xmm1), r(xmm_m64)]), y()._66()._0f38().w0().op(0x7D).r(), (_64b | compat) & avx2),
+        inst("vpbroadcastb", fmt("Y", [w(xmm1), r(xmm_m8)]), y()._66()._0f38().w0().op(0x78).r(), (_64b | compat) & avx2),
+        inst("vpbroadcastw", fmt("Y", [w(xmm1), r(xmm_m16)]), y()._66()._0f38().w0().op(0x79).r(), (_64b | compat) & avx2),
+        inst("vpbroadcastd", fmt("Y", [w(xmm1), r(xmm_m32)]), y()._66()._0f38().w0().op(0x58).r(), (_64b | compat) & avx2),
+        inst("vpbroadcastq", fmt("Y", [w(xmm1), r(xmm_m64)]), y()._66()._0f38().w0().op(0x59).r(), (_64b | compat) & avx2),
         inst("vbroadcastsd", fmt("Y", [w(xmm1), r(xmm_m64)]), y()._66()._0f38().w0().op(0x19).r(), (_64b | compat) & avx),
-        inst("vpbroadcastb", fmt("Z", [w(xmm1), r(xmm_m8)]), z(Full)._66()._0f38().w0().op(0x7A).r(), (_64b | compat) & avx512bw),
-        inst("vpbroadcastw", fmt("Z", [w(xmm1), r(xmm_m16)]), z(Full)._66()._0f38().w0().op(0x7B).r(), (_64b | compat) & avx512bw),
-        inst("vpbroadcastd", fmt("Z", [w(xmm1), r(xmm_m32)]), z(Full)._66()._0f38().w0().op(0x7C).r(), (_64b | compat) & avx512f),
-        inst("vpbroadcastq", fmt("Z", [w(xmm1), r(xmm_m64)]), z(Full)._66()._0f38().w1().op(0x7D).r(), (_64b | compat) & avx512f),
+        inst("vpbroadcastb", fmt("Z", [w(xmm1), r(xmm_m8)]), z(Full)._66()._0f38().w0().op(0x78).r(), (_64b | compat) & avx512bw),
+        inst("vpbroadcastw", fmt("Z", [w(xmm1), r(xmm_m16)]), z(Full)._66()._0f38().w0().op(0x79).r(), (_64b | compat) & avx512bw),
+        inst("vpbroadcastd", fmt("Z", [w(xmm1), r(xmm_m32)]), z(Full)._66()._0f38().w0().op(0x58).r(), (_64b | compat) & avx512f),
+        inst("vpbroadcastq", fmt("Z", [w(xmm1), r(xmm_m64)]), z(Full)._66()._0f38().w1().op(0x59).r(), (_64b | compat) & avx512f),
         inst("vbroadcastsd", fmt("Z", [w(xmm1), r(xmm_m64)]), z(Full)._66()._0f38().w0().op(0x19).r(), (_64b | compat) & avx512f),
 
         // pliron: packed-int add/sub/mul at 256 (AVX2); 512 splits F (d/q) vs BW (b/w).
@@ -286,6 +286,10 @@ pub fn list() -> Vec<Inst> {
         inst("vpsrlq", fmt("YI", [w(xmm1), r(xmm2), r(imm8)]), y()._66()._0f().op(0x73).digit(2).ib(), (_64b | compat) & avx2),
         inst("vpsrlq", fmt("ZI", [w(xmm1), r(xmm_m512), r(imm8)]), z(Full)._66()._0f().w1().op(0x73).digit(2).ib(), (_64b | compat) & avx512f),
         inst("vpsraq", fmt("ZI", [w(xmm1), r(xmm_m512), r(imm8)]), z(Full)._66()._0f().w1().op(0x72).digit(4).ib(), (_64b | compat) & avx512f),
+
+        // pliron: clear dirty ymm/zmm upper state before leaving AVX code.
+        // The DSL has no zero-operand VEX pattern, so encoding is custom.
+        inst("vzeroupper", fmt("ZO", []), vex(L128)._0f().op(0x77), (_64b | compat) & avx).custom(Encode),
 
         // pliron: byte/128-bit-lane permutes at 256.
         inst("vpshufb", fmt("Y", [w(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().op(0x00).r(), (_64b | compat) & avx2),

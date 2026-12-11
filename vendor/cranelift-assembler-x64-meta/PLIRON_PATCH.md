@@ -42,4 +42,7 @@ Submit upstream once proven, then drop this copy.
    `vpshufb` Y, `vpalignr` YI, `vperm2i128` YI, and immediate `vpermq`
    YI. These complete the 256-bit encodings needed by the x64 AVX2
    lowering work; the shuffle/permute ISLE users are added incrementally
-   with their correctness proofs.
+   with their correctness proofs. The packed-square-root entries use
+   opcode 0x51 (0x59 is multiply), lane broadcasts use the architectural
+   0x78/0x79/0x58/0x59 opcodes (the 0x7A..0x7D forms are #UD), and
+   `vzeroupper` has a zero-operand custom encoding (`C5 F8 77`).

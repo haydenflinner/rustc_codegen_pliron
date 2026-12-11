@@ -2115,7 +2115,10 @@ fn avx2_wide_intrinsic_ok(n: &str) -> bool {
         n,
         "pliron.vbitselect"
             | "pliron.vhigh_bits"
+            | "pliron.vfmin_x86"
+            | "pliron.vfmax_x86"
             | "pliron.vpshufb"
+            | "pliron.vswizzle"
             | "pliron.vsplat"
             | "pliron.vshl"
             | "pliron.vshr.u"
@@ -2189,6 +2192,12 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
         .unwrap_or(false);
     let taken = address_taken(ctx, st);
     let mut ok: std::collections::HashMap<(TypeHandle, u64), bool> = Default::default();
+    // Representation-equivalence edges. A bitcast (or a mixed-type vector
+    // operation) is valid only when all of its vector types choose the same
+    // leaf width; widening one side while another use narrows the other makes
+    // a width-mismatched CLIF bitcast. Union every key occurring together and
+    // apply the component-wide conjunction below.
+    let mut links: std::collections::HashMap<(TypeHandle, u64), Vec<(TypeHandle, u64)>> = Default::default();
     fn note(
         ctx: &Context,
         ok: &mut std::collections::HashMap<(TypeHandle, u64), bool>,
@@ -2228,12 +2237,32 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
                     for t in tys {
                         collect_vec256(ctx, t, &mut keys);
                     }
-                    for k in keys {
+                    let ks: Vec<_> = keys.iter().copied().collect();
+                    for &k in &ks {
+                        links.entry(k).or_default().extend(ks.iter().copied().filter(|&x| x != k));
                         let good = avx2 && avx2_wide_op_ok(ctx, op, k);
                         *ok.entry(k).or_insert(true) &= good;
                     }
                 }
             }
+        }
+    }
+    // Propagate each key's verdict across its representation-equivalence
+    // component with a small fixed-point scan (these components are tiny).
+    loop {
+        let mut changed = false;
+        for (k, ns) in &links {
+            if !ok.get(k).copied().unwrap_or(true) {
+                for n in ns {
+                    if let Some(g) = ok.get_mut(n).filter(|g| **g) {
+                        *g = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
     ok.into_iter()
@@ -6087,6 +6116,57 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.ins().bitcast(t, mf, x)
     }
 
+    /// Reinterpret a leaf list from one type layout as another. Same-width
+    /// leaves are a plain bitcast; a wide/narrow split mismatch (one ymm leaf
+    /// versus two xmm leaves) cannot be a CLIF bitcast, so round-trip the
+    /// leaf bytes through a temporary slot. This is the correctness floor for
+    /// type-punned promoted allocas; the AVX2 planner avoids it on hot paths
+    /// by choosing one representation for the connected vector types.
+    fn convert_leaf_layout(
+        &mut self,
+        xs: Vals,
+        from: &[(u64, ClType)],
+        to: &[(u64, ClType)],
+    ) -> Vals {
+        if xs.len() == to.len()
+            && xs
+                .iter()
+                .zip(to.iter())
+                .all(|(x, t)| self.b.func.dfg.value_type(*x).bits() == t.1.bits())
+        {
+            return xs
+                .into_iter()
+                .zip(to.iter())
+                .map(|(x, t)| self.bitcast_to(t.1, x))
+                .collect();
+        }
+        assert_eq!(
+            xs.len(),
+            from.len(),
+            "leaf value count does not match its source layout"
+        );
+        let end = |ls: &[(u64, ClType)]| {
+            ls.iter()
+                .map(|&(o, t)| o + t.bytes() as u64)
+                .max()
+                .unwrap_or(0)
+        };
+        let sz = end(from).max(end(to));
+        let slot = self.slot(sz.max(16), 16);
+        for (x, &(o, _)) in xs.iter().zip(from.iter()) {
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), *x, slot, o as i32);
+        }
+        to.iter()
+            .map(|&(o, t)| {
+                self.b
+                    .ins()
+                    .load(t, MemFlagsData::trusted(), slot, o as i32)
+            })
+            .collect()
+    }
+
     /// The native SIMD leaf type of `ty` and how many parts it splits into.
     fn native_leaf(&self, ty: TypeHandle) -> Option<(ClType, usize)> {
         match classify(self.ctx, ty) {
@@ -7481,30 +7561,31 @@ impl<'a, 'b> FnLower<'a, 'b> {
             self.set(op, r);
         } else if is!(AllocaOp) && self.vars.contains_key(&op.deref(ctx).get_result(ctx, 0)) {
         } else if is!(LoadOp) && self.vars.contains_key(&opnds[0]) {
-            let lv = self.ty_leaves(self.res_ty(op));
+            let lv = self.ty_leaves(self.res_ty(op)).clone();
+            let pv = self.ty_leaves(self.st.promoted[opnds[0]]).clone();
             let vars = self.vars[&opnds[0]].clone();
-            let r = vars
-                .into_iter()
-                .zip(lv.iter())
-                .map(|((var, vt), &(_, t))| {
-                    let x = self.b.use_var(var);
-                    if vt == t { x } else { self.bitcast_to(t, x) }
-                })
-                .collect();
+            let xs: Vals = vars.into_iter().map(|(var, _)| self.b.use_var(var)).collect();
+            let r = self.convert_leaf_layout(xs, &pv, &lv);
             self.set(op, r);
         } else if is!(StoreOp) && self.vars.contains_key(&opnds[1]) {
             let vs = self.get(opnds[0]);
             let vars = self.vars[&opnds[1]].clone();
+            let sl = self.ty_leaves(opnds[0].get_type(ctx)).clone();
+            let pv = self.ty_leaves(self.st.promoted[opnds[1]]).clone();
+            let vt: Vec<ClType> = vars.iter().map(|&(_, t)| t).collect();
+            let pl: Vec<(u64, ClType)> = pv
+                .iter()
+                .copied()
+                .zip(vt.iter().copied())
+                .map(|((o, _), t)| (o, t))
+                .collect();
+            let vs = self.convert_leaf_layout(vs, &sl, &pl);
             // `-g`: a promoted alloca's variables live in what it stores.
             let group = self.st.dbg.as_deref().filter(|d| d.values).and_then(|d| d.alloca_decls.get(&opnds[1]).copied());
             let lv = group.map(|_| self.ty_leaves(self.st.promoted[opnds[1]]));
             let mut labels = Vec::new();
-            for (k, (x, (var, vt))) in vs.into_iter().zip(vars).enumerate() {
-                let x = if self.b.func.dfg.value_type(x) == vt {
-                    x
-                } else {
-                    self.bitcast_to(vt, x)
-                };
+            for (k, (x, (var, _vt))) in vs.into_iter().zip(vars).enumerate() {
+                let x = x;
                 if let (Some(g), Some(lv)) = (group, &lv)
                     && let Some(&(o, t)) = lv.get(k)
                 {
@@ -7826,6 +7907,40 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .map(|x| if x.len() == 1 { x[0] } else { x[j] })
                 .collect()
         };
+        if name == "pliron.vswizzle" {
+            // Cross-lane fallback when the type stayed split: perform the
+            // index math in memory. The wide path below is one vpermd/vpermps;
+            // this path is only the correctness floor for types another op
+            // made ineligible for ymm.
+            let data = &ops[0];
+            let idxv = &ops[1];
+            let (dp, es) = self.spill_vec(opnds[0], data);
+            let (ip, ies) = self.spill_vec(opnds[1], idxv);
+            let rts = self.ty_leaves(self.res_ty(op));
+            let rt0 = rts[0].1;
+            let et = rt0.lane_type();
+            let lanes_per_leaf = rt0.lane_count() as u64;
+            let lanes = lanes_per_leaf * rts.len() as u64;
+            assert!(lanes.is_power_of_two(), "vswizzle lane count must be a power of two");
+            let it = self.b.func.dfg.value_type(idxv[0]).lane_type();
+            let mut out = Vals::new();
+            for (leaf, &(_, rt)) in rts.iter().enumerate() {
+                let z = self.b.func.dfg.constants.insert(vec![0u8; rt.bytes() as usize].into());
+                let mut v = self.b.ins().vconst(rt, z);
+                for l in 0..rt.lane_count() as u64 {
+                    let j = leaf as u64 * lanes_per_leaf + l;
+                    let mut ix = self.b.ins().load(it, MemFlagsData::trusted(), ip, (j * ies) as i32);
+                    ix = self.b.ins().band_imm_u(ix, (lanes - 1) as i64);
+                    ix = self.resize(ix, self.tcfg.pointer_type(), false);
+                    let off = self.b.ins().imul_imm_s(ix, es as i64);
+                    let addr = self.b.ins().iadd(dp, off);
+                    let x = self.b.ins().load(et, MemFlagsData::trusted(), addr, 0);
+                    v = self.b.ins().insertlane(v, x, l as u8);
+                }
+                out.push(v);
+            }
+            return self.set(op, out);
+        }
         if name == "pliron.vhigh_bits" {
             let rt = self.ty_leaves(self.res_ty(op))[0].1;
             let mut acc: Option<ir::Value> = None;
@@ -7949,6 +8064,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vshr.s" => self.b.ins().sshr(a[0], a[1]),
             // Native x86 / portable SIMD ops mapped directly to Cranelift vector insts.
             "pliron.vpshufb" => self.b.ins().x86_pshufb(a[0], a[1]),
+            "pliron.vswizzle" => self.b.ins().vswizzle(a[0], a[1]),
             "pliron.vfmin_x86" => {
                 // Exact x86 minps/minpd semantics: returns y unless x < y.
                 // Matches Cranelift lower.isle rule `bitselect(bitcast(fcmp(lt, x, y)), x, y)`.

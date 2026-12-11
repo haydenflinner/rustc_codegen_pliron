@@ -2958,15 +2958,23 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     p.clctx.compute_cfg();
     p.clctx.compute_domtree();
     let flags = p.isa.flags().clone();
-    if !p.target.own_isa() {
-        p.clctx.eliminate_unreachable_code(&flags).unwrap();
-        p.clctx.compute_cfg();
-        p.clctx.compute_domtree();
+    let eu = if !p.target.own_isa() {
+        p.clctx.eliminate_unreachable_code(&flags)
     } else {
-        p.clctx.eliminate_unreachable_code(p.isa).unwrap();
-        p.clctx.compute_cfg();
-        p.clctx.compute_domtree();
-    }
+        p.clctx.eliminate_unreachable_code(p.isa)
+    };
+    eu.unwrap_or_else(|e| {
+        let detail = match &e {
+            cranelift_codegen::CodegenError::Verifier(errs) => {
+                cranelift_codegen::print_errors::pretty_verifier_error(&p.clctx.func, None, errs.clone())
+            }
+            _ => format!("{e}
+{}", p.clctx.func.display()),
+        };
+        panic!("pre-egraph cleanup broke `{}`: {detail}", p.fname)
+    });
+    p.clctx.compute_cfg();
+    p.clctx.compute_domtree();
     let r = if !p.target.own_isa() {
         p.clctx.egraph_pass(&flags, &mut cp)
     } else {

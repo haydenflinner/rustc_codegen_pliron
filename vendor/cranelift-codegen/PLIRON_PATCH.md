@@ -3424,3 +3424,10 @@ entries and is not in this bug class.
     (`vpmovmskb`/`vmovmskps`/`vmovmskpd`, with the i16 duplicate-bit
     compression). `pliron-clif-lower` installs the width/vector-return
     facts around `Context::compile`.
+35. x64 AVX ymm transition hygiene (`src/isa/x64/abi.rs`): functions
+    compiled with the per-function wide-vector ceiling emit `vzeroupper`
+    before `ret` when AVX is enabled, except when the function returns a
+    wide vector in a register (clearing there would zero the result's
+    upper half). This keeps AVX2 kernels from leaving dirty ymm upper
+    state for SSE baseline callers. The encoding itself is the custom
+    zero-operand assembler form documented in the assembler patch files.

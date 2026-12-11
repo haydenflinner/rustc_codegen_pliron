@@ -1732,6 +1732,9 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "llvm.x86.avx2.permd" | "llvm.x86.avx2.permps" => {
+                if self.native_128(ret) {
+                    return Some(self.intrinsic("pliron.vswizzle", ret, &[a(0), a(1)]));
+                }
                 let one = rustc_abi::Align::ONE;
                 let slot = self.alloca(rustc_abi::Size::from_bytes(32), one);
                 self.store(a(0), slot, one);
