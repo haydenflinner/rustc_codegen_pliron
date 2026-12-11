@@ -1994,10 +1994,13 @@ pub fn lower_module<'a>(
     );
     let tpde_on = st.unopt
         && !hot
-        && st.dbg.is_none()
         && isa.triple().architecture == target_lexicon::Architecture::X86_64
         && isa.triple().binary_format == target_lexicon::BinaryFormat::Elf
-        && crate::env_is("PLIRON_TPDE", "1");
+        && !crate::env_is("PLIRON_TPDE", "0")
+        && !crate::env_is("PLIRON_SM_POISON", "1")
+        && !crate::env_set("PLIRON_CLIF")
+        && !crate::env_is("PLIRON_VERIFY", "1")
+        && !crate::env_is("PLIRON_RA_CHECK", "1");
     let mut internal = if tpde_on {
         FxHashSet::default()
     } else {
@@ -2339,7 +2342,8 @@ pub fn lower_module<'a>(
                 };
                 match crate::tpde::try_compile(ctx, st, f, &lookup, &mut referenced) {
                     Ok(comp) => {
-                        tpde_compiled.push((id, 16, n.clone(), comp));
+                        let align = st.fn_align.get(n.as_str()).copied().unwrap_or(0).max(16);
+                        tpde_compiled.push((id, align, n.clone(), comp));
                         continue;
                     }
                     Err(why) => {
@@ -2832,7 +2836,17 @@ pub fn lower_module<'a>(
             let len = comp.bytes.len() as u32;
             m.define_function_bytes(id, align.max(16), &comp.bytes, &comp.relocs)
                 .unwrap_or_else(|e| panic!("tpde define {n}: {e}"));
-            eh.add_raw_sysv_fp_function(m, id, len);
+            if st.dbg.is_some() {
+                dbg_fns.push(crate::dwarf::FnLines {
+                    id,
+                    sym: n,
+                    size: len,
+                    ranges: comp.dbg_ranges,
+                    vars: comp.dbg_vars,
+                    labels: Vec::new(),
+                });
+            }
+            eh.add_raw_sysv_fp_function(m, id, len, &comp.call_sites);
         }
     }
 

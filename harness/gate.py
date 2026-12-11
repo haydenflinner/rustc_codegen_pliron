@@ -105,8 +105,9 @@ OPTIN_STANZAS = {"bytescan": {"PLIRON_BYTESCAN": "1"},
                  # Emulated-EH fallback on Windows (native SEH is default-on):
                  # keep `PLIRON_SEH=0` exercised alongside default SEH.
                  "rusttailcc": {"PLIRON_SEH": "0"},
-                 # Single-pass x86-64 ELF -O0 prototype (falls back cleanly elsewhere).
-                 "o0std": {"PLIRON_TPDE": "1"}}
+                 # Cranelift Fastalloc fallback at -O0 (TPDE is default-on on x86-64 ELF):
+                 # keep `PLIRON_TPDE=0` exercised alongside default TPDE.
+                 "o0std": {"PLIRON_TPDE": "0"}}
 FUZZ_REGRESS = [538, 683, 730, 810, 1276, 1776, 1939, 2187, 2542, 2598, 3441, 3938, 4895, 4940, 5042, 5542, 8631, 12309, 21920,
                 13475, 16782, 16787, 16980, 17028, 18889, 20430, 24242, 26212, 26694, 27004, 27992, 30177,
                 31625, 22177, 30621, 30694, 30696, 31084, 31403, 202817, 308218]

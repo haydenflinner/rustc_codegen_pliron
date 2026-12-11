@@ -127,9 +127,95 @@ fn shared() {
     println!("option {n} {:?} {}", e.as_ref().map(|v| v + 1).unwrap_or_else(|s| s.len() as u8), e.is_err());
 }
 
+#[inline(never)]
+fn swap_pair(a: u64, b: u64) -> (u64, u64) {
+    (b, a)
+}
+
+#[inline(never)]
+fn pick_slice<'a>(cond: bool, a: &'a str, b: &'a str) -> &'a str {
+    if cond { a } else { b }
+}
+
+fn pairs_overflow_and_unwind() {
+    use std::hint::black_box as bb;
+    // Scalar pairs (RAX:RDX) + select + swap.
+    let (x, y) = swap_pair(bb(0x1122_3344_5566_7788), bb(0x99aa_bbcc_ddee_ff00));
+    println!("pair {x:#x} {y:#x} {}", pick_slice(bb(true), bb("alpha"), bb("beta")));
+    println!("pair2 {}", pick_slice(bb(false), bb("alpha"), bb("beta")));
+    // Overflow intrinsics across all integer widths (unsigned & signed).
+    println!(
+        "ovf8 {:?} {:?} {:?} {:?} {:?} {:?}",
+        bb(250u8).overflowing_add(bb(10)),
+        bb(10u8).overflowing_sub(bb(20)),
+        bb(20u8).overflowing_mul(bb(20)),
+        bb(120i8).overflowing_add(bb(10)),
+        bb(-120i8).overflowing_sub(bb(20)),
+        bb(-128i8).overflowing_mul(bb(-1)),
+    );
+    println!(
+        "ovf16 {:?} {:?} {:?} {:?} {:?} {:?}",
+        bb(65530u16).overflowing_add(bb(10)),
+        bb(5u16).overflowing_sub(bb(10)),
+        bb(300u16).overflowing_mul(bb(300)),
+        bb(32760i16).overflowing_add(bb(10)),
+        bb(-32760i16).overflowing_sub(bb(20)),
+        bb(i16::MIN).overflowing_mul(bb(-1)),
+    );
+    println!(
+        "ovf32 {:?} {:?} {:?} {:?} {:?} {:?}",
+        bb(u32::MAX).overflowing_add(bb(1)),
+        bb(0u32).overflowing_sub(bb(1)),
+        bb(100_000u32).overflowing_mul(bb(100_000)),
+        bb(i32::MAX).overflowing_add(bb(1)),
+        bb(i32::MIN).overflowing_sub(bb(1)),
+        bb(i32::MIN).overflowing_mul(bb(-1)),
+    );
+    println!(
+        "ovf64 {:?} {:?} {:?} {:?} {:?} {:?}",
+        bb(u64::MAX).overflowing_add(bb(1)),
+        bb(0u64).overflowing_sub(bb(1)),
+        bb(u64::MAX).overflowing_mul(bb(2)),
+        bb(i64::MAX).overflowing_add(bb(1)),
+        bb(i64::MIN).overflowing_sub(bb(1)),
+        bb(i64::MIN).overflowing_mul(bb(-1)),
+    );
+    println!(
+        "noovf {:?} {:?} {:?} {:?}",
+        bb(12u8).overflowing_mul(bb(10)),
+        bb(-12i8).overflowing_mul(bb(10)),
+        bb(-1000i32).overflowing_mul(bb(1000)),
+        bb(1_000_000i64).overflowing_mul(bb(-1_000_000)),
+    );
+    // Invoke + LSDA cleanup + catch_unwind through -O0 frames.
+    #[cfg(not(windows))]
+    {
+        struct Log(&'static str, Rc<RefCell<Vec<&'static str>>>);
+        impl Drop for Log {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let d2 = Rc::clone(&drops);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _outer = Log("outer", Rc::clone(&d2));
+            let _inner = Log("inner", Rc::clone(&d2));
+            if bb(true) {
+                panic!("tpde-unwind");
+            }
+        }));
+        std::panic::set_hook(prev);
+        println!("unwind err={} drops={:?}", res.is_err(), drops.borrow());
+    }
+}
+
 fn main() {
     sets();
     maps();
     seqs();
     shared();
+    pairs_overflow_and_unwind();
 }

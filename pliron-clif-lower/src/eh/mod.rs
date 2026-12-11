@@ -286,12 +286,19 @@ impl UnwindContext {
 
     /// Emit a minimal SysV x86-64 frame-pointer FDE (`push rbp; mov rbp, rsp`)
     /// for functions compiled directly by [`crate::tpde`], so `libunwind` can
-    /// unwind cleanly through TPDE frames to outer `catch_unwind` handlers.
-    pub fn add_raw_sysv_fp_function(&mut self, module: &mut dyn Module, func_id: FuncId, code_len: u32) {
+    /// unwind through TPDE frames and dispatch `invoke` landing pads via LSDA.
+    pub fn add_raw_sysv_fp_function(
+        &mut self,
+        module: &mut dyn Module,
+        func_id: FuncId,
+        code_len: u32,
+        call_sites: &[(u32, Option<(u32, bool)>)],
+    ) {
         if self.coff || self.cie_id.is_none() || code_len == 0 {
             return;
         }
-        let cie_id = if !self.lsda {
+        let has_handlers = self.lsda && call_sites.iter().any(|(_, h)| h.is_some());
+        let cie_id = if !self.lsda || has_handlers {
             self.cie_id.unwrap()
         } else {
             *self.cie_id_plain.get_or_insert_with(|| {
@@ -310,6 +317,61 @@ impl UnwindContext {
         fde.add_instruction(1, gimli::write::CallFrameInstruction::Offset(gimli::Register(6), -16));
         // Offset 4: after `mov rbp, rsp` (0x48 0x89 0xe5) — CFA is rbp+16.
         fde.add_instruction(4, gimli::write::CallFrameInstruction::CfaRegister(gimli::Register(6)));
+        if has_handlers {
+            let lsda = module.declare_anonymous_data(false, false).unwrap();
+            let encoding = Encoding {
+                format: Format::Dwarf32,
+                version: 1,
+                address_size: module.isa().frontend_config().pointer_bytes(),
+            };
+            let mut t = GccExceptTable {
+                call_sites: CallSiteTable(vec![]),
+                actions: ActionTable::new(),
+                type_info: TypeInfoTable::new(gimli::DW_EH_PE_udata4),
+            };
+            let catch_type = t.type_info.add(Address::Constant(0));
+            let catch_action = t.actions.add(Action {
+                kind: ActionKind::Catch(catch_type),
+                next_action: None,
+            });
+            for &(ret_off, handler) in call_sites {
+                let start = u64::from(ret_off - 1);
+                let (landing_pad, action_entry) = match handler {
+                    None => (0, None),
+                    Some((lp, false)) => (u64::from(lp), None),
+                    Some((lp, true)) => (u64::from(lp), Some(catch_action)),
+                };
+                t.call_sites.0.push(CallSite {
+                    start,
+                    length: 1,
+                    landing_pad,
+                    action_entry,
+                });
+            }
+            let mut w = WriterRelocate::new(self.endian);
+            t.write(&mut w, encoding).unwrap();
+            let mut data = DataDescription::new();
+            data.define(w.writer.into_vec().into_boxed_slice());
+            if !self.macho {
+                data.set_custom_section(".gcc_except_table");
+            }
+            for r in &w.relocs {
+                let DebugRelocName::Symbol(id) = r.name else {
+                    unreachable!()
+                };
+                let id = id as u32;
+                if id & 1 << 31 == 0 {
+                    let fr = module.declare_func_in_data(FuncId::from_u32(id), &mut data);
+                    data.write_function_addr(r.offset, fr);
+                } else {
+                    let gv =
+                        module.declare_data_in_data(DataId::from_u32(id & !(1 << 31)), &mut data);
+                    data.write_data_addr(r.offset, gv, 0);
+                }
+            }
+            module.define_data(lsda, &data).unwrap();
+            fde.lsda = Some(address_for_data(lsda));
+        }
         self.frame_table.add_fde(cie_id, fde);
     }
 

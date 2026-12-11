@@ -1,13 +1,17 @@
-//! Prototype TPDE-style single-pass x86-64 (SysV) codegen for `-Copt-level=0`.
+//! TPDE-style single-pass x86-64 (SysV ELF) codegen for `-Copt-level=0`.
 //!
-//! Opt-in via `PLIRON_TPDE=1` (diagnostics: `PLIRON_TPDE_STATS=1`).
+//! Default-on on x86-64 ELF at `-Copt-level=0` (opt-out via `PLIRON_TPDE=0`;
+//! diagnostics via `PLIRON_TPDE_STATS=1`).
 //!
 //! Compiles eligible pliron LLVM-dialect functions directly to x86-64 machine
-//! bytes + [`ModuleReloc`]s in a single RPO pass, bypassing CLIF construction,
-//! `FunctionBuilder`, ISLE instruction selection, VCode, and `regalloc2`.
-//! Functions using unsupported constructs (SIMD, floats, `i128`, `invoke`,
-//! inline asm, atomics, >6 ABI args, `byval`, TLS, or >12 KiB frames) return
-//! `None` and fall back cleanly to Cranelift.
+//! bytes + [`ModuleReloc`]s + `.eh_frame`/LSDA + `-g` DWARF ranges/vars in a
+//! single RPO pass, bypassing CLIF construction, `FunctionBuilder`, ISLE
+//! instruction selection, VCode, and `regalloc2`. Supports 0/1/2-leaf scalar
+//! values (`&str`, `&[T]`, `Option`, `Result`), `invoke` + `.gcc_except_table`
+//! landing pads, overflow intrinsics, and `-g` line tables / alloca variables.
+//! Functions using unsupported constructs (SIMD, floats, `i128`, inline asm,
+//! atomics, >6 ABI arg leaves, `byval`, TLS, or >12 KiB frames) return `Err`
+//! and fall back cleanly to Cranelift Fastalloc.
 //!
 //! Architecture (following TPDE's 3-phase design):
 //! 1. **RPO + Extended Liveness**: Order blocks in reverse postorder, detect
@@ -38,7 +42,7 @@ use pliron_llvm::ops::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::context::{ArgExt, ConstVal, FuncInfo, State, mask};
-use crate::types::{TyK, align_to, classify, size_align, struct_offsets};
+use crate::types::{TyK, align_to, classify, leaf_range, size_align, struct_offsets};
 
 /// Symbol table entry mirrored from `lower.rs` so `tpde` stays independent.
 #[derive(Clone, Copy)]
@@ -52,6 +56,13 @@ pub(crate) enum SymRef {
 pub(crate) struct Compiled {
     pub bytes: Vec<u8>,
     pub relocs: Vec<ModuleReloc>,
+    /// `(call_ret_off, Option<(landing_pad_off, is_catch)>)`, strictly ordered
+    /// by `call_ret_off`. Empty when the function has no `invoke` handlers.
+    pub call_sites: Vec<(u32, Option<(u32, bool)>)>,
+    /// `-g`: `(start, end, dbg_loc)` ranges relative to function start.
+    pub dbg_ranges: Vec<(u32, u32, u32)>,
+    /// `-g`: `(decl_group, rbp_offset)` for variable-holding allocas.
+    pub dbg_vars: Vec<(u32, i64)>,
 }
 
 // x86-64 GPR encodings.
@@ -74,12 +85,13 @@ const ARG_REGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 /// Max static alloca + spill frame we emit without inline stack probing.
 const MAX_ALLOCA_BYTES: u64 = 12 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum ScalarTy {
     I1,
     I8,
     I16,
     I32,
+    #[default]
     I64,
     Ptr,
 }
@@ -106,6 +118,179 @@ impl ScalarTy {
             Self::I64 | Self::Ptr => 64,
         }
     }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::I1 | Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 4,
+            Self::I64 | Self::Ptr => 8,
+        }
+    }
+}
+
+/// Flattened scalar leaves `(byte_offset, ScalarTy)` of an eligible pliron type
+/// (0 leaves for void/ZST, 1 leaf for scalar/wrapper, 2 leaves for scalar pair).
+#[derive(Clone, Copy, Debug, Default)]
+struct ValueShape {
+    leaves: [(u32, ScalarTy); 2],
+    len: u8,
+}
+
+impl ValueShape {
+    fn slice(&self) -> &[(u32, ScalarTy)] {
+        &self.leaves[..self.len as usize]
+    }
+}
+
+/// Flattened scalar value IDs (0, 1, or 2) backing one pliron SSA `Value`.
+#[derive(Clone, Copy, Debug, Default)]
+struct ValParts {
+    ids: [u32; 2],
+    len: u8,
+}
+
+impl ValParts {
+    const EMPTY: Self = Self { ids: [0, 0], len: 0 };
+    fn from_slice(s: &[u32]) -> Option<Self> {
+        match s {
+            [] => Some(Self::EMPTY),
+            &[a] => Some(Self { ids: [a, 0], len: 1 }),
+            &[a, b] => Some(Self { ids: [a, b], len: 2 }),
+            _ => None,
+        }
+    }
+    fn slice(&self) -> &[u32] {
+        &self.ids[..self.len as usize]
+    }
+}
+
+fn push_leaf(out: &mut Vec<(u32, ScalarTy)>, off: u64, ty: ScalarTy) -> Option<()> {
+    if out.len() >= 2 {
+        return None;
+    }
+    let off32 = u32::try_from(off).ok()?;
+    out.push((off32, ty));
+    Some(())
+}
+
+fn collect_leaves(
+    ctx: &Context,
+    ty: TypeHandle,
+    base: u64,
+    out: &mut Vec<(u32, ScalarTy)>,
+) -> Option<()> {
+    match classify(ctx, ty) {
+        TyK::Void => Some(()),
+        TyK::Int(1) => push_leaf(out, base, ScalarTy::I1),
+        TyK::Int(8) => push_leaf(out, base, ScalarTy::I8),
+        TyK::Int(16) => push_leaf(out, base, ScalarTy::I16),
+        TyK::Int(32) => push_leaf(out, base, ScalarTy::I32),
+        TyK::Int(64) => push_leaf(out, base, ScalarTy::I64),
+        TyK::Ptr => push_leaf(out, base, ScalarTy::Ptr),
+        TyK::Struct(fs, packed) => {
+            let (offs, _, _) = struct_offsets(ctx, &fs, packed);
+            for (f, o) in fs.iter().zip(offs) {
+                collect_leaves(ctx, *f, base + o, out)?;
+            }
+            Some(())
+        }
+        TyK::Array(e, n) => {
+            if n == 0 {
+                return Some(());
+            }
+            let mut elem = Vec::new();
+            collect_leaves(ctx, e, 0, &mut elem)?;
+            if elem.is_empty() {
+                return Some(());
+            }
+            if (elem.len() as u64).saturating_mul(n) > 2 {
+                return None;
+            }
+            let (es, _) = size_align(ctx, e);
+            for i in 0..n {
+                for &(eo, sc) in &elem {
+                    push_leaf(out, base + i * es + eo as u64, sc)?;
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn shape_of(ctx: &Context, ty: TypeHandle) -> Option<ValueShape> {
+    let mut out = Vec::new();
+    collect_leaves(ctx, ty, 0, &mut out)?;
+    let mut shape = ValueShape::default();
+    shape.len = out.len() as u8;
+    for (k, &leaf) in out.iter().enumerate() {
+        shape.leaves[k] = leaf;
+    }
+    Some(shape)
+}
+
+fn flatten_const(
+    ctx: &Context,
+    st: &State,
+    ty: TypeHandle,
+    c: &ConstVal,
+    sym_lookup: &dyn Fn(&str) -> Option<SymRef>,
+    out: &mut Vec<ConstVal>,
+) -> Result<(), &'static str> {
+    let shape = shape_of(ctx, ty).ok_or("const_ty")?;
+    match c {
+        ConstVal::Zero => {
+            for _ in shape.slice() {
+                out.push(ConstVal::Zero);
+            }
+            Ok(())
+        }
+        ConstVal::Undef => {
+            for _ in shape.slice() {
+                out.push(ConstVal::Undef);
+            }
+            Ok(())
+        }
+        ConstVal::Bits(b) => {
+            if shape.len != 1 {
+                return Err("const_bits");
+            }
+            out.push(ConstVal::Bits(*b));
+            Ok(())
+        }
+        ConstVal::Sym { sym, off } => {
+            if shape.len != 1 {
+                return Err("const_sym_agg");
+            }
+            match sym_lookup(sym).ok_or("const_nosym")? {
+                SymRef::Data(_, true) => return Err("tls"),
+                SymRef::Func(_, _) | SymRef::Data(_, false) => {}
+            }
+            out.push(ConstVal::Sym { sym: sym.clone(), off: *off });
+            Ok(())
+        }
+        ConstVal::Bytes(bs) => {
+            for &(off, sc) in shape.slice() {
+                let start = off as usize;
+                let n = sc.bytes();
+                if start + n > bs.len() {
+                    return Err("const_bytes");
+                }
+                let mut buf = [0u8; 8];
+                buf[..n].copy_from_slice(&bs[start..start + n]);
+                out.push(ConstVal::Bits(u64::from_le_bytes(buf) as u128));
+            }
+            Ok(())
+        }
+        ConstVal::Agg(elems) => {
+            for &ev in elems {
+                let ec = st.consts.get(ev).ok_or("const_agg_elem")?;
+                flatten_const(ctx, st, ev.get_type(ctx), ec, sym_lookup, out)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Attempt single-pass TPDE-style x86-64 compilation of `func_info`.
@@ -127,25 +312,23 @@ pub(crate) fn try_compile(
         TyK::Func(ret, params, false) => (ret, params),
         _ => return Err("variadic"),
     };
-    if param_tys.len() > ARG_REGS.len() {
-        return Err("args>6");
-    }
     if f.exts.params.iter().any(|e| matches!(e, ArgExt::ByVal(_))) {
         return Err("byval");
     }
-    let mut param_scalars = Vec::with_capacity(param_tys.len());
+    let mut param_shapes = Vec::with_capacity(param_tys.len());
+    let mut total_param_leaves: usize = 0;
     for &pt in &param_tys {
-        let Some(sc) = ScalarTy::from_pliron(ctx, pt) else {
+        let Some(sh) = shape_of(ctx, pt) else {
             return Err("param_ty");
         };
-        param_scalars.push(sc);
+        total_param_leaves += sh.len as usize;
+        param_shapes.push(sh);
     }
-    let ret_scalar = match classify(ctx, ret_ty) {
-        TyK::Void => None,
-        _ => match ScalarTy::from_pliron(ctx, ret_ty) {
-            Some(sc) => Some(sc),
-            None => return Err("ret_ty"),
-        },
+    if total_param_leaves > ARG_REGS.len() {
+        return Err("args>6");
+    }
+    let Some(ret_shape) = shape_of(ctx, ret_ty) else {
+        return Err("ret_ty");
     };
 
     let region = op.deref(ctx).get_region(ctx, 0);
@@ -161,7 +344,7 @@ pub(crate) fn try_compile(
         let mut stack: Vec<(Ptr<BasicBlock>, usize)> = vec![(entry, 0)];
         visited.insert(entry);
         while let Some(&(b, idx)) = stack.last() {
-            let succs = succs_of.entry(b).or_insert_with(|| block_succs(ctx, b));
+            let succs = succs_of.entry(b).or_insert_with(|| block_succs(ctx, st, b));
             if idx < succs.len() {
                 let s = succs[idx];
                 stack.last_mut().unwrap().1 += 1;
@@ -197,8 +380,8 @@ pub(crate) fn try_compile(
         ctx,
         st,
         f,
-        &param_scalars,
-        ret_scalar,
+        &param_shapes,
+        ret_shape,
         &rpo,
         &bpos,
         &succs_of,
@@ -212,20 +395,21 @@ fn try_compile_body(
     ctx: &Context,
     st: &State,
     f: &FuncInfo,
-    param_scalars: &[ScalarTy],
-    ret_scalar: Option<ScalarTy>,
+    param_shapes: &[ValueShape],
+    ret_shape: ValueShape,
     rpo: &[Ptr<BasicBlock>],
     bpos: &FxHashMap<Ptr<BasicBlock>, usize>,
     succs_of: &FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>>,
     sym_lookup: &dyn Fn(&str) -> Option<SymRef>,
     referenced: &mut FxHashSet<u32>,
 ) -> Result<Compiled, &'static str> {
-    // Pass 0: dense value IDs, op list, and alloca layout.
-    let mut val_id: FxHashMap<Value, u32> = FxHashMap::default();
+    // Pass 0: dense scalar IDs, SSA Value -> ValParts map, op list, and alloca layout.
+    let mut val_parts: FxHashMap<Value, ValParts> = FxHashMap::default();
     let mut val_ty: Vec<ScalarTy> = Vec::new();
     let mut val_def_block: Vec<usize> = Vec::new();
     let mut val_const: Vec<Option<ConstVal>> = Vec::new();
     let mut alloca_off: FxHashMap<u32, i32> = FxHashMap::default();
+    let mut dbg_vars: Vec<(u32, i64)> = Vec::new();
 
     let mut frame_used: i32 = 0; // positive bytes below rbp
     let alloc_frame = |frame_used: &mut i32, size: u64, align: u64| -> Option<i32> {
@@ -244,50 +428,69 @@ fn try_compile_body(
         Some(-aligned)
     };
 
-    let intern_val = |v: Value,
-                      ty: ScalarTy,
-                      def_b: usize,
-                      c: Option<ConstVal>,
-                      val_id: &mut FxHashMap<Value, u32>,
-                      val_ty: &mut Vec<ScalarTy>,
-                      val_def_block: &mut Vec<usize>,
-                      val_const: &mut Vec<Option<ConstVal>>|
+    let alloc_scalar = |ty: ScalarTy,
+                        def_b: usize,
+                        c: Option<ConstVal>,
+                        val_ty: &mut Vec<ScalarTy>,
+                        val_def_block: &mut Vec<usize>,
+                        val_const: &mut Vec<Option<ConstVal>>|
      -> u32 {
-        if let Some(&id) = val_id.get(&v) {
-            return id;
-        }
         let id = val_ty.len() as u32;
-        val_id.insert(v, id);
         val_ty.push(ty);
         val_def_block.push(def_b);
         val_const.push(c);
         id
     };
 
+    let resolve_parts = |v: Value,
+                         bi: usize,
+                         val_parts: &mut FxHashMap<Value, ValParts>,
+                         val_ty: &mut Vec<ScalarTy>,
+                         val_def_block: &mut Vec<usize>,
+                         val_const: &mut Vec<Option<ConstVal>>|
+     -> Result<ValParts, &'static str> {
+        if let Some(&parts) = val_parts.get(&v) {
+            return Ok(parts);
+        }
+        let Some(c) = st.consts.get(v) else {
+            return Err("opnd_unk");
+        };
+        let vty = v.get_type(ctx);
+        let shape = shape_of(ctx, vty).ok_or("opnd_ty")?;
+        let mut flat = Vec::with_capacity(shape.len as usize);
+        flatten_const(ctx, st, vty, c, sym_lookup, &mut flat)?;
+        if flat.len() != shape.len as usize {
+            return Err("const_len");
+        }
+        let mut ids = [0u32; 2];
+        for (k, (&(_, sc), fc)) in shape.slice().iter().zip(flat).enumerate() {
+            ids[k] = alloc_scalar(sc, bi, Some(fc), val_ty, val_def_block, val_const);
+        }
+        let parts = ValParts { ids, len: shape.len };
+        val_parts.insert(v, parts);
+        Ok(parts)
+    };
+
     // Register block parameters first (entry params = function params).
     let mut block_params: Vec<Vec<u32>> = Vec::with_capacity(rpo.len());
     for (bi, &b) in rpo.iter().enumerate() {
         let n = b.deref(ctx).get_num_arguments();
-        let mut ps = Vec::with_capacity(n);
-        if bi == 0 && n != param_scalars.len() {
+        let mut ps = Vec::with_capacity(n * 2);
+        if bi == 0 && n != param_shapes.len() {
             return Err("entry_n");
         }
         for k in 0..n {
             let arg = b.deref(ctx).get_argument(ctx, k);
-            let Some(ty) = ScalarTy::from_pliron(ctx, arg.get_type(ctx)) else {
+            let Some(shape) = shape_of(ctx, arg.get_type(ctx)) else {
                 return Err("bparam_ty");
             };
-            let id = intern_val(
-                arg,
-                ty,
-                bi,
-                None,
-                &mut val_id,
-                &mut val_ty,
-                &mut val_def_block,
-                &mut val_const,
-            );
-            ps.push(id);
+            let mut ids = [0u32; 2];
+            for (j, &(_, sc)) in shape.slice().iter().enumerate() {
+                let id = alloc_scalar(sc, bi, None, &mut val_ty, &mut val_def_block, &mut val_const);
+                ids[j] = id;
+                ps.push(id);
+            }
+            val_parts.insert(arg, ValParts { ids, len: shape.len });
         }
         block_params.push(ps);
     }
@@ -310,28 +513,83 @@ fn try_compile_body(
             if nres == 1 {
                 let rv = o.deref(ctx).get_result(ctx, 0);
                 let rty = rv.get_type(ctx);
-                if matches!(classify(ctx, rty), TyK::Void) {
-                    // Void results (e.g. builder's dummy `const_undef(void)` after
-                    // void calls/intrinsics) carry no runtime value.
+                if tid == TypeId::of::<ExtractValueOp>() {
+                    let agg = o.deref(ctx).get_operand(ctx, 0);
+                    let agg_parts = resolve_parts(
+                        agg,
+                        bi,
+                        &mut val_parts,
+                        &mut val_ty,
+                        &mut val_def_block,
+                        &mut val_const,
+                    )?;
+                    let idx = Operation::get_op::<ExtractValueOp>(o, ctx).unwrap().indices(ctx);
+                    let (start, len, _) = leaf_range(ctx, agg.get_type(ctx), &idx);
+                    if start + len > agg_parts.slice().len() {
+                        return Err("extract_rng");
+                    }
+                    let parts = ValParts::from_slice(&agg_parts.slice()[start..start + len])
+                        .ok_or("extract_len")?;
+                    val_parts.insert(rv, parts);
                     ops.push(o);
                     total_insts += 1;
                     continue;
                 }
-                let Some(ty) = ScalarTy::from_pliron(ctx, rty) else {
-                    // Unused aggregate undef/zero/poison (e.g. ZSTs) need no value.
+                if tid == TypeId::of::<InsertValueOp>() {
+                    let agg = o.deref(ctx).get_operand(ctx, 0);
+                    let elem = o.deref(ctx).get_operand(ctx, 1);
+                    let agg_parts = resolve_parts(
+                        agg,
+                        bi,
+                        &mut val_parts,
+                        &mut val_ty,
+                        &mut val_def_block,
+                        &mut val_const,
+                    )?;
+                    let elem_parts = resolve_parts(
+                        elem,
+                        bi,
+                        &mut val_parts,
+                        &mut val_ty,
+                        &mut val_def_block,
+                        &mut val_const,
+                    )?;
+                    let idx = Operation::get_op::<InsertValueOp>(o, ctx).unwrap().indices(ctx);
+                    let (start, len, _) = leaf_range(ctx, agg.get_type(ctx), &idx);
+                    if start + len > agg_parts.slice().len() || len != elem_parts.slice().len() {
+                        return Err("insert_rng");
+                    }
+                    let mut out = agg_parts;
+                    for j in 0..len {
+                        out.ids[start + j] = elem_parts.ids[j];
+                    }
+                    val_parts.insert(rv, out);
+                    ops.push(o);
+                    total_insts += 1;
+                    continue;
+                }
+                if matches!(classify(ctx, rty), TyK::Void) {
+                    val_parts.insert(rv, ValParts::EMPTY);
+                    ops.push(o);
+                    total_insts += 1;
+                    continue;
+                }
+                let Some(shape) = shape_of(ctx, rty) else {
+                    // Unused aggregate undef/zero/poison (e.g. large ZST/unused) need no value.
                     if (tid == TypeId::of::<UndefOp>()
                         || tid == TypeId::of::<PoisonOp>()
                         || tid == TypeId::of::<ZeroOp>()
                         || tid == TypeId::of::<ConstantOp>())
                         && rv.uses(ctx).is_empty()
                     {
+                        val_parts.insert(rv, ValParts::EMPTY);
                         ops.push(o);
                         total_insts += 1;
                         continue;
                     }
                     return Err("res_ty");
                 };
-                let c = st.consts.get(rv).cloned().or_else(|| {
+                let c_opt = st.consts.get(rv).cloned().or_else(|| {
                     if tid == TypeId::of::<UndefOp>() || tid == TypeId::of::<PoisonOp>() {
                         Some(ConstVal::Undef)
                     } else if tid == TypeId::of::<ZeroOp>() {
@@ -340,31 +598,40 @@ fn try_compile_body(
                         None
                     }
                 });
-                if let Some(ConstVal::Sym { sym, .. }) = &c {
-                    match sym_lookup(sym).ok_or("const_nosym")? {
-                        SymRef::Data(_, true) => return Err("tls"),
-                        SymRef::Func(_, _) | SymRef::Data(_, false) => {}
+                let mut flat_consts: Option<Vec<ConstVal>> = None;
+                if let Some(c) = &c_opt {
+                    let mut flat = Vec::with_capacity(shape.len as usize);
+                    flatten_const(ctx, st, rty, c, sym_lookup, &mut flat)?;
+                    if flat.len() != shape.len as usize {
+                        return Err("const_len");
                     }
-                } else if matches!(c, Some(ConstVal::Bytes(_) | ConstVal::Agg(_))) {
-                    return Err("const_agg");
+                    flat_consts = Some(flat);
                 }
-                let id = intern_val(
-                    rv,
-                    ty,
-                    bi,
-                    c,
-                    &mut val_id,
-                    &mut val_ty,
-                    &mut val_def_block,
-                    &mut val_const,
-                );
+                let mut ids = [0u32; 2];
+                for (k, &(_, sc)) in shape.slice().iter().enumerate() {
+                    let fc = flat_consts.as_ref().map(|v| v[k].clone());
+                    ids[k] = alloc_scalar(sc, bi, fc, &mut val_ty, &mut val_def_block, &mut val_const);
+                }
+                let parts = ValParts { ids, len: shape.len };
+                val_parts.insert(rv, parts);
                 if tid == TypeId::of::<AllocaOp>() {
+                    if shape.len != 1 {
+                        return Err("alloca_ty");
+                    }
                     let &(sz, al) = st.allocas.get(rv).ok_or("alloca_meta")?;
                     if al > 16 {
                         return Err("alloca_al");
                     }
                     let off = alloc_frame(&mut frame_used, sz, al).ok_or("frame_big")?;
-                    alloca_off.insert(id, off);
+                    alloca_off.insert(ids[0], off);
+                    if let Some(d) = st.dbg.as_deref()
+                        && let Some(&g) = d.alloca_decls.get(&rv)
+                        && d.groups[g as usize]
+                            .iter()
+                            .all(|&i| d.decls[i as usize].size == sz)
+                    {
+                        dbg_vars.push((g, i64::from(off)));
+                    }
                 }
             }
             ops.push(o);
@@ -375,10 +642,10 @@ fn try_compile_body(
     }
 
     // Ensure every operand value (including out-of-block constants) is interned
-    // and compute last-use instruction index for each value.
+    // and compute last-use instruction index for each scalar ID.
     let mut last_use: Vec<u32> = vec![0; val_ty.len()];
     let mut multi_block: Vec<bool> = vec![false; val_ty.len()];
-    // Entry params and all block params are cross-block / entry-live.
+    // Non-entry block params are cross-block.
     for (bi, ps) in block_params.iter().enumerate() {
         for &pid in ps {
             if bi > 0 {
@@ -389,42 +656,32 @@ fn try_compile_body(
     let mut cur_idx: u32 = 0;
     for (bi, ops) in block_ops.iter().enumerate() {
         for &o in ops {
-            let nopnds = o.deref(ctx).get_num_operands();
-            for k in 0..nopnds {
-                let v = o.deref(ctx).get_operand(ctx, k);
-                let id = if let Some(&id) = val_id.get(&v) {
-                    id
-                } else if let Some(c) = st.consts.get(v).cloned() {
-                    if let ConstVal::Sym { sym, .. } = &c {
-                        match sym_lookup(sym).ok_or("opnd_nosym")? {
-                            SymRef::Data(_, true) => return Err("tls"),
-                            SymRef::Func(_, _) | SymRef::Data(_, false) => {}
-                        }
-                    } else if matches!(c, ConstVal::Bytes(_) | ConstVal::Agg(_)) {
-                        return Err("const_agg");
-                    }
-                    let ty = ScalarTy::from_pliron(ctx, v.get_type(ctx)).ok_or("opnd_ty")?;
-                    let id = intern_val(
+            let tid = Operation::op_type_id(o, ctx);
+            if tid != TypeId::of::<ExtractValueOp>() && tid != TypeId::of::<InsertValueOp>() {
+                let nopnds = o.deref(ctx).get_num_operands();
+                for k in 0..nopnds {
+                    let v = o.deref(ctx).get_operand(ctx, k);
+                    let prev_len = val_ty.len();
+                    let parts = resolve_parts(
                         v,
-                        ty,
                         bi,
-                        Some(c),
-                        &mut val_id,
+                        &mut val_parts,
                         &mut val_ty,
                         &mut val_def_block,
                         &mut val_const,
-                    );
-                    last_use.push(0);
-                    multi_block.push(false);
-                    id
-                } else {
-                    return Err("opnd_unk");
-                };
-                if last_use[id as usize] < cur_idx {
-                    last_use[id as usize] = cur_idx;
-                }
-                if val_def_block[id as usize] != bi {
-                    multi_block[id as usize] = true;
+                    )?;
+                    if val_ty.len() > prev_len {
+                        last_use.resize(val_ty.len(), 0);
+                        multi_block.resize(val_ty.len(), false);
+                    }
+                    for &id in parts.slice() {
+                        if last_use[id as usize] < cur_idx {
+                            last_use[id as usize] = cur_idx;
+                        }
+                        if val_def_block[id as usize] != bi {
+                            multi_block[id as usize] = true;
+                        }
+                    }
                 }
             }
             cur_idx += 1;
@@ -461,15 +718,16 @@ fn try_compile_body(
         ctx,
         st,
         f,
-        ret_scalar,
+        ret_shape,
         rpo,
         bpos,
         &block_params,
         &block_ops,
-        &val_id,
+        &val_parts,
         val_ty,
         val_const,
         alloca_off,
+        dbg_vars,
         last_use,
         multi_block,
         frame_used,
@@ -485,15 +743,16 @@ fn emit_body(
     ctx: &Context,
     st: &State,
     f: &FuncInfo,
-    ret_scalar: Option<ScalarTy>,
+    ret_shape: ValueShape,
     rpo: &[Ptr<BasicBlock>],
     bpos: &FxHashMap<Ptr<BasicBlock>, usize>,
     block_params: &[Vec<u32>],
     block_ops: &[Vec<Ptr<Operation>>],
-    val_id: &FxHashMap<Value, u32>,
+    val_parts: &FxHashMap<Value, ValParts>,
     val_ty: Vec<ScalarTy>,
     val_const: Vec<Option<ConstVal>>,
     alloca_off: FxHashMap<u32, i32>,
+    dbg_vars: Vec<(u32, i64)>,
     last_use: Vec<u32>,
     multi_block: Vec<bool>,
     frame_used: i32,
@@ -520,6 +779,8 @@ fn emit_body(
         reg_age: [0; 8],
         block_offs: vec![0; rpo.len()],
         jcc_patches: Vec::new(),
+        exn_slot: None,
+        raw_call_sites: Vec::new(),
     };
 
     for (bi, ps) in block_params.iter().enumerate() {
@@ -553,6 +814,9 @@ fn emit_body(
     }
 
     // Pass 2: single-pass emission in RPO order.
+    let track_dbg = st.dbg.is_some();
+    let mut dbg_ranges: Vec<(u32, u32, u32)> = Vec::new();
+    let mut cur_loc: u32 = 0;
     let mut inst_idx: u32 = 0;
     for (bi, ops) in block_ops.iter().enumerate() {
         if bi > 0 {
@@ -560,13 +824,35 @@ fn emit_body(
         }
         em.block_offs[bi] = em.code.len() as u32;
         for &o in ops {
+            let op_start = if track_dbg {
+                let l = o.deref(ctx).dbg_loc();
+                if l != 0 {
+                    cur_loc = l;
+                }
+                em.code.len() as u32
+            } else {
+                0
+            };
             let tid = Operation::op_type_id(o, ctx);
-            let res_id = if o.deref(ctx).get_num_results() == 1 {
-                val_id.get(&o.deref(ctx).get_result(ctx, 0)).copied()
+            let res_parts = if o.deref(ctx).get_num_results() == 1 {
+                val_parts
+                    .get(&o.deref(ctx).get_result(ctx, 0))
+                    .copied()
+                    .unwrap_or(ValParts::EMPTY)
+            } else {
+                ValParts::EMPTY
+            };
+            let res_id = if res_parts.len == 1 {
+                Some(res_parts.ids[0])
             } else {
                 None
             };
-            let opnd = |k: usize| -> u32 { val_id[&o.deref(ctx).get_operand(ctx, k)] };
+            let opnd_parts = |k: usize| -> ValParts { val_parts[&o.deref(ctx).get_operand(ctx, k)] };
+            let opnd = |k: usize| -> u32 {
+                let p = opnd_parts(k);
+                debug_assert_eq!(p.len, 1);
+                p.ids[0]
+            };
 
             if tid == TypeId::of::<AllocaOp>()
                 || tid == TypeId::of::<ConstantOp>()
@@ -574,26 +860,52 @@ fn emit_body(
                 || tid == TypeId::of::<UndefOp>()
                 || tid == TypeId::of::<PoisonOp>()
                 || tid == TypeId::of::<ZeroOp>()
+                || tid == TypeId::of::<ExtractValueOp>()
+                || tid == TypeId::of::<InsertValueOp>()
             {
-                // Materialized on demand from `alloca_off` / `val_const`.
+                // Materialized on demand or zero-cost leaf alias.
             } else if tid == TypeId::of::<LoadOp>() {
-                let dst = res_id.unwrap();
+                let rty = o.deref(ctx).get_result(ctx, 0).get_type(ctx);
+                let shape = shape_of(ctx, rty)?;
                 let ptr_v = opnd(0);
-                let ty = em.val_ty[dst as usize];
-                let preg = em.load_val(ptr_v, 0, inst_idx, sym_lookup, referenced)?;
-                let lock = 1u16 << preg;
-                let dreg = em.alloc_reg(lock, inst_idx)?;
-                em.emit_load_from_reg(dreg, preg, ty);
-                em.release_if_dead(ptr_v, inst_idx);
-                em.bind_result(dst, dreg);
+                match (shape.slice(), res_parts.slice()) {
+                    ([], []) => {
+                        em.release_if_dead(ptr_v, inst_idx);
+                    }
+                    (&[(off, ty)], &[d0]) => {
+                        let preg = em.load_val(ptr_v, 0, inst_idx, sym_lookup, referenced)?;
+                        let dreg = em.alloc_reg(1u16 << preg, inst_idx)?;
+                        em.emit_load_from_reg_off(dreg, preg, off as i32, ty);
+                        em.release_if_dead(ptr_v, inst_idx);
+                        em.bind_result(d0, dreg);
+                    }
+                    (&[(off0, ty0), (off1, ty1)], &[d0, d1]) => {
+                        let preg = em.load_val(ptr_v, 0, inst_idx, sym_lookup, referenced)?;
+                        let dreg0 = em.alloc_reg(1u16 << preg, inst_idx)?;
+                        em.emit_load_from_reg_off(dreg0, preg, off0 as i32, ty0);
+                        let dreg1 = em.alloc_reg((1u16 << preg) | (1u16 << dreg0), inst_idx)?;
+                        em.emit_load_from_reg_off(dreg1, preg, off1 as i32, ty1);
+                        em.release_if_dead(ptr_v, inst_idx);
+                        em.bind_result(d0, dreg0);
+                        em.bind_result(d1, dreg1);
+                    }
+                    _ => return None,
+                }
             } else if tid == TypeId::of::<StoreOp>() {
-                let val_v = opnd(0);
+                let val_op = o.deref(ctx).get_operand(ctx, 0);
+                let shape = shape_of(ctx, val_op.get_type(ctx))?;
+                let vparts = val_parts[&val_op];
                 let ptr_v = opnd(1);
-                let ty = em.val_ty[val_v as usize];
-                let vreg = em.load_val(val_v, 0, inst_idx, sym_lookup, referenced)?;
-                let preg = em.load_val(ptr_v, 1u16 << vreg, inst_idx, sym_lookup, referenced)?;
-                em.emit_store_to_reg(preg, vreg, ty);
-                em.release_if_dead(val_v, inst_idx);
+                if !vparts.slice().is_empty() {
+                    let preg = em.load_val(ptr_v, 0, inst_idx, sym_lookup, referenced)?;
+                    for (&(off, ty), &vid) in shape.slice().iter().zip(vparts.slice()) {
+                        let vreg = em.load_val(vid, 1u16 << preg, inst_idx, sym_lookup, referenced)?;
+                        em.emit_store_to_reg_off(preg, off as i32, vreg, ty);
+                    }
+                    for &vid in vparts.slice() {
+                        em.release_if_dead(vid, inst_idx);
+                    }
+                }
                 em.release_if_dead(ptr_v, inst_idx);
             } else if tid == TypeId::of::<GetElementPtrOp>() {
                 let dst = res_id.unwrap();
@@ -607,7 +919,7 @@ fn emit_body(
                     let c = match idx {
                         GepIndex::Constant(c) => Some(*c as i64),
                         GepIndex::Value(v) => {
-                            let id = val_id[v];
+                            let id = val_parts[v].ids[0];
                             match em.val_const[id as usize] {
                                 Some(ConstVal::Bits(b)) => Some(sext_val(b, em.val_ty[id as usize])),
                                 Some(ConstVal::Zero) => Some(0),
@@ -639,7 +951,7 @@ fn emit_body(
                             const_off = const_off.wrapping_add(cv.wrapping_mul(scale));
                         }
                         (None, GepIndex::Value(v)) => {
-                            dyn_terms.push((val_id[v], scale));
+                            dyn_terms.push((val_parts[v].ids[0], scale));
                         }
                         _ => return None,
                     }
@@ -795,30 +1107,40 @@ fn emit_body(
                 em.release_if_dead(bv, inst_idx);
                 em.bind_result(dst, dreg);
             } else if tid == TypeId::of::<SelectOp>() {
-                let dst = res_id.unwrap();
-                let (cv, tv, fv) = (opnd(0), opnd(1), opnd(2));
-                let creg = em.load_val(cv, 0, inst_idx, sym_lookup, referenced)?;
-                let treg = em.load_val(tv, 1u16 << creg, inst_idx, sym_lookup, referenced)?;
-                let freg = em.load_val(
-                    fv,
-                    (1u16 << creg) | (1u16 << treg),
-                    inst_idx,
-                    sym_lookup,
-                    referenced,
-                )?;
-                let dreg = em.alloc_reg(
-                    (1u16 << creg) | (1u16 << treg) | (1u16 << freg),
-                    inst_idx,
-                )?;
-                em.emit_mov_rr64(dreg, freg);
-                em.emit_test_bit0(creg);
-                // cmovne dreg, treg (64-bit)
-                em.emit_rex(true, dreg, 0, treg);
-                em.code.extend_from_slice(&[0x0f, 0x45, modrm(3, dreg, treg)]);
+                let cv = opnd(0);
+                let tparts = opnd_parts(1);
+                let fparts = opnd_parts(2);
+                for k in 0..res_parts.slice().len() {
+                    let tv = tparts.ids[k];
+                    let fv = fparts.ids[k];
+                    let dst = res_parts.ids[k];
+                    let creg = em.load_val(cv, 0, inst_idx, sym_lookup, referenced)?;
+                    let treg = em.load_val(tv, 1u16 << creg, inst_idx, sym_lookup, referenced)?;
+                    let freg = em.load_val(
+                        fv,
+                        (1u16 << creg) | (1u16 << treg),
+                        inst_idx,
+                        sym_lookup,
+                        referenced,
+                    )?;
+                    let dreg = em.alloc_reg(
+                        (1u16 << creg) | (1u16 << treg) | (1u16 << freg),
+                        inst_idx,
+                    )?;
+                    em.emit_mov_rr64(dreg, freg);
+                    em.emit_test_bit0(creg);
+                    // cmovne dreg, treg (64-bit)
+                    em.emit_rex(true, dreg, 0, treg);
+                    em.code.extend_from_slice(&[0x0f, 0x45, modrm(3, dreg, treg)]);
+                    em.bind_result(dst, dreg);
+                }
                 em.release_if_dead(cv, inst_idx);
-                em.release_if_dead(tv, inst_idx);
-                em.release_if_dead(fv, inst_idx);
-                em.bind_result(dst, dreg);
+                for &v in tparts.slice() {
+                    em.release_if_dead(v, inst_idx);
+                }
+                for &v in fparts.slice() {
+                    em.release_if_dead(v, inst_idx);
+                }
             } else if tid == TypeId::of::<ZExtOp>() {
                 let dst = res_id.unwrap();
                 let av = opnd(0);
@@ -880,6 +1202,113 @@ fn emit_body(
                         em.release_if_dead(av, inst_idx);
                         em.bind_result(dst, dreg);
                     }
+                } else if iname == "pliron.eh.exn" {
+                    let dst = res_id.unwrap();
+                    let slot = em.ensure_exn_slot()?;
+                    let dreg = em.alloc_reg(0, inst_idx)?;
+                    em.emit_load_rbp(dreg, slot);
+                    em.bind_result(dst, dreg);
+                } else if matches!(
+                    iname,
+                    "llvm.uadd.with.overflow"
+                        | "llvm.sadd.with.overflow"
+                        | "llvm.usub.with.overflow"
+                        | "llvm.ssub.with.overflow"
+                        | "llvm.umul.with.overflow"
+                        | "llvm.smul.with.overflow"
+                ) {
+                    let &[val_dst, ovf_dst] = res_parts.slice() else {
+                        return None;
+                    };
+                    let (av, bv) = (opnd(0), opnd(1));
+                    let ty = em.val_ty[val_dst as usize];
+                    let is_mul = iname == "llvm.umul.with.overflow"
+                        || iname == "llvm.smul.with.overflow";
+                    let signed = iname.starts_with("llvm.s");
+                    let cc = if signed { 0x90u8 } else { 0x92u8 }; // seto : setc
+                    if is_mul {
+                        em.evict_reg(RAX)?;
+                        em.evict_reg(RDX)?;
+                        let areg = em.load_val(
+                            av,
+                            (1u16 << RAX) | (1u16 << RDX),
+                            inst_idx,
+                            sym_lookup,
+                            referenced,
+                        )?;
+                        let breg = em.load_val(
+                            bv,
+                            (1u16 << RAX) | (1u16 << RDX) | (1u16 << areg),
+                            inst_idx,
+                            sym_lookup,
+                            referenced,
+                        )?;
+                        em.emit_mov_rr64(RAX, areg);
+                        em.emit_mov_rr64(R11, breg);
+                        let ext = if signed { 5u8 } else { 4u8 }; // imul : mul
+                        match ty {
+                            ScalarTy::I8 => {
+                                // REX.B (0x41) f6 /ext r11b
+                                em.code.extend_from_slice(&[0x41, 0xf6, modrm(3, ext, R11)]);
+                            }
+                            ScalarTy::I16 => {
+                                // 66 41 f7 /ext r11w
+                                em.code.extend_from_slice(&[0x66, 0x41, 0xf7, modrm(3, ext, R11)]);
+                            }
+                            ScalarTy::I32 => {
+                                // 41 f7 /ext r11d
+                                em.code.extend_from_slice(&[0x41, 0xf7, modrm(3, ext, R11)]);
+                            }
+                            ScalarTy::I64 => {
+                                // 49 f7 /ext r11
+                                em.code.extend_from_slice(&[0x49, 0xf7, modrm(3, ext, R11)]);
+                            }
+                            _ => return None,
+                        }
+                        em.emit_setcc_raw(RDX, cc);
+                        em.release_if_dead(av, inst_idx);
+                        em.release_if_dead(bv, inst_idx);
+                        em.bind_result(val_dst, RAX);
+                        em.bind_result(ovf_dst, RDX);
+                    } else {
+                        let is_sub = iname == "llvm.usub.with.overflow"
+                            || iname == "llvm.ssub.with.overflow";
+                        let areg = em.load_val(av, 0, inst_idx, sym_lookup, referenced)?;
+                        let breg =
+                            em.load_val(bv, 1u16 << areg, inst_idx, sym_lookup, referenced)?;
+                        let dreg = em.alloc_reg((1u16 << areg) | (1u16 << breg), inst_idx)?;
+                        let oreg = em.alloc_reg(
+                            (1u16 << areg) | (1u16 << breg) | (1u16 << dreg),
+                            inst_idx,
+                        )?;
+                        em.emit_mov_rr64(dreg, areg);
+                        let (op8, opw) = if is_sub { (0x28u8, 0x29u8) } else { (0x00u8, 0x01u8) };
+                        match ty {
+                            ScalarTy::I8 => {
+                                em.emit_rex_byte_op(breg, dreg);
+                                em.code.extend_from_slice(&[op8, modrm(3, breg, dreg)]);
+                            }
+                            ScalarTy::I16 => {
+                                em.code.push(0x66);
+                                em.emit_rex(false, breg, 0, dreg);
+                                em.code.extend_from_slice(&[opw, modrm(3, breg, dreg)]);
+                            }
+                            ScalarTy::I32 => {
+                                em.emit_rex(false, breg, 0, dreg);
+                                em.code.extend_from_slice(&[opw, modrm(3, breg, dreg)]);
+                            }
+                            ScalarTy::I64 => {
+                                em.emit_rex(true, breg, 0, dreg);
+                                em.code.extend_from_slice(&[opw, modrm(3, breg, dreg)]);
+                            }
+                            _ => return None,
+                        }
+                        em.emit_setcc_raw(oreg, cc);
+                        em.release_if_dead(av, inst_idx);
+                        em.release_if_dead(bv, inst_idx);
+                        em.bind_result(val_dst, dreg);
+                        em.bind_result(ovf_dst, oreg);
+                    }
                 } else if matches!(iname, "llvm.memcpy" | "llvm.memmove" | "llvm.memset") {
                     let a0 = opnd(0);
                     let a1 = opnd(1);
@@ -898,6 +1327,8 @@ fn emit_body(
                         _ => LibCall::Memset,
                     };
                     em.emit_call_reloc(ModuleRelocTarget::LibCall(lc));
+                    let ret_off = em.code.len() as u32;
+                    em.raw_call_sites.push((ret_off, None));
                 } else {
                     return None;
                 }
@@ -916,19 +1347,26 @@ fn emit_body(
                     }
                     CallOpCallable::Indirect(_) => (None, 1usize),
                 };
-                let nargs = nopnds - arg_start;
-                if nargs > ARG_REGS.len() {
+                let mut flat_args: Vec<(u32, ArgExt)> = Vec::with_capacity(ARG_REGS.len());
+                for k in 0..(nopnds - arg_start) {
+                    let parts = opnd_parts(arg_start + k);
+                    let ext = cinfo.exts.params.get(k).copied().unwrap_or_default();
+                    let single = parts.len == 1;
+                    for &av in parts.slice() {
+                        flat_args.push((av, if single { ext } else { ArgExt::None }));
+                    }
+                }
+                if flat_args.len() > ARG_REGS.len() {
                     return None;
                 }
                 // Flush ALL dirty cached values to home slots and clear cache
                 // so loading ARG_REGS[0..nargs] can never clobber an unread arg.
                 em.flush_all_dirty()?;
                 em.clear_cache();
-                for k in 0..nargs {
-                    let av = opnd(arg_start + k);
+                for (k, &(av, ext)) in flat_args.iter().enumerate() {
                     let r = ARG_REGS[k];
                     em.materialize_into(r, av, sym_lookup, referenced);
-                    match cinfo.exts.params.get(k).copied().unwrap_or_default() {
+                    match ext {
                         ArgExt::Zext => em.emit_zext_to_64(r, r, em.val_ty[av as usize]),
                         ArgExt::Sext => em.emit_sext_to_64(r, r, em.val_ty[av as usize]),
                         _ => {}
@@ -942,17 +1380,42 @@ fn emit_body(
                     // call r11 (41 ff d3)
                     em.code.extend_from_slice(&[0x41, 0xff, 0xd3]);
                 }
-                if let Some(dst) = res_id {
-                    if em.val_ty[dst as usize] == ScalarTy::I1 {
-                        em.emit_and_imm8(RAX, 1);
+                let ret_off = em.code.len() as u32;
+                let handler = if let Some(&(catch_bb, is_catch)) = st.invokes.get(o) {
+                    em.ensure_exn_slot()?;
+                    Some((*bpos.get(&catch_bb)?, is_catch))
+                } else {
+                    None
+                };
+                em.raw_call_sites.push((ret_off, handler));
+                match res_parts.slice() {
+                    [] => {}
+                    &[d0] => {
+                        if em.val_ty[d0 as usize] == ScalarTy::I1 {
+                            em.emit_and_imm8(RAX, 1);
+                        }
+                        em.bind_result(d0, RAX);
                     }
-                    em.bind_result(dst, RAX);
+                    &[d0, d1] => {
+                        if em.val_ty[d0 as usize] == ScalarTy::I1 {
+                            em.emit_and_imm8(RAX, 1);
+                        }
+                        if em.val_ty[d1 as usize] == ScalarTy::I1 {
+                            em.emit_and_imm8(RDX, 1);
+                        }
+                        em.bind_result(d0, RAX);
+                        em.bind_result(d1, RDX);
+                    }
+                    _ => return None,
                 }
             } else if tid == TypeId::of::<BrOp>() {
                 let target_b = o.deref(ctx).get_successor(ctx, 0);
                 let ti = bpos[&target_b];
                 let nargs = o.deref(ctx).get_num_operands();
-                let args: Vec<u32> = (0..nargs).map(&opnd).collect();
+                let mut args: Vec<u32> = Vec::with_capacity(nargs * 2);
+                for k in 0..nargs {
+                    args.extend_from_slice(opnd_parts(k).slice());
+                }
                 em.flush_cross_block(bi)?;
                 em.emit_phi_moves(&args, &block_params[ti], sym_lookup, referenced)?;
                 if ti != bi + 1 {
@@ -965,16 +1428,14 @@ fn emit_body(
                 let f_b = o.deref(ctx).get_successor(ctx, 1);
                 let ti = bpos[&t_b];
                 let fi = bpos[&f_b];
-                let t_args: Vec<u32> = cb
-                    .get_true_dest_operands(ctx)
-                    .iter()
-                    .map(|v| val_id[v])
-                    .collect();
-                let f_args: Vec<u32> = cb
-                    .get_false_dest_operands(ctx)
-                    .iter()
-                    .map(|v| val_id[v])
-                    .collect();
+                let mut t_args: Vec<u32> = Vec::new();
+                for v in cb.get_true_dest_operands(ctx) {
+                    t_args.extend_from_slice(val_parts[&v].slice());
+                }
+                let mut f_args: Vec<u32> = Vec::new();
+                for v in cb.get_false_dest_operands(ctx) {
+                    f_args.extend_from_slice(val_parts[&v].slice());
+                }
                 em.flush_cross_block(bi)?;
                 let creg = em.load_val(cv, 0, inst_idx, sym_lookup, referenced)?;
                 em.emit_mov_rr64(R11, creg);
@@ -1031,16 +1492,37 @@ fn emit_body(
                     em.emit_jmp_rel32(def_i);
                 }
             } else if tid == TypeId::of::<ReturnOp>() {
-                if let Some(rty) = ret_scalar {
-                    let rv = opnd(0);
-                    let rreg = em.load_val(rv, 0, inst_idx, sym_lookup, referenced)?;
-                    if rreg != RAX {
-                        em.emit_mov_rr64(RAX, rreg);
-                    }
-                    match f.exts.ret {
-                        ArgExt::Zext => em.emit_zext_to_64(RAX, RAX, rty),
-                        ArgExt::Sext => em.emit_sext_to_64(RAX, RAX, rty),
-                        _ => {}
+                if !ret_shape.slice().is_empty() {
+                    let rparts = opnd_parts(0);
+                    match rparts.slice() {
+                        [] => {}
+                        &[v0] => {
+                            let r0 = em.load_val(v0, 0, inst_idx, sym_lookup, referenced)?;
+                            if r0 != RAX {
+                                em.emit_mov_rr64(RAX, r0);
+                            }
+                            match f.exts.ret {
+                                ArgExt::Zext => em.emit_zext_to_64(RAX, RAX, ret_shape.slice()[0].1),
+                                ArgExt::Sext => em.emit_sext_to_64(RAX, RAX, ret_shape.slice()[0].1),
+                                _ => {}
+                            }
+                        }
+                        &[v0, v1] => {
+                            let r0 = em.load_val(v0, 0, inst_idx, sym_lookup, referenced)?;
+                            let r1 = em.load_val(v1, 1u16 << r0, inst_idx, sym_lookup, referenced)?;
+                            if r0 == RDX && r1 == RAX {
+                                em.emit_mov_rr64(R11, r0);
+                                em.emit_mov_rr64(RDX, r1);
+                                em.emit_mov_rr64(RAX, R11);
+                            } else if r1 == RAX {
+                                em.emit_mov_rr64(RDX, r1);
+                                em.emit_mov_rr64(RAX, r0);
+                            } else {
+                                em.emit_mov_rr64(RAX, r0);
+                                em.emit_mov_rr64(RDX, r1);
+                            }
+                        }
+                        _ => return None,
                     }
                 }
                 em.code.extend_from_slice(&[0xc9, 0xc3]); // leave; ret
@@ -1049,9 +1531,48 @@ fn emit_body(
             } else {
                 return None;
             }
+            if track_dbg && cur_loc != 0 {
+                let op_end = em.code.len() as u32;
+                if op_end > op_start {
+                    if let Some(last) = dbg_ranges.last_mut()
+                        && last.1 == op_start
+                        && last.2 == cur_loc
+                    {
+                        last.1 = op_end;
+                    } else {
+                        dbg_ranges.push((op_start, op_end, cur_loc));
+                    }
+                }
+            }
             inst_idx += 1;
         }
     }
+
+    // Emit landing-pad trampolines if this function has any invoke handlers.
+    // Each trampoline receives `exn_ptr` in `RAX` from `libunwind`, stashes it
+    // into `[rbp + exn_slot]`, and jumps to the catch/cleanup block.
+    let has_handlers = em.raw_call_sites.iter().any(|(_, h)| h.is_some());
+    let call_sites = if has_handlers {
+        let exn_slot = em.ensure_exn_slot()?;
+        let mut tramp_for: FxHashMap<usize, u32> = FxHashMap::default();
+        let mut resolved = Vec::with_capacity(em.raw_call_sites.len());
+        let raw = std::mem::take(&mut em.raw_call_sites);
+        for (ret_off, h) in raw {
+            let h_off = h.map(|(catch_bi, is_catch)| {
+                let tramp_off = *tramp_for.entry(catch_bi).or_insert_with(|| {
+                    let off = em.code.len() as u32;
+                    em.emit_store_rbp(exn_slot, RAX);
+                    em.emit_jmp_rel32(catch_bi);
+                    off
+                });
+                (tramp_off, is_catch)
+            });
+            resolved.push((ret_off, h_off));
+        }
+        resolved
+    } else {
+        Vec::new()
+    };
 
     // Pass 3: patch prologue frame size (16-byte aligned) and branch targets.
     let frame_aligned = align_to(em.frame_used as u64, 16) as u32;
@@ -1068,23 +1589,33 @@ fn emit_body(
     Some(Compiled {
         bytes: em.code,
         relocs: em.relocs,
+        call_sites,
+        dbg_ranges,
+        dbg_vars,
     })
 }
 
-fn block_succs(ctx: &Context, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>> {
-    let Some(term) = b.deref(ctx).get_tail() else {
-        return Vec::new();
-    };
-    if op_cast::<dyn BranchOpInterface>(&*Operation::get_op_dyn(term, ctx)).is_some()
-        || Operation::is_op::<BrOp>(term, ctx)
-        || Operation::is_op::<CondBrOp>(term, ctx)
-        || Operation::is_op::<SwitchOp>(term, ctx)
+fn block_succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>> {
+    let mut succs = Vec::new();
+    if let Some(term) = b.deref(ctx).get_tail()
+        && (op_cast::<dyn BranchOpInterface>(&*Operation::get_op_dyn(term, ctx)).is_some()
+            || Operation::is_op::<BrOp>(term, ctx)
+            || Operation::is_op::<CondBrOp>(term, ctx)
+            || Operation::is_op::<SwitchOp>(term, ctx))
     {
         let n = term.deref(ctx).get_num_successors();
-        (0..n).map(|k| term.deref(ctx).get_successor(ctx, k)).collect()
-    } else {
-        Vec::new()
+        for k in 0..n {
+            succs.push(term.deref(ctx).get_successor(ctx, k));
+        }
     }
+    for o in b.deref(ctx).iter(ctx) {
+        if let Some(&(catch_bb, _)) = st.invokes.get(o)
+            && !succs.contains(&catch_bb)
+        {
+            succs.push(catch_bb);
+        }
+    }
+    succs
 }
 
 fn op_eligible_why(
@@ -1132,9 +1663,74 @@ fn op_eligible_why(
     {
         if tid == TypeId::of::<StoreOp>() {
             let v = op.deref(ctx).get_operand(ctx, 0);
-            if ScalarTy::from_pliron(ctx, v.get_type(ctx)).is_none() {
+            if shape_of(ctx, v.get_type(ctx)).is_none() {
                 return Err("store_ty");
             }
+        } else if tid == TypeId::of::<LoadOp>() {
+            let rty = op.deref(ctx).get_result(ctx, 0).get_type(ctx);
+            if shape_of(ctx, rty).is_none() {
+                return Err("load_ty");
+            }
+        } else if tid == TypeId::of::<SelectOp>() {
+            let rty = op.deref(ctx).get_result(ctx, 0).get_type(ctx);
+            if shape_of(ctx, rty).is_none() {
+                return Err("select_ty");
+            }
+        } else if tid == TypeId::of::<BitcastOp>()
+            || tid == TypeId::of::<PtrToIntOp>()
+            || tid == TypeId::of::<IntToPtrOp>()
+            || tid == TypeId::of::<ZExtOp>()
+            || tid == TypeId::of::<SExtOp>()
+            || tid == TypeId::of::<TruncOp>()
+            || tid == TypeId::of::<AddOp>()
+            || tid == TypeId::of::<SubOp>()
+            || tid == TypeId::of::<MulOp>()
+            || tid == TypeId::of::<UDivOp>()
+            || tid == TypeId::of::<SDivOp>()
+            || tid == TypeId::of::<URemOp>()
+            || tid == TypeId::of::<SRemOp>()
+            || tid == TypeId::of::<AndOp>()
+            || tid == TypeId::of::<OrOp>()
+            || tid == TypeId::of::<XorOp>()
+            || tid == TypeId::of::<ShlOp>()
+            || tid == TypeId::of::<LShrOp>()
+            || tid == TypeId::of::<AShrOp>()
+            || tid == TypeId::of::<ICmpOp>()
+            || tid == TypeId::of::<GetElementPtrOp>()
+        {
+            if op.deref(ctx).get_num_results() == 1 {
+                let rty = op.deref(ctx).get_result(ctx, 0).get_type(ctx);
+                if ScalarTy::from_pliron(ctx, rty).is_none() {
+                    return Err("scalar_res");
+                }
+            }
+            for k in 0..op.deref(ctx).get_num_operands() {
+                let v = op.deref(ctx).get_operand(ctx, k);
+                if ScalarTy::from_pliron(ctx, v.get_type(ctx)).is_none() {
+                    return Err("scalar_opnd");
+                }
+            }
+        } else if tid == TypeId::of::<SwitchOp>() {
+            let v = op.deref(ctx).get_operand(ctx, 0);
+            if ScalarTy::from_pliron(ctx, v.get_type(ctx)).is_none() {
+                return Err("switch_ty");
+            }
+        }
+        return Ok(());
+    }
+    if tid == TypeId::of::<ExtractValueOp>() {
+        let agg = op.deref(ctx).get_operand(ctx, 0);
+        let rty = op.deref(ctx).get_result(ctx, 0).get_type(ctx);
+        if shape_of(ctx, agg.get_type(ctx)).is_none() || shape_of(ctx, rty).is_none() {
+            return Err("agg_val");
+        }
+        return Ok(());
+    }
+    if tid == TypeId::of::<InsertValueOp>() {
+        let agg = op.deref(ctx).get_operand(ctx, 0);
+        let elem = op.deref(ctx).get_operand(ctx, 1);
+        if shape_of(ctx, agg.get_type(ctx)).is_none() || shape_of(ctx, elem.get_type(ctx)).is_none() {
+            return Err("agg_val");
         }
         return Ok(());
     }
@@ -1152,8 +1748,27 @@ fn op_eligible_why(
                 | "llvm.memcpy"
                 | "llvm.memmove"
                 | "llvm.memset"
+                | "pliron.eh.exn"
         ) {
             return Ok(());
+        }
+        if matches!(
+            n.as_str(),
+            "llvm.uadd.with.overflow"
+                | "llvm.sadd.with.overflow"
+                | "llvm.usub.with.overflow"
+                | "llvm.ssub.with.overflow"
+                | "llvm.umul.with.overflow"
+                | "llvm.smul.with.overflow"
+        ) {
+            let a_ty = ScalarTy::from_pliron(ctx, op.deref(ctx).get_operand(ctx, 0).get_type(ctx));
+            if matches!(
+                a_ty,
+                Some(ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32 | ScalarTy::I64)
+            ) {
+                return Ok(());
+            }
+            return Err("intr:ovf");
         }
         return Err(if n.contains("trap") {
             "intr:trap"
@@ -1170,8 +1785,10 @@ fn op_eligible_why(
         });
     }
     if tid == TypeId::of::<CallOp>() {
-        if st.invokes.get(op).is_some() {
-            return Err("invoke");
+        if let Some(&(catch_bb, _)) = st.invokes.get(op)
+            && catch_bb.deref(ctx).get_num_arguments() != 0
+        {
+            return Err("invoke_bparam");
         }
         let Some(cinfo) = st.calls.get(op) else {
             return Err("call:noinfo");
@@ -1185,16 +1802,17 @@ fn op_eligible_why(
         let TyK::Func(ret, params, false) = classify(ctx, cinfo.fn_ty) else {
             return Err("call:vararg");
         };
-        if params.len() > ARG_REGS.len() {
+        let mut total_leaves = 0usize;
+        for &pt in &params {
+            let Some(sh) = shape_of(ctx, pt) else {
+                return Err("call:param_ty");
+            };
+            total_leaves += sh.len as usize;
+        }
+        if total_leaves > ARG_REGS.len() {
             return Err("call:args>6");
         }
-        if !params
-            .iter()
-            .all(|&pt| ScalarTy::from_pliron(ctx, pt).is_some())
-        {
-            return Err("call:param_ty");
-        }
-        if !matches!(classify(ctx, ret), TyK::Void) && ScalarTy::from_pliron(ctx, ret).is_none() {
+        if shape_of(ctx, ret).is_none() {
             return Err("call:ret_ty");
         }
         let call = Operation::get_op::<CallOp>(op, ctx).unwrap();
@@ -1207,9 +1825,6 @@ fn op_eligible_why(
             }
         }
         return Ok(());
-    }
-    if tid == TypeId::of::<ExtractValueOp>() || tid == TypeId::of::<InsertValueOp>() {
-        return Err("agg_val");
     }
     if tid == TypeId::of::<AtomicRmwOp>()
         || tid == TypeId::of::<AtomicCmpxchgOp>()
@@ -1258,9 +1873,19 @@ struct Emitter {
     reg_age: [u32; 8],
     block_offs: Vec<u32>,
     jcc_patches: Vec<(usize, usize)>,
+    exn_slot: Option<i32>,
+    raw_call_sites: Vec<(u32, Option<(usize, bool)>)>,
 }
 
 impl Emitter {
+    fn ensure_exn_slot(&mut self) -> Option<i32> {
+        if let Some(off) = self.exn_slot {
+            return Some(off);
+        }
+        let off = self.alloc_scratch_slot()?;
+        self.exn_slot = Some(off);
+        Some(off)
+    }
     fn touch(&mut self, slot: usize) {
         self.lru_tick = self.lru_tick.wrapping_add(1);
         self.reg_age[slot] = self.lru_tick;
@@ -1632,58 +2257,80 @@ impl Emitter {
         }
     }
 
-    fn emit_load_from_reg(&mut self, dst: u8, base: u8, ty: ScalarTy) {
+    fn emit_mem_modrm_off(&mut self, reg: u8, base: u8, disp: i32) {
+        if disp == 0 {
+            self.emit_mem_modrm(reg, base);
+            return;
+        }
+        let low = base & 7;
+        if let Ok(d8) = i8::try_from(disp) {
+            if low == 4 {
+                self.code.extend_from_slice(&[modrm(1, reg, 4), 0x24, d8 as u8]);
+            } else {
+                self.code.extend_from_slice(&[modrm(1, reg, low), d8 as u8]);
+            }
+        } else {
+            if low == 4 {
+                self.code.extend_from_slice(&[modrm(2, reg, 4), 0x24]);
+            } else {
+                self.code.push(modrm(2, reg, low));
+            }
+            self.code.extend_from_slice(&disp.to_le_bytes());
+        }
+    }
+
+    fn emit_load_from_reg_off(&mut self, dst: u8, base: u8, disp: i32, ty: ScalarTy) {
         match ty {
             ScalarTy::I1 | ScalarTy::I8 => {
-                // movzx r32, byte [base]
+                // movzx r32, byte [base + disp]
                 self.emit_rex(false, dst, 0, base);
                 self.code.extend_from_slice(&[0x0f, 0xb6]);
-                self.emit_mem_modrm(dst, base);
+                self.emit_mem_modrm_off(dst, base, disp);
                 if ty == ScalarTy::I1 {
                     self.emit_and_imm8(dst, 1);
                 }
             }
             ScalarTy::I16 => {
-                // movzx r32, word [base]
+                // movzx r32, word [base + disp]
                 self.emit_rex(false, dst, 0, base);
                 self.code.extend_from_slice(&[0x0f, 0xb7]);
-                self.emit_mem_modrm(dst, base);
+                self.emit_mem_modrm_off(dst, base, disp);
             }
             ScalarTy::I32 => {
                 self.emit_rex(false, dst, 0, base);
                 self.code.push(0x8b);
-                self.emit_mem_modrm(dst, base);
+                self.emit_mem_modrm_off(dst, base, disp);
             }
             ScalarTy::I64 | ScalarTy::Ptr => {
                 self.emit_rex(true, dst, 0, base);
                 self.code.push(0x8b);
-                self.emit_mem_modrm(dst, base);
+                self.emit_mem_modrm_off(dst, base, disp);
             }
         }
     }
 
-    fn emit_store_to_reg(&mut self, base: u8, src: u8, ty: ScalarTy) {
+    fn emit_store_to_reg_off(&mut self, base: u8, disp: i32, src: u8, ty: ScalarTy) {
         match ty {
             ScalarTy::I1 | ScalarTy::I8 => {
                 self.emit_rex_byte_op(src, base);
                 self.code.push(0x88);
-                self.emit_mem_modrm(src, base);
+                self.emit_mem_modrm_off(src, base, disp);
             }
             ScalarTy::I16 => {
                 self.code.push(0x66);
                 self.emit_rex(false, src, 0, base);
                 self.code.push(0x89);
-                self.emit_mem_modrm(src, base);
+                self.emit_mem_modrm_off(src, base, disp);
             }
             ScalarTy::I32 => {
                 self.emit_rex(false, src, 0, base);
                 self.code.push(0x89);
-                self.emit_mem_modrm(src, base);
+                self.emit_mem_modrm_off(src, base, disp);
             }
             ScalarTy::I64 | ScalarTy::Ptr => {
                 self.emit_rex(true, src, 0, base);
                 self.code.push(0x89);
-                self.emit_mem_modrm(src, base);
+                self.emit_mem_modrm_off(src, base, disp);
             }
         }
     }
@@ -1831,6 +2478,14 @@ impl Emitter {
         }
     }
 
+    fn emit_setcc_raw(&mut self, dst: u8, cc: u8) {
+        self.emit_rex_byte_op(0, dst);
+        self.code.extend_from_slice(&[0x0f, cc, modrm(3, 0, dst)]);
+        // movzx dst32, dst8
+        self.emit_rex_byte_op(dst, dst);
+        self.code.extend_from_slice(&[0x0f, 0xb6, modrm(3, dst, dst)]);
+    }
+
     fn emit_setcc(&mut self, dst: u8, pred: ICmpPredicateAttr) {
         let cc = match pred {
             ICmpPredicateAttr::EQ => 0x94,
@@ -1844,11 +2499,7 @@ impl Emitter {
             ICmpPredicateAttr::UGT => 0x97,
             ICmpPredicateAttr::UGE => 0x93,
         };
-        self.emit_rex_byte_op(0, dst);
-        self.code.extend_from_slice(&[0x0f, cc, modrm(3, 0, dst)]);
-        // movzx dst32, dst8
-        self.emit_rex_byte_op(dst, dst);
-        self.code.extend_from_slice(&[0x0f, 0xb6, modrm(3, dst, dst)]);
+        self.emit_setcc_raw(dst, cc);
     }
 
     fn emit_test_bit0(&mut self, reg: u8) {
