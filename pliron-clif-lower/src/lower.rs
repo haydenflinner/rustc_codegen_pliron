@@ -2565,7 +2565,7 @@ pub fn lower_module<'a>(
                     err: None,
                     code: None,
                     dump: crate::env_get("PLIRON_CLIF").is_some_and(|f| n.contains(f)),
-                    unopt: st.dead_unopt.contains(n),
+                    unopt: st.unopt || st.dead_unopt.contains(n),
                     fcc: None,
                 },
             );
@@ -3651,7 +3651,7 @@ pub fn lower_clif_wasm(
                 err: None,
                 code: None,
                 dump: crate::env_get("PLIRON_CLIF").is_some_and(|s| n.contains(&s)),
-                unopt: st.dead_unopt.contains(n),
+                unopt: st.unopt || st.dead_unopt.contains(n),
                 fcc: None,
             },
         );

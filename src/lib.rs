@@ -291,6 +291,9 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
         },
     )
     .unwrap();
+    if sess.opts.optimize == OptLevel::No && crate::pass_enabled("PLIRON_O0_FASTALLOC") {
+        fb.set("regalloc_algorithm", "single_pass").unwrap();
+    }
     // Inline stack probes keep large frames from jumping the guard page.
     // `inline` needs no `__cranelift_probestack` helper (only emitted on
     // x86_64/aarch64/riscv64 anyway).

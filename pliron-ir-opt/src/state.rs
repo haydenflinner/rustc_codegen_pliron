@@ -601,6 +601,8 @@ pub struct State {
     /// `direct_callee`.
     pub xcgufn_kill: bool,
     /// `PLIRON_DEADUNOPT` (default on): `xcgu_copies`-protected fns that
+    /// Crate built with `-Copt-level=0`: skip non-essential CLIF passes.
+    pub unopt: bool,
     /// `dead_fns` finds callerless get the minimal (`Gate::Always`)
     /// pipeline instead of the full opt — they still lower and emit, so
     /// any caller `direct_callee` can't see links and runs fine, but

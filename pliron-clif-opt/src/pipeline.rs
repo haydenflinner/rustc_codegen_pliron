@@ -1937,7 +1937,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     // Checked per step rather than once at selection: a step can grow
     // the function past the limit mid-pipeline (unroll).
     if !matches!(s.gate, Gate::Always)
-        && (p.unopt
+        && ((p.unopt && !(s.name == "slotmerge" && env_is("PLIRON_SM_POISON", "1")))
             || (p.clctx.func.dfg.num_insts() > giant_max()
                 && !((s.name == "slotmerge" || s.name == "deadslot")
                     && !env_is("PLIRON_GIANT_SLOTMERGE", "0"))
