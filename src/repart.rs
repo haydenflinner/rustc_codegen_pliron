@@ -1547,9 +1547,22 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                             || !known_data.contains_key(&need)
                             || slot_present[su].contains(&need)
                             || seen_batch.contains(&need)
-                            || linkable_items.contains(&need)
                         {
                             continue;
+                        }
+                        if linkable_items.contains(&need) {
+                            let tiny_linkable = matches!(need, MonoItem::Fn(dep)
+                                if known_data[&need].size_estimate <= 20
+                                    && !is_concrete_nonlocal_dep(tcx, dep)
+                                    && copyable_required(tcx, dep)
+                                    && !tcx.codegen_instance_attrs(dep.def).flags.contains(F::COLD)
+                                    && !matches!(
+                                        tcx.codegen_instance_attrs(dep.def).inline,
+                                        InlineAttr::Never
+                                    ));
+                            if !tiny_linkable {
+                                continue;
+                            }
                         }
                         let MonoItem::Fn(dep) = need else {
                             ok = false;

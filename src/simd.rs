@@ -94,6 +94,13 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         sz >= 16 && sz.is_multiple_of(16)
     }
 
+    /// Whether `ty` is an exact 128-bit native vector (16 bytes). Required for
+    /// cross-lane/reducing ops (`vshuffle`, `vhigh_bits`) that cannot split
+    /// independently across 128-bit halves like lane-wise ops do.
+    fn exact_128(&self, ty: TypeHandle) -> bool {
+        self.native(ty) && crate::types::size_align(&self.cx.pctx.borrow(), ty).0 == 16
+    }
+
     fn lane(&mut self, v: Value, i: u64) -> Value {
         let idx = self.const_i32(i as i32);
         self.extract_element(v, idx)
@@ -1164,6 +1171,29 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         .map(|i| self.const_to_opt_u128(*i, false).unwrap_or(u128::MAX) as u64)
                         .collect()
                 };
+                let in_ty = self.val_ty(a(0));
+                if ids.len() as u64 == n
+                    && self.exact_128(in_ty)
+                    && self.exact_128(ret)
+                    && (16u64).is_multiple_of(n)
+                {
+                    let eb = (16 / n) as usize;
+                    let mut mask = [0u8; 16];
+                    for (j, &raw_k) in ids.iter().enumerate() {
+                        let k = if raw_k < 2 * n { raw_k as usize } else { 0 };
+                        for b in 0..eb {
+                            mask[j * eb + b] = (k * eb + b) as u8;
+                        }
+                    }
+                    let mut sym = String::with_capacity("pliron.vshuffle.".len() + 32);
+                    sym.push_str("pliron.vshuffle.");
+                    for byte in mask {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        sym.push(HEX[(byte >> 4) as usize] as char);
+                        sym.push(HEX[(byte & 0xf) as usize] as char);
+                    }
+                    return Some(self.intrinsic(&sym, ret, &[a(0), a(1)]));
+                }
                 let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
                 let mut out = Vec::new();
                 for k in ids {
@@ -1176,8 +1206,13 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "bitmask" => {
-                let xs = self.arg_lanes(&args[0]);
                 let int_ret = self.type_kind(ret) == TypeKind::Integer;
+                let src_ty = self.val_ty(a(0));
+                if int_ret && !e.float && self.exact_128(src_ty) {
+                    let m = self.intrinsic("pliron.vhigh_bits", self.type_i32(), &[a(0)]);
+                    return Some(self.intcast(m, ret, false));
+                }
+                let xs = self.arg_lanes(&args[0]);
                 let acc_ty = if int_ret {
                     ret
                 } else {
@@ -1243,6 +1278,17 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // Native int vector truncated to half-width lanes (memchr's
                 // movemask: i16x8 -> i8x8): one native narrow, not lanes.
                 let src = self.val_ty(a(0));
+                if !e.float && to.float && self.native_128(src) && self.native_128(ret) {
+                    let (fw, tw) = (self.elem_bits(self.element_type(src)), self.elem_bits(et));
+                    if (fw == 32 && tw == 32) || (fw == 64 && tw == 64) {
+                        let intr = if e.signed {
+                            "pliron.vfcvt_from_sint"
+                        } else {
+                            "pliron.vfcvt_from_uint"
+                        };
+                        return Some(self.intrinsic(intr, ret, &[a(0)]));
+                    }
+                }
                 if !e.float
                     && !to.float
                     && self.aarch64()

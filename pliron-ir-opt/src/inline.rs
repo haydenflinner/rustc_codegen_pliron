@@ -1290,6 +1290,7 @@ fn post_order(ctx: &Context, st: &State, filter: Option<&FxHashSet<String>>) -> 
     };
     for root in roots {
         if !has_body(ctx, st.funcs[root].op)
+            || st.dead_fns.contains(root.as_str())
             || st.dead_unopt.contains(root.as_str())
             || !seen.insert(root.clone())
         {
@@ -1301,6 +1302,7 @@ fn post_order(ctx: &Context, st: &State, filter: Option<&FxHashSet<String>>) -> 
                 *i += 1;
                 if filter.is_none_or(|f| f.contains(&c))
                     && has_body(ctx, st.funcs[&c].op)
+                    && !st.dead_fns.contains(c.as_str())
                     && seen.insert(c.clone())
                 {
                     let cc = callees(ctx, st, &c);
@@ -1381,6 +1383,9 @@ pub fn run(
     // needs its describe markers inlined into each monomorphised shim.
     let limit = if always_only { usize::MAX / 16 } else { limit };
     if limit == 0 {
+        return Delta::default();
+    }
+    if always_only && !st.funcs.values().any(|f| f.always_inline && has_body(ctx, f.op)) {
         return Delta::default();
     }
     // Local fns with one direct call site and no address use get 10x the limit:
@@ -1502,7 +1507,7 @@ pub fn run(
         FxHashSet::default()
     };
     // PLIRON_INLINE_BU=0: one flat round, non-invoke sites only (the old heuristic).
-    let bottom_up = !always_only && crate::pass_enabled("PLIRON_INLINE_BU");
+    let bottom_up = crate::pass_enabled("PLIRON_INLINE_BU");
     let simp_late = crate::env_is("PLIRON_INLINE_SIMP", "2");
     // `=3`: only loop-free callers (a looping body that measures smaller
     // gets inlined into its callers: serde's escape loop into
@@ -1908,7 +1913,7 @@ pub fn run(
             .iter()
             .filter(|(_, f)| has_body(ctx, f.op))
             .filter(|(s, _)| callers.is_none_or(|c| c.contains(*s)))
-            .filter(|(s, _)| !st.dead_unopt.contains(s.as_str()))
+            .filter(|(s, _)| !st.dead_fns.contains(s.as_str()) && !st.dead_unopt.contains(s.as_str()))
             .map(|(s, _)| s.clone())
             .collect()
     };
@@ -2138,6 +2143,37 @@ pub fn run(
                             && !(cold_once && f.cold && !f.inline_hint)
                             && !(once1 && free_used.contains(cs.as_str()))
                             && freemax.is_none_or(|m| ci.n <= m)
+                            // Guard against pasting multiple huge EH/call-heavy single-caller
+                            // sub-parsers or combinators into one giant frame (e.g. syn
+                            // `Pat::parse_single`, toml_edit `value`, winnow `separated`),
+                            // which explodes spill counts and L1i footprint. Applies only in
+                            // default `once_mode == "1"` so explicit `PLIRON_INLINE_ONCE=2..5`
+                            // modes keep their exact documented semantics.
+                            && !(once_mode == "1"
+                                && ci.n > 500
+                                && ((ci.eh && ci.nwarm >= 3) || ci.nwarm >= 6)
+                                && {
+                                    let in_lp = loops
+                                        .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                        .contains(&b);
+                                    size + ci.n > if in_lp { 6000 } else { 3500 }
+                                })
+                            // Also guard against merging two huge (`> 500` ops) looping
+                            // engines into one register-allocation frame (e.g. miniz_oxide
+                            // `compress_inner` absorbing `compress_stored` + `compress_fast`
+                            // + `compress_normal`), which forces regalloc spills across
+                            // unrelated loop nests. Applies only in default `once_mode == "1"`
+                            // so explicit `PLIRON_INLINE_ONCE=2..5` modes keep exact semantics.
+                            && !(once_mode == "1"
+                                && ci.n > 500
+                                && size + ci.n > 2500
+                                && (took_loop
+                                    || !loops
+                                        .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                        .is_empty())
+                                && *has_loop
+                                    .entry(cs.clone())
+                                    .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty()))
                             && !(once_noloop
                                 && *has_loop
                                     .entry(cs.clone())
@@ -2547,6 +2583,20 @@ pub fn run(
                     // blake3's 9k-op `compress_pre` scored past even the free
                     // x10 threshold, so `compress_in_place` called it and
                     // spilled the whole state through memory every block.
+                    // Tiny straight-line zero-call non-cold leaves (e.g. `f32x8::mul`
+                    // = 44 raw pliron ops across 3 `br`-chained blocks after inlining
+                    // `f32x4::mul` -> 2 `mulps` instructions) are smaller inlined than
+                    // the call + spill overhead they replace; never reject on `fanin`
+                    // or `growth`.
+                    let tiny_leaf = ci.ncalls == 0
+                        && !f.cold
+                        && sn <= 80
+                        && blocks_iter(ctx, ci.op).all(|bb| {
+                            bb.deref(ctx).get_tail().is_none_or(|t| {
+                                !Operation::is_op::<CondBrOp>(t, ctx)
+                                    && !Operation::is_op::<SwitchOp>(t, ctx)
+                            })
+                        });
                     let why = if cost > t && !(always_all && f.always_inline) {
                         "reject (score)"
                     } else if loopy {
@@ -2603,6 +2653,7 @@ pub fn run(
                         && !free
                         && !hot_site
                         && !lean
+                        && !tiny_leaf
                         && !f.always_inline
                         && adj
                             .as_ref()
@@ -2617,6 +2668,7 @@ pub fn run(
                         && !free
                         && !hot_site
                         && !lean
+                        && !tiny_leaf
                         && !f.always_inline
                         && grown + sn
                             > if ci.nwarm == 0
@@ -2672,7 +2724,13 @@ pub fn run(
                         if once1 && free && !f.always_inline {
                             free_used.insert(cs.clone());
                         }
-                        if once_oneloop && free && has_loop.get(cs.as_str()).copied().unwrap_or(false) {
+                        if (once_oneloop || (once_mode == "1" && ci.n > 500))
+                            && free
+                            && !f.always_inline
+                            && *has_loop
+                                .entry(cs.clone())
+                                .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty())
+                        {
                             took_loop = true;
                         }
                         if dupcost {
@@ -2801,10 +2859,19 @@ pub fn run(
             t_call += t0.elapsed().as_secs_f64() * 1e3;
             t0 = std::time::Instant::now();
         }
+        if !always_only
+            && delta.callers.contains(&sym)
+            && size > limit
+            && let Some(f) = st.funcs.get_mut(&sym)
+            && f.always_inline
+            && f.target_features == 0
+        {
+            f.always_inline = false;
+        }
         // `PLIRON_INLINE_SIMP=1`: simplify a caller that received code
         // before scoring it as a callee (`cleanup::simplify_fn`); `=2`
         // simplifies after scoring (same verdicts, isolates the rewrite).
-        if simp_late && bottom_up {
+        if simp_late && bottom_up && (!always_only || st.funcs[&sym].always_inline) {
             add_info!(&sym);
         }
         if let Some((p, images)) = &mut simp
@@ -2822,7 +2889,7 @@ pub fn run(
             }
             simp_n += 1;
         }
-        if bottom_up && !simp_late {
+        if bottom_up && !simp_late && (!always_only || st.funcs[&sym].always_inline) {
             add_info!(&sym);
         }
         // Clean a caller that received code, before its own callers clone

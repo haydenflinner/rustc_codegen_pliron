@@ -18,10 +18,10 @@ Parity card (`harness/parity.py`, weighted log scale: `100 + 50·log2(LLVM/pliro
 
 ### Real-World 8-Crate Application Benchmark (`x86_64-unknown-linux-gnu`, `big-vps`)
 
-One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157`, `toml 0.8.23`, `regex 1.13.2`, `flate2 1.1.11` pure-Rust `miniz_oxide`, `sha2 0.10.9`, `tiny-skia 0.12.0`, `hashbrown 0.17.2`), compiled end-to-end with stock LLVM vs Pliron, 11 alternating A/B trials with exact output checksum verification (post-SIMD optimization pass: per-function `#[target_feature]` ISA propagation, native 128-bit SIMD lowering, `loadfwd` `Vconst`/`Splat` vector forwarding, post-`mergechain` `slp2` with `Pack::Gather`/`extractlane`/`last_pos`/`const_int`, `constload` constant-global `memcpy` folding, `ranges` modular subtraction + `ldmerge` `ireduce(uload)` fusion, and `unroll3` constant binary-search unrolling):
+One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157`, `toml 0.8.23`, `regex 1.13.2`, `flate2 1.1.11` pure-Rust `miniz_oxide`, `sha2 0.10.9`, `tiny-skia 0.12.0`, `hashbrown 0.17.2`), compiled end-to-end with stock LLVM vs Pliron with bit-exact 8/8 output checksum verification. Includes per-function `#[target_feature]` ISA propagation, native 128-bit SIMD (`shuffle`/`bitmask`/`fcvt` + baseline-SSE2 shuffle guard), `loadfwd` wide `Fwd::Join` + `Vconst`/`Splat`, anchored RGBA `Pack::Stride4U8ToU16` (`snarrow`) + post-`mergechain` `slp2`, pre-inliner `ALWAYS_ONLY` pass + `tiny_leaf` + single-caller megafunction/multi-loop guards, `repart` `tiny_linkable` micro-copies, and 48 B / relative-depth `MOVEWHOLE` SROA:
 
 - **Dev clean build (`cargo build`, `-O0 -g`, TPDE default-on)**: **Pliron `0.803×`–`0.951×` LLVM** (faster than LLVM)
-- **Release clean build (`cargo build --release`, `-O3`)**: Pliron `1.248×` LLVM (down from `1.430×`); binary `.text`: **`5.46 MB` vs `4.16 MB` (`1.313×`, −737 KB vs `6.20 MB` / `1.490×` baseline)**
+- **Release clean build (`cargo build --release`, `-O3`)**: binary `.text`: **`5.19 MB` vs `4.18 MB` (`1.242×`, −1.01 MB vs `6.20 MB` / `1.490×` baseline; `856k` vs `715k` insts = `1.198×` LLVM)**; `lowp::source_over_rgba` **`1,600 B / 356 insts / 6 %rsp`** vs LLVM **`2,834 B / 527 insts / 112 %rsp`**; `winnow` −55.5% (`194.6 → 86.7 KB`), `PikeVM` −49.6% (`90.6 → 45.6 KB`), `tiny_skia` −27.5% (`491 → 356 KB`), `compress_inner` −27.3% (`13.2 → 9.6 KB`), `simd_adler32::sse2::update` 12.1× smaller (`15.8 → 1.3 KB`)
 
 | Workload | Description | Baseline (`81102180`) | Current (Pliron / LLVM) | Parity |
 |---|---|---:|---:|---|
@@ -56,7 +56,8 @@ One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157
 | `rustls` (incl. `graviola`) | **298 passed, 0 failed** | TLS stack + inline-asm cryptography (`rsasm`) |
 | `rusqlite` | **171 passed, 0 failed** | C FFI + SQLite bindings |
 | `curve25519-dalek` + `ed25519-dalek` | **167 passed, 0 failed** | Constant-time elliptic-curve crypto + SIMD |
-| `tiny-skia` | **157 passed, 0 failed** | 2D CPU rasterizer (SSE2/SSSE3/AVX2 intrinsics) |
+| `tiny-skia` | **218 passed, 0 failed** (`61` unit + `157` integration) | 2D CPU rasterizer (SSE2/SSSE3/AVX2 intrinsics, anchored RGBA `Stride4U8ToU16`) |
+| `aho-corasick` + `memchr` | **163 + 142 passed, 0 failed** | SSE2/SSSE3/AVX2 Teddy & packedpair SIMD searchers |
 | `prql` (`prqlc`) | **151 passed, 0 failed** | Relational query language compiler |
 | `rapier` (`rapier2d` + `rapier3d`) | **64 + 81 passed, 0 failed** | 2D & 3D physics engine (CCD, broadphase, solvers) |
 | `clap` | **81 passed, 0 pliron-only** | Derive & builder CLI parser |

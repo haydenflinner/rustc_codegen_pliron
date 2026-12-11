@@ -42,6 +42,10 @@ enum Fwd {
     /// Same-size vector value reinterpreted via a little-endian `bitcast`
     /// (e.g. SLP `store.i16x8` forwarded to a memcpy `load.i64x2`).
     Bitcast(Value),
+    /// Wide little-endian integer synthesized from contiguous narrow values
+    /// already in `av` (e.g. four `store.i8`s into a stack temp feeding a
+    /// `load.i32`, eliminating x86 store-to-load forwarding stalls).
+    Join(Vec<(Value, u8)>),
     /// Re-read `rty`-typed `op` bytes from `(addr, offset)` — the
     /// covering store's value is itself a `load` and the source bytes
     /// are still available, so the stack round-trip is bypassed (LLVM
@@ -164,6 +168,50 @@ fn vconst_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Opt
         buf[..bytes as usize].copy_from_slice(slice);
         Some(u64::from_le_bytes(buf))
     })
+}
+
+/// Synthesize a wide little-endian scalar integer (`I16`, `I32`, or `I64`)
+/// from contiguous narrow values in `av` (2×`I8`, 2×`I16`, 4×`I8`, or 2×`I32`),
+/// eliminating narrow-store → wide-load store-forwarding stalls (e.g. 4-byte
+/// pixel structs, `Span`, small tagged enums).
+fn join_src(func: &Function, av: &Avail, i: Inst, r: Root, off: i64, ty: Type) -> Option<Vec<(Value, u8)>> {
+    if let InstructionData::Load { flags, .. } = func.dfg.insts[i]
+        && func.dfg.mem_flags[flags].explicit_endianness()
+            == Some(cranelift_codegen::ir::Endianness::Big)
+    {
+        return None;
+    }
+    let plans: &[(Type, usize)] = match ty {
+        types::I16 => &[(types::I8, 2)],
+        types::I32 => &[(types::I16, 2), (types::I8, 4)],
+        types::I64 => &[(types::I32, 2)],
+        _ => return None,
+    };
+    for &(pty, count) in plans {
+        let pbytes = i64::from(pty.bytes());
+        let pbits = (pty.bytes() * 8) as u8;
+        let mut parts = Vec::with_capacity(count);
+        let mut ok = true;
+        for k in 0..count {
+            let Some(poff) = off.checked_add((k as i64) * pbytes) else {
+                ok = false;
+                break;
+            };
+            let Some(&v) = av.get(&(r, poff, pty)) else {
+                ok = false;
+                break;
+            };
+            if func.dfg.value_type(v) != pty {
+                ok = false;
+                break;
+            }
+            parts.push((v, (k as u8) * pbits));
+        }
+        if ok {
+            return Some(parts);
+        }
+    }
+    None
 }
 
 /// Bounded constant evaluation for addend-shaped expressions: `iconst`,
@@ -2389,6 +2437,14 @@ fn transfer(
                     // re-read cannot answer.
                     rw.push((i, Fwd::Narrow { v, shift, mty: ty, signed: false }));
                     av.insert(loc, res);
+                } else if *NARROW
+                    && ty.is_int()
+                    && !ty.is_vector()
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some(parts) = join_src(func, av, i, r, off, ty)
+                {
+                    rw.push((i, Fwd::Join(parts)));
+                    av.insert(loc, res);
                 } else if let Some(s) = rw
                     .is_some()
                     .then(|| sel_split(func, ps, na, av, arg, off, ty))
@@ -3128,6 +3184,18 @@ pub fn run_deref(
                 let mf = cranelift_codegen::ir::MemFlagsData::new()
                     .with_endianness(cranelift_codegen::ir::Endianness::Little);
                 pos.ins().bitcast(rty, mf, v)
+            }
+            Fwd::Join(parts) => {
+                let rty = func.dfg.value_type(r);
+                let mut pos = cranelift_codegen::cursor::FuncCursor::new(func).at_inst(i);
+                use cranelift_codegen::cursor::Cursor;
+                let mut acc = pos.ins().uextend(rty, parts[0].0);
+                for &(v, sh) in &parts[1..] {
+                    let ext = pos.ins().uextend(rty, v);
+                    let shifted = pos.ins().ishl_imm_u(ext, i64::from(sh));
+                    acc = pos.ins().bor(acc, shifted);
+                }
+                acc
             }
             Fwd::Const { bits, mty, signed } => {
                 let rty = func.dfg.value_type(r);
@@ -4833,5 +4901,44 @@ mod tests {
         let text = format!("{func}");
         assert!(!text.contains("load.i32"), "load should be folded to iconst:\n{text}");
         assert!(text.contains("0x1234_5678"), "expected splat constant lane:\n{text}");
+    }
+
+    #[test]
+    fn forwards_i32_load_from_four_i8_stores() {
+        let src = "function %f(i8, i8, i8, i8) -> i32 {
+            ss0 = explicit_slot 4
+        block0(v0: i8, v1: i8, v2: i8, v3: i8):
+            v10 = stack_addr.i64 ss0
+            store notrap v0, v10+0
+            store notrap v1, v10+1
+            store notrap v2, v10+2
+            store notrap v3, v10+3
+            v20 = load.i32 notrap v10
+            return v20
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let pf = crate::proots::facts(&func);
+        let ps = crate::proots::alias_of(&pf);
+        let n = run(
+            &mut func,
+            &cfg,
+            &pf,
+            &ps,
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashSet::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &pliron::cols::ColMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashSet::default(),
+        );
+        assert!(n >= 1, "expected load.i32 from 4 store.i8s to forward");
+        let text = format!("{func}");
+        assert!(!text.contains("load.i32"), "load.i32 should be synthesized:\n{text}");
+        assert!(text.contains("bor"), "expected shift-or synthesis:\n{text}");
     }
 }

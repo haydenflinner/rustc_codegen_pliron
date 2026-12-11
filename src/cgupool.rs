@@ -1419,6 +1419,29 @@ pub(crate) fn iropt_head(
         );
     }
     pliron_ir_opt::irstat::report(ctx, st, "pre-inline");
+    // Run `#[inline(always)]` pass first (like LLVM's AlwaysInlinerPass) before
+    // general bottom-up inlining: 1-line `#[inline(always)]` trait adapters
+    // (e.g. `winnow::Parser::parse_next`, `LookMatcher::matches_inline`,
+    // `FnOnce::call_once`) must expand into their callers *before* absorbing
+    // huge non-`always_inline` callees and detonating into every call site.
+    if pass_enabled("PLIRON_ALWAYS_INLINE") && !env_is("PLIRON_ALWAYS_PRE", "0") {
+        let mut no_adj = None;
+        pt!(
+            prof,
+            cgu,
+            "inline-always",
+            inline::run(
+                ctx,
+                st,
+                inline::Mode::ALWAYS_ONLY,
+                None,
+                true,
+                None,
+                &mut no_adj
+            )
+        );
+        pt!(prof, cgu, "always-dead", inline::dead_fns(ctx, st));
+    }
     let mut adj = None;
     let d1 = pt!(
         prof,

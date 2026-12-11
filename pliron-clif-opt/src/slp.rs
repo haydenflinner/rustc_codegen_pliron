@@ -195,6 +195,19 @@ enum Pack {
         off: i64,
         flags: MemFlagsData,
     },
+    /// 8 stride-4 unsigned byte loads zero-extended to `i16x8` (e.g. RGBA
+    /// channel deinterleave `uextend.i16(load.i8 base + pixel_off + 4*k + chan)`):
+    /// emitted as 2× `load.i32x4` + optional `ushr` + `band 0xff` + `snarrow`.
+    /// When `load_at` is `Some(at)`, the two vector loads are anchored at `at`
+    /// (the original scalar loads' site) so intervening stores between the loads
+    /// and the channel's stores don't block unpacking later channels (G/B/A).
+    Stride4U8ToU16 {
+        base: Value,
+        off: i64,
+        chan: u8,
+        flags: MemFlagsData,
+        load_at: Option<Inst>,
+    },
     /// Lanes are isomorphic insts of `op`. `row` indexes the xpack member
     /// table so extracts can find each pair's emitted vector.
     Op {
@@ -370,8 +383,8 @@ impl Ctx<'_> {
         pos_get(self.pos, inst).map(|p| (inst, p))
     }
 
-    /// `v` is available at the emit point.
-    fn avail(&self, v: Value) -> bool {
+    /// `v` is available at instruction position `at` in `self.block`.
+    fn avail_at(&self, v: Value, at: usize) -> bool {
         // PLIRON: pending candidates can outlive insts the scan itself
         // deleted — a tombstoned def is simply unavailable.
         let Some(def) = self.func.dfg.try_value_def(v) else {
@@ -381,15 +394,18 @@ impl Ctx<'_> {
             ValueDef::Param(b, _) => self.domtree.block_dominates(b, self.block),
             ValueDef::Result(inst, _) => match self.func.layout.inst_block(inst) {
                 None => false,
-                Some(b) if b == self.block => {
-                    pos_get(self.pos, inst).is_some_and(|p| p < self.emit)
-                }
+                Some(b) if b == self.block => pos_get(self.pos, inst).is_some_and(|p| p < at),
                 Some(_) => self
                     .domtree
-                    .try_dominates(inst, self.insts[self.emit], &self.func.layout),
+                    .try_dominates(inst, self.insts[at], &self.func.layout),
             },
             ValueDef::Union(..) => false,
         }
+    }
+
+    /// `v` is available at the emit point.
+    fn avail(&self, v: Value) -> bool {
+        self.avail_at(v, self.emit)
     }
 
     /// Try to pack the N lane values of one operand position (or the
@@ -418,7 +434,18 @@ impl Ctx<'_> {
         let snap = (self.tloads.len(), self.tree.clone(), self.min_load);
         let r = self
             .pack_loads(&vals)
-            .or_else(|| self.pack_ops(&vals, depth));
+            .or_else(|| {
+                self.tloads.truncate(snap.0);
+                self.tree = snap.1.clone();
+                self.min_load = snap.2;
+                self.pack_stride4_u8_to_u16(&vals)
+            })
+            .or_else(|| {
+                self.tloads.truncate(snap.0);
+                self.tree = snap.1.clone();
+                self.min_load = snap.2;
+                self.pack_ops(&vals, depth)
+            });
         if r.is_some() {
             return r;
         }
@@ -570,6 +597,289 @@ impl Ctx<'_> {
             base: arg,
             off: imm,
             flags: flags?,
+        })
+    }
+
+    /// Peel one `i16` lane value to an underlying unsigned 8-bit load in this
+    /// block: `uload8.i16`, `uextend.i16(load_lane -> i8)`, or
+    /// `ireduce.i16(band(ushr(load.i32/i64, 8*k), 0xff))` / `ireduce.i16(ushr(load.i32, 24))`.
+    fn u8_to_u16_load_lane(
+        &self,
+        v: Value,
+    ) -> Option<(Inst, usize, Value, i64, MemFlagsData, SmallVec<[Inst; 4]>)> {
+        if self.func.dfg.value_type(v) != cranelift_codegen::ir::types::I16 {
+            return None;
+        }
+        let (inst, ipos) = self.inst_in_block(v)?;
+        match self.func.dfg.insts[inst] {
+            InstructionData::Load {
+                opcode: Opcode::Uload8,
+                arg,
+                offset,
+                flags: f,
+            } => {
+                let fl = self.func.dfg.mem_flags[f];
+                if !fl.notrap()
+                    || fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+                {
+                    return None;
+                }
+                let mut extra = SmallVec::new();
+                extra.push(inst);
+                Some((inst, ipos, arg, i64::from(offset), fl, extra))
+            }
+            InstructionData::Unary {
+                opcode: Opcode::Uextend,
+                arg,
+            } => {
+                let (ld, lpos, base, imm, fl, ty, ld_extra) = self.load_lane(arg)?;
+                if ty != cranelift_codegen::ir::types::I8
+                    || fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+                {
+                    return None;
+                }
+                let mut extra = SmallVec::new();
+                extra.push(inst);
+                extra.extend(ld_extra);
+                Some((ld, lpos, base, imm, fl, extra))
+            }
+            InstructionData::Unary {
+                opcode: Opcode::Ireduce,
+                arg,
+            } => {
+                let mut extra = SmallVec::new();
+                extra.push(inst);
+                let mut cur = self.func.dfg.resolve_aliases(arg);
+                let mut masked = false;
+                if let Some((bi, _)) = self.inst_in_block(cur)
+                    && let InstructionData::Binary {
+                        opcode: Opcode::Band,
+                        args: [a, b],
+                    } = self.func.dfg.insts[bi]
+                {
+                    if iconst_val(self.func, b) == Some(0xff) {
+                        cur = self.func.dfg.resolve_aliases(a);
+                        masked = true;
+                        extra.push(bi);
+                    } else if iconst_val(self.func, a) == Some(0xff) {
+                        cur = self.func.dfg.resolve_aliases(b);
+                        masked = true;
+                        extra.push(bi);
+                    }
+                }
+                let mut byte_shift = 0i64;
+                if let Some((si, _)) = self.inst_in_block(cur)
+                    && let InstructionData::Binary {
+                        opcode: Opcode::Ushr,
+                        args: [src, amt],
+                    } = self.func.dfg.insts[si]
+                {
+                    let k = iconst_val(self.func, amt)?;
+                    if k < 0 || k % 8 != 0 {
+                        return None;
+                    }
+                    byte_shift = k / 8;
+                    extra.push(si);
+                    cur = self.func.dfg.resolve_aliases(src);
+                }
+                let (ld, lpos) = self.inst_in_block(cur)?;
+                let InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg: base,
+                    offset,
+                    flags: f,
+                } = self.func.dfg.insts[ld]
+                else {
+                    return None;
+                };
+                let fl = self.func.dfg.mem_flags[f];
+                let wty = self.func.dfg.value_type(cur);
+                if !fl.notrap()
+                    || fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+                    || !wty.is_int()
+                    || wty.is_vector()
+                    || byte_shift >= i64::from(wty.bytes())
+                {
+                    return None;
+                }
+                // Without an explicit `& 0xff`, only shifting out all upper
+                // bytes (e.g. `ushr(load.i32, 24)`) guarantees a single byte.
+                if !masked && byte_shift + 1 != i64::from(wty.bytes()) {
+                    return None;
+                }
+                extra.push(ld);
+                Some((ld, lpos, base, i64::from(offset) + byte_shift, fl, extra))
+            }
+            _ => None,
+        }
+    }
+
+    /// True if reading `[lo_off, lo_off + 32)` at linear key `key` is provably
+    /// in-bounds without faulting: either inside a sized stack slot, or both
+    /// boundary bytes `lo_off` and `lo_off + 31` are accessed by `notrap` loads
+    /// on the same linear key in this block (e.g. 4-channel RGBA unpacking).
+    fn range32_in_bounds(&self, key: &[(Value, i64)], lo_off: i64) -> bool {
+        if let Some(ss) = lin_slot(self.func, key)
+            && lo_off >= 0
+            && lo_off
+                .checked_add(32)
+                .is_some_and(|hi| hi <= i64::from(self.func.sized_stack_slots[ss].size))
+        {
+            return true;
+        }
+        let mut covers_lo = false;
+        let mut covers_hi = false;
+        let hi_byte = match lo_off.checked_add(31) {
+            Some(h) => h,
+            None => return false,
+        };
+        for &i in self.insts {
+            let (arg, offset, fl, sz) = match self.func.dfg.insts[i] {
+                InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset,
+                    flags,
+                } => {
+                    let sz = i64::from(
+                        self.func
+                            .dfg
+                            .value_type(self.func.dfg.inst_results(i)[0])
+                            .bytes(),
+                    );
+                    (arg, offset, self.func.dfg.mem_flags[flags], sz)
+                }
+                InstructionData::Load {
+                    opcode: Opcode::Uload8 | Opcode::Sload8,
+                    arg,
+                    offset,
+                    flags,
+                } => (arg, offset, self.func.dfg.mem_flags[flags], 1),
+                InstructionData::Load {
+                    opcode: Opcode::Uload16 | Opcode::Sload16,
+                    arg,
+                    offset,
+                    flags,
+                } => (arg, offset, self.func.dfg.mem_flags[flags], 2),
+                InstructionData::Load {
+                    opcode: Opcode::Uload32 | Opcode::Sload32,
+                    arg,
+                    offset,
+                    flags,
+                } => (arg, offset, self.func.dfg.mem_flags[flags], 4),
+                _ => continue,
+            };
+            if !fl.notrap() {
+                continue;
+            }
+            let Some((k, ko)) = lin(self.func, arg) else {
+                continue;
+            };
+            if k.as_slice() != key {
+                continue;
+            }
+            let o = ko + i64::from(offset);
+            if o <= lo_off && lo_off < o + sz {
+                covers_lo = true;
+            }
+            if o <= hi_byte && hi_byte < o + sz {
+                covers_hi = true;
+            }
+            if covers_lo && covers_hi {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Pack 8 stride-4 `u8 -> u16` loads from `base + pixel_off + 4*k + chan`
+    /// into 2× `load.i32x4` + `ushr` + `band 0xff` + `snarrow` (`i16x8`).
+    fn pack_stride4_u8_to_u16(&mut self, vals: &[Value]) -> Option<Pack> {
+        if vals.len() != 8 {
+            return None;
+        }
+        let mut first = None;
+        let mut flags = None;
+        let mut lanes: SmallVec<[(Inst, usize, SmallVec<[Inst; 4]>); 8]> = SmallVec::new();
+        for (i, &v) in vals.iter().enumerate() {
+            let (inst, ipos, arg, imm_off, fl, extra) = self.u8_to_u16_load_lane(v)?;
+            match flags {
+                None => flags = Some(fl),
+                Some(f0) if f0 == fl => {}
+                _ => return None,
+            }
+            let (key, koff) = lin(self.func, arg)?;
+            let off = koff + imm_off;
+            match first {
+                None => first = Some((arg, imm_off, key, off)),
+                Some((_, _, ref k0, o0)) if *k0 == key && off == o0 + i as i64 * 4 => {}
+                _ => return None,
+            }
+            lanes.push((inst, ipos, extra));
+        }
+        let (arg0, imm0, key, off0) = first?;
+        // Pick a channel offset `chan in 0..4` such that the 32-byte window
+        // `[off0 - chan, off0 - chan + 32)` is provably in-bounds. Try the
+        // natural `off0 mod 4` channel first so all 4 RGBA channels align on
+        // the same 32-byte window and CSE their two `load.i32x4`s.
+        let pref = off0.rem_euclid(4) as u8;
+        let chan = [pref, 0, 1, 2, 3].into_iter().find(|&c| {
+            off0.checked_sub(i64::from(c))
+                .is_some_and(|p| self.range32_in_bounds(&key, p))
+        })?;
+        let pixel_off = off0 - i64::from(chan);
+        // Prefer canonical `(base_val, pixel_off)` when `key` is a single
+        // dominating base pointer so all 4 RGBA channels emit identical loads.
+        let (base, off) = if key.len() == 1
+            && key[0].1 == 1
+            && self.avail(key[0].0)
+            && i32::try_from(pixel_off).is_ok()
+            && pixel_off.checked_add(16).and_then(|x| i32::try_from(x).ok()).is_some()
+        {
+            (key[0].0, pixel_off)
+        } else {
+            let adj_imm = imm0.checked_sub(i64::from(chan))?;
+            i32::try_from(adj_imm).ok()?;
+            i32::try_from(adj_imm.checked_add(16)?).ok()?;
+            if !self.avail(arg0) {
+                return None;
+            }
+            (arg0, adj_imm)
+        };
+        // Anchor the two 16-byte loads at the original scalar loads' site
+        // (`max_lp`) whenever all 8 scalar loads precede every member store and
+        // have no intervening writer between them. This lets all 4 RGBA channels
+        // (R, G, B, A) unpack cleanly even when R's stores to an output struct
+        // sit between the shared pixel loads and G/B/A's unpacks, and places all
+        // 4 channels' loads adjacent so GVN/LCSE merges them into one pair.
+        let min_lp = lanes.iter().map(|&(_, p, _)| p).min().unwrap();
+        let max_lp = lanes.iter().map(|&(_, p, _)| p).max().unwrap();
+        let early_ok = max_lp < self.emit
+            && self.members.iter().all(|&m| pos_at(self.pos, m) > max_lp)
+            && self.avail_at(base, max_lp)
+            && (min_lp + 1..max_lp).all(|pp| !writer(self.func, self.insts[pp]));
+        let load_at = if early_ok {
+            for (_, _, extra) in lanes {
+                self.tree.extend(extra);
+            }
+            Some(self.insts[max_lp])
+        } else {
+            // Record every pixel's full 4-byte span in `tloads` so intervening
+            // store checks see all 32 read bytes `[pixel_off, pixel_off + 32)`.
+            for (i, (inst, ipos, extra)) in lanes.into_iter().enumerate() {
+                self.tloads
+                    .push((inst, ipos, (key.clone(), pixel_off + i as i64 * 4), 4));
+                self.tree.extend(extra);
+                self.min_load = self.min_load.min(ipos);
+            }
+            None
+        };
+        Some(Pack::Stride4U8ToU16 {
+            base,
+            off,
+            chan,
+            flags: flags?,
+            load_at,
         })
     }
 
@@ -978,6 +1288,71 @@ fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec
             base,
             i32::try_from(off).expect("checked at pack time"),
         ),
+        &Pack::Stride4U8ToU16 {
+            base,
+            off,
+            chan,
+            flags,
+            load_at,
+        } => {
+            use cranelift_codegen::ir::types;
+            let fl = wide_flags(flags);
+            let (mut lo, mut hi) = if let Some(at) = load_at {
+                let saved = pos.position();
+                pos.goto_inst(at);
+                let lo = pos.ins().load(
+                    types::I32X4,
+                    fl,
+                    base,
+                    i32::try_from(off).expect("checked at pack time"),
+                );
+                let hi = pos.ins().load(
+                    types::I32X4,
+                    fl,
+                    base,
+                    i32::try_from(off + 16).expect("checked at pack time"),
+                );
+                pos.set_position(saved);
+                (lo, hi)
+            } else {
+                let lo = pos.ins().load(
+                    types::I32X4,
+                    fl,
+                    base,
+                    i32::try_from(off).expect("checked at pack time"),
+                );
+                let hi = pos.ins().load(
+                    types::I32X4,
+                    fl,
+                    base,
+                    i32::try_from(off + 16).expect("checked at pack time"),
+                );
+                (lo, hi)
+            };
+            if chan > 0 {
+                let sh = pos.ins().iconst(types::I32, i64::from(chan) * 8);
+                lo = pos.ins().ushr(lo, sh);
+                hi = pos.ins().ushr(hi, sh);
+            }
+            if chan < 3 {
+                let mask_bytes: [u8; 16] = [
+                    0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0,
+                ];
+                let ch = pos
+                    .func
+                    .dfg
+                    .constants
+                    .insert(cranelift_codegen::ir::ConstantData::from(
+                        mask_bytes.as_slice(),
+                    ));
+                let mask = pos.ins().vconst(types::I32X4, ch);
+                lo = pos.ins().band(lo, mask);
+                hi = pos.ins().band(hi, mask);
+            }
+            // All lanes are in 0..=255, so baseline-SSE2 `snarrow` (`packssdw`)
+            // narrows identically to `unarrow` without needing SSE4.1 `packusdw`.
+            pos.ins().snarrow(lo, hi)
+        }
         Pack::Op { op, args, row } => {
             let vs: Vec<Value> = args
                 .iter()
@@ -1379,6 +1754,9 @@ impl Ctx<'_> {
         lb: &Lin,
         sb: i64,
     ) -> bool {
+        if la.0 == lb.0 {
+            return lb.1 >= la.1 + sa || la.1 >= lb.1 + sb;
+        }
         if lin_disjoint(self.func, &la.0, la.1, sa, &lb.0, lb.1, sb) {
             return true;
         }
@@ -2137,6 +2515,7 @@ impl X<'_> {
     fn col_cost(&mut self, p: &mut Pack) -> (usize, usize) {
         match p {
             Pack::Splat(_) | Pack::VConst(_) | Pack::Load { .. } | Pack::ConstScalar(_, _) => (1, 0),
+            Pack::Stride4U8ToU16 { .. } => (5, 0),
             Pack::Gather(_) => (2, 0),
             Pack::Vec(_) | Pack::Scalar(_) => (0, 0),
             Pack::Store2 { data, .. } => {
@@ -2464,7 +2843,11 @@ fn finish_plan(
     // (they may not sink).
     fn leaf_walk(x: &X<'_>, p: &Pack, leaf_defs: &mut FxHashSet<Inst>) {
         match p {
-            Pack::Splat(v) | Pack::Scalar(v) | Pack::Vec(v) | Pack::Load { base: v, .. } => {
+            Pack::Splat(v)
+            | Pack::Scalar(v)
+            | Pack::Vec(v)
+            | Pack::Load { base: v, .. }
+            | Pack::Stride4U8ToU16 { base: v, .. } => {
                 if let Some(d) = x.def(*v) {
                     leaf_defs.insert(d);
                 }
@@ -3205,7 +3588,7 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
             out.insert(func.dfg.resolve_aliases(*v));
         }
         Pack::VConst(_) | Pack::ConstScalar(_, _) => {}
-        Pack::Load { base, .. } => {
+        Pack::Load { base, .. } | Pack::Stride4U8ToU16 { base, .. } => {
             out.insert(func.dfg.resolve_aliases(*base));
         }
         Pack::Op { args, .. } => {
@@ -3387,5 +3770,65 @@ mod tests {
         assert!(text.contains("vconst.i16x8"), "expected vconst 255:\n{text}");
         assert!(text.contains("ushr"), "expected vector ushr:\n{text}");
         assert!(!text.contains("insertlane"), "must not gather constants:\n{text}");
+    }
+
+    #[test]
+    fn packs_stride4_u8_to_i16x8_rgba() {
+        let src = "function %f(i64, i64, i64) {
+            ss0 = explicit_slot 32
+        block0(v0: i64, v1: i64, v2: i64):
+            v10 = stack_addr.i64 ss0
+            v100 = load.i8 notrap v10+0
+            v101 = uextend.i16 v100
+            v102 = load.i8 notrap v10+4
+            v103 = uextend.i16 v102
+            v104 = load.i8 notrap v10+8
+            v105 = uextend.i16 v104
+            v106 = load.i8 notrap v10+12
+            v107 = uextend.i16 v106
+            v108 = load.i8 notrap v10+16
+            v109 = uextend.i16 v108
+            v110 = load.i8 notrap v10+20
+            v111 = uextend.i16 v110
+            v112 = load.i8 notrap v10+24
+            v113 = uextend.i16 v112
+            v114 = load.i8 notrap v10+28
+            v115 = uextend.i16 v114
+            store notrap v101, v1+0
+            store notrap v103, v1+2
+            store notrap v105, v1+4
+            store notrap v107, v1+6
+            store notrap v109, v1+8
+            store notrap v111, v1+10
+            store notrap v113, v1+12
+            store notrap v115, v1+14
+            ; Alpha channel (chan=3) from raw pointer v0, proven in-bounds by v0+0 load
+            v200 = load.i8 notrap v0+0
+            v201 = uload8.i16 notrap v0+3
+            v202 = uload8.i16 notrap v0+7
+            v203 = uload8.i16 notrap v0+11
+            v204 = uload8.i16 notrap v0+15
+            v205 = uload8.i16 notrap v0+19
+            v206 = uload8.i16 notrap v0+23
+            v207 = uload8.i16 notrap v0+27
+            v208 = uload8.i16 notrap v0+31
+            store notrap v201, v2+0
+            store notrap v202, v2+2
+            store notrap v203, v2+4
+            store notrap v204, v2+6
+            store notrap v205, v2+8
+            store notrap v206, v2+10
+            store notrap v207, v2+12
+            store notrap v208, v2+14
+            return
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 16);
+        let text = format!("{func}");
+        assert!(text.contains("load.i32x4"), "expected 16-byte pixel loads:\n{text}");
+        assert!(text.contains("snarrow"), "expected baseline-SSE2 snarrow:\n{text}");
+        assert!(!text.contains("insertlane"), "must not gather RGBA lanes:\n{text}");
     }
 }

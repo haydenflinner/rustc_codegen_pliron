@@ -1250,7 +1250,10 @@ fn copies_fixpoint<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>) -> Vec<Inst
                 if let Some(c2) = x.fn_inst(u)
                     && !in_ours(u)
                     && bitset_insert(&mut seen, u)
-                    && (x.inlined[u as usize] || !x.externs[u as usize] || xdeps)
+                    && (x.inlined[u as usize]
+                        || !x.externs[u as usize]
+                        || xdeps
+                        || tcx.size_estimate(c2) <= 24)
                 {
                     size_report(u);
                     if x.copyable(tcx, u, limit)

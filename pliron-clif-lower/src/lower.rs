@@ -314,6 +314,7 @@ pub struct Lowered {
     verbatim_syms: Vec<String>,
     custom_secs: Vec<CustomSec>,
     hot_asm: String,
+    va_asm: String,
     /// `-g`: each defined function's srcloc ranges (`State::dbg`).
     pub dbg_fns: Vec<crate::dwarf::FnLines>,
 }
@@ -331,8 +332,7 @@ impl Lowered {
     /// object emitters splice it in, a JIT must provide these symbols itself
     /// or reject the module.
     pub fn pending_asm(&self, st: &State, _macho: bool) -> String {
-        let va_asm: String = VA_TRAMPS.with(|v| v.borrow_mut().drain().collect());
-        format!("{}\n{}\n{va_asm}", st.asm, self.hot_asm)
+        format!("{}\n{}\n{}", st.asm, self.hot_asm, self.va_asm)
     }
 }
 
@@ -2047,6 +2047,7 @@ pub fn lower_module<'a>(
     host: &dyn Host,
 ) -> Lowered {
     let ctx: &Context = ctx_slot.get();
+    VA_TRAMPS.with(|v| v.borrow_mut().clear());
     let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
     let cc = isa.default_call_conv();
     STRUCT_ARG_OK.store(
@@ -2467,6 +2468,11 @@ pub fn lower_module<'a>(
                     // Native emission legalizes vector memory ops in
                     // Cranelift regardless of the target's SIMD.
                     vec128: true,
+                    fn_has_ssse3: f.target_features & crate::iropt::state::tf::SSSE3 != 0
+                        || isa
+                            .isa_flags()
+                            .iter()
+                            .any(|v| v.name == "has_ssse3" && v.as_bool() == Some(true)),
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -3022,6 +3028,9 @@ pub fn lower_module<'a>(
             .unwrap_or_else(|e| panic!("define data {n}: {e}"));
     }
     pliron_cfg::trace("*phaseC*", tpc.elapsed().as_secs_f64() * 1e3, name);
+    let mut va_list: Vec<String> = VA_TRAMPS.with(|v| v.borrow_mut().drain().collect());
+    va_list.sort();
+    let va_asm: String = va_list.concat();
     Lowered {
         eh,
         ids,
@@ -3032,6 +3041,7 @@ pub fn lower_module<'a>(
             macho,
             isa.triple().architecture == target_lexicon::Architecture::X86_64,
         ),
+        va_asm,
         dbg_fns,
     }
 }
@@ -3448,6 +3458,7 @@ pub fn lower_clif_wasm(
     consume: Option<&mut dyn FnMut(&[String], &[String], &str, ir::Function)>,
 ) -> WasmClif {
     let ctx: &Context = ctx_slot.get();
+    VA_TRAMPS.with(|v| v.borrow_mut().clear());
     // `PLIRON_LOWERFREE`: nothing below phase (A) reads `ctx`.
     let free_ctx = lowerfree() && st.dbg.is_none();
     // wasm32 is not a Cranelift target; the bookkeeping ObjectModule and
@@ -3653,6 +3664,7 @@ pub fn lower_clif_wasm(
                 // has no scalar fallback for vector memory ops, so the
                 // memcpy/memset expansion must not build any.
                 vec128: simd,
+                fn_has_ssse3: false,
                 exn: None,
                 vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -4142,6 +4154,51 @@ fn marker_can_step_over(func: &ir::Function, i: ir::Inst) -> bool {
         || op.can_store())
 }
 
+/// True when Cranelift's x86-64 ISLE lowers `shuffle(a, b, mask)` using pure
+/// baseline SSE2 instructions (`punpck*`, `pshufd`, `shufps`, `pshuflw`,
+/// `pshufhw`) without falling back to the `X86Pshufb` JIT libcall.
+fn sse2_native_shuffle(mask: &[u8; 16]) -> bool {
+    let raw = u128::from_le_bytes(*mask);
+    if matches!(
+        raw,
+        0x1f0f_1e0e_1d0d_1c0c_1b0b_1a0a_1909_1808
+            | 0x1707_1606_1505_1404_1303_1202_1101_1000
+            | 0x1f1e_0f0e_1d1c_0d0c_1b1a_0b0a_1918_0908
+            | 0x1716_0706_1514_0504_1312_0302_1110_0100
+            | 0x1f1e_1d1c_0f0e_0d0c_1b1a_1918_0b0a_0908
+            | 0x1716_1514_0706_0504_1312_1110_0302_0100
+            | 0x1f1e_1d1c_1b1a_1918_0f0e_0d0c_0b0a_0908
+            | 0x1716_1514_1312_1110_0706_0504_0302_0100
+    ) {
+        return true;
+    }
+    if (0..4).all(|i| {
+        let b = mask[4 * i];
+        b < 32 && b % 4 == 0 && (1..4).all(|k| mask[4 * i + k] == b + k as u8)
+    }) {
+        let (l0, l1, l2, l3) = (mask[0] < 16, mask[4] < 16, mask[8] < 16, mask[12] < 16);
+        if (l0 == l1) && (l2 == l3) {
+            return true;
+        }
+    }
+    if (0..8).all(|i| {
+        let b = mask[2 * i];
+        b < 32 && b % 2 == 0 && mask[2 * i + 1] == b + 1
+    }) {
+        let all_lhs = mask.iter().all(|&b| b < 16);
+        let all_rhs = mask.iter().all(|&b| (16..32).contains(&b));
+        if all_lhs || all_rhs {
+            let base = if all_lhs { 0u8 } else { 16u8 };
+            let lo_id = (0..8).all(|k| mask[k] == base + k as u8);
+            let hi_id = (8..16).all(|k| mask[k] == base + k as u8);
+            if lo_id || hi_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // r[impl clif.lower.leaves]
 struct FnLower<'a, 'b> {
     ctx: &'a Context,
@@ -4193,6 +4250,11 @@ struct FnLower<'a, 'b> {
     /// section disclaims (rustc's `cfg!(target_feature = "simd128")` is
     /// the same fact, and engines validating without simd128 reject it).
     vec128: bool,
+    /// True when this function compiles with x86-64 SSSE3 enabled (either via
+    /// crate ISA or per-function `#[target_feature]`), so arbitrary 16-byte
+    /// CLIF `shuffle` masks lower natively via `pshufb` without an `X86Pshufb`
+    /// libcall.
+    fn_has_ssse3: bool,
     exn: Option<cranelift_frontend::Variable>,
     /// Promoted allocas (sroa.rs): one variable per scalar leaf.
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
@@ -7691,6 +7753,93 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 self.b.ins().bitselect(c, a[0], a[1])
             }
             "pliron.vcvtt_s32" => self.b.ins().x86_cvtt2dq(rt, a[0]),
+            "pliron.vfcvt_from_sint" => self.b.ins().fcvt_from_sint(rt, a[0]),
+            "pliron.vfcvt_from_uint" => self.b.ins().fcvt_from_uint(rt, a[0]),
+            n if let Some(hex) = n.strip_prefix("pliron.vshuffle.") => {
+                let mut mask = [0u8; 16];
+                for (i, slot) in mask.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+                }
+                let is_x64 = !self.wasm
+                    && matches!(
+                        self.m.isa().triple().architecture,
+                        target_lexicon::Architecture::X86_64
+                    );
+                if !is_x64 || self.fn_has_ssse3 || sse2_native_shuffle(&mask) {
+                    let mf = MemFlagsData::new().with_endianness(ir::Endianness::Little);
+                    let a8 = if self.b.func.dfg.value_type(a[0]) == clt::I8X16 {
+                        a[0]
+                    } else {
+                        self.b.ins().bitcast(clt::I8X16, mf, a[0])
+                    };
+                    let b8 = if self.b.func.dfg.value_type(a[1]) == clt::I8X16 {
+                        a[1]
+                    } else {
+                        self.b.ins().bitcast(clt::I8X16, mf, a[1])
+                    };
+                    let imm = self
+                        .b
+                        .func
+                        .dfg
+                        .immediates
+                        .push(ir::ConstantData::from(&mask[..]));
+                    let s = self.b.ins().shuffle(a8, b8, imm);
+                    if rt == clt::I8X16 {
+                        s
+                    } else {
+                        self.b.ins().bitcast(rt, mf, s)
+                    }
+                } else {
+                    // Baseline x86-64 SSE2 without SSSE3: avoid Cranelift's
+                    // `X86Pshufb` JIT libcall by lowering per-lane.
+                    let mf = MemFlagsData::new().with_endianness(ir::Endianness::Little);
+                    let eb = rt.lane_type().bytes() as usize;
+                    let lanes = rt.lane_count() as usize;
+                    let lane_aligned = (0..lanes).all(|j| {
+                        let base = mask[j * eb] as usize;
+                        base.is_multiple_of(eb)
+                            && (0..eb).all(|k| mask[j * eb + k] as usize == base + k)
+                    });
+                    if lane_aligned && self.b.func.dfg.value_type(a[0]) == rt && self.b.func.dfg.value_type(a[1]) == rt {
+                        let c = self.b.func.dfg.constants.insert(vec![0u8; 16].into());
+                        let mut v = self.b.ins().vconst(rt, c);
+                        for j in 0..lanes {
+                            let src_lane = mask[j * eb] as usize / eb;
+                            let (src, l) = if src_lane < lanes {
+                                (a[0], src_lane as u8)
+                            } else {
+                                (a[1], (src_lane - lanes) as u8)
+                            };
+                            let x = self.b.ins().extractlane(src, l);
+                            v = self.b.ins().insertlane(v, x, j as u8);
+                        }
+                        v
+                    } else {
+                        let a8 = if self.b.func.dfg.value_type(a[0]) == clt::I8X16 {
+                            a[0]
+                        } else {
+                            self.b.ins().bitcast(clt::I8X16, mf, a[0])
+                        };
+                        let b8 = if self.b.func.dfg.value_type(a[1]) == clt::I8X16 {
+                            a[1]
+                        } else {
+                            self.b.ins().bitcast(clt::I8X16, mf, a[1])
+                        };
+                        let c = self.b.func.dfg.constants.insert(vec![0u8; 16].into());
+                        let mut v = self.b.ins().vconst(clt::I8X16, c);
+                        for (j, &m) in mask.iter().enumerate() {
+                            let (src, l) = if m < 16 { (a8, m) } else { (b8, m - 16) };
+                            let x = self.b.ins().extractlane(src, l);
+                            v = self.b.ins().insertlane(v, x, j as u8);
+                        }
+                        if rt == clt::I8X16 {
+                            v
+                        } else {
+                            self.b.ins().bitcast(rt, mf, v)
+                        }
+                    }
+                }
+            }
             "pliron.vsnarrow" => self.b.ins().snarrow(a[0], a[1]),
             "pliron.vunarrow" => self.b.ins().unarrow(a[0], a[1]),
             "pliron.vpmaddwd" => self.b.ins().sdot(a[0], a[1]),

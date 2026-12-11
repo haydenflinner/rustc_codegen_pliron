@@ -1561,7 +1561,7 @@ fn split(
             // by the same per-function constant.
             let cwmode: u32 = crate::env_get("PLIRON_SROA_MWCW")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
+                .unwrap_or(1);
             let mut wdirect = direct;
             let mut cw = 1usize;
             let mut hist: Vec<u32> = Vec::new();
@@ -3139,8 +3139,8 @@ fn move_whole_stays_whole(
     touched: usize,
     word: u64,
 ) -> bool {
-    size >= 8 * word
-        && pieces.len() >= 8
+    size >= 6 * word
+        && pieces.len() >= 6
         && direct != 0
         && touched * 3 <= pieces.len()
         && direct <= 2 * pieces.len()
@@ -3184,14 +3184,15 @@ mod tests {
     fn move_whole_rule() {
         let group: Vec<(u64, u64)> = (0..28).map(|i| (8 * i, 8)).collect();
         assert!(move_whole_stays_whole(224, &group, 8, 1, 8));
-        assert!(!move_whole_stays_whole(56, &group[..7], 4, 1, 8));
+        assert!(move_whole_stays_whole(48, &group[..6], 4, 1, 8));
+        assert!(!move_whole_stays_whole(40, &group[..5], 4, 1, 8));
         assert!(!move_whole_stays_whole(224, &group, 8, 10, 8));
         assert!(!move_whole_stays_whole(224, &group, 57, 1, 8));
         assert!(!move_whole_stays_whole(224, &group, 0, 0, 8));
-        // The same size threshold is in target words: 32 bytes on a
-        // 4-byte-word target is as large as 64 bytes on a 8-byte one.
-        let words4: Vec<(u64, u64)> = (0..8).map(|i| (4 * i, 4)).collect();
-        assert!(move_whole_stays_whole(32, &words4, 3, 1, 4));
+        // The same size threshold is in target words: 24 bytes on a
+        // 4-byte-word target is as large as 48 bytes on a 8-byte one.
+        let words4: Vec<(u64, u64)> = (0..6).map(|i| (4 * i, 4)).collect();
+        assert!(move_whole_stays_whole(24, &words4, 3, 1, 4));
     }
 
     /// `PLIRON_SROA_MWLW` weights: depth-0 accesses count one each at any
