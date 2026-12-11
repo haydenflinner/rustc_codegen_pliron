@@ -586,6 +586,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // of doomed cleanup sites LLVM inlines it into (regex-syntax
     // −1.8 KB .text; gate + corpus clean at e4830a7).
     "PLIRON_INLINE_GLUEWARM",
+    // Shape-aware `#[inline]` threshold and use credit: dense warm-call
+    // combinators at non-loop sites use at most a 2x hint and bounded
+    // fold/memory credit, while sparse-call memory loops and loop sites keep
+    // the full hint. 8-crate appbench A/B: total .text 5,318,169 ->
+    // 5,311,769 (-6,400), toml_edit -5,805, regex_automata -172,
+    // regex_syntax -393; tiny-skia, hashbrown and miniz_oxide byte-identical.
+    // `PLIRON_INLINE_SHAPE=0` off.
+    "PLIRON_INLINE_SHAPE",
     // Memory (2026-10-26-memory.md, 2026-10-27-memory2.md, memory3.md).
     "PLIRON_DEADFREE",
     "PLIRON_LOWERFREE",

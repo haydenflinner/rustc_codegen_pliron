@@ -1611,8 +1611,8 @@ pub fn run(
     let hint: usize = crate::env_get("PLIRON_INLINE_HINT")
         .and_then(|s| s.parse().ok())
         .unwrap_or(if small { 0 } else { 4 });
-    // `PLIRON_INLINE_SHAPE=1` (opt-in until measured): shape-aware
-    // `#[inline]` hint multipliers and bounded FOLD_USE/MEM_USE credits.
+    // `PLIRON_INLINE_SHAPE` (default on; `=0` off): shape-aware `#[inline]`
+    // hint multipliers and bounded FOLD_USE/MEM_USE credits.
     // The two `=0` sub-switches bisect the hint and use-credit halves.
     let shape = crate::env_is("PLIRON_INLINE_SHAPE", "1");
     let shape_hint = shape && !crate::env_is("PLIRON_INLINE_SHAPEHINT", "0");
