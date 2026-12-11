@@ -87,6 +87,7 @@ IGNORED = frozenset({
     "PLIRON_STATS",             # pliron::stats target, egraph stats line
     "PLIRON_TIMING",            # pliron::timing target, Cranelift pass timer
     "PLIRON_TIMING_CPU",        # thread-CPU form of the step timer
+    "PLIRON_TPDE_STATS",        # prints TPDE hit/miss counts per CGU
     "PLIRON_VERSION",           # prints the source revision
     "PLIRON_MCPROF",            # memcache counters
     "PLIRON_CACHE_LOG",         # step-cache log

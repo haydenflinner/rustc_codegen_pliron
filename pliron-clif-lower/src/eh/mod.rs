@@ -43,6 +43,10 @@ pub struct UnwindContext {
     endian: RunTimeEndian,
     frame_table: FrameTable,
     cie_id: Option<CieId>,
+    /// Plain CIE (no personality / LSDA) created lazily for TPDE frames that
+    /// have no landing pads — avoids writing a 0 pcrel LSDA under an LSDA-bearing CIE.
+    cie_id_plain: Option<CieId>,
+    pic: bool,
     lsda: bool,
     /// FuncId of `rust_eh_personality` when the CIE references it directly
     /// (Mach-O); the ld64 personality reloc points at the function and gets a
@@ -168,6 +172,8 @@ impl UnwindContext {
             endian,
             frame_table,
             cie_id,
+            cie_id_plain: None,
+            pic,
             lsda: unwind,
             personality_fn,
             macho,
@@ -276,6 +282,35 @@ impl UnwindContext {
             fde.lsda = Some(address_for_data(lsda));
         }
         self.frame_table.add_fde(self.cie_id.unwrap(), fde);
+    }
+
+    /// Emit a minimal SysV x86-64 frame-pointer FDE (`push rbp; mov rbp, rsp`)
+    /// for functions compiled directly by [`crate::tpde`], so `libunwind` can
+    /// unwind cleanly through TPDE frames to outer `catch_unwind` handlers.
+    pub fn add_raw_sysv_fp_function(&mut self, module: &mut dyn Module, func_id: FuncId, code_len: u32) {
+        if self.coff || self.cie_id.is_none() || code_len == 0 {
+            return;
+        }
+        let cie_id = if !self.lsda {
+            self.cie_id.unwrap()
+        } else {
+            *self.cie_id_plain.get_or_insert_with(|| {
+                let mut cie = module.isa().create_systemv_cie().expect("sysv cie");
+                cie.fde_address_encoding = if self.pic {
+                    gimli::DwEhPe(gimli::DW_EH_PE_pcrel.0 | gimli::DW_EH_PE_sdata4.0)
+                } else {
+                    gimli::DwEhPe(gimli::DW_EH_PE_absptr.0)
+                };
+                self.frame_table.add_cie(cie)
+            })
+        };
+        let mut fde = gimli::write::FrameDescriptionEntry::new(address_for_func(func_id), code_len);
+        // Offset 1: after `push rbp` (0x55) — CFA is rsp+16, rbp (DWARF reg 6) at CFA-16.
+        fde.add_instruction(1, gimli::write::CallFrameInstruction::CfaOffset(16));
+        fde.add_instruction(1, gimli::write::CallFrameInstruction::Offset(gimli::Register(6), -16));
+        // Offset 4: after `mov rbp, rsp` (0x48 0x89 0xe5) — CFA is rbp+16.
+        fde.add_instruction(4, gimli::write::CallFrameInstruction::CfaRegister(gimli::Register(6)));
+        self.frame_table.add_fde(cie_id, fde);
     }
 
     /// COFF: `.pdata` RUNTIME_FUNCTION entries + `.xdata` UNWIND_INFO records.

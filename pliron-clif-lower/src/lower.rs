@@ -1992,7 +1992,17 @@ pub fn lower_module<'a>(
             && isa.triple().operating_system != target_lexicon::OperatingSystem::Windows,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let mut internal = internal_fns(ctx, st);
+    let tpde_on = st.unopt
+        && !hot
+        && st.dbg.is_none()
+        && isa.triple().architecture == target_lexicon::Architecture::X86_64
+        && isa.triple().binary_format == target_lexicon::BinaryFormat::Elf
+        && crate::env_is("PLIRON_TPDE", "1");
+    let mut internal = if tpde_on {
+        FxHashSet::default()
+    } else {
+        internal_fns(ctx, st)
+    };
     if matches!(
         isa.triple().architecture,
         target_lexicon::Architecture::Aarch64(_)
@@ -2304,6 +2314,9 @@ pub fn lower_module<'a>(
             !d
         });
     }
+    let mut tpde_compiled: Vec<(FuncId, u64, String, crate::tpde::Compiled)> = Vec::new();
+    let mut tpde_miss: usize = 0;
+    let mut tpde_reasons: FxHashMap<&'static str, usize> = FxHashMap::default();
     let mut produce = |emit: &mut dyn FnMut(usize, FnJob)| {
         let mut queue = std::mem::take(&mut order);
         let live_n = queue.len();
@@ -2317,6 +2330,24 @@ pub fn lower_module<'a>(
                 unreachable!()
             };
             let id = hot_bodies.get(n).copied().unwrap_or(id);
+            if tpde_on && cc_of(n) == cc {
+                let lookup = |sym: &str| -> Option<crate::tpde::SymRef> {
+                    match ids.get(sym)? {
+                        Sym::F(fid, _) => Some(crate::tpde::SymRef::Func(*fid, cc_of(sym) == cc)),
+                        Sym::D(did, tls) => Some(crate::tpde::SymRef::Data(*did, *tls)),
+                    }
+                };
+                match crate::tpde::try_compile(ctx, st, f, &lookup, &mut referenced) {
+                    Ok(comp) => {
+                        tpde_compiled.push((id, 16, n.clone(), comp));
+                        continue;
+                    }
+                    Err(why) => {
+                        tpde_miss += 1;
+                        *tpde_reasons.entry(why).or_insert(0) += 1;
+                    }
+                }
+            }
             clctx.func.signature = make_sig(ctx, f.ty, &f.exts, cc_of(n));
             let undef: Vec<ir::Value>;
             let nonnull: FxHashSet<cranelift_codegen::ir::Value>;
@@ -2785,6 +2816,24 @@ pub fn lower_module<'a>(
             });
         }
         eh.add_function(m, j.id, code);
+    }
+
+    if !tpde_compiled.is_empty() || (tpde_on && crate::env_is("PLIRON_TPDE_STATS", "1")) {
+        let hits = tpde_compiled.len();
+        let tot = hits + tpde_miss;
+        if crate::env_is("PLIRON_TPDE_STATS", "1") {
+            let pct = if tot > 0 { hits * 100 / tot } else { 0 };
+            let mut rs: Vec<_> = tpde_reasons.iter().collect();
+            rs.sort_by_key(|&(_, c)| std::cmp::Reverse(*c));
+            let top: Vec<String> = rs.iter().take(6).map(|(k, v)| format!("{k}={v}")).collect();
+            eprintln!("tpde {name}: {hits}/{tot} fns ({pct}%) miss: {}", top.join(" "));
+        }
+        for (id, align, n, comp) in tpde_compiled {
+            let len = comp.bytes.len() as u32;
+            m.define_function_bytes(id, align.max(16), &comp.bytes, &comp.relocs)
+                .unwrap_or_else(|e| panic!("tpde define {n}: {e}"));
+            eh.add_raw_sysv_fp_function(m, id, len);
+        }
     }
 
     if needs_pshufb {
