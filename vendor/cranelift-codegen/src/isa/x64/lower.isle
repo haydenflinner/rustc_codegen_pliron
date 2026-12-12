@@ -556,6 +556,24 @@
       (if (ty_int_ref_scalar_64 ty))
       (x64_and ty y x))
 
+;; pliron: true when tying this value to a two-address destination does
+;; not lose a better immediate/memory-operand form; includes the
+;; PLIRON_X64_TWOADDR kill switch.
+(decl pure pliron_twoaddr_reg_operand (Value) bool)
+(extern constructor pliron_twoaddr_reg_operand pliron_twoaddr_reg_operand)
+
+;; pliron: commutative two-address ops should tie their destination to
+;; the operand that dies here. When `x` is multi-use but `y` is not,
+;; emitting `and y,x` lets regalloc reuse/overwrite `y` instead of
+;; copying live `x` first. Constants and sinkable loads stay in the rhs
+;; RMI operand (`pliron_twoaddr_reg_operand`), where they are free.
+(rule 4 (lower (band ty x y))
+      (if (ty_int_ref_scalar_64 ty))
+      (if-let true (value_has_multiple_uses x))
+      (if-let false (value_has_multiple_uses y))
+      (if-let true (pliron_twoaddr_reg_operand y))
+      (x64_and ty y x))
+
 ;; f32 and f64
 
 ;; Note that `x` and `y` are both constrained to being in registers here because
@@ -710,6 +728,13 @@
       (if (ty_int_ref_scalar_64 ty))
       (x64_or ty y x))
 
+(rule 4 (lower (bor ty x y))
+      (if (ty_int_ref_scalar_64 ty))
+      (if-let true (value_has_multiple_uses x))
+      (if-let false (value_has_multiple_uses y))
+      (if-let true (pliron_twoaddr_reg_operand y))
+      (x64_or ty y x))
+
 ;; f32 and f64
 
 ;; Note that `x` and `y` are both constrained to being in registers here because
@@ -797,6 +822,13 @@
 
 (rule 4 (lower (bxor ty (simm32_from_value x) y))
       (if (ty_int_ref_scalar_64 ty))
+      (x64_xor ty y x))
+
+(rule 2 (lower (bxor ty x y))
+      (if (ty_int_ref_scalar_64 ty))
+      (if-let true (value_has_multiple_uses x))
+      (if-let false (value_has_multiple_uses y))
+      (if-let true (pliron_twoaddr_reg_operand y))
       (x64_xor ty y x))
 
 ;; f32 and f64
@@ -1327,7 +1359,17 @@
 (rule -5 (lower (imul (ty_int_ref_16_to_64 ty) (sinkable_load x) y))
          (x64_imul ty y x))
 
-;; Lift out constants to use 3-operand form.
+;; pliron: same dead-operand tie selection as the logical ops. `x`
+;; must not be a constant: `imul` has no immediate rhs operand in its
+;; two-operand form, and the constant-lhs rule below uses the better
+;; three-operand immediate encoding.
+(rule 9 (lower (imul (ty_32_or_64 ty) x y))
+         (if-let true (pliron_not_iconst x))
+         (if-let true (value_has_multiple_uses x))
+         (if-let false (value_has_multiple_uses y))
+         (if-let true (pliron_twoaddr_reg_operand y))
+         (x64_imul ty y x))
+
 (rule -4 (lower (imul (ty_int_ref_16_to_64 ty) x (i32_from_iconst y)))
          (x64_imul_imm ty x y))
 (rule -3 (lower (imul (ty_int_ref_16_to_64 ty) (i32_from_iconst x) y))

@@ -628,6 +628,19 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .is_none()
     }
 
+    /// pliron: may `val` be tied to a two-address arithmetic destination
+    /// without losing an immediate or memory-operand folding opportunity?
+    /// Constants and sinkable loads are more profitable in the rhs RMI
+    /// operand; ordinary register values are not. Also centralizes the
+    /// `PLIRON_X64_TWOADDR=0` kill switch for the commutative-swap rules.
+    #[inline]
+    fn pliron_twoaddr_reg_operand(&mut self, val: Value) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_TWOADDR").map_or(true, |v| v != "0")
+        });
+        *ON && self.pliron_not_iconst(val) && self.sinkable_load(val).is_none()
+    }
+
     /// pliron: `PLIRON_X64_AMODEIADD=0` disables folding `K<<s` of an
     /// `iadd`-inside-`ishl` index into the amode displacement.
     #[inline]

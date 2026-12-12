@@ -5120,6 +5120,102 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
 
+            // PLIRON X64_TWOADDR: fold a register-allocation copy feeding
+            // a two-address integer instruction into a three-address form
+            // (x64 `lea`). The edit stream is immutable, so record item
+            // indexes to suppress; the replacement stays at the arithmetic
+            // instruction's own item and therefore keeps its srcloc,
+            // safepoint and debug-tag handling. The flag scan is bounded:
+            // a miss only loses the fold, keeping emission linear.
+            static X64_TWOADDR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let twoaddr = *X64_TWOADDR
+                .get_or_init(|| std::env::var("PLIRON_X64_TWOADDR").as_deref() != Ok("0"));
+            let mut twoaddr_suppressed = Vec::new();
+            if twoaddr {
+                twoaddr_suppressed = vec![false; items.len()];
+                for k in 0..items.len().saturating_sub(1) {
+                    let InstOrEdit::Edit(Edit::Move { from, to }) = items[k] else {
+                        continue;
+                    };
+                    let (Some(from), Some(to)) = (from.as_reg(), to.as_reg()) else {
+                        continue;
+                    };
+                    if from == to {
+                        continue;
+                    }
+                    let Some(&InstOrEdit::Inst(nix)) = items.get(k + 1) else {
+                        continue;
+                    };
+                    if squashed[nix.index()] {
+                        continue;
+                    }
+                    let from_rreg = Reg::from(from);
+                    let to_rreg = Writable::from_reg(Reg::from(to));
+                    let ty = I::canonical_type_for_rc(from.class());
+                    let mv = I::gen_move(to_rreg, from_rreg, ty);
+                    let Some(fused) =
+                        mv.fuse_ra_move_with_next(&self.insts[nix.index()], &state)
+                    else {
+                        continue;
+                    };
+
+                    let mut live = self.insts[nix.index()].cond_flag_effect().valid;
+                    if live == 0 {
+                        continue;
+                    }
+                    let mut flags_dead = false;
+                    let mut scanned = 0usize;
+                    for item in &items[k + 2..] {
+                        scanned += 1;
+                        if scanned > 48 {
+                            break;
+                        }
+                        match item {
+                            // Register moves, spill stores and reload loads do
+                            // not affect x64 flags. Be conservative for all
+                            // non-register edits, though: a reload may be
+                            // rematerialized into a flag-writing instruction
+                            // later in emission.
+                            InstOrEdit::Edit(Edit::Move { from, to }) => {
+                                if from.as_reg().is_none() || to.as_reg().is_none() {
+                                    break;
+                                }
+                            }
+                            InstOrEdit::Inst(ix) => {
+                                if squashed[ix.index()] {
+                                    continue;
+                                }
+                                let inst = &self.insts[ix.index()];
+                                // No valid implicit flag chain crosses a
+                                // return/tail-call or an unconditional branch.
+                                if matches!(
+                                    inst.is_term(),
+                                    MachTerminator::Ret | MachTerminator::RetCall
+                                ) || inst.uncond_br_target().is_some()
+                                {
+                                    flags_dead = true;
+                                    break;
+                                }
+                                let ef = inst.cond_flag_effect();
+                                if ef.unknown || (ef.reads & live) != 0 {
+                                    break;
+                                }
+                                live &= !ef.writes;
+                                if live == 0 {
+                                    flags_dead = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !flags_dead {
+                        continue;
+                    }
+                    self.insts[nix.index()] = fused;
+                    twoaddr_suppressed[k] = true;
+                }
+            }
+
             let code_follows = oi + 1 < final_order.len();
             let brange = self.block_ranges.get(block.index());
             let mut k = 0usize;
@@ -5533,6 +5629,10 @@ impl<I: VCodeInst> VCode<I> {
                     }
 
                     InstOrEdit::Edit(edit @ Edit::Move { from, to }) => {
+                        if twoaddr_suppressed.get(k).copied().unwrap_or(false) {
+                            k += 1;
+                            continue;
+                        }
                         // PLIRON FLAGDUP: the edit's destination may
                         // rewrite a tracked compare operand; a stack
                         // (non-reg) destination cannot.

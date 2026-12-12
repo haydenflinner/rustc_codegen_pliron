@@ -313,6 +313,13 @@ pub trait MachInst: Clone + Debug {
         FlagKind::Other
     }
 
+    /// PLIRON X64_TWOADDR: summarize this instruction's condition-flag
+    /// effect for a scan proving a producer's flags dead. The default is
+    /// fully unknown, which conservatively prevents the transform.
+    fn cond_flag_effect(&self) -> CondFlagEffect {
+        CondFlagEffect::unknown()
+    }
+
     /// PLIRON EDGEHOIST: the `(taken, not_taken)` labels of a
     /// two-target conditional branch, if this is one. Both edges carry
     /// their successor's blockparams; the emitter may hoist a pure
@@ -695,6 +702,49 @@ pub enum FlagKind {
     Other,
 }
 
+/// PLIRON X64_TWOADDR: a conservative summary of how an instruction
+/// affects condition-code bits, for a bounded scan that proves a
+/// producer's flags dead. Bit numbering is target-specific (x64 uses
+/// CF=1, ZF=2, SF=4, OF=8, PF=16, matching `FlagBranch`).
+///
+/// `writes` is deliberately an under-approximation: a bit may be set
+/// there only when the instruction is known to overwrite/clobber it on
+/// every execution. `reads` is an over-approximation. `unknown` means
+/// the instruction was not classified and the scan must stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CondFlagEffect {
+    /// Bits in the target's condition-code representation.
+    pub valid: u8,
+    /// Condition-code bits this instruction may read.
+    pub reads: u8,
+    /// Condition-code bits this instruction definitely overwrites.
+    pub writes: u8,
+    /// Whether the instruction's flag behavior is unknown.
+    pub unknown: bool,
+}
+
+impl CondFlagEffect {
+    /// A fully unclassified instruction.
+    pub const fn unknown() -> Self {
+        Self {
+            valid: 0,
+            reads: 0,
+            writes: 0,
+            unknown: true,
+        }
+    }
+
+    /// A classified instruction over the target-valid bits `valid`.
+    pub const fn classified(valid: u8, reads: u8, writes: u8) -> Self {
+        Self {
+            valid,
+            reads,
+            writes,
+            unknown: false,
+        }
+    }
+}
+
 /// PLIRON FLAGX: a flag-register conditional branch and the flag bits
 /// each of its outgoing edges proves, as `(mask, value)` pairs (x64
 /// bits: CF=1, ZF=2, SF=4, OF=8, PF=16). A successor entered through
@@ -800,6 +850,16 @@ pub trait MachInstEmit: MachInst {
     /// layout so virtual stack addressing modes can be resolved to
     /// concrete `[sp/fp + imm]` offsets.
     fn fuse_with_next(&self, _next: &Self, _state: &Self::State) -> Option<Self> {
+        None
+    }
+
+    /// PLIRON X64_TWOADDR: attempt to replace a register-allocation copy
+    /// (`self`) plus the following two-address arithmetic instruction
+    /// (`next`) with one three-address instruction. Both instructions
+    /// carry allocated registers. The caller first proves that any flags
+    /// written by `next` are dead within the block, so implementations
+    /// only need to recognize the dataflow shape.
+    fn fuse_ra_move_with_next(&self, _next: &Self, _state: &Self::State) -> Option<Self> {
         None
     }
 

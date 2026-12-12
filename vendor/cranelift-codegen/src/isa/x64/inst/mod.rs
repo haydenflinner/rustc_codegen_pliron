@@ -28,6 +28,7 @@ mod emit_tests;
 pub mod external;
 pub mod regs;
 mod stack_switch;
+mod twoaddr;
 pub mod unwind;
 
 use args::*;
@@ -1734,6 +1735,10 @@ impl MachInst for Inst {
         }
     }
 
+    fn cond_flag_effect(&self) -> CondFlagEffect {
+        twoaddr::cond_flag_effect(self)
+    }
+
     fn is_included_in_clobbers(&self) -> bool {
         match self {
             &Inst::Args { .. } => false,
@@ -2267,6 +2272,10 @@ impl MachInstEmit for Inst {
 
     fn pretty_print_inst(&self, _: &mut Self::State) -> String {
         PrettyPrint::pretty_print(self, 0)
+    }
+
+    fn fuse_ra_move_with_next(&self, next: &Self, _state: &Self::State) -> Option<Self> {
+        twoaddr::fuse_ra_move(self, next)
     }
 }
 
