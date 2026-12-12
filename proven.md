@@ -2,38 +2,40 @@
 
 Verified `--release` test suites, flagship binaries/examples, self-hosting, WebAssembly, and Windows MSVC results for `rustc_codegen_pliron`. All runs use the pliron → Cranelift codegen backend with no LLVM (`-Zcodegen-backend=librustc_codegen_pliron.{so,dll} -Cpanic=unwind`).
 
-Last verified on `main` (`81102180`, rustc `1.101.0-nightly`).
+Last verified on `main` (`d656ef98`, rustc `1.101.0-nightly`).
 
 ---
 
-## Three-Machine Release Scorecard (`81102180`, pliron / LLVM)
+## Three-Machine Release Scorecard (`d656ef98`, pliron / LLVM)
 
-Parity card (`harness/parity.py`, weighted log scale: `100 + 50·log2(LLVM/pliron)`, `100` = LLVM parity, `< 1.0×` = pliron faster/smaller). Native kernel runtime on macOS and Linux verified via 3-round interleaved A/B runs on the compiled `pliron-bench` binaries to eliminate E-core and frequency-scaling skew.
+Parity card (`harness/parity.py`, weighted log scale: `100 + 50·log2(LLVM/pliron)`, `100` = LLVM parity, `< 1.0×` = pliron faster/smaller). Native kernel runtime on all three machines verified via 3-round interleaved A/B runs on the compiled `pliron-bench` binaries to eliminate E-core and frequency-scaling skew.
 
 | Machine & Target | Overall | SPD (runtime) | CMP (`-O` compile) | Dev `-O0 -g` (`syn`) | MEM (peak RSS) | SIZ (code size) | STK (`regex-syntax` / `syn`) | COR |
 |---|---|---|---|---|---|---|---|---|
-| **macOS arm64** (`Apple M3 Max`, 14C / 36 GB, `aarch64-apple-darwin`) | **101** | **109** (`0.884×`: native **`0.870×`** · wasm **`0.899×`**) | **110** (**`0.871×`**; `syn` `0.97×`) | **`0.676×`** (`1.69s` vs `2.49s` med; `1.50s` vs `1.63s` best) | **80** (`1.321×`) | **88** (`1.182×`; `syn` **`0.799×`**) | **97** (`1.041×` / **`0.806×`**) | **100** |
-| **Windows x86-64 MSVC** (`Core i7-12700K`, 12C/20T / 32 GB, `x86_64-pc-windows-msvc`) | **99** | **101** (native **`0.980×`**) | **120** (**`0.760×`**; faster on all 5 inputs, `syn` `0.81×`) | **`0.911×`** (`1.75s` vs `1.92s`) | **76** (`1.389×`) | **88** (`1.183×`; `syn` **`0.749×`**) | **95** (`1.072×` / **`0.881×`**) | **100** (`154/154` gate) |
-| **Linux x86-64** (`Core i7-7700`, 4C/8T / 62 GB, `x86_64-unknown-linux-gnu`) | **96** | **106** (`0.929×`: native **`0.979×`** · wasm **`0.882×`**) | **93** (`1.098×`; `syn` `1.07×`, `kernels` `0.99×`) | **`0.909×`** (`2.12s` vs `2.34s`, TPDE `99.66%`) | **72** (`1.466×`) | **84** (`1.241×`; `syn` **`0.863×`**) | **94** (`1.087×` / **`0.796×`**) | **100** (`154/154` gate) |
+| **macOS arm64** (`Apple M3 Max`, 14C / 36 GB, `aarch64-apple-darwin`) | **101** | **107** (`0.909×`: native **`0.916×`** · wasm **`0.902×`**) | **112** (**`0.843×`**; `syn` `1.00×`) | **`0.968×`** (`0.98s` vs `1.01s`) | **79** (`1.335×`) | **90** (`1.144×`; `syn` **`0.779×`**) | **100** (**`0.994×`** / **`0.781×`**) | **100** |
+| **Windows x86-64 MSVC** (`Core i7-12700K`, 12C/20T / 32 GB, `x86_64-pc-windows-msvc`) | **101** | **101** (native **`0.981×`**) | **122** (**`0.735×`**; faster on all 5 inputs, `syn` `0.80×`) | **`0.951×`** (`1.72s` vs `1.81s`) | **78** (`1.358×`) | **90** (`1.143×`; `syn` **`0.728×`**) | **101** (**`0.992×`** / **`0.845×`**) | **100** (`154/154` gate) |
+| **Linux x86-64** (`Core i7-7700`, 4C/8T / 62 GB, `x86_64-unknown-linux-gnu`) | **95** *(97 `parity.py`)* | **105** (`0.936×`: native `1.024×` interleaved / **`0.866×`** `parity.py` · wasm **`0.856×`**)* | **88** (`1.183×`*; `syn` **`0.997×`**) | **`0.859×`** (`2.64s` vs `3.07s`, TPDE default-on) | **72** (`1.473×`) | **87** (`1.196×`; `syn` **`0.844×`**) | **97** (`1.036×` / **`0.780×`**) | **100** (`156/156` gate) |
+
+*\*Note: `big-vps` ran concurrently with standing `pliron-fuzz` and background builds (load average 10–15), adding wall-clock variance to Linux `SPD`/`CMP`; deterministic Linux `SIZ` (`1.241× → 1.196×`), `STK` (`1.087× → 1.036×` / `0.780×`), and 8-crate `.text` (`1.242× → 1.198×`) all improved cleanly.*
 
 ### Real-World 8-Crate Application Benchmark (`x86_64-unknown-linux-gnu`, `big-vps`)
 
-One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157`, `toml 0.8.23`, `regex 1.13.2`, `flate2 1.1.11` pure-Rust `miniz_oxide`, `sha2 0.10.9`, `tiny-skia 0.12.0`, `hashbrown 0.17.2`), compiled end-to-end with stock LLVM vs Pliron with bit-exact 8/8 output checksum verification. Includes per-function `#[target_feature]` ISA propagation, native 128-bit SIMD (`shuffle`/`bitmask`/`fcvt` + baseline-SSE2 shuffle guard), `loadfwd` wide `Fwd::Join` + `Vconst`/`Splat`, anchored RGBA `Pack::Stride4U8ToU16` (`snarrow`) + post-`mergechain` `slp2`, pre-inliner `ALWAYS_ONLY` pass + `tiny_leaf` + single-caller megafunction/multi-loop guards, `repart` `tiny_linkable` micro-copies, and 48 B / relative-depth `MOVEWHOLE` SROA:
+One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157`, `toml 0.8.23`, `regex 1.13.2`, `flate2 1.1.11` pure-Rust `miniz_oxide`, `sha2 0.10.9`, `tiny-skia 0.12.0`, `hashbrown 0.17.2`), compiled end-to-end with stock LLVM vs Pliron with bit-exact 8/8 output checksum verification. Includes per-function `#[target_feature]` ISA propagation, native 128-bit SIMD + opt-in 256-bit AVX2 `%ymm` (`PLIRON_AVX2_YMM=1`), `loadfwd` wide `Fwd::Join` + `Vconst`/`Splat`, anchored RGBA `Pack::Stride4U8ToU16` (`snarrow`) + post-`mergechain` `slp2`, x86-64 allocation-time & post-RA memory-operand spill folding (`PLIRON_X64_ANYMEM` / `ANYMEM_XMM` / `RELOADFOLD`), `TWOADDR` `mov+add/sub/shl -> lea`, x86-64 rematerialization & SystemV shrink-wrapping, bottom-up hot-sorted `%rsp` spill layout (`spills_first` + `RA2_SLOTLIVE` + `RA2_FREQ` mode 5), 16 B preferred alignment + narrow RMW + `IMULAMODE`/`IMULSHL`, `INLINE_SHAPE`/`INLINE_FREEFRAME`, and `PEEL_MUL10`/`PEEL_BIGEXACT`/`LOOPROT_ONCE`:
 
-- **Dev clean build (`cargo build`, `-O0 -g`, TPDE default-on)**: **Pliron `0.803×`–`0.951×` LLVM** (faster than LLVM)
-- **Release clean build (`cargo build --release`, `-O3`)**: binary `.text`: **`5.19 MB` vs `4.18 MB` (`1.242×`, −1.01 MB vs `6.20 MB` / `1.490×` baseline; `856k` vs `715k` insts = `1.198×` LLVM)**; `lowp::source_over_rgba` **`1,600 B / 356 insts / 6 %rsp`** vs LLVM **`2,834 B / 527 insts / 112 %rsp`**; `winnow` −55.5% (`194.6 → 86.7 KB`), `PikeVM` −49.6% (`90.6 → 45.6 KB`), `tiny_skia` −27.5% (`491 → 356 KB`), `compress_inner` −27.3% (`13.2 → 9.6 KB`), `simd_adler32::sse2::update` 12.1× smaller (`15.8 → 1.3 KB`)
+- **Dev clean build (`cargo build`, `-O0 -g`, TPDE default-on)**: **Pliron `0.980×` LLVM** (`16.52s` vs `16.85s`, faster than LLVM)
+- **Release clean build (`cargo build --release`, `-O3`)**: **`1.127×` LLVM** (`47.54s` vs `42.16s`); binary `.text`: **`4.98 MB` vs `4.16 MB` (`1.198×` LLVM — −1.22 MB vs `6.20 MB` / `1.490×` baseline, −210 KB vs `5.19 MB` / `1.242×` prior)**
 
-| Workload | Description | Baseline (`81102180`) | Current (Pliron / LLVM) | Parity |
-|---|---|---:|---:|---|
-| `hashbrown_100k` | 100k inserts + 100k lookups × 8 (`hashbrown 0.17.2`) | 1.136× | **1.046×** | exact |
-| `sha256` | Pure-Rust SHA-256 over 435 KB × 200 (`sha2 0.10.9`) | 1.222× | **1.058×** | exact |
-| `serde_json` | Parse & re-serialize `syn.json` (~100 KB) × 120 | 1.188× | **1.136×** | exact |
-| `flate2_deflate` | Pure-Rust DEFLATE compress + decompress 435 KB × 15 | 1.315× | **1.254×** | exact |
-| `syn_parse` | Parse all of `syn/src/*.rs` (~50 kLOC) × 4 | 1.064× | **1.264×** | exact |
-| `toml_roundtrip` | Parse & serialize `Cargo.lock` × 60 (`toml 0.8.23`) | 1.318× | **1.296×** | exact |
-| `tiny_skia_2d` | 512×512 anti-aliased Bezier fill + stroke × 150 | 4.360× | **1.300×** *(3.35× faster)* | exact *(8/8 halves SIMD)* |
-| `regex_search` | 4 regexes over 435 KB `lower.rs` × 15 (`regex 1.13.2`) | 1.405× | **1.455×** | exact |
-| **Geomean (all 8 apps)** | Including AVX2/SSE2 rasterizer (`tiny_skia_2d`) | 1.441× | **1.219×** | **8/8 exact** |
+| Workload | Description | Baseline (`81102180`) | Prior (`b30ade3b`) | Current (`d656ef98`) | Parity |
+|---|---|---:|---:|---:|---|
+| `sha256` | Pure-Rust SHA-256 over 435 KB × 200 (`sha2 0.10.9`) | 1.222× | 1.058× | **0.959×** *(4.1% faster)* | exact |
+| `tiny_skia_2d` | 512×512 anti-aliased Bezier fill + stroke × 150 | 4.360× | 1.300× | **1.181×** *(3.69× faster)* | exact |
+| `hashbrown_100k` | 100k inserts + 100k lookups × 8 (`hashbrown 0.17.2`) | 1.136× | 1.046× | **1.189×** | exact |
+| `serde_json` | Parse & re-serialize `syn.json` (~100 KB) × 120 | 1.188× | 1.136× | **1.199×** | exact |
+| `flate2_deflate` | Pure-Rust DEFLATE compress + decompress 435 KB × 15 | 1.315× | 1.254× | **1.202×** | exact |
+| `regex_search` | 4 regexes over 435 KB `lower.rs` × 15 (`regex 1.13.2`) | 1.405× | 1.455× | **1.277×** *(−12.2% vs prior)* | exact |
+| `syn_parse` | Parse all of `syn/src/*.rs` (~50 kLOC) × 4 | 1.064× | 1.264× | **1.283×** | exact |
+| `toml_roundtrip` | Parse & serialize `Cargo.lock` × 60 (`toml 0.8.23`) | 1.318× | 1.296× | **1.301×** | exact |
+| **Geomean (all 8 apps)** | Including AVX2/SSE2 rasterizer (`tiny_skia_2d`) | 1.441× | 1.219× | **1.194×** | **8/8 exact** |
 
 ---
 
@@ -41,10 +43,10 @@ One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157
 
 | Suite / Project | Result | Category / Notes |
 |---|---|---|
-| `harness/gate.py` (full compiler gate) | **154 / 154 passed** | Unit tests, per-function `#[target_feature]` + SIMD parity (`simd_tf`), fuzz regressions (`fuzzreg`, `rafuzz`), PGO, cross-crate pliron-IR LTO, WASM smoke, poison & opt-in matrices (`PLIRON_TPDE` default-on at `-O0` on x86-64 ELF; `optin:o0std` exercises `PLIRON_TPDE=0` Fastalloc fallback) |
+| `harness/gate.py` (full compiler gate) | **156 / 156 passed** | Unit tests (incl. 238 `pliron-clif-opt`, 113 `pliron-ir-opt`, 30 `regalloc2`, plus x64 `ANYMEM`/`RELOADFOLD`/`TWOADDR`/`REMAT`/loop/SIMD integration suites), per-function `#[target_feature]` + SIMD parity (`simd_tf`), fuzz regressions (`fuzzreg`, `rafuzz`), PGO, cross-crate pliron-IR LTO, WASM smoke, poison & opt-in matrices (`PLIRON_TPDE` default-on at `-O0` on x86-64 ELF; `optin:o0std` exercises `PLIRON_TPDE=0` Fastalloc fallback) |
 | Cross-crate pliron-IR fat LTO (`-Clto`) | **Verified (`tests/lto` + `regex 1.13.2`)** | Pre-iropt postcard IR (`LtoPayload` v2) merged across crates with internalization & BFS reachability pruning: inlines & constant-folds cross-crate loops to zero calls; merges 7-crate `regex 1.13.2` graph (7,042 fns, 1,197 dead fns + 545 globals pruned) cleanly |
-| `-O0` dev-build speed (TPDE default-on on x86-64 ELF) | **0.909× LLVM on `syn -O0 -g` (`2.12s` vs `2.34s`); 99.66% coverage** | Single-pass x86-64 ELF `-O0` compiler ([`tpde.rs`](pliron-clif-lower/src/tpde.rs)) handles 0/1/2-leaf scalar pairs (`RAX:RDX`), `invoke` + `.gcc_except_table` LSDA, overflow intrinsics, and `-g` DWARF line tables + alloca vars: compiles **6,221/6,242 (99.66%)** of `syn -O0` (cutting Cranelift `*compile*` CPU to `69.9 ms`, −75× total backend CPU vs baseline), passes `regex-syntax` `cargo test --lib` (`147/147` in `4.19s` at `-O0 -g`) and `debuginfo` (`RUST_BACKTRACE=1`, `llvm-dwarfdump --verify`, `lldb`) |
-| Stack frames (`harness/frames.py --input syn`) | **0.796× LLVM (`146,616 B` vs `184,280 B`)** | `sret`-GEP `memcpyopt` forwarding + `slotmerge` `sret` write-only & unwritten-padding marker preservation cut `trailer_helper` −576 B (`1,624 -> 1,048 B`), `parse_expr` −144 B (`1,464 -> 1,320 B`), and `GenericParam::clone` (`664 B -> <50 B`) |
+| `-O0` dev-build speed (TPDE default-on on x86-64 ELF) | **0.859× LLVM on `syn -O0 -g` (`2.64s` vs `3.07s`); 99.66% coverage** | Single-pass x86-64 ELF `-O0` compiler ([`tpde.rs`](pliron-clif-lower/src/tpde.rs)) handles 0/1/2-leaf scalar pairs (`RAX:RDX`), `invoke` + `.gcc_except_table` LSDA, overflow intrinsics, and `-g` DWARF line tables + alloca vars: compiles **6,221/6,242 (99.66%)** of `syn -O0` (cutting Cranelift `*compile*` CPU to `69.9 ms`, −75× total backend CPU vs baseline), passes `regex-syntax` `cargo test --lib` (`147/147` in `4.19s` at `-O0 -g`) and `debuginfo` (`RUST_BACKTRACE=1`, `llvm-dwarfdump --verify`, `lldb`) |
+| Stack frames (`harness/frames.py --input syn`) | **0.780× LLVM (`144,304 B` vs `184,912 B`)** | `sret`-GEP `memcpyopt` forwarding + `slotmerge` `sret` write-only & unwritten-padding marker preservation + bottom-up hot-sorted spill layout (`RA2_SLOTLIVE`) cut `syn` shared frames to `0.780×` LLVM (`0.781×` on macOS arm64, `0.845×` on Windows x86-64) |
 | 25 Tier 1/2 ecosystem crates + `syn` | **7,278 passed, 0 pliron-only** | `harness/crates.py` corpus (`serde`, `regex`, `toml`, `rand`, `rayon`, `hashbrown`, `memchr`, `aho-corasick`, `flate2`, `zstd`, `brotli`, `pulldown-cmark`, `syn`, etc.) |
 | `ripgrep` | **1,389 passed, 0 failed** | Full search tool + CLI test suite |
 | `bevy` (`bevy_ecs`, `bevy_math`, full engine + `example "empty"`) | **1,023 + 84 passed, 0 pliron-only; `empty` EXIT=0** | 3 `bevy_ecs` `#[cfg(debug_assertions)]` `debug_assert!` tests do not panic under `--release`; full workspace compiles, links, and runs |
