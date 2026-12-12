@@ -253,6 +253,10 @@ impl Context {
             self.amode_split();
             self.shrink_split();
             self.pliron_constsink();
+        } else if matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64) {
+            // PLIRON: shrink-splitting is architecture-neutral. x86-64 now
+            // has the backend `pliron_frame_free` hook it needs.
+            self.shrink_split();
         }
 
         // PLIRON: reorder pure insts so a shared operand's last use lands

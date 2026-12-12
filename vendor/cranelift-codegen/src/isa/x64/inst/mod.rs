@@ -54,6 +54,12 @@ pub struct ReturnCallInfo<T> {
 
     /// A temporary for use when moving the return address.
     pub tmp: WritableGpr,
+
+    /// PLIRON: FASTCC — the registers a direct callee may write before it
+    /// returns, when that callee was compiled earlier in this object and its
+    /// set was recorded; `None` otherwise. The callee returns to this
+    /// function's caller, so its writes belong to this function's own set.
+    pub pliron_clobbers: Option<regalloc2::PRegSet>,
 }
 
 #[test]
@@ -105,6 +111,8 @@ impl Inst {
             | Inst::XmmMinMaxSeq { .. }
             | Inst::XmmUninitializedValue { .. }
             | Inst::GprUninitializedValue { .. }
+            | Inst::XmmZeros { .. }
+            | Inst::GprZeros { .. }
             | Inst::ElfTlsGetAddr { .. }
             | Inst::ElfTlsIe { .. }
             | Inst::MachOTlsGetAddr { .. }
@@ -468,6 +476,18 @@ impl PrettyPrint for Inst {
                 format!("{op} {dst}")
             }
 
+            Inst::XmmZeros { dst } => {
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                let op = ljustify("xmm_zero".into());
+                format!("{op} {dst}")
+            }
+
+            Inst::GprZeros { dst } => {
+                let dst = pretty_print_reg(dst.to_reg().to_reg(), 8);
+                let op = ljustify("gpr_zero".into());
+                format!("{op} {dst}")
+            }
+
             Inst::CvtUint64ToFloatSeq {
                 src,
                 dst,
@@ -619,6 +639,7 @@ impl PrettyPrint for Inst {
                     new_stack_arg_size,
                     tmp,
                     dest,
+                    ..
                 } = &**info;
                 let tmp = pretty_print_reg(tmp.to_reg().to_reg(), 8);
                 let mut s = format!("return_call_known {dest:?} ({new_stack_arg_size}) tmp={tmp}");
@@ -636,6 +657,7 @@ impl PrettyPrint for Inst {
                     new_stack_arg_size,
                     tmp,
                     dest,
+                    ..
                 } = &**info;
                 let callee = pretty_print_reg(*dest, 8);
                 let tmp = pretty_print_reg(tmp.to_reg().to_reg(), 8);
@@ -979,6 +1001,8 @@ fn x64_get_operands_inner(inst: &mut Inst, collector: &mut impl OperandVisitor) 
         }
         Inst::XmmUninitializedValue { dst } => collector.reg_def(dst),
         Inst::GprUninitializedValue { dst } => collector.reg_def(dst),
+        Inst::XmmZeros { dst } => collector.reg_def(dst),
+        Inst::GprZeros { dst } => collector.reg_def(dst),
         Inst::XmmMinMaxSeq { lhs, rhs, dst, .. } => {
             collector.reg_use(rhs);
             collector.reg_use(lhs);
@@ -1527,6 +1551,178 @@ fn lea_encodes_as_add(dst: Gpr, addr: &asm::Amode<Gpr>) -> bool {
     }
 }
 
+// PLIRON: pure address forms that may be re-executed at any point in the
+// frame-body part of the function. The fixed-RSP forms are the emission-time
+// encoding of `SyntheticAmode::{IncomingArg,SlotOffset,SpillOffset}`; their
+// frame dependence is handled by `pliron_frame_free` (they are not frame-free),
+// while RIP-relative forms have no register input at all. Ordinary register
+// amodes are not rematerializable: they read a register and therefore fail the
+// single-def operand invariant in `vcode.rs`.
+fn remat_pure_amode(amode: &asm::Amode<Gpr>) -> bool {
+    match amode {
+        asm::Amode::RipRelative { .. } => true,
+        asm::Amode::ImmReg {
+            base,
+            simm32:
+                asm::AmodeOffsetPlusKnownOffset {
+                    offset: Some(offset),
+                    ..
+                },
+            trap: None,
+        } if *base == Gpr::RSP => matches!(
+            *offset,
+            external::offsets::KEY_INCOMING_ARG
+                | external::offsets::KEY_SLOT_OFFSET
+                | external::offsets::KEY_SPILL_OFFSET
+        ),
+        _ => false,
+    }
+}
+
+// PLIRON: is this fixed/pinned GPR `%rsp` or `%rbp`? Virtual registers are
+// covered by the regalloc-allocation scan in `vcode.rs`; this check is for the
+// architecture's pinned-register spellings, which never become allocations.
+fn frame_bad_gpr(reg: &Gpr) -> bool {
+    *reg == Gpr::RSP || *reg == Gpr::RBP
+}
+
+fn frame_bad_amode(amode: &asm::Amode<Gpr>) -> bool {
+    match amode {
+        asm::Amode::ImmReg { base, simm32, .. } => {
+            frame_bad_gpr(base) || simm32.offset.is_some()
+        }
+        // Indexed modes cannot carry an emission-time frame-offset key (their
+        // displacement is a plain `AmodeOffset`); fixed frame bases are still
+        // rejected above.
+        asm::Amode::ImmRegRegShift {
+            base, index, simm32: _, ..
+        } => frame_bad_gpr(base) || frame_bad_gpr(index.as_ref()),
+        asm::Amode::RipRelative { .. } => false,
+    }
+}
+
+// Scan every memory operand of an external-assembler instruction without
+// enumerating its hundreds of variants. Virtual base registers are fine: the
+// shrink-wrap scan separately rejects allocations in stack slots or clobbered
+// callee-saved registers. Fixed `%rsp`/`%rbp` bases and emission-time frame
+// offsets never show up as allocations, so they are rejected here.
+struct FrameFreeScan {
+    ok: bool,
+}
+
+impl FrameFreeScan {
+    fn bad(&mut self, reg: &Gpr) {
+        if frame_bad_gpr(reg) {
+            self.ok = false;
+        }
+    }
+}
+
+impl asm::RegisterVisitor<external::CraneliftRegisters> for FrameFreeScan {
+    fn read_gpr(&mut self, reg: &mut Gpr) {
+        self.bad(reg);
+    }
+
+    fn read_write_gpr(&mut self, reg: &mut external::PairedGpr) {
+        self.bad(&reg.read);
+    }
+
+    fn write_gpr(&mut self, reg: &mut WritableGpr) {
+        self.bad(&reg.to_reg());
+    }
+
+    fn fixed_read_gpr(&mut self, reg: &mut Gpr, enc: u8) {
+        let _ = enc;
+        self.bad(reg);
+    }
+
+    fn fixed_read_write_gpr(&mut self, reg: &mut external::PairedGpr, enc: u8) {
+        let _ = enc;
+        self.bad(&reg.read);
+    }
+
+    fn fixed_write_gpr(&mut self, reg: &mut WritableGpr, _enc: u8) {
+        self.bad(&reg.to_reg());
+    }
+
+    fn read_xmm(&mut self, _reg: &mut Xmm) {}
+    fn read_write_xmm(&mut self, _reg: &mut external::PairedXmm) {}
+    fn write_xmm(&mut self, _reg: &mut WritableXmm) {}
+    fn fixed_read_xmm(&mut self, _reg: &mut Xmm, _enc: u8) {}
+    fn fixed_read_write_xmm(&mut self, _reg: &mut external::PairedXmm, _enc: u8) {}
+    fn fixed_write_xmm(&mut self, _reg: &mut WritableXmm, _enc: u8) {}
+
+    fn read_amode(&mut self, amode: &mut asm::Amode<Gpr>) {
+        if frame_bad_amode(amode) {
+            self.ok = false;
+        }
+    }
+}
+
+fn external_frame_free(inst: &external::AsmInst) -> bool {
+    use asm::inst::Inst as I;
+    // Simple atomic RMW/exchange forms are ordinary external-assembler
+    // instructions on x64. Keep them frame-required just like the larger CAS
+    // pseudo-instructions; the mnemonic printer hides the LOCK prefix for
+    // those forms, so they cannot be separated from normal ALU instructions
+    // by spelling. `xchg` with a memory operand is implicitly locking.
+    if matches!(
+        inst,
+        I::lock_addb_mr(_)
+            | I::lock_addw_mr(_)
+            | I::lock_addl_mr(_)
+            | I::lock_addq_mr(_)
+            | I::lock_subb_mr(_)
+            | I::lock_subw_mr(_)
+            | I::lock_subl_mr(_)
+            | I::lock_subq_mr(_)
+            | I::lock_andb_mr(_)
+            | I::lock_andw_mr(_)
+            | I::lock_andl_mr(_)
+            | I::lock_andq_mr(_)
+            | I::lock_orb_mr(_)
+            | I::lock_orw_mr(_)
+            | I::lock_orl_mr(_)
+            | I::lock_orq_mr(_)
+            | I::lock_xorb_mr(_)
+            | I::lock_xorw_mr(_)
+            | I::lock_xorl_mr(_)
+            | I::lock_xorq_mr(_)
+            | I::lock_xaddb_mr(_)
+            | I::lock_xaddw_mr(_)
+            | I::lock_xaddl_mr(_)
+            | I::lock_xaddq_mr(_)
+            | I::lock_cmpxchgb_mr(_)
+            | I::lock_cmpxchgw_mr(_)
+            | I::lock_cmpxchgl_mr(_)
+            | I::lock_cmpxchgq_mr(_)
+            | I::lock_cmpxchg16b_m(_)
+            | I::xchgb_rm(_)
+            | I::xchgw_rm(_)
+            | I::xchgl_rm(_)
+            | I::xchgq_rm(_)
+    ) {
+        return false;
+    }
+    let mnemonic = inst.mnemonic();
+    let mn = mnemonic.as_ref();
+    // Instructions with implicit stack control flow or an explicit trap are
+    // not movable into the pre-frame part of a shrink-wrapped function. Keep
+    // `popcnt` out of the `pop*` family: it is an ordinary ALU instruction.
+    if mn.starts_with("push")
+        || (mn.starts_with("pop") && !mn.starts_with("popcnt"))
+        || mn.starts_with("call")
+        || mn.starts_with("ret")
+        || matches!(mn, "enter" | "leave" | "hlt" | "ud2" | "int3" | "iret" | "iretq")
+    {
+        return false;
+    }
+    let mut copy = inst.clone();
+    let mut scan = FrameFreeScan { ok: true };
+    copy.visit(&mut scan);
+    scan.ok
+}
+
 impl MachInst for Inst {
     type ABIMachineSpec = X64ABIMachineSpec;
 
@@ -1804,6 +2000,13 @@ impl MachInst for Inst {
         }
     }
 
+    fn pliron_tail_clobbers(&self) -> Option<regalloc2::PRegSet> {
+        match self {
+            Inst::ReturnCallKnown { info } => info.pliron_clobbers,
+            _ => None,
+        }
+    }
+
     fn cond_br_targets(&self) -> Option<(MachLabel, MachLabel)> {
         match self {
             Inst::JmpCond {
@@ -2068,6 +2271,145 @@ impl MachInst for Inst {
 
     fn gen_jump(label: MachLabel) -> Inst {
         Inst::jmp_known(label)
+    }
+
+    fn gen_zero(ty: Type, dst: Writable<Reg>) -> Option<Inst> {
+        // PLIRON: `movl $0, %dst` is a write-only, flag-preserving zero
+        // materialization (and zeroes the full 64-bit register). Do not use
+        // the lowering's `xorl %tmp, %tmp` idiom here: `xor` writes EFLAGS
+        // and is modeled as reading its input, so it is neither safe nor
+        // legal as a single-def rematerialization at an arbitrary reload.
+        if !ty.is_int() || ty.bits() > 64 {
+            return None;
+        }
+        Some(Inst::imm(OperandSize::Size32, 0, dst))
+    }
+
+    fn rematerialize(&self, dst: Writable<Reg>) -> Option<Inst> {
+        use asm::inst::Inst as I;
+        let inst = match self {
+            // `mov` immediates do not affect EFLAGS. In particular a zero
+            // constant re-emitted between `cmp`/`test` and `jcc`/`cmov` is
+            // safe; the lowering's xor-zero idiom is deliberately not matched
+            // here because it both writes EFLAGS and has a reuse-def input.
+            Inst::External {
+                inst: I::movl_oi(i),
+            } => asm::inst::movl_oi::new(dst, i.imm32).into(),
+            Inst::External {
+                inst: I::movabsq_oi(i),
+            } => asm::inst::movabsq_oi::new(dst, i.imm64).into(),
+            Inst::External {
+                inst: I::movq_mi_sxl(i),
+            } if matches!(i.rm64, asm::GprMem::Gpr(_)) => {
+                asm::inst::movq_mi_sxl::new(
+                    asm::GprMem::Gpr(WritableGpr::from_writable_reg(dst)?.into()),
+                    i.imm32,
+                )
+                .into()
+            }
+            // Fixed frame-slot/argument addresses and RIP-relative label or
+            // constant-pool addresses. A pure RSP-based form has no allocatable
+            // input (the pinned RSP is not an operand), and `lea` preserves
+            // EFLAGS. Forms with a virtual register input fail `vcode.rs`'s
+            // single-def scan even if they are not matched here.
+            Inst::External {
+                inst: I::leaq_rm(i),
+            } if remat_pure_amode(&i.m64) => asm::inst::leaq_rm::new(dst, i.m64).into(),
+            Inst::External {
+                inst: I::leal_rm(i),
+            } if remat_pure_amode(&i.m32) => asm::inst::leal_rm::new(dst, i.m32).into(),
+            _ => {
+                return match self {
+                    // Symbol and internal-label addresses are pure. `LoadExtName`'s
+                    // PIC addend form is emitted with `lea` rather than `add` (see
+                    // emit.rs), so every relocation form preserves EFLAGS.
+                    Inst::LoadExtName {
+                        name,
+                        offset,
+                        distance,
+                        ..
+                    } => Some(Inst::LoadExtName {
+                        dst: WritableGpr::from_writable_reg(dst)?,
+                        name: name.clone(),
+                        offset: *offset,
+                        distance: *distance,
+                    }),
+                    Inst::LabelAddress { label, .. } => Some(Inst::LabelAddress {
+                        dst: WritableGpr::from_writable_reg(dst)?,
+                        label: *label,
+                    }),
+                    // The defining instruction may be the compact flag-writing
+                    // xor, but the reload form must not write flags: a reload
+                    // can land between a cmp/test and its cmov/jcc consumer.
+                    Inst::GprZeros { .. } => Some(Inst::imm(OperandSize::Size32, 0, dst)),
+                    Inst::XmmZeros { dst: orig } => {
+                        // The scan in `vcode.rs` probes with an integer-class
+                        // register solely to ask whether this instruction is
+                        // rematerializable; the real reload destination is the
+                        // vector vreg's own class. Fall back to the original
+                        // typed destination for that probe instead of making
+                        // vector zeros look non-rematerializable.
+                        let dst = WritableXmm::from_writable_reg(dst).unwrap_or(*orig);
+                        Some(Inst::XmmZeros { dst })
+                    }
+                    _ => None,
+                };
+            }
+        };
+        Some(Inst::External { inst })
+    }
+
+    // Spill-weight remat only: immediates and frame/RIP-relative `lea` forms,
+    // not symbol loads. Symbol forms stay rematerializable at reloads but do
+    // not look free to the allocator.
+    fn rematerialize_cheap(&self) -> bool {
+        use asm::inst::Inst as I;
+        match self {
+            Inst::External {
+                inst: I::movl_oi(_) | I::movabsq_oi(_),
+            } => true,
+            Inst::External {
+                inst: I::movq_mi_sxl(i),
+            } => matches!(i.rm64, asm::GprMem::Gpr(_)),
+            Inst::External {
+                inst: I::leaq_rm(i),
+            } => remat_pure_amode(&i.m64),
+            Inst::External {
+                inst: I::leal_rm(i),
+            } => remat_pure_amode(&i.m32),
+            Inst::GprZeros { .. } | Inst::XmmZeros { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn pliron_frame_free(&self) -> bool {
+        match self {
+            // Control flow and no-code pseudo-instructions have no frame
+            // dependence of their own. Their register allocations are checked
+            // by the caller's scan.
+            Inst::JmpKnown { .. }
+            | Inst::JmpCond { .. }
+            | Inst::JmpCondOr { .. }
+            | Inst::Args { .. }
+            | Inst::DummyUse { .. }
+            | Inst::SequencePoint
+            | Inst::GprUninitializedValue { .. }
+            | Inst::XmmUninitializedValue { .. }
+            | Inst::GprZeros { .. }
+            | Inst::XmmZeros { .. }
+            | Inst::LabelAddress { .. }
+            | Inst::LoadExtName { .. }
+            | Inst::XmmCmove { .. } => true,
+            Inst::MovFromPReg { src, .. } => {
+                *src != PReg::new(4, RegClass::Int) && *src != PReg::new(5, RegClass::Int)
+            }
+            // Explicit traps, calls/returns/tail-calls, TLS sequences, stack
+            // probes/switches, atomics, unwind records and multi-instruction
+            // sequences stay frame-required (or are terminators handled by the
+            // shrink-wrap scan itself).
+            Inst::External { inst } => external_frame_free(inst),
+            _ => false,
+        }
     }
 
     fn gen_imm_u64(value: u64, dst: Writable<Reg>) -> Option<Self> {

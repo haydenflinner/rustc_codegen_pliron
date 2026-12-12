@@ -294,6 +294,13 @@
        ;; See `XmmUninitializedValue` above.
        (GprUninitializedValue (dst WritableGpr))
 
+       ;; PLIRON: zero materializations with no input operand. They emit
+       ;; the compact self-xor forms, but unlike the raw xor instruction
+       ;; their operand list is exactly one def, so regalloc may rematerialize
+       ;; them at a spill reload (integer remat uses a flag-safe mov instead).
+       (XmmZeros (dst WritableXmm))
+       (GprZeros (dst WritableGpr))
+
        ;; ELF initial-exec TLS: `mov %fs:0, dst; add sym@gottpoff(%rip), dst`.
        (ElfTlsIe (symbol ExternalName)
                  (dst WritableGpr))
@@ -1627,6 +1634,19 @@
             (_ Unit (emit (MInst.GprUninitializedValue dst))))
         dst))
 
+;; PLIRON helpers for write-only zero materializations.
+(decl xmm_zero_pseudo () Xmm)
+(rule (xmm_zero_pseudo)
+      (let ((dst WritableXmm (temp_writable_xmm))
+            (_ Unit (emit (MInst.XmmZeros dst))))
+        dst))
+
+(decl gpr_zero_pseudo () Gpr)
+(rule (gpr_zero_pseudo)
+      (let ((dst WritableGpr (temp_writable_gpr))
+            (_ Unit (emit (MInst.GprZeros dst))))
+        dst))
+
 ;; Helper for constructing a LoadExtName instruction.
 (decl load_ext_name (ExternalName i64 RelocDistance) Gpr)
 (rule (load_ext_name extname offset distance)
@@ -2421,8 +2441,7 @@
 
 ;; Special case the 0 immediate:
 (rule 4 (imm (fits_in_64 (ty_int ty)) 0)
-      (let ((tmp Gpr (gpr_uninit_value)))
-        (x64_xor ty tmp tmp)))
+      (gpr_zero_pseudo))
 (rule 5 (imm ty @ (multi_lane _bits _lanes) 0) (xmm_to_reg (xmm_zero ty)))
 (rule 6 (imm ty @ $F16 0) (xmm_zero ty))
 (rule 6 (imm ty @ $F32 0) (xmm_zero ty))
@@ -2432,8 +2451,7 @@
 
 (decl xmm_zero (Type) Xmm)
 (rule (xmm_zero ty)
-      (let ((tmp Xmm (xmm_uninit_value)))
-        (x64_xor_vector ty tmp tmp)))
+      (xmm_zero_pseudo))
 
 ;; Helper for creating `rotl` instructions.
 (decl x64_rotl (Type Gpr Imm8Gpr) Gpr)

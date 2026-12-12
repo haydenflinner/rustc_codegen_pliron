@@ -676,7 +676,7 @@ pub(crate) fn emit(
             asm::inst::movq_rm::new(tmp1, addr).emit(sink, info, state);
 
             let amode = Amode::RipRelative { target: resume };
-            asm::inst::leaq_rm::new(tmp2, amode).emit(sink, info, state);
+            asm::inst::leaq_rm::<external::CraneliftRegisters>::new(tmp2, amode).emit(sink, info, state);
 
             asm::inst::movq_mr::new(
                 Amode::imm_reg(pc_offset, **store_context_ptr),
@@ -791,7 +791,7 @@ pub(crate) fn emit(
                 };
                 let lea = scratch(&|buf, st| {
                     let l = buf.get_label();
-                    asm::inst::leaq_rm::new(tmp1, Amode::rip_relative(l)).emit(buf, info, st);
+                    asm::inst::leaq_rm::<external::CraneliftRegisters>::new(tmp1, Amode::rip_relative(l)).emit(buf, info, st);
                 });
                 let load = |mode: ExtMode, shift: u8| {
                     scratch(&|buf, st| {
@@ -836,7 +836,7 @@ pub(crate) fn emit(
             } else {
                 // Load base address of jump table.
                 let start_of_jumptable = sink.get_label();
-                asm::inst::leaq_rm::new(tmp1, Amode::rip_relative(start_of_jumptable))
+                asm::inst::leaq_rm::<external::CraneliftRegisters>::new(tmp1, Amode::rip_relative(start_of_jumptable))
                     .emit(sink, info, state);
 
                 // Load value out of the jump table. It's a relative offset to the target block, so it
@@ -1007,6 +1007,21 @@ pub(crate) fn emit(
             // an instruction, such as `xor <tmp>, <tmp>`, that semantically
             // reads this undefined value but arithmetically produces the same
             // result regardless of its value.
+        }
+
+        Inst::GprZeros { dst } => {
+            // Write-only form of the usual compact integer zero idiom. The
+            // input is the same register at execution time, but it is not a
+            // register-allocation operand: the result does not depend on it.
+            let inst: AsmInst = asm::inst::xorl_rm::new(*dst, dst.to_reg()).into();
+            inst.emit(sink, info, state);
+        }
+
+        Inst::XmmZeros { dst } => {
+            // `pxor` is flag-neutral on x86-64 and zeroes the whole xmm
+            // register. It is a valid zero for every scalar/vector xmm type.
+            let inst: AsmInst = asm::inst::pxor_a::new(*dst, dst.to_reg()).into();
+            inst.emit(sink, info, state);
         }
 
         Inst::CvtUint64ToFloatSeq {
@@ -1540,8 +1555,31 @@ pub(crate) fn emit(
                 // add instruction if needed.
                 let offset = i32::try_from(*offset).unwrap();
                 if offset != 0 {
-                    asm::inst::addq_mi_sxl::new(PairedGpr::from(*dst), offset)
-                        .emit(sink, info, state);
+                    // PLIRON: keep `LoadExtName` safe to rematerialize between a
+                    // flag producer and consumer: unlike `add`, `lea` preserves
+                    // EFLAGS while adding the byte offset to the GOT address.
+                    // Encode directly: routing this through `Inst::External`
+                    // would let `emit_lea` shrink the self-base form to `add`,
+                    // reintroducing an EFLAGS write.
+                    let frame = state.frame_layout();
+                    let mut csink = external::AsmCodeSink {
+                        sink,
+                        incoming_arg_offset: i32::try_from(frame.active_size()).unwrap(),
+                        slot_offset: i32::try_from(frame.sp_to_sized_stack_slots()).unwrap(),
+                        spill_offset: i32::try_from(frame.outgoing_args_size).unwrap(),
+                    };
+                    asm::inst::leaq_rm::<external::CraneliftRegisters>::new(
+                        *dst,
+                        asm::Amode::ImmReg {
+                            base: dst.to_reg(),
+                            simm32: asm::AmodeOffsetPlusKnownOffset {
+                                simm32: offset.into(),
+                                offset: None,
+                            },
+                            trap: None,
+                        },
+                    )
+                    .encode(&mut csink);
                 }
             } else if distance == &RelocDistance::Near {
                 // If we know the distance to the name is within 2GB (e.g., a
@@ -1554,7 +1592,7 @@ pub(crate) fn emit(
                 // a veneer if the target turns out to be out of range. This `lea`
                 // computes the address of the symbol itself, so no such
                 // redirection is possible.
-                asm::inst::leaq_rm::new(*dst, riprel).emit(sink, info, state);
+                asm::inst::leaq_rm::<external::CraneliftRegisters>::new(*dst, riprel).emit(sink, info, state);
                 let cur = sink.cur_offset();
                 sink.add_reloc_at_offset(cur - 4, Reloc::X86PCRel4, name, *offset - 4);
             } else {
@@ -1974,7 +2012,7 @@ pub(crate) fn emit(
 
         Inst::LabelAddress { dst, label } => {
             // Emit an LEA with a LabelUse given this label.
-            asm::inst::leaq_rm::new(*dst, Amode::rip_relative(*label)).emit(sink, info, state);
+            asm::inst::leaq_rm::<external::CraneliftRegisters>::new(*dst, Amode::rip_relative(*label)).emit(sink, info, state);
         }
 
         Inst::SequencePoint { .. } => {

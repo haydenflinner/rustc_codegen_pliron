@@ -436,11 +436,23 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .abi_mut()
             .accumulate_tail_args_size(new_stack_arg_size);
 
+        // PLIRON: FASTCC — the callee's recorded write set, if it is known.
+        let pliron_clobbers = match &dest {
+            ExternalName::User(name_ref) => self
+                .lower_ctx
+                .f
+                .params
+                .user_named_funcs()
+                .get(*name_ref)
+                .and_then(|n| crate::machinst::pliron_fastcc_callee(n.namespace, n.index)),
+            _ => None,
+        };
         Box::new(ReturnCallInfo {
             dest,
             uses,
             tmp: self.lower_ctx.temp_writable_gpr(),
             new_stack_arg_size,
+            pliron_clobbers,
         })
     }
 
@@ -460,6 +472,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             uses,
             tmp: self.lower_ctx.temp_writable_gpr(),
             new_stack_arg_size,
+            pliron_clobbers: None,
         })
     }
 
