@@ -68,6 +68,20 @@ fn has_wide_op(code: &[u8], ops: &[u8]) -> bool {
             .any(|w| w[0] == 0x62 && (w[3] & 0x60) == 0x40 && ops.contains(&w[4]))
 }
 
+/// Count wide encodings of `ops` (same prefix decoding as `has_wide_op`).
+fn count_wide_op(code: &[u8], op: u8) -> usize {
+    let mut n = 0;
+    for w in code.windows(5) {
+        if (w[0] == 0xC5 && (w[1] & 0x04) != 0 && w[2] == op)
+            || (w[0] == 0xC4 && (w[2] & 0x04) != 0 && w[3] == op)
+            || (w[0] == 0x62 && (w[3] & 0x60) == 0x40 && w[4] == op)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Is there a legacy (non-VEX) encoding of `ops` (`66 0F xx`)? That would mean
 /// an xmm-width instruction computed only the low half of a wide vector.
 fn has_legacy_op(code: &[u8], ops: &[u8]) -> bool {
@@ -466,11 +480,41 @@ block0(v0: i16x16):
     return v4
 }";
 
+const CALL_TRANSITION_256: &str = "
+function %calls(i32, i64) -> i32 system_v {
+    sig0 = () system_v
+    fn0 = %callee sig0
+block0(v0: i32, v1: i64):
+    call fn0()
+    v2 = splat.i32x8 v0
+    v3 = iadd v2, v2
+    store v3, v1
+    call fn0()
+    v4 = extractlane v3, 0
+    return v4
+}";
+
+fn count_bytes(code: &[u8], needle: &[u8]) -> usize {
+    code.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+#[test]
+fn precall_vzeroupper_only_after_wide_op() {
+    let code = compile(256, CALL_TRANSITION_256);
+    // c5 f8 77 is vzeroupper. The first call happens before any ymm write
+    // and needs no transition cleanup; the second follows a wide iadd. The
+    // scalar epilogue contributes the second vzeroupper.
+    assert_eq!(count_bytes(&code, &[0xC5, 0xF8, 0x77]), 2, "{code:02x?}");
+}
+
 #[test]
 fn extractlane_int_256() {
     let code = compile(256, EXTRACT_INT_256);
     // vextractf128 0x19 (0F3A) + vpextrd 0x16 (0F3A).
     assert!(has_wide_op(&code, &[0x19]), "no vextractf128: {code:02x?}");
+    // Lane 5 needs the high 128-bit chunk; lane 1 is already the low xmm
+    // half and must not pay for a no-op vextractf128.
+    assert_eq!(count_wide_op(&code, 0x19), 1, "redundant chunk extraction: {code:02x?}");
     assert!(
         code.windows(4)
             .any(|w| w[0] == 0xC4 && w[3] == 0x16 || w[0] == 0xC5 && w[2] == 0x16),
@@ -490,6 +534,9 @@ fn insertlane_int_256() {
     let code = compile(256, INSERT_INT_256);
     // vinsertf128 0x18 + vpinsrd 0x22 (0F3A).
     assert!(has_wide_op(&code, &[0x18]), "no vinsertf128: {code:02x?}");
+    // Lane 6 needs one high-half extraction; lane 2 starts in the low xmm
+    // half and goes straight into vpinsrd.
+    assert_eq!(count_wide_op(&code, 0x19), 1, "redundant chunk extraction: {code:02x?}");
     assert!(
         code.windows(4).any(|w| w[0] == 0xC4 && w[3] == 0x22),
         "no vpinsrd: {code:02x?}"

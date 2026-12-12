@@ -368,6 +368,111 @@ fn copy_src(
     Some((q, offset, flags))
 }
 
+/// Wide-vector form of `copy_src` for a temporary copy materialized in
+/// narrower vector pieces. Rust's `repr(simd)`/aggregate copies often become
+/// `store (load.i64x2 s+k), d+k` runs; a later `load.i64x4 d` cannot use the
+/// single-store rule because no one piece covers it. When the pieces tile the
+/// wide load exactly and all read one contiguous source range, re-read that
+/// source at full width. The availability lookup for each source piece is the
+/// same no-intervening-write proof `copy_src` uses; requiring the destination
+/// pieces to start exactly at the running cursor keeps overlaps and gaps out.
+fn copy_src_join(
+    func: &Function,
+    ps: &VMap<Value>,
+    na: &FxHashSet<Value>,
+    nm: &NrMemo,
+    av: &Avail,
+    i: Inst,
+    r: Root,
+    off: i64,
+    mty: Type,
+) -> Option<(Value, i32, cranelift_codegen::ir::MemFlagsData)> {
+    if !mty.is_vector() || mty.bytes() < 32 {
+        return None;
+    }
+    if func
+        .dfg
+        .insts[i]
+        .memflags_data(&func.dfg)?
+        .explicit_endianness()
+        == Some(cranelift_codegen::ir::Endianness::Big)
+    {
+        return None;
+    }
+    let bytes = i64::from(mty.bytes());
+    let end = off.checked_add(bytes)?;
+    let mut pos = off;
+    let mut first: Option<(Value, i32, Root, i64)> = None;
+    let mut flags = cranelift_codegen::ir::MemFlagsData::new().with_notrap();
+    let mut endian = None;
+    let mut pieces = 0usize;
+    while pos < end {
+        let mut best: Option<(Value, Type)> = None;
+        for (l, &v) in av.iter() {
+            let (r2, o2, t2) = *l;
+            let tb = i64::from(t2.bytes());
+            if r2 != r
+                || o2 != pos
+                || !t2.is_vector()
+                || tb <= 0
+                || pos.checked_add(tb).is_none_or(|p| p > end)
+                || func.dfg.value_type(v) != t2
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, bt)| t2.bytes() > bt.bytes()) {
+                best = Some((v, t2));
+            }
+        }
+        let (v, t2) = best?;
+        let ValueDef::Result(si, _) = func.dfg.value_def(func.dfg.resolve_aliases(v)) else {
+            return None;
+        };
+        let InstructionData::Load { arg: q, offset: qo, .. } = func.dfg.insts[si] else {
+            return None;
+        };
+        if func.dfg.insts[si].opcode() != Opcode::Load || !notrap(func, si) {
+            return None;
+        }
+        let sdata = func.dfg.insts[si].memflags_data(&func.dfg)?;
+        if sdata.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big) {
+            return None;
+        }
+        let (rq, oq) = nm.pair(func, ps, na, q).1;
+        let base = oq.wrapping_add(i64::from(i32::from(qo)));
+        if av.get(&(rq, base, t2)) != Some(&v) {
+            return None;
+        }
+        match first {
+            None => {
+                first = Some((q, i32::from(qo), rq, base));
+                endian = sdata.explicit_endianness();
+            }
+            Some((_, _, rq0, base0)) => {
+                if rq != rq0 || base != base0.wrapping_add(pos - off) {
+                    return None;
+                }
+                if sdata.explicit_endianness() != endian {
+                    return None;
+                }
+            }
+        }
+        pos = pos.checked_add(i64::from(t2.bytes()))?;
+        pieces += 1;
+    }
+    if pos != end || pieces < 2 {
+        return None;
+    }
+    let (q, qo, rq, base) = first?;
+    if rq == r && base == off {
+        return None;
+    }
+    if let Some(e) = endian {
+        flags = flags.with_endianness(e);
+    }
+    Some((q, qo, flags))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Root {
     V(Value),
@@ -2405,6 +2510,7 @@ fn transfer(
                         let (_, (r2, o2)) = kpair(func, ps, na, nm, arg);
                         let o2 = o2.wrapping_add(i64::from(i32::from(offset)));
                         copy_src(func, ps, na, nm, av, r2, o2, ty)
+                            .or_else(|| copy_src_join(func, ps, na, nm, av, i, r2, o2, ty))
                     }
                 {
                     let (sr, so) = nm.pair(func, ps, na, addr).1;

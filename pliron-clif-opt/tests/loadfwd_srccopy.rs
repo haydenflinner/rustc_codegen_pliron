@@ -169,3 +169,31 @@ block0(v0: i64):
     cranelift_codegen::verify_function(&f, &flags).unwrap_or_else(|e| panic!("{e}\n{}", f.display()));
 }
 
+
+/// A temporary 32-byte vector copy made from two 16-byte copy pieces still
+/// re-reads the original memory at full width. This is the shape AVX2
+/// stdarch constructors leave behind when a `__m256i` is copied through a
+/// temporary aggregate: without joining the pieces, the wide reload pays
+/// for both the copy and the reload.
+#[test]
+fn wide_vector_copy_rereads_source() {
+    unsafe { std::env::set_var("PLIRON_LOADFWD_SRCCOPY", "1") };
+    let src = "function u0:0(i64 sret, i64) apple_aarch64 {
+    ss0 = explicit_slot 32
+block0(v0: i64, v1: i64):
+    v10 = load.i64x2 notrap v1
+    v11 = load.i64x2 notrap v1+16
+    v2 = stack_addr.i64 ss0
+    store notrap v10, v2
+    store notrap v11, v2+16
+    v20 = load.i64x4 notrap v2
+    store notrap v20, v0
+    return
+}";
+    let (_before, f) = run(src);
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verify_function(&f, &flags).unwrap_or_else(|e| panic!("{e}\n{}", f.display()));
+    let text = f.display().to_string();
+    assert!(text.contains("load.i64x4 notrap v1"), "expected a direct wide source load:\n{text}");
+    assert!(!text.contains("load.i64x4 notrap v2"), "wide temporary reload left behind:\n{text}");
+}

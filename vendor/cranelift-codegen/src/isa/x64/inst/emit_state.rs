@@ -16,6 +16,12 @@ pub struct EmitState {
     /// A copy of the frame layout, used during the emission of `Inst::ReturnCallKnown` and
     /// `Inst::ReturnCallUnknown` instructions and exception callsites.
     pub frame_layout: FrameLayout,
+
+    /// PLIRON: whether a preceding wide-vector instruction in emission order
+    /// may have left non-zero upper ymm/zmm state. Pre-call `vzeroupper` is
+    /// transition hygiene only; emitting it before the function has touched a
+    /// wide vector is pure code size.
+    pub(crate) ymm_dirty: bool,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
@@ -24,6 +30,7 @@ impl MachInstEmitState<Inst> for EmitState {
             user_stack_map: None,
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            ymm_dirty: false,
         }
     }
 
