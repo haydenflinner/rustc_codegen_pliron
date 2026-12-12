@@ -3491,3 +3491,37 @@ entries and is not in this bug class.
     the `syn` rlib: 91 -> 213, 25020 -> 24894, 264559 -> 264439,
     1156834 -> 1156438 bytes. In the `toml_edit` rlib: 1 -> 179,
     11123 -> 10941, 104082 -> 103900, 476337 -> 475720 bytes.
+
+79. x64 two-address copy folding and commutative operand selection
+    (`PLIRON_X64_TWOADDR`, default on, `=0` restores;
+    `src/isa/x64/inst/twoaddr.rs`, `src/isa/x64/lower.isle`,
+    `src/isa/x64/lower/isle.rs`,
+    `src/machinst/{mod,vcode}.rs`): after register allocation, a
+    register-to-register `Edit::Move` immediately feeding a tied
+    two-address integer `add`/`sub $imm`/`shl $1` is folded into a
+    three-address `lea` at the arithmetic instruction's own emit site.
+    The fold is dataflow-checked against the tied operand and refuses a
+    second register source aliasing the tied destination. A bounded
+    forward scan in the same block tracks individual CF/ZF/SF/OF/PF bits:
+    it crosses only classified flag-neutral instructions or partial/full
+    flag writers until every bit produced by the candidate is overwritten,
+    and stops at any possible reader, unknown instruction, non-register
+    edit, or scan bound; returns and unconditional branches end the
+    implicit chain. `lea` writes no flags, so no fold is made without
+    that proof. Before register allocation, commutative scalar
+    `band`/`bor`/`bxor` and 32/64-bit `imul` reverse their operands when
+    the lhs is multi-use, the rhs dies at the operation, and the rhs is
+    not more profitably an immediate or sunk memory operand, letting the
+    tied destination overwrite the dying input instead of copying the
+    live one. On x86_64 Linux the bit-exact benchmark comparison
+    (`PLIRON_X64_TWOADDR=0` vs `=1`) is: appbench whole binary
+    reg-reg movs 80982 -> 80721 (-261), instructions 819616 -> 819344
+    (-272), .text 3562503 -> 3561911 bytes (-592); spillbench whole
+    binary reg-reg movs 16725 -> 16639 (-86), instructions 181415 ->
+    181349 (-66), .text 770051 -> 769827 bytes (-224). Runtime checksums
+    are identical. In the named compilation units, `syn` reg-reg movs
+    31934 -> 31933 (instructions -3, .text unchanged), `toml_edit`
+    12242 -> 12223 (instructions -14, .text -44), while `compress_inner`
+    (167 movs, 1833 instructions) and `search_imp` (329 movs, 4273
+    instructions) are unchanged by this first fold set. Regression:
+    `pliron-clif-opt/tests/x64_twoaddr_lea.rs`.

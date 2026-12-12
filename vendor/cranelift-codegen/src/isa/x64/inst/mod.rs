@@ -29,6 +29,7 @@ pub mod external;
 pub mod regs;
 mod reloadfold;
 mod stack_switch;
+mod twoaddr;
 pub mod unwind;
 
 use args::*;
@@ -1735,6 +1736,10 @@ impl MachInst for Inst {
         }
     }
 
+    fn cond_flag_effect(&self) -> CondFlagEffect {
+        twoaddr::cond_flag_effect(self)
+    }
+
     fn is_included_in_clobbers(&self) -> bool {
         match self {
             &Inst::Args { .. } => false,
@@ -2274,6 +2279,10 @@ impl MachInstEmit for Inst {
 
     fn fold_reload_operand(&mut self, reg: Reg, spill_offset: i32) -> bool {
         reloadfold::fold_reload_operand(self, reg, spill_offset)
+    }
+
+    fn fuse_ra_move_with_next(&self, next: &Self, _state: &Self::State) -> Option<Self> {
+        twoaddr::fuse_ra_move(self, next)
     }
 }
 
