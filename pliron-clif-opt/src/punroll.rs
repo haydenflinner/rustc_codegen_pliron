@@ -4390,10 +4390,20 @@ fn run_peel(
     // slowing Hashmap/Iterw/Sieve/Strwork; only bounded/exact-trip loops
     // (`arrayvec`) and PGO-measured loops earn peeling back by default.
     let blind_peel = pliron_cfg::env_is("PLIRON_PEEL_BLIND", "1");
+    // An exact worst-case trip count is not by itself a peeling license:
+    // decimal digits are bounded at 15 for i64, but most inputs leave a
+    // residual loop and LLVM keeps the compact rolled form. Only a bound
+    // small enough to plausibly delete that residual counts as evidence.
+    // `PLIRON_PEEL_BIGEXACT=1` restores the old any-exact-bound license.
+    let exact_bound = if pliron_cfg::env_is("PLIRON_PEEL_BIGEXACT", "1") {
+        trip_exact.is_some()
+    } else {
+        trip_exact.is_some_and(|m| m <= 8)
+    };
     let has_bound = digit_full
         || mul10_bound
         || exact_full
-        || trip_exact.is_some()
+        || exact_bound
         || trip_cap.is_some_and(|m| m <= 8)
         || trip.is_some();
     if !blind_peel && !has_bound {
@@ -8518,4 +8528,54 @@ mod tests {
             panic!("punroll produced invalid IR: {e}\n{}", func.display());
         }
     }
+    /// A worst-case bound above the full-peel width is not a peeling
+    /// license: copies would mostly sit ahead of a surviving residual
+    /// loop (core's radix-10 integer parser, exact bound 15 for i64).
+    #[test]
+    fn peel_skips_exact_trip_above_full_width() {
+        use cranelift_codegen::ir::MemFlagsData;
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let e = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let x = func.dfg.make_block();
+        for b in [e, h, x] {
+            func.layout.append_block(b);
+        }
+        let dst = func.dfg.append_block_param(e, types::I64);
+        let i_cur = func.dfg.append_block_param(h, types::I64);
+        let i_next = func.dfg.append_block_param(h, types::I64);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(e);
+        let c0 = cur.ins().iconst(types::I64, 0);
+        let c1 = cur.ins().iconst(types::I64, 1);
+        let c16 = cur.ins().iconst(types::I64, 16);
+        cur.ins().jump(h, &[BlockArg::Value(c0), BlockArg::Value(c1)]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        let addr = cur.ins().iadd(dst, i_cur);
+        cur.ins().store(MemFlagsData::new().with_notrap(), i_cur, addr, 0);
+        let cond = cur.ins().icmp(IntCC::UnsignedLessThan, i_next, c16);
+        let one = cur.ins().iconst(types::I64, 1);
+        let i_next2 = cur.ins().iadd(i_next, one);
+        cur.ins().brif(
+            cond,
+            h,
+            &[BlockArg::Value(i_next), BlockArg::Value(i_next2)],
+            x,
+            &[],
+        );
+        FuncCursor::new(&mut func).at_bottom(x).ins().return_(&[]);
+        let mut cfg = ControlFlowGraph::with_function(&func);
+        let mut dt = DominatorTree::with_function(&func, &cfg);
+        let mut la = LoopAnalysis::new();
+        la.compute(&func, &cfg, &dt);
+        let lp = la.loops().next().unwrap();
+        let hdr = la.loop_header(lp);
+        assert_eq!(
+            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "exact15", None, false, false),
+            None,
+            "an exact 15-trip worst case must not peel eight copies ahead of the residual"
+        );
+    }
+
 }
