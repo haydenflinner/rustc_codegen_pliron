@@ -136,6 +136,38 @@ fn warm_ops_bound(limit: usize, lb: usize) -> usize {
     limit.saturating_add(limit.saturating_mul(lb) / 4)
 }
 
+/// `PLIRON_INLINE_FREEFRAME` as a cap: unset/invalid is the tuned 1600;
+/// zero is the kill switch for the tightening and restores the previous
+/// 3500-op ceiling.
+fn freeframe_cap(v: Option<&str>) -> usize {
+    v.map_or(1600, |s| {
+        if s == "0" {
+            3500
+        } else {
+            s.parse().unwrap_or(1600)
+        }
+    })
+}
+
+/// Whether a dense EH/call-heavy single-caller body is too large to merge
+/// into its caller merely because the out-of-line copy can die. `frame_cap`
+/// is the non-loop caller+callee ceiling (`PLIRON_INLINE_FREEFRAME`); loop
+/// sites keep the wider ceiling the loop-nest rule already used.
+fn free_big_frame_blocked(
+    once_mode: &str,
+    ci_n: usize,
+    eh: bool,
+    nwarm: usize,
+    joined_ops: usize,
+    in_loop: bool,
+    frame_cap: usize,
+) -> bool {
+    once_mode == "1"
+        && ci_n > 500
+        && ((eh && nwarm >= 3) || nwarm >= 6)
+        && joined_ops > if in_loop { 6000 } else { frame_cap }
+}
+
 /// Small mode's warm-call-sparse loop waiver: the calls that run each
 /// iteration stay leaf-ish, the warm body itself fits the loop bonus,
 /// and the callee is numeric floating-point work rather than parser or
@@ -1748,6 +1780,13 @@ pub fn run(
     // `scan_nextline` too big to inline into its callers; LLVM keeps the
     // closure out of line.
     let freemax: Option<usize> = crate::env_get("PLIRON_INLINE_FREEMAX").and_then(|s| s.parse().ok());
+    // `PLIRON_INLINE_FREEFRAME=<n>`: outside loops, a dense EH/call-heavy
+    // single-caller body that would make the joined frame larger than n
+    // ops does not get the free threshold. The copy's death makes the IR
+    // delta look neutral, but the merged frame is where downstream loops,
+    // error paths and register pressure expand together. `=0` restores the
+    // previous 3500-op ceiling.
+    let freeframe: usize = freeframe_cap(crate::env_get("PLIRON_INLINE_FREEFRAME"));
     // `PLIRON_INLINE_FREEMUL=<k>`: the free (single-site) threshold as a
     // multiple of the base limit (default 10). pulldown's `parse_line`
     // closure (4,594 raw ops, one site) missed it at 4,200, and its scan
@@ -2213,6 +2252,13 @@ pub fn run(
                     // no-grow path (pulldown's `Vec<u8>::reserve`). LLVM
                     // keeps it out of line (rustc shares the instance from
                     // `alloc`, so no last-call bonus applies).
+                    // An explicit RECSELF opt-in keeps its exact meaning for
+                    // the self-recursive callers it names: the dense-frame cap
+                    // is a default pipeline tightening, not a second recursion
+                    // veto.
+                    let recself_caller = recself
+                        && self_rec.contains(sym.as_str())
+                        && !scc.contains_key(&sym);
                     let free = f.always_inline
                         || (once
                             && single.contains(cs)
@@ -2226,15 +2272,20 @@ pub fn run(
                             // which explodes spill counts and L1i footprint. Applies only in
                             // default `once_mode == "1"` so explicit `PLIRON_INLINE_ONCE=2..5`
                             // modes keep their exact documented semantics.
-                            && !(once_mode == "1"
-                                && ci.n > 500
-                                && ((ci.eh && ci.nwarm >= 3) || ci.nwarm >= 6)
-                                && {
-                                    let in_lp = loops
-                                        .get_or_insert_with(|| loop_blocks(ctx, st, caller))
-                                        .contains(&b);
-                                    size + ci.n > if in_lp { 6000 } else { 3500 }
-                                })
+                            && (recself_caller || !{
+                                let in_lp = loops
+                                    .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                    .contains(&b);
+                                free_big_frame_blocked(
+                                    once_mode,
+                                    ci.n,
+                                    ci.eh,
+                                    ci.nwarm,
+                                    size + ci.n,
+                                    in_lp,
+                                    freeframe,
+                                )
+                            })
                             // Also guard against merging two huge (`> 500` ops) looping
                             // engines into one register-allocation frame (e.g. miniz_oxide
                             // `compress_inner` absorbing `compress_stored` + `compress_fast`
@@ -4936,6 +4987,33 @@ mod coldkeep_tests {
         assert!(!is_drop_glue(
             "_RNvMs7_NtCscu5Z4uCmBC0_5alloc5boxedINtB5_3BoxNtNtCs31JiNmLaWF1_12regex_syntax3ast8ClassSetE3newBL_"
         ));
+    }
+
+    #[test]
+    fn freeframe_cap_zero_restores_old_ceiling() {
+        use super::freeframe_cap;
+        assert_eq!(freeframe_cap(None), 1600);
+        assert_eq!(freeframe_cap(Some("0")), 3500);
+        assert_eq!(freeframe_cap(Some("2000")), 2000);
+        assert_eq!(freeframe_cap(Some("invalid")), 1600);
+    }
+
+    #[test]
+    fn free_big_frame_only_blocks_dense_large_merges() {
+        use super::free_big_frame_blocked;
+        // A dense EH parser/combinator body past the non-loop frame cap is
+        // blocked in default once mode, including the serde/toml shape.
+        assert!(free_big_frame_blocked("1", 900, true, 3, 1601, false, 1600));
+        assert!(free_big_frame_blocked("1", 900, false, 6, 1601, false, 1600));
+        // Sparse warm-call bodies, small bodies, explicit once modes, and
+        // merges still under the cap keep the old free-inline behavior.
+        assert!(!free_big_frame_blocked("1", 900, true, 2, 1601, false, 1600));
+        assert!(!free_big_frame_blocked("1", 500, true, 3, 1601, false, 1600));
+        assert!(!free_big_frame_blocked("2", 900, true, 3, 1601, false, 1600));
+        assert!(!free_big_frame_blocked("1", 900, true, 3, 1600, false, 1600));
+        // Loop sites retain the wider frame budget.
+        assert!(!free_big_frame_blocked("1", 900, true, 3, 1601, true, 1600));
+        assert!(free_big_frame_blocked("1", 900, true, 3, 6001, true, 1600));
     }
 
     #[test]
