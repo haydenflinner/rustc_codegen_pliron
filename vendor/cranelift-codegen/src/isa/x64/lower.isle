@@ -3701,31 +3701,35 @@
       (side_effect
        (x64_movsd_store (to_amode flags address offset) value)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I8 value (u8_from_uimm8 n))
+                    (extractlane $I8 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrb_store (to_amode flags address offset) value n)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I16 value (u8_from_uimm8 n))
+                    (extractlane $I16 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrw_store (to_amode flags address offset) value n)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I32 value (u8_from_uimm8 n))
+                    (extractlane $I32 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrd_store (to_amode flags address offset) value n)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I64 value (u8_from_uimm8 n))
+                    (extractlane $I64 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrq_store (to_amode flags address offset) value n)))
 
@@ -6640,6 +6644,8 @@
 (extern constructor wide_lane_chunk128 wide_lane_chunk128)
 (decl pure wide_lane_sub128 (Type u8) u8)
 (extern constructor wide_lane_sub128 wide_lane_sub128)
+(decl pure lane_in_low128 (Type u8) bool)
+(extern constructor lane_in_low128 lane_in_low128)
 
 ;; ---- extractlane ----
 (rule 2 (lower (extractlane _ val @ (value_type $I8X32) (u8_from_uimm8 lane)))

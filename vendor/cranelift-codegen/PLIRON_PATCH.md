@@ -3566,3 +3566,15 @@ entries and is not in this bug class.
     UnorderedOrEqual from the AVX comparison predicates. `x86_cvtt2dq`
     also has an AVX2 F32X8->I32X8 rule using `vcvttps2dq ymm`, letting
     tiny-skia/highp keep its truncating float-to-int conversions native.
+
+83. x64 wide extractlane-to-memory correctness (`src/isa/x64/lower.isle`):
+    the store-of-extractlane `pextr{b,w,d,q}` memory fusion is constrained to
+    lanes in the low 128-bit vector chunk. The fusion passes the lane
+    immediate directly to `pextr*`, whose lane field is only wide enough for
+    one xmm register; on a 256-bit vector the high bits are ignored by
+    hardware, so extracting lanes in the upper 128-bit half silently repeated
+    the low half. High-half lanes now fall through to the explicit
+    `vextractf128`/`vextractf32x4` wide extractlane lowering, which adjusts
+    both chunk and lane, while low-half lanes keep the single-store fusion.
+    Regression: `pliron-clif-opt/tests/x64_cisc_memop.rs` (fails without
+    this rule).

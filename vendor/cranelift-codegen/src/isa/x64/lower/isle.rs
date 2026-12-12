@@ -1720,6 +1720,13 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         lane % (16 / (ty.lane_bits() / 8) as u8)
     }
 
+    /// PLIRON: whether `lane` lies in the low 128-bit chunk of `ty`.
+    /// `pextr*` store fusion may use that lane number directly; lanes in
+    /// higher chunks need an explicit wide-chunk extract first.
+    fn lane_in_low128(&mut self, ty: Type, lane: u8) -> bool {
+        lane < 16 / (ty.lane_bits() / 8) as u8
+    }
+
     fn type_register_class(&mut self, ty: Type) -> Option<RegisterClass> {
         if is_int_or_ref_ty(ty) || ty == I128 {
             Some(RegisterClass::Gpr {
