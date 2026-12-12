@@ -129,7 +129,8 @@ pub fn run<F: Function>(
     enable_annotations: bool,
     enable_ssa_checker: bool,
 ) -> Result<(), RegAllocError> {
-    ctx.cfginfo.init(func, &mut ctx.cfginfo_ctx)?;
+    ctx.cfginfo
+        .init(func, &mut ctx.cfginfo_ctx, crate::cfg::freq_mode_for_env(mach_env))?;
 
     if enable_ssa_checker {
         validate_ssa(func, &ctx.cfginfo)?;
