@@ -1452,6 +1452,14 @@
 (decl pure pliron_bittab () bool)
 (extern constructor pliron_bittab pliron_bittab)
 
+;; pliron: compact checked signed multiply through two/three-operand
+;; `imul` (default on; `PLIRON_X64_SMUL_IMM=0` restores fixed-RAX/RDX
+;; widening `imul`). Despite the historical knob name this is the master
+;; switch for the compact checked-`smul_overflow` lowering, not only its
+;; immediate-encoding subset.
+(decl pure pliron_x64_smul_imm () bool)
+(extern constructor pliron_x64_smul_imm pliron_x64_smul_imm)
+
 ;; pliron: true when the value is not an `iconst` — guards the `emit_cmp`
 ;; LHS-load swap so constants keep the RMI/imm slot.
 (decl pure pliron_not_iconst (Value) bool)
@@ -2291,6 +2299,84 @@
 (decl x64_mul_lo_with_flags_paired (Type bool Gpr GprMem) ProducesFlags)
 (rule (x64_mul_lo_with_flags_paired ty signed src1 src2)
       (asm_produce_flags (x64_mul_raw ty signed src1 src2)))
+
+;; PLIRON (`PLIRON_X64_SMUL_IMM`, default on; `=0` restores the
+;; fixed-RAX/RDX widening `imul` for checked signed multiplies): the
+;; two- and three-operand `imul` forms write the same low half and set
+;; OF/CF exactly when the signed product does not fit the destination
+;; width. They do so without the one-operand form's fixed RAX/RDX use,
+;; and the three-operand immediate form avoids a constant-pool load or
+;; constant materialization for decimal-Horner `* 10` checked-multiplies.
+;; These forms must not be used for `umul_overflow`: their flags report
+;; signed, not unsigned, overflow.
+(decl x64_imul_lo_with_flags_paired (Type Gpr GprMem) ProducesFlags)
+(rule (x64_imul_lo_with_flags_paired ty @ $I16 src1 src2)
+      (asm_produce_flags (x64_imulw_rm_raw src1 (gpr_mem_16_for_ty ty src2))))
+(rule (x64_imul_lo_with_flags_paired ty @ $I32 src1 src2)
+      (asm_produce_flags (x64_imull_rm_raw src1 (gpr_mem_32_for_ty ty src2))))
+(rule (x64_imul_lo_with_flags_paired ty @ $I64 src1 src2)
+      (asm_produce_flags (x64_imulq_rm_raw src1 (gpr_mem_64_for_ty ty src2))))
+
+(decl x64_imul_imm_with_flags_paired (Type GprMem i32) ProducesFlags)
+(rule 2 (x64_imul_imm_with_flags_paired ty @ $I16 src1 (i8_from_i32 src2))
+      (asm_produce_flags (x64_imulw_rmi_sxb_raw (gpr_mem_16_for_ty ty src1) src2)))
+(rule 2 (x64_imul_imm_with_flags_paired ty @ $I32 src1 (i8_from_i32 src2))
+      (asm_produce_flags (x64_imull_rmi_sxb_raw (gpr_mem_32_for_ty ty src1) src2)))
+(rule 2 (x64_imul_imm_with_flags_paired ty @ $I64 src1 (i8_from_i32 src2))
+      (asm_produce_flags (x64_imulq_rmi_sxb_raw (gpr_mem_64_for_ty ty src1) src2)))
+(rule 1 (x64_imul_imm_with_flags_paired ty @ $I16 src1 (i16_from_i32 src2))
+      (asm_produce_flags (x64_imulw_rmi_raw (gpr_mem_16_for_ty ty src1) (i16_cast_unsigned src2))))
+(rule 1 (x64_imul_imm_with_flags_paired ty @ $I32 src1 src2)
+      (asm_produce_flags (x64_imull_rmi_raw (gpr_mem_32_for_ty ty src1) (i32_cast_unsigned src2))))
+(rule 1 (x64_imul_imm_with_flags_paired ty @ $I64 src1 src2)
+      (asm_produce_flags (x64_imulq_rmi_sxl_raw (gpr_mem_64_for_ty ty src1) src2)))
+
+;; Compact signed checked-multiply forms. The constructor inputs remain
+;; `Value`s until after the constant/sinkable-load patterns have run:
+;; converting them to `GprMem` first would turn a constant into a
+;; constant-pool load and lose the immediate encoding. A sinkable lhs is
+;; commutative-swapped into the read-only r/m operand because the
+;; two-operand form destructive-updates its register multiplicand.
+(decl x64_smul_compact_with_flags_paired (Type Value Value) ProducesFlags)
+(rule 5 (x64_smul_compact_with_flags_paired ty x (i32_from_iconst k))
+      (x64_imul_imm_with_flags_paired ty x k))
+(rule 4 (x64_smul_compact_with_flags_paired ty c @ (i32_from_iconst k) x)
+      (x64_imul_imm_with_flags_paired ty x k))
+(rule 3 (x64_smul_compact_with_flags_paired ty x @ (sinkable_load _) y)
+      (x64_imul_lo_with_flags_paired ty y x))
+(rule 2 (x64_smul_compact_with_flags_paired ty x @ (i64_from_iconst _) y)
+      (x64_imul_lo_with_flags_paired ty y x))
+(rule 0 (x64_smul_compact_with_flags_paired ty x y)
+      (x64_imul_lo_with_flags_paired ty x y))
+
+(decl x64_smul_lo_with_flags_paired (Type Value Value) ProducesFlags)
+(rule 1 (x64_smul_lo_with_flags_paired ty x y)
+      (if-let true (pliron_x64_smul_imm))
+      (x64_smul_compact_with_flags_paired ty x y))
+(rule 0 (x64_smul_lo_with_flags_paired ty x y)
+      (x64_mul_lo_with_flags_paired ty true x y))
+
+;; The no-flags-consumer lowering only needs the low product. Keep the
+;; stock widening multiply as the explicit off/fallback shape because it
+;; returns two registers, unlike the compact forms.
+(decl x64_smul_compact (Type Value Value) Gpr)
+(rule 5 (x64_smul_compact ty x (i32_from_iconst k))
+      (x64_imul_imm ty x k))
+(rule 4 (x64_smul_compact ty c @ (i32_from_iconst k) x)
+      (x64_imul_imm ty x k))
+(rule 3 (x64_smul_compact ty x @ (sinkable_load _) y)
+      (x64_imul ty y x))
+(rule 2 (x64_smul_compact ty x @ (i64_from_iconst _) y)
+      (x64_imul ty y x))
+(rule 0 (x64_smul_compact ty x y)
+      (x64_imul ty x y))
+
+(decl x64_smul_lo_value_regs (Type Value Value) ValueRegs)
+(rule 1 (x64_smul_lo_value_regs ty x y)
+      (if-let true (pliron_x64_smul_imm))
+      (value_reg (x64_smul_compact ty x y)))
+(rule 0 (x64_smul_lo_value_regs ty x y)
+      (x64_mul ty true x y))
 
 ;; Get the invalid register as writable
 (decl writable_invalid_gpr () WritableGpr)
@@ -4182,7 +4268,7 @@
       (is_nonzero
        (is_second_result smul @ (smul_overflow _ x y @ (value_type (ty_int_ref_16_to_64 ty)))))
       (if-let (first_result prod_value) smul)
-      (let ((producer ProducesFlags (x64_mul_lo_with_flags_paired ty true x y)))
+      (let ((producer ProducesFlags (x64_smul_lo_with_flags_paired ty x y)))
         (CondResult.CC
          (produces_flags_opportunistic_def producer prod_value)
          (CC.O))))

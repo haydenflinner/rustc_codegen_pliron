@@ -692,6 +692,18 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
+    /// pliron: `PLIRON_X64_SMUL_IMM=0` restores the fixed-RAX/RDX
+    /// widening `imul` for checked signed multiplies. Default on; despite
+    /// the historical knob name this switches the whole compact
+    /// two/three-operand checked-`smul_overflow` lowering.
+    #[inline]
+    fn pliron_x64_smul_imm(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_SMUL_IMM").map_or(true, |v| v != "0")
+        });
+        *ON
+    }
+
     /// pliron: `PLIRON_X64_BITTAB=0` disables the `(bitmap >> x) & 1`
     /// -> `bt` fold in `is_nonzero_band`.
     #[inline]

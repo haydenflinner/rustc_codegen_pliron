@@ -3725,3 +3725,44 @@ entries and is not in this bug class.
     stdarch integer-to-float vector casts scalarize into eight lane extracts,
     scalar conversions, and inserts. Regression:
     `pliron-clif-opt/tests/widevec_lower.rs` (`cvt_s32_256`).
+
+86. x64 compact checked signed multiplication (`src/isa/x64/{inst.isle,lower.isle,lower/isle.rs}`,
+    `PLIRON_X64_SMUL_IMM`, default on with `=0` restoring the stock
+    widening form): i16/i32/i64 `smul_overflow` now uses the two-operand
+    `imul r, r/m` form for register/memory multipliers and the
+    three-operand `imul r, r/m, imm` form for representable signed
+    constants. Both forms write the same low product and set OF/CF on
+    exactly the same signed-overflow condition as the one-operand widening
+    `imul`, while avoiding its fixed RAX/RDX register constraints and dead
+    high-half definition. Constants not representable as the width's signed
+    immediate encoding (for i64, not sign-extensible from 32 bits) remain
+    in the read-only r/m operand. i8 still uses one-operand `imulb`, and
+    `umul_overflow` is unchanged because the compact forms' flags test
+    signed rather than unsigned overflow. Materialized overflow booleans
+    use `seto` as before, while a folded `brif` on the overflow result uses
+    the multiplication's flags directly with no redundant `seto`/`test`.
+    Regression: `pliron-clif-opt/tests/x64_checked_mul.rs` covers the
+    immediate-width selection, register and memory forms, folded branches,
+    i8 fallback, and runtime boundary overflow behavior.
+    Measured on big-vps in the eight-workload appbench workspace with the
+    companion imm8 encoding fix present in both sides: aggregate rlib
+    `.text` 4,485,618 -> 4,485,074 bytes (-544), linked binary `.text`
+    3,419,447 -> 3,419,143 bytes (-304), winnow rlib `.text` -92,
+    toml_edit -264, tiny-skia -70. `winnow::try_from_dec_int::<i64>`
+    shrinks 456 -> 418 bytes; stock LLVM's corresponding function is 330
+    bytes. All eight workloads produced bit-identical off/on checksums.
+
+87. x64 `lea`-to-`add` shrink immediate encoding (`src/isa/x64/inst/emit.rs`):
+    when emission intentionally shrinks a destructive `lea disp(base), base`
+    into `add base, disp`, choose the sign-extended imm8 encoding whenever the
+    displacement fits, as the ordinary integer add lowering already does. The
+    prior emission always used the imm32 form, costing four bytes per `addq
+    $1`-style loop pointer increment in indexed-parser code. The instruction
+    selection and semantics are unchanged; only the encoding width changes.
+    In the same appbench workspace this reduced linked binary `.text` from
+    3,438,039 to 3,419,447 bytes with checked-multiply compacting disabled
+    (-18,592), and from 3,437,815 to 3,419,143 bytes with it enabled
+    (-18,672). `winnow::try_from_dec_int::<i64>` shrank 464 -> 456 bytes
+    in the disabled-control build. Regression coverage is the destructive
+    cursor-increment encoding test in
+    `pliron-clif-opt/tests/x64_checked_mul.rs`.
