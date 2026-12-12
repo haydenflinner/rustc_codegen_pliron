@@ -872,6 +872,14 @@ pub const DEFAULT_ON: &[&str] = &[
 /// the same way `env_is` sees `DEFAULT_ON`. Kill switch for a cap is
 /// usually `=0` (off).
 pub const DEFAULT_VALUES: &[(&str, &str)] = &[
+    // Outside loops, dense EH/call-heavy free single-site merges may join
+    // frames up to 1600 IR ops. The old 3500-op ceiling pasted serde/toml
+    // sub-parsers into one large frame where downstream loop and error-path
+    // expansion multiplied; 1600 keeps sparse leaf/scanner inlines while
+    // blocking that parser-combinator shape. Native appbench: -17,495 B
+    // rlib .text across the measured crates, runtime/checksums neutral.
+    // `=0` restores the previous 3500-op ceiling.
+    ("PLIRON_INLINE_FREEFRAME", "1600"),
     // 2026-12-03: copy-side amplification of the movewhole access cap —
     // the other half of the per-entry ratio (copies x pieces vs accesses).
     // The strict loop-depth rule was conservative in one direction: it

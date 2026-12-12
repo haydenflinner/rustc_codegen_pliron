@@ -1510,7 +1510,7 @@ pub fn run(
                 // header untried, so the rescan unrolls what remains.
                 if peel_on
                     && WANT_PEEL.with(|c| c.replace(false))
-                    && run_peel(func, cfg, dt, la, lp, h, name, trip, peel_digit).is_some()
+                    && run_peel(func, cfg, dt, la, lp, h, name, trip, peel_digit, wasm).is_some()
                 {
                     PEELED.with(|s| s.borrow_mut().insert(h));
                     tried.remove(&h);
@@ -1540,7 +1540,7 @@ pub fn run(
                             continue;
                         }
                     }
-                    if run_peel(func, cfg, dt, la, lp, h, name, trip, peel_digit).is_some() {
+                    if run_peel(func, cfg, dt, la, lp, h, name, trip, peel_digit, wasm).is_some() {
                         if peel_mul_once {
                             peeled_mul = true;
                         }
@@ -4309,6 +4309,7 @@ fn run_peel(
     name: &str,
     trip: Option<u64>,
     peel_digit: bool,
+    wasm: bool,
 ) -> Option<()> {
     macro_rules! bail {
         ($why:expr) => {{
@@ -4362,11 +4363,18 @@ fn run_peel(
     // leave `from_str`'s digit loop half-unrolled plus a residual the
     // 8-digit word still executes.
     let mul10 = chain_mul10(func, &chain);
+    // Native: multiplication by ten is not a trip bound, so unknown-trip
+    // decimal-Horner loops stay rolled (`PLIRON_PEEL_MUL10=1` restores the
+    // old speculative peel). The speculative copies cost 13,646 B of
+    // appbench rlib .text (mostly winnow/toml integer instantiations) with
+    // no measured native runtime win. Wasm keeps the old default: the
+    // straight-line digit shape is a measured parse_only win there.
+    let mul10_bound = mul10 && (wasm || pliron_cfg::env_is("PLIRON_PEEL_MUL10", "1"));
     // The latch often isn't the trip test (a digit-validity `brif` sits
     // there), so `trip_cap` is None and the 12-inst cap stops at 4.
     // Eight copies cover `from_str`'s short words; a proved smaller
     // cap below still shrinks `k`.
-    let digit_full = peel_digit && mul10 && n_insts <= 40;
+    let digit_full = peel_digit && mul10_bound && n_insts <= 40;
     // A proved exact small trip count changes the profitability calculus:
     // peeling the whole bound deletes the residual loop rather than adding
     // straight-line copies ahead of one. Keep the ordinary 12-inst cap
@@ -4380,11 +4388,10 @@ fn run_peel(
     // residual loop. Measured: blind peeling adds +10-11% code size on syn,
     // kernels, and kernels-wasm (+4-5% on regex-syntax/regex-wasm) while
     // slowing Hashmap/Iterw/Sieve/Strwork; only bounded/exact-trip loops
-    // (`arrayvec`), `* 10` Horner digit loops (`parse_only`), and PGO-measured
-    // loops earn peeling back.
+    // (`arrayvec`) and PGO-measured loops earn peeling back by default.
     let blind_peel = pliron_cfg::env_is("PLIRON_PEEL_BLIND", "1");
     let has_bound = digit_full
-        || mul10
+        || mul10_bound
         || exact_full
         || trip_exact.is_some()
         || trip_cap.is_some_and(|m| m <= 8)
@@ -8335,7 +8342,7 @@ mod tests {
     }
 
     #[test]
-    fn peel_skips_unknown_trip_by_default_but_peels_mul10() {
+    fn peel_skips_unknown_trip_and_mul10_by_default() {
         // Unknown-trip non-mul10 loop: must not be blind-peeled by default.
         let mut sig = Signature::new(CallConv::Fast);
         sig.params.push(AbiParam::new(types::I64));
@@ -8377,12 +8384,13 @@ mod tests {
         let lp = la.loops().next().unwrap();
         let hdr = la.loop_header(lp);
         assert_eq!(
-            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "unknown_trip", None, false),
+            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "unknown_trip", None, false, false),
             None,
             "unknown-trip loop should not blind-peel when PLIRON_PEEL_BLIND is unset"
         );
 
-        // `* 10` Horner digit loop: still peeled even without a static trip bound.
+        // `* 10` Horner digit loop: multiplication by ten alone is not a
+        // trip bound, so the default profitability rule leaves it rolled too.
         let mut func2 = Function::with_name_signature(UserFuncName::user(0, 1), sig);
         let e2 = func2.dfg.make_block();
         let h2 = func2.dfg.make_block();
@@ -8420,9 +8428,16 @@ mod tests {
         let lp2 = la.loops().next().unwrap();
         let hdr2 = la.loop_header(lp2);
         assert_eq!(
-            run_peel(&mut func2, &cfg, &dt, &la, lp2, hdr2, "mul10", None, true),
+            run_peel(&mut func2, &cfg, &dt, &la, lp2, hdr2, "mul10", None, true, false),
+            None,
+            "Horner *10 loop should not peel by default without a trip bound"
+        );
+        // Wasm keeps the measured straight-line digit shape by default.
+        // The native probe above returned before mutating the function.
+        assert_eq!(
+            run_peel(&mut func2, &cfg, &dt, &la, lp2, hdr2, "mul10", None, true, true),
             Some(()),
-            "Horner *10 loop should still peel"
+            "Horner *10 loop should keep peeling on wasm"
         );
     }
 
@@ -8480,7 +8495,7 @@ mod tests {
         let lp = la.loops().next().unwrap();
         let hdr = la.loop_header(lp);
         assert_eq!(
-            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "preinc_d0", None, false),
+            run_peel(&mut func, &cfg, &dt, &la, lp, hdr, "preinc_d0", None, false, false),
             Some(()),
         );
         // Count stores reachable from entry (excluding dead original header `h`).
