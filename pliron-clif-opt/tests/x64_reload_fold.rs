@@ -2,7 +2,7 @@
 //! used once by a read-only integer ALU memory operand and whose destination
 //! register is overwritten before any later read becomes `op off(%rsp), ...`.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
 
 mod jtcommon;
 

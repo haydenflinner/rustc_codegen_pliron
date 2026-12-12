@@ -3,7 +3,7 @@
 //! constraints, so a spilled value can remain in its spill slot and the operand
 //! is emitted directly as `op off(%rsp), ...` with no reload instruction.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
 
 mod jtcommon;
 

@@ -55,8 +55,23 @@ PROFILE = os.environ.get("PLIRON_PROFILE", "debug")
 PROFILE_ARGS = [] if PROFILE == "debug" else ["--profile", PROFILE]
 CLIF_CHECK = os.path.join(ROOT, "target", PROFILE, "clif-check.exe" if WIN else "clif-check")
 # Bash for .sh legs: CreateProcess doesn't honor `#!/bin/sh`, so the
-# shell scripts need an explicit interpreter on Windows.
-BASH = shutil.which("bash") or shutil.which("sh")
+# shell scripts need an explicit interpreter on Windows. Prefer Git Bash
+# over the WSL System32\bash.exe stub (matching parity.py and ctime.py).
+def _git_bash():
+    if not WIN:
+        return shutil.which("bash") or shutil.which("sh")
+    for c in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+        shutil.which("bash"),
+        shutil.which("sh"),
+    ):
+        if c and os.path.isfile(c) and "system32" not in c.lower() and "windowsapps" not in c.lower():
+            return c
+    return shutil.which("bash") or shutil.which("sh")
+
+
+BASH = _git_bash()
 
 
 # test.sh stanzas the gate also runs under PLIRON_SM_POISON (`poison:*`).

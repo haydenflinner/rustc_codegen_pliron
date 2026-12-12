@@ -38,11 +38,26 @@ fn shape(file: &str, env: &[(&str, &str)]) -> (usize, usize) {
 
 #[test]
 fn search_loops_stay_rolled_in_a_small_function() {
+    // Under current defaults (`PLIRON_LOOPROT_ONCE=1`, `PLIRON_PEEL_BLIND=0`),
+    // `PLIRON_WASM_SMALLFN` still keeps the two byte-search loops completely
+    // unrotated (4 loads vs 6, fewer instructions).
     let (n0, l0) = shape("wasm_smallfn_memchr.clif", &[("PLIRON_WASM_SMALLFN", "0")]);
     let (n1, l1) = shape("wasm_smallfn_memchr.clif", &[]);
-    assert!(n1 * 2 < n0, "insts {n0} -> {n1}");
-    // Two byte loops and the two-word body: no peeled copies.
-    assert!(l1 <= 4 && l0 > 8, "loads {l0} -> {l1}");
+    assert!(n1 < n0, "insts {n0} -> {n1}");
+    assert!(l1 <= 4 && l0 > l1, "loads {l0} -> {l1}");
+
+    // With blind peeling and cascading loop rotation enabled, `PLIRON_WASM_SMALLFN`
+    // must still block the >2x instruction/load blowup.
+    let (p0, pl0) = shape(
+        "wasm_smallfn_memchr.clif",
+        &[("PLIRON_WASM_SMALLFN", "0"), ("PLIRON_PEEL_BLIND", "1"), ("PLIRON_LOOPROT_ONCE", "0")],
+    );
+    let (p1, pl1) = shape(
+        "wasm_smallfn_memchr.clif",
+        &[("PLIRON_PEEL_BLIND", "1"), ("PLIRON_LOOPROT_ONCE", "0")],
+    );
+    assert!(p1 * 2 < p0, "peel insts {p0} -> {p1}");
+    assert!(pl1 <= 4 && pl0 > 8, "peel loads {pl0} -> {pl1}");
 }
 
 #[test]
