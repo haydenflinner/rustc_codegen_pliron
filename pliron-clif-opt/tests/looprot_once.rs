@@ -62,8 +62,6 @@ fn flags() -> settings::Flags {
 
 #[test]
 fn rotation_does_not_cascade_into_first_iteration_copy() {
-    // Opt-in at this commit; the default flip is separate.
-    unsafe { std::env::set_var("PLIRON_LOOPROT_ONCE", "1") };
     // This test pins the default-on behavior; PLIRON_LOOPROT_ONCE=0 is the
     // kill switch.
     let mut f = cranelift_reader::parse_functions(DIGIT_LOOP)

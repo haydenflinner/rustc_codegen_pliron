@@ -383,11 +383,11 @@ fn peel_gt_rolls_a_loop_the_peel_cannot_cover() {
     unsafe { std::env::remove_var("PLIRON_PEEL_GT") };
     verify_function(&on, &flags()).unwrap_or_else(|e| panic!("{e}\n{}", on.display()));
     let n = muls(&on);
-    // 2 = looprot's first-trip copy + the rolled residual body. `1`
-    // would mean rotation itself was declined — it isn't.
+    // Looprot rotates the counted header once and shares the checked body,
+    // so the rolled loop has exactly one multiply.
     assert_eq!(
-        n, 2,
-        "PEEL_GT should leave the checked loop rolled (rotation copy + body), got {n}\n{}",
+        n, 1,
+        "PEEL_GT should leave the checked loop rolled with one shared body, got {n}\n{}",
         on.display()
     );
 }
