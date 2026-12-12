@@ -127,6 +127,13 @@ block0(v0: i64, v1: i64):
     return v4
 }";
 
+const CVT_S32_256: &str = "
+function %cvt(i32x8) -> f32x8 {
+block0(v0: i32x8):
+    v1 = fcvt_from_sint.f32x8 v0
+    return v1
+}";
+
 const BITSELECT_512: &str = "
 function %bs(i32x16, i32x16, i32x16) -> i32x16 {
 block0(v0: i32x16, v1: i32x16, v2: i32x16):
@@ -209,6 +216,13 @@ fn fold_load_256() {
             .count();
     assert!(has_wide_op(&code, &[0x58]), "no vaddps ymm: {code:02x?}");
     assert_eq!(loads, 1, "load did not fold into vaddps: {code:02x?}");
+}
+
+#[test]
+fn cvt_s32_256() {
+    // One AVX `vcvtdq2ps ymm` (opcode 0x5B), not eight scalar conversions.
+    let code = compile(256, CVT_S32_256);
+    assert!(has_wide_op(&code, &[0x5B]), "no vcvtdq2ps ymm: {code:02x?}");
 }
 
 #[test]

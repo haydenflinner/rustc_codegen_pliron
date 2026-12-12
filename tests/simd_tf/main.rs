@@ -187,6 +187,19 @@ mod x64 {
             ^ ox.iter().fold(0u64, |a, x| a.rotate_left(5) ^ x)
     }
 
+    // Signed packed int→float conversion. stdarch implements this as a
+    // generic `simd_cast` after transmuting the integer wrapper to `i32x8`;
+    // it must stay one packed conversion rather than scalar lane extracts.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avx2_convert_ops(d: [i32; 8]) -> u64 {
+        let vi = _mm256_loadu_si256(d.as_ptr() as *const __m256i);
+        let vf = _mm256_cvtepi32_ps(vi);
+        let mut out = [0f32; 8];
+        _mm256_storeu_ps(out.as_mut_ptr(), vf);
+        out.iter()
+            .fold(0u64, |h, x| h.rotate_left(9) ^ x.to_bits() as u64)
+    }
+
     // Must never inline avx2_ops into baseline caller.
     #[inline(never)]
     pub fn baseline_dispatch(run_avx2: bool, a: [u8; 32], m: [u8; 32], x: u64) -> u64 {
@@ -233,6 +246,10 @@ fn main() {
             let d = black_box([10u32, 20, 30, 40, 50, 60, 70, 80]);
             println!("{:016x}", unsafe { x64::avx2_float_spills(fa, fb) });
             println!("{:016x}", unsafe { x64::avx2_permute_ops(q, d) });
+            let di = black_box([
+                0i32, 1, -1, 16_777_216, 16_777_217, -16_777_217, i32::MAX, i32::MIN,
+            ]);
+            println!("{:016x}", unsafe { x64::avx2_convert_ops(di) });
         }
     }
 }

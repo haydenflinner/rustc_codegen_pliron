@@ -3718,3 +3718,10 @@ entries and is not in this bug class.
     by 2.2% (the largest measured dynamic improvement; most other workloads
     are instruction-count neutral). Regression:
     `pliron-clif-opt/tests/x64_runtime_perf.rs`.
+
+85. x64 AVX signed integer-vector conversion (`src/isa/x64/lower.isle`):
+    lower `fcvt_from_sint` on I32X8 directly to `vcvtdq2ps ymm`, matching the
+    existing I32X4 packed conversion one width up. Without the rule, AVX2
+    stdarch integer-to-float vector casts scalarize into eight lane extracts,
+    scalar conversions, and inserts. Regression:
+    `pliron-clif-opt/tests/widevec_lower.rs` (`cvt_s32_256`).

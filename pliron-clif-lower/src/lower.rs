@@ -2107,9 +2107,15 @@ fn collect_vec256(ctx: &Context, ty: TypeHandle, out: &mut FxHashSet<(TypeHandle
     }
 }
 
-fn avx2_wide_intrinsic_ok(n: &str) -> bool {
+fn avx2_wide_intrinsic_ok(n: &str, lane: u32) -> bool {
     if n.starts_with("pliron.vcmp.") || n.starts_with("pliron.vshuffle.") {
         return true;
+    }
+    // AVX2 has a direct signed i32x8 -> f32x8 convert. Wider integer lanes
+    // and unsigned lanes need multi-instruction sequences rather than this
+    // native widening fast path.
+    if n == "pliron.vfcvt_from_sint" {
+        return lane == 32;
     }
     if matches!(
         n,
@@ -2174,7 +2180,7 @@ fn avx2_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) ->
     }
     if let Some(c) = Operation::get_op::<CallIntrinsicOp>(op, ctx) {
         let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
-        return avx2_wide_intrinsic_ok(&n);
+        return avx2_wide_intrinsic_ok(&n, lane);
     }
     false
 }

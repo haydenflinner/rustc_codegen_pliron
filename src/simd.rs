@@ -1283,20 +1283,42 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             "cast" | "as" => {
                 let (_, to) = self.elem_of(ret_rty);
                 let et = self.element_type(ret);
-                // Native int vector truncated to half-width lanes (memchr's
-                // movemask: i16x8 -> i8x8): one native narrow, not lanes.
-                let src = self.val_ty(a(0));
+                // Native integer-vector -> float-vector conversion. Use the
+                // intrinsic argument's formal vector type rather than
+                // the type of the SSA value that happened to reach it. x86's
+                // `as_i32x8()`/`as_f32x8()` transmutes often leave the value
+                // typed as the integer stdarch wrapper (or as a memory ref):
+                // `_mm256_cvtepi32_ps` then fell through to eight scalar
+                // extracts/converts/inserts even though the operation is one
+                // packed convert. Loading the formal type is exact — it is
+                // the type the intrinsic was invoked on — and a same-width
+                // bitcast covers an immediate with the wrapper's lane order.
+                let src = self.immediate_backend_type(args[0].layout);
                 if !e.float && to.float && self.native_128(src) && self.native_128(ret) {
-                    let (fw, tw) = (self.elem_bits(self.element_type(src)), self.elem_bits(et));
+                    let (fw, tw) = (
+                        self.elem_bits(self.element_type(src)),
+                        self.float_width(et) as u32,
+                    );
                     if (fw == 32 && tw == 32) || (fw == 64 && tw == 64) {
-                        let intr = if e.signed {
-                            "pliron.vfcvt_from_sint"
-                        } else {
-                            "pliron.vfcvt_from_uint"
+                        let x = match args[0].val {
+                            OperandValue::Immediate(v) => Some(self.bitcast(v, src)),
+                            OperandValue::Ref(place) => {
+                                Some(self.load(src, place.llval, place.align))
+                            }
+                            _ => None,
                         };
-                        return Some(self.intrinsic(intr, ret, &[a(0)]));
+                        if let Some(x) = x {
+                            let intr = if e.signed {
+                                "pliron.vfcvt_from_sint"
+                            } else {
+                                "pliron.vfcvt_from_uint"
+                            };
+                            return Some(self.intrinsic(intr, ret, &[x]));
+                        }
                     }
                 }
+                // Native int vector truncated to half-width lanes (memchr's
+                // movemask: i16x8 -> i8x8): one native narrow, not lanes.
                 if !e.float
                     && !to.float
                     && self.aarch64()

@@ -1997,7 +1997,16 @@ fn run_inner(
     // capacity, so a corpus of store-free blocks costs no allocs.
     let mut insts_buf: Vec<Inst> = Vec::new();
     let mut stores_buf: Vec<StoreInfo> = Vec::new();
-    let mut changed = 0;
+    // Wide vector constants are often assembled as scalar stores and read
+    // back as one ymm/zmm load (tiny-skia's `cast([x; 8])` splats). The
+    // lanes reach one straight-line block only after mergechain, so this
+    // belongs to the post-mergechain store sweep; returning a nonzero count
+    // makes its caller run loadfwd+dse and the now-dead scalar stores drop out.
+    let mut changed = if !do_xpack && x64 && pliron_cfg::env_is("PLIRON_AVX2_YMM", "1") {
+        crate::vecsel::forward_wide_const_loads(func)
+    } else {
+        0
+    };
     let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
     for block in func.layout.blocks().collect::<Vec<_>>() {
         changed += try_block(

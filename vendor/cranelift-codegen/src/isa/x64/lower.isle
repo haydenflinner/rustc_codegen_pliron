@@ -4181,6 +4181,11 @@
 (rule 0 (lower (fcvt_from_sint _ a @ (value_type $I32X4)))
       (x64_cvtdq2ps a))
 
+;; PLIRON: AVX has the same packed signed conversion one vector width up.
+;; Without this rule the wide-vector legalizer scalarizes all eight lanes.
+(rule 0 (lower (fcvt_from_sint _ a @ (value_type $I32X8)))
+      (x64_vcvtdq2ps_y a))
+
 ;; Base case: decompose the i64x2 input into two scalar registers and convert
 ;; each of those into a float. Afterwards re-pack the two results into the final
 ;; destination.
