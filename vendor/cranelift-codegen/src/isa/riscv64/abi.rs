@@ -604,6 +604,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                 callee_pop_size: 0,
                 try_call_info: None,
                 patchable: false,
+                wide_vector_reg_args: false,
             }),
         });
         insts

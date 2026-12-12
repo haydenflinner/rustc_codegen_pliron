@@ -3607,3 +3607,56 @@ entries and is not in this bug class.
     instructions by -71/+17, and changed exact dynamic retired instructions
     and L1D reads by well under 0.1%, while adding allocator complexity and
     extra scan work. Regression: `pliron-clif-opt/tests/x64_anymem.rs`.
+
+82. x64 per-function wide-vector moves and AVX2 byte masks
+    (`src/lib.rs`, `src/isa/x64/inst/mod.rs`, `src/isa/x64/lower.isle`):
+    `WIDE_VECTOR_BITS` remains the process ceiling, but compilation can
+    install a thread-local width matching the widest vector value in the
+    function being compiled. Register-allocation moves, spills, reloads,
+    and spill-slot sizing therefore use ymm width only inside functions
+    that actually carry 256-bit CLIF values; baseline SSE2 callers in a
+    crate containing `#[target_feature(enable = "avx2")]` functions keep
+    xmm moves. Adds I8X32 `x86_pshufb` lowering through AVX2 `vpshufb`
+    and 256-bit `vhigh_bits` rules for i8x32/i32x8/i64x4/i16x16
+    (`vpmovmskb`/`vmovmskps`/`vmovmskpd`, with the i16 duplicate-bit
+    compression). `pliron-clif-lower` installs the width/vector-return
+    facts around `Context::compile`.
+
+81. x64 AVX ymm transition hygiene (`src/machinst/abi.rs`,
+    `src/isa/x64/{abi.rs,inst/emit.rs,inst/mod.rs,lower/isle.rs}`): functions
+    compiled with the per-function wide-vector ceiling emit `vzeroupper`
+    at the start of the epilogue, before any SSE callee-saved XMM restores,
+    except when the function returns a wide vector in a register (clearing
+    there would zero the result's upper half). Normal direct/indirect calls
+    and tail calls in such functions also emit `vzeroupper` before transfer,
+    conservatively protecting unknown baseline callees. `CallInfo` and x64
+    `ReturnCallInfo` record whether the call signature carries a wide vector
+    argument in a register; cleanup is suppressed there because it would
+    clobber the argument itself. On Windows, wide-vector functions treat
+    XMM6-15 as call-clobbered because the ABI preserves only their low 128
+    bits. The encoding itself is the custom zero-operand assembler form
+    documented in the assembler patch files.
+
+82. x64 AVX2 immediate 256-bit permutes (`src/isa/x64/lower.isle`):
+    lower the narrow `x86_vpalignr`, `x86_vperm2i128`, `x86_vpermq_imm`,
+    and `x86_vpshufd_imm` CLIF ops to their generated ymm assembler forms.
+    `pliron-clif-lower` recognizes constant lane-aligned byte shuffle masks
+    as one of these machine permutes where possible and otherwise falls
+    back to a memory/shuffle correctness floor, so unrecognized masks do
+    not force incorrect splitting or scalarization. Also complete the
+    256-bit fcmp condition matrix by composing OrderedNotEqual and
+    UnorderedOrEqual from the AVX comparison predicates. `x86_cvtt2dq`
+    also has an AVX2 F32X8->I32X8 rule using `vcvttps2dq ymm`, letting
+    tiny-skia/highp keep its truncating float-to-int conversions native.
+
+83. x64 wide extractlane-to-memory correctness (`src/isa/x64/lower.isle`):
+    the store-of-extractlane `pextr{b,w,d,q}` memory fusion is constrained to
+    lanes in the low 128-bit vector chunk. The fusion passes the lane
+    immediate directly to `pextr*`, whose lane field is only wide enough for
+    one xmm register; on a 256-bit vector the high bits are ignored by
+    hardware, so extracting lanes in the upper 128-bit half silently repeated
+    the low half. High-half lanes now fall through to the explicit
+    `vextractf128`/`vextractf32x4` wide extractlane lowering, which adjusts
+    both chunk and lane, while low-half lanes keep the single-store fusion.
+    Regression: `pliron-clif-opt/tests/x64_cisc_memop.rs` (fails without
+    this rule).

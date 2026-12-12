@@ -103,6 +103,31 @@ fn self_ref(func: &Function, id: FuncId) -> Option<FuncRef> {
     })
 }
 
+/// Follow no-op same-type bitcasts. rustc's primitive-type round trips
+/// leave chains like `bitcast.i64 (bitcast.i64 x)` around the returned
+/// accumulator until the egraph has rebuilt the branch shape; they do not
+/// change the integer value the accumulator recurrence is reasoning about.
+fn unbitcast(func: &Function, v: Value) -> Value {
+    let mut v = func.dfg.resolve_aliases(v);
+    loop {
+        let Some(i) = func.dfg.value_def(v).inst() else {
+            return v;
+        };
+        let InstructionData::LoadNoOffset {
+            opcode: Opcode::Bitcast,
+            arg,
+            ..
+        } = func.dfg.insts[i]
+        else {
+            return v;
+        };
+        if func.dfg.value_type(v) != func.dfg.value_type(arg) {
+            return v;
+        }
+        v = func.dfg.resolve_aliases(arg);
+    }
+}
+
 fn is_self_call(func: &Function, i: Inst, fr: FuncRef) -> bool {
     matches!(
         func.dfg.insts[i],
@@ -149,7 +174,7 @@ pub fn run(func: &mut Function, id: FuncId) -> usize {
         if func.dfg.insts[ri].opcode() != Opcode::Return || func.dfg.inst_args(ri).len() != 1 {
             continue;
         }
-        let rv = func.dfg.resolve_aliases(func.dfg.inst_args(ri)[0]);
+        let rv = unbitcast(func, func.dfg.inst_args(ri)[0]);
         let Some(bi) = func.dfg.value_def(rv).inst() else {
             continue;
         };

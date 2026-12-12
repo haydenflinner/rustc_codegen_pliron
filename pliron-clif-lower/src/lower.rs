@@ -21,7 +21,7 @@ use pliron::basic_block::BasicBlock;
 use pliron::builtin::op_interfaces::{BranchOpInterface, CallOpCallable, CallOpInterface};
 use pliron::context::{Context, Ptr};
 use pliron::linked_list::ContainsLinkedList;
-use pliron::op::op_cast;
+use pliron::op::{Op, op_cast};
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
@@ -1396,10 +1396,52 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
         cranelift_codegen::ra_set_explain(true);
     }
     let fn_isa = sh.fn_isa(j.target_features);
+    // PLIRON: regalloc-inserted vector moves use one width per function.
+    // Pick it from the optimized CLIF itself rather than the process-wide
+    // target-feature ceiling: an AVX2 runtime-dispatch callee may carry
+    // 256-bit values while its SSE2 callers in the same crate must keep
+    // xmm-sized moves/spills. The override is thread-local because CGU
+    // compilation is parallel.
+    let vec_move_bits = if sh.x64 {
+        let widest = clctx
+            .func
+            .dfg
+            .values()
+            .map(|v| clctx.func.dfg.value_type(v))
+            .filter(|t| t.is_vector())
+            .map(|t| t.bits())
+            .max()
+            .unwrap_or(0);
+        match widest {
+            0..=128 => 128,
+            129..=256 => 256,
+            _ => 512,
+        }
+    } else {
+        128
+    };
+    let wide_vec_ret = clctx
+        .func
+        .signature
+        .returns
+        .iter()
+        .any(|p| p.value_type.is_vector() && p.value_type.bits() > 128);
+    struct VecWidthGuard(Option<u32>, bool);
+    impl Drop for VecWidthGuard {
+        fn drop(&mut self) {
+            cranelift_codegen::pliron_set_thread_vector_width(self.0);
+            cranelift_codegen::pliron_set_thread_vector_ret(self.1);
+        }
+    }
     // r[impl clif.lower.vecretry]
     let mut vec_retry = 0;
     let defr = loop {
         let defr = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let old = cranelift_codegen::pliron_set_thread_vector_width(
+                sh.x64.then_some(vec_move_bits),
+            );
+            let old_ret = cranelift_codegen::pliron_set_thread_vector_ret(wide_vec_ret);
+            let _guard = VecWidthGuard(old, old_ret);
             clctx
                 .compile(fn_isa, &mut ControlPlane::default())
                 .map(|_| ())
@@ -2032,6 +2074,203 @@ fn finish_jobs(
     jobs
 }
 
+// PLIRON: conservative per-CGU planner for one-leaf 256-bit AVX2 vectors.
+//
+// Type leaves are a property of the pliron type, not of an individual
+// function, so a type may be widened only if every use of it in this CGU is
+// inside AVX2-enabled code. The scan additionally rejects vector types in
+// non-local/address-taken function signatures (their machine ABI may be
+// fixed outside this CGU) and operations without a known 256-bit x64
+// lowering. This is deliberately conservative: a missed type simply keeps
+// the old pair-of-xmm representation.
+fn avx2_lane_bits(ctx: &Context, e: TypeHandle) -> Option<u32> {
+    match classify(ctx, e) {
+        TyK::Int(w @ (8 | 16 | 32 | 64)) => Some(w),
+        TyK::F32 => Some(32),
+        TyK::F64 => Some(64),
+        _ => None,
+    }
+}
+
+fn collect_vec256(ctx: &Context, ty: TypeHandle, out: &mut FxHashSet<(TypeHandle, u64)>) {
+    match classify(ctx, ty) {
+        TyK::Vector(e, n) if crate::types::wide_avx2_candidate(ctx, e, n as u64) => {
+            out.insert((e, n as u64));
+        }
+        TyK::Array(e, _) => collect_vec256(ctx, e, out),
+        TyK::Struct(fs, _) => {
+            for f in fs {
+                collect_vec256(ctx, f, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn avx2_wide_intrinsic_ok(n: &str) -> bool {
+    if n.starts_with("pliron.vcmp.") || n.starts_with("pliron.vshuffle.") {
+        return true;
+    }
+    if matches!(
+        n,
+        "pliron.vbitselect"
+            | "pliron.vhigh_bits"
+            | "pliron.vfmin_x86"
+            | "pliron.vfmax_x86"
+            | "pliron.vpshufb"
+            | "pliron.vswizzle"
+            | "pliron.vcvtt_s32"
+            | "pliron.vsplat"
+            | "pliron.vshl"
+            | "pliron.vshr.u"
+            | "pliron.vshr.s"
+            | "pliron.vsadd_sat"
+            | "pliron.vuadd_sat"
+            | "pliron.vssub_sat"
+            | "pliron.vusub_sat"
+            | "pliron.vsmin"
+            | "pliron.vsmax"
+            | "pliron.vumin"
+            | "pliron.vumax"
+    ) {
+        return true;
+    }
+    [
+        "llvm.sqrt",
+        "llvm.fabs",
+        "llvm.floor",
+        "llvm.ceil",
+        "llvm.trunc",
+        "llvm.roundeven",
+        "llvm.minnum",
+        "llvm.maxnum",
+        "llvm.fma",
+        "llvm.fmuladd",
+    ]
+    .iter()
+    .any(|k| n == *k || n.strip_prefix(k).is_some_and(|r| r.starts_with('.')))
+}
+
+fn avx2_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) -> bool {
+    let id = Operation::get_opid(op, ctx);
+    macro_rules! any {
+        ($($t:ty),*) => { false $(|| id == <$t>::get_opid_static())* };
+    }
+    if any!(
+        LoadOp, StoreOp, FreezeOp, BrOp, CondBrOp, ReturnOp, ConstantOp, ZeroOp, PoisonOp,
+        UndefOp, ExtractValueOp, InsertValueOp, ExtractElementOp, InsertElementOp, BitcastOp,
+        SelectOp, AddOp, SubOp, AndOp, OrOp, XorOp, ICmpOp, FAddOp, FSubOp, FMulOp, FDivOp,
+        FNegOp, FCmpOp
+    ) {
+        return true;
+    }
+    let lane = avx2_lane_bits(ctx, key.0).unwrap_or(0);
+    // AVX2 has no byte-lane vector multiply or byte-lane vector shift.
+    if any!(MulOp) {
+        return matches!(lane, 16 | 32);
+    }
+    if any!(ShlOp, LShrOp, AShrOp) {
+        return matches!(lane, 16 | 32 | 64);
+    }
+    if let Some(c) = Operation::get_op::<CallIntrinsicOp>(op, ctx) {
+        let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
+        return avx2_wide_intrinsic_ok(&n);
+    }
+    false
+}
+
+fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::collections::HashSet<(TypeHandle, u64)> {
+    if isa.triple().architecture != target_lexicon::Architecture::X86_64
+        || !crate::env_is("PLIRON_AVX2_YMM", "1")
+    {
+        return Default::default();
+    }
+    let base_avx2 = isa
+        .isa_flags()
+        .iter()
+        .find(|f| f.name == "has_avx2")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let taken = address_taken(ctx, st);
+    let mut ok: std::collections::HashMap<(TypeHandle, u64), bool> = Default::default();
+    // Representation-equivalence edges. A bitcast (or a mixed-type vector
+    // operation) is valid only when all of its vector types choose the same
+    // leaf width; widening one side while another use narrows the other makes
+    // a width-mismatched CLIF bitcast. Union every key occurring together and
+    // apply the component-wide conjunction below.
+    let mut links: std::collections::HashMap<(TypeHandle, u64), Vec<(TypeHandle, u64)>> = Default::default();
+    fn note(
+        ctx: &Context,
+        ok: &mut std::collections::HashMap<(TypeHandle, u64), bool>,
+        ty: TypeHandle,
+        good: bool,
+    ) {
+        let mut keys = FxHashSet::default();
+        collect_vec256(ctx, ty, &mut keys);
+        for k in keys {
+            *ok.entry(k).or_insert(true) &= good;
+        }
+    }
+    for (name, f) in &st.funcs {
+        if !has_body(ctx, f.op) {
+            continue;
+        }
+        let avx2 = base_avx2 || f.target_features & crate::iropt::state::tf::AVX2 != 0;
+        // A vector in a signature crosses a machine ABI boundary. Permit it
+        // only for local AVX2 functions whose address cannot escape; the use
+        // scan below still rejects a baseline caller in this CGU.
+        if let TyK::Func(ret, args, _) = classify(ctx, f.ty) {
+            let sig_ok = avx2 && f.linkage == Linkage::Local && !taken.contains(name);
+            for t in args.into_iter().chain([ret]) {
+                note(ctx, &mut ok, t, sig_ok);
+            }
+        }
+        for r in f.op.deref(ctx).regions(ctx) {
+            for b in r.deref(ctx).iter(ctx) {
+                for op in b.deref(ctx).iter(ctx) {
+                    let o = op.deref(ctx);
+                    let tys: Vec<_> = o
+                        .operands(ctx)
+                        .chain(o.results(ctx))
+                        .map(|v| v.get_type(ctx))
+                        .collect();
+                    let mut keys = FxHashSet::default();
+                    for t in tys {
+                        collect_vec256(ctx, t, &mut keys);
+                    }
+                    let ks: Vec<_> = keys.iter().copied().collect();
+                    for &k in &ks {
+                        links.entry(k).or_default().extend(ks.iter().copied().filter(|&x| x != k));
+                        let good = avx2 && avx2_wide_op_ok(ctx, op, k);
+                        *ok.entry(k).or_insert(true) &= good;
+                    }
+                }
+            }
+        }
+    }
+    // Propagate each key's verdict across its representation-equivalence
+    // component with a small fixed-point scan (these components are tiny).
+    loop {
+        let mut changed = false;
+        for (k, ns) in &links {
+            if !ok.get(k).copied().unwrap_or(true) {
+                for n in ns {
+                    if let Some(g) = ok.get_mut(n).filter(|g| **g) {
+                        *g = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ok.into_iter()
+        .filter_map(|(k, good)| good.then_some(k))
+        .collect()
+}
+
 /// Declare and define every function and global of `ctx`'s module in `m`
 /// (an `ObjectModule`, a `JITModule`, ...).
 #[allow(clippy::too_many_arguments)]
@@ -2048,6 +2287,7 @@ pub fn lower_module<'a>(
 ) -> Lowered {
     let ctx: &Context = ctx_slot.get();
     VA_TRAMPS.with(|v| v.borrow_mut().clear());
+    crate::types::set_wide_avx2(scan_avx2_wide(ctx, st, isa));
     let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
     let cc = isa.default_call_conv();
     STRUCT_ARG_OK.store(
@@ -4157,6 +4397,15 @@ fn marker_can_step_over(func: &ir::Function, i: ir::Inst) -> bool {
 /// True when Cranelift's x86-64 ISLE lowers `shuffle(a, b, mask)` using pure
 /// baseline SSE2 instructions (`punpck*`, `pshufd`, `shufps`, `pshuflw`,
 /// `pshufhw`) without falling back to the `X86Pshufb` JIT libcall.
+fn shuffle256_mask(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64, "256-bit shuffle mask must be 32 bytes");
+    let mut mask = [0u8; 32];
+    for (i, slot) in mask.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    mask
+}
+
 fn sse2_native_shuffle(mask: &[u8; 16]) -> bool {
     let raw = u128::from_le_bytes(*mask);
     if matches!(
@@ -5877,6 +6126,63 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.ins().bitcast(t, mf, x)
     }
 
+    /// Reinterpret a leaf list from one type layout as another. Same-width
+    /// leaves are a plain bitcast; a wide/narrow split mismatch (one ymm leaf
+    /// versus two xmm leaves) cannot be a CLIF bitcast, so round-trip the
+    /// leaf bytes through a temporary slot. This is the correctness floor for
+    /// type-punned promoted allocas; the AVX2 planner avoids it on hot paths
+    /// by choosing one representation for the connected vector types.
+    fn convert_leaf_layout(
+        &mut self,
+        xs: Vals,
+        from: &[(u64, ClType)],
+        to: &[(u64, ClType)],
+    ) -> Vals {
+        if xs.len() == to.len()
+            && xs
+                .iter()
+                .zip(to.iter())
+                .all(|(x, t)| self.b.func.dfg.value_type(*x).bits() == t.1.bits())
+        {
+            return xs
+                .into_iter()
+                .zip(to.iter())
+                .map(|(x, t)| {
+                    if self.b.func.dfg.value_type(x) == t.1 {
+                        x
+                    } else {
+                        self.bitcast_to(t.1, x)
+                    }
+                })
+                .collect();
+        }
+        assert_eq!(
+            xs.len(),
+            from.len(),
+            "leaf value count does not match its source layout"
+        );
+        let end = |ls: &[(u64, ClType)]| {
+            ls.iter()
+                .map(|&(o, t)| o + t.bytes() as u64)
+                .max()
+                .unwrap_or(0)
+        };
+        let sz = end(from).max(end(to));
+        let slot = self.slot(sz.max(16), 16);
+        for (x, &(o, _)) in xs.iter().zip(from.iter()) {
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), *x, slot, o as i32);
+        }
+        to.iter()
+            .map(|&(o, t)| {
+                self.b
+                    .ins()
+                    .load(t, MemFlagsData::trusted(), slot, o as i32)
+            })
+            .collect()
+    }
+
     /// The native SIMD leaf type of `ty` and how many parts it splits into.
     fn native_leaf(&self, ty: TypeHandle) -> Option<(ClType, usize)> {
         match classify(self.ctx, ty) {
@@ -7271,30 +7577,31 @@ impl<'a, 'b> FnLower<'a, 'b> {
             self.set(op, r);
         } else if is!(AllocaOp) && self.vars.contains_key(&op.deref(ctx).get_result(ctx, 0)) {
         } else if is!(LoadOp) && self.vars.contains_key(&opnds[0]) {
-            let lv = self.ty_leaves(self.res_ty(op));
+            let lv = self.ty_leaves(self.res_ty(op)).clone();
+            let pv = self.ty_leaves(self.st.promoted[opnds[0]]).clone();
             let vars = self.vars[&opnds[0]].clone();
-            let r = vars
-                .into_iter()
-                .zip(lv.iter())
-                .map(|((var, vt), &(_, t))| {
-                    let x = self.b.use_var(var);
-                    if vt == t { x } else { self.bitcast_to(t, x) }
-                })
-                .collect();
+            let xs: Vals = vars.into_iter().map(|(var, _)| self.b.use_var(var)).collect();
+            let r = self.convert_leaf_layout(xs, &pv, &lv);
             self.set(op, r);
         } else if is!(StoreOp) && self.vars.contains_key(&opnds[1]) {
             let vs = self.get(opnds[0]);
             let vars = self.vars[&opnds[1]].clone();
+            let sl = self.ty_leaves(opnds[0].get_type(ctx)).clone();
+            let pv = self.ty_leaves(self.st.promoted[opnds[1]]).clone();
+            let vt: Vec<ClType> = vars.iter().map(|&(_, t)| t).collect();
+            let pl: Vec<(u64, ClType)> = pv
+                .iter()
+                .copied()
+                .zip(vt.iter().copied())
+                .map(|((o, _), t)| (o, t))
+                .collect();
+            let vs = self.convert_leaf_layout(vs, &sl, &pl);
             // `-g`: a promoted alloca's variables live in what it stores.
             let group = self.st.dbg.as_deref().filter(|d| d.values).and_then(|d| d.alloca_decls.get(&opnds[1]).copied());
             let lv = group.map(|_| self.ty_leaves(self.st.promoted[opnds[1]]));
             let mut labels = Vec::new();
-            for (k, (x, (var, vt))) in vs.into_iter().zip(vars).enumerate() {
-                let x = if self.b.func.dfg.value_type(x) == vt {
-                    x
-                } else {
-                    self.bitcast_to(vt, x)
-                };
+            for (k, (x, (var, _vt))) in vs.into_iter().zip(vars).enumerate() {
+                let x = x;
                 if let (Some(g), Some(lv)) = (group, &lv)
                     && let Some(&(o, t)) = lv.get(k)
                 {
@@ -7608,6 +7915,245 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.ins().band_imm_s(p, -(align as i64))
     }
 
+    /// Copy a static 32-byte two-source shuffle through memory. `ap` and
+    /// `bp` each point at one contiguous 32-byte input image. This is the
+    /// correctness floor for masks that none of the AVX2 immediate permute
+    /// patterns below recognize; recognized hot shapes never take this path.
+    fn shuffle256_memory(
+        &mut self,
+        ap: ir::Value,
+        bp: ir::Value,
+        mask: &[u8; 32],
+        rts: &[(u64, ClType)],
+    ) -> Vals {
+        let out = self.slot(32, 32);
+        for (j, &m) in mask.iter().enumerate() {
+            debug_assert!(m < 64, "256-bit shuffle byte index out of range");
+            let (base, off) = if m < 32 { (ap, m) } else { (bp, m - 32) };
+            let x = self
+                .b
+                .ins()
+                .load(clt::I8, MemFlagsData::trusted(), base, off as i32);
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), x, out, j as i32);
+        }
+        rts.iter()
+            .map(|&(o, t)| {
+                self.b
+                    .ins()
+                    .load(t, MemFlagsData::trusted(), out, o as i32)
+            })
+            .collect()
+    }
+
+    /// One native 256-bit immediate shuffle. Recognize the AVX2 forms that
+    /// matter in practice before falling back to a byte-accurate memory
+    /// implementation: `vperm2i128`, `vpermq`, lane-local `vpshufd`,
+    /// per-lane `vpalignr`, and one/two-source lane-local `vpshufb`.
+    fn vshuffle256(&mut self, hex: &str, a: &[ir::Value], rt: ClType) -> ir::Value {
+        let mut mask = shuffle256_mask(hex);
+        // One-source portable shuffles pass the same SSA vector twice. Use
+        // first-source numbering for them; this also exposes the vpermq and
+        // vpshufd patterns below.
+        if a[0] == a[1] {
+            for m in &mut mask {
+                if *m >= 32 {
+                    *m -= 32;
+                }
+            }
+        }
+        let finish = |s: &mut Self, t: ClType, x: ir::Value| {
+            if t == rt { x } else { s.bitcast_to(rt, x) }
+        };
+
+        // vperm2i128: each output 16-byte half is one complete 16-byte input
+        // half. Bits 0/1 select the low half and bits 4/5 the high half.
+        let halfsel = |h: usize| {
+            let base = mask[16 * h];
+            if base % 16 == 0
+                && base < 64
+                && (1..16).all(|k| mask[16 * h + k] == base + k as u8)
+            {
+                Some(base / 16)
+            } else {
+                None
+            }
+        };
+        if let (Some(lo), Some(hi)) = (halfsel(0), halfsel(1)) {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I64X4, a[0])
+            };
+            let y = if self.b.func.dfg.value_type(a[1]) == clt::I64X4 {
+                a[1]
+            } else {
+                self.bitcast_to(clt::I64X4, a[1])
+            };
+            let imm = lo | (hi << 4);
+            let r = self.b.ins().x86_vperm2i128(x, y, imm);
+            return finish(self, clt::I64X4, r);
+        }
+
+        // vpermq: an arbitrary qword permutation of one 256-bit input.
+        let mut qsels = [0u8; 4];
+        let is_permq = (0..4).all(|q| {
+            let base = mask[8 * q];
+            if base >= 32 || base % 8 != 0 {
+                return false;
+            }
+            if !(1..8).all(|k| mask[8 * q + k] == base + k as u8) {
+                return false;
+            }
+            qsels[q] = base / 8;
+            true
+        });
+        if is_permq {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I64X4, a[0])
+            };
+            let imm = qsels[0] | (qsels[1] << 2) | (qsels[2] << 4) | (qsels[3] << 6);
+            let r = self.b.ins().x86_vpermq_imm(x, imm);
+            return finish(self, clt::I64X4, r);
+        }
+
+        // vpshufd: the same four-dword permutation independently in each
+        // 128-bit half, sourced only from the first input.
+        let mut dsels = [u8::MAX; 4];
+        let is_pshufd = (0..8).all(|d| {
+            let base = mask[4 * d];
+            if base >= 32 || base % 4 != 0 {
+                return false;
+            }
+            if !(1..4).all(|k| mask[4 * d + k] == base + k as u8) {
+                return false;
+            }
+            let g = base / 4;
+            let (h, p) = (d / 4, d % 4);
+            if g / 4 != h as u8 {
+                return false;
+            }
+            let sel = g % 4;
+            if dsels[p] == u8::MAX {
+                dsels[p] = sel;
+                true
+            } else {
+                dsels[p] == sel
+            }
+        });
+        if is_pshufd {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I32X8 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I32X8, a[0])
+            };
+            let imm = dsels[0] | (dsels[1] << 2) | (dsels[2] << 4) | (dsels[3] << 6);
+            let r = self.b.ins().x86_vpshufd_imm(x, imm);
+            return finish(self, clt::I32X8, r);
+        }
+
+        let a8 = if self.b.func.dfg.value_type(a[0]) == clt::I8X32 {
+            a[0]
+        } else {
+            self.bitcast_to(clt::I8X32, a[0])
+        };
+        let b8 = if self.b.func.dfg.value_type(a[1]) == clt::I8X32 {
+            a[1]
+        } else {
+            self.bitcast_to(clt::I8X32, a[1])
+        };
+
+        // vpalignr: per 128-bit lane, output is low[imm..15] followed by
+        // high[0..imm-1]. Try both assignments of the shuffle sources to the
+        // low/high machine operands.
+        let fits_alignr = |low_is_a: bool, n: u8| {
+            (0..2).all(|h| {
+                (0..16).all(|j| {
+                    let pos = j + n as usize;
+                    let (src, off) = if pos < 16 {
+                        (low_is_a, pos)
+                    } else {
+                        (!low_is_a, pos - 16)
+                    };
+                    let base = if src { 0 } else { 32 } + 16 * h;
+                    mask[16 * h + j] as usize == base + off
+                })
+            })
+        };
+        let mut alignr = None;
+        'alignr: for low_is_a in [false, true] {
+            for n in 1..16u8 {
+                if fits_alignr(low_is_a, n) {
+                    alignr = Some((low_is_a, n));
+                    break 'alignr;
+                }
+            }
+        }
+        if let Some((low_is_a, n)) = alignr {
+            let (hi, lo) = if low_is_a { (b8, a8) } else { (a8, b8) };
+            let r = self.b.ins().x86_vpalignr(hi, lo, n);
+            return finish(self, clt::I8X32, r);
+        }
+
+        // Lane-local byte shuffle: each output 128-bit half reads only the
+        // corresponding half of either input. Two vpshufb invocations with
+        // high-bit-zeroing masks cover mixed two-source cases; a single one
+        // suffices when only one source is used.
+        let mut mask_a = [0x80u8; 32];
+        let mut mask_b = [0x80u8; 32];
+        let mut use_a = false;
+        let mut use_b = false;
+        let lane_local = (0..32).all(|j| {
+            let m = mask[j];
+            if m >= 64 || (m % 32) / 16 != (j / 16) as u8 {
+                return false;
+            }
+            if m < 32 {
+                mask_a[j] = m % 16;
+                use_a = true;
+            } else {
+                mask_b[j] = m % 16;
+                use_b = true;
+            }
+            true
+        });
+        if lane_local {
+            let shuf = |s: &mut Self, x: ir::Value, cm: &[u8; 32]| {
+                let c = s.b.func.dfg.constants.insert(cm.as_slice().into());
+                let cmv = s.b.ins().vconst(clt::I8X32, c);
+                s.b.ins().x86_pshufb(x, cmv)
+            };
+            let r = match (use_a, use_b) {
+                (true, false) => shuf(self, a8, &mask_a),
+                (false, true) => shuf(self, b8, &mask_b),
+                (true, true) => {
+                    let x = shuf(self, a8, &mask_a);
+                    let y = shuf(self, b8, &mask_b);
+                    self.b.ins().bor(x, y)
+                }
+                (false, false) => unreachable!(),
+            };
+            return finish(self, clt::I8X32, r);
+        }
+
+        // Correctness floor for a fully general cross-lane byte shuffle.
+        // This path is deliberately simple; the recognized shapes above cover
+        // the x86 intrinsic and common portable-SIMD forms.
+        let ta = self.b.func.dfg.value_type(a[0]);
+        let tb = self.b.func.dfg.value_type(a[1]);
+        let ap = self.slot(32, 32);
+        let bp = self.slot(32, 32);
+        self.b.ins().store(MemFlagsData::trusted(), a[0], ap, 0);
+        self.b.ins().store(MemFlagsData::trusted(), a[1], bp, 0);
+        debug_assert_eq!(ta.bytes(), 32);
+        debug_assert_eq!(tb.bytes(), 32);
+        let layout = [(0, rt)];
+        self.shuffle256_memory(ap, bp, &mask, &layout)[0]
+    }
+
     /// A `pliron.v*` op on vectors split into several native parts.
     fn split_vec_op(&mut self, op: Ptr<Operation>, name: &str, opnds: &[Value], k: usize) {
         let ops: Vec<Vals> = opnds.iter().map(|v| self.get(*v)).collect();
@@ -7616,6 +8162,50 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .map(|x| if x.len() == 1 { x[0] } else { x[j] })
                 .collect()
         };
+        if let Some(hex) = name.strip_prefix("pliron.vshuffle.") {
+            if hex.len() == 64 {
+                let mask = shuffle256_mask(hex);
+                let (ap, _) = self.spill_vec(opnds[0], &ops[0]);
+                let (bp, _) = self.spill_vec(opnds[1], &ops[1]);
+                let rts = self.ty_leaves(self.res_ty(op));
+                let r = self.shuffle256_memory(ap, bp, &mask, &rts);
+                return self.set(op, r);
+            }
+        }
+        if name == "pliron.vswizzle" {
+            // Cross-lane fallback when the type stayed split: perform the
+            // index math in memory. The wide path below is one vpermd/vpermps;
+            // this path is only the correctness floor for types another op
+            // made ineligible for ymm.
+            let data = &ops[0];
+            let idxv = &ops[1];
+            let (dp, es) = self.spill_vec(opnds[0], data);
+            let (ip, ies) = self.spill_vec(opnds[1], idxv);
+            let rts = self.ty_leaves(self.res_ty(op));
+            let rt0 = rts[0].1;
+            let et = rt0.lane_type();
+            let lanes_per_leaf = rt0.lane_count() as u64;
+            let lanes = lanes_per_leaf * rts.len() as u64;
+            assert!(lanes.is_power_of_two(), "vswizzle lane count must be a power of two");
+            let it = self.b.func.dfg.value_type(idxv[0]).lane_type();
+            let mut out = Vals::new();
+            for (leaf, &(_, rt)) in rts.iter().enumerate() {
+                let z = self.b.func.dfg.constants.insert(vec![0u8; rt.bytes() as usize].into());
+                let mut v = self.b.ins().vconst(rt, z);
+                for l in 0..rt.lane_count() as u64 {
+                    let j = leaf as u64 * lanes_per_leaf + l;
+                    let mut ix = self.b.ins().load(it, MemFlagsData::trusted(), ip, (j * ies) as i32);
+                    ix = self.b.ins().band_imm_u(ix, (lanes - 1) as i64);
+                    ix = self.resize(ix, self.tcfg.pointer_type(), false);
+                    let off = self.b.ins().imul_imm_s(ix, es as i64);
+                    let addr = self.b.ins().iadd(dp, off);
+                    let x = self.b.ins().load(et, MemFlagsData::trusted(), addr, 0);
+                    v = self.b.ins().insertlane(v, x, l as u8);
+                }
+                out.push(v);
+            }
+            return self.set(op, out);
+        }
         if name == "pliron.vhigh_bits" {
             let rt = self.ty_leaves(self.res_ty(op))[0].1;
             let mut acc: Option<ir::Value> = None;
@@ -7739,6 +8329,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vshr.s" => self.b.ins().sshr(a[0], a[1]),
             // Native x86 / portable SIMD ops mapped directly to Cranelift vector insts.
             "pliron.vpshufb" => self.b.ins().x86_pshufb(a[0], a[1]),
+            "pliron.vswizzle" => self.b.ins().vswizzle(a[0], a[1]),
             "pliron.vfmin_x86" => {
                 // Exact x86 minps/minpd semantics: returns y unless x < y.
                 // Matches Cranelift lower.isle rule `bitselect(bitcast(fcmp(lt, x, y)), x, y)`.
@@ -7756,6 +8347,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vfcvt_from_sint" => self.b.ins().fcvt_from_sint(rt, a[0]),
             "pliron.vfcvt_from_uint" => self.b.ins().fcvt_from_uint(rt, a[0]),
             n if let Some(hex) = n.strip_prefix("pliron.vshuffle.") => {
+                if hex.len() == 64 {
+                    return self.vshuffle256(hex, a, rt);
+                }
                 let mut mask = [0u8; 16];
                 for (i, slot) in mask.iter_mut().enumerate() {
                     *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();

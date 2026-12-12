@@ -2570,9 +2570,16 @@
 (rule (lower (fcmp _ (FloatCC.UnorderedOrLessThanOrEqual) a @ (value_type (ty_vec128 ty)) b))
       (x64_cmpp ty b a (FcmpImm.UnorderedOrGreaterThanOrEqual)))
 
-;; Some vector lowerings are simply not supported for certain codes:
-;; - FloatCC::OrderedNotEqual
-;; - FloatCC::UnorderedOrEqual
+;; PLIRON: the two predicates without a single SSE imm encoding are exact
+;; boolean combinations of the encoded forms.
+(rule (lower (fcmp _ (FloatCC.OrderedNotEqual) a @ (value_type (ty_vec128 ty)) b))
+      (let ((ne Xmm (x64_cmpp ty a b (FcmpImm.NotEqual)))
+            (ord Xmm (x64_cmpp ty a b (FcmpImm.Ordered))))
+        (x64_pand ne ord)))
+(rule (lower (fcmp _ (FloatCC.UnorderedOrEqual) a @ (value_type (ty_vec128 ty)) b))
+      (let ((un Xmm (x64_cmpp ty a b (FcmpImm.Unordered)))
+            (eq Xmm (x64_cmpp ty a b (FcmpImm.Equal))))
+        (x64_por un eq)))
 
 ;;;; Rules for `select` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -3694,31 +3701,35 @@
       (side_effect
        (x64_movsd_store (to_amode flags address offset) value)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I8 value (u8_from_uimm8 n))
+                    (extractlane $I8 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrb_store (to_amode flags address offset) value n)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I16 value (u8_from_uimm8 n))
+                    (extractlane $I16 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrw_store (to_amode flags address offset) value n)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I32 value (u8_from_uimm8 n))
+                    (extractlane $I32 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrd_store (to_amode flags address offset) value n)))
 (rule 2 (lower (store (little_or_native_endian flags)
-                    (extractlane $I64 value (u8_from_uimm8 n))
+                    (extractlane $I64 value @ (value_type ty) (u8_from_uimm8 n))
                     address
                     offset))
       (if-let true (has_sse41))
+      (if-let true (lane_in_low128 ty n))
       (side_effect
        (x64_pextrq_store (to_amode flags address offset) value n)))
 
@@ -4477,6 +4488,11 @@
 
 (rule (lower (x86_cvtt2dq $I32X4 val @ (value_type $F32X4)))
       (x64_cvttps2dq val))
+
+;; PLIRON: native AVX 256-bit packed truncation conversion.
+(rule 6 (lower (x86_cvtt2dq $I32X8 val @ (value_type $F32X8)))
+      (if-let true (use_avx2))
+      (x64_vcvttps2dq_y val))
 
 ;; Rules for `iadd_pairwise` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -5307,9 +5323,29 @@
 
 ;; Rules for `x86_pshufb` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule (lower (x86_pshufb _ src mask))
+(rule (lower (x86_pshufb $I8X16 src mask))
       (if-let true (has_ssse3))
       (x64_pshufb src mask))
+
+(rule (lower (x86_pshufb $I8X32 src mask))
+      (if-let true (use_avx2))
+      (x64_vpshufb_y src mask))
+
+;; PLIRON: immediate AVX2 cross-lane/128-bit-lane permutes. The first
+;; vpalignr input is the high half of each per-lane concatenation, matching
+;; the machine operand order and the CLIF opcode's documentation.
+(rule (lower (x86_vpalignr $I8X32 hi lo (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vpalignr_yi hi lo imm))
+(rule (lower (x86_vperm2i128 $I64X4 x y (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vperm2i128_yi x y imm))
+(rule (lower (x86_vpermq_imm $I64X4 x (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vpermq_yi x imm))
+(rule (lower (x86_vpshufd_imm $I32X8 x (u8_from_uimm8 imm)))
+      (if-let true (use_avx2))
+      (x64_vpshufd_yi x imm))
 
 ;; A helper function to generate either the `pshufb` instruction or a libcall to
 ;; the `X86Pshufb` libcall. Note that the libcall is not exactly the most
@@ -5731,11 +5767,23 @@
 (rule (lower (vhigh_bits _ val @ (value_type (multi_lane 8 16))))
       (x64_pmovmskb val))
 
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 8 32))))
+      (if-let true (use_avx2))
+      (x64_vpmovmskb_y val))
+
 (rule (lower (vhigh_bits _ val @ (value_type (multi_lane 32 4))))
       (x64_movmskps val))
 
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 32 8))))
+      (if-let true (has_avx))
+      (x64_vmovmskps_y val))
+
 (rule (lower (vhigh_bits _ val @ (value_type (multi_lane 64 2))))
       (x64_movmskpd val))
+
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 64 4))))
+      (if-let true (has_avx))
+      (x64_vmovmskpd_y val))
 
 ;; There is no x86 instruction for extracting the high bit of 16-bit lanes so
 ;; here we:
@@ -5748,6 +5796,17 @@
             (tmp Xmm (x64_packsswb src src))
             (tmp Gpr (x64_pmovmskb tmp)))
         (x64_shrq_mi tmp 8)))
+
+;; Same trick at 256 bits, but AVX2 packs within each 128-bit half:
+;; the desired bits are positions 8..15 and 16..23 of the duplicated mask.
+(rule (lower (vhigh_bits _ val @ (value_type (multi_lane 16 16))))
+      (if-let true (use_avx2))
+      (let ((src Xmm val)
+            (tmp Xmm (x64_vpacksswb_y src src))
+            (tmp Gpr (x64_vpmovmskb_y tmp))
+            (lo Gpr (x64_and $I64 (x64_shrq_mi tmp 8) (RegMemImm.Imm 0xff)))
+            (hi Gpr (x64_and $I64 (x64_shrq_mi tmp 16) (RegMemImm.Imm 0xff))))
+        (x64_or $I64 lo (x64_shlq_mi hi 8))))
 
 ;; Rules for `iconcat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -6438,6 +6497,14 @@
 (rule (x64_fcmp_256 (FloatCC.Unordered) ty a b) (x64_vcmpp_256 ty a b (FcmpImm.Unordered)))
 (rule (x64_fcmp_256 (FloatCC.UnorderedOrGreaterThan) ty a b) (x64_vcmpp_256 ty a b (FcmpImm.UnorderedOrGreaterThan)))
 (rule (x64_fcmp_256 (FloatCC.UnorderedOrGreaterThanOrEqual) ty a b) (x64_vcmpp_256 ty a b (FcmpImm.UnorderedOrGreaterThanOrEqual)))
+(rule (x64_fcmp_256 (FloatCC.OrderedNotEqual) ty a b)
+      (let ((ne Xmm (x64_vcmpp_256 ty a b (FcmpImm.NotEqual)))
+            (ord Xmm (x64_vcmpp_256 ty a b (FcmpImm.Ordered))))
+        (x64_vpand_y ne (xmm_to_xmm_mem_256 ord))))
+(rule (x64_fcmp_256 (FloatCC.UnorderedOrEqual) ty a b)
+      (let ((un Xmm (x64_vcmpp_256 ty a b (FcmpImm.Unordered)))
+            (eq Xmm (x64_vcmpp_256 ty a b (FcmpImm.Equal))))
+        (x64_vpor_y un (xmm_to_xmm_mem_256 eq))))
 (rule (x64_fcmp_256 (FloatCC.GreaterThan) ty a b) (x64_vcmpp_256 ty (x64_vmovups_ya b) (xmm_to_xmm_mem_256 a) (FcmpImm.LessThan)))
 (rule (x64_fcmp_256 (FloatCC.GreaterThanOrEqual) ty a b) (x64_vcmpp_256 ty (x64_vmovups_ya b) (xmm_to_xmm_mem_256 a) (FcmpImm.LessThanOrEqual)))
 (rule (x64_fcmp_256 (FloatCC.UnorderedOrLessThan) ty a b) (x64_vcmpp_256 ty (x64_vmovups_ya b) (xmm_to_xmm_mem_256 a) (FcmpImm.UnorderedOrGreaterThan)))
@@ -6577,6 +6644,8 @@
 (extern constructor wide_lane_chunk128 wide_lane_chunk128)
 (decl pure wide_lane_sub128 (Type u8) u8)
 (extern constructor wide_lane_sub128 wide_lane_sub128)
+(decl pure lane_in_low128 (Type u8) bool)
+(extern constructor lane_in_low128 lane_in_low128)
 
 ;; ---- extractlane ----
 (rule 2 (lower (extractlane _ val @ (value_type $I8X32) (u8_from_uimm8 lane)))

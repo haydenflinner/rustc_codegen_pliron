@@ -1,6 +1,13 @@
 pub mod encode {
     use crate::{CodeSink, inst};
 
+    /// `VZEROUPPER` — fixed `C5 F8 77` encoding (VEX.128.0F 77).
+    pub fn vzeroupper_zo(_: &inst::vzeroupper_zo, buf: &mut impl CodeSink) {
+        buf.put1(0xc5);
+        buf.put1(0xf8);
+        buf.put1(0x77);
+    }
+
     /// `NOP`
     pub fn nop_1b(_: &inst::nop_1b, buf: &mut impl CodeSink) {
         buf.put1(0x90);

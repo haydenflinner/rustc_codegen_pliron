@@ -453,6 +453,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             tmp: self.lower_ctx.temp_writable_gpr(),
             new_stack_arg_size,
             pliron_clobbers,
+            wide_vector_reg_args: crate::machinst::sig_has_wide_vector_reg_args(
+                self.lower_ctx.sigs(),
+                sig,
+            ),
         })
     }
 
@@ -473,6 +477,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             tmp: self.lower_ctx.temp_writable_gpr(),
             new_stack_arg_size,
             pliron_clobbers: None,
+            wide_vector_reg_args: crate::machinst::sig_has_wide_vector_reg_args(
+                self.lower_ctx.sigs(),
+                sig,
+            ),
         })
     }
 
@@ -1723,6 +1731,13 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
 
     fn wide_lane_sub128(&mut self, ty: Type, lane: u8) -> u8 {
         lane % (16 / (ty.lane_bits() / 8) as u8)
+    }
+
+    /// PLIRON: whether `lane` lies in the low 128-bit chunk of `ty`.
+    /// `pextr*` store fusion may use that lane number directly; lanes in
+    /// higher chunks need an explicit wide-chunk extract first.
+    fn lane_in_low128(&mut self, ty: Type, lane: u8) -> bool {
+        lane < 16 / (ty.lane_bits() / 8) as u8
     }
 
     fn type_register_class(&mut self, ty: Type) -> Option<RegisterClass> {

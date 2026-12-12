@@ -303,3 +303,82 @@ fn exact_narrow_load_masked_test_uses_raw_memory_immediate() {
         }
     }
 }
+
+fn asm_avx2(clif: &str) -> String {
+    let mut b = settings::builder();
+    b.set("opt_level", "speed").unwrap();
+    let flags = settings::Flags::new(b);
+    let mut isa_b = cranelift_codegen::isa::lookup_by_name("x86_64").unwrap();
+    isa_b.enable("has_sse41").unwrap();
+    isa_b.enable("has_avx").unwrap();
+    isa_b.enable("has_avx2").unwrap();
+    let isa = isa_b.finish(flags).unwrap();
+    let f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.set_disasm(true);
+    cranelift_codegen::pliron_set_thread_vector_width(Some(256));
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    cranelift_codegen::pliron_set_thread_vector_width(None);
+    ctx.compiled_code().unwrap().vcode.clone().unwrap()
+}
+
+/// A wide-vector lane extracted straight to memory must first extract the
+/// containing 128-bit chunk. The narrow store fusion must not pass the
+/// original lane number to `pextr*`: x86 ignores its high bits, which used to
+/// make lanes 16..31 repeat lanes 0..15 for `i8x32`.
+#[test]
+fn wide_extractlane_store_uses_high_128_chunk() {
+    for (vec_ty, lane, extr) in [
+        ("i8x32", 16, "vpextrb $0x0"),
+        ("i16x16", 8, "vpextrw $0x0"),
+        ("i32x8", 4, "vpextrd $0x0"),
+        ("i64x4", 2, "vpextrq $0x0"),
+    ] {
+        let clif = format!(
+            "function %f(i64, i64) {{
+block0(v0: i64, v1: i64):
+    v2 = load.i64x4 notrap v0
+    v20 = bitcast.{vec_ty} little v2
+    v3 = extractlane v20, {lane}
+    store notrap v3, v1+{lane}
+    return
+}}"
+        );
+        let a = asm_avx2(&clif);
+        assert!(
+            a.contains("vextractf128 $0x1"),
+            "{vec_ty} lane {lane}: missing high-half extraction\n{a}"
+        );
+        assert!(
+            a.lines().any(|l| l.trim_start().starts_with(extr)),
+            "{vec_ty} lane {lane}: chunk-local lane was not used\n{a}"
+        );
+        assert!(
+            !a.contains(&format!("${lane:#x}")),
+            "{vec_ty} lane {lane}: original out-of-range lane reached pextr\n{a}"
+        );
+    }
+}
+
+/// Low-half lanes in a wide vector are already in the low xmm half, so the
+/// memory fusion remains a single `pextr*` there; only high-half lanes need
+/// the explicit chunk extraction.
+#[test]
+fn wide_extractlane_store_keeps_low_half_fused() {
+    let clif = "function %f(i64, i64) {
+block0(v0: i64, v1: i64):
+    v2 = load.i64x4 notrap v0
+    v20 = bitcast.i8x32 little v2
+    v3 = extractlane v20, 15
+    store notrap v3, v1+15
+    return
+}";
+    let a = asm_avx2(clif);
+    assert!(
+        a.lines().any(|l| l.trim_start().starts_with("vpextrb $0xf,")),
+        "low-half lane was not kept fused
+{a}"
+    );
+    assert!(!a.contains("vextractf128"), "low half was re-extracted
+{a}");
+}

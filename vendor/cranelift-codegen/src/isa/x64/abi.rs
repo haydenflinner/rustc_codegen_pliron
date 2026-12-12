@@ -655,6 +655,22 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         insts
     }
 
+    fn gen_pre_epilogue(
+        _call_conv: isa::CallConv,
+        isa_flags: &x64_settings::Flags,
+    ) -> SmallInstVec<Self::I> {
+        if isa_flags.has_avx()
+            && super::inst::wide_vector_bits() >= 256
+            && !crate::pliron_thread_vector_ret()
+        {
+            smallvec![Inst::External {
+                inst: asm::inst::vzeroupper_zo::new().into(),
+            }]
+        } else {
+            smallvec![]
+        }
+    }
+
     fn gen_return(
         call_conv: CallConv,
         _isa_flags: &x64_settings::Flags,
@@ -1039,6 +1055,7 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             caller_conv: call_conv,
             try_call_info: None,
             patchable: false,
+            wide_vector_reg_args: false,
         })));
         insts
     }
@@ -1096,8 +1113,17 @@ impl ABIMachineSpec for X64ABIMachineSpec {
             // `__except` contract), so the edge clobbers what a normal call
             // does. `ALL_CLOBBERS` would make every such function save all
             // of rbx..r15 and xmm6-15.
+            // PLIRON: Windows callee-saved XMM6-15 preserve only their low
+            // 128 bits. In a function carrying 256-bit values those registers
+            // cannot hold a live wide value across a call, so use the SysV
+            // vector clobber set (all XMMs) for the call. Narrow functions
+            // keep the normal Windows set.
+            (isa::CallConv::WindowsFastcall, true)
+                if super::inst::wide_vector_bits() >= 256 => SYSV_CLOBBERS,
             (isa::CallConv::WindowsFastcall, true) => WINDOWS_CLOBBERS,
             (isa::CallConv::SystemV, _) => SYSV_CLOBBERS,
+            (isa::CallConv::WindowsFastcall, false)
+                if super::inst::wide_vector_bits() >= 256 => SYSV_CLOBBERS,
             (isa::CallConv::WindowsFastcall, false) => WINDOWS_CLOBBERS,
             (isa::CallConv::PreserveAll, _) => NO_CLOBBERS,
             (_, false) => SYSV_CLOBBERS,

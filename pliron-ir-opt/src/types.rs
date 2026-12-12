@@ -310,12 +310,48 @@ pub static WIDE_F32_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 thread_local! {
     static WIDE_F32: std::cell::RefCell<std::collections::HashSet<(TypeHandle, u64)>> =
         Default::default();
+    /// 256-bit vector types proven local to AVX2 functions in this CGU.
+    /// Keyed like `WIDE_F32` because CGU lowering is parallel and type
+    /// interning is per-context/thread.
+    static WIDE_AVX2: std::cell::RefCell<std::collections::HashSet<(TypeHandle, u64)>> =
+        Default::default();
 }
 
 /// `<n x f32>` types (element, count) whose leaves are ymm/zmm vectors; the
 /// caller guarantees every op on them has a wide Cranelift lowering.
 pub fn set_wide_f32(types: std::collections::HashSet<(TypeHandle, u64)>) {
     WIDE_F32.with(|w| *w.borrow_mut() = types);
+}
+
+/// `<n x e>` vector types whose leaves are one 256-bit AVX2 value. The
+/// lowering scan installs this only after proving the type is never used
+/// by a function lacking AVX2 and never crosses an uncertain ABI boundary.
+pub fn set_wide_avx2(types: std::collections::HashSet<(TypeHandle, u64)>) {
+    WIDE_AVX2.with(|w| *w.borrow_mut() = types);
+}
+
+/// Whether `<n x e>` is one of the lane shapes AVX2 can hold in one ymm.
+pub fn wide_avx2_candidate(ctx: &Context, e: TypeHandle, n: u64) -> bool {
+    let lane = match classify(ctx, e) {
+        TyK::Int(w @ (8 | 16 | 32 | 64)) => w as u64,
+        TyK::F32 => 32,
+        TyK::F64 => 64,
+        _ => return false,
+    };
+    lane * n == 256
+}
+
+fn wide_avx2_parts(ctx: &Context, e: TypeHandle, n: u64) -> Option<(ClType, u64)> {
+    if !wide_avx2_candidate(ctx, e, n) || !WIDE_AVX2.with(|w| w.borrow().contains(&(e, n))) {
+        return None;
+    }
+    let lane = match classify(ctx, e) {
+        TyK::Int(w @ (8 | 16 | 32 | 64)) => ClType::int(w as u16)?,
+        TyK::F32 => clt::F32,
+        TyK::F64 => clt::F64,
+        _ => return None,
+    };
+    Some((lane.by(n as u32)?, 1))
 }
 
 /// Whether `<n x e>` could use wide leaves (before eligibility is known).
@@ -349,10 +385,14 @@ fn wide_f32_parts(ctx: &Context, e: TypeHandle, n: u64) -> Option<(ClType, u64)>
         })
 }
 
-/// Native SIMD parts of a vector: one 128-bit value, or two halves for 256-bit
-/// (Cranelift x64 has no 256-bit vectors; memchr's AVX2 path uses them).
+/// Native SIMD parts of a vector: one native-width value where a lane shape
+/// is available, or several 128-bit parts when the wide planner did not
+/// prove a 256-bit value safe for this CGU.
 pub fn vec_parts(ctx: &Context, e: TypeHandle, n: u64) -> Option<(ClType, u64)> {
     if let Some(p) = wide_f32_parts(ctx, e, n) {
+        return Some(p);
+    }
+    if let Some(p) = wide_avx2_parts(ctx, e, n) {
         return Some(p);
     }
     if let Some(t) = native_vec(ctx, e, n) {

@@ -2958,15 +2958,23 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     p.clctx.compute_cfg();
     p.clctx.compute_domtree();
     let flags = p.isa.flags().clone();
-    if !p.target.own_isa() {
-        p.clctx.eliminate_unreachable_code(&flags).unwrap();
-        p.clctx.compute_cfg();
-        p.clctx.compute_domtree();
+    let eu = if !p.target.own_isa() {
+        p.clctx.eliminate_unreachable_code(&flags)
     } else {
-        p.clctx.eliminate_unreachable_code(p.isa).unwrap();
-        p.clctx.compute_cfg();
-        p.clctx.compute_domtree();
-    }
+        p.clctx.eliminate_unreachable_code(p.isa)
+    };
+    eu.unwrap_or_else(|e| {
+        let detail = match &e {
+            cranelift_codegen::CodegenError::Verifier(errs) => {
+                cranelift_codegen::print_errors::pretty_verifier_error(&p.clctx.func, None, errs.clone())
+            }
+            _ => format!("{e}
+{}", p.clctx.func.display()),
+        };
+        panic!("pre-egraph cleanup broke `{}`: {detail}", p.fname)
+    });
+    p.clctx.compute_cfg();
+    p.clctx.compute_domtree();
     let r = if !p.target.own_isa() {
         p.clctx.egraph_pass(&flags, &mut cp)
     } else {
@@ -5777,6 +5785,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             run: s_egraph,
             site: std::sync::OnceLock::new(),
         },
+        // The first tailrec visit predates loadfwd/slotprom/egraph, which
+        // expose the direct recursive-arm return by merging the base-case
+        // join and leave only no-op bitcasts around the accumulator.
+        step("tailrec2", "tailrec", Gate::Flag(FlagId::Tailrec), s_tailrec).needs(shape::CALL),
         // Trips that loadfwd/egraph just made constant (`s_unroll2`).
         Step {
             name: "unroll2",
