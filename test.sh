@@ -2087,6 +2087,29 @@ t_smallmem() {
   [[ "$c264_on" -ge 1 ]] || { echo "smallmem: knob-on cp264 lost its mem* call" >&2; return 1; }
 }
 
+# r[verify lower.memcmpfast]
+t_memfastcmp() {
+  # Constant-length memcmp/bcmp up to 16B lower inline. Output pins every
+  # length, every differing byte position and both orderings against stock;
+  # PLIRON_MEMFAST=0 is the correctness control. Shape: n=3/16 have no
+  # libc memcmp reference by default, n=17 keeps one.
+  local pin
+  rustc --edition 2021 -O tests/memfastcmp/main.rs -o $out/memfastcmp-stock$exe || return 1
+  pin=$($out/memfastcmp-stock$exe) || return 1
+  PLIRON_MEMFAST=0 rustc $BE --edition 2021 -O tests/memfastcmp/main.rs -o $out/memfastcmp0$exe &&
+      [[ "$($out/memfastcmp0$exe)" == "$pin" ]] || return 1
+  rustc $BE --edition 2021 -O tests/memfastcmp/main.rs -o $out/memfastcmp1$exe &&
+      [[ "$($out/memfastcmp1$exe)" == "$pin" ]] || { echo "memfastcmp: output differs" >&2; return 1; }
+  [[ -x "$llvmod" ]] || { echo "memfastcmp: no llvm-objdump, shape legs skipped" >&2; return 0; }
+  rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/memfastcmp/main.rs -o $out/memfastcmp1.o 2>/dev/null || return 1
+  local c3 c16 c17
+  c3=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast3>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  c16=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast16>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  c17=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast17>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  [[ "$c3" -eq 0 && "$c16" -eq 0 ]] || { echo "memfastcmp: short probes still reference memcmp ($c3/$c16)" >&2; return 1; }
+  [[ "$c17" -ge 1 ]] || { echo "memfastcmp: n=17 lost its memcmp call" >&2; return 1; }
+}
+
 # r[verify iropt.ipo.willreturn]
 t_willret() {
   # willreturn must deny loops and recursion (Rust has no forward-progress
@@ -2482,6 +2505,7 @@ want retattr && t_retattr
 want willret && t_willret
 want constcopy && t_constcopy
 want smallmem && t_smallmem
+want memfastcmp && t_memfastcmp
 want shift128k && t_shift128k
 want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2

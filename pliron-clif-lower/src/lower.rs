@@ -8917,6 +8917,20 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             return;
         }
+        // Short constant-length memcmp/bcmp: inline word compares instead of
+        // libc. Rust slice equality emits these through `core::intrinsics::
+        // compare_bytes`; keyword and short-literal checks otherwise pay a
+        // symbol call (and its register-save traffic) for a handful of bytes.
+        if let CallOpCallable::Direct(id) = call.callee(ctx)
+            && let Some(sym) = self.st.ident_to_sym.get(&id.to_string())
+            && matches!(sym.as_str(), "memcmp" | "bcmp")
+            && args.len() == 3
+            && cargs.len() == 3
+            && let Some(n) = self.const_int(args[2])
+            && self.inline_memcmp_const(op, cargs[0], cargs[1], n, sym == "bcmp")
+        {
+            return;
+        }
         // NEON pairwise ops arrive as calls to one-instruction asm stubs
         // (`asm.rs` `llvm_intrinsic_stub`); see `neon_pairwise`.
         if let CallOpCallable::Direct(id) = call.callee(ctx)
@@ -9428,6 +9442,124 @@ impl<'a, 'b> FnLower<'a, 'b> {
             } => Some(imm.bits()),
             _ => None,
         }
+    }
+
+    /// Whether every use of a memcmp result tests it for equality with
+    /// zero. Then only zero/nonzero is needed and the byte compares can skip
+    /// their byte-order correction entirely.
+    fn memcmp_zero_tests_only(&self, op: Ptr<Operation>) -> bool {
+        if op.deref(self.ctx).get_num_results() == 0 {
+            return false;
+        }
+        let r = op.deref(self.ctx).get_result(self.ctx, 0);
+        let mut any = false;
+        for u in r.uses_iter(self.ctx) {
+            let uop = u.user_op();
+            let Some(cmp) = Operation::get_op::<ICmpOp>(uop, self.ctx) else {
+                return false;
+            };
+            use ICmpPredicateAttr as P;
+            if !matches!(cmp.predicate(self.ctx), P::EQ | P::NE) {
+                return false;
+            }
+            let idx = u.find_index(self.ctx);
+            if idx > 1 {
+                return false;
+            }
+            let other = uop.deref(self.ctx).get_operand(self.ctx, 1 - idx);
+            if self.const_int(other) != Some(0) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Constant-length `memcmp`/`bcmp` up to 16 bytes, inline as one or two
+    /// overlapping power-of-two word compares. The two chunks of a non-power
+    /// length overlap; once the first chunk compares equal, every byte in the
+    /// overlap is equal too, so the first difference in the second chunk is
+    /// the first difference of the original ranges. Loads are unaligned (the
+    /// C ABI makes no alignment promise) and the integer compare is unsigned
+    /// after restoring byte order on little-endian targets. Only the sign of
+    /// the result is contractual, so -1/0/1 is a valid `memcmp` result.
+    /// `bcmp`'s result contract (zero/nonzero) is weaker still.
+    fn inline_memcmp_const(
+        &mut self,
+        op: Ptr<Operation>,
+        pa: ir::Value,
+        pb: ir::Value,
+        n: i128,
+        sym_is_bcmp: bool,
+    ) -> bool {
+        if !crate::pass_enabled("PLIRON_MEMFAST") || !(0..=16).contains(&n) {
+            return false;
+        }
+        if n == 0 {
+            let z = self.b.ins().iconst(clt::I32, 0);
+            self.set1(op, z);
+            return true;
+        }
+        let n = n as u64;
+        let np = n.next_power_of_two();
+        let w = (if np == n { n } else { np / 2 }).min(8);
+        let ty = match w {
+            1 => clt::I8,
+            2 => clt::I16,
+            4 => clt::I32,
+            8 => clt::I64,
+            _ => unreachable!("memcmp chunk width {w}"),
+        };
+        let mf = self.plain_mf(op);
+        let zero_only = sym_is_bcmp || self.memcmp_zero_tests_only(op);
+        let little = self.m.isa().endianness() == ir::Endianness::Little;
+        let mut signs = Vec::new();
+        let mut xors: Option<ir::Value> = None;
+        for off in std::collections::BTreeSet::from([0, n - w]) {
+            let (pa, pb) = if off == 0 {
+                (pa, pb)
+            } else {
+                (self.b.ins().iadd_imm_s(pa, off as i64), self.b.ins().iadd_imm_s(pb, off as i64))
+            };
+            let mut x = self.b.ins().load(ty, mf, pa, 0);
+            let mut y = self.b.ins().load(ty, mf, pb, 0);
+            if zero_only {
+                let mut d = self.b.ins().bxor(x, y);
+                if ty != clt::I64 {
+                    d = self.b.ins().uextend(clt::I64, d);
+                }
+                xors = Some(match xors {
+                    Some(acc) => self.b.ins().bor(acc, d),
+                    None => d,
+                });
+                continue;
+            }
+            if little && ty != clt::I8 {
+                x = self.b.ins().bswap(x);
+                y = self.b.ins().bswap(y);
+            }
+            let lt = self.b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+            let gt = self.b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+            let lt = self.b.ins().uextend(clt::I32, lt);
+            let gt = self.b.ins().uextend(clt::I32, gt);
+            signs.push(self.b.ins().isub(gt, lt));
+        }
+        if zero_only {
+            let acc = xors.unwrap();
+            let z = self.b.ins().iconst(clt::I64, 0);
+            let ne = self.b.ins().icmp(IntCC::NotEqual, acc, z);
+            let r = self.b.ins().uextend(clt::I32, ne);
+            self.set1(op, r);
+            return true;
+        }
+        let mut r = signs[0];
+        if let Some(&second) = signs.get(1) {
+            let z = self.b.ins().iconst(clt::I32, 0);
+            let eq = self.b.ins().icmp(IntCC::Equal, r, z);
+            r = self.b.ins().select(eq, second, r);
+        }
+        self.set1(op, r);
+        true
     }
 
     /// Runtime-size copy: sizes in [k, 2k] (k = 16, or 8 without SIMD) are two
