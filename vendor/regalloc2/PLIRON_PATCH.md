@@ -808,3 +808,20 @@ distinct homes 91 -> 91 -> 58 and disp32 2,051 -> 1,103 -> 1,065;
 BoundedBacktracker `search_imp` 41 -> 41 -> 35 and 679 -> 290 -> 249.
 Combined `.text` saving is 29,377 B (about 3 B per disp32 memory operand
 converted to disp8); the deterministic runtime checksum matches.
+
+The frame-order threshold was measured as well: keeping the old
+`stackslots_size > 128` side condition (rather than spills-first for every
+nonzero explicit-slot frame) leaves the hot PikeVM/BoundedBacktracker
+placements unchanged but still costs +1,369 disp32 operands and +4,503 B
+`.text` across the pair, with no runtime benefit, so the `> 0` form is
+intentional. Runtime is placement-bound on the compress+PikeVM checksum
+binary. In interleaved CPU-time runs the phase-0 medians move 0.1439 ->
+0.1520 s (baseline -> final), but `PLIRON_PLACE_PHASE` copies of the
+baseline themselves span 0.1439..0.1599 s and of the final 0.1457..0.1619
+s; same-phase deltas are +5.6/+1.3/+1.0/-8.0% at phases 0/36/24/12.
+Checksums are identical. One fresh-build wall-clock sample on the loaded
+big-vps builds the package in 22.5 s baseline, 23.2 s low-hot and 24.2 s
+low-hot+SLOTLIVE (LLVM 17.6 s). The x64 knob ablations did not win
+cleanly: `SPILLHOIST=0`, `XBLOCK=1`, `REGION_TIE=1`, `MAXSPLITS=8` and
+`REGION_K=4` all increased total disp32 or produced only sub-0.1% mixed
+text movement, so their defaults are unchanged.
