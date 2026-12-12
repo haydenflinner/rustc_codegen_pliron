@@ -1375,6 +1375,20 @@
 (rule -3 (lower (imul (ty_int_ref_16_to_64 ty) (i32_from_iconst x) y))
          (x64_imul_imm ty y x))
 
+;; PLIRON (`PLIRON_X64_IMULSHL`, default-on; `=0` keeps `imul`):
+;; power-of-two multiplication is the same wrapped bit pattern as a left
+;; shift, but one cycle instead of the three-cycle immediate `imul` on
+;; Intel cores. rustc emits this shape for usize indexing/scaling that
+;; does not sit directly in a memory addressing mode.
+(decl pure pliron_imul_shift () bool)
+(extern constructor pliron_imul_shift pliron_imul_shift)
+(rule 11 (lower (imul (ty_32_or_64 ty) x (iconst _ (imm64_power_of_two shift))))
+      (if-let true (pliron_imul_shift))
+      (x64_shl ty x (Imm8Gpr.Imm8 (u64_unwrap_into_u8 shift))))
+(rule 12 (lower (imul (ty_32_or_64 ty) (iconst _ (imm64_power_of_two shift)) x))
+      (if-let true (pliron_imul_shift))
+      (x64_shl ty x (Imm8Gpr.Imm8 (u64_unwrap_into_u8 shift))))
+
 ;; PLIRON (`PLIRON_X64_IMULEA`, default-on; `=0` keeps `imul`):
 ;; `x·d` for `d ∈ {3,5,9}` lowers
 ;; to one `lea (x, x·(d-1))` — 1c vs `imul`'s 3c. The `·2^k` factors

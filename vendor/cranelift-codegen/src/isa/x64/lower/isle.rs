@@ -672,6 +672,26 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON
     }
 
+    /// pliron: `PLIRON_X64_IMULAMODE=0` disables folding a power-of-two
+    /// `imul` index into the scaled index of an x64 addressing mode.
+    #[inline]
+    fn pliron_amode_imul(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_IMULAMODE").map_or(true, |v| v != "0")
+        });
+        *ON
+    }
+
+    /// pliron: `PLIRON_X64_IMULSHL=0` disables lowering a power-of-two
+    /// `imul` to the one-cycle `shl` with the same wrapped result.
+    #[inline]
+    fn pliron_imul_shift(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_IMULSHL").map_or(true, |v| v != "0")
+        });
+        *ON
+    }
+
     /// pliron: `PLIRON_X64_BITTAB=0` disables the `(bitmap >> x) & 1`
     /// -> `bt` fold in `is_nonzero_band`.
     #[inline]

@@ -3660,3 +3660,19 @@ entries and is not in this bug class.
     both chunk and lane, while low-half lanes keep the single-store fusion.
     Regression: `pliron-clif-opt/tests/x64_cisc_memop.rs` (fails without
     this rule).
+
+84. x64 power-of-two index scaling (`src/isa/x64/{inst.isle,lower.isle,lower/isle.rs}`,
+    `PLIRON_X64_IMULAMODE` and `PLIRON_X64_IMULSHL`, both default on with
+    `=0` kill switches): a power-of-two `imul` used as an index folds into
+    the scaled-index byte of `base + index*2/4/8` addressing modes, as does
+    its strength-reduced `index + index` spelling for scale two. Standalone
+    i32/i64 power-of-two multiplies lower to the equivalent one-cycle shift
+    instead of a three-cycle immediate `imul`. These shapes occur on rustc's
+    usize table-indexing paths (regex lazy-DFA transitions and compressor
+    hash/match tables), where the multiply otherwise sits on the load's
+    critical path once per byte or probe. In the x86-64 appbench
+    `regex_search` binary this removes all 211 static immediate `imul $4`
+    forms, shrinks `.text` by 1,712 bytes, and reduces retired instructions
+    by 2.2% (the largest measured dynamic improvement; most other workloads
+    are instruction-count neutral). Regression:
+    `pliron-clif-opt/tests/x64_runtime_perf.rs`.
