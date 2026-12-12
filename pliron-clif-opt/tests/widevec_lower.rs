@@ -366,9 +366,9 @@ fn icmp_256() {
 #[test]
 fn splat_256() {
     let code = compile(256, SPLAT_INT);
-    // vpbroadcastd 0x7C is a 0F38-map op -> 3-byte VEX.
+    // vpbroadcastd ymm: VEX 0F38 0x58 (from xmm) or EVEX 0F38 0x7C (from gpr).
     assert!(
-        has_wide_op(&code, &[0x7C]),
+        has_wide_op(&code, &[0x58, 0x7C]),
         "no vpbroadcastd ymm: {code:02x?}"
     );
 }
@@ -376,9 +376,9 @@ fn splat_256() {
 #[test]
 fn splat_512() {
     let code = compile(512, SPLAT_512);
-    // vpbroadcastq zmm: EVEX 0F38 0x7D W=1.
+    // vpbroadcastq zmm: EVEX 0F38 0x59 (from xmm) or 0x7D (from gpr).
     assert!(
-        has_wide_op(&code, &[0x7D]),
+        has_wide_op(&code, &[0x59, 0x7D]),
         "no vpbroadcastq zmm: {code:02x?}"
     );
 }
