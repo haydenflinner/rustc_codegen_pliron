@@ -28,11 +28,13 @@ fn emit_signed_cvt(
     }
 }
 
-/// Emit `vzeroupper` ahead of a normal call when this function can have
-/// dirty ymm upper state. Callee target features are not known at the call
-/// site, so every normal call is protected conservatively. The call-info
-/// scan suppresses it when a wide vector argument is in a register: clearing
-/// there would destroy the argument itself.
+/// Emit `vzeroupper` ahead of a normal call when preceding code may have
+/// left dirty ymm upper state. Callee target features are not known at the
+/// call site, so calls after wide-vector instructions are protected
+/// conservatively. The call-info scan suppresses it when a wide vector
+/// argument is in a register: clearing there would destroy the argument
+/// itself. This is emission-order tracking, not a CFG dataflow proof; it is
+/// only a performance heuristic, while correctness never depends on it.
 fn emit_pre_call_vzeroupper<T>(
     call_info: &CallInfo<T>,
     sink: &mut MachBuffer<Inst>,
@@ -41,9 +43,24 @@ fn emit_pre_call_vzeroupper<T>(
 ) {
     if info.isa_flags.has_avx()
         && wide_vector_bits() >= 256
+        && state.ymm_dirty
         && !call_info.wide_vector_reg_args
     {
         asm::inst::vzeroupper_zo::new().emit(sink, info, state);
+        state.ymm_dirty = false;
+    }
+}
+
+/// Did the just-emitted external instruction use a 256/512-bit vector
+/// length? VEX/EVEX prefixes are always first when present. (A wide store
+/// is conservative here: it does not itself dirty an upper half, but the
+/// ordering pass only uses this bit for transition hygiene.)
+fn emitted_wide_vector_prefix(bytes: &[u8]) -> bool {
+    match bytes.first().copied() {
+        Some(0xC5) => bytes.get(1).is_some_and(|b| b & 0x04 != 0),
+        Some(0xC4) => bytes.get(2).is_some_and(|b| b & 0x04 != 0),
+        Some(0x62) => bytes.get(3).is_some_and(|b| b & 0x60 != 0),
+        _ => false,
     }
 }
 
@@ -2042,6 +2059,7 @@ pub(crate) fn emit(
 
         Inst::External { inst } => {
             let frame = state.frame_layout();
+            let start = sink.cur_offset() as usize;
             emit_maybe_shrink(
                 inst,
                 &mut external::AsmCodeSink {
@@ -2071,6 +2089,9 @@ pub(crate) fn emit(
                     spill_offset: i32::try_from(frame.outgoing_args_size).unwrap(),
                 },
             );
+            if emitted_wide_vector_prefix(&sink.data[start..]) {
+                state.ymm_dirty = true;
+            }
         }
     }
 
@@ -2105,8 +2126,10 @@ fn emit_return_call_common_sequence<T>(
     if info.isa_flags.has_avx()
         && wide_vector_bits() >= 256
         && !call_info.wide_vector_reg_args
+        && state.ymm_dirty
     {
         asm::inst::vzeroupper_zo::new().emit(sink, info, state);
+        state.ymm_dirty = false;
     }
 
     for inst in

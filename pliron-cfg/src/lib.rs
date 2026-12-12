@@ -38,6 +38,12 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-12: native 256-bit AVX2 vector lowering. memchr 166/166,
+    // aho-corasick 265/265 and tiny-skia +avx2 218/218 pass; AVX2 kernels
+    // shrink substantially (memchr about -40%) and the SlimAVX2 constructor
+    // regression is fixed by low-half extraction elision plus copy joining.
+    // `PLIRON_AVX2_YMM=0` keeps the legacy 128-bit legalization.
+    "PLIRON_AVX2_YMM",
     // 2026-12-12: rotate each natural loop once. After the exit-test header
     // rotates, its first body block becomes the new header; rotating that
     // block too cascaded down the body and copied the whole first iteration
