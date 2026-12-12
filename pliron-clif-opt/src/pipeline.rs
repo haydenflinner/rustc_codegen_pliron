@@ -771,6 +771,11 @@ pub struct Analysis {
     /// against: `carry_aliases` can grow both sets inside a version, and
     /// they never shrink.
     iso: Option<((usize, usize), FxHashSet<crate::loadfwd::Root>)>,
+    /// Direct body blocks of loops looprot has already rotated in this
+    /// function. The set survives CFG invalidation for the whole pipeline:
+    /// entity ids are stable, and without it `looprot2` can cascade down
+    /// the body that the first rotation deliberately shared.
+    pub(crate) looprot_body: FxHashSet<Block>,
     /// `Uses` index shared between passes within a version — ~10 steps
     /// need one and each used to rebuild it per fn. `Rc` so callers get
     /// the same owned-snapshot semantics as a local `Uses::new` (stale
