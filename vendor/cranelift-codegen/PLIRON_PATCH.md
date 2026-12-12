@@ -3608,6 +3608,27 @@ entries and is not in this bug class.
     and L1D reads by well under 0.1%, while adding allocator complexity and
     extra scan work. Regression: `pliron-clif-opt/tests/x64_anymem.rs`.
 
+    `PLIRON_X64_ANYMEM_XMM` (default on, `=0` restores the integer-only
+    whitelist) extends the same exact-whitelist mechanism and the post-RA
+    reload folder to scalar FP/SSE and VEX AVX/AVX2 `XmmMem` operands. Scalar
+    legacy `ss`/`sd` forms are included because their dword/qword memory
+    operands never require 16-byte alignment; packed folding is restricted to
+    VEX xmm/ymm forms because VEX memory operands are unaligned-load capable.
+    Legacy SSE 128-bit packed forms remain excluded: their memory operands
+    require 16-byte alignment, while frameless/leaf x64 spill slots can sit at
+    an 8-byte-aligned RSP depending on pushes, outgoing arguments, and frame
+    layout. x64 float spill slots are little-endian lane order and at least
+    xmm width (wider in per-function wide-vector frames), so scalar low
+    32/64-bit reads and VEX xmm/ymm reads are exact. The extension also adds
+    exact read-only GPR forms for `movz*`/`movs*`/`movslq`, bit scans and
+    counts, BMI/BMI2 `mulx`/`andn`/`bzhi`/`shlx`/`shrx`/`sarx`/BLS/RORX forms,
+    integer-to-float conversions, and GPR-to-XMM transfers. x86 Rosetta
+    regression coverage in `pliron-clif-opt/tests/x64_anymem.rs` includes
+    high-pressure scalar f32/f64, AVX scalar, AVX xmm, AVX2 ymm, bit-exact
+    scalar execution, and `movz*` spill-operand tests. Dynamic-count and
+    code-size measurements for this extension belong here once the big-vps
+    release A/B run completes.
+
 82. x64 per-function wide-vector moves and AVX2 byte masks
     (`src/lib.rs`, `src/isa/x64/inst/mod.rs`, `src/isa/x64/lower.isle`):
     `WIDE_VECTOR_BITS` remains the process ceiling, but compilation can

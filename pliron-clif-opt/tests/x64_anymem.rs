@@ -12,25 +12,31 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
 
-fn asm(clif: &str) -> String {
+fn asm_opts(clif: &str, isa_settings: &[&str]) -> String {
     // Every test in this binary sets the same values before its first compile;
     // the implementation reads them through one-shot statics.
     unsafe {
         std::env::set_var("PLIRON_X64_ANYMEM", "1");
+        std::env::set_var("PLIRON_X64_ANYMEM_XMM", "1");
         std::env::set_var("PLIRON_X64_RELOADFOLD", "0");
         std::env::set_var("PLIRON_RA_CHECK", "1");
     }
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
-    let isa = cranelift_codegen::isa::lookup_by_name("x86_64")
-        .unwrap()
-        .finish(settings::Flags::new(b))
-        .unwrap();
+    let mut isa_b = cranelift_codegen::isa::lookup_by_name("x86_64").unwrap();
+    for feature in isa_settings {
+        isa_b.enable(feature).unwrap();
+    }
+    let isa = isa_b.finish(settings::Flags::new(b)).unwrap();
     let f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
     let mut ctx = Context::for_function(f);
     ctx.set_disasm(true);
     ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
     ctx.compiled_code().unwrap().vcode.clone().unwrap()
+}
+
+fn asm(clif: &str) -> String {
+    asm_opts(clif, &[])
 }
 
 fn chain_src(n: usize, clif_op: &str, duplicate: bool) -> String {
@@ -300,25 +306,236 @@ fn narrow_widths_use_exact_low_width_spill_reads() {
 fn narrow_i32_execution_matches_wraparound_semantics() {
     let src = narrow_chain_src(24, "i32");
     let a = asm(&src);
-    assert!(folded_rsp_ops(&a, "addl") > 0, "no i32 anymem operand:\n{a}");
+    assert!(
+        folded_rsp_ops(&a, "addl") > 0,
+        "no i32 anymem operand:\n{a}"
+    );
     let code = jtcommon::compile(&src);
     type F = extern "C" fn(
-        i32, i32, i32, i32, i32, i32, i32, i32,
-        i32, i32, i32, i32, i32, i32, i32, i32,
-        i32, i32, i32, i32, i32, i32, i32, i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
     ) -> i32;
     let f: F = unsafe { std::mem::transmute(code.entry()) };
     let xs: [i32; 24] = [
-        0x4000_0001, -7, 11, 0x3000_0000, -23, 29,
-        31, -37, 0x2000_0000, 43, -47, 53,
-        59, -61, 67, 71, -73, 79,
-        83, -89, 97, 101, -103, 107,
+        0x4000_0001,
+        -7,
+        11,
+        0x3000_0000,
+        -23,
+        29,
+        31,
+        -37,
+        0x2000_0000,
+        43,
+        -47,
+        53,
+        59,
+        -61,
+        67,
+        71,
+        -73,
+        79,
+        83,
+        -89,
+        97,
+        101,
+        -103,
+        107,
     ];
     let got = f(
-        xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7],
-        xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15],
-        xs[16], xs[17], xs[18], xs[19], xs[20], xs[21], xs[22], xs[23],
+        xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11],
+        xs[12], xs[13], xs[14], xs[15], xs[16], xs[17], xs[18], xs[19], xs[20], xs[21], xs[22],
+        xs[23],
     );
     let want = xs.iter().fold(0i32, |a, x| a.wrapping_add(*x));
     assert_eq!(got, want);
+}
+
+/// Eight arguments produce 28 independent FP/vector values, all live when the
+/// dependent arithmetic chain starts. With only 16 xmm/ymm registers some of
+/// those values must spill; the chain then consumes exactly one of them at a
+/// time, which is the allocation-time ANYMEM shape.
+fn fp_pressure_src(ty: &str, ops: &[&str]) -> String {
+    let params = (0..8).map(|_| ty).collect::<Vec<_>>().join(", ");
+    let args = (0..8)
+        .map(|i| format!("v{i}: {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut s = format!("function %f({params}) -> {ty} {{\nblock0({args}):\n");
+    for i in 0..28 {
+        s += &format!(
+            "    v{} = fadd v{}, v{}\n",
+            20 + i,
+            i % 8,
+            (i / 8 + i + 1) % 8
+        );
+    }
+    let mut acc = 20;
+    let mut next = 48;
+    for i in 1..28 {
+        let op = ops[(i - 1) % ops.len()];
+        s += &format!("    v{next} = {op} v{acc}, v{}\n", 20 + i);
+        acc = next;
+        next += 1;
+    }
+    s += &format!("    return v{acc}\n}}\n");
+    s
+}
+
+#[test]
+fn scalar_f32_spills_fold_into_sse_arithmetic() {
+    let a = asm_opts(
+        &fp_pressure_src("f32", &["fadd", "fsub", "fmul", "fdiv"]),
+        &["has_avx"],
+    );
+    let n = folded_rsp_ops(&a, "vaddss")
+        + folded_rsp_ops(&a, "addss")
+        + folded_rsp_ops(&a, "vsubss")
+        + folded_rsp_ops(&a, "subss")
+        + folded_rsp_ops(&a, "vmulss")
+        + folded_rsp_ops(&a, "mulss")
+        + folded_rsp_ops(&a, "vdivss")
+        + folded_rsp_ops(&a, "divss");
+    assert!(n >= 4, "expected scalar f32 memory operands:\n{a}");
+}
+
+#[test]
+fn scalar_f64_spills_fold_into_sse_arithmetic() {
+    let a = asm_opts(
+        &fp_pressure_src("f64", &["fadd", "fsub", "fmul", "fdiv"]),
+        &["has_avx"],
+    );
+    let n = folded_rsp_ops(&a, "vaddsd")
+        + folded_rsp_ops(&a, "addsd")
+        + folded_rsp_ops(&a, "vsubsd")
+        + folded_rsp_ops(&a, "subsd")
+        + folded_rsp_ops(&a, "vmulsd")
+        + folded_rsp_ops(&a, "mulsd")
+        + folded_rsp_ops(&a, "vdivsd")
+        + folded_rsp_ops(&a, "divsd");
+    assert!(n >= 4, "expected scalar f64 memory operands:\n{a}");
+}
+
+#[test]
+fn scalar_spills_fold_into_vex_avx_arithmetic() {
+    let a = asm_opts(
+        &fp_pressure_src("f32", &["fadd", "fsub", "fmul", "fdiv"]),
+        &["has_avx"],
+    );
+    let n = folded_rsp_ops(&a, "vaddss")
+        + folded_rsp_ops(&a, "vsubss")
+        + folded_rsp_ops(&a, "vmulss")
+        + folded_rsp_ops(&a, "vdivss");
+    assert!(n >= 4, "expected scalar VEX memory operands:\n{a}");
+}
+
+#[test]
+fn packed_f32x4_spills_fold_into_vex_avx() {
+    let a = asm_opts(&fp_pressure_src("f32x4", &["fadd", "fmul"]), &["has_avx"]);
+    let n = folded_rsp_ops(&a, "vaddps") + folded_rsp_ops(&a, "vmulps");
+    assert!(n >= 4, "expected xmm VEX memory operands:\n{a}");
+}
+
+static WIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn packed_f32x8_spills_fold_into_vex_avx2() {
+    use core::sync::atomic::Ordering;
+    use cranelift_codegen::isa::x64::WIDE_VECTOR_BITS;
+    let src = fp_pressure_src("f32x8", &["fadd", "fmul"]);
+    let _guard = WIDE_LOCK.lock().unwrap();
+    WIDE_VECTOR_BITS.store(256, Ordering::Relaxed);
+    let a = asm_opts(&src, &["has_avx", "has_avx2"]);
+    WIDE_VECTOR_BITS.store(128, Ordering::Relaxed);
+    let n = folded_rsp_ops(&a, "vaddps") + folded_rsp_ops(&a, "vmulps");
+    assert!(n >= 4, "expected ymm VEX memory operands:\n{a}");
+}
+
+#[test]
+fn scalar_f32_high_pressure_execution_is_bit_exact() {
+    let src = fp_pressure_src("f32", &["fadd"]);
+    let code = jtcommon::compile_func_opts(jtcommon::parse(&src), "speed", &[("has_avx", "true")]);
+    let f: extern "C" fn(f32, f32, f32, f32, f32, f32, f32, f32) -> f32 =
+        unsafe { std::mem::transmute(code.entry()) };
+    let x = [1.25f32, -3.5, 0.125, 17.0, -0.5, 8.75, 1024.0, -33.0];
+    let got = f(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+    let mut vals = [0.0f32; 28];
+    for i in 0..28 {
+        vals[i] = x[i % 8] + x[(i / 8 + i + 1) % 8];
+    }
+    let mut want = vals[0];
+    for v in &vals[1..] {
+        want += *v;
+    }
+    assert_eq!(got.to_bits(), want.to_bits());
+}
+
+/// Same pressure shape for an integer value produced early, narrowed to i8,
+/// and zero-extended only after the long chain. `uextend` should consume the
+/// spilled byte directly through `movz*`.
+fn movz_pressure_src() -> String {
+    let mut s = String::from(
+        "function %f(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
+",
+    );
+    for i in 0..28 {
+        s += &format!(
+            "    v{} = band v{}, v{}\n",
+            20 + i,
+            i % 7,
+            (i / 7 + i + 1) % 7
+        );
+    }
+    s += "    v60 = ireduce.i8 v7\n";
+    let mut acc = 20;
+    let mut next = 63;
+    for i in 1..28 {
+        s += &format!(
+            "    v{next}, v{} = uadd_overflow v{acc}, v{}\n",
+            next + 1,
+            20 + i
+        );
+        acc = next;
+        next += 2;
+    }
+    s += &format!("    v{next} = uextend.i64 v60\n");
+    s += &format!(
+        "    v{}, v{} = uadd_overflow v{acc}, v{next}\n",
+        next + 1,
+        next + 2
+    );
+    s += &format!("    return v{}\n}}\n", next + 1);
+    s
+}
+
+#[test]
+fn zero_extend_spill_folds_into_movzx() {
+    let a = asm(&movz_pressure_src());
+    assert!(
+        folded_rsp_ops(&a, "movzb") + folded_rsp_ops(&a, "movzw") > 0,
+        "expected a folded movz memory operand:\n{a}"
+    );
 }
