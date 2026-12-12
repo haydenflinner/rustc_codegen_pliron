@@ -6147,7 +6147,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
             return xs
                 .into_iter()
                 .zip(to.iter())
-                .map(|(x, t)| self.bitcast_to(t.1, x))
+                .map(|(x, t)| {
+                    if self.b.func.dfg.value_type(x) == t.1 {
+                        x
+                    } else {
+                        self.bitcast_to(t.1, x)
+                    }
+                })
                 .collect();
         }
         assert_eq!(
