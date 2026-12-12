@@ -3525,3 +3525,29 @@ entries and is not in this bug class.
     (167 movs, 1833 instructions) and `search_imp` (329 movs, 4273
     instructions) are unchanged by this first fold set. Regression:
     `pliron-clif-opt/tests/x64_twoaddr_lea.rs`.
+
+80. x86-64 rematerialization, zero materialization, shrink-wrapping and
+    FASTCC tail-call write-set hooks (`src/context.rs`,
+    `src/isa/x64/{inst.isle,inst/mod.rs,inst/emit.rs,lower/isle.rs}`): x64
+    now implements `MachInst::rematerialize`/`rematerialize_cheap` for
+    immediates, zero-input frame/RIP-relative `lea` forms, internal labels
+    and external-symbol addresses; `gen_zero` with flag-preserving
+    `movl $0`; `pliron_frame_free`; and `pliron_tail_clobbers` for direct
+    user tail calls. Integer and xmm zero lowering uses write-only
+    `GprZeros`/`XmmZeros` pseudos so the original compact xor encoding has
+    the exact single-def operand shape regalloc requires. Reloads of integer
+    zero are re-emitted as `movl $0`, never flag-writing `xor`; xmm zero
+    rematerialization reuses `pxor`, which is flag-neutral. PIC
+    `LoadExtName` byte offsets are applied with a directly encoded `lea`
+    rather than `add` so every rematerializable symbol form preserves
+    EFLAGS. `rematerialize_cheap` deliberately excludes symbol loads: they
+    remain legal reload rematerializations but are not treated as free by
+    spill-weight pricing. The frame-free scan is conservative for calls,
+    traps, TLS, atomics, implicit-stack instructions, fixed RSP/RBP uses
+    and emission-time frame offsets, while ordinary virtual-register use is
+    left to the allocation scan in vcode. `shrink_split` now runs on x64 as
+    well as AArch64. Regression: `pliron-clif-opt/tests/x64_remat.rs`
+    covers loop rematerialization of constants/symbol addresses/frame-slot
+    addresses, integer/vector zero rematerialization, insertion of flag-safe
+    zero between `cmp` and `cmov`, and an early-return path without
+    callee-save pushes.
