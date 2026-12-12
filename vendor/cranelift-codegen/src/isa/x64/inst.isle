@@ -638,6 +638,35 @@
         (Amode.ImmRegRegShift offset x y shift flags))
 (decl pure pliron_amode_iadd () bool)
 (extern constructor pliron_amode_iadd pliron_amode_iadd)
+(decl pure pliron_amode_imul () bool)
+(extern constructor pliron_amode_imul pliron_amode_imul)
+
+;; PLIRON: `base + (idx * 2/4/8)` is exactly x64's scaled-index form.
+;; rustc's pointer/table indexing often reaches the backend as an `imul`
+;; rather than an `ishl`; folding it removes one integer multiply from
+;; every table lookup in lazy-DFA and compressor match loops. Wrapping
+;; multiplication by a power of two is bit-identical to the scale's
+;; shift-and-add modulo 2^64.
+(rule amode_imm_reg_reg_shift_imul_rhs 7
+      (amode_imm_reg_reg_shift flags x (imul _ y (iconst _ (imm64_power_of_two shift))) offset)
+      (if-let true (u64_lt_eq shift 3))
+      (if-let true (pliron_amode_imul))
+      (Amode.ImmRegRegShift offset x y (u64_unwrap_into_u8 shift) flags))
+(rule amode_imm_reg_reg_shift_imul_lhs 8
+      (amode_imm_reg_reg_shift flags (imul _ y (iconst _ (imm64_power_of_two shift))) x offset)
+      (if-let true (u64_lt_eq shift 3))
+      (if-let true (pliron_amode_imul))
+      (Amode.ImmRegRegShift offset x y (u64_unwrap_into_u8 shift) flags))
+
+;; `idx + idx` is the strength-reduced spelling of `idx * 2`.
+(rule amode_imm_reg_reg_shift_iadd_self_rhs 9
+      (amode_imm_reg_reg_shift flags x (iadd _ y y) offset)
+      (if-let true (pliron_amode_imul))
+      (Amode.ImmRegRegShift offset x y 1 flags))
+(rule amode_imm_reg_reg_shift_iadd_self_lhs 10
+      (amode_imm_reg_reg_shift flags (iadd _ y y) x offset)
+      (if-let true (pliron_amode_imul))
+      (Amode.ImmRegRegShift offset x y 1 flags))
 
 ;; PLIRON: `base + ((idx + K) << s)` folds `K<<s` into the displacement
 ;; instead of materializing `idx+K` with a separate `lea`. Indexed-loop
