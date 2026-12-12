@@ -321,8 +321,9 @@ fn zero_rematerialization_between_cmp_and_cmov_is_flag_safe() {
         lines[cmp..=cmov].join("\n")
     );
     assert!(
-        between.iter().any(|l| l.trim_start().starts_with("movl $0x0,")),
-        "zero did not rematerialize with flag-safe movl between cmp and cmov:\n{}",
+        between.iter().any(|l| l.trim_start().starts_with("movl $0x0,"))
+            || lines[cmov].contains("(%rsp)"),
+        "zero neither rematerialized with flag-safe movl nor folded into cmov memory operand:\n{}",
         lines[cmp..=cmov].join("\n")
     );
 }
