@@ -3424,13 +3424,20 @@ entries and is not in this bug class.
     (`vpmovmskb`/`vmovmskps`/`vmovmskpd`, with the i16 duplicate-bit
     compression). `pliron-clif-lower` installs the width/vector-return
     facts around `Context::compile`.
-35. x64 AVX ymm transition hygiene (`src/isa/x64/abi.rs`): functions
+35. x64 AVX ymm transition hygiene (`src/machinst/abi.rs`,
+    `src/isa/x64/{abi.rs,inst/emit.rs,inst/mod.rs,lower/isle.rs}`): functions
     compiled with the per-function wide-vector ceiling emit `vzeroupper`
-    before `ret` when AVX is enabled, except when the function returns a
-    wide vector in a register (clearing there would zero the result's
-    upper half). This keeps AVX2 kernels from leaving dirty ymm upper
-    state for SSE baseline callers. The encoding itself is the custom
-    zero-operand assembler form documented in the assembler patch files.
+    at the start of the epilogue, before any SSE callee-saved XMM restores,
+    except when the function returns a wide vector in a register (clearing
+    there would zero the result's upper half). Normal direct/indirect calls
+    and tail calls in such functions also emit `vzeroupper` before transfer,
+    conservatively protecting unknown baseline callees. `CallInfo` and x64
+    `ReturnCallInfo` record whether the call signature carries a wide vector
+    argument in a register; cleanup is suppressed there because it would
+    clobber the argument itself. On Windows, wide-vector functions treat
+    XMM6-15 as call-clobbered because the ABI preserves only their low 128
+    bits. The encoding itself is the custom zero-operand assembler form
+    documented in the assembler patch files.
 
 36. x64 AVX2 immediate 256-bit permutes (`src/isa/x64/lower.isle`):
     lower the narrow `x86_vpalignr`, `x86_vperm2i128`, `x86_vpermq_imm`,

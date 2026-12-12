@@ -2119,6 +2119,7 @@ fn avx2_wide_intrinsic_ok(n: &str) -> bool {
             | "pliron.vfmax_x86"
             | "pliron.vpshufb"
             | "pliron.vswizzle"
+            | "pliron.vcvtt_s32"
             | "pliron.vsplat"
             | "pliron.vshl"
             | "pliron.vshr.u"

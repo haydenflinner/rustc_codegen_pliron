@@ -1939,6 +1939,28 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            "llvm.x86.avx.round.ps.256" | "llvm.x86.avx.round.pd.256" => {
+                // AVX rounding immediate bits 1:0: nearest/floor/ceil/trunc.
+                // The remaining bits control exception behavior, which does
+                // not change the rounded value.
+                let imm = self.const_to_opt_u128(a(1), false)? as u8 & 3;
+                let intr = match imm {
+                    0 => "llvm.roundeven",
+                    1 => "llvm.floor",
+                    2 => "llvm.ceil",
+                    _ => "llvm.trunc",
+                };
+                if self.native_128(ret) {
+                    return Some(self.intrinsic(intr, ret, &[a(0)]));
+                }
+                let ft = self.element_type(ret);
+                let out = self
+                    .arg_lanes(&args[0])
+                    .into_iter()
+                    .map(|x| self.intrinsic(intr, ft, &[x]))
+                    .collect();
+                Some(self.build_vec(ret, out))
+            }
             "llvm.x86.sse.rcp.ps"
             | "llvm.x86.avx.rcp.ps.256"
             | "llvm.x86.sse.rcp.ss"

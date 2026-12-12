@@ -346,6 +346,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             uses,
             tmp: self.lower_ctx.temp_writable_gpr(),
             new_stack_arg_size,
+            wide_vector_reg_args: crate::machinst::sig_has_wide_vector_reg_args(
+                self.lower_ctx.sigs(),
+                sig,
+            ),
         })
     }
 
@@ -365,6 +369,10 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             uses,
             tmp: self.lower_ctx.temp_writable_gpr(),
             new_stack_arg_size,
+            wide_vector_reg_args: crate::machinst::sig_has_wide_vector_reg_args(
+                self.lower_ctx.sigs(),
+                sig,
+            ),
         })
     }
 

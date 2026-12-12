@@ -2528,9 +2528,16 @@
 (rule (lower (fcmp _ (FloatCC.UnorderedOrLessThanOrEqual) a @ (value_type (ty_vec128 ty)) b))
       (x64_cmpp ty b a (FcmpImm.UnorderedOrGreaterThanOrEqual)))
 
-;; Some vector lowerings are simply not supported for certain codes:
-;; - FloatCC::OrderedNotEqual
-;; - FloatCC::UnorderedOrEqual
+;; PLIRON: the two predicates without a single SSE imm encoding are exact
+;; boolean combinations of the encoded forms.
+(rule (lower (fcmp _ (FloatCC.OrderedNotEqual) a @ (value_type (ty_vec128 ty)) b))
+      (let ((ne Xmm (x64_cmpp ty a b (FcmpImm.NotEqual)))
+            (ord Xmm (x64_cmpp ty a b (FcmpImm.Ordered))))
+        (x64_pand ne ord)))
+(rule (lower (fcmp _ (FloatCC.UnorderedOrEqual) a @ (value_type (ty_vec128 ty)) b))
+      (let ((un Xmm (x64_cmpp ty a b (FcmpImm.Unordered)))
+            (eq Xmm (x64_cmpp ty a b (FcmpImm.Equal))))
+        (x64_por un eq)))
 
 ;;;; Rules for `select` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -4435,6 +4442,11 @@
 
 (rule (lower (x86_cvtt2dq $I32X4 val @ (value_type $F32X4)))
       (x64_cvttps2dq val))
+
+;; PLIRON: native AVX 256-bit packed truncation conversion.
+(rule 6 (lower (x86_cvtt2dq $I32X8 val @ (value_type $F32X8)))
+      (if-let true (use_avx2))
+      (x64_vcvttps2dq_y val))
 
 ;; Rules for `iadd_pairwise` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

@@ -54,6 +54,9 @@ pub struct ReturnCallInfo<T> {
 
     /// A temporary for use when moving the return address.
     pub tmp: WritableGpr,
+
+    /// PLIRON: whether a wide vector argument is carried in a register.
+    pub wide_vector_reg_args: bool,
 }
 
 #[test]
@@ -619,6 +622,7 @@ impl PrettyPrint for Inst {
                     new_stack_arg_size,
                     tmp,
                     dest,
+                    ..
                 } = &**info;
                 let tmp = pretty_print_reg(tmp.to_reg().to_reg(), 8);
                 let mut s = format!("return_call_known {dest:?} ({new_stack_arg_size}) tmp={tmp}");
@@ -636,6 +640,7 @@ impl PrettyPrint for Inst {
                     new_stack_arg_size,
                     tmp,
                     dest,
+                    ..
                 } = &**info;
                 let callee = pretty_print_reg(*dest, 8);
                 let tmp = pretty_print_reg(tmp.to_reg().to_reg(), 8);

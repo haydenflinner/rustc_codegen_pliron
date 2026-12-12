@@ -565,6 +565,17 @@ pub trait ABIMachineSpec {
         guard_size: u32,
     );
 
+    /// Generate target-specific state cleanup before the epilogue. This runs
+    /// before callee-saved register restores; x64 uses it for `vzeroupper`
+    /// so the SSE restore sequence itself does not incur AVX-SSE transition
+    /// stalls.
+    fn gen_pre_epilogue(
+        _call_conv: isa::CallConv,
+        _isa_flags: &Self::F,
+    ) -> SmallInstVec<Self::I> {
+        smallvec![]
+    }
+
     /// Generate a clobber-save sequence. The implementation here should return
     /// a sequence of instructions that "push" or otherwise save to the stack all
     /// registers written/modified by the function body that are callee-saved.
@@ -699,6 +710,10 @@ pub struct CallInfo<T> {
     pub try_call_info: Option<TryCallInfo>,
     /// Whether this call is patchable.
     pub patchable: bool,
+    /// PLIRON: whether a wide vector argument is carried in a register.
+    /// A pre-call `vzeroupper` must not be emitted for such a call because
+    /// it would clear the upper halves of the argument registers.
+    pub wide_vector_reg_args: bool,
 }
 
 /// Out-of-line information present on `try_call` instructions only:
@@ -738,6 +753,21 @@ pub enum TryCallHandler {
     Context(Reg),
 }
 
+/// PLIRON: does this signature pass a vector wider than 128 bits in a
+/// register? Such values occupy the upper halves of ymm registers, so a
+/// pre-call `vzeroupper` would destroy them.
+pub fn sig_has_wide_vector_reg_args(sigs: &SigSet, sig: Sig) -> bool {
+    sigs.args(sig).iter().any(|arg| match arg {
+        ABIArg::Slots { slots, .. } => slots.iter().any(|slot| {
+            matches!(
+                slot,
+                ABIArgSlot::Reg { ty, .. } if ty.is_vector() && ty.bits() > 128
+            )
+        }),
+        _ => false,
+    })
+}
+
 impl<T> CallInfo<T> {
     /// Creates an empty set of info with no clobbers/uses/etc with the
     /// specified ABI
@@ -752,6 +782,7 @@ impl<T> CallInfo<T> {
             callee_pop_size: 0,
             try_call_info: None,
             patchable: false,
+            wide_vector_reg_args: false,
         }
     }
 }
@@ -2528,6 +2559,8 @@ impl<M: ABIMachineSpec> Callee<M> {
         // after the register allocator has run and thus cannot have register allocator-inserted
         // references to SP offsets.)
 
+        let wide_vector_reg_args = sig_has_wide_vector_reg_args(sigs, sig);
+
         let callee_pop_size = if matches!(callee_conv, isa::CallConv::Tail | isa::CallConv::Winch) {
             // The tail and Winch calling conventions have callees pop stack
             // arguments.
@@ -2546,6 +2579,7 @@ impl<M: ABIMachineSpec> Callee<M> {
             callee_pop_size,
             try_call_info,
             patchable,
+            wide_vector_reg_args,
         }
     }
 
@@ -2707,8 +2741,13 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// the frame record and return, no callee-save restores.
     pub fn gen_epilogue_frame_only(&self) -> SmallInstVec<M::I> {
         let frame_layout = self.frame_layout();
-        let mut insts: SmallInstVec<M::I> =
-            M::gen_epilogue_frame_restore(self.call_conv, &self.flags, &self.isa_flags, frame_layout);
+        let mut insts: SmallInstVec<M::I> = M::gen_pre_epilogue(self.call_conv, &self.isa_flags);
+        insts.extend(M::gen_epilogue_frame_restore(
+            self.call_conv,
+            &self.flags,
+            &self.isa_flags,
+            frame_layout,
+        ));
         insts.extend(M::gen_return(self.call_conv, &self.isa_flags, frame_layout));
         insts
     }
@@ -2789,7 +2828,7 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// before the return and the two are likely closely related.
     pub fn gen_epilogue(&self) -> SmallInstVec<M::I> {
         let frame_layout = self.frame_layout();
-        let mut insts = smallvec![];
+        let mut insts = M::gen_pre_epilogue(self.call_conv, &self.isa_flags);
 
         // Restore clobbered registers.
         insts.extend(M::gen_clobber_restore(

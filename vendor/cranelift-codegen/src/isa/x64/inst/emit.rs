@@ -28,6 +28,25 @@ fn emit_signed_cvt(
     }
 }
 
+/// Emit `vzeroupper` ahead of a normal call when this function can have
+/// dirty ymm upper state. Callee target features are not known at the call
+/// site, so every normal call is protected conservatively. The call-info
+/// scan suppresses it when a wide vector argument is in a register: clearing
+/// there would destroy the argument itself.
+fn emit_pre_call_vzeroupper<T>(
+    call_info: &CallInfo<T>,
+    sink: &mut MachBuffer<Inst>,
+    info: &EmitInfo,
+    state: &mut EmitState,
+) {
+    if info.isa_flags.has_avx()
+        && wide_vector_bits() >= 256
+        && !call_info.wide_vector_reg_args
+    {
+        asm::inst::vzeroupper_zo::new().emit(sink, info, state);
+    }
+}
+
 /// Emits a one way conditional jump if CC is set (true).
 fn one_way_jmp(sink: &mut MachBuffer<Inst>, cc: CC, label: MachLabel) {
     let cond_start = sink.cur_offset();
@@ -411,6 +430,7 @@ pub(crate) fn emit(
         }
 
         Inst::CallKnown { info: call_info } => {
+            emit_pre_call_vzeroupper(call_info, sink, info, state);
             let start = sink.cur_offset();
             let stack_map = state.take_stack_map();
 
@@ -522,6 +542,7 @@ pub(crate) fn emit(
         Inst::CallUnknown {
             info: call_info, ..
         } => {
+            emit_pre_call_vzeroupper(call_info, sink, info, state);
             let stack_map = state.take_stack_map();
 
             let dest = match call_info.dest.clone() {
@@ -2042,6 +2063,13 @@ fn emit_return_call_common_sequence<T>(
     );
 
     let tmp = call_info.tmp.to_writable_reg();
+
+    if info.isa_flags.has_avx()
+        && wide_vector_bits() >= 256
+        && !call_info.wide_vector_reg_args
+    {
+        asm::inst::vzeroupper_zo::new().emit(sink, info, state);
+    }
 
     for inst in
         X64ABIMachineSpec::gen_clobber_restore(CallConv::Tail, &info.flags, state.frame_layout())
