@@ -116,6 +116,50 @@ fn lea_add_imm(bits: u8, dst: Reg, base: Reg, imm: i32) -> Inst {
     lea(bits, dst, amode_disp(base, imm))
 }
 
+/// Rewrite a copy's destination register in an existing `lea` address to
+/// the copy source. `lea` writes no flags, so unlike the ALU forms below
+/// this substitution needs no dead-flags proof. It is exact because the
+/// instruction overwrites the copy destination.
+fn forward_copy_in_lea(
+    bits: u8,
+    dst: Reg,
+    amode: &asm::Amode<Gpr>,
+    msrc: Reg,
+    mdst: Reg,
+    mov64: bool,
+) -> Option<Inst> {
+    if bits == 64 && !mov64 {
+        return None;
+    }
+    let mut amode = amode.clone();
+    let mut used = false;
+    match &mut amode {
+        asm::Amode::ImmReg { base, .. } => {
+            if base.to_reg() == mdst {
+                *base.as_mut() = msrc;
+                used = true;
+            }
+        }
+        asm::Amode::ImmRegRegShift { base, index, .. } => {
+            if base.to_reg() == mdst {
+                *base.as_mut() = msrc;
+                used = true;
+            }
+            if index.as_ref().to_reg() == mdst {
+                // The SIB index field cannot encode rsp; a valid original
+                // index does not imply the replacement is encodable.
+                if msrc.to_real_reg()?.hw_enc() == 4 {
+                    return None;
+                }
+                *index.as_mut() = Gpr::unwrap_new(msrc);
+                used = true;
+            }
+        }
+        asm::Amode::RipRelative { .. } => {}
+    }
+    used.then(|| lea(bits, dst, amode))
+}
+
 /// Recognize `mov` + two-address ALU and return the equivalent `lea`.
 /// This function is dataflow-only; the caller must independently prove
 /// the ALU instruction's flags dead.
@@ -138,6 +182,25 @@ pub(crate) fn fuse_ra_move(mov: &Inst, next: &Inst) -> Option<Inst> {
     };
 
     match inst {
+        // A copy feeding the base or index of a `lea` whose destination is
+        // the copy destination can be forwarded into the address directly.
+        // This covers flagless address arithmetic that the tied-ALU forms
+        // below never see.
+        A::leal_rm(i) => {
+            let dst = i.r32.as_ref().to_reg().to_reg();
+            if dst == mdst {
+                return forward_copy_in_lea(32, mdst, &i.m32, msrc, mdst, mov64);
+            }
+            None
+        }
+        A::leaq_rm(i) => {
+            let dst = i.r64.as_ref().to_reg().to_reg();
+            if dst == mdst {
+                return forward_copy_in_lea(64, mdst, &i.m64, msrc, mdst, mov64);
+            }
+            None
+        }
+
         // addl/addq reg,reg in RM form: tied dst in `r*`, source in `rm*`.
         A::addl_rm(i) => {
             let (read, write) = rw_gpr(&i.r32);

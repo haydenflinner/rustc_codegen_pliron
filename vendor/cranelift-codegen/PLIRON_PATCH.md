@@ -3551,3 +3551,22 @@ entries and is not in this bug class.
     addresses, integer/vector zero rematerialization, insertion of flag-safe
     zero between `cmp` and `cmov`, and an early-return path without
     callee-save pushes.
+
+
+81. x64 narrow zero-extended compares and copy-forwarding into `lea`
+    (`PLIRON_X64_ZEXTCMP`, opt-in `=1`;
+    `src/isa/x64/inst.isle`, `src/isa/x64/lower/isle.rs`,
+    `src/isa/x64/inst/twoaddr.rs`): equality and unsigned compares of a
+    value proven to fit in 8/16/32 bits are emitted as byte/word/dword
+    `test` or immediate compares against the low register bits. Explicit
+    single-use `uextend` compares use the pre-extension input so the
+    extension itself becomes dead; multi-use extensions are left wide to
+    avoid lengthening the narrow input's live range. It remains opt-in: even with that restriction the x64 proxy benchmark removed `movz` instructions but increased register copies and total instructions, so it is not yet a default-on win. Immediate ranges are
+    raw-width (including `0x8000_0000` for a dword), signed compares and
+    sinkable loads are excluded, and the pre-existing memory-operand
+    compare folds keep priority. Separately, the post-RA two-address copy
+    fold now forwards a copy feeding a same-destination `lea` base or
+    index into that address when the replacement is encodable (not rsp as
+    a SIB index); `lea` writes no flags, so this form needs no dead-flags
+    proof. Regression: `pliron-clif-opt/tests/x64_copies_zext.rs` and the
+    existing `x64_twoaddr_lea` tests.

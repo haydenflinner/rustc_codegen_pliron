@@ -641,6 +641,37 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .is_none()
     }
 
+    /// pliron: `PLIRON_X64_ZEXTCMP=0` disables narrowing compares of values
+    /// proven zero-extended to byte/word/dword width.
+    #[inline]
+    fn pliron_zextcmp(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_ZEXTCMP").map_or(false, |v| v == "1")
+        });
+        *ON
+    }
+
+    /// pliron: explicit `uextend` narrowing is profitable when the compare
+    /// is the widened value's only direct use; then the extension becomes
+    /// dead instead of the narrow input merely gaining a second, longer use.
+    #[inline]
+    fn pliron_zextcmp_single_use(&mut self, val: Value) -> bool {
+        self.lower_ctx.value_single_direct_use(val)
+    }
+
+    /// pliron: the register-compare narrowing must not steal a unique-use
+    /// load from the memory-compare rules; `cmpb $imm, (mem)` is strictly
+    /// better than loading it merely to compare its low byte in a register.
+    #[inline]
+    fn pliron_zextcmp_not_sinkable_load(&mut self, val: Value) -> bool {
+        if let Some(inst) = self.is_sinkable_inst(val) {
+            if matches!(self.lower_ctx.dfg().insts[inst], InstructionData::Load { .. }) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// pliron: may `val` be tied to a two-address arithmetic destination
     /// without losing an immediate or memory-operand folding opportunity?
     /// Constants and sinkable loads are more profitable in the rhs RMI
@@ -843,6 +874,20 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     /// their immediate).
     fn pliron_intcc_eq_ne(&mut self, cc: &IntCC) -> bool {
         matches!(cc, IntCC::Equal | IntCC::NotEqual)
+    }
+
+    /// Equality plus the unsigned orderings are preserved by narrowing a
+    /// zero-extended operand when the other side is an in-range constant.
+    fn pliron_intcc_eq_ne_or_unsigned(&mut self, cc: &IntCC) -> bool {
+        matches!(
+            cc,
+            IntCC::Equal
+                | IntCC::NotEqual
+                | IntCC::UnsignedLessThan
+                | IntCC::UnsignedLessThanOrEqual
+                | IntCC::UnsignedGreaterThan
+                | IntCC::UnsignedGreaterThanOrEqual
+        )
     }
 
     fn pliron_zero_ext_at_most(&mut self, val: Value, bits: u16) -> bool {
