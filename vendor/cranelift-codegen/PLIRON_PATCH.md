@@ -3435,3 +3435,43 @@ entries and is not in this bug class.
     loads use the same raw-width immediate forms, avoiding the signed
     narrow immediate extractors for values such as 255/65535. Regression:
     `pliron-clif-opt/tests/x64_cisc_memop.rs`.
+
+77. x64 post-register-allocation spill-reload folding (2026-12-11):
+    `machinst/vcode.rs` recognizes a regalloc reload edit (`stack ->
+    register`) immediately feeding one x64 instruction and, when the
+    reloaded physical register is provably not read before it is overwritten
+    (with exact CFG physical live-outs computed from post-RA operands and
+    edit moves), rewrites that instruction's register operand to the spill
+    slot and removes the reload. Intervening edits that touch the register
+    or rewrite the slot reject the candidate; rematerialized reloads are not
+    treated as memory reloads. The dataflow worklist is event-capped (falling
+    back to the overwrite-only proof), and TAILDUP-spliced multi-block streams
+    use only that local proof rather than the wrong block's live-out set. The
+    backend hook is the small
+    `MachInst::fold_reload_operand` addition in `machinst/mod.rs`; x64's
+    implementation is `x64/inst/reloadfold.rs`. It covers exact-width GPR
+    ALU/logical forms, `cmp`, `test`, integer multiply forms, and cmov;
+    low-width reads are safe because GPR spill slots are 64-bit little-endian
+    stores and only the width encoded by the instruction is read. Symmetric
+    `cmp`/`test` register operands are commuted when that exposes the
+    memory-capable operand. The x64 `lea` used for plain integer addition is
+    rewritten to the corresponding memory-operand `add` only in the exact
+    base+index/no-displacement case where the non-tied addend is spilled and
+    the other addend is already the destination register (the same condition
+    under which x64 emission already encodes that `lea` as `add`). The hook
+    mutates nothing when it returns false. XMM/vector folding is not yet
+    enabled because legacy SSE memory forms have stronger alignment rules.
+    `PLIRON_X64_RELOADFOLD=0` disables the transform. Regression:
+    `pliron-clif-opt/tests/x64_reload_fold.rs`.
+    Measured on big-vps with release backend builds keyed by
+    `PLIRON_X64_RELOADFOLD=0/1` (static `llvm-objdump` counts; runtime
+    stdout sha256 identical in each pair): appbench folded rsp ALU/cmp
+    operands 113 -> 1059, rsp `mov` loads 68710 -> 67712, instructions
+    819588 -> 818581, `.text` 3562455 -> 3559527 bytes; spillbench 4 ->
+    144, 12905 -> 12750, 181403 -> 181243, 769955 -> 769539 bytes. In
+    `regex_automata::PikeVM::search_imp`: 0 -> 45 folded operands, 955 ->
+    910 rsp `mov` loads, 4273 -> 4218 instructions. In
+    `miniz_oxide::compress_inner`: 0 -> 6, 160 -> 154, 1833 -> 1828. In
+    the `syn` rlib: 91 -> 213, 25020 -> 24894, 264559 -> 264439,
+    1156834 -> 1156438 bytes. In the `toml_edit` rlib: 1 -> 179,
+    11123 -> 10941, 104082 -> 103900, 476337 -> 475720 bytes.

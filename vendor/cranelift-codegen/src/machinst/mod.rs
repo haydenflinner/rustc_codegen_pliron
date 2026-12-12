@@ -791,6 +791,19 @@ pub trait MachInstEmit: MachInst {
     /// Pretty-print the instruction.
     fn pretty_print_inst(&self, state: &mut Self::State) -> String;
 
+    /// PLIRON: whether this ISA implements `fold_reload_operand`.
+    const SUPPORTS_RELOADFOLD: bool = false;
+
+    /// PLIRON x64 reload folding: rewrite the read-only register operand
+    /// currently allocated to `reg` into the spill slot at `spill_offset`
+    /// (a `StackAMode::SpillSlot` offset). Called after register allocation;
+    /// implementations must return false without mutation unless the operand
+    /// is the instruction's only use of `reg`, is read-only, and the instruction
+    /// does not already have a memory operand.
+    fn fold_reload_operand(&mut self, _reg: Reg, _spill_offset: i32) -> bool {
+        false
+    }
+
     /// Attempt to fuse this instruction with a following instruction
     /// into a single instruction (e.g., an `ldp`/`stp` register pair).
     /// Called during emission with lookahead; both instructions carry
