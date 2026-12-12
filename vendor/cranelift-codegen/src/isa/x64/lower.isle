@@ -321,7 +321,7 @@
 (rule 4 (lower i @ (smul_overflow _ x y @ (value_type (ty_int_ref_16_to_64 ty))))
         (if-let (second_result flags) i)
         (if-let false (value_used flags))
-        (output_pair (x64_mul ty true x y) (value_regs_invalid)))
+        (output_pair (x64_smul_lo_value_regs ty x y) (value_regs_invalid)))
 
 (rule 5 (lower i @ (smul_overflow _ x y @ (value_type $I8)))
         (if-let (second_result flags) i)
@@ -332,7 +332,7 @@
       (construct_overflow_op (CC.O) (x64_mul8_with_flags_paired true x y)))
 
 (rule 3 (lower (smul_overflow _ x y @ (value_type (ty_int_ref_16_to_64 ty))))
-      (construct_overflow_op (CC.O) (x64_mul_lo_with_flags_paired ty true x y)))
+      (construct_overflow_op (CC.O) (x64_smul_lo_with_flags_paired ty x y)))
 
 ;;;; Rules for `sadd_sat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
