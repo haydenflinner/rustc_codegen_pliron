@@ -5,7 +5,7 @@
 //! semantics as the widening one-operand `imul`, but do not pin RAX/RDX.
 //! i8 has no compact form and must keep the one-operand `imulb`.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
 
 mod jtcommon;
 
