@@ -362,3 +362,58 @@ fn shrinkwrap_early_return_skips_callee_saves() {
         ret_block.join("\n")
     );
 }
+
+#[test]
+fn windows_seh_disables_shrinkwrap_for_valid_unwind_info() {
+    // Entry block >255 B before the branch to a call block: if shrink-wrapping
+    // moved the prologue into the call block on Windows x64, Win64 UNWIND_INFO
+    // would fail with CodeTooLarge (SizeOfProlog > 255) and produce invalid SEH
+    // unwind metadata across the early return.
+    let mut clif = String::from(
+        "function %f(i64, i64) -> i64 tail {\n\
+         \tsig0 = (i64) -> i64 tail\n\
+         \tfn0 = %g sig0\n\
+         block0(v0: i64, v1: i64):\n",
+    );
+    let mut acc = "v0".to_string();
+    for i in 0..48 {
+        let off = i * 8;
+        clif.push_str(&format!("\tv1{i:02} = load.i64 notrap v0+{off}\n"));
+        clif.push_str(&format!("\tv2{i:02} = iadd {acc}, v1{i:02}\n"));
+        acc = format!("v2{i:02}");
+    }
+    clif.push_str(&format!(
+        "\tv300 = icmp eq {acc}, v1\n\
+         \tbrif v300, block2(v1), block1\n\
+         block1:\n\
+         \tv301 = call fn0({acc})\n\
+         \tv302 = call fn0(v301)\n\
+         \tv303 = iadd v302, v1\n\
+         \tjump block2(v303)\n\
+         block2(v304: i64):\n\
+         \treturn v304\n\
+         }}\n"
+    ));
+
+    unsafe {
+        std::env::set_var("PLIRON_SHRINKWRAP", "1");
+    }
+    let mut b = settings::builder();
+    b.set("opt_level", "speed").unwrap();
+    b.set("unwind_info", "true").unwrap();
+    let isa = cranelift_codegen::isa::lookup_by_name("x86_64-pc-windows-msvc")
+        .unwrap()
+        .finish(settings::Flags::new(b))
+        .unwrap();
+    let f: Function = cranelift_reader::parse_functions(&clif).unwrap().remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let code = ctx.compiled_code().unwrap();
+    let unwind = code
+        .create_unwind_info(&*isa)
+        .expect("Windows x64 unwind info must not fail with CodeTooLarge");
+    assert!(
+        matches!(unwind, Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(_))),
+        "expected WindowsX64 unwind info"
+    );
+}

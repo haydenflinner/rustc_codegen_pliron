@@ -244,6 +244,9 @@ impl Context {
         // only uses sit in, buying it a loop-spanning live range (and
         // regalloc2 boundary moves on every region crossing).
         self.remat_sink(isa.triple().architecture == target_lexicon::Architecture::X86_64);
+        let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
+        crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+        crate::machinst::vcode::PLIRON_SW_OFF.with(|c| c.set(is_windows));
         if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
             self.const_sink();
             self.exit_const_sink();
@@ -251,12 +254,19 @@ impl Context {
             self.dup_param_elim();
             self.load_remat();
             self.amode_split();
-            self.shrink_split();
+            if !is_windows {
+                self.shrink_split();
+            }
             self.pliron_constsink();
         } else if matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64) {
-            // PLIRON: shrink-splitting is architecture-neutral. x86-64 now
-            // has the backend `pliron_frame_free` hook it needs.
-            self.shrink_split();
+            // PLIRON: shrink-splitting is architecture-neutral. x86-64 has
+            // the backend `pliron_frame_free` hook it needs, but Windows SEH
+            // `UNWIND_INFO` requires a single linear `[0..SizeOfProlog)`
+            // prologue (<= 255 B on Win64) and cannot represent an interior
+            // shrink-wrapped save block.
+            if !is_windows {
+                self.shrink_split();
+            }
         }
 
         // PLIRON: reorder pure insts so a shared operand's last use lands

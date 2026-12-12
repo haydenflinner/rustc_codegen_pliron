@@ -733,7 +733,9 @@ impl<I: VCodeInst> VCode<I> {
         if !*ON.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP").as_deref() != Ok("0")) {
             return None;
         }
-        if PLIRON_SW_OFF.with(|c| c.get()) {
+        if PLIRON_SW_OFF.with(|c| c.get())
+            || self.abi.call_conv() == crate::isa::CallConv::WindowsFastcall
+        {
             return None;
         }
         let fl = self.abi.frame_layout();
