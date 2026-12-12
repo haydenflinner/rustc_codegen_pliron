@@ -267,9 +267,13 @@ fn current_asm_inst() -> Option<&'static str> {
 // instructions whose read-only r/m operand has identical register and memory
 // semantics. Shape alone is insufficient: `bt` shares `test`'s shape but its
 // memory form indexes a bit string rather than using modulo-register semantics.
-fn x64_anymem_inst() -> bool {
+fn x64_anymem_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("PLIRON_X64_ANYMEM").as_deref() != Ok("0")) {
+    *ON.get_or_init(|| std::env::var("PLIRON_X64_ANYMEM").as_deref() != Ok("0"))
+}
+
+fn x64_anymem_inst() -> bool {
+    if !x64_anymem_enabled() {
         return false;
     }
     let Some(inst) = current_asm_inst() else {
@@ -301,13 +305,166 @@ fn x64_anymem_inst() -> bool {
     }
     matches!(
         inst,
-        "cmpb_mi" | "cmpw_mi" | "cmpl_mi" | "cmpq_mi"
-            | "cmpw_mi_sxb" | "cmpl_mi_sxb" | "cmpq_mi_sxb"
-            | "testb_mi" | "testw_mi" | "testl_mi" | "testq_mi"
-            | "imulb_m" | "imulw_m" | "imull_m" | "imulq_m"
-            | "imulw_rm" | "imull_rm" | "imulq_rm"
-            | "imulw_rmi" | "imull_rmi" | "imulq_rmi_sxl"
-            | "imulw_rmi_sxb" | "imull_rmi_sxb" | "imulq_rmi_sxb"
+        "cmpb_mi"
+            | "cmpw_mi"
+            | "cmpl_mi"
+            | "cmpq_mi"
+            | "cmpw_mi_sxb"
+            | "cmpl_mi_sxb"
+            | "cmpq_mi_sxb"
+            | "testb_mi"
+            | "testw_mi"
+            | "testl_mi"
+            | "testq_mi"
+            | "imulb_m"
+            | "imulw_m"
+            | "imull_m"
+            | "imulq_m"
+            | "imulw_rm"
+            | "imull_rm"
+            | "imulq_rm"
+            | "imulw_rmi"
+            | "imull_rmi"
+            | "imulq_rmi_sxl"
+            | "imulw_rmi_sxb"
+            | "imull_rmi_sxb"
+            | "imulq_rmi_sxb"
+    )
+}
+
+// PLIRON X64_ANYMEM_XMM (default on, `PLIRON_X64_ANYMEM_XMM=0` off):
+// extension forms over the integer ANYMEM baseline. The XMM whitelist has two
+// disjoint parts:
+//
+// * scalar `ss`/`sd` forms, legacy SSE included: their memory operands are
+//   only 4 or 8 bytes and have no 16-byte alignment requirement;
+// * VEX-encoded AVX/AVX2 forms: VEX memory operands do not require 16/32-byte
+//   alignment.
+//
+// Legacy SSE 128-bit packed forms (`addps`, `paddd`, `pand`, ...) are
+// deliberately absent: their memory operands must be 16-byte aligned, and x64
+// spill slots are only word-aligned in leaf/frameless functions (an odd number
+// of pushes or a frame without calls can leave RSP at 8 mod 16). Even when a
+// particular frame happens to be aligned, allocation-time operand constraints
+// are chosen before the final frame layout is known, so there is no sound
+// global fold for those forms.
+fn x64_anymem_xmm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    x64_anymem_enabled()
+        && *ON.get_or_init(|| std::env::var("PLIRON_X64_ANYMEM_XMM").as_deref() != Ok("0"))
+}
+
+fn x64_anymem_gpr_ext_inst() -> bool {
+    if !x64_anymem_xmm_enabled() {
+        return false;
+    }
+    let Some(inst) = current_asm_inst() else {
+        return false;
+    };
+    matches!(
+        inst,
+        // Extending moves read only the exact low 8/16/32 bits of the
+        // little-endian 64-bit spill slot.
+        "movsbw_rm" | "movsbl_rm" | "movsbq_rm"
+            | "movsww_rm" | "movswl_rm" | "movswq_rm" | "movslq_rm"
+            | "movzbw_rm" | "movzbl_rm" | "movzbq_rm"
+            | "movzww_rm" | "movzwl_rm" | "movzwq_rm"
+            // Bit scans and counts have identical register and memory source
+            // semantics (including their zero-input behavior).
+            | "bsfw_rm" | "bsfl_rm" | "bsfq_rm"
+            | "bsrw_rm" | "bsrl_rm" | "bsrq_rm"
+            | "tzcntw_a" | "tzcntl_a" | "tzcntq_a"
+            | "lzcntw_rm" | "lzcntl_rm" | "lzcntq_rm"
+            | "popcntw_rm" | "popcntl_rm" | "popcntq_rm"
+            // BMI/BMI2 three-register forms with one read-only r/m source.
+            | "mulxl_rvm" | "mulxq_rvm"
+            | "andnl_rvm" | "andnq_rvm"
+            | "bzhil_rmv" | "bzhiq_rmv"
+            | "shlxl_rmv" | "shlxq_rmv"
+            | "shrxl_rmv" | "shrxq_rmv"
+            | "sarxl_rmv" | "sarxq_rmv"
+            | "blsrl_vm" | "blsrq_vm"
+            | "blsmskl_vm" | "blsmskq_vm"
+            | "blsil_vm" | "blsiq_vm"
+            | "rorxl_rmi" | "rorxq_rmi"
+            // Integer-to-float conversions read their GPR r/m source only.
+            | "cvtsi2ssl_a" | "cvtsi2ssq_a" | "cvtsi2sdl_a" | "cvtsi2sdq_a"
+            | "vcvtsi2ssl_b" | "vcvtsi2ssq_b" | "vcvtsi2sdl_b" | "vcvtsi2sdq_b"
+            // GPR-to-XMM transfers read only the low 32/64 bits.
+            | "movd_a" | "movq_a" | "vmovd_a" | "vmovq_a"
+    )
+}
+
+fn x64_anymem_xmm_inst() -> bool {
+    if !x64_anymem_xmm_enabled() {
+        return false;
+    }
+    let Some(inst) = current_asm_inst() else {
+        return false;
+    };
+    matches!(
+        inst,
+        // Scalar floating point, both legacy SSE and VEX AVX. These memory
+        // operands are dword/qword and never require 16-byte alignment.
+        "addss_a" | "addsd_a" | "subss_a" | "subsd_a"
+            | "mulss_a" | "mulsd_a" | "divss_a" | "divsd_a"
+            | "minss_a" | "minsd_a" | "maxss_a" | "maxsd_a"
+            | "sqrtss_a" | "sqrtsd_a" | "ucomiss_a" | "ucomisd_a"
+            | "cmpss_a" | "cmpsd_a" | "cvtss2sd_a" | "cvtsd2ss_a"
+            | "cvtss2si_a" | "cvtss2si_aq" | "cvtsd2si_a" | "cvtsd2si_aq"
+            | "cvttss2si_a" | "cvttss2si_aq" | "cvttsd2si_a" | "cvttsd2si_aq"
+            | "vaddss_b" | "vaddsd_b" | "vsubss_b" | "vsubsd_b"
+            | "vmulss_b" | "vmulsd_b" | "vdivss_b" | "vdivsd_b"
+            | "vminss_b" | "vminsd_b" | "vmaxss_b" | "vmaxsd_b"
+            | "vsqrtss_b" | "vsqrtsd_b" | "vucomiss_a" | "vucomisd_a"
+            | "vcmpss_b" | "vcmpsd_b" | "vcvtss2sd_b" | "vcvtsd2ss_b"
+            | "vcvtss2si_a" | "vcvtss2si_aq" | "vcvtsd2si_a" | "vcvtsd2si_aq"
+            | "vcvttss2si_a" | "vcvttss2si_aq" | "vcvttsd2si_a" | "vcvttsd2si_aq"
+            // VEX packed floating-point arithmetic/bitwise forms, xmm and ymm.
+            | "vaddps_b" | "vaddpd_b" | "vsubps_b" | "vsubpd_b"
+            | "vmulps_b" | "vmulpd_b" | "vdivps_b" | "vdivpd_b"
+            | "vminps_b" | "vminpd_b" | "vmaxps_b" | "vmaxpd_b"
+            | "vsqrtps_b" | "vsqrtpd_b" | "vcmpps_b" | "vcmppd_b"
+            | "vandps_b" | "vandpd_b" | "vandnps_b" | "vandnpd_b"
+            | "vorps_b" | "vorpd_b" | "vxorps_b" | "vxorpd_b"
+            | "vaddps_y" | "vaddpd_y" | "vsubps_y" | "vsubpd_y"
+            | "vmulps_y" | "vmulpd_y" | "vdivps_y" | "vdivpd_y"
+            | "vminps_y" | "vminpd_y" | "vmaxps_y" | "vmaxpd_y"
+            | "vsqrtps_y" | "vsqrtpd_y"
+            // VEX packed integer arithmetic/bitwise/comparison forms, xmm and ymm.
+            | "vpaddb_b" | "vpaddw_b" | "vpaddd_b" | "vpaddq_b"
+            | "vpaddsb_b" | "vpaddsw_b" | "vpaddusb_b" | "vpaddusw_b"
+            | "vpsubb_b" | "vpsubw_b" | "vpsubd_b" | "vpsubq_b"
+            | "vpsubsb_b" | "vpsubsw_b" | "vpsubusb_b" | "vpsubusw_b"
+            | "vpand_b" | "vpandn_b" | "vpor_b" | "vpxor_b"
+            | "vpcmpeqb_b" | "vpcmpeqw_b" | "vpcmpeqd_b" | "vpcmpeqq_b"
+            | "vpcmpgtb_b" | "vpcmpgtw_b" | "vpcmpgtd_b" | "vpcmpgtq_b"
+            | "vpmullw_b" | "vpmulld_b" | "vpmuldq_b" | "vpmuludq_b"
+            | "vpmulhw_b" | "vpmulhuw_b" | "vpmulhrsw_b"
+            | "vpminsb_b" | "vpminsw_b" | "vpminsd_b"
+            | "vpminub_b" | "vpminuw_b" | "vpminud_b"
+            | "vpmaxsb_b" | "vpmaxsw_b" | "vpmaxsd_b"
+            | "vpmaxub_b" | "vpmaxuw_b" | "vpmaxud_b"
+            | "vpavgb_b" | "vpavgw_b"
+            | "vpabsb_a" | "vpabsw_a" | "vpabsd_a"
+            | "vpsllw_c" | "vpslld_c" | "vpsllq_c"
+            | "vpsrlw_c" | "vpsrld_c" | "vpsrlq_c" | "vpsraw_c" | "vpsrad_c"
+            | "vpaddb_y" | "vpaddw_y" | "vpaddd_y" | "vpaddq_y"
+            | "vpaddsb_y" | "vpaddsw_y" | "vpaddusb_y" | "vpaddusw_y"
+            | "vpsubb_y" | "vpsubw_y" | "vpsubd_y" | "vpsubq_y"
+            | "vpsubsb_y" | "vpsubsw_y" | "vpsubusb_y" | "vpsubusw_y"
+            | "vpand_y" | "vpandn_y" | "vpor_y" | "vpxor_y"
+            | "vpcmpeqb_y" | "vpcmpeqw_y" | "vpcmpeqd_y" | "vpcmpeqq_y"
+            | "vpcmpgtb_y" | "vpcmpgtw_y" | "vpcmpgtd_y" | "vpcmpgtq_y"
+            | "vpmullw_y" | "vpmulld_y" | "vpmuldq_y" | "vpmuludq_y"
+            | "vpmulhw_y" | "vpmulhuw_y"
+            | "vpminsb_y" | "vpminsw_y" | "vpminsd_y"
+            | "vpminub_y" | "vpminuw_y" | "vpminud_y"
+            | "vpmaxsb_y" | "vpmaxsw_y" | "vpmaxsd_y"
+            | "vpmaxub_y" | "vpmaxuw_y" | "vpmaxud_y"
+            | "vpavgb_y" | "vpavgw_y" | "vpabsb_y" | "vpabsw_y" | "vpabsd_y"
+            | "vpsllw_y" | "vpslld_y" | "vpsllq_y"
+            | "vpsrlw_y" | "vpsrld_y" | "vpsrlq_y" | "vpsraw_y" | "vpsrad_y"
     )
 }
 
@@ -344,7 +501,7 @@ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for Regallo
     fn read_gpr_mem(&mut self, op: &mut asm::GprMem<Gpr, Gpr>) {
         match op {
             asm::GprMem::Gpr(reg) => {
-                if x64_anymem_inst() && !reg.to_reg().is_real() {
+                if (x64_anymem_inst() || x64_anymem_gpr_ext_inst()) && !reg.to_reg().is_real() {
                     self.collector.add_operand(
                         reg.as_mut(),
                         OperandConstraint::Any,
@@ -397,6 +554,34 @@ impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for Regallo
 
     fn read_xmm(&mut self, reg: &mut Xmm) {
         self.collector.reg_use(reg);
+    }
+
+    fn read_xmm_mem(&mut self, op: &mut asm::XmmMem<Xmm, Gpr>) {
+        match op {
+            asm::XmmMem::Xmm(reg) => {
+                if x64_anymem_xmm_inst() && !reg.to_reg().is_real() {
+                    self.collector.add_operand(
+                        reg.as_mut(),
+                        OperandConstraint::Any,
+                        OperandKind::Use,
+                        OperandPos::Early,
+                    );
+                } else {
+                    self.collector.reg_use(reg);
+                }
+                // As with GPRs, consume the synchronous spill-offset side
+                // channel exactly here. x64 float-class spill slots are at
+                // least 16 bytes (32/64 in wide-vector functions) and stores
+                // are little-endian lane order, so every whitelisted scalar
+                // access and every VEX xmm/ymm access reads the same low bytes
+                // that the register form would have used.
+                if let Some(off) = crate::machinst::vcode::take_anymem_spill_offset() {
+                    let off = i32::try_from(off).expect("x64 anymem spill offset does not fit i32");
+                    *op = asm::XmmMem::Mem(x64_anymem_amode(off));
+                }
+            }
+            asm::XmmMem::Mem(amode) => self.read_amode(amode),
+        }
     }
 
     fn read_write_xmm(&mut self, reg: &mut PairedXmm) {
