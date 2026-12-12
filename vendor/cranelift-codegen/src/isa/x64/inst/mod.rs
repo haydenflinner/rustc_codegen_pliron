@@ -27,6 +27,7 @@ mod emit_state;
 mod emit_tests;
 pub mod external;
 pub mod regs;
+mod reloadfold;
 mod stack_switch;
 pub mod unwind;
 
@@ -2267,6 +2268,12 @@ impl MachInstEmit for Inst {
 
     fn pretty_print_inst(&self, _: &mut Self::State) -> String {
         PrettyPrint::pretty_print(self, 0)
+    }
+
+    const SUPPORTS_RELOADFOLD: bool = true;
+
+    fn fold_reload_operand(&mut self, reg: Reg, spill_offset: i32) -> bool {
+        reloadfold::fold_reload_operand(self, reg, spill_offset)
     }
 }
 
