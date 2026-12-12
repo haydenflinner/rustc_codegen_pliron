@@ -3525,3 +3525,59 @@ entries and is not in this bug class.
     (167 movs, 1833 instructions) and `search_imp` (329 movs, 4273
     instructions) are unchanged by this first fold set. Regression:
     `pliron-clif-opt/tests/x64_twoaddr_lea.rs`.
+
+142. `src/isa/x64/inst/external.rs` + `src/machinst/vcode.rs`
+    (`PLIRON_X64_ANYMEM`, default on, `=0` restores the
+    pre-fold allocation constraints): read-only GPR r/m operands of
+    an exact whitelist of integer ALU (`add/adc/and/or/sbb/sub/xor`), `cmp`,
+    `test`, `cmov*`, and signed-multiply forms are presented to regalloc2 as
+    early-use `OperandConstraint::Any` operands. The whitelist is exact
+    because operand shape is not enough: `bt` shares `test`'s shape but its
+    memory form has bit-string rather than modulo-register semantics. The
+    generated assembler visitor announces the exact instruction name through
+    the new `start_instruction` hook (see the assembler vendored patches).
+    During post-allocation application, an early-use `Any` operand receiving
+    `Allocation::stack(slot)` is not written back as a spillslot pseudo-reg.
+    Instead `vcode` publishes the byte offset for that one synchronous
+    operand application, and the x64 `read_gpr_mem` visitor rewrites the
+    enclosing `GprMem::Gpr` directly to the standard keyed
+    `[rsp + spill-offset]` amode. No register allocation entry is consumed
+    for the amode's fixed RSP base; physical-register allocation results are
+    unchanged. GPR spill slots are little-endian word stores, so the low
+    8/16/32/64-bit reads used by the whitelisted forms are exact. Read-write
+    and write-only `GprMem` operands are unaffected, as are non-whitelisted
+    instructions (`mov`, `lea`, `xchg`, shifts, division, `bt`, control
+    flow, and vector conversion/insert forms).
+    Measured incrementally on big-vps with release backend builds keyed
+    by `PLIRON_X64_ANYMEM=0/1` (the baseline already had the post-RA
+    reload-folder enabled): appbench folded rsp ALU/cmp
+    operands 1066 -> 4047, rsp `mov` loads 66251 -> 64352, rsp `mov`
+    stores 59279 -> 59532, all rsp references 142798 -> 144135,
+    instructions 814257 -> 811211, `.text` 3482631 -> 3474807 bytes;
+    spillbench 154 -> 553, 12304 -> 12038, 9128 -> 9134, 23893 ->
+    24033, 180378 -> 180085, 754563 -> 753715 bytes. Runtime stdout
+    sha256 is bit-identical in both pairs. In appbench `compress_inner`:
+    8 -> 25 folded operands, 135 -> 130 rsp `mov` loads, 88 -> 91 rsp
+    `mov` stores, 1789 -> 1754 instructions; appbench PikeVM
+    `search_imp`: 68 -> 134, 903 -> 889, 550 -> 553, 7189 -> 7131. In
+    spillbench `compress_inner`: 8 -> 24, 138 -> 131, 91 -> 93, 1809 ->
+    1788; spillbench `search_imp`: 46 -> 48, 524 -> 534, 390 -> 378,
+    3810 -> 3812. In the `syn` rlib: 204 -> 1178 folded operands,
+    24422 -> 23937 rsp `mov` loads, 20442 -> 20587 rsp `mov` stores,
+    263226 -> 262485 instructions, 1137246 -> 1135364 bytes. In
+    `toml_edit`: 143 -> 416, 10990 -> 10789, 10982 -> 11015, 103754 ->
+    103351, 470211 -> 469277 bytes. In `miniz_oxide`: 41 -> 202, 1106 ->
+    985, 1022 -> 1013, 16395 -> 16197, 74854 -> 74166 bytes. Total rsp
+    references can rise even while reload `mov`s fall: each folded use is
+    still a memory reference, and a multi-use spilled value may now be
+    read independently at each use instead of reusing one reload. Exact
+    hardware counts on the spillbench checksum binary nevertheless move
+    in the intended direction (median of three `perf_event_open` runs):
+    retired instructions 1262500367 -> 1241894177 (-1.63%) and L1D read
+    accesses 291688921 -> 289920653 (-0.60%). An experimental regalloc2
+    change that let all-`Any` bundles scan and evict for registers before
+    spilling was measured and not retained: versus plain ANYMEM it changed
+    folded operands by only -22/-7 in appbench/spillbench, moved whole-file
+    instructions by -71/+17, and changed exact dynamic retired instructions
+    and L1D reads by well under 0.1%, while adding allocator complexity and
+    extra scan work. Regression: `pliron-clif-opt/tests/x64_anymem.rs`.

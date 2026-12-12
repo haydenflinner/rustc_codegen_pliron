@@ -38,6 +38,25 @@ use core::mem::take;
 use core::ops::Range;
 use cranelift_entity::{EntityRef, Keys, entity_impl};
 
+// PLIRON X64_ANYMEM: byte offset of the stack allocation currently being
+// applied to a memory-capable operand. `-1` means none.
+thread_local! {
+    static ANYMEM_SPILL_OFFSET: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+}
+
+pub(crate) fn set_anymem_spill_offset(offset: i64) {
+    ANYMEM_SPILL_OFFSET.with(|c| c.set(offset));
+}
+
+pub(crate) fn take_anymem_spill_offset() -> Option<i64> {
+    let off = ANYMEM_SPILL_OFFSET.with(|c| c.replace(-1));
+    (off >= 0).then_some(off)
+}
+
+pub(crate) fn clear_anymem_spill_offset() {
+    ANYMEM_SPILL_OFFSET.with(|c| c.set(-1));
+}
+
 /// PLIRON: `PLIRON_EDGEMERGE` key (see `VCode::edge_merge_key`).
 type EdgeKey = (SmallVec<[(Allocation, Allocation); 4]>, BlockIndex, bool);
 
@@ -4059,11 +4078,12 @@ impl<I: VCodeInst> VCode<I> {
                 // changes).
                 let mut zord = 0u32;
                 insts[iix.index()].get_operands(
-                    &mut |reg: &mut Reg, constraint, kind, _pos| {
+                    &mut |reg: &mut Reg, constraint, kind, pos| {
                         let alloc =
                             allocs.next().expect("enough allocations for all operands");
                         let this_ord = zord;
                         zord += 1;
+                        let mut anymem_stack = false;
 
                         if !zuses.is_empty()
                             && zuses.contains(&(iix.index() as u32, this_ord))
@@ -4079,15 +4099,32 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             *reg = alloc;
                         } else if let Some(alloc) = alloc.as_stack() {
-                            let alloc: Reg = alloc.into();
-                            *reg = alloc;
+                            // PLIRON X64_ANYMEM: leave an early-use `Any`
+                            // stack operand unwritten and publish its byte
+                            // offset; the x64 visitor rewrites the enclosing
+                            // `GprMem` to the spill amode synchronously.
+                            anymem_stack = constraint == OperandConstraint::Any
+                                && kind == OperandKind::Use
+                                && pos == OperandPos::Early;
+                            if anymem_stack {
+                                let off = self.abi.get_spillslot_offset(alloc);
+                                let off = i32::try_from(off)
+                                    .expect("x64 anymem spill offset does not fit i32");
+                                set_anymem_spill_offset(i64::from(off));
+                            } else {
+                                let alloc: Reg = alloc.into();
+                                *reg = alloc;
+                            }
                         }
-                        match kind {
-                            OperandKind::Def => defs.push(*reg),
-                            OperandKind::Use => uses.push(*reg),
+                        if !anymem_stack {
+                            match kind {
+                                OperandKind::Def => defs.push(*reg),
+                                OperandKind::Use => uses.push(*reg),
+                            }
                         }
                     },
                 );
+                clear_anymem_spill_offset();
                 preg_ops[iix.index()] = (uses, defs);
                 debug_assert!(allocs.next().is_none());
             };

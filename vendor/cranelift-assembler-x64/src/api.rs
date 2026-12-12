@@ -151,6 +151,11 @@ impl AsReg for u8 {
 /// virtual registers (`[128..N)`) to physical registers (`[0..16)`) without
 /// re-allocating the entire instruction object.
 pub trait RegisterVisitor<R: Registers> {
+    /// PLIRON: announce the unique generated instruction name before its
+    /// operands are visited. Backends use this to distinguish operand shapes
+    /// that are identical at the type level; the default keeps this a no-op.
+    fn start_instruction(&mut self, _name: &'static str) {}
+
     /// Visit a read-only register.
     fn read_gpr(&mut self, reg: &mut R::ReadGpr);
     /// Visit a read-write register.

@@ -37,3 +37,9 @@ Submit upstream once proven, then drop this copy.
    +avx512vl for ymm-index forms). All `.custom(Encode)` — emitted via
    `emit_vsib` in cranelift-assembler-x64. Feeds `vgather`/`vscatter`
    (cranelift-codegen patch 28).
+
+6. `src/generate/inst.rs`: generated `visit` methods call
+   `RegisterVisitor::start_instruction("<table-name>")` before visiting
+   operands. This supports exact instruction-aware operand constraint
+   selection for x64 allocation-time memory operands
+   (`PLIRON_X64_ANYMEM`).
