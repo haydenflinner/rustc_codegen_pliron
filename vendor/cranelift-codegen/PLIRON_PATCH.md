@@ -3625,9 +3625,30 @@ entries and is not in this bug class.
     integer-to-float conversions, and GPR-to-XMM transfers. x86 Rosetta
     regression coverage in `pliron-clif-opt/tests/x64_anymem.rs` includes
     high-pressure scalar f32/f64, AVX scalar, AVX xmm, AVX2 ymm, bit-exact
-    scalar execution, and `movz*` spill-operand tests. Dynamic-count and
-    code-size measurements for this extension belong here once the big-vps
-    release A/B run completes.
+    scalar execution, and `movz*` spill-operand tests. x86-64 release
+    verification passes `x64_anymem` 14/14, `pliron-clif-opt --lib` 237/237,
+    `rafuzz.py quick --jobs 2`, tiny-skia 218/218 under both gate settings,
+    and the full release `test.sh`. The keyed-backend A/B keeps integer
+    ANYMEM enabled in both sides and changes only `PLIRON_X64_ANYMEM_XMM`.
+    Static `llvm-objdump` counts, off -> on: appbench folded XMM operands 0 ->
+    550 (456 scalar, 94 packed), GPR folded operands 4535 -> 4824,
+    total folded operands 4535 -> 5374, instructions 815591 -> 815160,
+    `.text` 3494679 -> 3493671 bytes, XMM-class spill-move loads 8810 ->
+    8525, `movss`/`movsd`/`movups` spill loads 1659 -> 1659; appbench stdout
+    is bit-identical. In the tiny-skia rlib: folded XMM operands 0 -> 170
+    (all scalar in this build), GPR folded operands 427 -> 521,
+    total folded operands 427 -> 691, instructions 98577 -> 98335, `.text`
+    473764 -> 472888 bytes, XMM-class spill-move loads 3519 -> 3420,
+    `movss`/`movsd`/`movups` spill loads 1467 -> 1467. tiny-skia-path, whose
+    geometry code is particularly scalar-FP pressure-heavy, folds 0 -> 333
+    XMM operands, drops instructions 23578 -> 23394, XMM-class spill-move
+    loads 1155 -> 975, and `.text` 115384 -> 114687 bytes. The tiny-skia
+    fill example's output PNG is byte-identical across the gate
+    (`2c0c194bb08b39f08e8a0477b6ec4c86bcb0b5489bdebc638584248944c80888`).
+    The unchanged `movss`/`movsd`/`movups` subset is not evidence of no
+    reload elimination here: register-allocation spill moves for float-class
+    values are emitted as whole-class vector moves (predominantly `movdqu`
+    in these binaries), whose loads do fall as shown above.
 
 82. x64 per-function wide-vector moves and AVX2 byte masks
     (`src/lib.rs`, `src/isa/x64/inst/mod.rs`, `src/isa/x64/lower.isle`):
