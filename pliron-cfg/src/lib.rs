@@ -38,6 +38,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-12: rotate each natural loop once. After the exit-test header
+    // rotates, its first body block becomes the new header; rotating that
+    // block too cascaded down the body and copied the whole first iteration
+    // ahead of the residual loop. Direct members of a loop already rotated
+    // in the pipeline are skipped; nested loops keep their own innermost loop.
+    // appbench x64 .text: winnow 14,775 -> 11,913 B, serde_json parse_line_col
+    // 7,104 -> 5,824 B, winnow try_from_dec_int<i64> shape 808 -> 464 B,
+    // total 2,772,360 -> 2,730,968 B; executed instructions were neutral
+    // (all eight workloads within ±0.2%). `PLIRON_LOOPROT_ONCE=0` off.
+    "PLIRON_LOOPROT_ONCE",
     // 2026-12-12: x64 allocation-time memory operands for read-only integer
     // ALU/cmp/test/cmov/imul r/m inputs. The vendored x64 backend reads this
     // knob directly and defaults it the same way; see

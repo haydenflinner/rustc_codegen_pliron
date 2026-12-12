@@ -53,11 +53,23 @@ pub fn run_with(
     let cold = pliron_cfg::env_is("PLIRON_LOOPROT_COLD", "1") || pliron_cfg::env_is("PLIRON_COLDMARK", "1");
     let reducible = crate::jumpthread::keep_reducible();
     let merge = pliron_cfg::env_is("PLIRON_LOOPROT_MERGE", "1");
+    // Rotating the exit-test header makes the first body block the loop's
+    // new header. That block often ends in a data exit (a digit-validity or
+    // overflow test), and rotating it too repeats the transform down the
+    // body: every block of the first iteration is copied once ahead of the
+    // residual loop. LLVM rotates the loop once and shares the body. Track
+    // the direct members of each rotated loop and leave them unrotated for
+    // the pipeline; nested loops keep their own innermost loop and
+    // remain candidates (`PLIRON_LOOPROT_ONCE=0` restores the cascade).
+    let once = pliron_cfg::env_is("PLIRON_LOOPROT_ONCE", "1");
     let mut n = 0;
     let blocks: Vec<Block> = func.layout.blocks().collect();
     for h in blocks {
         if n >= MAX_ROTATIONS {
             break;
+        }
+        if once && an.looprot_body.contains(&h) {
+            continue;
         }
         if cold && (func.layout.is_cold(h) || prof.get(&h) == Some(&0)) {
             continue;
@@ -74,30 +86,47 @@ pub fn run_with(
         }
         let ok = {
             let (cfg, domtree) = an.cfg_dt(func);
-            rotatable(func, cfg, domtree, h, t, s1, s2)
-                && (!reducible || {
-                    // `PLIRON_REDUCIBLE`: the latch takes a copy of `h`'s
-                    // `brif`; refuse when one of its edges would be a loop
-                    // side entrance (see `jumpthread::side_enters`).
-                    let ls: Vec<Block> = cfg
-                        .pred_iter(h)
-                        .filter(|p| domtree.block_dominates(h, p.block))
-                        .map(|p| p.block)
-                        .collect();
-                    let mut la = LoopAnalysis::new();
-                    la.compute(func, cfg, domtree);
-                    // Both arms inside the loop (the header is a dispatch,
-                    // not an exit test): after the copy the loop is
-                    // entered at `s1` from `h` and at `s2` from `h` as
-                    // well — two entries, no header (regex-syntax's
-                    // `escape_into`). One arm must leave the loop.
-                    let both_in = la.is_loop_header(h).is_some_and(|lh| {
-                        la.is_in_loop(s1, lh) && la.is_in_loop(s2, lh)
+            if !rotatable(func, cfg, domtree, h, t, s1, s2) {
+                None
+            } else {
+                // `PLIRON_REDUCIBLE`: the latch takes a copy of `h`'s
+                // `brif`; refuse when one of its edges would be a loop
+                // side entrance (see `jumpthread::side_enters`). The loop
+                // analysis also names the direct body blocks: rotating one
+                // of them after rotating `h` is the first-iteration-copy
+                // cascade above.
+                let ls: Vec<Block> = cfg
+                    .pred_iter(h)
+                    .filter(|p| domtree.block_dominates(h, p.block))
+                    .map(|p| p.block)
+                    .collect();
+                let mut la = LoopAnalysis::new();
+                la.compute(func, cfg, domtree);
+                let lp = la.is_loop_header(h);
+                // Both arms inside the loop (the header is a dispatch,
+                // not an exit test): after the copy the loop is
+                // entered at `s1` from `h` and at `s2` from `h` as
+                // well — two entries, no header (regex-syntax's
+                // `escape_into`). One arm must leave the loop.
+                let both_in = lp.is_some_and(|lh| {
+                    la.is_in_loop(s1, lh) && la.is_in_loop(s2, lh)
+                });
+                let shape_ok = !reducible
+                    || (!both_in && !ls.iter().any(|&l| crate::jumpthread::side_enters(func, &la, l, h)));
+                if !shape_ok {
+                    None
+                } else {
+                    let members = lp.map(|lp| {
+                        func.layout
+                            .blocks()
+                            .filter(|&b| la.innermost_loop(b) == Some(lp))
+                            .collect::<Vec<_>>()
                     });
-                    !both_in && !ls.iter().any(|&l| crate::jumpthread::side_enters(func, &la, l, h))
-                })
+                    Some(members)
+                }
+            }
         };
-        if ok {
+        if let Some(members) = ok {
             // The header's own increments move to the latch first, so
             // the rotated loop carries one index (`PLIRON_LOOPROT_SINK=0`
             // disables).
@@ -108,6 +137,9 @@ pub fn run_with(
             let (cfg, domtree) = an.cfg_dt(func);
             if rotate(func, cfg, domtree, h, derived, &u) {
                 n += 1;
+                if once && let Some(members) = members {
+                    an.looprot_body.extend(members);
+                }
                 // Edge splits/clones rewired the CFG — the next candidate's
                 // reads must see the new shape.
                 an.invalidate(func);
