@@ -2292,7 +2292,7 @@ pub fn lower_module<'a>(
     host: &dyn Host,
 ) -> Lowered {
     let ctx: &Context = ctx_slot.get();
-    VA_TRAMPS.with(|v| v.borrow_mut().clear());
+    va_tramps_push();
     crate::types::set_wide_avx2(scan_avx2_wide(ctx, st, isa));
     let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
     let cc = isa.default_call_conv();
@@ -3274,7 +3274,7 @@ pub fn lower_module<'a>(
             .unwrap_or_else(|e| panic!("define data {n}: {e}"));
     }
     pliron_cfg::trace("*phaseC*", tpc.elapsed().as_secs_f64() * 1e3, name);
-    let mut va_list: Vec<String> = VA_TRAMPS.with(|v| v.borrow_mut().drain().collect());
+    let mut va_list: Vec<String> = va_tramps_pop().into_iter().collect();
     va_list.sort();
     let va_asm: String = va_list.concat();
     Lowered {
@@ -3654,6 +3654,22 @@ mod tests {
             .expect("__cranelift_x86_pshufb symbol");
         assert!(!product.object.symbol(sym).is_undefined());
     }
+
+    #[test]
+    fn va_tramp_frames_nest() {
+        va_tramps_push();
+        va_tramps_insert("outer".to_string());
+        va_tramps_push();
+        va_tramps_insert("inner".to_string());
+        assert_eq!(
+            va_tramps_pop().into_iter().collect::<Vec<_>>(),
+            vec!["inner".to_string()]
+        );
+        assert_eq!(
+            va_tramps_pop().into_iter().collect::<Vec<_>>(),
+            vec!["outer".to_string()]
+        );
+    }
 }
 
 /// Result of running the wasm module through the CLIF pipeline: per-function
@@ -3704,7 +3720,7 @@ pub fn lower_clif_wasm(
     consume: Option<&mut dyn FnMut(&[String], &[String], &str, ir::Function)>,
 ) -> WasmClif {
     let ctx: &Context = ctx_slot.get();
-    VA_TRAMPS.with(|v| v.borrow_mut().clear());
+    va_tramps_push();
     // `PLIRON_LOWERFREE`: nothing below phase (A) reads `ctx`.
     let free_ctx = lowerfree() && st.dbg.is_none();
     // wasm32 is not a Cranelift target; the bookkeeping ObjectModule and
@@ -4089,6 +4105,7 @@ pub fn lower_clif_wasm(
         .collect();
     pliron_cfg::mark(&format!("wasm-pB {cgu}"));
     CUR_FN.with(|c| c.borrow_mut().clear());
+    va_tramps_pop();
     WasmClif {
         funcs: out,
         fn_names,
@@ -4340,8 +4357,30 @@ thread_local! {
     static CUR_FN: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// `%al=8` trampoline asm texts to assemble into the object (see `va_sym`
     /// and the variadic indirect-call path in `lower_call`).
-    static VA_TRAMPS: std::cell::RefCell<FxHashSet<String>> =
-        std::cell::RefCell::new(FxHashSet::default());
+    static VA_TRAMPS: std::cell::RefCell<Vec<FxHashSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Start one lowering's variadic-trampoline frame. CGU work can nest on a
+/// worker thread when a phase-(B) drain steals another CGU job, so this is a
+/// stack rather than one thread-local set: an inner module must not clear or
+/// drain the outer module's trampolines.
+fn va_tramps_push() {
+    VA_TRAMPS.with(|v| v.borrow_mut().push(FxHashSet::default()));
+}
+
+fn va_tramps_insert(asm: String) {
+    VA_TRAMPS.with(|v| {
+        let mut v = v.borrow_mut();
+        if v.is_empty() {
+            v.push(FxHashSet::default());
+        }
+        v.last_mut().unwrap().insert(asm);
+    });
+}
+
+fn va_tramps_pop() -> FxHashSet<String> {
+    VA_TRAMPS.with(|v| v.borrow_mut().pop().unwrap_or_default())
 }
 
 /// `%al=8` + tail-`jmp` stub so foreign variadic callees dump all xmm regs.
@@ -6354,7 +6393,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             self.va_fids.insert(t.clone(), id);
         }
         let macho = self.m.isa().triple().binary_format == target_lexicon::BinaryFormat::Macho;
-        VA_TRAMPS.with(|v| v.borrow_mut().insert(va_tramp_asm(sym, macho)));
+        va_tramps_insert(va_tramp_asm(sym, macho));
         t
     }
 
@@ -9109,7 +9148,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             }
                             let macho = self.m.isa().triple().binary_format
                                 == target_lexicon::BinaryFormat::Macho;
-                            VA_TRAMPS.with(|v| v.borrow_mut().insert(va_tramp_ind_asm(reg, macho)));
+                            va_tramps_insert(va_tramp_ind_asm(reg, macho));
                             Ok(self.call_fref(self.va_fids[&t]))
                         }
                         // fp lands on the stack (rare): call it directly; %al
