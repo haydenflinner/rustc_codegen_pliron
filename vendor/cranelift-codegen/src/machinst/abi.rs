@@ -2655,8 +2655,13 @@ impl<M: ABIMachineSpec> Callee<M> {
             .ok()
             .and_then(|s| s.checked_mul(bytes))
             .ok_or(CodegenError::ImplLimitExceeded)?;
+        // PLIRON: when a frame has both locals and spill slots, put the
+        // whole spill area first regardless of its size. regalloc2 lays hot
+        // spill slots at its low end on rsp-relative targets, so even a large
+        // spill area keeps the hot traffic in disp8 range; the old <=128B cap
+        // inverted exactly the high-pressure frames that needed this most.
         let spills_first =
-            M::spills_first() && spillslot_bytes > 0 && spillslot_bytes <= 128 && self.stackslots_size > 128;
+            M::spills_first() && spillslot_bytes > 0 && self.stackslots_size > 0;
         let stackslots_offset = if spills_first && self.stackslots_size > 0 {
             checked_round_up(spillslot_bytes, mask).ok_or(CodegenError::ImplLimitExceeded)?
         } else {

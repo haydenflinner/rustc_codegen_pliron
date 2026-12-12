@@ -624,7 +624,7 @@ source, not `pliron-cfg`'s `DEFAULT_ON`.
 
 | knob | read by | what it does | status |
 |---|---|---|---|
-| `PLIRON_RA2_FREQ=0..5` | regalloc2 `cfg.rs` | block-frequency spill weights; 3 normalizes by the hottest block | on (3) |
+| `PLIRON_RA2_FREQ=0..5` | regalloc2 `cfg.rs` | block-frequency spill weights; 3 normalizes by the hottest block, 5 is x64's demote-only default | on (5 x64 / 3 larger files) |
 | `PLIRON_RA2_LOOPSPLIT=<n>` | regalloc2 `process.rs` | split a bundle at the entry/exit of the small loop (<= n insts) around its hottest use | on (16) |
 | `PLIRON_RA2_LOOPDEPTH=1` | regalloc2 `cfg.rs` | only dominance-checked back edges count for loop depth | opt-in (2026-11-18: blind-sig +1.6%; reject) |
 | `PLIRON_RA2_FREQSPLIT=1` | regalloc2 `process.rs` | move a split point to the cheapest block boundary | opt-in (2026-11-18: json +0.07%, protobuf +0.02% non-nop; not for default) |

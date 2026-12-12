@@ -343,13 +343,14 @@ pub(crate) fn spillhoist_on() -> bool {
     false
 }
 
-/// PLIRON: `PLIRON_RA2_SLOTLIVE=1` (opt-in): spill slots are shared by
+/// PLIRON: `PLIRON_RA2_SLOTLIVE` (default on since 2026-12-11, `=0` off):
+/// spill slots are shared by
 /// live ranges, not spillset extents (`ion/spill.rs`).
 pub(crate) fn slotlive_on() -> bool {
     #[cfg(feature = "std")]
     {
         static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        env_f32("PLIRON_RA2_SLOTLIVE", &C, 0.0) != 0.0
+        env_f32("PLIRON_RA2_SLOTLIVE", &C, 1.0) != 0.0
     }
     #[cfg(not(feature = "std"))]
     false
@@ -2189,8 +2190,8 @@ pub trait Function {
 
     /// PLIRON: this block's execution frequency relative to the entry
     /// block, from the frontend's static branch probabilities, for spill
-    /// weights under `PLIRON_RA2_FREQ`; `None` keeps the loop-depth
-    /// estimate for the block.
+    /// weights under `PLIRON_RA2_FREQ` (or its register-file-dependent
+    /// default); `None` keeps the loop-depth estimate for the block.
     fn block_hotness(&self, _block: Block) -> Option<f32> {
         None
     }
@@ -2220,6 +2221,14 @@ pub trait Function {
     /// to which direction the stack grows and different clients may
     /// have different preferences.
     fn multi_spillslot_named_by_last_slot(&self) -> bool {
+        false
+    }
+
+    /// PLIRON: whether low spill-slot word indices are the cheap end of the
+    /// frame and should receive the hottest slots (rsp-relative x64: disp8).
+    /// The default keeps the historical top-oriented layout used by fp-relative
+    /// pair forms (AArch64 `ldp`/`stp`).
+    fn spillslots_prefer_low(&self) -> bool {
         false
     }
 

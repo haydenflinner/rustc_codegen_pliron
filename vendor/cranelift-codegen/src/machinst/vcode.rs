@@ -27,7 +27,7 @@ use crate::{LabelValueLoc, ValueLocRange};
 use crate::{machinst::*, trace_log_enabled};
 use regalloc2::{
     Allocation, Edit, Function as RegallocFunction, InstOrEdit, InstPosition, InstRange, Operand,
-    OperandConstraint, OperandKind, PReg, PRegSet, ProgPoint, RegClass,
+    OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, ProgPoint, RegClass,
 };
 
 use crate::HashMap;
@@ -1841,11 +1841,12 @@ impl<I: VCodeInst> VCode<I> {
     }
 
     /// PLIRON: fill `block_freq` (see the field) before regalloc when
-    /// `PLIRON_RA2_FREQ` is set: the same graph, cold marks and branch
-    /// hints the emission-time placement uses.
+    /// `PLIRON_RA2_FREQ` is nonzero/unset: the same graph, cold marks and
+    /// branch hints the emission-time placement uses.
     pub fn compute_block_freq(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // Unset = on (regalloc2's mode 3); `PLIRON_RA2_FREQ=0` turns it off.
+        // Unset = on (regalloc2's register-file-dependent default);
+        // `PLIRON_RA2_FREQ=0` turns it off.
         if !*ON.get_or_init(|| std::env::var("PLIRON_RA2_FREQ").map_or(true, |v| v != "0")) {
             return;
         }
@@ -3445,6 +3446,165 @@ impl<I: VCodeInst> VCode<I> {
                 .unwrap_or(u64::MAX)
         });
         let mut eh_local = 0u64;
+        // PLIRON X64_RELOADFOLD: exact physical-register live-outs for
+        // the original CFG. A fold may drop a reload only when the reloaded
+        // preg is overwritten before every later read, or is not live-out
+        // of its block at all. Regalloc locations are already fixed here,
+        // so this is a backwards bitset dataflow over post-RA instruction
+        // operands plus edge/copy edits. (`PRegSet` is four words, so the
+        // per-transfer cost is constant.) Compute it without mutating the
+        // instructions: the per-block emission path applies allocations
+        // lazily below.
+        let reloadfold_has_reload = regalloc.edits.iter().any(|(_, edit)| {
+            matches!(edit, Edit::Move { from, to } if from.as_stack().is_some() && to.as_reg().is_some())
+        });
+        let reloadfold_liveout: Option<Vec<regalloc2::PRegSet>> = if I::SUPPORTS_RELOADFOLD
+            && reloadfold_has_reload
+            && std::env::var("PLIRON_X64_RELOADFOLD").as_deref() != Ok("0")
+        {
+            #[derive(Clone, Copy)]
+            enum LiveEvent {
+                Inst(usize),
+                Edit {
+                    from: Option<PReg>,
+                    to: Option<PReg>,
+                },
+            }
+
+            let mut inst_ops = vec![
+                (regalloc2::PRegSet::empty(), regalloc2::PRegSet::empty());
+                self.num_insts()
+            ];
+            for i in 0..self.num_insts() {
+                let iix = InsnIndex::new(i);
+                let (uses, defs) = &mut inst_ops[i];
+                let mut allocs = regalloc.inst_allocs(iix).iter();
+                self.insts[i].get_operands(
+                    &mut |_reg: &mut Reg, _constraint: OperandConstraint, kind: OperandKind, _pos: OperandPos| {
+                    let alloc = allocs
+                        .next()
+                        .expect("enough allocations for all operands");
+                    if let Some(preg) = alloc.as_reg() {
+                        match kind {
+                            OperandKind::Use => uses.add(preg),
+                            OperandKind::Def => defs.add(preg),
+                        }
+                    }
+                });
+                debug_assert!(allocs.next().is_none());
+                for preg in self.clobbers.get(&iix).cloned().unwrap_or_default() {
+                    defs.add(preg);
+                }
+            }
+
+            let mut block_events: Vec<Vec<LiveEvent>> = Vec::with_capacity(self.num_blocks());
+            let mut preds: Vec<SmallVec<[usize; 4]>> = (0..self.num_blocks())
+                .map(|_| SmallVec::new())
+                .collect();
+            for b in 0..self.num_blocks() {
+                let bi = BlockIndex::new(b);
+                let mut events = Vec::new();
+                for item in regalloc.block_insts_and_edits(&self, bi) {
+                    match item {
+                        InstOrEdit::Inst(iix) => events.push(LiveEvent::Inst(iix.index())),
+                        InstOrEdit::Edit(Edit::Move { from, to }) => {
+                            events.push(LiveEvent::Edit {
+                                from: from.as_reg(),
+                                to: to.as_reg(),
+                            });
+                        }
+                    }
+                }
+                block_events.push(events);
+                for succ in self.block_succs(bi) {
+                    preds[succ.index()].push(b);
+                }
+            }
+
+            let mut live_in = vec![regalloc2::PRegSet::empty(); self.num_blocks()];
+            let mut live_out = vec![regalloc2::PRegSet::empty(); self.num_blocks()];
+            let mut queued = vec![false; self.num_blocks()];
+            // Emission order is already a good topological approximation;
+            // reversing it visits successors before their predecessors for
+            // this backwards analysis. Bound the worklist by a constant
+            // number of total event visits: exact live-outs are only a
+            // folding refinement, so a pathological CFG can safely fall
+            // back to the overwrite-only proof rather than make emission
+            // superlinear.
+            let mut queue: std::collections::VecDeque<usize> = final_order
+                .iter()
+                .rev()
+                .map(|b| b.index())
+                .collect();
+            for &b in &queue {
+                queued[b] = true;
+            }
+            let event_cap = 8 * (self.num_blocks()
+                + block_events.iter().map(Vec::len).sum::<usize>())
+                + 16;
+            let mut event_steps = 0usize;
+            let mut converged = true;
+            while let Some(b) = queue.pop_front() {
+                event_steps += block_events[b].len() + 1;
+                if event_steps > event_cap {
+                    converged = false;
+                    break;
+                }
+                queued[b] = false;
+                let bi = BlockIndex::new(b);
+                let mut out = regalloc2::PRegSet::empty();
+                for succ in self.block_succs(bi) {
+                    out.union_from(live_in[succ.index()]);
+                }
+                let mut live = out;
+                for &event in block_events[b].iter().rev() {
+                    match event {
+                        LiveEvent::Inst(i) => {
+                            let (uses, defs) = inst_ops[i];
+                            for preg in defs {
+                                live.remove(preg);
+                            }
+                            for preg in uses {
+                                live.add(preg);
+                            }
+                        }
+                        LiveEvent::Edit { from, to } => {
+                            if let Some(preg) = to {
+                                live.remove(preg);
+                            }
+                            if let Some(preg) = from {
+                                live.add(preg);
+                            }
+                        }
+                    }
+                }
+                if live != live_in[b] || out != live_out[b] {
+                    live_in[b] = live;
+                    live_out[b] = out;
+                    for &pred in &preds[b] {
+                        if !queued[pred] {
+                            queued[pred] = true;
+                            queue.push_back(pred);
+                        }
+                    }
+                }
+            }
+            if converged { Some(live_out) } else { None }
+        } else {
+            None
+        };
+
+        let reloadfold_edit_index: FxHashMap<*const Edit, usize> = if reloadfold_liveout.is_some() {
+            regalloc
+                .edits
+                .iter()
+                .enumerate()
+                .map(|(i, (_, e))| (e as *const Edit, i))
+                .collect()
+        } else {
+            FxHashMap::default()
+        };
+
         // PLIRON POSTIDXNEG: function-global vreg use counts, built at
         // most once (not once per emitted block).
         let mut postidxneg_vuse: Option<FxHashMap<usize, u32>> = None;
@@ -3603,7 +3763,7 @@ impl<I: VCodeInst> VCode<I> {
                     new_offset = new_offset
                         .max(((buffer.cur_offset() + phase + la - 1) & !(la - 1)) - phase);
                     pad_align = la;
-                    if la > 32 {
+                    if la > 16 {
                         buffer.require_alignment(la);
                     }
                 }
@@ -5120,6 +5280,329 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
 
+            // PLIRON X64_RELOADFOLD (`PLIRON_X64_RELOADFOLD=0` off,
+            // default on): fold a spill reload into the memory operand of
+            // the single instruction it feeds. Nothing between the reload
+            // and that instruction may touch the reloaded register or write
+            // the slot; the register must be the instruction's only use of
+            // that physical register and must be overwritten before any
+            // later read. The liveness proof is one reverse scan over the
+            // block: 0 means unknown/live-out, 1 means an overwrite comes
+            // first, and 2 means a read comes first.
+            static RELOADFOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if I::SUPPORTS_RELOADFOLD
+                && *RELOADFOLD
+                    .get_or_init(|| std::env::var("PLIRON_X64_RELOADFOLD").as_deref() != Ok("0"))
+            {
+                // TAILDUP can splice instructions that have not been through
+                // the eager allocation pass above; the hook matches physical
+                // registers, so apply their allocations first.
+                for it in &items {
+                    if let &InstOrEdit::Inst(iix) = it {
+                        if !applied[iix.index()] {
+                            apply_allocs(&mut self.insts, &mut preg_ops, iix);
+                            applied[iix.index()] = true;
+                        }
+                    }
+                }
+                let edit_index_of = |e: &Edit| reloadfold_edit_index[&(e as *const Edit)];
+                // inst item position -> (reload edit position, preg, spill offset).
+                // Collect candidates in one forward scan. `active` holds
+                // reloads since the last instruction; every edit invalidates
+                // exactly the active reloads whose register it touches or whose
+                // slot it writes, so the scan stays linear even when a block
+                // edge has a large parallel-move group.
+                let mut candidates: FxHashMap<usize, Vec<(usize, PReg, i32)>> =
+                    FxHashMap::default();
+                let mut active: FxHashMap<usize, (PReg, regalloc2::SpillSlot, i32)> =
+                    FxHashMap::default();
+                let mut active_order: Vec<usize> = Vec::new();
+                let mut by_preg: FxHashMap<PReg, usize> = FxHashMap::default();
+                let mut by_slot: FxHashMap<regalloc2::SpillSlot, Vec<usize>> =
+                    FxHashMap::default();
+                for k in 0..items.len() {
+                    match items[k] {
+                        InstOrEdit::Inst(iix) => {
+                            if !active.is_empty() {
+                                if !squashed[iix.index()] {
+                                    for edit_pos in active_order.drain(..) {
+                                        let Some((rpreg, _, spill_offset)) = active.remove(&edit_pos)
+                                        else {
+                                            continue;
+                                        };
+                                        let rreg = Reg::from(rpreg);
+                                        let (uses, defs) = &preg_ops[iix.index()];
+                                        if uses.iter().filter(|r| **r == rreg).count() == 1
+                                            && !defs.iter().any(|r| *r == rreg)
+                                        {
+                                            candidates
+                                                .entry(k)
+                                                .or_default()
+                                                .push((edit_pos, rpreg, spill_offset));
+                                        }
+                                    }
+                                    active.clear();
+                                } else {
+                                    active.clear();
+                                    active_order.clear();
+                                }
+                                by_preg.clear();
+                                by_slot.clear();
+                            }
+                        }
+                        InstOrEdit::Edit(edit @ Edit::Move { from, to }) => {
+                            // Invalidate earlier reloads before considering
+                            // this edit as a candidate: in execution order it
+                            // comes after them.
+                            let mut invalid = SmallVec::<[usize; 4]>::new();
+                            for p in [from.as_reg(), to.as_reg()].into_iter().flatten() {
+                                if let Some(&id) = by_preg.get(&p) {
+                                    invalid.push(id);
+                                }
+                            }
+                            if let Some(slot) = to.as_stack()
+                                && let Some(ids) = by_slot.get(&slot)
+                            {
+                                invalid.extend(ids.iter().copied());
+                            }
+                            for id in invalid {
+                                if let Some((rpreg, slot, _)) = active.remove(&id) {
+                                    if by_preg.get(&rpreg) == Some(&id) {
+                                        by_preg.remove(&rpreg);
+                                    }
+                                    if let Some(ids) = by_slot.get_mut(&slot)
+                                        && let Some(pos) = ids.iter().position(|x| *x == id)
+                                    {
+                                        ids.swap_remove(pos);
+                                    }
+                                }
+                            }
+
+                            let (Some(slot), Some(rpreg)) = (from.as_stack(), to.as_reg())
+                            else {
+                                continue;
+                            };
+                            let edit_vreg = regalloc
+                                .edit_vregs
+                                .get(edit_index_of(edit))
+                                .copied()
+                                .flatten();
+                            // A reload that emission would rematerialize is not a
+                            // memory reload at all; its slot may be dead or unwritten.
+                            if remat_def.as_ref().is_some_and(|m| {
+                                edit_vreg.and_then(|v| m.get(&v.vreg())).is_some()
+                            }) {
+                                continue;
+                            }
+                            let Ok(spill_offset) =
+                                i32::try_from(self.abi.get_spillslot_offset(slot))
+                            else {
+                                continue;
+                            };
+                            active.insert(k, (rpreg, slot, spill_offset));
+                            active_order.push(k);
+                            by_preg.insert(rpreg, k);
+                            by_slot.entry(slot).or_default().push(k);
+                        }
+                    }
+                }
+                if !candidates.is_empty() {
+                    let mut dead_after = [0u8; PReg::NUM_INDEX];
+                    let has_internal_term = items
+                        .iter()
+                        .take(items.len().saturating_sub(1))
+                        .any(|it| matches!(it, InstOrEdit::Inst(iix) if self.insts[iix.index()].is_term() != MachTerminator::None));
+                    if !has_internal_term
+                        && let Some(liveout) = reloadfold_liveout.as_ref()
+                    {
+                        for (i, state) in dead_after.iter_mut().enumerate() {
+                            // Not live-out is as good as overwritten-before-
+                            // read for this proof. Live-out remains unknown.
+                            *state = if liveout[block.index()].contains(PReg::from_index(i)) {
+                                0
+                            } else {
+                                1
+                            };
+                        }
+                    }
+                    let mut folded = crate::FxHashSet::default();
+                    for pos in (0..items.len()).rev() {
+                        match items[pos] {
+                            InstOrEdit::Edit(Edit::Move { from: ef, to: et }) => {
+                                // A destination overwrite makes the old value
+                                // dead; a source read makes it live. Source
+                                // wins if both names are the same (a no-op
+                                // move still reads in regalloc's model).
+                                if let Some(p) = et.as_reg() {
+                                    dead_after[p.index()] = 1;
+                                }
+                                if let Some(p) = ef.as_reg() {
+                                    dead_after[p.index()] = 2;
+                                }
+                            }
+                            InstOrEdit::Inst(ix) => {
+                                if squashed[ix.index()] {
+                                    continue;
+                                }
+                                if let Some(cands) = candidates.get(&pos) {
+                                    for &(edit_pos, rpreg, spill_offset) in cands {
+                                        if dead_after[rpreg.index()] == 1
+                                            && self.insts[ix.index()].fold_reload_operand(
+                                                Reg::from(rpreg),
+                                                spill_offset,
+                                            )
+                                        {
+                                            folded.insert(edit_pos);
+                                        }
+                                    }
+                                }
+                                let (uses, defs) = &preg_ops[ix.index()];
+                                for r in defs {
+                                    if let Some(rr) = r.to_real_reg() {
+                                        dead_after[rr.preg().index()] = 1;
+                                    }
+                                }
+                                if let Some(cl) = self.clobbers.get(&ix) {
+                                    for p in cl {
+                                        dead_after[p.index()] = 1;
+                                    }
+                                }
+                                // Uses are read before defs in a tied
+                                // read/write operand, so process them last.
+                                for r in uses {
+                                    if let Some(rr) = r.to_real_reg() {
+                                        dead_after[rr.preg().index()] = 2;
+                                    }
+                                }
+                                // A terminator is a control-flow barrier:
+                                // TAILDUP may have spliced the fallthrough
+                                // successor into `items`, but an overwrite
+                                // there does not cover the terminator's other
+                                // successors. Conservatively treat every reg
+                                // as live when scanning backwards across it.
+                                if self.insts[ix.index()].is_term() != MachTerminator::None
+                                    && pos + 1 != items.len()
+                                {
+                                    for state in &mut dead_after {
+                                        // Keep reads (2) and the unknown
+                                        // live-out state (0); an overwrite
+                                        // on the fallthrough path does not
+                                        // cover other successors.
+                                        if *state == 1 {
+                                            *state = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !folded.is_empty() {
+                        items = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(pos, _)| !folded.contains(pos))
+                            .map(|(_, it)| it.clone())
+                            .collect();
+                    }
+                }
+            }
+
+            // PLIRON X64_TWOADDR: fold a register-allocation copy feeding
+            // a two-address integer instruction into a three-address form
+            // (x64 `lea`). The edit stream is immutable, so record item
+            // indexes to suppress; the replacement stays at the arithmetic
+            // instruction's own item and therefore keeps its srcloc,
+            // safepoint and debug-tag handling. The flag scan is bounded:
+            // a miss only loses the fold, keeping emission linear.
+            static X64_TWOADDR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let twoaddr = *X64_TWOADDR
+                .get_or_init(|| std::env::var("PLIRON_X64_TWOADDR").as_deref() != Ok("0"));
+            let mut twoaddr_suppressed = Vec::new();
+            if twoaddr {
+                twoaddr_suppressed = vec![false; items.len()];
+                for k in 0..items.len().saturating_sub(1) {
+                    let InstOrEdit::Edit(Edit::Move { from, to }) = items[k] else {
+                        continue;
+                    };
+                    let (Some(from), Some(to)) = (from.as_reg(), to.as_reg()) else {
+                        continue;
+                    };
+                    if from == to {
+                        continue;
+                    }
+                    let Some(&InstOrEdit::Inst(nix)) = items.get(k + 1) else {
+                        continue;
+                    };
+                    if squashed[nix.index()] {
+                        continue;
+                    }
+                    let from_rreg = Reg::from(from);
+                    let to_rreg = Writable::from_reg(Reg::from(to));
+                    let ty = I::canonical_type_for_rc(from.class());
+                    let mv = I::gen_move(to_rreg, from_rreg, ty);
+                    let Some(fused) =
+                        mv.fuse_ra_move_with_next(&self.insts[nix.index()], &state)
+                    else {
+                        continue;
+                    };
+
+                    let mut live = self.insts[nix.index()].cond_flag_effect().valid;
+                    if live == 0 {
+                        continue;
+                    }
+                    let mut flags_dead = false;
+                    let mut scanned = 0usize;
+                    for item in &items[k + 2..] {
+                        scanned += 1;
+                        if scanned > 48 {
+                            break;
+                        }
+                        match item {
+                            // Register moves, spill stores and reload loads do
+                            // not affect x64 flags. Be conservative for all
+                            // non-register edits, though: a reload may be
+                            // rematerialized into a flag-writing instruction
+                            // later in emission.
+                            InstOrEdit::Edit(Edit::Move { from, to }) => {
+                                if from.as_reg().is_none() || to.as_reg().is_none() {
+                                    break;
+                                }
+                            }
+                            InstOrEdit::Inst(ix) => {
+                                if squashed[ix.index()] {
+                                    continue;
+                                }
+                                let inst = &self.insts[ix.index()];
+                                // No valid implicit flag chain crosses a
+                                // return/tail-call or an unconditional branch.
+                                if matches!(
+                                    inst.is_term(),
+                                    MachTerminator::Ret | MachTerminator::RetCall
+                                ) || inst.uncond_br_target().is_some()
+                                {
+                                    flags_dead = true;
+                                    break;
+                                }
+                                let ef = inst.cond_flag_effect();
+                                if ef.unknown || (ef.reads & live) != 0 {
+                                    break;
+                                }
+                                live &= !ef.writes;
+                                if live == 0 {
+                                    flags_dead = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !flags_dead {
+                        continue;
+                    }
+                    self.insts[nix.index()] = fused;
+                    twoaddr_suppressed[k] = true;
+                }
+            }
+
             let code_follows = oi + 1 < final_order.len();
             let brange = self.block_ranges.get(block.index());
             let mut k = 0usize;
@@ -5533,6 +6016,10 @@ impl<I: VCodeInst> VCode<I> {
                     }
 
                     InstOrEdit::Edit(edit @ Edit::Move { from, to }) => {
+                        if twoaddr_suppressed.get(k).copied().unwrap_or(false) {
+                            k += 1;
+                            continue;
+                        }
                         // PLIRON FLAGDUP: the edit's destination may
                         // rewrite a tracked compare operand; a stack
                         // (non-reg) destination cannot.
@@ -6819,6 +7306,13 @@ impl<I: VCodeInst> RegallocFunction for VCode<I> {
 
     fn spillslot_size(&self, regclass: RegClass) -> usize {
         self.abi.get_spillslot_size(regclass) as usize
+    }
+
+    // PLIRON: x64's rsp-relative spill slots are cheapest nearest the bottom
+    // of the spill area; the same static frame-layout preference names that
+    // target. AArch64 keeps the fp-oriented high-slot pairing layout.
+    fn spillslots_prefer_low(&self) -> bool {
+        <I::ABIMachineSpec as ABIMachineSpec>::spills_first()
     }
 
     fn allow_multiple_vreg_defs(&self) -> bool {

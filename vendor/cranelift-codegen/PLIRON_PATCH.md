@@ -269,7 +269,7 @@ is local, else through the PLT) instead of a GOT load plus `call *reg`.
     than a few fetch lines gains nothing from the 16-byte head). A
     companion fix lives in vendored
     `cranelift-object` (`backend.rs`): `define_function_inner` maxes the
-    ISA's `function_alignment().preferred` (32 on x64) into symbol
+    ISA's `function_alignment().preferred` into symbol
     alignment — the buffer minimum is usually 1, so without it functions
     land at arbitrary offsets and buffer-relative 16-alignment means
     nothing in the final image.
@@ -3411,7 +3411,122 @@ entries and is not in this bug class.
     `PLIRON_SEH=1`). `clone_inst` now pushes deep-cloned `JumpTableData` /
     `ExceptionTableData` entries. Regression: `dfg::tests::cloning_tables`.
 
-76. x64 per-function wide-vector moves and AVX2 byte masks
+76. x64 density alignment and memory-operand CISC folds (2026-12-11):
+    `x64/inst/mod.rs` lowers the preferred function alignment from 32 to
+    16 bytes (`PLIRON_FNALIGN` still overrides it); 32-byte entry alignment
+    was unconditional padding even in functions without a wide aligned loop.
+    `machinst/vcode.rs` now raises `buffer.min_alignment` for every
+    `PLIRON_LOOPALIGN` greater than 16 (previously only greater than 32),
+    so functions that actually emit a 32-byte aligned loop still request a
+    32-byte symbol while ordinary functions stay 16-byte aligned like LLVM.
+    In `x64/lower.isle` the load+ALU+store RMW folds use
+    `sinkable_load_exact` and cover i8/i16 as well as i32/i64 for
+    add/sub/and/or/xor; in `x64/inst.isle` a masked single-use load in a
+    nonzero test folds to `test r/m, imm` through the new `x64_test_mem`
+    helper. Single-use zero-extending `uload8/16/32` values in equality
+    comparisons fold to exact-width `cmp r/m, imm` or, when the other
+    operand is independently proven zero-extended to the same width,
+    `cmp r/m, reg`; ordered comparisons are not narrowed. Constants cover
+    the full unsigned memory width (`u8`/`u16`/`u32`); high immediates use
+    raw-width compare encodings while small positive constants keep the
+    shorter sign-extended forms. Masked nonzero tests of those loads
+    similarly fold to exact-width `test r/m, imm`; mask bits above the
+    zero-extended load width are irrelevant. Exact-width i8/i16 masked
+    loads use the same raw-width immediate forms, avoiding the signed
+    narrow immediate extractors for values such as 255/65535. Regression:
+    `pliron-clif-opt/tests/x64_cisc_memop.rs`.
+
+77. x64 spills-first frames without the 128-byte spill-area cap
+    (2026-12-11): `machinst/abi.rs` now places the spill area before
+    explicit stackslots whenever the target's `spills_first` hook is on,
+    there is at least one spill byte, and there is at least one explicit
+    stackslot byte. The old additional `spillslot_bytes <= 128 &&
+    stackslots_size > 128` condition inverted the worst high-pressure
+    frames: beyond sixteen spill words every spill moved above the locals
+    and into disp32 `%rsp` addressing. `stackslots_offset` remains rounded
+    up from the full spill area by the target stack-alignment mask, so
+    explicit-slot alignment and the existing x64 return-value `spill_base`
+    adjustment are unchanged. The matching regalloc2 hook implementation in
+    `machinst/vcode.rs` reports `spillslots_prefer_low` from
+    `I::ABIMachineSpec::spills_first()`; x64 is the only current true
+    implementation, so AArch64 keeps high/fp-oriented spill pairing.
+    Regression: `pliron-clif-opt/tests/x64_spill_layout.rs`.
+
+78. x64 post-register-allocation spill-reload folding (2026-12-11):
+    `machinst/vcode.rs` recognizes a regalloc reload edit (`stack ->
+    register`) immediately feeding one x64 instruction and, when the
+    reloaded physical register is provably not read before it is overwritten
+    (with exact CFG physical live-outs computed from post-RA operands and
+    edit moves), rewrites that instruction's register operand to the spill
+    slot and removes the reload. Intervening edits that touch the register
+    or rewrite the slot reject the candidate; rematerialized reloads are not
+    treated as memory reloads. The dataflow worklist is event-capped (falling
+    back to the overwrite-only proof), and TAILDUP-spliced multi-block streams
+    use only that local proof rather than the wrong block's live-out set. The
+    backend hook is the small
+    `MachInst::fold_reload_operand` addition in `machinst/mod.rs`; x64's
+    implementation is `x64/inst/reloadfold.rs`. It covers exact-width GPR
+    ALU/logical forms, `cmp`, `test`, integer multiply forms, and cmov;
+    low-width reads are safe because GPR spill slots are 64-bit little-endian
+    stores and only the width encoded by the instruction is read. Symmetric
+    `cmp`/`test` register operands are commuted when that exposes the
+    memory-capable operand. The x64 `lea` used for plain integer addition is
+    rewritten to the corresponding memory-operand `add` only in the exact
+    base+index/no-displacement case where the non-tied addend is spilled and
+    the other addend is already the destination register (the same condition
+    under which x64 emission already encodes that `lea` as `add`). The hook
+    mutates nothing when it returns false. XMM/vector folding is not yet
+    enabled because legacy SSE memory forms have stronger alignment rules.
+    `PLIRON_X64_RELOADFOLD=0` disables the transform. Regression:
+    `pliron-clif-opt/tests/x64_reload_fold.rs`.
+    Measured on big-vps with release backend builds keyed by
+    `PLIRON_X64_RELOADFOLD=0/1` (static `llvm-objdump` counts; runtime
+    stdout sha256 identical in each pair): appbench folded rsp ALU/cmp
+    operands 113 -> 1059, rsp `mov` loads 68710 -> 67712, instructions
+    819588 -> 818581, `.text` 3562455 -> 3559527 bytes; spillbench 4 ->
+    144, 12905 -> 12750, 181403 -> 181243, 769955 -> 769539 bytes. In
+    `regex_automata::PikeVM::search_imp`: 0 -> 45 folded operands, 955 ->
+    910 rsp `mov` loads, 4273 -> 4218 instructions. In
+    `miniz_oxide::compress_inner`: 0 -> 6, 160 -> 154, 1833 -> 1828. In
+    the `syn` rlib: 91 -> 213, 25020 -> 24894, 264559 -> 264439,
+    1156834 -> 1156438 bytes. In the `toml_edit` rlib: 1 -> 179,
+    11123 -> 10941, 104082 -> 103900, 476337 -> 475720 bytes.
+
+79. x64 two-address copy folding and commutative operand selection
+    (`PLIRON_X64_TWOADDR`, default on, `=0` restores;
+    `src/isa/x64/inst/twoaddr.rs`, `src/isa/x64/lower.isle`,
+    `src/isa/x64/lower/isle.rs`,
+    `src/machinst/{mod,vcode}.rs`): after register allocation, a
+    register-to-register `Edit::Move` immediately feeding a tied
+    two-address integer `add`/`sub $imm`/`shl $1` is folded into a
+    three-address `lea` at the arithmetic instruction's own emit site.
+    The fold is dataflow-checked against the tied operand and refuses a
+    second register source aliasing the tied destination. A bounded
+    forward scan in the same block tracks individual CF/ZF/SF/OF/PF bits:
+    it crosses only classified flag-neutral instructions or partial/full
+    flag writers until every bit produced by the candidate is overwritten,
+    and stops at any possible reader, unknown instruction, non-register
+    edit, or scan bound; returns and unconditional branches end the
+    implicit chain. `lea` writes no flags, so no fold is made without
+    that proof. Before register allocation, commutative scalar
+    `band`/`bor`/`bxor` and 32/64-bit `imul` reverse their operands when
+    the lhs is multi-use, the rhs dies at the operation, and the rhs is
+    not more profitably an immediate or sunk memory operand, letting the
+    tied destination overwrite the dying input instead of copying the
+    live one. On x86_64 Linux the bit-exact benchmark comparison
+    (`PLIRON_X64_TWOADDR=0` vs `=1`) is: appbench whole binary
+    reg-reg movs 80982 -> 80721 (-261), instructions 819616 -> 819344
+    (-272), .text 3562503 -> 3561911 bytes (-592); spillbench whole
+    binary reg-reg movs 16725 -> 16639 (-86), instructions 181415 ->
+    181349 (-66), .text 770051 -> 769827 bytes (-224). Runtime checksums
+    are identical. In the named compilation units, `syn` reg-reg movs
+    31934 -> 31933 (instructions -3, .text unchanged), `toml_edit`
+    12242 -> 12223 (instructions -14, .text -44), while `compress_inner`
+    (167 movs, 1833 instructions) and `search_imp` (329 movs, 4273
+    instructions) are unchanged by this first fold set. Regression:
+    `pliron-clif-opt/tests/x64_twoaddr_lea.rs`.
+
+80. x64 per-function wide-vector moves and AVX2 byte masks
     (`src/lib.rs`, `src/isa/x64/inst/mod.rs`, `src/isa/x64/lower.isle`):
     `WIDE_VECTOR_BITS` remains the process ceiling, but compilation can
     install a thread-local width matching the widest vector value in the
@@ -3424,7 +3539,8 @@ entries and is not in this bug class.
     (`vpmovmskb`/`vmovmskps`/`vmovmskpd`, with the i16 duplicate-bit
     compression). `pliron-clif-lower` installs the width/vector-return
     facts around `Context::compile`.
-35. x64 AVX ymm transition hygiene (`src/machinst/abi.rs`,
+
+81. x64 AVX ymm transition hygiene (`src/machinst/abi.rs`,
     `src/isa/x64/{abi.rs,inst/emit.rs,inst/mod.rs,lower/isle.rs}`): functions
     compiled with the per-function wide-vector ceiling emit `vzeroupper`
     at the start of the epilogue, before any SSE callee-saved XMM restores,
@@ -3439,7 +3555,7 @@ entries and is not in this bug class.
     bits. The encoding itself is the custom zero-operand assembler form
     documented in the assembler patch files.
 
-36. x64 AVX2 immediate 256-bit permutes (`src/isa/x64/lower.isle`):
+82. x64 AVX2 immediate 256-bit permutes (`src/isa/x64/lower.isle`):
     lower the narrow `x86_vpalignr`, `x86_vperm2i128`, `x86_vpermq_imm`,
     and `x86_vpshufd_imm` CLIF ops to their generated ymm assembler forms.
     `pliron-clif-lower` recognizes constant lane-aligned byte shuffle masks
@@ -3447,4 +3563,6 @@ entries and is not in this bug class.
     back to a memory/shuffle correctness floor, so unrecognized masks do
     not force incorrect splitting or scalarization. Also complete the
     256-bit fcmp condition matrix by composing OrderedNotEqual and
-    UnorderedOrEqual from the AVX comparison predicates.
+    UnorderedOrEqual from the AVX comparison predicates. `x86_cvtt2dq`
+    also has an AVX2 F32X8->I32X8 rule using `vcvttps2dq ymm`, letting
+    tiny-skia/highp keep its truncating float-to-int conversions native.

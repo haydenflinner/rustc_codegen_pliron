@@ -75,6 +75,32 @@ pub(crate) fn run<F: Function>(func: &F, ctx: &mut Ctx, edit_blockparam: &[bool]
     }
     let cfg = &ctx.cfginfo;
     let hot = |p: ProgPoint| cfg.hot_bonus[cfg.insn_block[p.inst().index()].index()];
+
+    // PLIRON (`PLIRON_RA2_SLOTLIVE`): with live-range slot sharing the old
+    // disjoint-extent proof no longer holds. Another spillset may own the same
+    // slot in a hole of this value's live range; a store hoisted to the
+    // definition would either clobber that other value or be overwritten
+    // before this value's later reload. Answer the exact interval query on
+    // the slot's sorted occupant list. More than eight occupant pieces in the
+    // interval is treated as unsafe: conservative, and keeps the per-candidate
+    // work bounded (the vectors themselves are one linear pass over all slot
+    // ranges).
+    let slot_entries: Option<Vec<Vec<(u32, u32, u32)>>> = if crate::slotlive_on() {
+        let mut slots = Vec::with_capacity(ctx.spillslots.len());
+        for sd in &ctx.spillslots {
+            let mut entries: Vec<(u32, u32, u32)> = sd
+                .ranges
+                .btree
+                .iter()
+                .map(|(r, ss)| (r.from, r.to, ss.index() as u32))
+                .collect();
+            entries.sort_unstable();
+            slots.push(entries);
+        }
+        Some(slots)
+    } else {
+        None
+    };
     // New stores (position, from, to, vreg) and edits to delete.
     let mut add: Vec<(ProgPoint, Allocation, Allocation, crate::VReg)> = Vec::new();
     let mut del = alloc::vec![false; n];
@@ -105,6 +131,56 @@ pub(crate) fn run<F: Function>(func: &F, ctx: &mut Ctx, edit_blockparam: &[bool]
                     continue;
                 }
                 let at = ProgPoint::new(inst, InstPosition::After);
+                if let Some(slots) = &slot_entries {
+                    let mut owner = None;
+                    let mut end = at.next();
+                    let mut several = false;
+                    for e in ctx.vregs[op.vreg()].ranges.iter() {
+                        let r = &ctx.ranges[e.index];
+                        if r.bundle.is_invalid() {
+                            continue;
+                        }
+                        let ss = ctx.bundles[r.bundle].spillset;
+                        if ss.is_invalid() {
+                            continue;
+                        }
+                        if owner.is_some_and(|old| old != ss) {
+                            several = true;
+                            break;
+                        }
+                        owner = Some(ss);
+                        end = end.max(r.range.to);
+                    }
+                    let Some(owner) = owner else { continue };
+                    if several {
+                        continue;
+                    }
+                    let internal = ctx.spillsets[owner].slot;
+                    if internal.is_invalid()
+                        || ctx.spillslots[internal.index()].alloc != slot
+                    {
+                        continue;
+                    }
+                    let (from_ix, end_ix) = (at.to_index(), end.to_index());
+                    let entries = &slots[internal.index()];
+                    let first = entries.partition_point(|&(_, to, _)| to <= from_ix);
+                    let mut pieces = 0;
+                    let mut safe = true;
+                    for &(from, to, other) in &entries[first..] {
+                        let _ = to;
+                        if from >= end_ix {
+                            break;
+                        }
+                        pieces += 1;
+                        if pieces > 8 || other != owner.index() as u32 {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if !safe {
+                        continue;
+                    }
+                }
                 let cost_def = cfg.hot_bonus[b];
                 let cost: f32 = list.iter().map(|&i| hot(out.edits[i as usize].0)).sum();
                 // A margin: stores at the split points often pair

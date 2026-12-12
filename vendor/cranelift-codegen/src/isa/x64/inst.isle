@@ -1542,6 +1542,23 @@
 (decl sinkable_load_128 (SinkableLoad128) Value)
 (extern extractor sinkable_load_128 sinkable_load_128)
 
+;; Zero-extending narrow loads (`uload8/16/32`) whose memory access width is
+;; exact even though their CLIF result type is wider. Extracting one does not
+;; sink it; the type-tagged conversion below performs the exact-width memory
+;; operand sink. These extractors are for rules that explicitly preserve the
+;; zero-extension semantics (initially equality/inequality memory compares).
+(decl sinkable_zext_load_8  (SinkableLoad8)  Value)
+(extern extractor sinkable_zext_load_8  sinkable_zext_load_8)
+(decl sinkable_zext_load_16 (SinkableLoad16) Value)
+(extern extractor sinkable_zext_load_16 sinkable_zext_load_16)
+(decl sinkable_zext_load_32 (SinkableLoad32) Value)
+(extern extractor sinkable_zext_load_32 sinkable_zext_load_32)
+
+(decl pure pliron_intcc_eq_ne (IntCC) bool)
+(extern constructor pliron_intcc_eq_ne pliron_intcc_eq_ne)
+(decl pure pliron_zero_ext_at_most (Value u16) bool)
+(extern constructor pliron_zero_ext_at_most pliron_zero_ext_at_most)
+
 ;; Actually sink a width-tagged load, returning its address. The returned
 ;; `SyntheticAmode` is then wrapped at the known width to form the final
 ;; memory operand.
@@ -2603,6 +2620,15 @@
 (rule 0 (x64_test ty @ $I32 src1 (is_gpr_mem src2)) (x64_testl_mr (gpr_mem_32_for_ty ty src2) src1))
 (rule 0 (x64_test ty @ $I64 src1 (is_gpr_mem src2)) (x64_testq_mr (gpr_mem_64_for_ty ty src2) src1))
 
+;; Helper for `test` with a memory first operand (`test r/m, imm`). As with
+;; `x64_cmp_mem` the `Type` is the exact width read, and the immediate forms
+;; match the width (32-bit immediates sign-extend for 64-bit tests).
+(decl x64_test_mem (Type GprMem GprMemImm) ProducesFlags)
+(rule (x64_test_mem $I8  src1 (is_imm8 src2))   (x64_testb_mi (gpr_mem_8_for_ty  $I8  src1) src2))
+(rule (x64_test_mem $I16 src1 (is_imm16 src2)) (x64_testw_mi (gpr_mem_16_for_ty $I16 src1) src2))
+(rule (x64_test_mem $I32 src1 (is_imm32 src2)) (x64_testl_mi (gpr_mem_32_for_ty $I32 src1) src2))
+(rule (x64_test_mem $I64 src1 (is_simm32 src2))(x64_testq_mi (gpr_mem_64_for_ty $I64 src1) src2))
+
 ;; Helper for `cmp` with a memory first operand (`cmp r/m, imm`). x64 has no
 ;; mem,mem encodings, so the second operand is restricted to immediates; the
 ;; `Type` is the width the comparison reads (the sunk load's own width), so
@@ -2619,6 +2645,15 @@
 (rule 0 (x64_cmp_mem $I16 src1 (is_imm16 src2)) (x64_cmpw_mi (gpr_mem_16_for_ty $I16 src1) src2))
 (rule 0 (x64_cmp_mem $I32 src1 (is_imm32 src2)) (x64_cmpl_mi (gpr_mem_32_for_ty $I32 src1) src2))
 (rule 0 (x64_cmp_mem $I64 src1 (is_simm32 src2))(x64_cmpq_mi (gpr_mem_64_for_ty $I64 src1) src2))
+
+;; `cmp r/m, reg` at an exact memory width. This is used only for equality
+;; with another value independently known to be zero-extended to that width;
+;; ordered comparisons would need the un-narrowed operand width.
+(decl x64_cmp_mem_reg (Type GprMem Gpr) ProducesFlags)
+(rule (x64_cmp_mem_reg $I8  src1 src2) (x64_cmpb_mr (gpr_mem_8_for_ty  $I8  src1) src2))
+(rule (x64_cmp_mem_reg $I16 src1 src2) (x64_cmpw_mr (gpr_mem_16_for_ty $I16 src1) src2))
+(rule (x64_cmp_mem_reg $I32 src1 src2) (x64_cmpl_mr (gpr_mem_32_for_ty $I32 src1) src2))
+(rule (x64_cmp_mem_reg $I64 src1 src2) (x64_cmpq_mr (gpr_mem_64_for_ty $I64 src1) src2))
 
 ;; Helper for creating `ptest` instructions.
 (decl x64_ptest (Xmm XmmMem128) ProducesFlags)
@@ -4166,6 +4201,74 @@
 ;; [1]: https://github.com/bytecodealliance/wasmtime/pull/11128#discussion_r2164888415
 (rule 2 (is_nonzero_band ty a b @ (i32_from_iconst _))
   (CondResult.CC (x64_test ty a b) (CC.NZ)))
+;; pliron: a single-use load feeding the mask side of `test` can be the
+;; memory operand directly (`test [mem], imm`) instead of materializing for
+;; `test reg, imm`. `band` is commutative, so cover the load in either
+;; operand order is covered by the ordinary `x64_test` memory-source rule;
+;; the extractor guarantees exact-width access and the ordinary
+;; sink-color rules still forbid crossing another memory operation.
+(rule 4 (is_nonzero_band ty (and (sinkable_load_exact sl) (value_type ty)) b @ (i32_from_iconst _))
+  (CondResult.CC (x64_test_mem ty (sink_load_to_gpr_mem sl) b) (CC.NZ)))
+
+;; Exact-width byte/word loads can have mask bits in the upper half of the
+;; raw immediate range too (`iconst.i8 -1` is 255 in memory). The generic
+;; `x64_test_mem` immediate extractors use signed narrow conversions, so use
+;; raw-width encodings here as well. These rules sit above the zext forms;
+;; disjointness is dynamic in the extractors, so every rule gets a distinct
+;; priority.
+(rule 20 (is_nonzero_band $I8 (and (sinkable_load_exact sl) (value_type $I8))
+                          (u64_from_iconst imm))
+  (CondResult.CC (x64_testb_mi (gpr_mem_8_for_ty $I8 (sink_load_to_gpr_mem sl))
+                               (u64_truncate_into_u8 imm))
+                 (CC.NZ)))
+(rule 19 (is_nonzero_band $I16 (and (sinkable_load_exact sl) (value_type $I16))
+                           (u64_from_iconst imm))
+  (CondResult.CC (x64_testw_mi (gpr_mem_16_for_ty $I16 (sink_load_to_gpr_mem sl))
+                               (u64_truncate_into_u16 imm))
+                 (CC.NZ)))
+(rule 18 (is_nonzero_band $I8 (u64_from_iconst imm)
+                          (and (sinkable_load_exact sl) (value_type $I8)))
+  (CondResult.CC (x64_testb_mi (gpr_mem_8_for_ty $I8 (sink_load_to_gpr_mem sl))
+                               (u64_truncate_into_u8 imm))
+                 (CC.NZ)))
+(rule 17 (is_nonzero_band $I16 (u64_from_iconst imm)
+                           (and (sinkable_load_exact sl) (value_type $I16)))
+  (CondResult.CC (x64_testw_mi (gpr_mem_16_for_ty $I16 (sink_load_to_gpr_mem sl))
+                               (u64_truncate_into_u16 imm))
+                 (CC.NZ)))
+
+;; Zero-extending narrow loads need the same fold, but their CLIF result
+;; type is wider than the memory access. `test` at the exact memory width is
+;; nonetheless exact for a nonzero mask test: bits above the load width are
+;; zero in the loaded value, so truncating the mask to that width preserves
+;; precisely the bits that can make the conjunction nonzero. Use raw-width
+;; immediates directly; there is no sign-extended short form for `test`.
+(rule 16 (is_nonzero_band ty (sinkable_zext_load_8 sl) (u64_from_iconst imm))
+  (CondResult.CC (x64_testb_mi (gpr_mem_8_for_ty $I8 (sink_load_8 sl))
+                               (u64_truncate_into_u8 imm))
+                 (CC.NZ)))
+(rule 15 (is_nonzero_band ty (sinkable_zext_load_16 sl) (u64_from_iconst imm))
+  (CondResult.CC (x64_testw_mi (gpr_mem_16_for_ty $I16 (sink_load_16 sl))
+                               (u64_truncate_into_u16 imm))
+                 (CC.NZ)))
+(rule 14 (is_nonzero_band ty (sinkable_zext_load_32 sl) (u64_from_iconst imm))
+  (CondResult.CC (x64_testl_mi (gpr_mem_32_for_ty $I32 (sink_load_32 sl))
+                               (u64_truncate_into_u32 imm))
+                 (CC.NZ)))
+;; The immutable-memory operand is equally valid when CLIF wrote the mask as
+;; the first `band` operand.
+(rule 13 (is_nonzero_band ty (u64_from_iconst imm) (sinkable_zext_load_8 sl))
+  (CondResult.CC (x64_testb_mi (gpr_mem_8_for_ty $I8 (sink_load_8 sl))
+                               (u64_truncate_into_u8 imm))
+                 (CC.NZ)))
+(rule 12 (is_nonzero_band ty (u64_from_iconst imm) (sinkable_zext_load_16 sl))
+  (CondResult.CC (x64_testw_mi (gpr_mem_16_for_ty $I16 (sink_load_16 sl))
+                               (u64_truncate_into_u16 imm))
+                 (CC.NZ)))
+(rule 11 (is_nonzero_band ty (u64_from_iconst imm) (sinkable_zext_load_32 sl))
+  (CondResult.CC (x64_testl_mi (gpr_mem_32_for_ty $I32 (sink_load_32 sl))
+                               (u64_truncate_into_u32 imm))
+                 (CC.NZ)))
 
 ;; pliron: bit-table probe — `(bitmap >> x) & 1`. `bt` puts bit `x`
 ;; of the bitmap operand into CF (the index is taken mod operand-
@@ -4278,6 +4381,84 @@
                             (value_type (ty_int (fits_in_64 ty))))
                   b @ (simm32_from_value b_imm))
       (CondResult.CC (x64_cmp_mem ty (sink_load_to_gpr_mem sl) b_imm) cc))
+
+;; pliron: rustc's narrow loads are usually `uload8/16/32` into i32/i64,
+;; not an exact-width `load`, so the memory-compare rules above cannot see
+;; them. Equality against an in-range constant can be performed at the
+;; memory access width: both sides are zero-extended, and eq/ne depend only
+;; on equality of the low bits. This is the dominant parser state/tag shape
+;; (`cmpb $4, mem`, `cmpb $0, mem`) in syn/serde_json/miniz_oxide.
+(rule 20 (emit_cmp cc a @ (sinkable_zext_load_8 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (u64_lt_eq imm 127))
+      (CondResult.CC (x64_cmp_mem $I8 (sink_load_8 sl) b) cc))
+(rule 19 (emit_cmp cc a @ (sinkable_zext_load_16 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (u64_lt_eq imm 32767))
+      (CondResult.CC (x64_cmp_mem $I16 (sink_load_16 sl) b) cc))
+;; For uload32 keep the immediate in the positive simm32 range: the generic
+;; Value->GprMemImm conversion cannot materialize constants above INT32_MAX
+;; as immediates, and the exact-width equality cases that matter (zero and
+;; small bitmasks) are all below it.
+(rule 18 (emit_cmp cc a @ (sinkable_zext_load_32 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (u64_lt_eq imm 2147483647))
+      (CondResult.CC (x64_cmp_mem $I32 (sink_load_32 sl) b) cc))
+
+;; High halves of the raw-width immediate ranges. `x64_cmp_mem`'s generic
+;; immediate extractors treat 8/16-bit immediates as signed when choosing a
+;; compact encoding, but x86 compares encode the raw byte/word. Equality only
+;; inspects ZF, so those raw values are valid at the narrowed width. Keep
+;; these below the small-positive forms in priority so the latter still get
+;; the shorter sign-extended imm8 encoding when available.
+(rule 23 (emit_cmp cc a @ (sinkable_zext_load_8 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (u64_lt_eq 128 imm))
+      (if-let true (u64_lt_eq imm 255))
+      (CondResult.CC (x64_cmpb_mi (gpr_mem_8_for_ty $I8 (sink_load_8 sl))
+                                  (u64_truncate_into_u8 imm))
+                     cc))
+(rule 22 (emit_cmp cc a @ (sinkable_zext_load_16 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (u64_lt_eq 32768 imm))
+      (if-let true (u64_lt_eq imm 65535))
+      (CondResult.CC (x64_cmpw_mi (gpr_mem_16_for_ty $I16 (sink_load_16 sl))
+                                  (u64_truncate_into_u16 imm))
+                     cc))
+(rule 21 (emit_cmp cc a @ (sinkable_zext_load_32 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (u64_lt_eq 2147483648 imm))
+      (if-let true (u64_lt_eq imm 4294967295))
+      (CondResult.CC (x64_cmpl_mi (gpr_mem_32_for_ty $I32 (sink_load_32 sl))
+                                  (u64_truncate_into_u32 imm))
+                     cc))
+
+;; The register form is only correct when the other operand is independently
+;; proven zero-extended to the same width (another uload, a `uextend`, or a
+;; sufficiently narrow mask). Equality then still cannot depend on the
+;; discarded upper bits. The second value is materialized, never sunk, so x64
+;; still gets only one memory operand.
+(rule 17 (emit_cmp cc a @ (sinkable_zext_load_8 sl) b)
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_not_iconst b))
+      (if-let true (pliron_zero_ext_at_most b 8))
+      (CondResult.CC (x64_cmp_mem_reg $I8 (sink_load_8 sl) (put_in_gpr b)) cc))
+(rule 16 (emit_cmp cc a @ (sinkable_zext_load_16 sl) b)
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_not_iconst b))
+      (if-let true (pliron_zero_ext_at_most b 16))
+      (CondResult.CC (x64_cmp_mem_reg $I16 (sink_load_16 sl) (put_in_gpr b)) cc))
+(rule 15 (emit_cmp cc a @ (sinkable_zext_load_32 sl) b)
+      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_not_iconst b))
+      (if-let true (pliron_zero_ext_at_most b 32))
+      (CondResult.CC (x64_cmp_mem_reg $I32 (sink_load_32 sl) (put_in_gpr b)) cc))
 
 ;; For I128 values (held in two GPRs), the instruction sequences depend on what
 ;; kind of condition is tested.

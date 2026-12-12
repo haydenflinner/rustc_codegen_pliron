@@ -177,7 +177,7 @@ of base with the harness's intervals. Opt-in: the
 depth hoist already lands on loop entries, and the cases where a
 colder boundary exists further back did not pay.
 
-## `PLIRON_RA2_FREQ=0..5` (runtime; 3 is the default, `=0` off): block-frequency spill weights
+## `PLIRON_RA2_FREQ=0..5` (runtime; unset = 5 on x64-sized register files, 3 elsewhere, `=0` off): block-frequency spill weights
 
 `Function::block_hotness(block) -> Option<f32>` (default `None`) lets the
 frontend hand in each block's execution frequency relative to the entry
@@ -242,6 +242,24 @@ rounds): mode 3 + `LOOPSPLIT`/`LOOPDEPTH` 0.998 [0.994, 1.003], mode 4
 1.003 [0.997, 1.007], mode 5 1.004 [0.999, 1.009], A/A 0.996 [0.985,
 1.000]; nothing beats mode 3 outside the floor, the split knobs stay
 opt-in.
+
+2026-12-11 x64 update: the default is now register-file-size dependent.
+Ion counts the allocatable integer-class registers in its `MachineEnv`;
+at most 16 (x64 SysV: 15 with rbp/r15 free) selects demote-only mode 5,
+while larger files keep mode 3. This avoids repeating the aarch64-tuned
+tradeoff on a register file with half as many GPRs. Explicit
+`PLIRON_RA2_FREQ` values still override the default. Linux x86-64
+spillbench (syn/toml/regex/miniz/sha2/tiny-skia/hashbrown, static
+objdump census) against mode 3: `%rsp` references 118,882 -> 114,832
+(-4,050, -3.4%), `.text` 2,752,979 -> 2,720,051 bytes (-32,928,
+-1.2%), `compress_inner` 253 -> 244 `%rsp` references and frame
+`sub $0x148` -> `sub $0x138`; PikeVM symbols 2,865 -> 1,980. The one
+watched counterexample, toml_edit, moves 4,169 -> 4,222 (+53).
+Interleaved wall/CPU-time medians on the shared x64 VPS were neutral
+to slightly favorable: compress 0.971-0.986x, regex 0.985-0.990x,
+toml 0.980-0.991x, syn 0.994-1.014x (the sign flipped between rounds on
+the heavily loaded machine). The large static/code-size reduction is the
+reason for the x64 default rather than a claimed runtime win.
 
 ## `PLIRON_RA2_NOPINMERGE` (runtime, default on, `=0` off): don't spread a fixed pin through merges
 
@@ -768,3 +786,60 @@ hole. Because `any`-constrained uses migrate into the coverage's use
 list (and a use must attach to the one piece covering it), an entry
 that has one is no longer clustered at all; such uses break clusters
 anyway, so this only widens the break distance.
+
+## x64 bottom-up hot spill-slot layout + `PLIRON_RA2_SLOTLIVE` default (2026-12-11)
+
+`src/lib.rs` (`Function::spillslots_prefer_low`, `slotlive_on`),
+`src/ion/spill.rs` (`bottom_up_hot_layout`, `slot_hot_layout`),
+`src/ion/spillhoist.rs`: the slot-pairing repack now has a target-dependent
+low-end form. Cranelift answers the hook from the x64 `spills_first` frame
+policy; when it is set, every spill slot is weighted by the sum of
+`CFGInfo::hot_bonus` over the spill/reload edits and real instruction
+operands that reference it, then all slots are packed bottom-up from word 0
+(hottest first, power-of-two size/alignment preserved). This replaces the
+AArch64-oriented high-end chain placement only on targets that opt in;
+AArch64 keeps `first_fit_top` for `ldp`/`stp`. The permutation is validated
+against every stack reference (including multi-word and extra spill slots)
+before it is applied and is rewritten consistently in edits, operand
+allocations, debug locations and the internal spill-slot table.
+
+`PLIRON_RA2_SLOTLIVE` is now default-on (`=0` restores extent-only slot
+sharing). Its spillhoist interaction is guarded explicitly: when live-range
+sharing is active, a hoist candidate is rejected unless the exact occupant
+intervals of its slot contain no other spillset overlapping
+`After(def)..end-of-vreg` (multi-spillset or fragmented candidates are
+conservatively rejected, and the per-candidate interval scan is capped).
+This is stronger than the old disjoint-extent reasoning, which no longer
+proves that a hoisted store cannot clobber another value sharing the slot.
+`PLIRON_RA_CHECK=1 harness/rafuzz.py quick --jobs 2` with
+`PLIRON_RA2_SLOTLIVE=1`: pass (1500 seeds x 4 combinations plus regression
+seeds; the fresh worktree had no saved CLIF corpus).
+
+Measured on the x64 miniz_oxide+regex-automata spill bench (one CGU,
+release; baseline -> low-hot layout -> low-hot+SLOTLIVE): miniz `.text`
+95,546 -> 93,225 -> 93,289 B, rsp memory operands 4,801 -> 4,801 -> 4,812,
+disp32 operands 3,445 -> 2,724 -> 2,706; regex-automata `.text` 942,841 ->
+920,076 -> 915,721 B, rsp memory operands 45,195 -> 45,195 -> 45,354,
+disp32 operands 28,519 -> 21,333 -> 19,710. `compress_inner` distinct rsp
+homes 42 -> 42 -> 39 and disp32 169 -> 96 -> 94; PikeVM `search_imp`
+distinct homes 91 -> 91 -> 58 and disp32 2,051 -> 1,103 -> 1,065;
+BoundedBacktracker `search_imp` 41 -> 41 -> 35 and 679 -> 290 -> 249.
+Combined `.text` saving is 29,377 B (about 3 B per disp32 memory operand
+converted to disp8); the deterministic runtime checksum matches.
+
+The frame-order threshold was measured as well: keeping the old
+`stackslots_size > 128` side condition (rather than spills-first for every
+nonzero explicit-slot frame) leaves the hot PikeVM/BoundedBacktracker
+placements unchanged but still costs +1,369 disp32 operands and +4,503 B
+`.text` across the pair, with no runtime benefit, so the `> 0` form is
+intentional. Runtime is placement-bound on the compress+PikeVM checksum
+binary. In interleaved CPU-time runs the phase-0 medians move 0.1439 ->
+0.1520 s (baseline -> final), but `PLIRON_PLACE_PHASE` copies of the
+baseline themselves span 0.1439..0.1599 s and of the final 0.1457..0.1619
+s; same-phase deltas are +5.6/+1.3/+1.0/-8.0% at phases 0/36/24/12.
+Checksums are identical. One fresh-build wall-clock sample on the loaded
+big-vps builds the package in 22.5 s baseline, 23.2 s low-hot and 24.2 s
+low-hot+SLOTLIVE (LLVM 17.6 s). The x64 knob ablations did not win
+cleanly: `SPILLHOIST=0`, `XBLOCK=1`, `REGION_TIE=1`, `MAXSPLITS=8` and
+`REGION_K=4` all increased total disp32 or produced only sub-0.1% mixed
+text movement, so their defaults are unchanged.
