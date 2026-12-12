@@ -7,7 +7,7 @@ use super::{
 use crate::{Reg, Writable, ir::TrapCode};
 use alloc::string::String;
 use cranelift_assembler_x64 as asm;
-use regalloc2::{PReg, RegClass};
+use regalloc2::{OperandConstraint, OperandKind, OperandPos, PReg, RegClass};
 
 /// Define the types of registers Cranelift will use.
 #[derive(Clone, Debug)]
@@ -253,6 +253,75 @@ fn enc_xmm(xmm: &Xmm) -> u8 {
     }
 }
 
+thread_local! {
+    // PLIRON X64_ANYMEM: generated instruction currently being visited.
+    static CURRENT_ASM_INST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn current_asm_inst() -> Option<&'static str> {
+    CURRENT_ASM_INST.with(|c| c.get())
+}
+
+// PLIRON X64_ANYMEM (default on, `PLIRON_X64_ANYMEM=0` off): exact
+// instructions whose read-only r/m operand has identical register and memory
+// semantics. Shape alone is insufficient: `bt` shares `test`'s shape but its
+// memory form indexes a bit string rather than using modulo-register semantics.
+fn x64_anymem_inst() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("PLIRON_X64_ANYMEM").as_deref() != Ok("0")) {
+        return false;
+    }
+    let Some(inst) = current_asm_inst() else {
+        return false;
+    };
+    if inst.starts_with("cmov") && inst.ends_with("_rm") {
+        return true;
+    }
+    let width_rm = |stem: &str| {
+        inst.strip_prefix(stem)
+            .is_some_and(|rest| matches!(rest, "b_rm" | "w_rm" | "l_rm" | "q_rm"))
+    };
+    if ["add", "adc", "and", "or", "sbb", "sub", "xor"]
+        .iter()
+        .any(|stem| width_rm(stem))
+    {
+        return true;
+    }
+    let cmp_test = |stem: &str| {
+        inst.strip_prefix(stem).is_some_and(|rest| {
+            matches!(
+                rest,
+                "b_rm" | "w_rm" | "l_rm" | "q_rm" | "b_mr" | "w_mr" | "l_mr" | "q_mr"
+            )
+        })
+    };
+    if cmp_test("cmp") || cmp_test("test") {
+        return true;
+    }
+    matches!(
+        inst,
+        "cmpb_mi" | "cmpw_mi" | "cmpl_mi" | "cmpq_mi"
+            | "cmpw_mi_sxb" | "cmpl_mi_sxb" | "cmpq_mi_sxb"
+            | "testb_mi" | "testw_mi" | "testl_mi" | "testq_mi"
+            | "imulb_m" | "imulw_m" | "imull_m" | "imulq_m"
+            | "imulw_rm" | "imull_rm" | "imulq_rm"
+            | "imulw_rmi" | "imull_rmi" | "imulq_rmi_sxl"
+            | "imulw_rmi_sxb" | "imull_rmi_sxb" | "imulq_rmi_sxb"
+    )
+}
+
+fn x64_anymem_amode(simm32: i32) -> asm::Amode<Gpr> {
+    asm::Amode::ImmReg {
+        base: Gpr::RSP,
+        simm32: asm::AmodeOffsetPlusKnownOffset {
+            simm32: simm32.into(),
+            offset: Some(offsets::KEY_SPILL_OFFSET),
+        },
+        trap: None,
+    }
+}
+
 /// A wrapper to implement the `cranelift-assembler-x64` register allocation trait,
 /// `RegallocVisitor`, in terms of the trait used in Cranelift,
 /// `OperandVisitor`.
@@ -264,8 +333,38 @@ where
 }
 
 impl<'a, T: OperandVisitor> asm::RegisterVisitor<CraneliftRegisters> for RegallocVisitor<'a, T> {
+    fn start_instruction(&mut self, name: &'static str) {
+        CURRENT_ASM_INST.with(|c| c.set(Some(name)));
+    }
+
     fn read_gpr(&mut self, reg: &mut Gpr) {
         self.collector.reg_use(reg);
+    }
+
+    fn read_gpr_mem(&mut self, op: &mut asm::GprMem<Gpr, Gpr>) {
+        match op {
+            asm::GprMem::Gpr(reg) => {
+                if x64_anymem_inst() && !reg.to_reg().is_real() {
+                    self.collector.add_operand(
+                        reg.as_mut(),
+                        OperandConstraint::Any,
+                        OperandKind::Use,
+                        OperandPos::Early,
+                    );
+                } else {
+                    self.collector.reg_use(reg);
+                }
+                // A stack allocation leaves the byte offset in vcode's
+                // synchronous side channel; consume it exactly here. GPR
+                // spill slots are little-endian word stores, so low-width
+                // reads are exact.
+                if let Some(off) = crate::machinst::vcode::take_anymem_spill_offset() {
+                    let off = i32::try_from(off).expect("x64 anymem spill offset does not fit i32");
+                    *op = asm::GprMem::Mem(x64_anymem_amode(off));
+                }
+            }
+            asm::GprMem::Mem(amode) => self.read_amode(amode),
+        }
     }
 
     fn read_write_gpr(&mut self, reg: &mut PairedGpr) {

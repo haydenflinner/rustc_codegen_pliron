@@ -210,12 +210,12 @@ impl dsl::Inst {
         } else {
             "<R: Registers>"
         };
-        let visitor = if self.format.operands.is_empty() && !self.custom.contains(Visit) {
-            "_"
-        } else {
-            "visitor"
-        };
+        // PLIRON: every generated visitor announces its instruction name, so
+        // the parameter is always used even for zero-operand instructions.
+        let visitor = "visitor";
         f.add_block(&format!("pub fn visit{extra_generic_bound}(&mut self, {visitor}: &mut impl RegisterVisitor<R>)"), |f| {
+            // PLIRON: exact operand-shape disambiguation for x64 ANYMEM.
+            fmtln!(f, "visitor.start_instruction(\"{}\");", self.name());
             if self.custom.contains(Visit) {
                 fmtln!(f, "crate::custom::visit::{}(self, visitor)", self.name());
                 return;

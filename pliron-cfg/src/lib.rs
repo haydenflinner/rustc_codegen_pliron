@@ -30,13 +30,19 @@ pub struct PassConfig {
 /// `PLIRON_EPIMERGE`, `PLIRON_BJALIAS`, `PLIRON_TBNZ_IREDUCE`,
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
-/// `PLIRON_BUMPHOIST_INLOOP`, and the vendored waffle `PLIRON_WASM_MAXSSA_CUTALIAS`,
+/// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, and the vendored
+/// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`,
 /// itself and
 /// defaults them the same way (on unless `=0`; EDGEMERGE/EPIMERGE take
 /// their mode default when unset). Validation: docs/history/2026-10-27-defaults.md,
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-12: x64 allocation-time memory operands for read-only integer
+    // ALU/cmp/test/cmov/imul r/m inputs. The vendored x64 backend reads this
+    // knob directly and defaults it the same way; see
+    // vendor/cranelift-codegen/PLIRON_PATCH.md for measurements. `=0` off.
+    "PLIRON_X64_ANYMEM",
     // 2026-12-07: compact orphaned append-only IR pool entries at the
     // post-inline CGU boundary. Native kernel output is identical (0 of
     // 1513 functions differ), wasm output is byte-identical, and syn peak
