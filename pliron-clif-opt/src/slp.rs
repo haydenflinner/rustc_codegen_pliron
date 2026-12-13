@@ -737,7 +737,30 @@ impl Ctx<'_> {
         if self.func.dfg.value_type(v) != cranelift_codegen::ir::types::I16 {
             return None;
         }
-        let (inst, ipos) = self.inst_in_block(v)?;
+        // Same-block fast path; cross-block fallback for loads in
+        // dominating blocks (jumpthread/unroll split pixel loads from
+        // the channel-pack emission block, e.g. tiny-skia load_8888).
+        let (inst, ipos) = match self.inst_in_block(v) {
+            Some(r) => r,
+            None => {
+                let ValueDef::Result(oi, 0) = self.func.dfg.try_resolved_value_def(v)? else {
+                    return None;
+                };
+                let ob = self.func.layout.inst_block(oi)?;
+                if ob == self.block || !self.domtree.block_dominates(ob, self.block) {
+                    return None;
+                }
+                // The outer inst (uextend/ireduce chain or uload8) must
+                // itself be a load or pure-unop chain rooted at a load
+                // that passes cross_block_load_safe. Use position 0 as
+                // sentinel so the writer-span check covers the full
+                // emission block, matching load_lane_cross.
+                if !self.cross_block_load_safe(oi, ob) {
+                    return None;
+                }
+                (oi, 0)
+            }
+        };
         match self.func.dfg.insts[inst] {
             InstructionData::Load {
                 opcode: Opcode::Uload8,
