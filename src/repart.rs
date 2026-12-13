@@ -678,6 +678,7 @@ fn add_copy_closure<'tcx>(
     crate_items: &FxHashMap<MonoItem<'tcx>, MonoItemData>,
     slots: &mut [Vec<(MonoItem<'tcx>, MonoItemData)>],
     copies_added: &mut usize,
+    max_copy_size: Option<usize>,
 ) -> bool {
     let mut linkable: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
     for s in slots.iter() {
@@ -705,6 +706,9 @@ fn add_copy_closure<'tcx>(
                         || present.contains(&need)
                         || linkable.contains(&need)
                     {
+                        continue;
+                    }
+                    if max_copy_size.is_some_and(|limit| crate_items[&need].size_estimate > limit) {
                         continue;
                     }
                     let MonoItem::Fn(dep) = need else {
@@ -816,10 +820,6 @@ impl AffinityUf {
         }
         keep
     }
-}
-
-fn is_concrete_nonlocal_dep<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
-    !crate::xcgu::crate_owns_symbol(tcx, inst)
 }
 
 /// Call-graph-affinity repartitioning (`PLIRON_REPART=affinity`).
@@ -1456,14 +1456,21 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         }
     }
 
+    let cut_limit = crate::env_get("PLIRON_REPART_CUTCOPY")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80usize);
+    let mut closure_copies = 0usize;
+    if !add_copy_closure(tcx, &known_data, &mut slots, &mut closure_copies, Some(cut_limit)) {
+        tracing::info!(target: "pliron::stats",
+            "repart(affinity): copy closure cannot be represented; using upstream placement");
+        return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
+    }
+
     // Plan-owned cut-edge micro-copies: for tiny inlineable direct callees
     // still split across a slot boundary, materialize a local `Internal` copy
     // in the calling slot so hot loops can inline across the cut. Because the
     // owner root is linkable, `apply_ownership` records the copy in
     // `home_copies` so any surviving copy erases back to a home import.
-    let cut_limit = crate::env_get("PLIRON_REPART_CUTCOPY")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(80usize);
     let mut cut_copies = 0usize;
     if cut_limit > 0 {
         let mut slot_present: Vec<FxHashSet<MonoItem<'tcx>>> = slots
@@ -1484,6 +1491,18 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                 if !matches!(item, MonoItem::Fn(_)) {
                     continue;
                 }
+                // Large upstream/inlined local copies (for example a loop-bearing
+                // worker restored into a moved caller's slot) are only present so
+                // their existing out-of-line calls remain representable. Do not use
+                // them as discovery roots for further cut-edge copies: completing
+                // their dependency chain makes the worker itself inlineable and can
+                // turn a cheap libc/helper call into a large inline loop. Roots and
+                // compact wrappers still expose their callees.
+                if !root_id.contains_key(&item)
+                    && known_data.get(&item).is_some_and(|d| d.size_estimate > cut_limit)
+                {
+                    continue;
+                }
                 for callee in get_direct(item, &mut inlined_direct_cache) {
                     let Some(&v) = root_id.get(&callee) else {
                         continue;
@@ -1500,12 +1519,13 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                     let eligible = roots[v].inline == 2
                         || (roots[v].inline == 1 && roots[v].size <= cut_limit)
                         || roots[v].size <= 20
+                        || crate::xcgu::profitable_copy(tcx, inst)
                         || *leaf_cache[v]
                             .get_or_insert_with(|| crate::xcgu::leaf_copyable(tcx, inst, roots[v].size));
                     if !eligible {
                         continue;
                     }
-                    if is_concrete_nonlocal_dep(tcx, inst) || !copyable_required(tcx, inst) {
+                    if !copyable_required(tcx, inst) {
                         continue;
                     }
                     cands.push((su, v));
@@ -1551,16 +1571,10 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                             continue;
                         }
                         if linkable_items.contains(&need) {
-                            let tiny_linkable = matches!(need, MonoItem::Fn(dep)
-                                if known_data[&need].size_estimate <= 20
-                                    && !is_concrete_nonlocal_dep(tcx, dep)
-                                    && copyable_required(tcx, dep)
-                                    && !tcx.codegen_instance_attrs(dep.def).flags.contains(F::COLD)
-                                    && !matches!(
-                                        tcx.codegen_instance_attrs(dep.def).inline,
-                                        InlineAttr::Never
-                                    ));
-                            if !tiny_linkable {
+                            let profitable_linkable = matches!(need, MonoItem::Fn(dep)
+                                if copyable_required(tcx, dep)
+                                    && crate::xcgu::profitable_copy(tcx, dep));
+                            if !profitable_linkable {
                                 continue;
                             }
                         }
@@ -1596,8 +1610,8 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         }
     }
 
-    let mut copies_added = cut_copies;
-    if !add_copy_closure(tcx, &known_data, &mut slots, &mut copies_added) {
+    let mut copies_added = closure_copies + cut_copies;
+    if !add_copy_closure(tcx, &known_data, &mut slots, &mut copies_added, None) {
         tracing::info!(target: "pliron::stats",
             "repart(affinity): copy closure cannot be represented; using upstream placement");
         return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
@@ -1683,7 +1697,7 @@ fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
     }
 
     let mut copies_added = 0;
-    if !add_copy_closure(tcx, &crate_items, &mut slots, &mut copies_added) {
+    if !add_copy_closure(tcx, &crate_items, &mut slots, &mut copies_added, None) {
         tracing::info!(target: "pliron::stats",
             "repart: copy closure cannot be represented; using upstream placement");
         return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);

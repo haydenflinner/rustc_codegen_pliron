@@ -1034,6 +1034,15 @@ t_repart() {
   dupbind=$("$llvmnm" -A --defined-only "$d/aff-obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
   [[ -z "$dupbind" ]] || { echo "repart(affinity): duplicate strong object binding: $dupbind" >&2; return 1; }
   env -u PLIRON_REPART rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa-aff$exe" && "$d/sroa-aff$exe" >/dev/null || return 1
+  env -u PLIRON_REPART PLIRON_TRACE=pliron::stats PLIRON_REPART_DUMP=items rustc $BE --edition 2021 -O -C codegen-units=8 tests/repartcopy/main.rs -o "$d/repartcopy$exe" 2>"$d/repartcopy.log" || return 1
+  [[ "$("$d/repartcopy$exe")" == "411" ]] || { echo "repartcopy: bad output" >&2; return 1; }
+  local slots s missing=0
+  slots=$(grep 'repart item ' "$d/repartcopy.log" | grep '25swap_nonoverlapping_bytes ' | grep 'role=local-copy' | sed 's/.*slot=\([^ ]*\).*/\1/' | sort -u)
+  [[ -n "$slots" ]] || { echo "repartcopy: no byte-swap local copy in plan" >&2; return 1; }
+  for s in $slots; do
+    grep 'repart item ' "$d/repartcopy.log" | grep -F "slot=$s" | grep -q 'swap_nonoverlapping_chunksKj8' || missing=1
+  done
+  [[ "$missing" -eq 0 ]] || { echo "repartcopy: byte-swap copy missing chunk body" >&2; return 1; }
   (unset PLIRON_REPART; out="$d/aff-link" t_xcgulink) || return 1
 
   # Greedy mode (`PLIRON_REPART=1`) seam check.
@@ -2087,6 +2096,29 @@ t_smallmem() {
   [[ "$c264_on" -ge 1 ]] || { echo "smallmem: knob-on cp264 lost its mem* call" >&2; return 1; }
 }
 
+# r[verify lower.memcmpfast]
+t_memfastcmp() {
+  # Constant-length memcmp/bcmp up to 16B lower inline. Output pins every
+  # length, every differing byte position and both orderings against stock;
+  # PLIRON_MEMFAST=0 is the correctness control. Shape: n=3/16 have no
+  # libc memcmp reference by default, n=17 keeps one.
+  local pin
+  rustc --edition 2021 -O tests/memfastcmp/main.rs -o $out/memfastcmp-stock$exe || return 1
+  pin=$($out/memfastcmp-stock$exe) || return 1
+  PLIRON_MEMFAST=0 rustc $BE --edition 2021 -O tests/memfastcmp/main.rs -o $out/memfastcmp0$exe &&
+      [[ "$($out/memfastcmp0$exe)" == "$pin" ]] || return 1
+  rustc $BE --edition 2021 -O tests/memfastcmp/main.rs -o $out/memfastcmp1$exe &&
+      [[ "$($out/memfastcmp1$exe)" == "$pin" ]] || { echo "memfastcmp: output differs" >&2; return 1; }
+  [[ -x "$llvmod" ]] || { echo "memfastcmp: no llvm-objdump, shape legs skipped" >&2; return 0; }
+  rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/memfastcmp/main.rs -o $out/memfastcmp1.o 2>/dev/null || return 1
+  local c3 c16 c17
+  c3=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast3>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  c16=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast16>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  c17=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast17>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  [[ "$c3" -eq 0 && "$c16" -eq 0 ]] || { echo "memfastcmp: short probes still reference memcmp ($c3/$c16)" >&2; return 1; }
+  [[ "$c17" -ge 1 ]] || { echo "memfastcmp: n=17 lost its memcmp call" >&2; return 1; }
+}
+
 # r[verify iropt.ipo.willreturn]
 t_willret() {
   # willreturn must deny loops and recursion (Rust has no forward-progress
@@ -2482,6 +2514,7 @@ want retattr && t_retattr
 want willret && t_willret
 want constcopy && t_constcopy
 want smallmem && t_smallmem
+want memfastcmp && t_memfastcmp
 want shift128k && t_shift128k
 want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2
