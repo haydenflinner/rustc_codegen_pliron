@@ -22,10 +22,10 @@
 //! in favour of an earlier same-args one: same args + same memory ⇒ the
 //! second call comes back with the same value, on the same exit — without
 //! the fact it could diverge or read differently where the first returned.
-//! Speculation (hoist of a call the loop might not run) is equally safe:
-//! `willreturn` excludes every callee with a loop or a recursive call
-//! (Rust defines `loop {}`; rustc emits no `mustprogress`), so a willreturn
-//! callee comes back, or unwinds, or is UB.
+//! Speculation (hoist of a call the loop might never reach) is stricter
+//! than dedup: the callee must be strictly write-free, `nounwind` and
+//! `willreturn`. A merely relaxed-nowrite or possibly-unwinding callee can
+//! panic, abort or write on an execution that originally never took it.
 
 use pliron::{
     basic_block::BasicBlock,
@@ -150,11 +150,41 @@ fn dedupable<'a>(
     Some((c.as_str(), args, op.deref(ctx).get_result(ctx, 0)))
 }
 
+/// Whether moving `op` ahead of a loop cannot introduce an observable
+/// effect on executions that never reached it. Calls inside the operand
+/// cone and the hoisted call itself need the strict form of every fact:
+/// memory purity alone does not cover control effects, and relaxed
+/// `nowrite=false` still permits writes (plus a panic/abort) on a path that
+/// never returns normally.
+fn speculatable(ctx: &Context, st: &State, op: Ptr<Operation>) -> bool {
+    if !Operation::is_op::<CallOp>(op, ctx) {
+        return true;
+    }
+    if st
+        .calls
+        .get(op)
+        .is_some_and(|ci| ci.bb || ci.tail || ci.foreign)
+    {
+        return false;
+    }
+    let Some(c) = direct_callee(ctx, st, op) else {
+        return false;
+    };
+    speculatable_callee(st, c)
+}
+
+fn speculatable_callee(st: &State, c: &str) -> bool {
+    st.nowrite.get(c) == Some(&true)
+        && st.willreturn.contains(c)
+        && st.funcs.get(c).is_some_and(|f| f.nounwind)
+}
+
 /// Can `v` be made available in `ph`? Values defined outside the loop body
 /// must dominate the preheader; values defined inside are hoisted through
 /// `cone` when their whole operand cone is movable — a write-free loop
-/// makes every load loop-invariant, and GEPs/arith/other nowrite calls
-/// move freely. Body block args (phis) and ops with effects stop the cone.
+/// makes every load loop-invariant, and GEPs/arith move freely. Body block
+/// args (phis), ops with effects, and calls that are not safe to speculate
+/// stop the cone.
 fn cone_args(
     ctx: &Context,
     st: &State,
@@ -185,7 +215,10 @@ fn cone_args(
     let Some(d) = v.defining_op() else {
         return false; // phi of a body block
     };
-    if writes(ctx, st, d, arg_allocas) || d.deref(ctx).successors(ctx).next().is_some() {
+    if writes(ctx, st, d, arg_allocas)
+        || d.deref(ctx).successors(ctx).next().is_some()
+        || !speculatable(ctx, st, d)
+    {
         return false;
     }
     // A read that reaches the preheader must not look at memory the loop
@@ -644,14 +677,14 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
                 let Some((c, args, _)) = dmemo[&(op, true)].as_ref() else {
                     continue;
                 };
-                // Any `nowrite` entry works: a `false` callee writes only
-                // on paths that never return, so speculating the call
-                // behaves identically on every returning execution. An
-                // unwind out of a plain call leaves this frame the same
-                // way from the preheader as from the loop body. (`dedupable`
-                // already required `willreturn`, the part that makes
-                // speculation itself safe.)
-                if !st.nowrite.contains_key(c) {
+                // Speculation is not the dedup case: this execution may
+                // never reach the call, so a relaxed write-free fact or a
+                // possible unwind would become observable solely because
+                // the call moved. Require the removable-call triple
+                // (strictly write-free, nounwind, willreturn). `dedupable`
+                // has already checked willreturn; keep the whole predicate
+                // explicit at the move.
+                if !speculatable_callee(st, c) {
                     continue;
                 }
                 // An invoke whose landing pad is inside the loop must stay
