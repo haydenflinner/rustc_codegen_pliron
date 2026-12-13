@@ -2131,7 +2131,14 @@ fn emit_return_call_common_sequence<T>(
     // a jump, and is correct in an omit-frame-pointer function too.
     assert!(
         info.flags.preserve_frame_pointers()
-            || (state.frame_layout().tail_args_size == 0 && call_info.new_stack_arg_size == 0),
+            || (state.frame_layout().tail_args_size == 0 && call_info.new_stack_arg_size == 0)
+            // PLIRON: when both sides measure the same argument area the
+            // rewrite below is a no-op (`incoming_args_diff == 0`), so the
+            // sequence is the plain epilogue plus jump and needs no frame
+            // pointer either. This is the `WindowsFastcall` register-only
+            // case: caller and callee both carry the uniform 32-byte
+            // shadow-space floor.
+            || (state.frame_layout().tail_args_size == call_info.new_stack_arg_size),
         "x64 tail calls with stack arguments require frame pointers"
     );
 
