@@ -1976,11 +1976,140 @@ fn alloca_bases_d(
     None
 }
 
-/// `x` and `dst` provably point at different memory: distinct alloca bases
-/// (stack slots never overlap, whatever the offsets), or an alloca base
-/// against the caller's `sret` argument (a caller-owned pointer cannot
-/// address this frame). Two `sret`-side pointers may alias each other —
-/// not disjoint.
+/// Operand `i` of call `op` is bounded not to retain the pointer it is
+/// passed. This is the same capture fact SROA and byval-home use: rustc's
+/// per-operand deduced `captures(none)`, the IPO summary for a direct
+/// callee, or drop glue (which consumes its object). Unresolved indirect
+/// calls and invokes stay escapes.
+fn call_operand_noncapturing(ctx: &Context, st: &State, op: Ptr<Operation>, i: usize) -> bool {
+    if st.invokes.contains(op) {
+        return false;
+    }
+    let Some(c) = Operation::get_op::<CallOp>(op, ctx) else {
+        return false;
+    };
+    let direct = c.get_attr_llvm_call_callee(ctx).is_some();
+    if !direct && i == 0 {
+        return false;
+    }
+    let ai = i - usize::from(!direct);
+    let Some(info) = st.calls.get(op) else {
+        return false;
+    };
+    if info
+        .callee
+        .as_deref()
+        .is_some_and(|s| s.contains("4core3ptr9drop_glue") || s.contains("13drop_in_place"))
+    {
+        return true;
+    }
+    if info.nocap.as_ref().is_some_and(|n| n.get(ai) == Some(&true)) {
+        return true;
+    }
+    c.get_attr_llvm_call_callee(ctx)
+        .and_then(|id| st.ident_to_sym.get(AsRef::<str>::as_ref(id.as_ref())))
+        .and_then(|sym| st.nocapture.get(sym))
+        .is_some_and(|s| s.contains(&(ai as u32)))
+}
+
+/// The SSA cone of pointers derived from alloca `base` when its address
+/// never escapes to memory or to an unbounded observer. GEPs and block
+/// parameters carry the pointer inside the cone; loads, stores and mem*
+/// intrinsics through it do not publish it; comparisons encode nothing
+/// (the same premise as nocapture's analysis); non-capturing call
+/// operands are bounded uses. Anything else — storing the pointer as a
+/// value, `ptrtoint`, an opaque intrinsic, a capturing call — means the
+/// alloca may be reachable through memory the use cone cannot see.
+///
+/// Returns the derived SSA values on success. Callers must still reject
+/// a pointer in this cone: a non-escaping alloca is disjoint from memory
+/// produced elsewhere, not from a dynamic GEP of itself.
+fn nonescaping_alloca_cone(ctx: &Context, st: &State, base: Value) -> Option<FxHashSet<Value>> {
+    let mut cone = FxHashSet::default();
+    let mut work = vec![base];
+    let mut budget = 512usize;
+    while let Some(p) = work.pop() {
+        if !cone.insert(p) {
+            continue;
+        }
+        for u in p.uses_iter(ctx) {
+            budget = budget.checked_sub(1)?;
+            let op = u.user_op();
+            let i = u.find_index(ctx);
+            if let Some(param) = succ_param(ctx, op, i) {
+                work.push(param);
+                continue;
+            }
+            if Operation::is_op::<GetElementPtrOp>(op, ctx) && i == 0 {
+                work.push(op.deref(ctx).get_result(ctx, 0));
+                continue;
+            }
+            if matches!(
+                st.intrinsics.get(op).map(|s| s.as_str()),
+                Some("llvm.lifetime.start" | "llvm.lifetime.end")
+            ) {
+                continue;
+            }
+            if Operation::is_op::<LoadOp>(op, ctx) && i == 0 {
+                continue;
+            }
+            if Operation::is_op::<StoreOp>(op, ctx) && i == 1 {
+                continue;
+            }
+            if let Some(name) = st.intrinsics.get(op).map(|s| s.as_str()) {
+                let mem_ptr = match name {
+                    "llvm.memcpy" | "llvm.memmove" => i <= 1,
+                    "llvm.memset" => i == 0,
+                    _ => false,
+                };
+                if mem_ptr {
+                    continue;
+                }
+            }
+            if Operation::is_op::<ICmpOp>(op, ctx) {
+                continue;
+            }
+            if call_operand_noncapturing(ctx, st, op, i) {
+                continue;
+            }
+            return None;
+        }
+    }
+    Some(cone)
+}
+
+/// `PLIRON_MEMCPYOPT_NOESCAPE=1` (opt-in): prove an alloca disjoint
+/// from memory formed elsewhere when the alloca's address never leaves
+/// its SSA use cone. This is what lets a whole-object copy through a
+/// private temporary forward a writer whose ultimate source is a loaded
+/// pointer (indexmap's by-value `Bucket` moves) rather than another
+/// alloca.
+fn memcpyopt_noescape() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::env_is("PLIRON_MEMCPYOPT_NOESCAPE", "1"));
+    TEST_NOESCAPE.with(|c| c.get()).unwrap_or(*ON)
+}
+
+thread_local! {
+    /// `Some(on)` overrides the environment, `None` reads it (tests).
+    static TEST_NOESCAPE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `other` cannot point into any alloca in `bases`: every candidate
+/// alloca's address stays inside its SSA use cone, and `other` is not in
+/// that cone. This is the ordinary capture-tracking fact that memory
+/// formed elsewhere cannot name a never-captured frame object.
+fn unescaped_alloca_disjoint(ctx: &Context, st: &State, bases: &FxHashSet<Value>, other: Value) -> bool {
+    let oroot = peel_geps(ctx, other);
+    bases.iter().all(|&b| {
+        other != b
+            && oroot != b
+            && nonescaping_alloca_cone(ctx, st, b).is_some_and(|cone| {
+                !cone.contains(&other) && !cone.contains(&oroot)
+            })
+    })
+}
+
 /// Peel GEPs (constant or dynamic) to the underlying pointer root.
 fn peel_geps(ctx: &Context, mut v: Value) -> Value {
     for _ in 0..16 {
@@ -1994,10 +2123,12 @@ fn peel_geps(ctx: &Context, mut v: Value) -> Value {
     v
 }
 
-/// True when `x` and `dst` are provably disjoint: distinct allocas, or
-/// either an alloca / distinct entry parameter / global against the
-/// caller's `sret` argument (or GEP thereof) — LLVM/Rust `sret` is
-/// `noalias` with all other parameters, globals, and local allocas.
+/// `x` and `dst` provably point at different memory: distinct alloca
+/// bases (stack slots never overlap, whatever the offsets), an alloca
+/// whose address never escapes against memory formed elsewhere, or an
+/// alloca base against the caller's `sret` argument — LLVM/Rust `sret`
+/// is `noalias` with all other parameters, globals, and local allocas.
+/// Two `sret`-side pointers may alias each other — not disjoint.
 fn disjoint(
     ctx: &Context,
     st: &State,
@@ -2030,18 +2161,28 @@ fn disjoint(
         }
         false
     };
-    match (
-        alloca_bases(ctx, st, inc, x),
-        alloca_bases(ctx, st, inc, dst),
-        x_sret,
-        d_sret,
-    ) {
-        (Some(a), Some(b), _, _) => a.is_disjoint(&b),
-        (Some(_), _, _, true) | (_, Some(_), true, _) => true,
-        (_, _, false, true) if other_from_sret(xr, dr) => true,
-        (_, _, true, false) if other_from_sret(dr, xr) => true,
-        _ => false,
+    let xa = alloca_bases(ctx, st, inc, x);
+    let da = alloca_bases(ctx, st, inc, dst);
+    match (xa.as_ref(), da.as_ref(), x_sret, d_sret) {
+        (Some(a), Some(b), _, _) => return a.is_disjoint(&b),
+        (Some(_), _, _, true) | (_, Some(_), true, _) => return true,
+        (_, _, false, true) if other_from_sret(xr, dr) => return true,
+        (_, _, true, false) if other_from_sret(dr, xr) => return true,
+        _ => {}
     }
+    if memcpyopt_noescape() {
+        if let Some(a) = xa.as_ref() {
+            if unescaped_alloca_disjoint(ctx, st, a, dst) {
+                return true;
+            }
+        }
+        if let Some(a) = da.as_ref() {
+            if unescaped_alloca_disjoint(ctx, st, a, x) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// What an op may do to the bytes a tracked pointer addresses.
@@ -3171,6 +3312,64 @@ mod tests {
         let st = &mut State::default();
         let (f, m) = fixture(&input, st, ctx);
         assert!(try_forward(ctx, st, f, &mut None, &mut None, &[], m));
+    }
+
+    /// `memcpy(tmp, p, 8); memcpy(dst, tmp, 8)` with `p` a loaded
+    /// pointer: while `dst` never escapes, no memory cell can name it,
+    /// so the writer's source cannot alias the destination and the copy
+    /// writer forwards. This is the serde/indexmap whole-`Bucket` chain.
+    /// Without the noescape proof (or with `dst` stored into `cell`,
+    /// where `p` may have come from) the forward must refuse.
+    fn loaded_src_forward(input: &str, on: bool) -> bool {
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let (f, m) = fixture(input, st, ctx);
+        TEST_NOESCAPE.with(|c| c.set(Some(on)));
+        let ok = try_forward(ctx, st, f, &mut None, &mut None, &[], m);
+        TEST_NOESCAPE.with(|c| c.set(None));
+        ok
+    }
+
+    #[test]
+    fn loaded_copy_source_unescaped_dst_forwarded() {
+        let input = format!(
+            "{ESC_HEAD}            p = llvm.load cell : llvm.ptr (0);\n            fill = llvm.call_intrinsic @\"llvm.memcpy\" (tmp, p, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n{MC}            llvm.return\n        }}\n    }}\n"
+        );
+        assert!(loaded_src_forward(&input, true));
+        assert!(!loaded_src_forward(&input, false), "opt-in off");
+    }
+
+    /// The same chain with the destination reaching the copy through a
+    /// block parameter — the shape inlining leaves when the `Option`
+    /// construction and the iterator body meet. The non-escape walk must
+    /// follow the branch operand into the parameter rather than treating
+    /// the edge itself as an escape.
+    #[test]
+    fn loaded_copy_source_blockparam_dst_forwarded() {
+        let input = format!(
+            "{ESC_HEAD}            llvm.br ^bb(dst)\n          ^bb(q: llvm.ptr (0)):\n            p = llvm.load cell : llvm.ptr (0);\n            fill = llvm.call_intrinsic @\"llvm.memcpy\" (tmp, p, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            m = llvm.call_intrinsic @\"llvm.memcpy\" (q, tmp, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n            llvm.return\n        }}\n    }}\n"
+        );
+        assert!(loaded_src_forward(&input, true));
+        assert!(!loaded_src_forward(&input, false), "opt-in off");
+    }
+
+    #[test]
+    fn loaded_copy_source_escaped_dst_refused() {
+        let input = format!(
+            "{ESC_HEAD}            llvm.store *cell <- dst;\n            p = llvm.load cell : llvm.ptr (0);\n            fill = llvm.call_intrinsic @\"llvm.memcpy\" (tmp, p, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n{MC}            llvm.return\n        }}\n    }}\n"
+        );
+        assert!(!loaded_src_forward(&input, true));
+    }
+
+    /// A GEP of `dst` is inside the use cone even when the alloca never
+    /// escapes: non-escape rules out memory formed elsewhere, not a
+    /// pointer derived from the destination itself.
+    #[test]
+    fn dst_derived_copy_source_refused() {
+        let input = format!(
+            "{ESC_HEAD}            p = llvm.gep <builtin.integer i8> (dst, eight)[OperandIdx(1)] : llvm.ptr (0);\n            fill = llvm.call_intrinsic @\"llvm.memcpy\" (tmp, p, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;\n{MC}            llvm.return\n        }}\n    }}\n"
+        );
+        assert!(!loaded_src_forward(&input, true));
     }
 
     const ARM_HEAD: &str = r#"
