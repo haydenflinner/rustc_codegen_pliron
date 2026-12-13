@@ -3793,3 +3793,30 @@ entries and is not in this bug class.
     redundant `movl %eax, %eax` when a multiply-used load cannot be resunk.
     Regex NFA state ids follow this shape in `PikeVM::search_imp`.
     Regression: `pliron-clif-opt/tests/x64_regex_hot.rs`.
+
+91. x64 narrow saturating float-to-unsigned conversion (`src/isa/x64/{inst.isle,lower.isle}`):
+    f32/f64 `fcvt_to_uint_sat` to i8/i16 clamps in floating-point to
+    `[0, 255]` or `[0, 65535]` and emits one truncating conversion, rather
+    than first running the general branchy signed-i32 saturation sequence
+    and then integer-clamping its result. The bounds are exactly
+    representable and below `i32::MAX`, NaN becomes zero through the x86
+    scalar `maxs*` operand-order semantics, and values just below
+    `UINT_MAX + 1` truncate identically whether clamped before or after
+    conversion. This is hot in tiny-skia's lowp pipeline (`scale_1_float`,
+    whose coverage/alpha computation ends in a `f32 as u16` cast); LLVM
+    emits the same branchless `maxss`/`minss`/`cvttss2si` shape. The x64
+    lowering also recognizes rustc's widened narrow-cast composition
+    (`fcvt_to_uint_sat.i32` + unsigned clamp to 255/65535 + `ireduce`),
+    which is the form the tiny-skia lowp pipeline actually reaches the
+    backend in. Regression: `pliron-clif-opt/tests/pikevm_switch.rs`.
+
+92. x64 frameless register-only tail calls (`src/isa/x64/inst/emit.rs`):
+    the x64 `return_call` emitter no longer requires frame pointers when
+    neither the caller nor callee has tail-call stack arguments. Such a
+    sibling call is only the ordinary epilogue followed by a jump; the
+    frame-pointer dependency exists solely for rewriting stacked argument
+    and frame metadata. Calls with stack arguments still require frame
+    pointers. This is the backend half of making tiny-skia's lowp pipeline
+    stage chain (`next(self)` at every stage tail) a `jmp` rather than a
+    nested `call`/`ret` on x86-64. Regression:
+    `pliron-clif-opt/tests/pikevm_switch.rs`.

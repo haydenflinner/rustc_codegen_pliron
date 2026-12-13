@@ -2026,6 +2026,22 @@
         (if-let true (has_avx))
         (x64_vmovq_b from))
 
+;; Helpers for scalar truncating float-to-i32 conversions. The pseudo
+;; `CvtFloatTo{,U}intSeq` emission below is the fully general form; the
+;; branchless narrow saturating conversion uses these machine instructions
+;; directly.
+(decl x64_cvttss2si32 (XmmMem32) Gpr)
+(rule (x64_cvttss2si32 src) (x64_cvttss2si_a src))
+(rule 1 (x64_cvttss2si32 src)
+        (if-let true (has_avx))
+        (x64_vcvttss2si_a src))
+
+(decl x64_cvttsd2si32 (XmmMem64) Gpr)
+(rule (x64_cvttsd2si32 src) (x64_cvttsd2si_a src))
+(rule 1 (x64_cvttsd2si32 src)
+        (if-let true (has_avx))
+        (x64_vcvttsd2si_a src))
+
 (decl x64_movdqu_load (XmmMem128) Xmm)
 (rule (x64_movdqu_load from) (x64_movdqu_a_or_avx from))
 
