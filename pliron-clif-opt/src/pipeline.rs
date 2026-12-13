@@ -4619,9 +4619,18 @@ fn s_dem64(p: &mut Pipe, _an: &mut Analysis) -> usize {
 
 // `ireduce`-only integer loads narrowed to the reduced width
 // (`clifpeep::ldnarrow`): after dem64, whose i64 -> i32 demotion leaves
-// `ireduce.i8 (load.i32)` tag reads.
+// `ireduce.i8 (load.i32)` tag reads. `icmp_u8narrow` first turns compares
+// of two zero-extended bytes into byte compares; the reductions that makes
+// are exactly the uses `ldnarrow` can turn back into plain byte loads.
 fn s_ldnarrow(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    let k = clifpeep::ldnarrow(&mut p.clctx.func);
+    // Native byte compares can fold the narrowed byte load into the cmp;
+    // wasm has no i8 compare and would pay the extends back.
+    let mut k = if p.target.is_x64() || p.target.is_aarch64() {
+        clifpeep::icmp_u8narrow(&mut p.clctx.func)
+    } else {
+        0
+    };
+    k += clifpeep::ldnarrow(&mut p.clctx.func);
     if k > 0 && p.dump {
         p.dump("ldnarrow");
     }

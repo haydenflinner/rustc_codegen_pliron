@@ -965,6 +965,86 @@ pub fn uloads32(func: &mut Function) -> usize {
     n
 }
 
+/// Comparisons of two values already known to be unsigned bytes are byte
+/// comparisons. rustc's byte scans keep `u8`s zero-extended to word width
+/// for indexing arithmetic, and the compare then emits `movzx` + word
+/// `cmp` where LLVM emits an 8-bit compare (often with the table/predicate
+/// byte as a memory operand). Only equality and unsigned order narrow:
+/// signed order changes above 127.
+pub fn icmp_u8narrow(func: &mut Function) -> usize {
+    enum ByteVal {
+        Wide(Value),
+        Narrow(Value),
+        Const(i64),
+    }
+    let byte_val = |func: &Function, v: Value| -> Option<ByteVal> {
+        let v = func.dfg.resolve_aliases(v);
+        let Some(d) = func.dfg.value_def(v).inst() else { return None };
+        match func.dfg.insts[d] {
+            InstructionData::Load { opcode: Opcode::Uload8, .. } => Some(ByteVal::Wide(v)),
+            InstructionData::Unary { opcode: Opcode::Uextend, arg }
+                if func.dfg.value_type(func.dfg.resolve_aliases(arg)) == types::I8 =>
+            {
+                Some(ByteVal::Narrow(func.dfg.resolve_aliases(arg)))
+            }
+            InstructionData::Binary { opcode: Opcode::Band, args }
+                if iconst(func, args[0]) == Some(0xff) || iconst(func, args[1]) == Some(0xff) =>
+            {
+                Some(ByteVal::Wide(v))
+            }
+            InstructionData::UnaryImm { opcode: Opcode::Iconst, .. } => {
+                let k = iconst(func, v)?;
+                (0..=0xff).contains(&k).then_some(ByteVal::Const(k))
+            }
+            _ => None,
+        }
+    };
+    let mut n = 0;
+    for b in func.layout.blocks().collect::<Vec<_>>() {
+        for i in func.layout.block_insts(b).collect::<Vec<_>>() {
+            let InstructionData::IntCompare { cond: cc, args, .. } = func.dfg.insts[i] else {
+                continue;
+            };
+            let ty = func.dfg.value_type(func.dfg.resolve_aliases(args[0]));
+            if !matches!(ty, types::I16 | types::I32 | types::I64)
+                || func.dfg.value_type(func.dfg.resolve_aliases(args[1])) != ty
+            {
+                continue;
+            }
+            let unsigned = matches!(
+                cc,
+                IntCC::Equal
+                    | IntCC::NotEqual
+                    | IntCC::UnsignedLessThan
+                    | IntCC::UnsignedLessThanOrEqual
+                    | IntCC::UnsignedGreaterThan
+                    | IntCC::UnsignedGreaterThanOrEqual
+            );
+            if !unsigned {
+                continue;
+            }
+            let (Some(x), Some(y)) = (byte_val(func, args[0]), byte_val(func, args[1])) else {
+                continue;
+            };
+            let mut cur = FuncCursor::new(func).at_inst(i);
+            let mut mk = |v: ByteVal| match v {
+                ByteVal::Narrow(v) => v,
+                ByteVal::Wide(v) => cur.ins().ireduce(types::I8, v),
+                ByteVal::Const(k) => cur.ins().iconst(types::I8, k),
+            };
+            let x = mk(x);
+            let y = mk(y);
+            let InstructionData::IntCompare { args, .. } = &mut cur.func.dfg.insts[i] else {
+                unreachable!()
+            };
+            args[0] = x;
+            args[1] = y;
+            n += 1;
+        }
+    }
+    n
+}
+
 /// `PLIRON_LDNARROW=1` (opt-in): a `notrap` integer load whose every use
 /// is an `ireduce` reads only its low bytes, so it becomes a load of the
 /// widest reduced type at the same address (every supported target is
@@ -982,9 +1062,12 @@ pub fn ldnarrow(func: &mut Function) -> usize {
     let mut want: FxHashMap<Value, Option<Type>> = FxHashMap::default();
     let is_cand = |func: &Function, v: Value| -> bool {
         let Some(d) = func.dfg.value_def(v).inst() else { return false };
-        let InstructionData::Load { opcode: Opcode::Load, flags, .. } = func.dfg.insts[d] else {
+        let InstructionData::Load { opcode, flags, .. } = func.dfg.insts[d] else {
             return false;
         };
+        if opcode != Opcode::Load && opcode != Opcode::Uload8 {
+            return false;
+        }
         let ty = func.dfg.value_type(v);
         ty.is_int() && ty.bits() > 8 && ty.bits() <= 64 && func.dfg.mem_flags[flags].notrap()
     };
@@ -1018,9 +1101,16 @@ pub fn ldnarrow(func: &mut Function) -> usize {
     let mut retarget: FxHashMap<Value, (Value, Type)> = FxHashMap::default();
     for (v, nt) in cands {
         let l = pos.func.dfg.value_def(v).inst().unwrap();
-        let InstructionData::Load { flags, arg, offset, .. } = pos.func.dfg.insts[l] else {
+        let InstructionData::Load { opcode, flags, arg, offset, .. } = pos.func.dfg.insts[l] else {
             unreachable!()
         };
+        // A zero-extending byte load only reads one byte. Its wide result
+        // can narrow to i8, but never to i16/i32: the upper bits are zeros,
+        // not the following bytes of memory (which a plain wider load would
+        // have read).
+        if opcode == Opcode::Uload8 && nt != types::I8 {
+            continue;
+        }
         let flags = pos.func.dfg.mem_flags[flags].clone();
         pos.goto_inst(l);
         let nl = pos.ins().load(nt, flags, arg, offset);
