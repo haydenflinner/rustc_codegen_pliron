@@ -2959,6 +2959,10 @@ pub fn run_deref(
     wclean: &FxHashSet<(Inst, u32)>,
     deref: &FxHashMap<Value, (u64, bool)>,
 ) -> usize {
+    // Expose small checked range-loop counters to `bunroll` before the
+    // early loop rotates their shape. This rewrite only changes a compare
+    // condition, so the memory dataflow below is unaffected.
+    let _ = crate::clifpeep::canon_nonneg_iv_compares(func);
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
