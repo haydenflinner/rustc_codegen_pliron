@@ -5397,10 +5397,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(5)
         });
-        // Mode 3's native enum matches: no `GCC_MAX` cap, and tables from 8
-        // ranges (regex's 8-variant `match inst` has 5: a tree; LLVM's
-        // aarch64 minimum is 13, which cost serde_json's 8-case escape
-        // match and pulldown-cmark's `item_to_event`).
+        // Mode 3's native enum matches: no `GCC_MAX` cap. aarch64 keeps
+        // tables at 8 ranges (regex's 9-variant NFA `match inst` has 6:
+        // a tree; LLVM's aarch64 minimum is 13, which cost serde_json's
+        // 8-case escape match and pulldown-cmark's `item_to_event`). x64's
+        // indirect-branch dispatch is cheaper than a six-leaf compare tree
+        // for the same dense enum shape, so its default is 6 ranges.
         let native_dd = !self.wasm && *MODE == 3;
         let jt_min = if self.wasm {
             pliron_cfg::env_get("PLIRON_SWITCH_JT_MIN")
@@ -5409,7 +5411,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
         } else if native_dd {
             pliron_cfg::env_get("PLIRON_SWITCH_JT_MIN")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(8)
+                .unwrap_or(if self.st.target.is_x64() { 6 } else { 8 })
         } else {
             *JT_MIN_N
         };

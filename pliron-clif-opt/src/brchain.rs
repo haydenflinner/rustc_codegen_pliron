@@ -512,7 +512,7 @@ fn select_dispatch(
 }
 
 pub fn run(func: &mut Function) -> usize {
-    run_with(func, None, false)
+    run_with(func, None, false, false)
 }
 
 /// A default that is pliron's `unreachable` trap (`PLIRON_SWITCH_KEEPDEAD`
@@ -609,7 +609,12 @@ enum Plan {
 /// chains test the hottest targets first, and a table whose profile
 /// says one target dominates (`PEEL_SHARE`) tests that target first and
 /// keeps the table for the rest.
-pub fn run_with(func: &mut Function, prof: Option<&FxHashMap<Block, u64>>, shape: bool) -> usize {
+pub fn run_with(
+    func: &mut Function,
+    prof: Option<&FxHashMap<Block, u64>>,
+    shape: bool,
+    preserve_dead_default: bool,
+) -> usize {
     let prof = prof.filter(|p| shape && !p.is_empty());
     let mut todo = Vec::new();
     let mut cfg_lazy: Option<ControlFlowGraph> = None;
@@ -622,7 +627,16 @@ pub fn run_with(func: &mut Function, prof: Option<&FxHashMap<Block, u64>>, shape
         };
         let jt = &func.dfg.jump_tables[table];
         let entries: Vec<BlockCall> = jt.as_slice().to_vec();
-        let dflt = effective_default(func, jt.default_block(), &entries);
+        let dflt = if preserve_dead_default {
+            // x64 keeps a dense enum table indirect instead of treating its
+            // most common arm as a don't-care default and expanding the rest
+            // into a compare chain. Small tables still chain either way:
+            // with a dead default every entry is live under the original
+            // default, so `MAX_ENTRIES` applies unchanged there.
+            jt.default_block()
+        } else {
+            effective_default(func, jt.default_block(), &entries)
+        };
         // Live entries: drop ones equal to the default — those indices
         // fold into the default edge.
         let mut live: Vec<Test> = Vec::new();

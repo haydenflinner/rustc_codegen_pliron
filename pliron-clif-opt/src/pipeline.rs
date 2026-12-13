@@ -4446,12 +4446,12 @@ fn s_retest(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 // Slots whose last reference a late pass removed — see `deadslot`.
-// `call; return` as `return_call` (aarch64 platform ABIs) — see `sibcall`.
+// `call; return` as `return_call` (native platform ABIs) — see `sibcall`.
 fn s_sibcall(p: &mut Pipe, an: &mut Analysis) -> usize {
-    if !p.target.is_aarch64() {
+    if !p.target.is_aarch64() && !p.target.is_x64() {
         return 0;
     }
-    let k = crate::sibcall::run(&mut p.clctx.func, p.nocap);
+    let k = crate::sibcall::run(&mut p.clctx.func, p.nocap, p.target);
     if k > 0 {
         an.invalidate(&p.clctx.func);
         p.dump("sibcall");
@@ -5195,7 +5195,7 @@ fn s_brchain(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // `PLIRON_JT_SHAPE` (default on): cluster-aware chains, profile-ordered
     // tests, hot-case peeling (brchain::run_with). `=0` is the kill switch.
     let shape = crate::config::config().is("PLIRON_JT_SHAPE", "1");
-    let k = brchain::run_with(&mut p.clctx.func, Some(p.prof), shape);
+    let k = brchain::run_with(&mut p.clctx.func, Some(p.prof), shape, p.target.is_x64());
     if k > 0 && p.dump {
         p.dump("brchain");
     }
