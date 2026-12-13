@@ -8374,6 +8374,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vshr.s" => self.b.ins().sshr(a[0], a[1]),
             // Native x86 / portable SIMD ops mapped directly to Cranelift vector insts.
             "pliron.vpshufb" => self.b.ins().x86_pshufb(a[0], a[1]),
+            "pliron.vsha256rnds2" => self.b.ins().x86_sha256rnds2(a[0], a[1], a[2]),
+            "pliron.vsha256msg1" => self.b.ins().x86_sha256msg1(a[0], a[1]),
+            "pliron.vsha256msg2" => self.b.ins().x86_sha256msg2(a[0], a[1]),
             "pliron.vswizzle" => self.b.ins().vswizzle(a[0], a[1]),
             "pliron.vfmin_x86" => {
                 // Exact x86 minps/minpd semantics: returns y unless x < y.

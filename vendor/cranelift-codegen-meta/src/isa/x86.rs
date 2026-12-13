@@ -35,6 +35,14 @@ pub(crate) fn define() -> TargetIsa {
         "SSE4.2: CPUID.01H:ECX.SSE4_2[bit 20]",
         false,
     );
+    // PLIRON: SHA-NI, used by the x86 sha256 LLVM intrinsics through
+    // per-function `#[target_feature(enable = "sha")]` ISAs.
+    let _has_sha = settings.add_bool(
+        "has_sha",
+        "Has support for SHA-NI.",
+        "SHA: CPUID.07H:EBX.SHA[bit 29]",
+        false,
+    );
     let has_avx = settings.add_bool(
         "has_avx",
         "Has support for AVX.",

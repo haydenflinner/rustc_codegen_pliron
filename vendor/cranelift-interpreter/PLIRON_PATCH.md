@@ -2,7 +2,7 @@
 
 Vendored from crates.io cranelift-interpreter 0.138.0 because its `step`
 matches `Opcode` exhaustively, and the vendored cranelift-codegen adds
-`x86_psadbw`, `ctz_nonzero`, `sdot`/`udot`/`udot_acc`, `vswizzle`/`vswizzle2`, and the x86 immediate 256-bit permutes.
+`x86_psadbw`, the x86 SHA-NI ops, `ctz_nonzero`, `sdot`/`udot`/`udot_acc`, `vswizzle`/`vswizzle2`, and the x86 immediate 256-bit permutes.
 Changes, all in `src/step.rs`:
 
 - arms for those opcodes (marked `PLIRON:`), with the immediate-permute

@@ -1472,6 +1472,63 @@ where
         Opcode::X86Pmulhrsw => unimplemented!("X86Pmulhrsw"),
         Opcode::X86Pmaddubsw => unimplemented!("X86Pmaddubsw"),
         Opcode::X86Cvtt2dq => unimplemented!("X86Cvtt2dq"),
+        // PLIRON: vendored cranelift-codegen adds the x86 SHA-NI ops.
+        Opcode::X86Sha256msg1 | Opcode::X86Sha256msg2 | Opcode::X86Sha256rnds2 => {
+            let lane = |v: &[u8; 16], i: usize| {
+                u32::from_le_bytes(v[4 * i..4 * i + 4].try_into().unwrap())
+            };
+            let put = |out: &mut [u8; 16], i: usize, x: u32| {
+                out[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
+            };
+            let sigma0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let sigma1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+            let big0 = |x: u32| x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22);
+            let big1 = |x: u32| x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25);
+            let (DataValue::V128(x), DataValue::V128(y)) = (arg(0), arg(1)) else {
+                unreachable!()
+            };
+            let mut out = [0u8; 16];
+            match inst.opcode() {
+                Opcode::X86Sha256msg1 => {
+                    let w = [lane(&x, 0), lane(&x, 1), lane(&x, 2), lane(&x, 3), lane(&y, 0)];
+                    for i in 0..4 {
+                        put(&mut out, i, w[i].wrapping_add(sigma0(w[i + 1])));
+                    }
+                }
+                Opcode::X86Sha256msg2 => {
+                    let mut w16 = lane(&x, 0).wrapping_add(sigma1(lane(&y, 2)));
+                    let mut w17 = lane(&x, 1).wrapping_add(sigma1(lane(&y, 3)));
+                    put(&mut out, 0, w16);
+                    put(&mut out, 1, w17);
+                    w16 = lane(&x, 2).wrapping_add(sigma1(w16));
+                    w17 = lane(&x, 3).wrapping_add(sigma1(w17));
+                    put(&mut out, 2, w16);
+                    put(&mut out, 3, w17);
+                }
+                _ => {
+                    let DataValue::V128(k) = arg(2) else { unreachable!() };
+                    let (mut a, mut b, mut c, mut d) = (lane(&y, 3), lane(&y, 2), lane(&x, 3), lane(&x, 2));
+                    let (mut e, mut f, mut g, mut h) = (lane(&y, 1), lane(&y, 0), lane(&x, 1), lane(&x, 0));
+                    for i in 0..2 {
+                        let ch = (e & f) ^ (!e & g);
+                        let maj = (a & b) ^ (a & c) ^ (b & c);
+                        let t1 = h
+                            .wrapping_add(big1(e))
+                            .wrapping_add(ch)
+                            .wrapping_add(lane(&k, i));
+                        let t2 = big0(a).wrapping_add(maj);
+                        h = g; g = f; f = e;
+                        e = t1.wrapping_add(d);
+                        d = c; c = b; b = a;
+                        a = t1.wrapping_add(t2);
+                    }
+                    for (i, v) in [f, e, b, a].into_iter().enumerate() {
+                        put(&mut out, i, v);
+                    }
+                }
+            }
+            assign(DataValue::V128(out))
+        }
         // PLIRON: vendored cranelift-codegen adds `x86_psadbw`.
         Opcode::X86Psadbw => {
             let (DataValue::V128(x), DataValue::V128(y)) = (arg(0), arg(1)) else {

@@ -305,8 +305,9 @@ pub mod tf {
     pub const FP16: u32 = 1 << 23;
     pub const BTI: u32 = 1 << 24;
 
-    // Non-Cranelift x86 features tracked for exact inlining compatibility
-    // (e.g. inline asm / crypto intrinsics).
+    // Other x86 features tracked for exact inlining compatibility
+    // (e.g. inline asm / crypto intrinsics). SHA also has a Cranelift ISA
+    // flag in the vendored x64 backend.
     pub const AES: u32 = 1 << 25;
     pub const PCLMULQDQ: u32 = 1 << 26;
     pub const SHA: u32 = 1 << 27;
@@ -376,7 +377,7 @@ pub mod tf {
     #[inline]
     pub fn isa_key(mask: u32, x64: bool, aarch64: bool, vex_ok: bool) -> u32 {
         if x64 {
-            let base = SSE3 | SSSE3 | SSE41 | SSE42 | POPCNT | BMI1 | BMI2 | LZCNT | CMPXCHG16B;
+            let base = SSE3 | SSSE3 | SSE41 | SSE42 | POPCNT | BMI1 | BMI2 | LZCNT | CMPXCHG16B | SHA;
             let vex = AVX
                 | AVX2
                 | FMA
@@ -414,6 +415,7 @@ pub mod tf {
                 (BMI2, "has_bmi2"),
                 (LZCNT, "has_lzcnt"),
                 (CMPXCHG16B, "has_cmpxchg16b"),
+                (SHA, "has_sha"),
                 (AVX, "has_avx"),
                 (AVX2, "has_avx2"),
                 (FMA, "has_fma"),
