@@ -5101,6 +5101,17 @@ fn s_copypair(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_memwide(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if !p.simd || !(p.target.is_x64() || p.target.is_aarch64()) {
+        return 0;
+    }
+    let k = memwide::run(&mut p.clctx.func);
+    if k > 0 && p.dump {
+        p.dump("memwide");
+    }
+    k
+}
+
 fn s_vstpair(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // aarch64-only for now: the transform is motivated by `stp`'s scaled
     // immediate missing 4-mod-8 element starts there, and `stur q` is the
@@ -6856,6 +6867,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // interleaved shape it is built for. Opt-in: `PLIRON_COPYPAIR2=1`.
         step("copypair2", "copypair", Gate::OptIn("PLIRON_COPYPAIR2"), s_copypair)
             .needs(shape::STORE),
+        // Adjacent scalar qword copies/swaps -> one unaligned 16-byte
+        // vector access per side. This is the x64 form of the copypair
+        // size win plus PikeVM's `mem::swap` shape; it runs after the
+        // egraph elaborator's final load/store placement. Opt-in:
+        // `PLIRON_MEMWIDE=1`.
+        step("memwide", "memwide", Gate::OptIn("PLIRON_MEMWIDE"), s_memwide)
+            .needs(shape::LOAD | shape::STORE),
         // Repeated invariant adjacent i64 store pairs (the unrolled
         // 20-byte ZopfliNode fill) -> one vector load feeding `store.i64x2`s.
         // Runs after memrebase so the final loop addressing has settled;
