@@ -291,9 +291,14 @@ pub struct Lower<'func, I: VCodeInst> {
     /// after the call they copy results out of.
     pending_out_movs: SmallVec<[I; 4]>,
 
-    /// PLIRON: lazy CFG+domtree for post-index's dominator-bound-use
+    /// PLIRON: lazy CFG shared by small lowering-time control-flow
+    /// analyses (post-index's dominator query and the x64 nonzero-`ctz`
+    /// guard proof).
+    analysis_cfg: Option<crate::flowgraph::ControlFlowGraph>,
+
+    /// PLIRON: lazy domtree for post-index's dominator-bound-use
     /// relaxation (`try_postindex` in the aarch64 lower).
-    postindex_cfg_dt: Option<(crate::flowgraph::ControlFlowGraph, crate::dominator_tree::DominatorTree)>,
+    postindex_dt: Option<crate::dominator_tree::DominatorTree>,
 
     /// PLIRON: lazily-built set of blockparams whose every incoming
     /// blockcall arg is provably narrow-clean (aarch64
@@ -584,7 +589,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             pinned_reg: None,
             pending_postindex: None,
             pending_out_movs: smallvec![],
-            postindex_cfg_dt: None,
+            analysis_cfg: None,
+            postindex_dt: None,
             narrow_clean_params: None,
             flags,
         })
@@ -2448,16 +2454,138 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         }
     }
 
+    /// PLIRON: the lazily-built CFG shared by lowering-time control-flow
+    /// analyses.
+    fn analysis_cfg(&mut self) -> &crate::flowgraph::ControlFlowGraph {
+        let f = self.f;
+        self.analysis_cfg
+            .get_or_insert_with(|| crate::flowgraph::ControlFlowGraph::with_function(f))
+    }
+
     /// PLIRON: lazy CFG+domtree for `try_postindex`'s dominator-bound
     /// use relaxation.
     pub fn postindex_dominates(&mut self, a: crate::ir::Block, b: crate::ir::Block) -> bool {
-        let f = self.f;
-        let (_, dt) = self.postindex_cfg_dt.get_or_insert_with(|| {
-            let cfg = crate::flowgraph::ControlFlowGraph::with_function(f);
-            let dt = crate::dominator_tree::DominatorTree::with_function(f, &cfg);
-            (cfg, dt)
-        });
-        dt.dominates(a, b, &f.layout)
+        if self.postindex_dt.is_none() {
+            let f = self.f;
+            let dt = {
+                let cfg = self.analysis_cfg();
+                crate::dominator_tree::DominatorTree::with_function(f, cfg)
+            };
+            self.postindex_dt = Some(dt);
+        }
+        self.postindex_dt
+            .as_ref()
+            .unwrap()
+            .dominates(a, b, &self.f.layout)
+    }
+
+    /// PLIRON: is `val` proven nonzero in the current block by the unique
+    /// predecessor's zero guard? This intentionally recognizes only the
+    /// exact local shape
+    ///
+    /// ```text
+    /// pred:
+    ///   c = icmp eq/ne val, 0
+    ///   brif c, then, else
+    /// current:            ;; pred is its only predecessor
+    ///   ... use val on the nonzero edge ...
+    /// ```
+    ///
+    /// That shape is what byte-at-a-time match finders produce around
+    /// `x ^ y` before a trailing-zero count. The proof is control-flow
+    /// exact: because the current block has this one predecessor edge,
+    /// every dynamic execution of the `ctz` is on the edge where the
+    /// equality/inequality excludes zero.
+    pub(crate) fn zero_guarded_nonzero(&mut self, val: Value) -> bool {
+        use crate::ir::condcodes::IntCC;
+
+        let Some(cur_inst) = self.cur_inst else {
+            return false;
+        };
+        let Some(cur_block) = self.f.layout.inst_block(cur_inst) else {
+            return false;
+        };
+        let val = self.f.dfg.resolve_aliases(val);
+
+        let pred_inst = {
+            let cfg = self.analysis_cfg();
+            let mut preds = cfg.pred_iter(cur_block);
+            let Some(pred) = preds.next() else {
+                return false;
+            };
+            if preds.next().is_some() {
+                return false;
+            }
+            pred.inst
+        };
+
+        let InstructionData::Brif { arg, blocks, .. } = self.f.dfg.insts[pred_inst] else {
+            return false;
+        };
+        let then_block = blocks[0].block(&self.f.dfg.value_lists);
+        let else_block = blocks[1].block(&self.f.dfg.value_lists);
+        if then_block == else_block {
+            return false;
+        }
+
+        let cmp = self.f.dfg.resolve_aliases(arg);
+        let Some(cmp_inst) = self.f.dfg.value_def(cmp).inst() else {
+            return false;
+        };
+        let InstructionData::IntCompare { cond, args, .. } = self.f.dfg.insts[cmp_inst] else {
+            return false;
+        };
+        if !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+            return false;
+        }
+
+        let is_zero = |v: Value| {
+            let v = self.f.dfg.resolve_aliases(v);
+            let Some(inst) = self.f.dfg.value_def(v).inst() else {
+                return false;
+            };
+            matches!(
+                self.f.dfg.insts[inst],
+                InstructionData::UnaryImm {
+                    opcode: crate::ir::Opcode::Iconst,
+                    imm,
+                } if imm.bits() == 0
+            )
+        };
+        let cmp_a = self.f.dfg.resolve_aliases(args[0]);
+        let cmp_b = self.f.dfg.resolve_aliases(args[1]);
+        let compares_val_to_zero = (cmp_a == val && is_zero(args[1]))
+            || (cmp_b == val && is_zero(args[0]));
+
+        // The egraph canonicalizes `(x ^ y) == 0` into `x == y` and
+        // usually sinks the xor into the nonzero arm. In that equally
+        // important shape the value being counted is not itself an icmp
+        // operand; instead its two xor/sub operands are. On the inequality
+        // edge both `x ^ y` and `x - y` are nonzero (wrapping subtraction
+        // is zero exactly when its operands are equal modulo the width).
+        let compares_difference_inputs = (|| {
+            let inst = self.f.dfg.value_def(val).inst()?;
+            let InstructionData::Binary { opcode, args: diff } = self.f.dfg.insts[inst] else {
+                return None;
+            };
+            if !matches!(opcode, crate::ir::Opcode::Bxor | crate::ir::Opcode::Isub) {
+                return None;
+            }
+            let x = self.f.dfg.resolve_aliases(diff[0]);
+            let y = self.f.dfg.resolve_aliases(diff[1]);
+            ((cmp_a == x && cmp_b == y) || (cmp_a == y && cmp_b == x)).then_some(())
+        })()
+        .is_some();
+        if !compares_val_to_zero && !compares_difference_inputs {
+            return false;
+        }
+
+        let nonzero_target = match cond {
+            IntCC::Equal => else_block,
+            IntCC::NotEqual => then_block,
+            _ => unreachable!(),
+        };
+        nonzero_target == cur_block
     }
 
     /// PLIRON: the lazily-built set of narrow-clean blockparams for this

@@ -548,10 +548,29 @@
 ;; explicit-state-stack code.
 (decl pure pliron_ishl_and_identity (Type u64 u64) bool)
 (extern constructor pliron_ishl_and_identity pliron_ishl_and_identity)
-(rule 8 (lower (band ty sh @ (ishl _ x (u64_from_iconst s)) (u64_from_iconst mask)))
+(rule 19 (lower (band ty sh @ (ishl _ x (u64_from_iconst s)) (u64_from_iconst mask)))
       (if (ty_int_ref_scalar_64 ty))
       (if-let true (pliron_ishl_and_identity ty s mask))
       (put_in_gpr sh))
+
+;; PLIRON: emit a narrow constant `band` as the corresponding 32-bit
+;; `and` with the mask truncated to the narrow type. The low bits every
+;; narrow use reads are identical, and the 32-bit destination write
+;; proves the upper bits zero for a later zero extension. Hash-table
+;; indexing does this on every byte (`u16 hash & 0x7fff` -> `usize`);
+;; keeping `andw` plus `movzwl` costs one extra instruction each time.
+;; The shift-and identity rule above stays ahead: when it deletes the
+;; mask entirely there is no such zero-upper-bits proof.
+(rule 18 (lower (band ty x (u64_from_iconst mask)))
+      (if (ty_int_ref_scalar_64 ty))
+      (if-let true (u64_lt_eq (ty_bits_u64 ty) 16))
+      (if-let true (pliron_x64_narrowand))
+      (x64_and $I32 x (RegMemImm.Imm (narrow_band_mask32 ty mask))))
+(rule 17 (lower (band ty (u64_from_iconst mask) x))
+      (if (ty_int_ref_scalar_64 ty))
+      (if-let true (u64_lt_eq (ty_bits_u64 ty) 16))
+      (if-let true (pliron_x64_narrowand))
+      (x64_and $I32 x (RegMemImm.Imm (narrow_band_mask32 ty mask))))
 
 ;; And two registers.
 (rule 0 (lower (band ty x y))
@@ -2738,6 +2757,22 @@
 
 ;; Rules for `ctz` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; PLIRON: when the unique predecessor branches specifically on this value
+;; being zero/nonzero, plain `bsf` is defined on the nonzero edge. Besides
+;; dropping the constant+`cmov` fallback, removing that extra live scratch
+;; register is important in miniz's match-extension loop, where the generic
+;; sequence pushes the xor value through a spill slot.
+(decl pure pliron_zero_guarded_nonzero (Value) bool)
+(extern constructor pliron_zero_guarded_nonzero pliron_zero_guarded_nonzero)
+
+(rule 3 (lower (ctz $I64 src))
+      (if-let true (pliron_zero_guarded_nonzero src))
+      (emit_ret_gpr (x64_bsfq_rm_raw (put_in_gpr_mem_64 src))))
+
+(rule 3 (lower (ctz $I32 src))
+      (if-let true (pliron_zero_guarded_nonzero src))
+      (emit_ret_gpr (x64_bsfl_rm_raw (put_in_gpr_mem_32 src))))
+
 (rule 2 (lower (ctz (ty_32_or_64 ty) src))
       (do_ctz ty ty src))
 
@@ -3905,6 +3940,54 @@
         (side_effect
          (x64_xor_mem ty (to_amode flags addr offset) src2))))
 
+
+;; PLIRON: shift memory in place for the same load-op-store shape. This is
+;; hot in miniz's LZ flag bytes (`*flag >>= 1`); like LLVM, emit one `shrb`
+;; instead of load+shift+store. The shift count is masked exactly as for the
+;; register forms because x86 counts narrow memory shifts modulo 32/64 while
+;; CLIF counts them modulo the type width.
+(rule 3 (lower
+       (store (little_or_native_endian flags)
+              (ishl (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
+                               (load _ (mem_flags_data flags) addr offset))
+                              amt)
+              addr
+              offset))
+      (if-let true (pliron_x64_memshift))
+      (let ((_ RegMemImm sink)
+            (amount Imm8Gpr (put_masked_in_imm8_gpr amt ty)))
+        (side_effect
+         (x64_shl_mem ty (to_amode flags addr offset) amount))))
+
+(rule 3 (lower
+       (store (little_or_native_endian flags)
+              (ushr (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
+                               (load _ (mem_flags_data flags) addr offset))
+                              amt)
+              addr
+              offset))
+      (if-let true (pliron_x64_memshift))
+      (let ((_ RegMemImm sink)
+            (amount Imm8Gpr (put_masked_in_imm8_gpr amt ty)))
+        (side_effect
+         (x64_shr_mem ty (to_amode flags addr offset) amount))))
+
+(rule 3 (lower
+       (store (little_or_native_endian flags)
+              (sshr (fits_in_64 ty) (and
+                               (sinkable_load_exact sink)
+                               (load _ (mem_flags_data flags) addr offset))
+                              amt)
+              addr
+              offset))
+      (if-let true (pliron_x64_memshift))
+      (let ((_ RegMemImm sink)
+            (amount Imm8Gpr (put_masked_in_imm8_gpr amt ty)))
+        (side_effect
+         (x64_sar_mem ty (to_amode flags addr offset) amount))))
+
 ;; Rules for `fence` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (fence))
@@ -4939,20 +5022,53 @@
              (vconst _ (u128_from_constant 0xffff0000_ffff0000_ffff0000_ffff0000))))
       x)
 
-(decl fcvt_f32x4_to_low_u16x4_clamped (Xmm) Xmm)
-(rule (fcvt_f32x4_to_low_u16x4_clamped src)
+(decl fcvt_f32x4_to_i32x4_clamped (Xmm) Xmm)
+(rule (fcvt_f32x4_to_i32x4_clamped src)
       (let ((zero Xmm (xmm_zero $F32X4))
             (positive Xmm (x64_maxps src zero))
             ;; 65535.0f (0x477fff00) repeated in four little-endian lanes.
             (limit XmmMem128 (emit_xmm_mem_128_le_const 0x477fff00_477fff00_477fff00_477fff00))
-            (clamped Xmm (x64_minps positive limit))
-            (ints Xmm (x64_cvttps2dq clamped))
+            (clamped Xmm (x64_minps positive limit)))
+        (x64_cvttps2dq clamped)))
+
+(decl fcvt_f32x4_to_low_u16x4_clamped (Xmm) Xmm)
+(rule (fcvt_f32x4_to_low_u16x4_clamped src)
+      (let ((ints Xmm (fcvt_f32x4_to_i32x4_clamped src))
             ;; Every lane is now known to be in [0, 65535], so compact the
             ;; low 16 bits directly; the generic unarrow path's integer
             ;; re-clamping is redundant.
             (ints Xmm (x64_pshuflw ints 0b00_00_10_00))
             (ints Xmm (x64_pshufhw ints 0b00_00_10_00)))
         (x64_pshufd ints 0b00_00_10_00)))
+
+;; With SSE4.1 the same two clamped integer vectors are exactly `packusdw`'s
+;; input domain, so it compacts both halves in one instruction. Without it,
+;; subtracting 32768 maps the known [0, 65535] inputs exactly onto the
+;; signed range `packssdw` preserves; adding the same bias back modulo 2^16
+;; restores the original bits. That is two integer subtracts, `packssdw`,
+;; and one add instead of three shuffles per half plus `punpcklqdq` below.
+(rule 4 (lower (unarrow $I16X8 a b))
+      (if-let af (umin_u16x4_max_f32x4_cvt a))
+      (if-let bf (umin_u16x4_max_f32x4_cvt b))
+      (if-let true (has_sse41))
+      (if-let true (pliron_x64_packusdw))
+      (let ((ai Xmm (fcvt_f32x4_to_i32x4_clamped af))
+            (bi Xmm (fcvt_f32x4_to_i32x4_clamped bf)))
+        (x64_packusdw ai bi)))
+
+(rule 3 (lower (unarrow $I16X8 a b))
+      (if-let af (umin_u16x4_max_f32x4_cvt a))
+      (if-let bf (umin_u16x4_max_f32x4_cvt b))
+      (if-let true (pliron_x64_packssdwbias))
+      (let ((ai Xmm (fcvt_f32x4_to_i32x4_clamped af))
+            (bi Xmm (fcvt_f32x4_to_i32x4_clamped bf))
+            ;; Four i32 lanes of 32768, then eight i16 lanes of it.
+            (bias32 XmmMem128 (emit_xmm_mem_128_le_const 0x00008000_00008000_00008000_00008000))
+            (bias16 XmmMem128 (emit_xmm_mem_128_le_const 0x8000_8000_8000_8000_8000_8000_8000_8000))
+            (ai Xmm (x64_psubd ai bias32))
+            (bi Xmm (x64_psubd bi bias32))
+            (packed Xmm (x64_packssdw ai bi)))
+        (x64_paddw packed bias16)))
 
 (rule 2 (lower (unarrow $I16X8 a b))
       (if-let af (umin_u16x4_max_f32x4_cvt a))
