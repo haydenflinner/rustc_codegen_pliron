@@ -645,10 +645,14 @@ the parallel chapter; this chapter only names the point where they plug in.
   nounwind and `willreturn`; reuse an earlier result for a direct call with
   the same callee and arguments when the callee is write-free (on returning
   paths) and `willreturn` and no write lies on any path between the two;
-  and hoist such a call out of a write-free natural loop into its unique
-  preheader when its arguments are available there. Invokes may be hoisted
-  but never erased or deduplicated, and `black_box`, tail and foreign calls
-  are never touched.
+  and hoist a call out of a write-free natural loop into its unique
+  preheader when the callee is strictly write-free, nounwind and
+  `willreturn`, its arguments are available there, and every call in the
+  hoisted operand cone meets the same speculation rule. Hoisting a merely
+  returning-paths-write-free or possibly-unwinding call is forbidden: an
+  execution that never reached the call must not gain a panic, abort or
+  write. Invokes may be hoisted only under that rule, never erased or
+  deduplicated, and `black_box`, tail and foreign calls are never touched.
 ]
 
 #llvm(kind: "choice", summary: [Dead-call elimination, readonly-call GVN and LICM of readonly calls are one linear pass over IPO facts.])[
