@@ -2112,9 +2112,9 @@ t_memfastcmp() {
   [[ -x "$llvmod" ]] || { echo "memfastcmp: no llvm-objdump, shape legs skipped" >&2; return 0; }
   rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/memfastcmp/main.rs -o $out/memfastcmp1.o 2>/dev/null || return 1
   local c3 c16 c17
-  c3=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast3>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
-  c16=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast16>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
-  c17=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -n '/<memcmpfast17>:/,/^$/p' | grep -cE 'R_X86_64.*memcmp' || true)
+  c3=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -nE '/<_?memcmpfast3>:/,/^$/p' | grep -cE '(R_X86_64|IMAGE_REL_AMD64|ARM64_RELOC|X86_64_RELOC).*memcmp' || true)
+  c16=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -nE '/<_?memcmpfast16>:/,/^$/p' | grep -cE '(R_X86_64|IMAGE_REL_AMD64|ARM64_RELOC|X86_64_RELOC).*memcmp' || true)
+  c17=$($llvmod -dr --no-show-raw-insn $out/memfastcmp1.o 2>/dev/null | sed -nE '/<_?memcmpfast17>:/,/^$/p' | grep -cE '(R_X86_64|IMAGE_REL_AMD64|ARM64_RELOC|X86_64_RELOC).*memcmp' || true)
   [[ "$c3" -eq 0 && "$c16" -eq 0 ]] || { echo "memfastcmp: short probes still reference memcmp ($c3/$c16)" >&2; return 1; }
   [[ "$c17" -ge 1 ]] || { echo "memfastcmp: n=17 lost its memcmp call" >&2; return 1; }
 }
