@@ -3830,3 +3830,18 @@ entries and is not in this bug class.
     and the destination/input `Reuse(0)` tie. Sources are placed in registers
     rather than memory-folded because legacy 128-bit memory operands require
     16-byte alignment and spill slots do not guarantee it.
+
+137. Win64 fastcall sibling calls (`src/isa/call_conv.rs`,
+    `src/machinst/abi.rs`, `src/isa/x64/inst/emit.rs`): `WindowsFastcall`
+    joins `SystemV`/`AppleAarch64` in `supports_tail_calls` under the
+    `PLIRON_SIBCALL` contract (the `sibcall` step only ever emits
+    register-only platform-CC `return_call`s). Register-only fastcall is
+    inherently frameless-safe: the uniform 32-byte shadow-space floor
+    makes both sides measure the same argument area, so the return-address
+    rewrite is a no-op. The machinst debug assertion admits exactly that
+    case (`stack_arg_space == 32` is register-only — any real stack
+    argument pushes the aligned size to 48 or more) and the x64 emit
+    assertion admits any zero-diff pair, not just zero-plus-zero. This is
+    what LLVM already emits for tiny-skia's lowp pipeline stage chain on
+    Win64 (`jmpq *%rdx`). Regression:
+    `pliron-clif-opt/tests/w3_sibcall_jt.rs`.

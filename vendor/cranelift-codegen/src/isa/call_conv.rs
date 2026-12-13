@@ -102,7 +102,14 @@ impl CallConv {
             // arguments from a function with none (`pliron-clif-opt`'s
             // `sibcall` step guarantees both; nothing in the backend
             // checks it).
-            CallConv::SystemV | CallConv::AppleAarch64 => pliron_sibcall(),
+            // PLIRON: `WindowsFastcall` joins the platform ABIs for
+            // register-only sibling calls: the uniform 32-byte shadow
+            // space means a register-only fastcall tail call needs no
+            // stack rewriting at all (incoming diff is zero), exactly
+            // the shape `sibcall` restricts itself to.
+            CallConv::SystemV | CallConv::AppleAarch64 | CallConv::WindowsFastcall => {
+                pliron_sibcall()
+            }
             _ => false,
         }
     }

@@ -1,8 +1,6 @@
 //! Wave-3 x64 regression tests: indirect sibling calls and the hot NFA
 //! jump-table shape.
 
-#![cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
-
 use cranelift_codegen::ir::{AbiParam, Function, InstructionData, Opcode, Signature, types};
 use cranelift_codegen::isa::CallConv;
 use pliron_cfg::target::Target;
@@ -52,16 +50,57 @@ fn x64_register_limits_are_sysv_not_aarch64() {
 }
 
 #[test]
-fn windows_fastcall_is_not_a_sibcall_candidate() {
-    // WindowsFastcall reserves shadow space and Cranelift does not admit
-    // platform-CC return_call there. Only the internal `tail` convention
-    // may tail-call on Windows; this shape must remain call+ret.
+fn windows_fastcall_register_only_indirect_becomes_tail_call() {
+    // The uniform 32-byte shadow space means a register-only fastcall
+    // tail call needs no stack rewriting: the callee inherits exactly
+    // the frame layout it expects. This is tiny-skia's lowp `StageFn`
+    // shape on Win64, which LLVM already emits as `jmpq *%rdx`.
     let mut f = parse(
         "function %f(i64) -> i64 windows_fastcall {\n    sig0 = (i64) -> i64 windows_fastcall\nblock0(v0: i64):\n    v1 = call_indirect sig0, v0(v0)\n    return v1\n}\n",
     );
-    assert_eq!(sibcall::run(&mut f, &Default::default(), Target::x86_64()), 0, "{}", f.display());
-    assert_eq!(opcount(&f, Opcode::CallIndirect), 1, "{}", f.display());
-    assert_eq!(opcount(&f, Opcode::Return), 1, "{}", f.display());
+    assert_eq!(sibcall::run(&mut f, &Default::default(), Target::x86_64()), 1, "{}", f.display());
+    assert_eq!(opcount(&f, Opcode::ReturnCallIndirect), 1, "{}", f.display());
+}
+
+#[test]
+fn windows_fastcall_positional_lane_model() {
+    // Positions are shared between the integer and float lanes:
+    // `fn(i64, i64, i64, i64, f64)` is five positions even though each
+    // class fits in four lanes of its own — the float lands on the
+    // stack and the signature must be rejected.
+    let mut s = Signature::new(CallConv::WindowsFastcall);
+    for _ in 0..4 {
+        s.params.push(AbiParam::new(types::I64));
+    }
+    assert!(sibcall::reg_only(&s, Target::x86_64()));
+    s.params.push(AbiParam::new(types::F64));
+    assert!(!sibcall::reg_only(&s, Target::x86_64()));
+
+    // Two ints and two floats are four positions: accepted.
+    let mut s = Signature::new(CallConv::WindowsFastcall);
+    s.params.push(AbiParam::new(types::I32));
+    s.params.push(AbiParam::new(types::F32));
+    s.params.push(AbiParam::new(types::I64));
+    s.params.push(AbiParam::new(types::F64));
+    assert!(sibcall::reg_only(&s, Target::x86_64()));
+
+    // 128-bit vectors are passed indirectly under fastcall — a pointer
+    // into the dying frame — and i128's lane pairing is positional; both
+    // are rejected outright.
+    let mut s = Signature::new(CallConv::WindowsFastcall);
+    s.params.push(AbiParam::new(types::I8X16));
+    assert!(!sibcall::reg_only(&s, Target::x86_64()));
+    let mut s = Signature::new(CallConv::WindowsFastcall);
+    s.params.push(AbiParam::new(types::I128));
+    assert!(!sibcall::reg_only(&s, Target::x86_64()));
+
+    // Multi-value returns are left to the `tail` convention for now.
+    let mut s = Signature::new(CallConv::WindowsFastcall);
+    s.params.push(AbiParam::new(types::I64));
+    s.returns.push(AbiParam::new(types::I64));
+    assert!(sibcall::reg_only(&s, Target::x86_64()));
+    s.returns.push(AbiParam::new(types::I64));
+    assert!(!sibcall::reg_only(&s, Target::x86_64()));
 }
 
 #[test]

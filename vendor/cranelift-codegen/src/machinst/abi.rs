@@ -2211,7 +2211,16 @@ impl<M: ABIMachineSpec> Callee<M> {
             // `tail` convention's incoming-argument bookkeeping is empty.
             debug_assert!(
                 self.call_conv == isa::CallConv::Tail
-                    || (self.call_conv.supports_tail_calls() && stack_arg_space == 0),
+                    || (self.call_conv.supports_tail_calls() && stack_arg_space == 0)
+                    // PLIRON: a register-only `WindowsFastcall` callee still
+                    // measures 32 bytes of argument space — the mandatory
+                    // shadow-store floor — with no actual stack argument
+                    // above it; a 32 here is exactly the register-only case
+                    // (any real stack argument pushes the aligned size to
+                    // 48 or more).
+                    || (self.call_conv == isa::CallConv::WindowsFastcall
+                        && self.call_conv.supports_tail_calls()
+                        && stack_arg_space == 32),
                 "Can only do `return_call`s from within a `tail` calling convention function"
             );
         }

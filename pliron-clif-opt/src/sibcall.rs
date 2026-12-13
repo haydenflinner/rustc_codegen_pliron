@@ -1,5 +1,5 @@
-//! Sibling calls on the platform ABI (aarch64 and x86-64 SystemV;
-//! default on since
+//! Sibling calls on the platform ABI (aarch64, x86-64 SystemV and Win64
+//! fastcall; default on since
 //! 2026-11-19, `PLIRON_SIBCALL=0` off).
 //!
 //! Shape: a call whose results are returned as they are:
@@ -63,6 +63,33 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// cap. Vector values wider than one xmm/vector register are rejected.
 pub fn reg_only(sig: &Signature, target: Target) -> bool {
     let x64 = target.is_x64();
+    if x64 && sig.call_conv == CallConv::WindowsFastcall {
+        // Win64 fastcall assigns argument lanes by absolute position:
+        // the integer lanes rcx/rdx/r8/r9 and the float lanes xmm0-3
+        // share positions, so position 2 is r8 for an integer and xmm2
+        // for a float. Every scalar parameter therefore occupies exactly
+        // one of the four positions regardless of class. 128-bit vectors
+        // are passed indirectly (a pointer to caller memory, which dies
+        // with the frame) and the lane pairing of `i128` depends on the
+        // positions around it, so both are rejected outright. Returns go
+        // to rax/xmm0; multi-value returns are left to the `tail`
+        // convention until the LLVM-extension lanes are proven here.
+        let scalar = |p: &cranelift_codegen::ir::AbiParam| {
+            let t = p.value_type;
+            (t.is_int() && t.bits() <= 64 && p.purpose == ArgumentPurpose::Normal)
+                || t.is_float()
+        };
+        let sret = sig
+            .params
+            .iter()
+            .any(|p| p.purpose == ArgumentPurpose::StructReturn);
+        if sret {
+            return false;
+        }
+        let ok_args = sig.params.iter().all(scalar) && sig.params.len() <= 4;
+        let ok_rets = sig.returns.len() <= 1 && sig.returns.iter().all(scalar);
+        return ok_args && ok_rets;
+    }
     let fits = |params: &[cranelift_codegen::ir::AbiParam], rets: bool| -> bool {
         let (max_ints, max_vecs) = if x64 {
             if rets && sig.call_conv != CallConv::Tail {
@@ -138,7 +165,7 @@ pub fn run(func: &mut Function, nocap: &FxHashMap<(Inst, u32), u64>, target: Tar
     let cc = func.signature.call_conv;
     if !matches!(
         cc,
-        CallConv::SystemV | CallConv::AppleAarch64 | CallConv::Tail
+        CallConv::SystemV | CallConv::AppleAarch64 | CallConv::Tail | CallConv::WindowsFastcall
     ) || !reg_only(&func.signature, target)
         || !func.dynamic_stack_slots.is_empty()
     {
