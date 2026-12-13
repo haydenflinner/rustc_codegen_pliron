@@ -7,7 +7,7 @@
 # `mold` checkout) — and runs it via docker/qemu.
 # Links with the pure-Rust `wild` linker when it is on PATH (cargo install wild-linker).
 # --only runs only the comma-listed test names:
-#   nostd std unwind asm unroll licm loadpre pairfuse zext128 atomic128 edgespec cparm celim
+#   nostd std unwind asm unroll licm loadpre pairfuse zext128 shani atomic128 edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
@@ -115,6 +115,23 @@ t_unwind() { rustc $BE $stockcfg --edition 2024 tests/unwind/main.rs -o $out/unw
 # r[verify native.asm.inproc]
 # r[verify native.asm.wrapper]
 t_asm() { rustc $BE --edition 2024 tests/asm/main.rs -o $out/asm$exe && $out/asm$exe; }
+
+# r[verify clif.vendor.x64-shani]
+t_shani() {
+  # The checksum alone cannot distinguish hardware SHA-NI from the scalar
+  # expansion (they are semantically identical), so inspect the object for
+  # all three hardware encodings as well as running the stdarch vectors.
+  rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/shani/main.rs -o $out/shani.o || return 1
+  case "$(rustc -vV | sed -n 's/host: //p')" in
+    x86_64-*)
+      "$llvmod" -d --no-show-raw-insn $out/shani.o > $out/shani.dis 2>/dev/null || return 1
+      grep -q 'sha256rnds2' $out/shani.dis && grep -q 'sha256msg1' $out/shani.dis && grep -q 'sha256msg2' $out/shani.dis || {
+        echo "shani: hardware sha256 instructions missing" >&2; return 1;
+      }
+      ;;
+  esac
+  rustc $BE --edition 2021 -O -C codegen-units=1 tests/shani/main.rs -o $out/shani$exe && $out/shani$exe
+}
 
 t_unroll() {
   # -O passes (full unroll of constant-trip loops): output must match stock LLVM rustc's
@@ -2520,6 +2537,7 @@ want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2
 want simdshift && t_simdshift
 want simd_tf && t_simd_tf
+want shani && t_shani
 want invokeblk && t_invokeblk
 # resumehoist looks for inlined `_Unwind_Resume` invokes; on Windows MIR
 # resumes lower to `pliron.eh.rethrow` via cleanup_ret (funclet path), so

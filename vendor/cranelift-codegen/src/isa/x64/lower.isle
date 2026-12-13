@@ -3144,6 +3144,21 @@
 (rule (lower (x86_psadbw $I64X2 x y))
       (x64_psadbw (put_in_xmm x) (put_in_xmm_mem_128 y)))
 
+;; PLIRON: SHA-NI. Keep the source in a register rather than folding a
+;; stack slot: legacy 128-bit memory operands are alignment-sensitive while
+;; spill slots are not guaranteed 16-byte aligned. In the sha2 inner loop all
+;; operands are live in xmm registers anyway.
+(rule (lower (x86_sha256rnds2 $I32X4 x y k))
+      (x64_sha256rnds2 (put_in_xmm x)
+                       (xmm_to_xmm_mem_aligned_128 (put_in_xmm y))
+                       (put_in_xmm k)))
+(rule (lower (x86_sha256msg1 $I32X4 x y))
+      (x64_sha256msg1 (put_in_xmm x)
+                      (xmm_to_xmm_mem_aligned_128 (put_in_xmm y))))
+(rule (lower (x86_sha256msg2 $I32X4 x y))
+      (x64_sha256msg2 (put_in_xmm x)
+                      (xmm_to_xmm_mem_aligned_128 (put_in_xmm y))))
+
 ;; Rules for `fadd` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (fadd $F32 x y))

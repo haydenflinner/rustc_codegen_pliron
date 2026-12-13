@@ -1278,6 +1278,41 @@ pub(crate) fn define(
             .build(),
     );
 
+    // PLIRON: x86 SHA-NI acceleration ops. These are pure vector ops with
+    // the exact semantics of the corresponding hardware instructions (and of
+    // LLVM's x86 sha256 intrinsics). `x86_sha256rnds2` has a machine-level
+    // implicit xmm0 operand for `k`; that constraint belongs to the x64
+    // lowering, not to portable CLIF.
+    for (name, doc) in [
+        (
+            "x86_sha256msg1",
+            "Performs the intermediate SHA-256 message-schedule calculation.",
+        ),
+        (
+            "x86_sha256msg2",
+            "Performs the final SHA-256 message-schedule calculation.",
+        ),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.binary)
+                .operands_in(&[Operand::new("x", I32x4), Operand::new("y", I32x4)])
+                .operands_out(&[Operand::new("a", I32x4)]),
+        );
+    }
+    ig.push(
+        Inst::new(
+            "x86_sha256rnds2",
+            "Performs two SHA-256 rounds; `k` lanes 0 and 1 carry W+K.",
+            &formats.ternary,
+        )
+        .operands_in(&[
+            Operand::new("x", I32x4),
+            Operand::new("y", I32x4),
+            Operand::new("k", I32x4),
+        ])
+        .operands_out(&[Operand::new("a", I32x4)]),
+    );
+
     ig.push(
         Inst::new(
             "uload16x4",

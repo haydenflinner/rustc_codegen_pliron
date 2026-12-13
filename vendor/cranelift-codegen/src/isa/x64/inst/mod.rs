@@ -2547,6 +2547,11 @@ impl asm::AvailableFeatures for &EmitInfo {
         self.isa_flags.has_sse42()
     }
 
+    // PLIRON: SHA-NI assembler availability.
+    fn sha(&self) -> bool {
+        self.isa_flags.has_sha()
+    }
+
     fn bmi1(&self) -> bool {
         self.isa_flags.has_bmi1()
     }

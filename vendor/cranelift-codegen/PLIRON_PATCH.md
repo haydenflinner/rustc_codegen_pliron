@@ -3820,3 +3820,13 @@ entries and is not in this bug class.
     stage chain (`next(self)` at every stage tail) a `jmp` rather than a
     nested `call`/`ret` on x86-64. Regression:
     `pliron-clif-opt/tests/pikevm_switch.rs`.
+
+
+136. x64 SHA-NI: new CLIF ops `x86_sha256rnds2` (ternary),
+    `x86_sha256msg1` and `x86_sha256msg2` (binary), assembler-table encodings
+    (`vendor/cranelift-assembler-x64-meta/src/instructions/sha.rs`), a `has_sha`
+    x86 ISA setting, and ISLE lowering rules. The round instruction's generated
+    operand list includes fixed xmm0 for W+K, so regalloc2 sees both that pin
+    and the destination/input `Reuse(0)` tie. Sources are placed in registers
+    rather than memory-folded because legacy 128-bit memory operands require
+    16-byte alignment and spill slots do not guarantee it.

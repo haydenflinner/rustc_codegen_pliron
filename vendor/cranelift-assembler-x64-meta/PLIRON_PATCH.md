@@ -52,3 +52,9 @@ Submit upstream once proven, then drop this copy.
    opcode 0x51 (0x59 is multiply), lane broadcasts use the architectural
    0x78/0x79/0x58/0x59 opcodes (the 0x7A..0x7D forms are #UD), and
    `vzeroupper` has a zero-operand custom encoding (`C5 F8 77`).
+
+8. `src/instructions/sha.rs` (new, PLIRON-only): SHA-NI
+   `sha256rnds2`/`sha256msg1`/`sha256msg2` legacy encodings (`0F 38
+   CB/CC/CD`). `sha256rnds2` models its implicit round-key input as the fixed
+   xmm0 operand so regalloc sees the xmm0 constraint; the read-write state
+   operand is tied to the destination. Adds the `sha` CPU feature to the DSL.

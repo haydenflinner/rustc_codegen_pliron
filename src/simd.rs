@@ -1409,6 +1409,20 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "llvm.x86.sha256rnds2" | "llvm.x86.sha256msg1" | "llvm.x86.sha256msg2" => {
+                if self.exact_128(ret) {
+                    let v = match name {
+                        "llvm.x86.sha256rnds2" => self.intrinsic(
+                            "pliron.vsha256rnds2",
+                            ret,
+                            &[a(0), a(1), a(2)],
+                        ),
+                        "llvm.x86.sha256msg1" => {
+                            self.intrinsic("pliron.vsha256msg1", ret, &[a(0), a(1)])
+                        }
+                        _ => self.intrinsic("pliron.vsha256msg2", ret, &[a(0), a(1)]),
+                    };
+                    return Some(v);
+                }
                 // SHA-NI ops in plain i32 IR (lane i is element i).
                 // σ0(x)=ror7^ror18^shr3, σ1(x)=ror17^ror19^shr10,
                 // Σ0(x)=ror2^ror13^ror22, Σ1(x)=ror6^ror11^ror25.
