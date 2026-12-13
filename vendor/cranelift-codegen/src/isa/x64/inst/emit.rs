@@ -2124,10 +2124,15 @@ fn emit_return_call_common_sequence<T>(
     state: &mut EmitState,
     call_info: &ReturnCallInfo<T>,
 ) {
+    // PLIRON: frame pointers are required only when a tail call has to
+    // rewrite stack arguments or move the saved frame metadata. A
+    // register-only tail call (the only form produced by x64 sibling-call
+    // optimization) is just the ordinary clobber/frame epilogue followed by
+    // a jump, and is correct in an omit-frame-pointer function too.
     assert!(
-        info.flags.preserve_frame_pointers(),
-        "frame pointers aren't fundamentally required for tail calls, \
-                 but the current implementation relies on them being present"
+        info.flags.preserve_frame_pointers()
+            || (state.frame_layout().tail_args_size == 0 && call_info.new_stack_arg_size == 0),
+        "x64 tail calls with stack arguments require frame pointers"
     );
 
     let tmp = call_info.tmp.to_writable_reg();

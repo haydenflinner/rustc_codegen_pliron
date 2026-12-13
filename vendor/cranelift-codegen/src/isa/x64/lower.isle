@@ -4344,7 +4344,79 @@
       (cvt_float_to_sint_seq out_ty val true))
 
 ;; `i8` and `i16` results reuse the `i32` conversion and then clamp
-;; (saturating) or range check (trapping) its result.
+;; (saturating) or range check (trapping) its result. Saturating narrow
+;; unsigned conversions instead clamp in floating-point first: their upper
+;; bounds (255 and 65535) are exactly representable and below `i32::MAX`, so
+;; `max(x, 0); min(x, UINT_MAX); cvtt` is exactly the Rust/CLIF saturation
+;; semantics. In particular a NaN becomes zero because x86 `maxss/minsd`
+;; returns its second operand when either input is NaN, and values just
+;; below `UINT_MAX + 1` truncate to the same in-range integer whether the
+;; conversion or the clamp happens first. This is the shape LLVM emits in
+;; tiny-skia's lowp `scale_1_float`; the general signed sequence otherwise
+;; costs a branchy overflow repair before the redundant integer clamp.
+(decl narrow_uint_max_f32_bits (Type) u64)
+(rule (narrow_uint_max_f32_bits $I8) 0x437f0000)
+(rule (narrow_uint_max_f32_bits $I16) 0x477fff00)
+
+(decl narrow_uint_max_f64_bits (Type) u64)
+(rule (narrow_uint_max_f64_bits $I8) 0x406fe00000000000)
+(rule (narrow_uint_max_f64_bits $I16) 0x40efffe000000000)
+
+(decl cvt_float_to_uint_sat_narrow (Type Type Xmm) Gpr)
+(rule (cvt_float_to_uint_sat_narrow out_ty $F32 src)
+      (let ((zero Xmm (xmm_zero $F32X4))
+            (positive Xmm (x64_maxss src (xmm_to_xmm_mem_32 zero)))
+            (limit Xmm (imm $F32 (narrow_uint_max_f32_bits out_ty)))
+            (clamped Xmm (x64_minss positive (xmm_to_xmm_mem_32 limit))))
+        (x64_cvttss2si32 (xmm_to_xmm_mem_32 clamped))))
+(rule (cvt_float_to_uint_sat_narrow out_ty $F64 src)
+      (let ((zero Xmm (xmm_zero $F64X2))
+            (positive Xmm (x64_maxsd src (xmm_to_xmm_mem_64 zero)))
+            (limit Xmm (imm $F64 (narrow_uint_max_f64_bits out_ty)))
+            (clamped Xmm (x64_minsd positive (xmm_to_xmm_mem_64 limit))))
+        (x64_cvttsd2si32 (xmm_to_xmm_mem_64 clamped))))
+
+(rule 3 (lower (fcvt_to_uint_sat (ty_8_or_16 out_ty) val @ (value_type $F32)))
+      (cvt_float_to_uint_sat_narrow out_ty $F32 (put_in_xmm val)))
+(rule 3 (lower (fcvt_to_uint_sat (ty_8_or_16 out_ty) val @ (value_type $F64)))
+      (cvt_float_to_uint_sat_narrow out_ty $F64 (put_in_xmm val)))
+
+;; rustc's narrow float-to-unsigned casts can also reach the backend in
+;; widened form: a saturating conversion to i32, a redundant unsigned lower
+;; clamp at zero, an upper clamp at the narrow maximum, and `ireduce`. The
+;; composition is exactly the narrow floating-point clamp above, including
+;; at the truncation boundary just below `UINT_MAX + 1`. Match it here
+;; because this is the shape tiny-skia's lowp pipeline actually emits.
+(decl pure partial strip_umax_zero_i32 (Value) Value)
+(rule (strip_umax_zero_i32 (umax $I32 x (u64_from_iconst 0))) x)
+
+(decl pure partial strip_umin_u8max_i32 (Value) Value)
+(rule (strip_umin_u8max_i32 (umin $I32 x (u64_from_iconst 255))) x)
+
+(decl pure partial strip_umin_u16max_i32 (Value) Value)
+(rule (strip_umin_u16max_i32 (umin $I32 x (u64_from_iconst 65535))) x)
+
+(rule 4 (lower (ireduce $I8 x))
+      (if-let x1 (strip_umin_u8max_i32 x))
+      (if-let x2 (strip_umax_zero_i32 x1))
+      (if-let (fcvt_to_uint_sat $I32 val @ (value_type $F32)) x2)
+      (cvt_float_to_uint_sat_narrow $I8 $F32 (put_in_xmm val)))
+(rule 5 (lower (ireduce $I8 x))
+      (if-let x1 (strip_umin_u8max_i32 x))
+      (if-let x2 (strip_umax_zero_i32 x1))
+      (if-let (fcvt_to_uint_sat $I32 val @ (value_type $F64)) x2)
+      (cvt_float_to_uint_sat_narrow $I8 $F64 (put_in_xmm val)))
+(rule 4 (lower (ireduce $I16 x))
+      (if-let x1 (strip_umin_u16max_i32 x))
+      (if-let x2 (strip_umax_zero_i32 x1))
+      (if-let (fcvt_to_uint_sat $I32 val @ (value_type $F32)) x2)
+      (cvt_float_to_uint_sat_narrow $I16 $F32 (put_in_xmm val)))
+(rule 5 (lower (ireduce $I16 x))
+      (if-let x1 (strip_umin_u16max_i32 x))
+      (if-let x2 (strip_umax_zero_i32 x1))
+      (if-let (fcvt_to_uint_sat $I32 val @ (value_type $F64)) x2)
+      (cvt_float_to_uint_sat_narrow $I16 $F64 (put_in_xmm val)))
+
 (rule 2 (lower (fcvt_to_uint (ty_8_or_16 out_ty) val @ (value_type (ty_scalar_float _))))
       (trap_if_outside_i32 (cvt_float_to_sint_seq $I32 val false)
                            (narrow_int_min out_ty false)
