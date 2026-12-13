@@ -540,6 +540,19 @@
       (if-let true (use_apx))
       (x64_andq_rvm x y))
 
+;; PLIRON (`PLIRON_X64_SHIFTAND`, default on, `=0` disables): a mask
+;; after a left shift is redundant when every bit the shift can leave
+;; set is set in the mask. This shape occurs when packing a small value
+;; into the high half of a machine word (`(x << 32) & 0xffffffff00000000`);
+;; stock lowering otherwise emits a constant-pool memory `and` in hot
+;; explicit-state-stack code.
+(decl pure pliron_ishl_and_identity (Type u64 u64) bool)
+(extern constructor pliron_ishl_and_identity pliron_ishl_and_identity)
+(rule 8 (lower (band ty sh @ (ishl _ x (u64_from_iconst s)) (u64_from_iconst mask)))
+      (if (ty_int_ref_scalar_64 ty))
+      (if-let true (pliron_ishl_and_identity ty s mask))
+      (put_in_gpr sh))
+
 ;; And two registers.
 (rule 0 (lower (band ty x y))
       (if (ty_int_ref_scalar_64 ty))

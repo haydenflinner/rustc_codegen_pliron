@@ -3766,3 +3766,30 @@ entries and is not in this bug class.
     in the disabled-control build. Regression coverage is the destructive
     cursor-increment encoding test in
     `pliron-clif-opt/tests/x64_checked_mul.rs`.
+
+88. x64 shift/and identity elimination (`src/isa/x64/{lower.isle,lower/isle.rs}`,
+    `PLIRON_X64_SHIFTAND`, default on with `=0` off): `(x << s) & mask` is
+    just the shift when the constant mask covers every bit the constant left
+    shift can leave set (for example `(state << 32) & 0xffffffff00000000`).
+    The regex PikeVM explicit-state stack uses this pack operation in hot
+    epsilon-closure code; stock lowering emitted a constant-pool memory `and`.
+    Regression: `pliron-clif-opt/tests/x64_regex_hot.rs`.
+
+89. x64 direct near-symbol addressing under PIC (`src/isa/x64/inst/emit.rs`,
+    `PLIRON_X64_NEARSYM`, default on with `=0` off): `RelocDistance::Near`
+    already carries the producer's promise that the target is non-preemptible
+    and in range, so PIC code may use `lea sym(%rip)` instead of loading the
+    address through `sym@GOTPCREL`. Regex-syntax's Unicode range tables are
+    module-local statics addressed this way; the GOT form added a dependent
+    memory load before every binary-search table access. Regression:
+    `pliron-clif-opt/tests/x64_regex_hot.rs`.
+
+90. x64 zero-extension reuse after loads (`src/isa/x64/{inst.isle,lower/isle.rs}`,
+    `PLIRON_X64_ZEXTLOAD`, default on with `=0` off): plain i32 and
+    zero-extending narrow loads already write their destination through a
+    32-bit-or-narrower x64 instruction, architecturally zeroing the upper
+    half. Treat them like the integer ALU producers already recognized by
+    `value32_zeros_upper32`, so a following `uextend.i64` does not emit a
+    redundant `movl %eax, %eax` when a multiply-used load cannot be resunk.
+    Regex NFA state ids follow this shape in `PikeVM::search_imp`.
+    Regression: `pliron-clif-opt/tests/x64_regex_hot.rs`.

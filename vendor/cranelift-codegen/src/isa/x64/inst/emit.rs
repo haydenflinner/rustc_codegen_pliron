@@ -1582,7 +1582,16 @@ pub(crate) fn emit(
             let riprel = asm::Amode::RipRelative {
                 target: asm::DeferredTarget::None,
             };
-            if info.flags.is_pic() {
+            // PLIRON (`PLIRON_X64_NEARSYM`, default on, `=0` restores the
+            // PIC-first order): `colocated` is the producer's promise that
+            // the symbol is non-preemptible and in range, so it may bypass
+            // the GOT even in PIC. Unicode/static tables in position-
+            // independent executables use this form constantly; the GOT load
+            // otherwise adds a dependent memory access to every table base.
+            let near_direct = distance == &RelocDistance::Near
+                && std::env::var_os("PLIRON_X64_NEARSYM")
+                    .is_none_or(|v| v != std::ffi::OsStr::new("0"));
+            if info.flags.is_pic() && !near_direct {
                 // Generates: movq symbol@GOTPCREL(%rip), %dst
                 asm::inst::movq_rm::new(*dst, riprel).emit(sink, info, state);
                 let cur = sink.cur_offset();
