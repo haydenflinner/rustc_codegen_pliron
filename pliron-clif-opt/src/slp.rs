@@ -465,14 +465,99 @@ impl Ctx<'_> {
         None
     }
 
+    /// Validate that a direct `load` in a dominating block can be re-read
+    /// as part of a merged vector load at the emission point. Requires:
+    /// no writer after the load in its own block, no store/call/trap in
+    /// intermediate dominator blocks, and a linear single-predecessor
+    /// chain from the load block to the emission block (so no side path
+    /// can interpose a store).
+    fn cross_block_load_safe(&self, load_inst: Inst, load_block: Block) -> bool {
+        // In the load's own block: no store/call may follow the load.
+        // Terminators (jump/brif) are control flow, not memory writes.
+        let mut seen_load = false;
+        for i in self.func.layout.block_insts(load_block) {
+            if i == load_inst {
+                seen_load = true;
+                continue;
+            }
+            if !seen_load {
+                continue;
+            }
+            let op = self.func.dfg.insts[i].opcode();
+            if op.is_call() || op.can_store() || op.other_side_effects() || op.can_trap() {
+                return false;
+            }
+        }
+        // Walk the idom chain from the emission block to the load block,
+        // collecting intermediate blocks. They must be store/call/trap-free.
+        let mut chain: Vec<Block> = Vec::new();
+        let mut cur = self.domtree.idom(self.block);
+        while let Some(b) = cur {
+            if b == load_block {
+                break;
+            }
+            for i in self.func.layout.block_insts(b) {
+                let op = self.func.dfg.insts[i].opcode();
+                if op.is_call() || op.can_store() || op.other_side_effects() || op.can_trap() {
+                    return false;
+                }
+            }
+            chain.push(b);
+            cur = self.domtree.idom(b);
+        }
+        if cur != Some(load_block) {
+            return false;
+        }
+        // Linear chain check: the emission block and every intermediate
+        // block must each have exactly one predecessor. This prevents a
+        // side path from merging in a store the scalar loads didn't see.
+        chain.push(self.block);
+        let mut pred_counts: FxHashMap<Block, usize> = FxHashMap::default();
+        for &b in &chain {
+            pred_counts.insert(b, 0);
+        }
+        for scan_block in self.func.layout.blocks() {
+            if let Some(term) = self.func.layout.last_inst(scan_block) {
+                for bc in self.func.dfg.insts[term].branch_destination(
+                    &self.func.dfg.jump_tables,
+                    &self.func.dfg.exception_tables,
+                ) {
+                    if let Some(count) = pred_counts.get_mut(&bc.block(&self.func.dfg.value_lists)) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        let ok = chain
+            .iter()
+            .all(|b| pred_counts.get(b).copied().unwrap_or(0) == 1);
+        if !ok {
+            for &b in &chain {
+                eprintln!(
+                    "  xsafe: {b:?} pred_count={}",
+                    pred_counts.get(&b).copied().unwrap_or(0)
+                );
+            }
+        }
+        ok
+    }
+
     /// Peel one lane value to an underlying `load` in this block: either a
     /// direct `load.T` or a little-endian subword extract `ireduce.T(load.W)`
     /// / `ireduce.T(ushr(load.W, iconst (8*k)))` produced by `loadfwd`
     /// narrowing a wider struct/array copy.
+    ///
+    /// When the lane is defined in a dominating block rather than the current
+    /// one, only a direct `load.T` qualifies (no ireduce peeling), the path
+    /// must pass `cross_block_load_safe`, and position 0 is used as a
+    /// sentinel so the writer-span check covers the full emission block.
     fn load_lane(
         &self,
         v: Value,
     ) -> Option<(Inst, usize, Value, i64, MemFlagsData, Type, SmallVec<[Inst; 3]>)> {
+        if self.inst_in_block(v).is_none() {
+            return self.load_lane_cross(v);
+        }
         let (inst, ipos) = self.inst_in_block(v)?;
         let ty = self.func.dfg.value_type(v);
         if let InstructionData::Load {
@@ -552,6 +637,48 @@ impl Ctx<'_> {
         None
     }
 
+    /// Cross-block fallback for `load_lane`: the lane value is a direct
+    /// `load.T` in a dominating block. Position 0 is a sentinel making the
+    /// writer-span check cover the full emission block.
+    fn load_lane_cross(
+        &self,
+        v: Value,
+    ) -> Option<(Inst, usize, Value, i64, MemFlagsData, Type, SmallVec<[Inst; 3]>)> {
+        let def = self.func.dfg.try_resolved_value_def(v)?;
+        let ValueDef::Result(inst, 0) = def else {
+            return None;
+        };
+        let load_block = self.func.layout.inst_block(inst)?;
+        if load_block == self.block {
+            return None; // same-block path already failed
+        }
+        if !self.domtree.block_dominates(load_block, self.block) {
+            return None;
+        }
+        let ty = self.func.dfg.value_type(v);
+        if let InstructionData::Load {
+            opcode: Opcode::Load,
+            arg,
+            offset,
+            flags: f,
+        } = self.func.dfg.insts[inst]
+        {
+            let fl = self.func.dfg.mem_flags[f];
+            if !fl.notrap() {
+                return None;
+            }
+            if !self.cross_block_load_safe(inst, load_block) {
+                return None;
+            }
+            let mut extra = SmallVec::new();
+            extra.push(inst);
+            // Position 0: the load is in a dominating block, logically
+            // before every emission-block instruction.
+            return Some((inst, 0, arg, i64::from(offset), fl, ty, extra));
+        }
+        None
+    }
+
     /// All lanes are `load` insts (or subword extracts from wide loads) of
     /// the same element type/flags at consecutive addresses `lin + i*esz`
     /// in one block. Lane 0's raw address value plus its own immediate
@@ -610,7 +737,30 @@ impl Ctx<'_> {
         if self.func.dfg.value_type(v) != cranelift_codegen::ir::types::I16 {
             return None;
         }
-        let (inst, ipos) = self.inst_in_block(v)?;
+        // Same-block fast path; cross-block fallback for loads in
+        // dominating blocks (jumpthread/unroll split pixel loads from
+        // the channel-pack emission block, e.g. tiny-skia load_8888).
+        let (inst, ipos) = match self.inst_in_block(v) {
+            Some(r) => r,
+            None => {
+                let ValueDef::Result(oi, 0) = self.func.dfg.try_resolved_value_def(v)? else {
+                    return None;
+                };
+                let ob = self.func.layout.inst_block(oi)?;
+                if ob == self.block || !self.domtree.block_dominates(ob, self.block) {
+                    return None;
+                }
+                // The outer inst (uextend/ireduce chain or uload8) must
+                // itself be a load or pure-unop chain rooted at a load
+                // that passes cross_block_load_safe. Use position 0 as
+                // sentinel so the writer-span check covers the full
+                // emission block, matching load_lane_cross.
+                if !self.cross_block_load_safe(oi, ob) {
+                    return None;
+                }
+                (oi, 0)
+            }
+        };
         match self.func.dfg.insts[inst] {
             InstructionData::Load {
                 opcode: Opcode::Uload8,
@@ -3839,5 +3989,78 @@ mod tests {
         assert!(text.contains("load.i32x4"), "expected 16-byte pixel loads:\n{text}");
         assert!(text.contains("snarrow"), "expected baseline-SSE2 snarrow:\n{text}");
         assert!(!text.contains("insertlane"), "must not gather RGBA lanes:\n{text}");
+    }
+
+    /// Loads in a dominating block feeding lanes stored in a later block
+    /// (tiny-skia's `scale_1_float` r-channel: loads hoisted to a separate
+    /// block by jumpthread/unroll, then SLP fires in the merge block).
+    /// Cross-block packing must produce vector loads, not splat+insertlane.
+    #[test]
+    fn packs_cross_block_i16x8_loads() {
+        let src = "function %f(i64, i64) {
+        block0(v0: i64, v1: i64):
+            v20 = load.i16 notrap v0+0
+            v21 = load.i16 notrap v0+2
+            v22 = load.i16 notrap v0+4
+            v23 = load.i16 notrap v0+6
+            v24 = load.i16 notrap v0+8
+            v25 = load.i16 notrap v0+10
+            v26 = load.i16 notrap v0+12
+            v27 = load.i16 notrap v0+14
+            jump block1
+
+        block1:
+            v10 = iconst.i16 255
+            jump block2
+
+        block2:
+            v11 = iconst.i16 8
+            jump block3
+
+        block3:
+            v30 = imul v20, v10
+            v31 = imul v21, v10
+            v32 = imul v22, v10
+            v33 = imul v23, v10
+            v34 = imul v24, v10
+            v35 = imul v25, v10
+            v36 = imul v26, v10
+            v37 = imul v27, v10
+            v40 = iadd v30, v10
+            v41 = iadd v31, v10
+            v42 = iadd v32, v10
+            v43 = iadd v33, v10
+            v44 = iadd v34, v10
+            v45 = iadd v35, v10
+            v46 = iadd v36, v10
+            v47 = iadd v37, v10
+            v50 = ushr v40, v11
+            v51 = ushr v41, v11
+            v52 = ushr v42, v11
+            v53 = ushr v43, v11
+            v54 = ushr v44, v11
+            v55 = ushr v45, v11
+            v56 = ushr v46, v11
+            v57 = ushr v47, v11
+            store notrap v50, v1+0
+            store notrap v51, v1+2
+            store notrap v52, v1+4
+            store notrap v53, v1+6
+            store notrap v54, v1+8
+            store notrap v55, v1+10
+            store notrap v56, v1+12
+            store notrap v57, v1+14
+            return
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 8);
+        let text = format!("{func}");
+        assert!(text.contains("load.i16x8"), "expected vector load:\n{text}");
+        assert!(
+            !text.contains("insertlane"),
+            "must not gather cross-block lanes:\n{text}"
+        );
     }
 }

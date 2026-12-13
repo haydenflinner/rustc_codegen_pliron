@@ -73,7 +73,7 @@ impl IsaFlags for x64_settings::Flags {}
 
 // PLIRON: shared env picker for `get_machine_env{,_for}`; `hi_in` lets a
 // caller further narrow the allocatable set (see patch 49).
-fn machine_env_inner(flags: &settings::Flags, _call_conv: isa::CallConv, hi_in: bool) -> &MachineEnv {
+fn machine_env_inner(flags: &settings::Flags, call_conv: isa::CallConv, hi_in: bool) -> &MachineEnv {
     // PLIRON: when frame pointers are omitted, RBP is unused by the frame
     // and becomes a callee-saved allocatable register like any other.
     static NO_FREE_RBP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -84,37 +84,79 @@ fn machine_env_inner(flags: &settings::Flags, _call_conv: isa::CallConv, hi_in: 
     // with no >256-bit values (A/B the patch-49 gate).
     let hi = (hi_in || *HI_ALWAYS.get_or_init(|| std::env::var_os("PLIRON_HI_ALWAYS").is_some()))
         && super::inst::high_xmm_regs();
-    match (flags.enable_pinned_reg(), free_rbp, hi) {
-        (true, false, false) => {
+    static SYSV_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sysv_env = *SYSV_ENV.get_or_init(|| {
+        std::env::var_os("PLIRON_X64_SYSV_ENV").is_some_and(|v| v == "1")
+    });
+    let win64 = call_conv == isa::CallConv::WindowsFastcall && !sysv_env;
+    match (flags.enable_pinned_reg(), free_rbp, hi, win64) {
+        (true, false, false, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true, false, false);
             &MACHINE_ENV
         }
-        (true, false, true) => {
+        (true, false, true, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true, false, true);
             &MACHINE_ENV
         }
-        (true, true, false) => {
+        (true, true, false, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true, true, false);
             &MACHINE_ENV
         }
-        (true, true, true) => {
+        (true, true, true, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true, true, true);
             &MACHINE_ENV
         }
-        (false, false, false) => {
+        (false, false, false, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(false, false, false);
             &MACHINE_ENV
         }
-        (false, false, true) => {
+        (false, false, true, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(false, false, true);
             &MACHINE_ENV
         }
-        (false, true, false) => {
+        (false, true, false, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(false, true, false);
             &MACHINE_ENV
         }
-        (false, true, true) => {
+        (false, true, true, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(false, true, true);
+            &MACHINE_ENV
+        }
+        // Win64 fastcall: rsi/rdi and xmm6-15 are callee-saved. The SysV
+        // env incorrectly prefers them, costing prologue/epilogue saves
+        // in every function the allocator assigns them to — acutely in
+        // tiny vectorized kernels where a handful of volatile xmm0-5
+        // would have sufficed (tiny-skia's lowp pipeline stages).
+        (true, false, false, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(true, false, false);
+            &MACHINE_ENV
+        }
+        (true, false, true, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(true, false, true);
+            &MACHINE_ENV
+        }
+        (true, true, false, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(true, true, false);
+            &MACHINE_ENV
+        }
+        (true, true, true, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(true, true, true);
+            &MACHINE_ENV
+        }
+        (false, false, false, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(false, false, false);
+            &MACHINE_ENV
+        }
+        (false, false, true, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(false, false, true);
+            &MACHINE_ENV
+        }
+        (false, true, false, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(false, true, false);
+            &MACHINE_ENV
+        }
+        (false, true, true, true) => {
+            static MACHINE_ENV: MachineEnv = create_reg_env_win64(false, true, true);
             &MACHINE_ENV
         }
     }
@@ -1810,6 +1852,92 @@ const fn create_reg_env_systemv(enable_pinned_reg: bool, free_rbp: bool, high_xm
     }
     if high_xmm {
         // zmm16-31 (EVEX only; non-EVEX operands are limited to 0-15).
+        let mut i = 16;
+        while i < 32 {
+            env.non_preferred_regs_by_class[1] =
+                env.non_preferred_regs_by_class[1].with(regs::fpr_preg(i));
+            i += 1;
+        }
+    }
+
+    env
+}
+
+/// Win64 fastcall register environment. Differs from SysV in both GPRs
+/// and XMMs: rsi/rdi are callee-saved (not preferred argument regs), and
+/// xmm6-15 are all callee-saved (not just xmm8-15 for encoding size).
+/// Keeping callee-saved registers out of the preferred set lets the
+/// allocator use volatile xmm0-5 and rax/rcx/rdx/r8-r11 first, avoiding
+/// prologue/epilogue save/restore overhead in small functions — critical
+/// for tiny-skia's lowp pipeline stages where each stage is a small
+/// function invoked thousands of times per scanline.
+const fn create_reg_env_win64(enable_pinned_reg: bool, free_rbp: bool, high_xmm: bool) -> MachineEnv {
+    const fn preg(r: Reg) -> PReg {
+        r.to_real_reg().unwrap().preg()
+    }
+
+    let mut env = MachineEnv {
+        preferred_regs_by_class: [
+            // Preferred GPRs: caller-saved (volatile) in the Win64 ABI.
+            // rsi/rdi are callee-saved on Win64, unlike SysV.
+            PRegSet::empty()
+                .with(preg(regs::rax()))
+                .with(preg(regs::rcx()))
+                .with(preg(regs::rdx()))
+                .with(preg(regs::r8()))
+                .with(preg(regs::r9()))
+                .with(preg(regs::r10()))
+                .with(preg(regs::r11())),
+            // Preferred XMMs: xmm0-5 are volatile on Win64; xmm6-15 are
+            // all callee-saved (unlike SysV where all xmm are volatile).
+            PRegSet::empty()
+                .with(preg(regs::xmm0()))
+                .with(preg(regs::xmm1()))
+                .with(preg(regs::xmm2()))
+                .with(preg(regs::xmm3()))
+                .with(preg(regs::xmm4()))
+                .with(preg(regs::xmm5())),
+            // The Vector Regclass is unused
+            PRegSet::empty(),
+        ],
+        non_preferred_regs_by_class: [
+            // Non-preferred GPRs: callee-saved in the Win64 ABI.
+            PRegSet::empty()
+                .with(preg(regs::rbx()))
+                .with(preg(regs::rsi()))
+                .with(preg(regs::rdi()))
+                .with(preg(regs::r12()))
+                .with(preg(regs::r13()))
+                .with(preg(regs::r14())),
+            // Non-preferred XMMs: xmm6-15, all callee-saved on Win64.
+            PRegSet::empty()
+                .with(preg(regs::xmm6()))
+                .with(preg(regs::xmm7()))
+                .with(preg(regs::xmm8()))
+                .with(preg(regs::xmm9()))
+                .with(preg(regs::xmm10()))
+                .with(preg(regs::xmm11()))
+                .with(preg(regs::xmm12()))
+                .with(preg(regs::xmm13()))
+                .with(preg(regs::xmm14()))
+                .with(preg(regs::xmm15())),
+            // The Vector Regclass is unused
+            PRegSet::empty(),
+        ],
+        fixed_stack_slots: vec![],
+        scratch_by_class: [None, None, None],
+    };
+
+    debug_assert!(regs::PINNED_REG == cranelift_assembler_x64::gpr::enc::R15);
+    if !enable_pinned_reg {
+        env.non_preferred_regs_by_class[0] =
+            env.non_preferred_regs_by_class[0].with(preg(regs::r15()));
+    }
+    if free_rbp {
+        env.non_preferred_regs_by_class[0] =
+            env.non_preferred_regs_by_class[0].with(preg(regs::rbp()));
+    }
+    if high_xmm {
         let mut i = 16;
         while i < 32 {
             env.non_preferred_regs_by_class[1] =

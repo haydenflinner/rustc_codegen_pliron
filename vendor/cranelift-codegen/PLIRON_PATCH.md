@@ -3845,3 +3845,12 @@ entries and is not in this bug class.
     what LLVM already emits for tiny-skia's lowp pipeline stage chain on
     Win64 (`jmpq *%rdx`). Regression:
     `pliron-clif-opt/tests/w3_sibcall_jt.rs`.
+
+138. Win64 fastcall register allocation ordering (`src/isa/x64/abi.rs`):
+    `machine_env_inner` now dispatches on `CallConv::WindowsFastcall` to a
+    Win64-specific `create_reg_env_win64` that keeps rsi/rdi and xmm6-15
+    out of the preferred sets (all callee-saved on Win64, unlike SysV).
+    The SysV ordering incorrectly preferred these, costing prologue/epilogue
+    saves in every function — acutely in tiny-skia's small vectorized lowp
+    pipeline stages where volatile xmm0-5/rax-r11 would have sufficed.
+    `PLIRON_X64_SYSV_ENV=1` restores the SysV ordering for A/B comparison.
