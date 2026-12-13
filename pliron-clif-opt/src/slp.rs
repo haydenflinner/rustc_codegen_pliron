@@ -528,18 +528,9 @@ impl Ctx<'_> {
                 }
             }
         }
-        let ok = chain
+        chain
             .iter()
-            .all(|b| pred_counts.get(b).copied().unwrap_or(0) == 1);
-        if !ok {
-            for &b in &chain {
-                eprintln!(
-                    "  xsafe: {b:?} pred_count={}",
-                    pred_counts.get(&b).copied().unwrap_or(0)
-                );
-            }
-        }
-        ok
+            .all(|b| pred_counts.get(b).copied().unwrap_or(0) == 1)
     }
 
     /// Peel one lane value to an underlying `load` in this block: either a
