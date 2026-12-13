@@ -178,6 +178,161 @@ pub fn vbitselect(b: &mut FunctionBuilder, mask: ir::Value, x: ir::Value, y: ir:
     b.ins().bitselect(m, x, y)
 }
 
+
+// ----- scalar equality-select chain merge -----
+//
+// Enum niche/discriminant decoding in rustc's LLVM dialect frequently reaches
+// CLIF as two mutually exclusive equality selects choosing the same value:
+//
+// ```text
+// c0 = icmp eq x, 0
+// c1 = icmp eq x, 1
+// s1 = select c1, T, F
+// s0 = select c0, T, s1
+// ```
+//
+// Since `x == 0 || x == 1` is exactly `x u<= 1` for every unsigned integer
+// width, the chain needs one compare and one select rather than two of each.
+// tiny-skia's edge walk carries this shape dozens of times (the if-converted
+// enum payload offset); the second compare/select is pure dependent work in
+// the linked-list recurrence.
+
+fn iconst_value(func: &ir::Function, v: Value) -> Option<i64> {
+    let v = func.dfg.resolve_aliases(v);
+    let i = func.dfg.value_def(v).inst()?;
+    match func.dfg.insts[i] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some(imm.bits()),
+        _ => None,
+    }
+}
+
+/// `(compared value, constant operand value, constant)` for `icmp eq x, K`.
+fn icmp_eq_const(func: &ir::Function, c: Value) -> Option<(Value, Value, i64)> {
+    let c = func.dfg.resolve_aliases(c);
+    let i = func.dfg.value_def(c).inst()?;
+    let InstructionData::IntCompare {
+        opcode: Opcode::Icmp,
+        cond: IntCC::Equal,
+        args,
+    } = func.dfg.insts[i]
+    else {
+        return None;
+    };
+    for ix in 0..2 {
+        if let Some(k) = iconst_value(func, args[ix]) {
+            return Some((func.dfg.resolve_aliases(args[1 - ix]), args[ix], k));
+        }
+    }
+    None
+}
+
+fn select_parts(func: &ir::Function, v: Value) -> Option<(ir::Inst, [Value; 3])> {
+    let v = func.dfg.resolve_aliases(v);
+    let i = func.dfg.value_def(v).inst()?;
+    match func.dfg.insts[i] {
+        InstructionData::Ternary {
+            opcode: Opcode::Select,
+            args,
+        } => Some((i, args)),
+        _ => None,
+    }
+}
+
+fn use_counts(func: &ir::Function) -> FxHashMap<Value, u32> {
+    let mut uses = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            for v in func.dfg.inst_values(i) {
+                *uses.entry(func.dfg.resolve_aliases(v)).or_default() += 1;
+            }
+        }
+    }
+    uses
+}
+
+/// Merge the two-select equality chain described above. Returns the number
+/// of outer selects rewritten; dead compare/select instructions are swept by
+/// the caller-visible DCE included in the count.
+pub fn merge_nested_eq_selects(func: &mut ir::Function) -> usize {
+    let uses = use_counts(func);
+    let mut rewrites = Vec::new();
+    for b in func.layout.blocks().collect::<Vec<_>>() {
+        for inst in func.layout.block_insts(b).collect::<Vec<_>>() {
+            let InstructionData::Ternary {
+                opcode: Opcode::Select,
+                args: outer_args,
+            } = func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let Some((_, inner_args)) = select_parts(func, outer_args[2]) else {
+                continue;
+            };
+            if func.dfg.resolve_aliases(outer_args[1]) != func.dfg.resolve_aliases(inner_args[1]) {
+                continue;
+            }
+            let Some((x0, _k0v, k0)) = icmp_eq_const(func, outer_args[0]) else {
+                continue;
+            };
+            let Some((x1, _k1v, k1)) = icmp_eq_const(func, inner_args[0]) else {
+                continue;
+            };
+            if x0 != x1 || !matches!((k0, k1), (0, 1) | (1, 0)) {
+                continue;
+            }
+            let xty = func.dfg.value_type(x0);
+            if !(xty.is_int() && !xty.is_vector()) {
+                continue;
+            }
+            let c_out = func.dfg.resolve_aliases(outer_args[0]);
+            let c_in = func.dfg.resolve_aliases(inner_args[0]);
+            let inner_v = func.dfg.resolve_aliases(outer_args[2]);
+            // Rewriting the compares in place is only a strict win when the
+            // now-dead inner half really dies; otherwise leave the chain as-is.
+            if uses.get(&c_out).copied().unwrap_or(0) != 1
+                || uses.get(&c_in).copied().unwrap_or(0) != 1
+                || uses.get(&inner_v).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            let Some(ci) = func.dfg.value_def(c_out).inst() else {
+                continue;
+            };
+            rewrites.push((inst, ci, x0, xty, inner_args[2]));
+        }
+    }
+    if rewrites.is_empty() {
+        return 0;
+    }
+    let n = rewrites.len();
+    for (seli, ci, x, xty, false_arm) in rewrites {
+        // Materialize the range bound immediately before the rewritten
+        // compare. Reusing the `1` operand from the inner compare would be a
+        // dominance bug: the two compares only both dominate the outer select,
+        // not necessarily each other.
+        let konst = func.dfg.make_inst(InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm: 1.into(),
+        });
+        func.dfg.make_inst_results(konst, xty);
+        func.layout.insert_inst(konst, ci);
+        let one = func.dfg.first_result(konst);
+        func.dfg.insts[ci] = InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            cond: IntCC::UnsignedLessThanOrEqual,
+            args: [x, one],
+        };
+        let InstructionData::Ternary { args, .. } = &mut func.dfg.insts[seli] else {
+            unreachable!()
+        };
+        args[2] = false_arm;
+    }
+    n + crate::jumpthread::remove_dead_insts(func, true)
+}
+
 // ----- wide-vector constant memory forwarding (used by the post-mergechain slp sweep) ---
 //
 // stdarch and tiny-skia often write a vector constant as a small array and
