@@ -3854,3 +3854,13 @@ entries and is not in this bug class.
     saves in every function — acutely in tiny-skia's small vectorized lowp
     pipeline stages where volatile xmm0-5/rax-r11 would have sufficed.
     `PLIRON_X64_SYSV_ENV=1` restores the SysV ordering for A/B comparison.
+
+139. x64 memory-indirect calls and scaled small multipliers
+    (`src/isa/x64/{lower.isle,lower/isle.rs}`): `call_indirect` keeps its
+    callee operand as `RegMem`, allowing a single-use function-pointer load
+    to fold directly into `callq *(mem)` instead of reload-to-register plus
+    `call *%reg`. Constant multiplies `x·(d·2^k)` for `d ∈ {3,5,9}` lower
+    as one scaling `lea` plus a tail shift; tiny-skia's 80-byte `Edge`
+    linked-list indexing (`80 = 5·16`) is the motivating shape. The scaled
+    multiply path remains controlled by `PLIRON_X64_IMULEA` (`=0` off).
+    Regressions: `pliron-clif-opt/tests/w5_tinyski_scalar.rs`.

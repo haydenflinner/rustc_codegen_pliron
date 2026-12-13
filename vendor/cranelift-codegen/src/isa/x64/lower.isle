@@ -1413,6 +1413,17 @@
 (rule 10 (lower (imul (ty_32_or_64 ty) x (u64_from_iconst (pliron_mul_lea_d sh))))
       (x64_lea ty (amode_to_synthetic_amode (Amode.ImmRegRegShift 0 x x sh (mem_flags_trusted_data)))))
 
+;; `x·(d·2^k)` for `d ∈ {3,5,9}`: `lea` for the odd factor followed
+;; by the tail shift. This is the shape rustc leaves for struct-index
+;; scaling when the multiply is not consumed by a memory addressing mode
+;; (tiny-skia's 80-byte `Edge` linked-list elements: `idx·80`). The LEA
+;; dependency chain is shorter than the three-cycle immediate `imul`.
+(decl pure pliron_mul_lea_scaled (u8 u8) u64)
+(extern extractor pliron_mul_lea_scaled pliron_mul_lea_scaled)
+(rule 13 (lower (imul (ty_32_or_64 ty) x (u64_from_iconst (pliron_mul_lea_scaled lea_sh tail_sh))))
+      (let ((odd Gpr (x64_lea ty (amode_to_synthetic_amode (Amode.ImmRegRegShift 0 x x lea_sh (mem_flags_trusted_data))))))
+        (x64_shl ty odd (Imm8Gpr.Imm8 tail_sh))))
+
 ;; Special case widening multiplication from 8-to-16-bits with a single
 ;; instruction since the 8-bit-multiply places both the high and low halves in
 ;; the same register
@@ -4016,11 +4027,14 @@
             (_ Unit (emit_side_effect (call_unknown info))))
         output))
 
-;; Indirect call.
+;; Indirect call. Keep the callee address as a `RegMem`: when the
+;; function pointer is a single-use load (the common vtable pattern),
+;; x64 can call through memory directly instead of spending a separate
+;; reload-to-register before `call`.
 (rule (lower (call_indirect sig_ref ptr args))
       (let ((output ValueRegsVec (gen_call_output sig_ref))
             (abi Sig (abi_sig sig_ref))
-            (target RegMem (RegMem.Reg (put_in_reg ptr)))
+            (target RegMem (put_in_reg_mem ptr))
             (uses CallArgList (gen_call_args abi args))
             (defs CallRetList (gen_call_rets abi output))
             (info BoxCallIndInfo (gen_call_ind_info abi target uses defs (try_call_none)))

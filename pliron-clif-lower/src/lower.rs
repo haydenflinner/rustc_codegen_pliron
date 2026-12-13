@@ -9579,6 +9579,30 @@ impl<'a, 'b> FnLower<'a, 'b> {
     /// it pushed into a callee-saved register or a spill slot. LLVM gets
     /// the same effect from value-profiling the size (`MemOPSizeOpt`,
     /// -6% cycles on pulldown-cmark under its profile).
+    /// `call_memcpy`/`call_memmove`, returning the call instruction so
+    /// the lowering can certify the pointer operands nocapture.
+    fn call_memcpymove(&mut self, memcpy: bool, dst: ir::Value, src: ir::Value, n: ir::Value) -> ir::Inst {
+        let cfg = self.tcfg;
+        let pt = cfg.pointer_type();
+        let mut sig = Signature::new(cfg.default_call_conv);
+        sig.params.push(AbiParam::new(pt));
+        sig.params.push(AbiParam::new(pt));
+        sig.params.push(AbiParam::new(pt));
+        sig.returns.push(AbiParam::new(pt));
+        let sig = self.b.import_signature(sig);
+        let f = self.b.import_function(ir::ExtFuncData {
+            name: ir::ExternalName::LibCall(if memcpy {
+                ir::LibCall::Memcpy
+            } else {
+                ir::LibCall::Memmove
+            }),
+            signature: sig,
+            colocated: false,
+            patchable: false,
+        });
+        self.b.ins().call(f, &[dst, src, n])
+    }
+
     fn small_copy_or_call(&mut self, memcpy: bool, dst: ir::Value, src: ir::Value, n: ir::Value, small: bool) {
         // `vec128`: without simd128 a wasm module may not carry the vector
         // memory ops the wide chunk emits (see the field's comment).
@@ -9696,12 +9720,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(call);
         }
-        let cfg = self.tcfg;
-        if memcpy {
-            self.b.call_memcpy(cfg, dst, src, n);
-        } else {
-            self.b.call_memmove(cfg, dst, src, n);
-        }
+        let inst = self.call_memcpymove(memcpy, dst, src, n);
+        // memcpy/memmove finish with their pointer operands before
+        // returning: nothing usable is retained. Certify both pointer
+        // positions nocapture so a copy through a frame temporary does
+        // not by itself make the whole frame escape (in particular for
+        // sibling-call formation after the temporary is dead).
+        self.nocap.insert((inst, 0), u64::MAX);
+        self.nocap.insert((inst, 1), u64::MAX);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
     }
@@ -10285,12 +10311,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small);
                     return;
                 }
-                let cfg = self.tcfg;
-                if name == "llvm.memcpy" {
-                    self.b.call_memcpy(cfg, a[0], a[1], a[2]);
-                } else {
-                    self.b.call_memmove(cfg, a[0], a[1], a[2]);
-                }
+                let inst = self.call_memcpymove(name == "llvm.memcpy", a[0], a[1], a[2]);
+                self.nocap.insert((inst, 0), u64::MAX);
+                self.nocap.insert((inst, 1), u64::MAX);
                 return;
             }
             "llvm.memset" => {

@@ -745,6 +745,28 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         mul_lea_shift(c)
     }
 
+    /// pliron: split `c = d·2^k` into the one-LEA odd multiplier `d`
+    /// and the trailing shift `k` (`80 = 5·16` for tiny-skia's `Edge`).
+    /// Exact `d` stays with the single-instruction rule above; pure
+    /// powers of two stay with the shift rule.
+    fn pliron_mul_lea_scaled(&mut self, c: u64) -> Option<(u8, u8)> {
+        if !imulea_enabled() || c == 0 {
+            return None;
+        }
+        let tail = c.trailing_zeros();
+        if tail == 0 {
+            return None;
+        }
+        let odd = c >> tail;
+        let lea = match odd {
+            3 => 1u8,
+            5 => 2,
+            9 => 3,
+            _ => return None,
+        };
+        Some((lea, u8::try_from(tail).ok()?))
+    }
+
     /// pliron: the outermost `iadd` behind an amode has a non-address
     /// use, so it materializes in a register regardless. Decomposing it
     /// into the access's base/displacement then saves no instruction and

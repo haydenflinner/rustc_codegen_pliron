@@ -790,7 +790,29 @@ impl Ctx<'_> {
             } => {
                 let mut extra = SmallVec::new();
                 extra.push(inst);
-                let mut cur = self.func.dfg.resolve_aliases(arg);
+                let cur0 = self.func.dfg.resolve_aliases(arg);
+                // The lowering's zero-extension of a byte usually reaches
+                // i32/i64 first (`uload8.i32`), with the final reduction to
+                // the u16 lane here. Treat that as the same byte load as the
+                // direct `uload8.i16` form above.
+                if let Some((ld, lpos)) = self.inst_in_block(cur0)
+                    && let InstructionData::Load {
+                        opcode: Opcode::Uload8,
+                        arg: base,
+                        offset,
+                        flags: f,
+                    } = self.func.dfg.insts[ld]
+                {
+                    let fl = self.func.dfg.mem_flags[f];
+                    if !fl.notrap()
+                        || fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big)
+                    {
+                        return None;
+                    }
+                    extra.push(ld);
+                    return Some((ld, lpos, base, i64::from(offset), fl, extra));
+                }
+                let mut cur = cur0;
                 let mut masked = false;
                 if let Some((bi, _)) = self.inst_in_block(cur)
                     && let InstructionData::Binary {
@@ -1860,13 +1882,27 @@ impl Ctx<'_> {
     fn inst_lin(&self, i: Inst) -> Option<(Lin, i64, bool)> {
         match self.func.dfg.insts[i] {
             InstructionData::Load {
-                opcode: Opcode::Load,
+                opcode,
                 arg,
                 offset,
                 ..
-            } => {
+            } if matches!(
+                opcode,
+                Opcode::Load
+                    | Opcode::Uload8
+                    | Opcode::Sload8
+                    | Opcode::Uload16
+                    | Opcode::Sload16
+                    | Opcode::Uload32
+                    | Opcode::Sload32
+            ) => {
                 let (k, o) = lin(self.func, arg)?;
-                let sz = i64::from(self.func.dfg.value_type(self.func.dfg.inst_results(i)[0]).bytes());
+                let sz = match opcode {
+                    Opcode::Uload8 | Opcode::Sload8 => 1,
+                    Opcode::Uload16 | Opcode::Sload16 => 2,
+                    Opcode::Uload32 | Opcode::Sload32 => 4,
+                    _ => i64::from(self.func.dfg.value_type(self.func.dfg.inst_results(i)[0]).bytes()),
+                };
                 Some(((k, o + i64::from(offset)), sz, false))
             }
             InstructionData::Store {
@@ -2115,8 +2151,13 @@ fn run_inner(
     x64: bool,
     do_xpack: bool,
 ) -> usize {
+    // This is the first owned pass after the if-conversion point where the
+    // scalar enum-offset chains are fully exposed. The rewrite is target
+    // independent, but it is deliberately hosted here (rather than in the
+    // SIMD matcher) so it also runs when vector packing is unavailable.
+    let select_chains = crate::vecsel::merge_nested_eq_selects(func);
     if !simd {
-        return 0;
+        return select_chains;
     }
     // The use index comes from `Analysis::uses` — one function walk per
     // IR version shared by every pass that wants one, fetched lazily on
@@ -2143,11 +2184,12 @@ fn run_inner(
     // lanes reach one straight-line block only after mergechain, so this
     // belongs to the post-mergechain store sweep; returning a nonzero count
     // makes its caller run loadfwd+dse and the now-dead scalar stores drop out.
-    let mut changed = if !do_xpack && x64 && pliron_cfg::env_is("PLIRON_AVX2_YMM", "1") {
-        crate::vecsel::forward_wide_const_loads(func)
-    } else {
-        0
-    };
+    let mut changed = select_chains
+        + if !do_xpack && x64 && pliron_cfg::env_is("PLIRON_AVX2_YMM", "1") {
+            crate::vecsel::forward_wide_const_loads(func)
+        } else {
+            0
+        };
     let mut ps: Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)> = None;
     for block in func.layout.blocks().collect::<Vec<_>>() {
         changed += try_block(
@@ -2229,16 +2271,30 @@ fn mem_range(
 ) -> Option<(crate::loadfwd::Root, i64, u32)> {
     match func.dfg.insts[i] {
         InstructionData::Load {
-            opcode: Opcode::Load,
+            opcode,
             arg,
             offset,
             ..
-        } => {
+        } if matches!(
+            opcode,
+            Opcode::Load
+                | Opcode::Uload8
+                | Opcode::Sload8
+                | Opcode::Uload16
+                | Opcode::Sload16
+                | Opcode::Uload32
+                | Opcode::Sload32
+        ) => {
             // Normalized root: a `noalias` scope name over a stack_addr
             // peels to the slot so `may_overlap` can't read a same-slot
             // `V`/`S` pair as disjoint.
             let (r, o) = crate::loadfwd::norm_root(func, ps, na, arg);
-            let sz = func.dfg.value_type(func.dfg.inst_results(i)[0]).bytes();
+            let sz = match opcode {
+                Opcode::Uload8 | Opcode::Sload8 => 1,
+                Opcode::Uload16 | Opcode::Sload16 => 2,
+                Opcode::Uload32 | Opcode::Sload32 => 4,
+                _ => func.dfg.value_type(func.dfg.inst_results(i)[0]).bytes(),
+            };
             Some((r, o + i64::from(i32::from(offset)), sz))
         }
         InstructionData::Store {
@@ -3979,6 +4035,34 @@ mod tests {
         let text = format!("{func}");
         assert!(text.contains("load.i32x4"), "expected 16-byte pixel loads:\n{text}");
         assert!(text.contains("snarrow"), "expected baseline-SSE2 snarrow:\n{text}");
+        assert!(!text.contains("insertlane"), "must not gather RGBA lanes:\n{text}");
+    }
+
+    #[test]
+    fn packs_stride4_uload8_i32_reduce_to_i16x8() {
+        let mut lanes = String::new();
+        for i in 0..8 {
+            let px = 100 + i * 10;
+            lanes.push_str(&format!(
+                "            v{px} = uload8.i32 notrap v10+{off}\n            v{px2} = ireduce.i16 v{px}\n            store notrap v{px2}, v1+{st}\n",
+                px = px,
+                px2 = px + 2,
+                off = i * 4,
+                st = i * 2,
+            ));
+        }
+        let src = format!("function %f(i64, i64) {{
+            ss0 = explicit_slot 64
+        block0(v0: i64, v1: i64):
+            v10 = stack_addr.i64 ss0
+{lanes}            return
+        }}");
+        let mut func = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 8, "{func}");
+        let text = format!("{func}");
+        assert!(text.contains("load.i32x4"), "expected vector pixel loads:\n{text}");
         assert!(!text.contains("insertlane"), "must not gather RGBA lanes:\n{text}");
     }
 
