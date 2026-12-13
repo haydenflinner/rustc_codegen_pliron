@@ -38,6 +38,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-13: widen adjacent scalar qword copies and swaps into one
+    // unaligned 16-byte vector access per side on x64/aarch64. This is the
+    // PikeVM `mem::swap` shape; Windows Alder Lake appbench medians (7
+    // interleaved trials, 8/8 checksums bit-exact) were regex_search
+    // 205.99 -> 201.13 ms (-2.4%) with the 8-app candidate/base geomean
+    // 0.990x. `PLIRON_MEMWIDE=0` off.
+    "PLIRON_MEMWIDE",
     // 2026-12-12: native 256-bit AVX2 vector lowering. memchr 166/166,
     // aho-corasick 265/265 and tiny-skia +avx2 218/218 pass; AVX2 kernels
     // shrink substantially (memchr about -40%) and the SlimAVX2 constructor
