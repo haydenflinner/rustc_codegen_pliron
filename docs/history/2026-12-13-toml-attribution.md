@@ -87,3 +87,15 @@ End-to-end instructions (fixed/base, big-vps appbench):
    boundaries are a different (harder) pattern.
 3. `core::fmt::write` fast paths: pliron's serialize path calls the
    dyn-dispatch trampoline where LLVM resolves simple cases statically.
+4. **LICM in scan loops (most concrete lead).** In the out-of-line
+   `take_till_m_n` (identical instantiation in both binaries), LLVM
+   hoists the character-class range bounds into registers before the
+   scan loop (~6 insns/byte); pliron re-executes the invariant byte
+   loads `[env+k]` every iteration (~12-14 insns/byte). A simple scalar
+   repro (tuple-of-ranges scan over a slice) does NOT reproduce — pliron
+   hoists fine there — so the failure is shape-specific: in the winnow
+   loop the range loads are control-dependent on the sentinel/first
+   check (`je` past them) and on multi-exit structure, so hoisting needs
+   speculation on dereferenceability (`licm.rs` already has `deref_fact`
+   machinery but does not fire for this shape) or the loads lack
+   `notrap`. Fixing scan-loop LICM hits winnow/serde/syn/regex alike.
