@@ -1784,6 +1784,18 @@
         (if-let true (value32_zeros_upper32 src))
         src)
 
+;; PLIRON: a narrow constant `band` is lowered as a 32-bit `and` (see
+;; `lower.isle`), so its destination register is already zero-extended.
+;; The predicate is deliberately semantic rather than a sinking pattern:
+;; the masked hash value is commonly live both as the next hash recurrence
+;; and as the table index, so consuming it here would not fire. Reusing
+;; the producer's register removes the separate `movzx` in exactly that
+;; multi-use shape.
+(rule 4 (extend_to_gpr src @ (value_type from_ty) to_ty (ExtendKind.Zero))
+        (if-let true (u64_lt (ty_bits_u64 from_ty) (ty_bits_u64 to_ty)))
+        (if-let true (pliron_wide_zeroed_narrow_band src))
+        src)
+
 ;; Both extend instructions are guaranteed to load exactly the source type's size.
 ;; So we can use `sinkable_load_exact` here to sink loads for small types (<= 16 bits).
 (rule 1 (extend_to_gpr (and (sinkable_load_exact val) (value_type from_ty)) to_ty kind)
@@ -1821,6 +1833,19 @@
 ;; destination register that `Value` is placed in.
 (decl pure pliron_x64_zextload () bool)
 (extern constructor pliron_x64_zextload pliron_x64_zextload)
+(decl pure pliron_x64_packusdw () bool)
+(extern constructor pliron_x64_packusdw pliron_x64_packusdw)
+(decl pure pliron_x64_packssdwbias () bool)
+(extern constructor pliron_x64_packssdwbias pliron_x64_packssdwbias)
+(decl pure pliron_x64_narrowand () bool)
+(extern constructor pliron_x64_narrowand pliron_x64_narrowand)
+(decl pure pliron_x64_memshift () bool)
+(extern constructor pliron_x64_memshift pliron_x64_memshift)
+
+(decl pure narrow_band_mask32 (Type u64) u32)
+(extern constructor narrow_band_mask32 narrow_band_mask32)
+(decl pure pliron_wide_zeroed_narrow_band (Value) bool)
+(extern constructor pliron_wide_zeroed_narrow_band pliron_wide_zeroed_narrow_band)
 
 (decl pure value32_zeros_upper32 (Value) bool)
 (rule (value32_zeros_upper32 (iadd _ _ _)) true)
@@ -4090,6 +4115,51 @@
 (rule 1 (x64_xor_mem $I64 addr (i32_from_iconst val)) (x64_xorq_mi_sxl_mem addr val))
 (rule 2 (x64_xor_mem $I32 addr (i8_from_iconst val)) (x64_xorl_mi_sxb_mem addr val))
 (rule 2 (x64_xor_mem $I64 addr (i8_from_iconst val)) (x64_xorq_mi_sxb_mem addr val))
+
+;; PLIRON: memory-destination shifts, mirroring the ALU RMW forms above.
+;; The count arrives already masked to the CLIF type width by
+;; `put_masked_in_imm8_gpr`; x86's wider count masking is then exact.
+(decl x64_shl_mem (Type SyntheticAmode Imm8Gpr) SideEffectNoResult)
+(rule (x64_shl_mem $I8 addr (Imm8Gpr.Gpr amt)) (x64_shlb_mc_mem addr amt))
+(rule (x64_shl_mem $I8 addr (Imm8Gpr.Imm8 amt)) (x64_shlb_mi_mem addr amt))
+(rule (x64_shl_mem $I16 addr (Imm8Gpr.Gpr amt)) (x64_shlw_mc_mem addr amt))
+(rule (x64_shl_mem $I16 addr (Imm8Gpr.Imm8 amt)) (x64_shlw_mi_mem addr amt))
+(rule (x64_shl_mem $I32 addr (Imm8Gpr.Gpr amt)) (x64_shll_mc_mem addr amt))
+(rule (x64_shl_mem $I32 addr (Imm8Gpr.Imm8 amt)) (x64_shll_mi_mem addr amt))
+(rule (x64_shl_mem $I64 addr (Imm8Gpr.Gpr amt)) (x64_shlq_mc_mem addr amt))
+(rule (x64_shl_mem $I64 addr (Imm8Gpr.Imm8 amt)) (x64_shlq_mi_mem addr amt))
+(rule 1 (x64_shl_mem $I8 addr (Imm8Gpr.Imm8 1)) (x64_shlb_m1_mem addr))
+(rule 1 (x64_shl_mem $I16 addr (Imm8Gpr.Imm8 1)) (x64_shlw_m1_mem addr))
+(rule 1 (x64_shl_mem $I32 addr (Imm8Gpr.Imm8 1)) (x64_shll_m1_mem addr))
+(rule 1 (x64_shl_mem $I64 addr (Imm8Gpr.Imm8 1)) (x64_shlq_m1_mem addr))
+
+(decl x64_shr_mem (Type SyntheticAmode Imm8Gpr) SideEffectNoResult)
+(rule (x64_shr_mem $I8 addr (Imm8Gpr.Gpr amt)) (x64_shrb_mc_mem addr amt))
+(rule (x64_shr_mem $I8 addr (Imm8Gpr.Imm8 amt)) (x64_shrb_mi_mem addr amt))
+(rule (x64_shr_mem $I16 addr (Imm8Gpr.Gpr amt)) (x64_shrw_mc_mem addr amt))
+(rule (x64_shr_mem $I16 addr (Imm8Gpr.Imm8 amt)) (x64_shrw_mi_mem addr amt))
+(rule (x64_shr_mem $I32 addr (Imm8Gpr.Gpr amt)) (x64_shrl_mc_mem addr amt))
+(rule (x64_shr_mem $I32 addr (Imm8Gpr.Imm8 amt)) (x64_shrl_mi_mem addr amt))
+(rule (x64_shr_mem $I64 addr (Imm8Gpr.Gpr amt)) (x64_shrq_mc_mem addr amt))
+(rule (x64_shr_mem $I64 addr (Imm8Gpr.Imm8 amt)) (x64_shrq_mi_mem addr amt))
+(rule 1 (x64_shr_mem $I8 addr (Imm8Gpr.Imm8 1)) (x64_shrb_m1_mem addr))
+(rule 1 (x64_shr_mem $I16 addr (Imm8Gpr.Imm8 1)) (x64_shrw_m1_mem addr))
+(rule 1 (x64_shr_mem $I32 addr (Imm8Gpr.Imm8 1)) (x64_shrl_m1_mem addr))
+(rule 1 (x64_shr_mem $I64 addr (Imm8Gpr.Imm8 1)) (x64_shrq_m1_mem addr))
+
+(decl x64_sar_mem (Type SyntheticAmode Imm8Gpr) SideEffectNoResult)
+(rule (x64_sar_mem $I8 addr (Imm8Gpr.Gpr amt)) (x64_sarb_mc_mem addr amt))
+(rule (x64_sar_mem $I8 addr (Imm8Gpr.Imm8 amt)) (x64_sarb_mi_mem addr amt))
+(rule (x64_sar_mem $I16 addr (Imm8Gpr.Gpr amt)) (x64_sarw_mc_mem addr amt))
+(rule (x64_sar_mem $I16 addr (Imm8Gpr.Imm8 amt)) (x64_sarw_mi_mem addr amt))
+(rule (x64_sar_mem $I32 addr (Imm8Gpr.Gpr amt)) (x64_sarl_mc_mem addr amt))
+(rule (x64_sar_mem $I32 addr (Imm8Gpr.Imm8 amt)) (x64_sarl_mi_mem addr amt))
+(rule (x64_sar_mem $I64 addr (Imm8Gpr.Gpr amt)) (x64_sarq_mc_mem addr amt))
+(rule (x64_sar_mem $I64 addr (Imm8Gpr.Imm8 amt)) (x64_sarq_mi_mem addr amt))
+(rule 1 (x64_sar_mem $I8 addr (Imm8Gpr.Imm8 1)) (x64_sarb_m1_mem addr))
+(rule 1 (x64_sar_mem $I16 addr (Imm8Gpr.Imm8 1)) (x64_sarw_m1_mem addr))
+(rule 1 (x64_sar_mem $I32 addr (Imm8Gpr.Imm8 1)) (x64_sarl_m1_mem addr))
+(rule 1 (x64_sar_mem $I64 addr (Imm8Gpr.Imm8 1)) (x64_sarq_m1_mem addr))
 
 ;; Trap if the condition code supplied is set.
 (decl trap_if (CC TrapCode) ConsumesFlags)

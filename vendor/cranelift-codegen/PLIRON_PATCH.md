@@ -3883,3 +3883,52 @@ entries and is not in this bug class.
     set let a live ymm value survive in a callee-saved register without a
     spill (corrupting `_mm256_shuffle_epi8` and other AVX2 intrinsics at
     `-O0`). Regression: unit test `wide_vector_tail_call_clobbers_xmm6_15`.
+
+142. x64 packed float-to-u16 narrowing (`src/isa/x64/lower.isle`): the
+    tiny-skia lowp composition `unarrow(umin(fcvt_to_uint_sat.f32x4,
+    0xffff), ...)` now reuses the packed floating-point clamp and integer
+    conversion for both halves, then emits one `packusdw` when SSE4.1 is
+    available. On baseline SSE2 it instead subtracts 32768 in each i32
+    lane, uses `packssdw` (exact because the biased values cover its signed
+    range), and adds the bias back modulo 2^16: four integer/pack ops in
+    place of seven shuffles. `PLIRON_X64_PACKUSDW=0` disables the SSE4.1
+    form and `PLIRON_X64_PACKSSDWBIAS=0` disables the SSE2 form, restoring
+    the exact low-half shuffle fallback. Regression:
+    `pliron-clif-opt/tests/w8_x64_final.rs`.
+
+143. x64 narrow constant masks as wide zero-extending `and`
+    (`src/isa/x64/{lower.isle,inst.isle,lower/isle.rs}`): constant `band`
+    masks at i8/i16 are emitted as the equivalent 32-bit `and` with the
+    mask truncated to the narrow type. The low bits read by narrow uses are
+    unchanged and the wide destination write proves the value zero above
+    the narrow width, so `extend_to_gpr` can reuse the producer register
+    instead of emitting a separate `movzx` even when the hash value has
+    another narrow use. The higher-priority shift-and identity deletion is
+    excluded from that proof because it bypasses the wide `and`. This is
+    the miniz rolling-hash shape `(hash << 5 ^ byte) & 0x7fff` followed by
+    a table index. `PLIRON_X64_NARROWAND=0` disables it. Regression:
+    `pliron-clif-opt/tests/w8_x64_final.rs`.
+
+144. x64 memory-destination shifts (`src/isa/x64/{lower.isle,inst.isle}`):
+    the existing load+op+store memory-RMW folding now covers
+    `ishl`/`ushr`/`sshr` as well as the integer ALU ops. Shift counts are
+    first masked to the CLIF type width with the same helper used by the
+    register forms, since x86 otherwise counts narrow memory shifts modulo
+    32/64. This turns miniz's flag-byte update `*flag >>= 1` from
+    load+shift+store into one `shrb`, matching LLVM. `PLIRON_X64_MEMSHIFT=0` disables it. Regression:
+    `pliron-clif-opt/tests/w8_x64_final.rs`.
+
+145. x64 zero-guarded `ctz` (`src/machinst/lower.rs`,
+    `src/isa/x64/{lower.isle,lower/isle.rs}`): when the current block has a
+    unique predecessor whose `brif` tests `icmp eq/ne val, 0`, uses on the
+    nonzero edge lower `ctz.i32/i64 val` as one plain `bsf` rather than
+    `bsf` plus constant materialization and a zero-input `cmov`. Besides
+    the two directly removed instructions, avoiding the extra live scratch
+    register reduces pressure in miniz's qword match-extension loop (the
+    generic sequence spilled the xor operand and then re-read it as the
+    `bsf` memory operand). The proof is deliberately local and exact: it
+    requires a unique predecessor edge and either a comparison of the same
+    SSA value with zero or the egraph's canonical `(x ^ y) == 0` -> `x ==
+    y` form, where the xor/subtraction operands themselves are the compared
+    values. `PLIRON_X64_CTZNZ=0` disables it. Regression:
+    `pliron-clif-opt/tests/w8_x64_final.rs`.

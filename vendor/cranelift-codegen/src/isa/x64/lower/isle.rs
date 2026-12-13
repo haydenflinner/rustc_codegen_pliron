@@ -551,6 +551,128 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         std::env::var_os("PLIRON_X64_ZEXTLOAD").is_none_or(|v| v != "0")
     }
 
+    /// PLIRON (`PLIRON_X64_PACKUSDW`, default on, `=0` disables): use the
+    /// one-instruction SSE4.1 `packusdw` narrowing for clamped f32x4 pairs.
+    #[inline]
+    fn pliron_x64_packusdw(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_PACKUSDW").is_none_or(|v| v != "0"))
+    }
+
+    /// PLIRON (`PLIRON_X64_NARROWAND`, default on, `=0` disables): lower
+    /// narrow constant masks as wide zero-extending 32-bit `and`s.
+    #[inline]
+    fn pliron_x64_narrowand(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_NARROWAND").is_none_or(|v| v != "0"))
+    }
+
+    /// PLIRON (`PLIRON_X64_PACKSSDWBIAS`, default on, `=0` disables): use
+    /// the signed-saturating `packssdw` bias trick for clamped f32x4 to
+    /// u16x8 narrowing when SSE4.1 `packusdw` is unavailable.
+    #[inline]
+    fn pliron_x64_packssdwbias(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_PACKSSDWBIAS").is_none_or(|v| v != "0"))
+    }
+
+    /// PLIRON (`PLIRON_X64_MEMSHIFT`, default on, `=0` disables): fold a
+    /// load+shift+store at the same address into a memory-destination shift.
+    #[inline]
+    fn pliron_x64_memshift(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_MEMSHIFT").is_none_or(|v| v != "0"))
+    }
+
+    /// PLIRON (`PLIRON_X64_CTZNZ`, default on, `=0` disables): use the
+    /// unique-predecessor zero guard proof to lower `ctz` of a nonzero
+    /// i32/i64 as one plain `bsf`, without the defined-at-zero constant
+    /// materialization and `cmov`.
+    fn pliron_zero_guarded_nonzero(&mut self, val: Value) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("PLIRON_X64_CTZNZ").is_none_or(|v| v != "0")) {
+            return false;
+        }
+        self.lower_ctx.zero_guarded_nonzero(val)
+    }
+
+    /// PLIRON: the effective 32-bit immediate of a narrow `band` mask.
+    /// Narrow `iconst` bit patterns may be sign-extended in `Imm64`; only
+    /// the source width's low bits participate in the narrow operation.
+    #[inline]
+    fn narrow_band_mask32(&mut self, ty: Type, mask: u64) -> u32 {
+        let bits = ty.bits().min(32);
+        let type_mask = if bits == 32 { u32::MAX as u64 } else { (1u64 << bits) - 1 };
+        (mask & type_mask) as u32
+    }
+
+    /// PLIRON: is `val` a narrow constant `band` whose lowering is the
+    /// widened 32-bit form? The lowering rule below is what creates the
+    /// zero-upper-bits invariant consumed by `extend_to_gpr`; keeping the
+    /// proof tied to that exact producer shape avoids relying on the
+    /// generally undefined upper bits of narrow x64 values. The one higher
+    /// priority producer rewrite that can delete the mask (`SHIFTAND` on
+    /// an identity shift mask) is excluded: it leaves the shift result's
+    /// upper bits unproved.
+    fn pliron_wide_zeroed_narrow_band(&mut self, val: Value) -> bool {
+        let (ty, args) = {
+            let dfg = self.lower_ctx.dfg();
+            let val = dfg.resolve_aliases(val);
+            let Some(inst) = dfg.value_def(val).inst() else {
+                return false;
+            };
+            let InstructionData::Binary {
+                opcode: Opcode::Band,
+                args,
+            } = dfg.insts[inst]
+            else {
+                return false;
+            };
+            (dfg.value_type(val), args)
+        };
+        if !self.pliron_x64_narrowand() || ty.bits() > 16 {
+            return false;
+        }
+        let iconst = |v: Value| {
+            let dfg = self.lower_ctx.dfg();
+            let v = dfg.resolve_aliases(v);
+            let inst = dfg.value_def(v).inst()?;
+            match dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits() as u64),
+                _ => None,
+            }
+        };
+        let Some(mask) = iconst(args[0]).or_else(|| iconst(args[1])) else {
+            return false;
+        };
+        // `SHIFTAND` has priority over the widened mask only in the exact
+        // rhs-constant form its ISLE pattern matches. If it fires, the
+        // value physically comes from the shift rather than the wide `and`.
+        if iconst(args[0]).is_none() {
+            if let Some(shift) = (|| {
+                let dfg = self.lower_ctx.dfg();
+                let x = dfg.resolve_aliases(args[0]);
+                let inst = dfg.value_def(x).inst()?;
+                let InstructionData::Binary {
+                    opcode: Opcode::Ishl,
+                    args: shargs,
+                } = dfg.insts[inst]
+                else {
+                    return None;
+                };
+                iconst(shargs[1])
+            })() {
+                if self.pliron_ishl_and_identity(ty, shift, mask) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// PLIRON (`PLIRON_X64_SHIFTAND`, default on, `=0` disables): is
     /// `(x << s) & mask` identity because the mask covers every bit the
     /// shift can leave set? CLIF shift amounts are modulo the value width.
