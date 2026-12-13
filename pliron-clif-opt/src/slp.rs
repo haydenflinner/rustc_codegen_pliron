@@ -208,6 +208,22 @@ enum Pack {
         flags: MemFlagsData,
         load_at: Option<Inst>,
     },
+    /// 8 adjacent f32 lanes converted exactly like Rust's scalar
+    /// `as u16` sequence (`fcvt_to_uint_sat.i32`, clamp to `0..=0xffff`,
+    /// `ireduce.i16`): emitted as two `f32x4` conversion halves and one
+    /// unsigned narrow. This is the shape tiny-skia's scalar
+    /// `f32x16::save_to_u16x16` produces.
+    FcvtU32x4ToU16x8 {
+        base: Value,
+        off: i64,
+        flags: MemFlagsData,
+    },
+    /// 8 lanes selecting one byte of independent scalar `i32` pixel words
+    /// and zero-extending it to `u16`: gather the words into two `i32x4`s
+    /// once, then shift/mask/narrow in vector form. This is the join-block
+    /// form of tiny-skia's RGBA tail unpack, where the words are block params
+    /// and the memory-only stride-4 pack cannot see their provenance.
+    U32ByteToU16x8 { vals: Vec<Value>, chan: u8 },
     /// Lanes are isomorphic insts of `op`. `row` indexes the xpack member
     /// table so extracts can find each pair's emitted vector.
     Op {
@@ -439,6 +455,18 @@ impl Ctx<'_> {
                 self.tree = snap.1.clone();
                 self.min_load = snap.2;
                 self.pack_stride4_u8_to_u16(&vals)
+            })
+            .or_else(|| {
+                self.tloads.truncate(snap.0);
+                self.tree = snap.1.clone();
+                self.min_load = snap.2;
+                self.pack_u32byte_to_u16x8(&vals)
+            })
+            .or_else(|| {
+                self.tloads.truncate(snap.0);
+                self.tree = snap.1.clone();
+                self.min_load = snap.2;
+                self.pack_fcvt_u32x4_to_u16x8(&vals)
             })
             .or_else(|| {
                 self.tloads.truncate(snap.0);
@@ -953,6 +981,204 @@ impl Ctx<'_> {
             }
         }
         false
+    }
+
+    /// Peel one `u16` lane that selects byte `chan` from a scalar `i32`
+    /// word: `uextend.i16(ireduce.i8(ushr? word, 8*chan))`. Unlike
+    /// `u8_to_u16_load_lane`, the word need not be a load; this handles
+    /// memcpy/copy-control-flow join values. Returns the word and the pure
+    /// scalar insts consumed by the lane.
+    fn u32_byte_to_u16_lane(&self, v: Value) -> Option<(Value, u8, SmallVec<[Inst; 4]>)> {
+        use cranelift_codegen::ir::types;
+        if self.func.dfg.value_type(v) != types::I16 {
+            return None;
+        }
+        let (ext, _) = self.inst_in_block(v)?;
+        let InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg: redv,
+        } = self.func.dfg.insts[ext]
+        else {
+            return None;
+        };
+        if self.func.dfg.value_type(redv) != types::I8 {
+            return None;
+        }
+        let (red, _) = self.inst_in_block(redv)?;
+        let InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg: cur0,
+        } = self.func.dfg.insts[red]
+        else {
+            return None;
+        };
+        let mut extra = SmallVec::new();
+        extra.push(ext);
+        extra.push(red);
+        let mut cur = self.func.dfg.resolve_aliases(cur0);
+        let mut chan = 0u8;
+        if let Some((shi, _)) = self.inst_in_block(cur)
+            && let InstructionData::Binary {
+                opcode: Opcode::Ushr,
+                args: [src, amt],
+            } = self.func.dfg.insts[shi]
+        {
+            let k = iconst_val(self.func, amt)?;
+            if k < 0 || k % 8 != 0 {
+                return None;
+            }
+            let byte = k / 8;
+            if byte > 3 {
+                return None;
+            }
+            chan = byte as u8;
+            extra.push(shi);
+            cur = self.func.dfg.resolve_aliases(src);
+        }
+        if self.func.dfg.value_type(cur) != types::I32 || !self.avail(cur) {
+            return None;
+        }
+        Some((cur, chan, extra))
+    }
+
+    /// Pack 8 independent scalar pixel words selecting the same byte channel.
+    /// The shared gathered pixel vectors are CSEd across the four RGBA
+    /// channel packs, while each channel pays only shift/mask/narrow.
+    fn pack_u32byte_to_u16x8(&mut self, vals: &[Value]) -> Option<Pack> {
+        if vals.len() != 8 {
+            return None;
+        }
+        let mut chan = None;
+        let mut pixels = Vec::with_capacity(8);
+        for &v in vals {
+            let (pixel, c, extra) = self.u32_byte_to_u16_lane(v)?;
+            match chan {
+                None => chan = Some(c),
+                Some(c0) if c0 == c => {}
+                _ => return None,
+            }
+            pixels.push(pixel);
+            self.tree.extend(extra);
+        }
+        Some(Pack::U32ByteToU16x8 {
+            vals: pixels,
+            chan: chan?,
+        })
+    }
+
+    /// Peel one `i16` lane of Rust's scalar float-to-`u16` conversion
+    /// sequence down to its underlying `f32` load:
+    /// `ireduce.i16(umin(umax(fcvt_to_uint_sat.i32(load.f32), 0), 0xffff))`.
+    /// Returns the same load tuple shape as `load_lane`, plus every consumed
+    /// scalar inst in `extra` so the dead-tree check can remove them.
+    fn fcvt_u32_to_u16_lane(
+        &self,
+        v: Value,
+    ) -> Option<(Inst, usize, Value, i64, MemFlagsData, SmallVec<[Inst; 8]>)> {
+        use cranelift_codegen::ir::types;
+        if self.func.dfg.value_type(v) != types::I16 {
+            return None;
+        }
+        let (red, _) = self.inst_in_block(v)?;
+        let InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg: minv,
+        } = self.func.dfg.insts[red]
+        else {
+            return None;
+        };
+        let (mini, _) = self.inst_in_block(minv)?;
+        let InstructionData::Binary {
+            opcode: Opcode::Umin,
+            args: [ma, mb],
+        } = self.func.dfg.insts[mini]
+        else {
+            return None;
+        };
+        let maxv = if iconst_val(self.func, ma) == Some(0xffff) {
+            mb
+        } else if iconst_val(self.func, mb) == Some(0xffff) {
+            ma
+        } else {
+            return None;
+        };
+        let (maxi, _) = self.inst_in_block(maxv)?;
+        let InstructionData::Binary {
+            opcode: Opcode::Umax,
+            args: [za, zb],
+        } = self.func.dfg.insts[maxi]
+        else {
+            return None;
+        };
+        let cvtv = if iconst_val(self.func, za) == Some(0) {
+            zb
+        } else if iconst_val(self.func, zb) == Some(0) {
+            za
+        } else {
+            return None;
+        };
+        let (cvti, _) = self.inst_in_block(cvtv)?;
+        let InstructionData::Unary {
+            opcode: Opcode::FcvtToUintSat,
+            arg: src,
+        } = self.func.dfg.insts[cvti]
+        else {
+            return None;
+        };
+        if self.func.dfg.value_type(cvtv) != types::I32 {
+            return None;
+        }
+        let (ld, lpos, base, imm, fl, ty, ld_extra) = self.load_lane(src)?;
+        if ty != types::F32 {
+            return None;
+        }
+        let mut extra = SmallVec::new();
+        extra.push(red);
+        extra.push(mini);
+        extra.push(maxi);
+        extra.push(cvti);
+        extra.extend(ld_extra);
+        Some((ld, lpos, base, imm, fl, extra))
+    }
+
+    /// Pack 8 adjacent `f32 -> u16` scalar conversions into two `f32x4`
+    /// conversion halves and one unsigned narrow. This avoids the wide-vector
+    /// type problem entirely: every emitted vector is 128 bits.
+    fn pack_fcvt_u32x4_to_u16x8(&mut self, vals: &[Value]) -> Option<Pack> {
+        if vals.len() != 8 {
+            return None;
+        }
+        let mut first = None;
+        let mut flags = None;
+        for (i, &v) in vals.iter().enumerate() {
+            let (inst, ipos, arg, imm_off, fl, extra) = self.fcvt_u32_to_u16_lane(v)?;
+            match flags {
+                None => flags = Some(fl),
+                Some(f0) if f0 == fl => {}
+                _ => return None,
+            }
+            let (key, koff) = lin(self.func, arg)?;
+            let off = koff + imm_off;
+            match first {
+                None => first = Some((arg, imm_off, key.clone(), off)),
+                Some((_, _, ref k0, o0)) if *k0 == key && off == o0 + i as i64 * 4 => {}
+                _ => return None,
+            }
+            self.tloads.push((inst, ipos, (key, off), 4));
+            self.tree.extend(extra);
+            self.min_load = self.min_load.min(ipos);
+        }
+        let (arg, imm, _, _) = first?;
+        i32::try_from(imm).ok()?;
+        i32::try_from(imm.checked_add(16)?).ok()?;
+        if !self.avail(arg) {
+            return None;
+        }
+        Some(Pack::FcvtU32x4ToU16x8 {
+            base: arg,
+            off: imm,
+            flags: flags?,
+        })
     }
 
     /// Pack 8 stride-4 `u8 -> u16` loads from `base + pixel_off + 4*k + chan`
@@ -1515,6 +1741,76 @@ fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec
             // All lanes are in 0..=255, so baseline-SSE2 `snarrow` (`packssdw`)
             // narrows identically to `unarrow` without needing SSE4.1 `packusdw`.
             pos.ins().snarrow(lo, hi)
+        }
+        Pack::U32ByteToU16x8 { vals, chan } => {
+            use cranelift_codegen::ir::types;
+            let mut lo = emit_pack(
+                pos,
+                types::I32X4,
+                &Pack::Gather(vals[..4].to_vec()),
+                rows.as_deref_mut(),
+            );
+            let mut hi = emit_pack(
+                pos,
+                types::I32X4,
+                &Pack::Gather(vals[4..].to_vec()),
+                rows.as_deref_mut(),
+            );
+            if *chan > 0 {
+                let sh = pos.ins().iconst(types::I32, i64::from(*chan) * 8);
+                lo = pos.ins().ushr(lo, sh);
+                hi = pos.ins().ushr(hi, sh);
+            }
+            if *chan < 3 {
+                let mask_bytes: [u8; 16] = [
+                    0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0,
+                ];
+                let ch = pos
+                    .func
+                    .dfg
+                    .constants
+                    .insert(cranelift_codegen::ir::ConstantData::from(
+                        mask_bytes.as_slice(),
+                    ));
+                let mask = pos.ins().vconst(types::I32X4, ch);
+                lo = pos.ins().band(lo, mask);
+                hi = pos.ins().band(hi, mask);
+            }
+            // Every lane is in 0..=255, so signed saturation is exact here.
+            pos.ins().snarrow(lo, hi)
+        }
+        &Pack::FcvtU32x4ToU16x8 { base, off, flags } => {
+            use cranelift_codegen::ir::types;
+            let fl = wide_flags(flags);
+            let lo32 = pos.ins().load(
+                types::F32X4,
+                fl,
+                base,
+                i32::try_from(off).expect("checked at pack time"),
+            );
+            let hi32 = pos.ins().load(
+                types::F32X4,
+                fl,
+                base,
+                i32::try_from(off + 16).expect("checked at pack time"),
+            );
+            let mut lo = pos.ins().fcvt_to_uint_sat(types::I32X4, lo32);
+            let mut hi = pos.ins().fcvt_to_uint_sat(types::I32X4, hi32);
+            // Mirror the scalar `umin(..., 0xffff)` clamp before narrowing.
+            // The lower `umax(..., 0)` is redundant for an unsigned
+            // saturating conversion, whose result is never negative.
+            let max_bytes: [u8; 16] = [
+                0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0,
+            ];
+            let ch = pos
+                .func
+                .dfg
+                .constants
+                .insert(cranelift_codegen::ir::ConstantData::from(max_bytes.as_slice()));
+            let max = pos.ins().vconst(types::I32X4, ch);
+            lo = pos.ins().umin(lo, max);
+            hi = pos.ins().umin(hi, max);
+            pos.ins().unarrow(lo, hi)
         }
         Pack::Op { op, args, row } => {
             let vs: Vec<Value> = args
@@ -2722,6 +3018,8 @@ impl X<'_> {
         match p {
             Pack::Splat(_) | Pack::VConst(_) | Pack::Load { .. } | Pack::ConstScalar(_, _) => (1, 0),
             Pack::Stride4U8ToU16 { .. } => (5, 0),
+            Pack::FcvtU32x4ToU16x8 { .. } => (7, 0),
+            Pack::U32ByteToU16x8 { .. } => (7, 0),
             Pack::Gather(_) => (2, 0),
             Pack::Vec(_) | Pack::Scalar(_) => (0, 0),
             Pack::Store2 { data, .. } => {
@@ -3053,13 +3351,14 @@ fn finish_plan(
             | Pack::Scalar(v)
             | Pack::Vec(v)
             | Pack::Load { base: v, .. }
-            | Pack::Stride4U8ToU16 { base: v, .. } => {
+            | Pack::Stride4U8ToU16 { base: v, .. }
+            | Pack::FcvtU32x4ToU16x8 { base: v, .. } => {
                 if let Some(d) = x.def(*v) {
                     leaf_defs.insert(d);
                 }
             }
             Pack::VConst(_) | Pack::ConstScalar(_, _) => {}
-            Pack::Gather(vs) => {
+            Pack::Gather(vs) | Pack::U32ByteToU16x8 { vals: vs, .. } => {
                 for &v in vs {
                     if let Some(d) = x.def(v) {
                         leaf_defs.insert(d);
@@ -3794,7 +4093,9 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
             out.insert(func.dfg.resolve_aliases(*v));
         }
         Pack::VConst(_) | Pack::ConstScalar(_, _) => {}
-        Pack::Load { base, .. } | Pack::Stride4U8ToU16 { base, .. } => {
+        Pack::Load { base, .. }
+        | Pack::Stride4U8ToU16 { base, .. }
+        | Pack::FcvtU32x4ToU16x8 { base, .. } => {
             out.insert(func.dfg.resolve_aliases(*base));
         }
         Pack::Op { args, .. } => {
@@ -3802,7 +4103,7 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
                 pack_vals(a, func, out);
             }
         }
-        Pack::Gather(vs) => {
+        Pack::Gather(vs) | Pack::U32ByteToU16x8 { vals: vs, .. } => {
             for &v in vs {
                 out.insert(func.dfg.resolve_aliases(v));
             }
@@ -4064,6 +4365,100 @@ mod tests {
         let text = format!("{func}");
         assert!(text.contains("load.i32x4"), "expected vector pixel loads:\n{text}");
         assert!(!text.contains("insertlane"), "must not gather RGBA lanes:\n{text}");
+    }
+
+    /// Packs byte extraction from independent scalar RGBA pixel words —
+    /// the block-param form produced by tiny-skia's tail memcpy join — into
+    /// two gathered `i32x4`s plus vector shift/mask/narrow.
+    #[test]
+    fn packs_u32byte_to_u16x8() {
+        let mut lanes = String::new();
+        for i in 0..8 {
+            let p = 20 + i * 10;
+            lanes.push_str(&format!(
+                "            v{s} = ushr v{w}, v10
+            v{r} = ireduce.i8 v{s}
+            v{x} = uextend.i16 v{r}
+            store notrap v{x}, v1+{off}
+",
+                s = p,
+                w = 100 + i,
+                r = p + 1,
+                x = p + 2,
+                off = i * 2,
+            ));
+        }
+        let src = format!("function %f(i64, i32, i32, i32, i32, i32, i32, i32, i32) {{
+        block0(v1: i64, v100: i32, v101: i32, v102: i32, v103: i32, v104: i32, v105: i32, v106: i32, v107: i32):
+            v10 = iconst.i32 8
+{lanes}            return
+        }}");
+        let mut func = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 8, "{func}");
+        let text = format!("{func}");
+        assert!(text.contains("snarrow"), "expected vector narrow:
+{text}");
+        assert!(text.contains("ushr"), "expected vector byte shift:
+{text}");
+    }
+
+    /// Packs Rust's scalar `f32 as u16` lane sequence into two 128-bit
+    /// conversion halves plus one unsigned narrow (tiny-skia
+    /// `f32x16::save_to_u16x16`). This must not require a 256-bit vector type.
+    #[test]
+    fn packs_fcvt_u32x4_to_u16x8() {
+        let mut lanes = String::new();
+        for i in 0..8 {
+            let l = 20 + i * 10;
+            lanes.push_str(&format!(
+                "            v{l} = load.f32 notrap v0+{off}
+",
+                off = i * 4,
+            ));
+        }
+        for i in 0..8 {
+            let l = 20 + i * 10;
+            lanes.push_str(&format!(
+                "            v{c} = fcvt_to_uint_sat.i32 v{l}
+            v{x} = umax v{c}, v10
+            v{m} = umin v{x}, v11
+            v{r} = ireduce.i16 v{m}
+            store notrap v{r}, v1+{st}
+",
+                c = l + 1,
+                x = l + 2,
+                m = l + 3,
+                r = l + 4,
+                st = i * 2,
+            ));
+        }
+        let src = format!("function %f(i64, i64) {{
+        block0(v0: i64, v1: i64):
+            v10 = iconst.i32 0
+            v11 = iconst.i32 0xffff
+{lanes}            return
+        }}");
+        let mut func = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(packed, 8, "{func}");
+        let text = format!("{func}");
+        assert!(text.contains("load.f32x4"), "expected two f32x4 loads:
+{text}");
+        assert!(
+            text.contains("fcvt_to_uint_sat.i32x4"),
+            "expected vector unsigned saturating conversions:
+{text}"
+        );
+        assert!(text.contains("unarrow"), "expected unsigned narrow:
+{text}");
+        assert!(
+            !text.contains("cvttss2si") && !text.contains("insertlane"),
+            "must not remain scalar or gather lanes:
+{text}"
+        );
     }
 
     /// Loads in a dominating block feeding lanes stored in a later block

@@ -3864,3 +3864,22 @@ entries and is not in this bug class.
     linked-list indexing (`80 = 5·16`) is the motivating shape. The scaled
     multiply path remains controlled by `PLIRON_X64_IMULEA` (`=0` off).
     Regressions: `pliron-clif-opt/tests/w5_tinyski_scalar.rs`.
+
+140. x64 vector narrow float-to-u16 conversion (`src/isa/x64/lower.isle`):
+    recognize `unarrow.i16x8` of two `umin(fcvt_to_uint_sat.f32x4, 0xffff)`
+    halves and lower the whole composition as the scalar narrow-cast
+    sequence does: packed floating-point clamp to `[0, 65535]`, one
+    `cvttps2dq` per half, then direct lane compaction. The general vector
+    unsigned conversion otherwise performs two conversions plus unsigned
+    saturation fixups per half, followed by redundant integer re-clamping;
+    the composition is hot in tiny-skia's lowp `f32 as u16` stores.
+    Regression: `pliron-clif-opt/tests/w6_tinyski_ra.rs`.
+
+141. Win64 Tail wide-vector call clobbers (`src/isa/x64/abi.rs`): a caller
+    carrying 256-bit vector values treats internal `CallConv::Tail` calls as
+    clobbering every xmm register, rather than using the narrow Windows Tail
+    callee-save set. xmm6-15 preserve only their low 128 bits on Win64 and
+    callees may clear dirty upper ymm state with `vzeroupper`, so the narrow
+    set let a live ymm value survive in a callee-saved register without a
+    spill (corrupting `_mm256_shuffle_epi8` and other AVX2 intrinsics at
+    `-O0`). Regression: unit test `wide_vector_tail_call_clobbers_xmm6_15`.

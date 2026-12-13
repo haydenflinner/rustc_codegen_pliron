@@ -1138,6 +1138,13 @@ impl ABIMachineSpec for X64ABIMachineSpec {
     ) -> PRegSet {
         match (call_conv_of_callee, is_exception) {
             (isa::CallConv::Tail, true) => ALL_CLOBBERS,
+            // PLIRON: Windows callee-saved XMM6-15 preserve only their low
+            // 128 bits. A caller carrying 256-bit values therefore cannot
+            // keep a wide value live in those registers across any call,
+            // including an internal Tail call whose narrow xmm callee-save
+            // set would otherwise make them look preserved.
+            (isa::CallConv::Tail, false)
+                if super::inst::wide_vector_bits() >= 256 => SYSV_CLOBBERS,
             // PLIRON: on Windows, Tail callees preserve xmm8-15 (or xmm6-15
             // when `tail_winargs` frees xmm6/7 from the arg set).
             (isa::CallConv::Tail, false) if tail_winargs() => TAIL_WINDOWS_ARGS_CLOBBERS,
@@ -1996,5 +2003,21 @@ mod tests {
         assert!(Callee::<X64ABIMachineSpec>::frame_layout_exceeds_limit(
             &layout, ONE_GIB
         ));
+    }
+
+    #[test]
+    fn wide_vector_tail_call_clobbers_xmm6_15() {
+        let old = crate::pliron_set_thread_vector_width(Some(256));
+        let clobbers = <X64ABIMachineSpec as ABIMachineSpec>::get_regs_clobbered_by_call(
+            isa::CallConv::Tail,
+            false,
+        );
+        crate::pliron_set_thread_vector_width(old);
+        for i in 6..16 {
+            assert!(
+                clobbers.contains(regs::fpr_preg(i)),
+                "xmm{i} missing from wide-vector Tail call clobbers"
+            );
+        }
     }
 }

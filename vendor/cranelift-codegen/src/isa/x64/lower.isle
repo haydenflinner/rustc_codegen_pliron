@@ -4924,6 +4924,43 @@
 (rule (lower (unarrow $I8X16 a @ (value_type $I16X8) b))
       (x64_packuswb a b))
 
+;; rustc's narrow float-to-unsigned casts reach vectorized code as
+;; `fcvt_to_uint_sat.i32x4` followed by an unsigned clamp to 0xffff and
+;; `unarrow.i16x8`. The composition is exactly the scalar narrow-cast
+;; lowering above: clamp in floating-point to [0, 65535] (the x86
+;; maxps/minps operand order also maps NaN to zero) and truncate once.
+;; Recognize it at the `unarrow` root because the integer clamp is what
+;; makes the expensive full-u32 saturating conversion unnecessary.
+;; byte sequence ff ff 00 00 repeated for four i32 0xffff lanes.
+(decl pure partial umin_u16x4_max_f32x4_cvt (Value) Value)
+(rule (umin_u16x4_max_f32x4_cvt
+       (umin $I32X4
+             (fcvt_to_uint_sat $I32X4 x @ (value_type $F32X4))
+             (vconst _ (u128_from_constant 0xffff0000_ffff0000_ffff0000_ffff0000))))
+      x)
+
+(decl fcvt_f32x4_to_low_u16x4_clamped (Xmm) Xmm)
+(rule (fcvt_f32x4_to_low_u16x4_clamped src)
+      (let ((zero Xmm (xmm_zero $F32X4))
+            (positive Xmm (x64_maxps src zero))
+            ;; 65535.0f (0x477fff00) repeated in four little-endian lanes.
+            (limit XmmMem128 (emit_xmm_mem_128_le_const 0x477fff00_477fff00_477fff00_477fff00))
+            (clamped Xmm (x64_minps positive limit))
+            (ints Xmm (x64_cvttps2dq clamped))
+            ;; Every lane is now known to be in [0, 65535], so compact the
+            ;; low 16 bits directly; the generic unarrow path's integer
+            ;; re-clamping is redundant.
+            (ints Xmm (x64_pshuflw ints 0b00_00_10_00))
+            (ints Xmm (x64_pshufhw ints 0b00_00_10_00)))
+        (x64_pshufd ints 0b00_00_10_00)))
+
+(rule 2 (lower (unarrow $I16X8 a b))
+      (if-let af (umin_u16x4_max_f32x4_cvt a))
+      (if-let bf (umin_u16x4_max_f32x4_cvt b))
+      (let ((a16 Xmm (fcvt_f32x4_to_low_u16x4_clamped af))
+            (b16 Xmm (fcvt_f32x4_to_low_u16x4_clamped bf)))
+        (x64_punpcklqdq a16 b16)))
+
 (rule 1 (lower (unarrow $I16X8 a @ (value_type $I32X4) b))
         (if-let true (has_sse41))
         (x64_packusdw a b))
