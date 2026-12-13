@@ -1819,6 +1819,9 @@
 ;; Tests whether the operation used to produce the input `Value`, which must
 ;; be a 32-bit operation, will automatically zero the upper 32-bits of the
 ;; destination register that `Value` is placed in.
+(decl pure pliron_x64_zextload () bool)
+(extern constructor pliron_x64_zextload pliron_x64_zextload)
+
 (decl pure value32_zeros_upper32 (Value) bool)
 (rule (value32_zeros_upper32 (iadd _ _ _)) true)
 (rule (value32_zeros_upper32 (isub _ _ _)) true)
@@ -1828,6 +1831,21 @@
 (rule (value32_zeros_upper32 (bxor _ _ _)) true)
 (rule (value32_zeros_upper32 (ishl _ _ _)) true)
 (rule (value32_zeros_upper32 (ushr _ _ _)) true)
+;; PLIRON (`PLIRON_X64_ZEXTLOAD=0` disables): plain and zero-extending
+;; loads are themselves lowered with 32-bit-or-narrower destination writes,
+;; whose x64-64 semantics already zero the upper half. A following
+;; `uextend.i64` therefore needs no `movl %eax, %eax` even when the load is
+;; multiply-used and cannot be resunk. (Narrowing ops such as `ireduce` are
+;; deliberately absent: those may be no-ops whose upper bits are arbitrary.)
+(rule (value32_zeros_upper32 (load _ _ _ _))
+      (if-let true (pliron_x64_zextload))
+      true)
+(rule (value32_zeros_upper32 (uload8 _ _ _ _))
+      (if-let true (pliron_x64_zextload))
+      true)
+(rule (value32_zeros_upper32 (uload16 _ _ _ _))
+      (if-let true (pliron_x64_zextload))
+      true)
 (rule (value32_zeros_upper32 (uload32 _ _ _ _)) true)
 (rule -1 (value32_zeros_upper32 _) false)
 

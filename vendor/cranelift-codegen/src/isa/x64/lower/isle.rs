@@ -543,6 +543,31 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         XmmMem::unwrap_new(self.put_in_reg_mem(val))
     }
 
+    /// PLIRON (`PLIRON_X64_ZEXTLOAD`, default on, `=0` disables): plain
+    /// and zero-extending loads produce their i32 values with a 32-bit (or
+    /// narrower) x64 destination write, so the architectural upper half is
+    /// already zero.
+    fn pliron_x64_zextload(&mut self) -> bool {
+        std::env::var_os("PLIRON_X64_ZEXTLOAD").is_none_or(|v| v != "0")
+    }
+
+    /// PLIRON (`PLIRON_X64_SHIFTAND`, default on, `=0` disables): is
+    /// `(x << s) & mask` identity because the mask covers every bit the
+    /// shift can leave set? CLIF shift amounts are modulo the value width.
+    fn pliron_ishl_and_identity(&mut self, ty: Type, shift: u64, mask: u64) -> bool {
+        if std::env::var_os("PLIRON_X64_SHIFTAND").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let bits = u64::from(ty.bits());
+        if bits == 0 || bits > 64 {
+            return false;
+        }
+        let all = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let s = shift % bits;
+        let kept = if s == 0 { all } else { all << s };
+        (mask & all) & kept == kept
+    }
+
     fn put_in_reg_mem(&mut self, val: Value) -> RegMem {
         let inputs = self.lower_ctx.get_value_as_source_or_const(val);
 
