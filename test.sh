@@ -1060,6 +1060,19 @@ t_repart() {
     grep 'repart item ' "$d/repartcopy.log" | grep -F "slot=$s" | grep -q 'swap_nonoverlapping_chunksKj8' || missing=1
   done
   [[ "$missing" -eq 0 ]] || { echo "repartcopy: byte-swap copy missing chunk body" >&2; return 1; }
+
+  # Scan-combinator copy closure (`PLIRON_REPART_INLFREE`, default on):
+  # callers pinned in several slots share scanlib scan-worker
+  # instantiations homed in one CGU; the transitive copy closure is almost
+  # entirely small upstream-`inlined` glue, which must not spend the
+  # closure budget. Without the exemption the copies die on the budget
+  # and every caller slot keeps the scan an out-of-line call (winnow's
+  # `take_till` in toml_edit).
+  rustc --edition 2021 -O --crate-type rlib --crate-name scanlib tests/repartscan/scanlib.rs -o "$d/libscanlib.rlib" || return 1
+  env -u PLIRON_REPART PLIRON_TRACE=pliron::stats PLIRON_REPART_DUMP=items rustc $BE --edition 2021 -O -C codegen-units=8 --extern scanlib="$d/libscanlib.rlib" tests/repartscan/main.rs -o "$d/repartscan$exe" 2>"$d/repartscan.log" || return 1
+  "$d/repartscan$exe" | diff --strip-trailing-cr - tests/repartscan/expected.out || return 1
+  grep 'repart item ' "$d/repartscan.log" | grep -E 'scan_tokens|scan_delimited' | grep -q 'role=local-copy' || { echo "repartscan: no scan-worker local copy in plan" >&2; return 1; }
+
   (unset PLIRON_REPART; out="$d/aff-link" t_xcgulink) || return 1
 
   # Greedy mode (`PLIRON_REPART=1`) seam check.
