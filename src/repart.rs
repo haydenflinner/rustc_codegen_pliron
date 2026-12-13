@@ -1537,6 +1537,7 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         });
         cands.dedup();
         let closure_budget = cut_limit.saturating_mul(3).max(240);
+        let inl_free = !crate::env_is("PLIRON_REPART_INLFREE", "0");
         for (su, v) in cands {
             let root_item = roots[v].item;
             if slot_present[su].contains(&root_item) {
@@ -1590,7 +1591,26 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                         d.inlined = true;
                         d.linkage = Linkage::Internal;
                         d.visibility = Visibility::Default;
-                        total_batch_size = total_batch_size.saturating_add(d.size_estimate);
+                        // `PLIRON_REPART_INLFREE` (default on, `=0` off): a dep
+                        // rustc's own partition marked `inlined` does not spend
+                        // the closure budget. Upstream already duplicates those
+                        // bodies into every CGU that uses them (and LLVM's
+                        // thin-local LTO re-imports them wherever its inliner
+                        // asks), so copying one here is parity duplication, not
+                        // the unplanned out-of-line root duplication the budget
+                        // bounds. winnow's scan chain is the shape: copying
+                        // `take_till0/1` (24-40 stmts, under every eligibility
+                        // limit) drags in the `offset_for`/`position` closures
+                        // of the three nested stream adapters plus range glue —
+                        // all upstream-`inlined` — and the batch died on the
+                        // budget at the default cut, leaving the byte scan an
+                        // out-of-line call in every parser CGU.
+                        let charge = if inl_free && was_upstream_inlined.contains_key(&need) {
+                            0
+                        } else {
+                            d.size_estimate
+                        };
+                        total_batch_size = total_batch_size.saturating_add(charge);
                         if total_batch_size > closure_budget && roots[v].inline != 2 {
                             ok = false;
                             break;
