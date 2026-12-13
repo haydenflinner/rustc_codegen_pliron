@@ -8,7 +8,13 @@ use std::hint::black_box;
 
 unsafe extern "C" {
     fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32;
+    #[cfg(not(windows))]
     fn bcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32;
+}
+
+#[cfg(windows)]
+unsafe fn bcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
+    unsafe { memcmp(a, b, n) }
 }
 
 macro_rules! cases {
