@@ -145,6 +145,10 @@ pub struct Ranges {
     /// non-self edge arg names the same value (loop-preserving self
     /// edges keep the induction). One pass at construction.
     param_src: FxHashMap<Value, Value>,
+    /// `(block, param index)` → every incoming `(predecessor, arg)`.
+    /// `None` is an edge that does not pass the param (exception edges);
+    /// it poisons proofs about the param.
+    param_incoming: FxHashMap<(Block, usize), Vec<(Block, Option<Value>)>>,
     /// `at()` results per (value, block); unrolled runs re-ask the
     /// same question down the same dominator chain.
     at_memo: FxHashMap<(Value, Block), Range>,
@@ -275,6 +279,8 @@ impl Ranges {
         // function (the `resolve_param` queries would otherwise rescan
         // the layout per block param).
         let mut param_src: FxHashMap<Value, Option<Value>> = FxHashMap::default();
+        let mut param_incoming: FxHashMap<(Block, usize), Vec<(Block, Option<Value>)>> =
+            FxHashMap::default();
         for pb in func.layout.blocks() {
             let Some(t) = func.layout.last_inst(pb) else { continue };
             let data = &func.dfg.insts[t];
@@ -287,11 +293,15 @@ impl Ranges {
                 for (i, &pv) in params.iter().enumerate() {
                     // An edge passing no value for this param poisons it
                     // (exception-table edges bind only the tag operands).
-                    let Some(cranelift_codegen::ir::BlockArg::Value(v)) = bc.args(&func.dfg.value_lists).nth(i) else {
+                    let arg = match bc.args(&func.dfg.value_lists).nth(i) {
+                        Some(cranelift_codegen::ir::BlockArg::Value(v)) => Some(func.dfg.resolve_aliases(v)),
+                        _ => None,
+                    };
+                    param_incoming.entry((db, i)).or_default().push((pb, arg));
+                    let Some(v) = arg else {
                         param_src.insert(pv, None);
                         continue;
                     };
-                    let v = func.dfg.resolve_aliases(v);
                     if v == pv {
                         continue;
                     }
@@ -394,6 +404,7 @@ impl Ranges {
             edge_fact,
             edge_facts_multi,
             param_src,
+            param_incoming,
             at_memo: FxHashMap::default(),
             facts: Default::default(),
         }
@@ -724,6 +735,516 @@ impl Ranges {
                 Some(Range::unsigned(bits, a.ulo.wrapping_mul(b.ulo), hi))
             }
             _ => None,
+        }
+    }
+
+    /// `(base + k)` decomposition for a narrow affine-recurrence proof.
+    fn const_add(&self, func: &Function, v: Value) -> Option<(Value, u64)> {
+        let di = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst()?;
+        let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [x, y],
+        } = func.dfg.insts[di]
+        else {
+            return None;
+        };
+        let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+        if let Some(k) = iconst(func, y) {
+            (k >= 0).then_some((x, k as u64))
+        } else {
+            iconst(func, x).and_then(|k| (k >= 0).then_some((y, k as u64)))
+        }
+    }
+
+    /// Upper bound obvious from the shape of `v` alone, even when `v`'s
+    /// input participates in a data-flow cycle. Unlike `def`, this never
+    /// recursively analyzes the opaque input of a mask/narrow load, so it
+    /// cannot be poisoned by the cyclic query that needs it.
+    fn inherent_ub(&self, func: &Function, v: Value, depth: u32) -> Option<u64> {
+        if depth == 0 {
+            return None;
+        }
+        let v = func.dfg.resolve_aliases(v);
+        if let Some(k) = iconst(func, v) {
+            return (k >= 0).then_some(k as u64);
+        }
+        match func.dfg.value_def(v) {
+            ValueDef::Result(i, _) => match func.dfg.insts[i] {
+                InstructionData::Binary {
+                    opcode: Opcode::Band,
+                    args: [x, y],
+                } => {
+                    let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+                    if let Some(k) = iconst(func, y) {
+                        return (k >= 0).then_some(k as u64);
+                    }
+                    if let Some(k) = iconst(func, x) {
+                        return (k >= 0).then_some(k as u64);
+                    }
+                    let a = self.inherent_ub(func, x, depth - 1);
+                    let b = self.inherent_ub(func, y, depth - 1);
+                    match (a, b) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                }
+                InstructionData::Binary {
+                    opcode: Opcode::Umin,
+                    args: [x, y],
+                } => {
+                    let a = self.inherent_ub(func, x, depth - 1)?;
+                    let b = self.inherent_ub(func, y, depth - 1)?;
+                    Some(a.min(b))
+                }
+                InstructionData::Unary {
+                    opcode: Opcode::Uextend,
+                    arg,
+                } => width(func.dfg.value_type(func.dfg.resolve_aliases(arg))).map(umask),
+                InstructionData::Load { opcode, .. } => match opcode {
+                    Opcode::Uload8 => Some(0xff),
+                    Opcode::Uload16 => Some(0xffff),
+                    Opcode::Uload32 => Some(0xffff_ffff),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Bounded affine difference for a counted loop parameter `q` whose
+    /// initial value is `base + off` and whose backedge adds `step`.
+    /// Returns `off + step·trip_ub`. The trip bound comes from a
+    /// sibling zero-based `+1` counter whose increment is compared
+    /// signed-less-than a bounded limit on the backedge. This is the
+    /// standard byte-chunk matching loop shape; every equality is an
+    /// exact machine equality because callers use the result only when
+    /// the total stays far below the word width.
+    fn counted_diff_ub(
+        &mut self,
+        func: &Function,
+        dt: &DominatorTree,
+        q: Value,
+        baseq: Value,
+        at: Block,
+    ) -> Option<u128> {
+        let q = func.dfg.resolve_aliases(q);
+        let baseq = func.dfg.resolve_aliases(baseq);
+        let ValueDef::Param(h, qidx) = func.dfg.value_def(q) else {
+            return None;
+        };
+        let edges = self.param_incoming.get(&(h, qidx))?.clone();
+        if edges.len() != 2 {
+            return None;
+        }
+        // Find the backedge `q + step` and the initial edge.
+        let mut init = None;
+        let mut back = None;
+        for (pred, arg) in edges {
+            let arg = func.dfg.resolve_aliases(arg?);
+            if let Some(ai) = func.dfg.value_def(arg).inst()
+                && let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    args: [x, y],
+                } = func.dfg.insts[ai]
+            {
+                let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+                let step = if x == q {
+                    iconst(func, y)
+                } else if y == q {
+                    iconst(func, x)
+                } else {
+                    None
+                };
+                if let Some(step) = step.filter(|&k| k > 0) {
+                    back = Some((pred, step as u64));
+                    continue;
+                }
+            }
+            init = Some((pred, arg));
+        }
+        let (Some((_, initv)), Some((bp, step))) = (init, back) else {
+            return None;
+        };
+        // The initial value must literally be `baseq + off`, and `baseq`
+        // itself must be fixed for the duration of the loop. A value
+        // computed in a strictly dominating block is invariant across every
+        // iteration; without this, a recomputed or loop-carried "base"
+        // would invalidate the affine difference.
+        let (ibase, off) = self.const_add(func, initv)?;
+        if func.dfg.resolve_aliases(ibase) != baseq {
+            return None;
+        };
+        let base_fixed = match func.dfg.value_def(baseq) {
+            ValueDef::Result(i, _) => func
+                .layout
+                .inst_block(i)
+                .is_some_and(|db| db != h && dt.dominates(db, h, &func.layout)),
+            ValueDef::Param(db, _) => db != h && dt.dominates(db, h, &func.layout),
+            ValueDef::Union(..) => false,
+        };
+        if !base_fixed {
+            return None;
+        }
+        // Find the sibling counter increment tested by the backedge
+        // branch: `brif (counter + 1) <s limit, header, exit`.
+        let ti = func.layout.last_inst(bp)?;
+        let InstructionData::Brif {
+            arg: cond, blocks, ..
+        } = func.dfg.insts[ti]
+        else {
+            return None;
+        };
+        let d0 = blocks[0].block(&func.dfg.value_lists);
+        let d1 = blocks[1].block(&func.dfg.value_lists);
+        let arm = if d0 == h && d1 != h {
+            true
+        } else if d1 == h && d0 != h {
+            false
+        } else {
+            return None;
+        };
+        let ci = func.dfg.value_def(func.dfg.resolve_aliases(cond)).inst()?;
+        let InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            cond: cc0,
+            args: [cx, cy],
+        } = func.dfg.insts[ci]
+        else {
+            return None;
+        };
+        let cc = if arm { cc0 } else { cc0.complement() };
+        if cc != IntCC::SignedLessThan {
+            return None;
+        }
+        let nextc = func.dfg.resolve_aliases(cx);
+        let limit = func.dfg.resolve_aliases(cy);
+        let (cp, one) = self.const_add(func, nextc)?;
+        if one != 1 {
+            return None;
+        }
+        let cp = func.dfg.resolve_aliases(cp);
+        let ValueDef::Param(ch, cidx) = func.dfg.value_def(cp) else {
+            return None;
+        };
+        if ch != h {
+            return None;
+        }
+        // Same backedge, and the counter's other input is zero.
+        let cedges = self.param_incoming.get(&(h, cidx))?.clone();
+        let mut ok0 = false;
+        let mut okback = false;
+        for (pred, arg) in cedges {
+            let arg = func.dfg.resolve_aliases(arg?);
+            if pred == bp {
+                okback = arg == nextc;
+            } else {
+                ok0 = iconst(func, arg) == Some(0);
+            }
+        }
+        if !ok0 || !okback {
+            return None;
+        }
+        let mut lr = self.at(func, dt, limit, bp);
+        if lr.is_full()
+            && let Some(u) = self.inherent_ub(func, limit, 8)
+        {
+            lr = Range::unsigned(lr.bits, 0, u);
+        }
+        if lr.slo < 0 || lr.uhi == 0 {
+            return None;
+        }
+        // `base` too must be small enough that every affine machine add
+        // is the integer add (the caller additionally caps the total).
+        // Use a cycle-independent shape bound: the base is commonly a
+        // masked position whose input is itself part of the loop cycle.
+        let Some(base_ub) = self.inherent_ub(func, baseq, 8) else {
+            return None;
+        };
+        let diff = u128::from(off) + u128::from(step) * u128::from(lr.uhi);
+        let qbits = width(func.dfg.value_type(q)).unwrap_or(64);
+        let wrap_cap = if qbits >= 64 {
+            1u128 << 63
+        } else {
+            1u128 << qbits
+        };
+        if u128::from(base_ub) + diff >= wrap_cap {
+            return None;
+        }
+        Some(diff)
+    }
+
+    /// A small nonnegative machine integer upper bound, used only for
+    /// proving that wide-to-narrow reduction cannot turn nonzero into
+    /// zero. This deliberately handles just transparent arithmetic and
+    /// the counted affine difference above; unknown remains unknown.
+    fn small_ub(
+        &mut self,
+        func: &Function,
+        dt: &DominatorTree,
+        v: Value,
+        at: Block,
+        depth: u32,
+    ) -> Option<u128> {
+        if depth == 0 {
+            return None;
+        }
+        let v = func.dfg.resolve_aliases(v);
+        if let Some(k) = iconst(func, v) {
+            return (k >= 0).then_some(k as u128);
+        }
+        let r = self.at(func, dt, v, at);
+        if r.slo >= 0 && r.uhi < (1u64 << 32) {
+            return Some(u128::from(r.uhi));
+        }
+        let di = func.dfg.value_def(v).inst()?;
+        match func.dfg.insts[di] {
+            InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args: [x, y],
+            } => {
+                let a = self.small_ub(func, dt, x, at, depth - 1)?;
+                let b = self.small_ub(func, dt, y, at, depth - 1)?;
+                let s = a.checked_add(b)?;
+                let bits = width(func.dfg.value_type(v)).unwrap_or(64);
+                let cap = if bits >= 64 { 1u128 << 63 } else { 1u128 << bits };
+                (s < cap).then_some(s)
+            }
+            InstructionData::Binary {
+                opcode: Opcode::Isub,
+                args: [x, y],
+            } => self.counted_diff_ub(func, dt, x, y, at),
+            InstructionData::Binary {
+                opcode: Opcode::Band,
+                args: [x, y],
+            } => {
+                // A mask is small even when its input is opaque or part
+                // of a cycle.
+                let k = iconst(func, x).or_else(|| iconst(func, y))?;
+                (k >= 0).then_some((k as u128).min(u128::from(u64::MAX)))
+            }
+            InstructionData::Binary {
+                opcode: Opcode::Ushr,
+                args: [x, y],
+            } => {
+                let a = self.small_ub(func, dt, x, at, depth - 1)?;
+                let k = iconst(func, y)?;
+                // Any right shift only decreases an unsigned value. Use
+                // the tighter bound for an in-range constant, but never
+                // assume oversized/masked counts shift by more than they
+                // do in the target semantics.
+                let bits = width(func.dfg.value_type(v)).unwrap_or(64);
+                if k < 0 {
+                    None
+                } else if (k as u64) < u64::from(bits) {
+                    Some(a >> k)
+                } else {
+                    Some(a)
+                }
+            }
+            InstructionData::Unary {
+                opcode: Opcode::Ctz | Opcode::Clz | Opcode::Popcnt,
+                ..
+            } => width(func.dfg.value_type(v)).map(u128::from),
+            _ => None,
+        }
+    }
+
+    /// `pred` taking the edge to `dest` makes `v` nonzero, when the
+    /// terminator is a `brif` whose taken compare arm implies it.
+    /// Facts that already hold inside `pred` are the caller's job (`at`);
+    /// this covers only the outcome of the edge itself.
+    fn edge_nonzero_fact(&self, func: &Function, pred: Block, dest: Block, v: Value) -> bool {
+        let Some(t) = func.layout.last_inst(pred) else {
+            return false;
+        };
+        let InstructionData::Brif { arg: c, blocks, .. } = func.dfg.insts[t] else {
+            return false;
+        };
+        let d0 = blocks[0].block(&func.dfg.value_lists);
+        let d1 = blocks[1].block(&func.dfg.value_lists);
+        let arm = if d0 == dest && d1 != dest {
+            true
+        } else if d1 == dest && d0 != dest {
+            false
+        } else {
+            return false;
+        };
+        let c = func.dfg.resolve_aliases(c);
+        let v = func.dfg.resolve_aliases(v);
+        // `brif x` tests x != 0 directly.
+        if c == v && arm {
+            return true;
+        }
+        let Some(ci) = func.dfg.value_def(c).inst() else {
+            return false;
+        };
+        let InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            cond,
+            args,
+        } = func.dfg.insts[ci]
+        else {
+            return false;
+        };
+        let cc = if arm { cond } else { cond.complement() };
+        let (a, b) = (
+            func.dfg.resolve_aliases(args[0]),
+            func.dfg.resolve_aliases(args[1]),
+        );
+        // After complementing for the taken arm these forms all imply
+        // nonzero: `x != 0`, `x >u 0`, `x >s 0`, `x >=u 1`, `x >=s 1`
+        // (and the same comparisons written with the constant first).
+        let zero_first = iconst(func, a) == Some(0);
+        let zero_second = iconst(func, b) == Some(0);
+        let one_first = iconst(func, a) == Some(1);
+        let one_second = iconst(func, b) == Some(1);
+        (a == v
+            && zero_second
+            && matches!(
+                cc,
+                IntCC::NotEqual | IntCC::UnsignedGreaterThan | IntCC::SignedGreaterThan
+            ))
+            || (b == v
+                && zero_first
+                && matches!(
+                    cc,
+                    IntCC::NotEqual | IntCC::UnsignedLessThan | IntCC::SignedLessThan
+                ))
+            || (a == v
+                && one_second
+                && matches!(
+                    cc,
+                    IntCC::UnsignedGreaterThanOrEqual | IntCC::SignedGreaterThanOrEqual
+                ))
+            || (b == v
+                && one_first
+                && matches!(
+                    cc,
+                    IntCC::UnsignedLessThanOrEqual | IntCC::SignedLessThanOrEqual
+                ))
+    }
+
+    /// Is `v` provably nonzero at entry to `at`? This is a proof search,
+    /// not merely the interval answer: it follows zero-preserving
+    /// operations, treats loop self-edges as induction hypotheses, and
+    /// uses edge compare outcomes. Every recursion is depth-bounded and
+    /// cycle-cut; failure is always conservative.
+    pub fn nonzero_at(&mut self, func: &Function, dt: &DominatorTree, v: Value, at: Block) -> bool {
+        let mut active = FxHashSet::default();
+        self.nonzero_rec(func, dt, v, at, &mut active, 10)
+    }
+
+    fn nonzero_rec(
+        &mut self,
+        func: &Function,
+        dt: &DominatorTree,
+        v: Value,
+        at: Block,
+        active: &mut FxHashSet<(Value, Block)>,
+        depth: u32,
+    ) -> bool {
+        if depth == 0 || !func.dfg.value_is_valid(v) {
+            return false;
+        }
+        let v = func.dfg.resolve_aliases(v);
+        if iconst(func, v).is_some_and(|k| k != 0) {
+            return true;
+        }
+        if !active.insert((v, at)) {
+            return false;
+        }
+        let out = self.nonzero_rec_inner(func, dt, v, at, active, depth);
+        active.remove(&(v, at));
+        out
+    }
+
+    fn nonzero_rec_inner(
+        &mut self,
+        func: &Function,
+        dt: &DominatorTree,
+        v: Value,
+        at: Block,
+        active: &mut FxHashSet<(Value, Block)>,
+        depth: u32,
+    ) -> bool {
+        if self.at(func, dt, v, at).ulo >= 1 {
+            return true;
+        }
+        match func.dfg.value_def(v) {
+            ValueDef::Param(b, idx) => {
+                let Some(edges) = self.param_incoming.get(&(b, idx)).cloned() else {
+                    return false;
+                };
+                // Loop induction: an edge passing the param to itself is
+                // nonzero whenever the param already was. Every non-self
+                // incoming value still needs a proof at the end of its
+                // own predecessor (including that edge's compare outcome).
+                let mut nonself = false;
+                for (pred, arg) in edges {
+                    let Some(arg) = arg else { return false };
+                    let arg = func.dfg.resolve_aliases(arg);
+                    if arg == v {
+                        continue;
+                    }
+                    nonself = true;
+                    if !self.nonzero_rec(func, dt, arg, pred, active, depth - 1)
+                        && !self.edge_nonzero_fact(func, pred, b, arg)
+                    {
+                        return false;
+                    }
+                }
+                nonself
+            }
+            ValueDef::Result(i, _) => match func.dfg.insts[i] {
+                InstructionData::Unary {
+                    opcode: Opcode::Uextend | Opcode::Sextend,
+                    arg,
+                } => self.nonzero_rec(func, dt, arg, at, active, depth - 1),
+                InstructionData::Unary {
+                    opcode: Opcode::Ireduce,
+                    arg,
+                } => {
+                    if !self.nonzero_rec(func, dt, arg, at, active, depth - 1) {
+                        return false;
+                    }
+                    // Truncation preserves nonzero when the source value
+                    // is representable in the destination width, either as
+                    // an unsigned or as a two's-complement signed value.
+                    let tb = width(func.dfg.value_type(v)).unwrap_or(0);
+                    if tb == 0 {
+                        return false;
+                    }
+                    let r = self.at(func, dt, arg, at);
+                    r.uhi <= umask(tb)
+                        || (r.slo >= smin(tb) && r.shi <= smax(tb))
+                        || self
+                            .small_ub(func, dt, arg, at, 8)
+                            .is_some_and(|u| u <= u128::from(umask(tb)))
+                }
+                InstructionData::Binary { opcode, args } => match opcode {
+                    Opcode::Umax | Opcode::Bor => {
+                        self.nonzero_rec(func, dt, args[0], at, active, depth - 1)
+                            || self.nonzero_rec(func, dt, args[1], at, active, depth - 1)
+                    }
+                    Opcode::Umin => {
+                        self.nonzero_rec(func, dt, args[0], at, active, depth - 1)
+                            && self.nonzero_rec(func, dt, args[1], at, active, depth - 1)
+                    }
+                    _ => false,
+                },
+                InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [_, x, y],
+                } => {
+                    self.nonzero_rec(func, dt, x, at, active, depth - 1)
+                        && self.nonzero_rec(func, dt, y, at, active, depth - 1)
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 

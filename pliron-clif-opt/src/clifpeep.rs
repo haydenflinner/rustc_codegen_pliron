@@ -2009,6 +2009,251 @@ pub(crate) fn lin_flat(
     Some((terms, koff, consumed))
 }
 
+/// Definition-local proof that an integer value cannot be zero. This is
+/// intentionally shallow: it exists for arithmetic identities that need a
+/// no-wrap fact, not as a second range analysis.
+fn nonzero_def(func: &Function, v: Value, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let v = func.dfg.resolve_aliases(v);
+    if iconst(func, v).is_some_and(|k| k != 0) {
+        return true;
+    }
+    let Some(d) = func.dfg.value_def(v).inst() else {
+        return false;
+    };
+    match func.dfg.insts[d] {
+        InstructionData::Binary { opcode, args } => match opcode {
+            // max_u(x, 1) and x | 1 are nonzero no matter what x is.
+            Opcode::Umax | Opcode::Bor => {
+                nonzero_def(func, args[0], depth - 1) || nonzero_def(func, args[1], depth - 1)
+            }
+            // min_u(x, y) is nonzero only when both inputs are. (band is
+            // not here: nonzero operands can have disjoint bits.)
+            Opcode::Umin => {
+                nonzero_def(func, args[0], depth - 1) && nonzero_def(func, args[1], depth - 1)
+            }
+            _ => false,
+        },
+        InstructionData::Unary {
+            opcode: Opcode::Uextend | Opcode::Sextend,
+            arg,
+        } => nonzero_def(func, arg, depth - 1),
+        InstructionData::Ternary {
+            opcode: Opcode::Select,
+            args: [c, x, y],
+        } => {
+            // The obvious proof: both arms nonzero. Also recognize the
+            // clamp shape `select (x != 0), x, K` / `select (x >u 0), x, K`
+            // with nonzero K: the variable arm is selected only under the
+            // compare that proves it nonzero. This is what `max(x, 1)`
+            // looks like before min/max canonicalization.
+            if nonzero_def(func, x, depth - 1) && nonzero_def(func, y, depth - 1) {
+                return true;
+            }
+            let implies_nonzero = |c: Value, x: Value| {
+                let c = func.dfg.resolve_aliases(c);
+                let x = func.dfg.resolve_aliases(x);
+                let Some(ci) = func.dfg.value_def(c).inst() else {
+                    return false;
+                };
+                let InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond,
+                    args,
+                } = func.dfg.insts[ci]
+                else {
+                    return false;
+                };
+                let (a, b) = (
+                    func.dfg.resolve_aliases(args[0]),
+                    func.dfg.resolve_aliases(args[1]),
+                );
+                let zero_a = iconst(func, a) == Some(0);
+                let zero_b = iconst(func, b) == Some(0);
+                (a == x
+                    && zero_b
+                    && matches!(
+                        cond,
+                        IntCC::NotEqual | IntCC::UnsignedGreaterThan | IntCC::SignedGreaterThan
+                    ))
+                    || (b == x
+                        && zero_a
+                        && matches!(
+                            cond,
+                            IntCC::NotEqual | IntCC::UnsignedLessThan | IntCC::SignedLessThan
+                        ))
+                    || (a == x
+                        && iconst(func, b) == Some(1)
+                        && matches!(
+                            cond,
+                            IntCC::UnsignedGreaterThanOrEqual | IntCC::SignedGreaterThanOrEqual
+                        ))
+            };
+            let false_implies_nonzero = |c: Value, x: Value| {
+                let c = func.dfg.resolve_aliases(c);
+                let x = func.dfg.resolve_aliases(x);
+                let Some(ci) = func.dfg.value_def(c).inst() else {
+                    return false;
+                };
+                let InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond,
+                    args,
+                } = func.dfg.insts[ci]
+                else {
+                    return false;
+                };
+                let (a, b) = (
+                    func.dfg.resolve_aliases(args[0]),
+                    func.dfg.resolve_aliases(args[1]),
+                );
+                (a == x
+                    && iconst(func, b) == Some(0)
+                    && matches!(
+                        cond,
+                        IntCC::Equal
+                            | IntCC::UnsignedLessThanOrEqual
+                            | IntCC::SignedLessThanOrEqual
+                    ))
+                    || (a == x && iconst(func, b) == Some(1) && cond == IntCC::UnsignedLessThan)
+                    || (b == x
+                        && iconst(func, a) == Some(0)
+                        && matches!(
+                            cond,
+                            IntCC::Equal
+                                | IntCC::UnsignedGreaterThanOrEqual
+                                | IntCC::SignedGreaterThanOrEqual
+                        ))
+                    || (b == x && iconst(func, a) == Some(1) && cond == IntCC::UnsignedGreaterThan)
+            };
+            (nonzero_def(func, y, depth - 1) && implies_nonzero(c, x))
+                || (nonzero_def(func, x, depth - 1) && false_implies_nonzero(c, y))
+        }
+        _ => false,
+    }
+}
+
+/// Cheap whole-function gate for the range-backed form of `icmpoff`:
+/// an unsigned compare of a constant with a syntactic `x ± const`
+/// (the exact ±1 check happens in the rewrite itself).
+fn icmpoff_candidate(func: &Function, inst: Inst) -> bool {
+    let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args } = func.dfg.insts[inst] else {
+        return false;
+    };
+    if !matches!(
+        cond,
+        IntCC::UnsignedLessThan
+            | IntCC::UnsignedLessThanOrEqual
+            | IntCC::UnsignedGreaterThan
+            | IntCC::UnsignedGreaterThanOrEqual
+    ) {
+        return false;
+    }
+    let const_on_left = iconst(func, args[0]).is_some();
+    let (x, k) = if const_on_left { (args[1], args[0]) } else { (args[0], args[1]) };
+    if iconst(func, k).is_none() {
+        return false;
+    }
+    let x = func.dfg.resolve_aliases(x);
+    let Some(d) = func.dfg.value_def(x).inst() else { return false };
+    matches!(
+        func.dfg.insts[d],
+        InstructionData::Binary { opcode: Opcode::Isub | Opcode::Iadd, .. }
+    )
+}
+
+/// `icmp unsigned-cc (x - 1), K` → `icmp cc x, K + 1` when `x` is
+/// provably nonzero. The subtraction cannot then wrap, so unsigned order
+/// is preserved exactly. Besides removing the decrement, this shortens
+/// the live range of values rustc materializes only for a boundary test
+/// (miniz_oxide's probe loop carried `match_len - 1` solely for
+/// `match_len - 1 >= MAX_MATCH_LEN`).
+fn icmpoff(
+    pos: &mut FuncCursor,
+    inst: Inst,
+    cc: IntCC,
+    args: [Value; 2],
+    ranges: Option<(
+        &ControlFlowGraph,
+        &DominatorTree,
+        &mut crate::ranges::Ranges,
+    )>,
+) -> bool {
+    if !matches!(
+        cc,
+        IntCC::UnsignedLessThan
+            | IntCC::UnsignedLessThanOrEqual
+            | IntCC::UnsignedGreaterThan
+            | IntCC::UnsignedGreaterThanOrEqual
+    ) {
+        return false;
+    }
+    let (cc, xv, kv) = if iconst(pos.func, args[0]).is_some() {
+        (cc.swap_args(), args[1], args[0])
+    } else {
+        (cc, args[0], args[1])
+    };
+    let Some(k) = iconst(pos.func, kv) else {
+        return false;
+    };
+    let ty = pos.func.dfg.value_type(xv);
+    if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+        return false;
+    }
+    let bits = ty.bits();
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let ku = (k as u64) & mask;
+    // `K + 1` must stay representable; the wrapped constant is not the
+    // same unbounded-integer bound.
+    if ku == mask {
+        return false;
+    }
+    let x = pos.func.dfg.resolve_aliases(xv);
+    let Some(xi) = pos.func.dfg.value_def(x).inst() else {
+        return false;
+    };
+    let base = match pos.func.dfg.insts[xi] {
+        InstructionData::Binary {
+            opcode: Opcode::Isub,
+            args: [a, b],
+        } => (iconst(pos.func, b) == Some(1)).then(|| pos.func.dfg.resolve_aliases(a)),
+        InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [a, b],
+        } => {
+            let one_side = |v: Value, other: Value| {
+                iconst(pos.func, v).and_then(|k| {
+                    let sk = sext((k as u64) & mask, bits);
+                    (sk == -1).then_some(pos.func.dfg.resolve_aliases(other))
+                })
+            };
+            one_side(b, a).or_else(|| one_side(a, b))
+        }
+        _ => None,
+    };
+    let Some(base) = base else { return false };
+    let nonzero = nonzero_def(pos.func, base, 8)
+        || ranges.is_some_and(|(cfg, dt, rs)| {
+            let _ = cfg;
+            pos.func
+                .layout
+                .inst_block(inst)
+                .is_some_and(|b| rs.nonzero_at(pos.func, dt, base, b))
+        });
+    if !nonzero {
+        return false;
+    }
+    let nk = pos.ins().iconst(ty, (ku + 1) as i64);
+    pos.func.replace(inst).icmp(cc, base, nk);
+    true
+}
+
 /// `icmp {eq,ne} X, C` where `X` is an `iadd`/`isub`/`ineg`/`imul -1`
 /// tree — `x + k != C` → `x != C - k`, `a - b != 0` → `a != b`, and the
 /// `len - (-ptr) - d - 1 != 0` chains rustc's parse/decode loops build
@@ -7966,6 +8211,7 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
     // what the egraph missed.
     let migrated = !pliron_cfg::env_is("PLIRON_EGRAPH_MIGRATE", "0");
     let icmpk_on = crate::pass_enabled("PLIRON_ICMPK") && !migrated;
+    let icmpoff_on = crate::pass_enabled("PLIRON_ICMPK");
     let icmpred_on = crate::pass_enabled("PLIRON_ICMPRED");
     let addnorm_on = crate::pass_enabled("PLIRON_ADDNORM") && !migrated;
     let symsub = pliron_cfg::env_is("PLIRON_SYMSUB", "1");
@@ -8422,6 +8668,10 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
                 // i8/i16 compares pay `&mask` norms at emission the
                 // wider source already proved away.
                 if icmpred_on && icmpred(&mut pos, inst, cond, args) {
+                    n += 1;
+                    continue;
+                }
+                if icmpoff_on && icmpoff(&mut pos, inst, cond, args, None) {
                     n += 1;
                     continue;
                 }
@@ -11094,6 +11344,22 @@ fn post_sweep(func: &mut Function, x64: bool) -> usize {
         return n;
     }
     let mut reuse = None;
+    // The decrement boundary idiom often sits on a loop-carried clamp
+    // (miniz_oxide's `match_len`): a definition-local nonzero proof cannot
+    // see through the loop param, but the range edge facts can use the
+    // incoming clamp and guard edges. Build them only when the syntactic
+    // shape exists at all.
+    let want_ranges = func
+        .layout
+        .blocks()
+        .flat_map(|b| func.layout.block_insts(b))
+        .any(|i| icmpoff_candidate(func, i));
+    let mut range_ctx = want_ranges.then(|| {
+        let cfg = ControlFlowGraph::with_function(func);
+        let dt = DominatorTree::with_function(func, &cfg);
+        let rs = crate::ranges::Ranges::new(func, &cfg);
+        (cfg, dt, rs)
+    });
     let mut pos = FuncCursor::new(func);
     while pos.next_block().is_some() {
         while let Some(inst) = pos.next_inst() {
@@ -11108,6 +11374,18 @@ fn post_sweep(func: &mut Function, x64: bool) -> usize {
                         continue;
                     }
                     if icmpred_on && icmpred(&mut pos, inst, cond, args) {
+                        n += 1;
+                        continue;
+                    }
+                    if icmpk_on
+                        && icmpoff(
+                            &mut pos,
+                            inst,
+                            cond,
+                            args,
+                            range_ctx.as_mut().map(|(cfg, dt, rs)| (&*cfg, &*dt, rs)),
+                        )
+                    {
                         n += 1;
                         continue;
                     }
