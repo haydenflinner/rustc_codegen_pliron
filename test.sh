@@ -1034,6 +1034,15 @@ t_repart() {
   dupbind=$("$llvmnm" -A --defined-only "$d/aff-obj"/*.o 2>/dev/null | awk '$3 ~ /^[A-Z]$/ && $3 !~ /^[WU]$/ && $4 !~ /^_+pliron_/ {print $4}' | sort | uniq -d)
   [[ -z "$dupbind" ]] || { echo "repart(affinity): duplicate strong object binding: $dupbind" >&2; return 1; }
   env -u PLIRON_REPART rustc $BE --edition 2021 -O -C codegen-units=8 tests/sroa/main.rs -o "$d/sroa-aff$exe" && "$d/sroa-aff$exe" >/dev/null || return 1
+  env -u PLIRON_REPART PLIRON_TRACE=pliron::stats PLIRON_REPART_DUMP=items rustc $BE --edition 2021 -O -C codegen-units=8 tests/repartcopy/main.rs -o "$d/repartcopy$exe" 2>"$d/repartcopy.log" || return 1
+  [[ "$("$d/repartcopy$exe")" == "411" ]] || { echo "repartcopy: bad output" >&2; return 1; }
+  local slots s missing=0
+  slots=$(grep 'repart item ' "$d/repartcopy.log" | grep '25swap_nonoverlapping_bytes ' | grep 'role=local-copy' | sed 's/.*slot=\([^ ]*\).*/\1/' | sort -u)
+  [[ -n "$slots" ]] || { echo "repartcopy: no byte-swap local copy in plan" >&2; return 1; }
+  for s in $slots; do
+    grep 'repart item ' "$d/repartcopy.log" | grep -F "slot=$s" | grep -q 'swap_nonoverlapping_chunksKj8' || missing=1
+  done
+  [[ "$missing" -eq 0 ]] || { echo "repartcopy: byte-swap copy missing chunk body" >&2; return 1; }
   (unset PLIRON_REPART; out="$d/aff-link" t_xcgulink) || return 1
 
   # Greedy mode (`PLIRON_REPART=1`) seam check.

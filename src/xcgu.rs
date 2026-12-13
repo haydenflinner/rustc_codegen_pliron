@@ -18,6 +18,10 @@ fn copyable<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, limit: usize) -> bool
     copyable_as(tcx, inst, limit, None)
 }
 
+pub(crate) fn profitable_copy<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
+    copyable(tcx, inst, size_limit(tcx))
+}
+
 /// [`copyable`], with the symbol the profile knows `inst` by when that
 /// is not its symbol in this crate (a dependency's function this crate
 /// instantiates for itself, `devirt::Targets::dep_copy`).
@@ -221,6 +225,10 @@ pub(crate) fn needs_body<'tcx>(tcx: TyCtxt<'tcx>, m: &MonoItem<'tcx>) -> bool {
                         | rustc_span::sym::rotate_right
                         | rustc_span::sym::unchecked_funnel_shl
                         | rustc_span::sym::unchecked_funnel_shr
+                        | rustc_span::sym::copy
+                        | rustc_span::sym::copy_nonoverlapping
+                        | rustc_span::sym::write_bytes
+                        | rustc_span::sym::compare_bytes
                 )
             ))),
         InstanceKind::Shim(_) => true,
