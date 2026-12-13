@@ -185,6 +185,292 @@ fn sconst(func: &Function, v: Value) -> Option<i64> {
     Some(sext(imm.bits() as u64, w))
 }
 
+/// `i` is a signed-overflow-checked add whose overflow arm cannot
+/// continue: the flag branches immediately to a trap (possibly through
+/// empty forwarding blocks). The sum result itself is wrapping in CLIF;
+/// this control-flow shape is what makes it a monotone signed recurrence.
+fn checked_sadd(func: &Function, i: Inst) -> bool {
+    let InstructionData::Binary {
+        opcode: Opcode::SaddOverflow,
+        ..
+    } = func.dfg.insts[i]
+    else {
+        return false;
+    };
+    let res = func.dfg.inst_results(i);
+    if res.len() != 2 {
+        return false;
+    }
+    let flag = func.dfg.resolve_aliases(res[1]);
+    let Some(db) = func.layout.inst_block(i) else {
+        return false;
+    };
+    func.layout.block_insts(db).any(|bi| {
+        let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[bi] else {
+            return false;
+        };
+        if func.dfg.resolve_aliases(arg) != flag {
+            return false;
+        }
+        let mut ovf = blocks[0].block(&func.dfg.value_lists);
+        for _ in 0..4 {
+            let Some(t) = func.layout.last_inst(ovf) else {
+                return false;
+            };
+            if func.dfg.insts[t].opcode() == Opcode::Trap {
+                return true;
+            }
+            match func.dfg.insts[t] {
+                InstructionData::Jump { destination, .. } => {
+                    ovf = destination.block(&func.dfg.value_lists);
+                }
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
+/// `v` as `h[param] + offset`, following relay block params inside one
+/// loop. Unlike a plain dataflow scan this understands the rotated shape
+/// where the increment is computed in the body, carried through the
+/// latch header, and passed back to the loop header. Arithmetic is
+/// accepted only through checked-overflow adds whose overflow path traps.
+fn checked_rec_expr(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    h: Block,
+    inset: &FxHashSet<Block>,
+    v: Value,
+    depth: usize,
+) -> Option<(usize, i64)> {
+    if depth == 0 {
+        return None;
+    }
+    let v = func.dfg.resolve_aliases(v);
+    match func.dfg.value_def(v) {
+        ValueDef::Param(b, pi) if b == h => Some((pi, 0)),
+        ValueDef::Param(b, m) if inset.contains(&b) => {
+            let mut out = None;
+            for p in cfg.pred_iter(b) {
+                if !inset.contains(&p.block) {
+                    continue;
+                }
+                for bc in func.dfg.insts[p.inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    if bc.block(&func.dfg.value_lists) != b {
+                        continue;
+                    }
+                    let Some(BlockArg::Value(a)) = bc.args(&func.dfg.value_lists).nth(m) else {
+                        return None;
+                    };
+                    let e = checked_rec_expr(func, cfg, h, inset, a, depth - 1)?;
+                    if out.is_some_and(|o| o != e) {
+                        return None;
+                    }
+                    out = Some(e);
+                }
+            }
+            out
+        }
+        ValueDef::Result(i, _) => {
+            if !checked_sadd(func, i) {
+                return None;
+            }
+            let InstructionData::Binary { args, .. } = func.dfg.insts[i] else {
+                return None;
+            };
+            for (x, c) in [(args[0], args[1]), (args[1], args[0])] {
+                if let Some(s) = sconst(func, c)
+                    && let Some((k, d)) = checked_rec_expr(func, cfg, h, inset, x, depth - 1)
+                {
+                    return Some((k, d + s));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Values confined to the nonnegative signed half by a monotone checked
+/// recurrence. The seed is a natural-loop header parameter whose outside
+/// entries are nonnegative constants and whose back-edges all increment
+/// that same parameter by a positive constant through trapping
+/// `sadd_overflow` sequences. A small forward propagation then covers
+/// relay params and the incremented values themselves — importantly the
+/// rotated `for _ in 0..3` counter in miniz_oxide's `compress_inner`,
+/// where the compare runs on a latch relay of the header IV. Once such a
+/// value is known nonnegative, its signed compares against nonnegative
+/// constants are exactly the unsigned compares counted-loop unrolling
+/// recognizes.
+fn nonnegative_ivs(func: &Function) -> FxHashSet<Value> {
+    use cranelift_codegen::loop_analysis::LoopAnalysis;
+
+    let cfg = ControlFlowGraph::with_function(func);
+    let dt = DominatorTree::with_function(func, &cfg);
+    let mut la = LoopAnalysis::new();
+    la.compute(func, &cfg, &dt);
+    let mut out = FxHashSet::default();
+
+    // Seed the header params of monotone checked recurrences.
+    for lp in la.loops() {
+        let h = la.loop_header(lp);
+        let inset: FxHashSet<Block> = func
+            .layout
+            .blocks()
+            .filter(|&b| la.is_in_loop(b, lp))
+            .collect();
+        if inset.len() > 64 {
+            continue;
+        }
+        for (pi, &hp) in func.dfg.block_params(h).iter().enumerate() {
+            let ty = func.dfg.value_type(hp);
+            if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                continue;
+            }
+            let mut entries = 0usize;
+            let mut steps = 0usize;
+            let mut ok = true;
+            for pred in cfg.pred_iter(h) {
+                for bc in func.dfg.insts[pred.inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    .iter()
+                    .filter(|bc| bc.block(&func.dfg.value_lists) == h)
+                {
+                    let Some(BlockArg::Value(a)) = bc.args(&func.dfg.value_lists).nth(pi) else {
+                        ok = false;
+                        continue;
+                    };
+                    let a = func.dfg.resolve_aliases(a);
+                    if inset.contains(&pred.block) {
+                        match checked_rec_expr(func, &cfg, h, &inset, a, 8) {
+                            Some((k, s)) if k == pi && s > 0 => steps += 1,
+                            _ => ok = false,
+                        }
+                    } else if sconst(func, a).is_some_and(|k| k >= 0) {
+                        entries += 1;
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if ok && entries > 0 && steps > 0 {
+                out.insert(hp);
+            }
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+
+    // Propagate across checked increments and block params. Cyclic
+    // self-justification cannot start: every seed above has a concrete
+    // nonnegative outside entry, and each propagation uses an already
+    // proven value.
+    for _ in 0..16 {
+        let mut changed = false;
+        for b in func.layout.blocks().collect::<Vec<_>>() {
+            for i in func.layout.block_insts(b).collect::<Vec<_>>() {
+                if !checked_sadd(func, i) {
+                    continue;
+                }
+                let InstructionData::Binary { args, .. } = func.dfg.insts[i] else {
+                    continue;
+                };
+                let good = [(args[0], args[1]), (args[1], args[0])].iter().any(|&(x, c)| {
+                    out.contains(&func.dfg.resolve_aliases(x)) && sconst(func, c).is_some_and(|s| s > 0)
+                });
+                if good {
+                    let r = func.dfg.inst_results(i)[0];
+                    changed |= out.insert(r);
+                }
+            }
+            for (pi, &p) in func.dfg.block_params(b).iter().enumerate() {
+                if out.contains(&p) {
+                    continue;
+                }
+                let mut edges = 0usize;
+                let mut ok = true;
+                for pred in cfg.pred_iter(b) {
+                    for bc in func.dfg.insts[pred.inst]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        .iter()
+                        .filter(|bc| bc.block(&func.dfg.value_lists) == b)
+                    {
+                        let Some(BlockArg::Value(a)) = bc.args(&func.dfg.value_lists).nth(pi) else {
+                            ok = false;
+                            continue;
+                        };
+                        let a = func.dfg.resolve_aliases(a);
+                        if out.contains(&a) || sconst(func, a).is_some_and(|k| k >= 0) {
+                            edges += 1;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+                if ok && edges > 0 {
+                    changed |= out.insert(p);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
+/// Rewrite signed compares of the proven-nonnegative recurrence values
+/// above against positive constants to the equivalent unsigned compares.
+/// Kept separate from the main peephole scan so `loadfwd`'s first,
+/// pre-rotation run can expose counted loops to `bunroll`.
+pub(crate) fn canon_nonneg_iv_compares(func: &mut Function) -> usize {
+    let nn = nonnegative_ivs(func);
+    if nn.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    for b in func.layout.blocks().collect::<Vec<_>>() {
+        for i in func.layout.block_insts(b).collect::<Vec<_>>() {
+            let InstructionData::IntCompare {
+                opcode: Opcode::Icmp,
+                cond,
+                args,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let ucc = match cond {
+                IntCC::SignedLessThan => IntCC::UnsignedLessThan,
+                IntCC::SignedLessThanOrEqual => IntCC::UnsignedLessThanOrEqual,
+                IntCC::SignedGreaterThan => IntCC::UnsignedGreaterThan,
+                IntCC::SignedGreaterThanOrEqual => IntCC::UnsignedGreaterThanOrEqual,
+                _ => continue,
+            };
+            let ty = func.dfg.value_type(args[0]);
+            if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                continue;
+            }
+            let Some(k) = iconst(func, args[1]) else {
+                continue;
+            };
+            let bits = ty.bits();
+            let um = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let k = sext((k as u64) & um, bits);
+            if k > 0 && nn.contains(&func.dfg.resolve_aliases(args[0])) {
+                if let InstructionData::IntCompare { cond: ccp, .. } = &mut func.dfg.insts[i] {
+                    *ccp = ucc;
+                }
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// `v` as `base + k` through `iadd`/`isub` of constants, with every
 /// `symbol_value` of one global as the same base (GVN keeps them apart).
 fn sym_base(func: &Function, v: Value) -> (Result<Value, cranelift_codegen::ir::GlobalValue>, i64) {
@@ -7645,6 +7931,9 @@ pub fn bitcast_pairs(func: &mut Function) -> usize {
 
 pub fn run(func: &mut Function, x64: bool) -> usize {
     let mut n = 0;
+    // Read the checked recurrences before `deflag` rewrites their
+    // overflow instructions; the proof is about the input semantics.
+    let nn_ivs = nonnegative_ivs(func);
     if pliron_cfg::env_is("PLIRON_BITCAST2", "1") {
         n += bitcast_pairs(func);
     }
@@ -8166,6 +8455,28 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
                     // below needs `k` sign-extended to the compare width
                     // (bevy_math rect_union_pt folded `x >s -1` false).
                     let k = sext(ku, bits);
+                    // A monotone overflow-checked loop counter never enters
+                    // the sign half, so its signed test against a positive
+                    // bound is the unsigned test counted-loop unrolling
+                    // recognizes.
+                    if k > 0 && nn_ivs.contains(&pos.func.dfg.resolve_aliases(x)) {
+                        let ucc = match cc {
+                            IntCC::SignedLessThan => Some(IntCC::UnsignedLessThan),
+                            IntCC::SignedLessThanOrEqual => Some(IntCC::UnsignedLessThanOrEqual),
+                            IntCC::SignedGreaterThan => Some(IntCC::UnsignedGreaterThan),
+                            IntCC::SignedGreaterThanOrEqual => Some(IntCC::UnsignedGreaterThanOrEqual),
+                            _ => None,
+                        };
+                        if let Some(ucc) = ucc {
+                            cc = ucc;
+                            if let InstructionData::IntCompare { cond: ccp, .. } =
+                                &mut pos.func.dfg.insts[inst]
+                            {
+                                *ccp = ucc;
+                            }
+                            n += 1;
+                        }
+                    }
                     // `icmp eq/ne (stack_addr ..), 0` → `0`/`1`: a stack
                     // slot's address is never null — hashbrown's
                     // `ctrl.is_null()` empty-table guard on a `&RawTable`
