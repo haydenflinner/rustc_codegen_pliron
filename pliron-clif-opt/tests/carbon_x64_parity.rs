@@ -733,21 +733,19 @@ block3(v16: i64):
 #[test]
 fn cold_join_param_proj_eliminates_per_probe_mask_copies_in_hash_chain() {
     // Mirrors `miniz_oxide::deflate::core::compress_inner`'s unrolled hash-chain
-    // probes: each probe computes `dist = (cur - probe) & 0xffff` and
-    // `masked = probe & 0x7fff`, then branches on match equality to `block3(probe)`
-    // where `probe` is only used in `((ireduce.i32(cur) - ireduce.i32(probe)) & 0xffff)`
-    // and `probe & 0x7fff`. Forwarding `(dist, masked)` kills `probe` at
-    // `probe & 0x7fff` in each probe, avoiding register-preserving `movq` copies.
+    // probes: each probe computes `masked = probe & 0x7fff`, then branches on
+    // match equality to `block3(probe, dist)` where `probe` is only used via
+    // `probe & 0x7fff` across `block3` and its dominated `block8`. Forwarding
+    // precomputed `masked` kills `probe` at `probe & 0x7fff` in each probe and
+    // eliminates the duplicate post-join `0x7fff` masks.
     let (asm, _) = compile_disasm_and_size(
         "x86_64-unknown-linux-gnu",
         false,
         "
 function %hash_probes(i64, i64, i64, i64, i16, i64) -> i64 system_v {
 block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i16, v5: i64):
-    v6 = ireduce.i32 v0
     v7 = iconst.i64 0xffff
     v8 = iconst.i64 0x7fff
-    v9 = iconst.i32 0xffff
     v10 = uload16.i64 notrap v1
     jump block6(v10)
 
@@ -762,7 +760,7 @@ block1:
     v15 = iadd.i64 v2, v14
     v16 = load.i16 notrap v15-1
     v17 = icmp eq v16, v4
-    brif v17, block3(v36), block2
+    brif v17, block3(v36, v12), block2
 
 block2:
     v18 = iadd.i64 v14, v14
@@ -778,7 +776,7 @@ block5:
     v25 = iadd.i64 v2, v24
     v26 = load.i16 notrap v25-1
     v27 = icmp eq v26, v4
-    brif v27, block3(v20), block7
+    brif v27, block3(v20, v22), block7
 
 block7:
     v37 = iadd.i64 v24, v24
@@ -786,17 +784,13 @@ block7:
     v39 = uload16.i64 notrap v38
     brif v39, block6(v39), block4(v24)
 
-block3(v28: i64):
-    v29 = ireduce.i32 v28
-    v30 = isub.i32 v6, v29
-    v31 = band.i32 v30, v9
-    brif v31, block8, block4(v0)
+block3(v28: i64, v31: i64):
+    v29 = band.i64 v28, v8
+    brif v31, block8, block4(v29)
 
 block8:
     v33 = band.i64 v28, v8
-    v40 = band.i32 v30, v9
-    v32 = uextend.i64 v40
-    v34 = iadd.i64 v32, v33
+    v34 = iadd.i64 v31, v33
     return v34
 
 block4(v35: i64):
@@ -904,5 +898,126 @@ block2:
     assert_eq!(
         and_7fff, 1,
         "expected parallel i64 and i32 `0x7fff` ring-buffer masks deduplicated to 1 `and` (got {and_7fff}):\n{asm}"
+    );
+}
+
+#[test]
+fn merge_single_pred_jumps_fuses_trampoline_and_sinks_lhs_load_into_cmp() {
+    // Mirrors `regex_syntax::try_is_word_character`'s unrolled binary search
+    // steps (`block47 -> block123 -> block122 -> block50`): contracting the
+    // single-predecessor `Jump` chain brings `load.i32 notrap v5+8` and its
+    // `icmp ugt` into the same block so x64 `sink_load` emits a single CISC
+    // `cmpl %edx, 8(%rdi, %rsi, 8)` with no standalone `movl` load.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %bsearch_step(i64, i64, i32) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i32):
+    v3 = iconst.i64 3
+    v4 = ishl.i64 v1, v3
+    v5 = iadd.i64 v0, v4
+    v6 = load.i32 notrap v5+8
+    jump block1(v1)
+
+block1(v7: i64):
+    jump block2(v7)
+
+block2(v8: i64):
+    v9 = icmp ugt v6, v2
+    v10 = iconst.i64 1
+    v11 = iadd.i64 v8, v10
+    v12 = select.i64 v9, v8, v11
+    return v12
+}",
+    );
+    assert!(
+        !asm.contains("movl 8("),
+        "expected cross-trampoline load sunk directly into `cmpl` with no `movl 8(...)`:\n{asm}"
+    );
+    assert!(
+        asm.lines().any(|l| l.contains("cmpl") && l.contains("8(%rdi")),
+        "expected `cmpl` with folded SIB memory operand `8(%rdi, %rsi, 8)`:\n{asm}"
+    );
+}
+
+#[test]
+fn affine_const_select_cse_collapses_binary_search_root_selects() {
+    // Mirrors `regex_syntax::try_is_word_character`'s root binary search where
+    // constant folding turns `base = select(c, 0, 398)`, `mid = base + 199`,
+    // and `off = mid << 3` into three separate constant `select`s (`(0, 398)`,
+    // `(199, 597)`, `(1592, 4776)`). Restoring the affine relation collapses
+    // the three root `cmov`s to one and lets `load.i32 notrap v0+3184` sink
+    // directly into `cmpl`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %bsearch_root(i64, i32) -> i64 system_v {
+block0(v0: i64, v1: i32):
+    v2 = load.i32 notrap v0+3184
+    v3 = icmp ugt v2, v1
+    v4 = iconst.i64 0
+    v5 = iconst.i64 398
+    v6 = select.i64 v3, v4, v5
+    v7 = iconst.i64 199
+    v8 = iconst.i64 597
+    v9 = select.i64 v3, v7, v8
+    v10 = iconst.i64 1592
+    v11 = iconst.i64 4776
+    v12 = select.i64 v3, v10, v11
+    v13 = iadd.i64 v0, v12
+    v14 = load.i32 notrap v13+8
+    v15 = icmp ugt v14, v1
+    v16 = select.i64 v15, v6, v9
+    return v16
+}",
+    );
+    let cmov_count = asm.matches("cmov").count();
+    assert_eq!(
+        cmov_count, 2,
+        "expected 3 root constant `cmov`s collapsed to 1 (2 `cmov`s total including step 2, got {cmov_count}):\n{asm}"
+    );
+    assert!(
+        !asm.contains("movl 0xc70(") && !asm.contains("movl 3184("),
+        "expected root `load.i32 notrap v0+3184` sunk into `cmpl` once 3 selects collapse to 1:\n{asm}"
+    );
+}
+
+#[test]
+fn dedup_single_pred_alu_eliminates_remat_sub_in_direct_successor() {
+    // Mirrors `regex_syntax::try_is_word_character`'s ASCII digit check
+    // (`block21 -> block120`): the egraph elaborator rematerializes `v0 + (-48)`
+    // into `block2` even though `block0` is `block2`'s sole predecessor and
+    // computed `v0 + (-48)` right before its terminator.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %ascii_digit_or_mask(i64) -> i64 system_v {
+block0(v0: i64):
+    v1 = iconst.i64 -48
+    v2 = iadd.i64 v0, v1
+    v3 = iconst.i64 10
+    v4 = icmp ult v2, v3
+    brif v4, block1, block2
+
+block1:
+    v5 = iconst.i64 1
+    return v5
+
+block2:
+    v6 = iconst.i64 42
+    v7 = band.i64 v2, v6
+    return v7
+}",
+    );
+    let sub48 = asm.matches("-0x30(").count()
+        + asm.matches("-48(").count()
+        + asm.matches("$0x30,").count()
+        + asm.matches("$48,").count();
+    assert_eq!(
+        sub48, 1,
+        "expected `v0 - 48` computed once in `block0` and reused in single-pred `block2` (got {sub48}):\n{asm}"
     );
 }

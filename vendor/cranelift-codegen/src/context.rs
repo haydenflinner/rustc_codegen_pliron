@@ -212,6 +212,10 @@ impl Context {
 
         self.func.dfg.resolve_all_aliases();
 
+        if opt_level != OptLevel::None {
+            self.merge_single_pred_jumps();
+        }
+
         let slot_forwarded = if opt_level != OptLevel::None {
             self.stack_slot_byte_fwd(isa)
         } else {
@@ -250,6 +254,9 @@ impl Context {
             self.latch_eq_shift();
             self.guard_hoist();
             self.cold_join_param_proj();
+            self.merge_single_pred_jumps();
+            self.affine_const_select_cse();
+            self.dedup_single_pred_alu();
             self.narrow_band_cse();
         }
 
@@ -2374,8 +2381,15 @@ impl Context {
         use crate::{FxHashMap, FxHashSet};
         use cranelift_entity::SecondaryMap;
 
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_JOIN_PROJ").as_deref() != Ok("0")) {
+        static MAX_PROJS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let max_projs = *MAX_PROJS.get_or_init(|| {
+            match std::env::var("PLIRON_JOIN_PROJ").as_deref() {
+                Ok("0") => 0,
+                Ok("2") => 2,
+                _ => 1,
+            }
+        });
+        if max_projs == 0 {
             return;
         }
         if self.func.layout.num_blocks() < 3 {
@@ -2604,7 +2618,7 @@ impl Context {
                                 .find(|pr| matches!(pr, Proj::BandMask { mask: m2, .. } if *m2 == mask))
                             {
                                 insts.push((u_inst, res));
-                            } else if projs.len() < 2 {
+                            } else if projs.len() < max_projs {
                                 let mut insts = smallvec::SmallVec::new();
                                 insts.push((u_inst, res));
                                 projs.push(Proj::BandMask { insts, mask });
@@ -2726,7 +2740,7 @@ impl Context {
                             }) {
                                 red_sub_insts.push((u_inst, sub_inst));
                                 band_insts.extend(cur_bands);
-                            } else if projs.len() < 2 {
+                            } else if projs.len() < max_projs {
                                 let mut red_sub_insts = smallvec::SmallVec::new();
                                 red_sub_insts.push((u_inst, sub_inst));
                                 projs.push(Proj::SubReduceMask {
@@ -3202,6 +3216,587 @@ impl Context {
                     }
                 }
             }
+        }
+    }
+
+    /// PLIRON (`PLIRON_MERGE_JMP_BLOCKS`, default on, `=0` off): contract
+    /// straight-line `A -> Jump(B)` edges when `B` (`!= A`, `!= entry`) has
+    /// `A`'s unconditional `Jump` as its sole CFG incoming edge across the
+    /// entire function. Merging `B` into `A` exposes cross-trampoline load
+    /// sinking (`cmp mem, reg`), addressing-mode folding, egraph GVN, and
+    /// `lastuse_schedule` (such as `block47 -> block123 -> block122 -> block50`
+    /// in `regex_syntax::try_is_word_character` and empty probe trampolines in
+    /// `miniz_oxide::deflate::core::compress_inner`).
+    fn merge_single_pred_jumps(&mut self) {
+        use crate::ir::{Block, BlockArg, InstructionData, Value};
+        use cranelift_entity::SecondaryMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_MERGE_JMP_BLOCKS").as_deref() != Ok("0")) {
+            return;
+        }
+        let Some(entry_block) = self.func.layout.entry_block() else {
+            return;
+        };
+
+        if !self.domtree.is_valid() {
+            self.compute_domtree();
+        }
+
+        let mut pred_edges: SecondaryMap<Block, u32> =
+            SecondaryMap::with_capacity(self.func.dfg.num_blocks());
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            for inst in self.func.layout.block_insts(b) {
+                for bc in self.func.dfg.insts[inst]
+                    .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
+                {
+                    let tb = bc.block(&self.func.dfg.value_lists);
+                    pred_edges[tb] = pred_edges[tb].saturating_add(1);
+                }
+            }
+        }
+
+        let mut removed: SecondaryMap<Block, bool> = SecondaryMap::with_default(false);
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        let mut any_merged = false;
+
+        for b in blocks {
+            if removed[b] || !self.domtree.is_reachable(b) {
+                continue;
+            }
+            loop {
+                let Some(term) = self.func.layout.last_inst(b) else {
+                    break;
+                };
+                let InstructionData::Jump { destination, .. } = self.func.dfg.insts[term] else {
+                    break;
+                };
+                let succ = destination.block(&self.func.dfg.value_lists);
+                if succ == b
+                    || succ == entry_block
+                    || removed[succ]
+                    || pred_edges[succ] != 1
+                    || self.func.layout.is_cold(b) != self.func.layout.is_cold(succ)
+                {
+                    break;
+                }
+                let mut j_args: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+                let mut args_ok = true;
+                for a in destination.args(&self.func.dfg.value_lists) {
+                    if let BlockArg::Value(v) = a {
+                        j_args.push(self.func.dfg.resolve_aliases(v));
+                    } else {
+                        args_ok = false;
+                        break;
+                    }
+                }
+                let b_params: smallvec::SmallVec<[Value; 4]> =
+                    self.func.dfg.block_params(succ).iter().copied().collect();
+                if !args_ok
+                    || j_args.len() != b_params.len()
+                    || b_params
+                        .iter()
+                        .zip(j_args.iter())
+                        .any(|(&bp, &ja)| self.func.dfg.value_type(bp) != self.func.dfg.value_type(ja))
+                {
+                    break;
+                }
+
+                self.func.layout.remove_inst(term);
+                for (bp, ja) in b_params.into_iter().zip(j_args.into_iter()).rev() {
+                    self.func.dfg.remove_block_param(bp);
+                    if bp != ja {
+                        self.func.dfg.change_to_alias(bp, ja);
+                    }
+                }
+                while let Some(inst) = self.func.layout.first_inst(succ) {
+                    self.func.layout.remove_inst(inst);
+                    self.func.layout.append_inst(inst, b);
+                }
+                match self.func.layout.unlikely_arm(succ) {
+                    Some(arm) => self.func.layout.set_unlikely_arm(b, arm),
+                    None => self.func.layout.clear_unlikely_arm(b),
+                }
+                self.func.layout.clear_unlikely_arm(succ);
+                if self.func.layout.prof_count(b).is_none()
+                    && let Some(c) = self.func.layout.prof_count(succ)
+                {
+                    self.func.layout.set_prof_count(b, c);
+                }
+                self.func.layout.remove_block(succ);
+                removed[succ] = true;
+                any_merged = true;
+            }
+        }
+
+        if any_merged {
+            self.func.dfg.resolve_all_aliases();
+            self.loop_analysis.clear();
+            self.compute_cfg();
+            self.compute_domtree();
+        }
+    }
+
+    /// PLIRON (`PLIRON_AFFINE_SELECT`, default on, `=0` off): collapse sibling
+    /// constant-arm integer `select(cond, K_t, K_f)` instructions in the same
+    /// block into affine projections `(base_sel << sh) + offset` (`sh in 0..=3`)
+    /// of a zero-anchored `base_sel = select(cond, A, 0)` (or `select(cond, 0, A)`).
+    /// Unrolled slice binary searches (`regex_syntax::try_is_word_character`)
+    /// constant-fold `base = select(cmp0, half, 0)`, `mid = base + quarter`,
+    /// and `off = mid << 3` into three separate 64-bit constant `select`s
+    /// (three `cmov`s from `.text` constant-pool memory + an unfused 3-use
+    /// `icmp` load); restoring the affine relation collapses all three into one
+    /// `select`, a free SIB `disp(base, idx, 8)` addressing mode, and one `lea`.
+    fn affine_const_select_cse(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::condcodes::{CondCode, IntCC};
+        use crate::ir::{Inst, InstBuilder, InstructionData, Opcode, Type, Value};
+        use crate::FxHashMap;
+        use cranelift_entity::SecondaryMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_AFFINE_SELECT").as_deref() != Ok("0")) {
+            return;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        enum CmpOpnd {
+            Val(Value),
+            Const(u64),
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum CanonCond {
+            Raw(Value),
+            Icmp(IntCC, CmpOpnd, CmpOpnd),
+        }
+
+        let iconst_masked = |f: &crate::ir::Function, v: Value, ty: Type| -> Option<u64> {
+            let rv = f.dfg.resolve_aliases(v);
+            let di = f.dfg.value_def(rv).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => {
+                    let mask = if ty.bits() == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << ty.bits()) - 1
+                    };
+                    Some((imm.bits() as u64) & mask)
+                }
+                _ => None,
+            }
+        };
+
+        let cmp_opnd_of = |f: &crate::ir::Function, v: Value| -> CmpOpnd {
+            let rv = f.dfg.resolve_aliases(v);
+            let ty = f.dfg.value_type(rv);
+            if ty.is_int()
+                && !ty.is_vector()
+                && ty.bits() <= 64
+                && let Some(k) = iconst_masked(f, rv, ty)
+            {
+                return CmpOpnd::Const(k);
+            }
+            CmpOpnd::Val(rv)
+        };
+
+        let is_canon_cc = |cc: IntCC| -> bool {
+            matches!(
+                cc,
+                IntCC::Equal
+                    | IntCC::SignedLessThan
+                    | IntCC::SignedGreaterThan
+                    | IntCC::UnsignedLessThan
+                    | IntCC::UnsignedGreaterThan
+            )
+        };
+
+        let canon_cond_of = |f: &crate::ir::Function, cond: Value| -> (CanonCond, Value, bool) {
+            let rcond = f.dfg.resolve_aliases(cond);
+            if let Some(di) = f.dfg.value_def(rcond).inst()
+                && let InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond: mut cc,
+                    args: [a, b],
+                } = f.dfg.insts[di]
+            {
+                let mut oa = cmp_opnd_of(f, a);
+                let mut ob = cmp_opnd_of(f, b);
+                if ob < oa {
+                    core::mem::swap(&mut oa, &mut ob);
+                    cc = cc.swap_args();
+                }
+                if is_canon_cc(cc) {
+                    return (CanonCond::Icmp(cc, oa, ob), rcond, false);
+                }
+                return (CanonCond::Icmp(cc.complement(), oa, ob), rcond, true);
+            }
+            (CanonCond::Raw(rcond), rcond, false)
+        };
+
+        let mut any_changed = false;
+        let blocks: Vec<crate::ir::Block> = self.func.layout.blocks().collect();
+        for b in blocks {
+            let mut groups: FxHashMap<
+                (CanonCond, Type),
+                smallvec::SmallVec<[(Inst, Value, u64, u64, Value, bool); 4]>,
+            > = FxHashMap::default();
+            let mut group_keys: smallvec::SmallVec<[(CanonCond, Type); 4]> =
+                smallvec::SmallVec::new();
+
+            for inst in self.func.layout.block_insts(b) {
+                let InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [cond, t_arg, f_arg],
+                } = self.func.dfg.insts[inst]
+                else {
+                    continue;
+                };
+                let res = self.func.dfg.first_result(inst);
+                let ty = self.func.dfg.value_type(res);
+                if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                    continue;
+                }
+                let (Some(kt_raw), Some(kf_raw)) = (
+                    iconst_masked(&self.func, t_arg, ty),
+                    iconst_masked(&self.func, f_arg, ty),
+                ) else {
+                    continue;
+                };
+                let (cc_key, rcond, inv) = canon_cond_of(&self.func, cond);
+                let (kt, kf) = if inv {
+                    (kf_raw, kt_raw)
+                } else {
+                    (kt_raw, kf_raw)
+                };
+                let key = (cc_key, ty);
+                let ent = groups.entry(key).or_insert_with(|| {
+                    group_keys.push(key);
+                    smallvec::SmallVec::new()
+                });
+                if ent.len() < 8 {
+                    ent.push((inst, res, kt, kf, rcond, inv));
+                }
+            }
+
+            for key in group_keys {
+                let (_, ty) = key;
+                let items = &groups[&key];
+                if items.len() < 2 {
+                    continue;
+                }
+                let ty_mask = if ty.bits() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ty.bits()) - 1
+                };
+                let Some((base_idx, &(_, _, base_t, base_f, _, _))) = items
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &(_, _, kt, kf, _, _))| (kf == 0 && kt != 0) || (kt == 0 && kf != 0))
+                else {
+                    continue;
+                };
+                let zero_on_false = base_f == 0;
+                let delta_base = if zero_on_false { base_t } else { base_f };
+
+                let match_shift = |kt: u64, kf: u64| -> Option<Option<u32>> {
+                    let (arm_nz, arm_z) = if zero_on_false { (kt, kf) } else { (kf, kt) };
+                    let diff = arm_nz.wrapping_sub(arm_z) & ty_mask;
+                    if diff == 0 {
+                        return Some(None);
+                    }
+                    for s in 0..=3u32 {
+                        if s < u32::from(ty.bits()) && ((delta_base << s) & ty_mask) == diff {
+                            return Some(Some(s));
+                        }
+                    }
+                    None
+                };
+
+                let has_sibling = items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &(_, _, kt, kf, _, _))| i != base_idx && match_shift(kt, kf).is_some());
+                if !has_sibling {
+                    continue;
+                }
+
+                let (first_inst, _, _, _, cond0, inv0) = items[0];
+                let need_inv = !zero_on_false;
+                let base_sel = {
+                    let mut cur = FuncCursor::new(&mut self.func).at_inst(first_inst);
+                    if inv0 == need_inv {
+                        let ct = cur.ins().iconst(ty, delta_base as i64);
+                        let cf = cur.ins().iconst(ty, 0);
+                        cur.ins().select(cond0, ct, cf)
+                    } else if let Some(di0) = cur.func.dfg.value_def(cond0).inst()
+                        && let InstructionData::IntCompare {
+                            opcode: Opcode::Icmp,
+                            cond: cc0,
+                            args: [x0, y0],
+                        } = cur.func.dfg.insts[di0]
+                    {
+                        let c_flip = cur.ins().icmp(cc0.complement(), x0, y0);
+                        let ct = cur.ins().iconst(ty, delta_base as i64);
+                        let cf = cur.ins().iconst(ty, 0);
+                        cur.ins().select(c_flip, ct, cf)
+                    } else {
+                        let ct = cur.ins().iconst(ty, 0);
+                        let cf = cur.ins().iconst(ty, delta_base as i64);
+                        cur.ins().select(cond0, ct, cf)
+                    }
+                };
+
+                for (i, &(inst_i, res_i, kt, kf, _, _)) in items.iter().enumerate() {
+                    if i == base_idx {
+                        self.func.layout.remove_inst(inst_i);
+                        self.func.dfg.detach_inst_results(inst_i);
+                        self.func.dfg.change_to_alias(res_i, base_sel);
+                        any_changed = true;
+                        continue;
+                    }
+                    let Some(sh_opt) = match_shift(kt, kf) else {
+                        continue;
+                    };
+                    let (_, arm_z) = if zero_on_false { (kt, kf) } else { (kf, kt) };
+                    let rep = {
+                        let mut cur = FuncCursor::new(&mut self.func).at_inst(inst_i);
+                        match sh_opt {
+                            None => cur.ins().iconst(ty, arm_z as i64),
+                            Some(sh) => {
+                                let scaled = if sh == 0 {
+                                    base_sel
+                                } else {
+                                    let sv = cur.ins().iconst(ty, i64::from(sh));
+                                    cur.ins().ishl(base_sel, sv)
+                                };
+                                if arm_z == 0 {
+                                    scaled
+                                } else {
+                                    let zv = cur.ins().iconst(ty, arm_z as i64);
+                                    cur.ins().iadd(scaled, zv)
+                                }
+                            }
+                        }
+                    };
+                    self.func.layout.remove_inst(inst_i);
+                    self.func.dfg.detach_inst_results(inst_i);
+                    self.func.dfg.change_to_alias(res_i, rep);
+                    any_changed = true;
+                }
+            }
+        }
+
+        if any_changed {
+            self.func.dfg.resolve_all_aliases();
+            let mut use_count: SecondaryMap<Value, u32> =
+                SecondaryMap::with_capacity(self.func.dfg.num_values());
+            for b in self.func.layout.blocks() {
+                for inst in self.func.layout.block_insts(b) {
+                    for v in self.func.dfg.inst_values(inst) {
+                        let rv = self.func.dfg.resolve_aliases(v);
+                        use_count[rv] = use_count[rv].saturating_add(1);
+                    }
+                }
+            }
+            let blocks: Vec<crate::ir::Block> = self.func.layout.blocks().collect();
+            for b in blocks {
+                let mut cur_opt = self.func.layout.last_inst(b);
+                while let Some(inst) = cur_opt {
+                    let prev = self.func.layout.prev_inst(inst);
+                    if matches!(
+                        self.func.dfg.insts[inst].opcode(),
+                        Opcode::Iconst | Opcode::Icmp
+                    ) {
+                        let r = self.func.dfg.first_result(inst);
+                        if use_count[r] == 0 {
+                            let args: smallvec::SmallVec<[Value; 2]> =
+                                self.func.dfg.inst_values(inst).collect();
+                            for v in args {
+                                let rv = self.func.dfg.resolve_aliases(v);
+                                use_count[rv] = use_count[rv].saturating_sub(1);
+                            }
+                            self.func.layout.remove_inst(inst);
+                        }
+                    }
+                    cur_opt = prev;
+                }
+            }
+        }
+    }
+
+    /// PLIRON (`PLIRON_DEDUP_ADJ_ALU`, default on, `=0` off): eliminate
+    /// rematerialized 1-register-operand integer ALU instructions (`iadd`,
+    /// `isub`, `band`, `bor`, `bxor`, `bnot`) in a direct single-predecessor
+    /// successor block `S` when `P` already computed the identical operation
+    /// after its last call and before any call in `S` (such as the duplicate
+    /// `lea -0x30(%rdi), %ecx` right after `lea -0x30(%rdi), %eax` in
+    /// `regex_syntax::try_is_word_character`).
+    fn dedup_single_pred_alu(&mut self) {
+        use crate::ir::{Block, Inst, InstructionData, Opcode, Type, Value};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_DEDUP_ADJ_ALU").as_deref() != Ok("0")) {
+            return;
+        }
+        if !self.cfg.is_valid() {
+            self.compute_cfg();
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        enum Opnd {
+            None,
+            Val(Value),
+            Const(u64),
+        }
+
+        let opnd_of = |f: &crate::ir::Function, v: Value, ty: Type| -> Opnd {
+            let rv = f.dfg.resolve_aliases(v);
+            if let Some(di) = f.dfg.value_def(rv).inst()
+                && let InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } = f.dfg.insts[di]
+            {
+                let mask = if ty.bits() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ty.bits()) - 1
+                };
+                return Opnd::Const((imm.bits() as u64) & mask);
+            }
+            Opnd::Val(rv)
+        };
+
+        let alu_key =
+            |f: &crate::ir::Function, inst: Inst| -> Option<(Opcode, Type, Opnd, Opnd)> {
+                let results = f.dfg.inst_results(inst);
+                if results.len() != 1 {
+                    return None;
+                }
+                let ty = f.dfg.value_type(results[0]);
+                if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                    return None;
+                }
+                match f.dfg.insts[inst] {
+                    InstructionData::Binary {
+                        opcode:
+                            op @ (Opcode::Iadd
+                            | Opcode::Isub
+                            | Opcode::Band
+                            | Opcode::Bor
+                            | Opcode::Bxor),
+                        args: [a, b],
+                    } => {
+                        let mut oa = opnd_of(f, a, ty);
+                        let mut ob = opnd_of(f, b, ty);
+                        if matches!(oa, Opnd::Const(_)) && matches!(ob, Opnd::Const(_)) {
+                            return None;
+                        }
+                        if matches!(op, Opcode::Iadd | Opcode::Band | Opcode::Bor | Opcode::Bxor)
+                            && ob < oa
+                        {
+                            core::mem::swap(&mut oa, &mut ob);
+                        }
+                        Some((op, ty, oa, ob))
+                    }
+                    InstructionData::Unary {
+                        opcode: Opcode::Bnot,
+                        arg,
+                    } => {
+                        let oa = opnd_of(f, arg, ty);
+                        if matches!(oa, Opnd::Const(_)) {
+                            return None;
+                        }
+                        Some((Opcode::Bnot, ty, oa, Opnd::None))
+                    }
+                    _ => None,
+                }
+            };
+
+        let entry_block = self.func.layout.entry_block();
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        let mut any_deduped = false;
+
+        for p in blocks {
+            let mut single_pred_succs: smallvec::SmallVec<[Block; 2]> =
+                smallvec::SmallVec::new();
+            for s in self.cfg.succ_iter(p) {
+                if s != p
+                    && Some(s) != entry_block
+                    && !single_pred_succs.contains(&s)
+                    && self.cfg.pred_iter(s).all(|pred| pred.block == p)
+                {
+                    single_pred_succs.push(s);
+                }
+            }
+            if single_pred_succs.is_empty() {
+                continue;
+            }
+
+            let mut tail_insts: smallvec::SmallVec<[Inst; 8]> = smallvec::SmallVec::new();
+            let mut cur_opt = self.func.layout.last_inst(p);
+            let mut steps = 0usize;
+            while let Some(inst_p) = cur_opt {
+                if self.func.dfg.insts[inst_p].opcode().is_call() {
+                    break;
+                }
+                tail_insts.push(inst_p);
+                steps += 1;
+                if steps >= 10 {
+                    break;
+                }
+                cur_opt = self.func.layout.prev_inst(inst_p);
+            }
+            let mut avail: FxHashMap<(Opcode, Type, Opnd, Opnd), Value> = FxHashMap::default();
+            for &inst_p in tail_insts.iter().rev() {
+                if let Some(k) = alu_key(&self.func, inst_p) {
+                    let res_p = self
+                        .func
+                        .dfg
+                        .resolve_aliases(self.func.dfg.first_result(inst_p));
+                    avail.entry(k).or_insert(res_p);
+                }
+            }
+            if avail.is_empty() {
+                continue;
+            }
+
+            for s in single_pred_succs {
+                let mut s_head: smallvec::SmallVec<[Inst; 8]> = smallvec::SmallVec::new();
+                for inst_s in self.func.layout.block_insts(s) {
+                    if self.func.dfg.insts[inst_s].opcode().is_call() {
+                        break;
+                    }
+                    s_head.push(inst_s);
+                    if s_head.len() >= 10 {
+                        break;
+                    }
+                }
+                for inst_s in s_head {
+                    if let Some(k) = alu_key(&self.func, inst_s)
+                        && let Some(&res_p) = avail.get(&k)
+                    {
+                        let res_s = self.func.dfg.first_result(inst_s);
+                        self.func.layout.remove_inst(inst_s);
+                        self.func.dfg.detach_inst_results(inst_s);
+                        self.func.dfg.change_to_alias(res_s, res_p);
+                        any_deduped = true;
+                    }
+                }
+            }
+        }
+
+        if any_deduped {
+            self.func.dfg.resolve_all_aliases();
         }
     }
 
