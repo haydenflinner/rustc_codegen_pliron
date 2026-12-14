@@ -321,6 +321,7 @@ impl Context {
             }
             if opt_level != OptLevel::None {
                 self.x64_mul_hilo();
+                self.x64_addr_param();
             }
         }
 
@@ -341,6 +342,440 @@ impl Context {
         self.verify_if(isa)?;
 
         Ok(())
+    }
+
+    /// PLIRON (`PLIRON_X64_ADDRPARAM=1|2`, opt-in, x86-64): what `paramsink`
+    /// moved onto the edges goes back into the block when nothing was gained
+    /// by moving it.
+    ///
+    /// The pipeline's `paramsink` moves a parameter's pure use chain onto the
+    /// incoming edges, where an edge that passes a constant folds it. When
+    /// every edge still computes the chain, the move bought nothing and it
+    /// costs what the block would have fused:
+    ///
+    /// * an address. `base + index` (`index` possibly doubled or shifted)
+    ///   that is only the address of loads and stores in the block is an
+    ///   `lea` on every edge for something the access forms for nothing as
+    ///   `(base, index, scale)`, and the `lea` is on the dependency chain of
+    ///   the load. miniz_oxide's hash-chain walk is `pos = next[pos]` three
+    ///   times a trip, and the latch computed `&next[pos]` for the header's
+    ///   load.
+    /// * a compare (`=2`). `icmp cc x, k` on every edge is a `cmp; setcc`
+    ///   there and a `test; jnz` in the block, for the block's `cmp; jcc`.
+    ///
+    /// For a parameter `p` of `b` used only by instructions of `b`, whose
+    /// argument on every incoming `jump`/`brif` edge is the same operation
+    /// with one side the same on all edges (one value that dominates `b`,
+    /// the argument of another parameter of `b`, or for a compare one
+    /// constant), the parameter takes the other side instead and `b`
+    /// rebuilds the operation at its top. An address must be `iadd` and all
+    /// of `p`'s uses load/store addresses, and no edge's sum may have another
+    /// use (the parameter is `i` itself when all edges pass `iadd i, i` or
+    /// `ishl i, k` with one `k`); an edge may
+    /// come through a block that only hands a parameter of its own on, whose
+    /// edges then carry the sums. A compare's edge results must have no
+    /// other use.
+    fn x64_addr_param(&mut self) {
+        use crate::ir::condcodes::IntCC;
+        use crate::ir::{types, Block, BlockArg, BlockCall, Inst, InstructionData, Opcode, Type, Value, ValueDef};
+        use crate::{FxHashMap, FxHashSet};
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_X64_ADDRPARAM").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        });
+        if mode == 0 {
+            return;
+        }
+        // How the index side of a sum is built from the value an edge passes.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Scale {
+            One,
+            Twice,
+            Shl(i64),
+        }
+        // The side of the operation that is the same on every edge.
+        #[derive(Clone, Copy)]
+        enum Fixed {
+            Value(Value),
+            Param(usize),
+            Const(i64),
+        }
+        let entry = self.func.layout.entry_block();
+        // Per value: the block of its uses as an instruction operand (`None`
+        // when in several), whether one of them is not a load/store address,
+        // whether it is passed to a block, and its use count.
+        let mut use_block: FxHashMap<Value, Option<Block>> = FxHashMap::default();
+        let mut nonaddr: FxHashSet<Value> = FxHashSet::default();
+        let mut passed: FxHashSet<Value> = FxHashSet::default();
+        let mut nuses: FxHashMap<Value, u32> = FxHashMap::default();
+        // Incoming edges per block (branch, destination index); `None` once
+        // an edge comes from anything but a `jump` or `brif`.
+        let mut incoming: FxHashMap<Block, Option<Vec<(Inst, usize)>>> = FxHashMap::default();
+        for b in self.func.layout.blocks() {
+            for i in self.func.layout.block_insts(b) {
+                let f = &self.func;
+                let addr = match f.dfg.insts[i] {
+                    InstructionData::Load { arg, .. } => Some(f.dfg.resolve_aliases(arg)),
+                    InstructionData::Store { args: [x, a], .. } => {
+                        let (x, a) = (f.dfg.resolve_aliases(x), f.dfg.resolve_aliases(a));
+                        (x != a).then_some(a)
+                    }
+                    _ => None,
+                };
+                for &v in f.dfg.inst_args(i) {
+                    let v = f.dfg.resolve_aliases(v);
+                    *nuses.entry(v).or_default() += 1;
+                    let e = use_block.entry(v).or_insert(Some(b));
+                    if *e != Some(b) {
+                        *e = None;
+                    }
+                    if addr != Some(v) {
+                        nonaddr.insert(v);
+                    }
+                }
+                let simple = matches!(f.dfg.insts[i].opcode(), Opcode::Jump | Opcode::Brif);
+                for (k, bc) in f.dfg.insts[i]
+                    .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)
+                    .iter()
+                    .enumerate()
+                {
+                    for a in bc.args(&f.dfg.value_lists) {
+                        if let BlockArg::Value(v) = a {
+                            let v = f.dfg.resolve_aliases(v);
+                            *nuses.entry(v).or_default() += 1;
+                            passed.insert(v);
+                        }
+                    }
+                    let tb = bc.block(&f.dfg.value_lists);
+                    let e = incoming.entry(tb).or_insert_with(|| Some(Vec::new()));
+                    match e {
+                        Some(v) if simple => v.push((i, k)),
+                        _ => *e = None,
+                    }
+                }
+            }
+        }
+        // Every use of `p` is an operand of an instruction of `b`.
+        fn local(passed: &FxHashSet<Value>, use_block: &FxHashMap<Value, Option<Block>>, p: Value, b: Block) -> bool {
+            !passed.contains(&p) && use_block.get(&p) == Some(&Some(b))
+        }
+        let mut blocks: Vec<Block> = incoming
+            .iter()
+            .filter(|(b, e)| e.is_some() && Some(**b) != entry)
+            .map(|(&b, _)| b)
+            .filter(|&b| self.func.dfg.block_params(b).iter().any(|&p| local(&passed, &use_block, p, b)))
+            .collect();
+        if blocks.is_empty() {
+            return;
+        }
+        blocks.sort_unstable();
+        self.compute_cfg();
+        self.compute_domtree();
+        let iconst_of = |f: &crate::ir::Function, v: Value| -> Option<i64> {
+            let ValueDef::Result(i, 0) = f.dfg.value_def(v) else { return None };
+            match f.dfg.insts[i] {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        let iadd_of = |f: &crate::ir::Function, v: Value| -> Option<[Value; 2]> {
+            let ValueDef::Result(i, 0) = f.dfg.value_def(v) else { return None };
+            match f.dfg.insts[i] {
+                InstructionData::Binary { opcode: Opcode::Iadd, args } if f.dfg.value_type(v) == types::I64 => {
+                    Some([f.dfg.resolve_aliases(args[0]), f.dfg.resolve_aliases(args[1])])
+                }
+                _ => None,
+            }
+        };
+        let icmp_of = |f: &crate::ir::Function, v: Value| -> Option<(IntCC, [Value; 2])> {
+            let ValueDef::Result(i, 0) = f.dfg.value_def(v) else { return None };
+            match f.dfg.insts[i] {
+                InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args } => {
+                    Some((cond, [f.dfg.resolve_aliases(args[0]), f.dfg.resolve_aliases(args[1])]))
+                }
+                _ => None,
+            }
+        };
+        // `v` as `(i, scale)`: `iadd i, i`, `ishl i, k` with `k` in 1..=3, or `v` itself.
+        let scaled = |f: &crate::ir::Function, v: Value| -> (Value, Scale) {
+            if let ValueDef::Result(i, 0) = f.dfg.value_def(v) {
+                if let InstructionData::Binary { opcode, args } = f.dfg.insts[i] {
+                    let (x, y) = (f.dfg.resolve_aliases(args[0]), f.dfg.resolve_aliases(args[1]));
+                    if opcode == Opcode::Iadd && x == y {
+                        return (x, Scale::Twice);
+                    }
+                    if opcode == Opcode::Ishl {
+                        if let Some(n) = iconst_of(f, y).filter(|n| (1..=3).contains(n)) {
+                            return (x, Scale::Shl(n));
+                        }
+                    }
+                }
+            }
+            (v, Scale::One)
+        };
+        // Parameters a rebuilt operation reads: they stay as they are.
+        let mut pinned: FxHashSet<Value> = FxHashSet::default();
+        let mut changed = false;
+        // Edges times parameters a block may have: the argument table below
+        // is built once per candidate parameter.
+        const MAX_ARGS: usize = 1024;
+        for b in blocks {
+            let edges = incoming[&b].clone().unwrap();
+            let Some(first) = self.func.layout.first_inst(b) else { continue };
+            let nparams = self.func.dfg.num_block_params(b);
+            if !self.domtree.is_reachable(b) || nparams * edges.len() > MAX_ARGS {
+                continue;
+            }
+            for k in 0..nparams {
+                let p = self.func.dfg.block_params(b)[k];
+                let pty = self.func.dfg.value_type(p);
+                if !local(&passed, &use_block, p, b) || pinned.contains(&p) {
+                    continue;
+                }
+                let as_addr = pty == types::I64 && !nonaddr.contains(&p);
+                let as_cmp = mode >= 2 && pty == types::I8;
+                if !as_addr && !as_cmp {
+                    continue;
+                }
+                // The edges' arguments, resolved; all plain values.
+                let f = &self.func;
+                let args: Option<Vec<Vec<Value>>> = edges
+                    .iter()
+                    .map(|&(t, d)| {
+                        let bc = f.dfg.insts[t].branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)[d];
+                        bc.args(&f.dfg.value_lists)
+                            .map(|a| match a {
+                                BlockArg::Value(v) => Some(f.dfg.resolve_aliases(v)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<Value>>>()
+                            .filter(|a| a.len() == nparams)
+                    })
+                    .collect();
+                let Some(args) = args else { continue };
+                let available = |c: Value| match f.dfg.value_def(c) {
+                    ValueDef::Result(i, _) => f
+                        .layout
+                        .inst_block(i)
+                        .is_some_and(|cb| cb != b && self.domtree.block_dominates(cb, b)),
+                    ValueDef::Param(cb, _) => cb != b && self.domtree.block_dominates(cb, b),
+                    _ => false,
+                };
+                // Side `side` of every edge's operation as one fixed operand.
+                let fixed_side = |ops: &[[Value; 2]], side: usize, consts: bool, params: bool| -> Option<Fixed> {
+                    let c = ops[0][side];
+                    if ops.iter().all(|o| o[side] == c) && available(c) {
+                        return Some(Fixed::Value(c));
+                    }
+                    if consts {
+                        if let Some(n) = iconst_of(f, c) {
+                            let ty = f.dfg.value_type(c);
+                            if ops.iter().all(|o| iconst_of(f, o[side]) == Some(n) && f.dfg.value_type(o[side]) == ty) {
+                                return Some(Fixed::Const(n));
+                            }
+                        }
+                    }
+                    if !params {
+                        return None;
+                    }
+                    (0..nparams).filter(|&j| j != k).find(|&j| {
+                        f.dfg.value_type(f.dfg.block_params(b)[j]) == f.dfg.value_type(c)
+                            && ops.iter().zip(&args).all(|(o, a)| o[side] == a[j])
+                    }).map(Fixed::Param)
+                };
+                // (fixed operand, its side, what each edge passes, the
+                // passed type, scale, compare condition).
+                let mut plan: Option<(Fixed, usize, Vec<Value>, Type, Scale, Option<IntCC>)> = None;
+                // The edges to rewrite: (branch, destination, argument).
+                let mut leaves: Vec<(Inst, usize, usize)> = edges.iter().map(|&(t, d)| (t, d, k)).collect();
+                if as_addr {
+                    // An edge may come through a block that only hands one
+                    // of its own parameters on to this one (a split edge, a
+                    // preheader): then that block's edges carry the sums.
+                    leaves.clear();
+                    let mut sums: Vec<[Value; 2]> = Vec::new();
+                    let mut forwarded = false;
+                    let mut work = vec![(b, k, 0u8)];
+                    let mut ok = true;
+                    'walk: while let Some((blk, idx, depth)) = work.pop() {
+                        let Some(Some(es)) = incoming.get(&blk) else {
+                            ok = false;
+                            break;
+                        };
+                        for &(t, d) in es {
+                            let bc = f.dfg.insts[t].branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)[d];
+                            let Some(BlockArg::Value(v)) = bc.args(&f.dfg.value_lists).nth(idx) else {
+                                ok = false;
+                                break 'walk;
+                            };
+                            let v = f.dfg.resolve_aliases(v);
+                            if let Some(sum) = iadd_of(f, v) {
+                                // A sum something else reads is computed
+                                // anyway: nothing to take off the edge.
+                                if nuses.get(&v) != Some(&1) {
+                                    ok = false;
+                                    break 'walk;
+                                }
+                                leaves.push((t, d, idx));
+                                sums.push(sum);
+                                continue;
+                            }
+                            match f.dfg.value_def(v) {
+                                ValueDef::Param(db, di)
+                                    if db != b
+                                        && Some(db) != entry
+                                        && depth < 2
+                                        && leaves.len() < 16
+                                        && !use_block.contains_key(&v)
+                                        && nuses.get(&v) == Some(&1) =>
+                                {
+                                    forwarded = true;
+                                    work.push((db, di, depth + 1));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break 'walk;
+                                }
+                            }
+                        }
+                    }
+                    if !ok || sums.is_empty() {
+                        continue;
+                    }
+                    // `iadd` commutes: put the operand the edges share second.
+                    let mut found = None;
+                    for &c in &sums[0].clone() {
+                        if sums.iter().all(|s| s.contains(&c)) {
+                            let mut t = sums.clone();
+                            for s in t.iter_mut() {
+                                if s[1] != c {
+                                    s.swap(0, 1);
+                                }
+                            }
+                            if let Some(fx) = fixed_side(&t, 1, false, !forwarded) {
+                                found = Some((fx, t));
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_none() && !forwarded {
+                        for j in (0..nparams).filter(|&j| j != k) {
+                            if sums.iter().zip(&args).all(|(s, a)| s.contains(&a[j])) {
+                                for (s, a) in sums.iter_mut().zip(&args) {
+                                    if s[1] != a[j] {
+                                        s.swap(0, 1);
+                                    }
+                                }
+                                if let Some(fx) = fixed_side(&sums, 1, false, true) {
+                                    found = Some((fx, sums.clone()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let Some((fixed, sums)) = found else { continue };
+                    // One scale on every edge, or the plain value.
+                    let parts: Vec<(Value, Scale)> = sums.iter().map(|s| scaled(f, s[0])).collect();
+                    let scale = parts[0].1;
+                    let (pass, scale): (Vec<Value>, Scale) = if parts.iter().all(|x| x.1 == scale) {
+                        (parts.iter().map(|x| x.0).collect(), scale)
+                    } else {
+                        (sums.iter().map(|s| s[0]).collect(), Scale::One)
+                    };
+                    plan = Some((fixed, 1, pass, types::I64, scale, None));
+                } else {
+                    let cmps: Option<Vec<(IntCC, [Value; 2])>> = args.iter().map(|a| icmp_of(f, a[k])).collect();
+                    let Some(cmps) = cmps else { continue };
+                    let cc = cmps[0].0;
+                    if cmps.iter().any(|c| c.0 != cc) || args.iter().any(|a| nuses.get(&a[k]) != Some(&1)) {
+                        continue;
+                    }
+                    let ops: Vec<[Value; 2]> = cmps.iter().map(|c| c.1).collect();
+                    for side in [1, 0] {
+                        let ty = f.dfg.value_type(ops[0][1 - side]);
+                        if !ty.is_int() || ty.bits() > 64 || ops.iter().any(|o| f.dfg.value_type(o[1 - side]) != ty) {
+                            continue;
+                        }
+                        if let Some(fx) = fixed_side(&ops, side, true, true) {
+                            plan = Some((fx, side, ops.iter().map(|o| o[1 - side]).collect(), ty, Scale::One, Some(cc)));
+                            break;
+                        }
+                    }
+                }
+                let Some((fixed, side, pass, qty, scale, cc)) = plan else { continue };
+                // Rewrite: the parameter carries the varying operand, `b`
+                // rebuilds the operation.
+                let q = self.func.dfg.replace_block_param(p, qty);
+                let emit = |func: &mut crate::ir::Function, data: InstructionData, ty: Type| -> Value {
+                    let i = func.dfg.make_inst(data);
+                    func.dfg.make_inst_results(i, ty);
+                    func.layout.insert_inst(i, first);
+                    func.dfg.first_result(i)
+                };
+                let var = match scale {
+                    Scale::One => q,
+                    Scale::Twice => {
+                        emit(&mut self.func, InstructionData::Binary { opcode: Opcode::Iadd, args: [q, q] }, qty)
+                    }
+                    Scale::Shl(n) => {
+                        let c = emit(
+                            &mut self.func,
+                            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm: n.into() },
+                            qty,
+                        );
+                        emit(&mut self.func, InstructionData::Binary { opcode: Opcode::Ishl, args: [q, c] }, qty)
+                    }
+                };
+                let fx = match fixed {
+                    Fixed::Value(c) => c,
+                    Fixed::Param(j) => {
+                        // It is an operand in `b` from here on: not a
+                        // candidate itself, and not a parameter that only
+                        // hands its value on.
+                        let pj = self.func.dfg.block_params(b)[j];
+                        pinned.insert(pj);
+                        let e = use_block.entry(pj).or_insert(Some(b));
+                        if *e != Some(b) {
+                            *e = None;
+                        }
+                        pj
+                    }
+                    Fixed::Const(n) => emit(
+                        &mut self.func,
+                        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm: n.into() },
+                        qty,
+                    ),
+                };
+                let ops = if side == 1 { [var, fx] } else { [fx, var] };
+                let new = match cc {
+                    Some(cond) => emit(
+                        &mut self.func,
+                        InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: ops },
+                        qty,
+                    ),
+                    None => emit(&mut self.func, InstructionData::Binary { opcode: Opcode::Iadd, args: ops }, qty),
+                };
+                self.func.dfg.change_to_alias(p, new);
+                changed = true;
+                debug_assert_eq!(leaves.len(), pass.len());
+                for (&(t, d, idx), &nv) in leaves.iter().zip(&pass) {
+                    let dfg = &mut self.func.dfg;
+                    let (tb, mut new): (Block, Vec<BlockArg>) = {
+                        let bc = dfg.insts[t].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[d];
+                        (bc.block(&dfg.value_lists), bc.args(&dfg.value_lists).collect())
+                    };
+                    new[idx] = BlockArg::Value(nv);
+                    let nb = BlockCall::new(tb, new.into_iter(), &mut dfg.value_lists);
+                    dfg.insts[t].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[d] = nb;
+                }
+            }
+        }
+        if changed {
+            // Lowering reads operands as they are stored.
+            self.func.dfg.resolve_all_aliases();
+        }
     }
 
     /// PLIRON (`PLIRON_X64_MULHILO`, x86-64, default on since 2026-12-14, `=0`

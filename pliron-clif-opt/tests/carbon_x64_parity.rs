@@ -1901,6 +1901,68 @@ fn looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge() {
     assert_eq!(on_n, 0, "{on}");
 }
 
+/// Compiles a table walk whose header parameter is the address of its load,
+/// computed on the back edge and ahead of the preheader that hands it on,
+/// and counts the scaled `lea`s and scaled loads of the loop block.
+#[test]
+#[ignore]
+fn addr_param_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %walk(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iadd v1, v1
+    v4 = iadd v3, v0
+    v8 = iconst.i64 -1
+    brif v2, block3(v4), block2(v1)
+
+block3(v20: i64):
+    jump block1(v20, v2)
+
+block1(v5: i64, v6: i64):
+    v7 = uload16.i64 notrap v5
+    v9 = iadd v6, v8
+    v10 = iadd v7, v7
+    v11 = iadd v10, v0
+    brif v9, block1(v11, v9), block2(v7)
+
+block2(v12: i64):
+    return v12
+}",
+    );
+    let (mut lea, mut scaled, mut inside) = (0, 0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim().starts_with("block1");
+        } else if inside {
+            lea += (line.contains("leaq") && line.contains(", 2), %")) as usize;
+            scaled += (line.contains("movzwl") && line.contains(", 2), %")) as usize;
+        }
+    }
+    println!("{asm}");
+    println!("LOOPLEA={lea}");
+    println!("SCALEDLOAD={scaled}");
+}
+
+#[test]
+fn addr_param_goes_back_into_the_addressing_mode() {
+    // `PLIRON_X64_ADDRPARAM=1` (opt-in). `paramsink` leaves a loop header
+    // whose parameter is `&table[pos]`, computed on every edge: an `lea` a
+    // trip, on the dependency chain of the load, for an address the load
+    // forms for nothing as `(table, pos, 2)` (miniz_oxide's hash-chain
+    // walk). With the knob the parameter is `pos` again.
+    let Some(off) = run_child_test("addr_param_child", &[("PLIRON_X64_ADDRPARAM", "0")]) else {
+        return;
+    };
+    let on = run_child_test("addr_param_child", &[("PLIRON_X64_ADDRPARAM", "1")]).unwrap();
+    assert_eq!(child_count(&off, "LOOPLEA="), 1, "the shape no longer shows the edge lea:\n{off}");
+    assert_eq!(child_count(&off, "SCALEDLOAD="), 0, "{off}");
+    assert_eq!(child_count(&on, "LOOPLEA="), 0, "{on}");
+    assert_eq!(child_count(&on, "SCALEDLOAD="), 1, "{on}");
+}
+
 #[test]
 fn stack_slot_byte_fwd_tracks_slot_offsets_exactly() {
     // Fuzz seed 202817: an address `stack_addr + i64::MAX`. The offset was

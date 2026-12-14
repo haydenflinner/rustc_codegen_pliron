@@ -4466,3 +4466,79 @@ entries and is not in this bug class.
     name set in `pliron-clif-lower/src/lower.rs`): one `egsafe:` line per
     function the compile path's egraph skips: symbol, instruction count, how
     many wide values the layout holds and the first one with its opcode.
+183. An address parameter goes back into the addressing mode
+    (`PLIRON_X64_ADDRPARAM=1|2`, x86-64, opt-in, 2026-12-14;
+    `src/context.rs` `Context::x64_addr_param`, called on the compile path
+    after `x64_mul_hilo`). The pipeline's `paramsink` moves a block
+    parameter's pure use chain onto the incoming edges, where an edge that
+    passes a constant folds it, and it asks no target. When every edge
+    still computes the chain and the chain is `base + index`, the move
+    bought an `lea` per edge for an address the load forms for nothing as
+    `(base, index, scale)`, on the dependency chain of the load:
+    miniz_oxide's `compress_inner` walks `pos = next[pos]` three times a
+    trip, and the latch computed `&next[pos]` for the header's load
+    (`lea (%r8,%r11,2),%r11` ... `movzwl (%r11),%r11d`, LLVM `movzwl
+    (%r8,%r13,2)`).
+
+    For a parameter `p: i64` of a reachable, non-entry block `b` whose
+    every use is the address of a load or store in `b`: each incoming
+    `jump`/`brif` edge must pass an `iadd` with no other use, one operand
+    of which is the same on all edges: one value defined outside `b` that
+    dominates it, or the edge's argument for another parameter of `b`. The
+    parameter is replaced by one that takes the other operand (`i` itself
+    when all edges pass `iadd i, i` or `ishl i, k`, `k` in 1..=3, with one
+    scale), `b` rebuilds the sum at its top, and `p` becomes an alias of it
+    (`resolve_all_aliases` afterwards: lowering asserts real operands, which
+    the debug-profile gate caught). An edge may come through a block that
+    only hands one of its own parameters on (a split edge, a preheader; at
+    most two deep, 16 edges): then that block's edges carry the sums and
+    are the ones rewritten. Blocks with more than 1,024 edge arguments are
+    skipped. `=2` also takes an `i8` parameter that every edge computes as
+    one `icmp` with a shared operand or constant.
+
+    Linux appbench, exact instructions against LLVM (min of 7): flate2_deflate
+    1.0215x -> 1.0048x, the other seven unchanged; 17 functions differ,
+    -86 instructions in all. With the pipeline's pass off instead
+    (`PLIRON_PARAMSINK=0`) flate2 is 1.0022x. Cycles on the i7-7700 move
+    with placement in the plain build (flate2 1.070x -> 1.059x, toml
+    1.080x -> 1.101x with one instruction of toml's code changed); with
+    `PLIRON_X64_JCCALIGN=1` on both sides flate2 1.011x -> 0.992x and
+    1.014x -> 0.995x (a third run on a loaded host 1.007x -> 1.015x),
+    geomean 0.968x -> 0.964x, 0.967x -> 0.965x, 0.963x -> 0.966x.
+    serde_json reads 1..1.7% more cycles in those three runs with not one
+    of its functions changed (callgrind: equal counts in every function of
+    the workload): placement again.
+
+    Windows (i7-12700K), wall time against LLVM, median of 11, four tables,
+    default -> knob:
+
+    | workload | 1 | 2 | 3 | 4 |
+    |---|---|---|---|---|
+    | flate2_deflate | 1.061 -> 1.013 | 1.063 -> 1.012 | 1.059 -> 1.012 | 1.051 -> 1.009 |
+    | regex_search | 0.988 -> 0.987 | 0.990 -> 0.986 | 0.984 -> 0.982 | 0.990 -> 0.985 |
+    | syn_parse | 0.989 -> 0.977 | 0.992 -> 0.986 | 0.990 -> 0.989 | 0.997 -> 0.984 |
+    | toml_roundtrip | 1.048 -> 1.042 | 1.044 -> 1.035 | 1.044 -> 1.042 | 1.047 -> 1.049 |
+    | serde_json | 1.019 -> 1.009 | 0.990 -> 1.010 | 0.979 -> 0.997 | 1.003 -> 1.007 |
+    | geomean | 1.026 -> 0.998 | 1.010 -> 1.001 | 0.997 -> 0.998 | 1.007 -> 1.006 |
+
+    serde_json (23 ms a run, none of its functions in the Linux diff) is
+    the row that reads both ways; sha256, tiny_skia_2d and hashbrown_100k
+    move within what they move between tables. 8/8 results equal on both
+    hosts.
+
+    The first version took sums with other uses as well (51 functions):
+    the sum stays computed, the parameter's register is not saved and the
+    base stays live into the block. regex-automata's `PikeVM::search_imp`
+    changed allocation throughout (+96 instructions of code, -0.4%
+    executed on Linux, regex_search +1.2..1.7% wall time on Windows in three
+    tables). The single-use rule leaves that function alone.
+
+    `=2` changes three more functions and no count for the better
+    (toml 1.1094x -> 1.1099x): kept for measurement only.
+
+    Test `addr_param_goes_back_into_the_addressing_mode`
+    (`pliron-clif-opt/tests/carbon_x64_parity.rs`: a table walk whose
+    header takes the address from the back edge and through a preheader;
+    off one scaled `lea` in the loop and a plain load, on none and a scaled
+    load). Linux gate with the knob set: the five failures of the plain
+    tree and no other.

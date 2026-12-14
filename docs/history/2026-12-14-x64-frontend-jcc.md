@@ -275,3 +275,55 @@ Dropping pad and jump (`=1`) lowers every instruction count (regex_search
 1.0351x -> 1.0265x) but costs toml_roundtrip 2.8% and hashbrown_100k 14%
 cycles on the i7-7700, three runs agreeing; running the pad (`=0`) is
 worse still (hashbrown 1.25x). The default stays.
+
+## `PLIRON_X64_ADDRPARAM=1` (opt-in): what the Windows flate2 gap is
+
+With `LOOPTRIM=2` our probe loop in `compress_inner` and LLVM's differ in
+one thing: LLVM's header loads `movzwl (%r8,%r13,2)`, ours computes that
+address on the latch (`leaq (%r8,%r10,2), %r10`) and loads through it. The
+samples put the gap on the first probe of a trip. None of
+`PLIRON_BUMPHOIST=0`, `BUMPEDGE=0`, `AMODESHARE=0`, `LSR=0`, `AMODESPLIT=0`
+removes the `lea`; a dump after every step shows the pipeline's `paramsink`
+makes it (the header's index parameter becomes an address parameter, each
+edge computing `iadd(iadd(x, x), base)`). `paramsink` takes no target, and
+on x86-64 the sum it sinks is free in the load.
+
+`PLIRON_PARAMSINK=0` on Linux, exact instructions against LLVM (min of 5),
+default -> off: flate2_deflate 1.0215x -> 1.0022x, regex_search 1.0351x ->
+1.0300x, hashbrown_100k 0.9944x -> 0.9849x (noisy), toml_roundtrip 1.1094x
+-> 1.1102x, the rest equal; geomean 1.0134x -> 1.0092x. `paramsink.rs` is
+not this lane's file, so the address case is undone on the Cranelift side
+instead (`Context::x64_addr_param`,
+`vendor/cranelift-codegen/PLIRON_PATCH.md` #183): flate2 1.0215x ->
+1.0048x, nothing else moves. On Windows, where the gap was measured,
+flate2_deflate goes from 1.051..1.063x to 1.009..1.013x of LLVM's time in
+four tables of 11 and the geomean of the eight sits at 0.998..1.006x.
+
+For the owner of `pliron-clif-opt`, what `PLIRON_PARAMSINK=0` gains beyond
+that on x86-64:
+
+- regex_search -0.6% instructions is one function,
+  `LookMatcher::is_word_unicode` (22.8M of 368M): the final `cmp; setne`
+  of the two word tests is sunk onto the edge ahead of the error branch,
+  its result lands in a callee-saved register (one more `push`/`pop`
+  pair) and is moved to `eax` in the return block. Three instructions a
+  call. The other edges pass constants, which is the case the pass is
+  for, so `ADDRPARAM=2` (every edge an `icmp`) does not see it.
+- flate2's last 0.26% was not looked at.
+
+### The calls, logged
+
+- Opt-in in its first commit, as every new transform. The measurements
+  argue for an x86-64 default: one workload gains on both hosts, no
+  instruction count rises, and the Windows rows that move without it
+  move the same way between two tables of one binary.
+- The first version of the pass also rewrote parameters whose edge sums
+  had other uses. Windows showed regex_search 1.2..1.7% slower with it in
+  three tables while Linux counted 0.4% fewer instructions there: the
+  rewrite saved nothing in `PikeVM::search_imp` and shifted its register
+  allocation. Narrowed rather than argued with.
+- Linux cycles in the plain build are placement: toml_roundtrip reads
+  1.080x -> 1.101x with one instruction of its code different, and
+  1.0872x -> 1.0852x once both sides align their branches
+  (`PLIRON_X64_JCCALIGN=1`). Logged because a plain-build table on this
+  host shows a toml loss that is not the pass.
