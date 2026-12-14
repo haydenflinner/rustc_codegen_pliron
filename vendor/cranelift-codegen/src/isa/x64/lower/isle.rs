@@ -559,6 +559,94 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON.get_or_init(|| std::env::var_os("PLIRON_X64_PACKUSDW").is_none_or(|v| v != "0"))
     }
 
+    #[inline]
+    fn pliron_x64_band_movzx(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_BAND_MOVZX").is_none_or(|v| v != "0"))
+    }
+
+    #[inline]
+    fn pliron_x64_vecbuild4(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_VECBUILD4").is_none_or(|v| v != "0"))
+    }
+
+    fn pliron_band_movzx_mode(&mut self, ty: Type, mask: u64) -> Option<ExtMode> {
+        if !self.pliron_x64_band_movzx() {
+            return None;
+        }
+        let eff = match ty {
+            I32 => mask & 0xffff_ffff,
+            I64 => mask,
+            _ => return None,
+        };
+        match eff {
+            0xff => Some(ExtMode::BL),
+            0xffff => Some(ExtMode::WL),
+            0xffff_ffff if ty == I64 => Some(ExtMode::LQ),
+            _ => None,
+        }
+    }
+
+    fn pliron_band_i64_hi_u32(&mut self, mask: u64) -> Option<u32> {
+        if !self.pliron_x64_band_movzx() {
+            return None;
+        }
+        (mask >= 0x8000_0000 && mask < u64::from(u32::MAX)).then_some(mask as u32)
+    }
+
+    fn pliron_pos_simm8(&mut self, src: &GprMemImm) -> Option<i8> {
+        if !self.pliron_x64_band_movzx() {
+            return None;
+        }
+        match src.clone().to_reg_mem_imm() {
+            RegMemImm::Imm { simm32 } => {
+                let s = i8::try_from(simm32.cast_signed()).ok()?;
+                (s >= 0).then_some(s)
+            }
+            _ => None,
+        }
+    }
+
+    fn pliron_pos_simm32(&mut self, src: &GprMemImm) -> Option<u32> {
+        if !self.pliron_x64_band_movzx() {
+            return None;
+        }
+        match src.clone().to_reg_mem_imm() {
+            RegMemImm::Imm { simm32 } => {
+                let s = simm32.cast_signed();
+                (s > i32::from(i8::MAX)).then_some(simm32)
+            }
+            _ => None,
+        }
+    }
+
+    fn pliron_test_narrow_u8(&mut self, ty: Type, src: &GprMemImm) -> Option<u8> {
+        if ty == I8 {
+            return None;
+        }
+        let eff = pliron_test_eff_mask(ty, src)?;
+        u8::try_from(eff).ok()
+    }
+
+    fn pliron_test_narrow_u32(&mut self, ty: Type, src: &GprMemImm) -> Option<u32> {
+        if !matches!(ty, I16 | I64) {
+            return None;
+        }
+        let eff = pliron_test_eff_mask(ty, src)?;
+        if eff <= 0xff {
+            return None;
+        }
+        u32::try_from(eff).ok()
+    }
+
+    fn pliron_test_i64_hi_u32(&mut self, imm: u64) -> Option<u32> {
+        if !pliron_x64_test_narrow() {
+            return None;
+        }
+        (imm >= 0x8000_0000 && imm <= u64::from(u32::MAX)).then_some(imm as u32)
+    }
+
     /// PLIRON (`PLIRON_X64_NARROWAND`, default on, `=0` disables): lower
     /// narrow constant masks as wide zero-extending 32-bit `and`s.
     #[inline]
@@ -694,15 +782,24 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         let inputs = self.lower_ctx.get_value_as_source_or_const(val);
 
         if let Some(c) = inputs.constant {
-            if c != 0 {
+            let ty = self.value_type(val);
+            let cheap_int_imm = ty.is_int()
+                && ty.bits() <= 64
+                && (c <= u64::from(u32::MAX)
+                    || i32::try_from(c as i64).is_ok()
+                    || ty.bits() <= 32)
+                && pliron_x64_regmem_imm32();
+            if c != 0 && !cheap_int_imm {
                 // A load from the constant pool is better than a
                 // rematerialization into a register, because it reduces
                 // register pressure.
                 let vcode_constant = self.emit_u64_le_const(c);
                 return RegMem::mem(SyntheticAmode::ConstantOffset(vcode_constant));
             }
-            // Zero materializes as `xorl` — cheaper than a constant-pool
-            // load in hot loops (e.g. cmov of an Option niche sentinel).
+            // Zero materializes as `xorl` (and 32-bit / simm32 integer
+            // constants as 5-7 byte `rematerialize_cheap` moves) — faster and
+            // smaller than an 8-byte `.text` constant-pool load in hot loops
+            // (e.g. cmov in binary search).
             return RegMem::reg(self.put_in_reg(val));
         }
 
@@ -1166,6 +1263,21 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
 
     fn sink_load(&mut self, load: &SinkableLoad) -> SyntheticAmode {
         self.lower_ctx.sink_inst(load.inst);
+        if pliron_x64_sink_amode() {
+            let flags = self
+                .lower_ctx
+                .memflags(load.addr_input.insn)
+                .expect("Instruction with amode should have memflags");
+            let addr_val = self
+                .lower_ctx
+                .input_as_value(load.addr_input.insn, load.addr_input.input);
+            return generated_code::constructor_to_amode(
+                self,
+                flags.into(),
+                addr_val,
+                Offset32::new(load.offset),
+            );
+        }
         let addr = lower_to_amode(self.lower_ctx, load.addr_input, load.offset);
         SyntheticAmode::Real(addr)
     }
@@ -2891,4 +3003,37 @@ fn su_amode_enabled() -> bool {
     *ON.get_or_init(|| !matches!(std::env::var("PLIRON_X64_SUAMODE").as_deref(), Ok("0")))
 }
 
+#[inline]
+fn pliron_x64_regmem_imm32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PLIRON_X64_REGMEM_IMM32").is_some_and(|v| v == "1"))
+}
 
+#[inline]
+fn pliron_x64_sink_amode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PLIRON_X64_SINK_AMODE").is_none_or(|v| v != "0"))
+}
+
+#[inline]
+fn pliron_x64_test_narrow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PLIRON_X64_TEST_NARROW").is_none_or(|v| v != "0"))
+}
+
+fn pliron_test_eff_mask(ty: Type, src: &GprMemImm) -> Option<u64> {
+    if !pliron_x64_test_narrow() {
+        return None;
+    }
+    let RegMemImm::Imm { simm32 } = src.clone().to_reg_mem_imm() else {
+        return None;
+    };
+    let sext64 = (simm32 as i32 as i64) as u64;
+    match ty {
+        I8 => Some(sext64 & 0xff),
+        I16 => Some(sext64 & 0xffff),
+        I32 => Some(sext64 & 0xffff_ffff),
+        I64 => Some(sext64),
+        _ => None,
+    }
+}

@@ -429,6 +429,96 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         *ON.get_or_init(|| std::env::var("PLIRON_XREDUCE").as_deref() != Ok("0"))
     }
 
+    fn pliron_add_const_push_ok(
+        &mut self,
+        ty: Type,
+        inner: Value,
+        x: Value,
+        y: Value,
+        k_imm: Imm64,
+    ) -> bool {
+        if !pliron_add_reassoc_dom_on() {
+            return false;
+        }
+        if i32::try_from(self.i64_sextend_imm64(ty, k_imm)).is_err() {
+            return false;
+        }
+        let dfg = &self.ctx.func.dfg;
+        if !pliron_eclass_single_use(dfg, self.ctx.orig_use_count, inner)
+            || pliron_eclass_has_iconst(dfg, x)
+            || pliron_eclass_has_iconst(dfg, y)
+        {
+            return false;
+        }
+        let bx = self.ctx.available_block[x];
+        let by = self.ctx.available_block[y];
+        !(bx != by && self.ctx.domtree.block_dominates(bx, by))
+    }
+
+    /// PLIRON (`PLIRON_ADD_REASSOC_DOM`, default on, `=0` off): given a
+    /// three-term non-constant sum `(a + b) + c` whose inner `iadd` is
+    /// single-use, if `c` and one of `{a, b}` are both available in blocks
+    /// strictly dominating the remaining inner term `w`, return `(u, v, w)`
+    /// with `u.as_u32() <= v.as_u32()` so `(u + v)` hoists to the earlier
+    /// dominator block and GVN-deduplicates across commuted probes.
+    fn pliron_add_reassoc_dom(
+        &mut self,
+        inner: Value,
+        a: Value,
+        b: Value,
+        c: Value,
+    ) -> Option<ValueArray3> {
+        if !pliron_add_reassoc_dom_on() {
+            return None;
+        }
+        let dfg = &self.ctx.func.dfg;
+        if !pliron_eclass_single_use(dfg, self.ctx.orig_use_count, inner)
+            || pliron_eclass_has_iconst(dfg, a)
+            || pliron_eclass_has_iconst(dfg, b)
+            || pliron_eclass_has_iconst(dfg, c)
+        {
+            return None;
+        }
+        let avail = &self.ctx.available_block;
+        let dom = self.ctx.domtree;
+        let strict_dom = |x: Value, y: Value| -> bool {
+            let bx = avail[x];
+            let by = avail[y];
+            bx != by && dom.block_dominates(bx, by)
+        };
+        let (mut u, mut v, w) = if strict_dom(a, b) && strict_dom(c, b) {
+            (a, c, b)
+        } else if strict_dom(b, a) && strict_dom(c, a) {
+            (b, c, a)
+        } else {
+            return None;
+        };
+        if u.as_u32() > v.as_u32() {
+            core::mem::swap(&mut u, &mut v);
+        }
+        Some([u, v, w])
+    }
+
+    fn pliron_select_zero_eq_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_SELECT_ZERO_EQ").as_deref() != Ok("0"))
+    }
+
+    fn pliron_value_known_nonzero(&mut self, v: Value) -> bool {
+        pliron_known_nonzero(&self.ctx.func.dfg, v, 3)
+    }
+
+    fn pliron_composite_known_nonzero(&mut self, v: Value) -> bool {
+        let dfg = &self.ctx.func.dfg;
+        !pliron_eclass_has_iconst(dfg, v) && pliron_known_nonzero(dfg, v, 3)
+    }
+
+    fn pliron_niche_select_arm_ok(&mut self, sel: Value, arm: Value) -> bool {
+        let dfg = &self.ctx.func.dfg;
+        pliron_eclass_single_use(dfg, self.ctx.orig_use_count, sel)
+            && pliron_can_collapse_zero_select(dfg, self.ctx.orig_use_count, arm, 2)
+    }
+
     /// `x << k` keeps no bit below `n` when the effective shift — the
     /// amount modulo the word width, CLIF's masking semantics — is at
     /// least `n`.
@@ -658,4 +748,235 @@ fn pliron_fcmp(cc: FloatCC, a: f64, b: f64) -> u64 {
         FloatCC::UnorderedOrGreaterThan => matches!(o, None | Some(Greater)),
         FloatCC::UnorderedOrGreaterThanOrEqual => matches!(o, None | Some(Greater | Equal)),
     })
+}
+
+#[inline]
+fn pliron_add_reassoc_dom_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ADD_REASSOC_DOM").as_deref() != Ok("0"))
+}
+
+fn pliron_eclass_single_use(
+    dfg: &crate::ir::DataFlowGraph,
+    orig_use_count: &cranelift_entity::SecondaryMap<Value, u8>,
+    root: Value,
+) -> bool {
+    let mut stack: SmallVec<[Value; 8]> = smallvec![root];
+    let mut seen: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut total = 0u8;
+    let mut budget = 16usize;
+    while let Some(v) = stack.pop() {
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        if seen.contains(&v) {
+            continue;
+        }
+        seen.push(v);
+        total = total.saturating_add(orig_use_count[v]);
+        if total > 1 {
+            return false;
+        }
+        if let ValueDef::Union(x, y) = dfg.value_def(v) {
+            stack.push(x);
+            stack.push(y);
+        }
+    }
+    true
+}
+
+fn pliron_eclass_has_zero_iconst(dfg: &crate::ir::DataFlowGraph, root: Value) -> bool {
+    let ty = dfg.value_type(root);
+    if !ty.is_int() || ty.bits() > 64 {
+        return false;
+    }
+    let mask = if ty.bits() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ty.bits()) - 1
+    };
+    let mut stack: SmallVec<[Value; 8]> = smallvec![root];
+    let mut budget = 8usize;
+    while let Some(v) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        match dfg.value_def(v) {
+            ValueDef::Union(x, y) => {
+                stack.push(x);
+                stack.push(y);
+            }
+            ValueDef::Result(inst, _) => {
+                if let InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } = dfg.insts[inst]
+                    && (imm.bits() as u64) & mask == 0
+                {
+                    return true;
+                }
+            }
+            ValueDef::Param(..) => {}
+        }
+    }
+    false
+}
+
+fn pliron_can_collapse_zero_select(
+    dfg: &crate::ir::DataFlowGraph,
+    orig_use_count: &cranelift_entity::SecondaryMap<Value, u8>,
+    root: Value,
+    depth: u8,
+) -> bool {
+    if !pliron_eclass_single_use(dfg, orig_use_count, root) {
+        return false;
+    }
+    let mut stack: SmallVec<[Value; 8]> = smallvec![root];
+    let mut budget = 8usize;
+    while let Some(v) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        match dfg.value_def(v) {
+            ValueDef::Union(x, y) => {
+                stack.push(x);
+                stack.push(y);
+            }
+            ValueDef::Result(inst, _) => {
+                if let InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [_, x, y],
+                } = dfg.insts[inst]
+                {
+                    let x_zero = pliron_eclass_has_zero_iconst(dfg, x);
+                    let y_zero = pliron_eclass_has_zero_iconst(dfg, y);
+                    let x_nz = !x_zero && pliron_known_nonzero(dfg, x, 3);
+                    let y_nz = !y_zero && pliron_known_nonzero(dfg, y, 3);
+                    if (x_zero && y_nz) || (x_nz && y_zero) {
+                        return true;
+                    }
+                    if depth > 0
+                        && ((y_nz
+                            && pliron_can_collapse_zero_select(
+                                dfg,
+                                orig_use_count,
+                                x,
+                                depth - 1,
+                            ))
+                            || (x_nz
+                                && pliron_can_collapse_zero_select(
+                                    dfg,
+                                    orig_use_count,
+                                    y,
+                                    depth - 1,
+                                )))
+                    {
+                        return true;
+                    }
+                }
+            }
+            ValueDef::Param(..) => {}
+        }
+    }
+    false
+}
+
+fn pliron_eclass_has_iconst(dfg: &crate::ir::DataFlowGraph, root: Value) -> bool {
+    let mut stack: SmallVec<[Value; 8]> = smallvec![root];
+    let mut budget = 8usize;
+    while let Some(v) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        match dfg.value_def(v) {
+            ValueDef::Union(x, y) => {
+                stack.push(x);
+                stack.push(y);
+            }
+            ValueDef::Result(inst, _) => {
+                if matches!(
+                    dfg.insts[inst],
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        ..
+                    }
+                ) {
+                    return true;
+                }
+            }
+            ValueDef::Param(..) => {}
+        }
+    }
+    false
+}
+
+fn pliron_known_nonzero(dfg: &crate::ir::DataFlowGraph, root: Value, depth: u8) -> bool {
+    let ty = dfg.value_type(root);
+    if !ty.is_int() || ty.bits() > 64 {
+        return false;
+    }
+    let mask = if ty.bits() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << ty.bits()) - 1
+    };
+    let mut stack: SmallVec<[Value; 8]> = smallvec![root];
+    let mut budget = 8usize;
+    while let Some(v) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        match dfg.value_def(v) {
+            ValueDef::Union(x, y) => {
+                stack.push(x);
+                stack.push(y);
+            }
+            ValueDef::Result(inst, _) => match dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => {
+                    if (imm.bits() as u64) & mask != 0 {
+                        return true;
+                    }
+                }
+                InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [_, x, y],
+                } if depth > 0 => {
+                    if pliron_known_nonzero(dfg, x, depth - 1)
+                        && pliron_known_nonzero(dfg, y, depth - 1)
+                    {
+                        return true;
+                    }
+                }
+                InstructionData::Binary {
+                    opcode: Opcode::Bor,
+                    args: [x, y],
+                } if depth > 0 => {
+                    if pliron_known_nonzero(dfg, x, depth - 1)
+                        || pliron_known_nonzero(dfg, y, depth - 1)
+                    {
+                        return true;
+                    }
+                }
+                InstructionData::Unary {
+                    opcode: Opcode::Uextend | Opcode::Sextend,
+                    arg,
+                } if depth > 0 => {
+                    if pliron_known_nonzero(dfg, arg, depth - 1) {
+                        return true;
+                    }
+                }
+                _ => {}
+            },
+            ValueDef::Param(..) => {}
+        }
+    }
+    false
 }

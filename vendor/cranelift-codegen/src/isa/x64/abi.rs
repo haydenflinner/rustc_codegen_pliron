@@ -89,6 +89,46 @@ fn machine_env_inner(flags: &settings::Flags, call_conv: isa::CallConv, hi_in: b
         std::env::var_os("PLIRON_X64_SYSV_ENV").is_some_and(|v| v == "1")
     });
     let win64 = call_conv == isa::CallConv::WindowsFastcall && !sysv_env;
+    let win64_tail = call_conv == isa::CallConv::Tail
+        && tail_winargs()
+        && !sysv_env
+        && win_tail_env_on();
+    if win64_tail {
+        return match (flags.enable_pinned_reg(), free_rbp, hi) {
+            (true, false, false) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(true, false, false);
+                &MACHINE_ENV
+            }
+            (true, false, true) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(true, false, true);
+                &MACHINE_ENV
+            }
+            (true, true, false) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(true, true, false);
+                &MACHINE_ENV
+            }
+            (true, true, true) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(true, true, true);
+                &MACHINE_ENV
+            }
+            (false, false, false) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(false, false, false);
+                &MACHINE_ENV
+            }
+            (false, false, true) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(false, false, true);
+                &MACHINE_ENV
+            }
+            (false, true, false) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(false, true, false);
+                &MACHINE_ENV
+            }
+            (false, true, true) => {
+                static MACHINE_ENV: MachineEnv = create_reg_env_win64_tail(false, true, true);
+                &MACHINE_ENV
+            }
+        };
+    }
     match (flags.enable_pinned_reg(), free_rbp, hi, win64) {
         (true, false, false, false) => {
             static MACHINE_ENV: MachineEnv = create_reg_env_systemv(true, false, false);
@@ -1555,6 +1595,13 @@ fn tail_winargs() -> bool {
     *ON && tail_winxmm()
 }
 
+fn win_tail_env_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("PLIRON_X64_WIN_TAIL_ENV").map_or(true, |v| v != "0")
+    });
+    *ON
+}
+
 /// PLIRON: xmm8-15 are callee-saved under `CallConv::Tail` on Windows;
 /// xmm6/7 join them when `tail_winargs` removes them from the arg set
 /// (stock Tail passes and returns floats in xmm0-7).
@@ -1867,6 +1914,37 @@ const fn create_reg_env_systemv(enable_pinned_reg: bool, free_rbp: bool, high_xm
         }
     }
 
+    env
+}
+
+/// PLIRON (`PLIRON_X64_WIN_TAIL_ENV`, default on, `=0` off): Windows
+/// `CallConv::Tail` register environment. `CallConv::Tail` treats `rsi`
+/// and `rdi` as volatile argument registers even on Windows, while
+/// `tail_winxmm` + `tail_winargs` make `xmm6..15` callee-saved. Using
+/// `create_reg_env_systemv` previously put `xmm6` and `xmm7` in the
+/// preferred XMM set, causing `regalloc2` to allocate `xmm6`/`xmm7` for
+/// free and pay a 32-byte `movdqu` prologue/epilogue + SEH unwind frame in
+/// internal Rust functions (e.g. `tiny_skia` `walk_edges`).
+const fn create_reg_env_win64_tail(
+    enable_pinned_reg: bool,
+    free_rbp: bool,
+    high_xmm: bool,
+) -> MachineEnv {
+    const fn preg(r: Reg) -> PReg {
+        r.to_real_reg().unwrap().preg()
+    }
+
+    let mut env = create_reg_env_systemv(enable_pinned_reg, free_rbp, high_xmm);
+    env.preferred_regs_by_class[1] = PRegSet::empty()
+        .with(preg(regs::xmm0()))
+        .with(preg(regs::xmm1()))
+        .with(preg(regs::xmm2()))
+        .with(preg(regs::xmm3()))
+        .with(preg(regs::xmm4()))
+        .with(preg(regs::xmm5()));
+    env.non_preferred_regs_by_class[1] = env.non_preferred_regs_by_class[1]
+        .with(preg(regs::xmm6()))
+        .with(preg(regs::xmm7()));
     env
 }
 

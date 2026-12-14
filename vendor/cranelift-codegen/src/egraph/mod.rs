@@ -158,13 +158,14 @@ where
     // Borrowed from EgraphPass:
     pub(crate) func: &'opt mut Function,
     pub(crate) value_to_opt_value: &'opt mut SecondaryMap<Value, Value>,
-    available_block: &'opt mut SecondaryMap<Value, Block>,
+    pub(crate) available_block: &'opt mut SecondaryMap<Value, Block>,
+    pub(crate) orig_use_count: &'opt mut SecondaryMap<Value, u8>,
     eclass_size: &'opt mut SecondaryMap<Value, u8>,
     pub(crate) gvn_map: &'opt mut ScopedHashMap<(Type, InstructionData), Option<Value>>,
     pub(crate) gvn_map_blocks: &'opt Vec<Block>,
     pub(crate) remat_values: &'opt mut FxHashSet<Value>,
     pub(crate) stats: &'opt mut Stats,
-    domtree: &'opt DominatorTree,
+    pub(crate) domtree: &'opt DominatorTree,
     /// The pre-egraph control-flow graph, used by the alias analysis to lazily
     /// build a post-dominator tree for dead-store elimination.
     cfg: &'opt ControlFlowGraph,
@@ -267,6 +268,9 @@ where
                 self.value_to_opt_value[result] = orig_result;
                 self.stats.renames.push((orig_result, result, false));
                 self.available_block[result] = self.available_block[orig_result];
+                self.orig_use_count[orig_result] = self.orig_use_count[orig_result]
+                    .saturating_add(self.orig_use_count[result])
+                    .min(2);
             }
             orig_result
         } else {
@@ -945,6 +949,16 @@ impl<'a> EgraphPass<'a> {
             }
             self.keep_on = true;
         }
+        let mut orig_use_count: SecondaryMap<Value, u8> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+        for block in self.func.layout.blocks() {
+            for inst in self.func.layout.block_insts(block) {
+                for v in self.func.dfg.inst_values(inst) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    orig_use_count[v] = orig_use_count[v].saturating_add(1).min(2);
+                }
+            }
+        }
         let mut cursor = FuncCursor::new(self.func);
 
         // Set to `true` if any skeleton simplification rewrites a terminator and
@@ -1095,6 +1109,7 @@ impl<'a> EgraphPass<'a> {
                     gvn_map: &mut gvn_map,
                     gvn_map_blocks: &mut gvn_map_blocks,
                     available_block: &mut available_block,
+                    orig_use_count: &mut orig_use_count,
                     eclass_size: &mut eclass_size,
                     rewrite_depth: 0,
                     extractor_fuel: EXTRACTOR_FUEL,
