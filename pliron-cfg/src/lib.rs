@@ -38,6 +38,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: fold multi-variant affine niche-range select compares and
+    // 1-to-1 switches (`select(cond, add(zext?(sub(raw, lo)), off), untagged)`)
+    // plus two-constant select compares directly to single tests on `raw` /
+    // `cond` in `instcombine::fold_niche_discr` and `clif::niche`. Collapses
+    // 7-op `cmovaeq` chains on `syn::buffer::Entry` (`peek_punct` /
+    // `TokenBuffer`) and `Option<RawInner>` drop guards to single `cmpl`
+    // instructions. Linux x86-64 PMU isolated over `bce41338` (8/8 bit-exact):
+    // syn_parse 1.134x -> 1.071x wall (1.085x cycles, insns 1.176x -> 1.141x),
+    // toml_roundtrip 1.272x -> 1.158x wall (1.184x cycles, L1i misses 4.704x ->
+    // 3.004x), hashbrown_100k -3.4% insns. `PLIRON_NICHE_DISCR=0` off.
+    "PLIRON_NICHE_DISCR",
     // 2026-12-13: bounded constant-trip natural-loop unrolling on pliron IR
     // (after sroa, before constload) plus CLIF const_tables integer load
     // folding before egraph/egraph2. Unrolls fixed-table slice::Iter loops
