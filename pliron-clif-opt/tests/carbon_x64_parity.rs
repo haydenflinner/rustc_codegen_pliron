@@ -1682,3 +1682,114 @@ block0(v0: i64):
         "expected non-simm8 `$I16` memory compares widened to `cmpl`:\n{asm}"
     );
 }
+
+/// A function shaped like miniz_oxide's `compress_inner` around its
+/// match-length loop: `live` values loaded up front and stored twice per trip
+/// of a loop nested `nest` deep (so they outweigh everything else), and beside
+/// that loop a small word-compare loop (`block80`/`block81`) that reads none of
+/// them, all inside two more loops.
+fn through_values_around_compare_loop(live: usize, nest: usize) -> String {
+    use std::fmt::Write;
+    let mut o = String::from(
+        "function %hole(i64, i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64, v2: i64):\n",
+    );
+    for i in 0..live {
+        writeln!(o, "    v{} = load.i64 notrap v0+{}", 10 + i, 8 * i).unwrap();
+    }
+    o.push_str(
+        "    v400 = iconst.i64 -1
+    v402 = iconst.i64 1
+    v403 = iconst.i64 16
+    jump block30(v2)
+
+block30(v300: i64):
+    jump block31(v2)
+
+block31(v301: i64):
+    jump block1(v2)
+
+block1(v3: i64):
+",
+    );
+    for d in 0..nest {
+        writeln!(o, "    jump block{}(v2)\n\nblock{}(v{}: i64):", 10 + d, 10 + d, 100 + d).unwrap();
+    }
+    for k in 0..2 {
+        for i in 0..live {
+            writeln!(o, "    store notrap v{}, v1+{}", 10 + i, 8 * i + 512 * k).unwrap();
+        }
+    }
+    for d in (0..nest).rev() {
+        let n = 150 + d;
+        writeln!(o, "    v{n} = iadd v{}, v400", 100 + d).unwrap();
+        writeln!(o, "    brif v{n}, block{}(v{n}), block{}\n\nblock{}:", 10 + d, 50 + d, 50 + d).unwrap();
+    }
+    o.push_str(
+        "    v200 = load.i64 notrap v1+4000
+    v201 = load.i64 notrap v1+4008
+    v202 = load.i64 notrap v1+4016
+    v203 = iconst.i64 0
+    jump block80(v200, v203)
+
+block80(v210: i64, v211: i64):
+    v213 = iadd v210, v201
+    v500 = load.i64 notrap v210
+    v501 = load.i64 notrap v213
+    v502 = bxor v500, v501
+    v503 = load.i64 notrap v210+8
+    v504 = load.i64 notrap v213+8
+    v505 = bxor v503, v504
+    v506 = bor v502, v505
+    brif v506, block82(v210, v211), block81
+
+block81:
+    v216 = iadd v210, v403
+    v217 = iadd v211, v402
+    v218 = icmp slt v217, v202
+    brif v218, block80(v216, v217), block82(v216, v217)
+
+block82(v220: i64, v221: i64):
+    store notrap v220, v1+4024
+    store notrap v221, v1+4032
+    v230 = iadd v3, v400
+    brif v230, block1(v230), block90
+
+block90:
+    v321 = iadd v301, v400
+    brif v321, block31(v321), block96
+
+block96:
+    v320 = iadd v300, v400
+    brif v320, block30(v320), block95
+
+block95:
+    return v10
+}
+",
+    );
+    o
+}
+
+#[test]
+fn hole_eviction_keeps_compare_loop_state_in_registers() {
+    // `PLIRON_RA2_HOLEVICT` (default on, `=0` off). Fourteen values are live
+    // across the compare loop and heavier than its cursor, counter and loaded
+    // words, so without the hole eviction the loop loses every register and
+    // carries its state through `(%rsp)` (six stack accesses in `block80`).
+    // With it, through values are split around the loop instead.
+    let clif = through_values_around_compare_loop(14, 4);
+    let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
+    let mut stack_refs = std::collections::HashMap::<&str, usize>::new();
+    let mut cur = "";
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            cur = line.split("; ").nth(1).unwrap_or("").trim();
+        } else if line.contains("(%rsp)") {
+            *stack_refs.entry(cur).or_default() += 1;
+        }
+    }
+    let n = |b: &str| stack_refs.get(b).copied().unwrap_or(0);
+    assert!(asm.contains("; block80") && asm.contains("; block81"), "loop blocks not found:\n{asm}");
+    assert_eq!(n("block80"), 0, "compare loop header touches the stack:\n{asm}");
+    assert!(n("block81") <= 1, "compare loop latch touches the stack {} times:\n{asm}", n("block81"));
+}

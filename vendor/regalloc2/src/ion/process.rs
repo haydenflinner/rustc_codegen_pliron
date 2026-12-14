@@ -1809,6 +1809,18 @@ impl<'a, F: Function> Env<'a, F> {
                         conf
                     );
                 }
+                // PLIRON `PLIRON_RA2_HOLEVICT` (`=0` off): a bundle inside one small
+                // cycle takes the register of bundles that only pass
+                // through the cycle, which are split around it
+                // (`ion/holevict.rs`). Before the region split: that one
+                // places this bundle, and inside the loop there is no
+                // register left to place it in.
+                if crate::holevict_on()
+                    && matches!(req, Requirement::Register)
+                    && self.try_hole_evict(bundle, class, hint, &mut scratch)
+                {
+                    break 'outer;
+                }
                 // PLIRON `PLIRON_RA2_REGION=1`: decide per block where the
                 // bundle lives in one register and where on the stack
                 // (`ion/regionsplit.rs`) instead of splitting at the first

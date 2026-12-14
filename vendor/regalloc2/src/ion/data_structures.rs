@@ -330,6 +330,10 @@ pub struct SpillSet {
     /// PLIRON (`PLIRON_RA2_USESPLIT`): a use-cluster gap split already ran
     /// for this spillset; do not loop when `MAX_SPLITS` is hit again.
     pub use_cluster_done: bool,
+    /// PLIRON (`PLIRON_RA2_HOLEVICT`): holes cut into bundles of this
+    /// spillset to free a register over a loop it only passes through
+    /// (capped by `PLIRON_RA2_HOLEVICT_PER`).
+    pub hole_count: u8,
 
     /// The aggregate [`CodeRange`] of all involved [`LiveRange`]s. The effect of this abstraction
     /// is that we attempt to allocate one spill slot for the extent of a bundle. For fragmented

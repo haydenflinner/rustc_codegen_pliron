@@ -38,6 +38,7 @@ pub(crate) mod postopt;
 pub(crate) mod rehome;
 pub(crate) mod potts;
 pub(crate) mod regionsplit;
+pub(crate) mod holevict;
 pub(crate) mod spillhoist;
 pub(crate) mod hints;
 
