@@ -49,6 +49,34 @@ fn anymem_xmm_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_X64_ANYMEM_XMM").as_deref() != Ok("0"))
 }
 
+#[inline]
+fn reloadfold_cmp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_X64_RELOADFOLD_CMP").as_deref() != Ok("0"))
+}
+
+/// Fold `rm` in a binary compare (`cmp`/`ucomis*`) only when the other
+/// register operand does not also read `reg`.
+#[inline]
+fn fold_cmp_rm(
+    rm: &mut asm::GprMem<Gpr, Gpr>,
+    other: Gpr,
+    reg: Reg,
+    mem: asm::Amode<Gpr>,
+) -> bool {
+    other.to_reg() != reg && fold_rm(rm, reg, mem)
+}
+
+#[inline]
+fn fold_xmm_cmp_rm(
+    rm: &mut asm::XmmMem<Xmm, Gpr>,
+    other: Xmm,
+    reg: Reg,
+    mem: asm::Amode<Gpr>,
+) -> bool {
+    other.to_reg() != reg && fold_xmm_rm(rm, reg, mem)
+}
+
 /// `test` is commutative, so a spilled register in the encoding's register
 /// operand can move to the r/m operand by swapping the two register operands.
 #[inline]
@@ -137,8 +165,8 @@ pub(crate) fn fold_reload_operand(inst: &mut Inst, reg: Reg, spill_offset: i32) 
             I::maxsd_a(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
             I::sqrtss_a(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
             I::sqrtsd_a(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
-            I::ucomiss_a(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
-            I::ucomisd_a(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
+            I::ucomiss_a(i) => fold_xmm_cmp_rm(&mut i.xmm_m32, *i.xmm1.as_ref(), reg, mem),
+            I::ucomisd_a(i) => fold_xmm_cmp_rm(&mut i.xmm_m64, *i.xmm1.as_ref(), reg, mem),
             I::cmpss_a(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
             I::cmpsd_a(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
             I::cvtss2sd_a(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
@@ -165,8 +193,8 @@ pub(crate) fn fold_reload_operand(inst: &mut Inst, reg: Reg, spill_offset: i32) 
             I::vmaxsd_b(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
             I::vsqrtss_b(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
             I::vsqrtsd_b(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
-            I::vucomiss_a(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
-            I::vucomisd_a(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
+            I::vucomiss_a(i) => fold_xmm_cmp_rm(&mut i.xmm_m32, *i.xmm2.as_ref(), reg, mem),
+            I::vucomisd_a(i) => fold_xmm_cmp_rm(&mut i.xmm_m64, *i.xmm2.as_ref(), reg, mem),
             I::vcmpss_b(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
             I::vcmpsd_b(i) => fold_xmm_rm(&mut i.xmm_m64, reg, mem),
             I::vcvtss2sd_b(i) => fold_xmm_rm(&mut i.xmm_m32, reg, mem),
@@ -381,19 +409,83 @@ pub(crate) fn fold_reload_operand(inst: &mut Inst, reg: Reg, spill_offset: i32) 
         I::xorq_rm(i) => fold_rm(&mut i.rm64, reg, mem),
 
         // Comparisons read both operands. Both directions are covered: the
-        // memory-capable operand is `rm` in either encoding.
-        I::cmpb_rm(i) => fold_rm(&mut i.rm8, reg, mem),
-        I::cmpw_rm(i) => fold_rm(&mut i.rm16, reg, mem),
-        I::cmpl_rm(i) => fold_rm(&mut i.rm32, reg, mem),
-        I::cmpq_rm(i) => fold_rm(&mut i.rm64, reg, mem),
-        I::cmpb_mr(i) => fold_rm(&mut i.rm8, reg, mem),
-        I::cmpw_mr(i) => fold_rm(&mut i.rm16, reg, mem),
-        I::cmpl_mr(i) => fold_rm(&mut i.rm32, reg, mem),
-        I::cmpq_mr(i) => fold_rm(&mut i.rm64, reg, mem),
-        I::testb_mr(i) => fold_test(&mut i.rm8, &mut i.r8, reg, mem),
-        I::testw_mr(i) => fold_test(&mut i.rm16, &mut i.r16, reg, mem),
-        I::testl_mr(i) => fold_test(&mut i.rm32, &mut i.r32, reg, mem),
-        I::testq_mr(i) => fold_test(&mut i.rm64, &mut i.r64, reg, mem),
+        // memory-capable operand is `rm` in either encoding. Guard against
+        // `cmp reg, reg` so folding one side never leaves a read of `reg`.
+        I::cmpb_rm(i) => fold_cmp_rm(&mut i.rm8, *i.r8.as_ref(), reg, mem),
+        I::cmpw_rm(i) => fold_cmp_rm(&mut i.rm16, *i.r16.as_ref(), reg, mem),
+        I::cmpl_rm(i) => fold_cmp_rm(&mut i.rm32, *i.r32.as_ref(), reg, mem),
+        I::cmpq_rm(i) => fold_cmp_rm(&mut i.rm64, *i.r64.as_ref(), reg, mem),
+        I::cmpb_mr(i) => fold_cmp_rm(&mut i.rm8, *i.r8.as_ref(), reg, mem),
+        I::cmpw_mr(i) => fold_cmp_rm(&mut i.rm16, *i.r16.as_ref(), reg, mem),
+        I::cmpl_mr(i) => fold_cmp_rm(&mut i.rm32, *i.r32.as_ref(), reg, mem),
+        I::cmpq_mr(i) => fold_cmp_rm(&mut i.rm64, *i.r64.as_ref(), reg, mem),
+        I::cmpb_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm8, reg, mem),
+        I::cmpw_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm16, reg, mem),
+        I::cmpw_mi_sxb(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm16, reg, mem),
+        I::cmpl_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm32, reg, mem),
+        I::cmpl_mi_sxb(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm32, reg, mem),
+        I::cmpq_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm64, reg, mem),
+        I::cmpq_mi_sxb(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm64, reg, mem),
+        I::testb_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm8, reg, mem),
+        I::testw_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm16, reg, mem),
+        I::testl_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm32, reg, mem),
+        I::testq_mi(i) if reloadfold_cmp_enabled() => fold_rm(&mut i.rm64, reg, mem),
+        I::testb_mr(i) => {
+            if i.r8.as_ref().to_reg() == reg
+                && matches!(i.rm8, asm::GprMem::Gpr(g) if g.to_reg() == reg)
+            {
+                if reloadfold_cmp_enabled() {
+                    *inst = asm::inst::cmpb_mi::new(asm::GprMem::Mem(mem), 0).into();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                fold_test(&mut i.rm8, &mut i.r8, reg, mem)
+            }
+        }
+        I::testw_mr(i) => {
+            if i.r16.as_ref().to_reg() == reg
+                && matches!(i.rm16, asm::GprMem::Gpr(g) if g.to_reg() == reg)
+            {
+                if reloadfold_cmp_enabled() {
+                    *inst = asm::inst::cmpw_mi_sxb::new(asm::GprMem::Mem(mem), 0).into();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                fold_test(&mut i.rm16, &mut i.r16, reg, mem)
+            }
+        }
+        I::testl_mr(i) => {
+            if i.r32.as_ref().to_reg() == reg
+                && matches!(i.rm32, asm::GprMem::Gpr(g) if g.to_reg() == reg)
+            {
+                if reloadfold_cmp_enabled() {
+                    *inst = asm::inst::cmpl_mi_sxb::new(asm::GprMem::Mem(mem), 0).into();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                fold_test(&mut i.rm32, &mut i.r32, reg, mem)
+            }
+        }
+        I::testq_mr(i) => {
+            if i.r64.as_ref().to_reg() == reg
+                && matches!(i.rm64, asm::GprMem::Gpr(g) if g.to_reg() == reg)
+            {
+                if reloadfold_cmp_enabled() {
+                    *inst = asm::inst::cmpq_mi_sxb::new(asm::GprMem::Mem(mem), 0).into();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                fold_test(&mut i.rm64, &mut i.r64, reg, mem)
+            }
+        }
 
         // Conditional moves read their r/m source (the destination is a
         // tied read/write operand and is checked separately by the caller).

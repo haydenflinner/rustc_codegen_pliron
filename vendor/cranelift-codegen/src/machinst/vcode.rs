@@ -1885,9 +1885,14 @@ impl<I: VCodeInst> VCode<I> {
         let unlikely: Vec<Vec<bool>> = (0..nb)
             .map(|b| (0..succs[b].len()).map(|k| self.block_order.is_unlikely_succ(BlockIndex::new(b), k)).collect())
             .collect();
+        let eq_unlikely: Vec<Vec<bool>> = (0..nb)
+            .map(|b| (0..succs[b].len()).map(|k| self.block_order.is_eq_unlikely_succ(BlockIndex::new(b), k)).collect())
+            .collect();
         let counts = self.pliron_prof_counts(2);
-        if let Some(freq) = super::placement::with_counts(counts, || {
-            super::placement::frequencies(self.entry.index(), &succs, &cold, &unlikely)
+        if let Some(freq) = super::placement::with_eq_unlikely(eq_unlikely, || {
+            super::placement::with_counts(counts, || {
+                super::placement::frequencies(self.entry.index(), &succs, &cold, &unlikely)
+            })
         }) {
             self.block_freq = freq.into_iter().map(|f| f as f32).collect();
         }
@@ -2507,9 +2512,14 @@ impl<I: VCodeInst> VCode<I> {
             let unlikely: Vec<Vec<bool>> = (0..nb)
                 .map(|b| (0..succs[b].len()).map(|k| self.block_order.is_unlikely_succ(BlockIndex::new(b), k)).collect())
                 .collect();
+            let eq_unlikely: Vec<Vec<bool>> = (0..nb)
+                .map(|b| (0..succs[b].len()).map(|k| self.block_order.is_eq_unlikely_succ(BlockIndex::new(b), k)).collect())
+                .collect();
             let counts = self.pliron_prof_counts(1);
-            if let Some((order, heads)) = super::placement::with_counts(counts, || {
-                super::placement::place(self.entry.index(), &succs, &cold, &empty, &unlikely)
+            if let Some((order, heads)) = super::placement::with_eq_unlikely(eq_unlikely, || {
+                super::placement::with_counts(counts, || {
+                    super::placement::place(self.entry.index(), &succs, &cold, &empty, &unlikely)
+                })
             }) {
                 if order.len() == final_order.len() {
                     final_order = order.into_iter().map(BlockIndex::new).collect();
@@ -2548,11 +2558,16 @@ impl<I: VCodeInst> VCode<I> {
             let unlikely: Vec<Vec<bool>> = (0..nb)
                 .map(|b| (0..succs[b].len()).map(|k| self.block_order.is_unlikely_succ(BlockIndex::new(b), k)).collect())
                 .collect();
+            let eq_unlikely: Vec<Vec<bool>> = (0..nb)
+                .map(|b| (0..succs[b].len()).map(|k| self.block_order.is_eq_unlikely_succ(BlockIndex::new(b), k)).collect())
+                .collect();
             let counts: Vec<Option<u64>> =
                 (0..nb).map(|b| self.block_order.prof_count(BlockIndex::new(b))).collect();
             let order: Vec<usize> = final_order.iter().map(|b| b.index()).collect();
-            if let Some((j, br, bl, fl, bj, bb)) = super::placement::with_counts(counts, || {
-                super::placement::score(self.entry.index(), &succs, &cold, &unlikely, &empty, &order)
+            if let Some((j, br, bl, fl, bj, bb)) = super::placement::with_eq_unlikely(eq_unlikely, || {
+                super::placement::with_counts(counts, || {
+                    super::placement::score(self.entry.index(), &succs, &cold, &unlikely, &empty, &order)
+                })
             }) {
                 let e = ec as f64;
                 super::abi::PLIRON_LAST_LAYOUT
@@ -5371,7 +5386,12 @@ impl<I: VCodeInst> VCode<I> {
                                         };
                                         let rreg = Reg::from(rpreg);
                                         let (uses, defs) = &preg_ops[iix.index()];
-                                        if uses.iter().filter(|r| **r == rreg).count() == 1
+                                        let rreg_uses =
+                                            uses.iter().filter(|r| **r == rreg).count();
+                                        if (rreg_uses == 1
+                                            || (rreg_uses == 2
+                                                && uses.len() == 2
+                                                && defs.is_empty()))
                                             && !defs.iter().any(|r| *r == rreg)
                                         {
                                             candidates

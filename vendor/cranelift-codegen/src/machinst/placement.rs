@@ -30,6 +30,11 @@ const W_BACK: f64 = 124.0;
 const W_NOT_BACK: f64 = 4.0;
 /// A CLIF-hinted unlikely arm against an even sibling (~11%).
 const W_UNLIKELY: f64 = 4.0;
+/// PLIRON (`PLIRON_PLACE_EQPROB`, default on, `=0` off): an unhinted
+/// `var1 == var2` (`>= 16`-bit non-constant integer) arm against its
+/// inequality continuation (~15.8% vs 84.2%), applied only when neither
+/// arm is cold, a back-edge, explicitly hinted, or a loop exit.
+const W_EQ_VAR: f64 = 6.0;
 /// Loop scale cap (LLVM caps at 2^12 per loop; nested loops multiply).
 const SCALE_CAP: f64 = 4096.0;
 const FREQ_CAP: f64 = 1.0e12;
@@ -178,6 +183,9 @@ std::thread_local! {
     /// `analyze` call in progress (`with_counts`). A thread-local so the
     /// two entry points keep their signatures.
     static COUNTS: core::cell::RefCell<Vec<Option<u64>>> = const { core::cell::RefCell::new(Vec::new()) };
+    /// PLIRON (`PLIRON_PLACE_EQPROB`): unhinted `var1 == var2` arms per
+    /// block for the `analyze` call in progress (`with_eq_unlikely`).
+    static EQ_UNLIKELY: core::cell::RefCell<Vec<Vec<bool>>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run `f` (a `frequencies` or `place` call) with real profile counts:
@@ -190,6 +198,15 @@ pub fn with_counts<R>(counts: Vec<Option<u64>>, f: impl FnOnce() -> R) -> R {
     COUNTS.with(|c| *c.borrow_mut() = counts);
     let r = f();
     COUNTS.with(|c| c.borrow_mut().clear());
+    r
+}
+
+/// Run `f` (`frequencies`, `place`, or `score`) with unhinted `var1 == var2`
+/// branch arm tags (`PLIRON_PLACE_EQPROB`).
+pub fn with_eq_unlikely<R>(eq_unlikely: Vec<Vec<bool>>, f: impl FnOnce() -> R) -> R {
+    EQ_UNLIKELY.with(|e| *e.borrow_mut() = eq_unlikely);
+    let r = f();
+    EQ_UNLIKELY.with(|e| e.borrow_mut().clear());
     r
 }
 
@@ -418,6 +435,10 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
             let any_stay = ss.iter().any(|&s| !cold[s] && stays(s) && !is_back(b, s));
             let any_exit = ss.iter().any(|&s| !cold[s] && lp.is_some() && !stays(s));
             let any_hint = unlikely[b].iter().any(|&u| u);
+            let eq_row: Vec<bool> = EQ_UNLIKELY.with(|e| {
+                e.borrow().get(b).cloned().unwrap_or_default()
+            });
+            let any_eq = lp.is_some() && eq_row.iter().any(|&u| u);
             let w: Vec<f64> = ss
                 .iter()
                 .enumerate()
@@ -432,6 +453,8 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
                         if unlikely[b][k] { W_UNLIKELY } else { W_EVEN }
                     } else if any_stay && any_exit {
                         if stays(s) { W_BACK } else { W_NOT_BACK }
+                    } else if any_eq {
+                        if eq_row.get(k).copied().unwrap_or(false) { W_EQ_VAR } else { W_EVEN }
                     } else {
                         W_EVEN
                     }

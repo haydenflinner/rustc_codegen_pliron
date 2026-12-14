@@ -548,10 +548,29 @@
 ;; explicit-state-stack code.
 (decl pure pliron_ishl_and_identity (Type u64 u64) bool)
 (extern constructor pliron_ishl_and_identity pliron_ishl_and_identity)
-(rule 19 (lower (band ty sh @ (ishl _ x (u64_from_iconst s)) (u64_from_iconst mask)))
+(rule 26 (lower (band ty sh @ (ishl _ x (u64_from_iconst s)) (u64_from_iconst mask)))
       (if (ty_int_ref_scalar_64 ty))
       (if-let true (pliron_ishl_and_identity ty s mask))
       (put_in_gpr sh))
+
+;; PLIRON (`PLIRON_X64_BAND_MOVZX`, default on, `=0` disables): lower
+;; 32/64-bit masks by `0xff`, `0xffff`, and `$I64` `0xffff_ffff` to
+;; non-destructive `movzbl`/`movzwl`/`movl` (3-4 bytes instead of 6-7 byte
+;; two-address `and` or 15-byte constant-pool `and`), and `$I64` masks in
+;; `0x8000_0000..0xffff_ffff` directly to 32-bit `andl` (whose upper-32
+;; zeroing matches the 64-bit mask without a constant pool or scratch reg).
+(rule 25 (lower (band (ty_32_or_64 ty) x (u64_from_iconst mask)))
+      (if-let mode (pliron_band_movzx_mode ty mask))
+      (x64_movzx mode (gpr_to_gpr_mem (put_in_gpr x))))
+(rule 24 (lower (band (ty_32_or_64 ty) (u64_from_iconst mask) x))
+      (if-let mode (pliron_band_movzx_mode ty mask))
+      (x64_movzx mode (gpr_to_gpr_mem (put_in_gpr x))))
+(rule 23 (lower (band $I64 x (u64_from_iconst mask)))
+      (if-let imm32 (pliron_band_i64_hi_u32 mask))
+      (x64_andl_mi (put_in_gpr x) imm32))
+(rule 22 (lower (band $I64 (u64_from_iconst mask) x))
+      (if-let imm32 (pliron_band_i64_hi_u32 mask))
+      (x64_andl_mi (put_in_gpr x) imm32))
 
 ;; PLIRON: emit a narrow constant `band` as the corresponding 32-bit
 ;; `and` with the mask truncated to the narrow type. The low bits every
@@ -2075,6 +2094,30 @@
 (rule 1 (lower (insertlane _ vec @ (value_type $I16X8) (sinkable_load_exact val) (u8_from_uimm8 idx)))
   (x64_pinsrw vec val idx))
 
+;; PLIRON (`PLIRON_X64_VECBUILD4`, default on, `=0` disables): 4-lane
+;; `splat` + `insertlane 1, 2, 3` gathers (e.g. `slp.rs` `Pack::Gather` in
+;; `tiny_skia` tails). With SSE4.1, elide the dead `pshufd`/`shufps` splat;
+;; on baseline SSE2, build via a balanced `punpckldq` + `punpcklqdq` (or
+;; `unpcklps` + `movlhps`) tree in 7 insns / 3-cycle latency instead of an
+;; 11-insn / 9-cycle serial `shufps` chain.
+(rule 6 (lower (insertlane _
+                           (insertlane _
+                                       (insertlane _ (splat $I32X4 a) b (u8_from_uimm8 1))
+                                       c (u8_from_uimm8 2))
+                           d (u8_from_uimm8 3)))
+      (if-let true (pliron_x64_vecbuild4))
+      (if-let true (has_sse41))
+      (x64_pinsrd (x64_pinsrd (x64_pinsrd (x64_movd_to_xmm a) b 1) c 2) d 3))
+
+(rule 5 (lower (insertlane _
+                           (insertlane _
+                                       (insertlane _ (splat $I32X4 a) b (u8_from_uimm8 1))
+                                       c (u8_from_uimm8 2))
+                           d (u8_from_uimm8 3)))
+      (if-let true (pliron_x64_vecbuild4))
+      (x64_punpcklqdq (x64_punpckldq (x64_movd_to_xmm a) (x64_movd_to_xmm b))
+                      (x64_punpckldq (x64_movd_to_xmm c) (x64_movd_to_xmm d))))
+
 ;; i32x4.replace_lane
 (rule 1 (lower (insertlane _ vec @ (value_type $I32X4) val (u8_from_uimm8 idx)))
         (if-let true (has_sse41))
@@ -2116,11 +2159,26 @@
 ;; (i64x2.replace_lane 1) with a splat as source for lane 0 -- we can elide
 ;; the splat and just do a move. This turns out to be a common pattern when
 ;; constructing an i64x2 out of two i64s.
-(rule 3 (lower (insertlane _ (splat $I64X2 lane0)
+(rule 4 (lower (insertlane _ (splat $I64X2 lane0)
                            lane1
                            (u8_from_uimm8 1)))
         (if-let true (has_sse41))
         (x64_pinsrq (bitcast_gpr_to_xmm 64 lane0) lane1 1))
+
+(rule 3 (lower (insertlane _ (splat $I64X2 lane0)
+                           lane1
+                           (u8_from_uimm8 1)))
+        (if-let true (pliron_x64_vecbuild4))
+        (x64_punpcklqdq (x64_movq_to_xmm lane0) (x64_movq_to_xmm lane1)))
+
+(rule 7 (lower (insertlane _
+                           (insertlane _
+                                       (insertlane _ (splat $F32X4 a) b (u8_from_uimm8 1))
+                                       c (u8_from_uimm8 2))
+                           d (u8_from_uimm8 3)))
+      (if-let true (pliron_x64_vecbuild4))
+      (x64_movlhps (x64_unpcklps (put_in_xmm a) (put_in_xmm b))
+                   (x64_unpcklps (put_in_xmm c) (put_in_xmm d))))
 
 (rule 1 (lower (insertlane _ vec @ (value_type $F32X4) (sinkable_load_32 val) (u8_from_uimm8 idx)))
   (if-let true (has_sse41))

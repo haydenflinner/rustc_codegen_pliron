@@ -1841,6 +1841,24 @@
 (extern constructor pliron_x64_narrowand pliron_x64_narrowand)
 (decl pure pliron_x64_memshift () bool)
 (extern constructor pliron_x64_memshift pliron_x64_memshift)
+(decl pure pliron_x64_band_movzx () bool)
+(extern constructor pliron_x64_band_movzx pliron_x64_band_movzx)
+(decl pure pliron_x64_vecbuild4 () bool)
+(extern constructor pliron_x64_vecbuild4 pliron_x64_vecbuild4)
+(decl pure partial pliron_band_movzx_mode (Type u64) ExtMode)
+(extern constructor pliron_band_movzx_mode pliron_band_movzx_mode)
+(decl pure partial pliron_band_i64_hi_u32 (u64) u32)
+(extern constructor pliron_band_i64_hi_u32 pliron_band_i64_hi_u32)
+(decl pure partial pliron_pos_simm8 (GprMemImm) i8)
+(extern constructor pliron_pos_simm8 pliron_pos_simm8)
+(decl pure partial pliron_pos_simm32 (GprMemImm) u32)
+(extern constructor pliron_pos_simm32 pliron_pos_simm32)
+(decl pure partial pliron_test_narrow_u8 (Type GprMemImm) u8)
+(extern constructor pliron_test_narrow_u8 pliron_test_narrow_u8)
+(decl pure partial pliron_test_narrow_u32 (Type GprMemImm) u32)
+(extern constructor pliron_test_narrow_u32 pliron_test_narrow_u32)
+(decl pure partial pliron_test_i64_hi_u32 (u64) u32)
+(extern constructor pliron_test_i64_hi_u32 pliron_test_i64_hi_u32)
 
 (decl pure narrow_band_mask32 (Type u64) u32)
 (extern constructor narrow_band_mask32 narrow_band_mask32)
@@ -2475,6 +2493,17 @@
 ;; Helper for emitting `and` instructions.
 (decl x64_and (Type Gpr GprMemImm) Gpr)
 
+;; PLIRON (`PLIRON_X64_BAND_MOVZX`, default on, `=0` off): a 64-bit `and`
+;; with a non-negative 8- or 32-bit sign-extended mask clears bits 31..63,
+;; so 32-bit `andl` produces the identical 64-bit register value while
+;; omitting REX.W (and unlocking the 5-byte `and eax, imm32` short form).
+(rule 5 (x64_and $I64 src1 src2)
+      (if-let imm8 (pliron_pos_simm8 src2))
+      (x64_andl_mi_sxb src1 imm8))
+(rule 4 (x64_and $I64 src1 src2)
+      (if-let imm32 (pliron_pos_simm32 src2))
+      (x64_andl_mi src1 imm32))
+
 ;; Match 8-bit immediates first; allows a smaller instruction encoding.
 (rule 3 (x64_and $I32 src1 (is_simm8 src2))   (x64_andl_mi_sxb src1 src2))
 (rule 3 (x64_and $I64 src1 (is_simm8 src2))   (x64_andq_mi_sxb src1 src2))
@@ -2801,6 +2830,19 @@
 
 ;; Helper for creating `test` instructions.
 (decl x64_test (Type Gpr GprMemImm) ProducesFlags)
+
+;; PLIRON (`PLIRON_X64_TEST_NARROW`, default on, `=0` off): immediate `x64_test`
+;; is only used by `is_nonzero_band` (`CC.NZ`, reading ZF only). Narrow low-byte
+;; masks to `testb` (3-4 bytes), widen `$I16` masks `> 0xff` to `testl` to
+;; eliminate Intel `0x66` LCP decoder stalls (`decompress_fast` executes three
+;; `test cx, 0x8000` per Huffman iteration), and drop REX.W on `$I64` masks in
+;; `0x100..=0x7fff_ffff`.
+(rule 3 (x64_test ty src1 src2)
+      (if-let imm8 (pliron_test_narrow_u8 ty src2))
+      (x64_testb_mi src1 imm8))
+(rule 2 (x64_test ty src1 src2)
+      (if-let imm32 (pliron_test_narrow_u32 ty src2))
+      (x64_testl_mi src1 imm32))
 
 (rule 1 (x64_test $I8 src1 (is_imm8 src2)) (x64_testb_mi src1 src2))
 (rule 1 (x64_test $I16 src1 (is_imm16 src2)) (x64_testw_mi src1 src2))
@@ -4448,6 +4490,12 @@
 ;; [1]: https://github.com/bytecodealliance/wasmtime/pull/11128#discussion_r2164888415
 (rule 2 (is_nonzero_band ty a b @ (i32_from_iconst _))
   (CondResult.CC (x64_test ty a b) (CC.NZ)))
+(rule 6 (is_nonzero_band $I64 a (u64_from_iconst imm))
+  (if-let imm32 (pliron_test_i64_hi_u32 imm))
+  (CondResult.CC (x64_testl_mi (gpr_to_gpr_mem_32 (put_in_gpr a)) imm32) (CC.NZ)))
+(rule 5 (is_nonzero_band $I64 (u64_from_iconst imm) a)
+  (if-let imm32 (pliron_test_i64_hi_u32 imm))
+  (CondResult.CC (x64_testl_mi (gpr_to_gpr_mem_32 (put_in_gpr a)) imm32) (CC.NZ)))
 ;; pliron: a single-use load feeding the mask side of `test` can be the
 ;; memory operand directly (`test [mem], imm`) instead of materializing for
 ;; `test reg, imm`. `band` is commutative, so cover the load in either

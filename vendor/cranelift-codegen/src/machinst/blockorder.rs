@@ -91,6 +91,11 @@ pub struct BlockLoweringOrder {
     /// PLIRON: (block, successor index) pairs the CLIF marked unlikely
     /// (`Layout::unlikely_arm`), for emission-time placement.
     unlikely_succs: FxHashSet<(BlockIndex, usize)>,
+    /// PLIRON (`PLIRON_PLACE_EQPROB`, default on, `=0` off): unhinted
+    /// `var1 == var2` (`>= 16`-bit non-constant integers) equality arms,
+    /// weighted below loop-exit / back-edge / explicit hint rules in
+    /// `placement::analyze`.
+    eq_unlikely_succs: FxHashSet<(BlockIndex, usize)>,
     /// PLIRON: profile count per lowered block (`Layout::prof_count` of
     /// its CLIF block; none for critical-edge blocks).
     prof_counts: Vec<Option<u64>>,
@@ -658,6 +663,7 @@ impl BlockLoweringOrder {
         let mut lowered_succ_indices = Vec::new();
         let mut cold_blocks = FxHashSet::default();
         let mut unlikely_succs = FxHashSet::default();
+        let mut eq_unlikely_succs = FxHashSet::default();
         let prof_counts: Vec<Option<u64>> = lowered_order
             .iter()
             .map(|lb| match lb {
@@ -698,6 +704,8 @@ impl BlockLoweringOrder {
                         }
                         if let Some(arm) = f.layout.unlikely_arm(block) {
                             unlikely_succs.insert((bindex, arm as usize));
+                        } else if let Some(arm) = infer_var_eq_arm(f, block) {
+                            eq_unlikely_succs.insert((bindex, arm));
                         }
 
                         if indirect_branch_target_clif_blocks.contains(&block) {
@@ -746,6 +754,7 @@ impl BlockLoweringOrder {
             blockindex_by_block,
             cold_blocks,
             unlikely_succs,
+            eq_unlikely_succs,
             prof_counts,
             back_edge_targets,
             indirect_branch_targets,
@@ -790,6 +799,12 @@ impl BlockLoweringOrder {
         self.unlikely_succs.contains(&(block, idx))
     }
 
+    /// PLIRON: is successor `idx` of `block` an unhinted `var1 == var2`
+    /// (`>= 16`-bit non-constant integer) equality arm?
+    pub fn is_eq_unlikely_succ(&self, block: BlockIndex, idx: usize) -> bool {
+        self.eq_unlikely_succs.contains(&(block, idx))
+    }
+
     /// PLIRON: whether the given lowered-block index is the target of
     /// a dominance back-edge (a loop header, or the critical-edge
     /// block materialized for such an edge).
@@ -802,6 +817,79 @@ impl BlockLoweringOrder {
     pub fn is_indirect_branch_target(&self, block: BlockIndex) -> bool {
         self.indirect_branch_targets.contains(&block)
     }
+}
+
+fn place_eqprob_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_PLACE_EQPROB").as_deref() != Ok("0"))
+}
+
+fn infer_var_eq_arm(f: &Function, block: Block) -> Option<usize> {
+    use crate::ir::condcodes::IntCC;
+    use crate::ir::InstructionData;
+
+    if !place_eqprob_enabled() {
+        return None;
+    }
+    let last = f.layout.last_inst(block)?;
+    let InstructionData::Brif {
+        arg,
+        blocks: [b0, b1],
+        ..
+    } = f.dfg.insts[last]
+    else {
+        return None;
+    };
+    if b0.block(&f.dfg.value_lists) == b1.block(&f.dfg.value_lists) {
+        return None;
+    }
+    let cond = f.dfg.resolve_aliases(arg);
+    let cmp_inst = f.dfg.value_def(cond).inst()?;
+    let InstructionData::IntCompare {
+        opcode: Opcode::Icmp,
+        cond: cc,
+        args: [lhs, rhs],
+    } = f.dfg.insts[cmp_inst]
+    else {
+        return None;
+    };
+    let arm = match cc {
+        IntCC::Equal => 0usize,
+        IntCC::NotEqual => 1usize,
+        _ => return None,
+    };
+    let unwrap_ext = |v: crate::ir::Value| -> crate::ir::Value {
+        let mut cur = f.dfg.resolve_aliases(v);
+        if let Some(i) = f.dfg.value_def(cur).inst()
+            && let InstructionData::Unary {
+                opcode: Opcode::Uextend | Opcode::Sextend,
+                arg: inner,
+            } = f.dfg.insts[i]
+        {
+            cur = f.dfg.resolve_aliases(inner);
+        }
+        cur
+    };
+    let u_lhs = unwrap_ext(lhs);
+    let u_rhs = unwrap_ext(rhs);
+    if u_lhs == u_rhs {
+        return None;
+    }
+    let lty = f.dfg.value_type(u_lhs);
+    let rty = f.dfg.value_type(u_rhs);
+    if !lty.is_int() || !rty.is_int() || lty.bits() < 16 || rty.bits() < 16 {
+        return None;
+    }
+    let is_const = |v: crate::ir::Value| -> bool {
+        f.dfg
+            .value_def(v)
+            .inst()
+            .is_some_and(|i| f.dfg.insts[i].opcode() == Opcode::Iconst)
+    };
+    if is_const(u_lhs) || is_const(u_rhs) {
+        return None;
+    }
+    Some(arm)
 }
 
 #[cfg(test)]

@@ -3976,3 +3976,92 @@ entries and is not in this bug class.
     Regression: `pliron-clif-opt/tests/jt_x64_table32.rs` runs every arm of
     the deferred signed form and checks the padding/second-base `lea` is
     absent; `jt_narrow*.rs` covers the legacy opt-in encoding.
+
+148. Dominance-guided single-use additive reassociation
+    (`PLIRON_ADD_REASSOC_DOM=0` off; `src/egraph/mod.rs`, `src/opts.rs`,
+    `src/opts/pliron.isle`): precompute incoming saturated value use counts
+    (`orig_use_count`, accumulated across GVN merges) in `remove_pure_and_optimize`,
+    push signed-32-bit inner constants to the outer root of single-use additive
+    spines (`(x + k) + y -> (x + y) + k` for non-constant `x, y` when `x` does
+    not already strictly dominate `y`), and reassociate single-use non-constant
+    `(a + b) + c` / `c + (a + b)` to `(u + v) + w` whenever `u` and `v` are
+    available in blocks strictly dominating `w`, canonicalizing `(u, v)` by
+    `Value` id. In `miniz_oxide`'s 3x-unrolled `compress_inner` hash-chain
+    probe loop, this groups `dict_base + match_len` ahead of per-probe
+    `probe_pos` and leaves `-1` as the addressing-mode displacement without
+    duplicating multi-use loop sums (`pos = dict_pos + idx`) or un-hoisting
+    preheader base offsets (`d + 0x10000`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+149. Provably-nonzero niche `select` equality folding
+    (`PLIRON_SELECT_ZERO_EQ=0` off; `src/opts.rs`, `src/opts/pliron.isle`):
+    detect integer values boundedly known nonzero (`iconst != 0`, `select` with
+    both arms nonzero, `bor` with a nonzero arm, `uextend`/`sextend` of
+    nonzero), fold `eq/ne(v_nz, 0)` to `0/1`, collapse `{0, nonzero}` `select`
+    zero-comparisons directly to `eq/ne(cond, 0)`, and fold nested single-use
+    niche `select` trees (such as `regex_syntax::try_is_word_character`'s
+    `Result<bool, _>` range check) into boolean `band`/`bor` without expanding
+    general runtime-data `select(cond, val, nz) == 0` checks. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+150. x64 integer immediates in `put_in_reg_mem` (`PLIRON_X64_REGMEM_IMM32=1`
+    opt-in; `src/isa/x64/lower/isle.rs`): optional knob keeping 32-bit /
+    `simm32` scalar integer constants in a rematerializable register instead of
+    an 8-byte `.text` constant-pool operand; kept opt-in because VCode lowering
+    materializes the register move unhoisted in the `cmov` block.
+
+151. x64 zero-extension masks and 32-bit `andl` narrowing
+    (`PLIRON_X64_BAND_MOVZX=0` off;
+    `src/isa/x64/{lower.isle,inst.isle,lower/isle.rs}`): lower 32/64-bit `band`
+    masks `0xff`, `0xffff`, and `$I64` `0xffff_ffff` to non-destructive
+    `movzbl`/`movzwl`/`movl`, lower `$I64` masks in `0x8000_0000..0xffff_ffff`
+    directly to `andl`, and omit `REX.W` on `$I64` `and` with non-negative
+    8/32-bit sign-extended masks. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+152. x64 narrow/LCP-free immediate `test` (`PLIRON_X64_TEST_NARROW=0` off;
+    `src/isa/x64/{inst.isle,lower/isle.rs}`): in `x64_test` (whose immediate
+    callers read only `ZF`), narrow masks `<= 0xff` to `testb`, widen `$I16`
+    masks `> 0xff` to `testl` to eliminate Intel `0x66` length-changing-prefix
+    decoder stalls (`miniz_oxide` `decompress_fast` executes three
+    `test cx, 0x8000` per Huffman loop), and lower `$I64` masks in
+    `0x100..=0xffff_ffff` to `testl` without `REX.W` or `.text` constant-pool
+    loads. Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+153. x64 4-lane `splat`+`insertlane` vector gather
+    (`PLIRON_X64_VECBUILD4=0` off; `src/isa/x64/{lower.isle,inst.isle,lower/isle.rs}`):
+    lower 4-lane `$I32X4`/`$F32X4` `(insertlane ... (splat a) b 1 c 2 d 3)`
+    without a dead broadcast shuffle under SSE4.1, and via a balanced
+    `punpckldq`+`punpcklqdq` (or `unpcklps`+`movlhps`) tree on baseline SSE2
+    (7 insns / 3-cycle latency vs 11 insns / 9-cycle serial `shufps` chain);
+    also cover baseline SSE2 2-lane `$I64X2` via `punpcklqdq`. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+154. x64 spill-reload folding for immediate `cmp`/`test` and self-`test`
+    (`PLIRON_X64_RELOADFOLD_CMP=0` off; `src/isa/x64/inst/reloadfold.rs`,
+    `src/machinst/vcode.rs`): fold dead reloads into all 11 `cmp*_mi*` and
+    `test*_mi` encodings, guard binary `cmp`/`ucomis*` against self-compare,
+    and fold `mov reg, [rsp+off]; test reg, reg` into `cmp [rsp+off], 0` with
+    identical architectural flags. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+155. Unhinted in-loop variable-equality branch tie-breaking (`PLIRON_PLACE_EQPROB=0`
+    off; `src/machinst/{blockorder.rs,vcode.rs,placement.rs}`) and Win64
+    `CallConv::Tail` XMM preference (`PLIRON_X64_WIN_TAIL_ENV=0` off;
+    `src/isa/x64/abi.rs`): inside loops (`lp.is_some()`), weight unhinted
+    `>= 16`-bit non-constant `var1 == var2` arms at `6:32` strictly below cold,
+    back-edge, explicit `unlikely`, and loop-exit rules so unrolled probe
+    chains (like `compress_inner`) keep their inequality fallthrough into the
+    loop latch without perturbing non-loop shrink-wrapped early returns;
+    and move `xmm6`/`xmm7` out of the preferred XMM set for Windows
+    `CallConv::Tail` functions where `tail_winargs` makes `xmm6..15`
+    callee-saved. Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+156. Route x64 `sink_load` through ISLE `to_amode` (`PLIRON_X64_SINK_AMODE=0`
+    off; `src/isa/x64/lower/isle.rs`): `sink_load` previously called legacy
+    `lower_to_amode`, which bailed to `Amode::imm_reg` whenever an outer
+    constant offset wrapped `base + index*scale` (forcing a separate `lea` for
+    every sunk `[base + index*scale + disp]` compare/ALU operand, as well as
+    missing `stack_addr` frame-slot folding and power-of-two `imul` scales).
+    Delegating to `constructor_to_amode` folds the full `SyntheticAmode` on all
+    sunk loads. Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.

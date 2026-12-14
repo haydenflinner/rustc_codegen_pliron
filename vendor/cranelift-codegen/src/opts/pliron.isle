@@ -235,3 +235,126 @@
       (if-let true (pliron_xreduce_on))
       (if-let true (pliron_field_clear (ty_bits_u64 ty) k m (ty_bits_u64 sty)))
       (ireduce ty y))
+
+;;;; PLIRON (`PLIRON_ADD_REASSOC_DOM`, default on, `=0` off):
+;; 1. Push a signed-32-bit inner constant to the outer root of a single-use
+;;    additive spine (`(x + k) + y -> (x + y) + k` and `y + (x + k) ->
+;;    (y + x) + k` for non-constant `x, y` when `x` does not already strictly
+;;    dominate `y`) so slice-index constants (`probe + len - 1` + `base`) do
+;;    not separate loop-invariant base/length terms and fold free into
+;;    addressing-mode displacements.
+;; 2. Reassociate a single-use non-constant `(a + b) + c` / `c + (a + b)` to
+;;    `(u + v) + w` whenever `u` and `v` are both available in blocks strictly
+;;    dominating `w`, canonicalizing `(u, v)` by Value id so GVN deduplicates
+;;    and LICM hoists `u + v` out of hot probe loops
+;;    (e.g. `miniz_oxide::deflate::core::compress_inner`).
+(decl pure pliron_add_const_push_ok (Type Value Value Value Imm64) bool)
+(extern constructor pliron_add_const_push_ok pliron_add_const_push_ok)
+(decl pure partial pliron_add_reassoc_dom (Value Value Value Value) ValueArray3)
+(extern constructor pliron_add_reassoc_dom pliron_add_reassoc_dom)
+
+(rule (simplify (iadd (and (fits_in_64 ty) (ty_int _))
+                      inner @ (iadd ty x k_val @ (iconst ty k_imm))
+                      y))
+      (if-let true (pliron_add_const_push_ok ty inner x y k_imm))
+      (subsume (iadd ty (iadd ty x y) k_val)))
+
+(rule (simplify (iadd (and (fits_in_64 ty) (ty_int _))
+                      y
+                      inner @ (iadd ty x k_val @ (iconst ty k_imm))))
+      (if-let true (pliron_add_const_push_ok ty inner x y k_imm))
+      (subsume (iadd ty (iadd ty y x) k_val)))
+
+(rule (simplify (iadd (and (fits_in_64 ty) (ty_int _)) inner @ (iadd ty a b) c))
+      (if-let (value_array_3 u v w) (pliron_add_reassoc_dom inner a b c))
+      (subsume (iadd ty (iadd ty u v) w)))
+
+(rule (simplify (iadd (and (fits_in_64 ty) (ty_int _)) c inner @ (iadd ty a b)))
+      (if-let (value_array_3 u v w) (pliron_add_reassoc_dom inner a b c))
+      (subsume (iadd ty (iadd ty u v) w)))
+
+;;;; PLIRON (`PLIRON_SELECT_ZERO_EQ`, default on, `=0` off):
+;; Niche-encoded `Result`/`Option` checks (such as `regex_syntax::try_is_word_character`)
+;; emit `eq(select(c1, select(c2, 0, t_nz), t_nz), 0)` where `t_nz = select(_, k1_nz, 0xff)`
+;; is provably nonzero. Fold `eq/ne(v_nz, 0)` to `0/1`, collapse `{0, nonzero}`
+;; `select` zero-comparisons directly to `eq/ne(cond, 0)`, and fold nested
+;; single-use niche `select` trees to boolean `band`/`bor` without expanding
+;; general runtime-data `select(cond, val, nz) == 0` checks.
+(decl pure pliron_select_zero_eq_on () bool)
+(extern constructor pliron_select_zero_eq_on pliron_select_zero_eq_on)
+(decl pure pliron_value_known_nonzero (Value) bool)
+(extern constructor pliron_value_known_nonzero pliron_value_known_nonzero)
+(decl pure pliron_composite_known_nonzero (Value) bool)
+(extern constructor pliron_composite_known_nonzero pliron_composite_known_nonzero)
+(decl pure pliron_niche_select_arm_ok (Value Value) bool)
+(extern constructor pliron_niche_select_arm_ok pliron_niche_select_arm_ok)
+
+(rule (simplify (has_type $I8 (eq (and (fits_in_64 cty) (ty_int _)) v (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_composite_known_nonzero v))
+      (subsume (iconst_u $I8 0)))
+
+(rule (simplify (has_type $I8 (ne (and (fits_in_64 cty) (ty_int _)) v (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_composite_known_nonzero v))
+      (subsume (iconst_u $I8 1)))
+
+(rule (simplify (has_type $I8 (eq (and (fits_in_64 cty) (ty_int _))
+                                  (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) (all_zero cty) y)
+                                  (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero y))
+      (subsume (ne cond_ty cond (all_zero cond_ty))))
+
+(rule (simplify (has_type $I8 (eq (and (fits_in_64 cty) (ty_int _))
+                                  (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) x (all_zero cty))
+                                  (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero x))
+      (subsume (eq cond_ty cond (all_zero cond_ty))))
+
+(rule (simplify (has_type $I8 (ne (and (fits_in_64 cty) (ty_int _))
+                                  (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) (all_zero cty) y)
+                                  (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero y))
+      (subsume (eq cond_ty cond (all_zero cond_ty))))
+
+(rule (simplify (has_type $I8 (ne (and (fits_in_64 cty) (ty_int _))
+                                  (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) x (all_zero cty))
+                                  (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero x))
+      (subsume (ne cond_ty cond (all_zero cond_ty))))
+
+(rule (simplify (has_type $I8 (eq (and (fits_in_64 cty) (ty_int _))
+                                  sel @ (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) x y)
+                                  zero @ (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero y))
+      (if-let true (pliron_niche_select_arm_ok sel x))
+      (subsume (band $I8 (ne cond_ty cond (all_zero cond_ty)) (eq cty x zero))))
+
+(rule (simplify (has_type $I8 (eq (and (fits_in_64 cty) (ty_int _))
+                                  sel @ (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) x y)
+                                  zero @ (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero x))
+      (if-let true (pliron_niche_select_arm_ok sel y))
+      (subsume (band $I8 (eq cond_ty cond (all_zero cond_ty)) (eq cty y zero))))
+
+(rule (simplify (has_type $I8 (ne (and (fits_in_64 cty) (ty_int _))
+                                  sel @ (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) x y)
+                                  zero @ (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero y))
+      (if-let true (pliron_niche_select_arm_ok sel x))
+      (subsume (bor $I8 (eq cond_ty cond (all_zero cond_ty)) (ne cty x zero))))
+
+(rule (simplify (has_type $I8 (ne (and (fits_in_64 cty) (ty_int _))
+                                  sel @ (select cty (and cond (value_type (and (fits_in_64 cond_ty) (ty_int _)))) x y)
+                                  zero @ (all_zero cty))))
+      (if-let true (pliron_select_zero_eq_on))
+      (if-let true (pliron_value_known_nonzero x))
+      (if-let true (pliron_niche_select_arm_ok sel y))
+      (subsume (bor $I8 (ne cond_ty cond (all_zero cond_ty)) (ne cty y zero))))

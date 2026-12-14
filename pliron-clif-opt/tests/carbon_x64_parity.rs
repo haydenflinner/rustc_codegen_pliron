@@ -1,0 +1,426 @@
+//! x86-64 lowering, egraph, placement, and Win64 Tail ABI regressions.
+
+#![cfg(target_arch = "x86_64")]
+
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::Function;
+use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+use std::str::FromStr;
+
+fn isa_for_triple(triple: &str, enable_sse41: bool) -> std::sync::Arc<dyn TargetIsa> {
+    let mut b = settings::builder();
+    b.set("opt_level", "speed").unwrap();
+    let flags = settings::Flags::new(b);
+    let t = target_lexicon::Triple::from_str(triple).unwrap();
+    let mut isa_b = cranelift_codegen::isa::lookup(t).unwrap();
+    if enable_sse41 {
+        isa_b.enable("has_sse41").unwrap();
+    }
+    isa_b.finish(flags).unwrap()
+}
+
+fn compile_disasm_and_size(triple: &str, enable_sse41: bool, clif: &str) -> (String, usize) {
+    let isa = isa_for_triple(triple, enable_sse41);
+    let f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.set_disasm(true);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let cc = ctx.compiled_code().unwrap();
+    (cc.vcode.clone().unwrap(), cc.code_buffer().len())
+}
+
+#[test]
+fn dominance_add_reassoc_hoists_invariant_probe_base() {
+    // Mirrors miniz_oxide `compress_inner`'s unrolled hash-chain probe address:
+    // `dict_base + ((probe_pos + match_len) + (-1))` across probes where
+    // `dict_base` (v0) and `match_len` (v1) dominate per-probe `probe_pos`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %probe(i64, i64, i64, i16) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i16):
+    jump block1(v2)
+
+block1(v4: i64):
+    v5 = uload16.i64 notrap v4
+    v100 = iconst.i64 0x7fff
+    v6 = band.i64 v5, v100
+    v7 = iadd.i64 v1, v6
+    v8 = iconst.i64 -1
+    v9 = iadd.i64 v7, v8
+    v10 = iadd.i64 v0, v9
+    v11 = load.i16 notrap v10
+    v12 = icmp eq v11, v3
+    brif v12, block4(v6), block2(v6)
+
+block2(v13: i64):
+    v101 = iconst.i64 1
+    v14 = ishl.i64 v13, v101
+    v15 = iadd.i64 v4, v14
+    v16 = uload16.i64 notrap v15
+    v102 = iconst.i64 0x7fff
+    v17 = band.i64 v16, v102
+    v18 = iadd.i64 v17, v1
+    v19 = iconst.i64 -1
+    v20 = iadd.i64 v18, v19
+    v21 = iadd.i64 v0, v20
+    v22 = load.i16 notrap v21
+    v23 = icmp eq v22, v3
+    brif v23, block4(v17), block3(v15)
+
+block3(v24: i64):
+    v25 = icmp ne v24, v0
+    brif v25, block1(v24), block4(v24)
+
+block4(v26: i64):
+    return v26
+}",
+    );
+    // `v0 + v1` should be computed once in block0; the two probes fold `-1`
+    // directly into `-1(base, probe)` with no per-probe `leaq` for `v1 + probe`.
+    let lea_count = asm.matches("lea").count();
+    assert!(
+        lea_count <= 2,
+        "expected invariant base+len sum to hoist without per-probe lea (got {lea_count}):\n{asm}"
+    );
+}
+
+#[test]
+fn select_with_known_nonzero_arms_folds_eq_zero_to_boolean_and() {
+    // Mirrors `regex_syntax::try_is_word_character` Result<bool, bool> niche check:
+    // `eq(select(c1, select(c2, 0, select(c3, 2, 255)), select(c3, 2, 255)), 0)`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %niche_range(i32, i32, i32, i8) -> i8 system_v {
+block0(v0: i32, v1: i32, v2: i32, v3: i8):
+    v4 = icmp ule v1, v0
+    v5 = icmp ule v0, v2
+    v6 = iconst.i8 0
+    v7 = iconst.i8 2
+    v8 = iconst.i8 255
+    v9 = select.i8 v3, v7, v8
+    v10 = select.i8 v5, v6, v9
+    v11 = select.i8 v4, v10, v9
+    v12 = icmp eq v11, v6
+    return v12
+}",
+    );
+    assert!(
+        !asm.contains("cmov"),
+        "niche-nonzero select==0 should fold to boolean ops without cmov:\n{asm}"
+    );
+}
+
+#[test]
+fn dominance_add_reassoc_preserves_multi_use_and_prehoisted_adds() {
+    // Mirrors `compress_inner`'s hash-insertion loop:
+    // 1. `pos = dict_pos + idx` has multiple uses (stored + indexed) and must
+    //    NOT be reassociated into `(dict_base + dict_pos) + idx` alongside `pos`.
+    // 2. `(dict_base + 0x1_0000_0000) + idx` has `dict_base` strictly dominating
+    //    `idx` with a >32-bit offset and must stay hoisted in `block0`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %hash_insert(i64, i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v10 = iconst.i64 0x1_0000_0000
+    v11 = iadd.i64 v0, v10
+    jump block1(v2)
+
+block1(v4: i64):
+    v5 = iadd.i64 v1, v4
+    store notrap v5, v3
+    v6 = iadd.i64 v0, v5
+    v7 = uload8.i64 notrap v6
+    v8 = iadd.i64 v11, v4
+    v9 = uload8.i64 notrap v8
+    v12 = iadd.i64 v7, v9
+    v13 = iconst.i64 1
+    v14 = iadd.i64 v4, v13
+    v15 = iconst.i64 0x10000
+    v16 = icmp ult v14, v15
+    brif v16, block1(v14), block2(v12)
+
+block2(v17: i64):
+    return v17
+}",
+    );
+    let block1_asm = asm
+        .split("block1:")
+        .nth(1)
+        .unwrap_or(&asm)
+        .split("block3:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !block1_asm.contains("4294967296") && !block1_asm.contains("0x100000000"),
+        "pre-hoisted `dict_base + 0x1_0000_0000` must remain hoisted out of block1:\n{asm}"
+    );
+    assert_eq!(
+        block1_asm.matches("lea").count(),
+        2,
+        "expected only `pos = dict_pos + idx` and `idx + 1` leas in block1 without duplicating multi-use sum:\n{asm}"
+    );
+}
+
+#[test]
+fn select_zero_eq_does_not_expand_runtime_value_select() {
+    // Mirrors `tiny_skia` pixel alpha check `select(mask_cond, src_alpha, 255) == 0`:
+    // `src_alpha` is an arbitrary runtime value (not a `{0, nonzero}` niche tree),
+    // so `PLIRON_SELECT_ZERO_EQ` must leave `cmov` intact rather than emitting
+    // two `setcc`s + `and`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %alpha_zero(i8, i32) -> i8 system_v {
+block0(v0: i8, v1: i32):
+    v2 = iconst.i32 255
+    v3 = iconst.i32 0
+    v4 = select.i32 v0, v1, v2
+    v5 = icmp eq v4, v3
+    return v5
+}",
+    );
+    assert!(
+        asm.contains("cmov"),
+        "runtime-data select==0 should keep cmov rather than dual-setcc expansion:\n{asm}"
+    );
+}
+
+#[test]
+fn reloadfold_folds_immediate_cmp_and_self_test_into_spill_slot() {
+    // Load 9 non-sinkable values before a clobbering call (exceeding the 6
+    // SysV callee-saved GPRs so at least 3 spill to `%rsp` stack slots), then
+    // compare each against an immediate (`42`) or zero (`0`) after the call.
+    // Dead spill reloads must fold directly into `cmpq $imm, off(%rsp)`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %spill_cmp(i64) -> i64 system_v {
+    sig0 = () system_v
+    fn0 = %callee sig0
+
+block0(v0: i64):
+    v1 = load.i64 notrap v0
+    v2 = load.i64 notrap v0+8
+    v3 = load.i64 notrap v0+16
+    v4 = load.i64 notrap v0+24
+    v5 = load.i64 notrap v0+32
+    v6 = load.i64 notrap v0+40
+    v7 = load.i64 notrap v0+48
+    v8 = load.i64 notrap v0+56
+    v9 = load.i64 notrap v0+64
+    call fn0()
+    v10 = iconst.i64 42
+    v11 = iconst.i64 0
+    v21 = icmp eq v1, v10
+    v22 = icmp eq v2, v10
+    v23 = icmp eq v3, v10
+    v24 = icmp eq v4, v10
+    v25 = icmp eq v5, v11
+    v26 = icmp eq v6, v11
+    v27 = icmp eq v7, v11
+    v28 = icmp eq v8, v11
+    v29 = icmp eq v9, v10
+    v31 = uextend.i64 v21
+    v32 = uextend.i64 v22
+    v33 = uextend.i64 v23
+    v34 = uextend.i64 v24
+    v35 = uextend.i64 v25
+    v36 = uextend.i64 v26
+    v37 = uextend.i64 v27
+    v38 = uextend.i64 v28
+    v39 = uextend.i64 v29
+    v40 = iadd.i64 v31, v32
+    v41 = iadd.i64 v40, v33
+    v42 = iadd.i64 v41, v34
+    v43 = iadd.i64 v42, v35
+    v44 = iadd.i64 v43, v36
+    v45 = iadd.i64 v44, v37
+    v46 = iadd.i64 v45, v38
+    v47 = iadd.i64 v46, v39
+    return v47
+}",
+    );
+    let folded_cmps = asm
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            t.starts_with("cmpq $") && t.contains("(%rsp)")
+        })
+        .count();
+    assert!(
+        folded_cmps >= 3,
+        "expected >=3 spilled immediate/zero compares to fold into `cmpq $imm, off(%rsp)` (got {folded_cmps}):\n{asm}"
+    );
+}
+
+#[test]
+fn band_masks_use_movzx_and_32bit_andl() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %masks(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0xffff
+    v4 = band.i64 v0, v3
+    v5 = iconst.i64 0xff
+    v6 = band.i64 v1, v5
+    v7 = iconst.i64 0x7fff
+    v8 = band.i64 v2, v7
+    v9 = iadd.i64 v4, v6
+    v10 = iadd.i64 v9, v8
+    return v10
+}",
+    );
+    assert!(asm.contains("movzwl"), "expected movzwl for & 0xffff:\n{asm}");
+    assert!(asm.contains("movzbl"), "expected movzbl for & 0xff:\n{asm}");
+    assert!(
+        !asm.contains("andq"),
+        "positive 32-bit masks on i64 should use andl/movzx without REX.W andq:\n{asm}"
+    );
+}
+
+#[test]
+fn i16_bit_test_avoids_0x66_testw_lcp_stall_and_narrows_low_byte() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %huff_test(i16, i64) -> i64 system_v {
+block0(v0: i16, v1: i64):
+    v2 = iconst.i16 -32768
+    v3 = band.i16 v0, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = iconst.i64 3
+    v5 = band.i64 v1, v4
+    brif v5, block3, block2
+
+block2:
+    v6 = iconst.i64 0
+    return v6
+
+block3:
+    v7 = iconst.i64 1
+    return v7
+}",
+    );
+    assert!(
+        !asm.contains("testw"),
+        "16-bit register immediate test should widen to testl to avoid 0x66 LCP stall:\n{asm}"
+    );
+    assert!(asm.contains("testl"), "expected testl for 0x8000 mask:\n{asm}");
+    assert!(asm.contains("testb"), "expected testb for low-byte mask:\n{asm}");
+}
+
+#[test]
+fn baseline_sse2_i32x4_gather_uses_balanced_punpck_tree() {
+    let (asm_sse2, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %gather4(i32, i32, i32, i32) -> i32x4 system_v {
+block0(v0: i32, v1: i32, v2: i32, v3: i32):
+    v4 = splat.i32x4 v0
+    v5 = insertlane.i32x4 v4, v1, 1
+    v6 = insertlane.i32x4 v5, v2, 2
+    v7 = insertlane.i32x4 v6, v3, 3
+    return v7
+}",
+    );
+    assert!(
+        !asm_sse2.contains("pshufd") && !asm_sse2.contains("shufps"),
+        "SSE2 4-lane gather should use punpckldq+punpcklqdq instead of pshufd+shufps:\n{asm_sse2}"
+    );
+    assert_eq!(asm_sse2.matches("punpckldq").count(), 2, "expected 2 punpckldq:\n{asm_sse2}");
+    assert_eq!(asm_sse2.matches("punpcklqdq").count(), 1, "expected 1 punpcklqdq:\n{asm_sse2}");
+
+    let (asm_sse41, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        true,
+        "
+function %gather4_sse41(i32, i32, i32, i32) -> i32x4 system_v {
+block0(v0: i32, v1: i32, v2: i32, v3: i32):
+    v4 = splat.i32x4 v0
+    v5 = insertlane.i32x4 v4, v1, 1
+    v6 = insertlane.i32x4 v5, v2, 2
+    v7 = insertlane.i32x4 v6, v3, 3
+    return v7
+}",
+    );
+    assert!(
+        !asm_sse41.contains("pshufd"),
+        "SSE4.1 4-lane gather should elide dead pshufd splat:\n{asm_sse41}"
+    );
+    assert_eq!(asm_sse41.matches("pinsrd").count(), 3, "expected 3 pinsrd:\n{asm_sse41}");
+}
+
+#[test]
+fn f32x4_gather_from_scalar_loads_avoids_128bit_sink_and_shufps_chain() {
+    // Regression for tiny_skia_path: `b` and `d` are 32-bit `load.f32`s and
+    // must materialize via `movss` (`put_in_xmm`), never `put_in_xmm_mem_128`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %gather_f32x4(i64) -> f32x4 system_v {
+block0(v0: i64):
+    v1 = load.f32 notrap v0
+    v2 = load.f32 notrap v0+8
+    v3 = load.f32 notrap v0+16
+    v4 = load.f32 notrap v0+24
+    v5 = splat.f32x4 v1
+    v6 = insertlane.f32x4 v5, v2, 1
+    v7 = insertlane.f32x4 v6, v3, 2
+    v8 = insertlane.f32x4 v7, v4, 3
+    return v8
+}",
+    );
+    assert_eq!(asm.matches("unpcklps").count(), 2, "expected 2 unpcklps:\n{asm}");
+    assert_eq!(asm.matches("movlhps").count(), 1, "expected 1 movlhps:\n{asm}");
+    assert!(!asm.contains("shufps"), "expected no serial shufps chain:\n{asm}");
+}
+
+#[test]
+fn win64_tail_callconv_avoids_callee_saved_xmm6_7_when_xmm0_5_suffice() {
+    // 6 live f32 values across an inner block (no calls): fits in volatile
+    // xmm0..xmm5 without touching callee-saved xmm6..xmm15 on Windows Tail.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-pc-windows-msvc",
+        false,
+        "
+function %win_tail_xmm(i64) -> f32 tail {
+block0(v0: i64):
+    v1 = load.f32 notrap v0
+    v2 = load.f32 notrap v0+4
+    v3 = load.f32 notrap v0+8
+    v4 = load.f32 notrap v0+12
+    v5 = load.f32 notrap v0+16
+    v6 = load.f32 notrap v0+20
+    v7 = fadd.f32 v1, v2
+    v8 = fadd.f32 v3, v4
+    v9 = fadd.f32 v5, v6
+    v10 = fmul.f32 v7, v8
+    v11 = fadd.f32 v10, v9
+    v12 = fsub.f32 v11, v1
+    v13 = fsub.f32 v12, v3
+    v14 = fsub.f32 v13, v5
+    return v14
+}",
+    );
+    assert!(
+        !asm.contains("%xmm6") && !asm.contains("%xmm7"),
+        "Windows CallConv::Tail should prefer volatile xmm0-5 before callee-saved xmm6-7:\n{asm}"
+    );
+}
