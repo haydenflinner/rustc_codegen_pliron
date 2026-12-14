@@ -73,10 +73,10 @@ fn few_clusters_become_a_range_chain() {
     let src = table_fn(&[2, 2, 2, 2, 1, 1, 3, 3, 3, 1, 1, 2]);
     let before = parse(&src);
     let mut off = before.clone();
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut off, None, false), 0);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut off, None, false, false), 0);
     assert!(has_table(&off));
     let mut on = before.clone();
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut on, None, true), 1);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut on, None, true, false), 1);
     assert!(!has_table(&on), "{}", on.display());
     same_behavior(&before, &on, 12);
 }
@@ -87,7 +87,7 @@ fn cluster_starting_at_nonzero_with_wrap() {
     let src = table_fn(&[1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1]);
     let before = parse(&src);
     let mut on = before.clone();
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut on, None, true), 1);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut on, None, true, false), 1);
     assert!(!has_table(&on));
     same_behavior(&before, &on, 12);
 }
@@ -96,7 +96,7 @@ fn cluster_starting_at_nonzero_with_wrap() {
 fn many_clusters_keep_the_table_without_profile() {
     let src = table_fn(&[2, 3, 4, 5, 6, 7, 8, 9]);
     let mut f = parse(&src);
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, None, true), 0);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, None, true, false), 0);
     assert!(has_table(&f));
 }
 
@@ -106,13 +106,13 @@ fn dominant_target_is_peeled_ahead_of_the_table() {
     let before = parse(&src);
     let mut f = before.clone();
     let p = prof(&f, &[(0, 1000), (2, 10), (3, 10), (5, 900), (6, 10)]);
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true), 1);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true, false), 1);
     assert!(has_table(&f), "peeling keeps the table");
     assert_eq!(first_test_target(&f), block(&before, 5));
     same_behavior(&before, &f, 8);
     // Off without the flag even with a profile.
     let mut g = before.clone();
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut g, Some(&p), false), 0);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut g, Some(&p), false, false), 0);
 }
 
 #[test]
@@ -121,10 +121,10 @@ fn no_peel_below_share_or_count() {
     let before = parse(&src);
     let mut f = before.clone();
     let p = prof(&f, &[(0, 1000), (5, 500)]);
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true), 0);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true, false), 0);
     let mut g = before.clone();
     let p = prof(&g, &[(0, 20), (5, 20)]);
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut g, Some(&p), true), 0);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut g, Some(&p), true, false), 0);
 }
 
 #[test]
@@ -162,7 +162,7 @@ block7:
 ";
     let mut f = parse(src);
     let p = prof(&f, &[(0, 1000), (5, 990)]);
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true), 0);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true, false), 0);
 }
 
 #[test]
@@ -173,10 +173,10 @@ fn profile_orders_a_short_chain() {
     let before = parse(&src);
     let mut f = before.clone();
     let p = prof(&f, &[(0, 1000), (2, 1), (3, 2), (4, 997)]);
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true), 1);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut f, Some(&p), true, false), 1);
     assert_eq!(first_test_target(&f), block(&before, 4));
     same_behavior(&before, &f, 3);
     let mut g = before.clone();
-    assert_eq!(pliron_clif_opt::brchain::run_with(&mut g, None, false), 1);
+    assert_eq!(pliron_clif_opt::brchain::run_with(&mut g, None, false, false), 1);
     assert_eq!(first_test_target(&g), block(&before, 2));
 }
