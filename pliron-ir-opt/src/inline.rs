@@ -500,6 +500,9 @@ fn callee_info(
     // `PLIRON_INLINE_LEAN`: wrappers inlined into this body count as the
     // calls they replaced.
     if let Some(&[d, dc, dw]) = st.lean_discount.get(&f.op) {
+        if pliron_cfg::tracing_on() {
+            tracing::debug!(target: "pliron::inline", "lean discount {sym}: raw n={n} calls={ncalls} warm={nwarm} less {d}/{dc}/{dw}");
+        }
         let d = d.min(n.saturating_sub(1));
         n -= d;
         nwarm_ops = nwarm_ops.saturating_sub(d).max(1);
@@ -824,6 +827,28 @@ pub fn with_specleaf_mode_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
     let prev = TEST_SPECLEAF.with(|c| c.replace(Some(mode)));
     let _g = Reset(prev);
     f()
+}
+
+thread_local! {
+    static TEST_SPECREF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_SPECREF` on the current thread for `f` (tests).
+pub fn with_specref_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SPECREF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_SPECREF.with(|c| c.replace(Some(on))));
+    f()
+}
+
+fn specref_on() -> bool {
+    TEST_SPECREF
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_SPECREF", "1"))
 }
 
 fn specleaf_mode() -> u8 {
@@ -1869,6 +1894,37 @@ pub fn run(
     let specleaf_mode = if model { specleaf_mode() } else { 0 };
     let spec_scale: usize =
         crate::env_get("PLIRON_INLINE_SPEC_SCALE").and_then(|s| s.parse().ok()).unwrap_or(147);
+    // `PLIRON_INLINE_SPECREF` (`pliron-cfg` holds the default): size a
+    // callee as specialized to the constants this site passes *by
+    // reference*: bytes the caller just stored into a stack slot whose
+    // address is an argument (`inline_cost::ref_consts`). winnow's `ws` is
+    // `take_while(0.., (b' ', b'\t')).parse_next(input)`: it builds the
+    // range and the byte pair in a slot and calls a 2,043-op closure whose
+    // `match (start, end)` picks one of four scan loops; with the range
+    // known, one loop is left (LLVM's `ws` is 26 instructions, ours was a
+    // call into an 832-byte body). Taken only when the specialized size is
+    // at most `PLIRON_INLINE_SPECREF_PCT` percent of the raw one (default
+    // 15): the callee is mostly a dispatch on what the slot holds. At 15
+    // the 8-app bench keeps 91% of toml_roundtrip's gain at 50 and `.text`
+    // shrinks 8 KB; from 35 up it grows 9 KB, in regex-syntax and
+    // tiny-skia-path bodies that no benchmark moves for.
+    // `PLIRON_INLINE_SPECREF_MAX` (default 4096) caps the raw size of the
+    // callees it looks at.
+    let specref = model && specref_on();
+    // `PLIRON_INLINE_PROBE=<symbol substring>` (measurement probe, never a
+    // default): a callee whose symbol contains the substring scores as
+    // free at every site, so "what would inlining X buy" is one build.
+    // Every structural rule (recursion, EH, growth caps) still applies.
+    let probe: Option<&str> = crate::env_get("PLIRON_INLINE_PROBE").filter(|s| !s.is_empty());
+    let specref_max: usize =
+        crate::env_get("PLIRON_INLINE_SPECREF_MAX").and_then(|s| s.parse().ok()).unwrap_or(4096);
+    let specref_pct: usize =
+        crate::env_get("PLIRON_INLINE_SPECREF_PCT").and_then(|s| s.parse().ok()).unwrap_or(15);
+    let mut specref_images = crate::constload::ImageCache::default();
+    let mut specref_cache: FxHashMap<
+        (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
+        crate::inline_cost::SpecCost,
+    > = FxHashMap::default();
     let mut spec_cache: FxHashMap<(String, Vec<Option<u128>>), crate::inline_cost::SpecCost> = FxHashMap::default();
     let cold_sites = crate::env_is("PLIRON_INLINE_COLD", "1");
     let cold_once = crate::env_is("PLIRON_INLINE_COLDONCE", "1");
@@ -2535,7 +2591,45 @@ pub fn run(
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                             .contains(&b);
-                    let (sn, scalls) = if spec {
+                    let specref_here = if specref && !spec && !f.cold && ci.n > limit && ci.n <= specref_max {
+                        let refs = crate::inline_cost::ref_consts(ctx, st, &mut specref_images, op, &args);
+                        if refs.is_empty() {
+                            None
+                        } else {
+                            let key: Vec<Option<u128>> = args
+                                .iter()
+                                .map(|a| match st.consts.get(*a) {
+                                    Some(ConstVal::Bits(b)) => Some(*b),
+                                    Some(ConstVal::Zero) => Some(0),
+                                    _ => None,
+                                })
+                                .collect();
+                            let nrefs = refs.len();
+                            let sc = *specref_cache
+                                .entry((cs.clone(), key, refs))
+                                .or_insert_with_key(|(_, _, refs)| {
+                                    crate::inline_cost::spec_cost_ref(ctx, st, ci.op, &args, refs)
+                                });
+                            let specn = sc.n.saturating_mul(spec_scale) / 100;
+                            if pliron_cfg::tracing_on() {
+                                tracing::debug!(
+                                    target: "pliron::specref",
+                                    "{sym} <- {cs}: bytes={nrefs} n={} calls={} warm={} spec={specn} speccalls={}",
+                                    ci.n,
+                                    ci.ncalls,
+                                    ci.nwarm,
+                                    sc.ncalls,
+                                );
+                            }
+                            (specn.saturating_mul(100) <= ci.n.saturating_mul(specref_pct)).then_some((specn, sc.ncalls))
+                        }
+                    } else {
+                        None
+                    };
+                    let probed = probe.is_some_and(|p| cs.contains(p));
+                    let (sn, scalls) = if let Some(sized) = specref_here {
+                        sized
+                    } else if spec {
                         let sc = spec_sized(&args);
                         (sc.n.saturating_mul(spec_scale) / 100, sc.ncalls)
                     } else if specmin || specleaf_here {
@@ -2795,6 +2889,11 @@ pub fn run(
                     // After the `DROPLIM` cap: a floor under it.
                     if glue_t > 0 && !f.always_inline && !f.cold && is_drop_glue(cs) {
                         t = t.max(glue_t);
+                    }
+                    // `PLIRON_INLINE_PROBE`: the callee is free here, whatever
+                    // the cost rules above made of it.
+                    if probed {
+                        cost = 0;
                     }
                     // `PLIRON_INLINE_LEAN`: a wrapper passes the score.
                     let mut lean_n = usize::MAX;

@@ -2686,3 +2686,201 @@ builtin.module @m {{
 
 
 
+
+/// winnow's `take_while(0.., (b' ', b'\t')).parse_next(input)` after the
+/// constructor is inlined: the caller stores a constant configuration into
+/// one slot, copies it to a second and passes that slot's address to a
+/// large callee whose first branch tests the configuration.
+/// `PLIRON_INLINE_SPECREF` sizes the callee with those bytes known, so the
+/// arm the constant selects is all that counts. A configuration the caller
+/// does not know, or overwrote with a runtime value, keeps the raw size.
+#[test]
+fn inline_specref_sizes_callee_by_constants_passed_through_a_stack_slot() {
+    use pliron_ir_opt::inline::{Mode, run, with_specref_for_test};
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    let mut slow = String::from("    a0 = llvm.add x, one <{nsw=false,nuw=false}> : builtin.integer i64;\n");
+    for k in 1..1500 {
+        slow.push_str(&format!(
+            "    a{k} = llvm.add a{}, one <{{nsw=false,nuw=false}}> : builtin.integer i64;\n",
+            k - 1
+        ));
+    }
+    let scan_ty = "llvm.func <builtin.integer i64(llvm.ptr (0), builtin.integer i64) variadic = false>";
+    let cpy_ty = "llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>";
+    let consts = r#"    zero = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    two = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+    seven = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+    eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+"#;
+    let ir = format!(
+        r#"
+builtin.module @m {{
+^block_0_0():
+  llvm.func @scan: {scan_ty} [] {{
+  ^entry(env: llvm.ptr (0), x: builtin.integer i64):
+{consts}    lo_addr = llvm.gep <builtin.integer i8> (env, eight)[OperandIdx(1)] : llvm.ptr (0);
+    mode = llvm.load env : builtin.integer i64;
+    is0 = llvm.icmp mode <EQ> zero : builtin.integer i1;
+    llvm.cond_br if is0 ^fast() else ^slow()
+  ^fast():
+    lo = llvm.load lo_addr : builtin.integer i64;
+    r = llvm.add x, lo <{{nsw=false,nuw=false}}> : builtin.integer i64;
+    llvm.return r
+  ^slow():
+{slow}    llvm.return a1499
+  }};
+  llvm.func @call_const: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    cfg = llvm.alloca [builtin.integer i64 x two] : llvm.ptr (0);
+    env = llvm.alloca [builtin.integer i64 x two] : llvm.ptr (0);
+    cfg_hi = llvm.gep <builtin.integer i8> (cfg, eight)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *cfg <- zero;
+    llvm.store *cfg_hi <- seven;
+    mc = llvm.call_intrinsic @"llvm.memcpy" (env, cfg, sixteen) : {cpy_ty};
+    r = llvm.call @scan (env, x) : {scan_ty};
+    llvm.return r
+  }};
+  llvm.func @call_chain: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    cfg = llvm.alloca [builtin.integer i64 x two] : llvm.ptr (0);
+    llvm.br ^init(cfg, zero)
+  ^init(p: llvm.ptr (0), m: builtin.integer i64):
+    llvm.store *p <- m;
+    llvm.br ^go()
+  ^go():
+    r = llvm.call @scan (cfg, x) : {scan_ty};
+    llvm.return r
+  }};
+  llvm.func @call_var: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    cfg = llvm.alloca [builtin.integer i64 x two] : llvm.ptr (0);
+    llvm.store *cfg <- x;
+    r = llvm.call @scan (cfg, x) : {scan_ty};
+    llvm.return r
+  }};
+  llvm.func @call_clobbered: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    cfg = llvm.alloca [builtin.integer i64 x two] : llvm.ptr (0);
+    llvm.store *cfg <- zero;
+    llvm.store *cfg <- x;
+    r = llvm.call @scan (cfg, x) : {scan_ty};
+    llvm.return r
+  }}
+}}
+"#
+    );
+
+    let run_with = |on: bool| -> [usize; 4] {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            st.funcs.insert(
+                func.get_symbol_name(ctx).to_string(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Export,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 0,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+            for op in blocks(ctx, fop).into_iter().flat_map(|b| ops(ctx, b)) {
+                if let Some(c) = Operation::get_op::<ConstantOp>(op, ctx) {
+                    let bits = c
+                        .get_value(ctx)
+                        .as_any()
+                        .downcast_ref::<pliron::builtin::attributes::IntegerAttr>()
+                        .expect("integer constant")
+                        .value()
+                        .to_u128();
+                    st.consts.insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(bits));
+                } else if Operation::is_op::<AllocaOp>(op, ctx) {
+                    st.allocas.insert(op.deref(ctx).get_result(ctx, 0), (16, 8));
+                } else if Operation::is_op::<CallIntrinsicOp>(op, ctx) {
+                    st.intrinsics.insert(op, "llvm.memcpy".to_string());
+                }
+            }
+        }
+        for fi in st.funcs.values().map(|f| f.op).collect::<Vec<_>>() {
+            for op in blocks(ctx, fi).into_iter().flat_map(|b| ops(ctx, b)) {
+                if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                    && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                {
+                    let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                    st.calls.insert(
+                        op,
+                        CallInfo {
+                            fn_ty: st.funcs[&callee_sym].ty,
+                            exts: st.funcs[&callee_sym].exts.clone(),
+                            foreign: false,
+                            cc: None,
+                            tail: false,
+                            nocap: None,
+                            sret_nocap: false,
+                            arg_extent: None,
+                            arg_noalias: None,
+                            arg_byval_ro: None,
+                            arg_ro: None,
+                            bb: false,
+                            callee: Some(callee_sym),
+                            noret: false,
+                        },
+                    );
+                }
+            }
+        }
+        let mut adj = None;
+        with_specref_for_test(on, || {
+            run(
+                ctx,
+                &mut st,
+                Mode {
+                    small: false,
+                    small_limit: 50,
+                    hot: 1,
+                },
+                None,
+                false,
+                None,
+                &mut adj,
+            );
+        });
+        ["call_const", "call_chain", "call_var", "call_clobbered"].map(|sym| {
+            blocks(ctx, st.funcs[sym].op)
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .filter(|&o| Operation::is_op::<CallOp>(o, ctx))
+                .count()
+        })
+    };
+
+    assert_eq!(run_with(false), [1, 1, 1, 1], "raw size keeps the 1500-op callee a call everywhere");
+    assert_eq!(
+        run_with(true),
+        [0, 0, 1, 1],
+        "constant configuration behind the pointer (through a copy, through a block parameter) \
+         inlines; an unknown or overwritten one does not"
+    );
+}
