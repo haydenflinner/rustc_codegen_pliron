@@ -1585,8 +1585,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   Test `fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 7".
-- `PLIRON_INLINE_SPECREF_LEAN=1` (opt-in, 2026-12-14; part of
-  `PLIRON_INLINE_SPECREF`) — a callee with no warm call, at a site that
+- `PLIRON_INLINE_SPECREF_LEAN` (default on since 2026-12-14, `=0` off;
+  part of `PLIRON_INLINE_SPECREF`) — a callee with no warm call, at a site that
   passes it constants by reference (`inline_cost::ref_consts_in`), is
   scored by its lean size there (`inline_cost::lean_cost_ref`) when the
   raw count missed the threshold, and the caller's growth budget is
@@ -1601,8 +1601,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   inside the inlined dispatch). The constants are evidence that the
   caller built this callee's configuration, not a size estimate: the
   score folds none of `take_till1`'s loads. Linux x86-64, 8-app bench,
-  exact instructions: toml_roundtrip -1.97% (1.089x -> 1.068x LLVM), the
-  other seven within 0.01%; `.text` +6.3 KB.
+  exact instructions: toml_roundtrip -1.97% (1.089x -> 1.067x LLVM), the
+  other seven within 0.01%; `.text` +6.3 KB. Windows medians: toml 1.020x
+  -> 1.007x, geomean 1.018x -> 1.014x; the apps whose code does not
+  change move up to 1.4% either way with their address.
   `PLIRON_TRACE=pliron::specref=debug` prints each site's `lean=`. Test
   `inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_constants_by_reference`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);

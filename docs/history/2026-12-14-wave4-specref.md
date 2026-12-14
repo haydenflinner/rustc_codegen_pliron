@@ -806,11 +806,61 @@ toml is 1.3 and 2.7% faster; serde_json, tiny_skia and hashbrown move 2
 to 3% in opposite directions in the two runs at instruction counts that
 do not change, which is what their code's address does on a loaded host.
 
+### The flip (`PLIRON_INLINE_SPECREF_LEAN` in `DEFAULT_ON`), and its checks
+
+On 7975a8c3 + this lane, with the name in `DEFAULT_ON`:
+
+* Linux: `cargo test --release -p pliron-ir-opt -p pliron-cfg` all pass
+  (lib 117, `carbon_toml_syn` 20). The default build has the numbers of
+  the table above; `PLIRON_INLINE_SPECREF_LEAN=0` is byte-identical to
+  Wave 6's default. 8/8 checksums.
+* Functions whose size differs between the two builds (71 symbols): toml_edit's
+  parser, winnow, regex-automata's cache setup (`ActiveStates::reset`
+  inlined into `new`, `reset_cache`, `which_overlapping_matches`),
+  tiny-skia-path's stroker. Nothing in syn, proc-macro2, serde, flate2,
+  sha2 or hashbrown.
+* Windows `gate.py`: 152 of 156 jobs ok (`unit` and `rafuzz` among them);
+  the three failures are main's (`loopvec`, `poison:loopvec`, `fuzzreg`
+  seed 202817, an overflow in vendored `context.rs`). `rafuzz.py quick`
+  passed.
+* Windows wall time, X/LLVM, 31 interleaved trials, 8/8 checksums. `off`
+  and `off (older build)` are two builds of the same code (the second is
+  Wave 7's `PLIRON_FASTPATH=0` build):
+
+| workload | off, median | on, median | off (older build), median | off, min | on, min | off (older build), min |
+|---|---|---|---|---|---|---|
+| syn_parse | 0.961 | 0.967 | 0.956 | 0.968 | 0.979 | 0.963 |
+| serde_json | 0.930 | 0.943 | 0.930 | 0.978 | 0.984 | 0.986 |
+| toml_roundtrip | 1.020 | 1.007 | 1.021 | 1.030 | 1.009 | 1.024 |
+| regex_search | 0.986 | 0.993 | 0.990 | 0.972 | 0.985 | 0.982 |
+| flate2_deflate | 1.062 | 1.070 | 1.064 | 1.070 | 1.075 | 1.064 |
+| sha256 | 1.003 | 0.999 | 0.998 | 1.007 | 0.991 | 1.009 |
+| tiny_skia_2d | 1.109 | 1.103 | 1.118 | 1.120 | 1.107 | 1.119 |
+| hashbrown_100k | 1.090 | 1.037 | 1.120 | 1.089 | 1.043 | 1.069 |
+| geomean | 1.018 | 1.014 | 1.023 | 1.028 | 1.021 | 1.026 |
+
+**Iffy call, logged.** toml_roundtrip is 1.3% (median) and 2.0%
+(minimum) faster, and the geomean is better in both. But syn_parse,
+serde_json, regex_search and flate2_deflate read 0.5 to 1.4% slower with
+the knob on, and hashbrown 4 to 5% faster, in code that is the same
+bytes at another address (the symbol diff above; Linux counts the same
+instructions for them). The two builds of identical code differ by up to
+0.5% on syn, 1.0% on regex, 0.8% on serde and 3% on hashbrown, so those
+deltas are inside what a build's layout does on this host, syn's minimum
+(+1.1%) the only one just past it. Flipped on the exact counts and on
+toml's and the geomean's time; if a later Windows run shows syn_parse
+slower by more than a build's spread, `PLIRON_INLINE_SPECREF_LEAN=0` is
+the first thing to try.
+
+Not run for the flip: Linux `test.sh`, `harness/crates.py`, the held-out
+programs, wasm, aarch64, compile time.
+
 ## Next
 
-* After Wave 6: syn_parse 1.032x LLVM's instructions, toml_roundtrip
-  1.089x, hashbrown_100k 1.082x, regex_search 1.038x, flate2_deflate
-  1.026x; geomean 1.0185. Windows medians: geomean 1.005x.
+* After Wave 8: syn_parse 1.032x LLVM's instructions, toml_roundtrip
+  1.067x, hashbrown_100k 1.083x, regex_search 1.038x, flate2_deflate
+  1.026x; geomean 1.0161. Windows medians: geomean 1.014x in the last run
+  (the same code read 1.005x to 1.027x across the day's sessions).
 * syn: `PLIRON_FASTPATH=1` (Wave 7, opt-in: see "The flip that was not
   made") takes 1.73 of the 3.7% the hand-written guards showed, in
   instructions. The rest: sites lost to cross-CGU bodies (a big callee

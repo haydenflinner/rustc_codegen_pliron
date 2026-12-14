@@ -86,6 +86,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // -0.45% instructions, but hashbrown +1.5..6% and regex +1% cycles in
     // three runs).
     "PLIRON_INLINE_SPECREF",
+    // 2026-12-14: Wave 8, `PLIRON_INLINE_SPECREF_LEAN` (`=0` off). A
+    // callee with no warm call, at a site that passes it constants by
+    // reference, is scored by its lean size there and the caller's growth
+    // budget charged that size: what `PLIRON_INLINE_SPECREF` leaves a call
+    // once the dispatch above it is inlined (winnow's `take_till1` under
+    // `take_while(1.., BASIC_UNESCAPED)`, 878 raw ops and 124 lean, in
+    // toml_edit's `basic_chars`). Linux x86-64, 8-app bench, exact
+    // instructions, 15 reps: toml_roundtrip 1258.42M -> 1233.69M (-1.97%,
+    // 1.089x -> 1.067x LLVM), the other seven within 0.01%; geomean 1.0186
+    // -> 1.0161; `.text` +6,272 B. Windows wall time, 31 interleaved
+    // trials: toml 1.020x -> 1.007x (median), geomean 1.018x -> 1.014x;
+    // 8/8 checksums on both. `=0` is byte-identical to the build before.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 8".
+    "PLIRON_INLINE_SPECREF_LEAN",
     // 2026-12-14: Wave 3 middle-end parser/serializer collapse:
     // - `PLIRON_PHISIMP_EARLY`: simplify inlined parameter block-args ahead of
     //   instcombine, memcpyopt, constcopy and sroa-fwd;
