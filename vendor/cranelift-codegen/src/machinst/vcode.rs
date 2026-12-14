@@ -5662,10 +5662,135 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
 
+            static X64_ZERO_FLAGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let zero_flags = *X64_ZERO_FLAGS
+                .get_or_init(|| std::env::var("PLIRON_X64_ZERO_FLAGS").as_deref() != Ok("0"));
+
             let code_follows = oi + 1 < final_order.len();
             let brange = self.block_ranges.get(block.index());
             let mut k = 0usize;
             while k < items.len() {
+                let flags_dead_after = |pos: usize, this_insts: &[I]| -> bool {
+                    let mut live: u8 = 0x1f;
+                    let mut scanned = 0usize;
+                    for j in (pos + 1)..items.len() {
+                        scanned += 1;
+                        if scanned > 48 {
+                            break;
+                        }
+                        if twoaddr_suppressed.get(j).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        match items[j] {
+                            InstOrEdit::Edit(Edit::Move { .. }) => {}
+                            InstOrEdit::Inst(jx) => {
+                                if squashed[jx.index()] {
+                                    continue;
+                                }
+                                let inst = &this_insts[jx.index()];
+                                if matches!(
+                                    inst.is_term(),
+                                    MachTerminator::Ret | MachTerminator::RetCall
+                                ) {
+                                    return true;
+                                }
+                                if inst.uncond_br_target().is_some() {
+                                    return !flagx
+                                        || (flag_state.get().is_none()
+                                            && flag_known.get().0 == 0);
+                                }
+                                let ef = inst.cond_flag_effect();
+                                if ef.unknown || (ef.reads & live) != 0 {
+                                    return false;
+                                }
+                                live &= !ef.writes;
+                                if live == 0 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                };
+
+                let has_matching_flagdup_cmp_ahead =
+                    |pos: usize,
+                     this_insts: &[I],
+                     preg_ops_ref: &[(SmallVec<[Reg; 4]>, SmallVec<[Reg; 4]>)],
+                     applied_ref: &[bool]|
+                     -> bool {
+                        if !flagdup || !flagdup_fn_ok {
+                            return false;
+                        }
+                        let Some((key, a, b)) = flag_state.get() else {
+                            return false;
+                        };
+                        let mut scanned = 0usize;
+                        for j in (pos + 1)..items.len() {
+                            scanned += 1;
+                            if scanned > 16 {
+                                break;
+                            }
+                            if twoaddr_suppressed.get(j).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            match items[j] {
+                                InstOrEdit::Edit(Edit::Move { to, .. }) => {
+                                    if let Some(tp) = to.as_reg()
+                                        && (tp == a || tp == b)
+                                    {
+                                        return false;
+                                    }
+                                }
+                                InstOrEdit::Inst(jx) => {
+                                    if squashed[jx.index()] || Some(jx) == skip_jmp {
+                                        continue;
+                                    }
+                                    if !applied_ref[jx.index()]
+                                        || this_insts[jx.index()].is_term() == MachTerminator::Ret
+                                    {
+                                        return false;
+                                    }
+                                    let ef = this_insts[jx.index()].cond_flag_effect();
+                                    if ef.unknown || ef.reads != 0 {
+                                        return false;
+                                    }
+                                    match this_insts[jx.index()].flag_kind() {
+                                        FlagKind::Cmp {
+                                            key: k2,
+                                            a: a2,
+                                            b: b2,
+                                        } => {
+                                            return (k2, a2, b2) == (key, a, b);
+                                        }
+                                        FlagKind::Neutral => {
+                                            if preg_ops_ref[jx.index()].1.iter().any(|d| {
+                                                matches!(
+                                                    d.to_real_reg(),
+                                                    Some(rr)
+                                                        if PReg::from(rr) == a
+                                                            || PReg::from(rr) == b
+                                                )
+                                            }) {
+                                                return false;
+                                            }
+                                        }
+                                        FlagKind::Other => {
+                                            if !(zero_flags
+                                                && this_insts[jx.index()]
+                                                    .flag_clobber_zero_to_mov()
+                                                    .is_some_and(|(d2, _)| d2 != a && d2 != b))
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    };
+
                 match items[k].clone() {
                     InstOrEdit::Inst(iix) => {
                         // Squashed by a pair fusion (e.g. `ldp`) below.
@@ -6048,12 +6173,46 @@ impl<I: VCodeInst> VCode<I> {
                                 }
                             }
                             if !dead_mov && !dead_cmp {
-                                do_emit(
-                                    &self.insts[iix.index()],
-                                    &mut disasm,
-                                    &mut buffer,
-                                    &mut state,
-                                );
+                                let mut alt_zero: Option<I> = None;
+                                if zero_flags {
+                                    if let Some((dst_p, mov_z)) =
+                                        self.insts[iix.index()].flag_clobber_zero_to_mov()
+                                    {
+                                        if let Some((_, a, b)) = flag_state.get()
+                                            && dst_p != a
+                                            && dst_p != b
+                                            && has_matching_flagdup_cmp_ahead(
+                                                k,
+                                                &self.insts,
+                                                &preg_ops,
+                                                &applied,
+                                            )
+                                        {
+                                            alt_zero = Some(mov_z);
+                                        }
+                                    } else if let Some(xor_z) =
+                                        self.insts[iix.index()].zero_mov_to_flag_clobber()
+                                        && !has_matching_flagdup_cmp_ahead(
+                                            k,
+                                            &self.insts,
+                                            &preg_ops,
+                                            &applied,
+                                        )
+                                        && flags_dead_after(k, &self.insts)
+                                    {
+                                        alt_zero = Some(xor_z);
+                                    }
+                                }
+                                if let Some(ref z) = alt_zero {
+                                    do_emit(z, &mut disasm, &mut buffer, &mut state);
+                                } else {
+                                    do_emit(
+                                        &self.insts[iix.index()],
+                                        &mut disasm,
+                                        &mut buffer,
+                                        &mut state,
+                                    );
+                                }
                             }
 
                             // Place post-position tags at the instruction's
@@ -6269,7 +6428,20 @@ impl<I: VCodeInst> VCode<I> {
                                 }
                                 let to_rreg = Writable::from_reg(RealReg::from(to));
                                 if let Some(r) = remat_inst(edit, to) {
-                                    do_emit(&r, &mut disasm, &mut buffer, &mut state);
+                                    if zero_flags
+                                        && let Some(xor_z) = r.zero_mov_to_flag_clobber()
+                                        && !has_matching_flagdup_cmp_ahead(
+                                            k,
+                                            &self.insts,
+                                            &preg_ops,
+                                            &applied,
+                                        )
+                                        && flags_dead_after(k, &self.insts)
+                                    {
+                                        do_emit(&xor_z, &mut disasm, &mut buffer, &mut state);
+                                    } else {
+                                        do_emit(&r, &mut disasm, &mut buffer, &mut state);
+                                    }
                                 } else {
                                     let reload = self.abi.gen_reload(to_rreg, from);
                                     do_emit(&reload, &mut disasm, &mut buffer, &mut state);

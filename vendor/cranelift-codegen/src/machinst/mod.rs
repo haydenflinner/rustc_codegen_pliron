@@ -462,6 +462,22 @@ pub trait MachInst: Clone + Debug {
         None
     }
 
+    /// PLIRON (`PLIRON_X64_ZERO_FLAGS`): if `self` is a flag-preserving
+    /// zero-immediate move (x64 `movl $0, %dst`), return the compact
+    /// flag-clobbering zero idiom (`xorl %dst, %dst`) for use when emission
+    /// proves condition flags are dead.
+    fn zero_mov_to_flag_clobber(&self) -> Option<Self> {
+        None
+    }
+
+    /// PLIRON (`PLIRON_X64_ZERO_FLAGS`): if `self` is a flag-clobbering
+    /// zero idiom (x64 `Inst::GprZeros` -> `xorl %dst, %dst`) on an allocated
+    /// physical register, return `(dst_preg, flag_preserving_mov_zero)` so
+    /// emission can preserve a live `PLIRON_FLAGDUP` compare across the zero.
+    fn flag_clobber_zero_to_mov(&self) -> Option<(PReg, Self)> {
+        None
+    }
+
     /// PLIRON XZRFOLD: whether this instruction is a single-instruction
     /// integer-zero materialization whose result register the emission
     /// sweep may drop once every read of it has been rewritten to the

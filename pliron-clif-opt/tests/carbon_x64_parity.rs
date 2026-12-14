@@ -424,3 +424,251 @@ block0(v0: i64):
         "Windows CallConv::Tail should prefer volatile xmm0-5 before callee-saved xmm6-7:\n{asm}"
     );
 }
+
+#[test]
+fn latch_eq_shift_eliminates_backedge_copy_in_counted_loop() {
+    // Mirrors `compress_inner`'s 3-probe loop latch:
+    // `v_next = iadd.i32 v_iv, -1; v_cmp = icmp ne v_iv, 2; brif v_cmp, loop(v_next), exit`.
+    // Shifting `v_iv != 2` -> `v_next != 1` kills `v_iv` at `v_next`, allowing
+    // in-place `addl $-1, %reg` with no two-register `lea` + backedge `mov`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %probe_latch(i64, i32) -> i64 system_v {
+block0(v0: i64, v1: i32):
+    jump block1(v0, v1)
+
+block1(v2: i64, v3: i32):
+    v4 = uload16.i64 notrap v2
+    v5 = icmp eq v4, v0
+    brif v5, block3(v4), block2
+
+block2:
+    v6 = iconst.i64 2
+    v7 = iadd.i64 v2, v6
+    v8 = iconst.i32 -1
+    v9 = iadd.i32 v3, v8
+    v10 = iconst.i32 2
+    v11 = icmp ne v3, v10
+    brif v11, block1(v7, v9), block3(v7)
+
+block3(v12: i64):
+    return v12
+}",
+    );
+    assert!(
+        asm.contains("cmpl $1,") || asm.contains("cmpl $0x1,"),
+        "expected latch compare shifted from `$2` to `$1` on updated IV:\n{asm}"
+    );
+    let latch_section = asm
+        .split("; block2")
+        .nth(1)
+        .and_then(|s| s.split("\nblock").next())
+        .unwrap_or("");
+    assert!(
+        !latch_section.is_empty() && !latch_section.contains("mov"),
+        "expected in-place latch update with zero register copy in block2:\n{asm}"
+    );
+}
+
+#[test]
+fn latch_eq_shift_handles_dual_sibling_latches_sharing_header_iv() {
+    // Mirrors `compress_inner`'s nested 3-probe loop where the header `v_chain`
+    // IV (`v4`) is decremented and compared against `2` in TWO sibling latches
+    // (`block3` returning to inner header `block2`, and `block4` returning to
+    // outer header `block1`), giving `v4` 4 global uses (2 per latch) while
+    // `v4` is dead on exit from each latch. Both latches must shift `$2` -> `$1`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %dual_latch(i64, i32, i64) -> i64 system_v {
+block0(v0: i64, v1: i32, v2: i64):
+    jump block1(v0, v1)
+
+block1(v3: i64, v4: i32):
+    jump block2(v3, v4)
+
+block2(v5: i64, v6: i32):
+    v7 = uload16.i64 notrap v5
+    v8 = icmp eq v7, v2
+    brif v8, block4, block3
+
+block3:
+    v9 = iconst.i64 2
+    v10 = iadd.i64 v5, v9
+    v11 = iconst.i32 -1
+    v12 = iadd.i32 v6, v11
+    v13 = iconst.i32 2
+    v14 = icmp ne v6, v13
+    brif v14, block2(v10, v12), block5(v10)
+
+block4:
+    v15 = iconst.i64 4
+    v16 = iadd.i64 v5, v15
+    v17 = iconst.i32 -1
+    v18 = iadd.i32 v6, v17
+    v19 = iconst.i32 2
+    v20 = icmp ne v6, v19
+    brif v20, block1(v16, v18), block5(v16)
+
+block5(v21: i64):
+    return v21
+}",
+    );
+    assert!(
+        !asm.contains("cmpl $2,") && !asm.contains("cmpl $0x2,"),
+        "expected both sibling latches to shift `cmpl $2` -> `cmpl $1`:\n{asm}"
+    );
+}
+
+#[test]
+fn guard_hoist_lifts_loop_invariant_guard_past_notrap_header_guards() {
+    // Mirrors `compress_inner`'s 3-guard entry chain (`uload16 == 0 -> exit`,
+    // `dist > max_dist -> exit`, `match_len >= 0x103 -> exit`): `match_len` (v1)
+    // is loop-invariant and all three guards exit to `block4(v0)` with zero
+    // side effects, so `v1 >= 0x103` must hoist into the preheader (`block0`).
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %guard_chain(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    jump block1(v0)
+
+block1(v3: i64):
+    v4 = uload16.i64 notrap v3
+    v5 = iconst.i64 0
+    v6 = icmp eq v4, v5
+    brif v6, block4(v0), block2
+
+block2:
+    v7 = icmp ugt v4, v2
+    brif v7, block4(v0), block3
+
+block3:
+    v8 = iconst.i64 0x103
+    v9 = icmp uge v1, v8
+    brif v9, block4(v0), block5
+
+block5:
+    v10 = iconst.i64 2
+    v11 = iadd.i64 v3, v10
+    v12 = icmp ne v11, v2
+    brif v12, block1(v11), block4(v0)
+
+block4(v13: i64):
+    return v13
+}",
+    );
+    let pre_asm = asm.split("block1:").next().unwrap_or("");
+    let post_asm = asm.split("block1:").nth(1).unwrap_or("");
+    assert!(
+        pre_asm.contains("0x103") || pre_asm.contains("259"),
+        "expected invariant `0x103` guard hoisted into preheader before loop:\n{asm}"
+    );
+    assert!(
+        !post_asm.contains("0x103") && !post_asm.contains("259"),
+        "expected invariant `0x103` guard removed from loop body:\n{asm}"
+    );
+}
+
+#[test]
+fn guard_hoist_skips_non_lcssa_loop_exit_using_header_value() {
+    // Regression test (`aho-corasick` EntryLivein): when `block4` is dominated
+    // by `block1` and directly uses SSA values defined inside the loop (`v3`,
+    // `v4`) without taking them as block parameters, hoisting `block2`'s
+    // invariant guard into `block0 -> block4` would bypass `block1` and break
+    // SSA dominance. `guard_hoist` must leave such non-LCSSA loops untouched.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %non_lcssa_guard(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    jump block1(v0)
+
+block1(v3: i64):
+    v4 = uload16.i64 notrap v3
+    v5 = iconst.i64 0
+    v6 = icmp eq v4, v5
+    brif v6, block4, block2
+
+block2:
+    v8 = iconst.i64 0x103
+    v9 = icmp uge v1, v8
+    brif v9, block4, block5
+
+block5:
+    v10 = iconst.i64 2
+    v11 = iadd.i64 v3, v10
+    v12 = icmp ne v11, v2
+    brif v12, block1(v11), block4
+
+block4:
+    v13 = iadd.i64 v3, v4
+    return v13
+}",
+    );
+    assert!(
+        asm.contains("retq"),
+        "non-LCSSA loop exit must compile cleanly without breaking SSA dominance:\n{asm}"
+    );
+}
+
+#[test]
+fn x64_zero_flags_folds_dead_flag_mov0_to_xor_and_preserves_flagdup() {
+    // 1. Passing `0` as a block argument (`gen_zero`) where flags are dead
+    //    before `jmp`/`ret` must emit compact `xorl` instead of `movl $0`.
+    let (asm_dead, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %zero_edge(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v1
+    brif v3, block1, block2(v2)
+
+block1:
+    v4 = iadd.i64 v0, v1
+    jump block2(v4)
+
+block2(v5: i64):
+    return v5
+}",
+    );
+    assert!(
+        !asm_dead.contains("movl $0,") && !asm_dead.contains("movl $0x0,"),
+        "dead-flag zero block argument should fold `movl $0` to `xorl`:\n{asm_dead}"
+    );
+
+    // 2. Mirrors `try_is_word_character`: `iconst 0` materialized between two
+    //    `select`s sharing the same `icmp ule v0, v1` condition must switch from
+    //    flag-clobbering `xorl` to `movl $0` so `PLIRON_FLAGDUP` elides the
+    //    second `cmp`.
+    let (asm_dup, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %two_cmovs_with_zero(i32, i32, i64, i64, i64) -> i64 system_v {
+block0(v0: i32, v1: i32, v2: i64, v3: i64, v4: i64):
+    v5 = icmp ule v0, v1
+    v6 = iconst.i64 0x638
+    v7 = select.i64 v5, v2, v6
+    v8 = iconst.i64 0xc7
+    v9 = select.i64 v5, v3, v8
+    v10 = iconst.i64 0
+    v11 = select.i64 v5, v4, v10
+    v12 = iadd.i64 v7, v9
+    v13 = iadd.i64 v12, v11
+    return v13
+}",
+    );
+    let cmpl_count = asm_dup.matches("cmpl").count();
+    assert_eq!(
+        cmpl_count, 1,
+        "expected single `cmpl` across all three selects without `xorl` clobbering flags (got {cmpl_count}):\n{asm_dup}"
+    );
+}

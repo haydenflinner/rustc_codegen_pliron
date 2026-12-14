@@ -4065,3 +4065,39 @@ entries and is not in this bug class.
     missing `stack_addr` frame-slot folding and power-of-two `imul` scales).
     Delegating to `constructor_to_amode` folds the full `SyntheticAmode` on all
     sunk loads. Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+157. Post-egraph latch equality shift (`PLIRON_LATCH_EQ_SHIFT=0` off) and
+    loop-entry invariant guard hoisting (`PLIRON_GUARD_HOIST=0` off;
+    `src/context.rs`): when a block computes `v_next = iadd/isub(x, K)` and
+    `icmp eq/ne(x, C)` and `x` is dead on exit from that block (including dual
+    sibling latches sharing a loop-header IV as in `miniz_oxide`
+    `compress_inner`), shift the equality compare to `icmp eq/ne(v_next, C ± K)`
+    so `x` dies at `v_next` (enabling in-place two-address `add`/`sub`,
+    eliminating backedge copies, and fusing `C ± K == 0` into flag-setting
+    `sub + jnz`); and hoist a loop-invariant exit guard out of a pure/`load
+    notrap` loop-entry guard chain into the preheader when all preceding guards
+    in the chain exit to the identical outside block with identical
+    loop-invariant arguments and every external use of values defined in the
+    guard chain is dominated by the continuation block (`cmp $0x103, %r11; jae
+    exit` in `compress_inner`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+158. Optional `edge_const_sink` / `exit_const_sink` on x86-64
+    (`PLIRON_X64_CONST_EDGE=1` opt-in for `edge_const_sink`,
+    `PLIRON_X64_EXIT_CONST=1` opt-in for `exit_const_sink`; `src/context.rs`):
+    allow sinking `br_table` arm-only constants onto shared target-arg edge
+    blocks on x86-64 when opted in, while keeping default-off so jump-table
+    byte parsers (`serde_json`) preserve direct MachBuffer jump aliasing and
+    zero extra edge jumps.
+
+159. Bidirectional flag-aware zero materialization on x86-64
+    (`PLIRON_X64_ZERO_FLAGS=0` off; `src/machinst/{mod.rs,vcode.rs}`,
+    `src/isa/x64/inst/{mod.rs,twoaddr.rs}`): during `VCode::emit`, convert
+    flag-preserving `movl $0, %dst` (from `gen_zero` block/call args and zero
+    remats) into compact zero-uop `xorl %dst, %dst` whenever the forward
+    `cond_flag_effect` scan proves EFLAGS dead and no `PLIRON_FLAGDUP` compare
+    ahead relies on `flag_state`; conversely, convert `Inst::GprZeros`
+    (`xorl %dst, %dst`) to flag-preserving `movl $0, %dst` when an active
+    `PLIRON_FLAGDUP` compare matches a duplicate compare ahead
+    (`regex_syntax::try_is_word_character`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.

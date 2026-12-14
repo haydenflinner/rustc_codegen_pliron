@@ -2309,6 +2309,31 @@ impl MachInst for Inst {
         Some(Inst::imm(OperandSize::Size32, 0, dst))
     }
 
+    fn zero_mov_to_flag_clobber(&self) -> Option<Inst> {
+        use asm::inst::Inst as I;
+        match self {
+            Inst::External {
+                inst: I::movl_oi(i),
+            } if i.imm32.value() == 0 => Some(Inst::GprZeros {
+                dst: *i.r32.as_ref(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn flag_clobber_zero_to_mov(&self) -> Option<(PReg, Inst)> {
+        match self {
+            Inst::GprZeros { dst } => {
+                let rr = dst.to_reg().to_reg().to_real_reg()?;
+                Some((
+                    PReg::from(rr),
+                    Inst::imm(OperandSize::Size32, 0, dst.to_writable_reg()),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn rematerialize(&self, dst: Writable<Reg>) -> Option<Inst> {
         use asm::inst::Inst as I;
         let inst = match self {
