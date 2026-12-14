@@ -1553,6 +1553,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   `inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 5".
+- `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
+  default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
+  callee that passes the plain score and that only `fanin` would refuse:
+  `RawVecInner::deallocate` is 59 raw ops, `cost=79 t=320`, and was
+  `reject (fanin)` at 1,234 sites of the 8-app bench, so every `String`
+  and `Vec` drop glue called it. `=2` runs the wrapper test for every
+  callee. Linux x86-64, exact instructions, `=1`: syn_parse -0.12%, the
+  other seven within 0.002%, `.text` +7.0 KB; too little to carry the
+  size. `=2`: serde_json -1.16%, but regex_search +7.7%, flate2_deflate
+  +2.7%, toml_roundtrip +0.83%, `.text` +178 KB. Test
+  `inline_lean_fanin_exempts_a_wrapper_that_passes_the_plain_score`.
 - `PLIRON_UNREACH_PHI_X64` (default on since 2026-12-14, `=0` off;
   `PLIRON_UNREACH_PHI_NATIVE=1` the same on every native target, opt-in)
   — `unreach`'s constant-edge threading on x86-64: an edge whose constants

@@ -878,6 +878,22 @@ pub fn with_lean_disc_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    static TEST_LEAN_FANIN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LEAN_FANIN` on the current thread for `f` (tests).
+pub fn with_lean_fanin_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LEAN_FANIN.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LEAN_FANIN.with(|c| c.replace(Some(mode))));
+    f()
+}
+
 fn specref_on() -> bool {
     TEST_SPECREF
         .with(|c| c.get())
@@ -2094,6 +2110,21 @@ pub fn run(
         && TEST_LEAN_DISC
             .with(|c| c.get())
             .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_LEAN_DISC", "1"));
+    // `PLIRON_INLINE_LEAN_FANIN=1` (opt-in): the wrapper test also runs for
+    // a callee that passes the plain score when `fanin` is what would keep
+    // the call. A wrapper too big for the score was exempt from `fanin`, a
+    // smaller one was not: `RawVecInner::deallocate` (59 raw ops, `cost=79
+    // t=320`, `if cap != 0 { __rust_dealloc(..) }`) stayed a call at 1,234
+    // sites of the 8-app bench, in every `String`/`Vec<u8>` drop glue.
+    // `=2`: the test runs for every callee, so `growth` cannot keep a
+    // wrapper out either and its caller is scored without it.
+    let lean_fanin: u8 = if always_only {
+        0
+    } else {
+        TEST_LEAN_FANIN.with(|c| c.get()).unwrap_or_else(|| {
+            crate::env_get("PLIRON_INLINE_LEAN_FANIN").and_then(|s| s.parse().ok()).unwrap_or(0)
+        })
+    };
     let lean_k: usize = if always_only {
         0
     } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
@@ -2963,7 +2994,24 @@ pub fn run(
                         (0, 0)
                     };
                     let mut lean_calls = 0usize;
-                    let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0) && {
+                    // `PLIRON_INLINE_LEAN_FANIN`: the score passes and `fanin`
+                    // would refuse (the rule below, on the same numbers).
+                    let fanin_bites = match lean_fanin {
+                        0 => false,
+                        1 => {
+                            cost <= t
+                                && fanin > 0
+                                && !free
+                                && !hot_site
+                                && !f.always_inline
+                                && adj
+                                    .as_ref()
+                                    .and_then(|a| a.callers(cs.as_str()))
+                                    .is_some_and(|n| sn.saturating_mul(n) > t.saturating_mul(fanin))
+                        }
+                        _ => true,
+                    };
+                    let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0 || fanin_bites) && {
                         let lc = *lean_memo
                             .entry(cs.clone())
                             .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure));

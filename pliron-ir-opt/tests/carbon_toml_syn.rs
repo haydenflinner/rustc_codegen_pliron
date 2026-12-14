@@ -2889,6 +2889,171 @@ builtin.module @m {{
     assert_eq!(run_case(240, 24, true), 1);
 }
 
+/// `RawVecInner::deallocate` in the 8-app bench: a wrapper small enough to
+/// pass the plain score (59 raw ops against a threshold of 320) and called
+/// from more than a thousand drop glues. The wrapper test ran only for a
+/// callee the score refused, so this one was never found lean and `fanin`
+/// kept every call. `PLIRON_INLINE_LEAN_FANIN=1` runs the test when `fanin`
+/// is what would refuse; a callee that is not a wrapper stays a call.
+#[test]
+fn inline_lean_fanin_exempts_a_wrapper_that_passes_the_plain_score() {
+    use pliron_ir_opt::inline::{Mode, run, with_lean_fanin_for_test, with_lean_for_test};
+    use pliron_ir_opt::state::CallInfo;
+
+    const I64: &str = "builtin.integer i64";
+    const FT: &str = "llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>";
+    const CALLERS: usize = 40;
+    // `scaffold` free ops (constants) and `real` adds: raw size
+    // `scaffold + real`, lean size about `real`.
+    let build_src = |scaffold: usize, real: usize| {
+        let mut w = String::new();
+        for k in 0..scaffold {
+            w.push_str(&format!("    c{k} = llvm.constant <builtin.integer <1: i64>> : {I64};\n"));
+        }
+        w.push_str(&format!("    a0 = llvm.add x, x <{{nsw=false,nuw=false}}> : {I64};\n"));
+        for k in 1..real {
+            w.push_str(&format!("    a{k} = llvm.add a{}, x <{{nsw=false,nuw=false}}> : {I64};\n", k - 1));
+        }
+        let mut callers = String::new();
+        for k in 0..CALLERS {
+            callers.push_str(&format!(
+                "  llvm.func @c{k}: {FT} [] {{\n  ^entry(x: {I64}):\n    r = llvm.call @w (x) : {FT};\n    llvm.return r\n  }};\n"
+            ));
+        }
+        format!(
+            r#"
+builtin.module @m {{
+^block_0_0():
+  llvm.func @sink: {FT} [];
+{callers}  llvm.func @w: {FT} [] {{
+  ^entry(x: {I64}):
+{w}    r = llvm.call @sink (a{last}) : {FT};
+    llvm.return r
+  }}
+}}
+"#,
+            last = real - 1
+        )
+    };
+
+    // Callers (of the forty) that still call `@w`.
+    let run_case = |scaffold: usize, real: usize, lean: usize, mode: u8| -> usize {
+        let ctx = &mut Context::new();
+        let ir = build_src(scaffold, real);
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym.clone(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Export,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 1,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        for fop in st.funcs.values().map(|fi| fi.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fop) {
+                for op in ops(ctx, b) {
+                    if op.deref(ctx).get_num_results() == 1
+                        && Operation::get_opid(op, ctx).to_string() == "llvm.constant"
+                    {
+                        st.consts
+                            .insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+                    }
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        let fn_ty = st.funcs[&callee_sym].ty;
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee_sym),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut adj = None;
+        with_lean_for_test(lean, || {
+            with_lean_fanin_for_test(mode, || {
+                run(
+                    ctx,
+                    &mut st,
+                    Mode {
+                        small: false,
+                        small_limit: 50,
+                        hot: 1,
+                    },
+                    None,
+                    false,
+                    None,
+                    &mut adj,
+                );
+            })
+        });
+        (0..CALLERS)
+            .filter(|k| {
+                blocks(ctx, st.funcs[&format!("c{k}")].op)
+                    .into_iter()
+                    .flat_map(|b| ops(ctx, b))
+                    .filter_map(|o| Operation::get_op::<CallOp>(o, ctx))
+                    .any(|c| {
+                        c.get_attr_llvm_call_callee(ctx)
+                            .is_some_and(|id| AsRef::<str>::as_ref(id.as_ref()) == "w")
+                    })
+            })
+            .count()
+    };
+
+    // 100 scaffolding ops around 4 real ones and a call: passes the score,
+    // and forty callers are too many for `fanin`.
+    assert_eq!(run_case(100, 4, 32, 0), CALLERS, "the wrapper test does not run: `fanin` keeps every call");
+    assert_eq!(run_case(100, 4, 32, 1), 0, "PLIRON_INLINE_LEAN_FANIN: a lean wrapper is exempt from `fanin`");
+    assert_eq!(run_case(100, 4, 32, 2), 0);
+    assert_eq!(run_case(100, 4, 0, 1), CALLERS, "the knob does nothing without PLIRON_INLINE_LEAN");
+    // The same raw size, all of it real work: not a wrapper, `fanin` stands.
+    assert_eq!(run_case(4, 100, 32, 1), CALLERS);
+    assert_eq!(run_case(4, 100, 32, 2), CALLERS);
+}
+
 /// winnow's `take_while(0.., (b' ', b'\t')).parse_next(input)` after the
 /// constructor is inlined: the caller stores a constant configuration into
 /// one slot, copies it to a second and passes that slot's address to a
