@@ -410,16 +410,16 @@ fn tmp_flow(
 
 #[cfg(test)]
 thread_local! {
-    /// Unit tests turn `PLIRON_MEMCPYOPT_MOVEMARK` on for one case.
-    static TEST_MOVEMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `Some(on)` overrides `PLIRON_MEMCPYOPT_MOVEMARK` (tests).
+    static TEST_MOVEMARK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// `Some(on)` overrides `PLIRON_MEMCPYOPT_NOPCOPY` (tests).
     static TEST_NOPCOPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn movemark() -> bool {
     #[cfg(test)]
-    if TEST_MOVEMARK.with(|c| c.get()) {
-        return true;
+    if let Some(on) = TEST_MOVEMARK.with(|c| c.get()) {
+        return on;
     }
     crate::env_is("PLIRON_MEMCPYOPT_MOVEMARK", "1")
 }
@@ -1723,7 +1723,7 @@ fn noalias_dst(
 ) -> Option<(Value, u64, u64)> {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_MEMCPYOPT_NOALIASDST", "1"));
-    if !*ON && !TEST_NOALIASDST.with(|c| c.get()) {
+    if !TEST_NOALIASDST.with(|c| c.get()).unwrap_or(*ON) {
         return None;
     }
     let mut v = dst;
@@ -1748,8 +1748,8 @@ fn noalias_dst(
 }
 
 thread_local! {
-    /// Unit tests turn `PLIRON_MEMCPYOPT_NOALIASDST` on without the env.
-    static TEST_NOALIASDST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `Some(on)` overrides `PLIRON_MEMCPYOPT_NOALIASDST` (tests).
+    static TEST_NOALIASDST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Unit tests set `PLIRON_MEMCPYOPT_SIBARMS` (default on) per case:
     /// `Some(on)` overrides the environment, `None` reads it.
     static TEST_SIBARMS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -3577,7 +3577,9 @@ mod tests {
     /// `install_assoc`). The marker has to go with the copy.
     #[test]
     fn dst_marker_between_writer_and_copy_dropped() {
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
         let n = dst_markers_after_forward(&format!("            llvm.store *tmp <- v;\n{LT}{MC}"));
+        TEST_MOVEMARK.with(|c| c.set(None));
         assert_eq!(n, 0, "dst's lifetime.start still sits after the forwarded write");
     }
 
@@ -3591,9 +3593,11 @@ mod tests {
     /// another slot there and the CLIF checker reported it.
     #[test]
     fn dst_marker_heading_the_copy_block_dropped() {
+        TEST_MOVEMARK.with(|c| c.set(Some(false)));
         let n = dst_markers_after_forward(&format!(
             "            llvm.store *tmp <- v;\n            llvm.br ^tail()\n          ^tail():\n{LT}{MC}"
         ));
+        TEST_MOVEMARK.with(|c| c.set(None));
         assert_eq!(n, 0, "dst's lifetime.start still sits between the forwarded write and its read");
     }
 
@@ -3602,10 +3606,10 @@ mod tests {
     /// is kept, and it now precedes the forwarded store.
     #[test]
     fn dst_marker_moves_ahead_of_the_writer() {
-        TEST_MOVEMARK.with(|c| c.set(true));
+        TEST_MOVEMARK.with(|c| c.set(Some(true)));
         let (mut ctx, mut st, f, m) = lt_fixture(&format!("            llvm.store *tmp <- v;\n{LT}{MC}"));
         let ok = try_forward(&mut ctx, &mut st, f, &mut None, &mut None, &[], m);
-        TEST_MOVEMARK.with(|c| c.set(false));
+        TEST_MOVEMARK.with(|c| c.set(None));
         assert!(ok);
         let all: Vec<Ptr<Operation>> = blocks(&ctx, f).into_iter().flat_map(|b| ops(&ctx, b)).collect();
         let mk = all.iter().position(|o| st.intrinsics.get(*o).is_some_and(|n| n == "llvm.lifetime.start"));
@@ -3671,9 +3675,9 @@ mod tests {
         let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head().unwrap();
         let p = entry.deref(ctx).get_argument(ctx, 0);
         st.noalias.insert(p, (deref, writable));
-        TEST_NOALIASDST.with(|c| c.set(on));
+        TEST_NOALIASDST.with(|c| c.set(Some(on)));
         let ok = try_forward(ctx, st, f, &mut None, &mut None, &[], m);
-        TEST_NOALIASDST.with(|c| c.set(false));
+        TEST_NOALIASDST.with(|c| c.set(None));
         ok
     }
 
@@ -3786,9 +3790,9 @@ mod tests {
         let q = m.deref(ctx).get_operand(ctx, 0);
         st.noalias.insert(q, (8, true));
         st.region_noalias.insert(q, vec![0]);
-        TEST_NOALIASDST.with(|c| c.set(true));
+        TEST_NOALIASDST.with(|c| c.set(Some(true)));
         let ok = try_forward(ctx, st, f, &mut None, &mut None, &[], m);
-        TEST_NOALIASDST.with(|c| c.set(false));
+        TEST_NOALIASDST.with(|c| c.set(None));
         assert!(!ok);
     }
 

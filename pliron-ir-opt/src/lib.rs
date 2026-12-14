@@ -18,6 +18,7 @@ pub mod cleanup;
 pub mod constload;
 pub mod dbg;
 pub mod devirt;
+pub mod fmtfast;
 pub mod domcheck;
 pub mod guardelim;
 pub mod inline;

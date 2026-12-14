@@ -38,6 +38,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: rewrite constant-core-template core::fmt::write calls
+    // into their concrete write_str sequence. Linux appbench isolated the
+    // pass against the same backend with PLIRON_FMTFAST=0: toml_roundtrip
+    // retired instructions 1,475,443,795 -> 1,409,684,793 (-4.46%), all
+    // checksums bit-exact, with no measured movement in the other seven
+    // workloads beyond allocator-seed noise. The proof rejects mutable or
+    // custom templates, escaping argument memory, fallible multi-piece
+    // writers, and invokes. `PLIRON_FMTFAST=0` off.
+    "PLIRON_FMTFAST",
     // 2026-12-13: widen adjacent scalar qword copies and swaps into one
     // unaligned 16-byte vector access per side on x64/aarch64. This is the
     // PikeVM `mem::swap` shape; Windows Alder Lake appbench medians (7
@@ -509,6 +518,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // so each `return` site's `store tmp; memcpy(sret, tmp)` forwards
     // (the interpreter's `step_one`: vm_* 1.17..1.56x LLVM -> 0.96..1.06x).
     "PLIRON_MEMCPYOPT_PATHWIN",
+    // 2026-12-14: memcpyopt's remaining copy-forwarding proofs, measured
+    // together as retired instructions on Linux appbench over the fmtfast
+    // baseline: toml_roundtrip -1.59% (1.40914B -> 1.38676B, LLVM gap
+    // 1.219x -> 1.200x), regex_search -0.58%, sha256 -1.15% (1.011x ->
+    // 0.999x LLVM), hashbrown_100k -0.57%, flate2_deflate -0.09%,
+    // syn_parse -0.07%; serde_json +0.07% and tiny_skia_2d +0.01%.
+    // Eight-workload instruction geomean -0.50%, checksums bit-exact.
+    // Attribution: NOESCAPE is regex/syn and part of toml, SOLECOPY the
+    // rest of toml, NOALIASDST sha256, NOPCOPY small toml/syn pieces, and
+    // MOVEMARK hashbrown/flate2. `=0` turns each off individually.
+    "PLIRON_MEMCPYOPT_NOESCAPE",
+    "PLIRON_MEMCPYOPT_SOLECOPY",
+    "PLIRON_MEMCPYOPT_NOALIASDST",
+    "PLIRON_MEMCPYOPT_NOPCOPY",
+    "PLIRON_MEMCPYOPT_MOVEMARK",
     // `forward_copies` again after phisimp: a constant table row
     // selected by an inlined callee's constant argument (blake3's
     // `MSG_SCHEDULE[round]` on wasm32: 4990 -> 2342 instructions).

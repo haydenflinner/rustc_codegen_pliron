@@ -30,12 +30,12 @@ use crate::types::{TyK, classify, size_align, struct_offsets};
 
 /// Byte image of a constant: known bytes, plus pointer relocations by offset.
 #[derive(Default)]
-struct Image {
-    bytes: Vec<Option<u8>>,
-    relocs: FxHashMap<usize, (String, i64)>,
+pub(crate) struct Image {
+    pub(crate) bytes: Vec<Option<u8>>,
+    pub(crate) relocs: FxHashMap<usize, (String, i64)>,
 }
 
-fn image(ctx: &Context, st: &State, v: Value, out: &mut Image) -> Option<()> {
+pub(crate) fn image(ctx: &Context, st: &State, v: Value, out: &mut Image) -> Option<()> {
     let ty = v.get_type(ctx);
     let (size, _) = size_align(ctx, ty);
     let start = out.bytes.len();
@@ -78,7 +78,7 @@ fn image(ctx: &Context, st: &State, v: Value, out: &mut Image) -> Option<()> {
 }
 
 /// The global symbol and byte offset `p` points at, if constant.
-fn sym_off(ctx: &Context, st: &State, p: Value) -> Option<(String, i64)> {
+pub(crate) fn sym_off(ctx: &Context, st: &State, p: Value) -> Option<(String, i64)> {
     if let Some(ConstVal::Sym { sym, off }) = st.consts.get(p) {
         return Some((sym.clone(), *off));
     }
@@ -230,7 +230,25 @@ pub fn forward_copies(ctx: &mut Context, st: &mut State) {
 /// Const-global byte images, built on first use and shared across the
 /// functions a caller folds (`run`, the inliner's callee simplification).
 #[derive(Default)]
-pub struct ImageCache(FxHashMap<String, Option<Image>>);
+pub struct ImageCache(pub(crate) FxHashMap<String, Option<Image>>);
+
+impl ImageCache {
+    /// Immutable-global byte image used by the constant-memory folds.
+    pub(crate) fn get(&mut self, ctx: &Context, st: &State, sym: &str) -> Option<&Image> {
+        self.0
+            .entry(sym.to_string())
+            .or_insert_with(|| {
+                let g = st.globals.get(sym)?;
+                if g.mutable || g.tls || matches!(g.linkage, Linkage::Import | Linkage::Preemptible) {
+                    return None;
+                }
+                let mut img = Image::default();
+                image(ctx, st, g.init?, &mut img)?;
+                Some(img)
+            })
+            .as_ref()
+    }
+}
 
 /// Whether any global could fold at all.
 pub fn any_foldable(st: &State) -> bool {
@@ -279,17 +297,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
             let Some(off_u) = usize::try_from(off).ok() else {
                 continue;
             };
-            let img = images.0.entry(sym.clone()).or_insert_with(|| {
-                let g = st.globals.get(&sym)?;
-                if g.mutable || g.tls || matches!(g.linkage, Linkage::Import | Linkage::Preemptible)
-                {
-                    return None;
-                }
-                let mut img = Image::default();
-                image(ctx, st, g.init?, &mut img)?;
-                Some(img)
-            });
-            let Some(img) = img.as_ref() else { continue };
+            let Some(img) = images.get(ctx, st, &sym) else { continue };
             let Some(bytes) = img.bytes.get(off_u..off_u.saturating_add(len)) else {
                 continue;
             };
@@ -373,23 +381,16 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
             }
             continue;
         };
-        let img = images.0.entry(sym.clone()).or_insert_with(|| {
-            let g = st.globals.get(&sym)?;
-            if g.mutable || g.tls || matches!(g.linkage, Linkage::Import | Linkage::Preemptible) {
-                return None;
-            }
-            let mut img = Image::default();
-            image(ctx, st, g.init?, &mut img)?;
-            Some(img)
-        });
         let r = op.deref(ctx).get_result(ctx, 0);
-        let Some(cv) = img.as_ref().and_then(|img| fold(ctx, img, off, r.get_type(ctx))) else {
+        let rty = r.get_type(ctx);
+        let cv = images.get(ctx, st, &sym).and_then(|img| fold(ctx, img, off, rty));
+        let Some(cv) = cv else {
             if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::constload", tracing::Level::DEBUG) {
                 let why = match st.globals.get(&sym) {
                     None => "no global".to_string(),
                     Some(g) => format!(
                         "mutable {} tls {} linkage {:?} init {} image {}",
-                        g.mutable, g.tls, g.linkage, g.init.is_some(), img.is_some()
+                        g.mutable, g.tls, g.linkage, g.init.is_some(), images.0.get(&sym).is_some_and(|i| i.is_some())
                     ),
                 };
                 let fname = f.deref(ctx).attributes.0.iter().find_map(|(k, v)| (k.to_string() == "sym_name").then(|| format!("{v:?}"))).unwrap_or_default();
@@ -434,6 +435,15 @@ fn run_impl(ctx: &mut Context, st: &mut State, filt: Option<&FxHashSet<String>>)
     let mut n = 0;
     for f in fns {
         n += run_fn(ctx, st, f, &mut images);
+    }
+    // The main post-SROA constload is also where format templates, vtables
+    // and the scalarized rt::Argument stores are all visible together. The
+    // devirt round immediately after this can still inline the direct
+    // write_str calls the rewrite creates. Kept out of constload2: the first
+    // run is the canonical shape and a second whole-CGU scan would only cost
+    // compile time.
+    if filt.is_none() && crate::env_is("PLIRON_FMTFAST", "1") {
+        crate::fmtfast::run(ctx, st, &mut images);
     }
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
     {

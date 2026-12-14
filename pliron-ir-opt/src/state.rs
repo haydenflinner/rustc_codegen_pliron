@@ -616,6 +616,12 @@ pub struct State {
     pub aliases: Vec<(String, String, bool)>,
     /// call op → (landing block, is catch_unwind catch-all)
     pub invokes: ColMap<Ptr<Operation>, (Ptr<BasicBlock>, bool)>,
+    /// Direct `write_str` calls fmtfast substituted for an indirect
+    /// `core::fmt::write` expansion. `inline::devirt` seeds the following
+    /// devirt-inline round with them: semantically they are freshly
+    /// devirtualized calls too, and the ordinary inliner otherwise never
+    /// revisits a direct callee it has already rejected or never scanned.
+    pub fmtfast_sites: ColSet<Ptr<Operation>>,
     pub last_call: Option<Ptr<Operation>>,
     pub llvm_stubs: SymSet,
     /// Volatile loads/stores/mem intrinsics: memory passes must leave them alone.
