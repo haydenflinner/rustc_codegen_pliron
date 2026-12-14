@@ -1793,3 +1793,56 @@ fn hole_eviction_keeps_compare_loop_state_in_registers() {
     assert_eq!(n("block80"), 0, "compare loop header touches the stack:\n{asm}");
     assert!(n("block81") <= 1, "compare loop latch touches the stack {} times:\n{asm}", n("block81"));
 }
+
+#[test]
+fn stack_slot_byte_fwd_tracks_slot_offsets_exactly() {
+    // Fuzz seed 202817: an address `stack_addr + i64::MAX`. The offset was
+    // tracked with saturating arithmetic, and `offset + width <= size`
+    // wrapped at `i64::MAX`, so the store counted as inside the slot and
+    // the forwarding walk indexed the slot's 16 bytes at `i64::MAX`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %huge_offset(i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v2 = iconst.i64 0x7fff_ffff_ffff_ffff
+    v3 = iadd v1, v2
+    store notrap v0, v3
+    v4 = load.i64 notrap v1
+    return v4
+}",
+    );
+    assert!(asm.contains("ret"), "{asm}");
+
+    // A sum that saturated came back wrong: `((ss0 + 8) + MAX) - MAX` was
+    // tracked as `ss0 + 0`, and the load of the second word was forwarded
+    // from the store of the first.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %saturated_offset(i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store notrap v0, v2
+    store notrap v1, v2+8
+    v3 = iconst.i64 8
+    v4 = iadd v2, v3
+    v5 = iconst.i64 0x7fff_ffff_ffff_ffff
+    v6 = iadd v4, v5
+    v7 = isub v6, v5
+    v8 = load.i64 notrap v7
+    return v8
+}",
+    );
+    assert!(
+        !asm.contains("movq %rdi, %rax"),
+        "the load of the slot's second word must not read the first word's value:\n{asm}"
+    );
+}

@@ -4318,3 +4318,18 @@ entries and is not in this bug class.
     19.6%, cause not looked into) and flate2 cycles unchanged (1.0653x,
     1.0647x). `=2` and `=3` change 302 and 284 functions and regex_search was
     no better in the one loaded run that timed them.
+
+176. `stack_slot_byte_fwd` tracks slot offsets exactly (2026-12-14, a fix, no
+    knob; `src/context.rs`): the offset of `stack_addr +- iconst` was summed
+    with saturating arithmetic and the bounds tests read `offset + width <=
+    size`. An address `stack_addr + i64::MAX` therefore passed (the sum
+    wrapped), the slot stayed a candidate, and the forwarding walk indexed the
+    slot's byte table at `i64::MAX` (fuzz seed 202817: `range start index
+    9223372036854775807 out of range for slice of length 32`, an ICE). A sum
+    that saturated and came back was wrong without a crash: `((ss + 8) + MAX)
+    - MAX` was tracked as `ss + 0`, so a load of the slot's second word could
+    be forwarded from the store of its first. Now a sum that leaves `i64` is
+    not tracked (the add is an ordinary use of the address and the slot drops
+    out) and the bounds tests are `offset <= size - width`. Regression
+    `stack_slot_byte_fwd_tracks_slot_offsets_exactly` in
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.

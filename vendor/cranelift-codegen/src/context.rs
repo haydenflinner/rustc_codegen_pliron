@@ -1326,15 +1326,22 @@ impl Context {
                     } => {
                         let ra = self.func.dfg.resolve_aliases(a);
                         let rb = self.func.dfg.resolve_aliases(b_arg);
+                        // PLIRON: exact offsets only. A sum that leaves `i64`
+                        // is not tracked, so the add is an ordinary use of the
+                        // address and the slot drops out below. A saturated
+                        // offset is a wrong one (`(p + K) - K` no longer comes
+                        // back to `p`), and at `i64::MAX` it passed the bounds
+                        // tests below by wrapping (fuzz seed 202817: a slice
+                        // index panic in the forwarding walk).
                         if let Some(&(ss, base_off)) = addr_map.get(&ra)
                             && !addr_map.contains_key(&rb)
                             && let Some(k) = iconst_i64(&self.func, rb)
-                        {
-                            let new_off = if op == Opcode::Iadd {
-                                base_off.saturating_add(k)
+                            && let Some(new_off) = if op == Opcode::Iadd {
+                                base_off.checked_add(k)
                             } else {
-                                base_off.saturating_sub(k)
-                            };
+                                base_off.checked_sub(k)
+                            }
+                        {
                             let res = self
                                 .func
                                 .dfg
@@ -1345,12 +1352,13 @@ impl Context {
                             && let Some(&(ss, base_off)) = addr_map.get(&rb)
                             && !addr_map.contains_key(&ra)
                             && let Some(k) = iconst_i64(&self.func, ra)
+                            && let Some(new_off) = base_off.checked_add(k)
                         {
                             let res = self
                                 .func
                                 .dfg
                                 .resolve_aliases(self.func.dfg.first_result(inst));
-                            addr_map.insert(res, (ss, base_off.saturating_add(k)));
+                            addr_map.insert(res, (ss, new_off));
                             allowed_arith.insert(inst);
                         }
                     }
@@ -1418,7 +1426,7 @@ impl Context {
                                 && res_ty.bits() <= 64
                                 && matches!(w, 1 | 2 | 4 | 8)
                                 && tot_off >= 0
-                                && tot_off + w <= slot_sz
+                                && tot_off <= slot_sz - w
                         }
                         InstructionData::Store {
                             opcode,
@@ -1449,7 +1457,7 @@ impl Context {
                                 && dty.bits() <= 64
                                 && matches!(w, 1 | 2 | 4 | 8)
                                 && tot_off >= 0
-                                && tot_off + w <= slot_sz
+                                && tot_off <= slot_sz - w
                         }
                         InstructionData::Call {
                             func_ref,
