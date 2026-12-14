@@ -1192,6 +1192,16 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // geomean against LLVM 1.026 -> 1.012.
     // docs/history/2026-12-14-wave4-specref.md, "Wave 5".
     ("PLIRON_INLINE_LEAN_X64", "32"),
+    // 2026-12-14: Wave 9, `PLIRON_NN_KOFF=1` (`=0` off, `=2` a measured
+    // probe): a null test of `b + k`, `b` the base `derived` records and
+    // `k` a non-zero constant, folds whatever is known of `b` (the test of
+    // the `Option<&V>` a found `HashMap::get` returns). Linux x86-64, 8-app
+    // bench, exact instructions: hashbrown_100k 105.34M -> 103.66M (-1.59%),
+    // syn_parse -0.05%, the other six identical; `.text` -176 B. Measured
+    // on x86-64 only; the fold removes a compare and has no cost model, so
+    // it is not scoped to a target.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 9".
+    ("PLIRON_NN_KOFF", "1"),
     ("PLIRON_INLINE_LEANCOST_FP", "4"),
     // 2026-12-06: warm-leaf numeric constructors in wasm loops may use
     // the hot inline bonus while distinct-caller fan-in stays within 2x.

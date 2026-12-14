@@ -517,6 +517,57 @@ The whole gap is the lexer; the parser proper is ahead. Inside the lexer
   itself gains 0.7% from the same patch). That is partial inlining of a
   callee's side-effect-free prefix; the next wave builds it.
 
+### The flip (`PLIRON_NN_KOFF=1` in `DEFAULT_VALUES`), and its checks
+
+On 7975a8c3 + this lane, with `("PLIRON_NN_KOFF", "1")` in
+`DEFAULT_VALUES`:
+
+* Linux: `cargo test --release -p pliron-clif-opt -p pliron-cfg -p
+  pliron-ir-opt`, 312 suites, all pass. The default build is
+  byte-identical to the opt-in `=1` build, and `PLIRON_NN_KOFF=0` to Wave
+  8's default. 8/8 checksums. Eight symbols differ between the two:
+  `appbench::bench_hashbrown`, `syn::parse_file`, four of
+  `syn::lit::value::parse_lit_*`, regex-syntax's
+  `Extractor::extract_concat` and a `Vec<FollowEpsilon>::extend_trusted`.
+* Linux, 15 interleaved reps (load 5 to 14, so the times are soft):
+  instructions as in the table above; cycles, geomean against LLVM
+  1.0008 -> 0.9969; wall time (minimum) 0.9961 -> 0.9937, hashbrown_100k
+  0.984 -> 0.980. toml_roundtrip and flate2_deflate, whose code is
+  identical, read +1.0% and +0.7% in the same run.
+* Windows `gate.py`: 152 of 156 jobs ok; the three failures are main's
+  (`loopvec`, `poison:loopvec`, `fuzzreg` seed 202817).
+  `rafuzz.py quick` passed.
+* Windows wall time, X/LLVM, 31 interleaved trials, 8/8 checksums. `off
+  (again)` is Wave 8's build, the same code as `off`:
+
+| workload | off, median | on, median | off (again), median | off, min | on, min | off (again), min |
+|---|---|---|---|---|---|---|
+| syn_parse | 0.969 | 0.969 | 0.974 | 0.962 | 0.962 | 0.962 |
+| serde_json | 0.947 | 0.962 | 0.957 | 0.973 | 0.990 | 0.975 |
+| toml_roundtrip | 1.011 | 1.028 | 1.019 | 1.004 | 0.995 | 0.998 |
+| regex_search | 0.986 | 0.987 | 0.984 | 0.988 | 0.988 | 0.989 |
+| flate2_deflate | 1.072 | 1.068 | 1.072 | 1.078 | 1.074 | 1.077 |
+| sha256 | 1.000 | 0.993 | 0.995 | 1.001 | 1.001 | 1.000 |
+| tiny_skia_2d | 1.107 | 1.123 | 1.106 | 1.148 | 1.142 | 1.137 |
+| hashbrown_100k | 1.068 | 1.080 | 1.064 | 1.038 | 1.039 | 1.034 |
+| geomean | 1.019 | 1.025 | 1.020 | 1.022 | 1.022 | 1.020 |
+
+**Iffy call, logged.** Windows does not show the gain: hashbrown_100k's
+minimum is 1.038x off and 1.039x on, and its median reads 1.2% slower
+with the knob on. The medians of serde_json, toml_roundtrip and
+tiny_skia_2d move 1.4 to 1.7% the same way in that run, and their code
+is byte for byte the same, so the medians of this run do not resolve a
+1% change in either direction; the minima agree to 0.1% on every
+workload but serde_json (identical code) and toml_roundtrip (identical
+code, 0.9% faster). Flipped on what is exact: 1.3M fewer instructions
+per run of the hashbrown workload on Linux, a compare and a branch
+removed from the lookup loop, no function larger. If a later Windows run
+shows hashbrown_100k slower by more than a build's spread,
+`PLIRON_NN_KOFF=0` is the first thing to try.
+
+Not run for the flip: Linux `test.sh`, `harness/crates.py`, the held-out
+programs, wasm, aarch64, compile time.
+
 ### For the x64 lane (not this lane's files)
 
 * `__rust_alloc` and `__rust_dealloc` are `sub rsp, 8; add rsp, 8; jmp`
@@ -964,10 +1015,40 @@ What is left of hashbrown_100k's gap, from the listing of
 
 ## Next
 
-* After Wave 8: syn_parse 1.032x LLVM's instructions, toml_roundtrip
-  1.067x, hashbrown_100k 1.083x, regex_search 1.038x, flate2_deflate
-  1.026x; geomean 1.0161. Windows medians: geomean 1.014x in the last run
-  (the same code read 1.005x to 1.027x across the day's sessions).
+* After Wave 9, Linux: syn_parse 1.031x LLVM's instructions,
+  toml_roundtrip 1.067x, hashbrown_100k 1.066x, regex_search 1.038x,
+  flate2_deflate 1.026x, sha256 1.006x, serde_json 0.990x, tiny_skia_2d
+  0.899x; geomean 1.014. Cycles 0.997x and wall time 0.994x in the last
+  15-rep run (a loaded host). Windows: geomean 1.014x to 1.025x by median
+  across the day's runs of the same code, 1.02x by minimum.
+* Windows is where the geomean is still over 1, and not in this lane's
+  two programs (syn_parse 0.96x, toml_roundtrip 1.00x to 1.01x there).
+  What holds it up: tiny_skia_2d 1.11x to 1.14x (Linux: 0.90x wall time,
+  0.90x instructions, the same source), flate2_deflate 1.07x (Linux the
+  same) and hashbrown_100k 1.04x to 1.08x (Linux 0.98x). A 25% swing
+  between two hosts on one program is not an inlining decision; the
+  first things to look at are what differs by ABI (`xmm6`-`xmm15` are
+  callee-saved on Windows and the lowp pipeline stages are vector code
+  calling each other through pointers, stack probes for frames over a
+  page, the CRT's `memcpy`). The appbench `.exe` has no symbol table, so
+  this needs the PDB or a sampling profiler on that host.
+* Measured and not landed (2026-12-14, Linux exact instructions): a lean
+  wrapper may make two calls instead of one (a probe knob, since
+  removed): syn_parse -0.24%, the other seven identical, `.text` +4.5 KB;
+  with `PLIRON_INLINE_LEAN_FANIN=1` syn -0.36%, toml -0.07%, +12 KB;
+  three calls: serde_json +1.3%. `PLIRON_INLINE_FANIN=16` / `32`:
+  syn -0.3% / -0.9%, but regex_search +6.7% and tiny_skia_2d +10.3%
+  both times. Every drop glue scored free (`PLIRON_INLINE_PROBE`): syn
+  +2.2%, toml +3.5%.
+* syn's remaining instructions over LLVM are mostly calls LLVM does not
+  make: proc-macro2's `leaf_token`, `literal`, `literal_nocapture`,
+  `string`, `byte_string`, `float`, `int` and `doc_comment` each have
+  one call site, and LLVM (thin-local LTO makes them internal) merges
+  all of them into `token_stream`. For us they are `reject (score)` at
+  1,063 to 6,364 ops each: the single-caller rule needs `Linkage::Local`
+  and these sit in other codegen units of the crate. About 45M
+  instructions of prologue and epilogue (callgrind, by source line), the
+  same code `PLIRON_FASTPATH=1` takes 41M from by another route.
 * syn: `PLIRON_FASTPATH=1` (Wave 7, opt-in: see "The flip that was not
   made") takes 1.73 of the 3.7% the hand-written guards showed, in
   instructions. The rest: sites lost to cross-CGU bodies (a big callee

@@ -1609,8 +1609,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   `inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_constants_by_reference`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 8".
-- `PLIRON_NN_KOFF=1|2` (opt-in, 2026-12-14; `jumpthread::NonNull`) — a
-  null test of `v = b + k` folds when `b` is the base `derived` records
+- `PLIRON_NN_KOFF` (default `1` since 2026-12-14, `=0` off, `=2` a
+  measured probe; `jumpthread::NonNull`) — a null test of `v = b + k` folds when `b` is the base `derived` records
   for `v` and `k` is a non-zero constant, whatever is known of `b`:
   `derived` says `v` is null only if `b` is, and `b + k` and `b` are not
   both 0, so it follows from the fact the other rules use (LLVM's
@@ -1622,7 +1622,11 @@ time, memory, code size, stack frames) in ~20 min and writes
   of the `Option<&V>` stayed in the lookup loop (`lea; cmp; je` per hit).
   `=1`: for the value a null test compares. Linux x86-64, 8-app bench,
   exact instructions: hashbrown_100k -1.59% (1.083x -> 1.066x LLVM),
-  syn_parse -0.05%, the other six identical; `.text` -176 B. `=2`: in
+  syn_parse -0.05%, the other six identical; `.text` -176 B; wall time
+  0.996x -> 0.994x LLVM over the eight (15 reps). Windows: no change
+  outside the run's noise (minimum-of-31 geomean 1.022x both ways).
+  Measured on x86-64 only; the fold removes a compare and has no cost
+  model, so it is not scoped to a target. `=2`: in
   every non-null proof, block parameters included; measured mixed
   (serde_json -0.23%, toml_roundtrip +0.49%: a parameter test rewritten
   to its guard is one the threader would have threaded, toml_write's
