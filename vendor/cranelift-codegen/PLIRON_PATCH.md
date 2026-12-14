@@ -4140,15 +4140,17 @@ entries and is not in this bug class.
     sites in `miniz_oxide::deflate::core::compress_inner`). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
-163. Pre/post-egraph single-predecessor `Jump` block contraction
+163. Post-egraph single-predecessor `Jump` block contraction
     (`PLIRON_MERGE_JMP_BLOCKS=0` off; `src/context.rs`
-    `merge_single_pred_jumps`): contract reachable `A -> Jump(B)` chains when
-    `B` (`!= A`, `!= entry`, matching `is_cold`) has `A`'s unconditional `Jump`
-    as its sole incoming CFG edge across the function, preserving `unlikely_arm`
-    and PGO profile counts while exposing cross-trampoline load sinking
-    (`cmpl %edx, 8(%r9,%rcx,8)` in `regex_syntax::try_is_word_character`),
-    addressing-mode folding, egraph GVN, and `lastuse_schedule`. Regression:
-    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+    `merge_single_pred_jumps`): after egraph elaboration (preserving per-block
+    `PLIRON_REMATCALL` / `PLIRON_REMAT_SADDR` rematerializations), contract
+    reachable `A -> Jump(B)` chains when `B` (`!= A`, `!= entry`, matching
+    `is_cold`) has `A`'s unconditional `Jump` as its sole incoming CFG edge and
+    either block is a 1-instruction trampoline or both are call-free with `<=
+    32` combined instructions, preserving `unlikely_arm` and PGO profile counts
+    while exposing cross-trampoline load sinking (`cmpl %edi, 8(%rsi,%rcx,8)` in
+    `regex_syntax::try_is_word_character`) and addressing-mode folding.
+    Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
 164. Post-egraph affine constant-`select` CSE
     (`PLIRON_AFFINE_SELECT=0` off; `src/context.rs` `affine_const_select_cse`):
@@ -4171,3 +4173,37 @@ entries and is not in this bug class.
     `lea -0x30(%rdi), %ecx` right after `lea -0x30(%rdi), %eax` in
     `regex_syntax::try_is_word_character` without stretching long live ranges).
     Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+166. Join-block `ishl`/`ushr` roundtrip unpack
+    (`PLIRON_JOIN_SHIFT_UNPACK=0` off; `src/context.rs` `join_shift_unpack`):
+    when a multi-predecessor join block `J` receives an `I32`/`I64` parameter
+    `p` whose only uses are `ushr(p, K)` (`0 < K < W`), and every incoming edge
+    passes `ishl(x_e, K)`, pass `x_e` directly (masking only when `x_e` is not
+    already proven zero in its upper `K` bits) and prune the dead `ishl`/`ushr`
+    pair (eliminating all `shl $0x20` + `shr $0x20` scalarized `Option<char>`
+    roundtrips in `regex_automata` `LookMatcher::is_word_unicode_negate`).
+    Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+167. Constant-arm join diamond jump-threading
+    (`PLIRON_CONST_JOIN_THREAD=0` off; `src/context.rs` `const_join_thread`):
+    jump-thread incoming edges passing constant block arguments across tiny pure
+    1-block (`j1`) and 2-block (`j1 -> j2`) join diamonds when constant
+    propagation plus strict-inequality dominator facts (`end != idx` -> `end -
+    idx >= 1`) resolve the join branches to a single target `BlockCall`, and
+    fold `j2`'s branch when all remaining incoming edges resolve `j2` to the
+    opposite arm (collapsing all four ASCII UTF-8 decode diamonds in
+    `regex_automata` `LookMatcher::is_word_unicode_negate`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+168. x64 constant-shift single-bit `test` (`PLIRON_X64_CONST_BITTEST=0` off)
+    and `$I16` `0x66 cmpw $imm16` LCP-stall avoidance (`PLIRON_X64_CMPW_LCP=0`
+    off; `src/isa/x64/inst.isle`, `src/isa/x64/lower/isle.rs`): lower `(k >>
+    CONST) & 1` (and narrowed `ireduce` forms) above `pliron_bittab` to
+    macro-fusable `testb $mask8` (`bit < 8`), `testl $mask32` (`8 <= bit < 32`),
+    or immediate `btq $bit` (`32 <= bit < 64`) instead of materializing `CONST`
+    into a scratch GPR for register-register `bt` (`miniz_oxide`
+    `compress_block`); and widen register `$I16` immediate compares outside
+    `simm8` (`-128..=127`) to 32-bit `cmpl $imm32` to avoid 6-cycle Intel
+    `0x66 0x81` Length-Changing Prefix frontend decoder stalls (`cmp $0x200,
+    %cx` in `compress_block`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.

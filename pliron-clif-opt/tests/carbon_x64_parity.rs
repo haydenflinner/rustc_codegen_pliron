@@ -1021,3 +1021,194 @@ block2:
         "expected `v0 - 48` computed once in `block0` and reused in single-pred `block2` (got {sub48}):\n{asm}"
     );
 }
+
+#[test]
+fn const_bittest_uses_macro_fusable_testb_and_testl_instead_of_reg_bt() {
+    // Mirrors `miniz_oxide::deflate::core::compress_block` (`flags >>= 1; if (flags & 1) != 0`),
+    // where `ushr` has two uses so `(flags >> 1) & 1` survives into ISLE lowering.
+    // Lowering must emit `testb $2` / `testl $0x1000` / `btq $40` with zero
+    // scratch-register `mov $k, %reg; bt %reg, %flags`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %bittest_const(i32, i64) -> i32 system_v {
+block0(v0: i32, v1: i64):
+    v2 = iconst.i32 1
+    v3 = ushr.i32 v0, v2
+    v4 = band.i32 v3, v2
+    brif v4, block1, block2
+
+block1:
+    v5 = iconst.i32 12
+    v6 = ushr.i32 v0, v5
+    v7 = band.i32 v6, v2
+    v8 = iadd.i32 v3, v6
+    brif v7, block3(v8), block2
+
+block2:
+    v9 = iconst.i64 40
+    v10 = iconst.i64 1
+    v11 = ushr.i64 v1, v9
+    v12 = band.i64 v11, v10
+    v13 = ireduce.i32 v11
+    brif v12, block3(v13), block3(v3)
+
+block3(v14: i32):
+    return v14
+}",
+    );
+    assert!(
+        !asm.contains("btl"),
+        "expected no register-register `btl` for constant bit indices:\n{asm}"
+    );
+    assert!(
+        asm.contains("testb $2,") || asm.contains("testb $0x2,"),
+        "expected `testb $0x2` for `(v0 >> 1) & 1`:\n{asm}"
+    );
+    assert!(
+        asm.contains("testl $0x1000,") || asm.contains("testl $4096,"),
+        "expected `testl $0x1000` for `(v0 >> 12) & 1`:\n{asm}"
+    );
+    assert!(
+        asm.contains("btq $0x28,") || asm.contains("btq $40,"),
+        "expected immediate `btq $40` for `(v1 >> 40) & 1`:\n{asm}"
+    );
+}
+
+#[test]
+fn i16_non_simm8_immediate_cmp_avoids_0x66_cmpw_lcp_stall() {
+    // Mirrors `miniz_oxide::deflate::core::compress_block` (`if dist_u16 >= 0x200`),
+    // avoiding 6-cycle Intel `0x66 0x81` `cmpw $imm16` Length-Changing Prefix stalls.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %cmpw_lcp(i16, i16) -> i64 system_v {
+block0(v0: i16, v1: i16):
+    v2 = iconst.i16 0x200
+    v3 = icmp uge v0, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = iconst.i16 -300
+    v5 = icmp slt v1, v4
+    v6 = uextend.i64 v5
+    return v6
+
+block2:
+    v7 = iconst.i64 0
+    return v7
+}",
+    );
+    assert!(
+        !asm.contains("cmpw"),
+        "expected non-simm8 `$I16` immediate compares widened to `cmpl` to avoid 0x66 LCP stall:\n{asm}"
+    );
+    assert_eq!(
+        asm.matches("cmpl").count(),
+        2,
+        "expected 2 widened `cmpl` compares:\n{asm}"
+    );
+}
+
+#[test]
+fn join_shift_unpack_cancels_32bit_option_char_shift_roundtrip() {
+    // Mirrors `regex_automata` `LookMatcher::is_word_unicode_negate` where every
+    // incoming UTF-8 decode arm shifts a 32-bit `char` left by 32 into an `i64`
+    // join parameter `p`, and the join block immediately shifts `p` right by 32.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %unpack_char(i64, i32, i8) -> i32 system_v {
+block0(v0: i64, v1: i32, v2: i8):
+    v3 = iconst.i64 32
+    brif v2, block1, block2
+
+block1:
+    v4 = uload8.i64 notrap v0
+    v5 = ishl.i64 v4, v3
+    jump block3(v5)
+
+block2:
+    v6 = uextend.i64 v1
+    v7 = ishl.i64 v6, v3
+    jump block3(v7)
+
+block3(v8: i64):
+    v9 = ushr.i64 v8, v3
+    v10 = ireduce.i32 v9
+    return v10
+}",
+    );
+    assert!(
+        !asm.contains("$0x20,") && !asm.contains("$32,"),
+        "expected all `shl $32` / `shr $32` roundtrip shifts eliminated:\n{asm}"
+    );
+}
+
+#[test]
+fn const_join_thread_bypasses_utf8_width_join_on_ascii_fast_path() {
+    // Mirrors `regex_automata` `LookMatcher::is_word_unicode_negate`'s 2-block
+    // UTF-8 width join diamond (`idx < end`, ASCII arm passes `width = 1`,
+    // multi-byte arms pass `width = 2` or `3`, `j1` checks `width > end - idx`,
+    // `j2` checks `width == 1`). Both `j1` and `j2` collapse on the ASCII arm
+    // and `j2`'s `width == 1` branch folds away on the `{2, 3}` arms too.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %utf8_fast(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = icmp uge v1, v2
+    brif v3, block7, block1
+
+block1:
+    v4 = iadd.i64 v0, v1
+    v5 = uload8.i64 notrap v4
+    v6 = iconst.i64 0x80
+    v7 = band.i64 v5, v6
+    v8 = iconst.i64 1
+    brif v7, block2, block4(v8)
+
+block2:
+    v9 = iconst.i64 0xe0
+    v10 = icmp ult v5, v9
+    v11 = iconst.i64 2
+    brif v10, block4(v11), block3
+
+block3:
+    v12 = iconst.i64 3
+    jump block4(v12)
+
+block4(v13: i64):
+    v14 = isub.i64 v2, v1
+    v15 = icmp ugt v13, v14
+    brif v15, block7, block5
+
+block5:
+    v16 = iconst.i64 1
+    v17 = icmp eq v13, v16
+    brif v17, block6, block8
+
+block6:
+    return v5
+
+block7:
+    v18 = iconst.i64 0
+    return v18
+
+block8:
+    v19 = iadd.i64 v5, v13
+    return v19
+}",
+    );
+    assert!(
+        !asm.contains("cmpq $1,")
+            && !asm.contains("cmpq $0x1,")
+            && !asm.contains("movl $1,")
+            && !asm.contains("movl $0x1,"),
+        "expected ASCII `width = 1` fast path threaded and `width == 1` compare eliminated on all paths:\n{asm}"
+    );
+}

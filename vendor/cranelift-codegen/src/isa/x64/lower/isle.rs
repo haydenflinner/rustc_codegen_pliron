@@ -1151,6 +1151,110 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         matches!(cc, IntCC::Equal | IntCC::NotEqual)
     }
 
+    /// pliron (`PLIRON_X64_CONST_BITTEST`, default on, `=0` off): lower
+    /// `(k >> CONST) & 1` to `testb $mask8` (`bit < 8`), `testl $mask32`
+    /// (`8 <= bit < 32`), or `btq $bit` (`32 <= bit < 64`) instead of
+    /// materializing `CONST` into a scratch GPR for register-register `bt`.
+    fn pliron_const_bittest_on(&mut self, ty: Type, _sh: u64) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_CONST_BITTEST").map_or(true, |v| v != "0")
+        });
+        *ON && ty.is_int() && !ty.is_vector() && matches!(ty.bits(), 8 | 16 | 32 | 64)
+    }
+
+    fn pliron_const_bittest_u8(&mut self, ty: Type, sh: u64) -> Option<u8> {
+        if !self.pliron_const_bittest_on(ty, sh) {
+            return None;
+        }
+        let bits = u64::from(ty.bits());
+        let bit = sh & (bits - 1);
+        if bit < 8 {
+            Some(1u8 << (bit as u32))
+        } else {
+            None
+        }
+    }
+
+    fn pliron_const_bittest_u32(&mut self, ty: Type, sh: u64) -> Option<u32> {
+        if !self.pliron_const_bittest_on(ty, sh) {
+            return None;
+        }
+        let bits = u64::from(ty.bits());
+        let bit = sh & (bits - 1);
+        if (8..32).contains(&bit) {
+            Some(1u32 << (bit as u32))
+        } else {
+            None
+        }
+    }
+
+    /// pliron (`PLIRON_X64_CMPW_LCP`, default on, `=0` off): avoid `0x66 0x81`
+    /// `cmpw $imm16` (6-cycle Intel Length-Changing Prefix frontend decoder
+    /// stall when `imm16` does not fit in `simm8` `-128..=127`) by extending
+    /// the `$I16` operand to `$I32` for `cmpl $imm32`.
+    fn pliron_cmpw_lcp_zext(&mut self, cc: &IntCC, imm: u64) -> Option<u32> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_CMPW_LCP").map_or(true, |v| v != "0")
+        });
+        if !*ON {
+            return None;
+        }
+        let u16_val = (imm & 0xffff) as u16;
+        let s16_val = u16_val as i16;
+        if (-128..=127).contains(&s16_val) {
+            return None;
+        }
+        if matches!(
+            cc,
+            IntCC::Equal
+                | IntCC::NotEqual
+                | IntCC::UnsignedLessThan
+                | IntCC::UnsignedLessThanOrEqual
+                | IntCC::UnsignedGreaterThan
+                | IntCC::UnsignedGreaterThanOrEqual
+        ) {
+            Some(u32::from(u16_val))
+        } else {
+            None
+        }
+    }
+
+    fn pliron_cmpw_lcp_sext(&mut self, cc: &IntCC, imm: u64) -> Option<u32> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_CMPW_LCP").map_or(true, |v| v != "0")
+        });
+        if !*ON {
+            return None;
+        }
+        let s16_val = ((imm & 0xffff) as u16) as i16;
+        if (-128..=127).contains(&s16_val) {
+            return None;
+        }
+        if matches!(
+            cc,
+            IntCC::SignedLessThan
+                | IntCC::SignedLessThanOrEqual
+                | IntCC::SignedGreaterThan
+                | IntCC::SignedGreaterThanOrEqual
+        ) {
+            Some((i32::from(s16_val)) as u32)
+        } else {
+            None
+        }
+    }
+
+    fn pliron_cmpw_lcp_zext_swapped(&mut self, cc: &IntCC, imm: u64) -> Option<u32> {
+        use crate::ir::condcodes::CondCode;
+        let swapped = cc.swap_args();
+        self.pliron_cmpw_lcp_zext(&swapped, imm)
+    }
+
+    fn pliron_cmpw_lcp_sext_swapped(&mut self, cc: &IntCC, imm: u64) -> Option<u32> {
+        use crate::ir::condcodes::CondCode;
+        let swapped = cc.swap_args();
+        self.pliron_cmpw_lcp_sext(&swapped, imm)
+    }
+
     fn pliron_zero_ext_at_most(&mut self, val: Value, bits: u16) -> bool {
         let mut budget = 12;
         zero_ext_at_most(self.lower_ctx.dfg(), val, bits, &mut budget)
