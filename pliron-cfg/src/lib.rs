@@ -100,6 +100,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // 8/8 checksums on both. `=0` is byte-identical to the build before.
     // docs/history/2026-12-14-wave4-specref.md, "Wave 8".
     "PLIRON_INLINE_SPECREF_LEAN",
+    // 2026-12-14: the single-caller rule's looping-engine guard leaves a
+    // callee with no call alone (x86-64; `PLIRON_INLINE_LOOPENG_LEAF=0`
+    // off, `=1` on every target). tiny-skia's lowp blend stages kept the
+    // fourth channel's closure a call on Windows. Windows, 31 trials:
+    // tiny_skia_2d 1.084x -> 0.969x LLVM, geomean 1.015x -> 1.002x; Linux
+    // instructions identical on the 8 apps, `.text` -11.3 KB.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 10".
+    "PLIRON_INLINE_LOOPENG_LEAF_X64",
     // 2026-12-14: Wave 3 middle-end parser/serializer collapse:
     // - `PLIRON_PHISIMP_EARLY`: simplify inlined parameter block-args ahead of
     //   instcombine, memcpyopt, constcopy and sroa-fwd;

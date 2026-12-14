@@ -1106,6 +1106,43 @@ programs' code is the same in both builds apart from its address
 median and minimum have moved that much between two runs of one binary
 all day).
 
+### The flip (`PLIRON_INLINE_LOOPENG_LEAF_X64` in `DEFAULT_ON`), and its checks
+
+* Linux: the default build is byte-identical to the opt-in build, and
+  `PLIRON_INLINE_LOOPENG_LEAF=0` to Wave 9's default. 8/8 checksums
+  against LLVM's. `cargo test --release -p pliron-clif-opt -p pliron-cfg
+  -p pliron-ir-opt`: 312 suites, no failure.
+* Windows, a second 31-trial run (`off` is the new build with
+  `PLIRON_INLINE_LOOPENG_LEAF=0`, `opt-in` the build of the table above):
+
+  | X/LLVM | median, off | median, default | median, opt-in | min, off | min, default | min, opt-in |
+  |---|---|---|---|---|---|---|
+  | syn_parse | 0.965 | 0.969 | 0.966 | 0.954 | 0.966 | 0.966 |
+  | serde_json | 0.941 | 0.950 | 0.946 | 0.962 | 0.962 | 0.976 |
+  | toml_roundtrip | 1.009 | 1.015 | 1.013 | 1.044 | 1.014 | 1.042 |
+  | regex_search | 0.986 | 0.989 | 0.988 | 0.982 | 0.988 | 0.982 |
+  | flate2_deflate | 1.064 | 1.071 | 1.069 | 1.063 | 1.070 | 1.072 |
+  | sha256 | 1.001 | 1.000 | 1.002 | 0.995 | 0.997 | 0.998 |
+  | tiny_skia_2d | 1.101 | 0.947 | 0.942 | 1.141 | 0.991 | 0.985 |
+  | hashbrown_100k | 1.063 | 1.066 | 1.044 | 1.030 | 1.107 | 1.102 |
+  | geomean | 1.015 | 1.000 | 0.995 | 1.020 | 1.011 | 1.014 |
+
+  8/8 checksums. `gate.py`: 152 of 156 rows ok; the failures are main's
+  (`loopvec`, `poison:loopvec`, fuzz seed 202817). `rafuzz.py quick`
+  passed.
+* Logged as an iffy call: hashbrown_100k's *minimum* is 4% to 7% worse
+  in both runs with the knob on (12.7 ms against 11.8 to 12.2 ms), its
+  median unchanged (1.059 -> 1.073, 1.063 -> 1.066 / 1.044). To see
+  whether the knob reaches hashbrown's code on this host, the appbench
+  was built twice with `PLIRON_REMARKS`, knob off and on, and the two
+  sets of refusals compared (57,509 and 57,480 distinct records): the 29
+  that differ all have a tiny-skia `lowp`/`highp` stage as the caller.
+  No inlining decision outside tiny-skia changes, so hashbrown's
+  instructions are the same and only their address moved (the `.exe` is
+  17.9 KB shorter ahead of it). The flip was made on that.
+* Not run: Linux `test.sh`/gate, `harness/crates.py`, the held-out
+  programs, wasm, aarch64 (the default is x86-64 only), compile time.
+
 ## Next
 
 * Windows after Wave 10: geomean 1.002x by median, 1.001x by minimum.
