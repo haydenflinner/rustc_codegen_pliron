@@ -1211,11 +1211,44 @@ instances under it are the same on both hosts (compared from
 `PLIRON_REMARKS`, apart from the unwinder's symbols). Unlike tiny-skia
 this one is not an inlining decision.
 
+**`PLIRON_FASTPATH=1` again, on top of Wave 10.** Which functions it
+changes was compared per host from the rlibs (instruction and call
+counts per function, default against `=1`): 28 on Linux, 23 on Windows,
+the same families on both (proc-macro2's `literal_nocapture`, syn's
+`Lit::parse` and `FixupContext`, regex-syntax's pattern *parser* and
+literal extraction, one function each in toml_edit and tiny-skia-path).
+Nothing on regex_search's or hashbrown's hot path changes on either
+host. `literal_nocapture` grows by 291 instructions on Linux and by 108
+on Windows: Windows' partition had already inlined more of the
+alternation's callees there (12 calls left against 16), so fewer sites
+qualify.
+
+| | Linux, 15 reps, cycles X/LLVM | Linux instr | Windows, 31 trials, median | Windows min |
+|---|---|---|---|---|
+| syn_parse | 1.0225 -> 1.0011 | -1.73% | 0.966 -> 0.957 | 0.970 -> 0.969 |
+| regex_search | 0.9990 -> 1.0008 | same | 0.993 -> 1.001 | 0.987 -> 1.002 |
+| flate2_deflate | 1.0592 -> 1.0713 | same | 1.069 -> 1.068 | 1.071 -> 1.075 |
+| hashbrown_100k | 0.9814 -> 1.0198 | same | 1.074 -> 1.069 | 1.059 -> 1.050 |
+| geomean | 0.9943 -> 0.9962 | | 1.008 -> 1.009 | 1.006 -> 1.008 |
+
+syn_parse gains 2.1% in cycles on Linux and at most 0.9% on Windows, and
+on both hosts programs whose code did not change move by more than that
+in the other direction with their address (regex_search +0.8% to +1.5%
+on Windows again, as in Wave 7's three runs; hashbrown +3.9% and flate2
++1.1% on Linux). The geomean does not move on either host. Still opt-in.
+
 ## Next
 
-* Windows after Wave 10: geomean 1.002x by median, 1.001x by minimum.
-  What is over 1 there: flate2_deflate 1.07x (Linux instructions 1.026x),
-  hashbrown_100k 1.03x to 1.07x, toml_roundtrip 1.01x.
+* Windows after Wave 10: geomean 1.000x to 1.008x by median over four
+  31-trial runs of the same code (1.002, 1.000, 0.995, 1.008), 1.001x to
+  1.014x by minimum. What is over 1 there: flate2_deflate 1.07x (Linux
+  instructions 1.026x, cycles 1.06x), hashbrown_100k 1.03x to 1.07x,
+  toml_roundtrip 1.01x to 1.04x. The first two are not inlining
+  decisions (the refusals match Linux's); they need the backend.
+* Linux after Wave 10 (15 reps): cycles 0.994x, wall time 0.995x;
+  instructions 1.014x (syn 1.031x, toml 1.067x, regex 1.038x, hashbrown
+  1.066x, flate2 1.026x). regex_search's +128M is `PikeVM::search_imp`
+  (2,695M against 2,499M + 74M of `memcpy` LLVM calls and we expand).
 * After Wave 9, Linux: syn_parse 1.031x LLVM's instructions,
   toml_roundtrip 1.067x, hashbrown_100k 1.066x, regex_search 1.038x,
   flate2_deflate 1.026x, sha256 1.006x, serde_json 0.990x, tiny_skia_2d
