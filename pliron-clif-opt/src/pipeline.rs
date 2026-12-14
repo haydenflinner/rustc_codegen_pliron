@@ -3163,6 +3163,7 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
             press_off: p.target.is_wasm() && pliron_cfg::env_is("PLIRON_LICM_NOPRESS_WASM", "1"),
             gte: p.target.is_wasm() && pliron_cfg::env_is("PLIRON_LICM_GTE_WASM", "1"),
             slotprov: p.target.is_wasm() && pliron_cfg::env_is("PLIRON_LICM_SLOTPROV_WASM", "1"),
+            int_regs: p.target.int_regs_alloc().map(|(n, _)| n),
         },
         Some(&mut speculated),
     );

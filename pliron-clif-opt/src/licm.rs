@@ -65,6 +65,7 @@ fn deref_fact(
 thread_local!(static PEEL_TEST: std::cell::Cell<i8> = const { std::cell::Cell::new(0) });
 
 thread_local!(static EXTLOAD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+thread_local!(static EXTCAP_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
 
 /// Override `PLIRON_LICM_EXTLOAD` on the current thread for `f` (tests).
 pub fn with_extload_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -79,10 +80,29 @@ pub fn with_extload_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Override `PLIRON_LICM_EXTCAP` on the current thread for `f` (tests).
+pub fn with_extcap_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXTCAP_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = EXTCAP_TEST.with(|c| c.replace(Some(on)));
+    let _g = Reset(prev);
+    f()
+}
+
 fn extload_on() -> bool {
     EXTLOAD_TEST
         .with(|c| c.get())
         .unwrap_or_else(|| pliron_cfg::env_is("PLIRON_LICM_EXTLOAD", "1"))
+}
+
+fn extcap_on() -> bool {
+    EXTCAP_TEST
+        .with(|c| c.get())
+        .unwrap_or_else(|| pliron_cfg::env_is("PLIRON_LICM_EXTCAP", "1"))
 }
 
 fn peel_on() -> bool {
@@ -878,6 +898,7 @@ fn run_loop(
     pe: Option<&loadfwd::ProvEsc>,
     gte_on: bool,
     press_off: bool,
+    int_regs: Option<u32>,
     mut speculated: Option<&mut FxHashMap<Inst, (Block, bool)>>,
 ) -> usize {
     let h = la.loop_header(lp);
@@ -1171,6 +1192,15 @@ fn run_loop(
                     .map(|&b| func.layout.block_insts(b).count())
                     .sum::<usize>()
                     <= 64));
+    let ext_cap: usize = if !press_off
+        && extcap_on()
+        && let Some(ir) = int_regs
+    {
+        ((ir as usize + 1) / 3).max(1)
+    } else {
+        usize::MAX
+    };
+    let mut ext_hoisted = 0usize;
     for _ in 0..2 {
         let mut moved = 0;
         for &b in &body {
@@ -1198,8 +1228,26 @@ fn run_loop(
                     continue;
                 }
                 if hoists(
-                    func, ps, na, noalias, &inv, &writers, iso, shel, nw, deref, scoped_na, scoped, breg, rpar, ofz, &gte,
-                    &ac, pb, ext_leaf, i,
+                    func,
+                    ps,
+                    na,
+                    noalias,
+                    &inv,
+                    &writers,
+                    iso,
+                    shel,
+                    nw,
+                    deref,
+                    scoped_na,
+                    scoped,
+                    breg,
+                    rpar,
+                    ofz,
+                    &gte,
+                    &ac,
+                    pb,
+                    ext_leaf && ext_hoisted < ext_cap,
+                    i,
                 ) {
                     if debug {
                         if pliron_cfg::tracing_on() {
@@ -1242,6 +1290,17 @@ fn run_loop(
                     }
                     func.layout.remove_inst(i);
                     func.layout.insert_inst(i, anchor.or(ph_inst).unwrap());
+                    if matches!(
+                        func.dfg.insts[i].opcode(),
+                        Opcode::Uload8
+                            | Opcode::Sload8
+                            | Opcode::Uload16
+                            | Opcode::Sload16
+                            | Opcode::Uload32
+                            | Opcode::Sload32
+                    ) {
+                        ext_hoisted += 1;
+                    }
                     n += 1;
                     moved += 1;
                 }
@@ -2134,6 +2193,9 @@ pub struct LicmOpts {
     /// Variable-indexed slots stay objects of their own
     /// (`PLIRON_LICM_SLOTPROV_WASM`).
     pub slotprov: bool,
+    /// Allocatable integer registers on the target (`Target::int_regs_alloc`),
+    /// used by `PLIRON_LICM_EXTCAP` to cap extending-load hoists per loop.
+    pub int_regs: Option<u32>,
 }
 
 impl From<bool> for LicmOpts {
@@ -2296,7 +2358,7 @@ pub fn run_spec(
             let (cfg, dt) = an.cfg_dt(func);
             run_loop(
                 func, &ps, &stop, noalias, cfg, dt, &la, lp, iso_l, &escapes, deref, scoped_na, nw, nounwind, debug,
-                scoped, breg, rpar, ofz, pe.as_ref(), gte_on, press_off,
+                scoped, breg, rpar, ofz, pe.as_ref(), gte_on, press_off, opts.int_regs,
                 speculated.as_deref_mut(),
             )
         };

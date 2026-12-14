@@ -783,28 +783,55 @@ fn const_arg(st: &State, v: &Value) -> bool {
     )
 }
 
+fn is_alloca_arg(ctx: &Context, st: &State, mut v: Value) -> bool {
+    for _ in 0..8 {
+        if st.allocas.contains(v) {
+            return true;
+        }
+        let Some(op) = v.defining_op() else {
+            return false;
+        };
+        if Operation::is_op::<GetElementPtrOp>(op, ctx)
+            || Operation::is_op::<BitcastOp>(op, ctx)
+            || Operation::is_op::<FreezeOp>(op, ctx)
+            || Operation::is_op::<AddrSpaceCastOp>(op, ctx)
+        {
+            v = op.deref(ctx).get_operand(ctx, 0);
+        } else {
+            return false;
+        }
+    }
+    st.allocas.contains(v)
+}
+
 thread_local! {
-    static TEST_SPECLEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SPECLEAF: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Override `PLIRON_INLINE_SPECLEAF` on the current thread for `f` (tests).
 pub fn with_specleaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<bool>);
+    with_specleaf_mode_for_test(u8::from(on), f)
+}
+
+/// Override `PLIRON_INLINE_SPECLEAF` mode (`0..=3`) on the current thread for `f` (tests).
+pub fn with_specleaf_mode_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u8>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_SPECLEAF.with(|c| c.set(self.0));
         }
     }
-    let prev = TEST_SPECLEAF.with(|c| c.replace(Some(on)));
+    let prev = TEST_SPECLEAF.with(|c| c.replace(Some(mode)));
     let _g = Reset(prev);
     f()
 }
 
 fn specleaf_mode() -> u8 {
-    if let Some(on) = TEST_SPECLEAF.with(|c| c.get()) {
-        return u8::from(on);
+    if let Some(m) = TEST_SPECLEAF.with(|c| c.get()) {
+        return m;
     }
     match crate::env_get("PLIRON_INLINE_SPECLEAF") {
+        Some("3") => 3,
         Some("2") => 2,
         Some("1") => 1,
         _ => 0,
@@ -2498,6 +2525,13 @@ pub fn run(
                         && ci.n > limit
                         && ci.n <= if specleaf_mode >= 2 { 2000 } else { 1600 }
                         && size <= if specleaf_mode >= 2 { 1200 } else { 600 }
+                        && (specleaf_mode < 3
+                            || ((f.sret_ty.is_some()
+                                || f.exts.params.first() == Some(&crate::state::ArgExt::SRet))
+                                && args
+                                    .iter()
+                                    .skip(1)
+                                    .any(|a| const_arg(st, a) || is_alloca_arg(ctx, st, *a))))
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                             .contains(&b);

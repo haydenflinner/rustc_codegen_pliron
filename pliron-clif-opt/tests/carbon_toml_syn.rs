@@ -573,3 +573,126 @@ block5(v40: i64):
     );
 }
 
+#[test]
+fn licm_extcap_bounds_native_extending_load_hoists_by_target_int_regs() {
+    use pliron_cfg::target::Target;
+    use pliron_clif_opt::licm::{self, LicmOpts};
+    use pliron_clif_opt::pipeline::Analysis;
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    let clif = r#"
+function u0:0(i64, i64, i64) -> i64 fast {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    jump block1(v3)
+
+block1(v10: i64):
+    v11 = icmp eq v10, v1
+    brif v11, block4(v10), block2
+
+block2:
+    v12 = iadd v0, v10
+    v13 = uload8.i32 notrap v12
+    v20 = uload8.i32 notrap v2+0
+    v21 = uload8.i32 notrap v2+1
+    v22 = uload8.i32 notrap v2+2
+    v23 = uload8.i32 notrap v2+3
+    v24 = uload8.i32 notrap v2+4
+    v25 = uload8.i32 notrap v2+5
+    v26 = uload8.i32 notrap v2+6
+    v27 = uload8.i32 notrap v2+7
+    v28 = uload8.i32 notrap v2+8
+    v30 = icmp eq v13, v20
+    v31 = icmp eq v13, v21
+    v32 = icmp eq v13, v22
+    v33 = icmp eq v13, v23
+    v34 = icmp eq v13, v24
+    v35 = icmp eq v13, v25
+    v36 = icmp eq v13, v26
+    v37 = icmp eq v13, v27
+    v38 = icmp eq v13, v28
+    v40 = bor v30, v31
+    v41 = bor v40, v32
+    v42 = bor v41, v33
+    v43 = bor v42, v34
+    v44 = bor v43, v35
+    v45 = bor v44, v36
+    v46 = bor v45, v37
+    v47 = bor v46, v38
+    brif v47, block4(v10), block3
+
+block3:
+    v50 = iconst.i64 1
+    v51 = iadd v10, v50
+    jump block1(v51)
+
+block4(v60: i64):
+    return v60
+}
+"#;
+
+    let run_case = |extcap: bool, target: Target| {
+        let mut f = parse_functions(clif).expect("parse").remove(0);
+        let entry = f.layout.entry_block().unwrap();
+        let env_ptr = f.dfg.block_params(entry)[2];
+        let mut noalias = FxHashSet::default();
+        noalias.insert(env_ptr);
+        let mut deref = FxHashMap::default();
+        deref.insert(env_ptr, (16u64, false));
+
+        licm::with_extload_for_test(true, || {
+            licm::with_extcap_for_test(extcap, || {
+                licm::run(
+                    &mut f,
+                    &mut Analysis::default(),
+                    &noalias,
+                    &FxHashSet::default(),
+                    &deref,
+                    &FxHashMap::default(),
+                    &FxHashMap::default(),
+                    &FxHashSet::default(),
+                    &FxHashMap::default(),
+                    &FxHashMap::default(),
+                    &pliron::cols::ColMap::default(),
+                    &FxHashMap::default(),
+                    &FxHashMap::default(),
+                    false,
+                    LicmOpts {
+                        press_off: target.is_wasm(),
+                        int_regs: target.int_regs_alloc().map(|(n, _)| n),
+                        ..Default::default()
+                    },
+                )
+            })
+        });
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verifier::verify_function(&f, &flags).expect("valid CLIF after licm");
+        f.layout
+            .block_insts(entry)
+            .filter(|&i| f.dfg.insts[i].opcode() == Opcode::Uload8)
+            .count()
+    };
+
+    assert_eq!(
+        run_case(false, Target::x86_64()),
+        9,
+        "without PLIRON_LICM_EXTCAP, all 9 extending loads hoist on x86_64"
+    );
+    assert_eq!(
+        run_case(true, Target::x86_64()),
+        5,
+        "with PLIRON_LICM_EXTCAP=1, x86_64 (14 allocatable GPRs) caps extending-load hoists at 5"
+    );
+    assert_eq!(
+        run_case(true, Target::aarch64()),
+        9,
+        "aarch64 (27 allocatable GPRs -> cap 9) hoists all 9 extending loads"
+    );
+    assert_eq!(
+        run_case(true, Target::wasm32()),
+        9,
+        "wasm32 has no GPR cap and hoists all 9 extending loads"
+    );
+}
+
+

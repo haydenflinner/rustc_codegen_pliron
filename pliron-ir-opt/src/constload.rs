@@ -250,6 +250,19 @@ impl ImageCache {
     }
 }
 
+/// Fold a `ty`-typed load from immutable global `sym` at byte offset `off`.
+pub(crate) fn fold_at(
+    ctx: &Context,
+    st: &State,
+    images: &mut ImageCache,
+    sym: &str,
+    off: i64,
+    ty: TypeHandle,
+) -> Option<ConstVal> {
+    let img = images.get(ctx, st, sym)?;
+    fold(ctx, img, off, ty)
+}
+
 /// Whether any global could fold at all.
 pub fn any_foldable(st: &State) -> bool {
     st.globals.values().any(|g| {

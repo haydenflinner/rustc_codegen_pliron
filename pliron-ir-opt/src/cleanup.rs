@@ -133,6 +133,518 @@ fn const_bits(st: &State, v: Value) -> Option<u128> {
     }
 }
 
+thread_local! {
+    static TEST_DEADBACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Work units one [`fold_dead_backedges`] call may spend.
+const DEADBACK_WORK: usize = 1 << 16;
+
+fn deadback_on() -> bool {
+    TEST_DEADBACK
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_DEADBACK", "1"))
+}
+
+/// Override `PLIRON_DEADBACK` on the current thread for `f` (tests).
+pub fn with_deadback_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_DEADBACK.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_DEADBACK.with(|c| c.replace(Some(on))));
+    f()
+}
+
+/// Fold natural-loop exit guards that deterministically exit on iteration 0 so
+/// no backedge to `h` can ever execute (`PLIRON_DEADBACK=1`). For example,
+/// inlining `syn::token::parsing::peek_punct(cursor, ",")` (`token.len() == 1`)
+/// into `<Comma as Token>::peek` produces a `.chars().enumerate()` loop whose
+/// entry sets `i = 0` and whose match block tests `if i == 0 { return true }`
+/// ahead of the `i + 1` latch, leaving a dead 180-byte UTF-8 loop body that
+/// blocked `constload` from folding `@comma[0]` and blocked `inline2` from
+/// inlining `<Comma as Token>::peek`.
+///
+/// One call spends at most [`DEADBACK_WORK`] units across all loop headers
+/// (loop bodies walked, slot uses read, blocks scanned) and gives up when
+/// they run out: nested loops and many entry slots would otherwise make the
+/// per-header scans quadratic on a large function.
+fn fold_dead_backedges(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize {
+    use crate::inline::ops;
+    use crate::types::{TyK, classify};
+    use pliron::builtin::op_interfaces::BranchOpInterface;
+    use pliron::op::op_cast;
+    use pliron::r#type::Typed;
+    use pliron_llvm::attributes::ICmpPredicateAttr as P;
+
+    let bs = blocks(ctx, f);
+    if bs.len() < 1 {
+        return 0;
+    }
+    let Some(dom) = crate::domcheck::Dom::new(ctx, st, f) else {
+        return 0;
+    };
+    let mut work = DEADBACK_WORK;
+    macro_rules! spend {
+        ($n:expr) => {{
+            let n: usize = $n;
+            if work < n {
+                return 0;
+            }
+            work -= n;
+        }};
+    }
+    // Entry-block slots, read once: every header's scan walks this list.
+    let entry_slots: Vec<Value> = ops(ctx, bs[0])
+        .into_iter()
+        .filter(|&o| Operation::is_op::<AllocaOp>(o, ctx))
+        .map(|o| o.deref(ctx).get_result(ctx, 0))
+        .collect();
+    let pads: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(lp, _)| lp).collect();
+    let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
+    for &b in &dom.order {
+        for s in crate::domcheck::succs(ctx, st, b) {
+            if dom.contains(s) {
+                let ps = preds.entry(s).or_default();
+                if !ps.contains(&b) {
+                    ps.push(b);
+                }
+            }
+        }
+    }
+
+    let mask = |w: u32| if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+    let sext = |b: u128, w: u32| -> i128 {
+        if w >= 128 {
+            b as i128
+        } else {
+            ((b << (128 - w)) as i128) >> (128 - w)
+        }
+    };
+    let width = |ctx: &Context, v: Value| match classify(ctx, v.get_type(ctx)) {
+        TyK::Int(w) if (1..=128).contains(&w) => Some(w),
+        _ => None,
+    };
+
+    for &h in &dom.order {
+        if pads.contains(&h) {
+            continue;
+        }
+        let Some(hps) = preds.get(&h) else {
+            continue;
+        };
+        let back_preds: Vec<Ptr<BasicBlock>> = hps
+            .iter()
+            .copied()
+            .filter(|&p| dom.dominates(h, p))
+            .collect();
+        if back_preds.is_empty() {
+            continue;
+        }
+        let mut bset: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+        bset.insert(h);
+        let mut wl = back_preds.clone();
+        while let Some(u) = wl.pop() {
+            if bset.insert(u)
+                && let Some(ups) = preds.get(&u)
+            {
+                wl.extend(ups.iter().copied());
+            }
+        }
+        spend!(bset.len());
+        if !bset.iter().all(|&x| dom.dominates(h, x)) {
+            continue;
+        }
+        let entry_preds: Vec<Ptr<BasicBlock>> = hps
+            .iter()
+            .copied()
+            .filter(|p| !bset.contains(p))
+            .collect();
+        if entry_preds.is_empty() {
+            continue;
+        }
+
+        let mut iter0: FxHashMap<Value, u128> = FxHashMap::default();
+        // 1. Header integer block parameters constant on all entry edges.
+        let na = h.deref(ctx).get_num_arguments();
+        for pi in 0..na {
+            let arg = h.deref(ctx).get_argument(ctx, pi);
+            let Some(w) = width(ctx, arg) else {
+                continue;
+            };
+            let m = mask(w);
+            let mut k0: Option<u128> = None;
+            let mut ok = true;
+            'ep: for &ep in &entry_preds {
+                let Some(t) = ep.deref(ctx).get_terminator(ctx) else {
+                    ok = false;
+                    break;
+                };
+                let dyn_op = Operation::get_op_dyn(t, ctx);
+                let Some(br) = op_cast::<dyn BranchOpInterface>(&*dyn_op) else {
+                    ok = false;
+                    break;
+                };
+                let mut found = false;
+                for (si, s) in t.deref(ctx).successors(ctx).enumerate() {
+                    if s == h {
+                        found = true;
+                        let opds = br.successor_operands(ctx, si);
+                        let Some(&v) = opds.get(pi) else {
+                            ok = false;
+                            break 'ep;
+                        };
+                        let Some(bits) = const_bits(st, v) else {
+                            ok = false;
+                            break 'ep;
+                        };
+                        let kb = bits & m;
+                        if k0.is_some_and(|prev| prev != kb) {
+                            ok = false;
+                            break 'ep;
+                        }
+                        k0 = Some(kb);
+                    }
+                }
+                if !found {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && let Some(kb) = k0 {
+                iter0.insert(arg, kb);
+            }
+        }
+
+        // 2. Unescaped scalar integer allocas in `bs[0]` with a constant entry value.
+        for &slot in &entry_slots {
+            spend!(1);
+            let mut slot_ty: Option<pliron::r#type::TypeHandle> = None;
+            let mut outside_stores: Vec<Ptr<Operation>> = Vec::new();
+            let mut in_stores: Vec<Ptr<Operation>> = Vec::new();
+            let mut in_loads: Vec<Ptr<Operation>> = Vec::new();
+            let mut clean = true;
+            for u in slot.uses_iter(ctx) {
+                spend!(1);
+                let uo = u.user_op();
+                let Some(ub) = uo.deref(ctx).get_parent_block() else {
+                    clean = false;
+                    break;
+                };
+                if !dom.contains(ub) || st.volatile.contains(uo) {
+                    clean = false;
+                    break;
+                }
+                if Operation::is_op::<LoadOp>(uo, ctx) && u.find_index(ctx) == 0 {
+                    let rty = uo.deref(ctx).get_result(ctx, 0).get_type(ctx);
+                    if *slot_ty.get_or_insert(rty) != rty {
+                        clean = false;
+                        break;
+                    }
+                    if bset.contains(&ub) {
+                        in_loads.push(uo);
+                    }
+                } else if Operation::is_op::<StoreOp>(uo, ctx) && u.find_index(ctx) == 1 {
+                    let vty = uo.deref(ctx).get_operand(ctx, 0).get_type(ctx);
+                    if *slot_ty.get_or_insert(vty) != vty {
+                        clean = false;
+                        break;
+                    }
+                    if bset.contains(&ub) {
+                        in_stores.push(uo);
+                    } else {
+                        outside_stores.push(uo);
+                    }
+                } else if matches!(
+                    st.intrinsics.get(uo).map(|s| s.as_str()),
+                    Some("llvm.lifetime.start" | "llvm.lifetime.end")
+                ) && !bset.contains(&ub)
+                {
+                    continue;
+                } else {
+                    clean = false;
+                    break;
+                }
+            }
+            if !clean || in_loads.is_empty() {
+                continue;
+            }
+            let Some(sty) = slot_ty else {
+                continue;
+            };
+            let TyK::Int(w) = classify(ctx, sty) else {
+                continue;
+            };
+            if !(1..=128).contains(&w) {
+                continue;
+            }
+            // Resolve entry value of `slot` on entry to `h`.
+            let init_val = if let [ph] = entry_preds.as_slice()
+                && outside_stores.iter().any(|o| o.deref(ctx).get_parent_block() == Some(*ph))
+                && let Some(last_st) = {
+                    let phops = ops(ctx, *ph);
+                    spend!(phops.len());
+                    phops.into_iter().rev().find(|o| outside_stores.contains(o))
+                }
+            {
+                Some(last_st.deref(ctx).get_operand(ctx, 0))
+            } else if outside_stores.len() == 1 {
+                let ist = outside_stores[0];
+                let iblk = ist.deref(ctx).get_parent_block().unwrap();
+                if !bset.contains(&iblk) && dom.dominates(iblk, h) {
+                    let ep_set: FxHashSet<Ptr<BasicBlock>> = entry_preds.iter().copied().collect();
+                    let mut seen_ex: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+                    let mut wl_ex: Vec<Ptr<BasicBlock>> = Vec::new();
+                    for &lb in &bset {
+                        for s in crate::domcheck::succs(ctx, st, lb) {
+                            if !bset.contains(&s) {
+                                wl_ex.push(s);
+                            }
+                        }
+                    }
+                    let mut bypass = false;
+                    while let Some(x) = wl_ex.pop() {
+                        spend!(1);
+                        if !seen_ex.insert(x) || x == iblk {
+                            continue;
+                        }
+                        if ep_set.contains(&x) {
+                            bypass = true;
+                            break;
+                        }
+                        wl_ex.extend(crate::domcheck::succs(ctx, st, x));
+                    }
+                    (!bypass).then(|| ist.deref(ctx).get_operand(ctx, 0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(bits) = init_val.and_then(|v| const_bits(st, v)) else {
+                continue;
+            };
+            let kb = bits & mask(w);
+            let store_blks: FxHashSet<Ptr<BasicBlock>> = in_stores
+                .iter()
+                .filter_map(|&o| o.deref(ctx).get_parent_block())
+                .collect();
+            let mut after_store: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+            let mut swl: Vec<Ptr<BasicBlock>> = Vec::new();
+            for &sb in &store_blks {
+                for s in crate::domcheck::succs(ctx, st, sb) {
+                    if bset.contains(&s) && s != h && after_store.insert(s) {
+                        swl.push(s);
+                    }
+                }
+            }
+            while let Some(u) = swl.pop() {
+                spend!(1);
+                for s in crate::domcheck::succs(ctx, st, u) {
+                    if bset.contains(&s) && s != h && after_store.insert(s) {
+                        swl.push(s);
+                    }
+                }
+            }
+            for ld in in_loads {
+                let lb = ld.deref(ctx).get_parent_block().unwrap();
+                if after_store.contains(&lb) {
+                    continue;
+                }
+                if store_blks.contains(&lb) {
+                    let bops = ops(ctx, lb);
+                    spend!(bops.len());
+                    let lpos = bops.iter().position(|&o| o == ld).unwrap();
+                    let spos = bops
+                        .iter()
+                        .position(|o| in_stores.contains(o))
+                        .unwrap_or(usize::MAX);
+                    if lpos >= spos {
+                        continue;
+                    }
+                }
+                iter0.insert(ld.deref(ctx).get_result(ctx, 0), kb);
+            }
+        }
+
+        if iter0.is_empty() {
+            continue;
+        }
+
+        // Propagate pure single-result integer ops across `bset` in RPO order.
+        spend!(dom.order.len());
+        for &b in &dom.order {
+            if !bset.contains(&b) {
+                continue;
+            }
+            for op in b.deref(ctx).iter(ctx) {
+                if op.deref(ctx).get_num_results() != 1 {
+                    continue;
+                }
+                let r = op.deref(ctx).get_result(ctx, 0);
+                if iter0.contains_key(&r) {
+                    continue;
+                }
+                let Some(rw) = width(ctx, r) else {
+                    continue;
+                };
+                let rm = mask(rw);
+                let a: Vec<Value> = op.deref(ctx).operands(ctx).collect();
+                let get_k = |v: Value, iter0: &FxHashMap<Value, u128>| {
+                    iter0.get(&v).copied().or_else(|| const_bits(st, v))
+                };
+                let val = if Operation::is_op::<SelectOp>(op, ctx) && a.len() == 3 {
+                    get_k(a[0], &iter0).and_then(|c| {
+                        get_k(if c & 1 != 0 { a[1] } else { a[2] }, &iter0).map(|x| x & rm)
+                    })
+                } else if (Operation::is_op::<ZExtOp>(op, ctx)
+                    || Operation::is_op::<TruncOp>(op, ctx)
+                    || Operation::is_op::<SExtOp>(op, ctx))
+                    && a.len() == 1
+                {
+                    width(ctx, a[0]).and_then(|aw| {
+                        get_k(a[0], &iter0).map(|x| {
+                            let xm = x & mask(aw);
+                            if Operation::is_op::<SExtOp>(op, ctx) {
+                                (sext(xm, aw) as u128) & rm
+                            } else {
+                                xm & rm
+                            }
+                        })
+                    })
+                } else if let Some(ic) = Operation::get_op::<ICmpOp>(op, ctx)
+                    && a.len() == 2
+                {
+                    width(ctx, a[0]).and_then(|aw| {
+                        let m = mask(aw);
+                        let x = get_k(a[0], &iter0)? & m;
+                        let y = get_k(a[1], &iter0)? & m;
+                        let (sx, sy) = (sext(x, aw), sext(y, aw));
+                        Some(u128::from(match ic.predicate(ctx) {
+                            P::EQ => x == y,
+                            P::NE => x != y,
+                            P::ULT => x < y,
+                            P::ULE => x <= y,
+                            P::UGT => x > y,
+                            P::UGE => x >= y,
+                            P::SLT => sx < sy,
+                            P::SLE => sx <= sy,
+                            P::SGT => sx > sy,
+                            P::SGE => sx >= sy,
+                        }))
+                    })
+                } else if a.len() == 2 {
+                    let x = get_k(a[0], &iter0).map(|v| v & rm);
+                    let y = get_k(a[1], &iter0).map(|v| v & rm);
+                    if Operation::is_op::<AndOp>(op, ctx) && (x == Some(0) || y == Some(0)) {
+                        Some(0)
+                    } else if Operation::is_op::<OrOp>(op, ctx)
+                        && (x == Some(rm) || y == Some(rm))
+                    {
+                        Some(rm)
+                    } else if let (Some(x), Some(y)) = (x, y) {
+                        if Operation::is_op::<AddOp>(op, ctx) {
+                            Some(x.wrapping_add(y) & rm)
+                        } else if Operation::is_op::<SubOp>(op, ctx) {
+                            Some(x.wrapping_sub(y) & rm)
+                        } else if Operation::is_op::<AndOp>(op, ctx) {
+                            Some((x & y) & rm)
+                        } else if Operation::is_op::<OrOp>(op, ctx) {
+                            Some((x | y) & rm)
+                        } else if Operation::is_op::<XorOp>(op, ctx) {
+                            Some((x ^ y) & rm)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(v) = val {
+                    iter0.insert(r, v);
+                }
+            }
+        }
+
+        // Check if any `CondBrOp` inside `bset` with an iteration-0 constant
+        // condition cuts all paths from `h` back to `h`.
+        for &gb in &dom.order {
+            if !bset.contains(&gb) {
+                continue;
+            }
+            let Some(term) = gb.deref(ctx).get_terminator(ctx) else {
+                continue;
+            };
+            let Some(cb) = Operation::get_op::<CondBrOp>(term, ctx) else {
+                continue;
+            };
+            let cond = term.deref(ctx).get_operand(ctx, 0);
+            let Some(&k) = iter0.get(&cond) else {
+                continue;
+            };
+            let take_true = (k & 1) != 0;
+            let dead_si = if take_true { 1usize } else { 0usize };
+            let live_si = 1usize - dead_si;
+
+            let mut seen_b: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+            seen_b.insert(h);
+            let mut rwl = vec![h];
+            let mut reaches_h = false;
+            'bfs: while let Some(u) = rwl.pop() {
+                spend!(1);
+                for op in u.deref(ctx).iter(ctx) {
+                    if let Some(&(lp, _)) = st.invokes.get(op) {
+                        if lp == h {
+                            reaches_h = true;
+                            break 'bfs;
+                        }
+                        if bset.contains(&lp) && seen_b.insert(lp) {
+                            rwl.push(lp);
+                        }
+                    }
+                }
+                if let Some(ut) = u.deref(ctx).get_terminator(ctx) {
+                    for (si, s) in ut.deref(ctx).successors(ctx).enumerate() {
+                        if u == gb && si == dead_si {
+                            continue;
+                        }
+                        if s == h {
+                            reaches_h = true;
+                            break 'bfs;
+                        }
+                        if bset.contains(&s) && seen_b.insert(s) {
+                            rwl.push(s);
+                        }
+                    }
+                }
+            }
+            if !reaches_h && crate::bisect_in("deadback", "") {
+                let dst = term.deref(ctx).get_successor(ctx, live_si);
+                let ods = if take_true {
+                    cb.get_true_dest_operands(ctx)
+                } else {
+                    cb.get_false_dest_operands(ctx)
+                };
+                let br = BrOp::new(ctx, dst, ods).get_operation();
+                br.insert_before(ctx, term);
+                Operation::erase(term, ctx);
+                let bs_now = blocks(ctx, f);
+                let om: FxHashMap<_, _> = bs_now
+                    .iter()
+                    .map(|&b| (b, b.deref(ctx).iter(ctx).collect::<Vec<_>>()))
+                    .collect();
+                crate::helpers::erase_unreachable(ctx, st, &bs_now, &|b| om[&b].clone());
+                return 1;
+            }
+        }
+    }
+    0
+}
+
 /// `PLIRON_INLINE_SIMP`: a `cond_br` or `switch` on a constant becomes a
 /// `br` to the taken edge, and the blocks no longer reachable go
 /// (`erase_unreachable`). Returns the number of folded branches.
@@ -175,7 +687,12 @@ pub fn fold_branches(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> us
         let om: FxHashMap<_, _> = bs.iter().map(|&b| (b, b.deref(ctx).iter(ctx).collect::<Vec<_>>())).collect();
         crate::helpers::erase_unreachable(ctx, st, &bs, &|b| om[&b].clone());
     }
-    n
+    let db = if deadback_on() && has_loop(ctx, f) {
+        fold_dead_backedges(ctx, st, f)
+    } else {
+        0
+    };
+    n + db
 }
 
 thread_local! {
@@ -483,7 +1000,8 @@ pub fn simplify_fn(
     if parts & 2 != 0 {
         crate::sroa::run_fn(ctx, st, f);
     }
-    for _ in 0..2 {
+    let rounds = if deadback_on() { 3 } else { 2 };
+    for _ in 0..rounds {
         let mut changed = 0;
         if parts & 4 != 0 {
             changed += crate::constload::run_fn(ctx, st, f, images);
@@ -498,6 +1016,9 @@ pub fn simplify_fn(
         changed += folded;
         if folded > 0 && parts & 1 != 0 {
             changed += crate::phisimp::run_fn(ctx, st, f);
+        }
+        if folded > 0 && deadback_on() && parts & 2 != 0 {
+            changed += crate::sroa::forward_single_store(ctx, st, f);
         }
         if changed == 0 {
             break;
