@@ -4247,3 +4247,56 @@ entries and is not in this bug class.
     eliminate `0x66` prefixes and 16-bit -> 32-bit partial-register stalls on
     `shl $5, %r13w; xor %esi, %r13d` in `compress_inner`). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+172. Post-regalloc `OperandConstraint::Any` stack-to-register forwarding in
+    `VCode::reload_cse` (`PLIRON_RELOADCSE_ANY=0` off; `src/machinst/vcode.rs`):
+    on x64, `GprMem`/`XmmMem` uses carry `OperandConstraint::Any`, so regalloc2
+    assigns `Allocation::stack(s)` directly in `ra.allocs` without emitting a
+    `Reload` edit. Extend `reload_cse`'s `holds` (`PReg -> SpillSlot`) tracker to
+    rewrite `Early` `Any`-stack use allocations to a live physical register of
+    matching `RegClass` already holding `s` (preferring an operand register
+    already read by the instruction so `test reg, [slot]` becomes macro-fusable
+    `test reg, reg`, and tie-breaking deterministically by hardware encoding to
+    favor non-REX registers `0..7`). Only the `PLIRON_X64_ANYMEM` whitelist
+    carries `Any`, so register and memory forms are equivalent there. Measured
+    on the 8-app bench (Linux x64): 164 fewer `(%rsp)` source operands and 52
+    fewer instructions statically, executed instructions unchanged. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`
+    (`reload_cse_forwards_live_gpr_into_anymem_stack_use`, fails with the knob
+    off).
+
+173. x64 `ireduce.iN({u,s}loadN)` sinkability and symmetric RHS exact-width
+    `emit_cmp` memory folding (`PLIRON_X64_SINK_REDUCE_LOAD=0` off;
+    `src/machinst/lower.rs`, `src/isa/x64/lower/isle.rs`,
+    `src/isa/x64/inst.isle`): resolve value aliases in
+    `Lower::pure_single_use_chain_reaches`, look through unlowered
+    single-direct-use `ireduce.i{8,16,32}` of sinkable `{u,s}load{8,16,32}` with
+    matching in-memory access width in `sinkable_load_exact` (and 32-bit
+    `sinkable_load`), and add symmetric RHS `sinkable_load_exact` and raw-width
+    immediate rules to `emit_cmp` (collapsing `mov %r14, 0x10(%rsp); movzwl
+    (%r11,%r15,1), %r14d; cmpw %r14w, %r12w; mov 0x10(%rsp), %r14` in
+    `miniz_oxide` `compress_inner` into a single `cmpw (%r11,%r15,1), %r12w`).
+    The raw-width immediate rules replace the old all-types `x64_cmp_mem` rule
+    for `$I8`/`$I16`/`$I32` (which stays for `$I64`); the `simm8` forms take
+    priority over the full-width ones, and a non-`simm8` `$I16` constant
+    against memory is left to the `PLIRON_X64_CMPW_LCP` `cmpl $imm32` rules
+    (`cmpw $imm16, mem` is `0x66 0x81`; the `imm16` memory rule fires only
+    with that knob off). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+174. Post-threading stack-slot dead-store elimination (`PLIRON_SLOT_BYTEFWD_POST=0` off;
+    `src/context.rs`): raise `stack_slot_byte_fwd`'s eligible slot cap from `32`
+    to `128`, run dead-store elimination on all eligible non-escaping
+    `ExplicitSlot`s with stores even when loads were already eliminated by
+    earlier passes (`forwarded_any == false` / `forwarded_slot == false`), and
+    re-run `stack_slot_byte_fwd` after `const_join_thread` +
+    `merge_single_pred_jumps` in `Context::optimize` to remove enum/tuple stack
+    stores orphaned by diamond jump-threading (`mov %r11d, 0x81(%rsp); movb $0,
+    0x80(%rsp)` in `miniz_oxide` `decompress_fast`). Threading every edge but
+    one out of a join and merging the rest leaves the join's `brif` testing
+    that edge's constant, so `fold_const_brif` (now returning whether it
+    folded) runs first and `merge_single_pred_jumps` again after a fold; the
+    block behind the join then has one predecessor and its reload forwards.
+    The per-slot `forwarded_slot` table is sized by the slot count (it was a
+    32-entry array). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.

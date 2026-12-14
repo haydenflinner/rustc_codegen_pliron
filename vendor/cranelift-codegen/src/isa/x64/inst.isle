@@ -1622,6 +1622,18 @@
 (extern constructor pliron_intcc_zext_cmp_rhs pliron_intcc_zext_cmp_rhs)
 (decl pure pliron_zero_ext_at_most (Value u16) bool)
 (extern constructor pliron_zero_ext_at_most pliron_zero_ext_at_most)
+(decl pure pliron_sink_reduce_load_enabled () bool)
+(extern constructor pliron_sink_reduce_load_enabled pliron_sink_reduce_load_enabled)
+(decl pure pliron_cmpw_lcp_enabled () bool)
+(extern constructor pliron_cmpw_lcp_enabled pliron_cmpw_lcp_enabled)
+(decl pure partial pliron_i16_const_simm8 (u64) i8)
+(extern constructor pliron_i16_const_simm8 pliron_i16_const_simm8)
+(decl pure partial pliron_i32_const_simm8 (u64) i8)
+(extern constructor pliron_i32_const_simm8 pliron_i32_const_simm8)
+(decl pure partial pliron_i64_const_simm8 (u64) i8)
+(extern constructor pliron_i64_const_simm8 pliron_i64_const_simm8)
+(decl pure partial pliron_i64_const_simm32 (u64) i32)
+(extern constructor pliron_i64_const_simm32 pliron_i64_const_simm32)
 (decl pure partial pliron_wide_shl_u8 (u64 u64) u8)
 (extern constructor pliron_wide_shl_u8 pliron_wide_shl_u8)
 
@@ -4718,15 +4730,98 @@
       (CondResult.CC (x64_cmp ty (put_in_gpr b) (sink_load_to_gpr_mem_imm sl))
                      (intcc_swap_args cc)))
 
+;; pliron (`PLIRON_X64_SINK_REDUCE_LOAD`, default on, `=0` off): symmetric RHS
+;; exact-width load sinking for `emit_cmp`. `Rule 0` delegates `b` through
+;; `put_in_reg_mem_imm` (`MergeableLoadSize::Min32`), which refuses `$I8`/`$I16`
+;; loads (`cmpw (%r11,%r15,1), %r12w` in `miniz_oxide` `compress_inner`), while
+;; `Rule 1` forces `b` into a GPR when `a` is an `iconst`.
+(rule 32 (emit_cmp cc a
+                  b @ (and (sinkable_load_exact sl)
+                           (value_type (ty_int (fits_in_64 ty)))))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (if-let true (pliron_not_iconst a))
+      (CondResult.CC (x64_cmp ty (put_in_gpr a) (sink_load_to_gpr_mem_imm sl))
+                     cc))
+
+;; Raw-width memory-immediate compares for exact-width LHS and RHS loads.
+;; `x64_cmp_mem`'s `is_imm8`/`is_imm16` extractors reject unsigned upper-half
+;; CLIF `iconst` values (`128..=255`, `32768..=65535`, `2147483648..=4294967295`),
+;; so match raw constants directly. `$I16` stays within LCP-free `simm8`: a
+;; non-`simm8` `cmpw $imm16, mem` is `0x66 0x81`, so under
+;; `PLIRON_X64_CMPW_LCP` (default on) it is left to the `cmpl $imm32` rules
+;; below, and the `imm16` memory form is kept only with that knob off.
+(rule 33 (emit_cmp cc a @ (and (sinkable_load_exact sl) (value_type $I8))
+                  (u64_from_iconst imm))
+      (CondResult.CC (x64_cmpb_mi (gpr_mem_8_for_ty $I8 (sink_load_to_gpr_mem sl))
+                                  (u64_truncate_into_u8 imm))
+                     cc))
+(rule 35 (emit_cmp cc a @ (and (sinkable_load_exact sl) (value_type $I16))
+                  (u64_from_iconst imm))
+      (if-let s8 (pliron_i16_const_simm8 imm))
+      (CondResult.CC (x64_cmpw_mi_sxb (gpr_mem_16_for_ty $I16 (sink_load_to_gpr_mem sl)) s8)
+                     cc))
+(rule 34 (emit_cmp cc a @ (and (sinkable_load_exact sl) (value_type $I16))
+                  (u64_from_iconst imm))
+      (if-let false (pliron_cmpw_lcp_enabled))
+      (CondResult.CC (x64_cmpw_mi (gpr_mem_16_for_ty $I16 (sink_load_to_gpr_mem sl))
+                                  (u64_truncate_into_u16 imm))
+                     cc))
+(rule 37 (emit_cmp cc a @ (and (sinkable_load_exact sl) (value_type $I32))
+                  (u64_from_iconst imm))
+      (if-let s8 (pliron_i32_const_simm8 imm))
+      (CondResult.CC (x64_cmpl_mi_sxb (gpr_mem_32_for_ty $I32 (sink_load_to_gpr_mem sl)) s8)
+                     cc))
+(rule 36 (emit_cmp cc a @ (and (sinkable_load_exact sl) (value_type $I32))
+                  (u64_from_iconst imm))
+      (CondResult.CC (x64_cmpl_mi (gpr_mem_32_for_ty $I32 (sink_load_to_gpr_mem sl))
+                                  (u64_truncate_into_u32 imm))
+                     cc))
+(rule 38 (emit_cmp cc (u64_from_iconst imm)
+                  b @ (and (sinkable_load_exact sl) (value_type $I8)))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (CondResult.CC (x64_cmpb_mi (gpr_mem_8_for_ty $I8 (sink_load_to_gpr_mem sl))
+                                  (u64_truncate_into_u8 imm))
+                     (intcc_swap_args cc)))
+(rule 39 (emit_cmp cc (u64_from_iconst imm)
+                  b @ (and (sinkable_load_exact sl) (value_type $I16)))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (if-let s8 (pliron_i16_const_simm8 imm))
+      (CondResult.CC (x64_cmpw_mi_sxb (gpr_mem_16_for_ty $I16 (sink_load_to_gpr_mem sl)) s8)
+                     (intcc_swap_args cc)))
+(rule 41 (emit_cmp cc (u64_from_iconst imm)
+                  b @ (and (sinkable_load_exact sl) (value_type $I32)))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (if-let s8 (pliron_i32_const_simm8 imm))
+      (CondResult.CC (x64_cmpl_mi_sxb (gpr_mem_32_for_ty $I32 (sink_load_to_gpr_mem sl)) s8)
+                     (intcc_swap_args cc)))
+(rule 40 (emit_cmp cc (u64_from_iconst imm)
+                  b @ (and (sinkable_load_exact sl) (value_type $I32)))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (CondResult.CC (x64_cmpl_mi (gpr_mem_32_for_ty $I32 (sink_load_to_gpr_mem sl))
+                                  (u64_truncate_into_u32 imm))
+                     (intcc_swap_args cc)))
+(rule 43 (emit_cmp cc (u64_from_iconst imm)
+                  b @ (and (sinkable_load_exact sl) (value_type $I64)))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (if-let s8 (pliron_i64_const_simm8 imm))
+      (CondResult.CC (x64_cmpq_mi_sxb (gpr_mem_64_for_ty $I64 (sink_load_to_gpr_mem sl)) s8)
+                     (intcc_swap_args cc)))
+(rule 42 (emit_cmp cc (u64_from_iconst imm)
+                  b @ (and (sinkable_load_exact sl) (value_type $I64)))
+      (if-let true (pliron_sink_reduce_load_enabled))
+      (if-let s32 (pliron_i64_const_simm32 imm))
+      (CondResult.CC (x64_cmpq_mi (gpr_mem_64_for_ty $I64 (sink_load_to_gpr_mem sl)) s32)
+                     (intcc_swap_args cc)))
+
 ;; pliron: against a constant the swapped form isn't needed — `cmp r/m, imm`
 ;; compares the memory operand directly at the icmp's own width (the
 ;; condition code stays put: `mem - imm` produces the same flags as the
 ;; loaded value would). Constants too wide for the encoding fall through to
 ;; the register form.
 (rule 14 (emit_cmp cc a @ (and (sinkable_load_exact sl)
-                            (value_type (ty_int (fits_in_64 ty))))
+                            (value_type $I64))
                   b @ (simm32_from_value b_imm))
-      (CondResult.CC (x64_cmp_mem ty (sink_load_to_gpr_mem sl) b_imm) cc))
+      (CondResult.CC (x64_cmp_mem $I64 (sink_load_to_gpr_mem sl) b_imm) cc))
 
 ;; pliron (`PLIRON_X64_CMPW_LCP`): avoid 6-cycle Intel `0x66 0x81` `cmpw $imm16`
 ;; Length-Changing Prefix (LCP) frontend decoder stalls when comparing a

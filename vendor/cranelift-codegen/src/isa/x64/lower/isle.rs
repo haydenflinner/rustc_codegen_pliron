@@ -1110,7 +1110,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
                 });
             }
         }
-        None
+        self.sinkable_reduced_ext_load(val, MergeableLoadSize::Min32)
     }
 
     fn sinkable_load_exact(&mut self, val: Value) -> Option<SinkableLoad> {
@@ -1125,7 +1125,43 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
                 });
             }
         }
-        None
+        self.sinkable_reduced_ext_load(val, MergeableLoadSize::Exact)
+    }
+
+    #[inline]
+    fn pliron_sink_reduce_load_enabled(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_SINK_REDUCE_LOAD").map_or(true, |v| v != "0")
+        });
+        *ON
+    }
+
+    #[inline]
+    fn pliron_cmpw_lcp_enabled(&mut self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_CMPW_LCP").map_or(true, |v| v != "0")
+        });
+        *ON
+    }
+
+    #[inline]
+    fn pliron_i16_const_simm8(&mut self, imm: u64) -> Option<i8> {
+        i8::try_from(imm as i16).ok()
+    }
+
+    #[inline]
+    fn pliron_i32_const_simm8(&mut self, imm: u64) -> Option<i8> {
+        i8::try_from(imm as i32).ok()
+    }
+
+    #[inline]
+    fn pliron_i64_const_simm8(&mut self, imm: u64) -> Option<i8> {
+        i8::try_from(imm as i64).ok()
+    }
+
+    #[inline]
+    fn pliron_i64_const_simm32(&mut self, imm: u64) -> Option<i32> {
+        i32::try_from(imm as i64).ok()
     }
 
     fn sinkable_zext_load_8(&mut self, val: Value) -> Option<SinkableLoad8> {
@@ -2830,6 +2866,75 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
 }
 
 impl IsleContext<'_, '_, MInst, X64Backend> {
+    /// PLIRON (`PLIRON_X64_SINK_REDUCE_LOAD`, default on, `=0` off): look
+    /// through an unlowered single-direct-use `ireduce.iN` of a sinkable
+    /// little-endian `{u,s}loadN` whose in-memory access width equals `N` bits
+    /// (`8`, `16`, or `32`). The memory read accesses the identical bytes with
+    /// identical alignment and trap semantics, avoiding a scratch register
+    /// materialization (and surrounding spill/reload) on narrow comparisons
+    /// such as `cmpw (%r11,%r15,1), %r12w` in `miniz_oxide` `compress_inner`.
+    fn sinkable_reduced_ext_load(
+        &mut self,
+        val: Value,
+        size: MergeableLoadSize,
+    ) -> Option<SinkableLoad> {
+        if !self.pliron_sink_reduce_load_enabled() {
+            return None;
+        }
+        let val = self.lower_ctx.dfg().resolve_aliases(val);
+        if !self.lower_ctx.value_is_unlowered_single_direct_use(val) {
+            return None;
+        }
+        let crate::ir::ValueDef::Result(red_inst, 0) = self.lower_ctx.dfg().value_def(val) else {
+            return None;
+        };
+        let InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg: src_val,
+        } = self.lower_ctx.dfg().insts[red_inst]
+        else {
+            return None;
+        };
+        let red_ty = self.lower_ctx.dfg().value_type(val);
+        if !red_ty.is_int() || red_ty.is_vector() {
+            return None;
+        }
+        let bits = red_ty.bits();
+        if matches!(size, MergeableLoadSize::Min32) && bits < 32 {
+            return None;
+        }
+        let src_val = self.lower_ctx.dfg().resolve_aliases(src_val);
+        let load_inst = self.is_sinkable_inst(src_val)?;
+        if self.lower_ctx.num_inputs(load_inst) != 1 {
+            return None;
+        }
+        if let Some(flags) = self.lower_ctx.memflags(load_inst) {
+            if flags.explicit_endianness() == Some(Endianness::Big) {
+                return None;
+            }
+        }
+        let &InstructionData::Load { opcode, offset, .. } = self.lower_ctx.data(load_inst) else {
+            return None;
+        };
+        let exact_mem_width = match bits {
+            8 => matches!(opcode, Opcode::Uload8 | Opcode::Sload8),
+            16 => matches!(opcode, Opcode::Uload16 | Opcode::Sload16),
+            32 => matches!(opcode, Opcode::Uload32 | Opcode::Sload32),
+            _ => false,
+        };
+        if !exact_mem_width {
+            return None;
+        }
+        Some(SinkableLoad {
+            inst: load_inst,
+            addr_input: InsnInput {
+                insn: load_inst,
+                input: 0,
+            },
+            offset: offset.into(),
+        })
+    }
+
     fn load_xmm_unaligned(&mut self, addr: SyntheticAmode) -> Xmm {
         let tmp = self.lower_ctx.alloc_tmp(types::F32X4).only_reg().unwrap();
         self.lower_ctx.emit(MInst::External {
