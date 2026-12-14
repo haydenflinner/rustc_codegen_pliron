@@ -2,7 +2,7 @@
 
 Verified `--release` test suites, flagship binaries/examples, self-hosting, WebAssembly, and Windows MSVC results for `rustc_codegen_pliron`. All runs use the pliron → Cranelift codegen backend with no LLVM (`-Zcodegen-backend=librustc_codegen_pliron.{so,dll} -Cpanic=unwind`).
 
-Last verified on `main` (`d656ef98`, rustc `1.101.0-nightly`).
+Last verified on `main` (`4114ef32` for Linux & Windows 8-crate appbench + compiler gates; `d656ef98` for full 3-machine `parity.py` scorecard, rustc `1.101.0-nightly`).
 
 ---
 
@@ -18,24 +18,30 @@ Parity card (`harness/parity.py`, weighted log scale: `100 + 50·log2(LLVM/pliro
 
 *\*Note: `big-vps` ran concurrently with standing `pliron-fuzz` and background builds (load average 10–15), adding wall-clock variance to Linux `SPD`/`CMP`; deterministic Linux `SIZ` (`1.241× → 1.196×`), `STK` (`1.087× → 1.036×` / `0.780×`), and 8-crate `.text` (`1.242× → 1.198×`) all improved cleanly.*
 
-### Real-World 8-Crate Application Benchmark (`x86_64-unknown-linux-gnu`, `big-vps`)
+### Real-World 8-Crate Application Benchmark (`4114ef32`, Linux x86-64 & Windows x86-64 MSVC)
 
-One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.157`, `toml 0.8.23`, `regex 1.13.2`, `flate2 1.1.11` pure-Rust `miniz_oxide`, `sha2 0.10.9`, `tiny-skia 0.12.0`, `hashbrown 0.17.2`), compiled end-to-end with stock LLVM vs Pliron with bit-exact 8/8 output checksum verification. Includes per-function `#[target_feature]` ISA propagation, native 128-bit SIMD + opt-in 256-bit AVX2 `%ymm` (`PLIRON_AVX2_YMM=1`), `loadfwd` wide `Fwd::Join` + `Vconst`/`Splat`, anchored RGBA `Pack::Stride4U8ToU16` (`snarrow`) + post-`mergechain` `slp2`, x86-64 allocation-time & post-RA memory-operand spill folding (`PLIRON_X64_ANYMEM` / `ANYMEM_XMM` / `RELOADFOLD`), `TWOADDR` `mov+add/sub/shl -> lea`, x86-64 rematerialization & SystemV shrink-wrapping, bottom-up hot-sorted `%rsp` spill layout (`spills_first` + `RA2_SLOTLIVE` + `RA2_FREQ` mode 5), 16 B preferred alignment + narrow RMW + `IMULAMODE`/`IMULSHL`, `INLINE_SHAPE`/`INLINE_FREEFRAME`, and `PEEL_MUL10`/`PEEL_BIGEXACT`/`LOOPROT_ONCE`:
+One Cargo workspace linking 8 widely used crates (`syn 2.x`, `serde_json 1.0.x`, `toml 0.8.x`, `regex 1.13.x`, `flate2 1.1.x` pure-Rust `miniz_oxide`, `sha2 0.10.x`, `tiny-skia 0.11/0.12`, `hashbrown 0.17.x`), compiled end-to-end with stock LLVM vs Pliron with bit-exact 8/8 output checksum verification. Includes per-function `#[target_feature]` ISA propagation, native 128-bit SIMD + default-on 256-bit AVX2 `%ymm` (`PLIRON_AVX2_YMM`), inline x86-64 SHA-NI (`sha256rnds2`/`sha256msg1`/`sha256msg2`), cross-block SLP & `f32x4 -> u16x8` clamped `packusdw` narrowing, `memwide` 16-byte vector swaps/copies, Win64 register-allocation preference ordering & register-only sibling calls, dense enum jump tables, `icmp_u8narrow` byte compares, `PLIRON_REPART_INLFREE`, `call_indirect` memory-operand folding, `lea+shl` struct-index scaling, guarded bare `bsf` (`ctz_nonzero`), x86-64 allocation-time & post-RA memory-operand spill folding, `TWOADDR` `mov+add/sub/shl -> lea`, rematerialization & SysV shrink-wrapping, and bottom-up hot-sorted `%rsp` spill layout:
 
+#### Linux x86-64 (`big-vps`, Core i7-7700, hardware PMU via `perf_event_open`)
 - **Dev clean build (`cargo build`, `-O0 -g`, TPDE default-on)**: **Pliron `0.980×` LLVM** (`16.52s` vs `16.85s`, faster than LLVM)
-- **Release clean build (`cargo build --release`, `-O3`)**: **`1.127×` LLVM** (`47.54s` vs `42.16s`); binary `.text`: **`4.98 MB` vs `4.16 MB` (`1.198×` LLVM — −1.22 MB vs `6.20 MB` / `1.490×` baseline, −210 KB vs `5.19 MB` / `1.242×` prior)**
+- **Release binary `.text`**: `5.06 MB` vs `4.16 MB` (`1.215×` LLVM; down from `6.20 MB` / `1.490×` baseline)
 
-| Workload | Description | Baseline (`81102180`) | Prior (`b30ade3b`) | Current (`d656ef98`) | Parity |
-|---|---|---:|---:|---:|---|
-| `sha256` | Pure-Rust SHA-256 over 435 KB × 200 (`sha2 0.10.9`) | 1.222× | 1.058× | **0.959×** *(4.1% faster)* | exact |
-| `tiny_skia_2d` | 512×512 anti-aliased Bezier fill + stroke × 150 | 4.360× | 1.300× | **1.181×** *(3.69× faster)* | exact |
-| `hashbrown_100k` | 100k inserts + 100k lookups × 8 (`hashbrown 0.17.2`) | 1.136× | 1.046× | **1.189×** | exact |
-| `serde_json` | Parse & re-serialize `syn.json` (~100 KB) × 120 | 1.188× | 1.136× | **1.199×** | exact |
-| `flate2_deflate` | Pure-Rust DEFLATE compress + decompress 435 KB × 15 | 1.315× | 1.254× | **1.202×** | exact |
-| `regex_search` | 4 regexes over 435 KB `lower.rs` × 15 (`regex 1.13.2`) | 1.405× | 1.455× | **1.277×** *(−12.2% vs prior)* | exact |
-| `syn_parse` | Parse all of `syn/src/*.rs` (~50 kLOC) × 4 | 1.064× | 1.264× | **1.283×** | exact |
-| `toml_roundtrip` | Parse & serialize `Cargo.lock` × 60 (`toml 0.8.23`) | 1.318× | 1.296× | **1.301×** | exact |
-| **Geomean (all 8 apps)** | Including AVX2/SSE2 rasterizer (`tiny_skia_2d`) | 1.441× | 1.219× | **1.194×** | **8/8 exact** |
+| Workload | Description | Baseline (`81102180`) | Prior (`d656ef98`) | Current (`4114ef32` Cycles) | Current (`4114ef32` Wall) | Insns | Parity |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`sha256`** | Pure-Rust SHA-256 over 435 KB × 200 | 1.222× | 0.959× | **0.940×** *(6.0% faster)* | **0.940×** | 1.011× | exact |
+| **`tiny_skia_2d`** | 512×512 anti-aliased Bezier fill + stroke × 150 | 4.360× | 1.181× | **0.949×** *(5.1% faster; 4.6× speedup!)* | **0.949×** | **0.977×** | exact |
+| **`serde_json`** | Parse & re-serialize `syn.json` (~100 KB) × 120 | 1.188× | 1.199× | **0.994×** *(faster)* | **0.978×** | **1.000×** | exact |
+| **`hashbrown_100k`** | 100k inserts + 100k lookups × 8 | 1.136× | 1.189× | **0.988×** *(faster)* | **0.994×** | 1.085× | exact |
+| **`regex_search`** | 4 regexes over 435 KB `lower.rs` × 15 | 1.405× | 1.277× | **1.078×** | **1.086×** | 1.132× | exact |
+| **`flate2_deflate`** | Pure-Rust DEFLATE compress + decompress 435 KB × 15 | 1.315× | 1.202× | **1.092×** | **1.080×** | 1.156× | exact |
+| **`syn_parse`** | Parse all of `syn/src/*.rs` (~50 kLOC) × 4 | 1.064× | 1.283× | **1.134×** | **1.125×** | 1.176× | exact |
+| **`toml_roundtrip`** | Parse & serialize `Cargo.lock` × 60 | 1.318× | 1.301× | **1.272×** | **1.277×** | 1.276× | exact |
+| **Geomean (all 8 apps)** | **4 of 8 apps faster than LLVM** | 1.441× | 1.194× | **1.051×** | **1.049×** | **1.097×** | **8/8 exact** |
+
+#### Windows x86-64 MSVC (`desktop-e1abthn`, Core i7-12700K Alder Lake, 10-trial interleaved A/B)
+- Inline SHA-NI cut Alder Lake `sha256` from **`8.627×` → `1.005×`** (8.6× speedup); Win64 regalloc env ordering + SLP `f32x4 -> u16x8` `packusdw` narrowing cut `hashbrown_100k` to **`0.993×`** and `tiny_skia_2d` from **`1.456×` → `1.08×–1.11×`**.
+- **8-app Windows geomean**: **`1.056×`** on `1c7dc6b9` (`hashbrown_100k` `0.993×`, `serde_json` `0.998×`, `sha256` `1.005×`, `syn_parse` `1.031×`, `regex_search` `1.077×`, `flate2_deflate` `1.099×`, `tiny_skia_2d` `1.110×`, `toml_roundtrip` `1.146×`), with `4114ef32` (`w8` x64 `packusdw`/`narrowand`/`memshift`/`ctz_nonzero`) shaving another `−0.5%` overall (`tiny_skia_2d` `−2.9%`, `serde_json` `−3.3%`, `flate2_deflate` `−0.8%`), 8/8 bit-exact.
+- Also fixed two subtle correctness bugs exposed during the sprint: Win64 `CallConv::Tail` 256-bit wide-vector clobbers (`xmm6..15`, fixing Windows `simd_tf -O0` parity) and `pliron-ir-opt` `callgvn` speculation of throwing calls (fixing `ArrayVec` under `-Zcross-crate-inline-threshold=always`).
 
 ---
 
