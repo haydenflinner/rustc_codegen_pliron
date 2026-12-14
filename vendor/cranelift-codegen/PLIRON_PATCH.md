@@ -4467,7 +4467,8 @@ entries and is not in this bug class.
     function the compile path's egraph skips: symbol, instruction count, how
     many wide values the layout holds and the first one with its opcode.
 183. An address parameter goes back into the addressing mode
-    (`PLIRON_X64_ADDRPARAM=1|2`, x86-64, opt-in, 2026-12-14;
+    (`PLIRON_X64_ADDRPARAM`, x86-64; default `1` for an x86-64 build since
+    2026-12-14 through `pliron_x64_target`, `=0` off, `=2` opt-in;
     `src/context.rs` `Context::x64_addr_param`, called on the compile path
     after `x64_mul_hilo`). The pipeline's `paramsink` moves a block
     parameter's pure use chain onto the incoming edges, where an edge that
@@ -4542,3 +4543,14 @@ entries and is not in this bug class.
     off one scaled `lea` in the loop and a plain load, on none and a scaled
     load). Linux gate with the knob set: the five failures of the plain
     tree and no other.
+
+    The default flip, checked: on both hosts the default build is
+    byte-identical to the one built with `=1` before it and `=0` to the
+    build before the pass (Windows: 24 bytes, the PE timestamp); 8/8
+    results equal; the parity tests; the Linux gate (the same five rows)
+    and the Windows gate subset (`unit,simd_tf,memfastcmp,rusttailcc,
+    sibcall,rafuzz,closurehint,inlinelean`: passed). One more Windows
+    table, `=0` -> default: flate2_deflate 1.061x -> 1.008x, geomean
+    0.997x -> 1.001x with hashbrown_100k reading 0.965x -> 1.042x (its
+    hashing is seeded by addresses; it has read 0.96x..1.11x for one
+    binary today).

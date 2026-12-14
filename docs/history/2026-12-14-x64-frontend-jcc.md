@@ -276,7 +276,7 @@ Dropping pad and jump (`=1`) lowers every instruction count (regex_search
 cycles on the i7-7700, three runs agreeing; running the pad (`=0`) is
 worse still (hashbrown 1.25x). The default stays.
 
-## `PLIRON_X64_ADDRPARAM=1` (opt-in): what the Windows flate2 gap is
+## `PLIRON_X64_ADDRPARAM=1`: what the Windows flate2 gap is
 
 With `LOOPTRIM=2` our probe loop in `compress_inner` and LLVM's differ in
 one thing: LLVM's header loads `movzwl (%r8,%r13,2)`, ours computes that
@@ -313,10 +313,14 @@ that on x86-64:
 
 ### The calls, logged
 
-- Opt-in in its first commit, as every new transform. The measurements
-  argue for an x86-64 default: one workload gains on both hosts, no
-  instruction count rises, and the Windows rows that move without it
-  move the same way between two tables of one binary.
+- Opt-in in its first commit, as every new transform, and the x86-64
+  default in the next: one workload gains on both hosts (flate2_deflate,
+  the largest gap left on Windows), no instruction count rises, and the
+  Windows rows that move with it move as much between two tables of one
+  binary. What speaks against: serde_json's median is higher with the knob
+  in two of the four Windows tables (0.990x -> 1.010x, 0.979x -> 0.997x)
+  and lower in one (1.019x -> 1.009x), with none of its functions changed
+  on Linux; taken as noise of a 23 ms run and logged here.
 - The first version of the pass also rewrote parameters whose edge sums
   had other uses. Windows showed regex_search 1.2..1.7% slower with it in
   three tables while Linux counted 0.4% fewer instructions there: the

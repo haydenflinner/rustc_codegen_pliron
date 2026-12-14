@@ -344,9 +344,9 @@ impl Context {
         Ok(())
     }
 
-    /// PLIRON (`PLIRON_X64_ADDRPARAM=1|2`, opt-in, x86-64): what `paramsink`
-    /// moved onto the edges goes back into the block when nothing was gained
-    /// by moving it.
+    /// PLIRON (`PLIRON_X64_ADDRPARAM`, x86-64, default `1` since 2026-12-14,
+    /// `=0` off, `=2` opt-in): what `paramsink` moved onto the edges goes back
+    /// into the block when nothing was gained by moving it.
     ///
     /// The pipeline's `paramsink` moves a parameter's pure use chain onto the
     /// incoming edges, where an edge that passes a constant folds it. When
@@ -381,9 +381,10 @@ impl Context {
         use crate::{FxHashMap, FxHashSet};
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_X64_ADDRPARAM").as_deref() {
+            Ok("0") => 0,
             Ok("1") => 1,
             Ok("2") => 2,
-            _ => 0,
+            _ => crate::pliron_x64_target() as u8,
         });
         if mode == 0 {
             return;
@@ -465,7 +466,13 @@ impl Context {
             .iter()
             .filter(|(b, e)| e.is_some() && Some(**b) != entry)
             .map(|(&b, _)| b)
-            .filter(|&b| self.func.dfg.block_params(b).iter().any(|&p| local(&passed, &use_block, p, b)))
+            .filter(|&b| {
+                self.func.dfg.block_params(b).iter().any(|&p| {
+                    let ty = self.func.dfg.value_type(p);
+                    local(&passed, &use_block, p, b)
+                        && ((ty == types::I64 && !nonaddr.contains(&p)) || (mode >= 2 && ty == types::I8))
+                })
+            })
             .collect();
         if blocks.is_empty() {
             return;

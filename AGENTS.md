@@ -1672,8 +1672,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   shortens four tests there; `MULHILO` alone, without the egraph, made the
   function 3.2% longer). Cycles within placement noise on both hosts.
   Test `mul_hilo_and_mask_zx`.
-- `PLIRON_X64_ADDRPARAM=1|2` (vendored Cranelift, x86-64, opt-in,
-  2026-12-14) — a block parameter that is only the address of loads and
+- `PLIRON_X64_ADDRPARAM` (vendored Cranelift; default `1` for an x86-64
+  build since 2026-12-14, `=0` off, `=2` opt-in; the pass runs for an
+  x86-64 ISA only) — a block parameter that is only the address of loads and
   stores in its block, and that every incoming edge computes as `base +
   index` for nothing else, carries `index` instead; the block rebuilds the
   sum and the access folds it as `(base, index, scale)`

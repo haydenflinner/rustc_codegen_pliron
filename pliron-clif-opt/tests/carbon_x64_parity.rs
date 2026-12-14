@@ -1948,11 +1948,12 @@ block2(v12: i64):
 
 #[test]
 fn addr_param_goes_back_into_the_addressing_mode() {
-    // `PLIRON_X64_ADDRPARAM=1` (opt-in). `paramsink` leaves a loop header
-    // whose parameter is `&table[pos]`, computed on every edge: an `lea` a
-    // trip, on the dependency chain of the load, for an address the load
-    // forms for nothing as `(table, pos, 2)` (miniz_oxide's hash-chain
-    // walk). With the knob the parameter is `pos` again.
+    // `PLIRON_X64_ADDRPARAM` (default `1` for x86-64, `=0` off). `paramsink`
+    // leaves a loop header whose parameter is `&table[pos]`, computed on
+    // every edge: an `lea` a trip, on the dependency chain of the load, for
+    // an address the load forms for nothing as `(table, pos, 2)`
+    // (miniz_oxide's hash-chain walk). With the knob the parameter is `pos`
+    // again.
     let Some(off) = run_child_test("addr_param_child", &[("PLIRON_X64_ADDRPARAM", "0")]) else {
         return;
     };
