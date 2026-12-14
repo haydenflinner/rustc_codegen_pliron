@@ -316,6 +316,9 @@ impl Context {
             if !is_windows {
                 self.shrink_split();
             }
+            if opt_level != OptLevel::None {
+                self.x64_mul_hilo();
+            }
         }
 
         // PLIRON: reorder pure insts so a shared operand's last use lands
@@ -335,6 +338,94 @@ impl Context {
         self.verify_if(isa)?;
 
         Ok(())
+    }
+
+    /// PLIRON (`PLIRON_X64_MULHILO=1`, x86-64, opt-in): one `mul` for both
+    /// halves of a 64x64 product.
+    ///
+    /// The pipeline splits a widening multiply into `imul a, b` (low half)
+    /// and `umulhi a, b` (high half), which is what aarch64 has instructions
+    /// for. On x86-64 `umulhi` is a one-operand `mul` whose low half in
+    /// `rax` is thrown away, and the `imul` computes it a second time
+    /// (foldhash's folded multiply, once per hashbrown lookup: `mov; mul;
+    /// imul; xor` where LLVM has `mul; xor`). When both are in one block
+    /// they become `isplit (imul.i128 (uextend a), (uextend b))` at the first
+    /// of the two, which the backend lowers to the single `mul` (`imul` for
+    /// `smulhi` and `sextend`). Runs after the egraph: a function holding an
+    /// `i128` skips it.
+    fn x64_mul_hilo(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{types, Inst, InstBuilder, InstructionData, Opcode, Value};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_X64_MULHILO").as_deref() == Ok("1")) {
+            return;
+        }
+        // Per operand pair: the first `imul`, `umulhi` and `smulhi` of the
+        // block with their positions.
+        let mut found: FxHashMap<(Value, Value), [Option<(u32, Inst)>; 3]> = FxHashMap::default();
+        let mut todo: Vec<(u32, Inst, Inst, Inst, bool, Value, Value)> = Vec::new();
+        let mut any = false;
+        let blocks: Vec<crate::ir::Block> = self.func.layout.blocks().collect();
+        for block in blocks {
+            found.clear();
+            todo.clear();
+            let mut pos = 0u32;
+            for inst in self.func.layout.block_insts(block) {
+                pos += 1;
+                let InstructionData::Binary { opcode, args } = self.func.dfg.insts[inst] else {
+                    continue;
+                };
+                let k = match opcode {
+                    Opcode::Imul => 0,
+                    Opcode::Umulhi => 1,
+                    Opcode::Smulhi => 2,
+                    _ => continue,
+                };
+                if self.func.dfg.ctrl_typevar(inst) != types::I64 {
+                    continue;
+                }
+                let a = self.func.dfg.resolve_aliases(args[0]);
+                let b = self.func.dfg.resolve_aliases(args[1]);
+                let e = found.entry(if a <= b { (a, b) } else { (b, a) }).or_default();
+                if e[k].is_none() {
+                    e[k] = Some((pos, inst));
+                }
+            }
+            for (&(a, b), e) in &found {
+                let Some((pl, lo)) = e[0] else { continue };
+                let (ph, hi, signed) = match (e[1], e[2]) {
+                    (Some((p, i)), _) => (p, i, false),
+                    (None, Some((p, i))) => (p, i, true),
+                    (None, None) => continue,
+                };
+                todo.push((pl.min(ph), if pl < ph { lo } else { hi }, lo, hi, signed, a, b));
+            }
+            todo.sort_unstable_by_key(|t| t.0);
+            for &(_, first, lo, hi, signed, a, b) in &todo {
+                let old_lo = self.func.dfg.first_result(lo);
+                let old_hi = self.func.dfg.first_result(hi);
+                let mut cur = FuncCursor::new(&mut self.func).at_inst(first);
+                cur.use_srcloc(first);
+                let (xa, xb) = if signed {
+                    (cur.ins().sextend(types::I128, a), cur.ins().sextend(types::I128, b))
+                } else {
+                    (cur.ins().uextend(types::I128, a), cur.ins().uextend(types::I128, b))
+                };
+                let wide = cur.ins().imul(xa, xb);
+                let (new_lo, new_hi) = cur.ins().isplit(wide);
+                for (inst, old, new) in [(lo, old_lo, new_lo), (hi, old_hi, new_hi)] {
+                    self.func.layout.remove_inst(inst);
+                    self.func.dfg.detach_inst_results(inst);
+                    self.func.dfg.change_to_alias(old, new);
+                }
+                any = true;
+            }
+        }
+        if any {
+            self.func.dfg.resolve_all_aliases();
+        }
     }
 
     /// PLIRON: "last-use" scheduling.
@@ -8073,9 +8164,31 @@ impl Context {
     /// ≤64), so a >64-bit scalar or >64-lane vector anywhere in the
     /// function panics the whole pass. rustc emits i128 routinely.
     pub fn egraph_safe(&self) -> bool {
-        self.func.dfg.values().all(|v| {
+        let ok = |v: crate::ir::Value| {
             let ty = self.func.dfg.value_type(v);
             (ty.is_vector() || ty.bits() <= 64) && ty.lane_count() <= 64
+        };
+        if self.func.dfg.values().all(ok) {
+            return true;
+        }
+        // PLIRON (`PLIRON_EGSAFE_LIVE=1`, opt-in): the value table keeps the
+        // results of instructions that left the layout. A function whose
+        // `i128` multiply `wide128` split into word halves still has the old
+        // `i128` values there, failed the test above, and went without any
+        // egraph step, the pipeline's and the compile path's (every caller
+        // of foldhash: hashbrown's probe loops kept duplicate `bitcast`s and
+        // constants no GVN had seen). The egraph visits block parameters and
+        // the instructions of the layout only, so only those count.
+        static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*LIVE.get_or_init(|| std::env::var("PLIRON_EGSAFE_LIVE").as_deref() == Ok("1")) {
+            return false;
+        }
+        self.func.layout.blocks().all(|b| {
+            self.func.dfg.block_params(b).iter().all(|&v| ok(v))
+                && self.func.layout.block_insts(b).all(|i| {
+                    self.func.dfg.inst_results(i).iter().all(|&v| ok(v))
+                        && self.func.dfg.inst_values(i).all(|v| ok(self.func.dfg.resolve_aliases(v)))
+                })
         })
     }
 

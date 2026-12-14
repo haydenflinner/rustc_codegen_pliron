@@ -1924,6 +1924,14 @@
       (if-let true (pliron_x64_zextload))
       true)
 (rule (value32_zeros_upper32 (uload32 _ _ _ _)) true)
+;; PLIRON (`PLIRON_MASKZX=1`, opt-in): every `vhigh_bits` lowering leaves a
+;; clean 64-bit register (`pmovmskb`/`movmskps`/`movmskpd` write a 32-bit
+;; destination; the 16-bit-lane forms finish with `shr`/`and`/`or`).
+(decl pure pliron_x64_maskzx () bool)
+(extern constructor pliron_x64_maskzx pliron_x64_maskzx)
+(rule (value32_zeros_upper32 (vhigh_bits _ _))
+      (if-let true (pliron_x64_maskzx))
+      true)
 (rule -1 (value32_zeros_upper32 _) false)
 
 ;;;; Helpers for Working SSE tidbits ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

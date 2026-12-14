@@ -395,6 +395,11 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         if sh > 0 && sh < 64 { 1u64 << sh } else { 0 }
     }
 
+    fn pliron_maskzx_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_MASKZX").as_deref() == Ok("1"))
+    }
+
     fn pliron_mincmp_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_MINCMP").as_deref() != Ok("0"))

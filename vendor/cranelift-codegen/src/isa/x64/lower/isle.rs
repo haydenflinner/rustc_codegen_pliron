@@ -551,6 +551,14 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         std::env::var_os("PLIRON_X64_ZEXTLOAD").is_none_or(|v| v != "0")
     }
 
+    /// PLIRON (`PLIRON_MASKZX=1`, opt-in): `uextend.i64` of a `vhigh_bits`
+    /// needs no `movl`.
+    #[inline]
+    fn pliron_x64_maskzx(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_MASKZX").as_deref() == Ok("1"))
+    }
+
     /// PLIRON (`PLIRON_X64_PACKUSDW`, default on, `=0` disables): use the
     /// one-instruction SSE4.1 `packusdw` narrowing for clamped f32x4 pairs.
     #[inline]

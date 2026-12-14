@@ -1980,3 +1980,203 @@ fn jcc_align_keeps_branches_off_32_byte_boundaries() {
     assert!(units0 >= 40, "{units0} branch units decoded");
     assert!(straddles0 > 0, "no branch straddles without the knob: the test checks nothing");
 }
+
+/// Runs one `#[ignore]`d test of this binary in a child process with `envs`
+/// set and returns its stdout: the backend reads a knob once per process.
+/// `None` when the runner is not the libtest binary (the JIT test loop).
+fn run_child_test(name: &str, envs: &[(&str, &str)]) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    if !exe.file_name()?.to_string_lossy().starts_with("carbon_x64_parity") {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "child test {name} failed:\n{}", String::from_utf8_lossy(&out.stdout));
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The number after `key` in a child test's output.
+fn child_count(text: &str, key: &str) -> usize {
+    let rest = &text[text.find(key).unwrap_or_else(|| panic!("no {key} in:\n{text}")) + key.len()..];
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().unwrap()
+}
+
+/// Compiles the shapes of `mul_hilo_and_mask_zx` and prints instruction
+/// counts from their listings.
+#[test]
+#[ignore]
+fn mul_hilo_mask_zx_child() {
+    let triple = "x86_64-unknown-linux-gnu";
+    let lines = |asm: &str, pat: &str| asm.lines().filter(|l| l.contains(pat)).count();
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %fold(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = imul v0, v1
+    v3 = umulhi v1, v0
+    v4 = bxor v2, v3
+    return v4
+}",
+    );
+    println!("UMUL={}", lines(&asm, "mul"));
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %sfold(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = smulhi v0, v1
+    v3 = imul v0, v1
+    v4 = bxor v2, v3
+    return v4
+}",
+    );
+    println!("SMUL={}", lines(&asm, "mul"));
+    // Not fused: the two multiplies have different operands.
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %other(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = imul v0, v1
+    v4 = umulhi v0, v2
+    v5 = bxor v3, v4
+    return v5
+}",
+    );
+    println!("OTHERMUL={}", lines(&asm, "mul"));
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %mask(i8x16, i8x16) -> i64 system_v {
+block0(v0: i8x16, v1: i8x16):
+    v2 = icmp eq v0, v1
+    v3 = vhigh_bits.i32 v2
+    v4 = ireduce.i16 v3
+    v5 = uextend.i64 v4
+    return v5
+}",
+    );
+    println!("MASKEXT={} MASKMOVS={}", lines(&asm, "movz"), lines(&asm, "mov"));
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %maskne(i8x16, i8x16) -> i8 system_v {
+block0(v0: i8x16, v1: i8x16):
+    v2 = icmp eq v0, v1
+    v3 = vhigh_bits.i32 v2
+    v4 = ireduce.i16 v3
+    v5 = iconst.i16 0
+    v6 = icmp ne v4, v5
+    return v6
+}",
+    );
+    println!("MASKTESTW={} MASKTESTL={}", lines(&asm, "testw"), lines(&asm, "testl"));
+    // An `i16x8` mask reduced to `i8` loses nothing either, but only the
+    // 16-bit narrowing of a 16-lane mask is matched: this one keeps its
+    // extension.
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %mask4(i32x4, i32x4) -> i64 system_v {
+block0(v0: i32x4, v1: i32x4):
+    v2 = icmp eq v0, v1
+    v3 = vhigh_bits.i32 v2
+    v4 = ireduce.i8 v3
+    v5 = uextend.i64 v4
+    return v5
+}",
+    );
+    println!("MASK4EXT={}", lines(&asm, "movz"));
+}
+
+#[test]
+fn mul_hilo_and_mask_zx() {
+    // `PLIRON_X64_MULHILO=1`: `imul a, b` and `umulhi a, b` (or `smulhi`) of
+    // one block are one widening `mul` (foldhash's folded multiply was `mul`
+    // for the high half plus `imul` for the low one).
+    // `PLIRON_MASKZX=1`: the `i32` mask of a 16-lane vector narrowed to `i16`
+    // is widened again without an instruction and compared at 32 bits
+    // (hashbrown's group mask: `pmovmskb; movzwl` on every probe).
+    let Some(off) = run_child_test("mul_hilo_mask_zx_child", &[("PLIRON_X64_MULHILO", "0"), ("PLIRON_MASKZX", "0")])
+    else {
+        return;
+    };
+    let on = run_child_test("mul_hilo_mask_zx_child", &[("PLIRON_X64_MULHILO", "1"), ("PLIRON_MASKZX", "1")]).unwrap();
+    assert_eq!(child_count(&off, "UMUL="), 2, "{off}");
+    assert_eq!(child_count(&on, "UMUL="), 1, "{on}");
+    assert_eq!(child_count(&off, "SMUL="), 2, "{off}");
+    assert_eq!(child_count(&on, "SMUL="), 1, "{on}");
+    assert_eq!(child_count(&on, "OTHERMUL="), 2, "{on}");
+    assert_eq!(child_count(&off, "MASKEXT="), 1, "{off}");
+    assert_eq!(child_count(&on, "MASKEXT="), 0, "{on}");
+    assert_eq!(child_count(&off, "MASKTESTW="), 1, "{off}");
+    assert_eq!((child_count(&on, "MASKTESTW="), child_count(&on, "MASKTESTL=")), (0, 1), "{on}");
+    assert_eq!(child_count(&on, "MASK4EXT="), 1, "{on}");
+}
+
+/// A function whose only `i128` value belongs to an instruction that has left
+/// the layout (what `wide128` leaves of a split multiply), compiled; prints
+/// how many times the duplicated sum is computed.
+#[test]
+#[ignore]
+fn egraph_safe_live_child() {
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let build = |clif: &str| -> Context {
+        let f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
+        let mut ctx = Context::for_function(f);
+        ctx.set_disasm(true);
+        ctx
+    };
+    let dead_wide = "function %f(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = uextend.i128 v0
+    v3 = iadd v0, v1
+    v4 = iadd v0, v1
+    v5 = imul v3, v4
+    return v5
+}";
+    let mut ctx = build(dead_wide);
+    let wide = ctx
+        .func
+        .layout
+        .block_insts(ctx.func.layout.entry_block().unwrap())
+        .find(|&i| ctx.func.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Uextend)
+        .unwrap();
+    ctx.func.layout.remove_inst(wide);
+    println!("DEADWIDE_SAFE={}", u8::from(ctx.egraph_safe()));
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let asm = ctx.compiled_code().unwrap().vcode.clone().unwrap();
+    println!("DEADWIDE_SUMS={}", asm.lines().filter(|l| l.contains("lea") || l.contains("add")).count());
+    // The same value still in the layout: not safe, whatever the knob says.
+    let ctx = build(dead_wide);
+    println!("LIVEWIDE_SAFE={}", u8::from(ctx.egraph_safe()));
+    // A live `i128` block parameter with no instruction producing one.
+    let ctx = build(
+        "function %g(i64, i128) -> i64 system_v {
+block0(v0: i64, v1: i128):
+    return v0
+}",
+    );
+    println!("PARAMWIDE_SAFE={}", u8::from(ctx.egraph_safe()));
+}
+
+#[test]
+fn egraph_safe_counts_only_values_in_the_layout() {
+    // `PLIRON_EGSAFE_LIVE=1`: an `i128` value whose instruction left the
+    // layout no longer keeps the whole function away from the egraph (every
+    // function that inlined foldhash's folded multiply: hashbrown's probe
+    // loops went without GVN). A wide value still in the layout, or a wide
+    // block parameter, keeps it away as before.
+    let Some(off) = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "0")]) else {
+        return;
+    };
+    let on = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "1")]).unwrap();
+    assert_eq!((child_count(&off, "DEADWIDE_SAFE="), child_count(&off, "DEADWIDE_SUMS=")), (0, 2), "{off}");
+    assert_eq!((child_count(&on, "DEADWIDE_SAFE="), child_count(&on, "DEADWIDE_SUMS=")), (1, 1), "{on}");
+    assert_eq!((child_count(&on, "LIVEWIDE_SAFE="), child_count(&on, "PARAMWIDE_SAFE=")), (0, 0), "{on}");
+}

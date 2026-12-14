@@ -1615,6 +1615,26 @@ time, memory, code size, stack frames) in ~20 min and writes
   CPU family, costs `.text` +2.6% and executed NOPs elsewhere, and LLVM
   leaves the same option off (`docs/history/2026-12-14-x64-frontend-jcc.md`).
   Test `jcc_align_keeps_branches_off_32_byte_boundaries`.
+- `PLIRON_EGSAFE_LIVE=1` (vendored Cranelift, opt-in, 2026-12-14) —
+  `Context::egraph_safe` fails a function only for a value wider than 64
+  bits that is still in the layout (block parameters, results and operands
+  of instructions), not for one whose instruction was removed. Without it a
+  function whose `i128` multiply `wide128` split keeps the dead `i128`
+  values in its value table and gets **no egraph step at all**, pipeline or
+  compile path: every function that inlined foldhash (hashbrown lookups and
+  inserts). Linux appbench exact instructions against LLVM: hashbrown_100k
+  1.0829x -> 1.0528x, syn_parse 1.0703x -> 1.0671x, the other six
+  unchanged; 12 functions differ. Not measured on aarch64 or wasm, where
+  the same skip happens. Test `egraph_safe_counts_only_values_in_the_layout`.
+- `PLIRON_MASKZX=1` (vendored egraph and x64 lowering, opt-in, 2026-12-14)
+  — `vhigh_bits.i32` of a 128-bit vector narrowed to `i16` is widened and
+  compared without an instruction (hashbrown's `u16` group mask: `pmovmskb;
+  movzwl`). With `EGSAFE_LIVE`: hashbrown_100k 1.0528x -> 1.0417x.
+  `PLIRON_X64_MULHILO=1` (vendored, x86-64, opt-in) — `imul a, b` and
+  `umulhi a, b` of one block are one widening `mul` (foldhash's folded
+  multiply): with the two above hashbrown_100k 1.0417x -> 1.0079x; alone
+  +3.2% (regalloc fallout in the unoptimized function). Test
+  `mul_hilo_and_mask_zx`.
 - `CLIF_CHECK_FP=0`, `CLIF_CHECK_OPT=speed_and_size` (`clif-check`) — replay
   with the backend's flags for a target that omits frame pointers. Without
   `CLIF_CHECK_FP=0` an x86-64 Linux function is allocated with one register

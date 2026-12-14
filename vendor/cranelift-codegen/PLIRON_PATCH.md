@@ -4380,3 +4380,50 @@ entries and is not in this bug class.
     `pliron-clif-opt/tests/carbon_x64_parity.rs` (a child process per knob
     setting: 8 of 40 compare-and-branch pairs on a boundary without it, none
     with it).
+
+178. `egraph_safe` counts only what the layout holds (`PLIRON_EGSAFE_LIVE=1`,
+    opt-in, 2026-12-14; `src/context.rs`). The test that keeps functions with
+    a value wider than 64 bits away from the egraph (#19: the ISLE prelude's
+    masks are `u64`) walked the whole value table, which keeps the results of
+    instructions that have left the layout. A function whose `i128` multiply
+    `wide128` split into `imul` + `umulhi` therefore still failed it and got
+    no egraph step at all, neither the pipeline's nor the compile path's:
+    every function that inlined foldhash's folded multiply, i.e. every
+    hashbrown lookup and insert. `bench_hashbrown` reached lowering with the
+    same `bitcast` in two blocks and four copies of the constant 0. With the
+    knob a failing table is followed by a walk over block parameters and the
+    results and operands of the instructions in the layout (what the egraph
+    visits); a wide value there still fails. Found while checking why #179's
+    rule did not fire in the function it was written for.
+    Linux appbench, exact instructions against LLVM (min of 9):
+    hashbrown_100k 1.0829x -> 1.0528x, syn_parse 1.0703x -> 1.0671x, the other
+    six unchanged to four digits; 12 functions differ in the binary. Test
+    `egraph_safe_counts_only_values_in_the_layout`.
+
+179. A 16-lane mask needs no zero-extension (`PLIRON_MASKZX=1`, opt-in,
+    2026-12-14; `src/opts/pliron.isle`, `src/opts.rs`,
+    `src/isa/x64/inst.isle`, `src/isa/x64/lower/isle.rs`). `vhigh_bits.i32`
+    of a 128-bit vector has no bit above 15. stdarch's `_mm_movemask_epi8`
+    returns `i32`, hashbrown keeps the group mask as `u16`, and each probe
+    widened it again: `pmovmskb; movzwl; test` and `test %di, %di`. Egraph
+    rules: `uextend.i32 (ireduce.i16 m)` is `m`, `uextend.i64 (ireduce.i16
+    m)` is `uextend.i64 m`, and `eq`/`ne` of `ireduce.i16 m` with a constant
+    compares `m` at 32 bits. x64 lowering: `vhigh_bits` joins
+    `value32_zeros_upper32` (every form writes a clean 64-bit register), so
+    `uextend.i64` of it emits nothing. No effect without #178 in the function
+    it was written for (the egraph never saw it); with it hashbrown_100k
+    1.0528x -> 1.0417x instructions.
+
+180. One `mul` for both halves of a product (`PLIRON_X64_MULHILO=1`, x86-64,
+    opt-in, 2026-12-14; `src/context.rs`, `x64_mul_hilo`). `umulhi a, b` is a
+    one-operand `mul` whose low half in `rax` is discarded, and the `imul a,
+    b` next to it computes that half again (foldhash: `mov; mul; imul; xor`,
+    LLVM `mul; xor`). After the compile path's egraph, an `imul` and a
+    `umulhi` (or `smulhi`) of the same `i64` operands in one block become
+    `isplit (imul.i128 (uextend a), (uextend b))` at the first of the two,
+    which rule 5 of `imul.i128` lowers to the single `mul`/`imul`. With #178
+    and #179: hashbrown_100k 1.0417x -> 1.0079x instructions (1.0829x before
+    the three). Alone it made the same function 3.2% longer: without the
+    egraph the function sits at the register limit, and the low half now
+    live in `rax` moved three spills into its loops. Test
+    `mul_hilo_and_mask_zx` (both knobs).
