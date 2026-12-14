@@ -1103,8 +1103,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_SROA_FRAGCOPY=<k>` (default 8, `0` off: whole-copied
   aggregates cut into sub-word pieces stay whole) — off switches for
   what is default on. Opt-in: `PLIRON_INLINE_LEAN=<k>` (wrapper
-  callees pass the inline score; 32 measured, pulldown-cmark +0.21M
-  open), `PLIRON_VTRUNC_UZP=1` (aarch64 lane narrowing as `uzp1`; fails
+  callees pass the inline score; aarch64 held-out: 32 measured,
+  pulldown-cmark +0.21M open; x86-64 has a default since 2026-12-14,
+  `PLIRON_INLINE_LEAN_X64`), `PLIRON_VTRUNC_UZP=1` (aarch64 lane narrowing as `uzp1`; fails
   the `simdshift` stanza when on), `PLIRON_PADJUMP=<n>` (vendored Cranelift: jump over alignment
   pads of `n`+ instructions; unmeasured).
 - `PLIRON_LICM_GTE` (default on everywhere since 2026-11-17, PARITY
@@ -1522,6 +1523,36 @@ time, memory, code size, stack frames) in ~20 min and writes
   default): a callee whose symbol contains the substring scores as free
   at every site, so "what would inlining X buy" is one build; the
   structural rules (recursion, EH, growth caps) still apply.
+- `PLIRON_INLINE_LEAN_X64` (default `32` since 2026-12-14, x86-64 only;
+  `PLIRON_INLINE_LEAN=<k>` overrides it on every target, `=0` off) and
+  `PLIRON_INLINE_LEAN_DISC` (default on, `=0` off). A callee of at most
+  `k` lean ops and one call (`inline_cost::lean_cost`) passes the inline
+  score whatever its raw count, and its caller is scored as if the call
+  were still there (`State::lean_discount`): std's drop glue for
+  `RawVec`, `Vec`, `String` and the enums around them, 63 raw ops for
+  `if cap != 0 { __rust_dealloc(ptr, cap, 1) }`. `LEAN_DISC` keeps such a
+  wrapper as lean as it was once it has absorbed one: its lean size is
+  taken less what the wrappers inlined into it added, and the test also
+  runs for a callee that passes the plain score. Without it a wrapper's
+  standing depended on what went *into* it (toml_edit's
+  `drop_glue::<RawString>` cost its caller nothing at 8 lean ops, and 12
+  ops once the `String` glue was inside), and three levels up
+  `Value::decorated` went from `cost=355` to `387` against `t=360`: at 24
+  and up toml_roundtrip lost what 20 won. Linux x86-64, 8-app bench, exact
+  instructions against `PLIRON_INLINE_LEAN=0`: syn_parse -1.87% (1.070x
+  -> 1.051x LLVM), toml_roundtrip -0.71% (1.097x -> 1.089x), serde_json
+  -0.55%, the other five within 0.02% and none up; `.text` +23.1 KB
+  (+0.7%). `LEAN=20` without `LEAN_DISC`: syn -0.68%, toml -0.29%, `.text`
+  -10.6 KB. Cycles follow for syn and toml (-2.3% each with `SPECREF`);
+  the 8-app cycle geomean does not, regex_search moves 3 to 6% with its
+  address at an unchanged instruction count.
+  The `_X64` scope records where it was measured, not a property of the
+  architecture. `PLIRON_TRACE=pliron::inline=debug` prints each site's
+  `lean=` and a callee's `lean discount`. Tests
+  `inline_lean_disc_keeps_a_wrapper_lean_after_it_absorbs_one`,
+  `inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 5".
 - `PLIRON_PARTINLINE_PEEK=1`, `PLIRON_DEADBACK=1`, `PLIRON_LICM_EXTCAP=1`,
   `PLIRON_INLINE_SPECLEAF=3` (opt-in, 2026-12-14, measured, no default;
   `docs/history/2026-12-14-wave4-specref.md`): `partinline` also extracts

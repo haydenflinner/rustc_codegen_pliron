@@ -38,6 +38,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: Wave 5, `PLIRON_INLINE_LEAN_DISC`: the lean-wrapper test
+    // of `PLIRON_INLINE_LEAN` takes a callee's lean size less what the lean
+    // wrappers inlined into it added, and applies to a callee that passes
+    // the plain score too. Inert without a lean threshold (the x86-64
+    // default is `PLIRON_INLINE_LEAN_X64` in `DEFAULT_VALUES`, with the
+    // numbers of the pair).
+    "PLIRON_INLINE_LEAN_DISC",
     // 2026-12-14: Wave 4, `PLIRON_INLINE_SPECREF`: the inliner sizes a callee
     // with the constant bytes a call site passes *by reference* (stores,
     // constant-length copies and immutable-global loads into the stack slot
@@ -1138,6 +1145,25 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // while the wasm kernel module stays byte-identical. `=0` off either
     // half; the FP gate alone does not waive anything.
     ("PLIRON_INLINE_LEANCOST", "2"),
+    // 2026-12-14: Wave 5, x86-64 only (`PLIRON_INLINE_LEAN` set to anything,
+    // `0` included, overrides it on every target). A callee of at most 32
+    // lean ops and one call (`inline_cost::lean_cost`: constant branches,
+    // slot traffic and dead compares taken out) passes the inline score
+    // whatever its raw count, and its caller is scored as if the call were
+    // still there: std's drop glue for `RawVec`, `Vec`, `String` and the
+    // enums around them. On with `PLIRON_INLINE_LEAN_DISC` (`DEFAULT_ON`),
+    // which keeps a wrapper as lean as it was once it has absorbed one;
+    // without it 24 and up lose toml_roundtrip what 20 wins. Linux x86-64
+    // PMU, 8-app bench, 8/8 checksums, against `PLIRON_INLINE_LEAN=0`:
+    // syn_parse 2458.56M -> 2412.65M instructions (-1.87%, 1.070x -> 1.051x
+    // LLVM), toml_roundtrip 1267.37M -> 1258.41M (-0.71%), serde_json
+    // 698.33M -> 694.48M (-0.55%), the other five within 0.02%, none up;
+    // `.text` +23,088 B (+0.7%). Windows wall time, main -> this with
+    // `PLIRON_INLINE_SPECREF` (31 interleaved trials, medians, 8/8
+    // checksums): syn_parse -1.4%, serde_json -1.7%, toml_roundtrip -1.8%,
+    // geomean against LLVM 1.026 -> 1.012.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 5".
+    ("PLIRON_INLINE_LEAN_X64", "32"),
     ("PLIRON_INLINE_LEANCOST_FP", "4"),
     // 2026-12-06: warm-leaf numeric constructors in wasm loops may use
     // the hot inline bonus while distinct-caller fan-in stays within 2x.

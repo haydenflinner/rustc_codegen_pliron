@@ -188,11 +188,199 @@ does not build).
 * `SPECREF_PCT=15` is fitted to this bench: 25 gives the same toml count
   for 6.6 KB more code, 50 another 3.0M instructions for 17 KB.
 
-## Next for toml_roundtrip (1.097x instructions)
+## Wave 5: lean wrappers on x86-64 (`PLIRON_INLINE_LEAN_X64=32`, `PLIRON_INLINE_LEAN_DISC`)
 
-Sampled, ours minus LLVM's, before this change: `take_till1<take_while<..>>`
-39.7M against 35M, `simple_key::{closure#1}` 13.7M (one site, n=4165, 50
-calls), `IndexMap::entry` + `insert_full` 17.8M, `TomlStringBuilder::new`
-38.0M against 28.9M, `cfree`/`malloc` +8.4M, `drop_glue::<RawVec<u8>>`
-5.8M, `drop_glue::<Decor>` 4.6M. `memmove` and `core::fmt::write` are
-already below LLVM's.
+main moved under this work (the x64 lane's waves 8 and 9, 7975a8c3); the
+numbers from here on are on that base. The same three builds as above read
+`toml_roundtrip` 1297.61M -> 1267.37M for `SPECREF` there.
+
+### Where the next gap was
+
+toml_roundtrip sampled against LLVM's build after `SPECREF` (1266.5M
+against 1153.6M): the parser +80.9M, drop glue +37.1M
+(`drop_glue::<RawVec<u8>>` 8.3M, `Decor` 7.9M, `ContextError` 5.3M),
+serializing +22.7M, `malloc`/`free` +20.4M, maps and hashing +16.9M; ours
+is ahead in `core::fmt` (-34.7M), libc's `mem*` (-25.4M) and the allocator
+shims (-20.6M). The inliner's remarks list `drop_glue::<RawVec<u8>>`
+refused at 5,534 sites with `n=63 calls=1 cost=83 t=64`; the function is
+seven instructions.
+
+### Knobs that already existed, on the 8 apps
+
+Exact instructions (M), one run each, before the rebase; `.text` in bytes:
+
+| build | .text | syn | serde | toml | regex |
+|---|---|---|---|---|---|
+| default (`SPECREF`) | 3,247,031 | 2458.50 | 698.46 | 1268.16 | 3633.74 |
+| `PLIRON_INLINE_LEAN=16` | 3,236,103 | 2448.06 | 698.46 | 1264.05 | 3633.74 |
+| `=20` (21, 22, 23: the same binary) | 3,236,295 | 2443.08 | 698.46 | 1264.03 | 3633.74 |
+| `=24` | 3,258,999 | 2435.87 | 695.94 | 1271.67 | 3633.50 |
+| `=32` | 3,257,063 | 2433.71 | 695.94 | 1268.86 | 3633.50 |
+| `PLIRON_INLINE_GLUET=90` | 3,268,711 | 2447.22 | 695.73 | 1272.59 | 3633.76 |
+| `PLIRON_INLINE_GLUET=128` | 3,290,999 | 2433.08 | 697.55 | 1274.34 | 3633.75 |
+| `PLIRON_INLINE_LEANCOST_FP=0` | 3,255,895 | 2450.62 | 698.46 | 1264.17 | 3881.14 |
+| `PLIRON_INLINE_PROBE` on the `RawVec<u8>` glue | 3,245,143 | 2461.37 | 698.68 | 1273.77 | 3633.76 |
+
+flate2, sha256 and tiny_skia do not move in any row. `LEANCOST_FP=0` costs
+regex 6.8%. `PLIRON_INLINE_SIMP` cannot be measured on this bench as built:
+`simplify_fn` returns at once in a unit with debug info, and the appbench
+profile keeps line tables (which is also why `PLIRON_DEADBACK` read "no
+change").
+
+Every row that inlines the `RawVec<u8>` glue (24 lean ops) wins syn and
+serde and loses toml. Forcing only that callee in (the probe) shows why it
+is not the glue itself: `drop_glue::<RawVec<u8>>` goes from 7.6M to 0 and
+`drop_glue::<String>` from 0.8M to 7.7M, `memmove` +5.8M, `Key::clone`
++4.7M, and `Value::decorated` appears as a function (3.9M).
+
+### What happened to `Value::decorated`
+
+`PLIRON_TRACE=pliron::inline=debug`, toml_edit, `LEAN=20` against `24`:
+
+    parse_keyval -> Value::decorated: n=175 calls=9 cost=355 t=360: accept     (20)
+    parse_keyval -> Value::decorated: n=207 calls=9 cost=387 t=360: reject     (24)
+
+The 32 ops come from three levels down. At 20, `drop_glue::<RawString>` is
+44 ops and four calls, over its threshold, lean at 8, so it goes into
+`drop_glue::<Option<RawString>>` as a lean wrapper and that function scores
+as before (9 ops). At 24 the `String` glue under it has become lean as
+well and is inside it; with that discount `drop_glue::<RawString>` scores
+13 ops and one call, `cost=24`, passes the plain test, is therefore not
+looked at as a wrapper, and its caller pays 12 ops for it:
+`Option<RawString>` 9 -> 21, `drop_glue::<Decor>` 51 -> 87,
+`Value::decorate` 78 -> 102, `Value::decorated` 175 -> 207. A wrapper's
+standing depended on what had been inlined into it.
+
+(The first guess was that a clone is bigger than its callee. It is not:
+across toml_edit every lean clone measured exactly the callee's count, 63
+or 158 ops. That knob never changed a binary and is not in the tree.)
+
+### `PLIRON_INLINE_LEAN_DISC`
+
+`State::lean_discount` carries two more counts per function: the lean ops
+and lean calls its inlined wrappers added beyond the calls they replaced.
+The leanness test takes a callee's `lean_cost` less those, and runs for a
+callee that passes the plain score too when it has such a discount. Exact
+instructions (M) on the rebased tree, one run each:
+
+| build | .text | syn | serde | toml | regex | tiny_skia |
+|---|---|---|---|---|---|---|
+| `LEAN=0` | 3,243,511 | 2458.56 | 698.33 | 1267.37 | 3585.76 | 205.90 |
+| `LEAN=20` | 3,232,903 | 2441.91 | 698.33 | 1263.69 | 3585.76 | 205.87 |
+| `LEAN=20` + `DISC` | 3,238,471 | 2413.28 | 698.33 | 1264.64 | 3585.76 | 205.87 |
+| `LEAN=24` | 3,255,495 | 2434.71 | 695.81 | 1271.27 | 3585.53 | 205.85 |
+| `LEAN=24` + `DISC` | 3,266,183 | 2413.24 | 694.48 | 1258.42 | 3585.57 | 205.85 |
+| `LEAN=32` | 3,253,687 | 2432.54 | 695.81 | 1268.45 | 3585.53 | 205.85 |
+| `LEAN=32` + `DISC` | 3,266,599 | 2412.68 | 694.48 | 1258.42 | 3585.57 | 205.85 |
+| `LEAN=48` + `DISC` | 3,266,999 | 2412.36 | 694.48 | 1258.42 | 3585.57 | 205.85 |
+
+32 with `DISC` is the default on x86-64: the whole `RawVec` glue family is
+in (the `u8` one sits exactly at 24), and nothing moves above it. The
+default is `PLIRON_INLINE_LEAN_X64`, read only when `PLIRON_INLINE_LEAN` is
+unset, because the aarch64 held-out programs have a measurement for 32
+only (without `DISC`), and pulldown-cmark lost there.
+
+### Final numbers, Linux
+
+`PLIRON_INLINE_SPECREF=0 PLIRON_INLINE_LEAN=0` (what main builds: the
+appbench binary is byte-identical to one built by the compiler without any
+of this code), `PLIRON_INLINE_LEAN=0`, and the default. Minimum of 15,
+8/8 checksums equal to LLVM's on every side; the machine was busy (load 7
+to 10).
+
+| workload | instructions (M): main -> `SPECREF` -> default | default / main | cycles, default / main | ours/LLVM instructions |
+|---|---|---|---|---|
+| syn_parse | 2458.28 -> 2458.56 -> 2412.65 | 0.9814 | 0.9775 | 1.0704 -> 1.0505 |
+| serde_json | 698.33 -> 698.33 -> 694.48 | 0.9945 | 1.0047 | 0.9954 -> 0.9899 |
+| toml_roundtrip | 1297.61 -> 1267.37 -> 1258.41 | 0.9698 | 0.9772 | 1.1227 -> 1.0888 |
+| regex_search | 3585.76 -> 3585.76 -> 3585.57 | 0.9999 | 1.0108 | 1.0377 |
+| flate2_deflate | 1358.61 -> 1358.61 -> 1358.61 | 1.0000 | 1.0011 | 1.0258 |
+| sha256 | 4823.07 -> 4823.07 -> 4823.07 | 1.0000 | 0.9995 | 1.0056 |
+| tiny_skia_2d | 205.89 -> 205.90 -> 205.85 | 0.9998 | 1.0031 | 0.8990 |
+| hashbrown_100k | 105.43 -> 105.25 -> 105.24 | 0.9982 | 1.0188 | 1.0846 |
+| geomean vs LLVM, instructions | 1.0284 -> 1.0252 -> 1.0211 | 0.9929 | | |
+| geomean vs LLVM, cycles | 1.0060 -> 1.0124 -> 1.0050 | | 0.9990 | |
+
+No workload executes more instructions. `.text` 3,251,719 -> 3,243,511 ->
+3,266,599 (+14,880 B over main, +0.46%). In cycles the two workloads whose
+code changed most are 2.3% faster each and the geomean keeps a tenth of a
+percent: regex_search (+1.1% here, +3.3% in the run before with `LEAN=20`,
++2.3% for `SPECREF` alone, on unchanged instruction counts) and
+hashbrown_100k (+1.9%; +4.4% for the `SPECREF`-only build whose hashbrown
+code is main's) pay it back in placement. See the `try_is_word_character`
+note above: the cycle geomean on this machine will not report an inliner
+change honestly until the x64 backend's alignment stops moving regex by 3
+to 6%.
+
+### Final numbers, Windows
+
+x86_64-pc-windows-msvc, wall time as a ratio to LLVM's, 31 interleaved
+trials of four binaries built by the final compiler, 8/8 checksums equal to
+LLVM's on every side:
+
+| workload (LLVM ms) | main | `SPECREF` only | `SPECREF` + `LEAN=20` | default |
+|---|---|---|---|---|
+| syn_parse (348) | 0.983 | 0.991 | 0.976 | 0.969 |
+| serde_json (24) | 0.948 | 0.945 | 0.950 | 0.932 |
+| toml_roundtrip (119) | 1.053 | 1.049 | 1.025 | 1.034 |
+| regex_search (186) | 1.018 | 1.018 | 0.985 | 0.983 |
+| flate2_deflate (170) | 1.067 | 1.063 | 1.059 | 1.062 |
+| sha256 (42) | 0.996 | 0.995 | 0.997 | 0.997 |
+| tiny_skia_2d (12) | 1.088 | 1.093 | 1.083 | 1.090 |
+| hashbrown_100k (13) | 1.059 | 1.012 | 1.015 | 1.038 |
+| geomean, medians | 1.026 | 1.020 | 1.010 | 1.012 |
+| geomean, minima | 1.040 | 1.046 | 1.031 | 1.030 |
+
+Medians. Against main the default is faster on syn (-1.4%), serde (-1.7%),
+toml (-1.8%), regex (-3.4%) and hashbrown (-2.0%), and within 0.5% on the
+other three. The three workloads under 25 ms move by 3 to 5% between
+binaries whose code for them is the same (hashbrown 1.059 and 1.012 in the
+first two columns), and so does regex_search between layouts, as on Linux:
+the regex column is not a code change. The run before the rebase
+(31 trials, `SPECREF` + `LEAN=20` against main) read geomean 1.028 ->
+1.021 in medians and 1.027 -> 1.010 in minima.
+
+### Checks (Wave 5, on 7975a8c3)
+
+* Linux, release: `cargo test -p pliron-ir-opt -p pliron-cfg` (117 lib
+  tests, 17 in `carbon_toml_syn`, 5 cfg), `cargo test -p pliron-clif-opt
+  --test carbon_toml_syn` (7), the `nopcopy` stanza: all pass.
+* Byte identity: the default build equals the `LEAN=32` + `DISC` row of the
+  sweep, and the build with both knobs off equals the one made before the
+  `DISC` code existed.
+* Windows `harness/gate.py` (debug, 155 jobs): 152 ok, unit tests
+  included; `nopcopy` passes again (72d30697). The three failures are
+  main's and were left alone as another lane's files:
+  `loopvec` and `poison:loopvec` ("no packed f64 emitted"; they fail on a
+  pure main build on Linux too), and `fuzzreg` seed 202817, an `attempt to
+  add with overflow` in the vendored `stack_slot_byte_fwd`
+  (`vendor/cranelift-codegen/src/context.rs:1452`, `tot_off + w` after a
+  `saturating_add`; a debug-build panic), which fails the same way with
+  `PLIRON_INLINE_SPECREF=0 PLIRON_INLINE_LEAN=0 PLIRON_INLINE_LEAN_DISC=0`.
+* Windows `harness/rafuzz.py quick`: passed (ra2 leg, 4 x 1,500 seeds; the
+  CLIF leg needs a release `clif-check` that lane tree does not build).
+
+## Iffy calls and what was not run (Wave 5)
+
+* `.text` grows 0.46% over main for the lean wrappers.
+* The cycle geomean on Linux moves by 0.1%, inside its placement noise; the
+  claim rests on instruction counts and on Windows wall time.
+* x86-64 only, by where it was measured. Not run: the held-out programs,
+  wasm, `harness/crates.py`, compile time.
+* `PLIRON_INLINE_LEAN_DISC` is on for every target but does nothing without
+  a lean threshold.
+
+## Next
+
+* syn_parse is 1.051x LLVM's instructions, toml_roundtrip 1.089x,
+  hashbrown_100k 1.085x, regex_search 1.038x, flate2_deflate 1.026x.
+* toml's parser is still the largest piece (+80.9M before this wave): `ws`
+  is a call from many sites (11.5M against LLVM's 1.8M),
+  `basic_string::{closure#0}` 16.6M, `simple_key::{closure#1}` 16.5M
+  (n=4165 at three sites), `value::{closure#1}` 8.7M + 6.9M nested,
+  `fold_repeat0_` 9.8M against 5.5M. Then `encode_formatted` 11.1M,
+  `TomlKeyBuilder::new` +5.1M, `TomlStringBuilder::new` +3.9M,
+  `IndexMap::entry` 12.7M and `Core::insert_full` 10.5M.
+* `PLIRON_INLINE_SIMP` needs a build without line tables to be measured
+  at all on this bench.
+* regex_search's and hashbrown_100k's placement sensitivity (x64 lane).
