@@ -724,6 +724,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     let wf_on = node_on
         || crate::env_is("PLIRON_WRITEFX", "1")
         || crate::env_is("PLIRON_SRCFWD_WFX", "1")
+        || crate::env_is("PLIRON_SRCFWD_CALLARG", "1")
         || TEST_WF_ON.with(|c| c.get());
     let mut node_retain: Vec<(u32, Value)> = Vec::new();
     let mut node_flow: Vec<(Value, Value)> = Vec::new();
