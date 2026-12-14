@@ -38,6 +38,29 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: pre-SROA/post-nocap `memcpyopt::run_srcfwd` forwarding of
+    // temporary fill-copies from local allocas (`PLIRON_SRCFWD_ALLOCA`,
+    // including write-side stores into the temp `PLIRON_SRCFWD_WSTORE`,
+    // `writefx` isolated-alloca readonly call touches `PLIRON_SRCFWD_WFX`,
+    // byte-range conflict precision `PLIRON_SRCFWD_RANGES`, and bounded
+    // aligned `nocap` readonly call-argument readers `PLIRON_SRCFWD_CALLARG`,
+    // paired with backward consumer->fill-copy stale `llvm.lifetime` marker
+    // cleanup) plus compact call-free leaf-loop (`<= 64` insts) invariant
+    // extending-load hoisting in CLIF LICM (`PLIRON_LICM_EXTLOAD`).
+    // Collapses `winnow`/`toml_edit`/`syn` combinator move chains before SROA:
+    // `.text` -77.9 KB (4,972,809 -> 4,894,945 B), `toml_roundtrip` -33.15M
+    // retired instructions (`CALLARG` alone -7.92M; 1.175x -> 1.146x insns),
+    // `syn_parse` -20.23M retired instructions (1.083x -> 1.074x insns),
+    // `hashbrown_100k` -6.78M insns (0.858x cycles), `flate2_deflate` -3.53M
+    // insns, `regex_search` -1.99M insns (0.983x cycles), 8-app Linux x86-64
+    // PMU geomean 0.997x cycles / 1.000x wall (5/8 apps faster than LLVM,
+    // 8/8 bit-exact). `=0` disables each knob independently.
+    "PLIRON_LICM_EXTLOAD",
+    "PLIRON_SRCFWD_ALLOCA",
+    "PLIRON_SRCFWD_WSTORE",
+    "PLIRON_SRCFWD_WFX",
+    "PLIRON_SRCFWD_RANGES",
+    "PLIRON_SRCFWD_CALLARG",
     // 2026-12-14: post-taildup/webmerge late VRP sweeps (`vrp_late`,
     // `vrp_late2`, folding newly constant `icmp`s and their same-block `brif`s
     // in one pass) plus range-inequality (`URange`) and multi-hop block-param
