@@ -1653,6 +1653,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   Test `inline_loopeng_leaf_exempts_a_call_free_looping_leaf_from_the_engine_guard`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 10".
+- `PLIRON_REPART_WHY=<symbol substring>` (with
+  `PLIRON_TRACE=pliron::stats`) — why the repartitioner did or did not
+  give a callee split from its callers a cut-edge copy: eligibility per
+  calling slot, and the dependency a batch died on.
+  `PLIRON_REPART_CUTCLOSURE=<stmts>` (measured, no default; unset: three
+  times `PLIRON_REPART_CUTCOPY`, at least 240) is the budget for the
+  bodies such a copy drags in. toml_edit's `ws` needs 312; at 360 syn_parse
+  and toml_roundtrip are -0.16% instructions each for `.text` +20.3 KB,
+  from 480 serde_json is +0.30%
+  (`docs/history/2026-12-14-wave4-specref.md`, "After Wave 10").
 - `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
   default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
   callee that passes the plain score and that only `fanin` would refuse:

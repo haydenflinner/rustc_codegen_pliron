@@ -1143,6 +1143,74 @@ all day).
 * Not run: Linux `test.sh`/gate, `harness/crates.py`, the held-out
   programs, wasm, aarch64 (the default is x86-64 only), compile time.
 
+### After Wave 10: three things measured and not landed
+
+**The two frame guards and proc-macro2's lexer.** The debug trace now
+names the guard (`guard=bigframe|loopeng`). Every single-call-site lexer
+helper is `single=true local=true` and is kept out by one of them:
+`token_stream -> leaf_token` and `-> doc_comment`, `literal_nocapture ->
+float / int / raw_c_string` by `loopeng`; `literal -> literal_nocapture`,
+`literal_nocapture -> string / byte_string / character` by `bigframe`.
+Linux exact instructions (M) against the default (syn 2368.01, toml
+1233.69, flate2 1358.61, tiny 205.82):
+
+| probe | syn | serde | toml | flate2 | tiny |
+|---|---|---|---|---|---|
+| `loopeng` off (a probe knob, removed) | 2362.34 | 692.35 | 1258.49 | 1456.39 | 211.25 |
+| `loopeng` frame bound 2500 -> 4500 | 2443.49 | 692.35 | 1238.56 | 1358.61 | 205.82 |
+| `PLIRON_INLINE_FREEFRAME=1000000` (`bigframe` off) | 2382.13 | 694.46 | 1221.60 | 1356.27 | 205.81 |
+| `PLIRON_INLINE_PROBE=11proc_macro25parse` | 2449.88 | 694.48 | 1233.69 | 1358.61 | 205.82 |
+
+Neither guard is what keeps syn behind: with each off syn moves by
++0.6% / -0.24% and something else pays (flate2 +7.2%, toml +2.0%), and
+merging the lexer by force is +3.5%. `bigframe` off is toml -0.98% and
+flate2 -0.17% for syn +0.6%, the trade the cap was set on. The sites it
+blocks (140 in the syn and toml crates) do not separate by size: toml's
+table parsers and syn's `parse_delimited` closures sit in one range
+(1,600 to 2,400 joined ops).
+
+**`ws` across CGUs (`PLIRON_REPART_WHY`, `PLIRON_REPART_CUTCLOSURE`).**
+toml_edit's `ws` (`take_while(0.., WSCHAR)`, a 26-instruction loop once
+its dispatch is inlined) is `reject (external (no body in this CGU))` at
+126 sites, 86 of them in toml_edit's own CGUs, and runs 510k times a
+round trip (14.9M instructions, LLVM 1.8M in its out-of-line copy).
+`PLIRON_REPART_WHY=6trivia2ws` with `PLIRON_TRACE=pliron::stats` (new)
+says why the repartitioner made no cut-edge copy: `ws` is eligible (16
+MIR statements) in four slots, and each batch dies on the closure budget,
+`312 > 240` at winnow's `take_till_m_n` instance (an arm of
+`take_while`'s dispatch that `ws` never takes).
+`PLIRON_REPART_CUTCLOSURE=<stmts>` (new, default unchanged: three times
+`PLIRON_REPART_CUTCOPY`, at least 240) sets that budget:
+
+| budget | `.text` | syn | serde | toml |
+|---|---|---|---|---|
+| 240 (default) | 3,252,583 | 2368.01 | 694.48 | 1233.69 |
+| 360 | 3,272,887 | 2364.14 | 694.48 | 1231.66 |
+| 480 | 3,276,727 | 2364.17 | 696.58 | 1231.66 |
+| 720 | 3,287,047 | 2363.77 | 696.58 | 1231.66 |
+
+-0.16% on syn and on toml for +20.3 KB at 360, and serde_json +0.30%
+from 480: no default. The copy is made and `ws` is inlined, but into
+`Span<ws>::parse_next`, which then stops being inlined into the key
+element parser: the call moved up one level (6.0M + 3.8M in two new
+out-of-line wrappers for the 8.3M `ws` lost).
+
+**Where toml's parse time is.** Inclusive costs (callgrind) put +68.7M of
+the +78.1M in `parse_document` (377.6M -> 446.3M); the serialize side is
+within 10M. Under it `parse_keyval` is +51.7M: `key` +19.7M (45.9M ->
+65.6M over 62,940 calls: the element parser `(ws.span(), simple_key,
+ws.span()).map(..)` is a function of its own, 637 raw ops and 27 calls,
+`cost=1177 t=700`, where LLVM has it inside `separated1_`), `value`
++11.4M, and the rest in `cut_err`/`line_trailing` wrappers. Still the
+shape `docs/history/2026-12-13-toml-attribution.md` describes: layers that
+LLVM flattens and we keep as calls, none of them large.
+
+**hashbrown_100k on Windows** (1.04x to 1.07x there, 0.98x wall on
+Linux): the inliner's refusals in `bench_hashbrown` and the hashbrown
+instances under it are the same on both hosts (compared from
+`PLIRON_REMARKS`, apart from the unwinder's symbols). Unlike tiny-skia
+this one is not an inlining decision.
+
 ## Next
 
 * Windows after Wave 10: geomean 1.002x by median, 1.001x by minimum.
