@@ -4300,3 +4300,21 @@ entries and is not in this bug class.
     The per-slot `forwarded_slot` table is sized by the slot count (it was a
     32-entry array). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+175. EDGEHOIST frequency gate (`PLIRON_EH_FREQ=1|2|3`, opt-in, measured, not for
+    default; `machinst/vcode.rs`): EDGEHOIST moves an edge block's moves ahead
+    of the conditional branch, where they run on both ways out. `=1` leaves an
+    edge alone when its block's static frequency is under half the branching
+    block's (a loop exit whose edge block reloads what the code after the loop
+    reads: with `PLIRON_RA2_HOLEVICT` those reloads otherwise land back inside
+    the loop); `=2` only when the edge's moves touch the stack; `=3` as 2 and
+    under an eighth. Linux appbench, against LLVM, `=1` over the default:
+    instructions syn_parse 1.0704x -> 1.0692x, serde_json 0.9953x -> 0.9913x,
+    toml_roundtrip 1.1227x -> 1.1168x, regex_search 1.0377x -> 1.0351x,
+    flate2_deflate 1.0258x -> 1.0215x, tiny_skia_2d 0.8992x -> 0.8973x (611
+    functions change), but regex_search cycles +1.2..1.4% in three interleaved
+    runs (0.9857x -> 0.9987x, 0.9835x -> 0.9973x, 0.9846x -> 0.9962x; one
+    profile has `try_is_word_character` at 22.7% of the cycles instead of
+    19.6%, cause not looked into) and flate2 cycles unchanged (1.0653x,
+    1.0647x). `=2` and `=3` change 302 and 284 functions and regex_search was
+    no better in the one loaded run that timed them.

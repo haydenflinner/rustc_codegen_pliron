@@ -843,3 +843,59 @@ low-hot+SLOTLIVE (LLVM 17.6 s). The x64 knob ablations did not win
 cleanly: `SPILLHOIST=0`, `XBLOCK=1`, `REGION_TIE=1`, `MAXSPLITS=8` and
 `REGION_K=4` all increased total disp32 or produced only sub-0.1% mixed
 text movement, so their defaults are unchanged.
+
+## `PLIRON_RA2_HOLEVICT=1` (2026-12-14, opt-in): a small loop takes a register from values that only pass through it
+
+`ion/holevict.rs`, called from `process_bundle` when a `Register` bundle
+is about to be split, ahead of `try_region_split`. Eviction compares use
+densities, so a value used all over a big function outweighs the handful
+of values of a small inner loop it is merely live across. The loop's
+values then lose every register, are split down to per-use reloads, and
+the loop carries its state through the stack. The region splitter does
+not help: it places the losing bundle and no register is free in any
+block of the loop. miniz_oxide's match-length loop in `compress_inner`
+(`for _ in 0..self.loop_len` comparing 8 bytes a trip) kept its cursor,
+counter, both loaded words, the offset and the limit on `[rsp]` with one
+scratch register: 81.5M cycles in that region against LLVM's 52.5M.
+
+When the bundle lies inside the innermost cycle around one of its uses
+and that cycle is at most `PLIRON_RA2_HOLEVICT_MAX` (32) instructions,
+each register is probed once more. A register qualifies when everything
+in the way is a bundle that starts before the cycle, has no use in it, is
+not minimal, fixed, limited or stack-constrained, and whose spillset has
+split budget left and fewer than `PLIRON_RA2_HOLEVICT_PER` (2) holes. The
+loop bundle's use weight must be at least `PLIRON_RA2_HOLEVICT_RATIO` (2)
+times the cost of the moves on the cycle's entry and exit edges, per
+bundle cut; the register with the fewest bundles in the way wins. Each
+such bundle is taken off the register and split at the cycle's entry
+(`split_and_requeue_bundle` with trimming, so the stretch up to its next
+use past the cycle goes to the spill bundle), and the loop bundle takes
+the register. The cut is counted in the new `SpillSet::hole_count`, not
+in `splits`: a through value must not fall back to per-use minimal
+bundles for having made room. A cut bundle's pieces do not overlap the
+cycle, so they cannot take the register back.
+
+`PLIRON_RA_EXPLAIN` prints `holevict` and `cut` lines.
+
+Measured on the 8-workload appbench (x86-64). Linux, `perf stat`, user
+mode, against LLVM: `flate2_deflate` instructions 1.0360x -> 1.0258x;
+cycles 1.0647x -> 1.0506x (min of 6), 1.0814x -> 1.0653x (min of 15),
+1.0761x -> 1.0614x (min of 8). Two functions change in the whole binary:
+`compress_inner` (five `holevict` events; the loop keeps one `cmpl
+0x88(%rsp), %edi`, with four stores ahead of it and four reloads behind;
+-12 static instructions) and aho-corasick's `fill_failure_transitions`
+(+14, build-time code), so every other workload's instruction count is
+unchanged. Windows, wall time, median of 9 on a machine busy with another
+gate: `flate2_deflate` 1.076x -> 1.067x of LLVM; per-crate instruction
+totals are equal except `aho_corasick` (+18).
+
+Parameters tried on Linux (functions changed; flate2 instructions against
+LLVM): `MAX=64` 6, `MAX=128` 9, `RATIO=1` 5, `MAX=128 RATIO=1 PER=4` 17;
+none better than the defaults (1.0258x; the ratio-1 ones 1.0268x).
+
+Checked: rafuzz seeds 2000000..2060000 with no failure for each of
+`HOLEVICT=1`; `RATIO=0.01 MAX=100000 PER=8`; `RATIO=0.25` with
+`PLIRON_RA2_LOOPSPLIT=0`; `RATIO=0.01 MAX=100000` with
+`PLIRON_RA2_REGION=0 PLIRON_RA2_MAXSPLITS=2`. The appbench builds clean
+under `PLIRON_RA_CHECK=1 PLIRON_RELOADPRE_CHECK=1`, at the defaults and at
+`RATIO=0.01 MAX=100000 PER=8`. `harness/rafuzz.py` has the four knobs.

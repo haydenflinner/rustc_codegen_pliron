@@ -4338,6 +4338,34 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             continue;
                         }
+                        // PLIRON (`PLIRON_EH_FREQ`, opt-in, measured, not
+                        // for default): the hoisted moves run on both ways
+                        // out of the block, so hoisting pays only when E is
+                        // the way usually taken. An edge colder than the
+                        // other one (a loop exit whose edge block reloads
+                        // what the code after the loop wants) keeps its
+                        // block: the loop would run those reloads on every
+                        // trip to save the exit one jump. `=1` any edge
+                        // under half the block's frequency; `=2` only edges
+                        // whose moves touch the stack; `=3` as 2 and under
+                        // an eighth of the block's frequency.
+                        static EH_FREQ: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+                        let eh_freq = *EH_FREQ.get_or_init(|| pliron_mode("PLIRON_EH_FREQ", 0));
+                        if eh_freq != 0
+                            && !edits.is_empty()
+                            && let (Some(&fe), Some(&fb)) = (
+                                self.block_freq.get(ei),
+                                self.block_freq.get(block.index()),
+                            )
+                            && fe * (if eh_freq == 3 { 8.0 } else { 2.0 }) < fb
+                            && (eh_freq == 1
+                                || edits.iter().any(|it| {
+                                    matches!(it, InstOrEdit::Edit(Edit::Move { from, to })
+                                        if from.is_stack() || to.is_stack())
+                                }))
+                        {
+                            continue;
+                        }
                         // PLIRON_EH_LIVEIN=0 (measurement control):
                         // revert to the old conservative vreg-based
                         // demand analysis that bailed on live-in

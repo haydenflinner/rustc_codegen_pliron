@@ -293,6 +293,60 @@ fn env_f32(name: &str, cell: &'static std::sync::OnceLock<f32>, default: f32) ->
     })
 }
 
+/// PLIRON: `PLIRON_RA2_HOLEVICT=1` (opt-in): a bundle inside one small
+/// cycle that is about to be split takes a register from bundles that
+/// only pass through the cycle; those are split around it
+/// (`ion/holevict.rs`).
+pub(crate) fn holevict_on() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_HOLEVICT").as_deref() == Ok("1"))
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+
+/// PLIRON: `PLIRON_RA2_HOLEVICT_MAX` (default 32): the biggest cycle, in
+/// instructions, `PLIRON_RA2_HOLEVICT` frees a register over.
+pub(crate) fn holevict_max() -> usize {
+    #[cfg(feature = "std")]
+    {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("PLIRON_RA2_HOLEVICT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    32
+}
+
+/// PLIRON: `PLIRON_RA2_HOLEVICT_RATIO` (default 2): the loop bundle's use
+/// weight must be at least this many times the cost of the moves on the
+/// cycle's entry and exit edges, per bundle cut.
+pub(crate) fn holevict_ratio() -> f32 {
+    #[cfg(feature = "std")]
+    {
+        static C: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        env_f32("PLIRON_RA2_HOLEVICT_RATIO", &C, 2.0)
+    }
+    #[cfg(not(feature = "std"))]
+    2.0
+}
+
+/// PLIRON: `PLIRON_RA2_HOLEVICT_PER` (default 2): holes cut per spillset.
+pub(crate) fn holevict_per() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("PLIRON_RA2_HOLEVICT_PER").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    2
+}
+
 /// PLIRON: `PLIRON_RA2_REGION` (default `1` since 2026-11-18, `=0` off):
 /// min-cut region splitting (`ion/regionsplit.rs`) before the split at
 /// the first conflict. Mode 2 requeues multi-block stack components whole.
