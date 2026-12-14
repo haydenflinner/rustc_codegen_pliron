@@ -2541,6 +2541,9 @@ pub fn run(
                     let recself_caller = recself
                         && self_rec.contains(sym.as_str())
                         && !scc.contains_key(&sym);
+                    // Which frame guard kept a single-caller callee from the
+                    // free rule (`guard=` in the debug trace).
+                    let mut free_guard = "-";
                     let free = f.always_inline
                         || (once
                             && single.contains(cs)
@@ -2558,7 +2561,7 @@ pub fn run(
                                 let in_lp = loops
                                     .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                                     .contains(&b);
-                                free_big_frame_blocked(
+                                let blocked = free_big_frame_blocked(
                                     once_mode,
                                     ci.n,
                                     ci.eh,
@@ -2566,7 +2569,11 @@ pub fn run(
                                     size + ci.n,
                                     in_lp,
                                     freeframe,
-                                )
+                                );
+                                if blocked {
+                                    free_guard = "bigframe";
+                                }
+                                blocked
                             })
                             // Also guard against merging two huge (`> 500` ops) looping
                             // engines into one register-allocation frame (e.g. miniz_oxide
@@ -2581,17 +2588,23 @@ pub fn run(
                             // `[u16; 16]`: the fourth channel's closure of
                             // `source_over` stayed a call taking four vectors
                             // by reference and returning one through memory).
-                            && !(once_mode == "1"
-                                && ci.n > 500
-                                && size + ci.n > 2500
-                                && !(loopeng_leaf && ci.ncalls == 0)
-                                && (took_loop
-                                    || !loops
-                                        .get_or_insert_with(|| loop_blocks(ctx, st, caller))
-                                        .is_empty())
-                                && *has_loop
-                                    .entry(cs.clone())
-                                    .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty()))
+                            && !{
+                                let blocked = once_mode == "1"
+                                    && ci.n > 500
+                                    && size + ci.n > 2500
+                                    && !(loopeng_leaf && ci.ncalls == 0)
+                                    && (took_loop
+                                        || !loops
+                                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                            .is_empty())
+                                    && *has_loop
+                                        .entry(cs.clone())
+                                        .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty());
+                                if blocked {
+                                    free_guard = "loopeng";
+                                }
+                                blocked
+                            }
                             && !(once_noloop
                                 && *has_loop
                                     .entry(cs.clone())
@@ -3365,7 +3378,7 @@ pub fn run(
                     }
                     if verbose {
                         if pliron_cfg::tracing_on() {
-                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: n={} calls={} warm={}/{} cost={cost} t={t}: {why} [lean={} single={} local={} taken={} callers={} rec={} used={}]",
+                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: n={} calls={} warm={}/{} cost={cost} t={t}: {why} [lean={} single={} local={} taken={} callers={} rec={} used={} guard={free_guard} size={size}]",
                                 st.cgu, ci.n, ci.ncalls, ci.nwarm, ci.nwarm_ops,
                                 if lean_n == usize::MAX { -1 } else { lean_n as i64 },
                                 single.contains(cs), f.linkage == Linkage::Local,
