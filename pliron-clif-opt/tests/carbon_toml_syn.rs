@@ -468,5 +468,108 @@ block43(v80: i64, v81: i64):
     );
 }
 
+#[test]
+fn licm_extload_hoists_uload8_range_bounds_at_end_of_12b_closure_env() {
+    use pliron_clif_opt::licm::{self, LicmOpts};
+    use pliron_clif_opt::pipeline::Analysis;
+    use rustc_hash::{FxHashMap, FxHashSet};
 
+    // Exact post-egraph scan-loop shape of `winnow::token::take_till1` in `toml_edit`:
+    // - `v2` (`env_ptr`) is a 12-byte read-only `noalias` closure environment (`deref = (12, false)`).
+    // - Inside the guarded scan arm `block3`, `uload8.i32 notrap v2+10` and `uload8.i32 notrap v2+11`
+    //   load the last `RangeInclusive<u8>` bounds (`+11` is 1 byte from the end of the 12B env,
+    //   so `11 + 1 <= 12` holds for memory width `I8` whereas `11 + 4 <= 12` would fail on result `I32`).
+    // - Also includes `uload8.i32 notrap v2+12` (1 byte past the 12B deref bound) in a never-taken
+    //   arm `block4`, verifying LICM refuses out-of-bounds speculative extending loads!
+    let clif = r#"
+function u0:0(i64, i64, i64) -> i64 fast {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    jump block1(v3)
+
+block1(v10: i64):
+    v11 = icmp eq v10, v1
+    brif v11, block5(v10), block2
+
+block2:
+    v12 = iadd v0, v10
+    v13 = uload8.i32 notrap v12
+    v14 = iconst.i32 34
+    v15 = icmp eq v13, v14
+    brif v15, block4, block3
+
+block3:
+    v20 = uload8.i32 notrap v2+10
+    v21 = uload8.i32 notrap v2+11
+    v22 = icmp uge v13, v20
+    v23 = icmp ule v13, v21
+    v24 = band v22, v23
+    v25 = iconst.i64 1
+    v26 = iadd v10, v25
+    brif v24, block5(v10), block1(v26)
+
+block4:
+    v30 = uload8.i32 notrap v2+12
+    v31 = icmp eq v13, v30
+    v32 = iconst.i64 1
+    v33 = iadd v10, v32
+    brif v31, block5(v10), block1(v33)
+
+block5(v40: i64):
+    return v40
+}
+"#;
+
+    let run_case = |extload: bool| {
+        let mut f = parse_functions(clif).expect("parse").remove(0);
+        let entry = f.layout.entry_block().unwrap();
+        let env_ptr = f.dfg.block_params(entry)[2];
+        let mut noalias = FxHashSet::default();
+        noalias.insert(env_ptr);
+        let mut deref = FxHashMap::default();
+        deref.insert(env_ptr, (12u64, false));
+
+        let hoisted = licm::with_extload_for_test(extload, || {
+            licm::run(
+                &mut f,
+                &mut Analysis::default(),
+                &noalias,
+                &FxHashSet::default(),
+                &deref,
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                &FxHashSet::default(),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                &pliron::cols::ColMap::default(),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                false,
+                LicmOpts::default(),
+            )
+        });
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verifier::verify_function(&f, &flags).expect("valid CLIF after licm");
+        let entry_extloads = f
+            .layout
+            .block_insts(entry)
+            .filter(|&i| f.dfg.insts[i].opcode() == Opcode::Uload8)
+            .count();
+        (hoisted, entry_extloads)
+    };
+
+    // Baseline (`PLIRON_LICM_EXTLOAD=0`): only `iconst`s hoist, 0 `uload8`s leave the loop.
+    let (_base_h, base_entry_loads) = run_case(false);
+    assert_eq!(
+        base_entry_loads, 0,
+        "without PLIRON_LICM_EXTLOAD, extending uload8 range-bound loads stay inside the scan loop"
+    );
+
+    // With `PLIRON_LICM_EXTLOAD=1`: `v2+10` and `v2+11` hoist to `block0`, while out-of-bounds `v2+12` stays put!
+    let (_opt_h, opt_entry_loads) = run_case(true);
+    assert_eq!(
+        opt_entry_loads, 2,
+        "exactly the two in-bounds uload8 loads (v2+10, v2+11) hoist to the preheader"
+    );
+}
 

@@ -681,5 +681,349 @@ builtin.module @m {
     assert_eq!(icmps, 3, "dead assume icmp sliced out; only 3 guard icmps cloned");
 }
 
+/// Regression test (`t = move s; StorageDead(s); use(t)` under `PLIRON_SRCFWD_ALLOCA=1`):
+/// - `ls = llvm.lifetime.start(16, s)` sits immediately after `s = llvm.alloca` (`a_op.get_next(ctx)`!)
+/// - `memcpy(t, s + 8, 8)` moves the upper 8B field (`roff = 8 > 0`, exercising `ptr_plus` after erase!)
+/// - `le_s = llvm.lifetime.end(16, s)` ends `s`'s MIR scope *before* `r = llvm.load t` runs!
+/// Forwarding `t` onto `s + 8` MUST erase `s`'s stale `lifetime.start`/`lifetime.end` markers so
+/// neither `slotmerge` nor `ltundef` treats `s` as dead before the rebased `load(s + 8)`, and
+/// `ptr_plus` must not anchor on the erased `ls` op.
+#[test]
+fn srcfwd_alloca_erases_source_lifetime_end_before_rebased_read() {
+    use pliron_llvm::ops::CallIntrinsicOp;
 
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @move_chain: llvm.func <builtin.integer i64() variadic = false> [] {
+  ^entry():
+    eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    val = llvm.constant <builtin.integer <42: i64>> : builtin.integer i64;
+    t = llvm.alloca [builtin.integer i8 x eight] : llvm.ptr (0);
+    s = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    ls = llvm.call_intrinsic @"llvm.lifetime.start" (sixteen, s) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    s_hi = llvm.gep <builtin.integer i8> (s, eight)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *s_hi <- val;
+    lt = llvm.call_intrinsic @"llvm.lifetime.start" (eight, t) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    mc = llvm.call_intrinsic @"llvm.memcpy" (t, s_hi, eight) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+    le_s = llvm.call_intrinsic @"llvm.lifetime.end" (sixteen, s) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    r = llvm.load t : builtin.integer i64;
+    le_t = llvm.call_intrinsic @"llvm.lifetime.end" (eight, t) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    llvm.return r
+  }
+}
+"#;
+
+    let build = |ctx: &mut Context| {
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        let f = blocks(ctx, mop)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+            .unwrap();
+        let func = Operation::get_op::<FuncOp>(f, ctx).unwrap();
+        st.funcs.insert(
+            "move_chain".to_string(),
+            FuncInfo {
+                op: f,
+                ty: func.get_type(ctx).into(),
+                linkage: Linkage::Local,
+                exts: Exts::default(),
+                no_inline: false,
+                always_inline: false,
+                inline_hint: false,
+                cold: false,
+                nounwind: true,
+                odr: false,
+                sret_ty: None,
+                frozen: Vec::new(),
+                noalias: Vec::new(),
+                nonnull: Vec::new(),
+                ret_nonnull: 0,
+                nparams: 0,
+                tail_cc: false,
+                target_features: 0,
+            },
+        );
+        let eops = ops(ctx, blocks(ctx, f)[0]);
+        st.consts
+            .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(8));
+        st.consts
+            .insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(16));
+        st.consts
+            .insert(eops[2].deref(ctx).get_result(ctx, 0), ConstVal::Bits(42));
+        let t_val = eops[3].deref(ctx).get_result(ctx, 0);
+        let s_val = eops[4].deref(ctx).get_result(ctx, 0);
+        st.allocas.insert(t_val, (8, 8));
+        st.allocas.insert(s_val, (16, 8));
+        st.intrinsics
+            .insert(eops[5], "llvm.lifetime.start".to_string());
+        st.intrinsics
+            .insert(eops[8], "llvm.lifetime.start".to_string());
+        st.intrinsics.insert(eops[9], "llvm.memcpy".to_string());
+        st.intrinsics
+            .insert(eops[10], "llvm.lifetime.end".to_string());
+        st.intrinsics
+            .insert(eops[12], "llvm.lifetime.end".to_string());
+        (st, f)
+    };
+
+    // Baseline (`alloca = false`): `t`, `s`, and `memcpy` all remain untouched.
+    {
+        let ctx = &mut Context::new();
+        let (mut st, f) = build(ctx);
+        pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(false, false, false, false, false, || {
+            pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+        });
+        let n_allocas = ops(ctx, blocks(ctx, f)[0])
+            .into_iter()
+            .filter(|&o| Operation::is_op::<AllocaOp>(o, ctx))
+            .count();
+        assert_eq!(n_allocas, 2, "without PLIRON_SRCFWD_ALLOCA, temp t remains");
+    }
+
+    // With `PLIRON_SRCFWD_ALLOCA=1`: `t` and `memcpy` are eliminated AND `s`'s stale
+    // `lifetime.start`/`lifetime.end` markers are erased cleanly before `ptr_plus(s, 8)`.
+    {
+        let ctx = &mut Context::new();
+        let (mut st, f) = build(ctx);
+        pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(true, false, false, false, false, || {
+            pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+        });
+        let rem_ops = ops(ctx, blocks(ctx, f)[0]);
+        let n_allocas = rem_ops
+            .iter()
+            .filter(|&&o| Operation::is_op::<AllocaOp>(o, ctx))
+            .count();
+        assert_eq!(n_allocas, 1, "temp t must be eliminated");
+        let n_intrs = rem_ops
+            .iter()
+            .filter(|&&o| Operation::is_op::<CallIntrinsicOp>(o, ctx))
+            .count();
+        assert_eq!(
+            n_intrs, 0,
+            "memcpy AND stale source lifetime.start/end markers must all be erased"
+        );
+        let dom = pliron_ir_opt::domcheck::Dom::new(ctx, &st, f).expect("dom");
+        assert!(dom.contains(blocks(ctx, f)[0]));
+    }
+
+    // Conversely, when `le_s` sits *after* `r = llvm.load t` (`lifetime(t) ⊆ lifetime(s)`),
+    // `s`'s `ls` and `le_s` markers remain exact and MUST be preserved for `ltundef`/`slotmerge`.
+    let enclosing_src = src.replace(
+        "    le_s = llvm.call_intrinsic @\"llvm.lifetime.end\" (sixteen, s) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;\n    r = llvm.load t : builtin.integer i64;",
+        "    r = llvm.load t : builtin.integer i64;\n    le_s = llvm.call_intrinsic @\"llvm.lifetime.end\" (sixteen, s) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;",
+    );
+    let ctx = &mut Context::new();
+    let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &enclosing_src).expect("parse");
+    let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+    let mut st = State::default();
+    let f = blocks(ctx, mop)
+        .into_iter()
+        .flat_map(|b| ops(ctx, b))
+        .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+        .unwrap();
+    let func = Operation::get_op::<FuncOp>(f, ctx).unwrap();
+    st.funcs.insert(
+        "move_chain".to_string(),
+        FuncInfo {
+            op: f,
+            ty: func.get_type(ctx).into(),
+            linkage: Linkage::Local,
+            exts: Exts::default(),
+            no_inline: false,
+            always_inline: false,
+            inline_hint: false,
+            cold: false,
+            nounwind: true,
+            odr: false,
+            sret_ty: None,
+            frozen: Vec::new(),
+            noalias: Vec::new(),
+            nonnull: Vec::new(),
+            ret_nonnull: 0,
+            nparams: 0,
+            tail_cc: false,
+            target_features: 0,
+        },
+    );
+    let eops = ops(ctx, blocks(ctx, f)[0]);
+    st.consts
+        .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(8));
+    st.consts
+        .insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(16));
+    st.consts
+        .insert(eops[2].deref(ctx).get_result(ctx, 0), ConstVal::Bits(42));
+    st.allocas
+        .insert(eops[3].deref(ctx).get_result(ctx, 0), (8, 8));
+    st.allocas
+        .insert(eops[4].deref(ctx).get_result(ctx, 0), (16, 8));
+    st.intrinsics
+        .insert(eops[5], "llvm.lifetime.start".to_string());
+    st.intrinsics
+        .insert(eops[8], "llvm.lifetime.start".to_string());
+    st.intrinsics.insert(eops[9], "llvm.memcpy".to_string());
+    st.intrinsics
+        .insert(eops[11], "llvm.lifetime.end".to_string());
+    st.intrinsics
+        .insert(eops[12], "llvm.lifetime.end".to_string());
+    pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(true, false, false, false, false, || {
+        pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+    });
+    let rem_ops = ops(ctx, blocks(ctx, f)[0]);
+    let n_intrs = rem_ops
+        .iter()
+        .filter(|&&o| Operation::is_op::<CallIntrinsicOp>(o, ctx))
+        .count();
+    assert_eq!(
+        n_intrs, 2,
+        "enclosing source lifetime.start and lifetime.end markers must be preserved"
+    );
+}
+
+/// Regression test (`PLIRON_SRCFWD_CALLARG=1`):
+/// `memcpy(t, s, 16); call @fmt_val(t, out)` where arg 0 of `@fmt_val` is `nocap + readonly`
+/// (`arg_extent = [(16, 8), (8, 8)]`) forwards `t` directly to `s` when `s` is 8-byte aligned,
+/// refuses without `PLIRON_SRCFWD_CALLARG`, and refuses when `s` is under-aligned (`align = 4`)
+/// or when arg 0 is neither `readonly` nor `writefx`-clean.
+#[test]
+fn srcfwd_callarg_forwards_readonly_nocap_temp_copy_and_rejects_unaligned_or_mutating() {
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @fmt_val: llvm.func <llvm.void(llvm.ptr (0), llvm.ptr (0)) variadic = false> [];
+  llvm.func @caller: llvm.func <llvm.void(llvm.ptr (0), builtin.integer i64) variadic = false> [] {
+  ^entry(out: llvm.ptr (0), x: builtin.integer i64):
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    s = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    t = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    llvm.store *s <- x;
+    mc = llvm.call_intrinsic @"llvm.memcpy" (t, s, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+    c = llvm.call @fmt_val (t, out) : llvm.func <llvm.void(llvm.ptr (0), llvm.ptr (0)) variadic = false>;
+    llvm.return
+  }
+}
+"#;
+
+    let run_case = |callarg: bool, s_align: u64, arg0_ro: bool| -> (usize, usize) {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        let mut fmt_ty = None;
+        let mut caller_op = None;
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            if sym == "fmt_val" {
+                fmt_ty = Some(func.get_type(ctx).into());
+            } else if sym == "caller" {
+                caller_op = Some(fop);
+            }
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 2,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        let f = caller_op.unwrap();
+        let eops = ops(ctx, blocks(ctx, f)[0]);
+        st.consts
+            .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(16));
+        let s_val = eops[1].deref(ctx).get_result(ctx, 0);
+        let t_val = eops[2].deref(ctx).get_result(ctx, 0);
+        st.allocas.insert(s_val, (16, s_align));
+        st.allocas.insert(t_val, (16, 8));
+        st.intrinsics.insert(eops[4], "llvm.memcpy".to_string());
+        st.calls.insert(
+            eops[5],
+            CallInfo {
+                fn_ty: fmt_ty.unwrap(),
+                exts: Exts::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: Some(Box::new([true, false])),
+                sret_nocap: false,
+                arg_extent: Some(Box::new([(16, 8), (8, 8)])),
+                arg_noalias: Some(Box::new([true, true])),
+                arg_byval_ro: Some(Box::new([false, false])),
+                arg_ro: Some(Box::new([arg0_ro, false])),
+                bb: false,
+                callee: Some("fmt_val".to_string()),
+                noret: false,
+            },
+        );
+
+        pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(
+            true,
+            false,
+            false,
+            false,
+            callarg,
+            || {
+                pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+            },
+        );
+
+        let rem = ops(ctx, blocks(ctx, f)[0]);
+        let allocas = rem
+            .iter()
+            .filter(|&&o| Operation::is_op::<AllocaOp>(o, ctx))
+            .count();
+        let memcpys = rem
+            .iter()
+            .filter(|&&o| Operation::is_op::<CallIntrinsicOp>(o, ctx))
+            .count();
+        (allocas, memcpys)
+    };
+
+    assert_eq!(
+        run_case(false, 8, true),
+        (2, 1),
+        "without PLIRON_SRCFWD_CALLARG, call arg blocks srcfwd"
+    );
+    assert_eq!(
+        run_case(true, 4, true),
+        (2, 1),
+        "under-aligned source alloca (align 4 < req 8) must be rejected"
+    );
+    assert_eq!(
+        run_case(true, 8, false),
+        (2, 1),
+        "non-readonly call arg must be rejected"
+    );
+    assert_eq!(
+        run_case(true, 8, true),
+        (1, 0),
+        "with PLIRON_SRCFWD_CALLARG=1, aligned readonly nocap call arg forwards to s and kills memcpy"
+    );
+}
 

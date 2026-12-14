@@ -4384,7 +4384,10 @@ mod tests {
 /// `stack_item` out of that local again (`into_owned`): two `memcpy` calls
 /// per element, plus one in each bailout path.
 pub fn run_srcfwd(ctx: &mut Context, st: &mut State) {
-    if !pliron_cfg::env_is("PLIRON_MEMCPYOPT_SRCFWD", "1") {
+    if !TEST_SRCFWD
+        .with(|c| c.get())
+        .unwrap_or_else(|| pliron_cfg::env_is("PLIRON_MEMCPYOPT_SRCFWD", "1"))
+    {
         return;
     }
     let mut n = 0;
@@ -4567,8 +4570,58 @@ fn srcfwd_writefx() -> bool {
 }
 
 thread_local! {
+    /// `Some(on)` overrides `PLIRON_MEMCPYOPT_SRCFWD` on this thread (tests).
+    static TEST_SRCFWD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// `Some(on)` overrides `PLIRON_SRCFWD_RANGES` on this thread (tests).
+    static TEST_RANGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// `Some(on)` overrides `PLIRON_SRCFWD_CALLARG` on this thread (tests).
+    static TEST_CALLARG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// `Some(on)` overrides the environment, `None` reads it (tests).
     static TEST_WFX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn srcfwd_callarg() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::env_is("PLIRON_SRCFWD_CALLARG", "1"));
+    TEST_CALLARG.with(|c| c.get()).unwrap_or(*ON)
+}
+
+/// Override `run_srcfwd` sub-knobs on the current thread for `f` (tests).
+pub fn with_srcfwd_opts_for_test<T>(
+    alloca: bool,
+    wstore: bool,
+    wfx: bool,
+    ranges: bool,
+    callarg: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset {
+        sf: Option<bool>,
+        al: Option<bool>,
+        ws: Option<bool>,
+        wf: Option<bool>,
+        rg: Option<bool>,
+        ca: Option<bool>,
+    }
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SRCFWD.with(|c| c.set(self.sf));
+            TEST_ALLOCA.with(|c| c.set(self.al));
+            TEST_WSTORE.with(|c| c.set(self.ws));
+            TEST_WFX.with(|c| c.set(self.wf));
+            TEST_RANGES.with(|c| c.set(self.rg));
+            TEST_CALLARG.with(|c| c.set(self.ca));
+        }
+    }
+    let _g = Reset {
+        sf: TEST_SRCFWD.with(|c| c.replace(Some(true))),
+        al: TEST_ALLOCA.with(|c| c.replace(Some(alloca))),
+        ws: TEST_WSTORE.with(|c| c.replace(Some(wstore))),
+        wf: TEST_WFX.with(|c| c.replace(Some(wfx))),
+        rg: TEST_RANGES.with(|c| c.replace(Some(ranges))),
+        ca: TEST_CALLARG.with(|c| c.replace(Some(callarg))),
+    };
+    f()
 }
 
 /// `v` as the set of constant `(alloca, byte-offset)` windows it may
@@ -4803,6 +4856,9 @@ fn srcfwd_one(
     // `PLIRON_SRCFWD_WSTORE`: stores into the temp — (op, byte offset in
     // the temp, stored size).
     let mut wstores: Vec<(Ptr<Operation>, u64, u64)> = Vec::new();
+    // `PLIRON_SRCFWD_CALLARG`: bounded read-only call arguments rooted at
+    // `t` — (op, byte offset in temp, required align, byval_ro, strong_ro).
+    let mut call_reads: Vec<(Ptr<Operation>, u64, u64, bool, bool)> = Vec::new();
     let mut src: Option<Src> = None;
     let mut work = vec![t];
     let mut cone: Vec<Ptr<Operation>> = Vec::new();
@@ -4891,6 +4947,83 @@ fn srcfwd_one(
                     sfno!(name, "store into the temp past the copied window");
                 }
                 wstores.push((op, k as u64, sz));
+            } else if srcfwd_callarg()
+                && let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                && let Some(info) = st.calls.get(op)
+            {
+                let direct = c.get_attr_llvm_call_callee(ctx).is_some();
+                if info.bb || (!direct && i == 0) {
+                    sfno!(name, "temp in barrier or indirect callee operand");
+                }
+                let ai = i - usize::from(!direct);
+                let Some(k) = temp_off(ctx, st, t, p).filter(|&k| k >= 0) else {
+                    sfno!(name, "temp in call at negative or non-const offset");
+                };
+                let Some(&(ext_sz, ext_align)) =
+                    info.arg_extent.as_ref().and_then(|e| e.get(ai))
+                else {
+                    sfno!(name, "temp in call without arg_extent");
+                };
+                if ext_sz == 0 || (k as u64).checked_add(ext_sz).is_none_or(|e| e > n) {
+                    sfno!(name, "temp in call past copied window");
+                }
+                let direct_sym = c
+                    .get_attr_llvm_call_callee(ctx)
+                    .and_then(|id| st.ident_to_sym.get(AsRef::<str>::as_ref(id.as_ref())));
+                let const_callees = (!direct)
+                    .then(|| op.deref(ctx).get_operand(ctx, 0))
+                    .and_then(|cv| crate::helpers::const_callees(ctx, st, cv));
+                let nocap = info
+                    .nocap
+                    .as_ref()
+                    .is_some_and(|nc| nc.get(ai) == Some(&true))
+                    || direct_sym
+                        .and_then(|sym| st.nocapture.get(sym))
+                        .is_some_and(|s| s.contains(&(ai as u32)))
+                    || const_callees.as_ref().is_some_and(|cs| {
+                        cs.iter().all(|sym| {
+                            st.nocapture
+                                .get(sym)
+                                .is_some_and(|s| s.contains(&(ai as u32)))
+                        })
+                    });
+                if !nocap {
+                    sfno!(name, "temp in capturing call arg");
+                }
+                let byval_ro = info
+                    .arg_byval_ro
+                    .as_ref()
+                    .is_some_and(|r| r.get(ai) == Some(&true));
+                let invoke = st.invokes.contains(op);
+                let nw_ok = |sym: &String| {
+                    st.nowrite
+                        .get(sym)
+                        .is_some_and(|&strict| strict || !invoke)
+                };
+                let strong_ro = byval_ro
+                    || info
+                        .arg_ro
+                        .as_ref()
+                        .is_some_and(|r| r.get(ai) == Some(&true))
+                    || direct_sym.is_some_and(nw_ok)
+                    || const_callees
+                        .as_ref()
+                        .is_some_and(|cs| cs.iter().all(nw_ok));
+                let wfx_clean = |sym: &String| {
+                    ai < 64 && st.writefx.get(sym).is_some_and(|m| m & (1u64 << ai) == 0)
+                };
+                let wfx_ro = srcfwd_writefx()
+                    && (direct_sym.is_some_and(wfx_clean)
+                        || const_callees
+                            .as_ref()
+                            .is_some_and(|cs| cs.iter().all(wfx_clean)));
+                if !strong_ro && !wfx_ro {
+                    sfno!(name, "temp in mutating call arg");
+                }
+                if !readers.contains(&op) {
+                    readers.push(op);
+                }
+                call_reads.push((op, k as u64, ext_align.max(1), byval_ro, strong_ro));
             } else {
                 // Census (temporary): for a call-arg use, log the facts a
                 // `PLIRON_SRCFWD_CALLARG` rule would need — arg index, the
@@ -5036,6 +5169,47 @@ fn srcfwd_one(
             }
         }
     }
+    if !call_reads.is_empty() {
+        match &src {
+            Src::Param(..) => {
+                // Entry parameters carry no alignment fact in `st.noalias`,
+                // and a `&T` caller parameter could point at a static whose
+                // address the callee compares (`core::ptr::eq`), whereas
+                // `arg_byval_ro` (`PassMode::Indirect` by-value) has no
+                // observable address identity in Rust.
+                if !call_reads
+                    .iter()
+                    .all(|&(_op, _k, req_align, byval_ro, strong_ro)| {
+                        byval_ro && strong_ro && req_align <= 1
+                    })
+                {
+                    sfno!(name, "call arg on param source requires byval_ro and align 1");
+                }
+            }
+            Src::Alloca(s, off) => {
+                let Some(&(_, s_align)) = st.allocas.get(*s) else {
+                    return false;
+                };
+                if !call_reads.iter().all(|&(_op, k, req_align, _, _)| {
+                    s_align >= req_align && (*off + k) % req_align == 0
+                }) {
+                    sfno!(name, "source alloca under-aligned for call arg");
+                }
+            }
+            Src::BParam(_, edges) => {
+                for &(b, o) in edges {
+                    let Some(&(_, b_align)) = st.allocas.get(b) else {
+                        return false;
+                    };
+                    if !call_reads.iter().all(|&(_op, k, req_align, _, _)| {
+                        b_align >= req_align && (o + k) % req_align == 0
+                    }) {
+                        sfno!(name, "source window under-aligned for call arg");
+                    }
+                }
+            }
+        }
+    }
     let frozen = match &src {
         Src::Param(s, off) => {
             drops.is_empty() && st.frozen.get(*s).is_some_and(|&d| d >= off + n)
@@ -5104,6 +5278,15 @@ fn srcfwd_one(
         // A call may have kept the param's address: from then on any op
         // that may write memory other than an alloca's may write it.
         if captured {
+            // If the source's address escaped, a `&T` call arg could compare
+            // pointer equality against the escaped address, and `writefx`'s
+            // depth-0 isolation proof no longer applies.
+            if !call_reads
+                .iter()
+                .all(|&(_op, _k, _align, byval_ro, strong_ro)| byval_ro && strong_ro)
+            {
+                sfno!(name, "call arg on captured source requires byval_ro");
+            }
             // A copy out of the temp into memory the param may share
             // would become an overlapping copy.
             if readers.iter().any(|&r| !drops.contains(&r) && may_write_nonlocal(ctx, st, r)) {
@@ -5278,9 +5461,67 @@ fn srcfwd_one(
         tracing::debug!(target: "pliron::memcpyopt", "srcfwd: {n}-byte temp reads {rwhat} at +{roff}: {} copies, {} reads, {} stores ({})",
             copies.len(), readers.len(), wstores.len(), name.unwrap_or(""));
     }
-    for op in copies.into_iter().chain(markers) {
+    // Unconditional correctness guard: rebasing `t` onto a local alloca `s`
+    // (or `BParam` alloca set) merges `t`'s live range into `s`'s slot.
+    // `rustc` emits `memcpy(t, s, n); StorageDead(s); use(t); StorageDead(t)`
+    // for `t = move s`, where `s`'s `llvm.lifetime.end` sits *between* the
+    // fill-copy and the rebased consumer. Conversely, when every path from
+    // entry to a rebased consumer hits a fill-copy first with no marker on
+    // `s` between (`lifetime(t) ⊆ lifetime(s)`), `s`'s markers remain exact
+    // and must stay so `ltundef` and `slotmerge` do not carry loop-body slots
+    // across backedges (`sha256`, `regex_search`). Check backward from every
+    // consumer (`readers ∪ wstores`) cutting at `copies`, and drop a source
+    // alloca's markers iff a marker or `entry` is reached first.
+    let mut smarks_to_drop: Vec<Ptr<Operation>> = Vec::new();
+    {
+        let cset: FxHashSet<Ptr<Operation>> = copies.iter().copied().collect();
+        let consumers: Vec<Ptr<Operation>> = readers
+            .iter()
+            .copied()
+            .chain(wstores.iter().map(|w| w.0))
+            .collect();
+        let mut check_root = |root: Value| -> bool {
+            let mut smarks = FxHashSet::default();
+            if !collect_lifetime_markers(ctx, st, root, &mut smarks) {
+                return false;
+            }
+            if !smarks.is_empty()
+                && source_markers_stale(ctx, &smarks, &cset, &consumers)
+            {
+                smarks_to_drop.extend(smarks);
+            }
+            true
+        };
+        match &src {
+            Src::Alloca(s, _) => {
+                if !check_root(*s) {
+                    sfno!(name, "source marker walk budget");
+                }
+            }
+            Src::BParam(_, edges) => {
+                for &(b, _) in edges {
+                    if !check_root(b) {
+                        sfno!(name, "source marker walk budget");
+                    }
+                }
+            }
+            Src::Param(..) => {}
+        }
+    }
+    let mut to_erase: FxHashSet<Ptr<Operation>> = copies
+        .into_iter()
+        .chain(markers)
+        .chain(smarks_to_drop)
+        .collect();
+    for op in to_erase.drain() {
         st.intrinsics.remove(op);
         Operation::erase(op, ctx);
+    }
+    if let Src::Alloca(s, _) = &src {
+        at = s
+            .defining_op()
+            .and_then(|a| a.get_next(ctx))
+            .unwrap_or(t_op);
     }
     let base = crate::sroa::ptr_plus(ctx, st, rb, roff, at);
     t.replace_all_uses_with(ctx, &base);
@@ -5290,9 +5531,87 @@ fn srcfwd_one(
     true
 }
 
+fn collect_lifetime_markers(
+    ctx: &Context,
+    st: &State,
+    root: Value,
+    out: &mut FxHashSet<Ptr<Operation>>,
+) -> bool {
+    let mut work = vec![root];
+    let mut seen = 0usize;
+    while let Some(p) = work.pop() {
+        for u in p.uses_iter(ctx) {
+            seen += 1;
+            if seen > 4096 {
+                return false;
+            }
+            let op = u.user_op();
+            let i = u.find_index(ctx);
+            if Operation::is_op::<GetElementPtrOp>(op, ctx) && i == 0 {
+                work.push(op.deref(ctx).get_result(ctx, 0));
+            } else if matches!(
+                st.intrinsics.get(op).map(|s| s.as_str()),
+                Some("llvm.lifetime.start" | "llvm.lifetime.end")
+            ) {
+                out.insert(op);
+            }
+        }
+    }
+    true
+}
+
+fn source_markers_stale(
+    ctx: &Context,
+    smarks: &FxHashSet<Ptr<Operation>>,
+    cset: &FxHashSet<Ptr<Operation>>,
+    consumers: &[Ptr<Operation>],
+) -> bool {
+    let mut stack: Vec<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> = Vec::new();
+    for &c in consumers {
+        let Some(cb) = c.deref(ctx).get_parent_block() else {
+            return true;
+        };
+        stack.push((cb, Some(c)));
+    }
+    let mut seen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>)> =
+        FxHashSet::default();
+    let mut steps = 0usize;
+    while let Some((b, upto)) = stack.pop() {
+        if !seen.insert((b, upto)) {
+            continue;
+        }
+        let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        let end = upto
+            .and_then(|u| ops.iter().position(|&o| o == u))
+            .unwrap_or(ops.len());
+        let mut cut = false;
+        for &o in ops[..end].iter().rev() {
+            steps += 1;
+            if steps > 8192 {
+                return true;
+            }
+            if smarks.contains(&o) {
+                return true;
+            }
+            if cset.contains(&o) {
+                cut = true;
+                break;
+            }
+        }
+        if !cut {
+            let preds = b.preds(ctx);
+            if preds.is_empty() {
+                return true;
+            }
+            stack.extend(preds.into_iter().map(|p| (p, None)));
+        }
+    }
+    false
+}
+
 fn srcfwd_ranges() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_SRCFWD_RANGES", "1"));
-    *ON
+    TEST_RANGES.with(|c| c.get()).unwrap_or(*ON)
 }
 
 /// `p`'s byte offset in temp `t`, through constant GEPs.
@@ -5334,14 +5653,27 @@ fn temp_access(ctx: &Context, st: &State, t: Value, op: Ptr<Operation>) -> Optio
         let n = const_int(ctx, st, d.get_operand(ctx, 2)).and_then(|x| i64::try_from(x).ok())?;
         return Some((o, o + n));
     }
-    if Operation::is_op::<CallOp>(op, ctx) {
+    if let Some(c) = Operation::get_op::<CallOp>(op, ctx) {
+        let direct = c.get_attr_llvm_call_callee(ctx).is_some();
         let info = st.calls.get(op)?;
+        let exts = info.arg_extent.as_ref()?;
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
         for (k, a) in d.operands(ctx).enumerate() {
             if let Some(o) = temp_off(ctx, st, t, a) {
-                let n = info.arg_extent.as_ref()?.get(k)?.0 as i64;
-                return (n > 0).then_some((o, o + n));
+                if !direct && k == 0 {
+                    return None;
+                }
+                let ai = k - usize::from(!direct);
+                let n = exts.get(ai)?.0 as i64;
+                if n <= 0 {
+                    return None;
+                }
+                lo = lo.min(o);
+                hi = hi.max(o.checked_add(n)?);
             }
         }
+        return (lo < hi).then_some((lo, hi));
     }
     None
 }
