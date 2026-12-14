@@ -3275,8 +3275,15 @@ pub fn devirt(ctx: &mut Context, st: &mut State) -> (FxHashSet<Ptr<Operation>>, 
                     continue;
                 };
                 // `callee()` clones the attr for direct calls only to
-                // discard it here — test the attr's presence instead.
+                // discard it here — test the attr's presence instead. A
+                // fmtfast rewrite is already direct, but it is a fresh
+                // devirtualization all the same: seed the round with it so
+                // the inliner reconsiders the concrete `write_str` body.
                 if call.get_attr_llvm_call_callee(ctx).is_some() {
+                    if st.fmtfast_sites.contains(c) {
+                        out.insert(c);
+                        owners.insert(fname.clone());
+                    }
                     continue;
                 }
                 let p = call.get_operation().deref(ctx).get_operand(ctx, 0);
