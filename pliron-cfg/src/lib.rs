@@ -38,6 +38,21 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: post-taildup/webmerge late VRP sweeps (`vrp_late`,
+    // `vrp_late2`, folding newly constant `icmp`s and their same-block `brif`s
+    // in one pass) plus range-inequality (`URange`) and multi-hop block-param
+    // / ancestor-target (`dt.block_dominates(tgt, bj)`) branch threading in
+    // `brthread` (2-round convergence in `s_brthread`). Threads quote-counting
+    // and ASCII range checks in `toml_write::string::write_toml_value` and
+    // parser combinator match loops: `.text` -10.0 KB (4,982,829 -> 4,972,809 B),
+    // `syn_parse` -9.25M retired instructions (-5.80M branches, Windows 0.992x),
+    // `toml_roundtrip` -9.05M retired instructions (-0.88M branches, Windows
+    // 1.113x, Linux 1.135x), `serde_json` -0.45M insns (1.000x exact), 8-app
+    // Linux PMU geomean 0.995x-1.004x wall / 1.001x-1.002x cycles and Windows
+    // Alder Lake geomean 1.030x (8/8 bit-exact). `PLIRON_VRP_LATE=0` and
+    // `PLIRON_BRTHREAD_PARAM=0` disable each independently.
+    "PLIRON_VRP_LATE",
+    "PLIRON_BRTHREAD_PARAM",
     // 2026-12-14: multi-stage conjunctive drop-glue entry guards (`1..=4`
     // stages, e.g. `toml_edit::repr::Decor` `*p == -1 && *(p + 24) == -1`),
     // `ptrtoint` pointer-niche `Option<Box<T>>` guards, dead `assume` backward
