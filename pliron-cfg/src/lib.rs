@@ -38,6 +38,18 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: thread correlated constant-equality/comparison facts across
+    // multi-instruction pure test blocks in `brthread` (un-sharing GVN-merged
+    // `icmp` conditions and peeling single-pred block-param constants) and
+    // lower dense 6..=64-span `eqtree` chains (>=40% density) into a single
+    // `br_table`. Collapses 38-arm `match &str` daisy chains such as
+    // `syn::ident::parsing::accept_as_ident` into one 8-entry jump table
+    // (-672 B in `accept_as_ident`, -20.7M retired instructions in `syn_parse`:
+    // 1.098x -> 1.089x insns, 1.089x -> 1.076x wall, 8-app Linux cycles geomean
+    // 1.019x -> 1.016x, 8/8 bit-exact). `PLIRON_BRTHREAD_EQ=0` and
+    // `PLIRON_EQTREE_TABLE=0` disable each independently.
+    "PLIRON_BRTHREAD_EQ",
+    "PLIRON_EQTREE_TABLE",
     // 2026-12-14: fold multi-variant affine niche-range select compares and
     // 1-to-1 switches (`select(cond, add(zext?(sub(raw, lo)), off), untagged)`)
     // plus two-constant select compares directly to single tests on `raw` /
