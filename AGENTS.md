@@ -1494,6 +1494,46 @@ time, memory, code size, stack frames) in ~20 min and writes
   stores into slots nothing reads) exact counts: html-rewriter -0.74%,
   pulldown-cmark -0.56%, protobuf -0.41%, json -0.25%, regex -0.15%, the
   rest equal. Stanza `sibcall`; `docs/history/2026-11-19-sibcall.md`.
+- `PLIRON_INLINE_SPECREF` (default on since 2026-12-14, `=0` off) — the
+  inliner sizes a callee with the constant bytes a site passes *by
+  reference*. `inline_cost::ref_consts` interprets the straight-line
+  blocks ahead of the call (at most 256 ops, 16 single-predecessor blocks:
+  what inlining a constructor leaves) and tracks local slots byte by byte
+  through constant stores, constant-length `memcpy`/`memset` and loads
+  from immutable globals; `spec_cost_ref` then folds the callee's loads of
+  those bytes like constant arguments, until the callee writes them or
+  hands the pointer to a call. Used only when the specialized size is at
+  most `PLIRON_INLINE_SPECREF_PCT` percent of the raw one (default 15: the
+  callee is mostly a dispatch on what the slot holds) and the callee is
+  at most `PLIRON_INLINE_SPECREF_MAX` (4096) raw ops. winnow's `ws` is
+  `take_while(0.., (b' ', b'\t'))`: the closure (2,043 ops, a `match
+  (start, end)` over four scan loops) was a call into an 832-byte body,
+  LLVM's `ws` is a 26-instruction loop. Linux x86-64, 8-app bench:
+  `toml_roundtrip` -2.32% instructions (1.123x -> 1.097x LLVM), the other
+  seven within 0.01%; `.text` -8.3 KB (only toml_edit and winnow symbols
+  change). `PCT=50` is toml -2.55% but `.text` +9.1 KB, in regex-syntax
+  and tiny-skia-path bodies no benchmark moves for.
+  `PLIRON_TRACE=pliron::specref=debug` prints every site it sized.
+  A cost-model estimate, never a fact to transform on. Test
+  `inline_specref_sizes_callee_by_constants_passed_through_a_stack_slot`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`.
+  `PLIRON_INLINE_PROBE=<symbol substring>` (measurement probe, never a
+  default): a callee whose symbol contains the substring scores as free
+  at every site, so "what would inlining X buy" is one build; the
+  structural rules (recursion, EH, growth caps) still apply.
+- `PLIRON_PARTINLINE_PEEK=1`, `PLIRON_DEADBACK=1`, `PLIRON_LICM_EXTCAP=1`,
+  `PLIRON_INLINE_SPECLEAF=3` (opt-in, 2026-12-14, measured, no default;
+  `docs/history/2026-12-14-wave4-specref.md`): `partinline` also extracts
+  the fast-false guard of an `i1`-returning callee (a symbolic walk of its
+  entry: syn's `peek` helpers; syn_parse +0.27% instructions);
+  `cleanup::fold_dead_backedges` folds a loop exit guard that always exits
+  on the first iteration (runs only inside `simplify_fn`, so nothing
+  changes without `PLIRON_INLINE_SIMP`; budget `DEADBACK_WORK`); `licm`
+  caps extending-load hoists per loop by `Target::int_regs_alloc`
+  (instruction-neutral on the 8 apps); the specleaf waiver for `sret`
+  callees given a constant or slot argument (toml -0.45% instructions, but
+  hashbrown +1.5..6% and regex +1% cycles in three runs).
 - `PLIRON_INLINE_WARMCALLW` (default `3` since 2026-11-22, `=0` off) — the inliner's
   per-call charge (`call_w`, 20 per nested call) is waived for a callee's
   cold calls (panic and unwind paths) when the callee has no warm call

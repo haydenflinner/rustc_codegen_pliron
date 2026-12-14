@@ -38,6 +38,33 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: Wave 4, `PLIRON_INLINE_SPECREF`: the inliner sizes a callee
+    // with the constant bytes a call site passes *by reference* (stores,
+    // constant-length copies and immutable-global loads into the stack slot
+    // an argument points at, followed through the straight-line blocks ahead
+    // of the call: `inline_cost::ref_consts`). winnow's `ws` is
+    // `take_while(0.., (b' ', b'\t'))`: the range and the byte pair reach a
+    // 2,043-op closure through a slot, its `match (start, end)` then picks
+    // one of four scan loops, and the raw size kept it a call into an
+    // 832-byte body (LLVM's `ws` is a 26-instruction loop). Taken only when
+    // the specialized size is at most 15% of the raw one
+    // (`PLIRON_INLINE_SPECREF_PCT`). Linux x86-64 PMU, 8-app bench, 8/8
+    // checksums equal to LLVM's: `toml_roundtrip` -30.14M retired
+    // instructions (1298.30M -> 1268.16M, 1.123x -> 1.097x LLVM), the other
+    // seven within 0.01% (33 symbols change, all in toml_edit and winnow);
+    // `.text` -8,256 B (3,255,287 -> 3,247,031). Windows wall time, three
+    // interleaved runs: `toml_roundtrip` 0.7..1.0% faster in every median,
+    // 8/8 checksums; hashbrown_100k reads 2.4..4.2% slower in this binary
+    // and 3% faster in a control with the same decisions and another layout
+    // (the history file has the table).
+    // `=0` off, and that build is byte-identical to the one before the code
+    // existed. Measured and left opt-in the same day
+    // (docs/history/2026-12-14-wave4-specref.md): `PLIRON_PARTINLINE_PEEK`
+    // (syn_parse +0.27% instructions), `PLIRON_DEADBACK` (no change alone),
+    // `PLIRON_LICM_EXTCAP` (no change), `PLIRON_INLINE_SPECLEAF=3` (toml
+    // -0.45% instructions, but hashbrown +1.5..6% and regex +1% cycles in
+    // three runs).
+    "PLIRON_INLINE_SPECREF",
     // 2026-12-14: Wave 3 middle-end parser/serializer collapse:
     // - `PLIRON_PHISIMP_EARLY`: simplify inlined parameter block-args ahead of
     //   instcombine, memcpyopt, constcopy and sroa-fwd;
