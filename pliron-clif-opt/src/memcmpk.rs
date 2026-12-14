@@ -205,13 +205,17 @@ pub fn fold_const_loads(func: &mut Function, tables: &Tables, little: bool) -> u
             for (k, &x) in bytes.iter().enumerate() {
                 v |= (x as u64) << (8 * k);
             }
-            let imm = if signed {
+            let mut imm = if signed {
                 let sh = 64 - 8 * sz as u32;
                 ((v << sh) as i64) >> sh
             } else {
-                let sh = 64 - ty.bits();
-                ((v << sh) as i64) >> sh
+                v as i64
             };
+            // Cranelift `iconst_bounds` requires the immediate to fit in
+            // the unsigned bit-mask of `ty` (keep low `ty.bits()` bits).
+            if ty.bits() < 64 {
+                imm &= (1i64 << ty.bits()) - 1;
+            }
             folds.push((i, imm));
         }
     }

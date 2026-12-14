@@ -382,3 +382,117 @@ builtin.module @m {
     }
 }
 
+/// Regression test (`syn::buffer::Entry` in `peek_punct` / `peek_keyword`):
+/// `discr = select(raw >= 2, zext(raw - 2) + 1, 0)` compared against `4`
+/// (`Entry::End`) and switched over `1..=4` folds directly to `raw == 5` and
+/// `llvm.switch raw` with cases `2..=5`.
+#[test]
+fn niche_discr_folds_entry_compare_and_switch() {
+    use pliron_llvm::ops::{ICmpOp, SelectOp, SwitchOp};
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @peek_entry: llvm.func <builtin.integer i64(builtin.integer i32) variadic = false> [] {
+  ^entry(raw: builtin.integer i32):
+    c2 = llvm.constant <builtin.integer <2: i32>> : builtin.integer i32;
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    c4 = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+    c99 = llvm.constant <builtin.integer <99: i64>> : builtin.integer i64;
+    sub = llvm.sub raw, c2 <{nsw=false,nuw=false}> : builtin.integer i32;
+    ext = llvm.zext <nneg=false> sub to builtin.integer i64;
+    tag = llvm.add ext, c1 <{nsw=false,nuw=false}> : builtin.integer i64;
+    is_niche = llvm.icmp raw <UGE> c2 : builtin.integer i1;
+    discr = llvm.select is_niche ? tag : c0 : builtin.integer i64;
+    is_end = llvm.icmp discr <EQ> c4 : builtin.integer i1;
+    llvm.cond_br if is_end ^ret_end() else ^sw()
+  ^ret_end():
+    llvm.return c99
+  ^sw():
+    llvm.switch discr, ^ret_group() [
+      { <1: i64>: ^ret_ident() },
+      { <2: i64>: ^ret_punct() }
+    ]
+  ^ret_group():
+    llvm.return c0
+  ^ret_ident():
+    llvm.return c1
+  ^ret_punct():
+    llvm.return c4
+  }
+}
+"#;
+    let build = |ctx: &mut Context| -> (State, Ptr<Operation>) {
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let f = blocks(ctx, mop)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+            .unwrap();
+        let mut st = State::default();
+        let eops = ops(ctx, blocks(ctx, f)[0]);
+        st.consts.insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(2));
+        st.consts.insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Zero);
+        st.consts.insert(eops[2].deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+        st.consts.insert(eops[3].deref(ctx).get_result(ctx, 0), ConstVal::Bits(4));
+        st.consts.insert(eops[4].deref(ctx).get_result(ctx, 0), ConstVal::Bits(99));
+        (st, f)
+    };
+
+    // Baseline without `fold_niche_discr`: `clean_fn` keeps `SelectOp` alive.
+    {
+        let ctx = &mut Context::new();
+        let (mut st, f) = build(ctx);
+        pliron_ir_opt::cleanup::clean_fn(ctx, &mut st, &Pure::new(), f);
+        let selects = blocks(ctx, f)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .filter(|&o| Operation::is_op::<SelectOp>(o, ctx))
+            .count();
+        assert_eq!(selects, 1, "SelectOp remains without fold_niche_discr");
+    }
+
+    // With `fold_niche_discr` + `clean_fn`: `SelectOp` dies completely, `is_end`
+    // becomes `icmp raw == 5`, and `SwitchOp` switches directly on `raw` (cases `2, 3`).
+    let ctx = &mut Context::new();
+    let (mut st, f) = build(ctx);
+    let folds = pliron_ir_opt::instcombine::fold_niche_discr(ctx, &mut st, f);
+    assert_eq!(folds, 2, "both icmp and switch on discr must fold");
+    pliron_ir_opt::cleanup::clean_fn(ctx, &mut st, &Pure::new(), f);
+
+    let all_ops: Vec<Ptr<Operation>> = blocks(ctx, f)
+        .into_iter()
+        .flat_map(|b| ops(ctx, b))
+        .collect();
+    let selects = all_ops
+        .iter()
+        .filter(|&&o| Operation::is_op::<SelectOp>(o, ctx))
+        .count();
+    assert_eq!(selects, 0, "niche SelectOp must be dead and erased");
+
+    let raw = blocks(ctx, f)[0].deref(ctx).get_argument(ctx, 0);
+    let icmps: Vec<Ptr<Operation>> = all_ops
+        .iter()
+        .copied()
+        .filter(|&o| Operation::is_op::<ICmpOp>(o, ctx))
+        .collect();
+    assert_eq!(icmps.len(), 1, "only single raw == 5 icmp remains");
+    assert_eq!(icmps[0].deref(ctx).get_operand(ctx, 0), raw);
+    assert_eq!(
+        st.consts.get(icmps[0].deref(ctx).get_operand(ctx, 1)),
+        Some(&ConstVal::Bits(5))
+    );
+
+    let sw_op = all_ops
+        .into_iter()
+        .find(|&o| Operation::is_op::<SwitchOp>(o, ctx))
+        .unwrap();
+    assert_eq!(sw_op.deref(ctx).get_operand(ctx, 0), raw);
+    let sw = Operation::get_op::<SwitchOp>(sw_op, ctx).unwrap();
+    let cvals: Vec<u128> = sw.cases(ctx).into_iter().map(|c| c.value.value().to_u128()).collect();
+    assert_eq!(cvals, vec![2, 3]);
+}
+
+
