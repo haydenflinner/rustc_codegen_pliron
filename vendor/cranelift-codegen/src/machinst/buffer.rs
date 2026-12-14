@@ -329,6 +329,20 @@ pub struct MachBuffer<I: VCodeInst> {
     /// loop headers so `relax_short_branches` can resize them to keep exact
     /// loop alignment when earlier branches shrink.
     align_pads: SmallVec<[(CodeOffset, CodeOffset, CodeOffset); 4]>,
+    /// PLIRON (`PLIRON_X64_JCCALIGN`): start offsets of the machine
+    /// instruction before the one being emitted and of that one
+    /// (`pliron_mark_inst`).
+    pliron_inst_marks: [CodeOffset; 2],
+    /// PLIRON (`PLIRON_X64_JCCALIGN`): record the branches emitted from here
+    /// on in `jcc_units` (the emitter sets it per block).
+    pliron_jcc_on: bool,
+    /// PLIRON (`PLIRON_X64_JCCALIGN`): `(unit start, branch start)` of each
+    /// relaxable x86-64 branch recorded while `pliron_jcc_on`: the unit is
+    /// the branch, or the compare/test/ALU instruction just before a `jcc`
+    /// together with it when the two can macro-fuse.
+    /// `relax_short_branches` pads ahead of a unit so that it neither
+    /// crosses nor ends on a 32-byte boundary.
+    jcc_units: SmallVec<[(CodeOffset, CodeOffset); 16]>,
     /// The current source location in progress (after `start_srcloc()` and
     /// before `end_srcloc()`).  This is a (start_offset, src_loc) tuple.
     cur_srcloc: Option<(CodeOffset, RelSourceLoc)>,
@@ -605,6 +619,9 @@ impl<I: VCodeInst> MachBuffer<I> {
             used_constants: Default::default(),
             open_patchable: false,
             pliron_phase: 0,
+            pliron_inst_marks: [0, 0],
+            pliron_jcc_on: false,
+            jcc_units: SmallVec::new(),
             align_pads: SmallVec::new(),
             deferred_jts: Vec::new(),
             jt_tail_bound: None,
@@ -630,6 +647,78 @@ impl<I: VCodeInst> MachBuffer<I> {
             }
         }
         self.align_pads.push((start, end, align));
+    }
+
+    /// PLIRON (`PLIRON_X64_JCCALIGN`): a machine instruction starts at the
+    /// current offset. The emitter calls this once per `MachInst` it emits.
+    #[inline]
+    pub fn pliron_mark_inst(&mut self) {
+        self.pliron_inst_marks = [self.pliron_inst_marks[1], self.cur_offset()];
+    }
+
+    /// PLIRON (`PLIRON_X64_JCCALIGN`): keep the branches emitted from here
+    /// on off 32-byte boundaries (see `jcc_units`).
+    pub fn pliron_set_jcc_guard(&mut self, on: bool) {
+        self.pliron_jcc_on = on;
+    }
+
+    /// PLIRON (`PLIRON_X64_JCCALIGN`): the length of the x86-64 instruction
+    /// at the start of `bytes` when it can macro-fuse with a `jcc` that
+    /// follows it: `cmp`/`test`/`and`/`add`/`sub`/`inc`/`dec` with no memory
+    /// destination, no immediate next to a memory operand and no
+    /// RIP-relative operand. Which conditions fuse with which of them is not
+    /// checked: a pair taken for fusible that is not costs padding only.
+    fn x64_fusible(bytes: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        let mut opsize16 = false;
+        while i < bytes.len() && matches!(bytes[i], 0x66 | 0x67 | 0x2e | 0x3e | 0x26 | 0x36 | 0x64 | 0x65) {
+            opsize16 |= bytes[i] == 0x66;
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] & 0xf0 == 0x40 {
+            i += 1;
+        }
+        let op = *bytes.get(i)?;
+        // The ModRM byte: a register operand (`reg_form`), or memory that is
+        // not RIP-relative (`mem_ok`); `rm_len` counts ModRM, SIB and the
+        // displacement.
+        let modrm = bytes.get(i + 1).copied();
+        let reg_form = modrm.is_some_and(|m| m >> 6 == 3);
+        let mem_ok = modrm.is_some_and(|m| m >> 6 == 3 || !(m >> 6 == 0 && m & 7 == 5));
+        let ext = modrm.map_or(8, |m| (m >> 3) & 7);
+        let rm_len = modrm.map_or(0, |m| {
+            let (md, rm) = (m >> 6, m & 7);
+            let sib = usize::from(md != 3 && rm == 4);
+            let disp = match md {
+                0 if rm == 5 || (rm == 4 && bytes.get(i + 2).is_some_and(|s| s & 7 == 5)) => 4,
+                1 => 1,
+                2 => 4,
+                _ => 0,
+            };
+            1 + sib + disp
+        });
+        let immz = if opsize16 { 2 } else { 4 };
+        let (ok, rest) = match op {
+            // cmp r/m, r and cmp r, r/m; test r/m, r.
+            0x38..=0x3b | 0x84 | 0x85 => (mem_ok, rm_len),
+            // cmp/test/add/and/sub al, imm8 and eax, imm.
+            0x3c | 0xa8 | 0x04 | 0x24 | 0x2c => (true, 1),
+            0x3d | 0xa9 | 0x05 | 0x25 | 0x2d => (true, immz),
+            // add/and/sub r/m, r: a register destination only.
+            0x00 | 0x01 | 0x20 | 0x21 | 0x28 | 0x29 => (reg_form, rm_len),
+            // add/and/sub r, r/m.
+            0x02 | 0x03 | 0x22 | 0x23 | 0x2a | 0x2b => (mem_ok, rm_len),
+            // Group 1 with an immediate: add, and, sub, cmp on a register.
+            0x80 | 0x83 => (reg_form && matches!(ext, 0 | 4 | 5 | 7), rm_len + 1),
+            0x81 => (reg_form && matches!(ext, 0 | 4 | 5 | 7), rm_len + immz),
+            // test r, imm.
+            0xf6 => (reg_form && ext == 0, rm_len + 1),
+            0xf7 => (reg_form && ext == 0, rm_len + immz),
+            // inc/dec r.
+            0xfe | 0xff => (reg_form && matches!(ext, 0 | 1), rm_len),
+            _ => (false, 0),
+        };
+        ok.then_some(i + 1 + rest)
     }
 
     /// PLIRON: may the ISA emit a deferred jump table here, whose two
@@ -1034,6 +1123,23 @@ impl<I: VCodeInst> MachBuffer<I> {
             offset, label, kind
         );
 
+        // PLIRON (`PLIRON_X64_JCCALIGN`): the branch about to be emitted
+        // starts at the current offset; with a fusible instruction right
+        // before a `jcc` the unit to keep off 32-byte boundaries is the pair.
+        if self.pliron_jcc_on {
+            if let Some(k) = kind.short_branch_kind() {
+                let bstart = self.cur_offset();
+                let [prev, cur] = self.pliron_inst_marks;
+                // The instruction before must be exactly one fusible one.
+                let fused = matches!(k, crate::machinst::ShortBranchKind::X64Jcc)
+                    && cur == bstart
+                    && prev < cur
+                    && Self::x64_fusible(&self.data[prev as usize..cur as usize])
+                        == Some((cur - prev) as usize);
+                self.jcc_units.push((if fused { prev } else { bstart }, bstart));
+            }
+        }
+
         // Add the fixup, and update the worst-case island size based on a
         // veneer for this label use.
         let fixup = MachLabelFixup {
@@ -1151,6 +1257,10 @@ impl<I: VCodeInst> MachBuffer<I> {
         //    (end of buffer)
         self.data.truncate(b.start as usize);
         self.pending_fixup_records.truncate(b.fixup);
+        // PLIRON: the units of the branches from the cut on are gone.
+        while self.jcc_units.last().is_some_and(|u| u.1 >= b.start) {
+            self.jcc_units.pop();
+        }
         while self.align_pads.last().is_some_and(|p| p.1 > b.start || p.0 >= b.start) {
             self.align_pads.pop();
         }
@@ -1929,10 +2039,35 @@ impl<I: VCodeInst> MachBuffer<I> {
         cands.sort_unstable_by_key(|c| c.start);
         debug_assert!(cands.windows(2).all(|w| w[0].end <= w[1].start));
 
+        // PLIRON (`PLIRON_X64_JCCALIGN`): `(unit start, candidate)` for each
+        // candidate branch with a recorded unit. Skylake-family cores with
+        // the microcode fix for the jump-conditional-code erratum do not put
+        // a 32-byte window in the decoded-uop cache when a `jcc` (alone or
+        // fused with the compare before it) or `jmp` crosses the window's
+        // end or stops exactly on it; a hot loop with such a branch runs off
+        // the legacy decoder. A guard is an insertion point ahead of the
+        // unit, filled with as many NOP bytes as move the unit to the start
+        // of the next window. The function then starts on a 32-byte
+        // boundary, so its offsets are addresses modulo 32.
+        let mut guards: Vec<(CodeOffset, usize)> = Vec::new();
+        if !self.jcc_units.is_empty() {
+            let units = &self.jcc_units;
+            debug_assert!(units.windows(2).all(|w| w[0].1 < w[1].1));
+            for (i, c) in cands.iter().enumerate() {
+                if let Ok(k) = units.binary_search_by_key(&c.start, |u| u.1) {
+                    guards.push((units[k].0, i));
+                }
+            }
+            if !guards.is_empty() {
+                self.inner.min_alignment = self.inner.min_alignment.max(32);
+            }
+        }
+
         #[derive(Clone, Copy)]
         enum EvKind {
             Branch(usize),
             Pad(usize),
+            Guard(usize),
         }
         struct Ev {
             start: CodeOffset,
@@ -1955,13 +2090,33 @@ impl<I: VCodeInst> MachBuffer<I> {
                 kind: EvKind::Pad(i),
             });
         }
-        events.sort_unstable_by_key(|e| (e.start, e.end, matches!(e.kind, EvKind::Branch(_))));
+        for (i, &(g, _)) in guards.iter().enumerate() {
+            events.push(Ev {
+                start: g,
+                end: g,
+                kind: EvKind::Guard(i),
+            });
+        }
+        // At one offset: an alignment pad, then a guard, then the branch.
+        events.sort_by_key(|e| {
+            (
+                e.start,
+                e.end,
+                match e.kind {
+                    EvKind::Pad(_) => 0u8,
+                    EvKind::Guard(_) => 1,
+                    EvKind::Branch(_) => 2,
+                },
+            )
+        });
         debug_assert!(events.windows(2).all(|w| w[0].end <= w[1].start));
 
         let phase = self.pliron_phase;
         let mut shrunk = vec![false; cands.len()];
         let mut ev_delta_after = vec![0i64; events.len() + 1];
-        let mut pad_new_len = vec![0u32; pads.len()];
+        // New lengths of the alignment pads, then of the guards.
+        let mut pad_new_len = vec![0u32; pads.len() + guards.len()];
+        let npads = pads.len();
 
         let compute_layout = |shrunk: &[bool],
                               ev_delta_after: &mut [i64],
@@ -1984,6 +2139,15 @@ impl<I: VCodeInst> MachBuffer<I> {
                         let old_len = pend - pstart;
                         delta += (new_len as i64) - (old_len as i64);
                     }
+                    EvKind::Guard(gi) => {
+                        let (g, ci) = guards[gi];
+                        let c = &cands[ci];
+                        let len = (c.end - g) - if shrunk[ci] { c.shrink } else { 0 };
+                        let at = ((g as i64 + delta) as u32 + phase) & 31;
+                        let new_len = if at + len > 31 { 32 - at } else { 0 };
+                        pad_new_len[npads + gi] = new_len;
+                        delta += new_len as i64;
+                    }
                 }
                 ev_delta_after[k + 1] = delta;
             }
@@ -1992,14 +2156,14 @@ impl<I: VCodeInst> MachBuffer<I> {
         let map_start = |off: CodeOffset, ev_delta_after: &[i64]| -> CodeOffset {
             let idx = events.partition_point(|ev| match ev.kind {
                 EvKind::Branch(_) => ev.end <= off,
-                EvKind::Pad(_) => ev.start <= off,
+                EvKind::Pad(_) | EvKind::Guard(_) => ev.start <= off,
             });
             (off as i64 + ev_delta_after[idx]) as CodeOffset
         };
         let map_end = |off: CodeOffset, ev_delta_after: &[i64]| -> CodeOffset {
             let idx = events.partition_point(|ev| match ev.kind {
                 EvKind::Branch(_) => ev.end <= off,
-                EvKind::Pad(_) => ev.end < off,
+                EvKind::Pad(_) | EvKind::Guard(_) => ev.end < off,
             });
             (off as i64 + ev_delta_after[idx]) as CodeOffset
         };
@@ -2053,7 +2217,7 @@ impl<I: VCodeInst> MachBuffer<I> {
                 break;
             }
         }
-        if !shrunk.iter().any(|&b| b) {
+        if !shrunk.iter().any(|&b| b) && pad_new_len[npads..].iter().all(|&n| n == 0) {
             return;
         }
 
@@ -2114,6 +2278,16 @@ impl<I: VCodeInst> MachBuffer<I> {
                     new_data.extend_from_slice(&self.inner.data[cur..pstart as usize]);
                     emit_x64_nops(&mut new_data, new_len);
                     cur = pend as usize;
+                }
+                EvKind::Guard(gi) => {
+                    let new_len = pad_new_len[npads + gi] as usize;
+                    if new_len == 0 {
+                        continue;
+                    }
+                    let g = guards[gi].0 as usize;
+                    new_data.extend_from_slice(&self.inner.data[cur..g]);
+                    emit_x64_nops(&mut new_data, new_len);
+                    cur = g;
                 }
             }
         }

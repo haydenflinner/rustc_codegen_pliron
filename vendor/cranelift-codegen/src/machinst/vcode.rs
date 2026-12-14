@@ -3998,6 +3998,9 @@ impl<I: VCodeInst> VCode<I> {
                     let mut s = state.clone();
                     writeln!(disasm, "  {}", inst.pretty_print_inst(&mut s)).unwrap();
                 }
+                // PLIRON (`PLIRON_X64_JCCALIGN`): where this instruction
+                // starts, for the branch that may follow it.
+                buffer.pliron_mark_inst();
                 if eprof {
                     let ti = std::time::Instant::now();
                     inst.emit(buffer, &self.emit_info, state);
@@ -4099,6 +4102,24 @@ impl<I: VCodeInst> VCode<I> {
                     }
                     None => writeln!(&mut disasm, "block{}:", block.index()).unwrap(),
                 }
+            }
+
+            // PLIRON (`PLIRON_X64_JCCALIGN=1|2|3`, x86-64, opt-in): keep the
+            // branches of this block off 32-byte boundaries (the buffer pads
+            // ahead of a `jcc`, of a compare fused with it, or of a `jmp`
+            // that would cross a boundary or end on one: see
+            // `MachBuffer::relax_short_branches`). `=1` in blocks that are
+            // not cold, `=2` only in blocks that run more often than the
+            // entry (loops, by the static frequencies), `=3` everywhere.
+            static JCCALIGN: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            match *JCCALIGN.get_or_init(|| pliron_mode("PLIRON_X64_JCCALIGN", 0)) {
+                0 => {}
+                1 => buffer.pliron_set_jcc_guard(!self.block_order.is_cold(block)),
+                2 => buffer.pliron_set_jcc_guard(
+                    !self.block_order.is_cold(block)
+                        && self.block_freq.get(block.index()).is_some_and(|&f| f > 1.0),
+                ),
+                _ => buffer.pliron_set_jcc_guard(true),
             }
 
             if want_cost {

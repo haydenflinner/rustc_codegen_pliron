@@ -1846,3 +1846,137 @@ block0(v0: i64, v1: i64):
         "the load of the slot's second word must not read the first word's value:\n{asm}"
     );
 }
+
+/// Length of the x86-64 instruction at `code[at..]` and its first opcode
+/// byte (`0x0f00 | second byte` for the two-byte map), for the few forms the
+/// compare chain of `jcc_align_child` compiles to. Anything else panics: add
+/// it here rather than guess a length.
+fn x64_len(code: &[u8], at: usize) -> (usize, u16) {
+    let mut i = at;
+    while code[i] == 0x66 {
+        i += 1;
+    }
+    let rex_w = code[i] & 0xf8 == 0x48;
+    if code[i] & 0xf0 == 0x40 {
+        i += 1;
+    }
+    // Bytes of a ModRM operand at `code[m..]`: ModRM, SIB, displacement.
+    let modrm = |m: usize| -> usize {
+        let b = code[m];
+        let (md, rm) = (b >> 6, b & 7);
+        let sib = usize::from(md != 3 && rm == 4);
+        let disp = match md {
+            0 if rm == 5 || (rm == 4 && code[m + 1] & 7 == 5) => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        1 + sib + disp
+    };
+    let op = code[i];
+    let (len, key) = match op {
+        0x00..=0x03 | 0x08..=0x0b | 0x20..=0x23 | 0x28..=0x2b | 0x30..=0x33 | 0x38..=0x3b
+        | 0x84..=0x8b | 0x8d => (1 + modrm(i + 1), op as u16),
+        0x83 => (2 + modrm(i + 1), op as u16),
+        0x81 | 0xc7 => (5 + modrm(i + 1), op as u16),
+        0xb8..=0xbf => (if rex_w { 9 } else { 5 }, op as u16),
+        0x50..=0x5f | 0x90 | 0xc3 => (1, op as u16),
+        0x70..=0x7f | 0xeb => (2, op as u16),
+        0xe9 => (5, op as u16),
+        0x0f => {
+            let op2 = code[i + 1];
+            let l = match op2 {
+                0x80..=0x8f => 6,
+                0x0b => 2,
+                0x1f | 0x40..=0x4f | 0x90..=0x9f | 0xb6 | 0xb7 | 0xbe | 0xbf => 2 + modrm(i + 2),
+                _ => panic!("x64_len: 0f {op2:02x} at {at}"),
+            };
+            (l, 0x0f00 | op2 as u16)
+        }
+        _ => panic!("x64_len: {op:02x} at {at}"),
+    };
+    (i - at + len, key)
+}
+
+/// Forty `cmp r, r; jcc` pairs in a row, compiled; prints how many branch
+/// units (the `jcc` with the compare fused to it, or a `jmp`) cross a 32-byte
+/// boundary or end on one. Run by `jcc_align_keeps_branches_off_32_byte_boundaries`
+/// under each setting of the knob, which the backend reads once per process.
+#[test]
+#[ignore]
+fn jcc_align_child() {
+    use std::fmt::Write;
+    let conds = ["eq", "ne", "ult", "ugt", "slt", "sgt", "ule", "uge"];
+    let mut clif = String::from(
+        "function %jcc(i64, i64, i64, i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):\n    jump block1\n\n",
+    );
+    let n = 40;
+    for k in 1..=n {
+        let (a, b) = (k % 5, (k % 5 + 1 + (k / 5) % 4) % 5);
+        writeln!(clif, "block{k}:\n    v{} = icmp {} v{a}, v{b}\n    brif v{}, block99, block{}\n", 100 + k, conds[k % 8], 100 + k, k + 1).unwrap();
+    }
+    writeln!(clif, "block{}:\n    v90 = iconst.i64 0\n    return v90\n\nblock99:\n    v91 = iconst.i64 1\n    return v91\n}}", n + 1).unwrap();
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let f: Function = cranelift_reader::parse_functions(&clif).unwrap().remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let cc = ctx.compiled_code().unwrap();
+    let code = cc.code_buffer();
+    let (mut at, mut prev, mut units, mut straddles) = (0usize, None::<(usize, u16)>, 0, 0);
+    while at < code.len() {
+        let (len, key) = x64_len(code, at);
+        let jcc = matches!(key, 0x70..=0x7f | 0x0f80..=0x0f8f);
+        if jcc || matches!(key, 0xeb | 0xe9) {
+            // `cmp r/m, r` or `cmp r, r/m` right before a `jcc` fuses with it.
+            let start = match prev {
+                Some((p, 0x38..=0x3b)) if jcc => p,
+                _ => at,
+            };
+            units += 1;
+            straddles += usize::from(start / 32 != (at + len) / 32);
+        }
+        prev = Some((at, key));
+        at += len;
+    }
+    println!("JCC_UNITS={units} JCC_STRADDLES={straddles} JCC_FNALIGN={}", cc.buffer.min_alignment);
+}
+
+#[test]
+fn jcc_align_keeps_branches_off_32_byte_boundaries() {
+    // `PLIRON_X64_JCCALIGN=1`: no `jcc`, compare fused with a `jcc`, or `jmp`
+    // of a block that is not cold crosses a 32-byte boundary or ends on one
+    // (the buffer pads ahead of it), and the function is aligned to 32 bytes
+    // so that its offsets are addresses modulo 32. On Skylake-family cores
+    // with the microcode fix for the jump-conditional-code erratum such a
+    // branch keeps its whole 32-byte window out of the decoded-uop cache.
+    // Without the knob some of the forty pairs do straddle.
+    let exe = std::env::current_exe().unwrap();
+    let run = |mode: &str| -> Option<(usize, usize, usize)> {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "jcc_align_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("PLIRON_X64_JCCALIGN", mode)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let get = |k: &str| -> Option<usize> {
+            let rest = &text[text.find(k)? + k.len()..];
+            rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+        };
+        Some((get("JCC_UNITS=")?, get("JCC_STRADDLES=")?, get("JCC_FNALIGN=")?))
+    };
+    // A runner that is not the libtest binary (the JIT test loop) cannot
+    // re-run one test in a child process.
+    let Some((units, straddles, align)) = run("1") else {
+        assert!(
+            !exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("carbon_x64_parity")),
+            "the child test printed no counts"
+        );
+        return;
+    };
+    assert!(units >= 40, "{units} branch units decoded");
+    assert_eq!(straddles, 0, "branches on a 32-byte boundary with PLIRON_X64_JCCALIGN=1");
+    assert!(align >= 32, "function alignment {align}");
+    let (units0, straddles0, _) = run("0").unwrap();
+    assert!(units0 >= 40, "{units0} branch units decoded");
+    assert!(straddles0 > 0, "no branch straddles without the knob: the test checks nothing");
+}

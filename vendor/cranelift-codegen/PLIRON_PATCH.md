@@ -4333,3 +4333,50 @@ entries and is not in this bug class.
     out) and the bounds tests are `offset <= size - width`. Regression
     `stack_slot_byte_fwd_tracks_slot_offsets_exactly` in
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+177. Branches kept off 32-byte boundaries (`PLIRON_X64_JCCALIGN=1|2|3`, x86-64,
+    opt-in, 2026-12-14; `machinst/buffer.rs`, `machinst/vcode.rs`). Intel's
+    microcode fix for the jump-conditional-code erratum (Skylake through
+    Cascade/Comet Lake) keeps a 32-byte window out of the decoded-uop cache
+    when a `jcc`, a compare/test/ALU instruction fused with a `jcc`, or a
+    `jmp` crosses the window's end or stops exactly on it; a loop with such a
+    branch is decoded by the legacy decoders on every trip. On the i7-7700
+    the Linux appbench runs on, flate2_deflate delivered 948M of its 1614M
+    uops from the legacy decoders and regex_search 1905M of 3268M (LLVM's
+    builds: 931M, 1656M); miniz_oxide's hash-chain probe loop has ten
+    branches, four of ours and three of LLVM's on a boundary.
+    The emitter marks where each `MachInst` starts (`pliron_mark_inst`) and
+    the buffer records, for each relaxable branch, the unit to protect
+    (`jcc_units`: the branch, or the pair when the instruction just before a
+    `jcc` can fuse with it, `x64_fusible`). `relax_short_branches`, which
+    already lays the function out again for 2-byte branches and resizes the
+    loop alignment pads, takes one more event kind: a guard ahead of each
+    unit, filled with the NOP bytes that move the unit to the start of the
+    next window when it would cross or touch the window's end in the layout
+    being computed (the unit's length follows its branch's short or long
+    form). A function with a guard is aligned to 32 bytes, so its offsets
+    are addresses modulo 32. `=1` guards blocks that are not cold, `=2` only
+    blocks whose static frequency is above the entry's, `=3` every block.
+    Calls, returns and indirect jumps are not padded (as LLVM's
+    `-mbranches-within-32B-boundaries`). Functions the relaxation skips
+    (an island already emitted) get no guards.
+    Linux appbench against LLVM on the i7-7700 (perf stat, user mode, min of
+    12), default -> `=1`: cycles syn_parse 1.0552x -> 1.0501x, serde_json
+    0.9896x -> 0.9789x, toml_roundtrip 1.0956x -> 1.0929x, regex_search
+    1.0045x -> 0.8760x, flate2_deflate 1.0830x -> 1.0206x, sha256 0.9738x ->
+    0.9707x, tiny_skia_2d 0.8957x -> 0.8654x, hashbrown_100k 0.9954x ->
+    0.9925x, geomean 1.0097x -> 0.9781x. Legacy-decoder uops flate2 948M ->
+    20M, regex 1905M -> 66M; uop slots the front end did not deliver 588M ->
+    105M and 1035M -> 91M. Instructions +2.3% (the NOPs), `.text` +2.6%
+    (3,255,751 -> 3,340,951 bytes). `=2`: geomean 0.9887x (regex 0.9628x,
+    flate2 1.0634x; min of 5), `.text` +0.6%.
+    Windows on an i7-12700K (not affected), wall time, four runs: geomean
+    unchanged (1.018x/1.024x/1.018x/1.008x -> 1.026x/1.021x/1.021x/1.006x),
+    regex_search about -1%, tiny_skia_2d about +3% (also with
+    `PLIRON_FNALIGN=32` and no padding: function placement). Hence opt-in;
+    `docs/history/2026-12-14-x64-frontend-jcc.md`. With the knob off the
+    appbench binary is byte-identical. Test
+    `jcc_align_keeps_branches_off_32_byte_boundaries` in
+    `pliron-clif-opt/tests/carbon_x64_parity.rs` (a child process per knob
+    setting: 8 of 40 compare-and-branch pairs on a boundary without it, none
+    with it).

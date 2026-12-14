@@ -1601,6 +1601,25 @@ time, memory, code size, stack frames) in ~20 min and writes
   bit count leaves the stack), but serde_json +0.5..1.0% and regex_search
   +0.5..0.8%; `=1` trades the other way. Table in
   `vendor/regalloc2/PLIRON_PATCH.md`.
+- `PLIRON_X64_JCCALIGN=1|2|3` (vendored Cranelift, x86-64, opt-in,
+  2026-12-14) — the buffer pads ahead of a `jcc`, a compare fused with a
+  `jcc`, or a `jmp` that would cross a 32-byte boundary or end on one, and
+  aligns the function to 32 bytes (`MachBuffer::relax_short_branches`):
+  on Skylake-family cores with the microcode fix for the
+  jump-conditional-code erratum such a branch keeps its 32-byte window out
+  of the decoded-uop cache. `=1` blocks that are not cold, `=2` only
+  blocks more frequent than the entry, `=3` all. Linux appbench on an
+  i7-7700, cycles against LLVM: geomean 1.0097x -> 0.9781x (regex_search
+  1.0045x -> 0.8760x, flate2_deflate 1.0830x -> 1.0206x, none worse);
+  legacy-decoder uops in flate2 948M -> 20M. Not a default: it helps one
+  CPU family, costs `.text` +2.6% and executed NOPs elsewhere, and LLVM
+  leaves the same option off (`docs/history/2026-12-14-x64-frontend-jcc.md`).
+  Test `jcc_align_keeps_branches_off_32_byte_boundaries`.
+- `CLIF_CHECK_FP=0`, `CLIF_CHECK_OPT=speed_and_size` (`clif-check`) — replay
+  with the backend's flags for a target that omits frame pointers. Without
+  `CLIF_CHECK_FP=0` an x86-64 Linux function is allocated with one register
+  fewer than in the build and the replay's code is not the build's
+  (`compress_inner`: 233 stack references against 166).
 
 ## Housekeeping
 
