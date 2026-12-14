@@ -59,7 +59,7 @@ fn check_runs(code: &Code, n: usize, k: impl Fn(usize) -> i64) {
 #[test]
 // r[verify clif.vendor.jt]
 fn width_steps_from_1_to_2_bytes_exactly_at_255_units() {
-    narrow_on();
+    narrow_x64_legacy_on();
     let n = 6;
     let mut seen = Vec::new();
     // Grow the last arm one filler at a time. A filler is one 4-byte unit
@@ -103,7 +103,7 @@ fn width_steps_from_1_to_2_bytes_exactly_at_255_units() {
 
 #[test]
 fn two_byte_table_with_wide_span() {
-    narrow_on();
+    narrow_x64_legacy_on();
     let n = 40;
     let code = compile(&table_fn(n, |i| 20 + 7 * i, hundreds));
     check_runs(&code, n, hundreds);
@@ -114,7 +114,7 @@ fn two_byte_table_with_wide_span() {
 
 #[test]
 fn backward_and_aliased_targets() {
-    narrow_on();
+    narrow_x64_legacy_on();
     // block1 (a loop header, emitted before the dispatch) is a table
     // target; block5 is jump-only, so MachBuffer aliases its label to
     // block4's.
@@ -176,7 +176,7 @@ fn big() -> String {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn big_function_falls_back_to_inline_table() {
-    narrow_on();
+    narrow_x64_legacy_on();
     // The worst-case bound on the code after the dispatch exceeds `adr`'s
     // 1 MB reach, so the table stays inline.
     let code = compile(&big());
@@ -188,7 +188,7 @@ fn big_function_falls_back_to_inline_table() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn big_function_gets_four_byte_entries() {
-    narrow_on();
+    narrow_x64_legacy_on();
     // `lea`'s reach is 2 GB; a ~90 KB arm needs 4-byte entries.
     let code = compile(&big());
     check_runs(&code, 8, hundreds);
@@ -200,7 +200,7 @@ fn big_function_gets_four_byte_entries() {
 
 #[test]
 fn several_tables_in_one_function() {
-    narrow_on();
+    narrow_x64_legacy_on();
     // Two dispatches; the second table is written after the first.
     let src = "function %f(i32, i64) -> i64 {
 block0(v0: i32, v1: i64):

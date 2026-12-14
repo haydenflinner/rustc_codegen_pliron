@@ -651,7 +651,9 @@ impl<I: VCodeInst> MachBuffer<I> {
 
     /// PLIRON: record a deferred jump table (see `MachDeferredJumpTable`).
     pub fn defer_jump_table(&mut self, jt: MachDeferredJumpTable<I>) {
-        debug_assert!(jt.load_enc.iter().all(|e| e.len() == jt.load_enc[0].len()));
+        if let MachDeferredJumpTableFormat::Narrow { load_enc, .. } = &jt.format {
+            debug_assert!(load_enc.iter().all(|e| e.len() == load_enc[0].len()));
+        }
         self.deferred_jts.push(jt);
     }
 
@@ -660,7 +662,8 @@ impl<I: VCodeInst> MachBuffer<I> {
     /// label is bound and no branch can be chomped or moved any more.
     fn emit_deferred_jump_tables(&mut self) {
         static FORCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        // `PLIRON_JT_WIDTH=2|4`: minimum entry width (tests drive every encoding).
+        // `PLIRON_JT_WIDTH=2|4`: minimum entry width for the narrow format
+        // (its tests drive every encoding).
         let min_w = *FORCE.get_or_init(|| {
             std::env::var("PLIRON_JT_WIDTH")
                 .ok()
@@ -677,46 +680,71 @@ impl<I: VCodeInst> MachBuffer<I> {
                     o
                 })
                 .collect();
-            let base = offs.iter().copied().min().unwrap_or(0);
-            let max_unit = offs
-                .iter()
-                .map(|&o| {
-                    assert_eq!((o - base) % jt.scale, 0, "misaligned jump-table target");
-                    (o - base) / jt.scale
-                })
-                .max()
-                .unwrap_or(0);
-            let (w, wi) = if max_unit <= 0xff && min_w <= 1 {
-                (1u32, 0)
-            } else if max_unit <= 0xffff && min_w <= 2 {
-                (2, 1)
-            } else {
-                (4, 2)
-            };
-            self.align_to(w);
-            let tab = self.cur_offset();
-            for &o in &offs {
-                let u = (o - base) / jt.scale;
-                match w {
-                    1 => self.put1(u as u8),
-                    2 => self.put2(u as u16),
-                    _ => self.put4(u),
-                }
+            macro_rules! patch_use {
+                ($u:expr, $target:expr) => {{
+                    let (off, kind) = $u;
+                    let target = $target;
+                    let ok = if target >= off {
+                        target - off <= kind.max_pos_range()
+                    } else {
+                        off - target <= kind.max_neg_range()
+                    };
+                    assert!(ok, "deferred jump table out of {kind:?} range");
+                    let end = (off + kind.patch_size()) as usize;
+                    kind.patch(&mut self.data[off as usize..end], off, target);
+                }};
             }
-            let enc = &jt.load_enc[wi];
-            self.data[jt.load_off as usize..][..enc.len()].copy_from_slice(enc);
-            for (off, kind, target) in [
-                (jt.table_use.0, jt.table_use.1, tab),
-                (jt.base_use.0, jt.base_use.1, base),
-            ] {
-                let ok = if target >= off {
-                    target - off <= kind.max_pos_range()
-                } else {
-                    off - target <= kind.max_neg_range()
-                };
-                assert!(ok, "deferred jump table out of {kind:?} range");
-                let end = (off + kind.patch_size()) as usize;
-                kind.patch(&mut self.data[off as usize..end], off, target);
+            match jt.format {
+                MachDeferredJumpTableFormat::Narrow {
+                    base_use,
+                    load_off,
+                    load_enc,
+                    scale,
+                } => {
+                    let base = offs.iter().copied().min().unwrap_or(0);
+                    let max_unit = offs
+                        .iter()
+                        .map(|&o| {
+                            assert_eq!((o - base) % scale, 0, "misaligned jump-table target");
+                            (o - base) / scale
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let (w, wi) = if max_unit <= 0xff && min_w <= 1 {
+                        (1u32, 0)
+                    } else if max_unit <= 0xffff && min_w <= 2 {
+                        (2, 1)
+                    } else {
+                        (4, 2)
+                    };
+                    self.align_to(w);
+                    let tab = self.cur_offset();
+                    for &o in &offs {
+                        let u = (o - base) / scale;
+                        match w {
+                            1 => self.put1(u as u8),
+                            2 => self.put2(u as u16),
+                            _ => self.put4(u),
+                        }
+                    }
+                    let enc = &load_enc[wi];
+                    self.data[load_off as usize..][..enc.len()].copy_from_slice(enc);
+                    patch_use!(jt.table_use, tab);
+                    patch_use!(base_use, base);
+                }
+                MachDeferredJumpTableFormat::SignedTable32 => {
+                    self.align_to(4);
+                    let tab = self.cur_offset();
+                    for &o in &offs {
+                        let d = i64::from(o) - i64::from(tab);
+                        assert!(
+                            d >= i64::from(i32::MIN) && d <= i64::from(i32::MAX),
+                            "signed jump-table entry out of range"
+                        );
+                        self.put4(d as i32 as u32);
+                    }
+                    patch_use!(jt.table_use, tab);
+                }
             }
         }
     }
@@ -2112,8 +2140,13 @@ impl<I: VCodeInst> MachBuffer<I> {
         }
         for jt in &mut self.deferred_jts {
             jt.table_use.0 = map_start(jt.table_use.0, &ev_delta_after);
-            jt.base_use.0 = map_start(jt.base_use.0, &ev_delta_after);
-            jt.load_off = map_start(jt.load_off, &ev_delta_after);
+            if let MachDeferredJumpTableFormat::Narrow {
+                base_use, load_off, ..
+            } = &mut jt.format
+            {
+                base_use.0 = map_start(base_use.0, &ev_delta_after);
+                *load_off = map_start(*load_off, &ev_delta_after);
+            }
         }
         for t in &mut self.inner.traps {
             t.offset = map_start(t.offset, &ev_delta_after);
@@ -2604,29 +2637,45 @@ struct MachLabelTrap {
     loc: Option<RelSourceLoc>,
 }
 
+/// PLIRON: how a deferred jump table encodes its target offsets.
+pub enum MachDeferredJumpTableFormat<I: VCodeInst> {
+    /// Entries hold `(target - lowest target) / scale`, unsigned, in the
+    /// narrowest of 1, 2 or 4 bytes. The dispatch has two more placeholders
+    /// the buffer patches at `finish`: the entry load (`load_off`,
+    /// overwritten with `load_enc[w]`) and the base-address instruction
+    /// (`base_use`, patched to the lowest target).
+    Narrow {
+        /// Offset and kind of the label use that materializes the base address.
+        base_use: (CodeOffset, I::LabelUse),
+        /// Offset of the entry load.
+        load_off: CodeOffset,
+        /// The entry-load encodings for 1-, 2- and 4-byte entries; all the same length.
+        load_enc: [SmallVec<[u8; 8]>; 3],
+        /// The unit entries count in (instruction alignment).
+        scale: CodeOffset,
+    },
+    /// Entries hold `target - table_start` as signed 32-bit offsets, the
+    /// same displacement base as the stock inline table. The dispatch load
+    /// is fixed at emission time (`movslq` on x64), so only the table
+    /// address needs patching. This keeps the deferred table out of the hot
+    /// path without the narrow form's second base-address instruction or
+    /// width-reservation NOPs.
+    SignedTable32,
+}
+
 /// PLIRON: a jump table whose entries are written after all code and islands
-/// (`PLIRON_JT_NARROW=1`), when every target's final offset is known, so each
-/// table gets the narrowest entry width its target span allows.
+/// (`PLIRON_JT_NARROW=1`), when every target's final offset is known.
 ///
-/// The dispatch sequence (emitted by the ISA) has three placeholders the
-/// buffer patches at `finish`: the table-address instruction (`table_use`,
-/// patched as a label use to the table's start), the entry load (`load_off`,
-/// overwritten with `load_enc[w]` for width 1/2/4), and the base-address
-/// instruction (`base_use`, patched to the lowest target). Entry `i` holds
-/// `(target_i - base) / scale`, unsigned.
+/// The dispatch sequence (emitted by the ISA) has a table-address placeholder
+/// (`table_use`, patched as a label use to the table's start); narrow tables
+/// carry the further placeholders described by their format.
 pub struct MachDeferredJumpTable<I: VCodeInst> {
     /// Target labels, in index order.
     pub targets: SmallVec<[MachLabel; 16]>,
     /// Offset and kind of the label use that materializes the table address.
     pub table_use: (CodeOffset, I::LabelUse),
-    /// Offset and kind of the label use that materializes the base address.
-    pub base_use: (CodeOffset, I::LabelUse),
-    /// Offset of the entry load.
-    pub load_off: CodeOffset,
-    /// The entry-load encodings for 1-, 2- and 4-byte entries; all the same length.
-    pub load_enc: [SmallVec<[u8; 8]>; 3],
-    /// The unit entries count in (instruction alignment).
-    pub scale: CodeOffset,
+    /// Entry encoding and format-specific patch state.
+    pub format: MachDeferredJumpTableFormat<I>,
 }
 
 /// A fixup to perform on the buffer once code is emitted. Fixups always refer

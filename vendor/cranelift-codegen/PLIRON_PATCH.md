@@ -3952,3 +3952,27 @@ entries and is not in this bug class.
     Regression: `pliron-clif-opt/tests/w12_x64_density.rs` covers the fold,
     a multiply-used compare, and the no-motion-across-store case.
 
+147. x64 deferred jump tables with signed table-relative entries
+    (`src/machinst/buffer.rs`, `src/isa/x64/inst/emit.rs`,
+    `src/isa/aarch64/inst/emit.rs`): the deferred-table record now has a
+    format enum. aarch64 keeps the narrow unsigned lowest-target encoding;
+    x64 defaults to signed 32-bit `target - table_start` entries, the same
+    displacement base as the stock inline table. The dispatch is therefore
+    the stock four instructions — `lea table; movslq; add; jmp` — while the
+    table bytes remain deferred out of the hot path. The previous x64 narrow
+    form used byte-granular unsigned entries (nearly always two bytes wide),
+    a width-reserved load encoding that could include NOP padding, and a
+    second `lea` for the lowest target. In regex-automata's PikeVM
+    epsilon-closure dispatch this removes the extra base `lea` and any
+    width-reservation padding.
+    In a min-of-4 interleaved Linux appbench run of the combined backend,
+    regex_search moved from 1.0764x to 1.0042x cycles and from 1.1314x to
+    1.1046x retired instructions versus LLVM, and the eight-workload cycle
+    geomean moved from 1.0500x to 1.0403x, with all checksums unchanged;
+    the jump-table half accounts for about half of regex's 2.4% retired
+    instruction reduction. `PLIRON_JT_X64_NARROW=1` restores the legacy
+    x64 narrow encoding for comparison; its width tests continue to cover
+    that opt-in form.
+    Regression: `pliron-clif-opt/tests/jt_x64_table32.rs` runs every arm of
+    the deferred signed form and checks the padding/second-base `lea` is
+    absent; `jt_narrow*.rs` covers the legacy opt-in encoding.

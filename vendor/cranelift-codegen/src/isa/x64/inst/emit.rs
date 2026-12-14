@@ -809,19 +809,60 @@ pub(crate) fn emit(
             // $start_of_jump_table:
             // -- jump table entries
 
-            // PLIRON: deferred narrow table (`PLIRON_JT_NARROW=1`), written
-            // after all code by `MachBuffer::finish` with 1-, 2- or 4-byte
-            // entries holding `target - lowest target` (the default is the
-            // last entry; lowering clamps the index to it):
+            // PLIRON: deferred table (`PLIRON_JT_NARROW=1`), written after
+            // all code by `MachBuffer::finish`. x64's default is a signed
+            // 32-bit target-minus-table table, the same displacement base as
+            // the stock inline form, so the dispatch stays four instructions
+            // while the table bytes leave the hot path:
             //   lea  tmp1, [rip + table]
-            //   movzbl/movzwl/movl tmp2, [tmp1 + idx*w]   (NOP-padded)
-            //   lea  tmp1, [rip + lowest_target]
+            //   movslq tmp2, [tmp1 + idx*4]
             //   add  tmp1, tmp2
             //   jmp  *tmp1
-            // Both `lea`s and the load are encoded in a scratch buffer and
-            // copied in (the scratch label fixups are dropped); the buffer
-            // patches the displacements and the load at `finish`.
-            if sink.can_defer_jump_table(LabelUse::JmpRel32) {
+            // `PLIRON_JT_X64_NARROW=1` keeps the original narrow experiment:
+            // 1-, 2- or 4-byte unsigned entries relative to the lowest
+            // target, a width-reserved (sometimes NOP-padded) load, and a
+            // second `lea` for that base. On x86-64 targets are byte-aligned,
+            // so the hot dispatch pays the extra base `lea` (and, depending on
+            // the chosen width/registers, padding too) for a small cold-table
+            // size saving.
+            static X64_NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let x64_narrow = *X64_NARROW
+                .get_or_init(|| std::env::var("PLIRON_JT_X64_NARROW").as_deref() == Ok("1"));
+            if sink.can_defer_jump_table(LabelUse::JmpRel32) && !x64_narrow {
+                let scratch = |inst: &dyn Fn(&mut MachBuffer<Inst>, &mut EmitState)| {
+                    let mut buf = MachBuffer::<Inst>::new();
+                    inst(&mut buf, &mut state.clone());
+                    SmallVec::<[u8; 8]>::from_slice(buf.emitted_bytes())
+                };
+                let lea = scratch(&|buf, st| {
+                    let l = buf.get_label();
+                    asm::inst::leaq_rm::<external::CraneliftRegisters>::new(tmp1, Amode::rip_relative(l)).emit(buf, info, st);
+                });
+                sink.put_data(&lea);
+                let table_use = (sink.cur_offset() - 4, LabelUse::JmpRel32);
+                Inst::movsx_rm_r(
+                    ExtMode::LQ,
+                    RegMem::mem(Amode::imm_reg_reg_shift(
+                        0,
+                        Gpr::unwrap_new(tmp1.to_reg()),
+                        Gpr::unwrap_new(idx),
+                        2,
+                    )),
+                    tmp2,
+                )
+                .emit(sink, info, state);
+                asm::inst::addq_rm::new(tmp1, tmp2).emit(sink, info, state);
+                asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
+                sink.defer_jump_table(MachDeferredJumpTable {
+                    targets: targets
+                        .iter()
+                        .chain(core::iter::once(default_target))
+                        .copied()
+                        .collect(),
+                    table_use,
+                    format: MachDeferredJumpTableFormat::SignedTable32,
+                });
+            } else if sink.can_defer_jump_table(LabelUse::JmpRel32) {
                 let scratch = |inst: &dyn Fn(&mut MachBuffer<Inst>, &mut EmitState)| {
                     let mut buf = MachBuffer::<Inst>::new();
                     inst(&mut buf, &mut state.clone());
@@ -866,10 +907,12 @@ pub(crate) fn emit(
                         .copied()
                         .collect(),
                     table_use,
-                    base_use,
-                    load_off,
-                    load_enc,
-                    scale: 1,
+                    format: MachDeferredJumpTableFormat::Narrow {
+                        base_use,
+                        load_off,
+                        load_enc,
+                        scale: 1,
+                    },
                 });
             } else {
                 // Load base address of jump table.

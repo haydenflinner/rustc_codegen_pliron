@@ -13,7 +13,7 @@ use jtcommon::*;
 
 #[test]
 fn forced_four_byte_entries() {
-    narrow_on();
+    narrow_x64_legacy_on();
     // SAFETY: the only test in this binary.
     unsafe { std::env::set_var("PLIRON_JT_WIDTH", "4") };
     let src = "function %f(i32, i64) -> i64 {
