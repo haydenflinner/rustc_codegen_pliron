@@ -672,3 +672,237 @@ block0(v0: i32, v1: i32, v2: i64, v3: i64, v4: i64):
         "expected single `cmpl` across all three selects without `xorl` clobbering flags (got {cmpl_count}):\n{asm_dup}"
     );
 }
+
+#[test]
+fn stack_slot_byte_fwd_eliminates_unaligned_option_chunk_store_reload_stalls() {
+    // Mirrors `miniz_oxide::inflate::core::decompress_fast`'s 5-byte
+    // `Option<[u8; 4]>` refill (`store.i32 word, ss0+1; store.i8 0, ss0;
+    // lo = load.i32 ss0; hi = load.i8 ptr+3; store.i32 lo, ss1; store.i8 hi, ss1+4;
+    // brif (ireduce.i8(lo) & 1), none, some { load.i32 ss1+1 }`):
+    // byte-level forwarding + egraph + constant-brif folding must collapse the
+    // entire sequence to a single 32-bit load + shift + or with zero stack frame
+    // accesses and zero discriminant tests.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %option_chunk_refill(i64, i64, i32) -> i64 system_v {
+    ss0 = explicit_slot 8, align = 8
+    ss1 = explicit_slot 8, align = 8
+
+block0(v0: i64, v1: i64, v2: i32):
+    v3 = stack_addr.i64 ss0
+    v4 = stack_addr.i64 ss1
+    v5 = load.i32 notrap v0
+    store notrap v5, v3+1
+    v6 = iconst.i8 0
+    store notrap v6, v3
+    v7 = load.i32 notrap v3
+    v8 = load.i8 notrap v0+3
+    store notrap v7, v4
+    store notrap v8, v4+4
+    v9 = ireduce.i8 v7
+    v10 = iconst.i8 1
+    v11 = band.i8 v9, v10
+    brif v11, block1, block2
+
+block1:
+    jump block3(v1)
+
+block2:
+    v12 = load.i32 notrap v4+1
+    v13 = uextend.i64 v12
+    v14 = ishl.i64 v13, v2
+    v15 = bor.i64 v1, v14
+    jump block3(v15)
+
+block3(v16: i64):
+    return v16
+}",
+    );
+    assert!(
+        !asm.contains("(%rsp)"),
+        "expected all non-escaping 5-byte Option<[u8;4]> stack stores/loads eliminated:\n{asm}"
+    );
+    assert!(
+        !asm.contains("testb"),
+        "expected constant Some discriminant test folded away completely:\n{asm}"
+    );
+}
+
+#[test]
+fn cold_join_param_proj_eliminates_per_probe_mask_copies_in_hash_chain() {
+    // Mirrors `miniz_oxide::deflate::core::compress_inner`'s unrolled hash-chain
+    // probes: each probe computes `dist = (cur - probe) & 0xffff` and
+    // `masked = probe & 0x7fff`, then branches on match equality to `block3(probe)`
+    // where `probe` is only used in `((ireduce.i32(cur) - ireduce.i32(probe)) & 0xffff)`
+    // and `probe & 0x7fff`. Forwarding `(dist, masked)` kills `probe` at
+    // `probe & 0x7fff` in each probe, avoiding register-preserving `movq` copies.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %hash_probes(i64, i64, i64, i64, i16, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i16, v5: i64):
+    v6 = ireduce.i32 v0
+    v7 = iconst.i64 0xffff
+    v8 = iconst.i64 0x7fff
+    v9 = iconst.i32 0xffff
+    v10 = uload16.i64 notrap v1
+    jump block6(v10)
+
+block6(v36: i64):
+    v11 = isub.i64 v0, v36
+    v12 = band.i64 v11, v7
+    v13 = icmp ugt v12, v5
+    brif v13, block4(v0), block1
+
+block1:
+    v14 = band.i64 v36, v8
+    v15 = iadd.i64 v2, v14
+    v16 = load.i16 notrap v15-1
+    v17 = icmp eq v16, v4
+    brif v17, block3(v36), block2
+
+block2:
+    v18 = iadd.i64 v14, v14
+    v19 = iadd.i64 v3, v18
+    v20 = uload16.i64 notrap v19
+    v21 = isub.i64 v0, v20
+    v22 = band.i64 v21, v7
+    v23 = icmp ugt v22, v5
+    brif v23, block4(v0), block5
+
+block5:
+    v24 = band.i64 v20, v8
+    v25 = iadd.i64 v2, v24
+    v26 = load.i16 notrap v25-1
+    v27 = icmp eq v26, v4
+    brif v27, block3(v20), block7
+
+block7:
+    v37 = iadd.i64 v24, v24
+    v38 = iadd.i64 v3, v37
+    v39 = uload16.i64 notrap v38
+    brif v39, block6(v39), block4(v24)
+
+block3(v28: i64):
+    v29 = ireduce.i32 v28
+    v30 = isub.i32 v6, v29
+    v31 = band.i32 v30, v9
+    brif v31, block8, block4(v0)
+
+block8:
+    v33 = band.i64 v28, v8
+    v40 = band.i32 v30, v9
+    v32 = uextend.i64 v40
+    v34 = iadd.i64 v32, v33
+    return v34
+
+block4(v35: i64):
+    return v35
+}",
+    );
+    let and_7fff = asm.matches("0x7fff").count() + asm.matches("32767").count();
+    assert_eq!(
+        and_7fff, 2,
+        "expected `block3..block8` duplicate `0x7fff` mask eliminated so only the 2 probes mask by 0x7fff (got {and_7fff}):\n{asm}"
+    );
+}
+
+#[test]
+fn stack_slot_byte_fwd_eliminates_stores_on_slot_shared_with_cold_sret_call() {
+    // Mirrors `decompress_fast` after `slotmerge` coalesces the 5-byte
+    // `Option<[u8; 4]>` refill slot with a cold 24-byte `sret` call buffer:
+    // byte-liveness DSE proves bytes 0..8 are killed by the unconditional
+    // post-`sret` load on an uninitialized-from-entry path, deleting all
+    // hot-path refill stack stores while preserving the cold `sret` call/loads.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %refill_with_cold_sret(i64, i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 24, align = 8
+    sig0 = (i64 sret, i64) system_v
+    fn0 = u0:1 sig0
+
+block0(v0: i64, v1: i64, v2: i64):
+    brif v2, block1, block4
+
+block1:
+    v3 = load.i32 notrap v0
+    v4 = stack_addr.i64 ss0
+    store notrap v3, v4+1
+    v5 = iconst.i8 0
+    store notrap v5, v4
+    v6 = load.i32 notrap v4
+    v7 = load.i8 notrap v0+3
+    store notrap v7, v4+4
+    v8 = ireduce.i8 v6
+    v9 = iconst.i8 1
+    v10 = band v8, v9
+    brif v10, block3, block2
+
+block2:
+    v11 = stack_addr.i64 ss0
+    v12 = load.i32 notrap v11+1
+    v13 = uextend.i64 v12
+    v14 = bor v1, v13
+    return v14
+
+block3:
+    return v1
+
+block4:
+    v15 = stack_addr.i64 ss0
+    call fn0(v15, v0)
+    v16 = load.i64 notrap v15
+    v17 = load.i64 notrap v15+8
+    v18 = iadd v16, v17
+    return v18
+}",
+    );
+    assert!(
+        !asm.contains("1(%rsp)") && !asm.contains("4(%rsp)"),
+        "expected unaligned +1/+4 refill stores/loads on sret-shared slot eliminated:\n{asm}"
+    );
+}
+
+#[test]
+fn narrow_band_cse_deduplicates_i64_and_i32_ring_buffer_masks() {
+    // Mirrors `miniz_oxide::deflate::core::compress_inner`'s dictionary
+    // insertion sites (`dict.b[(pos + 1) & 0x7fff] = byte; if (((pos + 1) as u32)
+    // & 0x7fff) < 0x101 { dict.b[((pos + 1) & 0x7fff) + 0x8000] = byte; }`),
+    // where `extends.isle` pushes `ireduce.i32` through `band` and `iadd`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %dict_insert(i64, i64, i64, i8) system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i8):
+    v4 = iadd.i64 v1, v2
+    v5 = iconst.i64 1
+    v6 = iadd.i64 v4, v5
+    v7 = iconst.i64 0x7fff
+    v8 = band.i64 v6, v7
+    v9 = iadd.i64 v0, v8
+    store notrap v3, v9
+    v10 = ireduce.i32 v8
+    v11 = iconst.i32 0x101
+    v12 = icmp ult v10, v11
+    brif v12, block1, block2
+
+block1:
+    store notrap v3, v9+0x8000
+    jump block2
+
+block2:
+    return
+}",
+    );
+    let and_7fff = asm.matches("0x7fff").count() + asm.matches("32767").count();
+    assert_eq!(
+        and_7fff, 1,
+        "expected parallel i64 and i32 `0x7fff` ring-buffer masks deduplicated to 1 `and` (got {and_7fff}):\n{asm}"
+    );
+}

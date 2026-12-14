@@ -4101,3 +4101,41 @@ entries and is not in this bug class.
     `PLIRON_FLAGDUP` compare matches a duplicate compare ahead
     (`regex_syntax::try_is_word_character`). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+160. Byte-granular store-to-load forwarding and byte-liveness dead-store
+    elimination on non-escaping little-endian `ExplicitSlot`s
+    (`PLIRON_SLOT_BYTEFWD=0` off; `src/context.rs`): before the compile-path
+    egraph, propagate byte slices (`Const(u8)` and `ValByte { base, idx }`)
+    across small (`<= 32` B) fixed-offset stack slots in RPO (including slots
+    coalesced by `slotmerge` with unaliased `ArgumentPurpose::StructReturn`
+    out-param calls, clobbering state across the `sret` call), reconstruct
+    overlapping/shifted integer loads directly in registers, fold resulting
+    constant-condition `brif`s after the egraph, and run backward `u32`
+    byte-liveness DSE (removing the unaligned `Option<[u8; 4]>` `+0`/`+1`
+    partial store-forwarding pipeline stalls and dead refill stores in
+    `miniz_oxide::inflate::core::decompress_fast`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+161. Join-block precomputed projection parameter forwarding
+    (`PLIRON_JOIN_PROJ=0` off; `src/context.rs`): when a forward
+    multi-predecessor join block `J` receives an integer parameter `p` whose
+    only uses across `J`'s dominated region reduce to `1..=2` distinct
+    mask/masked-difference projections (`band(p, mask)` and
+    `band(isub(ireduce(L), ireduce(p)), mask)`, grouping rematerialized clones),
+    and every incoming edge already has those projected values precomputed in a
+    dominating block, forward the precomputed projections as block parameters so
+    raw `arg` dies at its two-address `band` in each predecessor (eliminating
+    the three per-probe `mov` copies before `and $0x7fff` and five remat-cloned
+    masks in `miniz_oxide` `compress_inner`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+162. Post-egraph cross-width 32-bit-mask `band` deduplication
+    (`PLIRON_NARROW_BAND_CSE=0` off; `src/context.rs` `narrow_band_cse`): when
+    `extends.isle` pushes `ireduce.i32` down through `band.i64(E, mask)` and
+    `iadd.i64` (`0 < mask <= u32::MAX`), deduplicate dominated `band.i32` /
+    `band.i64` pairs sharing the same canonical modulo-`2^32` linear key
+    `(a64, b64, k32, mask32)` via zero-cost `ireduce.i32` / `uextend.i64` and
+    prune the dead duplicate `iadd.i32`/`ireduce.i32` chain (eliminating
+    duplicate `lea` + `and $0x7fff` pairs across all 10+ dictionary-insertion
+    sites in `miniz_oxide::deflate::core::compress_inner`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
