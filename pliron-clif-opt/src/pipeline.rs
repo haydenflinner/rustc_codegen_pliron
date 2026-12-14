@@ -4372,7 +4372,7 @@ fn s_switchadapt(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_eqtree(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = crate::eqtree::run(&mut p.clctx.func);
+    let k = crate::eqtree::run_with_target(&mut p.clctx.func, &p.target);
     if k > 0 {
         an.invalidate(&p.clctx.func);
         if p.dump {

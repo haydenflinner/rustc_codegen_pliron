@@ -132,3 +132,149 @@ block0(v0: i32):
     assert_eq!(icmps.len(), 1, "Entire 7-op chain collapses to 1 icmp");
 }
 
+#[test]
+fn brthread_eq_and_eqtree_table_collapse_keyword_daisy_chain() {
+    use cranelift_codegen::dominator_tree::DominatorTree;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+
+    // Exact CFG shape of `syn::ident::parsing::accept_as_ident` (`match &str`):
+    // sequential `(if len == L_i { if payload == P_i { return 0 } })` diamonds
+    // with duplicate lengths (`len == 5` and `len == 2` appear twice).
+    let clif = r#"
+function u0:0(i64, i32) -> i8 fast {
+block0(v0: i64, v1: i32):
+    v2 = iconst.i64 1
+    v3 = iconst.i64 8
+    v4 = iconst.i8 1
+    jump block192(v2, v3, v4)
+
+block192(v10: i64, v12: i64, v91: i8):
+    v5 = iconst.i64 0
+    v6 = iadd v0, v5
+    v7 = iconst.i32 0
+    v8 = iadd v1, v7
+    v11 = icmp eq v6, v10
+    brif v11, block10(v8), block1
+
+block10(v80: i32):
+    v100 = iconst.i32 95
+    v101 = icmp eq v80, v100
+    v300 = iconst.i8 0
+    brif v101, block90(v300), block1
+
+block1:
+    v13 = icmp eq v6, v12
+    brif v13, block11, block2
+
+block11:
+    v102 = iconst.i32 101
+    v103 = icmp eq v8, v102
+    v301 = iconst.i8 0
+    brif v103, block90(v301), block2
+
+block2:
+    v14 = iconst.i64 2
+    v15 = icmp eq v6, v14
+    brif v15, block12, block3
+
+block12:
+    v104 = iconst.i32 102
+    v105 = icmp eq v8, v104
+    v302 = iconst.i8 0
+    brif v105, block90(v302), block3
+
+block3:
+    v16 = iconst.i64 5
+    v17 = icmp eq v6, v16
+    brif v17, block13, block4
+
+block13:
+    v106 = iconst.i32 103
+    v107 = icmp eq v8, v106
+    v303 = iconst.i8 0
+    brif v107, block90(v303), block4
+
+block4:
+    v18 = iconst.i64 6
+    v19 = icmp eq v6, v18
+    brif v19, block14, block5
+
+block14:
+    v108 = iconst.i32 104
+    v109 = icmp eq v8, v108
+    v304 = iconst.i8 0
+    brif v109, block90(v304), block5
+
+block5:
+    v20 = iconst.i64 3
+    v21 = icmp eq v6, v20
+    brif v21, block15, block6
+
+block15:
+    v110 = iconst.i32 105
+    v111 = icmp eq v8, v110
+    v305 = iconst.i8 0
+    brif v111, block90(v305), block6
+
+block6:
+    v200 = iconst.i8 0
+    brif v17, block16(v200), block7
+
+block16(v201: i8):
+    v112 = iconst.i32 106
+    v113 = icmp eq v8, v112
+    brif v113, block90(v201), block7
+
+block7:
+    brif v15, block17, block90(v91)
+
+block17:
+    v114 = iconst.i32 107
+    v115 = icmp eq v8, v114
+    v307 = iconst.i8 0
+    brif v115, block90(v307), block90(v91)
+
+block90(v90: i8):
+    return v90
+}
+"#;
+    // Baseline (`eq_on = false`): every `block1..block7` has 2 predecessors,
+    // so neither `brthread` nor `eqtree` fires.
+    let mut base_f = parse_functions(clif).expect("parse").remove(0);
+    let cfg = ControlFlowGraph::with_function(&base_f);
+    let mut dt = DominatorTree::new();
+    dt.compute(&base_f, &cfg);
+    assert_eq!(
+        pliron_clif_opt::brthread::run_with_opts(&mut base_f, &cfg, &dt, false),
+        0
+    );
+    assert_eq!(
+        pliron_clif_opt::eqtree::run_with_opts(&mut base_f, &pliron_cfg::target::Target::host(), false),
+        0
+    );
+
+    // With `PLIRON_BRTHREAD_EQ=1` + `PLIRON_EQTREE_TABLE=1`: all arm misses
+    // thread to the next same-length arm (or `block91`) and the 6 distinct
+    // lengths (`1, 2, 3, 5, 6, 8`) collapse into one `br_table`.
+    let mut opt_f = parse_functions(clif).expect("parse").remove(0);
+    let cfg = ControlFlowGraph::with_function(&opt_f);
+    let mut dt = DominatorTree::new();
+    dt.compute(&opt_f, &cfg);
+    let threaded = pliron_clif_opt::brthread::run_with_opts(&mut opt_f, &cfg, &dt, true);
+    assert_eq!(threaded, 7, "all 7 upstream arm miss-edges thread");
+    let tables = pliron_clif_opt::eqtree::run_with_opts(&mut opt_f, &pliron_cfg::target::Target::host(), true);
+    assert_eq!(tables, 1, "resulting single-pred length chain collapses to 1 br_table");
+
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verifier::verify_function(&opt_f, &flags)
+        .expect("valid CLIF after brthread_eq + eqtree_table");
+    let br_tables = opt_f
+        .layout
+        .blocks()
+        .flat_map(|b| opt_f.layout.block_insts(b))
+        .filter(|&i| opt_f.dfg.insts[i].opcode() == Opcode::BrTable)
+        .count();
+    assert_eq!(br_tables, 1);
+}
+
+
