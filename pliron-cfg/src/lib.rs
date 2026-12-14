@@ -38,6 +38,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: multi-stage conjunctive drop-glue entry guards (`1..=4`
+    // stages, e.g. `toml_edit::repr::Decor` `*p == -1 && *(p + 24) == -1`),
+    // `ptrtoint` pointer-niche `Option<Box<T>>` guards, dead `assume` backward
+    // slicing, bottom-up wrapper propagation, and doomed cleanup-block skipping
+    // in `partinline`. Isolated A/B on Linux x86-64 PMU (8/8 bit-exact):
+    // `toml_roundtrip` -11.92M retired instructions (1,381.65M -> 1,369.73M,
+    // 163.44 -> 153.98 ms, 1.195x -> 1.185x insns), `syn_parse` -0.90M retired
+    // instructions, `.text` +1.9 KB (+0.04%). `PLIRON_PARTINLINE_MULTI=0` off.
+    "PLIRON_PARTINLINE_MULTI",
     // 2026-12-14: thread correlated constant-equality/comparison facts across
     // multi-instruction pure test blocks in `brthread` (un-sharing GVN-merged
     // `icmp` conditions and peeling single-pred block-param constants) and
