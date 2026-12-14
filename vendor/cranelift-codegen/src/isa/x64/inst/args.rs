@@ -659,10 +659,24 @@ impl SyntheticAmode {
     pub(crate) fn aligned(&self) -> bool {
         match self {
             SyntheticAmode::Real(addr) => addr.aligned(),
-            &SyntheticAmode::IncomingArg { .. }
+            SyntheticAmode::ConstantOffset(_) => true,
+            // PLIRON: `SlotOffset`, `SpillOffset`, and `IncomingArg` are NOT
+            // guaranteed 16-byte aligned at ISLE lowering time: `to_amode`
+            // folds arbitrary byte offsets (`stack_addr ss + 8`) into
+            // `SlotOffset` discarding `MemFlags::aligned()`, stack arguments
+            // are only 8-byte aligned, and frameless leaf functions
+            // (`FunctionCalls::None` or post-regalloc pushed GPR counts) do not
+            // 16-byte align `%rsp`. Returning `false` emits an unaligned
+            // `movdqu`/`movups` load instead of faulting with `#GP` on legacy
+            // SSE memory operands (`paddq 0x18(%rsp), %xmm0` in `flate2`).
+            SyntheticAmode::IncomingArg { .. }
             | SyntheticAmode::SlotOffset { .. }
-            | SyntheticAmode::SpillOffset { .. }
-            | SyntheticAmode::ConstantOffset { .. } => true,
+            | SyntheticAmode::SpillOffset { .. } => {
+                static UNSAFE_ALIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *UNSAFE_ALIGNED.get_or_init(|| {
+                    std::env::var("PLIRON_UNSAFE_SLOT_ALIGNED").as_deref() == Ok("1")
+                })
+            }
         }
     }
 

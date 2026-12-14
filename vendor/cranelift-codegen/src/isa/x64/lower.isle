@@ -931,6 +931,17 @@
 
 ;; `i64` and smaller.
 
+;; PLIRON (`PLIRON_X64_WIDE_SHL`, default on, `=0` off): widen `$I8` and `$I16`
+;; constant `ishl` to 32-bit `shll` (matching `x64_{add,sub,and,or,xor}_break_deps`)
+;; so the full 32-bit GPR is written without `0x66` prefixes or 16-bit -> 32-bit
+;; partial-register stalls (`shl $5, %r13w; xor %esi, %r13d` in `compress_inner`).
+(rule 0 (lower (ishl $I8 src (u64_from_iconst amt)))
+      (if-let sh (pliron_wide_shl_u8 8 amt))
+      (x64_shl $I32 src (Imm8Gpr.Imm8 sh)))
+(rule 0 (lower (ishl $I16 src (u64_from_iconst amt)))
+      (if-let sh (pliron_wide_shl_u8 16 amt))
+      (x64_shl $I32 src (Imm8Gpr.Imm8 sh)))
+
 (rule -1 (lower (ishl (fits_in_64 ty) src amt))
       (x64_shl ty src (put_masked_in_imm8_gpr amt ty)))
 

@@ -1616,8 +1616,14 @@
 
 (decl pure pliron_intcc_eq_ne (IntCC) bool)
 (extern constructor pliron_intcc_eq_ne pliron_intcc_eq_ne)
+(decl pure pliron_intcc_zext_cmp (IntCC) bool)
+(extern constructor pliron_intcc_zext_cmp pliron_intcc_zext_cmp)
+(decl pure pliron_intcc_zext_cmp_rhs (IntCC) bool)
+(extern constructor pliron_intcc_zext_cmp_rhs pliron_intcc_zext_cmp_rhs)
 (decl pure pliron_zero_ext_at_most (Value u16) bool)
 (extern constructor pliron_zero_ext_at_most pliron_zero_ext_at_most)
+(decl pure partial pliron_wide_shl_u8 (u64 u64) u8)
+(extern constructor pliron_wide_shl_u8 pliron_wide_shl_u8)
 
 ;; Actually sink a width-tagged load, returning its address. The returned
 ;; `SyntheticAmode` is then wrapped at the known width to form the final
@@ -4745,15 +4751,22 @@
 
 ;; pliron: rustc's narrow loads are usually `uload8/16/32` into i32/i64,
 ;; not an exact-width `load`, so the memory-compare rules above cannot see
-;; them. Equality against an in-range constant can be performed at the
-;; memory access width: both sides are zero-extended, and eq/ne depend only
-;; on equality of the low bits. This is the dominant parser state/tag shape
-;; (`cmpb $4, mem`, `cmpb $0, mem`) in syn/serde_json/miniz_oxide.
+;; them. Equality and (under `PLIRON_X64_ZEXT_CMP_ORD`, default on) unsigned
+;; ordered comparisons against an in-range unsigned constant or another value
+;; proven zero-extended to the same width are exact at the memory access width:
+;; both sides have zero upper bits, so CF and ZF match the wider unsigned cmp.
 (rule 20 (emit_cmp cc a @ (sinkable_zext_load_8 sl)
                   b @ (u64_from_iconst imm))
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (u64_lt_eq imm 127))
       (CondResult.CC (x64_cmp_mem $I8 (sink_load_8 sl) b) cc))
+;; Keep `$I16` ordered compares within `0..=127` (`simm8`, `0x66 0x83`) so we
+;; never introduce a 6-cycle Intel `0x66 0x81` `cmpw $imm16` LCP decoder stall.
+(rule 24 (emit_cmp cc a @ (sinkable_zext_load_16 sl)
+                  b @ (u64_from_iconst imm))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (u64_lt_eq imm 127))
+      (CondResult.CC (x64_cmp_mem $I16 (sink_load_16 sl) b) cc))
 (rule 19 (emit_cmp cc a @ (sinkable_zext_load_16 sl)
                   b @ (u64_from_iconst imm))
       (if-let true (pliron_intcc_eq_ne cc))
@@ -4761,23 +4774,21 @@
       (CondResult.CC (x64_cmp_mem $I16 (sink_load_16 sl) b) cc))
 ;; For uload32 keep the immediate in the positive simm32 range: the generic
 ;; Value->GprMemImm conversion cannot materialize constants above INT32_MAX
-;; as immediates, and the exact-width equality cases that matter (zero and
-;; small bitmasks) are all below it.
+;; as immediates, and Rule 21 handles `2147483648..=4294967295` via `x64_cmpl_mi`.
 (rule 18 (emit_cmp cc a @ (sinkable_zext_load_32 sl)
                   b @ (u64_from_iconst imm))
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (u64_lt_eq imm 2147483647))
       (CondResult.CC (x64_cmp_mem $I32 (sink_load_32 sl) b) cc))
 
 ;; High halves of the raw-width immediate ranges. `x64_cmp_mem`'s generic
 ;; immediate extractors treat 8/16-bit immediates as signed when choosing a
-;; compact encoding, but x86 compares encode the raw byte/word. Equality only
-;; inspects ZF, so those raw values are valid at the narrowed width. Keep
+;; compact encoding, but x86 compares encode the raw byte/word/dword. Keep
 ;; these below the small-positive forms in priority so the latter still get
 ;; the shorter sign-extended imm8 encoding when available.
 (rule 23 (emit_cmp cc a @ (sinkable_zext_load_8 sl)
                   b @ (u64_from_iconst imm))
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (u64_lt_eq 128 imm))
       (if-let true (u64_lt_eq imm 255))
       (CondResult.CC (x64_cmpb_mi (gpr_mem_8_for_ty $I8 (sink_load_8 sl))
@@ -4793,33 +4804,78 @@
                      cc))
 (rule 21 (emit_cmp cc a @ (sinkable_zext_load_32 sl)
                   b @ (u64_from_iconst imm))
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (u64_lt_eq 2147483648 imm))
       (if-let true (u64_lt_eq imm 4294967295))
       (CondResult.CC (x64_cmpl_mi (gpr_mem_32_for_ty $I32 (sink_load_32 sl))
                                   (u64_truncate_into_u32 imm))
                      cc))
 
-;; The register form is only correct when the other operand is independently
+;; Swapped constant-on-LHS forms (`CONST cc uload{8,16,32}` -> `cmp mem, CONST`
+;; with `intcc_swap_args`).
+(rule 30 (emit_cmp cc (u64_from_iconst imm) b @ (sinkable_zext_load_8 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (u64_lt_eq imm 255))
+      (CondResult.CC (x64_cmpb_mi (gpr_mem_8_for_ty $I8 (sink_load_8 sl))
+                                  (u64_truncate_into_u8 imm))
+                     (intcc_swap_args cc)))
+(rule 29 (emit_cmp cc a @ (u64_from_iconst imm) b @ (sinkable_zext_load_16 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (u64_lt_eq imm 127))
+      (CondResult.CC (x64_cmp_mem $I16 (sink_load_16 sl) a)
+                     (intcc_swap_args cc)))
+(rule 28 (emit_cmp cc a @ (u64_from_iconst imm) b @ (sinkable_zext_load_32 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (u64_lt_eq imm 2147483647))
+      (CondResult.CC (x64_cmp_mem $I32 (sink_load_32 sl) a)
+                     (intcc_swap_args cc)))
+(rule 31 (emit_cmp cc (u64_from_iconst imm) b @ (sinkable_zext_load_32 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (u64_lt_eq 2147483648 imm))
+      (if-let true (u64_lt_eq imm 4294967295))
+      (CondResult.CC (x64_cmpl_mi (gpr_mem_32_for_ty $I32 (sink_load_32 sl))
+                                  (u64_truncate_into_u32 imm))
+                     (intcc_swap_args cc)))
+
+;; The register form is exact whenever the other operand is independently
 ;; proven zero-extended to the same width (another uload, a `uextend`, or a
-;; sufficiently narrow mask). Equality then still cannot depend on the
-;; discarded upper bits. The second value is materialized, never sunk, so x64
-;; still gets only one memory operand.
+;; sufficiently narrow mask). Neither equality nor unsigned ordering can depend
+;; on upper bits that are zero on both sides. Only one side is sunk so x64
+;; gets a single memory operand (handles both LHS and RHS `uload`s, e.g.
+;; `PikeVM::search_imp` byte-range NFA transitions `start <= b && b <= end`).
 (rule 17 (emit_cmp cc a @ (sinkable_zext_load_8 sl) b)
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (pliron_not_iconst b))
       (if-let true (pliron_zero_ext_at_most b 8))
       (CondResult.CC (x64_cmp_mem_reg $I8 (sink_load_8 sl) (put_in_gpr b)) cc))
 (rule 16 (emit_cmp cc a @ (sinkable_zext_load_16 sl) b)
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (pliron_not_iconst b))
       (if-let true (pliron_zero_ext_at_most b 16))
       (CondResult.CC (x64_cmp_mem_reg $I16 (sink_load_16 sl) (put_in_gpr b)) cc))
 (rule 15 (emit_cmp cc a @ (sinkable_zext_load_32 sl) b)
-      (if-let true (pliron_intcc_eq_ne cc))
+      (if-let true (pliron_intcc_zext_cmp cc))
       (if-let true (pliron_not_iconst b))
       (if-let true (pliron_zero_ext_at_most b 32))
       (CondResult.CC (x64_cmp_mem_reg $I32 (sink_load_32 sl) (put_in_gpr b)) cc))
+(rule 27 (emit_cmp cc a b @ (sinkable_zext_load_8 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (pliron_not_iconst a))
+      (if-let true (pliron_zero_ext_at_most a 8))
+      (CondResult.CC (x64_cmp_mem_reg $I8 (sink_load_8 sl) (put_in_gpr a))
+                     (intcc_swap_args cc)))
+(rule 26 (emit_cmp cc a b @ (sinkable_zext_load_16 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (pliron_not_iconst a))
+      (if-let true (pliron_zero_ext_at_most a 16))
+      (CondResult.CC (x64_cmp_mem_reg $I16 (sink_load_16 sl) (put_in_gpr a))
+                     (intcc_swap_args cc)))
+(rule 25 (emit_cmp cc a b @ (sinkable_zext_load_32 sl))
+      (if-let true (pliron_intcc_zext_cmp_rhs cc))
+      (if-let true (pliron_not_iconst a))
+      (if-let true (pliron_zero_ext_at_most a 32))
+      (CondResult.CC (x64_cmp_mem_reg $I32 (sink_load_32 sl) (put_in_gpr a))
+                     (intcc_swap_args cc)))
 
 ;; For I128 values (held in two GPRs), the instruction sequences depend on what
 ;; kind of condition is tested.
