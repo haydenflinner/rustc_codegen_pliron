@@ -4118,15 +4118,18 @@ entries and is not in this bug class.
 
 161. Join-block precomputed projection parameter forwarding
     (`PLIRON_JOIN_PROJ=0` off, `=2` opt-in for 1->2 splitting, default `1`;
-    `src/context.rs`): when a forward multi-predecessor join block `J` receives
-    an integer parameter `p` whose only uses across `J`'s dominated region
-    reduce to a single distinct mask/masked-difference projection (`band(p,
-    mask)` or `band(isub(ireduce(L), ireduce(p)), mask)`, grouping
-    rematerialized clones; up to 2 under `PLIRON_JOIN_PROJ=2`), and every
-    incoming edge already has those projected values precomputed in a dominating
-    block, forward the precomputed projection as the block parameter so raw
-    `arg` dies at its two-address `band` in each predecessor without expanding
-    live parameter count across high-pressure loop bodies. Regression:
+    `PLIRON_JOIN_PROJ_SUBMASK=0` off; `src/context.rs`): when a forward
+    multi-predecessor join block `J` receives an integer parameter `p` whose
+    only uses across `J`'s dominated region reduce to a single distinct
+    mask/masked-difference projection (`band(p, mask)`, `band(isub(L, p),
+    mask)`, or `band(isub(ireduce(L), ireduce(p)), mask)`, grouping
+    rematerialized clones; up to 2 under `PLIRON_JOIN_PROJ=2`), or a two-projection
+    pair `dist = (L - p) & (2^k - 1)` plus `idx = p & m_band` with `(m_band &
+    !(2^k - 1)) == 0` and `L` strictly dominating `J` (recovered `1 -> 1` in `J`
+    via `(L - dist) & m_band`), forward the precomputed projection as the sole
+    block parameter so raw `arg` dies at its two-address `band` in each
+    predecessor without expanding live parameter count across high-pressure loop
+    bodies (`miniz_oxide` `compress_inner` hash-chain probes). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
 162. Post-egraph cross-width 32-bit-mask `band` deduplication
@@ -4141,7 +4144,7 @@ entries and is not in this bug class.
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
 163. Post-egraph single-predecessor `Jump` block contraction
-    (`PLIRON_MERGE_JMP_BLOCKS=0` off; `src/context.rs`
+    (`PLIRON_MERGE_JMP_BLOCKS=0` off, `=2` opt-in acyclic-only; `src/context.rs`
     `merge_single_pred_jumps`): after egraph elaboration (preserving per-block
     `PLIRON_REMATCALL` / `PLIRON_REMAT_SADDR` rematerializations), contract
     reachable `A -> Jump(B)` chains when `B` (`!= A`, `!= entry`, matching
@@ -4149,7 +4152,8 @@ entries and is not in this bug class.
     either block is a 1-instruction trampoline or both are call-free with `<=
     32` combined instructions, preserving `unlikely_arm` and PGO profile counts
     while exposing cross-trampoline load sinking (`cmpl %edi, 8(%rsi,%rcx,8)` in
-    `regex_syntax::try_is_word_character`) and addressing-mode folding.
+    `regex_syntax::try_is_word_character`), addressing-mode folding, and in-loop
+    hash-chain probe submask projection forwarding (`compress_inner`).
     Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
 164. Post-egraph affine constant-`select` CSE
@@ -4206,4 +4210,40 @@ entries and is not in this bug class.
     `simm8` (`-128..=127`) to 32-bit `cmpl $imm32` to avoid 6-cycle Intel
     `0x66 0x81` Length-Changing Prefix frontend decoder stalls (`cmp $0x200,
     %cx` in `compress_block`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+169. x64 unsigned ordered & RHS narrow memory-compare sinking on `uload{8,16,32}`
+    (`PLIRON_X64_ZEXT_CMP_ORD=0` off; `src/isa/x64/inst.isle`,
+    `src/isa/x64/lower/isle.rs`): extend `sinkable_zext_load_{8,16,32}` memory
+    compares from equality-only LHS rules to all unsigned condition codes
+    (`eq`, `ne`, `ult`, `ule`, `ugt`, `uge`) against in-range unsigned constants
+    (`0..=255` for `$I8`, `0..=127` LCP-free `simm8` for `$I16`, `0..=u32::MAX`
+    for `$I32`) and `pliron_zero_ext_at_most` registers in either LHS or RHS
+    operand position (folding NFA byte-range checks `start <= b && b <= end` in
+    `PikeVM::search_imp` directly into single-instruction `cmpb`s). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+170. x64 `SyntheticAmode::aligned` legacy-SSE `#GP` miscompile fix
+    (`src/isa/x64/inst/args.rs`; bisection-only probe
+    `PLIRON_UNSAFE_SLOT_ALIGNED=1`): stop claiming 16-byte alignment on
+    `SyntheticAmode::{SlotOffset, SpillOffset, IncomingArg}` during ISLE
+    lowering. `to_amode` folds arbitrary `stack_addr ss + off` (`off = 8`) into
+    `SlotOffset` discarding `MemFlags::aligned()`, stack arguments are only
+    8-byte aligned, and frameless leaf functions do not 16-byte align `%rsp`, so
+    sinking a 128-bit `load` from `ss + 8` into a legacy-SSE `XmmMemAligned`
+    ALU memory operand emitted `paddq 0x18(%rsp), %xmm0` and faulted with `#GP`
+    in `<flate2::zio::mem::Decompress as Ops>::run`. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+171. x64 `0x66 0x83` 16-bit `simm8` Group-1 ALU encoding (`PLIRON_X64_ALU16_SXB=0`
+    off; `src/isa/x64/inst/emit.rs`) and 32-bit `$I8`/`$I16` immediate `ishl`
+    dependency-breaking (`PLIRON_X64_WIDE_SHL=0` off; `src/isa/x64/lower.isle`,
+    `src/isa/x64/inst.isle`, `src/isa/x64/lower/isle.rs`): shrink
+    `{add,adc,sub,sbb,and,or,xor}w_mi` (and `lock_*w_mi`) with `-128..=127`
+    immediates from `0x66 0x81 /r iw` (6-cycle Intel LCP frontend decoder stall
+    on `addw $1, (%rcx,%rdi,2)` and `addw $1, 0x200(%rcx,%rdx,2)` in
+    `miniz_oxide` `compress_inner`) to `0x66 0x83 /r ib`; and widen `$I8`/`$I16`
+    constant `ishl` to 32-bit `shll` (matching `x64_{add,sub}_break_deps` to
+    eliminate `0x66` prefixes and 16-bit -> 32-bit partial-register stalls on
+    `shl $5, %r13w; xor %esi, %r13d` in `compress_inner`). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.

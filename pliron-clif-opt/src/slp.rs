@@ -909,8 +909,8 @@ impl Ctx<'_> {
     /// in-bounds without faulting: either inside a sized stack slot, or both
     /// boundary bytes `lo_off` and `lo_off + 31` are accessed by `notrap` loads
     /// on the same linear key in this block (e.g. 4-channel RGBA unpacking).
-    fn range32_in_bounds(&self, key: &[(Value, i64)], lo_off: i64) -> bool {
-        if let Some(ss) = lin_slot(self.func, key)
+    fn range32_in_bounds(&self, key: &[(LinBase, i64)], lo_off: i64) -> bool {
+        if let Some(ss) = lin_slot_exact(self.func, key)
             && lo_off >= 0
             && lo_off
                 .checked_add(32)
@@ -1181,6 +1181,52 @@ impl Ctx<'_> {
         })
     }
 
+    /// Find the highest-dominating `stack_addr` of `(ss, offset = 0)` with type
+    /// `ptr_ty` available at `self.emit`, so separate `stack_addr` instructions
+    /// for the same `StackSlot` (e.g. after `cparm`/`unroll`) share a single
+    /// canonical base SSA `Value` across all RGBA channel packs.
+    fn find_avail_stack_addr(&self, ss: StackSlot, ptr_ty: Type) -> Option<Value> {
+        let mut chain: SmallVec<[Block; 8]> = SmallVec::new();
+        let mut cur = self.domtree.idom(self.block);
+        while let Some(b) = cur {
+            chain.push(b);
+            cur = self.domtree.idom(b);
+        }
+        for &b in chain.iter().rev() {
+            for i in self.func.layout.block_insts(b) {
+                if let InstructionData::StackAddr {
+                    opcode: Opcode::StackAddr,
+                    stack_slot,
+                    offset,
+                } = self.func.dfg.insts[i]
+                    && stack_slot == ss
+                    && i32::from(offset) == 0
+                {
+                    let res = self.func.dfg.first_result(i);
+                    if self.func.dfg.value_type(res) == ptr_ty {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+        for &i in &self.insts[..self.emit] {
+            if let InstructionData::StackAddr {
+                opcode: Opcode::StackAddr,
+                stack_slot,
+                offset,
+            } = self.func.dfg.insts[i]
+                && stack_slot == ss
+                && i32::from(offset) == 0
+            {
+                let res = self.func.dfg.first_result(i);
+                if self.func.dfg.value_type(res) == ptr_ty {
+                    return Some(res);
+                }
+            }
+        }
+        None
+    }
+
     /// Pack 8 stride-4 `u8 -> u16` loads from `base + pixel_off + 4*k + chan`
     /// into 2× `load.i32x4` + `ushr` + `band 0xff` + `snarrow` (`i16x8`).
     fn pack_stride4_u8_to_u16(&mut self, vals: &[Value]) -> Option<Pack> {
@@ -1218,14 +1264,24 @@ impl Ctx<'_> {
         })?;
         let pixel_off = off0 - i64::from(chan);
         // Prefer canonical `(base_val, pixel_off)` when `key` is a single
-        // dominating base pointer so all 4 RGBA channels emit identical loads.
-        let (base, off) = if key.len() == 1
-            && key[0].1 == 1
-            && self.avail(key[0].0)
+        // dominating base pointer or stack slot so all 4 RGBA channels emit
+        // identical loads that LCSE/GVN merge into one pair.
+        let canonical_base = if key.len() == 1 && key[0].1 == 1 {
+            match key[0].0 {
+                LinBase::Val(v) if self.avail(v) => Some(v),
+                LinBase::Slot(ss) => {
+                    self.find_avail_stack_addr(ss, self.func.dfg.value_type(arg0))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (base, off) = if let Some(cbase) = canonical_base
             && i32::try_from(pixel_off).is_ok()
             && pixel_off.checked_add(16).and_then(|x| i32::try_from(x).ok()).is_some()
         {
-            (key[0].0, pixel_off)
+            (cbase, pixel_off)
         } else {
             let adj_imm = imm0.checked_sub(i64::from(chan))?;
             i32::try_from(adj_imm).ok()?;
@@ -1237,21 +1293,60 @@ impl Ctx<'_> {
         };
         // Anchor the two 16-byte loads at the original scalar loads' site
         // (`max_lp`) whenever all 8 scalar loads precede every member store and
-        // have no intervening writer between them. This lets all 4 RGBA channels
-        // (R, G, B, A) unpack cleanly even when R's stores to an output struct
-        // sit between the shared pixel loads and G/B/A's unpacks, and places all
-        // 4 channels' loads adjacent so GVN/LCSE merges them into one pair.
+        // have no intervening writer between them. When reading from a sized
+        // local stack slot (`ss`), hoist the anchor past earlier provably
+        // disjoint stores (e.g. previous RGBA channels' output writes to an
+        // entry pointer parameter or distinct scratch slots) so all 4 channels'
+        // vector loads sit adjacent at the top of the block and CSE into one pair.
         let min_lp = lanes.iter().map(|&(_, p, _)| p).min().unwrap();
         let max_lp = lanes.iter().map(|&(_, p, _)| p).max().unwrap();
-        let early_ok = max_lp < self.emit
-            && self.members.iter().all(|&m| pos_at(self.pos, m) > max_lp)
-            && self.avail_at(base, max_lp)
-            && (min_lp + 1..max_lp).all(|pp| !writer(self.func, self.insts[pp]));
+        let slot_hoist_ok = slp_slot_canon()
+            && lin_slot_exact(self.func, &key).is_some()
+            && min_lp < self.emit
+            && self.members.iter().all(|&m| pos_at(self.pos, m) > min_lp)
+            && self.avail_at(base, min_lp)
+            && (min_lp + 1..max_lp).all(|pp| {
+                let pi = self.insts[pp];
+                let op = self.func.dfg.insts[pi].opcode();
+                if op.is_call() || op.other_side_effects() || op.can_trap() {
+                    return false;
+                }
+                if !writer(self.func, pi) {
+                    return true;
+                }
+                self.inst_lin(pi).is_some_and(|(il, isz, is_st)| {
+                    is_st && lin_disjoint(self.func, &il.0, il.1, isz, &key, pixel_off, 32)
+                })
+            });
+        let early_ok = slot_hoist_ok
+            || (max_lp < self.emit
+                && self.members.iter().all(|&m| pos_at(self.pos, m) > max_lp)
+                && self.avail_at(base, max_lp)
+                && (min_lp + 1..max_lp).all(|pp| !writer(self.func, self.insts[pp])));
         let load_at = if early_ok {
+            let mut anchor = if slot_hoist_ok { min_lp } else { max_lp };
+            if slot_hoist_ok {
+                while anchor > 0 && self.avail_at(base, anchor - 1) {
+                    let prev_i = self.insts[anchor - 1];
+                    let op = self.func.dfg.insts[prev_i].opcode();
+                    if op.is_call() || op.other_side_effects() || op.can_trap() {
+                        break;
+                    }
+                    if writer(self.func, prev_i) {
+                        let Some((il, isz, true)) = self.inst_lin(prev_i) else {
+                            break;
+                        };
+                        if !lin_disjoint(self.func, &il.0, il.1, isz, &key, pixel_off, 32) {
+                            break;
+                        }
+                    }
+                    anchor -= 1;
+                }
+            }
             for (_, _, extra) in lanes {
                 self.tree.extend(extra);
             }
-            Some(self.insts[max_lp])
+            Some(self.insts[anchor])
         } else {
             // Record every pixel's full 4-byte span in `tloads` so intervening
             // store checks see all 32 read bytes `[pixel_off, pixel_off + 32)`.
@@ -1367,7 +1462,18 @@ pub(crate) fn base_off(func: &Function, ptr: Value) -> (Value, i64) {
 /// (`p + (i + k)*esz` vs `p + i*esz`) land in one group. `base_off`'s
 /// `iadd(ptr, iconst)` peel misses that shape once an `imul`-by-esz
 /// wraps the varying index, which is exactly what unrolled loops emit.
-type Lin = (SmallVec<[(Value, i64); 8]>, i64);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum LinBase {
+    Val(Value),
+    Slot(StackSlot),
+}
+
+#[inline]
+fn slp_slot_canon() -> bool {
+    crate::pass_enabled("PLIRON_SLP_SLOT_CANON")
+}
+
+type Lin = (SmallVec<[(LinBase, i64); 8]>, i64);
 
 /// `lin`'s recursion budget and term cap: real address expressions are a
 /// handful of adds deep; beyond that the form isn't a linear address.
@@ -1375,11 +1481,11 @@ const LIN_DEPTH: usize = 12;
 const LIN_TERMS: usize = 16;
 
 fn lin(func: &Function, v: Value) -> Option<Lin> {
-    let mut terms: SmallVec<[(Value, i64); 16]> = SmallVec::new();
+    let mut terms: SmallVec<[(LinBase, i64); 16]> = SmallVec::new();
     let mut k = 0i64;
     lin_add(func, v, 1, &mut terms, &mut k, 0)?;
     terms.sort_unstable();
-    let mut merged: SmallVec<[(Value, i64); 8]> = SmallVec::with_capacity(terms.len());
+    let mut merged: SmallVec<[(LinBase, i64); 8]> = SmallVec::with_capacity(terms.len());
     for (t, c) in terms {
         match merged.last_mut() {
             Some(&mut (lt, ref mut lc)) if lt == t => {
@@ -1393,12 +1499,13 @@ fn lin(func: &Function, v: Value) -> Option<Lin> {
 }
 
 /// Fold `mul·v` into the linear form: additive ops recurse, `imul`/`ishl`
-/// by a constant scale the coefficient, everything else is a leaf term.
+/// by a constant scale the coefficient, `stack_addr` canonicalizes to its
+/// `StackSlot` + constant offset, and everything else is a leaf term.
 fn lin_add(
     func: &Function,
     v: Value,
     mul: i64,
-    terms: &mut SmallVec<[(Value, i64); 16]>,
+    terms: &mut SmallVec<[(LinBase, i64); 16]>,
     k: &mut i64,
     depth: usize,
 ) -> Option<()> {
@@ -1411,14 +1518,23 @@ fn lin_add(
         return Some(());
     }
     let ValueDef::Result(inst, 0) = func.dfg.value_def(v) else {
-        terms.push((v, mul));
+        terms.push((LinBase::Val(v), mul));
         return Some(());
     };
-    let leaf = |terms: &mut SmallVec<[(Value, i64); 16]>| {
-        terms.push((v, mul));
+    let leaf = |terms: &mut SmallVec<[(LinBase, i64); 16]>| {
+        terms.push((LinBase::Val(v), mul));
         Some(())
     };
     match func.dfg.insts[inst] {
+        InstructionData::StackAddr {
+            opcode: Opcode::StackAddr,
+            stack_slot,
+            offset,
+        } if slp_slot_canon() => {
+            *k = k.checked_add(i64::from(offset).checked_mul(mul)?)?;
+            terms.push((LinBase::Slot(stack_slot), mul));
+            Some(())
+        }
         InstructionData::Binary {
             opcode: Opcode::Iadd,
             args: [a, b],
@@ -1464,42 +1580,93 @@ fn lin_add(
     }
 }
 
-/// The stack slot a linear address is rooted in, if one term is a plain
+/// Exact constant-offset stack-slot root (`k == [(Slot(ss), 1)]`, no extra
+/// variable index terms), required for static `sized_stack_slots` bounds checks.
+fn lin_slot_exact(func: &Function, k: &[(LinBase, i64)]) -> Option<StackSlot> {
+    if k.len() != 1 || k[0].1 != 1 {
+        return None;
+    }
+    match k[0].0 {
+        LinBase::Slot(ss) => Some(ss),
+        LinBase::Val(t) => {
+            let ValueDef::Result(inst, 0) = func.dfg.value_def(t) else {
+                return None;
+            };
+            if let InstructionData::StackAddr {
+                opcode: Opcode::StackAddr,
+                stack_slot,
+                offset,
+            } = func.dfg.insts[inst]
+                && i32::from(offset) == 0
+            {
+                Some(stack_slot)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The stack slot a linear address is rooted in, if exactly one term is a
 /// `stack_addr` (coeff 1). Two accesses rooted at different slots are
 /// disjoint — the same rule `loadfwd`'s `kill` applies to `Root::S`
 /// pairs. Anything else (`Root::V`-shaped leaves, mixed terms) can't be
 /// proven disjoint this way.
-fn lin_slot(func: &Function, k: &[(Value, i64)]) -> Option<StackSlot> {
-    k.iter().find_map(|&(t, c)| {
-        if c != 1 {
-            return None;
-        }
-        let ValueDef::Result(inst, 0) = func.dfg.value_def(t) else {
-            return None;
+fn lin_slot(func: &Function, k: &[(LinBase, i64)]) -> Option<StackSlot> {
+    let mut found = None;
+    for &(t, c) in k {
+        let ss = match t {
+            LinBase::Slot(s) => Some(s),
+            LinBase::Val(v) => match func.dfg.value_def(v) {
+                ValueDef::Result(inst, 0) => match func.dfg.insts[inst] {
+                    InstructionData::StackAddr {
+                        opcode: Opcode::StackAddr,
+                        stack_slot,
+                        ..
+                    } => Some(stack_slot),
+                    _ => None,
+                },
+                _ => None,
+            },
         };
-        if let InstructionData::StackAddr {
-            opcode: Opcode::StackAddr,
-            stack_slot,
-            ..
-        } = func.dfg.insts[inst]
-        {
-            Some(stack_slot)
-        } else {
-            None
+        if let Some(s) = ss {
+            if c != 1 || found.is_some() {
+                return None;
+            }
+            found = Some(s);
         }
-    })
+    }
+    found
+}
+
+/// True when `k` is a direct constant offset from an entry-block parameter
+/// (`p + const`). A caller-supplied pointer passed at function entry existed
+/// before this frame's local `StackSlot`s were allocated, so `p + const` can
+/// never overlap any local `StackSlot` of this frame.
+fn lin_entry_param(func: &Function, k: &[(LinBase, i64)]) -> bool {
+    if k.len() != 1 || k[0].1 != 1 {
+        return false;
+    }
+    let LinBase::Val(v) = k[0].0 else {
+        return false;
+    };
+    let rv = func.dfg.resolve_aliases(v);
+    matches!(
+        func.dfg.value_def(rv),
+        ValueDef::Param(b, _) if Some(b) == func.layout.entry_block()
+    )
 }
 
 /// `[oa, oa+sa)` and `[ob, ob+sb)` provably don't overlap: equal term sets
-/// compare constant offsets (same expression ⇒ same base), and distinct
-/// stack-slot roots name different objects. Conservative `false`
-/// (may-alias) everywhere else.
+/// compare constant offsets (same expression ⇒ same base), distinct stack-slot
+/// roots name different objects, and an entry-block parameter + constant offset
+/// cannot point into a local stack slot of the current frame.
 fn lin_disjoint(
     func: &Function,
-    ka: &[(Value, i64)],
+    ka: &[(LinBase, i64)],
     oa: i64,
     sa: i64,
-    kb: &[(Value, i64)],
+    kb: &[(LinBase, i64)],
     ob: i64,
     sb: i64,
 ) -> bool {
@@ -1508,7 +1675,9 @@ fn lin_disjoint(
     }
     match (lin_slot(func, ka), lin_slot(func, kb)) {
         (Some(a), Some(b)) => a != b,
-        _ => false,
+        (Some(_), None) => slp_slot_canon() && lin_entry_param(func, kb),
+        (None, Some(_)) => slp_slot_canon() && lin_entry_param(func, ka),
+        (None, None) => false,
     }
 }
 
@@ -1901,7 +2070,7 @@ struct StoreInfo {
     /// Raw address operand (`args[1]`) — the merged store's base value.
     arg: Value,
     /// Linear terms of `arg` — the group key.
-    key: SmallVec<[(Value, i64); 8]>,
+    key: SmallVec<[(LinBase, i64); 8]>,
     /// Constant part of `arg`'s linear form plus the inst offset — the
     /// byte offset within the group.
     off: i64,
@@ -1989,7 +2158,7 @@ fn try_block<'d>(
         // (e.g. `tiny-skia`'s `load_8888` + 4 `source_over` channels sharing
         // `tmp`) never shadows a later packable store group at the same offsets.
         let mut by_key: Vec<(
-            SmallVec<[(Value, i64); 8]>,
+            SmallVec<[(LinBase, i64); 8]>,
             Type,
             MemFlagsData,
             Vec<Vec<&StoreInfo>>,
@@ -5032,6 +5201,79 @@ mod tests {
             ),
             1,
             "expected 4 scalar i32 block params replaced by 1 i32x4 block param:\n{text}"
+        );
+    }
+
+    #[test]
+    fn packs_stride4_rgba_across_duplicate_stack_addrs_and_output_stores() {
+        // Mirrors Windows x64 `tiny_skia::pipeline::lowp::{load_dst_tail, source_over_rgba_tail}`:
+        // lane 0 of R loads from a rematerialized `v20 = stack_addr.i64 ss0` while
+        // lanes 1..7 load from `v10 = stack_addr.i64 ss0` (from `block0`), and G
+        // unpacks after R's output store to `v0+208` (`v0` entry parameter).
+        // Canonicalizing `StackAddr` to `LinBase::Slot(ss0)` and hoisting G's
+        // `load.i32x4`s past R's disjoint output store packs both channels onto
+        // canonical `v10` at the top of `block1`.
+        let mut r_lanes = String::new();
+        let mut g_lanes = String::new();
+        for i in 0..8 {
+            let base = if i == 0 { "v20" } else { "v10" };
+            let rld = 100 + i * 2;
+            let rrd = rld + 1;
+            r_lanes.push_str(&format!(
+                "            v{rld} = uload8.i32 notrap {base}+{off}\n            v{rrd} = ireduce.i16 v{rld}\n            store notrap v{rrd}, v21+{st}\n",
+                off = i * 4,
+                st = i * 2,
+            ));
+            let gld = 200 + i * 2;
+            let grd = gld + 1;
+            g_lanes.push_str(&format!(
+                "            v{gld} = uload8.i32 notrap v20+{off}\n            v{grd} = ireduce.i16 v{gld}\n            store notrap v{grd}, v22+{st}\n",
+                off = i * 4 + 1,
+                st = i * 2,
+            ));
+        }
+        let src = format!(
+            "function %tail_rgba(i64) {{
+            ss0 = explicit_slot 32
+            ss1 = explicit_slot 16
+            ss2 = explicit_slot 16
+        block0(v0: i64):
+            v10 = stack_addr.i64 ss0
+            jump block1
+
+        block1:
+            v20 = stack_addr.i64 ss0
+            v21 = stack_addr.i64 ss1
+{r_lanes}            v30 = load.i64x2 notrap v21
+            store notrap v30, v0+208
+            v22 = stack_addr.i64 ss2
+{g_lanes}            v31 = load.i64x2 notrap v22
+            store notrap v31, v0+240
+            return
+        }}"
+        );
+        let mut func = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert_eq!(
+            packed, 16,
+            "expected both R (mixed stack_addrs) and G to SLP-pack:\n{func}"
+        );
+        let text = format!("{func}");
+        assert_eq!(
+            text.matches("store notrap").count(),
+            4,
+            "expected all 16 scalar i16 stores replaced by 2 vector i16x8 stores (+ 2 output stores):\n{text}"
+        );
+        let first_out_store = text.find("v0+208").expect("output store");
+        let last_vec_load = text.rfind("load.i32x4").expect("vector pixel loads");
+        assert!(
+            last_vec_load < first_out_store,
+            "expected G's vector loads hoisted above `store v0+208` onto canonical `v10`:\n{text}"
+        );
+        assert!(
+            text.matches("load.i32x4 notrap v10").count() == 4,
+            "expected all 4 vector loads rooted on dominating `v10` for LCSE:\n{text}"
         );
     }
 }

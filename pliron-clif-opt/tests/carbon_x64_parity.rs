@@ -1212,3 +1212,243 @@ block8:
         "expected ASCII `width = 1` fast path threaded and `width == 1` compare eliminated on all paths:\n{asm}"
     );
 }
+
+#[test]
+fn join_proj_submask_recovery_forwards_single_dist_and_recovers_ring_index() {
+    // Mirrors `miniz_oxide::deflate::core::compress_inner`'s hash-chain match
+    // join (`440afe`): each probe computes `dist = (cur - probe) & 0xffff` and
+    // `idx = probe & 0x7fff`, then branches on match equality to `block3(probe)`
+    // where BOTH `(cur - probe) & 0xffff` AND `probe & 0x7fff` are used.
+    // Because `0x7fff` is a submask of `0xffff = 2^16 - 1`, `((cur - dist) & 0x7fff)`
+    // recovers `probe & 0x7fff` bit-identically from `dist` alone (`1 -> 1` param,
+    // zero extra block parameters, eliminating the `0xffff` recomputation in `block3`).
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %probe_submask(i64, i64, i64, i64, i16, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i16, v5: i64):
+    v7 = iconst.i64 0xffff
+    v8 = iconst.i64 0x7fff
+    v10 = uload16.i64 notrap v1
+    v11 = isub.i64 v0, v10
+    v12 = band.i64 v11, v7
+    v13 = icmp ugt v12, v5
+    brif v13, block4(v0), block1
+
+block1:
+    v14 = band.i64 v10, v8
+    v15 = iadd.i64 v2, v14
+    v16 = load.i16 notrap v15
+    v17 = icmp eq v16, v4
+    brif v17, block3(v10), block2
+
+block2:
+    v18 = iadd.i64 v14, v14
+    v19 = iadd.i64 v3, v18
+    v20 = uload16.i64 notrap v19
+    v21 = isub.i64 v0, v20
+    v22 = band.i64 v21, v7
+    v23 = icmp ugt v22, v5
+    brif v23, block4(v0), block5
+
+block5:
+    v24 = band.i64 v20, v8
+    v25 = iadd.i64 v2, v24
+    v26 = load.i16 notrap v25
+    v27 = icmp eq v26, v4
+    brif v27, block3(v20), block4(v24)
+
+block3(v28: i64):
+    v29 = isub.i64 v0, v28
+    v30 = band.i64 v29, v7
+    v31 = band.i64 v28, v8
+    v32 = iadd.i64 v30, v31
+    return v32
+
+block4(v35: i64):
+    return v35
+}",
+    );
+    // Only the 2 probe blocks compute `& 0xffff` (`movzwl` / `andl $0xffff`);
+    // `block3`'s 3rd `& 0xffff` recomputation is eliminated by forwarding `dist`.
+    let mask_ffff = asm.matches("0xffff").count()
+        + asm.matches("65535").count()
+        + asm.matches("movzwl %").count();
+    assert_eq!(
+        mask_ffff, 2,
+        "expected `block3`'s `(cur - probe) & 0xffff` recomputation eliminated so only the 2 probes mask by 0xffff (got {mask_ffff}):\n{asm}"
+    );
+}
+
+#[test]
+fn zext_load_unsigned_ordered_and_rhs_cmp_fold_to_memory_cmpb() {
+    // Mirrors `PikeVM::search_imp`'s NFA byte-range transition checks:
+    // `start <=_u byte && byte <=_u end && tag <_u 200` where `start`, `end`,
+    // and `tag` are single-use `uload8.i32`s and `byte` is zero-extended to 8 bits.
+    // All three comparisons must sink their `uload8` directly into `cmpb` with
+    // zero standalone `movzbl` loads.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %nfa_byte_range(i64, i32) -> i32 system_v {
+block0(v0: i64, v1: i32):
+    v2 = iconst.i32 255
+    v3 = band.i32 v1, v2
+    v4 = uload8.i32 notrap v0
+    v5 = icmp ugt v4, v3
+    brif v5, block3, block1
+
+block1:
+    v6 = uload8.i32 notrap v0+1
+    v7 = icmp ugt v3, v6
+    brif v7, block3, block2
+
+block2:
+    v8 = uload8.i32 notrap v0+2
+    v9 = iconst.i32 200
+    v10 = icmp uge v8, v9
+    v11 = iconst.i32 1
+    v12 = iconst.i32 0
+    v13 = select.i32 v10, v12, v11
+    return v13
+
+block3:
+    v14 = iconst.i32 0
+    return v14
+}",
+    );
+    assert!(
+        !asm.lines().any(|l| l.contains("movzbl") && l.contains('(')),
+        "expected all three `uload8` unsigned ordered compares (LHS reg, RHS reg, high-u8 imm) sunk into `cmpb` with zero memory `movzbl` loads:\n{asm}"
+    );
+    let cmpb_cnt = asm.matches("cmpb ").count();
+    assert_eq!(
+        cmpb_cnt, 3,
+        "expected 3 `cmpb` memory comparisons (got {cmpb_cnt}):\n{asm}"
+    );
+}
+
+#[test]
+fn merge_single_pred_jumps_fuses_small_in_loop_split_blocks_by_default() {
+    // Verifies `merge_single_pred_jumps` contracts small call-free single-pred
+    // `Jump` blocks inside loops by default (`mode == 1`, disabled under `=0`
+    // or `=2` acyclic-only), enabling load sinking and submask probe recovery
+    // across `compress_inner`'s hash-chain loop.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %in_loop_split(i64, i64, i32) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i32):
+    v3 = iconst.i64 0
+    jump block1(v3)
+
+block1(v4: i64):
+    v5 = icmp ult v4, v1
+    brif v5, block2, block4
+
+block2:
+    v6 = iconst.i64 2
+    v7 = ishl.i64 v4, v6
+    v8 = iadd.i64 v0, v7
+    v9 = load.i32 notrap v8
+    jump block3
+
+block3:
+    v10 = icmp ugt v9, v2
+    v11 = iconst.i64 1
+    v12 = iconst.i64 2
+    v13 = select.i64 v10, v11, v12
+    v14 = iadd.i64 v4, v13
+    jump block1(v14)
+
+block4:
+    return v4
+}",
+    );
+    assert!(
+        !asm.contains("movl ("),
+        "expected small in-loop `block2 -> jump block3` contracted so `load.i32` sinks directly into `cmpl`:\n{asm}"
+    );
+}
+
+#[test]
+fn unaligned_stack_slot_128bit_load_does_not_sink_into_legacy_sse_paddq() {
+    // Regression for `<flate2::zio::mem::Decompress as Ops>::run` `#GP` fault:
+    // `to_amode` folds `load.i64x2 notrap (stack_addr ss0+8)` into
+    // `SyntheticAmode::SlotOffset { simm32: 8 }`. On baseline non-AVX x86-64,
+    // legacy SSE `paddq mem, %xmm` requires 16-byte alignment and faults with
+    // `#GP` at `ss0 + 8` (`0x18(%rsp)`). `SyntheticAmode::aligned()` must return
+    // `false` so `load_xmm_unaligned` emits `movdqu` + register-register `paddq`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %slot_plus_8_paddq(i64) -> i64x2 system_v {
+    ss0 = explicit_slot 24, align = 8
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v2 = load.i64x2 notrap v0+8
+    v3 = load.i64x2 notrap v1+8
+    v4 = iadd.i64x2 v2, v3
+    return v4
+}",
+    );
+    assert!(
+        !asm.lines().any(|l| l.contains("paddq") && l.contains('(')),
+        "expected unaligned `ss0+8` 128-bit load NOT sunk into legacy SSE `paddq mem, %xmm` (would `#GP`):\n{asm}"
+    );
+    let movdqu_cnt = asm.matches("movdqu ").count();
+    assert_eq!(
+        movdqu_cnt, 2,
+        "expected 2 unaligned `movdqu` loads before register-register `paddq` (got {movdqu_cnt}):\n{asm}"
+    );
+}
+
+#[test]
+fn alu16_simm8_encodes_0x66_0x83_without_lcp_stall_and_wide_shl_uses_shll() {
+    // Mirrors `miniz_oxide::deflate::core::compress_inner`:
+    // 1. `d.stats.lit[sym] += 1` (`addw $1, (%rdi)`) must encode as 4-byte
+    //    `66 83 07 01` (`0x66 0x83 /0 ib`, zero Intel LCP stall) instead of
+    //    5-byte `66 81 07 01 00` (`0x66 0x81 /0 iw`, 6-cycle LCP decoder stall).
+    // 2. `hash = ((hash << 5) ^ byte)` (`ishl.i16` feeding `bxor.i16`) must use
+    //    32-bit `shll $5` instead of 16-bit `shlw $5` (avoiding `0x66` +
+    //    16-bit -> 32-bit partial-register stall).
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let f: Function = cranelift_reader::parse_functions(
+        "
+function %lit_freq_and_hash(i64, i16, i16) -> i16 system_v {
+block0(v0: i64, v1: i16, v2: i16):
+    v3 = load.i16 notrap v0
+    v4 = iconst.i16 1
+    v5 = iadd.i16 v3, v4
+    store notrap v5, v0
+    v6 = iconst.i16 5
+    v7 = ishl.i16 v1, v6
+    v8 = bxor.i16 v7, v2
+    return v8
+}",
+    )
+    .unwrap()
+    .remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.set_disasm(true);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let cc = ctx.compiled_code().unwrap();
+    let asm = cc.vcode.as_deref().unwrap();
+    let bytes = cc.code_buffer();
+    assert!(
+        bytes.windows(4).any(|w| w == [0x66, 0x83, 0x07, 0x01]),
+        "expected `addw $1, (%rdi)` encoded as LCP-free `[0x66, 0x83, 0x07, 0x01]`, got bytes {bytes:02x?}\n{asm}"
+    );
+    assert!(
+        !bytes.windows(3).any(|w| w == [0x66, 0x81, 0x07]),
+        "unexpected `0x66 0x81` LCP-stalling encoding in bytes {bytes:02x?}\n{asm}"
+    );
+    assert!(
+        asm.contains("shll ") && !asm.contains("shlw "),
+        "expected `ishl.i16(..., 5)` widened to 32-bit `shll` with no `shlw` partial-register write:\n{asm}"
+    );
+}

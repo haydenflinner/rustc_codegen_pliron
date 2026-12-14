@@ -2268,7 +2268,120 @@ fn emit_maybe_shrink(inst: &AsmInst, sink: &mut impl asm::CodeSink) {
     };
     const RAX_RM: GprMem<PairedGpr, Gpr> = GprMem::Gpr(RAX);
 
+    // PLIRON (`PLIRON_X64_ALU16_SXB`, default on, `=0` off): encode 16-bit
+    // `{add,adc,sub,sbb,and,or,xor}w_mi` (and `lock_*w_mi`) whose 16-bit
+    // immediate fits in `simm8` (`-128..=127`) as `0x66 [REX] 0x83 /r ib`
+    // instead of `0x66 [REX] 0x81 /r iw` (or `0x66 0x05 iw`), saving 1 byte
+    // per instruction and eliminating 6-cycle Intel Length-Changing Prefix
+    // (LCP) frontend decoder stalls (`addw $1, (%rcx,%rdi,2)` and
+    // `addw $1, 0x200(%rcx,%rdx,2)` in `miniz_oxide` `compress_inner`).
+    static ALU16_SXB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("PLIRON_X64_ALU16_SXB").map_or(true, |v| v != "0")
+    });
+    let simm8_of_16 = |imm16: asm::Imm16| -> Option<i8> {
+        if !*ALU16_SXB {
+            return None;
+        }
+        i8::try_from(imm16.value() as i16).ok()
+    };
+    fn emit_16_sxb_prefix(
+        rm: GprMem<PairedGpr, Gpr>,
+        lock: bool,
+        sink: &mut impl asm::CodeSink,
+    ) -> GprMem<PairedGpr, Gpr> {
+        let rm_notrap = match rm {
+            GprMem::Gpr(g) => GprMem::Gpr(g),
+            GprMem::Mem(mut m) => {
+                if let Some(tc) = m.trap_code() {
+                    sink.add_trap(tc);
+                }
+                match &mut m {
+                    asm::Amode::ImmReg { trap, .. } | asm::Amode::ImmRegRegShift { trap, .. } => {
+                        *trap = None;
+                    }
+                    asm::Amode::RipRelative { .. } => {}
+                }
+                GprMem::Mem(m)
+            }
+        };
+        if lock {
+            sink.put1(0xf0);
+        }
+        sink.put1(0x66);
+        rm_notrap
+    }
+
     match *inst {
+        // 16-bit Group-1 ALU with sign-extended 8-bit immediate (`0x66 0x83 /r ib`).
+        Inst::andw_mi(andw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            andl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::orw_mi(orw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            orl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::xorw_mi(xorw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            xorl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::addw_mi(addw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            addl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::adcw_mi(adcw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            adcl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::subw_mi(subw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            subl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::sbbw_mi(sbbw_mi { rm16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(rm16, false, sink);
+            sbbl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_andw_mi(lock_andw_mi { m16, imm16 })
+            if let Some(s8) = simm8_of_16(imm16) =>
+        {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            andl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_orw_mi(lock_orw_mi { m16, imm16 }) if let Some(s8) = simm8_of_16(imm16) => {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            orl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_xorw_mi(lock_xorw_mi { m16, imm16 })
+            if let Some(s8) = simm8_of_16(imm16) =>
+        {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            xorl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_addw_mi(lock_addw_mi { m16, imm16 })
+            if let Some(s8) = simm8_of_16(imm16) =>
+        {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            addl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_adcw_mi(lock_adcw_mi { m16, imm16 })
+            if let Some(s8) = simm8_of_16(imm16) =>
+        {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            adcl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_subw_mi(lock_subw_mi { m16, imm16 })
+            if let Some(s8) = simm8_of_16(imm16) =>
+        {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            subl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+        Inst::lock_sbbw_mi(lock_sbbw_mi { m16, imm16 })
+            if let Some(s8) = simm8_of_16(imm16) =>
+        {
+            let rm = emit_16_sxb_prefix(m16.into(), true, sink);
+            sbbl_mi_sxb::<R>::new(rm, s8).encode(sink);
+        }
+
         // and
         Inst::andb_mi(andb_mi { rm8: RAX_RM, imm8 }) => andb_i::<R>::new(RAX, imm8).encode(sink),
         Inst::andw_mi(andw_mi {

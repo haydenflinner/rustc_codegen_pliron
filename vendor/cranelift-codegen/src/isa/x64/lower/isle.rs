@@ -1151,6 +1151,33 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         matches!(cc, IntCC::Equal | IntCC::NotEqual)
     }
 
+    /// pliron (`PLIRON_X64_ZEXT_CMP_ORD`, default on, `=0` off): unsigned
+    /// ordered comparisons (`ult`, `ule`, `ugt`, `uge`) and equality on a
+    /// zero-extended narrow load (`uload8/16/32`) against an in-range unsigned
+    /// constant or another value proven zero-extended to the same width are
+    /// exact at the narrow memory width.
+    fn pliron_intcc_zext_cmp(&mut self, cc: &IntCC) -> bool {
+        if matches!(cc, IntCC::Equal | IntCC::NotEqual) {
+            return true;
+        }
+        self.pliron_intcc_zext_cmp_rhs(cc)
+    }
+
+    fn pliron_intcc_zext_cmp_rhs(&mut self, cc: &IntCC) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_ZEXT_CMP_ORD").map_or(true, |v| v != "0")
+        });
+        *ON && matches!(
+            cc,
+            IntCC::Equal
+                | IntCC::NotEqual
+                | IntCC::UnsignedLessThan
+                | IntCC::UnsignedLessThanOrEqual
+                | IntCC::UnsignedGreaterThan
+                | IntCC::UnsignedGreaterThanOrEqual
+        )
+    }
+
     /// pliron (`PLIRON_X64_CONST_BITTEST`, default on, `=0` off): lower
     /// `(k >> CONST) & 1` to `testb $mask8` (`bit < 8`), `testl $mask32`
     /// (`8 <= bit < 32`), or `btq $bit` (`32 <= bit < 64`) instead of
@@ -1258,6 +1285,19 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     fn pliron_zero_ext_at_most(&mut self, val: Value, bits: u16) -> bool {
         let mut budget = 12;
         zero_ext_at_most(self.lower_ctx.dfg(), val, bits, &mut budget)
+    }
+
+    /// pliron (`PLIRON_X64_WIDE_SHL`, default on, `=0` off): widen `$I8`/`$I16`
+    /// constant `ishl` to 32-bit `shll` to eliminate `0x66` prefixes and
+    /// partial-register merge stalls when consumed by 32-bit ALU ops.
+    fn pliron_wide_shl_u8(&mut self, bits: u64, amt: u64) -> Option<u8> {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("PLIRON_X64_WIDE_SHL").map_or(true, |v| v != "0")
+        });
+        if !*ON || (bits != 8 && bits != 16) {
+            return None;
+        }
+        Some((amt & (bits - 1)) as u8)
     }
 
     // Width-tagged sinkable-load extractors. Each only fires when the `Value`

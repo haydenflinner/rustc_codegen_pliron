@@ -2387,9 +2387,14 @@ impl Context {
                 _ => 1,
             }
         });
+        static SUBMASK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let submask_on = *SUBMASK_ON.get_or_init(|| {
+            std::env::var("PLIRON_JOIN_PROJ_SUBMASK").as_deref() != Ok("0")
+        });
         if max_projs == 0 {
             return;
         }
+        let scan_cap = if submask_on { max_projs.max(2) } else { max_projs };
         if self.func.layout.num_blocks() < 3 {
             return;
         }
@@ -2539,7 +2544,7 @@ impl Context {
                 mask: u64,
             },
             SubReduceMask {
-                red_sub_insts: smallvec::SmallVec<[(Inst, Inst); 2]>,
+                red_sub_insts: smallvec::SmallVec<[(Option<Inst>, Inst); 2]>,
                 band_insts: smallvec::SmallVec<[(Inst, Value); 4]>,
                 out_ty: Type,
                 lhs_wide: Value,
@@ -2616,10 +2621,107 @@ impl Context {
                                 .find(|pr| matches!(pr, Proj::BandMask { mask: m2, .. } if *m2 == mask))
                             {
                                 insts.push((u_inst, res));
-                            } else if projs.len() < max_projs {
+                            } else if projs.len() < scan_cap {
                                 let mut insts = smallvec::SmallVec::new();
                                 insts.push((u_inst, res));
                                 projs.push(Proj::BandMask { insts, mask });
+                            } else {
+                                proj_ok = false;
+                                break;
+                            }
+                        }
+                        InstructionData::Binary {
+                            opcode: Opcode::Isub,
+                            args: [sa, sb],
+                        } if self.func.dfg.resolve_aliases(sb) == p
+                            && self.func.dfg.resolve_aliases(sa) != p =>
+                        {
+                            let lhs_wide = self.func.dfg.resolve_aliases(sa);
+                            let sub_res = self
+                                .func
+                                .dfg
+                                .resolve_aliases(self.func.dfg.first_result(u_inst));
+                            if self.func.dfg.value_type(lhs_wide) != pty
+                                || !(1..=8).contains(&val_use_count[sub_res])
+                            {
+                                proj_ok = false;
+                                break;
+                            }
+                            let mut sub_mask: Option<u64> = None;
+                            let mut cur_bands: smallvec::SmallVec<[(Inst, Value); 4]> =
+                                smallvec::SmallVec::new();
+                            for &(band_b, band_inst) in &val_uses[sub_res] {
+                                if band_b != j_block
+                                    && !self.domtree.block_dominates(j_block, band_b)
+                                {
+                                    proj_ok = false;
+                                    break;
+                                }
+                                let InstructionData::Binary {
+                                    opcode: Opcode::Band,
+                                    args: [ba, bb],
+                                } = self.func.dfg.insts[band_inst]
+                                else {
+                                    proj_ok = false;
+                                    break;
+                                };
+                                let rba = self.func.dfg.resolve_aliases(ba);
+                                let rbb = self.func.dfg.resolve_aliases(bb);
+                                let m_opt = if rba == sub_res && rbb != sub_res {
+                                    iconst_masked(&self.func, rbb, pty)
+                                } else if rbb == sub_res && rba != sub_res {
+                                    iconst_masked(&self.func, rba, pty)
+                                } else {
+                                    None
+                                };
+                                let Some(m) = m_opt else {
+                                    proj_ok = false;
+                                    break;
+                                };
+                                match sub_mask {
+                                    None => sub_mask = Some(m),
+                                    Some(prev_m) if prev_m == m => {}
+                                    _ => {
+                                        proj_ok = false;
+                                        break;
+                                    }
+                                }
+                                cur_bands.push((band_inst, self.func.dfg.first_result(band_inst)));
+                            }
+                            if !proj_ok {
+                                break;
+                            }
+                            let Some(mask) = sub_mask else {
+                                proj_ok = false;
+                                break;
+                            };
+                            if let Some(Proj::SubReduceMask {
+                                red_sub_insts,
+                                band_insts,
+                                ..
+                            }) = projs.iter_mut().find(|pr| {
+                                matches!(
+                                    pr,
+                                    Proj::SubReduceMask {
+                                        out_ty: oty2,
+                                        lhs_wide: lw2,
+                                        mask: m2,
+                                        ..
+                                    } if *oty2 == pty && *lw2 == lhs_wide && *m2 == mask
+                                )
+                            }) {
+                                red_sub_insts.push((None, u_inst));
+                                band_insts.extend(cur_bands);
+                            } else if projs.len() < scan_cap {
+                                let mut red_sub_insts = smallvec::SmallVec::new();
+                                red_sub_insts.push((None, u_inst));
+                                projs.push(Proj::SubReduceMask {
+                                    red_sub_insts,
+                                    band_insts: cur_bands,
+                                    out_ty: pty,
+                                    lhs_wide,
+                                    mask,
+                                });
                             } else {
                                 proj_ok = false;
                                 break;
@@ -2736,11 +2838,11 @@ impl Context {
                                     } if *oty2 == out_ty && *lw2 == lhs_wide && *m2 == mask
                                 )
                             }) {
-                                red_sub_insts.push((u_inst, sub_inst));
+                                red_sub_insts.push((Some(u_inst), sub_inst));
                                 band_insts.extend(cur_bands);
-                            } else if projs.len() < max_projs {
+                            } else if projs.len() < scan_cap {
                                 let mut red_sub_insts = smallvec::SmallVec::new();
-                                red_sub_insts.push((u_inst, sub_inst));
+                                red_sub_insts.push((Some(u_inst), sub_inst));
                                 projs.push(Proj::SubReduceMask {
                                     red_sub_insts,
                                     band_insts: cur_bands,
@@ -2763,6 +2865,59 @@ impl Context {
                     continue;
                 }
 
+                // Submask recovery (`1 -> 1` parameter forwarding): when `p`
+                // has two projections `dist = (lhs_wide - p) & m_sub` and
+                // `idx = p & m_band` with `m_sub = 2^k - 1` (`k >= 1`) and
+                // `(m_band & !m_sub) == 0`, `((lhs_wide - dist) & m_band)` is
+                // bit-identical to `(p & m_band)` modulo `2^k`. Forwarding only
+                // `dist` keeps block parameter count at 1 while killing `probe`
+                // in every incoming hash-chain probe block.
+                let mut submask_recovery: Option<(usize, usize, Value, u64)> = None;
+                if projs.len() > max_projs {
+                    if projs.len() == 2 && submask_on {
+                        let pair = match (&projs[0], &projs[1]) {
+                            (
+                                Proj::SubReduceMask {
+                                    lhs_wide,
+                                    mask: m_sub,
+                                    ..
+                                },
+                                Proj::BandMask { mask: m_band, .. },
+                            ) => Some((0usize, 1usize, *lhs_wide, *m_sub, *m_band)),
+                            (
+                                Proj::BandMask { mask: m_band, .. },
+                                Proj::SubReduceMask {
+                                    lhs_wide,
+                                    mask: m_sub,
+                                    ..
+                                },
+                            ) => Some((1usize, 0usize, *lhs_wide, *m_sub, *m_band)),
+                            _ => None,
+                        };
+                        if let Some((s_idx, b_idx, lhs_wide, m_sub, m_band)) = pair
+                            && m_sub > 0
+                            && (m_sub & m_sub.wrapping_add(1)) == 0
+                            && (m_band & !m_sub) == 0
+                        {
+                            let lhs_b = match self.func.dfg.value_def(lhs_wide) {
+                                crate::ir::ValueDef::Param(b, _) => Some(b),
+                                crate::ir::ValueDef::Result(di, _) => {
+                                    self.func.layout.inst_block(di)
+                                }
+                                crate::ir::ValueDef::Union(..) => None,
+                            };
+                            if lhs_b.is_some_and(|lb| {
+                                lb != j_block && self.domtree.block_dominates(lb, j_block)
+                            }) {
+                                submask_recovery = Some((s_idx, b_idx, lhs_wide, m_band));
+                            }
+                        }
+                    }
+                    if submask_recovery.is_none() {
+                        continue;
+                    }
+                }
+
                 let mut edge_vals: Vec<smallvec::SmallVec<[Value; 2]>> =
                     Vec::with_capacity(edges.len());
                 let mut all_edges_ok = true;
@@ -2780,7 +2935,12 @@ impl Context {
                     };
                     let arg_e = self.func.dfg.resolve_aliases(raw_arg);
                     let mut matched: smallvec::SmallVec<[Value; 2]> = smallvec::SmallVec::new();
-                    for proj in &projs {
+                    for (proj_i, proj) in projs.iter().enumerate() {
+                        if let Some((s_idx, _, _, _)) = submask_recovery
+                            && proj_i != s_idx
+                        {
+                            continue;
+                        }
                         let found = match *proj {
                             Proj::BandMask { mask, .. } => band_const_map
                                 .get(&(arg_e, mask, pty))
@@ -2835,8 +2995,13 @@ impl Context {
                     continue;
                 }
 
+                let n_forwarded = if submask_recovery.is_some() {
+                    1
+                } else {
+                    projs.len()
+                };
                 let mut new_params: smallvec::SmallVec<[Value; 2]> = smallvec::SmallVec::new();
-                for _ in 0..projs.len() {
+                for _ in 0..n_forwarded {
                     new_params.push(self.func.dfg.append_block_param(j_block, pty));
                 }
                 self.func.dfg.remove_block_param(p);
@@ -2863,36 +3028,88 @@ impl Context {
                         [slot_e] = nb;
                 }
 
-                for (proj, &p_new) in projs.iter().zip(new_params.iter()) {
-                    match proj {
-                        Proj::BandMask { insts, .. } => {
-                            for &(inst, res) in insts {
-                                self.func.layout.remove_inst(inst);
-                                self.func.dfg.detach_inst_results(inst);
-                                self.func.dfg.change_to_alias(res, p_new);
-                            }
-                        }
-                        Proj::SubReduceMask {
-                            red_sub_insts,
-                            band_insts,
-                            out_ty,
-                            ..
-                        } => {
+                if let Some((s_idx, b_idx, lhs_wide, m_band)) = submask_recovery {
+                    let p_dist = new_params[0];
+                    if let Proj::SubReduceMask {
+                        red_sub_insts,
+                        band_insts,
+                        out_ty,
+                        ..
+                    } = &projs[s_idx]
+                    {
+                        let v_out = if *out_ty == pty {
+                            p_dist
+                        } else {
                             let first = self.func.layout.first_inst(j_block).unwrap();
-                            let v_red = FuncCursor::new(&mut self.func)
+                            FuncCursor::new(&mut self.func)
                                 .at_inst(first)
                                 .ins()
-                                .ireduce(*out_ty, p_new);
-                            for &(band_inst, out_res) in band_insts {
-                                self.func.layout.remove_inst(band_inst);
-                                self.func.dfg.detach_inst_results(band_inst);
-                                self.func.dfg.change_to_alias(out_res, v_red);
+                                .ireduce(*out_ty, p_dist)
+                        };
+                        for &(band_inst, out_res) in band_insts {
+                            self.func.layout.remove_inst(band_inst);
+                            self.func.dfg.detach_inst_results(band_inst);
+                            self.func.dfg.change_to_alias(out_res, v_out);
+                        }
+                        for &(red_inst, sub_inst) in red_sub_insts {
+                            self.func.layout.remove_inst(sub_inst);
+                            self.func.dfg.detach_inst_results(sub_inst);
+                            if let Some(ri) = red_inst {
+                                self.func.layout.remove_inst(ri);
+                                self.func.dfg.detach_inst_results(ri);
                             }
-                            for &(red_inst, sub_inst) in red_sub_insts {
-                                self.func.layout.remove_inst(sub_inst);
-                                self.func.dfg.detach_inst_results(sub_inst);
-                                self.func.layout.remove_inst(red_inst);
-                                self.func.dfg.detach_inst_results(red_inst);
+                        }
+                    }
+                    if let Proj::BandMask { insts, .. } = &projs[b_idx] {
+                        let first = self.func.layout.first_inst(j_block).unwrap();
+                        let mut cur = FuncCursor::new(&mut self.func).at_inst(first);
+                        let v_rec = cur.ins().isub(lhs_wide, p_dist);
+                        let v_mask = cur.ins().iconst(pty, m_band as i64);
+                        let v_idx = cur.ins().band(v_rec, v_mask);
+                        for &(inst, res) in insts {
+                            self.func.layout.remove_inst(inst);
+                            self.func.dfg.detach_inst_results(inst);
+                            self.func.dfg.change_to_alias(res, v_idx);
+                        }
+                    }
+                } else {
+                    for (proj, &p_new) in projs.iter().zip(new_params.iter()) {
+                        match proj {
+                            Proj::BandMask { insts, .. } => {
+                                for &(inst, res) in insts {
+                                    self.func.layout.remove_inst(inst);
+                                    self.func.dfg.detach_inst_results(inst);
+                                    self.func.dfg.change_to_alias(res, p_new);
+                                }
+                            }
+                            Proj::SubReduceMask {
+                                red_sub_insts,
+                                band_insts,
+                                out_ty,
+                                ..
+                            } => {
+                                let v_red = if *out_ty == pty {
+                                    p_new
+                                } else {
+                                    let first = self.func.layout.first_inst(j_block).unwrap();
+                                    FuncCursor::new(&mut self.func)
+                                        .at_inst(first)
+                                        .ins()
+                                        .ireduce(*out_ty, p_new)
+                                };
+                                for &(band_inst, out_res) in band_insts {
+                                    self.func.layout.remove_inst(band_inst);
+                                    self.func.dfg.detach_inst_results(band_inst);
+                                    self.func.dfg.change_to_alias(out_res, v_red);
+                                }
+                                for &(red_inst, sub_inst) in red_sub_insts {
+                                    self.func.layout.remove_inst(sub_inst);
+                                    self.func.dfg.detach_inst_results(sub_inst);
+                                    if let Some(ri) = red_inst {
+                                        self.func.layout.remove_inst(ri);
+                                        self.func.dfg.detach_inst_results(ri);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3229,16 +3446,29 @@ impl Context {
         use crate::ir::{Block, BlockArg, InstructionData, Value};
         use cranelift_entity::SecondaryMap;
 
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_MERGE_JMP_BLOCKS").as_deref() != Ok("0")) {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            match std::env::var("PLIRON_MERGE_JMP_BLOCKS").as_deref() {
+                Ok("0") => 0,
+                Ok("2") => 2,
+                _ => 1,
+            }
+        });
+        if mode == 0 {
             return;
         }
         let Some(entry_block) = self.func.layout.entry_block() else {
             return;
         };
 
+        if !self.cfg.is_valid() {
+            self.compute_cfg();
+        }
         if !self.domtree.is_valid() {
             self.compute_domtree();
+        }
+        if mode == 2 && !self.loop_analysis.is_valid() {
+            self.compute_loop_analysis();
         }
 
         let mut pred_edges: SecondaryMap<Block, u32> =
@@ -3278,6 +3508,9 @@ impl Context {
                     || removed[succ]
                     || pred_edges[succ] != 1
                     || self.func.layout.is_cold(b) != self.func.layout.is_cold(succ)
+                    || (mode == 2
+                        && (self.loop_analysis.innermost_loop(b).is_some()
+                            || self.loop_analysis.innermost_loop(succ).is_some()))
                 {
                     break;
                 }
