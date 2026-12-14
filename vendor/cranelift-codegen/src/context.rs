@@ -212,6 +212,12 @@ impl Context {
 
         self.func.dfg.resolve_all_aliases();
 
+        let slot_forwarded = if opt_level != OptLevel::None {
+            self.stack_slot_byte_fwd(isa)
+        } else {
+            false
+        };
+
         // PLIRON: `PLIRON_COMPILE_EGRAPH=0` skips the compile-path
         // egraph entirely — the pliron pipeline already covers its
         // rewrites, and this measures what it still buys.
@@ -221,6 +227,9 @@ impl Context {
                 .get_or_init(|| std::env::var("PLIRON_COMPILE_EGRAPH").as_deref() != Ok("0"))
         {
             self.egraph_pass(isa, ctrl_plane)?;
+            if slot_forwarded {
+                self.fold_const_brif(isa)?;
+            }
         }
 
         // PLIRON: cursor-bump hoisting (see below). Runs after the
@@ -240,6 +249,8 @@ impl Context {
         if opt_level != OptLevel::None {
             self.latch_eq_shift();
             self.guard_hoist();
+            self.cold_join_param_proj();
+            self.narrow_band_cse();
         }
 
         // PLIRON: rematerializable-address sinking (see below). Runs
@@ -1209,6 +1220,1987 @@ impl Context {
                 }
 
                 cur = cont_t;
+            }
+        }
+    }
+
+    /// PLIRON (`PLIRON_SLOT_BYTEFWD`, default on, `=0` off): byte-granular
+    /// multi-store-to-load forwarding and dead-slot store elimination on small
+    /// (`<= 32` B) non-escaping little-endian `ExplicitSlot`s before the
+    /// compile-path egraph. Eliminates partial/unaligned store-to-load
+    /// forwarding stalls from small enum/tuple packing (such as `Option<[u8; 4]>`
+    /// at offset `+0`/`+1` in `miniz_oxide::inflate::core::decompress_fast`).
+    fn stack_slot_byte_fwd(&mut self, isa: &dyn TargetIsa) -> bool {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::stackslot::StackSlotKind;
+        use crate::ir::{
+            Block, Endianness, Inst, InstBuilder, InstructionData, Opcode, StackSlot, Type, Value,
+            ValueDef,
+        };
+        use crate::{FxHashMap, FxHashSet};
+        use cranelift_entity::SecondaryMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_SLOT_BYTEFWD").as_deref() != Ok("0")) {
+            return false;
+        }
+        if isa.endianness() != Endianness::Little || self.func.sized_stack_slots.is_empty() {
+            return false;
+        }
+        if !self.cfg.is_valid() {
+            self.compute_cfg();
+        }
+        if !self.domtree.is_valid() {
+            self.compute_domtree();
+        }
+
+        let mut eligible: SecondaryMap<StackSlot, bool> = SecondaryMap::with_default(false);
+        let mut any_cand = false;
+        for (ss, data) in self.func.sized_stack_slots.iter() {
+            if data.kind == StackSlotKind::ExplicitSlot
+                && (1..=32).contains(&data.size)
+                && data.key.is_none()
+            {
+                eligible[ss] = true;
+                any_cand = true;
+            }
+        }
+        if !any_cand {
+            return false;
+        }
+
+        let iconst_i64 = |f: &crate::ir::Function, v: Value| -> Option<i64> {
+            let rv = f.dfg.resolve_aliases(v);
+            let di = f.dfg.value_def(rv).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+
+        let rpo: Vec<Block> = self.domtree.cfg_postorder().iter().copied().rev().collect();
+        let mut addr_map: FxHashMap<Value, (StackSlot, i64)> = FxHashMap::default();
+        let mut allowed_arith: FxHashSet<Inst> = FxHashSet::default();
+
+        for &b in &rpo {
+            for inst in self.func.layout.block_insts(b) {
+                match self.func.dfg.insts[inst] {
+                    InstructionData::StackAddr {
+                        opcode: Opcode::StackAddr,
+                        stack_slot,
+                        offset,
+                    } if eligible[stack_slot] => {
+                        let res = self
+                            .func
+                            .dfg
+                            .resolve_aliases(self.func.dfg.first_result(inst));
+                        addr_map.insert(res, (stack_slot, i64::from(i32::from(offset))));
+                    }
+                    InstructionData::Binary {
+                        opcode: op @ (Opcode::Iadd | Opcode::Isub),
+                        args: [a, b_arg],
+                    } => {
+                        let ra = self.func.dfg.resolve_aliases(a);
+                        let rb = self.func.dfg.resolve_aliases(b_arg);
+                        if let Some(&(ss, base_off)) = addr_map.get(&ra)
+                            && !addr_map.contains_key(&rb)
+                            && let Some(k) = iconst_i64(&self.func, rb)
+                        {
+                            let new_off = if op == Opcode::Iadd {
+                                base_off.saturating_add(k)
+                            } else {
+                                base_off.saturating_sub(k)
+                            };
+                            let res = self
+                                .func
+                                .dfg
+                                .resolve_aliases(self.func.dfg.first_result(inst));
+                            addr_map.insert(res, (ss, new_off));
+                            allowed_arith.insert(inst);
+                        } else if op == Opcode::Iadd
+                            && let Some(&(ss, base_off)) = addr_map.get(&rb)
+                            && !addr_map.contains_key(&ra)
+                            && let Some(k) = iconst_i64(&self.func, ra)
+                        {
+                            let res = self
+                                .func
+                                .dfg
+                                .resolve_aliases(self.func.dfg.first_result(inst));
+                            addr_map.insert(res, (ss, base_off.saturating_add(k)));
+                            allowed_arith.insert(inst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if addr_map.is_empty() {
+            return false;
+        }
+
+        let mut sret_calls: FxHashSet<(Inst, StackSlot)> = FxHashSet::default();
+        let mut has_sret_call: SecondaryMap<StackSlot, bool> = SecondaryMap::with_default(false);
+
+        for b in self.func.layout.blocks() {
+            let reachable = self.domtree.is_reachable(b);
+            for inst in self.func.layout.block_insts(b) {
+                if !reachable {
+                    if let InstructionData::StackAddr { stack_slot, .. } = self.func.dfg.insts[inst]
+                    {
+                        eligible[stack_slot] = false;
+                    }
+                }
+                for v in self.func.dfg.inst_values(inst) {
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    let Some(&(ss, base_off)) = addr_map.get(&rv) else {
+                        continue;
+                    };
+                    if !eligible[ss] {
+                        continue;
+                    }
+                    if !reachable {
+                        eligible[ss] = false;
+                        continue;
+                    }
+                    if allowed_arith.contains(&inst) {
+                        continue;
+                    }
+                    let slot_sz = i64::from(self.func.sized_stack_slots[ss].size);
+                    let ok = match self.func.dfg.insts[inst] {
+                        InstructionData::Load {
+                            opcode,
+                            arg,
+                            flags,
+                            offset,
+                        } if self.func.dfg.resolve_aliases(arg) == rv => {
+                            let mf = self.func.dfg.mem_flags[flags];
+                            let res_ty = self
+                                .func
+                                .dfg
+                                .value_type(self.func.dfg.first_result(inst));
+                            let w: i64 = match opcode {
+                                Opcode::Load => i64::from(res_ty.bytes()),
+                                Opcode::Uload8 | Opcode::Sload8 => 1,
+                                Opcode::Uload16 | Opcode::Sload16 => 2,
+                                Opcode::Uload32 | Opcode::Sload32 => 4,
+                                _ => -1,
+                            };
+                            let tot_off = base_off.saturating_add(i64::from(i32::from(offset)));
+                            mf.notrap()
+                                && !mf.volatile()
+                                && mf.endianness(Endianness::Little) == Endianness::Little
+                                && res_ty.is_int()
+                                && !res_ty.is_vector()
+                                && res_ty.bits() <= 64
+                                && matches!(w, 1 | 2 | 4 | 8)
+                                && tot_off >= 0
+                                && tot_off + w <= slot_sz
+                        }
+                        InstructionData::Store {
+                            opcode,
+                            args: [data_v, addr_v],
+                            flags,
+                            offset,
+                        } if self.func.dfg.resolve_aliases(addr_v) == rv
+                            && self.func.dfg.resolve_aliases(data_v) != rv =>
+                        {
+                            let mf = self.func.dfg.mem_flags[flags];
+                            let dty = self
+                                .func
+                                .dfg
+                                .value_type(self.func.dfg.resolve_aliases(data_v));
+                            let w: i64 = match opcode {
+                                Opcode::Store => i64::from(dty.bytes()),
+                                Opcode::Istore8 => 1,
+                                Opcode::Istore16 => 2,
+                                Opcode::Istore32 => 4,
+                                _ => -1,
+                            };
+                            let tot_off = base_off.saturating_add(i64::from(i32::from(offset)));
+                            mf.notrap()
+                                && !mf.volatile()
+                                && mf.endianness(Endianness::Little) == Endianness::Little
+                                && dty.is_int()
+                                && !dty.is_vector()
+                                && dty.bits() <= 64
+                                && matches!(w, 1 | 2 | 4 | 8)
+                                && tot_off >= 0
+                                && tot_off + w <= slot_sz
+                        }
+                        InstructionData::Call {
+                            func_ref,
+                            ref args,
+                            ..
+                        } if base_off == 0 => {
+                            let sig = self.func.dfg.ext_funcs[func_ref].signature;
+                            let cargs = args.as_slice(&self.func.dfg.value_lists);
+                            let is_sret = cargs
+                                .first()
+                                .is_some_and(|&a0| self.func.dfg.resolve_aliases(a0) == rv)
+                                && self.func.dfg.signatures[sig]
+                                    .params
+                                    .first()
+                                    .is_some_and(|p| {
+                                        p.purpose == crate::ir::ArgumentPurpose::StructReturn
+                                    })
+                                && !cargs[1..].iter().any(|&oa| {
+                                    addr_map
+                                        .get(&self.func.dfg.resolve_aliases(oa))
+                                        .is_some_and(|&(oss, _)| oss == ss)
+                                });
+                            if is_sret {
+                                sret_calls.insert((inst, ss));
+                                has_sret_call[ss] = true;
+                            }
+                            is_sret
+                        }
+                        InstructionData::CallIndirect {
+                            sig_ref,
+                            ref args,
+                            ..
+                        } if base_off == 0 => {
+                            let all_args = args.as_slice(&self.func.dfg.value_lists);
+                            let callee_touches = all_args
+                                .first()
+                                .and_then(|&cv| addr_map.get(&self.func.dfg.resolve_aliases(cv)))
+                                .is_some_and(|&(oss, _)| oss == ss);
+                            let cargs = if all_args.is_empty() {
+                                &[][..]
+                            } else {
+                                &all_args[1..]
+                            };
+                            let is_sret = !callee_touches
+                                && cargs
+                                    .first()
+                                    .is_some_and(|&a0| self.func.dfg.resolve_aliases(a0) == rv)
+                                && self.func.dfg.signatures[sig_ref]
+                                    .params
+                                    .first()
+                                    .is_some_and(|p| {
+                                        p.purpose == crate::ir::ArgumentPurpose::StructReturn
+                                    })
+                                && !cargs[1..].iter().any(|&oa| {
+                                    addr_map
+                                        .get(&self.func.dfg.resolve_aliases(oa))
+                                        .is_some_and(|&(oss, _)| oss == ss)
+                                });
+                            if is_sret {
+                                sret_calls.insert((inst, ss));
+                                has_sret_call[ss] = true;
+                            }
+                            is_sret
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        eligible[ss] = false;
+                    }
+                }
+            }
+        }
+
+        let mut slots: Vec<StackSlot> = Vec::new();
+        let mut slot_idx: FxHashMap<StackSlot, usize> = FxHashMap::default();
+        for (ss, _) in self.func.sized_stack_slots.iter() {
+            if eligible[ss] && slots.len() < 32 {
+                slot_idx.insert(ss, slots.len());
+                slots.push(ss);
+            }
+        }
+        if slots.is_empty() {
+            return false;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SByte {
+            Unknown,
+            Const(u8),
+            ValByte { base: Value, idx: u8 },
+        }
+
+        fn dom_at(
+            f: &crate::ir::Function,
+            dt: &crate::dominator_tree::DominatorTree,
+            v: Value,
+            b: Block,
+        ) -> bool {
+            let rv = f.dfg.resolve_aliases(v);
+            let db = match f.dfg.value_def(rv) {
+                ValueDef::Param(pb, _) => pb,
+                ValueDef::Result(di, _) => match f.layout.inst_block(di) {
+                    Some(pb) => pb,
+                    None => return false,
+                },
+                ValueDef::Union(..) => return false,
+            };
+            db == b || dt.block_dominates(db, b)
+        }
+
+        fn decompose_val(
+            f: &crate::ir::Function,
+            synth_bytes: &FxHashMap<Value, [SByte; 8]>,
+            v: Value,
+            w: usize,
+            depth: u8,
+        ) -> [SByte; 8] {
+            let rv = f.dfg.resolve_aliases(v);
+            if let Some(&arr) = synth_bytes.get(&rv) {
+                return arr;
+            }
+            let mut out = [SByte::Unknown; 8];
+            if let Some(di) = f.dfg.value_def(rv).inst() {
+                match f.dfg.insts[di] {
+                    InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } => {
+                        let bits = imm.bits() as u64;
+                        for j in 0..w {
+                            out[j] = SByte::Const(((bits >> (8 * j)) & 0xff) as u8);
+                        }
+                        return out;
+                    }
+                    InstructionData::Unary {
+                        opcode: Opcode::Uextend,
+                        arg,
+                    } if depth > 0 => {
+                        let rarg = f.dfg.resolve_aliases(arg);
+                        let ib = (f.dfg.value_type(rarg).bytes() as usize).min(8);
+                        let inner = decompose_val(f, synth_bytes, rarg, ib.min(w), depth - 1);
+                        for j in 0..w {
+                            out[j] = if j < ib { inner[j] } else { SByte::Const(0) };
+                        }
+                        return out;
+                    }
+                    InstructionData::Unary {
+                        opcode: Opcode::Ireduce,
+                        arg,
+                    } if depth > 0 => {
+                        return decompose_val(f, synth_bytes, arg, w, depth - 1);
+                    }
+                    _ => {}
+                }
+            }
+            for j in 0..w {
+                out[j] = SByte::ValByte {
+                    base: rv,
+                    idx: j as u8,
+                };
+            }
+            out
+        }
+
+        fn reconstruct_load(
+            f: &mut crate::ir::Function,
+            at_inst: Inst,
+            opcode: Opcode,
+            res_ty: Type,
+            slice: &[SByte],
+        ) -> Option<(Value, Option<[SByte; 8]>)> {
+            let w = slice.len();
+            let work_ty = Type::int((8 * w) as u16)?;
+            let mut const_acc: u64 = 0;
+            let mut runs: smallvec::SmallVec<[(usize, usize, Value, u8); 4]> =
+                smallvec::SmallVec::new();
+            let mut j = 0usize;
+            while j < w {
+                match slice[j] {
+                    SByte::Unknown => return None,
+                    SByte::Const(b) => {
+                        const_acc |= u64::from(b) << (8 * j);
+                        j += 1;
+                    }
+                    SByte::ValByte { base, idx } => {
+                        let mut end = j + 1;
+                        while end < w {
+                            if let SByte::ValByte {
+                                base: b2,
+                                idx: idx2,
+                            } = slice[end]
+                                && b2 == base
+                                && idx2 == idx + (end - j) as u8
+                            {
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if runs.len() >= 4 {
+                            return None;
+                        }
+                        runs.push((j, end - j, base, idx));
+                        j = end;
+                    }
+                }
+            }
+
+            let mut cur = FuncCursor::new(f).at_inst(at_inst);
+            let mut acc: Option<Value> = if const_acc != 0 || runs.is_empty() {
+                Some(cur.ins().iconst(work_ty, const_acc as i64))
+            } else {
+                None
+            };
+
+            for &(start, len, base, idx0) in &runs {
+                let base_ty = cur.func.dfg.value_type(base);
+                let shifted = if idx0 > 0 {
+                    let sh = cur.ins().iconst(base_ty, i64::from(8 * u32::from(idx0)));
+                    cur.ins().ushr(base, sh)
+                } else {
+                    base
+                };
+                let resized = if base_ty.bits() > work_ty.bits() {
+                    cur.ins().ireduce(work_ty, shifted)
+                } else if base_ty.bits() < work_ty.bits() {
+                    cur.ins().uextend(work_ty, shifted)
+                } else {
+                    shifted
+                };
+                let masked = if start + len < w {
+                    let m = (1u64 << (8 * len)) - 1;
+                    let mv = cur.ins().iconst(work_ty, m as i64);
+                    cur.ins().band(resized, mv)
+                } else {
+                    resized
+                };
+                let piece = if start > 0 {
+                    let sh = cur.ins().iconst(work_ty, (8 * start) as i64);
+                    cur.ins().ishl(masked, sh)
+                } else {
+                    masked
+                };
+                acc = Some(match acc {
+                    None => piece,
+                    Some(prev) => cur.ins().bor(prev, piece),
+                });
+            }
+
+            let raw = acc?;
+            let final_val = match opcode {
+                Opcode::Load => raw,
+                Opcode::Uload8 | Opcode::Uload16 | Opcode::Uload32 => {
+                    if res_ty.bits() > work_ty.bits() {
+                        cur.ins().uextend(res_ty, raw)
+                    } else {
+                        raw
+                    }
+                }
+                Opcode::Sload8 | Opcode::Sload16 | Opcode::Sload32 => {
+                    if res_ty.bits() > work_ty.bits() {
+                        cur.ins().sextend(res_ty, raw)
+                    } else {
+                        raw
+                    }
+                }
+                _ => return None,
+            };
+
+            let memo = if matches!(
+                opcode,
+                Opcode::Load | Opcode::Uload8 | Opcode::Uload16 | Opcode::Uload32
+            ) {
+                let mut arr = [SByte::Const(0); 8];
+                for (i, &sb) in slice.iter().enumerate() {
+                    arr[i] = sb;
+                }
+                Some(arr)
+            } else {
+                None
+            };
+            Some((final_val, memo))
+        }
+
+        let mut visited: SecondaryMap<Block, bool> = SecondaryMap::with_default(false);
+        let mut out_states: FxHashMap<Block, Vec<[SByte; 32]>> = FxHashMap::default();
+        let mut synth_bytes: FxHashMap<Value, [SByte; 8]> = FxHashMap::default();
+        let mut forwarded_any = false;
+        let mut forwarded_slot = [false; 32];
+
+        for &b in &rpo {
+            let mut preds: smallvec::SmallVec<[Block; 4]> = smallvec::SmallVec::new();
+            for p in self.cfg.pred_iter(b) {
+                if !preds.contains(&p.block) {
+                    preds.push(p.block);
+                }
+            }
+            let mut state: Vec<[SByte; 32]> =
+                if preds.is_empty() || preds.iter().any(|&p| !visited[p]) {
+                    vec![[SByte::Unknown; 32]; slots.len()]
+                } else if preds.len() == 1 {
+                    out_states[&preds[0]].clone()
+                } else {
+                    let mut acc = out_states[&preds[0]].clone();
+                    for &p in &preds[1..] {
+                        let ps = &out_states[&p];
+                        for s in 0..slots.len() {
+                            let sz = self.func.sized_stack_slots[slots[s]].size as usize;
+                            for j in 0..sz {
+                                if acc[s][j] != ps[s][j] {
+                                    acc[s][j] = SByte::Unknown;
+                                }
+                            }
+                        }
+                    }
+                    for s in 0..slots.len() {
+                        let sz = self.func.sized_stack_slots[slots[s]].size as usize;
+                        for j in 0..sz {
+                            if let SByte::ValByte { base, .. } = acc[s][j]
+                                && !dom_at(&self.func, &self.domtree, base, b)
+                            {
+                                acc[s][j] = SByte::Unknown;
+                            }
+                        }
+                    }
+                    acc
+                };
+
+            let mut recent_mem_loads: FxHashMap<(Value, i32, u8), Value> = FxHashMap::default();
+            let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+            for inst in insts {
+                match self.func.dfg.insts[inst] {
+                    InstructionData::Store {
+                        opcode,
+                        args: [data_v, addr_v],
+                        offset,
+                        ..
+                    } => {
+                        let raddr = self.func.dfg.resolve_aliases(addr_v);
+                        if let Some(&(ss, base_off)) = addr_map.get(&raddr)
+                            && let Some(&sidx) = slot_idx.get(&ss)
+                        {
+                            let rdata = self.func.dfg.resolve_aliases(data_v);
+                            let dty = self.func.dfg.value_type(rdata);
+                            let w = match opcode {
+                                Opcode::Store => dty.bytes() as usize,
+                                Opcode::Istore8 => 1,
+                                Opcode::Istore16 => 2,
+                                Opcode::Istore32 => 4,
+                                _ => unreachable!(),
+                            };
+                            let tot_off =
+                                (base_off + i64::from(i32::from(offset))) as usize;
+                            let bytes = decompose_val(&self.func, &synth_bytes, rdata, w, 3);
+                            state[sidx][tot_off..tot_off + w].copy_from_slice(&bytes[..w]);
+                            continue;
+                        }
+                        recent_mem_loads.clear();
+                    }
+                    InstructionData::Load {
+                        opcode,
+                        arg,
+                        flags,
+                        offset,
+                    } => {
+                        let raddr = self.func.dfg.resolve_aliases(arg);
+                        if let Some(&(ss, base_off)) = addr_map.get(&raddr)
+                            && let Some(&sidx) = slot_idx.get(&ss)
+                        {
+                            let res_ty = self
+                                .func
+                                .dfg
+                                .value_type(self.func.dfg.first_result(inst));
+                            let w = match opcode {
+                                Opcode::Load => res_ty.bytes() as usize,
+                                Opcode::Uload8 | Opcode::Sload8 => 1,
+                                Opcode::Uload16 | Opcode::Sload16 => 2,
+                                Opcode::Uload32 | Opcode::Sload32 => 4,
+                                _ => unreachable!(),
+                            };
+                            let tot_off =
+                                (base_off + i64::from(i32::from(offset))) as usize;
+                            let slice: smallvec::SmallVec<[SByte; 8]> =
+                                state[sidx][tot_off..tot_off + w].iter().copied().collect();
+                            let all_ok = slice.iter().all(|sb| match *sb {
+                                SByte::Unknown => false,
+                                SByte::Const(_) => true,
+                                SByte::ValByte { base, .. } => {
+                                    dom_at(&self.func, &self.domtree, base, b)
+                                }
+                            });
+                            if all_ok
+                                && let Some((new_val, memo)) = reconstruct_load(
+                                    &mut self.func,
+                                    inst,
+                                    opcode,
+                                    res_ty,
+                                    &slice,
+                                )
+                            {
+                                let rnew = self.func.dfg.resolve_aliases(new_val);
+                                if let Some(arr) = memo {
+                                    synth_bytes.insert(rnew, arr);
+                                }
+                                let old_res = self.func.dfg.first_result(inst);
+                                self.func.layout.remove_inst(inst);
+                                self.func.dfg.detach_inst_results(inst);
+                                self.func.dfg.change_to_alias(old_res, rnew);
+                                forwarded_any = true;
+                                forwarded_slot[sidx] = true;
+                            }
+                            continue;
+                        }
+                        let mf = self.func.dfg.mem_flags[flags];
+                        let res = self
+                            .func
+                            .dfg
+                            .resolve_aliases(self.func.dfg.first_result(inst));
+                        let res_ty = self.func.dfg.value_type(res);
+                        if !addr_map.contains_key(&raddr)
+                            && mf.notrap()
+                            && !mf.volatile()
+                            && mf.endianness(Endianness::Little) == Endianness::Little
+                            && res_ty.is_int()
+                            && !res_ty.is_vector()
+                        {
+                            let off_b = i32::from(offset);
+                            if opcode == Opcode::Load && matches!(res_ty.bytes(), 2 | 4 | 8) {
+                                recent_mem_loads.insert((raddr, off_b, res_ty.bytes() as u8), res);
+                            } else if matches!(opcode, Opcode::Load | Opcode::Uload8)
+                                && (opcode == Opcode::Uload8 || res_ty.bytes() == 1)
+                            {
+                                'probe: for wb in [4u8, 8u8, 2u8] {
+                                    for delta in 0..wb {
+                                        if let Some(off_w) = off_b.checked_sub(i32::from(delta))
+                                            && let Some(&v_word) =
+                                                recent_mem_loads.get(&(raddr, off_w, wb))
+                                        {
+                                            let mut arr = [SByte::Const(0); 8];
+                                            arr[0] = SByte::ValByte {
+                                                base: v_word,
+                                                idx: delta,
+                                            };
+                                            synth_bytes.insert(res, arr);
+                                            break 'probe;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let op = self.func.dfg.insts[inst].opcode();
+                        if op.is_call() && !sret_calls.is_empty() {
+                            for (sidx, &ss) in slots.iter().enumerate() {
+                                if sret_calls.contains(&(inst, ss)) {
+                                    state[sidx] = [SByte::Unknown; 32];
+                                }
+                            }
+                        }
+                        if op.can_store() || op.is_call() || op.other_side_effects() {
+                            recent_mem_loads.clear();
+                        }
+                    }
+                }
+            }
+
+            visited[b] = true;
+            out_states.insert(b, state);
+        }
+
+        if forwarded_any {
+            let byte_mask = |off: usize, w: usize| -> u32 {
+                if w >= 32 {
+                    u32::MAX
+                } else {
+                    (((1u64 << w) - 1) << off) as u32
+                }
+            };
+            let mut still_loaded: FxHashSet<StackSlot> = FxHashSet::default();
+            let mut slot_stores: Vec<(StackSlot, Inst)> = Vec::new();
+            for b in self.func.layout.blocks() {
+                for inst in self.func.layout.block_insts(b) {
+                    match self.func.dfg.insts[inst] {
+                        InstructionData::Load { arg, .. } => {
+                            let raddr = self.func.dfg.resolve_aliases(arg);
+                            if let Some(&(ss, _)) = addr_map.get(&raddr)
+                                && slot_idx.contains_key(&ss)
+                            {
+                                still_loaded.insert(ss);
+                            }
+                        }
+                        InstructionData::Store {
+                            args: [_, addr_v], ..
+                        } => {
+                            let raddr = self.func.dfg.resolve_aliases(addr_v);
+                            if let Some(&(ss, _)) = addr_map.get(&raddr)
+                                && slot_idx.contains_key(&ss)
+                            {
+                                slot_stores.push((ss, inst));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (ss, st_inst) in slot_stores {
+                if !has_sret_call[ss] && !still_loaded.contains(&ss) {
+                    self.func.layout.remove_inst(st_inst);
+                }
+            }
+            for (sidx, &ss) in slots.iter().enumerate() {
+                if !has_sret_call[ss] && !still_loaded.contains(&ss) {
+                    self.func.sized_stack_slots[ss].size = 0;
+                    continue;
+                }
+                if !forwarded_slot[sidx] || rpo.len() > 2000 {
+                    continue;
+                }
+                let slot_sz = self.func.sized_stack_slots[ss].size as usize;
+                let full_mask = byte_mask(0, slot_sz);
+                let mut sret_kill: FxHashMap<Inst, u32> = FxHashMap::default();
+                if has_sret_call[ss] {
+                    let entry_b = self.func.layout.entry_block();
+                    let mut init_bkill: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                    for &b in &rpo {
+                        let mut km = 0u32;
+                        for inst in self.func.layout.block_insts(b) {
+                            if sret_calls.contains(&(inst, ss)) {
+                                km = u32::MAX;
+                                break;
+                            }
+                            if let InstructionData::Store {
+                                opcode,
+                                args: [data_v, addr_v],
+                                offset,
+                                ..
+                            } = self.func.dfg.insts[inst]
+                            {
+                                let raddr = self.func.dfg.resolve_aliases(addr_v);
+                                if let Some(&(st_ss, base_off)) = addr_map.get(&raddr)
+                                    && st_ss == ss
+                                {
+                                    let dty = self
+                                        .func
+                                        .dfg
+                                        .value_type(self.func.dfg.resolve_aliases(data_v));
+                                    let w = match opcode {
+                                        Opcode::Store => dty.bytes() as usize,
+                                        Opcode::Istore8 => 1,
+                                        Opcode::Istore16 => 2,
+                                        Opcode::Istore32 => 4,
+                                        _ => unreachable!(),
+                                    };
+                                    let tot_off =
+                                        (base_off + i64::from(i32::from(offset))) as usize;
+                                    km |= byte_mask(tot_off, w);
+                                }
+                            }
+                        }
+                        init_bkill[b] = km;
+                    }
+                    let mut uninit_in: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                    let mut uninit_out: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                    for _ in 0..32 {
+                        let mut changed = false;
+                        for &b in &rpo {
+                            let u_in = if Some(b) == entry_b {
+                                full_mask
+                            } else {
+                                let mut m = 0u32;
+                                for p in self.cfg.pred_iter(b) {
+                                    m |= uninit_out[p.block];
+                                }
+                                m
+                            };
+                            let u_out = u_in & !init_bkill[b];
+                            if u_in != uninit_in[b] || u_out != uninit_out[b] {
+                                uninit_in[b] = u_in;
+                                uninit_out[b] = u_out;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                    for &b in &rpo {
+                        let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+                        let mut cur_uninit = uninit_in[b];
+                        for (idx, &inst) in insts.iter().enumerate() {
+                            if let InstructionData::Store {
+                                opcode,
+                                args: [data_v, addr_v],
+                                offset,
+                                ..
+                            } = self.func.dfg.insts[inst]
+                            {
+                                let raddr = self.func.dfg.resolve_aliases(addr_v);
+                                if let Some(&(st_ss, base_off)) = addr_map.get(&raddr)
+                                    && st_ss == ss
+                                {
+                                    let dty = self
+                                        .func
+                                        .dfg
+                                        .value_type(self.func.dfg.resolve_aliases(data_v));
+                                    let w = match opcode {
+                                        Opcode::Store => dty.bytes() as usize,
+                                        Opcode::Istore8 => 1,
+                                        Opcode::Istore16 => 2,
+                                        Opcode::Istore32 => 4,
+                                        _ => unreachable!(),
+                                    };
+                                    let tot_off =
+                                        (base_off + i64::from(i32::from(offset))) as usize;
+                                    cur_uninit &= !byte_mask(tot_off, w);
+                                }
+                            } else if sret_calls.contains(&(inst, ss)) {
+                                let mut post_read = 0u32;
+                                let mut post_written = 0u32;
+                                for &inst2 in &insts[idx + 1..] {
+                                    match self.func.dfg.insts[inst2] {
+                                        InstructionData::Load {
+                                            opcode,
+                                            arg,
+                                            offset,
+                                            ..
+                                        } => {
+                                            let raddr = self.func.dfg.resolve_aliases(arg);
+                                            if let Some(&(ld_ss, base_off)) = addr_map.get(&raddr)
+                                                && ld_ss == ss
+                                            {
+                                                let res_ty = self.func.dfg.value_type(
+                                                    self.func.dfg.first_result(inst2),
+                                                );
+                                                let w = match opcode {
+                                                    Opcode::Load => res_ty.bytes() as usize,
+                                                    Opcode::Uload8 | Opcode::Sload8 => 1,
+                                                    Opcode::Uload16 | Opcode::Sload16 => 2,
+                                                    Opcode::Uload32 | Opcode::Sload32 => 4,
+                                                    _ => unreachable!(),
+                                                };
+                                                let tot_off = (base_off
+                                                    + i64::from(i32::from(offset)))
+                                                    as usize;
+                                                post_read |=
+                                                    byte_mask(tot_off, w) & !post_written;
+                                                continue;
+                                            }
+                                        }
+                                        InstructionData::Store {
+                                            opcode,
+                                            args: [data_v, addr_v],
+                                            offset,
+                                            ..
+                                        } => {
+                                            let raddr = self.func.dfg.resolve_aliases(addr_v);
+                                            if let Some(&(st_ss, base_off)) = addr_map.get(&raddr)
+                                                && st_ss == ss
+                                            {
+                                                let dty = self.func.dfg.value_type(
+                                                    self.func.dfg.resolve_aliases(data_v),
+                                                );
+                                                let w = match opcode {
+                                                    Opcode::Store => dty.bytes() as usize,
+                                                    Opcode::Istore8 => 1,
+                                                    Opcode::Istore16 => 2,
+                                                    Opcode::Istore32 => 4,
+                                                    _ => unreachable!(),
+                                                };
+                                                let tot_off = (base_off
+                                                    + i64::from(i32::from(offset)))
+                                                    as usize;
+                                                post_written |= byte_mask(tot_off, w);
+                                                continue;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    let op2 = self.func.dfg.insts[inst2].opcode();
+                                    if op2.is_call() || op2.other_side_effects() || op2.can_trap()
+                                    {
+                                        break;
+                                    }
+                                }
+                                sret_kill.insert(inst, cur_uninit & post_read);
+                                cur_uninit = 0;
+                            }
+                        }
+                    }
+                }
+
+                let mut b_gen: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                let mut b_kill: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                for &b in &rpo {
+                    let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+                    let mut g = 0u32;
+                    let mut k = 0u32;
+                    for &inst in insts.iter().rev() {
+                        match self.func.dfg.insts[inst] {
+                            InstructionData::Load {
+                                opcode,
+                                arg,
+                                offset,
+                                ..
+                            } => {
+                                let raddr = self.func.dfg.resolve_aliases(arg);
+                                if let Some(&(ld_ss, base_off)) = addr_map.get(&raddr)
+                                    && ld_ss == ss
+                                {
+                                    let res_ty = self
+                                        .func
+                                        .dfg
+                                        .value_type(self.func.dfg.first_result(inst));
+                                    let w = match opcode {
+                                        Opcode::Load => res_ty.bytes() as usize,
+                                        Opcode::Uload8 | Opcode::Sload8 => 1,
+                                        Opcode::Uload16 | Opcode::Sload16 => 2,
+                                        Opcode::Uload32 | Opcode::Sload32 => 4,
+                                        _ => unreachable!(),
+                                    };
+                                    let tot_off =
+                                        (base_off + i64::from(i32::from(offset))) as usize;
+                                    g |= byte_mask(tot_off, w);
+                                }
+                            }
+                            InstructionData::Store {
+                                opcode,
+                                args: [data_v, addr_v],
+                                offset,
+                                ..
+                            } => {
+                                let raddr = self.func.dfg.resolve_aliases(addr_v);
+                                if let Some(&(st_ss, base_off)) = addr_map.get(&raddr)
+                                    && st_ss == ss
+                                {
+                                    let dty = self
+                                        .func
+                                        .dfg
+                                        .value_type(self.func.dfg.resolve_aliases(data_v));
+                                    let w = match opcode {
+                                        Opcode::Store => dty.bytes() as usize,
+                                        Opcode::Istore8 => 1,
+                                        Opcode::Istore16 => 2,
+                                        Opcode::Istore32 => 4,
+                                        _ => unreachable!(),
+                                    };
+                                    let tot_off =
+                                        (base_off + i64::from(i32::from(offset))) as usize;
+                                    let m = byte_mask(tot_off, w);
+                                    g &= !m;
+                                    k |= m;
+                                }
+                            }
+                            _ if sret_calls.contains(&(inst, ss)) => {
+                                let km = sret_kill.get(&inst).copied().unwrap_or(0);
+                                g &= !km;
+                                k |= km;
+                            }
+                            _ => {}
+                        }
+                    }
+                    b_gen[b] = g;
+                    b_kill[b] = k;
+                }
+
+                let mut live_in: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                let mut live_out: SecondaryMap<Block, u32> = SecondaryMap::with_default(0);
+                let mut converged = false;
+                for _ in 0..32 {
+                    let mut changed = false;
+                    for &b in rpo.iter().rev() {
+                        let mut l_out = 0u32;
+                        for succ in self.cfg.succ_iter(b) {
+                            l_out |= live_in[succ];
+                        }
+                        let l_in = b_gen[b] | (l_out & !b_kill[b]);
+                        if l_out != live_out[b] || l_in != live_in[b] {
+                            live_out[b] = l_out;
+                            live_in[b] = l_in;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        converged = true;
+                        break;
+                    }
+                }
+
+                if converged {
+                    for &b in &rpo {
+                        let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+                        let mut live = live_out[b];
+                        for &inst in insts.iter().rev() {
+                            match self.func.dfg.insts[inst] {
+                                InstructionData::Load {
+                                    opcode,
+                                    arg,
+                                    offset,
+                                    ..
+                                } => {
+                                    let raddr = self.func.dfg.resolve_aliases(arg);
+                                    if let Some(&(ld_ss, base_off)) = addr_map.get(&raddr)
+                                        && ld_ss == ss
+                                    {
+                                        let res_ty = self
+                                            .func
+                                            .dfg
+                                            .value_type(self.func.dfg.first_result(inst));
+                                        let w = match opcode {
+                                            Opcode::Load => res_ty.bytes() as usize,
+                                            Opcode::Uload8 | Opcode::Sload8 => 1,
+                                            Opcode::Uload16 | Opcode::Sload16 => 2,
+                                            Opcode::Uload32 | Opcode::Sload32 => 4,
+                                            _ => unreachable!(),
+                                        };
+                                        let tot_off =
+                                            (base_off + i64::from(i32::from(offset))) as usize;
+                                        live |= byte_mask(tot_off, w);
+                                    }
+                                }
+                                InstructionData::Store {
+                                    opcode,
+                                    args: [data_v, addr_v],
+                                    offset,
+                                    ..
+                                } => {
+                                    let raddr = self.func.dfg.resolve_aliases(addr_v);
+                                    if let Some(&(st_ss, base_off)) = addr_map.get(&raddr)
+                                        && st_ss == ss
+                                    {
+                                        let dty = self
+                                            .func
+                                            .dfg
+                                            .value_type(self.func.dfg.resolve_aliases(data_v));
+                                        let w = match opcode {
+                                            Opcode::Store => dty.bytes() as usize,
+                                            Opcode::Istore8 => 1,
+                                            Opcode::Istore16 => 2,
+                                            Opcode::Istore32 => 4,
+                                            _ => unreachable!(),
+                                        };
+                                        let tot_off =
+                                            (base_off + i64::from(i32::from(offset))) as usize;
+                                        let m = byte_mask(tot_off, w);
+                                        if (live & m) == 0 {
+                                            self.func.layout.remove_inst(inst);
+                                        }
+                                        live &= !m;
+                                    }
+                                }
+                                _ if sret_calls.contains(&(inst, ss)) => {
+                                    let km = sret_kill.get(&inst).copied().unwrap_or(0);
+                                    live &= !km;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            self.func.dfg.resolve_all_aliases();
+        }
+        forwarded_any
+    }
+
+    /// Fold constant-condition `brif (iconst K)` terminators produced when
+    /// `stack_slot_byte_fwd` + `egraph_pass` resolve an enum discriminant test.
+    fn fold_const_brif(&mut self, isa: &dyn TargetIsa) -> CodegenResult<()> {
+        use crate::ir::{InstructionData, Opcode};
+
+        let mut any_folded = false;
+        let blocks: Vec<crate::ir::Block> = self.func.layout.blocks().collect();
+        for b in blocks {
+            let Some(term) = self.func.layout.last_inst(b) else {
+                continue;
+            };
+            let InstructionData::Brif {
+                arg,
+                blocks: [bc0, bc1],
+                ..
+            } = self.func.dfg.insts[term]
+            else {
+                continue;
+            };
+            let rarg = self.func.dfg.resolve_aliases(arg);
+            let Some(di) = self.func.dfg.value_def(rarg).inst() else {
+                continue;
+            };
+            let InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } = self.func.dfg.insts[di]
+            else {
+                continue;
+            };
+            let ty = self.func.dfg.value_type(rarg);
+            if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                continue;
+            }
+            let mask = if ty.bits() == 64 {
+                u64::MAX
+            } else {
+                (1u64 << ty.bits()) - 1
+            };
+            let dest = if (imm.bits() as u64 & mask) != 0 {
+                bc0
+            } else {
+                bc1
+            };
+            self.func.dfg.insts[term] = InstructionData::Jump {
+                opcode: Opcode::Jump,
+                destination: dest,
+            };
+            any_folded = true;
+        }
+        if any_folded {
+            self.compute_cfg();
+            self.compute_domtree();
+            self.eliminate_unreachable_code(isa)?;
+            self.compute_domtree();
+            self.remove_constant_phis(isa)?;
+            self.func.dfg.resolve_all_aliases();
+        }
+        Ok(())
+    }
+
+    /// PLIRON (`PLIRON_JOIN_PROJ`, default on, `=0` off): when a multi-pred
+    /// join block `J` receives an integer block parameter `p` whose only uses
+    /// in the entire function are `1..=2` bitwise/difference projections inside
+    /// `J` (`band(p, mask)` and/or `band(isub(ireduce(L), ireduce(p)), mask)`),
+    /// and EVERY predecessor edge `pred_e -> J` already has those exact
+    /// projected values precomputed in `dom(pred_e)`, pass the precomputed
+    /// projected values instead of raw `p` whenever doing so kills `arg_e`
+    /// before `pred_e`'s terminator (eliminating the three per-probe
+    /// `mov %r13, %rax` copies before `and $0x7fff` in `miniz_oxide`
+    /// `compress_inner`'s 3-probe hash chain).
+    fn cold_join_param_proj(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{
+            Block, BlockArg, BlockCall, Inst, InstBuilder, InstructionData, Opcode, Type, Value,
+        };
+        use crate::{FxHashMap, FxHashSet};
+        use cranelift_entity::SecondaryMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_JOIN_PROJ").as_deref() != Ok("0")) {
+            return;
+        }
+        if self.func.layout.num_blocks() < 3 {
+            return;
+        }
+        self.compute_cfg();
+        self.compute_domtree();
+
+        let iconst_masked = |f: &crate::ir::Function, v: Value, ty: Type| -> Option<u64> {
+            let rv = f.dfg.resolve_aliases(v);
+            let di = f.dfg.value_def(rv).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => {
+                    let mask = if ty.bits() == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << ty.bits()) - 1
+                    };
+                    Some((imm.bits() as u64) & mask)
+                }
+                _ => None,
+            }
+        };
+
+        let mut incoming: SecondaryMap<
+            Block,
+            smallvec::SmallVec<[(Block, Inst, usize); 4]>,
+        > = SecondaryMap::with_capacity(self.func.dfg.num_blocks());
+        let mut incoming_bad: SecondaryMap<Block, bool> = SecondaryMap::with_default(false);
+        let mut val_use_count: SecondaryMap<Value, u8> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+        let mut val_uses: SecondaryMap<Value, smallvec::SmallVec<[(Block, Inst); 8]>> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+
+        let mut band_const_map: FxHashMap<
+            (Value, u64, Type),
+            smallvec::SmallVec<[(Block, Value); 2]>,
+        > = FxHashMap::default();
+        let mut sub_band_map: FxHashMap<
+            (Value, Value, u64, Type),
+            smallvec::SmallVec<[(Block, Value); 2]>,
+        > = FxHashMap::default();
+        let mut ireduce_src: FxHashMap<Value, Value> = FxHashMap::default();
+
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            for inst in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(inst) {
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    val_use_count[rv] = val_use_count[rv].saturating_add(1).min(9);
+                    if val_use_count[rv] <= 8 {
+                        val_uses[rv].push((b, inst));
+                    }
+                }
+                match self.func.dfg.insts[inst] {
+                    InstructionData::Unary {
+                        opcode: Opcode::Ireduce,
+                        arg,
+                    } => {
+                        let res = self
+                            .func
+                            .dfg
+                            .resolve_aliases(self.func.dfg.first_result(inst));
+                        ireduce_src.insert(res, self.func.dfg.resolve_aliases(arg));
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Band,
+                        args: [a, b_arg],
+                    } => {
+                        let res = self
+                            .func
+                            .dfg
+                            .resolve_aliases(self.func.dfg.first_result(inst));
+                        let ty = self.func.dfg.value_type(res);
+                        if ty.is_int() && !ty.is_vector() && ty.bits() <= 64 {
+                            let ra = self.func.dfg.resolve_aliases(a);
+                            let rb = self.func.dfg.resolve_aliases(b_arg);
+                            let xm = if let Some(m) = iconst_masked(&self.func, rb, ty) {
+                                Some((ra, m))
+                            } else if let Some(m) = iconst_masked(&self.func, ra, ty) {
+                                Some((rb, m))
+                            } else {
+                                None
+                            };
+                            if let Some((x, m)) = xm {
+                                let ent = band_const_map.entry((x, m, ty)).or_default();
+                                if ent.len() < 4 {
+                                    ent.push((b, res));
+                                }
+                                if let Some(si) = self.func.dfg.value_def(x).inst()
+                                    && let InstructionData::Binary {
+                                        opcode: Opcode::Isub,
+                                        args: [sa, sb],
+                                    } = self.func.dfg.insts[si]
+                                {
+                                    let rsa = self.func.dfg.resolve_aliases(sa);
+                                    let rsb = self.func.dfg.resolve_aliases(sb);
+                                    let sent =
+                                        sub_band_map.entry((rsa, rsb, m, ty)).or_default();
+                                    if sent.len() < 4 {
+                                        sent.push((b, res));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(term) = self.func.layout.last_inst(b) {
+                let is_try_or_jt = matches!(
+                    self.func.dfg.insts[term],
+                    InstructionData::BranchTable { .. }
+                        | InstructionData::TryCall { .. }
+                        | InstructionData::TryCallIndirect { .. }
+                );
+                for (slot, bc) in self.func.dfg.insts[term]
+                    .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
+                    .iter()
+                    .enumerate()
+                {
+                    let tb = bc.block(&self.func.dfg.value_lists);
+                    if is_try_or_jt
+                        || tb == b
+                        || bc
+                            .args(&self.func.dfg.value_lists)
+                            .any(|a| !matches!(a, BlockArg::Value(_)))
+                    {
+                        incoming_bad[tb] = true;
+                        continue;
+                    }
+                    if incoming[tb].len() >= 16 {
+                        incoming_bad[tb] = true;
+                    } else {
+                        incoming[tb].push((b, term, slot));
+                    }
+                }
+            }
+        }
+
+        enum Proj {
+            BandMask {
+                insts: smallvec::SmallVec<[(Inst, Value); 4]>,
+                mask: u64,
+            },
+            SubReduceMask {
+                red_sub_insts: smallvec::SmallVec<[(Inst, Inst); 2]>,
+                band_insts: smallvec::SmallVec<[(Inst, Value); 4]>,
+                out_ty: Type,
+                lhs_wide: Value,
+                mask: u64,
+            },
+        }
+
+        let entry_block = self.func.layout.entry_block();
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        let mut touched_terms: FxHashSet<Inst> = FxHashSet::default();
+        let mut any_changed = false;
+
+        for j_block in blocks {
+            if Some(j_block) == entry_block
+                || !self.domtree.is_reachable(j_block)
+                || incoming_bad[j_block]
+                || incoming[j_block].len() < 2
+            {
+                continue;
+            }
+            let edges = incoming[j_block].clone();
+            if edges.iter().any(|&(pb, ti, _)| {
+                touched_terms.contains(&ti)
+                    || pb == j_block
+                    || self.domtree.block_dominates(j_block, pb)
+            }) {
+                continue;
+            }
+            let params: Vec<Value> = self.func.dfg.block_params(j_block).to_vec();
+            if params.is_empty() {
+                continue;
+            }
+            if self.func.layout.last_inst(j_block).is_none() {
+                continue;
+            }
+
+            for (p_idx, &p) in params.iter().enumerate() {
+                let pty = self.func.dfg.value_type(p);
+                if !pty.is_int() || pty.is_vector() || pty.bits() > 64 {
+                    continue;
+                }
+                let ucnt = val_use_count[p];
+                if !(1..=8).contains(&ucnt) {
+                    continue;
+                }
+                let mut projs: smallvec::SmallVec<[Proj; 2]> = smallvec::SmallVec::new();
+                let mut proj_ok = true;
+                for &(ub, u_inst) in &val_uses[p] {
+                    if ub != j_block && !self.domtree.block_dominates(j_block, ub) {
+                        proj_ok = false;
+                        break;
+                    }
+                    match self.func.dfg.insts[u_inst] {
+                        InstructionData::Binary {
+                            opcode: Opcode::Band,
+                            args: [ba, bb],
+                        } => {
+                            let rba = self.func.dfg.resolve_aliases(ba);
+                            let rbb = self.func.dfg.resolve_aliases(bb);
+                            let m_opt = if rba == p && rbb != p {
+                                iconst_masked(&self.func, rbb, pty)
+                            } else if rbb == p && rba != p {
+                                iconst_masked(&self.func, rba, pty)
+                            } else {
+                                None
+                            };
+                            let Some(mask) = m_opt else {
+                                proj_ok = false;
+                                break;
+                            };
+                            let res = self.func.dfg.first_result(u_inst);
+                            if let Some(Proj::BandMask { insts, .. }) = projs
+                                .iter_mut()
+                                .find(|pr| matches!(pr, Proj::BandMask { mask: m2, .. } if *m2 == mask))
+                            {
+                                insts.push((u_inst, res));
+                            } else if projs.len() < 2 {
+                                let mut insts = smallvec::SmallVec::new();
+                                insts.push((u_inst, res));
+                                projs.push(Proj::BandMask { insts, mask });
+                            } else {
+                                proj_ok = false;
+                                break;
+                            }
+                        }
+                        InstructionData::Unary {
+                            opcode: Opcode::Ireduce,
+                            arg,
+                        } if self.func.dfg.resolve_aliases(arg) == p => {
+                            let red_res = self
+                                .func
+                                .dfg
+                                .resolve_aliases(self.func.dfg.first_result(u_inst));
+                            let out_ty = self.func.dfg.value_type(red_res);
+                            if out_ty.bits() >= pty.bits() || val_use_count[red_res] != 1 {
+                                proj_ok = false;
+                                break;
+                            }
+                            let (sub_b, sub_inst) = val_uses[red_res][0];
+                            if sub_b != j_block && !self.domtree.block_dominates(j_block, sub_b) {
+                                proj_ok = false;
+                                break;
+                            }
+                            let InstructionData::Binary {
+                                opcode: Opcode::Isub,
+                                args: [sa, sb],
+                            } = self.func.dfg.insts[sub_inst]
+                            else {
+                                proj_ok = false;
+                                break;
+                            };
+                            let rsa = self.func.dfg.resolve_aliases(sa);
+                            let rsb = self.func.dfg.resolve_aliases(sb);
+                            if rsb != red_res || rsa == red_res {
+                                proj_ok = false;
+                                break;
+                            }
+                            let Some(&lhs_wide) = ireduce_src.get(&rsa) else {
+                                proj_ok = false;
+                                break;
+                            };
+                            if self.func.dfg.value_type(lhs_wide) != pty {
+                                proj_ok = false;
+                                break;
+                            }
+                            let sub_res = self
+                                .func
+                                .dfg
+                                .resolve_aliases(self.func.dfg.first_result(sub_inst));
+                            if !(1..=8).contains(&val_use_count[sub_res]) {
+                                proj_ok = false;
+                                break;
+                            }
+                            let mut sub_mask: Option<u64> = None;
+                            let mut cur_bands: smallvec::SmallVec<[(Inst, Value); 4]> =
+                                smallvec::SmallVec::new();
+                            for &(band_b, band_inst) in &val_uses[sub_res] {
+                                if band_b != j_block
+                                    && !self.domtree.block_dominates(j_block, band_b)
+                                {
+                                    proj_ok = false;
+                                    break;
+                                }
+                                let InstructionData::Binary {
+                                    opcode: Opcode::Band,
+                                    args: [ba, bb],
+                                } = self.func.dfg.insts[band_inst]
+                                else {
+                                    proj_ok = false;
+                                    break;
+                                };
+                                let rba = self.func.dfg.resolve_aliases(ba);
+                                let rbb = self.func.dfg.resolve_aliases(bb);
+                                let m_opt = if rba == sub_res && rbb != sub_res {
+                                    iconst_masked(&self.func, rbb, out_ty)
+                                } else if rbb == sub_res && rba != sub_res {
+                                    iconst_masked(&self.func, rba, out_ty)
+                                } else {
+                                    None
+                                };
+                                let Some(m) = m_opt else {
+                                    proj_ok = false;
+                                    break;
+                                };
+                                match sub_mask {
+                                    None => sub_mask = Some(m),
+                                    Some(prev_m) if prev_m == m => {}
+                                    _ => {
+                                        proj_ok = false;
+                                        break;
+                                    }
+                                }
+                                cur_bands.push((band_inst, self.func.dfg.first_result(band_inst)));
+                            }
+                            if !proj_ok {
+                                break;
+                            }
+                            let Some(mask) = sub_mask else {
+                                proj_ok = false;
+                                break;
+                            };
+                            if let Some(Proj::SubReduceMask {
+                                red_sub_insts,
+                                band_insts,
+                                ..
+                            }) = projs.iter_mut().find(|pr| {
+                                matches!(
+                                    pr,
+                                    Proj::SubReduceMask {
+                                        out_ty: oty2,
+                                        lhs_wide: lw2,
+                                        mask: m2,
+                                        ..
+                                    } if *oty2 == out_ty && *lw2 == lhs_wide && *m2 == mask
+                                )
+                            }) {
+                                red_sub_insts.push((u_inst, sub_inst));
+                                band_insts.extend(cur_bands);
+                            } else if projs.len() < 2 {
+                                let mut red_sub_insts = smallvec::SmallVec::new();
+                                red_sub_insts.push((u_inst, sub_inst));
+                                projs.push(Proj::SubReduceMask {
+                                    red_sub_insts,
+                                    band_insts: cur_bands,
+                                    out_ty,
+                                    lhs_wide,
+                                    mask,
+                                });
+                            } else {
+                                proj_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            proj_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !proj_ok || projs.is_empty() {
+                    continue;
+                }
+
+                let mut edge_vals: Vec<smallvec::SmallVec<[Value; 2]>> =
+                    Vec::with_capacity(edges.len());
+                let mut all_edges_ok = true;
+                let mut any_kills_arg = false;
+
+                for &(pred_b, term_e, slot_e) in &edges {
+                    let bc = self.func.dfg.insts[term_e]
+                        .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
+                        [slot_e];
+                    let Some(BlockArg::Value(raw_arg)) =
+                        bc.args(&self.func.dfg.value_lists).nth(p_idx)
+                    else {
+                        all_edges_ok = false;
+                        break;
+                    };
+                    let arg_e = self.func.dfg.resolve_aliases(raw_arg);
+                    let mut matched: smallvec::SmallVec<[Value; 2]> = smallvec::SmallVec::new();
+                    for proj in &projs {
+                        let found = match *proj {
+                            Proj::BandMask { mask, .. } => band_const_map
+                                .get(&(arg_e, mask, pty))
+                                .and_then(|list| {
+                                    list.iter()
+                                        .find(|&&(db, _)| {
+                                            db == pred_b
+                                                || self.domtree.block_dominates(db, pred_b)
+                                        })
+                                        .map(|&(_, v)| v)
+                                }),
+                            Proj::SubReduceMask { lhs_wide, mask, .. } => sub_band_map
+                                .get(&(lhs_wide, arg_e, mask, pty))
+                                .and_then(|list| {
+                                    list.iter()
+                                        .find(|&&(db, _)| {
+                                            db == pred_b
+                                                || self.domtree.block_dominates(db, pred_b)
+                                        })
+                                        .map(|&(_, v)| v)
+                                }),
+                        };
+                        let Some(fv) = found else {
+                            all_edges_ok = false;
+                            break;
+                        };
+                        matched.push(fv);
+                    }
+                    if !all_edges_ok {
+                        break;
+                    }
+                    if val_use_count[arg_e] <= 8 {
+                        let term_occurrences = val_uses[arg_e]
+                            .iter()
+                            .filter(|&&(ub, ui)| ub == pred_b && ui == term_e)
+                            .count();
+                        let other_ok = val_uses[arg_e].iter().all(|&(ub, _ui)| {
+                            if ub == pred_b {
+                                true
+                            } else {
+                                self.domtree.block_dominates(ub, pred_b)
+                            }
+                        });
+                        if term_occurrences == 1 && other_ok {
+                            any_kills_arg = true;
+                        }
+                    }
+                    edge_vals.push(matched);
+                }
+
+                if !all_edges_ok || !any_kills_arg {
+                    continue;
+                }
+
+                let mut new_params: smallvec::SmallVec<[Value; 2]> = smallvec::SmallVec::new();
+                for _ in 0..projs.len() {
+                    new_params.push(self.func.dfg.append_block_param(j_block, pty));
+                }
+                self.func.dfg.remove_block_param(p);
+
+                for (edge_i, &(_, term_e, slot_e)) in edges.iter().enumerate() {
+                    touched_terms.insert(term_e);
+                    let dfg = &mut self.func.dfg;
+                    let old_args: Vec<BlockArg> = dfg.insts[term_e]
+                        .branch_destination(&dfg.jump_tables, &dfg.exception_tables)[slot_e]
+                        .args(&dfg.value_lists)
+                        .collect();
+                    let mut new_args: Vec<BlockArg> = old_args
+                        .into_iter()
+                        .enumerate()
+                        .filter(|&(idx, _)| idx != p_idx)
+                        .map(|(_, a)| a)
+                        .collect();
+                    for &mv in &edge_vals[edge_i] {
+                        new_args.push(BlockArg::Value(mv));
+                    }
+                    let nb = BlockCall::new(j_block, new_args.into_iter(), &mut dfg.value_lists);
+                    dfg.insts[term_e]
+                        .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                        [slot_e] = nb;
+                }
+
+                for (proj, &p_new) in projs.iter().zip(new_params.iter()) {
+                    match proj {
+                        Proj::BandMask { insts, .. } => {
+                            for &(inst, res) in insts {
+                                self.func.layout.remove_inst(inst);
+                                self.func.dfg.detach_inst_results(inst);
+                                self.func.dfg.change_to_alias(res, p_new);
+                            }
+                        }
+                        Proj::SubReduceMask {
+                            red_sub_insts,
+                            band_insts,
+                            out_ty,
+                            ..
+                        } => {
+                            let first = self.func.layout.first_inst(j_block).unwrap();
+                            let v_red = FuncCursor::new(&mut self.func)
+                                .at_inst(first)
+                                .ins()
+                                .ireduce(*out_ty, p_new);
+                            for &(band_inst, out_res) in band_insts {
+                                self.func.layout.remove_inst(band_inst);
+                                self.func.dfg.detach_inst_results(band_inst);
+                                self.func.dfg.change_to_alias(out_res, v_red);
+                            }
+                            for &(red_inst, sub_inst) in red_sub_insts {
+                                self.func.layout.remove_inst(sub_inst);
+                                self.func.dfg.detach_inst_results(sub_inst);
+                                self.func.layout.remove_inst(red_inst);
+                                self.func.dfg.detach_inst_results(red_inst);
+                            }
+                        }
+                    }
+                }
+                any_changed = true;
+                break;
+            }
+        }
+
+        if any_changed {
+            self.func.dfg.resolve_all_aliases();
+        }
+    }
+
+    /// PLIRON (`PLIRON_NARROW_BAND_CSE`, default on, `=0` off): post-egraph
+    /// cross-width `band` deduplication when `extends.isle` pushes `ireduce.i32`
+    /// down through `band.i64(x, mask)` and `iadd.i64` (`0 < mask <= u32::MAX`),
+    /// splitting a single shared 32-bit-masked index into parallel `i64` and
+    /// `i32` `add`+`and` trees (such as all 10+ dictionary-insertion ring-buffer
+    /// `pos & 0x7fff` sites in `miniz_oxide::deflate::core::compress_inner`).
+    fn narrow_band_cse(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{Block, Inst, InstBuilder, InstructionData, Opcode, Type, Value, types};
+        use crate::FxHashMap;
+        use cranelift_entity::SecondaryMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_NARROW_BAND_CSE").as_deref() != Ok("0")) {
+            return;
+        }
+        let Some(entry_block) = self.func.layout.entry_block() else {
+            return;
+        };
+        if !self.cfg.is_valid() {
+            self.compute_cfg();
+        }
+        if !self.domtree.is_valid() {
+            self.compute_domtree();
+        }
+
+        let iconst_bits = |f: &crate::ir::Function, v: Value| -> Option<i64> {
+            let rv = f.dfg.resolve_aliases(v);
+            let di = f.dfg.value_def(rv).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+
+        let split_const = |f: &crate::ir::Function, v: Value| -> (Value, u32) {
+            let rv = f.dfg.resolve_aliases(v);
+            if let Some(di) = f.dfg.value_def(rv).inst() {
+                match f.dfg.insts[di] {
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args: [a, b],
+                    } => {
+                        let ra = f.dfg.resolve_aliases(a);
+                        let rb = f.dfg.resolve_aliases(b);
+                        if let Some(k) = iconst_bits(f, rb) {
+                            return (ra, k as u32);
+                        }
+                        if let Some(k) = iconst_bits(f, ra) {
+                            return (rb, k as u32);
+                        }
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Isub,
+                        args: [a, b],
+                    } => {
+                        let ra = f.dfg.resolve_aliases(a);
+                        let rb = f.dfg.resolve_aliases(b);
+                        if let Some(k) = iconst_bits(f, rb) {
+                            return (ra, 0u32.wrapping_sub(k as u32));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (rv, 0)
+        };
+
+        let key_i64 = |f: &crate::ir::Function, v64: Value, extra_k: u32| -> (Value, Option<Value>, u32) {
+            let (t1, k1) = split_const(f, v64);
+            let (t2, k2) = split_const(f, t1);
+            let k_base = extra_k.wrapping_add(k1).wrapping_add(k2);
+            if let Some(di) = f.dfg.value_def(t2).inst()
+                && let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    args: [x, y],
+                } = f.dfg.insts[di]
+            {
+                let (x2, kx) = split_const(f, x);
+                let (y2, ky) = split_const(f, y);
+                if iconst_bits(f, x2).is_none() && iconst_bits(f, y2).is_none() {
+                    let k_tot = k_base.wrapping_add(kx).wrapping_add(ky);
+                    return if x2 <= y2 {
+                        (x2, Some(y2), k_tot)
+                    } else {
+                        (y2, Some(x2), k_tot)
+                    };
+                }
+            }
+            (t2, None, k_base)
+        };
+
+        let mut ireduce_src: FxHashMap<Value, Value> = FxHashMap::default();
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            for inst in self.func.layout.block_insts(b) {
+                if let InstructionData::Unary {
+                    opcode: Opcode::Ireduce,
+                    arg,
+                } = self.func.dfg.insts[inst]
+                {
+                    let res = self
+                        .func
+                        .dfg
+                        .resolve_aliases(self.func.dfg.first_result(inst));
+                    let rarg = self.func.dfg.resolve_aliases(arg);
+                    if self.func.dfg.value_type(res) == types::I32
+                        && self.func.dfg.value_type(rarg) == types::I64
+                    {
+                        ireduce_src.insert(res, rarg);
+                    }
+                }
+            }
+        }
+        if ireduce_src.is_empty() {
+            return;
+        }
+
+        enum Frame {
+            Enter(Block),
+            Leave(usize),
+        }
+
+        let mut seen_bands: FxHashMap<(Value, Option<Value>, u32, u32), (Type, Value)> =
+            FxHashMap::default();
+        let mut undo: Vec<(Value, Option<Value>, u32, u32)> = Vec::new();
+        let mut stack: Vec<Frame> = vec![Frame::Enter(entry_block)];
+        let mut any_csed = false;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Leave(saved_len) => {
+                    while undo.len() > saved_len {
+                        if let Some(k) = undo.pop() {
+                            seen_bands.remove(&k);
+                        }
+                    }
+                }
+                Frame::Enter(b) => {
+                    let saved_len = undo.len();
+                    stack.push(Frame::Leave(saved_len));
+                    let children: smallvec::SmallVec<[Block; 8]> =
+                        self.domtree.children(b).collect();
+                    for &child in children.iter().rev() {
+                        stack.push(Frame::Enter(child));
+                    }
+
+                    let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+                    for inst in insts {
+                        let InstructionData::Binary {
+                            opcode: Opcode::Band,
+                            args: [a, b_arg],
+                        } = self.func.dfg.insts[inst]
+                        else {
+                            continue;
+                        };
+                        let res = self.func.dfg.first_result(inst);
+                        let rres = self.func.dfg.resolve_aliases(res);
+                        let ty = self.func.dfg.value_type(rres);
+                        if ty != types::I32 && ty != types::I64 {
+                            continue;
+                        }
+                        let ra = self.func.dfg.resolve_aliases(a);
+                        let rb = self.func.dfg.resolve_aliases(b_arg);
+                        let xm = if let Some(k) = iconst_bits(&self.func, rb) {
+                            Some((ra, k))
+                        } else if let Some(k) = iconst_bits(&self.func, ra) {
+                            Some((rb, k))
+                        } else {
+                            None
+                        };
+                        let Some((x_val, raw_mask)) = xm else {
+                            continue;
+                        };
+                        let mask_u64 = if ty == types::I32 {
+                            (raw_mask as u64) & 0xffff_ffff
+                        } else {
+                            raw_mask as u64
+                        };
+                        if mask_u64 == 0 || mask_u64 > 0xffff_ffff {
+                            continue;
+                        }
+                        let mask32 = mask_u64 as u32;
+
+                        let (a64, b64, k32) = if ty == types::I64 {
+                            key_i64(&self.func, x_val, 0)
+                        } else {
+                            let (t1, k1) = split_const(&self.func, x_val);
+                            let (t2, k2) = split_const(&self.func, t1);
+                            let k_base = k1.wrapping_add(k2);
+                            if let Some(&w64) = ireduce_src.get(&t2) {
+                                key_i64(&self.func, w64, k_base)
+                            } else if let Some(di) = self.func.dfg.value_def(t2).inst()
+                                && let InstructionData::Binary {
+                                    opcode: Opcode::Iadd,
+                                    args: [x32, y32],
+                                } = self.func.dfg.insts[di]
+                            {
+                                let (x32b, kx) = split_const(&self.func, x32);
+                                let (y32b, ky) = split_const(&self.func, y32);
+                                if let (Some(&wx64), Some(&wy64)) =
+                                    (ireduce_src.get(&x32b), ireduce_src.get(&y32b))
+                                {
+                                    let (wx64b, kwx) = split_const(&self.func, wx64);
+                                    let (wy64b, kwy) = split_const(&self.func, wy64);
+                                    if iconst_bits(&self.func, wx64b).is_none()
+                                        && iconst_bits(&self.func, wy64b).is_none()
+                                    {
+                                        let k_tot = k_base
+                                            .wrapping_add(kx)
+                                            .wrapping_add(ky)
+                                            .wrapping_add(kwx)
+                                            .wrapping_add(kwy);
+                                        if wx64b <= wy64b {
+                                            (wx64b, Some(wy64b), k_tot)
+                                        } else {
+                                            (wy64b, Some(wx64b), k_tot)
+                                        }
+                                    } else {
+                                        (t2, None, k_base)
+                                    }
+                                } else {
+                                    (t2, None, k_base)
+                                }
+                            } else {
+                                (t2, None, k_base)
+                            }
+                        };
+
+                        if iconst_bits(&self.func, a64).is_some() {
+                            continue;
+                        }
+                        let key = (a64, b64, k32, mask32);
+                        if let Some(&(dom_ty, dom_val)) = seen_bands.get(&key) {
+                            let rep = if dom_ty == ty {
+                                dom_val
+                            } else if dom_ty == types::I64 && ty == types::I32 {
+                                FuncCursor::new(&mut self.func)
+                                    .at_inst(inst)
+                                    .ins()
+                                    .ireduce(types::I32, dom_val)
+                            } else {
+                                FuncCursor::new(&mut self.func)
+                                    .at_inst(inst)
+                                    .ins()
+                                    .uextend(types::I64, dom_val)
+                            };
+                            self.func.layout.remove_inst(inst);
+                            self.func.dfg.detach_inst_results(inst);
+                            self.func.dfg.change_to_alias(res, rep);
+                            any_csed = true;
+                        } else {
+                            seen_bands.insert(key, (ty, rres));
+                            undo.push(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_csed {
+            self.func.dfg.resolve_all_aliases();
+            let mut uses: SecondaryMap<Value, u32> =
+                SecondaryMap::with_capacity(self.func.dfg.num_values());
+            let rpo: Vec<Block> = self.domtree.cfg_postorder().iter().copied().rev().collect();
+            for b in self.func.layout.blocks() {
+                for inst in self.func.layout.block_insts(b) {
+                    for v in self.func.dfg.inst_values(inst) {
+                        let rv = self.func.dfg.resolve_aliases(v);
+                        uses[rv] = uses[rv].saturating_add(1);
+                    }
+                }
+            }
+            for &b in rpo.iter().rev() {
+                let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+                for &inst in insts.iter().rev() {
+                    let op = self.func.dfg.insts[inst].opcode();
+                    if !matches!(
+                        op,
+                        Opcode::Iadd
+                            | Opcode::Isub
+                            | Opcode::Band
+                            | Opcode::Bor
+                            | Opcode::Bxor
+                            | Opcode::Ireduce
+                            | Opcode::Uextend
+                            | Opcode::Iconst
+                    ) {
+                        continue;
+                    }
+                    let results = self.func.dfg.inst_results(inst);
+                    if results.len() == 1 && uses[results[0]] == 0 {
+                        let args: smallvec::SmallVec<[Value; 2]> =
+                            self.func.dfg.inst_values(inst).collect();
+                        self.func.layout.remove_inst(inst);
+                        for a in args {
+                            let ra = self.func.dfg.resolve_aliases(a);
+                            uses[ra] = uses[ra].saturating_sub(1);
+                        }
+                    }
+                }
             }
         }
     }
