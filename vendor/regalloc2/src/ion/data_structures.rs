@@ -601,6 +601,10 @@ pub struct Ctx {
     pub output: Output,
 
     pub(crate) scratch_conflicts: LiveBundleVec,
+    /// PLIRON (`PLIRON_RA2_LOOPTRIM=2`): the split in progress is a hole
+    /// eviction's cut of a bundle that passes through the cycle
+    /// (`ion/holevict.rs`).
+    pub(crate) looptrim_cut: bool,
     pub(crate) scratch_bundle: LiveBundleVec,
     pub(crate) scratch_vreg_ranges: Vec<LiveRangeIndex>,
     pub(crate) scratch_spillset_pool: Vec<SpillSetRanges>,
@@ -669,6 +673,7 @@ impl Default for Ctx {
             conflict_set: Default::default(),
             output: Default::default(),
             scratch_conflicts: Default::default(),
+            looptrim_cut: false,
             scratch_bundle: Default::default(),
             scratch_vreg_ranges: Default::default(),
             scratch_spillset_pool: Default::default(),

@@ -1601,6 +1601,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   bit count leaves the stack), but serde_json +0.5..1.0% and regex_search
   +0.5..0.8%; `=1` trades the other way. Table in
   `vendor/regalloc2/PLIRON_PATCH.md`.
+- `PLIRON_RA2_LOOPTRIM=1|2` (vendored regalloc2, opt-in, measured, not
+  for default) — the first piece of a split is not trimmed back to its last
+  use in block order when a later block jumps back into it (the value rides
+  that back edge, and the trim costs a reload per trip); it reaches the end
+  of the last such block instead, and the second piece starts at the first
+  block it jumps back to. `=1` every trimmed split (Linux regex_search
+  +1.1% instructions), `=2` only the cuts a hole eviction makes (Linux: two
+  functions change, no count moves; Windows flate2_deflate about -1%, inside
+  the noise of four tables). Helps only where the longer piece finds a free
+  register: the test's shape is 2 back-edge reloads -> 0 with ten through
+  values and 2 -> 4 with twelve. Test
+  `looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge`; table in
+  `vendor/regalloc2/PLIRON_PATCH.md`.
 - `PLIRON_X64_JCCALIGN=1|2|3` (vendored Cranelift, x86-64, opt-in,
   2026-12-14) — the buffer pads ahead of a `jcc`, a compare fused with a
   `jcc`, or a `jmp` that would cross a 32-byte boundary or end on one, and

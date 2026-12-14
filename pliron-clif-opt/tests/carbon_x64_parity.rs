@@ -1688,7 +1688,7 @@ block0(v0: i64):
 /// of a loop nested `nest` deep (so they outweigh everything else), and beside
 /// that loop a small word-compare loop (`block80`/`block81`) that reads none of
 /// them, all inside two more loops.
-fn through_values_around_compare_loop(live: usize, nest: usize) -> String {
+fn through_values_around_compare_loop(live: usize, nest: usize, tail: usize) -> String {
     use std::fmt::Write;
     let mut o = String::from(
         "function %hole(i64, i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64, v2: i64):\n",
@@ -1718,6 +1718,14 @@ block1(v3: i64):
         for i in 0..live {
             writeln!(o, "    store notrap v{}, v1+{}", 10 + i, 8 * i + 512 * k).unwrap();
         }
+    }
+    // `tail` divisions in the innermost block, behind the last store of a
+    // through value: each needs `rax` and `rdx`.
+    for i in 0..tail {
+        writeln!(o, "    v{} = load.i64 notrap v1+{}", 600 + 3 * i, 3000 + 16 * i).unwrap();
+        writeln!(o, "    v{} = load.i64 notrap v1+{}", 601 + 3 * i, 3008 + 16 * i).unwrap();
+        writeln!(o, "    v{} = udiv v{}, v{}", 602 + 3 * i, 600 + 3 * i, 601 + 3 * i).unwrap();
+        writeln!(o, "    store notrap v{}, v1+{}", 602 + 3 * i, 3000 + 16 * i).unwrap();
     }
     for d in (0..nest).rev() {
         let n = 150 + d;
@@ -1777,7 +1785,7 @@ fn hole_eviction_keeps_compare_loop_state_in_registers() {
     // words, so without the hole eviction the loop loses every register and
     // carries its state through `(%rsp)` (six stack accesses in `block80`).
     // With it, through values are split around the loop instead.
-    let clif = through_values_around_compare_loop(14, 4);
+    let clif = through_values_around_compare_loop(14, 4, 0);
     let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
     let mut stack_refs = std::collections::HashMap::<&str, usize>::new();
     let mut cur = "";
@@ -1792,6 +1800,46 @@ fn hole_eviction_keeps_compare_loop_state_in_registers() {
     assert!(asm.contains("; block80") && asm.contains("; block81"), "loop blocks not found:\n{asm}");
     assert_eq!(n("block80"), 0, "compare loop header touches the stack:\n{asm}");
     assert!(n("block81") <= 1, "compare loop latch touches the stack {} times:\n{asm}", n("block81"));
+}
+
+/// Compiles `through_values_around_compare_loop` with a division behind the
+/// last store of the innermost block, and prints how many stack loads that
+/// block and its back edge hold.
+#[test]
+#[ignore]
+fn looptrim_child() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let clif = through_values_around_compare_loop(env("LOOPTRIM_TEST_LIVE", 10), 4, env("LOOPTRIM_TEST_TAIL", 1));
+    let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
+    let (mut n, mut inside) = (0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim().starts_with("block13");
+        } else if inside && line.contains("(%rsp), %") {
+            n += 1;
+        }
+    }
+    println!("{asm}");
+    println!("INNERLOADS={n}");
+}
+
+#[test]
+fn looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge() {
+    // `PLIRON_RA2_LOOPTRIM=2` (opt-in). The hole eviction cuts through
+    // values at the compare loop's entry, and the piece ahead of the cut
+    // ended at its last use in block order: a store in the innermost block
+    // of the nest. The division behind that store took `rax` and `rdx` from
+    // two of them, and the block's back edge reloaded both on every trip.
+    // With the knob the pieces reach the back edge, cannot have those two
+    // registers and take free ones. (Ten through values: with twelve no
+    // register is free and the knob makes this shape worse, 2 loads -> 4.)
+    let Some(off) = run_child_test("looptrim_child", &[("PLIRON_RA2_LOOPTRIM", "0")]) else {
+        return;
+    };
+    let on = run_child_test("looptrim_child", &[("PLIRON_RA2_LOOPTRIM", "2")]).unwrap();
+    let (off_n, on_n) = (child_count(&off, "INNERLOADS="), child_count(&on, "INNERLOADS="));
+    assert_eq!(off_n, 2, "the shape no longer shows the reloads:\n{off}");
+    assert_eq!(on_n, 0, "{on}");
 }
 
 #[test]

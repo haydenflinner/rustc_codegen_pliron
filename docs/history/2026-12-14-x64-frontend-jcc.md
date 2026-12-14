@@ -207,3 +207,27 @@ those shares, and the ways to get it are `wide128` taking a variable-shift
 bit test in a large function (not this lane's file) or an egraph that
 tolerates wide values (the prelude's `ty_mask` family would have to become
 partial).
+
+## `PLIRON_RA2_LOOPTRIM=1|2` (opt-in), and what the Windows flate2 gap is not
+
+A sampling profiler for the Windows build (`target\tmp\wsamp.py`: suspend
+the thread, read `Rip`, join with the linker map) puts the whole flate2 gap
+in `compress_inner`'s hash-chain walk: about 28.9k samples for LLVM's loop
+against 31.6k for ours, everything else in the function equal. Pinned to
+one core the gap is 6.5..8.5% on a P-core (Golden Cove) and 0 +- 3% on an
+E-core. Our loop reloaded the `next` table pointer twice per trip: the hole
+eviction cut that value at the compare loop's entry, and the split trimmed
+the piece ahead to its last use in block order, which is not the end of
+the loop. `PLIRON_RA2_LOOPTRIM=2` keeps such a piece to the last block that
+jumps back into it; the reloads go, and the timing does not move by more
+than 1% (tables in `vendor/regalloc2/PLIRON_PATCH.md`). So the reloads
+were not the gap. `=1` (every split) costs Linux regex_search 1.1%
+instructions. Left opt-in.
+
+Also measured and dropped: `PLIRON_ALIGNFT=1` and `=0` for x86-64 (the pad
+ahead of a loop header that the hot path falls into is covered by a `jmp`,
+1,658 sites, 0.23% of toml's and 0.13% of syn's executed instructions).
+Dropping pad and jump (`=1`) lowers every instruction count (regex_search
+1.0351x -> 1.0265x) but costs toml_roundtrip 2.8% and hashbrown_100k 14%
+cycles on the i7-7700, three runs agreeing; running the pad (`=0`) is
+worse still (hashbrown 1.25x). The default stays.

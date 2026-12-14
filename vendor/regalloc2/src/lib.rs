@@ -307,6 +307,25 @@ pub(crate) fn holevict_on() -> bool {
     true
 }
 
+/// PLIRON: `PLIRON_RA2_LOOPTRIM` (opt-in): a split piece keeps the blocks
+/// behind its last use that jump back into it, and the blocks ahead of its
+/// first use that it jumps back to (`Env::looptrim_end`,
+/// `Env::looptrim_start` in `ion/process.rs`). `=1` every trimmed split,
+/// `=2` only the cuts a hole eviction makes (`ion/holevict.rs`).
+pub(crate) fn looptrim_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static C: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *C.get_or_init(|| match std::env::var("PLIRON_RA2_LOOPTRIM").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    0
+}
+
 /// PLIRON: `PLIRON_RA2_HOLEVICT_MAX` (default 32): the biggest cycle, in
 /// instructions, `PLIRON_RA2_HOLEVICT` frees a register over.
 pub(crate) fn holevict_max() -> usize {
