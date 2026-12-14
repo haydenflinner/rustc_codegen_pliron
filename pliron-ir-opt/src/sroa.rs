@@ -2677,6 +2677,9 @@ fn run_impl(ctx: &mut Context, st: &mut State, filt: Option<&FxHashSet<String>>)
     for f in funcs {
         run_fn(ctx, st, f);
     }
+    if filt.is_none() && crate::env_is("PLIRON_IRUNROLL", "1") {
+        crate::irunroll::run(ctx, st);
+    }
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
     {
         let total = st

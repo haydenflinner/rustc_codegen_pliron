@@ -180,7 +180,7 @@ pub fn fold_branches(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> us
 
 /// `PLIRON_INLINE_SIMP`: integer casts and compares of constants become
 /// constants (instcombine covers only two- and three-operand arithmetic).
-fn fold_const_ops(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize {
+pub fn fold_const_ops(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize {
     use crate::types::{TyK, classify};
     use pliron::r#type::Typed;
     use pliron_llvm::attributes::ICmpPredicateAttr as P;
@@ -209,22 +209,31 @@ fn fold_const_ops(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize
                 let Some(x) = const_bits(st, *a) else { continue };
                 (sext(x & mask(w), w) as u128) & mask(rw)
             } else if let Some(ic) = Operation::get_op::<ICmpOp>(op, ctx) {
-                let ([a, c], Some(w)) = (args.as_slice(), args.first().and_then(|&a| width(ctx, a))) else { continue };
-                let (Some(x), Some(y)) = (const_bits(st, *a), const_bits(st, *c)) else { continue };
-                let (x, y) = (x & mask(w), y & mask(w));
-                let (sx, sy) = (sext(x, w), sext(y, w));
-                u128::from(match ic.predicate(ctx) {
-                    P::EQ => x == y,
-                    P::NE => x != y,
-                    P::ULT => x < y,
-                    P::ULE => x <= y,
-                    P::UGT => x > y,
-                    P::UGE => x >= y,
-                    P::SLT => sx < sy,
-                    P::SLE => sx <= sy,
-                    P::SGT => sx > sy,
-                    P::SGE => sx >= sy,
-                })
+                let [a, c] = args.as_slice() else { continue };
+                if let Some(w) = width(ctx, *a) {
+                    let (Some(x), Some(y)) = (const_bits(st, *a), const_bits(st, *c)) else { continue };
+                    let (x, y) = (x & mask(w), y & mask(w));
+                    let (sx, sy) = (sext(x, w), sext(y, w));
+                    u128::from(match ic.predicate(ctx) {
+                        P::EQ => x == y,
+                        P::NE => x != y,
+                        P::ULT => x < y,
+                        P::ULE => x <= y,
+                        P::UGT => x > y,
+                        P::UGE => x >= y,
+                        P::SLT => sx < sy,
+                        P::SLE => sx <= sy,
+                        P::SGT => sx > sy,
+                        P::SGE => sx >= sy,
+                    })
+                } else if matches!(classify(ctx, a.get_type(ctx)), TyK::Ptr) {
+                    let Some(bit) = crate::irunroll::fold_ptr_icmp(ctx, st, &ic.predicate(ctx), *a, *c) else {
+                        continue;
+                    };
+                    u128::from(bit)
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             };

@@ -38,6 +38,31 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: fold multi-variant affine niche-range select compares and
+    // 1-to-1 switches (`select(cond, add(zext?(sub(raw, lo)), off), untagged)`)
+    // plus two-constant select compares directly to single tests on `raw` /
+    // `cond` in `instcombine::fold_niche_discr` and `clif::niche`. Collapses
+    // 7-op `cmovaeq` chains on `syn::buffer::Entry` (`peek_punct` /
+    // `TokenBuffer`) and `Option<RawInner>` drop guards to single `cmpl`
+    // instructions. Linux x86-64 PMU isolated over `bce41338` (8/8 bit-exact):
+    // syn_parse 1.134x -> 1.071x wall (1.085x cycles, insns 1.176x -> 1.141x),
+    // toml_roundtrip 1.272x -> 1.158x wall (1.184x cycles, L1i misses 4.704x ->
+    // 3.004x), hashbrown_100k -3.4% insns. `PLIRON_NICHE_DISCR=0` off.
+    "PLIRON_NICHE_DISCR",
+    // 2026-12-13: bounded constant-trip natural-loop unrolling on pliron IR
+    // (after sroa, before constload) plus CLIF const_tables integer load
+    // folding before egraph/egraph2. Unrolls fixed-table slice::Iter loops
+    // carrying pointer relocations (e.g. proc_macro2::parse::ident's 10-entry
+    // raw/byte/c-string prefix table, dropping syn_parse libc memcmp calls
+    // from 2,767,089 to 406,809) and folds inline constant-length memcmp
+    // .rodata loads into immediates. Linux x86-64 PMU (8/8 bit-exact):
+    // syn_parse 1.134x -> 1.107x wall (insns 1.176x -> 1.135x), regex_search
+    // 1.078x -> 1.013x wall, toml_roundtrip 1.272x -> 1.258x wall, 8-app
+    // geomean 1.049x -> 1.033x wall (1.051x -> 1.032x cycles); Windows
+    // Alder Lake syn_parse 1.031x -> 0.990x. `PLIRON_IRUNROLL=0` and
+    // `PLIRON_CLIF_CONSTLOAD=0` disable each independently.
+    "PLIRON_IRUNROLL",
+    "PLIRON_CLIF_CONSTLOAD",
     // 2026-12-14: rewrite constant-core-template core::fmt::write calls
     // into their concrete write_str sequence. Linux appbench isolated the
     // pass against the same backend with PLIRON_FMTFAST=0: toml_roundtrip

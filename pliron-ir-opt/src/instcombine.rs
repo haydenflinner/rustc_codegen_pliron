@@ -386,11 +386,16 @@ fn run_fn_egg(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> (usize, u
 /// without the egg variant): the inliner's callee simplification.
 pub fn run_one(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize {
     let (c, v) = run_fn(ctx, st, f);
-    c + v + fold_divmul(ctx, st, f)
+    let mut tot = c + v + fold_divmul(ctx, st, f);
+    if crate::env_is("PLIRON_NICHE_DISCR", "1") {
+        tot += fold_niche_discr(ctx, st, f);
+    }
+    tot
 }
 
 pub fn run(ctx: &mut Context, st: &mut State) {
     let egg = crate::env_get("PLIRON_INSTCOMBINE").as_deref() == Some("egg");
+    let niche_on = crate::env_is("PLIRON_NICHE_DISCR", "1");
     let (mut nc, mut nv) = (0, 0);
     let funcs: Vec<_> = st
         .funcs
@@ -410,6 +415,9 @@ pub fn run(ctx: &mut Context, st: &mut State) {
         // arrives as icmp+select) have folded to literals `canon_eq` can
         // match against the multiply's operand.
         nv += fold_divmul(ctx, st, f);
+        if niche_on {
+            nv += fold_niche_discr(ctx, st, f);
+        }
     }
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
     {
@@ -494,6 +502,448 @@ fn fold_divmul(ctx: &mut Context, st: &State, f: Ptr<Operation>) -> usize {
         }
     }
     hits.len()
+}
+
+fn const_u128(st: &State, v: Value, w: u32) -> Option<u128> {
+    match st.consts.get(v)? {
+        ConstVal::Bits(c) => Some(mask(*c, w)),
+        ConstVal::Zero => Some(0),
+        _ => None,
+    }
+}
+
+fn eval_icmp_u128(p: &P, x: u128, y: u128, w: u32) -> bool {
+    let (x, y) = (mask(x, w), mask(y, w));
+    let (sx, sy) = (sext(x, w), sext(y, w));
+    match p {
+        P::EQ => x == y,
+        P::NE => x != y,
+        P::ULT => x < y,
+        P::ULE => x <= y,
+        P::UGT => x > y,
+        P::UGE => x >= y,
+        P::SLT => sx < sy,
+        P::SLE => sx <= sy,
+        P::SGT => sx > sy,
+        P::SGE => sx >= sy,
+    }
+}
+
+fn inv_pred(p: &P) -> P {
+    match p {
+        P::EQ => P::NE,
+        P::NE => P::EQ,
+        P::ULT => P::UGE,
+        P::UGE => P::ULT,
+        P::ULE => P::UGT,
+        P::UGT => P::ULE,
+        P::SLT => P::SGE,
+        P::SGE => P::SLT,
+        P::SLE => P::SGT,
+        P::SGT => P::SLE,
+    }
+}
+
+fn swap_pred(p: &P) -> P {
+    match p {
+        P::EQ => P::EQ,
+        P::NE => P::NE,
+        P::ULT => P::UGT,
+        P::UGT => P::ULT,
+        P::ULE => P::UGE,
+        P::UGE => P::ULE,
+        P::SLT => P::SGT,
+        P::SGT => P::SLT,
+        P::SLE => P::SGE,
+        P::SGE => P::SLE,
+    }
+}
+
+enum NicheSelect {
+    /// `select cond, kt, kf` where both arms are integer constants.
+    TwoConst {
+        cond: Value,
+        w_discr: u32,
+        kt: u128,
+        kf: u128,
+    },
+    /// `select cond, add(zext?(sub(raw, lo)), off), untagged` (or arms swapped)
+    /// where `cond == niche_on_true` iff `(raw - lo) mod 2^w_raw <= r_max`,
+    /// `off + r_max <= mask(w_discr)`, and `untagged` is outside `[off, off + r_max]`.
+    Range {
+        cond: Value,
+        niche_on_true: bool,
+        raw: Value,
+        w_raw: u32,
+        w_discr: u32,
+        u_lo: u128,
+        u_off: u128,
+        u_hi: u128,
+        u_untagged: u128,
+    },
+}
+
+fn peel_sub_const(ctx: &Context, st: &State, v: Value, w: u32) -> (Value, u128, Value) {
+    if let Some(op) = v.defining_op() {
+        if Operation::is_op::<SubOp>(op, ctx) {
+            let a = op.deref(ctx).get_operand(ctx, 0);
+            let b = op.deref(ctx).get_operand(ctx, 1);
+            if let Some(k) = const_u128(st, b, w) {
+                return (a, k, v);
+            }
+        } else if Operation::is_op::<AddOp>(op, ctx) {
+            let a = op.deref(ctx).get_operand(ctx, 0);
+            let b = op.deref(ctx).get_operand(ctx, 1);
+            if let Some(k) = const_u128(st, b, w) {
+                return (a, mask(0u128.wrapping_sub(k), w), v);
+            }
+            if let Some(k) = const_u128(st, a, w) {
+                return (b, mask(0u128.wrapping_sub(k), w), v);
+            }
+        }
+    }
+    (v, 0, v)
+}
+
+fn same_sub_const(ctx: &Context, st: &State, v: Value, raw: Value, u_lo: u128, w: u32) -> bool {
+    let (r2, lo2, _) = peel_sub_const(ctx, st, v, w);
+    r2 == raw && lo2 == u_lo
+}
+
+fn parse_niche_select(ctx: &Context, st: &State, sel_v: Value) -> Option<NicheSelect> {
+    let w_discr = int_width(ctx, sel_v)?;
+    let sop = sel_v.defining_op()?;
+    if !Operation::is_op::<SelectOp>(sop, ctx) {
+        return None;
+    }
+    let cond = sop.deref(ctx).get_operand(ctx, 0);
+    if int_width(ctx, cond) != Some(1) {
+        return None;
+    }
+    let t = sop.deref(ctx).get_operand(ctx, 1);
+    let f = sop.deref(ctx).get_operand(ctx, 2);
+    match (const_u128(st, t, w_discr), const_u128(st, f, w_discr)) {
+        (Some(kt), Some(kf)) => {
+            return Some(NicheSelect::TwoConst {
+                cond,
+                w_discr,
+                kt,
+                kf,
+            });
+        }
+        (None, None) => return None,
+        _ => {}
+    }
+    let (niche_on_true, tagged, u_untagged) = if let Some(ku) = const_u128(st, f, w_discr) {
+        (true, t, ku)
+    } else {
+        (false, f, const_u128(st, t, w_discr)?)
+    };
+
+    // Peel outer `+ off` / `- (-off)` at `w_discr`.
+    let (mid, u_off) = if let Some(mop) = tagged.defining_op() {
+        if Operation::is_op::<AddOp>(mop, ctx) {
+            let a = mop.deref(ctx).get_operand(ctx, 0);
+            let b = mop.deref(ctx).get_operand(ctx, 1);
+            if let Some(k) = const_u128(st, b, w_discr) {
+                (a, k)
+            } else if let Some(k) = const_u128(st, a, w_discr) {
+                (b, k)
+            } else {
+                (tagged, 0)
+            }
+        } else if Operation::is_op::<SubOp>(mop, ctx) {
+            let a = mop.deref(ctx).get_operand(ctx, 0);
+            let b = mop.deref(ctx).get_operand(ctx, 1);
+            if let Some(k) = const_u128(st, b, w_discr) {
+                (a, mask(0u128.wrapping_sub(k), w_discr))
+            } else {
+                (tagged, 0)
+            }
+        } else {
+            (tagged, 0)
+        }
+    } else {
+        (tagged, 0)
+    };
+
+    // Peel optional `zext` from narrower `w_raw <= w_discr`.
+    let d_val = if let Some(zop) = mid.defining_op()
+        && Operation::is_op::<ZExtOp>(zop, ctx)
+    {
+        zop.deref(ctx).get_operand(ctx, 0)
+    } else {
+        mid
+    };
+    let w_raw = int_width(ctx, d_val)?;
+    if w_raw > w_discr {
+        return None;
+    }
+    let (raw, u_lo, d_expr) = peel_sub_const(ctx, st, d_val, w_raw);
+
+    // Match `cond` as an `ICmpOp` over `w_raw` establishing `(raw - u_lo) <= u_r`.
+    let cop = cond.defining_op()?;
+    let ic = Operation::get_op::<ICmpOp>(cop, ctx)?;
+    let ca = cop.deref(ctx).get_operand(ctx, 0);
+    let cb = cop.deref(ctx).get_operand(ctx, 1);
+    if int_width(ctx, ca) != Some(w_raw) {
+        return None;
+    }
+    let mut pred = ic.predicate(ctx);
+    if !niche_on_true {
+        pred = inv_pred(&pred);
+    }
+    let (lhs, u_c) = if let Some(k) = const_u128(st, cb, w_raw) {
+        (ca, k)
+    } else if let Some(k) = const_u128(st, ca, w_raw) {
+        pred = swap_pred(&pred);
+        (cb, k)
+    } else {
+        return None;
+    };
+
+    let raw_max = mask(!0u128, w_raw);
+    let u_r = if lhs == d_expr || same_sub_const(ctx, st, lhs, raw, u_lo, w_raw) {
+        match pred {
+            P::ULE => u_c,
+            P::ULT if u_c > 0 => u_c - 1,
+            P::EQ if u_c == 0 => 0,
+            _ => return None,
+        }
+    } else if lhs == raw {
+        match pred {
+            P::UGE if u_c == u_lo && u_lo > 0 => raw_max - u_lo,
+            P::UGT if u_c < raw_max && u_c + 1 == u_lo => raw_max - u_lo,
+            P::ULE if u_lo == 0 => u_c,
+            P::ULT if u_lo == 0 && u_c > 0 => u_c - 1,
+            P::EQ if u_c == u_lo => 0,
+            P::SLT if u_c == 0 && u_lo == (1u128 << (w_raw - 1)) => (1u128 << (w_raw - 1)) - 1,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+
+    let discr_max = mask(!0u128, w_discr);
+    let u_hi = u_off.checked_add(u_r)?;
+    if u_hi > discr_max || (u_untagged >= u_off && u_untagged <= u_hi) {
+        return None;
+    }
+    Some(NicheSelect::Range {
+        cond,
+        niche_on_true,
+        raw,
+        w_raw,
+        w_discr,
+        u_lo,
+        u_off,
+        u_hi,
+        u_untagged,
+    })
+}
+
+/// Fold comparisons (`icmp`) and switches (`llvm.switch`) on niche-decoded
+/// enum discriminants (`select (icmp ...), add(zext?(sub(raw, lo)), off), untagged`
+/// and two-constant `select c, K1, K2`) directly to single tests on `raw` or `c`
+/// (`PLIRON_NICHE_DISCR=1`).
+pub fn fold_niche_discr(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> usize {
+    use core::num::NonZero;
+    use pliron::builtin::attributes::IntegerAttr;
+    use pliron::builtin::types::IntegerType;
+    use pliron::location::Located;
+    use pliron::r#type::TypedHandle;
+    use pliron::utils::apint::APInt;
+
+    let bname = crate::bisect_name(st, f);
+    let bs: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).iter(ctx).collect();
+    let mut folds = 0usize;
+
+    for b in bs {
+        let bops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+        for op in bops {
+            if let Some(ic) = Operation::get_op::<ICmpOp>(op, ctx) {
+                let res = op.deref(ctx).get_result(ctx, 0);
+                if !res.is_used(ctx) || int_width(ctx, res) != Some(1) {
+                    continue;
+                }
+                let a0 = op.deref(ctx).get_operand(ctx, 0);
+                let a1 = op.deref(ctx).get_operand(ctx, 1);
+                let Some(aw) = int_width(ctx, a0) else {
+                    continue;
+                };
+                let mut pred = ic.predicate(ctx);
+                let (sv, u_k) = if let Some(k) = const_u128(st, a1, aw) {
+                    (a0, k)
+                } else if let Some(k) = const_u128(st, a0, aw) {
+                    pred = swap_pred(&pred);
+                    (a1, k)
+                } else {
+                    continue;
+                };
+                let Some(ns) = parse_niche_select(ctx, st, sv) else {
+                    continue;
+                };
+                match ns {
+                    NicheSelect::TwoConst {
+                        cond,
+                        w_discr,
+                        kt,
+                        kf,
+                    } => {
+                        if !crate::bisect_in("niche_discr", &bname) {
+                            continue;
+                        }
+                        let bt = eval_icmp_u128(&pred, kt, u_k, w_discr);
+                        let bf = eval_icmp_u128(&pred, kf, u_k, w_discr);
+                        let i1_ty = res.get_type(ctx);
+                        let rep = match (bt, bf) {
+                            (true, true) => crate::sroa::mk_const(ctx, st, i1_ty, ConstVal::Bits(1)),
+                            (false, false) => crate::sroa::mk_const(ctx, st, i1_ty, ConstVal::Zero),
+                            (true, false) => cond,
+                            (false, true) => {
+                                let one = crate::sroa::mk_const(ctx, st, i1_ty, ConstVal::Bits(1));
+                                let xop = XorOp::new(ctx, cond, one).get_operation();
+                                xop.insert_before(ctx, op);
+                                xop.deref(ctx).get_result(ctx, 0)
+                            }
+                        };
+                        res.replace_all_uses_with(ctx, &rep);
+                        Operation::erase(op, ctx);
+                        folds += 1;
+                    }
+                    NicheSelect::Range {
+                        cond,
+                        niche_on_true,
+                        raw,
+                        w_raw,
+                        w_discr: _,
+                        u_lo,
+                        u_off,
+                        u_hi,
+                        u_untagged,
+                    } => {
+                        if !matches!(pred, P::EQ | P::NE) {
+                            continue;
+                        }
+                        if !crate::bisect_in("niche_discr", &bname) {
+                            continue;
+                        }
+                        let is_eq = matches!(pred, P::EQ);
+                        let i1_ty = res.get_type(ctx);
+                        let rep = if u_k == u_untagged {
+                            let want_cond_true = is_eq != niche_on_true;
+                            if want_cond_true {
+                                cond
+                            } else {
+                                let one = crate::sroa::mk_const(ctx, st, i1_ty, ConstVal::Bits(1));
+                                let xop = XorOp::new(ctx, cond, one).get_operation();
+                                xop.insert_before(ctx, op);
+                                xop.deref(ctx).get_result(ctx, 0)
+                            }
+                        } else if u_k >= u_off && u_k <= u_hi {
+                            let target_raw = mask(u_lo.wrapping_add(u_k - u_off), w_raw);
+                            let cv = if target_raw == 0 {
+                                ConstVal::Zero
+                            } else {
+                                ConstVal::Bits(target_raw)
+                            };
+                            let kv = crate::sroa::mk_const(ctx, st, raw.get_type(ctx), cv);
+                            let ncmp = ICmpOp::new(
+                                ctx,
+                                if is_eq { P::EQ } else { P::NE },
+                                raw,
+                                kv,
+                            )
+                            .get_operation();
+                            ncmp.insert_before(ctx, op);
+                            ncmp.deref(ctx).get_result(ctx, 0)
+                        } else {
+                            let cv = if is_eq { ConstVal::Zero } else { ConstVal::Bits(1) };
+                            crate::sroa::mk_const(ctx, st, i1_ty, cv)
+                        };
+                        res.replace_all_uses_with(ctx, &rep);
+                        Operation::erase(op, ctx);
+                        folds += 1;
+                    }
+                }
+            } else if let Some(sw) = Operation::get_op::<SwitchOp>(op, ctx) {
+                let sv = op.deref(ctx).get_operand(ctx, 0);
+                let Some(NicheSelect::Range {
+                    raw,
+                    w_raw,
+                    w_discr,
+                    u_lo,
+                    u_off,
+                    u_hi,
+                    u_untagged,
+                    ..
+                }) = parse_niche_select(ctx, st, sv)
+                else {
+                    continue;
+                };
+                if !(1..=128).contains(&w_raw) {
+                    continue;
+                }
+                let cases = sw.cases(ctx);
+                if cases.is_empty() {
+                    continue;
+                }
+                // Only rewrite 1-to-1 when `untagged` is not among `cases`
+                // and every case lies in `[u_off, u_hi]`, preserving case
+                // indices for `pliron_cold_cases` and `st.prof_edges`.
+                if !cases.iter().all(|c| {
+                    let v = mask(c.value.value().to_u128(), w_discr);
+                    v != u_untagged && v >= u_off && v <= u_hi
+                }) {
+                    continue;
+                }
+                let Some(raw_ity) = TypedHandle::<IntegerType>::from_handle(raw.get_type(ctx), ctx).ok()
+                else {
+                    continue;
+                };
+                if !crate::bisect_in("niche_discr", &bname) {
+                    continue;
+                }
+                let bw = NonZero::new(w_raw as usize).unwrap();
+                let new_cases: Vec<SwitchCase> = cases
+                    .into_iter()
+                    .map(|c| {
+                        let v = mask(c.value.value().to_u128(), w_discr);
+                        let target_raw = mask(u_lo.wrapping_add(v - u_off), w_raw);
+                        SwitchCase {
+                            value: IntegerAttr::new(raw_ity, APInt::from_u128(target_raw, bw)),
+                            dest: c.dest,
+                            dest_opds: c.dest_opds,
+                        }
+                    })
+                    .collect();
+                let def_dest = sw.default_dest(ctx);
+                let def_opds = sw.default_dest_operands(ctx);
+                let loc = op.deref(ctx).loc();
+                let cold_attr = op
+                    .deref(ctx)
+                    .attributes
+                    .0
+                    .get(&pliron::ident!("pliron_cold_cases"))
+                    .cloned();
+                let new_sw = SwitchOp::new(ctx, raw, def_dest, def_opds, new_cases).get_operation();
+                {
+                    let mut nref = new_sw.deref_mut(ctx);
+                    nref.set_loc(loc);
+                    if let Some(ca) = cold_attr {
+                        nref.attributes.0.insert(pliron::ident!("pliron_cold_cases"), ca);
+                    }
+                }
+                if let Some(pe) = st.prof_edges.remove(op) {
+                    st.prof_edges.insert(new_sw, pe);
+                }
+                new_sw.insert_before(ctx, op);
+                Operation::erase(op, ctx);
+                folds += 1;
+            }
+        }
+    }
+    folds
 }
 
 /// Value identity modulo the constant table — every use of a literal is a
