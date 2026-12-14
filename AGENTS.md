@@ -1566,16 +1566,20 @@ time, memory, code size, stack frames) in ~20 min and writes
   and address arithmetic; callees under `PLIRON_FASTPATH_MIN` ops (300)
   are the inliner's; at most `PLIRON_FASTPATH_SITES` (2) clones of one
   region per CGU. `=1` takes the sites of an *alternation* (`a(x)` else
-  `b(x)` else `c(x)`: two sites of one caller that share an argument, one
-  reached from the other without a loop back edge), `=2` any caller with
-  two sites, `=3` every site. proc-macro2's `literal_nocapture` tries
-  `string`, `byte_string`, `float` and `int` on every token. Linux x86-64,
-  8-app bench, exact instructions, `=1`: syn_parse -1.73% (1.032x ->
-  1.014x LLVM), the other seven unchanged, `.text` +12.3 KB. `=2`: regex
-  +6.2% (`search_imp`'s `match` arms in a loop), `=3`: flate2 +12.4%
-  (`compress_inner`): probes only. `PLIRON_FASTPATH_X64` is the knob read
-  on x86-64 when `PLIRON_FASTPATH` is unset; `PLIRON_FASTPATH_FNS=<substr>,..`
-  (measurement probe) limits callees by symbol.
+  `b(x)` else `c(x)`: two sites of one caller that share an argument, the
+  first's block dominating the second's, with a path from the first to a
+  `return` that skips the second), `=2` any caller with two sites, `=3`
+  every site. proc-macro2's `literal_nocapture` tries `string`,
+  `byte_string`, `float` and `int` on every token. Linux x86-64, 8-app
+  bench, exact instructions, `=1`: syn_parse -1.74% (1.032x -> 1.014x
+  LLVM), the other seven unchanged, `.text` +13.0 KB. Not a default:
+  Windows wall time (three 31-trial runs) shows no gain on syn_parse and
+  regex_search 2.6 to 3.5% slower, at an instruction count Linux says is
+  unchanged. `=2`: regex +6.2% (`search_imp`'s `match` arms), `=3`:
+  flate2 +12.4% (`compress_inner`): probes only. `PLIRON_FASTPATH_X64` is
+  the knob read on x86-64 when `PLIRON_FASTPATH` is unset;
+  `PLIRON_FASTPATH_FNS=<substr>,..` (measurement probe) limits callees by
+  symbol.
   `PLIRON_TRACE=pliron::fastpath=debug` prints `region` and `site` lines,
   `PLIRON_REMARKS` records callees without a region and sites refused.
   Test `fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee`

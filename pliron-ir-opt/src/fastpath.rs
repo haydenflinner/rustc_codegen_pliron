@@ -55,11 +55,13 @@
 //!
 //! * `=1`: an *alternation*, `a(x)` else `b(x)` else `c(x)`, of which at
 //!   most one succeeds: two sites of one caller that take the same
-//!   argument, one reached from the other without going round a loop
-//!   ([`alternation`]).
-//! * `=2`: any caller with two sites. Also takes the arms of a `match` in
-//!   a loop that each call a helper (regex-automata's `search_imp` and its
-//!   look-behind tests: regex_search +6%).
+//!   argument, the first dominating the second, with a way to return from
+//!   the first that does not pass the second ([`alternation`]).
+//! * `=2`: any caller with two sites. Also takes the arms of a `match`
+//!   that each call a helper (regex-automata's `search_imp` and its
+//!   look-around tests: regex_search +6% instructions; and with those
+//!   sites alone, which the workload never runs, +3% time on Windows for
+//!   what they do to the loop around them).
 //! * `=3`: every site (miniz_oxide's `compress_inner`: flate2 +12%).
 //!
 //! `PLIRON_FASTPATH_X64` is the same knob read on x86-64 only, when
@@ -504,9 +506,10 @@ fn bottom_up(ctx: &Context, st: &State, fns: &[(String, Ptr<Operation>)]) -> Vec
     order
 }
 
-/// Sites looked at for [`alternation`] in one caller, and the size of a
-/// caller it gives up on.
+/// Sites looked at for [`alternation`] in one caller, pairs of them
+/// walked, and blocks per walk.
 const ALT_SITES: usize = 16;
+const ALT_PAIRS: usize = 32;
 const ALT_WALK: usize = 4096;
 
 /// What a call argument is, for "the same input": the value, or for a
@@ -524,13 +527,44 @@ fn arg_keys(ctx: &Context, st: &State, call: Ptr<Operation>) -> Vec<(bool, Value
         .collect()
 }
 
+/// Whether some path from `from` reaches a `return` without entering
+/// `avoid` (at most [`ALT_WALK`] blocks looked at; `false` past that).
+fn returns_avoiding(ctx: &Context, from: Ptr<BasicBlock>, avoid: Ptr<BasicBlock>) -> bool {
+    let mut seen: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    seen.insert(from);
+    let mut work = vec![from];
+    while let Some(b) = work.pop() {
+        let Some(t) = b.deref(ctx).get_tail() else {
+            continue;
+        };
+        if Operation::is_op::<ReturnOp>(t, ctx) {
+            return true;
+        }
+        for s in t.deref(ctx).successors(ctx) {
+            if s != avoid && seen.insert(s) {
+                if seen.len() > ALT_WALK {
+                    return false;
+                }
+                work.push(s);
+            }
+        }
+    }
+    false
+}
+
 /// `PLIRON_FASTPATH=1`: the sites of `sites` (the caller `f`'s, in block
-/// order) that are part of an alternation: another site takes an argument
-/// this one takes, and one of the two is reached from the other without
-/// going round a loop. `a(x)` else `b(x)` else `c(x)` is one; the arms of
-/// a `match` inside a loop, each calling another helper, are not (one runs
-/// per iteration), nor is drop glue calling the glue of one field after
-/// another.
+/// order) that are part of an alternation, `a(x)` else `b(x)` else `c(x)`:
+/// two sites that take the same argument, where the first one's block
+/// dominates the second's (the second is tried only after the first) and
+/// the function can return from the first without reaching the second (it
+/// is tried only sometimes).
+///
+/// Not one: `a(x); b(x)` in a row, where both always run; the arms of a
+/// `match`, each calling another helper on the same input, of which one
+/// runs (regex-automata's `search_imp` holds two inlined copies of its
+/// look-around `match`, one after the other: an arm of the first reaches
+/// every arm of the second, and dominates none); drop glue calling the
+/// glue of one field after another.
 fn alternation(ctx: &Context, st: &State, f: Ptr<Operation>, sites: &[(Ptr<Operation>, String)]) -> Vec<bool> {
     let n = sites.len().min(ALT_SITES);
     let mut keep = vec![false; sites.len()];
@@ -539,62 +573,24 @@ fn alternation(ctx: &Context, st: &State, f: Ptr<Operation>, sites: &[(Ptr<Opera
     }
     let keys: Vec<Vec<(bool, Value)>> = sites[..n].iter().map(|(c, _)| arg_keys(ctx, st, *c)).collect();
     let block: Vec<Ptr<BasicBlock>> = sites[..n].iter().map(|(c, _)| c.deref(ctx).get_parent_block().unwrap()).collect();
-    let shares = |i: usize, j: usize| keys[i].iter().any(|k| keys[j].contains(k));
-    if !(0..n).any(|i| (0..n).any(|j| j != i && shares(i, j))) {
+    let shares = |i: usize, j: usize| block[i] != block[j] && keys[i].iter().any(|k| keys[j].contains(k));
+    if !(0..n).any(|i| (i + 1..n).any(|j| shares(i, j))) {
         return keep;
     }
-    // The edges that close a loop: to a block still on the stack of a
-    // depth-first walk from the entry.
-    let succs = |b: Ptr<BasicBlock>| -> Vec<Ptr<BasicBlock>> {
-        b.deref(ctx).get_tail().map(|t| t.deref(ctx).successors(ctx).collect()).unwrap_or_default()
-    };
-    let mut back: FxHashSet<(Ptr<BasicBlock>, Ptr<BasicBlock>)> = FxHashSet::default();
-    let Some(&entry) = blocks(ctx, f).first() else {
+    let Some(dom) = crate::domcheck::Dom::new(ctx, st, f) else {
         return keep;
     };
-    let mut state: FxHashMap<Ptr<BasicBlock>, bool> = FxHashMap::default();
-    let mut stack: Vec<(Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>, usize)> = vec![(entry, succs(entry), 0)];
-    state.insert(entry, true);
-    while let Some((b, ss, i)) = stack.last_mut() {
-        if *i < ss.len() {
-            let s = ss[*i];
-            *i += 1;
-            match state.get(&s) {
-                None => {
-                    if state.len() >= ALT_WALK {
-                        return keep;
-                    }
-                    state.insert(s, true);
-                    stack.push((s, succs(s), 0));
-                }
-                Some(true) => {
-                    back.insert((*b, s));
-                }
-                Some(false) => {}
-            }
-        } else {
-            state.insert(*b, false);
-            stack.pop();
-        }
-    }
+    let mut walks = 0usize;
     for i in 0..n {
-        let with: Vec<usize> = (0..n).filter(|&j| j != i && !(keep[i] && keep[j]) && shares(i, j)).collect();
-        if with.is_empty() {
-            continue;
-        }
-        // The blocks reached from site `i`'s over the other edges.
-        let mut seen: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
-        let mut work = vec![block[i]];
-        while let Some(b) = work.pop() {
-            for s in succs(b) {
-                if !back.contains(&(b, s)) && seen.insert(s) {
-                    work.push(s);
-                }
+        for j in 0..n {
+            if i == j || (keep[i] && keep[j]) || !shares(i, j) || !dom.dominates(block[i], block[j]) {
+                continue;
             }
-        }
-        for j in with {
-            // Later in the same block, or in a block reached.
-            if (block[j] == block[i] && j > i) || seen.contains(&block[j]) {
+            walks += 1;
+            if walks > ALT_PAIRS {
+                return keep;
+            }
+            if returns_avoiding(ctx, block[i], block[j]) {
                 keep[i] = true;
                 keep[j] = true;
             }

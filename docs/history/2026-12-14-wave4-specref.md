@@ -605,8 +605,11 @@ starts over. Exact for any region; picking regions and sites is cost only.
    reached from the other only round the loop); miniz_oxide's
    `compress_inner` calls `compress_fast`/`compress_normal`. The shape that
    is likely to fail is the *alternation*: two sites of one caller that
-   take the same argument (a load is the address it reads), one reached
-   from the other without a loop back edge.
+   take the same argument (a load is the address it reads), the second
+   tried only after the first and only sometimes. First cut: one reached
+   from the other without a loop back edge. Final rule (below): the
+   first's block dominates the second's, and the function can return from
+   the first without passing the second.
 
 Also fixed on the way, with the unit test extended and checked to fail
 without the fix: the cleanup after a clone erased lifetime markers in the
@@ -635,13 +638,72 @@ tiny_skia is 205.94. Every build's eight checksums match LLVM's.
 nothing else moves, `.text` +12.3 KB (+0.38%). `=2` and `=3` trade
 (regex +6.2%, flate2 +12.4%) and stay probes.
 
+### The flip that was not made
+
+`PLIRON_FASTPATH_X64=1` was put in `DEFAULT_VALUES` and checked as a
+default. Linux (15 reps, minimum, 8/8 checksums): syn_parse 2369.46 ->
+2328.49 (-1.73%), the other seven identical or within hashbrown's
+run-to-run noise; the default build byte-identical to the swept `=1`
+build and `PLIRON_FASTPATH=0` byte-identical to the build before the
+flip. Windows `gate.py` 152 of 156 jobs ok, the three failures (`loopvec`,
+`poison:loopvec`, `fuzzreg` seed 202817) the same as main's;
+`rafuzz.py quick` passed.
+
+Windows wall time said no. X/LLVM, median of 31 interleaved trials, three
+runs (`off` is `PLIRON_FASTPATH=0`; `lex` and `rx` limit the sites to
+callees in proc-macro2 and in the regex crates with
+`PLIRON_FASTPATH_FNS`; `dom` is the final alternation rule below):
+
+| run | variant | syn | serde | toml | regex | flate2 | hashbrown | geomean |
+|---|---|---|---|---|---|---|---|---|
+| 1 | off | 0.963 | 0.935 | 1.018 | 0.989 | 1.061 | 1.087 | 1.019 |
+| 1 | `=1` | 0.958 | 0.926 | 1.021 | 1.015 | 1.063 | 1.066 | 1.018 |
+| 2 | off | 0.961 | 0.989 | 1.018 | 0.994 | 1.064 | 1.075 | 1.027 |
+| 2 | `=1` | 0.959 | 0.974 | 1.028 | 1.027 | 1.063 | 1.077 | 1.031 |
+| 2 | `=1` lex | 0.965 | 0.980 | 1.039 | 0.989 | 1.058 | 1.144 | 1.036 |
+| 2 | `=1` rx | 0.961 | 1.001 | 1.066 | 1.020 | 1.068 | 1.061 | 1.037 |
+| 3 | off | 0.965 | 0.949 | 1.025 | 0.984 | 1.063 | 1.086 | 1.018 |
+| 3 | `=1` | 0.960 | 0.943 | 1.025 | 1.010 | 1.067 | 1.064 | 1.020 |
+| 3 | `=1` dom | 0.972 | 0.958 | 1.032 | 1.019 | 1.073 | 1.067 | 1.025 |
+
+* syn_parse gains nothing measurable (0.5% at best, inside the spread of
+  one variant across runs), against -1.73% of its instructions on Linux.
+* regex_search is 2.6 to 3.5% slower in every run with the regex crates'
+  sites in (and not with proc-macro2's alone), minima too. Linux counts
+  the same instructions for it to the last digit, so the sites do not run
+  in the search; what changes is where the search loop lands. That is the
+  placement sensitivity already on the x64 lane's list, but a default has
+  to be judged on what it measures, and this one measures a loss on the
+  host where time is the metric.
+
+So no default. The rule was then tightened on the theory that
+`search_imp`'s sites were the cause: its two inlined copies of the
+look-around `match` follow one another without a loop, so every arm of the
+first "reaches" every arm of the second. An alternation is now two sites
+sharing an argument where the first's block *dominates* the second's and
+a `return` is reachable from the first without entering the second
+(`fastpath::alternation`, `returns_avoiding`; budgets `ALT_SITES`,
+`ALT_PAIRS`, `ALT_WALK`). `a(x); b(x)` in a row and the arms of a `match`
+are out. Sites on the 8 apps 113 -> 71, none left in `search_imp`. Linux:
+syn_parse 2328.26 (-1.74%), the other seven unchanged, `.text` 3,270,823
+(+13.0 KB). Run 3's `dom` row is that rule: regex is still slow on
+Windows, so the theory was wrong, and the remaining regex-crate sites
+(regex-syntax's parser, `has_disjoint_class_separator`, `minimize`) only
+run while the pattern is compiled. `PLIRON_FASTPATH` stays opt-in with
+the tighter rule.
+
+To make it a default: a Windows build where regex_search does not move
+(the x64 lane's loop alignment work may settle it), or sites limited to
+callers that are hot in a profile.
+
 ## Next
 
 * After Wave 6: syn_parse 1.032x LLVM's instructions, toml_roundtrip
   1.089x, hashbrown_100k 1.082x, regex_search 1.038x, flate2_deflate
   1.026x; geomean 1.0185. Windows medians: geomean 1.005x.
-* syn: `PLIRON_FASTPATH=1` (Wave 7) takes 1.73 of the 3.7% the hand-written
-  guards showed. The rest: sites lost to cross-CGU bodies (a big callee
+* syn: `PLIRON_FASTPATH=1` (Wave 7, opt-in: see "The flip that was not
+  made") takes 1.73 of the 3.7% the hand-written guards showed, in
+  instructions. The rest: sites lost to cross-CGU bodies (a big callee
   has no body in the caller's home CGU; an `xcgu` rule for callees with a
   small fast-path region would be the fix), and a hand guard replaces the
   callee's several tests by one byte compare, which no clone does.

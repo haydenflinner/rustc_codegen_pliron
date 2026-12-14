@@ -3374,7 +3374,28 @@ fn fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee() {
 builtin.module @m {{
 ^block_0_0():
   llvm.func @work: {FT} [];
-{}{}{}{}{}{}{}{}{}{looper}{}{}{}{}{}  llvm.func @fld: {FT} [] {{
+{}{}{}{}{}{}{}{}{}{}{}{}{}{looper}{}{}{}{}{}  llvm.func @try2: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    zero = llvm.constant <builtin.integer <0: i64>> : {I64};
+    x = llvm.call @lex_g (p, n) : {FT};
+    hit = llvm.icmp x <NE> zero : builtin.integer i1;
+    llvm.cond_br if hit ^done(x) else ^next()
+  ^next():
+    y = llvm.call @lex_h (p, n) : {FT};
+    llvm.br ^done(y)
+  ^done(v: {I64}):
+    llvm.return v
+  }};
+  llvm.func @both: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    x = llvm.call @lex_i (p, n) : {FT};
+    llvm.br ^next()
+  ^next():
+    y = llvm.call @lex_j (p, n) : {FT};
+    s = llvm.add x, y <{{nsw=false,nuw=false}}> : {I64};
+    llvm.return s
+  }};
+  llvm.func @fld: {FT} [] {{
   ^entry(p: llvm.ptr (0), n: {I64}):
     one = llvm.constant <builtin.integer <1: i64>> : {I64};
     q = llvm.gep <builtin.integer i8> (p, one)[OperandIdx(1)] : llvm.ptr (0);
@@ -3431,6 +3452,10 @@ builtin.module @m {{
         lexer("lex_d", 100, ""),
         lexer("lex_e", 101, ""),
         lexer("lex_f", 102, ""),
+        lexer("lex_g", 103, ""),
+        lexer("lex_h", 104, ""),
+        lexer("lex_i", 105, ""),
+        lexer("lex_j", 106, ""),
         // Writes the caller's memory before it tests anything.
         lexer("lex_w", 39, "    llvm.store *p <- q;\n"),
         two("alt", "lex_a", "lex_b"),
@@ -3547,7 +3572,7 @@ builtin.module @m {{
         }
         let n = with_mode_for_test(mode, || run(ctx, &mut st));
         let mut shapes = FxHashMap::default();
-        for name in ["alt", "one", "wr", "mk", "lp", "sr", "pr", "fld", "arms", "lex_a"] {
+        for name in ["alt", "one", "wr", "mk", "lp", "sr", "pr", "fld", "arms", "try2", "both", "lex_a"] {
             let f = st.funcs[name].op;
             assert!(Dom::new(ctx, &st, f).is_some(), "definitions dominate uses in {name}:\n{}", f.disp(ctx));
             let bs = blocks(ctx, f);
@@ -3594,23 +3619,34 @@ builtin.module @m {{
     let callee_before = (s["lex_a"].cond_brs, s["lex_a"].loads, s["lex_a"].returns, s["lex_a"].markers.clone());
     assert_eq!(callee_before.3, ["llvm.lifetime.start"]);
 
-    // `=1`: two sites of one caller that take the same input, one after
-    // the other. `fld` passes its two callees different things (drop glue
-    // going from field to field).
+    // `=1`: an alternation. `try2` calls `lex_h` only when `lex_g` found
+    // nothing: same input, the first call's block dominates the second's,
+    // and the function returns from the first without the second.
     let (n, s) = run_case(1);
-    assert_eq!(n, 8, "both calls of `alt`, of `mk`, of `lp` and of `sr`:\n{}", s["alt"].ir);
-    assert_eq!(s["alt"].entry_calls + s["mk"].entry_calls + s["lp"].entry_calls + s["sr"].entry_calls, 0);
+    assert_eq!(n, 2, "both calls of `try2`:\n{}", s["try2"].ir);
+    let try2 = &s["try2"];
+    assert_eq!(try2.calls.len(), 2, "{}", try2.ir);
+    assert_eq!(try2.entry_calls, 0, "no call runs before its guard:\n{}", try2.ir);
+    // Its own test and two tests a clone.
+    assert_eq!((try2.cond_brs, try2.loads, try2.stores), (5, 2, 2), "{}", try2.ir);
+    // Not one: two calls in a row, in one block (`alt`) or in two
+    // (`both`): the second always runs.
+    untouched(&s["alt"], &["lex_a", "lex_b"]);
+    assert_eq!((s["both"].calls.len(), s["both"].cond_brs, s["both"].loads), (2, 0, 0), "{}", s["both"].ir);
+    assert_eq!(s["mk"].entry_calls, 2, "{}", s["mk"].ir);
+    // `fld` passes its two callees different things (drop glue going from
+    // field to field).
     untouched(&s["fld"], &["lex_c", "lex_d"]);
     untouched(&s["one"], &["lex_a"]);
-    // The arms of a `match` in a loop take the same input, but one runs
-    // per iteration: neither is tried after the other.
+    // The arms of a `match` take the same input, but one of them runs:
+    // neither dominates the other.
     let arms = &s["arms"];
     assert_eq!(arms.calls, ["lex_e", "lex_f"], "{}", arms.ir);
     assert_eq!((arms.cond_brs, arms.loads, arms.stores), (2, 0, 0), "{}", arms.ir);
 
     // `=2`: a caller with two candidate sites.
     let (n, s) = run_case(2);
-    assert_eq!(n, 12, "both calls of `alt`, `mk`, `lp`, `sr`, `fld` and `arms`:\n{}", s["alt"].ir);
+    assert_eq!(n, 16, "both calls of `alt`, `mk`, `lp`, `sr`, `fld`, `arms`, `try2` and `both`:\n{}", s["alt"].ir);
     assert_eq!(s["fld"].entry_calls, 0);
     let alt = &s["alt"];
     // Both calls are still there (the slow path), behind the clones of two
@@ -3648,7 +3684,7 @@ builtin.module @m {{
 
     // `=3`: single sites too.
     let (n, s) = run_case(3);
-    assert_eq!(n, 13);
+    assert_eq!(n, 17);
     let one = &s["one"];
     assert_eq!(one.calls, ["lex_a"], "{}", one.ir);
     assert_eq!((one.cond_brs, one.loads, one.stores, one.returns, one.entry_calls), (2, 1, 1, 1, 0), "{}", one.ir);
