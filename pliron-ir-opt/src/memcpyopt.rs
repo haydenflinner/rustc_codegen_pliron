@@ -23,7 +23,10 @@ use pliron::{
 use pliron::builtin::op_interfaces::BranchOpInterface;
 use pliron::op::op_cast;
 use pliron::r#type::Typed;
-use pliron_llvm::ops::{AllocaOp, AtomicLoadOp, AtomicStoreOp, CallOp, GetElementPtrOp, ICmpOp, LoadOp, StoreOp};
+use pliron_llvm::ops::{
+    AllocaOp, AtomicLoadOp, AtomicStoreOp, CallOp, GetElementPtrOp, ICmpOp, LoadOp, SelectOp,
+    StoreOp,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use pliron::basic_block::BasicBlock;
 
@@ -4056,9 +4059,11 @@ mod tests {
             .find(|&o| Operation::is_op::<AllocaOp>(o, ctx))
             .map(|o| o.deref(ctx).get_result(ctx, 0))
             .unwrap();
-        TEST_BPSRC.with(|c| c.set(Some(on)));
+        let prev_a = TEST_ALLOCA.with(|c| c.replace(Some(true)));
+        let prev_b = TEST_BPSRC.with(|c| c.replace(Some(on)));
         let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
-        TEST_BPSRC.with(|c| c.set(None));
+        TEST_BPSRC.with(|c| c.set(prev_b));
+        TEST_ALLOCA.with(|c| c.set(prev_a));
         ok
     }
 
@@ -4251,11 +4256,13 @@ mod tests {
             .find(|&o| Operation::is_op::<AllocaOp>(o, ctx))
             .map(|o| o.deref(ctx).get_result(ctx, 0))
             .unwrap();
-        TEST_BPSRC.with(|c| c.set(Some(true)));
-        TEST_WSTORE.with(|c| c.set(Some(on)));
+        let prev_a = TEST_ALLOCA.with(|c| c.replace(Some(true)));
+        let prev_b = TEST_BPSRC.with(|c| c.replace(Some(true)));
+        let prev_w = TEST_WSTORE.with(|c| c.replace(Some(on)));
         let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
-        TEST_WSTORE.with(|c| c.set(None));
-        TEST_BPSRC.with(|c| c.set(None));
+        TEST_WSTORE.with(|c| c.set(prev_w));
+        TEST_BPSRC.with(|c| c.set(prev_b));
+        TEST_ALLOCA.with(|c| c.set(prev_a));
         ok
     }
 
@@ -4578,12 +4585,42 @@ thread_local! {
     static TEST_CALLARG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// `Some(on)` overrides the environment, `None` reads it (tests).
     static TEST_WFX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// `Some(on)` overrides `PLIRON_SRCFWD_PHITOUCH` on this thread (tests).
+    static TEST_PHITOUCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn srcfwd_callarg() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| crate::env_is("PLIRON_SRCFWD_CALLARG", "1"));
     TEST_CALLARG.with(|c| c.get()).unwrap_or(*ON)
+}
+
+/// `PLIRON_SRCFWD_PHITOUCH=1` (opt-in): `src_touches` follows `succ_param`
+/// (branch block arguments) and `SelectOp` pointer arms instead of treating
+/// SSA pointer joins as address escapes (`captured = true`).
+fn srcfwd_phitouch() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::env_is("PLIRON_SRCFWD_PHITOUCH", "1"));
+    TEST_PHITOUCH.with(|c| c.get()).unwrap_or(*ON)
+}
+
+/// Override `PLIRON_SRCFWD_BPSRC` and `PLIRON_SRCFWD_PHITOUCH` on the current thread for `f` (tests).
+pub fn with_srcfwd_phi_for_test<T>(bpsrc: bool, phitouch: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset {
+        bp: Option<bool>,
+        pt: Option<bool>,
+    }
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_BPSRC.with(|c| c.set(self.bp));
+            TEST_PHITOUCH.with(|c| c.set(self.pt));
+        }
+    }
+    let _g = Reset {
+        bp: TEST_BPSRC.with(|c| c.replace(Some(bpsrc))),
+        pt: TEST_PHITOUCH.with(|c| c.replace(Some(phitouch))),
+    };
+    f()
 }
 
 /// Override `run_srcfwd` sub-knobs on the current thread for `f` (tests).
@@ -4898,7 +4935,7 @@ fn srcfwd_one(
                                 // `PLIRON_SRCFWD_BPSRC`: a param-carried
                                 // source — the operand value is the rebase
                                 // pointer, its edges give the windows.
-                                srcfwd_bpsrc()
+                                (srcfwd_alloca() && srcfwd_bpsrc())
                                     .then(|| base_offsets(ctx, st, inc_of(ctx, f, inc_slot), sv))
                                     .flatten()
                                     .map(|edges| Src::BParam(sv, edges))
@@ -5216,6 +5253,7 @@ fn srcfwd_one(
         }
         _ => false,
     };
+    let mut src_touch_ops: Option<(FxHashSet<Ptr<Operation>>, bool)> = None;
     if !frozen {
         let (lo, hi) = match &src {
             Src::Param(_, off) | Src::Alloca(_, off) => (*off, *off + n),
@@ -5227,48 +5265,52 @@ fn srcfwd_one(
         };
         let Some((users, captured)) = (match &src {
             Src::BParam(_, edges) => {
-                // The union of every edge's touches of its base's window,
-                // walked through the block params that carry them
-                // (`base_touches` follows `succ_param`; `src_touches`
-                // would call the branch operand itself an escape).
-                let mut out: FxHashMap<Ptr<Operation>, TouchKind> = FxHashMap::default();
+                // Union every edge base's touches over its `[o, o + n)` window,
+                // walking through block params (`follow_phi = true`) while
+                // preserving `captured` if any edge base's address escaped to
+                // memory or a capturing call.
+                let mut out: FxHashMap<Ptr<Operation>, Vec<Touch>> = FxHashMap::default();
+                let mut cap_any = false;
                 for &(b, o) in edges {
                     let sz = st.allocas.get(b).map(|x| x.0).unwrap_or(0);
-                    let Some(t2) = base_touches(ctx, st, b, sz, o, n) else {
+                    let Some((t2, cap_b)) = src_touches(ctx, st, b, sz, true) else {
                         sfno!(name, "source walk budget");
                     };
-                    for (op, k) in t2 {
-                        let e = out.entry(op).or_insert(k.kind);
-                        if *e != k.kind {
-                            *e = TouchKind::Other;
+                    cap_any |= cap_b;
+                    let win_hi = o.saturating_add(n);
+                    for (op, ts) in t2 {
+                        let dst = out.entry(op).or_default();
+                        for x in ts {
+                            if x.lo < win_hi && o < x.hi {
+                                dst.push(Touch {
+                                    read: x.read,
+                                    write: x.write,
+                                    lo: x.lo.saturating_sub(o),
+                                    hi: (x.hi - o).min(n),
+                                    kill: false,
+                                });
+                            } else {
+                                dst.push(Touch {
+                                    read: x.read,
+                                    write: x.write,
+                                    lo: n,
+                                    hi: n.saturating_add(1),
+                                    kill: false,
+                                });
+                            }
                         }
                     }
                 }
-                Some((
-                    out.into_iter()
-                        .map(|(op, k)| {
-                            (
-                                op,
-                                vec![Touch {
-                                    read: k != TouchKind::Write,
-                                    write: k != TouchKind::Read,
-                                    lo: 0,
-                                    hi: u64::MAX,
-                                    kill: false,
-                                }],
-                            )
-                        })
-                        .collect::<FxHashMap<Ptr<Operation>, Vec<Touch>>>(),
-                    false,
-                ))
+                Some((out, cap_any))
             }
-            _ => src_touches(ctx, st, s, deref),
+            _ => src_touches(ctx, st, s, deref, srcfwd_phitouch()),
         }) else {
             sfno!(name, "source walk budget");
         };
         if readers.iter().any(|r| users.contains_key(r)) {
             sfno!(name, "a read of the temp also touches the source");
         }
+        src_touch_ops = Some((users.keys().copied().collect(), captured));
         let mut writes: FxHashSet<Ptr<Operation>> = users
             .iter()
             .filter(|(_, ts)| ts.iter().any(|x| x.write && x.lo < hi && lo < x.hi))
@@ -5473,6 +5515,7 @@ fn srcfwd_one(
     // consumer (`readers ∪ wstores`) cutting at `copies`, and drop a source
     // alloca's markers iff a marker or `entry` is reached first.
     let mut smarks_to_drop: Vec<Ptr<Operation>> = Vec::new();
+    let mut keep_t_end: Option<Ptr<Operation>> = None;
     {
         let cset: FxHashSet<Ptr<Operation>> = copies.iter().copied().collect();
         let consumers: Vec<Ptr<Operation>> = readers
@@ -5480,7 +5523,7 @@ fn srcfwd_one(
             .copied()
             .chain(wstores.iter().map(|w| w.0))
             .collect();
-        let mut check_root = |root: Value| -> bool {
+        let mut check_root = |root: Value, allow_splice: bool| -> bool {
             let mut smarks = FxHashSet::default();
             if !collect_lifetime_markers(ctx, st, root, &mut smarks) {
                 return false;
@@ -5488,19 +5531,42 @@ fn srcfwd_one(
             if !smarks.is_empty()
                 && source_markers_stale(ctx, &smarks, &cset, &consumers)
             {
-                smarks_to_drop.extend(smarks);
+                if allow_splice
+                    && let Some((touch_ops, false)) = src_touch_ops.as_ref()
+                    && let Some((le_s, le_t)) = try_splice_alloca_lifetime(
+                        ctx,
+                        st,
+                        root,
+                        t,
+                        n,
+                        &copies,
+                        &smarks,
+                        &markers,
+                        touch_ops,
+                        &consumers,
+                    )
+                {
+                    // Single-block exact handoff (`ls .. mc(t, s) .. le_s .. use(t) .. le_t`):
+                    // keep `ls` on `s`, drop `le_s` and `lt`, and keep `le_t` so
+                    // `t.replace_all_uses_with(&s)` turns `le_t` into `lifetime.end(n, s)`.
+                    smarks_to_drop.push(le_s);
+                    keep_t_end = Some(le_t);
+                } else {
+                    smarks_to_drop.extend(smarks);
+                }
             }
             true
         };
         match &src {
-            Src::Alloca(s, _) => {
-                if !check_root(*s) {
+            Src::Alloca(s, off) => {
+                let same_whole = *off == 0 && st.allocas.get(*s).map(|x| x.0) == Some(n);
+                if !check_root(*s, same_whole) {
                     sfno!(name, "source marker walk budget");
                 }
             }
             Src::BParam(_, edges) => {
                 for &(b, _) in edges {
-                    if !check_root(b) {
+                    if !check_root(b, false) {
                         sfno!(name, "source marker walk budget");
                     }
                 }
@@ -5510,7 +5576,7 @@ fn srcfwd_one(
     }
     let mut to_erase: FxHashSet<Ptr<Operation>> = copies
         .into_iter()
-        .chain(markers)
+        .chain(markers.into_iter().filter(|&m| Some(m) != keep_t_end))
         .chain(smarks_to_drop)
         .collect();
     for op in to_erase.drain() {
@@ -5558,6 +5624,77 @@ fn collect_lifetime_markers(
         }
     }
     true
+}
+
+/// When a non-escaped same-size `+0` alloca `s` moves into `t` inside one
+/// basic block (`ls(s) .. mc(t, s) .. le_s(s) .. uses(t) .. le_t(t)`), return
+/// `(le_s, le_t)` so the merged slot keeps its exact spliced window
+/// `[ls(s) .. le_t(s)]` instead of losing all lifetime markers.
+#[allow(clippy::too_many_arguments)]
+fn try_splice_alloca_lifetime(
+    ctx: &Context,
+    st: &State,
+    s: Value,
+    t: Value,
+    n: u64,
+    copies: &[Ptr<Operation>],
+    smarks: &FxHashSet<Ptr<Operation>>,
+    tmarks: &[Ptr<Operation>],
+    s_touches: &FxHashSet<Ptr<Operation>>,
+    t_consumers: &[Ptr<Operation>],
+) -> Option<(Ptr<Operation>, Ptr<Operation>)> {
+    if copies.len() != 1 || smarks.len() != 2 || tmarks.len() != 2 {
+        return None;
+    }
+    let mc = copies[0];
+    let b = mc.deref(ctx).get_parent_block()?;
+    let classify_pair = |ops: &[Ptr<Operation>], expected_ptr: Value| -> Option<(Ptr<Operation>, Ptr<Operation>)> {
+        let mut start = None;
+        let mut end = None;
+        for &op in ops {
+            if op.deref(ctx).get_parent_block() != Some(b) || op.deref(ctx).get_num_operands() < 2 {
+                return None;
+            }
+            if op.deref(ctx).get_operand(ctx, 1) != expected_ptr {
+                return None;
+            }
+            let sz = const_int(ctx, st, op.deref(ctx).get_operand(ctx, 0))?;
+            if !(sz < 0 || sz as u64 == n) {
+                return None;
+            }
+            match st.intrinsics.get(op).map(|s| s.as_str()) {
+                Some("llvm.lifetime.start") if start.is_none() => start = Some(op),
+                Some("llvm.lifetime.end") if end.is_none() => end = Some(op),
+                _ => return None,
+            }
+        }
+        Some((start?, end?))
+    };
+    let s_vec: Vec<Ptr<Operation>> = smarks.iter().copied().collect();
+    let (ls, le_s) = classify_pair(&s_vec, s)?;
+    let (lt, le_t) = classify_pair(tmarks, t)?;
+    let mut pos: FxHashMap<Ptr<Operation>, usize> = FxHashMap::default();
+    for (idx, op) in b.deref(ctx).iter(ctx).enumerate() {
+        pos.insert(op, idx);
+    }
+    let (&p_ls, &p_les, &p_lt, &p_let, &p_mc) = (
+        pos.get(&ls)?,
+        pos.get(&le_s)?,
+        pos.get(&lt)?,
+        pos.get(&le_t)?,
+        pos.get(&mc)?,
+    );
+    if !(p_ls < p_mc && p_lt < p_mc && p_mc < p_les && p_les < p_let) {
+        return None;
+    }
+    if !s_touches
+        .iter()
+        .chain(t_consumers.iter())
+        .all(|op| pos.get(op).is_some_and(|&p| p_ls < p && p < p_let))
+    {
+        return None;
+    }
+    Some((le_s, le_t))
 }
 
 fn source_markers_stale(
@@ -5698,12 +5835,31 @@ fn src_touches(
     st: &State,
     s: Value,
     size: u64,
+    follow_phi: bool,
 ) -> Option<(FxHashMap<Ptr<Operation>, Vec<Touch>>, bool)> {
     let mut out: FxHashMap<Ptr<Operation>, Vec<Touch>> = FxHashMap::default();
     let mut captured = false;
     let mut why: Option<String> = None;
-    // (pointer, its offset when constant)
+    // (pointer, its offset when constant): each SSA value is visited at most
+    // twice (`Some(first_off)` and, if reached with a second offset, `None`),
+    // keeping cyclic block-param pointer graphs strictly linear.
+    let mut seen_off: FxHashMap<Value, Option<u64>> = FxHashMap::default();
+    seen_off.insert(s, Some(0));
     let mut work: Vec<(Value, Option<u64>)> = vec![(s, Some(0))];
+    let push_ptr = |work: &mut Vec<(Value, Option<u64>)>,
+                    seen_off: &mut FxHashMap<Value, Option<u64>>,
+                    v: Value,
+                    off: Option<u64>| match seen_off.get(&v).copied() {
+        None => {
+            seen_off.insert(v, off);
+            work.push((v, off));
+        }
+        Some(Some(prev)) if off != Some(prev) => {
+            seen_off.insert(v, None);
+            work.push((v, None));
+        }
+        Some(_) => {}
+    };
     let mut seen = 0usize;
     let touch = |read, write, lo: Option<u64>, n: Option<u64>| match (lo, n) {
         (Some(lo), Some(n)) => Touch { read, write, lo, hi: lo.saturating_add(n), kill: false },
@@ -5717,6 +5873,16 @@ fn src_touches(
             }
             let op = u.user_op();
             let i = u.find_index(ctx);
+            if follow_phi {
+                if let Some(param) = succ_param(ctx, op, i) {
+                    push_ptr(&mut work, &mut seen_off, param, base);
+                    continue;
+                }
+                if Operation::is_op::<SelectOp>(op, ctx) && (i == 1 || i == 2) {
+                    push_ptr(&mut work, &mut seen_off, op.deref(ctx).get_result(ctx, 0), base);
+                    continue;
+                }
+            }
             if Operation::is_op::<GetElementPtrOp>(op, ctx) {
                 if i != 0 {
                     captured = true;
@@ -5724,10 +5890,14 @@ fn src_touches(
                     continue;
                 }
                 let nb = match (base, gep_offset(ctx, st, op)) {
-                    (Some(b), Some(o)) => u64::try_from(b as i64 + o).ok().filter(|&x| x <= size),
+                    (Some(b), Some(o)) => i64::try_from(b)
+                        .ok()
+                        .and_then(|bi| bi.checked_add(o))
+                        .and_then(|x| u64::try_from(x).ok())
+                        .filter(|&x| x <= size),
                     _ => None,
                 };
-                work.push((op.deref(ctx).get_result(ctx, 0), nb));
+                push_ptr(&mut work, &mut seen_off, op.deref(ctx).get_result(ctx, 0), nb);
             } else if Operation::is_op::<LoadOp>(op, ctx) {
                 let w = size_align(ctx, op.deref(ctx).get_result(ctx, 0).get_type(ctx)).0;
                 out.entry(op).or_default().push(touch(true, false, base, Some(w)));
@@ -5821,26 +5991,40 @@ fn src_touches(
                 // Entry-param sources are not presumed isolated: their
                 // pointees existed before the frame, so the same depth-1
                 // proof does not apply from this walk alone.
+                let invoke = st.invokes.contains(op);
+                let nw_ok = |sym: &String| {
+                    st.nowrite
+                        .get(sym)
+                        .is_some_and(|&strict| strict || !invoke)
+                };
                 let wfx_clean = |sym: &String| {
                     ai < 64
                         && st.writefx
                             .get(sym)
                             .is_some_and(|m| m & (1u64 << ai) == 0)
                 };
-                let wf_clean = srcfwd_writefx()
-                    && st.allocas.contains(s)
+                let direct_sym = c
+                    .get_attr_llvm_call_callee(ctx)
+                    .and_then(|id| st.ident_to_sym.get(AsRef::<str>::as_ref(id.as_ref())));
+                let nowrite_clean = srcfwd_writefx()
                     && (direct || i != 0)
                     && nocap
-                    && (info.is_some_and(|i| {
-                        i.arg_ro.as_ref().is_some_and(|r| r.get(ai) == Some(&true))
-                            || i.arg_byval_ro.as_ref().is_some_and(|r| r.get(ai) == Some(&true))
-                    }) || c
-                        .get_attr_llvm_call_callee(ctx)
-                        .and_then(|id| st.ident_to_sym.get(AsRef::<str>::as_ref(id.as_ref())))
-                        .is_some_and(wfx_clean)
+                    && (direct_sym.is_some_and(nw_ok)
                         || const_callees
                             .as_ref()
-                            .is_some_and(|cs| cs.iter().all(wfx_clean)));
+                            .is_some_and(|cs| cs.iter().all(nw_ok)));
+                let wf_clean = nowrite_clean
+                    || (srcfwd_writefx()
+                        && st.allocas.contains(s)
+                        && (direct || i != 0)
+                        && nocap
+                        && (info.is_some_and(|i| {
+                            i.arg_ro.as_ref().is_some_and(|r| r.get(ai) == Some(&true))
+                                || i.arg_byval_ro.as_ref().is_some_and(|r| r.get(ai) == Some(&true))
+                        }) || direct_sym.is_some_and(wfx_clean)
+                            || const_callees
+                                .as_ref()
+                                .is_some_and(|cs| cs.iter().all(wfx_clean))));
                 out.entry(op).or_default().push(touch(true, !wf_clean, base, ext));
             } else {
                 // A block argument, a select, an integer: the address goes

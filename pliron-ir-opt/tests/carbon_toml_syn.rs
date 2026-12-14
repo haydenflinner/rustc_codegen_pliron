@@ -1027,3 +1027,1083 @@ builtin.module @m {
     );
 }
 
+/// Regression test (`sha2::sha256::soft::compress` 16-byte `[u32; 4]` move handoff):
+/// when a non-escaped same-size `+0` alloca `s` moves into `t` inside one basic block
+/// (`ls(16, s) .. store(s) .. lt(16, t) .. memcpy(t, s, 16) .. le_s(16, s) .. load(t) .. le_t(16, t)`),
+/// `srcfwd` splices the lifetime window to `[ls(16, s) .. le_t(16, s)]` (2 markers on `s`)
+/// rather than dropping `s`'s markers and letting promoted loop variables carry across backedges.
+#[test]
+fn srcfwd_alloca_splices_same_size_single_block_lifetime_window() {
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @sha_round_handoff: llvm.func <builtin.integer i64() variadic = false> [] {
+  ^entry():
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    val = llvm.constant <builtin.integer <99: i64>> : builtin.integer i64;
+    t = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    s = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    ls = llvm.call_intrinsic @"llvm.lifetime.start" (sixteen, s) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    llvm.store *s <- val;
+    lt = llvm.call_intrinsic @"llvm.lifetime.start" (sixteen, t) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    mc = llvm.call_intrinsic @"llvm.memcpy" (t, s, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+    le_s = llvm.call_intrinsic @"llvm.lifetime.end" (sixteen, s) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    r = llvm.load t : builtin.integer i64;
+    le_t = llvm.call_intrinsic @"llvm.lifetime.end" (sixteen, t) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    llvm.return r
+  }
+}
+"#;
+
+    let ctx = &mut Context::new();
+    let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+    let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+    let mut st = State::default();
+    let f = blocks(ctx, mop)
+        .into_iter()
+        .flat_map(|b| ops(ctx, b))
+        .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+        .unwrap();
+    let func = Operation::get_op::<FuncOp>(f, ctx).unwrap();
+    st.funcs.insert(
+        "sha_round_handoff".to_string(),
+        FuncInfo {
+            op: f,
+            ty: func.get_type(ctx).into(),
+            linkage: Linkage::Local,
+            exts: Exts::default(),
+            no_inline: false,
+            always_inline: false,
+            inline_hint: false,
+            cold: false,
+            nounwind: true,
+            odr: false,
+            sret_ty: None,
+            frozen: Vec::new(),
+            noalias: Vec::new(),
+            nonnull: Vec::new(),
+            ret_nonnull: 0,
+            nparams: 0,
+            tail_cc: false,
+            target_features: 0,
+        },
+    );
+    let eops = ops(ctx, blocks(ctx, f)[0]);
+    st.consts
+        .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(16));
+    st.consts
+        .insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(99));
+    let t_val = eops[2].deref(ctx).get_result(ctx, 0);
+    let s_val = eops[3].deref(ctx).get_result(ctx, 0);
+    st.allocas.insert(t_val, (16, 16));
+    st.allocas.insert(s_val, (16, 16));
+    st.intrinsics
+        .insert(eops[4], "llvm.lifetime.start".to_string());
+    st.intrinsics
+        .insert(eops[6], "llvm.lifetime.start".to_string());
+    st.intrinsics.insert(eops[7], "llvm.memcpy".to_string());
+    st.intrinsics
+        .insert(eops[8], "llvm.lifetime.end".to_string());
+    st.intrinsics
+        .insert(eops[10], "llvm.lifetime.end".to_string());
+
+    pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(true, false, false, false, false, || {
+        pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+    });
+
+    let rem = ops(ctx, blocks(ctx, f)[0]);
+    let allocas: Vec<_> = rem
+        .iter()
+        .copied()
+        .filter(|&o| Operation::is_op::<AllocaOp>(o, ctx))
+        .collect();
+    assert_eq!(allocas.len(), 1, "temp t eliminated, only s remains");
+    let intrs: Vec<_> = rem
+        .iter()
+        .copied()
+        .filter(|&o| Operation::is_op::<CallIntrinsicOp>(o, ctx))
+        .collect();
+    assert_eq!(
+        intrs.len(),
+        2,
+        "spliced window must keep exactly 2 lifetime markers [lifetime.start(s) .. lifetime.end(s)]"
+    );
+    assert_eq!(
+        st.intrinsics.get(intrs[0]).map(|s| s.as_str()),
+        Some("llvm.lifetime.start")
+    );
+    assert_eq!(
+        st.intrinsics.get(intrs[1]).map(|s| s.as_str()),
+        Some("llvm.lifetime.end")
+    );
+    assert_eq!(intrs[0].deref(ctx).get_operand(ctx, 1), s_val);
+    assert_eq!(
+        intrs[1].deref(ctx).get_operand(ctx, 1),
+        s_val,
+        "le_t must be rebased onto s"
+    );
+}
+
+/// Regression test (`winnow::token::take_till1` in `take_while::{closure#0}` / `TryMap::parse_next`):
+/// a zero-warm-call leaf (`ci.nwarm == 0`) with >320 raw scaffolding ops (`ConstantOp` / `BrOp` /
+/// `AllocaOp`) whose specialized cost is tiny inlines into a small non-loop wrapper (`size <= 600`)
+/// under `PLIRON_INLINE_SPECLEAF=1`, while staying out-of-line without `PLIRON_INLINE_SPECLEAF`,
+/// at in-loop call sites (`PikeVM::search_imp`), or when carrying warm calls (`ci.nwarm > 0`).
+#[test]
+fn inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only() {
+    use pliron_ir_opt::inline::{Mode, run, with_specleaf_for_test};
+    use pliron_ir_opt::state::CallInfo;
+
+    let mut body = String::new();
+    for k in 0..1000 {
+        body.push_str(&format!(
+            "    c{k} = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;\n"
+        ));
+    }
+    let build_src = |warm_helper: bool| {
+        let warm_call = if warm_helper {
+            "    w = llvm.call @ext_warm (x) : llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>;\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"
+builtin.module @m {{
+^block_0_0():
+  llvm.func @ext_warm: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [];
+  llvm.func @leaf_scan: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {{
+  ^entry(x: builtin.integer i64):
+{body}{warm_call}    res = llvm.add x, c0 <{{nsw=false,nuw=false}}> : builtin.integer i64;
+    llvm.return res
+  }};
+  llvm.func @small_wrapper: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {{
+  ^entry(a: builtin.integer i64):
+    r = llvm.call @leaf_scan (a) : llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>;
+    llvm.return r
+  }};
+  llvm.func @loop_caller: llvm.func <builtin.integer i64(builtin.integer i64, builtin.integer i1) variadic = false> [] {{
+  ^entry(a: builtin.integer i64, cond: builtin.integer i1):
+    llvm.br ^hdr()
+  ^hdr():
+    r = llvm.call @leaf_scan (a) : llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>;
+    llvm.cond_br if cond ^hdr() else ^exit()
+  ^exit():
+    llvm.return r
+  }}
+}}
+"#
+        )
+    };
+
+    let run_case = |specleaf: bool, warm_helper: bool| -> (usize, usize) {
+        let ctx = &mut Context::new();
+        let ir = build_src(warm_helper);
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym.clone(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Export,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: if sym == "loop_caller" { 2 } else { 1 },
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        // Populate `st.consts` and `st.calls` for all `ConstantOp`s and `CallOp`s.
+        for fop in st.funcs.values().map(|fi| fi.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fop) {
+                for op in ops(ctx, b) {
+                    if op.deref(ctx).get_num_results() == 1
+                        && Operation::get_opid(op, ctx).to_string() == "llvm.constant"
+                    {
+                        st.consts
+                            .insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+                    }
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        let fn_ty = st.funcs[&callee_sym].ty;
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee_sym),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut adj = None;
+        with_specleaf_for_test(specleaf, || {
+            run(
+                ctx,
+                &mut st,
+                Mode {
+                    small: false,
+                    small_limit: 50,
+                    hot: 1,
+                },
+                None,
+                false,
+                None,
+                &mut adj,
+            );
+        });
+
+        let count_calls = |sym: &str| -> usize {
+            blocks(ctx, st.funcs[sym].op)
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .filter(|&o| Operation::is_op::<CallOp>(o, ctx))
+                .count()
+        };
+        (count_calls("small_wrapper"), count_calls("loop_caller"))
+    };
+
+    assert_eq!(
+        run_case(false, false),
+        (1, 1),
+        "without PLIRON_INLINE_SPECLEAF, 362-op raw leaf stays out-of-line (t=320)"
+    );
+    assert_eq!(
+        run_case(true, true),
+        (1, 1),
+        "callee with a warm call (ci.nwarm > 0) must NOT get the specleaf waiver"
+    );
+    assert_eq!(
+        run_case(true, false),
+        (0, 1),
+        "PLIRON_INLINE_SPECLEAF=1 inlines 0-warm-call leaf into small_wrapper while leaving loop_caller untouched"
+    );
+}
+
+/// Regression test (`PLIRON_SRCFWD_PHITOUCH`):
+/// when source alloca `s` flows through a branch block parameter (`^join(p)`)
+/// into a `nocapture` read-only call (`@inspect_ro`) before an unrelated
+/// nonlocal-writing call (`@touch_heap`), `src_touches` without `phitouch`
+/// treats the branch operand as an address escape (`captured = true`) and
+/// blocks `srcfwd` on `t = memcpy(s)`. With `PLIRON_SRCFWD_PHITOUCH=1`,
+/// `src_touches` follows `succ_param`, proves `s` never escaped, and forwards
+/// `@fmt_ro(t)` directly to `s`.
+#[test]
+fn srcfwd_phitouch_follows_block_param_without_false_capture() {
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @inspect_ro: llvm.func <builtin.integer i64(llvm.ptr (0)) variadic = false> [];
+  llvm.func @touch_heap: llvm.func <builtin.integer i64() variadic = false> [];
+  llvm.func @fmt_ro: llvm.func <builtin.integer i64(llvm.ptr (0)) variadic = false> [];
+  llvm.func @caller: llvm.func <builtin.integer i64(builtin.integer i1, builtin.integer i64) variadic = false> [] {
+  ^entry(flag: builtin.integer i1, x: builtin.integer i64):
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    s = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    other = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    t = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    llvm.store *s <- x;
+    llvm.store *other <- x;
+    mc = llvm.call_intrinsic @"llvm.memcpy" (t, s, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+    llvm.cond_br if flag ^left() else ^right()
+  ^left():
+    llvm.br ^join(s)
+  ^right():
+    llvm.br ^join(other)
+  ^join(p: llvm.ptr (0)):
+    v0 = llvm.call @inspect_ro (p) : llvm.func <builtin.integer i64(llvm.ptr (0)) variadic = false>;
+    v1 = llvm.call @touch_heap () : llvm.func <builtin.integer i64() variadic = false>;
+    v2 = llvm.call @fmt_ro (t) : llvm.func <builtin.integer i64(llvm.ptr (0)) variadic = false>;
+    llvm.return v2
+  }
+}
+"#;
+
+    let run_case = |phitouch: bool| -> (usize, usize) {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        let mut caller_op = None;
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            if sym == "caller" {
+                caller_op = Some(fop);
+            }
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 2,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        let f = caller_op.unwrap();
+        let bbs = blocks(ctx, f);
+        let eops = ops(ctx, bbs[0]);
+        st.consts
+            .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(16));
+        st.allocas
+            .insert(eops[1].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.allocas
+            .insert(eops[2].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.allocas
+            .insert(eops[3].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.intrinsics.insert(eops[6], "llvm.memcpy".to_string());
+
+        let jops = ops(ctx, bbs[3]);
+        st.calls.insert(
+            jops[0],
+            CallInfo {
+                fn_ty: st.funcs["inspect_ro"].ty,
+                exts: Exts::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: Some(Box::new([true])),
+                sret_nocap: false,
+                arg_extent: Some(Box::new([(16, 8)])),
+                arg_noalias: Some(Box::new([true])),
+                arg_byval_ro: Some(Box::new([false])),
+                arg_ro: Some(Box::new([true])),
+                bb: false,
+                callee: Some("inspect_ro".to_string()),
+                noret: false,
+            },
+        );
+        st.calls.insert(
+            jops[1],
+            CallInfo {
+                fn_ty: st.funcs["touch_heap"].ty,
+                exts: Exts::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: None,
+                sret_nocap: false,
+                arg_extent: None,
+                arg_noalias: None,
+                arg_byval_ro: None,
+                arg_ro: None,
+                bb: false,
+                callee: Some("touch_heap".to_string()),
+                noret: false,
+            },
+        );
+        st.calls.insert(
+            jops[2],
+            CallInfo {
+                fn_ty: st.funcs["fmt_ro"].ty,
+                exts: Exts::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: Some(Box::new([true])),
+                sret_nocap: false,
+                arg_extent: Some(Box::new([(16, 8)])),
+                arg_noalias: Some(Box::new([true])),
+                arg_byval_ro: Some(Box::new([false])),
+                arg_ro: Some(Box::new([true])),
+                bb: false,
+                callee: Some("fmt_ro".to_string()),
+                noret: false,
+            },
+        );
+
+        pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(
+            true,
+            false,
+            true,
+            false,
+            true,
+            || {
+                pliron_ir_opt::memcpyopt::with_srcfwd_phi_for_test(false, phitouch, || {
+                    pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+                });
+            },
+        );
+
+        let rem = ops(ctx, blocks(ctx, f)[0]);
+        let allocas = rem
+            .iter()
+            .filter(|&&o| Operation::is_op::<AllocaOp>(o, ctx))
+            .count();
+        let memcpys = rem
+            .iter()
+            .filter(|&&o| Operation::is_op::<CallIntrinsicOp>(o, ctx))
+            .count();
+        (allocas, memcpys)
+    };
+
+    assert_eq!(
+        run_case(false),
+        (3, 1),
+        "without PLIRON_SRCFWD_PHITOUCH, branch operand marks s captured and blocks srcfwd"
+    );
+    assert_eq!(
+        run_case(true),
+        (2, 0),
+        "with PLIRON_SRCFWD_PHITOUCH=1, succ_param walk proves s uncaptured and kills memcpy"
+    );
+}
+
+/// Soundness regression test (`PLIRON_SRCFWD_BPSRC` capture propagation):
+/// when block parameter `sv` merges `(a1, a2)` into `memcpy(t, sv, 16)` and
+/// `a1` was passed to a capturing call (`@stash_ptr`, NOT `nocapture`) before
+/// the branch, a subsequent `@mutate_stashed()` call between `memcpy(t, sv, 16)`
+/// and `load(t)` can mutate `a1` through the stashed pointer, so `srcfwd` MUST
+/// refuse to forward `t` onto `sv`. When `@stash_ptr` is `nocapture`, forwarding
+/// succeeds and eliminates `t` + `memcpy`.
+#[test]
+fn srcfwd_bpsrc_rejects_captured_edge_alloca_with_nonlocal_write() {
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @stash_ptr: llvm.func <builtin.integer i64(llvm.ptr (0)) variadic = false> [];
+  llvm.func @mutate_stashed: llvm.func <builtin.integer i64() variadic = false> [];
+  llvm.func @caller: llvm.func <builtin.integer i64(builtin.integer i1, builtin.integer i64) variadic = false> [] {
+  ^entry(flag: builtin.integer i1, x: builtin.integer i64):
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    a1 = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    a2 = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    t = llvm.alloca [builtin.integer i8 x sixteen] : llvm.ptr (0);
+    llvm.store *a1 <- x;
+    llvm.store *a2 <- x;
+    s0 = llvm.call @stash_ptr (a1) : llvm.func <builtin.integer i64(llvm.ptr (0)) variadic = false>;
+    llvm.cond_br if flag ^left() else ^right()
+  ^left():
+    llvm.br ^join(a1)
+  ^right():
+    llvm.br ^join(a2)
+  ^join(sv: llvm.ptr (0)):
+    mc = llvm.call_intrinsic @"llvm.memcpy" (t, sv, sixteen) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+    m0 = llvm.call @mutate_stashed () : llvm.func <builtin.integer i64() variadic = false>;
+    r = llvm.load t : builtin.integer i64;
+    llvm.return r
+  }
+}
+"#;
+
+    let run_case = |stash_nocap: bool| -> (usize, usize) {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        let mut caller_op = None;
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            if sym == "caller" {
+                caller_op = Some(fop);
+            }
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 2,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        let f = caller_op.unwrap();
+        let bbs = blocks(ctx, f);
+        let eops = ops(ctx, bbs[0]);
+        st.consts
+            .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(16));
+        st.allocas
+            .insert(eops[1].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.allocas
+            .insert(eops[2].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.allocas
+            .insert(eops[3].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.calls.insert(
+            eops[6],
+            CallInfo {
+                fn_ty: st.funcs["stash_ptr"].ty,
+                exts: Exts::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: Some(Box::new([stash_nocap])),
+                sret_nocap: false,
+                arg_extent: Some(Box::new([(16, 8)])),
+                arg_noalias: Some(Box::new([true])),
+                arg_byval_ro: Some(Box::new([false])),
+                arg_ro: Some(Box::new([true])),
+                bb: false,
+                callee: Some("stash_ptr".to_string()),
+                noret: false,
+            },
+        );
+        let jops = ops(ctx, bbs[3]);
+        st.intrinsics.insert(jops[0], "llvm.memcpy".to_string());
+        st.calls.insert(
+            jops[1],
+            CallInfo {
+                fn_ty: st.funcs["mutate_stashed"].ty,
+                exts: Exts::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: None,
+                sret_nocap: false,
+                arg_extent: None,
+                arg_noalias: None,
+                arg_byval_ro: None,
+                arg_ro: None,
+                bb: false,
+                callee: Some("mutate_stashed".to_string()),
+                noret: false,
+            },
+        );
+
+        pliron_ir_opt::memcpyopt::with_srcfwd_opts_for_test(
+            true,
+            false,
+            false,
+            false,
+            false,
+            || {
+                pliron_ir_opt::memcpyopt::with_srcfwd_phi_for_test(true, true, || {
+                    pliron_ir_opt::memcpyopt::run_srcfwd(ctx, &mut st);
+                });
+            },
+        );
+
+        let allocas = ops(ctx, blocks(ctx, f)[0])
+            .iter()
+            .filter(|&&o| Operation::is_op::<AllocaOp>(o, ctx))
+            .count();
+        let memcpys = ops(ctx, blocks(ctx, f)[3])
+            .iter()
+            .filter(|&&o| Operation::is_op::<CallIntrinsicOp>(o, ctx))
+            .count();
+        (allocas, memcpys)
+    };
+
+    assert_eq!(
+        run_case(false),
+        (3, 1),
+        "capturing call on edge alloca a1 must set captured=true and block BParam srcfwd across nonlocal write"
+    );
+    assert_eq!(
+        run_case(true),
+        (2, 0),
+        "nocapture call on edge alloca a1 keeps BParam uncaptured and allows srcfwd"
+    );
+}
+
+/// Regression test (`PLIRON_SROA_POSTSIMP` + `PLIRON_FOLD_PTRINT`):
+/// after SROA promotes `Arguments::from_str("[")` (`inttoptr((1 << 1) | 1)` ->
+/// `ptrtoint` -> `& 1 == 1`) and an `rt::Argument` array (`align = 8`,
+/// `ptrtoint(rt) & 1 == 1`), `post_simplify_fn` folds both `CondBrOp`s to
+/// unconditional `BrOp`s and erases the dead `core::fmt::write` slow-path block
+/// plus the dead static-string arm, and folds `inttoptr(8) != null` (`NonNull::dangling()`).
+#[test]
+fn sroa_postsimp_folds_ptrint_tag_and_aligned_alloca_lowbit_branches() {
+    use pliron_ir_opt::cleanup::with_fold_ptrint_for_test;
+    use pliron_ir_opt::domcheck::Dom;
+    use pliron_ir_opt::sroa::post_simplify_fn;
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::CondBrOp;
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @slow_fmt_write: llvm.func <builtin.integer i64() variadic = false> [];
+  llvm.func @fast_write_str: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [];
+  llvm.func @doc_fmt: llvm.func <builtin.integer i64() variadic = false> [] {
+  ^entry():
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    nullp = llvm.constant <builtin.integer <0: i64>> : llvm.ptr (0);
+    rt = llvm.alloca [builtin.integer i8 x eight] : llvm.ptr (0);
+    sh = llvm.shl one, one <{nsw=false,nuw=false}> : builtin.integer i64;
+    tagged = llvm.or sh, one : builtin.integer i64;
+    aptr = llvm.inttoptr tagged to llvm.ptr (0);
+    aint = llvm.ptrtoint aptr to builtin.integer i64;
+    alow = llvm.and aint, one : builtin.integer i64;
+    is_static = llvm.icmp alow <EQ> one : builtin.integer i1;
+    llvm.cond_br if is_static ^fast() else ^slow()
+  ^fast():
+    alen = llvm.lshr aint, one : builtin.integer i64;
+    r0 = llvm.call @fast_write_str (alen) : llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>;
+    llvm.br ^next(r0)
+  ^slow():
+    r1 = llvm.call @slow_fmt_write () : llvm.func <builtin.integer i64() variadic = false>;
+    llvm.br ^next(r1)
+  ^next(acc: builtin.integer i64):
+    rt_int = llvm.ptrtoint rt to builtin.integer i64;
+    rt_low = llvm.and rt_int, one : builtin.integer i64;
+    rt_odd = llvm.icmp rt_low <EQ> one : builtin.integer i1;
+    llvm.cond_br if rt_odd ^dead_static() else ^real_args()
+  ^dead_static():
+    r2 = llvm.call @slow_fmt_write () : llvm.func <builtin.integer i64() variadic = false>;
+    llvm.return r2
+  ^real_args():
+    dang = llvm.inttoptr eight to llvm.ptr (0);
+    nn = llvm.icmp dang <NE> nullp : builtin.integer i1;
+    nnz = llvm.zext <nneg=false> nn to builtin.integer i64;
+    out = llvm.add acc, nnz <{nsw=false,nuw=false}> : builtin.integer i64;
+    llvm.return out
+  }
+}
+"#;
+
+    let run_case = |ptrint: bool| -> (usize, usize) {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        let mut doc_op = None;
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            if sym == "doc_fmt" {
+                doc_op = Some(fop);
+            }
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 0,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        let f = doc_op.unwrap();
+        let bbs = blocks(ctx, f);
+        let eops = ops(ctx, bbs[0]);
+        st.consts
+            .insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+        st.consts
+            .insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(8));
+        st.consts
+            .insert(eops[2].deref(ctx).get_result(ctx, 0), ConstVal::Zero);
+        st.allocas
+            .insert(eops[3].deref(ctx).get_result(ctx, 0), (8, 8));
+        for b in &bbs {
+            for op in ops(ctx, *b) {
+                if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                    && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                {
+                    let callee = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                    st.calls.insert(
+                        op,
+                        CallInfo {
+                            fn_ty: st.funcs[&callee].ty,
+                            exts: Exts::default(),
+                            foreign: false,
+                            cc: None,
+                            tail: false,
+                            nocap: None,
+                            sret_nocap: false,
+                            arg_extent: None,
+                            arg_noalias: None,
+                            arg_byval_ro: None,
+                            arg_ro: None,
+                            bb: false,
+                            callee: Some(callee),
+                            noret: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        with_fold_ptrint_for_test(ptrint, || {
+            post_simplify_fn(ctx, &mut st, f);
+        });
+        assert!(Dom::new(ctx, &st, f).is_some(), "SSA dominance must hold");
+
+        let all_ops: Vec<Ptr<Operation>> =
+            blocks(ctx, f).into_iter().flat_map(|b| ops(ctx, b)).collect();
+        let cond_brs = all_ops
+            .iter()
+            .filter(|&&o| Operation::is_op::<CondBrOp>(o, ctx))
+            .count();
+        let slow_calls = all_ops
+            .iter()
+            .filter(|&&o| {
+                st.calls
+                    .get(o)
+                    .and_then(|c| c.callee.as_deref())
+                    == Some("slow_fmt_write")
+            })
+            .count();
+        (cond_brs, slow_calls)
+    };
+
+    assert_eq!(
+        run_case(false),
+        (2, 2),
+        "without PLIRON_FOLD_PTRINT, both ptrtoint branches and slow_fmt_write arms survive"
+    );
+    assert_eq!(
+        run_case(true),
+        (0, 0),
+        "with PLIRON_FOLD_PTRINT=1, post_simplify_fn folds both ptrtoint branches and erases dead slow_fmt_write arms"
+    );
+}
+
+/// Regression test (`PLIRON_FMTFAST_EXT`):
+/// 1. A 2-piece `core::fmt::write` invoke (`st.invokes` with a 0-arg landing pad)
+///    on an infallible `write_str` rewrites into 2 `write_str` invokes in split
+///    blocks while preserving valid SSA dominance (`Dom::new`).
+/// 2. A 1-piece `core::fmt::write` with a dynamic SSA `vtable` (`&mut Formatter`
+///    / `&mut dyn Write`) and `<&&str as Display>::fmt` (`RRe`) rewrites into
+///    loading `*(vtable + 3 * ptr_bytes)` and an indirect `write_str` call.
+#[test]
+fn fmtfast_ext_rewrites_multipiece_invoke_and_dynamic_vtable_single_piece() {
+    use pliron::builtin::types::{IntegerType, Signedness};
+    use pliron::printable::Printable;
+    use pliron_ir_opt::constload::ImageCache;
+    use pliron_ir_opt::domcheck::Dom;
+    use pliron_ir_opt::fmtfast::{self, with_fmtfast_ext_for_test};
+    use pliron_ir_opt::sroa::mk_const;
+    use pliron_ir_opt::state::{CallInfo, GlobalInfo};
+    use pliron_llvm::types::{ArrayType, PointerType};
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @x4core3fmt5write: llvm.func <builtin.integer i1(llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0)) variadic = false> [];
+  llvm.func @_Unwind_Resume: llvm.func <builtin.integer i64() variadic = false> [];
+  llvm.func @xwrite_str: llvm.func <builtin.integer i1(llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false> [] {
+  ^entry(out: llvm.ptr (0), data: llvm.ptr (0), len: builtin.integer i64):
+    z = llvm.constant <builtin.integer <0: i1>> : builtin.integer i1;
+    llvm.return z
+  };
+  llvm.func @caller_invoke_pair: llvm.func <builtin.integer i1(llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.ptr (0)) variadic = false> [] {
+  ^entry(out: llvm.ptr (0), vt: llvm.ptr (0), templ: llvm.ptr (0), sp: llvm.ptr (0), sl: builtin.integer i64, fmt: llvm.ptr (0)):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    sixteen = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+    twentyfour = llvm.constant <builtin.integer <24: i64>> : builtin.integer i64;
+    obj = llvm.alloca [llvm.array [16 x builtin.integer i8] x one] : llvm.ptr (0);
+    objl = llvm.gep <builtin.integer i8> (obj, eight)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *obj <- sp [align : 8];
+    llvm.store *objl <- sl [align : 8];
+    rt = llvm.alloca [llvm.array [32 x builtin.integer i8] x one] : llvm.ptr (0);
+    rt0f = llvm.gep <builtin.integer i8> (rt, eight)[OperandIdx(1)] : llvm.ptr (0);
+    rt1v = llvm.gep <builtin.integer i8> (rt, sixteen)[OperandIdx(1)] : llvm.ptr (0);
+    rt1f = llvm.gep <builtin.integer i8> (rt, twentyfour)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *rt <- obj [align : 8];
+    llvm.store *rt0f <- fmt [align : 8];
+    llvm.store *rt1v <- obj [align : 8];
+    llvm.store *rt1f <- fmt [align : 8];
+    r = llvm.call @x4core3fmt5write (out, vt, templ, rt) : llvm.func <builtin.integer i1(llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0)) variadic = false>;
+    llvm.return r
+  ^pad():
+    _u = llvm.call @_Unwind_Resume () : llvm.func <builtin.integer i64() variadic = false>;
+    llvm.unreachable
+  };
+  llvm.func @caller_dyn_rre: llvm.func <builtin.integer i1(llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), builtin.integer i64, llvm.ptr (0)) variadic = false> [] {
+  ^entry(out: llvm.ptr (0), dyn_vt: llvm.ptr (0), templ: llvm.ptr (0), sp: llvm.ptr (0), sl: builtin.integer i64, fmt: llvm.ptr (0)):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    obj = llvm.alloca [llvm.array [16 x builtin.integer i8] x one] : llvm.ptr (0);
+    objl = llvm.gep <builtin.integer i8> (obj, eight)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *obj <- sp [align : 8];
+    llvm.store *objl <- sl [align : 8];
+    ref_obj = llvm.alloca [llvm.array [8 x builtin.integer i8] x one] : llvm.ptr (0);
+    llvm.store *ref_obj <- obj [align : 8];
+    rt = llvm.alloca [llvm.array [16 x builtin.integer i8] x one] : llvm.ptr (0);
+    rtl = llvm.gep <builtin.integer i8> (rt, eight)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *rt <- ref_obj [align : 8];
+    llvm.store *rtl <- fmt [align : 8];
+    r = llvm.call @x4core3fmt5write (out, dyn_vt, templ, rt) : llvm.func <builtin.integer i1(llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0)) variadic = false>;
+    llvm.return r
+  }
+}
+"#;
+
+    let run_case = |ext: bool| -> (usize, String, String) {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(f) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let id = f.get_symbol_name(ctx);
+            let sym = id.to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.sym_to_ident.insert(sym.clone(), id);
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: f.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 0,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        for fi in st.funcs.values().map(|f| f.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fi) {
+                for op in ops(ctx, b) {
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty: st.funcs[&callee].ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let ptr = PointerType::get(ctx, 0).into();
+        let zero = mk_const(ctx, &mut st, ptr, ConstVal::Zero);
+        let ws = mk_const(
+            ctx,
+            &mut st,
+            ptr,
+            ConstVal::Sym {
+                sym: "xwrite_str".to_string(),
+                off: 0,
+            },
+        );
+        let vtty = ArrayType::get(ctx, ptr, 4).into();
+        let vt = mk_const(ctx, &mut st, vtty, ConstVal::Agg(vec![zero, zero, zero, ws]));
+        st.globals.insert(
+            "vtglob".to_string(),
+            GlobalInfo {
+                ty: vtty,
+                init: Some(vt),
+                align: st.target.ptr_bytes(),
+                mutable: false,
+                tls: false,
+                linkage: Linkage::Local,
+                used: false,
+                section: None,
+            },
+        );
+        let i8t = IntegerType::get(ctx, 8, Signedness::Signless).into();
+        for (gname, bytes) in [
+            ("templ1", vec![0xC0, 0]),
+            ("templ2", vec![0xC0, 0xC0, 0]),
+        ] {
+            let tty = ArrayType::get(ctx, i8t, bytes.len() as u64).into();
+            let t = mk_const(ctx, &mut st, tty, ConstVal::Bytes(bytes));
+            st.globals.insert(
+                gname.to_string(),
+                GlobalInfo {
+                    ty: tty,
+                    init: Some(t),
+                    align: 1,
+                    mutable: false,
+                    tls: false,
+                    linkage: Linkage::Local,
+                    used: false,
+                    section: None,
+                },
+            );
+        }
+
+        let inv_f = st.funcs["caller_invoke_pair"].op;
+        let inv_bbs = blocks(ctx, inv_f);
+        st.consts.insert(
+            inv_bbs[0].deref(ctx).get_argument(ctx, 1),
+            ConstVal::Sym {
+                sym: "vtglob".to_string(),
+                off: 0,
+            },
+        );
+        st.consts.insert(
+            inv_bbs[0].deref(ctx).get_argument(ctx, 2),
+            ConstVal::Sym {
+                sym: "templ2".to_string(),
+                off: 0,
+            },
+        );
+        st.consts.insert(
+            inv_bbs[0].deref(ctx).get_argument(ctx, 5),
+            ConstVal::Sym {
+                sym: "x4core3fmtReNtB6_7Display3fmt".to_string(),
+                off: 0,
+            },
+        );
+        let inv_call = ops(ctx, inv_bbs[0])
+            .into_iter()
+            .find(|&o| Operation::is_op::<CallOp>(o, ctx))
+            .unwrap();
+        st.invokes.insert(inv_call, (inv_bbs[1], false));
+
+        let dyn_f = st.funcs["caller_dyn_rre"].op;
+        let dyn_entry = blocks(ctx, dyn_f)[0];
+        st.consts.insert(
+            dyn_entry.deref(ctx).get_argument(ctx, 2),
+            ConstVal::Sym {
+                sym: "templ1".to_string(),
+                off: 0,
+            },
+        );
+        st.consts.insert(
+            dyn_entry.deref(ctx).get_argument(ctx, 5),
+            ConstVal::Sym {
+                sym: "x4core3fmtRReNtB7_7Display3fmt".to_string(),
+                off: 0,
+            },
+        );
+
+        let mut images = ImageCache::default();
+        let n = with_fmtfast_ext_for_test(ext, || fmtfast::run(ctx, &mut st, &mut images));
+        assert!(Dom::new(ctx, &st, inv_f).is_some(), "Dom must hold on invoke rewrite");
+        assert!(Dom::new(ctx, &st, dyn_f).is_some(), "Dom must hold on dyn-vtable rewrite");
+        (
+            n,
+            inv_f.disp(ctx).to_string(),
+            dyn_f.disp(ctx).to_string(),
+        )
+    };
+
+    let (n0, _, _) = run_case(false);
+    assert_eq!(
+        n0, 0,
+        "without PLIRON_FMTFAST_EXT, multi-piece invoke and dynamic-vtable RRe sites stay unrewritten"
+    );
+    let (n1, inv_ir, dyn_ir) = run_case(true);
+    assert_eq!(n1, 2, "with PLIRON_FMTFAST_EXT=1, both sites rewrite");
+    assert_eq!(
+        inv_ir.matches("llvm.call @xwrite_str").count(),
+        2,
+        "invoke pair must become two direct write_str invokes:\n{inv_ir}"
+    );
+    assert!(
+        !dyn_ir.contains("x4core3fmt5write") && dyn_ir.contains("llvm.call "),
+        "dynamic-vtable RRe site must become an indirect write_str call:\n{dyn_ir}"
+    );
+}
+
+

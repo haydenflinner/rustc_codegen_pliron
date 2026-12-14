@@ -38,6 +38,33 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: Wave 3 middle-end parser/serializer collapse:
+    // - `PLIRON_PHISIMP_EARLY`: simplify inlined parameter block-args ahead of
+    //   instcombine, memcpyopt, constcopy and sroa-fwd;
+    // - `PLIRON_SROA_PINE` + `PLIRON_SROA_DCEPAD`: writeback-only extent
+    //   pinning on consuming drops and unreachable pad-region pruning ahead of
+    //   SROA;
+    // - `PLIRON_SRCFWD_PHITOUCH` + `PLIRON_SRCFWD_BPSRC`: linear block-arg /
+    //   select pointer-join tracking (`nowrite`-aware) and sound capture-checked
+    //   block-param fill-copy forwarding in `memcpyopt::run_srcfwd`, paired
+    //   with single-block `[lifetime.start(s) .. lifetime.end(s)]` splicing;
+    // - `PLIRON_FMTFAST_EXT`: multi-piece `invoke` sequences (0-arg landing
+    //   pads), dynamic-vtable single-piece `write_str` dispatch (`Display::fmt`
+    //   / `&mut dyn fmt::Write`), and `<&&str as Display>::fmt` in `fmtfast`.
+    // Linux x86-64 PMU (8/8 bit-exact, zero regression on any app): `.text`
+    // -17.2 KB (4,892,685 -> 4,875,505 B; Windows exe -62 KB), `toml_roundtrip`
+    // -16.20M retired instructions (1.145x -> 1.131x insns, L1i misses 4.628x
+    // -> 3.758x; Windows 0.993x-0.998x), `serde_json` -3.35M insns (1.003x ->
+    // 0.998x vs LLVM), `syn_parse` -2.99M insns (Windows 0.982x-0.992x),
+    // `hashbrown_100k` -0.80M insns (0.829x cycles), `tiny_skia_2d` -0.65M
+    // insns (0.915x insns), 8-app geomean 0.999x cycles / 1.037x insns.
+    // `=0` disables each knob independently.
+    "PLIRON_PHISIMP_EARLY",
+    "PLIRON_SROA_PINE",
+    "PLIRON_SROA_DCEPAD",
+    "PLIRON_SRCFWD_PHITOUCH",
+    "PLIRON_SRCFWD_BPSRC",
+    "PLIRON_FMTFAST_EXT",
     // 2026-12-14: pre-SROA/post-nocap `memcpyopt::run_srcfwd` forwarding of
     // temporary fill-copies from local allocas (`PLIRON_SRCFWD_ALLOCA`,
     // including write-side stores into the temp `PLIRON_SRCFWD_WSTORE`,
