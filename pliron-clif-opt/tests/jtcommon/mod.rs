@@ -21,6 +21,17 @@ pub fn narrow_on() {
     unsafe { std::env::set_var("PLIRON_JT_NARROW", "1") };
 }
 
+/// x64's default deferred format is the four-instruction signed
+/// table-relative form; the legacy narrow encoding's tests explicitly opt
+/// back into it.
+pub fn narrow_x64_legacy_on() {
+    // SAFETY: every test in the binary sets the same values before compiling.
+    unsafe {
+        std::env::set_var("PLIRON_JT_NARROW", "1");
+        std::env::set_var("PLIRON_JT_X64_NARROW", "1");
+    }
+}
+
 /// Executable copy of one function's machine code.
 pub struct Code {
     ptr: *mut u8,

@@ -3932,3 +3932,47 @@ entries and is not in this bug class.
     y` form, where the xor/subtraction operands themselves are the compared
     values. `PLIRON_X64_CTZNZ=0` disables it. Regression:
     `pliron-clif-opt/tests/w8_x64_final.rs`.
+
+146. x64 ordered load sinking through single-use pure chains
+    (`src/machinst/lower.rs`): `get_value_as_source_or_const` no longer
+    requires the side-effecting-for-lowering producer's one direct use to be
+    literally an operand of the instruction currently being lowered. It may
+    now reach that instruction through a short chain (fuel 4) of single-use,
+    single-output, side-effect-free values. The existing guards are unchanged:
+    the producer still has one output and one direct use, no already-lowered
+    use, and its side-effect color must be adjacent to the current scan color,
+    so a load cannot move across a store/call or be duplicated. This is the
+    branchless binary-search shape `load -> icmp -> select` (and compare-fed
+    branches): the select is the current lowering instruction, not the `icmp`,
+    so the old direct-operand test kept every ordered table load materialized
+    as a separate `mov` even when the x64 `cmp` rules already accepted the
+    exact-width memory operand. regex-syntax's Unicode word search now emits
+    `cmp` directly against the table entry at each unrolled probe.
+    `PLIRON_SINKCHAIN=0` restores the direct-operand test.
+    Regression: `pliron-clif-opt/tests/w12_x64_density.rs` covers the fold,
+    a multiply-used compare, and the no-motion-across-store case.
+
+147. x64 deferred jump tables with signed table-relative entries
+    (`src/machinst/buffer.rs`, `src/isa/x64/inst/emit.rs`,
+    `src/isa/aarch64/inst/emit.rs`): the deferred-table record now has a
+    format enum. aarch64 keeps the narrow unsigned lowest-target encoding;
+    x64 defaults to signed 32-bit `target - table_start` entries, the same
+    displacement base as the stock inline table. The dispatch is therefore
+    the stock four instructions — `lea table; movslq; add; jmp` — while the
+    table bytes remain deferred out of the hot path. The previous x64 narrow
+    form used byte-granular unsigned entries (nearly always two bytes wide),
+    a width-reserved load encoding that could include NOP padding, and a
+    second `lea` for the lowest target. In regex-automata's PikeVM
+    epsilon-closure dispatch this removes the extra base `lea` and any
+    width-reservation padding.
+    In a min-of-4 interleaved Linux appbench run of the combined backend,
+    regex_search moved from 1.0764x to 1.0042x cycles and from 1.1314x to
+    1.1046x retired instructions versus LLVM, and the eight-workload cycle
+    geomean moved from 1.0500x to 1.0403x, with all checksums unchanged;
+    the jump-table half accounts for about half of regex's 2.4% retired
+    instruction reduction. `PLIRON_JT_X64_NARROW=1` restores the legacy
+    x64 narrow encoding for comparison; its width tests continue to cover
+    that opt-in form.
+    Regression: `pliron-clif-opt/tests/jt_x64_table32.rs` runs every arm of
+    the deferred signed form and checks the padding/second-base `lea` is
+    absent; `jt_narrow*.rs` covers the legacy opt-in encoding.

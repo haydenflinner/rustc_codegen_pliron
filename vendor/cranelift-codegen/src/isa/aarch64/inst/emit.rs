@@ -4165,10 +4165,12 @@ impl MachInstEmit for Inst {
                         sink.defer_jump_table(MachDeferredJumpTable {
                             targets: table_targets,
                             table_use: (table_off, LabelUse::Adr21),
-                            base_use: (base_off, LabelUse::Adr21),
-                            load_off,
-                            load_enc,
-                            scale: 4,
+                            format: MachDeferredJumpTableFormat::Narrow {
+                                base_use: (base_off, LabelUse::Adr21),
+                                load_off,
+                                load_enc,
+                                scale: 4,
+                            },
                         });
                         break 'jt;
                     }
