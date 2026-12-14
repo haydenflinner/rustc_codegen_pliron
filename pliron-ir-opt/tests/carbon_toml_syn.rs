@@ -3938,3 +3938,154 @@ builtin.module @m {{
     assert_eq!((one.cond_brs, one.loads, one.stores, one.returns, one.entry_calls), (2, 1, 1, 1, 0), "{}", one.ir);
     untouched(&s["wr"], &["lex_w", "lex_w"]);
 }
+
+/// `PLIRON_INLINE_LOOPENG_LEAF`: the single-caller rule does not merge two
+/// looping bodies of over 500 ops into a frame of over 2,500 (miniz_oxide's
+/// `compress_inner` taking its three engines). tiny-skia's lowp blend
+/// stages are `p.r = f(..); p.g = f(..); p.b = f(..); p.a = f(..)` with a
+/// closure per channel over `[u16; 16]`: lane loops and no call. The fourth
+/// closure met the guard and stayed a call that takes four vectors by
+/// reference. Under the knob a callee with no call at all is not an engine.
+#[test]
+fn inline_loopeng_leaf_exempts_a_call_free_looping_leaf_from_the_engine_guard() {
+    use pliron_ir_opt::inline::{Mode, run, with_lean_for_test, with_loopeng_leaf_for_test};
+    use pliron_ir_opt::state::CallInfo;
+
+    const I64: &str = "builtin.integer i64";
+    const I1: &str = "builtin.integer i1";
+    const FT: &str =
+        "llvm.func <builtin.integer i64(builtin.integer i64, builtin.integer i1) variadic = false>";
+    // `n` chained adds on `x`, the last one named `{p}{n-1}`.
+    let adds = |p: &str, n: usize| {
+        let mut w = format!("    {p}0 = llvm.add x, x <{{nsw=false,nuw=false}}> : {I64};\n");
+        for k in 1..n {
+            w.push_str(&format!(
+                "    {p}{k} = llvm.add {p}{}, x <{{nsw=false,nuw=false}}> : {I64};\n",
+                k - 1
+            ));
+        }
+        w
+    };
+    // `n` ops, then `tail` (a call or nothing), then a loop.
+    let looping = |name: &str, n: usize, tail: &str| {
+        format!(
+            "  llvm.func @{name}: {FT} [] {{\n  ^entry(x: {I64}, c: {I1}):\n{body}{tail}    llvm.br ^hdr()\n  ^hdr():\n    llvm.cond_br if c ^hdr() else ^exit()\n  ^exit():\n    llvm.return a{last}\n  }};\n",
+            body = adds("a", n),
+            last = n - 1,
+        )
+    };
+    let build_src = |callee_calls: bool| {
+        let leaf_tail = if callee_calls {
+            format!("    e = llvm.call @ext (x, c) : {FT};\n")
+        } else {
+            String::new()
+        };
+        let stage_tail = format!("    r = llvm.call @blend (x, c) : {FT};\n");
+        format!(
+            "\nbuiltin.module @m {{\n^block_0_0():\n  llvm.func @ext: {FT} [];\n{blend}{stage}}}\n",
+            blend = looping("blend", 600, &leaf_tail),
+            stage = looping("stage", 2200, &stage_tail).trim_end_matches(";\n").to_string() + "\n",
+        )
+    };
+
+    // Calls left in `@stage`.
+    let run_case = |knob: bool, callee_calls: bool| -> usize {
+        let ctx = &mut Context::new();
+        let ir = build_src(callee_calls);
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym.clone(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    // `@blend` is a private function with one call site.
+                    linkage: if sym == "blend" { Linkage::Local } else { Linkage::Export },
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 2,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        for fop in st.funcs.values().map(|fi| fi.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fop) {
+                for op in ops(ctx, b) {
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        let fn_ty = st.funcs[&callee_sym].ty;
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee_sym),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let mut adj = None;
+        with_lean_for_test(0, || {
+            with_loopeng_leaf_for_test(knob, || {
+                run(
+                    ctx,
+                    &mut st,
+                    Mode {
+                        small: false,
+                        small_limit: 50,
+                        hot: 1,
+                    },
+                    None,
+                    false,
+                    None,
+                    &mut adj,
+                );
+            })
+        });
+        blocks(ctx, st.funcs["stage"].op)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .filter(|&o| Operation::is_op::<CallOp>(o, ctx))
+            .count()
+    };
+
+    assert_eq!(run_case(false, false), 1, "the guard keeps a 600-op looping callee out of a 2,200-op looping caller");
+    assert_eq!(run_case(true, false), 0, "a callee with no call is leaf arithmetic, not an engine");
+    // With a call of its own the callee is what the guard is for: its one
+    // call to `@blend` stays (the count is `@stage`'s own calls).
+    assert_eq!(run_case(true, true), 1, "an engine that calls out stays out of line under the knob");
+    assert_eq!(run_case(false, true), 1);
+}

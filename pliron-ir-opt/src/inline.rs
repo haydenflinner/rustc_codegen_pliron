@@ -894,6 +894,22 @@ pub fn with_lean_fanin_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    static TEST_LOOPENG_LEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LOOPENG_LEAF` on the current thread for `f` (tests).
+pub fn with_loopeng_leaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOOPENG_LEAF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LOOPENG_LEAF.with(|c| c.replace(Some(on))));
+    f()
+}
+
 fn specref_on() -> bool {
     TEST_SPECREF
         .with(|c| c.get())
@@ -2173,6 +2189,17 @@ pub fn run(
             crate::env_get("PLIRON_INLINE_LEAN_FANIN").and_then(|s| s.parse().ok()).unwrap_or(0)
         })
     };
+    // `PLIRON_INLINE_LOOPENG_LEAF=1` (`=0` off on every target), or
+    // `PLIRON_INLINE_LOOPENG_LEAF_X64=1` on x86-64 when the first is unset:
+    // the looping-engine guard of the single-caller rule (below) leaves
+    // callees without a call alone. The `_X64` scope records where it was
+    // measured, as `PLIRON_INLINE_LEAN_X64` does.
+    let loopeng_leaf = TEST_LOOPENG_LEAF.with(|c| c.get()).unwrap_or_else(|| {
+        match crate::env_get("PLIRON_INLINE_LOOPENG_LEAF") {
+            Some(v) => v == "1",
+            None => st.target.is_x64() && crate::env_is("PLIRON_INLINE_LOOPENG_LEAF_X64", "1"),
+        }
+    });
     let lean_k: usize = if always_only {
         0
     } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
@@ -2547,9 +2574,17 @@ pub fn run(
                             // + `compress_normal`), which forces regalloc spills across
                             // unrelated loop nests. Applies only in default `once_mode == "1"`
                             // so explicit `PLIRON_INLINE_ONCE=2..5` modes keep exact semantics.
+                            // `PLIRON_INLINE_LOOPENG_LEAF`: the guard is for
+                            // engines, which call out; a callee with no call
+                            // at all is leaf arithmetic whose loops are lane
+                            // loops (tiny-skia's lowp blend closures over
+                            // `[u16; 16]`: the fourth channel's closure of
+                            // `source_over` stayed a call taking four vectors
+                            // by reference and returning one through memory).
                             && !(once_mode == "1"
                                 && ci.n > 500
                                 && size + ci.n > 2500
+                                && !(loopeng_leaf && ci.ncalls == 0)
                                 && (took_loop
                                     || !loops
                                         .get_or_insert_with(|| loop_blocks(ctx, st, caller))

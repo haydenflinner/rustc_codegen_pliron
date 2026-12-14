@@ -1634,6 +1634,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   `nn_koff_folds_the_null_test_of_a_constant_offset_of_its_recorded_base`
   (`pliron-clif-opt/tests/carbon_toml_syn.rs`, differentially checked);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 9".
+- `PLIRON_INLINE_LOOPENG_LEAF=1` (opt-in, 2026-12-14;
+  `PLIRON_INLINE_LOOPENG_LEAF_X64` the same on x86-64 when the first is
+  unset) — the single-caller rule's looping-engine guard (no two looping
+  bodies of over 500 ops merged into a frame of over 2,500: miniz_oxide's
+  `compress_inner` and its three engines) leaves a callee with no call at
+  all alone: leaf arithmetic, not an engine. tiny-skia's lowp blend
+  stages call one closure per channel over `[u16; 16]`; on Windows the
+  fourth closure of `source_over` (753 ops, lane loops, no call) met the
+  guard and stayed a call taking four vectors by reference. Windows, 31
+  trials: tiny_skia_2d 1.084x -> 0.969x LLVM (median), geomean 1.015x ->
+  1.002x. Linux x86-64: instructions identical on the 8 apps (the Linux
+  build partitions the crate differently and never met the guard there),
+  `.text` -11.3 KB, 37 symbols change, all tiny-skia pipeline stages.
+  Test `inline_loopeng_leaf_exempts_a_call_free_looping_leaf_from_the_engine_guard`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 10".
 - `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
   default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
   callee that passes the plain score and that only `fanin` would refuse:

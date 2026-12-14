@@ -1013,25 +1013,115 @@ What is left of hashbrown_100k's gap, from the listing of
   need it, the probe stride spilled to the stack, and register shuffles
   around `mul` (`rax`/`rdx`).
 
+## Wave 10: the fourth channel of a blend stage (`PLIRON_INLINE_LOOPENG_LEAF`)
+
+tiny_skia_2d was 1.08x to 1.14x LLVM's time on Windows all day and 0.90x
+on Linux, from one source. The appbench `.exe` has no symbols, so the
+comparison was made on the `libtiny_skia-*.rlib` each build leaves under
+`release/build/tiny-skia/*/out` (`llvm-objdump -d -C`, instructions and
+calls per function). Our Windows and Linux builds agree to 0.1% in total
+instructions and in every hot function but one family:
+
+| function | Windows, ours | Linux, ours | Windows, LLVM |
+|---|---|---|---|
+| `lowp::source_over` | 127 instr, 2 calls | 83, 1 | 82, 1 |
+| `lowp::source_over::{closure#3}` | 130 instr | (inlined) | (inlined) |
+
+and the same for `destination_out`, `source_out`, `xor`, `darken`,
+`source_atop`, `destination_atop`: on Windows one closure of each stage
+is a function. A lowp blend stage is
+
+```rust
+p.r = f(p.r, p.dr, p.a, p.da);  p.g = f(..);  p.b = f(..);  p.a = f(..);
+```
+
+with `f` a closure over `u16x16` (`[u16; 16]`), one instance per channel
+after monomorphization. Out of line it takes four vectors by reference
+and returns one through memory, on every pixel run.
+
+### Why it was a call
+
+`PLIRON_REMARKS` on Windows:
+
+```
+source_over <- source_over::{closure#3}
+    reject (score) n=753 calls=0 warm=0/753 cost=753 t=320 size=2436
+```
+
+A private function with one call site, which the single-caller rule
+takes whatever it scores. The rule has a guard (Wave 3) against merging
+two looping bodies of over 500 ops into a frame of over 2,500: it keeps
+miniz_oxide's `compress_inner` from absorbing its three engines. The
+closure's "loops" are sixteen-lane loops (`loopvec` turns each into one
+vector op later), the stage had already taken three closures (its size
+is 2,436 by then), and the fourth met the guard.
+
+Linux compiles the same crate and does not hit it: there the remarks
+show the closures arriving with their `u16x16` `Mul::mul` / `Add::add`
+still calls (`reject (fanin)` at that point), so they are under the 500
+ops. The two hosts partition the crate differently, and the inliner's
+order follows the partition. On Linux the knob below changes 37 symbols,
+all in tiny-skia's `lowp` (24) and `highp` (13) pipelines, none on the
+bench's path.
+
+### The rule
+
+An engine is something that calls out: `compress_normal` calls
+`record_match`, `flush_block`, the hash chain. A callee with no call at
+all (`ci.ncalls == 0`) is leaf arithmetic; its loops cannot hide a frame
+the guard cannot see. `PLIRON_INLINE_LOOPENG_LEAF=1` exempts those from
+the guard and nothing else (the big-frame guard next to it counts warm
+calls and never fired for them). `PLIRON_INLINE_LOOPENG_LEAF_X64` is the
+same knob read on x86-64 when the first is unset.
+
+Test `inline_loopeng_leaf_exempts_a_call_free_looping_leaf_from_the_engine_guard`
+(`pliron-ir-opt/tests/carbon_toml_syn.rs`): a 600-op looping private
+callee with one site in a 2,200-op looping caller stays a call without
+the knob, is inlined with it, and stays a call with it when it makes a
+call of its own.
+
+### Numbers
+
+Linux x86-64, exact instructions (M): identical on seven programs
+(syn_parse 2368.11 -> 2368.03), `.text` 3,263,911 -> 3,252,583 (-11.3
+KB: 37 functions, mostly closures that are gone). Checksums `525b168f`.
+
+Windows, 31 interleaved trials, X/LLVM:
+
+| | median, off | median, on | min, off | min, on |
+|---|---|---|---|---|
+| syn_parse | 0.968 | 0.970 | 0.976 | 0.964 |
+| serde_json | 0.951 | 0.948 | 0.991 | 0.982 |
+| toml_roundtrip | 1.015 | 1.009 | 1.020 | 1.011 |
+| regex_search | 0.992 | 0.988 | 0.995 | 1.000 |
+| flate2_deflate | 1.066 | 1.070 | 1.058 | 1.063 |
+| sha256 | 0.995 | 0.997 | 0.987 | 0.999 |
+| tiny_skia_2d | 1.084 | 0.969 | 1.105 | 0.970 |
+| hashbrown_100k | 1.059 | 1.073 | 0.980 | 1.025 |
+| geomean | 1.015 | 1.002 | 1.013 | 1.001 |
+
+tiny_skia_2d -10.6% by median, -12.2% by minimum. The other seven
+programs' code is the same in both builds apart from its address
+(hashbrown's minimum moved 4.6% the wrong way on unchanged code; its
+median and minimum have moved that much between two runs of one binary
+all day).
+
 ## Next
 
+* Windows after Wave 10: geomean 1.002x by median, 1.001x by minimum.
+  What is over 1 there: flate2_deflate 1.07x (Linux instructions 1.026x),
+  hashbrown_100k 1.03x to 1.07x, toml_roundtrip 1.01x.
 * After Wave 9, Linux: syn_parse 1.031x LLVM's instructions,
   toml_roundtrip 1.067x, hashbrown_100k 1.066x, regex_search 1.038x,
   flate2_deflate 1.026x, sha256 1.006x, serde_json 0.990x, tiny_skia_2d
   0.899x; geomean 1.014. Cycles 0.997x and wall time 0.994x in the last
   15-rep run (a loaded host). Windows: geomean 1.014x to 1.025x by median
   across the day's runs of the same code, 1.02x by minimum.
-* Windows is where the geomean is still over 1, and not in this lane's
-  two programs (syn_parse 0.96x, toml_roundtrip 1.00x to 1.01x there).
-  What holds it up: tiny_skia_2d 1.11x to 1.14x (Linux: 0.90x wall time,
-  0.90x instructions, the same source), flate2_deflate 1.07x (Linux the
-  same) and hashbrown_100k 1.04x to 1.08x (Linux 0.98x). A 25% swing
-  between two hosts on one program is not an inlining decision; the
-  first things to look at are what differs by ABI (`xmm6`-`xmm15` are
-  callee-saved on Windows and the lowp pipeline stages are vector code
-  calling each other through pointers, stack probes for frames over a
-  page, the CRT's `memcpy`). The appbench `.exe` has no symbol table, so
-  this needs the PDB or a sampling profiler on that host.
+* (Before Wave 10 this list said tiny_skia_2d's 25% swing between the
+  two hosts "is not an inlining decision" and pointed at the ABI. It was
+  an inlining decision: see Wave 10. A program that differs between
+  hosts is first compared function by function between our own two
+  builds, from the rlibs.)
 * Measured and not landed (2026-12-14, Linux exact instructions): a lean
   wrapper may make two calls instead of one (a probe knob, since
   removed): syn_parse -0.24%, the other seven identical, `.text` +4.5 KB;
