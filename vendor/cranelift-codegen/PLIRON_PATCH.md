@@ -3932,3 +3932,23 @@ entries and is not in this bug class.
     y` form, where the xor/subtraction operands themselves are the compared
     values. `PLIRON_X64_CTZNZ=0` disables it. Regression:
     `pliron-clif-opt/tests/w8_x64_final.rs`.
+
+146. x64 ordered load sinking through single-use pure chains
+    (`src/machinst/lower.rs`): `get_value_as_source_or_const` no longer
+    requires the side-effecting-for-lowering producer's one direct use to be
+    literally an operand of the instruction currently being lowered. It may
+    now reach that instruction through a short chain (fuel 4) of single-use,
+    single-output, side-effect-free values. The existing guards are unchanged:
+    the producer still has one output and one direct use, no already-lowered
+    use, and its side-effect color must be adjacent to the current scan color,
+    so a load cannot move across a store/call or be duplicated. This is the
+    branchless binary-search shape `load -> icmp -> select` (and compare-fed
+    branches): the select is the current lowering instruction, not the `icmp`,
+    so the old direct-operand test kept every ordered table load materialized
+    as a separate `mov` even when the x64 `cmp` rules already accepted the
+    exact-width memory operand. regex-syntax's Unicode word search now emits
+    `cmp` directly against the table entry at each unrolled probe.
+    `PLIRON_SINKCHAIN=0` restores the direct-operand test.
+    Regression: `pliron-clif-opt/tests/w12_x64_density.rs` covers the fold,
+    a multiply-used compare, and the no-motion-across-store case.
+

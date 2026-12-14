@@ -2248,6 +2248,69 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.get_value_as_source_or_const(val)
     }
 
+    /// PLIRON: can `val` reach the instruction currently being lowered
+    /// through a chain of single-use, non-side-effecting instructions?
+    ///
+    /// The transitive `ValueUseState` multiplicity mark is deliberately
+    /// conservative: once any downstream value is multiply-used, every
+    /// producer in its operand cone becomes `Multiple`. That is necessary
+    /// for arbitrary pure-producer forwarding, but it is stronger than the
+    /// question asked when sinking a side-effecting instruction. If the
+    /// side-effecting instruction's one direct use is an `icmp`, that
+    /// compare's one direct use is a `select` currently being lowered,
+    /// and the intervening nodes are otherwise pure, then lowering the
+    /// select emits the compare (and hence the sunk load) exactly once no
+    /// matter how often the select's own result is used afterwards.
+    ///
+    /// Walks backwards from `cur_inst` rather than forward from `val`:
+    /// use counts do not record which instruction owns the one use, so the
+    /// path is proven by operands. The small fuel bounds the cost; all
+    /// interesting backend fusion chains (load -> compare -> select/brif,
+    /// sometimes with an extend/cast in between) are shorter than this.
+    /// `PLIRON_SINKCHAIN=0` restores the original direct-operand test.
+    fn pure_single_use_chain_to_cur(&self, val: Value) -> bool {
+        static SINKCHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let chain = *SINKCHAIN
+            .get_or_init(|| std::env::var("PLIRON_SINKCHAIN").as_deref() != Ok("0"));
+        let Some(cur_inst) = self.cur_inst else {
+            return false;
+        };
+        if !chain {
+            return self.f.dfg.inst_values(cur_inst).any(|a| a == val);
+        }
+        self.pure_single_use_chain_reaches(cur_inst, val, 4)
+    }
+
+    fn pure_single_use_chain_reaches(&self, inst: Inst, val: Value, fuel: usize) -> bool {
+        for arg in self.f.dfg.inst_values(inst) {
+            if arg == val {
+                return true;
+            }
+            if fuel == 0 || self.value_direct_uses[arg] != 1 {
+                continue;
+            }
+            let ValueDef::Result(def_inst, _) = self.f.dfg.value_def(arg) else {
+                continue;
+            };
+            // Only look through single-output instructions that are pure
+            // for lowering purposes. A side-effecting intermediate would
+            // have its own motion/duplication constraints; colors handle
+            // the outermost side-effecting producer being sunk. A
+            // multi-output intermediate can be demanded by its other
+            // result even when this result is single-use, so it does not
+            // prove the chain is emitted only as part of `cur_inst`.
+            if self.num_outputs(def_inst) != 1
+                || self.side_effect_inst_entry_colors[def_inst].get() != 0
+            {
+                continue;
+            }
+            if self.pure_single_use_chain_reaches(def_inst, val, fuel - 1) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolves a `Value` definition to the source instruction it came from
     /// plus whether it's a unique-use of that instruction.
     ///
@@ -2323,16 +2386,18 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     // it is too, regardless of how often the consumer's own
                     // result is used downstream (the classic case: a load
                     // feeding a single `add`/`fadd` whose result fans out to
-                    // both backedge and exit args). The `cur_inst` test
-                    // rejects probes that reach this value through a pure
-                    // sub-pattern of an inst that does not use it (e.g.
-                    // `(store (iadd (load l) k) addr)` matching `l` while the
-                    // `iadd` still needs it for another use). The
-                    // `value_lowered_uses` test covers the converse: an
-                    // earlier-lowered inst may have legitimately materialized
-                    // this value in a register after a sub-pattern probe
-                    // rejected sinking (the producer then *must* be emitted),
-                    // so fusing now would leave that register undefined.
+                    // both backedge and exit args). The
+                    // `pure_single_use_chain_to_cur` test extends the same
+                    // reasoning through a short chain of single-use pure
+                    // instructions (`load -> icmp -> select` is the important
+                    // x64 flags shape) while still rejecting probes that reach
+                    // this value through a pure sub-pattern of an inst that
+                    // does not use it. The `value_lowered_uses` test covers
+                    // the converse: an earlier-lowered inst may have
+                    // legitimately materialized this value in a register after
+                    // a sub-pattern probe rejected sinking (the producer then
+                    // *must* be emitted), so fusing now would leave that
+                    // register undefined.
                     trace!(
                         " -> side-effecting op {} for val {}: use state {:?}",
                         src_inst, val, self.value_ir_uses[val]
@@ -2342,9 +2407,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                         && (self.value_ir_uses[val] == ValueUseState::Once
                             || (self.value_direct_uses[val] == 1
                                 && self.value_lowered_uses[val] == 0
-                                && self.cur_inst.is_some_and(|ci| {
-                                    self.f.dfg.inst_values(ci).any(|a| a == val)
-                                })))
+                                && self.pure_single_use_chain_to_cur(val)))
                         && src_entry_color.get() + 1 == self.cur_scan_entry_color.unwrap().get()
                     {
                         InputSourceInst::UniqueUse(src_inst, 0)
