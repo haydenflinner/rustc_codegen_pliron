@@ -277,4 +277,196 @@ block90(v90: i8):
     assert_eq!(br_tables, 1);
 }
 
+#[test]
+fn vrp_late_folds_taildup_dominated_range_compare_and_brif_in_one_pass() {
+    use pliron_clif_opt::pipeline::Analysis;
+
+    let clif = r#"
+function u0:0(i8) -> i64 fast {
+block0(v0: i8):
+    v1 = iconst.i8 34
+    v2 = icmp uge v0, v1
+    brif v2, block1, block3
+
+block1:
+    v3 = iconst.i8 32
+    v4 = icmp ult v0, v3
+    brif v4, block3, block2
+
+block2:
+    v5 = iconst.i64 1
+    return v5
+
+block3:
+    v6 = iconst.i64 0
+    return v6
+}
+"#;
+    // Legacy `vrp` (`fold_brif_same_pass = false`): folds `v4` to `0`, leaves `brif v4`.
+    let mut base_f = parse_functions(clif).expect("parse").remove(0);
+    assert_eq!(
+        pliron_clif_opt::vrp::run_with_opts(
+            &mut base_f,
+            &mut Analysis::default(),
+            &Default::default(),
+            false
+        ),
+        1
+    );
+    let base_brifs = base_f
+        .layout
+        .blocks()
+        .flat_map(|b| base_f.layout.block_insts(b))
+        .filter(|&i| base_f.dfg.insts[i].opcode() == Opcode::Brif)
+        .count();
+    assert_eq!(base_brifs, 2, "legacy vrp leaves same-block brif unfolded");
+
+    // `PLIRON_VRP_LATE=1` (`fold_brif_same_pass = true`): folds both `v4` and `brif v4` -> `jump block2`.
+    let mut opt_f = parse_functions(clif).expect("parse").remove(0);
+    assert_eq!(
+        pliron_clif_opt::vrp::run_with_opts(
+            &mut opt_f,
+            &mut Analysis::default(),
+            &Default::default(),
+            true
+        ),
+        2
+    );
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verifier::verify_function(&opt_f, &flags)
+        .expect("valid CLIF after vrp_late");
+    let opt_brifs = opt_f
+        .layout
+        .blocks()
+        .flat_map(|b| opt_f.layout.block_insts(b))
+        .filter(|&i| opt_f.dfg.insts[i].opcode() == Opcode::Brif)
+        .count();
+    assert_eq!(opt_brifs, 1);
+}
+
+#[test]
+fn brthread_param_threads_write_toml_value_quote_and_range_loop() {
+    use cranelift_codegen::dominator_tree::DominatorTree;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+
+    // Exact loop CFG of `toml_write::string::write_toml_value::<String>`:
+    // - `block45` (`byte == 34`, `next_q <= max_q`) enters `block49(next_q)`
+    // - `block49(q)` tests `byte >= 34` -> `block532(q)` (with `symbol_value` on untaken `== 92` arm)
+    //   -> `block533` (`brif is_quote, block40(next_i, q), block51`)
+    // - `block51` tests `byte < 32` -> `block61` (`byte == 127` -> `block40(next_i, q)`).
+    let clif = r#"
+function u0:0(i64, i64, i32) -> i64 fast {
+    gv0 = symbol colocated u1:0
+
+block0(v0: i64, v1: i64, v2: i32):
+    v3 = iconst.i64 0
+    v4 = iconst.i32 0
+    jump block40(v3, v4)
+
+block40(v10: i64, v11: i32):
+    v12 = icmp eq v10, v1
+    v90 = iconst.i64 0
+    brif v12, block43(v90, v90), block42
+
+block42:
+    v13 = iconst.i64 1
+    v14 = iadd v10, v13
+    v15 = iadd v0, v10
+    v16 = load.i8 notrap v15
+    v17 = iconst.i8 34
+    v18 = icmp eq v16, v17
+    v19 = iconst.i32 0
+    brif v18, block45, block49(v19)
+
+block45:
+    v20 = iconst.i32 1
+    v21 = iadd v11, v20
+    v22 = icmp slt v2, v21
+    v23 = symbol_value.i64 gv0
+    v24 = iconst.i64 2
+    brif v22, block43(v23, v24), block49(v21)
+
+block49(v30: i32):
+    v31 = iconst.i8 34
+    v32 = icmp uge v16, v31
+    brif v32, block532(v30), block531
+
+block532(v40: i32):
+    v41 = iconst.i64 2
+    v42 = iconst.i8 92
+    v43 = symbol_value.i64 gv0
+    v44 = icmp eq v16, v42
+    brif v44, block43(v43, v41), block533
+
+block533:
+    brif v18, block40(v14, v40), block51
+
+block531:
+    v50 = iconst.i8 12
+    v51 = icmp uge v16, v50
+    brif v51, block51, block534
+
+block534:
+    v52 = iconst.i8 8
+    v53 = icmp uge v16, v52
+    v54 = iconst.i64 2
+    v55 = symbol_value.i64 gv0
+    brif v53, block43(v55, v54), block51
+
+block51:
+    v60 = iconst.i64 0
+    v61 = iconst.i8 32
+    v62 = icmp ult v16, v61
+    brif v62, block43(v60, v60), block61
+
+block61:
+    v70 = iconst.i64 0
+    v71 = iconst.i8 127
+    v72 = icmp eq v16, v71
+    brif v72, block43(v70, v70), block40(v14, v30)
+
+block43(v80: i64, v81: i64):
+    v82 = iadd v80, v81
+    return v82
+}
+"#;
+    // Without `PLIRON_BRTHREAD_PARAM`: 0 edges thread (`block49` has a param and `block51` needs URange).
+    let mut base_f = parse_functions(clif).expect("parse").remove(0);
+    let cfg = ControlFlowGraph::with_function(&base_f);
+    let mut dt = DominatorTree::new();
+    dt.compute(&base_f, &cfg);
+    assert_eq!(
+        pliron_clif_opt::brthread::run_with_full(&mut base_f, &cfg, &dt, true, false),
+        0
+    );
+
+    // With `PLIRON_BRTHREAD_PARAM=1` (2 rounds, matching `s_brthread`):
+    // - Round 1 threads `block45 -> block40(v14, v21)`, `block533 -> block61`, `block534 -> block43` (3 edges).
+    // - Round 2 threads `block532 -> block61` (deleting `block533`!) and `block51 -> block40(v14, v30)` (2 edges).
+    let mut opt_f = parse_functions(clif).expect("parse").remove(0);
+    let mut total = 0;
+    for _ in 0..2 {
+        let cfg = ControlFlowGraph::with_function(&opt_f);
+        let mut dt = DominatorTree::new();
+        dt.compute(&opt_f, &cfg);
+        let k = pliron_clif_opt::brthread::run_with_full(&mut opt_f, &cfg, &dt, true, true);
+        if k == 0 {
+            break;
+        }
+        total += k;
+    }
+    assert_eq!(total, 5, "all 5 redundant quote/range re-test edges thread across 2 rounds");
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verifier::verify_function(&opt_f, &flags)
+        .expect("valid CLIF after brthread_param");
+    let blocks_left = opt_f.layout.blocks().count();
+    let orig_blocks = base_f.layout.blocks().count();
+    assert_eq!(
+        blocks_left,
+        orig_blocks - 1,
+        "block533 (redundant quote flag re-test) must become unreachable and be deleted"
+    );
+}
+
+
 

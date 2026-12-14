@@ -3795,15 +3795,25 @@ fn s_stepsink(p: &mut Pipe, an: &mut Analysis) -> usize {
 // Edges into a block that only re-tests a condition the edge decides —
 // see `brthread`.
 fn s_brthread(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let (cfg, dt) = an.cfg_dt(&p.clctx.func);
-    let k = crate::brthread::run(&mut p.clctx.func, cfg, dt);
-    if k > 0 {
-        an.invalidate(&p.clctx.func);
-        if p.dump {
-            p.dump("brthread");
+    let max_rounds = if pliron_cfg::env_is("PLIRON_BRTHREAD_PARAM", "1") {
+        2
+    } else {
+        1
+    };
+    let mut total = 0;
+    for _ in 0..max_rounds {
+        let (cfg, dt) = an.cfg_dt(&p.clctx.func);
+        let k = crate::brthread::run(&mut p.clctx.func, cfg, dt);
+        if k == 0 {
+            break;
         }
+        total += k;
+        an.invalidate(&p.clctx.func);
     }
-    k
+    if total > 0 && p.dump {
+        p.dump("brthread");
+    }
+    total
 }
 
 // Edges through a small merge every incoming edge decides with a constant,
@@ -5549,6 +5559,18 @@ fn s_vrp(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_vrp_late(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::vrp::run_with_opts(&mut p.clctx.func, an, p.vfacts, true);
+    if k > 0 {
+        crate::jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("vrp_late");
+        }
+    }
+    k
+}
+
 // Cold `call f(..); trap` tails of one callee share one block per
 // function (`panicstub`); members keep their argument setup and jump.
 fn s_exnconst(p: &mut Pipe, an: &mut Analysis) -> usize {
@@ -6205,6 +6227,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Select-chain folds `clifpeep` missed while the arms still sat
         // behind block params that mergechain just merged (eqbug).
         step("selchain", "", Gate::OptIn("PLIRON_SELCHAIN"), s_selchain),
+        // Post-`brchain`/`taildup2`/`mergechain` VRP sweep (`PLIRON_VRP_LATE=1`):
+        // duplicated `match` default tails (e.g. `write_toml_value`'s
+        // `byte < 0x20` under `byte >= 0x22`) only gain single dominating
+        // bounds after `taildup2`; folding both the `icmp` and its `brif`
+        // before `jtround`/`brthread`/`eqtree` lets the late threading
+        // cascade collapse the CFG.
+        step("vrp_late", "vrp", Gate::OptIn("PLIRON_VRP_LATE"), s_vrp_late).needs(shape::CONDBR),
         step(
             "jtround",
             "threaded",
@@ -6398,6 +6427,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_webmerge,
         )
         .needs(shape::MULTI | shape::BPARAM),
+        step("vrp_late2", "vrp", Gate::OptIn("PLIRON_VRP_LATE"), s_vrp_late).needs(shape::CONDBR),
         step("nfold2", "nfold2", Gate::OptIn("PLIRON_NFOLD2"), s_nfold2),
         // A compare on a join's parameter that every incoming edge decides.
         step("joincmp", "", Gate::OptIn("PLIRON_JOINCMP"), s_joincmp).needs(shape::BPARAM),

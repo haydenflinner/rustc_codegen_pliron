@@ -42,9 +42,18 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
 
 /// [`run`] with rustc's value facts (`crate::vfacts`).
 pub fn run_with(func: &mut Function, an: &mut Analysis, facts: &crate::vfacts::VFacts) -> usize {
+    run_with_opts(func, an, facts, false)
+}
+
+pub fn run_with_opts(
+    func: &mut Function,
+    an: &mut Analysis,
+    facts: &crate::vfacts::VFacts,
+    fold_brif_same_pass: bool,
+) -> usize {
     let fixes = {
         let CfgDtLa { cfg, dt, .. } = an.cfg_dt_la(func);
-        collect(func, cfg, dt, facts)
+        collect(func, cfg, dt, facts, fold_brif_same_pass)
     };
     apply(func, an, fixes)
 }
@@ -62,11 +71,12 @@ pub fn run_facts_only(func: &mut Function, an: &mut Analysis, facts: &crate::vfa
     }
     let fixes = {
         let CfgDtLa { cfg, dt, .. } = an.cfg_dt_la(func);
-        let with = collect(func, cfg, dt, facts);
+        let with = collect(func, cfg, dt, facts, false);
         if with.is_empty() {
             return 0;
         }
-        let without: rustc_hash::FxHashSet<Fix> = collect(func, cfg, dt, &Default::default()).into_iter().collect();
+        let without: rustc_hash::FxHashSet<Fix> =
+            collect(func, cfg, dt, &Default::default(), false).into_iter().collect();
         if with.iter().all(|f| without.contains(f)) {
             return 0;
         }
@@ -80,8 +90,19 @@ fn collect(
     cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
     dt: &cranelift_codegen::dominator_tree::DominatorTree,
     facts: &crate::vfacts::VFacts,
+    fold_brif_same_pass: bool,
 ) -> Vec<Fix> {
     let mut fixes: Vec<Fix> = Vec::new();
+    let mut const_vals: rustc_hash::FxHashMap<Value, i64> = Default::default();
+    let push_const = |fixes: &mut Vec<Fix>,
+                      const_vals: &mut rustc_hash::FxHashMap<Value, i64>,
+                      r: Value,
+                      k: i64| {
+        fixes.push(Fix::Const(r, k));
+        if fold_brif_same_pass {
+            const_vals.insert(func.dfg.resolve_aliases(r), k);
+        }
+    };
     let mut rs = Ranges::new(func, cfg).with_facts(facts);
     // Lazily built fact-free ranges for the `band` drop. A range narrowed
     // by rustc's `!range` load facts or by branch-edge compare facts is a
@@ -115,11 +136,11 @@ fn collect(
                         let a = rs.at(func, dt, x, b);
                         let c = rs.at(func, dt, y, b);
                         if let Some(t) = decide(cond, &a, &c) {
-                            fixes.push(Fix::Const(r, t as i64));
+                            push_const(&mut fixes, &mut const_vals, r, t as i64);
                             continue;
                         }
                         if let Some(t) = rs.implied(func, dt, cond, x, y, b) {
-                            fixes.push(Fix::Const(r, t as i64));
+                            push_const(&mut fixes, &mut const_vals, r, t as i64);
                             continue;
                         }
                         // `icmp ult (iadd a, b), a`: carry test.
@@ -132,7 +153,7 @@ fn collect(
                                 let ra = rs.at(func, dt, p, b);
                                 let rb = rs.at(func, dt, q, b);
                                 if no_carry(&ra, &rb) {
-                                    fixes.push(Fix::Const(r, 0));
+                                    push_const(&mut fixes, &mut const_vals, r, 0);
                                 }
                             }
                         }
@@ -189,7 +210,7 @@ fn collect(
                                     .len()
                                     > 1
                             {
-                                fixes.push(Fix::Const(r, t));
+                                push_const(&mut fixes, &mut const_vals, r, t);
                             }
                         }
                     }
@@ -198,8 +219,11 @@ fn collect(
                         if blocks[0].block(&func.dfg.value_lists) == blocks[1].block(&func.dfg.value_lists) {
                             continue;
                         }
-                        let r = rs.at(func, dt, c, b);
-                        if let Some(k) = r.is_const() {
+                        let k_opt = const_vals
+                            .get(&c)
+                            .copied()
+                            .or_else(|| rs.at(func, dt, c, b).is_const().map(|u| u as i64));
+                        if let Some(k) = k_opt {
                             fixes.push(Fix::Jump(inst, if k != 0 { 0 } else { 1 }));
                         }
                     }

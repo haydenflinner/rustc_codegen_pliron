@@ -53,6 +53,7 @@ enum FactKind {
     Cond(Value, bool),
     Eq(Value, u64),
     Ne(Value, u64),
+    URange(Value, u64, u64),
 }
 
 /// A fact list node; `next` links to the rest of the chain.
@@ -65,8 +66,9 @@ const NIL: u32 = u32::MAX;
 
 struct Cand {
     term: Inst,
-    cond_outside: Option<Value>,
-    cmp_outside: Option<(Value, IntCC, u64, u32)>,
+    cond: Option<Value>,
+    cmp: Option<(Value, IntCC, u64, u32)>,
+    has_escaped: bool,
 }
 
 fn mask64(v: u64, bits: u32) -> u64 {
@@ -240,14 +242,43 @@ fn pure_test_shape(func: &Function, b: Block) -> bool {
 ///   instructions whose results never escape `b` to other blocks (local `iconst`s
 ///   passed as `b`'s own outgoing branch args are rematerialized on retargeted edges),
 ///   ending in `brif` on an external condition or `icmp CC x, K` with `x` external.
+fn is_own_param(func: &Function, b: Block, v: Value) -> bool {
+    matches!(
+        func.dfg.value_def(func.dfg.resolve_aliases(v)),
+        ValueDef::Param(pb, _) if pb == b
+    )
+}
+
+fn subst_val(func: &Function, v: Value, subst: &[(Value, BlockArg)]) -> Option<Value> {
+    let rv = func.dfg.resolve_aliases(v);
+    for &(p, rep) in subst.iter().rev() {
+        if p == rv {
+            return rep.as_value().map(|av| func.dfg.resolve_aliases(av));
+        }
+    }
+    Some(rv)
+}
+
+fn subst_arg(func: &Function, v: Value, subst: &[(Value, BlockArg)]) -> BlockArg {
+    let rv = func.dfg.resolve_aliases(v);
+    for &(p, rep) in subst.iter().rev() {
+        if p == rv {
+            return rep;
+        }
+    }
+    BlockArg::Value(v)
+}
+
 fn retest(
     func: &Function,
     cfg: &ControlFlowGraph,
     b: Block,
     eq_on: bool,
+    param_on: bool,
     escaped_vals: Option<&FxHashSet<Value>>,
 ) -> Option<Cand> {
-    if !func.dfg.block_params(b).is_empty() {
+    let b_params = func.dfg.block_params(b);
+    if !b_params.is_empty() && !(eq_on && param_on) {
         return None;
     }
     let t = func.layout.last_inst(b)?;
@@ -264,11 +295,18 @@ fn retest(
         }
         return Some(Cand {
             term: t,
-            cond_outside: Some(c),
-            cmp_outside: None,
+            cond: Some(c),
+            cmp: None,
+            has_escaped: false,
         });
     }
     let escaped = escaped_vals?;
+    let mut has_escaped = b_params
+        .iter()
+        .any(|&p| escaped.contains(&p) || escaped.contains(&func.dfg.resolve_aliases(p)));
+    if has_escaped && !param_on {
+        return None;
+    }
     let mut count = 0usize;
     for i in func.layout.block_insts(b) {
         count += 1;
@@ -278,32 +316,42 @@ fn retest(
         if i == t {
             continue;
         }
-        if !matches!(func.dfg.insts[i].opcode(), Opcode::Iconst | Opcode::Icmp) {
+        let op = func.dfg.insts[i].opcode();
+        let pure_ok = matches!(op, Opcode::Iconst | Opcode::Icmp)
+            || (param_on && matches!(op, Opcode::SymbolValue | Opcode::FuncAddr));
+        if !pure_ok {
             return None;
         }
         for &r in func.dfg.inst_results(i) {
-            if escaped.contains(&func.dfg.resolve_aliases(r)) {
+            if escaped.contains(&r) || escaped.contains(&func.dfg.resolve_aliases(r)) {
+                if !param_on {
+                    return None;
+                }
+                has_escaped = true;
+            }
+        }
+    }
+    if !param_on {
+        for bc in &blocks {
+            if !bc.args(&func.dfg.value_lists).all(|a| {
+                matches!(a, BlockArg::Value(v)
+                    if defined_outside(func, b, v) || any_iconst_imm(func, v).is_some())
+            }) {
                 return None;
             }
         }
     }
-    for bc in &blocks {
-        if !bc.args(&func.dfg.value_lists).all(|a| {
-            matches!(a, BlockArg::Value(v) if defined_outside(func, b, v) || any_iconst_imm(func, v).is_some())
-        }) {
-            return None;
-        }
-    }
-    let cond_outside = defined_outside(func, b, c).then_some(c);
-    let cmp_outside =
-        parse_icmp_const(func, Some(cfg), c).filter(|&(x, _, _, _)| defined_outside(func, b, x));
-    if cond_outside.is_none() && cmp_outside.is_none() {
+    let cond = (defined_outside(func, b, c) || (param_on && is_own_param(func, b, c))).then_some(c);
+    let cmp = parse_icmp_const(func, Some(cfg), c)
+        .filter(|&(x, _, _, _)| defined_outside(func, b, x) || (param_on && is_own_param(func, b, x)));
+    if cond.is_none() && cmp.is_none() {
         return None;
     }
     Some(Cand {
         term: t,
-        cond_outside,
-        cmp_outside,
+        cond,
+        cmp,
+        has_escaped,
     })
 }
 
@@ -313,6 +361,7 @@ fn push_edge_facts(
     arg: Value,
     taken: bool,
     eq_on: bool,
+    param_on: bool,
     mut push: impl FnMut(FactKind),
 ) {
     let c = func.dfg.resolve_aliases(arg);
@@ -320,68 +369,116 @@ fn push_edge_facts(
     if !eq_on {
         return;
     }
-    let Some((x, cc, k, _w)) = parse_icmp_const(func, Some(cfg), c) else {
+    let Some((x, cc, k, w)) = parse_icmp_const(func, Some(cfg), c) else {
         return;
     };
+    let k = mask64(k, w);
+    let umax = mask64(u64::MAX, w);
     let eff = if taken { cc } else { cc.complement() };
     match eff {
         IntCC::Equal => push(FactKind::Eq(x, k)),
-        IntCC::NotEqual => push(FactKind::Ne(x, k)),
+        IntCC::NotEqual => {
+            push(FactKind::Ne(x, k));
+            if param_on && umax > 0 {
+                if k == 0 {
+                    push(FactKind::URange(x, 1, umax));
+                } else if k == umax {
+                    push(FactKind::URange(x, 0, umax - 1));
+                }
+            }
+        }
         IntCC::UnsignedLessThanOrEqual if k == 0 => push(FactKind::Eq(x, 0)),
         IntCC::UnsignedLessThan if k == 1 => push(FactKind::Eq(x, 0)),
+        IntCC::UnsignedLessThan if param_on && k > 0 => push(FactKind::URange(x, 0, k - 1)),
+        IntCC::UnsignedLessThanOrEqual if param_on => push(FactKind::URange(x, 0, k)),
+        IntCC::UnsignedGreaterThanOrEqual if param_on => push(FactKind::URange(x, k, umax)),
+        IntCC::UnsignedGreaterThan if param_on && k < umax => {
+            push(FactKind::URange(x, k + 1, umax));
+        }
+        IntCC::SignedGreaterThanOrEqual if param_on && w >= 1 && sext64(k, w) >= 0 => {
+            let sign_bit = 1u64 << (w - 1);
+            push(FactKind::URange(x, k, sign_bit - 1));
+        }
+        IntCC::SignedGreaterThan
+            if param_on
+                && w >= 1
+                && sext64(k, w) >= -1
+                && sext64(k, w) < sext64((1u64 << (w - 1)) - 1, w) =>
+        {
+            let sign_bit = 1u64 << (w - 1);
+            push(FactKind::URange(x, mask64(k.wrapping_add(1), w), sign_bit - 1));
+        }
+        IntCC::SignedLessThan
+            if param_on
+                && w >= 1
+                && sext64(k, w) <= 0
+                && sext64(k, w) > sext64(1u64 << (w - 1), w) =>
+        {
+            let sign_bit = 1u64 << (w - 1);
+            push(FactKind::URange(x, sign_bit, mask64(k.wrapping_sub(1), w)));
+        }
+        IntCC::SignedLessThanOrEqual if param_on && w >= 1 && sext64(k, w) < 0 => {
+            let sign_bit = 1u64 << (w - 1);
+            push(FactKind::URange(x, sign_bit, k));
+        }
         _ => {}
     }
 }
 
-fn decide_cand(cand: &Cand, extra: &[FactKind], facts: &[Fact], at: u32, eq_on: bool) -> Option<bool> {
-    if let Some(c) = cand.cond_outside {
-        for fk in extra.iter().rev() {
-            if let FactKind::Cond(c2, val) = *fk
-                && c2 == c
-            {
-                return Some(val);
-            }
-        }
-        let mut cur = at;
-        let mut n = 0;
-        while cur != NIL && n < MAX_WALK {
-            let f = facts[cur as usize];
-            if let FactKind::Cond(c2, val) = f.kind
-                && c2 == c
-            {
-                return Some(val);
-            }
-            cur = f.next;
-            n += 1;
-        }
-    }
-    if !eq_on {
+fn decide_from_urange(lo: u64, hi: u64, cc: IntCC, k: u64, w: u32) -> Option<bool> {
+    if lo > hi {
         return None;
     }
-    let (x, cc, k, w) = cand.cmp_outside?;
-    for fk in extra.iter().rev() {
-        match *fk {
-            FactKind::Eq(x2, k_known) if x2 == x => return Some(eval_icmp(cc, k_known, k, w)),
-            FactKind::Ne(x2, k_ne)
-                if x2 == x && k_ne == k && matches!(cc, IntCC::Equal | IntCC::NotEqual) =>
-            {
-                return Some(cc == IntCC::NotEqual);
+    let kt = mask64(k, w);
+    if lo == hi {
+        return Some(eval_icmp(cc, lo, kt, w));
+    }
+    match cc {
+        IntCC::Equal => (kt < lo || kt > hi).then_some(false),
+        IntCC::NotEqual => (kt < lo || kt > hi).then_some(true),
+        IntCC::UnsignedLessThan
+        | IntCC::UnsignedLessThanOrEqual
+        | IntCC::UnsignedGreaterThan
+        | IntCC::UnsignedGreaterThanOrEqual => {
+            let a = eval_icmp(cc, lo, kt, w);
+            let b = eval_icmp(cc, hi, kt, w);
+            (a == b).then_some(a)
+        }
+        IntCC::SignedLessThan
+        | IntCC::SignedLessThanOrEqual
+        | IntCC::SignedGreaterThan
+        | IntCC::SignedGreaterThanOrEqual
+            if w >= 1 =>
+        {
+            let sign_bit = 1u64 << (w - 1);
+            if ((lo ^ hi) & sign_bit) == 0 {
+                let a = eval_icmp(cc, lo, kt, w);
+                let b = eval_icmp(cc, hi, kt, w);
+                (a == b).then_some(a)
+            } else {
+                None
             }
-            _ => {}
+        }
+        _ => None,
+    }
+}
+
+fn lookup_cond_fact(c: Value, extra: &[FactKind], facts: &[Fact], at: u32) -> Option<bool> {
+    for fk in extra.iter().rev() {
+        if let FactKind::Cond(c2, val) = *fk
+            && c2 == c
+        {
+            return Some(val);
         }
     }
     let mut cur = at;
     let mut n = 0;
     while cur != NIL && n < MAX_WALK {
         let f = facts[cur as usize];
-        match f.kind {
-            FactKind::Eq(x2, k_known) if x2 == x => return Some(eval_icmp(cc, k_known, k, w)),
-            FactKind::Ne(x2, k_ne)
-                if x2 == x && k_ne == k && matches!(cc, IntCC::Equal | IntCC::NotEqual) =>
-            {
-                return Some(cc == IntCC::NotEqual);
-            }
-            _ => {}
+        if let FactKind::Cond(c2, val) = f.kind
+            && c2 == c
+        {
+            return Some(val);
         }
         cur = f.next;
         n += 1;
@@ -389,12 +486,137 @@ fn decide_cand(cand: &Cand, extra: &[FactKind], facts: &[Fact], at: u32, eq_on: 
     None
 }
 
+fn lookup_cmp_fact(
+    x: Value,
+    cc: IntCC,
+    k: u64,
+    w: u32,
+    extra: &[FactKind],
+    facts: &[Fact],
+    at: u32,
+    param_on: bool,
+) -> Option<bool> {
+    let kt = mask64(k, w);
+    let mut lo = 0u64;
+    let mut hi = mask64(u64::MAX, w);
+    let mut has_range = false;
+    let mut ne_buf = [0u64; 4];
+    let mut ne_len = 0usize;
+
+    let mut observe = |fk: FactKind| -> Option<bool> {
+        match fk {
+            FactKind::Eq(x2, k_known) if x2 == x => {
+                return Some(eval_icmp(cc, k_known, kt, w));
+            }
+            FactKind::Ne(x2, k_ne) if x2 == x => {
+                let k_ne = mask64(k_ne, w);
+                if k_ne == kt && matches!(cc, IntCC::Equal | IntCC::NotEqual) {
+                    return Some(cc == IntCC::NotEqual);
+                }
+                if param_on && ne_len < ne_buf.len() {
+                    ne_buf[ne_len] = k_ne;
+                    ne_len += 1;
+                }
+            }
+            FactKind::URange(x2, l2, h2) if param_on && x2 == x => {
+                lo = lo.max(l2);
+                hi = hi.min(h2);
+                has_range = true;
+            }
+            _ => {}
+        }
+        None
+    };
+
+    for &fk in extra.iter().rev() {
+        if let Some(res) = observe(fk) {
+            return Some(res);
+        }
+    }
+    let mut cur = at;
+    let mut n = 0;
+    while cur != NIL && n < MAX_WALK {
+        let f = facts[cur as usize];
+        if let Some(res) = observe(f.kind) {
+            return Some(res);
+        }
+        cur = f.next;
+        n += 1;
+    }
+    if param_on && has_range && lo <= hi {
+        if ne_len > 0 {
+            loop {
+                let mut trimmed = false;
+                for &kn in &ne_buf[..ne_len] {
+                    if kn == lo && lo < hi {
+                        lo += 1;
+                        trimmed = true;
+                    }
+                    if kn == hi && lo < hi {
+                        hi -= 1;
+                        trimmed = true;
+                    }
+                }
+                if !trimmed {
+                    break;
+                }
+            }
+        }
+        return decide_from_urange(lo, hi, cc, kt, w);
+    }
+    None
+}
+
+fn decide_cand(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    cand: &Cand,
+    subst: &[(Value, BlockArg)],
+    extra: &[FactKind],
+    facts: &[Fact],
+    at: u32,
+    eq_on: bool,
+    param_on: bool,
+) -> Option<bool> {
+    if let Some(c) = cand.cond
+        && let Some(ce) = subst_val(func, c, subst)
+    {
+        if param_on
+            && ce != func.dfg.resolve_aliases(c)
+            && let Some(k_act) = const64(func, Some(cfg), ce)
+        {
+            return Some(k_act != 0);
+        }
+        if let Some(v) = lookup_cond_fact(ce, extra, facts, at) {
+            return Some(v);
+        }
+    }
+    if !eq_on {
+        return None;
+    }
+    if let Some((x, cc, k, w)) = cand.cmp
+        && let Some(xe) = subst_val(func, x, subst)
+    {
+        if param_on
+            && xe != func.dfg.resolve_aliases(x)
+            && let Some(k_act) = const64(func, Some(cfg), xe)
+        {
+            return Some(eval_icmp(cc, k_act, k, w));
+        }
+        if let Some(v) = lookup_cmp_fact(xe, cc, k, w, extra, facts, at, param_on) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 pub fn run(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree) -> usize {
-    run_with_opts(
+    run_with_full(
         func,
         cfg,
         dt,
         pliron_cfg::env_is("PLIRON_BRTHREAD_EQ", "1"),
+        pliron_cfg::env_is("PLIRON_BRTHREAD_PARAM", "1"),
     )
 }
 
@@ -403,6 +625,16 @@ pub fn run_with_opts(
     cfg: &ControlFlowGraph,
     dt: &DominatorTree,
     eq_on: bool,
+) -> usize {
+    run_with_full(func, cfg, dt, eq_on, false)
+}
+
+pub fn run_with_full(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    eq_on: bool,
+    param_on: bool,
 ) -> usize {
     // GVN/LCSE shares `c = icmp CC x, K` across duplicate-constant blocks in a
     // daisy chain (`block11` defines `v55 = icmp eq len, 5`; `block23` does
@@ -453,22 +685,14 @@ pub fn run_with_opts(
             for i in func.layout.block_insts(b) {
                 for v in func.dfg.inst_values(i) {
                     let rv = func.dfg.resolve_aliases(v);
-                    if let Some(di) = func.dfg.value_def(rv).inst()
-                        && func.layout.inst_block(di) != Some(b)
-                    {
-                        esc.insert(rv);
-                    }
-                }
-                for bc in func.dfg.insts[i]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                {
-                    for a in bc.args(&func.dfg.value_lists) {
-                        if let BlockArg::Value(v) = a {
-                            let rv = func.dfg.resolve_aliases(v);
-                            if any_iconst_imm(func, rv).is_none() {
-                                esc.insert(rv);
-                            }
+                    match func.dfg.value_def(rv) {
+                        ValueDef::Result(di, _) if func.layout.inst_block(di) != Some(b) => {
+                            esc.insert(rv);
                         }
+                        ValueDef::Param(pb, _) if pb != b => {
+                            esc.insert(rv);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -479,7 +703,7 @@ pub fn run_with_opts(
     // Candidates first: nothing to do in most functions.
     let mut cands: FxHashMap<Block, Cand> = FxHashMap::default();
     for b in func.layout.blocks() {
-        if let Some(r) = retest(func, cfg, b, eq_on, escaped_vals.as_ref()) {
+        if let Some(r) = retest(func, cfg, b, eq_on, param_on, escaped_vals.as_ref()) {
             cands.insert(b, r);
         }
     }
@@ -503,7 +727,7 @@ pub fn run_with_opts(
                 blocks[1].block(&func.dfg.value_lists),
             );
             if t != f {
-                push_edge_facts(func, cfg, arg, t == b, eq_on, |kind| {
+                push_edge_facts(func, cfg, arg, t == b, eq_on, param_on, |kind| {
                     facts.push(Fact { kind, next: h });
                     h = (facts.len() - 1) as u32;
                 });
@@ -527,44 +751,108 @@ pub fn run_with_opts(
         for d in 0..nd {
             let bc = func.dfg.insts[term]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)[d];
-            let mut tgt = bc.block(&func.dfg.value_lists);
-            if !cands.contains_key(&tgt) {
+            let orig_tgt = bc.block(&func.dfg.value_lists);
+            if !cands.contains_key(&orig_tgt) {
                 continue;
+            }
+            let orig_args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+            let mut tgt = orig_tgt;
+            let mut cur_args: Vec<BlockArg> = orig_args.clone();
+            let mut subst: Vec<(Value, BlockArg)> = Vec::new();
+            if param_on && cur_args.len() == func.dfg.block_params(tgt).len() {
+                for (&bp, &ba) in func.dfg.block_params(tgt).iter().zip(&cur_args) {
+                    subst.push((func.dfg.resolve_aliases(bp), ba));
+                }
             }
             // Facts gathered along the hops (on top of `at`).
             let mut extra: Vec<FactKind> = Vec::new();
             if let Some(arg) = own_brif {
-                push_edge_facts(func, cfg, arg, d == 0, eq_on, |fk| extra.push(fk));
+                push_edge_facts(func, cfg, arg, d == 0, eq_on, param_on, |fk| extra.push(fk));
             }
             let mut visited: Vec<Block> = vec![p];
-            let mut args: Option<Vec<BlockArg>> = None;
+            let mut escaped_hops: Vec<Block> = Vec::new();
+            let mut best: Option<(Block, Vec<BlockArg>)> = None;
             let mut hops = 0;
             while let Some(cand) = cands.get(&tgt) {
-                if hops >= max_hops || visited.contains(&tgt) {
+                if hops >= max_hops
+                    || visited.contains(&tgt)
+                    || cur_args.len() != func.dfg.block_params(tgt).len()
+                {
                     break;
                 }
-                let Some(v) = decide_cand(cand, &extra, &facts, at, eq_on) else {
+                if param_on
+                    && (!func.dfg.block_params(tgt).is_empty() || cand.has_escaped)
+                    && dt.block_dominates(tgt, p)
+                {
+                    break;
+                }
+                let Some(v) = decide_cand(
+                    func, cfg, cand, &subst, &extra, &facts, at, eq_on, param_on,
+                ) else {
                     break;
                 };
-                visited.push(tgt);
                 let InstructionData::Brif { arg, blocks: tb, .. } = func.dfg.insts[cand.term] else {
                     unreachable!()
                 };
                 let next = tb[if v { 0 } else { 1 }];
-                tgt = next.block(&func.dfg.value_lists);
-                args = Some(next.args(&func.dfg.value_lists).collect());
-                push_edge_facts(func, cfg, arg, v, eq_on, |fk| extra.push(fk));
+                let ok_arm = next.args(&func.dfg.value_lists).all(|a| {
+                    matches!(a, BlockArg::Value(av) if {
+                        let rv = func.dfg.resolve_aliases(av);
+                        defined_outside(func, tgt, rv)
+                            || any_iconst_imm(func, rv).is_some()
+                            || (param_on && is_own_param(func, tgt, rv))
+                    })
+                });
+                if !ok_arm {
+                    break;
+                }
+                if cand.has_escaped {
+                    escaped_hops.push(tgt);
+                }
+                visited.push(tgt);
+                if param_on
+                    && let Some(arg_eff) = subst_val(func, arg, &subst)
+                    && arg_eff != func.dfg.resolve_aliases(arg)
+                {
+                    push_edge_facts(func, cfg, arg_eff, v, eq_on, param_on, |fk| extra.push(fk));
+                }
+                push_edge_facts(func, cfg, arg, v, eq_on, param_on, |fk| extra.push(fk));
+                let next_tgt = next.block(&func.dfg.value_lists);
+                let next_args: Vec<BlockArg> = next
+                    .args(&func.dfg.value_lists)
+                    .map(|a| match a {
+                        BlockArg::Value(av) if param_on => subst_arg(func, av, &subst),
+                        _ => a,
+                    })
+                    .collect();
+                tgt = next_tgt;
+                cur_args = next_args;
                 hops += 1;
+                if param_on
+                    && cands.contains_key(&tgt)
+                    && cur_args.len() == func.dfg.block_params(tgt).len()
+                {
+                    for (&bp, &ba) in func.dfg.block_params(tgt).iter().zip(&cur_args) {
+                        subst.push((func.dfg.resolve_aliases(bp), ba));
+                    }
+                }
+                let esc_ok = escaped_hops
+                    .iter()
+                    .all(|&bj| tgt != bj && dt.block_dominates(tgt, bj));
+                if esc_ok
+                    && !(tgt == orig_tgt && cur_args == orig_args)
+                    && cur_args.iter().all(|a| {
+                        matches!(a, BlockArg::Value(val)
+                            if val_dominates_inst(func, dt, *val, term)
+                                || (eq_on && any_iconst_imm(func, *val).is_some()))
+                    })
+                {
+                    best = Some((tgt, cur_args.clone()));
+                }
             }
-            if hops == 0 {
+            let Some((best_tgt, raw_args)) = best else {
                 continue;
-            }
-            let raw_args = args.unwrap_or_default();
-            if !raw_args.iter().all(|a| {
-                matches!(a, BlockArg::Value(v) if val_dominates_inst(func, dt, *v, term) || (eq_on && any_iconst_imm(func, *v).is_some()))
-            }) {
-                continue;
-            }
+            };
             if !pliron_cfg::bisect("brthread") {
                 continue;
             }
@@ -585,7 +873,8 @@ pub fn run_with_opts(
                 }
             }
             let dfg = &mut func.dfg;
-            let nb = cranelift_codegen::ir::BlockCall::new(tgt, final_args, &mut dfg.value_lists);
+            let nb =
+                cranelift_codegen::ir::BlockCall::new(best_tgt, final_args, &mut dfg.value_lists);
             dfg.insts[term].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[d] = nb;
             n += 1;
         }
