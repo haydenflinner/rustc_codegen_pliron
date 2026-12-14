@@ -14,6 +14,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
+use std::sync::Mutex;
 
 fn asm(clif: &str, loopft: &str, place: &str) -> String {
     unsafe {
@@ -68,6 +69,12 @@ block2(v38: i64):
     return v38
 }";
 
+// `asm` sets process-global placement knobs, and the two tests in this
+// binary run concurrently by default. Serialize each complete on/off pair:
+// the oracle is about placement, not about which test won an environment
+// race halfway through a compile.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 /// Position of the leaf's `movl %ecx, %eax` (the `uextend`) versus
 /// the loop's self-call in the emitted text. LOOPFT=1 puts the call
 /// first; LOOPFT=0 puts the leaf first.
@@ -94,11 +101,13 @@ fn check(on: &str, off: &str) {
 #[cfg_attr(all(target_arch = "x86_64", target_os = "linux"), ignore)]
 #[test]
 fn loop_arm_fallthrough_bchain() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     check(&asm(FIB, "1", "0"), &asm(FIB, "0", "0"));
 }
 
 #[cfg_attr(all(target_arch = "x86_64", target_os = "linux"), ignore)]
 #[test]
 fn loop_arm_fallthrough_place() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     check(&asm(FIB, "1", "1"), &asm(FIB, "0", "1"));
 }
