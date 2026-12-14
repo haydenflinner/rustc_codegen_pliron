@@ -237,6 +237,10 @@ impl Context {
             isa.triple().architecture,
             target_lexicon::Architecture::X86_64
         ));
+        if opt_level != OptLevel::None {
+            self.latch_eq_shift();
+            self.guard_hoist();
+        }
 
         // PLIRON: rematerializable-address sinking (see below). Runs
         // after the egraph for the same reason: elaboration hoists a
@@ -259,6 +263,19 @@ impl Context {
             }
             self.pliron_constsink();
         } else if matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64) {
+            static X64_CONST_EDGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if opt_level != OptLevel::None
+                && *X64_CONST_EDGE
+                    .get_or_init(|| std::env::var("PLIRON_X64_CONST_EDGE").as_deref() == Ok("1"))
+            {
+                static X64_EXIT_CONST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *X64_EXIT_CONST
+                    .get_or_init(|| std::env::var("PLIRON_X64_EXIT_CONST").as_deref() == Ok("1"))
+                {
+                    self.exit_const_sink();
+                }
+                self.edge_const_sink();
+            }
             // PLIRON: shrink-splitting is architecture-neutral. x86-64 has
             // the backend `pliron_frame_free` hook it needs, but Windows SEH
             // `UNWIND_INFO` requires a single linear `[0..SizeOfProlog)`
@@ -559,6 +576,639 @@ impl Context {
                     i = ri;
                     break 'cand;
                 }
+            }
+        }
+    }
+
+    /// PLIRON (`PLIRON_LATCH_EQ_SHIFT`, default on, `=0` off): when a block
+    /// computes `v_next = iadd(x, K)` (or `isub(x, K)`) and also compares
+    /// `icmp eq/ne(x, C)`, and those two instructions are `x`'s ONLY uses in
+    /// the entire function, rewrite the equality compare to `icmp eq/ne(v_next,
+    /// C ± K)`. Modulo `2^W` addition by a constant is a bijection so `Equal`
+    /// and `NotEqual` are bit-exact, while `x` now dies at `v_next` — enabling
+    /// in-place two-address `add`/`sub`, eliminating backedge register copies
+    /// (`miniz_oxide` `compress_inner` 3-probe latch), and fusing `C ± K == 0`
+    /// countdowns into flag-setting `sub + jnz`.
+    fn latch_eq_shift(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::condcodes::IntCC;
+        use crate::ir::{Block, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef};
+        use crate::FxHashMap;
+        use cranelift_entity::SecondaryMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_LATCH_EQ_SHIFT").as_deref() != Ok("0")) {
+            return;
+        }
+        if self.func.layout.num_blocks() == 0 {
+            return;
+        }
+        self.compute_cfg();
+        self.compute_domtree();
+        self.compute_loop_analysis();
+
+        let mut reducible_loop: SecondaryMap<crate::loop_analysis::Loop, bool> =
+            SecondaryMap::with_default(true);
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            let mut opt_lp = self.loop_analysis.innermost_loop(b);
+            while let Some(lp) = opt_lp {
+                let h = self.loop_analysis.loop_header(lp);
+                if b != h && !self.domtree.block_dominates(h, b) {
+                    reducible_loop[lp] = false;
+                }
+                opt_lp = self.loop_analysis.loop_parent(lp);
+            }
+        }
+
+        let mut global_uses: SecondaryMap<Value, u8> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+        let mut use_blocks: SecondaryMap<Value, smallvec::SmallVec<[Block; 4]>> =
+            SecondaryMap::with_capacity(self.func.dfg.num_values());
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            for i in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(i) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    global_uses[v] = global_uses[v].saturating_add(1).min(9);
+                    if global_uses[v] <= 8 && !use_blocks[v].contains(&b) {
+                        use_blocks[v].push(b);
+                    }
+                }
+            }
+        }
+
+        let iconst_bits = |f: &crate::ir::Function, v: Value| -> Option<(Inst, u64)> {
+            let v = f.dfg.resolve_aliases(v);
+            let di = f.dfg.value_def(v).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some((di, imm.bits() as u64)),
+                _ => None,
+            }
+        };
+
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        for b in blocks {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            let insts: Vec<Inst> = self.func.layout.block_insts(b).collect();
+            if insts.len() < 2 {
+                continue;
+            }
+            let mut block_uses: FxHashMap<Value, u8> = FxHashMap::default();
+            for &inst in &insts {
+                for v in self.func.dfg.inst_values(inst) {
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    let e = block_uses.entry(rv).or_insert(0);
+                    *e = e.saturating_add(1).min(3);
+                }
+            }
+            let term = *insts.last().unwrap();
+            let mut succs: smallvec::SmallVec<[Block; 4]> = smallvec::SmallVec::new();
+            for bc in self.func.dfg.insts[term]
+                .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
+            {
+                let tb = bc.block(&self.func.dfg.value_lists);
+                if !succs.contains(&tb) {
+                    succs.push(tb);
+                }
+            }
+
+            let dead_on_exit = |f: &crate::ir::Function,
+                                dt: &crate::dominator_tree::DominatorTree,
+                                la: &crate::loop_analysis::LoopAnalysis,
+                                bus: &FxHashMap<Value, u8>,
+                                x: Value|
+             -> bool {
+                if bus.get(&x).copied() != Some(2) || global_uses[x] > 8 {
+                    return false;
+                }
+                if global_uses[x] == 2 || succs.is_empty() {
+                    return true;
+                }
+                let db = match f.dfg.value_def(x) {
+                    ValueDef::Param(pb, _) => pb,
+                    ValueDef::Result(di, _) => match f.layout.inst_block(di) {
+                        Some(pb) => pb,
+                        None => return false,
+                    },
+                    ValueDef::Union(..) => return false,
+                };
+                for &ub in &use_blocks[x] {
+                    if ub == b {
+                        continue;
+                    }
+                    for &s in &succs {
+                        if s == db || !dt.block_dominates(db, s) {
+                            continue;
+                        }
+                        let mut separated = false;
+                        let mut opt_lp = la.innermost_loop(db);
+                        while let Some(lp) = opt_lp {
+                            if reducible_loop[lp]
+                                && la.is_in_loop(ub, lp)
+                                && !la.is_in_loop(s, lp)
+                            {
+                                separated = true;
+                                break;
+                            }
+                            opt_lp = la.loop_parent(lp);
+                        }
+                        if !separated {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+
+            let mut cmps_by_x: FxHashMap<Value, (Inst, usize, IntCC, u64)> = FxHashMap::default();
+            for (idx, &inst) in insts.iter().enumerate() {
+                let InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond: cc @ (IntCC::Equal | IntCC::NotEqual),
+                    args: [ca, cb],
+                } = self.func.dfg.insts[inst]
+                else {
+                    continue;
+                };
+                let ra = self.func.dfg.resolve_aliases(ca);
+                let rb = self.func.dfg.resolve_aliases(cb);
+                if ra == rb {
+                    continue;
+                }
+                if dead_on_exit(
+                    &self.func,
+                    &self.domtree,
+                    &self.loop_analysis,
+                    &block_uses,
+                    ra,
+                ) && let Some((_, c_bits)) = iconst_bits(&self.func, rb)
+                {
+                    cmps_by_x.entry(ra).or_insert((inst, idx, cc, c_bits));
+                } else if dead_on_exit(
+                    &self.func,
+                    &self.domtree,
+                    &self.loop_analysis,
+                    &block_uses,
+                    rb,
+                ) && let Some((_, c_bits)) = iconst_bits(&self.func, ra)
+                {
+                    cmps_by_x.entry(rb).or_insert((inst, idx, cc, c_bits));
+                }
+            }
+            if cmps_by_x.is_empty() {
+                continue;
+            }
+
+            let pos_map: FxHashMap<Inst, usize> =
+                insts.iter().copied().enumerate().map(|(i, inst)| (inst, i)).collect();
+
+            for (next_idx, &next_inst) in insts.iter().enumerate() {
+                if self.func.dfg.inst_results(next_inst).len() != 1 {
+                    continue;
+                }
+                let InstructionData::Binary {
+                    opcode: op @ (Opcode::Iadd | Opcode::Isub),
+                    args: [na, nb],
+                } = self.func.dfg.insts[next_inst]
+                else {
+                    continue;
+                };
+                let rna = self.func.dfg.resolve_aliases(na);
+                let rnb = self.func.dfg.resolve_aliases(nb);
+                if rna == rnb {
+                    continue;
+                }
+                let Some((x, k_inst, k_bits, is_sub)) = (if cmps_by_x.contains_key(&rna)
+                    && block_uses.get(&rna).copied() == Some(2)
+                    && let Some((ki, kb)) = iconst_bits(&self.func, rnb)
+                {
+                    Some((rna, ki, kb, op == Opcode::Isub))
+                } else if op == Opcode::Iadd
+                    && cmps_by_x.contains_key(&rnb)
+                    && block_uses.get(&rnb).copied() == Some(2)
+                    && let Some((ki, kb)) = iconst_bits(&self.func, rna)
+                {
+                    Some((rnb, ki, kb, false))
+                } else {
+                    None
+                }) else {
+                    continue;
+                };
+
+                let ty = self.func.dfg.value_type(x);
+                if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                    continue;
+                }
+                let mask = if ty.bits() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ty.bits()) - 1
+                };
+                if (k_bits & mask) == 0 {
+                    continue;
+                }
+                let Some(&(cmp_inst, cmp_idx, cc, c_bits)) = cmps_by_x.get(&x) else {
+                    continue;
+                };
+                if cmp_inst == next_inst {
+                    continue;
+                }
+                let v_next = self.func.dfg.first_result(next_inst);
+                if cmp_idx < next_idx {
+                    if let Some(&k_pos) = pos_map.get(&k_inst)
+                        && k_pos > cmp_idx
+                    {
+                        self.func.layout.remove_inst(k_inst);
+                        self.func.layout.insert_inst(k_inst, cmp_inst);
+                    }
+                    self.func.layout.remove_inst(next_inst);
+                    self.func.layout.insert_inst(next_inst, cmp_inst);
+                }
+                let new_c = if is_sub {
+                    c_bits.wrapping_sub(k_bits) & mask
+                } else {
+                    c_bits.wrapping_add(k_bits) & mask
+                };
+                let v_new_c = FuncCursor::new(&mut self.func)
+                    .at_inst(cmp_inst)
+                    .ins()
+                    .iconst(ty, new_c as i64);
+                self.func.dfg.insts[cmp_inst] = InstructionData::IntCompare {
+                    opcode: Opcode::Icmp,
+                    cond: cc,
+                    args: [v_next, v_new_c],
+                };
+                block_uses.insert(x, 1);
+                let vn_e = block_uses.entry(v_next).or_insert(0);
+                *vn_e = vn_e.saturating_add(1).min(3);
+                cmps_by_x.remove(&x);
+            }
+        }
+    }
+
+    /// PLIRON (`PLIRON_GUARD_HOIST`, default on, `=0` off): hoist a
+    /// loop-invariant exit guard out of a pure/`load notrap` loop-entry guard
+    /// chain when every preceding guard in the chain exits to the exact same
+    /// outside block with identical loop-invariant arguments
+    /// (e.g. `cmp $0x103, %r11; jae exit` in `miniz_oxide` `compress_inner`'s
+    /// 3-probe loop header chain).
+    fn guard_hoist(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{Block, BlockArg, BlockCall, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_GUARD_HOIST").as_deref() != Ok("0")) {
+            return;
+        }
+        if self.func.layout.num_blocks() < 3 {
+            return;
+        }
+        self.compute_cfg();
+        self.compute_domtree();
+        self.compute_loop_analysis();
+        if self.loop_analysis.loops().next().is_none() {
+            return;
+        }
+
+        fn pure_nonload(f: &crate::ir::Function, i: Inst) -> bool {
+            let op = f.dfg.insts[i].opcode();
+            f.dfg.inst_results(i).len() == 1
+                && !op.is_call()
+                && !op.is_branch()
+                && !op.is_terminator()
+                && !op.can_load()
+                && !op.can_store()
+                && !op.other_side_effects()
+                && !op.can_trap()
+        }
+
+        fn side_effect_free_guard_inst(f: &crate::ir::Function, i: Inst) -> bool {
+            match f.dfg.insts[i] {
+                InstructionData::Load { flags, .. } => f.dfg.mem_flags[flags].notrap(),
+                _ => {
+                    let op = f.dfg.insts[i].opcode();
+                    !op.is_call()
+                        && !op.is_branch()
+                        && !op.is_terminator()
+                        && !op.can_load()
+                        && !op.can_store()
+                        && !op.other_side_effects()
+                        && !op.can_trap()
+                }
+            }
+        }
+
+        fn dom_pre(
+            f: &crate::ir::Function,
+            dt: &crate::dominator_tree::DominatorTree,
+            h: Block,
+            pre: Block,
+            v: Value,
+        ) -> bool {
+            let v = f.dfg.resolve_aliases(v);
+            let db = match f.dfg.value_def(v) {
+                ValueDef::Param(pb, _) => pb,
+                ValueDef::Result(di, _) => match f.layout.inst_block(di) {
+                    Some(b) => b,
+                    None => return false,
+                },
+                ValueDef::Union(..) => return false,
+            };
+            db != h && dt.block_dominates(db, h) && dt.block_dominates(db, pre)
+        }
+
+        fn collect_clonable_cond(
+            f: &crate::ir::Function,
+            dt: &crate::dominator_tree::DominatorTree,
+            h: Block,
+            pre: Block,
+            v: Value,
+            out: &mut Vec<Inst>,
+            depth: u8,
+        ) -> bool {
+            let v = f.dfg.resolve_aliases(v);
+            if dom_pre(f, dt, h, pre, v) {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            let ValueDef::Result(di, 0) = f.dfg.value_def(v) else {
+                return false;
+            };
+            if f.layout.inst_block(di).is_none() || !pure_nonload(f, di) {
+                return false;
+            }
+            for arg in f.dfg.inst_values(di) {
+                if !collect_clonable_cond(f, dt, h, pre, arg, out, depth - 1) {
+                    return false;
+                }
+            }
+            if !out.contains(&di) {
+                out.push(di);
+            }
+            true
+        }
+
+        fn compute_guard_dom_info(
+            f: &crate::ir::Function,
+            dt: &crate::dominator_tree::DominatorTree,
+            la: &crate::loop_analysis::LoopAnalysis,
+        ) -> (
+            cranelift_entity::SecondaryMap<crate::loop_analysis::Loop, bool>,
+            cranelift_entity::SecondaryMap<Block, smallvec::SmallVec<[Block; 8]>>,
+            cranelift_entity::SecondaryMap<Block, bool>,
+        ) {
+            let mut reducible = cranelift_entity::SecondaryMap::with_default(true);
+            for b in f.layout.blocks() {
+                if !dt.is_reachable(b) {
+                    continue;
+                }
+                let mut opt_lp = la.innermost_loop(b);
+                while let Some(lp) = opt_lp {
+                    let h = la.loop_header(lp);
+                    if b != h && !dt.block_dominates(h, b) {
+                        reducible[lp] = false;
+                    }
+                    opt_lp = la.loop_parent(lp);
+                }
+            }
+            let mut def_use_blocks: cranelift_entity::SecondaryMap<
+                Block,
+                smallvec::SmallVec<[Block; 8]>,
+            > = cranelift_entity::SecondaryMap::with_capacity(f.dfg.num_blocks());
+            let mut def_overflow = cranelift_entity::SecondaryMap::with_default(false);
+            for ub in f.layout.blocks() {
+                if !dt.is_reachable(ub) {
+                    continue;
+                }
+                for ui in f.layout.block_insts(ub) {
+                    for v in f.dfg.inst_values(ui) {
+                        let rv = f.dfg.resolve_aliases(v);
+                        let db = match f.dfg.value_def(rv) {
+                            ValueDef::Param(pb, _) => pb,
+                            ValueDef::Result(di, _) => match f.layout.inst_block(di) {
+                                Some(pb) => pb,
+                                None => continue,
+                            },
+                            ValueDef::Union(..) => continue,
+                        };
+                        if db == ub || def_overflow[db] {
+                            continue;
+                        }
+                        if !def_use_blocks[db].contains(&ub) {
+                            if def_use_blocks[db].len() >= 32 {
+                                def_overflow[db] = true;
+                            } else {
+                                def_use_blocks[db].push(ub);
+                            }
+                        }
+                    }
+                }
+            }
+            (reducible, def_use_blocks, def_overflow)
+        }
+
+        let (mut reducible_loop, mut def_use_blocks, mut def_overflow) =
+            compute_guard_dom_info(&self.func, &self.domtree, &self.loop_analysis);
+        let loops: Vec<crate::loop_analysis::Loop> = self.loop_analysis.loops().collect();
+        let mut hoist_count = 0usize;
+
+        for lp in loops {
+            if hoist_count >= 8 || !reducible_loop[lp] {
+                continue;
+            }
+            let h = self.loop_analysis.loop_header(lp);
+            if !self.domtree.is_reachable(h) {
+                continue;
+            }
+            let mut outside_preds = self
+                .cfg
+                .pred_iter(h)
+                .filter(|p| !self.loop_analysis.is_in_loop(p.block, lp));
+            let Some(pre_pred) = outside_preds.next() else {
+                continue;
+            };
+            if outside_preds.next().is_some() || pre_pred.block == h {
+                continue;
+            }
+            let pre_block = pre_pred.block;
+            let pre_term = pre_pred.inst;
+            let InstructionData::Jump {
+                destination: pre_dest,
+                ..
+            } = self.func.dfg.insts[pre_term]
+            else {
+                continue;
+            };
+            if pre_dest.block(&self.func.dfg.value_lists) != h {
+                continue;
+            }
+            let pre_args: Vec<BlockArg> = pre_dest.args(&self.func.dfg.value_lists).collect();
+
+            let mut cur = h;
+            let mut common_exit: Option<(Block, Vec<Value>)> = None;
+            let mut chain: smallvec::SmallVec<[Block; 4]> = smallvec::SmallVec::new();
+
+            for step in 0..4usize {
+                if step > 0 {
+                    if cur == h
+                        || chain.contains(&cur)
+                        || !self.loop_analysis.is_in_loop(cur, lp)
+                        || self.cfg.pred_iter(cur).count() != 1
+                    {
+                        break;
+                    }
+                }
+                chain.push(cur);
+                let Some(term) = self.func.layout.last_inst(cur) else {
+                    break;
+                };
+                if self
+                    .func
+                    .layout
+                    .block_insts(cur)
+                    .any(|i| i != term && !side_effect_free_guard_inst(&self.func, i))
+                {
+                    break;
+                }
+                let InstructionData::Brif {
+                    arg: cond,
+                    blocks: [bc0, bc1],
+                    ..
+                } = self.func.dfg.insts[term]
+                else {
+                    break;
+                };
+                let t0 = bc0.block(&self.func.dfg.value_lists);
+                let t1 = bc1.block(&self.func.dfg.value_lists);
+                let in0 = self.loop_analysis.is_in_loop(t0, lp);
+                let in1 = self.loop_analysis.is_in_loop(t1, lp);
+                let (exit_slot, exit_bc, exit_t, cont_bc, cont_t) = match (in0, in1) {
+                    (false, true) => (0usize, bc0, t0, bc1, t1),
+                    (true, false) => (1usize, bc1, t1, bc0, t0),
+                    _ => break,
+                };
+                if cont_t == h
+                    || chain.contains(&cont_t)
+                    || cont_bc.len(&self.func.dfg.value_lists) != 0
+                {
+                    break;
+                }
+                let mut exit_vals: Vec<Value> = Vec::new();
+                let mut args_ok = true;
+                for a in exit_bc.args(&self.func.dfg.value_lists) {
+                    let BlockArg::Value(v) = a else {
+                        args_ok = false;
+                        break;
+                    };
+                    let rv = self.func.dfg.resolve_aliases(v);
+                    if !dom_pre(&self.func, &self.domtree, h, pre_block, rv) {
+                        args_ok = false;
+                        break;
+                    }
+                    exit_vals.push(rv);
+                }
+                if !args_ok {
+                    break;
+                }
+                match &common_exit {
+                    None => common_exit = Some((exit_t, exit_vals.clone())),
+                    Some((et, ev)) if *et == exit_t && *ev == exit_vals => {}
+                    _ => break,
+                }
+
+                let chain_dom_ok = self.domtree.block_dominates(cur, cont_t)
+                    && chain.iter().all(|&gb| {
+                        !def_overflow[gb]
+                            && def_use_blocks[gb].iter().all(|&ub| {
+                                chain.contains(&ub)
+                                    || ub == cont_t
+                                    || self.domtree.block_dominates(cont_t, ub)
+                            })
+                    });
+
+                let mut clones: Vec<Inst> = Vec::new();
+                if chain_dom_ok
+                    && collect_clonable_cond(
+                        &self.func,
+                        &self.domtree,
+                        h,
+                        pre_block,
+                        cond,
+                        &mut clones,
+                        3,
+                    )
+                {
+                    let mut remap: FxHashMap<Value, Value> = FxHashMap::default();
+                    for ci in clones {
+                        let orig_res =
+                            self.func.dfg.resolve_aliases(self.func.dfg.first_result(ci));
+                        let new_inst = self.func.dfg.clone_inst(ci);
+                        let mapped_vals: smallvec::SmallVec<[(Value, Value); 4]> = self
+                            .func
+                            .dfg
+                            .inst_values(new_inst)
+                            .map(|v| {
+                                let rv = self.func.dfg.resolve_aliases(v);
+                                (v, remap.get(&rv).copied().unwrap_or(rv))
+                            })
+                            .collect();
+                        self.func.dfg.map_inst_values(new_inst, |v| {
+                            mapped_vals
+                                .iter()
+                                .find(|&&(orig, _)| orig == v)
+                                .map_or(v, |&(_, rep)| rep)
+                        });
+                        self.func.layout.insert_inst(new_inst, pre_term);
+                        let new_res = self.func.dfg.first_result(new_inst);
+                        remap.insert(orig_res, new_res);
+                    }
+                    let rc = self.func.dfg.resolve_aliases(cond);
+                    let pre_cond = remap.get(&rc).copied().unwrap_or(rc);
+                    let exit_bargs: Vec<BlockArg> =
+                        exit_vals.into_iter().map(BlockArg::Value).collect();
+
+                    {
+                        let mut cur_pre = FuncCursor::new(&mut self.func).at_inst(pre_term);
+                        if exit_slot == 0 {
+                            cur_pre.ins().brif(pre_cond, exit_t, &exit_bargs, h, &pre_args);
+                        } else {
+                            cur_pre.ins().brif(pre_cond, h, &pre_args, exit_t, &exit_bargs);
+                        }
+                    }
+                    self.func.layout.remove_inst(pre_term);
+
+                    let dfg = &mut self.func.dfg;
+                    let cont_call = BlockCall::new(cont_t, core::iter::empty(), &mut dfg.value_lists);
+                    dfg.insts[term] = InstructionData::Jump {
+                        opcode: Opcode::Jump,
+                        destination: cont_call,
+                    };
+                    hoist_count += 1;
+                    self.compute_cfg();
+                    self.compute_domtree();
+                    self.compute_loop_analysis();
+                    (reducible_loop, def_use_blocks, def_overflow) = compute_guard_dom_info(
+                        &self.func,
+                        &self.domtree,
+                        &self.loop_analysis,
+                    );
+                    break;
+                }
+
+                cur = cont_t;
             }
         }
     }

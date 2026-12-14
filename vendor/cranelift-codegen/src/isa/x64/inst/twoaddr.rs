@@ -283,7 +283,8 @@ pub(crate) fn cond_flag_effect(inst: &Inst) -> CondFlagEffect {
     match inst {
         // Direct unconditional control flow ends any in-block implicit flag
         // chain and does not itself read flags.
-        Inst::JmpKnown { .. } | Inst::Rets { .. } => effect(0, 0),
+        Inst::JmpKnown { .. } | Inst::Rets { .. } | Inst::XmmZeros { .. } => effect(0, 0),
+        Inst::GprZeros { .. } => effect(0, XF_ALL),
         Inst::External { inst } => {
             let mn = inst.mnemonic();
             let mn = mn.as_ref();
