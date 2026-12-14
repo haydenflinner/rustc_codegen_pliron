@@ -495,4 +495,191 @@ builtin.module @m {
     assert_eq!(cvals, vec![2, 3]);
 }
 
+/// Regression test (`PLIRON_PARTINLINE_MULTI`):
+/// 1. `drop_glue::<Option<Box<Expr>>>` with `llvm.ptrtoint` pointer-niche
+///    check and dead `assume` `icmp` extracts a null-skip guard and propagates
+///    bottom-up through wrapper `drop_glue::<LocalInit>`.
+/// 2. `drop_glue::<Decor>` with two fields (`*p == -1` and `*(p + 24) == -1`)
+///    and `llvm.void` continuation block args extracts a 2-stage conjunctive
+///    guard (`if *p == -1 && *(p + 24) == -1 { skip }`).
+/// 3. Calls inside doomed `_Unwind_Resume` cleanup blocks are not bloated.
+#[test]
+fn partinline_multi_extracts_optbox_and_multistage_decor_guards() {
+    use pliron_llvm::ops::{CondBrOp, ICmpOp};
+
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @__rust_dealloc: llvm.func <llvm.void(llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false> [];
+  llvm.func @drop_raw_string_inner: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [];
+  llvm.func @_Unwind_Resume: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [];
+
+  llvm.func @_RINvNtCs1_4core3ptr9drop_glue6OptBoxE: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [] {
+  ^entry(p: llvm.ptr (0)):
+    c0 = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    c8 = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    cmax = llvm.constant <builtin.integer <9223372036854775807: i64>> : builtin.integer i64;
+    rawp = llvm.load p [align : 8] : llvm.ptr (0);
+    addr = llvm.ptrtoint rawp to builtin.integer i64;
+    dead_assume = llvm.icmp addr <ULE> cmax : builtin.integer i1;
+    is_null = llvm.icmp addr <EQ> c0 : builtin.integer i1;
+    llvm.cond_br if is_null ^done() else ^non_null()
+  ^non_null():
+    dc = llvm.call @__rust_dealloc (rawp, c8, c8) : llvm.func <llvm.void(llvm.ptr (0), builtin.integer i64, builtin.integer i64) variadic = false>;
+    llvm.br ^done()
+  ^done(vdone: llvm.void):
+    llvm.return
+  };
+
+  llvm.func @_RINvNtCs1_4core3ptr9drop_glue9LocalInitE: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [] {
+  ^entry(vp: llvm.ptr (0)):
+    rc = llvm.call @_RINvNtCs1_4core3ptr9drop_glue6OptBoxE (vp) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    llvm.return
+  };
+
+  llvm.func @_RINvNtCs1_4core3ptr9drop_glue5DecorE: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [] {
+  ^entry(dp: llvm.ptr (0)):
+    neg1 = llvm.constant <builtin.integer <-1: i64>> : builtin.integer i64;
+    c24 = llvm.constant <builtin.integer <24: i64>> : builtin.integer i64;
+    t0 = llvm.load dp [align : 8] : builtin.integer i64;
+    p_none = llvm.icmp t0 <EQ> neg1 : builtin.integer i1;
+    llvm.cond_br if p_none ^after_prefix() else ^drop_prefix()
+  ^drop_prefix():
+    c_p = llvm.call @drop_raw_string_inner (dp) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    llvm.br ^after_prefix()
+  ^after_prefix(vp0: llvm.void):
+    sp = llvm.gep <builtin.integer i8> (dp, c24)[OperandIdx(1)] : llvm.ptr (0);
+    t1 = llvm.load sp [align : 8] : builtin.integer i64;
+    s_none = llvm.icmp t1 <EQ> neg1 : builtin.integer i1;
+    llvm.cond_br if s_none ^ret_blk() else ^drop_suffix()
+  ^drop_suffix():
+    c_s = llvm.call @drop_raw_string_inner (sp) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    llvm.br ^ret_blk()
+  ^ret_blk(vp1: llvm.void):
+    llvm.return
+  };
+
+  llvm.func @on_keyval: llvm.func <llvm.void(llvm.ptr (0), llvm.ptr (0), builtin.integer i1) variadic = false> [] {
+  ^entry(init_p: llvm.ptr (0), dec_p: llvm.ptr (0), unwind_flag: builtin.integer i1):
+    llvm.cond_br if unwind_flag ^cleanup() else ^live()
+  ^live():
+    c_v = llvm.call @_RINvNtCs1_4core3ptr9drop_glue9LocalInitE (init_p) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    c_d = llvm.call @_RINvNtCs1_4core3ptr9drop_glue5DecorE (dec_p) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    llvm.return
+  ^cleanup():
+    c_u = llvm.call @_RINvNtCs1_4core3ptr9drop_glue5DecorE (dec_p) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    u_r = llvm.call @_Unwind_Resume (dec_p) : llvm.func <llvm.void(llvm.ptr (0)) variadic = false>;
+    llvm.unreachable
+  }
+}
+"#;
+
+    let build = |ctx: &mut Context| -> State {
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(f) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = f.get_symbol_name(ctx).to_string();
+            let nparams = blocks(ctx, fop)
+                .first()
+                .map(|b| b.deref(ctx).get_num_arguments())
+                .unwrap_or(0);
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym,
+                FuncInfo {
+                    op: fop,
+                    ty: f.get_type(ctx).into(),
+                    linkage: Linkage::Local,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        let ob_eops = ops(ctx, blocks(ctx, st.funcs["_RINvNtCs1_4core3ptr9drop_glue6OptBoxE"].op)[0]);
+        st.consts.insert(ob_eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Zero);
+        st.consts.insert(ob_eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(8));
+        st.consts.insert(
+            ob_eops[2].deref(ctx).get_result(ctx, 0),
+            ConstVal::Bits(i64::MAX as u128),
+        );
+        let dec_eops = ops(ctx, blocks(ctx, st.funcs["_RINvNtCs1_4core3ptr9drop_glue5DecorE"].op)[0]);
+        st.consts.insert(
+            dec_eops[0].deref(ctx).get_result(ctx, 0),
+            ConstVal::Bits(u64::MAX as u128),
+        );
+        st.consts.insert(dec_eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(24));
+        st
+    };
+
+    // Baseline (`multi = false`): 0 guards extracted or copied.
+    {
+        let ctx = &mut Context::new();
+        let mut st = build(ctx);
+        let n = pliron_ir_opt::partinline::run_with_multi(ctx, &mut st, false);
+        assert_eq!(n, 0, "legacy single-stage partinline extracts neither OptBox nor Decor");
+    }
+
+    // With `multi = true`:
+    // - `OptBox` guard copied into `LocalInit` (1 site),
+    // - `LocalInit` guard + 2-stage `Decor` guard copied into `on_keyval`'s `^live` block (2 sites),
+    // - `^cleanup` (`_Unwind_Resume` doomed block) skipped! Total = 3 sites.
+    let ctx = &mut Context::new();
+    let mut st = build(ctx);
+    let n = pliron_ir_opt::partinline::run_with_multi(ctx, &mut st, true);
+    assert_eq!(n, 3, "OptBox->LocalInit plus LocalInit and 2-stage Decor into live caller");
+
+    let caller = st.funcs["on_keyval"].op;
+    let dom = pliron_ir_opt::domcheck::Dom::new(ctx, &st, caller).expect("dom");
+    for b in blocks(ctx, caller) {
+        let bops = ops(ctx, b);
+        for (oi, &op) in bops.iter().enumerate() {
+            for v in op.deref(ctx).operands(ctx) {
+                if let Some(dop) = v.defining_op()
+                    && let Some(db) = dop.deref(ctx).get_parent_block()
+                {
+                    if db == b {
+                        let dpos = bops.iter().position(|&x| x == dop).unwrap();
+                        assert!(dpos < oi, "use before def in same block");
+                    } else {
+                        assert!(dom.dominates(db, b), "op def must dominate use");
+                    }
+                }
+            }
+        }
+    }
+
+    let caller_ops: Vec<Ptr<Operation>> = blocks(ctx, caller)
+        .into_iter()
+        .flat_map(|b| ops(ctx, b))
+        .collect();
+    let cbrs = caller_ops
+        .iter()
+        .filter(|&&o| Operation::is_op::<CondBrOp>(o, ctx))
+        .count();
+    assert_eq!(cbrs, 4, "1 entry + 1 LocalInit guard + 2 Decor stage cond_brs");
+    let icmps = caller_ops
+        .iter()
+        .filter(|&&o| Operation::is_op::<ICmpOp>(o, ctx))
+        .count();
+    assert_eq!(icmps, 3, "dead assume icmp sliced out; only 3 guard icmps cloned");
+}
+
+
 

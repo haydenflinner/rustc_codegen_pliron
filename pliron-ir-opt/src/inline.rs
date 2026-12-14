@@ -3127,7 +3127,7 @@ pub fn run(
 /// Blocks of `f` that can't reach a `return` or a loop: every path from
 /// them ends in `unreachable`, a diverging call or a resume
 /// (`PLIRON_INLINE_COLD`).
-fn doomed_blocks(ctx: &Context, st: &State, f: Ptr<Operation>) -> FxHashSet<Ptr<BasicBlock>> {
+pub(crate) fn doomed_blocks(ctx: &Context, st: &State, f: Ptr<Operation>) -> FxHashSet<Ptr<BasicBlock>> {
     let bs = blocks(ctx, f);
     let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
     let mut work = Vec::new();
