@@ -1460,6 +1460,22 @@
 (decl pure pliron_x64_smul_imm () bool)
 (extern constructor pliron_x64_smul_imm pliron_x64_smul_imm)
 
+;; pliron: `PLIRON_X64_CONST_BITTEST` and `PLIRON_X64_CMPW_LCP` helpers.
+(decl pure pliron_const_bittest_on (Type u64) bool)
+(extern constructor pliron_const_bittest_on pliron_const_bittest_on)
+(decl pure partial pliron_const_bittest_u8 (Type u64) u8)
+(extern constructor pliron_const_bittest_u8 pliron_const_bittest_u8)
+(decl pure partial pliron_const_bittest_u32 (Type u64) u32)
+(extern constructor pliron_const_bittest_u32 pliron_const_bittest_u32)
+(decl pure partial pliron_cmpw_lcp_zext (IntCC u64) u32)
+(extern constructor pliron_cmpw_lcp_zext pliron_cmpw_lcp_zext)
+(decl pure partial pliron_cmpw_lcp_sext (IntCC u64) u32)
+(extern constructor pliron_cmpw_lcp_sext pliron_cmpw_lcp_sext)
+(decl pure partial pliron_cmpw_lcp_zext_swapped (IntCC u64) u32)
+(extern constructor pliron_cmpw_lcp_zext_swapped pliron_cmpw_lcp_zext_swapped)
+(decl pure partial pliron_cmpw_lcp_sext_swapped (IntCC u64) u32)
+(extern constructor pliron_cmpw_lcp_sext_swapped pliron_cmpw_lcp_sext_swapped)
+
 ;; pliron: true when the value is not an `iconst` — guards the `emit_cmp`
 ;; LHS-load swap so constants keep the RMI/imm slot.
 (decl pure pliron_not_iconst (Value) bool)
@@ -4565,6 +4581,35 @@
                                (u64_truncate_into_u32 imm))
                  (CC.NZ)))
 
+;; pliron (`PLIRON_X64_CONST_BITTEST`): `(k >> CONST) & 1` tests a fixed bit
+;; `bit = CONST & (width - 1)`. Lowering via `pliron_bittab` below would
+;; materialize `CONST` into a scratch GPR and emit register-register `bt`
+;; (burning a GPR inside `miniz_oxide::deflate::core::compress_block` and
+;; preventing macro-fusion); emit macro-fusable `testb`/`testl` (`bit < 32`) or
+;; `btq $imm8` (`32 <= bit < 64`) directly.
+(decl emit_const_bittest (Type Value u64) CondResult)
+(rule 2 (emit_const_bittest uty k sh)
+  (if-let mask8 (pliron_const_bittest_u8 uty sh))
+  (CondResult.CC (x64_testb_mi (gpr_to_gpr_mem_8 (put_in_gpr k)) mask8) (CC.NZ)))
+(rule 1 (emit_const_bittest uty k sh)
+  (if-let mask32 (pliron_const_bittest_u32 uty sh))
+  (CondResult.CC (x64_testl_mi (gpr_to_gpr_mem_32 (put_in_gpr k)) mask32) (CC.NZ)))
+(rule 0 (emit_const_bittest _uty k sh)
+  (CondResult.CC (x64_bt_imm $I64 (put_in_gpr k) (u64_truncate_into_u8 (u64_and sh 63))) (CC.B)))
+
+(rule 10 (is_nonzero_band (ty_int (fits_in_64 uty)) (ushr _ k (u64_from_iconst sh)) (u64_from_iconst 1))
+  (if-let true (pliron_const_bittest_on uty sh))
+  (emit_const_bittest uty k sh))
+(rule 9 (is_nonzero_band (ty_int (fits_in_64 uty)) (u64_from_iconst 1) (ushr _ k (u64_from_iconst sh)))
+  (if-let true (pliron_const_bittest_on uty sh))
+  (emit_const_bittest uty k sh))
+(rule 8 (is_nonzero_band _ (ireduce _ (ushr (ty_int (fits_in_64 uty)) k (u64_from_iconst sh))) (u64_from_iconst 1))
+  (if-let true (pliron_const_bittest_on uty sh))
+  (emit_const_bittest uty k sh))
+(rule 7 (is_nonzero_band _ (u64_from_iconst 1) (ireduce _ (ushr (ty_int (fits_in_64 uty)) k (u64_from_iconst sh))))
+  (if-let true (pliron_const_bittest_on uty sh))
+  (emit_const_bittest uty k sh))
+
 ;; pliron: bit-table probe — `(bitmap >> x) & 1`. `bt` puts bit `x`
 ;; of the bitmap operand into CF (the index is taken mod operand-
 ;; width, matching CLIF's masked `ushr`), so the whole shr+test
@@ -4660,7 +4705,7 @@
 ;; Kept above the `is_nonzero` rewrites in priority but guarded so `b` stays
 ;; in the RMI/imm slot when it's a constant (`cmp reg, imm` / `test` wins
 ;; there); `i128` is excluded by `fits_in_64`.
-(rule 7 (emit_cmp cc a @ (and (sinkable_load_exact sl)
+(rule 13 (emit_cmp cc a @ (and (sinkable_load_exact sl)
                             (value_type (ty_int (fits_in_64 ty))))
                   b)
       (if-let true (pliron_not_iconst b))
@@ -4672,10 +4717,31 @@
 ;; condition code stays put: `mem - imm` produces the same flags as the
 ;; loaded value would). Constants too wide for the encoding fall through to
 ;; the register form.
-(rule 8 (emit_cmp cc a @ (and (sinkable_load_exact sl)
+(rule 14 (emit_cmp cc a @ (and (sinkable_load_exact sl)
                             (value_type (ty_int (fits_in_64 ty))))
                   b @ (simm32_from_value b_imm))
       (CondResult.CC (x64_cmp_mem ty (sink_load_to_gpr_mem sl) b_imm) cc))
+
+;; pliron (`PLIRON_X64_CMPW_LCP`): avoid 6-cycle Intel `0x66 0x81` `cmpw $imm16`
+;; Length-Changing Prefix (LCP) frontend decoder stalls when comparing a
+;; register `$I16` against non-`simm8` constants (`miniz_oxide` `compress_block`
+;; `cmp $0x200, %cx`).
+(rule 12 (emit_cmp cc a @ (value_type $I16) (u64_from_iconst imm))
+      (if-let imm32 (pliron_cmpw_lcp_zext cc imm))
+      (CondResult.CC (x64_cmpl_mi (gpr_to_gpr_mem_32 (extend_to_gpr a $I32 (ExtendKind.Zero))) imm32)
+                     cc))
+(rule 11 (emit_cmp cc a @ (value_type $I16) (u64_from_iconst imm))
+      (if-let imm32 (pliron_cmpw_lcp_sext cc imm))
+      (CondResult.CC (x64_cmpl_mi (gpr_to_gpr_mem_32 (extend_to_gpr a $I32 (ExtendKind.Sign))) imm32)
+                     cc))
+(rule 10 (emit_cmp cc (u64_from_iconst imm) b @ (value_type $I16))
+      (if-let imm32 (pliron_cmpw_lcp_zext_swapped cc imm))
+      (CondResult.CC (x64_cmpl_mi (gpr_to_gpr_mem_32 (extend_to_gpr b $I32 (ExtendKind.Zero))) imm32)
+                     (intcc_swap_args cc)))
+(rule 9 (emit_cmp cc (u64_from_iconst imm) b @ (value_type $I16))
+      (if-let imm32 (pliron_cmpw_lcp_sext_swapped cc imm))
+      (CondResult.CC (x64_cmpl_mi (gpr_to_gpr_mem_32 (extend_to_gpr b $I32 (ExtendKind.Sign))) imm32)
+                     (intcc_swap_args cc)))
 
 ;; pliron: rustc's narrow loads are usually `uload8/16/32` into i32/i64,
 ;; not an exact-width `load`, so the memory-compare rules above cannot see
