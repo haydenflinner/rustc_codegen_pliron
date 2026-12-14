@@ -64,6 +64,27 @@ fn deref_fact(
 #[cfg(test)]
 thread_local!(static PEEL_TEST: std::cell::Cell<i8> = const { std::cell::Cell::new(0) });
 
+thread_local!(static EXTLOAD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+
+/// Override `PLIRON_LICM_EXTLOAD` on the current thread for `f` (tests).
+pub fn with_extload_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXTLOAD_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = EXTLOAD_TEST.with(|c| c.replace(Some(on)));
+    let _g = Reset(prev);
+    f()
+}
+
+fn extload_on() -> bool {
+    EXTLOAD_TEST
+        .with(|c| c.get())
+        .unwrap_or_else(|| pliron_cfg::env_is("PLIRON_LICM_EXTLOAD", "1"))
+}
+
 fn peel_on() -> bool {
     #[cfg(test)]
     match PEEL_TEST.with(|c| c.get()) {
@@ -507,9 +528,10 @@ fn hoists(
     gte: &FxHashSet<Inst>,
     ac: &ArmBnd,
     pb: Block,
+    ext_on: bool,
     i: Inst,
 ) -> bool {
-    hoists_inner(func, ps, na, noalias, inv, writers, iso, shel, nw, deref, scoped_na, scoped, breg, rpar, ofz, gte, ac, pb, i)
+    hoists_inner(func, ps, na, noalias, inv, writers, iso, shel, nw, deref, scoped_na, scoped, breg, rpar, ofz, gte, ac, pb, ext_on, i)
         && (!func.dfg.insts[i].opcode().can_load() || pliron_cfg::bisect("licm-load"))
 }
 
@@ -533,6 +555,7 @@ fn hoists_inner(
     gte: &FxHashSet<Inst>,
     ac: &ArmBnd,
     pb: Block,
+    ext_on: bool,
     i: Inst,
 ) -> bool {
     let dbg = pliron_cfg::tracing_on()
@@ -558,13 +581,25 @@ fn hoists_inner(
         return true;
     }
     let InstructionData::Load {
-        opcode: Opcode::Load,
+        opcode,
         arg,
         offset,
         ..
     } = func.dfg.insts[i]
     else {
         return false;
+    };
+    // The load's accessed memory width, not its (possibly extended) result
+    // type: egraph folds `uextend.i32(load.i8 notrap [env+k])` into
+    // `uload8.i32 notrap [env+k]` before LICM runs (e.g. `winnow::token::take_till1`'s
+    // six `RangeInclusive<u8>` bounds in a 12-byte closure env, where `+11` is
+    // 1 byte wide and fits `[0, 12)` only at `I8` width).
+    let ty = match opcode {
+        Opcode::Load => func.dfg.value_type(func.dfg.first_result(i)),
+        Opcode::Uload8 | Opcode::Sload8 if ext_on => types::I8,
+        Opcode::Uload16 | Opcode::Sload16 if ext_on => types::I16,
+        Opcode::Uload32 | Opcode::Sload32 if ext_on => types::I32,
+        _ => return false,
     };
     if !loadfwd::notrap(func, i) {
         if dbg {
@@ -574,7 +609,6 @@ fn hoists_inner(
         }
         return false;
     }
-    let ty = func.dfg.value_type(func.dfg.first_result(i));
     let (r, o) = loadfwd::root(func, ps, na, arg);
     if dbg {
         if pliron_cfg::tracing_on() {
@@ -1122,6 +1156,21 @@ fn run_loop(
         }
         ud
     });
+    // Extending loads (`uload8`/`sload8` etc.) fold into x64 memory operands
+    // (`cmp reg, [mem]`) when left in place, so hoisting them across calls or
+    // inner loops (`flate2_deflate`, `hashbrown`) spills a loop pointer; restrict
+    // native extending-load hoists to compact, call-free leaf scan loops.
+    let ext_leaf = extload_on()
+        && (press_off
+            || (body
+                .iter()
+                .all(|&b| la.loop_level(b).level() == la.loop_level(h).level())
+                && !writers.iter().any(|&w| func.dfg.insts[w].opcode().is_call())
+                && body
+                    .iter()
+                    .map(|&b| func.layout.block_insts(b).count())
+                    .sum::<usize>()
+                    <= 64));
     for _ in 0..2 {
         let mut moved = 0;
         for &b in &body {
@@ -1150,7 +1199,7 @@ fn run_loop(
                 }
                 if hoists(
                     func, ps, na, noalias, &inv, &writers, iso, shel, nw, deref, scoped_na, scoped, breg, rpar, ofz, &gte,
-                    &ac, pb, i,
+                    &ac, pb, ext_leaf, i,
                 ) {
                     if debug {
                         if pliron_cfg::tracing_on() {
