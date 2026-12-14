@@ -1585,6 +1585,28 @@ time, memory, code size, stack frames) in ~20 min and writes
   Test `fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 7".
+- `PLIRON_INLINE_SPECREF_LEAN=1` (opt-in, 2026-12-14; part of
+  `PLIRON_INLINE_SPECREF`) — a callee with no warm call, at a site that
+  passes it constants by reference (`inline_cost::ref_consts_in`), is
+  scored by its lean size there (`inline_cost::lean_cost_ref`) when the
+  raw count missed the threshold, and the caller's growth budget is
+  charged that size. `SPECREF` takes a callee that is mostly a dispatch
+  on its configuration; once the dispatch is inlined the scan loop under
+  it is a call again, with its byte set in the caller's slot. winnow's
+  `take_till1` under `take_while(1.., BASIC_UNESCAPED)` is 878 raw ops and
+  124 lean, a call from toml_edit's `basic_chars` that loads its nine set
+  bytes from the closure on each call. Under the knob the constant scan
+  also goes through conditional branches and
+  `PLIRON_INLINE_SPECREF_SCAN` ops back (default 1024; the call sits
+  inside the inlined dispatch). The constants are evidence that the
+  caller built this callee's configuration, not a size estimate: the
+  score folds none of `take_till1`'s loads. Linux x86-64, 8-app bench,
+  exact instructions: toml_roundtrip -1.97% (1.089x -> 1.068x LLVM), the
+  other seven within 0.01%; `.text` +6.3 KB.
+  `PLIRON_TRACE=pliron::specref=debug` prints each site's `lean=`. Test
+  `inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_constants_by_reference`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 8".
 - `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
   default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
   callee that passes the plain score and that only `fanin` would refuse:

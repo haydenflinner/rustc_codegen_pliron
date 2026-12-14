@@ -3253,6 +3253,254 @@ builtin.module @m {{
     );
 }
 
+/// What `PLIRON_INLINE_SPECREF` leaves behind: once it has inlined a
+/// combinator's dispatch, the scan loop under it is a call again, with the
+/// byte set it compares against in the caller's slot (winnow's `take_till1`
+/// under `take_while(1.., BASIC_UNESCAPED)`: 878 raw ops, most of them slot
+/// traffic). `PLIRON_INLINE_SPECREF_LEAN` scores a callee with no warm call
+/// by its lean size where the site passes constants by reference, and looks
+/// for them behind a conditional branch too.
+#[test]
+fn inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_constants_by_reference() {
+    use pliron_ir_opt::inline::{Mode, run, with_specref_for_test, with_specref_lean_for_test};
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::CallIntrinsicOp;
+
+    // 600 stores to the callee's own slot: raw ops the CLIF pipeline
+    // removes, and nothing in the lean count (with them the callee is over
+    // the threshold of 320, and under the caller's growth budget). Behind
+    // them 100 adds of real work: more than a wrapper
+    // (`PLIRON_INLINE_LEAN`), less than the threshold.
+    let mut traffic = String::new();
+    for _ in 0..600 {
+        traffic.push_str("    llvm.store *tmp <- x;\n");
+    }
+    let mut work = String::from("    a0 = llvm.add x, lo <{nsw=false,nuw=false}> : builtin.integer i64;\n");
+    for k in 1..100 {
+        work.push_str(&format!(
+            "    a{k} = llvm.add a{}, one <{{nsw=false,nuw=false}}> : builtin.integer i64;\n",
+            k - 1
+        ));
+    }
+    let scan_ty = "llvm.func <builtin.integer i64(llvm.ptr (0), builtin.integer i64) variadic = false>";
+    let ext_ty = "llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>";
+    let consts = r#"    zero = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    seven = llvm.constant <builtin.integer <7: i64>> : builtin.integer i64;
+"#;
+    let scan = |name: &str, extra: &str| {
+        format!(
+            r#"  llvm.func @{name}: {scan_ty} [] {{
+  ^entry(set: llvm.ptr (0), x: builtin.integer i64):
+{consts}    tmp = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+{traffic}    lo = llvm.load set : builtin.integer i64;
+{work}    hit = llvm.icmp a99 <EQ> lo : builtin.integer i1;
+    llvm.cond_br if hit ^yes() else ^no()
+  ^yes():
+{extra}    llvm.return a99
+  ^no():
+    llvm.return zero
+  }};
+"#
+        )
+    };
+    let ir = format!(
+        r#"
+builtin.module @m {{
+^block_0_0():
+  llvm.func @ext: {ext_ty} [];
+{}{}  llvm.func @call_const: {ext_ty} [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    set = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *set <- seven;
+    r = llvm.call @scan (set, x) : {scan_ty};
+    llvm.return r
+  }};
+  llvm.func @call_branch: {ext_ty} [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    set = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *set <- seven;
+    none = llvm.icmp x <EQ> zero : builtin.integer i1;
+    llvm.cond_br if none ^skip() else ^go()
+  ^go():
+    r = llvm.call @scan (set, x) : {scan_ty};
+    llvm.return r
+  ^skip():
+    llvm.return zero
+  }};
+  llvm.func @call_var: {ext_ty} [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    set = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *set <- x;
+    r = llvm.call @scan (set, x) : {scan_ty};
+    llvm.return r
+  }};
+  llvm.func @call_join: {ext_ty} [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    set = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *set <- seven;
+    none = llvm.icmp x <EQ> zero : builtin.integer i1;
+    llvm.cond_br if none ^other() else ^go()
+  ^other():
+    llvm.store *set <- x;
+    llvm.br ^go()
+  ^go():
+    r = llvm.call @scan (set, x) : {scan_ty};
+    llvm.return r
+  }};
+  llvm.func @call_twice: {ext_ty} [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    set = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *set <- seven;
+    r = llvm.call @scan (set, x) : {scan_ty};
+    llvm.store *set <- seven;
+    q = llvm.call @scan (set, r) : {scan_ty};
+    llvm.return q
+  }};
+  llvm.func @call_warm: {ext_ty} [] {{
+  ^entry(x: builtin.integer i64):
+{consts}    set = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *set <- seven;
+    r = llvm.call @scan_w (set, x) : {scan_ty};
+    llvm.return r
+  }}
+}}
+"#,
+        scan("scan", ""),
+        scan("scan_w", &format!("    e = llvm.call @ext (x) : {ext_ty};\n")),
+    );
+
+    let run_with = |specref: bool, lean: bool| -> [usize; 6] {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            st.funcs.insert(
+                func.get_symbol_name(ctx).to_string(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Export,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 0,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+            for op in blocks(ctx, fop).into_iter().flat_map(|b| ops(ctx, b)) {
+                if let Some(c) = Operation::get_op::<ConstantOp>(op, ctx) {
+                    let bits = c
+                        .get_value(ctx)
+                        .as_any()
+                        .downcast_ref::<pliron::builtin::attributes::IntegerAttr>()
+                        .expect("integer constant")
+                        .value()
+                        .to_u128();
+                    st.consts.insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(bits));
+                } else if Operation::is_op::<AllocaOp>(op, ctx) {
+                    st.allocas.insert(op.deref(ctx).get_result(ctx, 0), (16, 8));
+                } else if Operation::is_op::<CallIntrinsicOp>(op, ctx) {
+                    st.intrinsics.insert(op, "llvm.memcpy".to_string());
+                }
+            }
+        }
+        for fi in st.funcs.values().map(|f| f.op).collect::<Vec<_>>() {
+            for op in blocks(ctx, fi).into_iter().flat_map(|b| ops(ctx, b)) {
+                if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                    && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                {
+                    let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                    st.calls.insert(
+                        op,
+                        CallInfo {
+                            fn_ty: st.funcs[&callee_sym].ty,
+                            exts: st.funcs[&callee_sym].exts.clone(),
+                            foreign: false,
+                            cc: None,
+                            tail: false,
+                            nocap: None,
+                            sret_nocap: false,
+                            arg_extent: None,
+                            arg_noalias: None,
+                            arg_byval_ro: None,
+                            arg_ro: None,
+                            bb: false,
+                            callee: Some(callee_sym),
+                            noret: false,
+                        },
+                    );
+                }
+            }
+        }
+        if specref && lean {
+            // The leaf's size as the rule sees it: the adds, the load, the
+            // test and its branch; the 600 stores to its own slot count
+            // for nothing.
+            let pure = pliron_ir_opt::cleanup::Pure::new();
+            let scan = st.funcs["scan"].op;
+            let raw = pliron_ir_opt::inline_cost::spec_cost(ctx, &st, scan, &[]).n;
+            let lean_n = pliron_ir_opt::inline_cost::lean_cost_ref(ctx, &st, scan, &[], &pure, &[]).n;
+            assert_eq!((raw, lean_n), (705, 105));
+        }
+        let mut adj = None;
+        with_specref_for_test(specref, || {
+            with_specref_lean_for_test(lean, || {
+                run(
+                    ctx,
+                    &mut st,
+                    Mode {
+                        small: false,
+                        small_limit: 50,
+                        hot: 1,
+                    },
+                    None,
+                    false,
+                    None,
+                    &mut adj,
+                );
+            })
+        });
+        ["call_const", "call_branch", "call_var", "call_join", "call_warm", "call_twice"].map(|sym| {
+            blocks(ctx, st.funcs[sym].op)
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .filter(|&o| {
+                    Operation::get_op::<CallOp>(o, ctx)
+                        .and_then(|c| c.get_attr_llvm_call_callee(ctx))
+                        .is_some_and(|id| AsRef::<str>::as_ref(id.as_ref()).starts_with("scan"))
+                })
+                .count()
+        })
+    };
+
+    let calls = [1, 1, 1, 1, 1, 2];
+    assert_eq!(run_with(true, false), calls, "705 raw ops, and no dispatch for the constant to fold: a call");
+    assert_eq!(run_with(false, true), calls, "the rule is part of `PLIRON_INLINE_SPECREF`");
+    assert_eq!(
+        run_with(true, true),
+        [0, 0, 1, 1, 1, 0],
+        "a constant set behind the pointer, straight ahead of the call or ahead of the branch that \
+         guards it, inlines the leaf; a set that is unknown, or known on one of two paths into the \
+         call's block, does not, nor does a callee that calls out on its warm path. Two sites in one \
+         caller both go in: its growth budget (1,280) is charged 105 a site, not 705"
+    );
+}
+
 /// proc-macro2's `literal_nocapture` tries `string(input)`, then
 /// `byte_string(input)`, ...: each a large function that returns "no"
 /// after looking at one byte. `PLIRON_FASTPATH` clones the blocks that run

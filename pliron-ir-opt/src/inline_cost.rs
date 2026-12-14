@@ -237,7 +237,7 @@ pub type RefConst = (usize, i64, u8);
 const REF_WINDOW: i64 = 64;
 /// Ops and blocks of straight-line caller code [`ref_consts`] interprets
 /// ahead of the call.
-const REF_SCAN_OPS: usize = 256;
+pub const REF_SCAN_OPS: usize = 256;
 const REF_SCAN_BLOCKS: usize = 16;
 /// Largest constant-length copy or fill [`ref_consts`] follows.
 const REF_COPY_MAX: i64 = 128;
@@ -283,39 +283,66 @@ pub fn ref_consts(
     call: Ptr<Operation>,
     args: &[Value],
 ) -> Vec<RefConst> {
+    ref_consts_in(ctx, st, images, call, args, REF_SCAN_OPS, false)
+}
+
+/// [`ref_consts`] with its budget as an argument (`max_ops` ops, a
+/// sixteenth as many blocks). With `branches`, the chain also goes back
+/// through a block that ends in a conditional branch or a switch: a block
+/// with one predecessor is entered from that predecessor alone, whatever
+/// else the predecessor may jump to, so what the chain left in a slot is
+/// there on the edge taken. The call inside the inlined body of a
+/// combinator sits behind that body's own tests.
+pub fn ref_consts_in(
+    ctx: &Context,
+    st: &State,
+    images: &mut crate::constload::ImageCache,
+    call: Ptr<Operation>,
+    args: &[Value],
+    max_ops: usize,
+    branches: bool,
+) -> Vec<RefConst> {
     let mut out: Vec<RefConst> = Vec::new();
     let Some(cb) = call.deref(ctx).get_parent_block() else { return out };
+    let max_blocks = (max_ops / (REF_SCAN_OPS / REF_SCAN_BLOCKS)).max(1);
     // The straight-line chain ending in the call's block, last block first,
     // and each parameter's one incoming argument.
     let mut chain = vec![cb];
+    let mut on_chain: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    on_chain.insert(cb);
     let mut alias: FxHashMap<Value, Value> = FxHashMap::default();
     let mut nops = 0usize;
     let mut b = cb;
-    while chain.len() < REF_SCAN_BLOCKS {
+    while chain.len() < max_blocks {
         if b.num_preds(ctx) != 1 {
             break;
         }
         let p = b.get_pred(ctx, 0);
-        if chain.contains(&p) {
+        if on_chain.contains(&p) {
             break;
         }
         let Some(t) = p.deref(ctx).get_terminator(ctx) else { break };
-        if t.deref(ctx).get_num_successors() != 1 || st.invokes.contains(t) {
+        if (t.deref(ctx).get_num_successors() != 1 && !branches) || st.invokes.contains(t) {
             break;
         }
-        nops += p.deref(ctx).iter(ctx).take(REF_SCAN_OPS + 1).count();
-        if nops > REF_SCAN_OPS {
+        nops += p.deref(ctx).iter(ctx).take(max_ops + 1).count();
+        if nops > max_ops {
             break;
         }
         let o = Operation::get_op_dyn(t, ctx);
         if let Some(br) = op_cast::<dyn BranchOpInterface>(&*o) {
-            for (prm, a) in b.deref(ctx).arguments(ctx).zip(br.successor_operands(ctx, 0)) {
+            // One edge from `p` (one predecessor use): find it.
+            let Some(si) = t.deref(ctx).successors(ctx).position(|x| x == b) else { break };
+            for (prm, a) in b.deref(ctx).arguments(ctx).zip(br.successor_operands(ctx, si)) {
                 if prm != a {
                     alias.insert(prm, a);
                 }
             }
+        } else if t.deref(ctx).get_num_successors() != 1 {
+            break;
         }
         chain.push(p);
+        on_chain.insert(p);
         b = p;
     }
     // Which slot each pointer argument addresses.
@@ -332,7 +359,7 @@ pub fn ref_consts(
     // Slots whose address was stored somewhere: any call or store through
     // an unresolved pointer may write them.
     let mut escaped: FxHashSet<Value> = FxHashSet::default();
-    let mut budget = REF_SCAN_OPS;
+    let mut budget = max_ops;
     'walk: for &blk in chain.iter().rev() {
         // A parameter of a chain block is its one incoming argument.
         let known: Vec<(Value, u128)> = blk
@@ -630,6 +657,22 @@ fn slot_addr(ctx: &Context, st: &State, mut p: Value) -> bool {
 /// ops and ten instructions, `if cap != 0 { __rust_dealloc(ptr, cap, 1) }`.
 pub fn lean_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, pure: &crate::cleanup::Pure) -> SpecCost {
     cost_of(ctx, st, callee, &[], Some(pure), crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
+}
+
+/// [`lean_cost`] of `callee` as one call site sees it
+/// (`PLIRON_INLINE_SPECREF_LEAN`): the site's constant arguments and the
+/// constant bytes `refs` it passes by reference ([`ref_consts`]) fold as in
+/// [`spec_cost_ref`]. With no `refs` and no constant argument this is the
+/// lean cost with slot forwarding on, the number to compare it with.
+pub fn lean_cost_ref(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    pure: &crate::cleanup::Pure,
+    refs: &[RefConst],
+) -> SpecCost {
+    cost_of_ref(ctx, st, callee, actuals, Some(pure), true, refs)
 }
 
 fn cost_of(

@@ -696,6 +696,116 @@ To make it a default: a Windows build where regex_search does not move
 (the x64 lane's loop alignment work may settle it), or sites limited to
 callers that are hot in a profile.
 
+## Wave 8: a leaf under an inlined dispatch (`PLIRON_INLINE_SPECREF_LEAN`)
+
+toml_roundtrip was 1.089x LLVM's instructions, +102.9M by callgrind. The
+largest single piece: winnow's `take_till1::<take_while<BASIC_UNESCAPED
+set>>`, 52.98M as a function of its own, called from toml_edit's
+`basic_chars` for every run of plain string bytes. It reads its nine set
+bytes through the closure pointer on each call. LLVM has the same loop
+inlined (47.5M), with the same run-time compare chain.
+
+### Why it was a call
+
+`PLIRON_INLINE_SPECREF` (Wave 4) sizes a callee by the constants a site
+passes by reference and takes it when 15% is left: the `take_while`
+closure, a `match (start, end)` over four scan loops. That leaves the
+chosen scan loop as a call inside the inlined dispatch:
+`reject (score) n=878 calls=2 warm=0/867 cost=918 t=320 lean=310`. No
+dispatch is left in it for a constant to fold, so the 15% rule says
+nothing, and `ref_consts` did not even find the bytes: the call now sits
+behind the dispatch's conditional branches, and the scan back stopped at
+the first one.
+
+Probes first (`PLIRON_INLINE_PROBE`, exact instructions, M):
+
+| | toml | note |
+|---|---|---|
+| default | 1258.42 | |
+| probe `take_till1` | 1257.78 | moves into `TryMap::parse_next`, still 51.3M |
+| probe the whole `take_while` chain | 1238.70 | -1.57%, `.text` -2 KB |
+| `PLIRON_INLINE_LEANCOST_FP=0` | 1251.40 | regex_search +6.7%, `.text` +20 KB |
+| `PLIRON_XCGU_SIZE=100` / `200` | 1256.83 / 1258.48 | serde_json +2% |
+| `PLIRON_INLINE_ONCE=2` / `3` | 1273.31 / 1272.17 | flate2 +3%, tiny_skia +37..50% |
+
+### The rule
+
+A callee with no warm call, at a site that passes it constants by
+reference, is scored by its lean size at that site
+(`inline_cost::lean_cost_ref`: slot traffic, markers and jumps free, the
+site's constants folded) when its raw count missed the threshold. Under
+the knob the constant scan (`ref_consts_in`) goes back through
+single-predecessor blocks whose predecessor ends in a conditional branch,
+and `PLIRON_INLINE_SPECREF_SCAN` ops (1024) instead of 256.
+
+Three steps, each measured (Linux, exact instructions, M; with
+`PLIRON_FASTPATH=1` on both sides for the first two rows, which changes
+syn only):
+
+| | text | toml | |
+|---|---|---|---|
+| base | 3,270,823 | 1258.42 | |
+| accept when the constants fold at least 4 lean ops | 3,269,543 | 1258.42 | no site: `lean 124 -> 124` |
+| accept when the lean size is under the threshold | 3,277,463 | 1253.00 | the hot sites are `reject (growth)` |
+| and charge the caller's growth budget the lean size | 3,277,095 | 1233.69 | -1.97% |
+
+* The estimate folds none of `take_till1`'s loads (its lean size is 124
+  with the site's bytes and without), so a "must fold something" minimum
+  refuses exactly the callee the rule is for. The constants are kept as the condition for
+  a different reason: they say the caller built this callee's
+  configuration, which is where the code after inlining and the estimate
+  differ most. Without them the rule would be `PLIRON_INLINE_LEANCOST`
+  with no floating-point floor, measured above at regex +6.7%.
+* `basic_chars` and `mlb_content` had already taken the combinators
+  around the call (`grown=1133` of 1,280), and growth was charged the raw
+  878. A site this rule accepts is charged its lean size, the same number
+  its caller is scored by afterwards.
+* -1.97% is more than the probe's -1.57%: the probe put the chain in one
+  caller, the rule also takes `take_till0`, `literal` (484 raw, 106 lean)
+  and `digit` at their sites.
+
+Callgrind on the final build: `take_till1` 52.98M -> 0, `basic_chars`
+46.73M with the loop inside, total -24.7M.
+
+Sites considered on the 8 apps: 53 trace lines. Accepted outside
+toml/winnow: tiny-skia-path's `quad_perp_ray`/`cubic_perp_ray` (237 and
+274 lean against `t=400`), regex-syntax's `escape_into` (174),
+regex-automata's `ActiveStates::reset` (230). Refused on size:
+`Key::hash` (518), adler2's `write_slice` (365).
+
+### Numbers
+
+Linux x86-64, 15 reps, minimum, on 7975a8c3 + this lane; `off` is
+`PLIRON_INLINE_SPECREF_LEAN=0` and byte-identical to Wave 6's default.
+Instructions in M, then X/LLVM:
+
+| workload | LLVM | off | on | off/LLVM | on/LLVM |
+|---|---|---|---|---|---|
+| syn_parse | 2296.66 | 2369.47 | 2369.27 | 1.0317 | 1.0316 |
+| serde_json | 701.59 | 694.48 | 694.48 | 0.9899 | 0.9899 |
+| toml_roundtrip | 1155.78 | 1258.42 | 1233.69 | 1.0888 | 1.0674 |
+| regex_search | 3455.46 | 3585.51 | 3585.51 | 1.0376 | 1.0376 |
+| flate2_deflate | 1324.49 | 1358.61 | 1358.61 | 1.0258 | 1.0258 |
+| sha256 | 4796.36 | 4823.07 | 4823.07 | 1.0056 | 1.0056 |
+| tiny_skia_2d | 228.97 | 205.85 | 205.82 | 0.8990 | 0.8989 |
+| hashbrown_100k | 97.14 | 105.19 | 105.23 | 1.0829 | 1.0832 |
+| geomean | | | | 1.0186 | 1.0161 |
+
+`.text` 3,257,815 -> 3,264,087 (+6,272 B). 8/8 checksums.
+
+Cycles were taken with the sibling lane building (load 2.4 to 4.9) and do
+not settle anything but toml. Two A/Bs the same evening, X/LLVM, off ->
+on:
+
+| | toml | serde | tiny_skia | hashbrown | regex | geomean |
+|---|---|---|---|---|---|---|
+| first (fastpath on in both) | 1.0695 -> 1.0557 | 0.9915 -> 0.9758 | 0.8988 -> 0.8782 | 1.0339 -> 1.0150 | 1.0040 -> 0.9865 | 1.0088 -> 0.9951 |
+| second (final tree) | 1.0695 -> 1.0405 | 0.9741 -> 0.9999 | 0.8777 -> 0.9014 | 0.9853 -> 1.0190 | 0.9966 -> 0.9816 | 0.9951 -> 1.0009 |
+
+toml is 1.3 and 2.7% faster; serde_json, tiny_skia and hashbrown move 2
+to 3% in opposite directions in the two runs at instruction counts that
+do not change, which is what their code's address does on a loaded host.
+
 ## Next
 
 * After Wave 6: syn_parse 1.032x LLVM's instructions, toml_roundtrip
@@ -707,9 +817,10 @@ callers that are hot in a profile.
   has no body in the caller's home CGU; an `xcgu` rule for callees with a
   small fast-path region would be the fix), and a hand guard replaces the
   callee's several tests by one byte compare, which no clone does.
-* toml (callgrind, +102.9M): winnow's `take_till1` 53.0M against LLVM's
-  inlined 47.5M with the loop shape in the x64 list above;
-  `RawVecInner::deallocate` is a call in every `String` drop glue
+* toml (1.067x with Wave 8's knob, +78M): the `take_till1` loop is now
+  46.7M inside `basic_chars`, against LLVM's 47.5M for the same loop.
+  What is left is spread out: `RawVecInner::deallocate` is a call in
+  every `String` drop glue
   (`reject (fanin)` at 1,234 sites: the lean-wrapper test runs only for
   callees the score refused); `toml_write`'s byte matches (+16M);
   `IndexMap::entry`/`insert_full` (+13M).

@@ -900,6 +900,29 @@ fn specref_on() -> bool {
         .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_SPECREF", "1"))
 }
 
+thread_local! {
+    static TEST_SPECREF_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_SPECREF_LEAN` on the current thread for `f`
+/// (tests).
+pub fn with_specref_lean_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SPECREF_LEAN.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_SPECREF_LEAN.with(|c| c.replace(Some(on))));
+    f()
+}
+
+fn specref_lean_on() -> bool {
+    TEST_SPECREF_LEAN
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_SPECREF_LEAN", "1"))
+}
+
 fn specleaf_mode() -> u8 {
     if let Some(m) = TEST_SPECLEAF.with(|c| c.get()) {
         return m;
@@ -1969,6 +1992,31 @@ pub fn run(
         crate::env_get("PLIRON_INLINE_SPECREF_MAX").and_then(|s| s.parse().ok()).unwrap_or(4096);
     let specref_pct: usize =
         crate::env_get("PLIRON_INLINE_SPECREF_PCT").and_then(|s| s.parse().ok()).unwrap_or(15);
+    // `PLIRON_INLINE_SPECREF_LEAN=1` (opt-in): a callee with no warm call,
+    // at a site that passes it constants by reference, is scored by its
+    // lean size there (`inline_cost::lean_cost_ref`: slot traffic free,
+    // the site's constants folded) when that is under the threshold the
+    // raw count missed. `PLIRON_INLINE_SPECREF` looks for a callee that is
+    // mostly a dispatch on its configuration (15% left); once it has
+    // inlined the dispatch, the scan loop behind it is a call again, with
+    // the byte set it compares against in the caller's slot: winnow's
+    // `take_till1` under `take_while(1.., BASIC_UNESCAPED)` is 878 raw ops
+    // and 124 lean, and loads its nine set bytes from the closure on every
+    // call (toml_edit's string bodies). The constants are the evidence
+    // that the caller built this callee's configuration, not a measure:
+    // the estimate folds none of `take_till1`'s loads. They are looked for
+    // through conditional branches too and `PLIRON_INLINE_SPECREF_SCAN`
+    // ops back (default 1024), both for this rule and for
+    // `PLIRON_INLINE_SPECREF`'s own: the call sits inside the inlined
+    // dispatch.
+    let specref_lean = specref && specref_lean_on();
+    let specref_scan: usize = crate::env_get("PLIRON_INLINE_SPECREF_SCAN")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024);
+    let mut specref_lean_cache: FxHashMap<
+        (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
+        usize,
+    > = FxHashMap::default();
     let mut specref_images = crate::constload::ImageCache::default();
     let mut specref_cache: FxHashMap<
         (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
@@ -2680,11 +2728,27 @@ pub fn run(
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                             .contains(&b);
+                    let mut site_refs: Vec<crate::inline_cost::RefConst> = Vec::new();
                     let specref_here = if specref && !spec && !f.cold && ci.n > limit && ci.n <= specref_max {
-                        let refs = crate::inline_cost::ref_consts(ctx, st, &mut specref_images, op, &args);
+                        let refs = if specref_lean {
+                            crate::inline_cost::ref_consts_in(
+                                ctx,
+                                st,
+                                &mut specref_images,
+                                op,
+                                &args,
+                                specref_scan,
+                                true,
+                            )
+                        } else {
+                            crate::inline_cost::ref_consts(ctx, st, &mut specref_images, op, &args)
+                        };
                         if refs.is_empty() {
                             None
                         } else {
+                            if specref_lean && ci.nwarm == 0 {
+                                site_refs.clone_from(&refs);
+                            }
                             let key: Vec<Option<u128>> = args
                                 .iter()
                                 .map(|a| match st.consts.get(*a) {
@@ -3040,6 +3104,40 @@ pub fn run(
                             t = cost;
                         }
                     }
+                    // `PLIRON_INLINE_SPECREF_LEAN`: scored by its lean size
+                    // with the site's by-reference constants folded. The
+                    // caller's growth budget is charged that size too
+                    // (`grow`): the hot sites sit in callers that have
+                    // already taken the combinators around them.
+                    let mut grow = sn;
+                    if !site_refs.is_empty() && !lean && !leancost && cost > t {
+                        let key: Vec<Option<u128>> = args
+                            .iter()
+                            .map(|a| match st.consts.get(*a) {
+                                Some(ConstVal::Bits(b)) => Some(*b),
+                                Some(ConstVal::Zero) => Some(0),
+                                _ => None,
+                            })
+                            .collect();
+                        let with = *specref_lean_cache
+                            .entry((cs.clone(), key, std::mem::take(&mut site_refs)))
+                            .or_insert_with_key(|(_, _, refs)| {
+                                crate::inline_cost::lean_cost_ref(ctx, st, ci.op, &args, &lean_pure, refs).n
+                            });
+                        if pliron_cfg::tracing_on() {
+                            tracing::debug!(
+                                target: "pliron::specref",
+                                "{sym} <- {cs}: lean={with} n={} cost={cost} t={t}",
+                                ci.n,
+                            );
+                        }
+                        if with <= t {
+                            lean_n = with;
+                            leancost = true;
+                            t = cost;
+                            grow = with;
+                        }
+                    }
                     // `#[inline(always)]` skips the score like LLVM's
                     // AlwaysInliner (`PLIRON_INLINE_ALWAYS=0` restores it; the
                     // caller `cap` and the recursion/EH rules still apply).
@@ -3133,7 +3231,7 @@ pub fn run(
                         && !lean
                         && !tiny_leaf
                         && !f.always_inline
-                        && grown + sn
+                        && grown + grow
                             > if ci.nwarm == 0
                                 && !f.cold
                                 && ci.n <= limit
@@ -3179,7 +3277,7 @@ pub fn run(
                         if (model && !free && !lean && !f.always_inline)
                             || (wasm_growth > 0 && !free && !hot_raised && !f.always_inline)
                         {
-                            grown += sn;
+                            grown += grow;
                         }
                         if maxdup > 0 {
                             *dup.entry(cs.clone()).or_default() += 1;
