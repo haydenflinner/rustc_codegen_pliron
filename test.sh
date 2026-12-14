@@ -1376,15 +1376,17 @@ t_pwritecut() {
 }
 
 t_nopcopy() {
-  # PLIRON_MEMCPYOPT_NOPCOPY=1 (opt-in): erase `memcpy`/`memmove` whose dst
+  # PLIRON_MEMCPYOPT_NOPCOPY (default on since 2026-12-13, `=0` off): erase
+  # `memcpy`/`memmove` whose dst
   # and src resolve to the same `(base, offset)`. `phisimp` binding a
   # block-parameter copy destination to its source leaves `memcpy(a, a)`;
   # a surviving self-copy makes sroa refuse the alloca ("accesses: out of
   # range / self-copy"), so `selfcopy`'s `Option<Fb>` temp round-trips
-  # through the stack. Legs: refusal present without the knob, gone with
-  # it, identical output both ways (also against stock rustc).
+  # through the stack. Legs: refusal present with the knob off (it is in
+  # `DEFAULT_ON`, so the off leg says `=0`), gone with it, identical output
+  # both ways (also against stock rustc).
   rustc --edition 2021 -O tests/nopcopy/main.rs -o $out/nopcopy-stock$exe || return 1
-  PLIRON_STATS_WHY=1 PLIRON_SROA_WHYFN=selfcopy rustc $BE --edition 2021 -O -C codegen-units=1 tests/nopcopy/main.rs -o $out/nopcopy-off$exe 2> $out/nopcopy-off.why || return 1
+  PLIRON_MEMCPYOPT_NOPCOPY=0 PLIRON_STATS_WHY=1 PLIRON_SROA_WHYFN=selfcopy rustc $BE --edition 2021 -O -C codegen-units=1 tests/nopcopy/main.rs -o $out/nopcopy-off$exe 2> $out/nopcopy-off.why || return 1
   grep -q "whyfn .* self-copy .*selfcopy" $out/nopcopy-off.why || { echo "nopcopy: expected sroa self-copy refusal without the fix" >&2; return 1; }
   PLIRON_MEMCPYOPT_NOPCOPY=1 PLIRON_STATS_WHY=1 PLIRON_SROA_WHYFN=selfcopy rustc $BE --edition 2021 -O -C codegen-units=1 tests/nopcopy/main.rs -o $out/nopcopy-on$exe 2> $out/nopcopy-on.why || return 1
   ! grep -q "whyfn .* self-copy .*selfcopy" $out/nopcopy-on.why || { echo "nopcopy: sroa self-copy refusal still present" >&2; return 1; }
