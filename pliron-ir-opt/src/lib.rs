@@ -26,6 +26,7 @@ pub mod inline_cost;
 pub mod instcombine;
 pub mod ipoheat;
 pub mod irstat;
+pub mod irunroll;
 pub mod lutcorr;
 pub mod memcpyopt;
 pub mod nnret;

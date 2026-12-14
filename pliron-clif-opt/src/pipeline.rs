@@ -5371,6 +5371,15 @@ fn s_memcmpk(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_clif_constload(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    let little = p.isa.endianness() == cranelift_codegen::ir::Endianness::Little;
+    let k = crate::memcmpk::fold_const_loads(&mut p.clctx.func, p.const_tables, little);
+    if k > 0 {
+        p.dump("clif_constload");
+    }
+    k
+}
+
 fn s_memcall(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = clifpeep::memcall(&mut p.clctx.func);
     if k > 0 && p.dump {
@@ -5794,6 +5803,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         cstep("dse", "dse", Gate::Flag(FlagId::Dse), s_dse).needs(shape::STORE),
         step("i128id", "i128id", Gate::OptIn("PLIRON_I128ID"), s_i128id),
         step("wide128", "wide128", Gate::Env("PLIRON_WIDE128"), s_wide128),
+        step(
+            "clif_constload",
+            "clif_constload",
+            Gate::OptIn("PLIRON_CLIF_CONSTLOAD"),
+            s_clif_constload,
+        )
+        .needs(shape::MEM),
         Step {
             name: "egraph",
             bisect: Some("egraph"),
@@ -6627,6 +6643,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         )
         .needs(shape::LOOPS)
         .creates_all(),
+        step(
+            "clif_constload2",
+            "clif_constload",
+            Gate::OptIn("PLIRON_CLIF_CONSTLOAD"),
+            s_clif_constload,
+        )
+        .needs(shape::MEM),
         Step {
             name: "egraph2",
             bisect: Some("egraph2"),

@@ -69,13 +69,46 @@ fn zero_tests_only(func: &Function, users: &FxHashMap<Value, Vec<Inst>>, v: Valu
 /// Constant data tables by `DataId` index (`Pipe::const_tables`).
 pub type Tables = FxHashMap<u32, std::sync::Arc<[u8]>>;
 
-/// The bytes at `p` when `p` is `symbol_value gv (+ k)` of a constant
-/// data object in `tables`, from that address to the object's end.
-fn const_bytes<'t>(func: &Function, p: Value, tables: &'t Tables) -> Option<&'t [u8]> {
+/// The bytes at `p + extra_off` when `p` is `symbol_value gv (+ k)` (possibly
+/// forwarded through single-predecessor block params) of a constant data object
+/// in `tables`, from that address to the object's end.
+fn const_bytes_at<'t>(
+    func: &Function,
+    cfg: Option<&ControlFlowGraph>,
+    mut p: Value,
+    extra_off: i64,
+    tables: &'t Tables,
+) -> Option<&'t [u8]> {
     if tables.is_empty() {
         return None;
     }
-    let p = func.dfg.resolve_aliases(p);
+    let peel_param = |mut v: Value| -> Option<Value> {
+        for _ in 0..4 {
+            v = func.dfg.resolve_aliases(v);
+            let cranelift_codegen::ir::ValueDef::Param(blk, k) = func.dfg.value_def(v) else {
+                return Some(v);
+            };
+            let cfg = cfg?;
+            let mut preds = cfg.pred_iter(blk);
+            let (Some(pred), None) = (preds.next(), preds.next()) else {
+                return None;
+            };
+            let mut found = None;
+            for bc in func.dfg.insts[pred.inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if bc.block(&func.dfg.value_lists) == blk {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = bc.args(&func.dfg.value_lists).nth(k)?.as_value();
+                }
+            }
+            v = found?;
+        }
+        Some(func.dfg.resolve_aliases(v))
+    };
+    p = peel_param(p)?;
     let i = func.dfg.value_def(p).inst()?;
     let (gvv, off) = match func.dfg.insts[i] {
         InstructionData::UnaryGlobalValue { opcode: Opcode::SymbolValue, global_value } => (global_value, 0i64),
@@ -85,7 +118,8 @@ fn const_bytes<'t>(func: &Function, p: Value, tables: &'t Tables) -> Option<&'t 
             } else {
                 (args[1], iconst(func, args[0])?)
             };
-            let si = func.dfg.value_def(func.dfg.resolve_aliases(sym)).inst()?;
+            let sym = peel_param(sym)?;
+            let si = func.dfg.value_def(sym).inst()?;
             let InstructionData::UnaryGlobalValue { opcode: Opcode::SymbolValue, global_value } = func.dfg.insts[si]
             else {
                 return None;
@@ -102,8 +136,93 @@ fn const_bytes<'t>(func: &Function, p: Value, tables: &'t Tables) -> Option<&'t 
         return None;
     }
     let bytes = tables.get(&uen.index)?;
-    let off = usize::try_from(off.checked_add(offset.bits())?).ok()?;
-    bytes.get(off..)
+    let total_off = off.checked_add(offset.bits())?.checked_add(extra_off)?;
+    let off_u = usize::try_from(total_off).ok()?;
+    bytes.get(off_u..)
+}
+
+/// Fold non-volatile, non-trapping integer loads (`load`, `uload8..32`,
+/// `sload8..32`) from constant data objects in `Pipe::const_tables` into
+/// `iconst` (`PLIRON_CLIF_CONSTLOAD=1`). Catches constant-length `memcmp`
+/// expansions lowered in `pliron-clif-lower` as well as imported static
+/// lookup-table reads whose offsets turn constant during CLIF optimization.
+pub fn fold_const_loads(func: &mut Function, tables: &Tables, little: bool) -> usize {
+    if !little || tables.is_empty() {
+        return 0;
+    }
+    let mut cfg: Option<ControlFlowGraph> = None;
+    let mut folds: Vec<(Inst, i64)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Load {
+                opcode,
+                arg,
+                flags,
+                offset,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let f = func.dfg.mem_flags[flags];
+            if !f.notrap()
+                || f.volatile()
+                || matches!(
+                    f.explicit_endianness(),
+                    Some(cranelift_codegen::ir::Endianness::Big)
+                )
+            {
+                continue;
+            }
+            let res = func.dfg.first_result(i);
+            let ty = func.dfg.value_type(res);
+            if !ty.is_int() || ty.bits() > 64 {
+                continue;
+            }
+            let (sz, signed) = match (opcode, ty) {
+                (Opcode::Load, types::I8) => (1usize, false),
+                (Opcode::Load, types::I16) => (2, false),
+                (Opcode::Load, types::I32) => (4, false),
+                (Opcode::Load, types::I64) => (8, false),
+                (Opcode::Uload8, _) => (1, false),
+                (Opcode::Sload8, _) => (1, true),
+                (Opcode::Uload16, _) => (2, false),
+                (Opcode::Sload16, _) => (2, true),
+                (Opcode::Uload32, _) => (4, false),
+                (Opcode::Sload32, _) => (4, true),
+                _ => continue,
+            };
+            let c = cfg.get_or_insert_with(|| ControlFlowGraph::with_function(func));
+            let Some(slice) = const_bytes_at(func, Some(c), arg, i64::from(offset), tables) else {
+                continue;
+            };
+            let Some(bytes) = slice.get(..sz) else {
+                continue;
+            };
+            if !pliron_cfg::bisect("clif_constload") {
+                continue;
+            }
+            let mut v = 0u64;
+            for (k, &x) in bytes.iter().enumerate() {
+                v |= (x as u64) << (8 * k);
+            }
+            let imm = if signed {
+                let sh = 64 - 8 * sz as u32;
+                ((v << sh) as i64) >> sh
+            } else {
+                let sh = 64 - ty.bits();
+                ((v << sh) as i64) >> sh
+            };
+            folds.push((i, imm));
+        }
+    }
+    let n = folds.len();
+    for (i, imm) in folds {
+        func.dfg.insts[i] = InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm: imm.into(),
+        };
+    }
+    n
 }
 
 /// `load.ty p+off`, or the constant it reads when `kb` holds `p`'s bytes
@@ -306,7 +425,11 @@ pub fn run_with(func: &mut Function, fn_names: &[String], fname: &str, tables: &
                 continue;
             }
             let (ka, kb) = if fold && n > 1 {
-                let k = |p: Value| const_bytes(func, p, tables).filter(|b| b.len() as u64 >= n).map(|b| b.to_vec());
+                let k = |p: Value| {
+                    const_bytes_at(func, Some(&cfg), p, 0, tables)
+                        .filter(|b| b.len() as u64 >= n)
+                        .map(|b| b.to_vec())
+                };
                 (k(a), k(b2))
             } else {
                 (None, None)
