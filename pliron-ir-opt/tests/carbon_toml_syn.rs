@@ -1153,7 +1153,7 @@ builtin.module @m {
 /// at in-loop call sites (`PikeVM::search_imp`), or when carrying warm calls (`ci.nwarm > 0`).
 #[test]
 fn inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only() {
-    use pliron_ir_opt::inline::{Mode, run, with_specleaf_for_test};
+    use pliron_ir_opt::inline::{Mode, run, with_lean_for_test, with_specleaf_for_test};
     use pliron_ir_opt::state::CallInfo;
 
     let mut body = String::new();
@@ -1299,20 +1299,28 @@ builtin.module @m {{
         (count_calls("small_wrapper"), count_calls("loop_caller"))
     };
 
+    // `PLIRON_INLINE_LEAN` pinned off: its default depends on the host
+    // (`PLIRON_INLINE_LEAN_X64`), and it takes this leaf by itself (below).
     assert_eq!(
-        run_case(false, false),
+        with_lean_for_test(0, || run_case(false, false)),
         (1, 1),
         "without PLIRON_INLINE_SPECLEAF, 362-op raw leaf stays out-of-line (t=320)"
     );
     assert_eq!(
-        run_case(true, true),
+        with_lean_for_test(0, || run_case(true, true)),
         (1, 1),
         "callee with a warm call (ci.nwarm > 0) must NOT get the specleaf waiver"
     );
     assert_eq!(
-        run_case(true, false),
+        with_lean_for_test(0, || run_case(true, false)),
         (0, 1),
         "PLIRON_INLINE_SPECLEAF=1 inlines 0-warm-call leaf into small_wrapper while leaving loop_caller untouched"
+    );
+    // The same leaf is a lean wrapper: scaffolding that folds away, no call.
+    assert_eq!(
+        with_lean_for_test(20, || run_case(false, false)),
+        (0, 0),
+        "PLIRON_INLINE_LEAN=20 takes the scaffolding-only leaf at both sites without PLIRON_INLINE_SPECLEAF"
     );
 }
 
@@ -2498,7 +2506,7 @@ builtin.module @m {
 
 #[test]
 fn inline_specleaf_mode3_inlines_sret_closure_leaf_and_skips_scalar_return() {
-    use pliron_ir_opt::inline::{Mode, run, with_specleaf_mode_for_test};
+    use pliron_ir_opt::inline::{Mode, run, with_lean_for_test, with_specleaf_mode_for_test};
     use pliron_ir_opt::state::{ArgExt, CallInfo};
 
     let mut body = String::new();
@@ -2674,10 +2682,15 @@ builtin.module @m {{
         (count_calls("call_scalar_1"), count_calls("call_sret_1"))
     };
 
-    assert_eq!(run_mode(0), (1, 1), "mode 0 keeps both >1000-op callees out-of-line");
-    assert_eq!(run_mode(2), (0, 0), "mode 2 inlines both scalar and sret leaves");
+    // `PLIRON_INLINE_LEAN` pinned off: its default depends on the host.
     assert_eq!(
-        run_mode(3),
+        with_lean_for_test(0, || run_mode(0)),
+        (1, 1),
+        "mode 0 keeps both >1000-op callees out-of-line"
+    );
+    assert_eq!(with_lean_for_test(0, || run_mode(2)), (0, 0), "mode 2 inlines both scalar and sret leaves");
+    assert_eq!(
+        with_lean_for_test(0, || run_mode(3)),
         (1, 0),
         "mode 3 inlines sret+alloca combinator leaf while keeping scalar-return hash_one out-of-line"
     );
@@ -2686,6 +2699,195 @@ builtin.module @m {{
 
 
 
+
+/// `PLIRON_INLINE_LEAN_DISC`: a wrapper stays as lean as it was once it has
+/// absorbed a lean wrapper of its own. `@rv` is scaffolding around one call
+/// (toml_edit's `drop_glue::<RawVec<u8>>`), `@mid` fifteen real ops and a
+/// call to it (`drop_glue::<RawString>`), `@host` calls `@mid` six times
+/// (`Value::decorated`). With `@rv` in `@mid`, `@mid` scores as its own
+/// sixteen ops, passes the plain test and used to be charged to `@host`:
+/// ninety ops that take `@host` past its callers' threshold. With the knob
+/// `@mid` is still the lean wrapper it was, `@host` scores as before, and
+/// its callers inline it.
+#[test]
+fn inline_lean_disc_keeps_a_wrapper_lean_after_it_absorbs_one() {
+    use pliron_ir_opt::inline::{Mode, run, with_lean_disc_for_test, with_lean_for_test};
+    use pliron_ir_opt::state::CallInfo;
+
+    const I64: &str = "builtin.integer i64";
+    const FT: &str = "llvm.func <builtin.integer i64(builtin.integer i64) variadic = false>";
+    let add = |r: &str, a: &str, b: &str| format!("    {r} = llvm.add {a}, {b} <{{nsw=false,nuw=false}}> : {I64};\n");
+    let build_src = |real: usize| {
+        let mut rv = String::new();
+        for k in 0..400 {
+            rv.push_str(&format!("    c{k} = llvm.constant <builtin.integer <1: i64>> : {I64};\n"));
+        }
+        let mut mid = add("m0", "x", "x");
+        for k in 1..15 {
+            mid.push_str(&add(&format!("m{k}"), &format!("m{}", k - 1), "x"));
+        }
+        let mut host = add("h0", "x", "x");
+        for k in 1..real {
+            host.push_str(&add(&format!("h{k}"), &format!("h{}", k - 1), "x"));
+        }
+        let mut prev = format!("h{}", real - 1);
+        for k in 0..6 {
+            host.push_str(&format!("    r{k} = llvm.call @mid ({prev}) : {FT};\n"));
+            prev = format!("r{k}");
+        }
+        format!(
+            r#"
+builtin.module @m {{
+^block_0_0():
+  llvm.func @sink: {FT} [];
+  llvm.func @rv: {FT} [] {{
+  ^entry(x: {I64}):
+{rv}    r = llvm.call @sink (x) : {FT};
+    llvm.return r
+  }};
+  llvm.func @mid: {FT} [] {{
+  ^entry(x: {I64}):
+{mid}    r = llvm.call @rv (m14) : {FT};
+    llvm.return r
+  }};
+  llvm.func @host: {FT} [] {{
+  ^entry(x: {I64}):
+{host}    llvm.return {prev}
+  }};
+  llvm.func @top_a: {FT} [] {{
+  ^entry(x: {I64}):
+    r = llvm.call @host (x) : {FT};
+    llvm.return r
+  }};
+  llvm.func @top_b: {FT} [] {{
+  ^entry(x: {I64}):
+    r = llvm.call @host (x) : {FT};
+    s = llvm.add r, x <{{nsw=false,nuw=false}}> : {I64};
+    llvm.return s
+  }}
+}}
+"#
+        )
+    };
+
+    // Calls left in `@top_a`: 1 while `@host` is a call, 6 (`@sink`) once
+    // it is inlined.
+    let run_case = |real: usize, lean: usize, disc: bool| -> usize {
+        let ctx = &mut Context::new();
+        let ir = build_src(real);
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym.clone(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Export,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 1,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        // Populate `st.consts` and `st.calls` for all `ConstantOp`s and `CallOp`s.
+        for fop in st.funcs.values().map(|fi| fi.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fop) {
+                for op in ops(ctx, b) {
+                    if op.deref(ctx).get_num_results() == 1
+                        && Operation::get_opid(op, ctx).to_string() == "llvm.constant"
+                    {
+                        st.consts
+                            .insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+                    }
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        let fn_ty = st.funcs[&callee_sym].ty;
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee_sym),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut adj = None;
+        with_lean_for_test(lean, || {
+            with_lean_disc_for_test(disc, || {
+                run(
+                    ctx,
+                    &mut st,
+                    Mode {
+                        small: false,
+                        small_limit: 50,
+                        hot: 1,
+                    },
+                    None,
+                    false,
+                    None,
+                    &mut adj,
+                );
+            })
+        });
+        blocks(ctx, st.funcs["top_a"].op)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .filter(|&o| Operation::is_op::<CallOp>(o, ctx))
+            .count()
+    };
+
+    // 140 real ops in `@host`: inside the window (about 100 to 190) where
+    // the ninety ops decide.
+    assert_eq!(run_case(140, 0, false), 1, "no lean wrappers: `@mid` is charged to `@host`, which stays a call");
+    assert_eq!(
+        run_case(140, 24, false),
+        1,
+        "PLIRON_INLINE_LEAN alone: `@mid` with `@rv` inside passes the plain score and is charged to `@host`"
+    );
+    assert_eq!(
+        run_case(140, 24, true),
+        6,
+        "PLIRON_INLINE_LEAN_DISC: `@mid` is still a lean wrapper, `@host` scores as before and is inlined"
+    );
+    // A `@host` too big either way stays a call.
+    assert_eq!(run_case(240, 24, true), 1);
+}
 
 /// winnow's `take_while(0.., (b' ', b'\t')).parse_next(input)` after the
 /// constructor is inlined: the caller stores a constant configuration into

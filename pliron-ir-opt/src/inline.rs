@@ -499,7 +499,7 @@ fn callee_info(
     }
     // `PLIRON_INLINE_LEAN`: wrappers inlined into this body count as the
     // calls they replaced.
-    if let Some(&[d, dc, dw]) = st.lean_discount.get(&f.op) {
+    if let Some(&[d, dc, dw, _, _]) = st.lean_discount.get(&f.op) {
         if pliron_cfg::tracing_on() {
             tracing::debug!(target: "pliron::inline", "lean discount {sym}: raw n={n} calls={ncalls} warm={nwarm} less {d}/{dc}/{dw}");
         }
@@ -842,6 +842,39 @@ pub fn with_specref_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
         }
     }
     let _g = Reset(TEST_SPECREF.with(|c| c.replace(Some(on))));
+    f()
+}
+
+thread_local! {
+    static TEST_LEAN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LEAN` (and its x86-64 default) on the current
+/// thread for `f` (tests): the default depends on the host otherwise.
+pub fn with_lean_for_test<T>(k: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LEAN.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LEAN.with(|c| c.replace(Some(k))));
+    f()
+}
+
+thread_local! {
+    static TEST_LEAN_DISC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LEAN_DISC` on the current thread for `f` (tests).
+pub fn with_lean_disc_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LEAN_DISC.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LEAN_DISC.with(|c| c.replace(Some(on))));
     f()
 }
 
@@ -2046,8 +2079,25 @@ pub fn run(
     // measured (the 8-app bench on Linux and Windows), not a property of
     // the architecture. The held-out aarch64 programs have a number for 32
     // only, and pulldown-cmark lost there.
+    // `PLIRON_INLINE_LEAN_DISC=1` (opt-in): a callee that has absorbed lean
+    // wrappers is tested for leanness as it was before it absorbed them
+    // (its `lean_cost` less theirs), and also when it passes the plain
+    // score. Without it a wrapper's standing depended on what was inlined
+    // *into* it: toml_edit's `drop_glue::<RawString>` is lean at 8 ops while
+    // it calls `drop_glue::<String>` and costs its caller nothing; once the
+    // `String` glue is lean too and goes into it, it scores 13 ops, passes
+    // the plain test, and its caller pays 12 for it. Three levels up
+    // `Value::decorated` went from `cost=355` to `387` against `t=360` and
+    // its six callers kept a call (`PLIRON_INLINE_LEAN=24`, toml_roundtrip
+    // +0.6%).
+    let lean_disc = !always_only
+        && TEST_LEAN_DISC
+            .with(|c| c.get())
+            .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_LEAN_DISC", "1"));
     let lean_k: usize = if always_only {
         0
+    } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
+        k
     } else {
         crate::env_get("PLIRON_INLINE_LEAN")
             .or_else(|| if st.target.is_x64() { crate::env_get("PLIRON_INLINE_LEAN_X64") } else { None })
@@ -2231,7 +2281,7 @@ pub fn run(
         let mut took_loop = false;
         for _round in 0..32 {
             let mut sites = Vec::new();
-            let mut lean_add: Vec<[usize; 3]> = Vec::new();
+            let mut lean_add: Vec<[usize; 5]> = Vec::new();
             // `PLIRON_INLINE_HOTCAP`: bonus copies this scan took, folded
             // into `st.inline_hot_copies` after it.
             let mut hot_add: FxHashMap<String, usize> = FxHashMap::default();
@@ -2905,14 +2955,23 @@ pub fn run(
                     }
                     // `PLIRON_INLINE_LEAN`: a wrapper passes the score.
                     let mut lean_n = usize::MAX;
-                    let lean = lean_k > 0 && !f.cold && cost > t && {
+                    // What the callee's own wrappers added to its lean
+                    // count (`PLIRON_INLINE_LEAN_DISC`).
+                    let (lean_dn, lean_dc) = if lean_disc {
+                        st.lean_discount.get(&ci.op).map_or((0, 0), |d| (d[3], d[4]))
+                    } else {
+                        (0, 0)
+                    };
+                    let mut lean_calls = 0usize;
+                    let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0) && {
                         let lc = *lean_memo
                             .entry(cs.clone())
                             .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure));
-                        lean_n = lc.n;
-                        lc.n <= lean_k && lc.ncalls <= 1
+                        lean_n = lc.n.saturating_sub(lean_dn);
+                        lean_calls = lc.ncalls.saturating_sub(lean_dc);
+                        lean_n <= lean_k && lean_calls <= 1
                     };
-                    if lean {
+                    if lean && cost > t {
                         t = cost;
                     }
                     // `PLIRON_INLINE_LEANCOST`: scored by its lean size.
@@ -3099,17 +3158,21 @@ pub fn run(
                         // The callee's own discount moves into the caller
                         // with its body; a wrapper adds what it has beyond
                         // the call it replaces.
-                        let mut d = st.lean_discount.get(&ci.op).copied().unwrap_or([0; 3]);
+                        let mut d = st.lean_discount.get(&ci.op).copied().unwrap_or([0; 5]);
                         if lean {
                             d[0] += ci.n.saturating_sub(1);
                             d[1] += ci.ncalls.saturating_sub(1);
                             d[2] += ci.nwarm.saturating_sub(1);
+                            if lean_disc {
+                                d[3] += lean_n.saturating_sub(1);
+                                d[4] += lean_calls.saturating_sub(1);
+                            }
                         }
                         if leancost {
                             // Its caller is scored as what it absorbed.
                             d[0] += ci.n.saturating_sub(lean_n);
                         }
-                        if d != [0; 3] {
+                        if d != [0; 5] {
                             lean_add.push(d);
                         }
                         sites.push((op, ci.op, cs.clone()));
@@ -3144,7 +3207,7 @@ pub fn run(
             if !lean_add.is_empty() {
                 let e = st.lean_discount.entry(caller).or_default();
                 for d in &lean_add {
-                    for k in 0..3 {
+                    for k in 0..5 {
                         e[k] += d[k];
                     }
                 }
