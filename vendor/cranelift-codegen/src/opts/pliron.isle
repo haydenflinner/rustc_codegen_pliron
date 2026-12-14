@@ -98,7 +98,8 @@
       (if-let true (pliron_fmul1_on))
       (subsume x))
 
-;;;; PLIRON (`PLIRON_MASKZX=1`, opt-in): the mask of a 128-bit vector has at
+;;;; PLIRON (`PLIRON_MASKZX`, default on for an x86-64 build since 2026-12-14,
+;; `=0` off, `=1` on anywhere): the mask of a 128-bit vector has at
 ;; most sixteen lanes, so `vhigh_bits.i32` of it has no bit above 15 and
 ;; narrowing it to `i16` loses nothing. stdarch's `_mm_movemask_epi8`
 ;; returns `i32` and hashbrown keeps the group mask as `u16`: every probe

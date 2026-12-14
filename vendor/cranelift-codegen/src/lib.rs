@@ -104,6 +104,33 @@ pub fn pliron_thread_vector_ret() -> bool {
     PLIRON_THREAD_VECTOR_RET.with(|c| c.get())
 }
 
+/// PLIRON: whether the build targets x86-64 (`pliron_set_x64_target`).
+static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// PLIRON: the backend says once, before it compiles anything, whether the
+/// build targets x86-64. Knobs that were measured there only
+/// (`PLIRON_EGSAFE_LIVE`, `PLIRON_MASKZX`, `PLIRON_X64_MULHILO`) are on by
+/// default for such a build and opt-in for any other, although the first two
+/// also change aarch64 and wasm code: the gate records where they were
+/// measured, not where they apply. Not derived from the ISA a pass happens
+/// to hold: a wasm build keeps a host ISA for bookkeeping.
+pub fn pliron_set_x64_target(on: bool) {
+    PLIRON_X64_TARGET.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// PLIRON: a knob that is on by default for an x86-64 build
+/// (`pliron_set_x64_target`): `VAR=0` off, `VAR=1` on, on any target.
+/// `env` caches the variable's reading for the caller.
+pub(crate) fn pliron_x64_knob(env: &std::sync::OnceLock<Option<bool>>, var: &str) -> bool {
+    env.get_or_init(|| match std::env::var(var).as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+    .unwrap_or_else(|| PLIRON_X64_TARGET.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 /// PLIRON: name the function this thread compiles next (debug output).
 pub fn pliron_set_fn_name(name: &str) {
     PLIRON_FN_NAME.with(|n| {

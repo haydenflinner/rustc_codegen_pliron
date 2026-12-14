@@ -340,8 +340,8 @@ impl Context {
         Ok(())
     }
 
-    /// PLIRON (`PLIRON_X64_MULHILO=1`, x86-64, opt-in): one `mul` for both
-    /// halves of a 64x64 product.
+    /// PLIRON (`PLIRON_X64_MULHILO`, x86-64, default on since 2026-12-14, `=0`
+    /// off): one `mul` for both halves of a 64x64 product.
     ///
     /// The pipeline splits a widening multiply into `imul a, b` (low half)
     /// and `umulhi a, b` (high half), which is what aarch64 has instructions
@@ -358,8 +358,8 @@ impl Context {
         use crate::ir::{types, Inst, InstBuilder, InstructionData, Opcode, Value};
         use crate::FxHashMap;
 
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_X64_MULHILO").as_deref() == Ok("1")) {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_x64_knob(&ON, "PLIRON_X64_MULHILO") {
             return;
         }
         // Per operand pair: the first `imul`, `umulhi` and `smulhi` of the
@@ -8171,7 +8171,8 @@ impl Context {
         if self.func.dfg.values().all(ok) {
             return true;
         }
-        // PLIRON (`PLIRON_EGSAFE_LIVE=1`, opt-in): the value table keeps the
+        // PLIRON (`PLIRON_EGSAFE_LIVE`, default on for an x86-64 build since
+        // 2026-12-14, `=0` off, `=1` on anywhere): the value table keeps the
         // results of instructions that left the layout. A function whose
         // `i128` multiply `wide128` split into word halves still has the old
         // `i128` values there, failed the test above, and went without any
@@ -8179,8 +8180,8 @@ impl Context {
         // of foldhash: hashbrown's probe loops kept duplicate `bitcast`s and
         // constants no GVN had seen). The egraph visits block parameters and
         // the instructions of the layout only, so only those count.
-        static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*LIVE.get_or_init(|| std::env::var("PLIRON_EGSAFE_LIVE").as_deref() == Ok("1")) {
+        static LIVE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_x64_knob(&LIVE, "PLIRON_EGSAFE_LIVE") {
             return false;
         }
         self.func.layout.blocks().all(|b| {

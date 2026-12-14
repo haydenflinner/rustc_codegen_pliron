@@ -114,3 +114,77 @@ What it leaves open: a function that has emitted an island before `finish`
 skips `relax_short_branches` and gets no guards; `call`, `ret` and indirect
 jumps are not padded; `=2` (blocks hotter than the entry) keeps a third of the
 gain for a fifth of the size (geomean 0.9887x, `.text` +0.6%).
+
+## hashbrown_100k: the egraph never ran on any foldhash caller
+
+Same day, same lane. hashbrown_100k was the last workload with a plain
+instruction gap on Linux (1.083x LLVM's, exact). Per-block counts of
+`bench_hashbrown` (callgrind joined with the listing) showed two local
+shapes: `pmovmskb; movzwl` on every probe, and foldhash's folded multiply as
+`mul` (high half) plus `imul` (low half) where LLVM has one `mul`. An egraph
+rule for the first fired in a reproduction and not in the benchmark. The
+function reached lowering with the same `bitcast` in two blocks and several
+copies of one constant: no egraph step had run on it.
+
+`Context::egraph_safe` keeps functions with a value wider than 64 bits away
+from the egraph (the ISLE prelude's masks are `u64`). It walked the value
+table, and the table keeps the results of instructions that have left the
+layout. `wide128` had split the `i128` multiply long before, the dead `i128`
+values stayed, and the function failed the test in every egraph step of the
+pipeline and on the compile path. Any function that inlines foldhash's hash
+is in that state, on every target.
+
+Three knobs (`vendor/cranelift-codegen/PLIRON_PATCH.md` #178-#180):
+`PLIRON_EGSAFE_LIVE` (only values in the layout count), `PLIRON_MASKZX` (a
+16-lane mask narrowed to `i16` is widened and compared for free),
+`PLIRON_X64_MULHILO` (one `mul` for both halves).
+
+Linux, exact instructions against LLVM (min of 9; the other six workloads
+are unchanged to four digits in every column):
+
+| | default | `EGSAFE_LIVE` | + `MASKZX` | + `MULHILO` |
+|---|---|---|---|---|
+| hashbrown_100k | 1.0829x | 1.0528x | 1.0417x | 1.0079x |
+| syn_parse | 1.0703x | 1.0671x | 1.0671x | 1.0671x |
+
+150 interleaved runs of hashbrown_100k (whole process, about 60M cycles;
+min / 10th percentile, in M cycles): LLVM 51.0 / 53.2, default 51.4 / 53.3,
+`EGSAFE_LIVE` 49.1 / 50.7, + `MASKZX` 50.6 / 52.8, all three 50.5 / 53.1.
+Instructions (median): 97.6M, 105.7M, 102.2M, 102.2M, 98.6M.
+
+Things that are not what they look like:
+
+- `MASKZX` after `EGSAFE_LIVE` removes no instruction here: once the egraph
+  runs, its own rules already drop the `movzwl`, and the knob only turns
+  four `test %cx, %cx` into `test %ecx, %ecx`. The 1.0528x -> 1.0417x of
+  the first table is hashing-seed luck in a min of 9 (the 150-run medians
+  are equal). And the 3% between those two builds' cycles is therefore
+  placement: that is the noise floor of a cycle comparison on this function.
+- `MULHILO` alone (no `EGSAFE_LIVE`) made the function 3.2% longer: the low
+  half now live in `rax` moved three spills into the loops of a function no
+  egraph had cleaned. With the egraph it is -3.5%.
+- Windows (i7-12700K, four runs of 11): geomean 1.004x/1.008x/1.023x/1.009x
+  default, 1.005x/1.005x/1.020x/1.020x `EGSAFE_LIVE`, 1.000x/1.012x/
+  1.009x/1.015x all three; hashbrown_100k moves between 0.96x and 1.16x
+  run to run on every build. No change can be read from it.
+
+### The call, logged
+
+All three are on by default for an x86-64 build (`=0` off), opt-in elsewhere
+(`=1`). `EGSAFE_LIVE`: instructions and cycles both better, nothing worse.
+`MULHILO` and `MASKZX`: fewer instructions or shorter encodings, cycles
+inside the placement noise above on both hosts; taken on the exact counts,
+which is what this repository judges by, and because without them the next
+person finds the same two shapes in the listing. If hashbrown cycles are
+later shown to be worse with `MULHILO`, it is the one to turn off.
+
+`EGSAFE_LIVE` and `MASKZX` are target-independent and are **not** default
+on aarch64 or wasm: nothing was measured there (this lane has x86-64 hosts
+only), and the first changes every function with a dead `i128` in its table,
+which on the held-out programs is every foldhash user (lol_html). The
+default follows a flag the backend sets from the session target
+(`cranelift_codegen::pliron_set_x64_target`), a gate that records where the
+knobs were measured. Worth one `irdiff.py` round on the aarch64 held-out set
+with `PLIRON_EGSAFE_LIVE=1`: the `WIDE128_MULUNLOCK` work of 2026-11-22
+assumed those functions get the egraph once no `i128` instruction is left,
+and they may not have.

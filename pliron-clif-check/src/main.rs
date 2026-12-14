@@ -1124,6 +1124,11 @@ fn backend_isa() -> std::sync::Arc<dyn TargetIsa> {
         cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).expect("host ISA")
     });
     let tname = isa.triple().to_string();
+    // The backend's per-target knob defaults (`src/lib.rs`): on for an
+    // x86-64 build, unless this replays a wasm corpus on an x86-64 host.
+    cranelift_codegen::pliron_set_x64_target(
+        tname.starts_with("x86_64") && !pliron_cfg::env_is("PLIRON_CLIF_WASM", "1"),
+    );
     fb.set(
         "tls_model",
         if tname.contains("windows") {

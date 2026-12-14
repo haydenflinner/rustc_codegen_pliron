@@ -4381,8 +4381,9 @@ entries and is not in this bug class.
     setting: 8 of 40 compare-and-branch pairs on a boundary without it, none
     with it).
 
-178. `egraph_safe` counts only what the layout holds (`PLIRON_EGSAFE_LIVE=1`,
-    opt-in, 2026-12-14; `src/context.rs`). The test that keeps functions with
+178. `egraph_safe` counts only what the layout holds (`PLIRON_EGSAFE_LIVE`,
+    2026-12-14, default on for an x86-64 build, `=0` off, `=1` on for any
+    target; `src/context.rs`, `src/lib.rs` `pliron_set_x64_target`). The test that keeps functions with
     a value wider than 64 bits away from the egraph (#19: the ISLE prelude's
     masks are `u64`) walked the whole value table, which keeps the results of
     instructions that have left the layout. A function whose `i128` multiply
@@ -4400,8 +4401,8 @@ entries and is not in this bug class.
     six unchanged to four digits; 12 functions differ in the binary. Test
     `egraph_safe_counts_only_values_in_the_layout`.
 
-179. A 16-lane mask needs no zero-extension (`PLIRON_MASKZX=1`, opt-in,
-    2026-12-14; `src/opts/pliron.isle`, `src/opts.rs`,
+179. A 16-lane mask needs no zero-extension (`PLIRON_MASKZX`, 2026-12-14,
+    default on for an x86-64 build, `=0` off; `src/opts/pliron.isle`, `src/opts.rs`,
     `src/isa/x64/inst.isle`, `src/isa/x64/lower/isle.rs`). `vhigh_bits.i32`
     of a 128-bit vector has no bit above 15. stdarch's `_mm_movemask_epi8`
     returns `i32`, hashbrown keeps the group mask as `u16`, and each probe
@@ -4414,8 +4415,8 @@ entries and is not in this bug class.
     it was written for (the egraph never saw it); with it hashbrown_100k
     1.0528x -> 1.0417x instructions.
 
-180. One `mul` for both halves of a product (`PLIRON_X64_MULHILO=1`, x86-64,
-    opt-in, 2026-12-14; `src/context.rs`, `x64_mul_hilo`). `umulhi a, b` is a
+180. One `mul` for both halves of a product (`PLIRON_X64_MULHILO`, x86-64,
+    2026-12-14, default on, `=0` off; `src/context.rs`, `x64_mul_hilo`). `umulhi a, b` is a
     one-operand `mul` whose low half in `rax` is discarded, and the `imul a,
     b` next to it computes that half again (foldhash: `mov; mul; imul; xor`,
     LLVM `mul; xor`). After the compile path's egraph, an `imul` and a
@@ -4427,3 +4428,15 @@ entries and is not in this bug class.
     egraph the function sits at the register limit, and the low half now
     live in `rax` moved three spills into its loops. Test
     `mul_hilo_and_mask_zx` (both knobs).
+
+181. Per-target defaults for #178-#180 (`src/lib.rs`): the three knobs were
+    measured on x86-64 only, and the first two also change aarch64 and wasm
+    code. `pliron_set_x64_target(bool)` is called by the backend with the
+    session's target (and by `clif-check` for an x86-64 replay);
+    `pliron_x64_knob` reads `VAR=0`/`VAR=1` and otherwise that flag. The flag
+    is not derived from an ISA: a wasm build keeps a host ISA for bookkeeping,
+    and an x86-64 host would then compile wasm differently from an aarch64
+    one. hashbrown_100k cycles, 150 interleaved runs (min / p10, M cycles):
+    LLVM 51.0 / 53.2, before 51.4 / 53.3, #178 49.1 / 50.7, all three 50.5 /
+    53.1; #179 changes no instruction once #178 is on, so the 3% between the
+    last two is placement. Windows: no readable change.
