@@ -855,6 +855,113 @@ the first thing to try.
 Not run for the flip: Linux `test.sh`, `harness/crates.py`, the held-out
 programs, wasm, aarch64, compile time.
 
+## Wave 9: the null test of a found `HashMap::get` (`PLIRON_NN_KOFF`)
+
+hashbrown_100k was 1.083x LLVM's instructions, +7.6M, all of it inside
+`appbench::bench_hashbrown` (everything is inlined into it on both
+sides). Reading the two listings side by side, most of the difference
+is in the x64 lane (see "For the x64 lane" below); one piece is not.
+After a lookup that hit, our code tested the reference it had just
+computed against null:
+
+```
+lea  -8(%r8),%rax      ; &bucket.as_ref().1
+cmp  %rbx,%rax         ; == null ?
+je   ...
+```
+
+`HashMap::get` is `self.find(k).map(|bucket| &bucket.as_ref().1)`.
+`find` returns `Option<Bucket<T>>`, a pointer or 0; `bucket.as_ptr()`
+is `ptr.sub(1)` (16 bytes here) and the field is 8 bytes in. In CLIF,
+from the function as lowered:
+
+```
+block(v305: i64):                 ; the join of the bucket pointer and 0
+    v318 = iadd v305, -16         ; derived v318:v305
+    v320 = iadd v318, 8           ; derived v320:v318
+    v324 = icmp eq v320, 0
+```
+
+`derived` records that an inbounds offset is null only if its base is,
+and every proof in `jumpthread::NonNull` walks from the offset to the
+base and asks about the base. Here the base is the `Option`: nothing
+says it is non-null, and nothing should. The site-qualified facts were
+the first suspect (`loadfwd` merges the table's `!nonnull` control
+loads) and a late site-aware fold was written and thrown away: the
+chain ends at `v305` with no fact of any kind.
+
+No fact about the base is needed. `derived` gives `v320 == 0` only if
+`v318 == 0`, and `v318 + 8` and `v318` are not both 0, so `v320` is not
+0. That is all `PLIRON_NN_KOFF` adds (`NonNull::const_offset_of_base`):
+`v = b + k` or `b - k`, `b` the live base `derived` records for `v`
+(not one recovered by position after the base was deleted), `k` a
+constant that is not 0 in `v`'s width. It is a consequence of the
+contract the existing rules rest on, not a wider reading of `inbounds`;
+LLVM's `isGEPKnownNonNull` reaches the same conclusion by walking an
+inbounds GEP's indices. The constant has to be added to the recorded
+base itself. The first version only asked for "a marked value that is
+something plus a constant", which is wrong: a GEP by `i` that a pass
+reassociates to `(b + j) + 8` is still marked with base `b`, and with
+`b` null and `j == -8` it is null, legitimately. The unit test keeps
+that shape.
+
+Two modes, because the first measurement was a trade:
+
+| | syn | serde | toml | regex | flate2 | sha256 | tiny_skia | hashbrown | `.text` |
+|---|---|---|---|---|---|---|---|---|---|
+| off | 2369.29 | 694.48 | 1233.69 | 3585.51 | 1358.61 | 4823.07 | 205.82 | 105.34 | 3,264,087 |
+| `=1` | 2368.11 | 694.48 | 1233.69 | 3585.51 | 1358.61 | 4823.07 | 205.82 | 103.66 | 3,263,911 |
+| `=2` | 2367.77 | 692.91 | 1239.78 | 3585.49 | 1358.61 | 4823.07 | 205.82 | 103.89 | 3,263,159 |
+
+(Linux x86-64, `instructions:u` in millions, 7975a8c3 + lane; 8/8
+checksums for both modes; the unset build is byte-identical to Wave 8's
+default. hashbrown's count moves 0.3% between runs, the others 0.001%.)
+
+`=2` uses the rule inside every proof, so block parameters become
+non-null through it. toml_roundtrip's +6.1M is one function,
+`toml_write::string::write_toml_value` (+6.24M, +11.7%), and the cause
+is an ordering inside `jumpthread::run_rnn`, found with
+`PLIRON_TRACE=pliron::jumpthread=trace` on the recorded function:
+
+* The loop's `Option<&u8>` is a parameter `p = phi(0, cursor + 1)`.
+  With the rule `cursor + 1` is non-null, so the parameter-null fold
+  (`PLIRON_PARAMNULL`: "`p == 0` iff the zero edge was taken, and every
+  edge comes through one `brif c`") rewrites the tests of `p` to `c`.
+  That fold runs first, before any threading round.
+* Without the rule the test stayed a test of `p`, and `round` threaded
+  the edge that passes 0 past the join, straight to the loop exit. The
+  join then has one predecessor and dissolves, and four null tests
+  further down fold in the final fixpoint. With the tests rewritten to
+  `c` there is no constant on the edge to thread on, the join stays,
+  and `latchspec` then makes a different choice in the loop.
+
+So the parameter-null fold takes a test the threader would have used
+better. That is an ordering question in the threader (thread first, or
+teach `round` the guard's side), not a property of the rule, and it is
+open. `=1` applies the rule only to the value a null test compares
+directly, which is the hashbrown shape and cannot reach a parameter.
+
+Checked for `=1`: unit test (differential check included; it fails with
+the rule widened to any base), `clif-check report --check` under
+`PLIRON_VERIFY=full` on the 10,859-function appbench corpus, the same
+rows with the knob on and off (9,711 ok, 1,122 inconclusive, 26 that do
+not parse).
+
+### For the x64 lane (not this lane's files)
+
+What is left of hashbrown_100k's gap, from the listing of
+`bench_hashbrown`:
+
+* foldhash's folded multiply is `mul` and then a separate `imul` for the
+  low half: `umulhi` and the `imul` of the same operands are not fused
+  into one widening `mul` (LLVM: one `mulq`, then `xor`).
+* The all-ones vector for the group match is reloaded from a stack slot
+  in the probe loop instead of `pcmpeqd xmm, xmm`.
+* `movzwl` after `pmovmskb` (the mask is already zero-extended), an
+  eager `lea -1(mask)` for `mask & (mask - 1)` on the path that does not
+  need it, the probe stride spilled to the stack, and register shuffles
+  around `mul` (`rax`/`rdx`).
+
 ## Next
 
 * After Wave 8: syn_parse 1.032x LLVM's instructions, toml_roundtrip

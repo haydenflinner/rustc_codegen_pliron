@@ -783,3 +783,116 @@ block4:
     let fold = ["PLIRON_UNREACH_FOLD_NATIVE"];
     assert_eq!(unreach::modes(false, true, on(&fold)), (true, false));
 }
+
+/// `HashMap::get` on a hit: `find` hands back `Option<Bucket>` (the bucket
+/// pointer or 0), `bucket.as_ptr()` is that pointer minus one element and
+/// `&(*p).1` adds the field offset, and the caller tests the `Option<&V>`
+/// it gets against null. The base of the two offsets is the join of a
+/// pointer and 0, so no proof that starts at the base says the result is
+/// non-null. None is needed: `derived` says the offset is null only if its
+/// base is, and `b + 8` and `b` are not both 0. hashbrown_100k kept
+/// `lea; cmp; je` on every hit.
+#[test]
+fn nn_koff_folds_the_null_test_of_a_constant_offset_of_its_recorded_base() {
+    use cranelift_codegen::ir::{Function, Value};
+    use pliron_clif_opt::diffcheck::{Config, Facts, check};
+    use rustc_hash::FxHashSet;
+
+    // v5 is the `Option<Bucket>`. block3 tests `&(*bucket.sub(1)).1` (v9,
+    // recorded base v7), block5 an offset by a run-time index (v13), block7
+    // a constant offset with no mark (v18), block9 a marked constant offset
+    // whose recorded base (v0) is not the value the constant is added to.
+    let src = "function %f(i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64):
+    brif v1, block1, block2
+block1:
+    jump block3(v0)
+block2:
+    v3 = iconst.i64 0
+    jump block3(v3)
+block3(v5: i64):
+    v6 = iconst.i64 -16
+    v7 = iadd v5, v6
+    v8 = iconst.i64 8
+    v9 = iadd v7, v8
+    v10 = iconst.i64 0
+    v11 = icmp eq v9, v10
+    brif v11, block4, block5
+block4:
+    v12 = iconst.i64 7
+    return v12
+block5:
+    v13 = iadd.i64 v0, v2
+    v14 = iconst.i64 0
+    v15 = icmp eq v13, v14
+    brif v15, block6, block7
+block6:
+    v16 = iconst.i64 8
+    return v16
+block7:
+    v17 = iconst.i64 24
+    v18 = iadd.i64 v0, v17
+    v19 = iconst.i64 0
+    v20 = icmp eq v18, v19
+    brif v20, block8, block9
+block8:
+    v21 = iconst.i64 9
+    return v21
+block9:
+    v22 = iadd.i64 v0, v2
+    v23 = iconst.i64 32
+    v24 = iadd v22, v23
+    v25 = iconst.i64 0
+    v26 = icmp eq v24, v25
+    brif v26, block10, block11
+block10:
+    v27 = iconst.i64 10
+    return v27
+block11:
+    return v9
+}";
+    let v = Value::from_u32;
+    let icmp_on = |f: &Function, x: Value| {
+        f.layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .any(|i| f.dfg.insts[i].opcode() == Opcode::Icmp && f.dfg.inst_args(i).contains(&x))
+    };
+    let run = |mode: u8| {
+        let before = parse_functions(src).expect("parse").remove(0);
+        let mut after = before.clone();
+        // One value is known non-null (the fixpoint is skipped with none),
+        // and it is not on any chain the tests walk.
+        let nonnull: FxHashSet<Value> = [v(1)].into_iter().collect();
+        let mut derived = pliron_clif_opt::vmap::VMap::default();
+        derived.insert(v(7), v(5));
+        derived.insert(v(9), v(7));
+        derived.insert(v(13), v(0));
+        derived.insert(v(24), v(0));
+        let facts_derived = derived.clone();
+        pliron_clif_opt::jumpthread::with_nn_koff_for_test(mode, || {
+            pliron_clif_opt::jumpthread::run(&mut after, &nonnull, &mut derived, u32::MAX)
+        });
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verifier::verify_function(&after, &flags).expect("valid CLIF");
+        let mut facts = Facts::default();
+        facts.derived = Some(&facts_derived);
+        if let Err(m) = check(&before, &after, &facts, &Config::default()) {
+            panic!("{m}\n{}", after.display());
+        }
+        after
+    };
+    let off = run(0);
+    assert!(icmp_on(&off, v(9)), "without the rule the hit keeps its null test:\n{}", off.display());
+    for mode in [1, 2] {
+        let on = run(mode);
+        assert!(!icmp_on(&on, v(9)), "mode {mode}: the hit's null test folds:\n{}", on.display());
+        // An offset that may be 0 says nothing about a base that may be
+        // null; a constant offset with no mark is plain arithmetic; and a
+        // constant added to anything but the recorded base proves nothing
+        // (`derived` has `v24` null only if `v0` is: `v0 = 0, v2 = -32`).
+        assert!(icmp_on(&on, v(13)), "mode {mode}:\n{}", on.display());
+        assert!(icmp_on(&on, v(18)), "mode {mode}:\n{}", on.display());
+        assert!(icmp_on(&on, v(24)), "mode {mode}:\n{}", on.display());
+    }
+}

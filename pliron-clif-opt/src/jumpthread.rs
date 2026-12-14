@@ -491,6 +491,22 @@ pub struct NonNull<'a> {
     /// width). The i64-only seed left wasm's `Option`-niche `eqz(ptr)`
     /// tests unfolded.
     nn_anyint: bool,
+    /// `PLIRON_NN_KOFF=1|2` (opt-in): `v = b + k`, `b` the base `derived`
+    /// records for `v` and `k` a non-zero constant, is non-null whatever
+    /// is known of `b`. `derived` says `v` is null only if `b` is, and
+    /// `b + k` and `b` are not both 0, so this is a consequence of the
+    /// fact the other rules use, not a new assumption (LLVM's
+    /// `isGEPKnownNonNull` walks an inbounds GEP's indices for the same
+    /// conclusion). `bucket.sub(1)` and `&(*p).1` need no proof for
+    /// `bucket` or `p`: the base of a found `HashMap::get`'s `Option<&V>`
+    /// is the join of the bucket pointer and the `None` of `find`, and
+    /// the test of the `Option<&V>` stayed in the lookup loop.
+    /// `=1`: only for the value a null test compares
+    /// (`fold_null_tests`). `=2`: in every proof, block parameters
+    /// included; measured worse, a parameter test it rewrites to its
+    /// guard is one `round` would have threaded (toml_write's
+    /// `write_toml_value`, +11.7% instructions).
+    nn_koff: u8,
     /// `new_ext` only: per block, the `(address, offset)` pairs a load or
     /// store dereferenced in it or its unique-predecessor chain. See
     /// `deref_step`.
@@ -527,6 +543,7 @@ impl<'a> NonNull<'a> {
             nn_addr: crate::pass_enabled("PLIRON_NN_ADDR"),
             nn_bb: crate::env_is("PLIRON_NNBB", "1"),
             nn_anyint: crate::pass_enabled("PLIRON_NN_ANYINT"),
+            nn_koff: nn_koff_mode(),
             deref: ext.then(|| deref_chains(func, cfg)),
         };
         if loads.is_empty() {
@@ -671,6 +688,7 @@ impl<'a> NonNull<'a> {
             nn_addr: crate::pass_enabled("PLIRON_NN_ADDR"),
             nn_bb: crate::env_is("PLIRON_NNBB", "1"),
             nn_anyint: crate::pass_enabled("PLIRON_NN_ANYINT"),
+            nn_koff: nn_koff_mode(),
             deref: None,
         }
     }
@@ -844,6 +862,9 @@ impl<'a> NonNull<'a> {
                     deps.insert(v);
                     continue 'terms;
                 }
+                if self.nn_koff >= 2 && self.const_offset_of_base(func, v) {
+                    continue 'terms;
+                }
                 if let Some(i) = func.dfg.value_def(v).inst()
                     && let InstructionData::Ternary {
                         opcode: Opcode::Select,
@@ -911,6 +932,69 @@ fn dependents_entry(
         if !l.contains(&ci) {
             l.push(ci);
         }
+    }
+}
+
+thread_local! {
+    static TEST_NN_KOFF: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_NN_KOFF` on the current thread for `f` (tests).
+pub fn with_nn_koff_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NN_KOFF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_NN_KOFF.with(|c| c.replace(Some(mode))));
+    f()
+}
+
+fn nn_koff_mode() -> u8 {
+    TEST_NN_KOFF.with(|c| c.get()).unwrap_or_else(|| {
+        static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| match crate::env_get("PLIRON_NN_KOFF") {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        });
+        *M
+    })
+}
+
+impl NonNull<'_> {
+    /// `v` is `b + k` or `b - k`, `b` the live base `derived` records for
+    /// `v` (not one recovered by position) and `k` a constant that is not
+    /// 0 in `v`'s width. See `nn_koff`.
+    fn const_offset_of_base(&self, func: &Function, v: Value) -> bool {
+        let Some(&b) = self.derived.get(&v) else {
+            return false;
+        };
+        let Some(b) = func.dfg.try_resolve_aliases(b) else {
+            return false;
+        };
+        if !func.dfg.value_is_real(b) {
+            return false;
+        }
+        let Some(i) = func.dfg.value_def(v).inst() else {
+            return false;
+        };
+        let none = FxHashMap::default();
+        let w = bits(func, v).unwrap_or(64);
+        let nz = |a: Value| known(func, &none, a).is_some_and(|k| mask(k, w) != 0);
+        let is_b = |a: Value| func.dfg.resolve_aliases(a) == b;
+        match func.dfg.insts[i] {
+            InstructionData::Binary { opcode: Opcode::Iadd, args } => {
+                (is_b(args[0]) && nz(args[1])) || (is_b(args[1]) && nz(args[0]))
+            }
+            InstructionData::Binary { opcode: Opcode::Isub, args } => is_b(args[0]) && nz(args[1]),
+            _ => false,
+        }
+    }
+
+    /// The `PLIRON_NN_KOFF` rule for the operand of a null test.
+    fn koff_test(&self, func: &Function, v: Value) -> bool {
+        self.nn_koff >= 1 && self.const_offset_of_base(func, func.dfg.resolve_aliases(v))
     }
 }
 
@@ -1686,7 +1770,10 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
             if pliron_cfg::tracing_on() {
                 tracing::trace!(target: "pliron::jumpthread", "nulltest {inst}: x={x} (from {}) nn={}", args[0], nn.is_m_at(func, x, ProgramPoint::Inst(inst), &mut nnm));
             }
-            if nn.is_m_at(func, x, ProgramPoint::Inst(inst), &mut nnm) || rnn.zip(ib).is_some_and(|(r, ib)| r.holds(func, nn.derived, x, ib)) {
+            if nn.is_m_at(func, x, ProgramPoint::Inst(inst), &mut nnm)
+                || rnn.zip(ib).is_some_and(|(r, ib)| r.holds(func, nn.derived, x, ib))
+                || nn.koff_test(func, x)
+            {
                 hits.push((inst, Fold::Const((cond == IntCC::NotEqual) as i64)));
                 continue;
             }

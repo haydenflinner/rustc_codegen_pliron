@@ -1609,6 +1609,27 @@ time, memory, code size, stack frames) in ~20 min and writes
   `inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_constants_by_reference`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 8".
+- `PLIRON_NN_KOFF=1|2` (opt-in, 2026-12-14; `jumpthread::NonNull`) — a
+  null test of `v = b + k` folds when `b` is the base `derived` records
+  for `v` and `k` is a non-zero constant, whatever is known of `b`:
+  `derived` says `v` is null only if `b` is, and `b + k` and `b` are not
+  both 0, so it follows from the fact the other rules use (LLVM's
+  `isGEPKnownNonNull` walks an inbounds GEP's indices to the same
+  conclusion). The constant must be added to the recorded base itself:
+  `(b + i) + 8` proves nothing. hashbrown's `HashMap::get` returns
+  `find(..).map(|bucket| &bucket.as_ref().1)`: `bucket - 16 + 8`, with
+  `bucket` the join of the bucket pointer and `None`, so the caller's test
+  of the `Option<&V>` stayed in the lookup loop (`lea; cmp; je` per hit).
+  `=1`: for the value a null test compares. Linux x86-64, 8-app bench,
+  exact instructions: hashbrown_100k -1.59% (1.083x -> 1.066x LLVM),
+  syn_parse -0.05%, the other six identical; `.text` -176 B. `=2`: in
+  every non-null proof, block parameters included; measured mixed
+  (serde_json -0.23%, toml_roundtrip +0.49%: a parameter test rewritten
+  to its guard is one the threader would have threaded, toml_write's
+  `write_toml_value` +11.7%). Test
+  `nn_koff_folds_the_null_test_of_a_constant_offset_of_its_recorded_base`
+  (`pliron-clif-opt/tests/carbon_toml_syn.rs`, differentially checked);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 9".
 - `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
   default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
   callee that passes the plain score and that only `fanin` would refuse:
