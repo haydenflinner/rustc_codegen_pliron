@@ -2041,10 +2041,18 @@ pub fn run(
     // caller's growth budget: it is a call wrapper, and inlining it costs
     // about the call it replaces. `drop_glue::<RawVec<u8>>` (63 raw ops,
     // `cost=83 t=64`) was a call at 1106 sites of lol_html.
+    // `PLIRON_INLINE_LEAN_X64` is the same knob read on x86-64 only, when
+    // `PLIRON_INLINE_LEAN` is unset: the target records where a value was
+    // measured (the 8-app bench on Linux and Windows), not a property of
+    // the architecture. The held-out aarch64 programs have a number for 32
+    // only, and pulldown-cmark lost there.
     let lean_k: usize = if always_only {
         0
     } else {
-        crate::env_get("PLIRON_INLINE_LEAN").and_then(|s| s.parse().ok()).unwrap_or(0)
+        crate::env_get("PLIRON_INLINE_LEAN")
+            .or_else(|| if st.target.is_x64() { crate::env_get("PLIRON_INLINE_LEAN_X64") } else { None })
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     };
     // `PLIRON_INLINE_LEANCOST=<w>` (default 2 with the FP shape gate,
     // `0` off): a callee with at
