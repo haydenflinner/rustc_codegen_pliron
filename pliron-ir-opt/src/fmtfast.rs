@@ -44,15 +44,51 @@ use crate::inline::{blocks_iter, direct_callee, ops_into};
 use crate::state::{CallInfo, ConstVal, Exts, State};
 use crate::types::{TyK, classify, size_align};
 
+thread_local! {
+    static TEST_FMTFAST_EXT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn fmtfast_ext() -> bool {
+    TEST_FMTFAST_EXT
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_FMTFAST_EXT", "1"))
+}
+
+/// Override `PLIRON_FMTFAST_EXT` on the current thread for `f` (tests).
+pub fn with_fmtfast_ext_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FMTFAST_EXT.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_FMTFAST_EXT.with(|c| c.replace(Some(on))));
+    f()
+}
+
 fn is_fmt_write(sym: &str) -> bool {
     sym.contains("4core3fmt5write")
 }
 
-fn is_display_str(sym: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrFmt {
+    /// `<&str as Display>::fmt`: `value` points to `(data, len)`.
+    RefStr,
+    /// `<&&str as Display>::fmt`: `value` points to a pointer to `(data, len)`.
+    RefRefStr,
+}
+
+fn classify_display_str(sym: &str, ext: bool) -> Option<StrFmt> {
     // `_RNvXs1i_NtNt..._4core3fmtReNtB6_7Display3fmt...`: `Re` is `&str`.
     // The exact impl method is still recognizable when the instantiation is
     // a cross-CGU copy with the crate discriminator/path prefix around it.
-    sym.contains("4core3fmtReNtB6_7Display3fmt")
+    if sym.contains("4core3fmtReNtB6_7Display3fmt") {
+        return Some(StrFmt::RefStr);
+    }
+    if ext && sym.contains("4core3fmtRReNtB") && sym.contains("7Display3fmt") {
+        return Some(StrFmt::RefRefStr);
+    }
+    None
 }
 
 fn width_of(ctx: &Context, st: &State, ty: TypeHandle) -> Option<u32> {
@@ -804,12 +840,12 @@ fn replace_call(
 }
 
 /// The proven form of a template piece. For a string placeholder only the
-/// address of the captured `&str` object is needed; its two fields are read
-/// at the point where core's formatter would have read them.
+/// address of the captured `&str` (or `&&str`) object is needed; its two
+/// fields are read at the point where core's formatter would have read them.
 #[derive(Clone, Copy)]
 enum ProvenPiece {
     Literal { off: u64, len: u64 },
-    Str { value: Value },
+    Str { value: Value, kind: StrFmt },
 }
 
 /// Prove every dynamic piece before inserting anything, so a late refusal
@@ -823,6 +859,7 @@ fn prove_pieces(
     call: Ptr<Operation>,
     fmtargs: Value,
     pieces: &[Piece],
+    ext: bool,
 ) -> Option<Vec<ProvenPiece>> {
     let needs_args = pieces.iter().any(|p| matches!(p, Piece::Str { .. }));
     let mem = if needs_args {
@@ -849,10 +886,10 @@ fn prove_pieces(
                 let Some(ConstVal::Sym { sym, off: 0 }) = st.consts.get(formatter) else {
                     return None;
                 };
-                if !is_display_str(sym) {
+                let Some(kind) = classify_display_str(sym, ext) else {
                     return None;
-                }
-                out.push(ProvenPiece::Str { value });
+                };
+                out.push(ProvenPiece::Str { value, kind });
             }
         }
     }
@@ -877,17 +914,28 @@ fn emit_piece(
             let len = crate::sroa::mk_const(ctx, st, len_ty, ConstVal::Bits(len as u128));
             (data, len)
         }
-        ProvenPiece::Str { value } => {
+        ProvenPiece::Str { value, kind } => {
             // `<&str as Display>::fmt` receives a pointer to the captured
-            // `&str` object. With default options it is exactly a `write_str`
-            // of that object's data pointer and length.
+            // `&str` object (`&&str` adds one thin-pointer indirection).
+            // With default options it is exactly a `write_str` of that
+            // object's data pointer and length.
             let ptr_ty: TypeHandle = PointerType::get(ctx, 0).into();
-            let dpl = LoadOp::new(ctx, value, ptr_ty);
+            let str_ptr = match kind {
+                StrFmt::RefStr => value,
+                StrFmt::RefRefStr => {
+                    let il = LoadOp::new(ctx, value, ptr_ty);
+                    il.set_alignment(ctx, st.target.ptr_bytes() as u32);
+                    let io = il.get_operation();
+                    io.insert_before(ctx, before);
+                    io.deref(ctx).get_result(ctx, 0)
+                }
+            };
+            let dpl = LoadOp::new(ctx, str_ptr, ptr_ty);
             dpl.set_alignment(ctx, st.target.ptr_bytes() as u32);
             let dp = dpl.get_operation();
             dp.insert_before(ctx, before);
             let data = dp.deref(ctx).get_result(ctx, 0);
-            let lp = crate::sroa::ptr_plus(ctx, st, value, st.target.ptr_bytes(), before);
+            let lp = crate::sroa::ptr_plus(ctx, st, str_ptr, st.target.ptr_bytes(), before);
             let llo = LoadOp::new(ctx, lp, len_ty);
             llo.set_alignment(ctx, st.target.ptr_bytes() as u32);
             let ll = llo.get_operation();
@@ -932,14 +980,90 @@ fn replace_no_writes(ctx: &mut Context, st: &mut State, call: Ptr<Operation>) ->
     true
 }
 
+/// Replace a single-write `core::fmt::write(output, vtable, ...)` whose
+/// `vtable` is a runtime SSA pointer (`&mut Formatter` / `&mut dyn Write`) by
+/// loading `write_str` from slot 3 of `vtable` and calling it indirectly.
+fn replace_indirect_call(
+    ctx: &mut Context,
+    st: &mut State,
+    call: Ptr<Operation>,
+    vtable: Value,
+    output: Value,
+    data: Value,
+    len: Value,
+    len_ty: TypeHandle,
+) -> bool {
+    let Some(orig_info) = st.calls.get(call) else {
+        return false;
+    };
+    let ret_ext = orig_info.exts.ret;
+    let orig_cc = orig_info.cc;
+    let res_ty = call.deref(ctx).get_result(ctx, 0).get_type(ctx);
+    let ptr_ty: TypeHandle = PointerType::get(ctx, 0).into();
+    let fty = FuncType::get(ctx, res_ty, vec![ptr_ty, ptr_ty, len_ty], false);
+    let fn_ty: TypeHandle = fty.into();
+
+    let fn_slot = crate::sroa::ptr_plus(ctx, st, vtable, 3 * st.target.ptr_bytes(), call);
+    let fl = LoadOp::new(ctx, fn_slot, ptr_ty);
+    fl.set_alignment(ctx, st.target.ptr_bytes() as u32);
+    let flop = fl.get_operation();
+    let loc = call.deref(ctx).loc();
+    flop.deref_mut(ctx).set_loc(loc.clone());
+    flop.insert_before(ctx, call);
+    let fn_ptr = flop.deref(ctx).get_result(ctx, 0);
+
+    let nc = CallOp::new(
+        ctx,
+        CallOpCallable::Indirect(fn_ptr),
+        fty,
+        vec![output, data, len],
+    )
+    .get_operation();
+    nc.deref_mut(ctx).set_loc(loc);
+    nc.insert_before(ctx, call);
+
+    let exts = Exts {
+        params: vec![crate::state::ArgExt::None; 3],
+        ret: ret_ext,
+        sret_size: 0,
+    };
+    let mut ci = plain_call(fn_ty, exts, "");
+    ci.callee = None;
+    ci.cc = orig_cc;
+    st.calls.insert(nc, ci);
+
+    let old = call.deref(ctx).get_result(ctx, 0);
+    let new = nc.deref(ctx).get_result(ctx, 0);
+    old.replace_all_uses_with(ctx, &new);
+    if let Some(u) = st.invokes.remove(call) {
+        st.invokes.insert(nc, u);
+    }
+    if let Some(e) = st.expect.remove(call) {
+        st.expect.insert(nc, e);
+    }
+    if let Some(h) = st.inline_hist.remove(call) {
+        st.inline_hist.insert(nc, h);
+    }
+    if st.last_call == Some(call) {
+        st.last_call = Some(nc);
+    }
+    st.calls.remove(call);
+    Operation::erase(call, ctx);
+    true
+}
+
 /// Replace a multi-piece call by all of its writes in order. This is exact
 /// only when every write returns `Ok`: core's loop stops at the first error,
 /// while this straight-line sequence cannot model that control dependence
-/// without splitting the block. Invoke sites are rejected for the same CFG
-/// reason; one-piece rewrites above can move the invoke edge exactly.
+/// without splitting the block. Under `PLIRON_FMTFAST_EXT=1`, invoke sites
+/// with a 0-argument landing pad are also rewritten by attaching the same
+/// unwind pad to each piece and splitting the block after each invoke.
+#[allow(clippy::too_many_arguments)]
 fn replace_sequence(
     ctx: &mut Context,
     st: &mut State,
+    dom_slot: &mut Option<crate::domcheck::Dom>,
+    dead_slot: &mut Option<FxHashMap<Value, FxHashSet<Ptr<pliron::basic_block::BasicBlock>>>>,
     call: Ptr<Operation>,
     method: &WriteStr,
     output: Value,
@@ -947,30 +1071,56 @@ fn replace_sequence(
     len_ty: TypeHandle,
     pieces: &[ProvenPiece],
     infallible: &mut FxHashMap<String, bool>,
+    ext: bool,
 ) -> bool {
-    if st.invokes.contains(call) || !write_str_infallible_cached(ctx, st, method, infallible) {
+    if !write_str_infallible_cached(ctx, st, method, infallible) {
         return false;
     }
-    let mut last = None;
+    let unwind = st.invokes.get(call).copied();
+    if let Some((pad, _)) = unwind
+        && (!ext || pad.deref(ctx).get_num_arguments() != 0)
+    {
+        return false;
+    }
+    if TypedHandle::<FuncType>::from_handle(method.ty, ctx).is_err() {
+        return false;
+    }
+    let mut created = Vec::with_capacity(pieces.len());
     for &piece in pieces {
         let (data, len) = emit_piece(ctx, st, call, template, len_ty, piece);
         let Some(nc) = make_write_call(ctx, st, call, method, output, data, len) else {
             return false;
         };
-        last = Some(nc);
+        if let Some(u) = unwind {
+            st.invokes.insert(nc, u);
+        }
+        created.push(nc);
     }
     if let Some(ok) = ok_const(ctx, st, call) {
         call.deref(ctx)
             .get_result(ctx, 0)
             .replace_all_uses_with(ctx, &ok);
     }
+    st.invokes.remove(call);
     st.expect.remove(call);
     st.inline_hist.remove(call);
     if st.last_call == Some(call) {
-        st.last_call = last;
+        st.last_call = created.last().copied();
     }
     st.calls.remove(call);
     Operation::erase(call, ctx);
+    if unwind.is_some() {
+        let mut split_any = false;
+        for nc in created {
+            if crate::inline::end_block_at_invoke(ctx, st, nc).is_some() {
+                split_any = true;
+            }
+        }
+        if split_any {
+            *dom_slot = None;
+            *dead_slot = None;
+        }
+    }
     true
 }
 
@@ -986,6 +1136,7 @@ fn rewrite_site(
     call: Ptr<Operation>,
     infallible: &mut FxHashMap<String, bool>,
 ) -> bool {
+    let ext = fmtfast_ext();
     let c = Operation::get_op::<CallOp>(call, ctx).unwrap();
     let args = c.args(ctx);
     let [output, vtable, template, fmtargs] = args.as_slice() else {
@@ -1004,7 +1155,41 @@ fn rewrite_site(
     }
     let (output, vtable, template, fmtargs) = (*output, *vtable, *template, *fmtargs);
     let Some(method) = write_str_method(ctx, st, images, vtable) else {
-        return false;
+        // Dynamic SSA `vtable` (`&mut Formatter` / `&mut dyn fmt::Write`):
+        // single-piece templates still reduce to one `vtable.write_str` call.
+        // Reject known global symbols (`sym_off` is `Some`), which failed
+        // `write_str_method` because the global is mutable or malformed.
+        if !ext || sym_off(ctx, st, vtable).is_some() {
+            return false;
+        }
+        let len_ty: TypeHandle = pliron::builtin::types::IntegerType::get(
+            ctx,
+            st.target.ptr_bits,
+            pliron::builtin::types::Signedness::Signless,
+        )
+        .into();
+        if let Some(bits) = const_bits_deep(ctx, st, fmtargs, 0)
+            && bits & 1 == 1
+        {
+            let len = crate::sroa::mk_const(ctx, st, len_ty, ConstVal::Bits(bits >> 1));
+            return replace_indirect_call(ctx, st, call, vtable, output, template, len, len_ty);
+        }
+        let Some(pieces) = decode_template(ctx, st, images, template) else {
+            return false;
+        };
+        if pieces.is_empty() {
+            return replace_no_writes(ctx, st, call);
+        }
+        if pieces.len() != 1 {
+            return false;
+        }
+        let Some(proven) = prove_pieces(
+            ctx, st, dom_slot, dead_slot, fop, call, fmtargs, &pieces, ext,
+        ) else {
+            return false;
+        };
+        let (data, len) = emit_piece(ctx, st, call, template, len_ty, proven[0]);
+        return replace_indirect_call(ctx, st, call, vtable, output, data, len, len_ty);
     };
     let TyK::Func(_, wargs, false) = classify(ctx, method.ty) else {
         return false;
@@ -1027,8 +1212,9 @@ fn rewrite_site(
     if pieces.is_empty() {
         return replace_no_writes(ctx, st, call);
     }
-    let Some(proven) = prove_pieces(ctx, st, dom_slot, dead_slot, fop, call, fmtargs, &pieces)
-    else {
+    let Some(proven) = prove_pieces(
+        ctx, st, dom_slot, dead_slot, fop, call, fmtargs, &pieces, ext,
+    ) else {
         return false;
     };
     if proven.len() == 1 {
@@ -1036,7 +1222,8 @@ fn rewrite_site(
         return replace_call(ctx, st, call, &method, output, data, len);
     }
     replace_sequence(
-        ctx, st, call, &method, output, template, len_ty, &proven, infallible,
+        ctx, st, dom_slot, dead_slot, call, &method, output, template, len_ty, &proven,
+        infallible, ext,
     )
 }
 

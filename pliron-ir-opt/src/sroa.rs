@@ -2667,6 +2667,49 @@ pub fn run_in(ctx: &mut Context, st: &mut State, fns: &FxHashSet<String>) {
     run_impl(ctx, st, Some(fns));
 }
 
+/// Post-SROA SSA simplification (`PLIRON_SROA_POSTSIMP=1`): collapse block
+/// arguments, constant casts/pointer-int tags, arithmetic, and constant
+/// branches exposed by `sroa` + `irunroll` before `constload` / `fmtfast` /
+/// `devirt` / `guardelim`.
+pub fn post_simplify_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
+    if !crate::opt_body(ctx, st, f) {
+        return;
+    }
+    if crate::pass_enabled("PLIRON_PHISIMP") {
+        crate::phisimp::run_fn(ctx, st, f);
+    }
+    let mut erased_blocks = false;
+    for _ in 0..2 {
+        let mut changed = 0;
+        changed += crate::cleanup::fold_const_ops(ctx, st, f);
+        if crate::pass_enabled("PLIRON_INSTCOMBINE") {
+            changed += crate::instcombine::run_one(ctx, st, f);
+        }
+        changed += crate::cleanup::fold_const_ops(ctx, st, f);
+        let brs = crate::cleanup::fold_branches(ctx, st, f);
+        changed += brs;
+        if brs > 0 {
+            erased_blocks = true;
+            if crate::pass_enabled("PLIRON_PHISIMP") {
+                changed += crate::phisimp::run_fn(ctx, st, f);
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+    if erased_blocks {
+        for op in allocas(ctx, f) {
+            let a = op.deref(ctx).get_result(ctx, 0);
+            if !a.is_used(ctx) {
+                st.allocas.remove(a);
+                st.promoted.remove(a);
+                Operation::erase(op, ctx);
+            }
+        }
+    }
+}
+
 fn run_impl(ctx: &mut Context, st: &mut State, filt: Option<&FxHashSet<String>>) {
     let funcs: Vec<Ptr<Operation>> = st
         .funcs
@@ -2674,11 +2717,21 @@ fn run_impl(ctx: &mut Context, st: &mut State, filt: Option<&FxHashSet<String>>)
         .filter(|(n, f)| filt.is_none_or(|s| s.contains(n.as_str())) && crate::opt_body(ctx, st, f.op))
         .map(|(_, f)| f.op)
         .collect();
-    for f in funcs {
+    for &f in &funcs {
         run_fn(ctx, st, f);
     }
     if filt.is_none() && crate::env_is("PLIRON_IRUNROLL", "1") {
         crate::irunroll::run(ctx, st);
+    }
+    let postsimp_all = crate::env_is("PLIRON_SROA_POSTSIMP", "1");
+    let postsimp_noloop = crate::env_is("PLIRON_SROA_POSTSIMP", "2");
+    if filt.is_none() && (postsimp_all || postsimp_noloop) {
+        for &f in &funcs {
+            if postsimp_noloop && crate::cleanup::has_loop(ctx, f) {
+                continue;
+            }
+            post_simplify_fn(ctx, st, f);
+        }
     }
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
     {

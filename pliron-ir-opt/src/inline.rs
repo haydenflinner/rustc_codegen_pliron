@@ -783,6 +783,34 @@ fn const_arg(st: &State, v: &Value) -> bool {
     )
 }
 
+thread_local! {
+    static TEST_SPECLEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_SPECLEAF` on the current thread for `f` (tests).
+pub fn with_specleaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SPECLEAF.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SPECLEAF.with(|c| c.replace(Some(on)));
+    let _g = Reset(prev);
+    f()
+}
+
+fn specleaf_mode() -> u8 {
+    if let Some(on) = TEST_SPECLEAF.with(|c| c.get()) {
+        return u8::from(on);
+    }
+    match crate::env_get("PLIRON_INLINE_SPECLEAF") {
+        Some("2") => 2,
+        Some("1") => 1,
+        _ => 0,
+    }
+}
+
 /// Successor blocks, counting invoke landing-pad edges.
 fn bsuccs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>> {
     let mut v = Vec::new();
@@ -1805,6 +1833,13 @@ pub fn run(
     // additive waiver for bodies whose size is memory-carried noise
     // (std `hash_one`'s SipHash state init is 931 raw ops, ~150 real).
     let specmin = model && crate::env_is("PLIRON_INLINE_SPECMIN", "1");
+    // `PLIRON_INLINE_SPECLEAF=1|2`: apply `specmin` selectively to leaf-ish
+    // callees (`=1`: `ci.nwarm == 0, ci.n <= 1600, size <= 600`; `=2`:
+    // `ci.nwarm <= 1, ci.n <= 2000, size <= 1200`, covering 1-call `TryMap`
+    // adapters around `winnow::token::take_till1`) at non-loop sites, avoiding
+    // pasting multi-call combinators (`syn_parse`) or inner loop nests into
+    // hot outer NFA loops (`regex_search` `PikeVM::search_imp`).
+    let specleaf_mode = if model { specleaf_mode() } else { 0 };
     let spec_scale: usize =
         crate::env_get("PLIRON_INLINE_SPEC_SCALE").and_then(|s| s.parse().ok()).unwrap_or(147);
     let mut spec_cache: FxHashMap<(String, Vec<Option<u128>>), crate::inline_cost::SpecCost> = FxHashMap::default();
@@ -2457,10 +2492,19 @@ pub fn run(
                             .entry((cs.clone(), key))
                             .or_insert_with(|| crate::inline_cost::spec_cost(ctx, st, ci.op, args))
                     };
+                    let specleaf_here = specleaf_mode > 0
+                        && !f.cold
+                        && ci.nwarm <= usize::from(specleaf_mode >= 2)
+                        && ci.n > limit
+                        && ci.n <= if specleaf_mode >= 2 { 2000 } else { 1600 }
+                        && size <= if specleaf_mode >= 2 { 1200 } else { 600 }
+                        && !loops
+                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                            .contains(&b);
                     let (sn, scalls) = if spec {
                         let sc = spec_sized(&args);
                         (sc.n.saturating_mul(spec_scale) / 100, sc.ncalls)
-                    } else if specmin {
+                    } else if specmin || specleaf_here {
                         let sc = spec_sized(&args);
                         let specn = sc.n.saturating_mul(spec_scale) / 100;
                         if specn < ci.n {

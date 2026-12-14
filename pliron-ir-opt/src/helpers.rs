@@ -202,6 +202,11 @@ pub fn erase_unreachable(
             st.volatile.remove(op);
             st.rmw.remove(op);
             st.nonnull.remove(op);
+            if op.deref(ctx).get_num_results() == 1 {
+                let r = op.deref(ctx).get_result(ctx, 0);
+                st.allocas.remove(r);
+                st.promoted.remove(r);
+            }
         }
         BasicBlock::drop_all_uses(b, ctx);
     }
