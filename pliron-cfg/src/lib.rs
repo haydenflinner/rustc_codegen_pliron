@@ -38,6 +38,20 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: Wave 6, `PLIRON_UNREACH_PHI_X64` (x86-64 only: where it
+    // was measured). `unreach` threads an edge whose constants decide a
+    // test toward the `unreachable` trap into the trap, so the branch that
+    // chose the edge goes with it; wasm has done this since 2026-11-16
+    // (`PLIRON_UNREACH_PHI`, whose `=0` turns it off here too).
+    // `str::chars()` is the case: a continuation byte is
+    // `*iter.next().unwrap_unchecked()`, and native kept
+    // `p == end ? null : p` as a `cmov` in front of each load.
+    // Linux x86-64, 8-app bench, exact instructions: syn_parse -1.79%
+    // (1.051x -> 1.032x LLVM), the other seven within 0.002%; `.text`
+    // -8.8 KB. Windows, 31 interleaved trials: syn 0.968x -> 0.961x, median
+    // geomean 1.011x -> 1.005x. docs/history/2026-12-14-wave4-specref.md,
+    // "Wave 6".
+    "PLIRON_UNREACH_PHI_X64",
     // 2026-12-14: Wave 5, `PLIRON_INLINE_LEAN_DISC`: the lean-wrapper test
     // of `PLIRON_INLINE_LEAN` takes a callee's lean size less what the lean
     // wrappers inlined into it added, and applies to a callee that passes

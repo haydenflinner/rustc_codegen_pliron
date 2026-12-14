@@ -370,17 +370,191 @@ the regex column is not a code change. The run before the rebase
 * `PLIRON_INLINE_LEAN_DISC` is on for every target but does nothing without
   a lean threshold.
 
+## Wave 6: `unreach`'s constant-edge threading on x86-64 (`PLIRON_UNREACH_PHI_X64`)
+
+d4e85712 (the opt-in knobs and the test), then the cfg flip.
+
+### How the gap was found
+
+Sampling `instructions:u` without precision put +90M on `malloc` and
+`cfree` for syn_parse. Uprobe counts of `malloc`, `cfree`, `realloc` and
+`_int_*` were equal in both builds: the event skids about ten instructions
+into whatever is called next. `instructions:upp` (PEBS works on this
+i7-7700) and then callgrind (valgrind 3.27.1 through nix; exact, and not
+disturbed by the other lanes' load) replaced it. The scripts live on
+big-vps: `/root/carb-toml-cg.sh WORKLOAD NAME...`,
+`/root/carb_toml_cgdiff.py A.out B.out [N] [--file]` (per symbol or per
+source file) and `/root/carb_toml_cgline.py A.out B.out FILE` (per line,
+call lines left out).
+
+Per source line, `core/src/str/validations.rs` and `str/iter.rs` stood out:
+`next_code_point` reads a continuation byte as
+`*bytes.next().unwrap_unchecked()`. `Iter::next` yields `p == end ? null :
+p`, and `unwrap_unchecked` is `match self { Some(v) => v, None =>
+unreachable_unchecked() }`. LLVM drops the end test. Ours kept a `cmov`
+chain per byte (`cmp p, end; cmove p, 0` and a test of the result), and
+syn's `peek_punct`, which loops over `chars()`, pushed six registers where
+LLVM's pushes two.
+
+`unreach::thread_const_edges` already removes exactly this: an edge whose
+constants decide a `brif` toward the block that only traps with
+`unreachable` is sent into the trap, and the branch that chose the edge
+goes with it. It ran on wasm only (`PLIRON_UNREACH_PHI`, 2026-11-16; "native
+was not timed").
+
+### The knobs
+
+`unreach::modes(wasm, x64, on)` is now the one place that says which half
+of `unreach` a target runs:
+
+| knob | what | syn | others |
+|---|---|---|---|
+| `PLIRON_UNREACH_PHI_X64=1` | constant-edge threading | 2412.68 -> 2369.49 (-1.79%) | regex 3585.57 -> 3585.51, the rest identical |
+| + `PLIRON_UNREACH_FOLD_NATIVE=1` | wasm's dominated-compare fold | 2369.47 | none |
+| + `PLIRON_UNREACH_EARLY_NATIVE=1` | `vrp0` + `unreach0` first in the pipeline | 2359.45 | serde_json +0.14%, regex_search +1.0% |
+| + `PLIRON_VRP2_NATIVE=1` | the late range pass | | flate2_deflate +3.5% |
+
+Linux x86-64, exact instructions (M), single runs. Only the first row has
+no loser; the other three stay opt-in. `.text` 3,266,599 -> 3,257,815
+(-8,784 B). A scratch `chars().filter(..).count()` loop compiles to LLVM's
+shape with the knob (no `cmov`, no push).
+
+### Final numbers
+
+Linux, minimum of 15, 8/8 checksums equal to LLVM's:
+
+| workload | instructions (M): `=0` -> default | ours/LLVM |
+|---|---|---|
+| syn_parse | 2412.66 -> 2369.47 (-1.79%) | 1.0505 -> 1.0317 |
+| serde_json | 694.48 -> 694.48 | 0.9899 |
+| toml_roundtrip | 1258.42 -> 1258.42 | 1.0888 |
+| regex_search | 3585.57 -> 3585.51 | 1.0376 |
+| flate2_deflate | 1358.60 -> 1358.61 | 1.0258 |
+| sha256 | 4823.07 -> 4823.07 | 1.0056 |
+| tiny_skia_2d | 205.85 -> 205.85 | 0.8990 |
+| hashbrown_100k | 105.04 -> 105.23 | 1.0804 -> 1.0824 |
+| geomean vs LLVM | | 1.0206 -> 1.0185 |
+
+hashbrown_100k's code is the same in both builds (it reads between 104.7
+and 105.7 from run to run: its table addresses change the probe lengths).
+No cycle numbers this time: the machine went from load 5 to 16 during the
+15 repetitions (other lanes' builds) and the wall-time columns came out
+between 0.80x and 1.24x for workloads whose code did not change.
+
+Windows, wall time over LLVM's, 31 interleaved trials, 8/8 checksums equal.
+`before` is the Wave 5 default built by an older copy of the same compiler
+source: the same code as `off`, there to show the noise.
+
+| workload (LLVM ms) | `PLIRON_UNREACH_PHI_X64=0` | default | before |
+|---|---|---|---|
+| syn_parse (349) | 0.968 | 0.961 | 0.970 |
+| serde_json (24) | 0.946 | 0.932 | 0.944 |
+| toml_roundtrip (119) | 1.019 | 1.012 | 1.019 |
+| regex_search (184) | 0.985 | 0.989 | 0.985 |
+| flate2_deflate (169) | 1.066 | 1.059 | 1.068 |
+| sha256 (42) | 0.996 | 0.999 | 0.999 |
+| tiny_skia_2d (12) | 1.109 | 1.114 | 1.106 |
+| hashbrown_100k (14) | 1.011 | 0.987 | 1.041 |
+| geomean, medians | 1.011 | 1.005 | 1.015 |
+| geomean, minima | 1.031 | 1.022 | 1.033 |
+
+### Checks (Wave 6, on 7975a8c3)
+
+* Linux, release: `cargo test -p pliron-clif-opt --test carbon_toml_syn`
+  (8, the new one included), `--lib unreach`, `-p pliron-ir-opt`,
+  `-p pliron-cfg`: all pass. The new test asserts both halves: without the
+  threading the `brif` stays, with it no `brif` is left and the verifier
+  accepts the function.
+* Byte identity: the default build equals the `PLIRON_UNREACH_PHI_X64=1`
+  row of the sweep, and `=0` equals the Wave 5 default.
+* A corpus recorded from the appbench build (10,859 functions), replayed
+  with `PLIRON_VERIFY=full clif-check report --check` with the knob on and
+  off: 9,711 `ok`, 1,122 `inconclusive`, 26 `parse` both times, no
+  mismatch and no verifier failure.
+* Windows `harness/gate.py` (debug, 156 jobs): 152 ok; the three failures
+  are the ones Wave 5 lists (`loopvec`, `poison:loopvec`, `fuzzreg` seed
+  202817), all main's. `harness/rafuzz.py quick`: passed.
+* Not run: the held-out programs, wasm (unchanged: the knob is read for
+  native targets only), `harness/crates.py`, compile time.
+
+### What the exact profile says is left (syn_parse)
+
+Callgrind, LLVM 2334.0M against ours 2408.2M after this wave (+74.2M).
+Inclusive, by phase:
+
+| phase | LLVM | ours | |
+|---|---|---|---|
+| `TokenStream::from_str` (proc-macro2's lexer) | 488.4 | 588.5 | +100.1 |
+| `File::parse` (syn's parser) | 1368.6 | 1323.2 | -45.4 |
+| `TokenBuffer::new2` | 190.1 | 189.1 | -1.0 |
+| rest of `parse_file` (drops) | 155.9 | 163.0 | +7.1 |
+| outside `parse_file` | 130.5 | 143.8 | +13.3 |
+
+The whole gap is the lexer; the parser proper is ahead. Inside the lexer
+(a second callgrind run that collects only under
+`proc_macro2::parse::token_stream`):
+
+* `leaf_token` tries `literal` first for every token, and
+  `literal_nocapture` tries `string`, `byte_string`, `c_string`, `byte`,
+  `character`, `float` and `int` in turn. LLVM has one 9.9 KB `literal`
+  with all of them inside (36.4M). We keep `string` (17.2M), `int`
+  (15.0M), `float` (13.8M) and `byte_string` (11.3M) as calls from
+  `literal_nocapture` (27.4M) under `literal` (12.5M): 97.2M. Each of the
+  four fails on its first byte nearly every time and pays six pushes, a
+  frame and the pops to say so.
+* `doc_comment` runs first in every iteration of `token_stream`'s loop and
+  fails unless the input starts with `/`: 34.5M, about 35 instructions a
+  call.
+* Force-inlining them is not the answer for us:
+  `PLIRON_INLINE_PROBE=11proc_macro25parse` (every lexer function free at
+  every site) is syn +3.4%, and `PLIRON_INLINE_FREEFRAME=0`, `=2400` and
+  `=1000000` are each syn +0.5% (toml -0.7% to -1.0%, which is the reason
+  the cap exists as a trade).
+* What does work, measured by hand: a patched copy of proc-macro2 that
+  tests the first byte at the call site before calling `string`,
+  `byte_string`, `float`, `int` (-58.2M) and `doc_comment` (-29.5M more)
+  is 2368.7M -> 2281.1M, **-3.70%**, 0.993x of LLVM's unpatched build (LLVM
+  itself gains 0.7% from the same patch). That is partial inlining of a
+  callee's side-effect-free prefix; the next wave builds it.
+
+### For the x64 lane (not this lane's files)
+
+* `__rust_alloc` and `__rust_dealloc` are `sub rsp, 8; add rsp, 8; jmp`
+  where LLVM's are one `jmp`: +19.3M on syn_parse, +4.9M on
+  toml_roundtrip.
+* winnow's `take_till1` loop (toml, 53M): `mov rax, [rsp]` twice per byte
+  for a value only the exits read, `mov rbx, rcx` before the latch's `je`
+  for the exit's block parameter, and the latch ends `je exit; jmp top`
+  instead of falling into the header.
+* hashbrown_100k: the probe stride lives at `[rsp+8]` while values that
+  are only live through the loop keep registers; a `movzx` after
+  `pmovmskb`; the control pointer reloaded twice after byte stores.
+* toml's `TomlStringBuilder::new`, `write_toml_value` and
+  `TomlKeyBuilder::new` match a byte with eight conditional branches where
+  LLVM has a jump table. `PLIRON_SWITCH_GCC=1,PLIRON_SWITCH_GCC_MAX=0` is
+  mixed on the 8 apps: regex -1.8%, toml -0.47%, serde +0.7%, syn +0.6%.
+* Shrink-wrapping puts the saves at the nearest common dominator of the
+  blocks that need them: `proc_macro2::parse::string` tests the length
+  ahead of its pushes but the first byte behind them, because both arms
+  after that test need a frame, and `float` materializes a constant into
+  `r15` in its entry block.
+* `rustc` emits `assume(tag != dataful_niche)` for a niche-encoded enum
+  whose dataful variant sits inside the niche range; native drops every
+  `assume` (`src/intrinsic.rs`, wasm only), so `drop_glue::<Decor>` keeps
+  one compare LLVM does not have.
+
 ## Next
 
-* syn_parse is 1.051x LLVM's instructions, toml_roundtrip 1.089x,
-  hashbrown_100k 1.085x, regex_search 1.038x, flate2_deflate 1.026x.
-* toml's parser is still the largest piece (+80.9M before this wave): `ws`
-  is a call from many sites (11.5M against LLVM's 1.8M),
-  `basic_string::{closure#0}` 16.6M, `simple_key::{closure#1}` 16.5M
-  (n=4165 at three sites), `value::{closure#1}` 8.7M + 6.9M nested,
-  `fold_repeat0_` 9.8M against 5.5M. Then `encode_formatted` 11.1M,
-  `TomlKeyBuilder::new` +5.1M, `TomlStringBuilder::new` +3.9M,
-  `IndexMap::entry` 12.7M and `Core::insert_full` 10.5M.
+* After Wave 6: syn_parse 1.032x LLVM's instructions, toml_roundtrip
+  1.089x, hashbrown_100k 1.082x, regex_search 1.038x, flate2_deflate
+  1.026x; geomean 1.0185. Windows medians: geomean 1.005x.
+* syn: partial inlining of fail-fast prefixes (above: -3.7% by hand).
+* toml (callgrind, +102.9M): winnow's `take_till1` 53.0M against LLVM's
+  inlined 47.5M with the loop shape in the x64 list above;
+  `RawVecInner::deallocate` is a call in every `String` drop glue
+  (`reject (fanin)` at 1,234 sites: the lean-wrapper test runs only for
+  callees the score refused); `toml_write`'s byte matches (+16M);
+  `IndexMap::entry`/`insert_full` (+13M).
 * `PLIRON_INLINE_SIMP` needs a build without line tables to be measured
   at all on this bench.
 * regex_search's and hashbrown_100k's placement sensitivity (x64 lane).

@@ -1553,6 +1553,29 @@ time, memory, code size, stack frames) in ~20 min and writes
   `inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 5".
+- `PLIRON_UNREACH_PHI_X64` (default on since 2026-12-14, `=0` off;
+  `PLIRON_UNREACH_PHI_NATIVE=1` the same on every native target, opt-in)
+  — `unreach`'s constant-edge threading on x86-64: an edge whose constants
+  decide a test toward the `unreachable` trap goes into the trap, and the
+  branch that chose the edge with it. wasm has had it since 2026-11-16
+  (`PLIRON_UNREACH_PHI`, whose `=0` turns it off on every target).
+  `str::chars()` reads a continuation byte as
+  `*iter.next().unwrap_unchecked()`: native kept `p == end ? null : p` as
+  a `cmov` in front of each load, and syn's `peek_punct` pushed six
+  registers for it (LLVM two). Linux x86-64, 8-app bench, exact
+  instructions: syn_parse -1.79% (1.051x -> 1.032x LLVM), the other seven
+  within 0.002%; `.text` -8.8 KB; Windows medians syn 0.968x -> 0.961x,
+  geomean 1.011x -> 1.005x. The `_X64` scope records where it was
+  measured. Opt-in and measured losses the same day:
+  `PLIRON_UNREACH_FOLD_NATIVE=1` (wasm's dominated-compare fold: no
+  change on top of it), `PLIRON_UNREACH_EARLY_NATIVE=1` (`vrp0` +
+  `unreach0` first in the pipeline: syn a further -0.42%, but
+  regex_search +1.0% and serde_json +0.14%), and `PLIRON_VRP2_NATIVE=1`
+  on top (flate2_deflate +3.5%). `unreach::modes` is the one place that
+  says which half a target gets. Test
+  `unreach_phi_folds_the_end_test_of_an_unwrap_unchecked_slice_next`
+  (`pliron-clif-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 6".
 - `PLIRON_PARTINLINE_PEEK=1`, `PLIRON_DEADBACK=1`, `PLIRON_LICM_EXTCAP=1`,
   `PLIRON_INLINE_SPECLEAF=3` (opt-in, 2026-12-14, measured, no default;
   `docs/history/2026-12-14-wave4-specref.md`): `partinline` also extracts
