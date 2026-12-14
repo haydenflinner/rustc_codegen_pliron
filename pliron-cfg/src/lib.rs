@@ -38,6 +38,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: rewrite constant-core-template core::fmt::write calls
+    // into their concrete write_str sequence. Linux appbench isolated the
+    // pass against the same backend with PLIRON_FMTFAST=0: toml_roundtrip
+    // retired instructions 1,475,443,795 -> 1,409,684,793 (-4.46%), all
+    // checksums bit-exact, with no measured movement in the other seven
+    // workloads beyond allocator-seed noise. The proof rejects mutable or
+    // custom templates, escaping argument memory, fallible multi-piece
+    // writers, and invokes. `PLIRON_FMTFAST=0` off.
+    "PLIRON_FMTFAST",
     // 2026-12-13: widen adjacent scalar qword copies and swaps into one
     // unaligned 16-byte vector access per side on x64/aarch64. This is the
     // PikeVM `mem::swap` shape; Windows Alder Lake appbench medians (7
