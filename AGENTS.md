@@ -1573,6 +1573,34 @@ time, memory, code size, stack frames) in ~20 min and writes
   that ran with nothing changed since the family's last no-effect run.
 - `PLIRON_VERSION=1` — print the source revision the dylib was built
   from (check it before trusting a self-host or bisect result).
+- `PLIRON_CLOSURE_HINT` (default on since 2026-12-14, `=0` off;
+  `src/context.rs`, read with `pass_enabled`) — an item with no inline
+  attribute that rustc must be able to inline (`requires_inline`: closures,
+  constructors, shims) carries the inline hint, as rustc_codegen_llvm
+  marks it `inlinehint`. tiny-skia 0.11's blend stages call one 16-lane
+  closure per colour channel, 753 IR ops against a limit of 320: three of
+  four calls stayed. x86-64 appbench against LLVM: Windows tiny_skia_2d
+  1.08x -> 0.92..0.96x, toml_roundtrip about -0.5%; Linux toml
+  instructions 1.1227x -> 1.1153x, the rest unchanged. Stanza
+  `closurehint`.
+- `PLIRON_RA2_HOLEVICT` (vendored regalloc2, default on since 2026-12-14,
+  `=0` off; `_MAX` 32 instructions, `_RATIO` 2, `_PER` 2) — a bundle that
+  lies inside one small cycle takes the register of bundles that only
+  pass through the cycle; those are cut at the cycle's entry
+  (`ion/holevict.rs`). miniz_oxide's match-length loop in `compress_inner`
+  kept its counter, cursor and both loaded words on the stack: Linux
+  flate2_deflate instructions 1.0360x -> 1.0258x, cycles about -1.5%;
+  two functions change in the eight-program appbench. Test
+  `hole_eviction_keeps_compare_loop_state_in_registers`.
+- `PLIRON_RA2_FIXDETACH=1|2|3` (vendored regalloc2, opt-in, measured,
+  not for default) — a bundle pinned to one register by a few fixed uses
+  (a `shl %cl` count, a call argument) that cannot have that register is
+  cut around the fixed use instead of at the conflict
+  (`ion/fixdetach.rs`). `=3` (only in place of the per-use reload
+  fallback): Linux flate2_deflate cycles -1.3..-2.2% (`decompress_fast`'s
+  bit count leaves the stack), but serde_json +0.5..1.0% and regex_search
+  +0.5..0.8%; `=1` trades the other way. Table in
+  `vendor/regalloc2/PLIRON_PATCH.md`.
 
 ## Housekeeping
 

@@ -519,6 +519,13 @@ impl<'a, F: Function> Env<'a, F> {
         // PLIRON: try a use-cluster / gap split first (`PLIRON_RA2_USESPLIT`)
         // so dense use groups stay non-minimal (blake3 message words).
         if self.ctx.spillsets[spillset].splits >= crate::max_splits() {
+            // PLIRON `PLIRON_RA2_FIXDETACH=3`: a bundle still pinned to one
+            // register by a fixed use is cut around that use first
+            // (`ion/fixdetach.rs`); its other uses then share a register
+            // instead of reloading one by one.
+            if crate::fixdetach_mode() == 3 && self.try_fixed_detach(bundle, true) {
+                return;
+            }
             if crate::usesplit_on()
                 && !self.ctx.spillsets[spillset].use_cluster_done
                 && self.try_use_cluster_split(bundle, hint)
@@ -1808,6 +1815,16 @@ impl<'a, F: Function> Env<'a, F> {
                         lowest_cost_evict_conflict_cost,
                         conf
                     );
+                }
+                // PLIRON `PLIRON_RA2_FIXDETACH=1`: a bundle pinned to one
+                // register by a few of its uses is cut around the first of
+                // them (`ion/fixdetach.rs`); the splits below would leave
+                // every piece pinned to the register it just lost.
+                if matches!(crate::fixdetach_mode(), 1 | 2)
+                    && matches!(req, Requirement::FixedReg(_))
+                    && self.try_fixed_detach(bundle, false)
+                {
+                    break 'outer;
                 }
                 // PLIRON `PLIRON_RA2_HOLEVICT` (`=0` off): a bundle inside one small
                 // cycle takes the register of bundles that only pass

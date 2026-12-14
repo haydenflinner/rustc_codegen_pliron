@@ -347,6 +347,34 @@ pub(crate) fn holevict_per() -> u8 {
     2
 }
 
+/// PLIRON: `PLIRON_RA2_FIXDETACH=1|2` (opt-in): a bundle that needs one
+/// fixed register and cannot have it is cut around its fixed uses
+/// (`ion/fixdetach.rs`). `=2`: only when the first fixed operand is a use,
+/// not a definition (an argument or a call's result). `=3`: only in place
+/// of the fall back to per-use bundles, when the split budget is used up.
+pub(crate) fn fixdetach_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_FIXDETACH").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+    #[cfg(not(feature = "std"))]
+    0
+}
+
+/// PLIRON: `PLIRON_RA2_FIXDETACH_MAX` (default 8): cuts per spillset.
+pub(crate) fn fixdetach_max() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("PLIRON_RA2_FIXDETACH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    8
+}
+
 /// PLIRON: `PLIRON_RA2_REGION` (default `1` since 2026-11-18, `=0` off):
 /// min-cut region splitting (`ion/regionsplit.rs`) before the split at
 /// the first conflict. Mode 2 requeues multi-block stack components whole.

@@ -666,6 +666,7 @@ impl<'a, F: Function> Env<'a, F> {
             region_count: 0,
             use_cluster_done: false,
             hole_count: 0,
+            fixdetach_count: 0,
             range: extent,
         });
         self.bundles[nb].spillset = ssidx;
@@ -794,6 +795,7 @@ impl<'a, F: Function> Env<'a, F> {
                 region_count: 0,
                 use_cluster_done: false,
                 hole_count: 0,
+                fixdetach_count: 0,
                 range,
             });
             self.bundles[bundle].spillset = ssidx;

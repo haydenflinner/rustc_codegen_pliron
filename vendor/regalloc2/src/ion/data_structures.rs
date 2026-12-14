@@ -334,6 +334,9 @@ pub struct SpillSet {
     /// spillset to free a register over a loop it only passes through
     /// (capped by `PLIRON_RA2_HOLEVICT_PER`).
     pub hole_count: u8,
+    /// PLIRON: cuts `try_fixed_detach` made in this spillset
+    /// (`PLIRON_RA2_FIXDETACH`).
+    pub fixdetach_count: u8,
 
     /// The aggregate [`CodeRange`] of all involved [`LiveRange`]s. The effect of this abstraction
     /// is that we attempt to allocate one spill slot for the extent of a bundle. For fragmented
