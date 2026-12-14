@@ -980,10 +980,14 @@ impl<I: VCodeInst> VCode<I> {
         }
         static SPILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let spill_cse = *SPILL.get_or_init(|| std::env::var("PLIRON_SPILLCSE").as_deref() != Ok("0"));
+        static RELOAD_ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reload_any = *RELOAD_ANY
+            .get_or_init(|| std::env::var("PLIRON_RELOADCSE_ANY").as_deref() != Ok("0"));
         let vreg_of = |e: usize| ra.edit_vregs.get(e).copied().flatten();
         let is_remat = |e: usize| vreg_of(e).is_some_and(|v| remat.contains(&v.vreg()));
         // Per edit: keep (None), drop (Some(None)), or replace (Some(Some(edit))).
         let mut fix: Vec<Option<Option<Edit>>> = vec![None; ra.edits.len()];
+        let mut alloc_fixes: Vec<(usize, Allocation)> = Vec::new();
         let mut changed = false;
         let nb = self.num_blocks();
         // Facts at each block's end, for single-predecessor successors.
@@ -1019,7 +1023,12 @@ impl<I: VCodeInst> VCode<I> {
             }
             acc.unwrap_or_default()
         };
-        let mut scan = |b: usize, holds_in: Holds, fix: &mut Vec<Option<Option<Edit>>>, changed: &mut bool| -> Holds {
+        let scan = |b: usize,
+                    holds_in: Holds,
+                    fix: &mut Vec<Option<Option<Edit>>>,
+                    mut alloc_fix: Option<&mut Vec<(usize, Allocation)>>,
+                    changed: &mut bool|
+         -> Holds {
             let r = self.block_ranges.get(b);
             let mut e = ra
                 .edits
@@ -1033,7 +1042,7 @@ impl<I: VCodeInst> VCode<I> {
             let kill_slot = |holds: &mut crate::FxHashMap<PReg, regalloc2::SpillSlot>, s: regalloc2::SpillSlot| {
                 holds.retain(|_, v| *v != s);
             };
-            let mut edit = |e: usize, holds: &mut crate::FxHashMap<PReg, regalloc2::SpillSlot>, fix: &mut Vec<Option<Option<Edit>>>, changed: &mut bool| {
+            let edit = |e: usize, holds: &mut crate::FxHashMap<PReg, regalloc2::SpillSlot>, fix: &mut Vec<Option<Option<Edit>>>, changed: &mut bool| {
                 let Edit::Move { from, to } = ra.edits[e].1;
                 let remat_e = is_remat(e);
                 match (from.as_stack(), to.as_reg(), from.as_reg(), to.as_stack()) {
@@ -1044,7 +1053,11 @@ impl<I: VCodeInst> VCode<I> {
                             *changed = true;
                             return;
                         }
-                        let src = holds.iter().find(|(p, v)| **v == s && p.class() == r.class()).map(|(p, _)| *p);
+                        let src = holds
+                            .iter()
+                            .filter(|(p, v)| **v == s && p.class() == r.class())
+                            .map(|(p, _)| *p)
+                            .min_by_key(|p| p.hw_enc());
                         if let Some(src) = src {
                             fix[e] = Some(Some(Edit::Move { from: Allocation::reg(src), to }));
                             *changed = true;
@@ -1091,11 +1104,66 @@ impl<I: VCodeInst> VCode<I> {
                     edit(e, &mut holds, fix, changed);
                     e += 1;
                 }
+                let ops = &self.operands[self.operand_ranges.get(i)];
+                let inst_allocs = ra.inst_allocs(ii);
+                // Early defs write at `OperandPos::Early` and conflict with
+                // `Early` uses on the same instruction, so kill them before
+                // forwarding any `OperandConstraint::Any` stack use.
+                for (op, a) in ops.iter().zip(inst_allocs) {
+                    if op.kind() == OperandKind::Def && op.pos() == regalloc2::OperandPos::Early {
+                        if let Some(p) = a.as_reg() {
+                            kill_reg(&mut holds, p);
+                        }
+                        if let Some(s) = a.as_stack() {
+                            kill_slot(&mut holds, s);
+                        }
+                    }
+                }
+                // PLIRON (`PLIRON_RELOADCSE_ANY`, default on, `=0` off): on x64,
+                // `GprMem`/`XmmMem` uses carry `OperandConstraint::Any`, so
+                // regalloc2 assigns `Allocation::stack(s)` directly in
+                // `ra.allocs` without emitting a `Reload` edit. When `holds`
+                // proves a live physical register already holds `s` (e.g.
+                // immediately after a spill `mov %r14, 0x80(%rsp)` feeding
+                // `test %r14d, 0x80(%rsp)` in `compress_inner`, or
+                // `cmpb $0xff, 0x10(%rsp)` / `testb %cl, 0x10(%rsp)` in
+                // `decompress_fast`), rewrite the allocation to that register to
+                // avoid a 5-cycle STLF memory read and restore compare+branch
+                // macro-fusion.
+                if reload_any
+                    && let Some(afix) = alloc_fix.as_deref_mut()
+                {
+                    let base = ra.inst_alloc_offsets[i] as usize;
+                    for (k, (op, a)) in ops.iter().zip(inst_allocs).enumerate() {
+                        if op.kind() == OperandKind::Use
+                            && op.constraint() == regalloc2::OperandConstraint::Any
+                            && op.pos() == regalloc2::OperandPos::Early
+                            && let Some(s) = a.as_stack()
+                            && !remat.contains(&op.vreg().vreg())
+                        {
+                            let cls = op.class();
+                            let src = holds
+                                .iter()
+                                .filter(|(p, v)| **v == s && p.class() == cls)
+                                .map(|(p, _)| *p)
+                                .min_by_key(|p| {
+                                    (
+                                        !inst_allocs.iter().any(|oa| oa.as_reg() == Some(*p)),
+                                        p.hw_enc(),
+                                    )
+                                });
+                            if let Some(src) = src {
+                                afix.push((base + k, Allocation::reg(src)));
+                                *changed = true;
+                            }
+                        }
+                    }
+                }
                 for p in self.inst_clobbers(ii) {
                     kill_reg(&mut holds, p);
                 }
-                for (op, a) in self.operands[self.operand_ranges.get(i)].iter().zip(ra.inst_allocs(ii)) {
-                    if op.kind() == OperandKind::Def {
+                for (op, a) in ops.iter().zip(inst_allocs) {
+                    if op.kind() == OperandKind::Def && op.pos() != regalloc2::OperandPos::Early {
                         if let Some(p) = a.as_reg() {
                             kill_reg(&mut holds, p);
                         }
@@ -1120,7 +1188,7 @@ impl<I: VCodeInst> VCode<I> {
             for _ in 0..8 {
                 let mut moved = false;
                 for b in 0..nb {
-                    let h = scan(b, in_state(b, &at_end), &mut scratch, &mut sc);
+                    let h = scan(b, in_state(b, &at_end), &mut scratch, None, &mut sc);
                     if at_end[b].as_ref() != Some(&h) {
                         at_end[b] = Some(h);
                         moved = true;
@@ -1135,11 +1203,11 @@ impl<I: VCodeInst> VCode<I> {
                 return None;
             }
             for b in 0..nb {
-                scan(b, in_state(b, &at_end), &mut fix, &mut changed);
+                scan(b, in_state(b, &at_end), &mut fix, Some(&mut alloc_fixes), &mut changed);
             }
         } else {
             for b in 0..nb {
-                let h = scan(b, in_state(b, &at_end), &mut fix, &mut changed);
+                let h = scan(b, in_state(b, &at_end), &mut fix, Some(&mut alloc_fixes), &mut changed);
                 at_end[b] = Some(h);
             }
         }
@@ -1147,6 +1215,9 @@ impl<I: VCodeInst> VCode<I> {
             return None;
         }
         let mut out = ra.clone();
+        for (idx, new_alloc) in alloc_fixes {
+            out.allocs[idx] = new_alloc;
+        }
         out.edits.clear();
         out.edit_vregs.clear();
         let keep_vregs = !ra.edit_vregs.is_empty();

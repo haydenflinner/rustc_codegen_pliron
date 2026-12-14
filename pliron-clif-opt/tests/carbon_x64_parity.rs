@@ -1452,3 +1452,233 @@ block0(v0: i64, v1: i16, v2: i16):
         "expected `ishl.i16(..., 5)` widened to 32-bit `shll` with no `shlw` partial-register write:\n{asm}"
     );
 }
+
+#[test]
+fn reload_cse_forwards_live_gpr_into_anymem_stack_use() {
+    // Mirrors `miniz_oxide` `decompress_fast` / `compress_inner`: fourteen
+    // values stay live in registers across three rounds of stores, so the
+    // fifteenth (`v2`, used once per round) lives in a spill slot and gets a
+    // reload at each register-only use (`store notrap v2, ..`). The compare
+    // right behind that store takes `v2` as an `OperandConstraint::Any`
+    // operand, which regalloc2 serves from the slot (`cmpq slot(%rsp), %rdx`)
+    // although the reload's register still holds it. `reload_cse`
+    // (`PLIRON_RELOADCSE_ANY`) must rewrite that operand to the register.
+    // With the knob off the `cmpq` reads the stack and this test fails.
+    const LIVE: usize = 14;
+    const ROUNDS: usize = 3;
+    let mut clif = String::from(
+        "function %anymem_spill_fwd(i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64):\n",
+    );
+    clif += "    v2 = load.i64 notrap v0+800\n";
+    for i in 0..LIVE {
+        clif += &format!("    v{} = load.i64 notrap v0+{}\n", 10 + i, 8 * i);
+    }
+    for r in 0..ROUNDS {
+        for i in 0..LIVE {
+            clif += &format!("    store notrap v{}, v1+{}\n", 10 + i, 8 * i + 1000 * r);
+        }
+        clif += &format!("    store notrap v2, v1+{}\n", 900 + 1000 * r);
+        clif += &format!("    v{} = icmp eq v11, v2\n", 100 + 2 * r);
+        clif += &format!("    v{} = uextend.i64 v{}\n", 101 + 2 * r, 100 + 2 * r);
+        clif += &format!("    store notrap v{}, v1+{}\n", 101 + 2 * r, 908 + 1000 * r);
+    }
+    clif += "    return v10\n}";
+    let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
+    assert!(
+        asm.lines().any(|l| l.contains("cmpq")),
+        "expected a 64-bit compare of the spilled value:\n{asm}"
+    );
+    assert!(
+        !asm.lines()
+            .any(|l| l.contains("cmpq") && l.contains("(%rsp)")),
+        "expected `reload_cse` to forward live GPR into `cmpq` `Any`-stack operand with no `cmpq ...(%rsp)`:\n{asm}"
+    );
+}
+
+#[test]
+fn sink_reduce_load_and_rhs_exact_cmp_fold_to_memory_cmpw_cmpb() {
+    // Mirrors `miniz_oxide::deflate::core::compress_inner`:
+    // 1. `v_red = ireduce.i16(uload16.i32 notrap v_ptr); icmp eq v_lhs_i16, v_red`
+    //    must sink directly into `cmpw (%rdi), %si` with zero `movzwl` or scratch GPR.
+    // 2. RHS exact-width `load.i16` (`icmp eq v_lhs_i16, load.i16(v_ptr+2)`) must
+    //    sink into `cmpw 2(%rdi), %si`.
+    // 3. LHS upper-half byte constant vs RHS `ireduce.i8(sload8.i64)` (`icmp ult 200, v_red8`)
+    //    must sink into `cmpb $200, 4(%rdi)` without panicking `is_imm8`.
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let f: Function = cranelift_reader::parse_functions(
+        "
+function %match_cmpw_rhs(i64, i16) -> i8 system_v {
+block0(v0: i64, v1: i16):
+    v2 = uload16.i32 notrap v0
+    v3 = ireduce.i16 v2
+    v4 = icmp eq v1, v3
+    v5 = load.i16 notrap v0+2
+    v6 = icmp eq v1, v5
+    v7 = sload8.i64 notrap v0+4
+    v8 = ireduce.i8 v7
+    v9 = iconst.i8 200
+    v10 = icmp ult v9, v8
+    v11 = band.i8 v4, v6
+    v12 = band.i8 v11, v10
+    return v12
+}",
+    )
+    .unwrap()
+    .remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.set_disasm(true);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let asm = ctx.compiled_code().unwrap().vcode.as_deref().unwrap();
+    assert!(
+        !asm.lines()
+            .any(|l| (l.contains("movzw") || l.contains("movsb")) && l.contains('(')),
+        "expected reduced/RHS narrow loads sunk directly into `cmpw`/`cmpb` with no memory `movzw*`/`movsb*`:\n{asm}"
+    );
+    let cmpw_mem = asm
+        .lines()
+        .filter(|l| l.contains("cmpw ") && l.contains('('))
+        .count();
+    let cmpb_mem = asm
+        .lines()
+        .filter(|l| l.contains("cmpb ") && l.contains('('))
+        .count();
+    assert_eq!(
+        (cmpw_mem, cmpb_mem),
+        (2, 1),
+        "expected 2 `cmpw` and 1 `cmpb` memory compares, got ({cmpw_mem}, {cmpb_mem}):\n{asm}"
+    );
+}
+
+#[test]
+fn slot_dse_eliminates_orphaned_enum_stores_after_const_join_thread() {
+    // Mirrors `miniz_oxide::inflate::core::decompress_fast` 5-byte `Option<u32>`
+    // refill stack slot (`[tag: u8 at +0, word: u32 at +1]`):
+    // - `ss0` has only stores left (loads already eliminated upstream).
+    // - `ss1` packs `(0, word)` on the fast `len >= 4` branch and `(1, undef)`
+    //   on the slow branch, joining at `block3(v_tag)` -> `brif v_tag, slow, fast`.
+    //   After `const_join_thread` + `merge_single_pred_jumps` bypass `block3`,
+    //   the post-threading `stack_slot_byte_fwd` (`PLIRON_SLOT_BYTEFWD_POST`) forwards
+    //   `load.i32 ss1+1` to `v_word` and removes every dead stack store.
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let f: Function = cranelift_reader::parse_functions(
+        "
+function %refill_option_u32(i64, i64) -> i32 system_v {
+    ss0 = explicit_slot 5
+    ss1 = explicit_slot 5
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    v3 = iconst.i32 7
+    store notrap v3, v2+1
+    v4 = iconst.i8 0
+    store notrap v4, v2
+    v5 = iconst.i64 4
+    v6 = icmp uge v1, v5
+    brif v6, block1, block2
+
+block1:
+    v7 = load.i32 notrap v0
+    v8 = stack_addr.i64 ss1
+    store notrap v7, v8+1
+    v9 = iconst.i8 0
+    store notrap v9, v8
+    jump block3(v9)
+
+block2:
+    v10 = stack_addr.i64 ss1
+    v11 = iconst.i8 1
+    store notrap v11, v10
+    jump block3(v11)
+
+block3(v12: i8):
+    brif v12, block5, block4
+
+block4:
+    v13 = stack_addr.i64 ss1
+    v14 = load.i32 notrap v13+1
+    return v14
+
+block5:
+    v15 = iconst.i32 -1
+    return v15
+}",
+    )
+    .unwrap()
+    .remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.set_disasm(true);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let asm = ctx.compiled_code().unwrap().vcode.as_deref().unwrap();
+    assert!(
+        !asm.contains("(%rsp)"),
+        "expected all dead `Option<u32>` stack-slot stores eliminated after join threading:\n{asm}"
+    );
+}
+
+#[test]
+fn slot_dse_handles_more_than_32_eligible_slots() {
+    // `PLIRON_SLOT_BYTEFWD_POST` raises `stack_slot_byte_fwd`'s slot cap from 32 to 128.
+    // Forty eligible slots: the even ones hold the same value on both paths
+    // into `block3` (their loads forward), the odd ones differ (their loads
+    // stay, so the per-slot dead-store pass runs on them). Both paths index
+    // per-slot tables with slot numbers of 32 and above.
+    const N: usize = 40;
+    let mut clif = String::from("function %many_slots(i64, i64) -> i64 system_v {\n");
+    for i in 0..N {
+        clif += &format!("    ss{i} = explicit_slot 8, align = 8\n");
+    }
+    clif += "block0(v0: i64, v1: i64):\n";
+    for i in 0..N {
+        clif += &format!("    v{} = stack_addr.i64 ss{i}\n", 100 + i);
+        clif += &format!("    store notrap v0, v{}\n", 100 + i);
+    }
+    clif += "    brif v1, block1, block2\n\nblock1:\n";
+    for i in (1..N).step_by(2) {
+        clif += &format!("    store notrap v1, v{}\n", 100 + i);
+    }
+    clif += "    jump block3\n\nblock2:\n    jump block3\n\nblock3:\n";
+    clif += "    v300 = iconst.i64 0\n";
+    for i in 0..N {
+        clif += &format!("    v{} = load.i64 notrap v{}\n", 200 + i, 100 + i);
+        clif += &format!("    v{} = iadd v{}, v{}\n", 301 + i, 300 + i, 200 + i);
+    }
+    clif += &format!("    return v{}\n}}", 300 + N);
+    let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
+    let stack_reads = asm
+        .lines()
+        .filter(|l| l.contains("(%rsp)") && !l.trim_start().starts_with("movq %"))
+        .count();
+    assert!(
+        stack_reads <= N / 2,
+        "expected the {} same-on-both-paths slots forwarded, got {stack_reads} stack reads:\n{asm}",
+        N / 2
+    );
+}
+
+#[test]
+fn i16_non_simm8_immediate_cmp_against_memory_avoids_0x66_cmpw_lcp_stall() {
+    // A sinkable exact-width `$I16` load (direct, or `ireduce.i16(uload16)`
+    // under `PLIRON_X64_SINK_REDUCE_LOAD`) compared with a non-`simm8`
+    // constant must not become `cmpw $imm16, mem` (`0x66 0x81`): it takes the
+    // widened `cmpl $imm32` form like the register case.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %cmpw_mem_lcp(i64) -> i8 system_v {
+block0(v0: i64):
+    v1 = uload16.i32 notrap v0
+    v2 = ireduce.i16 v1
+    v3 = iconst.i16 0x200
+    v4 = icmp uge v2, v3
+    v5 = load.i16 notrap v0+2
+    v6 = iconst.i16 -300
+    v7 = icmp slt v5, v6
+    v8 = band v4, v7
+    return v8
+}",
+    );
+    assert!(
+        !asm.contains("cmpw"),
+        "expected non-simm8 `$I16` memory compares widened to `cmpl`:\n{asm}"
+    );
+}

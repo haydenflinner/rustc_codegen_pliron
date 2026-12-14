@@ -253,6 +253,22 @@ impl Context {
             self.join_shift_unpack();
             self.const_join_thread();
             self.merge_single_pred_jumps();
+            // PLIRON (`PLIRON_SLOT_BYTEFWD_POST`, default on, `=0` off): threading the
+            // constant edges out of a join and merging what is left can leave
+            // the join's `brif` testing the last edge's constant. Fold it, so
+            // the block behind it has one predecessor again, then forward
+            // slot bytes and drop dead slot stores once more.
+            static SLOT_POST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *SLOT_POST.get_or_init(|| {
+                std::env::var("PLIRON_SLOT_BYTEFWD_POST").as_deref() != Ok("0")
+            }) {
+                if self.fold_const_brif(isa)? {
+                    self.merge_single_pred_jumps();
+                }
+                if self.stack_slot_byte_fwd(isa) {
+                    self.fold_const_brif(isa)?;
+                }
+            }
             self.affine_const_select_cse();
             self.dedup_single_pred_alu();
             self.narrow_band_cse();
@@ -1507,10 +1523,15 @@ impl Context {
             }
         }
 
+        static SLOT_POST_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let slot_dse = *SLOT_POST_ON.get_or_init(|| {
+            std::env::var("PLIRON_SLOT_BYTEFWD_POST").as_deref() != Ok("0")
+        });
+        let max_slots = if slot_dse { 128 } else { 32 };
         let mut slots: Vec<StackSlot> = Vec::new();
         let mut slot_idx: FxHashMap<StackSlot, usize> = FxHashMap::default();
         for (ss, _) in self.func.sized_stack_slots.iter() {
-            if eligible[ss] && slots.len() < 32 {
+            if eligible[ss] && slots.len() < max_slots {
                 slot_idx.insert(ss, slots.len());
                 slots.push(ss);
             }
@@ -1722,7 +1743,7 @@ impl Context {
         let mut out_states: FxHashMap<Block, Vec<[SByte; 32]>> = FxHashMap::default();
         let mut synth_bytes: FxHashMap<Value, [SByte; 8]> = FxHashMap::default();
         let mut forwarded_any = false;
-        let mut forwarded_slot = [false; 32];
+        let mut forwarded_slot = vec![false; slots.len()];
 
         for &b in &rpo {
             let mut preds: smallvec::SmallVec<[Block; 4]> = smallvec::SmallVec::new();
@@ -1905,7 +1926,8 @@ impl Context {
             out_states.insert(b, state);
         }
 
-        if forwarded_any {
+        let mut changed_any = forwarded_any;
+        if forwarded_any || slot_dse {
             let byte_mask = |off: usize, w: usize| -> u32 {
                 if w >= 32 {
                     u32::MAX
@@ -1914,6 +1936,7 @@ impl Context {
                 }
             };
             let mut still_loaded: FxHashSet<StackSlot> = FxHashSet::default();
+            let mut has_store: SecondaryMap<StackSlot, bool> = SecondaryMap::with_default(false);
             let mut slot_stores: Vec<(StackSlot, Inst)> = Vec::new();
             for b in self.func.layout.blocks() {
                 for inst in self.func.layout.block_insts(b) {
@@ -1933,6 +1956,7 @@ impl Context {
                             if let Some(&(ss, _)) = addr_map.get(&raddr)
                                 && slot_idx.contains_key(&ss)
                             {
+                                has_store[ss] = true;
                                 slot_stores.push((ss, inst));
                             }
                         }
@@ -1943,14 +1967,17 @@ impl Context {
             for (ss, st_inst) in slot_stores {
                 if !has_sret_call[ss] && !still_loaded.contains(&ss) {
                     self.func.layout.remove_inst(st_inst);
+                    changed_any = true;
                 }
             }
             for (sidx, &ss) in slots.iter().enumerate() {
                 if !has_sret_call[ss] && !still_loaded.contains(&ss) {
-                    self.func.sized_stack_slots[ss].size = 0;
+                    if self.func.sized_stack_slots[ss].size != 0 {
+                        self.func.sized_stack_slots[ss].size = 0;
+                    }
                     continue;
                 }
-                if !forwarded_slot[sidx] || rpo.len() > 2000 {
+                if !has_store[ss] || (!forwarded_slot[sidx] && !slot_dse) || rpo.len() > 2000 {
                     continue;
                 }
                 let slot_sz = self.func.sized_stack_slots[ss].size as usize;
@@ -2281,6 +2308,7 @@ impl Context {
                                         let m = byte_mask(tot_off, w);
                                         if (live & m) == 0 {
                                             self.func.layout.remove_inst(inst);
+                                            changed_any = true;
                                         }
                                         live &= !m;
                                     }
@@ -2295,14 +2323,17 @@ impl Context {
                     }
                 }
             }
-            self.func.dfg.resolve_all_aliases();
+            if changed_any {
+                self.func.dfg.resolve_all_aliases();
+            }
         }
-        forwarded_any
+        changed_any
     }
 
     /// Fold constant-condition `brif (iconst K)` terminators produced when
     /// `stack_slot_byte_fwd` + `egraph_pass` resolve an enum discriminant test.
-    fn fold_const_brif(&mut self, isa: &dyn TargetIsa) -> CodegenResult<()> {
+    /// Returns whether any branch was folded.
+    fn fold_const_brif(&mut self, isa: &dyn TargetIsa) -> CodegenResult<bool> {
         use crate::ir::{InstructionData, Opcode};
 
         let mut any_folded = false;
@@ -2358,7 +2389,7 @@ impl Context {
             self.remove_constant_phis(isa)?;
             self.func.dfg.resolve_all_aliases();
         }
-        Ok(())
+        Ok(any_folded)
     }
 
     /// PLIRON (`PLIRON_JOIN_PROJ`, default on, `=0` off): when a multi-pred

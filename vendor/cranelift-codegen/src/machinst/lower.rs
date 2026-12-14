@@ -2275,14 +2275,20 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         let Some(cur_inst) = self.cur_inst else {
             return false;
         };
+        let val = self.f.dfg.resolve_aliases(val);
         if !chain {
-            return self.f.dfg.inst_values(cur_inst).any(|a| a == val);
+            return self
+                .f
+                .dfg
+                .inst_values(cur_inst)
+                .any(|a| self.f.dfg.resolve_aliases(a) == val);
         }
         self.pure_single_use_chain_reaches(cur_inst, val, 4)
     }
 
     fn pure_single_use_chain_reaches(&self, inst: Inst, val: Value, fuel: usize) -> bool {
         for arg in self.f.dfg.inst_values(inst) {
+            let arg = self.f.dfg.resolve_aliases(arg);
             if arg == val {
                 return true;
             }
@@ -2691,6 +2697,13 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// the fold then keeps `x` live alongside it.
     pub fn value_single_direct_use(&self, val: Value) -> bool {
         self.value_direct_uses[self.f.dfg.resolve_aliases(val)] <= 1
+    }
+
+    /// PLIRON: true when `val` has exactly one direct IR use and has not yet
+    /// been materialized in registers by an earlier-lowered instruction.
+    pub fn value_is_unlowered_single_direct_use(&self, val: Value) -> bool {
+        let v = self.f.dfg.resolve_aliases(val);
+        self.value_direct_uses[v] == 1 && self.value_lowered_uses[v] == 0
     }
 
     /// PLIRON: may a multi-use `iadd` `val` stay whole in an amode?
