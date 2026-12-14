@@ -147,6 +147,7 @@ impl Context {
 
             self.verify_if(isa)?;
             crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+            crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
             self.optimize(isa, ctrl_plane)?;
             // PLIRON: debug hook — dump the CLIF in its final pre-isel form.
             if *PRECOMPILE.get_or_init(|| std::env::var_os("PLIRON_PRECOMPILE").is_some()) {
@@ -211,6 +212,12 @@ impl Context {
         self.remove_constant_phis(isa)?;
 
         self.func.dfg.resolve_all_aliases();
+
+        if opt_level != OptLevel::None
+            && matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64)
+        {
+            self.null_select_addr();
+        }
 
         let slot_forwarded = if opt_level != OptLevel::None {
             self.stack_slot_byte_fwd(isa)
@@ -285,6 +292,7 @@ impl Context {
         self.remat_sink(isa.triple().architecture == target_lexicon::Architecture::X86_64);
         let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+        crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
         crate::machinst::vcode::PLIRON_SW_OFF.with(|c| c.set(is_windows));
         if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
             self.const_sink();
@@ -294,7 +302,7 @@ impl Context {
             self.load_remat();
             self.amode_split();
             if !is_windows {
-                self.shrink_split();
+                self.shrink_split(false);
             }
             self.pliron_constsink();
         } else if matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64) {
@@ -317,7 +325,7 @@ impl Context {
             // prologue (<= 255 B on Win64) and cannot represent an interior
             // shrink-wrapped save block.
             if !is_windows {
-                self.shrink_split();
+                self.shrink_split(true);
             }
             if opt_level != OptLevel::None {
                 self.x64_mul_hilo();
@@ -342,6 +350,103 @@ impl Context {
         self.verify_if(isa)?;
 
         Ok(())
+    }
+
+    /// PLIRON (`PLIRON_NULLSEL=1`, opt-in; x86-64 compile path): the address
+    /// of a `notrap` load or store that is `select c, 0, p` (either arm) is
+    /// `p`. The access says it cannot fault and address 0 (plus an offset
+    /// inside the first page) is never mapped, so `c` does not pick the null
+    /// arm where the access runs. LLVM's instcombine has the same rule
+    /// (`load (select c, null, p)` is `load p`).
+    ///
+    /// The shape is `unwrap_unchecked` on an `Option<&T>` an iterator's
+    /// `next` built: the pipeline drops the unreachable `None` arm and the
+    /// value stays a select. `str::chars` reads every continuation byte
+    /// that way, so each `next_code_point` kept a zero and the selects'
+    /// conditions in registers for `cmov`s that decide nothing (syn's
+    /// `peek_punct`, a leaf, saved six registers; three without them).
+    ///
+    /// Only a select whose every use is such an address: it is then unused
+    /// and not lowered. One that a branch still tests stays the address
+    /// too, or `p` would be a second live value next to it. Two scans.
+    /// (Also deciding the other selects on `c` that the access dominates
+    /// was measured: 18 more functions, no executed count better.)
+    fn null_select_addr(&mut self) {
+        use crate::ir::{InstructionData, Opcode, Value, ValueDef};
+        use crate::FxHashMap;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_NULLSEL").as_deref() == Ok("1")) {
+            return;
+        }
+        // An access this far from null is still in the page nothing maps.
+        const NULL_PAGE: i64 = 4096;
+        let f = &mut self.func;
+        // (access, its select, the select's other arm)
+        let mut cands: Vec<(crate::ir::Inst, Value, Value)> = Vec::new();
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                let (addr, flags, offset) = match f.dfg.insts[inst] {
+                    InstructionData::Load { arg, flags, offset, .. } => (arg, flags, offset),
+                    InstructionData::Store { args: [_, a], flags, offset, .. } => (a, flags, offset),
+                    _ => continue,
+                };
+                if !f.dfg.mem_flags[flags].notrap()
+                    || !(0..NULL_PAGE).contains(&i64::from(i32::from(offset)))
+                {
+                    continue;
+                }
+                let sel = f.dfg.resolve_aliases(addr);
+                let ValueDef::Result(si, 0) = f.dfg.value_def(sel) else { continue };
+                let InstructionData::Ternary { opcode: Opcode::Select, args: [_, x, y] } =
+                    f.dfg.insts[si]
+                else {
+                    continue;
+                };
+                let is_null = |v: Value| match f.dfg.value_def(v) {
+                    ValueDef::Result(i, 0) => matches!(
+                        f.dfg.insts[i],
+                        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == 0
+                    ),
+                    _ => false,
+                };
+                let (x, y) = (f.dfg.resolve_aliases(x), f.dfg.resolve_aliases(y));
+                let other = if is_null(x) {
+                    y
+                } else if is_null(y) {
+                    x
+                } else {
+                    continue;
+                };
+                cands.push((inst, sel, other));
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        // Uses of the candidates' selects that are not such an address.
+        let mut other_uses: FxHashMap<Value, i64> = FxHashMap::default();
+        for &(_, sel, _) in &cands {
+            *other_uses.entry(sel).or_insert(0) -= 1;
+        }
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                for v in f.dfg.inst_values(inst) {
+                    if let Some(n) = other_uses.get_mut(&f.dfg.resolve_aliases(v)) {
+                        *n += 1;
+                    }
+                }
+            }
+        }
+        for (inst, sel, other) in cands {
+            if other_uses[&sel] != 0 {
+                continue;
+            }
+            match &mut f.dfg.insts[inst] {
+                InstructionData::Load { arg, .. } => *arg = other,
+                InstructionData::Store { args, .. } => args[1] = other,
+                _ => unreachable!(),
+            }
+        }
     }
 
     /// PLIRON (`PLIRON_X64_ADDRPARAM`, x86-64, default `1` since 2026-12-14,
@@ -7958,11 +8063,12 @@ impl Context {
         false
     }
 
-    fn shrink_split(&mut self) {
+    fn shrink_split(&mut self, x64: bool) {
         use crate::ir::{BlockArg, InstructionData, Opcode, Value};
         use crate::cursor::{Cursor, FuncCursor};
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+        crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
         if !*ON.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP").as_deref() != Ok("0")) {
             return;
         }
@@ -8222,6 +8328,32 @@ impl Context {
                 }
             }
         }
+        // PLIRON (`PLIRON_SW_SRET=1`, opt-in, x86-64): the struct-return
+        // parameter is one more live-in when the region returns. x86-64
+        // hands the pointer back in `%rax`, and lowering read it at every
+        // `return` from the parameter's own register, so the parameter was
+        // live across the region's calls whatever this split did: it took a
+        // callee-saved register at the entry and the saves stayed there
+        // (proc_macro2's `token_stream::IntoIter::next`: five pushes and a
+        // frame on the path that only copies a token). With the copy the
+        // region's returns read `S`'s parameter (`PLIRON_SPLIT_SRET`).
+        static SW_SRET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sret = (x64
+            && *SW_SRET.get_or_init(|| std::env::var("PLIRON_SW_SRET").as_deref() == Ok("1")))
+        .then(|| {
+            let f = &self.func;
+            let i = f.signature.special_param_index(crate::ir::ArgumentPurpose::StructReturn)?;
+            let returns = region
+                .iter()
+                .any(|&b| f.layout.last_inst(b).is_some_and(|t| f.dfg.insts[t].opcode() == Opcode::Return));
+            returns.then(|| f.dfg.block_params(entry)[i])
+        })
+        .flatten();
+        if let Some(sv) = sret {
+            if !liveins.contains(&sv) {
+                liveins.push(sv);
+            }
+        }
         if dbg {
             eprintln!("shrink_split: {} live-ins into {sb}", liveins.len());
         }
@@ -8268,6 +8400,10 @@ impl Context {
                 }
             };
             map.insert(v, nv);
+        }
+        if let Some(&copy) = sret.and_then(|sv| map.get(&sv)) {
+            let blocks: crate::FxHashSet<crate::ir::Block> = region.iter().copied().collect();
+            crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = Some((copy, blocks)));
         }
         for &b in &region {
             for i in self.func.layout.block_insts(b).collect::<Vec<_>>() {

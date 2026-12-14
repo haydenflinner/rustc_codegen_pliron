@@ -1964,6 +1964,196 @@ fn addr_param_goes_back_into_the_addressing_mode() {
     assert_eq!(child_count(&on, "SCALEDLOAD="), 1, "{on}");
 }
 
+/// Compiles a function whose only call is a tail call and one that also
+/// makes a regular call, and counts the instructions that move `%rsp`.
+#[test]
+#[ignore]
+fn tail_leaf_child() {
+    let adj = |clif: &str| {
+        let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, clif);
+        println!("{asm}");
+        asm.lines()
+            .filter(|l| l.contains("%rsp") && (l.contains("sub") || l.contains("add") || l.contains("lea")))
+            .count()
+    };
+    let fwd = adj(
+        "
+function %fwd(i64, i64) -> i64 tail {
+    fn0 = colocated %callee(i64, i64) -> i64 tail
+block0(v0: i64, v1: i64):
+    brif v0, block1, block2
+
+block1:
+    return_call fn0(v1, v0)
+
+block2:
+    return v1
+}",
+    );
+    let mix = adj(
+        "
+function %mix(i64, i64) -> i64 tail {
+    fn0 = colocated %callee(i64, i64) -> i64 tail
+block0(v0: i64, v1: i64):
+    v2 = call fn0(v0, v1)
+    return_call fn0(v2, v2)
+}",
+    );
+    println!("FWDADJ={fwd}");
+    println!("MIXADJ={mix}");
+}
+
+#[test]
+fn tail_only_function_has_no_alignment_pad() {
+    // `PLIRON_X64_TAILLEAF=1` (opt-in). Without a frame pointer a function
+    // that calls carries 8 bytes so `%rsp` is 16-aligned at its call sites.
+    // One whose only calls are tail calls has dropped its frame when it
+    // jumps: the allocator shims were `sub $8, %rsp; add $8, %rsp; jmp`.
+    // A function that also makes a regular call keeps the pad.
+    let Some(off) = run_child_test("tail_leaf_child", &[("PLIRON_X64_TAILLEAF", "0")]) else {
+        return;
+    };
+    let on = run_child_test("tail_leaf_child", &[("PLIRON_X64_TAILLEAF", "1")]).unwrap();
+    assert!(child_count(&off, "FWDADJ=") >= 2, "the shape no longer shows the pad:\n{off}");
+    assert_eq!(child_count(&on, "FWDADJ="), 0, "{on}");
+    // (The listing shows the tail call's own frame teardown as part of
+    // `return_call_known`: one line, the `sub`.)
+    assert!(child_count(&on, "MIXADJ=") >= 1, "a regular call needs the pad:\n{on}");
+    assert_eq!(child_count(&on, "MIXADJ="), child_count(&off, "MIXADJ="), "{on}");
+}
+
+/// Compiles a load and a store through `select c, 0, p` addresses, then the
+/// shapes that must keep the select, and counts the conditional moves.
+#[test]
+#[ignore]
+fn null_select_child() {
+    let cmovs = |clif: &str| {
+        let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, clif);
+        println!("{asm}");
+        asm.lines().filter(|l| l.contains("cmov")).count()
+    };
+    let fold = cmovs(
+        "
+function %next(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = icmp eq v0, v1
+    v4 = iconst.i64 0
+    v5 = select v3, v4, v0
+    v6 = sload8.i64 notrap v5
+    v7 = icmp eq v2, v1
+    v8 = select v7, v2, v4
+    store notrap v6, v8+16
+    return v6
+}",
+    );
+    let keep = cmovs(
+        "
+function %keep(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = icmp eq v0, v1
+    v4 = iconst.i64 0
+    v5 = select v3, v4, v0
+    v6 = sload8.i64 v5
+    v7 = select v3, v4, v2
+    v8 = sload8.i64 notrap v7+8192
+    v9 = select v3, v1, v2
+    v10 = sload8.i64 notrap v9
+    v11 = iadd v6, v8
+    v12 = iadd v11, v10
+    v13 = icmp eq v2, v1
+    v14 = select v13, v4, v2
+    v15 = sload8.i64 notrap v14
+    v16 = iadd v12, v15
+    v17 = iadd v16, v14
+    return v17
+}",
+    );
+    println!("FOLDCMOV={fold}");
+    println!("KEEPCMOV={keep}");
+}
+
+#[test]
+fn null_select_address_is_the_other_arm() {
+    // `PLIRON_NULLSEL=1` (opt-in). `unwrap_unchecked` on the `Option<&T>` a
+    // slice iterator's `next` built leaves `select c, 0, p` as the address
+    // of a `notrap` access: the access cannot fault, so the address is `p`.
+    // An access that may trap, one a page or more past null, a select
+    // without a null arm and one that has another use keep theirs.
+    let Some(off) = run_child_test("null_select_child", &[("PLIRON_NULLSEL", "0")]) else {
+        return;
+    };
+    let on = run_child_test("null_select_child", &[("PLIRON_NULLSEL", "1")]).unwrap();
+    assert_eq!(child_count(&off, "FOLDCMOV="), 2, "the shape no longer shows the selects:\n{off}");
+    assert_eq!(child_count(&on, "FOLDCMOV="), 0, "{on}");
+    assert_eq!(child_count(&off, "KEEPCMOV="), 4, "{off}");
+    assert_eq!(child_count(&on, "KEEPCMOV="), 4, "{on}");
+}
+
+/// Compiles a struct-returning function whose calls are all on one side of
+/// its first branch and counts the frame instructions ahead of that branch.
+#[test]
+#[ignore]
+fn sw_sret_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %next(i64 sret, i64) system_v {
+    ss0 = explicit_slot 24, align = 8
+    sig0 = (i64, i64) system_v
+    fn0 = colocated %fill sig0
+
+block0(v0: i64, v1: i64):
+    v2 = load.i8 notrap v1
+    brif v2, block1, block2
+
+block1:
+    v3 = load.i64 notrap v1+16
+    store notrap v3, v0
+    return
+
+block2:
+    v4 = stack_addr.i64 ss0
+    v8 = iconst.i64 8
+    v5 = iadd v1, v8
+    call fn0(v4, v5)
+    v6 = load.i64 notrap v4
+    store notrap v6, v0
+    call fn0(v4, v5)
+    v7 = load.i64 notrap v4+8
+    store notrap v7, v0+8
+    return
+}",
+    );
+    println!("{asm}");
+    let frame = asm
+        .lines()
+        .map(str::trim)
+        .take_while(|l| !(l.starts_with('j') && !l.starts_with("jmp")))
+        .filter(|l| l.starts_with("push") || (l.contains("%rsp") && (l.starts_with("sub") || l.starts_with("lea"))))
+        .count();
+    let pushes = asm.lines().filter(|l| l.trim().starts_with("push")).count();
+    println!("ENTRYFRAME={frame}");
+    println!("PUSHES={pushes}");
+}
+
+#[test]
+fn shrink_wrap_region_returns_its_own_copy_of_the_sret_pointer() {
+    // `PLIRON_SW_SRET=1` (opt-in). x86-64 returns the struct-return pointer
+    // in `%rax`, and every `return` read it from the parameter's register:
+    // the parameter was live across the calls of the shrink-wrap region, got
+    // a callee-saved register at the entry, and the saves stayed at the
+    // entry. With the knob the region's returns read the split block's copy
+    // and the path without calls runs without a frame.
+    let Some(off) = run_child_test("sw_sret_child", &[("PLIRON_SW_SRET", "0")]) else {
+        return;
+    };
+    let on = run_child_test("sw_sret_child", &[("PLIRON_SW_SRET", "1")]).unwrap();
+    assert!(child_count(&off, "ENTRYFRAME=") >= 1, "the shape no longer saves at the entry:\n{off}");
+    assert_eq!(child_count(&on, "ENTRYFRAME="), 0, "{on}");
+    assert!(child_count(&on, "PUSHES=") >= 1, "the calling side still saves:\n{on}");
+}
+
 #[test]
 fn stack_slot_byte_fwd_tracks_slot_offsets_exactly() {
     // Fuzz seed 202817: an address `stack_addr + i64::MAX`. The offset was

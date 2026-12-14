@@ -682,7 +682,27 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 .then(|| ret_args.get(arg_idx).copied())
                 .flatten();
             let mut regs = if ret.purpose == ArgumentPurpose::StructReturn {
-                self.sret_reg.unwrap()
+                // PLIRON (`PLIRON_SW_SRET`): inside the shrink-wrap region
+                // the pointer is the split block's copy of the parameter.
+                let copy = self
+                    .cur_inst
+                    .and_then(|i| self.f.layout.inst_block(i))
+                    .and_then(|b| {
+                        crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .and_then(|(v, blocks)| blocks.contains(&b).then_some(*v))
+                        })
+                    })
+                    // Still a block parameter: nothing replaced it since.
+                    .filter(|&v| {
+                        self.f.dfg.value_is_real(v)
+                            && matches!(self.f.dfg.value_def(v), crate::ir::ValueDef::Param(..))
+                    });
+                match copy {
+                    Some(v) => self.value_regs[v],
+                    None => self.sret_reg.unwrap(),
+                }
             } else {
                 arg_idx += 1;
                 *rets.next().unwrap()

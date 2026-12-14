@@ -4554,3 +4554,163 @@ entries and is not in this bug class.
     0.997x -> 1.001x with hashbrown_100k reading 0.965x -> 1.042x (its
     hashing is seeded by addresses; it has read 0.96x..1.11x for one
     binary today).
+184. No alignment pad in a function that only tail-calls
+    (`PLIRON_X64_TAILLEAF=1`, x86-64, opt-in, 2026-12-14;
+    `src/isa/x64/abi.rs` `compute_frame_layout`, `pliron_x64_tailleaf`).
+    Without a frame pointer (`PLIRON_OMIT_FP`) a function that calls carries
+    the 8 bytes that make `%rsp` 16-aligned at its call sites; the pad was
+    added for any `FunctionCalls` other than `None`. A `TailOnly` function
+    has freed its frame when it jumps, so the callee starts on the stack
+    this function was entered with, exactly as after a `jmp` in a leaf.
+    With the knob a `TailOnly` function whose frame would hold nothing but
+    the pad (no slots, no saves, no outgoing arguments) gets none, so it
+    has no frame at all. One that has a frame keeps the pad: the clobber
+    area stays where the comment above the code wants it, and dropping the
+    pad there too changed no function of the appbench build.
+
+    What it removes: `sub $8, %rsp` at entry and `add $8, %rsp` ahead of
+    every exit of functions that only forward: the allocator shims
+    (`__rust_alloc` -> `__rdl_alloc` and the other three, which
+    `codegen_allocator` builds as functions and `sibcall` turns into tail
+    calls; `src/asm.rs` `alloc_shim_jump` writes them as one branch for
+    aarch64 only), `fmt` forwarders, drop glue that ends in a tail call.
+    Executed pairs before: 0.51% of toml_roundtrip's instructions, 0.45%
+    of serde_json's, about 0.8% of syn_parse's
+    (`/root/appbench-carb-x64/prof/tailpad.py`).
+
+    Linux appbench, exact instructions against LLVM (min of 7), default ->
+    knob: syn_parse 1.0660x -> 1.0535x, toml_roundtrip 1.1094x -> 1.1027x,
+    serde_json 0.9913x -> 0.9864x, regex_search 1.0351x -> 1.0350x,
+    flate2_deflate, sha256 and tiny_skia_2d equal (hashbrown_100k's count
+    follows the binary's layout, see the history note). 423 functions
+    differ, 406 instructions of code fewer; adjacent `sub $8; add $8` pairs
+    70 -> 1 (LLVM's binary: 1). Cycles on the i7-7700, geomean of five
+    tables: 1.0001x -> 0.9960x, 1.0003x -> 0.9994x, 1.0001x -> 0.9979x,
+    0.9994x -> 0.9983x, 0.9990x -> 0.9986x; with `PLIRON_X64_JCCALIGN=1` on
+    both sides 0.9649x -> 0.9619x and 0.9628x -> 0.9622x. The pairs are
+    stack-engine uops, so the cycle gain is smaller than the instruction
+    gain, and single rows move with placement as in every table of this
+    host (sha256, whose instruction count is the same to five digits,
+    reads 0.970x -> 0.979x).
+
+    Windows (i7-12700K, median of 11, ten tables on a quiet host, default
+    -> knob): syn_parse better in all ten (0.981x -> 0.975x, 0.984x ->
+    0.974x, 0.986x -> 0.979x, 0.980x -> 0.975x, 0.987x -> 0.980x, 0.990x
+    -> 0.983x, 0.982x -> 0.975x, 0.992x -> 0.984x, 0.981x -> 0.975x,
+    0.984x -> 0.972x); tiny_skia_2d slower in nine (0.951x -> 0.954x,
+    0.945x -> 0.974x, 0.945x -> 0.977x, 0.949x -> 0.981x, 0.950x ->
+    0.944x, 0.969x -> 0.982x, 0.947x -> 0.957x, 0.963x -> 0.979x, 0.934x
+    -> 0.964x, 0.960x -> 0.984x); regex_search, which executes no pad,
+    slower in ten by 0.1..1.1%; toml_roundtrip better in six; geomean
+    equal (five tables better, five worse). A build that drops the pad
+    only outside the internal `tail` convention reads tiny_skia_2d as the
+    default does (0.968x, 0.939x, 0.960x against 0.963x, 0.934x, 0.960x),
+    loses syn_parse's gain and reads regex_search 2.5% slower, with none
+    of regex's code changed: single workloads move by that much with
+    layout on this host too, and #185 moves tiny_skia_2d by as much
+    without touching its code. Not a Windows default on this evidence;
+    whether tiny-skia's stage functions are slower without the pad or
+    only placed worse is open.
+
+    Test `tail_only_function_has_no_alignment_pad`
+    (`pliron-clif-opt/tests/carbon_x64_parity.rs`: a function that
+    tail-calls on one path and returns on the other moves `%rsp` twice
+    without the knob and not at all with it; one that also makes a regular
+    call keeps its pad). Linux gate with the knob set: the five failures of
+    the plain tree and no other.
+
+185. The address of an access through `select c, 0, p` is `p`
+    (`PLIRON_NULLSEL=1`, x86-64 compile path, opt-in, 2026-12-14;
+    `src/context.rs` `null_select_addr`, called from `optimize` ahead of
+    the compile-path egraph). A `notrap` load or store says it cannot
+    fault; address 0 plus an offset inside the first page is never mapped;
+    so where the access runs `c` did not pick the null arm. LLVM's
+    instcombine has the rule for loads (`load (select c, null, p)`).
+
+    Where it comes from: `unwrap_unchecked` on an `Option<&T>`. A slice
+    iterator's `next` is `if ptr == end { None } else { Some(ptr) }`; the
+    pipeline drops the unreachable `None` arm and the value stays `select
+    (ptr == end), 0, ptr`. `str::chars` reads every continuation byte of a
+    multi-byte character that way (`next_code_point`), so every function
+    that iterates characters kept a zero register and the compare's
+    operands live for `cmov`s that decide nothing. syn's `peek_punct`, a
+    leaf, pushed six callee-saved registers (LLVM: two), 12 of its 39
+    instructions a call; it pushes three with the knob. The pipeline has
+    the same fold for wasm only (`PLIRON_UNREACH_PHI`, `pipeline.rs`
+    `let phi = wasm && ..`, not timed on native).
+
+    Rule: one scan collects `notrap` loads and stores with an offset in
+    `0..4096` whose address is a select with an `iconst 0` arm; a second
+    counts the other uses of those selects; the address becomes the other
+    arm only when the select has no use left, so it and its compare are
+    not lowered. A select that a branch still tests stays the address: the
+    first version rewrote those too and the pointer became a second live
+    value next to the select (toml_edit's `Map<Filter<indexmap::Iter>>::
+    next` took a callee-saved register: toml_roundtrip and serde_json
+    +0.03% instructions). Also measured and left out: deciding every
+    other select on `c` that the access dominates (the iterator's `ptr =
+    if ptr == end { ptr } else { ptr + 1 }`): 18 more functions, syn_parse
+    1.0537x -> 1.0539x.
+
+    Linux appbench, exact instructions against LLVM (min of 7), default ->
+    knob: syn_parse 1.0660x -> 1.0537x, regex_search 1.0351x -> 1.0334x,
+    serde_json, toml_roundtrip, flate2_deflate, sha256 and tiny_skia_2d
+    equal. 70 functions differ (proc_macro2, syn, regex-automata's
+    `is_word_*`), 764 instructions of code fewer, `cmov`s in the binary
+    7626 -> 7302. 8/8 results equal to LLVM's. Windows (median of 11,
+    seven tables): syn_parse 0.981x -> 0.983x, 0.984x -> 0.984x, 0.986x
+    -> 0.982x, 0.980x -> 0.979x, 0.992x -> 0.989x, 0.981x -> 0.984x,
+    0.984x -> 0.978x: the instructions that go are pushes, pops and
+    `cmov`s off the critical path. tiny_skia_2d reads slower in six of
+    the seven (0.951x -> 0.956x, 0.945x -> 0.986x, 0.945x -> 0.986x,
+    0.949x -> 0.977x, 0.963x -> 0.963x, 0.934x -> 0.947x, 0.960x ->
+    0.969x) although none of the 70 functions is tiny-skia's: the default
+    build's layout is a good one for that workload on that host, and a
+    change anywhere ahead of it loses it (#184 has the same row).
+
+    Test `null_select_address_is_the_other_arm` (a load and a store
+    through such selects lose both `cmov`s; an access that may trap, one
+    8192 bytes past the pointer, a select without a null arm and a select
+    with another use keep theirs). Linux gate with the knob set: the five
+    failures of the plain tree and no other.
+
+186. The shrink-wrap region returns its own copy of the `sret` pointer
+    (`PLIRON_SW_SRET=1`, x86-64, opt-in, 2026-12-14; `src/context.rs`
+    `shrink_split`, `src/machinst/lower.rs` `gen_return`,
+    `src/machinst/vcode.rs` `PLIRON_SPLIT_SRET`). x86-64 hands the
+    struct-return pointer back in `%rax`. `Lower` took the register of the
+    `sret` parameter once (`sret_reg`) and every `return` read it, so the
+    parameter was live from the entry to every return, across every call
+    of the function. `shrink_split` (#84) replaces the values live into
+    the save block `S` by parameters of `S` so that nothing in an earlier
+    block needs a callee-saved register; the `return`s were outside its
+    reach, the `sret` parameter kept its callee-saved register from the
+    entry on, and the saves stayed at the entry: no struct-returning
+    function was shrink-wrapped.
+
+    With the knob the `sret` parameter is one of `S`'s live-ins whenever
+    the region contains a `return` (it counts against
+    `PLIRON_SHRINKWRAP_MAXLIVEIN` like any other), `shrink_split` records
+    `S`'s copy and the region's blocks in the thread-local, and
+    `gen_return` uses the copy's register for a `return` in one of those
+    blocks, after checking that the copy is still a block parameter.
+    Returns outside the region read the parameter as before. The
+    thread-local is cleared where `PLIRON_SPLIT_BLOCK` is.
+
+    proc_macro2's `token_stream::IntoIter::next` (`match self { Compiler
+    (..) => call.., Fallback(it) => it.next() }`, the second arm a copy of
+    four words): `push` x5, `sub $0x20, %rsp` and their undo on the path
+    without a call, 28 instructions a call -> 16, the path now `test; je;
+    ..; mov %rdi, %rax; ret`. Linux appbench, exact instructions against
+    LLVM (min of 7): syn_parse 1.0664x -> 1.0618x, toml_roundtrip 1.1094x
+    -> 1.1091x, the rest equal; 19 functions differ, 121 instructions of
+    code fewer. `PLIRON_SHRINKWRAP_MAXLIVEIN=4` with it: 52 more
+    functions, flate2_deflate 1.0048x -> 1.0108x: stays 3. Windows: no
+    effect, shrink-wrapping is off there (`UNWIND_INFO` wants one linear
+    prologue).
+
+    Test `shrink_wrap_region_returns_its_own_copy_of_the_sret_pointer`
+    (frame instructions ahead of the first branch: at least one without
+    the knob, none with it; the calling side still pushes). Linux gate
+    with the three knobs of #184..#186 set: the five failures of the
+    plain tree and no other.

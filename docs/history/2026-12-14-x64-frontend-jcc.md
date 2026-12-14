@@ -331,3 +331,145 @@ that on x86-64:
   1.0872x -> 1.0852x once both sides align their branches
   (`PLIRON_X64_JCCALIGN=1`). Logged because a plain-build table on this
   host shows a toml loss that is not the pass.
+
+## `PLIRON_X64_TAILLEAF=1` (opt-in): the allocator shim was three instructions
+
+Found in the per-function join of syn_parse against LLVM: `__rust_alloc`
+and `__rust_dealloc` cost 14.4M instructions each for us and 4.8M for LLVM,
+one call each per allocation. Ours were `sub $8, %rsp; add $8, %rsp; jmp
+__rdl_alloc`. The frame-pointer-less x64 frame adds 8 bytes of padding to
+any function that calls, and a tail call counted as a call. It is not one
+for this purpose: the frame is freed before the jump
+(`vendor/cranelift-codegen/PLIRON_PATCH.md` #184). 408 call-free functions
+with a tail jump carried the pad, 0.45..0.8% of the instructions of the
+three allocation-heavy workloads.
+
+Linux exact instructions against LLVM: syn_parse 1.0660x -> 1.0535x,
+toml_roundtrip 1.1094x -> 1.1027x, serde_json 0.9913x -> 0.9864x, no count
+higher; cycles geomean better in five tables of five.
+
+Windows is not a win, and the knob stays opt-in. Ten tables of 11 on a
+quiet host (the first four of this change were taken while another lane's
+cargo ran there: LLVM's own syn_parse read 524 ms instead of 345, and they
+are discarded; `target\tmp\quiet.py` now waits for three clean polls of
+`tasklist` before a table): syn_parse better in ten of ten, by 0.5..1.2%;
+tiny_skia_2d slower in nine, by up to 3%; regex_search slower in ten, by
+0.1..1.1%; geomean equal. regex_search executes none of the pads, so that
+row is layout. For tiny_skia_2d the evidence points both ways. A build
+that drops the pad everywhere except in functions of the internal `tail`
+convention reads it as the default does (0.968x, 0.939x, 0.960x against
+0.963x, 0.934x, 0.960x; all functions: 0.979x, 0.964x, 0.984x), which says
+the stage functions (`sub $8, %rsp; ..; add $8, %rsp; jmp *next` before,
+`..; jmp *next` after) are what matters. But the NULLSEL build below, which
+changes none of tiny-skia's functions, reads the same row 0..4% slower in
+six of seven tables, and the `tail`-only-excluded build reads regex_search
+at 1.009x against 0.985x with none of regex's code changed. So a single
+build's row moves 2..4% with layout on this host, the default build has a
+good layout for tiny_skia_2d, and whether the shorter stage functions cost
+anything of their own is open until both sides are compared over several
+placements (`PLIRON_PLACE_PHASE`).
+
+`src/asm.rs` `alloc_shim_jump` (the shim as one assembled branch) is still
+aarch64-only; with the pad gone the x64 function is the same single `jmp`
+and there is nothing left for it to save there.
+
+## A profile reader that mixed two objects, and what it had claimed
+
+`prof/cgp.py` read callgrind's per-instruction costs by address and ignored
+`ob=` lines. Addresses of the C library and of the benchmark overlap, so
+`__memcpy_avx_unaligned_erms`'s 34M instructions were charged to a `call`
+at the same address in drop glue, and the call-target table said we made
+34.7M calls of `RawVecInner::deallocate` that LLVM does not make. The
+parser now keeps only the benchmark's object. Two claims of the earlier
+round fall with it:
+
+- "LLVM calls none of `__rust_alloc`, `__rust_dealloc`,
+  `__rust_no_alloc_shim_is_unstable_v2`". It calls all three, through
+  `call *sym@GOTPCREL(%rip)` (rustc's `-Z plt=no` form, which this linker
+  does not relax), and the script listed every such call under `_DYNAMIC`.
+  Entry counts agree: both sides enter the three functions equally often.
+  There is nothing to elide.
+- The class table of toml_roundtrip counted some of the C library's
+  instructions as ours. The table to trust is the one below.
+
+syn_parse, instructions executed in the benchmark's own code, LLVM against
+ours before these three knobs: 1404M against 1577M (1.123x; the C library
+adds the same 900M to both). By class: `cmp`/`test` +52M, conditional jumps
++40M, calls +36.5M direct and -29.9M indirect (LLVM's GOT calls), `lea`
++23M, `%rsp` adjustments +21M, pushes and pops +18M, jumps +13M, stack
+stores +11M. Function entries: 55.2M against 63.9M. The entries we add are
+calls LLVM inlines and calls it makes that we inline, both in one table
+(`prof/entries.py`): we call `Box<str>::clone` (2.36M), drop glue of
+`Ident`, `Box<str>` and `ParseBuffer` (2.4M, 2.5M, 0.33M), `grow_amortized`;
+LLVM calls `Cursor::ident` (2.55M), `Ident == str` (2.06M), `finish_grow`.
+That is the inliner's choice of callees and belongs to the IR lane.
+
+Frame instructions per entry (`prof/prolog.py`, pushes, pops and `%rsp`
+adjustments of functions entered on both sides) found the two items below:
+`peek_punct` 4.0 against 12.0 and `token_stream::IntoIter::next` 0 against
+12.0, 22M and 9M instructions of the 39M difference.
+
+## `PLIRON_NULLSEL=1` (opt-in): a load through `select c, 0, p` reads `p`
+
+`peek_punct` is a leaf that walks a `&str` with `chars()`. It pushed six
+callee-saved registers; LLVM pushes two. Its multi-byte path reads each
+continuation byte as `movsbq (select (p == end), 0, p)`: three selects, a
+zero register, `end` and `end - 1` live across the whole function for
+`cmov`s whose null arm cannot be taken, since the load would fault.
+`unwrap_unchecked` on the `Option<&u8>` of `slice::Iter::next` is where it
+comes from: the pipeline removes the unreachable `None` arm and leaves the
+select. The pipeline has a fold for this, on wasm only (`pipeline.rs`:
+`let phi = wasm && env_is("PLIRON_UNREACH_PHI", "1")`, "native was not
+timed"); for the owner of that file: this is what it is worth on native.
+
+The fold here is the backend's (`Context::null_select_addr`, #185), on the
+address of `notrap` accesses only. Linux exact instructions: syn_parse
+1.0660x -> 1.0537x, regex_search 1.0351x -> 1.0334x, nothing else moves.
+Two versions were measured and dropped: without the "select has no other
+use" rule toml_roundtrip and serde_json rose 0.03% (callgrind: three
+functions, one of them an iterator `next` that took a callee-saved
+register for the now separate pointer), and also folding other selects on
+the same condition bought nothing.
+
+## `PLIRON_SW_SRET=1` (opt-in): no struct-returning function was shrink-wrapped
+
+`token_stream::IntoIter::next` for LLVM is one `jmp` to the inner
+iterator. Ours has the inner iterator inlined, fine, but the arm that only
+copies a `TokenTree` ran `push` x5 and `sub $0x20, %rsp` first and undid
+them after. `shrink_split` had already split the function at the block
+that holds the calls. The saves still sat at the entry because `mov %rdi,
+%r14` did: the `sret` pointer, which x86-64 returns in `%rax` and which
+lowering read at every `return` from the parameter's own register. The
+split never saw those reads (they are not CLIF uses), so the parameter was
+live across the region's calls in every struct-returning function, and a
+value live across calls from the entry on pins the save point to the
+entry.
+
+With the knob the region's returns read the save block's copy (#186).
+Linux exact instructions: syn_parse 1.0664x -> 1.0618x, toml_roundtrip
+1.1094x -> 1.1091x; 19 functions. The small number of functions is
+`shrink_split`'s own limits (at most three live-ins, a warm exit that
+avoids the region); `PLIRON_SHRINKWRAP_MAXLIVEIN=4` adds 52 functions and
+costs flate2_deflate 0.6%.
+
+## The three together, and hashbrown_100k's count
+
+Linux, exact instructions against LLVM (min of 7), default -> all three
+knobs: syn_parse 1.0664x -> 1.0370x, toml_roundtrip 1.1094x -> 1.1024x,
+serde_json 0.9913x -> 0.9864x, regex_search 1.0351x -> 1.0334x,
+flate2_deflate 1.0048x, sha256 1.0056x and tiny_skia_2d 0.8972x unchanged;
+512 functions differ, 1,291 instructions of code fewer, `.text` -0.28%.
+Cycles geomean 1.0012x -> 0.9927x in the one table taken with all three.
+Linux gate (debug profile) with the three knobs set: the five failures of
+the plain tree (`nopcopy`, `debuginfo`, `loopvec`, `poison:loopvec`,
+`rafuzz`) and no other.
+
+hashbrown_100k is left out of that list on purpose. Its instruction count
+is not a function of our code: the TAILLEAF + NULLSEL build read 1.0232x
+where each knob alone read 0.99x, twice, to five digits. callgrind on the
+two binaries: `bench_hashbrown` 97.55M against 99.12M instructions, and
+`fdiff` says the function is byte-identical in both. The hasher's seed
+comes from an address in the binary, so the probe sequences change when
+anything ahead of it changes size. A geomean that includes this row moves
+by 0.3% for that reason alone; read the other seven for a change that
+touches no hashing code.

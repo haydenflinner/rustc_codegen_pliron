@@ -1696,6 +1696,66 @@ time, memory, code size, stack frames) in ~20 min and writes
   within their noise. Test `addr_param_goes_back_into_the_addressing_mode`;
   item 183 of `vendor/cranelift-codegen/PLIRON_PATCH.md`; `PLIRON_PARAMSINK=0`
   measured next to it in `docs/history/2026-12-14-x64-frontend-jcc.md`.
+- `PLIRON_X64_TAILLEAF=1` (vendored Cranelift x64 ABI, opt-in, 2026-12-14)
+  — a frame-pointer-less function whose only calls are tail calls and
+  whose frame would hold nothing else gets no alignment pad, as a leaf
+  (`compute_frame_layout`, `FunctionCalls::TailOnly`): it jumps with the
+  stack it was entered with. The allocator shims (`__rust_alloc` ->
+  `__rdl_alloc`, built as functions and tail-called by `sibcall`) and every
+  other forwarding function were `sub $8, %rsp; add $8, %rsp; jmp`; LLVM's
+  are the `jmp`. Linux appbench exact instructions against LLVM: syn_parse
+  1.0660x -> 1.0535x, toml_roundtrip 1.1094x -> 1.1027x, serde_json
+  0.9913x -> 0.9864x, the other four fixed-count workloads equal (423
+  functions differ, 406 instructions of code fewer); cycles geomean better
+  in five tables of five (1.0001x -> 0.9960..0.9994x). Windows wall time,
+  ten tables of 11 on a quiet host: syn_parse better in all ten
+  (-0.5..-1.2%), but tiny_skia_2d slower in nine (up to 3%) and
+  regex_search in ten (0.1..1.1%), geomean equal: **not for a Windows
+  default**. tiny_skia's reading follows the functions of the internal
+  `tail` convention (with only the others changed it reads as before),
+  but the NULLSEL build moves the same row with none of tiny-skia's code
+  changed: layout or a real cost of the shorter stage functions is open.
+  Test
+  `tail_only_function_has_no_alignment_pad`; item 184 of
+  `vendor/cranelift-codegen/PLIRON_PATCH.md`.
+- `PLIRON_NULLSEL=1` (vendored Cranelift, x86-64 compile path, opt-in,
+  2026-12-14) — the address of a `notrap` load or store that is `select c,
+  0, p` is `p` when the select has no other use (`Context::
+  null_select_addr`, ahead of the compile-path egraph): the access cannot
+  fault and nothing maps the first page, as LLVM's instcombine folds `load
+  (select c, null, p)`. The shape is `unwrap_unchecked` on the `Option<&T>`
+  a slice iterator's `next` returns, so every `str::chars` loop: each
+  continuation byte of `next_code_point` was read through a `cmov` against
+  a zero register. syn's `peek_punct`, a leaf, pushed six registers and
+  now pushes three (LLVM two). Linux appbench exact instructions against
+  LLVM: syn_parse 1.0660x -> 1.0537x, regex_search 1.0351x -> 1.0334x, the
+  rest equal; 70 functions differ, 764 instructions of code and 324
+  `cmov`s fewer. Windows wall time, seven tables: syn_parse and the rest
+  inside their noise, tiny_skia_2d 0..4% slower in six with none of its
+  functions changed (that row moves with layout there, see TAILLEAF).
+  Measured and left out: folding a select another use keeps
+  alive (toml and serde +0.03%: the pointer becomes a second live value),
+  and deciding the other selects on `c` that the access dominates (18
+  more functions, no count better). Test
+  `null_select_address_is_the_other_arm`; item 185.
+- `PLIRON_SW_SRET=1` (vendored Cranelift, x86-64, opt-in, 2026-12-14; not
+  on Windows, where shrink-wrapping is off) — `Context::shrink_split` also
+  hands the struct-return parameter to the save block, and a `return`
+  inside the block's region gives back that copy (`Lower::gen_return`,
+  thread-local `PLIRON_SPLIT_SRET`). x86-64 returns the `sret` pointer in
+  `%rax`, and lowering read it from the parameter's own register at every
+  `return`: the parameter stayed live across the region's calls, took a
+  callee-saved register in the entry block, and the saves could not leave
+  the entry in any struct-returning function. proc_macro2's
+  `token_stream::IntoIter::next` ran five pushes, a frame and their undo
+  around a copy of four words: 28 instructions -> 16. Linux appbench exact
+  instructions against LLVM: syn_parse 1.0664x -> 1.0618x, toml_roundtrip
+  1.1094x -> 1.1091x, the rest equal; 19 functions differ.
+  `PLIRON_SHRINKWRAP_MAXLIVEIN=4` with it: flate2_deflate +0.6%, stays 3.
+  Test `shrink_wrap_region_returns_its_own_copy_of_the_sret_pointer`;
+  item 186. All three knobs together: syn_parse 1.0664x -> 1.0370x,
+  toml_roundtrip 1.1094x -> 1.1024x, serde_json 0.9913x -> 0.9864x,
+  regex_search 1.0351x -> 1.0334x, `.text` -0.28%.
 - `CLIF_CHECK_FP=0`, `CLIF_CHECK_OPT=speed_and_size` (`clif-check`) — replay
   with the backend's flags for a target that omits frame pointers. Without
   `CLIF_CHECK_FP=0` an x86-64 Linux function is allocated with one register
