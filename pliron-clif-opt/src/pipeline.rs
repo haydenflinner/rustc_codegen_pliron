@@ -2624,21 +2624,26 @@ fn s_bunroll(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_unreach(p: &mut Pipe, _an: &mut Analysis) -> usize {
-    // The fact fold is wasm-only, a measurement boundary: native was not
-    // timed, so native keeps the edge-drop this pass had. Constant-edge
-    // threading is wasm-only for the same reason.
-    let wasm = p.target.is_wasm();
-    let phi = wasm && pliron_cfg::env_is("PLIRON_UNREACH_PHI", "1");
-    let k = unreach::run_with(&mut p.clctx.func, wasm, phi);
+    let (fold, phi) = unreach::modes(p.target.is_wasm(), p.target.is_x64(), |k| {
+        pliron_cfg::env_is(k, "1")
+    });
+    let k = unreach::run_with(&mut p.clctx.func, fold, phi);
     p.stats.unreached += k;
     k
+}
+
+/// Whether `vrp0`/`unreach0` run: wasm, or native with
+/// `PLIRON_UNREACH_EARLY_NATIVE=1` (opt-in, measurement: native has no
+/// range assumes, only `unreachable_unchecked` arms).
+fn unreach_early(p: &Pipe) -> bool {
+    p.target.is_wasm() || pliron_cfg::env_is("PLIRON_UNREACH_EARLY_NATIVE", "1")
 }
 
 /// `unreach` ahead of jumpthread, in functions with an assume edge.
 /// Wasm only: the frontend emits range assumes there only
 /// (`PLIRON_ASSUME_RANGE`, measured on wasm).
 fn s_unreach0(p: &mut Pipe, an: &mut Analysis) -> usize {
-    if !p.target.is_wasm() || !unreach::has_assume_edge(&p.clctx.func) {
+    if !unreach_early(p) || !unreach::has_assume_edge(&p.clctx.func) {
         return 0;
     }
     let k = s_unreach(p, an);
@@ -5524,7 +5529,7 @@ fn s_vrp2(p: &mut Pipe, an: &mut Analysis) -> usize {
 
 fn s_vrp0(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Assume edges exist on wasm only (see `s_unreach0`).
-    if !p.target.is_wasm() || !unreach::has_assume_edge(&p.clctx.func) {
+    if !unreach_early(p) || !unreach::has_assume_edge(&p.clctx.func) {
         return 0;
     }
     let k = crate::vrp::run_with(&mut p.clctx.func, an, p.vfacts);

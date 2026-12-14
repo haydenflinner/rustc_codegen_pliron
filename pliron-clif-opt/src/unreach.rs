@@ -10,7 +10,7 @@
 //! relational compare is folded too. `assume(i < n)` lowers as a branch
 //! to this trap; the slice check on `i < n` is the dominated copy.
 //! Native does not fold: that use of the fact was not timed on native
-//! (`run`'s `fold_facts` is `Pipe::wasm`).
+//! (`modes` says which half a target gets).
 
 use cranelift_codegen::ir::{
     Block, Function, InstructionData, Opcode, TrapCode, Value, ValueDef, condcodes::IntCC,
@@ -487,6 +487,28 @@ fn thread_const_edges(func: &mut Function, dead: &FxHashSet<Block>) -> usize {
 /// not timed there.
 pub fn run(func: &mut Function, fold_facts: bool) -> usize {
     run_with(func, fold_facts, false)
+}
+
+/// `(fold_facts, phi)` for a target, `on(knob)` saying whether a knob is
+/// `1`. Both halves were written for wasm and are on there
+/// (`PLIRON_UNREACH_PHI=0` turns the threading off everywhere). Native
+/// keeps the plain edge-drop unless asked:
+///
+/// * `PLIRON_UNREACH_PHI_X64`: the threading on x86-64. The scope records
+///   where it was measured (the 8-app bench on Linux and Windows), not a
+///   property of the architecture. `str::chars()` is the case: its
+///   continuation bytes are `*iter.next().unwrap_unchecked()`, and without
+///   the threading every one keeps `p == end ? null : p` as a select in
+///   front of its load.
+/// * `PLIRON_UNREACH_PHI_NATIVE`: the same on every native target.
+/// * `PLIRON_UNREACH_FOLD_NATIVE`: the dominated-compare fold on native
+///   (nothing to fold there today: only wasm lowers range assumes).
+pub fn modes(wasm: bool, x64: bool, on: impl Fn(&str) -> bool) -> (bool, bool) {
+    let native_phi =
+        !wasm && (on("PLIRON_UNREACH_PHI_NATIVE") || (x64 && on("PLIRON_UNREACH_PHI_X64")));
+    let phi = (wasm || native_phi) && on("PLIRON_UNREACH_PHI");
+    let fold = wasm || on("PLIRON_UNREACH_FOLD_NATIVE");
+    (fold, phi)
 }
 
 /// [`run`] with the constant-edge threading chosen by the caller.

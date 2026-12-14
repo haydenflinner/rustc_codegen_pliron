@@ -695,4 +695,91 @@ block4(v60: i64):
     );
 }
 
+/// `str::chars()`: a continuation byte is `*iter.next().unwrap_unchecked()`.
+/// `next` is `if p == end { None } else { Some(p) }`, and after jumpthread
+/// the `unwrap_unchecked` test is that same compare: the `None` edge runs
+/// straight into the `unreachable` trap. Dropping only the trap edge (what
+/// native did) leaves `p == end ? null : p` in front of the load, which
+/// ifconv turns into a `cmov` per byte; threading the constant edge into
+/// the trap takes the `p == end` branch away with it.
+#[test]
+fn unreach_phi_folds_the_end_test_of_an_unwrap_unchecked_slice_next() {
+    use pliron_clif_opt::unreach;
 
+    let clif = r#"
+function u0:0(i64, i64) -> i64 fast {
+block0(v0: i64, v1: i64):
+    v2 = icmp eq v0, v1
+    brif v2, block2, block1
+
+block1:
+    v3 = iconst.i64 1
+    v4 = iadd v0, v3
+    jump block3(v0, v4)
+
+block2:
+    v5 = iconst.i64 0
+    jump block3(v5, v0)
+
+block3(v6: i64, v7: i64):
+    v8 = iconst.i64 0
+    v9 = iconst.i64 1
+    v10 = select v2, v8, v9
+    v11 = ireduce.i8 v10
+    v12 = iconst.i8 1
+    v13 = band v11, v12
+    brif v13, block4, block5
+
+block5 cold:
+    trap user2
+
+block4:
+    v14 = load.i8 notrap v6
+    v15 = uextend.i64 v14
+    v16 = iadd v15, v7
+    return v16
+}
+"#;
+    let brifs = |f: &cranelift_codegen::ir::Function| {
+        f.layout
+            .blocks()
+            .filter(|&b| {
+                f.layout
+                    .last_inst(b)
+                    .is_some_and(|t| f.dfg.insts[t].opcode() == Opcode::Brif)
+            })
+            .count()
+    };
+    // The edge-drop alone: the trap test goes, the `p == end` branch stays.
+    let mut plain = parse_functions(clif).expect("parse").remove(0);
+    assert_eq!(unreach::run_with(&mut plain, false, false), 1);
+    assert_eq!(brifs(&plain), 1);
+    // With the threading the `None` edge is unreachable too, and so is the
+    // branch that chose it.
+    let mut phi = parse_functions(clif).expect("parse").remove(0);
+    assert!(unreach::run_with(&mut phi, false, true) >= 2);
+    assert_eq!(brifs(&phi), 0);
+    cranelift_codegen::verify_function(
+        &phi,
+        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+    )
+    .expect("verifier");
+
+    // Who gets which half: wasm both; native neither unless asked, and the
+    // `_X64` knob only on x86-64; `PLIRON_UNREACH_PHI=0` wins everywhere.
+    fn on<'a>(set: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+        move |k| set.iter().any(|s| *s == k)
+    }
+    let base = ["PLIRON_UNREACH_PHI"];
+    assert_eq!(unreach::modes(true, false, on(&base)), (true, true));
+    assert_eq!(unreach::modes(false, true, on(&base)), (false, false));
+    let x64 = ["PLIRON_UNREACH_PHI", "PLIRON_UNREACH_PHI_X64"];
+    assert_eq!(unreach::modes(false, true, on(&x64)), (false, true));
+    assert_eq!(unreach::modes(false, false, on(&x64)), (false, false));
+    let native = ["PLIRON_UNREACH_PHI", "PLIRON_UNREACH_PHI_NATIVE"];
+    assert_eq!(unreach::modes(false, false, on(&native)), (false, true));
+    assert_eq!(unreach::modes(false, true, on(&["PLIRON_UNREACH_PHI_X64"])), (false, false));
+    assert_eq!(unreach::modes(true, false, on(&[])), (true, false));
+    let fold = ["PLIRON_UNREACH_FOLD_NATIVE"];
+    assert_eq!(unreach::modes(false, true, on(&fold)), (true, false));
+}
