@@ -4117,16 +4117,16 @@ entries and is not in this bug class.
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
 161. Join-block precomputed projection parameter forwarding
-    (`PLIRON_JOIN_PROJ=0` off; `src/context.rs`): when a forward
-    multi-predecessor join block `J` receives an integer parameter `p` whose
-    only uses across `J`'s dominated region reduce to `1..=2` distinct
-    mask/masked-difference projections (`band(p, mask)` and
-    `band(isub(ireduce(L), ireduce(p)), mask)`, grouping rematerialized clones),
-    and every incoming edge already has those projected values precomputed in a
-    dominating block, forward the precomputed projections as block parameters so
-    raw `arg` dies at its two-address `band` in each predecessor (eliminating
-    the three per-probe `mov` copies before `and $0x7fff` and five remat-cloned
-    masks in `miniz_oxide` `compress_inner`). Regression:
+    (`PLIRON_JOIN_PROJ=0` off, `=2` opt-in for 1->2 splitting, default `1`;
+    `src/context.rs`): when a forward multi-predecessor join block `J` receives
+    an integer parameter `p` whose only uses across `J`'s dominated region
+    reduce to a single distinct mask/masked-difference projection (`band(p,
+    mask)` or `band(isub(ireduce(L), ireduce(p)), mask)`, grouping
+    rematerialized clones; up to 2 under `PLIRON_JOIN_PROJ=2`), and every
+    incoming edge already has those projected values precomputed in a dominating
+    block, forward the precomputed projection as the block parameter so raw
+    `arg` dies at its two-address `band` in each predecessor without expanding
+    live parameter count across high-pressure loop bodies. Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
 162. Post-egraph cross-width 32-bit-mask `band` deduplication
@@ -4139,3 +4139,35 @@ entries and is not in this bug class.
     duplicate `lea` + `and $0x7fff` pairs across all 10+ dictionary-insertion
     sites in `miniz_oxide::deflate::core::compress_inner`). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+163. Pre/post-egraph single-predecessor `Jump` block contraction
+    (`PLIRON_MERGE_JMP_BLOCKS=0` off; `src/context.rs`
+    `merge_single_pred_jumps`): contract reachable `A -> Jump(B)` chains when
+    `B` (`!= A`, `!= entry`, matching `is_cold`) has `A`'s unconditional `Jump`
+    as its sole incoming CFG edge across the function, preserving `unlikely_arm`
+    and PGO profile counts while exposing cross-trampoline load sinking
+    (`cmpl %edx, 8(%r9,%rcx,8)` in `regex_syntax::try_is_word_character`),
+    addressing-mode folding, egraph GVN, and `lastuse_schedule`. Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+164. Post-egraph affine constant-`select` CSE
+    (`PLIRON_AFFINE_SELECT=0` off; `src/context.rs` `affine_const_select_cse`):
+    collapse sibling constant-arm integer `select(cond, K_t, K_f)` instructions
+    in the same block (canonicalizing `icmp` conditions across
+    `IntCC::complement`, `swap_args`, and `iconst` operands, and keeping `0` on
+    the false `Gpr` arm of `base_sel`) into `(base_sel << sh) + offset` (`sh in
+    0..=3`) of `base_sel = select(cond, A, 0)` and prune dead `iconst`/`icmp`
+    instructions (eliminating 2 of the 3 root constant-pool `cmov`s + 16 B
+    `.text` pool and unlocking root `cmpl %esi, 0xc70(%r9)` load sinking in
+    `regex_syntax::try_is_word_character`). Regression:
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+165. Bounded single-predecessor boundary ALU deduplication
+    (`PLIRON_DEDUP_ADJ_ALU=0` off; `src/context.rs` `dedup_single_pred_alu`):
+    eliminate rematerialized integer ALU instructions (`iadd`, `isub`, `band`,
+    `bor`, `bxor`, `bnot`) in the first 10 non-call instructions of a direct
+    single-predecessor successor `S` when `P`'s last 10 non-call instructions
+    already computed the identical operation (eliminating duplicate
+    `lea -0x30(%rdi), %ecx` right after `lea -0x30(%rdi), %eax` in
+    `regex_syntax::try_is_word_character` without stretching long live ranges).
+    Regression: `pliron-clif-opt/tests/carbon_x64_parity.rs`.
