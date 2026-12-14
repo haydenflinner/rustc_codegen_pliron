@@ -38,6 +38,42 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: post-taildup/webmerge late VRP sweeps (`vrp_late`,
+    // `vrp_late2`, folding newly constant `icmp`s and their same-block `brif`s
+    // in one pass) plus range-inequality (`URange`) and multi-hop block-param
+    // / ancestor-target (`dt.block_dominates(tgt, bj)`) branch threading in
+    // `brthread` (2-round convergence in `s_brthread`). Threads quote-counting
+    // and ASCII range checks in `toml_write::string::write_toml_value` and
+    // parser combinator match loops: `.text` -10.0 KB (4,982,829 -> 4,972,809 B),
+    // `syn_parse` -9.25M retired instructions (-5.80M branches, Windows 0.992x),
+    // `toml_roundtrip` -9.05M retired instructions (-0.88M branches, Windows
+    // 1.113x, Linux 1.135x), `serde_json` -0.45M insns (1.000x exact), 8-app
+    // Linux PMU geomean 0.995x-1.004x wall / 1.001x-1.002x cycles and Windows
+    // Alder Lake geomean 1.030x (8/8 bit-exact). `PLIRON_VRP_LATE=0` and
+    // `PLIRON_BRTHREAD_PARAM=0` disable each independently.
+    "PLIRON_VRP_LATE",
+    "PLIRON_BRTHREAD_PARAM",
+    // 2026-12-14: multi-stage conjunctive drop-glue entry guards (`1..=4`
+    // stages, e.g. `toml_edit::repr::Decor` `*p == -1 && *(p + 24) == -1`),
+    // `ptrtoint` pointer-niche `Option<Box<T>>` guards, dead `assume` backward
+    // slicing, bottom-up wrapper propagation, and doomed cleanup-block skipping
+    // in `partinline`. Isolated A/B on Linux x86-64 PMU (8/8 bit-exact):
+    // `toml_roundtrip` -11.92M retired instructions (1,381.65M -> 1,369.73M,
+    // 163.44 -> 153.98 ms, 1.195x -> 1.185x insns), `syn_parse` -0.90M retired
+    // instructions, `.text` +1.9 KB (+0.04%). `PLIRON_PARTINLINE_MULTI=0` off.
+    "PLIRON_PARTINLINE_MULTI",
+    // 2026-12-14: thread correlated constant-equality/comparison facts across
+    // multi-instruction pure test blocks in `brthread` (un-sharing GVN-merged
+    // `icmp` conditions and peeling single-pred block-param constants) and
+    // lower dense 6..=64-span `eqtree` chains (>=40% density) into a single
+    // `br_table`. Collapses 38-arm `match &str` daisy chains such as
+    // `syn::ident::parsing::accept_as_ident` into one 8-entry jump table
+    // (-672 B in `accept_as_ident`, -20.7M retired instructions in `syn_parse`:
+    // 1.098x -> 1.089x insns, 1.089x -> 1.076x wall, 8-app Linux cycles geomean
+    // 1.019x -> 1.016x, 8/8 bit-exact). `PLIRON_BRTHREAD_EQ=0` and
+    // `PLIRON_EQTREE_TABLE=0` disable each independently.
+    "PLIRON_BRTHREAD_EQ",
+    "PLIRON_EQTREE_TABLE",
     // 2026-12-14: fold multi-variant affine niche-range select compares and
     // 1-to-1 switches (`select(cond, add(zext?(sub(raw, lo)), off), untagged)`)
     // plus two-constant select compares directly to single tests on `raw` /
