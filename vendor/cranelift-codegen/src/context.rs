@@ -221,8 +221,11 @@ impl Context {
         // PLIRON: `PLIRON_COMPILE_EGRAPH=0` skips the compile-path
         // egraph entirely — the pliron pipeline already covers its
         // rewrites, and this measures what it still buys.
-        if opt_level != OptLevel::None
-            && self.egraph_safe()
+        let egraph_safe = opt_level != OptLevel::None && self.egraph_safe();
+        if opt_level != OptLevel::None && !egraph_safe {
+            self.egsafe_debug();
+        }
+        if egraph_safe
             && *COMPILE_EGRAPH
                 .get_or_init(|| std::env::var("PLIRON_COMPILE_EGRAPH").as_deref() != Ok("0"))
         {
@@ -8191,6 +8194,49 @@ impl Context {
                         && self.func.dfg.inst_values(i).all(|v| ok(self.func.dfg.resolve_aliases(v)))
                 })
         })
+    }
+
+    /// PLIRON (`PLIRON_EGSAFE_DEBUG=1`, reporting only): one `egsafe:` line on
+    /// stderr for each function the compile path's egraph skips, with its
+    /// symbol, how many wide values its layout holds and the first of them.
+    fn egsafe_debug(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("PLIRON_EGSAFE_DEBUG").is_some()) {
+            return;
+        }
+        let wide = |v: crate::ir::Value| {
+            let ty = self.func.dfg.value_type(v);
+            !((ty.is_vector() || ty.bits() <= 64) && ty.lane_count() <= 64)
+        };
+        let (mut n, mut first) = (0usize, None);
+        for b in self.func.layout.blocks() {
+            for &v in self.func.dfg.block_params(b) {
+                if wide(v) {
+                    n += 1;
+                    first.get_or_insert((v, None));
+                }
+            }
+            for i in self.func.layout.block_insts(b) {
+                for &v in self.func.dfg.inst_results(i) {
+                    if wide(v) {
+                        n += 1;
+                        first.get_or_insert((v, Some(self.func.dfg.insts[i].opcode())));
+                    }
+                }
+            }
+        }
+        let what = match first {
+            Some((v, Some(op))) => std::format!("{v}: {} = {op}", self.func.dfg.value_type(v)),
+            Some((v, None)) => std::format!("{v}: {} block parameter", self.func.dfg.value_type(v)),
+            None => "none (only values outside the layout)".into(),
+        };
+        crate::PLIRON_FN_NAME.with(|name| {
+            std::eprintln!(
+                "egsafe: {} insts {} wide {n} first {what}",
+                name.borrow(),
+                self.func.dfg.num_insts()
+            );
+        });
     }
 
     /// Run optimizations via the egraph infrastructure.

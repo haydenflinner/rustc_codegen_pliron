@@ -4440,3 +4440,8 @@ entries and is not in this bug class.
     LLVM 51.0 / 53.2, before 51.4 / 53.3, #178 49.1 / 50.7, all three 50.5 /
     53.1; #179 changes no instruction once #178 is on, so the 3% between the
     last two is placement. Windows: no readable change.
+
+182. `PLIRON_EGSAFE_DEBUG=1` (reporting only; `src/context.rs` `egsafe_debug`,
+    name set in `pliron-clif-lower/src/lower.rs`): one `egsafe:` line per
+    function the compile path's egraph skips: symbol, instruction count, how
+    many wide values the layout holds and the first one with its opcode.

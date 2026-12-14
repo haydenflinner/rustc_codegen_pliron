@@ -1630,6 +1630,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   `cranelift_codegen::pliron_set_x64_target` (`src/lib.rs`, `clif-check`).
   Test `egraph_safe_counts_only_values_in_the_layout`;
   `docs/history/2026-12-14-x64-frontend-jcc.md`.
+  `PLIRON_EGSAFE_DEBUG=1` (reporting only): one `egsafe:` line on stderr
+  per function the compile path's egraph still skips, with the first wide
+  value in its layout (171 functions in the appbench build; regex-automata's
+  `find_fwd` is the only hot one).
 - `PLIRON_MASKZX` and `PLIRON_X64_MULHILO` (vendored; default on for an
   x86-64 build since 2026-12-14, `=0` off) — `vhigh_bits.i32` of a 128-bit
   vector narrowed to `i16` is widened and compared without an instruction

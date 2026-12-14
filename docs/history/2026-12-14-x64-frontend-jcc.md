@@ -188,3 +188,22 @@ knobs were measured. Worth one `irdiff.py` round on the aarch64 held-out set
 with `PLIRON_EGSAFE_LIVE=1`: the `WIDE128_MULUNLOCK` work of 2026-11-22
 assumed those functions get the egraph once no `i128` instruction is left,
 and they may not have.
+
+### What still goes without the egraph
+
+`PLIRON_EGSAFE_DEBUG=1` prints one `egsafe:` line per function the compile
+path's egraph skips (symbol, instruction count, wide values in the layout,
+the first of them). The eight-program appbench build has 171 after the
+flip: these hold a live value wider than 64 bits (first offender `iconcat`
+62, `load.i128` 54, `uextend.i128` 30, an `i128` block parameter 13,
+`sextend.i128` 12). Joined with exact per-function counts of the eight
+workloads, two matter at all: regex-automata's `hybrid::search::find_fwd`
+(15,857 instructions, about 5% of regex_search; its `i128`s are the
+quit-set test `set[b >> 7] & (1u128 << (b & 127))`, eight sites, in a
+function far over `PLIRON_WIDE128_FNMAX`) and `find_rev` (0.4%). tiny-skia's
+`RasterPipelineBlitter::new` is 0.5% of its workload. Nothing in syn, toml,
+serde_json, flate2, sha256 or hashbrown. Not pursued: the gain is bounded by
+those shares, and the ways to get it are `wide128` taking a variable-shift
+bit test in a large function (not this lane's file) or an egraph that
+tolerates wide values (the prelude's `ty_mask` family would have to become
+partial).

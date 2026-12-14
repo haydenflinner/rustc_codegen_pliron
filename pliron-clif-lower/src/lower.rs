@@ -1388,6 +1388,7 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
         || crate::env_get("PLIRON_EH_FN").is_some()
         || crate::env_get("PLIRON_EH_LOCAL").is_some()
         || crate::env_get("PLIRON_PLACE_DEBUG").is_some()
+        || crate::env_get("PLIRON_EGSAFE_DEBUG").is_some()
     {
         cranelift_codegen::pliron_set_fn_name(n);
     }
