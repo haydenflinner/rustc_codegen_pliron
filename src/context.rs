@@ -625,7 +625,17 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
         if let Some(f) = self.st.borrow_mut().funcs.get_mut(symbol_name) {
             f.no_inline = matches!(inline, InlineAttr::Never);
             f.always_inline = matches!(inline, InlineAttr::Always | InlineAttr::Force { .. });
-            f.inline_hint = matches!(inline, InlineAttr::Hint);
+            // `PLIRON_CLOSURE_HINT=1` (opt-in): an item without an inline
+            // attribute that rustc must be able to inline (`requires_inline`:
+            // closures, constructors, shims) counts as `#[inline]`, as
+            // rustc_codegen_llvm gives it `inlinehint`
+            // (`attributes::llfn_attrs_from_instance`). tiny-skia 0.11's blend
+            // stages call one 16-lane closure per channel: without the hint
+            // three of the four calls stay (`source_over::{closure#3}`).
+            f.inline_hint = matches!(inline, InlineAttr::Hint)
+                || (matches!(inline, InlineAttr::None)
+                    && pliron_cfg::env_is("PLIRON_CLOSURE_HINT", "1")
+                    && instance.def.requires_inline(self.tcx));
             f.odr = matches!(linkage, RLinkage::WeakODR | RLinkage::LinkOnceODR);
         }
         self.mark_attrs(symbol_name, instance, fn_abi);
