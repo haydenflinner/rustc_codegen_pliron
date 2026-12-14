@@ -78,7 +78,7 @@ KNOBS = [
     ("PLIRON_RA2_EVICT_RATIO", "2", ["1", "4"], "ra2", "2"),
     ("PLIRON_RA2_EVICT_CAP", "4", ["1", "8"], "ra2", "4"),
     ("PLIRON_RA2_EVICT_SPAN", "4", ["0", "1", "16"], "ra2", "4"),
-    ("PLIRON_RA2_HOLEVICT", "0", ["1"], "ra2", "1"),
+    ("PLIRON_RA2_HOLEVICT", "1", ["0"], "ra2", "1"),
     ("PLIRON_RA2_HOLEVICT_RATIO", "2", ["0.25", "8"], "ra2", "2"),
     ("PLIRON_RA2_HOLEVICT_MAX", "32", ["8", "100000"], "ra2", "32"),
     ("PLIRON_RA2_HOLEVICT_PER", "2", ["1", "8"], "ra2", "2"),

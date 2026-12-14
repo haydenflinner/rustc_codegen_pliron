@@ -844,7 +844,7 @@ cleanly: `SPILLHOIST=0`, `XBLOCK=1`, `REGION_TIE=1`, `MAXSPLITS=8` and
 `REGION_K=4` all increased total disp32 or produced only sub-0.1% mixed
 text movement, so their defaults are unchanged.
 
-## `PLIRON_RA2_HOLEVICT=1` (2026-12-14, opt-in): a small loop takes a register from values that only pass through it
+## `PLIRON_RA2_HOLEVICT` (2026-12-14, default on, `=0` off): a small loop takes a register from values that only pass through it
 
 `ion/holevict.rs`, called from `process_bundle` when a `Register` bundle
 is about to be split, ahead of `try_region_split`. Eviction compares use
@@ -898,4 +898,8 @@ Checked: rafuzz seeds 2000000..2060000 with no failure for each of
 `PLIRON_RA2_LOOPSPLIT=0`; `RATIO=0.01 MAX=100000` with
 `PLIRON_RA2_REGION=0 PLIRON_RA2_MAXSPLITS=2`. The appbench builds clean
 under `PLIRON_RA_CHECK=1 PLIRON_RELOADPRE_CHECK=1`, at the defaults and at
-`RATIO=0.01 MAX=100000 PER=8`. `harness/rafuzz.py` has the four knobs.
+`RATIO=0.01 MAX=100000 PER=8`. Regression:
+`hole_eviction_keeps_compare_loop_state_in_registers` in
+`pliron-clif-opt/tests/carbon_x64_parity.rs` (six stack accesses in the
+loop header with `=0`, none with the default). `harness/rafuzz.py` has
+the four knobs.

@@ -1809,7 +1809,7 @@ impl<'a, F: Function> Env<'a, F> {
                         conf
                     );
                 }
-                // PLIRON `PLIRON_RA2_HOLEVICT=1` (opt-in): a bundle inside one small
+                // PLIRON `PLIRON_RA2_HOLEVICT` (`=0` off): a bundle inside one small
                 // cycle takes the register of bundles that only pass
                 // through the cycle, which are split around it
                 // (`ion/holevict.rs`). Before the region split: that one

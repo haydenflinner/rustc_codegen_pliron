@@ -1,4 +1,4 @@
-//! PLIRON `PLIRON_RA2_HOLEVICT=1` (opt-in): give a loop's own values a
+//! PLIRON `PLIRON_RA2_HOLEVICT` (default on, `=0` off): give a loop's own values a
 //! register by cutting a hole in a value that only passes through the loop.
 //!
 //! Eviction compares use densities. A value used all over a big function

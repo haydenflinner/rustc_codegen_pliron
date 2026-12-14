@@ -293,18 +293,18 @@ fn env_f32(name: &str, cell: &'static std::sync::OnceLock<f32>, default: f32) ->
     })
 }
 
-/// PLIRON: `PLIRON_RA2_HOLEVICT=1` (opt-in): a bundle inside one small
-/// cycle that is about to be split takes a register from bundles that
-/// only pass through the cycle; those are split around it
+/// PLIRON: `PLIRON_RA2_HOLEVICT` (default on, `=0` off): a bundle inside
+/// one small cycle that is about to be split takes a register from
+/// bundles that only pass through the cycle; those are split around it
 /// (`ion/holevict.rs`).
 pub(crate) fn holevict_on() -> bool {
     #[cfg(feature = "std")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_RA2_HOLEVICT").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_HOLEVICT").as_deref() != Ok("0"))
     }
     #[cfg(not(feature = "std"))]
-    false
+    true
 }
 
 /// PLIRON: `PLIRON_RA2_HOLEVICT_MAX` (default 32): the biggest cycle, in
