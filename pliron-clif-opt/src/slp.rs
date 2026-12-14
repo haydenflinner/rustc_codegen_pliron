@@ -2533,10 +2533,467 @@ fn run_inner(
             );
         }
     }
+    if !pliron_cfg::env_is("PLIRON_SLP_BPVEC", "0") {
+        changed += vectorize_i32x4_blockparam_gathers(func);
+    }
     if changed > 0 {
         crate::jumpthread::remove_dead_insts(func, false);
     }
     changed
+}
+
+/// Vectorize 4-lane `i32x4` `splat`+`insertlane` gathers of distinct `i32`
+/// block parameters when every predecessor edge passes either 4 contiguous
+/// little-endian `load.i32 notrap` values (`base + off + 4*k`) or 4 `iconst.i32`
+/// constants. Eliminates the 16-GPR block-parameter merge bottleneck and 4-lane
+/// scalar-to-XMM gathers in `tiny_skia`'s `load_dst_tail` / `source_over_rgba_tail`.
+fn vectorize_i32x4_blockparam_gathers(func: &mut Function) -> usize {
+    use cranelift_codegen::ir::{types, BlockArg, ConstantData, Endianness};
+
+    let Some(entry) = func.layout.entry_block() else {
+        return 0;
+    };
+
+    #[derive(Clone, Copy)]
+    struct InEdge {
+        pred_block: Block,
+        pred_inst: Inst,
+        slot: u8,
+    }
+
+    let mut incoming: FxHashMap<Block, Vec<InEdge>> = FxHashMap::default();
+    let mut disqualified: FxHashSet<Block> = FxHashSet::default();
+    disqualified.insert(entry);
+
+    for pred_block in func.layout.blocks() {
+        let Some(last) = func.layout.last_inst(pred_block) else {
+            continue;
+        };
+        match func.dfg.insts[last] {
+            InstructionData::Jump { destination, .. } => {
+                let target = destination.block(&func.dfg.value_lists);
+                if target == pred_block {
+                    disqualified.insert(target);
+                } else {
+                    incoming.entry(target).or_default().push(InEdge {
+                        pred_block,
+                        pred_inst: last,
+                        slot: 0,
+                    });
+                }
+            }
+            InstructionData::Brif {
+                blocks: [b0, b1], ..
+            } => {
+                let t0 = b0.block(&func.dfg.value_lists);
+                let t1 = b1.block(&func.dfg.value_lists);
+                if t0 == t1 {
+                    disqualified.insert(t0);
+                } else {
+                    for (slot, target) in [(0u8, t0), (1u8, t1)] {
+                        if target == pred_block {
+                            disqualified.insert(target);
+                        } else {
+                            incoming.entry(target).or_default().push(InEdge {
+                                pred_block,
+                                pred_inst: last,
+                                slot,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                for bc in func.dfg.insts[last]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    disqualified.insert(bc.block(&func.dfg.value_lists));
+                }
+            }
+        }
+    }
+
+    enum EdgePlan {
+        Const([u32; 4]),
+        Load {
+            at_inst: Inst,
+            base: Value,
+            offset: i32,
+            flags: MemFlagsData,
+        },
+    }
+
+    let mut total_vectorized = 0usize;
+    let mut touched_blocks: Vec<(Block, FxHashSet<Value>)> = Vec::new();
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+
+    for block in blocks {
+        if disqualified.contains(&block) {
+            continue;
+        }
+        let Some(edges) = incoming.get(&block) else {
+            continue;
+        };
+        if edges.is_empty() {
+            continue;
+        }
+        let params: Vec<Value> = func.dfg.block_params(block).to_vec();
+        if params.len() < 4 {
+            continue;
+        }
+        let mut param_idx: FxHashMap<Value, usize> = FxHashMap::default();
+        for (i, &p) in params.iter().enumerate() {
+            if func.dfg.value_type(p) == types::I32 {
+                param_idx.insert(p, i);
+            }
+        }
+        if param_idx.len() < 4 {
+            continue;
+        }
+
+        // Match `insertlane(insertlane(insertlane(splat.i32x4(p0), p1, 1), p2, 2), p3, 3)`
+        // inside `block`, grouping all gathers that share `[idx0, idx1, idx2, idx3]`.
+        let mut groups: Vec<([usize; 4], Vec<(Inst, Value)>)> = Vec::new();
+        let mut group_map: FxHashMap<[usize; 4], usize> = FxHashMap::default();
+
+        for inst3 in func.layout.block_insts(block) {
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                imm: 3,
+                args: [v_in2, lane3],
+            } = func.dfg.insts[inst3]
+            else {
+                continue;
+            };
+            let res3 = func.dfg.first_result(inst3);
+            if func.dfg.value_type(res3) != types::I32X4 {
+                continue;
+            }
+            let Some(&idx3) = param_idx.get(&func.dfg.resolve_aliases(lane3)) else {
+                continue;
+            };
+            let ValueDef::Result(inst2, 0) = func.dfg.value_def(func.dfg.resolve_aliases(v_in2))
+            else {
+                continue;
+            };
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                imm: 2,
+                args: [v_in1, lane2],
+            } = func.dfg.insts[inst2]
+            else {
+                continue;
+            };
+            let Some(&idx2) = param_idx.get(&func.dfg.resolve_aliases(lane2)) else {
+                continue;
+            };
+            let ValueDef::Result(inst1, 0) = func.dfg.value_def(func.dfg.resolve_aliases(v_in1))
+            else {
+                continue;
+            };
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                imm: 1,
+                args: [v_in0, lane1],
+            } = func.dfg.insts[inst1]
+            else {
+                continue;
+            };
+            let Some(&idx1) = param_idx.get(&func.dfg.resolve_aliases(lane1)) else {
+                continue;
+            };
+            let ValueDef::Result(inst0, 0) = func.dfg.value_def(func.dfg.resolve_aliases(v_in0))
+            else {
+                continue;
+            };
+            let InstructionData::Unary {
+                opcode: Opcode::Splat,
+                arg: lane0,
+            } = func.dfg.insts[inst0]
+            else {
+                continue;
+            };
+            if func.dfg.value_type(func.dfg.first_result(inst0)) != types::I32X4 {
+                continue;
+            }
+            let Some(&idx0) = param_idx.get(&func.dfg.resolve_aliases(lane0)) else {
+                continue;
+            };
+            if idx0 == idx1
+                || idx0 == idx2
+                || idx0 == idx3
+                || idx1 == idx2
+                || idx1 == idx3
+                || idx2 == idx3
+            {
+                continue;
+            }
+            let key = [idx0, idx1, idx2, idx3];
+            let g = *group_map.entry(key).or_insert_with(|| {
+                let id = groups.len();
+                groups.push((key, Vec::new()));
+                id
+            });
+            groups[g].1.push((inst3, res3));
+        }
+
+        if groups.is_empty() {
+            continue;
+        }
+
+        // Cache instruction positions per predecessor block lazily.
+        let mut pred_cache: FxHashMap<Block, (Vec<Inst>, FxHashMap<Inst, usize>)> =
+            FxHashMap::default();
+        let mut replaced_params: FxHashSet<Value> = FxHashSet::default();
+
+        for (idxs, gathers) in groups {
+            let mut plans: Vec<EdgePlan> = Vec::with_capacity(edges.len());
+            let mut ok = true;
+
+            for edge in edges {
+                let bc = match &func.dfg.insts[edge.pred_inst] {
+                    InstructionData::Jump { destination, .. } => *destination,
+                    InstructionData::Brif { blocks, .. } => blocks[edge.slot as usize],
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                if bc.len(&func.dfg.value_lists) <= *idxs.iter().max().unwrap() {
+                    ok = false;
+                    break;
+                }
+                let args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+                let mut lane_vals = [Value::from_u32(0); 4];
+                for k in 0..4 {
+                    let BlockArg::Value(v) = args[idxs[k]] else {
+                        ok = false;
+                        break;
+                    };
+                    lane_vals[k] = func.dfg.resolve_aliases(v);
+                }
+                if !ok {
+                    break;
+                }
+
+                // Case A: all 4 incoming values are `iconst.i32`.
+                let mut const_words = [0u32; 4];
+                let mut all_const = true;
+                for k in 0..4 {
+                    let v = lane_vals[k];
+                    if func.dfg.value_type(v) == types::I32
+                        && let Some(val) = iconst_val(func, v)
+                    {
+                        const_words[k] = val as u32;
+                    } else {
+                        all_const = false;
+                        break;
+                    }
+                }
+                if all_const {
+                    plans.push(EdgePlan::Const(const_words));
+                    continue;
+                }
+
+                // Case B: all 4 incoming values are contiguous `load.i32 notrap` in `pred_block`.
+                let (p_insts, p_pos) = pred_cache.entry(edge.pred_block).or_insert_with(|| {
+                    let list: Vec<Inst> = func.layout.block_insts(edge.pred_block).collect();
+                    let map: FxHashMap<Inst, usize> =
+                        list.iter().copied().enumerate().map(|(i, inst)| (inst, i)).collect();
+                    (list, map)
+                });
+
+                let mut first = None;
+                let mut common_flags = None;
+                let mut min_pos = usize::MAX;
+                let mut max_pos = 0usize;
+                let mut load_ok = true;
+
+                for k in 0..4 {
+                    let v = lane_vals[k];
+                    if func.dfg.value_type(v) != types::I32 {
+                        load_ok = false;
+                        break;
+                    }
+                    let ValueDef::Result(ld_inst, 0) = func.dfg.value_def(v) else {
+                        load_ok = false;
+                        break;
+                    };
+                    let Some(&lpos) = p_pos.get(&ld_inst) else {
+                        load_ok = false;
+                        break;
+                    };
+                    let InstructionData::Load {
+                        opcode: Opcode::Load,
+                        arg,
+                        offset,
+                        flags: f,
+                    } = func.dfg.insts[ld_inst]
+                    else {
+                        load_ok = false;
+                        break;
+                    };
+                    let fl = func.dfg.mem_flags[f];
+                    if !fl.notrap() || fl.explicit_endianness() == Some(Endianness::Big) {
+                        load_ok = false;
+                        break;
+                    }
+                    match common_flags {
+                        None => common_flags = Some(fl),
+                        Some(f0) if f0 == fl => {}
+                        _ => {
+                            load_ok = false;
+                            break;
+                        }
+                    }
+                    let Some((lkey, koff)) = lin(func, arg) else {
+                        load_ok = false;
+                        break;
+                    };
+                    let total_off = koff + i64::from(offset);
+                    match first {
+                        None => first = Some((arg, i64::from(offset), lkey, total_off)),
+                        Some((_, _, ref k0, o0))
+                            if *k0 == lkey && total_off == o0 + (k as i64) * 4 => {}
+                        _ => {
+                            load_ok = false;
+                            break;
+                        }
+                    }
+                    min_pos = min_pos.min(lpos);
+                    max_pos = max_pos.max(lpos);
+                }
+
+                if !load_ok {
+                    ok = false;
+                    break;
+                }
+                if (min_pos + 1..max_pos).any(|pp| writer(func, p_insts[pp])) {
+                    ok = false;
+                    break;
+                }
+                let (arg0, imm0, _, _) = first.unwrap();
+                let arg0_avail = {
+                    let val = func.dfg.resolve_aliases(arg0);
+                    match func.dfg.value_def(val) {
+                        ValueDef::Result(di, _) => p_pos.get(&di).is_none_or(|&dp| dp < max_pos),
+                        ValueDef::Param(..) => true,
+                        ValueDef::Union(..) => false,
+                    }
+                };
+                let (base, offset) = if arg0_avail && let Ok(imm32) = i32::try_from(imm0) {
+                    (arg0, imm32)
+                } else {
+                    ok = false;
+                    break;
+                };
+                plans.push(EdgePlan::Load {
+                    at_inst: p_insts[max_pos],
+                    base,
+                    offset,
+                    flags: wide_flags(common_flags.unwrap()),
+                });
+            }
+
+            if !ok {
+                continue;
+            }
+
+            let v_vec = func.dfg.append_block_param(block, types::I32X4);
+            for (edge, plan) in edges.iter().zip(plans) {
+                let vec_arg = match plan {
+                    EdgePlan::Const(words) => {
+                        let mut bytes = [0u8; 16];
+                        for (i, w) in words.into_iter().enumerate() {
+                            bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                        let ch = func.dfg.constants.insert(ConstantData::from(&bytes[..]));
+                        let mut cur = FuncCursor::new(func).at_inst(edge.pred_inst);
+                        cur.ins().vconst(types::I32X4, ch)
+                    }
+                    EdgePlan::Load {
+                        at_inst,
+                        base,
+                        offset,
+                        flags,
+                    } => {
+                        let mut cur = FuncCursor::new(func).at_inst(at_inst);
+                        cur.ins().load(types::I32X4, flags, base, offset)
+                    }
+                };
+                let dfg = &mut func.dfg;
+                match &mut dfg.insts[edge.pred_inst] {
+                    InstructionData::Jump { destination, .. } => {
+                        destination.append_argument(vec_arg, &mut dfg.value_lists);
+                    }
+                    InstructionData::Brif { blocks, .. } => {
+                        blocks[edge.slot as usize]
+                            .append_argument(vec_arg, &mut dfg.value_lists);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            for (g_inst, g_res) in gathers {
+                func.layout.remove_inst(g_inst);
+                func.dfg.clear_results(g_inst);
+                func.dfg.change_to_alias(g_res, v_vec);
+                total_vectorized += 1;
+            }
+            for idx in idxs {
+                replaced_params.insert(params[idx]);
+            }
+        }
+
+        if !replaced_params.is_empty() {
+            touched_blocks.push((block, replaced_params));
+        }
+    }
+
+    if total_vectorized == 0 {
+        return 0;
+    }
+
+    // Remove dead intermediate `insertlane`/`splat` chains before checking
+    // whether the scalar `i32` block parameters are now completely unused.
+    crate::jumpthread::remove_dead_insts(func, true);
+
+    let mut used_vals: FxHashSet<Value> = FxHashSet::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            for v in func.dfg.inst_values(i) {
+                used_vals.insert(func.dfg.resolve_aliases(v));
+            }
+        }
+    }
+
+    for (block, replaced_params) in touched_blocks {
+        let Some(edges) = incoming.get(&block) else {
+            continue;
+        };
+        let cur_params: Vec<Value> = func.dfg.block_params(block).to_vec();
+        for (idx, p) in cur_params.into_iter().enumerate().rev() {
+            if !replaced_params.contains(&p) || used_vals.contains(&p) {
+                continue;
+            }
+            func.dfg.remove_block_param(p);
+            for edge in edges {
+                let dfg = &mut func.dfg;
+                match &mut dfg.insts[edge.pred_inst] {
+                    InstructionData::Jump { destination, .. } => {
+                        destination.remove(idx, &mut dfg.value_lists);
+                    }
+                    InstructionData::Brif { blocks, .. } => {
+                        blocks[edge.slot as usize].remove(idx, &mut dfg.value_lists);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    crate::jumpthread::remove_dead_insts(func, true);
+    total_vectorized
 }
 
 static XPACK_APPLIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -4531,6 +4988,50 @@ mod tests {
         assert!(
             !text.contains("insertlane"),
             "must not gather cross-block lanes:\n{text}"
+        );
+    }
+
+    #[test]
+    fn packs_blockparam_i32x4_gathers_across_load_and_const_preds() {
+        let src = "function %f(i64, i64, i8) {
+        block0(v0: i64, v1: i64, v2: i8):
+            v10 = iconst.i32 0
+            brif v2, block1, block2(v10, v10, v10, v10)
+
+        block1:
+            v20 = load.i32 notrap v0+0
+            v21 = load.i32 notrap v0+4
+            v22 = load.i32 notrap v0+8
+            v23 = load.i32 notrap v0+12
+            jump block2(v20, v21, v22, v23)
+
+        block2(v30: i32, v31: i32, v32: i32, v33: i32):
+            v40 = splat.i32x4 v30
+            v41 = insertlane.i32x4 v40, v31, 1
+            v42 = insertlane.i32x4 v41, v32, 2
+            v43 = insertlane.i32x4 v42, v33, 3
+            v44 = splat.i32x4 v30
+            v45 = insertlane.i32x4 v44, v31, 1
+            v46 = insertlane.i32x4 v45, v32, 2
+            v47 = insertlane.i32x4 v46, v33, 3
+            v50 = iadd.i32x4 v43, v47
+            store notrap v50, v1+0
+            return
+        }";
+        let mut func = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut an = crate::pipeline::Analysis::default();
+        let packed = run_stores(&mut func, &mut an, &FxHashSet::default(), true, true);
+        assert!(packed >= 2, "expected both i32x4 gathers to vectorize:\n{func}");
+        let text = format!("{func}");
+        assert!(text.contains("load.i32x4"), "expected predecessor vector load:\n{text}");
+        assert!(text.contains("vconst.i32x4"), "expected predecessor vconst:\n{text}");
+        assert!(!text.contains("insertlane"), "expected scalar gathers removed:\n{text}");
+        assert_eq!(
+            func.dfg.num_block_params(
+                func.layout.blocks().nth(2).unwrap()
+            ),
+            1,
+            "expected 4 scalar i32 block params replaced by 1 i32x4 block param:\n{text}"
         );
     }
 }
