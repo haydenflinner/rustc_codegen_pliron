@@ -4301,8 +4301,9 @@ entries and is not in this bug class.
     32-entry array). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
-175. EDGEHOIST frequency gate (`PLIRON_EH_FREQ=1|2|3`, opt-in, measured, not for
-    default; `machinst/vcode.rs`): EDGEHOIST moves an edge block's moves ahead
+175. EDGEHOIST frequency gate (`PLIRON_EH_FREQ=1|2|3`; default `1` for an
+    x86-64 build since 2026-12-14, `=0` off, see the end of this item; opt-in
+    elsewhere; `machinst/vcode.rs`): EDGEHOIST moves an edge block's moves ahead
     of the conditional branch, where they run on both ways out. `=1` leaves an
     edge alone when its block's static frequency is under half the branching
     block's (a loop exit whose edge block reloads what the code after the loop
@@ -4318,6 +4319,26 @@ entries and is not in this bug class.
     19.6%, cause not looked into) and flate2 cycles unchanged (1.0653x,
     1.0647x). `=2` and `=3` change 302 and 284 functions and regex_search was
     no better in the one loaded run that timed them.
+
+    Default `1` for an x86-64 build (`crate::pliron_x64_target`, the flag of
+    #178: a gate that records where the knob was measured; aarch64 and wasm
+    keep 0). Re-measured after HOLEVICT, `EGSAFE_LIVE` and `MULHILO` landed:
+    exact instructions against LLVM, default -> `=1`, two runs agreeing:
+    syn_parse 1.0671x -> 1.0660x, serde_json 0.9953x -> 0.9913x,
+    toml_roundtrip 1.1153x -> 1.1094x, regex_search 1.0377x -> 1.0351x,
+    flate2_deflate 1.0258x -> 1.0215x, sha256 unchanged, tiny_skia_2d 0.8992x
+    -> 0.8973x, hashbrown_100k 1.0079x -> 0.9919x / 0.9944x; geomean 1.0175x
+    -> 1.0131x, no workload worse. Cycles (min of 7), geomean: 1.0087x ->
+    1.0036x, 1.0036x -> 0.9963x, 1.0080x -> 1.0014x in three runs;
+    regex_search, the earlier loss, 1.0122x -> 0.9978x in the last (its
+    cycles follow placement on this host more than this knob). Windows
+    (i7-12700K, wall time against LLVM, four tables of 11 trials, `=0` ->
+    default): geomean 1.009x -> 1.015x, 1.005x -> 1.002x, 1.006x -> 1.008x,
+    1.016x -> 1.017x; flate2_deflate 1.076x -> 1.067x, 1.083x -> 1.059x,
+    1.066x -> 1.062x, 1.076x -> 1.064x; the other seven inside their noise.
+    Test
+    `edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit`
+    (`pliron-clif-opt/tests/carbon_x64_parity.rs`).
 
 176. `stack_slot_byte_fwd` tracks slot offsets exactly (2026-12-14, a fix, no
     knob; `src/context.rs`): the offset of `stack_addr +- iconst` was summed

@@ -208,6 +208,50 @@ bit test in a large function (not this lane's file) or an egraph that
 tolerates wide values (the prelude's `ty_mask` family would have to become
 partial).
 
+## `PLIRON_EH_FREQ=1` on by default for x86-64
+
+Wave 9 left the EDGEHOIST frequency gate opt-in because regex_search lost
+1.2..1.4% cycles on Linux in three runs. Re-measured on today's tree
+(after HOLEVICT, `EGSAFE_LIVE`, `MULHILO`), it is an exact-instruction win
+on seven of the eight Linux workloads and unchanged on the eighth:
+
+| instructions vs LLVM | default | `EH_FREQ=1` |
+|---|---|---|
+| syn_parse | 1.0671x | 1.0660x |
+| serde_json | 0.9953x | 0.9913x |
+| toml_roundtrip | 1.1153x | 1.1094x |
+| regex_search | 1.0377x | 1.0351x |
+| flate2_deflate | 1.0258x | 1.0215x |
+| sha256 | 1.0056x | 1.0056x |
+| tiny_skia_2d | 0.8992x | 0.8973x |
+| hashbrown_100k | 1.0079x | 0.9919x, 0.9944x |
+| geomean | 1.0175x | 1.0131x |
+
+Cycles (min of 7), geomean, three runs: 1.0087x -> 1.0036x, 1.0036x ->
+0.9963x, 1.0080x -> 1.0014x. regex_search in the last: 1.0122x -> 0.9978x.
+Windows, four tables of 11 trials, old default -> new: geomean 1.009x ->
+1.015x, 1.005x -> 1.002x, 1.006x -> 1.008x, 1.016x -> 1.017x;
+flate2_deflate 1.076x -> 1.067x, 1.083x -> 1.059x, 1.066x -> 1.062x, 1.076x
+-> 1.064x. The default build is byte-identical to the `PLIRON_EH_FREQ=1`
+build of the previous tree and `PLIRON_EH_FREQ=0` to its default, on both
+hosts; 8/8 checksums.
+
+### The call, logged
+
+- The earlier regex_search cycle loss did not reproduce (1.0122x ->
+  0.9978x now; 0.9857x -> 0.9987x then). On the i7-7700 that workload's
+  cycles move 1..3% with code placement alone (the JCC erratum note above),
+  and the instruction count improves, so the old reading is taken as
+  placement. If regex_search cycles on Linux are worse in a later table,
+  `PLIRON_EH_FREQ=0` is the first thing to try.
+- One Windows table of an earlier build read syn_parse and regex_search
+  about 1% slower with the knob (0.983x -> 0.992x, 0.974x -> 0.989x). The
+  rebuilt pair, timed twice more, does not show it (syn 0.995x -> 1.004x,
+  1.019x -> 1.010x, 0.989x -> 1.001x, 0.984x -> 0.989x; regex equal in all
+  four). Taken as noise; logged because it is the one reading against.
+- The default is per target (`cranelift_codegen::pliron_x64_target`):
+  nothing was measured on aarch64 or wasm, where the knob stays opt-in.
+
 ## `PLIRON_RA2_LOOPTRIM=1|2` (opt-in), and what the Windows flate2 gap is not
 
 A sampling profiler for the Windows build (`target\tmp\wsamp.py`: suspend

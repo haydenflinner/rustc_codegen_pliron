@@ -4359,10 +4359,11 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             continue;
                         }
-                        // PLIRON (`PLIRON_EH_FREQ`, opt-in, measured, not
-                        // for default): the hoisted moves run on both ways
-                        // out of the block, so hoisting pays only when E is
-                        // the way usually taken. An edge colder than the
+                        // PLIRON (`PLIRON_EH_FREQ`, default `1` for an
+                        // x86-64 build since 2026-12-14, `=0` off; elsewhere
+                        // opt-in, not measured): the hoisted moves run on
+                        // both ways out of the block, so hoisting pays only
+                        // when E is the way usually taken. An edge colder than the
                         // other one (a loop exit whose edge block reloads
                         // what the code after the loop wants) keeps its
                         // block: the loop would run those reloads on every
@@ -4371,7 +4372,9 @@ impl<I: VCodeInst> VCode<I> {
                         // whose moves touch the stack; `=3` as 2 and under
                         // an eighth of the block's frequency.
                         static EH_FREQ: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-                        let eh_freq = *EH_FREQ.get_or_init(|| pliron_mode("PLIRON_EH_FREQ", 0));
+                        let eh_freq = *EH_FREQ.get_or_init(|| {
+                            pliron_mode("PLIRON_EH_FREQ", crate::pliron_x64_target() as u8)
+                        });
                         if eh_freq != 0
                             && !edits.is_empty()
                             && let (Some(&fe), Some(&fb)) = (

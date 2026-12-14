@@ -1802,6 +1802,65 @@ fn hole_eviction_keeps_compare_loop_state_in_registers() {
     assert!(n("block81") <= 1, "compare loop latch touches the stack {} times:\n{asm}", n("block81"));
 }
 
+/// Compiles a loop that leaves from its header over an edge with a move
+/// (`block3` takes `v3` twice, in two registers) and prints how many
+/// instructions the header holds.
+#[test]
+#[ignore]
+fn edgehoist_freq_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %ehfreq(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = load.i64 notrap v0+16
+    v4 = iconst.i64 -1
+    brif v2, block1, block3(v1, v2)
+
+block1:
+    v5 = load.i64 notrap v0
+    brif v5, block2, block3(v3, v3)
+
+block2:
+    v6 = iadd v5, v4
+    store notrap v6, v0
+    jump block1
+
+block3(v8: i64, v9: i64):
+    v10 = isub v8, v9
+    return v10
+}",
+    );
+    let (mut n, mut inside) = (0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim() == "block1";
+        } else if inside && !line.trim().is_empty() {
+            n += 1;
+        }
+    }
+    println!("{asm}");
+    println!("HEADERINSTS={n}");
+}
+
+#[test]
+fn edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit() {
+    // `PLIRON_EH_FREQ=1`. EDGEHOIST moves an edge block's moves ahead of the
+    // conditional branch to save the edge its jump; they then run on both
+    // ways out. The loop here leaves from its header over an edge that
+    // copies `v3` into a second register, and with the hoist every trip
+    // made that copy (in miniz_oxide's hash-chain walk the hoisted moves
+    // were reloads of what the code behind the loop reads).
+    let Some(off) = run_child_test("edgehoist_freq_child", &[("PLIRON_EH_FREQ", "0")]) else {
+        return;
+    };
+    let on = run_child_test("edgehoist_freq_child", &[("PLIRON_EH_FREQ", "1")]).unwrap();
+    assert_eq!(child_count(&off, "HEADERINSTS="), 4, "the shape no longer shows the hoist:\n{off}");
+    assert_eq!(child_count(&on, "HEADERINSTS="), 3, "{on}");
+    assert!(on.contains("; block1->block3"), "the exit edge lost its block:\n{on}");
+}
+
 /// Compiles `through_values_around_compare_loop` with a division behind the
 /// last store of the innermost block, and prints how many stack loads that
 /// block and its back edge hold.

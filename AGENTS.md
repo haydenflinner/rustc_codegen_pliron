@@ -1614,6 +1614,21 @@ time, memory, code size, stack frames) in ~20 min and writes
   values and 2 -> 4 with twelve. Test
   `looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge`; table in
   `vendor/regalloc2/PLIRON_PATCH.md`.
+- `PLIRON_EH_FREQ=1|2|3` (vendored Cranelift; default `1` for an x86-64
+  build since 2026-12-14, `=0` off; elsewhere opt-in and **not measured**)
+  — EDGEHOIST moves an edge block's regalloc moves ahead of the conditional
+  branch, where they run on both ways out. `=1` leaves an edge alone when
+  its static frequency is under half the branching block's: a loop exit
+  whose edge reloads what the code behind the loop reads kept those reloads
+  inside the loop. `=2` only edges whose moves touch the stack, `=3` as 2
+  and under an eighth. Linux appbench exact instructions against LLVM:
+  geomean 1.0175x -> 1.0131x (toml_roundtrip 1.1153x -> 1.1094x,
+  flate2_deflate 1.0258x -> 1.0215x, serde_json 0.9953x -> 0.9913x,
+  hashbrown_100k 1.0079x -> 0.992x, none worse); cycles geomean -0.5..-0.7%
+  in three runs. Windows wall time: flate2_deflate -0.4..-2.4% in four
+  tables, geomean unchanged. Test
+  `edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit`; item 175 of
+  `vendor/cranelift-codegen/PLIRON_PATCH.md`.
 - `PLIRON_X64_JCCALIGN=1|2|3` (vendored Cranelift, x86-64, opt-in,
   2026-12-14) — the buffer pads ahead of a `jcc`, a compare fused with a
   `jcc`, or a `jmp` that would cross a 32-byte boundary or end on one, and
