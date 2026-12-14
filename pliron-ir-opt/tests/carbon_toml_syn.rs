@@ -17,6 +17,7 @@ use pliron_ir_opt::sroa::mk_const;
 use pliron_ir_opt::state::{ConstVal, Exts, FuncInfo, GlobalInfo, State};
 use pliron_llvm::ops::{AllocaOp, CallOp, CondBrOp, ConstantOp, FuncOp, GetElementPtrOp, LoadOp};
 use pliron_llvm::types::{ArrayType, PointerType, StructLayout, StructType};
+use rustc_hash::FxHashMap;
 
 /// Exact post-SROA shape of `["r\"", "r#\"", "b\"", "br#"].iter().any(|p| input.starts_with(p))`:
 /// - promoted pointer cursor alloca `cur_slot` stepping `@prefixes + 0 .. @prefixes + 64` by 16
@@ -3250,4 +3251,406 @@ builtin.module @m {{
         "constant configuration behind the pointer (through a copy, through a block parameter) \
          inlines; an unknown or overwritten one does not"
     );
+}
+
+/// proc-macro2's `literal_nocapture` tries `string(input)`, then
+/// `byte_string(input)`, ...: each a large function that returns "no"
+/// after looking at one byte. `PLIRON_FASTPATH` clones the blocks that run
+/// before a callee does anything (here: spill a parameter, test the
+/// length, load and test the first byte) in front of the call, and the
+/// call stays behind them for the paths that leave those blocks. A callee
+/// that writes through a parameter first has no such blocks.
+#[test]
+fn fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee() {
+    use pliron::printable::Printable;
+    use pliron_ir_opt::domcheck::Dom;
+    use pliron_ir_opt::fastpath::{region_of, run, with_mode_for_test};
+    use pliron_ir_opt::state::CallInfo;
+    use pliron_llvm::ops::{CallIntrinsicOp, ReturnOp, StoreOp};
+
+    const I64: &str = "builtin.integer i64";
+    const FT: &str = "llvm.func <builtin.integer i64(llvm.ptr (0), builtin.integer i64) variadic = false>";
+    const LT: &str = "llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>";
+    // The part behind the guard: over `PLIRON_FASTPATH_MIN` ops.
+    let mut pad = format!("    w0 = llvm.add n2, n2 <{{nsw=false,nuw=false}}> : {I64};\n");
+    for k in 1..320 {
+        pad.push_str(&format!("    w{k} = llvm.add w{}, n2 <{{nsw=false,nuw=false}}> : {I64};\n", k - 1));
+    }
+    // `first`: what the callee does first in its entry block.
+    let lexer = |name: &str, byte: u8, first: &str| {
+        format!(
+            r#"  llvm.func @{name}: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    zero = llvm.constant <builtin.integer <0: i64>> : {I64};
+    one = llvm.constant <builtin.integer <1: i64>> : {I64};
+    q = llvm.constant <builtin.integer <{byte}: i8>> : builtin.integer i8;
+    slot = llvm.alloca [{I64} x one] : llvm.ptr (0);
+    ls = llvm.call_intrinsic @"llvm.lifetime.start" (one, slot) : {LT};
+{first}    llvm.store *slot <- n;
+    empty = llvm.icmp n <EQ> zero : builtin.integer i1;
+    llvm.cond_br if empty ^fail() else ^first()
+  ^first():
+    b = llvm.load p : builtin.integer i8;
+    isq = llvm.icmp b <EQ> q : builtin.integer i1;
+    llvm.cond_br if isq ^work() else ^fail()
+  ^work():
+    n2 = llvm.load slot : {I64};
+{pad}    r = llvm.call @work (p, w319) : {FT};
+    llvm.return r
+  ^fail():
+    llvm.return zero
+  }};
+"#
+        )
+    };
+    // `digits`: a loop that ends on its first byte unless that is a digit.
+    let looper = format!(
+        r#"  llvm.func @lex_l: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    zero = llvm.constant <builtin.integer <0: i64>> : {I64};
+    one = llvm.constant <builtin.integer <1: i64>> : {I64};
+    q = llvm.constant <builtin.integer <48: i8>> : builtin.integer i8;
+    llvm.br ^hdr(zero)
+  ^hdr(i: {I64}):
+    done = llvm.icmp i <EQ> n : builtin.integer i1;
+    llvm.cond_br if done ^out(i) else ^body()
+  ^body():
+    b = llvm.load p : builtin.integer i8;
+    isd = llvm.icmp b <EQ> q : builtin.integer i1;
+    i2 = llvm.add i, one <{{nsw=false,nuw=false}}> : {I64};
+    llvm.cond_br if isd ^hdr(i2) else ^out(i)
+  ^out(k: {I64}):
+    none = llvm.icmp k <EQ> zero : builtin.integer i1;
+    llvm.cond_br if none ^fail() else ^work()
+  ^work():
+    n2 = llvm.add k, k <{{nsw=false,nuw=false}}> : {I64};
+{pad}    r = llvm.call @work (p, w319) : {FT};
+    llvm.return r
+  ^fail():
+    llvm.return zero
+  }};
+"#
+    );
+    // What inlining an `sret` helper leaves: the helper's body writes its
+    // result through a block parameter, which is the outer function's own
+    // slot on the one edge in (`lex_s`), or the outer function's parameter
+    // (`lex_p`: the caller's memory).
+    let through = |name: &str, target: &str| {
+        format!(
+            r#"  llvm.func @{name}: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    zero = llvm.constant <builtin.integer <0: i64>> : {I64};
+    one = llvm.constant <builtin.integer <1: i64>> : {I64};
+    slot = llvm.alloca [{I64} x one] : llvm.ptr (0);
+    llvm.br ^inl({target})
+  ^inl(out: llvm.ptr (0)):
+    llvm.store *out <- n;
+    empty = llvm.icmp n <EQ> zero : builtin.integer i1;
+    llvm.cond_br if empty ^fail() else ^work()
+  ^work():
+    n2 = llvm.load slot : {I64};
+{pad}    r = llvm.call @work (p, w319) : {FT};
+    llvm.return r
+  ^fail():
+    llvm.return zero
+  }};
+"#
+        )
+    };
+    let two = |name: &str, a: &str, b: &str| {
+        format!(
+            r#"  llvm.func @{name}: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    x = llvm.call @{a} (p, n) : {FT};
+    y = llvm.call @{b} (p, n) : {FT};
+    s = llvm.add x, y <{{nsw=false,nuw=false}}> : {I64};
+    llvm.return s
+  }};
+"#
+        )
+    };
+    let src = format!(
+        r#"
+builtin.module @m {{
+^block_0_0():
+  llvm.func @work: {FT} [];
+{}{}{}{}{}{}{}{}{}{looper}{}{}{}{}{}  llvm.func @fld: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    one = llvm.constant <builtin.integer <1: i64>> : {I64};
+    q = llvm.gep <builtin.integer i8> (p, one)[OperandIdx(1)] : llvm.ptr (0);
+    m = llvm.add n, one <{{nsw=false,nuw=false}}> : {I64};
+    x = llvm.call @lex_c (p, n) : {FT};
+    y = llvm.call @lex_d (q, m) : {FT};
+    s = llvm.add x, y <{{nsw=false,nuw=false}}> : {I64};
+    llvm.return s
+  }};
+  llvm.func @arms: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    zero = llvm.constant <builtin.integer <0: i64>> : {I64};
+    one = llvm.constant <builtin.integer <1: i64>> : {I64};
+    llvm.br ^hdr(zero)
+  ^hdr(i: {I64}):
+    odd = llvm.trunc i to builtin.integer i1;
+    llvm.cond_br if odd ^a() else ^b()
+  ^a():
+    x = llvm.call @lex_e (p, n) : {FT};
+    llvm.br ^latch(x)
+  ^b():
+    y = llvm.call @lex_f (p, n) : {FT};
+    llvm.br ^latch(y)
+  ^latch(v: {I64}):
+    i2 = llvm.add i, one <{{nsw=false,nuw=false}}> : {I64};
+    done = llvm.icmp i2 <EQ> n : builtin.integer i1;
+    llvm.cond_br if done ^out() else ^hdr(i2)
+  ^out():
+    llvm.return v
+  }};
+  llvm.func @one: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    x = llvm.call @lex_a (p, n) : {FT};
+    llvm.return x
+  }};
+  llvm.func @mk: {FT} [] {{
+  ^entry(p: llvm.ptr (0), n: {I64}):
+    one = llvm.constant <builtin.integer <1: i64>> : {I64};
+    s = llvm.alloca [{I64} x one] : llvm.ptr (0);
+    ls = llvm.call_intrinsic @"llvm.lifetime.start" (one, s) : {LT};
+    llvm.store *s <- n;
+    x = llvm.call @lex_c (p, n) : {FT};
+    v = llvm.load s : {I64};
+    le = llvm.call_intrinsic @"llvm.lifetime.end" (one, s) : {LT};
+    y = llvm.call @lex_d (p, v) : {FT};
+    r = llvm.add x, y <{{nsw=false,nuw=false}}> : {I64};
+    llvm.return r
+  }}
+}}
+"#,
+        lexer("lex_a", 34, ""),
+        lexer("lex_b", 98, ""),
+        lexer("lex_c", 99, ""),
+        lexer("lex_d", 100, ""),
+        lexer("lex_e", 101, ""),
+        lexer("lex_f", 102, ""),
+        // Writes the caller's memory before it tests anything.
+        lexer("lex_w", 39, "    llvm.store *p <- q;\n"),
+        two("alt", "lex_a", "lex_b"),
+        two("wr", "lex_w", "lex_w"),
+        two("lp", "lex_l", "lex_l"),
+        through("lex_s", "slot"),
+        through("lex_p", "p"),
+        two("sr", "lex_s", "lex_s"),
+        two("pr", "lex_p", "lex_p"),
+    );
+
+    struct Shape {
+        calls: Vec<String>,
+        cond_brs: usize,
+        loads: usize,
+        returns: usize,
+        stores: usize,
+        entry_calls: usize,
+        markers: Vec<String>,
+        ir: String,
+    }
+    let run_case = |mode: u8| -> (usize, FxHashMap<&'static str, Shape>) {
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym.clone(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    linkage: Linkage::Export,
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: true,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 2,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        for fop in st.funcs.values().map(|fi| fi.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fop) {
+                for op in ops(ctx, b) {
+                    if Operation::is_op::<ConstantOp>(op, ctx) {
+                        st.consts.insert(op.deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+                    }
+                    if Operation::is_op::<AllocaOp>(op, ctx) {
+                        st.allocas.insert(op.deref(ctx).get_result(ctx, 0), (8, 8));
+                    }
+                    if Operation::is_op::<CallIntrinsicOp>(op, ctx) {
+                        let end = op.disp(ctx).to_string().contains("llvm.lifetime.end");
+                        let name = if end { "llvm.lifetime.end" } else { "llvm.lifetime.start" };
+                        st.intrinsics.insert(op, name.to_string());
+                    }
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        let fn_ty = st.funcs[&callee_sym].ty;
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee_sym),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if mode == 0 {
+            // `lex_a`'s region: `entry` (8 ops), `first` (3), `fail` (1).
+            // Without the slot, its marker and store, the constants and
+            // the `return`, five are left: two tests, two branches and
+            // the load of the byte. A region is taken whole or not at all.
+            let (pure, f) = (Pure::new(), st.funcs["lex_a"].op);
+            let size = |max: usize| region_of(ctx, &st, &pure, f, max).map(|r| (r.blocks.len(), r.ops, r.lean, r.exits));
+            assert_eq!(size(96), Ok((3, 12, 5, 1)));
+            assert_eq!(size(5), Ok((3, 12, 5, 1)));
+            assert_eq!(size(4), Err("region too big"));
+            // `lex_l`: all but `work`; the edge back to the loop's header
+            // is cut.
+            let r = region_of(ctx, &st, &pure, st.funcs["lex_l"].op, 96).ok().unwrap();
+            assert_eq!((r.blocks.len(), r.cut.len(), r.exits), (5, 1, 2));
+            assert_eq!(region_of(ctx, &st, &pure, st.funcs["lex_w"].op, 96).err(), Some("entry has effects"));
+        }
+        let n = with_mode_for_test(mode, || run(ctx, &mut st));
+        let mut shapes = FxHashMap::default();
+        for name in ["alt", "one", "wr", "mk", "lp", "sr", "pr", "fld", "arms", "lex_a"] {
+            let f = st.funcs[name].op;
+            assert!(Dom::new(ctx, &st, f).is_some(), "definitions dominate uses in {name}:\n{}", f.disp(ctx));
+            let bs = blocks(ctx, f);
+            let all: Vec<_> = bs.iter().flat_map(|b| ops(ctx, *b)).collect();
+            let callee_of = |o: &Ptr<Operation>| {
+                Operation::get_op::<CallOp>(*o, ctx)
+                    .and_then(|c| c.get_attr_llvm_call_callee(ctx).map(|id| AsRef::<str>::as_ref(id.as_ref()).to_string()))
+            };
+            for &o in &all {
+                if callee_of(&o).is_some() {
+                    assert!(st.calls.contains(o), "a call in {name} lost its CallInfo");
+                }
+                if Operation::is_op::<AllocaOp>(o, ctx) {
+                    assert!(st.allocas.contains(o.deref(ctx).get_result(ctx, 0)), "an alloca in {name} is not registered");
+                }
+            }
+            shapes.insert(
+                name,
+                Shape {
+                    calls: all.iter().filter_map(callee_of).collect(),
+                    cond_brs: all.iter().filter(|&&o| Operation::is_op::<CondBrOp>(o, ctx)).count(),
+                    loads: all.iter().filter(|&&o| Operation::is_op::<LoadOp>(o, ctx)).count(),
+                    returns: all.iter().filter(|&&o| Operation::is_op::<ReturnOp>(o, ctx)).count(),
+                    stores: all.iter().filter(|&&o| Operation::is_op::<StoreOp>(o, ctx)).count(),
+                    entry_calls: ops(ctx, bs[0]).iter().filter(|o| callee_of(o).is_some()).count(),
+                    markers: all.iter().filter_map(|&o| st.intrinsics.get(o).cloned()).collect(),
+                    ir: f.disp(ctx).to_string(),
+                },
+            );
+        }
+        (n, shapes)
+    };
+    let untouched = |s: &Shape, calls: &[&str]| {
+        assert_eq!(s.calls, calls, "{}", s.ir);
+        assert_eq!((s.cond_brs, s.loads, s.stores, s.entry_calls), (0, 0, 0, calls.len()), "{}", s.ir);
+        assert!(s.markers.is_empty(), "{}", s.ir);
+    };
+
+    // Off: nothing changes.
+    let (n, s) = run_case(0);
+    assert_eq!(n, 0);
+    untouched(&s["alt"], &["lex_a", "lex_b"]);
+    untouched(&s["one"], &["lex_a"]);
+    let callee_before = (s["lex_a"].cond_brs, s["lex_a"].loads, s["lex_a"].returns, s["lex_a"].markers.clone());
+    assert_eq!(callee_before.3, ["llvm.lifetime.start"]);
+
+    // `=1`: two sites of one caller that take the same input, one after
+    // the other. `fld` passes its two callees different things (drop glue
+    // going from field to field).
+    let (n, s) = run_case(1);
+    assert_eq!(n, 8, "both calls of `alt`, of `mk`, of `lp` and of `sr`:\n{}", s["alt"].ir);
+    assert_eq!(s["alt"].entry_calls + s["mk"].entry_calls + s["lp"].entry_calls + s["sr"].entry_calls, 0);
+    untouched(&s["fld"], &["lex_c", "lex_d"]);
+    untouched(&s["one"], &["lex_a"]);
+    // The arms of a `match` in a loop take the same input, but one runs
+    // per iteration: neither is tried after the other.
+    let arms = &s["arms"];
+    assert_eq!(arms.calls, ["lex_e", "lex_f"], "{}", arms.ir);
+    assert_eq!((arms.cond_brs, arms.loads, arms.stores), (2, 0, 0), "{}", arms.ir);
+
+    // `=2`: a caller with two candidate sites.
+    let (n, s) = run_case(2);
+    assert_eq!(n, 12, "both calls of `alt`, `mk`, `lp`, `sr`, `fld` and `arms`:\n{}", s["alt"].ir);
+    assert_eq!(s["fld"].entry_calls, 0);
+    let alt = &s["alt"];
+    // Both calls are still there (the slow path), behind the clones of two
+    // tests and one load of the first byte each; the slot spill came along
+    // and the callee's `return`s became jumps.
+    assert_eq!(alt.calls.len(), 2, "{}", alt.ir);
+    assert!(alt.calls.contains(&"lex_a".to_string()) && alt.calls.contains(&"lex_b".to_string()));
+    assert_eq!(alt.entry_calls, 0, "no call runs before its guard:\n{}", alt.ir);
+    assert_eq!((alt.cond_brs, alt.loads, alt.stores, alt.returns), (4, 2, 2, 1), "{}", alt.ir);
+    // The clones' slots carry no markers (live for the whole function).
+    assert!(alt.markers.is_empty(), "{}", alt.ir);
+    // A caller's own markers stay, the ones behind the call included: its
+    // slot is still dead after `lifetime.end` and not before `start`.
+    let mk = &s["mk"];
+    assert_eq!(mk.markers, ["llvm.lifetime.start", "llvm.lifetime.end"], "{}", mk.ir);
+    assert_eq!((mk.cond_brs, mk.loads, mk.stores, mk.entry_calls), (4, 3, 3, 0), "{}", mk.ir);
+    untouched(&s["one"], &["lex_a"]);
+    // A loop's clone is its first iteration: the header's test, the
+    // byte's load and test, and the test behind the loop; the edge back
+    // to the header goes to the call.
+    let lp = &s["lp"];
+    assert_eq!(lp.calls, ["lex_l", "lex_l"], "{}", lp.ir);
+    assert_eq!((lp.cond_brs, lp.loads, lp.stores, lp.returns, lp.entry_calls), (6, 2, 0, 1, 0), "{}", lp.ir);
+    // A store through a block parameter that can only be the callee's own
+    // slot is a store to that slot; one that is the callee's parameter is
+    // not.
+    let sr = &s["sr"];
+    assert_eq!((sr.calls.len(), sr.cond_brs, sr.stores, sr.entry_calls), (2, 2, 2, 0), "{}", sr.ir);
+    untouched(&s["pr"], &["lex_p", "lex_p"]);
+    // `lex_w` stores through its parameter first: running that twice is
+    // not running it once.
+    untouched(&s["wr"], &["lex_w", "lex_w"]);
+    let la = &s["lex_a"];
+    assert_eq!((la.cond_brs, la.loads, la.returns, la.markers.clone()), callee_before, "the callee is not changed");
+
+    // `=3`: single sites too.
+    let (n, s) = run_case(3);
+    assert_eq!(n, 13);
+    let one = &s["one"];
+    assert_eq!(one.calls, ["lex_a"], "{}", one.ir);
+    assert_eq!((one.cond_brs, one.loads, one.stores, one.returns, one.entry_calls), (2, 1, 1, 1, 0), "{}", one.ir);
+    untouched(&s["wr"], &["lex_w", "lex_w"]);
 }

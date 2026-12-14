@@ -4929,11 +4929,68 @@ fn inline_call(
     caller: &str,
     tags: &CalleeTags,
 ) -> (Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>) {
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, tags, None)
+}
+
+/// Partial inlining for `fastpath`: the blocks `part` of `callee` are
+/// cloned in front of `call`, and `call` stays, in a block of its own that
+/// every edge leaving `part` enters.
+///
+/// ```text
+/// before:  ...; r = call f(a); rest(r)
+/// after:   ...; br entry'(a)
+///   part': the clones; a `return v` is `br cont(v')`, an edge to a block
+///          outside `part` and an edge of `cut` is `br slow`
+///   slow:  r = call f(a); br cont(r)
+///   cont(r'): rest(r')
+/// ```
+///
+/// The caller of this function owes: `part[0]` is the callee's entry;
+/// every block of `part` is reached from the entry through `part` alone
+/// (so every value a clone reads is a clone, a parameter or a global);
+/// `part` without the edges `cut` (block, successor index) has no cycle
+/// and still reaches each block from the entry; its ops write nothing but
+/// the callee's own frame and none of them unwinds; `call` is a direct
+/// call of a function with this signature (it may have a landing pad,
+/// which it keeps). Then running the clones and falling into `slow` is
+/// running nothing, and reaching `cont` from a clone is the call.
+///
+/// The clones join the call site's region and take no scoped facts of the
+/// callee (region tags, frozen and `noalias` records): absent facts are
+/// conservative. Returns the blocks it made (the clones, `slow` and the
+/// edge blocks), not the block that now holds what followed the call.
+pub(crate) fn inline_prefix(
+    ctx: &mut Context,
+    st: &mut State,
+    rw: &mut IRRewriter<DummyListener>,
+    call: Ptr<Operation>,
+    callee: Ptr<Operation>,
+    cs: &str,
+    caller: &str,
+    part: &[Ptr<BasicBlock>],
+    cut: &[(Ptr<BasicBlock>, usize)],
+) -> Vec<Ptr<BasicBlock>> {
+    let tags = callee_tags(ctx, st, callee);
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, &tags, Some((part, cut))).1
+}
+
+fn inline_call_impl(
+    ctx: &mut Context,
+    st: &mut State,
+    rw: &mut IRRewriter<DummyListener>,
+    call: Ptr<Operation>,
+    callee: Ptr<Operation>,
+    cs: &str,
+    caller: &str,
+    tags: &CalleeTags,
+    part: Option<(&[Ptr<BasicBlock>], &[(Ptr<BasicBlock>, usize)])>,
+) -> (Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>) {
+    let (part, cut) = (part.map(|p| p.0), part.map(|p| p.1).unwrap_or(&[]));
     let block = call.deref(ctx).get_parent_block().unwrap();
     let region = block.deref(ctx).get_parent_region().unwrap();
     let args = Operation::get_op::<CallOp>(call, ctx).unwrap().args(ctx);
     let res = (call.deref(ctx).get_num_results() > 0).then(|| call.deref(ctx).get_result(ctx, 0));
-    let unwind = st.invokes.remove(call);
+    let unwind = if part.is_some() { None } else { st.invokes.remove(call) };
     let cont = rw.split_block(ctx, block, OpInsertionPoint::AfterOperation(call), None);
     // PGO: scale the callee's counts by callsite/entry so cloned blocks
     // carry an honest count into the caller (LLVM's scaling rule).
@@ -4960,9 +5017,69 @@ fn inline_call(
     {
         pliron_cfg::remark!("pgoscale", caller, cs; "site={c} entry={e}");
     }
-    let src = &tags.src;
+    let src: &[Ptr<BasicBlock>] = part.unwrap_or(&tags.src);
     let mut map = IrMapping::bounded(tags.vb, tags.ob, tags.bb);
+    // `inline_prefix`: `slow` holds the call, and each block outside
+    // `part` that a clone would branch to is mapped to it ahead of the
+    // cloning (through a block that takes the edge's arguments, when the
+    // target has parameters).
+    let inside: FxHashSet<Ptr<BasicBlock>> = part.map(|p| p.iter().copied().collect()).unwrap_or_default();
+    let mut part_new: Vec<Ptr<BasicBlock>> = Vec::new();
+    let slow = part.map(|p| {
+        let slow = BasicBlock::new(ctx, None, vec![]);
+        slow.insert_at_back(region, ctx);
+        part_new.push(slow);
+        for &b in p {
+            let Some(t) = b.deref(ctx).get_tail() else { continue };
+            let succs: Vec<Ptr<BasicBlock>> = t.deref(ctx).successors(ctx).collect();
+            for s in succs {
+                if inside.contains(&s) || map.lookup_block(s).is_some() {
+                    continue;
+                }
+                let tys: Vec<pliron::r#type::TypeHandle> = s.deref(ctx).arguments(ctx).map(|a| a.get_type(ctx)).collect();
+                let to = if tys.is_empty() {
+                    slow
+                } else {
+                    let via = BasicBlock::new(ctx, None, tys);
+                    via.insert_at_back(region, ctx);
+                    BrOp::new(ctx, slow, vec![]).get_operation().insert_at_back(via, ctx);
+                    part_new.push(via);
+                    via
+                };
+                map.map_block(s, to);
+            }
+        }
+        slow
+    });
     clone_blocks_into(src, region, ctx, rw, &mut map);
+    // `cut` edges join two clones: send each to `slow` instead.
+    if let Some(slow) = slow {
+        for &(b, i) in cut {
+            let term = map.lookup_block(b).unwrap().deref(ctx).get_tail().unwrap();
+            let old = term.deref(ctx).get_successor(ctx, i);
+            let tys: Vec<pliron::r#type::TypeHandle> = old.deref(ctx).arguments(ctx).map(|a| a.get_type(ctx)).collect();
+            let to = if tys.is_empty() {
+                slow
+            } else {
+                let via = BasicBlock::new(ctx, None, tys);
+                via.insert_at_back(region, ctx);
+                BrOp::new(ctx, slow, vec![]).get_operation().insert_at_back(via, ctx);
+                part_new.push(via);
+                via
+            };
+            Operation::replace_successor(term, ctx, i, to);
+        }
+    }
+    if part.is_some()
+        && let Some(&r) = st.region_blocks.get(block)
+    {
+        for &b in src {
+            st.region_blocks.insert(map.lookup_block(b).unwrap(), r);
+        }
+        for &nb in &part_new {
+            st.region_blocks.insert(nb, r);
+        }
+    }
     // Debug info: the clones now run inlined at the call, so their
     // inlined-at chains continue at its location.
     let site = call.deref(ctx).dbg_loc();
@@ -4990,11 +5107,14 @@ fn inline_call(
     // never maps, and licm's ancestry walk dead-ends on them.
     let remap = |r: Ptr<BasicBlock>| map.lookup_block(r).unwrap_or(r);
     for &(b, m) in &tags.blocks {
+        if part.is_some() && !inside.contains(&b) {
+            continue;
+        }
         let nb = map.lookup_block(b).unwrap();
-        if m & B_REGION != 0 {
+        if m & B_REGION != 0 && part.is_none() {
             st.region_blocks.insert(nb, remap(st.region_blocks[b]));
         }
-        if m & B_PARENT != 0 {
+        if m & B_PARENT != 0 && part.is_none() {
             st.region_parent.insert(nb, remap(st.region_parent[b]));
         }
         if m & B_BCOUNT != 0 {
@@ -5048,6 +5168,9 @@ fn inline_call(
         }
         if m & V_CONSTS != 0 {
             st.consts.insert(nv, st.consts[v].clone());
+        }
+        if part.is_some() {
+            continue;
         }
         if m & V_RFROZEN != 0 {
             let f = st.region_frozen[v]
@@ -5154,7 +5277,7 @@ fn inline_call(
         if m & OP_INBOUNDS != 0 {
             st.inbounds.insert(new);
         }
-        if m & OP_FROZEN_LOADS != 0 {
+        if m & OP_FROZEN_LOADS != 0 && part.is_none() {
             st.frozen_loads.insert(new, remap(st.frozen_loads[op]));
         }
         if m & OP_RETURN != 0 {
@@ -5194,6 +5317,17 @@ fn inline_call(
     let entry = map.lookup_block(src[0]).unwrap();
     let br = BrOp::new(ctx, entry, args.clone()).get_operation();
     br.insert_before(ctx, call);
+    if let Some(slow) = slow {
+        // The call's own result has one use left to gain: the edge to
+        // `cont` (its other uses read `cont`'s parameter now).
+        call.unlink(ctx);
+        call.insert_at_back(slow, ctx);
+        let rv: Vec<Value> = res.into_iter().collect();
+        BrOp::new(ctx, cont, rv).get_operation().insert_at_back(slow, ctx);
+        // The blocks made here: not `cont`, which is the caller's own code.
+        let clones = src.iter().map(|b| map.lookup_block(*b).unwrap());
+        return (block, clones.chain(part_new).collect());
+    }
     frozen_args(ctx, st, cs, caller, src, &map, &args, block);
     nonnull_args(ctx, st, cs, src, &map, &args);
     st.calls.remove(call);

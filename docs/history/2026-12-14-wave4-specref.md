@@ -543,12 +543,108 @@ The whole gap is the lexer; the parser proper is ahead. Inside the lexer
   `assume` (`src/intrinsic.rs`, wasm only), so `drop_glue::<Decor>` keeps
   one compare LLVM does not have.
 
+## Wave 7: fast-path partial inlining (`PLIRON_FASTPATH`), and `PLIRON_INLINE_LEAN_FANIN`
+
+Both opt-in in this section. Base: Wave 6's default (`z0` below).
+
+### `PLIRON_INLINE_LEAN_FANIN` (opt-in, no default)
+
+`RawVecInner::deallocate` (59 raw ops, `cost=79 t=320`) passes the plain
+score and is then `reject (fanin)` at 1,234 sites, so the lean-wrapper
+test never saw it. `=1` runs that test for a callee only `fanin` would
+refuse, `=2` for every callee. Exact instructions (M), Linux:
+
+| | text | syn | serde | toml | regex | flate2 |
+|---|---|---|---|---|---|---|
+| default | 3,257,815 | 2369.46 | 694.49 | 1258.44 | 3585.51 | 1358.61 |
+| `=1` | 3,264,807 | 2366.61 | 694.49 | 1258.43 | 3585.51 | 1358.61 |
+| `=2` | 3,436,247 | 2368.11 | 686.45 | 1268.93 | 3863.25 | 1395.21 |
+
+`=1` is -0.12% on syn for +7.0 KB: not worth the size. `=2` trades.
+
+### The idea
+
+Wave 6 left "partial inlining of fail-fast prefixes (-3.7% by hand)" for
+syn. proc-macro2's `literal_nocapture` tries `string`, `byte_string`,
+`float` and `int` in turn on every token; each is 1,300 to 4,400 ops,
+stays a call, and says no nearly every time. The same shape is all over
+hand-written parsers.
+
+The transform (`pliron-ir-opt/src/fastpath.rs`, inside `partinline::run`):
+a callee's *fast-path region* is the blocks, reached from its entry, that
+only read memory and write the callee's own slots, and from which a
+`return` is reachable without entering a block twice. The region is cloned
+in front of the call (`inline::inline_prefix`: `inline_call` with a block
+subset; edges out of the subset, and edges that would close a cycle, go to
+a block holding the original call). A clone that reaches a `return` has the
+call's result and skips it; one that leaves the region runs the call, which
+starts over. Exact for any region; picking regions and sites is cost only.
+
+### What it took to get a win (each measured)
+
+1. First version: regions cut down to the cheapest entry-to-`return` paths
+   under a raw op budget of 160, every caller with two sites. syn -1.03%,
+   but regex +1.25% and (every site) flate2 +12.4%.
+2. Lexer-only probe (`PLIRON_FASTPATH_FNS=proc_macro25parse`): the rewritten
+   callers were partly xcgu *copies*, which are discarded; in the caller's
+   home CGU a big callee has no body. With proc-macro2 at
+   `codegen-units = 1` all eight lexer sites were real and syn moved only
+   -0.39%: a region cut short (`string`: its nearest `return`) answers
+   "no" only for the first of the callee's several tests and then calls it
+   anyway.
+3. **Whole regions or none**, sized by what is left after the passes
+   behind this one (`fastpath::weight`: slot traffic, markers, address
+   arithmetic and casts free). The four scanners are 72, 291, 347 and 817
+   such ops (285 to 2,507 raw). Found by a walk *back* from the `return`s:
+   forward from the entry the walk took every block up to the first call
+   on each path and ran out of its block budget inside `float`.
+   Lexer-only, budget 2,000: syn 2369.92 -> 2309.77 (-2.5%).
+4. Sites: the regressions were all sites where the callee usually does its
+   work. regex-automata's `search_imp` calls `LookMatcher::is_word_*` from
+   the arms of a `match` in its loop (two sites, same arguments, each
+   reached from the other only round the loop); miniz_oxide's
+   `compress_inner` calls `compress_fast`/`compress_normal`. The shape that
+   is likely to fail is the *alternation*: two sites of one caller that
+   take the same argument (a load is the address it reads), one reached
+   from the other without a loop back edge.
+
+Also fixed on the way, with the unit test extended and checked to fail
+without the fix: the cleanup after a clone erased lifetime markers in the
+caller's own continuation block (it was handed that block along with the
+clones).
+
+### Numbers (Linux x86-64, exact instructions, M; `.text` bytes)
+
+Final shape. Modes: `=1` alternation sites, `=2` any caller with two
+sites, `=3` every site. sha256 4823.07, tiny_skia 205.85 and hashbrown
+(105.2 to 105.6 run to run) are the same in every row but the last, where
+tiny_skia is 205.94. Every build's eight checksums match LLVM's.
+
+| | text | syn | serde | toml | regex | flate2 |
+|---|---|---|---|---|---|---|
+| default | 3,257,815 | 2369.49 | 694.48 | 1258.42 | 3585.51 | 1358.61 |
+| `=1`, `OPS=100` | 3,262,071 | 2366.79 | 694.49 | 1258.42 | 3585.51 | 1358.61 |
+| `=1`, `OPS=200` | 3,264,695 | 2347.91 | 694.48 | 1258.42 | 3585.51 | 1358.61 |
+| `=1`, `OPS=400` (and 600) | 3,270,279 | 2336.37 | 694.48 | 1258.42 | 3585.51 | 1358.61 |
+| **`=1`, `OPS=1000`** (and 3000) | 3,270,087 | 2328.49 | 694.48 | 1258.42 | 3585.51 | 1358.61 |
+| `=1`, `OPS=1000`, `SITES=8` | 3,296,663 | 2328.36 | 694.48 | 1258.42 | 3585.51 | 1357.40 |
+| `=2`, `OPS=400` | 3,312,919 | 2322.96 | 700.07 | 1261.80 | 3806.55 | 1357.99 |
+| `=3`, `OPS=400` | 3,333,351 | 2324.07 | 700.66 | 1263.24 | 3806.74 | 1527.05 |
+
+`=1` with the 1,000-op budget: syn_parse -1.73% (1.032x -> 1.014x LLVM),
+nothing else moves, `.text` +12.3 KB (+0.38%). `=2` and `=3` trade
+(regex +6.2%, flate2 +12.4%) and stay probes.
+
 ## Next
 
 * After Wave 6: syn_parse 1.032x LLVM's instructions, toml_roundtrip
   1.089x, hashbrown_100k 1.082x, regex_search 1.038x, flate2_deflate
   1.026x; geomean 1.0185. Windows medians: geomean 1.005x.
-* syn: partial inlining of fail-fast prefixes (above: -3.7% by hand).
+* syn: `PLIRON_FASTPATH=1` (Wave 7) takes 1.73 of the 3.7% the hand-written
+  guards showed. The rest: sites lost to cross-CGU bodies (a big callee
+  has no body in the caller's home CGU; an `xcgu` rule for callees with a
+  small fast-path region would be the fix), and a hand guard replaces the
+  callee's several tests by one byte compare, which no clone does.
 * toml (callgrind, +102.9M): winnow's `take_till1` 53.0M against LLVM's
   inlined 47.5M with the loop shape in the x64 list above;
   `RawVecInner::deallocate` is a call in every `String` drop glue

@@ -1553,6 +1553,34 @@ time, memory, code size, stack frames) in ~20 min and writes
   `inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only`
   (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
   `docs/history/2026-12-14-wave4-specref.md`, "Wave 5".
+- `PLIRON_FASTPATH=1|2|3` (opt-in, 2026-12-14; IR pass
+  `pliron-ir-opt/src/fastpath.rs`, inside `partinline::run`, so off under
+  `PLIRON_PARTINLINE=0`) — fast-path partial inlining: the blocks of a
+  callee that only read memory and write its own slots, and from which a
+  `return` is reachable, are cloned in front of a call the inliner kept
+  (`inline::inline_prefix`). A clone that reaches a `return` skips the
+  call; one that leaves the region runs it, and it starts over; a loop's
+  clone is its first iteration. Exact for any region, so regions and sites
+  are a cost question: a region is taken whole or not at all, at most
+  `PLIRON_FASTPATH_OPS` ops (1000) counted without slot traffic, markers
+  and address arithmetic; callees under `PLIRON_FASTPATH_MIN` ops (300)
+  are the inliner's; at most `PLIRON_FASTPATH_SITES` (2) clones of one
+  region per CGU. `=1` takes the sites of an *alternation* (`a(x)` else
+  `b(x)` else `c(x)`: two sites of one caller that share an argument, one
+  reached from the other without a loop back edge), `=2` any caller with
+  two sites, `=3` every site. proc-macro2's `literal_nocapture` tries
+  `string`, `byte_string`, `float` and `int` on every token. Linux x86-64,
+  8-app bench, exact instructions, `=1`: syn_parse -1.73% (1.032x ->
+  1.014x LLVM), the other seven unchanged, `.text` +12.3 KB. `=2`: regex
+  +6.2% (`search_imp`'s `match` arms in a loop), `=3`: flate2 +12.4%
+  (`compress_inner`): probes only. `PLIRON_FASTPATH_X64` is the knob read
+  on x86-64 when `PLIRON_FASTPATH` is unset; `PLIRON_FASTPATH_FNS=<substr>,..`
+  (measurement probe) limits callees by symbol.
+  `PLIRON_TRACE=pliron::fastpath=debug` prints `region` and `site` lines,
+  `PLIRON_REMARKS` records callees without a region and sites refused.
+  Test `fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 7".
 - `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
   default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
   callee that passes the plain score and that only `fanin` would refuse:

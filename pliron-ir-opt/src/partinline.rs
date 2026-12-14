@@ -1866,7 +1866,10 @@ fn bottom_up_order(ctx: &Context, st: &State, fns: &[(String, Ptr<Operation>)]) 
 }
 
 pub fn run(ctx: &mut Context, st: &mut State) -> usize {
-    run_with_multi(ctx, st, crate::env_is("PLIRON_PARTINLINE_MULTI", "1"))
+    let n = run_with_multi(ctx, st, crate::env_is("PLIRON_PARTINLINE_MULTI", "1"));
+    // `PLIRON_FASTPATH` (opt-in): value-returning callees, by cloning the
+    // blocks themselves instead of extracting a condition.
+    n + crate::fastpath::run(ctx, st)
 }
 
 pub fn run_with_multi(ctx: &mut Context, st: &mut State, multi: bool) -> usize {
