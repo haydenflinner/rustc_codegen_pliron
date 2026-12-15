@@ -1886,7 +1886,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   tables, geomean unchanged. Test
   `edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit`; item 175 of
   `vendor/cranelift-codegen/PLIRON_PATCH.md`.
-- `PLIRON_EMITCSE=1` (vendored Cranelift emit loop; opt-in,
+- `PLIRON_EMITCSE=0` (vendored Cranelift emit loop; default on,
   2026-12-17) — an emit-order mirror of SPILLCSE: EDGEHOIST's hoisted
   loads run on both exits of the retargeted conditional, so the
   fallthrough successor's head reloads of the same slots into the same

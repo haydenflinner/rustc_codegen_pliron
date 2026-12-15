@@ -1954,7 +1954,7 @@ block4(v100: i64, v101: i64, v102: i64, v103: i64, v104: i64, v105: i64, v106: i
 
 #[test]
 fn emitcse_drops_the_reload_the_edgehoist_left_on_both_exits() {
-    // `PLIRON_EMITCSE=1` (opt-in). EDGEHOIST splices the edge block's
+    // `PLIRON_EMITCSE` (default on, `=0` off). EDGEHOIST splices the edge block's
     // slot->preg fills ahead of the conditional, where they run on both
     // ways out; the fallthrough block's own fills of the same slots into
     // the same join-parameter pregs are then dead, but no regalloc-level

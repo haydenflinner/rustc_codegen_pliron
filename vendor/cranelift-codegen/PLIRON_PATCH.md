@@ -4752,7 +4752,7 @@ unchanged (the flag shape fixed, net neutral — the saved reload is spent
 on pressure elsewhere), the other fixed-count workloads unchanged,
 8/8 results equal to LLVM's.
 
-## `PLIRON_EMITCSE` (opt-in `=1`): emit-order redundant-reload CSE after EDGEHOIST (2026-12-17)
+## `PLIRON_EMITCSE` (default on, `=0` off): emit-order redundant-reload CSE after EDGEHOIST (2026-12-17)
 
 `src/machinst/vcode.rs` (`out_mirror`/`poison_entry`/`mirror_dead`, in the
 emission loop): a deletion-only "which preg already mirrors which spill

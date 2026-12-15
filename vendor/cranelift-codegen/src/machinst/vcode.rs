@@ -3494,7 +3494,7 @@ impl<I: VCodeInst> VCode<I> {
         let mut tdp = 0usize;
         let tda = td_items.iter().flatten().count();
 
-        // PLIRON EMITCSE (`PLIRON_EMITCSE=1`, default off): an emit-order
+        // PLIRON EMITCSE (default on, `PLIRON_EMITCSE=0` off): an emit-order
         // "which preg already mirrors which spill slot" scan over each
         // block's final `items` stream. The regalloc-level cleanup passes
         // (`reload_cse`, ra2's POSTOPT) see edits in CFG position — an
@@ -3520,7 +3520,7 @@ impl<I: VCodeInst> VCode<I> {
         // spliced copy replays its terminator's edge).
         static EMITCSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let emitcse = *EMITCSE
-            .get_or_init(|| std::env::var("PLIRON_EMITCSE").as_deref() == Ok("1"))
+            .get_or_init(|| std::env::var("PLIRON_EMITCSE").as_deref() != Ok("0"))
             && self.debug_value_labels.is_empty()
             && !self.multi_spillslot_named_by_last_slot();
         let mut out_mirror: Vec<Option<crate::FxHashMap<PReg, regalloc2::SpillSlot>>> =
