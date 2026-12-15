@@ -1430,6 +1430,50 @@ pub fn home_copies(ctx: &mut Context, st: &mut State) -> usize {
     back.len()
 }
 
+/// `PLIRON_XCRATE_BODY=1`: every imported cross-crate body inlining left
+/// (or never took) erases back to a bodiless `Import` of its upstream
+/// definition — the same teardown `home_copies` gives xcgu copies, but
+/// unconditional: the real symbol is always exported by the defining
+/// crate (it's already the symbol our callers linked before the
+/// import), so no `data_taken` exception is needed for link safety.
+/// Runs after the inliner has scored every site; the cost model —
+/// not the import — decides where the body lands. An imported fn can
+/// never emit a symbol from this CGU.
+// r[impl iropt.inline.xcrate]
+pub fn xcrate_erased(ctx: &mut Context, st: &mut State) -> usize {
+    if st.xcrate_body.is_empty() {
+        return 0;
+    }
+    let mut back = 0;
+    for n in st.xcrate_body.iter() {
+        let Some(f) = st.funcs.get(n.as_str()) else {
+            continue;
+        };
+        let op = f.op;
+        if f.linkage == Linkage::Local && has_body(ctx, op) {
+            erase_body(ctx, op);
+            back += 1;
+        }
+        if let Some(f) = st.funcs.get_mut(n.as_str()) {
+            f.linkage = Linkage::Import;
+        }
+    }
+    if back > 0 {
+        st.purge_dead(ctx);
+    }
+    // The import is emit-only by construction: assert nothing can emit.
+    for n in st.xcrate_body.iter() {
+        debug_assert!(!st.funcs.get(n.as_str()).is_some_and(|f| {
+            f.linkage == Linkage::Local && has_body(ctx, f.op)
+        }));
+    }
+    if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
+    {
+        tracing::info!(target: "pliron::stats", "xcrate {}: {} imported bodies erased", st.cgu, back);
+    }
+    back
+}
+
 /// Mark `xcgu_copies` members nothing live references as `dead_unopt`:
 /// `Local` + bodied + no `live_counts` caller + not `live`-address-taken,
 /// iterated to a fixpoint (a marked caller's calls stop counting).

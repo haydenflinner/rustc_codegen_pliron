@@ -1031,7 +1031,7 @@ fn fn_def<'tcx>(
 
 /// A function or closure outside any generic item (its body has no type
 /// parameters to substitute).
-fn concrete(tcx: TyCtxt<'_>, d: rustc_hir::def_id::DefId) -> bool {
+pub(crate) fn concrete(tcx: TyCtxt<'_>, d: rustc_hir::def_id::DefId) -> bool {
     !tcx.generics_of(tcx.typeck_root_def_id(d)).requires_monomorphization(tcx)
         && (tcx.is_closure_like(d) || !tcx.generics_of(d).requires_monomorphization(tcx))
 }

@@ -82,7 +82,20 @@ parse — line attribution across compilers is noisy for inlined code):
   `cross_crate_inlinable` + `is_mir_available` external callees as
   non-emitted IR bodies so the inliner's cost model decides per site.
 
+  **Correction (same day, later):** the paragraph above misreads the
+  callgrind. LLVM's `try_is_word_character` is a real function too —
+  called ~11.3M times as a thin wrapper over `is_word_character`
+  (~368M inside its own frame). Ours is fatter because
+  `is_word_character` is inlined inside it (~344M combined vs LLVM's
+  ~380M — we were already ahead on the word path). And the premise
+  itself was wrong twice over: `try_is_word_character`'s MIR retains a
+  call, so `cross_crate_inlinable` is FALSE for it (rustc's threshold
+  heuristic wants ≤100 statements and zero calls); rustc only encodes
+  MIR for `#[inline]`/generic/threshold-marked defs. The import
+  mechanism was still built (`PLIRON_XCRATE_BODY`, opt-in) and does
+  find real residue — 35 imports across the appbench build, all
+  inlined — but it is instruction-neutral on the eight-program table.
+
 Verdict for the lane: after the flag wave, the remaining search_imp
 delta is ~+133M diffuse (spill quality + call boundaries) — no single
-check to drop; the cross-crate import is the biggest coherent item left
-(~50M on this workload).
+check to drop.

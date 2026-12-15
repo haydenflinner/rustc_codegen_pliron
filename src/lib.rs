@@ -45,6 +45,7 @@ mod types;
 mod wasm;
 mod xcgu;
 mod xcgu_share;
+mod xcrate;
 
 // CLIF-pass modules live in the stable-Rust `pliron-clif-opt` crate; the
 // glob re-export keeps `crate::<pass>` paths working unchanged.
@@ -1753,6 +1754,43 @@ fn module_codegen(
     }
     let ms_predef_extra = thread_cpu_ms() - tphase;
     let tphase = thread_cpu_ms();
+    // `PLIRON_XCRATE_BODY` (opt-in): `available_externally` equivalents —
+    // `cross_crate_inlinable` + `is_mir_available` external call callees
+    // materialize as `Internal` bodies so the IR inliner scores them per
+    // site; `inline::xcrate_erased` erases every one back to an `Import`
+    // after inlining (the upstream crate exports the real symbol).
+    let xcrate = if xcrate::on(tcx) {
+        let roots: Vec<rustc_middle::ty::Instance<'_>> = mono_items
+            .iter()
+            .filter_map(|&(m, _)| match m {
+                rustc_middle::mono::MonoItem::Fn(i) => Some(i),
+                _ => None,
+            })
+            .chain(extra.iter().copied())
+            .collect();
+        let mut have: rustc_hash::FxHashSet<String> = roots
+            .iter()
+            .map(|i| tcx.symbol_name(*i).name.to_string())
+            .collect();
+        let xs = xcrate::collect(tcx, &roots, &mut have);
+        for &inst in &xs {
+            cx.st
+                .borrow_mut()
+                .xcrate_body
+                .insert(tcx.symbol_name(inst).name.to_string());
+            rustc_middle::mono::MonoItem::Fn(inst).predefine::<Builder<'_, '_>>(
+                &mut cx,
+                cgu_name.as_str(),
+                rustc_attr_ir::Linkage::Internal,
+                rustc_middle::mono::Visibility::Default,
+            );
+        }
+        xs
+    } else {
+        Vec::new()
+    };
+    let ms_predef_xcrate = thread_cpu_ms() - tphase;
+    let tphase = thread_cpu_ms();
     for &(mono_item, data) in &mono_items {
         // `inlined` local-copy and `Internal` instances share the same
         // dangling-call hazard as `extra` copies: xcgu copies elsewhere
@@ -1832,6 +1870,20 @@ fn module_codegen(
                 f.is_some_and(|f| has_body(&*cx.pctx.borrow(), f.op)),
             );
         }
+    }
+    // Imported cross-crate bodies define exactly like `extra` copies.
+    for &inst in &xcrate {
+        let data = rustc_middle::mono::MonoItemData {
+            inlined: true,
+            linkage: rustc_attr_ir::Linkage::Internal,
+            visibility: rustc_middle::mono::Visibility::Default,
+            size_estimate: 0,
+        };
+        rustc_middle::mono::MonoItem::Fn(inst).define::<Builder<'_, '_>>(
+            &mut cx,
+            cgu_name.as_str(),
+            data,
+        );
     }
     // `PLIRON_XCGU_OUTCOME=<path>` (measurement-only): seed each copy's
     // outcome record with its construction size. Ops are counted on the
@@ -1924,8 +1976,8 @@ fn module_codegen(
             String::new()
         };
         let line = format!(
-            "modgen {} cxnew {ms_cxnew:.3} xcgu {ms_xcgu:.3} predefx {ms_predef_extra:.3} predefm {ms_predef_mono:.3} defmono {ms_define_mono:.3} defx {ms_define:.3} submit {ms_submit:.3} nx {} nm {} ops {} blk {}{share_row}\n",
-            cgu_name.as_str(), extra.len(), mono_items.len(), ir_ops, ir_blocks
+            "modgen {} cxnew {ms_cxnew:.3} xcgu {ms_xcgu:.3} predefx {ms_predef_extra:.3} predefxc {ms_predef_xcrate:.3} predefm {ms_predef_mono:.3} defmono {ms_define_mono:.3} defx {ms_define:.3} submit {ms_submit:.3} nxc {} nx {} nm {} ops {} blk {}{share_row}\n",
+            cgu_name.as_str(), xcrate.len(), extra.len(), mono_items.len(), ir_ops, ir_blocks
         );
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = f.write_all(line.as_bytes());

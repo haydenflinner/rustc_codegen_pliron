@@ -779,6 +779,13 @@ pub struct State {
     /// the speculative bodies `PLIRON_INLINE_XCGU_SOLO` and
     /// `PLIRON_INLINE_XCGU_LATE` treat apart.
     pub xcgu_made: SymSet,
+    /// `PLIRON_XCRATE_BODY=1`: symbols this CGU defined as an imported
+    /// `cross_crate_inlinable` + `is_mir_available` external body — the
+    /// `available_externally` equivalent (`xcrate::collect` in lib.rs).
+    /// `inline::xcrate_erased` erases every member back to a bodiless
+    /// `Import` after inlining, so an imported body can never emit a
+    /// symbol here (the upstream crate exports the real definition).
+    pub xcrate_body: SymSet,
     /// `PLIRON_XCGU_OUTCOME=<path>` (measurement-only, off unless set):
     /// per-copy-instance fate records. Populated at copy-define time
     /// (`src/lib.rs`), updated at each successful inline
