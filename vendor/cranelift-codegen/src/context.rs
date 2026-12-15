@@ -294,6 +294,7 @@ impl Context {
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
         crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
         crate::machinst::vcode::PLIRON_SW_OFF.with(|c| c.set(is_windows));
+        crate::machinst::vcode::PLIRON_TARGET_WINDOWS.with(|c| c.set(is_windows));
         if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
             self.const_sink();
             self.exit_const_sink();
@@ -352,7 +353,8 @@ impl Context {
         Ok(())
     }
 
-    /// PLIRON (`PLIRON_NULLSEL=1`, opt-in; x86-64 compile path): the address
+    /// PLIRON (`PLIRON_NULLSEL`, default on for an x86-64 build, `=0` off;
+    /// x86-64 compile path): the address
     /// of a `notrap` load or store that is `select c, 0, p` (either arm) is
     /// `p`. The access says it cannot fault and address 0 (plus an offset
     /// inside the first page) is never mapped, so `c` does not pick the null
@@ -374,8 +376,8 @@ impl Context {
     fn null_select_addr(&mut self) {
         use crate::ir::{InstructionData, Opcode, Value, ValueDef};
         use crate::FxHashMap;
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_NULLSEL").as_deref() == Ok("1")) {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_x64_knob(&ON, "PLIRON_NULLSEL") {
             return;
         }
         // An access this far from null is still in the page nothing maps.
@@ -8328,7 +8330,8 @@ impl Context {
                 }
             }
         }
-        // PLIRON (`PLIRON_SW_SRET=1`, opt-in, x86-64): the struct-return
+        // PLIRON (`PLIRON_SW_SRET`, default on for an x86-64 build, `=0`
+        // off): the struct-return
         // parameter is one more live-in when the region returns. x86-64
         // hands the pointer back in `%rax`, and lowering read it at every
         // `return` from the parameter's own register, so the parameter was
@@ -8337,10 +8340,8 @@ impl Context {
         // (proc_macro2's `token_stream::IntoIter::next`: five pushes and a
         // frame on the path that only copies a token). With the copy the
         // region's returns read `S`'s parameter (`PLIRON_SPLIT_SRET`).
-        static SW_SRET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let sret = (x64
-            && *SW_SRET.get_or_init(|| std::env::var("PLIRON_SW_SRET").as_deref() == Ok("1")))
-        .then(|| {
+        static SW_SRET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let sret = (x64 && crate::pliron_x64_knob(&SW_SRET, "PLIRON_SW_SRET")).then(|| {
             let f = &self.func;
             let i = f.signature.special_param_index(crate::ir::ArgumentPurpose::StructReturn)?;
             let returns = region

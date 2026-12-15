@@ -111,7 +111,8 @@ static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
 /// PLIRON: the backend says once, before it compiles anything, whether the
 /// build targets x86-64. Knobs that were measured there only
 /// (`PLIRON_EGSAFE_LIVE`, `PLIRON_MASKZX`, `PLIRON_X64_MULHILO`,
-/// `PLIRON_EH_FREQ`, `PLIRON_X64_ADDRPARAM`) are on by
+/// `PLIRON_EH_FREQ`, `PLIRON_X64_ADDRPARAM`, `PLIRON_NULLSEL`,
+/// `PLIRON_SW_SRET`) are on by
 /// default for such a build and opt-in for any other, although the first two
 /// also change aarch64 and wasm code: the gate records where they were
 /// measured, not where they apply. Not derived from the ISA a pass happens
