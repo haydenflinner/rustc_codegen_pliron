@@ -1298,6 +1298,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   Exact counts: protobuf -0.45%, html -0.43%, regex -0.23%, json -0.22%,
   pulldown -0.19%, blind-sig -0.09%, compression -0.08%, none worse.
   `rastat.py static` splits weighted moves by kind (`mov:edge`, ...).
+- `PLIRON_RA2_POTTS_STACK=1` (opt-in, 2026-12-15) — `POTTS` also tries a
+  value's own spill slot as a label for use-free block pieces. A split
+  piece cut behind a loop held its register through the loop blocks in
+  its stretch while the blocks ahead sat in the spilled piece, so the
+  value was reloaded on the boundary every trip without being read
+  (winnow `take_till1`'s struct-return pointer, twice a byte). The slot
+  is already reserved over the spillset's ranges, so it needs no freeness
+  test; only pieces without uses or defs may take it. Linux exact counts:
+  toml_roundtrip -0.46% (1.1025x -> 1.0979x), flate2 -0.1%, rest equal;
+  cycles unresolved on the i7-7700. regalloc2 `PLIRON_PATCH.md`.
 - `PLIRON_LATCHSPEC_LIVE` (default on since 2026-11-20, `=0` off) — `latchspec` does not
   fold a latch whose header parameter is still live into the other
   successor of the folded branch (reachability from that successor, not

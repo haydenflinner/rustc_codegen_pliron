@@ -872,14 +872,21 @@ pub(crate) fn potts_mode() -> u8 {
     1
 }
 
-/// PLIRON: how many values `PLIRON_RA2_POTTS` relabelled and how many copy
-/// ranges `PLIRON_RA2_POTTS_COPY` relabelled in this process (fuzz coverage).
-pub fn pliron_potts_counts() -> [usize; 2] {
+/// PLIRON: how many values `PLIRON_RA2_POTTS` relabelled, how many copy
+/// ranges `PLIRON_RA2_POTTS_COPY` relabelled and how many block pieces
+/// `PLIRON_RA2_POTTS_STACK` put in a spill slot, in this process (fuzz
+/// coverage).
+pub fn pliron_potts_counts() -> [usize; 3] {
     use core::sync::atomic::Ordering;
-    [POTTS_VALUES.load(Ordering::Relaxed), POTTS_COPIES.load(Ordering::Relaxed)]
+    [
+        POTTS_VALUES.load(Ordering::Relaxed),
+        POTTS_COPIES.load(Ordering::Relaxed),
+        POTTS_STACK.load(Ordering::Relaxed),
+    ]
 }
 pub(crate) static POTTS_VALUES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub(crate) static POTTS_COPIES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static POTTS_STACK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// PLIRON (`PLIRON_RA2_POTTS_COPY`, default on since 2026-11-20, `=0` off): after allocation, a copy
 /// whose source dies at it (or whose destination starts there) and whose
@@ -908,6 +915,19 @@ pub(crate) fn potts_pieces_on() -> bool {
     }
     #[cfg(not(feature = "std"))]
     true
+}
+
+/// PLIRON (`PLIRON_RA2_POTTS_STACK=1`, opt-in): `PLIRON_RA2_POTTS` also
+/// tries a value's own spill slot as a label, for the blocks it lives
+/// through without a use. See `ion/potts.rs`.
+pub(crate) fn potts_stack_on() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_POTTS_STACK").as_deref() == Ok("1"))
+    }
+    #[cfg(not(feature = "std"))]
+    false
 }
 
 /// PLIRON (`PLIRON_RA2_POTTS_MAXLIVE`, default 2,000,000): functions with
