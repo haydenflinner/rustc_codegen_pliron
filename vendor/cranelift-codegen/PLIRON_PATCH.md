@@ -4789,7 +4789,16 @@ TAILDUP-spliced tails and are not part of the exit state.
 
 Measurements (Linux x86-64, `clif-check codegen`): regex_automata corpus
 -406 insts / -21.5k weighted over 2812 fns (`search_imp` 3891 -> 3878),
-no new compile failures. The 8-program appbench built once per side of
+no new compile failures. A multi-pred meet extension (seed a block entry
+from the intersection of all emitted predecessors' exit mirrors) was
+measured and rejected: on the x86-64 std corpus 132 multi-pred blocks
+seeded (106 empty, 26 one-fact), 578 refused on an unemitted
+predecessor, and zero additional suppressions — insts identical to
+`=1`. The surviving facts describe pregs already holding the slot's
+content on every in-edge, the state where the consumer reads the preg
+and never re-reads the slot; verdict in
+`docs/history/2026-12-15-emitcse-multipred-verdict.md`. The 8-program
+appbench built once per side of
 the knob: 8/8 result checksums identical, exact retired instructions
 `regex_search` -5.49M, `hashbrown_100k` -0.76M (-0.77%), `syn_parse`
 -0.63M, `toml_roundtrip` -0.51M, the other four smaller. aarch64
