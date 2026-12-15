@@ -38,7 +38,7 @@ block0(v0: i32):
 fn clamped_match_len_boundary_drops_minus_one() {
     let mut f = parse(CLAMPED_LEN_MINUS_ONE);
     verify(&f);
-    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true);
+    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true, true);
     verify(&f);
 
     assert!(
@@ -86,7 +86,7 @@ fn unclamped_len_minus_one_is_not_rewritten() {
     let src = CLAMPED_LEN_MINUS_ONE.replace("v3 = uextend.i64 v2", "v3 = uextend.i64 v0");
     let mut f = parse(&src);
     verify(&f);
-    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true);
+    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true, true);
     verify(&f);
     assert!(
         insts(&f).any(|i| f.dfg.insts[i].opcode() == Opcode::Isub),
@@ -136,7 +136,7 @@ block6:
 fn loop_carried_clamped_match_len_drops_minus_one() {
     let mut f = parse(LOOP_CARRIED_CLAMPED_LEN);
     verify(&f);
-    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true);
+    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true, true);
     verify(&f);
     let cmp = insts(&f)
         .find(|&i| {
@@ -176,7 +176,7 @@ fn loop_carried_unclamped_len_is_not_rewritten() {
     let src = LOOP_CARRIED_CLAMPED_LEN.replace("    jump block3(v3)", "    jump block3(v0)");
     let mut f = parse(&src);
     verify(&f);
-    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true);
+    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true, true);
     verify(&f);
     let cmp = insts(&f)
         .find(|&i| {
@@ -281,7 +281,7 @@ block10:
 fn counted_probe_len_supports_loop_carried_boundary_rewrite() {
     let mut f = parse(COUNTED_PROBE_LEN);
     verify(&f);
-    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true);
+    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true, true);
     verify(&f);
     let cmp = insts(&f)
         .find(|&i| {

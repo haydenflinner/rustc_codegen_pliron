@@ -5197,17 +5197,15 @@ pub fn remove_trivial_params(
 fn mark_live_param(
     func: &Function,
     value: Value,
-    live: &mut FxHashMap<Block, Vec<bool>>,
+    poff: &SecondaryMap<Block, u32>,
+    live: &mut [bool],
     work: &mut Vec<(Block, usize)>,
 ) {
     let value = func.dfg.resolve_aliases(value);
     let ValueDef::Param(block, index) = func.dfg.value_def(value) else {
         return;
     };
-    let Some(is_live) = live
-        .get_mut(&block)
-        .and_then(|params| params.get_mut(index))
-    else {
+    let Some(is_live) = live.get_mut(poff[block] as usize + index) else {
         return;
     };
     if !*is_live {
@@ -5228,10 +5226,16 @@ pub(crate) fn remove_dead_params_bl(
     mut touched: Option<&mut FxHashSet<Block>>,
 ) -> usize {
     let blocks: Vec<Block> = func.layout.blocks().collect();
-    let mut live: FxHashMap<Block, Vec<bool>> = blocks
-        .iter()
-        .map(|&block| (block, vec![false; func.dfg.num_block_params(block)]))
-        .collect();
+    // PLIRON: flat per-param bits — `live` used to be a
+    // `FxHashMap<Block, Vec<bool>>`, one hash lookup per inst arg plus a
+    // Vec alloc per block, every round this runs.
+    let mut poff: SecondaryMap<Block, u32> = SecondaryMap::new();
+    let mut nparams = 0usize;
+    for &b in &blocks {
+        poff[b] = nparams as u32;
+        nparams += func.dfg.num_block_params(b);
+    }
+    let mut live = vec![false; nparams];
     let mut protected: FxHashSet<Block> = func.layout.entry_block().into_iter().collect();
     // In-edges come from the caller's CFG (`pred_iter`) instead of a
     // per-edge (inst, dest) map built here every round. Edge args are
@@ -5254,7 +5258,7 @@ pub(crate) fn remove_dead_params_bl(
                 }
             }
             for &value in func.dfg.inst_args(inst) {
-                mark_live_param(func, value, &mut live, &mut work);
+                mark_live_param(func, value, &poff, &mut live, &mut work);
             }
             if let Some(table) = data.exception_table() {
                 for target in func.dfg.exception_tables[table].all_branches() {
@@ -5262,7 +5266,7 @@ pub(crate) fn remove_dead_params_bl(
                 }
                 for item in func.dfg.exception_tables[table].items() {
                     if let ExceptionTableItem::Context(value) = item {
-                        mark_live_param(func, value, &mut live, &mut work);
+                        mark_live_param(func, value, &poff, &mut live, &mut work);
                     }
                 }
             }
@@ -5271,7 +5275,11 @@ pub(crate) fn remove_dead_params_bl(
 
     for &block in &blocks {
         if protected.contains(&block) {
-            for (index, is_live) in live.get_mut(&block).unwrap().iter_mut().enumerate() {
+            let s = poff[block] as usize;
+            for (index, is_live) in live[s..s + func.dfg.num_block_params(block)]
+                .iter_mut()
+                .enumerate()
+            {
                 if !*is_live {
                     *is_live = true;
                     work.push((block, index));
@@ -5290,7 +5298,7 @@ pub(crate) fn remove_dead_params_bl(
                     continue;
                 }
                 if let Some(BlockArg::Value(value)) = bc.args(&func.dfg.value_lists).nth(index) {
-                    mark_live_param(func, value, &mut live, &mut work);
+                    mark_live_param(func, value, &poff, &mut live, &mut work);
                 }
             }
         }
@@ -5301,7 +5309,11 @@ pub(crate) fn remove_dead_params_bl(
         if protected.contains(&block) {
             continue;
         }
-        for (index, &is_live) in live.get(&block).unwrap().iter().enumerate() {
+        let s = poff[block] as usize;
+        for (index, &is_live) in live[s..s + func.dfg.num_block_params(block)]
+            .iter()
+            .enumerate()
+        {
             if !is_live {
                 dead.entry(block).or_default().push(index);
             }

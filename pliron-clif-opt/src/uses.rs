@@ -9,7 +9,6 @@
 
 use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::{Block, Function, Inst, Value, ValueDef};
-use rustc_hash::FxHashMap;
 
 /// Batch dead-inst elimination: one use-count walk, then each kill
 /// decrements its operands' counts and enqueues any def whose last use
@@ -19,11 +18,13 @@ use rustc_hash::FxHashMap;
 /// `killable` is the caller's keep-if-predicate (e.g. `pure_op`,
 /// `removable`); results are cleared on removal.
 pub fn worklist_dce(func: &mut Function, killable: impl Fn(&Function, Inst) -> bool) -> usize {
-    let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
+    // PLIRON: dense per-value counts (`v.index()`) beat hashing per use —
+    // this map is rebuilt on every call and callers are per-round.
+    let mut uses = vec![0u32; func.dfg.num_values()];
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
             for v in func.dfg.inst_values(i) {
-                *uses.entry(func.dfg.resolve_aliases(v)).or_default() += 1;
+                uses[func.dfg.resolve_aliases(v).index()] += 1;
             }
         }
     }
@@ -35,7 +36,7 @@ pub fn worklist_dce(func: &mut Function, killable: impl Fn(&Function, Inst) -> b
             func.dfg
                 .inst_results(i)
                 .iter()
-                .all(|&r| uses.get(&func.dfg.resolve_aliases(r)).copied().unwrap_or(0) == 0)
+                .all(|&r| uses[func.dfg.resolve_aliases(r).index()] == 0)
                 && killable(func, i)
         })
         .collect();
@@ -48,15 +49,13 @@ pub fn worklist_dce(func: &mut Function, killable: impl Fn(&Function, Inst) -> b
                 .dfg
                 .inst_results(i)
                 .iter()
-                .any(|&r| uses.get(&func.dfg.resolve_aliases(r)).copied().unwrap_or(0) > 0)
+                .any(|&r| uses[func.dfg.resolve_aliases(r).index()] > 0)
         {
             continue;
         }
         for v in func.dfg.inst_values(i).collect::<Vec<_>>() {
             let rv = func.dfg.resolve_aliases(v);
-            let Some(u) = uses.get_mut(&rv) else {
-                continue;
-            };
+            let u = &mut uses[rv.index()];
             *u -= 1;
             if *u == 0 {
                 if let ValueDef::Result(d, _) = func.dfg.value_def(rv) {
