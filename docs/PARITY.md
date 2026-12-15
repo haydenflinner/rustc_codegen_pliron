@@ -71,13 +71,20 @@ Correctness inputs: fresh 2026-12-08 tier-1 `crates.py` runs in the
 default `--deps stock` mode (20/20 crates, 0 pliron-only on both
 `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`); the UI input is
 the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`,
-`1c21e5bf`)** was measured 2026-12-09 UTC: **Overall 92** — SPD **105**
-(`0.928`: native `0.989`, wasm `0.872` under background `rafuzz` load),
-CMP **83** (`1.272`; `syn` `1.337 -> 1.068x`), MEM **69** (`1.544`,
-down from `1.625` / `65`; `syn` RSS `939 -> 747 MB`), SIZ **70**
-(`1.506`, down from `1.672` / `63`; `kernels` `-30%`, `syn` `-14%`,
-wasm module `1.58`), STK **94** (`1.079`, 334 shared fns), COR **100**
-(`1.000`, 20/20 crates). Windows x86-64 was last measured 2026-11-29.
+`0f0d4624`)** was measured 2026-12-15 UTC: **Overall 93** — SPD **111**
+(`0.856`: native `0.818`, wasm `0.896`), CMP **75** (`1.409`), MEM
+**63** (`1.679`; `syn` RSS `2.27x`, up from `1.544` / `69`), SIZ **86**
+(`1.214`, down from `1.506` / `70`; native 3-input geomean `1.186`,
+`syn` `0.843x` LLVM, wasm module `1.28` from `1.58`), STK **98**
+(`1.025`, 335 shared fns), COR **100** (`1.000`, carried from the
+2026-12-09 20/20 `crates.py` run). The run shared the host with other
+lanes' builds (load 13-26), so the wall-clock lanes are suspect both
+ways — native `sortw`/`tokenize`/`strwork` read `1.7-2.2x` while
+`chars_*`/`iterw`/`matmul` read `0.4-0.6x`; SIZ and STK are byte
+counts and firm, MEM is peak RSS and near-firm. The 12-09 `1c21e5bf`
+card (`Overall 92`, SPD `0.928`, CMP `1.272`, MEM `1.544`, SIZ
+`1.506`, STK `1.079`) was also taken under load. Windows x86-64 was
+last measured 2026-11-29.
 
 What moved on 12-08 (`history/2026-12-08-repart-affinity.md`,
 `history/2026-12-08-scorecard-and-fuzz-fixes.md`):
