@@ -909,18 +909,20 @@ pub fn run(
                     && matches!(func.dfg.insts[term], InstructionData::BranchTable { .. })
                 {
                     nbt += 1;
-                    if conv_table(
-                        func,
-                        cfg,
-                        domtree,
-                        &mut flat,
-                        &mut msets,
-                        &mut dirty,
-                        &mut preds,
-                        b,
-                        term,
-                        derived,
-                    ) {
+                    if pliron_cfg::asite!("ifconv::convtable", || {
+                        conv_table(
+                            func,
+                            cfg,
+                            domtree,
+                            &mut flat,
+                            &mut msets,
+                            &mut dirty,
+                            &mut preds,
+                            b,
+                            term,
+                            derived,
+                        )
+                    }) {
                         n += 1;
                     }
                 }
@@ -944,10 +946,14 @@ pub fn run(
             e_edge.clear();
             e_edge.extend(e_bc.args(&func.dfg.value_lists));
             nres += 1;
-            let Some(ta) = resolve_arm(func, t, &t_edge) else {
+            let Some(ta) = pliron_cfg::asite!("ifconv::resolve_arm", || {
+                resolve_arm(func, t, &t_edge)
+            }) else {
                 continue;
             };
-            let Some(ea) = resolve_arm(func, e, &e_edge) else {
+            let Some(ea) = pliron_cfg::asite!("ifconv::resolve_arm", || {
+                resolve_arm(func, e, &e_edge)
+            }) else {
                 continue;
             };
             if ta.m != ea.m || ta.m == b {

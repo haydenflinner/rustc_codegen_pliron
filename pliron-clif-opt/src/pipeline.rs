@@ -1178,6 +1178,10 @@ pub struct Step {
     /// takes a global mutex per call, which every worker hit per step
     /// per function.
     pub site: std::sync::OnceLock<&'static crate::trace::DynSite>,
+    /// Allocation-site index for a counting global allocator
+    /// (`pliron_cfg::alloc_site`, clif-check's `PLIRON_ALLOCSTATS`),
+    /// registered once per step.
+    pub alloc_site: std::sync::OnceLock<u32>,
 }
 
 impl Step {
@@ -1224,6 +1228,7 @@ const fn step(
         gate,
         run,
         site: std::sync::OnceLock::new(),
+        alloc_site: std::sync::OnceLock::new(),
     }
 }
 
@@ -1248,6 +1253,7 @@ const fn cstep(
         gate,
         run,
         site: std::sync::OnceLock::new(),
+        alloc_site: std::sync::OnceLock::new(),
     }
 }
 
@@ -1858,7 +1864,13 @@ pub fn selected_names(p: &Pipe) -> Vec<&'static str> {
 /// Runs one step by name regardless of its gate (for `clif-check`).
 pub fn run_named(p: &mut Pipe, name: &str) -> Option<usize> {
     let s = DEFAULT.iter().find(|s| s.name == name)?;
-    Some((s.run)(p, &mut Analysis::default()))
+    let asite = *s
+        .alloc_site
+        .get_or_init(|| pliron_cfg::alloc_site_register(s.name));
+    let aprev = pliron_cfg::alloc_site_set(asite);
+    let k = (s.run)(p, &mut Analysis::default());
+    pliron_cfg::alloc_site_set(aprev);
+    Some(k)
 }
 
 /// Max alias-chain depth and total hop count across the value table.
@@ -2085,7 +2097,12 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             let before = p.clctx.func.clone();
             let before_text = before.display().to_string();
             let derived0 = p.derived.clone();
+            let asite = *s
+                .alloc_site
+                .get_or_init(|| pliron_cfg::alloc_site_register(s.name));
+            let aprev = pliron_cfg::alloc_site_set(asite);
             let k = (s.run)(p, an);
+            pliron_cfg::alloc_site_set(aprev);
             if k > 0 || p.clctx.func.display().to_string() != before_text {
                 eprintln!("SHAPE-GATE VIOLATION: {} fired on {}", s.name, p.fname);
             }
@@ -2126,6 +2143,12 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         let f = &p.clctx.func;
         (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count())
     });
+    // Bucket the step's allocations under its site index so a counting
+    // allocator (clif-check `PLIRON_ALLOCSTATS`) can rank alloc churn.
+    let asite = *s
+        .alloc_site
+        .get_or_init(|| pliron_cfg::alloc_site_register(s.name));
+    let aprev = pliron_cfg::alloc_site_set(asite);
     let k = if s.cached && p.clctx.func.dfg.values_labels.is_none() {
         match crate::stepcache::lookup(p, s, an) {
             Some(k) => k,
@@ -2139,6 +2162,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         }
         k
     };
+    pliron_cfg::alloc_site_set(aprev);
     if s.name == "slotmerge" && k > 0 {
         p.slots_merged = true;
     }
@@ -3285,7 +3309,9 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // (`PLIRON_CPARM`). The `CONDBR | BPARAM` step gate covers its
     // webmerge (BPARAM) and const-sweep (CONDBR) halves.
     if config().enabled("PLIRON_CPARM") {
-        let (k, pmap) = clifpeep::cparm(&mut p.clctx.func);
+        let (k, pmap) = pliron_cfg::asite!("ifconv2::cparm", || {
+            clifpeep::cparm(&mut p.clctx.func)
+        });
         if !pmap.is_empty() {
             carry_pmap(p, &pmap);
         }
@@ -3293,7 +3319,9 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
             // Const folds leave dead `iconst`s inside the arm
             // chains; `resolve_arm`'s speculation cap counts
             // them and the diamond then looks too wide.
-            jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+            pliron_cfg::asite!("ifconv2::deadinsts", || {
+                jumpthread::remove_dead_insts(&mut p.clctx.func, true)
+            });
         }
         if p.dump {
             if pliron_cfg::tracing_on() {
@@ -3312,7 +3340,9 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = if shape_of(&p.clctx.func) & (shape::CONDBR | shape::JUMP)
         == (shape::CONDBR | shape::JUMP)
     {
-        ifconv::run(&mut p.clctx.func, p.derived, None, /* tables */ !p.target.cheap_br_table())
+        pliron_cfg::asite!("ifconv2::run", || {
+            ifconv::run(&mut p.clctx.func, p.derived, None, /* tables */ !p.target.cheap_br_table())
+        })
     } else {
         0
     };
@@ -3321,8 +3351,12 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
         // the merge — remove them so the merge is single-pred,
         // then splice it into the header for a flat single-block
         // loop.
-        jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
-        clifpeep::fusechains(&mut p.clctx.func);
+        pliron_cfg::asite!("ifconv2::unreach", || {
+            jumpthread::remove_unreachable_blocks(&mut p.clctx.func)
+        });
+        pliron_cfg::asite!("ifconv2::fusechains", || {
+            clifpeep::fusechains(&mut p.clctx.func)
+        });
         if p.dump {
             p.dump("ifconv2");
         }
@@ -5817,6 +5851,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: JT,
             run: s_jumpthread,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         cstep(
             "constbr",
@@ -5838,6 +5873,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::All(&[JT, Gate::Env("PLIRON_UNROLL")]),
             run: s_unroll,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         step("bunroll", "bunroll", Gate::Env("PLIRON_BUNROLL"), s_bunroll).needs(shape::LOOPS),
         step("unreach", "", Gate::Flag(FlagId::Unreach), s_unreach).needs(shape::BLOCKS2),
@@ -5855,6 +5891,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Flag(FlagId::Peep),
             run: s_clifpeep,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // Repeated leaves of an xor tree cancel (SipHash's last round:
         // `v0` occurs twice in `v0 ^ v1 ^ v2 ^ (rotl(v3, 21) ^ v0)`).
@@ -5880,6 +5917,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Flag(FlagId::Loadfwd),
             run: s_loadfwd,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // Stack-slot SSA promotion before the loop passes so the promoted
         // fields are loop-carried SSA values indvars/licm/bcheck can see.
@@ -5916,6 +5954,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_EGRAPH"),
             run: s_egraph,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // The first tailrec visit predates loadfwd/slotprom/egraph, which
         // expose the direct recursive-arm return by merging the base-case
@@ -5935,6 +5974,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::All(&[JT, Gate::Env("PLIRON_UNROLL"), Gate::OptIn("PLIRON_UNROLL2")]),
             run: s_unroll2,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // `prev` seed materialization emits loads.
         cstep("indvars", "indvars", Gate::Flag(FlagId::Indvars), s_indvars)
@@ -6044,6 +6084,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::OptIn("PLIRON_CONSTBR"),
             run: s_constbr2,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         cstep(
             "loopdel",
@@ -6121,6 +6162,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Always,
             run: s_frozen_loads,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         cstep(
             "sublea",
@@ -6141,6 +6183,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::All(&[Gate::Flag(FlagId::Peep), Gate::Env("PLIRON_COMMUTE")]),
             run: s_commute,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         Step {
             name: "wide_minmax",
@@ -6155,6 +6198,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Always,
             run: s_wide_minmax,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         Step {
             name: "coldarg",
@@ -6169,6 +6213,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_COLDARG"),
             run: s_coldarg,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         step("fuse", "fuse", Gate::Env("PLIRON_FUSE"), s_fuse).needs(shape::MULTI),
         cstep("edgefwd", "edgefwd", Gate::Env("PLIRON_EDGEFWD"), s_edgefwd)
@@ -6253,6 +6298,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_LCSE"),
             run: s_lcse,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         step("uload32", "uload32", Gate::Env("PLIRON_ULOAD32"), s_uload32).needs(shape::LOAD),
         // `icmp p, K` count latches become `icmp p+s, K+s` — the test folds
@@ -6362,6 +6408,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_LCSE"),
             run: s_lcse,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // Late uniform-param drop: mergechain/jtround retarget edges past
         // shared join blocks, and the remaining edges often agree on an
@@ -6482,6 +6529,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
                 jumpthread::remove_dead_params(&mut p.clctx.func, cfg)
             },
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         }
         .needs(shape::BPARAM),
         // Phi merge through affine congruence: every in-edge of a param
@@ -6551,6 +6599,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_LCSE"),
             run: s_lcse,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // Third DSE: the late edge/jtr cleanup can delete a slot's last
         // readers after `dse2` ran (SipHash's `&key` tail-byte loads —
@@ -6705,6 +6754,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_COLDRET"),
             run: s_coldret,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // A second egraph round after the loop passes (default since 11-04,
         // `PLIRON_EGRAPH2=0` disables): the late sweep's addnorm/icmpk survivors are chains
@@ -6762,6 +6812,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             gate: Gate::Env("PLIRON_EGRAPH2"),
             run: s_egraph,
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // Demanded bits: masks nobody reads go, and narrow i8/i16 chains
         // that are extended or stored narrow are rebuilt wide (the
@@ -6822,6 +6873,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
                 clifpeep::iconst128(&mut p.clctx.func, reap, p.target.is_x64(), i128)
             },
             site: std::sync::OnceLock::new(),
+            alloc_site: std::sync::OnceLock::new(),
         },
         // `h + (a+b <u a ? 1 : 0)` carry chains -> one i128 pair add, so
         // isel emits `adds;adc` (aarch64) / `add;adc` (x64) riding the

@@ -11,6 +11,7 @@
 //! dropped, non-`Value` args mark the param `blocked`, and unreachable
 //! predecessors contribute nothing.
 
+use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::InstructionData;
 use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, Opcode, Value};
@@ -237,34 +238,80 @@ pub fn aff_facts(func: &Function) -> Vec<(Value, Value, i64)> {
     f
 }
 
-ascent::ascent! {
-    /// Affine normal forms for phi-merge: `off(v, r, k)` reads
-    /// "`v ≡ r + k` (wrapping)" where `r` is not itself an
-    /// `iadd`/`isub`-by-const result. Values, params and non-affine defs
-    /// have no `off` row and act as their own `(v, 0)` root. A chain
-    /// `iadd(iadd x, 8), 4` collapses to `off(·, x, 12)`: two syntactically
-    /// distinct values in one `(r, k)` class are interchangeable, which is
-    /// what makes taildup's per-edge arg clones mergeable again.
-    struct AffN;
-
-    /// `v = base + k`.
-    relation aff(Value, Value, i64);
-    /// `v = root + k` collapsed transitively.
-    relation off(Value, Value, i64);
-
-    // Non-affine bases are their own roots; chain heads extend by the
-    // child's collapsed offset. One `aff` row per `v` (SSA) keeps `off`
-    // functional: a value has exactly one normal form.
-    off(m, m, 0i64) <-- aff(_, m, _), !aff(m, _, _);
-    off(v, r, km.wrapping_add(*kr)) <-- aff(v, m, km), off(m, r, kr);
-}
+// Affine normal forms for phi-merge: `off(v, r, k)` reads
+// "`v ≡ r + k` (wrapping)" where `r` is not itself an
+// `iadd`/`isub`-by-const result. Values, params and non-affine defs
+// have no `off` row and act as their own `(v, 0)` root. A chain
+// `iadd(iadd x, 8), 4` collapses to `off(·, x, 12)`: two syntactically
+// distinct values in one `(r, k)` class are interchangeable, which is
+// what makes taildup's per-edge arg clones mergeable again.
+//
+// The original Ascent rules, now hand-rolled in `affine_nf`:
+//   off(m, m, 0i64) <-- aff(_, m, _), !aff(m, _, _);
+//   off(v, r, km.wrapping_add(*kr)) <-- aff(v, m, km), off(m, r, kr);
+// Non-affine bases are their own roots; chain heads extend by the
+// child's collapsed offset. One `aff` row per `v` (SSA) keeps `off`
+// functional: a value has exactly one normal form.
 
 /// `v ↦ (root, k)` affine normal form over the whole function.
+///
+/// The two `AffN` rules this replaces are a chain collapse — one `aff`
+/// row per value (SSA), so a path-compressed chase computes `off`
+/// directly: `off(m, m, 0)` for non-affine bases, `off(v, r, Σk)` for
+/// affine results, and no row at all for `aff` cycles (the Datalog
+/// version's base rule never seeds them, so a cycle yields no `off`
+/// row — matched here by the epoch check). One `nf` row per value
+/// plus `nf` itself as the chase memo keeps it O(values); the Ascent
+/// runtime's per-call index tables were the `wm::nf` alloc site.
 pub fn affine_nf(func: &Function) -> VMap< (Value, i64)> {
-    let mut p = AffN::default();
-    p.aff = aff_facts(func);
-    p.run();
-    p.off.into_iter().map(|(v, r, k)| (v, (r, k))).collect()
+    let affs = aff_facts(func);
+    // Sparse: only affine-chain members get rows — a dense `VMap`
+    // slots vec over the whole value space was ~50KB/call on mid-size
+    // functions where Ascent's relation index paid for rows only.
+    let mut aff: FxHashMap<Value, (Value, i64)> = FxHashMap::default();
+    for &(v, m, k) in &affs {
+        aff.insert(v, (m, k));
+    }
+    let mut nf: VMap< (Value, i64)> = VMap::default();
+    let mut path: Vec<(Value, i64)> = Vec::new();
+    for &(v, _, _) in &affs {
+        if nf.get(&v).is_some() {
+            continue;
+        }
+        path.clear();
+        // path[i] = (node, k into path[i+1]); chase until a known row,
+        // a non-affine root, or a node already on this walk — every
+        // pushed node is a distinct `aff` member, so exceeding
+        // `affs.len()` means the walk re-entered one: a cycle.
+        let mut r = v;
+        let mut cyclic = false;
+        let (root, mut kacc) = loop {
+            if let Some(&(root, k)) = nf.get(&r) {
+                break (root, k);
+            }
+            match aff.get(&r) {
+                None => break (r, 0),
+                Some(&(m, k)) => {
+                    path.push((r, k));
+                    if path.len() > affs.len() {
+                        cyclic = true;
+                        break (r, 0);
+                    }
+                    r = m;
+                }
+            }
+        };
+        if cyclic {
+            continue;
+        }
+        // path is deepest-last; write each node's (root, suffix-sum).
+        for &(p, k) in path.iter().rev() {
+            kacc = kacc.wrapping_add(k);
+            nf.insert(p, (root, kacc));
+        }
+        nf.or_insert_with(root, || (root, 0));
+    }
+    nf
 }
 
 /// `affine_nf` lifted through params — the phi web proper: a param whose
@@ -331,12 +378,14 @@ pub fn web_nf_facts(func: &Function, f: &Facts) -> VMap< (Value, i64)> {
     // unnormalized when `r` later gains a row — equal values would key
     // differently. Chase roots through `nf` until each row names the
     // final root; cycles (p ↦ r ↦ p) keep the last true equivalence.
+    let keys: Vec<Value> = nf.keys().collect();
+    let mut seen: FxHashSet<Value> = FxHashSet::default();
     for _ in 0..nf.len().max(1) {
         let mut moved = false;
-        let keys: Vec<Value> = nf.keys().collect();
-        for p in keys {
+        for &p in &keys {
             let (mut r, mut k) = nf.get(&p).copied().unwrap_or((p, 0));
-            let mut seen: FxHashSet<Value> = [p].into_iter().collect();
+            seen.clear();
+            seen.insert(p);
             while seen.insert(r) {
                 match nf.get(&r) {
                     Some(&(r2, k2)) if r2 != r => {
@@ -1362,25 +1411,66 @@ pub fn bounds(func: &Function, f: &Facts) -> VMap< u64> {
         (b < 64).then(|| (1u64 << b) - 1)
     };
     let mut bnd: VMap< u64> = VMap::default();
-    // `users[a]` = values whose bound can tighten when `a`'s does.
-    let mut users: VMap< Vec<Value>> = VMap::default();
+    // `users[a]` = values whose bound can tighten when `a`'s does, in
+    // CSR over the value space: one `Vec` per value here was ~350
+    // small allocations per function on the corpus. Keys match the
+    // map version exactly — inst args index by `ra(a)`, edge args by
+    // `a` (raw), param rows by `p`.
+    let nvals = func.dfg.num_values();
+    let mut uoff = vec![0u32; nvals + 1];
+    let mut poff = vec![0u32; nvals + 1];
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            if func.dfg.inst_results(i).first().is_none() {
+                continue;
+            }
+            for &a in func.dfg.inst_args(i) {
+                uoff[ra(a).index() + 1] += 1;
+            }
+        }
+    }
+    for &(p, a) in &f.edge {
+        poff[p.index() + 1] += 1;
+        uoff[a.index() + 1] += 1;
+    }
+    for i in 1..=nvals {
+        uoff[i] += uoff[i - 1];
+        poff[i] += poff[i - 1];
+    }
+    let mut uflat = vec![Value::from_u32(0); uoff[nvals] as usize];
+    let mut pflat = vec![Value::from_u32(0); poff[nvals] as usize];
+    let mut ucur = uoff.clone();
+    let mut pcur = poff.clone();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
             let Some(&res) = func.dfg.inst_results(i).first() else {
                 continue;
             };
             for &a in func.dfg.inst_args(i) {
-                users.or_default(ra(a)).push(res);
+                let c = &mut ucur[ra(a).index()];
+                uflat[*c as usize] = res;
+                *c += 1;
             }
         }
     }
     // Param sources: `f.edge` grouped by param, minus `blocked` params
     // (their edge list is partial — a `non-Value` source is unbounded).
-    let mut pargs: VMap< Vec<Value>> = VMap::default();
     for &(p, a) in &f.edge {
-        pargs.or_default(p).push(a);
-        users.or_default(a).push(p);
+        let c = &mut pcur[p.index()];
+        pflat[*c as usize] = a;
+        *c += 1;
+        let c = &mut ucur[a.index()];
+        uflat[*c as usize] = p;
+        *c += 1;
     }
+    let users = |v: Value| {
+        let (lo, hi) = (uoff[v.index()] as usize, uoff[v.index() + 1] as usize);
+        (hi > lo).then(|| &uflat[lo..hi])
+    };
+    let pargs = |v: Value| {
+        let (lo, hi) = (poff[v.index()] as usize, poff[v.index() + 1] as usize);
+        (hi > lo).then(|| &pflat[lo..hi])
+    };
     let blocked: FxHashSet<Value> = f.blocked.iter().copied().collect();
     let konst = |v: Value| {
         let i = func.dfg.value_def(v).inst()?;
@@ -1395,7 +1485,7 @@ pub fn bounds(func: &Function, f: &Facts) -> VMap< u64> {
     // One bound candidate for `v` from its definition; `None` when the
     // def can't bound it. Param candidates come from the edge group.
     let eval = |bnd: &VMap< u64>, v: Value| -> Option<u64> {
-        if let Some(srcs) = pargs.get(&v) {
+        if let Some(srcs) = pargs(v) {
             if blocked.contains(&v) {
                 return None;
             }
@@ -1465,7 +1555,7 @@ pub fn bounds(func: &Function, f: &Facts) -> VMap< u64> {
     }
     wl.extend(bnd.keys());
     while let Some(x) = wl.pop_front() {
-        let Some(us) = users.get(&x) else { continue };
+        let Some(us) = users(x) else { continue };
         for &u in us {
             // `eval` needs the raw value (its def/param group); `bnd` is
             // keyed resolved like the seeds and all lookups.
