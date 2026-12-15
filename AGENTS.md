@@ -1800,6 +1800,26 @@ time, memory, code size, stack frames) in ~20 min and writes
   Wider loads stay sunk — a kept i64's live-across-loop range spills
   hotter registers (PikeVM `search_imp`: v2+40 flag now hoists and reads
   as LLVM's two-instruction test; net instructions vs LLVM unchanged).
+- `PLIRON_XCRATE_BODY=1` (opt-in, 2026-12-15; `src/xcrate.rs`) — the
+  `available_externally` equivalent: `cross_crate_inlinable` +
+  `is_mir_available` external call callees rustc's collector did not
+  give this CGU (mostly non-`#[inline]` fns the threshold heuristic
+  marks, reached only inside bodies the collector's used-walk misses)
+  materialize as `Internal` pliron-IR bodies (`State::xcrate_body`) so
+  the IR inliner's cost model scores them per site. `inline::xcrate_erased`
+  (pipeline step `xcrate-erased`, right after `xcgu-home`) unconditionally
+  erases every import back to a bodiless `Import` — the real symbol is
+  always exported by the defining crate or a sibling CGU, so nothing
+  imports emits. `PLIRON_XCRATE_BODY_MAX` (default `256`) caps the
+  `size_estimate` per body, `PLIRON_XCRATE_BODY_N` (default `512`) the
+  imports per CGU, `PLIRON_XCRATE_BODY_DBG` lists candidates and reject
+  reasons. Skips `OptLevel::No` and `PLIRON_REPART`. Measured
+  instruction-neutral on the eight-program x86-64 appbench (regex_search
+  1.0000x): 35 imports across the build, all inlined. Note the premise
+  check in `docs/history/2026-12-15-searchimp-flag-lifecycle.md` was
+  wrong in one spot: LLVM also calls `try_is_word_character` (~11.3M
+  execs, thin wrapper) — the real word-path gap was already in our
+  favour, not a 50M prize.
 - `PLIRON_HOT_LAYOUT=1` — type-layout table in each object for the
   hot-reload loader's layout guard; `PLIRON_HOT_REACH=1` — thunks mark
   their function entered (tests on save, `examples/hot-test.sh`);

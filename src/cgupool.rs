@@ -1507,6 +1507,9 @@ pub(crate) fn iropt_head(
         pt!(prof, cgu, "domcheck:partinline", domcheck::run(ctx, st, "partinline"));
     }
     pt!(prof, cgu, "xcgu-home", inline::home_copies(ctx, st));
+    // `PLIRON_XCRATE_BODY` imported bodies get the same teardown —
+    // unconditionally: their real symbol is always exported upstream.
+    pt!(prof, cgu, "xcrate-erased", inline::xcrate_erased(ctx, st));
     // Inlining kills most copy callsites — mark the dead ones now so
     // spec/sroa/constload/devirt never walk their emit-only bodies.
     // (devirt-inline below can still inline into a live caller; a copy
