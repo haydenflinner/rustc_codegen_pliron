@@ -1299,6 +1299,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   Exact counts: protobuf -0.45%, html -0.43%, regex -0.23%, json -0.22%,
   pulldown -0.19%, blind-sig -0.09%, compression -0.08%, none worse.
   `rastat.py static` splits weighted moves by kind (`mov:edge`, ...).
+- `PLIRON_RA2_POTTS_STACK=1` (opt-in, 2026-12-15) — `POTTS` also tries a
+  value's own spill slot as a label for use-free block pieces. A split
+  piece cut behind a loop held its register through the loop blocks in
+  its stretch while the blocks ahead sat in the spilled piece, so the
+  value was reloaded on the boundary every trip without being read
+  (winnow `take_till1`'s struct-return pointer, twice a byte). The slot
+  is already reserved over the spillset's ranges, so it needs no freeness
+  test; only pieces without uses or defs may take it. Linux exact counts:
+  toml_roundtrip -0.46% (1.1025x -> 1.0979x), flate2 -0.1%, rest equal;
+  cycles unresolved on the i7-7700. regalloc2 `PLIRON_PATCH.md`.
 - `PLIRON_LATCHSPEC_LIVE` (default on since 2026-11-20, `=0` off) — `latchspec` does not
   fold a latch whose header parameter is still live into the other
   successor of the folded branch (reachability from that successor, not
@@ -1911,7 +1921,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   within their noise. Test `addr_param_goes_back_into_the_addressing_mode`;
   item 183 of `vendor/cranelift-codegen/PLIRON_PATCH.md`; `PLIRON_PARAMSINK=0`
   measured next to it in `docs/history/2026-12-14-x64-frontend-jcc.md`.
-- `PLIRON_X64_TAILLEAF=1` (vendored Cranelift x64 ABI, opt-in, 2026-12-14)
+- `PLIRON_X64_TAILLEAF` (vendored Cranelift x64 ABI; default on for an
+  x86-64 build that does not target Windows since 2026-12-15, `=0` off)
   — a frame-pointer-less function whose only calls are tail calls and
   whose frame would hold nothing else gets no alignment pad, as a leaf
   (`compute_frame_layout`, `FunctionCalls::TailOnly`): it jumps with the
@@ -1933,8 +1944,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   Test
   `tail_only_function_has_no_alignment_pad`; item 184 of
   `vendor/cranelift-codegen/PLIRON_PATCH.md`.
-- `PLIRON_NULLSEL=1` (vendored Cranelift, x86-64 compile path, opt-in,
-  2026-12-14) — the address of a `notrap` load or store that is `select c,
+- `PLIRON_NULLSEL` (vendored Cranelift, x86-64 compile path; default on
+  for an x86-64 build since 2026-12-14, `=0` off) — the address of a `notrap` load or store that is `select c,
   0, p` is `p` when the select has no other use (`Context::
   null_select_addr`, ahead of the compile-path egraph): the access cannot
   fault and nothing maps the first page, as LLVM's instcombine folds `load
@@ -1953,8 +1964,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   and deciding the other selects on `c` that the access dominates (18
   more functions, no count better). Test
   `null_select_address_is_the_other_arm`; item 185.
-- `PLIRON_SW_SRET=1` (vendored Cranelift, x86-64, opt-in, 2026-12-14; not
-  on Windows, where shrink-wrapping is off) — `Context::shrink_split` also
+- `PLIRON_SW_SRET` (vendored Cranelift, x86-64; default on for an x86-64
+  build since 2026-12-14, `=0` off; no effect on Windows, where
+  shrink-wrapping is off) — `Context::shrink_split` also
   hands the struct-return parameter to the save block, and a `return`
   inside the block's region gives back that copy (`Lower::gen_return`,
   thread-local `PLIRON_SPLIT_SRET`). x86-64 returns the `sret` pointer in

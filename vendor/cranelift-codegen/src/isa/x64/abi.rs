@@ -1322,7 +1322,8 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // vector saves land on odd offsets that `UWOP_SAVE_XMM128`'s
         // 16-byte-unit offset can't represent.
         //
-        // PLIRON (`PLIRON_X64_TAILLEAF=1`, opt-in): a function whose only
+        // PLIRON (`PLIRON_X64_TAILLEAF`, default on for an x86-64 build that
+        // does not target Windows, `=0` off): a function whose only
         // calls are tail calls and that has nothing else in its frame gets
         // no pad either. It jumps with the stack it was entered with, as a
         // leaf returns with it. Without this the allocator shims
@@ -1581,10 +1582,18 @@ fn pliron_x64_spillfirst() -> bool {
     *ON
 }
 
+/// `PLIRON_X64_TAILLEAF`: `=1` on, `=0` off; by default on for an x86-64
+/// build that does not target Windows (where it was measured not to pay).
 fn pliron_x64_tailleaf() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_TAILLEAF").as_deref() == Ok("1"));
-    *ON
+    static ENV: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("PLIRON_X64_TAILLEAF").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        });
+    ENV.unwrap_or_else(|| {
+        crate::pliron_x64_target() && !crate::machinst::vcode::PLIRON_TARGET_WINDOWS.with(|c| c.get())
+    })
 }
 
 fn pliron_x64_pushpop() -> bool {

@@ -1015,3 +1015,53 @@ Test: `looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge`
 `PLIRON_RA2_FIXDETACH=1`, and `=2` with `PLIRON_RA2_HOLEVICT_MAX=200
 PLIRON_RA2_HOLEVICT_RATIO=1`; the default build's appbench binary is
 byte-identical with and without the code.
+
+## `PLIRON_RA2_POTTS_STACK=1` (2026-12-15, opt-in, measured, not yet for default): a use-free piece may take the value's own spill slot
+
+`ion/potts.rs` (`potts_slot`, one more label in the α-expansion loop,
+`potts_assign` taking `None`). `PLIRON_RA2_POTTS` relabels a value's
+place block by block to remove edge moves, but its labels were registers
+only: a piece that could not hold a register kept paying the move on the
+edge into it. ion gives a split piece one place over its whole stretch
+of the linear block order, so a piece cut for a use behind a loop holds
+its register through every block of the loop that lies in that stretch,
+while the loop's blocks ahead of the cut are in the spilled piece: the
+value is reloaded on the boundary between the two on every trip and
+never read. winnow's `take_till1` (toml_roundtrip's byte loop) reloaded
+its struct-return pointer from the stack twice a byte.
+
+With the knob the value's own spill slot joins the candidate labels —
+only for a value whose spillset is required and already has a slot, and
+only when some end of its energy already sits in that slot. A block
+piece may take the slot when it holds no use and no definition (a use
+inside would need a reload the energy does not price). The slot is
+reserved over every live range of the spillset (`spill.rs`: the set's
+extent, or with `PLIRON_RA2_SLOTLIVE` the union of its ranges), so the
+label needs no freeness test; a piece that switches is cut out and moved
+to a bundle with no allocation of its own, which resolves to the slot in
+`get_alloc_for_range` exactly as ion's spill bundles do, and the stores
+and reloads on its borders come from the ordinary edge-move insertion.
+Pareto mode still refuses any step that gives an agreeing edge a move.
+
+Linux appbench, exact instructions against LLVM (min of 7, two tables):
+toml_roundtrip 1.1025x -> 1.0979x in both tables, flate2_deflate 1.0048x
+-> 1.0038x, syn_parse/serde_json/regex_search/sha256/tiny_skia_2d equal,
+hashbrown_100k 1.0011x -> 1.0068x in one table and 0.9991x -> 1.0147x in
+the other (its count moves with the address-seeded hashing, see the
+history note). 8/8 results equal to LLVM's in both tables. Static: 136
+functions differ, all in toml_edit/winnow/regex_syntax/syn/aho_corasick
+code, `.text` -600 instructions, no function more than a few
+instructions worse. Cycles did not resolve: toml_roundtrip read 1.0508x
+-> 1.1077x in one table and 1.0474x -> 1.0189x in the other on the same
+host.
+
+Why opt-in for now: the verified gain is one workload's ~0.5% and
+cycles on the i7-7700 did not reproduce it inside noise. The label
+stays behind `=1` until a longer table (and a Windows reading) says the
+freed registers do not come back as pressure elsewhere.
+
+Checked: rafuzz seeds 5000000..5040000 with `=1`, 5100000..5120000 with
+`=1`, and 5200000..5220000 with `=1 PLIRON_RA2_POTTS=2`, no failure; the
+stack counter reports 15002 and 43430 piece assignments in the last two
+runs; the default build's appbench binary is byte-identical with and
+without the code. `harness/rafuzz.py` has the knob.

@@ -35,6 +35,19 @@
 //! a move is refused, so the result removes moves under every execution
 //! profile. Mode `2` trusts the frequencies (for profiled builds).
 //!
+//! `PLIRON_RA2_POTTS_STACK` adds one more label: the value's own spill
+//! slot, for a value that already has one. A block the value only lives
+//! through, with no use of it, may take the slot instead of a register. ion
+//! gives a split piece one place over its whole stretch of the linear block
+//! order, so a piece cut for a use behind a loop holds its register through
+//! every block of the loop that happens to lie in that stretch, while the
+//! blocks of the same loop that lie ahead of the cut are in the spilled
+//! piece: the value is reloaded on the edge between the two on every trip
+//! and never read (winnow's `take_till1` reloaded its struct-return pointer
+//! twice a byte). The slot is reserved over every live range of the
+//! spillset (`spill.rs`), so the label needs no freeness test, and the
+//! stores and reloads come from the ordinary edge-move insertion.
+//!
 //! Applying a relabelling only cuts the value's live ranges at the
 //! switched blocks' boundaries and gives each block's piece its own
 //! bundle with the new register, as `rehome.rs` does; the moves come from
@@ -173,6 +186,7 @@ impl<'a, F: Function> Env<'a, F> {
         let mut node_of = vec![0u32; nb];
         let mut nodes: Vec<Node> = Vec::new();
         let pieces = crate::potts_pieces_on();
+        let stack_label = crate::potts_stack_on();
         let mut cur: Vec<Allocation> = Vec::new();
         let mut pairs: Vec<Pair> = Vec::new();
 
@@ -240,23 +254,43 @@ impl<'a, F: Function> Env<'a, F> {
             }
             cands.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
             cands.truncate(MAX_CANDS);
+            // `PLIRON_RA2_POTTS_STACK`: the value's spill slot is a label
+            // too, tried after the registers, when some place of the
+            // energy is in it already.
+            let slot = if stack_label { self.potts_slot(vi) } else { None }
+                .filter(|&s| pairs.iter().any(|p| place(p.a, &cur) == s || place(p.b, &cur) == s));
 
             let mut e = e0;
             for _round in 0..ROUNDS {
                 let mut improved = false;
-                for k in 0..cands.len() {
-                    let alpha = Allocation::reg(cands[k].0);
-                    // Which nodes may take alpha: free over the node's piece.
+                for k in 0..cands.len() + slot.is_some() as usize {
                     free.clear();
-                    let alpha_csr = self.potts_is_csr(cands[k].0);
-                    for (i, nd) in nodes.iter().enumerate() {
-                        let ok = cur[i] == alpha || {
-                            let key = LiveRangeKey::from_range(&nd.range);
-                            (!alpha_csr || csr_blocks[nd.blk.index()])
-                                && !self.ctx.pregs[cands[k].0.index()].allocations.btree.contains_key(&key)
-                        };
-                        free.push(ok);
-                    }
+                    let alpha = if k < cands.len() {
+                        let alpha = Allocation::reg(cands[k].0);
+                        // Which nodes may take alpha: free over the node's piece.
+                        let alpha_csr = self.potts_is_csr(cands[k].0);
+                        for (i, nd) in nodes.iter().enumerate() {
+                            let ok = cur[i] == alpha || {
+                                let key = LiveRangeKey::from_range(&nd.range);
+                                (!alpha_csr || csr_blocks[nd.blk.index()])
+                                    && !self.ctx.pregs[cands[k].0.index()].allocations.btree.contains_key(&key)
+                            };
+                            free.push(ok);
+                        }
+                        alpha
+                    } else {
+                        // The slot: a piece with no use or definition in it.
+                        let alpha = slot.unwrap();
+                        for (i, nd) in nodes.iter().enumerate() {
+                            let ok = cur[i] == alpha
+                                || !self.ctx.ranges[nd.lr]
+                                    .uses
+                                    .iter()
+                                    .any(|u| u.pos >= nd.range.from && u.pos < nd.range.to);
+                            free.push(ok);
+                        }
+                        alpha
+                    };
                     let Some(next) = expand(&pairs, &cur, &free, alpha, pareto) else { continue };
                     let e1 = energy(&pairs, &next);
                     if pareto && worsens(&pairs, &cur, &next) {
@@ -296,8 +330,11 @@ impl<'a, F: Function> Env<'a, F> {
                 if cur[i] == orig[i] {
                     continue;
                 }
-                let preg = cur[i].as_reg().expect("potts labels are registers");
-                self.potts_assign(vi, nodes[i].range, preg);
+                // A register, or (`PLIRON_RA2_POTTS_STACK`) the value's slot.
+                self.potts_assign(vi, nodes[i].range, cur[i].as_reg());
+                if cur[i].as_reg().is_none() {
+                    crate::POTTS_STACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
                 moved_blocks += 1;
             }
         }
@@ -638,10 +675,42 @@ impl<'a, F: Function> Env<'a, F> {
         true
     }
 
+    /// `PLIRON_RA2_POTTS_STACK`: the spill slot of `v`, when its spillset
+    /// has one. The slot is reserved over every live range of the spillset,
+    /// whatever place each range has (`spill.rs`: the spillset's extent, or
+    /// with `PLIRON_RA2_SLOTLIVE` the union of its ranges), so any piece of
+    /// the value may be given it.
+    fn potts_slot(&self, v: VRegIndex) -> Option<Allocation> {
+        let first = self.ctx.vregs[v].ranges.first()?;
+        let bundle = self.ctx.ranges[first.index].bundle;
+        if bundle.is_invalid() {
+            return None;
+        }
+        let ss = self.ctx.bundles[bundle].spillset;
+        if ss.is_invalid() || !self.ctx.spillsets[ss].required {
+            return None;
+        }
+        let slot = self.ctx.spillsets[ss].slot;
+        if slot.is_invalid() {
+            return None;
+        }
+        // Every range of the value is in that spillset (a piece a cut made
+        // keeps its bundle's): checked, not assumed.
+        for e in self.ctx.vregs[v].ranges.iter() {
+            let b = self.ctx.ranges[e.index].bundle;
+            if b.is_invalid() || self.ctx.bundles[b].spillset != ss {
+                return None;
+            }
+        }
+        Some(self.ctx.spillslots[slot.index()].alloc)
+    }
+
     /// Give `v`'s piece in `blk` (which it lives through in one range) the
-    /// register `preg`: cut the range at the block's boundaries and move
-    /// the middle piece to a bundle of its own.
-    fn potts_assign(&mut self, v: VRegIndex, piece: CodeRange, preg: PReg) {
+    /// register `preg`, or without one its spill slot: cut the range at the
+    /// block's boundaries and move the middle piece to a bundle of its own.
+    /// A bundle with no allocation of its own is in its spillset's slot
+    /// (`get_alloc_for_range`), as ion's spill bundle is.
+    fn potts_assign(&mut self, v: VRegIndex, piece: CodeRange, preg: Option<PReg>) {
         let (from, to) = (piece.from, piece.to);
         let Some(e) = self.rehome_lr_at(v, from) else { return };
         let mut mid = e.index;
@@ -655,15 +724,17 @@ impl<'a, F: Function> Env<'a, F> {
         let range = self.ctx.ranges[mid].range;
         let piece = self.ctx.bundles.add(self.ctx.scratch_bump.clone());
         self.ctx.bundles[piece].spillset = self.ctx.bundles[old_bundle].spillset;
-        self.ctx.bundles[piece].allocation = Allocation::reg(preg);
+        self.ctx.bundles[piece].allocation = preg.map_or(Allocation::none(), Allocation::reg);
         self.ctx.bundles[old_bundle].ranges.retain(|x| x.index != mid);
         self.ctx.bundles[piece].ranges.push(LiveRangeListEntry { range, index: mid });
         self.ctx.ranges[mid].bundle = piece;
-        let res = self.ctx.pregs[preg.index()]
-            .allocations
-            .btree
-            .insert(LiveRangeKey::from_range(&range), mid);
-        debug_assert!(res.is_none());
+        if let Some(preg) = preg {
+            let res = self.ctx.pregs[preg.index()]
+                .allocations
+                .btree
+                .insert(LiveRangeKey::from_range(&range), mid);
+            debug_assert!(res.is_none());
+        }
     }
 }
 

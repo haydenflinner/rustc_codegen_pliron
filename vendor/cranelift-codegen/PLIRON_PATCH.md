@@ -4555,7 +4555,8 @@ entries and is not in this bug class.
     hashing is seeded by addresses; it has read 0.96x..1.11x for one
     binary today).
 184. No alignment pad in a function that only tail-calls
-    (`PLIRON_X64_TAILLEAF=1`, x86-64, opt-in, 2026-12-14;
+    (`PLIRON_X64_TAILLEAF`, x86-64, default on for an x86-64 build that
+    does not target Windows since 2026-12-15, `=0` off;
     `src/isa/x64/abi.rs` `compute_frame_layout`, `pliron_x64_tailleaf`).
     Without a frame pointer (`PLIRON_OMIT_FP`) a function that calls carries
     the 8 bytes that make `%rsp` 16-aligned at its call sites; the pad was
@@ -4620,7 +4621,8 @@ entries and is not in this bug class.
     the plain tree and no other.
 
 185. The address of an access through `select c, 0, p` is `p`
-    (`PLIRON_NULLSEL=1`, x86-64 compile path, opt-in, 2026-12-14;
+    (`PLIRON_NULLSEL`, x86-64 compile path, default on for an x86-64 build
+    since 2026-12-14, `=0` off;
     `src/context.rs` `null_select_addr`, called from `optimize` ahead of
     the compile-path egraph). A `notrap` load or store says it cannot
     fault; address 0 plus an offset inside the first page is never mapped;
@@ -4675,7 +4677,8 @@ entries and is not in this bug class.
     failures of the plain tree and no other.
 
 186. The shrink-wrap region returns its own copy of the `sret` pointer
-    (`PLIRON_SW_SRET=1`, x86-64, opt-in, 2026-12-14; `src/context.rs`
+    (`PLIRON_SW_SRET`, x86-64, default on for an x86-64 build since
+    2026-12-14, `=0` off; `src/context.rs`
     `shrink_split`, `src/machinst/lower.rs` `gen_return`,
     `src/machinst/vcode.rs` `PLIRON_SPLIT_SRET`). x86-64 hands the
     struct-return pointer back in `%rax`. `Lower` took the register of the
@@ -4714,3 +4717,16 @@ entries and is not in this bug class.
     the knob, none with it; the calling side still pushes). Linux gate
     with the three knobs of #184..#186 set: the five failures of the
     plain tree and no other.
+
+    The default flips of #184..#186, checked. #185 and #186 read
+    `pliron_x64_knob`; #184's default is an x86-64 build that does not
+    target Windows (`PLIRON_TARGET_WINDOWS`, set by `Context::optimize`)
+    since its Windows table did not resolve a win. Linux: the default
+    build of the eight-program
+    appbench with `PLIRON_X64_TAILLEAF=0` is syn_parse 1.0664x -> 1.0495x,
+    toml_roundtrip 1.1094x -> 1.1091x, regex_search 1.0351x -> 1.0334x
+    exact instructions against LLVM, the other four fixed-count workloads
+    equal, 8/8 results equal to LLVM's; with `PLIRON_NULLSEL=0` as well it
+    is byte-identical to the opt-in `PLIRON_SW_SRET=1` build, and with
+    all three `=0` to the build before #184. Gate on the flipped tree: the
+    five failures of the plain tree and no other.

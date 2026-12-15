@@ -128,6 +128,9 @@ std::thread_local! {
     /// PLIRON: shrink-wrapping is off for the function this thread is
     /// compiling (`PLIRON_SHRINKWRAP_FNS`, set by `Context::shrink_split`).
     pub(crate) static PLIRON_SW_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// PLIRON: the function this thread is compiling is for a Windows target
+    /// (set by `Context::optimize`; the default of `PLIRON_X64_TAILLEAF`).
+    pub(crate) static PLIRON_TARGET_WINDOWS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     /// PLIRON (`PLIRON_SW_SRET`): the split block's copy of the struct-return
     /// parameter and the blocks it dominates, for the function this thread
     /// is compiling. A `return` in one of them hands back the copy
