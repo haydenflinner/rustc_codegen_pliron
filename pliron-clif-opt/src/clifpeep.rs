@@ -11733,8 +11733,8 @@ fn iconst128_sweep(func: &mut Function) -> usize {
     n
 }
 
-pub fn iconst128(func: &mut Function, reap: bool, x64: bool) -> usize {
-    let mut n = iconst128_sweep(func);
+pub fn iconst128(func: &mut Function, reap: bool, x64: bool, i128: bool) -> usize {
+    let mut n = if i128 { iconst128_sweep(func) } else { 0 };
     // `post_sweep` is three whole-function walks; with no mutation
     // since entry they can only re-scan already-clean IR. `reap` is the
     // pipeline's "edits since last reap" bit; our own i128 rewrites
@@ -11744,8 +11744,10 @@ pub fn iconst128(func: &mut Function, reap: bool, x64: bool) -> usize {
         n += m;
         // `post_sweep`'s folds materialize constants of widened types
         // (`icmpred`, `bandk`) — the i128 sweep must stay literally
-        // last, or a fresh `iconst.i128` escapes to isel.
-        if m > 0 {
+        // last, or a fresh `iconst.i128` escapes to isel. The widened
+        // types come from existing operands, so `i128 == false` proves
+        // none was minted.
+        if m > 0 && i128 {
             n += iconst128_sweep(func);
         }
     }
@@ -15470,7 +15472,7 @@ mod tests {
         let out = cur.ins().uextend(types::I64, c);
         cur.ins().return_(&[out]);
 
-        iconst128(&mut func, true, false);
+        iconst128(&mut func, true, false, true);
         assert!(
             !func.display().to_string().contains("iconst.i128"),
             "post_sweep minted an unlegalized iconst.i128:\n{}",
@@ -15501,7 +15503,7 @@ mod tests {
         let lo = cur.ins().ireduce(types::I64, z);
         cur.ins().return_(&[lo]);
 
-        iconst128(&mut func, true, false);
+        iconst128(&mut func, true, false, true);
         assert!(
             !func.display().to_string().contains("iconst.i128"),
             "post_sweep minted an unlegalized iconst.i128:\n{}",
@@ -15535,7 +15537,7 @@ mod tests {
         let s = cur.ins().select(c, one, zero);
         cur.ins().return_(&[s]);
 
-        let n = iconst128(&mut func, true, false);
+        let n = iconst128(&mut func, true, false, true);
         assert!(n > 0, "expected the select fold to fire:\n{}", func.display());
         // The i8 result must not alias to the i64 condition.
         dem64_verify(&func, "post_sweep wide-cond select");

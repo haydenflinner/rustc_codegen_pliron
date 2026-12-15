@@ -29,7 +29,7 @@ fn sweep(clif: &str) -> Function {
     unsafe { std::env::set_var("PLIRON_X64_IMULEA", "1") };
     let mut f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
     // `iconst128` drives `post_sweep` where `mulea_sweep` lives.
-    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true);
+    pliron_clif_opt::clifpeep::iconst128(&mut f, true, true, true);
     f
 }
 

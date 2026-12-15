@@ -473,6 +473,16 @@ pub mod shape {
     /// `edgespec`'s `deadbits` zeroes demandless uses of any param,
     /// entry args included.
     pub const EPARAM: u32 = 1 << 16;
+    /// An `i128`-typed value exists (inst result or block param) — the
+    /// wide-integer sweeps (`wide128`/`wide128b`, `wide_minmax`,
+    /// `i128id`) and `iconst128`'s `iconst.i128` legality sweep only
+    /// act on them. Deliberately not in `CREATED`: ordinary rewrite
+    /// passes can't mint an i128 type out of nothing — the steps that
+    /// can (`vecslot`'s 16-byte const-load fold, `carrychain`, and the
+    /// `loopversion`/`bcheck` wide guards) stamp it via `note_i128_mint`.
+    /// Not in `ALL` either: it scans `dfg.values()` separately so the
+    /// early-exit still fires on i128-free functions.
+    pub const I128: u32 = 1 << 17;
 
     /// Bits an ordinary mutating step may introduce where none existed:
     /// edge shape (const-branch folds create `jump`s, block clones and
@@ -507,6 +517,29 @@ pub mod shape {
         | EPARAM;
 }
 
+/// An `i128`-typed value exists (inst result or block param) — the
+/// necessary condition for the wide-integer sweeps and `iconst.i128`
+/// legality.
+pub(crate) fn has_i128(func: &Function) -> bool {
+    func.dfg
+        .values()
+        .any(|v| func.dfg.value_type(v) == cranelift_codegen::ir::types::I128)
+}
+
+/// `shape::I128` after a step that *can* mint an i128 value
+/// (`vecslot`'s 16-byte const-load fold, `carrychain`, the
+/// `loopversion`/`bcheck` wide guards) actually fired. `creates`
+/// can't express this — `bump` unions it on every run, fired or not —
+/// so the rescan pays `O(values)` only when the mint possibly ran.
+fn note_i128_mint(p: &Pipe, an: &mut Analysis, fired: bool) {
+    if fired
+        && an.fshape.is_some_and(|s| s & shape::I128 == 0)
+        && has_i128(&p.clctx.func)
+    {
+        an.stamp_shape(shape::I128);
+    }
+}
+
 /// Computes the `shape` bits in one pass over the function.
 pub(crate) fn shape_of(func: &Function) -> u32 {
     use cranelift_codegen::ir::Opcode as Op;
@@ -520,6 +553,12 @@ pub(crate) fn shape_of(func: &Function) -> u32 {
     let entry = func.layout.entry_block();
     if entry.is_some_and(|e| func.dfg.num_block_params(e) > 0) {
         bits |= shape::EPARAM;
+    }
+    // Dense type scan — outside the block walk below so `shape::ALL`'s
+    // early exit still fires on i128-free functions (the bit never
+    // clears; a detached i128 value over-reports, which is safe).
+    if has_i128(func) {
+        bits |= shape::I128;
     }
     // Layout-order index per block for the back-edge test — dense by
     // block index, not hashed.
@@ -1083,6 +1122,19 @@ impl Analysis {
             }
         }
     }
+
+    /// A mutating step discovered it introduced `mask` shape bits the
+    /// function lacked — stamp them into the cached superset. `None` is
+    /// left alone: the next `shape_bits` rescans and sees the new shape
+    /// anyway. The precise alternative to listing the bit in `creates`,
+    /// which `bump` unions in on *every* run (fired or not) — for rare
+    /// mints like `shape::I128` that would poison the gate on every
+    /// function, not just the ones where the mint path ran.
+    pub fn stamp_shape(&mut self, mask: u32) {
+        if let Some(s) = &mut self.fshape {
+            *s |= mask;
+        }
+    }
 }
 
 // r[impl clif.step]
@@ -1140,9 +1192,15 @@ impl Step {
         self
     }
     /// The step may materialize inst kinds the function never had —
-    /// every shape bit becomes possibly-present after it mutates.
+    /// every shape bit becomes possibly-present after it mutates. All
+    /// but `shape::I128`: minting an *i128-typed* value needs an
+    /// explicit wide emission (`iconcat`, `uextend.i128`, …) that the
+    /// generic "new inst kind" steps never do — the audit's minters
+    /// (`vecslot`, `carrychain`, `loopversion`/`bcheck` wide guards)
+    /// stamp it precisely through `note_i128_mint`. Blanket-setting it
+    /// would poison the gate on every mutating run.
     const fn creates_all(mut self) -> Step {
-        self.creates = u32::MAX;
+        self.creates = u32::MAX & !shape::I128;
         self
     }
 }
@@ -2664,13 +2722,15 @@ fn s_stepcmp(p: &mut Pipe, _an: &mut Analysis) -> usize {
     clifpeep::stepcmp(&mut p.clctx.func)
 }
 
-fn s_carrychain(p: &mut Pipe, _an: &mut Analysis) -> usize {
+fn s_carrychain(p: &mut Pipe, an: &mut Analysis) -> usize {
     // i128 on wasm legalizes to pairs of i64 ops — strictly worse than
     // the select the chain replaces.
     if p.target.is_wasm() {
         return 0;
     }
-    clifpeep::carrychain(&mut p.clctx.func)
+    let k = clifpeep::carrychain(&mut p.clctx.func);
+    note_i128_mint(p, an, k > 0);
+    k
 }
 
 fn s_mulcarry(p: &mut Pipe, _an: &mut Analysis) -> usize {
@@ -3284,6 +3344,7 @@ fn s_loopversion(p: &mut Pipe, an: &mut Analysis) -> usize {
         &p.target,
         p.fname,
     );
+    note_i128_mint(p, an, k > 0);
     if k > 0 && p.dump {
         p.dump("loopversion");
     }
@@ -3329,6 +3390,7 @@ fn s_unswitch(p: &mut Pipe, an: &mut Analysis) -> usize {
 // bounds branches, so it's vectorizable where the checked loop isn't.
 fn s_bcheck(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = bcheck::run(&mut p.clctx.func, an, p.fname, p.has_eh);
+    note_i128_mint(p, an, k > 0);
     p.dump("bcheck");
     k
 }
@@ -4596,8 +4658,9 @@ fn s_memspec(p: &mut Pipe, an: &mut Analysis) -> usize {
 // loads read back (rustc's `Simd` const materialization, e.g.
 // hashbrown's `u8x8` special-byte checks in `reserve_rehash`) fold
 // to `iconst`+`bitcast`, and the lane stores go dead.
-fn s_vecslot(p: &mut Pipe, _an: &mut Analysis) -> usize {
+fn s_vecslot(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = clifpeep::vecslot(&mut p.clctx.func);
+    note_i128_mint(p, an, k > 0);
     if k > 0 && p.dump {
         p.dump("vecslot");
     }
@@ -5788,7 +5851,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             shape: 0,
             any: 0,
             // `memcpy`/`memset` folding emits libcalls — CALL can appear.
-            creates: u32::MAX,
+            creates: u32::MAX & !shape::I128,
             gate: Gate::Flag(FlagId::Peep),
             run: s_clifpeep,
             site: std::sync::OnceLock::new(),
@@ -5829,8 +5892,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         .needs(shape::MEM)
         .creates_all(),
         cstep("dse", "dse", Gate::Flag(FlagId::Dse), s_dse).needs(shape::STORE),
-        step("i128id", "i128id", Gate::OptIn("PLIRON_I128ID"), s_i128id),
-        step("wide128", "wide128", Gate::Env("PLIRON_WIDE128"), s_wide128),
+        step("i128id", "i128id", Gate::OptIn("PLIRON_I128ID"), s_i128id).needs(shape::I128),
+        step("wide128", "wide128", Gate::Env("PLIRON_WIDE128"), s_wide128).needs(shape::I128),
         step(
             "clif_constload",
             "clif_constload",
@@ -5849,7 +5912,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             any: 0,
             // Rewrite-by-reconstruction can emit inst kinds the input
             // lacked.
-            creates: u32::MAX,
+            creates: u32::MAX & !shape::I128,
             gate: Gate::Env("PLIRON_EGRAPH"),
             run: s_egraph,
             site: std::sync::OnceLock::new(),
@@ -5868,7 +5931,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             cached: true,
             shape: shape::LOOPS,
             any: 0,
-            creates: u32::MAX,
+            creates: u32::MAX & !shape::I128,
             gate: Gate::All(&[JT, Gate::Env("PLIRON_UNROLL"), Gate::OptIn("PLIRON_UNROLL2")]),
             run: s_unroll2,
             site: std::sync::OnceLock::new(),
@@ -6086,7 +6149,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             verify: false,
             mutates: true,
             cached: false,
-            shape: 0,
+            shape: shape::I128,
             any: 0,
             creates: shape::CREATED,
             gate: Gate::Always,
@@ -6664,7 +6727,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("vrp2", "vrp", Gate::OptIn("PLIRON_VRP2"), s_vrp2),
         // Again once the late steps made loop-carried shift amounts
         // (foldhash's `sponge_len`) constant.
-        step("wide128b", "wide128", Gate::Env("PLIRON_WIDE128"), s_wide128),
+        step("wide128b", "wide128", Gate::Env("PLIRON_WIDE128"), s_wide128).needs(shape::I128),
         // `PLIRON_MERGETHREAD2=1`: merges whose branch the edges'
         // constants decide through the body, once the late steps made those
         // constants (foldhash's `sponge_len` joins after `wide128b`).
@@ -6695,7 +6758,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             cached: true,
             shape: 0,
             any: 0,
-            creates: u32::MAX,
+            creates: u32::MAX & !shape::I128,
             gate: Gate::Env("PLIRON_EGRAPH2"),
             run: s_egraph,
             site: std::sync::OnceLock::new(),
@@ -6750,7 +6813,13 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
                 // 100k+ inst functions (only the `iconst128_sweep` lowering runs).
                 let reap = p.since_reap && p.clctx.func.dfg.num_insts() <= giant_max();
                 p.since_reap = false;
-                clifpeep::iconst128(&mut p.clctx.func, reap, p.target.is_x64())
+                // No i128-typed value means no `iconst.i128` (and
+                // `post_sweep`'s widened folds can't mint one — their
+                // `iconst(ty)` emissions take `ty` from an existing
+                // value): a fresh type scan gates the legality sweep
+                // exactly, without trusting `creates` bookkeeping.
+                let i128 = has_i128(&p.clctx.func);
+                clifpeep::iconst128(&mut p.clctx.func, reap, p.target.is_x64(), i128)
             },
             site: std::sync::OnceLock::new(),
         },
