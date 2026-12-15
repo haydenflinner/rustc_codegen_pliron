@@ -45,6 +45,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::entity::EntityRef as _;
@@ -79,11 +80,84 @@ struct Opts {
     vcode_out: Option<PathBuf>,
 }
 
+/// `PLIRON_ALLOCSTATS=1`: count allocations bucketed by the pipeline
+/// site each step registers through `pliron_cfg::alloc_site`, printed
+/// after a `bench` rep. Site 0 is everything outside a marked step
+/// (parse/load, run_steps glue — clif-check replays CLIF only, so
+/// rustc-side lowering is not covered). Vector growth lands in
+/// `realloc`/`alloc_zeroed`, so those count the new size at the site.
+struct CountAlloc;
+const ALLOC_SITES_MAX: usize = 8192;
+static ALLOC_CNT: [AtomicU64; ALLOC_SITES_MAX] =
+    [const { AtomicU64::new(0) }; ALLOC_SITES_MAX];
+static ALLOC_BYTES: [AtomicU64; ALLOC_SITES_MAX] =
+    [const { AtomicU64::new(0) }; ALLOC_SITES_MAX];
+static ALLOC_STATS_ON: AtomicBool = AtomicBool::new(false);
+
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: CountAlloc = CountAlloc;
+
+unsafe impl std::alloc::GlobalAlloc for CountAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if ALLOC_STATS_ON.load(Ordering::Relaxed) {
+            let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
+            ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES[s].fetch_add(l.size() as u64, Ordering::Relaxed);
+        }
+        unsafe { std::alloc::GlobalAlloc::alloc(&mimalloc::MiMalloc, l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::GlobalAlloc::dealloc(&mimalloc::MiMalloc, p, l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if ALLOC_STATS_ON.load(Ordering::Relaxed) {
+            let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
+            ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES[s].fetch_add(l.size() as u64, Ordering::Relaxed);
+        }
+        unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&mimalloc::MiMalloc, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        if ALLOC_STATS_ON.load(Ordering::Relaxed) {
+            let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
+            ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES[s].fetch_add(n as u64, Ordering::Relaxed);
+        }
+        unsafe { std::alloc::GlobalAlloc::realloc(&mimalloc::MiMalloc, p, l, n) }
+    }
+}
+
+fn alloc_stats_dump() {
+    if !ALLOC_STATS_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let names = pliron_cfg::alloc_site_names();
+    let mut rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(names.len() + 1);
+    for (i, &n) in names.iter().enumerate() {
+        rows.push((
+            n,
+            ALLOC_CNT[i + 1].load(Ordering::Relaxed),
+            ALLOC_BYTES[i + 1].load(Ordering::Relaxed),
+        ));
+    }
+    rows.push((
+        "(outside-steps)",
+        ALLOC_CNT[0].load(Ordering::Relaxed),
+        ALLOC_BYTES[0].load(Ordering::Relaxed),
+    ));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+    eprintln!("allocstats: {:>12} {:>12}  site", "bytes", "blocks");
+    for (n, c, b) in &rows {
+        eprintln!("  {b:>12} {c:>12}  {n}");
+    }
+}
 
 // r[impl clif.check]
 fn main() -> ExitCode {
+    ALLOC_STATS_ON.store(
+        pliron_cfg::env_is("PLIRON_ALLOCSTATS", "1"),
+        Ordering::Relaxed,
+    );
     // `PLIRON_TRACE=<env-filter>` (e.g. `pliron::jumpthread=info`) —
     // pass-internal `tracing` prof timers stay silent without a
     // subscriber.
@@ -658,6 +732,7 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
                 );
             }
         }
+        alloc_stats_dump();
     }
     true
 }

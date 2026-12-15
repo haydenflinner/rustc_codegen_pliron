@@ -5215,10 +5215,10 @@ pub fn webmerge_ctx(
     let wide = crate::pass_enabled("PLIRON_WM_WIDE");
     // One edge-fact scan feeds both the web normal forms and the
     // canonical-class proots — nothing mutates between them.
-    let facts = crate::proots::facts_cfg(func, cfg);
-    let nf = crate::proots::web_nf_facts(func, &facts);
+    let facts = pliron_cfg::asite!("wm::facts", || crate::proots::facts_cfg(func, cfg));
+    let nf = pliron_cfg::asite!("wm::nf", || crate::proots::web_nf_facts(func, &facts));
     let t2 = wmprof.then(std::time::Instant::now);
-    let canon = crate::proots::canon_map_facts(&facts);
+    let canon = pliron_cfg::asite!("wm::canon", || crate::proots::canon_map_facts(&facts));
     let t3 = wmprof.then(std::time::Instant::now);
     if let (Some(t0), Some(t2), Some(t3)) = (t0, t2, t3) {
         if pliron_cfg::tracing_on() {
@@ -5269,13 +5269,21 @@ pub fn webmerge_ctx(
     let mut skc = Mat { stride: 0, v: Vec::new() };
     let mut pk = Mat { stride: 0, v: Vec::new() };
     let mut args_buf: Vec<BlockArg> = Vec::new();
+    // Per-block / per-slot scratch reused across the loop — every
+    // buffer is cleared at the point the block's processing would have
+    // created it fresh, so contents never leak between blocks or slots.
+    let mut ps: Vec<Value> = Vec::new();
+    let mut rels: Vec<(Key, FxHashSet<usize>, FxHashSet<usize>)> = vec![];
+    let mut candset: FxHashSet<usize> = FxHashSet::default();
+    let _g_scan = pliron_cfg::asite_guard!("wm::scan");
     for (&b, es) in edges.iter() {
         let tb0 = wmprof.then(std::time::Instant::now);
         if dirty.is_some_and(|d| !d.contains(&b)) {
             tpre_sum += el(tb0);
             continue;
         }
-        let ps = func.dfg.block_params(b).to_vec();
+        ps.clear();
+        ps.extend_from_slice(func.dfg.block_params(b));
         if ps.is_empty() {
             tpre_sum += el(tb0);
             continue;
@@ -5443,7 +5451,9 @@ pub fn webmerge_ctx(
         let skc = &skc;
         let skey_of = |e: usize, ix: usize| -> &Key {
             skc[e][ix].get_or_init(|| match (eargs[e][ix], okey[e][ix]) {
-                (Some(v), _) => crate::proots::key_of(func, &nf, &canon, &mut memo.borrow_mut(), v),
+                (Some(v), _) => pliron_cfg::asite!("wm::skey", || {
+                    crate::proots::key_of(func, &nf, &canon, &mut memo.borrow_mut(), v)
+                }),
                 (None, Some(o)) => Key::O(o),
                 (None, None) => unreachable!("non-value arg carries an O payload"),
             })
@@ -5481,26 +5491,28 @@ pub fn webmerge_ctx(
                 pkcells.set(pkcells.get() + 1);
                 let mut hm = hmemo.borrow_mut();
                 let slotk = |j: usize| -> &Key { skey_of(e, j) };
-                let k = crate::proots::paramize(
-                    skey_of(e, i),
-                    ps.len(),
-                    &slotk,
-                    &ps,
-                    i,
-                    &hmaps.get_or_init(|| {
-                        svh.rows()
-                            .map(|row| {
-                                let mut m = FxHashMap::default();
-                                for (i, &h) in row.iter().enumerate() {
-                                    m.entry(h).or_insert(i as u32);
-                                }
-                                m
-                            })
-                            .collect()
-                    })[e],
-                    &vmap,
-                    &mut hm,
-                );
+                let k = pliron_cfg::asite!("wm::paramz", || {
+                    crate::proots::paramize(
+                        skey_of(e, i),
+                        ps.len(),
+                        &slotk,
+                        &ps,
+                        i,
+                        &hmaps.get_or_init(|| {
+                            svh.rows()
+                                .map(|row| {
+                                    let mut m = FxHashMap::default();
+                                    for (i, &h) in row.iter().enumerate() {
+                                        m.entry(h).or_insert(i as u32);
+                                    }
+                                    m
+                                })
+                                .collect()
+                        })[e],
+                        &vmap,
+                        &mut hm,
+                    )
+                });
                 let h = crate::proots::khash_m(&k, &mut hm);
                 (k, h)
             })
@@ -5797,7 +5809,7 @@ pub fn webmerge_ctx(
             // without `arg_j` being textually `isub`-shaped, so `defers`
             // can't re-derive them from `kj` alone.
             let khash = |k: &Key| crate::proots::khash_m(k, &mut hmemo.borrow_mut());
-            let mut rels: Vec<(Key, FxHashSet<usize>, FxHashSet<usize>)> = vec![];
+            rels.clear();
             if ok
                 && let Some(se) = seed
                 && has_p(kjs[se])
@@ -5868,12 +5880,14 @@ pub fn webmerge_ctx(
                             && crate::proots::within(kj, REL_KEY_CAP)
                         {
                             let mut hm = hmemo.borrow_mut();
-                            crate::proots::key_sub_h(ki, kj, ty, 8, &mut hm)
-                                .map(|d| mk(i, Opcode::Isub, d))
-                                .or_else(|| {
-                                    crate::proots::key_sub_h(kj, ki, ty, 8, &mut hm)
-                                        .map(|d| mk(i, Opcode::Iadd, d))
-                                })
+                            pliron_cfg::asite!("wm::keysub", || {
+                                crate::proots::key_sub_h(ki, kj, ty, 8, &mut hm)
+                                    .map(|d| mk(i, Opcode::Isub, d))
+                                    .or_else(|| {
+                                        crate::proots::key_sub_h(kj, ki, ty, 8, &mut hm)
+                                            .map(|d| mk(i, Opcode::Iadd, d))
+                                    })
+                            })
                         } else {
                             None
                         };
@@ -5906,17 +5920,19 @@ pub fn webmerge_ctx(
                         return None;
                     }
                     dfuel.set(dfuel.get() - 1);
-                    match crate::indvars::diff_b(
-                        func,
-                        &cfg,
-                        ps[i],
-                        ps[ix],
-                        ai,
-                        aj,
-                        8,
-                        &mut *dbmemo.borrow_mut(),
-                        wm_rel && pliron_cfg::tracing_on(),
-                    ) {
+                    match pliron_cfg::asite!("wm::diffb", || {
+                        crate::indvars::diff_b(
+                            func,
+                            &cfg,
+                            ps[i],
+                            ps[ix],
+                            ai,
+                            aj,
+                            8,
+                            &mut *dbmemo.borrow_mut(),
+                            wm_rel && pliron_cfg::tracing_on(),
+                        )
+                    }) {
                         Some(crate::indvars::Diff::Lit(bv)) => {
                             // A bound that is itself a param of `b`
                             // was read at the edge source — `Q(k)`,
@@ -5944,6 +5960,7 @@ pub fn webmerge_ctx(
                     Some(e0) => e0,
                     None => continue,
                 };
+                let _g_sh = pliron_cfg::asite_guard!("wm::subhash");
                 let (submap, subsets, zeros) = edge_submap.entry(e0).or_insert_with(|| {
                     let mut submap: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
                     let mut subsets: Vec<FxHashSet<u64>> = Vec::with_capacity(ps.len());
@@ -5967,7 +5984,8 @@ pub fn webmerge_ctx(
                     }
                     (submap, subsets, zeros)
                 });
-                let mut candset: FxHashSet<usize> = zeros.iter().copied().collect();
+                candset.clear();
+                candset.extend(zeros.iter().copied());
                 for &h in &subsets[ix] {
                     if let Some(v) = submap.get(&h) {
                         candset.extend(v.iter().copied());
@@ -6038,7 +6056,7 @@ pub fn webmerge_ctx(
                     }
                 }
             }
-            for (rk, pr, hd) in rels {
+            for (rk, pr, hd) in rels.drain(..) {
                 let hold = has_p(&rk) && (0..es.len()).all(|e| defers(e, &rk, khash(&rk), &pr, &hd));
                 if wm_rel {
                     if pliron_cfg::tracing_on() {

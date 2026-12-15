@@ -23,7 +23,10 @@ use cranelift_codegen::ir::{
     Opcode, ProgramPoint, Type, Value, ValueDef,
 };
 use crate::vmap::VMap;
+use cranelift_codegen::entity::EntityRef;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+use pliron_cfg::asite;
 
 const MAX_BODY: usize = 12;
 
@@ -4736,10 +4739,14 @@ fn dominated_conds(
 /// pairs per round, some sharing `v`, so the walk runs once per distinct
 /// `v` and membership answers the rest. `Overflow` = the walk hit its
 /// budget (or a revisit) — the conservative "may read" marker, so a
-/// failed cone is never re-walked.
+/// failed cone is never re-walked. `Full(lo, hi)` records the cone's
+/// member slice in `TrivpInc::cone_sc.member_flat` — member lists must
+/// outlive later walks (a later epoch overwrites `marks`), so they get
+/// their own append-only storage rather than sharing `marks`.
+#[derive(Clone, Copy)]
 enum Cone {
     Overflow,
-    Full(FxHashSet<Value>),
+    Full(u32, u32),
 }
 
 /// Tarjan over the *pred* relation — SCC partitions are symmetric under
@@ -4801,18 +4808,59 @@ fn scc_ids(func: &Function, cfg: &ControlFlowGraph) -> SecondaryMap<Block, u32> 
     comp
 }
 
-fn reads_param_cone(func: &Function, cfg: &ControlFlowGraph, v: Value, cone: &mut Cone) {
-    if !matches!(cone, Cone::Overflow) {
-        return;
+/// Walk scratch shared across every `reads_param_cone` call and across
+/// `run`'s fixpoint rounds: `marks[w] == epoch` is only the *current*
+/// walk's dedup set — a later epoch overwrites it. Completed cones keep
+/// their members in `member_flat`, indexed by `Cone::Full(lo, hi)`, so
+/// memoized membership is exact forever (this used to be a fresh
+/// `FxHashSet` + `Vec` per walk — ~7GB/5k-fn corpus before).
+#[derive(Default)]
+pub(crate) struct ConeScratch {
+    marks: Vec<u32>,
+    stack: Vec<Value>,
+    member_flat: Vec<Value>,
+    epoch: u32,
+}
+
+/// `v`'s transitive operand cone (`cone(v)`): every value `v`'s result
+/// reads, chasing edge args through block params. `Cone::Full(lo, hi)`
+/// indexes members in `sc.member_flat`; `Cone::Overflow` answers "may
+/// read" to every query (revisit or >256 members — conservative).
+fn reads_param_cone(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    v: Value,
+    sc: &mut ConeScratch,
+) -> Cone {
+    // Epoch wrap is far beyond reach (one epoch per computed cone), but
+    // a zeroed table re-validates every mark cheaply if it ever did.
+    if sc.epoch == u32::MAX {
+        sc.marks.iter_mut().for_each(|m| *m = 0);
+        sc.epoch = 0;
     }
-    let mut seen: FxHashSet<Value> = FxHashSet::default();
-    let mut stack = vec![func.dfg.resolve_aliases(v)];
-    while let Some(w) = stack.pop() {
-        if !seen.insert(w) || seen.len() > 256 {
-            return;
+    sc.epoch += 1;
+    let e = sc.epoch;
+    let n = func.dfg.num_values();
+    if sc.marks.len() < n {
+        sc.marks.resize(n, 0);
+    }
+    sc.stack.clear();
+    sc.stack.push(func.dfg.resolve_aliases(v));
+    let lo = sc.member_flat.len() as u32;
+    while let Some(w) = sc.stack.pop() {
+        let wi = w.index();
+        if wi >= sc.marks.len() || sc.marks[wi] == e {
+            sc.member_flat.truncate(lo as usize);
+            return Cone::Overflow;
+        }
+        sc.marks[wi] = e;
+        sc.member_flat.push(w);
+        if sc.member_flat.len() - lo as usize > 256 {
+            sc.member_flat.truncate(lo as usize);
+            return Cone::Overflow;
         }
         match func.dfg.value_def(w) {
-            ValueDef::Result(i, _) => stack.extend(
+            ValueDef::Result(i, _) => sc.stack.extend(
                 func.dfg
                     .inst_args(i)
                     .iter()
@@ -4826,12 +4874,13 @@ fn reads_param_cone(func: &Function, cfg: &ControlFlowGraph, v: Value, cone: &mu
                         &func.dfg.exception_tables,
                     ) {
                         if bc.block(&func.dfg.value_lists) == b {
-                            stack.extend(bc.args(&func.dfg.value_lists).filter_map(|a| {
-                                match a {
-                                    BlockArg::Value(av) => Some(func.dfg.resolve_aliases(av)),
-                                    _ => None,
-                                }
-                            }));
+                            sc.stack
+                                .extend(bc.args(&func.dfg.value_lists).filter_map(|a| {
+                                    match a {
+                                        BlockArg::Value(av) => Some(func.dfg.resolve_aliases(av)),
+                                        _ => None,
+                                    }
+                                }));
                         }
                     }
                 }
@@ -4839,7 +4888,7 @@ fn reads_param_cone(func: &Function, cfg: &ControlFlowGraph, v: Value, cone: &mu
             _ => {}
         }
     }
-    *cone = Cone::Full(seen);
+    Cone::Full(lo, sc.member_flat.len() as u32)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -4877,6 +4926,12 @@ pub(crate) struct TrivpInc {
     /// Blocks whose in-edges or params changed since their fold — they
     /// refold, but unchanged slots keep their `Chk*` verdicts.
     dirty: FxHashSet<Block>,
+    /// `reads_param_cone` walk state — `Cone::Full(epoch)` queries read
+    /// `marks`. Reused across rounds and across cones.
+    cone_sc: ConeScratch,
+    /// Carrier → its operand cone, memoized for the call. Cleared per
+    /// call: a round's param/edge rewrites change what a cone contains.
+    cones: FxHashMap<Value, Cone>,
 }
 
 impl TrivpInc {
@@ -4940,7 +4995,13 @@ fn remove_trivial_params_inc(
     dt: &DominatorTree,
     inc: &mut TrivpInc,
 ) -> Vec<(Value, Value)> {
-    let TrivpInc { inc, dirty } = inc;
+    let TrivpInc {
+        inc,
+        dirty,
+        cone_sc,
+        cones,
+    } = inc;
+    cones.clear();
     let entry = func.layout.entry_block();
     let prof = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::jumpthread", tracing::Level::INFO);
@@ -4962,7 +5023,7 @@ fn remove_trivial_params_inc(
         if Some(s) == entry || (!is_dirty && inc.contains_key(&s)) {
             continue;
         }
-        let st = trivp_fold(func, cfg, s, params);
+        let st = asite!("jt::trivp::fold", || trivp_fold(func, cfg, s, params));
         n_scan += 1;
         if let Some(old) = inc.get_mut(&s) {
             // Reconcile: `Chk*` verdicts ride out the refold when the
@@ -5000,9 +5061,9 @@ fn remove_trivial_params_inc(
     // live param; pinning the slot `Many` keeps the entry instead of
     // rescans re-recording the same dead carrier every round.
     let mut kill: Vec<(Block, usize)> = Vec::new();
-    // `v`'s operand cone per distinct carrier — `Overflow` entries
-    // answer "may read" to every query.
-    let mut cones: FxHashMap<Value, Cone> = FxHashMap::default();
+    // `v`'s operand cone per distinct carrier (`cones` lives in
+    // `TrivpInc`, cleared above) — `Overflow` entries answer "may read"
+    // to every query.
     // `p ∈ cone(v)` needs `b` to reach `d = def_block(v)` through the
     // param-feed chain; with `d` dominating `b` that's exactly "same
     // SCC". Outside it the reads check is a free "no" — computed lazily
@@ -5012,6 +5073,11 @@ fn remove_trivial_params_inc(
     // afterwards (`true` = def/dom reject → `ChkD`, `false` = reads_param
     // reject → `ChkR`) so quiet rounds skip or cheapen re-evaluation.
     let mut mark: Vec<(Block, usize, Value, bool)> = Vec::new();
+    let cand_site = {
+        static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *S.get_or_init(|| pliron_cfg::alloc_site_register("jt::trivp::cand"))
+    };
+    let aprev = pliron_cfg::alloc_site_set(cand_site);
     for (&b, st) in inc.iter() {
         if Some(b) == entry {
             continue;
@@ -5059,15 +5125,22 @@ fn remove_trivial_params_inc(
                     n_one += 1;
                     match def_block(func, v) {
                         Some(d) if d != b && dt.try_dominates(d, b, &func.layout) => {
-                            let sm = scc.get_or_insert_with(|| scc_ids(func, cfg));
+                            let sm = asite!("jt::trivp::scc", || {
+                                scc.get_or_insert_with(|| scc_ids(func, cfg))
+                            });
                             // Different SCCs: `b` can't reach `d`, so `p` is
                             // provably outside `v`'s cone — no walk needed.
                             let reads = if sm[b] == sm[d] {
                                 n_rp += 1;
-                                let cone = cones.entry(v).or_insert(Cone::Overflow);
-                                reads_param_cone(func, cfg, v, cone);
+                                let cone = *cones.entry(v).or_insert_with(|| {
+                                    asite!("jt::trivp::cone", || {
+                                        reads_param_cone(func, cfg, v, cone_sc)
+                                    })
+                                });
                                 match cone {
-                                    Cone::Full(seen) => seen.contains(&ps[i]),
+                                    Cone::Full(lo, hi) => cone_sc.member_flat
+                                        [lo as usize..hi as usize]
+                                        .contains(&ps[i]),
                                     Cone::Overflow => true,
                                 }
                             } else {
@@ -5086,6 +5159,7 @@ fn remove_trivial_params_inc(
             }
         }
     }
+    pliron_cfg::alloc_site_set(aprev);
     if prof {
         tracing::info!(target: "pliron::jumpthread",
             "    trivp-fill {el_scan:?}({n_scan}) cand {:?}({n_one}/{n_rp} cones={} rm={} of {})",
@@ -5134,6 +5208,11 @@ fn remove_trivial_params_inc(
     if rm.is_empty() {
         return Vec::new();
     }
+    let rm_site = {
+        static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *S.get_or_init(|| pliron_cfg::alloc_site_register("jt::trivp::rm"))
+    };
+    let aprev = pliron_cfg::alloc_site_set(rm_site);
     let mut idx: FxHashMap<Block, Vec<usize>> = FxHashMap::default();
     for r in &rm {
         idx.entry(r.0).or_default().push(r.1);
@@ -5179,6 +5258,7 @@ fn remove_trivial_params_inc(
     for &b in idx.keys() {
         inc.remove(&b);
     }
+    pliron_cfg::alloc_site_set(aprev);
     aliases
 }
 
@@ -5535,10 +5615,12 @@ fn fnn<'a>(
         Some(nn) => nn,
         None => {
             let (c, _) = cd.get(func);
-            NonNull::with_sites(func, c, loads, derived, sites)
+            asite!("jt::nn", || NonNull::with_sites(
+                func, c, loads, derived, sites
+            ))
         }
     };
-    fold_null_tests(func, &nn, rnn)
+    asite!("jt::foldnn", || fold_null_tests(func, &nn, rnn))
 }
 
 /// Late null-test folds (`PLIRON_NULLFOLD2=0` disables; from `jtround`): the
@@ -5558,8 +5640,10 @@ pub fn fold_nulls_late(
         return 0;
     }
     let cfg = ControlFlowGraph::with_function(func);
-    let nn = NonNull::with_sites(func, &cfg, loads, derived, sites);
-    let k = fold_null_tests(func, &nn, None);
+    let nn = asite!("jt::nn", || {
+        NonNull::with_sites(func, &cfg, loads, derived, sites)
+    });
+    let k = asite!("jt::foldnn", || fold_null_tests(func, &nn, None));
     if k > 0 && fold_const_branches(func) > 0 {
         remove_unreachable_blocks(func);
     }
@@ -5604,10 +5688,12 @@ pub fn run_rnn(
     // inlined clone's entry param carries its callee's `nonnull` fact
     // (`PLIRON_INLINENN`), which must not move to the caller's value.
     if pliron_cfg::pass_enabled("PLIRON_INLINENN") {
-        fnn(func, loads, derived, sites, None, &mut cd, rnn);
+        asite!("jt::fnn0", || fnn(
+            func, loads, derived, sites, None, &mut cd, rnn
+        ));
     }
     if sh & shape::JUMP != 0 {
-        merge_chains(func, &mut cd);
+        asite!("jt::mergechains", || merge_chains(func, &mut cd));
     }
     if prof {
         if pliron_cfg::tracing_on() {
@@ -5690,7 +5776,9 @@ pub fn run_rnn(
             trivp_inc.dirty(trivp_dirty.drain());
             let v = {
                 let (c, d) = cd.get(func);
-                remove_trivial_params_inc(func, c, d, &mut trivp_inc)
+                asite!("jt::trivp", || {
+                    remove_trivial_params_inc(func, c, d, &mut trivp_inc)
+                })
             };
             // Removed params become aliases — an edge arg that named
             // one now resolves to its carrier, so kept `NonNull` proofs
@@ -5711,12 +5799,14 @@ pub fn run_rnn(
         if deadp && deadp_stale && sh & shape::BPARAM != 0 {
             let removed = {
                 let (c, _) = cd.get(func);
-                remove_dead_params_bl(func, c, Some(&mut trivp_dirty))
+                asite!("jt::deadp", || {
+                    remove_dead_params_bl(func, c, Some(&mut trivp_dirty))
+                })
             };
             dead_params += removed;
             deadp_stale = removed != 0;
             if removed != 0 {
-                remove_unused_notrap_loads(func);
+                asite!("jt::deadp", || remove_unused_notrap_loads(func));
                 changed = true;
             }
             check(func, "deadp");
@@ -5729,7 +5819,7 @@ pub fn run_rnn(
         }
         let dc = if domcond && sh & shape::CONDBR != 0 {
             let (c, d) = cd.get(func);
-            fold_dominated_conds_at(func, c, d)
+            asite!("jt::domcond", || fold_dominated_conds_at(func, c, d))
         } else {
             0
         };
@@ -5755,7 +5845,9 @@ pub fn run_rnn(
         // covers the prefix param/param-delete phases.
         let ic = if ifconv && sh & shape::CONDBR != 0 && (ic_dirty || changed || dc > 0) {
             ic_dirty = false;
-            crate::ifconv::run(func, derived, cd.as_mut(), ifconv_tables)
+            asite!("jt::ifconv", || {
+                crate::ifconv::run(func, derived, cd.as_mut(), ifconv_tables)
+            })
         } else {
             0
         };
@@ -5763,7 +5855,7 @@ pub fn run_rnn(
         if ic > 0 {
             changed = true;
             cd.stale();
-            remove_unreachable_blocks(func);
+            asite!("jt::unreach", || remove_unreachable_blocks(func));
             // The sweep's dead-pred removal can satisfy `edge_ok` for a
             // diamond ifconv's own fixpoint couldn't reach.
             ic_dirty = true;
@@ -5776,11 +5868,9 @@ pub fn run_rnn(
         check(func, "unreach");
         let bpn = if bypass_stale && sh & shape::MULTI != 0 {
             let mut ev = FxHashSet::default();
-            let k = bypass_forwarders(
-                func,
-                cd.as_ref(),
-                Some(&mut ev),
-            );
+            let k = asite!("jt::bypass", || {
+                bypass_forwarders(func, cd.as_ref(), Some(&mut ev))
+            });
             bypass_stale = k != 0;
             if let Some(ps) = &mut nn_params {
                 ps.retain(|&p| {
@@ -5814,21 +5904,27 @@ pub fn run_rnn(
             0
         } else {
             let (c, d) = cd.get(func);
-            let mut nn_opt = nn_params
-                .take()
-                .map(|ps| NonNull::from_params(loads, derived, ps));
-            let mut evict = FxHashSet::default();
-            let rn = round(
-                func,
-                loads,
-                derived,
-                sites,
-                &mut nn_opt,
-                domcond,
-                c,
-                d,
-                Some(&mut evict),
-            );
+            let (mut nn_opt, mut evict) = asite!("jt::round", || {
+                (
+                    nn_params
+                        .take()
+                        .map(|ps| NonNull::from_params(loads, derived, ps)),
+                    FxHashSet::default(),
+                )
+            });
+            let rn = asite!("jt::round", || {
+                round(
+                    func,
+                    loads,
+                    derived,
+                    sites,
+                    &mut nn_opt,
+                    domcond,
+                    c,
+                    d,
+                    Some(&mut evict),
+                )
+            });
             // `round`'s retargets handed each `evict` block a new or
             // rewritten in-edge — drop those params' stale proofs.
             nn_params = nn_opt.map(|n| n.params);
@@ -5861,7 +5957,9 @@ pub fn run_rnn(
         if n == 0 {
             // `fold_null_tests` on the converged function — a fresh
             // `NonNull` matches the proofs a rebuild would produce.
-            fnn_cur = Some(fnn(func, loads, derived, sites, None, &mut cd, rnn));
+            fnn_cur = Some(asite!("jt::fnn", || {
+                fnn(func, loads, derived, sites, None, &mut cd, rnn)
+            }));
             break;
         }
         // No refresh needed: the guarded bits can only shrink inside
@@ -5875,7 +5973,9 @@ pub fn run_rnn(
     }
     let fnn = match fnn_cur {
         Some(x) => x,
-        None => fnn(func, loads, derived, sites, None, &mut cd, rnn),
+        None => asite!("jt::fnn", || {
+            fnn(func, loads, derived, sites, None, &mut cd, rnn)
+        }),
     };
     if prof {
         if pliron_cfg::tracing_on() {

@@ -2963,6 +2963,7 @@ pub fn run_deref(
     // early loop rotates their shape. This rewrite only changes a compare
     // condition, so the memory dataflow below is unaffected.
     let _ = crate::clifpeep::canon_nonneg_iv_compares(func);
+    let _g_setup = pliron_cfg::asite_guard!("lf::setup");
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
@@ -3008,7 +3009,7 @@ pub fn run_deref(
     let pre_ms = crate::pass_enabled("PLIRON_MINROOT_PRE");
     let fwd_ms = crate::env_set("PLIRON_MINROOT_FWD");
     let bnd = if pre_ms || fwd_ms {
-        crate::proots::bounds(func, pf)
+        pliron_cfg::asite!("lf::bounds", || crate::proots::bounds(func, pf))
     } else {
         VMap::default()
     };
@@ -3035,7 +3036,7 @@ pub fn run_deref(
     });
     stop.extend(sstops.iter().copied());
     let pm = if pre_ms || fwd_ms {
-        pmroots(func, ps, &stop, &bnd, pf)
+        pliron_cfg::asite!("lf::pmroots", || pmroots(func, ps, &stop, &bnd, pf))
     } else {
         VMap::default()
     };
@@ -3054,7 +3055,9 @@ pub fn run_deref(
     // `assert!` message, so rustc keeps each in a slot and every use
     // reloads it; the slots escape only into the panic's arguments.
     let trap_benign = pliron_cfg::env_is("PLIRON_ESC_TRAP", "1");
-    let (iso, _escapes, ncc) = isolated_escapes_x(func, noalias, ps, cfrozen, nocap, scoped_na, trap_benign);
+    let (iso, _escapes, ncc) = pliron_cfg::asite!("lf::iso", || {
+        isolated_escapes_x(func, noalias, ps, cfrozen, nocap, scoped_na, trap_benign)
+    });
     if let Some(f) = crate::env_get("PLIRON_LF_DEBUG") {
         if (f == "dump" && lf_dump()) || func.name.to_string().contains(&f) {
             if pliron_cfg::tracing_on() {
@@ -3074,8 +3077,10 @@ pub fn run_deref(
             };
         }
     };
+    drop(_g_setup);
     let probing = PROBE.with(|c| c.get()).is_some();
     if crate::pass_enabled("PLIRON_LOADPRE") && !NO_PRE.with(|c| c.get()) && !probing {
+        let _g_pre = pliron_cfg::asite_guard!("lf::pre");
         let t0 = prof2.then(std::time::Instant::now);
         // `pre` needs the real `iso`: its loc-set dataflow runs `kill`,
         // which retains a loc across a store to a different root only when
@@ -3140,6 +3145,7 @@ pub fn run_deref(
     };
     let t0 = prof2.then(std::time::Instant::now);
     let mut iters = 0;
+    let _g_fxpt = pliron_cfg::asite_guard!("lf::fxpt");
     // Worklist over RPO order: `meet` only shrinks loc sets (a must
     // analysis), so the unique fixpoint is order-independent and a
     // block needs re-transferring only after one of its inputs
@@ -3156,7 +3162,9 @@ pub fn run_deref(
     let nm = NrMemo::default();
     // `PLIRON_SCOPED_NOALIAS`: after `pre`, so the escape scan sees the
     // function the fixpoint runs on.
-    let sc = ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops);
+    let sc = pliron_cfg::asite!("lf::scna", || {
+        ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
+    });
     while let Some(b) = work.pop_front() {
         inq.remove(&b);
         let Some(mut av) = input(&out, b) else {
@@ -3204,6 +3212,7 @@ pub fn run_deref(
         }
     }
     let stable = stable && work.is_empty();
+    drop(_g_fxpt);
     if prof2 {
         if pliron_cfg::tracing_on() {
             tracing::info!(target: "pliron::loadfwd", "    lf-fxpt {:.3}ms (iters={iters})",
@@ -3219,6 +3228,7 @@ pub fn run_deref(
         return 0;
     }
     let t0 = prof2.then(std::time::Instant::now);
+    let _g_apply = pliron_cfg::asite_guard!("lf::apply");
     let mut fwd: Vec<(Inst, Fwd)> = Vec::new();
     for &b in &rpo {
         if let Some(mut av) = input(&out, b) {

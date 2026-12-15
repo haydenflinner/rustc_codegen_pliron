@@ -2050,6 +2050,103 @@ pub fn fn_opt_selected(name: &str) -> bool {
     on
 }
 
+/// Allocation-site attribution: a thread-local slot naming the work
+/// unit currently on the stack (a pipeline step index). A counting
+/// global allocator in the embedding binary (clif-check's
+/// `PLIRON_ALLOCSTATS`) reads `alloc_site()` on every `alloc` and
+/// buckets bytes under it. Site 0 is "outside any marked region".
+///
+/// The slot is a `const`-initialized `thread_local!`, which on ELF
+/// targets lowers to a plain `#[thread_local]` read — no lazy init, no
+/// allocation — so it is safe to touch inside `GlobalAlloc::alloc`.
+/// `alloc_site()` uses `try_with` and reports 0 rather than panic during
+/// thread teardown or TLS init.
+use std::cell::Cell;
+
+thread_local! {
+    static ALLOC_SITE: Cell<u32> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+pub fn alloc_site() -> u32 {
+    ALLOC_SITE.try_with(|c| c.get()).unwrap_or(0)
+}
+
+/// Set the current site, returning the previous one for restore.
+#[inline(always)]
+pub fn alloc_site_set(v: u32) -> u32 {
+    ALLOC_SITE.with(|c| c.replace(v))
+}
+
+static ALLOC_SITE_NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Register a site name, returning its (1-based) site index. Callers
+/// memoize the result in a `OnceCell`; the lock is taken once per name
+/// per process. Site indices are stable within a process only.
+pub fn alloc_site_register(name: &'static str) -> u32 {
+    let mut g = ALLOC_SITE_NAMES.lock().unwrap();
+    let idx = g.len() as u32 + 1;
+    g.push(name);
+    idx
+}
+
+/// Snapshot of registered site names for the stats dump (index i-1 is
+/// site i's name).
+pub fn alloc_site_names() -> Vec<&'static str> {
+    ALLOC_SITE_NAMES.lock().unwrap().clone()
+}
+
+/// Run `f` with `name`'s site index marked, restoring the previous site
+/// after. `cell` is the call site's own `static OnceLock<u32>` so the
+/// registry lock happens once per site per process.
+#[inline(always)]
+pub fn alloc_site_wrap<R>(
+    cell: &std::sync::OnceLock<u32>,
+    name: &'static str,
+    f: impl FnOnce() -> R,
+) -> R {
+    let id = *cell.get_or_init(|| alloc_site_register(name));
+    let prev = alloc_site_set(id);
+    let r = f();
+    alloc_site_set(prev);
+    r
+}
+
+/// Terse `alloc_site_wrap` call-site form: `pliron_cfg::asite!("name",
+/// || work())`. Each expansion gets its own `static OnceLock`, so the
+/// registry mutex is taken once per call site per process.
+#[macro_export]
+macro_rules! asite {
+    ($name:literal, $f:expr) => {{
+        static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        $crate::alloc_site_wrap(&S, $name, $f)
+    }};
+}
+
+/// RAII form for marking a region that isn't one expression — restores
+/// the previous site on drop, so early returns can't leak the marker.
+/// `let _g = pliron_cfg::asite_guard!("name");` … `drop(_g)` or scope end.
+pub struct AllocSiteGuard(u32);
+
+impl Drop for AllocSiteGuard {
+    fn drop(&mut self) {
+        alloc_site_set(self.0);
+    }
+}
+
+pub fn alloc_site_guard(cell: &std::sync::OnceLock<u32>, name: &'static str) -> AllocSiteGuard {
+    let id = *cell.get_or_init(|| alloc_site_register(name));
+    AllocSiteGuard(alloc_site_set(id))
+}
+
+#[macro_export]
+macro_rules! asite_guard {
+    ($name:literal) => {{
+        static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        $crate::alloc_site_guard(&S, $name)
+    }};
+}
+
 #[cfg(test)]
 mod fn_sel_tests {
     use super::*;
