@@ -213,7 +213,7 @@ fn live_edges(ctx: &Context, k: &Known, t: Ptr<Operation>) -> Vec<(Ptr<BasicBloc
 pub fn spec_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, actuals: &[Value]) -> SpecCost {
     // `PLIRON_INLINE_SPECMEM=1` (opt-in): store-to-load constant
     // forwarding through non-escaped slots — see `cost_of`.
-    cost_of(ctx, st, callee, actuals, None, crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
+    spec_cost_mem(ctx, st, callee, actuals, crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
 }
 
 /// [`spec_cost`] with the memory forwarding explicit: the testable entry
@@ -226,7 +226,19 @@ pub fn spec_cost_mem(
     actuals: &[Value],
     specmem: bool,
 ) -> SpecCost {
-    cost_of(ctx, st, callee, actuals, None, specmem)
+    spec_cost_mem_with(ctx, st, callee, actuals, &ref_setup(ctx, st, callee, specmem))
+}
+
+/// [`spec_cost_mem`] with the callee's [`RefSetup`] precomputed — the
+/// inliner's per-site calls reuse a memoized one.
+pub fn spec_cost_mem_with(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    setup: &RefSetup,
+) -> SpecCost {
+    cost_of(ctx, st, callee, actuals, None, &[], setup)
 }
 
 /// One constant byte the caller left in a stack slot whose address a call
@@ -255,7 +267,20 @@ pub fn spec_cost_ref(
     actuals: &[Value],
     refs: &[RefConst],
 ) -> SpecCost {
-    cost_of_ref(ctx, st, callee, actuals, None, true, refs)
+    spec_cost_ref_with(ctx, st, callee, actuals, refs, &ref_setup(ctx, st, callee, true))
+}
+
+/// [`spec_cost_ref`] with the callee's [`RefSetup`] precomputed.
+pub fn spec_cost_ref_with(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    refs: &[RefConst],
+    setup: &RefSetup,
+) -> SpecCost {
+    debug_assert!(setup.specmem, "spec_cost_ref walks with specmem on");
+    cost_of_ref(ctx, st, callee, actuals, None, refs, setup)
 }
 
 /// The constant bytes a call's pointer arguments address when the call
@@ -656,7 +681,19 @@ fn slot_addr(ctx: &Context, st: &State, mut p: Value) -> bool {
 /// machine code for std's thin wrappers: `drop_glue::<RawVec<u8>>` is 63
 /// ops and ten instructions, `if cap != 0 { __rust_dealloc(ptr, cap, 1) }`.
 pub fn lean_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, pure: &crate::cleanup::Pure) -> SpecCost {
-    cost_of(ctx, st, callee, &[], Some(pure), crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
+    let specmem = crate::env_is("PLIRON_INLINE_SPECMEM", "1");
+    lean_cost_with(ctx, st, callee, pure, &ref_setup(ctx, st, callee, specmem))
+}
+
+/// [`lean_cost`] with the callee's [`RefSetup`] precomputed.
+pub fn lean_cost_with(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    pure: &crate::cleanup::Pure,
+    setup: &RefSetup,
+) -> SpecCost {
+    cost_of(ctx, st, callee, &[], Some(pure), &[], setup)
 }
 
 /// [`lean_cost`] of `callee` as one call site sees it
@@ -672,7 +709,21 @@ pub fn lean_cost_ref(
     pure: &crate::cleanup::Pure,
     refs: &[RefConst],
 ) -> SpecCost {
-    cost_of_ref(ctx, st, callee, actuals, Some(pure), true, refs)
+    lean_cost_ref_with(ctx, st, callee, actuals, pure, refs, &ref_setup(ctx, st, callee, true))
+}
+
+/// [`lean_cost_ref`] with the callee's [`RefSetup`] precomputed.
+pub fn lean_cost_ref_with(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    pure: &crate::cleanup::Pure,
+    refs: &[RefConst],
+    setup: &RefSetup,
+) -> SpecCost {
+    debug_assert!(setup.specmem, "lean_cost_ref walks with specmem on");
+    cost_of_ref(ctx, st, callee, actuals, Some(pure), refs, setup)
 }
 
 fn cost_of(
@@ -681,48 +732,49 @@ fn cost_of(
     callee: Ptr<Operation>,
     actuals: &[Value],
     lean: Option<&crate::cleanup::Pure>,
-    specmem: bool,
+    refs: &[RefConst],
+    setup: &RefSetup,
 ) -> SpecCost {
-    cost_of_ref(ctx, st, callee, actuals, lean, specmem, &[])
+    cost_of_ref(ctx, st, callee, actuals, lean, refs, setup)
 }
 
-fn cost_of_ref(
+/// Per-callee data [`cost_of_ref`]'s walk needs, functions of the callee
+/// body and `specmem` alone: the block list, predecessor counts,
+/// single-predecessor block-param aliases, and the escaped-slot set. The
+/// inliner memoizes one per callee across its call sites — the callsite
+/// part of the cost (argument constants, by-ref bytes) stays per site.
+pub struct RefSetup {
+    /// `blocks(ctx, callee)`.
+    bs: Vec<Ptr<BasicBlock>>,
+    /// Predecessor counts over the whole CFG: a block param is only known
+    /// through a block's sole edge (back edges keep loop headers unknown).
+    npred: FxHashMap<Ptr<BasicBlock>, usize>,
+    /// Block-param aliases: rustc's MIR lowering threads allocas through
+    /// block arguments (`entry` allocates, then brs to a block taking the
+    /// slot pointers as params), which hides the slot from `slot_base`.
+    /// A param of a single-predecessor block is exactly the value the one
+    /// incoming edge carries — resolve through it. Sound regardless of
+    /// constants: this is control-flow structure, not value knowledge.
+    /// `specmem`-only (empty otherwise).
+    alias: FxHashMap<Value, Value>,
+    /// Allocas whose address escapes a direct load/store/gep/bitcast use
+    /// (a call operand, a stored value, a phi input, ...) are not tracked:
+    /// anything may clobber them. `specmem`-only.
+    escaped: FxHashSet<Value>,
+    specmem: bool,
+}
+
+/// Build the per-callee [`RefSetup`] — three O(body) scans, memoizable
+/// across sites (`specmem` (`PLIRON_INLINE_SPECMEM=1`) is threaded in as
+/// a parameter so tests can exercise it — the environment is
+/// process-wide).
+pub fn ref_setup(
     ctx: &Context,
     st: &State,
     callee: Ptr<Operation>,
-    actuals: &[Value],
-    lean: Option<&crate::cleanup::Pure>,
     specmem: bool,
-    refs: &[RefConst],
-) -> SpecCost {
+) -> RefSetup {
     let bs = blocks(ctx, callee);
-    let Some(&entry) = bs.first() else { return SpecCost::default() };
-    let mut k = Known { st, map: FxHashMap::default() };
-    for (p, a) in entry.deref(ctx).arguments(ctx).zip(actuals) {
-        if let Some(v) = k.get(*a) {
-            k.map.insert(p, v);
-        }
-    }
-    // By-reference constants (`spec_cost_ref`): (pointer param, byte
-    // offset) -> the byte the caller left there. `proots` are the params
-    // that have any.
-    let mut pmem: FxHashMap<(Value, i64), u8> = FxHashMap::default();
-    let mut proots: FxHashSet<Value> = FxHashSet::default();
-    if !refs.is_empty() {
-        let params: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
-        for &(i, off, byte) in refs {
-            if let Some(&p) = params.get(i) {
-                pmem.insert((p, off), byte);
-                proots.insert(p);
-            }
-        }
-    }
-    let pref = !pmem.is_empty();
-    // Predecessor counts over the whole CFG: a block param is only known
-    // through a block's sole edge (back edges keep loop headers unknown).
-    // `specmem` (opt-in `PLIRON_INLINE_SPECMEM=1`, threaded in as a
-    // parameter so tests can exercise it — the environment is
-    // process-wide): memory-carried constants fold like SSA ones.
     let mut npred: FxHashMap<Ptr<BasicBlock>, usize> = FxHashMap::default();
     for &b in &bs {
         for op in b.deref(ctx).iter(ctx) {
@@ -734,12 +786,6 @@ fn cost_of_ref(
             }
         }
     }
-    // Block-param aliases: rustc's MIR lowering threads allocas through
-    // block arguments (`entry` allocates, then brs to a block taking the
-    // slot pointers as params), which hides the slot from `slot_base`.
-    // A param of a single-predecessor block is exactly the value the one
-    // incoming edge carries — resolve through it. Sound regardless of
-    // constants: this is control-flow structure, not value knowledge.
     let mut alias: FxHashMap<Value, Value> = FxHashMap::default();
     if specmem {
         for &b in &bs {
@@ -763,9 +809,6 @@ fn cost_of_ref(
             }
         }
     }
-    // Allocas whose address escapes a direct load/store/gep/bitcast use
-    // (a call operand, a stored value, a phi input, ...) are not tracked:
-    // anything may clobber them.
     let mut escaped: FxHashSet<Value> = FxHashSet::default();
     for &b in &bs {
         for op in b.deref(ctx).iter(ctx) {
@@ -802,6 +845,42 @@ fn cost_of_ref(
             }
         }
     }
+    RefSetup { bs, npred, alias, escaped, specmem }
+}
+
+fn cost_of_ref(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    lean: Option<&crate::cleanup::Pure>,
+    refs: &[RefConst],
+    setup: &RefSetup,
+) -> SpecCost {
+    let RefSetup { bs, npred, alias, escaped, specmem } = setup;
+    let specmem = *specmem;
+    let Some(&entry) = bs.first() else { return SpecCost::default() };
+    let mut k = Known { st, map: FxHashMap::default() };
+    for (p, a) in entry.deref(ctx).arguments(ctx).zip(actuals) {
+        if let Some(v) = k.get(*a) {
+            k.map.insert(p, v);
+        }
+    }
+    // By-reference constants (`spec_cost_ref`): (pointer param, byte
+    // offset) -> the byte the caller left there. `proots` are the params
+    // that have any.
+    let mut pmem: FxHashMap<(Value, i64), u8> = FxHashMap::default();
+    let mut proots: FxHashSet<Value> = FxHashSet::default();
+    if !refs.is_empty() {
+        let params: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
+        for &(i, off, byte) in refs {
+            if let Some(&p) = params.get(i) {
+                pmem.insert((p, off), byte);
+                proots.insert(p);
+            }
+        }
+    }
+    let pref = !pmem.is_empty();
     // Store-to-load forwarding through untracked-escape local slots:
     // (alloca, byte offset, bit width) -> value. The callee's own constant
     // initialization (a fresh hasher's `len = 0`, a tag, a discriminant)
@@ -830,7 +909,7 @@ fn cost_of_ref(
     let mut done: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
     loop {
         let mut progressed = false;
-        for &b in &bs {
+        for &b in bs.iter() {
             if !live.contains(&b) || done.contains(&b) {
                 continue;
             }

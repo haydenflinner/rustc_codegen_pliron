@@ -421,6 +421,12 @@ pub(crate) struct RustcProf(pub(crate) SelfProfilerRef);
 
 impl lower::Prof for RustcProf {
     fn activity(&self, nm: &'static str, arg: Option<&str>) -> Box<dyn Send + '_> {
+        // Self-profiling off: `generic_activity` already no-ops, but the
+        // Box for its dead TimingGuard was one heap alloc per step per
+        // function — return the ZST box instead.
+        if !self.0.enabled() {
+            return Box::new(());
+        }
         match arg {
             Some(a) => Box::new(self.0.generic_activity_with_arg(nm, a)),
             None => Box::new(self.0.generic_activity(nm)),

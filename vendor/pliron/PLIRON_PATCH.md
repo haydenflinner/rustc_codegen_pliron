@@ -70,3 +70,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   `pliron-ir-opt/src/xclone.rs` needs to rebuild a body in a destination
   `Context` (`PLIRON_XCGU_SHARE`). Read-only or interning-only; no
   semantics change.
+- **Bulk block dealloc** (`src/basic_block.rs`): `BasicBlock::erase_dead`
+  frees a block and its contents when the caller already dropped every
+  use (the inliner's `erase_body`), skipping `erase`'s second
+  `drop_all_uses` and per-op use scans.
+- **Dead operand allocation** (`src/irbuild/cloning.rs`):
+  `clone_op_shell` passes `Vec::new()` as the operand list —
+  `Operation::new` reads it as a slice, so the `with_capacity`
+  reservation was a malloc nothing used.
