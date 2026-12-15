@@ -1886,6 +1886,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   tables, geomean unchanged. Test
   `edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit`; item 175 of
   `vendor/cranelift-codegen/PLIRON_PATCH.md`.
+- `PLIRON_EMITCSE=1` (vendored Cranelift emit loop; opt-in,
+  2026-12-17) — an emit-order mirror of SPILLCSE: EDGEHOIST's hoisted
+  loads run on both exits of the retargeted conditional, so the
+  fallthrough successor's head reloads of the same slots into the same
+  pregs are dead — a shape invisible to the CFG-edge edit model of
+  `reload_cse` and ra2 POSTOPT. Deletion only; facts cross a block edge
+  only along a proven sole entry (single emitted pred, no label aliases,
+  no hoisted-edge or TAILDUP-copy entries). search_imp disasm: 7
+  redundant sites -> 0; regex corpus -406 insts; appbench exact
+  instructions regex_search -5.49M / hashbrown_100k -0.77%, 8/8
+  checksums identical. Entry in `vendor/cranelift-codegen/PLIRON_PATCH.md`.
 - `PLIRON_X64_JCCALIGN=1|2|3` (vendored Cranelift, x86-64, opt-in,
   2026-12-14) — the buffer pads ahead of a `jcc`, a compare fused with a
   `jcc`, or a `jmp` that would cross a 32-byte boundary or end on one, and

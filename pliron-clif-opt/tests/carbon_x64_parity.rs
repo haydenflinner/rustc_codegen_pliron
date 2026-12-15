@@ -1861,6 +1861,125 @@ fn edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit() {
     assert!(on.contains("; block1->block3"), "the exit edge lost its block:\n{on}");
 }
 
+/// Compiles a diamond whose `brif` has one pure-forward edge block and one
+/// fallthrough block, both forwarding the same spilled values to the join,
+/// and prints how many stack loads the fallthrough block holds.
+#[test]
+#[ignore]
+fn emitcse_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %emitcse(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v10 = load.i64 notrap v0+0
+    v11 = load.i64 notrap v0+8
+    v12 = load.i64 notrap v0+16
+    v13 = load.i64 notrap v0+24
+    v14 = load.i64 notrap v0+32
+    v15 = load.i64 notrap v0+40
+    v16 = load.i64 notrap v0+48
+    v17 = load.i64 notrap v0+56
+    v18 = load.i64 notrap v0+64
+    v19 = load.i64 notrap v0+72
+    v20 = load.i64 notrap v0+80
+    v21 = load.i64 notrap v0+88
+    v22 = load.i64 notrap v0+96
+    v23 = load.i64 notrap v0+104
+    v24 = load.i64 notrap v0+112
+    v25 = load.i64 notrap v0+120
+    v26 = load.i64 notrap v0+128
+    v27 = load.i64 notrap v0+136
+    v28 = load.i64 notrap v0+144
+    v29 = load.i64 notrap v0+152
+    v30 = load.i64 notrap v0+160
+    v31 = load.i64 notrap v0+168
+    v32 = load.i64 notrap v0+176
+    v33 = load.i64 notrap v0+184
+    v34 = load.i64 notrap v0+192
+    v35 = load.i64 notrap v0+200
+    v36 = load.i64 notrap v0+208
+    v37 = load.i64 notrap v0+216
+    brif v1, block2(v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37), block3(v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37)
+
+block3(v40: i64, v41: i64, v42: i64, v43: i64, v44: i64, v45: i64, v46: i64, v47: i64, v48: i64, v49: i64, v50: i64, v51: i64, v52: i64, v53: i64, v54: i64, v55: i64, v56: i64, v57: i64, v58: i64, v59: i64, v60: i64, v61: i64, v62: i64, v63: i64, v64: i64, v65: i64, v66: i64, v67: i64):
+    jump block4(v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50, v51, v52, v53, v54, v55, v56, v57, v58, v59, v60, v61, v62, v63, v64, v65, v66, v67)
+
+block2(v70: i64, v71: i64, v72: i64, v73: i64, v74: i64, v75: i64, v76: i64, v77: i64, v78: i64, v79: i64, v80: i64, v81: i64, v82: i64, v83: i64, v84: i64, v85: i64, v86: i64, v87: i64, v88: i64, v89: i64, v90: i64, v91: i64, v92: i64, v93: i64, v94: i64, v95: i64, v96: i64, v97: i64):
+    v130 = load.i64 notrap v0+224
+    jump block4(v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91, v92, v93, v94, v95, v96, v97)
+
+block4(v100: i64, v101: i64, v102: i64, v103: i64, v104: i64, v105: i64, v106: i64, v107: i64, v108: i64, v109: i64, v110: i64, v111: i64, v112: i64, v113: i64, v114: i64, v115: i64, v116: i64, v117: i64, v118: i64, v119: i64, v120: i64, v121: i64, v122: i64, v123: i64, v124: i64, v125: i64, v126: i64, v127: i64):
+    v140 = iadd v100, v101
+    v141 = iadd v140, v102
+    v142 = iadd v141, v103
+    v143 = iadd v142, v104
+    v144 = iadd v143, v105
+    v145 = iadd v144, v106
+    v146 = iadd v145, v107
+    v147 = iadd v146, v108
+    v148 = iadd v147, v109
+    v149 = iadd v148, v110
+    v150 = iadd v149, v111
+    v151 = iadd v150, v112
+    v152 = iadd v151, v113
+    v153 = iadd v152, v114
+    v154 = iadd v153, v115
+    v155 = iadd v154, v116
+    v156 = iadd v155, v117
+    v157 = iadd v156, v118
+    v158 = iadd v157, v119
+    v159 = iadd v158, v120
+    v160 = iadd v159, v121
+    v161 = iadd v160, v122
+    v162 = iadd v161, v123
+    v163 = iadd v162, v124
+    v164 = iadd v163, v125
+    v165 = iadd v164, v126
+    v166 = iadd v165, v127
+    return v166}",
+    );
+    let (mut loads, mut inside) = (0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim() == "block2";
+        } else if inside && line.contains("(%rsp), %") {
+            loads += 1;
+        }
+    }
+    println!("{asm}");
+    println!("FALLLOADS={loads}");
+}
+
+#[test]
+fn emitcse_drops_the_reload_the_edgehoist_left_on_both_exits() {
+    // `PLIRON_EMITCSE=1` (opt-in). EDGEHOIST splices the edge block's
+    // slot->preg fills ahead of the conditional, where they run on both
+    // ways out; the fallthrough block's own fills of the same slots into
+    // the same join-parameter pregs are then dead, but no regalloc-level
+    // pass can see that — the moves execute in CFG-edge position only
+    // after the emit-time hoist (search_imp's `EH b902 e=Block(903)`
+    // triple). The emit-order mirror suppresses them.
+    let Some(off) = run_child_test("emitcse_child", &[("PLIRON_EMITCSE", "0")]) else {
+        return;
+    };
+    let on = run_child_test("emitcse_child", &[("PLIRON_EMITCSE", "1")]).unwrap();
+    let (off_n, on_n) = (child_count(&off, "FALLLOADS="), child_count(&on, "FALLLOADS="));
+    assert!(
+        off_n >= 10,
+        "the fixture lost its spill fills — re-shape it: off={off_n}\n{off}"
+    );
+    // How many fills survive the mirror depends on which parameter vregs
+    // ra2 reseats in the upstream value's own slot — the count is
+    // allocation luck, so the assertion is that suppression fires at
+    // all: on this fixture it drops exactly one (`stack15->p15i`).
+    assert!(
+        on_n < off_n,
+        "expected at least one hoisted fill dropped: off={off_n} on={on_n}\n{on}"
+    );
+}
+
 /// Compiles `through_values_around_compare_loop` with a division behind the
 /// last store of the innermost block, and prints how many stack loads that
 /// block and its back edge hold.

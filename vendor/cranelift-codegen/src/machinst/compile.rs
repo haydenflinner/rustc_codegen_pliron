@@ -187,30 +187,36 @@ pub fn compile<B: LowerBackend + TargetIsa>(
                 // the inst's operand vregs -> allocs for context.
                 use regalloc2::Function as _;
                 let mut blk = None;
-                for b in 0..vcode.num_blocks() {
-                    let r = vcode.block_insns(regalloc2::Block::new(b));
-                    if r.len() > 0
-                        && inst.index() >= r.first().index()
-                        && inst.index() <= r.last().index()
-                    {
-                        blk = Some(b);
-                        break;
+                if inst.index() < vcode.num_insts() {
+                    for b in 0..vcode.num_blocks() {
+                        let r = vcode.block_insns(regalloc2::Block::new(b));
+                        if r.len() > 0
+                            && inst.index() >= r.first().index()
+                            && inst.index() <= r.last().index()
+                        {
+                            blk = Some(b);
+                            break;
+                        }
                     }
                 }
-                let ops: Vec<String> = vcode
-                    .inst_operands(inst)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| {
-                        let alloc = regalloc_ctx
-                            .output
-                            .inst_allocs(inst)
-                            .get(i)
-                            .map(|a| format!("{:?}", a))
-                            .unwrap_or_else(|| "?".into());
-                        format!("v{}={}", o.vreg().vreg(), alloc)
-                    })
-                    .collect();
+                let ops: Vec<String> = if inst.index() < vcode.num_insts() {
+                    vcode
+                        .inst_operands(inst)
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| {
+                            let alloc = regalloc_ctx
+                                .output
+                                .inst_allocs(inst)
+                                .get(i)
+                                .map(|a| format!("{:?}", a))
+                                .unwrap_or_else(|| "?".into());
+                            format!("v{}={}", o.vreg().vreg(), alloc)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 eprintln!(
                     "  {:?} [blk{:?} inst{} <{}>]: {:?}",
                     pp,
