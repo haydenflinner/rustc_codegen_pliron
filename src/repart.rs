@@ -619,6 +619,45 @@ fn shape<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, used: &[MonoItem<'tcx>])
     out
 }
 
+/// Whether `inst`'s MIR body contains a loop (a terminator successor
+/// dominating its block). `PLIRON_REPART_CUTPRIV` uses it to keep looped
+/// single-caller helpers out: the inliner's `loopeng` guard only sizes
+/// callees over 500 ops, and a private 80..160-stmt scan loop merged
+/// into its caller's loop makes one register-allocation frame out of
+/// two nests (serde_json's `serialize_str` took `format_escaped_str`
+/// under `=160` and ran +58M instructions).
+fn mir_loopy<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
+    let body = tcx.instance_mir(inst.def);
+    let doms = body.basic_blocks.dominators();
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        let Some(t) = &data.terminator else { continue };
+        for s in t.successors() {
+            if doms.is_reachable(bb) && doms.dominates(s, bb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Loop check for a `PLIRON_REPART_CUTPRIV` candidate: the callee's own
+/// MIR must be loop-free and so must every call dep small enough to
+/// inline into it. serde_json's `format_escaped_str` is itself
+/// loop-free — its scan lives in `Iterator::find_map`'s MIR `loop {}`,
+/// which only merges into the caller's frame after the callee's own
+/// inlining round. A loopy dep too big to inline keeps its loop behind
+/// a call boundary either way, so it does not count here.
+fn mir_loopy_shallow<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
+    mir_loopy(tcx, inst)
+        || direct_call_insts(tcx, inst).into_iter().any(|d| {
+            d != inst
+                && matches!(d.def, InstanceKind::Item(_) | InstanceKind::Shim(_))
+                && tcx.is_mir_available(d.def.def_id())
+                && tcx.size_estimate(d) <= 160
+                && mir_loopy(tcx, d)
+        })
+}
+
 /// Directly resolved call/drop edges of one MIR body. `items_of_instance`
 /// deliberately does not distinguish "called" from "address taken", but
 /// those are different survival mechanisms: a call can inline away, while
@@ -1489,6 +1528,45 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         // `PLIRON_TRACE=pliron::stats`: why a callee split from its callers
         // did or did not get a cut-edge copy.
         let why = crate::env_get("PLIRON_REPART_WHY");
+        // `PLIRON_REPART_CUTPRIV=<stmts>` (default 0, off): a callee that
+        // has exactly one direct call site in a slot — a private helper
+        // the CGU cut left split from its only caller — is eligible for a
+        // cut-edge copy up to <stmts> MIR stmts, whatever its inline
+        // hint. Where the copy lands the inliner sees its `single`
+        // free-inline shape (its frame guards still decide the merge);
+        // an unused copy erases back to a home import, so a refused
+        // merge costs compile time only. `toml_edit`'s `encode_formatted`
+        // (84 stmts, one caller, `external` at the calling slot) is the
+        // shape this is for.
+        let cutpriv: usize = crate::env_get("PLIRON_REPART_CUTPRIV")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // `PLIRON_REPART_CUTPRIV_LOOP` (default 1): a callee with a MIR
+        // loop is out under the rule — merged into its only caller it is
+        // a second loop nest in one register-allocation frame, below the
+        // inliner's `loopeng` size bound. serde_json's `serialize_str`
+        // absorbed `format_escaped_str`'s scan under `=160` and ran
+        // +58M instructions; `=0` admits looped callees anyway.
+        let cutpriv_loop = !crate::env_is("PLIRON_REPART_CUTPRIV_LOOP", "0");
+        let mut priv_loop: Vec<Option<bool>> = vec![None; num_roots];
+        // Direct call sites into each root, per slot.
+        let mut solo_sites: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+        if cutpriv > 0 {
+            for (su, s) in slots.iter().enumerate() {
+                for &(item, _) in s {
+                    if !matches!(item, MonoItem::Fn(_)) {
+                        continue;
+                    }
+                    for callee in get_direct(item, &mut inlined_direct_cache) {
+                        if callee != item
+                            && let Some(&v) = root_id.get(&callee)
+                        {
+                            *solo_sites.entry((su, v)).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
         let mut cands: Vec<(usize, usize)> = Vec::new();
         for (su, s) in slots.iter().enumerate() {
             for &(item, _) in s {
@@ -1523,14 +1601,20 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                     let eligible = roots[v].inline == 2
                         || (roots[v].inline == 1 && roots[v].size <= cut_limit)
                         || roots[v].size <= 20
+                        || (roots[v].size <= cutpriv
+                            && solo_sites.get(&(su, v)).copied().unwrap_or(0) == 1
+                            && (!cutpriv_loop
+                                || !*priv_loop[v]
+                                    .get_or_insert_with(|| mir_loopy_shallow(tcx, inst))))
                         || crate::xcgu::profitable_copy(tcx, inst)
                         || *leaf_cache[v]
                             .get_or_insert_with(|| crate::xcgu::leaf_copyable(tcx, inst, roots[v].size));
                     if why.is_some_and(|w| roots[v].sym.contains(w)) {
                         tracing::info!(target: "pliron::stats",
-                            "repart why {}: slot {su} calls it from {}: eligible={eligible} inline={} size={} copyable={}",
+                            "repart why {}: slot {su} calls it from {}: eligible={eligible} inline={} size={} copyable={} solo={}",
                             roots[v].sym, sym(tcx, item), roots[v].inline, roots[v].size,
-                            copyable_required(tcx, inst));
+                            copyable_required(tcx, inst),
+                            solo_sites.get(&(su, v)).copied().unwrap_or(0));
                     }
                     if !eligible {
                         continue;

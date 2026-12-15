@@ -1210,6 +1210,21 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // it is not scoped to a target.
     // docs/history/2026-12-14-wave4-specref.md, "Wave 9".
     ("PLIRON_NN_KOFF", "1"),
+    // 2026-12-15: `PLIRON_FASTPATH_X64` (x86-64, where measured;
+    // `PLIRON_FASTPATH` set to anything overrides it on every target).
+    // Alternation-shaped fast-path partial inlining: two sites of one
+    // caller that take the same argument, the first dominating the
+    // second, get the callee's effect-free prefix cloned in front of
+    // each call (proc-macro2's `literal_nocapture` trying `string`,
+    // `byte_string`, `float`, `int` on every token). Linux x86-64,
+    // 8-app bench, exact instructions, min of 8, 8/8 checksums:
+    // syn_parse 2359.25M -> 2315.29M (-1.86%), six apps identical,
+    // hashbrown_100k 98.14M -> 98.53M (+0.4%); `.text` +13,272 B
+    // (+0.28%). Windows wall time, six interleaved
+    // trials: geomean 1.009x -> 0.989x LLVM, toml 1.084x -> 1.027x,
+    // regex_search 1.001x -> 0.986x (the placement regression that kept
+    // it opt-in is gone), syn 0.969x -> 0.961x, nothing worse.
+    ("PLIRON_FASTPATH_X64", "1"),
     ("PLIRON_INLINE_LEANCOST_FP", "4"),
     // 2026-12-06: warm-leaf numeric constructors in wasm loops may use
     // the hot inline bonus while distinct-caller fan-in stays within 2x.
