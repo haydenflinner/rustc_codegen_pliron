@@ -3494,6 +3494,73 @@ impl<I: VCodeInst> VCode<I> {
         let mut tdp = 0usize;
         let tda = td_items.iter().flatten().count();
 
+        // PLIRON EMITCSE (default on, `PLIRON_EMITCSE=0` off): an emit-order
+        // "which preg already mirrors which spill slot" scan over each
+        // block's final `items` stream. The regalloc-level cleanup passes
+        // (`reload_cse`, ra2's POSTOPT) see edits in CFG position — an
+        // edge move lives "inside" its edge block — but emission reorders
+        // them: EDGEHOIST splices a move+jump edge block's moves ahead of
+        // the shared conditional, so on the emitted stream they run on
+        // BOTH exits of the branch and the fallthrough successor's own
+        // head reloads of the same slots into the same pregs are dead
+        // (search_imp: `EH b902 e=b903` hoists `stack26->p2i` ahead of
+        // the `je`; b904's head reloads stack26->p2i again). Track
+        // `mirror[preg] = slot` as the emitted items dictate and suppress
+        // a `slot -> preg` move whose preg already mirrors the slot (and
+        // a `preg -> slot` store of already-identical content).
+        //
+        // Facts cross a block boundary only along a proven sole entry:
+        // one CFG pred already emitted, no EDGEMERGE/BJALIAS alias
+        // entries (`canon_dups`), no indirect-branch entries, not the
+        // stack-switch save block, and not `poison_entry` — the set of
+        // blocks that may gain an emitted in-edge the vcode CFG does not
+        // list: an EDGEHOIST retarget destination (any eligible
+        // edge-block's jump target; the frequency veto and bisects only
+        // shrink this set) or a successor of a TAILDUP-eligible block (a
+        // spliced copy replays its terminator's edge).
+        static EMITCSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let emitcse = *EMITCSE
+            .get_or_init(|| std::env::var("PLIRON_EMITCSE").as_deref() != Ok("0"))
+            && self.debug_value_labels.is_empty()
+            && !self.multi_spillslot_named_by_last_slot();
+        let mut out_mirror: Vec<Option<crate::FxHashMap<PReg, regalloc2::SpillSlot>>> =
+            Vec::new();
+        let mut poison_entry = vec![false; self.num_blocks()];
+        if emitcse {
+            out_mirror = std::iter::repeat_with(|| None)
+                .take(self.num_blocks())
+                .collect();
+            let nb = self.num_blocks();
+            for b in 0..nb {
+                let r = self.block_ranges.get(b);
+                if r.is_empty() {
+                    continue;
+                }
+                let Some((t, f)) = self.insts[r.end - 1].cond_br_targets() else {
+                    continue;
+                };
+                for l in [t, f] {
+                    let e = l.index();
+                    if e < nb
+                        && self.block_ranges.get(e).len() == 1
+                        && self.block_params(BlockIndex::new(e)).is_empty()
+                        && let Some(hl) =
+                            self.insts[self.block_ranges.get(e).start].uncond_br_target()
+                        && hl.index() < nb
+                    {
+                        poison_entry[hl.index()] = true;
+                    }
+                }
+            }
+            for (b, td) in td_items.iter().enumerate() {
+                if td.is_some() {
+                    for s in self.block_succs(BlockIndex::new(b)) {
+                        poison_entry[s.index()] = true;
+                    }
+                }
+            }
+        }
+
         // PLIRON: `PLIRON_EPIMERGE` emits the epilogue once per function and
         // every later `return` jumps to it, for epilogues of 3+ insts. `=1`
         // keeps a hot return's own copy unless the epilogue is 5+ insts
@@ -5799,6 +5866,104 @@ impl<I: VCodeInst> VCode<I> {
             let zero_flags = *X64_ZERO_FLAGS
                 .get_or_init(|| std::env::var("PLIRON_X64_ZERO_FLAGS").as_deref() != Ok("0"));
 
+            // PLIRON EMITCSE: see the `out_mirror`/`poison_entry` block
+            // above. `items` is final here (EDGEHOIST splices, TAILDUP
+            // copies, fold/suppress sets are all decided): seed `mirror`
+            // from the sole proven predecessor's exit map, then walk the
+            // pre-terminator items — a `slot -> preg` move whose preg
+            // already mirrors the slot is suppressed, a `preg -> slot`
+            // store of identical content likewise; defs and clobbers
+            // kill a preg's fact, a store to a slot kills all mirrors of
+            // it. Edits after the first terminator are edge-specific
+            // moves or spliced tails, so the scan stops there.
+            let mut mirror_dead: crate::FxHashSet<usize> = crate::FxHashSet::default();
+            if emitcse {
+                let mut mirror: crate::FxHashMap<PReg, regalloc2::SpillSlot> =
+                    crate::FxHashMap::default();
+                if let [p] = self.block_preds(block) {
+                    if canon_dups[block.index()].is_empty()
+                        && !poison_entry[block.index()]
+                        && sw_block != Some(block)
+                        && !self.block_order.is_indirect_branch_target(block)
+                        && let Some(m) = &out_mirror[p.index()]
+                    {
+                        mirror.clone_from(m);
+                    }
+                }
+                'mcse: for (k, it) in items.iter().enumerate() {
+                    match it {
+                        InstOrEdit::Edit(Edit::Move { from, to }) => {
+                            if twoaddr_suppressed.get(k).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            match (
+                                from.as_reg(),
+                                from.as_stack(),
+                                to.as_reg(),
+                                to.as_stack(),
+                            ) {
+                                (_, Some(s), Some(r), _) => {
+                                    if mirror.get(&r) == Some(&s) {
+                                        mirror_dead.insert(k);
+                                    } else {
+                                        mirror.insert(r, s);
+                                    }
+                                }
+                                (Some(r), _, _, Some(s)) => {
+                                    if mirror.get(&r) == Some(&s) {
+                                        mirror_dead.insert(k);
+                                    } else {
+                                        mirror.retain(|_, v| *v != s);
+                                        mirror.insert(r, s);
+                                    }
+                                }
+                                (Some(r1), _, Some(r2), _) => {
+                                    if let Some(s) = mirror.get(&r1).copied() {
+                                        if mirror.get(&r2) == Some(&s) {
+                                            mirror_dead.insert(k);
+                                        } else {
+                                            mirror.insert(r2, s);
+                                        }
+                                    } else {
+                                        mirror.remove(&r2);
+                                    }
+                                }
+                                (_, _, _, Some(s)) => {
+                                    mirror.retain(|_, v| *v != s);
+                                }
+                                _ => {}
+                            }
+                        }
+                        InstOrEdit::Inst(ix) => {
+                            // A terminator's own writes run on every
+                            // out-edge so they apply below before the
+                            // break; the edge-specific edits after it
+                            // are not part of the exit state.
+                            if !squashed[ix.index()] {
+                                for r in &preg_ops[ix.index()].1 {
+                                    if let Some(ss) = r.to_spillslot() {
+                                        // An `Any`-constraint stack def:
+                                        // the inst itself writes the slot.
+                                        mirror.retain(|_, v| *v != ss);
+                                    } else if let Some(rr) = r.to_real_reg() {
+                                        mirror.remove(&rr.preg());
+                                    }
+                                }
+                                if let Some(cl) = self.clobbers.get(ix) {
+                                    for p in *cl {
+                                        mirror.remove(&p);
+                                    }
+                                }
+                            }
+                            if self.insts[ix.index()].is_term() != MachTerminator::None {
+                                break 'mcse;
+                            }
+                        }
+                    }
+                }
+                out_mirror[block.index()] = Some(mirror);
+            }
+
             let code_follows = oi + 1 < final_order.len();
             let brange = self.block_ranges.get(block.index());
             let mut k = 0usize;
@@ -6367,7 +6532,9 @@ impl<I: VCodeInst> VCode<I> {
                     }
 
                     InstOrEdit::Edit(edit @ Edit::Move { from, to }) => {
-                        if twoaddr_suppressed.get(k).copied().unwrap_or(false) {
+                        if twoaddr_suppressed.get(k).copied().unwrap_or(false)
+                            || mirror_dead.contains(&k)
+                        {
                             k += 1;
                             continue;
                         }

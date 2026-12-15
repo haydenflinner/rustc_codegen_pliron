@@ -4751,3 +4751,51 @@ appbench exact instructions vs LLVM (min of 3-5): regex_search 1.0334x
 unchanged (the flag shape fixed, net neutral — the saved reload is spent
 on pressure elsewhere), the other fixed-count workloads unchanged,
 8/8 results equal to LLVM's.
+
+## `PLIRON_EMITCSE` (default on, `=0` off): emit-order redundant-reload CSE after EDGEHOIST (2026-12-17)
+
+`src/machinst/vcode.rs` (`out_mirror`/`poison_entry`/`mirror_dead`, in the
+emission loop): a deletion-only "which preg already mirrors which spill
+slot" scan over each block's final `items` stream, in emission order.
+The regalloc-level cleanup passes (`reload_cse`/SPILLCSE, ra2 POSTOPT)
+see edits in CFG position — an edge move lives "inside" its edge block —
+but EDGEHOIST splices a pure-move+jump edge block's moves ahead of the
+shared conditional and retargets the branch at the edge's destination.
+On the emitted stream those hoisted loads therefore run on BOTH exits of
+the branch, which makes the fallthrough successor's own head reloads of
+the same slots into the same pregs dead — a shape no earlier pass can
+see because it only exists after the hoist. regex-automata `PikeVM::
+search_imp`: `EH b902 e=Block(903) h=907` hoists `stack26->p2i,
+stack31->p6i, stack32->p7i`; the fallthrough block b904's head reloads
+the same three. A CFG-aware scanner over the disassembly counted 7 such
+sites in `search_imp` with `PLIRON_EMITCSE=0`, 0 with `=1`.
+
+Soundness: `mirror[preg] = slot` facts cross a block boundary only along
+a proven sole entry — one CFG pred already emitted (a not-yet-emitted
+pred has no `out_mirror`), no EDGEMERGE/BJALIAS label-alias entries
+(`canon_dups`), no indirect-branch targets, not the stack-switch save
+block, and not `poison_entry` — the set of blocks that may gain an
+emitted in-edge the vcode CFG does not list: an EDGEHOIST retarget
+destination (any eligible edge-block's jump target; the frequency veto
+and bisects only shrink the set) or a successor of a TAILDUP-eligible
+block (a spliced copy replays its terminator's edges). Within a block a
+`slot -> preg` move whose preg already mirrors the slot is suppressed,
+a `preg -> slot` store of identical content likewise; preg defs and
+call clobbers kill a preg's fact, an `Any`-constraint stack def and a
+store to a slot kill every mirror of that slot. The scan applies a
+terminator's own defs/clobbers (they run on every out-edge) and stops —
+the items after the first terminator are edge-specific moves or
+TAILDUP-spliced tails and are not part of the exit state.
+
+Measurements (Linux x86-64, `clif-check codegen`): regex_automata corpus
+-406 insts / -21.5k weighted over 2812 fns (`search_imp` 3891 -> 3878),
+no new compile failures. The 8-program appbench built once per side of
+the knob: 8/8 result checksums identical, exact retired instructions
+`regex_search` -5.49M, `hashbrown_100k` -0.76M (-0.77%), `syn_parse`
+-0.63M, `toml_roundtrip` -0.51M, the other four smaller. aarch64
+`histogram_combine` stack accesses 79 -> 75.
+
+Also here: the `PLIRON_RA2_EDITS` dump in `src/machinst/compile.rs` no
+longer indexes `inst_operands`/`inst_allocs` for an edit whose
+`ProgPoint` sits past the last inst (edge-position edits at end of
+function) — it was panic-prone instrumentation, now guarded.

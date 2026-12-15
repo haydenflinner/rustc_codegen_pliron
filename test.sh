@@ -623,11 +623,21 @@ t_closurehint() {
   # 0.11 writes them calls one 16-lane closure per colour channel; the
   # closure is far over the limit of a function without a hint, so without
   # it three of a stage's four calls stay (`reject (score)`).
+  #
+  # PLIRON_INLINE_LOOPENG_LEAF=0 pins a later default that consumes the
+  # delta on x86-64 (LOOPENG_LEAF_X64, 8faea62d, 2026-12-14 wave 10): its
+  # single-caller rule waives a *leaf* callee out from under the
+  # looping-engine guard, and this closure is exactly that shape — leaf,
+  # called once per channel by a looping blend stage — so with it on the
+  # calls inline even without the hint (on/off=0/0). aarch64 never scopes
+  # the waiver in, so the fixture only drifted on x64; the generic pin
+  # keeps the meaning if the scope widens later.
   local f
   for f in on off; do
     rm -f $out/closurehint_$f.rem.*
     (
       [ $f = off ] && export PLIRON_CLOSURE_HINT=0
+      PLIRON_INLINE_LOOPENG_LEAF=0 \
       PLIRON_REMARKS=$out/closurehint_$f.rem \
         rustc $BE --edition 2021 -O -C codegen-units=1 tests/closurehint/main.rs -o $out/closurehint_$f$exe
     ) && $out/closurehint_$f$exe | diff --strip-trailing-cr - tests/closurehint/expected.out || return 1
@@ -1710,8 +1720,15 @@ t_evictspan() {
   # spill there outweighs the edge move the merge removes (the
   # BrotliCreateHqZopfli regression: a cold edge evicted a squatter
   # spanning a 60k-trip loop, and the singleton bundle went minimal —
-  # spill+reload per use). Fixture: core's Big64x20::mul_pow2, where
-  # the merge edge would evict five vregs spanning hotter blocks.
+  # spill+reload per use). Fixture: brotli's BrotliHistogramCombine,
+  # where merge edges would evict vregs spanning hotter blocks (on: 0
+  # evicted, 10 hotspan refusals; SPAN=0: 2 evicted). The previous
+  # fixture, core's Big64x20::mul_pow2, drifted at 72643e7e
+  # (LOOPROT_ONCE, 2026-12-12): single rotation stopped the
+  # first-iteration cascade that manufactured its profitable-eviction
+  # scenario — merge candidates shrank 45→20 and the survivors now fail
+  # the cold gate (arg_cost ~90k-966k vs incoming ~500-128k), so
+  # SPAN=0 evicts nothing there.
   # Asserts both directions: the veto refuses them all, and with the
   # veto off the fixture still evicts (otherwise it no longer exercises
   # the gate).

@@ -1,0 +1,889 @@
+; diffcheck-facts: nonnull=v0,v14,v2,v4,v6,v8 noalias=v0,v14,v2,v4,v6,v8 scopedna=v15,v16,v17 deref=v0:0:w,v14:0:w,v2:0:w,v4:0:w,v6:0:w,v8:0:w frozen= nowrite= derived=v107:v0,v109:v8,v112:v17,v117:v2,v123:v2,v140:v6,v179:v6,v189:v8,v196:v21,v202:v8,v205:v21,v209:v8,v224:v8,v240:v8,v262:v6,v270:v6,v280:v4,v285:v4,v293:v0,v301:v293,v305:v0,v313:v305,v318:v0,v326:v16,v349:v6,v355:v6,v44:v8,v50:v8,v59:v0,v61:v59,v67:v0,v69:v67,v73:v0,v76:v15,v79:v0,v85:v0,v91:v0 self=_RINvNtNtCs2A1cQcPLfhS_6brotli3enc7cluster22BrotliHistogramCombineNtNtB4_9histogram16HistogramLiteralECs5RIHywoGu6C_9benchmark
+; diffcheck-nocap: fn1:0:18446744073709551615,fn1:10:8,fn1:2:18446744073709551615,fn1:6:18446744073709551615,fn1:8:18446744073709551615
+; diffcheck-names: fn0:_RNvNtCscyJ6arFbMDT_4core9panicking18panic_bounds_check,fn1:_RINvNtNtCs2A1cQcPLfhS_6brotli3enc7cluster27BrotliCompareAndPushToQueueNtNtB4_9histogram16HistogramLiteralECs5RIHywoGu6C_9benchmark
+; diffcheck-lifetimes: s7::b0:1,s8::b0:1,s6::b1:1,s6::b2:0,s7::b4:0,s8::b4:0,s9::b48:1,s9::b49:0,s4::b59:1,s4::b60:0,s3::b68:1,s3::b69:0,s0::b73:1,s0::b74:0,s0:i229:b77:0,s2::b78:1,s1::b92:1,s1:i315:b96:0,s2::b97:0,s2::b98:0,s3:i349:b104:0,s4::b111:0,s9:i432:b127:0,s5::b130:1,s5::b131:0,s6::b131:0,s5:i472:b136:0
+; diffcheck-bregion: b0=r0,b1=r0,b2=r0,b3=r0,b4=r0,b5=r0,b6=r0,b7=r0,b8=r0,b9=r0,b10=r0,b11=r1,b12=r1,b13=r1,b14=r2,b15=r1,b16=r1,b17=r1,b18=r3,b19=r1,b20=r1,b21=r4,b22=r1,b23=r1,b24=r5,b25=r1,b26=r1,b27=r6,b28=r1,b29=r1,b30=r7,b31=r1,b32=r8,b33=r9,b34=r8,b35=r8,b36=r8,b37=r8,b38=r8,b39=r1,b40=r10,b41=r11,b42=r10,b43=r10,b44=r10,b45=r10,b46=r10,b47=r1,b48=r1,b49=r1,b50=r0,b51=r0,b52=r0,b53=r12,b54=r0,b55=r0,b56=r0,b57=r0,b58=r0,b59=r0,b60=r0,b61=r0,b62=r0,b63=r0,b64=r0,b65=r0,b66=r0,b67=r0,b68=r0,b69=r0,b70=r0,b71=r0,b72=r0,b73=r0,b74=r0,b75=r0,b76=r0,b77=r0,b78=r0,b79=r0,b80=r0,b81=r0,b82=r0,b83=r0,b84=r0,b85=r0,b86=r0,b87=r0,b88=r0,b89=r0,b90=r0,b91=r0,b92=r0,b93=r0,b94=r0,b95=r0,b96=r0,b97=r0,b98=r0,b99=r0,b100=r0,b101=r0,b102=r0,b103=r0,b104=r0,b105=r0,b106=r0,b107=r0,b108=r0,b109=r0,b110=r0,b111=r0,b112=r1,b113=r1,b114=r13,b115=r1,b116=r1,b117=r1,b118=r1,b119=r14,b120=r1,b121=r1,b122=r1,b123=r1,b124=r15,b125=r1,b126=r1,b127=r1,b128=r0,b129=r0,b130=r0,b131=r0,b132=r0,b133=r0,b134=r0,b135=r0,b136=r0
+; diffcheck-rparent: r10<r1,r11<r10,r12<r0,r13<r1,r14<r1,r15<r1,r1<r0,r2<r1,r3<r1,r4<r1,r5<r1,r6<r1,r7<r1,r8<r1,r9<r8
+; diffcheck-rnn: v0:r1,v107:r12
+; diffcheck-undef: v32,v80,v81,v86,v87,v92,v93,v100,v103,v127,v130,v152,v155,v167,v170,v183,v243,v271,v286,v294,v295,v306,v307,v319,v320,v327,v336,v339,v340,v359
+; diffcheck-syms: u0:20=_RINvNtNtCs2A1cQcPLfhS_6brotli3enc7cluster27BrotliCompareAndPushToQueueNtNtB4_9histogram16HistogramLiteralECs5RIHywoGu6C_9benchmark,u0:27=_RNvNtCscyJ6arFbMDT_4core9panicking18panic_bounds_check,u1:17=__rcg_alloc.187,u1:22=__rcg_alloc.197,u1:23=__rcg_alloc.199,u1:24=__rcg_alloc.201,u1:25=__rcg_alloc.203,u1:26=__rcg_alloc.205,u1:28=__rcg_alloc.209,u1:31=__rcg_alloc.215,u1:32=__rcg_alloc.217,u1:33=__rcg_alloc.219,u1:34=__rcg_alloc.221,u1:36=__rcg_alloc.225,u1:37=__rcg_alloc.227,u1:87=__rcg_alloc.334,u1:88=__rcg_alloc.336,u1:93=__rcg_alloc.346,u1:94=__rcg_alloc.348,u1:95=__rcg_alloc.350
+; diffcheck-data: __rcg_alloc.187=00000000000000005f00000000000000a00000000c000000/0+d+__rcg_alloc.156+0,__rcg_alloc.197=00000000000000005f00000000000000ad00000018000000/0+d+__rcg_alloc.156+0,__rcg_alloc.199=00000000000000005f00000000000000ae0000001d000000/0+d+__rcg_alloc.156+0,__rcg_alloc.201=00000000000000005f00000000000000b900000014000000/0+d+__rcg_alloc.156+0,__rcg_alloc.203=00000000000000005f00000000000000e800000011000000/0+d+__rcg_alloc.156+0,__rcg_alloc.205=00000000000000005f00000000000000ca00000030000000/0+d+__rcg_alloc.156+0,__rcg_alloc.209=00000000000000005f00000000000000d90000001d000000/0+d+__rcg_alloc.156+0,__rcg_alloc.215=00000000000000005f00000000000000d70000001d000000/0+d+__rcg_alloc.156+0,__rcg_alloc.217=00000000000000005f00000000000000bb00000030000000/0+d+__rcg_alloc.156+0,__rcg_alloc.219=00000000000000005f00000000000000bb00000019000000/0+d+__rcg_alloc.156+0,__rcg_alloc.221=00000000000000005f00000000000000b200000010000000/0+d+__rcg_alloc.156+0,__rcg_alloc.225=00000000000000005f000000000000009400000015000000/0+d+__rcg_alloc.156+0,__rcg_alloc.227=00000000000000005f000000000000009500000015000000/0+d+__rcg_alloc.156+0,__rcg_alloc.334=00000000000000006100000000000000b201000012000000/0+d+__rcg_alloc.319+0,__rcg_alloc.336=00000000000000006100000000000000b301000012000000/0+d+__rcg_alloc.319+0,__rcg_alloc.346=00000000000000006100000000000000ba01000013000000/0+d+__rcg_alloc.319+0,__rcg_alloc.348=00000000000000006100000000000000ba0100003b000000/0+d+__rcg_alloc.319+0,__rcg_alloc.350=00000000000000006100000000000000bb01000009000000/0+d+__rcg_alloc.319+0
+function u0:0(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 apple_aarch64 {
+    ss0 = explicit_slot 16, align = 8
+    ss1 = explicit_slot 16, align = 4
+    ss2 = explicit_slot 16, align = 4
+    ss3 = explicit_slot 16, align = 8
+    ss4 = explicit_slot 16, align = 8
+    ss5 = explicit_slot 16, align = 8
+    ss6 = explicit_slot 16, align = 8
+    ss7 = explicit_slot 8, align = 8
+    ss8 = explicit_slot 8, align = 8
+    ss9 = explicit_slot 16, align = 8
+    gv0 = symbol colocated u1:17
+    gv1 = symbol colocated u1:87
+    gv2 = symbol colocated u1:88
+    gv3 = symbol colocated u1:22
+    gv4 = symbol colocated u1:23
+    gv5 = symbol colocated u1:24
+    gv6 = symbol colocated u1:25
+    gv7 = symbol colocated u1:26
+    gv8 = symbol colocated u1:28
+    gv9 = symbol colocated u1:31
+    gv10 = symbol colocated u1:32
+    gv11 = symbol colocated u1:33
+    gv12 = symbol colocated u1:34
+    gv13 = symbol colocated u1:93
+    gv14 = symbol colocated u1:94
+    gv15 = symbol colocated u1:95
+    gv16 = symbol colocated u1:36
+    gv17 = symbol colocated u1:37
+    sig0 = (i64, i64, i64) apple_aarch64
+    sig1 = (i64, i64, i64, i64, i32, i32, i64, i64, i64, i64, i64) tail
+    fn0 = colocated u0:27 sig0
+    fn1 = colocated u0:20 sig1
+
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64):
+    v18 = iconst.i64 0
+    v19 = stack_addr.i64 ss0
+    v20 = stack_addr.i64 ss1
+    v21 = stack_addr.i64 ss2
+    v22 = stack_addr.i64 ss3
+    v23 = stack_addr.i64 ss4
+    v24 = stack_addr.i64 ss5
+    v25 = stack_addr.i64 ss6
+    v26 = stack_addr.i64 ss7
+    v27 = stack_addr.i64 ss8
+    v28 = f32const 0.0
+    v29 = iconst.i64 1
+    v30 = iconst.i64 0
+    v31 = iconst.i64 0
+    jump block1(v31, v10, v29, v28, v30)  ; v31 = 0, v29 = 1, v28 = 0.0, v30 = 0
+
+block1(v33: i64, v361: i64, v365: i64, v369: f32, v454: i64):
+    v329 -> v33
+    v335 -> v361
+    v32 = iconst.i64 0
+    v34 = icmp ult v33, v10
+    brif v34, block3, block2
+
+block2:
+    jump block4(v361, v365, v369, v454)
+
+block4(v35: i64, v36: i64, v368: f32, v463: i64):
+    v38 -> v35
+    v364 -> v35
+    v374 -> v35
+    v457 -> v35
+    v458 -> v35
+    v459 -> v35
+    v403 -> v36
+    v464 -> v36
+    v465 -> v36
+    v466 -> v36
+    v46 -> v368
+    v414 -> v368
+    v467 -> v368
+    v468 -> v368
+    v469 -> v368
+    v386 -> v463
+    v460 -> v463
+    v461 -> v463
+    v462 -> v463
+    v37 = icmp ugt v35, v36
+    brif v37, block6, block5
+
+block5:
+    return v38
+
+block6:
+    v39 = iconst.i64 0
+    v40 = icmp ult v39, v9  ; v39 = 0
+    brif v40, block7, block8
+
+block8 cold:
+    v41 = iconst.i64 0
+    v42 = symbol_value.i64 gv0
+    call fn0(v41, v9, v42)  ; v41 = 0
+    trap user250
+
+block7:
+    v43 = iconst.i64 12
+    v44 = iadd.i64 v8, v43  ; v43 = 12
+    v45 = load.f32 notrap v44
+    v47 = fcmp ge v45, v46
+    brif v47, block10, block9
+
+block9:
+    jump block11
+
+block11:
+    v48 = load.i32 notrap v8
+    jump block12
+
+block12:
+    v49 = iconst.i64 4
+    v50 = iadd.i64 v8, v49  ; v49 = 4
+    v51 = load.i32 notrap v50
+    v52 = uextend.i64 v48
+    v53 = uextend.i64 v51
+    jump block81
+
+block81:
+    v54 = stack_addr.i64 ss9
+    v55 = icmp.i64 ult v53, v1
+    brif v55, block82, block84
+
+block84 cold:
+    v56 = symbol_value.i64 gv1
+    call fn0(v53, v1, v56)
+    trap user250
+
+block82:
+    v57 = iconst.i64 1040
+    v58 = imul.i64 v53, v57  ; v57 = 1040
+    v59 = iadd.i64 v0, v58
+    jump block113
+
+block113:
+    v60 = iconst.i64 1024
+    v61 = iadd.i64 v59, v60  ; v60 = 1024
+    v62 = load.i64 notrap v61
+    jump block83
+
+block83:
+    v63 = icmp.i64 ult v52, v1
+    brif v63, block85, block87
+
+block87 cold:
+    v64 = symbol_value.i64 gv2
+    call fn0(v52, v1, v64)
+    trap user250
+
+block85:
+    v65 = iconst.i64 1040
+    v66 = imul.i64 v52, v65  ; v65 = 1040
+    v67 = iadd.i64 v0, v66
+    jump block114
+
+block114:
+    v68 = iconst.i64 1024
+    v69 = iadd.i64 v67, v68  ; v68 = 1024
+    v70 = load.i64 notrap v69
+    jump block86
+
+block86:
+    jump block88
+
+block88:
+    v71 = iconst.i64 1040
+    v72 = imul.i64 v52, v71  ; v71 = 1040
+    v73 = iadd.i64 v0, v72
+    v74 = iadd.i64 v62, v70
+    jump block115(v73)
+
+block115(v15: i64):
+    v75 = iconst.i64 1024
+    v76 = iadd v15, v75  ; v75 = 1024
+    store.i64 notrap v74, v76
+    jump block89
+
+block89:
+    jump block90
+
+block90:
+    v77 = iconst.i64 1040
+    v78 = imul.i64 v52, v77  ; v77 = 1040
+    v79 = iadd.i64 v0, v78
+    jump block116
+
+block116:
+    v80 = iconst.i64 0
+    v81 = iconst.i64 0
+    v82 = iconst.i64 256
+    jump block91
+
+block91:
+    jump block92
+
+block92:
+    v83 = iconst.i64 1040
+    v84 = imul.i64 v52, v83  ; v83 = 1040
+    v85 = iadd.i64 v0, v84
+    jump block117
+
+block117:
+    v86 = iconst.i64 0
+    v87 = iconst.i64 0
+    v88 = iconst.i64 256
+    jump block93
+
+block93:
+    jump block94
+
+block94:
+    v89 = iconst.i64 1040
+    v90 = imul.i64 v53, v89  ; v89 = 1040
+    v91 = iadd.i64 v0, v90
+    jump block118
+
+block118:
+    v92 = iconst.i64 0
+    v93 = iconst.i64 0
+    v94 = iconst.i64 256
+    jump block95
+
+block95:
+    jump block119
+
+block119:
+    jump block125
+
+block125:
+    v95 = icmp.i64 ult v88, v94  ; v88 = 256, v94 = 256
+    jump block120
+
+block120:
+    jump block121
+
+block121:
+    brif.i8 v95, block123, block122
+
+block122:
+    jump block124(v94)  ; v94 = 256
+
+block123:
+    jump block124(v88)  ; v88 = 256
+
+block124(v96: i64):
+    jump block96
+
+block96:
+    jump block126
+
+block126:
+    jump block132
+
+block132:
+    v97 = icmp.i64 ult v82, v96  ; v82 = 256
+    jump block127
+
+block127:
+    jump block128
+
+block128:
+    brif.i8 v97, block130, block129
+
+block129:
+    jump block131(v96)
+
+block130:
+    jump block131(v82)  ; v82 = 256
+
+block131(v98: i64):
+    jump block97
+
+block97:
+    v99 = iconst.i64 0
+    jump block98(v99)  ; v99 = 0
+
+block98(v101: i64):
+    v287 -> v101
+    v100 = iconst.i64 0
+    v102 = icmp ult v101, v98
+    brif v102, block100, block99
+
+block99:
+    v103 = iconst.i64 0
+    jump block13
+
+block13:
+    v104 = icmp.i64 ult v52, v1
+    jump block14
+
+block14:
+    v105 = iconst.i64 1040
+    v106 = imul.i64 v52, v105  ; v105 = 1040
+    v107 = iadd.i64 v0, v106
+    jump block15
+
+block15:
+    v108 = iconst.i64 8
+    v109 = iadd.i64 v8, v108  ; v108 = 8
+    v110 = load.f32 notrap v109
+    jump block136(v107)
+
+block136(v17: i64):
+    v111 = iconst.i64 1032
+    v112 = iadd v17, v111  ; v111 = 1032
+    store.f32 notrap v110, v112
+    jump block16
+
+block16:
+    v113 = icmp.i64 ult v53, v3
+    brif v113, block17, block18
+
+block18 cold:
+    v114 = symbol_value.i64 gv3
+    call fn0(v53, v3, v114)
+    trap user250
+
+block17:
+    v115 = iconst.i64 4
+    v116 = imul.i64 v53, v115  ; v115 = 4
+    v117 = iadd.i64 v2, v116
+    v118 = load.i32 notrap v117
+    v119 = icmp.i64 ult v52, v3
+    brif v119, block19, block20
+
+block20 cold:
+    v120 = symbol_value.i64 gv4
+    call fn0(v52, v3, v120)
+    trap user250
+
+block19:
+    v121 = iconst.i64 4
+    v122 = imul.i64 v52, v121  ; v121 = 4
+    v123 = iadd.i64 v2, v122
+    v124 = load.i32 notrap v123
+    v125 = iadd.i32 v118, v124
+    store notrap v125, v123
+    v126 = iconst.i64 0
+    jump block21(v126, v374, v386, v403, v414)  ; v126 = 0
+
+block21(v128: i64, v373: i64, v385: i64, v402: i64, v413: f32):
+    v272 -> v128
+    v440 -> v373
+    v384 -> v385
+    v441 -> v385
+    v401 -> v402
+    v442 -> v402
+    v412 -> v413
+    v443 -> v413
+    v127 = iconst.i64 0
+    v129 = icmp ult v128, v11
+    brif v129, block23, block22
+
+block22:
+    v130 = iconst.i64 0
+    v131 = iconst.i64 0
+    jump block24(v131, v373)  ; v131 = 0
+
+block24(v132: i64, v133: i64):
+    v135 -> v132
+    v143 -> v132
+    v147 -> v132
+    v146 -> v133
+    v376 -> v133
+    v134 = icmp ult v132, v133
+    brif v134, block26, block25
+
+block25:
+    jump block27(v133, v385, v402, v413)
+
+block26:
+    v136 = icmp.i64 ult v135, v7
+    brif v136, block28, block29
+
+block29 cold:
+    v137 = symbol_value.i64 gv5
+    call fn0(v135, v7, v137)
+    trap user250
+
+block28:
+    v138 = iconst.i64 4
+    v139 = imul.i64 v135, v138  ; v138 = 4
+    v140 = iadd.i64 v6, v139
+    v141 = load.i32 notrap v140
+    v142 = icmp.i32 eq v51, v141
+    brif v142, block31, block30
+
+block30:
+    v144 = iconst.i64 1
+    v145 = iadd.i64 v143, v144  ; v144 = 1
+    jump block24(v145, v376)
+
+block31:
+    v148 = isub.i64 v146, v147
+    v149 = iconst.i64 1
+    v150 = isub v148, v149  ; v149 = 1
+    v151 = iconst.i64 0
+    jump block32(v151, v146, v147, v384, v401, v412)  ; v151 = 0
+
+block32(v153: i64, v379: i64, v381: i64, v388: i64, v405: i64, v416: f32):
+    v250 -> v153
+    v377 -> v379
+    v380 -> v379
+    v254 -> v381
+    v264 -> v381
+    v382 -> v381
+    v389 -> v388
+    v406 -> v405
+    v417 -> v416
+    v152 = iconst.i64 0
+    v154 = icmp ult v153, v150
+    brif v154, block34, block33
+
+block33:
+    v155 = iconst.i64 0
+    jump block27(v377, v388, v405, v416)
+
+block27(v156: i64, v383: i64, v400: i64, v411: f32):
+    v157 = iconst.i64 1
+    v158 = isub v156, v157  ; v157 = 1
+    v159 = iconst.i64 0
+    v160 = iconst.i64 0
+    jump block35(v160, v383, v159, v158, v400, v411)  ; v160 = 0, v159 = 0
+
+block35(v161: i64, v162: i64, v391: i64, v393: i64, v399: i64, v410: f32):
+    v184 -> v161
+    v247 -> v161
+    v423 -> v161
+    v424 -> v161
+    v425 -> v161
+    v390 -> v162
+    v426 -> v162
+    v427 -> v162
+    v428 -> v162
+    v164 -> v391
+    v219 -> v391
+    v235 -> v391
+    v421 -> v391
+    v422 -> v391
+    v429 -> v391
+    v165 -> v393
+    v394 -> v393
+    v430 -> v393
+    v431 -> v393
+    v432 -> v393
+    v407 -> v399
+    v433 -> v399
+    v434 -> v399
+    v435 -> v399
+    v418 -> v410
+    v436 -> v410
+    v437 -> v410
+    v438 -> v410
+    v163 = icmp ult v161, v162
+    brif v163, block37, block36
+
+block36:
+    v166 = iconst.i64 0
+    jump block38(v166, v165, v399, v410, v164)  ; v166 = 0
+
+block38(v168: i64, v396: i64, v398: i64, v409: f32, v420: i64):
+    v171 -> v168
+    v363 -> v396
+    v397 -> v396
+    v367 -> v398
+    v408 -> v398
+    v371 -> v409
+    v419 -> v409
+    v181 -> v420
+    v167 = iconst.i64 0
+    v169 = icmp ult v168, v165
+    brif v169, block40, block39
+
+block39:
+    v170 = iconst.i64 0
+    jump block4(v363, v367, v371, v420)
+
+block40:
+    v172 = iconst.i64 1
+    v173 = iadd.i64 v171, v172  ; v172 = 1
+    v395 -> v173
+    v174 = iconst.i64 1
+    v175 = icmp.i64 ult v171, v7
+    brif v175, block41, block42
+
+block42 cold:
+    v176 = symbol_value.i64 gv6
+    call fn0(v171, v7, v176)
+    trap user250
+
+block41:
+    v177 = iconst.i64 4
+    v178 = imul.i64 v171, v177  ; v177 = 4
+    v179 = iadd.i64 v6, v178
+    v180 = load.i32 notrap v179
+    store.i64 notrap v181, v26
+    call fn1(v0, v1, v2, v3, v48, v180, v13, v14, v8, v9, v26)
+    v182 = load.i64 notrap v26
+    v183 = iconst.i64 0
+    jump block38(v395, v397, v408, v419, v182)
+
+block37:
+    v185 = icmp.i64 ult v184, v9
+    brif v185, block43, block44
+
+block44 cold:
+    v186 = symbol_value.i64 gv7
+    call fn0(v184, v9, v186)
+    trap user250
+
+block43:
+    v187 = iconst.i64 16
+    v188 = imul.i64 v184, v187  ; v187 = 16
+    v189 = iadd.i64 v8, v188
+    v190 = iconst.i64 16
+    v191 = load.i64 notrap v189
+    v192 = load.i64 notrap v189+8
+    store notrap v191, v21
+    store notrap v192, v21+8
+    v193 = load.i32 notrap v21
+    v194 = icmp.i32 eq v48, v193
+    brif v194, block46, block45
+
+block45:
+    v195 = iconst.i64 4
+    v196 = iadd.i64 v21, v195  ; v195 = 4
+    v197 = load.i32 notrap v196
+    v198 = icmp.i32 eq v48, v197
+    brif v198, block46, block47
+
+block47:
+    v199 = icmp.i32 eq v51, v193
+    brif v199, block46, block48
+
+block48:
+    v200 = icmp.i32 eq v51, v197
+    brif v200, block46, block49
+
+block49:
+    jump block50
+
+block50:
+    v201 = iconst.i64 12
+    v202 = iadd.i64 v8, v201  ; v201 = 12
+    v203 = load.f32 notrap v202
+    v204 = iconst.i64 12
+    v205 = iadd.i64 v21, v204  ; v204 = 12
+    v206 = load.f32 notrap v205
+    v207 = fcmp ne v203, v206
+    brif v207, block52, block51
+
+block51:
+    v208 = iconst.i64 4
+    v209 = iadd.i64 v8, v208  ; v208 = 4
+    v210 = load.i32 notrap v209
+    v211 = load.i32 notrap v8
+    v212 = isub v210, v211
+    v213 = isub.i32 v197, v193
+    v214 = icmp ugt v212, v213
+    jump block53(v214)
+
+block52:
+    v215 = fcmp.f32 gt v203, v206
+    jump block53(v215)
+
+block53(v216: i8):
+    v217 = iconst.i8 1
+    v218 = band v216, v217  ; v217 = 1
+    brif v218, block55, block54
+
+block54:
+    v220 = icmp.i64 ult v219, v9
+    brif v220, block56, block57
+
+block57 cold:
+    v221 = symbol_value.i64 gv8
+    call fn0(v219, v9, v221)
+    trap user250
+
+block56:
+    v222 = iconst.i64 16
+    v223 = imul.i64 v219, v222  ; v222 = 16
+    v224 = iadd.i64 v8, v223
+    v225 = iconst.i64 16
+    v226 = load.i64 notrap v21
+    v227 = load.i64 notrap v21+8
+    store notrap v226, v224
+    store notrap v227, v224+8
+    jump block58(v219)
+
+block55:
+    jump block59
+
+block59:
+    v228 = load.i64 notrap v8
+    v229 = iconst.i64 8
+    v230 = iadd.i64 v8, v229  ; v229 = 8
+    v231 = load.i64 notrap v230
+    jump block60
+
+block60:
+    v232 = iconst.i64 16
+    v233 = load.i64 notrap v21
+    v234 = load.i64 notrap v21+8
+    store notrap v233, v8
+    store notrap v234, v8+8
+    v236 = icmp.i64 ult v235, v9
+    brif v236, block61, block62
+
+block62 cold:
+    v237 = symbol_value.i64 gv9
+    call fn0(v235, v9, v237)
+    trap user250
+
+block61:
+    v238 = iconst.i64 16
+    v239 = imul.i64 v235, v238  ; v238 = 16
+    v240 = iadd.i64 v8, v239
+    v241 = iconst.i64 8
+    v242 = iadd v240, v241  ; v241 = 8
+    store.i64 notrap v228, v240
+    store.i64 notrap v231, v242
+    jump block58(v422)
+
+block58(v244: i64):
+    v243 = iconst.i8 0
+    v245 = iconst.i64 1
+    v246 = iadd v244, v245  ; v245 = 1
+    jump block63(v246)
+
+block46:
+    jump block63(v391)
+
+block63(v392: i64):
+    v248 = iconst.i64 1
+    v249 = iadd.i64 v247, v248  ; v248 = 1
+    jump block35(v249, v390, v392, v394, v407, v418)
+
+block34:
+    v251 = iconst.i64 1
+    v252 = iadd.i64 v250, v251  ; v251 = 1
+    v378 -> v252
+    v253 = iconst.i64 1
+    v255 = iconst.i64 1
+    v256 = iadd.i64 v254, v255  ; v255 = 1
+    v257 = iadd.i64 v250, v256
+    v258 = icmp ult v257, v7
+    brif v258, block64, block65
+
+block65 cold:
+    v259 = symbol_value.i64 gv10
+    call fn0(v257, v7, v259)
+    trap user250
+
+block64:
+    v260 = iconst.i64 4
+    v261 = imul.i64 v257, v260  ; v260 = 4
+    v262 = iadd.i64 v6, v261
+    v263 = load.i32 notrap v262
+    v265 = iadd.i64 v250, v264
+    v266 = icmp ult v265, v7
+    brif v266, block66, block67
+
+block67 cold:
+    v267 = symbol_value.i64 gv11
+    call fn0(v265, v7, v267)
+    trap user250
+
+block66:
+    v268 = iconst.i64 4
+    v269 = imul.i64 v265, v268  ; v268 = 4
+    v270 = iadd.i64 v6, v269
+    store.i32 notrap v263, v270
+    v271 = iconst.i64 0
+    jump block32(v378, v380, v382, v389, v406, v417)
+
+block23:
+    v273 = iconst.i64 1
+    v274 = iadd.i64 v272, v273  ; v273 = 1
+    v439 -> v274
+    v275 = iconst.i64 1
+    v276 = icmp.i64 ult v272, v5
+    brif v276, block68, block69
+
+block69 cold:
+    v277 = symbol_value.i64 gv12
+    call fn0(v272, v5, v277)
+    trap user250
+
+block68:
+    v278 = iconst.i64 4
+    v279 = imul.i64 v272, v278  ; v278 = 4
+    v280 = iadd.i64 v4, v279
+    v281 = load.i32 notrap v280
+    v282 = icmp.i32 eq v51, v281
+    brif v282, block71, block70
+
+block70:
+    jump block72(v274, v373, v385, v402, v413)
+
+block71:
+    jump block73
+
+block73:
+    v283 = iconst.i64 4
+    v284 = imul.i64 v272, v283  ; v283 = 4
+    v285 = iadd.i64 v4, v284
+    store.i32 notrap v48, v285
+    jump block72(v439, v440, v441, v442, v443)
+
+block72(v372: i64, v375: i64, v387: i64, v404: i64, v415: f32):
+    v286 = iconst.i64 0
+    jump block21(v372, v375, v387, v404, v415)
+
+block100:
+    v288 = iconst.i64 1
+    v289 = iadd.i64 v287, v288  ; v288 = 1
+    v456 -> v289
+    v455 -> v456
+    v290 = iconst.i64 1
+    jump block101
+
+block101:
+    v291 = iconst.i64 1040
+    v292 = imul.i64 v52, v291  ; v291 = 1040
+    v293 = iadd.i64 v0, v292
+    jump block133
+
+block133:
+    v294 = iconst.i64 0
+    v295 = iconst.i64 0
+    v296 = iconst.i64 256
+    jump block102
+
+block102:
+    v297 = icmp.i64 ult v287, v296  ; v296 = 256
+    brif v297, block103, block104
+
+block104 cold:
+    v298 = symbol_value.i64 gv13
+    call fn0(v287, v296, v298)  ; v296 = 256
+    trap user250
+
+block103:
+    v299 = iconst.i64 4
+    v300 = imul.i64 v287, v299  ; v299 = 4
+    v301 = iadd.i64 v293, v300
+    v302 = load.i32 notrap v301
+    jump block105
+
+block105:
+    v303 = iconst.i64 1040
+    v304 = imul.i64 v53, v303  ; v303 = 1040
+    v305 = iadd.i64 v0, v304
+    jump block134
+
+block134:
+    v306 = iconst.i64 0
+    v307 = iconst.i64 0
+    v308 = iconst.i64 256
+    jump block106
+
+block106:
+    v309 = icmp.i64 ult v287, v308  ; v308 = 256
+    brif v309, block107, block108
+
+block108 cold:
+    v310 = symbol_value.i64 gv14
+    call fn0(v287, v308, v310)  ; v308 = 256
+    trap user250
+
+block107:
+    v311 = iconst.i64 4
+    v312 = imul.i64 v287, v311  ; v311 = 4
+    v313 = iadd.i64 v305, v312
+    v314 = load.i32 notrap v313
+    v315 = iadd.i32 v302, v314
+    jump block109
+
+block109:
+    v316 = iconst.i64 1040
+    v317 = imul.i64 v52, v316  ; v316 = 1040
+    v318 = iadd.i64 v0, v317
+    jump block135(v318)
+
+block135(v16: i64):
+    v319 = iconst.i64 0
+    v320 = iconst.i64 0
+    v321 = iconst.i64 256
+    jump block110
+
+block110:
+    v322 = icmp.i64 ult v287, v321  ; v321 = 256
+    brif v322, block111, block112
+
+block112 cold:
+    v323 = symbol_value.i64 gv15
+    call fn0(v287, v321, v323)  ; v321 = 256
+    trap user250
+
+block111:
+    v324 = iconst.i64 4
+    v325 = imul.i64 v287, v324  ; v324 = 4
+    v326 = iadd.i64 v16, v325
+    store.i32 notrap v315, v326
+    v327 = iconst.i64 0
+    jump block98(v455)
+
+block10:
+    v328 = f32const 0x1.2ced32p126
+    jump block4(v364, v12, v328, v463)  ; v328 = 0x1.2ced32p126
+
+block3:
+    v330 = iconst.i64 1
+    v331 = iadd.i64 v329, v330  ; v330 = 1
+    v332 = iconst.i64 1
+    v333 = iconst.i64 1
+    v334 = iadd.i64 v329, v333  ; v333 = 1
+    jump block74(v334, v331, v335, v365, v369, v454)
+
+block74(v337: i64, v445: i64, v447: i64, v449: i64, v451: f32, v453: i64):
+    v341 -> v337
+    v360 -> v445
+    v446 -> v445
+    v362 -> v447
+    v448 -> v447
+    v366 -> v449
+    v450 -> v449
+    v370 -> v451
+    v452 -> v451
+    v357 -> v453
+    v336 = iconst.i64 0
+    v338 = icmp ult v337, v335
+    brif v338, block76, block75
+
+block75:
+    v339 = iconst.i64 0
+    v340 = iconst.i64 0
+    jump block1(v360, v362, v366, v370, v453)
+
+block76:
+    v342 = iconst.i64 1
+    v343 = iadd.i64 v341, v342  ; v342 = 1
+    v444 -> v343
+    v344 = iconst.i64 1
+    v345 = icmp.i64 ult v329, v7
+    brif v345, block77, block78
+
+block78 cold:
+    v346 = symbol_value.i64 gv16
+    call fn0(v329, v7, v346)
+    trap user250
+
+block77:
+    v347 = iconst.i64 4
+    v348 = imul.i64 v329, v347  ; v347 = 4
+    v349 = iadd.i64 v6, v348
+    v350 = load.i32 notrap v349
+    v351 = icmp.i64 ult v341, v7
+    brif v351, block79, block80
+
+block80 cold:
+    v352 = symbol_value.i64 gv17
+    call fn0(v341, v7, v352)
+    trap user250
+
+block79:
+    v353 = iconst.i64 4
+    v354 = imul.i64 v341, v353  ; v353 = 4
+    v355 = iadd.i64 v6, v354
+    v356 = load.i32 notrap v355
+    store.i64 notrap v357, v26
+    call fn1(v0, v1, v2, v3, v350, v356, v13, v14, v8, v9, v26)
+    v358 = load.i64 notrap v26
+    v359 = iconst.i64 0
+    jump block74(v444, v446, v448, v450, v452, v358)
+}
