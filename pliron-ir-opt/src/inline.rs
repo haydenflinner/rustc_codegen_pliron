@@ -588,6 +588,10 @@ const B_BCOUNT: u8 = 1 << 2;
 struct CalleeTags {
     /// `blocks(ctx, callee)` — cached so each inline skips the collect.
     src: Vec<Ptr<BasicBlock>>,
+    /// `(src block, call op)` pairs in body order — the call ops a clone
+    /// carries, mapped through `IrMapping` at clone time so the rescan
+    /// worklist enqueues them without re-walking the clone blocks.
+    call_ops: Vec<(Ptr<BasicBlock>, Ptr<Operation>)>,
     blocks: Vec<(Ptr<BasicBlock>, u8)>,
     ops: Vec<(Ptr<Operation>, u16)>,
     vals: Vec<(Value, u8)>,
@@ -672,6 +676,9 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             let mut m = 0;
             if st.calls.contains(op) {
                 m |= OP_CALLS;
+            }
+            if m & OP_CALLS != 0 || Operation::is_op::<CallOp>(op, ctx) {
+                tags.call_ops.push((b, op));
             }
             if st.intrinsics.contains(op) {
                 m |= OP_INTRINSICS;
@@ -2039,6 +2046,14 @@ pub fn run(
         crate::inline_cost::SpecCost,
     > = FxHashMap::default();
     let mut spec_cache: FxHashMap<(String, Vec<Option<u128>>), crate::inline_cost::SpecCost> = FxHashMap::default();
+    // Per-(callee, specmem) `cost_of_ref` setups (block list, predecessor
+    // counts, aliases, escaped slots) — rebuilt per call site otherwise.
+    // The current caller's own entry is dropped at the end of each round's
+    // call phase: its body is the one thing inlining rewrites.
+    let specmem_env = crate::env_is("PLIRON_INLINE_SPECMEM", "1");
+    let refsetups: std::cell::RefCell<
+        FxHashMap<(Ptr<Operation>, bool), crate::inline_cost::RefSetup>,
+    > = std::cell::RefCell::new(FxHashMap::default());
     let cold_sites = crate::env_is("PLIRON_INLINE_COLD", "1");
     let cold_once = crate::env_is("PLIRON_INLINE_COLDONCE", "1");
     // `PLIRON_INLINE_DROPLIM=<n>` (opt-in): a drop-glue callee's threshold
@@ -2382,6 +2397,12 @@ pub fn run(
         let mut blklist = blocks(ctx, caller);
         let mut pending: crate::helpers::SparseMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> =
             Default::default();
+        // Call ops each clone block was created with (`inline_call`'s
+        // second return) — the scan iterates them directly rather than
+        // re-walking every op of every clone.
+        let mut clone_calls: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>> =
+            FxHashMap::default();
+        let mut op_buf: Vec<Ptr<Operation>> = Vec::new();
         // `PLIRON_INLINE_ONCE=3`: this caller already took a single-caller
         // callee that has a loop.
         let mut took_loop = false;
@@ -2402,7 +2423,21 @@ pub fn run(
                 if !done_blocks.insert(b) {
                     continue;
                 }
-                for op in b.deref(ctx).iter(ctx) {
+                // The site candidates of `b`: clone blocks carry their call
+                // list from the clone step; other new blocks (the split
+                // continuation, invoke-split tails, `slow`) are walked — only
+                // ops that can name a callee matter to the checks below.
+                op_buf.clear();
+                if let Some(calls) = clone_calls.get(&b) {
+                    op_buf.extend(calls.iter().copied().filter(|&op| {
+                        op.deref(ctx).get_parent_block() == Some(b)
+                    }));
+                } else {
+                    op_buf.extend(b.deref(ctx).iter(ctx).filter(|&op| {
+                        st.calls.contains(op) || Operation::is_op::<CallOp>(op, ctx)
+                    }));
+                }
+                for op in op_buf.drain(..) {
                     if !bottom_up && st.invokes.contains(op) {
                         continue;
                     }
@@ -2758,7 +2793,13 @@ pub fn run(
                             .collect();
                         *spec_cache
                             .entry((cs.clone(), key))
-                            .or_insert_with(|| crate::inline_cost::spec_cost(ctx, st, ci.op, args))
+                            .or_insert_with(|| {
+                                let mut rs = refsetups.borrow_mut();
+                                let setup = rs
+                                    .entry((ci.op, specmem_env))
+                                    .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
+                                crate::inline_cost::spec_cost_mem_with(ctx, st, ci.op, args, setup)
+                            })
                     };
                     let specleaf_here = specleaf_mode > 0
                         && !f.cold
@@ -2809,7 +2850,11 @@ pub fn run(
                             let sc = *specref_cache
                                 .entry((cs.clone(), key, refs))
                                 .or_insert_with_key(|(_, _, refs)| {
-                                    crate::inline_cost::spec_cost_ref(ctx, st, ci.op, &args, refs)
+                                    let mut rs = refsetups.borrow_mut();
+                                    let setup = rs
+                                        .entry((ci.op, true))
+                                        .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, true));
+                                    crate::inline_cost::spec_cost_ref_with(ctx, st, ci.op, &args, refs, setup)
                                 });
                             let specn = sc.n.saturating_mul(spec_scale) / 100;
                             if pliron_cfg::tracing_on() {
@@ -3170,7 +3215,11 @@ pub fn run(
                         let with = *specref_lean_cache
                             .entry((cs.clone(), key, std::mem::take(&mut site_refs)))
                             .or_insert_with_key(|(_, _, refs)| {
-                                crate::inline_cost::lean_cost_ref(ctx, st, ci.op, &args, &lean_pure, refs).n
+                                let mut rs = refsetups.borrow_mut();
+                                let setup = rs
+                                    .entry((ci.op, true))
+                                    .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, true));
+                                crate::inline_cost::lean_cost_ref_with(ctx, st, ci.op, &args, &lean_pure, refs, setup).n
                             });
                         if pliron_cfg::tracing_on() {
                             tracing::debug!(
@@ -3414,8 +3463,13 @@ pub fn run(
                     inline_call(ctx, st, &mut rw, call, callee, &cs, &sym, tags);
                 // `news[0]` is the split continuation (follows `b` in region
                 // order); the rest are callee clones appended at region end.
-                pending.or_default(b).push(news.remove(0));
-                blklist.extend(news);
+                pending.or_default(b).push(news.remove(0).0);
+                for (nb, calls) in news {
+                    if let Some(calls) = calls {
+                        clone_calls.insert(nb, calls);
+                    }
+                    blklist.push(nb);
+                }
                 if let Some(a) = adj.as_mut() {
                     a.inlined(ctx, st, &sym, &cs);
                 }
@@ -3457,6 +3511,8 @@ pub fn run(
                             work.push(m);
                         }
                         tagcache.remove(&fop);
+                        refsetups.borrow_mut().remove(&(fop, specmem_env));
+                        refsetups.borrow_mut().remove(&(fop, true));
                         freed_ops += erase_body(ctx, fop);
                         st.dead_fns.insert(c);
                     }
@@ -3516,6 +3572,8 @@ pub fn run(
             cleaned.blocks += c.blocks;
         }
         tagcache.remove(&caller);
+        refsetups.borrow_mut().remove(&(caller, specmem_env));
+        refsetups.borrow_mut().remove(&(caller, true));
     }
     if freed_ops > 0 {
         st.purge_dead(ctx);
@@ -5074,7 +5132,7 @@ fn inline_call(
     cs: &str,
     caller: &str,
     tags: &CalleeTags,
-) -> (Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>) {
+) -> (Ptr<BasicBlock>, Vec<(Ptr<BasicBlock>, Option<Vec<Ptr<Operation>>>)>) {
     inline_call_impl(ctx, st, rw, call, callee, cs, caller, tags, None)
 }
 
@@ -5117,7 +5175,11 @@ pub(crate) fn inline_prefix(
     cut: &[(Ptr<BasicBlock>, usize)],
 ) -> Vec<Ptr<BasicBlock>> {
     let tags = callee_tags(ctx, st, callee);
-    inline_call_impl(ctx, st, rw, call, callee, cs, caller, &tags, Some((part, cut))).1
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, &tags, Some((part, cut)))
+        .1
+        .into_iter()
+        .map(|(b, _)| b)
+        .collect()
 }
 
 fn inline_call_impl(
@@ -5130,7 +5192,10 @@ fn inline_call_impl(
     caller: &str,
     tags: &CalleeTags,
     part: Option<(&[Ptr<BasicBlock>], &[(Ptr<BasicBlock>, usize)])>,
-) -> (Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>) {
+) -> (
+    Ptr<BasicBlock>,
+    Vec<(Ptr<BasicBlock>, Option<Vec<Ptr<Operation>>>)>,
+) {
     let (part, cut) = (part.map(|p| p.0), part.map(|p| p.1).unwrap_or(&[]));
     let block = call.deref(ctx).get_parent_block().unwrap();
     let region = block.deref(ctx).get_parent_region().unwrap();
@@ -5434,9 +5499,26 @@ fn inline_call_impl(
             Operation::erase(new, ctx);
         }
     }
+    // Call ops each clone block carries, in op order — the rescan
+    // worklist iterates them instead of re-walking the clone. A call an
+    // invoke split (`end_block_at_invoke`) moved into a tail block reports
+    // that tail as its parent and is picked up by the tail's own scan.
+    let clone_blocks: Vec<Ptr<BasicBlock>> =
+        src.iter().map(|b| map.lookup_block(*b).unwrap()).collect();
+    let mut clone_calls: Vec<Vec<Ptr<Operation>>> = vec![Vec::new(); src.len()];
+    {
+        let pos: FxHashMap<Ptr<BasicBlock>, usize> =
+            src.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+        for &(sb, op) in &tags.call_ops {
+            if let Some(&i) = pos.get(&sb)
+                && let Some(new) = map.lookup_op(op)
+            {
+                clone_calls[i].push(new);
+            }
+        }
+    }
     if unwind.is_some() {
-        let clones: Vec<Ptr<BasicBlock>> = src.iter().map(|b| map.lookup_block(*b).unwrap()).collect();
-        resume_ends(ctx, st, &fresh_invokes, &locals, &clones, caller, cs);
+        resume_ends(ctx, st, &fresh_invokes, &locals, &clone_blocks, caller, cs);
     }
     if let Some(res) = res {
         let ty = res.get_type(ctx);
@@ -5471,8 +5553,13 @@ fn inline_call_impl(
         let rv: Vec<Value> = res.into_iter().collect();
         BrOp::new(ctx, cont, rv).get_operation().insert_at_back(slow, ctx);
         // The blocks made here: not `cont`, which is the caller's own code.
-        let clones = src.iter().map(|b| map.lookup_block(*b).unwrap());
-        return (block, clones.chain(part_new).collect());
+        let news = clone_blocks
+            .into_iter()
+            .zip(clone_calls)
+            .map(|(b, calls)| (b, Some(calls)))
+            .chain(part_new.into_iter().map(|b| (b, None)))
+            .collect();
+        return (block, news);
     }
     frozen_args(ctx, st, cs, caller, src, &map, &args, block);
     nonnull_args(ctx, st, cs, src, &map, &args);
@@ -5488,8 +5575,16 @@ fn inline_call_impl(
         .into_iter()
         .filter_map(|n| end_block_at_invoke(ctx, st, n))
         .collect();
-    let clones = src.iter().map(|b| map.lookup_block(*b).unwrap());
-    (block, std::iter::once(cont).chain(clones).chain(split_blocks).collect())
+    let news = std::iter::once((cont, None))
+        .chain(
+            clone_blocks
+                .into_iter()
+                .zip(clone_calls)
+                .map(|(b, calls)| (b, Some(calls))),
+        )
+        .chain(split_blocks.into_iter().map(|b| (b, None)))
+        .collect();
+    (block, news)
 }
 
 #[cfg(test)]
