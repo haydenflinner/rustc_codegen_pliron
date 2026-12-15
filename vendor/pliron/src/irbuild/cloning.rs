@@ -221,7 +221,7 @@ pub fn clone_operation(
 ///
 /// The returned op is **unlinked**.
 fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping) -> Ptr<Operation> {
-    let (concrete_op, result_types, successors, num_operands, num_regions, attributes, loc) = {
+    let (concrete_op, result_types, successors, num_regions, attributes, loc) = {
         let op_ref = op.deref(ctx);
         let successors: Vec<Ptr<BasicBlock>> = op_ref
             .successors(ctx)
@@ -231,7 +231,6 @@ fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping)
             op_ref.concrete_op_info(),
             op_ref.result_types(ctx).collect::<Vec<_>>(),
             successors,
-            op_ref.get_num_operands(),
             op_ref.num_regions(),
             op_ref.attributes().clone(),
             op_ref.loc(),
@@ -239,11 +238,13 @@ fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping)
     };
 
     // No operands yet: they are pushed, remapped, in `fill_operation`.
+    // PLIRON: `Vec::new()`, not `Vec::with_capacity` — `Operation::new`
+    // reads it as a slice only, so the capacity was a dead allocation.
     let new_op = Operation::new(
         ctx,
         concrete_op,
         result_types,
-        Vec::with_capacity(num_operands),
+        Vec::new(),
         successors,
         num_regions,
     );

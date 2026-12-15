@@ -1060,6 +1060,23 @@ fn loop_blocks(ctx: &Context, st: &State, f: Ptr<Operation>) -> FxHashSet<Ptr<Ba
     out
 }
 
+/// `has_loop` memo on `cs`: `entry(cs.clone())` paid a String alloc on
+/// every hit — most lookups hit (recursive groups rescore often).
+fn callee_has_loop(
+    ctx: &Context,
+    st: &State,
+    has_loop: &mut FxHashMap<String, bool>,
+    cs: &str,
+    op: Ptr<Operation>,
+) -> bool {
+    if let Some(&v) = has_loop.get(cs) {
+        return v;
+    }
+    let v = !loop_blocks(ctx, st, op).is_empty();
+    has_loop.insert(cs.to_string(), v);
+    v
+}
+
 /// Parameter indices of `f` that (through loads / GEPs) feed an indirect call's
 /// target: a constant address there (a vtable, a fn pointer) lets `devirt`
 /// make the call direct once `f` is inlined, as LLVM's inline-cost bonus does.
@@ -1269,8 +1286,17 @@ impl Adj {
 
     /// `call` (`sym -> cs`) was inlined: the site is gone, and `cs`'s own
     /// calls now live in `sym` (its out-of-line copy still exists — its
-    /// calls stay).
-    fn inlined(&mut self, ctx: &Context, st: &State, sym: &str, cs: &str) {
+    /// calls stay). `call_ops` is `cs`'s recorded call ops
+    /// (`CalleeTags::call_ops`) — one entry per op `direct_callee` can
+    /// resolve, in body order, preserving per-site multiplicity.
+    fn inlined(
+        &mut self,
+        ctx: &Context,
+        st: &State,
+        sym: &str,
+        cs: &str,
+        call_ops: &[(Ptr<BasicBlock>, Ptr<Operation>)],
+    ) {
         let mut removed = false;
         if let Some(v) = self.callers_of.get_mut(cs) {
             if let Some(p) = v.iter().position(|x| x == sym) {
@@ -1281,9 +1307,17 @@ impl Adj {
         if removed {
             self.solo_note(st, sym, cs, false);
         }
-        for m in callees(ctx, st, cs) {
-            self.solo_note(st, sym, &m, true);
-            self.callers_of.entry(m).or_default().push(sym.to_string());
+        for &(_, op) in call_ops {
+            let Some(m) = direct_callee(ctx, st, op) else {
+                continue;
+            };
+            self.solo_note(st, sym, m, true);
+            match self.callers_of.get_mut(m) {
+                Some(v) => v.push(sym.to_string()),
+                None => {
+                    self.callers_of.insert(m.clone(), vec![sym.to_string()]);
+                }
+            }
         }
     }
 }
@@ -1503,11 +1537,13 @@ pub fn mark_dead_unopt(ctx: &Context, st: &mut State) -> usize {
 pub fn erase_body(ctx: &mut Context, f: Ptr<Operation>) -> usize {
     let bs = blocks(ctx, f);
     let n: usize = bs.iter().map(|&b| b.deref(ctx).iter(ctx).count()).sum();
+    // Drop every use first: intra-body edges (a loop's back edge is a use
+    // of its own header) must all be gone before any block can dealloc.
     for &b in &bs {
         BasicBlock::drop_all_uses(b, ctx);
     }
     for b in bs {
-        BasicBlock::erase(b, ctx);
+        BasicBlock::erase_dead(b, ctx);
     }
     n
 }
@@ -2036,16 +2072,18 @@ pub fn run(
     let specref_scan: usize = crate::env_get("PLIRON_INLINE_SPECREF_SCAN")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1024);
+    // Nested maps keyed `cs` -> const-key -> value: probing borrows `cs`,
+    // so the hit path pays no `cs.clone()` String alloc.
     let mut specref_lean_cache: FxHashMap<
-        (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
-        usize,
+        String,
+        FxHashMap<Vec<Option<u128>>, FxHashMap<Vec<crate::inline_cost::RefConst>, usize>>,
     > = FxHashMap::default();
     let mut specref_images = crate::constload::ImageCache::default();
     let mut specref_cache: FxHashMap<
-        (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
-        crate::inline_cost::SpecCost,
+        String,
+        FxHashMap<Vec<Option<u128>>, FxHashMap<Vec<crate::inline_cost::RefConst>, crate::inline_cost::SpecCost>>,
     > = FxHashMap::default();
-    let mut spec_cache: FxHashMap<(String, Vec<Option<u128>>), crate::inline_cost::SpecCost> = FxHashMap::default();
+    let mut spec_cache: FxHashMap<String, FxHashMap<Vec<Option<u128>>, crate::inline_cost::SpecCost>> = FxHashMap::default();
     // Per-(callee, specmem) `cost_of_ref` setups (block list, predecessor
     // counts, aliases, escaped slots) — rebuilt per call site otherwise.
     // The current caller's own entry is dropped at the end of each round's
@@ -2356,7 +2394,10 @@ pub fn run(
         && callers.is_none()
         && crate::env_is("PLIRON_INLINE_XCGU_LATE", "1");
     for sym in order {
-        let caller = st.funcs[&sym].op;
+        let (caller, caller_tf) = {
+            let cf = &st.funcs[&sym];
+            (cf.op, cf.target_features)
+        };
         if st.opt_skip.contains(&caller) || (late && st.xcgu_made.contains(sym.as_str())) {
             continue;
         }
@@ -2397,6 +2438,10 @@ pub fn run(
         let mut blklist = blocks(ctx, caller);
         let mut pending: crate::helpers::SparseMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> =
             Default::default();
+        // DFS front stack: a block's pending continuations visit right
+        // after it (the order `blklist.splice` used to produce, without
+        // the tail memmove).
+        let mut front: Vec<Ptr<BasicBlock>> = Vec::new();
         // Call ops each clone block was created with (`inline_call`'s
         // second return) — the scan iterates them directly rather than
         // re-walking every op of every clone.
@@ -2415,10 +2460,19 @@ pub fn run(
             let mut loops: Option<FxHashSet<Ptr<BasicBlock>>> = None;
             let mut doomed: Option<FxHashSet<Ptr<BasicBlock>>> = None;
             let mut bi = 0;
-            while let Some(&b) = blklist.get(bi) {
-                bi += 1;
+            front.clear();
+            loop {
+                let Some(b) = front.pop().or_else(|| {
+                    let x = blklist.get(bi).copied();
+                    bi += x.is_some() as usize;
+                    x
+                }) else {
+                    break;
+                };
                 if let Some(tail) = pending.remove(b) {
-                    blklist.splice(bi..bi, tail);
+                    for &t in tail.iter().rev() {
+                        front.push(t);
+                    }
                 }
                 if !done_blocks.insert(b) {
                     continue;
@@ -2457,26 +2511,24 @@ pub fn run(
                             st.xcgu_out.as_ref().unwrap().borrow_mut().note_scan(cs, caller_copy);
                         }
                     }
+                    let f = &st.funcs[cs];
                     // `always_only` profiles `#[inline(always)]` callees
                     // only — the old upfront profiling skipped the rest.
-                    if always_only && !st.funcs[cs].always_inline {
+                    if always_only && !f.always_inline {
                         continue;
                     }
                     // Never inline a callee that requires target features the
                     // caller lacks (matches LLVM's `areInlineCompatible`, prevents
                     // leaking AVX2/SSSE3/etc. ops into baseline functions).
-                    if !crate::state::tf::inline_ok(
-                        st.funcs[&sym].target_features,
-                        st.funcs[cs].target_features,
-                    ) {
+                    if !crate::state::tf::inline_ok(caller_tf, f.target_features) {
                         pliron_cfg::remark!("inline", sym, cs; "reject (target_feature)");
                         if verbose && pliron_cfg::tracing_on() {
                             tracing::debug!(
                                 target: "pliron::inline",
                                 "inline {}: {sym} -> {cs}: reject (target_feature caller={:#x} callee={:#x})",
                                 st.cgu,
-                                st.funcs[&sym].target_features,
-                                st.funcs[cs].target_features,
+                                caller_tf,
+                                f.target_features,
                             );
                         }
                         continue;
@@ -2511,7 +2563,6 @@ pub fn run(
                         }
                         continue;
                     };
-                    let f = &st.funcs[cs];
                     // PGO: a callsite the profile says never ran isn't
                     // worth growing the caller for (`always_inline` is a
                     // semantic requirement and still fires).
@@ -2632,22 +2683,16 @@ pub fn run(
                                         || !loops
                                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                                             .is_empty())
-                                    && *has_loop
-                                        .entry(cs.clone())
-                                        .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty());
+                                    && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op);
                                 if blocked {
                                     free_guard = "loopeng";
                                 }
                                 blocked
                             }
                             && !(once_noloop
-                                && *has_loop
-                                    .entry(cs.clone())
-                                    .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty()))
+                                && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op))
                             && !((once_oneloop || once_manyloops)
-                                && *has_loop
-                                    .entry(cs.clone())
-                                    .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty())
+                                && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op)
                                 && if once_manyloops {
                                     loops
                                         .get_or_insert_with(|| loop_blocks(ctx, st, caller))
@@ -2791,15 +2836,18 @@ pub fn run(
                                 _ => None,
                             })
                             .collect();
-                        *spec_cache
-                            .entry((cs.clone(), key))
-                            .or_insert_with(|| {
-                                let mut rs = refsetups.borrow_mut();
-                                let setup = rs
-                                    .entry((ci.op, specmem_env))
-                                    .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
-                                crate::inline_cost::spec_cost_mem_with(ctx, st, ci.op, args, setup)
-                            })
+                        if let Some(&v) = spec_cache.get(cs.as_str()).and_then(|m| m.get(&key)) {
+                            return v;
+                        }
+                        let v = {
+                            let mut rs = refsetups.borrow_mut();
+                            let setup = rs
+                                .entry((ci.op, specmem_env))
+                                .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
+                            crate::inline_cost::spec_cost_mem_with(ctx, st, ci.op, args, setup)
+                        };
+                        spec_cache.entry(cs.clone()).or_default().insert(key, v);
+                        v
                     };
                     let specleaf_here = specleaf_mode > 0
                         && !f.cold
@@ -2847,15 +2895,28 @@ pub fn run(
                                 })
                                 .collect();
                             let nrefs = refs.len();
-                            let sc = *specref_cache
-                                .entry((cs.clone(), key, refs))
-                                .or_insert_with_key(|(_, _, refs)| {
+                            let sc = if let Some(&v) = specref_cache
+                                .get(cs.as_str())
+                                .and_then(|m| m.get(&key))
+                                .and_then(|m| m.get(&refs))
+                            {
+                                v
+                            } else {
+                                let v = {
                                     let mut rs = refsetups.borrow_mut();
                                     let setup = rs
                                         .entry((ci.op, true))
                                         .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, true));
-                                    crate::inline_cost::spec_cost_ref_with(ctx, st, ci.op, &args, refs, setup)
-                                });
+                                    crate::inline_cost::spec_cost_ref_with(ctx, st, ci.op, &args, &refs, setup)
+                                };
+                                specref_cache
+                                    .entry(cs.clone())
+                                    .or_default()
+                                    .entry(key)
+                                    .or_default()
+                                    .insert(refs, v);
+                                v
+                            };
                             let specn = sc.n.saturating_mul(spec_scale) / 100;
                             if pliron_cfg::tracing_on() {
                                 tracing::debug!(
@@ -3040,7 +3101,7 @@ pub fn run(
                                     })))
                         && (hot_cap == 0
                             || cost <= hot_cap_min
-                            || st.inline_hot_copies.get(&(sym.to_string(), cs.to_string())).copied().unwrap_or(0)
+                            || st.inline_hot_copies.get(sym.as_str()).and_then(|m| m.get(cs.as_str())).copied().unwrap_or(0)
                                 + hot_add.get(cs.as_str()).copied().unwrap_or(0)
                                 < hot_cap)
                         && loops
@@ -3095,9 +3156,7 @@ pub fn run(
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                             .contains(&b)
-                        && *has_loop
-                            .entry(cs.clone())
-                            .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty());
+                        && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op);
                     // `PLIRON_INLINE_SCCLIMIT=1`: a callee on the caller's own
                     // recursion cycle gets the base limit and no bonuses.
                     // Every level of the recursion pays the inlined body's
@@ -3169,9 +3228,13 @@ pub fn run(
                         _ => true,
                     };
                     let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0 || fanin_bites) && {
-                        let lc = *lean_memo
-                            .entry(cs.clone())
-                            .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure));
+                        let lc = if let Some(&v) = lean_memo.get(cs) {
+                            v
+                        } else {
+                            let v = crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure);
+                            lean_memo.insert(cs.clone(), v);
+                            v
+                        };
                         lean_n = lc.n.saturating_sub(lean_dn);
                         lean_calls = lc.ncalls.saturating_sub(lean_dc);
                         lean_n <= lean_k && lean_calls <= 1
@@ -3188,9 +3251,13 @@ pub fn run(
                         && ci.nwarm <= w
                         && ci.fp >= leancost_fp
                     {
-                        let lc = *lean_memo
-                            .entry(cs.clone())
-                            .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure));
+                        let lc = if let Some(&v) = lean_memo.get(cs) {
+                            v
+                        } else {
+                            let v = crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure);
+                            lean_memo.insert(cs.clone(), v);
+                            v
+                        };
                         lean_n = lc.n;
                         if lc.n <= t && lc.n.saturating_mul(100) <= ci.n.saturating_mul(leancost_pct) {
                             leancost = true;
@@ -3212,15 +3279,28 @@ pub fn run(
                                 _ => None,
                             })
                             .collect();
-                        let with = *specref_lean_cache
-                            .entry((cs.clone(), key, std::mem::take(&mut site_refs)))
-                            .or_insert_with_key(|(_, _, refs)| {
+                        let with = if let Some(&v) = specref_lean_cache
+                            .get(cs.as_str())
+                            .and_then(|m| m.get(&key))
+                            .and_then(|m| m.get(&site_refs))
+                        {
+                            v
+                        } else {
+                            let v = {
                                 let mut rs = refsetups.borrow_mut();
                                 let setup = rs
                                     .entry((ci.op, true))
                                     .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, true));
-                                crate::inline_cost::lean_cost_ref_with(ctx, st, ci.op, &args, &lean_pure, refs, setup).n
-                            });
+                                crate::inline_cost::lean_cost_ref_with(ctx, st, ci.op, &args, &lean_pure, &site_refs, setup).n
+                            };
+                            specref_lean_cache
+                                .entry(cs.clone())
+                                .or_default()
+                                .entry(key)
+                                .or_default()
+                                .insert(std::mem::take(&mut site_refs), v);
+                            v
+                        };
                         if pliron_cfg::tracing_on() {
                             tracing::debug!(
                                 target: "pliron::specref",
@@ -3292,10 +3372,13 @@ pub fn run(
                                 let c = crate::inline_cost::lean_cost(ctx, st, caller, &lean_pure);
                                 (c.n, c.ncalls)
                             });
-                            let ce = lean_memo
-                                .entry(cs.clone())
-                                .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure))
-                                .n;
+                            let ce = if let Some(&v) = lean_memo.get(cs) {
+                                v.n
+                            } else {
+                                let v = crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure);
+                                lean_memo.insert(cs.clone(), v);
+                                v.n
+                            };
                             // A call-dense caller is a dispatcher, not a leaf:
                             // keeping it small only moves its callees into
                             // each of its callers (dragon's `mul_pow10`).
@@ -3365,10 +3448,13 @@ pub fn run(
                         "reject (dup)"
                     } else {
                         if let Some((cl, _)) = caller_lean.as_mut() {
-                            let ce = lean_memo
-                                .entry(cs.clone())
-                                .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure))
-                                .n;
+                            let ce = if let Some(&v) = lean_memo.get(cs) {
+                                v.n
+                            } else {
+                                let v = crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure);
+                                lean_memo.insert(cs.clone(), v);
+                                v.n
+                            };
                             *cl += ce;
                         }
                         if (model && !free && !lean && !f.always_inline)
@@ -3377,25 +3463,35 @@ pub fn run(
                             grown += grow;
                         }
                         if maxdup > 0 {
-                            *dup.entry(cs.clone()).or_default() += 1;
+                            if let Some(v) = dup.get_mut(cs.as_str()) {
+                                *v += 1;
+                            } else {
+                                dup.insert(cs.clone(), 1);
+                            }
                         }
-                        if once1 && free && !f.always_inline {
+                        if once1 && free && !f.always_inline && !free_used.contains(cs.as_str()) {
                             free_used.insert(cs.clone());
                         }
                         if (once_oneloop || (once_mode == "1" && ci.n > 500))
                             && free
                             && !f.always_inline
-                            && *has_loop
-                                .entry(cs.clone())
-                                .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty())
+                            && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op)
                         {
                             took_loop = true;
                         }
                         if dupcost {
-                            *copies.entry(cs.clone()).or_default() += 1;
+                            if let Some(v) = copies.get_mut(cs.as_str()) {
+                                *v += 1;
+                            } else {
+                                copies.insert(cs.clone(), 1);
+                            }
                         }
                         if hot_cap > 0 && hot_raised && cost > limit {
-                            *hot_add.entry(cs.clone()).or_default() += 1;
+                            if let Some(v) = hot_add.get_mut(cs.as_str()) {
+                                *v += 1;
+                            } else {
+                                hot_add.insert(cs.clone(), 1);
+                            }
                         }
                         size += ci.n;
                         // The callee's own discount moves into the caller
@@ -3445,7 +3541,7 @@ pub fn run(
                 break;
             }
             for (cs, k) in hot_add {
-                *st.inline_hot_copies.entry((sym.to_string(), cs)).or_default() += k;
+                *st.inline_hot_copies.entry(sym.to_string()).or_default().entry(cs).or_default() += k;
             }
             if !lean_add.is_empty() {
                 let e = st.lean_discount.entry(caller).or_default();
@@ -3471,7 +3567,7 @@ pub fn run(
                     blklist.push(nb);
                 }
                 if let Some(a) = adj.as_mut() {
-                    a.inlined(ctx, st, &sym, &cs);
+                    a.inlined(ctx, st, &sym, &cs, &tags.call_ops);
                 }
                 // `PLIRON_XCGU_OUTCOME`: one branch per inline event when off.
                 if st.xcgu_out.is_some() {
@@ -3501,7 +3597,15 @@ pub fn run(
                             continue;
                         }
                         let fop = f.op;
-                        for m in callees(ctx, st, &c) {
+                        let mlist: Vec<String> = match tagcache.get(&fop) {
+                            Some(t) => t
+                                .call_ops
+                                .iter()
+                                .filter_map(|&(_, o)| direct_callee(ctx, st, o).cloned())
+                                .collect(),
+                            None => callees(ctx, st, &c),
+                        };
+                        for m in mlist {
                             if let Some(v) = a.callers_of.get_mut(m.as_str())
                                 && let Some(p) = v.iter().position(|x| *x == c)
                             {
@@ -5506,7 +5610,21 @@ fn inline_call_impl(
     let clone_blocks: Vec<Ptr<BasicBlock>> =
         src.iter().map(|b| map.lookup_block(*b).unwrap()).collect();
     let mut clone_calls: Vec<Vec<Ptr<Operation>>> = vec![Vec::new(); src.len()];
-    {
+    if part.is_none() {
+        // `call_ops` is in `tags.src` order and `src` is `tags.src`: a
+        // monotonic merge, no per-call hash lookup.
+        let mut i = 0usize;
+        for &(sb, op) in &tags.call_ops {
+            while i < src.len() && src[i] != sb {
+                i += 1;
+            }
+            if i < src.len()
+                && let Some(new) = map.lookup_op(op)
+            {
+                clone_calls[i].push(new);
+            }
+        }
+    } else {
         let pos: FxHashMap<Ptr<BasicBlock>, usize> =
             src.iter().enumerate().map(|(i, &b)| (b, i)).collect();
         for &(sb, op) in &tags.call_ops {

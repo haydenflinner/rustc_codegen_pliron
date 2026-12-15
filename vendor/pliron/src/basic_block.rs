@@ -428,6 +428,23 @@ impl BasicBlock {
         }
         ArenaObj::dealloc(ptr, ctx);
     }
+
+    /// PLIRON: deallocate `ptr` and everything it contains when every use
+    /// the block, its arguments and its ops held was already dropped (the
+    /// bulk-erase path in [`crate::basic_block`] inliner's `erase_body`,
+    /// which drops all uses of all blocks first). Skips the second
+    /// `drop_all_uses` and the per-op use scans [`Self::erase`] does.
+    pub fn erase_dead(ptr: Ptr<Self>, ctx: &mut Context) {
+        debug_assert!(
+            !ptr.has_pred(ctx),
+            "BasicBlock {} with predecessor being erased",
+            ptr.deref(ctx).unique_name(ctx),
+        );
+        if ptr.is_linked(ctx) {
+            ptr.unlink(ctx);
+        }
+        ArenaObj::dealloc(ptr, ctx);
+    }
 }
 
 impl Located for BasicBlock {
