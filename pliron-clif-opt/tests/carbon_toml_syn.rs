@@ -573,3 +573,326 @@ block5(v40: i64):
     );
 }
 
+#[test]
+fn licm_extcap_bounds_native_extending_load_hoists_by_target_int_regs() {
+    use pliron_cfg::target::Target;
+    use pliron_clif_opt::licm::{self, LicmOpts};
+    use pliron_clif_opt::pipeline::Analysis;
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    let clif = r#"
+function u0:0(i64, i64, i64) -> i64 fast {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    jump block1(v3)
+
+block1(v10: i64):
+    v11 = icmp eq v10, v1
+    brif v11, block4(v10), block2
+
+block2:
+    v12 = iadd v0, v10
+    v13 = uload8.i32 notrap v12
+    v20 = uload8.i32 notrap v2+0
+    v21 = uload8.i32 notrap v2+1
+    v22 = uload8.i32 notrap v2+2
+    v23 = uload8.i32 notrap v2+3
+    v24 = uload8.i32 notrap v2+4
+    v25 = uload8.i32 notrap v2+5
+    v26 = uload8.i32 notrap v2+6
+    v27 = uload8.i32 notrap v2+7
+    v28 = uload8.i32 notrap v2+8
+    v30 = icmp eq v13, v20
+    v31 = icmp eq v13, v21
+    v32 = icmp eq v13, v22
+    v33 = icmp eq v13, v23
+    v34 = icmp eq v13, v24
+    v35 = icmp eq v13, v25
+    v36 = icmp eq v13, v26
+    v37 = icmp eq v13, v27
+    v38 = icmp eq v13, v28
+    v40 = bor v30, v31
+    v41 = bor v40, v32
+    v42 = bor v41, v33
+    v43 = bor v42, v34
+    v44 = bor v43, v35
+    v45 = bor v44, v36
+    v46 = bor v45, v37
+    v47 = bor v46, v38
+    brif v47, block4(v10), block3
+
+block3:
+    v50 = iconst.i64 1
+    v51 = iadd v10, v50
+    jump block1(v51)
+
+block4(v60: i64):
+    return v60
+}
+"#;
+
+    let run_case = |extcap: bool, target: Target| {
+        let mut f = parse_functions(clif).expect("parse").remove(0);
+        let entry = f.layout.entry_block().unwrap();
+        let env_ptr = f.dfg.block_params(entry)[2];
+        let mut noalias = FxHashSet::default();
+        noalias.insert(env_ptr);
+        let mut deref = FxHashMap::default();
+        deref.insert(env_ptr, (16u64, false));
+
+        licm::with_extload_for_test(true, || {
+            licm::with_extcap_for_test(extcap, || {
+                licm::run(
+                    &mut f,
+                    &mut Analysis::default(),
+                    &noalias,
+                    &FxHashSet::default(),
+                    &deref,
+                    &FxHashMap::default(),
+                    &FxHashMap::default(),
+                    &FxHashSet::default(),
+                    &FxHashMap::default(),
+                    &FxHashMap::default(),
+                    &pliron::cols::ColMap::default(),
+                    &FxHashMap::default(),
+                    &FxHashMap::default(),
+                    false,
+                    LicmOpts {
+                        press_off: target.is_wasm(),
+                        int_regs: target.int_regs_alloc().map(|(n, _)| n),
+                        ..Default::default()
+                    },
+                )
+            })
+        });
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verifier::verify_function(&f, &flags).expect("valid CLIF after licm");
+        f.layout
+            .block_insts(entry)
+            .filter(|&i| f.dfg.insts[i].opcode() == Opcode::Uload8)
+            .count()
+    };
+
+    assert_eq!(
+        run_case(false, Target::x86_64()),
+        9,
+        "without PLIRON_LICM_EXTCAP, all 9 extending loads hoist on x86_64"
+    );
+    assert_eq!(
+        run_case(true, Target::x86_64()),
+        5,
+        "with PLIRON_LICM_EXTCAP=1, x86_64 (14 allocatable GPRs) caps extending-load hoists at 5"
+    );
+    assert_eq!(
+        run_case(true, Target::aarch64()),
+        9,
+        "aarch64 (27 allocatable GPRs -> cap 9) hoists all 9 extending loads"
+    );
+    assert_eq!(
+        run_case(true, Target::wasm32()),
+        9,
+        "wasm32 has no GPR cap and hoists all 9 extending loads"
+    );
+}
+
+/// `str::chars()`: a continuation byte is `*iter.next().unwrap_unchecked()`.
+/// `next` is `if p == end { None } else { Some(p) }`, and after jumpthread
+/// the `unwrap_unchecked` test is that same compare: the `None` edge runs
+/// straight into the `unreachable` trap. Dropping only the trap edge (what
+/// native did) leaves `p == end ? null : p` in front of the load, which
+/// ifconv turns into a `cmov` per byte; threading the constant edge into
+/// the trap takes the `p == end` branch away with it.
+#[test]
+fn unreach_phi_folds_the_end_test_of_an_unwrap_unchecked_slice_next() {
+    use pliron_clif_opt::unreach;
+
+    let clif = r#"
+function u0:0(i64, i64) -> i64 fast {
+block0(v0: i64, v1: i64):
+    v2 = icmp eq v0, v1
+    brif v2, block2, block1
+
+block1:
+    v3 = iconst.i64 1
+    v4 = iadd v0, v3
+    jump block3(v0, v4)
+
+block2:
+    v5 = iconst.i64 0
+    jump block3(v5, v0)
+
+block3(v6: i64, v7: i64):
+    v8 = iconst.i64 0
+    v9 = iconst.i64 1
+    v10 = select v2, v8, v9
+    v11 = ireduce.i8 v10
+    v12 = iconst.i8 1
+    v13 = band v11, v12
+    brif v13, block4, block5
+
+block5 cold:
+    trap user2
+
+block4:
+    v14 = load.i8 notrap v6
+    v15 = uextend.i64 v14
+    v16 = iadd v15, v7
+    return v16
+}
+"#;
+    let brifs = |f: &cranelift_codegen::ir::Function| {
+        f.layout
+            .blocks()
+            .filter(|&b| {
+                f.layout
+                    .last_inst(b)
+                    .is_some_and(|t| f.dfg.insts[t].opcode() == Opcode::Brif)
+            })
+            .count()
+    };
+    // The edge-drop alone: the trap test goes, the `p == end` branch stays.
+    let mut plain = parse_functions(clif).expect("parse").remove(0);
+    assert_eq!(unreach::run_with(&mut plain, false, false), 1);
+    assert_eq!(brifs(&plain), 1);
+    // With the threading the `None` edge is unreachable too, and so is the
+    // branch that chose it.
+    let mut phi = parse_functions(clif).expect("parse").remove(0);
+    assert!(unreach::run_with(&mut phi, false, true) >= 2);
+    assert_eq!(brifs(&phi), 0);
+    cranelift_codegen::verify_function(
+        &phi,
+        &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+    )
+    .expect("verifier");
+
+    // Who gets which half: wasm both; native neither unless asked, and the
+    // `_X64` knob only on x86-64; `PLIRON_UNREACH_PHI=0` wins everywhere.
+    fn on<'a>(set: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+        move |k| set.iter().any(|s| *s == k)
+    }
+    let base = ["PLIRON_UNREACH_PHI"];
+    assert_eq!(unreach::modes(true, false, on(&base)), (true, true));
+    assert_eq!(unreach::modes(false, true, on(&base)), (false, false));
+    let x64 = ["PLIRON_UNREACH_PHI", "PLIRON_UNREACH_PHI_X64"];
+    assert_eq!(unreach::modes(false, true, on(&x64)), (false, true));
+    assert_eq!(unreach::modes(false, false, on(&x64)), (false, false));
+    let native = ["PLIRON_UNREACH_PHI", "PLIRON_UNREACH_PHI_NATIVE"];
+    assert_eq!(unreach::modes(false, false, on(&native)), (false, true));
+    assert_eq!(unreach::modes(false, true, on(&["PLIRON_UNREACH_PHI_X64"])), (false, false));
+    assert_eq!(unreach::modes(true, false, on(&[])), (true, false));
+    let fold = ["PLIRON_UNREACH_FOLD_NATIVE"];
+    assert_eq!(unreach::modes(false, true, on(&fold)), (true, false));
+}
+
+/// `HashMap::get` on a hit: `find` hands back `Option<Bucket>` (the bucket
+/// pointer or 0), `bucket.as_ptr()` is that pointer minus one element and
+/// `&(*p).1` adds the field offset, and the caller tests the `Option<&V>`
+/// it gets against null. The base of the two offsets is the join of a
+/// pointer and 0, so no proof that starts at the base says the result is
+/// non-null. None is needed: `derived` says the offset is null only if its
+/// base is, and `b + 8` and `b` are not both 0. hashbrown_100k kept
+/// `lea; cmp; je` on every hit.
+#[test]
+fn nn_koff_folds_the_null_test_of_a_constant_offset_of_its_recorded_base() {
+    use cranelift_codegen::ir::{Function, Value};
+    use pliron_clif_opt::diffcheck::{Config, Facts, check};
+    use rustc_hash::FxHashSet;
+
+    // v5 is the `Option<Bucket>`. block3 tests `&(*bucket.sub(1)).1` (v9,
+    // recorded base v7), block5 an offset by a run-time index (v13), block7
+    // a constant offset with no mark (v18), block9 a marked constant offset
+    // whose recorded base (v0) is not the value the constant is added to.
+    let src = "function %f(i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64):
+    brif v1, block1, block2
+block1:
+    jump block3(v0)
+block2:
+    v3 = iconst.i64 0
+    jump block3(v3)
+block3(v5: i64):
+    v6 = iconst.i64 -16
+    v7 = iadd v5, v6
+    v8 = iconst.i64 8
+    v9 = iadd v7, v8
+    v10 = iconst.i64 0
+    v11 = icmp eq v9, v10
+    brif v11, block4, block5
+block4:
+    v12 = iconst.i64 7
+    return v12
+block5:
+    v13 = iadd.i64 v0, v2
+    v14 = iconst.i64 0
+    v15 = icmp eq v13, v14
+    brif v15, block6, block7
+block6:
+    v16 = iconst.i64 8
+    return v16
+block7:
+    v17 = iconst.i64 24
+    v18 = iadd.i64 v0, v17
+    v19 = iconst.i64 0
+    v20 = icmp eq v18, v19
+    brif v20, block8, block9
+block8:
+    v21 = iconst.i64 9
+    return v21
+block9:
+    v22 = iadd.i64 v0, v2
+    v23 = iconst.i64 32
+    v24 = iadd v22, v23
+    v25 = iconst.i64 0
+    v26 = icmp eq v24, v25
+    brif v26, block10, block11
+block10:
+    v27 = iconst.i64 10
+    return v27
+block11:
+    return v9
+}";
+    let v = Value::from_u32;
+    let icmp_on = |f: &Function, x: Value| {
+        f.layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .any(|i| f.dfg.insts[i].opcode() == Opcode::Icmp && f.dfg.inst_args(i).contains(&x))
+    };
+    let run = |mode: u8| {
+        let before = parse_functions(src).expect("parse").remove(0);
+        let mut after = before.clone();
+        // One value is known non-null (the fixpoint is skipped with none),
+        // and it is not on any chain the tests walk.
+        let nonnull: FxHashSet<Value> = [v(1)].into_iter().collect();
+        let mut derived = pliron_clif_opt::vmap::VMap::default();
+        derived.insert(v(7), v(5));
+        derived.insert(v(9), v(7));
+        derived.insert(v(13), v(0));
+        derived.insert(v(24), v(0));
+        let facts_derived = derived.clone();
+        pliron_clif_opt::jumpthread::with_nn_koff_for_test(mode, || {
+            pliron_clif_opt::jumpthread::run(&mut after, &nonnull, &mut derived, u32::MAX)
+        });
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verifier::verify_function(&after, &flags).expect("valid CLIF");
+        let mut facts = Facts::default();
+        facts.derived = Some(&facts_derived);
+        if let Err(m) = check(&before, &after, &facts, &Config::default()) {
+            panic!("{m}\n{}", after.display());
+        }
+        after
+    };
+    let off = run(0);
+    assert!(icmp_on(&off, v(9)), "without the rule the hit keeps its null test:\n{}", off.display());
+    for mode in [1, 2] {
+        let on = run(mode);
+        assert!(!icmp_on(&on, v(9)), "mode {mode}: the hit's null test folds:\n{}", on.display());
+        // An offset that may be 0 says nothing about a base that may be
+        // null; a constant offset with no mark is plain arithmetic; and a
+        // constant added to anything but the recorded base proves nothing
+        // (`derived` has `v24` null only if `v0` is: `v0 = 0, v2 = -32`).
+        assert!(icmp_on(&on, v(13)), "mode {mode}:\n{}", on.display());
+        assert!(icmp_on(&on, v(18)), "mode {mode}:\n{}", on.display());
+        assert!(icmp_on(&on, v(24)), "mode {mode}:\n{}", on.display());
+    }
+}

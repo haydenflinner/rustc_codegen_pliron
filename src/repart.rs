@@ -1485,6 +1485,10 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         // (e.g. `syn`'s AST sub-parsers) stay out-of-line instead of bloating
         // callers by +165 KB across CGUs.
         let mut leaf_cache: Vec<Option<bool>> = vec![None; num_roots];
+        // `PLIRON_REPART_WHY=<symbol substring>` with
+        // `PLIRON_TRACE=pliron::stats`: why a callee split from its callers
+        // did or did not get a cut-edge copy.
+        let why = crate::env_get("PLIRON_REPART_WHY");
         let mut cands: Vec<(usize, usize)> = Vec::new();
         for (su, s) in slots.iter().enumerate() {
             for &(item, _) in s {
@@ -1522,6 +1526,12 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                         || crate::xcgu::profitable_copy(tcx, inst)
                         || *leaf_cache[v]
                             .get_or_insert_with(|| crate::xcgu::leaf_copyable(tcx, inst, roots[v].size));
+                    if why.is_some_and(|w| roots[v].sym.contains(w)) {
+                        tracing::info!(target: "pliron::stats",
+                            "repart why {}: slot {su} calls it from {}: eligible={eligible} inline={} size={} copyable={}",
+                            roots[v].sym, sym(tcx, item), roots[v].inline, roots[v].size,
+                            copyable_required(tcx, inst));
+                    }
                     if !eligible {
                         continue;
                     }
@@ -1536,7 +1546,11 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
             s1.cmp(&s2).then_with(|| roots[v1].sym.cmp(&roots[v2].sym))
         });
         cands.dedup();
-        let closure_budget = cut_limit.saturating_mul(3).max(240);
+        // `PLIRON_REPART_CUTCLOSURE=<stmts>`: the budget for the bodies a
+        // copy drags in (default: three times the cut limit, at least 240).
+        let closure_budget = crate::env_get("PLIRON_REPART_CUTCLOSURE")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| cut_limit.saturating_mul(3).max(240));
         let inl_free = !crate::env_is("PLIRON_REPART_INLFREE", "0");
         for (su, v) in cands {
             let root_item = roots[v].item;
@@ -1580,10 +1594,18 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                             }
                         }
                         let MonoItem::Fn(dep) = need else {
+                            if why.is_some_and(|w| roots[v].sym.contains(w)) {
+                                tracing::info!(target: "pliron::stats",
+                                    "repart why {}: slot {su}: no copy, needs non-fn {}", roots[v].sym, sym(tcx, need));
+                            }
                             ok = false;
                             break;
                         };
                         if !copyable_required(tcx, dep) {
+                            if why.is_some_and(|w| roots[v].sym.contains(w)) {
+                                tracing::info!(target: "pliron::stats",
+                                    "repart why {}: slot {su}: no copy, dep not copyable {}", roots[v].sym, sym(tcx, need));
+                            }
                             ok = false;
                             break;
                         }
@@ -1612,6 +1634,11 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                         };
                         total_batch_size = total_batch_size.saturating_add(charge);
                         if total_batch_size > closure_budget && roots[v].inline != 2 {
+                            if why.is_some_and(|w| roots[v].sym.contains(w)) {
+                                tracing::info!(target: "pliron::stats",
+                                    "repart why {}: slot {su}: no copy, closure {total_batch_size} > {closure_budget} at dep {} (size {}, {} deps so far)",
+                                    roots[v].sym, sym(tcx, need), d.size_estimate, batch.len());
+                            }
                             ok = false;
                             break;
                         }
@@ -1621,6 +1648,10 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                 }
             }
             if ok {
+                if why.is_some_and(|w| roots[v].sym.contains(w)) {
+                    tracing::info!(target: "pliron::stats",
+                        "repart why {}: slot {su}: copied with {} deps, closure {total_batch_size}", roots[v].sym, batch.len() - 1);
+                }
                 for (it, d) in batch {
                     slot_present[su].insert(it);
                     slots[su].push((it, d));

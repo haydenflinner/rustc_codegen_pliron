@@ -87,12 +87,59 @@ struct GuardStage {
 }
 
 /// A callee's entry guard (`1..=MAX_STAGES` conjunctive stages).
+#[derive(Clone)]
 struct Guard {
     /// The entry block's arguments (the parameters).
     params: Vec<Value>,
     /// Stages in execution order; all must take `continue_on_true` to skip
     /// calling the guarded function.
     stages: Vec<GuardStage>,
+    /// Constant `i1` bit (`0` or `1`) returned when the guard skips an
+    /// `i1`-returning callee (`PLIRON_PARTINLINE_PEEK=1`), or `None` for void
+    /// drop-glue guards.
+    ret_val: Option<u128>,
+}
+
+impl Clone for Step {
+    fn clone(&self) -> Self {
+        match self {
+            Step::Op(o) => Step::Op(*o),
+            Step::Bind(a, b) => Step::Bind(*a, *b),
+            Step::Const(v, t, c) => Step::Const(*v, *t, c.clone()),
+        }
+    }
+}
+
+impl Clone for GuardStage {
+    fn clone(&self) -> Self {
+        GuardStage {
+            steps: self.steps.clone(),
+            cond: self.cond,
+            continue_on_true: self.continue_on_true,
+        }
+    }
+}
+
+thread_local! {
+    static TEST_PEEK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn peek_on() -> bool {
+    TEST_PEEK
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_PARTINLINE_PEEK", "1"))
+}
+
+/// Override `PLIRON_PARTINLINE_PEEK` on the current thread for `f` (tests).
+pub fn with_peek_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PEEK.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_PEEK.with(|c| c.replace(Some(on))));
+    f()
 }
 
 fn bare_return(ctx: &Context, st: &State, b: Ptr<BasicBlock>, wide: bool) -> bool {
@@ -158,6 +205,7 @@ fn pure_guard_op(ctx: &Context, st: &State, o: Ptr<Operation>, wide: bool, multi
         || (wide
             && multi
             && (Operation::get_op::<PtrToIntOp>(o, ctx).is_some()
+                || Operation::get_op::<IntToPtrOp>(o, ctx).is_some()
                 || Operation::get_op::<BitcastOp>(o, ctx).is_some()
                 || Operation::get_op::<FreezeOp>(o, ctx).is_some()))
         || (Operation::get_op::<LoadOp>(o, ctx).is_some() && !st.volatile.contains(o));
@@ -200,6 +248,13 @@ fn all_void_args(ctx: &Context, b: Ptr<BasicBlock>) -> bool {
 #[derive(Clone, Default)]
 struct SimState {
     consts: FxHashMap<Value, u128>,
+    ptrs: FxHashMap<Value, (String, i64)>,
+    aliases: FxHashMap<Value, Value>,
+    local_ptr_off: FxHashMap<Value, (Value, i64)>,
+    local_slots: FxHashMap<(Value, i64), (TypeHandle, Value, u64)>,
+    local_bytes: FxHashMap<(Value, i64), u8>,
+    agg_fields: FxHashMap<Value, Vec<Option<Value>>>,
+    runtime_loads: FxHashMap<(Value, TypeHandle), Value>,
 }
 
 impl SimState {
@@ -244,6 +299,79 @@ impl SimState {
         }
         if let Some(ic) = Operation::get_op::<ICmpOp>(op, ctx) {
             let [lhs, rhs] = a.as_slice() else { return None };
+            if matches!(classify(ctx, lhs.get_type(ctx)), TyK::Ptr) {
+                let pa = self
+                    .ptrs
+                    .get(lhs)
+                    .cloned()
+                    .or_else(|| crate::constload::sym_off(ctx, st, *lhs));
+                let pb = self
+                    .ptrs
+                    .get(rhs)
+                    .cloned()
+                    .or_else(|| crate::constload::sym_off(ctx, st, *rhs));
+                let za = self.const_bits(st, *lhs) == Some(0);
+                let zb = self.const_bits(st, *rhs) == Some(0);
+                let gsize = |sym: &str| -> Option<u64> {
+                    let g = st.globals.get(sym)?;
+                    if g.tls
+                        || matches!(
+                            g.linkage,
+                            cranelift_module::Linkage::Import
+                                | cranelift_module::Linkage::Preemptible
+                        )
+                    {
+                        return None;
+                    }
+                    let tsz = crate::types::size_align(ctx, g.ty).0;
+                    let isz = g
+                        .init
+                        .map(|v| crate::types::size_align(ctx, v.get_type(ctx)).0)
+                        .unwrap_or(0);
+                    Some(tsz.max(isz))
+                };
+                if let (Some((sa, oa)), Some((sb, ob))) = (&pa, &pb)
+                    && sa == sb
+                    && let Some(sz) = gsize(sa)
+                    && *oa >= 0
+                    && *ob >= 0
+                    && (*oa as u64) <= sz
+                    && (*ob as u64) <= sz
+                {
+                    let res = match ic.predicate(ctx) {
+                        P::EQ => oa == ob,
+                        P::NE => oa != ob,
+                        P::ULT => oa < ob,
+                        P::ULE => oa <= ob,
+                        P::UGT => oa > ob,
+                        P::UGE => oa >= ob,
+                        _ => return None,
+                    };
+                    return Some(u128::from(res));
+                }
+                if let (Some((sa, oa)), true) = (&pa, zb)
+                    && let Some(sz) = gsize(sa)
+                    && *oa >= 0
+                    && (*oa as u64) <= sz
+                {
+                    return match ic.predicate(ctx) {
+                        P::EQ | P::ULT | P::ULE => Some(0),
+                        P::NE | P::UGT | P::UGE => Some(1),
+                        _ => None,
+                    };
+                }
+                if let (true, Some((sb, ob))) = (za, &pb)
+                    && let Some(sz) = gsize(sb)
+                    && *ob >= 0
+                    && (*ob as u64) <= sz
+                {
+                    return match ic.predicate(ctx) {
+                        P::EQ | P::UGT | P::UGE => Some(0),
+                        P::NE | P::ULT | P::ULE => Some(1),
+                        _ => None,
+                    };
+                }
+            }
             let w = match classify(ctx, lhs.get_type(ctx)) {
                 TyK::Int(w) if (1..=128).contains(&w) => w,
                 TyK::Ptr => st.target.ptr_bits,
@@ -313,6 +441,14 @@ impl SimState {
             let arg = nb.deref(ctx).get_argument(ctx, i);
             if let Some(bits) = self.const_bits(st, val) {
                 self.consts.insert(arg, bits);
+            }
+            if let Some(po) = self
+                .ptrs
+                .get(&val)
+                .cloned()
+                .or_else(|| crate::constload::sym_off(ctx, st, val))
+            {
+                self.ptrs.insert(arg, po);
             }
         }
         true
@@ -612,7 +748,11 @@ fn guard_of_multi(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<Guard>
                 if live_ops > cap {
                     return nog(2);
                 }
-                return Some(Guard { params, stages });
+                return Some(Guard {
+                    params,
+                    stages,
+                    ret_val: None,
+                });
             }
             (false, false) if stages.len() + 1 < MAX_STAGES => {
                 let imp0 = is_impure_arm(ctx, st, &sim, succs[0], &opnds0);
@@ -740,7 +880,794 @@ fn guard_of(ctx: &Context, st: &State, f: Ptr<Operation>, wide: bool, multi: boo
             cond,
             continue_on_true: ret_on_true,
         }],
+        ret_val: None,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PeekArg {
+    ConstInt(u128),
+    ConstSym(String, i64),
+    Runtime,
+}
+
+fn is_i1_call(ctx: &Context, st: &State, op: Ptr<Operation>) -> bool {
+    Operation::get_op::<CallOp>(op, ctx).is_some()
+        && !st.invokes.contains(op)
+        && op.deref(ctx).get_num_results() == 1
+        && {
+            let r = op.deref(ctx).get_result(ctx, 0);
+            r.is_used(ctx) && matches!(classify(ctx, r.get_type(ctx)), TyK::Int(1))
+        }
+}
+
+impl SimState {
+    fn canon(&self, mut v: Value) -> Value {
+        for _ in 0..16 {
+            if let Some(&u) = self.aliases.get(&v)
+                && u != v
+            {
+                v = u;
+            } else {
+                break;
+            }
+        }
+        v
+    }
+
+    fn gep_byte_offset(&self, ctx: &Context, st: &State, op: Ptr<Operation>) -> Option<i64> {
+        let gep = Operation::get_op::<GetElementPtrOp>(op, ctx)?;
+        let mut cur = gep.src_elem_type(ctx);
+        let mut off: i64 = 0;
+        for (k, idx) in gep.indices(ctx).iter().enumerate() {
+            let c: i64 = match idx {
+                GepIndex::Constant(c) => *c as i64,
+                GepIndex::Value(v) => {
+                    let w = int_width(ctx, *v)?;
+                    let bits = self.const_bits(st, *v)? & bit_mask(w);
+                    i64::try_from(sign_ext(bits, w)).ok()?
+                }
+            };
+            if k == 0 {
+                let esz = crate::types::size_align(ctx, cur).0 as i64;
+                off = off.checked_add(c.checked_mul(esz)?)?;
+                continue;
+            }
+            match classify(ctx, cur) {
+                TyK::Struct(fs, packed) => {
+                    let cu = usize::try_from(c).ok()?;
+                    let offs = crate::types::struct_offsets(ctx, &fs, packed).0;
+                    off = off.checked_add(*offs.get(cu)? as i64)?;
+                    cur = *fs.get(cu)?;
+                }
+                TyK::Array(e, _) | TyK::Vector(e, _) => {
+                    cur = e;
+                    let esz = crate::types::size_align(ctx, e).0 as i64;
+                    off = off.checked_add(c.checked_mul(esz)?)?;
+                }
+                _ => return None,
+            }
+        }
+        Some(off)
+    }
+
+    fn step_local_or_eval(
+        &mut self,
+        ctx: &Context,
+        st: &State,
+        images: &mut crate::constload::ImageCache,
+        o: Ptr<Operation>,
+        known: &mut FxHashSet<Value>,
+        mut out_steps: Option<&mut Vec<Step>>,
+        allow_runtime_loads: bool,
+    ) -> bool {
+        if Operation::is_op::<AllocaOp>(o, ctx) {
+            let a = o.deref(ctx).get_result(ctx, 0);
+            self.local_ptr_off.insert(a, (a, 0));
+            return true;
+        }
+        if st.intrinsics.get(o).is_some_and(|s| {
+            matches!(s.as_str(), "llvm.lifetime.start" | "llvm.lifetime.end")
+                || s == "llvm.assume"
+                || s.starts_with("llvm.dbg")
+        }) {
+            return true;
+        }
+        if st.intrinsics.get(o).map(|s| s.as_str()) == Some("llvm.memcpy") {
+            if o.deref(ctx).get_num_operands() < 3 {
+                return false;
+            }
+            let dst = o.deref(ctx).get_operand(ctx, 0);
+            let src = o.deref(ctx).get_operand(ctx, 1);
+            let len_v = o.deref(ctx).get_operand(ctx, 2);
+            let (Some(&(droot, doff)), Some(&(sroot, soff)), Some(len_u)) = (
+                self.local_ptr_off.get(&dst),
+                self.local_ptr_off.get(&src),
+                self.const_bits(st, len_v),
+            ) else {
+                return false;
+            };
+            if len_u > 64 {
+                return false;
+            }
+            let len = len_u as i64;
+            if (droot, doff) == (sroot, soff) || len == 0 {
+                return true;
+            }
+            let copied_bytes: Vec<(i64, Option<u8>)> = (0..len)
+                .map(|k| (doff + k, self.local_bytes.get(&(sroot, soff + k)).copied()))
+                .collect();
+            let copied_slots: Vec<(i64, (TypeHandle, Value, u64))> = self
+                .local_slots
+                .iter()
+                .filter_map(|(&(r, o2), &entry)| {
+                    if r == sroot && o2 >= soff && o2 + (entry.2 as i64) <= soff + len {
+                        Some((doff + (o2 - soff), entry))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.local_slots.retain(|&(r2, o2), &mut (_, _, sz2)| {
+                r2 != droot || o2 + (sz2 as i64) <= doff || doff + len <= o2
+            });
+            for (at, mb) in copied_bytes {
+                match mb {
+                    Some(b) => {
+                        self.local_bytes.insert((droot, at), b);
+                    }
+                    None => {
+                        self.local_bytes.remove(&(droot, at));
+                    }
+                }
+            }
+            for (at, entry) in copied_slots {
+                self.local_slots.insert((droot, at), entry);
+            }
+            return true;
+        }
+        if (Operation::is_op::<ConstantOp>(o, ctx)
+            || Operation::is_op::<UndefOp>(o, ctx)
+            || Operation::is_op::<PoisonOp>(o, ctx))
+            && o.deref(ctx).get_num_results() == 1
+        {
+            let r = o.deref(ctx).get_result(ctx, 0);
+            if st.consts.get(r).is_some() {
+                return true;
+            }
+            if let TyK::Struct(fs, _) = classify(ctx, r.get_type(ctx)) {
+                self.agg_fields.insert(r, vec![None; fs.len()]);
+                return true;
+            }
+        }
+        if let Some(iv) = Operation::get_op::<InsertValueOp>(o, ctx) {
+            let idxs = iv.indices(ctx);
+            if idxs.len() == 1 {
+                let agg = o.deref(ctx).get_operand(ctx, 0);
+                let val = o.deref(ctx).get_operand(ctx, 1);
+                let idx = idxs[0] as usize;
+                if (known.contains(&val) || st.consts.get(val).is_some())
+                    && let Some(mut fs) = self.agg_fields.get(&agg).cloned()
+                    && idx < fs.len()
+                {
+                    fs[idx] = Some(val);
+                    self.agg_fields.insert(o.deref(ctx).get_result(ctx, 0), fs);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(ev) = Operation::get_op::<ExtractValueOp>(o, ctx) {
+            let idxs = ev.indices(ctx);
+            if idxs.len() == 1 {
+                let agg = o.deref(ctx).get_operand(ctx, 0);
+                let idx = idxs[0] as usize;
+                let res = o.deref(ctx).get_result(ctx, 0);
+                let rty = res.get_type(ctx);
+                if let Some(fs) = self.agg_fields.get(&agg)
+                    && let Some(Some(fval)) = fs.get(idx).copied()
+                {
+                    if let Some(bits) = self.const_bits(st, fval) {
+                        self.consts.insert(res, bits);
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Const(res, rty, ConstVal::Bits(bits)));
+                        }
+                    } else {
+                        let root_f = self.canon(fval);
+                        self.aliases.insert(res, root_f);
+                        if let Some(po) = self
+                            .ptrs
+                            .get(&fval)
+                            .cloned()
+                            .or_else(|| crate::constload::sym_off(ctx, st, fval))
+                        {
+                            self.ptrs.insert(res, po);
+                        }
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Bind(res, root_f));
+                        }
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        if Operation::is_op::<StoreOp>(o, ctx) && !st.volatile.contains(o) {
+            let val = o.deref(ctx).get_operand(ctx, 0);
+            let ptr = o.deref(ctx).get_operand(ctx, 1);
+            let Some(&(root, off)) = self.local_ptr_off.get(&ptr) else {
+                return false;
+            };
+            if !(known.contains(&val) || st.consts.get(val).is_some()) {
+                return false;
+            }
+            let vty = val.get_type(ctx);
+            let sz = crate::types::size_align(ctx, vty).0;
+            if sz == 0 || sz > 16 {
+                return false;
+            }
+            self.local_slots.retain(|&(r2, o2), &mut (_, _, sz2)| {
+                r2 != root || o2 + (sz2 as i64) <= off || off + (sz as i64) <= o2
+            });
+            for k in 0..(sz as i64) {
+                self.local_bytes.remove(&(root, off + k));
+            }
+            if let Some(bits) = self.const_bits(st, val) {
+                let le = bits.to_le_bytes();
+                for k in 0..(sz as usize) {
+                    self.local_bytes.insert((root, off + (k as i64)), le[k]);
+                }
+            }
+            self.local_slots.insert((root, off), (vty, val, sz));
+            return true;
+        }
+        if Operation::is_op::<GetElementPtrOp>(o, ctx) {
+            let base = o.deref(ctx).get_operand(ctx, 0);
+            if let Some(&(root, boff)) = self.local_ptr_off.get(&base) {
+                let Some(doff) = self.gep_byte_offset(ctx, st, o) else {
+                    return false;
+                };
+                let Some(noff) = boff.checked_add(doff) else {
+                    return false;
+                };
+                self.local_ptr_off
+                    .insert(o.deref(ctx).get_result(ctx, 0), (root, noff));
+                return true;
+            }
+            if let Some((sym, boff)) = self
+                .ptrs
+                .get(&base)
+                .cloned()
+                .or_else(|| crate::constload::sym_off(ctx, st, base))
+                && let Some(doff) = self.gep_byte_offset(ctx, st, o)
+                && let Some(noff) = boff.checked_add(doff)
+            {
+                self.ptrs
+                    .insert(o.deref(ctx).get_result(ctx, 0), (sym, noff));
+            }
+        } else if Operation::is_op::<BitcastOp>(o, ctx) || Operation::is_op::<FreezeOp>(o, ctx) {
+            let base = o.deref(ctx).get_operand(ctx, 0);
+            if let Some(&loc) = self.local_ptr_off.get(&base) {
+                self.local_ptr_off
+                    .insert(o.deref(ctx).get_result(ctx, 0), loc);
+                return true;
+            }
+            if let Some(po) = self
+                .ptrs
+                .get(&base)
+                .cloned()
+                .or_else(|| crate::constload::sym_off(ctx, st, base))
+            {
+                self.ptrs.insert(o.deref(ctx).get_result(ctx, 0), po);
+            }
+        }
+        if Operation::is_op::<LoadOp>(o, ctx) && !st.volatile.contains(o) {
+            let ptr = o.deref(ctx).get_operand(ctx, 0);
+            let res = o.deref(ctx).get_result(ctx, 0);
+            let rty = res.get_type(ctx);
+            if let Some(&(root, off)) = self.local_ptr_off.get(&ptr) {
+                if let Some(&(sty, sval, _)) = self.local_slots.get(&(root, off))
+                    && sty == rty
+                {
+                    if let Some(bits) = self.const_bits(st, sval) {
+                        self.consts.insert(res, bits);
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Const(res, rty, ConstVal::Bits(bits)));
+                        }
+                    } else {
+                        let root_s = self.canon(sval);
+                        self.aliases.insert(res, root_s);
+                        if let Some(po) = self
+                            .ptrs
+                            .get(&sval)
+                            .cloned()
+                            .or_else(|| crate::constload::sym_off(ctx, st, sval))
+                        {
+                            self.ptrs.insert(res, po);
+                        }
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Bind(res, root_s));
+                        }
+                    }
+                    return true;
+                }
+                let sz = crate::types::size_align(ctx, rty).0;
+                if let TyK::Int(rw) = classify(ctx, rty)
+                    && (1..=128).contains(&rw)
+                    && (1..=16).contains(&sz)
+                {
+                    let mut buf = [0u8; 16];
+                    let mut all_ok = true;
+                    for k in 0..(sz as usize) {
+                        if let Some(&b) = self.local_bytes.get(&(root, off + (k as i64))) {
+                            buf[k] = b;
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        let bits = u128::from_le_bytes(buf) & bit_mask(rw);
+                        self.consts.insert(res, bits);
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Const(res, rty, ConstVal::Bits(bits)));
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if let Some((sym, off)) = self
+                .ptrs
+                .get(&ptr)
+                .cloned()
+                .or_else(|| crate::constload::sym_off(ctx, st, ptr))
+                && let Some(cv) = crate::constload::fold_at(ctx, st, images, &sym, off, rty)
+            {
+                match cv {
+                    ConstVal::Bits(bits) => {
+                        self.consts.insert(res, bits);
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Const(res, rty, ConstVal::Bits(bits)));
+                        }
+                        return true;
+                    }
+                    ConstVal::Zero => {
+                        self.consts.insert(res, 0);
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Const(res, rty, ConstVal::Zero));
+                        }
+                        return true;
+                    }
+                    ConstVal::Sym { sym: s2, off: o2 } => {
+                        self.ptrs.insert(res, (s2.clone(), o2));
+                        known.insert(res);
+                        if let Some(steps) = out_steps.as_mut() {
+                            steps.push(Step::Const(res, rty, ConstVal::Sym { sym: s2, off: o2 }));
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            let cptr = self.canon(ptr);
+            if let Some(&prev) = self.runtime_loads.get(&(cptr, rty)) {
+                let root_p = self.canon(prev);
+                self.aliases.insert(res, root_p);
+                known.insert(res);
+                if let Some(steps) = out_steps.as_mut() {
+                    steps.push(Step::Bind(res, root_p));
+                }
+                return true;
+            }
+            if !allow_runtime_loads {
+                return false;
+            }
+            self.runtime_loads.insert((cptr, rty), res);
+        }
+        if !pure_guard_op(ctx, st, o, true, true) {
+            return false;
+        }
+        if !o
+            .deref(ctx)
+            .operands(ctx)
+            .all(|v| known.contains(&v) || st.consts.get(v).is_some())
+        {
+            return false;
+        }
+        if let Some(bits) = self.eval_op(ctx, st, o) {
+            let r = o.deref(ctx).get_result(ctx, 0);
+            self.consts.insert(r, bits);
+            known.insert(r);
+            if let Some(steps) = out_steps.as_mut() {
+                steps.push(Step::Const(r, r.get_type(ctx), ConstVal::Bits(bits)));
+            }
+        } else {
+            known.extend(o.deref(ctx).results(ctx));
+            if let Some(steps) = out_steps.as_mut() {
+                steps.push(Step::Op(o));
+            }
+        }
+        true
+    }
+
+    fn reaches_i1_return(
+        &self,
+        ctx: &Context,
+        st: &State,
+        images: &mut crate::constload::ImageCache,
+        base_known: &FxHashSet<Value>,
+        start: Ptr<BasicBlock>,
+        start_opnds: &[Value],
+    ) -> Option<u128> {
+        let mut sim = self.clone();
+        let mut known = base_known.clone();
+        let mut dummy_steps = Vec::new();
+        if !bind_block_args_ext(ctx, st, start, start_opnds, &mut known, &mut sim, &mut dummy_steps)
+        {
+            return None;
+        }
+        let mut visited: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+        let mut b = start;
+        for _ in 0..8 {
+            if !visited.insert(b) {
+                return None;
+            }
+            let os = ops(ctx, b);
+            let (&t, rest) = os.split_last()?;
+            for &o in rest {
+                if !sim.step_local_or_eval(ctx, st, images, o, &mut known, None, false) {
+                    return None;
+                }
+            }
+            if Operation::is_op::<ReturnOp>(t, ctx) {
+                if t.deref(ctx).get_num_operands() != 1 {
+                    return None;
+                }
+                let rv = t.deref(ctx).get_operand(ctx, 0);
+                return sim.const_bits(st, rv).map(|x| x & 1);
+            }
+            if Operation::is_op::<BrOp>(t, ctx) {
+                let nb = t.deref(ctx).successors(ctx).next()?;
+                let opnds: Vec<Value> = t.deref(ctx).operands(ctx).collect();
+                if !bind_block_args_ext(
+                    ctx,
+                    st,
+                    nb,
+                    &opnds,
+                    &mut known,
+                    &mut sim,
+                    &mut dummy_steps,
+                ) {
+                    return None;
+                }
+                b = nb;
+                continue;
+            }
+            if let Some(cb) = Operation::get_op::<CondBrOp>(t, ctx) {
+                let succs: Vec<Ptr<BasicBlock>> = t.deref(ctx).successors(ctx).collect();
+                if succs.len() != 2 {
+                    return None;
+                }
+                let k = sim.const_bits(st, t.deref(ctx).get_operand(ctx, 0))?;
+                let take_true = (k & 1) != 0;
+                let nb = if take_true { succs[0] } else { succs[1] };
+                let opnds = if take_true {
+                    cb.get_true_dest_operands(ctx)
+                } else {
+                    cb.get_false_dest_operands(ctx)
+                };
+                if !bind_block_args_ext(
+                    ctx,
+                    st,
+                    nb,
+                    &opnds,
+                    &mut known,
+                    &mut sim,
+                    &mut dummy_steps,
+                ) {
+                    return None;
+                }
+                b = nb;
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn reaches_zero_load_false_condbr(
+        &self,
+        ctx: &Context,
+        st: &State,
+        images: &mut crate::constload::ImageCache,
+        base_known: &FxHashSet<Value>,
+        start: Ptr<BasicBlock>,
+        start_opnds: &[Value],
+    ) -> bool {
+        let mut sim = self.clone();
+        let mut known = base_known.clone();
+        let mut dummy_steps = Vec::new();
+        if !bind_block_args_ext(ctx, st, start, start_opnds, &mut known, &mut sim, &mut dummy_steps)
+        {
+            return false;
+        }
+        let mut visited: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+        let mut b = start;
+        for _ in 0..4 {
+            if !visited.insert(b) {
+                return false;
+            }
+            let os = ops(ctx, b);
+            let Some((&t, rest)) = os.split_last() else {
+                return false;
+            };
+            for &o in rest {
+                if !sim.step_local_or_eval(ctx, st, images, o, &mut known, None, false) {
+                    return false;
+                }
+            }
+            if Operation::is_op::<BrOp>(t, ctx) {
+                let Some(nb) = t.deref(ctx).successors(ctx).next() else {
+                    return false;
+                };
+                let opnds: Vec<Value> = t.deref(ctx).operands(ctx).collect();
+                if !bind_block_args_ext(
+                    ctx,
+                    st,
+                    nb,
+                    &opnds,
+                    &mut known,
+                    &mut sim,
+                    &mut dummy_steps,
+                ) {
+                    return false;
+                }
+                b = nb;
+                continue;
+            }
+            if let Some(cb) = Operation::get_op::<CondBrOp>(t, ctx) {
+                let succs: Vec<Ptr<BasicBlock>> = t.deref(ctx).successors(ctx).collect();
+                if succs.len() != 2 {
+                    return false;
+                }
+                if let Some(k) = sim.const_bits(st, t.deref(ctx).get_operand(ctx, 0)) {
+                    let take_true = (k & 1) != 0;
+                    let nb = if take_true { succs[0] } else { succs[1] };
+                    let opnds = if take_true {
+                        cb.get_true_dest_operands(ctx)
+                    } else {
+                        cb.get_false_dest_operands(ctx)
+                    };
+                    if !bind_block_args_ext(
+                        ctx,
+                        st,
+                        nb,
+                        &opnds,
+                        &mut known,
+                        &mut sim,
+                        &mut dummy_steps,
+                    ) {
+                        return false;
+                    }
+                    b = nb;
+                    continue;
+                }
+                let opnds0 = cb.get_true_dest_operands(ctx);
+                let opnds1 = cb.get_false_dest_operands(ctx);
+                let r0 = sim.reaches_i1_return(ctx, st, images, &known, succs[0], &opnds0);
+                let r1 = sim.reaches_i1_return(ctx, st, images, &known, succs[1], &opnds1);
+                return matches!((r0, r1), (Some(0), None) | (None, Some(0)));
+            }
+            return false;
+        }
+        false
+    }
+}
+
+fn bind_block_args_ext(
+    ctx: &Context,
+    st: &State,
+    nb: Ptr<BasicBlock>,
+    opnds: &[Value],
+    known: &mut FxHashSet<Value>,
+    sim: &mut SimState,
+    cur_steps: &mut Vec<Step>,
+) -> bool {
+    let na = nb.deref(ctx).get_num_arguments();
+    if opnds.is_empty() && (na == 0 || all_void_args(ctx, nb)) {
+        return true;
+    }
+    if opnds.len() != na {
+        return false;
+    }
+    for (i, &val) in opnds.iter().enumerate() {
+        let arg = nb.deref(ctx).get_argument(ctx, i);
+        if let Some(&loc) = sim.local_ptr_off.get(&val) {
+            sim.local_ptr_off.insert(arg, loc);
+            continue;
+        }
+        if let Some(fs) = sim.agg_fields.get(&val).cloned() {
+            sim.agg_fields.insert(arg, fs);
+            continue;
+        }
+        if let Some(po) = sim
+            .ptrs
+            .get(&val)
+            .cloned()
+            .or_else(|| crate::constload::sym_off(ctx, st, val))
+        {
+            sim.ptrs.insert(arg, po);
+        }
+        if let Some(bits) = sim.const_bits(st, val) {
+            sim.consts.insert(arg, bits);
+            known.insert(arg);
+            cur_steps.push(Step::Const(arg, arg.get_type(ctx), ConstVal::Bits(bits)));
+        } else if known.contains(&val) {
+            let root_v = sim.canon(val);
+            sim.aliases.insert(arg, root_v);
+            known.insert(arg);
+            cur_steps.push(Step::Bind(arg, root_v));
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract a compact (`<= 1` runtime load, `<= 4` runtime ops, `<= 2` stages)
+/// fast `return false` (`0: i1`) entry guard for an out-of-line `bool` callee
+/// specialized to `args_key` (`PLIRON_PARTINLINE_PEEK=1`).
+fn peek_guard_of(
+    ctx: &Context,
+    st: &State,
+    images: &mut crate::constload::ImageCache,
+    f: Ptr<Operation>,
+    args_key: &[PeekArg],
+) -> Option<Guard> {
+    const MAX_PEEK_BLOCKS: usize = 24;
+    const MAX_PEEK_SCAN_OPS: usize = 96;
+    const MAX_PEEK_LIVE_OPS: usize = 16;
+    const MAX_PEEK_LIVE_LOADS: usize = 1;
+
+    let bs = blocks(ctx, f);
+    let &entry = bs.first()?;
+    let n = entry.deref(ctx).get_num_arguments();
+    if n != args_key.len() {
+        return None;
+    }
+    let params: Vec<Value> = (0..n).map(|i| entry.deref(ctx).get_argument(ctx, i)).collect();
+    let mut known: FxHashSet<Value> = params.iter().copied().collect();
+    let mut sim = SimState::default();
+    for (i, ka) in args_key.iter().enumerate() {
+        match ka {
+            PeekArg::ConstInt(bits) => {
+                sim.consts.insert(params[i], *bits);
+            }
+            PeekArg::ConstSym(sym, off) => {
+                sim.ptrs.insert(params[i], (sym.clone(), *off));
+            }
+            PeekArg::Runtime => {}
+        }
+    }
+
+    let mut visited: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    visited.insert(entry);
+    let mut stages: Vec<GuardStage> = Vec::new();
+    let mut cur_steps: Vec<Step> = Vec::new();
+    let mut scanned_ops = 0usize;
+    let mut b = entry;
+
+    for _ in 0..MAX_PEEK_BLOCKS {
+        let os = ops(ctx, b);
+        let (&t, rest) = os.split_last()?;
+        for &o in rest {
+            scanned_ops += 1;
+            if scanned_ops > MAX_PEEK_SCAN_OPS {
+                return None;
+            }
+            if !sim.step_local_or_eval(ctx, st, images, o, &mut known, Some(&mut cur_steps), true) {
+                return None;
+            }
+        }
+        if Operation::is_op::<BrOp>(t, ctx) {
+            let nb = t.deref(ctx).successors(ctx).next()?;
+            if !visited.insert(nb) {
+                return None;
+            }
+            let opnds: Vec<Value> = t.deref(ctx).operands(ctx).collect();
+            if !bind_block_args_ext(ctx, st, nb, &opnds, &mut known, &mut sim, &mut cur_steps) {
+                return None;
+            }
+            b = nb;
+            continue;
+        }
+        let cb = Operation::get_op::<CondBrOp>(t, ctx)?;
+        let succs: Vec<Ptr<BasicBlock>> = t.deref(ctx).successors(ctx).collect();
+        if succs.len() != 2 {
+            return None;
+        }
+        let cond = t.deref(ctx).get_operand(ctx, 0);
+        if let Some(k) = sim.const_bits(st, cond) {
+            let take_true = (k & 1) != 0;
+            let nb = if take_true { succs[0] } else { succs[1] };
+            let opnds = if take_true {
+                cb.get_true_dest_operands(ctx)
+            } else {
+                cb.get_false_dest_operands(ctx)
+            };
+            if !visited.insert(nb)
+                || !bind_block_args_ext(ctx, st, nb, &opnds, &mut known, &mut sim, &mut cur_steps)
+            {
+                return None;
+            }
+            b = nb;
+            continue;
+        }
+        if succs[0] == succs[1] || !known.contains(&cond) {
+            return None;
+        }
+        let opnds0 = cb.get_true_dest_operands(ctx);
+        let opnds1 = cb.get_false_dest_operands(ctx);
+        let r0 = sim.reaches_i1_return(ctx, st, images, &known, succs[0], &opnds0);
+        let r1 = sim.reaches_i1_return(ctx, st, images, &known, succs[1], &opnds1);
+        match (r0, r1) {
+            (Some(0), None) | (None, Some(0)) => {
+                stages.push(GuardStage {
+                    steps: cur_steps,
+                    cond,
+                    continue_on_true: r0 == Some(0),
+                });
+                let live_ops = prune_guard(ctx, &mut stages);
+                let live_loads: usize = stages
+                    .iter()
+                    .flat_map(|s| &s.steps)
+                    .filter(|st_op| matches!(st_op, Step::Op(o) if Operation::is_op::<LoadOp>(*o, ctx)))
+                    .count();
+                if live_ops > MAX_PEEK_LIVE_OPS || live_loads > MAX_PEEK_LIVE_LOADS {
+                    return None;
+                }
+                return Some(Guard {
+                    params,
+                    stages,
+                    ret_val: Some(0),
+                });
+            }
+            (None, None) if stages.is_empty() => {
+                let z0 =
+                    sim.reaches_zero_load_false_condbr(ctx, st, images, &known, succs[0], &opnds0);
+                let z1 =
+                    sim.reaches_zero_load_false_condbr(ctx, st, images, &known, succs[1], &opnds1);
+                let (continue_on_true, nb, opnds) = match (z0, z1) {
+                    (true, false) => (true, succs[0], opnds0),
+                    (false, true) => (false, succs[1], opnds1),
+                    _ => return None,
+                };
+                if !visited.insert(nb) {
+                    return None;
+                }
+                stages.push(GuardStage {
+                    steps: std::mem::take(&mut cur_steps),
+                    cond,
+                    continue_on_true,
+                });
+                if !bind_block_args_ext(ctx, st, nb, &opnds, &mut known, &mut sim, &mut cur_steps)
+                {
+                    return None;
+                }
+                b = nb;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn is_void_call(ctx: &Context, op: Ptr<Operation>) -> bool {
@@ -773,11 +1700,22 @@ fn rewrite_site(
     // any intermediate conjunctive stages get fresh blocks `stage_bs`, and
     // everything after `call` continues in `cont`.
     let cont = rw.split_block(ctx, block, OpInsertionPoint::AfterOperation(call), None);
+    let (call_br_args, fast_ret) = if let Some(bit) = g.ret_val {
+        let orig_res = call.deref(ctx).get_result(ctx, 0);
+        let i1_ty = orig_res.get_type(ctx);
+        let phi_idx = BasicBlock::push_argument(cont, ctx, i1_ty);
+        let phi_val = cont.deref(ctx).get_argument(ctx, phi_idx);
+        orig_res.replace_all_uses_with(ctx, &phi_val);
+        let fret = crate::sroa::mk_const(ctx, st, i1_ty, ConstVal::Bits(bit & 1));
+        (vec![orig_res], Some(fret))
+    } else {
+        (vec![], None)
+    };
     let callb = BasicBlock::new(ctx, None, vec![]);
     callb.insert_at_back(region, ctx);
     call.unlink(ctx);
     call.insert_at_back(callb, ctx);
-    let br = BrOp::new(ctx, cont, vec![]).get_operation();
+    let br = BrOp::new(ctx, cont, call_br_args).get_operation();
     br.deref_mut(ctx).set_loc(loc.clone());
     br.insert_at_back(callb, ctx);
 
@@ -835,12 +1773,17 @@ fn rewrite_site(
         let cond = map
             .lookup_value(stage.cond)
             .expect("guard_of checked cond binding");
-        let (t, f) = if stage.continue_on_true {
-            (next_b, callb)
+        let cont_args: Vec<Value> = if j + 1 == m {
+            fast_ret.into_iter().collect()
         } else {
-            (callb, next_b)
+            vec![]
         };
-        let cbr = CondBrOp::new(ctx, cond, t, vec![], f, vec![]).get_operation();
+        let (t, ta, f, fa) = if stage.continue_on_true {
+            (next_b, cont_args, callb, vec![])
+        } else {
+            (callb, vec![], next_b, cont_args)
+        };
+        let cbr = CondBrOp::new(ctx, cond, t, ta, f, fa).get_operation();
         cbr.deref_mut(ctx).set_loc(loc.clone());
         cbr.insert_at_back(cur_b, ctx);
         // Expect the side where the callee skips work: the inliner kept the
@@ -923,7 +1866,10 @@ fn bottom_up_order(ctx: &Context, st: &State, fns: &[(String, Ptr<Operation>)]) 
 }
 
 pub fn run(ctx: &mut Context, st: &mut State) -> usize {
-    run_with_multi(ctx, st, crate::env_is("PLIRON_PARTINLINE_MULTI", "1"))
+    let n = run_with_multi(ctx, st, crate::env_is("PLIRON_PARTINLINE_MULTI", "1"));
+    // `PLIRON_FASTPATH` (opt-in): value-returning callees, by cloning the
+    // blocks themselves instead of extracting a condition.
+    n + crate::fastpath::run(ctx, st)
 }
 
 pub fn run_with_multi(ctx: &mut Context, st: &mut State, multi: bool) -> usize {
@@ -998,6 +1944,9 @@ pub fn run_with_multi(ctx: &mut Context, st: &mut State, multi: bool) -> usize {
         if tron {
             tracing::debug!(target: "pliron::partinline", "{} functions, {} guards, {} sites", fns.len(), guards.len(), n);
         }
+        if peek_on() && sites_done < MAX_SITES_MULTI {
+            n += run_peek(ctx, st, &mut rw, &fns, expect, tron, MAX_SITES_MULTI - sites_done);
+        }
         return n;
     }
 
@@ -1051,6 +2000,103 @@ pub fn run_with_multi(ctx: &mut Context, st: &mut State, multi: bool) -> usize {
         if rewrite_site(ctx, st, &mut rw, call, &cs, g, expect, tron) {
             n += 1;
         }
+    }
+    if peek_on() && n < MAX_SITES {
+        n += run_peek(ctx, st, &mut rw, &fns, expect, tron, MAX_SITES - n);
+    }
+    n
+}
+
+fn run_peek(
+    ctx: &mut Context,
+    st: &mut State,
+    rw: &mut IRRewriter<DummyListener>,
+    fns: &[(String, Ptr<Operation>)],
+    expect: bool,
+    tron: bool,
+    budget: usize,
+) -> usize {
+    let mut cands: FxHashMap<&str, Ptr<Operation>> = FxHashMap::default();
+    for (s, f) in fns {
+        let Some(fi) = st.funcs.get(s.as_str()) else {
+            continue;
+        };
+        if fi.cold {
+            continue;
+        }
+        let TyK::Func(ret_ty, _, false) = classify(ctx, fi.ty) else {
+            continue;
+        };
+        if !matches!(classify(ctx, ret_ty), TyK::Int(1)) {
+            continue;
+        }
+        let nops: usize = blocks(ctx, *f).into_iter().map(|b| ops(ctx, b).len()).sum();
+        if (24..=1200).contains(&nops) {
+            cands.insert(s.as_str(), *f);
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
+    let mut images = crate::constload::ImageCache::default();
+    let mut cache: FxHashMap<(String, Vec<PeekArg>), Option<Guard>> = FxHashMap::default();
+    let mut sites: Vec<(Ptr<Operation>, String, Guard)> = Vec::new();
+    'f: for (caller, f) in fns {
+        let mut doomed: Option<FxHashSet<Ptr<BasicBlock>>> = None;
+        for b in blocks(ctx, *f) {
+            for op in ops(ctx, b) {
+                if !is_i1_call(ctx, st, op) {
+                    continue;
+                }
+                let Some(cs) = direct_callee(ctx, st, op) else {
+                    continue;
+                };
+                if cs == caller {
+                    continue;
+                }
+                let Some(&cf) = cands.get(cs.as_str()) else {
+                    continue;
+                };
+                if doomed
+                    .get_or_insert_with(|| crate::inline::doomed_blocks(ctx, st, *f))
+                    .contains(&b)
+                {
+                    break;
+                }
+                let args = Operation::get_op::<CallOp>(op, ctx).unwrap().args(ctx);
+                let key: Vec<PeekArg> = args
+                    .iter()
+                    .map(|&a| match st.consts.get(a) {
+                        Some(ConstVal::Bits(bits)) => PeekArg::ConstInt(*bits),
+                        Some(ConstVal::Zero) => PeekArg::ConstInt(0),
+                        _ => match crate::constload::sym_off(ctx, st, a) {
+                            Some((sym, off)) => PeekArg::ConstSym(sym, off),
+                            None => PeekArg::Runtime,
+                        },
+                    })
+                    .collect();
+                let cs_owned = cs.to_string();
+                let maybe_g = cache
+                    .entry((cs_owned.clone(), key))
+                    .or_insert_with_key(|(_, k)| peek_guard_of(ctx, st, &mut images, cf, k))
+                    .clone();
+                if let Some(g) = maybe_g {
+                    sites.push((op, cs_owned, g));
+                    if sites.len() >= budget {
+                        break 'f;
+                    }
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    for (call, cs, g) in sites {
+        if rewrite_site(ctx, st, rw, call, &cs, &g, expect, tron) {
+            n += 1;
+        }
+    }
+    if tron && n > 0 {
+        tracing::debug!(target: "pliron::partinline", "peek guards: {n} sites rewritten");
     }
     n
 }

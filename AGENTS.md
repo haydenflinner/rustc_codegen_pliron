@@ -1103,8 +1103,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_SROA_FRAGCOPY=<k>` (default 8, `0` off: whole-copied
   aggregates cut into sub-word pieces stay whole) — off switches for
   what is default on. Opt-in: `PLIRON_INLINE_LEAN=<k>` (wrapper
-  callees pass the inline score; 32 measured, pulldown-cmark +0.21M
-  open), `PLIRON_VTRUNC_UZP=1` (aarch64 lane narrowing as `uzp1`; fails
+  callees pass the inline score; aarch64 held-out: 32 measured,
+  pulldown-cmark +0.21M open; x86-64 has a default since 2026-12-14,
+  `PLIRON_INLINE_LEAN_X64`), `PLIRON_VTRUNC_UZP=1` (aarch64 lane narrowing as `uzp1`; fails
   the `simdshift` stanza when on), `PLIRON_PADJUMP=<n>` (vendored Cranelift: jump over alignment
   pads of `n`+ instructions; unmeasured).
 - `PLIRON_LICM_GTE` (default on everywhere since 2026-11-17, PARITY
@@ -1494,6 +1495,220 @@ time, memory, code size, stack frames) in ~20 min and writes
   stores into slots nothing reads) exact counts: html-rewriter -0.74%,
   pulldown-cmark -0.56%, protobuf -0.41%, json -0.25%, regex -0.15%, the
   rest equal. Stanza `sibcall`; `docs/history/2026-11-19-sibcall.md`.
+- `PLIRON_INLINE_SPECREF` (default on since 2026-12-14, `=0` off) — the
+  inliner sizes a callee with the constant bytes a site passes *by
+  reference*. `inline_cost::ref_consts` interprets the straight-line
+  blocks ahead of the call (at most 256 ops, 16 single-predecessor blocks:
+  what inlining a constructor leaves) and tracks local slots byte by byte
+  through constant stores, constant-length `memcpy`/`memset` and loads
+  from immutable globals; `spec_cost_ref` then folds the callee's loads of
+  those bytes like constant arguments, until the callee writes them or
+  hands the pointer to a call. Used only when the specialized size is at
+  most `PLIRON_INLINE_SPECREF_PCT` percent of the raw one (default 15: the
+  callee is mostly a dispatch on what the slot holds) and the callee is
+  at most `PLIRON_INLINE_SPECREF_MAX` (4096) raw ops. winnow's `ws` is
+  `take_while(0.., (b' ', b'\t'))`: the closure (2,043 ops, a `match
+  (start, end)` over four scan loops) was a call into an 832-byte body,
+  LLVM's `ws` is a 26-instruction loop. Linux x86-64, 8-app bench:
+  `toml_roundtrip` -2.32% instructions (1.123x -> 1.097x LLVM), the other
+  seven within 0.01%; `.text` -8.3 KB (only toml_edit and winnow symbols
+  change). `PCT=50` is toml -2.55% but `.text` +9.1 KB, in regex-syntax
+  and tiny-skia-path bodies no benchmark moves for.
+  `PLIRON_TRACE=pliron::specref=debug` prints every site it sized.
+  A cost-model estimate, never a fact to transform on. Test
+  `inline_specref_sizes_callee_by_constants_passed_through_a_stack_slot`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`.
+  `PLIRON_INLINE_PROBE=<symbol substring>` (measurement probe, never a
+  default): a callee whose symbol contains the substring scores as free
+  at every site, so "what would inlining X buy" is one build; the
+  structural rules (recursion, EH, growth caps) still apply.
+- `PLIRON_INLINE_LEAN_X64` (default `32` since 2026-12-14, x86-64 only;
+  `PLIRON_INLINE_LEAN=<k>` overrides it on every target, `=0` off) and
+  `PLIRON_INLINE_LEAN_DISC` (default on, `=0` off). A callee of at most
+  `k` lean ops and one call (`inline_cost::lean_cost`) passes the inline
+  score whatever its raw count, and its caller is scored as if the call
+  were still there (`State::lean_discount`): std's drop glue for
+  `RawVec`, `Vec`, `String` and the enums around them, 63 raw ops for
+  `if cap != 0 { __rust_dealloc(ptr, cap, 1) }`. `LEAN_DISC` keeps such a
+  wrapper as lean as it was once it has absorbed one: its lean size is
+  taken less what the wrappers inlined into it added, and the test also
+  runs for a callee that passes the plain score. Without it a wrapper's
+  standing depended on what went *into* it (toml_edit's
+  `drop_glue::<RawString>` cost its caller nothing at 8 lean ops, and 12
+  ops once the `String` glue was inside), and three levels up
+  `Value::decorated` went from `cost=355` to `387` against `t=360`: at 24
+  and up toml_roundtrip lost what 20 won. Linux x86-64, 8-app bench, exact
+  instructions against `PLIRON_INLINE_LEAN=0`: syn_parse -1.87% (1.070x
+  -> 1.051x LLVM), toml_roundtrip -0.71% (1.097x -> 1.089x), serde_json
+  -0.55%, the other five within 0.02% and none up; `.text` +23.1 KB
+  (+0.7%). `LEAN=20` without `LEAN_DISC`: syn -0.68%, toml -0.29%, `.text`
+  -10.6 KB. Cycles follow for syn and toml (-2.3% each with `SPECREF`);
+  the 8-app cycle geomean does not, regex_search moves 3 to 6% with its
+  address at an unchanged instruction count.
+  The `_X64` scope records where it was measured, not a property of the
+  architecture. `PLIRON_TRACE=pliron::inline=debug` prints each site's
+  `lean=` and a callee's `lean discount`. Tests
+  `inline_lean_disc_keeps_a_wrapper_lean_after_it_absorbs_one`,
+  `inline_specleaf_inlines_scaffolding_heavy_leaf_into_small_wrapper_only`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 5".
+- `PLIRON_FASTPATH=1|2|3` (opt-in, 2026-12-14; IR pass
+  `pliron-ir-opt/src/fastpath.rs`, inside `partinline::run`, so off under
+  `PLIRON_PARTINLINE=0`) — fast-path partial inlining: the blocks of a
+  callee that only read memory and write its own slots, and from which a
+  `return` is reachable, are cloned in front of a call the inliner kept
+  (`inline::inline_prefix`). A clone that reaches a `return` skips the
+  call; one that leaves the region runs it, and it starts over; a loop's
+  clone is its first iteration. Exact for any region, so regions and sites
+  are a cost question: a region is taken whole or not at all, at most
+  `PLIRON_FASTPATH_OPS` ops (1000) counted without slot traffic, markers
+  and address arithmetic; callees under `PLIRON_FASTPATH_MIN` ops (300)
+  are the inliner's; at most `PLIRON_FASTPATH_SITES` (2) clones of one
+  region per CGU. `=1` takes the sites of an *alternation* (`a(x)` else
+  `b(x)` else `c(x)`: two sites of one caller that share an argument, the
+  first's block dominating the second's, with a path from the first to a
+  `return` that skips the second), `=2` any caller with two sites, `=3`
+  every site. proc-macro2's `literal_nocapture` tries `string`,
+  `byte_string`, `float` and `int` on every token. Linux x86-64, 8-app
+  bench, exact instructions, `=1`: syn_parse -1.74% (1.032x -> 1.014x
+  LLVM), the other seven unchanged, `.text` +13.0 KB. Not a default:
+  Windows wall time (three 31-trial runs) shows no gain on syn_parse and
+  regex_search 2.6 to 3.5% slower, at an instruction count Linux says is
+  unchanged. `=2`: regex +6.2% (`search_imp`'s `match` arms), `=3`:
+  flate2 +12.4% (`compress_inner`): probes only. `PLIRON_FASTPATH_X64` is
+  the knob read on x86-64 when `PLIRON_FASTPATH` is unset;
+  `PLIRON_FASTPATH_FNS=<substr>,..` (measurement probe) limits callees by
+  symbol.
+  `PLIRON_TRACE=pliron::fastpath=debug` prints `region` and `site` lines,
+  `PLIRON_REMARKS` records callees without a region and sites refused.
+  Test `fastpath_clones_the_effect_free_prefix_of_a_fail_fast_callee`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 7".
+- `PLIRON_INLINE_SPECREF_LEAN` (default on since 2026-12-14, `=0` off;
+  part of `PLIRON_INLINE_SPECREF`) — a callee with no warm call, at a site that
+  passes it constants by reference (`inline_cost::ref_consts_in`), is
+  scored by its lean size there (`inline_cost::lean_cost_ref`) when the
+  raw count missed the threshold, and the caller's growth budget is
+  charged that size. `SPECREF` takes a callee that is mostly a dispatch
+  on its configuration; once the dispatch is inlined the scan loop under
+  it is a call again, with its byte set in the caller's slot. winnow's
+  `take_till1` under `take_while(1.., BASIC_UNESCAPED)` is 878 raw ops and
+  124 lean, a call from toml_edit's `basic_chars` that loads its nine set
+  bytes from the closure on each call. Under the knob the constant scan
+  also goes through conditional branches and
+  `PLIRON_INLINE_SPECREF_SCAN` ops back (default 1024; the call sits
+  inside the inlined dispatch). The constants are evidence that the
+  caller built this callee's configuration, not a size estimate: the
+  score folds none of `take_till1`'s loads. Linux x86-64, 8-app bench,
+  exact instructions: toml_roundtrip -1.97% (1.089x -> 1.067x LLVM), the
+  other seven within 0.01%; `.text` +6.3 KB. Windows medians: toml 1.020x
+  -> 1.007x, geomean 1.018x -> 1.014x; the apps whose code does not
+  change move up to 1.4% either way with their address.
+  `PLIRON_TRACE=pliron::specref=debug` prints each site's `lean=`. Test
+  `inline_specref_lean_scores_a_leaf_by_its_lean_size_where_the_site_passes_constants_by_reference`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 8".
+- `PLIRON_NN_KOFF` (default `1` since 2026-12-14, `=0` off, `=2` a
+  measured probe; `jumpthread::NonNull`) — a null test of `v = b + k` folds when `b` is the base `derived` records
+  for `v` and `k` is a non-zero constant, whatever is known of `b`:
+  `derived` says `v` is null only if `b` is, and `b + k` and `b` are not
+  both 0, so it follows from the fact the other rules use (LLVM's
+  `isGEPKnownNonNull` walks an inbounds GEP's indices to the same
+  conclusion). The constant must be added to the recorded base itself:
+  `(b + i) + 8` proves nothing. hashbrown's `HashMap::get` returns
+  `find(..).map(|bucket| &bucket.as_ref().1)`: `bucket - 16 + 8`, with
+  `bucket` the join of the bucket pointer and `None`, so the caller's test
+  of the `Option<&V>` stayed in the lookup loop (`lea; cmp; je` per hit).
+  `=1`: for the value a null test compares. Linux x86-64, 8-app bench,
+  exact instructions: hashbrown_100k -1.59% (1.083x -> 1.066x LLVM),
+  syn_parse -0.05%, the other six identical; `.text` -176 B; wall time
+  0.996x -> 0.994x LLVM over the eight (15 reps). Windows: no change
+  outside the run's noise (minimum-of-31 geomean 1.022x both ways).
+  Measured on x86-64 only; the fold removes a compare and has no cost
+  model, so it is not scoped to a target. `=2`: in
+  every non-null proof, block parameters included; measured mixed
+  (serde_json -0.23%, toml_roundtrip +0.49%: a parameter test rewritten
+  to its guard is one the threader would have threaded, toml_write's
+  `write_toml_value` +11.7%). Test
+  `nn_koff_folds_the_null_test_of_a_constant_offset_of_its_recorded_base`
+  (`pliron-clif-opt/tests/carbon_toml_syn.rs`, differentially checked);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 9".
+- `PLIRON_INLINE_LOOPENG_LEAF_X64` (default on since 2026-12-14, x86-64
+  only; `PLIRON_INLINE_LOOPENG_LEAF=0` off, `=1` on every target) — the
+  single-caller rule's looping-engine guard (no two looping
+  bodies of over 500 ops merged into a frame of over 2,500: miniz_oxide's
+  `compress_inner` and its three engines) leaves a callee with no call at
+  all alone: leaf arithmetic, not an engine. tiny-skia's lowp blend
+  stages call one closure per channel over `[u16; 16]`; on Windows the
+  fourth closure of `source_over` (753 ops, lane loops, no call) met the
+  guard and stayed a call taking four vectors by reference. Windows, 31
+  trials: tiny_skia_2d 1.084x -> 0.969x LLVM (median), geomean 1.015x ->
+  1.002x. Linux x86-64: instructions identical on the 8 apps (the Linux
+  build partitions the crate differently and never met the guard there),
+  `.text` -11.3 KB, 37 symbols change, all tiny-skia pipeline stages.
+  The `_X64` scope records where it was measured.
+  `PLIRON_TRACE=pliron::inline=debug` prints `guard=loopeng|bigframe` for
+  a single-caller callee one of the two frame guards kept out.
+  Test `inline_loopeng_leaf_exempts_a_call_free_looping_leaf_from_the_engine_guard`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 10".
+- `PLIRON_REPART_WHY=<symbol substring>` (with
+  `PLIRON_TRACE=pliron::stats`) — why the repartitioner did or did not
+  give a callee split from its callers a cut-edge copy: eligibility per
+  calling slot, and the dependency a batch died on.
+  `PLIRON_REPART_CUTCLOSURE=<stmts>` (measured, no default; unset: three
+  times `PLIRON_REPART_CUTCOPY`, at least 240) is the budget for the
+  bodies such a copy drags in. toml_edit's `ws` needs 312; at 360 syn_parse
+  and toml_roundtrip are -0.16% instructions each for `.text` +20.3 KB,
+  from 480 serde_json is +0.30%
+  (`docs/history/2026-12-14-wave4-specref.md`, "After Wave 10").
+- `PLIRON_INLINE_LEAN_FANIN=1|2` (opt-in, 2026-12-14, measured, no
+  default) — the lean wrapper test (`PLIRON_INLINE_LEAN`) also runs for a
+  callee that passes the plain score and that only `fanin` would refuse:
+  `RawVecInner::deallocate` is 59 raw ops, `cost=79 t=320`, and was
+  `reject (fanin)` at 1,234 sites of the 8-app bench, so every `String`
+  and `Vec` drop glue called it. `=2` runs the wrapper test for every
+  callee. Linux x86-64, exact instructions, `=1`: syn_parse -0.12%, the
+  other seven within 0.002%, `.text` +7.0 KB; too little to carry the
+  size. `=2`: serde_json -1.16%, but regex_search +7.7%, flate2_deflate
+  +2.7%, toml_roundtrip +0.83%, `.text` +178 KB. Test
+  `inline_lean_fanin_exempts_a_wrapper_that_passes_the_plain_score`.
+- `PLIRON_UNREACH_PHI_X64` (default on since 2026-12-14, `=0` off;
+  `PLIRON_UNREACH_PHI_NATIVE=1` the same on every native target, opt-in)
+  — `unreach`'s constant-edge threading on x86-64: an edge whose constants
+  decide a test toward the `unreachable` trap goes into the trap, and the
+  branch that chose the edge with it. wasm has had it since 2026-11-16
+  (`PLIRON_UNREACH_PHI`, whose `=0` turns it off on every target).
+  `str::chars()` reads a continuation byte as
+  `*iter.next().unwrap_unchecked()`: native kept `p == end ? null : p` as
+  a `cmov` in front of each load, and syn's `peek_punct` pushed six
+  registers for it (LLVM two). Linux x86-64, 8-app bench, exact
+  instructions: syn_parse -1.79% (1.051x -> 1.032x LLVM), the other seven
+  within 0.002%; `.text` -8.8 KB; Windows medians syn 0.968x -> 0.961x,
+  geomean 1.011x -> 1.005x. The `_X64` scope records where it was
+  measured. Opt-in and measured losses the same day:
+  `PLIRON_UNREACH_FOLD_NATIVE=1` (wasm's dominated-compare fold: no
+  change on top of it), `PLIRON_UNREACH_EARLY_NATIVE=1` (`vrp0` +
+  `unreach0` first in the pipeline: syn a further -0.42%, but
+  regex_search +1.0% and serde_json +0.14%), and `PLIRON_VRP2_NATIVE=1`
+  on top (flate2_deflate +3.5%). `unreach::modes` is the one place that
+  says which half a target gets. Test
+  `unreach_phi_folds_the_end_test_of_an_unwrap_unchecked_slice_next`
+  (`pliron-clif-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-14-wave4-specref.md`, "Wave 6".
+- `PLIRON_PARTINLINE_PEEK=1`, `PLIRON_DEADBACK=1`, `PLIRON_LICM_EXTCAP=1`,
+  `PLIRON_INLINE_SPECLEAF=3` (opt-in, 2026-12-14, measured, no default;
+  `docs/history/2026-12-14-wave4-specref.md`): `partinline` also extracts
+  the fast-false guard of an `i1`-returning callee (a symbolic walk of its
+  entry: syn's `peek` helpers; syn_parse +0.27% instructions);
+  `cleanup::fold_dead_backedges` folds a loop exit guard that always exits
+  on the first iteration (runs only inside `simplify_fn`, so nothing
+  changes without `PLIRON_INLINE_SIMP`; budget `DEADBACK_WORK`); `licm`
+  caps extending-load hoists per loop by `Target::int_regs_alloc`
+  (instruction-neutral on the 8 apps); the specleaf waiver for `sret`
+  callees given a constant or slot argument (toml -0.45% instructions, but
+  hashbrown +1.5..6% and regex +1% cycles in three runs).
 - `PLIRON_INLINE_WARMCALLW` (default `3` since 2026-11-22, `=0` off) — the inliner's
   per-call charge (`call_w`, 20 per nested call) is waived for a callee's
   cold calls (panic and unwind paths) when the callee has no warm call

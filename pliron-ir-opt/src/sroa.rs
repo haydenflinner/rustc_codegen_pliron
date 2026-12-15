@@ -3034,7 +3034,7 @@ fn forward_impl(ctx: &mut Context, st: &State, filt: Option<&FxHashSet<String>>)
 /// GEPs) is replaced by the stored value. This frees allocas whose address
 /// was parked in such a slot (e.g. a closure's captured `&&K`), so `split`
 /// can promote them too.
-fn forward_single_store(ctx: &mut Context, st: &State, f: Ptr<Operation>) -> usize {
+pub(crate) fn forward_single_store(ctx: &mut Context, st: &State, f: Ptr<Operation>) -> usize {
     let mut dom = None;
     forward_single_store_d(ctx, st, f, &mut dom)
 }

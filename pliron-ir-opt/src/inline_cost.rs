@@ -229,6 +229,356 @@ pub fn spec_cost_mem(
     cost_of(ctx, st, callee, actuals, None, specmem)
 }
 
+/// One constant byte the caller left in a stack slot whose address a call
+/// passes: `(argument index, byte offset from the argument, value)`.
+pub type RefConst = (usize, i64, u8);
+
+/// Bytes per by-reference argument [`ref_consts`] reports.
+const REF_WINDOW: i64 = 64;
+/// Ops and blocks of straight-line caller code [`ref_consts`] interprets
+/// ahead of the call.
+pub const REF_SCAN_OPS: usize = 256;
+const REF_SCAN_BLOCKS: usize = 16;
+/// Largest constant-length copy or fill [`ref_consts`] follows.
+const REF_COPY_MAX: i64 = 128;
+
+/// [`spec_cost`] for a site that also passes constants by reference
+/// (`PLIRON_INLINE_SPECREF`): `refs` are the constant bytes [`ref_consts`]
+/// found behind the pointer arguments. A callee load of those bytes folds
+/// like a constant argument does, until the callee writes them or hands the
+/// pointer to a call. Local-slot forwarding (`PLIRON_INLINE_SPECMEM`) is on
+/// for the walk: a by-reference configuration is usually copied to a slot.
+pub fn spec_cost_ref(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    refs: &[RefConst],
+) -> SpecCost {
+    cost_of_ref(ctx, st, callee, actuals, None, true, refs)
+}
+
+/// The constant bytes a call's pointer arguments address when the call
+/// runs, as far as the caller's straight-line code just ahead of it shows.
+///
+/// The blocks that reach the call through single-successor jumps into
+/// single-predecessor blocks (what inlining a constructor leaves behind)
+/// are interpreted in order, at most [`REF_SCAN_OPS`] ops of them: integer
+/// ops over known values fold, a block parameter is its one incoming
+/// argument, and local stack slots are tracked byte by byte through
+/// constant stores, loads, constant-length `memcpy`/`memset` and loads and
+/// copies out of immutable globals. winnow builds a combinator's
+/// configuration (`take_while(0.., (b' ', b'\t'))`: a range and a byte set)
+/// in one slot, copies it to a second and passes that slot's address to the
+/// closure, whose `match (start, end)` then picks one of four scan loops.
+///
+/// A cost-model input only. A slot's bytes are dropped when a call receives
+/// its address or once its address has been stored somewhere, but nothing
+/// here is a proof: it estimates what the simplifier folds after inlining
+/// and must never justify a transformation.
+pub fn ref_consts(
+    ctx: &Context,
+    st: &State,
+    images: &mut crate::constload::ImageCache,
+    call: Ptr<Operation>,
+    args: &[Value],
+) -> Vec<RefConst> {
+    ref_consts_in(ctx, st, images, call, args, REF_SCAN_OPS, false)
+}
+
+/// [`ref_consts`] with its budget as an argument (`max_ops` ops, a
+/// sixteenth as many blocks). With `branches`, the chain also goes back
+/// through a block that ends in a conditional branch or a switch: a block
+/// with one predecessor is entered from that predecessor alone, whatever
+/// else the predecessor may jump to, so what the chain left in a slot is
+/// there on the edge taken. The call inside the inlined body of a
+/// combinator sits behind that body's own tests.
+pub fn ref_consts_in(
+    ctx: &Context,
+    st: &State,
+    images: &mut crate::constload::ImageCache,
+    call: Ptr<Operation>,
+    args: &[Value],
+    max_ops: usize,
+    branches: bool,
+) -> Vec<RefConst> {
+    let mut out: Vec<RefConst> = Vec::new();
+    let Some(cb) = call.deref(ctx).get_parent_block() else { return out };
+    let max_blocks = (max_ops / (REF_SCAN_OPS / REF_SCAN_BLOCKS)).max(1);
+    // The straight-line chain ending in the call's block, last block first,
+    // and each parameter's one incoming argument.
+    let mut chain = vec![cb];
+    let mut on_chain: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    on_chain.insert(cb);
+    let mut alias: FxHashMap<Value, Value> = FxHashMap::default();
+    let mut nops = 0usize;
+    let mut b = cb;
+    while chain.len() < max_blocks {
+        if b.num_preds(ctx) != 1 {
+            break;
+        }
+        let p = b.get_pred(ctx, 0);
+        if on_chain.contains(&p) {
+            break;
+        }
+        let Some(t) = p.deref(ctx).get_terminator(ctx) else { break };
+        if (t.deref(ctx).get_num_successors() != 1 && !branches) || st.invokes.contains(t) {
+            break;
+        }
+        nops += p.deref(ctx).iter(ctx).take(max_ops + 1).count();
+        if nops > max_ops {
+            break;
+        }
+        let o = Operation::get_op_dyn(t, ctx);
+        if let Some(br) = op_cast::<dyn BranchOpInterface>(&*o) {
+            // One edge from `p` (one predecessor use): find it.
+            let Some(si) = t.deref(ctx).successors(ctx).position(|x| x == b) else { break };
+            for (prm, a) in b.deref(ctx).arguments(ctx).zip(br.successor_operands(ctx, si)) {
+                if prm != a {
+                    alias.insert(prm, a);
+                }
+            }
+        } else if t.deref(ctx).get_num_successors() != 1 {
+            break;
+        }
+        chain.push(p);
+        on_chain.insert(p);
+        b = p;
+    }
+    // Which slot each pointer argument addresses.
+    let targets: Vec<(usize, Value, i64)> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &a)| slot_base(ctx, st, a, &alias).map(|(slot, off)| (i, slot, off)))
+        .collect();
+    if targets.is_empty() {
+        return out;
+    }
+    let mut k = Known { st, map: FxHashMap::default() };
+    let mut mem: FxHashMap<(Value, i64), u8> = FxHashMap::default();
+    // Slots whose address was stored somewhere: any call or store through
+    // an unresolved pointer may write them.
+    let mut escaped: FxHashSet<Value> = FxHashSet::default();
+    let mut budget = max_ops;
+    'walk: for &blk in chain.iter().rev() {
+        // A parameter of a chain block is its one incoming argument.
+        let known: Vec<(Value, u128)> = blk
+            .deref(ctx)
+            .arguments(ctx)
+            .filter_map(|prm| Some((prm, k.get(*alias.get(&prm)?)?)))
+            .collect();
+        k.map.extend(known);
+        for op in blk.deref(ctx).iter(ctx) {
+            if op == call {
+                break 'walk;
+            }
+            if budget == 0 {
+                // The call's own block is longer than the budget: what its
+                // unread part does to the slots is unknown.
+                return out;
+            }
+            budget -= 1;
+            let nopds = op.deref(ctx).get_num_operands();
+            let opd = |i: usize| op.deref(ctx).get_operand(ctx, i);
+            if let Some(name) = st.intrinsics.get(op).map(|s| s.as_str()) {
+                if name.starts_with("llvm.dbg") || name == "llvm.assume" {
+                    continue;
+                }
+                let copy = matches!(name, "llvm.memcpy" | "llvm.memmove");
+                if !(copy || name == "llvm.memset") || nopds < 3 {
+                    // Lifetime markers end what a slot held; any other
+                    // intrinsic may write the slots it is handed.
+                    for i in 0..nopds {
+                        if let Some(base) = reaches_alloca(ctx, st, opd(i), &alias) {
+                            mem.retain(|&(s, _), _| s != base);
+                        }
+                    }
+                    continue;
+                }
+                let (d, src) = (opd(0), opd(1));
+                let len = match st.consts.get(opd(2)) {
+                    Some(ConstVal::Bits(l)) => i64::try_from(*l).ok(),
+                    Some(ConstVal::Zero) => Some(0),
+                    _ => None,
+                }
+                .filter(|l| (0..=REF_COPY_MAX).contains(l));
+                let (Some((db, doff)), Some(l)) = (slot_base(ctx, st, d, &alias), len) else {
+                    if let Some(base) = reaches_alloca(ctx, st, d, &alias) {
+                        mem.retain(|&(s, _), _| s != base);
+                    } else {
+                        mem.retain(|&(s, _), _| !escaped.contains(&s));
+                    }
+                    continue;
+                };
+                let bytes: Vec<Option<u8>> = if !copy {
+                    let fill = k.get(src).map(|v| v as u8);
+                    vec![fill; l as usize]
+                } else if let Some((sb, soff)) = slot_base(ctx, st, src, &alias) {
+                    (0..l).map(|i| mem.get(&(sb, soff + i)).copied()).collect()
+                } else if let Some((sym, soff)) = crate::constload::sym_off(ctx, st, src) {
+                    global_bytes(ctx, st, images, &sym, soff, l)
+                } else {
+                    vec![None; l as usize]
+                };
+                for (i, byte) in bytes.into_iter().enumerate() {
+                    match byte {
+                        Some(v) => mem.insert((db, doff + i as i64), v),
+                        None => mem.remove(&(db, doff + i as i64)),
+                    };
+                }
+                continue;
+            }
+            if Operation::is_op::<CallOp>(op, ctx) || st.invokes.contains(op) {
+                for i in 0..nopds {
+                    if let Some(base) = reaches_alloca(ctx, st, opd(i), &alias) {
+                        escaped.insert(base);
+                    }
+                }
+                mem.retain(|&(s, _), _| !escaped.contains(&s));
+                continue;
+            }
+            if Operation::is_op::<StoreOp>(op, ctx) {
+                let (val, addr) = (opd(0), opd(1));
+                if let Some(base) = reaches_alloca(ctx, st, val, &alias) {
+                    escaped.insert(base);
+                }
+                let Some((base, off)) = slot_base(ctx, st, addr, &alias) else {
+                    if let Some(base) = reaches_alloca(ctx, st, addr, &alias) {
+                        mem.retain(|&(s, _), _| s != base);
+                    } else {
+                        mem.retain(|&(s, _), _| !escaped.contains(&s));
+                    }
+                    continue;
+                };
+                let sz = crate::types::size_align(ctx, val.get_type(ctx)).0.max(1) as i64;
+                let bits = if st.volatile.contains(op) || sz > 16 { None } else { k.get(val) };
+                for i in 0..sz {
+                    match bits {
+                        Some(v) => mem.insert((base, off + i), (v >> (8 * i as u32)) as u8),
+                        None => mem.remove(&(base, off + i)),
+                    };
+                }
+                continue;
+            }
+            if Operation::is_op::<LoadOp>(op, ctx) {
+                if st.volatile.contains(op) {
+                    continue;
+                }
+                let r = op.deref(ctx).get_result(ctx, 0);
+                let Some(wb) = width(ctx, r) else { continue };
+                let nb = crate::types::size_align(ctx, r.get_type(ctx)).0 as i64;
+                if !(1..=16).contains(&nb) {
+                    continue;
+                }
+                let addr = opd(0);
+                let bytes: Vec<Option<u8>> = if let Some((sb, soff)) = slot_base(ctx, st, addr, &alias) {
+                    (0..nb).map(|i| mem.get(&(sb, soff + i)).copied()).collect()
+                } else if let Some((sym, soff)) = crate::constload::sym_off(ctx, st, addr) {
+                    global_bytes(ctx, st, images, &sym, soff, nb)
+                } else {
+                    continue;
+                };
+                if let Some(v) = bytes
+                    .iter()
+                    .enumerate()
+                    .try_fold(0u128, |acc, (i, b)| Some(acc | (u128::from((*b)?) << (8 * i as u32))))
+                {
+                    k.map.insert(r, v & mask(wb));
+                }
+                continue;
+            }
+            if op.deref(ctx).get_num_results() == 1
+                && let Some(v) = eval(ctx, &k, op)
+            {
+                k.map.insert(op.deref(ctx).get_result(ctx, 0), v);
+            }
+        }
+    }
+    for (i, slot, off0) in targets {
+        out.extend((0..REF_WINDOW).filter_map(|j| mem.get(&(slot, off0 + j)).map(|&byte| (i, j, byte))));
+    }
+    out
+}
+
+/// `len` bytes of immutable global `sym` from `off`: `None` for a byte that
+/// is unknown, out of range or part of a relocated pointer.
+fn global_bytes(
+    ctx: &Context,
+    st: &State,
+    images: &mut crate::constload::ImageCache,
+    sym: &str,
+    off: i64,
+    len: i64,
+) -> Vec<Option<u8>> {
+    let unknown = vec![None; len.max(0) as usize];
+    let (Ok(off), Ok(len)) = (usize::try_from(off), usize::try_from(len)) else { return unknown };
+    let Some(img) = images.get(ctx, st, sym) else { return unknown };
+    let Some(bytes) = img.bytes.get(off..off.saturating_add(len)) else { return unknown };
+    // A relocation covers a pointer's worth of bytes from its offset.
+    let ptr = st.target.ptr_bytes() as usize;
+    if img.relocs.keys().any(|&r| r < off + len && r + ptr > off) {
+        return unknown;
+    }
+    bytes.to_vec()
+}
+
+/// `p` resolved to (root, constant byte offset) for a root in `roots`:
+/// [`slot_base`] for pointer parameters instead of allocas.
+fn root_base(
+    ctx: &Context,
+    st: &State,
+    mut p: Value,
+    alias: &FxHashMap<Value, Value>,
+    roots: &FxHashSet<Value>,
+) -> Option<(Value, i64)> {
+    let mut off: i64 = 0;
+    for _ in 0..16 {
+        if roots.contains(&p) {
+            return Some((p, off));
+        }
+        if let Some(&a) = alias.get(&p) {
+            p = a;
+            continue;
+        }
+        let op = p.defining_op()?;
+        if Operation::is_op::<BitcastOp>(op, ctx) {
+            p = op.deref(ctx).get_operand(ctx, 0);
+            continue;
+        }
+        if Operation::is_op::<GetElementPtrOp>(op, ctx) {
+            off = off.checked_add(crate::sroa::gep_offset(ctx, st, op)?)?;
+            p = op.deref(ctx).get_operand(ctx, 0);
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// `p` reaches a root in `roots` through any gep/bitcast chain.
+fn reaches_root(
+    ctx: &Context,
+    mut p: Value,
+    alias: &FxHashMap<Value, Value>,
+    roots: &FxHashSet<Value>,
+) -> Option<Value> {
+    for _ in 0..16 {
+        if roots.contains(&p) {
+            return Some(p);
+        }
+        if let Some(&a) = alias.get(&p) {
+            p = a;
+            continue;
+        }
+        let op = p.defining_op()?;
+        if !(Operation::is_op::<GetElementPtrOp>(op, ctx) || Operation::is_op::<BitcastOp>(op, ctx)) {
+            return None;
+        }
+        p = op.deref(ctx).get_operand(ctx, 0);
+    }
+    None
+}
+
 /// `p` resolved to (alloca, constant byte offset): a plain alloca or a
 /// constant-offset `getelementptr`/`bitcast` chain on one.
 fn slot_base(ctx: &Context, st: &State, mut p: Value, alias: &FxHashMap<Value, Value>) -> Option<(Value, i64)> {
@@ -309,6 +659,22 @@ pub fn lean_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, pure: &crate
     cost_of(ctx, st, callee, &[], Some(pure), crate::env_is("PLIRON_INLINE_SPECMEM", "1"))
 }
 
+/// [`lean_cost`] of `callee` as one call site sees it
+/// (`PLIRON_INLINE_SPECREF_LEAN`): the site's constant arguments and the
+/// constant bytes `refs` it passes by reference ([`ref_consts`]) fold as in
+/// [`spec_cost_ref`]. With no `refs` and no constant argument this is the
+/// lean cost with slot forwarding on, the number to compare it with.
+pub fn lean_cost_ref(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    pure: &crate::cleanup::Pure,
+    refs: &[RefConst],
+) -> SpecCost {
+    cost_of_ref(ctx, st, callee, actuals, Some(pure), true, refs)
+}
+
 fn cost_of(
     ctx: &Context,
     st: &State,
@@ -316,6 +682,18 @@ fn cost_of(
     actuals: &[Value],
     lean: Option<&crate::cleanup::Pure>,
     specmem: bool,
+) -> SpecCost {
+    cost_of_ref(ctx, st, callee, actuals, lean, specmem, &[])
+}
+
+fn cost_of_ref(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    lean: Option<&crate::cleanup::Pure>,
+    specmem: bool,
+    refs: &[RefConst],
 ) -> SpecCost {
     let bs = blocks(ctx, callee);
     let Some(&entry) = bs.first() else { return SpecCost::default() };
@@ -325,6 +703,21 @@ fn cost_of(
             k.map.insert(p, v);
         }
     }
+    // By-reference constants (`spec_cost_ref`): (pointer param, byte
+    // offset) -> the byte the caller left there. `proots` are the params
+    // that have any.
+    let mut pmem: FxHashMap<(Value, i64), u8> = FxHashMap::default();
+    let mut proots: FxHashSet<Value> = FxHashSet::default();
+    if !refs.is_empty() {
+        let params: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
+        for &(i, off, byte) in refs {
+            if let Some(&p) = params.get(i) {
+                pmem.insert((p, off), byte);
+                proots.insert(p);
+            }
+        }
+    }
+    let pref = !pmem.is_empty();
     // Predecessor counts over the whole CFG: a block param is only known
     // through a block's sole edge (back edges keep loop headers unknown).
     // `specmem` (opt-in `PLIRON_INLINE_SPECMEM=1`, threaded in as a
@@ -512,6 +905,19 @@ fn cost_of(
                                             }
                                         }
                                         dissolved = true;
+                                    } else if !is_set
+                                        && pref
+                                        && let Some((pb, poff)) = root_base(ctx, st, src, &alias, &proots)
+                                    {
+                                        // A copy out of by-reference
+                                        // constants: the slot holds them
+                                        // byte for byte.
+                                        for o in 0..l.min(REF_WINDOW) {
+                                            if let Some(&byte) = pmem.get(&(pb, poff + o)) {
+                                                mem.insert((db, doff + o, 8), u128::from(byte));
+                                            }
+                                        }
+                                        dissolved = true;
                                     } else if is_set {
                                         dissolved = true;
                                     }
@@ -523,6 +929,8 @@ fn cost_of(
                         }
                     } else if let Some(base) = reaches_alloca(ctx, st, d, &alias) {
                         mem.retain(|&(b, _, _), _| b != base);
+                    } else if pref && let Some(root) = reaches_root(ctx, d, &alias, &proots) {
+                        pmem.retain(|&(b, _), _| b != root);
                     }
                     n_memcpy += 1;
                     if dissolved {
@@ -551,6 +959,33 @@ fn cost_of(
                             n_fwd += 1;
                             continue;
                         }
+                        // Bytes copied out of by-reference constants.
+                        if pref
+                            && let Some(wb) = width(ctx, r)
+                            && wb % 8 == 0
+                            && let Some(v) = (0..i64::from(wb / 8)).try_fold(0u128, |acc, i| {
+                                mem.get(&(base, off + i, 8)).map(|&b| acc | (b << (8 * i as u32)))
+                            })
+                        {
+                            k.map.insert(r, v);
+                            n_fwd += 1;
+                            continue;
+                        }
+                    } else if pref
+                        && let Some((root, off)) = root_base(ctx, st, addr, &alias, &proots)
+                    {
+                        let r = op.deref(ctx).get_result(ctx, 0);
+                        let nb = i64::try_from(crate::types::size_align(ctx, r.get_type(ctx)).0).unwrap_or(0);
+                        if let Some(wb) = width(ctx, r)
+                            && (1..=16).contains(&nb)
+                            && let Some(v) = (0..nb).try_fold(0u128, |acc, i| {
+                                pmem.get(&(root, off + i)).map(|&b| acc | (u128::from(b) << (8 * i as u32)))
+                            })
+                        {
+                            k.map.insert(r, v & mask(wb));
+                            n_fwd += 1;
+                            continue;
+                        }
                     }
                 }
                 if specmem && Operation::is_op::<StoreOp>(op, ctx) && !st.volatile.contains(op) {
@@ -576,6 +1011,29 @@ fn cost_of(
                         // A store through a variable offset of the slot:
                         // anything it holds may be clobbered.
                         mem.retain(|&(b, _, _), _| b != base);
+                    } else if pref {
+                        if let Some((root, off)) = root_base(ctx, st, addr, &alias, &proots) {
+                            let mine = crate::types::size_align(ctx, val.get_type(ctx)).0.max(1) as i64;
+                            pmem.retain(|&(b, o), _| b != root || o < off || o >= off + mine);
+                        } else if let Some(root) = reaches_root(ctx, addr, &alias, &proots) {
+                            pmem.retain(|&(b, _), _| b != root);
+                        }
+                    }
+                }
+                // A call handed a by-reference pointer may write through it.
+                if pref
+                    && !pmem.is_empty()
+                    && (Operation::is_op::<CallOp>(op, ctx)
+                        || st.invokes.contains(op)
+                        || st.intrinsics.get(op).is_some_and(|n| {
+                            !matches!(n.as_str(), "llvm.memcpy" | "llvm.memmove" | "llvm.memset")
+                        }))
+                {
+                    for i in 0..op.deref(ctx).get_num_operands() {
+                        let v = op.deref(ctx).get_operand(ctx, i);
+                        if let Some(root) = reaches_root(ctx, v, &alias, &proots) {
+                            pmem.retain(|&(b, _), _| b != root);
+                        }
                     }
                 }
                 if let Some(v) = eval(ctx, &k, op) {

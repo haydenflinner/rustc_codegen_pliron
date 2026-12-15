@@ -38,6 +38,76 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-14: Wave 6, `PLIRON_UNREACH_PHI_X64` (x86-64 only: where it
+    // was measured). `unreach` threads an edge whose constants decide a
+    // test toward the `unreachable` trap into the trap, so the branch that
+    // chose the edge goes with it; wasm has done this since 2026-11-16
+    // (`PLIRON_UNREACH_PHI`, whose `=0` turns it off here too).
+    // `str::chars()` is the case: a continuation byte is
+    // `*iter.next().unwrap_unchecked()`, and native kept
+    // `p == end ? null : p` as a `cmov` in front of each load.
+    // Linux x86-64, 8-app bench, exact instructions: syn_parse -1.79%
+    // (1.051x -> 1.032x LLVM), the other seven within 0.002%; `.text`
+    // -8.8 KB. Windows, 31 interleaved trials: syn 0.968x -> 0.961x, median
+    // geomean 1.011x -> 1.005x. docs/history/2026-12-14-wave4-specref.md,
+    // "Wave 6".
+    "PLIRON_UNREACH_PHI_X64",
+    // 2026-12-14: Wave 5, `PLIRON_INLINE_LEAN_DISC`: the lean-wrapper test
+    // of `PLIRON_INLINE_LEAN` takes a callee's lean size less what the lean
+    // wrappers inlined into it added, and applies to a callee that passes
+    // the plain score too. Inert without a lean threshold (the x86-64
+    // default is `PLIRON_INLINE_LEAN_X64` in `DEFAULT_VALUES`, with the
+    // numbers of the pair).
+    "PLIRON_INLINE_LEAN_DISC",
+    // 2026-12-14: Wave 4, `PLIRON_INLINE_SPECREF`: the inliner sizes a callee
+    // with the constant bytes a call site passes *by reference* (stores,
+    // constant-length copies and immutable-global loads into the stack slot
+    // an argument points at, followed through the straight-line blocks ahead
+    // of the call: `inline_cost::ref_consts`). winnow's `ws` is
+    // `take_while(0.., (b' ', b'\t'))`: the range and the byte pair reach a
+    // 2,043-op closure through a slot, its `match (start, end)` then picks
+    // one of four scan loops, and the raw size kept it a call into an
+    // 832-byte body (LLVM's `ws` is a 26-instruction loop). Taken only when
+    // the specialized size is at most 15% of the raw one
+    // (`PLIRON_INLINE_SPECREF_PCT`). Linux x86-64 PMU, 8-app bench, 8/8
+    // checksums equal to LLVM's: `toml_roundtrip` -30.14M retired
+    // instructions (1298.30M -> 1268.16M, 1.123x -> 1.097x LLVM), the other
+    // seven within 0.01% (33 symbols change, all in toml_edit and winnow);
+    // `.text` -8,256 B (3,255,287 -> 3,247,031). Windows wall time, three
+    // interleaved runs: `toml_roundtrip` 0.7..1.0% faster in every median,
+    // 8/8 checksums; hashbrown_100k reads 2.4..4.2% slower in this binary
+    // and 3% faster in a control with the same decisions and another layout
+    // (the history file has the table).
+    // `=0` off, and that build is byte-identical to the one before the code
+    // existed. Measured and left opt-in the same day
+    // (docs/history/2026-12-14-wave4-specref.md): `PLIRON_PARTINLINE_PEEK`
+    // (syn_parse +0.27% instructions), `PLIRON_DEADBACK` (no change alone),
+    // `PLIRON_LICM_EXTCAP` (no change), `PLIRON_INLINE_SPECLEAF=3` (toml
+    // -0.45% instructions, but hashbrown +1.5..6% and regex +1% cycles in
+    // three runs).
+    "PLIRON_INLINE_SPECREF",
+    // 2026-12-14: Wave 8, `PLIRON_INLINE_SPECREF_LEAN` (`=0` off). A
+    // callee with no warm call, at a site that passes it constants by
+    // reference, is scored by its lean size there and the caller's growth
+    // budget charged that size: what `PLIRON_INLINE_SPECREF` leaves a call
+    // once the dispatch above it is inlined (winnow's `take_till1` under
+    // `take_while(1.., BASIC_UNESCAPED)`, 878 raw ops and 124 lean, in
+    // toml_edit's `basic_chars`). Linux x86-64, 8-app bench, exact
+    // instructions, 15 reps: toml_roundtrip 1258.42M -> 1233.69M (-1.97%,
+    // 1.089x -> 1.067x LLVM), the other seven within 0.01%; geomean 1.0186
+    // -> 1.0161; `.text` +6,272 B. Windows wall time, 31 interleaved
+    // trials: toml 1.020x -> 1.007x (median), geomean 1.018x -> 1.014x;
+    // 8/8 checksums on both. `=0` is byte-identical to the build before.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 8".
+    "PLIRON_INLINE_SPECREF_LEAN",
+    // 2026-12-14: the single-caller rule's looping-engine guard leaves a
+    // callee with no call alone (x86-64; `PLIRON_INLINE_LOOPENG_LEAF=0`
+    // off, `=1` on every target). tiny-skia's lowp blend stages kept the
+    // fourth channel's closure a call on Windows. Windows, 31 trials:
+    // tiny_skia_2d 1.084x -> 0.969x LLVM, geomean 1.015x -> 1.002x; Linux
+    // instructions identical on the 8 apps, `.text` -11.3 KB.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 10".
+    "PLIRON_INLINE_LOOPENG_LEAF_X64",
     // 2026-12-14: Wave 3 middle-end parser/serializer collapse:
     // - `PLIRON_PHISIMP_EARLY`: simplify inlined parameter block-args ahead of
     //   instcombine, memcpyopt, constcopy and sroa-fwd;
@@ -1111,6 +1181,35 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // while the wasm kernel module stays byte-identical. `=0` off either
     // half; the FP gate alone does not waive anything.
     ("PLIRON_INLINE_LEANCOST", "2"),
+    // 2026-12-14: Wave 5, x86-64 only (`PLIRON_INLINE_LEAN` set to anything,
+    // `0` included, overrides it on every target). A callee of at most 32
+    // lean ops and one call (`inline_cost::lean_cost`: constant branches,
+    // slot traffic and dead compares taken out) passes the inline score
+    // whatever its raw count, and its caller is scored as if the call were
+    // still there: std's drop glue for `RawVec`, `Vec`, `String` and the
+    // enums around them. On with `PLIRON_INLINE_LEAN_DISC` (`DEFAULT_ON`),
+    // which keeps a wrapper as lean as it was once it has absorbed one;
+    // without it 24 and up lose toml_roundtrip what 20 wins. Linux x86-64
+    // PMU, 8-app bench, 8/8 checksums, against `PLIRON_INLINE_LEAN=0`:
+    // syn_parse 2458.56M -> 2412.65M instructions (-1.87%, 1.070x -> 1.051x
+    // LLVM), toml_roundtrip 1267.37M -> 1258.41M (-0.71%), serde_json
+    // 698.33M -> 694.48M (-0.55%), the other five within 0.02%, none up;
+    // `.text` +23,088 B (+0.7%). Windows wall time, main -> this with
+    // `PLIRON_INLINE_SPECREF` (31 interleaved trials, medians, 8/8
+    // checksums): syn_parse -1.4%, serde_json -1.7%, toml_roundtrip -1.8%,
+    // geomean against LLVM 1.026 -> 1.012.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 5".
+    ("PLIRON_INLINE_LEAN_X64", "32"),
+    // 2026-12-14: Wave 9, `PLIRON_NN_KOFF=1` (`=0` off, `=2` a measured
+    // probe): a null test of `b + k`, `b` the base `derived` records and
+    // `k` a non-zero constant, folds whatever is known of `b` (the test of
+    // the `Option<&V>` a found `HashMap::get` returns). Linux x86-64, 8-app
+    // bench, exact instructions: hashbrown_100k 105.34M -> 103.66M (-1.59%),
+    // syn_parse -0.05%, the other six identical; `.text` -176 B. Measured
+    // on x86-64 only; the fold removes a compare and has no cost model, so
+    // it is not scoped to a target.
+    // docs/history/2026-12-14-wave4-specref.md, "Wave 9".
+    ("PLIRON_NN_KOFF", "1"),
     ("PLIRON_INLINE_LEANCOST_FP", "4"),
     // 2026-12-06: warm-leaf numeric constructors in wasm loops may use
     // the hot inline bonus while distinct-caller fan-in stays within 2x.

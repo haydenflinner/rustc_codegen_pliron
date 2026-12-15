@@ -748,7 +748,10 @@ pub struct State {
     /// The inliner takes them off the function's counts when it scores
     /// it as a callee, so inlining a wrapper does not make its caller
     /// look bigger to the callers above (see `inline.rs`, `lean_k`).
-    pub lean_discount: rustc_hash::FxHashMap<Ptr<Operation>, [usize; 3]>,
+    /// Under `PLIRON_INLINE_LEAN_DISC` the last two are the same for the
+    /// function's `lean_cost`: lean ops and lean calls, so it also stays
+    /// as lean as it was.
+    pub lean_discount: rustc_hash::FxHashMap<Ptr<Operation>, [usize; 5]>,
     /// `PLIRON_INLINE_HOTCAP`: copies of a callee (second) each caller
     /// (first) took only because of the wasm loop-site bonus, over every
     /// inliner round of this CGU, so the cap holds across rounds.

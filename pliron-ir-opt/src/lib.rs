@@ -31,6 +31,7 @@ pub mod lutcorr;
 pub mod memcpyopt;
 pub mod nnret;
 pub mod facts;
+pub mod fastpath;
 pub mod nocapture;
 pub mod nounwind;
 pub mod nowrite;

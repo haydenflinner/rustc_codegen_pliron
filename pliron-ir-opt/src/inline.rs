@@ -499,7 +499,10 @@ fn callee_info(
     }
     // `PLIRON_INLINE_LEAN`: wrappers inlined into this body count as the
     // calls they replaced.
-    if let Some(&[d, dc, dw]) = st.lean_discount.get(&f.op) {
+    if let Some(&[d, dc, dw, _, _]) = st.lean_discount.get(&f.op) {
+        if pliron_cfg::tracing_on() {
+            tracing::debug!(target: "pliron::inline", "lean discount {sym}: raw n={n} calls={ncalls} warm={nwarm} less {d}/{dc}/{dw}");
+        }
         let d = d.min(n.saturating_sub(1));
         n -= d;
         nwarm_ops = nwarm_ops.saturating_sub(d).max(1);
@@ -783,28 +786,165 @@ fn const_arg(st: &State, v: &Value) -> bool {
     )
 }
 
+fn is_alloca_arg(ctx: &Context, st: &State, mut v: Value) -> bool {
+    for _ in 0..8 {
+        if st.allocas.contains(v) {
+            return true;
+        }
+        let Some(op) = v.defining_op() else {
+            return false;
+        };
+        if Operation::is_op::<GetElementPtrOp>(op, ctx)
+            || Operation::is_op::<BitcastOp>(op, ctx)
+            || Operation::is_op::<FreezeOp>(op, ctx)
+            || Operation::is_op::<AddrSpaceCastOp>(op, ctx)
+        {
+            v = op.deref(ctx).get_operand(ctx, 0);
+        } else {
+            return false;
+        }
+    }
+    st.allocas.contains(v)
+}
+
 thread_local! {
-    static TEST_SPECLEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SPECLEAF: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Override `PLIRON_INLINE_SPECLEAF` on the current thread for `f` (tests).
 pub fn with_specleaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<bool>);
+    with_specleaf_mode_for_test(u8::from(on), f)
+}
+
+/// Override `PLIRON_INLINE_SPECLEAF` mode (`0..=3`) on the current thread for `f` (tests).
+pub fn with_specleaf_mode_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u8>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_SPECLEAF.with(|c| c.set(self.0));
         }
     }
-    let prev = TEST_SPECLEAF.with(|c| c.replace(Some(on)));
+    let prev = TEST_SPECLEAF.with(|c| c.replace(Some(mode)));
     let _g = Reset(prev);
     f()
 }
 
+thread_local! {
+    static TEST_SPECREF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_SPECREF` on the current thread for `f` (tests).
+pub fn with_specref_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SPECREF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_SPECREF.with(|c| c.replace(Some(on))));
+    f()
+}
+
+thread_local! {
+    static TEST_LEAN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LEAN` (and its x86-64 default) on the current
+/// thread for `f` (tests): the default depends on the host otherwise.
+pub fn with_lean_for_test<T>(k: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LEAN.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LEAN.with(|c| c.replace(Some(k))));
+    f()
+}
+
+thread_local! {
+    static TEST_LEAN_DISC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LEAN_DISC` on the current thread for `f` (tests).
+pub fn with_lean_disc_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LEAN_DISC.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LEAN_DISC.with(|c| c.replace(Some(on))));
+    f()
+}
+
+thread_local! {
+    static TEST_LEAN_FANIN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LEAN_FANIN` on the current thread for `f` (tests).
+pub fn with_lean_fanin_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LEAN_FANIN.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LEAN_FANIN.with(|c| c.replace(Some(mode))));
+    f()
+}
+
+thread_local! {
+    static TEST_LOOPENG_LEAF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_LOOPENG_LEAF` on the current thread for `f` (tests).
+pub fn with_loopeng_leaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOOPENG_LEAF.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_LOOPENG_LEAF.with(|c| c.replace(Some(on))));
+    f()
+}
+
+fn specref_on() -> bool {
+    TEST_SPECREF
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_SPECREF", "1"))
+}
+
+thread_local! {
+    static TEST_SPECREF_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_SPECREF_LEAN` on the current thread for `f`
+/// (tests).
+pub fn with_specref_lean_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SPECREF_LEAN.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_SPECREF_LEAN.with(|c| c.replace(Some(on))));
+    f()
+}
+
+fn specref_lean_on() -> bool {
+    TEST_SPECREF_LEAN
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_SPECREF_LEAN", "1"))
+}
+
 fn specleaf_mode() -> u8 {
-    if let Some(on) = TEST_SPECLEAF.with(|c| c.get()) {
-        return u8::from(on);
+    if let Some(m) = TEST_SPECLEAF.with(|c| c.get()) {
+        return m;
     }
     match crate::env_get("PLIRON_INLINE_SPECLEAF") {
+        Some("3") => 3,
         Some("2") => 2,
         Some("1") => 1,
         _ => 0,
@@ -1842,6 +1982,62 @@ pub fn run(
     let specleaf_mode = if model { specleaf_mode() } else { 0 };
     let spec_scale: usize =
         crate::env_get("PLIRON_INLINE_SPEC_SCALE").and_then(|s| s.parse().ok()).unwrap_or(147);
+    // `PLIRON_INLINE_SPECREF` (`pliron-cfg` holds the default): size a
+    // callee as specialized to the constants this site passes *by
+    // reference*: bytes the caller just stored into a stack slot whose
+    // address is an argument (`inline_cost::ref_consts`). winnow's `ws` is
+    // `take_while(0.., (b' ', b'\t')).parse_next(input)`: it builds the
+    // range and the byte pair in a slot and calls a 2,043-op closure whose
+    // `match (start, end)` picks one of four scan loops; with the range
+    // known, one loop is left (LLVM's `ws` is 26 instructions, ours was a
+    // call into an 832-byte body). Taken only when the specialized size is
+    // at most `PLIRON_INLINE_SPECREF_PCT` percent of the raw one (default
+    // 15): the callee is mostly a dispatch on what the slot holds. At 15
+    // the 8-app bench keeps 91% of toml_roundtrip's gain at 50 and `.text`
+    // shrinks 8 KB; from 35 up it grows 9 KB, in regex-syntax and
+    // tiny-skia-path bodies that no benchmark moves for.
+    // `PLIRON_INLINE_SPECREF_MAX` (default 4096) caps the raw size of the
+    // callees it looks at.
+    let specref = model && specref_on();
+    // `PLIRON_INLINE_PROBE=<symbol substring>` (measurement probe, never a
+    // default): a callee whose symbol contains the substring scores as
+    // free at every site, so "what would inlining X buy" is one build.
+    // Every structural rule (recursion, EH, growth caps) still applies.
+    let probe: Option<&str> = crate::env_get("PLIRON_INLINE_PROBE").filter(|s| !s.is_empty());
+    let specref_max: usize =
+        crate::env_get("PLIRON_INLINE_SPECREF_MAX").and_then(|s| s.parse().ok()).unwrap_or(4096);
+    let specref_pct: usize =
+        crate::env_get("PLIRON_INLINE_SPECREF_PCT").and_then(|s| s.parse().ok()).unwrap_or(15);
+    // `PLIRON_INLINE_SPECREF_LEAN=1` (opt-in): a callee with no warm call,
+    // at a site that passes it constants by reference, is scored by its
+    // lean size there (`inline_cost::lean_cost_ref`: slot traffic free,
+    // the site's constants folded) when that is under the threshold the
+    // raw count missed. `PLIRON_INLINE_SPECREF` looks for a callee that is
+    // mostly a dispatch on its configuration (15% left); once it has
+    // inlined the dispatch, the scan loop behind it is a call again, with
+    // the byte set it compares against in the caller's slot: winnow's
+    // `take_till1` under `take_while(1.., BASIC_UNESCAPED)` is 878 raw ops
+    // and 124 lean, and loads its nine set bytes from the closure on every
+    // call (toml_edit's string bodies). The constants are the evidence
+    // that the caller built this callee's configuration, not a measure:
+    // the estimate folds none of `take_till1`'s loads. They are looked for
+    // through conditional branches too and `PLIRON_INLINE_SPECREF_SCAN`
+    // ops back (default 1024), both for this rule and for
+    // `PLIRON_INLINE_SPECREF`'s own: the call sits inside the inlined
+    // dispatch.
+    let specref_lean = specref && specref_lean_on();
+    let specref_scan: usize = crate::env_get("PLIRON_INLINE_SPECREF_SCAN")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024);
+    let mut specref_lean_cache: FxHashMap<
+        (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
+        usize,
+    > = FxHashMap::default();
+    let mut specref_images = crate::constload::ImageCache::default();
+    let mut specref_cache: FxHashMap<
+        (String, Vec<Option<u128>>, Vec<crate::inline_cost::RefConst>),
+        crate::inline_cost::SpecCost,
+    > = FxHashMap::default();
     let mut spec_cache: FxHashMap<(String, Vec<Option<u128>>), crate::inline_cost::SpecCost> = FxHashMap::default();
     let cold_sites = crate::env_is("PLIRON_INLINE_COLD", "1");
     let cold_once = crate::env_is("PLIRON_INLINE_COLDONCE", "1");
@@ -1958,10 +2154,61 @@ pub fn run(
     // caller's growth budget: it is a call wrapper, and inlining it costs
     // about the call it replaces. `drop_glue::<RawVec<u8>>` (63 raw ops,
     // `cost=83 t=64`) was a call at 1106 sites of lol_html.
-    let lean_k: usize = if always_only {
+    // `PLIRON_INLINE_LEAN_X64` is the same knob read on x86-64 only, when
+    // `PLIRON_INLINE_LEAN` is unset: the target records where a value was
+    // measured (the 8-app bench on Linux and Windows), not a property of
+    // the architecture. The held-out aarch64 programs have a number for 32
+    // only, and pulldown-cmark lost there.
+    // `PLIRON_INLINE_LEAN_DISC=1` (opt-in): a callee that has absorbed lean
+    // wrappers is tested for leanness as it was before it absorbed them
+    // (its `lean_cost` less theirs), and also when it passes the plain
+    // score. Without it a wrapper's standing depended on what was inlined
+    // *into* it: toml_edit's `drop_glue::<RawString>` is lean at 8 ops while
+    // it calls `drop_glue::<String>` and costs its caller nothing; once the
+    // `String` glue is lean too and goes into it, it scores 13 ops, passes
+    // the plain test, and its caller pays 12 for it. Three levels up
+    // `Value::decorated` went from `cost=355` to `387` against `t=360` and
+    // its six callers kept a call (`PLIRON_INLINE_LEAN=24`, toml_roundtrip
+    // +0.6%).
+    let lean_disc = !always_only
+        && TEST_LEAN_DISC
+            .with(|c| c.get())
+            .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_LEAN_DISC", "1"));
+    // `PLIRON_INLINE_LEAN_FANIN=1` (opt-in): the wrapper test also runs for
+    // a callee that passes the plain score when `fanin` is what would keep
+    // the call. A wrapper too big for the score was exempt from `fanin`, a
+    // smaller one was not: `RawVecInner::deallocate` (59 raw ops, `cost=79
+    // t=320`, `if cap != 0 { __rust_dealloc(..) }`) stayed a call at 1,234
+    // sites of the 8-app bench, in every `String`/`Vec<u8>` drop glue.
+    // `=2`: the test runs for every callee, so `growth` cannot keep a
+    // wrapper out either and its caller is scored without it.
+    let lean_fanin: u8 = if always_only {
         0
     } else {
-        crate::env_get("PLIRON_INLINE_LEAN").and_then(|s| s.parse().ok()).unwrap_or(0)
+        TEST_LEAN_FANIN.with(|c| c.get()).unwrap_or_else(|| {
+            crate::env_get("PLIRON_INLINE_LEAN_FANIN").and_then(|s| s.parse().ok()).unwrap_or(0)
+        })
+    };
+    // `PLIRON_INLINE_LOOPENG_LEAF=1` (`=0` off on every target), or
+    // `PLIRON_INLINE_LOOPENG_LEAF_X64=1` on x86-64 when the first is unset:
+    // the looping-engine guard of the single-caller rule (below) leaves
+    // callees without a call alone. The `_X64` scope records where it was
+    // measured, as `PLIRON_INLINE_LEAN_X64` does.
+    let loopeng_leaf = TEST_LOOPENG_LEAF.with(|c| c.get()).unwrap_or_else(|| {
+        match crate::env_get("PLIRON_INLINE_LOOPENG_LEAF") {
+            Some(v) => v == "1",
+            None => st.target.is_x64() && crate::env_is("PLIRON_INLINE_LOOPENG_LEAF_X64", "1"),
+        }
+    });
+    let lean_k: usize = if always_only {
+        0
+    } else if let Some(k) = TEST_LEAN.with(|c| c.get()) {
+        k
+    } else {
+        crate::env_get("PLIRON_INLINE_LEAN")
+            .or_else(|| if st.target.is_x64() { crate::env_get("PLIRON_INLINE_LEAN_X64") } else { None })
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     };
     // `PLIRON_INLINE_LEANCOST=<w>` (default 2 with the FP shape gate,
     // `0` off): a callee with at
@@ -2140,7 +2387,7 @@ pub fn run(
         let mut took_loop = false;
         for _round in 0..32 {
             let mut sites = Vec::new();
-            let mut lean_add: Vec<[usize; 3]> = Vec::new();
+            let mut lean_add: Vec<[usize; 5]> = Vec::new();
             // `PLIRON_INLINE_HOTCAP`: bonus copies this scan took, folded
             // into `st.inline_hot_copies` after it.
             let mut hot_add: FxHashMap<String, usize> = FxHashMap::default();
@@ -2294,6 +2541,9 @@ pub fn run(
                     let recself_caller = recself
                         && self_rec.contains(sym.as_str())
                         && !scc.contains_key(&sym);
+                    // Which frame guard kept a single-caller callee from the
+                    // free rule (`guard=` in the debug trace).
+                    let mut free_guard = "-";
                     let free = f.always_inline
                         || (once
                             && single.contains(cs)
@@ -2311,7 +2561,7 @@ pub fn run(
                                 let in_lp = loops
                                     .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                                     .contains(&b);
-                                free_big_frame_blocked(
+                                let blocked = free_big_frame_blocked(
                                     once_mode,
                                     ci.n,
                                     ci.eh,
@@ -2319,7 +2569,11 @@ pub fn run(
                                     size + ci.n,
                                     in_lp,
                                     freeframe,
-                                )
+                                );
+                                if blocked {
+                                    free_guard = "bigframe";
+                                }
+                                blocked
                             })
                             // Also guard against merging two huge (`> 500` ops) looping
                             // engines into one register-allocation frame (e.g. miniz_oxide
@@ -2327,16 +2581,30 @@ pub fn run(
                             // + `compress_normal`), which forces regalloc spills across
                             // unrelated loop nests. Applies only in default `once_mode == "1"`
                             // so explicit `PLIRON_INLINE_ONCE=2..5` modes keep exact semantics.
-                            && !(once_mode == "1"
-                                && ci.n > 500
-                                && size + ci.n > 2500
-                                && (took_loop
-                                    || !loops
-                                        .get_or_insert_with(|| loop_blocks(ctx, st, caller))
-                                        .is_empty())
-                                && *has_loop
-                                    .entry(cs.clone())
-                                    .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty()))
+                            // `PLIRON_INLINE_LOOPENG_LEAF`: the guard is for
+                            // engines, which call out; a callee with no call
+                            // at all is leaf arithmetic whose loops are lane
+                            // loops (tiny-skia's lowp blend closures over
+                            // `[u16; 16]`: the fourth channel's closure of
+                            // `source_over` stayed a call taking four vectors
+                            // by reference and returning one through memory).
+                            && !{
+                                let blocked = once_mode == "1"
+                                    && ci.n > 500
+                                    && size + ci.n > 2500
+                                    && !(loopeng_leaf && ci.ncalls == 0)
+                                    && (took_loop
+                                        || !loops
+                                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                            .is_empty())
+                                    && *has_loop
+                                        .entry(cs.clone())
+                                        .or_insert_with(|| !loop_blocks(ctx, st, ci.op).is_empty());
+                                if blocked {
+                                    free_guard = "loopeng";
+                                }
+                                blocked
+                            }
                             && !(once_noloop
                                 && *has_loop
                                     .entry(cs.clone())
@@ -2498,10 +2766,71 @@ pub fn run(
                         && ci.n > limit
                         && ci.n <= if specleaf_mode >= 2 { 2000 } else { 1600 }
                         && size <= if specleaf_mode >= 2 { 1200 } else { 600 }
+                        && (specleaf_mode < 3
+                            || ((f.sret_ty.is_some()
+                                || f.exts.params.first() == Some(&crate::state::ArgExt::SRet))
+                                && args
+                                    .iter()
+                                    .skip(1)
+                                    .any(|a| const_arg(st, a) || is_alloca_arg(ctx, st, *a))))
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                             .contains(&b);
-                    let (sn, scalls) = if spec {
+                    let mut site_refs: Vec<crate::inline_cost::RefConst> = Vec::new();
+                    let specref_here = if specref && !spec && !f.cold && ci.n > limit && ci.n <= specref_max {
+                        let refs = if specref_lean {
+                            crate::inline_cost::ref_consts_in(
+                                ctx,
+                                st,
+                                &mut specref_images,
+                                op,
+                                &args,
+                                specref_scan,
+                                true,
+                            )
+                        } else {
+                            crate::inline_cost::ref_consts(ctx, st, &mut specref_images, op, &args)
+                        };
+                        if refs.is_empty() {
+                            None
+                        } else {
+                            if specref_lean && ci.nwarm == 0 {
+                                site_refs.clone_from(&refs);
+                            }
+                            let key: Vec<Option<u128>> = args
+                                .iter()
+                                .map(|a| match st.consts.get(*a) {
+                                    Some(ConstVal::Bits(b)) => Some(*b),
+                                    Some(ConstVal::Zero) => Some(0),
+                                    _ => None,
+                                })
+                                .collect();
+                            let nrefs = refs.len();
+                            let sc = *specref_cache
+                                .entry((cs.clone(), key, refs))
+                                .or_insert_with_key(|(_, _, refs)| {
+                                    crate::inline_cost::spec_cost_ref(ctx, st, ci.op, &args, refs)
+                                });
+                            let specn = sc.n.saturating_mul(spec_scale) / 100;
+                            if pliron_cfg::tracing_on() {
+                                tracing::debug!(
+                                    target: "pliron::specref",
+                                    "{sym} <- {cs}: bytes={nrefs} n={} calls={} warm={} spec={specn} speccalls={}",
+                                    ci.n,
+                                    ci.ncalls,
+                                    ci.nwarm,
+                                    sc.ncalls,
+                                );
+                            }
+                            (specn.saturating_mul(100) <= ci.n.saturating_mul(specref_pct)).then_some((specn, sc.ncalls))
+                        }
+                    } else {
+                        None
+                    };
+                    let probed = probe.is_some_and(|p| cs.contains(p));
+                    let (sn, scalls) = if let Some(sized) = specref_here {
+                        sized
+                    } else if spec {
                         let sc = spec_sized(&args);
                         (sc.n.saturating_mul(spec_scale) / 100, sc.ncalls)
                     } else if specmin || specleaf_here {
@@ -2762,16 +3091,47 @@ pub fn run(
                     if glue_t > 0 && !f.always_inline && !f.cold && is_drop_glue(cs) {
                         t = t.max(glue_t);
                     }
+                    // `PLIRON_INLINE_PROBE`: the callee is free here, whatever
+                    // the cost rules above made of it.
+                    if probed {
+                        cost = 0;
+                    }
                     // `PLIRON_INLINE_LEAN`: a wrapper passes the score.
                     let mut lean_n = usize::MAX;
-                    let lean = lean_k > 0 && !f.cold && cost > t && {
+                    // What the callee's own wrappers added to its lean
+                    // count (`PLIRON_INLINE_LEAN_DISC`).
+                    let (lean_dn, lean_dc) = if lean_disc {
+                        st.lean_discount.get(&ci.op).map_or((0, 0), |d| (d[3], d[4]))
+                    } else {
+                        (0, 0)
+                    };
+                    let mut lean_calls = 0usize;
+                    // `PLIRON_INLINE_LEAN_FANIN`: the score passes and `fanin`
+                    // would refuse (the rule below, on the same numbers).
+                    let fanin_bites = match lean_fanin {
+                        0 => false,
+                        1 => {
+                            cost <= t
+                                && fanin > 0
+                                && !free
+                                && !hot_site
+                                && !f.always_inline
+                                && adj
+                                    .as_ref()
+                                    .and_then(|a| a.callers(cs.as_str()))
+                                    .is_some_and(|n| sn.saturating_mul(n) > t.saturating_mul(fanin))
+                        }
+                        _ => true,
+                    };
+                    let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0 || fanin_bites) && {
                         let lc = *lean_memo
                             .entry(cs.clone())
                             .or_insert_with(|| crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure));
-                        lean_n = lc.n;
-                        lc.n <= lean_k && lc.ncalls <= 1
+                        lean_n = lc.n.saturating_sub(lean_dn);
+                        lean_calls = lc.ncalls.saturating_sub(lean_dc);
+                        lean_n <= lean_k && lean_calls <= 1
                     };
-                    if lean {
+                    if lean && cost > t {
                         t = cost;
                     }
                     // `PLIRON_INLINE_LEANCOST`: scored by its lean size.
@@ -2790,6 +3150,40 @@ pub fn run(
                         if lc.n <= t && lc.n.saturating_mul(100) <= ci.n.saturating_mul(leancost_pct) {
                             leancost = true;
                             t = cost;
+                        }
+                    }
+                    // `PLIRON_INLINE_SPECREF_LEAN`: scored by its lean size
+                    // with the site's by-reference constants folded. The
+                    // caller's growth budget is charged that size too
+                    // (`grow`): the hot sites sit in callers that have
+                    // already taken the combinators around them.
+                    let mut grow = sn;
+                    if !site_refs.is_empty() && !lean && !leancost && cost > t {
+                        let key: Vec<Option<u128>> = args
+                            .iter()
+                            .map(|a| match st.consts.get(*a) {
+                                Some(ConstVal::Bits(b)) => Some(*b),
+                                Some(ConstVal::Zero) => Some(0),
+                                _ => None,
+                            })
+                            .collect();
+                        let with = *specref_lean_cache
+                            .entry((cs.clone(), key, std::mem::take(&mut site_refs)))
+                            .or_insert_with_key(|(_, _, refs)| {
+                                crate::inline_cost::lean_cost_ref(ctx, st, ci.op, &args, &lean_pure, refs).n
+                            });
+                        if pliron_cfg::tracing_on() {
+                            tracing::debug!(
+                                target: "pliron::specref",
+                                "{sym} <- {cs}: lean={with} n={} cost={cost} t={t}",
+                                ci.n,
+                            );
+                        }
+                        if with <= t {
+                            lean_n = with;
+                            leancost = true;
+                            t = cost;
+                            grow = with;
                         }
                     }
                     // `#[inline(always)]` skips the score like LLVM's
@@ -2885,7 +3279,7 @@ pub fn run(
                         && !lean
                         && !tiny_leaf
                         && !f.always_inline
-                        && grown + sn
+                        && grown + grow
                             > if ci.nwarm == 0
                                 && !f.cold
                                 && ci.n <= limit
@@ -2931,7 +3325,7 @@ pub fn run(
                         if (model && !free && !lean && !f.always_inline)
                             || (wasm_growth > 0 && !free && !hot_raised && !f.always_inline)
                         {
-                            grown += sn;
+                            grown += grow;
                         }
                         if maxdup > 0 {
                             *dup.entry(cs.clone()).or_default() += 1;
@@ -2958,17 +3352,21 @@ pub fn run(
                         // The callee's own discount moves into the caller
                         // with its body; a wrapper adds what it has beyond
                         // the call it replaces.
-                        let mut d = st.lean_discount.get(&ci.op).copied().unwrap_or([0; 3]);
+                        let mut d = st.lean_discount.get(&ci.op).copied().unwrap_or([0; 5]);
                         if lean {
                             d[0] += ci.n.saturating_sub(1);
                             d[1] += ci.ncalls.saturating_sub(1);
                             d[2] += ci.nwarm.saturating_sub(1);
+                            if lean_disc {
+                                d[3] += lean_n.saturating_sub(1);
+                                d[4] += lean_calls.saturating_sub(1);
+                            }
                         }
                         if leancost {
                             // Its caller is scored as what it absorbed.
                             d[0] += ci.n.saturating_sub(lean_n);
                         }
-                        if d != [0; 3] {
+                        if d != [0; 5] {
                             lean_add.push(d);
                         }
                         sites.push((op, ci.op, cs.clone()));
@@ -2980,7 +3378,7 @@ pub fn run(
                     }
                     if verbose {
                         if pliron_cfg::tracing_on() {
-                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: n={} calls={} warm={}/{} cost={cost} t={t}: {why} [lean={} single={} local={} taken={} callers={} rec={} used={}]",
+                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: n={} calls={} warm={}/{} cost={cost} t={t}: {why} [lean={} single={} local={} taken={} callers={} rec={} used={} guard={free_guard} size={size}]",
                                 st.cgu, ci.n, ci.ncalls, ci.nwarm, ci.nwarm_ops,
                                 if lean_n == usize::MAX { -1 } else { lean_n as i64 },
                                 single.contains(cs), f.linkage == Linkage::Local,
@@ -3003,7 +3401,7 @@ pub fn run(
             if !lean_add.is_empty() {
                 let e = st.lean_discount.entry(caller).or_default();
                 for d in &lean_add {
-                    for k in 0..3 {
+                    for k in 0..5 {
                         e[k] += d[k];
                     }
                 }
@@ -4677,11 +5075,68 @@ fn inline_call(
     caller: &str,
     tags: &CalleeTags,
 ) -> (Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>) {
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, tags, None)
+}
+
+/// Partial inlining for `fastpath`: the blocks `part` of `callee` are
+/// cloned in front of `call`, and `call` stays, in a block of its own that
+/// every edge leaving `part` enters.
+///
+/// ```text
+/// before:  ...; r = call f(a); rest(r)
+/// after:   ...; br entry'(a)
+///   part': the clones; a `return v` is `br cont(v')`, an edge to a block
+///          outside `part` and an edge of `cut` is `br slow`
+///   slow:  r = call f(a); br cont(r)
+///   cont(r'): rest(r')
+/// ```
+///
+/// The caller of this function owes: `part[0]` is the callee's entry;
+/// every block of `part` is reached from the entry through `part` alone
+/// (so every value a clone reads is a clone, a parameter or a global);
+/// `part` without the edges `cut` (block, successor index) has no cycle
+/// and still reaches each block from the entry; its ops write nothing but
+/// the callee's own frame and none of them unwinds; `call` is a direct
+/// call of a function with this signature (it may have a landing pad,
+/// which it keeps). Then running the clones and falling into `slow` is
+/// running nothing, and reaching `cont` from a clone is the call.
+///
+/// The clones join the call site's region and take no scoped facts of the
+/// callee (region tags, frozen and `noalias` records): absent facts are
+/// conservative. Returns the blocks it made (the clones, `slow` and the
+/// edge blocks), not the block that now holds what followed the call.
+pub(crate) fn inline_prefix(
+    ctx: &mut Context,
+    st: &mut State,
+    rw: &mut IRRewriter<DummyListener>,
+    call: Ptr<Operation>,
+    callee: Ptr<Operation>,
+    cs: &str,
+    caller: &str,
+    part: &[Ptr<BasicBlock>],
+    cut: &[(Ptr<BasicBlock>, usize)],
+) -> Vec<Ptr<BasicBlock>> {
+    let tags = callee_tags(ctx, st, callee);
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, &tags, Some((part, cut))).1
+}
+
+fn inline_call_impl(
+    ctx: &mut Context,
+    st: &mut State,
+    rw: &mut IRRewriter<DummyListener>,
+    call: Ptr<Operation>,
+    callee: Ptr<Operation>,
+    cs: &str,
+    caller: &str,
+    tags: &CalleeTags,
+    part: Option<(&[Ptr<BasicBlock>], &[(Ptr<BasicBlock>, usize)])>,
+) -> (Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>) {
+    let (part, cut) = (part.map(|p| p.0), part.map(|p| p.1).unwrap_or(&[]));
     let block = call.deref(ctx).get_parent_block().unwrap();
     let region = block.deref(ctx).get_parent_region().unwrap();
     let args = Operation::get_op::<CallOp>(call, ctx).unwrap().args(ctx);
     let res = (call.deref(ctx).get_num_results() > 0).then(|| call.deref(ctx).get_result(ctx, 0));
-    let unwind = st.invokes.remove(call);
+    let unwind = if part.is_some() { None } else { st.invokes.remove(call) };
     let cont = rw.split_block(ctx, block, OpInsertionPoint::AfterOperation(call), None);
     // PGO: scale the callee's counts by callsite/entry so cloned blocks
     // carry an honest count into the caller (LLVM's scaling rule).
@@ -4708,9 +5163,69 @@ fn inline_call(
     {
         pliron_cfg::remark!("pgoscale", caller, cs; "site={c} entry={e}");
     }
-    let src = &tags.src;
+    let src: &[Ptr<BasicBlock>] = part.unwrap_or(&tags.src);
     let mut map = IrMapping::bounded(tags.vb, tags.ob, tags.bb);
+    // `inline_prefix`: `slow` holds the call, and each block outside
+    // `part` that a clone would branch to is mapped to it ahead of the
+    // cloning (through a block that takes the edge's arguments, when the
+    // target has parameters).
+    let inside: FxHashSet<Ptr<BasicBlock>> = part.map(|p| p.iter().copied().collect()).unwrap_or_default();
+    let mut part_new: Vec<Ptr<BasicBlock>> = Vec::new();
+    let slow = part.map(|p| {
+        let slow = BasicBlock::new(ctx, None, vec![]);
+        slow.insert_at_back(region, ctx);
+        part_new.push(slow);
+        for &b in p {
+            let Some(t) = b.deref(ctx).get_tail() else { continue };
+            let succs: Vec<Ptr<BasicBlock>> = t.deref(ctx).successors(ctx).collect();
+            for s in succs {
+                if inside.contains(&s) || map.lookup_block(s).is_some() {
+                    continue;
+                }
+                let tys: Vec<pliron::r#type::TypeHandle> = s.deref(ctx).arguments(ctx).map(|a| a.get_type(ctx)).collect();
+                let to = if tys.is_empty() {
+                    slow
+                } else {
+                    let via = BasicBlock::new(ctx, None, tys);
+                    via.insert_at_back(region, ctx);
+                    BrOp::new(ctx, slow, vec![]).get_operation().insert_at_back(via, ctx);
+                    part_new.push(via);
+                    via
+                };
+                map.map_block(s, to);
+            }
+        }
+        slow
+    });
     clone_blocks_into(src, region, ctx, rw, &mut map);
+    // `cut` edges join two clones: send each to `slow` instead.
+    if let Some(slow) = slow {
+        for &(b, i) in cut {
+            let term = map.lookup_block(b).unwrap().deref(ctx).get_tail().unwrap();
+            let old = term.deref(ctx).get_successor(ctx, i);
+            let tys: Vec<pliron::r#type::TypeHandle> = old.deref(ctx).arguments(ctx).map(|a| a.get_type(ctx)).collect();
+            let to = if tys.is_empty() {
+                slow
+            } else {
+                let via = BasicBlock::new(ctx, None, tys);
+                via.insert_at_back(region, ctx);
+                BrOp::new(ctx, slow, vec![]).get_operation().insert_at_back(via, ctx);
+                part_new.push(via);
+                via
+            };
+            Operation::replace_successor(term, ctx, i, to);
+        }
+    }
+    if part.is_some()
+        && let Some(&r) = st.region_blocks.get(block)
+    {
+        for &b in src {
+            st.region_blocks.insert(map.lookup_block(b).unwrap(), r);
+        }
+        for &nb in &part_new {
+            st.region_blocks.insert(nb, r);
+        }
+    }
     // Debug info: the clones now run inlined at the call, so their
     // inlined-at chains continue at its location.
     let site = call.deref(ctx).dbg_loc();
@@ -4738,11 +5253,14 @@ fn inline_call(
     // never maps, and licm's ancestry walk dead-ends on them.
     let remap = |r: Ptr<BasicBlock>| map.lookup_block(r).unwrap_or(r);
     for &(b, m) in &tags.blocks {
+        if part.is_some() && !inside.contains(&b) {
+            continue;
+        }
         let nb = map.lookup_block(b).unwrap();
-        if m & B_REGION != 0 {
+        if m & B_REGION != 0 && part.is_none() {
             st.region_blocks.insert(nb, remap(st.region_blocks[b]));
         }
-        if m & B_PARENT != 0 {
+        if m & B_PARENT != 0 && part.is_none() {
             st.region_parent.insert(nb, remap(st.region_parent[b]));
         }
         if m & B_BCOUNT != 0 {
@@ -4796,6 +5314,9 @@ fn inline_call(
         }
         if m & V_CONSTS != 0 {
             st.consts.insert(nv, st.consts[v].clone());
+        }
+        if part.is_some() {
+            continue;
         }
         if m & V_RFROZEN != 0 {
             let f = st.region_frozen[v]
@@ -4902,7 +5423,7 @@ fn inline_call(
         if m & OP_INBOUNDS != 0 {
             st.inbounds.insert(new);
         }
-        if m & OP_FROZEN_LOADS != 0 {
+        if m & OP_FROZEN_LOADS != 0 && part.is_none() {
             st.frozen_loads.insert(new, remap(st.frozen_loads[op]));
         }
         if m & OP_RETURN != 0 {
@@ -4942,6 +5463,17 @@ fn inline_call(
     let entry = map.lookup_block(src[0]).unwrap();
     let br = BrOp::new(ctx, entry, args.clone()).get_operation();
     br.insert_before(ctx, call);
+    if let Some(slow) = slow {
+        // The call's own result has one use left to gain: the edge to
+        // `cont` (its other uses read `cont`'s parameter now).
+        call.unlink(ctx);
+        call.insert_at_back(slow, ctx);
+        let rv: Vec<Value> = res.into_iter().collect();
+        BrOp::new(ctx, cont, rv).get_operation().insert_at_back(slow, ctx);
+        // The blocks made here: not `cont`, which is the caller's own code.
+        let clones = src.iter().map(|b| map.lookup_block(*b).unwrap());
+        return (block, clones.chain(part_new).collect());
+    }
     frozen_args(ctx, st, cs, caller, src, &map, &args, block);
     nonnull_args(ctx, st, cs, src, &map, &args);
     st.calls.remove(call);
