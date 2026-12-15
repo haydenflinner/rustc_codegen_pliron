@@ -110,6 +110,33 @@ boundaries, 1.01x as built by default. Whether the x86-64 default should
 follow the CPU the benchmark host happens to have is a decision for the owner
 of the numbers.
 
+## Second uarch datapoint (`win_appbench.py`, 2026-12-16)
+
+The default-vs-opt-in call was left open above pending a second microarch.
+`win_appbench.py` on the same `desktop-e1abthn` (i7-12700K Alder Lake, not
+affected by the erratum) at `8c1df86e`, 5 interleaved trials against the
+cached LLVM build: default geomean 0.991x, `=1` geomean 1.031x on the first
+table — but every `=1` delta in that table was machine noise. Four further
+interleaved A/B pairs of the two pliron binaries alone (LLVM cancels for the
+knob question), medians of 4: syn 337.3/335.0, serde_json 23.2/23.0,
+toml 126.4/124.9, regex 184.2/184.7, flate2 173.1/173.2, sha256 42.1/41.9,
+tiny_skia 11.78/11.68, hashbrown 13.07/13.54 ms (default/`=1`). Nothing
+outside noise, tiny_skia_2d included — the ~3% loss in the `win_abc.py` table
+above did not reproduce, consistent with the `PLIRON_FNALIGN=32` observation
+that it was function placement, not the NOPs.
+
+**Decision: keep opt-in.** The win is real and mechanistic but it is
+Skylake-family-specific (the erratum's DSB->MITE fallback; flate2 MITE uops
+948M -> 20M). On a modern unaffected core the measured cost is zero time and
++2.6% `.text`/+2.3% instructions — neutral timing is only proven to within
+the ±2-3% placement noise of this benchmark, and the instruction count is a
+parity-scorecard regression everywhere for a cycle win on one CPU family.
+That fits the documented call: a default that helps the affected uarch and is
+neutral-or-unproven elsewhere stays opt-in (`PLIRON_X64_JCCALIGN=1`), where
+anyone targeting that silicon can flip it. Revisit if a second
+erratum-affected machine or a production profile shows the same magnitude on
+real code.
+
 What it leaves open: a function that has emitted an island before `finish`
 skips `relax_short_branches` and gets no guards; `call`, `ret` and indirect
 jumps are not padded; `=2` (blocks hotter than the entry) keeps a third of the
