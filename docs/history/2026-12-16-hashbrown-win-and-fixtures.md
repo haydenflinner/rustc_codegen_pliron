@@ -101,6 +101,17 @@ a **fixture refresh**: a captured CLIF whose merge-edge squatters are
 profitable to evict under `SPAN=0` again (a cold-edge-into-hot-bundle case,
 not a hot-span one). No knob can regenerate the scenario.
 
+**Resolved (same day): fixture swapped to brotli's
+`BrotliHistogramCombine`.** A scan of the `rcomp` corpus (1223 fns) found
+31 fns that still evict under `SPAN=0`; eleven of those have the exact
+fixture shape (`on`: 0 evicted + hotspan refusals — decisive by
+construction, since `hotspan` is the only SPAN-dependent gate, so every
+merge that evicts under `off` must have been refused at `hotspan` under
+`on`). Chosen: `BrotliHistogramCombine` — already name-checked by
+`t_regionsplit` — on: 0 evicted / 10 hotspan; off: 2 evicted. Corpus-wide
+the veto remains busy at HEAD: `off` evicts 123 vregs across 107 merges
+vs `on`'s 63/50.
+
 ## `slotpromlt` drift: VRP_LATE + NICHE_DISCR ate XBLOCK's traffic — fixed
 
 The stanza requires `PLIRON_RA2_XBLOCK=1` to shrink the fixture vs
@@ -125,3 +136,29 @@ meant to cause. Fix landed: the two pins added to `_ra_off` with the usual
 comment paragraph, and a note that if the margin hits 0 the fixture should
 be refreshed rather than pin a third wave. `test.sh --only=slotpromlt`
 green on aarch64-apple-darwin.
+
+## `closurehint` drift: `8faea62d` (LOOPENG_LEAF_X64) consumed the delta — fixed
+
+x64-only failure ("source_over closure calls kept on/off=0/0"): with the
+hint off the fixture's leaf closure still inlined. On aarch64 the stanza
+stayed green throughout — the drift is entirely x64-scoped. Single-knob
+bisect over the Dec-14 default-on wave on big-vps (rebuild
+`tests/closurehint` with `PLIRON_CLOSURE_HINT=0` + each knob `=0`, count
+`reject (score)` remarks for the `source_over` closure calls):
+
+- `PLIRON_INLINE_LOOPENG_LEAF=0` (or its x64 scope
+  `PLIRON_INLINE_LOOPENG_LEAF_X64=0`): 3 rejects — delta restored
+- every other candidate (`INLINE_LEAN_X64`, `LEAN_DISC`, `SPECREF`,
+  `SPECREF_LEAN`, `PARTINLINE_MULTI`, `NN_KOFF`, `UNREACH_PHI_X64`,
+  `FASTPATH_X64`, and the whole IR-shrink family pinned together): 0 rejects
+
+Root cause: `8faea62d` enabled `PLIRON_INLINE_LOOPENG_LEAF_X64` (2026-12-14
+wave 10): the single-caller rule's looping-engine guard now waives a
+*leaf* callee — and this fixture's closure is exactly that shape (no
+calls, invoked once per channel by a looping blend stage). The waiver was
+written for tiny-skia's lowp pipeline, which this fixture models, so the
+fixture was measuring a restriction the wave deliberately lifted; the
+measured win was real (Windows tiny_skia_2d 1.084x -> 0.969x). Fix
+landed: `PLIRON_INLINE_LOOPENG_LEAF=0` pinned inside the stanza (generic
+pin, robust if the waiver's scope widens). Green on x86_64 big-vps and
+aarch64-apple-darwin.
