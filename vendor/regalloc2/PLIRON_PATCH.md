@@ -903,3 +903,115 @@ under `PLIRON_RA_CHECK=1 PLIRON_RELOADPRE_CHECK=1`, at the defaults and at
 `pliron-clif-opt/tests/carbon_x64_parity.rs` (six stack accesses in the
 loop header with `=0`, none with the default). `harness/rafuzz.py` has
 the four knobs.
+
+## `PLIRON_RA2_FIXDETACH=1|2|3` (2026-12-14, opt-in, measured, not for default): cut the uses pinned to one register out of a bundle that cannot have it
+
+`ion/fixdetach.rs`. One fixed-register use makes the requirement of the
+whole bundle that register, and a bundle holds every value merged over
+block parameters. miniz_oxide's `decompress_fast` keeps its bit count in
+one such bundle (720 instructions, 31 uses, three of them the count of a
+`shl %cl`). After a heavier bundle takes `rcx` in the innermost loop only
+`rcx` is probed, the region split does not take fixed bundles, and the
+point split hoists its cut to the first deeper loop between the bundle's
+start and the conflict: the splits go at instructions 20, 45, 65, 80 and
+98 for a conflict at 181, each peeling one loop level off the front, and
+the rest (23 uses) becomes per-use reloads: `cmpl $0x1e, (%rsp)` and `sub
+%ecx, (%rsp)`-style traffic on the loop-carried bit count.
+
+With the knob such a bundle is cut just before its first fixed use when a
+use precedes it, or just after it when the fixed use comes first; the
+piece ahead of a fixed use takes any register, and the fixed use ends up
+in a one-instruction bundle (a register move). Modes: `=1` whenever a
+fixed bundle is about to be split, `=2` only when the first fixed operand
+is a use (not an argument at entry or a call's result), `=3` only when the
+split budget is used up, in place of the fall back to per-use bundles.
+`PLIRON_RA2_FIXDETACH_MAX` (8) bounds the cuts per spillset; they are not
+charged to the split budget. `decompress_fast` replayed with `=1`: stack
+references 182 -> 145, no per-use fallback left.
+
+Linux appbench against LLVM, over the default (perf stat, user mode):
+
+| | `=1` | `=2` | `=3` |
+|---|---|---|---|
+| functions that change | 2404 | 677 | 376 |
+| instructions syn_parse 1.0703x | 1.0698x | 1.0706x | 1.0704x |
+| serde_json 0.9953x | 0.9906x | 0.9970x | 0.9978x |
+| toml_roundtrip 1.1153x | 1.1090x | 1.1141x | 1.1148x |
+| regex_search 1.0377x | 1.0363x | 1.0382x | 1.0377x |
+| flate2_deflate 1.0258x | 1.0327x | 1.0265x | 1.0270x |
+| tiny_skia_2d 0.8992x | 0.8964x | 0.8993x | 0.8992x |
+
+Cycles, three runs of 15 (min), default -> `=3`: flate2_deflate 1.0728x
+-> 1.0497x, 1.0715x -> 1.0485x, 1.0717x -> 1.0579x, but serde_json
+0.9932x -> 0.9987x, 0.9905x -> 1.0000x, 0.9895x -> 0.9948x and
+regex_search 1.0041x -> 1.0093x, 1.0042x -> 1.0103x, 1.0044x -> 1.0121x
+(its instruction count does not move). `=1` (two runs): serde_json 0.9932x
+-> 0.9764x, 0.9905x -> 0.9753x, regex_search 1.0041x -> 0.9951x, 1.0042x
+-> 0.9953x, flate2_deflate 1.0728x -> 1.0691x, 1.0715x -> 1.0723x, but
+syn_parse 1.0549x -> 1.0636x and sha256 0.9727x -> 0.9915x in the one
+run that timed all eight, and `compress_inner` executes about 1.7% more
+instructions (argument bundles are cut at entry; the cause was not
+found). A variant of `=3` that trims the pieces to their uses lost
+flate2's gain (1.0717x -> 1.0736x) and was dropped. Each mode trades one
+workload for another, so none is a default.
+
+Checked: rafuzz seeds 3000000..3040000 with no failure for `=1`, `=2`,
+`=3`, `=1` with `PLIRON_RA2_FIXDETACH_MAX=100`, `=3` with
+`PLIRON_RA2_MAXSPLITS=1`, and `=1` with `PLIRON_RA2_REGION=0
+PLIRON_RA2_HOLEVICT=0`; `decompress_fast` replays clean under
+`PLIRON_RA_CHECK=1`; 8/8 appbench checksums for each mode.
+`harness/rafuzz.py` has both knobs.
+
+## `PLIRON_RA2_LOOPTRIM=1|2` (2026-12-14, opt-in, measured, not for default): a split piece is not trimmed out of a loop it is live around
+
+`ion/process.rs` (`looptrim_end`, `looptrim_start`, `bundle_covers`).
+`split_and_requeue_bundle` trims the first piece of a split back to its
+last use and the second forward to its first use, and what is cut off
+goes to the spill bundle. "After the last use" is a statement about the
+block order, not about control flow: a block behind that use that jumps
+back to a block of the piece carries the value on that edge, from the
+stack into the register, every trip. miniz_oxide's `compress_inner` on
+Windows: the hole eviction cut the `next` table pointer (`v2098`,
+`[453..588)`) at the compare loop's entry (instruction 544) and the piece
+ahead ended at 517, its last use in the hash-chain walk. The walk's last
+two probes are laid out behind that use and jump back; two distance
+temporaries took the register there, and the pointer was stored and
+reloaded twice around the third probe on every trip.
+
+With the knob the first piece reaches the end of the last block that
+jumps back into it (the second piece starts at the first block it jumps
+back to), found over the bundle's ranges as a whole: every range ahead of
+that point stays, ranges without a use included, and a range that
+straddles it is cut there. At most `LOOPTRIM_BLOCKS` (256) blocks of the
+trimmed region are looked at. `=1` every trimmed split; `=2` only the
+cuts a hole eviction makes (`Ctx::looptrim_cut`).
+
+Linux appbench against LLVM, instructions (min of 7), default -> `=1` /
+`=2`: syn_parse 1.0671x -> 1.0647x / 1.0671x, serde_json 0.9953x ->
+0.9945x / 0.9953x, toml_roundtrip 1.1153x -> 1.1150x / 1.1153x,
+regex_search 1.0377x -> 1.0490x / 1.0377x, flate2_deflate 1.0258x ->
+1.0248x / 1.0258x, tiny_skia_2d 0.8992x -> 0.8950x / 0.8992x. `=1` costs
+regex_search 1.1% (`PikeVM::search_imp`, `determinize::next`: the kept
+pieces are evicted again by what needed the register and end up split in
+worse places); `=2` changes two functions (`compress_inner` -2
+instructions, aho-corasick's `fill_failure_transitions` -8) and no count.
+Windows (i7-12700K, wall time against LLVM): flate2_deflate 1.0703x ->
+1.0545x with `=2` in one run of 25 trials, but 1.084x -> 1.090x, 1.081x
+-> 1.054x, 1.073x -> 1.061x, 1.056x -> 1.059x in four tables of 11, and
+over `PLIRON_EH_FREQ=1` 1.067x -> 1.062x, 1.059x -> 1.066x, 1.062x ->
+1.054x, 1.064x -> 1.061x: at most 1%, inside what the tables resolve.
+
+Why it is not a default: the gain needs a free register for the longer
+piece. In the regression test's shape (`through_values_around_compare_loop`
+with a division behind the inner loop's last store) ten through values
+lose both back-edge reloads, but with twelve no register is free, the
+kept pieces are evicted by the division's `rax`/`rdx` and split again,
+and the inner loop goes from 2 stack loads to 4.
+
+Test: `looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge`
+(`pliron-clif-opt/tests/carbon_x64_parity.rs`). Checked: rafuzz seeds
+4000000..4040000 with no failure for `=1`, `=2`, `=1` with
+`PLIRON_RA2_MAXSPLITS=2`, `=1` with `PLIRON_RA2_REGION=0`, `=1` with
+`PLIRON_RA2_FIXDETACH=1`, and `=2` with `PLIRON_RA2_HOLEVICT_MAX=200
+PLIRON_RA2_HOLEVICT_RATIO=1`; the default build's appbench binary is
+byte-identical with and without the code.

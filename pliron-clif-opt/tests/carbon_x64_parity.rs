@@ -1688,7 +1688,7 @@ block0(v0: i64):
 /// of a loop nested `nest` deep (so they outweigh everything else), and beside
 /// that loop a small word-compare loop (`block80`/`block81`) that reads none of
 /// them, all inside two more loops.
-fn through_values_around_compare_loop(live: usize, nest: usize) -> String {
+fn through_values_around_compare_loop(live: usize, nest: usize, tail: usize) -> String {
     use std::fmt::Write;
     let mut o = String::from(
         "function %hole(i64, i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64, v2: i64):\n",
@@ -1718,6 +1718,14 @@ block1(v3: i64):
         for i in 0..live {
             writeln!(o, "    store notrap v{}, v1+{}", 10 + i, 8 * i + 512 * k).unwrap();
         }
+    }
+    // `tail` divisions in the innermost block, behind the last store of a
+    // through value: each needs `rax` and `rdx`.
+    for i in 0..tail {
+        writeln!(o, "    v{} = load.i64 notrap v1+{}", 600 + 3 * i, 3000 + 16 * i).unwrap();
+        writeln!(o, "    v{} = load.i64 notrap v1+{}", 601 + 3 * i, 3008 + 16 * i).unwrap();
+        writeln!(o, "    v{} = udiv v{}, v{}", 602 + 3 * i, 600 + 3 * i, 601 + 3 * i).unwrap();
+        writeln!(o, "    store notrap v{}, v1+{}", 602 + 3 * i, 3000 + 16 * i).unwrap();
     }
     for d in (0..nest).rev() {
         let n = 150 + d;
@@ -1777,7 +1785,7 @@ fn hole_eviction_keeps_compare_loop_state_in_registers() {
     // words, so without the hole eviction the loop loses every register and
     // carries its state through `(%rsp)` (six stack accesses in `block80`).
     // With it, through values are split around the loop instead.
-    let clif = through_values_around_compare_loop(14, 4);
+    let clif = through_values_around_compare_loop(14, 4, 0);
     let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
     let mut stack_refs = std::collections::HashMap::<&str, usize>::new();
     let mut cur = "";
@@ -1792,4 +1800,743 @@ fn hole_eviction_keeps_compare_loop_state_in_registers() {
     assert!(asm.contains("; block80") && asm.contains("; block81"), "loop blocks not found:\n{asm}");
     assert_eq!(n("block80"), 0, "compare loop header touches the stack:\n{asm}");
     assert!(n("block81") <= 1, "compare loop latch touches the stack {} times:\n{asm}", n("block81"));
+}
+
+/// Compiles a loop that leaves from its header over an edge with a move
+/// (`block3` takes `v3` twice, in two registers) and prints how many
+/// instructions the header holds.
+#[test]
+#[ignore]
+fn edgehoist_freq_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %ehfreq(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = load.i64 notrap v0+16
+    v4 = iconst.i64 -1
+    brif v2, block1, block3(v1, v2)
+
+block1:
+    v5 = load.i64 notrap v0
+    brif v5, block2, block3(v3, v3)
+
+block2:
+    v6 = iadd v5, v4
+    store notrap v6, v0
+    jump block1
+
+block3(v8: i64, v9: i64):
+    v10 = isub v8, v9
+    return v10
+}",
+    );
+    let (mut n, mut inside) = (0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim() == "block1";
+        } else if inside && !line.trim().is_empty() {
+            n += 1;
+        }
+    }
+    println!("{asm}");
+    println!("HEADERINSTS={n}");
+}
+
+#[test]
+fn edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit() {
+    // `PLIRON_EH_FREQ=1`. EDGEHOIST moves an edge block's moves ahead of the
+    // conditional branch to save the edge its jump; they then run on both
+    // ways out. The loop here leaves from its header over an edge that
+    // copies `v3` into a second register, and with the hoist every trip
+    // made that copy (in miniz_oxide's hash-chain walk the hoisted moves
+    // were reloads of what the code behind the loop reads).
+    let Some(off) = run_child_test("edgehoist_freq_child", &[("PLIRON_EH_FREQ", "0")]) else {
+        return;
+    };
+    let on = run_child_test("edgehoist_freq_child", &[("PLIRON_EH_FREQ", "1")]).unwrap();
+    assert_eq!(child_count(&off, "HEADERINSTS="), 4, "the shape no longer shows the hoist:\n{off}");
+    assert_eq!(child_count(&on, "HEADERINSTS="), 3, "{on}");
+    assert!(on.contains("; block1->block3"), "the exit edge lost its block:\n{on}");
+}
+
+/// Compiles `through_values_around_compare_loop` with a division behind the
+/// last store of the innermost block, and prints how many stack loads that
+/// block and its back edge hold.
+#[test]
+#[ignore]
+fn looptrim_child() {
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let clif = through_values_around_compare_loop(env("LOOPTRIM_TEST_LIVE", 10), 4, env("LOOPTRIM_TEST_TAIL", 1));
+    let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, &clif);
+    let (mut n, mut inside) = (0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim().starts_with("block13");
+        } else if inside && line.contains("(%rsp), %") {
+            n += 1;
+        }
+    }
+    println!("{asm}");
+    println!("INNERLOADS={n}");
+}
+
+#[test]
+fn looptrim_keeps_a_cut_value_in_its_register_to_the_back_edge() {
+    // `PLIRON_RA2_LOOPTRIM=2` (opt-in). The hole eviction cuts through
+    // values at the compare loop's entry, and the piece ahead of the cut
+    // ended at its last use in block order: a store in the innermost block
+    // of the nest. The division behind that store took `rax` and `rdx` from
+    // two of them, and the block's back edge reloaded both on every trip.
+    // With the knob the pieces reach the back edge, cannot have those two
+    // registers and take free ones. (Ten through values: with twelve no
+    // register is free and the knob makes this shape worse, 2 loads -> 4.)
+    let Some(off) = run_child_test("looptrim_child", &[("PLIRON_RA2_LOOPTRIM", "0")]) else {
+        return;
+    };
+    let on = run_child_test("looptrim_child", &[("PLIRON_RA2_LOOPTRIM", "2")]).unwrap();
+    let (off_n, on_n) = (child_count(&off, "INNERLOADS="), child_count(&on, "INNERLOADS="));
+    assert_eq!(off_n, 2, "the shape no longer shows the reloads:\n{off}");
+    assert_eq!(on_n, 0, "{on}");
+}
+
+/// Compiles a table walk whose header parameter is the address of its load,
+/// computed on the back edge and ahead of the preheader that hands it on,
+/// and counts the scaled `lea`s and scaled loads of the loop block.
+#[test]
+#[ignore]
+fn addr_param_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %walk(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iadd v1, v1
+    v4 = iadd v3, v0
+    v8 = iconst.i64 -1
+    brif v2, block3(v4), block2(v1)
+
+block3(v20: i64):
+    jump block1(v20, v2)
+
+block1(v5: i64, v6: i64):
+    v7 = uload16.i64 notrap v5
+    v9 = iadd v6, v8
+    v10 = iadd v7, v7
+    v11 = iadd v10, v0
+    brif v9, block1(v11, v9), block2(v7)
+
+block2(v12: i64):
+    return v12
+}",
+    );
+    let (mut lea, mut scaled, mut inside) = (0, 0, false);
+    for line in asm.lines() {
+        if line.starts_with("block") && line.contains(':') {
+            inside = line.split("; ").nth(1).unwrap_or("").trim().starts_with("block1");
+        } else if inside {
+            lea += (line.contains("leaq") && line.contains(", 2), %")) as usize;
+            scaled += (line.contains("movzwl") && line.contains(", 2), %")) as usize;
+        }
+    }
+    println!("{asm}");
+    println!("LOOPLEA={lea}");
+    println!("SCALEDLOAD={scaled}");
+}
+
+#[test]
+fn addr_param_goes_back_into_the_addressing_mode() {
+    // `PLIRON_X64_ADDRPARAM` (default `1` for x86-64, `=0` off). `paramsink`
+    // leaves a loop header whose parameter is `&table[pos]`, computed on
+    // every edge: an `lea` a trip, on the dependency chain of the load, for
+    // an address the load forms for nothing as `(table, pos, 2)`
+    // (miniz_oxide's hash-chain walk). With the knob the parameter is `pos`
+    // again.
+    let Some(off) = run_child_test("addr_param_child", &[("PLIRON_X64_ADDRPARAM", "0")]) else {
+        return;
+    };
+    let on = run_child_test("addr_param_child", &[("PLIRON_X64_ADDRPARAM", "1")]).unwrap();
+    assert_eq!(child_count(&off, "LOOPLEA="), 1, "the shape no longer shows the edge lea:\n{off}");
+    assert_eq!(child_count(&off, "SCALEDLOAD="), 0, "{off}");
+    assert_eq!(child_count(&on, "LOOPLEA="), 0, "{on}");
+    assert_eq!(child_count(&on, "SCALEDLOAD="), 1, "{on}");
+}
+
+/// Compiles a function whose only call is a tail call and one that also
+/// makes a regular call, and counts the instructions that move `%rsp`.
+#[test]
+#[ignore]
+fn tail_leaf_child() {
+    let adj = |clif: &str| {
+        let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, clif);
+        println!("{asm}");
+        asm.lines()
+            .filter(|l| l.contains("%rsp") && (l.contains("sub") || l.contains("add") || l.contains("lea")))
+            .count()
+    };
+    let fwd = adj(
+        "
+function %fwd(i64, i64) -> i64 tail {
+    fn0 = colocated %callee(i64, i64) -> i64 tail
+block0(v0: i64, v1: i64):
+    brif v0, block1, block2
+
+block1:
+    return_call fn0(v1, v0)
+
+block2:
+    return v1
+}",
+    );
+    let mix = adj(
+        "
+function %mix(i64, i64) -> i64 tail {
+    fn0 = colocated %callee(i64, i64) -> i64 tail
+block0(v0: i64, v1: i64):
+    v2 = call fn0(v0, v1)
+    return_call fn0(v2, v2)
+}",
+    );
+    println!("FWDADJ={fwd}");
+    println!("MIXADJ={mix}");
+}
+
+#[test]
+fn tail_only_function_has_no_alignment_pad() {
+    // `PLIRON_X64_TAILLEAF=1` (opt-in). Without a frame pointer a function
+    // that calls carries 8 bytes so `%rsp` is 16-aligned at its call sites.
+    // One whose only calls are tail calls has dropped its frame when it
+    // jumps: the allocator shims were `sub $8, %rsp; add $8, %rsp; jmp`.
+    // A function that also makes a regular call keeps the pad.
+    let Some(off) = run_child_test("tail_leaf_child", &[("PLIRON_X64_TAILLEAF", "0")]) else {
+        return;
+    };
+    let on = run_child_test("tail_leaf_child", &[("PLIRON_X64_TAILLEAF", "1")]).unwrap();
+    assert!(child_count(&off, "FWDADJ=") >= 2, "the shape no longer shows the pad:\n{off}");
+    assert_eq!(child_count(&on, "FWDADJ="), 0, "{on}");
+    // (The listing shows the tail call's own frame teardown as part of
+    // `return_call_known`: one line, the `sub`.)
+    assert!(child_count(&on, "MIXADJ=") >= 1, "a regular call needs the pad:\n{on}");
+    assert_eq!(child_count(&on, "MIXADJ="), child_count(&off, "MIXADJ="), "{on}");
+}
+
+/// Compiles a load and a store through `select c, 0, p` addresses, then the
+/// shapes that must keep the select, and counts the conditional moves.
+#[test]
+#[ignore]
+fn null_select_child() {
+    let cmovs = |clif: &str| {
+        let (asm, _) = compile_disasm_and_size("x86_64-unknown-linux-gnu", false, clif);
+        println!("{asm}");
+        asm.lines().filter(|l| l.contains("cmov")).count()
+    };
+    let fold = cmovs(
+        "
+function %next(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = icmp eq v0, v1
+    v4 = iconst.i64 0
+    v5 = select v3, v4, v0
+    v6 = sload8.i64 notrap v5
+    v7 = icmp eq v2, v1
+    v8 = select v7, v2, v4
+    store notrap v6, v8+16
+    return v6
+}",
+    );
+    let keep = cmovs(
+        "
+function %keep(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = icmp eq v0, v1
+    v4 = iconst.i64 0
+    v5 = select v3, v4, v0
+    v6 = sload8.i64 v5
+    v7 = select v3, v4, v2
+    v8 = sload8.i64 notrap v7+8192
+    v9 = select v3, v1, v2
+    v10 = sload8.i64 notrap v9
+    v11 = iadd v6, v8
+    v12 = iadd v11, v10
+    v13 = icmp eq v2, v1
+    v14 = select v13, v4, v2
+    v15 = sload8.i64 notrap v14
+    v16 = iadd v12, v15
+    v17 = iadd v16, v14
+    return v17
+}",
+    );
+    println!("FOLDCMOV={fold}");
+    println!("KEEPCMOV={keep}");
+}
+
+#[test]
+fn null_select_address_is_the_other_arm() {
+    // `PLIRON_NULLSEL=1` (opt-in). `unwrap_unchecked` on the `Option<&T>` a
+    // slice iterator's `next` built leaves `select c, 0, p` as the address
+    // of a `notrap` access: the access cannot fault, so the address is `p`.
+    // An access that may trap, one a page or more past null, a select
+    // without a null arm and one that has another use keep theirs.
+    let Some(off) = run_child_test("null_select_child", &[("PLIRON_NULLSEL", "0")]) else {
+        return;
+    };
+    let on = run_child_test("null_select_child", &[("PLIRON_NULLSEL", "1")]).unwrap();
+    assert_eq!(child_count(&off, "FOLDCMOV="), 2, "the shape no longer shows the selects:\n{off}");
+    assert_eq!(child_count(&on, "FOLDCMOV="), 0, "{on}");
+    assert_eq!(child_count(&off, "KEEPCMOV="), 4, "{off}");
+    assert_eq!(child_count(&on, "KEEPCMOV="), 4, "{on}");
+}
+
+/// Compiles a struct-returning function whose calls are all on one side of
+/// its first branch and counts the frame instructions ahead of that branch.
+#[test]
+#[ignore]
+fn sw_sret_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %next(i64 sret, i64) system_v {
+    ss0 = explicit_slot 24, align = 8
+    sig0 = (i64, i64) system_v
+    fn0 = colocated %fill sig0
+
+block0(v0: i64, v1: i64):
+    v2 = load.i8 notrap v1
+    brif v2, block1, block2
+
+block1:
+    v3 = load.i64 notrap v1+16
+    store notrap v3, v0
+    return
+
+block2:
+    v4 = stack_addr.i64 ss0
+    v8 = iconst.i64 8
+    v5 = iadd v1, v8
+    call fn0(v4, v5)
+    v6 = load.i64 notrap v4
+    store notrap v6, v0
+    call fn0(v4, v5)
+    v7 = load.i64 notrap v4+8
+    store notrap v7, v0+8
+    return
+}",
+    );
+    println!("{asm}");
+    let frame = asm
+        .lines()
+        .map(str::trim)
+        .take_while(|l| !(l.starts_with('j') && !l.starts_with("jmp")))
+        .filter(|l| l.starts_with("push") || (l.contains("%rsp") && (l.starts_with("sub") || l.starts_with("lea"))))
+        .count();
+    let pushes = asm.lines().filter(|l| l.trim().starts_with("push")).count();
+    println!("ENTRYFRAME={frame}");
+    println!("PUSHES={pushes}");
+}
+
+#[test]
+fn shrink_wrap_region_returns_its_own_copy_of_the_sret_pointer() {
+    // `PLIRON_SW_SRET=1` (opt-in). x86-64 returns the struct-return pointer
+    // in `%rax`, and every `return` read it from the parameter's register:
+    // the parameter was live across the calls of the shrink-wrap region, got
+    // a callee-saved register at the entry, and the saves stayed at the
+    // entry. With the knob the region's returns read the split block's copy
+    // and the path without calls runs without a frame.
+    let Some(off) = run_child_test("sw_sret_child", &[("PLIRON_SW_SRET", "0")]) else {
+        return;
+    };
+    let on = run_child_test("sw_sret_child", &[("PLIRON_SW_SRET", "1")]).unwrap();
+    assert!(child_count(&off, "ENTRYFRAME=") >= 1, "the shape no longer saves at the entry:\n{off}");
+    assert_eq!(child_count(&on, "ENTRYFRAME="), 0, "{on}");
+    assert!(child_count(&on, "PUSHES=") >= 1, "the calling side still saves:\n{on}");
+}
+
+#[test]
+fn stack_slot_byte_fwd_tracks_slot_offsets_exactly() {
+    // Fuzz seed 202817: an address `stack_addr + i64::MAX`. The offset was
+    // tracked with saturating arithmetic, and `offset + width <= size`
+    // wrapped at `i64::MAX`, so the store counted as inside the slot and
+    // the forwarding walk indexed the slot's 16 bytes at `i64::MAX`.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %huge_offset(i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v2 = iconst.i64 0x7fff_ffff_ffff_ffff
+    v3 = iadd v1, v2
+    store notrap v0, v3
+    v4 = load.i64 notrap v1
+    return v4
+}",
+    );
+    assert!(asm.contains("ret"), "{asm}");
+
+    // A sum that saturated came back wrong: `((ss0 + 8) + MAX) - MAX` was
+    // tracked as `ss0 + 0`, and the load of the second word was forwarded
+    // from the store of the first.
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %saturated_offset(i64, i64) -> i64 system_v {
+    ss0 = explicit_slot 16, align = 8
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store notrap v0, v2
+    store notrap v1, v2+8
+    v3 = iconst.i64 8
+    v4 = iadd v2, v3
+    v5 = iconst.i64 0x7fff_ffff_ffff_ffff
+    v6 = iadd v4, v5
+    v7 = isub v6, v5
+    v8 = load.i64 notrap v7
+    return v8
+}",
+    );
+    assert!(
+        !asm.contains("movq %rdi, %rax"),
+        "the load of the slot's second word must not read the first word's value:\n{asm}"
+    );
+}
+
+/// Length of the x86-64 instruction at `code[at..]` and its first opcode
+/// byte (`0x0f00 | second byte` for the two-byte map), for the few forms the
+/// compare chain of `jcc_align_child` compiles to. Anything else panics: add
+/// it here rather than guess a length.
+fn x64_len(code: &[u8], at: usize) -> (usize, u16) {
+    let mut i = at;
+    while code[i] == 0x66 {
+        i += 1;
+    }
+    let rex_w = code[i] & 0xf8 == 0x48;
+    if code[i] & 0xf0 == 0x40 {
+        i += 1;
+    }
+    // Bytes of a ModRM operand at `code[m..]`: ModRM, SIB, displacement.
+    let modrm = |m: usize| -> usize {
+        let b = code[m];
+        let (md, rm) = (b >> 6, b & 7);
+        let sib = usize::from(md != 3 && rm == 4);
+        let disp = match md {
+            0 if rm == 5 || (rm == 4 && code[m + 1] & 7 == 5) => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        1 + sib + disp
+    };
+    let op = code[i];
+    let (len, key) = match op {
+        0x00..=0x03 | 0x08..=0x0b | 0x20..=0x23 | 0x28..=0x2b | 0x30..=0x33 | 0x38..=0x3b
+        | 0x84..=0x8b | 0x8d => (1 + modrm(i + 1), op as u16),
+        0x83 => (2 + modrm(i + 1), op as u16),
+        0x81 | 0xc7 => (5 + modrm(i + 1), op as u16),
+        0xb8..=0xbf => (if rex_w { 9 } else { 5 }, op as u16),
+        0x50..=0x5f | 0x90 | 0xc3 => (1, op as u16),
+        0x70..=0x7f | 0xeb => (2, op as u16),
+        0xe9 => (5, op as u16),
+        0x0f => {
+            let op2 = code[i + 1];
+            let l = match op2 {
+                0x80..=0x8f => 6,
+                0x0b => 2,
+                0x1f | 0x40..=0x4f | 0x90..=0x9f | 0xb6 | 0xb7 | 0xbe | 0xbf => 2 + modrm(i + 2),
+                _ => panic!("x64_len: 0f {op2:02x} at {at}"),
+            };
+            (l, 0x0f00 | op2 as u16)
+        }
+        _ => panic!("x64_len: {op:02x} at {at}"),
+    };
+    (i - at + len, key)
+}
+
+/// Forty `cmp r, r; jcc` pairs in a row, compiled; prints how many branch
+/// units (the `jcc` with the compare fused to it, or a `jmp`) cross a 32-byte
+/// boundary or end on one. Run by `jcc_align_keeps_branches_off_32_byte_boundaries`
+/// under each setting of the knob, which the backend reads once per process.
+#[test]
+#[ignore]
+fn jcc_align_child() {
+    use std::fmt::Write;
+    let conds = ["eq", "ne", "ult", "ugt", "slt", "sgt", "ule", "uge"];
+    let mut clif = String::from(
+        "function %jcc(i64, i64, i64, i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):\n    jump block1\n\n",
+    );
+    let n = 40;
+    for k in 1..=n {
+        let (a, b) = (k % 5, (k % 5 + 1 + (k / 5) % 4) % 5);
+        writeln!(clif, "block{k}:\n    v{} = icmp {} v{a}, v{b}\n    brif v{}, block99, block{}\n", 100 + k, conds[k % 8], 100 + k, k + 1).unwrap();
+    }
+    writeln!(clif, "block{}:\n    v90 = iconst.i64 0\n    return v90\n\nblock99:\n    v91 = iconst.i64 1\n    return v91\n}}", n + 1).unwrap();
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let f: Function = cranelift_reader::parse_functions(&clif).unwrap().remove(0);
+    let mut ctx = Context::for_function(f);
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let cc = ctx.compiled_code().unwrap();
+    let code = cc.code_buffer();
+    let (mut at, mut prev, mut units, mut straddles) = (0usize, None::<(usize, u16)>, 0, 0);
+    while at < code.len() {
+        let (len, key) = x64_len(code, at);
+        let jcc = matches!(key, 0x70..=0x7f | 0x0f80..=0x0f8f);
+        if jcc || matches!(key, 0xeb | 0xe9) {
+            // `cmp r/m, r` or `cmp r, r/m` right before a `jcc` fuses with it.
+            let start = match prev {
+                Some((p, 0x38..=0x3b)) if jcc => p,
+                _ => at,
+            };
+            units += 1;
+            straddles += usize::from(start / 32 != (at + len) / 32);
+        }
+        prev = Some((at, key));
+        at += len;
+    }
+    println!("JCC_UNITS={units} JCC_STRADDLES={straddles} JCC_FNALIGN={}", cc.buffer.min_alignment);
+}
+
+#[test]
+fn jcc_align_keeps_branches_off_32_byte_boundaries() {
+    // `PLIRON_X64_JCCALIGN=1`: no `jcc`, compare fused with a `jcc`, or `jmp`
+    // of a block that is not cold crosses a 32-byte boundary or ends on one
+    // (the buffer pads ahead of it), and the function is aligned to 32 bytes
+    // so that its offsets are addresses modulo 32. On Skylake-family cores
+    // with the microcode fix for the jump-conditional-code erratum such a
+    // branch keeps its whole 32-byte window out of the decoded-uop cache.
+    // Without the knob some of the forty pairs do straddle.
+    let exe = std::env::current_exe().unwrap();
+    let run = |mode: &str| -> Option<(usize, usize, usize)> {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "jcc_align_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("PLIRON_X64_JCCALIGN", mode)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let get = |k: &str| -> Option<usize> {
+            let rest = &text[text.find(k)? + k.len()..];
+            rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+        };
+        Some((get("JCC_UNITS=")?, get("JCC_STRADDLES=")?, get("JCC_FNALIGN=")?))
+    };
+    // A runner that is not the libtest binary (the JIT test loop) cannot
+    // re-run one test in a child process.
+    let Some((units, straddles, align)) = run("1") else {
+        assert!(
+            !exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("carbon_x64_parity")),
+            "the child test printed no counts"
+        );
+        return;
+    };
+    assert!(units >= 40, "{units} branch units decoded");
+    assert_eq!(straddles, 0, "branches on a 32-byte boundary with PLIRON_X64_JCCALIGN=1");
+    assert!(align >= 32, "function alignment {align}");
+    let (units0, straddles0, _) = run("0").unwrap();
+    assert!(units0 >= 40, "{units0} branch units decoded");
+    assert!(straddles0 > 0, "no branch straddles without the knob: the test checks nothing");
+}
+
+/// Runs one `#[ignore]`d test of this binary in a child process with `envs`
+/// set and returns its stdout: the backend reads a knob once per process.
+/// `None` when the runner is not the libtest binary (the JIT test loop).
+fn run_child_test(name: &str, envs: &[(&str, &str)]) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    if !exe.file_name()?.to_string_lossy().starts_with("carbon_x64_parity") {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "child test {name} failed:\n{}", String::from_utf8_lossy(&out.stdout));
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The number after `key` in a child test's output.
+fn child_count(text: &str, key: &str) -> usize {
+    let rest = &text[text.find(key).unwrap_or_else(|| panic!("no {key} in:\n{text}")) + key.len()..];
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().unwrap()
+}
+
+/// Compiles the shapes of `mul_hilo_and_mask_zx` and prints instruction
+/// counts from their listings.
+#[test]
+#[ignore]
+fn mul_hilo_mask_zx_child() {
+    let triple = "x86_64-unknown-linux-gnu";
+    let lines = |asm: &str, pat: &str| asm.lines().filter(|l| l.contains(pat)).count();
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %fold(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = imul v0, v1
+    v3 = umulhi v1, v0
+    v4 = bxor v2, v3
+    return v4
+}",
+    );
+    println!("UMUL={}", lines(&asm, "mul"));
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %sfold(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = smulhi v0, v1
+    v3 = imul v0, v1
+    v4 = bxor v2, v3
+    return v4
+}",
+    );
+    println!("SMUL={}", lines(&asm, "mul"));
+    // Not fused: the two multiplies have different operands.
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %other(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = imul v0, v1
+    v4 = umulhi v0, v2
+    v5 = bxor v3, v4
+    return v5
+}",
+    );
+    println!("OTHERMUL={}", lines(&asm, "mul"));
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %mask(i8x16, i8x16) -> i64 system_v {
+block0(v0: i8x16, v1: i8x16):
+    v2 = icmp eq v0, v1
+    v3 = vhigh_bits.i32 v2
+    v4 = ireduce.i16 v3
+    v5 = uextend.i64 v4
+    return v5
+}",
+    );
+    println!("MASKEXT={} MASKMOVS={}", lines(&asm, "movz"), lines(&asm, "mov"));
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %maskne(i8x16, i8x16) -> i8 system_v {
+block0(v0: i8x16, v1: i8x16):
+    v2 = icmp eq v0, v1
+    v3 = vhigh_bits.i32 v2
+    v4 = ireduce.i16 v3
+    v5 = iconst.i16 0
+    v6 = icmp ne v4, v5
+    return v6
+}",
+    );
+    println!("MASKTESTW={} MASKTESTL={}", lines(&asm, "testw"), lines(&asm, "testl"));
+    // An `i16x8` mask reduced to `i8` loses nothing either, but only the
+    // 16-bit narrowing of a 16-lane mask is matched: this one keeps its
+    // extension.
+    let (asm, _) = compile_disasm_and_size(
+        triple,
+        false,
+        "function %mask4(i32x4, i32x4) -> i64 system_v {
+block0(v0: i32x4, v1: i32x4):
+    v2 = icmp eq v0, v1
+    v3 = vhigh_bits.i32 v2
+    v4 = ireduce.i8 v3
+    v5 = uextend.i64 v4
+    return v5
+}",
+    );
+    println!("MASK4EXT={}", lines(&asm, "movz"));
+}
+
+#[test]
+fn mul_hilo_and_mask_zx() {
+    // `PLIRON_X64_MULHILO=1`: `imul a, b` and `umulhi a, b` (or `smulhi`) of
+    // one block are one widening `mul` (foldhash's folded multiply was `mul`
+    // for the high half plus `imul` for the low one).
+    // `PLIRON_MASKZX=1`: the `i32` mask of a 16-lane vector narrowed to `i16`
+    // is widened again without an instruction and compared at 32 bits
+    // (hashbrown's group mask: `pmovmskb; movzwl` on every probe).
+    let Some(off) = run_child_test("mul_hilo_mask_zx_child", &[("PLIRON_X64_MULHILO", "0"), ("PLIRON_MASKZX", "0")])
+    else {
+        return;
+    };
+    let on = run_child_test("mul_hilo_mask_zx_child", &[("PLIRON_X64_MULHILO", "1"), ("PLIRON_MASKZX", "1")]).unwrap();
+    assert_eq!(child_count(&off, "UMUL="), 2, "{off}");
+    assert_eq!(child_count(&on, "UMUL="), 1, "{on}");
+    assert_eq!(child_count(&off, "SMUL="), 2, "{off}");
+    assert_eq!(child_count(&on, "SMUL="), 1, "{on}");
+    assert_eq!(child_count(&on, "OTHERMUL="), 2, "{on}");
+    assert_eq!(child_count(&off, "MASKEXT="), 1, "{off}");
+    assert_eq!(child_count(&on, "MASKEXT="), 0, "{on}");
+    assert_eq!(child_count(&off, "MASKTESTW="), 1, "{off}");
+    assert_eq!((child_count(&on, "MASKTESTW="), child_count(&on, "MASKTESTL=")), (0, 1), "{on}");
+    assert_eq!(child_count(&on, "MASK4EXT="), 1, "{on}");
+}
+
+/// A function whose only `i128` value belongs to an instruction that has left
+/// the layout (what `wide128` leaves of a split multiply), compiled; prints
+/// how many times the duplicated sum is computed.
+#[test]
+#[ignore]
+fn egraph_safe_live_child() {
+    let isa = isa_for_triple("x86_64-unknown-linux-gnu", false);
+    let build = |clif: &str| -> Context {
+        let f: Function = cranelift_reader::parse_functions(clif).unwrap().remove(0);
+        let mut ctx = Context::for_function(f);
+        ctx.set_disasm(true);
+        ctx
+    };
+    let dead_wide = "function %f(i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64):
+    v2 = uextend.i128 v0
+    v3 = iadd v0, v1
+    v4 = iadd v0, v1
+    v5 = imul v3, v4
+    return v5
+}";
+    let mut ctx = build(dead_wide);
+    let wide = ctx
+        .func
+        .layout
+        .block_insts(ctx.func.layout.entry_block().unwrap())
+        .find(|&i| ctx.func.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Uextend)
+        .unwrap();
+    ctx.func.layout.remove_inst(wide);
+    println!("DEADWIDE_SAFE={}", u8::from(ctx.egraph_safe()));
+    ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
+    let asm = ctx.compiled_code().unwrap().vcode.clone().unwrap();
+    println!("DEADWIDE_SUMS={}", asm.lines().filter(|l| l.contains("lea") || l.contains("add")).count());
+    // The same value still in the layout: not safe, whatever the knob says.
+    let ctx = build(dead_wide);
+    println!("LIVEWIDE_SAFE={}", u8::from(ctx.egraph_safe()));
+    // A live `i128` block parameter with no instruction producing one.
+    let ctx = build(
+        "function %g(i64, i128) -> i64 system_v {
+block0(v0: i64, v1: i128):
+    return v0
+}",
+    );
+    println!("PARAMWIDE_SAFE={}", u8::from(ctx.egraph_safe()));
+}
+
+#[test]
+fn egraph_safe_counts_only_values_in_the_layout() {
+    // `PLIRON_EGSAFE_LIVE=1`: an `i128` value whose instruction left the
+    // layout no longer keeps the whole function away from the egraph (every
+    // function that inlined foldhash's folded multiply: hashbrown's probe
+    // loops went without GVN). A wide value still in the layout, or a wide
+    // block parameter, keeps it away as before.
+    let Some(off) = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "0")]) else {
+        return;
+    };
+    let on = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "1")]).unwrap();
+    assert_eq!((child_count(&off, "DEADWIDE_SAFE="), child_count(&off, "DEADWIDE_SUMS=")), (0, 2), "{off}");
+    assert_eq!((child_count(&on, "DEADWIDE_SAFE="), child_count(&on, "DEADWIDE_SUMS=")), (1, 1), "{on}");
+    assert_eq!((child_count(&on, "LIVEWIDE_SAFE="), child_count(&on, "PARAMWIDE_SAFE=")), (0, 0), "{on}");
 }

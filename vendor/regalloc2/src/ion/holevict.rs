@@ -195,7 +195,9 @@ impl<'a, F: Function> Env<'a, F> {
                     .remove(&LiveRangeKey::from_range(&entry.range));
             }
             let spillset = self.ctx.bundles[c].spillset;
+            self.ctx.looptrim_cut = true;
             self.split_and_requeue_bundle(c, cs, preg, /* trim_ends_into_spill_bundle = */ true);
+            self.ctx.looptrim_cut = false;
             let ss = &mut self.ctx.spillsets[spillset];
             ss.splits -= 1;
             ss.hole_count += 1;

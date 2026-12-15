@@ -1106,8 +1106,14 @@ fn is_reg_copy(t: &str) -> bool {
 fn backend_isa() -> std::sync::Arc<dyn TargetIsa> {
     let mut fb = cranelift_codegen::settings::builder();
     fb.set("is_pic", "true").unwrap();
-    fb.set("opt_level", "speed").unwrap();
-    fb.set("preserve_frame_pointers", "true").unwrap();
+    // `CLIF_CHECK_OPT=speed_and_size`, `CLIF_CHECK_FP=0`: what the backend
+    // sets for a release build on a target that omits frame pointers
+    // (x86-64 Linux: one more allocatable register, so a replay with the
+    // defaults here does not reproduce such a build's allocation).
+    let opt = std::env::var("CLIF_CHECK_OPT").unwrap_or_else(|_| "speed".into());
+    fb.set("opt_level", &opt).unwrap();
+    let fp = std::env::var("CLIF_CHECK_FP").map_or(true, |v| v != "0");
+    fb.set("preserve_frame_pointers", if fp { "true" } else { "false" }).unwrap();
     fb.set("enable_llvm_abi_extensions", "true").unwrap();
     // `CLIF_CHECK_TRIPLE=aarch64-unknown-linux-musl`: another target's ISA
     // and ABI (Linux frees x18), as the held-out builds use.
@@ -1118,6 +1124,11 @@ fn backend_isa() -> std::sync::Arc<dyn TargetIsa> {
         cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).expect("host ISA")
     });
     let tname = isa.triple().to_string();
+    // The backend's per-target knob defaults (`src/lib.rs`): on for an
+    // x86-64 build, unless this replays a wasm corpus on an x86-64 host.
+    cranelift_codegen::pliron_set_x64_target(
+        tname.starts_with("x86_64") && !pliron_cfg::env_is("PLIRON_CLIF_WASM", "1"),
+    );
     fb.set(
         "tls_model",
         if tname.contains("windows") {

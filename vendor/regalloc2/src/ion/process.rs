@@ -37,6 +37,11 @@ pub enum AllocRegResult<'a> {
     ConflictHighCost,
 }
 
+/// PLIRON `PLIRON_RA2_LOOPTRIM`: blocks of a trimmed-off region that
+/// `looptrim_end` / `looptrim_start` look at; past it the piece is trimmed
+/// as before.
+const LOOPTRIM_BLOCKS: usize = 256;
+
 impl<'a, F: Function> Env<'a, F> {
     pub fn process_bundles(&mut self) -> Result<(), RegAllocError> {
         while let Some((bundle, hint)) = self.ctx.allocation_queue.pop() {
@@ -519,6 +524,13 @@ impl<'a, F: Function> Env<'a, F> {
         // PLIRON: try a use-cluster / gap split first (`PLIRON_RA2_USESPLIT`)
         // so dense use groups stay non-minimal (blake3 message words).
         if self.ctx.spillsets[spillset].splits >= crate::max_splits() {
+            // PLIRON `PLIRON_RA2_FIXDETACH=3`: a bundle still pinned to one
+            // register by a fixed use is cut around that use first
+            // (`ion/fixdetach.rs`); its other uses then share a register
+            // instead of reloading one by one.
+            if crate::fixdetach_mode() == 3 && self.try_fixed_detach(bundle, true) {
+                return;
+            }
             if crate::usesplit_on()
                 && !self.ctx.spillsets[spillset].use_cluster_done
                 && self.try_use_cluster_split(bundle, hint)
@@ -736,6 +748,13 @@ impl<'a, F: Function> Env<'a, F> {
         }
         self.ctx.bundles[new_bundle].ranges = new_lr_list;
 
+        // PLIRON `PLIRON_RA2_LOOPTRIM`: `=1` every split, `=2` a hole
+        // eviction's cuts only.
+        let looptrim = match crate::looptrim_mode() {
+            1 => true,
+            2 => self.ctx.looptrim_cut,
+            _ => false,
+        };
         if trim_ends_into_spill_bundle {
             // Finally, handle moving LRs to the spill bundle when
             // appropriate: If the first range in `new_bundle` or last
@@ -744,11 +763,17 @@ impl<'a, F: Function> Env<'a, F> {
             // the spill bundle.  (We are careful to treat the "starts at
             // def" flag as an implicit first def even if no def-type Use
             // is present.)
+            // PLIRON `PLIRON_RA2_LOOPTRIM`: nothing ahead of `keep_end` is
+            // trimmed off the first piece (`looptrim_end`).
+            let keep_end = if looptrim { self.looptrim_end(bundle) } else { None };
             while let Some(entry) = self.ctx.bundles[bundle].ranges.last().cloned() {
                 let end = entry.range.to;
                 let vreg = self.ctx.ranges[entry.index].vreg;
                 let last_use = self.ctx.ranges[entry.index].uses.last().map(|u| u.pos);
-                if last_use.is_none() {
+                if keep_end.is_some_and(|k| end <= k) {
+                    break;
+                }
+                if last_use.is_none() && keep_end.is_none_or(|k| entry.range.from >= k) {
                     let spill = self
                         .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
                         .unwrap();
@@ -763,8 +788,15 @@ impl<'a, F: Function> Env<'a, F> {
                     self.ctx.ranges[entry.index].bundle = spill;
                     continue;
                 }
-                let last_use = last_use.unwrap();
-                let split = ProgPoint::before(last_use.inst().next());
+                // A range without a use that reaches here straddles
+                // `keep_end` and is cut there.
+                let mut split = match last_use {
+                    Some(last_use) => ProgPoint::before(last_use.inst().next()),
+                    None => entry.range.from,
+                };
+                if let Some(k) = keep_end {
+                    split = core::cmp::max(split, k);
+                }
                 if split < end {
                     let spill = self
                         .get_or_create_spill_bundle(bundle, /* create_if_absent = */ true)
@@ -800,6 +832,9 @@ impl<'a, F: Function> Env<'a, F> {
                 }
                 break;
             }
+            // PLIRON `PLIRON_RA2_LOOPTRIM`: nothing from `keep_start` on is
+            // trimmed off the second piece (`looptrim_start`).
+            let keep_start = if looptrim { self.looptrim_start(new_bundle) } else { None };
             while let Some(entry) = self.ctx.bundles[new_bundle].ranges.first().cloned() {
                 if self.ctx.ranges[entry.index].has_flag(LiveRangeFlag::StartsAtDef) {
                     break;
@@ -807,7 +842,10 @@ impl<'a, F: Function> Env<'a, F> {
                 let start = entry.range.from;
                 let vreg = self.ctx.ranges[entry.index].vreg;
                 let first_use = self.ctx.ranges[entry.index].uses.first().map(|u| u.pos);
-                if first_use.is_none() {
+                if keep_start.is_some_and(|k| start >= k) {
+                    break;
+                }
+                if first_use.is_none() && keep_start.is_none_or(|k| entry.range.to <= k) {
                     let spill = self
                         .get_or_create_spill_bundle(new_bundle, /* create_if_absent = */ true)
                         .unwrap();
@@ -822,8 +860,13 @@ impl<'a, F: Function> Env<'a, F> {
                     self.ctx.ranges[entry.index].bundle = spill;
                     continue;
                 }
-                let first_use = first_use.unwrap();
-                let split = ProgPoint::before(first_use.inst());
+                let mut split = match first_use {
+                    Some(first_use) => ProgPoint::before(first_use.inst()),
+                    None => entry.range.to,
+                };
+                if let Some(k) = keep_start {
+                    split = core::cmp::min(split, k);
+                }
                 if split > start {
                     let spill = self
                         .get_or_create_spill_bundle(new_bundle, /* create_if_absent = */ true)
@@ -855,7 +898,7 @@ impl<'a, F: Function> Env<'a, F> {
                         " -> bundle {:?} range {:?}: first use implies split point {:?}",
                         bundle,
                         entry.index,
-                        first_use,
+                        split,
                     );
                     trace!(
                         " -> moving leading empty region to new spill bundle {:?} with new LR {:?}",
@@ -881,6 +924,94 @@ impl<'a, F: Function> Env<'a, F> {
                 .allocation_queue
                 .insert(new_bundle, prio as usize, hint);
         }
+    }
+
+    /// PLIRON `PLIRON_RA2_LOOPTRIM`: is `bundle` live at `p`?
+    fn bundle_covers(&self, bundle: LiveBundleIndex, p: ProgPoint) -> bool {
+        let rs = &self.ctx.bundles[bundle].ranges;
+        let i = rs.partition_point(|e| e.range.from <= p);
+        i > 0 && p < rs[i - 1].range.to
+    }
+
+    /// PLIRON `PLIRON_RA2_LOOPTRIM`: how far the first piece of a split
+    /// must reach. A split trims the piece back to its last use and leaves
+    /// what follows to the spill bundle. "After the last use" is a
+    /// statement about the block order, not about control flow: a block
+    /// behind that use that jumps back to a block of the piece carries the
+    /// value on that edge, from the stack into the register, and the cut
+    /// costs a reload on every trip of that loop (miniz_oxide's hash-chain
+    /// walk reloaded its table pointer on each trip: the loop's last two
+    /// probes are laid out behind its latch). Returns the end of the last
+    /// such block, `None` when there is none: the piece keeps everything
+    /// ahead of that point, ranges without a use included.
+    fn looptrim_end(&self, bundle: LiveBundleIndex) -> Option<ProgPoint> {
+        let rs = &self.ctx.bundles[bundle].ranges;
+        let end = rs.last()?.range.to;
+        let last_use = rs
+            .iter()
+            .rev()
+            .find_map(|e| self.ctx.ranges[e.index].uses.last().map(|u| u.pos))?;
+        let split = ProgPoint::before(last_use.inst().next());
+        if split >= end {
+            return None;
+        }
+        let cfg = &self.ctx.cfginfo;
+        let b0 = cfg.insn_block[split.inst().index()].index();
+        let b1 = cfg.insn_block[end.prev().inst().index()].index();
+        let mut keep = None;
+        for b in b0..=b1.min(b0 + LOOPTRIM_BLOCKS) {
+            let exit = cfg.block_exit[b];
+            if exit.next() > end {
+                break;
+            }
+            if !self.bundle_covers(bundle, exit) {
+                continue;
+            }
+            for &s in self.func.block_succs(Block::new(b)) {
+                let se = cfg.block_entry[s.index()];
+                if se < split && self.bundle_covers(bundle, se) {
+                    keep = Some(exit.next());
+                    break;
+                }
+            }
+        }
+        keep
+    }
+
+    /// PLIRON `PLIRON_RA2_LOOPTRIM`: the mirror of `looptrim_end` for the
+    /// second piece of a split, which is trimmed forward to its first use.
+    /// A block ahead of that use that the piece jumps back to is a loop
+    /// header the value would enter on the stack and be reloaded in on
+    /// every trip. Returns the entry of the first such block.
+    fn looptrim_start(&self, bundle: LiveBundleIndex) -> Option<ProgPoint> {
+        let rs = &self.ctx.bundles[bundle].ranges;
+        let start = rs.first()?.range.from;
+        let first_use = rs
+            .iter()
+            .find_map(|e| self.ctx.ranges[e.index].uses.first().map(|u| u.pos))?;
+        let split = ProgPoint::before(first_use.inst());
+        if split <= start {
+            return None;
+        }
+        let cfg = &self.ctx.cfginfo;
+        let b0 = cfg.insn_block[start.inst().index()].index();
+        let b1 = cfg.insn_block[split.prev().inst().index()].index();
+        for b in b0..=b1.min(b0 + LOOPTRIM_BLOCKS) {
+            let entry = cfg.block_entry[b];
+            if entry < start || !self.bundle_covers(bundle, entry) {
+                continue;
+            }
+            if entry >= split {
+                break;
+            }
+            for &p in self.func.block_preds(Block::new(b)) {
+                let pe = cfg.block_exit[p.index()];
+                if pe >= split && self.bundle_covers(bundle, pe) {
+                    return Some(entry);
+                }
+            }
+        }
+        None
     }
 
     /// Does `bundle` have live ranges in both cold and non-cold blocks?
@@ -1808,6 +1939,16 @@ impl<'a, F: Function> Env<'a, F> {
                         lowest_cost_evict_conflict_cost,
                         conf
                     );
+                }
+                // PLIRON `PLIRON_RA2_FIXDETACH=1`: a bundle pinned to one
+                // register by a few of its uses is cut around the first of
+                // them (`ion/fixdetach.rs`); the splits below would leave
+                // every piece pinned to the register it just lost.
+                if matches!(crate::fixdetach_mode(), 1 | 2)
+                    && matches!(req, Requirement::FixedReg(_))
+                    && self.try_fixed_detach(bundle, false)
+                {
+                    break 'outer;
                 }
                 // PLIRON `PLIRON_RA2_HOLEVICT` (`=0` off): a bundle inside one small
                 // cycle takes the register of bundles that only pass

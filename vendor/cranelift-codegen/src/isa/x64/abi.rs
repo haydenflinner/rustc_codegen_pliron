@@ -1321,8 +1321,23 @@ impl ABIMachineSpec for X64ABIMachineSpec {
         // `outgoing_args_size`: the clobber area base must stay 16-aligned or
         // vector saves land on odd offsets that `UWOP_SAVE_XMM128`'s
         // 16-byte-unit offset can't represent.
-        if frameless && function_calls != FunctionCalls::None {
-            let total = fixed_frame_storage_size + clobber_size + outgoing_args_size;
+        //
+        // PLIRON (`PLIRON_X64_TAILLEAF=1`, opt-in): a function whose only
+        // calls are tail calls and that has nothing else in its frame gets
+        // no pad either. It jumps with the stack it was entered with, as a
+        // leaf returns with it. Without this the allocator shims
+        // (`__rust_alloc` -> `__rdl_alloc`) and every other forwarding
+        // function were `sub $8, %rsp; add $8, %rsp; jmp`. A tail-only
+        // function that has slots or saves keeps the pad, so its clobber
+        // area stays where the comment above wants it (dropping the pad
+        // there too changed no function of the appbench build).
+        let total = fixed_frame_storage_size + clobber_size + outgoing_args_size;
+        let pad = match function_calls {
+            FunctionCalls::None => false,
+            FunctionCalls::TailOnly => total != 0 || !pliron_x64_tailleaf(),
+            FunctionCalls::Regular => true,
+        };
+        if frameless && pad {
             clobber_size += (8u32.wrapping_sub(total)) % 16;
         }
 
@@ -1563,6 +1578,12 @@ fn pliron_x64_spillfirst() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("PLIRON_X64_SPILLFIRST").map_or(true, |v| v != "0")
     });
+    *ON
+}
+
+fn pliron_x64_tailleaf() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("PLIRON_X64_TAILLEAF").as_deref() == Ok("1"));
     *ON
 }
 

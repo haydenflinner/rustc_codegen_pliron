@@ -307,6 +307,25 @@ pub(crate) fn holevict_on() -> bool {
     true
 }
 
+/// PLIRON: `PLIRON_RA2_LOOPTRIM` (opt-in): a split piece keeps the blocks
+/// behind its last use that jump back into it, and the blocks ahead of its
+/// first use that it jumps back to (`Env::looptrim_end`,
+/// `Env::looptrim_start` in `ion/process.rs`). `=1` every trimmed split,
+/// `=2` only the cuts a hole eviction makes (`ion/holevict.rs`).
+pub(crate) fn looptrim_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static C: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *C.get_or_init(|| match std::env::var("PLIRON_RA2_LOOPTRIM").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    0
+}
+
 /// PLIRON: `PLIRON_RA2_HOLEVICT_MAX` (default 32): the biggest cycle, in
 /// instructions, `PLIRON_RA2_HOLEVICT` frees a register over.
 pub(crate) fn holevict_max() -> usize {
@@ -345,6 +364,34 @@ pub(crate) fn holevict_per() -> u8 {
     }
     #[cfg(not(feature = "std"))]
     2
+}
+
+/// PLIRON: `PLIRON_RA2_FIXDETACH=1|2` (opt-in): a bundle that needs one
+/// fixed register and cannot have it is cut around its fixed uses
+/// (`ion/fixdetach.rs`). `=2`: only when the first fixed operand is a use,
+/// not a definition (an argument or a call's result). `=3`: only in place
+/// of the fall back to per-use bundles, when the split budget is used up.
+pub(crate) fn fixdetach_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_FIXDETACH").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+    #[cfg(not(feature = "std"))]
+    0
+}
+
+/// PLIRON: `PLIRON_RA2_FIXDETACH_MAX` (default 8): cuts per spillset.
+pub(crate) fn fixdetach_max() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("PLIRON_RA2_FIXDETACH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    8
 }
 
 /// PLIRON: `PLIRON_RA2_REGION` (default `1` since 2026-11-18, `=0` off):

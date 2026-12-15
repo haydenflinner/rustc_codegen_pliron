@@ -128,6 +128,13 @@ std::thread_local! {
     /// PLIRON: shrink-wrapping is off for the function this thread is
     /// compiling (`PLIRON_SHRINKWRAP_FNS`, set by `Context::shrink_split`).
     pub(crate) static PLIRON_SW_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// PLIRON (`PLIRON_SW_SRET`): the split block's copy of the struct-return
+    /// parameter and the blocks it dominates, for the function this thread
+    /// is compiling. A `return` in one of them hands back the copy
+    /// (`Lower::gen_return`), so the parameter itself is not live across the
+    /// region's calls.
+    pub(crate) static PLIRON_SPLIT_SRET: core::cell::RefCell<Option<(crate::ir::Value, crate::FxHashSet<crate::ir::Block>)>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 pub struct VCode<I: VCodeInst> {
@@ -3998,6 +4005,9 @@ impl<I: VCodeInst> VCode<I> {
                     let mut s = state.clone();
                     writeln!(disasm, "  {}", inst.pretty_print_inst(&mut s)).unwrap();
                 }
+                // PLIRON (`PLIRON_X64_JCCALIGN`): where this instruction
+                // starts, for the branch that may follow it.
+                buffer.pliron_mark_inst();
                 if eprof {
                     let ti = std::time::Instant::now();
                     inst.emit(buffer, &self.emit_info, state);
@@ -4099,6 +4109,24 @@ impl<I: VCodeInst> VCode<I> {
                     }
                     None => writeln!(&mut disasm, "block{}:", block.index()).unwrap(),
                 }
+            }
+
+            // PLIRON (`PLIRON_X64_JCCALIGN=1|2|3`, x86-64, opt-in): keep the
+            // branches of this block off 32-byte boundaries (the buffer pads
+            // ahead of a `jcc`, of a compare fused with it, or of a `jmp`
+            // that would cross a boundary or end on one: see
+            // `MachBuffer::relax_short_branches`). `=1` in blocks that are
+            // not cold, `=2` only in blocks that run more often than the
+            // entry (loops, by the static frequencies), `=3` everywhere.
+            static JCCALIGN: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            match *JCCALIGN.get_or_init(|| pliron_mode("PLIRON_X64_JCCALIGN", 0)) {
+                0 => {}
+                1 => buffer.pliron_set_jcc_guard(!self.block_order.is_cold(block)),
+                2 => buffer.pliron_set_jcc_guard(
+                    !self.block_order.is_cold(block)
+                        && self.block_freq.get(block.index()).is_some_and(|&f| f > 1.0),
+                ),
+                _ => buffer.pliron_set_jcc_guard(true),
             }
 
             if want_cost {
@@ -4338,10 +4366,11 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             continue;
                         }
-                        // PLIRON (`PLIRON_EH_FREQ`, opt-in, measured, not
-                        // for default): the hoisted moves run on both ways
-                        // out of the block, so hoisting pays only when E is
-                        // the way usually taken. An edge colder than the
+                        // PLIRON (`PLIRON_EH_FREQ`, default `1` for an
+                        // x86-64 build since 2026-12-14, `=0` off; elsewhere
+                        // opt-in, not measured): the hoisted moves run on
+                        // both ways out of the block, so hoisting pays only
+                        // when E is the way usually taken. An edge colder than the
                         // other one (a loop exit whose edge block reloads
                         // what the code after the loop wants) keeps its
                         // block: the loop would run those reloads on every
@@ -4350,7 +4379,9 @@ impl<I: VCodeInst> VCode<I> {
                         // whose moves touch the stack; `=3` as 2 and under
                         // an eighth of the block's frequency.
                         static EH_FREQ: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-                        let eh_freq = *EH_FREQ.get_or_init(|| pliron_mode("PLIRON_EH_FREQ", 0));
+                        let eh_freq = *EH_FREQ.get_or_init(|| {
+                            pliron_mode("PLIRON_EH_FREQ", crate::pliron_x64_target() as u8)
+                        });
                         if eh_freq != 0
                             && !edits.is_empty()
                             && let (Some(&fe), Some(&fb)) = (

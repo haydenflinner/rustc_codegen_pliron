@@ -4301,8 +4301,9 @@ entries and is not in this bug class.
     32-entry array). Regression:
     `pliron-clif-opt/tests/carbon_x64_parity.rs`.
 
-175. EDGEHOIST frequency gate (`PLIRON_EH_FREQ=1|2|3`, opt-in, measured, not for
-    default; `machinst/vcode.rs`): EDGEHOIST moves an edge block's moves ahead
+175. EDGEHOIST frequency gate (`PLIRON_EH_FREQ=1|2|3`; default `1` for an
+    x86-64 build since 2026-12-14, `=0` off, see the end of this item; opt-in
+    elsewhere; `machinst/vcode.rs`): EDGEHOIST moves an edge block's moves ahead
     of the conditional branch, where they run on both ways out. `=1` leaves an
     edge alone when its block's static frequency is under half the branching
     block's (a loop exit whose edge block reloads what the code after the loop
@@ -4318,3 +4319,398 @@ entries and is not in this bug class.
     19.6%, cause not looked into) and flate2 cycles unchanged (1.0653x,
     1.0647x). `=2` and `=3` change 302 and 284 functions and regex_search was
     no better in the one loaded run that timed them.
+
+    Default `1` for an x86-64 build (`crate::pliron_x64_target`, the flag of
+    #178: a gate that records where the knob was measured; aarch64 and wasm
+    keep 0). Re-measured after HOLEVICT, `EGSAFE_LIVE` and `MULHILO` landed:
+    exact instructions against LLVM, default -> `=1`, two runs agreeing:
+    syn_parse 1.0671x -> 1.0660x, serde_json 0.9953x -> 0.9913x,
+    toml_roundtrip 1.1153x -> 1.1094x, regex_search 1.0377x -> 1.0351x,
+    flate2_deflate 1.0258x -> 1.0215x, sha256 unchanged, tiny_skia_2d 0.8992x
+    -> 0.8973x, hashbrown_100k 1.0079x -> 0.9919x / 0.9944x; geomean 1.0175x
+    -> 1.0131x, no workload worse. Cycles (min of 7), geomean: 1.0087x ->
+    1.0036x, 1.0036x -> 0.9963x, 1.0080x -> 1.0014x in three runs;
+    regex_search, the earlier loss, 1.0122x -> 0.9978x in the last (its
+    cycles follow placement on this host more than this knob). Windows
+    (i7-12700K, wall time against LLVM, four tables of 11 trials, `=0` ->
+    default): geomean 1.009x -> 1.015x, 1.005x -> 1.002x, 1.006x -> 1.008x,
+    1.016x -> 1.017x; flate2_deflate 1.076x -> 1.067x, 1.083x -> 1.059x,
+    1.066x -> 1.062x, 1.076x -> 1.064x; the other seven inside their noise.
+    Test
+    `edgehoist_leaves_the_moves_of_a_loop_exit_on_the_exit`
+    (`pliron-clif-opt/tests/carbon_x64_parity.rs`).
+
+176. `stack_slot_byte_fwd` tracks slot offsets exactly (2026-12-14, a fix, no
+    knob; `src/context.rs`): the offset of `stack_addr +- iconst` was summed
+    with saturating arithmetic and the bounds tests read `offset + width <=
+    size`. An address `stack_addr + i64::MAX` therefore passed (the sum
+    wrapped), the slot stayed a candidate, and the forwarding walk indexed the
+    slot's byte table at `i64::MAX` (fuzz seed 202817: `range start index
+    9223372036854775807 out of range for slice of length 32`, an ICE). A sum
+    that saturated and came back was wrong without a crash: `((ss + 8) + MAX)
+    - MAX` was tracked as `ss + 0`, so a load of the slot's second word could
+    be forwarded from the store of its first. Now a sum that leaves `i64` is
+    not tracked (the add is an ordinary use of the address and the slot drops
+    out) and the bounds tests are `offset <= size - width`. Regression
+    `stack_slot_byte_fwd_tracks_slot_offsets_exactly` in
+    `pliron-clif-opt/tests/carbon_x64_parity.rs`.
+
+177. Branches kept off 32-byte boundaries (`PLIRON_X64_JCCALIGN=1|2|3`, x86-64,
+    opt-in, 2026-12-14; `machinst/buffer.rs`, `machinst/vcode.rs`). Intel's
+    microcode fix for the jump-conditional-code erratum (Skylake through
+    Cascade/Comet Lake) keeps a 32-byte window out of the decoded-uop cache
+    when a `jcc`, a compare/test/ALU instruction fused with a `jcc`, or a
+    `jmp` crosses the window's end or stops exactly on it; a loop with such a
+    branch is decoded by the legacy decoders on every trip. On the i7-7700
+    the Linux appbench runs on, flate2_deflate delivered 948M of its 1614M
+    uops from the legacy decoders and regex_search 1905M of 3268M (LLVM's
+    builds: 931M, 1656M); miniz_oxide's hash-chain probe loop has ten
+    branches, four of ours and three of LLVM's on a boundary.
+    The emitter marks where each `MachInst` starts (`pliron_mark_inst`) and
+    the buffer records, for each relaxable branch, the unit to protect
+    (`jcc_units`: the branch, or the pair when the instruction just before a
+    `jcc` can fuse with it, `x64_fusible`). `relax_short_branches`, which
+    already lays the function out again for 2-byte branches and resizes the
+    loop alignment pads, takes one more event kind: a guard ahead of each
+    unit, filled with the NOP bytes that move the unit to the start of the
+    next window when it would cross or touch the window's end in the layout
+    being computed (the unit's length follows its branch's short or long
+    form). A function with a guard is aligned to 32 bytes, so its offsets
+    are addresses modulo 32. `=1` guards blocks that are not cold, `=2` only
+    blocks whose static frequency is above the entry's, `=3` every block.
+    Calls, returns and indirect jumps are not padded (as LLVM's
+    `-mbranches-within-32B-boundaries`). Functions the relaxation skips
+    (an island already emitted) get no guards.
+    Linux appbench against LLVM on the i7-7700 (perf stat, user mode, min of
+    12), default -> `=1`: cycles syn_parse 1.0552x -> 1.0501x, serde_json
+    0.9896x -> 0.9789x, toml_roundtrip 1.0956x -> 1.0929x, regex_search
+    1.0045x -> 0.8760x, flate2_deflate 1.0830x -> 1.0206x, sha256 0.9738x ->
+    0.9707x, tiny_skia_2d 0.8957x -> 0.8654x, hashbrown_100k 0.9954x ->
+    0.9925x, geomean 1.0097x -> 0.9781x. Legacy-decoder uops flate2 948M ->
+    20M, regex 1905M -> 66M; uop slots the front end did not deliver 588M ->
+    105M and 1035M -> 91M. Instructions +2.3% (the NOPs), `.text` +2.6%
+    (3,255,751 -> 3,340,951 bytes). `=2`: geomean 0.9887x (regex 0.9628x,
+    flate2 1.0634x; min of 5), `.text` +0.6%.
+    Windows on an i7-12700K (not affected), wall time, four runs: geomean
+    unchanged (1.018x/1.024x/1.018x/1.008x -> 1.026x/1.021x/1.021x/1.006x),
+    regex_search about -1%, tiny_skia_2d about +3% (also with
+    `PLIRON_FNALIGN=32` and no padding: function placement). Hence opt-in;
+    `docs/history/2026-12-14-x64-frontend-jcc.md`. With the knob off the
+    appbench binary is byte-identical. Test
+    `jcc_align_keeps_branches_off_32_byte_boundaries` in
+    `pliron-clif-opt/tests/carbon_x64_parity.rs` (a child process per knob
+    setting: 8 of 40 compare-and-branch pairs on a boundary without it, none
+    with it).
+
+178. `egraph_safe` counts only what the layout holds (`PLIRON_EGSAFE_LIVE`,
+    2026-12-14, default on for an x86-64 build, `=0` off, `=1` on for any
+    target; `src/context.rs`, `src/lib.rs` `pliron_set_x64_target`). The test that keeps functions with
+    a value wider than 64 bits away from the egraph (#19: the ISLE prelude's
+    masks are `u64`) walked the whole value table, which keeps the results of
+    instructions that have left the layout. A function whose `i128` multiply
+    `wide128` split into `imul` + `umulhi` therefore still failed it and got
+    no egraph step at all, neither the pipeline's nor the compile path's:
+    every function that inlined foldhash's folded multiply, i.e. every
+    hashbrown lookup and insert. `bench_hashbrown` reached lowering with the
+    same `bitcast` in two blocks and four copies of the constant 0. With the
+    knob a failing table is followed by a walk over block parameters and the
+    results and operands of the instructions in the layout (what the egraph
+    visits); a wide value there still fails. Found while checking why #179's
+    rule did not fire in the function it was written for.
+    Linux appbench, exact instructions against LLVM (min of 9):
+    hashbrown_100k 1.0829x -> 1.0528x, syn_parse 1.0703x -> 1.0671x, the other
+    six unchanged to four digits; 12 functions differ in the binary. Test
+    `egraph_safe_counts_only_values_in_the_layout`.
+
+179. A 16-lane mask needs no zero-extension (`PLIRON_MASKZX`, 2026-12-14,
+    default on for an x86-64 build, `=0` off; `src/opts/pliron.isle`, `src/opts.rs`,
+    `src/isa/x64/inst.isle`, `src/isa/x64/lower/isle.rs`). `vhigh_bits.i32`
+    of a 128-bit vector has no bit above 15. stdarch's `_mm_movemask_epi8`
+    returns `i32`, hashbrown keeps the group mask as `u16`, and each probe
+    widened it again: `pmovmskb; movzwl; test` and `test %di, %di`. Egraph
+    rules: `uextend.i32 (ireduce.i16 m)` is `m`, `uextend.i64 (ireduce.i16
+    m)` is `uextend.i64 m`, and `eq`/`ne` of `ireduce.i16 m` with a constant
+    compares `m` at 32 bits. x64 lowering: `vhigh_bits` joins
+    `value32_zeros_upper32` (every form writes a clean 64-bit register), so
+    `uextend.i64` of it emits nothing. No effect without #178 in the function
+    it was written for (the egraph never saw it); with it hashbrown_100k
+    1.0528x -> 1.0417x instructions.
+
+180. One `mul` for both halves of a product (`PLIRON_X64_MULHILO`, x86-64,
+    2026-12-14, default on, `=0` off; `src/context.rs`, `x64_mul_hilo`). `umulhi a, b` is a
+    one-operand `mul` whose low half in `rax` is discarded, and the `imul a,
+    b` next to it computes that half again (foldhash: `mov; mul; imul; xor`,
+    LLVM `mul; xor`). After the compile path's egraph, an `imul` and a
+    `umulhi` (or `smulhi`) of the same `i64` operands in one block become
+    `isplit (imul.i128 (uextend a), (uextend b))` at the first of the two,
+    which rule 5 of `imul.i128` lowers to the single `mul`/`imul`. With #178
+    and #179: hashbrown_100k 1.0417x -> 1.0079x instructions (1.0829x before
+    the three). Alone it made the same function 3.2% longer: without the
+    egraph the function sits at the register limit, and the low half now
+    live in `rax` moved three spills into its loops. Test
+    `mul_hilo_and_mask_zx` (both knobs).
+
+181. Per-target defaults for #178-#180 (`src/lib.rs`): the three knobs were
+    measured on x86-64 only, and the first two also change aarch64 and wasm
+    code. `pliron_set_x64_target(bool)` is called by the backend with the
+    session's target (and by `clif-check` for an x86-64 replay);
+    `pliron_x64_knob` reads `VAR=0`/`VAR=1` and otherwise that flag. The flag
+    is not derived from an ISA: a wasm build keeps a host ISA for bookkeeping,
+    and an x86-64 host would then compile wasm differently from an aarch64
+    one. hashbrown_100k cycles, 150 interleaved runs (min / p10, M cycles):
+    LLVM 51.0 / 53.2, before 51.4 / 53.3, #178 49.1 / 50.7, all three 50.5 /
+    53.1; #179 changes no instruction once #178 is on, so the 3% between the
+    last two is placement. Windows: no readable change.
+
+182. `PLIRON_EGSAFE_DEBUG=1` (reporting only; `src/context.rs` `egsafe_debug`,
+    name set in `pliron-clif-lower/src/lower.rs`): one `egsafe:` line per
+    function the compile path's egraph skips: symbol, instruction count, how
+    many wide values the layout holds and the first one with its opcode.
+183. An address parameter goes back into the addressing mode
+    (`PLIRON_X64_ADDRPARAM`, x86-64; default `1` for an x86-64 build since
+    2026-12-14 through `pliron_x64_target`, `=0` off, `=2` opt-in;
+    `src/context.rs` `Context::x64_addr_param`, called on the compile path
+    after `x64_mul_hilo`). The pipeline's `paramsink` moves a block
+    parameter's pure use chain onto the incoming edges, where an edge that
+    passes a constant folds it, and it asks no target. When every edge
+    still computes the chain and the chain is `base + index`, the move
+    bought an `lea` per edge for an address the load forms for nothing as
+    `(base, index, scale)`, on the dependency chain of the load:
+    miniz_oxide's `compress_inner` walks `pos = next[pos]` three times a
+    trip, and the latch computed `&next[pos]` for the header's load
+    (`lea (%r8,%r11,2),%r11` ... `movzwl (%r11),%r11d`, LLVM `movzwl
+    (%r8,%r13,2)`).
+
+    For a parameter `p: i64` of a reachable, non-entry block `b` whose
+    every use is the address of a load or store in `b`: each incoming
+    `jump`/`brif` edge must pass an `iadd` with no other use, one operand
+    of which is the same on all edges: one value defined outside `b` that
+    dominates it, or the edge's argument for another parameter of `b`. The
+    parameter is replaced by one that takes the other operand (`i` itself
+    when all edges pass `iadd i, i` or `ishl i, k`, `k` in 1..=3, with one
+    scale), `b` rebuilds the sum at its top, and `p` becomes an alias of it
+    (`resolve_all_aliases` afterwards: lowering asserts real operands, which
+    the debug-profile gate caught). An edge may come through a block that
+    only hands one of its own parameters on (a split edge, a preheader; at
+    most two deep, 16 edges): then that block's edges carry the sums and
+    are the ones rewritten. Blocks with more than 1,024 edge arguments are
+    skipped. `=2` also takes an `i8` parameter that every edge computes as
+    one `icmp` with a shared operand or constant.
+
+    Linux appbench, exact instructions against LLVM (min of 7): flate2_deflate
+    1.0215x -> 1.0048x, the other seven unchanged; 17 functions differ,
+    -86 instructions in all. With the pipeline's pass off instead
+    (`PLIRON_PARAMSINK=0`) flate2 is 1.0022x. Cycles on the i7-7700 move
+    with placement in the plain build (flate2 1.070x -> 1.059x, toml
+    1.080x -> 1.101x with one instruction of toml's code changed); with
+    `PLIRON_X64_JCCALIGN=1` on both sides flate2 1.011x -> 0.992x and
+    1.014x -> 0.995x (a third run on a loaded host 1.007x -> 1.015x),
+    geomean 0.968x -> 0.964x, 0.967x -> 0.965x, 0.963x -> 0.966x.
+    serde_json reads 1..1.7% more cycles in those three runs with not one
+    of its functions changed (callgrind: equal counts in every function of
+    the workload): placement again.
+
+    Windows (i7-12700K), wall time against LLVM, median of 11, four tables,
+    default -> knob:
+
+    | workload | 1 | 2 | 3 | 4 |
+    |---|---|---|---|---|
+    | flate2_deflate | 1.061 -> 1.013 | 1.063 -> 1.012 | 1.059 -> 1.012 | 1.051 -> 1.009 |
+    | regex_search | 0.988 -> 0.987 | 0.990 -> 0.986 | 0.984 -> 0.982 | 0.990 -> 0.985 |
+    | syn_parse | 0.989 -> 0.977 | 0.992 -> 0.986 | 0.990 -> 0.989 | 0.997 -> 0.984 |
+    | toml_roundtrip | 1.048 -> 1.042 | 1.044 -> 1.035 | 1.044 -> 1.042 | 1.047 -> 1.049 |
+    | serde_json | 1.019 -> 1.009 | 0.990 -> 1.010 | 0.979 -> 0.997 | 1.003 -> 1.007 |
+    | geomean | 1.026 -> 0.998 | 1.010 -> 1.001 | 0.997 -> 0.998 | 1.007 -> 1.006 |
+
+    serde_json (23 ms a run, none of its functions in the Linux diff) is
+    the row that reads both ways; sha256, tiny_skia_2d and hashbrown_100k
+    move within what they move between tables. 8/8 results equal on both
+    hosts.
+
+    The first version took sums with other uses as well (51 functions):
+    the sum stays computed, the parameter's register is not saved and the
+    base stays live into the block. regex-automata's `PikeVM::search_imp`
+    changed allocation throughout (+96 instructions of code, -0.4%
+    executed on Linux, regex_search +1.2..1.7% wall time on Windows in three
+    tables). The single-use rule leaves that function alone.
+
+    `=2` changes three more functions and no count for the better
+    (toml 1.1094x -> 1.1099x): kept for measurement only.
+
+    Test `addr_param_goes_back_into_the_addressing_mode`
+    (`pliron-clif-opt/tests/carbon_x64_parity.rs`: a table walk whose
+    header takes the address from the back edge and through a preheader;
+    off one scaled `lea` in the loop and a plain load, on none and a scaled
+    load). Linux gate with the knob set: the five failures of the plain
+    tree and no other.
+
+    The default flip, checked: on both hosts the default build is
+    byte-identical to the one built with `=1` before it and `=0` to the
+    build before the pass (Windows: 24 bytes, the PE timestamp); 8/8
+    results equal; the parity tests; the Linux gate (the same five rows)
+    and the Windows gate subset (`unit,simd_tf,memfastcmp,rusttailcc,
+    sibcall,rafuzz,closurehint,inlinelean`: passed). One more Windows
+    table, `=0` -> default: flate2_deflate 1.061x -> 1.008x, geomean
+    0.997x -> 1.001x with hashbrown_100k reading 0.965x -> 1.042x (its
+    hashing is seeded by addresses; it has read 0.96x..1.11x for one
+    binary today).
+184. No alignment pad in a function that only tail-calls
+    (`PLIRON_X64_TAILLEAF=1`, x86-64, opt-in, 2026-12-14;
+    `src/isa/x64/abi.rs` `compute_frame_layout`, `pliron_x64_tailleaf`).
+    Without a frame pointer (`PLIRON_OMIT_FP`) a function that calls carries
+    the 8 bytes that make `%rsp` 16-aligned at its call sites; the pad was
+    added for any `FunctionCalls` other than `None`. A `TailOnly` function
+    has freed its frame when it jumps, so the callee starts on the stack
+    this function was entered with, exactly as after a `jmp` in a leaf.
+    With the knob a `TailOnly` function whose frame would hold nothing but
+    the pad (no slots, no saves, no outgoing arguments) gets none, so it
+    has no frame at all. One that has a frame keeps the pad: the clobber
+    area stays where the comment above the code wants it, and dropping the
+    pad there too changed no function of the appbench build.
+
+    What it removes: `sub $8, %rsp` at entry and `add $8, %rsp` ahead of
+    every exit of functions that only forward: the allocator shims
+    (`__rust_alloc` -> `__rdl_alloc` and the other three, which
+    `codegen_allocator` builds as functions and `sibcall` turns into tail
+    calls; `src/asm.rs` `alloc_shim_jump` writes them as one branch for
+    aarch64 only), `fmt` forwarders, drop glue that ends in a tail call.
+    Executed pairs before: 0.51% of toml_roundtrip's instructions, 0.45%
+    of serde_json's, about 0.8% of syn_parse's
+    (`/root/appbench-carb-x64/prof/tailpad.py`).
+
+    Linux appbench, exact instructions against LLVM (min of 7), default ->
+    knob: syn_parse 1.0660x -> 1.0535x, toml_roundtrip 1.1094x -> 1.1027x,
+    serde_json 0.9913x -> 0.9864x, regex_search 1.0351x -> 1.0350x,
+    flate2_deflate, sha256 and tiny_skia_2d equal (hashbrown_100k's count
+    follows the binary's layout, see the history note). 423 functions
+    differ, 406 instructions of code fewer; adjacent `sub $8; add $8` pairs
+    70 -> 1 (LLVM's binary: 1). Cycles on the i7-7700, geomean of five
+    tables: 1.0001x -> 0.9960x, 1.0003x -> 0.9994x, 1.0001x -> 0.9979x,
+    0.9994x -> 0.9983x, 0.9990x -> 0.9986x; with `PLIRON_X64_JCCALIGN=1` on
+    both sides 0.9649x -> 0.9619x and 0.9628x -> 0.9622x. The pairs are
+    stack-engine uops, so the cycle gain is smaller than the instruction
+    gain, and single rows move with placement as in every table of this
+    host (sha256, whose instruction count is the same to five digits,
+    reads 0.970x -> 0.979x).
+
+    Windows (i7-12700K, median of 11, ten tables on a quiet host, default
+    -> knob): syn_parse better in all ten (0.981x -> 0.975x, 0.984x ->
+    0.974x, 0.986x -> 0.979x, 0.980x -> 0.975x, 0.987x -> 0.980x, 0.990x
+    -> 0.983x, 0.982x -> 0.975x, 0.992x -> 0.984x, 0.981x -> 0.975x,
+    0.984x -> 0.972x); tiny_skia_2d slower in nine (0.951x -> 0.954x,
+    0.945x -> 0.974x, 0.945x -> 0.977x, 0.949x -> 0.981x, 0.950x ->
+    0.944x, 0.969x -> 0.982x, 0.947x -> 0.957x, 0.963x -> 0.979x, 0.934x
+    -> 0.964x, 0.960x -> 0.984x); regex_search, which executes no pad,
+    slower in ten by 0.1..1.1%; toml_roundtrip better in six; geomean
+    equal (five tables better, five worse). A build that drops the pad
+    only outside the internal `tail` convention reads tiny_skia_2d as the
+    default does (0.968x, 0.939x, 0.960x against 0.963x, 0.934x, 0.960x),
+    loses syn_parse's gain and reads regex_search 2.5% slower, with none
+    of regex's code changed: single workloads move by that much with
+    layout on this host too, and #185 moves tiny_skia_2d by as much
+    without touching its code. Not a Windows default on this evidence;
+    whether tiny-skia's stage functions are slower without the pad or
+    only placed worse is open.
+
+    Test `tail_only_function_has_no_alignment_pad`
+    (`pliron-clif-opt/tests/carbon_x64_parity.rs`: a function that
+    tail-calls on one path and returns on the other moves `%rsp` twice
+    without the knob and not at all with it; one that also makes a regular
+    call keeps its pad). Linux gate with the knob set: the five failures of
+    the plain tree and no other.
+
+185. The address of an access through `select c, 0, p` is `p`
+    (`PLIRON_NULLSEL=1`, x86-64 compile path, opt-in, 2026-12-14;
+    `src/context.rs` `null_select_addr`, called from `optimize` ahead of
+    the compile-path egraph). A `notrap` load or store says it cannot
+    fault; address 0 plus an offset inside the first page is never mapped;
+    so where the access runs `c` did not pick the null arm. LLVM's
+    instcombine has the rule for loads (`load (select c, null, p)`).
+
+    Where it comes from: `unwrap_unchecked` on an `Option<&T>`. A slice
+    iterator's `next` is `if ptr == end { None } else { Some(ptr) }`; the
+    pipeline drops the unreachable `None` arm and the value stays `select
+    (ptr == end), 0, ptr`. `str::chars` reads every continuation byte of a
+    multi-byte character that way (`next_code_point`), so every function
+    that iterates characters kept a zero register and the compare's
+    operands live for `cmov`s that decide nothing. syn's `peek_punct`, a
+    leaf, pushed six callee-saved registers (LLVM: two), 12 of its 39
+    instructions a call; it pushes three with the knob. The pipeline has
+    the same fold for wasm only (`PLIRON_UNREACH_PHI`, `pipeline.rs`
+    `let phi = wasm && ..`, not timed on native).
+
+    Rule: one scan collects `notrap` loads and stores with an offset in
+    `0..4096` whose address is a select with an `iconst 0` arm; a second
+    counts the other uses of those selects; the address becomes the other
+    arm only when the select has no use left, so it and its compare are
+    not lowered. A select that a branch still tests stays the address: the
+    first version rewrote those too and the pointer became a second live
+    value next to the select (toml_edit's `Map<Filter<indexmap::Iter>>::
+    next` took a callee-saved register: toml_roundtrip and serde_json
+    +0.03% instructions). Also measured and left out: deciding every
+    other select on `c` that the access dominates (the iterator's `ptr =
+    if ptr == end { ptr } else { ptr + 1 }`): 18 more functions, syn_parse
+    1.0537x -> 1.0539x.
+
+    Linux appbench, exact instructions against LLVM (min of 7), default ->
+    knob: syn_parse 1.0660x -> 1.0537x, regex_search 1.0351x -> 1.0334x,
+    serde_json, toml_roundtrip, flate2_deflate, sha256 and tiny_skia_2d
+    equal. 70 functions differ (proc_macro2, syn, regex-automata's
+    `is_word_*`), 764 instructions of code fewer, `cmov`s in the binary
+    7626 -> 7302. 8/8 results equal to LLVM's. Windows (median of 11,
+    seven tables): syn_parse 0.981x -> 0.983x, 0.984x -> 0.984x, 0.986x
+    -> 0.982x, 0.980x -> 0.979x, 0.992x -> 0.989x, 0.981x -> 0.984x,
+    0.984x -> 0.978x: the instructions that go are pushes, pops and
+    `cmov`s off the critical path. tiny_skia_2d reads slower in six of
+    the seven (0.951x -> 0.956x, 0.945x -> 0.986x, 0.945x -> 0.986x,
+    0.949x -> 0.977x, 0.963x -> 0.963x, 0.934x -> 0.947x, 0.960x ->
+    0.969x) although none of the 70 functions is tiny-skia's: the default
+    build's layout is a good one for that workload on that host, and a
+    change anywhere ahead of it loses it (#184 has the same row).
+
+    Test `null_select_address_is_the_other_arm` (a load and a store
+    through such selects lose both `cmov`s; an access that may trap, one
+    8192 bytes past the pointer, a select without a null arm and a select
+    with another use keep theirs). Linux gate with the knob set: the five
+    failures of the plain tree and no other.
+
+186. The shrink-wrap region returns its own copy of the `sret` pointer
+    (`PLIRON_SW_SRET=1`, x86-64, opt-in, 2026-12-14; `src/context.rs`
+    `shrink_split`, `src/machinst/lower.rs` `gen_return`,
+    `src/machinst/vcode.rs` `PLIRON_SPLIT_SRET`). x86-64 hands the
+    struct-return pointer back in `%rax`. `Lower` took the register of the
+    `sret` parameter once (`sret_reg`) and every `return` read it, so the
+    parameter was live from the entry to every return, across every call
+    of the function. `shrink_split` (#84) replaces the values live into
+    the save block `S` by parameters of `S` so that nothing in an earlier
+    block needs a callee-saved register; the `return`s were outside its
+    reach, the `sret` parameter kept its callee-saved register from the
+    entry on, and the saves stayed at the entry: no struct-returning
+    function was shrink-wrapped.
+
+    With the knob the `sret` parameter is one of `S`'s live-ins whenever
+    the region contains a `return` (it counts against
+    `PLIRON_SHRINKWRAP_MAXLIVEIN` like any other), `shrink_split` records
+    `S`'s copy and the region's blocks in the thread-local, and
+    `gen_return` uses the copy's register for a `return` in one of those
+    blocks, after checking that the copy is still a block parameter.
+    Returns outside the region read the parameter as before. The
+    thread-local is cleared where `PLIRON_SPLIT_BLOCK` is.
+
+    proc_macro2's `token_stream::IntoIter::next` (`match self { Compiler
+    (..) => call.., Fallback(it) => it.next() }`, the second arm a copy of
+    four words): `push` x5, `sub $0x20, %rsp` and their undo on the path
+    without a call, 28 instructions a call -> 16, the path now `test; je;
+    ..; mov %rdi, %rax; ret`. Linux appbench, exact instructions against
+    LLVM (min of 7): syn_parse 1.0664x -> 1.0618x, toml_roundtrip 1.1094x
+    -> 1.1091x, the rest equal; 19 functions differ, 121 instructions of
+    code fewer. `PLIRON_SHRINKWRAP_MAXLIVEIN=4` with it: 52 more
+    functions, flate2_deflate 1.0048x -> 1.0108x: stays 3. Windows: no
+    effect, shrink-wrapping is off there (`UNWIND_INFO` wants one linear
+    prologue).
+
+    Test `shrink_wrap_region_returns_its_own_copy_of_the_sret_pointer`
+    (frame instructions ahead of the first branch: at least one without
+    the knob, none with it; the calling side still pushes). Linux gate
+    with the three knobs of #184..#186 set: the five failures of the
+    plain tree and no other.

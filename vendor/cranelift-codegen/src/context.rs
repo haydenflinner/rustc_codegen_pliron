@@ -147,6 +147,7 @@ impl Context {
 
             self.verify_if(isa)?;
             crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+            crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
             self.optimize(isa, ctrl_plane)?;
             // PLIRON: debug hook — dump the CLIF in its final pre-isel form.
             if *PRECOMPILE.get_or_init(|| std::env::var_os("PLIRON_PRECOMPILE").is_some()) {
@@ -212,6 +213,12 @@ impl Context {
 
         self.func.dfg.resolve_all_aliases();
 
+        if opt_level != OptLevel::None
+            && matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64)
+        {
+            self.null_select_addr();
+        }
+
         let slot_forwarded = if opt_level != OptLevel::None {
             self.stack_slot_byte_fwd(isa)
         } else {
@@ -221,8 +228,11 @@ impl Context {
         // PLIRON: `PLIRON_COMPILE_EGRAPH=0` skips the compile-path
         // egraph entirely — the pliron pipeline already covers its
         // rewrites, and this measures what it still buys.
-        if opt_level != OptLevel::None
-            && self.egraph_safe()
+        let egraph_safe = opt_level != OptLevel::None && self.egraph_safe();
+        if opt_level != OptLevel::None && !egraph_safe {
+            self.egsafe_debug();
+        }
+        if egraph_safe
             && *COMPILE_EGRAPH
                 .get_or_init(|| std::env::var("PLIRON_COMPILE_EGRAPH").as_deref() != Ok("0"))
         {
@@ -282,6 +292,7 @@ impl Context {
         self.remat_sink(isa.triple().architecture == target_lexicon::Architecture::X86_64);
         let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+        crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
         crate::machinst::vcode::PLIRON_SW_OFF.with(|c| c.set(is_windows));
         if matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_)) {
             self.const_sink();
@@ -291,7 +302,7 @@ impl Context {
             self.load_remat();
             self.amode_split();
             if !is_windows {
-                self.shrink_split();
+                self.shrink_split(false);
             }
             self.pliron_constsink();
         } else if matches!(isa.triple().architecture, target_lexicon::Architecture::X86_64) {
@@ -314,7 +325,11 @@ impl Context {
             // prologue (<= 255 B on Win64) and cannot represent an interior
             // shrink-wrapped save block.
             if !is_windows {
-                self.shrink_split();
+                self.shrink_split(true);
+            }
+            if opt_level != OptLevel::None {
+                self.x64_mul_hilo();
+                self.x64_addr_param();
             }
         }
 
@@ -335,6 +350,632 @@ impl Context {
         self.verify_if(isa)?;
 
         Ok(())
+    }
+
+    /// PLIRON (`PLIRON_NULLSEL=1`, opt-in; x86-64 compile path): the address
+    /// of a `notrap` load or store that is `select c, 0, p` (either arm) is
+    /// `p`. The access says it cannot fault and address 0 (plus an offset
+    /// inside the first page) is never mapped, so `c` does not pick the null
+    /// arm where the access runs. LLVM's instcombine has the same rule
+    /// (`load (select c, null, p)` is `load p`).
+    ///
+    /// The shape is `unwrap_unchecked` on an `Option<&T>` an iterator's
+    /// `next` built: the pipeline drops the unreachable `None` arm and the
+    /// value stays a select. `str::chars` reads every continuation byte
+    /// that way, so each `next_code_point` kept a zero and the selects'
+    /// conditions in registers for `cmov`s that decide nothing (syn's
+    /// `peek_punct`, a leaf, saved six registers; three without them).
+    ///
+    /// Only a select whose every use is such an address: it is then unused
+    /// and not lowered. One that a branch still tests stays the address
+    /// too, or `p` would be a second live value next to it. Two scans.
+    /// (Also deciding the other selects on `c` that the access dominates
+    /// was measured: 18 more functions, no executed count better.)
+    fn null_select_addr(&mut self) {
+        use crate::ir::{InstructionData, Opcode, Value, ValueDef};
+        use crate::FxHashMap;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_NULLSEL").as_deref() == Ok("1")) {
+            return;
+        }
+        // An access this far from null is still in the page nothing maps.
+        const NULL_PAGE: i64 = 4096;
+        let f = &mut self.func;
+        // (access, its select, the select's other arm)
+        let mut cands: Vec<(crate::ir::Inst, Value, Value)> = Vec::new();
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                let (addr, flags, offset) = match f.dfg.insts[inst] {
+                    InstructionData::Load { arg, flags, offset, .. } => (arg, flags, offset),
+                    InstructionData::Store { args: [_, a], flags, offset, .. } => (a, flags, offset),
+                    _ => continue,
+                };
+                if !f.dfg.mem_flags[flags].notrap()
+                    || !(0..NULL_PAGE).contains(&i64::from(i32::from(offset)))
+                {
+                    continue;
+                }
+                let sel = f.dfg.resolve_aliases(addr);
+                let ValueDef::Result(si, 0) = f.dfg.value_def(sel) else { continue };
+                let InstructionData::Ternary { opcode: Opcode::Select, args: [_, x, y] } =
+                    f.dfg.insts[si]
+                else {
+                    continue;
+                };
+                let is_null = |v: Value| match f.dfg.value_def(v) {
+                    ValueDef::Result(i, 0) => matches!(
+                        f.dfg.insts[i],
+                        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == 0
+                    ),
+                    _ => false,
+                };
+                let (x, y) = (f.dfg.resolve_aliases(x), f.dfg.resolve_aliases(y));
+                let other = if is_null(x) {
+                    y
+                } else if is_null(y) {
+                    x
+                } else {
+                    continue;
+                };
+                cands.push((inst, sel, other));
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        // Uses of the candidates' selects that are not such an address.
+        let mut other_uses: FxHashMap<Value, i64> = FxHashMap::default();
+        for &(_, sel, _) in &cands {
+            *other_uses.entry(sel).or_insert(0) -= 1;
+        }
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                for v in f.dfg.inst_values(inst) {
+                    if let Some(n) = other_uses.get_mut(&f.dfg.resolve_aliases(v)) {
+                        *n += 1;
+                    }
+                }
+            }
+        }
+        for (inst, sel, other) in cands {
+            if other_uses[&sel] != 0 {
+                continue;
+            }
+            match &mut f.dfg.insts[inst] {
+                InstructionData::Load { arg, .. } => *arg = other,
+                InstructionData::Store { args, .. } => args[1] = other,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// PLIRON (`PLIRON_X64_ADDRPARAM`, x86-64, default `1` since 2026-12-14,
+    /// `=0` off, `=2` opt-in): what `paramsink` moved onto the edges goes back
+    /// into the block when nothing was gained by moving it.
+    ///
+    /// The pipeline's `paramsink` moves a parameter's pure use chain onto the
+    /// incoming edges, where an edge that passes a constant folds it. When
+    /// every edge still computes the chain, the move bought nothing and it
+    /// costs what the block would have fused:
+    ///
+    /// * an address. `base + index` (`index` possibly doubled or shifted)
+    ///   that is only the address of loads and stores in the block is an
+    ///   `lea` on every edge for something the access forms for nothing as
+    ///   `(base, index, scale)`, and the `lea` is on the dependency chain of
+    ///   the load. miniz_oxide's hash-chain walk is `pos = next[pos]` three
+    ///   times a trip, and the latch computed `&next[pos]` for the header's
+    ///   load.
+    /// * a compare (`=2`). `icmp cc x, k` on every edge is a `cmp; setcc`
+    ///   there and a `test; jnz` in the block, for the block's `cmp; jcc`.
+    ///
+    /// For a parameter `p` of `b` used only by instructions of `b`, whose
+    /// argument on every incoming `jump`/`brif` edge is the same operation
+    /// with one side the same on all edges (one value that dominates `b`,
+    /// the argument of another parameter of `b`, or for a compare one
+    /// constant), the parameter takes the other side instead and `b`
+    /// rebuilds the operation at its top. An address must be `iadd` and all
+    /// of `p`'s uses load/store addresses, and no edge's sum may have another
+    /// use (the parameter is `i` itself when all edges pass `iadd i, i` or
+    /// `ishl i, k` with one `k`); an edge may
+    /// come through a block that only hands a parameter of its own on, whose
+    /// edges then carry the sums. A compare's edge results must have no
+    /// other use.
+    fn x64_addr_param(&mut self) {
+        use crate::ir::condcodes::IntCC;
+        use crate::ir::{types, Block, BlockArg, BlockCall, Inst, InstructionData, Opcode, Type, Value, ValueDef};
+        use crate::{FxHashMap, FxHashSet};
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_X64_ADDRPARAM").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => crate::pliron_x64_target() as u8,
+        });
+        if mode == 0 {
+            return;
+        }
+        // How the index side of a sum is built from the value an edge passes.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Scale {
+            One,
+            Twice,
+            Shl(i64),
+        }
+        // The side of the operation that is the same on every edge.
+        #[derive(Clone, Copy)]
+        enum Fixed {
+            Value(Value),
+            Param(usize),
+            Const(i64),
+        }
+        let entry = self.func.layout.entry_block();
+        // Per value: the block of its uses as an instruction operand (`None`
+        // when in several), whether one of them is not a load/store address,
+        // whether it is passed to a block, and its use count.
+        let mut use_block: FxHashMap<Value, Option<Block>> = FxHashMap::default();
+        let mut nonaddr: FxHashSet<Value> = FxHashSet::default();
+        let mut passed: FxHashSet<Value> = FxHashSet::default();
+        let mut nuses: FxHashMap<Value, u32> = FxHashMap::default();
+        // Incoming edges per block (branch, destination index); `None` once
+        // an edge comes from anything but a `jump` or `brif`.
+        let mut incoming: FxHashMap<Block, Option<Vec<(Inst, usize)>>> = FxHashMap::default();
+        for b in self.func.layout.blocks() {
+            for i in self.func.layout.block_insts(b) {
+                let f = &self.func;
+                let addr = match f.dfg.insts[i] {
+                    InstructionData::Load { arg, .. } => Some(f.dfg.resolve_aliases(arg)),
+                    InstructionData::Store { args: [x, a], .. } => {
+                        let (x, a) = (f.dfg.resolve_aliases(x), f.dfg.resolve_aliases(a));
+                        (x != a).then_some(a)
+                    }
+                    _ => None,
+                };
+                for &v in f.dfg.inst_args(i) {
+                    let v = f.dfg.resolve_aliases(v);
+                    *nuses.entry(v).or_default() += 1;
+                    let e = use_block.entry(v).or_insert(Some(b));
+                    if *e != Some(b) {
+                        *e = None;
+                    }
+                    if addr != Some(v) {
+                        nonaddr.insert(v);
+                    }
+                }
+                let simple = matches!(f.dfg.insts[i].opcode(), Opcode::Jump | Opcode::Brif);
+                for (k, bc) in f.dfg.insts[i]
+                    .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)
+                    .iter()
+                    .enumerate()
+                {
+                    for a in bc.args(&f.dfg.value_lists) {
+                        if let BlockArg::Value(v) = a {
+                            let v = f.dfg.resolve_aliases(v);
+                            *nuses.entry(v).or_default() += 1;
+                            passed.insert(v);
+                        }
+                    }
+                    let tb = bc.block(&f.dfg.value_lists);
+                    let e = incoming.entry(tb).or_insert_with(|| Some(Vec::new()));
+                    match e {
+                        Some(v) if simple => v.push((i, k)),
+                        _ => *e = None,
+                    }
+                }
+            }
+        }
+        // Every use of `p` is an operand of an instruction of `b`.
+        fn local(passed: &FxHashSet<Value>, use_block: &FxHashMap<Value, Option<Block>>, p: Value, b: Block) -> bool {
+            !passed.contains(&p) && use_block.get(&p) == Some(&Some(b))
+        }
+        let mut blocks: Vec<Block> = incoming
+            .iter()
+            .filter(|(b, e)| e.is_some() && Some(**b) != entry)
+            .map(|(&b, _)| b)
+            .filter(|&b| {
+                self.func.dfg.block_params(b).iter().any(|&p| {
+                    let ty = self.func.dfg.value_type(p);
+                    local(&passed, &use_block, p, b)
+                        && ((ty == types::I64 && !nonaddr.contains(&p)) || (mode >= 2 && ty == types::I8))
+                })
+            })
+            .collect();
+        if blocks.is_empty() {
+            return;
+        }
+        blocks.sort_unstable();
+        self.compute_cfg();
+        self.compute_domtree();
+        let iconst_of = |f: &crate::ir::Function, v: Value| -> Option<i64> {
+            let ValueDef::Result(i, 0) = f.dfg.value_def(v) else { return None };
+            match f.dfg.insts[i] {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        let iadd_of = |f: &crate::ir::Function, v: Value| -> Option<[Value; 2]> {
+            let ValueDef::Result(i, 0) = f.dfg.value_def(v) else { return None };
+            match f.dfg.insts[i] {
+                InstructionData::Binary { opcode: Opcode::Iadd, args } if f.dfg.value_type(v) == types::I64 => {
+                    Some([f.dfg.resolve_aliases(args[0]), f.dfg.resolve_aliases(args[1])])
+                }
+                _ => None,
+            }
+        };
+        let icmp_of = |f: &crate::ir::Function, v: Value| -> Option<(IntCC, [Value; 2])> {
+            let ValueDef::Result(i, 0) = f.dfg.value_def(v) else { return None };
+            match f.dfg.insts[i] {
+                InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args } => {
+                    Some((cond, [f.dfg.resolve_aliases(args[0]), f.dfg.resolve_aliases(args[1])]))
+                }
+                _ => None,
+            }
+        };
+        // `v` as `(i, scale)`: `iadd i, i`, `ishl i, k` with `k` in 1..=3, or `v` itself.
+        let scaled = |f: &crate::ir::Function, v: Value| -> (Value, Scale) {
+            if let ValueDef::Result(i, 0) = f.dfg.value_def(v) {
+                if let InstructionData::Binary { opcode, args } = f.dfg.insts[i] {
+                    let (x, y) = (f.dfg.resolve_aliases(args[0]), f.dfg.resolve_aliases(args[1]));
+                    if opcode == Opcode::Iadd && x == y {
+                        return (x, Scale::Twice);
+                    }
+                    if opcode == Opcode::Ishl {
+                        if let Some(n) = iconst_of(f, y).filter(|n| (1..=3).contains(n)) {
+                            return (x, Scale::Shl(n));
+                        }
+                    }
+                }
+            }
+            (v, Scale::One)
+        };
+        // Parameters a rebuilt operation reads: they stay as they are.
+        let mut pinned: FxHashSet<Value> = FxHashSet::default();
+        let mut changed = false;
+        // Edges times parameters a block may have: the argument table below
+        // is built once per candidate parameter.
+        const MAX_ARGS: usize = 1024;
+        for b in blocks {
+            let edges = incoming[&b].clone().unwrap();
+            let Some(first) = self.func.layout.first_inst(b) else { continue };
+            let nparams = self.func.dfg.num_block_params(b);
+            if !self.domtree.is_reachable(b) || nparams * edges.len() > MAX_ARGS {
+                continue;
+            }
+            for k in 0..nparams {
+                let p = self.func.dfg.block_params(b)[k];
+                let pty = self.func.dfg.value_type(p);
+                if !local(&passed, &use_block, p, b) || pinned.contains(&p) {
+                    continue;
+                }
+                let as_addr = pty == types::I64 && !nonaddr.contains(&p);
+                let as_cmp = mode >= 2 && pty == types::I8;
+                if !as_addr && !as_cmp {
+                    continue;
+                }
+                // The edges' arguments, resolved; all plain values.
+                let f = &self.func;
+                let args: Option<Vec<Vec<Value>>> = edges
+                    .iter()
+                    .map(|&(t, d)| {
+                        let bc = f.dfg.insts[t].branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)[d];
+                        bc.args(&f.dfg.value_lists)
+                            .map(|a| match a {
+                                BlockArg::Value(v) => Some(f.dfg.resolve_aliases(v)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<Value>>>()
+                            .filter(|a| a.len() == nparams)
+                    })
+                    .collect();
+                let Some(args) = args else { continue };
+                let available = |c: Value| match f.dfg.value_def(c) {
+                    ValueDef::Result(i, _) => f
+                        .layout
+                        .inst_block(i)
+                        .is_some_and(|cb| cb != b && self.domtree.block_dominates(cb, b)),
+                    ValueDef::Param(cb, _) => cb != b && self.domtree.block_dominates(cb, b),
+                    _ => false,
+                };
+                // Side `side` of every edge's operation as one fixed operand.
+                let fixed_side = |ops: &[[Value; 2]], side: usize, consts: bool, params: bool| -> Option<Fixed> {
+                    let c = ops[0][side];
+                    if ops.iter().all(|o| o[side] == c) && available(c) {
+                        return Some(Fixed::Value(c));
+                    }
+                    if consts {
+                        if let Some(n) = iconst_of(f, c) {
+                            let ty = f.dfg.value_type(c);
+                            if ops.iter().all(|o| iconst_of(f, o[side]) == Some(n) && f.dfg.value_type(o[side]) == ty) {
+                                return Some(Fixed::Const(n));
+                            }
+                        }
+                    }
+                    if !params {
+                        return None;
+                    }
+                    (0..nparams).filter(|&j| j != k).find(|&j| {
+                        f.dfg.value_type(f.dfg.block_params(b)[j]) == f.dfg.value_type(c)
+                            && ops.iter().zip(&args).all(|(o, a)| o[side] == a[j])
+                    }).map(Fixed::Param)
+                };
+                // (fixed operand, its side, what each edge passes, the
+                // passed type, scale, compare condition).
+                let mut plan: Option<(Fixed, usize, Vec<Value>, Type, Scale, Option<IntCC>)> = None;
+                // The edges to rewrite: (branch, destination, argument).
+                let mut leaves: Vec<(Inst, usize, usize)> = edges.iter().map(|&(t, d)| (t, d, k)).collect();
+                if as_addr {
+                    // An edge may come through a block that only hands one
+                    // of its own parameters on to this one (a split edge, a
+                    // preheader): then that block's edges carry the sums.
+                    leaves.clear();
+                    let mut sums: Vec<[Value; 2]> = Vec::new();
+                    let mut forwarded = false;
+                    let mut work = vec![(b, k, 0u8)];
+                    let mut ok = true;
+                    'walk: while let Some((blk, idx, depth)) = work.pop() {
+                        let Some(Some(es)) = incoming.get(&blk) else {
+                            ok = false;
+                            break;
+                        };
+                        for &(t, d) in es {
+                            let bc = f.dfg.insts[t].branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)[d];
+                            let Some(BlockArg::Value(v)) = bc.args(&f.dfg.value_lists).nth(idx) else {
+                                ok = false;
+                                break 'walk;
+                            };
+                            let v = f.dfg.resolve_aliases(v);
+                            if let Some(sum) = iadd_of(f, v) {
+                                // A sum something else reads is computed
+                                // anyway: nothing to take off the edge.
+                                if nuses.get(&v) != Some(&1) {
+                                    ok = false;
+                                    break 'walk;
+                                }
+                                leaves.push((t, d, idx));
+                                sums.push(sum);
+                                continue;
+                            }
+                            match f.dfg.value_def(v) {
+                                ValueDef::Param(db, di)
+                                    if db != b
+                                        && Some(db) != entry
+                                        && depth < 2
+                                        && leaves.len() < 16
+                                        && !use_block.contains_key(&v)
+                                        && nuses.get(&v) == Some(&1) =>
+                                {
+                                    forwarded = true;
+                                    work.push((db, di, depth + 1));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break 'walk;
+                                }
+                            }
+                        }
+                    }
+                    if !ok || sums.is_empty() {
+                        continue;
+                    }
+                    // `iadd` commutes: put the operand the edges share second.
+                    let mut found = None;
+                    for &c in &sums[0].clone() {
+                        if sums.iter().all(|s| s.contains(&c)) {
+                            let mut t = sums.clone();
+                            for s in t.iter_mut() {
+                                if s[1] != c {
+                                    s.swap(0, 1);
+                                }
+                            }
+                            if let Some(fx) = fixed_side(&t, 1, false, !forwarded) {
+                                found = Some((fx, t));
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_none() && !forwarded {
+                        for j in (0..nparams).filter(|&j| j != k) {
+                            if sums.iter().zip(&args).all(|(s, a)| s.contains(&a[j])) {
+                                for (s, a) in sums.iter_mut().zip(&args) {
+                                    if s[1] != a[j] {
+                                        s.swap(0, 1);
+                                    }
+                                }
+                                if let Some(fx) = fixed_side(&sums, 1, false, true) {
+                                    found = Some((fx, sums.clone()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    let Some((fixed, sums)) = found else { continue };
+                    // One scale on every edge, or the plain value.
+                    let parts: Vec<(Value, Scale)> = sums.iter().map(|s| scaled(f, s[0])).collect();
+                    let scale = parts[0].1;
+                    let (pass, scale): (Vec<Value>, Scale) = if parts.iter().all(|x| x.1 == scale) {
+                        (parts.iter().map(|x| x.0).collect(), scale)
+                    } else {
+                        (sums.iter().map(|s| s[0]).collect(), Scale::One)
+                    };
+                    plan = Some((fixed, 1, pass, types::I64, scale, None));
+                } else {
+                    let cmps: Option<Vec<(IntCC, [Value; 2])>> = args.iter().map(|a| icmp_of(f, a[k])).collect();
+                    let Some(cmps) = cmps else { continue };
+                    let cc = cmps[0].0;
+                    if cmps.iter().any(|c| c.0 != cc) || args.iter().any(|a| nuses.get(&a[k]) != Some(&1)) {
+                        continue;
+                    }
+                    let ops: Vec<[Value; 2]> = cmps.iter().map(|c| c.1).collect();
+                    for side in [1, 0] {
+                        let ty = f.dfg.value_type(ops[0][1 - side]);
+                        if !ty.is_int() || ty.bits() > 64 || ops.iter().any(|o| f.dfg.value_type(o[1 - side]) != ty) {
+                            continue;
+                        }
+                        if let Some(fx) = fixed_side(&ops, side, true, true) {
+                            plan = Some((fx, side, ops.iter().map(|o| o[1 - side]).collect(), ty, Scale::One, Some(cc)));
+                            break;
+                        }
+                    }
+                }
+                let Some((fixed, side, pass, qty, scale, cc)) = plan else { continue };
+                // Rewrite: the parameter carries the varying operand, `b`
+                // rebuilds the operation.
+                let q = self.func.dfg.replace_block_param(p, qty);
+                let emit = |func: &mut crate::ir::Function, data: InstructionData, ty: Type| -> Value {
+                    let i = func.dfg.make_inst(data);
+                    func.dfg.make_inst_results(i, ty);
+                    func.layout.insert_inst(i, first);
+                    func.dfg.first_result(i)
+                };
+                let var = match scale {
+                    Scale::One => q,
+                    Scale::Twice => {
+                        emit(&mut self.func, InstructionData::Binary { opcode: Opcode::Iadd, args: [q, q] }, qty)
+                    }
+                    Scale::Shl(n) => {
+                        let c = emit(
+                            &mut self.func,
+                            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm: n.into() },
+                            qty,
+                        );
+                        emit(&mut self.func, InstructionData::Binary { opcode: Opcode::Ishl, args: [q, c] }, qty)
+                    }
+                };
+                let fx = match fixed {
+                    Fixed::Value(c) => c,
+                    Fixed::Param(j) => {
+                        // It is an operand in `b` from here on: not a
+                        // candidate itself, and not a parameter that only
+                        // hands its value on.
+                        let pj = self.func.dfg.block_params(b)[j];
+                        pinned.insert(pj);
+                        let e = use_block.entry(pj).or_insert(Some(b));
+                        if *e != Some(b) {
+                            *e = None;
+                        }
+                        pj
+                    }
+                    Fixed::Const(n) => emit(
+                        &mut self.func,
+                        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm: n.into() },
+                        qty,
+                    ),
+                };
+                let ops = if side == 1 { [var, fx] } else { [fx, var] };
+                let new = match cc {
+                    Some(cond) => emit(
+                        &mut self.func,
+                        InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: ops },
+                        qty,
+                    ),
+                    None => emit(&mut self.func, InstructionData::Binary { opcode: Opcode::Iadd, args: ops }, qty),
+                };
+                self.func.dfg.change_to_alias(p, new);
+                changed = true;
+                debug_assert_eq!(leaves.len(), pass.len());
+                for (&(t, d, idx), &nv) in leaves.iter().zip(&pass) {
+                    let dfg = &mut self.func.dfg;
+                    let (tb, mut new): (Block, Vec<BlockArg>) = {
+                        let bc = dfg.insts[t].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[d];
+                        (bc.block(&dfg.value_lists), bc.args(&dfg.value_lists).collect())
+                    };
+                    new[idx] = BlockArg::Value(nv);
+                    let nb = BlockCall::new(tb, new.into_iter(), &mut dfg.value_lists);
+                    dfg.insts[t].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[d] = nb;
+                }
+            }
+        }
+        if changed {
+            // Lowering reads operands as they are stored.
+            self.func.dfg.resolve_all_aliases();
+        }
+    }
+
+    /// PLIRON (`PLIRON_X64_MULHILO`, x86-64, default on since 2026-12-14, `=0`
+    /// off): one `mul` for both halves of a 64x64 product.
+    ///
+    /// The pipeline splits a widening multiply into `imul a, b` (low half)
+    /// and `umulhi a, b` (high half), which is what aarch64 has instructions
+    /// for. On x86-64 `umulhi` is a one-operand `mul` whose low half in
+    /// `rax` is thrown away, and the `imul` computes it a second time
+    /// (foldhash's folded multiply, once per hashbrown lookup: `mov; mul;
+    /// imul; xor` where LLVM has `mul; xor`). When both are in one block
+    /// they become `isplit (imul.i128 (uextend a), (uextend b))` at the first
+    /// of the two, which the backend lowers to the single `mul` (`imul` for
+    /// `smulhi` and `sextend`). Runs after the egraph: a function holding an
+    /// `i128` skips it.
+    fn x64_mul_hilo(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{types, Inst, InstBuilder, InstructionData, Opcode, Value};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_x64_knob(&ON, "PLIRON_X64_MULHILO") {
+            return;
+        }
+        // Per operand pair: the first `imul`, `umulhi` and `smulhi` of the
+        // block with their positions.
+        let mut found: FxHashMap<(Value, Value), [Option<(u32, Inst)>; 3]> = FxHashMap::default();
+        let mut todo: Vec<(u32, Inst, Inst, Inst, bool, Value, Value)> = Vec::new();
+        let mut any = false;
+        let blocks: Vec<crate::ir::Block> = self.func.layout.blocks().collect();
+        for block in blocks {
+            found.clear();
+            todo.clear();
+            let mut pos = 0u32;
+            for inst in self.func.layout.block_insts(block) {
+                pos += 1;
+                let InstructionData::Binary { opcode, args } = self.func.dfg.insts[inst] else {
+                    continue;
+                };
+                let k = match opcode {
+                    Opcode::Imul => 0,
+                    Opcode::Umulhi => 1,
+                    Opcode::Smulhi => 2,
+                    _ => continue,
+                };
+                if self.func.dfg.ctrl_typevar(inst) != types::I64 {
+                    continue;
+                }
+                let a = self.func.dfg.resolve_aliases(args[0]);
+                let b = self.func.dfg.resolve_aliases(args[1]);
+                let e = found.entry(if a <= b { (a, b) } else { (b, a) }).or_default();
+                if e[k].is_none() {
+                    e[k] = Some((pos, inst));
+                }
+            }
+            for (&(a, b), e) in &found {
+                let Some((pl, lo)) = e[0] else { continue };
+                let (ph, hi, signed) = match (e[1], e[2]) {
+                    (Some((p, i)), _) => (p, i, false),
+                    (None, Some((p, i))) => (p, i, true),
+                    (None, None) => continue,
+                };
+                todo.push((pl.min(ph), if pl < ph { lo } else { hi }, lo, hi, signed, a, b));
+            }
+            todo.sort_unstable_by_key(|t| t.0);
+            for &(_, first, lo, hi, signed, a, b) in &todo {
+                let old_lo = self.func.dfg.first_result(lo);
+                let old_hi = self.func.dfg.first_result(hi);
+                let mut cur = FuncCursor::new(&mut self.func).at_inst(first);
+                cur.use_srcloc(first);
+                let (xa, xb) = if signed {
+                    (cur.ins().sextend(types::I128, a), cur.ins().sextend(types::I128, b))
+                } else {
+                    (cur.ins().uextend(types::I128, a), cur.ins().uextend(types::I128, b))
+                };
+                let wide = cur.ins().imul(xa, xb);
+                let (new_lo, new_hi) = cur.ins().isplit(wide);
+                for (inst, old, new) in [(lo, old_lo, new_lo), (hi, old_hi, new_hi)] {
+                    self.func.layout.remove_inst(inst);
+                    self.func.dfg.detach_inst_results(inst);
+                    self.func.dfg.change_to_alias(old, new);
+                }
+                any = true;
+            }
+        }
+        if any {
+            self.func.dfg.resolve_all_aliases();
+        }
     }
 
     /// PLIRON: "last-use" scheduling.
@@ -1326,15 +1967,22 @@ impl Context {
                     } => {
                         let ra = self.func.dfg.resolve_aliases(a);
                         let rb = self.func.dfg.resolve_aliases(b_arg);
+                        // PLIRON: exact offsets only. A sum that leaves `i64`
+                        // is not tracked, so the add is an ordinary use of the
+                        // address and the slot drops out below. A saturated
+                        // offset is a wrong one (`(p + K) - K` no longer comes
+                        // back to `p`), and at `i64::MAX` it passed the bounds
+                        // tests below by wrapping (fuzz seed 202817: a slice
+                        // index panic in the forwarding walk).
                         if let Some(&(ss, base_off)) = addr_map.get(&ra)
                             && !addr_map.contains_key(&rb)
                             && let Some(k) = iconst_i64(&self.func, rb)
-                        {
-                            let new_off = if op == Opcode::Iadd {
-                                base_off.saturating_add(k)
+                            && let Some(new_off) = if op == Opcode::Iadd {
+                                base_off.checked_add(k)
                             } else {
-                                base_off.saturating_sub(k)
-                            };
+                                base_off.checked_sub(k)
+                            }
+                        {
                             let res = self
                                 .func
                                 .dfg
@@ -1345,12 +1993,13 @@ impl Context {
                             && let Some(&(ss, base_off)) = addr_map.get(&rb)
                             && !addr_map.contains_key(&ra)
                             && let Some(k) = iconst_i64(&self.func, ra)
+                            && let Some(new_off) = base_off.checked_add(k)
                         {
                             let res = self
                                 .func
                                 .dfg
                                 .resolve_aliases(self.func.dfg.first_result(inst));
-                            addr_map.insert(res, (ss, base_off.saturating_add(k)));
+                            addr_map.insert(res, (ss, new_off));
                             allowed_arith.insert(inst);
                         }
                     }
@@ -1418,7 +2067,7 @@ impl Context {
                                 && res_ty.bits() <= 64
                                 && matches!(w, 1 | 2 | 4 | 8)
                                 && tot_off >= 0
-                                && tot_off + w <= slot_sz
+                                && tot_off <= slot_sz - w
                         }
                         InstructionData::Store {
                             opcode,
@@ -1449,7 +2098,7 @@ impl Context {
                                 && dty.bits() <= 64
                                 && matches!(w, 1 | 2 | 4 | 8)
                                 && tot_off >= 0
-                                && tot_off + w <= slot_sz
+                                && tot_off <= slot_sz - w
                         }
                         InstructionData::Call {
                             func_ref,
@@ -7414,11 +8063,12 @@ impl Context {
         false
     }
 
-    fn shrink_split(&mut self) {
+    fn shrink_split(&mut self, x64: bool) {
         use crate::ir::{BlockArg, InstructionData, Opcode, Value};
         use crate::cursor::{Cursor, FuncCursor};
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         crate::machinst::vcode::PLIRON_SPLIT_BLOCK.with(|c| c.set(None));
+        crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = None);
         if !*ON.get_or_init(|| std::env::var("PLIRON_SHRINKWRAP").as_deref() != Ok("0")) {
             return;
         }
@@ -7678,6 +8328,32 @@ impl Context {
                 }
             }
         }
+        // PLIRON (`PLIRON_SW_SRET=1`, opt-in, x86-64): the struct-return
+        // parameter is one more live-in when the region returns. x86-64
+        // hands the pointer back in `%rax`, and lowering read it at every
+        // `return` from the parameter's own register, so the parameter was
+        // live across the region's calls whatever this split did: it took a
+        // callee-saved register at the entry and the saves stayed there
+        // (proc_macro2's `token_stream::IntoIter::next`: five pushes and a
+        // frame on the path that only copies a token). With the copy the
+        // region's returns read `S`'s parameter (`PLIRON_SPLIT_SRET`).
+        static SW_SRET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sret = (x64
+            && *SW_SRET.get_or_init(|| std::env::var("PLIRON_SW_SRET").as_deref() == Ok("1")))
+        .then(|| {
+            let f = &self.func;
+            let i = f.signature.special_param_index(crate::ir::ArgumentPurpose::StructReturn)?;
+            let returns = region
+                .iter()
+                .any(|&b| f.layout.last_inst(b).is_some_and(|t| f.dfg.insts[t].opcode() == Opcode::Return));
+            returns.then(|| f.dfg.block_params(entry)[i])
+        })
+        .flatten();
+        if let Some(sv) = sret {
+            if !liveins.contains(&sv) {
+                liveins.push(sv);
+            }
+        }
         if dbg {
             eprintln!("shrink_split: {} live-ins into {sb}", liveins.len());
         }
@@ -7724,6 +8400,10 @@ impl Context {
                 }
             };
             map.insert(v, nv);
+        }
+        if let Some(&copy) = sret.and_then(|sv| map.get(&sv)) {
+            let blocks: crate::FxHashSet<crate::ir::Block> = region.iter().copied().collect();
+            crate::machinst::vcode::PLIRON_SPLIT_SRET.with(|c| *c.borrow_mut() = Some((copy, blocks)));
         }
         for &b in &region {
             for i in self.func.layout.block_insts(b).collect::<Vec<_>>() {
@@ -8065,10 +8745,76 @@ impl Context {
     /// ≤64), so a >64-bit scalar or >64-lane vector anywhere in the
     /// function panics the whole pass. rustc emits i128 routinely.
     pub fn egraph_safe(&self) -> bool {
-        self.func.dfg.values().all(|v| {
+        let ok = |v: crate::ir::Value| {
             let ty = self.func.dfg.value_type(v);
             (ty.is_vector() || ty.bits() <= 64) && ty.lane_count() <= 64
+        };
+        if self.func.dfg.values().all(ok) {
+            return true;
+        }
+        // PLIRON (`PLIRON_EGSAFE_LIVE`, default on for an x86-64 build since
+        // 2026-12-14, `=0` off, `=1` on anywhere): the value table keeps the
+        // results of instructions that left the layout. A function whose
+        // `i128` multiply `wide128` split into word halves still has the old
+        // `i128` values there, failed the test above, and went without any
+        // egraph step, the pipeline's and the compile path's (every caller
+        // of foldhash: hashbrown's probe loops kept duplicate `bitcast`s and
+        // constants no GVN had seen). The egraph visits block parameters and
+        // the instructions of the layout only, so only those count.
+        static LIVE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_x64_knob(&LIVE, "PLIRON_EGSAFE_LIVE") {
+            return false;
+        }
+        self.func.layout.blocks().all(|b| {
+            self.func.dfg.block_params(b).iter().all(|&v| ok(v))
+                && self.func.layout.block_insts(b).all(|i| {
+                    self.func.dfg.inst_results(i).iter().all(|&v| ok(v))
+                        && self.func.dfg.inst_values(i).all(|v| ok(self.func.dfg.resolve_aliases(v)))
+                })
         })
+    }
+
+    /// PLIRON (`PLIRON_EGSAFE_DEBUG=1`, reporting only): one `egsafe:` line on
+    /// stderr for each function the compile path's egraph skips, with its
+    /// symbol, how many wide values its layout holds and the first of them.
+    fn egsafe_debug(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("PLIRON_EGSAFE_DEBUG").is_some()) {
+            return;
+        }
+        let wide = |v: crate::ir::Value| {
+            let ty = self.func.dfg.value_type(v);
+            !((ty.is_vector() || ty.bits() <= 64) && ty.lane_count() <= 64)
+        };
+        let (mut n, mut first) = (0usize, None);
+        for b in self.func.layout.blocks() {
+            for &v in self.func.dfg.block_params(b) {
+                if wide(v) {
+                    n += 1;
+                    first.get_or_insert((v, None));
+                }
+            }
+            for i in self.func.layout.block_insts(b) {
+                for &v in self.func.dfg.inst_results(i) {
+                    if wide(v) {
+                        n += 1;
+                        first.get_or_insert((v, Some(self.func.dfg.insts[i].opcode())));
+                    }
+                }
+            }
+        }
+        let what = match first {
+            Some((v, Some(op))) => std::format!("{v}: {} = {op}", self.func.dfg.value_type(v)),
+            Some((v, None)) => std::format!("{v}: {} block parameter", self.func.dfg.value_type(v)),
+            None => "none (only values outside the layout)".into(),
+        };
+        crate::PLIRON_FN_NAME.with(|name| {
+            std::eprintln!(
+                "egsafe: {} insts {} wide {n} first {what}",
+                name.borrow(),
+                self.func.dfg.num_insts()
+            );
+        });
     }
 
     /// Run optimizations via the egraph infrastructure.

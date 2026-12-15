@@ -9,7 +9,7 @@
 # --only runs only the comma-listed test names:
 #   nostd std unwind asm unroll licm loadpre pairfuse zext128 shani atomic128 edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
-#   sroa spills slotpromlt byvalhome inlinecm inlinelean inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
+#   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
@@ -606,6 +606,33 @@ t_inlinecm() {
       $out/inlinecm$exe > $out/inlinecm.out
   PLIRON_INLINE_MODEL=0 rustc $BE --edition 2021 -O -C codegen-units=1 tests/inlinecm/main.rs -o $out/inlinecm_l$exe &&
       $out/inlinecm_l$exe | diff --strip-trailing-cr - $out/inlinecm.out
+}
+
+t_closurehint() {
+  # PLIRON_CLOSURE_HINT (default on, =0 off): a closure carries the inline
+  # hint rustc_codegen_llvm gives it. A blend stage written as tiny-skia
+  # 0.11 writes them calls one 16-lane closure per colour channel; the
+  # closure is far over the limit of a function without a hint, so without
+  # it three of a stage's four calls stay (`reject (score)`).
+  local f
+  for f in on off; do
+    rm -f $out/closurehint_$f.rem.*
+    (
+      [ $f = off ] && export PLIRON_CLOSURE_HINT=0
+      PLIRON_REMARKS=$out/closurehint_$f.rem \
+        rustc $BE --edition 2021 -O -C codegen-units=1 tests/closurehint/main.rs -o $out/closurehint_$f$exe
+    ) && $out/closurehint_$f$exe | diff --strip-trailing-cr - tests/closurehint/expected.out || return 1
+  done
+  # Remarks name only refusals: a stage's calls of its own closure (`_RNCNv`).
+  cnt_reject() {
+    awk -F '\t' '$1 == "inline" && index($2, "11source_over") && $3 ~ /^_RNCNv/ && index($3, "11source_over") && $4 ~ /reject \(score\)/ { n++ } END { print n+0 }' $out/closurehint_$1.rem.*
+  }
+  local n_on n_off
+  n_on=$(cnt_reject on); n_off=$(cnt_reject off)
+  if [ "$n_on" -ne 0 ] || [ "$n_off" -eq 0 ]; then
+    echo "closurehint: source_over closure calls kept on/off=$n_on/$n_off (want 0/>0)" >&2
+    return 1
+  fi
 }
 
 t_inlinelean() {
@@ -2533,6 +2560,7 @@ want tailrec && t_tailrec
 want sroa && t_sroa
 want inlinecm && t_inlinecm
 want inlinelean && t_inlinelean
+want closurehint && t_closurehint
 want inlinev8cap && t_inlinev8cap
 want inlineonce4 && t_inlineonce4
 want maskelimloop && t_maskelimloop

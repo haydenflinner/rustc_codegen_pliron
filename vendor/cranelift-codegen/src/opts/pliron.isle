@@ -98,6 +98,27 @@
       (if-let true (pliron_fmul1_on))
       (subsume x))
 
+;;;; PLIRON (`PLIRON_MASKZX`, default on for an x86-64 build since 2026-12-14,
+;; `=0` off, `=1` on anywhere): the mask of a 128-bit vector has at
+;; most sixteen lanes, so `vhigh_bits.i32` of it has no bit above 15 and
+;; narrowing it to `i16` loses nothing. stdarch's `_mm_movemask_epi8`
+;; returns `i32` and hashbrown keeps the group mask as `u16`: every probe
+;; widened it again (`pmovmskb; movzwl`) or tested it at 16 bits.
+(decl pure pliron_maskzx_on () bool)
+(extern constructor pliron_maskzx_on pliron_maskzx_on)
+(rule (simplify (uextend $I32 (ireduce $I16 m @ (vhigh_bits $I32 (value_type (ty_vec128 _))))))
+      (if-let true (pliron_maskzx_on))
+      (subsume m))
+(rule (simplify (uextend $I64 (ireduce $I16 m @ (vhigh_bits $I32 (value_type (ty_vec128 _))))))
+      (if-let true (pliron_maskzx_on))
+      (uextend $I64 m))
+(rule (simplify (eq $I16 (ireduce $I16 m @ (vhigh_bits $I32 (value_type (ty_vec128 _)))) (iconst_u $I16 k)))
+      (if-let true (pliron_maskzx_on))
+      (eq $I32 m (iconst_u $I32 k)))
+(rule (simplify (ne $I16 (ireduce $I16 m @ (vhigh_bits $I32 (value_type (ty_vec128 _)))) (iconst_u $I16 k)))
+      (if-let true (pliron_maskzx_on))
+      (ne $I32 m (iconst_u $I32 k)))
+
 ;;;; PLIRON (`PLIRON_MINCMP`, default on since 2026-11-22, `=0` off): a value clamped to `y` is never
 ;; above it, and `y` never below it — the negations of upstream's
 ;; `ule (umin x y) y` rules. lol_html's `Bytes::slice` clamps a range to the
