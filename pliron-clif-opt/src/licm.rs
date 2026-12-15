@@ -580,7 +580,8 @@ fn hoists_inner(
 ) -> bool {
     let dbg = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::licm", tracing::Level::DEBUG)
-        && matches!(func.dfg.insts[i], InstructionData::Load { .. });
+        && (matches!(func.dfg.insts[i], InstructionData::Load { .. })
+            || pliron_cfg::env_is("PLIRON_LICM_DBG", "1"));
     if dbg && let Some(&reg) = scoped.get(&i) {
         if pliron_cfg::tracing_on() {
             tracing::debug!(target: "pliron::licm", "licm? {}: scoped region {reg:?} breg={:?}",
@@ -592,7 +593,14 @@ fn hoists_inner(
     if !func.dfg.inst_args(i).iter().all(|&a| inv(func, a)) {
         if dbg {
             if pliron_cfg::tracing_on() {
-                tracing::debug!(target: "pliron::licm", "licm? {}: arg not invariant", func.dfg.display_inst(i))
+                for &a in func.dfg.inst_args(i) {
+                    if !inv(func, a) {
+                        let r = loadfwd::psrc(ps, na, func, a);
+                        tracing::debug!(target: "pliron::licm", "licm? {}: arg {a} (resolves {r}) not invariant def={:?} pb={pb:?}",
+                            func.dfg.display_inst(i),
+                            func.dfg.value_def(r))
+                    }
+                }
             };
         }
         return false;
@@ -1010,13 +1018,31 @@ fn run_loop(
         }
         return 0;
     }
+    // When the entry edge's pred ends in a non-`jump` terminator, hoists
+    // land in a fresh split-edge block before `ph_inst` instead of before
+    // `pinst`. Values already moved there dominate the insertion point but
+    // not `pinst`, so `inv` must accept them or dependent hoists (an iadd
+    // whose const left, then the load using it) can never follow.
+    let phb: std::cell::Cell<Option<Block>> = std::cell::Cell::new(None);
+    // `PLIRON_LICM_PHB=1`: accept defs already hoisted into the split-edge
+    // preheader `phb` this run — without it `inv` tests only against
+    // `pinst`, which a value placed after it cannot dominate, so dependent
+    // hoists (remat'd `iadd` → its `load` use) stall in the loop.
+    let phb_on = pliron_cfg::env_is("PLIRON_LICM_PHB", "1");
     let inv = |func: &Function, v: Value| {
         // A loop-carried param that merely forwards a preheader value is
         // that value (`param_src`) — `partition`'s pivot is the case that
         // matters: the pointer is constant even though the SSA name isn't.
         let v = loadfwd::psrc(ps, na, func, v);
-        if body.contains(&def_block(func, v).unwrap_or(h)) {
+        let db = def_block(func, v);
+        if body.contains(&db.unwrap_or(h)) {
             return false;
+        }
+        if phb_on
+            && let Some(pb) = phb.get()
+            && db == Some(pb)
+        {
+            return true;
         }
         match func.dfg.value_def(v) {
             ValueDef::Result(i, _) => dt.try_dominates(i, pinst, &func.layout),
@@ -1078,6 +1104,7 @@ fn run_loop(
                 break;
             };
             ph_inst = func.layout.last_inst(nb);
+            phb.set(Some(nb));
         }
         if debug {
             if pliron_cfg::tracing_on() {
@@ -1265,6 +1292,7 @@ fn run_loop(
                             continue;
                         };
                         ph_inst = func.layout.last_inst(nb);
+                        phb.set(Some(nb));
                     }
                     // `inv` judged operands by their `psrc` resolution: a
                     // loop param every edge fills with the same preheader

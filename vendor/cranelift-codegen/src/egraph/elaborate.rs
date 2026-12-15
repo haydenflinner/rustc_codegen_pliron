@@ -199,6 +199,44 @@ pub(crate) fn elab_keep_c2_on() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_C2").as_deref() == Ok("1"))
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_LD`, opt-in): a `readonly can_move notrap`
+/// load of i8/i16 keeps the hoist the pipeline gave it even when its
+/// address operand is used inside the loop. Such a load is pure over
+/// immutable memory, so the only per-iteration saving from sinking it is
+/// the register that would hold its result; regalloc cannot
+/// rematerialize a load, so under pressure it pays a reload per use —
+/// the same cost the unhoisted load pays today. The i8/i16 bound keeps
+/// the trade to flag-like loads: they test as a fused `testb/cmpw` on a
+/// stack slot, while a wider kept value's live-across-loop range spills
+/// *other* registers instead (PikeVM `search_imp` kept `v2+8` i64 and
+/// paid +90 in-loop instructions for it). LLVM materializes the same
+/// invariant flags in dedicated stack bytes and tests them per
+/// iteration.
+pub(crate) fn elab_keep_ld_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_LD").as_deref() == Ok("1"))
+}
+
+/// Whether `inst` is a `readonly can_move notrap` i8/i16 load
+/// `PLIRON_ELABKEEP_LD` keeps hoisted.
+pub(crate) fn keep_ld_inst(func: &Function, inst: Inst) -> bool {
+    elab_keep_ld_on()
+        && match func.dfg.insts[inst] {
+            crate::ir::InstructionData::Load {
+                opcode: crate::ir::Opcode::Load,
+                flags,
+                ..
+            } => {
+                let f = func.dfg.mem_flags[flags];
+                f.readonly()
+                    && f.notrap()
+                    && f.can_move()
+                    && func.dfg.value_type(func.dfg.first_result(inst)).bits() <= 16
+            }
+            _ => false,
+        }
+}
+
 /// Materialization cost of an `iconst` in aarch64 instructions (0 for a
 /// non-constant): one for the movz/movn single-slice forms and logical
 /// immediates, otherwise the movz/movn + movk chain length. Mirrors the
@@ -614,6 +652,7 @@ impl<'a> Elaborator<'a> {
         wide: Option<Value>,
         keep_const: bool,
         keep_sym: bool,
+        keep_ld: bool,
     ) -> Option<LoopStackEntry> {
         static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dbg = *DBG.get_or_init(|| std::env::var_os("PLIRON_ELABKEEP_DEBUG").is_some());
@@ -687,7 +726,7 @@ impl<'a> Elaborator<'a> {
                     && loop_insts.get(&l).copied().unwrap_or(0) > sym_lim)
                 || args.iter().any(|a| loop_analysis.is_in_loop(a.in_block, l))
                 || match wide {
-                    _ if keep_const || keep_sym => {
+                    _ if keep_const || keep_sym || keep_ld => {
                         // PLIRON_ELABKEEP_C2: a constant whose
                         // materialization is two or more instructions is
                         // not a free remat — uses inside the loop do not
@@ -697,6 +736,10 @@ impl<'a> Elaborator<'a> {
                         // symbol/tls/func materialization neither — it has
                         // no operands the rule could measure, and its
                         // per-iteration cost is a load, not an ALU op.
+                        // PLIRON_ELABKEEP_LD: a `readonly can_move`
+                        // load — regalloc cannot rematerialize it, so
+                        // sinking only trades the result register for
+                        // per-iteration reloads.
                         false
                     }
                     // A wide constant keeps its hoist only where the
@@ -1462,6 +1505,7 @@ impl<'a> Elaborator<'a> {
                         wide_const(self.func, inst).then(|| self.func.dfg.first_result(inst)),
                         elab_keep_c2_on() && const_cost(self.func, inst) >= 2,
                         keep_sym_inst(self.func, inst),
+                        keep_ld_inst(self.func, inst),
                     ) {
                         Some(e) => {
                             self.stats.elaborate_licm_hoist += 1;

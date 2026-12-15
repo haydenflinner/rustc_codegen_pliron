@@ -4730,3 +4730,24 @@ entries and is not in this bug class.
     is byte-identical to the opt-in `PLIRON_SW_SRET=1` build, and with
     all three `=0` to the build before #184. Gate on the flipped tree: the
     five failures of the plain tree and no other.
+
+## `PLIRON_ELABKEEP_LD` (opt-in `=1`): `readonly can_move` i8/i16 loads keep their hoist (2026-12-15)
+
+`src/egraph/elaborate.rs` (`elab_keep_ld_on`, `keep_ld_inst`, a `keep_ld`
+argument to `keep_out_of_loop`): a `readonly can_move notrap` `load`
+whose result is i8 or i16 keeps the out-of-loop position the pipeline
+gave it even when its address operand has other uses inside the loop —
+the operand-use veto that `ELABKEEP` applies to rematerializable pure
+insts. Regalloc cannot rematerialize a load, so sinking it under the
+veto trades a hoisted flag for a per-iteration reload; a kept i8 result
+spills to one stack byte and tests in the loop as a fused `testb
+slot(%rsp)` — the same shape LLVM gives invariant flags (regex-automata
+PikeVM `search_imp`'s per-position `input.get_earliest()` check: three
+instructions — reload the `input` pointer, `testb 0x28(%reg)`, branch —
+become LLVM's two). The i8/i16 bound is the trade: a wider kept value's
+live-across-loop range spills *other* registers — the same function kept
+a `v2+8` i64 field and paid +90 in-loop instructions for it. Linux
+appbench exact instructions vs LLVM (min of 3-5): regex_search 1.0334x
+unchanged (the flag shape fixed, net neutral — the saved reload is spent
+on pressure elsewhere), the other fixed-count workloads unchanged,
+8/8 results equal to LLVM's.

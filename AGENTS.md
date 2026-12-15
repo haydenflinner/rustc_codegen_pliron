@@ -1788,6 +1788,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   sibcall, halfclob, neonpair, regionsplit pass).
 - `PLIRON_ELABLOOPS=2` (opt-in) — `=1`'s egraph loop hoisting, but
   cheap invariants stay inside loops that contain a call.
+- `PLIRON_LICM_PHB=1` (opt-in) — `inv` accepts defs already hoisted into
+  this run's own split-edge preheader, so dependent hoists (remat'd
+  `iadd` → its `load` use) can follow on a loop whose entry edge is not
+  a plain `jump`. `PLIRON_LICM_DBG=1` (observability) — `licm?` tracing
+  for non-load insts, logging which operand fails `inv`.
+- `PLIRON_ELABKEEP_LD=1` (opt-in; vendored Cranelift) — a
+  `readonly can_move notrap` i8/i16 load keeps the hoist the pipeline
+  gave it even when its address operand has other in-loop uses: the flag
+  shape LLVM gives invariant bytes (`testb slot(%rsp)` per iteration).
+  Wider loads stay sunk — a kept i64's live-across-loop range spills
+  hotter registers (PikeVM `search_imp`: v2+40 flag now hoists and reads
+  as LLVM's two-instruction test; net instructions vs LLVM unchanged).
 - `PLIRON_HOT_LAYOUT=1` — type-layout table in each object for the
   hot-reload loader's layout guard; `PLIRON_HOT_REACH=1` — thunks mark
   their function entered (tests on save, `examples/hot-test.sh`);
