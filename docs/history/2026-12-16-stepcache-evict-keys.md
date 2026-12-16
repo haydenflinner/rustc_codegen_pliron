@@ -95,10 +95,13 @@ built release with the backend, `-Ccodegen-units=1`, one shared
   dependency compile reused across project boundaries, no shared
   state but the cache dir. That is the context-free
   cross-compilation reuse the Krabby posts describe, working today.
-- The 6 misses are the big table-heavy functions (`unicode5class`,
-  the large translators — `*pipeline*` rows of 400–680ms each);
-  root cause not yet isolated (follow-up: they carry large/reloc'd
-  data or value-label content the keys still can't survive).
+- The 6 misses are exactly the `main`-crate glue — `main`,
+  `lang_start` monomorphized over it, the backtrace shim, the
+  call_once vtable shim — mangled with the user crate's own name
+  (`5proja`/`5projb`): inherently project-specific, correctly
+  missing. **Every shareable function hit: all 437 regex-syntax
+  functions reused cross-project.** Verified by key-row diff: the
+  only cross-project key differences are the main-glue symbols.
 - Cache cost: 144MiB for the two-project dep graph — bounded now by
   `PLIRON_STEPCACHE_MB`.
 
