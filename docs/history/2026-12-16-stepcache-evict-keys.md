@@ -136,6 +136,39 @@ cost is now a measured +34% target, not a suspicion. Caveat: the
 1-CGU pin is not the default config; multi-CGU parallelism changes
 cold numbers, less so warm ones.
 
+## Warm-build anatomy (where the 14.1s actually goes)
+
+Per-phase trace aggregation on the 100%-hit warm build (2866
+functions, syn+regex-syntax graph; CPU-time aggregates, wall 14.6s
+with ~2x cargo process parallelism):
+
+| phase | CPU | what |
+|---|---|---|
+| `*iropt*` | **10.26s** | pliron-IR opt pipeline — *uncached entirely* |
+| `*pipeline*` | 7.43s | CLIF-opt stage — **all hit-path cost** (key+lookup+deserialize+remap, 2.6ms/fn) |
+| `*compile*` | 4.97s | vcode emit+regalloc — uncached |
+| `*phaseB*`+`*phaseA*`+`*pA-lower*` | 9.15s | lowering stages — uncached |
+
+Strategic read: the stepcache covers one slice of the backend, and
+even there the hit path costs as much as emission. The two big
+uncached items are the IR-level pipeline (`*iropt*`, no caching at
+all) and lowering+emission. End-to-end parity cannot come from this
+cache architecture alone — it comes from pass throughput (the CMP
+axis: alloc-churn, shape gates, inliner cost) with caching as a
+multiplier where hit cost is small relative to the pass work saved.
+The hit-path cost itself (key hashing of large input stencils +
+output deserialization, 2.6ms/function) is the first target if the
+cache line continues: cheaper keys (structural hashing once at
+construction rather than rehashing the stencil per lookup) and/or
+whole-object caching above the emission boundary.
+
+What this wave still delivers, independent of that verdict: bounded
+cache size (hygiene — the feature was a disk bomb), cross-edit key
+stability (0/2002 → 2001/2002 on the atomic-edit case — without it
+the cache was useless in the edit-compile loop), validated
+cross-project reuse (99.8% at syn scale), and the measurement
+harness + anatomy above.
+
 Known wart found: `PLIRON_TRACE_FILE` is a recorded env read, so
 compiles that differ only in trace-file path (or toggling it) cannot
 share variants — pure observability knobs shouldn't key. Same class
