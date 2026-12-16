@@ -121,6 +121,21 @@ smaller than the hit rate because the residual is rustc frontend +
 proc-macro host compilation + link — work outside the backend,
 exactly Krabby's large-projects point.
 
+## End-to-end reality check (the Krabby large-projects point)
+
+Same machine, same dep graph (syn full + regex-syntax, release):
+stock LLVM cold (default parallel CGUs) **10.5s**; pliron cold
+1-CGU no cache 16.9s; pliron cold priming 22.6s (+34% prime cost —
+hashing+serialization+disk); pliron warm **100%-hit** cache 14.1s.
+Read: even a perfect cache does not beat stock LLVM cold end-to-end
+at this scale — the residual (rustc frontend, lowering, emission,
+link, replay IO) exceeds LLVM's whole pipeline. The cache is a
+multiplier on compile-time work, not a substitute for backend
+throughput; the CMP-axis campaign stays primary, and prime/store
+cost is now a measured +34% target, not a suspicion. Caveat: the
+1-CGU pin is not the default config; multi-CGU parallelism changes
+cold numbers, less so warm ones.
+
 Known wart found: `PLIRON_TRACE_FILE` is a recorded env read, so
 compiles that differ only in trace-file path (or toggling it) cannot
 share variants — pure observability knobs shouldn't key. Same class
