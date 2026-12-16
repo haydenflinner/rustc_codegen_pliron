@@ -83,6 +83,38 @@ duplicate per edit.
 `PLIRON_CACHE_KEYDBG`/`curdbg`/`uendbg` rows are measurement-only,
 excluded from read-recording like the other cache knobs.
 
+## Cross-project validation (the Krabby scenario proper)
+
+Two independent cargo projects (`proja`/`projb` in different
+directories, separate target dirs) both depending on `regex-syntax`,
+built release with the backend, `-Ccodegen-units=1`, one shared
+`PLIRON_CACHE_DIR`:
+
+- proja prime: 12.3s, 443/443 misses (cold).
+- projb build: **5.5s, 437 hits / 6 misses** — 98.6% of the shared
+  dependency compile reused across project boundaries, no shared
+  state but the cache dir. That is the context-free
+  cross-compilation reuse the Krabby posts describe, working today.
+- The 6 misses are the big table-heavy functions (`unicode5class`,
+  the large translators — `*pipeline*` rows of 400–680ms each);
+  root cause not yet isolated (follow-up: they carry large/reloc'd
+  data or value-label content the keys still can't survive).
+- Cache cost: 144MiB for the two-project dep graph — bounded now by
+  `PLIRON_STEPCACHE_MB`.
+
+Multi-CGU memcache validation (leaf-2000, `-Ccodegen-units=4`): warm
+2001/2001 hits byte-identical; atomic edit 2001 hits + 1 miss,
+byte-identical against a cold recompile. The positional remap is on
+the default-on memcache path too (strictly more correct than the old
+verbatim-index reuse, which across CGUs could only hit when module
+numbering happened to align).
+
+Known wart found: `PLIRON_TRACE_FILE` is a recorded env read, so
+compiles that differ only in trace-file path (or toggling it) cannot
+share variants — pure observability knobs shouldn't key. Same class
+as the already-excluded cache knobs; the exclusion wants care
+(`tracing_on()` has behavioral tentacles) — documented, not fixed.
+
 ## Not done / next
 
 - `-g` debuginfo still bypasses most of the tier (base_srcloc
