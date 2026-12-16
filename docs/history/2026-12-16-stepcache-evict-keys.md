@@ -112,6 +112,15 @@ the default-on memcache path too (strictly more correct than the old
 verbatim-index reuse, which across CGUs could only hit when module
 numbering happened to align).
 
+Scale validation on `syn` (features=full, real heavyweight graph —
+syn+quote+proc-macro2+unicode-ident, ~2400 cached functions): projA
+prime 26.1s / 2328 cold misses, projB cross-project **2429 hits /
+6 misses = 99.8% hit rate**, 13.8s. Hit rate holds at scale; the
+misses are again the main-crate glue. Wall-time ratio (26→14s) is
+smaller than the hit rate because the residual is rustc frontend +
+proc-macro host compilation + link — work outside the backend,
+exactly Krabby's large-projects point.
+
 Known wart found: `PLIRON_TRACE_FILE` is a recorded env read, so
 compiles that differ only in trace-file path (or toggling it) cannot
 share variants — pure observability knobs shouldn't key. Same class
