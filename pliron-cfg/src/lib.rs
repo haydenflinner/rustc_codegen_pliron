@@ -1608,7 +1608,12 @@ fn record(k: &str, v: Option<&str>) {
     // or profiling flags rather than to the work performed.
     if matches!(
         k,
-        "PLIRON_STEPCACHE" | "PLIRON_CACHE_DIR" | "PLIRON_CACHE_LOG" | "PLIRON_MCPROF"
+        "PLIRON_STEPCACHE"
+            | "PLIRON_STEPCACHE_MB"
+            | "PLIRON_CACHE_KEYDBG"
+            | "PLIRON_CACHE_DIR"
+            | "PLIRON_CACHE_LOG"
+            | "PLIRON_MCPROF"
     ) {
         return;
     }

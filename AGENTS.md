@@ -834,7 +834,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`KNOB_TARGETS` in `src/lib.rs`).
 - `PLIRON_STEPCACHE=1` (opt-in) — content-addressed on-disk per-step
   cache (`~/.cache/pliron-steps`); keyed on pass sources, vendored
-  Cranelift and Cargo.lock, so edits cold-miss.
+  Cranelift and Cargo.lock, so edits cold-miss. Size-bounded by
+  `PLIRON_STEPCACHE_MB` (default 2048, `0` uncapped): soft-cap LRU by
+  file mtime, hits refresh; `harness/stepcache_probe.py` exercises it.
 - `PLIRON_MEMCACHE` (default on; `=0` off) — in-process whole-pipeline
   cache sharing optimization results across CGU-duplicate functions
   (xcgu copies, shared generics). Symbol-normalized keys, `FuncId`

@@ -1,0 +1,96 @@
+# 2026-12-16 stepcache: LRU eviction + cross-edit key stability
+
+Two `PLIRON_STEPCACHE` disk-tier pieces, motivated by the Krabby
+query-system posts (context-free, cross-compilation KV cache — the
+disk tier's unrealized design center). Measured and verified on
+Windows (`desktop-e1abthn`), leaf-N generated crates,
+`-O -Ccodegen-units=1`, `harness/stepcache_probe.py` (new, in-repo).
+
+## Baseline health at 41e7e033
+
+The disk tier still worked after two weeks of merges: leaf-2000
+prime all-miss, identical recompile 2001/2001 pipe hits
+byte-identical, comment edits hit everything. One regression-class
+bug found (below).
+
+## Eviction (`PLIRON_STEPCACHE_MB`, default 2048, 0=uncapped)
+
+Before: the cache grew without bound (131–190MB/crate measured in
+the 12-03 work). Now: LRU eviction by file mtime across both trees,
+hits touching their file (pipe hit touches the pipe file; step-file
+loads touch once per use — pipe-hit functions never read their step
+files, so step files of fully-cached functions age out first, the
+correct ordering). Scan runs at most once per process on the first
+store, synchronously (rustc processes are short-lived; a detached
+thread would die mid-scan), rate-limited across processes by the
+`.evictscan` marker (one scan/minute for a whole cargo build).
+Correctness needs no coordination: every IO failure already degrades
+to a miss, so a deleted file is just a future miss.
+
+Verified (leaf-300, 10MiB cap, 10 distinct-content rounds):
+sizes 4.0, 7.8, 11.6 then plateau at ~11.7MiB for the remaining
+rounds, evict rows firing each round; warm recompile after the
+rounds still hit 301/301 — LRU+touch preserves the hot working set
+under a cap smaller than cumulative writes.
+
+## Cross-edit key stability: the namespace!=0 renumbering bug
+
+Measured at HEAD: a single edit that made `probe()` do an atomic
+load invalidated **every pipe key in the module** — 0 hits / 2002
+misses, versus 2001/2001 hits for pure-arithmetic and comment edits.
+`PLIRON_CACHE_KEYDBG=1` (new instrumentation: per-component key rows,
+plus `curdbg`/`uendbg` decomposition) isolated it:
+
+- `fnh` unmoved, `cur` moved for all 61/61 functions including
+  pure-arithmetic leaf functions with no references of their own.
+- Decomposed: `stencil`/`srcloc`/`derived` stable, **`uen` moved**.
+- Entry level: every function carries a namespace-1 (data object)
+  reference, keyed `raw:1:4` before the edit, `raw:1:9` after — the
+  edit inserted data objects into the module's numbering, shifting
+  every index, and `UKey::Raw` keyed the raw module-local index.
+  These objects are compiler-generated (`$unwind$N`-style, often
+  carrying relocations), so they are not in `const_tables` and even
+  their *symbols* are positionally numbered — neither index nor
+  symbol is edit-stable.
+
+Fix, two parts:
+
+1. **Keying**: namespace!=0 entries with `const_tables` bytes key by
+   content (`UKey::Data`) — covers the folding-observable case
+   (`memcmpk`/`bytescan`/`constload` read only `const_tables`).
+   Entries without known content key as `UKey::Opaque(namespace)` —
+   namespace alone. Passes cannot observe anything about an opaque
+   object beyond reference identity, and identity is structural:
+   two references compare equal iff they share a table position,
+   which the positional entry sequence already preserves. The old
+   `fn_inputs` `const_tables` loop dropped as redundant (cur now
+   pins the same bytes positionally).
+2. **Remap**: namespace!=0 entries rebind *positionally* on replay —
+   the consumer's own same-position table entry, exactly what an
+   uncached compile of this input would reference. (Producer and
+   consumer are the same logical function; insertion order is
+   deterministic, and the pipe key pins the per-position content
+   sequence.) Refuses the hit on table-length mismatch. This replaces
+   verbatim index reuse, which only worked when numbering didn't
+   shift — i.e. never across the edits that matter.
+
+Result: the atomic-load edit went 0/2002 hits to **2001/2002 hits**
+(only the edited function misses), with cached-vs-uncached object
+output byte-identical under renumbered remap. Cache footprint for
+the probe workload roughly halved (27.7 vs 55.3MB) — keys no longer
+duplicate per edit.
+
+`PLIRON_CACHE_KEYDBG`/`curdbg`/`uendbg` rows are measurement-only,
+excluded from read-recording like the other cache knobs.
+
+## Not done / next
+
+- `-g` debuginfo still bypasses most of the tier (base_srcloc
+  position dependence) — the dev-profile obstacle from the 12-03
+  list stands.
+- Prime cost (+30% CPU measured 12-03) — the hash/serde/write cost
+  of a cold cache; matters for one-shot builds, not for the
+  dev-loop/warm-cross-build case this work targets.
+- Step-level hit rows are not logged (pipe-hit/miss only); the
+  partial-invalidation fallback is invisible in the probe counts.
+- Emission-artifact caching (A5) untouched.

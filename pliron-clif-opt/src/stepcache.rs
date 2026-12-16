@@ -32,6 +32,14 @@
 //! variants (last-writer-wins per file); that costs hit rate, never
 //! correctness, because every variant is a real output for its
 //! recorded `(ran, reads)` pair.
+//!
+//! Size is bounded by `PLIRON_STEPCACHE_MB` (default 2048, `0` =
+//! uncapped): LRU eviction by file mtime across both trees combined,
+//! hits touching their file. Eviction is a scan-and-delete with no
+//! coordination — a deleted file is just a future miss — rate-limited
+//! across processes by the `.evictscan` marker and run at most once
+//! per process on the first store, synchronously. The cap is
+//! soft: a compile may overshoot it until the next scan.
 
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
@@ -431,14 +439,32 @@ fn uen_remaps<'x>(
     // the same disambiguator — the comparison is exact either way, and
     // canonicalization is injective (namecanon.rs), so a canonical
     // match identifies exactly one real symbol.
+    // The positional remap needs the input's table aligned with the
+    // producer's. Same logical function inserts its references in the
+    // same order, so a length mismatch means this hit is not for this
+    // input — refuse it.
+    let input = &p.clctx.func.params;
+    if input.user_named_funcs().len() != params.user_named_funcs().len() {
+        log("uen-fail-inputlen");
+        return None;
+    }
     let canon = crate::namecanon::Canon::of(p.fname);
     params
         .user_named_funcs()
         .iter()
         .zip(names)
-        .map(|((uref, n), sym)| {
+        .zip(input.user_named_funcs().values())
+        .map(|(((uref, n), sym), cn)| {
             if n.namespace != 0 {
-                return Some((uref, n.clone()));
+                // Positional rebind: the consumer's own same-position
+                // entry — exactly the object an uncached compile of
+                // this input would reference. Content equality per
+                // position is pinned by the pipe key (`uen_key` hashes
+                // the bytes of every content-known namespace!=0 entry),
+                // so the rebinding is semantics-transparent; unlike the
+                // raw indices, positions survive module renumbering
+                // across edits.
+                return Some((uref, cn.clone()));
             }
             let sym = sym.as_ref()?;
             let (&idx, _) = p
@@ -467,6 +493,23 @@ fn uen_remaps<'x>(
 enum UKey<'x> {
     Sym(std::borrow::Cow<'x, str>),
     Raw(u32, u32),
+    /// Namespace!=0 with known content (`const_tables`): keyed by the
+    /// bytes, so the key survives module-local index shifts across
+    /// edits. Identity questions can't arise for the hit's output —
+    /// the remap rebinds positionally to the consumer's own entries.
+    Data(u32, &'x [u8]),
+    /// Namespace!=0 without known content: keyed by namespace alone.
+    /// Passes cannot observe anything about an opaque data object
+    /// beyond reference identity (only `memcmpk`/`bytescan` read data,
+    /// and they go through `const_tables` — the `Data` arm), and
+    /// reference identity is structural: two references compare equal
+    /// iff they share a table position, which the positional sequence
+    /// preserves. The object itself is whatever the consumer's input
+    /// names at that position — the remap rebinds to it. Keying the
+    /// raw module-local index instead made every key in the module
+    /// move when an unrelated edit renumbered the data objects
+    /// (measured 2026-12-16: one atomic-load edit, 0/2002 hits).
+    Opaque(u32),
 }
 
 fn uen_key<'x>(
@@ -474,13 +517,17 @@ fn uen_key<'x>(
     p: &'x Pipe,
     canon: &'x crate::namecanon::Canon,
 ) -> UKey<'x> {
-    if n.namespace == 0
-        && let Some(sym) = p.uen_syms.get(&n.index)
-    {
-        UKey::Sym(canon.apply(sym))
-    } else {
-        UKey::Raw(n.namespace, n.index)
+    if n.namespace == 0 {
+        if let Some(sym) = p.uen_syms.get(&n.index) {
+            return UKey::Sym(canon.apply(sym));
+        }
+    } else if n.namespace != 0 {
+        if let Some(bytes) = p.const_tables.get(&n.index) {
+            return UKey::Data(n.namespace, bytes);
+        }
+        return UKey::Opaque(n.namespace);
     }
+    UKey::Raw(n.namespace, n.index)
 }
 
 fn dir() -> Option<&'static Path> {
@@ -562,7 +609,51 @@ fn state_hash(p: &Pipe) -> [u8; 32] {
         uen_key(name, p, &canon).hash(&mut h);
     }
     seq_hash(&mut h, p.derived.iter().map(|(a, b)| (a, *b)));
-    h.0.finalize().into()
+    let r = h.0.finalize().into();
+    if crate::config::env_is("PLIRON_CACHE_KEYDBG", "1") {
+        let mut hs = Sha(sha2::Sha256::new());
+        p.clctx.func.stencil.hash(&mut hs);
+        let sh: [u8; 32] = hs.0.finalize().into();
+        let mut hu = Sha(sha2::Sha256::new());
+        let mut urows = Vec::new();
+        for name in params.user_named_funcs().values() {
+            let k = uen_key(name, p, &canon);
+            urows.push(format!(
+                "u{}:{}={}",
+                name.namespace,
+                name.index,
+                match &k {
+                    UKey::Sym(s) => format!("sym:{}", &s[..s.len().min(60)]),
+                    UKey::Raw(ns, i) => format!("raw:{ns}:{i}"),
+                    UKey::Data(ns, b) => format!("data:{ns}:{}", b.len()),
+                    UKey::Opaque(ns) => format!("opaque:{ns}"),
+                }
+            ));
+            k.hash(&mut hu);
+        }
+        if !urows.is_empty() {
+            log(&format!("uendbg {} [{}]", p.fname, urows.join(" ")));
+        }
+        let uh: [u8; 32] = hu.0.finalize().into();
+        let mut hd = Sha(sha2::Sha256::new());
+        seq_hash(&mut hd, p.derived.iter().map(|(a, b)| (a, *b)));
+        let dh: [u8; 32] = hd.0.finalize().into();
+        let hx = |b: &[u8; 32]| {
+            b.iter()
+                .take(8)
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        log(&format!(
+            "curdbg {} stencil={} srcloc={:?} uen={} derived={}",
+            p.fname,
+            hx(&sh),
+            params.base_srcloc(),
+            hx(&uh),
+            hx(&dh)
+        ));
+    }
+    r
 }
 
 /// The previous step's output hash is this step's input hash; the
@@ -712,22 +803,11 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // one (uncached output would diverge either way).
     p.target.hash(&mut h);
     (p.simd, p.cmp64, p.has_eh, p.dump, p.verify_full, p.unopt).hash(&mut h);
-    // Data-object bytes a step can fold from (`memcmpk`/`bytescan`/
-    // `constload` read `const_tables` through namespace-1 references).
-    // The index alone is module-local numbering: across an edit the
-    // same index can hold different bytes, so the bytes must key too —
-    // a hit replaying a fold of the old initializer is a silent
-    // miscompile. Only entries the function can name are observable:
-    // folding needs the reference, and the reference is in `params`.
-    // (PrimaryMap iteration order is stable, like `state_hash`.)
-    for n in p.clctx.func.params.user_named_funcs().values() {
-        if n.namespace != 0
-            && let Some(bytes) = p.const_tables.get(&n.index)
-        {
-            (n.namespace, n.index, bytes.len()).hash(&mut h);
-            h.0.update(bytes);
-        }
-    }
+    // Data-object bytes a step can fold from are pinned in `cur_hash`
+    // instead: `uen_key` content-keys every namespace!=0 reference that
+    // has `const_tables` bytes, positionally. (Pinned there 2026-12-16:
+    // keying them here *by index* made every key in the module move when
+    // an unrelated edit shifted data-object numbering.)
     let r = h.0.finalize().into();
     an.fnh = Some(r);
     r
@@ -737,6 +817,109 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
 fn file_path(kind: &str, k: &[u8; 32]) -> Option<PathBuf> {
     let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
     Some(dir()?.join(kind).join(&hex[..2]).join(format!("{hex}.bin")))
+}
+
+// ---------------------------------------------------------------------
+// Eviction (`PLIRON_STEPCACHE_MB`, default 2048, `0` = uncapped): the
+// disk cache is LRU by file mtime — hits touch their file — and capped
+// across both trees combined. Eviction needs no coordination with
+// readers or writers: every IO/serde failure already degrades to a
+// miss, so a deleted file is simply a future miss, and a concurrent
+// evictor can never break correctness. The scan runs at most once per
+// process (triggered by the first store) and is rate-limited across
+// processes by the `.evictscan` marker — a cargo build invokes rustc
+// per crate, and one synchronous scan a minute is plenty for a soft
+// cap.
+
+fn evict_cap() -> usize {
+    static CAP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        config()
+            .get("PLIRON_STEPCACHE_MB")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2048)
+            << 20
+    });
+    *CAP
+}
+
+/// Best-effort mtime refresh — the LRU input eviction reads. Failure
+/// (locking, permissions) is fine: the file merely ages.
+fn touch(p: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+fn walk_files(d: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+    let Ok(rd) = std::fs::read_dir(d) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk_files(&p, out);
+        } else if let Ok(m) = e.metadata() {
+            out.push((
+                p,
+                m.len(),
+                m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            ));
+        }
+    }
+}
+
+fn evict_scan() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let cap = evict_cap();
+        if cap == 0 {
+            return;
+        }
+        let Some(root) = dir() else {
+            return;
+        };
+        let marker = root.join(".evictscan");
+        if let Ok(m) = std::fs::metadata(&marker)
+            && let Ok(mt) = m.modified()
+            && mt.elapsed().map(|e| e.as_secs() < 60).unwrap_or(false)
+        {
+            return;
+        }
+        // Synchronous: rustc processes are short-lived, so a detached
+        // thread would die with the process mid-scan and eviction would
+        // never complete in a real cargo build. The cost is bounded by
+        // the cross-process rate limit — one scan a minute no matter
+        // how many rustc invocations the build spawns.
+        let mut files = Vec::new();
+        walk_files(&root.join("pipe"), &mut files);
+        walk_files(&root.join("step"), &mut files);
+        let total: u64 = files.iter().map(|f| f.1).sum();
+        if total <= cap as u64 {
+            let _ = std::fs::write(&marker, b"");
+            return;
+        }
+        files.sort_by_key(|f| f.2);
+        // Evict to 80% of the cap — hysteresis, so a workload at
+        // the boundary doesn't scan-delete-scan every minute.
+        let target = cap as u64 * 4 / 5;
+        let (mut remaining, mut evicted) = (total, 0usize);
+        for (p, sz, _) in &files {
+            if remaining <= target {
+                break;
+            }
+            if std::fs::remove_file(p).is_ok() {
+                remaining -= sz;
+                evicted += 1;
+            }
+        }
+        log(&format!(
+            "evict {evicted} files, {}MB -> {}MB (cap {}MB)",
+            total >> 20,
+            remaining >> 20,
+            cap >> 20
+        ));
+        let _ = std::fs::write(&marker, b"");
+    });
 }
 
 fn load<T: for<'de> Deserialize<'de>>(p: &PathBuf) -> Vec<T> {
@@ -756,6 +939,9 @@ fn store<T: Serialize>(path: &PathBuf, variants: &[T]) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
+    // Writes are the growth events — the first one per process arms the
+    // (rate-limited, backgrounded) eviction scan.
+    evict_scan();
 }
 
 // r[impl par.cache.read-set]
@@ -795,10 +981,26 @@ fn apply_func(
 fn pipe_key(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     let mut h = Sha(sha2::Sha256::new());
     env!("PLIRON_BUILD_ID").hash(&mut h);
-    fn_inputs(p, an).hash(&mut h);
-    cur_hash(p, an).hash(&mut h);
+    let fnh = fn_inputs(p, an);
+    let cur = cur_hash(p, an);
+    fnh.hash(&mut h);
+    cur.hash(&mut h);
     config().pipeline.hash(&mut h);
-    h.0.finalize().into()
+    let key = h.0.finalize().into();
+    // `PLIRON_CACHE_KEYDBG=1` (measurement-only): per-component key
+    // rows, so a surprise invalidation diffs to the component that
+    // moved instead of being guessed at.
+    if crate::config::env_is("PLIRON_CACHE_KEYDBG", "1") {
+        let hx = |b: &[u8; 32]| b.iter().take(8).map(|x| format!("{x:02x}")).collect::<String>();
+        log(&format!(
+            "keydbg {} fnh={} cur={} key={}",
+            p.fname,
+            hx(&fnh),
+            hx(&cur),
+            hx(&key)
+        ));
+    }
+    key
 }
 
 pub enum PipeLookup {
@@ -980,6 +1182,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
                     && pipe_apply(p, &vs, &ran)
                 {
                     mem_fill(k, &t, vs);
+                    touch(&path);
                     log("pipe-hit");
                     return PipeLookup::Hit;
                 }
@@ -996,6 +1199,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         && let Ok(vs) = postcard::from_bytes::<Vec<PipeVariant>>(&bytes)
         && pipe_apply(p, &vs, &ran)
     {
+        touch(&path);
         log("pipe-hit");
         return PipeLookup::Hit;
     }
@@ -1087,6 +1291,10 @@ pub fn pipeline_store(
 fn stepfile<'x>(an: &'x mut Analysis) -> Option<&'x mut Vec<StepEntry>> {
     if an.stepfile.is_none() {
         let path = file_path("step", &an.pk?)?;
+        // Read = in use this compile. (A pipe hit never reaches here,
+        // so step files of pipe-hit functions age out first — correct
+        // LRU for the dominant warm-compile case.)
+        touch(&path);
         an.stepfile = Some(load(&path));
     }
     an.stepfile.as_mut()
