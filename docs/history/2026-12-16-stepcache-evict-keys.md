@@ -175,6 +175,37 @@ share variants — pure observability knobs shouldn't key. Same class
 as the already-excluded cache knobs; the exclusion wants care
 (`tracing_on()` has behavioral tentacles) — documented, not fixed.
 
+## KNOWN SHARP EDGE: cross-shape hits crash emission (unresolved)
+
+Measured 2026-12-16 late: entries written by a **1-CGU** compile,
+read by a **multi-CGU** compile of the same crate graph, hit fine
+(245 hits fire) and then **panic in emission** —
+`cranelift-object backend.rs:782`: `data_objects[id].unwrap()` on a
+module-level DataId the consumer module never declared. Repro:
+prime with `-Ccodegen-units=1`, then build the same graph with
+default CGUs against the same `PLIRON_CACHE_DIR` (xcross.py in the
+session log). The reverse-direction and within-shape cases are
+clean: multi-CGU prime → multi-CGU warm is 3740/3740 hits, no
+crash, 10.2s wall (vs 20.8s prime — at parity with stock LLVM's
+10.5s cold end-to-end); 1-CGU → 1-CGU is the validated case all
+day. Within one multi-CGU build, cross-crate sharing across
+differently-partitioned crates also works.
+
+Not root-caused yet. Eliminated: input-side positional alignment
+(uendbg rows show position-wise key agreement across shapes for
+shared functions — the hits are structurally correct as far as the
+input tables describe). Suspicion points at emission-time module
+entity binding: something the replayed output references is not
+declared in the consumer module — candidates are xcgu stub copies
+(`FnJob::stub`, tableless prebuilt bodies) interacting with the
+remap, or partition-dependent import declaration sets that input
+lowering does not recreate on the hit path. **Until resolved, use
+the disk tier at a fixed codegen-units count** — the validated
+configuration. A correct-conservative guard (keying module shape)
+was considered and rejected as unroot-caused; the mechanism may be
+within-reach-of-memcache too, and that tier is default-on — the
+diagnosis matters beyond the disk tier.
+
 ## Not done / next
 
 - `-g` debuginfo: measured — the tier is bypassed *entirely*
