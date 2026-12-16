@@ -212,6 +212,27 @@ positional rebind interacting with something shape-dependent in how
 consumer modules bind data objects (import declaration discovery),
 not at the keying. Memcache on/off does not change the crash
 (cross-process hits are disk-tier by construction).
+Structural facts established the same night: cranelift-module
+requires user-name indices to *be* module entity ids
+(`DataId::from_name`/`FuncId::from_name` convert `User{ns,index}`
+directly, no indirection), and inside the function every user-name
+use indirects through the `user_named_funcs` dedup table
+(`ExternalName::User(UserExternalNameRef)` in ext funcs, global
+values, everywhere), so `reset_user_func_name` covers all uses and
+the positional rebind is total. Analysis says the rebind cannot
+dangle: hit keys pin per-position namespaces and content of the
+input table, output tables are input tables plus appends
+(PrimaryMap has no deletion; rewrite-in-place does not shift
+positions), and the length guard refuses appended outputs. One of
+those premises must be false in practice — the next step is
+empirical: log per-position namespace/index mismatches in
+`uen_remaps` (`PLIRON_CACHE_KEYDBG`) and capture which table
+entries the crashing CGU's replayed functions carry versus what
+its own lowering produced. A soundness hardening worth landing
+with the fix regardless: refuse the hit unless each output
+position's namespace agrees with the consumer input entry at the
+same position (the rebind currently trusts positional alignment
+without checking).
 **Until resolved, use
 the disk tier at a fixed codegen-units count** — the validated
 configuration. A correct-conservative guard (keying module shape)
