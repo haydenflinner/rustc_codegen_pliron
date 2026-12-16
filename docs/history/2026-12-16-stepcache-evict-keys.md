@@ -120,9 +120,14 @@ as the already-excluded cache knobs; the exclusion wants care
 
 ## Not done / next
 
-- `-g` debuginfo still bypasses most of the tier (base_srcloc
-  position dependence) — the dev-profile obstacle from the 12-03
-  list stands.
+- `-g` debuginfo: measured — the tier is bypassed *entirely*
+  (zero lookups, not even misses). The gate is the correctness
+  guard in `pipeline.rs`: `values_labels` name the CGU's variable
+  pieces and keys don't cover them, so a hit would replay another
+  function's labels. Fixing means keying/replaying labels
+  (per-value content, same remap class as uen) — the top
+  dev-loop-value follow-up, since dev profiles compile with
+  debuginfo by default.
 - Prime cost (+30% CPU measured 12-03) — the hash/serde/write cost
   of a cold cache; matters for one-shot builds, not for the
   dev-loop/warm-cross-build case this work targets.
