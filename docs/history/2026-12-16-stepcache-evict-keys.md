@@ -199,7 +199,20 @@ entity binding: something the replayed output references is not
 declared in the consumer module — candidates are xcgu stub copies
 (`FnJob::stub`, tableless prebuilt bodies) interacting with the
 remap, or partition-dependent import declaration sets that input
-lowering does not recreate on the hit path. **Until resolved, use
+lowering does not recreate on the hit path. Further eliminations (same night): passes never create module data
+objects — `const_tables` is read-only for `memcmpk`/`bytescan`/
+`constload`, so pipeline-materialized references are not the
+mechanism; output tables are append-only prefixes of input tables,
+and the input-vs-output length guard already refuses hits where the
+pipeline appended references (positions therefore can't dangle
+through table growth). Emission is byte-identical work hit-vs-miss,
+so the crash must come from reference *content* the replay installs
+differently than an uncached compile — pointing back at the
+positional rebind interacting with something shape-dependent in how
+consumer modules bind data objects (import declaration discovery),
+not at the keying. Memcache on/off does not change the crash
+(cross-process hits are disk-tier by construction).
+**Until resolved, use
 the disk tier at a fixed codegen-units count** — the validated
 configuration. A correct-conservative guard (keying module shape)
 was considered and rejected as unroot-caused; the mechanism may be
