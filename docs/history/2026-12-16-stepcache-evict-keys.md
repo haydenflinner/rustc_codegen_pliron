@@ -134,3 +134,15 @@ as the already-excluded cache knobs; the exclusion wants care
 - Step-level hit rows are not logged (pipe-hit/miss only); the
   partial-invalidation fallback is invisible in the probe counts.
 - Emission-artifact caching (A5) untouched.
+
+## CGU scheduling (the other Krabby item — analysis, no change)
+
+Checked whether the CGU pool needs demand-driven prioritization of
+the Krabby kind. It is already demand-aware at the granularity where
+cross-CGU dependencies exist: workers pull whatever job unblocks
+their own module's output, and the one cross-CGU edge (xfacts
+publish/adopt) is ordinal-ordered by construction. The remaining
+scheduling latency is crate-graph level — Cargo's serialization of
+rustc invocations — which is outside the backend's reach and exactly
+Krabby's integrated-cargo point. Conclusion: nothing to grab here;
+the cache is the exploitable item, which is what this wave did.
