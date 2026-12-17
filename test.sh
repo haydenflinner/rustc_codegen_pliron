@@ -1078,6 +1078,44 @@ t_xcgulink() {
   PLIRON_XCGU_MONOMIN=0 rustc $BE --edition 2021 -O -C codegen-units=8 tests/xcgulink/main.rs --extern dep="$d/libdep.rlib" -o "$d/xcgulink$exe" && "$d/xcgulink$exe"
 }
 
+t_cacheident() {
+  # Byte-identity oracle for the stepcache disk pipe tier under multi-CGU
+  # shared-generic instantiation — the shape of the 2026-12 grow_amortized
+  # corruption: same mono item instantiated in several CGUs, cross-
+  # instantiation cache hits replaying one instantiation's product into
+  # another's context. Compiles a crate whose every function drives the
+  # shared Vec growth paths at -Ccodegen-units=8, uncached vs pipe-disk-
+  # cached, and compares every .rcgu.o member byte-for-byte. Two reps:
+  # cross-CGU producer ordering is parallel, so a race is intermittent.
+  local gen=$out/cacheident-gen.rs i
+  : > $gen
+  for i in $(seq 0 599); do
+    printf '#[inline(never)]\npub fn f%04d(x: u64) -> u64 {\n    let mut v: Vec<u64> = Vec::new();\n    for k in 0..(x %% 7 + 3) { v.push(x ^ %du64.wrapping_add(k)); }\n    let mut w: Vec<u8> = Vec::new();\n    for k in 0..(x %% 5 + 2) { w.push((x as u8).wrapping_add(k as u8)); }\n    v.iter().sum::<u64>() + w.len() as u64\n}\n' "$i" "$((i * 2654435761 % 4294967296))" >> $gen
+  done
+  printf 'pub fn total(x: u64) -> u64 { let mut s = 0u64; ' >> $gen
+  for i in $(seq 0 599); do printf 's = s.wrapping_add(f%04d(x)); ' "$i" >> $gen; done
+  printf 's }\n' >> $gen
+  local cguflags="-Ccodegen-units=8"
+  mkdir -p $out/cid-ref $out/cid-t1 $out/cid-t2
+  PLIRON_STEPCACHE=0 PLIRON_MEMCACHE=0 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-ref/out.rlib 2>/dev/null || return 1
+  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t1/out.rlib 2>/dev/null || return 1
+  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache2 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t2/out.rlib 2>/dev/null || return 1
+  [[ -x "$llvmar" ]] || { echo "cacheident: no llvm-ar" >&2; return 1; }
+  local d ndiff=0 ncmp=0 b outabs
+  outabs=$(cd $out && pwd)
+  for d in ref t1 t2; do
+    mkdir -p $out/cid-x-$d && (cd $out/cid-x-$d && rm -f *.rcgu.o && "$llvmar" x $outabs/cid-$d/out.rlib 2>/dev/null) || return 1
+  done
+  for rep in t1 t2; do
+    for f in $out/cid-x-$rep/*.rcgu.o; do
+      b=$(basename $f); ncmp=$((ncmp+1))
+      cmp -s "$f" "$out/cid-x-ref/$b" || { ndiff=$((ndiff+1)); echo "cacheident: DIFF $rep/$b" >&2; }
+    done
+  done
+  [[ "$ncmp" -gt 0 ]] || { echo "cacheident: no rcgu objects compared" >&2; return 1; }
+  [[ "$ndiff" -eq 0 ]] || { echo "cacheident: $ndiff/$ncmp cached objects differ from uncached" >&2; return 1; }
+}
+
 t_repart() {
   # PLIRON_REPART (default `affinity`, plus greedy `1`): backend-owned root
   # assignment must actually move roots, internalize reunited private roots
@@ -2600,6 +2638,7 @@ want retattr && t_retattr
 want willret && t_willret
 want constcopy && t_constcopy
 want smallmem && t_smallmem
+want cacheident && t_cacheident
 want memfastcmp && t_memfastcmp
 want shift128k && t_shift128k
 want immsynth && t_immsynth
