@@ -71,6 +71,10 @@ block30:
 
 #[test]
 fn chain_becomes_tree_and_agrees() {
+    unsafe {
+        std::env::set_var("PLIRON_EQTREE_TABLE", "1");
+        std::env::set_var("PLIRON_EQTREE_WIDE", "1");
+    }
     let before = cranelift_reader::parse_functions(SRC).unwrap().remove(0);
     let mut after = before.clone();
     let n = pliron_clif_opt::eqtree::run(&mut after);
@@ -155,6 +159,10 @@ block30:
 
 #[test]
 fn chain_value_used_outside_its_block_stays_verified() {
+    unsafe {
+        std::env::set_var("PLIRON_EQTREE_TABLE", "1");
+        std::env::set_var("PLIRON_EQTREE_WIDE", "1");
+    }
     let before = cranelift_reader::parse_functions(ESCAPE).unwrap().remove(0);
     let mut after = before.clone();
     pliron_clif_opt::eqtree::run(&mut after);
@@ -166,4 +174,148 @@ fn chain_value_used_outside_its_block_stays_verified() {
     if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
         panic!("{m}\n---- after\n{}", after.display());
     }
+}
+
+/// `PLIRON_EQTREE_WIDE`: a compare chain whose compare blocks are
+/// separated by param-carrying single-`jump` forwarders, mixing a range
+/// arm (`ule 32`) with `eq` points in and out of the dense window —
+/// how rustc MIR's guard-block `switchInt`s arrive (toml's escape
+/// dispatch). Expects `br_table [0, 32]` plus a residual `== 92` /
+/// `== 127` chain, verified and agreeing on every `i8`.
+const WIDE: &str = "function %f(i8) -> i32 {
+block0(v0: i8):
+    v10 = iconst.i8 9
+    v11 = icmp eq v0, v10
+    brif v11, block20, block1(v0)
+block1(v30: i8):
+    v60 = iconst.i8 5
+    jump block2(v30, v60)
+block2(v31: i8, v61: i8):
+    v12 = iconst.i8 32
+    v13 = icmp ule v31, v12
+    brif v13, block21, block3(v31, v61)
+block3(v32: i8, v62: i8):
+    jump block4(v32, v62)
+block4(v33: i8, v63: i8):
+    v14 = iconst.i8 92
+    v15 = icmp eq v33, v14
+    brif v15, block22, block5(v33, v63)
+block5(v34: i8, v64: i8):
+    v16 = iconst.i8 127
+    v17 = icmp eq v34, v16
+    brif v17, block23, block30(v34, v64)
+block20:
+    v40 = iconst.i32 20
+    return v40
+block21:
+    v41 = iconst.i32 21
+    return v41
+block22:
+    v42 = iconst.i32 22
+    return v42
+block23:
+    v43 = iconst.i32 23
+    return v43
+block30(v50: i8, v51: i8):
+    v52 = uextend.i32 v51
+    return v52
+}";
+
+#[test]
+fn wide_chain_becomes_table_and_agrees() {
+    use cranelift_codegen::ir::Opcode;
+    unsafe {
+        std::env::set_var("PLIRON_EQTREE_TABLE", "1");
+        std::env::set_var("PLIRON_EQTREE_WIDE", "1");
+    }
+    let before = cranelift_reader::parse_functions(WIDE).unwrap().remove(0);
+    let mut after = before.clone();
+    let n = pliron_clif_opt::eqtree::run(&mut after);
+    assert_eq!(n, 1, "{}", after.display());
+    let tables = after
+        .layout
+        .blocks()
+        .flat_map(|b| after.layout.block_insts(b))
+        .filter(|&i| after.dfg.insts[i].opcode() == Opcode::BrTable)
+        .count();
+    assert_eq!(tables, 1, "no br_table\n{}", after.display());
+    let flags =
+        cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verify_function(&after, &flags)
+        .unwrap_or_else(|e| panic!("{e}\n{}", after.display()));
+    let cfg = Config { trials: 3000, ..Config::default() };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("{m}\n---- after\n{}", after.display());
+    }
+}
+
+/// A chain whose hit target is itself a compare on `x` is a search
+/// tree, not a flat switch: the table's dispatch cost would land on top
+/// of the tests those values still run (serde_json's `deserialize_any`
+/// `uge 102 → [uge 116 → …]`). The wide plan must not fire.
+const BST: &str = "function %f(i8) -> i32 {
+block0(v0: i8):
+    v10 = iconst.i8 100
+    v11 = icmp uge v0, v10
+    brif v11, block10, block1
+block1:
+    v20 = iconst.i8 1
+    v21 = icmp eq v0, v20
+    brif v21, block20, block2
+block2:
+    v22 = iconst.i8 2
+    v23 = icmp eq v0, v22
+    brif v23, block21, block3
+block3:
+    v24 = iconst.i8 3
+    v25 = icmp eq v0, v24
+    brif v25, block22, block4
+block4:
+    v26 = iconst.i8 4
+    v27 = icmp eq v0, v26
+    brif v27, block23, block30
+block10:
+    v30 = iconst.i8 120
+    v31 = icmp eq v0, v30
+    brif v31, block24, block30
+block20:
+    v40 = iconst.i32 20
+    return v40
+block21:
+    v41 = iconst.i32 21
+    return v41
+block22:
+    v42 = iconst.i32 22
+    return v42
+block23:
+    v43 = iconst.i32 23
+    return v43
+block24:
+    v44 = iconst.i32 24
+    return v44
+block30:
+    v50 = iconst.i32 30
+    return v50
+}";
+
+#[test]
+fn search_tree_hit_keeps_the_chain() {
+    use cranelift_codegen::ir::Opcode;
+    unsafe {
+        std::env::set_var("PLIRON_EQTREE_TABLE", "1");
+        std::env::set_var("PLIRON_EQTREE_WIDE", "1");
+    }
+    let mut after = cranelift_reader::parse_functions(BST).unwrap().remove(0);
+    pliron_clif_opt::eqtree::run(&mut after);
+    let tables = after
+        .layout
+        .blocks()
+        .flat_map(|b| after.layout.block_insts(b))
+        .filter(|&i| after.dfg.insts[i].opcode() == Opcode::BrTable)
+        .count();
+    assert_eq!(tables, 0, "br_table on a search tree\n{}", after.display());
+    let flags =
+        cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    cranelift_codegen::verify_function(&after, &flags)
+        .unwrap_or_else(|e| panic!("{e}\n{}", after.display()));
 }
