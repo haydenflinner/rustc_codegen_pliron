@@ -464,7 +464,29 @@ fn uen_remaps<'x>(
                 // so the rebinding is semantics-transparent; unlike the
                 // raw indices, positions survive module renumbering
                 // across edits.
+                // Diagnostic (2026-12-16, cross-shape crash hunt): the
+                // rebind is only sound if the consumer input entry at
+                // this position is also a non-zero-namespace reference —
+                // installing a namespace-0 function index where the
+                // replayed code expects a data object resolves to a
+                // wild `DataId` at emission. Log the mismatch shape;
+                // refusing the hit is the soundness-conservative action
+                // either way.
+                if cn.namespace == 0 {
+                    log(&format!(
+                        "uen-fail-ns out=ns{}:{} in=ns0:{}",
+                        n.namespace, n.index, cn.index
+                    ));
+                    return None;
+                }
                 return Some((uref, cn.clone()));
+            }
+            if cn.namespace != 0 {
+                log(&format!(
+                    "uen-fail-ns out=ns0:{} in=ns{}:{}",
+                    n.index, cn.namespace, cn.index
+                ));
+                return None;
             }
             let sym = sym.as_ref()?;
             let (&idx, _) = p

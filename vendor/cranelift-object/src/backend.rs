@@ -779,6 +779,18 @@ impl ObjectModule {
                     self.functions[id].unwrap().0
                 } else {
                     let id = DataId::from_name(name);
+                    // PLIRON-DIAGNOSTIC (2026-12-16, uncommitted): report the
+                    // wild index in the stepcache cross-shape crash hunt.
+                    if self.data_objects[id].is_none() {
+                        panic!(
+                            "wild data ref {:?} ns{}",
+                            id,
+                            match name {
+                                ModuleRelocTarget::User { namespace, .. } => *namespace,
+                                _ => 999,
+                            },
+                        );
+                    }
                     self.data_objects[id].unwrap().0
                 }
             }
