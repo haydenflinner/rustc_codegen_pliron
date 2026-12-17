@@ -180,6 +180,11 @@ pub static HK_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub static HK_HASHBYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HK_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HK_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pre-lookup setup timings: work `run_pipeline`/`run_steps` does
+/// before the cache lookup — paid on hits as well as misses.
+pub static HK_INSTREGION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_SCOPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_ENTRYKILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Add `t0`'s elapsed ns to `ctr` when profiling is on. Cheap no-op
 /// otherwise — the Option is None and the branch predicts.
@@ -1288,6 +1293,7 @@ pub fn run_pipeline(p: &mut Pipe) {
     clifpeep::set_bigoff(p.target.is_aarch64() && !pliron_cfg::env_is("PLIRON_BIGOFF", "0"));
     // `PLIRON_LIVEREGION=0` falls back to the lowering-time block regions.
     if !p.block_region.is_empty() && crate::pass_enabled("PLIRON_LIVEREGION") {
+        let t0 = hk_t0();
         let func = &p.clctx.func;
         let mut m = FxHashMap::default();
         for b in func.layout.blocks() {
@@ -1298,12 +1304,16 @@ pub fn run_pipeline(p: &mut Pipe) {
             }
         }
         p.inst_region = m;
+        hk_add(&HK_INSTREGION, t0);
     }
     // `PLIRON_SCOPED_NOALIAS=1`: the inlined callees' `noalias` params and
     // their regions as lowered, for loadfwd (`loadfwd::ScopedNa`). Taken
     // here because later `scoped_na` members are carried facts, not params.
     let _scoped = loadfwd::scoped_enabled().then(|| {
-        loadfwd::scoped_enter(loadfwd::scoped_seed(&p.clctx.func, p.noalias, p.scoped_na, p.block_region))
+        let t0 = hk_t0();
+        let r = loadfwd::scoped_enter(loadfwd::scoped_seed(&p.clctx.func, p.noalias, p.scoped_na, p.block_region));
+        hk_add(&HK_SCOPED, t0);
+        r
     });
     match crate::diffcheck::mode_for(p.fname) {
         None => {
@@ -1656,7 +1666,9 @@ fn lt_probe(p: &Pipe, step: &str) {
 /// execute.
 fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
     if env_is("PLIRON_SLOTMERGE_MARK", "1") && env_is("PLIRON_SM_MARKFLOW", "1") && !env_is("PLIRON_SM_EDGEKILL", "0") {
+        let t0 = hk_t0();
         p.edge_kills = slotmerge::entry_kills(&p.clctx.func, p.lifetimes);
+        hk_add(&HK_ENTRYKILLS, t0);
         // Every slot dies as `_Unwind_Resume` takes the unwind out of this
         // frame: MIR emits no StorageDead on cleanup paths, so without this
         // every slot that can unwind stays live into the shared resume

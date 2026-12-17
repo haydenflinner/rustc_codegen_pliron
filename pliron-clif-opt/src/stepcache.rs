@@ -1546,4 +1546,11 @@ pub(crate) fn mcprof_line() {
         g(&HK_HASHBYTES),
         g(&HK_WRITES),
     );
+    eprintln!(
+        "mcprof-pre {} instregion={}ms scoped={}ms entrykills={}ms",
+        std::process::id(),
+        g(&crate::pipeline::HK_INSTREGION) / 1_000_000,
+        g(&crate::pipeline::HK_SCOPED) / 1_000_000,
+        g(&crate::pipeline::HK_ENTRYKILLS) / 1_000_000,
+    );
 }
