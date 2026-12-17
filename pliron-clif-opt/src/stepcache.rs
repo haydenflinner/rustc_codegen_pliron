@@ -56,7 +56,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::config::{config, reads_begin, reads_take};
-use crate::pipeline::{Analysis, Pipe, Stats, Step};
+use crate::pipeline::{Analysis, Pipe, Stats, Step, HK_HASHBYTES, HK_WRITES};
 
 #[derive(Serialize, Deserialize)]
 struct Variant {
@@ -591,6 +591,14 @@ impl Hasher for Sha {
         unreachable!("Sha256Hasher doesn't support finish!")
     }
     fn write(&mut self, bytes: &[u8]) {
+        // Counting gated on PLIRON_MCPROF through a once-read latch —
+        // the hit path can't afford a config lookup per write.
+        static PROF: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| crate::config::env_is("PLIRON_MCPROF", "1"));
+        if *PROF {
+            HK_HASHBYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            HK_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.0.update(bytes);
     }
 }
@@ -1482,7 +1490,7 @@ pub fn flush(an: &mut Analysis) {
     if crate::config::env_is("PLIRON_MCPROF", "1") {
         let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
-            "mcprof lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms",
+            "mcprof lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms hashbytes={} writes={}",
             g(&crate::pipeline::MC_LOOKUP_T) / 1_000_000,
             g(&crate::pipeline::MC_STORE_T) / 1_000_000,
             pliron_cfg::RECORD_COUNT.load(std::sync::atomic::Ordering::Relaxed),
@@ -1492,6 +1500,8 @@ pub fn flush(an: &mut Analysis) {
             g(&crate::pipeline::HK_READ) / 1_000_000,
             g(&crate::pipeline::HK_DECODE) / 1_000_000,
             g(&crate::pipeline::HK_APPLY) / 1_000_000,
+            g(&HK_HASHBYTES),
+            g(&HK_WRITES),
         );
         for (k, n) in pliron_cfg::record_keys_top().into_iter().take(12) {
             eprintln!("  {n:>8}x {k}");

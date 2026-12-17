@@ -177,6 +177,8 @@ pub static HK_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub static HK_DECODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HK_APPLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HK_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_HASHBYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static HK_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Add `t0`'s elapsed ns to `ctr` when profiling is on. Cheap no-op
