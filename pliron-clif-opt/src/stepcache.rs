@@ -1506,7 +1506,8 @@ pub fn flush(an: &mut Analysis) {
 pub(crate) fn mcprof_line() {
     let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "mcprof lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms hashbytes={} writes={}",
+        "mcprof {} lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms hashbytes={} writes={}",
+        std::process::id(),
         g(&crate::pipeline::MC_LOOKUP_T) / 1_000_000,
         g(&crate::pipeline::MC_STORE_T) / 1_000_000,
         pliron_cfg::RECORD_COUNT.load(std::sync::atomic::Ordering::Relaxed),
