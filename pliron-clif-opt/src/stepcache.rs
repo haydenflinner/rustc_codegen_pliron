@@ -1423,8 +1423,14 @@ fn stepfile<'x>(an: &'x mut Analysis) -> Option<&'x mut Vec<StepEntry>> {
 }
 
 /// Try to replay a cached step result. Returns the step's `k` on a hit.
+fn step_entries_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| config().is("PLIRON_STEPENTRIES", "1"));
+    *ON
+}
+
 pub fn lookup(p: &mut Pipe, s: &Step, an: &mut Analysis) -> Option<usize> {
-    if !enabled() {
+    if !enabled() || !step_entries_on() {
         return None;
     }
     let cur = cur_hash(p, an);
@@ -1463,7 +1469,7 @@ pub fn lookup(p: &mut Pipe, s: &Step, an: &mut Analysis) -> Option<usize> {
 /// Run the step for real, recording its env reads and appending the
 /// variant to the in-memory step file (written back by `flush`).
 pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
-    if !enabled() {
+    if !enabled() || !step_entries_on() {
         return (s.run)(p, an);
     }
     let in_hash = cur_hash(p, an);
