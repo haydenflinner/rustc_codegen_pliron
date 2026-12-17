@@ -1543,7 +1543,7 @@ fn dbgfn_hash(what: &str, fname: &str, func: &(FunctionStencil, FunctionParamete
     let bytes = postcard::to_allocvec(func).unwrap_or_default();
     let h = sha2::Sha256::digest(&bytes);
     let hx: String = h.iter().take(8).map(|x| format!("{x:02x}")).collect();
-    log(&format!("dbgfncache {what} {fname} bytes={} sha={hx}", bytes.len()));
+    pliron_cfg::trace(&format!("dbgfncache-{what} bytes={} sha={hx}", bytes.len()), 0.0, fname);
 }
 
 /// The one-line cumulative MCPROF report — printed by flush on the
