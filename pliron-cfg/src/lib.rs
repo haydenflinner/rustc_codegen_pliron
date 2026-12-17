@@ -1804,6 +1804,19 @@ pub fn footprint_mib() -> u64 {
             return buf[2 + 7] >> 20;
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                    {
+                        return kb >> 10;
+                    }
+                }
+            }
+        }
+    }
     0
 }
 
@@ -1814,9 +1827,18 @@ pub fn mark(label: &str) {
     use std::io::Write;
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3;
-    // `PLIRON_MEM_MARK=1`: the process's current memory footprint too.
+    // `PLIRON_MEM_MARK=1`: the process's current memory footprint too,
+    // and (jemalloc hosts) `stats.allocated` — live malloc bytes, which
+    // unlike RSS ignores decay lag.
     let line = if env_set("PLIRON_MEM_MARK") {
-        format!("mark {} {t:.3} {label} mem={}MiB\n", std::process::id(), footprint_mib())
+        let live = jearena::allocated_bytes()
+            .map(|b| format!(" live={}MiB", b >> 20))
+            .unwrap_or_default();
+        format!(
+            "mark {} {t:.3} {label} mem={}MiB{live}\n",
+            std::process::id(),
+            footprint_mib()
+        )
     } else {
         format!("mark {} {t:.3} {label}\n", std::process::id())
     };

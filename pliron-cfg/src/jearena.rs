@@ -188,3 +188,63 @@ pub fn thread_arena() -> Option<u32> {
     };
     (r == 0).then_some(ind)
 }
+
+/// Total *live* malloc'd bytes — jemalloc `stats.allocated`, or glibc
+/// `mallinfo2().uordblks` when there's no jemalloc (nix rustc). Unlike
+/// RSS this ignores free-list/decay lag. `None` when neither exists.
+pub fn allocated_bytes() -> Option<u64> {
+    if let Some(v) = je_allocated() {
+        return Some(v);
+    }
+    mallinfo2_uordblks()
+}
+
+fn je_allocated() -> Option<u64> {
+    let ctl = mallctl()?;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `epoch` read+write bumps the stats epoch so `stats.*`
+    // reads below see current counters.
+    let mut e: u64 = 0;
+    unsafe {
+        ctl(
+            c"epoch".as_ptr(),
+            (&raw mut e).cast(),
+            &mut len,
+            (&raw mut e).cast(),
+            len,
+        )
+    };
+    let mut v: u64 = 0;
+    let r = unsafe {
+        ctl(
+            c"stats.allocated".as_ptr(),
+            (&raw mut v).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (r == 0).then_some(v)
+}
+
+#[cfg(target_os = "linux")]
+fn mallinfo2_uordblks() -> Option<u64> {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    type Mallinfo2 = unsafe extern "C" fn() -> [u64; 10];
+    static F: OnceLock<Option<Mallinfo2>> = OnceLock::new();
+    (*F.get_or_init(|| {
+        let p = unsafe { dlsym(std::ptr::null_mut(), c"mallinfo2".as_ptr()) };
+        // SAFETY: mallinfo2 returns a struct of ten size_t fields —
+        // layout-compatible with [u64; 10] on LP64.
+        (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Mallinfo2>(p) })
+    }))
+    // uordblks is field 7: total allocated space.
+    .map(|f| unsafe { f() }[7])
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mallinfo2_uordblks() -> Option<u64> {
+    None
+}
