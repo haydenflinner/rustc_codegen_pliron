@@ -1547,9 +1547,10 @@ fn dbgfn_hash(what: &str, fname: &str, func: &(FunctionStencil, FunctionParamete
     };
     let sb = postcard::to_allocvec(&func.0).unwrap_or_default();
     let pb = postcard::to_allocvec(&func.1).unwrap_or_default();
+    let hex: String = pb.iter().map(|x| format!("{x:02x}")).collect();
     pliron_cfg::trace(
         &format!(
-            "dbgfncache-{what} stencil={}/{} params={}/{}",
+            "dbgfncache-{what} stencil={}/{} params={}/{} hex={hex}",
             sb.len(),
             h(&sb),
             pb.len(),
