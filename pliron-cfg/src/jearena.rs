@@ -62,6 +62,13 @@ fn arenas() -> &'static [u32] {
             return Vec::new();
         }
         let Some(ctl) = mallctl() else {
+            // Hosts whose jemalloc is statically linked with hidden
+            // symbols (nix rustc) can't be arena-bound: the flag silently
+            // did nothing until now — surface it once through tracing.
+            tracing::warn!(
+                target: "pliron::mem",
+                "PLIRON_JEARENA on but no mallctl symbol — backend arenas inert on this host"
+            );
             return Vec::new();
         };
         let n = crate::env_get("PLIRON_JEARENA_N")
@@ -191,12 +198,19 @@ pub fn thread_arena() -> Option<u32> {
 
 /// Total *live* malloc'd bytes — jemalloc `stats.allocated`, or glibc
 /// `mallinfo2().uordblks` when there's no jemalloc (nix rustc). Unlike
-/// RSS this ignores free-list/decay lag. `None` when neither exists.
+/// RSS this ignores free-list/decay lag. `None` when neither exists —
+/// which includes hosts whose jemalloc is statically linked with hidden
+/// symbols (nix rustc): `mallinfo2` then reports ~0 because almost no
+/// allocation goes through glibc malloc, and a tiny uordblks is the
+/// signature of "not the allocator in use", not of a small live set.
 pub fn allocated_bytes() -> Option<u64> {
     if let Some(v) = je_allocated() {
         return Some(v);
     }
-    mallinfo2_uordblks()
+    let v = mallinfo2_uordblks()?;
+    // glibc fallback sanity floor: a compiler process's real uordblks is
+    // never under 16 MiB, so treat that as "glibc malloc is unused".
+    (v >= 16 << 20).then_some(v)
 }
 
 fn je_allocated() -> Option<u64> {
