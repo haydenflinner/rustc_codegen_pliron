@@ -1197,6 +1197,19 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         .iter()
         .map(|s| s.name)
         .collect();
+    // `PLIRON_CACHE_NOHIT` (bisect-only): keys, stores and read-recording
+    // stay fully active, but lookups never apply — a corruption that
+    // persists here lives in the production path, not hit replay.
+    static NOHIT: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| config().enabled("PLIRON_CACHE_NOHIT"));
+    if *NOHIT {
+        log("pipe-nohit-skip");
+        return PipeLookup::Miss(Claim {
+            key: k,
+            pend: None,
+            filled: false,
+        });
+    }
     if mem_on() {
         enum Got {
             Ready(std::sync::Arc<Vec<PipeVariant>>),
