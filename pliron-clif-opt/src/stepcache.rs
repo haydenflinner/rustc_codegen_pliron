@@ -1150,6 +1150,7 @@ fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
         }
         return false;
     };
+    dbgfn_hash("decoded", p.fname, &v.func);
     if !apply_named(p, v.func.clone(), &v.derived, &v.names) {
         log("pipe-apply-fail-uen");
         log_fn("pipe-apply-fail-uen", p);
@@ -1540,10 +1541,47 @@ fn dbgfn_hash(what: &str, fname: &str, func: &(FunctionStencil, FunctionParamete
     if !fname.contains(sel) {
         return;
     }
-    let bytes = postcard::to_allocvec(func).unwrap_or_default();
-    let h = sha2::Sha256::digest(&bytes);
-    let hx: String = h.iter().take(8).map(|x| format!("{x:02x}")).collect();
-    pliron_cfg::trace(&format!("dbgfncache-{what} bytes={} sha={hx}", bytes.len()), 0.0, fname);
+    let h = |b: &[u8]| -> String {
+        let d = sha2::Sha256::digest(b);
+        d.iter().take(8).map(|x| format!("{x:02x}")).collect()
+    };
+    let sb = postcard::to_allocvec(&func.0).unwrap_or_default();
+    let pb = postcard::to_allocvec(&func.1).unwrap_or_default();
+    pliron_cfg::trace(
+        &format!(
+            "dbgfncache-{what} stencil={}/{} params={}/{}",
+            sb.len(),
+            h(&sb),
+            pb.len(),
+            h(&pb)
+        ),
+        0.0,
+        fname,
+    );
+    if what == "store" {
+        // Round-trip fidelity probe: decode the bytes we are about to
+        // publish and re-serialize. Byte equality proves the postcard
+        // round-trip is lossless for exactly the data being cached;
+        // any loss localizes to stencil vs params by the halves.
+        let both = postcard::to_allocvec(func).unwrap_or_default();
+        if let Ok(back) = postcard::from_bytes::<(FunctionStencil, FunctionParameters)>(&both) {
+            let sb2 = postcard::to_allocvec(&back.0).unwrap_or_default();
+            let pb2 = postcard::to_allocvec(&back.1).unwrap_or_default();
+            pliron_cfg::trace(
+                &format!(
+                    "dbgfncache-roundtrip stencil={}/{} params={}/{}",
+                    sb2.len(),
+                    h(&sb2),
+                    pb2.len(),
+                    h(&pb2)
+                ),
+                0.0,
+                fname,
+            );
+        } else {
+            pliron_cfg::trace("dbgfncache-roundtrip decode-failed", 0.0, fname);
+        }
+    }
 }
 
 /// The one-line cumulative MCPROF report — printed by flush on the
