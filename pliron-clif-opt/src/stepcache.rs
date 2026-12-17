@@ -1155,6 +1155,10 @@ fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
         log_fn("pipe-apply-fail-uen", p);
         return false;
     }
+    if crate::env_get("PLIRON_CACHE_DBGFN").is_some_and(|s| p.fname.contains(s)) {
+        let f = (p.clctx.func.stencil.clone(), p.clctx.func.params.clone());
+        dbgfn_hash("applied", p.fname, &f);
+    }
     for &(d, w) in &v.facts {
         crate::pipeline::carry_one(p, d, w);
     }
@@ -1368,6 +1372,7 @@ pub fn pipeline_store(
         return;
     };
     variant.names = names;
+    dbgfn_hash("store", p.fname, &variant.func);
     if mem_on() {
         let mut variants: Vec<PipeVariant> =
             mem_ready(&k).map(|v| v.as_ref().clone()).unwrap_or_default();
@@ -1525,6 +1530,20 @@ pub fn flush(an: &mut Analysis) {
     {
         store(&path, &file);
     }
+}
+
+/// `PLIRON_CACHE_DBGFN=<substring>`: hash-trace a function's
+/// stencil+params through store/decode/apply — each stage logs its
+/// postcard bytes hash so a corruption localizes to exactly one stage.
+fn dbgfn_hash(what: &str, fname: &str, func: &(FunctionStencil, FunctionParameters)) {
+    let Some(sel) = crate::env_get("PLIRON_CACHE_DBGFN") else { return };
+    if !fname.contains(sel) {
+        return;
+    }
+    let bytes = postcard::to_allocvec(func).unwrap_or_default();
+    let h = sha2::Sha256::digest(&bytes);
+    let hx: String = h.iter().take(8).map(|x| format!("{x:02x}")).collect();
+    log(&format!("dbgfncache {what} {fname} bytes={} sha={hx}", bytes.len()));
 }
 
 /// The one-line cumulative MCPROF report — printed by flush on the
