@@ -52,6 +52,7 @@ use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHasher};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -1488,24 +1489,7 @@ pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
 /// Write the step file back if any step stored. Called at pipeline end.
 pub fn flush(an: &mut Analysis) {
     if crate::config::env_is("PLIRON_MCPROF", "1") {
-        let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
-        eprintln!(
-            "mcprof lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms hashbytes={} writes={}",
-            g(&crate::pipeline::MC_LOOKUP_T) / 1_000_000,
-            g(&crate::pipeline::MC_STORE_T) / 1_000_000,
-            pliron_cfg::RECORD_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-            g(&crate::pipeline::HK_HITS),
-            g(&crate::pipeline::HK_FNH) / 1_000_000,
-            g(&crate::pipeline::HK_CUR) / 1_000_000,
-            g(&crate::pipeline::HK_READ) / 1_000_000,
-            g(&crate::pipeline::HK_DECODE) / 1_000_000,
-            g(&crate::pipeline::HK_APPLY) / 1_000_000,
-            g(&HK_HASHBYTES),
-            g(&HK_WRITES),
-        );
-        for (k, n) in pliron_cfg::record_keys_top().into_iter().take(12) {
-            eprintln!("  {n:>8}x {k}");
-        }
+        mcprof_line();
     }
     if !an.stepfile_dirty {
         return;
@@ -1515,4 +1499,24 @@ pub fn flush(an: &mut Analysis) {
     {
         store(&path, &file);
     }
+}
+
+/// The one-line cumulative MCPROF report — printed by flush on the
+/// miss path and directly after a hit (which never reaches flush).
+pub(crate) fn mcprof_line() {
+    let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "mcprof lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms hashbytes={} writes={}",
+        g(&crate::pipeline::MC_LOOKUP_T) / 1_000_000,
+        g(&crate::pipeline::MC_STORE_T) / 1_000_000,
+        pliron_cfg::RECORD_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        g(&crate::pipeline::HK_HITS),
+        g(&crate::pipeline::HK_FNH) / 1_000_000,
+        g(&crate::pipeline::HK_CUR) / 1_000_000,
+        g(&crate::pipeline::HK_READ) / 1_000_000,
+        g(&crate::pipeline::HK_DECODE) / 1_000_000,
+        g(&crate::pipeline::HK_APPLY) / 1_000_000,
+        g(&HK_HASHBYTES),
+        g(&HK_WRITES),
+    );
 }

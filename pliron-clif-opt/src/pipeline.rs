@@ -1708,7 +1708,12 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
         None
     } else {
         match crate::stepcache::pipeline_lookup(p, &mut an) {
-            crate::stepcache::PipeLookup::Hit => return false,
+            crate::stepcache::PipeLookup::Hit => {
+                if crate::config::env_is("PLIRON_MCPROF", "1") {
+                    crate::stepcache::mcprof_line();
+                }
+                return false;
+            }
             crate::stepcache::PipeLookup::Miss(c) => Some(c),
             crate::stepcache::PipeLookup::Off => None,
         }
