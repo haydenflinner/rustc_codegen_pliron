@@ -169,6 +169,27 @@ pub struct Stats {
 pub static MC_LOOKUP_T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MC_STORE_T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Hit-path component breakdown (same PLIRON_MCPROF gate): key hashing
+// split into fnh/cur, disk read, postcard decode, variant apply.
+pub static HK_FNH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_CUR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_DECODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_APPLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HK_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Add `t0`'s elapsed ns to `ctr` when profiling is on. Cheap no-op
+/// otherwise — the Option is None and the branch predicts.
+pub fn hk_add(ctr: &std::sync::atomic::AtomicU64, t0: Option<std::time::Instant>) {
+    if let Some(t) = t0 {
+        ctr.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+pub fn hk_t0() -> Option<std::time::Instant> {
+    crate::config::env_is("PLIRON_MCPROF", "1").then(std::time::Instant::now)
+}
+
 impl Stats {
     pub fn merge(&mut self, o: &Self) {
         self.threaded += o.threaded;

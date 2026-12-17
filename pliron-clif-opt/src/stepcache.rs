@@ -1028,8 +1028,12 @@ fn apply_func(
 fn pipe_key(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     let mut h = Sha(sha2::Sha256::new());
     env!("PLIRON_BUILD_ID").hash(&mut h);
+    let t0 = crate::pipeline::hk_t0();
     let fnh = fn_inputs(p, an);
+    crate::pipeline::hk_add(&crate::pipeline::HK_FNH, t0);
+    let t1 = crate::pipeline::hk_t0();
     let cur = cur_hash(p, an);
+    crate::pipeline::hk_add(&crate::pipeline::HK_CUR, t1);
     fnh.hash(&mut h);
     cur.hash(&mut h);
     config().pipeline.hash(&mut h);
@@ -1173,9 +1177,13 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         };
         match got {
             Got::Ready(v) => {
-                if pipe_apply(p, &v, &ran) {
+                let ta = crate::pipeline::hk_t0();
+                let ok = pipe_apply(p, &v, &ran);
+                crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
+                if ok {
                     log("mem-pipe-hit");
                     log_fn("mem-pipe-hit", p);
+                    crate::pipeline::HK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return PipeLookup::Hit;
                 }
                 // Decoded but no variant matched this run's step list
@@ -1222,15 +1230,28 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
             }
             Got::Mine(t) => {
                 // The disk tier may still hold it from another process.
-                if enabled()
-                    && let Some(path) = file_path("pipe", &k)
-                    && let Ok(bytes) = std::fs::read(&path)
-                    && let Ok(vs) = postcard::from_bytes::<Vec<PipeVariant>>(&bytes)
-                    && pipe_apply(p, &vs, &ran)
+                let disk_hit = (|| {
+                    if !enabled() {
+                        return None;
+                    }
+                    let path = file_path("pipe", &k)?;
+                    let tr = crate::pipeline::hk_t0();
+                    let bytes = std::fs::read(&path).ok()?;
+                    crate::pipeline::hk_add(&crate::pipeline::HK_READ, tr);
+                    let td = crate::pipeline::hk_t0();
+                    let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
+                    crate::pipeline::hk_add(&crate::pipeline::HK_DECODE, td);
+                    let ta = crate::pipeline::hk_t0();
+                    let ok = pipe_apply(p, &vs, &ran);
+                    crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
+                    ok.then_some((vs, path))
+                })();
+                if let Some((vs, path)) = disk_hit
                 {
                     mem_fill(k, &t, vs);
                     touch(&path);
                     log("pipe-hit");
+                    crate::pipeline::HK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return PipeLookup::Hit;
                 }
                 log("pipe-miss");
@@ -1240,14 +1261,27 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
         }
     }
     // Disk tier only (`PLIRON_STEPCACHE` on, mem off).
-    if enabled()
-        && let Some(path) = file_path("pipe", &k)
-        && let Ok(bytes) = std::fs::read(&path)
-        && let Ok(vs) = postcard::from_bytes::<Vec<PipeVariant>>(&bytes)
-        && pipe_apply(p, &vs, &ran)
+    let disk_hit = (|| {
+        if !enabled() {
+            return None;
+        }
+        let path = file_path("pipe", &k)?;
+        let tr = crate::pipeline::hk_t0();
+        let bytes = std::fs::read(&path).ok()?;
+        crate::pipeline::hk_add(&crate::pipeline::HK_READ, tr);
+        let td = crate::pipeline::hk_t0();
+        let vs = postcard::from_bytes::<Vec<PipeVariant>>(&bytes).ok()?;
+        crate::pipeline::hk_add(&crate::pipeline::HK_DECODE, td);
+        let ta = crate::pipeline::hk_t0();
+        let ok = pipe_apply(p, &vs, &ran);
+        crate::pipeline::hk_add(&crate::pipeline::HK_APPLY, ta);
+        ok.then_some(path)
+    })();
+    if let Some(path) = disk_hit
     {
         touch(&path);
         log("pipe-hit");
+        crate::pipeline::HK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return PipeLookup::Hit;
     }
     log("pipe-miss");
@@ -1446,11 +1480,18 @@ pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
 /// Write the step file back if any step stored. Called at pipeline end.
 pub fn flush(an: &mut Analysis) {
     if crate::config::env_is("PLIRON_MCPROF", "1") {
+        let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
-            "mcprof lookup={}ms store={}ms record={}x",
-            crate::pipeline::MC_LOOKUP_T.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
-            crate::pipeline::MC_STORE_T.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000,
+            "mcprof lookup={}ms store={}ms record={}x hits={} fnh={}ms cur={}ms read={}ms decode={}ms apply={}ms",
+            g(&crate::pipeline::MC_LOOKUP_T) / 1_000_000,
+            g(&crate::pipeline::MC_STORE_T) / 1_000_000,
             pliron_cfg::RECORD_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            g(&crate::pipeline::HK_HITS),
+            g(&crate::pipeline::HK_FNH) / 1_000_000,
+            g(&crate::pipeline::HK_CUR) / 1_000_000,
+            g(&crate::pipeline::HK_READ) / 1_000_000,
+            g(&crate::pipeline::HK_DECODE) / 1_000_000,
+            g(&crate::pipeline::HK_APPLY) / 1_000_000,
         );
         for (k, n) in pliron_cfg::record_keys_top().into_iter().take(12) {
             eprintln!("  {n:>8}x {k}");
