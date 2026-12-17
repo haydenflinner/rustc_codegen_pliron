@@ -1078,13 +1078,11 @@ fn pipe_key(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // moved instead of being guessed at.
     if crate::config::env_is("PLIRON_CACHE_KEYDBG", "1") {
         let hx = |b: &[u8; 32]| b.iter().take(8).map(|x| format!("{x:02x}")).collect::<String>();
-        log(&format!(
-            "keydbg {} fnh={} cur={} key={}",
-            p.fname,
-            hx(&fnh),
-            hx(&cur),
-            hx(&key)
-        ));
+        pliron_cfg::trace(
+            "keydbg",
+            0.0,
+            &format!("{} fnh={} cur={} key={}", p.fname, hx(&fnh), hx(&cur), hx(&key)),
+        );
     }
     key
 }
