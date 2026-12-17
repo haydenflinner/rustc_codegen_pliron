@@ -74,3 +74,25 @@ Consequences:
    the eh-reference shape harder (functions with calls at varying
    positions so the `__pliron_eh` insertion order diverges) and/or
    obtain the original Windows evidence again.
+
+## Final experiment set (2026-12-16 late) — the cache is correct in its design case
+
+Windows-msvc-target harness on big-vps (repro preserved as
+`harness/xshape_repro.py`):
+
+- **same-shape cross-edit (the dev-loop case): 2011/2015 hits, no crash** —
+  the design case works on the windows shape exactly as intended; only the
+  edited function and its dependents miss.
+- cross-shape (1-CGU prime, 16-CGU consume): 7/2408 hits — correctly rare,
+  inputs genuinely differ per shape; no crash.
+- mixed-population (1200-fn prime, 2400-fn superset consume): 7 hits, no crash.
+- every Linux-native variation: clean, byte-identical.
+
+The original Windows-host crash remains irreproducible in every constructed
+environment. Given that (a) the disk tier is opt-in, (b) the memcache tier
+is intra-process only and cannot cross-compile-contaminate, and (c) the
+instrumentation now in-tree (`uen-fail-ns` guards refuse kind-mismatched
+positional rebinds; cranelift-object reports the wild index and namespace
+verbatim) will capture exact evidence if the crash ever recurs, the
+investigation is parked here: the merge question is now a judgment call
+rather than a blocked-on-data one.
