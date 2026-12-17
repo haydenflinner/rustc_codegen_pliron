@@ -69,17 +69,92 @@ not exported). Consequences:
   the opt-in `PLIRON_CGU_MEMCAP` throttle can work here for the first
   time.
 
-## Suspect under test
+## Bisect (dylib per merge, same measurement)
 
-`ca35648b` inliner compile-time wave (call-site worklist +
-cost-setup memoization + specref caches): it added unconditional
-run-scope maps — `refsetups` (per-callee block/pred/alias/escape sets),
-`tagcache`, `specref_images` (decoded const images), `spec_cache`,
-`specref_lean_cache` — concurrent ×8 workers, freed at `run()` end but
-resident ~10-20 s under default jemalloc decay. Dylib at `ca35648b`
-queued on the build-lock; if it reproduces ~880-900 the wave is
-exonerated and the bisect continues earlier/later; if ~690 the wave is
-the dominant term.
+| rev | syn pliron RSS | note |
+|---|---:|---|
+| `1c21e5bf` | ~684 | old baseline |
+| `24ab5d52` | ~703-731 | still near baseline |
+| `fa7144f8` | ~791-828 | ~+95 in lower half |
+| `528e4045` | ~799-845 | ≈ fa7144f8 |
+| `ca35648b` | ~880-892 | inliner wave **exonerated** |
+| HEAD | ~897-906 | |
+
+`PLIRON_CGU_INFLIGHT=1` (serial): HEAD 513 vs old rev 522 — **per-job
+footprint is identical**. The delta is concurrency × per-job transient,
+not retained structures.
+
+## Attribution: the repart cross-CGU copy closure
+
+`PLIRON_TRACE=pliron::stats` prints the repart plan:
+
+| rev/knob | cut copies | total copies | non-owner copies | RSS |
+|---|---:|---:|---:|---:|
+| `1c21e5bf` | 2152 | 2309 | 4303 | ~684 |
+| HEAD | 4443 | 4607 | 5707 | ~900 |
+| HEAD `REPART_INLFREE=0` | 2443 | 2607 | 4385 | ~820-836 |
+| HEAD `REPART_CUTCOPY=0` | 0 | 164 | 2736 | **~663-700** |
+
+Copies roughly doubled and track the entire +220 MiB. `CUTCOPY=0`
+recovers the full regression — better than old-rev because the 164
+residual copies are fewer than old's 2309. `CUTCOPY=40` changes
+NOTHING (still 4443): the `cut_limit` only gates the `inline==1`
+branch and the closure budget; the expansion admits copies through
+`xcgu::profitable_copy` (`size_limit`/leaf-100), which the budget never
+sees.
+
+Two merges grew the closure, both in the lower half, and they split
+cleanly under the existing off switches:
+
+- `858c6ca1` (`d04fcb41`, "upstream-inlined deps ride free in cut-copy
+  closure budgets", `REPART_INLFREE` default-on) — **~2000 of the
+  ~2300 new copies**, ~70-80 MiB measured. Its commit message records
+  the motivation: winnow's take_while scan chain needed the chain
+  copies to reach CGU=1 codegen (2.6x LLVM instrs → parity on that
+  microbench).
+- `39647d15` (`ce5a98bc`, "close cross-CGU copies through compact
+  helpers") — ~300 net copies: moved `add_copy_closure` ahead of the
+  cut-copy loop, dropped `is_concrete_nonlocal_dep`, swapped the ≤20
+  `tiny_linkable` test for `profitable_copy` (leaf-100 / size-limit).
+
+Each copy is a real body the owning CGU defines, runs IR/CLIF passes
+on, lowers and emits — ~50-60 KB marginal RSS per copy × ~2300 extra.
+This is memory buying ThinLTO-style cross-CGU inlining (the merges were
+runtime-perf motivated); the compile-time cost shows too — syn wall
+~13 s → ~9.3 s under `CUTCOPY=0` on the loaded box.
+
+Secondary terms, both much smaller than the copies:
+
+- LEAN inline cluster (`INLINE_LEAN_DISC/LEAN_X64/LOOPENG_LEAF_X64=0`):
+  ~840 vs ~900 at HEAD (~60 MiB, does not stack under `CUTCOPY=0`).
+  `SPECREF/SPECREF_LEAN=0` → ~980: the specref memoization SAVES ~80
+  MiB — do not cut it for memory.
+- jemalloc decay: ~150 MiB of peak on this host (above), ~50 more than
+  old rev pays — a platform term, not a merge.
+
+Every other probed flip (FASTPATH_X64, NN_KOFF, UNREACH_PHI_X64,
+VRP_LATE+NICHE_DISCR, MEMWIDE+AVX2_YMM, `-C target-feature=-avx2`) is
+neutral ±noise (RSS run-to-run spread is ±40-50 MiB — peak depends on
+job-wave overlap timing).
+
+## What this means / options
+
+The regression is an honest memory-for-codegen trade whose dial was
+widened twice in one week, not a leak: copies are needed bodies, freed
+with their CGU. Existing levers, measured on syn:
+
+| knob | copies | RSS | what it gives up |
+|---|---:|---:|---|
+| `PLIRON_REPART_INLFREE=0` | 2607 | ~828 | deps charged to budget again — some chains lose copies (the winnow case) |
+| `PLIRON_REPART_CUTCOPY=0` | 164 | ~675 | all cut-edge copies — maximal memory win, real codegen loss |
+| `PLIRON_CGU_INFLIGHT=4` | 4607 | ~719 | overlap depth only; compile slower |
+
+Nothing caps how many slots duplicate a popular helper or how large a
+closure chain gets — a per-callee copy cap or a total-copies budget
+would bound memory while keeping the wins a profile proves. Any change
+needs a runtime-parity check first (INLFREE's motivation is recorded;
+reverting it trades measured wins for MEM), so this is a policy call
+for the coordinator, not a fix to land from this lane.
 
 ## Instrumentation added
 
