@@ -623,6 +623,32 @@ fn seq_hash<I: Hash>(h: &mut Sha, items: impl IntoIterator<Item = I>) {
     }
 }
 
+/// Serialize-then-hash for the stencil: the derive-`Hash` walk feeds
+/// sha2 in ~4-byte writes (18.9M writes for 81MB on the syn graph —
+/// per-write overhead dominated key cost). Postcard serializes at
+/// memcpy speed into one contiguous buffer, then hashes in a single
+/// write. Coverage is unchanged: serde derives visit every field
+/// (no `serde(skip)` in the tree), serialization fidelity is already
+/// load-bearing — the cache stores and replays outputs through the
+/// same bytes — and keys are content addresses, so a scheme change
+/// costs one invalidation, never correctness. The length prefix keeps
+/// the frame self-delimiting.
+fn stencil_hash(h: &mut Sha, st: &FunctionStencil) {
+    match postcard::to_allocvec(st) {
+        Ok(bytes) => {
+            (bytes.len() as u64).hash(h);
+            h.write(&bytes);
+        }
+        // Alloc-flavor serialization is infallible in practice; if it
+        // ever fails, fall back to the semantic walk under a
+        // discriminant so the schemes can never share a key.
+        Err(_) => {
+            0xFFu8.hash(h);
+            st.hash(h);
+        }
+    }
+}
+
 /// Hash the whole mutable pipeline state: stencil + `params` +
 /// `derived`. `params` is walked (`PrimaryMap` order is stable), not
 /// serialized: its internal `HashMap` serializes in per-process-random
@@ -632,7 +658,7 @@ fn seq_hash<I: Hash>(h: &mut Sha, items: impl IntoIterator<Item = I>) {
 /// different facts.
 fn state_hash(p: &Pipe) -> [u8; 32] {
     let mut h = Sha(sha2::Sha256::new());
-    p.clctx.func.stencil.hash(&mut h);
+    stencil_hash(&mut h, &p.clctx.func.stencil);
     let params = &p.clctx.func.params;
     params.base_srcloc().hash(&mut h);
     let canon = crate::namecanon::Canon::of(p.fname);
