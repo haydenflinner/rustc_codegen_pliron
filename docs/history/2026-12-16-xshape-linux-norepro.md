@@ -31,3 +31,46 @@ target — reproduction requires the Windows host.
 
 xcgu copies are MIR-level and lowered fresh per CGU — no table-reindexing
 hazard there (theory eliminated).
+
+## Stencil decomposition — why cross-shape hits are rare (and correctly so)
+
+With `stencildbg` (component-wise stencil hash decomposition, 97ce4494)
+on the windows-msvc-target harness running on big-vps (std cross-built
+through the backend with `-Zbuild-std`; no Windows host needed, `link.exe`
+absence is irrelevant since only codegen matters):
+
+    shared fns=2014, moves cross-shape:
+      sig=1495  dfg=1631  layout=1512  gv=238  srclocs=1  sizedslots=2
+
+The inputs genuinely DIFFER per shape for most functions — this is not a
+keying artifact. Mechanism chain: multi-CGU partitioning makes cross-CGU
+callees external; externally-visible functions get ABI-lowered signatures
+(`windows_fastcall` vs internal `tail`); IPO facts for external callees
+are conservative; references carry linkage-dependent `colocated` bits
+(`colocated = decl.linkage.is_final()` in cranelift-module
+`declare_*_in_func`). All of that lands in the lowered clif, so the pipe
+inputs of the same logical function differ per shape — cross-shape hits
+are rare because the inputs ARE different, which is semantically correct.
+
+Consequences:
+
+1. The cross-shape crash surface is narrow: only functions whose inputs
+   are genuinely shape-stable can hit across shapes. That is the correct
+   hit population. The rebind must still be sound for it — the Windows
+   crash says it sometimes is not — but most cross-shape contamination
+   scenarios simply cannot produce hits, crash or otherwise.
+2. Cross-edit same-shape caching (the actual dev-loop use case) is
+   unaffected by all of this: shapes don't change between edit cycles.
+   The stepcache value proposition stands on same-shape reuse.
+3. Cross-CRATE reuse (the Krabby scenario) is likewise unaffected:
+   different crates hit the content-keyed entries for identical bodies —
+   shape is a property of the compile, and two projects building the same
+   dep use the same cargo default shape.
+4. The Windows crash mechanism is still open. Everything about the
+   windows-target repro environment on big-vps is now in place
+   (/tmp/xwin_repro.py, keydbg/stencildbg instrumentation in-tree), but
+   the hit population there is small and the crash has not reproduced on
+   Linux-hosted compiles in any shape yet. Next step when resumed: force
+   the eh-reference shape harder (functions with calls at varying
+   positions so the `__pliron_eh` insertion order diverges) and/or
+   obtain the original Windows evidence again.
