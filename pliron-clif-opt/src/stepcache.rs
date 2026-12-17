@@ -636,6 +636,31 @@ fn state_hash(p: &Pipe) -> [u8; 32] {
         let mut hs = Sha(sha2::Sha256::new());
         p.clctx.func.stencil.hash(&mut hs);
         let sh: [u8; 32] = hs.0.finalize().into();
+        // Component-wise stencil decomposition: which part moves across
+        // codegen-unit shapes (cross-shape hit-rate hunt 2026-12-16).
+        let st = &p.clctx.func.stencil;
+        let comp = |name: &str, f: &dyn Fn(&mut Sha)| {
+            let mut h = Sha(sha2::Sha256::new());
+            f(&mut h);
+            let b: [u8; 32] = h.0.finalize().into();
+            format!(
+                "{name}{}",
+                b.iter()
+                    .take(6)
+                    .map(|x| format!("{x:02x}"))
+                    .collect::<String>()
+            )
+        };
+        let parts = [
+            comp("sig=", &|h: &mut Sha| st.signature.hash(h)),
+            comp("gv=", &|h: &mut Sha| st.global_values.hash(h)),
+            comp("dfg=", &|h: &mut Sha| st.dfg.hash(h)),
+            comp("layout=", &|h: &mut Sha| st.layout.hash(h)),
+            comp("srclocs=", &|h: &mut Sha| st.srclocs.hash(h)),
+            comp("sizedslots=", &|h: &mut Sha| st.sized_stack_slots.hash(h)),
+        ]
+        .join(" ");
+        log(&format!("stencildbg {} {}", p.fname, parts));
         let mut hu = Sha(sha2::Sha256::new());
         let mut urows = Vec::new();
         for name in params.user_named_funcs().values() {
