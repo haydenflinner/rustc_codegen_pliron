@@ -1291,30 +1291,11 @@ pub fn run_pipeline(p: &mut Pipe) {
     // immediate (clifpeep `amode_off_fits`; `PLIRON_BIGOFF=0` disables).
     // Not for wasm, whose host ISA is bookkeeping only.
     clifpeep::set_bigoff(p.target.is_aarch64() && !pliron_cfg::env_is("PLIRON_BIGOFF", "0"));
-    // `PLIRON_LIVEREGION=0` falls back to the lowering-time block regions.
-    if !p.block_region.is_empty() && crate::pass_enabled("PLIRON_LIVEREGION") {
-        let t0 = hk_t0();
-        let func = &p.clctx.func;
-        let mut m = FxHashMap::default();
-        for b in func.layout.blocks() {
-            if let Some(&r) = p.block_region.get(&b) {
-                for i in func.layout.block_insts(b) {
-                    m.insert(i, r);
-                }
-            }
-        }
-        p.inst_region = m;
-        hk_add(&HK_INSTREGION, t0);
-    }
-    // `PLIRON_SCOPED_NOALIAS=1`: the inlined callees' `noalias` params and
-    // their regions as lowered, for loadfwd (`loadfwd::ScopedNa`). Taken
-    // here because later `scoped_na` members are carried facts, not params.
-    let _scoped = loadfwd::scoped_enabled().then(|| {
-        let t0 = hk_t0();
-        let r = loadfwd::scoped_enter(loadfwd::scoped_seed(&p.clctx.func, p.noalias, p.scoped_na, p.block_region));
-        hk_add(&HK_SCOPED, t0);
-        r
-    });
+    // `inst_region` and the scoped-noalias seed are derived from keyed
+    // inputs and used only by steps — never keyed themselves, never read
+    // post-pipeline — so they seed lazily inside `run_steps` after the
+    // cache lookup: a whole-pipeline hit never pays them (they were
+    // measurable per-function setup on warm builds, mcprof-pre counters).
     match crate::diffcheck::mode_for(p.fname) {
         None => {
             run_steps(p, false);
@@ -1740,6 +1721,34 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
     // (~1.5M/compile) and bypassed all the env-value memoizations.
     // `pk` is only `Some` when some tier is on — off means zero
     // recorder overhead for the normal path.
+    // Deferred pre-step setup — runs on misses and uncached runs only.
+    // `inst_region` is derivable from `block_region` (keyed) + the
+    // function (keyed); the scoped seed is derivable from keyed inputs
+    // and consumed only by loadfwd. Neither is part of the lookup key,
+    // so seeding them here changes no key content.
+    if !p.block_region.is_empty() && crate::pass_enabled("PLIRON_LIVEREGION") {
+        let t0 = hk_t0();
+        let func = &p.clctx.func;
+        let mut m = FxHashMap::default();
+        for b in func.layout.blocks() {
+            if let Some(&r) = p.block_region.get(&b) {
+                for i in func.layout.block_insts(b) {
+                    m.insert(i, r);
+                }
+            }
+        }
+        p.inst_region = m;
+        hk_add(&HK_INSTREGION, t0);
+    }
+    // `PLIRON_SCOPED_NOALIAS=1`: the inlined callees' `noalias` params and
+    // their regions as lowered, for loadfwd (`loadfwd::ScopedNa`). Taken
+    // here because later `scoped_na` members are carried facts, not params.
+    let _scoped = loadfwd::scoped_enabled().then(|| {
+        let t0 = hk_t0();
+        let r = loadfwd::scoped_enter(loadfwd::scoped_seed(&p.clctx.func, p.noalias, p.scoped_na, p.block_region));
+        hk_add(&HK_SCOPED, t0);
+        r
+    });
     let stats0 = pk.is_some().then(|| p.stats.clone());
     let armed = pk.is_some() && crate::stepcache::enabled() && reads_begin();
     if armed {
