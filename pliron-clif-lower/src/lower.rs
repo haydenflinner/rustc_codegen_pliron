@@ -2068,7 +2068,23 @@ fn finish_jobs(
                     }
                 }
             }
-            out
+            // `out` is in produce order (parallel produce streams
+            // biggest-first for the drain tail); phase (C) emission must
+            // follow declaration order or the object's function/data layout
+            // — and therefore its bytes — depend on the scheduling order.
+            // `out[k]` is the job produced as the k-th of `sent`, so the
+            // declaration index of `out[k]` is `sent[k]`: sorting the
+            // positions by that key restores the order the serial path
+            // produces natively. (`consume` already ran in produce order —
+            // streaming consumers are unaffected.)
+            let mut perm: Vec<usize> = (0..out.len()).collect();
+            perm.sort_by_key(|&k| sent[k]);
+            let mut ord: Vec<Option<FnJob>> = out.into_iter().map(Some).collect();
+            let mut resorted = Vec::with_capacity(perm.len());
+            for k in perm {
+                resorted.push(ord[k].take().unwrap());
+            }
+            resorted
         }
     };
     pliron_cfg::trace("*phaseB*", tpb.elapsed().as_secs_f64() * 1e3, name);
