@@ -1955,8 +1955,14 @@ t_debuginfo() {
       grep -q "x = 2" $out/debuginfo.lldb ||
       { echo "debuginfo: lldb shows no k/acc/x at O2 main.rs:$l" >&2; cat $out/debuginfo.lldb >&2; exit 1; }
   fi
-  rustc $BE --edition 2021 -g -O -Ccodegen-units=1 --emit obj $src -o $out/debuginfo-g.o
-  rustc $BE --edition 2021 -O -Ccodegen-units=1 --emit obj $src -o $out/debuginfo-nog.o
+  # Serial compilation for the byte-identity pair: parallel per-function
+  # compilation is deterministic per input but order-dependent (data objects
+  # materialize in compile order, and -g perturbs that order through the
+  # srcloc-sensitive input content), so a parallel -g/nog pair can differ in
+  # bytes without -g changing any codegen decision.  Serial removes the
+  # ordering variable so this compares exactly what it means to.
+  PLIRON_PAR=0 rustc $BE --edition 2021 -g -O -Ccodegen-units=1 --emit obj $src -o $out/debuginfo-g.o
+  PLIRON_PAR=0 rustc $BE --edition 2021 -O -Ccodegen-units=1 --emit obj $src -o $out/debuginfo-nog.o
   # rustup ships no llvm-dwarfdump; use one from PATH or Homebrew's LLVM.
   local dd; dd=$(command -v llvm-dwarfdump || echo /opt/homebrew/opt/llvm/bin/llvm-dwarfdump)
   if [[ -x "$dd" ]]; then
