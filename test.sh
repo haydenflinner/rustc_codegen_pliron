@@ -1098,8 +1098,14 @@ t_cacheident() {
   local cguflags="-Ccodegen-units=8"
   mkdir -p $out/cid-ref $out/cid-t1 $out/cid-t2
   PLIRON_STEPCACHE=0 PLIRON_MEMCACHE=0 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-ref/out.rlib 2>/dev/null || return 1
+  # Prime the shared cache first: in a fresh-cache build every CGU compiles
+  # concurrently, so stores rarely land before the matching lookups and hits
+  # almost never fire — an unprimed oracle is vacuous. t1/t2 then replay
+  # cross-process hit variants, which is the shape this oracle guards.
+  mkdir -p $out/cid-prime
+  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-prime/out.rlib 2>/dev/null || return 1
   PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t1/out.rlib 2>/dev/null || return 1
-  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache2 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t2/out.rlib 2>/dev/null || return 1
+  PLIRON_STEPCACHE=1 PLIRON_MEMCACHE=0 PLIRON_CACHE_DIR=$out/cid-cache1 rustc $BE --edition 2021 -O $cguflags --crate-type rlib --crate-name cacheidenttest $gen -o $out/cid-t2/out.rlib 2>/dev/null || return 1
   [[ -x "$llvmar" ]] || { echo "cacheident: no llvm-ar" >&2; return 1; }
   local d ndiff=0 ncmp=0 b outabs
   outabs=$(cd $out && pwd)

@@ -115,9 +115,22 @@ def main():
         print("FAIL: no rcgu objects in reference rlib")
         sys.exit(2)
 
+    # Prime one shared cache first: a fresh-cache build's CGUs all compile
+    # concurrently, so stores rarely land before the matching lookups —
+    # hits almost never fire and the oracle is vacuous. Priming makes the
+    # hit builds replay cross-process variants deterministically, which is
+    # exactly the corruption shape this guards (the original bug was a hit
+    # replaying a variant stored by another module/process).
+    prime_cache = os.path.join(work, "primecache")
+    os.makedirs(os.path.join(work, "prime"), exist_ok=True)
+    prime_rlib = os.path.join(work, "prime", "out.rlib")
+    build(a.repo, src, prime_rlib, prime_cache,
+          {"PLIRON_STEPCACHE": "1", "PLIRON_MEMCACHE": "0"}, a.cgus)
+    print("[prime] cache populated")
+
     bad = 0
     for rep in range(1, a.reps + 1):
-        cache = os.path.join(work, f"cache{rep}")
+        cache = prime_cache
         os.makedirs(os.path.join(work, f"t{rep}"), exist_ok=True)
         test_rlib = os.path.join(work, f"t{rep}", "out.rlib")
         # pipe-disk tier only — the corruption this oracle guards lived there;
