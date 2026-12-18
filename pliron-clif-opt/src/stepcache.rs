@@ -634,18 +634,34 @@ fn seq_hash<I: Hash>(h: &mut Sha, items: impl IntoIterator<Item = I>) {
 /// costs one invalidation, never correctness. The length prefix keeps
 /// the frame self-delimiting.
 fn stencil_hash(h: &mut Sha, st: &FunctionStencil) {
-    match postcard::to_allocvec(st) {
-        Ok(bytes) => {
-            (bytes.len() as u64).hash(h);
-            h.write(&bytes);
+    // The serialization buffer is reused across functions (thread-
+    // local): a fresh `to_allocvec` per function is malloc/free churn
+    // on the hit path's hottest walk. `to_extend` appends at memcpy
+    // speed into the retained capacity; the key bytes are identical
+    // either way (same serializer, same bytes).
+    thread_local! {
+        static SER_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let ok = SER_BUF.with(|cell| {
+        let buf = std::mem::take(&mut *cell.borrow_mut());
+        match postcard::to_extend(st, buf) {
+            Ok(buf) => {
+                (buf.len() as u64).hash(h);
+                h.write(&buf);
+                let mut buf = buf;
+                buf.clear();
+                *cell.borrow_mut() = buf;
+                true
+            }
+            Err(_) => false,
         }
-        // Alloc-flavor serialization is infallible in practice; if it
-        // ever fails, fall back to the semantic walk under a
-        // discriminant so the schemes can never share a key.
-        Err(_) => {
-            0xFFu8.hash(h);
-            st.hash(h);
-        }
+    });
+    // Alloc-flavor serialization is infallible in practice; if it
+    // ever fails, fall back to the semantic walk under a
+    // discriminant so the schemes can never share a key.
+    if !ok {
+        0xFFu8.hash(h);
+        st.hash(h);
     }
 }
 
@@ -856,6 +872,28 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     );
     seq_hash(&mut h, p.lifetimes.iter());
     seq_hash(&mut h, p.nocap.iter().map(|(&k, &v)| (k, v)));
+    // rustc's value facts are compilation inputs exactly like the
+    // fact tables above: two instantiations with byte-identical
+    // bodies can still carry different load ranges/no-wrap flags
+    // (rustc emits them per-instance), and a hit replaying output
+    // compiled under different facts compiles a different function.
+    // Keyed positionally like the rest.
+    seq_hash(
+        &mut h,
+        p.vfacts.range.iter().map(|(&v, &(bits, s, e))| (v.index(), bits, s, e)),
+    );
+    seq_hash(
+        &mut h,
+        p.vfacts.nw.iter().map(|(&v, nw)| (v.index(), nw.bits)),
+    );
+    seq_hash(&mut h, p.nounwind.iter());
+    seq_hash(&mut h, p.wclean.iter().map(|&(i, a)| (i.index(), a)));
+    seq_hash(
+        &mut h,
+        p.region_nn
+            .iter()
+            .map(|(&v, rs)| (v.index(), rs.iter().map(|r| rep_of(r)).collect::<Vec<_>>())),
+    );
     seq_hash(&mut h, p.edge_kills.iter());
     seq_hash(&mut h, p.prof.iter());
     // Steps can observe the function's identity: `tailrec` matches
@@ -1191,6 +1229,11 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
     );
     let k = pipe_key(p, an);
     an.pk = Some(k);
+    if crate::env_get("PLIRON_CACHE_DBGFN").is_some() {
+        CUR_KEY.with(|c| {
+            *c.borrow_mut() = k.iter().take(8).map(|x| format!("{x:02x}")).collect()
+        });
+    }
     let ran: Vec<&str> = crate::pipeline::selected(p, true)
         .iter()
         .map(|s| s.name)
@@ -1199,7 +1242,7 @@ pub fn pipeline_lookup(p: &mut Pipe, an: &mut Analysis) -> PipeLookup {
     // stay fully active, but lookups never apply — a corruption that
     // persists here lives in the production path, not hit replay.
     static NOHIT: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| config().enabled("PLIRON_CACHE_NOHIT"));
+        std::sync::LazyLock::new(|| crate::config::env_is("PLIRON_CACHE_NOHIT", "1"));
     if *NOHIT {
         log("pipe-nohit-skip");
         return PipeLookup::Miss(Claim {
@@ -1553,6 +1596,10 @@ pub fn flush(an: &mut Analysis) {
 /// `PLIRON_CACHE_DBGFN=<substring>`: hash-trace a function's
 /// stencil+params through store/decode/apply — each stage logs its
 /// postcard bytes hash so a corruption localizes to exactly one stage.
+thread_local! {
+    static CUR_KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 fn dbgfn_hash(what: &str, fname: &str, func: &(FunctionStencil, FunctionParameters)) {
     let Some(sel) = crate::env_get("PLIRON_CACHE_DBGFN") else { return };
     if !fname.contains(sel) {
@@ -1563,11 +1610,23 @@ fn dbgfn_hash(what: &str, fname: &str, func: &(FunctionStencil, FunctionParamete
         d.iter().take(8).map(|x| format!("{x:02x}")).collect()
     };
     let sb = postcard::to_allocvec(&func.0).unwrap_or_default();
-    let pb = postcard::to_allocvec(&func.1).unwrap_or_default();
+    // Deterministic params fingerprint: the positional table +
+    // base_srcloc. The inverted map is derivable and its postcard
+    // order is HashMap-noise, so it is excluded — noiseless hashes
+    // make store/apply comparisons meaningful.
+    let mut pbv = Vec::new();
+    pbv.extend_from_slice(&(func.1.base_srcloc().bits() as u64).to_le_bytes());
+    for (uref, uen) in func.1.user_named_funcs().iter() {
+        pbv.extend_from_slice(&(uref.index() as u64).to_le_bytes());
+        pbv.extend_from_slice(&(uen.namespace as u64).to_le_bytes());
+        pbv.extend_from_slice(&(uen.index as u64).to_le_bytes());
+    }
+    let pb = &pbv[..];
     let hex: String = pb.iter().map(|x| format!("{x:02x}")).collect();
+    let khex = CUR_KEY.with(|c| c.borrow().clone());
     pliron_cfg::trace(
         &format!(
-            "dbgfncache-{what} stencil={}/{} params={}/{} hex={hex}",
+            "dbgfncache-{what} key={khex} stencil={}/{} params={}/{} hex={hex}",
             sb.len(),
             h(&sb),
             pb.len(),
