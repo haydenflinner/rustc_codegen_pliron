@@ -57,6 +57,15 @@ serially (`PLIRON_CGUPAR=0`), and whether functions within a CGU lower in
 parallel or not (`PLIRON_PAR=1`). A cache entry produced one way will be
 replayed the other way.
 
+Fixed 2026-12-18 (`40bbcf43`): phase (C) emission followed the parallel
+produce order (biggest-first scheduling) rather than declaration order, so
+parallel objects' function/data layout differed from serial ones
+(regex-syntax 15/16 members) and `-g` builds — whose inputs perturb the
+scheduling keys — diverged between themselves. `finish_jobs` re-sorts
+finished jobs into declaration order; checked by `test.sh pardet`
+(parallel vs serial vs parallel object byte-identity) and the parallel
+`-g` byte-invariance half of `test.sh debuginfo`.
+
 **Known exception:** `PLIRON_XFACTS_ALL`. Two-phase facts exist only in the
 pool (`two_phase` requires `cgupool::enabled`), and the serial path compiles
 as if the flag were off. On regex-syntax with every flag, `serial` differs
