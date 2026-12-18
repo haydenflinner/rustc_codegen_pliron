@@ -23,8 +23,8 @@ use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 use pliron_llvm::attributes::ICmpPredicateAttr as P;
 use pliron_llvm::ops::{
-    AddOp, AllocaOp, BrOp, CallIntrinsicOp, CondBrOp, GetElementPtrOp, ICmpOp, LoadOp, ReturnOp,
-    StoreOp, SubOp, SwitchOp, UnreachableOp, XorOp,
+    AddOp, AllocaOp, BrOp, CallIntrinsicOp, CondBrOp, GetElementPtrOp, ICmpOp, LoadOp, MulOp,
+    ReturnOp, SExtOp, ShlOp, StoreOp, SubOp, SwitchOp, TruncOp, UnreachableOp, XorOp, ZExtOp,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1112,6 +1112,118 @@ fn apply_lcssa_repair(
     }
 }
 
+/// True when `ptr` — a load/store address inside the loop — is an
+/// IV-dependent access into memory that does not resolve to a constant
+/// object or alloca: the streaming shape `loopvec` turns into SIMD at the
+/// CLIF level. Fully unrolling such a loop scalarizes it past recovery
+/// (there is no SLP vectorizer), a measured ~11% loss on a 16-trip f64
+/// matmul kernel, while exposing no constant folding: the pass's wins come
+/// from loops over constant tables, whose GEP base chain bottoms out in a
+/// resolvable object and which this test therefore leaves alone.
+fn iv_runtime_stream(
+    ctx: &Context,
+    st: &State,
+    iv_kind: &IvKind,
+    domain: &IvDomain,
+    h: Ptr<BasicBlock>,
+    ptr: Value,
+) -> bool {
+    // The IV's in-loop manifestation: the header argument, or a
+    // pre/post-update slot load.
+    let is_iv = |v: Value| -> bool {
+        match iv_kind {
+            IvKind::HeaderArg { param_idx, .. } => v == h.deref(ctx).get_argument(ctx, *param_idx),
+            IvKind::Slot {
+                pre_loads,
+                post_loads,
+                ..
+            } => v
+                .defining_op()
+                .is_some_and(|op| pre_loads.contains(&op) || post_loads.contains(&op)),
+        }
+    };
+    // Walk the GEP base chain to the outermost object expression.
+    let mut base = ptr;
+    for _ in 0..16 {
+        let Some(op) = base.defining_op() else {
+            break;
+        };
+        if Operation::is_op::<GetElementPtrOp>(op, ctx) {
+            base = op.deref(ctx).get_operand(ctx, 0);
+        } else {
+            break;
+        }
+    }
+    if ptr_obj_off(ctx, st, base).is_some() {
+        return false;
+    }
+    // A loop-carried pointer cursor (`for x in table.iter()`) is itself the
+    // base of its loads, and its domain only exists when the pass resolved
+    // the cursor's initial value to a constant object or alloca — the
+    // constload win case, not a runtime stream.
+    if matches!(domain, IvDomain::Ptr { .. }) && is_iv(base) {
+        return false;
+    }
+    // Is the address arithmetic IV-dependent? Follow operands of the
+    // arithmetic ops that form subscripts, looking for the IV.
+    let mut wl = vec![ptr];
+    let mut seen: FxHashSet<Value> = FxHashSet::default();
+    while let Some(v) = wl.pop() {
+        if !seen.insert(v) || seen.len() > 32 {
+            continue;
+        }
+        if is_iv(v) {
+            return true;
+        }
+        let Some(op) = v.defining_op() else {
+            continue;
+        };
+        if Operation::is_op::<GetElementPtrOp>(op, ctx)
+            || Operation::is_op::<AddOp>(op, ctx)
+            || Operation::is_op::<SubOp>(op, ctx)
+            || Operation::is_op::<MulOp>(op, ctx)
+            || Operation::is_op::<ShlOp>(op, ctx)
+            || Operation::is_op::<SExtOp>(op, ctx)
+            || Operation::is_op::<ZExtOp>(op, ctx)
+            || Operation::is_op::<TruncOp>(op, ctx)
+        {
+            for i in 0..op.deref(ctx).get_num_operands() {
+                wl.push(op.deref(ctx).get_operand(ctx, i));
+            }
+        }
+    }
+    false
+}
+
+/// Scan the loop body for IV-dependent streaming memory accesses through
+/// runtime memory; unrolling such loops forecloses CLIF vectorization.
+fn loop_has_runtime_stream(
+    ctx: &Context,
+    st: &State,
+    iv_kind: &IvKind,
+    domain: &IvDomain,
+    h: Ptr<BasicBlock>,
+    body: &[Ptr<BasicBlock>],
+) -> bool {
+    for &b in body {
+        for op in ops(ctx, b) {
+            let addr = if Operation::is_op::<LoadOp>(op, ctx) {
+                Some(op.deref(ctx).get_operand(ctx, 0))
+            } else if Operation::is_op::<StoreOp>(op, ctx) {
+                Some(op.deref(ctx).get_operand(ctx, 1))
+            } else {
+                None
+            };
+            if let Some(ptr) = addr
+                && iv_runtime_stream(ctx, st, iv_kind, domain, h, ptr)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn detect_one_loop(
     ctx: &Context,
     st: &State,
@@ -1318,6 +1430,9 @@ fn detect_one_loop(
             continue;
         };
         if body_ops.saturating_mul(clones) > MAX_TOTAL_CLONED_OPS {
+            continue;
+        }
+        if loop_has_runtime_stream(ctx, st, &iv_kind, &domain, h, &body) {
             continue;
         }
 
