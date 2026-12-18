@@ -1122,6 +1122,37 @@ t_cacheident() {
   [[ "$ndiff" -eq 0 ]] || { echo "cacheident: $ndiff/$ncmp cached objects differ from uncached" >&2; return 1; }
 }
 
+t_pardet() {
+  # Parallel per-function compilation must not change object bytes: the
+  # biggest-first scheduling order is a performance detail, never part of
+  # the output. Parallel vs serial objects (and two parallel runs) compare
+  # byte-for-byte — functions, data objects and layout — on crates with
+  # enough functions for the pool to actually interleave. Guards the
+  # finish_jobs declaration-order re-sort (2026-12: emission followed
+  # produce order and regex-syntax diverged 15/16 members par-vs-ser).
+  local cc t
+  for cc in xcguhome sroa; do
+    for t in par ser par2; do
+      local penv=
+      [[ $t == ser ]] && penv=0
+      mkdir -p $out/pd-$cc-$t
+      if [[ -n "$penv" ]]; then
+        PLIRON_PAR=0 rustc $BE --edition 2021 -O -Ccodegen-units=4 --emit obj --out-dir $out/pd-$cc-$t tests/$cc/main.rs 2>/dev/null || return 1
+      else
+        rustc $BE --edition 2021 -O -Ccodegen-units=4 --emit obj --out-dir $out/pd-$cc-$t tests/$cc/main.rs 2>/dev/null || return 1
+      fi
+    done
+    local f b ndiff=0 ncmp=0
+    for f in $out/pd-$cc-par/*.o; do
+      b=$(basename $f); ncmp=$((ncmp+1))
+      cmp -s "$f" "$out/pd-$cc-ser/$b" || { ndiff=$((ndiff+1)); echo "pardet: DIFF par-vs-ser $cc/$b" >&2; }
+      cmp -s "$f" "$out/pd-$cc-par2/$b" || { ndiff=$((ndiff+1)); echo "pardet: DIFF par-vs-par $cc/$b" >&2; }
+    done
+    [[ "$ncmp" -gt 0 ]] || { echo "pardet: no objects compared for $cc" >&2; return 1; }
+    [[ "$ndiff" -eq 0 ]] || { echo "pardet: $ndiff object pairs differ for $cc" >&2; return 1; }
+  done
+}
+
 t_repart() {
   # PLIRON_REPART (default `affinity`, plus greedy `1`): backend-owned root
   # assignment must actually move roots, internalize reunited private roots
@@ -2645,6 +2676,7 @@ want willret && t_willret
 want constcopy && t_constcopy
 want smallmem && t_smallmem
 want cacheident && t_cacheident
+want pardet && t_pardet
 want memfastcmp && t_memfastcmp
 want shift128k && t_shift128k
 want immsynth && t_immsynth
