@@ -4808,3 +4808,21 @@ Also here: the `PLIRON_RA2_EDITS` dump in `src/machinst/compile.rs` no
 longer indexes `inst_operands`/`inst_allocs` for an edit whose
 `ProgPoint` sits past the last inst (edge-position edits at end of
 function) — it was panic-prone instrumentation, now guarded.
+
+---
+
+`Layout` serde round-trips `unlikely`/`prof` (2026-12-18). The
+hand-written `Serialize`/`Deserialize` for `Layout` carried block
+order, cold flags and instructions but dropped the two PLIRON side
+tables — the per-block `brif` unlikely-arm hint (`brhint`) and the
+profile count — both read by block placement during emission. Any
+consumer of a serialized `Function` (the pliron pipeline cache above
+all) replayed a body byte-identical in every covered way yet missing
+its branch hints, and the backend placed/inverted blocks differently:
+a cache hit compiled the same CLIF to different machine code than a
+fresh compile (observed on regex-syntax `grow_amortized`: 348 vs 372
+bytes, inverted `cbz`/`cbnz`, merged vs duplicated epilogues). The
+probe trail is worth keeping in mind: the loss was invisible to every
+serde-covered hash exactly because serde skipped the fields — a
+round-trip byte comparison proves nothing about fields serialization
+never writes.

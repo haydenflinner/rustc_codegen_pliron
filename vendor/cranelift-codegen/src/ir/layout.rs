@@ -800,7 +800,7 @@ mod serde {
             S: Serializer,
         {
             // PLIRON: stored counts replace the per-block list walks.
-            let size = self.num_blocks() * 3
+            let size = self.num_blocks() * 5
                 + self
                     .blocks()
                     .map(|block| self.blocks[block].count as usize)
@@ -810,6 +810,11 @@ mod serde {
                 seq.serialize_element(&block)?;
                 seq.serialize_element(&self.blocks[block].cold)?;
                 seq.serialize_element(&self.blocks[block].count)?;
+                // PLIRON: the branch hint and profile count are compile
+                // inputs (block placement reads both) — a cache replay
+                // without them compiles a different function.
+                seq.serialize_element(&self.unlikely[block])?;
+                seq.serialize_element(&self.prof[block])?;
                 for inst in self.block_insts(block) {
                     seq.serialize_element(&inst)?;
                 }
@@ -857,6 +862,16 @@ mod serde {
                 let count = access
                     .next_element::<u32>()?
                     .ok_or_else(|| Error::missing_field("count"))?;
+
+                let unlikely = access
+                    .next_element::<u8>()?
+                    .ok_or_else(|| Error::missing_field("unlikely"))?;
+                layout.unlikely[block] = unlikely;
+
+                let prof = access
+                    .next_element::<u64>()?
+                    .ok_or_else(|| Error::missing_field("prof"))?;
+                layout.prof[block] = prof;
 
                 for _ in 0..count {
                     let inst = access
