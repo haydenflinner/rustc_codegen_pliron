@@ -343,12 +343,21 @@ fn pass(func: &mut Function, mulhi64: bool, mul: bool) -> usize {
             match data {
                 InstructionData::Unary { opcode: Opcode::Uextend, arg }
                     if rty == types::I128
-                        && pos.func.dfg.value_type(arg) == types::I64
+                        && {
+                            let aty = pos.func.dfg.value_type(arg);
+                            aty == types::I64 || (narrow_on() && aty.is_int() && aty.bits() < 64)
+                        }
                         && halves_consumed(pos.func, &uses, res, &mut seen, mul)
                         && uextend_ok(pos.func, &uses, res) =>
                 {
+                    let aty = pos.func.dfg.value_type(arg);
+                    let lo = if aty == types::I64 {
+                        arg
+                    } else {
+                        pos.ins().uextend(types::I64, arg)
+                    };
                     let z = pos.ins().iconst(types::I64, 0);
-                    pos.func.replace(inst).iconcat(arg, z);
+                    pos.func.replace(inst).iconcat(lo, z);
                     n += 1;
                 }
                 InstructionData::Ternary { opcode: Opcode::Select, args }
@@ -648,7 +657,10 @@ fn foldable_params(func: &Function, cfg: &ControlFlowGraph) -> rustc_hash::FxHas
         }
         let Some((_, d)) = def(func, v) else { return false };
         match d {
-            InstructionData::Unary { opcode: Opcode::Uextend, arg } => func.dfg.value_type(arg) == types::I64,
+            InstructionData::Unary { opcode: Opcode::Uextend, arg } => {
+                let aty = func.dfg.value_type(arg);
+                aty == types::I64 || (narrow_on() && aty.is_int() && aty.bits() < 64)
+            }
             InstructionData::Binary { opcode: Opcode::Iconcat, .. } => true,
             InstructionData::Binary { opcode: Opcode::Ishl | Opcode::Ushr, args } => {
                 konst(func, args[1]).is_some_and(|k| k & 63 == 0) && built(func, cand, args[0], depth - 1)
@@ -771,4 +783,13 @@ fn amount64(pos: &mut FuncCursor, v: Value) -> Option<Value> {
 
 fn phi_on() -> bool {
     crate::env_is("PLIRON_WIDE128_PHI", "1")
+}
+
+/// `PLIRON_WIDE128_NARROW=1` (opt-in): split `uextend.i128` of sub-64-bit
+/// integers (`i8`/`i16`/`i32`) into `iconcat (uextend.i64 x), 0`, matching
+/// `i64`. foldhash's `write_u32` on `NodeIndex(u32)` stayed wide without
+/// this, leaving `ishl.i128 x, 0` and `bor.i128 0, x` to emit 23 x64
+/// instructions (13 on aarch64) instead of 4.
+fn narrow_on() -> bool {
+    crate::env_is("PLIRON_WIDE128_NARROW", "1")
 }
