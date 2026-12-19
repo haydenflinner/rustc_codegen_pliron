@@ -1221,6 +1221,16 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // RSS/fp by ~16 MiB and wall 2.96 -> 2.85s (`regex-syntax` matches
     // `PLIRON_LTO_IR=0` memory). Output machine code is byte-identical.
     // Off switch: `PLIRON_LTO_Z=0`.
+    // 2026-12-19: cap `licm.rs::promote_loc` exit/return store-backs at 4.
+    // Giant state-machine loops (e.g. `PikeVM::search_imp`, 37 exits) blew
+    // register pressure and flushed 8 promoted slots onto every cold/panic
+    // exit. `ctime-v2` (native+wasm, macOS): -18,019 B (`regex-automata`
+    // -16,192 B / -1.71%, `regex-wasm` -1,075 B, `aho-corasick` -624 B,
+    // `regex-syntax` -128 B, 0 regressions). x86-64 `appbench` (5 PMU rounds
+    // vs LLVM, 8/8 checksums OK): `.text` -18,256 B, geomean cycles
+    // 0.9767x -> 0.9680x (-0.89%, 7/8 improved), insns 0.9894x -> 0.9896x.
+    // `=0` disables the cap.
+    ("PLIRON_LICM_PROMOTE_MAXEXITS", "4"),
     ("PLIRON_LTO_Z", "2"),
     // 2026-12-18: bound the wasm phase-(A) CLIF `FnJob` queue depth while
     // the pliron `Context` is still live, streaming finished jobs in
