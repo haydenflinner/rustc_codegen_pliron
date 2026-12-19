@@ -297,17 +297,14 @@ pub trait OperandSegmentInterface {
     /// Set the `operand_segment_sizes` attribute for this operation.
     fn set_operand_segment_sizes(&self, ctx: &Context, sizes: OperandSegmentSizesAttr) {
         let mut self_op = self.get_operation().deref_mut(ctx);
-        self_op
-            .attributes_mut()
-            .set(ctx, ATTR_KEY_OPERAND_SEGMENT_SIZES.clone(), sizes);
+        self_op.attr_set(ctx, ATTR_KEY_OPERAND_SEGMENT_SIZES.clone(), sizes);
     }
 
     /// Get the `operand_segment_sizes` attribute for this operation.
     fn get_operand_segment_sizes(&self, ctx: &Context) -> OperandSegmentSizesAttr {
         let self_op = self.get_operation().deref(ctx);
         self_op
-            .attributes()
-            .get::<OperandSegmentSizesAttr>(ctx, &ATTR_KEY_OPERAND_SEGMENT_SIZES)
+            .attr_get::<OperandSegmentSizesAttr>(ctx, &ATTR_KEY_OPERAND_SEGMENT_SIZES)
             .unwrap()
             .clone()
     }
@@ -411,8 +408,7 @@ pub trait OperandSegmentInterface {
     {
         let self_op = op.get_operation().deref(ctx);
         let Some(attr) = self_op
-            .attributes()
-            .get::<OperandSegmentSizesAttr>(ctx, &ATTR_KEY_OPERAND_SEGMENT_SIZES)
+            .attr_get::<OperandSegmentSizesAttr>(ctx, &ATTR_KEY_OPERAND_SEGMENT_SIZES)
         else {
             return verify_err!(
                 self_op.loc(),
@@ -631,8 +627,7 @@ pub trait SymbolOpInterface {
     fn get_symbol_name(&self, ctx: &Context) -> Identifier {
         let self_op = self.get_operation().deref(ctx);
         let s_attr = self_op
-            .attributes()
-            .get::<IdentifierAttr>(ctx, &ATTR_KEY_SYM_NAME)
+            .attr_get::<IdentifierAttr>(ctx, &ATTR_KEY_SYM_NAME)
             .unwrap();
         s_attr.clone().into()
     }
@@ -641,7 +636,7 @@ pub trait SymbolOpInterface {
     fn set_symbol_name(&self, ctx: &mut Context, name: Identifier) {
         let name_attr = IdentifierAttr::new(name);
         let mut self_op = self.get_operation().deref_mut(ctx);
-        self_op.attributes_mut().set(ctx, ATTR_KEY_SYM_NAME.clone(), name_attr);
+        self_op.attr_set(ctx, ATTR_KEY_SYM_NAME.clone(), name_attr);
     }
 
     fn verify(op: &dyn Op, ctx: &Context) -> Result<()>
@@ -650,8 +645,7 @@ pub trait SymbolOpInterface {
     {
         let self_op = op.get_operation().deref(ctx);
         if self_op
-            .attributes()
-            .get::<IdentifierAttr>(ctx, &ATTR_KEY_SYM_NAME)
+            .attr_get::<IdentifierAttr>(ctx, &ATTR_KEY_SYM_NAME)
             .is_none()
         {
             return verify_err!(op.loc(ctx), SymbolOpInterfaceErr);
@@ -1716,7 +1710,7 @@ pub trait CallOpInterface {
         Self: Sized,
     {
         let op = op.get_operation().deref(ctx);
-        let Some(callee_type_attr) = op.attributes().get::<TypeAttr>(ctx, &ATTR_KEY_CALLEE_TYPE) else {
+        let Some(callee_type_attr) = op.attr_get::<TypeAttr>(ctx, &ATTR_KEY_CALLEE_TYPE) else {
             return verify_err!(op.loc(), CallOpInterfaceErr::CalleeTypeAttrNotFoundErr);
         };
         if !type_impls::<dyn FunctionTypeInterface>(&*callee_type_attr.get_type(ctx).deref(ctx)) {
@@ -1745,8 +1739,7 @@ pub trait CallOpInterface {
     fn callee_type(&self, ctx: &Context) -> TypeHandle {
         let self_op = self.get_operation().deref(ctx);
         self_op
-            .attributes()
-            .get::<TypeAttr>(ctx, &ATTR_KEY_CALLEE_TYPE)
+            .attr_get::<TypeAttr>(ctx, &ATTR_KEY_CALLEE_TYPE)
             .unwrap()
             .get_type(ctx)
     }
@@ -1755,9 +1748,7 @@ pub trait CallOpInterface {
     fn set_callee_type(&self, ctx: &mut Context, callee_ty: TypeHandle) {
         let mut self_op = self.get_operation().deref_mut(ctx);
         let ty_attr = TypeAttr::new(callee_ty);
-        self_op
-            .attributes_mut()
-            .set(ctx, ATTR_KEY_CALLEE_TYPE.clone(), ty_attr);
+        self_op.attr_set(ctx, ATTR_KEY_CALLEE_TYPE.clone(), ty_attr);
     }
 }
 

@@ -111,6 +111,12 @@ pub struct Context {
     /// PLIRON: flat pool of block-argument nodes (DoD step 5).
     pub(crate) block_arg_pool:
         RefCell<Vec<crate::basic_block::BlockArgument>>,
+    /// PLIRON: flat pool of operation attribute `(key_id, AttrInstId)` pairs
+    /// (8 bytes/entry; each `Operation` stores an `OpSpan`).
+    pub(crate) op_attr_pool: RefCell<Vec<(u32, crate::attribute::AttrInstId)>>,
+    /// PLIRON: per-`Context` intern table for operation attribute keys.
+    pub(crate) attr_keys: RefCell<Vec<Identifier>>,
+    pub(crate) attr_key_ids: RefCell<HMap<Identifier, u32>>,
     /// Registered [Dialect]s.
     pub(crate) dialects: HMap<DialectName, Dialect>,
     /// Storage for uniqued [TypeObj]s.
@@ -171,6 +177,7 @@ impl Context {
             + v(&self.op_successor_pool.borrow())
             + v(&self.block_arg_pool.borrow())
             + v(&self.op_region_pool.borrow())
+            + v(&self.op_attr_pool.borrow())
     }
 
     pub fn mem_report(&self) -> alloc::string::String {
@@ -192,6 +199,7 @@ impl Context {
             v("succs", &self.op_successor_pool.borrow()),
             v("bargs", &self.block_arg_pool.borrow()),
             v("regions", &self.op_region_pool.borrow()),
+            v("attrs", &self.op_attr_pool.borrow()),
         ]
         .join(" ")
     }
@@ -275,6 +283,7 @@ impl Context {
         let operands = compact_op_pool!(op_operand_pool, operands);
         let successors = compact_op_pool!(op_successor_pool, successors);
         let regions = compact_op_pool!(op_region_pool, regions);
+        let _attrs = compact_op_pool!(op_attr_pool, attrs);
 
         let mut owners: Vec<(u32, u32, Ptr<BasicBlock>)> = Vec::new();
         for (idx, cell) in self.basic_blocks.iter() {
@@ -348,6 +357,7 @@ impl Context {
         self.op_successor_pool.borrow_mut().reserve(ops / 2 + 256);
         self.block_arg_pool.borrow_mut().reserve(ops / 2 + 256);
         self.op_region_pool.borrow_mut().reserve(1024);
+        self.op_attr_pool.borrow_mut().reserve(ops + 1024);
         // Uses run a little ahead of operands (successors add more).
         self.use_links.borrow_mut().arena.reserve(ops * 2 + 2048);
     }
@@ -364,6 +374,24 @@ impl Context {
         let uid = self.value_counter.get();
         self.value_counter.set(uid + 1);
         uid
+    }
+
+    /// PLIRON: intern an operation attribute key to a per-`Context` `u32`.
+    pub(crate) fn intern_attr_key(&self, k: &Identifier) -> u32 {
+        if let Some(&id) = self.attr_key_ids.borrow().get(k) {
+            return id;
+        }
+        let mut keys = self.attr_keys.borrow_mut();
+        let id = keys.len() as u32;
+        keys.push(k.clone());
+        self.attr_key_ids.borrow_mut().insert(k.clone(), id);
+        id
+    }
+
+    /// PLIRON: look up an already-interned attribute key id without allocating.
+    #[inline]
+    pub(crate) fn attr_key_id(&self, k: &Identifier) -> Option<u32> {
+        self.attr_key_ids.borrow().get(k).copied()
     }
 
     // PLIRON: `get_new_use_uid`/`use_counter` removed — use uids now
@@ -387,6 +415,9 @@ impl Default for Context {
             op_result_pool: RefCell::new(Vec::new()),
             op_operand_pool: RefCell::new(Vec::new()),
             block_arg_pool: RefCell::new(Vec::new()),
+            op_attr_pool: RefCell::new(Vec::new()),
+            attr_keys: RefCell::new(Vec::new()),
+            attr_key_ids: RefCell::new(HMap::default()),
             dialects: HMap::default(),
             type_store: UniqueStore::default(),
             uniqued_any_store: UniqueStore::default(),

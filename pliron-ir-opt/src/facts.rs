@@ -26,11 +26,11 @@ fn key(k: &str) -> Identifier {
 
 /// A boolean `pliron_*` fact on `op`.
 pub fn flag(ctx: &Context, op: Ptr<Operation>, k: &str) -> bool {
-    op.deref(ctx).attributes.get::<BoolAttr>(ctx, &key(k)).is_some_and(|b| bool::from(b.clone()))
+    op.deref(ctx).attr_get::<BoolAttr>(ctx, &key(k)).is_some_and(|b| bool::from(b.clone()))
 }
 
 fn string(ctx: &Context, op: Ptr<Operation>, k: &str) -> Option<String> {
-    op.deref(ctx).attributes.get::<StringAttr>(ctx, &key(k)).map(|s| String::from(s.clone()))
+    op.deref(ctx).attr_get::<StringAttr>(ctx, &key(k)).map(|s| String::from(s.clone()))
 }
 
 /// A load's `range` (`start..=end`, wrapping: `start > end` wraps around).
@@ -72,7 +72,7 @@ pub fn report(ctx: &Context, st: &crate::state::State) {
         }
         for b in crate::inline::blocks(ctx, f.op) {
             for op in crate::inline::ops(ctx, b) {
-                if let Some(fl) = op.deref(ctx).attributes.get::<pliron_llvm::attributes::IntegerOverflowFlagsAttr>(
+                if let Some(fl) = op.deref(ctx).attr_get::<pliron_llvm::attributes::IntegerOverflowFlagsAttr>(
                     ctx,
                     &pliron_llvm::op_interfaces::ATTR_KEY_INTEGER_OVERFLOW_FLAGS,
                 ) {

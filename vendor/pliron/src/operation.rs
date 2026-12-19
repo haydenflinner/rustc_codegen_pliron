@@ -131,8 +131,9 @@ pub struct Operation {
     /// Links to the parent [BasicBlock] and
     /// previous and next [Operation]s in the block.
     block_links: BlockLinks,
-    /// A dictionary of attributes.
-    pub attributes: AttributeDict,
+    /// PLIRON: span of `(key_id, AttrInstId)` pairs into `Context::op_attr_pool`
+    /// (8 bytes inline instead of a 48-byte `SmallMap` that spills on the 2nd attr).
+    pub(crate) attrs: OpSpan,
     /// Regions contained inside this operation: a span into
     /// `Context::op_region_pool` (PLIRON, DoD step 5). Most ops hold a
     /// zero-length span.
@@ -354,7 +355,7 @@ impl Operation {
             operands: OpSpan::default(),
             successors: OpSpan::default(),
             block_links: BlockLinks::default(),
-            attributes: AttributeDict::default(),
+            attrs: OpSpan::default(),
             regions: OpSpan::default(),
             loc: CompactLoc::Unknown,
         };
@@ -421,17 +422,230 @@ impl Operation {
         self.loc.dbg()
     }
 
-    /// PLIRON: attribute dictionary accessor. Prefer this over direct
-    /// `.attributes` field reads so the backing store can change shape.
+    /// PLIRON: operation attribute accessors backed by `Context::op_attr_pool`.
     #[inline]
-    pub fn attributes(&self) -> &crate::attribute::AttributeDict {
-        &self.attributes
+    pub fn attr_len(&self) -> usize {
+        self.attrs.len as usize
     }
 
-    /// PLIRON: mutable attribute dictionary accessor.
     #[inline]
-    pub fn attributes_mut(&mut self) -> &mut crate::attribute::AttributeDict {
-        &mut self.attributes
+    pub fn attr_is_empty(&self) -> bool {
+        self.attrs.len == 0
+    }
+
+    #[inline]
+    pub fn attr_get_id(&self, ctx: &Context, k: &crate::identifier::Identifier) -> Option<crate::attribute::AttrInstId> {
+        if self.attrs.len == 0 {
+            return None;
+        }
+        let kid = ctx.attr_key_id(k)?;
+        let pool = ctx.op_attr_pool.borrow();
+        pool[self.attrs.range()]
+            .iter()
+            .find_map(|&(id, v)| (id == kid).then_some(v))
+    }
+
+    #[inline]
+    pub fn attr_get_obj<'c>(
+        &self,
+        ctx: &'c Context,
+        k: &crate::identifier::Identifier,
+    ) -> Option<&'c crate::attribute::AttrObj> {
+        self.attr_get_id(ctx, k)
+            .map(|id| crate::attribute::attr_get(ctx, id))
+    }
+
+    #[inline]
+    pub fn attr_get<'c, T: crate::attribute::Attribute>(
+        &self,
+        ctx: &'c Context,
+        k: &crate::identifier::Identifier,
+    ) -> Option<&'c T> {
+        self.attr_get_obj(ctx, k)
+            .and_then(|ao| ao.downcast_ref::<T>())
+    }
+
+    pub fn attr_get_as<'c, T: ?Sized + crate::attribute::AttrInterfaceMarker + 'static>(
+        &self,
+        ctx: &'c Context,
+        k: &crate::identifier::Identifier,
+    ) -> Option<&'c T> {
+        let id = self.attr_get_id(ctx, k)?;
+        if !crate::attribute::attr_impls_id::<T>(ctx, id) {
+            return None;
+        }
+        crate::attribute::attr_cast::<T>(&**crate::attribute::attr_get(ctx, id))
+    }
+
+    pub fn attr_impls<T: ?Sized + crate::attribute::AttrInterfaceMarker + 'static>(
+        &self,
+        ctx: &Context,
+        k: &crate::identifier::Identifier,
+    ) -> bool {
+        self.attr_get_id(ctx, k)
+            .is_some_and(|id| crate::attribute::attr_impls_id::<T>(ctx, id))
+    }
+
+    pub fn attr_set_id(
+        &mut self,
+        ctx: &Context,
+        k: crate::identifier::Identifier,
+        val: crate::attribute::AttrInstId,
+    ) {
+        let kid = ctx.intern_attr_key(&k);
+        let mut pool = ctx.op_attr_pool.borrow_mut();
+        let range = self.attrs.range();
+        if let Some(slot) = pool[range.clone()].iter_mut().find(|(id, _)| *id == kid) {
+            slot.1 = val;
+            return;
+        }
+        // Append in place when this op owns the pool tail (common during IR build).
+        if self.attrs.len == 0 {
+            let off = pool.len() as u32;
+            pool.push((kid, val));
+            self.attrs = OpSpan { off, len: 1 };
+        } else if range.end == pool.len() {
+            pool.push((kid, val));
+            self.attrs.len += 1;
+        } else {
+            let new_off = pool.len() as u32;
+            let len = self.attrs.len;
+            pool.reserve(len as usize + 1);
+            for i in range {
+                let entry = pool[i];
+                pool.push(entry);
+            }
+            pool.push((kid, val));
+            self.attrs = OpSpan {
+                off: new_off,
+                len: len + 1,
+            };
+        }
+    }
+
+    pub fn attr_set<T: crate::attribute::Attribute>(
+        &mut self,
+        ctx: &Context,
+        k: crate::identifier::Identifier,
+        v: T,
+    ) {
+        if crate::attribute::attr_stats_on() {
+            crate::attribute::ATTR_STATS_SET.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            crate::attribute::attr_stats_key(&k, v.get_attr_id());
+        }
+        let id = crate::attribute::intern_attr(ctx, v);
+        self.attr_set_id(ctx, k, id);
+    }
+
+    pub fn attr_set_obj(
+        &mut self,
+        ctx: &Context,
+        k: crate::identifier::Identifier,
+        v: crate::attribute::AttrObj,
+    ) {
+        let id = crate::attribute::attr_intern(ctx, v);
+        self.attr_set_id(ctx, k, id);
+    }
+
+    pub fn attr_remove(
+        &mut self,
+        ctx: &Context,
+        k: &crate::identifier::Identifier,
+    ) -> Option<crate::attribute::AttrInstId> {
+        if self.attrs.len == 0 {
+            return None;
+        }
+        let kid = ctx.attr_key_id(k)?;
+        let mut pool = ctx.op_attr_pool.borrow_mut();
+        let range = self.attrs.range();
+        let rel = pool[range.clone()].iter().position(|&(id, _)| id == kid)?;
+        let idx = range.start + rel;
+        let last = range.end - 1;
+        let removed = pool[idx].1;
+        pool.swap(idx, last);
+        self.attrs.len -= 1;
+        Some(removed)
+    }
+
+    pub fn attr_dict(&self, ctx: &Context) -> AttributeDict {
+        if self.attrs.len == 0 {
+            return AttributeDict::default();
+        }
+        let keys = ctx.attr_keys.borrow();
+        let pool = ctx.op_attr_pool.borrow();
+        let mut d = AttributeDict::default();
+        for &(kid, val) in &pool[self.attrs.range()] {
+            d.0.insert(keys[kid as usize].clone(), val);
+        }
+        d
+    }
+
+    pub fn attr_dict_skip_outlined(&self, ctx: &Context) -> AttributeDict {
+        if self.attrs.len == 0 {
+            return AttributeDict::default();
+        }
+        let keys = ctx.attr_keys.borrow();
+        let pool = ctx.op_attr_pool.borrow();
+        let mut d = AttributeDict::default();
+        for &(kid, val) in &pool[self.attrs.range()] {
+            if !crate::attribute::attr_should_outline_id(ctx, val) {
+                d.0.insert(keys[kid as usize].clone(), val);
+            }
+        }
+        d
+    }
+
+    pub fn set_attr_dict(&mut self, ctx: &Context, dict: &AttributeDict) {
+        if dict.0.is_empty() {
+            self.attrs = OpSpan::default();
+            return;
+        }
+        let ids: alloc::vec::Vec<(u32, crate::attribute::AttrInstId)> = dict
+            .0
+            .iter()
+            .map(|(k, &v)| (ctx.intern_attr_key(k), v))
+            .collect();
+        let mut pool = ctx.op_attr_pool.borrow_mut();
+        let off = pool.len() as u32;
+        let len = ids.len() as u32;
+        pool.extend(ids);
+        self.attrs = OpSpan { off, len };
+    }
+
+    pub fn attr_has_outlined(&self, ctx: &Context) -> bool {
+        if self.attrs.len == 0 {
+            return false;
+        }
+        let pool = ctx.op_attr_pool.borrow();
+        pool[self.attrs.range()]
+            .iter()
+            .any(|&(_, val)| crate::attribute::attr_should_outline_id(ctx, val))
+    }
+
+    pub fn attr_any_key(&self, ctx: &Context, pred: impl Fn(&crate::identifier::Identifier) -> bool) -> bool {
+        if self.attrs.len == 0 {
+            return false;
+        }
+        let keys = ctx.attr_keys.borrow();
+        let pool = ctx.op_attr_pool.borrow();
+        pool[self.attrs.range()]
+            .iter()
+            .any(|&(kid, _)| pred(&keys[kid as usize]))
+    }
+
+    pub fn attr_find_key_str(
+        &self,
+        ctx: &Context,
+        key_name: &str,
+    ) -> Option<crate::attribute::AttrInstId> {
+        if self.attrs.len == 0 {
+            return None;
+        }
+        let keys = ctx.attr_keys.borrow();
+        let pool = ctx.op_attr_pool.borrow();
+        pool[self.attrs.range()]
+            .iter()
+            .find_map(|&(kid, val)| (keys[kid as usize].as_ref() == key_name).then_some(val))
     }
 
     /// PLIRON: raw result-node slice borrowed from the context pool
@@ -1368,7 +1582,7 @@ pub fn verify_operation(opr: Ptr<Operation>, ctx: &Context) -> Result<()> {
 impl Verify for Operation {
     fn verify(&self, ctx: &Context) -> Result<()> {
         fn verify_inner(opr: &Operation, ctx: &Context) -> Result<()> {
-            opr.attributes()
+            opr.attr_dict_skip_outlined(ctx)
                 .iter(ctx)
                 .try_for_each(|(_, attr)| verify_attr(&**attr, ctx))?;
             opr.operands_slice(ctx)

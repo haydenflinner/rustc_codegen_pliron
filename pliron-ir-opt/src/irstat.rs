@@ -172,7 +172,7 @@ pub fn report(ctx: &Context, st: &State, phase: &str) {
                     o.operands(ctx).map(opk).collect::<Vec<_>>(),
                     format!(
                         "{}:{}",
-                        o.attributes().disp(ctx),
+                        o.attr_dict(ctx).disp(ctx),
                         o.results(ctx).map(|r| r.get_type(ctx).disp(ctx).to_string()).collect::<Vec<_>>().join(",")
                     ),
                 );

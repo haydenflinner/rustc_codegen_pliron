@@ -95,7 +95,9 @@ pub fn set_operation_result_name(
     let num_results = op.get_num_results();
     assert!(res_idx < num_results);
 
-    set_name_in_attr_map(ctx, op.attributes_mut(), res_idx, name);
+    let mut dict = op.attr_dict(ctx);
+    set_name_in_attr_map(ctx, &mut dict, res_idx, name);
+    op.set_attr_dict(ctx, &dict);
 }
 
 /// Insert a name for a result in an [Operation] at the given index,
@@ -111,7 +113,9 @@ pub fn insert_operation_result_name(
     let num_results = op.get_num_results();
     assert!(res_idx <= num_results);
 
-    insert_name_in_attr_map(ctx, op.attributes_mut(), res_idx, name);
+    let mut dict = op.attr_dict(ctx);
+    insert_name_in_attr_map(ctx, &mut dict, res_idx, name);
+    op.set_attr_dict(ctx, &dict);
 }
 
 /// Remove the name for a result in an [Operation] at the given index,
@@ -122,7 +126,9 @@ pub fn remove_operation_result_name(ctx: &Context, op: Ptr<Operation>, res_idx: 
     let num_results = op.get_num_results();
     assert!(res_idx < num_results);
 
-    remove_name_from_attr_map(ctx, op.attributes_mut(), res_idx);
+    let mut dict = op.attr_dict(ctx);
+    remove_name_from_attr_map(ctx, &mut dict, res_idx);
+    op.set_attr_dict(ctx, &dict);
 }
 
 /// Get name for a result in an [Operation].
@@ -132,7 +138,7 @@ pub fn get_operation_result_name(
     res_idx: usize,
 ) -> Option<Identifier> {
     let op = &*op.deref(ctx);
-    get_name_from_attr_map(ctx, op.attributes(), res_idx)
+    get_name_from_attr_map(ctx, &op.attr_dict(ctx), res_idx)
 }
 
 /// Set the name for an argument in a [BasicBlock].

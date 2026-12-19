@@ -178,7 +178,7 @@ fn op_eq_map(
         return EqResult::FirstNEQOps((lhs, rhs));
     }
 
-    if !attributes_eq(ctx, ignore_config, lhs_ref.attributes(), rhs_ref.attributes()) {
+    if !attributes_eq(ctx, ignore_config, &lhs_ref.attr_dict(ctx), &rhs_ref.attr_dict(ctx)) {
         return EqResult::FirstNEQOps((lhs, rhs));
     }
 
@@ -464,7 +464,7 @@ fn hash_op_shell(
             op_ref.loc().stable_hash(ctx, state);
         }
 
-        attributes_hash(ctx, ignore_config, op_ref.attributes(), state);
+        attributes_hash(ctx, ignore_config, &op_ref.attr_dict(ctx), state);
 
         for res in op_ref.results(ctx) {
             res.get_type(ctx).stable_hash(ctx, state);

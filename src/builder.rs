@@ -219,7 +219,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         attr: A,
     ) {
         let c = self.cx.pctx.borrow();
-        op.deref_mut(&c).attributes.set(&c, key, attr);
+        op.deref_mut(&c).attr_set(&c, key, attr);
     }
 
     fn note(&mut self, v: Value, key: pliron::identifier::Identifier) {

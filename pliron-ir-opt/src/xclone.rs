@@ -445,7 +445,7 @@ pub fn clone_func_body_into(
                     .collect();
                 let num_operands = or.get_num_operands();
                 let num_regions = or.num_regions();
-                let attrs = xc.remap_dict(src, dst, or.attributes(), &callee_key, remap_ident)?;
+                let attrs = xc.remap_dict(src, dst, &or.attr_dict(src), &callee_key, remap_ident)?;
                 let loc = or.loc();
                 if matches!(loc, pliron::location::Location::Dbg(_)) {
                     return Err(Unsupported("dbg-loc"));
@@ -462,7 +462,7 @@ pub fn clone_func_body_into(
                 );
                 {
                     let mut nr = new_op.deref_mut(dst);
-                    *nr.attributes_mut() = attrs;
+                    nr.set_attr_dict(dst, &attrs);
                     nr.set_loc(loc);
                 }
                 new_op
@@ -532,7 +532,7 @@ pub fn prescan_func_body(
             for t in or.result_types(src).collect::<Vec<_>>() {
                 xc.remap_type(src, dst, t)?;
             }
-            xc.remap_dict(src, dst, or.attributes(), &callee_key, remap_ident)?;
+            xc.remap_dict(src, dst, &or.attr_dict(src), &callee_key, remap_ident)?;
             if matches!(or.loc(), pliron::location::Location::Dbg(_)) {
                 return Err(Unsupported("dbg-loc"));
             }

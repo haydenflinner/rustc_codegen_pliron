@@ -922,16 +922,13 @@ pub fn fold_niche_discr(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) ->
                 let loc = op.deref(ctx).loc();
                 let cold_attr = op
                     .deref(ctx)
-                    .attributes
-                    .0
-                    .get(&pliron::ident!("pliron_cold_cases"))
-                    .cloned();
+                    .attr_get_id(ctx, &pliron::ident!("pliron_cold_cases"));
                 let new_sw = SwitchOp::new(ctx, raw, def_dest, def_opds, new_cases).get_operation();
                 {
                     let mut nref = new_sw.deref_mut(ctx);
                     nref.set_loc(loc);
                     if let Some(ca) = cold_attr {
-                        nref.attributes.0.insert(pliron::ident!("pliron_cold_cases"), ca);
+                        nref.attr_set_id(ctx, pliron::ident!("pliron_cold_cases"), ca);
                     }
                 }
                 if let Some(pe) = st.prof_edges.remove(op) {

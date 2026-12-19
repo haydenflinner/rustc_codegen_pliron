@@ -319,7 +319,7 @@ pub(crate) fn attr_impls_id<T: ?Sized + AttrInterfaceMarker + 'static>(
 
 /// PLIRON: `attr_should_outline` on an interned entry — the iface list
 /// short-circuits the cast for the (common) non-outlined case.
-fn attr_should_outline_id(ctx: &Context, id: AttrInstId) -> bool {
+pub(crate) fn attr_should_outline_id(ctx: &Context, id: AttrInstId) -> bool {
     attr_impls_id::<dyn OutlinedAttr>(ctx, id)
         && attr_cast::<dyn OutlinedAttr>(&**attr_get(ctx, id))
             .is_some_and(|attr| OutlinedAttr::outline(attr, ctx))

@@ -439,7 +439,7 @@ pub fn canonical_syntax_print(
         opid.print(ctx, state),
         operands.print(ctx, state),
         successors.print(ctx, state),
-        op.attributes().clone_skip_outlined(ctx).print(ctx, state),
+        op.attr_dict_skip_outlined(ctx).print(ctx, state),
         op_type.print(ctx, state),
     )?;
 
@@ -523,7 +523,7 @@ fn canonical_syntax_parse_impl<'a>(
                         successors.clone(),
                         0,
                     );
-                    *opr.deref_mut(ctx).attributes_mut() = attr_dict.clone();
+                    opr.deref_mut(ctx).set_attr_dict(ctx, &attr_dict);
                     process_parsed_ssa_defs(parsable_state, &results, opr)?;
                     Ok(opr).into_parse_result()
                 })

@@ -406,7 +406,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
                         g.mutable, g.tls, g.linkage, g.init.is_some(), images.0.get(&sym).is_some_and(|i| i.is_some())
                     ),
                 };
-                let fname = f.deref(ctx).attributes.0.iter().find_map(|(k, v)| (k.to_string() == "sym_name").then(|| format!("{v:?}"))).unwrap_or_default();
+                let fname = f.deref(ctx).attr_find_key_str(ctx, "sym_name").map(|v| format!("{v:?}")).unwrap_or_default();
                 tracing::debug!(target: "pliron::constload", "constload miss: {sym}+{off} in {fname}: {why}");
             }
             continue;

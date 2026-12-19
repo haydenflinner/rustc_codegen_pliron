@@ -232,7 +232,7 @@ fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping)
             op_ref.result_types(ctx).collect::<Vec<_>>(),
             successors,
             op_ref.num_regions(),
-            op_ref.attributes().clone(),
+            op_ref.attr_dict(ctx),
             op_ref.loc(),
         )
     };
@@ -250,7 +250,7 @@ fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping)
     );
     {
         let mut new_ref = new_op.deref_mut(ctx);
-        *new_ref.attributes_mut() = attributes;
+        new_ref.set_attr_dict(ctx, &attributes);
         new_ref.set_loc(loc);
     }
 

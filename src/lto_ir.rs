@@ -1275,7 +1275,7 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
                     or.result_types(ctx).collect::<Vec<_>>(),
                     or.operands(ctx).collect::<Vec<_>>(),
                     or.successors(ctx).collect::<Vec<_>>(),
-                    or.attributes().clone(),
+                    or.attr_dict(ctx),
                 )
             };
             let result_types: Vec<u32> = rtypes_h
@@ -2255,7 +2255,7 @@ fn decode_body(
                 successors,
                 0,
             );
-            *new_op.deref_mut(ctx).attributes_mut() = attrs;
+            new_op.deref_mut(ctx).set_attr_dict(ctx, &attrs);
             new_op.insert_at_back(nb, ctx);
             for r in new_op.deref(ctx).results(ctx) {
                 vals.push(r);

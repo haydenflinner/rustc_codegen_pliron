@@ -74,6 +74,18 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   frees a block and its contents when the caller already dropped every
   use (the inliner's `erase_body`), skipping `erase`'s second
   `drop_all_uses` and per-op use scans.
+- **Operation attributes in flat pool (`OpSpan`)** (`src/operation.rs`,
+  `src/context.rs`, `src/attribute.rs`, `src/irbuild/{cloning,equivalence}.rs`,
+  `src/irfmt/outlined.rs`, `src/builtin/{given_names,op_interfaces,ops}.rs`,
+  `src/op.rs`, `pliron-derive/src/{derive_op,derive_format}.rs`,
+  `pliron-llvm/src/{op_interfaces,metadata,attributes,ops}.rs`):
+  `Operation` stores an 8-byte `OpSpan` into `Context::op_attr_pool`
+  (`Vec<(u32, AttrInstId)>`, 8 bytes/entry with per-`Context` interned key ids)
+  instead of an inline 48-byte `SmallMap<Identifier, AttrInstId, 1>` that
+  spilled to a heap `Vec` on the second attribute (62,137 spills on
+  `regex-syntax`, ~23 distinct static keys). `attr_set_id` appends in place
+  at the pool tail and updates/removes in place; `compact_ir_pools` compacts
+  `op_attr_pool` too. `BasicBlock::attributes` is unchanged.
 - **No duplicate `concrete_op` on `Operation`** (`src/operation.rs`,
   `src/irbuild/cloning.rs`, `src/irbuild/equivalence.rs`):
   `Operation::new` records `ConcreteOpInfo` only in `ctx.op_kind` via

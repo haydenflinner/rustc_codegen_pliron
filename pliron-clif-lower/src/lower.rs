@@ -6712,7 +6712,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             return;
         }
         let ctx = self.ctx;
-        let Some(fl) = op.deref(ctx).attributes.get::<pliron_llvm::attributes::IntegerOverflowFlagsAttr>(
+        let Some(fl) = op.deref(ctx).attr_get::<pliron_llvm::attributes::IntegerOverflowFlagsAttr>(
             ctx,
             &pliron_llvm::op_interfaces::ATTR_KEY_INTEGER_OVERFLOW_FLAGS,
         ) else {
