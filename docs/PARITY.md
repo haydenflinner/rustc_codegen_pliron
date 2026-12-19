@@ -43,30 +43,30 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-19**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `7c797dd1` (`ctime-v2` 8 inputs refreshed on `7c797dd1`;
-`SPD`, `STK`, `wasmbench.wasm` from Round 20 `e5d6bd47` `parity.py`; `COR` **fresh**
+nightly-2026-10-22, backend `86364df5` (`ctime-v2` 8 inputs and `STK` refreshed on `86364df5`;
+`SPD` and `wasmbench.wasm` from Round 20 `e5d6bd47` `parity.py`; `COR` **fresh**
 from 2026-12-19 20/20 `crates.py --tier 1` run on `7eda90ef`,
-`gate.py --only wasm` passed in 36.3 s, full gate **159/159** green on `7c797dd1` in 766.0 s). Note: `parity.py`'s
+`gate.py --only wasm` passed in 26.8 s on `a541ffdb`, full gate **159/159** green on `650084ba` in 779.9 s). Note: `parity.py`'s
 wasm run uses single-layout `bench/wasm/run.sh` (no `--perturb`); `PLIRON_LUTCORR`
 `strwork` was verified with `--perturb=8 --best` (`-1.3%`,
 `history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`).
 
-**Overall 100** (`100.09` on `ctime-v2` incl. fresh `COR 100`; Round 20 `e5d6bd47`: `99.91`;
+**Overall 100** (`100.18` on `ctime-v2` incl. fresh `COR 100`; `7c797dd1`: `100.09`; Round 20 `e5d6bd47`: `99.91`;
 Round 18 `19689078`: `99.65`; Round 15 `6806f92c`: `100` / `99` no-COR; prior `ctime-v1`
 Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-12-08 pre-repart: 97,
 2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **107** | **99** | **87** | **90** | **102** | **100** |
+| **107** | **99** | **88** | **92** | **101** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
 | SPD runtime speed | 30 | 0.902 | 107 | native 0.883 · wasm 0.922 (`e5d6bd47`, single-layout wasm) |
-| CMP compile time | 15 | 1.013 | 99 | 8 inputs, `ctime-v2` (`7c797dd1`; `v1` geomean **`0.972`**; kernels 1.140x, kernels-wasm 0.825x, regex-syntax 1.001x, regex-wasm 0.835x, syn 1.104x, **aho-corasick 0.962x**, regex-automata 1.322x, gimli 1.007x) |
-| MEM compile memory | 10 | 1.194 | 87 | peak RSS, 8 inputs, `ctime-v2` (`7c797dd1`; `v1` geomean **`1.171`**; kernels 1.189x, kernels-wasm 1.185x, regex-syntax 1.281x, regex-wasm 1.179x, **syn 1.033x**, aho-corasick 1.331x, regex-automata 1.373x, **gimli 1.031x**) |
-| SIZ code size | 10 | 1.146 | 90 | machine code, 8 inputs, `ctime-v2` (`1.147`; `v1` **`1.123`**) + wasm module `1.139` (`wasmbench.wasm` 110,958 vs 97,403 B; kernels 1.275x, kernels-wasm 1.196x, regex-syntax 1.235x, regex-wasm 1.162x, **syn 0.815x**, aho-corasick 1.285x, regex-automata 1.446x, **gimli 0.901x**) |
-| STK stack frames | 15 | 0.975 | 102 | regex-syntax, 339 shared fns (`48,096` B vs LLVM `49,312` B) |
+| CMP compile time | 15 | 1.012 | 99 | 8 inputs, `ctime-v2` (`86364df5`; `v1` geomean **`0.950`**; kernels 1.070x, kernels-wasm 0.815x, regex-syntax 1.039x, regex-wasm 0.795x, syn 1.073x, **aho-corasick 1.001x**, regex-automata 1.430x, **gimli 0.996x**) |
+| MEM compile memory | 10 | 1.187 | 88 | peak RSS, 8 inputs, `ctime-v2` (`86364df5`; `v1` geomean **`1.166`**; kernels 1.203x, kernels-wasm 1.189x, regex-syntax 1.263x, regex-wasm 1.184x, **syn 1.008x**, aho-corasick 1.318x, regex-automata 1.342x, **gimli 1.032x**) |
+| SIZ code size | 10 | 1.124 | 92 | machine code, 8 inputs, `ctime-v2` (**`1.122`**; `v1` **`1.107`**; 6-native sum `2,021,596` vs `1,964,080 B` = **`1.029x`**) + wasm module `1.139` (`wasmbench.wasm` 110,958 vs 97,403 B; kernels 1.267x, kernels-wasm 1.196x, regex-syntax 1.208x, regex-wasm 1.157x, **syn 0.784x**, aho-corasick 1.257x, regex-automata 1.379x, **gimli 0.874x**) |
+| STK stack frames | 15 | 0.986 | 101 | regex-syntax, 339 shared fns (`48,608` B vs LLVM `49,312` B) |
 | COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 tier-1 crates (**fresh** 2026-12-19 run on `7eda90ef`, `aarch64-apple-darwin`; `big-vps` last run 2026-12-08) |
 
 Correctness inputs: fresh 2026-12-19 tier-1 `crates.py` run on
