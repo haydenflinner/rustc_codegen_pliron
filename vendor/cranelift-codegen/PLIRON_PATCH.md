@@ -4898,3 +4898,36 @@ amortized and saves `-5,216 B` across the 5 non-stub native AArch64
 `ctime-v2` crates (`-C codegen-units=1`, debug dylib, 0 regressions):
 `regex-automata -2,848 B`, `syn -1,856 B`, `regex-syntax -512 B`,
 `kernels`/`gimli +0 B`.
+
+---
+
+`PLIRON_PLACE_MERGE` (2026-12-19; opt-in `=1..5`, then default `5`, `=0`
+off; all targets). In `machinst/placement.rs`, `better_pred` only deferred
+a successor `s` when a single unplaced predecessor outweighed `tail -> s`
+(`pw > w`). On multi-exit loops and switches (`write_toml_value`'s 12-way
+escape merge `b21`, `miniz_oxide` `compress_inner`/`decompress_fast`), the
+first exit grabbed `s` immediately and stranded the remaining sibling arms
+after `s` with long backward jumps (`bwd` 34 vs LLVM 3 in `write_toml_value`,
+50 vs 12 in `compress_inner`, 23 vs 10 in `decompress_fast`). Under
+`PLIRON_PLACE_MERGE=5`:
+- Defer `s` when the sum of its other unplaced non-back-edge in-region
+  predecessors exceeds `w`, OR when any unplaced non-back-edge peer has
+  weight `>= 0.25 * w` (`unplaced_max > 0.0`). Asymmetric 89/11 `if/else`
+  diamonds (`0.11 < 0.2225`) remain un-deferred so the hot arm still falls
+  through.
+- In a single O(n) pass after `PLIRON_PLACEFIX`, when a contiguous run of
+  non-empty, non-head single-successor blocks all jump to the immediately
+  following merge `s`, swap the hottest non-fallen-into block into the last
+  slot so it keeps the fallthrough edge.
+
+Measured on x86-64 Linux (`big-vps`, `appbench`, 7 interleaved rounds vs
+fresh LLVM, 8/8 exact checksums): geomean vs `01574690` (`m0`) **ins
+`0.9987x`, cyc `0.9868x` (`-1.32%`), br `0.9932x`, bm `0.9504x`
+(`-4.96%`), l1i `0.9985x`**, `text` segment **`4,761,138 -> 4,729,245 B`
+(`-31,893 B`)**; geomean vs LLVM **ins `0.9935x`, cyc `0.9720x`, br
+`1.0117x`, bm `0.9674x`** (`hashbrown_100k` `cyc 0.9957 -> 0.9553x`, `br
+0.9972 -> 0.9474x`, `bm 1.1085 -> 0.9428x`; `flate2_deflate` `cyc 1.0590 ->
+1.0388x`, `compress_inner` bwd `50 -> 18`; `write_toml_value` bwd `34 ->
+12`; `decompress_fast` bwd `23 -> 7`; `regex_search` `ins 1.0294 ->
+1.0279x`, `br 1.1077 -> 1.0994x`, `bm 1.0011 -> 0.9370x`, `cyc 0.9537 ->
+0.9429x`). Regression: `pliron-clif-opt/tests/place_merge.rs`.

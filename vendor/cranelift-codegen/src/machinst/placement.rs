@@ -796,7 +796,24 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                 let w = edge_w(tail, k);
                 // A hotter unplaced predecessor should get `s` as its
                 // fallthrough instead (MachineBlockPlacement's rule).
+                // PLIRON (`PLIRON_PLACE_MERGE=1..5`, opt-in): also defer a
+                // merge block `s` when its other unplaced non-back-edge
+                // predecessors outweigh `tail -> s` (`=1|4`: `>`, `=2|3`: `>=`,
+                // `=5`: `>` or any peer >= 0.25 * w), so switch/multi-exit arms
+                // stay together and jump forward to `s` instead of getting
+                // stranded after `s` with long backward jumps. `=3|4|5` also
+                // swap the hottest single-succ arm in a contiguous run right
+                // before `s`.
+                static MERGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+                let merge_mode = *MERGE.get_or_init(|| {
+                    std::env::var("PLIRON_PLACE_MERGE")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0)
+                });
                 let mut better_pred = false;
+                let mut unplaced_sum = 0.0f64;
+                let mut unplaced_max = 0.0f64;
                 for &p in &preds[s] {
                     if p == tail || cold[p] || !in_region(p) || placed_here[p] {
                         continue;
@@ -813,6 +830,20 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                     if pw > w {
                         better_pred = true;
                         break;
+                    }
+                    if merge_mode != 0 && !in_loop_back(lp, p, s) {
+                        unplaced_sum += pw;
+                        if pw > unplaced_max {
+                            unplaced_max = pw;
+                        }
+                    }
+                }
+                if !better_pred && merge_mode != 0 {
+                    if ((merge_mode == 1 || merge_mode == 4) && unplaced_sum > w)
+                        || ((merge_mode == 2 || merge_mode == 3) && unplaced_sum >= w && unplaced_sum > 0.0)
+                        || (merge_mode == 5 && (unplaced_sum > w || (unplaced_max > 0.0 && unplaced_max >= 0.25 * w)))
+                    {
+                        better_pred = true;
                     }
                 }
                 if better_pred {
@@ -998,6 +1029,55 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
     }
     if order.first() != Some(&entry) {
         return None;
+    }
+    // PLIRON (`PLIRON_PLACE_MERGE=3|4`, opt-in): when a contiguous run of
+    // single-successor blocks all jump to the immediately following merge
+    // block `s`, put the hottest one last so it gets the fallthrough slot
+    // (safe to swap with the last block when neither is fallen into).
+    static MERGE3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *MERGE3.get_or_init(|| matches!(std::env::var("PLIRON_PLACE_MERGE").as_deref(), Ok("3") | Ok("4") | Ok("5"))) {
+        let jumps_only_to = |b: usize, s: usize| -> bool {
+            !empty[b] && !cold[b] && !heads[b] && succs[b].len() == 1 && res[succs[b][0]] == s
+        };
+        let is_ft_from_prev = |ord: &[usize], idx: usize| -> bool {
+            let mut p = idx;
+            while p > 0 {
+                p -= 1;
+                let prev = ord[p];
+                if !empty[prev] {
+                    let cur = ord[idx];
+                    return succs[prev].iter().any(|&t| res[t] == cur);
+                }
+            }
+            true
+        };
+        let mut i = 1;
+        while i < order.len() {
+            let s = order[i];
+            if empty[s] || cold[s] {
+                i += 1;
+                continue;
+            }
+            let mut k = i;
+            while k > 1 && jumps_only_to(order[k - 1], s) {
+                k -= 1;
+            }
+            if i - k >= 2 {
+                let last = i - 1;
+                if !is_ft_from_prev(&order, last) {
+                    let mut best_j = last;
+                    for j in k..last {
+                        if !is_ft_from_prev(&order, j) && freq[order[j]] > freq[order[best_j]] {
+                            best_j = j;
+                        }
+                    }
+                    if best_j != last {
+                        order.swap(best_j, last);
+                    }
+                }
+            }
+            i += 1;
+        }
     }
     // `PLIRON_PLACE_OPT=1` (opt-in): local search on the finished order.
     // The chain walk commits greedily; a block whose likeliest successor
