@@ -1155,11 +1155,16 @@ impl Operation {
     /// would (cleared tag at dealloc, version mismatch on reuse).
     #[inline]
     fn dispatch(ptr: Ptr<Self>, ctx: &Context) -> ConcreteOpInfo {
-        let kinds = ctx.op_kind.borrow();
-        match kinds.get(crate::linked_list::links_index(ptr)) {
-            Some((tag, kind)) if *tag == ptr.idx.ffi() => *kind,
-            _ => panic!("Dangling Ptr deref"),
+        let i = crate::linked_list::links_index(ptr);
+        let tags = ctx.op_kind_tags.borrow();
+        let Some(&tag) = tags.get(i) else {
+            panic!("Dangling Ptr deref");
+        };
+        if tag != ptr.idx.ffi() {
+            panic!("Dangling Ptr deref");
         }
+        let kid = ctx.op_kind_ids.borrow()[i];
+        ctx.op_kind_table.borrow()[kid as usize]
     }
 
     /// Create an [OpObj] corresponding to self.
@@ -1224,12 +1229,16 @@ impl Operation {
             idx: Self::get_arena_mut(ctx).insert_with_key(creator),
             _dummy: PhantomData,
         };
-        let mut kinds = ctx.op_kind.borrow_mut();
+        let kid = ctx.intern_op_kind(kind);
         let i = crate::linked_list::links_index(ptr);
-        if kinds.len() <= i {
-            kinds.resize(i + 1, (0, kind));
+        let mut tags = ctx.op_kind_tags.borrow_mut();
+        let mut ids = ctx.op_kind_ids.borrow_mut();
+        if tags.len() <= i {
+            tags.resize(i + 1, 0);
+            ids.resize(i + 1, 0);
         }
-        kinds[i] = (ptr.idx.ffi(), kind);
+        tags[i] = ptr.idx.ffi();
+        ids[i] = kid;
         ptr
     }
 
@@ -1399,12 +1408,12 @@ impl ArenaObj for Operation {
     fn dealloc(ptr: Ptr<Self>, ctx: &mut Context) {
         Self::dealloc_sub_objects(ptr, ctx);
         Self::get_arena_mut(ctx).remove(ptr.idx);
-        if let Some(entry) = ctx
-            .op_kind
+        if let Some(tag) = ctx
+            .op_kind_tags
             .borrow_mut()
             .get_mut(crate::linked_list::links_index(ptr))
         {
-            entry.0 = 0;
+            *tag = 0;
         }
     }
     fn dealloc_sub_objects(ptr: Ptr<Self>, ctx: &mut Context) {

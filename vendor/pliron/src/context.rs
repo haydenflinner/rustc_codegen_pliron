@@ -86,15 +86,14 @@ pub struct Context {
     /// See [crate::linked_list::NodeLinks].
     pub(crate) op_links: RefCell<Vec<crate::linked_list::NodeLinks<Operation>>>,
     pub(crate) block_links: RefCell<Vec<crate::linked_list::NodeLinks<BasicBlock>>>,
-    /// PLIRON: dense dispatch table for [Operation] — `concrete_op`
-    /// mirrored here indexed by the op's `ArenaIndex` index component,
-    /// so `is_op`/`get_op_dyn` check a ~32-byte contiguous entry instead
-    /// of a `RefCell` borrow + deref of the ~250-byte node. The tag is
-    /// the slot's `ArenaIndex::ffi()` bits (0 = vacant); a stale pointer
-    /// reads a mismatched or cleared tag and panics like a dangling
-    /// `deref`.
-    pub(crate) op_kind:
-        RefCell<Vec<(u64, crate::op::ConcreteOpInfo)>>,
+    /// PLIRON: dense dispatch table for [Operation] — `tag` is
+    /// `ArenaIndex::ffi()` (0 = vacant), `kind_id` indexes `op_kind_table`
+    /// (parallel `Vec<u64>` + `Vec<u16>` = 10 B/slot vs 32 B/slot inline
+    /// `(u64, ConcreteOpInfo)`).
+    pub(crate) op_kind_tags: RefCell<Vec<u64>>,
+    pub(crate) op_kind_ids: RefCell<Vec<u16>>,
+    pub(crate) op_kind_table: RefCell<Vec<crate::op::ConcreteOpInfo>>,
+    pub(crate) op_kind_map: RefCell<HMap<core::any::TypeId, u16>>,
     /// PLIRON: global pool of region ids owned by [Operation]s — each op
     /// stores an [`crate::operation::OpSpan`] into this Vec instead of an
     /// inline list (DoD step 5). Length changes append a new span and
@@ -171,7 +170,8 @@ impl Context {
             + v(&self.use_links.borrow().arena)
             + v(&self.op_links.borrow())
             + v(&self.block_links.borrow())
-            + v(&self.op_kind.borrow())
+            + v(&self.op_kind_tags.borrow())
+            + v(&self.op_kind_ids.borrow())
             + v(&self.op_operand_pool.borrow())
             + v(&self.op_result_pool.borrow())
             + v(&self.op_successor_pool.borrow())
@@ -193,7 +193,13 @@ impl Context {
             v("use_links", &self.use_links.borrow().arena),
             v("op_links", &self.op_links.borrow()),
             v("block_links", &self.block_links.borrow()),
-            v("op_kind", &self.op_kind.borrow()),
+            format!(
+                "op_kind={}MB/{}",
+                (self.op_kind_tags.borrow().capacity() * size_of::<u64>()
+                    + self.op_kind_ids.borrow().capacity() * size_of::<u16>())
+                    >> 20,
+                self.op_kind_tags.borrow().len()
+            ),
             v("operands", &self.op_operand_pool.borrow()),
             v("results", &self.op_result_pool.borrow()),
             v("succs", &self.op_successor_pool.borrow()),
@@ -351,7 +357,8 @@ impl Context {
         self.regions.reserve(256);
         self.op_links.borrow_mut().reserve(ops);
         self.block_links.borrow_mut().reserve(ops / 6 + 256);
-        self.op_kind.borrow_mut().reserve(ops);
+        self.op_kind_tags.borrow_mut().reserve(ops);
+        self.op_kind_ids.borrow_mut().reserve(ops);
         self.op_operand_pool.borrow_mut().reserve(ops * 2 + 1024);
         self.op_result_pool.borrow_mut().reserve(ops + 1024);
         self.op_successor_pool.borrow_mut().reserve(ops / 2 + 256);
@@ -374,6 +381,18 @@ impl Context {
         let uid = self.value_counter.get();
         self.value_counter.set(uid + 1);
         uid
+    }
+
+    /// PLIRON: intern a `ConcreteOpInfo` to a compact `u16` index.
+    pub(crate) fn intern_op_kind(&self, kind: crate::op::ConcreteOpInfo) -> u16 {
+        if let Some(&id) = self.op_kind_map.borrow().get(&kind.1) {
+            return id;
+        }
+        let mut table = self.op_kind_table.borrow_mut();
+        let id = u16::try_from(table.len()).expect("more than 65535 distinct op types");
+        table.push(kind);
+        self.op_kind_map.borrow_mut().insert(kind.1, id);
+        id
     }
 
     /// PLIRON: intern an operation attribute key to a per-`Context` `u32`.
@@ -409,7 +428,10 @@ impl Default for Context {
             regions: Arena::default(),
             op_links: RefCell::new(Vec::new()),
             block_links: RefCell::new(Vec::new()),
-            op_kind: RefCell::new(Vec::new()),
+            op_kind_tags: RefCell::new(Vec::new()),
+            op_kind_ids: RefCell::new(Vec::new()),
+            op_kind_table: RefCell::new(Vec::new()),
+            op_kind_map: RefCell::new(HMap::default()),
             op_region_pool: RefCell::new(Vec::new()),
             op_successor_pool: RefCell::new(Vec::new()),
             op_result_pool: RefCell::new(Vec::new()),
