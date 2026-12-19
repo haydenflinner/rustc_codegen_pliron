@@ -90,9 +90,17 @@ impl LtoPayload {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
-        out.extend(postcard::to_allocvec(self).expect("encode LTO payload"));
-        out
+        let cap = MAGIC.len()
+            + 16
+            + self
+                .objects
+                .iter()
+                .map(|o| o.name.len() + o.bytes.len() + 16)
+                .sum::<usize>()
+            + self.ir.as_ref().map_or(0, |ir| ir.len() + 16);
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(MAGIC);
+        postcard::to_extend(self, out).expect("encode LTO payload")
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, String> {

@@ -1239,10 +1239,23 @@ pub(crate) fn finish_pre(
 ) -> (String, Option<Vec<u8>>) {
     let lto_ir = if (st.lto_payload.is_some() || cfg.fat_lto) && pass_enabled("PLIRON_LTO_IR") {
         let encoded = crate::lto_ir::encode_module(ctx, st, module);
-        if let (Some(bytes), Some(slot)) = (&encoded, st.lto_payload.as_mut()) {
-            *slot = crate::lto::embedded_payload_with_ir(bytes.clone());
+        if let Some(bytes) = encoded {
+            if let Some(slot) = st.lto_payload.as_mut() {
+                if cfg.fat_lto {
+                    *slot = crate::lto::embedded_payload_with_ir(bytes.clone());
+                    Some(bytes)
+                } else {
+                    // Move into the embedded object payload; `lto::fat` falls
+                    // back to reading it from the object when `lto_ir` is None.
+                    *slot = crate::lto::embedded_payload_with_ir(bytes);
+                    None
+                }
+            } else {
+                Some(bytes)
+            }
+        } else {
+            None
         }
-        encoded
     } else {
         None
     };
