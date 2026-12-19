@@ -977,19 +977,24 @@ in the scoreboard and in the linked history files.
   `Vec<SerFunc>`, the full uncompressed `ir: Vec<u8>`, or
   `compress_to_vec`'s `ir.len()/2` pre-allocation (`regex-syntax`
   `397.9/294.7 -> 391.7/286.9 MiB`, 54% of remaining `LTO_IR` gap;
-  `syn` `673.2/600.9 -> 668.8/596.4 MiB`, flat wall). The remaining
-  tractable in-tree structural lever is moving `Operation::attributes`
-  from `SmallMap<Identifier, AttrInstId, 1>` (`48 B` inline, `62,137`
-  heap `Vec` spills on `regex-syntax`, only `23` distinct static keys
-  per `PLIRON_ATTR_STATS=1`) to an `OpSpan` (`8 B`) into
-  `Context::op_attr_pool: Vec<(u32, AttrInstId)>` (`~84` lines in
-  `vendor/pliron/{src,pliron-llvm}/`, `9` in `pliron-derive/src/`, `~22`
-  outside `vendor/`; est. `~26–39 MB` net on `syn` and `~9–13 MB` net
-  on `regex-syntax`). Full-board `parity.py` on `93db402c` (2026-12-19):
-  **MEM 1.276x (82)** (`kernels` `1.269x`, `kernels-wasm` `1.269x`,
-  `regex-syntax` `1.394x`, `regex-wasm` `1.311x`, `syn` `1.150x`);
-  stacked `ctime.py --runs 3` on `745ba6f6`: **MEM 1.277x (82)**
-  (`regex-wasm` `1.299x`, `syn` `1.157x`, `regex-syntax` `1.395x`).
+  `syn` `673.2/600.9 -> 668.8/596.4 MiB`, flat wall). Round 7
+  (`history/2026-12-19-opspan-attrs-opkind.md`) moved
+  `Operation::attributes` from inline `SmallMap<Identifier, AttrInstId, 1>`
+  (`48 B`, `62,137` heap `Vec` spills on `regex-syntax`) to an `8 B`
+  `OpSpan` into `Context::op_attr_pool: Vec<(u32, AttrInstId)>`
+  (`5a544758`, `pliron-ir-opt` `163/163` ok) and compacted
+  `Context::op_kind` from `32 B` to `10 B`/slot (`cbf608a2`):
+  `syn` `ops` **`165 -> 114 MB` (`-30.9%`)** and `op_kind`
+  **`36 -> 4 MB` (`-88.9%`)**, `regex-syntax` `ops`
+  **`55 -> 35 MB` (`-36.4%`)** and `op_kind` **`8 -> 0 MB`**, all 5
+  outputs byte-identical. Stacked `ctime.py --runs 3` on `cbf608a2`:
+  **MEM 1.230x (85)** (`kernels` `1.294x`, `kernels-wasm` `1.261x`,
+  `regex-syntax` **`1.335x`** `389.2/291.5M`, `regex-wasm` **`1.225x`**
+  `310.5/253.5M`, `syn` **`1.056x`** `641.9/608.0M`), up **+9 pts**
+  from Round 1's `76`. Endgame queue: `use_links` (`54M` `syn`),
+  `blocks` (`42M` `syn`, inline `AttributeDict`), remaining `ops`
+  (`114M` `syn`, 42% dead high-water slots), `op_links` (`25M` `syn`),
+  and `LTO_IR` residual (`+5.2M` `regex-syntax`, `+10.9M` `syn`).
 
 ### Code size
 
@@ -1027,6 +1032,15 @@ in the scoreboard and in the linked history files.
   `-1,398 B` (`1.169x -> 1.162x`), `--perturb=8 --best` geomean
   `1.001` (all 16 wasm kernels flat, `hmget -0.8%`). `ctime.py --runs 3`
   on `745ba6f6` + `wasmbench.wasm 1.247`: **SIZ 1.147 (90)**.
+  Round 7 panic-string attribution
+  (`history/2026-12-19-opspan-attrs-opkind.md`): `wasmbench.wasm`'s
+  `Data +4,863 B` (`13,734` vs `8,871 B`) is **not** missing linker
+  string dedup (all shared strings are `1` vs `1`); it is `+774 B`
+  `-Zbuild-std` path prefix length plus 6 extra `library/*.rs` cold
+  panic paths LLVM elides (`str/mod.rs`, `escape.rs`, `fmt/*`,
+  `ptr/mut_ptr.rs`, `quicksort.rs`), pulling in `slice_error_fail_rt`
+  + `escape_debug_ext` + `Range<u32>::fmt` (`4,301 B` `Code` +
+  `~3,500 B` `Data`).
   Inlining volume update 2026-11-10 (`d21d9da`): the inliner's
   loop-callsite bonus (`+limit*8/4` threshold) gated on warm calls
   only, so helpers carrying unexecuted panic paths got a 3x budget —
