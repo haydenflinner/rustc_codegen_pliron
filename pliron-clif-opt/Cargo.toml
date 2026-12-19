@@ -14,6 +14,8 @@ cranelift-interpreter = "=0.138.0"
 cranelift-frontend = "=0.138.0"
 target-lexicon = "0.13"
 rustc-hash = "2"
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "allocator-api2"] }
+allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 smallvec = "1"
 tracing = "0.1"
 tracing-core = "0.1"
