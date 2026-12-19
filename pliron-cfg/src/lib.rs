@@ -38,6 +38,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_LUTCORR`: fold dense constant-sink `llvm.switch`
+    // statements into linear/correction/raw lookup tables (LLVM
+    // SwitchToLookupTable), after fixing cond_br range-check dominance,
+    // allowing dead pure ops in `None` default arms, and gating tables at
+    // >=4 distinct cases (so 2-3 case `sort_by` switches stay cmp+csel).
+    // 8/8 ctime-v2 strictly smaller: gimli -13,078 B (-15.58%, all 7
+    // register_name -> 64 B), syn -1,584 B, regex-syntax -592 B,
+    // regex-automata -448 B, kernels -288 B, kernels-wasm -116 B,
+    // aho-corasick -112 B, regex-wasm -1 B. Runtime: native strwork
+    // -2.177% insns/op (REAL win, placement.py), wasm strwork -1.3%
+    // (`--perturb=8 --best`, range [-2.5%..-0.5%]).
+    // Off switch: `PLIRON_LUTCORR=0`.
+    "PLIRON_LUTCORR",
     // 2026-12-19: `PLIRON_CONSTLOAD_UNIFORM`: fold a non-volatile `i8` load
     // from an `inbounds` (possibly dynamic) GEP into an immutable global
     // whose bytes are all identical (no relocs), e.g. `core::fmt`'s 64-byte
