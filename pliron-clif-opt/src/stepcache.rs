@@ -191,7 +191,7 @@ pub(crate) fn enabled() -> bool {
     *ON
 }
 
-/// In-process whole-pipeline tier (`PLIRON_MEMCACHE`, default on; `=0` off):
+/// In-process whole-pipeline tier (`PLIRON_MEMCACHE`, default off; `=1` on):
 /// identical functions recur across CGUs in one compile — xcgu copies
 /// and rustc's own shared-generic duplicates — and each otherwise
 /// re-runs every step. Keys, variant matching and replay are exactly
@@ -808,6 +808,13 @@ fn region_reps(
             seed(&mut rep, *r);
         }
     }
+    let mut rnn: Vec<_> = p.region_nn.iter().collect();
+    rnn.sort_by_key(|(v, _)| v.index());
+    for (_, rs) in rnn {
+        for &r in rs {
+            seed(&mut rep, r);
+        }
+    }
     let seeds: Vec<_> = rep.iter().map(|(&k, &v)| (k, v)).collect();
     for (r, base) in seeds {
         let mut cur = r;
@@ -923,6 +930,17 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // one (uncached output would diverge either way).
     p.target.hash(&mut h);
     (p.simd, p.cmp64, p.has_eh, p.dump, p.verify_full, p.unopt).hash(&mut h);
+    // `dbg_slots` is read by `slotprom` (pipeline.rs): `-g` vs non-`-g`
+    // builds sharing a disk cache must not collide.
+    seq_hash(
+        &mut h,
+        p.dbg_slots.iter().map(|(&k, v)| (k, v.as_slice())),
+    );
+    // Steps invoke `p.isa` directly (`egraph_pass`, `eliminate_unreachable_code`,
+    // `memcmpk` endianness): pin both ISA-independent and ISA-dependent flags.
+    p.isa.flags().to_string().hash(&mut h);
+    p.isa.isa_flags_hash_key().hash(&mut h);
+    (p.isa.endianness() == cranelift_codegen::ir::Endianness::Little).hash(&mut h);
     // Data-object bytes a step can fold from are pinned in `cur_hash`
     // instead: `uen_key` content-keys every namespace!=0 reference that
     // has `const_tables` bytes, positionally. (Pinned there 2026-12-16:
@@ -1050,13 +1068,18 @@ fn load<T: for<'de> Deserialize<'de>>(p: &PathBuf) -> Vec<T> {
 }
 
 fn store<T: Serialize>(path: &PathBuf, variants: &[T]) {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_ok()
         && let Ok(blob) = postcard::to_allocvec(variants)
     {
-        let tmp = path.with_extension("tmp");
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("entry");
+        let tmp = parent.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
         if std::fs::write(&tmp, &blob).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
     // Writes are the growth events — the first one per process arms the
@@ -1483,11 +1506,62 @@ fn step_entries_on() -> bool {
     *ON
 }
 
+/// Hash the mutable per-step state for `PLIRON_STEPENTRIES=1`: covers
+/// `state_hash(p)` plus intra-pipeline mutations (`site_facts`,
+/// `slots_merged`, `since_reap`, `lifetimes`, `edge_kills`) that an
+/// earlier step's variant flip can alter even when the stencil matches.
+fn step_state_hash(p: &Pipe) -> [u8; 32] {
+    let mut h = Sha(sha2::Sha256::new());
+    state_hash(p).hash(&mut h);
+    (p.slots_merged, p.since_reap).hash(&mut h);
+    seq_hash(
+        &mut h,
+        p.site_facts
+            .nonnull
+            .iter()
+            .map(|(&v, ss)| {
+                let mut pts: Vec<(bool, u32)> = ss
+                    .iter()
+                    .map(|pp| match pp {
+                        cranelift_codegen::ir::ProgramPoint::Inst(i) => (false, i.index() as u32),
+                        cranelift_codegen::ir::ProgramPoint::Block(b) => (true, b.index() as u32),
+                    })
+                    .collect();
+                pts.sort_unstable();
+                (v.index(), pts)
+            }),
+    );
+    seq_hash(
+        &mut h,
+        p.site_facts
+            .derived
+            .iter()
+            .map(|(&v, ds)| {
+                let mut pts: Vec<(u32, bool, u32)> = ds
+                    .iter()
+                    .map(|&(base, pp)| match pp {
+                        cranelift_codegen::ir::ProgramPoint::Inst(i) => {
+                            (base.index() as u32, false, i.index() as u32)
+                        }
+                        cranelift_codegen::ir::ProgramPoint::Block(b) => {
+                            (base.index() as u32, true, b.index() as u32)
+                        }
+                    })
+                    .collect();
+                pts.sort_unstable();
+                (v.index(), pts)
+            }),
+    );
+    seq_hash(&mut h, p.lifetimes.iter());
+    seq_hash(&mut h, p.edge_kills.iter());
+    h.0.finalize().into()
+}
+
 pub fn lookup(p: &mut Pipe, s: &Step, an: &mut Analysis) -> Option<usize> {
     if !enabled() || !step_entries_on() {
         return None;
     }
-    let cur = cur_hash(p, an);
+    let cur = step_state_hash(p);
     let (func, names, derived, facts, stats, out_hash, k) = {
         let ent = stepfile(an)?
             .iter()
@@ -1526,7 +1600,8 @@ pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
     if !enabled() || !step_entries_on() {
         return (s.run)(p, an);
     }
-    let in_hash = cur_hash(p, an);
+    let in_hash = step_state_hash(p);
+    let st_in = state_hash(p);
     let before = p.stats.clone();
     let cmark = p.carry_log.len();
     let armed = reads_begin();
@@ -1535,10 +1610,11 @@ pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
     if !armed {
         return k; // nested window — reads unattributable, don't store.
     }
-    let out_hash = state_hash(p);
+    let out_hash = step_state_hash(p);
+    let st_out = state_hash(p);
     an.clif_hash = Some(out_hash);
     let func =
-        (out_hash != in_hash).then(|| (p.clctx.func.stencil.clone(), p.clctx.func.params.clone()));
+        (st_out != st_in).then(|| (p.clctx.func.stencil.clone(), p.clctx.func.params.clone()));
     // A stored func needs its user names resolvable; `None` from
     // `uen_names` means they aren't — this variant can't publish.
     let Some(names) = (match &func {
@@ -1687,4 +1763,195 @@ pub(crate) fn mcprof_line() {
         g(&crate::pipeline::HK_SCOPED) / 1_000_000,
         g(&crate::pipeline::HK_ENTRYKILLS) / 1_000_000,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{FnFlags, Stats};
+    use cranelift_codegen::Context;
+    use cranelift_codegen::entity::SecondaryMap;
+    use cranelift_codegen::ir::ProgramPoint;
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_module::FuncId;
+    use rustc_hash::FxHashSet;
+    use std::sync::Arc;
+
+    fn make_isa(pic: bool) -> Arc<dyn cranelift_codegen::isa::TargetIsa> {
+        let mut fb = settings::builder();
+        fb.set("is_pic", if pic { "true" } else { "false" }).unwrap();
+        let flags = settings::Flags::new(fb);
+        cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
+            .unwrap()
+            .finish(flags)
+            .unwrap()
+    }
+
+    fn with_test_pipe<R>(
+        isa: &dyn cranelift_codegen::isa::TargetIsa,
+        dbg_slots: &crate::dbglabel::DbgSlots,
+        f: impl FnOnce(&mut Pipe<'_>) -> R,
+    ) -> R {
+        let mut clctx = Context::new();
+        let const_tables = FxHashMap::default();
+        let region_nn = FxHashMap::default();
+        let nowrite = FxHashMap::default();
+        let call_frozen = FxHashMap::default();
+        let nounwind = FxHashSet::default();
+        let scoped = FxHashMap::default();
+        let invariant = FxHashSet::default();
+        let block_region = FxHashMap::default();
+        let prof = FxHashMap::default();
+        let region_parent = pliron::cols::ColMap::default();
+        let nocap = FxHashMap::default();
+        let wclean = FxHashSet::default();
+        let mut nonnull = FxHashSet::default();
+        let mut vfacts = crate::vfacts::VFacts::default();
+        let mut derived = VMap::default();
+        let mut frozen = FxHashMap::default();
+        let mut noalias = FxHashSet::default();
+        let mut scoped_na = FxHashSet::default();
+        let mut deref = FxHashMap::default();
+        let mut operand_frozen = FxHashMap::default();
+        let mut lifetimes = Vec::new();
+        let mut stats = Stats::default();
+        let mut fact_bits = SecondaryMap::new();
+        let flags = FnFlags::default();
+        let uen_syms = FxHashMap::default();
+        let mut p = Pipe {
+            const_tables: &const_tables,
+            region_nn: &region_nn,
+            fact_bits: &mut fact_bits,
+            clctx: &mut clctx,
+            isa,
+            fname: "test_fn",
+            func_id: FuncId::from_u32(0),
+            uen_syms: &uen_syms,
+            nonnull: &mut nonnull,
+            vfacts: &mut vfacts,
+            derived: &mut derived,
+            frozen: &mut frozen,
+            noalias: &mut noalias,
+            scoped_na: &mut scoped_na,
+            deref: &mut deref,
+            nowrite: &nowrite,
+            call_frozen: &call_frozen,
+            nounwind: &nounwind,
+            scoped: &scoped,
+            invariant: &invariant,
+            operand_frozen: &mut operand_frozen,
+            block_region: &block_region,
+            prof: &prof,
+            region_parent: &region_parent,
+            inst_region: Default::default(),
+            lifetimes: &mut lifetimes,
+            renames: Vec::new(),
+            site_facts: Default::default(),
+            nocap: &nocap,
+            wclean: &wclean,
+            edge_kills: Vec::new(),
+            dbg_slots,
+            target: crate::target::of_isa(isa),
+            tcfg: isa.frontend_config(),
+            simd: true,
+            cmp64: true,
+            has_eh: false,
+            flags: &flags,
+            prof_hook: None,
+            dump: false,
+            verify_full: false,
+            unopt: false,
+            since_reap: false,
+            slots_merged: false,
+            stats: &mut stats,
+            carry_log: Vec::new(),
+            fn_names: &[],
+            corpus_syms: None,
+            cur_step: "",
+        };
+        f(&mut p)
+    }
+
+    #[test]
+    fn fn_inputs_tracks_dbg_slots_and_isa_flags() {
+        let isa0 = make_isa(false);
+        let isa1 = make_isa(true);
+        let empty = crate::dbglabel::DbgSlots::default();
+        let k0 = with_test_pipe(isa0.as_ref(), &empty, |p| {
+            let mut an = Analysis::default();
+            fn_inputs(p, &mut an)
+        });
+        let k_isa = with_test_pipe(isa1.as_ref(), &empty, |p| {
+            let mut an = Analysis::default();
+            fn_inputs(p, &mut an)
+        });
+        assert_ne!(k0, k_isa, "fn_inputs must distinguish ISA flag changes");
+
+        let mut dbg = crate::dbglabel::DbgSlots::default();
+        dbg.insert((7, 0, 8), vec![1, 2]);
+        let k_dbg = with_test_pipe(isa0.as_ref(), &dbg, |p| {
+            let mut an = Analysis::default();
+            fn_inputs(p, &mut an)
+        });
+        assert_ne!(k0, k_dbg, "fn_inputs must distinguish dbg_slots changes");
+    }
+
+    #[test]
+    fn step_state_hash_tracks_intra_pipeline_mutations() {
+        let isa = make_isa(false);
+        let empty = crate::dbglabel::DbgSlots::default();
+        let base = with_test_pipe(isa.as_ref(), &empty, |p| step_state_hash(p));
+        let h_sm = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.slots_merged = true;
+            step_state_hash(p)
+        });
+        let h_reap = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.since_reap = true;
+            step_state_hash(p)
+        });
+        let h_sf = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.site_facts.add_nonnull(
+                Value::from_u32(1),
+                ProgramPoint::Block(cranelift_codegen::ir::Block::from_u32(0)),
+            );
+            step_state_hash(p)
+        });
+        let h_ek = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.edge_kills.push((
+                cranelift_codegen::ir::StackSlot::from_u32(0),
+                cranelift_codegen::ir::Inst::from_u32(0),
+                1,
+            ));
+            step_state_hash(p)
+        });
+        let h_lt = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.lifetimes.push((
+                vec![cranelift_codegen::ir::StackSlot::from_u32(0)],
+                None,
+                cranelift_codegen::ir::Block::from_u32(0),
+                true,
+            ));
+            step_state_hash(p)
+        });
+        assert_ne!(base, h_sm, "step_state_hash must track slots_merged");
+        assert_ne!(base, h_reap, "step_state_hash must track since_reap");
+        assert_ne!(base, h_sf, "step_state_hash must track site_facts");
+        assert_ne!(base, h_ek, "step_state_hash must track edge_kills");
+        assert_ne!(base, h_lt, "step_state_hash must track lifetimes");
+    }
+
+    #[test]
+    fn store_writes_and_roundtrips_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!("pliron-sc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("entry.bin");
+        store(&path, &vec![1u32, 2, 3]);
+        assert_eq!(load::<u32>(&path), vec![1u32, 2, 3]);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        assert_eq!(entries.len(), 1, "no stale .tmp files may remain: {entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
