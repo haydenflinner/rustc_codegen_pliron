@@ -920,10 +920,20 @@ in the scoreboard and in the linked history files.
   124,495 B even before `CONSTINTER`, turned `matmul` under
   `CONSTINTER` from +13.3% to -0.2% [-0.2%..0.1%], and left 176/180
   bench functions instruction-identical (all 16 wasm kernels flat,
-  geomean 1.002). Post-`CONSTINTER` `PLIRON_MEM_MARK=1` puts the next
-  single-CGU peak on `regex-wasm` at `wasm-pA` (+53 MiB queuing lowered
-  CLIF `FnJob`s while the 78 MB `Context` is still live, then parallel
-  `phaseB` to 349 MiB). Dead-shell sweeping was measured as only
+  geomean 1.002). Post-`CONSTINTER` `PLIRON_MEM_MARK=1` (with
+  `peak_footprint_mib()` added in `9a4d7c8d`) put the next two peaks on
+  `regex-wasm` at the `nocapture` `ascent!` Datalog runs (`269 MiB`
+  peak) and `wasm-pA` (`275 MiB` peak queuing lowered CLIF `FnJob`s
+  while the 78 MB `Context` is still live). Both are now closed
+  default-on (`058091d7`, `history/2026-12-18-nocap-fast-lowcap.md`):
+  **`PLIRON_NOCAP_FAST`** replaces `Capture` and depth-0 `CapNode::wf`
+  `ascent!` runs with a flat CSR `u64` bitmask worklist solver (`nocap2`
+  peak `269 -> 246 MiB`, exact match), and **`PLIRON_WASM_LOWCAP=32`**
+  streams finished CLIF jobs in declaration order into waffle during
+  phase (A) (`regex-wasm` RSS `349.4 -> 332.5 MiB`, `ctime.py --runs 3`
+  MEM **1.306x (81) -> 1.288x (82)**, CMP **0.929x (105) -> 0.920x
+  (106)**; byte-identical on all five inputs). Dead-shell sweeping was
+  measured as only
   single-digit MiB upside and rejected; slot-arena compaction needs a
   global operation/value identity remap or a stable value-id
   representation, so the next tractable structural lever is
