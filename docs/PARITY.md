@@ -932,7 +932,19 @@ in the scoreboard and in the linked history files.
   streams finished CLIF jobs in declaration order into waffle during
   phase (A) (`regex-wasm` RSS `349.4 -> 332.5 MiB`, `ctime.py --runs 3`
   MEM **1.306x (81) -> 1.288x (82)**, CMP **0.929x (105) -> 0.920x
-  (106)**; byte-identical on all five inputs). Dead-shell sweeping was
+  (106)**; byte-identical on all five inputs). Re-attributing
+  `regex-syntax` (`1.443x`,
+  `history/2026-12-18-lto-ir-dedup-memfast-nocold.md`) showed span pools
+  are `<1 MB`/CGU post-`ircompact` (`ops=67 MB` summed dominates), while
+  `cgupool::finish_pre` duplicated uncompressed `LTO_IR` across
+  `st.lto_payload`, `job.lto_ir`, and `LtoPayload::encode()`. Moving
+  `encoded` into `st.lto_payload` when `!cfg.fat_lto` and writing via
+  `postcard::to_extend` (`988d0d57`) cut ~70% of `regex-syntax`'s
+  `LTO_IR` overhead (`-17.8M/-19.7M` -> `-5.8M/-5.3M` vs
+  `PLIRON_LTO_IR=0`) and ~`18 MiB` peak footprint on `syn`. Together with
+  default-on `PLIRON_MEMFAST_NOCOLD` (`89c37027`: `regex-syntax -1,824 B`,
+  `kernels -328 B`, `syn -96 B`), `ctime.py --runs 3` sits at **MEM
+  1.283x**, **SIZ 1.139x**, **CMP 0.954x**. Dead-shell sweeping was
   measured as only
   single-digit MiB upside and rejected; slot-arena compaction needs a
   global operation/value identity remap or a stable value-id
