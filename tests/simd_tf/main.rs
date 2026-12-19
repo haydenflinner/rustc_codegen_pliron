@@ -255,6 +255,16 @@ fn main() {
 
     #[cfg(target_arch = "x86_64")]
     {
+        #[allow(deprecated)]
+        unsafe {
+            use std::arch::x86_64::{_MM_FLUSH_ZERO_ON, _mm_getcsr, _mm_setcsr};
+            let orig = _mm_getcsr();
+            let modv = orig | _MM_FLUSH_ZERO_ON | (1 << 6);
+            _mm_setcsr(modv);
+            assert_eq!(_mm_getcsr(), modv);
+            _mm_setcsr(orig);
+            assert_eq!(_mm_getcsr(), orig);
+        }
         let fa = black_box([1.5f32, -2.5, 0.0, f32::NAN]);
         let fb = black_box([2.5f32, -2.5, -0.0, 1.0]);
         let ia = black_box([-300i16, 0, 127, 128, 255, 256, 32767, -32768]);

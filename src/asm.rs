@@ -227,6 +227,10 @@ impl<'tcx> CodegenCx<'tcx> {
             "llvm.x86.sse2.lfence" if x86 => "    lfence\n    ret\n".into(),
             "llvm.x86.sse2.mfence" if x86 => "    mfence\n    ret\n".into(),
             "llvm.x86.sse.sfence" if x86 => "    sfence\n    ret\n".into(),
+            "llvm.x86.sse.stmxcsr" if x86 && win64 => "    stmxcsr dword ptr [rcx]\n    ret\n".into(),
+            "llvm.x86.sse.stmxcsr" if x86 => "    stmxcsr dword ptr [rdi]\n    ret\n".into(),
+            "llvm.x86.sse.ldmxcsr" if x86 && win64 => "    ldmxcsr dword ptr [rcx]\n    ret\n".into(),
+            "llvm.x86.sse.ldmxcsr" if x86 => "    ldmxcsr dword ptr [rdi]\n    ret\n".into(),
             // A prefetch is only a hint, so doing nothing is a valid lowering.
             n if n.starts_with("llvm.prefetch") => "    ret\n".into(),
             _ if x86 => "    ud2\n".into(),
