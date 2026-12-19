@@ -64,17 +64,23 @@ block4:
     println!("SIZE={}", bytes.len());
 }
 
-fn run_child(dedup: &str) -> usize {
+fn run_child(dedup: Option<&str>) -> usize {
     let exe = std::env::current_exe().unwrap();
-    let out = Command::new(exe)
-        .args(["--exact", "vconst_dedup_child", "--nocapture"])
-        .env(CHILD_ENV, "1")
-        .env("PLIRON_VCONST_DEDUP", dedup)
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", "vconst_dedup_child", "--nocapture"])
+        .env(CHILD_ENV, "1");
+    match dedup {
+        Some(v) => {
+            cmd.env("PLIRON_VCONST_DEDUP", v);
+        }
+        None => {
+            cmd.env_remove("PLIRON_VCONST_DEDUP");
+        }
+    }
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
-        "dedup={dedup} failed:\n{}\n{}",
+        "dedup={dedup:?} failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -95,11 +101,13 @@ fn vconst_dedup_child() {
 
 #[test]
 fn duplicate_generated_vconsts_share_one_pool_slot() {
-    let sz_off = run_child("0");
-    let sz_on = run_child("1");
-    eprintln!("vconst_dedup: off={sz_off} B, on={sz_on} B");
+    let sz_off = run_child(Some("0"));
+    let sz_on = run_child(Some("1"));
+    let sz_def = run_child(None);
+    eprintln!("vconst_dedup: off={sz_off} B, on={sz_on} B, default={sz_def} B");
     assert!(
         sz_on < sz_off,
         "PLIRON_VCONST_DEDUP=1 must shrink 4 identical vconsts: off={sz_off} on={sz_on}"
     );
+    assert_eq!(sz_def, sz_on, "default must match PLIRON_VCONST_DEDUP=1");
 }

@@ -8103,7 +8103,7 @@ impl VCodeConstants {
             VCodeConstantData::Generated(_) => {
                 static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let dedup =
-                    *ON.get_or_init(|| std::env::var("PLIRON_VCONST_DEDUP").as_deref() == Ok("1"));
+                    *ON.get_or_init(|| std::env::var("PLIRON_VCONST_DEDUP").as_deref() != Ok("0"));
                 self.insert_generated(data, dedup)
             }
             VCodeConstantData::Pool(constant, _) => match self.pool_uses.get(&constant) {
