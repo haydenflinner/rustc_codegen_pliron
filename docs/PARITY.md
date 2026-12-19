@@ -70,8 +70,11 @@ pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95,
 Correctness inputs: carried 2026-12-08 tier-1 `crates.py` runs in the
 default `--deps stock` mode (20/20 crates, 0 pliron-only on both
 `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`); the UI input is
-the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`,
-`0f0d4624`)** was measured 2026-12-15 UTC: **Overall 93** — SPD **111**
+the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`, `ecf5970b`)** `ctime.py` re-checked 2026-12-19 (`nproc=8`,
+`history/2026-12-19-round10-endgame-attribution.md`): **MEM 74 (`1.433x`, up `+11 pts`
+from `63 / 1.679x`)**, **SIZ5 88 (`1.180x`, up from `86 / 1.214x` even before `wasmbench.wasm`
+`1.14x`)**; `PLIRON_FNPOOL_CAP=6` confirmed lower RSS on all 5 inputs (`-3.2..-13.0M`).
+Earlier full x64 card (`0f0d4624`, 2026-12-15 UTC) was **Overall 93** — SPD **111**
 (`0.856`: native `0.818`, wasm `0.896`), CMP **75** (`1.409`), MEM
 **63** (`1.679`; `syn` RSS `2.27x`, up from `1.544` / `69`), SIZ **86**
 (`1.214`, down from `1.506` / `70`; native 3-input geomean `1.186`,
