@@ -89,6 +89,42 @@ pub(crate) fn sym_off(ctx: &Context, st: &State, p: Value) -> Option<(String, i6
     Some((s, base + o))
 }
 
+/// If `p` is derived from a global symbol strictly via `inbounds` GEPs
+/// (allowing dynamic indices), return that global symbol name. Every byte
+/// accessed by a non-volatile load through `p` must lie inside `sym`'s
+/// allocation, so if `sym` is immutable and filled with one repeated byte
+/// `b0`, an `i8` load from `p` is guaranteed to return `b0`.
+fn inbounds_sym_root(ctx: &Context, st: &State, mut p: Value) -> Option<String> {
+    let mut saw_gep = false;
+    for _ in 0..8 {
+        if let Some(ConstVal::Sym { sym, .. }) = st.consts.get(p) {
+            return saw_gep.then(|| sym.clone());
+        }
+        let op = p.defining_op()?;
+        let gep = Operation::get_op::<GetElementPtrOp>(op, ctx)?;
+        let is_inbounds = st.inbounds.contains(op)
+            || gep
+                .no_wrap_flags(ctx)
+                .contains(pliron_llvm::attributes::GepNoWrapFlags::INBOUNDS);
+        if !is_inbounds {
+            return None;
+        }
+        saw_gep = true;
+        p = op.deref(ctx).get_operand(ctx, 0);
+    }
+    None
+}
+
+/// If `img` has at least one byte, no relocations, and every byte is known and
+/// equal to the same byte `b0`, return `Some(b0)`.
+fn uniform_byte(img: &Image) -> Option<u8> {
+    let first = (*img.bytes.first()?)?;
+    if !img.relocs.is_empty() {
+        return None;
+    }
+    img.bytes.iter().all(|&b| b == Some(first)).then_some(first)
+}
+
 /// Constant loaded by `ty`-typed `load` of `img` at `off`.
 fn fold(ctx: &Context, img: &Image, off: i64, ty: TypeHandle) -> Option<ConstVal> {
     let (n, _) = size_align(ctx, ty);
@@ -374,6 +410,31 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
             continue;
         }
         let Some((sym, off)) = sym_off(ctx, st, op.deref(ctx).get_operand(ctx, 0)) else {
+            // `PLIRON_CONSTLOAD_UNIFORM=1` (opt-in): fold a non-volatile `i8`
+            // load from an `inbounds` (possibly dynamic) GEP into an immutable
+            // global whose bytes are all identical (e.g. `core::fmt`'s 64-byte
+            // `ZEROES` string). Turns `ZEROES.is_char_boundary(n)` constant
+            // true and lets the linker strip `slice_error_fail_rt` and friends.
+            if pliron_cfg::env_is("PLIRON_CONSTLOAD_UNIFORM", "1")
+                && !st.volatile.contains(op)
+            {
+                let (r, ptr, rty) = {
+                    let o = op.deref(ctx);
+                    let r = o.get_result(ctx, 0);
+                    (r, o.get_operand(ctx, 0), r.get_type(ctx))
+                };
+                if matches!(classify(ctx, rty), TyK::Int(8))
+                    && let Some(sym) = inbounds_sym_root(ctx, st, ptr)
+                    && let Some(b0) = images.get(ctx, st, &sym).and_then(uniform_byte)
+                    && crate::bisect_in("constload", "")
+                {
+                    let k = mk_const(ctx, st, rty, ConstVal::Bits(b0 as u128));
+                    r.replace_all_uses_with(ctx, &k);
+                    Operation::erase(op, ctx);
+                    n += 1;
+                    continue;
+                }
+            }
             if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::constload", tracing::Level::TRACE) {
                 // what the address chain roots at, when a gep chain ends at a constant
                 let mut p = op.deref(ctx).get_operand(ctx, 0);

@@ -43,13 +43,17 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WROOT=$(cygpath -m "$ROOT") ;; esac
 # non-`#[inline]` std helpers land in other CGUs and can't inline —
 # dragon::format_exact's per-digit `Big::cmp` stayed an out-of-line
 # call, +22% vs +15% on strwork. The kernel crate keeps the default.
+# Also match bootstrap's `--remap-path-prefix` for std source paths
+# (`/rustc/<commit-hash>/...` instead of the local rustup sysroot path).
+SYSROOT=$(rustc --print sysroot)
+RUSTC_HASH=$(rustc -vV | awk '/^commit-hash:/{print $2}')
 if ! BE=$("$ROOT/harness/backend_path.py" --dylib "$ROOT/target/debug/$lib" --gc "$ROOT/target/wasm-bench"); then
   BE=$WROOT/target/debug/$lib
   rm -rf "$ROOT/target/wasm-bench"
 fi
 (cd bench/wasm &&
   CARGO_TARGET_DIR=$ROOT/target/wasm-bench \
-  RUSTFLAGS="-Zcodegen-backend=$BE -Clinker=$WLD" \
+  RUSTFLAGS="-Zcodegen-backend=$BE -Clinker=$WLD --remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$RUSTC_HASH" \
   cargo build -q --release --target wasm32-unknown-unknown \
   -Zbuild-std=std,panic_abort \
   --config 'profile.release.package."*".codegen-units=1')

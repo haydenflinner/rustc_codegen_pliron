@@ -1004,13 +1004,27 @@ impl FQueue {
     }
 }
 
+/// Default worker count for the shared phase-(B) pool: `available_parallelism()`,
+/// capped by `PLIRON_FNPOOL_CAP` when set to a positive integer (`=0` disables
+/// the cap). Explicit `PLIRON_PAR=N` overrides this completely. Each worker
+/// keeps a persistent `cranelift_codegen::Context` (plus regalloc2 scratch)
+/// alive for the whole compile, so capping avoids 14-64 idle high-water
+/// contexts on high-core hosts and single-CGU crates.
+fn default_par() -> usize {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    match crate::env_get("PLIRON_FNPOOL_CAP").and_then(|v| v.parse::<usize>().ok()) {
+        Some(cap) if cap > 0 => n.min(cap),
+        _ => n,
+    }
+}
+
 // r[impl par.pool.lower-threads]
 fn fn_pool() -> &'static FPool {
     static POOL: std::sync::OnceLock<&'static FPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let n = crate::env_get("PLIRON_PAR")
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .unwrap_or_else(default_par)
             .max(1);
         let p: &'static FPool = Box::leak(Box::new(FPool {
             m: std::sync::Mutex::new(FQueue {
@@ -2511,7 +2525,7 @@ pub fn lower_module<'a>(
     let nthreads = if crate::config::bisect_limit().is_some() || par == Some(0) {
         1
     } else {
-        par.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        par.unwrap_or_else(default_par)
             .min(st.funcs.len().max(1))
             .max(1)
     };
@@ -3859,7 +3873,7 @@ pub fn lower_clif_wasm(
     let nthreads = if crate::config::bisect_limit().is_some() || par == Some(0) {
         1
     } else {
-        par.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        par.unwrap_or_else(default_par)
             .min(st.funcs.len().max(1))
             .max(1)
     };
