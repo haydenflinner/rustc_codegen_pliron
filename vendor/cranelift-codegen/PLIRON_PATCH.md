@@ -4966,3 +4966,17 @@ AArch64 vector lowering for `fmul` by element, `fmla` from
   lanes drops the initial zero-vector `mov.16b` copy and inserts directly into
   the lane-0 FP register (`mov.d v[1], v[0]`).
 Regression: `pliron-clif-opt/tests/aarch64_vec_fft.rs`.
+
+---
+
+Placement empty-header `layout_cost` + `PLIRON_PLACE_IMPUTE=1`
+(2026-12-19; `machinst/placement.rs`):
+- In `layout_cost` (`PLIRON_PLACE_ROT=1`, opt-in), skip `empty[b]` blocks,
+  compute fallthrough `next` as the first non-empty block in `order[i+1..]`,
+  compare against `res[header]`, and skip rotations starting at an empty
+  block so loops with jump-only headers (e.g. `pulldown-cmark`
+  `scan_containers`) get accurate fallthrough credit.
+- Added opt-in `PLIRON_PLACE_IMPUTE=1`: when `counts[b]` is known and exactly
+  one successor lacks a count, impute it as `cap.saturating_sub(known)`
+  instead of discarding all measured counts for the branch.
+Regression: `pliron-clif-opt/tests/place_rot_empty.rs`.

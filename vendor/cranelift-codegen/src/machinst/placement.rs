@@ -409,12 +409,26 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
             if ss.is_empty() {
                 return Vec::new();
             }
-            // Measured: every successor counted, and the branch ran.
+            // Measured: every successor counted (or, under
+            // `PLIRON_PLACE_IMPUTE=1`, all but one when `counts[b]` is known),
+            // and the branch ran.
             if counts.len() == n && ss.len() > 1 {
+                static IMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let impute = *IMPUTE.get_or_init(|| std::env::var("PLIRON_PLACE_IMPUTE").as_deref() == Ok("1"));
                 // An edge can carry no more than its source ran.
                 let cap = counts[b].filter(|&c| c != u64::MAX);
-                let cs: Vec<Option<u64>> =
+                let mut cs: Vec<Option<u64>> =
                     ss.iter().map(|&s| count_of(s).map(|c| cap.map_or(c, |m| c.min(m)))).collect();
+                if impute
+                    && let Some(total) = cap
+                {
+                    let missing: Vec<usize> =
+                        cs.iter().enumerate().filter(|(_, c)| c.is_none()).map(|(k, _)| k).collect();
+                    if missing.len() == 1 {
+                        let known: u64 = cs.iter().flatten().copied().sum();
+                        cs[missing[0]] = Some(total.saturating_sub(known));
+                    }
+                }
                 if cs.iter().all(|c| c.is_some()) {
                     let sum: u64 = cs.iter().map(|c| c.unwrap()).sum();
                     if sum > 0 {
@@ -923,7 +937,10 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             in_chain[b] = true;
         }
         for (i, &b) in order.iter().enumerate() {
-            let mut next = order.get(i + 1).copied();
+            if empty[b] {
+                continue;
+            }
+            let mut next = order[i + 1..].iter().copied().find(|&x| !empty[x]);
             let ss: Vec<usize> = succs[b].iter().map(|&s| res[s]).collect();
             if next.is_none() {
                 // The chain that follows this one will take the hottest
@@ -969,7 +986,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                 _ => cost += freq[b],
             }
         }
-        if order.first() != Some(&header) {
+        if order.iter().copied().find(|&x| !empty[x]) != Some(res[header]) {
             cost += entry_mass;
         }
         cost
@@ -996,6 +1013,9 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             let mut rot = chains[c].clone();
             for r in 1..len {
                 rot.rotate_left(1);
+                if empty[rot[0]] {
+                    continue;
+                }
                 let cost = layout_cost(&rot, h, entry_mass);
                 if cost < best.0 - 1e-9 {
                     best = (cost, r);
