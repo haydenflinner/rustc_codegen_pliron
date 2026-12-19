@@ -4045,6 +4045,13 @@ fn s_ivsr(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_addrdist(p: &mut Pipe, an: &mut Analysis) -> usize {
+    // Default-on on x86-64 only (where `[base + disp32]` folds arbitrary i32
+    // displacements and `fft_f64` was measured: -9.79% insns / -4.9% cycles;
+    // `slotpromlt` regressed 1471 -> 1472 B on aarch64). `PLIRON_ADDRDIST=1`
+    // forces other targets; `PLIRON_ADDRDIST=0` turns it off everywhere.
+    if !p.target.is_x64() && !pliron_cfg::env_is("PLIRON_ADDRDIST", "1") {
+        return 0;
+    }
     let k = crate::clifpeep::addrdist(&mut p.clctx.func, &p.target);
     if k > 0 {
         an.invalidate(&p.clctx.func);
@@ -6962,8 +6969,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("ivsr", "", Gate::OptIn("PLIRON_IVSR"), s_ivsr).needs(shape::LOOPS),
         // Distribute `ishl(iadd(x, C), K)` out of load/store addresses so
         // accesses sharing `(base, x, K)` share one `base + (x << K)` pointer
-        // and fold `C << K` into the memory displacement. Opt-in: `PLIRON_ADDRDIST=1`.
-        step("addrdist", "addrdist", Gate::OptIn("PLIRON_ADDRDIST"), s_addrdist),
+        // and fold `C << K` into the memory displacement. Default-on on x86-64;
+        // `PLIRON_ADDRDIST=1` forces other targets, `=0` disables everywhere.
+        step("addrdist", "addrdist", Gate::Env("PLIRON_ADDRDIST"), s_addrdist),
         // Late trees: egraph2/rebase/lsr re-associate bor chains and
         // normalize loads after the first ldmerge (Min4's stack-copy
         // compare loop is built there).
