@@ -38,6 +38,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-18: `PLIRON_NOCAP_FAST`: replace the `Capture` and depth-0
+    // `CapNode::wf` `ascent!` Datalog tables with a flat CSR `u64` bitmask
+    // worklist solver (`nocapture::solve_mask_fixpoint`, exact match).
+    // Drops `regex-wasm` `nocap` transient peak footprint by 23 MiB
+    // (269 -> 246 MiB); 5/5 SHA-256 byte-identical across ctime inputs.
+    // `=0` restores the `ascent!` runs.
+    "PLIRON_NOCAP_FAST",
     // 2026-12-14: Wave 6, `PLIRON_UNREACH_PHI_X64` (x86-64 only: where it
     // was measured). `unreach` threads an edge whose constants decide a
     // test toward the `unreachable` trap into the trap, so the branch that
@@ -1119,6 +1126,14 @@ pub const DEFAULT_ON: &[&str] = &[
 /// the same way `env_is` sees `DEFAULT_ON`. Kill switch for a cap is
 /// usually `=0` (off).
 pub const DEFAULT_VALUES: &[(&str, &str)] = &[
+    // 2026-12-18: bound the wasm phase-(A) CLIF `FnJob` queue depth while
+    // the pliron `Context` is still live, streaming finished jobs in
+    // declaration order into waffle (`lower_clif_wasm`). 32 Pareto-dominates
+    // 16 on `harness/ctime.py --runs 3` (release, macOS): MEM 1.306x (81) ->
+    // 1.288x (82) (`regex-wasm` 349.4 -> 332.5 MiB), CMP 0.929x (105) ->
+    // 0.920x (106); SHA-256 byte-identical on `regex-wasm` and `kernels-wasm`.
+    // `=0` restores unbounded buffering; `=16` trims another ~4 MiB RSS.
+    ("PLIRON_WASM_LOWCAP", "32"),
     // Outside loops, dense EH/call-heavy free single-site merges may join
     // frames up to 1600 IR ops. The old 3500-op ceiling pasted serde/toml
     // sub-parsers into one large frame where downstream loop and error-path
