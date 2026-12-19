@@ -1,4 +1,4 @@
-//! PLIRON `PLIRON_RA2_FIXDETACH=1|2|3` (opt-in): cut the uses pinned to one
+//! PLIRON `PLIRON_RA2_FIXDETACH` (default `4`, `=0` off): cut the uses pinned to one
 //! register out of a bundle that cannot have that register.
 //!
 //! One fixed-register use makes the whole bundle's requirement that

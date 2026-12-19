@@ -366,21 +366,21 @@ pub(crate) fn holevict_per() -> u8 {
     2
 }
 
-/// PLIRON: `PLIRON_RA2_FIXDETACH=1..6` (opt-in): a bundle that needs one
-/// fixed register and cannot have it is cut around its fixed uses
-/// (`ion/fixdetach.rs`). `=2`: only when the first fixed operand is a use,
-/// not a definition (an argument or a call's result). `=3`: only in place
-/// of the fall back to per-use bundles, when the split budget is used up.
-/// `=4`: only when the first fixed operand is a definition (entry arg or
-/// call result); `=5`: entry-inst defs only; `=6`: non-entry defs only.
+/// PLIRON: `PLIRON_RA2_FIXDETACH` (default 4, `=0` off): a bundle that needs
+/// one fixed register and cannot have it is cut around its fixed uses
+/// (`ion/fixdetach.rs`). `=1`: all fixed operands; `=2`: only when the first
+/// fixed operand is a use, not a definition; `=3`: only in place of the fall
+/// back to per-use bundles, when the split budget is used up; `=4`: only when
+/// the first fixed operand is a definition (entry arg or call result); `=5`:
+/// entry-inst defs only; `=6`: non-entry defs only.
 pub(crate) fn fixdetach_mode() -> u8 {
     #[cfg(feature = "std")]
     {
         static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_RA2_FIXDETACH").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_FIXDETACH").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
     }
     #[cfg(not(feature = "std"))]
-    0
+    4
 }
 
 /// PLIRON: `PLIRON_RA2_FIXDETACH_MAX` (default 8): cuts per spillset.

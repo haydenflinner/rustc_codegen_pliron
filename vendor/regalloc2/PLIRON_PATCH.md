@@ -904,7 +904,7 @@ under `PLIRON_RA_CHECK=1 PLIRON_RELOADPRE_CHECK=1`, at the defaults and at
 loop header with `=0`, none with the default). `harness/rafuzz.py` has
 the four knobs.
 
-## `PLIRON_RA2_FIXDETACH=1|2|3` (2026-12-14, opt-in, measured, not for default): cut the uses pinned to one register out of a bundle that cannot have it
+## `PLIRON_RA2_FIXDETACH` (2026-12-14, default `4` since 2026-12-19, `=0` off): cut the uses pinned to one register out of a bundle that cannot have it
 
 `ion/fixdetach.rs`. One fixed-register use makes the requirement of the
 whole bundle that register, and a bundle holds every value merged over
