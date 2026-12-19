@@ -40,6 +40,121 @@ use crate::nowrite::PURE;
 use crate::state::State;
 use crate::{Syms, bodied};
 
+/// Exact least-fixpoint solver for `Capture` and depth-0 `CapNode::wf`
+/// (`PLIRON_NOCAP_FAST=1`). Replaces the `ascent!` Datalog tables with a flat
+/// CSR forward `u64` bitmask propagation over `flow` plus a reverse-call-edge
+/// worklist over `arg`.
+#[allow(clippy::too_many_arguments)]
+fn solve_mask_fixpoint(
+    param: &[(Value, u32)],
+    flow_base: &[(Value, Value)],
+    flow_extra: &[(Value, Value)],
+    nparams: &FxHashMap<u32, u32>,
+    retains1: &[(u32, Value)],
+    retains2: &[(u32, Value)],
+    arg: &[(u32, u32, u32, Value)],
+    seed_fn_mask: &FxHashMap<u32, u64>,
+) -> FxHashMap<u32, u64> {
+    let total = flow_base.len() + flow_extra.len();
+    let mut head: FxHashMap<Value, u32> = FxHashMap::with_capacity_and_hasher(total / 2 + 16, Default::default());
+    let mut next: Vec<u32> = Vec::with_capacity(total);
+    let mut dst: Vec<Value> = Vec::with_capacity(total);
+    for &(s, d) in flow_base.iter().chain(flow_extra.iter()) {
+        let idx = dst.len() as u32;
+        dst.push(d);
+        let prev = head.insert(s, idx).unwrap_or(u32::MAX);
+        next.push(prev);
+    }
+
+    let mut der: FxHashMap<Value, u64> = FxHashMap::with_capacity_and_hasher(param.len() * 4 + 16, Default::default());
+    let mut vqueue: Vec<Value> = Vec::with_capacity(param.len() * 4 + 16);
+    for &(v, i) in param {
+        if i >= MAX_PARAMS {
+            continue;
+        }
+        let bit = 1u64 << i;
+        let e = der.entry(v).or_insert(0);
+        if (*e | bit) != *e {
+            *e |= bit;
+            vqueue.push(v);
+        }
+    }
+    while let Some(s) = vqueue.pop() {
+        let m = der[&s];
+        let mut cur = head.get(&s).copied().unwrap_or(u32::MAX);
+        while cur != u32::MAX {
+            let d = dst[cur as usize];
+            let e = der.entry(d).or_insert(0);
+            let nm = *e | m;
+            if nm != *e {
+                *e = nm;
+                vqueue.push(d);
+            }
+            cur = next[cur as usize];
+        }
+    }
+    drop((head, next, dst, vqueue));
+
+    let mut out: FxHashMap<u32, u64> = FxHashMap::default();
+    for (&f, &m) in seed_fn_mask {
+        if m != 0 {
+            *out.entry(f).or_insert(0) |= m;
+        }
+    }
+    for &(f, v) in retains1.iter().chain(retains2.iter()) {
+        if let Some(&m) = der.get(&v)
+            && m != 0
+        {
+            *out.entry(f).or_insert(0) |= m;
+        }
+    }
+    let mut callers: FxHashMap<(u32, u32), Vec<(u32, u64)>> = FxHashMap::default();
+    for &(f, c, k, v) in arg {
+        let Some(&m) = der.get(&v) else { continue };
+        if m == 0 {
+            continue;
+        }
+        match nparams.get(&c) {
+            None => *out.entry(f).or_insert(0) |= m,
+            Some(&n) if k >= n => *out.entry(f).or_insert(0) |= m,
+            Some(_) => {
+                if k < MAX_PARAMS {
+                    if (out.get(&c).copied().unwrap_or(0) & (1u64 << k)) != 0 {
+                        *out.entry(f).or_insert(0) |= m;
+                    } else {
+                        callers.entry((c, k)).or_default().push((f, m));
+                    }
+                }
+            }
+        }
+    }
+    drop(der);
+
+    let mut seen: FxHashMap<u32, u64> = FxHashMap::default();
+    let mut fqueue: Vec<u32> = out.keys().copied().collect();
+    while let Some(c) = fqueue.pop() {
+        let cur = out.get(&c).copied().unwrap_or(0);
+        let prev = seen.entry(c).or_insert(0);
+        let mut diff = cur & !*prev;
+        *prev = cur;
+        while diff != 0 {
+            let k = diff.trailing_zeros();
+            diff &= diff - 1;
+            if let Some(cs) = callers.remove(&(c, k)) {
+                for (f, m) in cs {
+                    let e = out.entry(f).or_insert(0);
+                    let nm = *e | m;
+                    if nm != *e {
+                        *e = nm;
+                        fqueue.push(f);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Params past this index are always treated as captured.
 const MAX_PARAMS: u32 = 64;
 
@@ -1050,7 +1165,14 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
         );
         pliron_cfg::trace(&sizes, 0.0, &st.cgu);
     }
+    // Scan-only scratch state is never read below; free it before running
+    // the fixpoint solvers so its footprint does not overlap them.
+    drop((accmemo, kinds, via_slot, via_slot_node, load_ranges));
     p.retain.extend(old_only_retain);
+    let fast_nocap = crate::env_is("PLIRON_NOCAP_FAST", "1")
+        && dbg.is_none()
+        && !capsum_on
+        && !deep;
     // `CapNode` runs: one local (`PLIRON_NOCAP_DEEP`), one summary
     // (`PLIRON_NOCAPSUM`), over the shared inputs plus the node-only ones.
     let node_run = |summary: bool, ids: &mut Syms| -> CapNode {
@@ -1201,14 +1323,64 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
     // capture relations it also computes are discarded, so the default
     // `nocapture` verdicts below are unchanged.
     if wf_on && !capsum_on && local_nodes.is_none() {
-        let q = node_run(false, &mut ids);
-        wfcollect(&q, &mut wfbyid);
+        if fast_nocap {
+            let nparams_map: FxHashMap<u32, u32> = p.nparams.iter().copied().collect();
+            let mut wf_seed: FxHashMap<u32, u64> = FxHashMap::default();
+            for (sym, _) in &imported {
+                let c = ids.id(sym);
+                let m = st.writefx.get(sym).copied().unwrap_or(u64::MAX);
+                if m != 0 {
+                    wf_seed.insert(c, m);
+                }
+            }
+            let wf_map = solve_mask_fixpoint(
+                &p.param,
+                &p.flow,
+                &node_flow,
+                &nparams_map,
+                &wstore,
+                &warg,
+                &p.arg,
+                &wf_seed,
+            );
+            wf_ran = true;
+            for (f, m) in wf_map {
+                if m != 0 {
+                    *wfbyid.entry(f).or_insert(0) |= m;
+                }
+            }
+            drop((node_flow, wstore, warg, node_retain, ld, memsrc, slotarg));
+        } else {
+            let q = node_run(false, &mut ids);
+            wfcollect(&q, &mut wfbyid);
+        }
     }
     p.flow.extend(old_slot_flow);
     let trun = std::time::Instant::now();
-    if local_nodes.is_none() {
-        p.run();
-    }
+    let fast_cap = if fast_nocap && local_nodes.is_none() {
+        let nparams_map: FxHashMap<u32, u32> = p.nparams.iter().copied().collect();
+        let mut cap_seed: FxHashMap<u32, u64> = FxHashMap::default();
+        for &(c, i) in &p.captured {
+            if i < MAX_PARAMS {
+                *cap_seed.entry(c).or_insert(0) |= 1u64 << i;
+            }
+        }
+        Some(solve_mask_fixpoint(
+            &p.param,
+            &p.flow,
+            &[],
+            &nparams_map,
+            &p.retain,
+            &[],
+            &p.arg,
+            &cap_seed,
+        ))
+    } else {
+        if local_nodes.is_none() {
+            p.run();
+        }
+        None
+    };
     pliron_cfg::trace("nocap-fixpoint", trun.elapsed().as_secs_f64() * 1e3, &st.cgu);
     if dbg.is_some()
         && local_nodes.is_none()
@@ -1252,6 +1424,16 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
             .collect();
         keep.extend(dn);
         st.freenodes = keep.into_iter().collect();
+    } else if let Some(cap_map) = &fast_cap {
+        for s in &bodied {
+            let f = ids.id(s);
+            let n = nparams.get(&f).copied().unwrap_or(0);
+            let cm = cap_map.get(&f).copied().unwrap_or(0);
+            nc.insert(
+                s.clone(),
+                (0..n).filter(|&i| i < MAX_PARAMS && (cm & (1u64 << i)) == 0).collect(),
+            );
+        }
     } else {
         let cap: FxHashSet<(u32, u32)> = p.captured.iter().copied().collect();
         for s in &bodied {
@@ -1676,5 +1858,130 @@ mod capsum_tests {
         let mut b = vec![CapSum::Deps(vec![])];
         CapSum::merge(&mut b, &[CapSum::Captured]);
         assert_eq!(b[0], CapSum::Captured);
+    }
+
+    /// `solve_mask_fixpoint` agrees bit-for-bit with both `Capture::run()`
+    /// and depth-0 `CapNode::wf` on a graph exercising cycles, multi-param
+    /// joins, `flow_extra`, opaque callees, `k >= n`, `k >= MAX_PARAMS`,
+    /// and seeded facts.
+    #[test]
+    fn solve_mask_fixpoint_matches_ascent() {
+        let input = r#"
+        builtin.module @m {
+        ^b():
+          llvm.func @f: llvm.func <llvm.void(llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0), llvm.ptr (0)) variadic = false> [] {
+          ^e(v0: llvm.ptr (0), v1: llvm.ptr (0), v2: llvm.ptr (0), v3: llvm.ptr (0), v4: llvm.ptr (0), v5: llvm.ptr (0), v6: llvm.ptr (0), v7: llvm.ptr (0)):
+            llvm.return
+          }
+        }"#;
+        let ctx = &mut Context::new();
+        let mod_op = pliron::parsable::parse_from_str(
+            pliron::irfmt::parsers::spaced(pliron::operation::Operation::top_level_parser()),
+            ctx,
+            input,
+        )
+        .expect("parse fixture");
+        let fop = blocks(ctx, mod_op)
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(ctx, b))
+            .next()
+            .expect("func op");
+        let entry = blocks(ctx, fop).into_iter().next().expect("entry block");
+        let vs: Vec<Value> = (0..8)
+            .map(|i| entry.deref(ctx).get_argument(ctx, i))
+            .collect();
+
+        // Functions: 0, 1, 2 (bodied), 3 (opaque), 4 (seeded bodiless).
+        // Matches scanner invariants: `nparams` capped at `MAX_PARAMS`,
+        // `param` indices `< MAX_PARAMS`.
+        let nparams = vec![(0, 3), (1, 2), (2, MAX_PARAMS)];
+        let param = vec![
+            (vs[0], 0),  // fn0 p0
+            (vs[1], 1),  // fn0 p1
+            (vs[2], 0),  // fn1 p0
+            (vs[3], 1),  // fn1 p1
+            (vs[4], 0),  // fn2 p0
+            (vs[5], 63), // fn2 p63 (highest tracked param)
+        ];
+        // v0 -> v6, v1 -> v6 (join), v6 -> v7 (chain)
+        let flow_base = vec![(vs[0], vs[6]), (vs[1], vs[6]), (vs[6], vs[7])];
+        let flow_extra = vec![(vs[2], vs[3])];
+        // fn0 calls fn1(arg 0 = v7), fn1 calls fn0(arg 1 = v2) (cycle),
+        // fn1 calls opaque fn3(arg 0 = v3), fn2 calls fn4(arg 0 = v4),
+        // fn0 calls fn1(arg 2 = v1) (k >= nparams(1)=2),
+        // fn0 calls fn2(arg 65 = v0) (k >= nparams(2)=MAX_PARAMS -> captures).
+        let arg = vec![
+            (0, 1, 0, vs[7]),
+            (1, 0, 1, vs[2]),
+            (1, 3, 0, vs[3]),
+            (2, 4, 0, vs[4]),
+            (0, 1, 2, vs[1]),
+            (0, 2, 65, vs[0]),
+        ];
+        let retains1 = vec![(2, vs[5])];
+        let retains2 = vec![(1, vs[2])];
+        let seed_cap = vec![(4, 0)];
+
+        // Reference: Capture::run() (without flow_extra / retains2).
+        let mut cap = Capture::default();
+        cap.param = param.clone();
+        cap.flow = flow_base.clone();
+        cap.nparams = nparams.clone();
+        cap.retain = retains1.clone();
+        cap.arg = arg.clone();
+        cap.captured = seed_cap.clone();
+        cap.run();
+        let mut want_cap: FxHashMap<u32, u64> = FxHashMap::default();
+        for &(f, i) in &cap.captured {
+            if i < MAX_PARAMS {
+                *want_cap.entry(f).or_insert(0) |= 1u64 << i;
+            }
+        }
+        let nparams_map: FxHashMap<u32, u32> = nparams.iter().copied().collect();
+        let mut seed_map: FxHashMap<u32, u64> = FxHashMap::default();
+        for &(f, i) in &seed_cap {
+            *seed_map.entry(f).or_insert(0) |= 1u64 << i;
+        }
+        let got_cap = solve_mask_fixpoint(
+            &param,
+            &flow_base,
+            &[],
+            &nparams_map,
+            &retains1,
+            &[],
+            &arg,
+            &seed_map,
+        );
+        assert_eq!(got_cap, want_cap, "Capture mismatch");
+
+        // Reference: CapNode::wf (with flow_extra and retains2).
+        let mut cn = CapNode::default();
+        cn.param = param.clone();
+        cn.flow = flow_base.iter().chain(&flow_extra).copied().collect();
+        cn.nparams = nparams.clone();
+        cn.wstore = retains1.clone();
+        cn.warg = retains2.clone();
+        cn.arg = arg.clone();
+        cn.opaque = vec![(3,), (4,)];
+        cn.wfin = seed_cap.clone();
+        cn.local = vec![(0,)];
+        cn.run();
+        let mut want_wf: FxHashMap<u32, u64> = FxHashMap::default();
+        for &(f, i) in &cn.wf {
+            if i < MAX_PARAMS {
+                *want_wf.entry(f).or_insert(0) |= 1u64 << i;
+            }
+        }
+        let got_wf = solve_mask_fixpoint(
+            &param,
+            &flow_base,
+            &flow_extra,
+            &nparams_map,
+            &retains1,
+            &retains2,
+            &arg,
+            &seed_map,
+        );
+        assert_eq!(got_wf, want_wf, "CapNode::wf mismatch");
     }
 }

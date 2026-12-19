@@ -1825,6 +1825,24 @@ pub fn footprint_mib() -> u64 {
     0
 }
 
+/// The process's lifetime peak physical footprint in MiB (macOS; 0 elsewhere).
+pub fn peak_footprint_mib() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        // rusage_info_v4: 16-byte uuid, then 35 u64s;
+        // ri_lifetime_max_phys_footprint is the 29th u64 (index 2 + 28).
+        let mut buf = [0u64; 2 + 35];
+        // SAFETY: buffer matches rusage_info_v4, flavor 4 (RUSAGE_INFO_V4).
+        if unsafe { proc_pid_rusage(std::process::id() as i32, 4, buf.as_mut_ptr()) } == 0 {
+            return buf[2 + 28] >> 20;
+        }
+    }
+    0
+}
+
 pub fn mark(label: &str) {
     let Some(path) = env_get("PLIRON_TRACE_FILE") else {
         return;
@@ -1832,9 +1850,14 @@ pub fn mark(label: &str) {
     use std::io::Write;
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3;
-    // `PLIRON_MEM_MARK=1`: the process's current memory footprint too.
+    // `PLIRON_MEM_MARK=1`: the process's current and peak memory footprint too.
     let line = if env_set("PLIRON_MEM_MARK") {
-        format!("mark {} {t:.3} {label} mem={}MiB\n", std::process::id(), footprint_mib())
+        format!(
+            "mark {} {t:.3} {label} mem={}MiB peak={}MiB\n",
+            std::process::id(),
+            footprint_mib(),
+            peak_footprint_mib()
+        )
     } else {
         format!("mark {} {t:.3} {label}\n", std::process::id())
     };

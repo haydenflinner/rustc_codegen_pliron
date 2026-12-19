@@ -3885,7 +3885,10 @@ pub fn lower_clif_wasm(
         fastcc: false,
     });
     let mut scratch = FlScratch::default();
-    let mut produce = |emit: &mut dyn FnMut(usize, FnJob)| {
+    let lowcap = crate::env_get("PLIRON_WASM_LOWCAP")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut produce = |emit: &mut dyn FnMut(&ObjectModule, usize, FnJob)| {
     for (idx, (n, f)) in st.funcs.iter().enumerate() {
         if !has_body(ctx, f.op) || st.dead_fns.contains(n) {
             continue;
@@ -4036,9 +4039,7 @@ pub fn lower_clif_wasm(
         }
         let uen_syms = uen_syms_of(&m, &clctx.func);
         let corpus_syms = corpus_syms_of(&m, ctx, st, &clctx.func, undef);
-        emit(
-            idx,
-            FnJob {
+        let job = FnJob {
                 name: n.clone(),
                 id,
                 dbg_slots: Default::default(),
@@ -4074,12 +4075,176 @@ pub fn lower_clif_wasm(
                 unopt: st.unopt || st.dead_unopt.contains(n),
                 fcc: None,
                 target_features: 0,
-            },
-        );
+            };
         m.clear_context(&mut clctx);
+        emit(&m, idx, job);
     }
     };
-    let pending = start_jobs(nthreads, &mut produce);
+    let sync_decls = |m: &ObjectModule, fn_names: &mut Vec<String>, data_names: &mut Vec<String>| {
+        let decls = m.declarations();
+        for (id, d) in decls.get_functions().skip(fn_names.len()) {
+            if fn_names.len() <= id.index() {
+                fn_names.resize(id.index() + 1, String::new());
+            }
+            fn_names[id.index()] = d.name.clone().unwrap_or_default();
+        }
+        for (id, d) in decls.get_data_objects().skip(data_names.len()) {
+            if data_names.len() <= id.index() {
+                data_names.resize(id.index() + 1, String::new());
+            }
+            data_names[id.index()] = d.name.clone().unwrap_or_default();
+        }
+    };
+    let (fn_names, data_names, out) = if lowcap > 0
+        && let Some(consume_cb) = consume
+    {
+        // Bounded phase-(A) queue (`PLIRON_WASM_LOWCAP=N`, opt-in):
+        // stream finished jobs in declaration order into `consume` (waffle)
+        // during lowering so at most `N` CLIF `FnJob`s sit resident while
+        // the pliron `Context` is still live.
+        let mut fn_names: Vec<String> = Vec::new();
+        let mut data_names: Vec<String> = Vec::new();
+        let mut wcl = cranelift_codegen::Context::new();
+        let mut done: std::collections::BTreeMap<usize, FnJob> = std::collections::BTreeMap::new();
+        let mut sent: Vec<usize> = Vec::new();
+        let mut next = 0usize;
+        let mut got = 0usize;
+        let pool = (nthreads > 1).then(fn_pool);
+        let (dtx, drx) = if nthreads > 1 {
+            pliron_cfg::jearena::bind_thread();
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, std::thread::Result<FnJob>)>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let drain_ready = |done: &mut std::collections::BTreeMap<usize, FnJob>,
+                           sent: &[usize],
+                           next: &mut usize,
+                           fn_names: &[String],
+                           data_names: &[String],
+                           consume_cb: &mut dyn FnMut(&[String], &[String], &str, ir::Function)| {
+            while *next < sent.len() {
+                match done.remove(&sent[*next]) {
+                    Some(mut j) => {
+                        let cf = std::mem::replace(&mut j.func, ir::Function::new());
+                        consume_cb(fn_names, data_names, &j.name, cf);
+                        *next += 1;
+                    }
+                    None => break,
+                }
+            }
+        };
+        produce(&mut |m_ref, idx, mut job| {
+            sync_decls(m_ref, &mut fn_names, &mut data_names);
+            if let (Some(tx), Some(rx), Some(p)) = (&dtx, &drx, pool) {
+                sent.push(idx);
+                fn_pool_push(
+                    p,
+                    GMsg {
+                        i: idx,
+                        j: job,
+                        done: tx.clone(),
+                    },
+                );
+                while let Ok((i, res)) = rx.try_recv() {
+                    match res {
+                        Ok(j) => {
+                            done.insert(i, j);
+                            got += 1;
+                        }
+                        Err(pv) => std::panic::resume_unwind(pv),
+                    }
+                }
+                drain_ready(&mut done, &sent, &mut next, &fn_names, &data_names, consume_cb);
+                while sent.len() - next >= lowcap {
+                    if let Ok((i, res)) = rx.try_recv() {
+                        match res {
+                            Ok(j) => {
+                                done.insert(i, j);
+                                got += 1;
+                            }
+                            Err(pv) => std::panic::resume_unwind(pv),
+                        }
+                        drain_ready(&mut done, &sent, &mut next, &fn_names, &data_names, consume_cb);
+                        continue;
+                    }
+                    if let Some(GMsg { i, mut j, done: d }) = fn_pool_pop(p) {
+                        let sh = j.sh.clone();
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_job(&mut j, &mut wcl, &sh);
+                            j
+                        }));
+                        let _ = d.send((i, res));
+                        continue;
+                    }
+                    match rx.recv() {
+                        Ok((i, Ok(j))) => {
+                            done.insert(i, j);
+                            got += 1;
+                            drain_ready(&mut done, &sent, &mut next, &fn_names, &data_names, consume_cb);
+                        }
+                        Ok((_, Err(pv))) => std::panic::resume_unwind(pv),
+                        Err(e) => panic!("fn pool disconnected: {e}"),
+                    }
+                }
+            } else {
+                let sh = job.sh.clone();
+                run_job(&mut job, &mut wcl, &sh);
+                let cf = std::mem::replace(&mut job.func, ir::Function::new());
+                consume_cb(&fn_names, &data_names, &job.name, cf);
+            }
+        });
+        drop(dtx);
+        pliron_cfg::mark(&format!("wasm-pA {cgu}"));
+        if free_ctx {
+            let t = std::time::Instant::now();
+            ctx_slot.release();
+            pliron_cfg::trace("*lowerfree*", t.elapsed().as_secs_f64() * 1e3, cgu);
+            if pliron_cfg::tracing_on() {
+                tracing::info!(target: "pliron::stats", "lowerfree {cgu}: pliron Context released after phase (A)");
+            }
+        }
+        sync_decls(&m, &mut fn_names, &mut data_names);
+        if let (Some(rx), Some(p)) = (drx, pool) {
+            while got < sent.len() {
+                if let Ok((i, res)) = rx.try_recv() {
+                    match res {
+                        Ok(j) => {
+                            done.insert(i, j);
+                            got += 1;
+                        }
+                        Err(pv) => std::panic::resume_unwind(pv),
+                    }
+                    drain_ready(&mut done, &sent, &mut next, &fn_names, &data_names, consume_cb);
+                    continue;
+                }
+                if let Some(GMsg { i, mut j, done: d }) = fn_pool_pop(p) {
+                    let sh = j.sh.clone();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_job(&mut j, &mut wcl, &sh);
+                        j
+                    }));
+                    let _ = d.send((i, res));
+                    continue;
+                }
+                match rx.recv() {
+                    Ok((i, Ok(j))) => {
+                        done.insert(i, j);
+                        got += 1;
+                        drain_ready(&mut done, &sent, &mut next, &fn_names, &data_names, consume_cb);
+                    }
+                    Ok((_, Err(pv))) => std::panic::resume_unwind(pv),
+                    Err(e) => panic!("fn pool disconnected: {e}"),
+                }
+            }
+            drain_ready(&mut done, &sent, &mut next, &fn_names, &data_names, consume_cb);
+        }
+        (fn_names, data_names, Vec::new())
+    } else {
+    let mut produce_plain = |emit: &mut dyn FnMut(usize, FnJob)| {
+        produce(&mut |_, i, j| emit(i, j));
+    };
+    let pending = start_jobs(nthreads, &mut produce_plain);
     pliron_cfg::mark(&format!("wasm-pA {cgu}"));
     if free_ctx {
         // Phase (A) was the last reader of the pliron `Context`.
@@ -4093,21 +4258,9 @@ pub fn lower_clif_wasm(
     // FnLower can declare more symbols mid-lower (libcalls, va_fids, lazy
     // data refs), so the tables are built after `produce` — and before
     // `finish_jobs` so a streaming `consume` sees them too.
-    let decls = m.declarations();
     let mut fn_names: Vec<String> = Vec::new();
-    for (id, d) in decls.get_functions() {
-        if fn_names.len() <= id.index() {
-            fn_names.resize(id.index() + 1, String::new());
-        }
-        fn_names[id.index()] = d.name.clone().unwrap_or_default();
-    }
     let mut data_names: Vec<String> = Vec::new();
-    for (id, d) in decls.get_data_objects() {
-        if data_names.len() <= id.index() {
-            data_names.resize(id.index() + 1, String::new());
-        }
-        data_names[id.index()] = d.name.clone().unwrap_or_default();
-    }
+    sync_decls(&m, &mut fn_names, &mut data_names);
     let mut wrapped;
     let consume2: Option<&mut dyn FnMut(&str, ir::Function)> = match consume {
         Some(c) => {
@@ -4120,6 +4273,8 @@ pub fn lower_clif_wasm(
         .into_iter()
         .map(|j| (j.name, j.func))
         .collect();
+    (fn_names, data_names, out)
+    };
     pliron_cfg::mark(&format!("wasm-pB {cgu}"));
     CUR_FN.with(|c| c.borrow_mut().clear());
     va_tramps_pop();
