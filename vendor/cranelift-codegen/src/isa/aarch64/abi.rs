@@ -1436,7 +1436,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
         // size (the veneer reserve below). Allocation for real functions
         // goes through `Callee::machine_env`, which passes the vcode
         // instruction count.
-        Self::get_machine_env_calls(false, true, 0, flags, call_conv)
+        Self::get_machine_env_calls(false, true, 0, 0, flags, call_conv)
     }
 
     /// PLIRON: x17 (`PLIRON_X17`) and the link register (`PLIRON_X30`) join
@@ -1455,6 +1455,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
         _has_wide: bool,
         has_calls: bool,
         num_insts: usize,
+        stackslots_size: u32,
         flags: &settings::Flags,
         _call_conv: isa::CallConv,
     ) -> &MachineEnv {
@@ -1464,7 +1465,11 @@ impl ABIMachineSpec for AArch64MachineDeps {
             _ => false,
         };
         let x18 = x18_allocatable();
-        let (x16, x17) = ip_regs_allocatable(x16_allocatable(), x17_allocatable(), num_insts);
+        let (x16, x17) = ip_regs_allocatable(
+            !x16_reserved_for_frame(stackslots_size),
+            x17_allocatable(),
+            num_insts,
+        );
         if x17 || lr || x18 || x16 {
             // pinned | x16 | x17 | lr | x18 → 32 slots
             static ENVS: [std::sync::OnceLock<MachineEnv>; 32] =
@@ -1621,6 +1626,10 @@ impl ABIMachineSpec for AArch64MachineDeps {
         // Use x9 as a temp if needed: clobbered, not a
         // retval.
         regs::writable_xreg(9)
+    }
+
+    fn vec_align_slots() -> bool {
+        regs::slot_vecalign_on()
     }
 
     fn exception_payload_regs(call_conv: isa::CallConv) -> &'static [Reg] {

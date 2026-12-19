@@ -35,7 +35,10 @@ pub fn emit_scratch_reg(avoid: &[Reg]) -> (Reg, bool) {
 
 /// `emit_scratch_reg` with the addressing mode's base register added to
 /// the caller's avoid set.
-fn emit_scratch_reg_avoid(basereg: Reg, avoid: &[Reg]) -> (Reg, bool) {
+fn emit_scratch_reg_avoid(basereg: Reg, avoid: &[Reg], x16_reserved: bool) -> (Reg, bool) {
+    if x16_reserved {
+        return (spilltmp_reg(), false);
+    }
     let mut avoids: SmallVec<[Reg; 3]> = SmallVec::with_capacity(avoid.len() + 1);
     avoids.push(basereg);
     avoids.extend_from_slice(avoid);
@@ -136,7 +139,8 @@ pub fn mem_finalize(
                     // `sp` down 16 for its slot, so an `sp` base needs
                     // `off + 16` to fit — check the bumped value here or
                     // the `expect` below fires for `off` in (4079,4095].
-                    Imm12::maybe_from_u64(if x16_allocatable() && basereg == stack_reg() {
+                    let x16_reserved = x16_reserved_for_frame(state.frame_layout().stackslots_size);
+                    Imm12::maybe_from_u64(if !x16_reserved && basereg == stack_reg() {
                         o + 16
                     } else {
                         o
@@ -151,7 +155,11 @@ pub fn mem_finalize(
                 // sxtx]`. Same count, one register read less on the
                 // access, and a form every tool decodes (valgrind does
                 // not know the extended-register `ldr q`).
-                let (tmp, save) = emit_scratch_reg_avoid(basereg, avoid);
+                let (tmp, save) = emit_scratch_reg_avoid(
+                    basereg,
+                    avoid,
+                    x16_reserved_for_frame(state.frame_layout().stackslots_size),
+                );
                 let tmp = Writable::from_reg(tmp);
                 // While borrowed, `sp` sits 16 lower: an `sp`-relative
                 // base needs the offset bumped by the slot's size.
@@ -187,7 +195,11 @@ pub fn mem_finalize(
                 // valgrind decodes only this one for `ldr q` (regex's
                 // `ExecBuilder::build` has a 14KB frame: `ldr q0, [sp,
                 // x16, sxtx]` stopped callgrind with SIGILL).
-                let (tmp, save) = emit_scratch_reg_avoid(basereg, avoid);
+                let (tmp, save) = emit_scratch_reg_avoid(
+                    basereg,
+                    avoid,
+                    x16_reserved_for_frame(state.frame_layout().stackslots_size),
+                );
                 let off = if save && basereg == stack_reg() {
                     off + 16
                 } else {

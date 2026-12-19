@@ -529,6 +529,13 @@ pub trait ABIMachineSpec {
         false
     }
 
+    /// PLIRON: align sized stack slots >= 16 B to 16 B (AArch64
+    /// `PLIRON_SLOT_VECALIGN`) so `I8X16` accesses hit scaled `ldr q`/`str q`
+    /// instead of unaligned `x16` scratch brackets.
+    fn vec_align_slots() -> bool {
+        false
+    }
+
     /// Generate the usual frame-setup sequence for this architecture: e.g.,
     /// `push rbp / mov rbp, rsp` on x86-64, or `stp fp, lr, [sp, #-16]!` on
     /// AArch64.
@@ -640,6 +647,7 @@ pub trait ABIMachineSpec {
         has_wide: bool,
         _has_calls: bool,
         _num_insts: usize,
+        _stackslots_size: u32,
         flags: &settings::Flags,
         call_conv: isa::CallConv,
     ) -> &MachineEnv {
@@ -1582,7 +1590,10 @@ impl<M: ABIMachineSpec> Callee<M> {
                     M::stack_align(call_conv)
                 )));
             }
-            let align = core::cmp::max(M::word_bytes(), requested_align);
+            let mut align = core::cmp::max(M::word_bytes(), requested_align);
+            if M::vec_align_slots() && data.size >= 16 && M::stack_align(call_conv) >= 16 {
+                align = core::cmp::max(align, 16);
+            }
             let mask = align - 1;
             let start_offset = checked_round_up(unaligned_start_offset, mask)
                 .ok_or(CodegenError::ImplLimitExceeded)?;
@@ -1898,6 +1909,7 @@ impl<M: ABIMachineSpec> Callee<M> {
             self.has_wide_vector,
             self.has_calls,
             num_insts,
+            self.stackslots_size,
             &self.flags,
             self.call_conv,
         )
