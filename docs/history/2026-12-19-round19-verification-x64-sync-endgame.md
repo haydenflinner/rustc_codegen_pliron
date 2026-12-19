@@ -1,5 +1,7 @@
 # 2026-12-19 (Round 19) — Fresh `COR 100`, wasm sysroot gate, `big-vps` x86-64 sync, and definitive endgame report
 
+> **Update (Rounds 20–21, 2026-12-19):** The `flate2_deflate` `+14.4%` regression caught in §3c was bisected and **fixed in Round 20** (`e5d6bd47`, `instcombine::safe_leaf` revisited-operand `continue`; `flate2_deflate` `1.138x → 0.994x` LLVM insns, x64 8-app PMU geomean **`cyc 0.967x / ins 0.989x / wall 0.970x`**, `history/2026-12-19-round20-flate2-safe-leaf-fix-final-board.md`). Round 21 (`58cc92af`, `7c797dd1`, gate **159/159 green**) landed `PLIRON_REPART_PRUNE_FREF` (`-5,232 B` across 5/6 native `ctime-v2` crates) and `PLIRON_NOWRITE_FAST` (`regex-wasm` `-7.8 MiB`, 8/8 `IDENT`), bringing the committed board to **Overall `100` (`100.09`, `history/2026-12-19-round21-repart-prune-fref-nowrite-fast-closeout.md`)**.
+
 Zero compiler code edits in Round 19 (`HEAD` compiler code unchanged from `19689078` / `7eda90ef`). No edits to `vendor/regalloc2`, `vendor/cranelift-codegen`, or `pliron-clif-lower/`.
 
 ## 1. Fresh correctness verification (`7eda90ef`, `aarch64-apple-darwin`)
@@ -99,8 +101,8 @@ Quick `PLIRON_STATS=1` check on `regex-automata` shows `nowrite` runs over only 
 
 ## 7. Next-commander checklist (priority order)
 
-1. **Bisect & fix `flate2_deflate` `+14.4%` regression on x86-64** (`Dec 17 07:50` → `7eda90ef`, `miniz_oxide@0.9.1 cgu.2`, `compress_inner 0x1ee0 → 0x1f28`, `loadfwd peepholes 778 → 754`, `instcombine operand folds 28 → 25`). Start with `git bisect` across `40bbcf43`, `e6c06e16`, `27961102`, `dc9f550f`, and `stepcache` commits (`c2089c35`, `bd6541e2`) — `appbench` builds in ~30 s on `big-vps`.
+1. ~~**Bisect & fix `flate2_deflate` `+14.4%` regression on x86-64**~~ — **DONE in Round 20 (`e5d6bd47`)**: `instcombine::safe_leaf` bug under `PLIRON_CONSTINTER=1`; recovered to `0.994x` LLVM insns (`0.999x` vs Dec 16 `def`), x64 8-app PMU **`cyc 0.967x / ins 0.989x / wall 0.970x`**.
 2. **Hand off `PikeVM::search_imp` spill/move density to the `vendor/regalloc2` lane** (`65.9%` of `regex-automata`'s 803-fn gap).
 3. **Linux x64 `MEM` (`1.477x` `v2`)**: only tractable if rustc stops statically linking unprefixed jemalloc or if we link/expose a `mallctl` decay hook (or ship an explicit `MALLOC_CONF=dirty_decay_ms:0` trade-off option for memory-constrained CI).
 4. **Refresh `crates.py --tier 2` / `--tier 3`** and Windows x86-64 (last measured 2026-11-29) when doing the next cross-platform parity sweep.
-5. **Cleanup note**: `/root/pliron-wt-memsiz` on `big-vps` holds `target/parity/ctime_r19_x64.json`; all `target-r19*` scratch dirs under `/persist/pliron/appbench` were deleted.
+5. **Cleanup note**: `/root/pliron-wt-memsiz` on `big-vps` holds `target/parity/ctime_r19_x64.json`; all `target-r19*`/`target-r20*` scratch dirs under `/persist/pliron/appbench` were deleted.
