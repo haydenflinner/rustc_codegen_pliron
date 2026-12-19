@@ -44,3 +44,15 @@ Ruled out (all still `rc=101`, `GZ_LEN=205`): `INLINE`, `MEMCPYOPT`, `INSTCOMBIN
 (A clean longer-term alternative is storing per-block replacement `I` overrides instead of mutating `self.insts`, so `RELOADFOLD` and `TWOADDR` keep firing on `TAILDUP` copies.)
 
 **Note on `main` status**: No fix commit was pushed to `main` from this research task; the owner of `vendor/cranelift-codegen` should apply the unconditional guard above and add a unit/CLIF regression test where two predecessors reach a `TAILDUP`-eligible block `T` (one with a foldable reload into `r` before `T`, the other holding a different value in the same spill slot while passing the true value in `r`).
+
+## Follow-up: `dec17` (`dc9f550f`) `rc=139` SIGSEGV Is Already Fixed by `d86627b3`
+
+Characterized on `big-vps` x86-64 using the same stock-LLVM control protocol (stock LLVM passes `rc=0`, gzip 220 B, brotli 31 B):
+
+- **Crash site (`dec17`, Dec 17 07:50 — 2 days before `d86627b3`)**: `valgrind --tool=memcheck` hits `Invalid read of size 8` at **`0x18`** (`mov 0x18(%rbx), %r14` at `0x147381` with `%rbx == 0`) inside `brotli::enc::backward_references::hq::UpdateNodes`.
+- **Knob signature on `dec17`**:
+  - Passing (`rc=0`, gzip 220 B, brotli 31 B): **`PLIRON_EMITCSE=0`**, **`PLIRON_DEADCONST=0`**, and `PLIRON_PIPELINE=`.
+  - Still crashing (`rc=139`): `X64_TWOADDR=0`, `PLACE=0`, `PLACE_MERGE=0`, `X64_ZERO_FLAGS=0`, `XZRFOLD=0`, `RELOADCSE=0`, `RELOADPRE=0`, `TAILDUP=0`, and `X64_RELOADFOLD=0`.
+- **Root cause & current `main` status**: This is the **same `mirror_dead` (`PLIRON_EMITCSE`) vs `dead_slots` / `PLIRON_DEADCONST` bug** already fixed on `origin/main` in **`d86627b3`** (Dec 19 13:12, originally diagnosed on AArch64 `serde_json-1.0.154`). On current `lib_memsiz.so` (which includes `d86627b3`) with `PLIRON_X64_RELOADFOLD=0`, `valgrind --tool=memcheck` reports **`ERROR SUMMARY: 0 errors from 0 contexts`** (gzip 220 B, brotli 31 B), and all of `PLIRON_PLACE=0`, `PLIRON_PLACE_MERGE=0`, `PLIRON_PLACE_MERGE=4`, and `PLIRON_PLACE_MERGE=5` pass with `rc=0`.
+- **Minor coverage note**: `pliron-clif-opt/tests/repro_serde_json.rs` is `#![cfg(target_arch = "aarch64")]`, so the `d86627b3` fix had no x86-64 regression test even though it fixed this real x86-64 `brotli::UpdateNodes` crash too.
+
