@@ -42,6 +42,15 @@ Branch: `haydenflinner/big-ideas-investigation` (`3dfd040a` memop E2E, `220935be
 - **Why it missed LLVM's `−0.82%` geomean**: `src/cgupool.rs` runs `instrument_memop` *before* `iropt` (even under `PLIRON_PGO_OPT=1`, `pulldown-cmark` still recorded only `30` sites vs LLVM's `56`; `rust-html-rewriter` `79` vs `191`). Callers of `String::push_str` / `copy_nonoverlapping` collapse into one polluted 4-slot table (e.g. `pulldown-cmark`'s `other=103177 8969x7B 10482x3B 420x22B 23934x1B`, hiding `escape_html_scalar`'s `86.9% sz=4` site).
 - **Verdict**: Keep `PLIRON_PGO_MEMOP=1` default-off on branch; do not merge to `main`. Next step to unlock the real prize: run memop instrumentation (and `load` matching) *post-inline*, with default `MIN_PCT=90`.
 
+### Post-inline `PLIRON_PGO_MEMOP=1` follow-up (`478c2ddb`, `d67bd99e`)
+- Moving `instrument_memop` and `load_memop` into `iropt_head` right after `inline2` jumped site capture by **5×–14×**: `pulldown-cmark` **`425`** sites (vs `30`; `m.raw` had **`710`** total sites and captured `escape_html_scalar`'s exact **`36,842 / 42,391 = 86.9% sz=4`**, plus `6589x1B`, `2824x6B`, `2824x7B`), `rust-html-rewriter` **`456`** (vs `79`), `regex` **`1,043`** (vs `246`), `rust-compression` **`706`**, `rust-json` **`690`**.
+- **7-app sweep under default `PLIRON_PGO_INLINE=1` (`MIN_PCT=90`, `big-vps` `callgrind`)**: geomean `1.0002` because `PLIRON_PGO_HOT`/`XCGU` caused `use`'s `inline2` to differ from `gen`'s `sites.len()`, yielding `hinted = 0` on `pulldown-cmark` and `rust-html-rewriter` (while `rust-json`/`regex`/`rust-compression` matched 11/9/13 fns).
+- **Controlled proof with matching `inline2` (`PLIRON_PGO_INLINE=0`, `MIN_PCT=80`, `big-vps` `callgrind`) — 3/3 wins, 0 regressions**:
+  - **`pulldown-cmark`**: `56,330,153 → 55,972,883` (**`−357,270` / `−0.63%`** from 1 site: `escape_html_scalar` `86.9% sz=4`).
+  - **`rust-html-rewriter`**: `62,281,129 → 62,248,709` (**`−32,420` / `−0.05%`**, 1 site hinted).
+  - **`rust-json`**: `57,348,658 → 57,348,466` (**`−192` / `0.00%`**, 21 sites hinted).
+- **Exact fix needed to combine with `PLIRON_PGO_INLINE=1`**: run `load_memop` on a pre-`PGO_HOT` plain-inline pass (or carry origin keys `(callee_sh, local_idx)` across `inline::run`) with default `MIN_PCT=80`. (Also update `pliron-prof dump` to print `mm` entries even when `fp_post != fp_pre`.)
+
 ## 2. PGO block-placement audit
 
 - **Gap**: On the 7 apps above (`callgrind` exact `Ir`), `pliron-pgo/pliron = 0.9953` vs `llvm-pgo/llvm = 0.9139` (**8.1 pts** exact instructions; `rust-json` `18.2` pts, `rust-html-rewriter` `12.5` pts, `regex` `11.6` pts, `rust-compression` `11.4` pts).
@@ -107,3 +116,10 @@ Static audit of `pliron-clif-opt/src/stepcache.rs` and `pliron-clif-opt/build.rs
 4. **Cross-run invalidation**: `pliron-clif-opt/build.rs` hashes `git rev-parse HEAD` into `PLIRON_BUILD_ID`, invalidating the entire disk cache on non-compiler commits (docs/harness).
 5. **Concurrency**: `store()` writes to a shared `path.with_extension("tmp")` rather than a pid/tid-unique temp file.
 6. **Hit rate / doc drift**: `region_nn` is not seeded in `region_reps` (falls back to raw arena ordinal, splitting keys across CGUs); `stepcache.rs:194` comment still states `PLIRON_MEMCACHE` is default-on.
+
+### Fixed in `2cf7c389` (ready to cherry-pick onto `main`)
+Items 1, 2, 3, 5, and 6 above are fixed in `pliron-clif-opt/src/stepcache.rs` with 3 passing key-drift regression tests (`fn_inputs_tracks_dbg_slots_and_isa_flags`, `step_state_hash_tracks_intra_pipeline_mutations`, `store_writes_and_roundtrips_without_leaving_tmp`), verified on both macOS and `big-vps` x86-64. Item 4 (`PLIRON_BUILD_ID` hashing `git rev-parse HEAD` in `build.rs`) remains untouched as a follow-up.
+
+### Arena scaling kit (`d67bd99e`)
+- Guardrail lint: `pliron-clif-opt/tests/arena_scratch_lint.rs` (**2/2 passed** on macOS and `big-vps` x86-64).
+- Conversion guide for `mem-siz`: `docs/arena-conversion-guide.md`.
