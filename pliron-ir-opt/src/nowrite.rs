@@ -118,20 +118,120 @@ ascent::ascent! {
     on_return(f) <-- callr(f, c, false, false), on_return(c);
 }
 
+/// Flat reverse-BFS equivalent of `WriteFx` (`PLIRON_NOWRITE_FAST=1`).
+#[derive(Default)]
+struct WriteFxFast {
+    known: Vec<bool>,
+    ret_write: Vec<bool>,
+    dead_write: Vec<bool>,
+    icall: Vec<bool>,
+    icallr_ret: Vec<bool>,
+    /// Direct calls `(f, c, inv, unr, cr)`.
+    calls: Vec<(u32, u32, bool, bool, bool)>,
+}
+
+impl WriteFxFast {
+    fn grow(&mut self, id: u32) {
+        let need = id as usize + 1;
+        if self.known.len() < need {
+            self.known.resize(need, false);
+            self.ret_write.resize(need, false);
+            self.dead_write.resize(need, false);
+            self.icall.resize(need, false);
+            self.icallr_ret.resize(need, false);
+        }
+    }
+
+    fn solve(&self) -> (Vec<bool>, Vec<bool>) {
+        let n = self.known.len();
+        let mut strict = vec![false; n];
+        let mut on_return = vec![false; n];
+        let mut rcall: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut rcallr_plain: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut wl = Vec::new();
+        for f in 0..n {
+            if self.ret_write[f] || self.dead_write[f] || self.icall[f] {
+                strict[f] = true;
+                wl.push(f as u32);
+            }
+        }
+        for &(f, c, inv, unr, cr) in &self.calls {
+            let ku = self.known[c as usize];
+            if !ku {
+                if !strict[f as usize] {
+                    strict[f as usize] = true;
+                    wl.push(f);
+                }
+                if cr && (inv || !unr) {
+                    on_return[f as usize] = true;
+                }
+            } else {
+                rcall[c as usize].push(f);
+                if cr && !inv && !unr {
+                    rcallr_plain[c as usize].push(f);
+                }
+            }
+        }
+        while let Some(c) = wl.pop() {
+            for &f in &rcall[c as usize] {
+                if !strict[f as usize] {
+                    strict[f as usize] = true;
+                    wl.push(f);
+                }
+            }
+        }
+        for f in 0..n {
+            if self.ret_write[f] || self.icallr_ret[f] {
+                on_return[f] = true;
+            }
+        }
+        for &(f, c, inv, _, cr) in &self.calls {
+            if cr && inv && self.known[c as usize] && strict[c as usize] {
+                on_return[f as usize] = true;
+            }
+        }
+        for f in 0..n {
+            if on_return[f] {
+                wl.push(f as u32);
+            }
+        }
+        while let Some(c) = wl.pop() {
+            for &f in &rcallr_plain[c as usize] {
+                if !on_return[f as usize] {
+                    on_return[f as usize] = true;
+                    wl.push(f);
+                }
+            }
+        }
+        (strict, on_return)
+    }
+}
+
 // r[impl iropt.ipo.nowrite]
 pub fn run(ctx: &Context, st: &mut State) {
     let bodied = bodied(ctx, st);
+    let fast = crate::env_is("PLIRON_NOWRITE_FAST", "1");
     let mut ids = Syms::default();
     let mut p = WriteFx::default();
+    let mut pf = WriteFxFast::default();
     for s in LIBC
         .iter()
         .copied()
         .chain(bodied.iter().map(|s| s.as_str()))
     {
-        p.known.push((ids.id(s),));
+        let id = ids.id(s);
+        if fast {
+            pf.grow(id);
+            pf.known[id as usize] = true;
+        } else {
+            p.known.push((id,));
+        }
     }
     for s in &bodied {
         let f = ids.id(s);
+        if fast {
+            pf.grow(f);
+        }
         let bs = blocks(ctx, st.funcs[s].op);
         // Blocks that can still reach a normal return: backward reach from
         // `return`/`become` blocks over CFG+invoke edges. Pads that only
@@ -181,15 +281,28 @@ pub fn run(ctx: &Context, st: &mut State) {
                         .is_some_and(|&n| Operation::is_op::<UnreachableOp>(n, ctx));
                     match direct_callee(ctx, st, op) {
                         Some(c) => {
-                            p.call.push((f, ids.id(c), inv, unr));
-                            if cr {
-                                p.callr.push((f, ids.id(c), inv, unr));
+                            let cid = ids.id(c);
+                            if fast {
+                                pf.grow(cid);
+                                pf.calls.push((f, cid, inv, unr, cr));
+                            } else {
+                                p.call.push((f, cid, inv, unr));
+                                if cr {
+                                    p.callr.push((f, cid, inv, unr));
+                                }
                             }
                         }
                         None => {
-                            p.icall.push((f, inv, unr));
-                            if cr {
-                                p.icallr.push((f, inv, unr));
+                            if fast {
+                                pf.icall[f as usize] = true;
+                                if cr && (inv || !unr) {
+                                    pf.icallr_ret[f as usize] = true;
+                                }
+                            } else {
+                                p.icall.push((f, inv, unr));
+                                if cr {
+                                    p.icallr.push((f, inv, unr));
+                                }
                             }
                         }
                     }
@@ -206,7 +319,13 @@ pub fn run(ctx: &Context, st: &mut State) {
                             .intrinsics.get(op)
                             .is_some_and(|n| PURE.iter().any(|p| n.starts_with(p))))
                 {
-                    if cr {
+                    if fast {
+                        if cr {
+                            pf.ret_write[f as usize] = true;
+                        } else {
+                            pf.dead_write[f as usize] = true;
+                        }
+                    } else if cr {
                         p.ret_write.push((f,));
                     } else {
                         p.dead_write.push((f,));
@@ -215,19 +334,29 @@ pub fn run(ctx: &Context, st: &mut State) {
             }
         }
     }
-    p.run();
-    let strict: FxHashSet<u32> = p.strict.iter().map(|&(f,)| f).collect();
-    let on_return: FxHashSet<u32> = p.on_return.iter().map(|&(f,)| f).collect();
-    // true: never writes; false: writes only on paths that end in a plain
-    // noreturn call (a panic), so a normal return saw no write.
-    let nw: FxHashMap<String, bool> = LIBC
-        .iter()
-        .map(|s| (s.to_string(), true))
-        .chain(bodied.iter().filter_map(|s| {
-            let f = ids.id(s);
-            (!on_return.contains(&f)).then(|| (s.clone(), !strict.contains(&f)))
-        }))
-        .collect();
+    let nw: FxHashMap<String, bool> = if fast {
+        let (strict, on_return) = pf.solve();
+        LIBC.iter()
+            .map(|s| (s.to_string(), true))
+            .chain(bodied.iter().filter_map(|s| {
+                let f = ids.id(s) as usize;
+                (!on_return[f]).then(|| (s.clone(), !strict[f]))
+            }))
+            .collect()
+    } else {
+        p.run();
+        let strict: FxHashSet<u32> = p.strict.iter().map(|&(f,)| f).collect();
+        let on_return: FxHashSet<u32> = p.on_return.iter().map(|&(f,)| f).collect();
+        // true: never writes; false: writes only on paths that end in a plain
+        // noreturn call (a panic), so a normal return saw no write.
+        LIBC.iter()
+            .map(|s| (s.to_string(), true))
+            .chain(bodied.iter().filter_map(|s| {
+                let f = ids.id(s);
+                (!on_return.contains(&f)).then(|| (s.clone(), !strict.contains(&f)))
+            }))
+            .collect()
+    };
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO)
     {
         let strict = nw.values().filter(|&&v| v).count() - LIBC.len();
@@ -245,4 +374,50 @@ pub fn run(ctx: &Context, st: &mut State) {
         crate::dump_fact("nowrite", s, &nw.get(s));
     }
     st.nowrite = nw.into_iter().collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_matches_ascent_writefx() {
+        let mut p = WriteFx::default();
+        let mut pf = WriteFxFast::default();
+        let n = 8u32;
+        pf.grow(n);
+        for f in [0u32, 1, 2, 3, 4, 5, 6] {
+            p.known.push((f,));
+            pf.known[f as usize] = true;
+        }
+        // 0: pure leaf; 1: dead_write only; 2: ret_write; 3: invokes 1;
+        // 4: plain call to 1 followed by unreachable; 5: plain call to unknown (unr=true);
+        // 6: calls 0 & 4; 7: unknown external.
+        p.dead_write.push((1,));
+        pf.dead_write[1] = true;
+        p.ret_write.push((2,));
+        pf.ret_write[2] = true;
+        for (f, c, inv, unr, cr) in [
+            (3, 1, true, false, true),
+            (4, 1, false, true, true),
+            (5, 7, false, true, true),
+            (6, 0, false, false, true),
+            (6, 4, false, false, true),
+            (0, 2, false, false, false), // dead-block call to ret_write
+        ] {
+            p.call.push((f, c, inv, unr));
+            if cr {
+                p.callr.push((f, c, inv, unr));
+            }
+            pf.calls.push((f, c, inv, unr, cr));
+        }
+        p.run();
+        let (fs, fr) = pf.solve();
+        let s: FxHashSet<u32> = p.strict.iter().map(|&(f,)| f).collect();
+        let r: FxHashSet<u32> = p.on_return.iter().map(|&(f,)| f).collect();
+        for f in 0..n {
+            assert_eq!(fs[f as usize], s.contains(&f), "strict mismatch on {f}");
+            assert_eq!(fr[f as usize], r.contains(&f), "on_return mismatch on {f}");
+        }
+    }
 }

@@ -1468,6 +1468,8 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
 
     let any_opaque = opaque_slot.iter().any(|&b| b);
     let do_internalize = !any_opaque && !crate::env_is("PLIRON_REPART_INTERNALIZE", "0");
+    let prune_fref = !any_opaque && crate::env_is("PLIRON_REPART_PRUNE_FREF", "1");
+    let mut promoted_hidden = vec![false; num_roots];
     let mut internalized = 0usize;
     let mut linkable_items: FxHashSet<MonoItem<'tcx>> = FxHashSet::default();
     for s in slots.iter_mut() {
@@ -1478,6 +1480,7 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
                 if data.linkage == Linkage::Internal && foreign_ref[u] {
                     data.linkage = Linkage::External;
                     data.visibility = Visibility::Hidden;
+                    promoted_hidden[u] = true;
                 } else if do_internalize
                     && data.linkage == Linkage::External
                     && !foreign_ref[u]
@@ -1751,10 +1754,75 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
             "repart(affinity): copy closure cannot be represented; using upstream placement");
         return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
     }
+    let mut demoted_hidden = 0usize;
+    if prune_fref {
+        let final_present: Vec<FxHashSet<MonoItem<'tcx>>> = slots
+            .iter()
+            .map(|s| s.iter().map(|&(it, _)| it).collect())
+            .collect();
+        let mut real_fref = vec![false; num_roots];
+        for (su, s) in slots.iter().enumerate() {
+            for &(item, _) in s {
+                if !matches!(item, MonoItem::Fn(_)) {
+                    continue;
+                }
+                for dep in get_used(item, &mut inlined_used_cache) {
+                    if let Some(&v) = root_id.get(&dep)
+                        && root_slot[v] != su
+                        && !final_present[su].contains(&dep)
+                    {
+                        real_fref[v] = true;
+                    }
+                }
+                for callee in get_direct(item, &mut inlined_direct_cache) {
+                    if let Some(&v) = root_id.get(&callee)
+                        && root_slot[v] != su
+                        && !final_present[su].contains(&callee)
+                    {
+                        real_fref[v] = true;
+                    }
+                }
+            }
+        }
+        for pi in 0..n {
+            for &fn_item in &static_refs[pi] {
+                if let Some(&v) = root_id.get(&fn_item)
+                    && root_slot[v] != pi
+                {
+                    real_fref[v] = true;
+                }
+            }
+        }
+        let mut foreign_copy_count = vec![0usize; num_roots];
+        for (su, s) in slots.iter().enumerate() {
+            for &(item, _) in s {
+                if let Some(&v) = root_id.get(&item)
+                    && root_slot[v] != su
+                {
+                    foreign_copy_count[v] += 1;
+                }
+            }
+        }
+        for s in slots.iter_mut() {
+            for &mut (item, ref mut data) in s.iter_mut() {
+                if let Some(&u) = root_id.get(&item)
+                    && !data.inlined
+                    && promoted_hidden[u]
+                    && !real_fref[u]
+                    && foreign_copy_count[u] <= 1
+                    && !exported_syms.contains(&roots[u].sym)
+                {
+                    data.linkage = Linkage::Internal;
+                    data.visibility = Visibility::Default;
+                    demoted_hidden += 1;
+                }
+            }
+        }
+    }
     let p = finish_plan(tcx, order, slots, moved, movable_len, copies_added);
     if pliron_cfg::tracing_on() {
         tracing::info!(target: "pliron::stats",
-            "repart(affinity): {moved}/{movable_len} movable roots reassigned across {n} slots, {internalized} internalized, {cut_copies} cut copies, {copies_added} total copies, {} elected homes, {} non-owner copies",
+            "repart(affinity): {moved}/{movable_len} movable roots reassigned across {n} slots, {internalized} internalized, {demoted_hidden} demoted_hidden, {cut_copies} cut copies, {copies_added} total copies, {} elected homes, {} non-owner copies",
             p.homes.len(), p.home_copies.len());
     }
     p
