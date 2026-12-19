@@ -199,3 +199,61 @@ for 186 new passing tests.
 Note on baselines: all ratios above (`ctime-v3`, `appbench-ext`, tier-1 additions, tier-2 refresh)
 were measured on `86364df5` (`aarch64-apple-darwin`), not re-run after later `main` commits;
 the `v2 -> v3` `SIZ` delta (`1.122 -> 1.203x`) is purely input mix on the same binary.
+
+## 5. Round 3: crash fixes verified, `serde_json` promoted, `big-vps` & Windows baselines (`d86627b3`)
+
+Both fixes landed on `main` (`9f97c568` `push_stub` `.p2align 2`; `d86627b3` `mirror_dead` ignoring
+`dead_slots`) with permanent regression tests (`tests/asm/stub_align.rs`,
+`pliron-clif-opt/tests/repro_serde_json.rs`).
+
+### Release-dylib verification (`d86627b3`, `aarch64-apple-darwin`, `--deps stock`)
+| status | crate | stock pass/fail (s) | pliron pass/fail (s) | pliron-only |
+|---|---|---:|---:|---:|
+| ok | `tokio-1.54.1` | 2310/0 (204.9s cached) | **2310/0** (283.8s) | 0 |
+| ok | `serde_json-1.0.154` | 241/0 (71.6s cached) | **241/0** (36.4s) | 0 |
+
+Promoted `serde_json` from tier 2 to tier 1 in `harness/crates.py` (tier 1: **24 crates**;
+tier 2: 10 crates; all 34 green).
+
+### Refreshed `ctime-v3` (`d86627b3`, interleaved `med/3`)
+
+| input | macOS CMP / MEM / SIZ | `big-vps` x64 CMP / MEM / SIZ | Win x64 CMP / MEM / SIZ (partial) |
+|---|---|---|---|
+| `kernels` | 1.11 / 1.17 / 1.26 | 1.55 / 1.26 / 1.31 | 1.03 / 1.04 / 1.34 |
+| `kernels-wasm` | 0.79 / 1.18 / 1.20 | 0.97 / 1.20 / 1.20 | 0.77 / 1.05 / 1.20 |
+| `regex-syntax` | 0.91 / 1.28 / 1.21 | 1.39 / 1.65 / 1.35 | 1.18 / 1.52 / 1.27 |
+| `regex-wasm` | 0.78 / 1.24 / 1.16 | 0.85 / 1.26 / 1.16 | 0.77 / 1.12 / 1.17 |
+| `syn` | 1.09 / 1.02 / 0.78 | 1.20 / 1.82 / 0.83 | *(SSH timeout)* |
+| `aho-corasick` | 1.01 / 1.27 / 1.25 | 1.31 / 1.78 / 1.22 | — |
+| `regex-automata` | 1.39 / 1.35 / 1.37 | 1.14 / 2.02 / 1.39 | — |
+| `gimli` | 1.05 / 1.03 / 0.88 | 1.15 / 1.08 / 1.03 | — |
+| `serde-derive` | 1.10 / 1.24 / 0.99 | 1.50 / 1.96 / 1.00 | — |
+| `serde-json` | 1.21 / 1.12 / 1.47 | 1.24 / 1.25 / 1.34 | — |
+| `miniz-oxide` | 1.26 / 1.25 / 1.55 | 1.52 / 1.28 / 1.69 | — |
+| `num-bigint` | 1.21 / 1.37 / 1.58 | 1.48 / 1.84 / 1.54 | — |
+| `unicode-norm` | 1.03 / 0.99 / 1.20 | 1.03 / 1.06 / 1.20 | — |
+| `futures-util` | 1.11 / 0.95 / 1.22 | 1.01 / 1.05 / 1.23 | — |
+| **`v1` subset (5)** | **0.925 / 1.173 / 1.105** | **1.164 / 1.417 / 1.152** | — |
+| **`v2` subset (8)** | **1.000 / 1.187 / 1.120** | **1.178 / 1.473 / 1.171** | — |
+| **`v3` full (14)** | **1.062 / 1.168 / 1.200** | **1.220 / 1.425 / 1.230** | — |
+
+### Refreshed `appbench-ext` (`d86627b3`, interleaved `med/5`, 5/5 OK on both)
+
+| workload | macOS wall / ins / cyc | `big-vps` x64 wall / ins / cyc | `big-vps` L ms / P ms |
+|---|---|---|---|
+| `lz4_roundtrip` | 1.094 / 1.233 / 1.083 | 1.139 / 1.224 / 1.133 | 47.31 / 53.91 |
+| `fft_f64` | 1.877 / 1.745 / 1.818 | **29.866 / 27.981 / 29.482** | **34.81 / 1039.59** |
+| `petgraph_alloc` | 1.397 / 1.357 / 1.312 | 1.535 / 1.516 / 1.480 | 9.44 / 14.49 |
+| `bigint_modpow` | 0.996 / 1.134 / 1.001 | 1.320 / 1.358 / 1.310 | 35.58 / 46.97 |
+| `chacha_arx` | 0.991 / 1.011 / 0.982 | 1.046 / 0.979 / 1.055 | 43.77 / 45.80 |
+| **GEOMEAN (5)** | **1.232 / 1.273 / 1.205** | **2.353 / 2.332 / 2.328** | — |
+
+**Major x86-64 finding**: `perf report` attributes **98.4%** of `fft_f64` (`1,039.6 ms`, `29.9x` LLVM) to 4 `rustfft` AVX `f64` routines:
+- `Butterfly512Avx64::<f64>::column_butterflies_and_transpose` — `42.46%`
+- `MixedRadix8xnAvx::<f64, f64>::perform_column_butterflies` — `25.69%`
+- `Butterfly512Avx64::<f64>::row_butterflies` — `20.13%`
+- `MixedRadix8xnAvx::<f64, f64>::transpose` — `10.13%`
+
+### Remaining environment notes
+- **Windows (`DESKTOP-E1ABTHN`)**: release `rustc_codegen_pliron.dll` (`49.2 MB`) built cleanly in `10m 51s` (`BelowNormal`) in `D:\pliron-win-card`, and captured 4/14 `ctime-v3` inputs before SSH timed out on `syn` (`D:` is an external `Elements` drive; retry on SSD or with `syn` split out).
+- **Tier 3 (`big-vps`)**: not yet run (`nushell`, `rapier`, `prql`, `rune` remain queued; `uiua`/`makepad` absent on macOS).

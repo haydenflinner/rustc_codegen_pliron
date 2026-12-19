@@ -109,12 +109,15 @@ At the same backend (`86364df5`, med/5 interleaved, macOS `aarch64`):
   ins 1.271x / cyc 1.209x`** (`fft_f64 1.842x / 1.743x ins`, `petgraph_alloc 1.440x / 1.348x ins`,
   `lz4_roundtrip 1.085x / 1.229x ins`, `bigint_modpow 1.025x / 1.136x ins`, `chacha_arx 1.000x / 1.012x ins`).
 - **`crates.py --only-tier 2` refresh (`86364df5`, `--deps stock`, 9/11 ok)**: caught **2 longstanding pliron-only crashes**
-  (unwired repros in `tests/repro/README.md`) — `serde_json-1.0.154` `tests/test.rs::test_effectively_string_keys`
-  (`SIGSEGV`, `PLIRON_DEADCONST` + `PLIRON_XZRFOLD` + `PLIRON_REMAT_STORE`) and `tokio-1.54.1`
-  `unittests src/lib.rs::runtime::time::tests::change_waker` (`SIGILL`, `push_stub` in `src/asm.rs:296` missing `.p2align 2`).
-- **Tier 1 expanded 20 → 23 crates (`86364df5`, `--deps stock`)**: promoted `unicode-normalization-0.1.26`
-  (`14/0`, 2.6 s), `lz4_flex-0.14.2` (`29/0`, 29.2 s), and `rustfft-6.4.1` (`143/0`, 31.1 s) —
-  all clean (`48.8 s` stock cached, `62.9 s` pliron recurring). `serde_json` stays tier 2 until fixed.
+  (fixed in `9f97c568` and `d86627b3`, verified green on `d86627b3` release dylib:
+  `tokio-1.54.1` **`2310/0`**, `283.8 s`, `change_waker` fixed; `serde_json-1.0.154` **`241/0`**, `36.4 s`, `test_effectively_string_keys` fixed).
+- **Tier 1 expanded 20 → 24 crates**: promoted `unicode-normalization-0.1.26` (`14/0`, 2.6 s),
+  `lz4_flex-0.14.2` (`29/0`, 29.2 s), `rustfft-6.4.1` (`143/0`, 31.1 s), and `serde_json-1.0.154`
+  (`241/0`, 36.4 s). All 34 tier-1+2 crates are now green.
+- **Refreshed `d86627b3` breadth baselines** (`history/2026-12-19-corpus-breadth-ctime-v3.md`):
+  - **macOS `aarch64`**: `ctime-v3` (14, `med/3`) **`CMP 1.062x · MEM 1.168x · SIZ 1.200x`** (`v2` `1.000/1.187/1.120`, `v1` `0.925/1.173/1.105`); `appbench-ext` (`med/5`, 5/5 OK) **`wall 1.232x · ins 1.273x · cyc 1.205x`**.
+  - **`big-vps` x86-64 Linux**: `ctime-v3` (14, `med/3`) **`CMP 1.220x · MEM 1.425x · SIZ 1.230x`** (`v2` `1.178/1.473/1.171`, `v1` `1.164/1.417/1.152`); `appbench-ext` (`perf stat`, `med/5`, 5/5 OK) **`wall 2.353x · ins 2.332x · cyc 2.328x`** — **`fft_f64` is `29.866x` slower (`27.981x` insns, `34.8` vs `1,039.6 ms`)**, 98.4% in 4 `rustfft` AVX `f64` butterfly/transpose routines!
+  - **Windows x86-64 (`DESKTOP-E1ABTHN`, partial)**: release DLL built (`49.2 MB`, 10m 51s, `BelowNormal`); 4/14 `ctime-v3` inputs captured (`kernels 1.03/1.04/1.34x`, `kernels-wasm 0.77/1.05/1.20x`, `regex-syntax 1.18/1.52/1.27x`, `regex-wasm 0.77/1.12/1.17x`); SSH timed out on `syn` (external `Elements` HDD).
 
 Earlier: as of 2026-12-19 Round 11 (`history/2026-12-19-round11-offset-linux-jearena-ctime-v2.md`),
 `harness/ctime.py` defaulted to schema **`ctime-v2`** (8 inputs: keeps all 5 `v1` inputs
