@@ -144,6 +144,11 @@ pub fn embedded_payload() -> Vec<u8> {
 
 /// Embedded payload carrying serialized pre-iropt pliron IR for cross-crate LTO.
 pub fn embedded_payload_with_ir(ir: Vec<u8>) -> Vec<u8> {
+    // Streaming payloads (`PLIRON_LTO_STREAM=1`) are already compressed inside
+    // `encode_module_stream`; do not wrap or re-deflate them.
+    if ir.starts_with(crate::lto_ir::STREAM_MAGIC) {
+        return LtoPayload::with_ir(Vec::new(), Some(ir)).encode();
+    }
     let level = match pliron_cfg::env_get("PLIRON_LTO_Z") {
         Some("0") | None => None,
         Some("1") => Some(1u8),

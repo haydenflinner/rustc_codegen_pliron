@@ -58,6 +58,84 @@ use serde::{Deserialize, Serialize};
 /// High bit of an encoded operand index marks a module-level constant shell.
 const CONST_BIT: u32 = 1 << 31;
 
+/// Magic prefix for streaming deflated [`SerModule`] payloads (`PLIRON_LTO_STREAM=1`).
+/// Recognized by [`crate::lto::embedded_payload_with_ir`] so it skips double-compression.
+pub const STREAM_MAGIC: &[u8; 8] = b"PLIRSTR\0";
+
+struct StreamEncoder {
+    comp: Option<Box<miniz_oxide::deflate::core::CompressorOxide>>,
+    out: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl StreamEncoder {
+    fn new(level: Option<u8>) -> Self {
+        let mut out = Vec::new();
+        out.extend_from_slice(STREAM_MAGIC);
+        let comp = level.map(|lvl| {
+            let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(
+                lvl.into(),
+                0,
+                0,
+            );
+            Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags))
+        });
+        // Byte flag: 1 = raw deflate, 0 = raw postcard.
+        out.push(u8::from(comp.is_some()));
+        Self {
+            comp,
+            out,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn write_val<T: Serialize>(&mut self, v: &T) {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        buf = postcard::to_extend(v, buf).expect("stream encode LTO IR");
+        if let Some(comp) = self.comp.as_mut() {
+            let out = &mut self.out;
+            let mut rest = buf.as_slice();
+            while !rest.is_empty() {
+                let (_status, consumed) = miniz_oxide::deflate::core::compress_to_output(
+                    comp,
+                    rest,
+                    miniz_oxide::deflate::core::TDEFLFlush::None,
+                    |chunk| {
+                        out.extend_from_slice(chunk);
+                        true
+                    },
+                );
+                rest = &rest[consumed..];
+            }
+        } else {
+            self.out.extend_from_slice(&buf);
+        }
+        self.scratch = buf;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if let Some(comp) = self.comp.as_mut() {
+            let out = &mut self.out;
+            loop {
+                let (status, _) = miniz_oxide::deflate::core::compress_to_output(
+                    comp,
+                    &[],
+                    miniz_oxide::deflate::core::TDEFLFlush::Finish,
+                    |chunk| {
+                        out.extend_from_slice(chunk);
+                        true
+                    },
+                );
+                if status == miniz_oxide::deflate::core::TDEFLStatus::Done {
+                    break;
+                }
+            }
+        }
+        self.out
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SerModule {
     pub types: Vec<SerType>,
@@ -955,6 +1033,9 @@ pub fn encode_module(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Opti
     {
         return None;
     }
+    if pliron_cfg::env_is("PLIRON_LTO_STREAM", "1") {
+        return encode_module_stream(ctx, st);
+    }
     let mut enc = Encoder::new(ctx, st);
 
     let mut globals = Vec::with_capacity(st.globals.len());
@@ -1035,6 +1116,97 @@ pub fn encode_module(ctx: &Context, st: &State, _module: Ptr<Operation>) -> Opti
         unopt: st.unopt,
     };
     postcard::to_allocvec(&ser).ok()
+}
+
+fn encode_module_stream(ctx: &Context, st: &State) -> Option<Vec<u8>> {
+    let level = match pliron_cfg::env_get("PLIRON_LTO_Z") {
+        Some("0") | None => None,
+        Some("1") => Some(1u8),
+        Some(v) => v.parse::<u8>().ok().filter(|&l| (1..=10).contains(&l)),
+    };
+    let mut se = StreamEncoder::new(level);
+    let mut enc = Encoder::new(ctx, st);
+
+    let mut globals = Vec::with_capacity(st.globals.len());
+    for (name, g) in &st.globals {
+        let ty = enc.enc_type(g.ty)?;
+        let init = match g.init {
+            Some(v) => Some(enc.enc_const(v)?),
+            None => None,
+        };
+        globals.push(SerGlobal {
+            name: name.clone(),
+            ty,
+            init,
+            align: g.align,
+            mutable: g.mutable,
+            tls: g.tls,
+            linkage: ser_linkage(g.linkage),
+            used: g.used,
+            section: g.section.clone(),
+        });
+    }
+    se.write_val(&globals);
+    drop(globals);
+
+    se.write_val(&(st.funcs.len() as u32));
+    for (name, f) in &st.funcs {
+        let ty = enc.enc_type(f.ty)?;
+        let sret_ty = match f.sret_ty {
+            Some(t) => Some(enc.enc_type(t)?),
+            None => None,
+        };
+        let body = if pliron_ir_opt::has_body(ctx, f.op) {
+            Some(encode_body(&mut enc, f.op)?)
+        } else {
+            None
+        };
+        let sf = SerFunc {
+            name: name.clone(),
+            ty,
+            linkage: ser_linkage(f.linkage),
+            exts: ser_exts(&f.exts),
+            no_inline: f.no_inline,
+            always_inline: f.always_inline,
+            inline_hint: f.inline_hint,
+            cold: f.cold,
+            nounwind: f.nounwind,
+            odr: f.odr,
+            sret_ty,
+            frozen: f.frozen.clone(),
+            noalias: f.noalias.clone(),
+            nonnull: f.nonnull.clone(),
+            ret_nonnull: f.ret_nonnull,
+            nparams: f.nparams,
+            tail_cc: f.tail_cc,
+            target_features: f.target_features,
+            body,
+        };
+        se.write_val(&sf);
+    }
+
+    se.write_val(&enc.types);
+    se.write_val(&enc.attrs);
+    se.write_val(&enc.consts);
+
+    let mut extern_bytes: Vec<(String, Vec<u8>)> = st
+        .extern_bytes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_vec()))
+        .collect();
+    extern_bytes.sort_by(|a, b| a.0.cmp(&b.0));
+    se.write_val(&extern_bytes);
+    drop(extern_bytes);
+
+    let mut fn_align: Vec<(String, u64)> = st.fn_align.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    fn_align.sort_by(|a, b| a.0.cmp(&b.0));
+    se.write_val(&fn_align);
+    drop(fn_align);
+
+    se.write_val(&st.eh_personality);
+    se.write_val(&st.panic_abort);
+    se.write_val(&st.unopt);
+    Some(se.finish())
 }
 
 fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody> {
@@ -1208,6 +1380,51 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
 }
 
 pub fn decode_module(bytes: &[u8]) -> Result<SerModule, String> {
+    if let Some(rest) = bytes.strip_prefix(STREAM_MAGIC) {
+        let (&compressed, payload) = rest
+            .split_first()
+            .ok_or_else(|| "truncated streaming LTO IR".to_string())?;
+        let owned;
+        let mut cur = if compressed != 0 {
+            owned = miniz_oxide::inflate::decompress_to_vec(payload)
+                .map_err(|e| format!("decompress streaming LTO IR: {e:?}"))?;
+            owned.as_slice()
+        } else {
+            payload
+        };
+        fn take<'a, T: for<'de> Deserialize<'de>>(cur: &mut &'a [u8]) -> Result<T, String> {
+            let (v, next) = postcard::take_from_bytes(cur)
+                .map_err(|e| format!("decode streaming LTO IR: {e}"))?;
+            *cur = next;
+            Ok(v)
+        }
+        let globals: Vec<SerGlobal> = take(&mut cur)?;
+        let nfuncs: u32 = take(&mut cur)?;
+        let mut funcs = Vec::with_capacity(nfuncs as usize);
+        for _ in 0..nfuncs {
+            funcs.push(take::<SerFunc>(&mut cur)?);
+        }
+        let types: Vec<SerType> = take(&mut cur)?;
+        let attrs: Vec<SerAttr> = take(&mut cur)?;
+        let consts: Vec<(u32, SerConst)> = take(&mut cur)?;
+        let extern_bytes: Vec<(String, Vec<u8>)> = take(&mut cur)?;
+        let fn_align: Vec<(String, u64)> = take(&mut cur)?;
+        let eh_personality: String = take(&mut cur)?;
+        let panic_abort: bool = take(&mut cur)?;
+        let unopt: bool = take(&mut cur)?;
+        return Ok(SerModule {
+            types,
+            attrs,
+            consts,
+            globals,
+            funcs,
+            extern_bytes,
+            fn_align,
+            eh_personality,
+            panic_abort,
+            unopt,
+        });
+    }
     postcard::from_bytes(bytes).map_err(|e| format!("decode LTO IR: {e}"))
 }
 
