@@ -46,3 +46,8 @@ Re-measured `kernels` (`bench/wasm/lib.rs`, card input, `37,596 B` vs LLVM `29,2
 | **`v1` geomean** | **`0.972`** | `1.171` | `1.123` |
 
 Combined with Round 20 `SPD 107 (0.902x)`, `STK 102 (0.975x)`, and fresh `COR 100`: **Overall `100` (`100.09`)**.
+
+## 4. Round 22 follow-up (close-out)
+
+- **Post-`iropt` dead-`Hidden` pruning (`small_sort_general` `1,728 B`) — abandoned cleanly**: `cgupool` runs `Step::Whole` without a cross-CGU barrier by default, so pruning surviving `Hidden` defs post-`iropt` would either park CGU `Context`s in memory (regressing `MEM`, the worst axis) or require object-format surgery across Mach-O/ELF/COFF. `PLIRON_REPART_PRUNE_FREF` (`7c797dd1`) already captured the safe zero-`MEM` share (`-5,232 B`).
+- **Windows x86-64 sanity check (`haydu@desktop-e1abthn`, `40e04973`, `BelowNormal`, `-j 6`, host at 5% CPU, isolated `D:\pliron-r22-check`)**: `cargo build --release` succeeded in `610.8 s`; `rustc -Zcodegen-backend=... --edition 2024 -O -C codegen-units=8 tests\std\main.rs` compiled, linked, ran with matching `catch_unwind` panics, and matched stock `rustc` output exactly (`STD_EXACT_MATCH=OK LINES=7`); scratch directory removed (`CLEANED_OK`). All three platforms (macOS `aarch64`, Linux `x86_64`, Windows `x86_64-msvc`) are verified green at `main`.

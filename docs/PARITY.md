@@ -88,8 +88,12 @@ ways — native `sortw`/`tokenize`/`strwork` read `1.7-2.2x` while
 `chars_*`/`iterw`/`matmul` read `0.4-0.6x`; SIZ and STK are byte
 counts and firm, MEM is peak RSS and near-firm. The 12-09 `1c21e5bf`
 card (`Overall 92`, SPD `0.928`, CMP `1.272`, MEM `1.544`, SIZ
-`1.506`, STK `1.079`) was also taken under load. Windows x86-64 was
-last measured 2026-11-29.
+`1.506`, STK `1.079`) was also taken under load. Windows x86-64 full card was
+last measured 2026-11-29; sanity-checked 2026-12-19 at `40e04973`
+(`desktop-e1abthn`, isolated `D:\pliron-r22-check`, `BelowNormal`): release
+`rustc_codegen_pliron.dll` built cleanly (610.8 s) and `tests\std\main.rs`
+(`-O -C codegen-units=8`, incl. `catch_unwind`) matched stock `rustc` exactly
+(`STD_EXACT_MATCH=OK`, 7 lines).
 
 Note: as of 2026-12-19 Round 11 (`history/2026-12-19-round11-offset-linux-jearena-ctime-v2.md`),
 `harness/ctime.py` defaults to schema **`ctime-v2`** (8 inputs: keeps all 5 `v1` inputs
