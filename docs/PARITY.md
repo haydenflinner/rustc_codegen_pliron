@@ -1231,7 +1231,11 @@ cross-check (the LLVM side must be built from the same dsa HEAD:
    from order: a value used twice is computed early and read back after
    unrelated work (SipHash's `v0 += v1` before `rotl(v1, 13)`, read by
    `bxor rot, sum`). New wasm-only CLIF step `stkorder`
-   (`PLIRON_WASM_STKORDER=1`, opt-in, last before `brhint`): such a value
+   (`PLIRON_WASM_STKORDER=1`, **default-on since 2026-12-18 `a4e72824`**,
+   along with `PLIRON_WASM_NOREALIGN` after `--perturb=8` showed both
+   flat-to-better across all 16 wasm kernels: `0.943` and `0.945` vs
+   `0.945`; `history/2026-12-18-wasm-norealign-stkorder.md`, last before
+   `brhint`): such a value
    moves next to its first use, and a commutative first use takes it as
    its first operand. Lookup loop 343 -> 328 ops (`local.get` 98 -> 83,
    `set` 37 -> 22, `tee` 22 -> 37), module -234 B, step diffcheck and
