@@ -243,6 +243,62 @@ def verdict(base_vals, cand_vals):
     return bm, cm, ("REAL loss" if cm > bm else "REAL win") if apart else "placement"
 
 
+def paired_stats(base_vals, cand_vals):
+    """Phase-paired statistics comparing cand[i] vs base[i] at identical
+    PLIRON_PLACE_PHASE layouts. Returns dict with median %, deterministic
+    bootstrap 95% CI, exact two-sided sign-flip p-value (for n<=12), and
+    approximate 80%-power MDE (%)."""
+    n = min(len(base_vals), len(cand_vals))
+    if n == 0:
+        return None
+    deltas = [cand_vals[i] - base_vals[i] for i in range(n)]
+    pcts = [100.0 * (cand_vals[i] / base_vals[i] - 1.0) for i in range(n) if base_vals[i]]
+    if not pcts:
+        return None
+    med_d = statistics.median(deltas)
+    med_pct = statistics.median(pcts)
+    # Exact two-sided sign-flip permutation test on paired deltas.
+    nonzero = [d for d in deltas if d != 0]
+    m = len(nonzero)
+    if m == 0:
+        pval = 1.0
+    elif m <= 12:
+        obs = abs(sum(nonzero))
+        ge = 0
+        for mask in range(1 << m):
+            s = sum(nonzero[j] if (mask >> j) & 1 else -nonzero[j] for j in range(m))
+            if abs(s) >= obs - 1e-12:
+                ge += 1
+        pval = ge / (1 << m)
+    else:
+        rng_p = random.Random(0)
+        obs = abs(sum(nonzero))
+        ge = 0
+        for _ in range(4096):
+            s = sum(d if rng_p.getrandbits(1) else -d for d in nonzero)
+            if abs(s) >= obs - 1e-12:
+                ge += 1
+        pval = ge / 4096.0
+    # Deterministic bootstrap 95% CI on the median paired % delta.
+    if len(pcts) >= 2:
+        rng_b = random.Random(0)
+        boots = sorted(statistics.median(rng_b.choices(pcts, k=len(pcts))) for _ in range(2000))
+        ci_lo, ci_hi = boots[50], boots[1950]
+        sd = statistics.stdev(pcts)
+        mde = 2.8 * sd / (len(pcts) ** 0.5)
+    else:
+        ci_lo = ci_hi = med_pct
+        mde = 0.0
+    return {"n": n, "med_delta": med_d, "med_pct": med_pct, "ci95": [ci_lo, ci_hi], "p": pval, "mde_pct": mde}
+
+
+def fmt_paired(ps, unit="%"):
+    if not ps:
+        return ""
+    return (f"paired {ps['med_pct']:+.3f}{unit} [{ps['ci95'][0]:+.3f}..{ps['ci95'][1]:+.3f}]"
+            f" p={ps['p']:.4f} (n={ps['n']}, MDE~{ps['mde_pct']:.3f}{unit})")
+
+
 def report_exact(prog, labels, ex, phases, top):
     base = ex["base"]
     tot = [r["total"] for r in base]
@@ -270,6 +326,10 @@ def report_exact(prog, labels, ex, phases, top):
               f" non-nop {ct[0] - tot[0] - d0['nop']:+d}")
         print(f"  {'':<10} by class: " + "  ".join(f"{k} {d0[k]:+d}" for k in CLASSES if d0[k]))
         print(f"  {'':<10} total: median over copies {100 * (cm / bm - 1):+.3f}% (base range {rng(tot, bm)}) -> {v}")
+        ps_tot = paired_stats(tot, ct)
+        ps_real = paired_stats(real, creal)
+        if ps_tot:
+            print(f"  {'':<10} {fmt_paired(ps_tot)} | non-nop {fmt_paired(ps_real)}")
         print(f"  {'':<10} non-nop: median {realmed:+.0f} ({100 * realmed / bm:+.3f}%), base spread {noise} -> {vr}")
         # Where: functions by non-nop and by nop delta, copy 0.
         bf, cf = base[0]["fns"], c[0]["fns"]
@@ -283,7 +343,8 @@ def report_exact(prog, labels, ex, phases, top):
         for dr, dn, f in sorted(rows, key=lambda r: -abs(r[0]) - abs(r[1]))[:top]:
             print(f"  {'':<12}{dr:+10d} {dn:+9d}  {f[:100]}")
         out[lab] = {"total": ct, "nop": cn, "verdict": v, "verdict_nonnop": vr, "copy0_classes": d0,
-                    "median_pct": 100 * (cm / bm - 1), "nonnop_median": realmed}
+                    "median_pct": 100 * (cm / bm - 1), "nonnop_median": realmed,
+                    "paired_total": ps_tot, "paired_nonnop": ps_real}
     return out
 
 
@@ -302,9 +363,14 @@ def report_cycles(prog, labels, cyc):
         bi, cim, vi = verdict(base_i, ci)
         # Instructions: placement moves the count only through nops, so the
         # range decides; on cycles a loaded machine widens it.
+        ps_c = paired_stats(base_c, cc)
+        ps_i = paired_stats(base_i, ci)
         print(f"  {lab:<10} cycles: copy 0 {100 * (cc[0] / base_c[0] - 1):+.2f}%, median over copies {100 * (cm / bm - 1):+.2f}%"
               f" (own range {rng(cc, cm)}) -> {v};  instructions median {100 * (cim / bi - 1):+.3f}% -> {vi}")
-        out[lab] = {"cycles": cc, "instructions": ci, "verdict": v, "median_pct": 100 * (cm / bm - 1)}
+        if ps_c or ps_i:
+            print(f"  {'':<10} cycles {fmt_paired(ps_c)};  instructions {fmt_paired(ps_i)}")
+        out[lab] = {"cycles": cc, "instructions": ci, "verdict": v, "median_pct": 100 * (cm / bm - 1),
+                    "paired_cycles": ps_c, "paired_instructions": ps_i}
     return out
 
 
@@ -481,9 +547,14 @@ def kernels(a):
             _, _, vi = verdict(bi, ci)
             bm, cm, vc = verdict(bc, cc)
             im = statistics.median(ci) / statistics.median(bi) - 1
+            ps_i = paired_stats(bi, ci)
+            ps_c = paired_stats(bc, cc)
             print(f"  {lab:<10} instructions/op median {100 * im:+.3f}% (copy 0 {100 * (ci[0] / bi[0] - 1):+.3f}%) -> {vi};"
                   f"  cycles/op median {100 * (cm / bm - 1):+.2f}% (own range {rng(cc, cm)}) -> {vc}", flush=True)
-            out[k][lab] = {"ipo": ci, "cpo": cc, "verdict_ipo": vi, "verdict_cpo": vc}
+            if ps_i or ps_c:
+                print(f"  {'':<10} insns {fmt_paired(ps_i)};  cycles {fmt_paired(ps_c)}", flush=True)
+            out[k][lab] = {"ipo": ci, "cpo": cc, "verdict_ipo": vi, "verdict_cpo": vc,
+                           "paired_ipo": ps_i, "paired_cpo": ps_c}
             if a.wall:
                 ct = [STAT[a.stat](wall[(lab, i)][k]) for i in range(len(phases))]
                 _, _, vt = verdict(bt, ct)
