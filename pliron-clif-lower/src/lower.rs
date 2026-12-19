@@ -5014,14 +5014,65 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         crate::inline::is_drop_glue_sym(&s) || s.contains("4Drop4drop")
                     });
                 if !is_drop {
+                    // `PLIRON_MEMFAST_SMALLFN_MAX=<n>` (opt-in, 0 = unlimited):
+                    // cap the number of non-cycle runtime-size memcpy/memmove
+                    // calls expanded by `small_fn` (e.g. `btree::node::Handle`
+                    // has 6-8 per method; single-call sink closures stay on).
+                    static SMALLFN_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let max_mem = *SMALLFN_MAX.get_or_init(|| {
+                        crate::env_get("PLIRON_MEMFAST_SMALLFN_MAX")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0)
+                    });
                     let mut ops = 0usize;
+                    let mut mem_calls = 0usize;
+                    let mut too_big = false;
                     for b in &pblocks {
-                        ops += b.deref(ctx).iter(ctx).count();
+                        let bd = b.deref(ctx);
+                        ops += bd.iter(ctx).count();
                         if ops > lim {
+                            too_big = true;
                             break;
                         }
+                        if max_mem > 0 && !self.cycles.contains(b) {
+                            for o in bd.iter(ctx) {
+                                if let Some(nm) = self.st.intrinsics.get(o)
+                                    && matches!(nm.as_str(), "llvm.memcpy" | "llvm.memmove")
+                                {
+                                    let od = o.deref(ctx);
+                                    let is_const_small = od.get_num_operands() >= 3
+                                        && self
+                                            .st
+                                            .consts
+                                            .get(od.get_operand(ctx, 2))
+                                            .and_then(|c| match c {
+                                                pliron_ir_opt::state::ConstVal::Bits(v) => {
+                                                    i128::try_from(*v).ok()
+                                                }
+                                                _ => None,
+                                            })
+                                            .is_some_and(|n| {
+                                                (0..=small_mem_cap(
+                                                    self.wasm,
+                                                    self.st.target.is_x64(),
+                                                ))
+                                                .contains(&n)
+                                            });
+                                    if !is_const_small {
+                                        mem_calls += 1;
+                                        if mem_calls > max_mem {
+                                            too_big = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if too_big {
+                                break;
+                            }
+                        }
                     }
-                    self.small_fn = ops <= lim;
+                    self.small_fn = !too_big;
                 }
             }
         }
