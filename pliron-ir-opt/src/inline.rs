@@ -2224,7 +2224,7 @@ pub fn run(
     } else {
         FxHashMap::default()
     };
-    let pgo_inline = !crate::env_is("PLIRON_PGO_INLINE", "0");
+    let pgo_inline = !st.pgo_inline_suppress && !crate::env_is("PLIRON_PGO_INLINE", "0");
     // Ablations of the two older call-site rules: `PLIRON_PGO_COLDSITE=0`
     // keeps never-run sites inlinable, `PLIRON_PGO_WARM=0` drops the
     // +2x-limit bonus of sites that ran at least 4 times.

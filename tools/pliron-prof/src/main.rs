@@ -75,6 +75,26 @@ fn main() {
                         println!("    memop {i}: other={} {}", s.other, t.join(" "));
                     }
                 }
+                // Post-inline memop entries can carry a different `fp` than
+                // the pre-inline block-counter record; print those too.
+                let mut orphan_mm: Vec<_> =
+                    mm.iter().filter(|(k, _)| !m.contains_key(*k)).collect();
+                orphan_mm.sort_by_key(|(k, _)| **k);
+                for (&(sh, fp), sites) in orphan_mm {
+                    let active = sites.iter().any(|s| s.other > 0 || !s.sizes.is_empty());
+                    if !active {
+                        continue;
+                    }
+                    println!("  {sh:016x} fp={fp:016x} (memop-only)");
+                    for (i, s) in sites.iter().enumerate() {
+                        if s.other == 0 && s.sizes.is_empty() {
+                            continue;
+                        }
+                        let t: Vec<String> =
+                            s.sizes.iter().map(|&(sz, c)| format!("{c}x{sz}B")).collect();
+                        println!("    memop {i}: other={} {}", s.other, t.join(" "));
+                    }
+                }
             }
         }
         Some("fnorder") => {

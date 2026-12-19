@@ -1493,6 +1493,17 @@ pub(crate) fn iropt_head(
         );
         pt!(prof, cgu, "always-dead", inline::dead_fns(ctx, st));
     }
+    // When `PLIRON_PGO_MEMOP=1` is in use, run plain `inline`/`inline2`
+    // without PGO inline thresholds first so `load_memop` sees the exact
+    // same `sites.len()` as `gen`, then re-run `inline` with PGO thresholds
+    // enabled (cloned intrinsic ops inherit `st.memop_hints`).
+    let memop_align = cfg.fmt != pgo::ObjFmt::Wasm
+        && pgo::memop_on()
+        && env_set("PLIRON_PGO_USE")
+        && !env_is("PLIRON_PGO_INLINE", "0");
+    if memop_align {
+        st.pgo_inline_suppress = true;
+    }
     let mut adj = None;
     let d1 = pt!(
         prof,
@@ -1560,6 +1571,33 @@ pub(crate) fn iropt_head(
             }
         } else if let Some(f) = env_get("PLIRON_PGO_USE") {
             pgo::load_memop(ctx, st, f);
+            if memop_align {
+                st.pgo_inline_suppress = false;
+                let mut adj_pgo = None;
+                let dp = pt!(
+                    prof,
+                    cgu,
+                    "inline-pgo-memop",
+                    inline::run(ctx, st, mode, None, false, None, &mut adj_pgo)
+                );
+                if pass_enabled("PLIRON_INLINE_ITER") && !dp.callers.is_empty() {
+                    let mut touched = dp.callers;
+                    if let Some(a) = &adj_pgo {
+                        for c in &dp.callees {
+                            if let Some(v) = a.callers_of.get(c) {
+                                touched.extend(v.iter().cloned());
+                            }
+                        }
+                    }
+                    pt!(
+                        prof,
+                        cgu,
+                        "inline2-pgo-memop",
+                        inline::run(ctx, st, mode, None, false, Some(&touched), &mut adj_pgo)
+                    );
+                }
+                adj = adj_pgo;
+            }
         }
     }
     // `PLIRON_PARTINLINE=1` (opt-in): the entry guard of a callee the

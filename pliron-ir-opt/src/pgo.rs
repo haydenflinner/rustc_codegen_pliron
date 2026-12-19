@@ -1350,7 +1350,7 @@ pub fn load_memop(ctx: &Context, st: &mut State, path: &str) -> usize {
         .unwrap_or(32);
     let min_p: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_PCT")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(90);
+        .unwrap_or(80);
     let mut by_sh: FxHashMap<u64, Vec<&ProfFn>> = FxHashMap::default();
     for (&(sh, _), pf) in &prof {
         if !pf.memops.is_empty() {
