@@ -981,7 +981,7 @@ t_constinter() {
   # to end check is that the optimized program still runs identically.
   # The MEM_MARK record proves the constant census ran on this build.
   rm -f $out/constinter-off$exe $out/constinter-on$exe $out/constinter.log
-  rustc $BE --edition 2024 -O -C codegen-units=8 tests/std/main.rs -o $out/constinter-off$exe || return 1
+  PLIRON_CONSTINTER=0 rustc $BE --edition 2024 -O -C codegen-units=8 tests/std/main.rs -o $out/constinter-off$exe || return 1
   PLIRON_CONSTINTER=1 PLIRON_MEM_MARK=1 PLIRON_TRACE_FILE=$out/constinter.log rustc $BE --edition 2024 -O -C codegen-units=8 tests/std/main.rs -o $out/constinter-on$exe || return 1
   grep -q "constmem " $out/constinter.log || { echo "constinter: no constant census" >&2; return 1; }
   local tid="s/thread '([^']+)' \([0-9]+\)/thread '\1'/"

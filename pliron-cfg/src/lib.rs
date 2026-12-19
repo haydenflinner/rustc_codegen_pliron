@@ -262,6 +262,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // RSS drops 26.7 MiB by construction; the compaction runs once per
     // CGU rather than adding an optimization tradeoff. `=0` off.
     "PLIRON_IRCOMPACT",
+    // 2026-12-18: intern identical live constant undef shells in
+    // `sroa::mk_const` (keyed by `(type, ConstVal)`). Eliminates ~36% of
+    // arena ops on syn and cuts peak RSS across `harness/ctime.py`:
+    // syn 784.0 -> 726.7 MiB (-57.3), regex-syntax 437.9 -> 413.9 (-24.0),
+    // regex-wasm 372.6 -> 349.4 (-23.3); geomean 1.386x -> 1.326x LLVM
+    // (MEM 76 -> 80) and CMP 0.957x -> 0.923x (103 -> 106). The wasm
+    // `matmul` blocker (+13.3%) was an `indvars::run_loop` self-increment /
+    // HashMap-order bug (fixed in `27961102`); after that fix all 16 wasm
+    // kernels are flat (`matmul` -0.2% [-0.2%..0.1%], 176/180 bodies
+    // instruction-identical, module -278 B) and native kernels were already
+    // no-loss (`hmget` -2.85%, `matmul` -0.31% instructions).
+    // `PLIRON_CONSTINTER=0` off.
+    "PLIRON_CONSTINTER",
     // 2026-12-03: edgefwd declines to clone a pure forwarder body into an
     // edge whose jump target dominates the predecessor — a loop-closing edge.
     // The clone deletes the dedicated latch edge block that mergechain/loop
