@@ -1144,6 +1144,15 @@ pub const DEFAULT_ON: &[&str] = &[
 /// the same way `env_is` sees `DEFAULT_ON`. Kill switch for a cap is
 /// usually `=0` (off).
 pub const DEFAULT_VALUES: &[(&str, &str)] = &[
+    // 2026-12-18: raw-deflate compress the embedded LTO IR payload
+    // (`src/lto.rs`, `miniz_oxide` level 2, `MAGIC_Z` tag; backward
+    // compatible with uncompressed `MAGIC`). Shrinks `libsyn.rlib`
+    // 35.20 -> 7.56 MB (-78.5%, smaller than LLVM's 10 MB) and
+    // `libregex_syntax.rlib` 11.65 -> 3.37 MB (-71.1%), cutting `syn`
+    // RSS/fp by ~16 MiB and wall 2.96 -> 2.85s (`regex-syntax` matches
+    // `PLIRON_LTO_IR=0` memory). Output machine code is byte-identical.
+    // Off switch: `PLIRON_LTO_Z=0`.
+    ("PLIRON_LTO_Z", "2"),
     // 2026-12-18: bound the wasm phase-(A) CLIF `FnJob` queue depth while
     // the pliron `Context` is still live, streaming finished jobs in
     // declaration order into waffle (`lower_clif_wasm`). 32 Pareto-dominates
