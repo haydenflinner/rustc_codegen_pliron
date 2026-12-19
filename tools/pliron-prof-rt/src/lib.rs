@@ -248,6 +248,30 @@ pub unsafe extern "C" fn __pliron_prof_icall(site: *mut u64, target: u64) {
     *site.add(SLOTS * 2) += 1;
 }
 
+/// Called before every profiled runtime-size `memcpy`/`memmove`/`memset`:
+/// records exact `(size, count)` in `SLOTS` pairs plus one overflow count.
+/// Empty slots are detected by `count == 0` so `size == 0` is tracked accurately
+/// (unlike LLVM's bucketed `MemOPSize`, exact values like `12` and `24` survive).
+#[no_mangle]
+pub unsafe extern "C" fn __pliron_prof_memop(site: *mut u64, size: u64) {
+    let mut i = 0usize;
+    while i < SLOTS {
+        let a = site.add(i * 2);
+        let c = a.add(1);
+        if *c != 0 && *a == size {
+            *c += 1;
+            return;
+        }
+        if *c == 0 {
+            *a = size;
+            *c = 1;
+            return;
+        }
+        i += 1;
+    }
+    *site.add(SLOTS * 2) += 1;
+}
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { abort() }

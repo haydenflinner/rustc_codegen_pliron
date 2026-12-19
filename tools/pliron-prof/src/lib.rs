@@ -27,9 +27,51 @@ pub type ProfileMap = HashMap<(u64, u64), (Vec<u64>, Vec<(u16, u16, u64)>)>;
 /// `.prof` trailer magic for the sites (pgo.rs).
 pub const MAGIC2: u64 = u64::from_le_bytes(*b"PLPROF02");
 pub const ICALL_MAGIC: u64 = u64::from_le_bytes(*b"PLICALL2");
+/// Optional `.prof` trailer magic holding exact `memcpy`/`memmove`/`memset`
+/// length profiles (`PLIRON_PGO_MEMOP=1`). Absent trailers decode as empty.
+pub const MEMOP_MAGIC: u64 = u64::from_le_bytes(*b"PLMEM01\0");
 pub const SLOTS: usize = 4;
 const SITE_BYTES: usize = (SLOTS * 2 + 1) * 8;
 const EXT_BYTES: usize = 72;
+
+/// One runtime-size memory intrinsic site's exact length histogram.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemopSite {
+    pub other: u64,
+    /// `(exact_size, count)` pairs; empty slots are never stored.
+    pub sizes: Vec<(u64, u64)>,
+}
+
+impl MemopSite {
+    pub fn merge(&mut self, o: &MemopSite) {
+        self.other += o.other;
+        for &(sz, c) in &o.sizes {
+            if c == 0 {
+                continue;
+            }
+            if let Some(x) = self.sizes.iter_mut().find(|x| x.0 == sz) {
+                x.1 += c;
+            } else {
+                self.sizes.push((sz, c));
+            }
+        }
+    }
+
+    /// Returns `(exact_size, share_pct)` if the hottest exact size meets
+    /// both `min_count` executions and `min_pct` integer percentage share.
+    pub fn dominant(&self, min_count: u64, min_pct: u64) -> Option<(u64, u64)> {
+        let total: u64 = self.other + self.sizes.iter().map(|&(_, c)| c).sum::<u64>();
+        if total == 0 || total < min_count {
+            return None;
+        }
+        let &(sz, c) = self.sizes.iter().max_by_key(|&&(_, c)| c)?;
+        let pct = c.saturating_mul(100) / total;
+        (c >= min_count && pct >= min_pct).then_some((sz, pct))
+    }
+}
+
+/// Per-function memory-intrinsic size sites, keyed like [`ProfileMap`].
+pub type MemopMap = HashMap<(u64, u64), Vec<MemopSite>>;
 
 /// One callee an indirect-call site reached (pgo.rs `ProfTarget`).
 #[derive(Clone, Debug, PartialEq)]
@@ -558,7 +600,7 @@ pub fn load_all(b: &[u8], m: &mut ProfileMap, ic: &mut IcallMap) -> bool {
         return true;
     }
     if let Some((pm, end)) = parse_at(b) {
-        let _ = parse_icalls(b, end, ic);
+    let _ = parse_icalls(b, end, ic);
         for (k, (bs, e)) in pm {
             let (ob, oe) = m.entry(k).or_default();
             ob.resize(ob.len().max(bs.len()), 0);
@@ -576,4 +618,133 @@ pub fn load_all(b: &[u8], m: &mut ProfileMap, ic: &mut IcallMap) -> bool {
         return true;
     }
     false
+}
+
+/// Mirror of `pliron-prof-rt::__pliron_prof_memop`: exact `(size, count)`
+/// slots with `count == 0` marking empty slots so `size == 0` works.
+#[no_mangle]
+pub unsafe extern "C" fn __pliron_prof_memop(site: *mut u64, size: u64) {
+    for i in 0..SLOTS {
+        let a = site.add(i * 2);
+        let c = a.add(1);
+        if *c != 0 && *a == size {
+            *c += 1;
+            return;
+        }
+        if *c == 0 {
+            *a = size;
+            *c = 1;
+            return;
+        }
+    }
+    *site.add(SLOTS * 2) += 1;
+}
+
+/// Serialize a `PLMEM01\0` trailer (appendable after `serialize_all`).
+pub fn serialize_memop_trailer(mm: &MemopMap) -> Vec<u8> {
+    let mut out = Vec::new();
+    let with: Vec<_> = mm.iter().filter(|(_, s)| !s.is_empty()).collect();
+    if with.is_empty() {
+        return out;
+    }
+    put_u64(&mut out, MEMOP_MAGIC);
+    put_u64(&mut out, with.len() as u64);
+    for (&(sh, fp), sites) in with {
+        put_u64(&mut out, sh);
+        put_u64(&mut out, fp);
+        put_u32(&mut out, sites.len() as u32);
+        for s in sites {
+            put_u64(&mut out, s.other);
+            put_u32(&mut out, s.sizes.len() as u32);
+            for &(sz, c) in &s.sizes {
+                put_u64(&mut out, sz);
+                put_u64(&mut out, c);
+            }
+        }
+    }
+    out
+}
+
+/// Parse an optional `PLMEM01\0` trailer starting at `p` (merging into `mm`).
+pub fn parse_memop_trailer(b: &[u8], mut p: usize, mm: &mut MemopMap) -> Option<()> {
+    let p = &mut p;
+    if rd_u64(b, p)? != MEMOP_MAGIC {
+        return None;
+    }
+    let n = rd_u64(b, p)?;
+    for _ in 0..n {
+        let sh = rd_u64(b, p)?;
+        let fp = rd_u64(b, p)?;
+        let ns = rd_u32(b, p)? as usize;
+        let mut sites = Vec::with_capacity(ns.min(1 << 16));
+        for _ in 0..ns {
+            let other = rd_u64(b, p)?;
+            let nv = rd_u32(b, p)? as usize;
+            let mut sizes = Vec::with_capacity(nv.min(64));
+            for _ in 0..nv {
+                let sz = rd_u64(b, p)?;
+                let c = rd_u64(b, p)?;
+                sizes.push((sz, c));
+            }
+            sites.push(MemopSite { other, sizes });
+        }
+        let dst = mm.entry((sh, fp)).or_default();
+        if dst.len() < sites.len() {
+            dst.resize(sites.len(), MemopSite::default());
+        }
+        for (i, s) in sites.iter().enumerate() {
+            dst[i].merge(s);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memop_hook_tracks_zero_exact_sizes_and_overflow() {
+        let mut raw = [0u64; SLOTS * 2 + 1];
+        unsafe {
+            for _ in 0..3 {
+                __pliron_prof_memop(raw.as_mut_ptr(), 0);
+            }
+            for _ in 0..10 {
+                __pliron_prof_memop(raw.as_mut_ptr(), 12);
+            }
+            __pliron_prof_memop(raw.as_mut_ptr(), 24);
+            __pliron_prof_memop(raw.as_mut_ptr(), 64);
+            __pliron_prof_memop(raw.as_mut_ptr(), 128);
+            __pliron_prof_memop(raw.as_mut_ptr(), 128);
+        }
+        assert_eq!((raw[0], raw[1]), (0, 3));
+        assert_eq!((raw[2], raw[3]), (12, 10));
+        assert_eq!((raw[4], raw[5]), (24, 1));
+        assert_eq!((raw[6], raw[7]), (64, 1));
+        assert_eq!(raw[8], 2);
+    }
+
+    #[test]
+    fn memop_trailer_roundtrip_and_dominant() {
+        let mut mm = MemopMap::new();
+        mm.insert(
+            (0x1234, 0x5678),
+            vec![MemopSite {
+                other: 500,
+                sizes: vec![(4, 36_842), (6, 4_264), (5, 1_285)],
+            }],
+        );
+        let bytes = serialize_memop_trailer(&mm);
+        let mut mm2 = MemopMap::new();
+        assert!(parse_memop_trailer(&bytes, 0, &mut mm2).is_some());
+        let s = &mm2[&(0x1234, 0x5678)][0];
+        assert_eq!(s.other, 500);
+        assert_eq!(s.dominant(100, 80), Some((4, 85)));
+        assert_eq!(s.dominant(100, 90), None);
+        // Merging a second run adds counts.
+        let mut mm3 = mm2.clone();
+        assert!(parse_memop_trailer(&bytes, 0, &mut mm3).is_some());
+        assert_eq!(mm3[&(0x1234, 0x5678)][0].sizes[0], (4, 73_684));
+    }
 }
