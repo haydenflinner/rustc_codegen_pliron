@@ -115,6 +115,17 @@ Round 13 (`history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`):
   (`27,152` vs `36,896 B` at `FREEMAX=500`, `38,464 B` at `ONCE=0`); the real bloat is
   `PLIRON_MEMFAST_SMALLFN=1024`. Default-off `PLIRON_MEMFAST_SMALLFN_MAX=2` (`d77093ee`) leaves
   6/8 inputs `+0 B` and cuts `regex-automata -11,904 B` + `gimli -1,472 B`.
+Round 14 (`history/2026-12-19-round14-lutcorr-trampoline-mfmax-linux-dirt.md`):
+- **`lutcorr::copy_trampoline` landed** (`9e5802e3`, gate 159/159 green): folds `store -> copy_blk
+  (load, store out, lifetime.end) -> join` (`DwOp::static_string`, `DwAte`/`DwEhPe`/`DwCfa::fmt`);
+  **`gimli` `70,844 -> 65,836 B` (`1.390 -> 1.090x`, `-18,086 B` / `-21.55%` total)**;
+  **`v2` SIZ `1.188 -> 1.177x`** (`v1 1.125x`, **`v2` MEM `1.195x`** is now the worst axis).
+- **`PLIRON_MEMFAST_SMALLFN_MAX=2` NOT flipped**: `big-vps` 8-app PMU caught `serde_json +0.738%`
+  and `hashbrown_100k +0.459%` exact instructions for only `-2,320 B`.
+- **Linux dirty-page retention closed**: `tcache:false` is noise; even serial `par1-inf1` retains
+  `108–191 MiB` (matching full-parallel `dirty_decay_ms:0`), proving single-arena 10 s decay rather
+  than cross-thread fragmentation.
+- **`PLIRON_TAILDUP_COLD=1` / `BUDGET` closed**: `cold1` saves only `-160 B` (`<1%`) on `regex-automata`.
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
