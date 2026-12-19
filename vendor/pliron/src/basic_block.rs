@@ -131,8 +131,9 @@ pub struct BasicBlock {
     /// Links to the parent [Region] and
     /// previous and next [BasicBlock]s in the block.
     region_links: RegionLinks,
-    /// A dictionary of attributes.
-    pub attributes: AttributeDict,
+    /// PLIRON: boxed only when non-empty (blocks rarely carry attributes;
+    /// saves 40 B per `BasicBlock` slot vs inline 48-byte `SmallMap`).
+    pub(crate) attributes: Option<alloc::boxed::Box<AttributeDict>>,
     /// PLIRON: compact (see [CompactLoc]); `Located` converts.
     loc: CompactLoc,
 }
@@ -160,7 +161,7 @@ impl BasicBlock {
             ops_list: OpsInBlock::default(),
             preds: DefNode::new(),
             region_links: RegionLinks::default(),
-            attributes: AttributeDict::default(),
+            attributes: None,
             loc: CompactLoc::Unknown,
         };
         let newblock = Self::alloc(ctx, f);
@@ -180,17 +181,39 @@ impl BasicBlock {
         newblock
     }
 
-    /// PLIRON: attribute dictionary accessor. Prefer this over direct
-    /// `.attributes` field reads so the backing store can change shape.
+    /// PLIRON: return an owned copy of the block's attribute dict (empty if none).
     #[inline]
-    pub fn attributes(&self) -> &crate::attribute::AttributeDict {
-        &self.attributes
+    pub fn attr_dict(&self) -> AttributeDict {
+        self.attributes
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// PLIRON: mutable attribute dictionary accessor.
+    /// PLIRON: replace the block's attribute dict (frees allocation when empty).
     #[inline]
-    pub fn attributes_mut(&mut self) -> &mut crate::attribute::AttributeDict {
-        &mut self.attributes
+    pub fn set_attr_dict(&mut self, dict: AttributeDict) {
+        self.attributes = (!dict.0.is_empty()).then(|| alloc::boxed::Box::new(dict));
+    }
+
+    /// PLIRON: immutable reference to the block's attributes, if any.
+    #[inline]
+    pub fn attributes_opt(&self) -> Option<&AttributeDict> {
+        self.attributes.as_deref()
+    }
+
+    /// PLIRON: mutable access to the block's attributes, allocating on demand.
+    #[inline]
+    pub fn attributes_mut(&mut self) -> &mut AttributeDict {
+        self.attributes.get_or_insert_with(Default::default)
+    }
+
+    /// PLIRON: compact empty boxed dict after removals.
+    #[inline]
+    pub fn shrink_attributes(&mut self) {
+        if self.attributes.as_ref().is_some_and(|d| d.0.is_empty()) {
+            self.attributes = None;
+        }
     }
 
     /// PLIRON: raw block-argument slice (crate-internal store escape hatch).
@@ -533,9 +556,11 @@ impl Verify for BasicBlock {
         {
             verify_err!(self.loc(), BasicBlockVerifyErr::MissingTerminator(label))?;
         }
-        self.attributes()
-            .iter(ctx)
-            .try_for_each(|(_, attr)| verify_attr(&**attr, ctx))?;
+        if let Some(attrs) = self.attributes_opt() {
+            attrs
+                .iter(ctx)
+                .try_for_each(|(_, attr)| verify_attr(&**attr, ctx))?;
+        }
         // Check that every use is of this block.
         for r#use in self.self_ptr.uses_iter(ctx) {
             if r#use.get_def(ctx) != self.self_ptr {
@@ -596,7 +621,10 @@ impl Printable for BasicBlock {
         )?;
 
         // Print non-outlined attributes inline.
-        let inline_attrs = self.attributes().clone_skip_outlined(ctx);
+        let inline_attrs = self
+            .attributes_opt()
+            .map(|a| a.clone_skip_outlined(ctx))
+            .unwrap_or_default();
         if !inline_attrs.0.is_empty() {
             write!(f, " ")?;
             inline_attrs.fmt(ctx, state, f)?;
@@ -665,7 +693,7 @@ impl Parsable for BasicBlock {
 
         // Set seen attributes.
         if let Some(attrs) = attrs_opt {
-            *block.deref_mut(state_stream.state.ctx).attributes_mut() = attrs;
+            block.deref_mut(state_stream.state.ctx).set_attr_dict(attrs);
         }
 
         for (arg_idx, (arg_loc, name)) in arg_names.into_iter().enumerate() {

@@ -405,7 +405,10 @@ pub fn clone_func_body_into(
             (
                 arg_types,
                 br.label(),
-                xc.remap_dict(src, dst, br.attributes(), &callee_key, remap_ident)?,
+                match br.attributes_opt() {
+                    Some(d) => xc.remap_dict(src, dst, d, &callee_key, remap_ident)?,
+                    None => pliron::attribute::AttributeDict::default(),
+                },
                 br.loc(),
             )
         };
@@ -416,7 +419,7 @@ pub fn clone_func_body_into(
         nb.insert_at_back(dst_region, dst);
         {
             let mut nr = nb.deref_mut(dst);
-            *nr.attributes_mut() = attrs;
+            nr.set_attr_dict(attrs);
             nr.set_loc(loc);
         }
         for (old, new) in sb.deref(src).arguments(src).zip(nb.deref(dst).arguments(dst)) {
@@ -522,7 +525,9 @@ pub fn prescan_func_body(
                 let t = a.get_type(src);
                 xc.remap_type(src, dst, t)?;
             }
-            xc.remap_dict(src, dst, br.attributes(), &callee_key, remap_ident)?;
+            if let Some(d) = br.attributes_opt() {
+                xc.remap_dict(src, dst, d, &callee_key, remap_ident)?;
+            }
             if matches!(br.loc(), pliron::location::Location::Dbg(_)) {
                 return Err(Unsupported("dbg-loc"));
             }

@@ -356,8 +356,18 @@ fn block_eq_map(
         return EqResult::FirstNEQBlocks((lhs, rhs));
     }
 
-    if !attributes_eq(ctx, ignore_config, lhs_ref.attributes(), rhs_ref.attributes()) {
-        return EqResult::FirstNEQBlocks((lhs, rhs));
+    if let Some(a) = lhs_ref.attributes_opt() {
+        if let Some(b) = rhs_ref.attributes_opt() {
+            if !attributes_eq(ctx, ignore_config, a, b) {
+                return EqResult::FirstNEQBlocks((lhs, rhs));
+            }
+        } else if !attributes_eq(ctx, ignore_config, a, &crate::attribute::AttributeDict::default()) {
+            return EqResult::FirstNEQBlocks((lhs, rhs));
+        }
+    } else if let Some(b) = rhs_ref.attributes_opt() {
+        if !attributes_eq(ctx, ignore_config, &crate::attribute::AttributeDict::default(), b) {
+            return EqResult::FirstNEQBlocks((lhs, rhs));
+        }
     }
 
     // Check arg types.
@@ -525,7 +535,11 @@ fn hash_block_shell(
             block_ref.loc().stable_hash(ctx, state);
         }
 
-        attributes_hash(ctx, ignore_config, block_ref.attributes(), state);
+        if let Some(attrs) = block_ref.attributes_opt() {
+            attributes_hash(ctx, ignore_config, attrs, state);
+        } else {
+            attributes_hash(ctx, ignore_config, &crate::attribute::AttributeDict::default(), state);
+        }
 
         for arg in block_ref.arguments(ctx) {
             arg.get_type(ctx).stable_hash(ctx, state);

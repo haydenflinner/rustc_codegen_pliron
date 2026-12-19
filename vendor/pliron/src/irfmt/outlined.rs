@@ -123,9 +123,8 @@ pub(crate) fn preprint_outline_block(
 
     // Check if there's any attribute that's outlined.
     if bl
-        .attributes()
-        .iter(ctx)
-        .any(|(_, attr)| attr_should_outline(&**attr, ctx))
+        .attributes_opt()
+        .is_some_and(|a| a.iter(ctx).any(|(_, attr)| attr_should_outline(&**attr, ctx)))
     {
         let outindex = print_state
             .outlined_items
@@ -220,7 +219,7 @@ pub(crate) fn print_outlines(
                     f,
                     &mut outline_state.print_once_attrs,
                     &mut print_once_attr_indices,
-                    bl.attributes(),
+                    &bl.attr_dict(),
                     bl.loc(),
                 )?;
             }

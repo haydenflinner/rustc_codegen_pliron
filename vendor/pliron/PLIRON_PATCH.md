@@ -74,6 +74,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   frees a block and its contents when the caller already dropped every
   use (the inliner's `erase_body`), skipping `erase`'s second
   `drop_all_uses` and per-op use scans.
+- **Boxed `BasicBlock::attributes`** (`src/basic_block.rs`,
+  `src/builtin/given_names.rs`, `src/irbuild/{cloning,equivalence}.rs`,
+  `src/irfmt/outlined.rs`): `Option<Box<AttributeDict>>` (8 bytes inline
+  instead of a 48-byte `SmallMap`; allocates only when a block has
+  attributes, saving 40 bytes per `BasicBlock` slot).
 - **Compact `op_kind` table** (`src/context.rs`, `src/operation.rs`):
   replaces `Vec<(u64, ConcreteOpInfo)>` (32 B/slot) with parallel
   `op_kind_tags: Vec<u64>` + `op_kind_ids: Vec<u16>` (10 B/slot) indexing

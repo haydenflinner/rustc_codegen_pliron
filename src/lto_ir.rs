@@ -1260,7 +1260,10 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
             .into_iter()
             .map(|t| enc.enc_type(t))
             .collect::<Option<_>>()?;
-        let attrs = enc.enc_dict(br.attributes())?;
+        let attrs = match br.attributes_opt() {
+            Some(d) => enc.enc_dict(d)?,
+            None => Vec::new(),
+        };
         drop(br);
 
         let raw_ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
@@ -2216,7 +2219,7 @@ fn decode_body(
         let attrs = dec.dec_dict(ctx, st, &sb.attrs)?;
         let nb = BasicBlock::new(ctx, label, arg_types);
         nb.insert_at_back(region, ctx);
-        *nb.deref_mut(ctx).attributes_mut() = attrs;
+        nb.deref_mut(ctx).set_attr_dict(attrs);
         for a in nb.deref(ctx).arguments(ctx) {
             vals.push(a);
         }

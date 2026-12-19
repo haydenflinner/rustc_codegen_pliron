@@ -337,7 +337,7 @@ pub fn clone_blocks_into(
             (
                 arg_types,
                 block_ref.label.clone(),
-                block_ref.attributes().clone(),
+                block_ref.attr_dict(),
                 block_ref.loc(),
             )
         };
@@ -350,7 +350,7 @@ pub fn clone_blocks_into(
 
         {
             let mut new_ref = new_block.deref_mut(ctx);
-            *new_ref.attributes_mut() = attrs;
+            new_ref.set_attr_dict(attrs);
             new_ref.set_loc(loc);
         }
 

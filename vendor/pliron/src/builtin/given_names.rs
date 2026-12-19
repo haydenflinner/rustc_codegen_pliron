@@ -154,6 +154,7 @@ pub fn set_block_arg_name(
     assert!(arg_idx < num_args);
 
     set_name_in_attr_map(ctx, block.attributes_mut(), arg_idx, name);
+    block.shrink_attributes();
 }
 
 /// Insert a name for an argument in a [BasicBlock] at the given index,
@@ -181,6 +182,7 @@ pub fn remove_block_arg_name(ctx: &Context, block: Ptr<BasicBlock>, arg_idx: usi
     assert!(arg_idx < num_args);
 
     remove_name_from_attr_map(ctx, block.attributes_mut(), arg_idx);
+    block.shrink_attributes();
 }
 
 /// Get name for an argument in a [BasicBlock].
@@ -190,7 +192,9 @@ pub fn get_block_arg_name(
     arg_idx: usize,
 ) -> Option<Identifier> {
     let block = &*block.deref(ctx);
-    get_name_from_attr_map(ctx, block.attributes(), arg_idx)
+    block
+        .attributes_opt()
+        .and_then(|d| get_name_from_attr_map(ctx, d, arg_idx))
 }
 
 /// Recursively erase every [given_name](crate::common_traits::Named::given_name)
