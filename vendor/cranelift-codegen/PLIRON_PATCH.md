@@ -4980,3 +4980,20 @@ Placement empty-header `layout_cost` + `PLIRON_PLACE_IMPUTE=1`
   one successor lacks a count, impute it as `cap.saturating_sub(known)`
   instead of discarding all measured counts for the branch.
 Regression: `pliron-clif-opt/tests/place_rot_empty.rs`.
+
+---
+
+AVX1-only 256-bit `ymm` lowering for float and bitwise/shuffle ops
+(2026-12-19; x86-64 `fft_f64`):
+- Lowered `fneg`/`fabs` on `$F32X8`/`$F64X4` to AVX1 `vxorps`/`vandps`/
+  `vxorpd`/`vandpd` instead of AVX2 `vpxor`/`vpand` (`lower.isle`).
+- Relaxed 256-bit `load`/`store` (`vmovups_ya`/`vmovups_yb`) from `use_avx2`
+  to `has_avx`, matching the hardware encoding.
+- Added lower-priority AVX1 fallbacks (keeping AVX2 rules higher priority)
+  for 256-bit `band`/`bor`/`bxor`/`bitselect`/`select` (`vandpd`/`vorpd`/
+  `vxorpd`/`vandnpd`), `x86_vperm2i128` (`vperm2f128_yi`), `splat` on
+  `$F32X8`/`$F64X4`/`$I32X8`/`$I64X4` (`vpshufd` + `vinsertf128`), and
+  gated `$I8X32`/`$I16X16` `splat` on `use_avx2`.
+- Lowered `x86_vshufpd_imm` and `x86_vblendpd_imm` to AVX1 `vshufpd_yi` and
+  `vblendpd_yi` (`external.rs` updated with the 8 float bitwise `_y` forms).
+Regression: `pliron-clif-opt/tests/x64_avx1_ymm.rs`, `tests/simd_tf/main.rs`.

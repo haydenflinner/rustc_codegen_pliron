@@ -42,3 +42,8 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
    `PLIRON:`). These are narrow machine-shaped ops used by pliron's
    immediate 256-bit shuffle recognizer; generic vector shuffles remain
    target-independent. See cranelift-codegen patch 36 for the x64 rules.
+
+6. `x86_vshufpd_imm` and `x86_vblendpd_imm` AVX1 256-bit immediate-permute
+   opcodes on `I64x4` (marked `PLIRON:`). Used by pliron's 256-bit shuffle
+   recognizer for `_mm256_permute_pd`, `_mm256_movedup_pd`,
+   `_mm256_unpacklo/hi_pd`, and `_mm256_blend_pd` without requiring AVX2.

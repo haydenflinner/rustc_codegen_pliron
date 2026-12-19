@@ -646,6 +646,40 @@ fn define_simd_lane_access(
 
     ig.push(
         Inst::new(
+            "x86_vshufpd_imm",
+            r#"
+        AVX `vshufpd`: select two 64-bit lanes per 128-bit half from two
+        256-bit vectors using the low 4 bits of the immediate.
+            "#,
+            &formats.ternary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x4),
+            Operand::new("y", I64x4),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I64x4)]),
+    );
+
+    ig.push(
+        Inst::new(
+            "x86_vblendpd_imm",
+            r#"
+        AVX `vblendpd`: blend four 64-bit lanes from two 256-bit vectors
+        using the low 4 bits of the immediate.
+            "#,
+            &formats.ternary_imm8,
+        )
+        .operands_in(&[
+            Operand::new("x", I64x4),
+            Operand::new("y", I64x4),
+            Operand::new("imm", &imm.uimm8),
+        ])
+        .operands_out(&[Operand::new("a", I64x4)]),
+    );
+
+    ig.push(
+        Inst::new(
             "insertlane",
             r#"
         Insert ``y`` as lane ``Idx`` in x.

@@ -58,3 +58,9 @@ Submit upstream once proven, then drop this copy.
    CB/CC/CD`). `sha256rnds2` models its implicit round-key input as the fixed
    xmm0 operand so regalloc sees the xmm0 constraint; the read-write state
    operand is tied to the destination. Adds the `sha` CPU feature to the DSL.
+
+9. `src/instructions/wide.rs`: AVX1-compatible VEX.256 float bitwise and
+   shuffle encodings (gated strictly on `avx`, no `avx2`): `vandps`/`vandnps`/
+   `vorps`/`vxorps` Y, `vandpd`/`vandnpd`/`vorpd`/`vxorpd` Y, `vperm2f128` YI,
+   `vshufpd` YI, and `vblendpd` YI. Feeds AVX1 `ymm` lowering for `f64x4`/`f32x8`
+   and `PLIRON_AVX1_YMM=1` (cranelift-codegen patch 37).

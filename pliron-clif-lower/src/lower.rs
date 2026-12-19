@@ -2236,16 +2236,60 @@ fn avx2_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) ->
     false
 }
 
+fn avx1_wide_op_ok(ctx: &Context, op: Ptr<Operation>, key: (TypeHandle, u64)) -> bool {
+    let lane = avx2_lane_bits(ctx, key.0).unwrap_or(0);
+    if !matches!(lane, 32 | 64) {
+        return false;
+    }
+    let id = Operation::get_opid(op, ctx);
+    macro_rules! any {
+        ($($t:ty),*) => { false $(|| id == <$t>::get_opid_static())* };
+    }
+    if any!(
+        LoadOp, StoreOp, FreezeOp, BrOp, CondBrOp, ReturnOp, ConstantOp, ZeroOp, PoisonOp,
+        UndefOp, ExtractValueOp, InsertValueOp, ExtractElementOp, InsertElementOp, BitcastOp,
+        AndOp, OrOp, XorOp, FAddOp, FSubOp, FMulOp, FDivOp, FNegOp
+    ) {
+        return true;
+    }
+    if let Some(c) = Operation::get_op::<CallIntrinsicOp>(op, ctx) {
+        let n = String::from(c.get_attr_llvm_intrinsic_name(ctx).unwrap().clone());
+        if n.starts_with("pliron.vshuffle.") || n == "pliron.vsplat" {
+            return true;
+        }
+        return [
+            "llvm.sqrt",
+            "llvm.fabs",
+            "llvm.floor",
+            "llvm.ceil",
+            "llvm.trunc",
+            "llvm.roundeven",
+            "llvm.fma",
+            "llvm.fmuladd",
+        ]
+        .iter()
+        .any(|k| n == *k || n.strip_prefix(k).is_some_and(|r| r.starts_with('.')));
+    }
+    false
+}
+
 fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::collections::HashSet<(TypeHandle, u64)> {
     if isa.triple().architecture != target_lexicon::Architecture::X86_64
         || !crate::env_is("PLIRON_AVX2_YMM", "1")
     {
         return Default::default();
     }
+    let avx1_on = crate::env_is("PLIRON_AVX1_YMM", "1");
     let base_avx2 = isa
         .isa_flags()
         .iter()
         .find(|f| f.name == "has_avx2")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let base_avx = isa
+        .isa_flags()
+        .iter()
+        .find(|f| f.name == "has_avx")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let taken = address_taken(ctx, st);
@@ -2273,11 +2317,14 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
             continue;
         }
         let avx2 = base_avx2 || f.target_features & crate::iropt::state::tf::AVX2 != 0;
+        let avx1 = base_avx || f.target_features & crate::iropt::state::tf::AVX != 0;
         // A vector in a signature crosses a machine ABI boundary. Permit it
-        // only for local AVX2 functions whose address cannot escape; the use
+        // only for local AVX/AVX2 functions whose address cannot escape; the use
         // scan below still rejects a baseline caller in this CGU.
         if let TyK::Func(ret, args, _) = classify(ctx, f.ty) {
-            let sig_ok = avx2 && f.linkage == Linkage::Local && !taken.contains(name);
+            let sig_ok = (avx2 || (avx1_on && avx1))
+                && f.linkage == Linkage::Local
+                && !taken.contains(name);
             for t in args.into_iter().chain([ret]) {
                 note(ctx, &mut ok, t, sig_ok);
             }
@@ -2298,7 +2345,13 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
                     let ks: Vec<_> = keys.iter().copied().collect();
                     for &k in &ks {
                         links.entry(k).or_default().extend(ks.iter().copied().filter(|&x| x != k));
-                        let good = avx2 && avx2_wide_op_ok(ctx, op, k);
+                        let good = if avx2 {
+                            avx2_wide_op_ok(ctx, op, k)
+                        } else if avx1_on && avx1 {
+                            avx1_wide_op_ok(ctx, op, k)
+                        } else {
+                            false
+                        };
                         *ok.entry(k).or_insert(true) &= good;
                     }
                 }
@@ -2328,6 +2381,112 @@ fn scan_avx2_wide(ctx: &Context, st: &State, isa: &Arc<dyn TargetIsa>) -> std::c
         .collect()
 }
 
+/// Per-function 256-bit widening for ABI-local types: a function with `avx`
+/// (or `avx2`) can keep `f64x4`/`f32x8` (and bitcast-linked `i64x4`/`i32x8`) in
+/// `ymm` even when another function in the same CGU (e.g., baseline
+/// `Iterator::collect::<Box<[__m256d]>>`) touches the same type, as long as
+/// no value of that type crosses this function's own signature or any call
+/// site inside it (where `avx1_wide_op_ok`/`avx2_wide_op_ok` both return false).
+fn per_fn_wide_avx(
+    ctx: &Context,
+    f: &crate::iropt::state::FuncInfo,
+    isa: &Arc<dyn TargetIsa>,
+    cgu_wide: &std::collections::HashSet<(TypeHandle, u64)>,
+) -> Option<std::collections::HashSet<(TypeHandle, u64)>> {
+    if isa.triple().architecture != target_lexicon::Architecture::X86_64
+        || !crate::env_is("PLIRON_AVX2_YMM", "1")
+        || !crate::env_is("PLIRON_AVX1_YMM", "1")
+        || !has_body(ctx, f.op)
+    {
+        return None;
+    }
+    let base_avx2 = isa
+        .isa_flags()
+        .iter()
+        .find(|fl| fl.name == "has_avx2")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let base_avx = isa
+        .isa_flags()
+        .iter()
+        .find(|fl| fl.name == "has_avx")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let avx2 = base_avx2 || f.target_features & crate::iropt::state::tf::AVX2 != 0;
+    let avx1 = base_avx || f.target_features & crate::iropt::state::tf::AVX != 0;
+    if !avx2 && !avx1 {
+        return None;
+    }
+    let mut ok: std::collections::HashMap<(TypeHandle, u64), bool> = Default::default();
+    let mut links: std::collections::HashMap<(TypeHandle, u64), Vec<(TypeHandle, u64)>> =
+        Default::default();
+    if let TyK::Func(ret, args, _) = classify(ctx, f.ty) {
+        let mut sig_keys = FxHashSet::default();
+        for t in args.into_iter().chain([ret]) {
+            collect_vec256(ctx, t, &mut sig_keys);
+        }
+        for k in sig_keys {
+            ok.insert(k, false);
+        }
+    }
+    for r in f.op.deref(ctx).regions(ctx) {
+        for b in r.deref(ctx).iter(ctx) {
+            for op in b.deref(ctx).iter(ctx) {
+                let o = op.deref(ctx);
+                let mut keys = FxHashSet::default();
+                for v in o.operands(ctx).chain(o.results(ctx)) {
+                    collect_vec256(ctx, v.get_type(ctx), &mut keys);
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                let ks: Vec<_> = keys.iter().copied().collect();
+                for &k in &ks {
+                    links
+                        .entry(k)
+                        .or_default()
+                        .extend(ks.iter().copied().filter(|&x| x != k));
+                    let good = if avx2 {
+                        avx2_wide_op_ok(ctx, op, k)
+                    } else {
+                        avx1_wide_op_ok(ctx, op, k)
+                    };
+                    *ok.entry(k).or_insert(true) &= good;
+                }
+            }
+        }
+    }
+    if ok.is_empty() {
+        return None;
+    }
+    loop {
+        let mut changed = false;
+        for (k, ns) in &links {
+            if !ok.get(k).copied().unwrap_or(true) {
+                for n in ns {
+                    if let Some(g) = ok.get_mut(n).filter(|g| **g) {
+                        *g = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let extra: Vec<_> = ok
+        .into_iter()
+        .filter_map(|(k, good)| (good && !cgu_wide.contains(&k)).then_some(k))
+        .collect();
+    if extra.is_empty() {
+        return None;
+    }
+    let mut merged = cgu_wide.clone();
+    merged.extend(extra);
+    Some(merged)
+}
+
 /// Declare and define every function and global of `ctx`'s module in `m`
 /// (an `ObjectModule`, a `JITModule`, ...).
 #[allow(clippy::too_many_arguments)]
@@ -2344,7 +2503,9 @@ pub fn lower_module<'a>(
 ) -> Lowered {
     let ctx: &Context = ctx_slot.get();
     va_tramps_push();
-    crate::types::set_wide_avx2(scan_avx2_wide(ctx, st, isa));
+    let cgu_wide = scan_avx2_wide(ctx, st, isa);
+    crate::types::set_wide_avx2(cgu_wide.clone());
+    st.leaf_memo.borrow_mut().clear();
     let macho = isa.triple().binary_format == target_lexicon::BinaryFormat::Macho;
     let cc = isa.default_call_conv();
     STRUCT_ARG_OK.store(
@@ -2770,6 +2931,11 @@ pub fn lower_module<'a>(
                             .isa_flags()
                             .iter()
                             .any(|v| v.name == "has_ssse3" && v.as_bool() == Some(true)),
+                    fn_has_avx2: f.target_features & crate::iropt::state::tf::AVX2 != 0
+                        || isa
+                            .isa_flags()
+                            .iter()
+                            .any(|v| v.name == "has_avx2" && v.as_bool() == Some(true)),
                     exn: None,
                     vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -2808,9 +2974,19 @@ pub fn lower_module<'a>(
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::lower", lowerfn = %n);
                 }
+                let fn_wide = per_fn_wide_avx(ctx, f, isa, &cgu_wide);
+                let restored_wide = fn_wide.is_some();
+                if let Some(w) = fn_wide {
+                    crate::types::set_wide_avx2(w);
+                    st.leaf_memo.borrow_mut().clear();
+                }
                 let tl = std::time::Instant::now();
                 fl.lower(f.op);
                 let tl2 = tl.elapsed();
+                if restored_wide {
+                    crate::types::set_wide_avx2(cgu_wide.clone());
+                    st.leaf_memo.borrow_mut().clear();
+                }
                 t_lower += tl2;
                 let tl3 = std::time::Instant::now();
                 // Resolve each marker's pointer to its CLIF value — safe now
@@ -3981,6 +4157,7 @@ pub fn lower_clif_wasm(
                 // memcpy/memset expansion must not build any.
                 vec128: simd,
                 fn_has_ssse3: false,
+                fn_has_avx2: false,
                 exn: None,
                 vars: std::mem::take(&mut scratch.vars),
                 nonnull: FxHashSet::default(),
@@ -4755,6 +4932,7 @@ struct FnLower<'a, 'b> {
     /// CLIF `shuffle` masks lower natively via `pshufb` without an `X86Pshufb`
     /// libcall.
     fn_has_ssse3: bool,
+    fn_has_avx2: bool,
     exn: Option<cranelift_frontend::Variable>,
     /// Promoted allocas (sroa.rs): one variable per scalar leaf.
     vars: FxHashMap<Value, Vec<(cranelift_frontend::Variable, ClType)>>,
@@ -8238,16 +8416,42 @@ impl<'a, 'b> FnLower<'a, 'b> {
         rts: &[(u64, ClType)],
     ) -> Vals {
         let out = self.slot(32, 32);
-        for (j, &m) in mask.iter().enumerate() {
+        let coalesce = crate::env_is("PLIRON_VSHUF256_SPLIT", "1");
+        let mut j = 0usize;
+        while j < 32 {
+            let m = mask[j];
             debug_assert!(m < 64, "256-bit shuffle byte index out of range");
-            let (base, off) = if m < 32 { (ap, m) } else { (bp, m - 32) };
+            let is_b = m >= 32;
+            let base = if is_b { bp } else { ap };
+            let off = if is_b { m - 32 } else { m };
+            let (width, ty) = if coalesce {
+                let can_run = |w: usize| -> bool {
+                    j + w <= 32
+                        && (off as usize) + w <= 32
+                        && (1..w).all(|k| mask[j + k] == m + k as u8)
+                };
+                if self.vec128 && can_run(16) {
+                    (16, clt::I8X16)
+                } else if can_run(8) {
+                    (8, clt::I64)
+                } else if can_run(4) {
+                    (4, clt::I32)
+                } else if can_run(2) {
+                    (2, clt::I16)
+                } else {
+                    (1, clt::I8)
+                }
+            } else {
+                (1, clt::I8)
+            };
             let x = self
                 .b
                 .ins()
-                .load(clt::I8, MemFlagsData::trusted(), base, off as i32);
+                .load(ty, MemFlagsData::trusted(), base, off as i32);
             self.b
                 .ins()
                 .store(MemFlagsData::trusted(), x, out, j as i32);
+            j += width;
         }
         rts.iter()
             .map(|&(o, t)| {
@@ -8256,6 +8460,121 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     .load(t, MemFlagsData::trusted(), out, o as i32)
             })
             .collect()
+    }
+
+    /// Lower a 256-bit `pliron.vshuffle.<64 hex>` directly on two 128-bit
+    /// halves (`[a0, a1]`, `[b0, b1]`) with zero stack traffic when each
+    /// 16-byte output half draws from at most two of the four input halves
+    /// (covering all of AVX's `vperm2f128`, `vunpckl/hpd`, `vpermilpd`,
+    /// `vblendpd`, `vmovddup`, `vinsertf128`, and 128-bit-half-pair ops).
+    fn shuffle256_split_halves(
+        &mut self,
+        a: &[ir::Value],
+        b: &[ir::Value],
+        mask: &[u8; 32],
+        rts: &[(u64, ClType)],
+    ) -> Option<Vals> {
+        if !self.vec128 || a.len() != 2 || b.len() != 2 || rts.len() != 2 {
+            return None;
+        }
+        let srcs = [a[0], a[1], b[0], b[1]];
+        if srcs.iter().any(|&v| self.b.func.dfg.value_type(v).bits() != 128)
+            || rts.iter().any(|&(_, t)| t.bits() != 128)
+        {
+            return None;
+        }
+        let is_x64 = !self.wasm
+            && matches!(
+                self.m.isa().triple().architecture,
+                target_lexicon::Architecture::X86_64
+            );
+        enum HalfPlan {
+            Copy(usize),
+            Shuffle(usize, usize, [u8; 16]),
+        }
+        let mut plans = Vec::with_capacity(2);
+        for h in 0..2 {
+            let chunk = &mask[16 * h..16 * h + 16];
+            let mut halves = [u8::MAX; 2];
+            let mut nh = 0usize;
+            for &m in chunk {
+                if m >= 64 {
+                    return None;
+                }
+                let src_h = m / 16;
+                if !halves[..nh].contains(&src_h) {
+                    if nh == 2 {
+                        return None;
+                    }
+                    halves[nh] = src_h;
+                    nh += 1;
+                }
+            }
+            if nh == 1 {
+                let s = halves[0] as usize;
+                let base = halves[0] * 16;
+                if (0..16).all(|k| chunk[k] == base + k as u8) {
+                    plans.push(HalfPlan::Copy(s));
+                    continue;
+                }
+            }
+            let s0 = halves[0];
+            let s1 = if nh == 2 { halves[1] } else { s0 };
+            let mut sub = [0u8; 16];
+            for k in 0..16 {
+                let m = chunk[k];
+                sub[k] = if m / 16 == s0 {
+                    m % 16
+                } else {
+                    16 + (m % 16)
+                };
+            }
+            if is_x64 && !self.fn_has_ssse3 && !sse2_native_shuffle(&sub) {
+                return None;
+            }
+            plans.push(HalfPlan::Shuffle(s0 as usize, s1 as usize, sub));
+        }
+        let mf = MemFlagsData::new().with_endianness(ir::Endianness::Little);
+        let mut out = Vals::new();
+        for (h, plan) in plans.into_iter().enumerate() {
+            let rt = rts[h].1;
+            let v = match plan {
+                HalfPlan::Copy(s) => {
+                    let sv = srcs[s];
+                    if self.b.func.dfg.value_type(sv) == rt {
+                        sv
+                    } else {
+                        self.b.ins().bitcast(rt, mf, sv)
+                    }
+                }
+                HalfPlan::Shuffle(s0, s1, sub) => {
+                    let a8 = if self.b.func.dfg.value_type(srcs[s0]) == clt::I8X16 {
+                        srcs[s0]
+                    } else {
+                        self.b.ins().bitcast(clt::I8X16, mf, srcs[s0])
+                    };
+                    let b8 = if self.b.func.dfg.value_type(srcs[s1]) == clt::I8X16 {
+                        srcs[s1]
+                    } else {
+                        self.b.ins().bitcast(clt::I8X16, mf, srcs[s1])
+                    };
+                    let imm = self
+                        .b
+                        .func
+                        .dfg
+                        .immediates
+                        .push(ir::ConstantData::from(&sub[..]));
+                    let s = self.b.ins().shuffle(a8, b8, imm);
+                    if rt == clt::I8X16 {
+                        s
+                    } else {
+                        self.b.ins().bitcast(rt, mf, s)
+                    }
+                }
+            };
+            out.push(v);
+        }
+        Some(out)
     }
 
     /// One native 256-bit immediate shuffle. Recognize the AVX2 forms that
@@ -8278,8 +8597,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
             if t == rt { x } else { s.bitcast_to(rt, x) }
         };
 
-        // vperm2i128: each output 16-byte half is one complete 16-byte input
-        // half. Bits 0/1 select the low half and bits 4/5 the high half.
+        // vperm2i128 (or AVX1 vperm2f128 via lower.isle): each output 16-byte
+        // half is one complete 16-byte input half. Bits 0/1 select the low half
+        // and bits 4/5 the high half.
         let halfsel = |h: usize| {
             let base = mask[16 * h];
             if base % 16 == 0
@@ -8307,19 +8627,104 @@ impl<'a, 'b> FnLower<'a, 'b> {
             return finish(self, clt::I64X4, r);
         }
 
-        // vpermq: an arbitrary qword permutation of one 256-bit input.
-        let mut qsels = [0u8; 4];
-        let is_permq = (0..4).all(|q| {
+        // Identity.
+        if (0..32).all(|k| mask[k] == k as u8) {
+            let t = self.b.func.dfg.value_type(a[0]);
+            return finish(self, t, a[0]);
+        }
+        if (0..32).all(|k| mask[k] == 32 + k as u8) {
+            let t = self.b.func.dfg.value_type(a[1]);
+            return finish(self, t, a[1]);
+        }
+
+        // AVX1 vblendpd: each 64-bit lane keeps its own position from a or b.
+        let mut blend_imm = 0u8;
+        let is_blendpd = (0..4).all(|q| {
             let base = mask[8 * q];
-            if base >= 32 || base % 8 != 0 {
-                return false;
+            if base == (8 * q) as u8 {
+                (1..8).all(|k| mask[8 * q + k] == base + k as u8)
+            } else if base == (32 + 8 * q) as u8 {
+                blend_imm |= 1 << q;
+                (1..8).all(|k| mask[8 * q + k] == base + k as u8)
+            } else {
+                false
             }
-            if !(1..8).all(|k| mask[8 * q + k] == base + k as u8) {
-                return false;
-            }
-            qsels[q] = base / 8;
-            true
         });
+        if is_blendpd {
+            let x = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
+                a[0]
+            } else {
+                self.bitcast_to(clt::I64X4, a[0])
+            };
+            let y = if self.b.func.dfg.value_type(a[1]) == clt::I64X4 {
+                a[1]
+            } else {
+                self.bitcast_to(clt::I64X4, a[1])
+            };
+            let r = self.b.ins().x86_vblendpd_imm(x, y, blend_imm);
+            return finish(self, clt::I64X4, r);
+        }
+
+        // AVX1 vshufpd: per 128-bit half, output lane 0 comes from first operand
+        // and output lane 1 comes from second operand (or both from one operand
+        // when self-shuffling: vmovddup, vpermilpd, swap).
+        let qword_src = |q: usize| -> Option<(bool, usize, u8)> {
+            let base = mask[8 * q];
+            if base >= 64 || base % 8 != 0 || !(1..8).all(|k| mask[8 * q + k] == base + k as u8) {
+                return None;
+            }
+            let src_b = base >= 32;
+            let g = (base % 32) / 8;
+            Some((src_b, (g / 2) as usize, g % 2))
+        };
+        if let (Some(q0), Some(q1), Some(q2), Some(q3)) =
+            (qword_src(0), qword_src(1), qword_src(2), qword_src(3))
+        {
+            if q0.1 == 0 && q1.1 == 0 && q2.1 == 1 && q3.1 == 1 {
+                let s0 = if q0.0 == q2.0 {
+                    Some(q0.0)
+                } else {
+                    None
+                };
+                let s1 = if q1.0 == q3.0 {
+                    Some(q1.0)
+                } else {
+                    None
+                };
+                if let (Some(b0), Some(b1)) = (s0, s1) {
+                    let x0 = if b0 { a[1] } else { a[0] };
+                    let x1 = if b1 { a[1] } else { a[0] };
+                    let x = if self.b.func.dfg.value_type(x0) == clt::I64X4 {
+                        x0
+                    } else {
+                        self.bitcast_to(clt::I64X4, x0)
+                    };
+                    let y = if self.b.func.dfg.value_type(x1) == clt::I64X4 {
+                        x1
+                    } else {
+                        self.bitcast_to(clt::I64X4, x1)
+                    };
+                    let imm = q0.2 | (q1.2 << 1) | (q2.2 << 2) | (q3.2 << 3);
+                    let r = self.b.ins().x86_vshufpd_imm(x, y, imm);
+                    return finish(self, clt::I64X4, r);
+                }
+            }
+        }
+
+        // vpermq: an arbitrary qword permutation of one 256-bit input (AVX2).
+        let mut qsels = [0u8; 4];
+        let is_permq = self.fn_has_avx2
+            && (0..4).all(|q| {
+                let base = mask[8 * q];
+                if base >= 32 || base % 8 != 0 {
+                    return false;
+                }
+                if !(1..8).all(|k| mask[8 * q + k] == base + k as u8) {
+                    return false;
+                }
+                qsels[q] = base / 8;
+                true
+            });
         if is_permq {
             let x = if self.b.func.dfg.value_type(a[0]) == clt::I64X4 {
                 a[0]
@@ -8334,7 +8739,8 @@ impl<'a, 'b> FnLower<'a, 'b> {
         // vpshufd: the same four-dword permutation independently in each
         // 128-bit half, sourced only from the first input.
         let mut dsels = [u8::MAX; 4];
-        let is_pshufd = (0..8).all(|d| {
+        let is_pshufd = self.fn_has_avx2
+            && (0..8).all(|d| {
             let base = mask[4 * d];
             if base >= 32 || base % 4 != 0 {
                 return false;
@@ -8403,7 +8809,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 }
             }
         }
-        if let Some((low_is_a, n)) = alignr {
+        if let Some((low_is_a, n)) = alignr.filter(|_| self.fn_has_avx2) {
             let (hi, lo) = if low_is_a { (b8, a8) } else { (a8, b8) };
             let r = self.b.ins().x86_vpalignr(hi, lo, n);
             return finish(self, clt::I8X32, r);
@@ -8431,7 +8837,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             true
         });
-        if lane_local {
+        if lane_local && self.fn_has_avx2 {
             let shuf = |s: &mut Self, x: ir::Value, cm: &[u8; 32]| {
                 let c = s.b.func.dfg.constants.insert(cm.as_slice().into());
                 let cmv = s.b.ins().vconst(clt::I8X32, c);
@@ -8476,9 +8882,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
         if let Some(hex) = name.strip_prefix("pliron.vshuffle.") {
             if hex.len() == 64 {
                 let mask = shuffle256_mask(hex);
+                let rts = self.ty_leaves(self.res_ty(op));
+                if crate::env_is("PLIRON_VSHUF256_SPLIT", "1")
+                    && let Some(r) = self.shuffle256_split_halves(&ops[0], &ops[1], &mask, &rts)
+                {
+                    return self.set(op, r);
+                }
                 let (ap, _) = self.spill_vec(opnds[0], &ops[0]);
                 let (bp, _) = self.spill_vec(opnds[1], &ops[1]);
-                let rts = self.ty_leaves(self.res_ty(op));
                 let r = self.shuffle256_memory(ap, bp, &mask, &rts);
                 return self.set(op, r);
             }

@@ -427,6 +427,8 @@ fn x64_anymem_xmm_inst() -> bool {
             | "vsqrtps_b" | "vsqrtpd_b" | "vcmpps_b" | "vcmppd_b"
             | "vandps_b" | "vandpd_b" | "vandnps_b" | "vandnpd_b"
             | "vorps_b" | "vorpd_b" | "vxorps_b" | "vxorpd_b"
+            | "vandps_y" | "vandpd_y" | "vandnps_y" | "vandnpd_y"
+            | "vorps_y" | "vorpd_y" | "vxorps_y" | "vxorpd_y"
             | "vaddps_y" | "vaddpd_y" | "vsubps_y" | "vsubpd_y"
             | "vmulps_y" | "vmulpd_y" | "vdivps_y" | "vdivpd_y"
             | "vminps_y" | "vminpd_y" | "vmaxps_y" | "vmaxpd_y"

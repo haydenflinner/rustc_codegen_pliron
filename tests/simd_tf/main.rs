@@ -200,6 +200,37 @@ mod x64 {
             .fold(0u64, |h, x| h.rotate_left(9) ^ x.to_bits() as u64)
     }
 
+    // AVX1+FMA packed f64 operations without AVX2 (matches rustfft's
+    // avx64_butterflies.rs). Exercises vperm2f128, vblendpd, vshufpd,
+    // vxorpd, and packed f64 FMA under PLIRON_VSHUF256_SPLIT/PLIRON_AVX1_YMM.
+    #[target_feature(enable = "avx,fma")]
+    pub unsafe fn avx1_fma_f64_ops(a: [f64; 4], b: [f64; 4], c: [f64; 4]) -> u64 {
+        let va = _mm256_loadu_pd(a.as_ptr());
+        let vb = _mm256_loadu_pd(b.as_ptr());
+        let vc = _mm256_loadu_pd(c.as_ptr());
+        let s = _mm256_add_pd(va, vb);
+        let d = _mm256_sub_pd(va, vb);
+        let m = _mm256_mul_pd(s, d);
+        let fma = _mm256_fmadd_pd(m, vc, va);
+        let fmas = _mm256_fmaddsub_pd(fma, vb, vc);
+        let x = _mm256_xor_pd(fmas, va);
+        let bl = _mm256_blend_pd::<0b0101>(x, vb);
+        let pm = _mm256_permute_pd::<0b0101>(bl);
+        let md = _mm256_movedup_pd(pm);
+        let p2 = _mm256_permute2f128_pd::<0x21>(md, vc);
+        let ul = _mm256_unpacklo_pd(p2, va);
+        let uh = _mm256_unpackhi_pd(p2, vb);
+        let mut out = [0f64; 4];
+        let mut h = 0u64;
+        for v in [s, d, m, fma, fmas, x, bl, pm, md, p2, ul, uh] {
+            _mm256_storeu_pd(out.as_mut_ptr(), v);
+            for z in out {
+                h = h.rotate_left(11) ^ z.to_bits();
+            }
+        }
+        h
+    }
+
     // Must never inline avx2_ops into baseline caller.
     #[inline(never)]
     pub fn baseline_dispatch(run_avx2: bool, a: [u8; 32], m: [u8; 32], x: u64) -> u64 {
@@ -239,6 +270,12 @@ fn main() {
                              15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
         println!("{:016x}", x64::baseline_dispatch(black_box(false), a32, m32, black_box(0xdead_beef_cafe_babe)));
         println!("{:016x}", x64::baseline_dispatch(black_box(true), a32, m32, black_box(0xdead_beef_cafe_babe)));
+        if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma") {
+            let da = black_box([1.25f64, -2.5, 3.75, -0.5]);
+            let db = black_box([2.0f64, -1.5, 0.75, 4.25]);
+            let dc = black_box([-0.25f64, 5.5, -3.0, 1.5]);
+            println!("{:016x}", unsafe { x64::avx1_fma_f64_ops(da, db, dc) });
+        }
         if std::arch::is_x86_feature_detected!("avx2") {
             let fa = black_box([1.5f32, -2.5, 3.25, -0.5, 8.0, -13.0, 21.0, 0.25]);
             let fb = black_box([2.0f32, -2.5, 1.0, 0.5, -4.0, 5.0, -7.0, 11.0]);
