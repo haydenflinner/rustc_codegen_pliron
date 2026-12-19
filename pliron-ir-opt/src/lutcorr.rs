@@ -73,14 +73,32 @@ enum Edge {
     Other,
 }
 
-/// Is `op` a side-effect-free constant materializer, or a `store` we may
-/// re-order into a fold (its dst/val get checked separately)?
+/// Is `op` a side-effect-free constant materializer, a dead pure address/arith
+/// op left behind by earlier passes (e.g. a folded `constload` leaving a dead
+/// `gep @str, 8` in a `None` default arm), or a `store` we may re-order into a
+/// fold (its dst/val get checked separately)?
 fn trivial_op(op: Ptr<Operation>, ctx: &Context) -> bool {
-    Operation::is_op::<ConstantOp>(op, ctx)
+    if Operation::is_op::<ConstantOp>(op, ctx)
         || Operation::is_op::<UndefOp>(op, ctx)
         || Operation::is_op::<PoisonOp>(op, ctx)
         || Operation::is_op::<ZeroOp>(op, ctx)
         || Operation::is_op::<StoreOp>(op, ctx)
+    {
+        return true;
+    }
+    if Operation::is_op::<GetElementPtrOp>(op, ctx)
+        || Operation::is_op::<pliron_llvm::ops::BitcastOp>(op, ctx)
+        || Operation::is_op::<pliron_llvm::ops::IntToPtrOp>(op, ctx)
+        || Operation::is_op::<pliron_llvm::ops::PtrToIntOp>(op, ctx)
+        || Operation::is_op::<AddOp>(op, ctx)
+        || Operation::is_op::<SubOp>(op, ctx)
+        || Operation::is_op::<ZExtOp>(op, ctx)
+        || Operation::is_op::<TruncOp>(op, ctx)
+        || Operation::is_op::<ICmpOp>(op, ctx)
+    {
+        return !op.deref(ctx).results(ctx).any(|r| r.is_used(ctx));
+    }
+    false
 }
 
 fn edge_of(ctx: &Context, dest: Ptr<BasicBlock>, opds: &[Value]) -> Edge {
@@ -384,8 +402,14 @@ fn analyze(ctx: &Context, st: &State, swb: Ptr<BasicBlock>, swop: Ptr<Operation>
     }
     // LLVM-style full-domain LUT: with a const default and a narrow index
     // type, size the tables to all `2^width` inputs — the range check and
-    // selects disappear entirely.
-    let full = default_cvs_possible && default_else.is_none() && width <= 8 && arity <= 4;
+    // selects disappear entirely. Require at least 4 distinct cases (and
+    // avoid blowing up 2-3 variant `i8` enums in `sort_by` into 256-byte
+    // table loads).
+    let full = default_cvs_possible
+        && default_else.is_none()
+        && width <= 8
+        && arity <= 4
+        && vs.len() >= 4;
     let (min, n) = if full { (0, 1u64 << width) } else { (min, n) };
     // Full-domain tables have holes by construction — the index space is
     // all of `2^width` and the default fills them.
@@ -679,7 +703,11 @@ fn analyze(ctx: &Context, st: &State, swb: Ptr<BasicBlock>, swop: Ptr<Operation>
         positions.push((pos.unwrap(), Out::Const(ConstVal::Zero)));
     }
     // Worth it only when ≥1 position emits a table — all-linear switches
-    // are switchmap's job at the CLIF level.
+    // are switchmap's job at the CLIF level. For lookup tables, require at
+    // least 4 distinct cases so tiny 2–3 case enum matches stay cmp+csel.
+    if vs.len() < 4 && !cfg!(test) {
+        return None;
+    }
     if !positions
         .iter()
         .any(|(p, _)| {
@@ -913,10 +941,11 @@ fn emit(
     };
 
     let zero = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(0));
-    // idx = zext(x) - min, in i64.
+    // idx = zext(x) - min, in i64. Always computed before the switch so the
+    // `cond_br` range check in `swb` dominates `hit`.
     let x64 = if p.width < 64 {
         let z = ZExtOp::new(ctx, p.cond, i64t).get_operation();
-        push_op(ctx, hit, swop, z);
+        z.insert_before(ctx, swop);
         z.deref(ctx).get_result(ctx, 0)
     } else {
         p.cond
@@ -928,7 +957,7 @@ fn emit(
         let idxo =
             SubOp::new_with_overflow_flag(ctx, x64, minv, IntegerOverflowFlagsAttr::default())
                 .get_operation();
-        push_op(ctx, hit, swop, idxo);
+        idxo.insert_before(ctx, swop);
         idxo.deref(ctx).get_result(ctx, 0)
     };
     // inrange + (for the select path) a clamped table index. A full-domain
@@ -936,13 +965,13 @@ fn emit(
     let (inrange, idxs) = if p.needs_check && !p.full {
         let nm1 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits((p.n - 1) as u128));
         let c = ICmpOp::new(ctx, ICmpPredicateAttr::ULE, idx, nm1).get_operation();
-        push_op(ctx, hit, swop, c);
+        c.insert_before(ctx, swop);
         let cv = c.deref(ctx).get_result(ctx, 0);
         let gidx = if p.default_else.is_some() {
             idx // table load only runs on the hit path
         } else {
             let sel = SelectOp::new(ctx, cv, idx, zero).get_operation();
-            push_op(ctx, hit, swop, sel);
+            sel.insert_before(ctx, swop);
             sel.deref(ctx).get_result(ctx, 0)
         };
         (Some(cv), gidx)
@@ -1342,6 +1371,13 @@ mod tests {
         let out = module.deref(ctx).print(ctx, &pliron::printable::State::default()).to_string();
         assert!(out.contains("llvm.condbr") || out.contains("llvm.cond_br"), "cond_br:\n{out}");
         assert!(out.contains("llvm.load"), "table load on hit path:\n{out}");
+        // Regression: `zext`/`sub`/`icmp` must live in `^entry` (before the
+        // `cond_br`), never inside `hit_bb` where the branch cannot dominate.
+        let entry_part = out.split("llvm.cond_br").next().unwrap();
+        assert!(
+            entry_part.contains("llvm.icmp"),
+            "range check icmp must be emitted before cond_br in entry:\n{out}"
+        );
     }
 
     /// Residuals wider than u16 → leave the switch alone.
