@@ -11,7 +11,7 @@
 # and call `pliron_hot::start()` early in main().
 set -euo pipefail
 B="$(cd "$(dirname "$0")/.." && pwd)"
-export RUSTUP_TOOLCHAIN=nightly-2026-10-22
+export RUSTUP_TOOLCHAIN=nightly-2026-12-19
 DIR="${1:-.}"; [[ "$DIR" == --* ]] && DIR=.
 cd "$DIR"; shift 2>/dev/null || true
 ARGS=(); [[ "${1:-}" == -- ]] && { shift; ARGS=("$@"); }

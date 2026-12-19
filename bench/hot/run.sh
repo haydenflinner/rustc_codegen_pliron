@@ -11,7 +11,7 @@
 # PLIRON_HOT_FREE map reclamation.
 set -euo pipefail
 B="$(cd "$(dirname "$0")/../.." && pwd)"
-export RUSTUP_TOOLCHAIN=nightly-2026-10-22
+export RUSTUP_TOOLCHAIN=nightly-2026-12-19
 N=4000; ROUNDS=3; KEEP=0; FREE=0
 while [[ $# -gt 0 ]]; do case "$1" in
     --fns) N=$2; shift 2;; --rounds) ROUNDS=$2; shift 2;;

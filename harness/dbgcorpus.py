@@ -30,7 +30,7 @@ import argparse, json, os, re, shutil, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "harness", "dbgcorpus")
 OUT = os.path.join(ROOT, "target", "dbgcorpus")
-TOOLCHAIN = "nightly-2026-10-22"
+TOOLCHAIN = "nightly-2026-12-19"
 XCODE_LLDB = "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb"
 UNAVAIL = ("<variable not available>", "<unavailable>")
 

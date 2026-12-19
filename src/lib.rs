@@ -776,33 +776,79 @@ macro_rules! pt {
 pub(crate) use pt;
 
 // r[impl front.finish]
-fn finish_module(cx: &CodegenCx<'_>, name: &str) -> PlironModule {
+fn finish_module(cx: CodegenCx<'_>, name: &str) -> PlironModule {
     let cfg = cgupool::CrateCfg::new(cx.tcx);
-    let (ctx, st) = (&mut *cx.pctx.borrow_mut(), &mut *cx.st.borrow_mut());
-    let (ir, lto_ir) = cgupool::finish_pre(ctx, st, cx.module, name, &cfg);
-    let mut iropt = std::time::Duration::ZERO;
-    if cfg.optimize {
+    let mut ctx = cx.pctx.into_inner();
+    let mut st = cx.st.into_inner();
+    let (ir, lto_ir) = cgupool::finish_pre(&mut ctx, &mut st, cx.module, name, &cfg);
+    let (mut ctx, mut st, ir, lto_ir, iropt) = if cfg.optimize {
         let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
         let _pgiro = cx.tcx.sess.prof.generic_activity("pliron_iropt");
         let t = std::time::Instant::now();
-        cgupool::iropt_head(
-            ctx,
-            st,
-            &cx.tcx.sess.prof,
-            name,
-            &cfg,
-            cgupool::FactsMode::Share,
-        );
-        cgupool::iropt_tail(ctx, st, &cx.tcx.sess.prof, name, &cfg, None);
-        iropt = t.elapsed();
-    }
+        if cfg.xfacts {
+            let ord = cgupool::ord_of(name);
+            cgupool::iropt_head(
+                &mut ctx,
+                &mut st,
+                &cx.tcx.sess.prof,
+                name,
+                &cfg,
+                cgupool::FactsMode::Publish(ord),
+            );
+            let head_t = t.elapsed();
+            let (mut ctx, mut st, ir, lto_ir) = match cgupool::serial_publish_or_defer(
+                name.to_string(),
+                ord,
+                ctx,
+                st,
+                cx.module,
+                ir,
+                lto_ir,
+                head_t,
+            ) {
+                Ok(v) => v,
+                Err(key) => {
+                    return PlironModule {
+                        obj: Vec::new(),
+                        ir: String::new(),
+                        asm: String::new(),
+                        lto_ir: None,
+                        pending: Some(key),
+                    };
+                }
+            };
+            let t2 = std::time::Instant::now();
+            cgupool::iropt_tail(
+                &mut ctx,
+                &mut st,
+                &cx.tcx.sess.prof,
+                name,
+                &cfg,
+                Some((ord, false)),
+            );
+            (ctx, st, ir, lto_ir, head_t + t2.elapsed())
+        } else {
+            cgupool::iropt_head(
+                &mut ctx,
+                &mut st,
+                &cx.tcx.sess.prof,
+                name,
+                &cfg,
+                cgupool::FactsMode::Skip,
+            );
+            cgupool::iropt_tail(&mut ctx, &mut st, &cx.tcx.sess.prof, name, &cfg, None);
+            (ctx, st, ir, lto_ir, t.elapsed())
+        }
+    } else {
+        (ctx, st, ir, lto_ir, std::time::Duration::ZERO)
+    };
     let host = RustcHost {
         sess: cx.tcx.sess,
         prof: Arc::new(RustcProf(cx.tcx.sess.prof.clone())),
     };
     let fin = cgupool::finish_b(
-        lower::CtxSlot::Ref(ctx),
-        st,
+        lower::CtxSlot::Ref(&mut ctx),
+        &mut st,
         cx.module,
         name,
         &cfg,
@@ -1112,9 +1158,9 @@ impl CodegenBackend for PlironCodegenBackend {
         if cgupool::enabled(tcx) {
             cgupool::begin(tcx);
         } else {
-            // Even on the serial path the facts table is per-ordinal now;
-            // a fresh crate must not inherit a previous one's ordinals.
-            pliron_ir_opt::state::reset_facts();
+            // Even on the serial path, populate deterministic `ord_by_name` so
+            // interleaved / parallel frontend submission never alters xfacts.
+            cgupool::begin_serial(tcx);
         }
         Box::new(codegen_crate(self.clone(), tcx))
     }
@@ -1129,6 +1175,9 @@ impl CodegenBackend for PlironCodegenBackend {
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<PlironCodegenBackend>>()
             .expect("expected PlironCodegenBackend's OngoingCodegen")
             .join(sess, incr_comp_session);
+        // Drain any Stage-B jobs deferred so workers never held jobserver
+        // tokens waiting on unsubmitted CGUs.
+        cgupool::finish_deferred(sess);
         // `PLIRON_FIELD_HEAT`: every CGU is done, append the crate's totals.
         field_order::flush();
         r
@@ -1581,7 +1630,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 pending: Some(pending),
             };
         }
-        finish_module(&cx, module_name)
+        finish_module(cx, module_name)
     }
 
     fn compile_codegen_unit(
@@ -1978,7 +2027,7 @@ fn module_codegen(
             pending: Some(pending),
         }
     } else {
-        finish_module(&cx, cgu_name.as_str())
+        finish_module(cx, cgu_name.as_str())
     };
     pliron_cfg::trace("*modgen*", tmod.elapsed().as_secs_f64() * 1e3, cgu_name.as_str());
     // Measurement-only per-phase rows (no-op unless PLIRON_MODGEN_FILE is
@@ -2126,7 +2175,13 @@ impl WriteBackendMethods for PlironCodegenBackend {
                 }
             }
         } else {
-            cgupool::run_until(key, prof, shared_emitter)
+            match cgupool::run_until_or_defer(key, prof, shared_emitter) {
+                Some(f) => f,
+                None => {
+                    module.module_llvm.pending = Some(key);
+                    return;
+                }
+            }
         };
         module.module_llvm.obj = fin.obj;
         module.module_llvm.ir = fin.ir;
@@ -2171,18 +2226,46 @@ impl WriteBackendMethods for PlironCodegenBackend {
         config: &ModuleConfig,
     ) -> CompiledModule {
         let outs = &cgcx.output_filenames;
-        let mut module = module;
-        // A module still held for the two-phase barrier (rustc skipped the
-        // thin step): finish it on the facts published so far, as the
-        // allocator shim is, rather than write its empty object.
-        if let Some(key) = module.module_llvm.pending.take() {
-            let fin = cgupool::finish_held(key, false, prof, shared_emitter);
-            module.module_llvm.obj = fin.obj;
-            module.module_llvm.ir = fin.ir;
-            module.module_llvm.asm = fin.asm;
-            module.module_llvm.lto_ir = fin.lto_ir;
-        }
         let emit_obj = config.emit_obj != EmitObj::None;
+        let mut module = module;
+        // A module still pending: either held for the two-phase barrier
+        // (rustc skipped the thin step) or deferred because a prerequisite
+        // CGU had not been submitted yet when `optimize` ran.
+        if let Some(key) = module.module_llvm.pending.take() {
+            if cgupool::holding() {
+                let fin = cgupool::finish_held(key, false, prof, shared_emitter);
+                module.module_llvm.obj = fin.obj;
+                module.module_llvm.ir = fin.ir;
+                module.module_llvm.asm = fin.asm;
+                module.module_llvm.lto_ir = fin.lto_ir;
+            } else {
+                let obj_path =
+                    emit_obj.then(|| outs.temp_path_for_cgu(OutputType::Object, &module.name));
+                let ir_path = config.emit_ir.then(|| {
+                    outs.temp_path_for_cgu(OutputType::LlvmAssembly, &module.name)
+                });
+                match cgupool::take_done_or_defer(key, obj_path.clone(), ir_path.clone()) {
+                    Some(fin) => {
+                        module.module_llvm.obj = fin.obj;
+                        module.module_llvm.ir = fin.ir;
+                        module.module_llvm.asm = fin.asm;
+                        module.module_llvm.lto_ir = fin.lto_ir;
+                    }
+                    None => {
+                        return CompiledModule {
+                            name: module.name,
+                            kind: module.kind,
+                            object: obj_path,
+                            global_asm_object: None,
+                            dwarf_object: None,
+                            bytecode: None,
+                            assembly: None,
+                            llvm_ir: ir_path,
+                        };
+                    }
+                }
+            }
+        }
         let object = if emit_obj {
             let path = outs.temp_path_for_cgu(OutputType::Object, &module.name);
             let m = &module.module_llvm;

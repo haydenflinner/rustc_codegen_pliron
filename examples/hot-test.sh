@@ -19,7 +19,7 @@
 # dev-dependency and one line: `#[cfg(test)] use pliron_hot as _;`.
 set -euo pipefail
 B="$(cd "$(dirname "$0")/.." && pwd)"
-export RUSTUP_TOOLCHAIN=nightly-2026-10-22
+export RUSTUP_TOOLCHAIN=nightly-2026-12-19
 DIR="${1:-.}"; cd "$DIR"
 case "$(uname)" in Darwin) DYLIB=dylib; U=_pliron_hot_reach_init;; *) DYLIB=so; U=pliron_hot_reach_init;; esac
 BACKEND="${PLIRON_BACKEND:-$B/target/debug/librustc_codegen_pliron.$DYLIB}"

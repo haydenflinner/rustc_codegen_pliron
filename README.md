@@ -15,7 +15,7 @@ Optimizations live in `pliron-ir-opt/` (inlining, SROA, `memcpyopt`, IPO summari
 - **Platforms:** macOS `aarch64-apple-darwin`, Linux `x86_64-unknown-linux-gnu`, Windows `x86_64-pc-windows-msvc` (native SEH unwinding default-on, plus MSVC-free linking — see [`docs/platforms.md`](docs/platforms.md)), and `wasm32-{unknown-unknown,wasip1}` (pure-Rust `tools/pliron-wasm-ld` + `tools/pliron-wasi-libc`, no LLVM `wasm-ld`).
 - **Speed:** Faster than LLVM on `-O0 -g` dev builds (`0.86×` on Linux x86-64 via TPDE, `0.95×` Windows, `0.97×` macOS) and native/wasm micro-kernels (`0.91–0.98×`). Across 8 real-world crates (`syn`, `serde_json`, `toml`, `regex`, `flate2`, `sha256`, `tiny-skia`, `hashbrown`, 8/8 bit-exact), runtime geomean is **`1.049×` LLVM on Linux x86-64** (`1.051×` cycles; `sha256`, `tiny_skia_2d`, `serde_json`, and `hashbrown_100k` beat LLVM) and **`~1.05×` on Windows x86-64**.
 - **Correctness & ecosystem:** 2,537/2,537 rustc UI run-pass parity, green compiler gates on Linux and Windows, Stage-2 self-hosting (`21,710` rustc UI tests), and verified `--release` builds/tests on `ripgrep`, `bevy`, `nushell`, `oxc`, `hyper`, `axum`, `rustls`, `image`, `tiny-skia`, `burn`, `wasmtime`, `makepad-studio`, and `uiua`.
-- **Current caveats:** Pinned to the nightly in `rust-toolchain.toml` (building the backend requires `rustc-dev`); release `.text` is ~15–21% larger than LLVM; peak compiler RAM is ~1.3–1.4× LLVM; cross-crate fat LTO is ELF/Mach-O only (no cross-crate ThinLTO yet); debug info (`-g`) is DWARF on ELF/Mach-O only (MSVC PDB not yet); `rustc` itself as wasm is not done yet.
+- **Current caveats:** Pinned to the nightly in `rust-toolchain.toml` (building the backend requires `rustc-dev`); release `.text` is ~15–21% larger than LLVM; peak compiler RAM is ~1.3–1.4× LLVM; cross-crate fat LTO is ELF/Mach-O only (no cross-crate ThinLTO yet); debug info (`-g`) is DWARF on ELF/Mach-O only (MSVC PDB not yet); `rustc` itself as wasm is not done yet. `nightly-2026-12-19` rebase notes: `codegen_const` is a no-op (matching `rustc_codegen_gcc`; never called by `rustc_codegen_ssa`, only used by `rustc_codegen_llvm` for debuginfo of scalar `<=64`-bit const items without provenance, so const eval is unaffected); `type_x87_f80` panics only for unstable `LangItem::X87F80` / `X87F80Raw` (80-bit x87 `long double` on x86/x86-64 C ABI, never standard `f16`/`f32`/`f64`/`f128`); `ArgExtension::with_assumption` is ignored (unchanged from `nightly-2026-10-22`, affecting only `extern "C"` callees receiving sub-32-bit int/bool arguments from pre-fix older Clang on x86/x86-64).
 
 **Proven ecosystem & benchmark results: [`proven.md`](proven.md)**
 **Detailed parity tracker: [`docs/PARITY.md`](docs/PARITY.md)**
@@ -34,7 +34,7 @@ Then build or test any Cargo project with it (`.so` on Linux, `.dylib` on macOS,
 ```sh
 # Linux / macOS
 RUSTFLAGS="-Zcodegen-backend=/path/to/rustc_codegen_pliron/target/release/librustc_codegen_pliron.so" \
-  cargo +nightly-2026-10-22 build --release
+  cargo +nightly-2026-12-19 build --release
 
 # Direct rustc invocation
 rustc -O -Zcodegen-backend=$PWD/target/release/librustc_codegen_pliron.{so,dylib} main.rs
@@ -43,7 +43,7 @@ rustc -O -Zcodegen-backend=$PWD/target/release/librustc_codegen_pliron.{so,dylib
 ```powershell
 # Windows (PowerShell)
 $env:RUSTFLAGS = "-Zcodegen-backend=C:\path\to\rustc_codegen_pliron\target\release\rustc_codegen_pliron.dll"
-cargo +nightly-2026-10-22 build --release
+cargo +nightly-2026-12-19 build --release
 ```
 
 Development & test harnesses:

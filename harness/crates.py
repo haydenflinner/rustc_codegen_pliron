@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, "harness"))  # `-I` leaves the script dir 
 import backend_path
 
 OUT = os.path.join(ROOT, "target", "crates")
-TOOLCHAIN = "nightly-2026-10-22"
+TOOLCHAIN = "nightly-2026-12-19"
 PLUS_TC = [f"+{TOOLCHAIN}"] if shutil.which("rustup") else []
 
 # (name, version, extra cargo-test args, tier[, git]). Pinned 2026-10-21;

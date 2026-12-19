@@ -63,9 +63,9 @@ ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/usr/local
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh \
     && sh /tmp/rustup.sh -y --default-toolchain none --profile minimal \
     && rm /tmp/rustup.sh
-RUN rustup toolchain install nightly-2026-10-22 --profile minimal \
+RUN rustup toolchain install nightly-2026-12-19 --profile minimal \
     --component rustc-dev,rust-src,llvm-tools-preview \
-    && rustup default nightly-2026-10-22 \
+    && rustup default nightly-2026-12-19 \
     && rustup target add wasm32-unknown-unknown
 RUN rustc --version && rustc --print target-list | grep -x x86_64-unknown-linux-gnu
 EOF

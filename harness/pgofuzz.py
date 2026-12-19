@@ -36,7 +36,7 @@ def one(seed, extra):
     d = os.path.join(OUT, str(seed))
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-    env = dict(os.environ, RUSTUP_TOOLCHAIN="nightly-2026-10-22")
+    env = dict(os.environ, RUSTUP_TOOLCHAIN="nightly-2026-12-19")
     g = sh([GEN, str(seed)], 60, cwd=os.path.dirname(os.path.dirname(os.path.dirname(GEN))), env=env)
     if g is None or g.returncode != 0:
         return seed, "skip", "generate"

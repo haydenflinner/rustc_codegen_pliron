@@ -21,7 +21,7 @@ import census  # noqa: E402
 OUT = os.path.join(ROOT, "target", "racorpus")
 HELD = os.path.join(ROOT, "target", "heldout")
 TUNING = ["blake3-scalar", "blind-sig", "pulldown-cmark", "regex", "rust-json"]
-TOOLCHAIN = "nightly-2026-10-22"
+TOOLCHAIN = "nightly-2026-12-19"
 SHIM = os.path.join(ROOT, "bench", "heldout", "sightglass-api")
 CRATE = "rust-benchmark"
 # A function is hot if it has this share of the program's pliron samples.

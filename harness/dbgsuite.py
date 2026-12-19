@@ -29,7 +29,7 @@ import argparse, concurrent.futures as cf, json, os, re, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "dbgsuite")
-TOOLCHAIN = "nightly-2026-10-22"
+TOOLCHAIN = "nightly-2026-12-19"
 # Apple's lldb is what rustc's CI runs this suite with on macOS; stock passes
 # it cleanly there (LLVM's lldb 20 misrenders some of stock's types).
 XCODE_LLDB = "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb"

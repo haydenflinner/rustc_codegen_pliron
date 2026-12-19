@@ -7,7 +7,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     rust-overlay = {
-      url = "github:oxalica/rust-overlay/3634862b2b099c01fad1fad1be7896458f22a279";
+      url = "github:oxalica/rust-overlay/de366177c8e99842f0abb5cc74fcff8dadda5e9e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -20,7 +20,7 @@
         overlays = [ rust-overlay.overlays.default ];
       };
 
-      rustToolchain = pkgs.rust-bin.nightly."2026-10-22".default.override {
+      rustToolchain = pkgs.rust-bin.nightly."2026-12-19".default.override {
         extensions = [ "rust-src" "rustc-dev" "llvm-tools-preview" ];
         # wasm32-wasip1 is used by the UI/wasm harnesses. Do not add Linux
         # cross targets here lightly: rust-overlay treats rustc-dev as a
@@ -42,15 +42,15 @@
         paths = [
           (pkgs.writeShellScriptBin "rustc" ''
             case "''${1:-}" in
-              +nightly-2026-10-22) shift ;;
-              +*) echo "rustc shim: only +nightly-2026-10-22 is installed" >&2; exit 2 ;;
+              +nightly-2026-12-19) shift ;;
+              +*) echo "rustc shim: only +nightly-2026-12-19 is installed" >&2; exit 2 ;;
             esac
             exec ${rustToolchain}/bin/rustc "$@"
           '')
           (pkgs.writeShellScriptBin "cargo" ''
             case "''${1:-}" in
-              +nightly-2026-10-22) shift ;;
-              +*) echo "cargo shim: only +nightly-2026-10-22 is installed" >&2; exit 2 ;;
+              +nightly-2026-12-19) shift ;;
+              +*) echo "cargo shim: only +nightly-2026-12-19 is installed" >&2; exit 2 ;;
             esac
             exec ${rustToolchain}/bin/cargo "$@"
           '')
@@ -70,8 +70,8 @@
                 fi
                 ;;
               run)
-                if [ "''${2:-}" != nightly-2026-10-22 ]; then
-                  echo "rustup shim: only nightly-2026-10-22 is installed" >&2
+                if [ "''${2:-}" != nightly-2026-12-19 ]; then
+                  echo "rustup shim: only nightly-2026-12-19 is installed" >&2
                   exit 2
                 fi
                 shift 2
@@ -85,7 +85,7 @@
                 exec printf '%s\n' ${rustToolchain}/bin/"$tool"
                 ;;
               show)
-                printf 'nightly-2026-10-22 (big-vps nix shim)\n'
+                printf 'nightly-2026-12-19 (big-vps nix shim)\n'
                 exit 0
                 ;;
             esac

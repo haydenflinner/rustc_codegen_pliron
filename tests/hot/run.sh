@@ -8,7 +8,7 @@
 # r[verify native.hot.limits]
 set -euo pipefail
 B="$(cd "$(dirname "$0")/../.." && pwd)"
-export RUSTUP_TOOLCHAIN=nightly-2026-10-22
+export RUSTUP_TOOLCHAIN=nightly-2026-12-19
 case "$(uname)" in
 Darwin) DYLIB=dylib; LINKER=(); SEDI=(-i '') ;;
 *)      DYLIB=so;    LINKER=(-Clinker="$B/selfhost/cc-wild"); SEDI=(-i) ;;

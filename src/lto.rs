@@ -287,6 +287,7 @@ pub fn fat(
         native_objs.push((label.to_string(), fallback_obj));
     };
 
+    crate::cgupool::mark_unsubmitted_published();
     for m in modules {
         match m {
             FatLtoInput::InMemory(mut m) => {

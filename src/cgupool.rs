@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use cranelift_codegen::isa::TargetIsa;
@@ -220,8 +221,6 @@ pub(crate) struct Finished {
 pub(crate) enum FactsMode {
     /// This compile does not merge facts at all.
     Skip,
-    /// Publish + immediately adopt (serial ordering).
-    Share,
     /// Publish only — the adopt half waits for the ordinal prefix.
     Publish(u32),
 }
@@ -277,15 +276,40 @@ enum RunOut {
     Published { job: Job },
 }
 
+/// Deferred output path registered by `WriteBackendMethods::codegen` when
+/// `optimize` returned without blocking on an unsubmitted prerequisite CGU.
+struct DeferredOut {
+    key: u32,
+    obj_path: Option<PathBuf>,
+    ir_path: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct Store {
     next_key: u32,
-    next_ord: u32,
+    /// Deterministic participant ordinal per CGU name (allocator shim = 0,
+    /// regular CGUs = 1..=N in `collect_and_partition_mono_items` order),
+    /// populated by `begin(tcx)` so parallel-frontend scheduling
+    /// (`compile_first_CGU_batch`) never changes `xfacts` ordinals or adoption.
+    ord_by_name: rustc_hash::FxHashMap<String, u32>,
+    /// Total regular CGUs in `collect_and_partition_mono_items`.
+    total_cgus: u32,
+    /// Participant ordinals that have called `submit` (or serial publish).
+    submitted: rustc_hash::FxHashSet<u32>,
     ready: VecDeque<Job>,
     /// Stage-B jobs keyed by participant ordinal, waiting on `needs`.
     parked: BTreeMap<u32, Job>,
     /// Participant ordinals that have published.
     published: rustc_hash::FxHashSet<u32>,
+    /// Outputs whose Stage-B completion was deferred until `join_codegen`.
+    deferred: Vec<DeferredOut>,
+    /// Serial mode (`!cgupool::enabled`): `finish_deferred` drains serially
+    /// in ascending `ord` order on the main thread (keeps `PLIRON_OPT_BISECT`
+    /// deterministic and spawns no worker threads).
+    serial_defer: bool,
+    /// Incremental compilation enabled (`-Cincremental`): avoid deferring
+    /// writes past `codegen` in case rustc copies `.o` to the cache early.
+    incr: bool,
     /// Symbol -> ords of CGUs that submitted a body for it. A stage-B's
     /// fact adoption only reads entries for its own bodiless decls, so
     /// it need only wait on those owners — the full prefix is a
@@ -337,7 +361,16 @@ fn acap() -> u32 {
 impl Store {
     fn admissible(&self, j: &Job) -> bool {
         let cap = acap();
-        if !(cap == 0 || self.hold || matches!(j.step, Step::B) || self.started < cap) {
+        // Exempt ordinals that a parked stage-B job waits on: under
+        // interleaved / parallel frontend submission higher ordinals can
+        // start stage A before lower ones arrive, so `started` is no longer
+        // guaranteed downward-closed.
+        if !(cap == 0
+            || self.hold
+            || matches!(j.step, Step::B)
+            || self.started < cap
+            || self.needed.contains(&j.ord))
+        {
             return false;
         }
         // `PLIRON_CGU_MEMCAP`: don't start a job whose predicted peak —
@@ -364,9 +397,49 @@ impl Store {
         self.ready.iter().any(|j| self.admissible(j))
     }
 
-    /// The first admissible job in queue order.
+    /// True if any parked stage-B job is waiting on a participant ordinal
+    /// that has not even been submitted by the frontend yet.
+    fn has_unsubmitted_wait(&self) -> bool {
+        self.parked
+            .values()
+            .any(|p| p.needs.iter().any(|&o| !self.submitted.contains(&o)))
+    }
+
+    /// Mark any CGU ordinal in `1..=total_cgus` that rustc never submitted
+    /// (e.g., skipped empty/reused CGU) as published so parked jobs release.
+    fn mark_unsubmitted_published(&mut self) {
+        for o in 1..=self.total_cgus {
+            if !self.submitted.contains(&o) {
+                self.published.insert(o);
+            }
+        }
+        release_parked(self);
+    }
+
+    /// Prefer any admissible `Step::B` (frees a `started` slot and drops a
+    /// Context immediately); otherwise pick the lowest-`ord` admissible job
+    /// to keep `started` as close to downward-closed as possible.
     fn pop_runnable(&mut self) -> Option<Job> {
-        let i = self.ready.iter().position(|j| self.admissible(j))?;
+        let mut best: Option<(usize, bool, u32)> = None;
+        for (i, j) in self.ready.iter().enumerate() {
+            if !self.admissible(j) {
+                continue;
+            }
+            let is_b = matches!(j.step, Step::B);
+            let better = match best {
+                None => true,
+                Some((_, best_b, best_ord)) => {
+                    (is_b && !best_b) || (is_b == best_b && j.ord < best_ord)
+                }
+            };
+            if better {
+                best = Some((i, is_b, j.ord));
+                if is_b {
+                    break;
+                }
+            }
+        }
+        let (i, _, _) = best?;
         let j = self.ready.remove(i)?;
         if !matches!(j.step, Step::B) {
             self.started += 1;
@@ -421,26 +494,101 @@ fn propagate_worker_panic(p: Box<dyn std::any::Any + Send>) -> ! {
 ///
 /// `nightly-2026-12-19` ships with `jobs.frontend = JobsMode::Parallel(N)`
 /// (`N > 1`) by default (`compile_first_CGU_batch`). `Store::cfg` holds the
-/// crate cfg under `STORE`, so `submit` is safe across parallel-frontend
-/// workers; disabling `cgupool` under `is_parallel()` would silently kill
-/// parallel CGU IR-opt/lowering, `ircompact`, `constmem`, and `PLIRON_XFACTS_ALL`
-/// on every default compile.
+/// crate cfg under `STORE`, and `Store::ord_by_name` pre-assigns each CGU's
+/// `xfacts` ordinal from `collect_and_partition_mono_items` in `begin(tcx)`,
+/// so parallel-frontend submission order cannot affect results.
 // r[impl par.pool.serial]
 pub(crate) fn enabled(_tcx: TyCtxt<'_>) -> bool {
     pass_enabled("PLIRON_CGUPAR") && pliron_cfg::bisect_limit().is_none()
 }
 
 /// Called once at the top of `codegen_crate`: captures the crate-level
-/// cfg, clears the facts table and any leftovers from a previous compile.
+/// cfg, pre-assigns deterministic CGU ordinals, and clears the facts table
+/// and any leftovers from a previous compile.
 // r[impl par.det.fresh]
 pub(crate) fn begin(tcx: TyCtxt<'_>) {
+    begin_inner(tcx, false);
+}
+
+/// Serial-mode counterpart to [`begin`]: populates deterministic `ord_by_name`
+/// without enabling worker threads.
+pub(crate) fn begin_serial(tcx: TyCtxt<'_>) {
+    begin_inner(tcx, true);
+}
+
+fn begin_inner(tcx: TyCtxt<'_>, serial_defer: bool) {
     let cfg = Arc::new(CrateCfg::new(tcx));
+    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let total_cgus = cgus.len() as u32;
+    let ord_by_name: rustc_hash::FxHashMap<String, u32> = cgus
+        .iter()
+        .enumerate()
+        .map(|(i, cgu)| (cgu.name().as_str().to_string(), (i as u32) + 1))
+        .collect();
     pliron_ir_opt::state::reset_facts();
     *store_lock() = Store {
-        hold: two_phase(tcx),
+        hold: !serial_defer && two_phase(tcx),
         cfg: Some(cfg),
+        ord_by_name,
+        total_cgus,
+        serial_defer,
+        incr: tcx.sess.opts.incremental.is_some(),
         ..Store::default()
     };
+}
+
+/// Look up the deterministic ordinal for `name` (allocator shim = 0).
+pub(crate) fn ord_of(name: &str) -> u32 {
+    store_lock().ord_by_name.get(name).copied().unwrap_or(0)
+}
+
+/// On the serial path (`!cgupool::enabled`), after `finish_pre` and
+/// `iropt_head(..., FactsMode::Publish(ord))`: mark `ord` published, and if
+/// every lower participant ordinal has already published return `Ok((ctx, st))`
+/// so the caller finishes inline. Otherwise park Stage B in `STORE` and return
+/// `Err(key)` so `join_codegen` drains it in ascending `ord` order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serial_publish_or_defer(
+    name: String,
+    ord: u32,
+    ctx: Context,
+    st: State,
+    module: Ptr<Operation>,
+    ir: String,
+    lto_ir: Option<Vec<u8>>,
+    iropt: std::time::Duration,
+) -> Result<(Context, State, String, Option<Vec<u8>>), u32> {
+    let mut g = store_lock();
+    g.submitted.insert(ord);
+    g.published.insert(ord);
+    let min_ord = if g.submitted.contains(&0) { 0 } else { 1 };
+    let all_lower_pub = (min_ord..ord).all(|k| g.published.contains(&k));
+    if all_lower_pub || g.incr {
+        return Ok((ctx, st, ir, lto_ir));
+    }
+    let cfg = g.cfg.clone().expect("cgupool::begin_serial must run first");
+    let key = g.next_key;
+    g.next_key += 1;
+    let needs: Vec<u32> = (min_ord..ord).collect();
+    g.parked.insert(
+        ord,
+        Job {
+            key,
+            ord,
+            name,
+            cfg,
+            parts: Parts { ctx, st, module },
+            step: Step::B,
+            ir,
+            lto_ir,
+            needs,
+            adopt_all: false,
+            iropt,
+            est_mib: 0,
+            share_repl: Vec::new(),
+        },
+    );
+    Err(key)
 }
 
 /// `PLIRON_XFACTS_ALL=1` and rustc chose thin-local LTO for this crate
@@ -509,13 +657,22 @@ pub(crate) fn submit(
         .clone()
         .expect("cgupool::begin must run before submit");
     let participates = cfg.optimize && cfg.xfacts;
+    let (ord, step) = if participates {
+        // Allocator shim runs synchronously before `compile_first_CGU_batch`
+        // and isn't in `codegen_units`, so it always gets ordinal 0.
+        let ord = g.ord_by_name.get(&name).copied().unwrap_or(0);
+        (ord, Step::A)
+    } else {
+        (u32::MAX, Step::Whole)
+    };
     // `PLIRON_CGU_INFLIGHT=N`: block the main thread while N CGUs are
     // submitted and unfinished. Lowering outruns the workers, so without a
     // cap every CGU's IR is resident at once: syn peaked at 2.4 GB in
     // parallel against 0.8 GB serial (LLVM 0.6 GB; rustc's coordinator
-    // throttles its own codegen the same way). Done jobs only need lower
-    // ordinals, all submitted already, so the cap can't deadlock. Not
-    // while holding for the two-phase barrier, which needs every CGU
+    // throttles its own codegen the same way). Under parallel frontend a
+    // higher-ordinal CGU may submit before a lower one; never block an
+    // ordinal that can unblock a parked/already-submitted higher ordinal.
+    // Not while holding for the two-phase barrier, which needs every CGU
     // published before any finishes.
     // `PLIRON_MTHELP=1`: the inflight cap otherwise turns the main thread's
     // implicit jobserver token into pure condvar idle. While capped, run one
@@ -526,7 +683,9 @@ pub(crate) fn submit(
     let mthelp = env_is("PLIRON_MTHELP", "1");
     loop {
         let cap = inflight_cap().min(memcap_cap());
-        if !(cap > 0 && !g.hold && g.inflight >= cap) {
+        let may_unblock = ord != u32::MAX
+            && (g.submitted.iter().any(|&o| o > ord) || g.has_unsubmitted_wait());
+        if !(cap > 0 && !g.hold && !may_unblock && g.inflight >= cap) {
             break;
         }
         if mthelp {
@@ -540,7 +699,9 @@ pub(crate) fn submit(
             // lock was down. If still capped and nothing is runnable, the only
             // useful thing left is the original condvar wait.
             let cap = inflight_cap().min(memcap_cap());
-            if !(cap > 0 && !g.hold && g.inflight >= cap) {
+            let may_unblock = ord != u32::MAX
+                && (g.submitted.iter().any(|&o| o > ord) || g.has_unsubmitted_wait());
+            if !(cap > 0 && !g.hold && !may_unblock && g.inflight >= cap) {
                 break;
             }
             if g.has_runnable() {
@@ -565,13 +726,9 @@ pub(crate) fn submit(
     };
     let key = g.next_key;
     g.next_key += 1;
-    let (ord, step) = if participates {
-        let ord = g.next_ord;
-        g.next_ord += 1;
-        (ord, Step::A)
-    } else {
-        (u32::MAX, Step::Whole)
-    };
+    if ord != u32::MAX {
+        g.submitted.insert(ord);
+    }
     pliron_cfg::mark(&format!("submit {name} ord={ord} key={key} ir={:?}", ctx.ir_stats()));
     if pliron_cfg::env_set("PLIRON_MEM_MARK") && key == 0 {
         use std::mem::size_of;
@@ -620,6 +777,7 @@ pub(crate) fn submit(
 enum ErrSink<'a> {
     Worker(&'a SharedEmitter),
     Main(&'a Session),
+    Collect(&'a Mutex<Vec<String>>),
 }
 
 impl ErrSink<'_> {
@@ -628,6 +786,9 @@ impl ErrSink<'_> {
             ErrSink::Worker(emitter) => emit_err(emitter, msg),
             ErrSink::Main(sess) => {
                 sess.dcx().err(msg);
+            }
+            ErrSink::Collect(out) => {
+                out.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
             }
         }
     }
@@ -675,7 +836,9 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
             // queried sym is an owner, so merged `copies` counts and
             // `proven` checks for queried syms are unchanged; ords
             // contributing no queried sym merge nothing an adopt reads.
-            job.needs = if pass_enabled("PLIRON_XNEED") {
+            let prefix_submitted = (1..job.ord).all(|k| g.submitted.contains(&k));
+            let min_ord = if g.submitted.contains(&0) { 0 } else { 1 };
+            job.needs = if prefix_submitted && pass_enabled("PLIRON_XNEED") {
                 let mut v = Vec::new();
                 for (sym, f) in job.parts.st.funcs.iter() {
                     if pliron_ir_opt::has_body(&job.parts.ctx, f.op) {
@@ -689,7 +852,7 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
                 v.dedup();
                 v
             } else {
-                (0..job.ord).collect()
+                (min_ord..job.ord).collect()
             };
             if covered(&g.published, &job.needs) {
                 g.ready.push_back(job);
@@ -867,6 +1030,200 @@ pub(crate) fn run_until(key: u32, prof: &SelfProfilerRef, emitter: &SharedEmitte
         }
     };
     out
+}
+
+/// Same as [`run_until`], except when nothing is runnable and a parked job
+/// waits on an unsubmitted CGU it returns `None` immediately instead of
+/// holding the caller's cargo jobserver token inside `cv_wait` (which would
+/// starve rustc's frontend from submitting the missing CGU). The caller
+/// leaves `module.pending = Some(key)`; `codegen` registers the output paths
+/// and `join_codegen` finishes the deferred Stage-B jobs once all CGUs exist.
+pub(crate) fn run_until_or_defer(
+    key: u32,
+    prof: &SelfProfilerRef,
+    emitter: &SharedEmitter,
+) -> Option<Finished> {
+    let sprof = prof.clone();
+    let sem = emitter.clone();
+    lower::set_cgu_steal(Some(std::rc::Rc::new(move || {
+        step_once(&sprof, &sem)
+    })));
+    let mut g = store_lock();
+    loop {
+        if let Some(r) = g.done.remove(&key) {
+            lower::set_cgu_steal(None);
+            return Some(match r {
+                Ok(f) => f,
+                Err(p) => {
+                    drop(g);
+                    propagate_worker_panic(p)
+                }
+            });
+        }
+        drop(g);
+        if step_once(prof, emitter)
+            || (pass_enabled("PLIRON_CGUSTEAL")
+                && pliron_clif_lower::lower::steal_fnjob())
+        {
+            g = store_lock();
+            continue;
+        }
+        g = store_lock();
+        if !g.done.contains_key(&key) && !g.has_runnable() {
+            if !g.incr && g.has_unsubmitted_wait() {
+                lower::set_cgu_steal(None);
+                return None;
+            }
+            g = cv_wait(g);
+        }
+    }
+}
+
+/// Called from `WriteBackendMethods::codegen` for a module left `pending`:
+/// returns `Some(fin)` if a worker completed it in the meantime, otherwise
+/// records its output paths for [`finish_deferred`] and returns `None`.
+pub(crate) fn take_done_or_defer(
+    key: u32,
+    obj_path: Option<PathBuf>,
+    ir_path: Option<PathBuf>,
+) -> Option<Finished> {
+    let mut g = store_lock();
+    if let Some(r) = g.done.remove(&key) {
+        return Some(match r {
+            Ok(f) => f,
+            Err(p) => {
+                drop(g);
+                propagate_worker_panic(p)
+            }
+        });
+    }
+    g.deferred.push(DeferredOut {
+        key,
+        obj_path,
+        ir_path,
+    });
+    None
+}
+
+/// Mark any unsubmitted CGU ordinals as published (called before draining
+/// deferred jobs or fat-LTO pending jobs).
+pub(crate) fn mark_unsubmitted_published() {
+    store_lock().mark_unsubmitted_published();
+}
+
+/// Called from `CodegenBackend::join_codegen` after rustc's coordinator has
+/// exited (all CGUs submitted, no jobserver tokens held). Drains every
+/// remaining Stage-B job and writes the registered deferred output files.
+pub(crate) fn finish_deferred(sess: &Session) {
+    let (serial, deferred) = {
+        let mut g = store_lock();
+        if g.deferred.is_empty() {
+            return;
+        }
+        g.mark_unsubmitted_published();
+        (g.serial_defer, std::mem::take(&mut g.deferred))
+    };
+    let prof = &sess.prof;
+    if serial {
+        // Strict ascending `ord` order on the main thread (keeps bisect deterministic).
+        loop {
+            let job = {
+                let mut g = store_lock();
+                let Some(pos) = g
+                    .ready
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, j)| j.ord)
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                g.ready.remove(pos).unwrap()
+            };
+            let jkey = job.key;
+            let jord = job.ord;
+            let r = catch_unwind(AssertUnwindSafe(|| run_job(job, prof)));
+            let mut post_err = None;
+            {
+                let mut g = store_lock();
+                match r {
+                    Ok(RunOut::Done { key, out }) => {
+                        g.done.insert(key, Ok(out));
+                    }
+                    Ok(RunOut::Published { .. }) => {
+                        unreachable!("serial deferred job must be Step::B");
+                    }
+                    Err(p) => {
+                        let p = match p.downcast::<HostFatal>() {
+                            Ok(hf) => {
+                                post_err = Some(hf.0);
+                                Box::new(FatalErrorMarker) as Box<dyn std::any::Any + Send>
+                            }
+                            Err(p) => p,
+                        };
+                        g.done.insert(jkey, Err(p));
+                        if jord != u32::MAX {
+                            g.published.insert(jord);
+                            release_parked(&mut g);
+                        }
+                    }
+                }
+            }
+            if let Some(msg) = post_err {
+                sess.dcx().err(msg);
+            }
+        }
+    } else {
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .min(deferred.len());
+        let errs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let drain = || {
+            pliron_cfg::jearena::bind_thread();
+            loop {
+                if step_once_impl(prof, ErrSink::Collect(&errs)) {
+                    continue;
+                }
+                let g = store_lock();
+                if g.ready.is_empty() && g.parked.is_empty() && g.inflight == 0 {
+                    break;
+                }
+                if !g.has_runnable() {
+                    drop(cv_wait(g));
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..n {
+                s.spawn(drain);
+            }
+            drain();
+        });
+        for msg in errs.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            sess.dcx().err(msg);
+        }
+    }
+    let mut g = store_lock();
+    for d in deferred {
+        let Some(r) = g.done.remove(&d.key) else {
+            continue;
+        };
+        match r {
+            Ok(fin) => {
+                if let Some(p) = d.obj_path {
+                    std::fs::write(&p, &fin.obj).expect("write object");
+                }
+                if let Some(p) = d.ir_path {
+                    std::fs::write(&p, &fin.ir).expect("write ir");
+                }
+            }
+            Err(p) => {
+                drop(g);
+                propagate_worker_panic(p);
+            }
+        }
+    }
 }
 
 /// Every ordinal in `needs` has published.
@@ -1880,9 +2237,6 @@ pub(crate) fn iropt_head(
     // nowrite + willreturn, and lowering, which reads all five.
     if cfg.xfacts {
         match facts {
-            FactsMode::Share => {
-                pt!(prof, cgu, "xfacts", st.share_facts(ctx));
-            }
             FactsMode::Publish(ord) => {
                 pt!(prof, cgu, "xfacts", st.facts_publish(ctx, ord));
             }

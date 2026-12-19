@@ -31,7 +31,7 @@ import argparse, heapq, json, math, os, re, resource, shutil, subprocess, sys, t
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "headstart")
-TOOLCHAIN = "nightly-2026-10-22"
+TOOLCHAIN = "nightly-2026-12-19"
 # The headstart revision this was written against (2026-10-20), and the
 # rust-lang/rust commit its patches are made for.
 HS_URL = "https://github.com/PowderworksCode/headstart"

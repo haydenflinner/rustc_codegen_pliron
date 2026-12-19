@@ -114,7 +114,7 @@ folded it (`k_fib`, `k_eqbug` and hmget's loop ran with no barrier);
 
 ## Build
 
-Pinned toolchain `nightly-2026-10-22` (`rust-toolchain.toml`; needs
+Pinned toolchain `nightly-2026-12-19` (`rust-toolchain.toml`; needs
 `rustc-dev`, `rust-src`, `llvm-tools-preview`).
 
 - `cargo build` → `target/debug/librustc_codegen_pliron.{dylib,so}`,

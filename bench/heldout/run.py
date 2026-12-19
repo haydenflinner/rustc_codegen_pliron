@@ -60,7 +60,7 @@ if not os.path.isdir(SG) and "SIGHTGLASS_BENCHMARKS" not in os.environ:
             break
 OUT = os.path.join(ROOT, "target", "heldout")
 SHIM = os.path.join(ROOT, "bench", "heldout", "sightglass-api")
-TOOLCHAIN = "nightly-2026-10-22"
+TOOLCHAIN = "nightly-2026-12-19"
 DYLIB = {"darwin": "librustc_codegen_pliron.dylib", "win32": "rustc_codegen_pliron.dll"}.get(
     sys.platform, "librustc_codegen_pliron.so")
 
