@@ -43,7 +43,7 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-19**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `6806f92c` (`parity.py` fresh full-board run on
+nightly-2026-10-22, backend `19689078` (`parity.py` fresh full-board run on
 **`ctime-v2`** 8 inputs + native 19 kernels + wasm 16 kernels + `stack`;
 `COR` carried from the 2026-12-08 20/20 `crates.py` run). Note: `parity.py`'s
 wasm run uses single-layout `bench/wasm/run.sh` (no `--perturb`); `PLIRON_LUTCORR`
@@ -51,19 +51,19 @@ wasm run uses single-layout `bench/wasm/run.sh` (no `--perturb`); `PLIRON_LUTCOR
 `history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`).
 
 **Overall 100** (`99.65` on `ctime-v2` incl. carried `COR 100`; `parity.py`
-without `COR`: `99`; prior `ctime-v1` Round 9 `ea8282cd`: 101, Round 5: 100,
-2026-12-08: 98, 2026-12-08 pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97,
-2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
+without `COR`: `100`; Round 15 `6806f92c`: `100` / `99` no-COR; prior `ctime-v1`
+Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-12-08 pre-repart: 97,
+2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **107** | **97** | **87** | **90** | **102** | **100** |
+| **106** | **99** | **87** | **90** | **102** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.913 | 107 | native 0.897 · wasm 0.930 (`6806f92c`, single-layout wasm) |
-| CMP compile time | 15 | 1.039 | 97 | 8 inputs, `ctime-v2` (`6806f92c`; `v1` geomean **`0.991`**; kernels 1.153x, kernels-wasm 0.847x, regex-syntax 1.077x, regex-wasm 0.847x, syn 1.076x, aho-corasick 1.048x, regex-automata 1.316x, gimli 1.024x) |
-| MEM compile memory | 10 | 1.194 | 87 | peak RSS, 8 inputs, `ctime-v2` (`6806f92c`; `v1` geomean **`1.170`**; kernels 1.209x, kernels-wasm 1.171x, regex-syntax 1.267x, regex-wasm 1.184x, syn 1.034x, aho-corasick 1.315x, regex-automata 1.391x, gimli 1.031x) |
+| SPD runtime speed | 30 | 0.916 | 106 | native 0.901 · wasm 0.930 (`19689078`, single-layout wasm) |
+| CMP compile time | 15 | 1.015 | 99 | 8 inputs, `ctime-v2` (`19689078`; `v1` geomean **`0.964`**; kernels 1.081x, kernels-wasm 0.833x, **regex-syntax 0.992x**, regex-wasm 0.856x, syn 1.092x, aho-corasick 1.009x, regex-automata 1.361x, **gimli 0.981x**) |
+| MEM compile memory | 10 | 1.199 | 87 | peak RSS, 8 inputs, `ctime-v2` (`19689078`; `v1` geomean **`1.181`**; kernels 1.188x, kernels-wasm 1.186x, regex-syntax 1.310x, regex-wasm 1.217x, syn 1.023x, aho-corasick 1.317x, regex-automata 1.370x, gimli 1.028x) |
 | SIZ code size | 10 | 1.148 | 90 | machine code, 8 inputs, `ctime-v2` (`1.149`; `v1` **`1.125`**) + wasm module `1.139` (`wasmbench.wasm` 110,958 vs 97,403 B; kernels 1.285x, kernels-wasm 1.196x, regex-syntax 1.236x, regex-wasm 1.162x, syn 0.815x, aho-corasick 1.291x, regex-automata 1.454x, **gimli 0.901x**) |
 | STK stack frames | 15 | 0.975 | 102 | regex-syntax, 339 shared fns (`48,096` B vs LLVM `49,312` B) |
 | COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (carried from 2026-12-08 run on macOS and `big-vps`) |
@@ -160,6 +160,14 @@ Round 17 (`history/2026-12-19-round17-ranges-rc-jumpthread-cgu-skew.md`, 8/8 `ct
   of backend `pipe+comp` CPU time (`~90-96%` is our own passes).
 - **`regex-automata` `cgu.01` skew attributed**: rustc assigns `35.5-41.2k` raw ops to `cgu.01/02/03` vs
   `2.2-2.7k` to `cgu.05/12` (`15-19x`), and `cgu.01` runs `1.91x/op` vs `cgu.03` (`find_fwd`, `cache_next_state`, `PikeVM`).
+Round 18 (`history/2026-12-19-round18-dse-proots-loadfwd-parity.md`, `19689078`, 8/8 `ctime-v2` SHA256 byte-identical, gate 159/159 green):
+- **Byte-identical `dse`/`proots`/`loadfwd` speedups**: `dse::Demands::union` single `entry(r)` + linear
+  sorted merge (`regex-automata` `dse -30.6%`, `dse3 -33.2%`), `proots::facts_cfg` `SecondaryMap` +
+  `last_inst(b)` (`licm -24.2%`, `licm3 -14.8%`, `loadfwd2 -15.9%`), and `loadfwd::isolated_escapes_x`
+  `SecondaryMap` + `int>=32b` skip (`loadfwd -8.9%`, `loadfwd2 -9.3%`, `syn dse3 -16.4%`). Cross-pass
+  `CFG`/`DT`/`LA` recomputation is only `7.0%` of `*pipeline*` (`2.6%` of total) across 18+ callers.
+- **Fresh `parity.py` checkpoint (`19689078`, `ctime-v2`)**: **`CMP 1.015 (99, v1 0.964)`**, `SPD 0.916 (106)`,
+  `MEM 1.199 (87)`, `SIZ 1.148 (90)`, `STK 0.975 (102)`, Overall **`100`**.
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
