@@ -13627,6 +13627,319 @@ pub fn memcall(func: &mut Function) -> usize {
     done
 }
 
+/// Distribute `ishl(iadd(x, C), K)` (including nested `ishl(iadd(ishl(a + C, J), b), K)`
+/// factored by Cranelift's `shifts.isle:321`) out of load/store address
+/// expressions so accesses sharing `(base, terms)` share one pointer and fold
+/// the constant byte delta into the memory displacement (`PLIRON_ADDRDIST=1`,
+/// opt-in).
+///
+/// Exact in modular 2's-complement arithmetic:
+/// `(((a + C) << J) + (b << L)) << K + off ≡ (a << (J + K)) + (b << (L + K)) + ((C << (J + K)) + off)`.
+/// Also canonicalizes `iadd(y, y) << K` to `(y, K + 1)` so an already-computed
+/// `ishl(y, K + 1)` in the same block is reused.
+/// Only rewrites groups of >= 2 memory ops in the same block where every
+/// resulting displacement fits `i32` (and `amode_off_fits` off x64).
+pub fn addrdist(func: &mut Function, target: &pliron_cfg::target::Target) -> usize {
+    use smallvec::SmallVec;
+    let pt = crate::target::ptr_type(target);
+    let ptr_bits = pt.bits();
+    if ptr_bits != 64 && ptr_bits != 32 {
+        return 0;
+    }
+    let is_x64 = target.is_x64();
+    let wrap_add = |a: i64, b: i64| -> i64 {
+        if ptr_bits == 64 {
+            a.wrapping_add(b)
+        } else {
+            ((a as i32).wrapping_add(b as i32)) as i64
+        }
+    };
+    let wrap_shl = |c: i64, sh: u32| -> i64 {
+        if ptr_bits == 64 {
+            c.wrapping_shl(sh)
+        } else {
+            ((c as i32).wrapping_shl(sh)) as i64
+        }
+    };
+    // Collect up to 2 linear terms `(val, total_shift)` + byte `delta` from `v << sh`.
+    fn collect_linear(
+        func: &Function,
+        pt: Type,
+        ptr_bits: u32,
+        v: Value,
+        sh: u32,
+        depth: u8,
+        terms: &mut SmallVec<[(Value, u32); 2]>,
+        delta: &mut i64,
+        wrap_add: &dyn Fn(i64, i64) -> i64,
+        wrap_shl: &dyn Fn(i64, u32) -> i64,
+    ) -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        if depth > 0 && func.dfg.value_type(v) == pt {
+            if let ValueDef::Result(inst, _) = func.dfg.value_def(v) {
+                match func.dfg.insts[inst] {
+                    InstructionData::Binary {
+                        opcode: Opcode::Ishl,
+                        args,
+                    } => {
+                        if let Some(k) = iconst(func, args[1])
+                            && k > 0
+                            && sh + (k as u32) < ptr_bits
+                        {
+                            return collect_linear(
+                                func,
+                                pt,
+                                ptr_bits,
+                                args[0],
+                                sh + k as u32,
+                                depth - 1,
+                                terms,
+                                delta,
+                                wrap_add,
+                                wrap_shl,
+                            );
+                        }
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args,
+                    } => {
+                        if let Some(c) = iconst(func, args[1]) {
+                            *delta = wrap_add(*delta, wrap_shl(c, sh));
+                            return collect_linear(
+                                func, pt, ptr_bits, args[0], sh, depth - 1, terms, delta,
+                                wrap_add, wrap_shl,
+                            );
+                        }
+                        if let Some(c) = iconst(func, args[0]) {
+                            *delta = wrap_add(*delta, wrap_shl(c, sh));
+                            return collect_linear(
+                                func, pt, ptr_bits, args[1], sh, depth - 1, terms, delta,
+                                wrap_add, wrap_shl,
+                            );
+                        }
+                        let a0 = func.dfg.resolve_aliases(args[0]);
+                        let a1 = func.dfg.resolve_aliases(args[1]);
+                        if a0 == a1 && sh + 1 < ptr_bits {
+                            return collect_linear(
+                                func, pt, ptr_bits, a0, sh + 1, depth - 1, terms, delta,
+                                wrap_add, wrap_shl,
+                            );
+                        }
+                        // Distribute shift across a 2-term sum only if we have room
+                        // and at least one branch simplifies further (shift or const).
+                        if sh > 0 && terms.is_empty() {
+                            let mut t_try = SmallVec::<[(Value, u32); 2]>::new();
+                            let mut d_try = *delta;
+                            if collect_linear(
+                                func, pt, ptr_bits, a0, sh, depth - 1, &mut t_try, &mut d_try,
+                                wrap_add, wrap_shl,
+                            ) && collect_linear(
+                                func, pt, ptr_bits, a1, sh, depth - 1, &mut t_try, &mut d_try,
+                                wrap_add, wrap_shl,
+                            ) && t_try.len() == 2
+                                && (d_try != *delta || t_try.iter().any(|&(_, tk)| tk > sh))
+                            {
+                                *terms = t_try;
+                                *delta = d_try;
+                                return true;
+                            }
+                        }
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Isub,
+                        args,
+                    } => {
+                        if let Some(c) = iconst(func, args[1]) {
+                            *delta = wrap_add(*delta, wrap_shl(c.wrapping_neg(), sh));
+                            return collect_linear(
+                                func, pt, ptr_bits, args[0], sh, depth - 1, terms, delta,
+                                wrap_add, wrap_shl,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if sh == 0 || terms.len() >= 2 {
+            return false;
+        }
+        terms.push((v, sh));
+        true
+    }
+
+    let match_shift = |func: &Function, v: Value| -> Option<(SmallVec<[(Value, u32); 2]>, i64)> {
+        let v = func.dfg.resolve_aliases(v);
+        let ValueDef::Result(inst, _) = func.dfg.value_def(v) else {
+            return None;
+        };
+        let (idx_v, k) = match func.dfg.insts[inst] {
+            InstructionData::Binary {
+                opcode: Opcode::Ishl,
+                args,
+            } => (
+                func.dfg.resolve_aliases(args[0]),
+                iconst(func, args[1])?,
+            ),
+            _ => return None,
+        };
+        if k <= 0 || k as u32 >= ptr_bits || func.dfg.value_type(idx_v) != pt {
+            return None;
+        }
+        let mut terms = SmallVec::<[(Value, u32); 2]>::new();
+        let mut delta = 0i64;
+        if !collect_linear(
+            func,
+            pt,
+            ptr_bits,
+            idx_v,
+            k as u32,
+            4,
+            &mut terms,
+            &mut delta,
+            &wrap_add,
+            &wrap_shl,
+        ) || terms.is_empty()
+        {
+            return None;
+        }
+        // Canonical order so `(a<<8) + (b<<5)` and `(b<<5) + (a<<8)` group together.
+        if terms.len() == 2 && terms[1] < terms[0] {
+            terms.swap(0, 1);
+        }
+        Some((terms, delta))
+    };
+
+    type Key = (Value, SmallVec<[(Value, u32); 2]>);
+    let mut total_rw = 0usize;
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    for b in blocks {
+        let mut shls: FxHashMap<(Value, u32), (usize, Value)> = FxHashMap::default();
+        let mut groups: FxHashMap<Key, Vec<(usize, Inst, i32)>> = FxHashMap::default();
+        let mut idx = 0usize;
+        for inst in func.layout.block_insts(b) {
+            match func.dfg.insts[inst] {
+                InstructionData::Binary {
+                    opcode: Opcode::Ishl,
+                    args,
+                } => {
+                    if let Some(k) = iconst(func, args[1])
+                        && k > 0
+                        && (k as u32) < ptr_bits
+                    {
+                        let r = func.dfg.first_result(inst);
+                        if func.dfg.value_type(r) == pt {
+                            shls.entry((func.dfg.resolve_aliases(args[0]), k as u32))
+                                .or_insert((idx, r));
+                        }
+                    }
+                }
+                InstructionData::Load { arg, offset, .. } => {
+                    let mem_ty = func.dfg.value_type(func.dfg.first_result(inst));
+                    let a = func.dfg.resolve_aliases(arg);
+                    if let ValueDef::Result(ai, _) = func.dfg.value_def(a)
+                        && let InstructionData::Binary {
+                            opcode: Opcode::Iadd,
+                            args,
+                        } = func.dfg.insts[ai]
+                    {
+                        let off = i64::from(offset);
+                        for (bi, si) in [(0, 1), (1, 0)] {
+                            let base = func.dfg.resolve_aliases(args[bi]);
+                            if func.dfg.value_type(base) != pt {
+                                continue;
+                            }
+                            if let Some((terms, delta)) = match_shift(func, args[si]) {
+                                let disp = wrap_add(off, delta);
+                                if i32::try_from(disp).is_ok()
+                                    && (is_x64 || amode_off_fits(mem_ty, disp))
+                                {
+                                    groups
+                                        .entry((base, terms))
+                                        .or_default()
+                                        .push((idx, inst, disp as i32));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                InstructionData::Store { args, offset, .. } => {
+                    let mem_ty = func.dfg.value_type(args[0]);
+                    let a = func.dfg.resolve_aliases(args[1]);
+                    if let ValueDef::Result(ai, _) = func.dfg.value_def(a)
+                        && let InstructionData::Binary {
+                            opcode: Opcode::Iadd,
+                            args: add_args,
+                        } = func.dfg.insts[ai]
+                    {
+                        let off = i64::from(offset);
+                        for (bi, si) in [(0, 1), (1, 0)] {
+                            let base = func.dfg.resolve_aliases(add_args[bi]);
+                            if func.dfg.value_type(base) != pt {
+                                continue;
+                            }
+                            if let Some((terms, delta)) = match_shift(func, add_args[si]) {
+                                let disp = wrap_add(off, delta);
+                                if i32::try_from(disp).is_ok()
+                                    && (is_x64 || amode_off_fits(mem_ty, disp))
+                                {
+                                    groups
+                                        .entry((base, terms))
+                                        .or_default()
+                                        .push((idx, inst, disp as i32));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        // Sort winning groups by first-use position for determinism.
+        let mut winners: Vec<(Key, Vec<(usize, Inst, i32)>)> = groups
+            .into_iter()
+            .filter(|(_, uses)| uses.len() >= 2 && uses.iter().any(|&(.., d)| d != 0))
+            .collect();
+        winners.sort_by_key(|(_, uses)| uses[0].0);
+        for ((base, terms), uses) in winners {
+            let first_idx = uses[0].0;
+            let first_inst = uses[0].1;
+            let mut shared = base;
+            for (x, k) in terms {
+                let sx = match shls.get(&(x, k)) {
+                    Some(&(si, sv)) if si < first_idx => sv,
+                    _ => {
+                        let mut pos = FuncCursor::new(func).at_inst(first_inst);
+                        let kc = pos.ins().iconst(pt, k as i64);
+                        pos.ins().ishl(x, kc)
+                    }
+                };
+                let mut pos = FuncCursor::new(func).at_inst(first_inst);
+                shared = pos.ins().iadd(shared, sx);
+            }
+            for &(_, inst, disp) in &uses {
+                match &mut func.dfg.insts[inst] {
+                    InstructionData::Load { arg, offset, .. } => {
+                        *arg = shared;
+                        *offset = disp.into();
+                    }
+                    InstructionData::Store { args, offset, .. } => {
+                        args[1] = shared;
+                        *offset = disp.into();
+                    }
+                    _ => unreachable!(),
+                }
+                total_rw += 1;
+            }
+        }
+    }
+    total_rw
+}
+
 #[cfg(test)]
 mod tests {
     /// `emit_key` reduces a key's constant to the width of the `iconst` it

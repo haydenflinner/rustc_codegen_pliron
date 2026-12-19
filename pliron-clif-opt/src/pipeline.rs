@@ -4044,6 +4044,17 @@ fn s_ivsr(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_addrdist(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::clifpeep::addrdist(&mut p.clctx.func, &p.target);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("addrdist");
+        }
+    }
+    k
+}
+
 fn s_lsr(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = lsr::run(&mut p.clctx.func, an);
     if k > 0 && p.dump {
@@ -6949,6 +6960,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `base + i * S` (S not a power of two) carried as a pointer IV:
         // brotli's 20-byte `nodes[i + 1]` per position. Opt-in.
         step("ivsr", "", Gate::OptIn("PLIRON_IVSR"), s_ivsr).needs(shape::LOOPS),
+        // Distribute `ishl(iadd(x, C), K)` out of load/store addresses so
+        // accesses sharing `(base, x, K)` share one `base + (x << K)` pointer
+        // and fold `C << K` into the memory displacement. Opt-in: `PLIRON_ADDRDIST=1`.
+        step("addrdist", "addrdist", Gate::OptIn("PLIRON_ADDRDIST"), s_addrdist),
         // Late trees: egraph2/rebase/lsr re-associate bor chains and
         // normalize loads after the first ldmerge (Min4's stack-copy
         // compare loop is built there).
