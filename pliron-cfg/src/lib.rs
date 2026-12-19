@@ -326,6 +326,27 @@ pub const DEFAULT_ON: &[&str] = &[
     // regression is fixed by low-half extraction elision plus copy joining.
     // `PLIRON_AVX2_YMM=0` keeps the legacy 128-bit legalization.
     "PLIRON_AVX2_YMM",
+    // 2026-12-19: keep native f32/f64 simd_fma/relaxed_fma as vector llvm.fma
+    // (wasm stays scalar: pliron-wasm P::Fma is scalar-only). Closes aarch64
+    // fft_f64 1.829x -> 1.368x (0.996x with VecFmulElem + IVSR_INV) and
+    // x86-64 fft_f64 vfmadd*sd -> vfmadd*pd (3.30x -> 2.64x with
+    // PLIRON_VSHUF256_SPLIT). `PLIRON_VEC_FMA=0` opts out.
+    "PLIRON_VEC_FMA",
+    // 2026-12-19: lower 256-bit pliron.vshuffle.* directly on 128-bit halves
+    // (and coalesce memory fallback loads/stores to I8X16/I64/I32/I16) instead
+    // of 32 single-byte stack copies. x86-64 fft_f64: 1234.01 -> 141.75 ms
+    // (28.74x -> 3.30x LLVM; movzbl/movb 7680/7680 -> 0/0 across the 3 hot
+    // rustfft routines). `PLIRON_VSHUF256_SPLIT=0` opts out.
+    "PLIRON_VSHUF256_SPLIT",
+    // 2026-12-19: AVX1-only 256-bit ymm lowering for f64x4/f32x8 (plus
+    // ABI-local per_fn_wide_avx with st.leaf_memo invalidation so baseline
+    // functions like Iterator::collect::<Box<[__m256d]>> don't poison
+    // #[target_feature(enable = "avx", "fma")] routines). x86-64 fft_f64:
+    // 113.23 -> 75.56 ms median / 50.69 ms min (2.64x -> 1.76x / 1.30x quiet);
+    // Butterfly512Avx64 row_butterflies 17661 -> 580 insns (LLVM 984),
+    // column_butterflies_and_transpose 5152 -> 499 insns (LLVM 364), zero
+    // AVX2-only encodings. `PLIRON_AVX1_YMM=0` opts out.
+    "PLIRON_AVX1_YMM",
     // 2026-12-12: rotate each natural loop once. After the exit-test header
     // rotates, its first body block becomes the new header; rotating that
     // block too cascaded down the body and copied the whole first iteration
