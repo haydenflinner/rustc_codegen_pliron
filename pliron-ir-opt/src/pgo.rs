@@ -15,7 +15,9 @@ use std::hash::Hasher;
 
 use cranelift_module::Linkage;
 use pliron::basic_block::BasicBlock;
-use pliron::builtin::op_interfaces::SingleBlockRegionInterface;
+use pliron::builtin::op_interfaces::{CallOpCallable, SingleBlockRegionInterface};
+use pliron::location::Located;
+use pliron_llvm::op_interfaces::CastOpInterface;
 use pliron::builtin::ops::ModuleOp;
 use pliron::builtin::types::{IntegerType, Signedness};
 use pliron::context::{Context, Ptr};
@@ -49,6 +51,138 @@ pub const MAGIC2: u64 = u64::from_le_bytes(*b"PLPROF02");
 /// Magic of the `.prof` trailer holding the indirect-call sites. Readers
 /// that stop after the function records never see it.
 pub const ICALL_MAGIC: u64 = u64::from_le_bytes(*b"PLICALL2");
+/// Opt-in (`PLIRON_PGO_MEMOP=1`) runtime-size memory-intrinsic profiling hook
+/// and optional `.prof` trailer magic (`PLMEM01\0`).
+pub const MEMOP_SYM: &str = "__pliron_prof_memop";
+pub const MEMOP_MAGIC: u64 = u64::from_le_bytes(*b"PLMEM01\0");
+pub const MEMHDR_MAGIC: u64 = u64::from_le_bytes(*b"PLMHDR01");
+pub const MEMOP_SLOTS: usize = 4;
+
+pub fn memop_on() -> bool {
+    crate::env_is("PLIRON_PGO_MEMOP", "1")
+}
+
+/// One runtime-size `memcpy`/`memmove`/`memset` site's exact length histogram.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemopSite {
+    pub other: u64,
+    pub sizes: Vec<(u64, u64)>,
+}
+
+impl MemopSite {
+    pub fn merge(&mut self, o: &MemopSite) {
+        self.other += o.other;
+        for &(sz, c) in &o.sizes {
+            if c == 0 {
+                continue;
+            }
+            if let Some(x) = self.sizes.iter_mut().find(|x| x.0 == sz) {
+                x.1 += c;
+            } else {
+                self.sizes.push((sz, c));
+            }
+        }
+    }
+
+    /// Returns `(exact_size, share_pct)` when the hottest exact size meets
+    /// both `min_count` executions and `min_pct` integer percentage share.
+    pub fn dominant(&self, min_count: u64, min_pct: u64) -> Option<(u64, u64)> {
+        let total: u64 = self.other + self.sizes.iter().map(|&(_, c)| c).sum::<u64>();
+        if total == 0 || total < min_count {
+            return None;
+        }
+        let &(sz, c) = self.sizes.iter().max_by_key(|&&(_, c)| c)?;
+        let pct = c.saturating_mul(100) / total;
+        (c >= min_count && pct >= min_pct).then_some((sz, pct))
+    }
+}
+
+/// Non-volatile runtime-size `llvm.memcpy`/`llvm.memmove`/`llvm.memset` calls
+/// in `bs`, in layout order, with their length operand.
+pub fn memop_sites(
+    ctx: &Context,
+    st: &State,
+    bs: &[Ptr<BasicBlock>],
+) -> Vec<(Ptr<Operation>, Value)> {
+    let mut out = Vec::new();
+    for b in bs {
+        for op in b.deref(ctx).iter(ctx) {
+            if st.volatile.contains(op) {
+                continue;
+            }
+            let Some(nm) = st.intrinsics.get(op) else {
+                continue;
+            };
+            if !matches!(nm.as_str(), "llvm.memcpy" | "llvm.memmove" | "llvm.memset") {
+                continue;
+            }
+            let op_ref = op.deref(ctx);
+            if op_ref.get_num_operands() < 3 {
+                continue;
+            }
+            let len = op_ref.get_operand(ctx, 2);
+            if st.consts.get(len).is_some() {
+                continue;
+            }
+            out.push((op, len));
+        }
+    }
+    out
+}
+
+/// Emit `__pliron_prof_memop(site, len as u64)` immediately before `op`.
+pub(crate) fn record_memop(
+    ctx: &mut Context,
+    st: &mut State,
+    op: Ptr<Operation>,
+    site: Value,
+    len: Value,
+) {
+    let i64t: TypeHandle = IntegerType::get(ctx, 64, Signedness::Signless).into();
+    let ptr_t: TypeHandle = PointerType::get(ctx, 0).into();
+    let void_t: TypeHandle = pliron_llvm::types::VoidType::get(ctx).into();
+    let len_ty = len.get_type(ctx);
+    let len64 = if len_ty == i64t {
+        len
+    } else {
+        let z = pliron_llvm::ops::ZExtOp::new(ctx, len, i64t).get_operation();
+        let loc = op.deref(ctx).loc();
+        z.deref_mut(ctx).set_loc(loc);
+        z.insert_before(ctx, op);
+        z.deref(ctx).get_result(ctx, 0)
+    };
+    let fty = pliron_llvm::types::FuncType::get(ctx, void_t, vec![ptr_t, i64t], false);
+    let id = ident(st, MEMOP_SYM);
+    let c = pliron_llvm::ops::CallOp::new(
+        ctx,
+        CallOpCallable::Direct(id),
+        fty,
+        vec![site, len64],
+    )
+    .get_operation();
+    let loc = op.deref(ctx).loc();
+    c.deref_mut(ctx).set_loc(loc);
+    c.insert_before(ctx, op);
+    st.calls.insert(
+        c,
+        crate::state::CallInfo {
+            fn_ty: fty.into(),
+            exts: crate::state::Exts::default(),
+            foreign: false,
+            cc: None,
+            tail: false,
+            nocap: None,
+            sret_nocap: false,
+            arg_extent: None,
+            arg_noalias: None,
+            arg_byval_ro: None,
+            arg_ro: None,
+            bb: false,
+            callee: Some(MEMOP_SYM.to_string()),
+            noret: false,
+        },
+    );
+}
 /// Target slots per indirect-call site; a site is `SLOTS` x `(address,
 /// count)` plus one count for everything else.
 pub const SLOTS: usize = 4;
@@ -133,6 +267,8 @@ pub struct ProfFn {
     pub edges: Vec<(u16, u16, u64)>,
     /// Indirect-call sites in `devirt::sites` order.
     pub sites: Vec<ProfSite>,
+    /// Runtime-size memory-intrinsic sites in `memop_sites` order.
+    pub memops: Vec<MemopSite>,
 }
 
 /// One counter site: `load ctr; add 1; store ctr` at the head of `block`
@@ -639,7 +775,137 @@ pub fn instrument(
 /// by the caller so the splice resolves it (Mach-O included, where it
 /// links as `___pliron_prof_register`).
 // r[impl native.pgo.ctor]
+/// Emit the optional `PLMHDR01` memop-size profiling table + calls for a CGU
+/// (`PLIRON_PGO_MEMOP=1`, native only). Returns the `memop_hdr` symbol name when
+/// at least one runtime-size site was instrumented.
+pub fn instrument_memop(
+    ctx: &mut Context,
+    st: &mut State,
+    cgu: &str,
+    fmt: ObjFmt,
+) -> Option<String> {
+    if fmt == ObjFmt::Wasm || !memop_on() {
+        return None;
+    }
+    let cgu = sanitize(cgu);
+    let table_sym = format!("__pliron_prof_memops.{cgu}");
+    let hdr_sym = format!("__pliron_prof_memop_hdr.{cgu}");
+    let ptr_t: TypeHandle = PointerType::get(ctx, 0).into();
+    let i8t: TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
+    let i64t: TypeHandle = IntegerType::get(ctx, 64, Signedness::Signless).into();
+
+    let funcs: Vec<(String, Ptr<Operation>)> = st
+        .funcs
+        .iter()
+        .filter(|(n, f)| has_body(ctx, f.op) && !st.dead_fns.contains(*n))
+        .map(|(n, f)| (n.clone(), f.op))
+        .collect();
+    let mut recs: Vec<u8> = Vec::new();
+    let mut nsites = 0u32;
+    let mut module = None;
+    for (sym, fop) in funcs {
+        let bs = blocks(ctx, fop);
+        let sites = memop_sites(ctx, st, &bs);
+        if sites.is_empty() {
+            continue;
+        }
+        if module.is_none() {
+            module = fop.deref(ctx).get_parent_op(ctx);
+        }
+        let (fp, _) = fingerprint(ctx, fop);
+        let sh = sym_hash(&sym);
+        for (k, &(op, len)) in sites.iter().enumerate() {
+            let site = crate::sroa::mk_const(
+                ctx,
+                st,
+                ptr_t,
+                ConstVal::Sym {
+                    sym: table_sym.clone(),
+                    off: (nsites as i64 + k as i64) * (MEMOP_SLOTS as i64 * 2 + 1) * 8,
+                },
+            );
+            record_memop(ctx, st, op, site, len);
+        }
+        recs.extend_from_slice(&sh.to_le_bytes());
+        recs.extend_from_slice(&fp.to_le_bytes());
+        recs.extend_from_slice(&(sites.len() as u32).to_le_bytes());
+        recs.extend_from_slice(&0u32.to_le_bytes());
+        nsites += sites.len() as u32;
+    }
+    if nsites == 0 {
+        return None;
+    }
+    let module = module?;
+    let sec = |elf: &str, macho: &str| match fmt {
+        ObjFmt::Wasm => None,
+        ObjFmt::MachO => Some(format!("__DATA,{macho}")),
+        _ => Some(elf.to_string()),
+    };
+    let words = nsites as u64 * (MEMOP_SLOTS as u64 * 2 + 1);
+    let ty = ArrayType::get(ctx, i64t, words).into();
+    let init = crate::sroa::mk_const(ctx, st, ty, ConstVal::Zero);
+    declare_global(
+        ctx,
+        st,
+        module,
+        &table_sym,
+        GlobalInfo {
+            ty,
+            init: Some(init),
+            align: 8,
+            mutable: true,
+            tls: false,
+            linkage: Linkage::Local,
+            used: true,
+            section: sec("pliron_prof_memop", "pliron_pmemop"),
+        },
+    );
+    let recs_ty = ArrayType::get(ctx, i8t, recs.len() as u64).into();
+    let hdr_ty = StructType::get_unnamed(
+        ctx,
+        (vec![i64t, ptr_t, i64t, i64t, recs_ty], StructLayout::Unpacked),
+    )
+    .into();
+    let h0 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(MEMHDR_MAGIC as u128));
+    let h1 = crate::sroa::mk_const(ctx, st, ptr_t, ConstVal::Sym { sym: table_sym, off: 0 });
+    let h2 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(nsites as u128));
+    let h3 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(recs.len() as u128));
+    let h4 = crate::sroa::mk_const(ctx, st, recs_ty, ConstVal::Bytes(recs));
+    let hdr_init = crate::sroa::mk_const(ctx, st, hdr_ty, ConstVal::Agg(vec![h0, h1, h2, h3, h4]));
+    declare_global(
+        ctx,
+        st,
+        module,
+        &hdr_sym,
+        GlobalInfo {
+            ty: hdr_ty,
+            init: Some(hdr_init),
+            align: 8,
+            mutable: false,
+            tls: false,
+            linkage: Linkage::Local,
+            used: true,
+            section: sec("pliron_prof_mhdr", "pliron_pmhdr"),
+        },
+    );
+    Some(hdr_sym)
+}
+
+pub fn memop_ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<String> {
+    ctor_asm_sym(hdr, ctor, "__pliron_prof_memop_register", aarch64, fmt)
+}
+
 pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<String> {
+    ctor_asm_sym(hdr, ctor, "__pliron_prof_register", aarch64, fmt)
+}
+
+fn ctor_asm_sym(
+    hdr: &str,
+    ctor: &str,
+    reg: &str,
+    aarch64: bool,
+    fmt: ObjFmt,
+) -> Option<String> {
     // The ctor's section lands after other text whose size need not be a
     // multiple of the instruction size (a function may end in literal
     // bytes): an A64 instruction at an odd address faults.
@@ -647,9 +913,9 @@ pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<Str
     let asm = match fmt {
         ObjFmt::Elf => {
             let body = if aarch64 {
-                format!("adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b __pliron_prof_register")
+                format!("adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b {reg}")
             } else {
-                format!("lea {hdr}(%rip), %rdi\n  jmp __pliron_prof_register")
+                format!("lea {hdr}(%rip), %rdi\n  jmp {reg}")
             };
             let slot = if aarch64 { ".xword" } else { ".quad" };
             format!(
@@ -662,14 +928,12 @@ pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<Str
             let (att, body) = if aarch64 {
                 (
                     "",
-                    format!(
-                        "adrp x0, {hdr}@PAGE\n  add x0, x0, {hdr}@PAGEOFF\n  b __pliron_prof_register"
-                    ),
+                    format!("adrp x0, {hdr}@PAGE\n  add x0, x0, {hdr}@PAGEOFF\n  b {reg}"),
                 )
             } else {
                 (
                     ".att_syntax\n",
-                    format!("lea {hdr}(%rip), %rdi\n  jmp __pliron_prof_register"),
+                    format!("lea {hdr}(%rip), %rdi\n  jmp {reg}"),
                 )
             };
             format!(
@@ -685,13 +949,13 @@ pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<Str
                 (
                     "",
                     format!(
-                        "adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b __pliron_prof_register"
+                        "adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b {reg}"
                     ),
                 )
             } else {
                 (
                     ".att_syntax\n",
-                    format!("lea {hdr}(%rip), %rdi\n  jmp __pliron_prof_register"),
+                    format!("lea {hdr}(%rip), %rdi\n  jmp {reg}"),
                 )
             };
             format!(
@@ -856,7 +1120,19 @@ pub fn parse(b: &[u8]) -> Option<FxHashMap<(u64, u64), ProfFn>> {
             }
         }
     }
-    let _ = parse_icalls(b, &mut p, &mut m);
+    if b.get(p..p + 8) == Some(&ICALL_MAGIC.to_le_bytes()) {
+        let _ = parse_icalls(b, &mut p, &mut m);
+    }
+    if b.get(p..p + 8) == Some(&MEMOP_MAGIC.to_le_bytes()) {
+        let mut mm: FxHashMap<(u64, u64), Vec<MemopSite>> = FxHashMap::default();
+        if parse_memops(b, &mut p, &mut mm).is_some() {
+            for (k, sites) in mm {
+                let f = m.entry(k).or_default();
+                f.fingerprint = k.1;
+                f.memops = sites;
+            }
+        }
+    }
     Some(m)
 }
 
@@ -1052,6 +1328,79 @@ pub fn load(ctx: &Context, st: &mut State, path: &str) -> usize {
     matched
 }
 
+/// Match post-inline `PLMEM01\0` memop size profiles into `st.memop_hints`
+/// (`PLIRON_PGO_MEMOP=1`). Runs after `inline2` so every caller of a helper
+/// (`push_str`, `copy_nonoverlapping`, etc.) keeps its own context-sensitive
+/// site. Matches exact `(sym_hash, fp)` first, falling back to `(sym_hash,
+/// sites.len())` when `gen`'s critical-edge counter blocks or `PLIRON_PGO_HOT`
+/// shifted the CFG fingerprint — safe because every hint only emits a guarded
+/// `if n == hot_sz` fast path.
+pub fn load_memop(ctx: &Context, st: &mut State, path: &str) -> usize {
+    if !memop_on() {
+        return 0;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    let Some(prof) = parse(&bytes) else {
+        return 0;
+    };
+    let min_c: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_COUNT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let min_p: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_PCT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(80);
+    let mut by_sh: FxHashMap<u64, Vec<&ProfFn>> = FxHashMap::default();
+    for (&(sh, _), pf) in &prof {
+        if !pf.memops.is_empty() {
+            by_sh.entry(sh).or_default().push(pf);
+        }
+    }
+    let mut matched = 0usize;
+    let mut hinted = 0usize;
+    for (name, f) in &st.funcs {
+        if !has_body(ctx, f.op) {
+            continue;
+        }
+        let sh = sym_hash(st.prof_as.get(name).unwrap_or(name));
+        let Some(cands) = by_sh.get(&sh) else {
+            continue;
+        };
+        let bs = blocks(ctx, f.op);
+        let sites = memop_sites(ctx, st, &bs);
+        if sites.is_empty() {
+            continue;
+        }
+        let (fp, _) = fingerprint(ctx, f.op);
+        let pf = prof
+            .get(&(sh, fp))
+            .filter(|pf| pf.memops.len() == sites.len())
+            .or_else(|| {
+                let mut m = cands.iter().copied().filter(|pf| pf.memops.len() == sites.len());
+                let first = m.next()?;
+                if m.next().is_none() { Some(first) } else { None }
+            });
+        let Some(pf) = pf else {
+            continue;
+        };
+        matched += 1;
+        for (k, &(mop, _)) in sites.iter().enumerate() {
+            if let Some(h) = pf.memops.get(k).and_then(|s| s.dominant(min_c, min_p)) {
+                st.memop_hints.insert(mop, h);
+                hinted += 1;
+            }
+        }
+    }
+    if hinted > 0 {
+        tracing::info!(
+            target: "pliron::pgo",
+            "pliron-pgo memop (post-inline, min_count={min_c}, min_pct={min_p}): {matched} fns matched, {hinted} sites hinted"
+        );
+    }
+    hinted
+}
+
 /// Profiled entry count of the block, if a matching record exists.
 pub fn block_count(st: &State, b: Ptr<BasicBlock>) -> Option<u64> {
     st.prof_bcount.get(b).copied()
@@ -1077,5 +1426,71 @@ pub fn fnorder_key(st: &State, sym: &str) -> (u8, std::cmp::Reverse<u64>) {
         Some(c) if c > 0 => (0, std::cmp::Reverse(c)),
         Some(_) => (2, std::cmp::Reverse(0)),
         None => (1, std::cmp::Reverse(0)),
+    }
+}
+
+/// Optional `PLMEM01\0` trailer parser (mirrors `tools/pliron-prof`).
+pub fn parse_memops(
+    b: &[u8],
+    p: &mut usize,
+    out: &mut FxHashMap<(u64, u64), Vec<MemopSite>>,
+) -> Option<()> {
+    if rd_u64(b, p)? != MEMOP_MAGIC {
+        return None;
+    }
+    let n = rd_u64(b, p)?;
+    for _ in 0..n {
+        let sh = rd_u64(b, p)?;
+        let fp = rd_u64(b, p)?;
+        let ns = rd_u32(b, p)? as usize;
+        let mut sites = Vec::with_capacity(ns.min(1 << 16));
+        for _ in 0..ns {
+            let other = rd_u64(b, p)?;
+            let nv = rd_u32(b, p)? as usize;
+            let mut sizes = Vec::with_capacity(nv.min(64));
+            for _ in 0..nv {
+                let sz = rd_u64(b, p)?;
+                let c = rd_u64(b, p)?;
+                sizes.push((sz, c));
+            }
+            sites.push(MemopSite { other, sizes });
+        }
+        let dst = out.entry((sh, fp)).or_default();
+        if dst.len() < sites.len() {
+            dst.resize(sites.len(), MemopSite::default());
+        }
+        for (i, s) in sites.iter().enumerate() {
+            dst[i].merge(s);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memop_site_dominant_and_parse() {
+        let mut bytes = Vec::new();
+        put_u64(&mut bytes, MEMOP_MAGIC);
+        put_u64(&mut bytes, 1);
+        put_u64(&mut bytes, 0xaa);
+        put_u64(&mut bytes, 0xbb);
+        put_u32(&mut bytes, 1);
+        put_u64(&mut bytes, 100);
+        put_u32(&mut bytes, 2);
+        put_u64(&mut bytes, 4);
+        put_u64(&mut bytes, 900);
+        put_u64(&mut bytes, 12);
+        put_u64(&mut bytes, 50);
+
+        let mut p = 0usize;
+        let mut m = FxHashMap::default();
+        assert!(parse_memops(&bytes, &mut p, &mut m).is_some());
+        let s = &m[&(0xaa, 0xbb)][0];
+        assert_eq!(s.dominant(100, 80), Some((4, 85)));
+        assert_eq!(s.dominant(100, 90), None);
+        assert_eq!(s.dominant(2000, 50), None);
     }
 }

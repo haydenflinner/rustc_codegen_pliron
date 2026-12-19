@@ -35,8 +35,21 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const MAGIC: u64 = u64::from_le_bytes(*b"PLPROF01");
 /// Header magic of a CGU with the indirect-call extension after `recs`.
 const MAGIC2: u64 = u64::from_le_bytes(*b"PLPROF02");
+/// Header magic of a CGU's optional runtime-size memop table (`PLIRON_PGO_MEMOP=1`).
+const MEMHDR_MAGIC: u64 = u64::from_le_bytes(*b"PLMHDR01");
 /// Target slots per indirect-call site (pgo.rs `SLOTS`).
 const SLOTS: usize = 4;
+
+/// Header for optional memop-size value profile (`recs` bytes trail inline,
+/// each record `{sh: u64, fp: u64, nsites: u32, pad: u32}` = 24 bytes; `table`
+/// holds `nsites * (SLOTS*2 + 1)` u64s). Offset 24 is `recs_len` to match `Hdr`.
+#[repr(C)]
+pub struct MemopHdr {
+    pub magic: u64,
+    pub table: *const u64,
+    pub nsites: u64,
+    pub recs_len: u64,
+}
 
 /// What follows `recs` in a "PLPROF02" header (pgo.rs `instrument`).
 #[repr(C)]
@@ -57,6 +70,8 @@ pub struct Ext {
 const MAX: usize = 1 << 18;
 static mut HDRS: [usize; MAX] = [0; MAX];
 static NHDRS: AtomicUsize = AtomicUsize::new(0);
+static mut MEMHDRS: [usize; MAX] = [0; MAX];
+static NMEMHDRS: AtomicUsize = AtomicUsize::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// `{magic, ctrs, nctrs, recs_len}` then `recs` bytes inline —
@@ -125,7 +140,8 @@ unsafe fn puts(fd: i32, s: &[u8]) {
 
 extern "C" fn flush() {
     let n = NHDRS.load(Ordering::Relaxed).min(MAX);
-    if n == 0 {
+    let nm = NMEMHDRS.load(Ordering::Relaxed).min(MAX);
+    if n == 0 && nm == 0 {
         return;
     }
     let mut name = [0u8; 128];
@@ -205,6 +221,20 @@ extern "C" fn flush() {
                 w(fd, (*ext).names, names_b);
             }
         }
+        let mhdrs = core::ptr::addr_of!(MEMHDRS) as *const usize;
+        for i in 0..nm {
+            let h = *mhdrs.add(i) as *const MemopHdr;
+            if (*h).magic != MEMHDR_MAGIC {
+                continue;
+            }
+            let recs_len = (*h).recs_len as usize;
+            let table_b = (*h).nsites as usize * (SLOTS * 2 + 1) * 8;
+            let total = core::mem::size_of::<MemopHdr>() as u64 + recs_len as u64 + table_b as u64;
+            w(fd, &total as *const u64 as *const u8, 8);
+            w(fd, h as *const u8, core::mem::size_of::<MemopHdr>());
+            w(fd, (h as *const u8).add(core::mem::size_of::<MemopHdr>()), recs_len);
+            w(fd, (*h).table as *const u8, table_b);
+        }
         close(fd);
     }
 }
@@ -225,6 +255,22 @@ pub extern "C" fn __pliron_prof_register(hdr: *const Hdr) {
     }
 }
 
+/// Called from each CGU with `PLIRON_PGO_MEMOP=1` sites.
+#[no_mangle]
+pub extern "C" fn __pliron_prof_memop_register(hdr: *const MemopHdr) {
+    if !REGISTERED.swap(true, Ordering::Relaxed) {
+        unsafe {
+            atexit(flush);
+        }
+    }
+    let i = NMEMHDRS.fetch_add(1, Ordering::Relaxed);
+    if i < MAX {
+        unsafe {
+            *(core::ptr::addr_of_mut!(MEMHDRS) as *mut usize).add(i) = hdr as usize;
+        }
+    }
+}
+
 /// Called before every profiled indirect call: count `target` at `site`
 /// (`SLOTS` x `(address, count)`, then one count for everything that
 /// found no slot). Plain loads and stores like the block counters; a lost
@@ -241,6 +287,30 @@ pub unsafe extern "C" fn __pliron_prof_icall(site: *mut u64, target: u64) {
         if *a == 0 {
             *a = target;
             *a.add(1) = 1;
+            return;
+        }
+        i += 1;
+    }
+    *site.add(SLOTS * 2) += 1;
+}
+
+/// Called before every profiled runtime-size `memcpy`/`memmove`/`memset`:
+/// records exact `(size, count)` in `SLOTS` pairs plus one overflow count.
+/// Empty slots are detected by `count == 0` so `size == 0` is tracked accurately
+/// (unlike LLVM's bucketed `MemOPSize`, exact values like `12` and `24` survive).
+#[no_mangle]
+pub unsafe extern "C" fn __pliron_prof_memop(site: *mut u64, size: u64) {
+    let mut i = 0usize;
+    while i < SLOTS {
+        let a = site.add(i * 2);
+        let c = a.add(1);
+        if *c != 0 && *a == size {
+            *c += 1;
+            return;
+        }
+        if *c == 0 {
+            *a = size;
+            *c = 1;
             return;
         }
         i += 1;

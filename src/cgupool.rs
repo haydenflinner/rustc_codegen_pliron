@@ -1309,6 +1309,20 @@ pub(crate) fn finish_pre(
                     Exts::default(),
                 );
             }
+            // Post-inline memop instrumentation runs in `iropt_head` (after
+            // plain `inline2`) so callers keep separate context-sensitive
+            // sites; declare runtime imports while `module` is in scope.
+            if fmt != pgo::ObjFmt::Wasm && pgo::memop_on() {
+                let ptr = type_ptr(ctx);
+                let i64t: pliron::r#type::TypeHandle =
+                    pliron::builtin::types::IntegerType::get(ctx, 64, pliron::builtin::types::Signedness::Signless).into();
+                let void = type_void(ctx);
+                let fty = type_func(ctx, &[ptr, i64t], void);
+                declare_fn_sym(ctx, st, module, pgo::MEMOP_SYM, fty, Linkage::Import, Exts::default());
+                let rty = type_func(ctx, &[ptr], void);
+                declare_fn_sym(ctx, st, module, "__pliron_prof_memop_register", rty, Linkage::Import, Exts::default());
+                declare_fn_sym(ctx, st, module, "__pliron_prof_register", rty, Linkage::Import, Exts::default());
+            }
             let crate_id = cfg.icp.as_ref().map_or((0, 0), |c| (c.crate_id, c.crate_hash));
             let (hdr, ctor, _) = pgo::instrument(ctx, st, name, fmt, crate_id);
             if !hdr.is_empty() {
@@ -1458,9 +1472,10 @@ pub(crate) fn iropt_head(
     // `PLIRON_PGO_INLINE_TWOPHASE=1` (opt-in, default-off): run the first
     // `inline`/`inline2` round without PGO inline thresholds so ordinary
     // helpers inline normally, then run a second PGO-threshold pass.
+    let memop_native = cfg.fmt != pgo::ObjFmt::Wasm && pgo::memop_on();
     let pgo_twophase = env_set("PLIRON_PGO_USE")
         && !env_is("PLIRON_PGO_INLINE", "0")
-        && env_is("PLIRON_PGO_INLINE_TWOPHASE", "1");
+        && (env_is("PLIRON_PGO_INLINE_TWOPHASE", "1") || memop_native);
     if pgo_twophase {
         st.pgo_inline_suppress = true;
     }
@@ -1519,6 +1534,18 @@ pub(crate) fn iropt_head(
     );
     pliron_ir_opt::irstat::report(ctx, st, "post-inline");
     dumpfn(ctx, st, "inline");
+    if memop_native {
+        if env_set("PLIRON_PGO") {
+            if let Some(mhdr) = pgo::instrument_memop(ctx, st, cgu, cfg.fmt) {
+                let mctor = format!("{mhdr}_ctor");
+                if let Some(masm) = pgo::memop_ctor_asm(&mhdr, &mctor, cfg.target.is_aarch64(), cfg.fmt) {
+                    st.asm.push_str(&masm);
+                }
+            }
+        } else if let Some(f) = env_get("PLIRON_PGO_USE") {
+            pgo::load_memop(ctx, st, f);
+        }
+    }
     if pgo_twophase {
         st.pgo_inline_suppress = false;
         let mut adj_pgo = None;

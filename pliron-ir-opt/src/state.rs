@@ -899,6 +899,8 @@ pub struct State {
     /// The profile's hot count: the smallest block count among the blocks
     /// that together carry 99% of all counted executions (LLVM's
     /// `ProfileSummary` hot threshold). A call site at or above it is hot.
+    /// Post-inline runtime-size memop hints (`PLIRON_PGO_MEMOP=1`): intrinsic op -> (hot_sz, pct).
+    pub memop_hints: ColMap<Ptr<Operation>, (u64, u64)>,
     pub prof_hot: Option<u64>,
     /// Temporarily suppress PGO inline thresholds for the plain first phase
     /// of `PLIRON_PGO_INLINE_TWOPHASE=1`.
@@ -941,6 +943,7 @@ impl State {
         self.nnargs.retain(lv);
         self.calls.retain(lo);
         self.intrinsics.retain(lo);
+        self.memop_hints.retain(lo);
         self.rmw.retain(lo);
         self.invokes.retain(lo);
         self.volatile.retain(lo);

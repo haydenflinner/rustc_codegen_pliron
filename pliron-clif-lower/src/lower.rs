@@ -9877,6 +9877,96 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.ins().call(f, &[dst, src, n])
     }
 
+    /// Emit a single guarded exact-size fast path (`if n == hot_sz`) for
+    /// `PLIRON_PGO_MEMOP=1` + `PLIRON_PGO_USE`. Returns `(done, slow)` blocks
+    /// with the cursor positioned inside `slow` so the caller emits the
+    /// normal fallback and then calls `self.b.ins().jump(done, &[])`.
+    fn emit_memop_copy_fast(
+        &mut self,
+        op: Ptr<Operation>,
+        dst: ir::Value,
+        src: ir::Value,
+        n: ir::Value,
+        hot_sz: u64,
+    ) -> (ir::Block, ir::Block) {
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        let eq = self.b.ins().icmp_imm_u(IntCC::Equal, n, hot_sz as i64);
+        self.b.ins().brif(eq, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        if hot_sz > 0 {
+            let mf = self.plain_mf(op);
+            let scalar = self.slot_derived(dst) || self.slot_derived(src);
+            let wide_ok = !scalar && self.vec128 && crate::pass_enabled("PLIRON_SIMD");
+            // Overlapping two-chunk copy covers non-power-of-two <= 32 with
+            // zero inner branches; load all before storing so memmove is valid.
+            let pair = match hot_sz {
+                3 => Some((2i64, clt::I16)),
+                5..=7 => Some((4, clt::I32)),
+                9..=15 => Some((8, clt::I64)),
+                17..=31 if wide_ok => Some((16, clt::I8X16)),
+                _ => None,
+            };
+            if let Some((w, wt)) = pair {
+                let off = (hot_sz as i64) - w;
+                let v0 = self.b.ins().load(wt, mf, src, 0);
+                let v1 = self.b.ins().load(wt, mf, src, off as i32);
+                self.b.ins().store(mf, v0, dst, 0);
+                self.b.ins().store(mf, v1, dst, off as i32);
+            } else {
+                let vals: Vec<_> = mem_chunks(hot_sz, wide_ok)
+                    .into_iter()
+                    .map(|(o, t)| (o, self.b.ins().load(t, mf, src, o)))
+                    .collect();
+                for (o, v) in vals {
+                    self.b.ins().store(mf, v, dst, o);
+                }
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        (done, slow)
+    }
+
+    fn emit_memop_set_fast(
+        &mut self,
+        op: Ptr<Operation>,
+        dst: ir::Value,
+        byte: u64,
+        n: ir::Value,
+        hot_sz: u64,
+    ) -> ir::Block {
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        let eq = self.b.ins().icmp_imm_u(IntCC::Equal, n, hot_sz as i64);
+        self.b.ins().brif(eq, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        if hot_sz > 0 {
+            let mf = self.plain_mf(op);
+            let scalar = self.slot_derived(dst);
+            let wide_ok = !scalar && self.vec128 && crate::pass_enabled("PLIRON_SIMD");
+            let mut splat = None;
+            for (o, t) in mem_chunks(hot_sz, wide_ok) {
+                let v = if t.is_vector() {
+                    *splat.get_or_insert_with(|| {
+                        let b = self.b.ins().iconst(clt::I8, byte as i64);
+                        self.b.ins().splat(t, b)
+                    })
+                } else {
+                    let pat = byte.wrapping_mul(0x0101_0101_0101_0101)
+                        & (u64::MAX >> (64 - t.bits()));
+                    self.b.ins().iconst(t, pat as i64)
+                };
+                self.b.ins().store(mf, v, dst, o);
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        done
+    }
+
     fn small_copy_or_call(&mut self, memcpy: bool, dst: ir::Value, src: ir::Value, n: ir::Value, small: bool) {
         // `vec128`: without simd128 a wasm module may not carry the vector
         // memory ops the wide chunk emits (see the field's comment).
@@ -10540,6 +10630,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         .b
                         .current_block()
                         .is_some_and(|cb| self.b.func.layout.is_cold(cb));
+                let memop_done = if crate::pgo::memop_on()
+                    && !self.st.volatile.contains(op)
+                    && self.b.func.dfg.value_type(a[2]) == clt::I64
+                    && let Some(&(hot_sz, _)) = self.st.memop_hints.get(op)
+                    && hot_sz <= 128
+                {
+                    Some(self.emit_memop_copy_fast(op, a[0], a[1], a[2], hot_sz).0)
+                } else {
+                    None
+                };
                 if crate::pass_enabled("PLIRON_MEMFAST")
                     && !mf_cold
                     && !self.st.volatile.contains(op)
@@ -10589,11 +10689,19 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         _ => false,
                     };
                     self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small);
+                    if let Some(done) = memop_done {
+                        self.b.ins().jump(done, &[]);
+                        self.b.switch_to_block(done);
+                    }
                     return;
                 }
                 let inst = self.call_memcpymove(name == "llvm.memcpy", a[0], a[1], a[2]);
                 self.nocap.insert((inst, 0), u64::MAX);
                 self.nocap.insert((inst, 1), u64::MAX);
+                if let Some(done) = memop_done {
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(done);
+                }
                 return;
             }
             "llvm.memset" => {
@@ -10620,8 +10728,23 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     return;
                 }
+                let memop_done = if crate::pgo::memop_on()
+                    && !self.st.volatile.contains(op)
+                    && self.b.func.dfg.value_type(a[2]) == clt::I64
+                    && let Some(c) = self.const_int(opnds[1])
+                    && let Some(&(hot_sz, _)) = self.st.memop_hints.get(op)
+                    && hot_sz <= 128
+                {
+                    Some(self.emit_memop_set_fast(op, a[0], c as u8 as u64, a[2], hot_sz))
+                } else {
+                    None
+                };
                 let cfg = self.tcfg;
                 self.b.call_memset(cfg, a[0], a[1], a[2]);
+                if let Some(done) = memop_done {
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(done);
+                }
                 return;
             }
             "llvm.trap" => {
