@@ -42,32 +42,32 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-12-08**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `1c21e5bf` (`PLIRON_REPART=affinity`
-defaulted on). All six categories were measured on 12-08 (`parity.py`
-native 19 kernels + `ctime` + `stack`, plus fresh tier-1 `crates.py`
-20/20 on both macOS and `big-vps`; `wasm` is unchanged because `repart`
-is native-only); the native kernel table below retains the quiet
-2026-11-16 breakdown (12-08 `1c21e5bf` native geomean `0.881` sits
-inside its run-to-run spread; see `history/2026-12-08-repart-affinity.md`).
+**Last measured 2026-12-19**, aarch64-apple-darwin,
+nightly-2026-10-22, backend `93db402c` (`parity.py` fresh full-board run:
+native 19 kernels + wasm 16 kernels + `ctime` + `stack`; `COR` carried
+from the 2026-12-08 20/20 `crates.py` run). Note: `parity.py`'s wasm run
+uses single-layout `bench/wasm/run.sh` (no `--perturb`); earlier
+`--perturb=4`/`8` runs confirmed no kernel regression from
+`PLIRON_CONSTINTER`, `PLIRON_WASM_NOREALIGN`, or `PLIRON_WASM_STKORDER`
+(`history/2026-12-19-memfast-nodrop-parity.md`).
 
-**Overall 98** (2026-12-08 pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97,
-2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
+**Overall 100** (2026-12-08: 98, 2026-12-08 pre-repart: 97, 2026-12-07:
+97, 2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **109** | **100** | **76** | **79** | **98** | **100** |
+| **106** | **105** | **82** | **89** | **102** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.886 | 109 | native 0.881 · wasm 0.891 (`1c21e5bf`) |
-| CMP compile time | 15 | 0.997 | 100 | 5 inputs (`1c21e5bf`; kernels 0.95x, syn 1.01x, regex-wasm 0.93x) |
-| MEM compile memory | 10 | 1.400 | 76 | peak RSS, 5 inputs (`1c21e5bf`; down from 1.481 / 72 via default-on `PLIRON_REPART=affinity`) |
-| SIZ code size | 10 | 1.337 | 79 | machine code, 5 inputs + wasm module 1.57 (`1c21e5bf`; native 3-input geomean 1.163x, syn 0.903x LLVM) |
-| STK stack frames | 15 | 1.022 | 98 | regex-syntax, 334 shared fns (unchanged) |
-| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (12-08 run on macOS and `big-vps`) |
+| SPD runtime speed | 30 | 0.919 | 106 | native 0.904 · wasm 0.935 (`93db402c`, single-layout wasm) |
+| CMP compile time | 15 | 0.934 | 105 | 5 inputs (`93db402c`; kernels 1.077x, kernels-wasm 0.774x, regex-syntax 0.987x, regex-wasm 0.787x, syn 1.097x) |
+| MEM compile memory | 10 | 1.276 | 82 | peak RSS, 5 inputs (`93db402c`; down from 1.400 / 76 via `CONSTINTER`, `NOCAP_FAST`, `WASM_LOWCAP=32`, `LTO_IR` dedup, `LTO_Z=2`) |
+| SIZ code size | 10 | 1.157 | 89 | machine code, 5 inputs + wasm module 1.27 (`93db402c`; kernels 1.295x, kernels-wasm 1.235x, regex-syntax 1.239x, regex-wasm 1.169x, syn 0.817x LLVM) |
+| STK stack frames | 15 | 0.976 | 102 | regex-syntax, 339 shared fns (`48,112` B vs LLVM `49,312` B) |
+| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (carried from 2026-12-08 run on macOS and `big-vps`) |
 
-Correctness inputs: fresh 2026-12-08 tier-1 `crates.py` runs in the
+Correctness inputs: carried 2026-12-08 tier-1 `crates.py` runs in the
 default `--deps stock` mode (20/20 crates, 0 pliron-only on both
 `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`); the UI input is
 the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`,
@@ -85,6 +85,17 @@ counts and firm, MEM is peak RSS and near-firm. The 12-09 `1c21e5bf`
 card (`Overall 92`, SPD `0.928`, CMP `1.272`, MEM `1.544`, SIZ
 `1.506`, STK `1.079`) was also taken under load. Windows x86-64 was
 last measured 2026-11-29.
+
+What moved since 2026-12-08 (`history/2026-12-19-memfast-nodrop-parity.md`):
+- **MEM `1.400` (76) -> `1.276` (82), SIZ `1.337` (79) -> `1.157` (89),
+  CMP `0.997` (100) -> `0.934` (105), STK `1.022` (98) -> `0.976` (102),
+  Overall `98 -> 100`** across `PLIRON_CONSTINTER` (`c4b1f9cb`),
+  `PLIRON_NOCAP_FAST` + `PLIRON_WASM_LOWCAP=32` (`058091d7`),
+  `PLIRON_WASM_NOREALIGN` + `PLIRON_WASM_STKORDER` (`a4e72824`),
+  `LTO_IR` dedup (`988d0d57`), `PLIRON_MEMFAST_NOCOLD` (`89c37027`),
+  `PLIRON_LTO_Z=2` (`a529eaa0`), and `PLIRON_MEMFAST_NODROP` (`93db402c`,
+  `regex-syntax -3,248 B`). The wasm bench module dropped `1.57 -> 1.27`
+  (`149 -> 120 KiB` vs `95 KiB` LLVM).
 
 What moved on 12-08 (`history/2026-12-08-repart-affinity.md`,
 `history/2026-12-08-scorecard-and-fuzz-fixes.md`):
@@ -135,54 +146,54 @@ runtime 0.922 -> 0.890. The 12-06 full run happened under heavy load
 (load 40-155) and its timing lanes were never used
 (`history/2026-12-06-parity-card.md`).
 
-**Native kernels** (benchfmt + benchstat, quiet 2026-11-16 measurement):
+**Native kernels** (benchfmt + benchstat, 2026-12-19 `93db402c` `parity.py` run):
 
 | kernel | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
-| arrayvec | 3.672 ms | 3.506 ms | 0.955 ◄ faster |
-| chars_alpha | 1.426 ms | 1.398 ms | 0.981 |
-| chars_ascii | 1.534 ms | 0.797 ms | 0.519 ◄ faster |
-| chars_mixed | 10.835 ms | 10.310 ms | 0.951 ◄ faster |
-| contains_rng | 1.575 ms | 1.154 ms | 0.733 ◄ faster |
-| eqbug | 0.082 ms | 0.090 ms | 1.101 ▲ slower |
-| fib | 10.825 ms | 8.797 ms | 0.813 ◄ faster |
-| hashmap | 38.786 ms | 39.834 ms | 1.027 |
-| hmget | 8.028 ms | 7.342 ms | 0.915 ◄ faster |
-| iterw | 13.440 ms | 9.403 ms | 0.700 ◄ faster |
-| matmul | 5.924 ms | 5.872 ms | 0.991 |
-| nbody | 78.533 ms | 62.963 ms | 0.802 ◄ faster |
-| parse_only | 253.364 ms | 225.123 ms | 0.889 ◄ faster |
-| sieve | 8.248 ms | 7.546 ms | 0.915 ◄ faster |
-| sortw | 4.696 ms | 4.230 ms | 0.901 ◄ faster |
-| strwork | 10.078 ms | 10.020 ms | 0.994 |
-| tokenize | 3.849 ms | 2.889 ms | 0.750 ◄ faster |
-| varint | 4.266 ms | 4.346 ms | 1.019 |
-| varint_postcard | 4.088 ms | 3.532 ms | 0.864 ◄ faster |
+| arrayvec | 3.950 ms | 3.710 ms | 0.939 ◄ faster |
+| chars_alpha | 1.468 ms | 1.958 ms | 1.333 ▲ slower |
+| chars_ascii | 1.559 ms | 0.841 ms | 0.539 ◄ faster |
+| chars_mixed | 10.963 ms | 11.479 ms | 1.047 ▲ slower |
+| contains_rng | 1.550 ms | 1.198 ms | 0.773 ◄ faster |
+| eqbug | 0.080 ms | 0.093 ms | 1.158 ▲ slower |
+| fib | 10.292 ms | 9.145 ms | 0.888 ◄ faster |
+| hashmap | 38.632 ms | 40.355 ms | 1.045 ▲ slower |
+| hmget | 8.227 ms | 7.172 ms | 0.872 ◄ faster |
+| iterw | 14.142 ms | 8.522 ms | 0.603 ◄ faster |
+| matmul | 6.080 ms | 6.124 ms | 1.007 |
+| nbody | 82.270 ms | 69.338 ms | 0.843 ◄ faster |
+| parse_only | 260.911 ms | 285.880 ms | 1.096 ▲ slower |
+| sieve | 8.573 ms | 8.488 ms | 0.990 |
+| sortw | 4.886 ms | 5.182 ms | 1.060 ▲ slower |
+| strwork | 10.109 ms | 10.233 ms | 1.012 |
+| tokenize | 4.157 ms | 3.230 ms | 0.777 ◄ faster |
+| varint | 4.576 ms | 4.467 ms | 0.976 |
+| varint_postcard | 4.166 ms | 2.622 ms | 0.629 ◄ faster |
 
-**wasm kernels** (node, interleaved rounds, 2026-12-07, second of two runs; the first gave the same geomean):
+**wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 
 | kernel | LLVM | pliron | pliron/LLVM |
 |---|---|---|---|
-| chars_alpha | 3.049 ms | 2.659 ms | 0.868 ◄ faster |
-| chars_ascii | 1.613 ms | 1.210 ms | 0.750 ◄ faster |
-| chars_mixed | 12.835 ms | 12.801 ms | 1.001 |
-| contains_rng | 3.387 ms | 3.351 ms | 0.989 |
-| eqbug | 0.096 ms | 0.096 ms | 0.995 |
-| fib | 6.605 ms | 6.098 ms | 0.930 ◄ faster |
-| hashmap | 45.962 ms | 44.905 ms | 0.979 |
-| hmget | 7.930 ms | 7.647 ms | 0.957 ◄ faster |
-| iterw | 46.538 ms | 35.848 ms | 0.772 ◄ faster |
-| matmul | 21.395 ms | 10.004 ms | 0.468 ◄ faster |
-| nbody | 58.386 ms | 59.019 ms | 1.010 |
-| parse_only | 265.336 ms | 252.265 ms | 0.949 ◄ faster |
-| sieve | 9.447 ms | 9.700 ms | 1.018 |
-| sortw | 4.223 ms | 4.123 ms | 0.976 |
-| strwork | 12.396 ms | 12.282 ms | 0.991 |
-| tokenize | 5.118 ms | 4.191 ms | 0.816 ◄ faster |
+| chars_alpha | 3.682 ms | 3.810 ms | 1.067 ▲ slower |
+| chars_ascii | 1.672 ms | 1.676 ms | 1.000 |
+| chars_mixed | 13.294 ms | 13.369 ms | 1.005 |
+| contains_rng | 3.517 ms | 3.988 ms | 1.136 ▲ slower |
+| eqbug | 0.099 ms | 0.097 ms | 0.991 |
+| fib | 6.764 ms | 6.271 ms | 0.931 ◄ faster |
+| hashmap | 48.108 ms | 49.581 ms | 1.037 ▲ slower |
+| hmget | 8.194 ms | 8.212 ms | 0.989 |
+| iterw | 46.965 ms | 36.443 ms | 0.775 ◄ faster |
+| matmul | 21.759 ms | 10.379 ms | 0.478 ◄ faster |
+| nbody | 60.133 ms | 60.462 ms | 1.006 |
+| parse_only | 272.311 ms | 260.658 ms | 0.962 ◄ faster |
+| sieve | 9.943 ms | 10.510 ms | 1.054 ▲ slower |
+| sortw | 4.367 ms | 4.234 ms | 0.971 |
+| strwork | 12.623 ms | 14.930 ms | 1.183 ▲ slower |
+| tokenize | 5.476 ms | 3.715 ms | 0.679 ◄ faster |
 <!-- SCOREBOARD:END -->
 
-The wasm table above is the 2026-12-07 interleaved `parity.py` run. The
-numbers in this paragraph are older: on the 2026-11-16 commit the
+The wasm table above is the 2026-12-19 single-layout `parity.py` run
+(`93db402c`). The numbers in this paragraph are older: on the 2026-11-16 commit the
 layout-averaged `node bench/wasm/run.mjs llvm.wasm pliron.wasm
 --layouts=3 --best` gave geomean 0.928 with strwork
 +6.5%, hmget +6.0%, hashmap +2.8%, nbody +1.0%, sortw +0.6%, chars_mixed
@@ -956,9 +967,17 @@ in the scoreboard and in the linked history files.
   Dead-shell sweeping was measured as only
   single-digit MiB upside and rejected; slot-arena compaction needs a
   global operation/value identity remap or a stable value-id
-  representation, so the next tractable structural lever is
-  span-garbage prevention or bounded `FnJob` lowering backpressure
-  rather than a boundary compactor.
+  representation. The remaining structural lever is `vendor/pliron`'s
+  `Operation` layout (~`168–176 B`/slot: `Identifier(Cow<'static, str>)`
+  = `24 B` inside `AttributeDict`, `concrete_op` duplicated in
+  `ctx.op_kind`; interning `Identifier` as `u32` and deduplicating
+  `concrete_op` could save ~`15–25 MiB` across 8 in-flight CGUs on
+  `regex-syntax`/`syn`, deferred as a dedicated cross-repo refactor
+  since `syn` is already `1.150x`;
+  `history/2026-12-19-memfast-nodrop-parity.md`). Full-board `parity.py`
+  on `93db402c` (2026-12-19): **MEM 1.276x (82)** (`kernels` `1.269x`,
+  `kernels-wasm` `1.269x`, `regex-syntax` `1.394x`, `regex-wasm` `1.311x`,
+  `syn` `1.150x`).
 
 ### Code size
 
@@ -972,6 +991,20 @@ in the scoreboard and in the linked history files.
   `uxtb` after bool-returning calls, and loop-header alignment `nop`s
   (`PLIRON_ALIGN`). Kill-switch attribution:
   `history/2026-10-29-ir-excess.md`, `history/2026-10-29-code-size.md`.
+  2026-12-19 update (`history/2026-12-19-memfast-nodrop-parity.md`):
+  **`PLIRON_MEMFAST_NODROP`** (`93db402c`, default-on) skips `small_fn`
+  expansion inside `drop_glue` / `4Drop4drop` bodies (`regex-syntax`
+  `-3,248 B`, 54% of the remaining `MEMFAST_SMALLFN` delta from
+  monomorphized `Drain<T>` drops; `+0 B` on `kernels`, `syn`,
+  `kernels-wasm`, `regex-wasm`). Cold-gating `PLIRON_JUMPTHREAD` was
+  ruled out by `nm` attribution: top movers on both `kernels`
+  (`nbody::advance`, `k_sortw`, `ipnsort`, `small_sort_general`) and
+  `regex-syntax` (`hir::class_chars`, `Translator::visit_*`,
+  `Seq::optimize_by_preference`, `Parser::pop_group`) are hot loops and
+  parsers, not cold blocks. Full-board `parity.py` on `93db402c`:
+  **SIZ 1.157x (89)** (`kernels` `1.295x`, `kernels-wasm` `1.235x`,
+  `regex-syntax` `1.239x`, `regex-wasm` `1.169x`, `syn` `0.817x` LLVM,
+  wasm bench module `1.27`).
   Inlining volume update 2026-11-10 (`d21d9da`): the inliner's
   loop-callsite bonus (`+limit*8/4` threshold) gated on warm calls
   only, so helpers carrying unexecuted panic paths got a 3x budget —
