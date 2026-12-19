@@ -1455,6 +1455,15 @@ pub(crate) fn iropt_head(
         );
         pt!(prof, cgu, "always-dead", inline::dead_fns(ctx, st));
     }
+    // `PLIRON_PGO_INLINE_TWOPHASE=1` (opt-in, default-off): run the first
+    // `inline`/`inline2` round without PGO inline thresholds so ordinary
+    // helpers inline normally, then run a second PGO-threshold pass.
+    let pgo_twophase = env_set("PLIRON_PGO_USE")
+        && !env_is("PLIRON_PGO_INLINE", "0")
+        && env_is("PLIRON_PGO_INLINE_TWOPHASE", "1");
+    if pgo_twophase {
+        st.pgo_inline_suppress = true;
+    }
     let mut adj = None;
     let d1 = pt!(
         prof,
@@ -1510,6 +1519,32 @@ pub(crate) fn iropt_head(
     );
     pliron_ir_opt::irstat::report(ctx, st, "post-inline");
     dumpfn(ctx, st, "inline");
+    if pgo_twophase {
+        st.pgo_inline_suppress = false;
+        let mut adj_pgo = None;
+        let dp = pt!(
+            prof,
+            cgu,
+            "inline-pgo",
+            inline::run(ctx, st, mode, None, false, None, &mut adj_pgo)
+        );
+        if pass_enabled("PLIRON_INLINE_ITER") && !dp.callers.is_empty() {
+            let mut touched = dp.callers;
+            if let Some(a) = &adj_pgo {
+                for c in &dp.callees {
+                    if let Some(v) = a.callers_of.get(c) {
+                        touched.extend(v.iter().cloned());
+                    }
+                }
+            }
+            pt!(
+                prof,
+                cgu,
+                "inline2-pgo",
+                inline::run(ctx, st, mode, None, false, Some(&touched), &mut adj_pgo)
+            );
+        }
+    }
     // `PLIRON_PARTINLINE=1` (opt-in): the entry guard of a callee the
     // inliner kept (enum drop glue: return unless the variant owns
     // something) is copied in front of each call, so the passes below fold

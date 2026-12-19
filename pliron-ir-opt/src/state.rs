@@ -900,6 +900,9 @@ pub struct State {
     /// that together carry 99% of all counted executions (LLVM's
     /// `ProfileSummary` hot threshold). A call site at or above it is hot.
     pub prof_hot: Option<u64>,
+    /// Temporarily suppress PGO inline thresholds for the plain first phase
+    /// of `PLIRON_PGO_INLINE_TWOPHASE=1`.
+    pub pgo_inline_suppress: bool,
     /// Terminator → count per successor slot (from edge counters and
     /// single-pred block counts); drives profile-weighted block layout
     /// and `expect` seeding.
