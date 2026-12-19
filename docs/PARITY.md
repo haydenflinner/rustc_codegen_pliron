@@ -893,8 +893,10 @@ in the scoreboard and in the linked history files.
   levers the fresh five-input
   ctime geomean was 1.412; syn was 1.275 / 163 MiB absolute.
   `PLIRON_IRCOMPACT` is now default-on (2026-12-07) after exact output
-  identity evidence; `PLIRON_CONSTINTER` remains opt-in because of the
-  wasm matmul cost below. xfacts keys
+  identity evidence; **`PLIRON_CONSTINTER` is now default-on
+  (2026-12-18, `c4b1f9cb`)** after fixing the wasm `matmul` blocker in
+  `indvars::run_loop` (`27961102`: `self_incs` + deterministic target
+  order; `history/2026-12-18-constinter-indvars.md`). xfacts keys
   and `MEMCACHE` are
   not the gap; parallel live CGU IR inventory is. `INFLIGHT=4` proves
   the inventory term (-196 MiB on syn) but costs too much wall;
@@ -906,23 +908,27 @@ in the scoreboard and in the linked history files.
   byte-identical, but median peak RSS falls only 26.7 MiB (853.0 ->
   826.3) with a possible small wall cost, because much of the peak is
   stage-A high water before the boundary and the untouched op/block slot
-  arenas now dominate. The larger follow-on is `PLIRON_CONSTINTER=1`:
-  syn had 378,480 constant undef shells at publish but only 27,764
-  distinct constants. Interning removes 349,516 live shell ops (-36.1%
-  of arena ops) and cuts median peak RSS 85.8 MiB (853.7 -> 767.9),
-  about a third of syn's gap to LLVM. It is deterministic and
-  gate-clean but not byte-identical (syn text -672 B), because shared
-  constant identity changes downstream optimization. Runtime was
-  measured 2026-12-07 (`history/2026-12-07-memory-flip-runtime.md`):
-  `IRCOMPACT` changes no generated code on the native or wasm kernels
-  and is default-on; `CONSTINTER` is no-loss on the native kernels (`hmget` -2.85%
-  instructions) but costs wasm `matmul` +12% (0.46x -> 0.52x LLVM), so
-  it remains opt-in until that is fixed or it is flipped native-only
-  after a held-out run. Dead-shell sweeping
-  was measured as only single-digit MiB upside and rejected; slot-arena
-  compaction needs a global operation/value identity remap or a stable
-  value-id representation, so the next tractable structural lever is
-  span-garbage prevention rather than a boundary compactor.
+  arenas now dominate. The larger follow-on is `PLIRON_CONSTINTER`
+  (now default-on): syn had 378,480 constant undef shells at publish but
+  only 27,764 distinct constants; interning removes 349,516 live shell
+  ops (-36.1% of arena ops) and cuts fresh `harness/ctime.py --runs 3`
+  peak RSS geomean **1.386x (76) -> 1.326x (80)** (`syn` 784.0 -> 726.7
+  MiB, `regex-syntax` 437.9 -> 413.9, `regex-wasm` 372.6 -> 349.4) and
+  CMP wall geomean **0.957x (103) -> 0.923x (106)**, with SIZ neutral
+  (1.145x; linked wasm bench module 124,495 -> 124,217 B). On wasm,
+  fixing `indvars::run_loop` dropped the bench module 125,096 ->
+  124,495 B even before `CONSTINTER`, turned `matmul` under
+  `CONSTINTER` from +13.3% to -0.2% [-0.2%..0.1%], and left 176/180
+  bench functions instruction-identical (all 16 wasm kernels flat,
+  geomean 1.002). Post-`CONSTINTER` `PLIRON_MEM_MARK=1` puts the next
+  single-CGU peak on `regex-wasm` at `wasm-pA` (+53 MiB queuing lowered
+  CLIF `FnJob`s while the 78 MB `Context` is still live, then parallel
+  `phaseB` to 349 MiB). Dead-shell sweeping was measured as only
+  single-digit MiB upside and rejected; slot-arena compaction needs a
+  global operation/value identity remap or a stable value-id
+  representation, so the next tractable structural lever is
+  span-garbage prevention or bounded `FnJob` lowering backpressure
+  rather than a boundary compactor.
 
 ### Code size
 
