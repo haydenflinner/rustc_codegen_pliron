@@ -4997,3 +4997,17 @@ AVX1-only 256-bit `ymm` lowering for float and bitwise/shuffle ops
 - Lowered `x86_vshufpd_imm` and `x86_vblendpd_imm` to AVX1 `vshufpd_yi` and
   `vblendpd_yi` (`external.rs` updated with the 8 float bitwise `_y` forms).
 Regression: `pliron-clif-opt/tests/x64_avx1_ymm.rs`, `tests/simd_tf/main.rs`.
+
+---
+
+Guard `RELOADFOLD`/`TWOADDR` against `TAILDUP`-shared `InstIndex` aliasing
+(2026-12-19; `machinst/vcode.rs`, `rust-compression` gzip miscompile):
+- `PLIRON_TAILDUP` replays `td_items[T]`, which stores shared `InstIndex`es
+  into `self.insts`, not cloned instructions. Added unconditional guards
+  (`pos < td_copy_start && !block_is_td_source` in `PLIRON_X64_RELOADFOLD`,
+  `k + 1 >= td_copy_start || block_is_td_source` in `PLIRON_X64_TWOADDR`) so
+  neither spliced copies nor the source block mutate a shared `self.insts[ix]`
+  in place.
+- Adjusted `td_copy_start` when `RELOADFOLD` compacts folded edits at
+  positions `< td_copy_start`.
+Regression: `pliron-clif-opt/tests/x64_reloadfold_taildup.rs`.

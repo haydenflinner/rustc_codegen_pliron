@@ -5539,6 +5539,12 @@ impl<I: VCodeInst> VCode<I> {
                 }
             }
 
+            // PLIRON TAILDUP: `block` itself may be a TAILDUP source whose
+            // `InstIndex`es are replayed into predecessor blocks; neither
+            // spliced copies (`pos >= td_copy_start`) nor the source block
+            // may mutate `self.insts[ix]` in place.
+            let block_is_td_source = td_items.get(block.index()).is_some_and(Option::is_some);
+
             // PLIRON X64_RELOADFOLD (`PLIRON_X64_RELOADFOLD=0` off,
             // default on): fold a spill reload into the memory operand of
             // the single instruction it feeds. Nothing between the reload
@@ -5708,15 +5714,20 @@ impl<I: VCodeInst> VCode<I> {
                                 if squashed[ix.index()] {
                                     continue;
                                 }
-                                if let Some(cands) = candidates.get(&pos) {
-                                    for &(edit_pos, rpreg, spill_offset) in cands {
-                                        if dead_after[rpreg.index()] == 1
-                                            && self.insts[ix.index()].fold_reload_operand(
-                                                Reg::from(rpreg),
-                                                spill_offset,
-                                            )
-                                        {
-                                            folded.insert(edit_pos);
+                                // PLIRON: never mutate a TAILDUP-shared
+                                // `InstIndex` in place — spliced copies and
+                                // the source block share `self.insts[ix]`.
+                                if pos < td_copy_start && !block_is_td_source {
+                                    if let Some(cands) = candidates.get(&pos) {
+                                        for &(edit_pos, rpreg, spill_offset) in cands {
+                                            if dead_after[rpreg.index()] == 1
+                                                && self.insts[ix.index()].fold_reload_operand(
+                                                    Reg::from(rpreg),
+                                                    spill_offset,
+                                                )
+                                            {
+                                                folded.insert(edit_pos);
+                                            }
                                         }
                                     }
                                 }
@@ -5761,6 +5772,9 @@ impl<I: VCodeInst> VCode<I> {
                         }
                     }
                     if !folded.is_empty() {
+                        if td_copy_start != usize::MAX {
+                            td_copy_start -= folded.iter().filter(|&&p| p < td_copy_start).count();
+                        }
                         items = items
                             .iter()
                             .enumerate()
@@ -5785,6 +5799,12 @@ impl<I: VCodeInst> VCode<I> {
             if twoaddr {
                 twoaddr_suppressed = vec![false; items.len()];
                 for k in 0..items.len().saturating_sub(1) {
+                    // PLIRON: never mutate a TAILDUP-shared `InstIndex` in
+                    // place — both spliced copies and the source block share
+                    // `self.insts[nix]`.
+                    if k + 1 >= td_copy_start || block_is_td_source {
+                        continue;
+                    }
                     let InstOrEdit::Edit(Edit::Move { from, to }) = items[k] else {
                         continue;
                     };
