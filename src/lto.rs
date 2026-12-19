@@ -46,6 +46,8 @@ use crate::PlironCodegenBackend;
 /// Leads every encoded payload, so a foreign or truncated section fails
 /// loudly instead of decoding as garbage.
 const MAGIC: &[u8; 8] = b"PLIRLTO\0";
+/// Variant of [`MAGIC`] whose `ir` field is raw deflate (`PLIRON_LTO_Z=1`).
+const MAGIC_Z: &[u8; 8] = b"PLIRLTZ\0";
 
 /// Bump on any change to [`LtoPayload`]'s layout: postcard is not
 /// self-describing, and cargo does not rebuild dependencies when only the
@@ -89,8 +91,8 @@ impl LtoPayload {
         }
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let cap = MAGIC.len()
+    pub fn encode_with_magic(&self, magic: &[u8; 8]) -> Vec<u8> {
+        let cap = magic.len()
             + 16
             + self
                 .objects
@@ -99,14 +101,22 @@ impl LtoPayload {
                 .sum::<usize>()
             + self.ir.as_ref().map_or(0, |ir| ir.len() + 16);
         let mut out = Vec::with_capacity(cap);
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(magic);
         postcard::to_extend(self, out).expect("encode LTO payload")
     }
 
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_magic(MAGIC)
+    }
+
     pub fn decode(data: &[u8]) -> Result<Self, String> {
-        let body = data
-            .strip_prefix(MAGIC)
-            .ok_or("not a pliron LTO payload (bad magic)")?;
+        let (body, compressed) = if let Some(b) = data.strip_prefix(MAGIC) {
+            (b, false)
+        } else if let Some(b) = data.strip_prefix(MAGIC_Z) {
+            (b, true)
+        } else {
+            return Err("not a pliron LTO payload (bad magic)".to_string());
+        };
         let (version, _) = postcard::take_from_bytes::<u32>(body).map_err(|e| e.to_string())?;
         if version != VERSION {
             return Err(format!(
@@ -114,7 +124,16 @@ impl LtoPayload {
                  (rebuild the dependency with this backend)"
             ));
         }
-        postcard::from_bytes(body).map_err(|e| e.to_string())
+        let mut p: Self = postcard::from_bytes(body).map_err(|e| e.to_string())?;
+        if compressed
+            && let Some(z) = p.ir.take()
+        {
+            p.ir = Some(
+                miniz_oxide::inflate::decompress_to_vec(&z)
+                    .map_err(|e| format!("decompress LTO IR: {e:?}"))?,
+            );
+        }
+        Ok(p)
     }
 }
 
@@ -125,6 +144,16 @@ pub fn embedded_payload() -> Vec<u8> {
 
 /// Embedded payload carrying serialized pre-iropt pliron IR for cross-crate LTO.
 pub fn embedded_payload_with_ir(ir: Vec<u8>) -> Vec<u8> {
+    let level = match pliron_cfg::env_get("PLIRON_LTO_Z") {
+        Some("0") | None => None,
+        Some("1") => Some(1u8),
+        Some(v) => v.parse::<u8>().ok().filter(|&l| (1..=10).contains(&l)),
+    };
+    if let Some(lvl) = level {
+        let z = miniz_oxide::deflate::compress_to_vec(&ir, lvl);
+        drop(ir);
+        return LtoPayload::with_ir(Vec::new(), Some(z)).encode_with_magic(MAGIC_Z);
+    }
     LtoPayload::with_ir(Vec::new(), Some(ir)).encode()
 }
 

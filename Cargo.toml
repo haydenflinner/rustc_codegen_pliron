@@ -21,6 +21,7 @@ object = { version = "0.40", default-features = false, features = ["std", "read_
 # The fat-LTO payload format (src/lto.rs).
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 smallvec = "1"
 egg = "0.10"
 ascent = { version = "0.8", default-features = false }

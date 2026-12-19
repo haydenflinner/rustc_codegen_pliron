@@ -1575,6 +1575,7 @@ dependencies = [
  "cranelift-object",
  "egg",
  "gimli 0.33.0",
+ "miniz_oxide",
  "object",
  "pliron",
  "pliron-cfg",
