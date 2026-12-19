@@ -95,9 +95,13 @@ and adds `aho-corasick`, `regex-automata`, `gimli`; `--v1` replays the original 
 Baseline `ctime-v2` (macOS `aarch64`, `bb0cd03a`, `--runs 3`): **`CMP 1.015 (99)`**,
 **`MEM 1.188 (88)`**, **`SIZ 1.216 (86)`** (`86` incl. `wasmbench.wasm 1.136x`) —
 exposing **`regex-automata`** (`1.344x` wall, `1.381x` RSS `+203M`, `1.455x` text `+233 KB`)
-and `gimli` (`1.390x` text). On Linux `x86_64`, `pliron-cfg/src/jearena.rs`'s `_rjem_mallctl`
-lookup is a silent no-op (`MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0` cuts `syn`
-`765 -> 617M`, `-133M`, matching macOS).
+and `gimli` (`1.390x` text). Round 12 (`history/2026-12-19-round12-ra-gimli-linux-alloc.md`)
+attributed all three: `gimli` is **81.5% (`19,174 B`) missing `SwitchToLookupTable`**
+(`DwOp::static_string` `95.6x`, `register_name` `24–48x`); `regex-automata` is a
+`PLIRON_INLINE` cascade (`btree::node::Handle::insert_recursing` `256 -> 9,904 B`!) plus
+`TAILDUP` (`-21 KB`) and `MEMFAST_SMALLFN` (`-18 KB`), not dead generics; and Linux `rustc`
+statically links unprefixed `tikv_jemalloc_sys` (`mallctl` not in `.dynsym`), confirming
+`pliron-cfg/src/jearena.rs` is a silent no-op on `x86_64-linux`.
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
