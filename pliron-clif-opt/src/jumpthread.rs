@@ -353,38 +353,94 @@ pub fn pure_op(func: &Function, inst: Inst) -> bool {
     ) && func.dfg.inst_results(inst).len() == 1
 }
 
-/// For each block, the other blocks that use one of its values (params or results).
-fn users(func: &Function) -> FxHashMap<Block, FxHashSet<Block>> {
-    let mut out: FxHashMap<Block, FxHashSet<Block>> = FxHashMap::default();
-    let def_block = |v: Value| match func.dfg.value_def(v) {
-        ValueDef::Result(i, _) => func.layout.inst_block(i),
-        ValueDef::Param(b, _) => Some(b),
-        _ => None,
-    };
-    for b in func.layout.blocks() {
-        for inst in func.layout.block_insts(b) {
-            let mut note = |v: Value| {
-                if let Some(d) = def_block(v)
-                    && d != b
-                {
-                    out.entry(d).or_default().insert(b);
+/// Compact CSR map from each block to the other blocks that use one of its
+/// values (params or results), replacing `FxHashMap<Block, FxHashSet<Block>>`.
+struct Users {
+    range: SecondaryMap<Block, (u32, u32)>,
+    data: Vec<Block>,
+}
+
+impl Users {
+    fn build(func: &Function) -> Self {
+        let def_block = |v: Value| match func.dfg.value_def(v) {
+            ValueDef::Result(i, _) => func.layout.inst_block(i),
+            ValueDef::Param(b, _) => Some(b),
+            _ => None,
+        };
+        let mut pairs: Vec<(Block, Block)> = Vec::new();
+        let mut deg: SecondaryMap<Block, u32> = SecondaryMap::new();
+        for b in func.layout.blocks() {
+            for inst in func.layout.block_insts(b) {
+                let mut note = |v: Value| {
+                    if let Some(d) = def_block(v)
+                        && d != b
+                    {
+                        pairs.push((d, b));
+                        deg[d] += 1;
+                    }
+                };
+                for &v in func.dfg.inst_args(inst) {
+                    note(v);
                 }
-            };
-            for &v in func.dfg.inst_args(inst) {
-                note(v);
-            }
-            for bc in func.dfg.insts[inst]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                for a in bc.args(&func.dfg.value_lists) {
-                    if let BlockArg::Value(v) = a {
-                        note(v);
+                for bc in func.dfg.insts[inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
+                    for a in bc.args(&func.dfg.value_lists) {
+                        if let BlockArg::Value(v) = a {
+                            note(v);
+                        }
                     }
                 }
             }
         }
+        let mut range: SecondaryMap<Block, (u32, u32)> = SecondaryMap::new();
+        let mut cur = 0u32;
+        for b in func.layout.blocks() {
+            let d = deg[b];
+            if d > 0 {
+                range[b] = (cur, cur);
+                cur += d;
+            }
+        }
+        let mut data = vec![Block::from_u32(0); cur as usize];
+        let mut write = range.clone();
+        for (d, u) in pairs {
+            let idx = write[d].1 as usize;
+            data[idx] = u;
+            write[d].1 += 1;
+        }
+        for b in func.layout.blocks() {
+            let start = range[b].0 as usize;
+            let end = write[b].1 as usize;
+            if end > start {
+                let slice = &mut data[start..end];
+                slice.sort_unstable_by_key(|x| x.as_u32());
+                let mut w = 1usize;
+                for r in 1..slice.len() {
+                    if slice[r] != slice[w - 1] {
+                        slice[w] = slice[r];
+                        w += 1;
+                    }
+                }
+                range[b] = (start as u32, (start + w) as u32);
+            }
+        }
+        Self { range, data }
     }
-    out
+
+    #[inline]
+    fn contains(&self, def_b: Block, use_b: Block) -> bool {
+        let (s, e) = self.range[def_b];
+        if s == e {
+            return false;
+        }
+        let slice = &self.data[s as usize..e as usize];
+        if slice.len() <= 8 {
+            slice.contains(&use_b)
+        } else {
+            slice.binary_search_by_key(&use_b.as_u32(), |x| x.as_u32()).is_ok()
+        }
+    }
 }
 
 const MAX_WALK: usize = 4096;
@@ -2478,31 +2534,42 @@ struct Edit {
 /// Blocks reachable from the entry without passing `defb`, in the graph
 /// where each planned edit's `pinst -> s` edge already exists (the old
 /// `pinst -> b` edges are kept too — an over-approximation that can only
-/// reject, never accept wrongly).
+/// reject, never accept wrongly). Stored as a dense bitset indexed by block id.
 fn reach_avoid(
     func: &Function,
     cfg: &ControlFlowGraph,
     new_succs: &FxHashMap<Block, Vec<Block>>,
     defb: Block,
-) -> FxHashSet<Block> {
-    let mut seen = FxHashSet::default();
+    nwords: usize,
+    work: &mut Vec<Block>,
+) -> Vec<u64> {
+    let mut bits = vec![0u64; nwords];
     let Some(entry) = func.layout.entry_block() else {
-        return seen;
+        return bits;
     };
     if entry == defb {
-        return seen;
+        return bits;
     }
-    seen.insert(entry);
-    let mut work = vec![entry];
+    let set = |bits: &mut [u64], b: Block| -> bool {
+        let idx = b.as_u32() as usize;
+        let w = idx >> 6;
+        let m = 1u64 << (idx & 63);
+        let was = (bits[w] & m) != 0;
+        bits[w] |= m;
+        !was
+    };
+    set(&mut bits, entry);
+    work.clear();
+    work.push(entry);
     while let Some(x) = work.pop() {
         let extra = new_succs.get(&x).into_iter().flatten().copied();
         for nx in cfg.succ_iter(x).chain(extra) {
-            if nx != defb && seen.insert(nx) {
+            if nx != defb && set(&mut bits, nx) {
                 work.push(nx);
             }
         }
     }
-    seen
+    bits
 }
 
 /// Constants a block's body computes without any incoming-edge context
@@ -2525,14 +2592,28 @@ fn const_env(func: &Function, b: Block) -> FxHashMap<Value, u64> {
 }
 
 /// Blocks reachable from `s` without entering `b`, or None past MAX_WALK.
-fn region(cfg: &ControlFlowGraph, b: Block, s: Block) -> Option<Vec<Block>> {
-    let mut seen: FxHashSet<Block> = FxHashSet::default();
+fn region(
+    cfg: &ControlFlowGraph,
+    b: Block,
+    s: Block,
+    stamp: &mut SecondaryMap<Block, u32>,
+    epoch: &mut u32,
+    work: &mut Vec<Block>,
+) -> Option<Vec<Block>> {
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        stamp.clear();
+        *epoch = 1;
+    }
+    let g = *epoch;
     let mut order = Vec::new();
-    let mut work = vec![s];
+    work.clear();
+    work.push(s);
     while let Some(x) = work.pop() {
-        if x == b || !seen.insert(x) {
+        if x == b || stamp[x] == g {
             continue;
         }
+        stamp[x] = g;
         order.push(x);
         if order.len() > MAX_WALK {
             return None;
@@ -2563,7 +2644,7 @@ pub(crate) fn round<'a>(
 ) -> usize {
     // Both whole-function indexes are consulted only once a candidate
     // edge actually threads — lazy so a no-work round is a linear scan.
-    let mut users_l: Option<FxHashMap<Block, FxHashSet<Block>>> = None;
+    let mut users_l: Option<Users> = None;
     let mut facts_l: Option<FxHashMap<Block, Cmp>> = None;
     let entry = func.layout.entry_block();
     let kb_on = crate::pass_enabled("PLIRON_KBITS");
@@ -2590,6 +2671,9 @@ pub(crate) fn round<'a>(
     // were being recomputed per predecessor edge — a merge block has only
     // two `s` candidates yet one walk per pred. Memoize per round.
     let mut regions: FxHashMap<(Block, Block), Option<Vec<Block>>> = FxHashMap::default();
+    let mut reg_stamp: SecondaryMap<Block, u32> = SecondaryMap::new();
+    let mut reg_gen: u32 = 0;
+    let mut reg_work: Vec<Block> = Vec::new();
     let mut fact_memo: FxHashMap<Block, Vec<Cmp>> = FxHashMap::default();
     // Per-edge scratch, cleared and reused across (pred, dest) pairs —
     // these used to be five fresh HashMap allocations per edge.
@@ -2816,7 +2900,7 @@ pub(crate) fn round<'a>(
                 }
                 let Some(reg) = regions
                     .entry((b, s))
-                    .or_insert_with(|| region(&cfg, b, s))
+                    .or_insert_with(|| region(&cfg, b, s, &mut reg_stamp, &mut reg_gen, &mut reg_work))
                     .clone()
                 else {
                     if dbg {
@@ -2828,11 +2912,10 @@ pub(crate) fn round<'a>(
                 };
                 // B's values used from `s` on (resolved), in first-use order.
                 let mut needed: Vec<Value> = Vec::new();
-                if let Some(bu) = users_l.get_or_insert_with(|| users(func)).get(&b)
-                    && reg.iter().any(|x| bu.contains(x))
-                {
+                let umap = users_l.get_or_insert_with(|| Users::build(func));
+                if reg.iter().any(|&x| umap.contains(b, x)) {
                     for &x in &reg {
-                        if !bu.contains(&x) {
+                        if !umap.contains(b, x) {
                             continue;
                         }
                         for inst in func.layout.block_insts(x) {
@@ -2902,11 +2985,8 @@ pub(crate) fn round<'a>(
                         || reg.iter().any(|x| seen.contains(x))
                         || !reg
                             .iter()
-                            .filter(|x| {
-                                users_l
-                                    .get_or_insert_with(|| users(func))
-                                    .get(&b)
-                                    .is_some_and(|bu| bu.contains(x))
+                            .filter(|&&x| {
+                                users_l.get_or_insert_with(|| Users::build(func)).contains(b, x)
                             })
                             .all(|&x| domtree.block_dominates(s, x)))
                 {
@@ -2919,12 +2999,11 @@ pub(crate) fn round<'a>(
                                 seen.contains(&pblock),
                                 reg.iter().any(|x| seen.contains(x)),
                                 reg.iter()
-                                    .filter(|x| {
-                                    users_l
-                                        .get_or_insert_with(|| users(func))
-                                        .get(&b)
-                                        .is_some_and(|bu| bu.contains(x))
-                                })
+                                    .filter(|&&x| {
+                                        users_l
+                                            .get_or_insert_with(|| Users::build(func))
+                                            .contains(b, x)
+                                    })
                                     .all(|&x| domtree.block_dominates(s, x))
                             )
                         };
@@ -2999,7 +3078,14 @@ pub(crate) fn round<'a>(
             new_succs.entry(pb).or_default().push(e.s);
         }
     }
-    let mut memo: FxHashMap<Block, FxHashSet<Block>> = FxHashMap::default();
+    let nwords = func
+        .layout
+        .blocks()
+        .map(|b| b.as_u32() as usize)
+        .max()
+        .map_or(0, |m| (m >> 6) + 1);
+    let mut reach_work: Vec<Block> = Vec::new();
+    let mut memo: FxHashMap<Block, Vec<u64>> = FxHashMap::default();
     let mut post_safe = |func: &Function, v: Value, u: Inst| -> bool {
         let pp = match func.dfg.value_def(v) {
             ValueDef::Result(di, _) => ProgramPoint::Inst(di),
@@ -3023,8 +3109,10 @@ pub(crate) fn round<'a>(
         }
         let r = memo
             .entry(db)
-            .or_insert_with(|| reach_avoid(func, &cfg, &new_succs, db));
-        !r.contains(&ub)
+            .or_insert_with(|| reach_avoid(func, &cfg, &new_succs, db, nwords, &mut reach_work));
+        let idx = ub.as_u32() as usize;
+        let w = idx >> 6;
+        w >= r.len() || (r[w] & (1u64 << (idx & 63))) == 0
     };
     let mut benvs: FxHashMap<Block, FxHashMap<Value, u64>> = FxHashMap::default();
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
