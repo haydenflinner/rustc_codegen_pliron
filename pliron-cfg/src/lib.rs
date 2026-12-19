@@ -747,11 +747,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // all 19 workloads with it, vm_mandelbrot and vm_physics are two
     // points better and the rest equal, the kernel module is identical.
     "PLIRON_WASM_SMALLCOPY",
-    // Not here: `PLIRON_WASM_NOREALIGN` (N9 #9, `strip_realign`, dsa
-    // -51 KB). It shifts parse_only's hot loop by 4 bytes in TurboFan's
-    // code (identical otherwise) and parse_only goes from -10.3% to -4.4%
-    // against LLVM, tokenize turns bimodal (one layout +5.8%), 2026-11-16
-    // `--layouts=3`. Code alignment, not work, but the kernels may not lose.
+    // 2026-12-18: wasm-only `strip_realign` (N9 #9, dsa -51 KB, regex-wasm
+    // -648 B, wasmbench -201 B, kernels-wasm -75 B). The 2026-11-16
+    // `--layouts=3` parse_only delta was 4-byte loop-alignment noise: under
+    // `--perturb=8`, all 16 wasm kernels are flat (geomean 0.945 vs 0.945;
+    // parse_only +9.1% [-4.8%..9.6%] vs +9.2% [-4.5%..9.8%], tokenize -31.4%
+    // vs -32.0%). Off switch: `PLIRON_WASM_NOREALIGN=0`.
+    "PLIRON_WASM_NOREALIGN",
+    // 2026-12-18: wasm-only operand-stack ordering (`stkorder.rs`, last
+    // before `brhint`): moves values used twice next to their first use so
+    // the emitter can `local.tee` them. wasmbench -174 B, kernels-wasm
+    // -214 B, regex-wasm -5 B; `--perturb=8` across all 16 wasm kernels:
+    // geomean 0.943 vs 0.945 (flat-to-better on hashmap/hmget/iterw/sieve/
+    // tokenize). Off switch: `PLIRON_WASM_STKORDER=0`.
+    "PLIRON_WASM_STKORDER",
     // wpeep (N9 #5): unreachable code goes ahead of block elision, so a
     // block only dead code branched to is elided too
     // (`wpeep_elide::dead_exact`). dsa: untargeted blocks 78k -> 14k in
