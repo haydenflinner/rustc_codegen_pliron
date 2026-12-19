@@ -75,15 +75,18 @@ enum Edge {
 
 /// Is `op` a side-effect-free constant materializer, a dead pure address/arith
 /// op left behind by earlier passes (e.g. a folded `constload` leaving a dead
-/// `gep @str, 8` in a `None` default arm), or a `store` we may re-order into a
-/// fold (its dst/val get checked separately)?
-fn trivial_op(op: Ptr<Operation>, ctx: &Context) -> bool {
+/// `gep @str, 8` in a `None` default arm), a `lifetime.{start,end}` marker,
+/// or a `store` we may re-order into a fold (its dst/val get checked separately)?
+fn trivial_op(op: Ptr<Operation>, st: &State, ctx: &Context) -> bool {
     if Operation::is_op::<ConstantOp>(op, ctx)
         || Operation::is_op::<UndefOp>(op, ctx)
         || Operation::is_op::<PoisonOp>(op, ctx)
         || Operation::is_op::<ZeroOp>(op, ctx)
         || Operation::is_op::<StoreOp>(op, ctx)
     {
+        return true;
+    }
+    if is_lifetime_marker(op, st) {
         return true;
     }
     if Operation::is_op::<GetElementPtrOp>(op, ctx)
@@ -101,7 +104,204 @@ fn trivial_op(op: Ptr<Operation>, ctx: &Context) -> bool {
     false
 }
 
-fn edge_of(ctx: &Context, dest: Ptr<BasicBlock>, opds: &[Value]) -> Edge {
+fn is_lifetime_marker(op: Ptr<Operation>, st: &State) -> bool {
+    matches!(
+        st.intrinsics.get(op).map(|s| s.as_str()),
+        Some("llvm.lifetime.start" | "llvm.lifetime.end")
+    )
+}
+
+fn is_lifetime_end_of(op: Ptr<Operation>, st: &State, ctx: &Context, base: Value) -> bool {
+    st.intrinsics.get(op).map(|s| s.as_str()) == Some("llvm.lifetime.end")
+        && op.deref(ctx).get_num_operands() >= 2
+        && op.deref(ctx).get_operand(ctx, 1) == base
+}
+
+/// Follow constant-offset `llvm.getelementptr` ops to `(base, byte_offset)`.
+fn slot_of(ctx: &Context, st: &State, mut p: Value) -> (Value, i64) {
+    let mut off = 0i64;
+    for _ in 0..8 {
+        let Some(op) = p.defining_op() else { break };
+        if !Operation::is_op::<GetElementPtrOp>(op, ctx)
+            || op.deref(ctx).get_num_operands() < 1
+        {
+            break;
+        }
+        let Some(d) = crate::sroa::gep_offset(ctx, st, op) else { break };
+        let Some(new_off) = off.checked_add(d) else { break };
+        off = new_off;
+        p = op.deref(ctx).get_operand(ctx, 0);
+    }
+    (p, off)
+}
+
+/// True if every use of `op`'s results is a `StoreOp` address (or `LoadOp`
+/// address when `allow_load`) inside `blk`.
+fn addr_op_local_to(
+    ctx: &Context,
+    op: Ptr<Operation>,
+    blk: Ptr<BasicBlock>,
+    allow_load: bool,
+) -> bool {
+    let res: Vec<Value> = op.deref(ctx).results(ctx).collect();
+    for r in res {
+        for u in r.uses(ctx) {
+            let uop = u.user_op();
+            if uop.deref(ctx).get_parent_block() != Some(blk) {
+                return false;
+            }
+            if Operation::is_op::<StoreOp>(uop, ctx) {
+                if uop.deref(ctx).get_num_operands() < 2
+                    || uop.deref(ctx).get_operand(ctx, 1) != r
+                {
+                    return false;
+                }
+            } else if allow_load && Operation::is_op::<LoadOp>(uop, ctx) {
+                if uop.deref(ctx).get_num_operands() < 1
+                    || uop.deref(ctx).get_operand(ctx, 0) != r
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Peek through a `store -> copy_blk -> br j2` trampoline where `copy_blk`
+/// loads every field from the stored local struct, copies them to outer slots
+/// (or passes them to `j2`), ends the local struct's lifetime with
+/// `llvm.lifetime.end`, and branches to `j2`. Matches rustc's `match` returning
+/// `Option<&'static str>` / `&'static str` (e.g. `gimli`'s `static_string`).
+fn copy_trampoline(
+    ctx: &Context,
+    st: &State,
+    j: Ptr<BasicBlock>,
+    stores: &[(Value, Value)],
+) -> Option<(Ptr<BasicBlock>, Vec<Value>, Vec<(Value, Value)>)> {
+    if stores.is_empty() || j.deref(ctx).arguments(ctx).next().is_some() {
+        return None;
+    }
+    let bos = ops(ctx, j);
+    let &term = bos.last()?;
+    if !Operation::is_op::<BrOp>(term, ctx) {
+        return None;
+    }
+    let mut smap: FxHashMap<(Value, i64), Value> = FxHashMap::default();
+    let mut src_bases: Vec<Value> = Vec::new();
+    for &(p, v) in stores {
+        let key = slot_of(ctx, st, p);
+        // Only bypass stores into a local `AllocaOp` whose lifetime ends in `j`.
+        if !key
+            .0
+            .defining_op()
+            .is_some_and(|d| Operation::is_op::<pliron_llvm::ops::AllocaOp>(d, ctx))
+        {
+            return None;
+        }
+        smap.insert(key, v);
+        if !src_bases.contains(&key.0) {
+            src_bases.push(key.0);
+        }
+    }
+    // Each source base must be ended by `llvm.lifetime.end` in `j` so dropping
+    // the intermediate stores when redirecting straight to `j2` is sound.
+    let mut ended: Vec<Value> = Vec::new();
+    let mut loaded: FxHashMap<Value, Value> = FxHashMap::default();
+    let mut out_stores: Vec<(Value, Value)> = Vec::new();
+    let mut seen_may_alias_store = false;
+    for &o in &bos[..bos.len() - 1] {
+        if Operation::is_op::<ConstantOp>(o, ctx)
+            || Operation::is_op::<UndefOp>(o, ctx)
+            || Operation::is_op::<PoisonOp>(o, ctx)
+            || Operation::is_op::<ZeroOp>(o, ctx)
+        {
+            continue;
+        }
+        if is_lifetime_marker(o, st) {
+            for &b in &src_bases {
+                if is_lifetime_end_of(o, st, ctx, b) && !ended.contains(&b) {
+                    ended.push(b);
+                }
+            }
+            continue;
+        }
+        if Operation::is_op::<GetElementPtrOp>(o, ctx)
+            && crate::sroa::gep_offset(ctx, st, o).is_some()
+            && addr_op_local_to(ctx, o, j, true)
+        {
+            continue;
+        }
+        if Operation::is_op::<LoadOp>(o, ctx)
+            && !st.volatile.contains(o)
+            && o.deref(ctx).get_num_operands() >= 1
+            && o.deref(ctx).get_num_results() >= 1
+        {
+            if seen_may_alias_store {
+                return None;
+            }
+            let p = o.deref(ctx).get_operand(ctx, 0);
+            let key = slot_of(ctx, st, p);
+            let &sv = smap.get(&key)?;
+            let lv = o.deref(ctx).get_result(ctx, 0);
+            if lv.get_type(ctx) != sv.get_type(ctx) {
+                return None;
+            }
+            loaded.insert(lv, sv);
+            continue;
+        }
+        if Operation::is_op::<StoreOp>(o, ctx)
+            && !st.volatile.contains(o)
+            && o.deref(ctx).get_num_operands() >= 2
+        {
+            let v = o.deref(ctx).get_operand(ctx, 0);
+            let p = o.deref(ctx).get_operand(ctx, 1);
+            // Do not allow writing back into one of the bypassed source bases.
+            let pk = slot_of(ctx, st, p);
+            if src_bases.contains(&pk.0) {
+                return None;
+            }
+            // If a store writes through a non-alloca pointer, disallow any later
+            // load from `src_bases` (it could alias the local alloca if escaped).
+            let pk_is_alloca = pk
+                .0
+                .defining_op()
+                .is_some_and(|d| Operation::is_op::<pliron_llvm::ops::AllocaOp>(d, ctx));
+            if !pk_is_alloca {
+                seen_may_alias_store = true;
+            }
+            let rv = if let Some(&sv) = loaded.get(&v) {
+                sv
+            } else if const_of(ctx, st, v).is_some() {
+                v
+            } else {
+                return None;
+            };
+            out_stores.push((p, rv));
+            continue;
+        }
+        return None;
+    }
+    if src_bases.iter().any(|b| !ended.contains(b)) {
+        return None;
+    }
+    let j2 = term.deref(ctx).get_successor(ctx, 0);
+    let mut out_vals = Vec::new();
+    for a in term.deref(ctx).operands(ctx) {
+        if let Some(&sv) = loaded.get(&a) {
+            out_vals.push(sv);
+        } else if const_of(ctx, st, a).is_some() {
+            out_vals.push(a);
+        } else {
+            return None;
+        }
+    }
+    Some((j2, out_vals, out_stores))
+}
+
+fn edge_of(ctx: &Context, st: &State, dest: Ptr<BasicBlock>, opds: &[Value]) -> Edge {
     if !opds.is_empty() {
         return Edge::Join { j: dest, vals: opds.to_vec(), stores: vec![] };
     }
@@ -109,13 +309,18 @@ fn edge_of(ctx: &Context, dest: Ptr<BasicBlock>, opds: &[Value]) -> Edge {
     let Some(&term) = bos.last() else {
         return Edge::Other;
     };
-    if !bos[..bos.len() - 1].iter().all(|&o| trivial_op(o, ctx)) {
+    if !bos[..bos.len() - 1].iter().all(|&o| {
+        trivial_op(o, st, ctx)
+            || (Operation::is_op::<GetElementPtrOp>(o, ctx)
+                && crate::sroa::gep_offset(ctx, st, o).is_some()
+                && addr_op_local_to(ctx, o, dest, false))
+    }) {
         return Edge::Other;
     }
     // `llvm.store *ptr <- val`: operands are [value, ptr].
     let mut stores = vec![];
     for &o in &bos[..bos.len() - 1] {
-        if Operation::is_op::<StoreOp>(o, ctx) {
+        if Operation::is_op::<StoreOp>(o, ctx) && o.deref(ctx).get_num_operands() >= 2 {
             let v = o.deref(ctx).get_operand(ctx, 0);
             let p = o.deref(ctx).get_operand(ctx, 1);
             stores.push((p, v));
@@ -123,7 +328,12 @@ fn edge_of(ctx: &Context, dest: Ptr<BasicBlock>, opds: &[Value]) -> Edge {
     }
     if Operation::is_op::<BrOp>(term, ctx) {
         let d = term.deref(ctx).get_successor(ctx, 0);
-        let vals = term.deref(ctx).operands(ctx).collect();
+        let vals: Vec<Value> = term.deref(ctx).operands(ctx).collect();
+        if vals.is_empty() && !stores.is_empty() {
+            if let Some((j2, fvals, fstores)) = copy_trampoline(ctx, st, d, &stores) {
+                return Edge::Join { j: j2, vals: fvals, stores: fstores };
+            }
+        }
         return Edge::Join { j: d, vals, stores };
     }
     if Operation::is_op::<ReturnOp>(term, ctx) {
@@ -291,7 +501,7 @@ fn analyze(ctx: &Context, st: &State, swb: Ptr<BasicBlock>, swop: Ptr<Operation>
     }
     let ddest = sw.default_dest(ctx);
     let dopds = sw.default_dest_operands(ctx);
-    let dflt = edge_of(ctx, ddest, &dopds);
+    let dflt = edge_of(ctx, st, ddest, &dopds);
 
     let mut join: Option<Ptr<BasicBlock>> = None;
     let mut ret = false;
@@ -338,7 +548,7 @@ fn analyze(ctx: &Context, st: &State, swb: Ptr<BasicBlock>, swop: Ptr<Operation>
 
     for c in &cases {
         let v = c.value.value().to_u64();
-        match edge_of(ctx, c.dest, &c.dest_opds) {
+        match edge_of(ctx, st, c.dest, &c.dest_opds) {
             Edge::Join { j, vals, stores } => {
                 if ret {
                     return None;
@@ -1408,5 +1618,77 @@ mod tests {
         let st = &mut State::default();
         setup(ctx, st, input);
         assert_eq!(fold_switches(ctx, st), 0);
+    }
+
+    /// Rustc's `match -> temp alloca -> copy_blk (load, store out, lifetime.end) -> join`
+    /// shape (`gimli`'s `DwOp::static_string`, `Display::fmt`) folds through the trampoline.
+    #[test]
+    fn folds_copy_trampoline() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i8) variadic = false> [] {
+          ^entry(x: builtin.integer i8):
+            sz = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            tmp = llvm.alloca [builtin.integer i64 x sz] : llvm.ptr (0);
+            out = llvm.alloca [builtin.integer i64 x sz] : llvm.ptr (0);
+            llvm.switch x, ^default()
+            [
+              { <0: i8> : ^bb0() },
+              { <1: i8> : ^bb1() },
+              { <2: i8> : ^bb2() },
+              { <3: i8> : ^bb3() }
+            ]
+            ^bb0():
+            c0 = llvm.constant <builtin.integer <10: i64>> : builtin.integer i64;
+            llvm.store *tmp <- c0 [align : 8];
+            llvm.br ^copy()
+            ^bb1():
+            c1 = llvm.constant <builtin.integer <20: i64>> : builtin.integer i64;
+            llvm.store *tmp <- c1 [align : 8];
+            llvm.br ^copy()
+            ^bb2():
+            c2 = llvm.constant <builtin.integer <35: i64>> : builtin.integer i64;
+            llvm.store *tmp <- c2 [align : 8];
+            llvm.br ^copy()
+            ^bb3():
+            c3 = llvm.constant <builtin.integer <40: i64>> : builtin.integer i64;
+            llvm.store *tmp <- c3 [align : 8];
+            llvm.br ^copy()
+            ^copy():
+            lv = llvm.load tmp [align : 8] : builtin.integer i64;
+            llvm.store *out <- lv [align : 8];
+            le0 = llvm.call_intrinsic @"llvm.lifetime.end" (sz, tmp) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+            llvm.br ^join()
+            ^default():
+            cd = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+            llvm.store *out <- cd [align : 8];
+            le1 = llvm.call_intrinsic @"llvm.lifetime.end" (sz, tmp) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+            llvm.br ^join()
+            ^join():
+            rv = llvm.load out [align : 8] : builtin.integer i64;
+            llvm.return rv
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let module = setup(ctx, st, input);
+        // Populate `st.intrinsics` as lowering does.
+        for b in blocks(ctx, module) {
+            for fop in ops(ctx, b) {
+                for fb in blocks(ctx, fop) {
+                    for o in ops(ctx, fb) {
+                        if Operation::is_op::<pliron_llvm::ops::CallIntrinsicOp>(o, ctx) {
+                            st.intrinsics.insert(o, "llvm.lifetime.end".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(fold_switches(ctx, st), 1);
+        let out = module.deref(ctx).print(ctx, &pliron::printable::State::default()).to_string();
+        assert!(!out.contains("llvm.switch"), "switch must be gone:\n{out}");
+        assert!(out.contains("__pliron_lut"), "expected LUT global:\n{out}");
     }
 }
