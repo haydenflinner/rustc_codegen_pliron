@@ -4826,3 +4826,32 @@ probe trail is worth keeping in mind: the loss was invisible to every
 serde-covered hash exactly because serde skipped the fields — a
 round-trip byte comparison proves nothing about fields serialization
 never writes.
+
+---
+
+AArch64 `PLIRON_X16_MAXFRAME=256` and `PLIRON_SLOT_VECALIGN=1` (2026-12-19;
+`=0` off for either). With `PLIRON_X16=1` alone, large frames with
+unaligned or far `I8X16` stack accesses bracket every address computation
+with `str x16, [sp, #-0x10]!` / `add x16, sp, #off` / `ldr q` /
+`ldr x16, [sp], #0x10` (1,606 pairs in `syn`, 91.3% on `off % 16 == 8`;
+818 in `regex-automata`, 85.0%). Two changes eliminate the bulk of them
+while keeping `x16` allocatable on small frames:
+
+- `regs::x16_reserved_for_frame(stackslots_size)` (`isa/aarch64/inst/regs.rs`,
+  `abi.rs`, `inst/emit.rs`) reserves `x16` whenever `stackslots_size`
+  exceeds `PLIRON_X16_MAXFRAME` (default `256`, `=0` off). Both
+  `get_machine_env_calls` and `mem_finalize` consult the same predicate
+  so they cannot disagree.
+- `ABIMachineSpec::vec_align_slots()` (`machinst/abi.rs`, defaulted `false`,
+  overridden only on `aarch64` via `regs::slot_vecalign_on()`) aligns
+  sized stack slots >= 16 B to 16 B when `PLIRON_SLOT_VECALIGN` is not `0`
+  (default on), so `I8X16` memcpy chunks hit scaled `ldr q`/`str q,
+  [sp, #uimm12]` instead of scratch-register address computation.
+
+Measured on AArch64 `ctime-v2` (release dylib, on top of
+`PLIRON_LICM_PROMOTE_MAXEXITS=4`): `2,730,069 -> 2,705,465 B`
+(`-24,604 B`, `-0.90%`), `kernels +0 B`, `syn -13,516 B (-1.28%)`,
+`regex-automata -7,536 B`, `regex-syntax -2,288 B`, `aho-corasick
+-1,072 B`, `gimli -192 B`; `harness/frames.py` `STK` `48,144 -> 48,592 B`
+vs LLVM `49,312 B` (`0.985x`). Regression test:
+`pliron-clif-opt/tests/x16_maxframe.rs`.

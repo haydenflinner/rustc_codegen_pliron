@@ -1743,7 +1743,7 @@ t_x16() {
   local cc="target/$PROF/clif-check"
   [ -x "$cc" ] || cc="target/debug/clif-check"
   if [ -x "$cc" ]; then
-    PLIRON_X16=1 "$cc" codegen tests/x16/clif "$out/x16-far.json" >/dev/null || { echo "x16: far-offset SlotOffset ICEs under PLIRON_X16=1" >&2; return 1; }
+    PLIRON_X16=1 PLIRON_X16_MAXFRAME=0 "$cc" codegen tests/x16/clif "$out/x16-far.json" >/dev/null || { echo "x16: far-offset SlotOffset ICEs under PLIRON_X16=1" >&2; return 1; }
   fi
 }
 

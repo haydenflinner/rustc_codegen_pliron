@@ -62,19 +62,32 @@ block0(v0: i64, v1: i64):
     println!("ASM_BEGIN\n{asm}ASM_END");
 }
 
-fn run_child(max_frame: &str, vec_align: &str) -> (usize, usize, String) {
+fn run_child(max_frame: Option<&str>, vec_align: Option<&str>) -> (usize, usize, String) {
     let exe = std::env::current_exe().unwrap();
-    let out = Command::new(exe)
-        .args(["--exact", "x16_maxframe_child", "--nocapture"])
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", "x16_maxframe_child", "--nocapture"])
         .env(CHILD_ENV, "1")
-        .env("PLIRON_X16", "1")
-        .env("PLIRON_X16_MAXFRAME", max_frame)
-        .env("PLIRON_SLOT_VECALIGN", vec_align)
-        .output()
-        .unwrap();
+        .env("PLIRON_X16", "1");
+    match max_frame {
+        Some(v) => {
+            cmd.env("PLIRON_X16_MAXFRAME", v);
+        }
+        None => {
+            cmd.env_remove("PLIRON_X16_MAXFRAME");
+        }
+    }
+    match vec_align {
+        Some(v) => {
+            cmd.env("PLIRON_SLOT_VECALIGN", v);
+        }
+        None => {
+            cmd.env_remove("PLIRON_SLOT_VECALIGN");
+        }
+    }
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
-        "mf={max_frame} va={vec_align} failed:\n{}\n{}",
+        "mf={max_frame:?} va={vec_align:?} failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -98,15 +111,23 @@ fn x16_maxframe_child() {
 
 #[test]
 fn x16_maxframe_and_vecalign_eliminate_scratch_brackets() {
-    let (s0, a0, _) = run_child("0", "0");
-    let (s_mf, a_mf, _) = run_child("256", "0");
-    let (s_both, a_both, out_both) = run_child("256", "1");
-    eprintln!("(0,0): saves={s0} adds={a0}; (256,0): saves={s_mf} adds={a_mf}; (256,1): saves={s_both} adds={a_both}");
+    let (s0, a0, _) = run_child(Some("0"), Some("0"));
+    let (s_mf, a_mf, _) = run_child(Some("256"), Some("0"));
+    let (s_both, a_both, out_both) = run_child(Some("256"), Some("1"));
+    let (s_def, a_def, out_def) = run_child(None, None);
+    eprintln!(
+        "(0,0): saves={s0} adds={a0}; (256,0): saves={s_mf} adds={a_mf}; (256,1): saves={s_both} adds={a_both}; default: saves={s_def} adds={a_def}"
+    );
     assert!(s0 > 0, "baseline (mf=0, va=0) must emit x16 scratch saves");
     assert_eq!(s_mf, 0, "mf=256 must reserve x16 and emit no scratch saves");
     assert_eq!(s_both, 0, "mf=256, va=1 must emit no scratch saves");
     assert!(
         a_both < a_mf,
         "va=1 must align slot+0 I8X16 accesses and drop add x16, sp, #off:\n{out_both}"
+    );
+    assert_eq!(s_def, 0, "default must reserve x16 on large frames");
+    assert_eq!(
+        a_def, a_both,
+        "default must match (mf=256, va=1):\n{out_def}"
     );
 }

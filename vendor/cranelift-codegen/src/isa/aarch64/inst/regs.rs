@@ -209,18 +209,19 @@ pub fn x16_allocatable() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_X16").as_deref() != Ok("0"))
 }
 
-/// `PLIRON_X16_MAXFRAME` (opt-in, `=0` off): when nonzero, reserve `x16` as
-/// the emit scratch in any function whose `stackslots_size` exceeds this byte
-/// threshold so far/unaligned stack accesses (`add x16, sp, #off; ldr q`) do
-/// not emit `str x16, [sp, #-0x10]!` / `ldr x16, [sp], #0x10` pairs. Small
-/// frames keep `x16` allocatable.
+/// `PLIRON_X16_MAXFRAME` (default `256` since 2026-12-19; `=0` off): when
+/// nonzero, reserve `x16` as the emit scratch in any function whose
+/// `stackslots_size` exceeds this byte threshold so far/unaligned stack
+/// accesses (`add x16, sp, #off; ldr q`) do not emit
+/// `str x16, [sp, #-0x10]!` / `ldr x16, [sp], #0x10` pairs. Small frames
+/// keep `x16` allocatable.
 pub fn x16_max_frame() -> u32 {
     static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("PLIRON_X16_MAXFRAME")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
+            .unwrap_or(256)
     })
 }
 
@@ -235,13 +236,13 @@ pub fn x16_reserved_for_frame(stackslots_size: u32) -> bool {
     max > 0 && stackslots_size > max
 }
 
-/// `PLIRON_SLOT_VECALIGN=1` (opt-in; `=0` off): on AArch64, align sized stack
-/// slots >= 16 B to 16 B so `I8X16` memcpy chunks hit scaled
-/// `ldr q`/`str q, [sp, #uimm12]` (1 insn) instead of 4-insn `x16` scratch
-/// brackets.
+/// `PLIRON_SLOT_VECALIGN` (default on since 2026-12-19; `=0` off): on
+/// AArch64, align sized stack slots >= 16 B to 16 B so `I8X16` memcpy chunks
+/// hit scaled `ldr q`/`str q, [sp, #uimm12]` (1 insn) instead of 4-insn `x16`
+/// scratch brackets.
 pub fn slot_vecalign_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_SLOT_VECALIGN").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_SLOT_VECALIGN").as_deref() != Ok("0"))
 }
 
 /// Get a reference to the second temp register. We need this in some edge cases
