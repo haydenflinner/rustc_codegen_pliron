@@ -1199,7 +1199,10 @@ fn safe_leaf(ops: &[POp], defop: &FxHashMap<Value, usize>, i: usize, v: Value) -
         if a == v {
             return true;
         }
-        if !seen.insert(a) || seen.len() > 256 {
+        if !seen.insert(a) {
+            continue;
+        }
+        if seen.len() > 256 {
             return false;
         }
         if let Some(&d) = defop.get(&a) {
@@ -1553,5 +1556,45 @@ mod tests {
         // properly-typed constant; a shared `0` class would hand it the
         // i64 leaf `x` and `safe_leaf` would leave `bm` unfolded.
         assert!(nc >= 1, "bm must resolve to a same-width constant");
+    }
+
+    /// `add(sub(x, c), c)` where both ops share the same constant `Value` `c`
+    /// (as `PLIRON_CONSTINTER=1` produces by interning identical constant
+    /// shells, or any DAG fold sharing `y` in `sub(add(x, y), y)` /
+    /// `xor(xor(x, y), y)`). `safe_leaf` must `continue` on an already-visited
+    /// operand instead of returning `false`, or the second pop of `c` aborts
+    /// the DFS before reaching `x` — the exact bug that left 3 `(v - 1) + 1`
+    /// ops unfolded in `miniz_oxide::deflate::core::compress_inner` and caused
+    /// a +14.4% `flate2_deflate` regression on x86-64.
+    #[test]
+    fn safe_leaf_handles_shared_operand() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @t: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {
+          ^entry(x: builtin.integer i64):
+            c = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+            s = llvm.sub x, c <{nsw=false,nuw=false}> : builtin.integer i64;
+            a = llvm.add s, c <{nsw=false,nuw=false}> : builtin.integer i64;
+            llvm.return a
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+        let st = &mut State::default();
+        let f = crate::inline::blocks(ctx, mop.get_operation())
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(ctx, b))
+            .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+            .unwrap();
+        let es: Vec<_> = crate::inline::ops(ctx, crate::inline::blocks(ctx, f)[0])
+            .into_iter()
+            .collect();
+        let c_val = es[0].deref(ctx).get_result(ctx, 0);
+        st.consts.insert(c_val, ConstVal::Bits(1));
+        let (_nc, nv) = run_fn(ctx, st, f);
+        assert_eq!(nv, 1, "add(sub(x, c), c) with shared c must fold to x");
     }
 }
