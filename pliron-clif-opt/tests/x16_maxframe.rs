@@ -42,10 +42,12 @@ function %far_vec_slots(i64, i64) {cc} {{
 block0(v0: i64, v1: i64):
     v2 = stack_addr.i64 ss2
     v3 = load.i8x16 notrap v2+0
-    v4 = stack_addr.i64 ss1
-    store.i8x16 notrap v3, v4+0
+    v4 = load.i8x16 notrap v2+16
+    v5 = stack_addr.i64 ss1
+    store.i8x16 notrap v3, v5+0
+    store.i8x16 notrap v4, v5+16
     store.i8x16 notrap v3, v0+0
-    store.i64 notrap v1, v4+288
+    store.i64 notrap v1, v5+288
     return
 }}"
     );
@@ -55,39 +57,55 @@ block0(v0: i64, v1: i64):
     let isa = build_isa();
     ctx.compile(&*isa, &mut ControlPlane::default()).unwrap();
     let asm = ctx.compiled_code().unwrap().vcode.clone().unwrap();
-    let saves = asm.lines().filter(|l| l.contains("str x16, [sp, #-16]!") || l.contains("str\tx16, [sp, #-0x10]!")).count();
-    let adds = asm.lines().filter(|l| l.contains("add x16, sp,") || l.contains("add\tx16, sp,")).count();
+    let saves = asm
+        .lines()
+        .filter(|l| l.contains("str x16, [sp, #-16]!") || l.contains("str\tx16, [sp, #-0x10]!"))
+        .count();
+    let adds = asm
+        .lines()
+        .filter(|l| l.contains("add x16, sp,") || l.contains("add\tx16, sp,"))
+        .count();
+    let pairs = asm
+        .lines()
+        .filter(|l| {
+            (l.contains("ldp q") || l.contains("stp q") || l.contains("ldp\tq") || l.contains("stp\tq"))
+                && l.contains("[x16")
+        })
+        .count();
     println!("X16_SAVES={saves}");
     println!("X16_ADDS={adds}");
+    println!("X16_PAIRS={pairs}");
     println!("ASM_BEGIN\n{asm}ASM_END");
 }
 
-fn run_child(max_frame: Option<&str>, vec_align: Option<&str>) -> (usize, usize, String) {
+fn run_child(
+    max_frame: Option<&str>,
+    vec_align: Option<&str>,
+    basecache: Option<&str>,
+) -> (usize, usize, usize, String) {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.args(["--exact", "x16_maxframe_child", "--nocapture"])
         .env(CHILD_ENV, "1")
         .env("PLIRON_X16", "1");
-    match max_frame {
-        Some(v) => {
-            cmd.env("PLIRON_X16_MAXFRAME", v);
-        }
-        None => {
-            cmd.env_remove("PLIRON_X16_MAXFRAME");
-        }
-    }
-    match vec_align {
-        Some(v) => {
-            cmd.env("PLIRON_SLOT_VECALIGN", v);
-        }
-        None => {
-            cmd.env_remove("PLIRON_SLOT_VECALIGN");
+    for (k, v) in [
+        ("PLIRON_X16_MAXFRAME", max_frame),
+        ("PLIRON_SLOT_VECALIGN", vec_align),
+        ("PLIRON_X16_BASECACHE", basecache),
+    ] {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
         }
     }
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
-        "mf={max_frame:?} va={vec_align:?} failed:\n{}\n{}",
+        "mf={max_frame:?} va={vec_align:?} bc={basecache:?} failed:\n{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -101,7 +119,12 @@ fn run_child(max_frame: Option<&str>, vec_align: Option<&str>) -> (usize, usize,
             .parse()
             .unwrap()
     };
-    (parse("X16_SAVES="), parse("X16_ADDS="), stdout.into_owned())
+    (
+        parse("X16_SAVES="),
+        parse("X16_ADDS="),
+        parse("X16_PAIRS="),
+        stdout.into_owned(),
+    )
 }
 
 #[test]
@@ -111,12 +134,13 @@ fn x16_maxframe_child() {
 
 #[test]
 fn x16_maxframe_and_vecalign_eliminate_scratch_brackets() {
-    let (s0, a0, _) = run_child(Some("0"), Some("0"));
-    let (s_mf, a_mf, _) = run_child(Some("256"), Some("0"));
-    let (s_both, a_both, out_both) = run_child(Some("256"), Some("1"));
-    let (s_def, a_def, out_def) = run_child(None, None);
+    let (s0, a0, _, _) = run_child(Some("0"), Some("0"), Some("0"));
+    let (s_mf, a_mf, _, _) = run_child(Some("256"), Some("0"), Some("0"));
+    let (s_both, a_both, _, out_both) = run_child(Some("256"), Some("1"), Some("0"));
+    let (s_def, a_def, _, out_def) = run_child(None, None, None);
+    let (s_bc, a_bc, p_bc, out_bc) = run_child(Some("256"), Some("0"), Some("1"));
     eprintln!(
-        "(0,0): saves={s0} adds={a0}; (256,0): saves={s_mf} adds={a_mf}; (256,1): saves={s_both} adds={a_both}; default: saves={s_def} adds={a_def}"
+        "(0,0,0): saves={s0} adds={a0}; (256,0,0): saves={s_mf} adds={a_mf}; (256,1,0): saves={s_both} adds={a_both}; default: saves={s_def} adds={a_def}; (256,0,1): saves={s_bc} adds={a_bc} pairs={p_bc}"
     );
     assert!(s0 > 0, "baseline (mf=0, va=0) must emit x16 scratch saves");
     assert_eq!(s_mf, 0, "mf=256 must reserve x16 and emit no scratch saves");
@@ -129,5 +153,10 @@ fn x16_maxframe_and_vecalign_eliminate_scratch_brackets() {
     assert_eq!(
         a_def, a_both,
         "default must match (mf=256, va=1):\n{out_def}"
+    );
+    assert_eq!(s_bc, 0, "basecache=1 must emit no scratch saves");
+    assert!(
+        a_bc < a_mf && p_bc >= 1,
+        "basecache=1 must cache x16 = sp + 8 and fuse ldp/stp q,[x16]:\n{out_bc}"
     );
 }

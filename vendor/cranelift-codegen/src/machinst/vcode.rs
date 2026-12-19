@@ -3826,6 +3826,7 @@ impl<I: VCodeInst> VCode<I> {
                 && noret_dead.as_ref().is_some_and(|d| d[block.index()])
             {
                 buffer.bind_label(MachLabel::from_block(block), state.ctrl_plane_mut());
+            state.on_new_block();
                 // PLIRON FLAGDUP: flag state cannot be assumed across a
                 // block boundary — another pred may enter without having
                 // emitted the tracked compare.
@@ -4038,6 +4039,7 @@ impl<I: VCodeInst> VCode<I> {
                         I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
                         buffer.emit_island(0, state.ctrl_plane_mut());
                         buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                        state.on_new_block();
                     }
                     t_island.set(t_island.get() + ti.elapsed());
                 } else if buffer.island_needed(lookahead) {
@@ -4045,6 +4047,7 @@ impl<I: VCodeInst> VCode<I> {
                     I::gen_jump(jump_around).emit(buffer, &self.emit_info, state);
                     buffer.emit_island(0, state.ctrl_plane_mut());
                     buffer.bind_label(jump_around, state.ctrl_plane_mut());
+                    state.on_new_block();
                 }
             };
             let emit_inst = |inst: &I,
@@ -4085,6 +4088,7 @@ impl<I: VCodeInst> VCode<I> {
                 } else {
                     inst.emit(buffer, &self.emit_info, state);
                 }
+                state.on_inst_emitted(inst);
             };
             let do_emit = |inst: &I,
                            disasm: &mut String,
@@ -4108,6 +4112,7 @@ impl<I: VCodeInst> VCode<I> {
             // Now emit the regular block body.
 
             buffer.bind_label(MachLabel::from_block(block), state.ctrl_plane_mut());
+            state.on_new_block();
             // PLIRON FLAGX: across a single-predecessor edge the flag
             // state at the pred's terminator survives — the pred is the
             // only way in — and when that terminator was a flag
@@ -6276,6 +6281,7 @@ impl<I: VCodeInst> VCode<I> {
                                         epi_label.unwrap(),
                                         state.ctrl_plane_mut(),
                                     );
+                                    state.on_new_block();
                                     for inst in epi {
                                         do_emit(&inst, &mut disasm, &mut buffer, &mut state);
                                     }
@@ -6284,6 +6290,7 @@ impl<I: VCodeInst> VCode<I> {
                                 } else {
                                     let l = buffer.get_label();
                                     buffer.bind_label(l, state.ctrl_plane_mut());
+                                    state.on_new_block();
                                     epi_label = Some(l);
                                     for inst in epi {
                                         do_emit(&inst, &mut disasm, &mut buffer, &mut state);

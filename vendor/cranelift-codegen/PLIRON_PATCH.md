@@ -4855,3 +4855,30 @@ Measured on AArch64 `ctime-v2` (release dylib, on top of
 -1,072 B`, `gimli -192 B`; `harness/frames.py` `STK` `48,144 -> 48,592 B`
 vs LLVM `49,312 B` (`0.985x`). Regression test:
 `pliron-clif-opt/tests/x16_maxframe.rs`.
+
+---
+
+AArch64 `PLIRON_X16_BASECACHE` (2026-12-19; opt-in `=1`, then default on
+`=0` off). Even with `PLIRON_X16_MAXFRAME=256` and `PLIRON_SLOT_VECALIGN=1`,
+every `off % 16 == 8` `I8X16` stack access past `255` (e.g. enum payloads
+after an 8-byte tag) still emitted `add x16, sp, #off; ldr/str q, [x16]`
+(`1,464` in `syn`, `351` in `regex-automata`). When `x16` is reserved in a
+function (`x16_reserved_for_frame`), `mem_finalize` now computes
+`x16 = sp + rem` (`rem = off % access_ty.bytes()`, i.e. `sp + 8` for
+`I8X16`), caches that base in `EmitState::x16_sp_base` across the block
+(cleared on `on_new_block`, island emission, shared epilogue labels,
+non-basecache `x16` writes in `mem_finalize`, and any instruction outside
+`Inst::preserves_x16_sp()`), and indexes subsequent accesses via scaled
+`[x16, #(off - rem)]`. `pair_amode` + `FpuLoadP128`/`FpuStoreP128` also
+fuse adjacent `off % 16 == 8` `I8X16` stack pairs into `ldp`/`stp q,
+[x16, #(off - 8)]` (emitting `add x16, sp, #8` lazily when uncached).
+Hooks: `MachInstEmitState::on_inst_emitted` (`machinst/mod.rs`, `vcode.rs`).
+
+Measured on AArch64 native objects (5 non-stub `ctime-v2` crates,
+`-C codegen-units=1`, debug dylib): **`-10,480 B` (`-0.60%`)**, 0
+regressions — `syn -8,000 B (-1.07%)` (`add x16, sp` `1,579 -> 556`,
+`ldp/stp q,[x16]` `0 -> 981`), `regex-automata -1,584 B (-0.25%)`
+(`396 -> 136`, `6 -> 152` pairs), `regex-syntax -896 B (-0.34%)`,
+`kernels`/`gimli +0 B`. Verified by `crates.py --only
+aho-corasick,regex-syntax,regex-automata` (`252/0`, `195/0`, `723/0`, 0
+pliron-only) and `pliron-clif-opt/tests/x16_maxframe.rs`.

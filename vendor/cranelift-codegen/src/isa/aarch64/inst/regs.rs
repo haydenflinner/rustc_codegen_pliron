@@ -245,6 +245,16 @@ pub fn slot_vecalign_on() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_SLOT_VECALIGN").as_deref() != Ok("0"))
 }
 
+/// `PLIRON_X16_BASECACHE=1` (opt-in; default off): when `x16` is reserved
+/// for a function (`x16_reserved_for_frame`), materialize `x16 = sp + rem`
+/// (e.g. `sp + 8` for `off % 16 == 8` `I8X16` stack accesses) and cache that
+/// base across instructions in the same basic block so subsequent aligned
+/// accesses fold into scaled `[x16, #uimm12]` with no extra `add x16, sp`.
+pub fn x16_basecache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_X16_BASECACHE").as_deref() == Ok("1"))
+}
+
 /// Get a reference to the second temp register. We need this in some edge cases
 /// where we need both the spilltmp and another temporary.
 ///

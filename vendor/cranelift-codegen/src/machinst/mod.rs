@@ -1055,6 +1055,9 @@ pub trait MachInstEmitState<I: VCodeInst>: Default + Clone + Debug {
     /// It is guaranteed to be called before any instructions are emitted.
     fn on_new_block(&mut self) {}
 
+    /// A hook called immediately after emitting an instruction.
+    fn on_inst_emitted(&mut self, _inst: &I) {}
+
     /// The [`FrameLayout`] for the function currently being compiled.
     fn frame_layout(&self) -> &FrameLayout;
 }

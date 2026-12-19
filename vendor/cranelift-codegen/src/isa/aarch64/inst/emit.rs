@@ -155,11 +155,50 @@ pub fn mem_finalize(
                 // sxtx]`. Same count, one register read less on the
                 // access, and a form every tool decodes (valgrind does
                 // not know the extended-register `ldr q`).
-                let (tmp, save) = emit_scratch_reg_avoid(
-                    basereg,
-                    avoid,
-                    x16_reserved_for_frame(state.frame_layout().stackslots_size),
-                );
+                let x16_reserved = x16_reserved_for_frame(state.frame_layout().stackslots_size);
+                // PLIRON (`PLIRON_X16_BASECACHE=1`): when `x16` is reserved in
+                // this function and `off` misses `simm9`/`uimm12` only because
+                // of alignment (e.g. `off % 16 == 8` for `I8X16` slots), keep
+                // `x16 = sp + rem` cached across the block and index every
+                // aligned access via scaled `[x16, #(off - rem)]`.
+                if sink.is_some()
+                    && x16_reserved
+                    && basereg == stack_reg()
+                    && off >= 0
+                    && x16_basecache_on()
+                {
+                    let rem = off.rem_euclid(i64::from(access_ty.bytes()));
+                    if rem != 0 {
+                        if let (Some(imm12), Some(uimm12)) = (
+                            Imm12::maybe_from_u64(rem as u64),
+                            UImm12Scaled::maybe_from_i64(off - rem, access_ty),
+                        ) {
+                            let (tmp, save) = emit_scratch_reg_avoid(basereg, avoid, true);
+                            if tmp == spilltmp_reg() && !save {
+                                let mut pre: SmallVec<[Inst; 4]> = smallvec![];
+                                if state.x16_sp_base.get() != Some(rem) {
+                                    pre.push(Inst::AluRRImm12 {
+                                        alu_op: ALUOp::Add,
+                                        size: OperandSize::Size64,
+                                        rd: Writable::from_reg(tmp),
+                                        rn: basereg,
+                                        imm12,
+                                    });
+                                    state.x16_sp_base.set(Some(rem));
+                                }
+                                return (
+                                    pre,
+                                    AMode::UnsignedOffset { rn: tmp, uimm12 },
+                                    no_post,
+                                );
+                            }
+                        }
+                    }
+                }
+                let (tmp, save) = emit_scratch_reg_avoid(basereg, avoid, x16_reserved);
+                if sink.is_some() && tmp == spilltmp_reg() {
+                    state.x16_sp_base.set(None);
+                }
                 let tmp = Writable::from_reg(tmp);
                 // While borrowed, `sp` sits 16 lower: an `sp`-relative
                 // base needs the offset bumped by the slot's size.
@@ -200,6 +239,9 @@ pub fn mem_finalize(
                     avoid,
                     x16_reserved_for_frame(state.frame_layout().stackslots_size),
                 );
+                if sink.is_some() && tmp == spilltmp_reg() {
+                    state.x16_sp_base.set(None);
+                }
                 let off = if save && basereg == stack_reg() {
                     off + 16
                 } else {
@@ -891,6 +933,10 @@ pub struct EmitState {
     ctrl_plane: ControlPlane,
 
     frame_layout: FrameLayout,
+
+    /// PLIRON (`PLIRON_X16_BASECACHE=1`): cached `x16 = sp + rem` base within
+    /// the current basic block when `x16` is reserved for this function.
+    x16_sp_base: core::cell::Cell<Option<i64>>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
@@ -899,6 +945,7 @@ impl MachInstEmitState<Inst> for EmitState {
             user_stack_map: None,
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            x16_sp_base: core::cell::Cell::new(None),
         }
     }
 
@@ -914,8 +961,108 @@ impl MachInstEmitState<Inst> for EmitState {
         self.ctrl_plane
     }
 
+    fn on_new_block(&mut self) {
+        self.x16_sp_base.set(None);
+    }
+
+    fn on_inst_emitted(&mut self, inst: &Inst) {
+        if self.x16_sp_base.get().is_some() && !inst.preserves_x16_sp() {
+            self.x16_sp_base.set(None);
+        }
+    }
+
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
+    }
+}
+
+impl Inst {
+    /// Conservative check for whether emitting `self` leaves both `x16` and
+    /// `sp` unmodified (outside `mem_finalize`, which updates `x16_sp_base`
+    /// directly). Used by `PLIRON_X16_BASECACHE=1`.
+    fn preserves_x16_sp(&self) -> bool {
+        let ok_reg = |r: Reg| r != spilltmp_reg() && r != stack_reg();
+        let ok_mem = |m: &AMode| {
+            !matches!(
+                m,
+                AMode::SPPostIndexed { .. } | AMode::SPPreIndexed { .. } | AMode::PostIndex { .. }
+            )
+        };
+        match self {
+            Inst::Nop0 | Inst::Nop4 => true,
+            Inst::FpuLoad16 { mem, .. }
+            | Inst::FpuLoad32 { mem, .. }
+            | Inst::FpuLoad64 { mem, .. }
+            | Inst::FpuLoad128 { mem, .. }
+            | Inst::FpuStore16 { mem, .. }
+            | Inst::FpuStore32 { mem, .. }
+            | Inst::FpuStore64 { mem, .. }
+            | Inst::FpuStore128 { mem, .. } => ok_mem(mem),
+            Inst::FpuLoadP64 { mem, .. }
+            | Inst::FpuLoadP128 { mem, .. }
+            | Inst::FpuStoreP64 { mem, .. }
+            | Inst::FpuStoreP128 { mem, .. } => matches!(mem, PairAMode::SignedOffset { .. }),
+            Inst::ULoad8 { rd, mem, .. }
+            | Inst::SLoad8 { rd, mem, .. }
+            | Inst::ULoad16 { rd, mem, .. }
+            | Inst::SLoad16 { rd, mem, .. }
+            | Inst::ULoad32 { rd, mem, .. }
+            | Inst::SLoad32 { rd, mem, .. }
+            | Inst::ULoad64 { rd, mem, .. } => ok_reg(rd.to_reg()) && ok_mem(mem),
+            Inst::Store8 { mem, .. }
+            | Inst::Store16 { mem, .. }
+            | Inst::Store32 { mem, .. }
+            | Inst::Store64 { mem, .. } => ok_mem(mem),
+            Inst::LoadP64 { rt, rt2, mem, .. }
+            | Inst::LoadP32 { rt, rt2, mem, .. } => {
+                ok_reg(rt.to_reg())
+                    && ok_reg(rt2.to_reg())
+                    && matches!(mem, PairAMode::SignedOffset { .. })
+            }
+            Inst::StoreP64 { mem, .. } | Inst::StoreP32 { mem, .. } => {
+                matches!(mem, PairAMode::SignedOffset { .. })
+            }
+            Inst::AluRRR { rd, .. }
+            | Inst::AluRRRR { rd, .. }
+            | Inst::AluRRImm12 { rd, .. }
+            | Inst::AluRRImmLogic { rd, .. }
+            | Inst::AluRRImmShift { rd, .. }
+            | Inst::AluRRRShift { rd, .. }
+            | Inst::AluRRRExtend { rd, .. }
+            | Inst::BitRR { rd, .. }
+            | Inst::Mov { rd, .. }
+            | Inst::MovWide { rd, .. }
+            | Inst::MovK { rd, .. }
+            | Inst::BitfieldMove { rd, .. }
+            | Inst::BitfieldMoveMod { rd, .. }
+            | Inst::CSel { rd, .. }
+            | Inst::CSInc { rd, .. }
+            | Inst::CSNeg { rd, .. } => ok_reg(rd.to_reg()),
+            Inst::FpuMove32 { .. }
+            | Inst::FpuMove64 { .. }
+            | Inst::FpuMove128 { .. }
+            | Inst::FpuMoveFromVec { .. }
+            | Inst::FpuExtend { .. }
+            | Inst::FpuRR { .. }
+            | Inst::FpuRRR { .. }
+            | Inst::FpuRRI { .. }
+            | Inst::FpuRRIMod { .. }
+            | Inst::FpuRRRR { .. }
+            | Inst::FpuCmp { .. }
+            | Inst::IntToFpu { .. }
+            | Inst::FpuRound { .. }
+            | Inst::MovToFpu { .. }
+            | Inst::FpuMoveFPImm { .. }
+            | Inst::MovToVec { .. }
+            | Inst::VecDup { .. }
+            | Inst::VecDupFromFpu { .. }
+            | Inst::VecDupFPImm { .. }
+            | Inst::VecDupImm { .. }
+            | Inst::VecExtend { .. }
+            | Inst::VecMovElement { .. }
+            | Inst::VecRRLong { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -1646,6 +1793,25 @@ impl MachInstEmit for Inst {
                 let rt = rt.to_reg();
                 let rt2 = rt2.to_reg();
                 let mem = mem.clone();
+                if let PairAMode::SignedOffset { reg, simm7 } = &mem {
+                    if matches!(self, &Inst::FpuLoadP128 { .. })
+                        && *reg == spilltmp_reg()
+                        && simm7.scale_ty == I8X16
+                        && x16_basecache_on()
+                        && x16_reserved_for_frame(state.frame_layout().stackslots_size)
+                        && state.x16_sp_base.get() != Some(8)
+                    {
+                        Inst::AluRRImm12 {
+                            alu_op: ALUOp::Add,
+                            size: OperandSize::Size64,
+                            rd: Writable::from_reg(spilltmp_reg()),
+                            rn: stack_reg(),
+                            imm12: Imm12::maybe_from_u64(8).unwrap(),
+                        }
+                        .emit(sink, emit_info, state);
+                        state.x16_sp_base.set(Some(8));
+                    }
+                }
 
                 if let Some(trap_code) = flags.trap_code() {
                     // Register the offset at which the actual load instruction starts.
@@ -1692,6 +1858,25 @@ impl MachInstEmit for Inst {
                 flags,
             } => {
                 let mem = mem.clone();
+                if let PairAMode::SignedOffset { reg, simm7 } = &mem {
+                    if matches!(self, &Inst::FpuStoreP128 { .. })
+                        && *reg == spilltmp_reg()
+                        && simm7.scale_ty == I8X16
+                        && x16_basecache_on()
+                        && x16_reserved_for_frame(state.frame_layout().stackslots_size)
+                        && state.x16_sp_base.get() != Some(8)
+                    {
+                        Inst::AluRRImm12 {
+                            alu_op: ALUOp::Add,
+                            size: OperandSize::Size64,
+                            rd: Writable::from_reg(spilltmp_reg()),
+                            rn: stack_reg(),
+                            imm12: Imm12::maybe_from_u64(8).unwrap(),
+                        }
+                        .emit(sink, emit_info, state);
+                        state.x16_sp_base.set(Some(8));
+                    }
+                }
 
                 if let Some(trap_code) = flags.trap_code() {
                     // Register the offset at which the actual store instruction starts.
@@ -4799,11 +4984,25 @@ impl MachInstEmit for Inst {
             // in play — deep spillslots are beyond `ldp`/`stp`'s simm7
             // from sp but sit just below fp (the clobber area). High-index
             // slots are within ±512 of fp there.
-            let mut cands: SmallVec<[(Reg, i64, i64); 2]> = SmallVec::new();
+            let mut cands: SmallVec<[(Reg, i64, i64); 3]> = SmallVec::new();
             cands.push((r1, o1, o2));
             if r1 == stack_reg() && state.frame_layout().setup_area_size > 0 {
                 let s2f = i64::from(state.frame_layout().sp_to_fp());
                 cands.push((fp_reg(), o1 - s2f, o2 - s2f));
+            }
+            // PLIRON (`PLIRON_X16_BASECACHE=1`): `off % 16 == 8` `I8X16`
+            // stack pairs (e.g. enum payloads after an 8-byte tag) miss
+            // `sp`/`fp`-relative `ldp q`/`stp q`, but share the cached
+            // `x16 = sp + 8` base and hit `ldp`/`stp q, [x16, #(off - 8)]`.
+            if scale_ty == I8X16
+                && r1 == stack_reg()
+                && o1 >= 0
+                && o2 >= 0
+                && o1.min(o2) % 16 == 8
+                && x16_basecache_on()
+                && x16_reserved_for_frame(state.frame_layout().stackslots_size)
+            {
+                cands.push((spilltmp_reg(), o1 - 8, o2 - 8));
             }
             for (r, a, b) in cands {
                 let size = i64::from(scale_ty.bytes());
