@@ -967,17 +967,29 @@ in the scoreboard and in the linked history files.
   Dead-shell sweeping was measured as only
   single-digit MiB upside and rejected; slot-arena compaction needs a
   global operation/value identity remap or a stable value-id
-  representation. The remaining structural lever is `vendor/pliron`'s
-  `Operation` layout (~`168–176 B`/slot: `Identifier(Cow<'static, str>)`
-  = `24 B` inside `AttributeDict`, `concrete_op` duplicated in
-  `ctx.op_kind`; interning `Identifier` as `u32` and deduplicating
-  `concrete_op` could save ~`15–25 MiB` across 8 in-flight CGUs on
-  `regex-syntax`/`syn`, deferred as a dedicated cross-repo refactor
-  since `syn` is already `1.150x`;
-  `history/2026-12-19-memfast-nodrop-parity.md`). Full-board `parity.py`
-  on `93db402c` (2026-12-19): **MEM 1.276x (82)** (`kernels` `1.269x`,
-  `kernels-wasm` `1.269x`, `regex-syntax` `1.394x`, `regex-wasm` `1.311x`,
-  `syn` `1.150x`).
+  representation. Round 6 (`history/2026-12-19-concrete-op-lto-stream-kexit2.md`)
+  landed two in-tree MEM wins: (1) removing duplicated `concrete_op`
+  from `vendor/pliron`'s `Operation` (`6b59472b`, `24 B`/slot; `syn`
+  `ops 199 -> 165 MB` `-17.1%`, `regex-syntax` `ops 67 -> 55 MB`
+  `-17.9%`), and (2) **`PLIRON_LTO_STREAM`** (`c0f57458`, default-on),
+  streaming `SerFunc` records straight into
+  `miniz_oxide::deflate::core::compress_to_output` without allocating
+  `Vec<SerFunc>`, the full uncompressed `ir: Vec<u8>`, or
+  `compress_to_vec`'s `ir.len()/2` pre-allocation (`regex-syntax`
+  `397.9/294.7 -> 391.7/286.9 MiB`, 54% of remaining `LTO_IR` gap;
+  `syn` `673.2/600.9 -> 668.8/596.4 MiB`, flat wall). The remaining
+  tractable in-tree structural lever is moving `Operation::attributes`
+  from `SmallMap<Identifier, AttrInstId, 1>` (`48 B` inline, `62,137`
+  heap `Vec` spills on `regex-syntax`, only `23` distinct static keys
+  per `PLIRON_ATTR_STATS=1`) to an `OpSpan` (`8 B`) into
+  `Context::op_attr_pool: Vec<(u32, AttrInstId)>` (`~84` lines in
+  `vendor/pliron/{src,pliron-llvm}/`, `9` in `pliron-derive/src/`, `~22`
+  outside `vendor/`; est. `~26–39 MB` net on `syn` and `~9–13 MB` net
+  on `regex-syntax`). Full-board `parity.py` on `93db402c` (2026-12-19):
+  **MEM 1.276x (82)** (`kernels` `1.269x`, `kernels-wasm` `1.269x`,
+  `regex-syntax` `1.394x`, `regex-wasm` `1.311x`, `syn` `1.150x`);
+  stacked `ctime.py --runs 3` on `745ba6f6`: **MEM 1.277x (82)**
+  (`regex-wasm` `1.299x`, `syn` `1.157x`, `regex-syntax` `1.395x`).
 
 ### Code size
 
@@ -1004,7 +1016,17 @@ in the scoreboard and in the linked history files.
   parsers, not cold blocks. Full-board `parity.py` on `93db402c`:
   **SIZ 1.157x (89)** (`kernels` `1.295x`, `kernels-wasm` `1.235x`,
   `regex-syntax` `1.239x`, `regex-wasm` `1.169x`, `syn` `0.817x` LLVM,
-  wasm bench module `1.27`).
+  wasm bench module `1.27`). Round 6
+  (`history/2026-12-19-concrete-op-lto-stream-kexit2.md`) attributed
+  `wasmbench.wasm` (`Code +18,803 B`, `Data +4,863 B` incl. `+774 B`
+  `-Zbuild-std` path prefix; `br` `3.41x`, `block` `1.86x`, `local.set`
+  `1.89x`) and landed **`PLIRON_PUNROLL_KEXIT_WASM=2`** (`745ba6f6`,
+  wasm-only because native `sortw` regressed `+18.6%` insns):
+  `wasmbench.wasm` `123,842 -> 121,421 B` (`-2,421 B`, `1.271x ->
+  1.247x`), `kernels-wasm` `-927 B` (`1.235x -> 1.200x`), `regex-wasm`
+  `-1,398 B` (`1.169x -> 1.162x`), `--perturb=8 --best` geomean
+  `1.001` (all 16 wasm kernels flat, `hmget -0.8%`). `ctime.py --runs 3`
+  on `745ba6f6` + `wasmbench.wasm 1.247`: **SIZ 1.147 (90)**.
   Inlining volume update 2026-11-10 (`d21d9da`): the inliner's
   loop-callsite bonus (`+limit*8/4` threshold) gated on warm calls
   only, so helpers carrying unexecuted panic paths got a 3x budget —
