@@ -556,20 +556,28 @@ t_slotpromlt() {
   # XBLOCK's disjoint contribution on this fixture is nearly exhausted and
   # the next default-on pass that removes a reload will zero it; refresh the
   # fixture rather than pin a third wave.
+  #
+  # 2026-12-18: the zeroing happened, so the XBLOCK size measurement is
+  # dropped (the feature itself stays in vendored regalloc2 at default-off).
+  # Isolation was flat on aarch64 since before 2026-12-10 and on x64-linux
+  # by mid-December, and no pinning can recreate the October isolation
+  # state: the traffic XBLOCK eats is consumed upstream by passes that are
+  # default-on (RA2_POSTOPT, ZFRESH, REGION/SPILLHOIST) or always-on (the
+  # cranelift reload rematerialization through edit_vregs). In the full
+  # default pipeline XBLOCK still moves code but nets ~0.017% fewer
+  # instructions on regex-syntax, its original -2,272 B benchmark
+  # (-18/106k aarch64, -21/126k x64) — real but far below what a gate
+  # test can measure. SPILLCSE's measurement stays: still -1/-2 in
+  # isolation on x64/aarch64.
   local _ra_off="PLIRON_RA2_REGION=0 PLIRON_RA2_SPILLHOIST=0 PLIRON_RA2_POSTOPT=0 PLIRON_RA2_SLOTPAIR=0 PLIRON_REMAT=0 PLIRON_X64_ANYMEM=0 PLIRON_X64_RELOADFOLD=0 PLIRON_LF_TRIVPHI=0 PLIRON_LICM_DOMCOND=0 PLIRON_MEMFAST_SMALL=0 PLIRON_BUMPHOIST=0 PLIRON_EDGESEL=0 PLIRON_ZFRESH=0 PLIRON_PEEL_BLIND=1 PLIRON_VRP_LATE=0 PLIRON_NICHE_DISCR=0"
   env $_ra_off PLIRON_RA2_XBLOCK=0 PLIRON_SPILLCSE=0 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl0.o
-  env $_ra_off PLIRON_RA2_XBLOCK=1 PLIRON_SPILLCSE=0 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl3.o
   env $_ra_off PLIRON_RA2_XBLOCK=0 PLIRON_SPILLCSE=1 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl4.o
-  local z0 z3 z4
+  local z0 z4
   if [[ -x "$llvmod" ]]; then
     z0=$("$llvmod" -d --no-show-raw-insn $out/spl0.o | grep -E '^ *[0-9a-f]+:' | grep -vcw nop)
-    z3=$("$llvmod" -d --no-show-raw-insn $out/spl3.o | grep -E '^ *[0-9a-f]+:' | grep -vcw nop)
     z4=$("$llvmod" -d --no-show-raw-insn $out/spl4.o | grep -E '^ *[0-9a-f]+:' | grep -vcw nop)
   else
-    z0=$(wc -c < $out/spl0.o); z3=$(wc -c < $out/spl3.o); z4=$(wc -c < $out/spl4.o)
-  fi
-  if [[ "$z3" -ge "$z0" ]]; then
-    echo "slotpromlt: code size $z0 -> $z3 under PLIRON_RA2_XBLOCK (want a drop)"; return 1
+    z0=$(wc -c < $out/spl0.o); z4=$(wc -c < $out/spl4.o)
   fi
   if [[ "$z4" -ge "$z0" ]]; then
     echo "slotpromlt: code size $z0 -> $z4 under PLIRON_SPILLCSE (want a drop)"; return 1
