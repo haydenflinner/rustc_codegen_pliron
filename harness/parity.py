@@ -257,7 +257,7 @@ def main():
     with open(os.path.join(OUT, "summary.json"), "w", encoding="utf-8") as jf:
         json.dump({"rev": rev, "host": host, "native": native, "wasm": wasm, "wasm_sizes": sizes,
                    "ctime": ctime, "native_geomean": gn, "wasm_geomean": gw, "stack": stack,
-                   "card": {"overall": ovr, "worst": (min(rows, key=lambda row: rating(row[3]))[0] if rows else None), "categories": {c: {"weight": w, "ratio": r, "rating": rating(r),
+                   "card": {"overall": ovr, "worst": (min(crows, key=lambda row: rating(row[3]))[0] if crows else None), "categories": {c: {"weight": w, "ratio": r, "rating": rating(r),
                                                                 "detail": d} for c, _, w, r, d in crows}}},
                   jf, indent=1)
     if hasattr(sys.stdout, "reconfigure"):

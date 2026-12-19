@@ -43,27 +43,27 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-19**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `93db402c` (`parity.py` fresh full-board run:
+nightly-2026-10-22, backend `ea8282cd` (`parity.py` fresh full-board run:
 native 19 kernels + wasm 16 kernels + `ctime` + `stack`; `COR` carried
 from the 2026-12-08 20/20 `crates.py` run). Note: `parity.py`'s wasm run
-uses single-layout `bench/wasm/run.sh` (no `--perturb`); earlier
-`--perturb=4`/`8` runs confirmed no kernel regression from
-`PLIRON_CONSTINTER`, `PLIRON_WASM_NOREALIGN`, or `PLIRON_WASM_STKORDER`
-(`history/2026-12-19-memfast-nodrop-parity.md`).
+uses single-layout `bench/wasm/run.sh` (no `--perturb`); `--perturb=8 --best`
+confirmed `PLIRON_CONSTLOAD_UNIFORM` improves geomean `0.944 -> 0.942`
+(`history/2026-12-19-round9-fnpool-constload-parity.md`).
 
-**Overall 100** (2026-12-08: 98, 2026-12-08 pre-repart: 97, 2026-12-07:
-97, 2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
+**Overall 101** (2026-12-19 Round 5: 100, 2026-12-08: 98, 2026-12-08
+pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95,
+2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **106** | **105** | **82** | **89** | **102** | **100** |
+| **107** | **103** | **89** | **91** | **102** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.919 | 106 | native 0.904 · wasm 0.935 (`93db402c`, single-layout wasm) |
-| CMP compile time | 15 | 0.934 | 105 | 5 inputs (`93db402c`; kernels 1.077x, kernels-wasm 0.774x, regex-syntax 0.987x, regex-wasm 0.787x, syn 1.097x) |
-| MEM compile memory | 10 | 1.276 | 82 | peak RSS, 5 inputs (`93db402c`; down from 1.400 / 76 via `CONSTINTER`, `NOCAP_FAST`, `WASM_LOWCAP=32`, `LTO_IR` dedup, `LTO_Z=2`) |
-| SIZ code size | 10 | 1.157 | 89 | machine code, 5 inputs + wasm module 1.27 (`93db402c`; kernels 1.295x, kernels-wasm 1.235x, regex-syntax 1.239x, regex-wasm 1.169x, syn 0.817x LLVM) |
+| SPD runtime speed | 30 | 0.911 | 107 | native 0.898 · wasm 0.925 (`ea8282cd`, single-layout wasm) |
+| CMP compile time | 15 | 0.963 | 103 | 5 inputs (`ea8282cd`; kernels 0.979x, kernels-wasm 0.855x, regex-syntax 1.046x, regex-wasm 0.818x, syn 1.153x) |
+| MEM compile memory | 10 | 1.169 | 89 | peak RSS, 5 inputs (`ea8282cd`; kernels 1.184x, kernels-wasm 1.182x, regex-syntax 1.310x, regex-wasm 1.186x, syn 1.002x LLVM) |
+| SIZ code size | 10 | 1.130 | 91 | machine code, 5 inputs + wasm module 1.14 (`ea8282cd`; `wasmbench.wasm` 110,686 vs 97,403 B; kernels 1.295x, kernels-wasm 1.200x, regex-syntax 1.239x, regex-wasm 1.162x, syn 0.817x LLVM) |
 | STK stack frames | 15 | 0.976 | 102 | regex-syntax, 339 shared fns (`48,112` B vs LLVM `49,312` B) |
 | COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (carried from 2026-12-08 run on macOS and `big-vps`) |
 
@@ -85,6 +85,18 @@ counts and firm, MEM is peak RSS and near-firm. The 12-09 `1c21e5bf`
 card (`Overall 92`, SPD `0.928`, CMP `1.272`, MEM `1.544`, SIZ
 `1.506`, STK `1.079`) was also taken under load. Windows x86-64 was
 last measured 2026-11-29.
+
+What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
+- **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
+  SPD `0.919` (106) -> `0.911` (107), Overall `100 -> 101`** across
+  `concrete_op` removal (`6b59472b`), `PLIRON_LTO_STREAM` (`c0f57458`),
+  `PLIRON_PUNROLL_KEXIT_WASM=2` (`745ba6f6`), `OpSpan` attributes
+  (`5a544758`), compact `op_kind` (`cbf608a2`), boxed `BasicBlock::attributes`
+  (`f2e4b1fb`), `PLIRON_FNPOOL_CAP=6` (`ea8282cd`), `PLIRON_CONSTLOAD_UNIFORM`
+  (`ea8282cd`), and wasm std `--remap-path-prefix` (`80351cff`).
+  `wasmbench.wasm` dropped `123,842 -> 110,686 B` (`1.271 -> 1.136x`,
+  `-13,156 B`) and `syn` peak RSS reached **`1.002x` LLVM**.
+  `PLIRON_CGU_INFLIGHT=8` strictly dominates `6/4/2` on `15*CMP+10*MEM`.
 
 What moved since 2026-12-08 (`history/2026-12-19-memfast-nodrop-parity.md`):
 - **MEM `1.400` (76) -> `1.276` (82), SIZ `1.337` (79) -> `1.157` (89),
