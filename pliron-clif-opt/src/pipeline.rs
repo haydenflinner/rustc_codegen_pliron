@@ -3537,7 +3537,14 @@ fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_slp(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = slp::run(&mut p.clctx.func, an, p.noalias, p.simd, p.target.is_x64());
+    let k = slp::run_with_scoped(
+        &mut p.clctx.func,
+        an,
+        p.noalias,
+        p.scoped_na,
+        p.simd,
+        p.target.is_x64(),
+    );
     p.dump("slp");
     k
 }
@@ -3548,7 +3555,14 @@ fn s_slp(p: &mut Pipe, an: &mut Analysis) -> usize {
 /// stores here, immediately run `loadfwd` + `dse` so temporary stack copies
 /// disappear before `egraph2`.
 fn s_slp2(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = slp::run_stores(&mut p.clctx.func, an, p.noalias, p.simd, p.target.is_x64());
+    let k = slp::run_stores_with_scoped(
+        &mut p.clctx.func,
+        an,
+        p.noalias,
+        p.scoped_na,
+        p.simd,
+        p.target.is_x64(),
+    );
     if k > 0 {
         p.dump("slp2");
         an.invalidate(&p.clctx.func);

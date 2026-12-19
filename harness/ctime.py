@@ -32,7 +32,7 @@ time goes inside one compile: rerun the pliron side with PLIRON_TIMING=1
 (per-step wall, sorted) or `samply record`; for the CLIF pipeline alone,
 `clif-check bench target/corpus/std` (no rustc). See docs/PARITY.md.
 """
-import argparse, glob, json, os, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, json, os, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -275,6 +275,35 @@ def text_bytes(paths):
     return tot or None
 
 
+def _llvm_cache_key(schema, name, args):
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    rv = subprocess.check_output([RUSTC, "-vV"], env=env, text=True).strip()
+    h = hashlib.sha256()
+    for part in (schema, name, rv, "\0".join(args)):
+        h.update(part.encode("utf-8", "replace"))
+        h.update(b"\x00")
+    return h.hexdigest()[:16]
+
+
+def _load_llvm_cache(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_llvm_cache(path, data):
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
 # r[impl verify.perf.ctime]
 def main():
     ap = argparse.ArgumentParser(usage=__doc__)
@@ -283,19 +312,32 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--v1", action="store_true", help="only the original 5 inputs (ctime-v1)")
     ap.add_argument("--json", default=os.path.join(ROOT, "target/parity/ctime.json"))
+    ap.add_argument("--llvm-cache", default="", help="save/reuse keyed stock-LLVM baselines (bytes exact; timing/RSS from saved session)")
+    ap.add_argument("--refresh-llvm", action="store_true", help="ignore existing --llvm-cache entries and overwrite them")
     a = ap.parse_args()
     prof = "debug" if a.debug_dylib else "release"
     subprocess.run(["cargo", "build", "-q"] + ([] if a.debug_dylib else ["--release"]), cwd=ROOT, check=True)
     backend = os.path.join(ROOT, f"target/{prof}/{LIB}rustc_codegen_pliron.{SO}")
     only = set(filter(None, a.only.split(",")))
     schema = "ctime-v1" if a.v1 else "ctime-v2"
+    lcache = _load_llvm_cache(a.llvm_cache) if a.llvm_cache else {}
+    lcache_dirty = False
+    if a.llvm_cache:
+        print(f"[llvm-cache: {a.llvm_cache} — llvm_bytes exact; wall/RSS from saved session when reused]", flush=True)
     rows = []
     print(f"{'input':<14} {'LLVM':>9} {'pliron':>9} {'ratio':>7}   ({schema}, {prof} dylib, median of {a.runs}; peak RSS and output size go to the JSON)")
     for name, args in inputs(v1=a.v1).items():
         if only and name not in only:
             continue
         res, rss, size = {}, {}, {}
+        ckey = _llvm_cache_key(schema, name, args) if a.llvm_cache else ""
+        reused = False
         for side, be in (("llvm", None), ("pliron", backend)):
+            if side == "llvm" and a.llvm_cache and not a.refresh_llvm and ckey in lcache:
+                ent = lcache[ckey]
+                res["llvm"], rss["llvm"], size["llvm"] = ent.get("s"), ent.get("rss"), ent.get("bytes")
+                reused = True
+                continue
             ts, rs = [], []
             for _ in range(a.runs):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -309,14 +351,21 @@ def main():
             ok = len(ts) == a.runs
             res[side] = statistics.median(ts) if ok else None
             rss[side] = statistics.median(rs) if ok else None
+            if side == "llvm" and ok and a.llvm_cache:
+                lcache[ckey] = {"input": name, "s": res["llvm"], "rss": rss["llvm"], "bytes": size.get("llvm"), "when": int(time.time()), "runs": a.runs}
+                lcache_dirty = True
         ratio = res["pliron"] / res["llvm"] if res["llvm"] and res["pliron"] else None
         q = lambda d: d["pliron"] / d["llvm"] if d.get("llvm") and d.get("pliron") else None
         rows.append({"input": name, "llvm_s": res["llvm"], "pliron_s": res["pliron"], "ratio": ratio,
                      "llvm_rss": rss.get("llvm"), "pliron_rss": rss.get("pliron"), "rss_ratio": q(rss),
-                     "llvm_bytes": size.get("llvm"), "pliron_bytes": size.get("pliron"), "size_ratio": q(size)})
+                     "llvm_bytes": size.get("llvm"), "pliron_bytes": size.get("pliron"), "size_ratio": q(size),
+                     "llvm_cached": reused})
         f = lambda s: f"{s * 1000:8.0f}ms" if s else "   failed"
-        print(f"{name:<14} {f(res['llvm'])} {f(res['pliron'])} {ratio:6.2f}x" if ratio else
-              f"{name:<14} {f(res['llvm'])} {f(res['pliron'])}       -", flush=True)
+        tag = " (llvm cached)" if reused else ""
+        print((f"{name:<14} {f(res['llvm'])} {f(res['pliron'])} {ratio:6.2f}x{tag}" if ratio else
+               f"{name:<14} {f(res['llvm'])} {f(res['pliron'])}       -{tag}"), flush=True)
+    if lcache_dirty:
+        _save_llvm_cache(a.llvm_cache, lcache)
     os.makedirs(os.path.dirname(a.json), exist_ok=True)
     rev = subprocess.run(SH + ["harness/src-rev.sh"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     json.dump({"schema": schema, "rev": rev, "profile": prof, "runs": a.runs, "rows": rows, "when": int(time.time())},

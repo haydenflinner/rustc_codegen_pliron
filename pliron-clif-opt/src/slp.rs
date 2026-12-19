@@ -383,6 +383,8 @@ struct Ctx<'a> {
     /// Lazy `(param_src, isolated_roots)` + `noalias` for proving non-escaping
     /// stack slots disjoint from pointer parameters in `analyze`.
     na: &'a FxHashSet<Value>,
+    scoped_na: &'a FxHashSet<Value>,
+    slp_noalias: bool,
     ps_iso: &'a mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
 }
 
@@ -2094,6 +2096,8 @@ fn try_block<'d>(
     uses: &mut Option<Uses<'d>>,
     dead_set: &'d std::cell::RefCell<FxHashSet<Inst>>,
     na: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    slp_noalias: bool,
     ps_iso: &mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
     block: Block,
     x64: bool,
@@ -2233,6 +2237,8 @@ fn try_block<'d>(
                                 tloads: Vec::new(),
                                 tree: FxHashSet::default(),
                                 na,
+                                scoped_na,
+                                slp_noalias,
                                 ps_iso,
                             }
                             .analyze(&run);
@@ -2419,7 +2425,16 @@ impl Ctx<'_> {
             (&e.0, &e.1)
         };
         if let (Some(ma), Some(mb)) = (mem_range(func, ps, na, ia), mem_range(func, ps, na, ib)) {
-            return !may_overlap(ma, mb, iso);
+            if !may_overlap(ma, mb, iso) {
+                return true;
+            }
+            // Opt-in `PLIRON_SLP_NOALIAS=1`: two distinct function-level
+            // `noalias` entry parameters (`na \ scoped_na`) cannot alias.
+            if self.slp_noalias
+                && entry_noalias_disjoint(func, self.na, self.scoped_na, ma.0, mb.0)
+            {
+                return true;
+            }
         }
         false
     }
@@ -2585,6 +2600,31 @@ impl Ctx<'_> {
     }
 }
 
+fn entry_noalias_disjoint(
+    func: &Function,
+    na: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    a: crate::loadfwd::Root,
+    b: crate::loadfwd::Root,
+) -> bool {
+    use crate::loadfwd::Root;
+    let (Root::V(va), Root::V(vb)) = (a, b) else {
+        return false;
+    };
+    if va == vb {
+        return false;
+    }
+    let Some(entry) = func.layout.entry_block() else {
+        return false;
+    };
+    let is_fn_na = |v: Value| {
+        na.contains(&v)
+            && !scoped_na.contains(&v)
+            && matches!(func.dfg.value_def(v), ValueDef::Param(bl, _) if bl == entry)
+    };
+    is_fn_na(va) && is_fn_na(vb)
+}
+
 /// Pack lane-wise scalar inst trees feeding adjacent stores into vector ops.
 pub fn run(
     func: &mut Function,
@@ -2593,7 +2633,21 @@ pub fn run(
     simd: bool,
     x64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, true)
+    let empty = FxHashSet::default();
+    run_inner(func, an, na, &empty, simd, x64, true, slp_noalias_enabled())
+}
+
+/// Like [`run`], passing `scoped_na` so `PLIRON_SLP_NOALIAS=1` excludes
+/// region-scoped `noalias` parameters.
+pub(crate) fn run_with_scoped(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+) -> usize {
+    run_inner(func, an, na, scoped_na, simd, x64, true, slp_noalias_enabled())
 }
 
 /// Store-seeded half of [`run`] only (no xpack): cheap post-`mergechain`
@@ -2605,16 +2659,35 @@ pub fn run_stores(
     simd: bool,
     x64: bool,
 ) -> usize {
-    run_inner(func, an, na, simd, x64, false)
+    let empty = FxHashSet::default();
+    run_inner(func, an, na, &empty, simd, x64, false, slp_noalias_enabled())
+}
+
+/// Like [`run_stores`], passing `scoped_na` for `PLIRON_SLP_NOALIAS=1`.
+pub(crate) fn run_stores_with_scoped(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
+    simd: bool,
+    x64: bool,
+) -> usize {
+    run_inner(func, an, na, scoped_na, simd, x64, false, slp_noalias_enabled())
+}
+
+fn slp_noalias_enabled() -> bool {
+    pliron_cfg::env_is("PLIRON_SLP_NOALIAS", "1")
 }
 
 fn run_inner(
     func: &mut Function,
     an: &mut crate::pipeline::Analysis,
     na: &FxHashSet<Value>,
+    scoped_na: &FxHashSet<Value>,
     simd: bool,
     x64: bool,
     do_xpack: bool,
+    slp_noalias: bool,
 ) -> usize {
     // This is the first owned pass after the if-conversion point where the
     // scalar enum-offset chains are fully exposed. The rewrite is target
@@ -2664,6 +2737,8 @@ fn run_inner(
             &mut uses,
             &dead_set,
             na,
+            scoped_na,
+            slp_noalias,
             &mut ps,
             block,
             x64,
@@ -5275,5 +5350,84 @@ mod tests {
             text.matches("load.i32x4 notrap v10").count() == 4,
             "expected all 4 vector loads rooted on dominating `v10` for LCSE:\n{text}"
         );
+    }
+
+    #[test]
+    fn ipv6_bitand_assign_packs_with_entry_noalias() {
+        let mut body = String::new();
+        for i in 0..16 {
+            let la = 10 + i * 3;
+            let lb = la + 1;
+            let op = la + 2;
+            body.push_str(&format!(
+                "            v{la} = load.i8 notrap v0+{i}\n            v{lb} = load.i8 notrap readonly can_move v1+{i}\n            v{op} = band v{la}, v{lb}\n            store notrap v{op}, v0+{i}\n"
+            ));
+        }
+        let src = format!(
+            "function %ipv6_bitand(i64, i64) {{\n        block0(v0: i64, v1: i64):\n{body}            return\n        }}"
+        );
+
+        let parse = || {
+            let f = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+            let b0 = f.layout.entry_block().unwrap();
+            let ps = f.dfg.block_params(b0);
+            let mut na = FxHashSet::default();
+            na.insert(ps[0]);
+            na.insert(ps[1]);
+            (f, na)
+        };
+
+        // Without `slp_noalias`, interleaved `v0`/`v1` accesses stay scalar.
+        let (mut f_off, na_off) = parse();
+        let mut an_off = crate::pipeline::Analysis::default();
+        let n_off = run_inner(
+            &mut f_off,
+            &mut an_off,
+            &na_off,
+            &FxHashSet::default(),
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(n_off, 0, "expected off mode to leave ipv6 scalar:\n{f_off}");
+
+        // With `slp_noalias` and both entry params in `na \ scoped_na`, packs to 1x i8x16.
+        let (mut f_on, na_on) = parse();
+        let mut an_on = crate::pipeline::Analysis::default();
+        let n_on = run_inner(
+            &mut f_on,
+            &mut an_on,
+            &na_on,
+            &FxHashSet::default(),
+            true,
+            true,
+            false,
+            true,
+        );
+        let text_on = format!("{f_on}");
+        assert_eq!(n_on, 16, "expected 16 lanes packed:\n{text_on}");
+        assert_eq!(
+            text_on.matches("store notrap").count(),
+            1,
+            "expected one i8x16 store:\n{text_on}"
+        );
+
+        // Guard: if either parameter is in `scoped_na`, must NOT pack.
+        let (mut f_sc, na_sc) = parse();
+        let mut scoped = FxHashSet::default();
+        scoped.insert(*na_sc.iter().next().unwrap());
+        let mut an_sc = crate::pipeline::Analysis::default();
+        let n_sc = run_inner(
+            &mut f_sc,
+            &mut an_sc,
+            &na_sc,
+            &scoped,
+            true,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(n_sc, 0, "scoped_na must block entry_noalias_disjoint:\n{f_sc}");
     }
 }
