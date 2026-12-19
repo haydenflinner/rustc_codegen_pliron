@@ -4994,14 +4994,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
             let lim = *SMALLFN
                 .get_or_init(|| crate::env_get("PLIRON_MEMFAST_SMALLFN").and_then(|s| s.parse().ok()).unwrap_or(0));
             if lim > 0 {
-                let mut ops = 0usize;
-                for b in &pblocks {
-                    ops += b.deref(ctx).iter(ctx).count();
-                    if ops > lim {
-                        break;
+                let is_drop = crate::env_is("PLIRON_MEMFAST_NODROP", "1")
+                    && CUR_FN.with(|c| {
+                        let s = c.borrow();
+                        crate::inline::is_drop_glue_sym(&s) || s.contains("4Drop4drop")
+                    });
+                if !is_drop {
+                    let mut ops = 0usize;
+                    for b in &pblocks {
+                        ops += b.deref(ctx).iter(ctx).count();
+                        if ops > lim {
+                            break;
+                        }
                     }
+                    self.small_fn = ops <= lim;
                 }
-                self.small_fn = ops <= lim;
             }
         }
         if self.ltundef && !crate::env_is("PLIRON_LTUNDEF_ALL", "1") {
