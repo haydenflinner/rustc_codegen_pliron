@@ -317,3 +317,22 @@ Fixed `bench/appbench-ext/run.py` for Windows (`.exe` suffix and forward-slash `
 | **GEOMEAN (5)** | | | **1.622x** | **5/5 OK** |
 
 `fft_f64` reproduces the x86-64 AVX gap on Windows MSVC (`11.591x`, routed to `mem-siz`).
+
+## 7. Round 5: End-to-end verification of `03d5be10` (`rust-compression`) and `f7bbf822` (`rapier`) at `cca42808`
+
+Built fresh `cca42808` release `.so` (`72M`) in `/root/pliron-cb-x64` on `big-vps` x86-64 Linux (includes both `03d5be10` RELOADFOLD/TWOADDR TAILDUP-aliasing fix and `f7bbf822` `llvm.x86.sse.{st,ld}mxcsr` stubs):
+
+- **Sightglass `rust-compression`** (`default.input` 60,000 B, SHA256 `2fd0accb2633950c2988d7ef3b550b1ef8ad35401626fd8ae3fd0564b102f876`):
+  - `STOCK_RC=0`, **`PLIRON_RC=0`**
+  - gzip: **`220 B`**, SHA256 `320970fc194d8605e3965b6a7f310b24672eeabb2dc70c5d8542d532da39fcfe` (`GZ_BYTE_EXACT=OK`)
+  - brotli: **`31 B`**, SHA256 `49e1c2e4de2e57cf8bbccd250c31869f809ecd1c0cd865cfbc59c444e6e26805` (`BR_BYTE_EXACT=OK`)
+- **`rapier-a306004de244` (`--deps stock`)**:
+  - `rapier2d --lib`: **`ok` (16/0)** — `collider_removal_before_step ... ok`
+  - `rapier2d-f64 --lib`: **`ok` (16/0)** — `collider_removal_before_step ... ok`
+  - `rapier3d --lib`: **`ok` (19/0)** — `collider_removal_before_step ... ok`
+  - `rapier3d-f64 --lib`: **`ok` (15/0)** — `collider_removal_before_step ... ok`
+  - `rapier3d --doc`: **`ok` (81/0, 15 ignored)** — `PhysicsPipeline::step (line 449) ... ok`
+  - `RC_LIB=0 RC_DOC=0`. All 4 available tier-3 apps (`prql`, `rapier`, `rune`, `nushell`) are now verified green on x86-64 Linux.
+- Moved `tests/repro/x86_stmxcsr_ldmxcsr.rs` → `tests/asm/x86_mxcsr.rs` and wired it into `test.sh` (`t_asm`), following `9f97c568` (`stub_align.rs`).
+- Added `harness/capstone.py` (ready-to-fire `ctime-v3` + `appbench-ext` sweep with `--per-input` for Windows, auto-`perf` on Linux, `--llvm-cache`, `--dry-run`, and markdown/JSON summary generation).
+- **Tier-2 refresh on `big-vps` x86-64 Linux (`cca42808`, `--only-tier 2 --deps stock --jobs 4 --timeout 600`)**: **10/10 `ok`, 0 pliron-only** (`4,070` passing tests, `report-tier2.json` saved; `crossbeam-utils 221/0`, `crossbeam-epoch 93/0`, `crossbeam-deque 72/0`, `crossbeam-queue 42/0`, `crossbeam-channel 464/0`, `parking_lot 116/0`, `rayon-core 137/0`, `rayon 578/0`, `tokio 2330/1` matching stock, `toml 17/0`; `21m 28s` total wall).

@@ -118,7 +118,10 @@ t_asm() {
   rustc $BE --edition 2024 tests/asm/main.rs -o $out/asm$exe && $out/asm$exe || return 1
   # Regression for tokio-1.54.1 SIGILL: push_stub must align stubs (.p2align 2)
   # even when preceded by odd-length inline bytes in __TEXT,__text.
-  rustc $BE -O --edition 2021 tests/asm/stub_align.rs -o $out/stub_align$exe && $out/stub_align$exe
+  rustc $BE -O --edition 2021 tests/asm/stub_align.rs -o $out/stub_align$exe && $out/stub_align$exe || return 1
+  # Regression for rapier SIGILL: push_stub must implement llvm.x86.sse.{st,ld}mxcsr
+  # instead of falling through to `ud2` (no-op outside x86/x86_64).
+  rustc $BE -O --edition 2021 tests/asm/x86_mxcsr.rs -o $out/x86_mxcsr$exe && $out/x86_mxcsr$exe
 }
 
 # r[verify clif.vendor.x64-shani]
