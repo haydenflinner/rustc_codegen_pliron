@@ -10443,7 +10443,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     return;
                 }
+                let mf_cold = crate::env_is("PLIRON_MEMFAST_NOCOLD", "1")
+                    && self
+                        .b
+                        .current_block()
+                        .is_some_and(|cb| self.b.func.layout.is_cold(cb));
                 if crate::pass_enabled("PLIRON_MEMFAST")
+                    && !mf_cold
                     && !self.st.volatile.contains(op)
                     && self.b.func.dfg.value_type(a[2]) == clt::I64
                 {
