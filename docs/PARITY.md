@@ -24,11 +24,11 @@ another of equal weight.
 | code | category | ratio from | weight |
 |---|---|---|---|
 | SPD | runtime speed | geomean of the native (`bench/run.sh`) and wasm (`bench/wasm/run.sh`) kernel geomeans | 30 |
-| CMP | compile time | `harness/ctime.py` wall-time geomean | 15 |
-| MEM | compile memory | `ctime.py` peak-RSS geomean | 10 |
+| CMP | compile time | `harness/ctime.py` wall-time geomean (`ctime-v3`, 14 inputs; `--v2` 8, `--v1` 5) | 15 |
+| MEM | compile memory | `ctime.py` peak-RSS geomean (`ctime-v3`, 14 inputs) | 10 |
 | SIZ | code size | `ctime.py` machine-code bytes (text / wasm `CODE` sections), plus the wasm bench module | 10 |
 | STK | stack frames | `harness/frames.py`: frame bytes summed over the functions both backends define in regex-syntax (one CGU) | 15 |
-| COR | correctness | geomean over suites of (pliron failures + 1) / (LLVM failures + 1): UI stage-2-only vs stage-1-only (capped at parity), `harness/crates.py` pliron-only failures vs 0 (only runs of 10+ crates count), fuzz seeds whose status is not `pass` (`env-*` included) vs 0 (only runs of 100+ seeds count) | 20 |
+| COR | correctness | geomean over suites of (pliron failures + 1) / (LLVM failures + 1): UI stage-2-only vs stage-1-only (capped at parity), `harness/crates.py` pliron-only failures vs 0 (only runs of 10+ crates count), fuzz seeds whose status is not `pass` (`env-*` included) vs 0 (only runs of 100+ seeds count). Freshness tags: `crates`/`fuzz` aging > 7 d, `STALE` > 14 d; `ui` aging > 14 d, `STALE` > 30 d (plus `t2`/`t3` report ages). | 20 |
 
 The weights are `CARD` in `harness/parity.py`. Correctness is an
 attribute, not a gate: it can be traded for a while, at a visible price
@@ -95,8 +95,24 @@ last measured 2026-11-29; sanity-checked 2026-12-19 at `40e04973`
 (`-O -C codegen-units=8`, incl. `catch_unwind`) matched stock `rustc` exactly
 (`STD_EXACT_MATCH=OK`, 7 lines).
 
-Note: as of 2026-12-19 Round 11 (`history/2026-12-19-round11-offset-linux-jearena-ctime-v2.md`),
-`harness/ctime.py` defaults to schema **`ctime-v2`** (8 inputs: keeps all 5 `v1` inputs
+Note: as of 2026-12-19 (`history/2026-12-19-corpus-breadth-ctime-v3.md`),
+`harness/ctime.py` defaults to schema **`ctime-v3`** (14 inputs: keeps all 8 `v2` inputs
+and adds `serde-derive`, `serde-json`, `miniz-oxide`, `num-bigint`, `unicode-norm`,
+`futures-util`; `--v2` runs the 8-input fast sweep, `--v1` the original 5; interleaved
+by default). The scoreboard table above remains on `ctime-v2` for historical continuity.
+At the same backend (`86364df5`, med/5 interleaved, macOS `aarch64`):
+- **`ctime-v3` (14 inputs)**: **`CMP 1.053x (96)`**, **`MEM 1.173x (89)`**, **`SIZ 1.203x (87)`**
+  (`v2` subset `1.005/1.185/1.122`, `v1` subset `0.947/1.161/1.107`), making `SIZ` the worst axis
+  (`num-bigint 1.59x`, `miniz-oxide 1.55x`, `serde-json 1.47x`; `serde-derive` 1.84 MB at `0.99x`).
+- **`bench/appbench-ext` (5 new runtime shapes, med/5 interleaved)**: geomean **`wall 1.242x /
+  ins 1.271x / cyc 1.209x`** (`fft_f64 1.842x / 1.743x ins`, `petgraph_alloc 1.440x / 1.348x ins`,
+  `lz4_roundtrip 1.085x / 1.229x ins`, `bigint_modpow 1.025x / 1.136x ins`, `chacha_arx 1.000x / 1.012x ins`).
+- **`crates.py --only-tier 2` refresh (`86364df5`, `--deps stock`, 9/11 ok)**: caught **2 pliron-only crashes**
+  — `serde_json-1.0.154` `tests/test.rs::test_effectively_string_keys` (`SIGSEGV`) and
+  `tokio-1.54.1` `unittests src/lib.rs::runtime::time::tests::change_waker` (`SIGILL`).
+
+Earlier: as of 2026-12-19 Round 11 (`history/2026-12-19-round11-offset-linux-jearena-ctime-v2.md`),
+`harness/ctime.py` defaulted to schema **`ctime-v2`** (8 inputs: keeps all 5 `v1` inputs
 and adds `aho-corasick`, `regex-automata`, `gimli`; `--v1` replays the original 5).
 Baseline `ctime-v2` (macOS `aarch64`, `bb0cd03a`, `--runs 3`): **`CMP 1.015 (99)`**,
 **`MEM 1.188 (88)`**, **`SIZ 1.216 (86)`** (`86` incl. `wasmbench.wasm 1.136x`) —
@@ -2681,11 +2697,18 @@ Ranked by expected card gain per effort. Each item links its evidence.
   moves held-out exact counts by up to 1.9% (regex, all `nop`s) and the
   `varint` kernel by 10% instructions per op
   (`history/2026-11-17-native-placement.md`).
-- Compile time: `harness/ctime.py [--only regex-syntax]` (release
-  dylib; also records peak RSS and machine-code bytes). Inside one
-  compile: `PLIRON_TIMING=1`, `PLIRON_TRACE_FILE=t.txt`,
-  `-Zself-profile`, `-Ztime-passes`, or `samply record --save-only
-  --unstable-presymbolicate` + `harness/sprof.py`.
+- Compile time: `harness/ctime.py [--v3|--v2|--v1] [--runs N] [--dylib PATH]
+  [--llvm-only] [--no-interleave] [--only a,b]` (release dylib; default
+  `ctime-v3`, 14 inputs, interleaved; also records peak RSS, machine-code bytes,
+  spread noise stats, and `v1`/`v2` subset geomeans). Inside one compile:
+  `PLIRON_TIMING=1`, `PLIRON_TRACE_FILE=t.txt`, `-Zself-profile`, `-Ztime-passes`,
+  or `samply record --save-only --unstable-presymbolicate` + `harness/sprof.py`.
+- Extended runtime shapes (FP FFT, graph/alloc churn, LZ4, BigUint, portable ARX):
+  `bench/appbench-ext/run.py [--rounds N] [--dylib PATH] [--offline] [--clean]`
+  (`/usr/bin/time -l` on macOS, `perf stat` on Linux/`big-vps`; checksum-verified).
+- Correctness crates: `harness/crates.py [--tier 1|2|3] [--only-tier N] [--dylib PATH]`
+  (writes `report-tier{N}.json` without erasing other tiers; `parity.py` tags stale
+  `COR` inputs `aging`/`STALE` and shows `t2`/`t3` freshness).
 - CLIF pipeline alone, no rustc: `clif-check bench target/corpus/std`, or
   the live dashboard's step-time panel (`harness/live/live.py`).
 - Stack: `harness/frames.py [--input regex-syntax]`.

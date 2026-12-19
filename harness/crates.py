@@ -33,6 +33,7 @@ import backend_path
 
 OUT = os.path.join(ROOT, "target", "crates")
 TOOLCHAIN = "nightly-2026-10-22"
+PLUS_TC = [f"+{TOOLCHAIN}"] if shutil.which("rustup") else []
 
 # (name, version, extra cargo-test args, tier[, git]). Pinned 2026-10-21;
 # bump deliberately so a new failure means a compiler change, not a crate
@@ -197,7 +198,7 @@ def run_tests(src, side, args, lib, jobs, timeout, release, deps_stock=False):
         env["RUSTDOCFLAGS"] = flag
         env["RUSTC_ICE"] = os.path.join(OUT, "ices")
         os.makedirs(env["RUSTC_ICE"], exist_ok=True)
-    cmd = ["cargo", f"+{TOOLCHAIN}", "test", "--no-fail-fast", "--target-dir", tdir, "-j", str(jobs)]
+    cmd = ["cargo", *PLUS_TC, "test", "--no-fail-fast", "--target-dir", tdir, "-j", str(jobs)]
     if release:
         cmd.append("--release")
     cmd += args
@@ -233,7 +234,7 @@ def stock_key(name, ver, args, release):
     """Cache key for a crate's stock-side result: it only depends on the crate
     source (name+version, or the pinned commit), cargo args, profile and the
     stock toolchain, never on the backend."""
-    rv = subprocess.run(["rustc", f"+{TOOLCHAIN}", "-vV"], capture_output=True, text=True).stdout
+    rv = subprocess.run(["rustc", *PLUS_TC, "-vV"], capture_output=True, text=True).stdout
     return hashlib.sha256(json.dumps([name, ver, args, release, rv, "lto-off-v1"]).encode()).hexdigest()[:20]
 
 
@@ -256,6 +257,8 @@ def stock_cached(key, fresh):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tier", type=int, default=1)
+    ap.add_argument("--only-tier", type=int, default=0,
+                    help="run only crates in exact tier N (does not overwrite report.json)")
     ap.add_argument("--only", default="")
     ap.add_argument("--debug", action="store_true", help="test profile instead of --release")
     ap.add_argument("--jobs", type=int, default=6)
@@ -265,9 +268,12 @@ def main():
                     help="stock: build dependencies with stock rustc (cached across backend changes) "
                          "and only the workspace members with pliron; no doc-tests through pliron")
     ap.add_argument("--profile", default="release", help="backend dylib profile (release|debug)")
+    ap.add_argument("--dylib", default="", help="explicit path to backend dylib (overrides --profile)")
     a = ap.parse_args()
+    if a.only_tier:
+        a.tier = a.only_tier
     only = set(filter(None, a.only.split(",")))
-    lib = dylib(a.profile)
+    lib = os.path.abspath(a.dylib) if a.dylib else dylib(a.profile)
     if not os.path.exists(lib):
         sys.exit(f"no backend dylib at {lib}: cargo build --{a.profile}")
     os.makedirs(os.path.join(OUT, "logs"), exist_ok=True)
@@ -280,7 +286,7 @@ def main():
         backend_path.gc(os.path.join(OUT, "target-pliron"), lib)
     rows = []
     for name, ver, args, tier, *git in CRATES:
-        if tier > a.tier or (only and name not in only):
+        if (tier != a.only_tier if a.only_tier else tier > a.tier) or (only and name not in only):
             continue
         try:
             if git:
@@ -323,8 +329,33 @@ def main():
               f"pliron {p['passed']}/{p['failed']} ({p['secs']}s)  pliron-only {len(only_p)}", flush=True)
         for f in only_p[:10]:
             print(f"           {f}")
-    json.dump(rows, open(os.path.join(OUT, "report.json"), "w"), indent=1)
-    with open(os.path.join(OUT, "report.md"), "w") as f:
+    bad = [r for r in rows if r["status"] in ("ICE", "BUILD", "FAIL", "TIMEOUT")]
+    rev = subprocess.run([os.path.join(ROOT, "harness/src-rev.sh")], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    meta = {
+        "tier": a.only_tier or a.tier,
+        "exact_tier": bool(a.only_tier),
+        "only": sorted(only),
+        "deps": a.deps,
+        "profile": a.profile,
+        "debug": a.debug,
+        "rev": rev,
+        "when": int(time.time()),
+        "count": len(rows),
+        "bad": len(bad),
+        "skipped": sum(r["status"] == "skip" for r in rows),
+    }
+    if not a.only_tier and not only:
+        json.dump(rows, open(os.path.join(OUT, "report.json"), "w"), indent=1)
+        json.dump(meta, open(os.path.join(OUT, "report-meta.json"), "w"), indent=1)
+        json.dump({"meta": meta, "rows": rows}, open(os.path.join(OUT, f"report-tier{a.tier}.json"), "w"), indent=1)
+    elif a.only_tier and not only:
+        json.dump({"meta": meta, "rows": rows}, open(os.path.join(OUT, f"report-tier{a.only_tier}.json"), "w"), indent=1)
+    elif not a.only_tier:
+        # Preserve legacy report.json behavior for --only callers unless --only-tier is used.
+        json.dump(rows, open(os.path.join(OUT, "report.json"), "w"), indent=1)
+        json.dump(meta, open(os.path.join(OUT, "report-meta.json"), "w"), indent=1)
+    rep_md = os.path.join(OUT, f"report-tier{a.only_tier}.md" if a.only_tier and not only else "report.md")
+    with open(rep_md, "w") as f:
         f.write("| status | crate | stock pass/fail | pliron pass/fail | pliron-only |\n|---|---|---|---|---|\n")
         for r in rows:
             f.write(f"| {r['status']} | {r['crate']} | {r['stock']['passed']}/{r['stock']['failed']} | "
@@ -332,8 +363,7 @@ def main():
         f.write("\nRepro (pliron side): cd target/crates/src/<crate> && "
                 f"RUSTFLAGS=-Zcodegen-backend={lib} RUSTDOCFLAGS=-Zcodegen-backend={lib} "
                 f"cargo +{TOOLCHAIN} test --release --target-dir {os.path.join(OUT, 'target-pliron')}\n")
-    bad = [r for r in rows if r["status"] in ("ICE", "BUILD", "FAIL", "TIMEOUT")]
-    print(f"\n{len(rows)} crates, {len(bad)} with pliron-only problems -> {os.path.join(OUT, 'report.md')}")
+    print(f"\n{len(rows)} crates, {len(bad)} with pliron-only problems -> {rep_md}")
     sys.exit(1 if bad else 0)
 
 

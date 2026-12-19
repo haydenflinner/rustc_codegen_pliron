@@ -1,0 +1,15 @@
+[package]
+name = "appbench-ext"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+lz4_flex = "=0.14.2"
+rustfft = "=6.4.1"
+petgraph = "=0.8.3"
+num-bigint = "=0.5.1"
+
+[profile.release]
+opt-level = 3

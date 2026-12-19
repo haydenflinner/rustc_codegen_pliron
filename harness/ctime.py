@@ -2,37 +2,47 @@
 # r[verify verify.perf.ctime]
 """Compile-time parity: stock rustc (LLVM) vs the pliron backend on fixed inputs.
 
-Usage: harness/ctime.py [--runs N] [--debug-dylib] [--only a,b] [--v1] [--json OUT]
+Usage: harness/ctime.py [--runs N] [--debug-dylib] [--dylib PATH] [--only a,b]
+                        [--v1|--v2|--v3] [--llvm-only] [--no-interleave] [--json OUT]
 
-Schema `ctime-v2` (default; `--v1` runs only the original 5 inputs):
-  kernels         bench/wasm/lib.rs (the 16 bench kernels, ~4 kLOC) -> native rlib
-  kernels-wasm    same, --target wasm32-unknown-unknown --emit obj
-  regex-syntax    regex-syntax 0.8.x lib from ~/.cargo/registry (~40 kLOC) -> native rlib
-  regex-wasm      same, --target wasm32-unknown-unknown --emit obj (one CGU)
-  syn             syn 2.x (default features + full, ~50 kLOC) -> native rlib; its
-                  deps (proc-macro2, quote, unicode-ident) are prebuilt once with
-                  stock rustc into target/ctime-deps. Deep recursive AST types:
-                  the input that exposed inliner blow-ups regex-syntax hid.
-  aho-corasick    aho-corasick 1.1.x (~21 kLOC, sightglass regex dep) -> native rlib;
-                  dep memchr prebuilt once with stock rustc into target/ctime-deps.
-  regex-automata  regex-automata 0.4.x (~66 kLOC, sightglass regex core engine) ->
-                  native rlib; deps memchr, aho-corasick, regex-syntax prebuilt once.
-  gimli           gimli 0.33.x (~55 kLOC, DWARF reader, read+std, zero deps, ed 2024)
-                  -> native rlib.
-All at -O, default codegen units. Median of --runs (default 3) wall times.
+Schema `ctime-v3` (default; `--v2` runs the 8-input fast sweep, `--v1` the original 5):
+  v1 (5 inputs):
+    kernels         bench/wasm/lib.rs (the 16 bench kernels, ~4 kLOC) -> native rlib
+    kernels-wasm    same, --target wasm32-unknown-unknown --emit obj
+    regex-syntax    regex-syntax 0.8.x lib from ~/.cargo/registry (~40 kLOC) -> native rlib
+    regex-wasm      same, --target wasm32-unknown-unknown --emit obj (one CGU)
+    syn             syn 2.x (default features + full, ~50 kLOC) -> native rlib; its
+                    deps (proc-macro2, quote, unicode-ident) are prebuilt once with
+                    stock rustc into target/ctime-deps. Deep recursive AST types.
+  v2 (+3 inputs = 8):
+    aho-corasick    aho-corasick 1.1.x (~21 kLOC, sightglass regex dep) -> native rlib
+    regex-automata  regex-automata 0.4.x (~66 kLOC, sightglass regex core engine) -> native rlib
+    gimli           gimli 0.33.x (~55 kLOC, DWARF reader, read+std, zero deps, ed 2024) -> native rlib
+  v3 (+6 inputs = 14):
+    serde-derive    serde_derive 1.0.228 (~9 kLOC, proc-macro dylib, quote!/AST codegen; reuses syn 2.x)
+    serde-json      serde_json 1.0.x (~19 kLOC, serialization end-to-end, visitor/ser/de, float fmt/parse)
+    miniz-oxide     miniz_oxide 0.9.x (~7 kLOC, compression deflate/inflate hot loops, Huffman tables)
+    num-bigint      num-bigint 0.5.x (~11 kLOC, wide-integer mul/div/mod/pow, carry chains)
+    unicode-norm    unicode-normalization 0.1.x (~25 kLOC, large static unicode tables, binary search)
+    futures-util    futures-util 0.3.x (~26 kLOC, async Pin/Poll combinator state machines)
+All at -O, default codegen units. Median of --runs (default 3) interleaved rounds
+(round order flips LLVM/pliron every round to average drift).
 
 The backend is the release dylib (`cargo build --release`, built first):
 the debug dylib's O1 pass code inflates compile time ~1.3x and would
-make every ratio look worse than it is. --debug-dylib measures it anyway.
+make every ratio look worse than it is. --debug-dylib measures it anyway,
+and --dylib PATH reuses a prebuilt dylib without running cargo build.
 
 Results print as a table and go to target/parity/ctime.json, which also
-records each side's peak RSS (median, from `wait4`) and machine-code bytes
-(text sections of every object written, via `llvm-size`). Where the
-time goes inside one compile: rerun the pliron side with PLIRON_TIMING=1
-(per-step wall, sorted) or `samply record`; for the CLIF pipeline alone,
+records each side's peak RSS (median, from `wait4`), machine-code bytes
+(text sections of every object written, via `llvm-size`), per-round timings,
+min/spread noise stats, and subset geomeans (`v1`, `v2`, `v3`) so history
+stays directly comparable across schema versions. Where the time goes inside
+one compile: rerun the pliron side with PLIRON_TIMING=1 (per-step wall,
+sorted) or `samply record`; for the CLIF pipeline alone,
 `clif-check bench target/corpus/std` (no rustc). See docs/PARITY.md.
 """
-import argparse, glob, hashlib, json, os, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, json, math, os, re, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -81,16 +91,67 @@ def regex_syntax():
 
 
 def latest(name, major="[0-9]"):
-    c = glob.glob(os.path.expanduser(f"~/.cargo/registry/src/*/{name}-{major}*"))
+    pat = re.compile(rf"^{re.escape(name)}-{re.escape(major) if major != '[0-9]' else r'\d'}.*")
+    c = [p for p in glob.glob(os.path.expanduser(f"~/.cargo/registry/src/*/{name}-*"))
+         if os.path.isdir(p) and pat.match(os.path.basename(p))]
+    # Guard against prefix collisions like `unicode-normalization-alignments-*`
+    # when asking for `unicode-normalization`.
+    c = [p for p in c if re.fullmatch(rf"{re.escape(name)}-\d[0-9A-Za-z._+-]*", os.path.basename(p))]
     key = lambda p: [int(x) if x.isdigit() else x for x in p.rsplit("-", 1)[1].replace("+", ".").split(".")]
     return max(c, key=key) if c else None
 
 
-def _ensure_dep(deps, env, crate, src, ed, *extra):
+def find_ver(name, ver):
+    c = [p for p in glob.glob(os.path.expanduser(f"~/.cargo/registry/src/*/{name}-{ver}"))
+         if os.path.isdir(p)]
+    return c[0] if c else None
+
+
+def _ensure_dep(deps, env, crate, src, ed, *extra, xenv=None):
     if not os.path.exists(os.path.join(deps, f"lib{crate}.rlib")):
+        e = dict(env, **(xenv or {}))
         subprocess.run([RUSTC, "-O", "--crate-name", crate, "--crate-type", "rlib", "--edition", ed,
                         "--cap-lints", "allow", "--out-dir", deps, "-L", deps, *extra, src + "/src/lib.rs"],
-                       env=env, check=True, capture_output=True)
+                       env=e, check=True, capture_output=True)
+
+
+def _write_serde_private(out_dir, patch, crate=None):
+    os.makedirs(out_dir, exist_ok=True)
+    p = os.path.join(out_dir, "private.rs")
+    body = (f'#[doc(hidden)]\npub mod __private{patch} {{\n'
+            f'    #[allow(unused_imports)]\n    #[doc(hidden)]\n'
+            f'    pub use crate::private::*;\n}}\n')
+    if not os.path.exists(p) or open(p).read() != body:
+        open(p, "w").write(body)
+    if crate:
+        pt = os.path.join(out_dir, "private_test.rs")
+        tbody = f'#[allow(unused_imports)]\nuse {crate}::__private{patch} as private_test;\n'
+        if not os.path.exists(pt) or open(pt).read() != tbody:
+            open(pt, "w").write(tbody)
+
+
+# Per-input extra environment variables (build-script / Cargo pkg vars) set
+# during time_one(). Populated lazily by the *_args() helpers.
+_INPUT_ENV = {}
+V1_INPUTS = ("kernels", "kernels-wasm", "regex-syntax", "regex-wasm", "syn")
+V2_INPUTS = V1_INPUTS + ("aho-corasick", "regex-automata", "gimli")
+V3_INPUTS = V2_INPUTS + ("serde-derive", "serde-json", "miniz-oxide", "num-bigint", "unicode-norm", "futures-util")
+SHAPES = {
+    "kernels": "microkernels-native",
+    "kernels-wasm": "microkernels-wasm",
+    "regex-syntax": "parser-ast",
+    "regex-wasm": "parser-ast-wasm",
+    "syn": "recursive-ast",
+    "aho-corasick": "dfa-tables",
+    "regex-automata": "state-machine-generics",
+    "gimli": "enum-switch-reader",
+    "serde-derive": "proc-macro-codegen",
+    "serde-json": "serialization-e2e",
+    "miniz-oxide": "compression-loops",
+    "num-bigint": "bigint-compute",
+    "unicode-norm": "unicode-static-tables",
+    "futures-util": "async-pin-poll",
+}
 
 
 def syn_args():
@@ -163,7 +224,147 @@ def gimli_args():
             "--cfg", 'feature="std"']
 
 
-def inputs(v1=False):
+def serde_derive_args():
+    """rustc args for serde_derive 1.0.228 (~9 kLOC, proc-macro dylib, reuses syn 2.x)."""
+    # 1.0.229+ moved to syn 3.x; pin 1.0.228 to stay on the syn 2.x dep in ctime-deps.
+    sd = find_ver("serde_derive", "1.0.228")
+    syn = latest("syn", "2.")
+    pm, q, ui = (latest(n) for n in ("proc-macro2", "quote", "unicode-ident"))
+    if not all((sd, syn, pm, q, ui)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "unicode_ident", ui, "2018")
+    _ensure_dep(deps, env, "proc_macro2", pm, "2021", "--cfg", 'feature="proc-macro"',
+                "--extern", f"unicode_ident={deps}/libunicode_ident.rlib")
+    _ensure_dep(deps, env, "quote", q, "2018", "--cfg", 'feature="proc-macro"',
+                "--extern", f"proc_macro2={deps}/libproc_macro2.rlib")
+    feats = ["derive", "parsing", "printing", "clone-impls", "proc-macro", "full"]
+    _ensure_dep(deps, env, "syn", syn, "2021",
+                "--extern", f"proc_macro2={deps}/libproc_macro2.rlib",
+                "--extern", f"quote={deps}/libquote.rlib",
+                "--extern", f"unicode_ident={deps}/libunicode_ident.rlib",
+                *sum((["--cfg", f'feature="{f}"'] for f in feats), []))
+    _INPUT_ENV["serde-derive"] = {
+        "CARGO_PKG_VERSION_MAJOR": "1",
+        "CARGO_PKG_VERSION_MINOR": "0",
+        "CARGO_PKG_VERSION_PATCH": "228",
+    }
+    return [sd + "/src/lib.rs", "--crate-name", "serde_derive", "--crate-type", "proc-macro",
+            "--edition", "2021", "--cap-lints", "allow", "-L", deps,
+            "--extern", f"proc_macro2={deps}/libproc_macro2.rlib",
+            "--extern", f"quote={deps}/libquote.rlib",
+            "--extern", f"syn={deps}/libsyn.rlib"]
+
+
+def serde_json_args():
+    """rustc args for serde_json 1.0.x (~19 kLOC, serialization end-to-end)."""
+    sj, sc, mc = latest("serde_json", "1.0."), latest("serde_core", "1.0."), latest("memchr", "2.")
+    itoa, zmij = latest("itoa", "1."), latest("zmij", "1.")
+    if not all((sj, sc, mc, itoa, zmij)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    sc_patch = sc.rsplit("-", 1)[1].split(".")[2]
+    sc_out = os.path.join(deps, "serde_core_out")
+    _write_serde_private(sc_out, sc_patch)
+    _ensure_dep(deps, env, "memchr", mc, "2021", "--cfg", 'feature="alloc"', "--cfg", 'feature="std"')
+    _ensure_dep(deps, env, "serde_core", sc, "2021",
+                "--cfg", 'feature="alloc"', "--cfg", 'feature="std"', "--cfg", 'feature="result"',
+                xenv={"OUT_DIR": sc_out})
+    _ensure_dep(deps, env, "itoa", itoa, "2021")
+    _ensure_dep(deps, env, "zmij", zmij, "2021")
+    sj_patch = sj.rsplit("-", 1)[1].split(".")[2]
+    sj_out = os.path.join(deps, "serde_json_out")
+    _write_serde_private(sj_out, sj_patch, crate="serde_json")
+    _INPUT_ENV["serde-json"] = {"OUT_DIR": sj_out}
+    return [sj + "/src/lib.rs", "--crate-name", "serde_json", "--crate-type", "rlib",
+            "--edition", "2021", "--cap-lints", "allow", "-L", deps,
+            "--cfg", 'feature="std"', "--cfg", 'feature="alloc"', "--cfg", 'fast_arithmetic="64"',
+            "--extern", f"memchr={deps}/libmemchr.rlib",
+            "--extern", f"serde_core={deps}/libserde_core.rlib",
+            "--extern", f"itoa={deps}/libitoa.rlib",
+            "--extern", f"zmij={deps}/libzmij.rlib"]
+
+
+def miniz_oxide_args():
+    """rustc args for miniz_oxide 0.9.x (~7 kLOC, deflate/inflate compression loops)."""
+    mz, ad = latest("miniz_oxide", "0.9."), latest("adler2", "2.")
+    if not all((mz, ad)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "adler2", ad, "2021")
+    return [mz + "/src/lib.rs", "--crate-name", "miniz_oxide", "--crate-type", "rlib",
+            "--edition", "2021", "--cap-lints", "allow", "-L", deps,
+            "--cfg", 'feature="with-alloc"',
+            "--extern", f"adler2={deps}/libadler2.rlib"]
+
+
+def num_bigint_args():
+    """rustc args for num-bigint 0.5.x (~11 kLOC, wide-integer arithmetic)."""
+    nb, ni, nt = latest("num-bigint", "0.5."), latest("num-integer", "0.1."), latest("num-traits", "0.2.")
+    if not all((nb, ni, nt)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "num_traits", nt, "2021", "--cfg", 'feature="std"', "--cfg", "has_total_cmp")
+    _ensure_dep(deps, env, "num_integer", ni, "2018", "--cfg", 'feature="std"',
+                "--extern", f"num_traits={deps}/libnum_traits.rlib")
+    return [nb + "/src/lib.rs", "--crate-name", "num_bigint", "--crate-type", "rlib",
+            "--edition", "2021", "--cap-lints", "allow", "-L", deps,
+            "--cfg", 'feature="std"',
+            "--extern", f"num_traits={deps}/libnum_traits.rlib",
+            "--extern", f"num_integer={deps}/libnum_integer.rlib"]
+
+
+def unicode_norm_args():
+    """rustc args for unicode-normalization 0.1.x (~25 kLOC, large static tables)."""
+    un, tv = latest("unicode-normalization", "0.1."), latest("tinyvec", "1.")
+    if not all((un, tv)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "tinyvec", tv, "2018", "--cfg", 'feature="alloc"')
+    return [un + "/src/lib.rs", "--crate-name", "unicode_normalization", "--crate-type", "rlib",
+            "--edition", "2018", "--cap-lints", "allow", "-L", deps,
+            "--cfg", 'feature="std"',
+            "--extern", f"tinyvec={deps}/libtinyvec.rlib"]
+
+
+def futures_util_args():
+    """rustc args for futures-util 0.3.x (~26 kLOC, async Pin/Poll combinators)."""
+    fu = latest("futures-util", "0.3.")
+    fc, ft = latest("futures-core", "0.3."), latest("futures-task", "0.3.")
+    sl, ppl, pu, mc = latest("slab", "0.4."), latest("pin-project-lite", "0.2."), latest("pin-utils", "0.1."), latest("memchr", "2.")
+    if not all((fu, fc, ft, sl, ppl, pu, mc)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "futures_core", fc, "2018", "--cfg", 'feature="alloc"', "--cfg", 'feature="std"')
+    _ensure_dep(deps, env, "futures_task", ft, "2018", "--cfg", 'feature="alloc"', "--cfg", 'feature="std"')
+    _ensure_dep(deps, env, "slab", sl, "2018", "--cfg", 'feature="std"')
+    _ensure_dep(deps, env, "pin_project_lite", ppl, "2018")
+    _ensure_dep(deps, env, "pin_utils", pu, "2018")
+    _ensure_dep(deps, env, "memchr", mc, "2021", "--cfg", 'feature="alloc"', "--cfg", 'feature="std"')
+    return [fu + "/src/lib.rs", "--crate-name", "futures_util", "--crate-type", "rlib",
+            "--edition", "2018", "--cap-lints", "allow", "-L", deps,
+            "--cfg", 'feature="alloc"', "--cfg", 'feature="std"', "--cfg", 'feature="async-await"',
+            "--extern", f"futures_core={deps}/libfutures_core.rlib",
+            "--extern", f"futures_task={deps}/libfutures_task.rlib",
+            "--extern", f"slab={deps}/libslab.rlib",
+            "--extern", f"pin_project_lite={deps}/libpin_project_lite.rlib",
+            "--extern", f"pin_utils={deps}/libpin_utils.rlib",
+            "--extern", f"memchr={deps}/libmemchr.rlib"]
+
+
+def inputs(v1=False, v2=False):
     k = os.path.join(ROOT, "bench/wasm/lib.rs")
     out = {
         "kernels": [k, "--crate-type", "rlib", "--edition", "2021"],
@@ -182,6 +383,16 @@ def inputs(v1=False):
         for name, fn in (("aho-corasick", aho_corasick_args),
                          ("regex-automata", regex_automata_args),
                          ("gimli", gimli_args)):
+            args = fn()
+            if args:
+                out[name] = args
+    if not v1 and not v2:
+        for name, fn in (("serde-derive", serde_derive_args),
+                         ("serde-json", serde_json_args),
+                         ("miniz-oxide", miniz_oxide_args),
+                         ("num-bigint", num_bigint_args),
+                         ("unicode-norm", unicode_norm_args),
+                         ("futures-util", futures_util_args)):
             args = fn()
             if args:
                 out[name] = args
@@ -210,11 +421,11 @@ def _peak_rss_win(p):
     return None
 
 
-def time_one(args, backend, tmp):
+def time_one(args, backend, tmp, xenv=None):
     cmd = [RUSTC, "-O", "--out-dir", tmp] + args
     if backend:
         cmd.append(f"-Zcodegen-backend={backend}")
-    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN, RUSTC_ICE=os.path.join(ROOT, "target/ices"))
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN, RUSTC_ICE=os.path.join(ROOT, "target/ices"), **(xenv or {}))
     t = time.time()
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     err = p.stderr.read()
@@ -304,71 +515,153 @@ def _save_llvm_cache(path, data):
     os.replace(tmp, path)
 
 
+def _geomean(vals):
+    vs = [v for v in vals if v and v > 0]
+    return math.exp(sum(map(math.log, vs)) / len(vs)) if vs else None
+
+
+def _spread_pct(vals):
+    if not vals:
+        return None
+    med = statistics.median(vals)
+    return (max(vals) - min(vals)) / med * 100.0 if med else None
+
+
 # r[impl verify.perf.ctime]
 def main():
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--debug-dylib", action="store_true")
+    ap.add_argument("--dylib", default="", help="use a prebuilt backend dylib instead of running cargo build")
     ap.add_argument("--only", default="")
-    ap.add_argument("--v1", action="store_true", help="only the original 5 inputs (ctime-v1)")
+    tier = ap.add_mutually_exclusive_group()
+    tier.add_argument("--v1", action="store_true", help="only the original 5 inputs (ctime-v1)")
+    tier.add_argument("--v2", action="store_true", help="the 8-input fast sweep (ctime-v2)")
+    tier.add_argument("--v3", action="store_true", help="all 14 inputs (ctime-v3, default)")
+    ap.add_argument("--llvm-only", action="store_true", help="measure only stock rustc (LLVM) baselines")
+    ap.add_argument("--no-interleave", action="store_true", help="run all LLVM rounds before pliron rounds")
     ap.add_argument("--json", default=os.path.join(ROOT, "target/parity/ctime.json"))
     ap.add_argument("--llvm-cache", default="", help="save/reuse keyed stock-LLVM baselines (bytes exact; timing/RSS from saved session)")
     ap.add_argument("--refresh-llvm", action="store_true", help="ignore existing --llvm-cache entries and overwrite them")
     a = ap.parse_args()
-    prof = "debug" if a.debug_dylib else "release"
-    subprocess.run(["cargo", "build", "-q"] + ([] if a.debug_dylib else ["--release"]), cwd=ROOT, check=True)
-    backend = os.path.join(ROOT, f"target/{prof}/{LIB}rustc_codegen_pliron.{SO}")
+    prof = "custom" if a.dylib else ("debug" if a.debug_dylib else "release")
+    backend = None
+    if not a.llvm_only:
+        if a.dylib:
+            backend = os.path.abspath(a.dylib)
+            if not os.path.isfile(backend):
+                sys.exit(f"no backend dylib at {backend}")
+        else:
+            subprocess.run(["cargo", "build", "-q"] + ([] if a.debug_dylib else ["--release"]), cwd=ROOT, check=True)
+            backend = os.path.join(ROOT, f"target/{prof}/{LIB}rustc_codegen_pliron.{SO}")
     only = set(filter(None, a.only.split(",")))
-    schema = "ctime-v1" if a.v1 else "ctime-v2"
+    schema = "ctime-v1" if a.v1 else ("ctime-v2" if a.v2 else "ctime-v3")
+    interleaved = (not a.no_interleave) and (not a.llvm_only)
+    sides = [("llvm", None)] if a.llvm_only else [("llvm", None), ("pliron", backend)]
+    mode = "LLVM-only" if a.llvm_only else ("interleaved" if interleaved else "sequential")
     lcache = _load_llvm_cache(a.llvm_cache) if a.llvm_cache else {}
     lcache_dirty = False
     if a.llvm_cache:
         print(f"[llvm-cache: {a.llvm_cache} — llvm_bytes exact; wall/RSS from saved session when reused]", flush=True)
     rows = []
-    print(f"{'input':<14} {'LLVM':>9} {'pliron':>9} {'ratio':>7}   ({schema}, {prof} dylib, median of {a.runs}; peak RSS and output size go to the JSON)")
-    for name, args in inputs(v1=a.v1).items():
+    print(f"{'input':<15} {'LLVM':>9} {'pliron':>9} {'ratio':>7} {'RSS':>7} {'size':>7}  ({schema}, {prof}, {mode}, med/{a.runs})")
+    inp = inputs(v1=a.v1, v2=a.v2)
+    for name, args in inp.items():
         if only and name not in only:
             continue
-        res, rss, size = {}, {}, {}
+        xenv = _INPUT_ENV.get(name)
         ckey = _llvm_cache_key(schema, name, args) if a.llvm_cache else ""
-        reused = False
-        for side, be in (("llvm", None), ("pliron", backend)):
-            if side == "llvm" and a.llvm_cache and not a.refresh_llvm and ckey in lcache:
-                ent = lcache[ckey]
-                res["llvm"], rss["llvm"], size["llvm"] = ent.get("s"), ent.get("rss"), ent.get("bytes")
-                reused = True
-                continue
-            ts, rs = [], []
-            for _ in range(a.runs):
-                with tempfile.TemporaryDirectory() as tmp:
-                    dt, mem, sz, err = time_one(args, be, tmp)
-                if dt is None:
-                    print(f"{name}: {side} failed:\n{err}", file=sys.stderr)
-                    break
-                ts.append(dt)
-                rs.append(mem)
-                size[side] = sz
-            ok = len(ts) == a.runs
-            res[side] = statistics.median(ts) if ok else None
-            rss[side] = statistics.median(rs) if ok else None
-            if side == "llvm" and ok and a.llvm_cache:
-                lcache[ckey] = {"input": name, "s": res["llvm"], "rss": rss["llvm"], "bytes": size.get("llvm"), "when": int(time.time()), "runs": a.runs}
-                lcache_dirty = True
-        ratio = res["pliron"] / res["llvm"] if res["llvm"] and res["pliron"] else None
+        reused = bool(a.llvm_cache and not a.refresh_llvm and ckey in lcache)
+        ts = {s: [] for s, _ in sides}
+        rs = {s: [] for s, _ in sides}
+        size = {}
+        failed = set()
+        run_sides = [s for s in sides if not (reused and s[0] == "llvm")]
+        if interleaved and not reused:
+            for r in range(a.runs):
+                order = run_sides if r % 2 == 0 else run_sides[::-1]
+                for side, be in order:
+                    if side in failed:
+                        continue
+                    with tempfile.TemporaryDirectory() as tmp:
+                        dt, mem, sz, err = time_one(args, be, tmp, xenv=xenv)
+                    if dt is None:
+                        print(f"{name}: {side} failed:\n{err}", file=sys.stderr)
+                        failed.add(side)
+                        continue
+                    ts[side].append(dt)
+                    rs[side].append(mem)
+                    size[side] = sz
+        else:
+            for side, be in run_sides:
+                for _ in range(a.runs):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        dt, mem, sz, err = time_one(args, be, tmp, xenv=xenv)
+                    if dt is None:
+                        print(f"{name}: {side} failed:\n{err}", file=sys.stderr)
+                        failed.add(side)
+                        break
+                    ts[side].append(dt)
+                    rs[side].append(mem)
+                    size[side] = sz
+        res = {s: (statistics.median(ts[s]) if len(ts[s]) == a.runs else None) for s, _ in sides}
+        rss = {s: (statistics.median(rs[s]) if len(rs[s]) == a.runs else None) for s, _ in sides}
+        if reused:
+            ent = lcache[ckey]
+            res["llvm"], rss["llvm"], size["llvm"] = ent.get("s"), ent.get("rss"), ent.get("bytes")
+        elif a.llvm_cache and res.get("llvm") is not None:
+            lcache[ckey] = {"input": name, "s": res["llvm"], "rss": rss["llvm"], "bytes": size.get("llvm"),
+                            "when": int(time.time()), "runs": a.runs}
+            lcache_dirty = True
         q = lambda d: d["pliron"] / d["llvm"] if d.get("llvm") and d.get("pliron") else None
-        rows.append({"input": name, "llvm_s": res["llvm"], "pliron_s": res["pliron"], "ratio": ratio,
-                     "llvm_rss": rss.get("llvm"), "pliron_rss": rss.get("pliron"), "rss_ratio": q(rss),
-                     "llvm_bytes": size.get("llvm"), "pliron_bytes": size.get("pliron"), "size_ratio": q(size),
-                     "llvm_cached": reused})
-        f = lambda s: f"{s * 1000:8.0f}ms" if s else "   failed"
+        ratio = q(res)
+        rr = q(rss)
+        sr = q(size)
+        row = {
+            "input": name, "shape": SHAPES.get(name, ""),
+            "llvm_s": res.get("llvm"), "pliron_s": res.get("pliron"), "ratio": ratio,
+            "llvm_min_s": min(ts["llvm"]) if len(ts["llvm"]) == a.runs else None,
+            "pliron_min_s": min(ts["pliron"]) if "pliron" in ts and len(ts["pliron"]) == a.runs else None,
+            "llvm_spread_pct": _spread_pct(ts["llvm"]) if len(ts["llvm"]) == a.runs else None,
+            "pliron_spread_pct": _spread_pct(ts["pliron"]) if "pliron" in ts and len(ts["pliron"]) == a.runs else None,
+            "llvm_ts": ts["llvm"], "pliron_ts": ts.get("pliron", []),
+            "llvm_rss": rss.get("llvm"), "pliron_rss": rss.get("pliron"), "rss_ratio": rr,
+            "llvm_bytes": size.get("llvm"), "pliron_bytes": size.get("pliron"), "size_ratio": sr,
+            "llvm_cached": reused,
+        }
+        rows.append(row)
+        f = lambda s: f"{s * 1000:8.0f}ms" if s else "       -"
+        fx = lambda x: f"{x:6.2f}x" if x else "      -"
         tag = " (llvm cached)" if reused else ""
-        print((f"{name:<14} {f(res['llvm'])} {f(res['pliron'])} {ratio:6.2f}x{tag}" if ratio else
-               f"{name:<14} {f(res['llvm'])} {f(res['pliron'])}       -{tag}"), flush=True)
+        print(f"{name:<15} {f(res.get('llvm'))} {f(res.get('pliron'))} {fx(ratio)} {fx(rr)} {fx(sr)}{tag}", flush=True)
     if lcache_dirty:
         _save_llvm_cache(a.llvm_cache, lcache)
+    subsets = {}
+    for label, names in (("v1", V1_INPUTS), ("v2", V2_INPUTS), ("v3", V3_INPUTS)):
+        sub = [r for r in rows if r["input"] in names]
+        if len(sub) == len(names):
+            subsets[label] = {
+                "cmp": _geomean([r["ratio"] for r in sub]),
+                "mem": _geomean([r["rss_ratio"] for r in sub]),
+                "siz": _geomean([r["size_ratio"] for r in sub]),
+            }
+    gm = {
+        "cmp": _geomean([r["ratio"] for r in rows]),
+        "mem": _geomean([r["rss_ratio"] for r in rows]),
+        "siz": _geomean([r["size_ratio"] for r in rows]),
+    }
+    if not a.llvm_only and gm["cmp"]:
+        print(f"\ngeomean ({schema}, {len(rows)} inputs): CMP {gm['cmp']:.3f}x  MEM {gm['mem']:.3f}x  SIZ {gm['siz']:.3f}x")
+        for label in ("v1", "v2"):
+            if label in subsets and label != schema.split("-")[1]:
+                s = subsets[label]
+                print(f"subset  ({label}, {len(V1_INPUTS if label == 'v1' else V2_INPUTS)} inputs): CMP {s['cmp']:.3f}x  MEM {s['mem']:.3f}x  SIZ {s['siz']:.3f}x")
     os.makedirs(os.path.dirname(a.json), exist_ok=True)
     rev = subprocess.run(SH + ["harness/src-rev.sh"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    json.dump({"schema": schema, "rev": rev, "profile": prof, "runs": a.runs, "rows": rows, "when": int(time.time())},
+    json.dump({"schema": schema, "rev": rev, "profile": prof, "runs": a.runs,
+               "interleaved": interleaved, "llvm_only": a.llvm_only,
+               "geomean": gm, "subset_geomeans": subsets,
+               "rows": rows, "when": int(time.time())},
               open(a.json, "w"), indent=1)
 
 

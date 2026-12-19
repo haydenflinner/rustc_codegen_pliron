@@ -128,38 +128,74 @@ def lines(path):
     return [l.strip() for l in open(path) if l.strip()] if os.path.exists(path) else None
 
 
-def age(path):
+def age_info(path):
+    """(human_label, age_days_or_None)."""
     if not os.path.exists(path):
-        return "missing"
+        return "missing", None
     h = (time.time() - os.path.getmtime(path)) / 3600
-    return f"{h:.0f} h old" if h < 48 else f"{h / 24:.0f} d old"
+    d = h / 24
+    return (f"{h:.0f} h old" if h < 48 else f"{d:.0f} d old"), d
+
+
+def age(path):
+    return age_info(path)[0]
+
+
+# Staleness thresholds (days) for saved correctness suites. A run past its
+# threshold stays counted in COR so the number never silently jumps, but is
+# visibly marked AGING / STALE in the card and recorded in summary.json.
+COR_FRESH_DAYS = {"crates": (7, 14), "fuzz": (7, 14), "ui": (14, 30)}
+
+
+def _age_tag(suite, path):
+    lbl, days = age_info(path)
+    if days is None:
+        return lbl, "missing"
+    aging, stale = COR_FRESH_DAYS.get(suite, (7, 14))
+    if days > stale:
+        return f"{lbl}, STALE", "stale"
+    if days > aging:
+        return f"{lbl}, aging", "aging"
+    return lbl, "fresh"
 
 
 def correctness():
-    """{suite: (ratio, detail)} from the latest saved runs. Each suite's ratio
-    is (pliron failures + 1) / (LLVM failures + 1): the +1 keeps a clean run
-    finite, and one failure against none rates 50. Never below parity for
-    the UI suite, and small reruns don't count."""
+    """{suite: (ratio, detail, freshness)} from the latest saved runs. Each
+    suite's ratio is (pliron failures + 1) / (LLVM failures + 1): the +1 keeps
+    a clean run finite, and one failure against none rates 50. Never below
+    parity for the UI suite, and small reruns don't count."""
     out = {}
-    s1, s2 = lines(os.path.join(VERIFY, "stage1.failures")), lines(os.path.join(VERIFY, "stage2.failures"))
+    s2p = os.path.join(VERIFY, "stage2.failures")
+    s1, s2 = lines(os.path.join(VERIFY, "stage1.failures")), lines(s2p)
     if s1 is not None and s2 is not None and not os.path.exists(os.path.join(VERIFY, "stage2.incomplete")):
         only2, only1 = set(s2) - set(s1), set(s1) - set(s2)
+        tag, state = _age_tag("ui", s2p)
         # Capped at parity: stage-1-only failures on this box are
         # environment issues (dsymutil, backtraces), not LLVM codegen.
         out["ui"] = (max(1.0, (len(only2) + 1) / (len(only1) + 1)),
-                     f"{len(only2)} stage-2-only vs {len(only1)} stage-1-only "
-                     f"({age(os.path.join(VERIFY, 'stage2.failures'))})")
+                     f"{len(only2)} stage-2-only vs {len(only1)} stage-1-only ({tag})", state)
     cp = os.path.join(ROOT, "target/crates/report.json")
     # A `--only` rerun or a one-seed bisect overwrites the same result
     # files; only a run of real size counts.
     if os.path.exists(cp) and len(rows := json.load(open(cp))) >= 10:
         bad = sum(max(len(r.get("pliron_only", [])), r["status"] in ("ICE", "BUILD", "FAIL", "TIMEOUT"))
                   for r in rows)
-        out["crates"] = (bad + 1, f"{bad} pliron-only across {len(rows)} crates ({age(cp)})")
+        tag, state = _age_tag("crates", cp)
+        tiers = []
+        for t in (2, 3):
+            tp = os.path.join(ROOT, f"target/crates/report-tier{t}.json")
+            if os.path.exists(tp):
+                ttag, _ = _age_tag("crates", tp)
+                tiers.append(f"t{t}: {ttag}")
+            else:
+                tiers.append(f"t{t}: missing")
+        extra = f"; {', '.join(tiers)}" if tiers else ""
+        out["crates"] = (bad + 1, f"{bad} pliron-only across {len(rows)} crates ({tag}{extra})", state)
     fp = os.path.join(ROOT, "target/harness/fuzz/results.json")
     if os.path.exists(fp) and len(res := json.load(open(fp))) >= 100:
         bad = sum(v[0] != "pass" for v in res.values())
-        out["fuzz"] = (bad + 1, f"{bad} of {len(res)} seeds ({age(fp)})")
+        tag, state = _age_tag("fuzz", fp)
+        out["fuzz"] = (bad + 1, f"{bad} of {len(res)} seeds ({tag})", state)
     return out
 
 
@@ -167,6 +203,14 @@ def card(native, wasm, sizes, ctime, stack):
     """[(code, name, weight, ratio, detail)] for the categories with data."""
     rows = (ctime or {}).get("rows", [])
     schema = (ctime or {}).get("schema", "ctime-v1")
+    subsets = (ctime or {}).get("subset_geomeans") or {}
+    sub_txt = lambda key: ", ".join(
+        f"{lbl} {subsets[lbl][key]:.3f}" for lbl in ("v2", "v1")
+        if lbl in subsets and f"ctime-{lbl}" != schema and subsets[lbl].get(key)
+    )
+    def _with_sub(base, key):
+        st = sub_txt(key)
+        return f"{base}; {st}" if st else base
     col = lambda k: [r[k] for r in rows if r.get(k)]
     gn, gw = geomean([r["ratio"] for r in native.values()]), geomean([r["ratio"] for r in wasm.values()])
     spd = geomean([g for g in (gn, gw) if g])
@@ -174,13 +218,15 @@ def card(native, wasm, sizes, ctime, stack):
     cor = correctness()
     have = {
         "SPD": (spd, " · ".join(f"{k} {g:.3f}" for k, g in (("native", gn), ("wasm", gw)) if g)),
-        "CMP": (geomean(col("ratio")), f"{len(col('ratio'))} inputs ({schema})"),
-        "MEM": (geomean(col("rss_ratio")), f"peak RSS, {len(col('rss_ratio'))} inputs ({schema})"),
+        "CMP": (geomean(col("ratio")), _with_sub(f"{len(col('ratio'))} inputs ({schema})", "cmp")),
+        "MEM": (geomean(col("rss_ratio")), _with_sub(f"peak RSS, {len(col('rss_ratio'))} inputs ({schema})", "mem")),
         "SIZ": (geomean(col("size_ratio") + ([wsz] if wsz else [])),
-                f"machine code, {len(col('size_ratio'))} inputs ({schema})" + (f" + wasm module {wsz:.2f}" if wsz else "")),
+                _with_sub(f"machine code, {len(col('size_ratio'))} inputs ({schema})"
+                          + (f" + wasm module {wsz:.2f}" if wsz else ""), "siz")),
         "STK": ((stack or {}).get("ratio"),
                 f"{stack['input']}, {stack['shared_fns']} shared fns" if stack else ""),
-        "COR": (geomean([r for r, _ in cor.values()]), " · ".join(f"{k}: {d}" for k, (_, d) in cor.items())),
+        "COR": (geomean([r for r, _, _ in cor.values()]),
+                " · ".join(f"{k}: {d}" for k, (_, d, _) in cor.items())),
     }
     return [(c, n, w) + have[c] for c, n, w in CARD if have[c][0]]
 
@@ -198,6 +244,10 @@ def card_md(rows):
     md += [f"| {c} {n} | {w} | {r:.3f} | {rating(r):.0f} | {d} |" for c, n, w, r, d in rows]
     md += ["", "Rating = 100 + 50·log2(LLVM/pliron), clamped to 0–150: 100 is parity, "
            "150 twice as good, 50 half as good. Overall = weighted mean of ratings."]
+    stale = [k for k, (_, _, st) in correctness().items() if st == "stale"]
+    if stale:
+        md.append("")
+        md.append(f"NOTE: stale correctness suites ({', '.join(sorted(stale))}) — refresh before trusting COR.")
     return md, ovr
 
 
@@ -255,9 +305,12 @@ def main():
     if wasm:
         md += ["", "## Wasm runtime", ""] + table(wasm)
     open(os.path.join(OUT, "summary.md"), "w", encoding="utf-8").write("\n".join(md) + "\n")
+    cor_state = {k: st for k, (_, _, st) in correctness().items()}
+    stale = sorted(k for k, st in cor_state.items() if st == "stale")
     with open(os.path.join(OUT, "summary.json"), "w", encoding="utf-8") as jf:
         json.dump({"rev": rev, "host": host, "native": native, "wasm": wasm, "wasm_sizes": sizes,
                    "ctime": ctime, "native_geomean": gn, "wasm_geomean": gw, "stack": stack,
+                   "correctness_freshness": cor_state, "stale_suites": stale,
                    "card": {"overall": ovr, "worst": (min(crows, key=lambda row: rating(row[3]))[0] if crows else None), "categories": {c: {"weight": w, "ratio": r, "rating": rating(r),
                                                                 "detail": d} for c, _, w, r, d in crows}}},
                   jf, indent=1)
