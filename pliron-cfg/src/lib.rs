@@ -38,6 +38,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-18: `PLIRON_MEMFAST_NOCOLD`: skip the 6-block runtime-size
+    // memcpy/memmove fast path (`small_copy_or_call`) in blocks already
+    // marked cold by `cold_blocks()` (`is_cold(cb)`). Size: regex-syntax
+    // -1,824 B (370,940 -> 369,116), kernels -328 B (53,189 -> 52,861),
+    // syn -96 B (1,068,667 -> 1,068,571); wasm inputs byte-identical.
+    // `harness/placement.py --copies 8 --stat min`: hashmap (-0.029% insns,
+    // +0.16% cyc) and sortw (-0.007% insns, +0.03% cyc) flat within noise.
+    // Off switch: `PLIRON_MEMFAST_NOCOLD=0`.
+    "PLIRON_MEMFAST_NOCOLD",
     // 2026-12-18: `PLIRON_NOCAP_FAST`: replace the `Capture` and depth-0
     // `CapNode::wf` `ascent!` Datalog tables with a flat CSR `u64` bitmask
     // worklist solver (`nocapture::solve_mask_fixpoint`, exact match).
