@@ -26,7 +26,10 @@
 //! Modes: `=1` whenever such a bundle is about to be split; `=2` the same,
 //! but only when the first fixed operand is a use, not a definition (an
 //! argument at entry, a call's result); `=3` only when the spillset's split
-//! budget is used up, in place of the fall back to per-use bundles.
+//! budget is used up, in place of the fall back to per-use bundles; `=4`
+//! only when the first fixed operand is a definition (entry arguments and
+//! call results); `=5` only entry-inst definitions (`inst == 0`); `=6` only
+//! non-entry definitions (e.g. call results).
 //!
 //! Termination: a cut either leaves a first piece with no fixed use, which
 //! never comes back here, or isolates the first fixed use in a
@@ -88,7 +91,13 @@ impl<'a, F: Function> Env<'a, F> {
         let Some(fixed_at) = first_fixed else {
             return false;
         };
-        if !free_uses || (crate::fixdetach_mode() == 2 && first_is_def) {
+        let mode = crate::fixdetach_mode();
+        if !free_uses
+            || (mode == 2 && first_is_def)
+            || (mode == 4 && !first_is_def)
+            || (mode == 5 && (!first_is_def || fixed_at.inst().index() != 0))
+            || (mode == 6 && (!first_is_def || fixed_at.inst().index() == 0))
+        {
             return false;
         }
         let bundle_start = self.ctx.bundles[bundle].ranges.first().unwrap().range.from;

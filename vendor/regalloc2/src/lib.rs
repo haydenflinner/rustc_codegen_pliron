@@ -366,11 +366,13 @@ pub(crate) fn holevict_per() -> u8 {
     2
 }
 
-/// PLIRON: `PLIRON_RA2_FIXDETACH=1|2` (opt-in): a bundle that needs one
+/// PLIRON: `PLIRON_RA2_FIXDETACH=1..6` (opt-in): a bundle that needs one
 /// fixed register and cannot have it is cut around its fixed uses
 /// (`ion/fixdetach.rs`). `=2`: only when the first fixed operand is a use,
 /// not a definition (an argument or a call's result). `=3`: only in place
 /// of the fall back to per-use bundles, when the split budget is used up.
+/// `=4`: only when the first fixed operand is a definition (entry arg or
+/// call result); `=5`: entry-inst defs only; `=6`: non-entry defs only.
 pub(crate) fn fixdetach_mode() -> u8 {
     #[cfg(feature = "std")]
     {

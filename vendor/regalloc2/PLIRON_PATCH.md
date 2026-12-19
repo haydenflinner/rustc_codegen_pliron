@@ -962,6 +962,35 @@ PLIRON_RA2_HOLEVICT=0`; `decompress_fast` replays clean under
 `PLIRON_RA_CHECK=1`; 8/8 appbench checksums for each mode.
 `harness/rafuzz.py` has both knobs.
 
+Follow-up (2026-12-19, `=4|5|6` fixed-def-only modes): splitting `=1`
+into `=2` (use-only) vs `=4` (def-only: entry args + call results),
+`=5` (entry-inst defs only), and `=6` (non-entry defs only) showed that
+the move-count gain came from fixed *definitions*, while the use-only
+half (`=2`) caused regressions on both `regex-automata` (`+364` insns,
+`+294 mov_reg`) and `miniz_oxide::compress_inner` (`1270 -> 1284`).
+`regex-automata` (aarch64): `=0` `182,444` (`mov 16,976`), `=1` `-1,855`
+(`mov -1,613`), `=2` `+364` (`mov +294`), `=4` `-2,347` (`mov -1,945`,
+`-11.5%`, `ld -73`), `=5` `-1,892` (`mov -1,711`), `=6` `-424` (`mov
+-258`). `miniz_oxide::compress_inner` (aarch64): `=0` `1270` (`m76`),
+`=4` `1270` (`m70`), `=5` `1270` (`m70`), `=6` `1270` (`m76`).
+All 6 native `ctime-v2` crates shrink monotonically under `=4` with
+`PLIRON_RA_CHECK=1` clean: aarch64 `-25,804 B` (`-0.93%`: kernels
+`-216`, regex-syntax `-2,660`, syn `-10,172`, aho-corasick `-1,820`,
+regex-automata `-9,528`, gimli `-1,408`); x86-64 `-11,216 B` (`-0.36%`:
+kernels `-275`, regex-syntax `-551`, syn `-5,400`, aho-corasick `-296`,
+regex-automata `-4,409`, gimli `-285`). wasm builds (`kernels-wasm`,
+`regex-wasm`) are byte-identical. `appbench` x86-64 (5 interleaved PMU
+rounds vs LLVM, 8/8 checksums match): `.text` `3,254,039 -> 3,242,999 B`
+(`-11,040 B`), geomean instructions `1.0070x -> 1.0055x` (`-0.15%`,
+6/8 improved, 1 tied, `flate2_deflate` `+0.34%`), geomean cycles
+`0.9882x -> 0.9800x` (`-0.83%`: `regex_search -3.73%`, `hashbrown_100k
+-2.05%`, `flate2_deflate -1.55%`). aarch64 `placement.py kernels
+--copies 8 --stat min`: 19/19 clean (`sortw -0.077%` and `strwork
+-0.169%` real insn wins, `chars_mixed +0.004%`, rest placement).
+`rafuzz` seeds 3100000..3140000 (10k each for `=4`, `=5`, `=6`, and
+`=4 MAX=100`): 0 failures, 0 unallocatable. Regression test:
+`pliron-clif-opt/tests/fixdetach_def.rs`.
+
 ## `PLIRON_RA2_LOOPTRIM=1|2` (2026-12-14, opt-in, measured, not for default): a split piece is not trimmed out of a loop it is live around
 
 `ion/process.rs` (`looptrim_end`, `looptrim_start`, `bundle_covers`).

@@ -1944,7 +1944,7 @@ impl<'a, F: Function> Env<'a, F> {
                 // register by a few of its uses is cut around the first of
                 // them (`ion/fixdetach.rs`); the splits below would leave
                 // every piece pinned to the register it just lost.
-                if matches!(crate::fixdetach_mode(), 1 | 2)
+                if matches!(crate::fixdetach_mode(), 1 | 2 | 4 | 5 | 6)
                     && matches!(req, Requirement::FixedReg(_))
                     && self.try_fixed_detach(bundle, false)
                 {
