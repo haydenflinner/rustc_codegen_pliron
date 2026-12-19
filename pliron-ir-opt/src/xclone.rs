@@ -450,7 +450,7 @@ pub fn clone_func_body_into(
                 if matches!(loc, pliron::location::Location::Dbg(_)) {
                     return Err(Unsupported("dbg-loc"));
                 }
-                let concrete = or.concrete_op_info();
+                let concrete = Operation::concrete_op_info_in(sop, src);
                 drop(or);
                 let new_op = Operation::new(
                     dst,

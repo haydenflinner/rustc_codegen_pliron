@@ -228,7 +228,7 @@ fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping)
             .map(|b| mapper.lookup_block_or_default(b))
             .collect();
         (
-            op_ref.concrete_op_info(),
+            Operation::concrete_op_info_in(op, ctx),
             op_ref.result_types(ctx).collect::<Vec<_>>(),
             successors,
             op_ref.num_regions(),

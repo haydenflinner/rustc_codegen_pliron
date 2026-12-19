@@ -165,7 +165,7 @@ fn op_eq_map(
     let rhs_ref = rhs.deref(ctx);
 
     // Compare the operation's identity (dialect + op kind) and shape.
-    if lhs_ref.concrete_op_info().1 != rhs_ref.concrete_op_info().1
+    if Operation::concrete_op_info_in(lhs, ctx).1 != Operation::concrete_op_info_in(rhs, ctx).1
         || lhs_ref.num_regions() != rhs_ref.num_regions()
         || lhs_ref.get_num_successors() != rhs_ref.get_num_successors()
         || lhs_ref.get_num_operands() != rhs_ref.get_num_operands()

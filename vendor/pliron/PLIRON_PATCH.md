@@ -74,6 +74,12 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   frees a block and its contents when the caller already dropped every
   use (the inliner's `erase_body`), skipping `erase`'s second
   `drop_all_uses` and per-op use scans.
+- **No duplicate `concrete_op` on `Operation`** (`src/operation.rs`,
+  `src/irbuild/cloning.rs`, `src/irbuild/equivalence.rs`):
+  `Operation::new` records `ConcreteOpInfo` only in `ctx.op_kind` via
+  `alloc_with_kind`, saving 24 bytes per `Operation` arena slot.
+  `concrete_op_info(&self, ctx)` and `concrete_op_info_in(ptr, ctx)`
+  read from `ctx.op_kind`.
 - **Dead operand allocation** (`src/irbuild/cloning.rs`):
   `clone_op_shell` passes `Vec::new()` as the operand list —
   `Operation::new` reads it as a slice, so the `with_capacity`

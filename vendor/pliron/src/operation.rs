@@ -118,8 +118,6 @@ impl OpSpan {
 pub struct Operation {
     /// A [Ptr] to self.
     self_ptr: Ptr<Operation>,
-    /// For quick creation of an [OpObj] or concrete [Op] from [Self].
-    concrete_op: ConcreteOpInfo,
     /// [Results](OpResult) defined by self. Inline up to the common
     /// [OpResult]s defined by self. PLIRON: span into
     /// `Context::op_result_pool`.
@@ -352,7 +350,6 @@ impl Operation {
         let successors = successors.as_ref();
         let f = |self_ptr: Ptr<Operation>| Operation {
             self_ptr,
-            concrete_op,
             results: OpSpan::default(),
             operands: OpSpan::default(),
             successors: OpSpan::default(),
@@ -363,7 +360,9 @@ impl Operation {
         };
 
         // Create the new Operation.
-        let newop = Self::alloc(ctx, f);
+        // PLIRON: concrete_op lives only in `ctx.op_kind` (not duplicated on
+        // each Operation slot).
+        let newop = Self::alloc_with_kind(ctx, concrete_op, f);
         // PLIRON: results/operands/successors push straight into the
         // global pools (one borrow per kind, no intermediate Vec) and
         // operand creation shares one `use_links` borrow per span.
@@ -993,12 +992,39 @@ impl Operation {
         }
     }
 
+    /// PLIRON: allocate an `Operation` and record `concrete_op` in
+    /// `ctx.op_kind` without storing a duplicate copy on the node.
+    fn alloc_with_kind<T: FnOnce(Ptr<Self>) -> Self>(
+        ctx: &mut Context,
+        kind: ConcreteOpInfo,
+        f: T,
+    ) -> Ptr<Self> {
+        let creator = |idx: crate::context::ArenaIndex| {
+            let t = f(Ptr::<Self> {
+                idx,
+                _dummy: PhantomData::<Self>,
+            });
+            core::cell::RefCell::new(t)
+        };
+        let ptr = Ptr::<Self> {
+            idx: Self::get_arena_mut(ctx).insert_with_key(creator),
+            _dummy: PhantomData,
+        };
+        let mut kinds = ctx.op_kind.borrow_mut();
+        let i = crate::linked_list::links_index(ptr);
+        if kinds.len() <= i {
+            kinds.resize(i + 1, (0, kind));
+        }
+        kinds[i] = (ptr.idx.ffi(), kind);
+        ptr
+    }
+
     /// Get a [Ptr] to the `reg_idx`th region. Panics on invalid index.
     pub fn get_region(&self, ctx: &Context, reg_idx: usize) -> Ptr<Region> {
         assert!(
             reg_idx < self.num_regions(),
             "get_region({reg_idx}) on {} with {} region(s)",
-            (self.concrete_op.0)(self.self_ptr).get_opid(),
+            (Self::dispatch(self.self_ptr, ctx).0)(self.self_ptr).get_opid(),
             self.num_regions()
         );
         ctx.op_region_pool.borrow()[self.regions.off as usize + reg_idx]
@@ -1076,10 +1102,15 @@ impl Operation {
 
     /// Get [ConcreteOpInfo], useful for creating a [new](Operation::new) operation
     /// of the same kind.
-    /// PLIRON: pub for cross-context body replication (`PLIRON_XCGU_SHARE`)
-    /// — the copier recreates ops generically from this info.
-    pub fn concrete_op_info(&self) -> ConcreteOpInfo {
-        self.concrete_op
+    /// PLIRON: reads from `ctx.op_kind` so `Operation` does not duplicate it.
+    pub fn concrete_op_info(&self, ctx: &Context) -> ConcreteOpInfo {
+        Self::dispatch(self.self_ptr, ctx)
+    }
+
+    /// Get [ConcreteOpInfo] directly from `ptr` and `ctx`.
+    #[inline]
+    pub fn concrete_op_info_in(ptr: Ptr<Self>, ctx: &Context) -> ConcreteOpInfo {
+        Self::dispatch(ptr, ctx)
     }
 
     /// Drop all uses that this operation holds.
@@ -1144,29 +1175,10 @@ impl ArenaObj for Operation {
     fn get_arena_mut(ctx: &mut Context) -> &mut Arena<Self> {
         &mut ctx.operations
     }
-    /// PLIRON: on top of the default arena insert, mirror
-    /// `concrete_op` into `ctx.op_kind` so `is_op`/`get_op_dyn`
-    /// dispatch without dereferencing the node.
-    fn alloc<T: FnOnce(Ptr<Self>) -> Self>(ctx: &mut Context, f: T) -> Ptr<Self> {
-        let creator = |idx: crate::context::ArenaIndex| {
-            let t = f(Ptr::<Self> {
-                idx,
-                _dummy: PhantomData::<Self>,
-            });
-            core::cell::RefCell::new(t)
-        };
-        let ptr = Ptr::<Self> {
-            idx: Self::get_arena_mut(ctx).insert_with_key(creator),
-            _dummy: PhantomData,
-        };
-        let kind = ptr.deref(ctx).concrete_op;
-        let mut kinds = ctx.op_kind.borrow_mut();
-        let i = crate::linked_list::links_index(ptr);
-        if kinds.len() <= i {
-            kinds.resize(i + 1, (0, kind));
-        }
-        kinds[i] = (ptr.idx.ffi(), kind);
-        ptr
+    /// PLIRON: unused for `Operation`; call [`Operation::alloc_with_kind`]
+    /// so `ctx.op_kind` is always populated.
+    fn alloc<T: FnOnce(Ptr<Self>) -> Self>(_ctx: &mut Context, _f: T) -> Ptr<Self> {
+        unreachable!("Operation must be allocated via Operation::alloc_with_kind")
     }
     /// PLIRON: clears the `op_kind` entry on top of the default
     /// dealloc, so a stale `Ptr` hits a cleared tag.
