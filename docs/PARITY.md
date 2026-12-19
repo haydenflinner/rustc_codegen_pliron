@@ -43,14 +43,15 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-19**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `19689078` (`parity.py` fresh full-board run on
+nightly-2026-10-22, backend `19689078` / `7eda90ef` (`parity.py` fresh full-board run on
 **`ctime-v2`** 8 inputs + native 19 kernels + wasm 16 kernels + `stack`;
-`COR` carried from the 2026-12-08 20/20 `crates.py` run). Note: `parity.py`'s
+`COR` **fresh** from 2026-12-19 20/20 `crates.py --tier 1` run on `7eda90ef`,
+`gate.py --only wasm` passed in 36.3 s). Note: `parity.py`'s
 wasm run uses single-layout `bench/wasm/run.sh` (no `--perturb`); `PLIRON_LUTCORR`
 `strwork` was verified with `--perturb=8 --best` (`-1.3%`,
 `history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`).
 
-**Overall 100** (`99.65` on `ctime-v2` incl. carried `COR 100`; `parity.py`
+**Overall 100** (`99.65` on `ctime-v2` incl. fresh `COR 100`; `parity.py`
 without `COR`: `100`; Round 15 `6806f92c`: `100` / `99` no-COR; prior `ctime-v1`
 Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-12-08 pre-repart: 97,
 2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
@@ -66,15 +67,14 @@ Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-12-08 pre-repart: 97
 | MEM compile memory | 10 | 1.199 | 87 | peak RSS, 8 inputs, `ctime-v2` (`19689078`; `v1` geomean **`1.181`**; kernels 1.188x, kernels-wasm 1.186x, regex-syntax 1.310x, regex-wasm 1.217x, syn 1.023x, aho-corasick 1.317x, regex-automata 1.370x, gimli 1.028x) |
 | SIZ code size | 10 | 1.148 | 90 | machine code, 8 inputs, `ctime-v2` (`1.149`; `v1` **`1.125`**) + wasm module `1.139` (`wasmbench.wasm` 110,958 vs 97,403 B; kernels 1.285x, kernels-wasm 1.196x, regex-syntax 1.236x, regex-wasm 1.162x, syn 0.815x, aho-corasick 1.291x, regex-automata 1.454x, **gimli 0.901x**) |
 | STK stack frames | 15 | 0.975 | 102 | regex-syntax, 339 shared fns (`48,096` B vs LLVM `49,312` B) |
-| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (carried from 2026-12-08 run on macOS and `big-vps`) |
+| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 tier-1 crates (**fresh** 2026-12-19 run on `7eda90ef`, `aarch64-apple-darwin`; `big-vps` last run 2026-12-08) |
 
-Correctness inputs: carried 2026-12-08 tier-1 `crates.py` runs in the
-default `--deps stock` mode (20/20 crates, 0 pliron-only on both
-`aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`); the UI input is
-the 2026-10-27 stage-2 self-host run. **x86-64 Linux (`big-vps`, `ecf5970b`)** `ctime.py` re-checked 2026-12-19 (`nproc=8`,
-`history/2026-12-19-round10-endgame-attribution.md`): **MEM 74 (`1.433x`, up `+11 pts`
-from `63 / 1.679x`)**, **SIZ5 88 (`1.180x`, up from `86 / 1.214x` even before `wasmbench.wasm`
-`1.14x`)**; `PLIRON_FNPOOL_CAP=6` confirmed lower RSS on all 5 inputs (`-3.2..-13.0M`).
+Correctness inputs: fresh 2026-12-19 tier-1 `crates.py` run on
+`aarch64-apple-darwin` (`7eda90ef`, `--profile release`, default `--deps stock`,
+20/20 crates, 0 pliron-only; `x86_64-unknown-linux-gnu` last run 2026-12-08,
+20/20); the UI input is the 2026-10-27 stage-2 self-host run.
+**x86-64 Linux (`big-vps`, `7eda90ef`)** synced 2026-12-19 (`nice -n 10`, load 5.3–6.7 for `ctime`, 1.7–5.1 for PMU;
+`history/2026-12-19-round19-verification-x64-sync-endgame.md`): **`ctime-v2`** (8 inputs) **CMP `1.146x` (`87`; `v1` `1.138x` / `88`, up from Dec 15 `1.409x` / `75`)**, **MEM `1.477x` (`68`; `v1` `1.424x` / `70`, single-arena 10 s `dirty_decay_ms` retention)**, **SIZ `1.196x` (`84`; `v1` `1.172x` / `85`; `gimli` `1.043x` `55,801/53,507 B`, `syn` `0.841x`, wasm byte-identical to macOS)**; **8-app PMU (`appbench`)** **cycles `0.979x`**, **insns `1.006x`**, **wall `0.983x`**, `.text` `-14.9 KB` vs Dec 16 `def` — caught a **`flate2_deflate` `+14.4%` exact-instruction regression** (`1.318B -> 1.508B`, `compress_inner` `0x1ee0 -> 0x1f28`) introduced between Dec 17 07:50 and `7eda90ef`.
 Earlier full x64 card (`0f0d4624`, 2026-12-15 UTC) was **Overall 93** — SPD **111**
 (`0.856`: native `0.818`, wasm `0.896`), CMP **75** (`1.409`), MEM
 **63** (`1.679`; `syn` RSS `2.27x`, up from `1.544` / `69`), SIZ **86**
@@ -168,6 +168,14 @@ Round 18 (`history/2026-12-19-round18-dse-proots-loadfwd-parity.md`, `19689078`,
   `CFG`/`DT`/`LA` recomputation is only `7.0%` of `*pipeline*` (`2.6%` of total) across 18+ callers.
 - **Fresh `parity.py` checkpoint (`19689078`, `ctime-v2`)**: **`CMP 1.015 (99, v1 0.964)`**, `SPD 0.916 (106)`,
   `MEM 1.199 (87)`, `SIZ 1.148 (90)`, `STK 0.975 (102)`, Overall **`100`**.
+Round 19 (`history/2026-12-19-round19-verification-x64-sync-endgame.md`, `7eda90ef`, zero compiler edits):
+- **Fresh verification**: `crates.py --tier 1 --profile release` **20/20, 0 pliron-only** (`COR 100` fresh,
+  `regex-automata` 723/0 in 107.7s vs stock 165.3s); `gate.py --only wasm` **passed in 36.3 s** (`wasm 23.6s`).
+- **`big-vps` x86-64 sync** (`nice -n 10`): `ctime-v2` **`CMP 1.146x (87, v1 1.138x / 88)`**,
+  `MEM 1.477x (68, v1 1.424x / 70)`, **`SIZ 1.196x (84, v1 1.172x / 85, gimli 1.043x, syn 0.841x)`**;
+  8-app PMU **`cyc 0.979x`**, `ins 1.006x`, **`wall 0.983x`** (`.text` `-14.9 KB` vs Dec 16 `def`) —
+  **caught `flate2_deflate +14.4%` exact-instruction regression** (`1.318B -> 1.508B`, `compress_inner
+  0x1ee0 -> 0x1f28`) pinned between Dec 17 07:50 UTC and `7eda90ef`.
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
