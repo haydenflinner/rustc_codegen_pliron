@@ -5,7 +5,7 @@ use pliron::value::Value;
 use pliron::operation::Operation;
 use pliron_llvm::attributes::ICmpPredicateAttr;
 use pliron_llvm::ops::{ICmpOp, XorOp};
-use rustc_abi::{Align, BackendRepr};
+use rustc_abi::{Align, BackendRepr, Signedness};
 use rustc_codegen_ssa::MemFlags;
 use rustc_codegen_ssa::common::IntPredicate;
 use rustc_codegen_ssa::mir::IntrinsicResult;
@@ -41,9 +41,9 @@ fn eq_bytes<'a, 'tcx>(
     ] {
         while off + w <= n {
             let o = b.const_usize(off);
-            let ga = b.gep(i8t, pa, &[o]);
+            let ga = b.ptradd(pa, o);
             let va = b.load(t, ga, Align::ONE);
-            let gb = b.gep(i8t, pb, &[o]);
+            let gb = b.ptradd(pb, o);
             let vb = b.load(t, gb, Align::ONE);
             let d = b.xor(va, vb);
             if acc.is_none() {
@@ -122,22 +122,30 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
         let ret = self.immediate_backend_type(result_layout);
         let a = |i: usize| args[i].immediate();
         let imm = |v: Value| IntrinsicResult::Operand(OperandValue::Immediate(v));
-        let float = |s: &str| -> Option<&'static str> {
+        let float = |s: &str, fty: Option<rustc_abi::Float>| -> Option<&'static str> {
+            use rustc_abi::Float;
             Some(match s {
-                "sqrtf16" | "sqrtf32" | "sqrtf64" | "sqrtf128" => "llvm.sqrt",
-                "fabsf16" | "fabsf32" | "fabsf64" | "fabsf128" => "llvm.fabs",
-                "floorf16" | "floorf32" | "floorf64" | "floorf128" => "llvm.floor",
-                "ceilf16" | "ceilf32" | "ceilf64" | "ceilf128" => "llvm.ceil",
-                "truncf16" | "truncf32" | "truncf64" | "truncf128" => "llvm.trunc",
-                "round_ties_even_f16"
+                "sqrt" | "sqrtf16" | "sqrtf32" | "sqrtf64" | "sqrtf128" => "llvm.sqrt",
+                "fabs" | "fabsf16" | "fabsf32" | "fabsf64" | "fabsf128" => "llvm.fabs",
+                "floor" | "floorf16" | "floorf32" | "floorf64" | "floorf128" => "llvm.floor",
+                "ceil" | "ceilf16" | "ceilf32" | "ceilf64" | "ceilf128" => "llvm.ceil",
+                "trunc" | "truncf16" | "truncf32" | "truncf64" | "truncf128" => "llvm.trunc",
+                "round_ties_even"
+                | "round_ties_even_f16"
                 | "round_ties_even_f32"
                 | "round_ties_even_f64"
                 | "round_ties_even_f128" => "llvm.roundeven",
-                "copysignf16" | "copysignf32" | "copysignf64" | "copysignf128" => "llvm.copysign",
-                "fmaf16" | "fmaf32" | "fmaf64" | "fmaf128" | "fmuladdf16" | "fmuladdf32"
-                | "fmuladdf64" | "fmuladdf128" => "llvm.fma",
-                "minimumf16" | "minimumf32" | "minimumf64" | "minimumf128" => "llvm.minimum",
-                "maximumf16" | "maximumf32" | "maximumf64" | "maximumf128" => "llvm.maximum",
+                "copysign" | "copysignf16" | "copysignf32" | "copysignf64" | "copysignf128" => {
+                    "llvm.copysign"
+                }
+                "fma" | "fmuladd" | "fmaf16" | "fmaf32" | "fmaf64" | "fmaf128"
+                | "fmuladdf16" | "fmuladdf32" | "fmuladdf64" | "fmuladdf128" => "llvm.fma",
+                "minimum" | "minimumf16" | "minimumf32" | "minimumf64" | "minimumf128" => {
+                    "llvm.minimum"
+                }
+                "maximum" | "maximumf16" | "maximumf32" | "maximumf64" | "maximumf128" => {
+                    "llvm.maximum"
+                }
                 // f32/f64 `f32::max`/`min` (IEEE maximumNumber modulo signed
                 // zeros). Without this they fall back to the generic MIR body
                 // `if x.is_nan() || y >= x { y } else { x }`, which is
@@ -149,47 +157,62 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                 // the inline chain has no f128 lowering.
                 "minimum_number_nsz_f32" | "minimum_number_nsz_f64" => "llvm.minnum",
                 "maximum_number_nsz_f32" | "maximum_number_nsz_f64" => "llvm.maxnum",
+                "minimum_number_nsz" if matches!(fty, Some(Float::F32 | Float::F64)) => {
+                    "llvm.minnum"
+                }
+                "maximum_number_nsz" if matches!(fty, Some(Float::F32 | Float::F64)) => {
+                    "llvm.maxnum"
+                }
                 _ => return None,
             })
         };
-        let libm = |s: &str| -> Option<&'static str> {
-            Some(match s {
-                "roundf16" => "roundf16",
-                "roundf32" => "roundf",
-                "roundf64" => "round",
-                "roundf128" => "roundf128",
-                "sinf32" => "sinf",
-                "sinf64" => "sin",
-                "cosf32" => "cosf",
-                "cosf64" => "cos",
-                "tanf32" => "tanf",
-                "tanf64" => "tan",
-                "expf32" => "expf",
-                "expf64" => "exp",
-                "exp2f32" => "exp2f",
-                "exp2f64" => "exp2",
-                "logf32" => "logf",
-                "logf64" => "log",
-                "log2f32" => "log2f",
-                "log2f64" => "log2",
-                "log10f32" => "log10f",
-                "log10f64" => "log10",
-                "powf32" => "powf",
-                "powf64" => "pow",
+        let libm = |s: &str, fty: Option<rustc_abi::Float>| -> Option<&'static str> {
+            use rustc_abi::Float;
+            Some(match (s, fty) {
+                ("round", Some(Float::F16)) | ("roundf16", _) => "roundf16",
+                ("round", Some(Float::F32)) | ("roundf32", _) => "roundf",
+                ("round", Some(Float::F64)) | ("roundf64", _) => "round",
+                ("round", Some(Float::F128)) | ("roundf128", _) => "roundf128",
+                ("sin", Some(Float::F32)) | ("sinf32", _) => "sinf",
+                ("sin", Some(Float::F64)) | ("sinf64", _) => "sin",
+                ("cos", Some(Float::F32)) | ("cosf32", _) => "cosf",
+                ("cos", Some(Float::F64)) | ("cosf64", _) => "cos",
+                ("tan", Some(Float::F32)) | ("tanf32", _) => "tanf",
+                ("tan", Some(Float::F64)) | ("tanf64", _) => "tan",
+                ("exp", Some(Float::F32)) | ("expf32", _) => "expf",
+                ("exp", Some(Float::F64)) | ("expf64", _) => "exp",
+                ("exp2", Some(Float::F32)) | ("exp2f32", _) => "exp2f",
+                ("exp2", Some(Float::F64)) | ("exp2f64", _) => "exp2",
+                ("log", Some(Float::F32)) | ("logf32", _) => "logf",
+                ("log", Some(Float::F64)) | ("logf64", _) => "log",
+                ("log2", Some(Float::F32)) | ("log2f32", _) => "log2f",
+                ("log2", Some(Float::F64)) | ("log2f64", _) => "log2",
+                ("log10", Some(Float::F32)) | ("log10f32", _) => "log10f",
+                ("log10", Some(Float::F64)) | ("log10f64", _) => "log10",
+                ("powf", Some(Float::F32)) | ("powf32", _) => "powf",
+                ("powf", Some(Float::F64)) | ("powf64", _) => "pow",
                 // `powf128` is the glibc/IEEE name; not in compiler-builtins
                 // or libm.dylib, so it may not link on this target.
-                "powf128" => "powf128",
-                "powif64" => "__powidf2",
-                "powif128" => "__powitf2",
-                "powif32" => "__powisf2",
-                "minnumf32" => "fminf",
-                "minnumf64" => "fmin",
-                "maxnumf32" => "fmaxf",
-                "maxnumf64" => "fmax",
-                "minimum_number_nsz_f16" => "fminimum_numf16",
-                "minimum_number_nsz_f128" => "fminimum_numf128",
-                "maximum_number_nsz_f16" => "fmaximum_numf16",
-                "maximum_number_nsz_f128" => "fmaximum_numf128",
+                ("powf", Some(Float::F128)) | ("powf128", _) => "powf128",
+                ("powi", Some(Float::F64)) | ("powif64", _) => "__powidf2",
+                ("powi", Some(Float::F128)) | ("powif128", _) => "__powitf2",
+                ("powi", Some(Float::F32)) | ("powif32", _) => "__powisf2",
+                ("minnumf32", _) => "fminf",
+                ("minnumf64", _) => "fmin",
+                ("maxnumf32", _) => "fmaxf",
+                ("maxnumf64", _) => "fmax",
+                ("minimum_number_nsz", Some(Float::F16)) | ("minimum_number_nsz_f16", _) => {
+                    "fminimum_numf16"
+                }
+                ("minimum_number_nsz", Some(Float::F128)) | ("minimum_number_nsz_f128", _) => {
+                    "fminimum_numf128"
+                }
+                ("maximum_number_nsz", Some(Float::F16)) | ("maximum_number_nsz_f16", _) => {
+                    "fmaximum_numf16"
+                }
+                ("maximum_number_nsz", Some(Float::F128)) | ("maximum_number_nsz_f128", _) => {
+                    "fmaximum_numf128"
+                }
                 _ => return None,
             })
         };
@@ -202,11 +225,14 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                 )),
             };
         }
-        if let Some(i) = float(n) {
+        let fty = self.float_type(ret);
+        if let Some(i) = float(n, fty) {
             let vs: Vec<_> = (0..args.len()).map(a).collect();
             return imm(self.intrinsic(i, ret, &vs));
         }
-        if n == "powf16" || n == "powif16" {
+        if matches!(n, "powf16" | "powif16")
+            || (matches!(n, "powf" | "powi") && fty == Some(rustc_abi::Float::F16))
+        {
             // No f16 pow builtins; promote to f32 like LLVM's soft-f16 path.
             let f32t = self.type_f32();
             let vs: Vec<_> = (0..args.len())
@@ -215,18 +241,21 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                     if i == 0 { self.fpext(v, f32t) } else { v }
                 })
                 .collect();
-            let f = if n == "powf16" { "powf" } else { "__powisf2" };
+            let f = if matches!(n, "powf16" | "powf") {
+                "powf"
+            } else {
+                "__powisf2"
+            };
             let r = self.call_sym(f, f32t, &vs);
             return imm(self.fptrunc(r, ret));
         }
-        if let Some(f) = libm(n) {
+        if let Some(f) = libm(n, fty) {
             let vs: Vec<_> = (0..args.len()).map(a).collect();
             return imm(self.call_sym(f, ret, &vs));
         }
         let r = match name {
             sym::va_arg => {
-                let v = self.va_arg(a(0), ret);
-                return imm(v);
+                unreachable!("va_arg is lowered by rustc_codegen_ssa::mir::va_arg")
             }
             sym::ctpop | sym::ctlz | sym::cttz | sym::ctlz_nonzero | sym::cttz_nonzero => {
                 let ty = args[0].layout.ty;
@@ -250,7 +279,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                     _ => "llvm.cttz_nz",
                 };
                 let r = self.intrinsic(i, ty, &[x]);
-                self.intcast(r, ret, false)
+                self.intcast(r, ret, Signedness::Unsigned)
             }
             sym::bswap | sym::bitreverse => {
                 let ty = args[0].layout.ty;
@@ -282,7 +311,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                     _ => (a(0), a(1), a(2)),
                 };
                 let ty = self.val_ty(x);
-                let s = self.intcast(s, ty, false);
+                let s = self.intcast(s, ty, Signedness::Unsigned);
                 let i = if matches!(name, sym::rotate_left | sym::unchecked_funnel_shl) {
                     "llvm.fshl"
                 } else {
@@ -293,7 +322,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
             sym::saturating_add | sym::saturating_sub => {
                 let (x, y) = (a(0), a(1));
                 let t = args[0].layout.ty;
-                let signed = t.is_signed();
+                let signed = t.signedness() == Signedness::Signed;
                 let ty = self.val_ty(x);
                 let op = if name == sym::saturating_add {
                     OverflowOp::Add
@@ -301,7 +330,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                     OverflowOp::Sub
                 };
                 let (r, of) = self.checked_binop(op, t, x, y);
-                let w = self.int_width(ty);
+                let w = self.int_width(ty).expect("int type");
                 let sat = if signed {
                     let min = self.const_uint_big(ty, 1u128 << (w - 1));
                     let max = self.const_uint_big(ty, (1u128 << (w - 1)) - 1);
@@ -559,6 +588,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
         &mut self,
         instance: Instance<'tcx>,
         args: &[OperandRef<'tcx, Value>],
+        _memory_return_place: Option<rustc_codegen_ssa::mir::place::PlaceValue<Value>>,
         _is_cleanup: bool,
     ) -> Value {
         let name = self.tcx.symbol_name(instance).name.to_string();
@@ -671,7 +701,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
         let ty = self.val_ty(val);
         let r = self.intrinsic("llvm.ctpop", ty, &[val]);
         let i32t = self.type_i32();
-        self.intcast(r, i32t, false)
+        self.intcast(r, i32t, Signedness::Unsigned)
     }
     fn type_checked_load(
         &mut self,
@@ -689,7 +719,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
         // exhausted, so every va_arg (ours and a forwarded foreign callee's
         // alike) walks the stack cursor, which points at the packed buffer.
         let buf = self.intrinsic("pliron.va.buf", self.type_ptr(), &[]);
-        let i8t = self.type_i8();
+        let _i8t = self.type_i8();
         let i32t = self.type_i32();
         match crate::builder::va_kind(self.tcx) {
             crate::builder::VaKind::Ptr => {
@@ -704,9 +734,9 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                 // offsets >= 0 send va_arg to `__stack`.
                 self.store(buf, val, Align::EIGHT);
                 let zero = self.const_int(i32t, 0);
-                let p24 = self.gep(i8t, val, &[self.const_usize(24)]);
+                let p24 = self.ptradd(val, self.const_usize(24));
                 self.store(zero, p24, Align::from_bytes(4).unwrap());
-                let p28 = self.gep(i8t, val, &[self.const_usize(28)]);
+                let p28 = self.ptradd(val, self.const_usize(28));
                 self.store(zero, p28, Align::from_bytes(4).unwrap());
                 return;
             }
@@ -716,12 +746,12 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
         // `overflow_arg_area` (+8).
         let gp = self.const_int(i32t, 48);
         self.store(gp, val, Align::from_bytes(4).unwrap());
-        let p4 = self.gep(i8t, val, &[self.const_usize(4)]);
+        let p4 = self.ptradd(val, self.const_usize(4));
         let fp = self.const_int(i32t, 304);
         self.store(fp, p4, Align::from_bytes(4).unwrap());
-        let p8 = self.gep(i8t, val, &[self.const_usize(8)]);
+        let p8 = self.ptradd(val, self.const_usize(8));
         self.store(buf, p8, Align::EIGHT);
-        let p16 = self.gep(i8t, val, &[self.const_usize(16)]);
+        let p16 = self.ptradd(val, self.const_usize(16));
         self.store(buf, p16, Align::EIGHT);
     }
 }

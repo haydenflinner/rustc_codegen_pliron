@@ -34,7 +34,6 @@ fn copyable_as<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, limit: usize, prof
     }
     let a = tcx.codegen_instance_attrs(inst.def);
     let bad = F::NAKED
-        | F::NO_MANGLE
         | F::RUSTC_STD_INTERNAL_SYMBOL
         | F::USED_COMPILER
         | F::USED_LINKER
@@ -551,7 +550,7 @@ pub(crate) fn crate_owns_symbol<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -
         type Result = ControlFlow<()>;
 
         fn visit_ty(&mut self, t: Ty<'tcx>) -> Self::Result {
-            match *t.kind() {
+            match t.kind() {
                 TyKind::Adt(def, _) if def.did().is_local() => return ControlFlow::Break(()),
                 TyKind::Foreign(did)
                 | TyKind::FnDef(did, _)

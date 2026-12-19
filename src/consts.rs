@@ -63,7 +63,9 @@ impl<'tcx> CodegenCx<'tcx> {
                 alloc.inspect_with_uninit_and_ptr_outside_interpreter(next..alloc.len()),
             ));
         }
-        self.const_struct(&vals, true)
+        let tys: Vec<_> = vals.iter().map(|v| self.ty_of(*v)).collect();
+        let t = self.type_struct(&tys, true);
+        self.new_value(t, ConstVal::Agg(vals))
     }
 
     /// Ok(symbol address) or Err(absolute address) for allocations without a symbol.
@@ -179,11 +181,6 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
         });
         (ptr, self.const_usize(s.len() as u64))
     }
-    fn const_struct(&self, elts: &[Value], packed: bool) -> Value {
-        let tys: Vec<_> = elts.iter().map(|v| self.ty_of(*v)).collect();
-        let t = self.type_struct(&tys, packed);
-        self.new_value(t, ConstVal::Agg(elts.to_vec()))
-    }
     fn const_vector(&self, elts: &[Value]) -> Value {
         let t = self.type_vector(self.ty_of(elts[0]), elts.len() as u64);
         self.new_value(t, ConstVal::Agg(elts.to_vec()))
@@ -247,7 +244,7 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
             }
         }
     }
-    fn const_ptr_byte_offset(&self, val: Value, offset: Size) -> Value {
+    fn const_ptr_byte_offset_inbounds(&self, val: Value, offset: Size) -> Value {
         let ty = self.ty_of(val);
         match self.cval(val) {
             Some(ConstVal::Sym { sym, off }) => self.new_value(

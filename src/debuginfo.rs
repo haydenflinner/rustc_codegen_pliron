@@ -222,7 +222,7 @@ impl<'tcx> CodegenCx<'tcx> {
         }
         // A pattern type is its base type to a debugger (as rustc_codegen_llvm
         // describes it): `NonNull`'s `pointer`, `Cap`'s `usize`.
-        if let ty::Pat(base, _) = *ty.kind() {
+        if let ty::Pat(base, _) = ty.kind() {
             let id = self.dbg_type(base);
             self.dbg_types.borrow_mut().insert(ty, id);
             return id;
@@ -255,7 +255,7 @@ impl<'tcx> CodegenCx<'tcx> {
     /// `ty`'s type parameters, named as declared (rustc_codegen_llvm's
     /// `build_generic_type_param_di_nodes`): lifetimes and consts left out.
     fn dbg_tparams(&self, ty: Ty<'tcx>) -> Vec<(String, u32)> {
-        let ty::Adt(def, args) = *ty.kind() else {
+        let ty::Adt(def, args) = ty.kind() else {
             return Vec::new();
         };
         if args.types().next().is_none() {
@@ -307,11 +307,11 @@ impl<'tcx> CodegenCx<'tcx> {
         let strukt = |fields: Vec<Field>| Type::Struct {
             name: name.clone(),
             size,
-            align: l.align.abi.bytes() as u32,
+            align: l.align.bytes() as u32,
             fields,
             union: false,
         };
-        match *ty.kind() {
+        match ty.kind() {
             K::Bool => base(name, gimli_ate::Ate::Boolean),
             K::Char => base(name, gimli_ate::Ate::Utf),
             // `usize`/`isize` are typedefs of the same-size integer, as in
@@ -349,7 +349,7 @@ impl<'tcx> CodegenCx<'tcx> {
                     if tuple { format!("__{i}") } else { v.fields[FieldIdx::from_usize(i)].name.to_string() }
                 });
                 if def.is_union() {
-                    Type::Struct { name, size, align: l.align.abi.bytes() as u32, fields, union: true }
+                    Type::Struct { name, size, align: l.align.bytes() as u32, fields, union: true }
                 } else {
                     strukt(fields)
                 }
@@ -358,7 +358,7 @@ impl<'tcx> CodegenCx<'tcx> {
                 let fieldless = def.variants().iter().all(|v| v.fields.is_empty());
                 match &l.variants {
                     Variants::Multiple { tag_encoding: TagEncoding::Direct, .. } if fieldless => {
-                        let signed = def.repr().discr_type().is_signed();
+                        let signed = def.repr().discr_type().signedness() == rustc_abi::Signedness::Signed;
                         let variants = def
                             .discriminants(tcx)
                             .map(|(vi, d)| {
@@ -416,7 +416,7 @@ impl<'tcx> CodegenCx<'tcx> {
                         Type::Enum {
                             name,
                             size,
-                            align: l.align.abi.bytes() as u32,
+                            align: l.align.bytes() as u32,
                             tag: (tag_off, tag_size as u32),
                             variants: vs,
                         }
@@ -439,7 +439,7 @@ impl<'tcx> CodegenCx<'tcx> {
         }
         let usize_t = self.dbg_type(tcx.types.usize);
         let (data, meta, meta_name) = match pointee.kind() {
-            ty::Slice(e) => (Ty::new_imm_ptr(tcx, *e), usize_t, "length"),
+            ty::Slice(e) => (Ty::new_imm_ptr(tcx, e), usize_t, "length"),
             ty::Str => (Ty::new_imm_ptr(tcx, tcx.types.u8), usize_t, "length"),
             _ => {
                 let vt = Ty::new_imm_ptr(tcx, Ty::new_array(tcx, tcx.types.usize, 3));

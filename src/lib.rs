@@ -78,11 +78,11 @@ use rustc_codegen_ssa::mono_item::MonoItemExt;
 use rustc_codegen_ssa::traits::*;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleCodegen, TargetConfig};
 use rustc_data_structures::profiling::SelfProfilerRef;
-use rustc_errors::DiagCtxtHandle;
-use rustc_middle::dep_graph::{WorkProduct, WorkProductMap};
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{OptLevel, OutputFilenames, OutputType};
-use rustc_session::{IncrCompSession, Session};
+use rustc_session::Session;
+use rustc_session::config::OptLevel;
+use rustc_session::output::OutputType;
 use rustc_span::Symbol;
 use rustc_symbol_mangling::mangle_internal_symbol;
 
@@ -319,10 +319,10 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
     let flags = settings::Flags::new(fb);
     let mut isa = cranelift_codegen::isa::lookup(triple.clone())
         .unwrap_or_else(|e| sess.dcx().fatal(format!("cranelift: {e}")));
-    // Target features → ISA flags. `sess.internal_target_features` holds the
+    // Target features → ISA flags. `sess.rust_target_features` holds the
     // effective set (spec baseline + `-Ctarget-cpu` + `-Ctarget-feature`).
     let tf = |rust: &str| {
-        sess.internal_target_features
+        sess.rust_target_features
             .contains(&Symbol::intern(rust))
     };
     let isa_feats: &[(&str, &str)] = match triple.architecture {
@@ -443,7 +443,7 @@ impl lower::Host for RustcHost<'_> {
     }
     fn sse42(&self) -> bool {
         self.sess
-            .internal_target_features
+            .rust_target_features
             .contains(&Symbol::intern("sse4.2"))
     }
 }
@@ -838,8 +838,8 @@ fn base_has_feature(sess: &rustc_session::EarlySession, feature: &str) -> bool {
     let baseline: &[&str] = match sess.target.arch {
         // x86_64 mandates SSE2; rustc requires fxsr/x87 on top.
         rustc_target::spec::Arch::X86_64 => &["fxsr", "sse", "sse2", "x87"],
-        // Every aarch64 platform chip has NEON.
-        rustc_target::spec::Arch::AArch64 => &["neon"],
+        // Every aarch64 platform chip has NEON; rustc ties `fp-armv8` to it.
+        rustc_target::spec::Arch::AArch64 => &["neon", "fp-armv8"],
         _ => &[],
     };
     if baseline.contains(&feature) {
@@ -1017,9 +1017,28 @@ fn cpu_features(cpu: &str) -> &'static [&'static str] {
     }
 }
 impl CodegenBackend for PlironCodegenBackend {
+    fn name(&self) -> &'static str {
+        "pliron"
+    }
+
+    // `Session::lto` doesn't exist yet: `init` sees only the early
+    // session, so it reads `-Clto` from the options directly.
+    #[cfg_attr(rustc_in_tree, allow(rustc::bad_opt_access))]
     // r[impl front.target.features]
     // r[impl front.target.f16]
-    fn target_config(&self, sess: &rustc_session::EarlySession) -> TargetConfig {
+    // r[impl front.lto]
+    // r[impl native.lto.thin]
+    // r[impl par.cfg.version]
+    fn init(
+        &mut self,
+        sess: &rustc_session::EarlySession,
+    ) -> (rustc_session::CodegenBackendInit, TargetConfig) {
+        tracing_init();
+        // Which source tree built this dylib (harness/src-rev.sh) — check it
+        // before trusting a self-host or bisect result.
+        if pliron_cfg::env_set("PLIRON_VERSION") {
+            eprintln!("pliron backend {}", env!("PLIRON_SRC_REV"));
+        }
         types::PTR32.store(
             sess.target.pointer_width == 32,
             std::sync::atomic::Ordering::Relaxed,
@@ -1030,7 +1049,7 @@ impl CodegenBackend for PlironCodegenBackend {
         // and validated by the helper against rustc's feature names).
         let feats = match sess.target.arch {
             Arch::X86_64 | Arch::AArch64 if sess.target.os != Os::None => {
-                rustc_codegen_ssa::target_features::internal_target_features::<0>(
+                rustc_codegen_ssa::target_features::rust_target_features::<0>(
                     sess,
                     |_| Default::default(),
                     |feature| base_has_feature(sess, feature),
@@ -1046,36 +1065,17 @@ impl CodegenBackend for PlironCodegenBackend {
             }
             _ => Default::default(),
         };
-        TargetConfig {
-            internal_target_features: feats,
+        let target_config = TargetConfig {
+            rust_target_features: feats,
             has_reliable_f16: false,
             has_reliable_f16_math: false,
             has_reliable_f16b: false,
             has_reliable_f128: false,
             has_reliable_f128_math: false,
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        "pliron"
-    }
-
-    // `Session::lto` doesn't exist yet: `init` sees only the early
-    // session, so it reads `-Clto` from the options directly.
-    #[cfg_attr(rustc_in_tree, allow(rustc::bad_opt_access))]
-    // r[impl front.lto]
-    // r[impl native.lto.thin]
-    // r[impl par.cfg.version]
-    fn init(&mut self, sess: &rustc_session::EarlySession) -> rustc_session::CodegenBackendInit {
-        tracing_init();
-        // Which source tree built this dylib (harness/src-rev.sh) — check it
-        // before trusting a self-host or bisect result.
-        if pliron_cfg::env_set("PLIRON_VERSION") {
-            eprintln!("pliron backend {}", env!("PLIRON_SRC_REV"));
-        }
+        };
         // No ThinLTO: rustc then never runs thin-local LTO at opt-level > 0,
         // and `-Clto=thin` falls back to fat LTO (`lto.rs`), with a warning.
-        rustc_session::CodegenBackendInit {
+        let init = rustc_session::CodegenBackendInit {
             // `PLIRON_XFACTS_ALL=1`: accept thin-local LTO, whose barrier
             // (`run_thin_lto` runs once every module is optimized) is the
             // two-phase facts split — `optimize` publishes, the thin step
@@ -1091,7 +1091,8 @@ impl CodegenBackend for PlironCodegenBackend {
             #[cfg(rustc_in_tree)]
             fat_lto_supported: false,
             ..Default::default()
-        }
+        };
+        (init, target_config)
     }
 
     // `PLIRON_FIELD_ORDER=<file>`: profile-guided field order wraps
@@ -1122,17 +1123,28 @@ impl CodegenBackend for PlironCodegenBackend {
         &self,
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
-        incr_comp_session: Option<&IncrCompSession>,
-        _outputs: &OutputFilenames,
-        crate_info: &CrateInfo,
-    ) -> (CompiledModules, WorkProductMap) {
+        incr_comp_session: Option<&mut IncrCompSession>,
+    ) -> Box<dyn Any> {
         let r = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<PlironCodegenBackend>>()
             .expect("expected PlironCodegenBackend's OngoingCodegen")
-            .join(sess, incr_comp_session, crate_info);
+            .join(sess, incr_comp_session);
         // `PLIRON_FIELD_HEAT`: every CGU is done, append the crate's totals.
         field_order::flush();
         r
+    }
+
+    fn perform_lto(
+        &self,
+        pending_lto: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&mut IncrCompSession>,
+        crate_info: &CrateInfo,
+    ) -> CompiledModules {
+        pending_lto
+            .downcast::<rustc_codegen_ssa::back::write::PendingLto<PlironCodegenBackend>>()
+            .expect("expected PlironCodegenBackend's PendingLto")
+            .perform_lto(sess, incr_comp_session, crate_info)
     }
 }
 
@@ -1424,7 +1436,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 let bb = Builder::append_block(&cx, f, "entry");
                 let mut bx = Builder::build(&cx, bb);
                 let isz = cx.type_isize();
-                let i8t = cx.type_i8();
+                let _i8t = cx.type_i8();
                 let a1 = rustc_abi::Align::ONE;
                 let one_u32 = bx.const_uint(i32t, 1);
                 let rec = bx.get_param(0);
@@ -1442,7 +1454,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                     }
                 }
                 let decline = bx.append_sibling_block("decline");
-                let fla = bx.gep(i8t, rec, &[bx.const_uint(isz, 4)]);
+                let fla = bx.inbounds_ptradd(rec, bx.const_uint(isz, 4));
                 let fl = bx.load(i32t, fla, a1);
                 let m = bx.and(fl, bx.const_uint(i32t, 0x26));
                 let isunw = bx.icmp(rustc_codegen_ssa::common::IntPredicate::IntNE, m, bx.const_uint(i32t, 0));
@@ -1455,19 +1467,19 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 let body = bx.append_sibling_block("body");
                 bx.cond_br(ismsc, body, decline);
                 bx.switch_to_block(body);
-                let pcp = bx.gep(i8t, dc, &[bx.const_uint(isz, 0)]);
+                let pcp = bx.inbounds_ptradd(dc, bx.const_uint(isz, 0));
                 let pcload = bx.load(isz, pcp, a1);
-                let bpp = bx.gep(i8t, dc, &[bx.const_uint(isz, 8)]);
+                let bpp = bx.inbounds_ptradd(dc, bx.const_uint(isz, 8));
                 let base = bx.load(isz, bpp, a1);
                 let pc = bx.sub(pcload, base);
-                let hdp = bx.gep(i8t, dc, &[bx.const_uint(isz, 56)]);
+                let hdp = bx.inbounds_ptradd(dc, bx.const_uint(isz, 56));
                 let hd = bx.load(isz, hdp, a1);
                 // loop vars in allocas: remaining count, record cursor
                 let nv = bx.alloca(rustc_abi::Size::from_bytes(4), rustc_abi::Align::EIGHT);
                 let pv = bx.alloca(rustc_abi::Size::from_bytes(8), rustc_abi::Align::EIGHT);
                 let n0 = bx.load(i32t, hd, a1);
                 bx.store(n0, nv, a1);
-                let p0 = bx.gep(i8t, hd, &[bx.const_uint(isz, 4)]);
+                let p0 = bx.inbounds_ptradd(hd, bx.const_uint(isz, 4));
                 bx.store(p0, pv, a1);
                 let scan = bx.append_sibling_block("scan");
                 bx.br(scan);
@@ -1480,7 +1492,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 let p = bx.load(ptr, pv, a1);
                 let b32v = bx.load(i32t, p, a1);
                 let b64 = bx.zext(b32v, isz);
-                let ep = bx.gep(i8t, p, &[bx.const_uint(isz, 4)]);
+                let ep = bx.inbounds_ptradd(p, bx.const_uint(isz, 4));
                 let e32v = bx.load(i32t, ep, a1);
                 let e64 = bx.zext(e32v, isz);
                 let lo = bx.icmp(rustc_codegen_ssa::common::IntPredicate::IntULE, b64, pc);
@@ -1490,30 +1502,30 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 let next = bx.append_sibling_block("next");
                 bx.cond_br(inr, hit, next);
                 bx.switch_to_block(hit);
-                let x1 = bx.gep(i8t, rec, &[bx.const_uint(isz, 40)]);
+                let x1 = bx.inbounds_ptradd(rec, bx.const_uint(isz, 40));
                 let exn = bx.load(ptr, x1, a1);
-                let x2 = bx.gep(i8t, rec, &[bx.const_uint(isz, 48)]);
+                let x2 = bx.inbounds_ptradd(rec, bx.const_uint(isz, 48));
                 let ti = bx.load(isz, x2, a1);
                 let tls = cx.sym_addr("__pliron_eh");
-                let buf = bx.gep(i8t, tls, &[bx.const_uint(isz, 16)]);
+                let buf = bx.inbounds_ptradd(tls, bx.const_uint(isz, 16));
                 for o in [0u64, 8, 16] {
-                    let s = bx.gep(i8t, exn, &[bx.const_uint(isz, o)]);
+                    let s = bx.inbounds_ptradd(exn, bx.const_uint(isz, o));
                     let v = bx.load(isz, s, a1);
-                    let d = bx.gep(i8t, buf, &[bx.const_uint(isz, o)]);
+                    let d = bx.inbounds_ptradd(buf, bx.const_uint(isz, o));
                     bx.store(v, d, a1);
                 }
                 let tio = pliron_clif_lower::eh::SEH_TI as u64;
                 for (o, v) in [(8u64, buf), (tio, ti)] {
-                    let d = bx.gep(i8t, tls, &[bx.const_uint(isz, o)]);
+                    let d = bx.inbounds_ptradd(tls, bx.const_uint(isz, o));
                     bx.store(v, d, a1);
                 }
-                let tp = bx.gep(i8t, p, &[bx.const_uint(isz, 8)]);
+                let tp = bx.inbounds_ptradd(p, bx.const_uint(isz, 8));
                 let t32 = bx.load(i32t, tp, a1);
                 let t64 = bx.zext(t32, isz);
                 let tip = bx.add(base, t64);
-                let ctxp = bx.gep(i8t, dc, &[bx.const_uint(isz, 40)]);
+                let ctxp = bx.inbounds_ptradd(dc, bx.const_uint(isz, 40));
                 let ctx = bx.load(ptr, ctxp, a1);
-                let histp = bx.gep(i8t, dc, &[bx.const_uint(isz, 64)]);
+                let histp = bx.inbounds_ptradd(dc, bx.const_uint(isz, 64));
                 let hist = bx.load(ptr, histp, a1);
                 if pliron_cfg::env_is("PLIRON_SEH_TRACE", "1") {
                     {
@@ -1531,7 +1543,7 @@ impl ExtraBackendMethods for PlironCodegenBackend {
                 bx.call_sym("RtlUnwindEx", cx.type_void(), &[est, tip, rec, buf, ctx, hist]);
                 bx.ret(bx.const_uint(i32t, 1));
                 bx.switch_to_block(next);
-                let np = bx.gep(i8t, p, &[bx.const_uint(isz, 12)]);
+                let np = bx.inbounds_ptradd(p, bx.const_uint(isz, 12));
                 bx.store(np, pv, a1);
                 let n1 = bx.sub(n, bx.const_uint(i32t, 1));
                 bx.store(n1, nv, a1);
@@ -2032,11 +2044,7 @@ impl WriteBackendMethods for PlironCodegenBackend {
         true
     }
 
-    fn target_machine_factory(
-        &self,
-        _sess: &Session,
-        _opt_level: OptLevel,
-    ) -> TargetMachineFactoryFn<Self> {
+    fn target_machine_factory(&self, _sess: &Session) -> TargetMachineFactoryFn<Self> {
         Arc::new(|_, _| ())
     }
 
@@ -2061,29 +2069,28 @@ impl WriteBackendMethods for PlironCodegenBackend {
 
     // r[impl par.facts.thin-claim]
     fn run_thin_lto(
+        _sess: &Session,
         _cgcx: &CodegenContext,
-        _prof: &SelfProfilerRef,
-        _incr_comp_session: Option<&rustc_session::BorrowedIncrCompSession>,
-        dcx: DiagCtxtHandle<'_>,
+        _incr_comp_session: Option<&IncrCompSession>,
         _exported_symbols_for_lto: &[String],
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
-    ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
+    ) -> (Vec<ThinModule<Self>>, Vec<rustc_codegen_ssa::CachedModuleCodegen>) {
         // Only thin-local, as the two-phase facts barrier
         // (`PLIRON_XFACTS_ALL`): each module goes through unchanged, and
         // `optimize_and_codegen_thin` runs its held stage B.
         if !each_linked_rlib_for_lto.is_empty() {
-            dcx.fatal("cross-crate ThinLTO is not supported by the pliron backend (PLIRON_XFACTS_ALL only uses thin-local LTO)");
+            _sess.dcx().fatal("cross-crate ThinLTO is not supported by the pliron backend (PLIRON_XFACTS_ALL only uses thin-local LTO)");
         }
         let mut bufs = Vec::new();
         let mut names = Vec::new();
         for m in modules {
             match m {
-                ThinLtoInput::Red { name, buffer } => {
+                ThinLtoInput::Red { name, path: _, buffer } => {
                     names.push(std::ffi::CString::new(name).expect("module name"));
                     bufs.push(buffer);
                 }
-                ThinLtoInput::Green { .. } => dcx.fatal(
+                ThinLtoInput::Green { .. } => _sess.dcx().fatal(
                     "PLIRON_XFACTS_ALL does not support incremental thin-local LTO (reused modules)",
                 ),
             }
@@ -2176,16 +2183,31 @@ impl WriteBackendMethods for PlironCodegenBackend {
             module.module_llvm.lto_ir = fin.lto_ir;
         }
         let emit_obj = config.emit_obj != EmitObj::None;
-        if emit_obj {
+        let object = if emit_obj {
             let path = outs.temp_path_for_cgu(OutputType::Object, &module.name);
             let m = &module.module_llvm;
             std::fs::write(&path, &m.obj).expect("write object");
-        }
-        if config.emit_ir {
+            Some(path)
+        } else {
+            None
+        };
+        let llvm_ir = if config.emit_ir {
             let path = outs.temp_path_for_cgu(OutputType::LlvmAssembly, &module.name);
             std::fs::write(&path, &module.module_llvm.ir).expect("write ir");
+            Some(path)
+        } else {
+            None
+        };
+        CompiledModule {
+            name: module.name,
+            kind: module.kind,
+            object,
+            global_asm_object: None,
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir,
         }
-        module.into_compiled_module(emit_obj, false, false, false, config.emit_ir, outs)
     }
 
     fn serialize_module(module: PlironModule, _is_thin: bool) -> PlironBuffer {

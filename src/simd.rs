@@ -5,7 +5,8 @@
 use pliron::r#type::TypeHandle;
 use pliron::value::Value;
 use pliron_llvm::ops::InsertElementOp;
-use rustc_codegen_ssa::common::{IntPredicate, RealPredicate, TypeKind};
+use rustc_abi::Signedness;
+use rustc_codegen_ssa::common::{IntPredicate, RealPredicate};
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::traits::*;
 use rustc_middle::ty::Ty;
@@ -25,7 +26,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         (
             n,
             Elem {
-                signed: et.is_signed(),
+                signed: et.signedness() == Signedness::Signed,
                 float: et.is_floating_point(),
             },
         )
@@ -235,7 +236,15 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
     fn lane_cast(&mut self, x: Value, from: Elem, to: Elem, to_ty: TypeHandle) -> Value {
         match (from.float, to.float) {
-            (false, false) => self.intcast(x, to_ty, from.signed),
+            (false, false) => self.intcast(
+                x,
+                to_ty,
+                if from.signed {
+                    Signedness::Signed
+                } else {
+                    Signedness::Unsigned
+                },
+            ),
             (false, true) if from.signed => self.sitofp(x, to_ty),
             (false, true) => self.uitofp(x, to_ty),
             (true, false) if to.signed => self.fptosi(x, to_ty),
@@ -314,7 +323,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     vector_type: ret_rty
                 }
             );
-            return Some(self.vector_splat(out_len as usize, a(0)));
+            return Some(self.vector_splat(out_len, a(0)));
         }
         if base == "select_bitmask" {
             require_simd!(args[1].layout.ty, SimdArgument);
@@ -322,7 +331,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             let expected_int_bits = (len.max(8) - 1).next_power_of_two();
             let expected_bytes = len / 8 + u64::from(!len.is_multiple_of(8));
             let mask_ty = args[0].layout.ty;
-            let ok = match *mask_ty.kind() {
+            let ok = match mask_ty.kind() {
                 ty::Int(i) => i.bit_width() == Some(expected_int_bits),
                 ty::Uint(i) => i.bit_width() == Some(expected_int_bits),
                 ty::Array(elem, l) => {
@@ -605,7 +614,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     ExpectedPointerMutability::Not
                 };
                 require!(
-                    matches!(*pointer_ty.kind(), ty::RawPtr(p_ty, m) if p_ty == values_elem
+                    matches!(pointer_ty.kind(), ty::RawPtr(p_ty, m) if p_ty == values_elem
                         && (matches!(mutability, ExpectedPointerMutability::Not) || m.is_mut())),
                     IM::ExpectedElementType {
                         span,
@@ -670,7 +679,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     ExpectedPointerMutability::Not
                 };
                 require!(
-                    matches!(*ptr_elem.kind(), ty::RawPtr(p_ty, _) if p_ty == in_elem),
+                    matches!(ptr_elem.kind(), ty::RawPtr(p_ty, _) if p_ty == in_elem),
                     IM::ExpectedElementType {
                         span,
                         name: name_sym,
@@ -693,7 +702,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             "bitmask" => {
                 let expected_int_bits = (in_len.max(8) - 1).next_power_of_two();
                 let expected_bytes = in_len / 8 + u64::from(!in_len.is_multiple_of(8));
-                let ok = match *ret_rty.kind() {
+                let ok = match ret_rty.kind() {
                     ty::Int(i) => i.bit_width() == Some(expected_int_bits),
                     ty::Uint(i) => i.bit_width() == Some(expected_int_bits),
                     ty::Array(elem, l) => {
@@ -949,7 +958,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             }
             "bitmask"
                 if matches!(args[0].val, OperandValue::Immediate(v) if self.native(self.val_ty(v)))
-                    && self.type_kind(ret) == TypeKind::Integer =>
+                    && self.int_width(ret).is_some() =>
             {
                 Some(self.intrinsic("pliron.vhigh_bits", ret, &[a(0)]))
             }
@@ -1006,7 +1015,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // so every lane can load unconditionally.
                 let (_, ety) = ret_rty.simd_size_and_type(self.tcx);
                 let el = self.layout_of(ety);
-                let (size, align) = (el.size, el.align.abi);
+                let (size, align) = (el.size, el.align);
                 let et = self.element_type(ret);
                 let slot = self.alloca(size * n, align);
                 let (vs, ps, ms) = (
@@ -1031,7 +1040,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // can store unconditionally.
                 let (_, ety) = args[0].layout.ty.simd_size_and_type(self.tcx);
                 let el = self.layout_of(ety);
-                let (size, align) = (el.size, el.align.abi);
+                let (size, align) = (el.size, el.align);
                 let slot = self.alloca(size, align);
                 for (v, p, m) in self
                     .lanes(a(0), n)
@@ -1052,7 +1061,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // the fallback out of a stack slot.
                 let (_, ety) = ret_rty.simd_size_and_type(self.tcx);
                 let el = self.layout_of(ety);
-                let (size, align) = (el.size, el.align.abi);
+                let (size, align) = (el.size, el.align);
                 let et = self.element_type(ret);
                 let slot = self.alloca(size * n, align);
                 let mut out = Vec::new();
@@ -1077,7 +1086,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // mask[i]; masked-off lanes store into a scratch slot.
                 let (_, ety) = args[2].layout.ty.simd_size_and_type(self.tcx);
                 let el = self.layout_of(ety);
-                let (size, align) = (el.size, el.align.abi);
+                let (size, align) = (el.size, el.align);
                 let slot = self.alloca(size, align);
                 for (i, (m, v)) in self
                     .lanes(a(0), n)
@@ -1097,7 +1106,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // llvm.fshl/fshr: concat(a,b) as a 2W-bit int shifted by
                 // s mod W; keep the high (shl) or low (shr) W bits.
                 let et = self.element_type(ret);
-                let w = self.int_width(et);
+                let w = self.int_width(et).expect("int elem");
                 let wide = self.type_ix(w * 2);
                 let wm = self.const_uint(et, w - 1);
                 let wv = self.const_uint(wide, w);
@@ -1109,10 +1118,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     .zip(self.arg_lanes(&args[2]))
                 {
                     let s = self.and(s, wm);
-                    let s = self.intcast(s, wide, false);
-                    let xw = self.intcast(x, wide, false);
+                    let s = self.intcast(s, wide, Signedness::Unsigned);
+                    let xw = self.intcast(x, wide, Signedness::Unsigned);
                     let xw = self.shl(xw, wv);
-                    let yw = self.intcast(y, wide, false);
+                    let yw = self.intcast(y, wide, Signedness::Unsigned);
                     let cat = self.or(xw, yw);
                     let r = if base == "funnel_shl" {
                         let r = self.shl(cat, s);
@@ -1120,7 +1129,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     } else {
                         self.lshr(cat, s)
                     };
-                    out.push(self.intcast(r, et, false));
+                    out.push(self.intcast(r, et, Signedness::Unsigned));
                 }
                 Some(self.build_vec(ret, out))
             }
@@ -1220,11 +1229,11 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 Some(self.build_vec(ret, out))
             }
             "bitmask" => {
-                let int_ret = self.type_kind(ret) == TypeKind::Integer;
+                let int_ret = self.int_width(ret).is_some();
                 let src_ty = self.val_ty(a(0));
                 if int_ret && !e.float && self.exact_128(src_ty) {
                     let m = self.intrinsic("pliron.vhigh_bits", self.type_i32(), &[a(0)]);
-                    return Some(self.intcast(m, ret, false));
+                    return Some(self.intcast(m, ret, Signedness::Unsigned));
                 }
                 let xs = self.arg_lanes(&args[0]);
                 let acc_ty = if int_ret {
@@ -1236,10 +1245,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let mut acc = self.const_null(acc_ty);
                 for (i, x) in xs.into_iter().enumerate() {
                     let lt = self.val_ty(x);
-                    let w = self.int_width(lt);
+                    let w = self.int_width(lt).expect("int lane");
                     let sh = self.const_uint(lt, w - 1);
                     let b = self.lshr(x, sh);
-                    let b = self.intcast(b, acc_ty, false);
+                    let b = self.intcast(b, acc_ty, Signedness::Unsigned);
                     let s = self.const_uint(acc_ty, i as u64);
                     let b = self.shl(b, s);
                     acc = self.or(acc, b);
@@ -1253,7 +1262,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     for j in 0..nbytes {
                         let sh = self.const_uint(acc_ty, j * 8);
                         let byte = self.lshr(acc, sh);
-                        let byte = self.intcast(byte, i8t, false);
+                        let byte = self.intcast(byte, i8t, Signedness::Unsigned);
                         agg = self.insert_value(agg, byte, j);
                     }
                     Some(agg)

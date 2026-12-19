@@ -97,12 +97,12 @@ pub extern "C" fn fops64(a: f64, b: f64, op: u32) -> f64 {
         1 => a - b,
         2 => a * b,
         3 => a / b,
-        4 => unsafe { i::sqrtf64(a) },
+        4 => unsafe { i::sqrt(a) },
         5 => a.abs(),
         6 => -a,
-        7 => unsafe { i::floorf64(a) },
-        8 => unsafe { i::ceilf64(a) },
-        9 => unsafe { i::truncf64(a) },
+        7 => unsafe { i::floor(a) },
+        8 => unsafe { i::ceil(a) },
+        9 => unsafe { i::trunc(a) },
         10 => a.copysign(b),
         11 => a.min(b),
         12 => a.max(b),
@@ -130,12 +130,12 @@ pub extern "C" fn fops32(a: f32, b: f32, op: u32) -> f32 {
         1 => a - b,
         2 => a * b,
         3 => a / b,
-        4 => unsafe { i::sqrtf32(a) },
+        4 => unsafe { i::sqrt(a) },
         5 => a.abs(),
         6 => -a,
-        7 => unsafe { i::floorf32(a) },
-        8 => unsafe { i::ceilf32(a) },
-        9 => unsafe { i::truncf32(a) },
+        7 => unsafe { i::floor(a) },
+        8 => unsafe { i::ceil(a) },
+        9 => unsafe { i::trunc(a) },
         10 => a.copysign(b),
         11 => a.min(b),
         12 => a.max(b),
@@ -164,7 +164,7 @@ pub extern "C" fn bb_keep(x: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hypot(a: f64, b: f64) -> f64 {
-    unsafe { core::intrinsics::sqrtf64(a * a + b * b) }
+    unsafe { core::intrinsics::sqrt(a * a + b * b) }
 }
 
 #[unsafe(no_mangle)]

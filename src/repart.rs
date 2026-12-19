@@ -83,7 +83,6 @@ fn movable_root<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemDat
     }
     let a = tcx.codegen_instance_attrs(inst.def);
     let bad = F::NAKED
-        | F::NO_MANGLE
         | F::RUSTC_STD_INTERNAL_SYMBOL
         | F::USED_COMPILER
         | F::USED_LINKER
@@ -507,7 +506,6 @@ fn copyable_required<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
     }
     let a = tcx.codegen_instance_attrs(inst.def);
     let bad = F::NAKED
-        | F::NO_MANGLE
         | F::RUSTC_STD_INTERNAL_SYMBOL
         | F::USED_COMPILER
         | F::USED_LINKER
@@ -565,7 +563,7 @@ fn shape<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>, used: &[MonoItem<'tcx>])
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         out.stmts += data.statements.len();
-        let Some(t) = &data.terminator else { continue };
+        let t = &data.terminator;
         match &t.kind {
             mir::TerminatorKind::Call { func, .. } => {
                 out.calls += 1;
@@ -630,7 +628,7 @@ fn mir_loopy<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
     let body = tcx.instance_mir(inst.def);
     let doms = body.basic_blocks.dominators();
     for (bb, data) in body.basic_blocks.iter_enumerated() {
-        let Some(t) = &data.terminator else { continue };
+        let t = &data.terminator;
         for s in t.successors() {
             if doms.is_reachable(bb) && doms.dominates(s, bb) {
                 return true;
@@ -675,13 +673,13 @@ fn direct_call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> FxHashSet
     };
     let mut out = FxHashSet::default();
     for data in body.basic_blocks.iter() {
-        let Some(t) = &data.terminator else { continue };
+        let t = &data.terminator;
         match &t.kind {
             mir::TerminatorKind::Call { func, .. } | mir::TerminatorKind::TailCall { func, .. } => {
                 let Some(fty) = mono(func.ty(body, tcx)) else {
                     continue;
                 };
-                let ty::FnDef(def_id, args) = *fty.kind() else {
+                let ty::FnDef(def_id, args) = fty.kind() else {
                     continue;
                 };
                 let Some(args) = args.no_bound_vars() else {

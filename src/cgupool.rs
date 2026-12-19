@@ -21,7 +21,6 @@
 //! `--jobs-frontend` (pre-compiled CGUs scramble submission order) all
 //! fall back to running `finish_module` inline on the main thread.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -106,7 +105,7 @@ impl CrateCfg {
         let emit_ir = sess
             .opts
             .output_types
-            .contains_key(&rustc_session::config::OutputType::LlvmAssembly)
+            .contains_key(&rustc_session::output::OutputType::LlvmAssembly)
             || env_set("PLIRON_DUMP");
         let tailcalls = tcx.features().enabled(rustc_span::sym::explicit_tail_calls)
             || env_set("PLIRON_TAILCALL");
@@ -136,7 +135,7 @@ impl CrateCfg {
                 Vec::new()
             },
             sse42: sess
-                .internal_target_features
+                .rust_target_features
                 .contains(&rustc_span::Symbol::intern("sse4.2")),
             fmt,
             icp: crate::devirt::IcpCfg::new(tcx),
@@ -160,7 +159,7 @@ impl CrateCfg {
         let emit_ir = sess
             .opts
             .output_types
-            .contains_key(&rustc_session::config::OutputType::LlvmAssembly)
+            .contains_key(&rustc_session::output::OutputType::LlvmAssembly)
             || env_set("PLIRON_DUMP");
         CrateCfg {
             optimize,
@@ -177,7 +176,7 @@ impl CrateCfg {
             },
             wasm_features: Vec::new(),
             sse42: sess
-                .internal_target_features
+                .rust_target_features
                 .contains(&rustc_span::Symbol::intern("sse4.2")),
             fmt,
             icp: None,
@@ -304,6 +303,8 @@ struct Store {
     /// worker ever waits on the barrier — rustc's coordinator owns it.
     hold: bool,
     held: rustc_hash::FxHashMap<u32, Job>,
+    /// Per-crate cfg captured by `begin` (shared with parallel-frontend workers).
+    cfg: Option<Arc<CrateCfg>>,
     /// Jobs submitted and not yet done (`PLIRON_CGU_INFLIGHT`).
     inflight: u32,
     /// CGUs whose first step (A or Whole) has started and that are not
@@ -414,20 +415,19 @@ fn propagate_worker_panic(p: Box<dyn std::any::Any + Send>) -> ! {
     std::panic::resume_unwind(Box::new(FatalErrorMarker))
 }
 
-thread_local! {
-    /// Per-crate cfg captured by `begin` (main thread only).
-    static CRATE_CFG: RefCell<Option<Arc<CrateCfg>>> = const { RefCell::new(None) };
-}
-
-/// Whether this compile defers CGU finishing to the worker pool. Anything
-/// that must keep a deterministic *order of operations* across CGUs —
-/// opt-bisect's global counter, or a parallel-frontend pre-compile that
-/// scrambles submission order — takes the serial path instead.
+/// Whether this compile defers CGU finishing to the worker pool. Opt-bisect's
+/// global counter must keep a deterministic serial order of operations, so it
+/// takes the serial path instead.
+///
+/// `nightly-2026-12-19` ships with `jobs.frontend = JobsMode::Parallel(N)`
+/// (`N > 1`) by default (`compile_first_CGU_batch`). `Store::cfg` holds the
+/// crate cfg under `STORE`, so `submit` is safe across parallel-frontend
+/// workers; disabling `cgupool` under `is_parallel()` would silently kill
+/// parallel CGU IR-opt/lowering, `ircompact`, `constmem`, and `PLIRON_XFACTS_ALL`
+/// on every default compile.
 // r[impl par.pool.serial]
-pub(crate) fn enabled(tcx: TyCtxt<'_>) -> bool {
-    pass_enabled("PLIRON_CGUPAR")
-        && pliron_cfg::bisect_limit().is_none()
-        && tcx.sess.opts.jobs.frontend.is_none()
+pub(crate) fn enabled(_tcx: TyCtxt<'_>) -> bool {
+    pass_enabled("PLIRON_CGUPAR") && pliron_cfg::bisect_limit().is_none()
 }
 
 /// Called once at the top of `codegen_crate`: captures the crate-level
@@ -435,10 +435,10 @@ pub(crate) fn enabled(tcx: TyCtxt<'_>) -> bool {
 // r[impl par.det.fresh]
 pub(crate) fn begin(tcx: TyCtxt<'_>) {
     let cfg = Arc::new(CrateCfg::new(tcx));
-    CRATE_CFG.with(|c| *c.borrow_mut() = Some(cfg));
     pliron_ir_opt::state::reset_facts();
     *store_lock() = Store {
         hold: two_phase(tcx),
+        cfg: Some(cfg),
         ..Store::default()
     };
 }
@@ -503,11 +503,12 @@ pub(crate) fn submit(
     sess: &Session,
     share_repl: Vec<String>,
 ) -> u32 {
-    let cfg = CRATE_CFG
-        .with(|c| c.borrow().clone())
+    let mut g = store_lock();
+    let cfg = g
+        .cfg
+        .clone()
         .expect("cgupool::begin must run before submit");
     let participates = cfg.optimize && cfg.xfacts;
-    let mut g = store_lock();
     // `PLIRON_CGU_INFLIGHT=N`: block the main thread while N CGUs are
     // submitted and unfinished. Lowering outruns the workers, so without a
     // cap every CGU's IR is resident at once: syn peaked at 2.4 GB in

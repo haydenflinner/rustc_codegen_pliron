@@ -8,9 +8,8 @@ use pliron_llvm::types::{
 };
 use rustc_abi::{
     AddressSpace, Align, BackendRepr, FieldsShape, Float, Integer, Primitive, Reg, RegKind, Scalar,
-    Size,
+    Signedness, Size,
 };
-use rustc_codegen_ssa::common::TypeKind;
 use rustc_codegen_ssa::traits::*;
 use rustc_middle::ty::Ty;
 use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
@@ -23,9 +22,15 @@ use crate::types::{FP128Type, TyK};
 
 fn ext(a: &ArgAttributes) -> ArgExt {
     match a.arg_ext {
-        ArgExtension::Zext => ArgExt::Zext,
-        ArgExtension::Sext => ArgExt::Sext,
-        ArgExtension::None => ArgExt::None,
+        Some(ArgExtension {
+            signedness: Signedness::Unsigned,
+            ..
+        }) => ArgExt::Zext,
+        Some(ArgExtension {
+            signedness: Signedness::Signed,
+            ..
+        }) => ArgExt::Sext,
+        None => ArgExt::None,
     }
 }
 
@@ -109,6 +114,7 @@ impl<'tcx> CodegenCx<'tcx> {
             Float::F64 => self.type_f64(),
             Float::F128 => self.type_f128(),
             Float::PpcF128 => self.type_ppcf128(),
+            Float::X87F80 => self.type_x87_f80(),
         }
     }
     pub fn type_padding_filler(&self, size: Size, align: Align) -> TypeHandle {
@@ -121,6 +127,7 @@ impl<'tcx> CodegenCx<'tcx> {
 
     pub fn scalar_type_at(&self, scalar: Scalar) -> TypeHandle {
         match scalar.primitive() {
+            Primitive::Bool => self.type_i8(),
             Primitive::Int(i, _) => self.type_from_integer(i),
             Primitive::Float(f) => self.type_from_float(f),
             Primitive::Pointer(a) => self.type_ptr_ext(a),
@@ -167,7 +174,7 @@ impl<'tcx> CodegenCx<'tcx> {
         }
         match layout.fields {
             FieldsShape::Primitive | FieldsShape::Union(_) => {
-                let fill = self.type_padding_filler(layout.size, layout.align.abi);
+                let fill = self.type_padding_filler(layout.size, layout.align);
                 self.type_struct(&[fill], false)
             }
             FieldsShape::Array { count, .. } => {
@@ -185,17 +192,13 @@ impl<'tcx> CodegenCx<'tcx> {
         let field_count = layout.fields.count();
         let mut packed = false;
         let mut offset = Size::ZERO;
-        let mut prev_align = layout.align.abi;
+        let mut prev_align = layout.align;
         let mut result = Vec::with_capacity(1 + field_count * 2);
         for i in layout.fields.index_by_increasing_offset() {
             let target = layout.fields.offset(i);
             let field = layout.field(self, i);
-            let eff = layout
-                .align
-                .abi
-                .min(field.align.abi)
-                .restrict_for_offset(target);
-            packed |= eff < field.align.abi;
+            let eff = layout.align.min(field.align).restrict_for_offset(target);
+            packed |= eff < field.align;
             assert!(target >= offset);
             let padding = target - offset;
             if padding != Size::ZERO {
@@ -226,6 +229,24 @@ impl<'tcx> CodegenCx<'tcx> {
             },
             RegKind::Vector { .. } => self.type_vector(self.type_i8(), r.size.bytes()),
             RegKind::PpcF128 => self.type_ppcf128(),
+        }
+    }
+    pub fn type_array(&self, ty: TypeHandle, len: u64) -> TypeHandle {
+        ArrayType::get(&mut self.pctx.borrow_mut(), ty, len).into()
+    }
+    pub fn element_type(&self, ty: TypeHandle) -> TypeHandle {
+        match self.kind(ty) {
+            TyK::Array(e, _) | TyK::Vector(e, _) => e,
+            k => panic!("element_type of {k:?}"),
+        }
+    }
+    pub fn float_width(&self, ty: TypeHandle) -> usize {
+        match self.kind(ty) {
+            TyK::F16 => 16,
+            TyK::F32 => 32,
+            TyK::F64 => 64,
+            TyK::F128 => 128,
+            k => panic!("float_width of {k:?}"),
         }
     }
 }
@@ -267,27 +288,11 @@ impl<'tcx> BaseTypeCodegenMethods for CodegenCx<'tcx> {
     fn type_ppcf128(&self) -> TypeHandle {
         panic!("ppc_fp128 is PowerPC-only; pliron has no PowerPC target")
     }
-    fn type_array(&self, ty: TypeHandle, len: u64) -> TypeHandle {
-        ArrayType::get(&mut self.pctx.borrow_mut(), ty, len).into()
+    fn type_x87_f80(&self) -> TypeHandle {
+        panic!("x87_f80 is not supported by the pliron backend")
     }
     fn type_func(&self, args: &[TypeHandle], ret: TypeHandle) -> TypeHandle {
         FuncType::get(&mut self.pctx.borrow_mut(), ret, args.to_vec(), false).into()
-    }
-    fn type_kind(&self, ty: TypeHandle) -> TypeKind {
-        match self.kind(ty) {
-            TyK::Void => TypeKind::Void,
-            TyK::Int(_) => TypeKind::Integer,
-            TyK::F16 => TypeKind::Half,
-            TyK::F32 => TypeKind::Float,
-            TyK::F64 => TypeKind::Double,
-            TyK::F128 => TypeKind::FP128,
-            TyK::Ptr => TypeKind::Pointer,
-            TyK::Array(..) => TypeKind::Array,
-            TyK::Struct(..) => TypeKind::Struct,
-            TyK::Vector(..) => TypeKind::Vector,
-            TyK::Func(..) => TypeKind::Function,
-            TyK::Other => TypeKind::Token,
-        }
     }
     fn type_ptr(&self) -> TypeHandle {
         self.type_ptr_ext(AddressSpace::ZERO)
@@ -295,31 +300,25 @@ impl<'tcx> BaseTypeCodegenMethods for CodegenCx<'tcx> {
     fn type_ptr_ext(&self, address_space: AddressSpace) -> TypeHandle {
         PointerType::get(&mut self.pctx.borrow_mut(), address_space.0).into()
     }
-    fn element_type(&self, ty: TypeHandle) -> TypeHandle {
+    fn vector_element_type_and_length(&self, ty: TypeHandle) -> Option<(TypeHandle, u64)> {
         match self.kind(ty) {
-            TyK::Array(e, _) | TyK::Vector(e, _) => e,
-            k => panic!("element_type of {k:?}"),
+            TyK::Vector(e, n) => Some((e, n as u64)),
+            _ => None,
         }
     }
-    fn vector_length(&self, ty: TypeHandle) -> usize {
+    fn float_type(&self, ty: TypeHandle) -> Option<Float> {
         match self.kind(ty) {
-            TyK::Vector(_, n) => n as usize,
-            k => panic!("vector_length of {k:?}"),
+            TyK::F16 => Some(Float::F16),
+            TyK::F32 => Some(Float::F32),
+            TyK::F64 => Some(Float::F64),
+            TyK::F128 => Some(Float::F128),
+            _ => None,
         }
     }
-    fn float_width(&self, ty: TypeHandle) -> usize {
+    fn int_width(&self, ty: TypeHandle) -> Option<u64> {
         match self.kind(ty) {
-            TyK::F16 => 16,
-            TyK::F32 => 32,
-            TyK::F64 => 64,
-            TyK::F128 => 128,
-            k => panic!("float_width of {k:?}"),
-        }
-    }
-    fn int_width(&self, ty: TypeHandle) -> u64 {
-        match self.kind(ty) {
-            TyK::Int(w) => w as u64,
-            k => panic!("int_width of {k:?}"),
+            TyK::Int(w) => Some(w as u64),
+            _ => None,
         }
     }
     fn val_ty(&self, v: pliron::value::Value) -> TypeHandle {

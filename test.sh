@@ -1042,29 +1042,23 @@ t_xcguhome() {
   PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhome1$exe && $out/xcguhome1$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
   PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhomea$exe && $out/xcguhomea$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out && \
   PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 tests/xcguhome/main.rs -o $out/xcguhomem$exe && $out/xcguhomem$exe | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
-  if [[ -n "$exe" ]]; then
-    # PE binaries carry no symbol table; count `work` definitions
-    # across the per-CGU object files instead.
-    local leg oo
-    for leg in 0 1 a m; do
-      oo=$out/xcguhome-obj$leg; rm -rf "$oo"; mkdir -p "$oo"
-      case $leg in
-        0) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=0 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-        1) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-        a) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-        m) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
-      esac
-    done
-    n0=$("$llvmnm" --defined-only $out/xcguhome-obj0/*.o | grep -c '1a4work')
-    n1=$("$llvmnm" --defined-only $out/xcguhome-obj1/*.o | grep -c '1a4work')
-    na=$("$llvmnm" --defined-only $out/xcguhome-obja/*.o | grep -c '1a4work')
-    nm=$("$llvmnm" --defined-only $out/xcguhome-objm/*.o | grep -c '1a4work')
-  else
-    n0=$("$llvmnm" $out/xcguhome0$exe | grep -c '1a4work')
-    n1=$("$llvmnm" $out/xcguhome1$exe | grep -c '1a4work')
-    na=$("$llvmnm" $out/xcguhomea$exe | grep -c '1a4work')
-    nm=$("$llvmnm" $out/xcguhomem$exe | grep -c '1a4work')
-  fi
+  # Count `work` definitions across the per-CGU object files: PE carries no
+  # symbol table, and on Mach-O/ELF the linker can dead-strip duplicate local
+  # copies when `main` inlines the wrappers (`nightly-2026-12-19`).
+  local leg oo
+  for leg in 0 1 a m; do
+    oo=$out/xcguhome-obj$leg; rm -rf "$oo"; mkdir -p "$oo"
+    case $leg in
+      0) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=0 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+      1) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_HOME=1 rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+      a) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=all rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+      m) PLIRON_REPART=0 PLIRON_XCGU_SIZE=1000 PLIRON_XCGU_PROMOTE=copyable PLIRON_XCGU_HOME=mono rustc $BE --edition 2021 -O -C codegen-units=16 --emit obj --out-dir "$oo" tests/xcguhome/main.rs || return 1 ;;
+    esac
+  done
+  n0=$("$llvmnm" --defined-only $out/xcguhome-obj0/*.o | grep -c '1a4work')
+  n1=$("$llvmnm" --defined-only $out/xcguhome-obj1/*.o | grep -c '1a4work')
+  na=$("$llvmnm" --defined-only $out/xcguhome-obja/*.o | grep -c '1a4work')
+  nm=$("$llvmnm" --defined-only $out/xcguhome-objm/*.o | grep -c '1a4work')
   echo "xcguhome: work defined $n0 times without HOME, $n1 with, $na with promote+all, $nm with promote+mono"
   [ "$n1" = 1 ] && [ "$n0" -gt 1 ] && [ "$na" = 1 ] && [ "$nm" = 1 ]
 }

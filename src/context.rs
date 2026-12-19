@@ -36,6 +36,12 @@ use crate::types::{TyK, classify};
 
 pub use pliron_ir_opt::state::*;
 
+#[derive(Default)]
+pub struct PhiBuilder {
+    /// `(br_op, incoming_value)` pairs recorded by `br_with_phi`.
+    pub(crate) incoming: Vec<(Ptr<Operation>, Value)>,
+}
+
 pub struct CodegenCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub pctx: RefCell<Context>,
@@ -301,7 +307,7 @@ impl<'tcx> CodegenCx<'tcx> {
             }
             if fn_mask != 0 {
                 let mut crate_mask = 0u32;
-                for &s in &self.tcx.sess.internal_target_features {
+                for &s in &self.tcx.sess.rust_target_features {
                     crate_mask |= pliron_ir_opt::state::tf::mask_for_name(s.as_str());
                 }
                 fn_mask & !(crate_mask & !pliron_ir_opt::state::tf::OTHER)
@@ -369,7 +375,7 @@ impl<'tcx> CodegenCx<'tcx> {
                 }
                 let init = self.sym_addr(sym);
                 let ty = self.type_ptr();
-                let align = self.tcx.data_layout.pointer_align().abi.bytes();
+                let align = self.tcx.data_layout.pointer_align().bytes();
                 self.declare_global(
                     &r,
                     GlobalInfo {
@@ -442,6 +448,7 @@ impl<'tcx> BackendTypes for CodegenCx<'tcx> {
     type Function = Ptr<Operation>;
     type BasicBlock = Ptr<BasicBlock>;
     type Funclet = Value;
+    type PhiBuilder = PhiBuilder;
     type Value = Value;
     type Type = TypeHandle;
     type FunctionSignature = TypeHandle;
@@ -562,7 +569,7 @@ impl<'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'tcx> {
         Some(self.declare_fn_sym(entry, fn_type, Linkage::Export, Exts::default()))
     }
 
-    fn intrinsic_call_expects_place_always(&self, _name: rustc_span::Symbol) -> bool {
+    fn intrinsic_call_expects_place_always(&self, _name: rustc_middle::ty::Intrinsic) -> bool {
         false
     }
 }
@@ -593,7 +600,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
                 section: attrs.link_section.map(|s| s.to_string()),
             },
         );
-        self.add_aliases(symbol_name, &attrs.foreign_item_symbol_aliases);
+        self.add_aliases(symbol_name, attrs.foreign_item_symbol_alias.as_slice());
     }
 
     // r[impl front.fn.attrs]
@@ -643,7 +650,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
         if let Some(a) = attrs.alignment {
             self.st.borrow_mut().fn_align.insert(symbol_name.to_string(), a.bytes());
         }
-        self.add_aliases(symbol_name, &attrs.foreign_item_symbol_aliases);
+        self.add_aliases(symbol_name, attrs.foreign_item_symbol_alias.as_slice());
     }
 }
 
@@ -666,6 +673,7 @@ impl<'tcx> CodegenCx<'tcx> {
 }
 
 impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
+    fn codegen_const(&mut self, _def_id: rustc_hir::def_id::DefId) {}
     fn static_addr_of(&self, alloc: ConstAllocation<'_>, _kind: Option<&str>) -> Value {
         // SAFETY of lifetime: allocations are interned for 'tcx.
         let alloc: ConstAllocation<'tcx> = unsafe { std::mem::transmute(alloc) };

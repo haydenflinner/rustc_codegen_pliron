@@ -57,7 +57,7 @@ fn call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Vec<Instance<'tc
     };
     let mut out = Vec::new();
     for data in body.basic_blocks.iter() {
-        let Some(t) = &data.terminator else { continue };
+        let t = &data.terminator;
         let (mir::TerminatorKind::Call { func, .. }
         | mir::TerminatorKind::TailCall { func, .. }) = &t.kind
         else {
@@ -66,7 +66,7 @@ fn call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> Vec<Instance<'tc
         let Some(fty) = mono(func.ty(body, tcx)) else {
             continue;
         };
-        let ty::FnDef(def_id, args) = *fty.kind() else {
+        let ty::FnDef(def_id, args) = fty.kind() else {
             continue;
         };
         let Some(args) = args.no_bound_vars() else {

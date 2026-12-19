@@ -266,13 +266,13 @@ fn permute<'tcx>(
 
     // One alignment class at a time (non-zero-sized fields only).
     let mut idx: Vec<usize> = (0..n).filter(|&i| fl[i].size.bytes() != 0).collect();
-    idx.sort_by_key(|&i| (fl[i].align.abi, off(i)));
+    idx.sort_by_key(|&i| (fl[i].align, off(i)));
     let mut new_off = offsets.clone();
     let mut k = 0;
     while k < idx.len() {
-        let a = fl[idx[k]].align.abi;
+        let a = fl[idx[k]].align;
         let mut e = k + 1;
-        while e < idx.len() && fl[idx[e]].align.abi == a {
+        while e < idx.len() && fl[idx[e]].align == a {
             e += 1;
         }
         // `slots`: the class by increasing offset; `by_heat`: the same
@@ -583,7 +583,7 @@ fn loop_depths(body: &mir::Body<'_>) -> Vec<u32> {
     let preds = body.basic_blocks.predecessors();
     let mut latches: Vec<(mir::BasicBlock, mir::BasicBlock)> = Vec::new();
     for (bb, data) in body.basic_blocks.iter_enumerated() {
-        let Some(t) = &data.terminator else { continue };
+        let t = &data.terminator;
         for s in t.successors() {
             if doms.is_reachable(bb) && doms.dominates(s, bb) {
                 latches.push((s, bb));
@@ -674,10 +674,10 @@ impl<'tcx> Visitor<'tcx> for Walk<'_, 'tcx> {
             if !def.is_struct() {
                 continue;
             }
-            if let Some(k) = self.key(*def, f.as_u32()) {
+            if let Some(k) = self.key(def, f.as_u32()) {
                 *self.hits.entry((loc.block.as_u32(), k)).or_insert(0) += 1;
                 if let Some(c) = access_class(&self.flow, base)
-                    && let Some(k) = self.key(*def, c)
+                    && let Some(k) = self.key(def, c)
                 {
                     *self.hits.entry((loc.block.as_u32(), k)).or_insert(0) += 1;
                 }

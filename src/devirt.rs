@@ -321,7 +321,7 @@ fn dep_instances<'tcx>(
                         continue;
                     }
                     let ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
-                    let ty::Closure(_, args) = *ty.kind() else { continue };
+                    let ty::Closure(_, args) = ty.kind() else { continue };
                     Instance::new_raw(def_id, tcx.erase_and_anonymize_regions(args))
                 }
                 _ => continue,
@@ -572,7 +572,7 @@ fn build_index<'tcx>(tcx: TyCtxt<'tcx>) -> Index<'tcx> {
         }
         let root = tcx.instantiate_bound_regions_with_erased(principal.with_self_ty(tcx, self_ty));
         for sup in rustc_type_ir::elaborate::supertraits(tcx, ty::Binder::dummy(root)) {
-            let tr = tcx.instantiate_bound_regions_with_erased(sup);
+            let tr = tcx.instantiate_bound_regions_with_erased(sup.skip_norm_wip());
             let Ok(tr) = tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(tr)) else {
                 continue;
             };
@@ -590,8 +590,9 @@ fn build_index<'tcx>(tcx: TyCtxt<'tcx>) -> Index<'tcx> {
                     continue;
                 }
                 let slot =
-                    Instance::expect_resolve_for_vtable(tcx, env, method, args, rustc_span::DUMMY_SP);
-                let e = ix.entry((method, args[1..].to_vec())).or_default();
+                    Instance::resolve_for_vtable(tcx, env, method, args, rustc_span::DUMMY_SP)
+                        .expect("failed to resolve vtable slot");
+                let e = ix.entry((method, args.as_slice()[1..].to_vec())).or_default();
                 if !e.contains(&slot) {
                     e.push(slot);
                 }
@@ -670,15 +671,15 @@ fn unsize_tails<'tcx>(
         return None;
     }
     match (src.kind(), dst.kind()) {
-        (&ty::Pat(a, _), &ty::Pat(b, _)) => unsize_tails(tcx, a, b, depth + 1),
-        (&ty::Ref(_, a, _), &ty::Ref(_, b, _) | &ty::RawPtr(b, _))
-        | (&ty::RawPtr(a, _), &ty::RawPtr(b, _)) => {
+        (ty::Pat(a, _), ty::Pat(b, _)) => unsize_tails(tcx, a, b, depth + 1),
+        (ty::Ref(_, a, _), ty::Ref(_, b, _) | ty::RawPtr(b, _))
+        | (ty::RawPtr(a, _), ty::RawPtr(b, _)) => {
             Some(tcx.struct_lockstep_tails_for_codegen(a, b, env))
         }
         _ if let (Some(a), Some(b)) = (src.boxed_ty(), dst.boxed_ty()) => {
             Some(tcx.struct_lockstep_tails_for_codegen(a, b, env))
         }
-        (&ty::Adt(a_def, a_args), &ty::Adt(b_def, b_args)) if a_def == b_def => {
+        (ty::Adt(a_def, a_args), ty::Adt(b_def, b_args)) if a_def == b_def => {
             use rustc_middle::traits::{ImplSource, ImplSourceUserDefinedData};
             let cu = tcx.lang_items().coerce_unsized_trait()?;
             let tr = ty::TraitRef::new(tcx, cu, [src, dst]);
@@ -739,7 +740,7 @@ fn compute<'tcx>(
     if virt.args.is_empty() {
         return Err("unexpected generic args".into());
     }
-    let Some(slots) = index(tcx).get(&(method, virt.args[1..].to_vec())) else {
+    let Some(slots) = index(tcx).get(&(method, virt.args.as_slice()[1..].to_vec())) else {
         return Err("no vtable for this trait instantiated in this crate (upstream or constant vtables only)".into());
     };
     // Compile-time bound: each slot costs an fn ABI and a signature.
@@ -890,7 +891,7 @@ fn linkable<'tcx>(cx: &CodegenCx<'tcx>, inst: Instance<'tcx>) -> bool {
 /// instantiated with it.
 struct Refs<'tcx> {
     tcx: TyCtxt<'tcx>,
-    fns: Vec<(rustc_hir::def_id::DefId, ty::GenericArgsRef<'tcx>)>,
+    fns: Vec<(rustc_hir::def_id::DefId, ty::GenericArgs<'tcx>)>,
     closures: Vec<rustc_hir::def_id::DefId>,
     statics: Vec<rustc_hir::def_id::DefId>,
     consts: Vec<rustc_hir::def_id::DefId>,
@@ -920,7 +921,7 @@ impl<'tcx> Refs<'tcx> {
     fn scan_ty(&mut self, t: Ty<'tcx>) {
         for a in t.walk() {
             let ty::GenericArgKind::Type(t) = a.kind() else { continue };
-            match *t.kind() {
+            match t.kind() {
                 ty::FnDef(d, args) => self.fns.push((d, args.skip_binder())),
                 ty::Closure(d, _) => self.closures.push(d),
                 ty::Coroutine(..) | ty::CoroutineClosure(..) | ty::CoroutineWitness(..) => {
@@ -1008,7 +1009,7 @@ impl<'tcx> rustc_middle::mir::visit::Visitor<'tcx> for Refs<'tcx> {
 fn fn_def<'tcx>(
     tcx: TyCtxt<'tcx>,
     d: rustc_hir::def_id::DefId,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 ) -> Result<Option<rustc_hir::def_id::DefId>, &'static str> {
     if tcx.trait_of_assoc(d).is_none() {
         return Ok(Some(d));
@@ -1238,7 +1239,7 @@ fn reachable_set<'tcx>(tcx: TyCtxt<'tcx>, (): ()) -> rustc_hir::def_id::LocalDef
         if set.contains(&l) || !matches!(tcx.def_kind(d), rustc_hir::def::DefKind::Closure) || !concrete(tcx, d) {
             continue;
         }
-        let ty::Closure(_, args) = *tcx.type_of(d).instantiate_identity().skip_norm_wip().kind() else { continue };
+        let ty::Closure(_, args) = tcx.type_of(d).instantiate_identity().skip_norm_wip().kind() else { continue };
         let i = Instance::new_raw(d, tcx.erase_and_anonymize_regions(args));
         let sym = tcx.symbol_name(i).name;
         if names.contains(sym) {

@@ -47,7 +47,7 @@ impl<'tcx> CodegenCx<'tcx> {
     fn asm_const(&self, value: ConstScalar, ty: Ty<'tcx>, span: Span) -> String {
         match value {
             ConstScalar::Int(int) => {
-                rustc_codegen_ssa::common::asm_const_to_str(self.tcx, span, int, self.layout_of(ty))
+                rustc_codegen_ssa::common::asm_const_to_str(span, int, self.layout_of(ty))
             }
             ConstScalar::Ptr(ptr, _) => {
                 let (prov, off) = ptr.prov_and_relative_offset();
@@ -737,7 +737,7 @@ impl Gen<'_, '_> {
         let abi_clobber = InlineAsmClobberAbi::parse(
             arch,
             &self.tcx.sess.target,
-            &self.tcx.sess.internal_target_features,
+            &self.tcx.sess.rust_target_features,
             sym::C,
         )
         .unwrap()

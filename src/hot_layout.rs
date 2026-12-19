@@ -58,7 +58,7 @@ fn table_untrimmed(tcx: TyCtxt<'_>) -> String {
             "{}\t{}\t{}\t{:016x}\n",
             tcx.def_path_str(did),
             layout.size.bytes(),
-            layout.align.abi.bytes(),
+            layout.align.bytes(),
             h.finish()
         ));
     }

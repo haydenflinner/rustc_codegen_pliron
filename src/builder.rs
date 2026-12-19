@@ -19,7 +19,9 @@ use pliron_llvm::attributes::{
 use pliron_llvm::op_interfaces::{BinArithOp, CastOpInterface};
 use pliron_llvm::ops::*;
 use pliron_llvm::types::FuncType;
-use rustc_abi::{Align, BackendRepr, HasDataLayout, Scalar, Size, TargetDataLayout, WrappingRange};
+use rustc_abi::{
+    Align, BackendRepr, HasDataLayout, Scalar, Signedness, Size, TargetDataLayout, WrappingRange,
+};
 use rustc_codegen_ssa::MemFlags;
 use rustc_codegen_ssa::common::{
     AtomicRmwBinOp, IntPredicate, RealPredicate, SynchronizationScope,
@@ -56,6 +58,7 @@ impl<'a, 'tcx> BackendTypes for Builder<'a, 'tcx> {
     type BasicBlock = Ptr<BasicBlock>;
     /// Funclet token: the exception value the pad delivered (`pliron.eh.exn`).
     type Funclet = Value;
+    type PhiBuilder = crate::context::PhiBuilder;
     type Value = Value;
     type Type = TypeHandle;
     type FunctionSignature = TypeHandle;
@@ -483,6 +486,30 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     fn br(&mut self, dest: Ptr<BasicBlock>) {
         self.mk_op(|c| BrOp::new(c, dest, vec![]));
     }
+    fn br_with_phi<const N: usize>(
+        &mut self,
+        dest: Ptr<BasicBlock>,
+        phi_builders: [(&mut crate::context::PhiBuilder, Value); N],
+    ) {
+        let br = self.mk_op(|c| BrOp::new(c, dest, vec![]));
+        for (phi, val) in phi_builders {
+            phi.incoming.push((br, val));
+        }
+    }
+    fn new_phi(&mut self) -> crate::context::PhiBuilder {
+        crate::context::PhiBuilder::default()
+    }
+    fn phi_output(&mut self, phi: crate::context::PhiBuilder) -> Value {
+        assert!(!phi.incoming.is_empty(), "phi_output with no incoming edges");
+        let ty = self.val_ty(phi.incoming[0].1);
+        let ctx = self.cx.pctx.borrow();
+        let idx = BasicBlock::push_argument(self.block, &ctx, ty);
+        for (br, val) in phi.incoming {
+            let op_idx = Operation::push_operand(br, &ctx, val);
+            debug_assert_eq!(op_idx, idx);
+        }
+        self.block.deref(&ctx).get_argument(&ctx, idx)
+    }
     fn cond_br(&mut self, cond: Value, then_llbb: Ptr<BasicBlock>, else_llbb: Ptr<BasicBlock>) {
         self.mk_op(|c| CondBrOp::new(c, cond, then_llbb, vec![], else_llbb, vec![]));
     }
@@ -556,7 +583,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         // the from_str digit unroll (parse_only 7→45 muls).
         if crate::pass_enabled("PLIRON_SWITCH") {
 
-            let w = self.int_width(ty) as usize;
+            let w = self.int_width(ty).expect("switch on non-int") as usize;
             let cases = {
                 let c = self.cx.pctx.borrow();
                 let ity = TypedHandle::<IntegerType>::from_handle(ty, &c).unwrap();
@@ -803,7 +830,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         lhs: Value,
         rhs: Value,
     ) -> (Value, Value) {
-        let signed = ty.is_signed();
+        let signed = ty.signedness() == Signedness::Signed;
         if !signed && matches!(oop, OverflowOp::Add | OverflowOp::Sub) {
             let (res, of) = match oop {
                 OverflowOp::Add => {
@@ -873,7 +900,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     }
 
     fn alloca_with_ty(&mut self, layout: TyAndLayout<'tcx>) -> Value {
-        self.alloca(layout.size, layout.align.abi)
+        self.alloca(layout.size, layout.align)
     }
 
     fn load(&mut self, ty: TypeHandle, ptr: Value, align: Align) -> Value {
@@ -985,15 +1012,13 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         }
     }
 
-    fn store(&mut self, val: Value, ptr: Value, align: Align) -> Value {
+    fn store(&mut self, val: Value, ptr: Value, align: Align) {
         let op = self.mk_op(|c| StoreOp::new(c, val, ptr));
         self.set_align(Some(op), align);
-        val
     }
-    fn store_with_flags(&mut self, val: Value, ptr: Value, align: Align, flags: MemFlags) -> Value {
+    fn store_with_flags(&mut self, val: Value, ptr: Value, align: Align, flags: MemFlags) {
         self.store(val, ptr, align);
         self.mark_volatile(flags.contains(MemFlags::VOLATILE));
-        val
     }
     fn atomic_store(
         &mut self,
@@ -1006,12 +1031,19 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         self.mk_op(|c| AtomicStoreOp::new(c, val, ptr, ord(order), SyncScopeAttr::System));
     }
 
-    fn gep(&mut self, ty: TypeHandle, ptr: Value, indices: &[Value]) -> Value {
-        let idx = indices.iter().map(|v| GepIndex::Value(*v)).collect();
-        self.mk(|c| GetElementPtrOp::new(c, ptr, idx, ty))
+    fn gep(&mut self, stride: Size, ptr: Value, index: Value) -> Value {
+        if stride.bytes() == 0 {
+            return ptr;
+        }
+        let elem = if stride.bytes() == 1 {
+            self.type_i8()
+        } else {
+            self.type_array(self.type_i8(), stride.bytes())
+        };
+        self.mk(|c| GetElementPtrOp::new(c, ptr, vec![GepIndex::Value(index)], elem))
     }
-    fn inbounds_gep(&mut self, ty: TypeHandle, ptr: Value, indices: &[Value]) -> Value {
-        let v = self.gep(ty, ptr, indices);
+    fn inbounds_gep(&mut self, stride: Size, ptr: Value, index: Value) -> Value {
+        let v = self.gep(stride, ptr, index);
         if let Some(op) = v.defining_op() {
             self.st.borrow_mut().inbounds.insert(op);
         }
@@ -1022,8 +1054,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
     /// (an op attribute, so it travels with the op when it is cloned): a
     /// GEP with a variable index then still has a lower bound on its offset
     /// (`nocapture`'s slot flows). `inbounds` stays in `State::inbounds`.
-    fn inbounds_nuw_gep(&mut self, ty: TypeHandle, ptr: Value, indices: &[Value]) -> Value {
-        let v = self.inbounds_gep(ty, ptr, indices);
+    fn inbounds_nuw_gep(&mut self, stride: Size, ptr: Value, index: Value) -> Value {
+        let v = self.inbounds_gep(stride, ptr, index);
         if let Some(op) = v.defining_op() {
             let mut c = self.cx.pctx.borrow_mut();
             if let Some(g) = Operation::get_op::<GetElementPtrOp>(op, &c) {
@@ -1032,6 +1064,13 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
             }
         }
         v
+    }
+    fn ptr_mask(&mut self, ptr: Value, mask: Value) -> Value {
+        let ty = self.val_ty(ptr);
+        let isz = self.type_isize();
+        let i = self.ptrtoint(ptr, isz);
+        let m = self.and(i, mask);
+        self.inttoptr(m, ty)
     }
 
     fn trunc(&mut self, v: Value, t: TypeHandle) -> Value {
@@ -1081,10 +1120,10 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
             self.cast::<BitcastOp>(v, t)
         }
     }
-    fn intcast(&mut self, v: Value, t: TypeHandle, is_signed: bool) -> Value {
+    fn intcast(&mut self, v: Value, t: TypeHandle, signedness: Signedness) -> Value {
         let (fw, tw) = (self.int_width(self.val_ty(v)), self.int_width(t));
         if fw < tw {
-            if is_signed {
+            if signedness == Signedness::Signed {
                 self.sext(v, t)
             } else {
                 self.zext(v, t)
@@ -1202,70 +1241,11 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         self.mk(|c| SelectOp::new(c, cond, then_val, else_val))
     }
 
-    // r[impl front.abi.va-layout]
-    fn va_arg(&mut self, list: Value, ty: TypeHandle) -> Value {
-        // SysV `__va_list_tag`: the cursor lives in `overflow_arg_area` (+8);
-        // gp/fp offsets are exhausted so every type takes the overflow path.
-        // Each argument sits in an 8-byte slot aligned to its alignment (capped
-        // at 16), matching the packing in the call lowering and what a foreign
-        // callee's va_arg decodes from a forwarded VaList.
-        let wasm = self.tcx().sess.target.is_like_wasm;
-        let ctx = self.cx.pctx.borrow();
-        let (size, align) = crate::types::size_align(&ctx, ty);
-        // wasm C ABI: the slot holds a pointer to a caller-side copy for
-        // aggregates other than single-element structs (va_indirect).
-        let indirect = wasm && crate::types::va_indirect(&ctx, ty);
-        drop(ctx);
-        let ptr = self.type_ptr();
-        let isize = self.type_isize();
-        let i8t = self.type_i8();
-        // The cursor's offset in the platform va_list (see `va_start`).
-        let cur_off = if va_kind(self.tcx()) == VaKind::SysV { 8 } else { 0 };
-        let cur_slot = if cur_off == 0 {
-            list
-        } else {
-            self.gep(i8t, list, &[self.const_usize(cur_off)])
-        };
-        let cur_p = self.load(ptr, cur_slot, Align::EIGHT);
-        let cur = self.ptrtoint(cur_p, isize);
-        // SysV: 8-byte slots, align clamped to [8,16]. wasm (BasicCABI):
-        // 4-byte slots at the arg's natural alignment; the indirect case
-        // reads a wasm32 pointer from a 4-byte slot.
-        let (a_eff, sz) = if wasm {
-            (
-                if indirect { 4 } else { align.max(1) },
-                if indirect {
-                    4
-                } else {
-                    crate::types::align_to(size, 4)
-                },
-            )
-        } else {
-            (align.clamp(8, 16), size.max(8).next_multiple_of(8))
-        };
-        let a1 = self.const_usize(a_eff - 1);
-        let mask = self.const_usize(!(a_eff - 1));
-        let cur_a1 = self.add(cur, a1);
-        let aligned = self.and(cur_a1, mask);
-        let p = self.inttoptr(aligned, ptr);
-        let v = if indirect {
-            let rp = self.load(ptr, p, Align::from_bytes(4).unwrap());
-            self.load(ty, rp, Align::from_bytes(align.max(4)).unwrap())
-        } else {
-            self.load(ty, p, Align::from_bytes(align).unwrap())
-        };
-        let sz = self.const_usize(sz);
-        let next = self.add(aligned, sz);
-        let next = self.inttoptr(next, ptr);
-        self.store(next, cur_slot, Align::EIGHT);
-        v
-    }
-
     fn extract_element(&mut self, vec: Value, idx: Value) -> Value {
         self.mk(|c| ExtractElementOp::new(c, vec, idx))
     }
-    fn vector_splat(&mut self, num_elts: usize, elt: Value) -> Value {
-        let ty = self.type_vector(self.val_ty(elt), num_elts as u64);
+    fn vector_splat(&mut self, num_elts: u64, elt: Value) -> Value {
+        let ty = self.type_vector(self.val_ty(elt), num_elts);
         if self.native(ty) {
             return self.intrinsic("pliron.vsplat", ty, &[elt]);
         }
@@ -1553,7 +1533,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
             if return_slot.is_indirect() {
                 let e = (
                     abi.ret.layout.size.bytes(),
-                    abi.ret.layout.align.abi.bytes(),
+                    abi.ret.layout.align.bytes(),
                 );
                 exts[0] = e;
                 any_ex |= e.0 > 0;
@@ -1582,7 +1562,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
             }
                 .and_then(|ty| {
                     let l = self.cx.layout_of(ty);
-                    l.is_sized().then(|| (l.size.bytes(), l.align.abi.bytes()))
+                    l.is_sized().then(|| (l.size.bytes(), l.align.bytes()))
                 });
             for (ai, a) in abi.args.iter().enumerate() {
                 let n = match &a.mode {
@@ -1640,7 +1620,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
                 // scalars keep `Size(0)` and are filtered out.
                 let ext = match &a.mode {
                     PassMode::Indirect { .. } => {
-                        Some((a.layout.size.bytes(), a.layout.align.abi.bytes()))
+                        Some((a.layout.size.bytes(), a.layout.align.bytes()))
                     }
                     PassMode::Direct(attrs) => {
                         let n = attrs.pointee_size.bytes();
@@ -1795,7 +1775,7 @@ impl<'a, 'tcx> ArgAbiBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                 OperandValue::Ref(rustc_codegen_ssa::mir::place::PlaceValue {
                     llval: a,
                     llextra: Some(b),
-                    align: arg_abi.layout.align.abi,
+                    align: arg_abi.layout.align,
                 })
                 .store(self, dst);
             }
@@ -1829,7 +1809,7 @@ impl<'a, 'tcx> ArgAbiBuilderMethods<'tcx> for Builder<'a, 'tcx> {
             PassMode::Cast { cast, .. } => {
                 // The cast type may be larger than the Rust type; go through a scratch slot.
                 let size = arg_abi.layout.size.max(cast.size(self));
-                let align = arg_abi.layout.align.abi.max(cast.align(self));
+                let align = arg_abi.layout.align.max(cast.align(self));
                 let scratch = self.alloca(size, align);
                 self.store(val, scratch, align);
                 let sz = self.const_usize(arg_abi.layout.size.bytes());

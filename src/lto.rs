@@ -37,7 +37,8 @@ use rustc_codegen_ssa::back::write::{CodegenContext, FatLtoInput, SharedEmitter}
 use rustc_codegen_ssa::{CompiledModule, ModuleKind};
 use rustc_hash::FxHashSet;
 use rustc_session::Session;
-use rustc_session::config::{OptLevel, OutputType};
+use rustc_session::config::OptLevel;
+use rustc_session::output::OutputType;
 use rustc_target::spec::{Cc, LinkerFlavor, Lld};
 use serde::{Deserialize, Serialize};
 

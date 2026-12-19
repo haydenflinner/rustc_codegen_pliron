@@ -33,7 +33,7 @@ pub extern "C" fn byte_ops(x: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hypot(a: f64, b: f64) -> f64 {
-    unsafe { core::intrinsics::sqrtf64(a * a + b * b) }
+    unsafe { core::intrinsics::sqrt(a * a + b * b) }
 }
 
 // Narrow smul_overflow: the flag compares the high half against the sign of
