@@ -1828,6 +1828,13 @@ fn promote_loc(
 ) -> usize {
     let ty = loc.2;
     let _ = (cfg, la, lp);
+    // `PLIRON_LICM_PROMOTE_MAXEXITS` (`=0` off): decline promoting a location
+    // when the loop has more than this many exit/return store-backs. Giant
+    // state-machine loops (e.g. `PikeVM::search_imp`, 37 exits) otherwise
+    // blow register pressure and flush every promoted slot onto cold exits.
+    let max_exits: usize = crate::env_get("PLIRON_LICM_PROMOTE_MAXEXITS")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     // Scan every edge touching `body` first: per-dest incoming list and
     // exit edges, plus `return`-like terminators needing a store-back.
@@ -1866,6 +1873,9 @@ fn promote_loc(
                 out_edges.push((t, slot));
             }
         }
+    }
+    if max_exits != 0 && out_edges.len() + rets.len() > max_exits {
+        return 0;
     }
 
     // Unique outside entry edge into the header.
@@ -3791,5 +3801,110 @@ mod tests {
         if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
             panic!("licm produced invalid IR: {e}\n{}", func.display());
         }
+    }
+
+    #[test]
+    fn promote_respects_maxexits_cap() {
+        use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
+        let build = || -> Function {
+            let mut sig = Signature::new(CallConv::Fast);
+            sig.params.push(AbiParam::new(types::I64));
+            sig.returns.push(AbiParam::new(types::I64));
+            let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+            let ss = func.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let entry = func.dfg.make_block();
+            let h = func.dfg.make_block();
+            let b1 = func.dfg.make_block();
+            let b2 = func.dfg.make_block();
+            let b3 = func.dfg.make_block();
+            let b4 = func.dfg.make_block();
+            let exit = func.dfg.make_block();
+            for b in [entry, h, b1, b2, b3, b4, exit] {
+                func.layout.append_block(b);
+            }
+            let n = func.dfg.append_block_param(entry, types::I64);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+            let p0 = cur.ins().stack_addr(types::I64, ss, 0);
+            cur.ins().store(MemFlagsData::new().with_notrap(), n, p0, 0);
+            cur.ins().jump(h, &[n.into()]);
+
+            let c = func.dfg.append_block_param(h, types::I64);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+            let p = cur.ins().stack_addr(types::I64, ss, 0);
+            let v = cur.ins().load(types::I64, MemFlagsData::new().with_notrap(), p, 0);
+            let nv = cur.ins().iadd_imm_s(v, 1);
+            cur.ins().store(MemFlagsData::new().with_notrap(), nv, p, 0);
+            let t0 = cur.ins().icmp_imm_u(IntCC::Equal, c, 0);
+            cur.ins().brif(t0, exit, &[], b1, &[]);
+            for (blk, nxt, k) in [(b1, b2, 1), (b2, b3, 2), (b3, b4, 3), (b4, h, 4)] {
+                let mut cur = FuncCursor::new(&mut func).at_bottom(blk);
+                let tk = cur.ins().icmp_imm_u(IntCC::Equal, c, k);
+                if nxt == h {
+                    let nc = cur.ins().iadd_imm_s(c, -1);
+                    cur.ins().brif(tk, exit, &[], h, &[nc.into()]);
+                } else {
+                    cur.ins().brif(tk, exit, &[], nxt, &[]);
+                }
+            }
+            let mut cur = FuncCursor::new(&mut func).at_bottom(exit);
+            let pe = cur.ins().stack_addr(types::I64, ss, 0);
+            let res = cur.ins().load(types::I64, MemFlagsData::new().with_notrap(), pe, 0);
+            cur.ins().return_(&[res]);
+            func
+        };
+
+        let child = "PLIRON_LICM_MAXEXITS_CHILD";
+        if std::env::var_os(child).is_some() {
+            let mut func = build();
+            let h = func.layout.blocks().nth(1).unwrap();
+            let mut an = crate::pipeline::Analysis::default();
+            let nocap = FxHashMap::default();
+            run(
+                &mut func,
+                &mut an,
+                &FxHashSet::default(),
+                &FxHashSet::default(),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                &FxHashSet::default(),
+                &FxHashMap::default(),
+                &FxHashMap::default(),
+                &pliron::cols::ColMap::default(),
+                &FxHashMap::default(),
+                &nocap,
+                true,
+                false,
+            );
+            let stores = func
+                .layout
+                .block_insts(h)
+                .filter(|&i| matches!(func.dfg.insts[i], InstructionData::Store { .. }))
+                .count();
+            println!("LOOP_STORES={stores}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let run_mode = |cap: &str| -> usize {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", "licm::tests::promote_respects_maxexits_cap", "--nocapture"])
+                .env(child, "1")
+                .env("PLIRON_LICM_PROMOTE_MAXEXITS", cap)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "cap={cap}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("LOOP_STORES="))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(run_mode("0"), 0, "cap=0 must promote the 5-exit loop");
+        assert_eq!(run_mode("4"), 1, "cap=4 must decline the 5-exit loop");
     }
 }
