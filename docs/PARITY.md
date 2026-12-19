@@ -102,6 +102,19 @@ attributed all three: `gimli` is **81.5% (`19,174 B`) missing `SwitchToLookupTab
 `TAILDUP` (`-21 KB`) and `MEMFAST_SMALLFN` (`-18 KB`), not dead generics; and Linux `rustc`
 statically links unprefixed `tikv_jemalloc_sys` (`mallctl` not in `.dynsym`), confirming
 `pliron-cfg/src/jearena.rs` is a silent no-op on `x86_64-linux`.
+Round 13 (`history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`):
+- **`PLIRON_LUTCORR` fixed & enabled by default** (`12bf4821`, `0039f380`, gate 159/159 green):
+  8/8 `ctime-v2` smaller — **`gimli` `1.390 -> 1.173x` (`-13,078 B`, `-15.58%`)**, `syn -1,584 B`,
+  `regex-syntax -592 B`, `regex-automata -448 B`; **`v2` SIZ `1.216 -> 1.188x`**, **`v1` SIZ
+  `1.128 -> 1.125x`**; `strwork` native `-2.177%` insns/op (`REAL win`), wasm `-1.3%`.
+- **Linux x64 `mmap_slab` vs jemalloc** (`big-vps`): `Context` slabs are only ~10–15%
+  (`-9..-28 MiB`, flat wall) of the `-88..-189 MiB` dirty-page retention across jemalloc's 32 arenas;
+  `MALLOC_CONF=dirty_decay_ms:0` recovers it (`1.65-1.72x -> 1.16x`, `syn 1.41x`) at `+9..41%` wall
+  (`llvm-d0` only drops `-2..-11 MiB`).
+- **`btree::node` cascade resolved**: `PLIRON_INLINE_ONCE` (`single=true`) is net-smaller
+  (`27,152` vs `36,896 B` at `FREEMAX=500`, `38,464 B` at `ONCE=0`); the real bloat is
+  `PLIRON_MEMFAST_SMALLFN=1024`. Default-off `PLIRON_MEMFAST_SMALLFN_MAX=2` (`d77093ee`) leaves
+  6/8 inputs `+0 B` and cuts `regex-automata -11,904 B` + `gimli -1,472 B`.
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
