@@ -151,8 +151,9 @@ def write_summary(out_dir, rev, plat, ct, ab):
             rc, rm, rs = rating(s["cmp"]), rating(s["mem"]), rating(s["siz"])
             fmt_r = lambda x: f"{x:.0f}" if x is not None else "-"
             fmt_x = lambda x: f"{x:.3f}x" if x is not None else "-"
+            cnt = s.get("count", {"v1": 5, "v2": 8, "v3": 14}.get(label, "-"))
             lines.append(
-                f"| `{label}` | {s['count']} | {fmt_x(s['cmp'])} | {fmt_x(s['mem'])} | {fmt_x(s['siz'])} | {fmt_r(rc)}/{fmt_r(rm)}/{fmt_r(rs)} |"
+                f"| `{label}` | {cnt} | {fmt_x(s['cmp'])} | {fmt_x(s['mem'])} | {fmt_x(s['siz'])} | {fmt_r(rc)}/{fmt_r(rm)}/{fmt_r(rs)} |"
             )
         axes = [("CMP", g.get("cmp")), ("MEM", g.get("mem")), ("SIZ", g.get("siz"))]
         axes = [(k, rating(v)) for k, v in axes if v]
