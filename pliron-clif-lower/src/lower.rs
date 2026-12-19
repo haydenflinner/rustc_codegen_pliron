@@ -9292,7 +9292,17 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         if !maythrow {
                             self.nounwind.insert(fr);
                         }
-                        if let Some(strict) = nw {
+                        // On emulated EH (wasm, or COFF with `PLIRON_SEH=0`),
+                        // `invoke` and may-throw calls lower to plain `Call`s
+                        // that return normally with `__pliron_eh.flag = 1`
+                        // and unwind-path writes. `nowrite = Some(false)`
+                        // ("write-free only on normal return") would let
+                        // `loadfwd` forward the stale flag across the call
+                        // (e.g. `tests/wasm/unwind` `resume_unwind` trap).
+                        let emulated_eh = self.eh_data.is_some() && !self.seh();
+                        if let Some(strict) = nw
+                            && (strict || !emulated_eh || !maythrow)
+                        {
                             self.nowrite.insert(fr, strict);
                         }
                         if let Some(f) = self.st.funcs.get(sym) {
