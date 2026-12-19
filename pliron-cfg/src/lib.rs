@@ -38,6 +38,14 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-18: `PLIRON_MEMFAST_NODROP`: skip `small_fn` expansion for
+    // runtime-size `memcpy`/`memmove` inside `drop_glue` / `Drop::drop`
+    // bodies while keeping cycle-block expansion on. Shaves 3,248 B on
+    // `regex-syntax` (54% of the remaining 6,016 B `MEMFAST_SMALLFN`
+    // delta, from monomorphized `Drain<T>` drops); `kernels`, `syn`,
+    // `kernels-wasm`, and `regex-wasm` are unchanged (+0 B). Off switch:
+    // `PLIRON_MEMFAST_NODROP=0`.
+    "PLIRON_MEMFAST_NODROP",
     // 2026-12-18: `PLIRON_MEMFAST_NOCOLD`: skip the 6-block runtime-size
     // memcpy/memmove fast path (`small_copy_or_call`) in blocks already
     // marked cold by `cold_blocks()` (`is_cold(cb)`). Size: regex-syntax
