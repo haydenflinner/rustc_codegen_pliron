@@ -2839,6 +2839,7 @@ fn run_loop(
     }
     if kept > 0
         && let Some(budget) = crate::env_get("PLIRON_PUNROLL_KEXIT")
+            .or_else(|| wasm.then(|| crate::env_get("PLIRON_PUNROLL_KEXIT_WASM")).flatten())
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&b| b > 0)
     {
