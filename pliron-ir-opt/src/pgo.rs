@@ -1273,19 +1273,6 @@ pub fn load(ctx: &Context, st: &mut State, path: &str) -> usize {
             }
         }
         st.prof.insert(f.op, pf.clone());
-        if memop_on() && !pf.memops.is_empty() {
-            let min_c: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_COUNT")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(32);
-            let min_p: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_PCT")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(50);
-            for (k, (mop, _)) in memop_sites(ctx, st, &bs).into_iter().enumerate() {
-                if let Some(h) = pf.memops.get(k).and_then(|s| s.dominant(min_c, min_p)) {
-                    st.memop_hints.insert(mop, h);
-                }
-            }
-        }
         // Edge counts per terminator's successor slot.
         for (i, b) in bs.iter().enumerate() {
             let Some(t) = terminator(ctx, *b) else {
@@ -1339,6 +1326,79 @@ pub fn load(ctx: &Context, st: &mut State, path: &str) -> usize {
         tracing::info!(target: "pliron::pgo", "pliron-pgo: {path}: {matched} functions matched, {stale} stale")
     };
     matched
+}
+
+/// Match post-inline `PLMEM01\0` memop size profiles into `st.memop_hints`
+/// (`PLIRON_PGO_MEMOP=1`). Runs after `inline2` so every caller of a helper
+/// (`push_str`, `copy_nonoverlapping`, etc.) keeps its own context-sensitive
+/// site. Matches exact `(sym_hash, fp)` first, falling back to `(sym_hash,
+/// sites.len())` when `gen`'s critical-edge counter blocks or `PLIRON_PGO_HOT`
+/// shifted the CFG fingerprint — safe because every hint only emits a guarded
+/// `if n == hot_sz` fast path.
+pub fn load_memop(ctx: &Context, st: &mut State, path: &str) -> usize {
+    if !memop_on() {
+        return 0;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    let Some(prof) = parse(&bytes) else {
+        return 0;
+    };
+    let min_c: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_COUNT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let min_p: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_PCT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(90);
+    let mut by_sh: FxHashMap<u64, Vec<&ProfFn>> = FxHashMap::default();
+    for (&(sh, _), pf) in &prof {
+        if !pf.memops.is_empty() {
+            by_sh.entry(sh).or_default().push(pf);
+        }
+    }
+    let mut matched = 0usize;
+    let mut hinted = 0usize;
+    for (name, f) in &st.funcs {
+        if !has_body(ctx, f.op) {
+            continue;
+        }
+        let sh = sym_hash(st.prof_as.get(name).unwrap_or(name));
+        let Some(cands) = by_sh.get(&sh) else {
+            continue;
+        };
+        let bs = blocks(ctx, f.op);
+        let sites = memop_sites(ctx, st, &bs);
+        if sites.is_empty() {
+            continue;
+        }
+        let (fp, _) = fingerprint(ctx, f.op);
+        let pf = prof
+            .get(&(sh, fp))
+            .filter(|pf| pf.memops.len() == sites.len())
+            .or_else(|| {
+                let mut m = cands.iter().copied().filter(|pf| pf.memops.len() == sites.len());
+                let first = m.next()?;
+                if m.next().is_none() { Some(first) } else { None }
+            });
+        let Some(pf) = pf else {
+            continue;
+        };
+        matched += 1;
+        for (k, &(mop, _)) in sites.iter().enumerate() {
+            if let Some(h) = pf.memops.get(k).and_then(|s| s.dominant(min_c, min_p)) {
+                st.memop_hints.insert(mop, h);
+                hinted += 1;
+            }
+        }
+    }
+    if hinted > 0 {
+        tracing::info!(
+            target: "pliron::pgo",
+            "pliron-pgo memop (post-inline, min_count={min_c}, min_pct={min_p}): {matched} fns matched, {hinted} sites hinted"
+        );
+    }
+    hinted
 }
 
 /// Profiled entry count of the block, if a matching record exists.
