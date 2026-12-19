@@ -4931,3 +4931,21 @@ fresh LLVM, 8/8 exact checksums): geomean vs `01574690` (`m0`) **ins
 12`; `decompress_fast` bwd `23 -> 7`; `regex_search` `ins 1.0294 ->
 1.0279x`, `br 1.1077 -> 1.0994x`, `bm 1.0011 -> 0.9370x`, `cyc 0.9537 ->
 0.9429x`). Regression: `pliron-clif-opt/tests/place_merge.rs`.
+
+---
+
+`mirror_dead` (`PLIRON_EMITCSE`) vs `dead_slots` / `PLIRON_DEADCONST` /
+`PLIRON_XZRFOLD` (2026-12-19; unconditional correctness guard). In
+`VCode::emit` (`machinst/vcode.rs`), `mirror_dead` recorded `mirror[r] = s`
+for spill stores into `dead_slots` even though those stores are never
+emitted (`vcode.rs:6718`). In `serde_json-1.0.154`'s
+`BTreeMap::<Wrapper, i32>::deserialize`, `PLIRON_XZRFOLD` squashed an
+intervening zero def of `x0` and rewrote its spill to `xzr -> stack1`,
+allowing `mirror[x0] == stack4` to survive to a later rematerialized
+reload `stack4 -> x0` (`mov x0, sp`), which `mirror_dead` dropped even
+though `PLIRON_DEADCONST` had already squashed the original `mov x0, sp`
+def (faulting at `0x1` in `IntoIter::next`). `mirror_dead` now ignores
+`dead_slots` stores (`mirror.retain(|_, v| *v != s)`) and treats
+`dead_slots` reloads as killing `r` (`mirror.remove(&r)`) without ever
+suppressing them. Regression: `pliron-clif-opt/tests/repro_serde_json.rs`
+(`tests/clif/serde_json_deadconst_xzrfold.clif`).

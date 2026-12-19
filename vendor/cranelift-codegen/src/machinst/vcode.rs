@@ -5908,14 +5908,25 @@ impl<I: VCodeInst> VCode<I> {
                                 to.as_stack(),
                             ) {
                                 (_, Some(s), Some(r), _) => {
-                                    if mirror.get(&r) == Some(&s) {
+                                    // A `dead_slots` reload is rematerialized: its
+                                    // spill store was never emitted and `DEADCONST`
+                                    // may have squashed the original def, so it
+                                    // must never be dropped as a mirror hit or
+                                    // recorded as mirroring the dead slot.
+                                    if dead_slots.contains(&s.index()) {
+                                        mirror.remove(&r);
+                                    } else if mirror.get(&r) == Some(&s) {
                                         mirror_dead.insert(k);
                                     } else {
                                         mirror.insert(r, s);
                                     }
                                 }
                                 (Some(r), _, _, Some(s)) => {
-                                    if mirror.get(&r) == Some(&s) {
+                                    // A store to `dead_slots` is never emitted, so
+                                    // `r` does not mirror `s`.
+                                    if dead_slots.contains(&s.index()) {
+                                        mirror.retain(|_, v| *v != s);
+                                    } else if mirror.get(&r) == Some(&s) {
                                         mirror_dead.insert(k);
                                     } else {
                                         mirror.retain(|_, v| *v != s);
