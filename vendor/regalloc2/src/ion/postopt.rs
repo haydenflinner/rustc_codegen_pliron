@@ -140,7 +140,24 @@ pub fn run<F: Function>(func: &F, ctx: &mut Ctx) {
     }
     // Fixed stack slots posing as registers (`MachineEnv::fixed_stack_slots`).
     let stack_preg: alloc::vec::Vec<bool> = ctx.pregs.iter().map(|p| p.is_stack).collect();
-    let out = &mut ctx.output;
+    run_inner(
+        func,
+        &mut ctx.output,
+        &stack_preg,
+        bits,
+        crate::reloadcopy_on(),
+        crate::postopt_stats(),
+    );
+}
+
+fn run_inner<F: Function>(
+    func: &F,
+    out: &mut crate::Output,
+    stack_preg: &[bool],
+    bits: u32,
+    reloadcopy: bool,
+    stats_on: bool,
+) {
     let nb = func.num_blocks();
     let np = PReg::NUM_INDEX;
     let mut stats = Stats { reload: 0, fwd: 0, store: 0, dead: 0 };
@@ -301,35 +318,30 @@ pub fn run<F: Function>(func: &F, ctx: &mut Ctx) {
                 out.edit_vregs.truncate(k);
             }
             // Edit indices moved: recompute the per-block starts.
-            let mut e = 0;
-            for b in 0..nb {
-                first[b] = e;
-                let end = func.block_insns(Block::new(b)).last().index() + 1;
-                while e < out.edits.len() && out.edits[e].0.inst().index() < end {
-                    e += 1;
-                }
-            }
-            first[nb] = e;
+            compute_first(func, &out.edits, &mut first);
         }
     }
 
     if bits & 8 != 0 && out.num_spillslots > 0 {
         dead_stores(func, out, &first, &mut stats);
+        if stats.dead > 0 {
+            compute_first(func, &out.edits, &mut first);
+        }
     }
 
-    if crate::reloadcopy_on() {
-        let n = reload_into_copy(func, out, &stack_preg);
-        if crate::postopt_stats() && n > 0 {
+    if reloadcopy {
+        let n = reload_into_copy(func, out, stack_preg);
+        if stats_on && n > 0 {
             #[cfg(feature = "std")]
             std::eprintln!("ra2post: reloadcopy {n}");
         }
     }
 
-    if crate::postopt_stats() {
+    if stats_on {
         region_census(func, out, &first);
     }
 
-    if crate::postopt_stats() && stats.reload + stats.fwd + stats.store + stats.dead > 0 {
+    if stats_on && stats.reload + stats.fwd + stats.store + stats.dead > 0 {
         #[cfg(feature = "std")]
         std::eprintln!(
             "ra2post: reload {} fwd {} store {} dead {} left {}",
@@ -469,6 +481,20 @@ fn dead_stores<F: Function>(func: &F, out: &mut crate::Output, first: &[usize], 
     }
 }
 
+/// Recompute per-block start indices into `edits` after compaction.
+fn compute_first<F: Function>(func: &F, edits: &[(ProgPoint, Edit)], first: &mut [usize]) {
+    let nb = func.num_blocks();
+    let mut e = 0;
+    for b in 0..nb {
+        first[b] = e;
+        let end = func.block_insns(Block::new(b)).last().index() + 1;
+        while e < edits.len() && edits[e].0.inst().index() < end {
+            e += 1;
+        }
+    }
+    first[nb] = e;
+}
+
 /// `PLIRON_RA2_POSTOPT_STATS=1` diagnostic: for every loop (a back edge
 /// `u -> h`, taken as the block range `h..=u`), the reloads of slots the
 /// range never writes, and how many integer registers the range never
@@ -554,17 +580,7 @@ fn reload_into_copy<F: Function>(func: &F, out: &mut crate::Output, stack_preg: 
     let nb = func.num_blocks();
     // Per-block edit starts (the earlier bits deleted edits).
     let mut first = vec![0usize; nb + 1];
-    {
-        let mut e = 0;
-        for b in 0..nb {
-            first[b] = e;
-            let end = func.block_insns(Block::new(b)).last().index() + 1;
-            while e < out.edits.len() && out.edits[e].0.inst().index() < end {
-                e += 1;
-            }
-        }
-        first[nb] = e;
-    }
+    compute_first(func, &out.edits, &mut first);
     let mut n = 0;
     for b in 0..nb {
         let insts = func.block_insns(Block::new(b));
@@ -697,4 +713,65 @@ fn reg_dead_after<F: Function>(
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Inst, InstRange, Operand, Output, PRegSet, SpillSlot, VReg};
+    use alloc::vec::Vec;
+
+    struct LoopFunc {
+        preds: Vec<Vec<Block>>,
+        succs: Vec<Vec<Block>>,
+        ranges: Vec<InstRange>,
+    }
+
+    impl Function for LoopFunc {
+        fn num_insts(&self) -> usize { 2 }
+        fn num_blocks(&self) -> usize { 2 }
+        fn block_insns(&self, b: Block) -> InstRange { self.ranges[b.index()] }
+        fn block_preds(&self, b: Block) -> &[Block] { &self.preds[b.index()] }
+        fn block_succs(&self, b: Block) -> &[Block] { &self.succs[b.index()] }
+        fn entry_block(&self) -> Block { Block::new(0) }
+        fn is_branch(&self, _i: Inst) -> bool { true }
+        fn is_ret(&self, _i: Inst) -> bool { false }
+        fn num_vregs(&self) -> usize { 0 }
+        fn inst_operands(&self, _i: Inst) -> &[Operand] { &[] }
+        fn inst_clobbers(&self, _i: Inst) -> PRegSet { PRegSet::empty() }
+        fn spillslot_size(&self, _c: RegClass) -> usize { 1 }
+        fn multi_spillslot_named_by_last_slot(&self) -> bool { false }
+        fn block_params(&self, _b: Block) -> &[VReg] { &[] }
+        fn branch_blockparams(&self, _b: Block, _i: Inst, _s: usize) -> &[VReg] { &[] }
+    }
+
+    #[test]
+    fn postopt_stats_after_dead_store_truncation() {
+        let f = LoopFunc {
+            preds: vec![vec![], vec![Block::new(0), Block::new(1)]],
+            succs: vec![vec![Block::new(1)], vec![Block::new(1)]],
+            ranges: vec![
+                InstRange::new(Inst::new(0), Inst::new(1)),
+                InstRange::new(Inst::new(1), Inst::new(2)),
+            ],
+        };
+        let r0 = Allocation::reg(PReg::new(0, RegClass::Int));
+        let s0 = Allocation::stack(SpillSlot::new(0));
+        let mut out = Output {
+            edits: vec![(
+                ProgPoint::new(Inst::new(1), InstPosition::Before),
+                Edit::Move { from: r0, to: s0 },
+            )],
+            allocs: vec![],
+            inst_alloc_offsets: vec![0, 0],
+            num_spillslots: 1,
+            debug_locations: vec![],
+            stats: Default::default(),
+            edit_vregs: vec![],
+        };
+        // Dead spill store in a self-loop block is truncated; `region_census`
+        // must see recomputed `first` indices and not index past `out.edits`.
+        run_inner(&f, &mut out, &[], 8, false, true);
+        assert!(out.edits.is_empty());
+    }
 }
