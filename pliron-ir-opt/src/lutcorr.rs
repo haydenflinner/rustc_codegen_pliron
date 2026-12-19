@@ -1076,10 +1076,11 @@ fn emit_tab(
     argty: TypeHandle,
     n: u64,
     tag: &str,
-    ctr: usize,
+    _ctr: usize,
 ) -> Value {
     let elem = if wide { i16t } else { i8t };
-    let tname = format!("__pliron_lut.{tag}.{ctr}");
+    st.counter += 1;
+    let tname = format!("__pliron_lut.{tag}.{}", st.counter);
     let tabv = global_for(ctx, st, module, &tname, elem, n, ConstVal::Bytes(bytes.to_vec()));
     let g = GetElementPtrOp::new(ctx, tabv, vec![GepIndex::Value(idxs)], elem).get_operation();
     push_op(ctx, hit, swop, g);
@@ -1249,7 +1250,8 @@ fn emit(
                     .iter()
                     .map(|cv| crate::sroa::mk_const(ctx, st, *ty, cv.clone()))
                     .collect();
-                let tname = format!("__pliron_lut.{fname}.{tabs}");
+                st.counter += 1;
+                let tname = format!("__pliron_lut.{fname}.{}", st.counter);
                 let tabv = global_for(
                     ctx, st, module, &tname, *ty, p.n, ConstVal::Agg(elems),
                 );
@@ -1327,7 +1329,167 @@ fn emit(
     Operation::erase(swop, ctx);
 }
 
+/// When a switch's total span exceeds `MAX_N` (e.g. sparse `i16` DWARF enums
+/// like `DwForm`/`DwLang` with vendor extensions at `0x1f20..` or `0x2001..`),
+/// peel off the largest dense cluster (`len >= 8`, `span <= MAX_N`, `density >= 25%`)
+/// behind an unsigned range guard:
+/// ```text
+///   if (cond - c_min) <= (c_max - c_min) { sub_sw(cluster) } else { rem_sw(rest) }
+/// ```
+/// and immediately fold `sub_sw` with the existing `analyze`/`emit` path.
+/// Returns `Some((rem_bb, rem_sw))` when a split fired so the caller can keep
+/// peeling any additional dense cluster from `rem_sw`.
+fn try_split_dense_cluster(
+    ctx: &mut Context,
+    st: &mut State,
+    fname: &str,
+    fop: Ptr<Operation>,
+    swb: Ptr<BasicBlock>,
+    swop: Ptr<Operation>,
+) -> Option<(Ptr<BasicBlock>, Ptr<Operation>)> {
+    let (cond, width, orig_ddest, orig_dopds, mut cases) = {
+        let sw = Operation::get_op::<SwitchOp>(swop, ctx)?;
+        let cond = swop.deref(ctx).get_operand(ctx, 0);
+        let TyK::Int(width) = classify(ctx, cond.get_type(ctx)) else {
+            return None;
+        };
+        if width > 64 {
+            return None;
+        }
+        let cases = sw.cases(ctx);
+        if cases.len() < 10 {
+            return None;
+        }
+        (cond, width, sw.default_dest(ctx), sw.default_dest_operands(ctx), cases)
+    };
+    cases.sort_by_key(|c| c.value.value().to_u64());
+    // Reject duplicate case values defensively.
+    if cases
+        .windows(2)
+        .any(|w| w[0].value.value().to_u64() == w[1].value.value().to_u64())
+    {
+        return None;
+    }
+    let min_all = cases.first()?.value.value().to_u64();
+    let max_all = cases.last()?.value.value().to_u64();
+    if max_all
+        .checked_sub(min_all)
+        .and_then(|d| d.checked_add(1))
+        .is_some_and(|n| n <= MAX_N)
+    {
+        return None;
+    }
+    // Split sorted cases wherever adjacent discriminants have a gap > 64.
+    let mut best: Option<(usize, usize)> = None;
+    let mut start = 0usize;
+    for i in 0..cases.len() {
+        let end = i + 1 == cases.len()
+            || cases[i + 1].value.value().to_u64() - cases[i].value.value().to_u64() > 64;
+        if end {
+            let len = i + 1 - start;
+            let c_min = cases[start].value.value().to_u64();
+            let c_max = cases[i].value.value().to_u64();
+            let span = c_max - c_min + 1;
+            if len >= 8
+                && len < cases.len()
+                && span <= MAX_N
+                && (len as u64) * 4 >= span
+                && best.is_none_or(|(bs, be)| len > be - bs)
+            {
+                best = Some((start, i + 1));
+            }
+            start = i + 1;
+        }
+    }
+    let (bs, be) = best?;
+    let c_min = cases[bs].value.value().to_u64();
+    let c_max = cases[be - 1].value.value().to_u64();
+    let span = c_max - c_min + 1;
+
+    let mut cluster: Vec<pliron_llvm::ops::SwitchCase> = Vec::with_capacity(be - bs);
+    let mut rest: Vec<pliron_llvm::ops::SwitchCase> = Vec::with_capacity(cases.len() - (be - bs));
+    for (idx, c) in cases.into_iter().enumerate() {
+        if idx >= bs && idx < be {
+            cluster.push(c);
+        } else {
+            rest.push(c);
+        }
+    }
+
+    let region = swb
+        .deref(ctx)
+        .get_parent_region()
+        .expect("lutcorr: block without region");
+    let sub_bb = BasicBlock::new(ctx, None, vec![]);
+    sub_bb.insert_at_back(region, ctx);
+    let sub_sw =
+        SwitchOp::new(ctx, cond, orig_ddest, orig_dopds.clone(), cluster).get_operation();
+    sub_sw.insert_at_back(sub_bb, ctx);
+    let Some(mut plan) = analyze(ctx, st, sub_bb, sub_sw) else {
+        Operation::erase(sub_sw, ctx);
+        BasicBlock::erase(sub_bb, ctx);
+        return None;
+    };
+    // The outer `cond_br` already proves `cond in [c_min, c_max]`, so on the
+    // select/hole-filled path `sub_sw` needs no duplicate range check or clamp.
+    if plan.default_else.is_none() {
+        plan.needs_check = false;
+    }
+
+    let rem_bb = BasicBlock::new(ctx, None, vec![]);
+    rem_bb.insert_at_back(region, ctx);
+    let rem_sw = SwitchOp::new(ctx, cond, orig_ddest, orig_dopds, rest).get_operation();
+    rem_sw.insert_at_back(rem_bb, ctx);
+
+    // Emit the range guard in `swb` ahead of the original switch.
+    let i64t: TypeHandle = IntegerType::get(ctx, 64, Signedness::Signless).into();
+    let x64 = if width < 64 {
+        let z = ZExtOp::new(ctx, cond, i64t).get_operation();
+        z.insert_before(ctx, swop);
+        z.deref(ctx).get_result(ctx, 0)
+    } else {
+        cond
+    };
+    let idx = if c_min == 0 {
+        x64
+    } else {
+        let minv = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(c_min as u128));
+        let sub = SubOp::new_with_overflow_flag(
+            ctx,
+            x64,
+            minv,
+            IntegerOverflowFlagsAttr::default(),
+        )
+        .get_operation();
+        sub.insert_before(ctx, swop);
+        sub.deref(ctx).get_result(ctx, 0)
+    };
+    let nm1 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits((span - 1) as u128));
+    let cmp = ICmpOp::new(ctx, ICmpPredicateAttr::ULE, idx, nm1).get_operation();
+    cmp.insert_before(ctx, swop);
+    let inrange = cmp.deref(ctx).get_result(ctx, 0);
+    let cb = CondBrOp::new(ctx, inrange, sub_bb, vec![], rem_bb, vec![]).get_operation();
+    cb.insert_before(ctx, swop);
+    Operation::erase(swop, ctx);
+
+    emit(ctx, st, fname, fop, sub_bb, sub_sw, &plan);
+    tracing::debug!(
+        target: "pliron::lutcorr",
+        %fname,
+        c_min,
+        c_max,
+        n = be - bs,
+        "split dense cluster from sparse switch"
+    );
+    Some((rem_bb, rem_sw))
+}
+
 fn fold_switches(ctx: &mut Context, st: &mut State) -> usize {
+    let allow_split = env_is("PLIRON_LUTCORR_SPLIT", "1");
+    fold_switches_inner(ctx, st, allow_split)
+}
+
+fn fold_switches_inner(ctx: &mut Context, st: &mut State, allow_split: bool) -> usize {
     let mut folded = 0usize;
     for fname in bodied(ctx, st) {
         let Some(fop) = st.funcs.get(&fname).map(|f| f.op) else {
@@ -1348,17 +1510,26 @@ fn fold_switches(ctx: &mut Context, st: &mut State) -> usize {
             continue;
         }
         let mut dirty = false;
-        for (b, t) in sws {
+        while let Some((b, t)) = sws.pop() {
             if !crate::bisect_in("lutcorr", &fname) {
                 continue;
             }
-            let Some(plan) = analyze(ctx, st, b, t) else {
+            if let Some(plan) = analyze(ctx, st, b, t) {
+                emit(ctx, st, &fname, fop, b, t, &plan);
+                folded += 1;
+                dirty = true;
+                tracing::debug!(target: "pliron::lutcorr", %fname, "switch folded to lutcorr");
                 continue;
-            };
-            emit(ctx, st, &fname, fop, b, t, &plan);
-            folded += 1;
-            dirty = true;
-            tracing::debug!(target: "pliron::lutcorr", %fname, "switch folded to lutcorr");
+            }
+            if allow_split {
+                if let Some((rem_bb, rem_sw)) =
+                    try_split_dense_cluster(ctx, st, &fname, fop, b, t)
+                {
+                    folded += 1;
+                    dirty = true;
+                    sws.push((rem_bb, rem_sw));
+                }
+            }
         }
         if dirty {
             let bs: Vec<Ptr<BasicBlock>> = crate::inline::blocks_iter(ctx, fop).collect();
@@ -1690,5 +1861,116 @@ mod tests {
         let out = module.deref(ctx).print(ctx, &pliron::printable::State::default()).to_string();
         assert!(!out.contains("llvm.switch"), "switch must be gone:\n{out}");
         assert!(out.contains("__pliron_lut"), "expected LUT global:\n{out}");
+    }
+
+    /// Sparse `i16` switch spanning > MAX_N with a dense core cluster splits
+    /// the dense range into a LUT behind a `cond_br` guard and keeps the sparse
+    /// vendor arms in the fallback switch.
+    #[test]
+    fn splits_sparse_i16_cluster() {
+        let mut cases = Vec::new();
+        let mut bbs = String::new();
+        for i in 0..10u64 {
+            cases.push(format!("              {{ <{i}: i16> : ^bb{i}() }}"));
+            let val = if i % 2 == 0 { 10 + i * 3 } else { 100 + i * 7 };
+            bbs.push_str(&format!(
+                "            ^bb{i}():\n            c{i} = llvm.constant <builtin.integer <{val}: i64>> : builtin.integer i64;\n            llvm.return c{i}\n"
+            ));
+        }
+        for (k, v) in [(0x1f20u64, 500u64), (0x4001u64, 600u64)] {
+            cases.push(format!("              {{ <{k}: i16> : ^sp{k}() }}"));
+            bbs.push_str(&format!(
+                "            ^sp{k}():\n            cs{k} = llvm.constant <builtin.integer <{v}: i64>> : builtin.integer i64;\n            llvm.return cs{k}\n"
+            ));
+        }
+        let cases = cases.join(",\n");
+        let input = format!(
+            r#"
+        builtin.module @m {{
+        ^block_0_0():
+          llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i16) variadic = false> [] {{
+          ^entry(x: builtin.integer i16):
+            llvm.switch x, ^default()
+            [
+{cases}
+            ]
+            ^default():
+            cd = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+            llvm.return cd
+{bbs}          }}
+        }}
+        "#
+        );
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let module = setup(ctx, st, &input);
+        assert_eq!(fold_switches_inner(ctx, st, false), 0);
+        assert_eq!(fold_switches_inner(ctx, st, true), 1);
+        let out = module.deref(ctx).print(ctx, &pliron::printable::State::default()).to_string();
+        assert!(out.contains("__pliron_lut"), "expected LUT global:\n{out}");
+        assert!(out.contains("llvm.switch"), "sparse vendor cases stay in fallback switch:\n{out}");
+        assert!(
+            out.contains("llvm.cond_br") || out.contains("llvm.condbr"),
+            "expected range guard:\n{out}"
+        );
+    }
+
+    /// Two folded switches in the same function must emit distinct LUT global
+    /// names instead of clobbering `st.globals` under `__pliron_lut.<fn>.1`.
+    #[test]
+    fn unique_lut_global_names_in_one_func() {
+        let mut cases1 = Vec::new();
+        let mut cases2 = Vec::new();
+        let mut bbs = String::new();
+        for i in 0..8u64 {
+            cases1.push(format!("              {{ <{i}: i16> : ^a{i}() }}"));
+            let va = if i % 2 == 0 { 10 + i * 3 } else { 100 + i * 7 };
+            bbs.push_str(&format!(
+                "            ^a{i}():\n            ca{i} = llvm.constant <builtin.integer <{va}: i64>> : builtin.integer i64;\n            llvm.return ca{i}\n"
+            ));
+            let k2 = 0x2000 + i;
+            cases2.push(format!("              {{ <{k2}: i16> : ^b{i}() }}"));
+            let vb = if i % 2 == 0 { 20 + i * 5 } else { 200 + i * 11 };
+            bbs.push_str(&format!(
+                "            ^b{i}():\n            cb{i} = llvm.constant <builtin.integer <{vb}: i64>> : builtin.integer i64;\n            llvm.return cb{i}\n"
+            ));
+        }
+        let all_cases = cases1.into_iter().chain(cases2).collect::<Vec<_>>().join(",\n");
+        let input = format!(
+            r#"
+        builtin.module @m {{
+        ^block_0_0():
+          llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i16) variadic = false> [] {{
+          ^entry(x: builtin.integer i16):
+            llvm.switch x, ^default()
+            [
+{all_cases}
+            ]
+            ^default():
+            cd = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+            llvm.return cd
+{bbs}          }}
+        }}
+        "#
+        );
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let module = setup(ctx, st, &input);
+        assert_eq!(fold_switches_inner(ctx, st, true), 2);
+        let mut n_globals = 0usize;
+        for b in blocks(ctx, module) {
+            for o in ops(ctx, b) {
+                if Operation::is_op::<GlobalOp>(o, ctx) {
+                    n_globals += 1;
+                }
+            }
+        }
+        assert_eq!(n_globals, 2, "expected 2 emitted LUT globals");
+        assert_eq!(
+            st.globals.len(),
+            n_globals,
+            "LUT global names collided in st.globals: {:?}",
+            st.globals.keys().collect::<Vec<_>>()
+        );
     }
 }

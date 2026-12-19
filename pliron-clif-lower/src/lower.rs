@@ -1099,6 +1099,33 @@ fn cgu_steal() -> bool {
         && CGU_STEAL.with(|c| c.borrow().as_ref().cloned().is_some_and(|f| f()))
 }
 
+thread_local! {
+    /// Reusable per-thread `cranelift_codegen::Context` shared between
+    /// `steal_fnjob` and `Pending::Pool`'s drain loop, so each CGU thread
+    /// retains one high-water `Context` instead of two. Swapped out while in
+    /// use so a re-entrant `cgu_steal()` drain never double-borrows (a nested
+    /// call uses a temporary `Context` that drops on return).
+    static TLS_CLCTX: std::cell::RefCell<Option<cranelift_codegen::Context>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_tls_clctx<R>(f: impl FnOnce(&mut cranelift_codegen::Context) -> R) -> R {
+    let mut ctx = TLS_CLCTX
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_else(cranelift_codegen::Context::new);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut ctx)));
+    TLS_CLCTX.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(ctx);
+        }
+    });
+    match r {
+        Ok(v) => v,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
 /// Pop and run one queued phase-(B) job on the calling thread — the
 /// same work-while-you-wait the drain loop does, exported so threads
 /// parked in `cgupool::run_until` lend their core to the shared queue
@@ -1108,15 +1135,9 @@ pub fn steal_fnjob() -> bool {
     let Some(GMsg { i, mut j, done }) = fn_pool_pop(fn_pool()) else {
         return false;
     };
-    // `run_job` never reaches back into this function, so the borrow is
-    // never re-entered.
-    thread_local! {
-        static STEAL_CTX: std::cell::RefCell<cranelift_codegen::Context> =
-            std::cell::RefCell::new(cranelift_codegen::Context::new());
-    }
     let sh = j.sh.clone();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        STEAL_CTX.with(|c| run_job(&mut j, &mut c.borrow_mut(), &sh));
+        with_tls_clctx(|c| run_job(&mut j, c, &sh));
         j
     }));
     let _ = done.send((i, r));
@@ -2036,7 +2057,6 @@ fn finish_jobs(
                 std::collections::BTreeMap::new();
             let mut out: Vec<FnJob> = Vec::with_capacity(sent.len());
             let mut next = 0usize;
-            let mut wcl = cranelift_codegen::Context::new();
             let mut got = 0usize;
             while got < sent.len() {
                 // Take a finished result if one's waiting…
@@ -2057,7 +2077,7 @@ fn finish_jobs(
                     Some(GMsg { i, mut j, done: d }) => {
                         let sh = j.sh.clone();
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run_job(&mut j, &mut wcl, &sh);
+                            with_tls_clctx(|wcl| run_job(&mut j, wcl, &sh));
                             j
                         }));
                         let _ = d.send((i, r));
