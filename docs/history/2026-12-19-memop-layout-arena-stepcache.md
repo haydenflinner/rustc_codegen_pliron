@@ -51,6 +51,27 @@ Branch: `haydenflinner/big-ideas-investigation` (`3dfd040a` memop E2E, `220935be
   - **`rust-json`**: `57,348,658 → 57,348,466` (**`−192` / `0.00%`**, 21 sites hinted).
 - **Exact fix needed to combine with `PLIRON_PGO_INLINE=1`**: run `load_memop` on a pre-`PGO_HOT` plain-inline pass (or carry origin keys `(callee_sh, local_idx)` across `inline::run`) with default `MIN_PCT=80`. (Also update `pliron-prof dump` to print `mm` entries even when `fp_post != fp_pre`.)
 
+### Aligned post-inline `PLIRON_PGO_MEMOP=1` + accidental blockbuster (`a44431f4`)
+- Cherry-picked `2cf7c389` (stepcache soundness fixes) onto `origin/main` as **`bd2c4bec`**.
+- Implemented `st.pgo_inline_suppress`: run plain `inline`/`inline2` without PGO thresholds first, run `pgo::load_memop` (default `MIN_PCT=80`), then re-run `inline`/`inline2` with full PGO thresholds (`inline.rs` propagates `st.memop_hints` onto cloned intrinsics). Updated `pliron-prof dump` to print post-inline `memop-only` entries (`35` active lines on `pulldown-cmark`, `31` on `rust-html-rewriter`).
+- Profile-honesty check: if a pre-`PGO_HOT` callee `F` has divergent caller sizes, its aggregated profile fails `MIN_PCT=80` and abstains; if dominant (`>= 80%`), clones carry the guarded `if n == hot_sz` fast path safely to every caller.
+- **7-app `callgrind` exact `Ir` (`big-vps`, x86-64, default `PLIRON_PGO_INLINE=1`, all 21 runs `ok=True`)**, separating plain-before-PGO inline order (`nohint`, `MIN_COUNT=999999999`) from pure memop specialization (`memop/nohint`):
+
+| App | `pgo` | `nohint` (`nohint/pgo`) | `memop` (`MIN_PCT=80`) | `memop/nohint` (pure) | `memop/pgo` (total) |
+|---|---:|---:|---:|---:|---:|
+| `pulldown-cmark` | 52.05M | 50.61M (`0.9722`, `−1.45M`) | **50.25M** | **`0.9930` (`−356.7k`)** | **`0.9654` (`−1.80M`)** |
+| `rust-html-rewriter` | 60.28M | 59.12M (`0.9808`, `−1.16M`) | **59.07M** | **`0.9990` (`−58.4k`)** | **`0.9798` (`−1.22M`)** |
+| `blake3-scalar` | 8.19M | 8.19M (`1.0000`, `−0.3k`) | 8.19M | `1.0003` (`+2.6k`) | `1.0003` (`+2.3k`) |
+| `blind-sig` | 39.13M | 39.09M (`0.9991`, `−33.5k`) | **39.04M** | **`0.9987` (`−52.8k`)** | **`0.9978` (`−86.3k`)** |
+| `regex` | 50.03M | 47.74M (`0.9541`, `−2.29M`) | **47.74M** | `1.0000` (`−1.5k`) | **`0.9541` (`−2.30M`)** |
+| `rust-compression` | 41.69M | 40.98M (`0.9829`, `−712.5k`) | **40.98M** | `1.0000` (`−0.1k`) | **`0.9829` (`−712.6k`)** |
+| `rust-json` | 57.07M | 54.62M (`0.9571`, `−2.45M`) | **54.62M** | `1.0000` (`+0.3k`) | **`0.9571` (`−2.45M`)** |
+| **Geomean (7)** | — | **`0.9779` (`−2.21%`)** | — | **`0.9987` (`−0.13%`)** | **`0.9766` (`−2.34%`)** |
+
+- **Two independent, landable findings**:
+  1. **Two-phase plain-before-PGO inlining (`nohint/pgo = 0.9779`, `−2.21%` geomean, 0 regressions)** — the `nohint` control caught that running plain `inline`/`inline2` *before* `PLIRON_PGO_COLDSITE` / `PLIRON_PGO_HOT` recovers `regex −4.59%`, `rust-json −4.29%`, `pulldown-cmark −2.78%`, `rust-html-rewriter −1.92%`, `rust-compression −1.71%` (over a quarter of the entire `8.1`-pt x86-64 PGO instruction gap vs `llvm-pgo`). Split this out as its own knob/commit for `main`.
+  2. **Pure `PLIRON_PGO_MEMOP=1` (`memop/nohint = 0.9987`, `−0.13%` geomean)** — clean, honest win on top (`pulldown-cmark −356.7k`, `rust-html-rewriter −58.4k`, `blind-sig −52.8k`, zero meaningful regressions). Combined `memop/pgo = 0.9766` (`−2.34%` geomean).
+
 ## 2. PGO block-placement audit
 
 - **Gap**: On the 7 apps above (`callgrind` exact `Ir`), `pliron-pgo/pliron = 0.9953` vs `llvm-pgo/llvm = 0.9139` (**8.1 pts** exact instructions; `rust-json` `18.2` pts, `rust-html-rewriter` `12.5` pts, `regex` `11.6` pts, `rust-compression` `11.4` pts).
