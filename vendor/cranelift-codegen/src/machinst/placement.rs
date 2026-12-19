@@ -629,6 +629,18 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
     Some(Freq { n, preds, rpo, rpo_idx, loops, asc, innermost, in_loop, prob, freq })
 }
 
+/// PLIRON (`PLIRON_PLACE_MERGE`, default `5`, `=0` off): multi-exit merge
+/// deferral and hottest-arm fallthrough swap mode.
+fn place_merge_mode() -> u8 {
+    static MERGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MERGE.get_or_init(|| {
+        std::env::var("PLIRON_PLACE_MERGE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5)
+    })
+}
+
 /// `succs[b]` lists b's successors (with repeats for `br_table`); `cold[b]`
 /// marks blocks that are emitted last anyway. Returns the emission order
 /// of the non-cold blocks, entry first, or `None` to keep the old order.
@@ -796,7 +808,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                 let w = edge_w(tail, k);
                 // A hotter unplaced predecessor should get `s` as its
                 // fallthrough instead (MachineBlockPlacement's rule).
-                // PLIRON (`PLIRON_PLACE_MERGE=1..5`, opt-in): also defer a
+                // PLIRON (`PLIRON_PLACE_MERGE`, default `5`, `=0` off): also defer a
                 // merge block `s` when its other unplaced non-back-edge
                 // predecessors outweigh `tail -> s` (`=1|4`: `>`, `=2|3`: `>=`,
                 // `=5`: `>` or any peer >= 0.25 * w), so switch/multi-exit arms
@@ -804,13 +816,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                 // stranded after `s` with long backward jumps. `=3|4|5` also
                 // swap the hottest single-succ arm in a contiguous run right
                 // before `s`.
-                static MERGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-                let merge_mode = *MERGE.get_or_init(|| {
-                    std::env::var("PLIRON_PLACE_MERGE")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0)
-                });
+                let merge_mode = place_merge_mode();
                 let mut better_pred = false;
                 let mut unplaced_sum = 0.0f64;
                 let mut unplaced_max = 0.0f64;
@@ -1030,12 +1036,12 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
     if order.first() != Some(&entry) {
         return None;
     }
-    // PLIRON (`PLIRON_PLACE_MERGE=3|4`, opt-in): when a contiguous run of
-    // single-successor blocks all jump to the immediately following merge
-    // block `s`, put the hottest one last so it gets the fallthrough slot
-    // (safe to swap with the last block when neither is fallen into).
-    static MERGE3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *MERGE3.get_or_init(|| matches!(std::env::var("PLIRON_PLACE_MERGE").as_deref(), Ok("3") | Ok("4") | Ok("5"))) {
+    // PLIRON (`PLIRON_PLACE_MERGE=3|4|5`, default `5`, `=0` off): when a
+    // contiguous run of single-successor blocks all jump to the immediately
+    // following merge block `s`, put the hottest one last so it gets the
+    // fallthrough slot (safe to swap with the last block when neither is
+    // fallen into).
+    if matches!(place_merge_mode(), 3 | 4 | 5) {
         let jumps_only_to = |b: usize, s: usize| -> bool {
             !empty[b] && !cold[b] && !heads[b] && succs[b].len() == 1 && res[succs[b][0]] == s
         };

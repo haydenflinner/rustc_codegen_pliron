@@ -50,16 +50,22 @@ fn asymmetric_diamond() -> (Vec<Vec<usize>>, Vec<bool>, Vec<bool>, Vec<Vec<bool>
 
 const CHILD: &str = "place_merge_child_hidden";
 
-fn run_child(mode: &str) -> String {
+fn run_child(mode: Option<&str>) -> String {
     let exe = std::env::current_exe().unwrap();
-    let out = Command::new(exe)
-        .args(["--ignored", "--exact", CHILD, "--nocapture"])
-        .env("PLIRON_PLACE_MERGE", mode)
-        .output()
-        .expect("spawn child test");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--ignored", "--exact", CHILD, "--nocapture"]);
+    match mode {
+        Some(m) => {
+            cmd.env("PLIRON_PLACE_MERGE", m);
+        }
+        None => {
+            cmd.env_remove("PLIRON_PLACE_MERGE");
+        }
+    }
+    let out = cmd.output().expect("spawn child test");
     assert!(
         out.status.success(),
-        "child failed for mode={mode}:\nstdout={}\nstderr={}",
+        "child failed for mode={mode:?}:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -93,7 +99,7 @@ fn parse_vec(out: &str, key: &str) -> Vec<usize> {
 #[test]
 fn place_merge_defers_multi_exit_and_preserves_hot_diamond() {
     // Baseline (off): strands at least one arm after merge 8.
-    let off = run_child("0");
+    let off = run_child(Some("0"));
     let ord0 = parse_vec(&off, "MULTI=");
     let pos0 = |b: usize| ord0.iter().position(|&x| x == b).unwrap();
     assert!(
@@ -101,11 +107,11 @@ fn place_merge_defers_multi_exit_and_preserves_hot_diamond() {
         "expected PLIRON_PLACE_MERGE=0 to strand an arm after b8: {ord0:?}"
     );
 
-    // Enabled (5): all arms precede merge 8, hottest in the contiguous run
+    // Default (5): all arms precede merge 8, hottest in the contiguous run
     // immediately before b8 (b6 or b7 at freq 0.25, not b5 at 0.125) gets the
     // fallthrough slot, and an 89/11 asymmetric diamond still keeps hot b1
     // falling through into merge b3.
-    let on = run_child("5");
+    let on = run_child(None);
     let ord5 = parse_vec(&on, "MULTI=");
     let pos5 = |b: usize| ord5.iter().position(|&x| x == b).unwrap();
     let p_merge = pos5(8);
