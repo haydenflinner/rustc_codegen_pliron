@@ -8077,6 +8077,10 @@ pub struct VCodeConstants {
     pool_uses: HashMap<Constant, VCodeConstant>,
     well_known_uses: HashMap<*const [u8], VCodeConstant>,
     u64s: HashMap<[u8; 8], VCodeConstant>,
+    /// PLIRON (`PLIRON_VCONST_DEDUP=1`, opt-in): deduplicate
+    /// `VCodeConstantData::Generated` entries by byte content so repeated
+    /// `vconst`/`emit_u128_*_const` literals share one constant-pool slot.
+    generated_uses: HashMap<ConstantData, VCodeConstant>,
 }
 impl VCodeConstants {
     /// Initialize the structure with the expected number of constants.
@@ -8086,6 +8090,7 @@ impl VCodeConstants {
             pool_uses: HashMap::with_capacity(expected_num_constants),
             well_known_uses: HashMap::new(),
             u64s: HashMap::new(),
+            generated_uses: HashMap::new(),
         }
     }
 
@@ -8095,7 +8100,12 @@ impl VCodeConstants {
     /// [VCodeConstantData::Generated].
     pub fn insert(&mut self, data: VCodeConstantData) -> VCodeConstant {
         match data {
-            VCodeConstantData::Generated(_) => self.constants.push(data),
+            VCodeConstantData::Generated(_) => {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let dedup =
+                    *ON.get_or_init(|| std::env::var("PLIRON_VCONST_DEDUP").as_deref() == Ok("1"));
+                self.insert_generated(data, dedup)
+            }
             VCodeConstantData::Pool(constant, _) => match self.pool_uses.get(&constant) {
                 None => {
                     let vcode_constant = self.constants.push(data);
@@ -8123,6 +8133,21 @@ impl VCodeConstants {
                 Entry::Occupied(o) => *o.get(),
             },
         }
+    }
+
+    fn insert_generated(&mut self, data: VCodeConstantData, dedup: bool) -> VCodeConstant {
+        if dedup {
+            if let VCodeConstantData::Generated(ref d) = data {
+                if let Some(&c) = self.generated_uses.get(d) {
+                    return c;
+                }
+                let key = d.clone();
+                let c = self.constants.push(data);
+                self.generated_uses.insert(key, c);
+                return c;
+            }
+        }
+        self.constants.push(data)
     }
 
     /// Return the number of constants inserted.

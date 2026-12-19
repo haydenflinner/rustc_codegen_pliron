@@ -4882,3 +4882,19 @@ regressions — `syn -8,000 B (-1.07%)` (`add x16, sp` `1,579 -> 556`,
 `kernels`/`gimli +0 B`. Verified by `crates.py --only
 aho-corasick,regex-syntax,regex-automata` (`252/0`, `195/0`, `723/0`, 0
 pliron-only) and `pliron-clif-opt/tests/x16_maxframe.rs`.
+
+---
+
+`PLIRON_VCONST_DEDUP` (2026-12-19; opt-in `=1`, then default on `=0` off;
+all targets). `VCodeConstants::insert` (`machinst/vcode.rs`) deduplicated
+`Pool`, `WellKnown`, and `U64` constants but pushed every
+`VCodeConstantData::Generated` unconditionally (`vconst_from_immediate`,
+`emit_u128_*_const`, x64 wide-vector masks). In `regex-automata`,
+`PikeVM::search_imp` and `PikeVM::which_overlapping` each emitted 16
+identical copies of the same 64-byte `ByteSet` literal inline in `__text`
+(`2,640 B` -> `672 B` `<unknown>` bytes with dedup on). Adding
+`generated_uses: HashMap<ConstantData, VCodeConstant>` keeps inserts O(1)
+amortized and saves `-5,216 B` across the 5 non-stub native AArch64
+`ctime-v2` crates (`-C codegen-units=1`, debug dylib, 0 regressions):
+`regex-automata -2,848 B`, `syn -1,856 B`, `regex-syntax -512 B`,
+`kernels`/`gimli +0 B`.
