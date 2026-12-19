@@ -140,6 +140,16 @@ Round 15 (`history/2026-12-19-round15-ra-spills-worker-mem-lutcorr-split.md`):
 - **Per-worker MEM composition + `TLS_CLCTX`** (`024ff506`): `vmmap` shows `523.0M` dirty heap (`97.7%`),
   thread stacks only `3.8M` across 21 threads; `stepcache`/`pipecache`/`xcgu_share`/`CGU_INFLIGHT` ~0;
   unified duplicate `STEAL_CTX` + `Pending::Pool` `Context` per CGU thread (`with_tls_clctx`).
+Round 16 (`history/2026-12-19-round16-cmp-v2-clctx-fnpool4-inline-pressure.md`, zero code edits):
+- **`CMP 97` (`v2`) attributed**: `regex-automata` (`1.29–1.32x`) and `syn` (`1.04–1.08x`) have identical
+  CLIF+compile sums (`10.28s`), but `regex-automata` has a skewed straggler (`cgu.01 1,704ms` vs `syn 1,012ms`);
+  `*pipeline*` is `5.4x` `*compile*` across all crates (`jumpthread 741–884ms`, `regalloc 809–847ms`);
+  `gimli` `vrp+vrp_late` is `125.6/421ms` (`48–51%` of `cgu.2/3`).
+- **`Context` reset (`reset1`/`b500`) & `FNPOOL_CAP=4` rejected** (interleaved med-of-5): `reset1` saves
+  only `0–14.9M` (worker RSS is active concurrent compile working sets, not persistent high-water);
+  `cap4` overlaps `base` RSS (`-6.8..+8.1M`) at `+0.5..+3.2%` time.
+- **`INLINE_CALLER_MAX` stopped**: `cmax4000` (`regex-automata -17.9 KB`) touches only `small_sort_network::<u64>`
+  in `kernels` (`-176 B`), causing `sortw +2.866%` insns/op and `+2.68%` cycles/op (`REAL loss`).
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
