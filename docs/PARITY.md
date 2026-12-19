@@ -995,6 +995,25 @@ in the scoreboard and in the linked history files.
   `blocks` (`42M` `syn`, inline `AttributeDict`), remaining `ops`
   (`114M` `syn`, 42% dead high-water slots), `op_links` (`25M` `syn`),
   and `LTO_IR` residual (`+5.2M` `regex-syntax`, `+10.9M` `syn`).
+  Round 8 (`history/2026-12-19-block-attrs-and-mem-floor.md`) boxed
+  `BasicBlock::attributes` (`f2e4b1fb`, `Option<Box<AttributeDict>>`,
+  `48 -> 8 B/slot`, `pliron-ir-opt` `163/163` ok): `syn` `blocks
+  42 -> 30 MB` (`-28.6%`, `fp 579.0 -> 546.6 MiB`), `regex-syntax`
+  `blocks 7 -> 3 MB` (`-57.1%`, RSS `389.2 -> 382.5 MiB`). Stacked
+  `ctime.py --runs 3` on `f2e4b1fb`: **MEM 1.220x (86)** (`kernels`
+  `1.255x`, `kernels-wasm` `1.252x`, `regex-syntax` **`1.323x`**,
+  `regex-wasm` **`1.221x`**, `syn` **`1.066x`**), **CMP 0.959 (103)**,
+  byte-identical on all 5 inputs — up **+10 pts** from Round 1's `76`.
+  Dead-slot / layout attribution puts us near the structural MEM floor:
+  the 42% dead `ops` slots on `syn` are `earlydead-free` (`~170k`) plus
+  `inline`/`sroa` churn (`~164k`, recycled in `SlotMap`); `UseSlot` and
+  `NodeLinks` are already `24 B` exact; `PLIRON_INLINE_CLEAN=1` saves
+  `8–10 MiB` but grows `.text` on 4/5 inputs (`kernels +1,424 B`,
+  `regex-wasm +4,874 B`, stays off). On `regex-syntax`, ALL 16 CGUs'
+  `ctxmem` combined sum to only `55 MB` (`ops=35M`, `use_links=14M`,
+  `blocks=3M`, `op_links=3M`), so the residual `~94 MiB` vs LLVM is
+  parallel `Context` inventory + Cranelift/regalloc2 working set +
+  `inline` + `LTO_IR`, not one bloated struct.
 
 ### Code size
 
