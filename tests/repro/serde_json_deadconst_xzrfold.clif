@@ -1,0 +1,574 @@
+; Standalone CLIF repro (final post-pipeline CLIF) for serde_json-1.0.154
+; tests/test.rs::test_effectively_string_keys SIGSEGV on aarch64-apple-darwin.
+;
+; Originating function:
+;   <BTreeMap<Wrapper, i32> as Deserialize>::deserialize::<serde_json::Value>
+; Fault: block21 -> block40 drops `mov x0, sp` (v1981 = stack_addr.i64 ss4),
+; leaving stale `x0 = 1` from block19 (`const0`), passed as `sret` in x8 to
+; IntoIter<String, Value>::next -> str q21, [x8] SIGSEGV at far=0x1.
+;
+; Passing switches (each independently fixes rc -11 -> 0):
+;   PLIRON_REMAT=0 | PLIRON_REMAT_STORE=0 | PLIRON_DEADCONST=0 | PLIRON_XZRFOLD=0
+; Still crashing: PLIRON_OPT=0, PLIRON_X16_BASECACHE=0, PLIRON_X17=0,
+;   PLIRON_RA2_POSTOPT=0, PLIRON_RA2_REGION=0, PLIRON_RA2_SPILLHOIST=0,
+;   PLIRON_RELOADCSE=0, PLIRON_SPILLCSE=0, PLIRON_RELOADCSE_ANY=0,
+;   PLIRON_REMATW=0, PLIRON_REMAT_SADDR=0, PLIRON_PLACEFIX=0, PLIRON_VCONST_DEDUP=0,
+;   PLIRON_MCP=0
+; Introducing commits (all longstanding): 3577fbd8 (xzrfold), 9589c9f7 (dead_slots), d87a7bdd (deadconst).
+; NOT wired into gate.py/test.sh so main stays green.
+
+function u0:0(i64 sret, i64) apple_aarch64 {
+    ss0 = explicit_slot 0, align = 8
+    ss1 = explicit_slot 0
+    ss2 = explicit_slot 0, align = 8
+    ss3 = explicit_slot 0, align = 8
+    ss4 = explicit_slot 64, align = 8
+    ss5 = explicit_slot 0, align = 8
+    ss6 = explicit_slot 0, align = 8
+    ss7 = explicit_slot 0, align = 8
+    ss8 = explicit_slot 0, align = 8
+    ss9 = explicit_slot 104, align = 8
+    ss10 = explicit_slot 0, align = 8
+    ss11 = explicit_slot 0, align = 8
+    ss12 = explicit_slot 0, align = 8
+    ss13 = explicit_slot 0, align = 8
+    ss14 = explicit_slot 32, align = 8
+    ss15 = explicit_slot 0, align = 8
+    ss16 = explicit_slot 24, align = 8
+    ss17 = explicit_slot 0, align = 8
+    ss18 = explicit_slot 0, align = 4
+    ss19 = explicit_slot 24, align = 8
+    ss20 = explicit_slot 0, align = 8
+    ss21 = explicit_slot 0, align = 4
+    ss22 = explicit_slot 24, align = 8
+    ss23 = explicit_slot 0, align = 8
+    ss24 = explicit_slot 0, align = 8
+    ss25 = explicit_slot 24, align = 8
+    ss26 = explicit_slot 0, align = 8
+    ss27 = explicit_slot 24, align = 8
+    ss28 = explicit_slot 0, align = 8
+    ss29 = explicit_slot 0, align = 8
+    ss30 = explicit_slot 0, align = 8
+    ss31 = explicit_slot 0, align = 8
+    ss32 = explicit_slot 0, align = 8
+    ss33 = explicit_slot 0, align = 8
+    ss34 = explicit_slot 0, align = 8
+    ss35 = explicit_slot 0, align = 8
+    ss36 = explicit_slot 0, align = 8
+    ss37 = explicit_slot 0, align = 8
+    ss38 = explicit_slot 32, align = 8
+    ss39 = explicit_slot 0, align = 8
+    ss40 = explicit_slot 0, align = 8
+    ss41 = explicit_slot 0, align = 8
+    ss42 = explicit_slot 0, align = 8
+    ss43 = explicit_slot 0
+    ss44 = explicit_slot 0
+    ss45 = explicit_slot 0
+    ss46 = explicit_slot 0
+    gv0 = symbol colocated userextname0
+    gv1 = symbol colocated userextname2
+    gv2 = symbol colocated userextname8
+    gv3 = symbol colocated userextname10
+    gv4 = symbol colocated userextname17
+    gv5 = symbol colocated userextname18
+    sig0 = (i64, i64, i64) -> i64 apple_aarch64
+    sig1 = (i64 sret, i64) apple_aarch64
+    sig2 = (i64) apple_aarch64
+    sig3 = (i64 sret, i64, i64) apple_aarch64
+    sig4 = (i64) tail
+    sig5 = (i64) apple_aarch64
+    sig6 = (i64, i64) -> i64 apple_aarch64
+    sig7 = (i64, i64, i64) -> i64 apple_aarch64
+    sig8 = (i64, i64, i64) -> i64 apple_aarch64
+    sig9 = (i64) tail
+    sig10 = () apple_aarch64
+    sig11 = (i64, i64, i32) -> i32, i32 apple_aarch64
+    sig12 = (i64) apple_aarch64
+    sig13 = (i64, i64, i64) -> i64 apple_aarch64
+    sig14 = (i64) apple_aarch64
+    fn0 = colocated u0:212 sig0
+    fn1 = colocated u0:222 sig1
+    fn2 = colocated u0:31 sig2
+    fn3 = colocated u0:55 sig3
+    fn4 = colocated u0:32 sig4
+    fn5 = colocated u0:188 sig5
+    fn6 = colocated u0:205 sig6
+    fn7 = colocated u0:228 sig7
+    fn8 = colocated u0:207 sig8
+    fn9 = colocated u0:20 sig9
+    fn10 = colocated u0:186 sig10
+    fn11 = colocated u0:113 sig11
+    fn12 = colocated u0:25 sig12
+    fn13 = colocated u0:209 sig13
+    fn14 = colocated u0:34 sig14
+    const0 = 0x00000000000000000000000000000001
+    const1 = 0x00000000000000000000000000000000
+
+                                block0(v0: i64, v1: i64):
+                                    v1966 = load.i8 notrap v1
+                                    v1956 = iconst.i8 5
+                                    v2052 -> v1956
+                                    v2054 -> v1956
+                                    v12 = icmp eq v1966, v1956  ; v1956 = 5
+                                    brif v12, block3, block5
+
+                                block5 cold:
+                                    v7 = stack_addr.i64 ss27
+                                    v13 = symbol_value.i64 gv0
+                                    try_call fn0(v1, v7, v13), sig0, block188(ret0), [ tag0: block189(exn0) ]
+
+                                block189(v14: i64) cold:
+                                    jump block7(v14)
+
+                                block188(v15: i64):
+                                    store notrap v15, v0+8
+                                    v1953 = iconst.i64 1
+                                    store notrap v1953, v0  ; v1953 = 1
+                                    jump block9
+
+                                block3:
+                                    v49 = load.i64 notrap v1+24
+                                    v50 = load.i64 notrap v1+8
+                                    v53 = load.i64 notrap v1+16
+                                    v1308 = iconst.i64 0
+                                    v1977 -> v1308
+                                    v1980 -> v1308
+                                    v1998 -> v1308
+                                    v2015 -> v1308
+                                    v2028 -> v1308
+                                    v2044 -> v1308
+                                    v2048 -> v1308
+                                    v2051 -> v1308
+                                    v62 = icmp eq v50, v1308  ; v1308 = 0
+                                    brif v62, block20, block19
+
+                                block20:
+                                    v24 = stack_addr.i64 ss4
+                                    v75 = load.i64 notrap v24+24
+                                    v1978 = stack_addr.i64 ss9
+                                    store.i64 notrap v1977, v1978  ; v1977 = 0
+                                    v1805 = load.i64x2 notrap v24+8
+                                    store notrap v1805, v1978+8
+                                    store notrap v75, v1978+24
+                                    store.i64 notrap v1977, v1978+32  ; v1977 = 0
+                                    store notrap v1805, v1978+40
+                                    store notrap v75, v1978+56
+                                    store.i64 notrap v1977, v1978+64  ; v1977 = 0
+                                    jump block21
+
+                                block19:
+                                    v1799 = vconst.i64x2 const0
+                                    v29 = stack_addr.i64 ss9
+                                    store notrap v1799, v29  ; v1799 = const0
+                                    store.i64 notrap v50, v29+16
+                                    store.i64 notrap v53, v29+24
+                                    store notrap v1799, v29+32  ; v1799 = const0
+                                    store.i64 notrap v50, v29+48
+                                    store.i64 notrap v53, v29+56
+                                    store.i64 notrap v49, v29+64
+                                    jump block21
+
+                                block21:
+                                    v1975 = vconst.i64x2 const1
+                                    v1979 = stack_addr.i64 ss27
+                                    store notrap v1975, v1979  ; v1975 = const1
+                                    store.i64 notrap v1980, v1979+16  ; v1980 = 0
+                                    v139 = iconst.i8 -1
+                                    v1986 -> v139
+                                    v1994 -> v139
+                                    v2014 -> v139
+                                    v2027 -> v139
+                                    v2032 -> v139
+                                    v1314 = iconst.i32 0
+                                    v2003 -> v1314
+                                    v2006 -> v1314
+                                    v2016 -> v1314
+                                    v2026 -> v1314
+                                    v2035 -> v1314
+                                    v2038 -> v1314
+                                    v1298 = iconst.i16 0
+                                    v2017 -> v1298
+                                    v2029 -> v1298
+                                    v1303 = iconst.i8 0
+                                    v2018 -> v1303
+                                    v2030 -> v1303
+                                    v1981 = stack_addr.i64 ss4
+                                    v1982 = stack_addr.i64 ss9
+                                    v236 = iconst.i64 72
+                                    v1708 = symbol_value.i64 gv3
+                                    v415 = symbol_value.i64 gv2
+                                    v2033 = iconst.i64 -1
+                                    v1983 -> v2033
+                                    v1991 -> v2033
+                                    v2041 -> v2033
+                                    v1957 = iconst.i8 2
+                                    v2004 -> v1957
+                                    v2010 -> v1957
+                                    v2020 -> v1957
+                                    v1871 = iconst.i64 0x7fff_ffff
+                                    v2024 = iconst.i64 -2
+                                    v1879 -> v2024
+                                    v2037 -> v2024
+                                    v2039 -> v2024
+                                    v1901 = iconst.i64 0x8000_0000
+                                    v1707 = iconst.i8 1
+                                    v2047 -> v1707
+                                    v2008 = iconst.i32 1
+                                    v1889 -> v2008
+                                    v2002 -> v2008
+                                    v2005 -> v2008
+                                    v1822 = iconst.i64 16
+                                    v1878 = iconst.i8 3
+                                    v1902 = iconst.i64 -2147483648
+                                    v1988 = iadd v1982, v236  ; v236 = 72
+                                    v2000 = iconst.i64 1
+                                    v2046 -> v2000
+                                    v2050 -> v2000
+                                    jump block40(v1980, v1980, v139, v1980, v1980, v1980, v1314, v1298, v1303, v1980, v1980, v1980, v1314, v1298, v1303, v1980, v1314)  ; v1980 = 0, v1980 = 0, v139 = -1, v1980 = 0, v1980 = 0, v1980 = 0, v1314 = 0, v1298 = 0, v1303 = 0, v1980 = 0, v1980 = 0, v1980 = 0, v1314 = 0, v1298 = 0, v1303 = 0, v1980 = 0, v1314 = 0
+
+                                block40(v1224: i64, v1229: i64, v1238: i8, v1240: i64, v1245: i64, v1250: i64, v1255: i32, v1260: i16, v1265: i8, v1275: i64, v1280: i64, v1285: i64, v1290: i32, v1295: i16, v1300: i8, v1305: i64, v1311: i32):
+                                    try_call fn1(v1981, v1982), sig1, block190, [ tag0: block43(exn0, v1238, v1240, v1245, v1250, v1255, v1260, v1265) ]
+
+                                block190:
+                                    v206 = load.i64 notrap v1981
+                                    v1984 = icmp eq v206, v1983  ; v1983 = -1
+                                    brif v1984, block85(v1983, v1224, v1229, v1238, v1240, v1245, v1250, v1255, v1260, v1265), block82  ; v1983 = -1
+
+                                block82:
+                                    v218 = load.i64 notrap v1981+8
+                                    v219 = load.i64 notrap v1981+16
+                                    v1802 = load.i64x2 notrap v1981+24
+                                    v1985 = stack_addr.i64 ss38
+                                    store notrap v1802, v1985
+                                    v1803 = load.i64x2 notrap v1981+40
+                                    store notrap v1803, v1985+16
+                                    v1987 = icmp.i8 eq v1238, v1986  ; v1986 = -1
+                                    brif v1987, block104, block105
+
+                                block105:
+                                    store.i8 notrap v1238, v1982+72
+                                    store.i64 notrap v1240, v1982+73
+                                    store.i64 notrap v1245, v1982+81
+                                    store.i64 notrap v1250, v1982+89
+                                    store.i32 notrap v1255, v1982+97
+                                    store.i16 notrap v1260, v1982+101
+                                    store.i8 notrap v1265, v1982+103
+                                    try_call fn2(v1988), sig2, block104, [ tag0: block193(exn0) ]
+
+                                block193(v259: i64) cold:
+                                    v1579 = load.i8 notrap v1981+24
+                                    v1863 = load.i64 notrap v1981+25
+                                    v1989 = stack_addr.i64 ss38
+                                    v268 = load.i64 notrap v1989+9
+                                    v1864 = load.i64 notrap v1981+41
+                                    v1580 = load.i32 notrap v1981+49
+                                    v1581 = load.i16 notrap v1981+53
+                                    v1582 = load.i8 notrap v1981+55
+                                    v188 = stack_addr.i64 ss25
+                                    store.i64 notrap v206, v188
+                                    store.i64 notrap v218, v188+8
+                                    store.i64 notrap v219, v188+16
+                                    call fn4(v188)
+                                    try_call fn5(v259), sig5, block196, [ tag0: block43(exn0, v1579, v1863, v268, v1864, v1580, v1581, v1582) ]
+
+                                block104:
+                                    v1575 = load.i8 notrap v1981+24
+                                    v1861 = load.i64 notrap v1981+25
+                                    v1990 = stack_addr.i64 ss38
+                                    v287 = load.i64 notrap v1990+9
+                                    v1862 = load.i64 notrap v1981+41
+                                    v1576 = load.i32 notrap v1981+49
+                                    v1577 = load.i16 notrap v1981+53
+                                    v1578 = load.i8 notrap v1981+55
+                                    jump block85(v206, v218, v219, v1575, v1861, v287, v1862, v1576, v1577, v1578)
+
+                                block196:
+                                    trap user250
+
+                                block85(v795: i64, v796: i64, v797: i64, v800: i8, v803: i64, v806: i64, v809: i64, v812: i32, v815: i16, v818: i8):
+                                    v1972 -> v800
+                                    v355 = icmp eq v795, v1879  ; v1879 = -2
+                                    brif v355, block62, block63
+
+                                block63:
+                                    v1992 = icmp.i64 eq v795, v1991  ; v1991 = -1
+                                    brif v1992, block66, block64
+
+                                block66:
+                                    v2034 = stack_addr.i64 ss25
+                                    store.i64 notrap v2033, v2034  ; v2033 = -1
+                                    jump block67(v2035, v800, v803, v806, v809, v812, v815, v818, v797, v1275, v1280, v1285, v1290, v1295, v1300, v1305, v1311, v2033)  ; v2035 = 0, v2033 = -1
+
+                                block64:
+                                    v1993 = stack_addr.i64 ss38
+                                    store.i8 notrap v800, v1993
+                                    store.i64 notrap v803, v1993+1
+                                    store.i64 notrap v806, v1993+9
+                                    store.i64 notrap v809, v1993+17
+                                    store.i32 notrap v812, v1993+25
+                                    store.i16 notrap v815, v1993+29
+                                    store.i8 notrap v818, v1993+31
+                                    v1995 = icmp.i8 eq v800, v1994  ; v1994 = -1
+                                    brif v1995, block134, block132
+
+                                block134 cold:
+                                    try_call fn6(v415, v1822), sig6, block72(ret0, v1311), [ tag0: block70(exn0) ]  ; v1822 = 16
+
+                                block132:
+                                    v1996 = stack_addr.i64 ss38
+                                    v422 = load.i64 notrap v1996+8
+                                    v423 = load.i64 notrap v1996+16
+                                    v1973 = load.i64x2 notrap v1996
+                                    v1974 = load.i64x2 notrap v1996+16
+                                    v143 = stack_addr.i64 ss14
+                                    store notrap v1973, v143
+                                    store notrap v1974, v143+16
+                                    v431 = icmp.i8 eq v1972, v1957  ; v1957 = 2
+                                    brif v431, block143, block145
+
+                                block145 cold:
+                                    v1997 = stack_addr.i64 ss14
+                                    v426 = stack_addr.i64 ss43
+                                    try_call fn0(v1997, v426, v1708), sig0, block149(v1889, ret0, v1311), [ tag0: block147(exn0) ]  ; v1889 = 1
+
+                                block143:
+                                    v1999 = icmp.i64 eq v422, v1998  ; v1998 = 0
+                                    brif v1999, block160, block202
+
+                                block202:
+                                    v443 = icmp.i64 eq v422, v2000  ; v2000 = 1
+                                    brif v443, block162, block203
+
+                                block203:
+                                    v2001 = stack_addr.i64 ss38
+                                    v1585 = load.f64 notrap v2001+16
+                                    v153 = stack_addr.i64 ss22
+                                    store.i8 notrap v1878, v153  ; v1878 = 3
+                                    store notrap v1585, v153+8
+                                    v447 = stack_addr.i64 ss44
+                                    try_call fn7(v153, v447, v1708), sig7, block149(v2002, ret0, v1311), [ tag0: block147(exn0) ]  ; v2002 = 1
+
+                                block162:
+                                    v461 = icmp.i64 slt v423, v1902  ; v1902 = -2147483648
+                                    brif v461, block178, block173
+
+                                block173:
+                                    v463 = icmp.i64 sgt v423, v1871  ; v1871 = 0x7fff_ffff
+                                    brif v463, block178, block244
+
+                                block244:
+                                    v1859 = ireduce.i32 v423
+                                    jump block149(v2003, v1305, v1859)  ; v2003 = 0
+
+                                block178 cold:
+                                    v150 = stack_addr.i64 ss19
+                                    store.i8 notrap v2004, v150  ; v2004 = 2
+                                    store.i64 notrap v423, v150+8
+                                    v458 = stack_addr.i64 ss45
+                                    try_call fn8(v150, v458, v1708), sig8, block149(v2005, ret0, v1311), [ tag0: block147(exn0) ]  ; v2005 = 1
+
+                                block160:
+                                    v481 = icmp.i64 uge v423, v1901  ; v1901 = 0x8000_0000
+                                    brif v481, block169, block245
+
+                                block245:
+                                    v2007 = ireduce.i32 v423
+                                    jump block149(v2006, v1305, v2007)  ; v2006 = 0
+
+                                block169 cold:
+                                    v147 = stack_addr.i64 ss16
+                                    store.i8 notrap v1707, v147  ; v1707 = 1
+                                    store.i64 notrap v423, v147+8
+                                    v478 = stack_addr.i64 ss46
+                                    try_call fn8(v147, v478, v1708), sig8, block149(v2008, ret0, v1311), [ tag0: block147(exn0) ]  ; v2008 = 1
+
+                                block149(v1090: i32, v1093: i64, v1096: i32):
+                                    v2009 = stack_addr.i64 ss14
+                                    v1969 = load.i8 notrap v2009
+                                    v2011 = icmp eq v1969, v2010  ; v2010 = 2
+                                    brif v2011, block136, block152
+
+                                block152:
+                                    v2012 = stack_addr.i64 ss14
+                                    try_call fn2(v2012), sig2, block136, [ tag0: block70(exn0) ]
+
+                                block136:
+                                    v500 = ireduce.i8 v1090
+                                    brif v500, block72(v1093, v1096), block74
+
+                                block74:
+                                    v2013 = stack_addr.i64 ss25
+                                    store.i64 notrap v795, v2013
+                                    store.i64 notrap v796, v2013+8
+                                    store.i64 notrap v797, v2013+16
+                                    jump block67(v1096, v2014, v1275, v1280, v1285, v1290, v1295, v1300, v2015, v2015, v2015, v2015, v2016, v2017, v2018, v1093, v2016, v795)  ; v2014 = -1, v2015 = 0, v2015 = 0, v2015 = 0, v2015 = 0, v2016 = 0, v2017 = 0, v2018 = 0, v2016 = 0
+
+                                block72(v1512: i64, v1521: i32):
+                                    v2023 = stack_addr.i64 ss25
+                                    store notrap v1512, v2023+8
+                                    store.i64 notrap v2024, v2023  ; v2024 = -2
+                                    v2025 = stack_addr.i64 ss38
+                                    store.i64 notrap v795, v2025
+                                    store.i64 notrap v796, v2025+8
+                                    store.i64 notrap v797, v2025+16
+                                    call fn9(v2025)
+                                    jump block67(v2026, v2027, v1275, v1280, v1285, v1290, v1295, v1300, v2028, v2028, v2028, v2028, v2026, v2029, v2030, v2028, v1521, v2024)  ; v2026 = 0, v2027 = -1, v2028 = 0, v2028 = 0, v2028 = 0, v2028 = 0, v2026 = 0, v2029 = 0, v2030 = 0, v2028 = 0, v2024 = -2
+
+                                block147(v517: i64) cold:
+                                    v2019 = stack_addr.i64 ss14
+                                    v1968 = load.i8 notrap v2019
+                                    v2021 = icmp eq v1968, v2020  ; v2020 = 2
+                                    brif v2021, block155, block156
+
+                                block156 cold:
+                                    v2022 = stack_addr.i64 ss14
+                                    try_call fn2(v2022), sig2, block155, [ tag0: block246 ]
+
+                                block155 cold:
+                                    try_call fn5(v517), sig5, block196, [ tag0: block70(exn0) ]
+
+                                block70(v528: i64) cold:
+                                    v2031 = stack_addr.i64 ss38
+                                    store.i64 notrap v795, v2031
+                                    store.i64 notrap v796, v2031+8
+                                    store.i64 notrap v797, v2031+16
+                                    call fn4(v2031)
+                                    try_call fn5(v528), sig5, block196, [ tag0: block43(exn0, v2032, v1275, v1280, v1285, v1290, v1295, v1300) ]  ; v2032 = -1
+
+                                block62:
+                                    v2036 = stack_addr.i64 ss25
+                                    store.i64 notrap v796, v2036+8
+                                    store.i64 notrap v2037, v2036  ; v2037 = -2
+                                    jump block67(v2038, v800, v803, v806, v809, v812, v815, v818, v797, v1275, v1280, v1285, v1290, v1295, v1300, v1305, v1311, v2037)  ; v2038 = 0, v2037 = -2
+
+                                block67(v787: i32, v788: i8, v789: i64, v790: i64, v791: i64, v792: i32, v793: i16, v794: i8, v1346: i64, v1357: i64, v1365: i64, v1373: i64, v1381: i32, v1389: i16, v1397: i8, v1405: i64, v1406: i32, v1574: i64):
+                                    v2040 = icmp eq v1574, v2039  ; v2039 = -2
+                                    brif v2040, block45, block46
+
+                                block46:
+                                    v2042 = icmp.i64 eq v1574, v2041  ; v2041 = -1
+                                    brif v2042, block48, block47
+
+                                block48:
+                                    v560 = load.i64 notrap v1979
+                                    store notrap v560, v0+8
+                                    v1804 = load.i64x2 notrap v1979+8
+                                    store notrap v1804, v0+16
+                                    store.i64 notrap v2044, v0  ; v2044 = 0
+                                    jump block51
+
+                                block47:
+                                    v2043 = stack_addr.i64 ss25
+                                    try_call fn11(v1979, v2043, v787), sig11, block40(v796, v1346, v788, v789, v790, v791, v792, v793, v794, v1357, v1365, v1373, v1381, v1389, v1397, v1405, v1406), [ tag0: block43(exn0, v788, v789, v790, v791, v792, v793, v794) ]
+
+                                block45:
+                                    v2045 = stack_addr.i64 ss25
+                                    v571 = load.i64 notrap v2045+8
+                                    store notrap v571, v0+8
+                                    store.i64 notrap v2046, v0  ; v2046 = 1
+                                    try_call fn12(v1979), sig12, block51, [ tag0: block23(v788, v789, v790, v791, v792, v793, v794, exn0) ]
+
+                                block51:
+                                    v1971 = load.i8 notrap v0
+                                    v579 = band v1971, v2047  ; v2047 = 1
+                                    brif v579, block26, block28
+
+                                block28:
+                                    v583 = load.i64 notrap v0+8
+                                    v584 = load.i64 notrap v0+16
+                                    v585 = load.i64 notrap v0+24
+                                    v1809 = load.i64x2 notrap v0+8
+                                    store notrap v1809, v1979
+                                    store notrap v585, v1979+16
+                                    v586 = load.i64 notrap v1982+64
+                                    v2049 = icmp eq v586, v2048  ; v2048 = 0
+                                    brif v2049, block29, block30
+
+                                block30 cold:
+                                    v589 = symbol_value.i64 gv4
+                                    v590 = symbol_value.i64 gv5
+                                    try_call fn13(v49, v589, v590), sig13, block222(ret0), [ tag0: block223(exn0) ]
+
+                                block223(v591: i64) cold:
+                                    try_call fn12(v1979), sig12, block23(v788, v789, v790, v791, v792, v793, v794, v591), [ tag0: block246 ]
+
+                                block222(v592: i64):
+                                    store notrap v592, v0+8
+                                    store.i64 notrap v2050, v0  ; v2050 = 1
+                                    try_call fn12(v1979), sig12, block31, [ tag0: block23(v788, v789, v790, v791, v792, v793, v794, exn0) ]
+
+                                block29:
+                                    store.i64 notrap v583, v0+8
+                                    store.i64 notrap v584, v0+16
+                                    store.i64 notrap v585, v0+24
+                                    store.i64 notrap v2051, v0  ; v2051 = 0
+                                    jump block31
+
+                                block31:
+                                    store.i8 notrap v788, v1982+72
+                                    store.i64 notrap v789, v1982+73
+                                    store.i64 notrap v790, v1982+81
+                                    store.i64 notrap v791, v1982+89
+                                    store.i32 notrap v792, v1982+97
+                                    store.i16 notrap v793, v1982+101
+                                    store.i8 notrap v794, v1982+103
+                                    try_call fn14(v1982), sig14, block9, [ tag0: block7(exn0) ]
+
+                                block26:
+                                    store.i8 notrap v788, v1982+72
+                                    store.i64 notrap v789, v1982+73
+                                    store.i64 notrap v790, v1982+81
+                                    store.i64 notrap v791, v1982+89
+                                    store.i32 notrap v792, v1982+97
+                                    store.i16 notrap v793, v1982+101
+                                    store.i8 notrap v794, v1982+103
+                                    try_call fn14(v1982), sig14, block9, [ tag0: block7(exn0) ]
+
+                                block9:
+                                    v1967 = load.i8 notrap v1
+                                    v2053 = icmp eq v1967, v2052  ; v2052 = 5
+                                    brif v2053, block11, block12
+
+                                block12:
+                                    call fn2(v1)
+                                    return
+
+                                block11:
+                                    return
+
+                                block43(v660: i64, v1424: i8, v1433: i64, v1442: i64, v1451: i64, v1460: i32, v1469: i16, v1478: i8) cold:
+                                    try_call fn12(v1979), sig12, block232, [ tag0: block246 ]
+
+                                block232:
+                                    try_call fn5(v660), sig5, block196, [ tag0: block23(v1424, v1433, v1442, v1451, v1460, v1469, v1478, exn0) ]
+
+                                block23(v665: i8, v668: i64, v671: i64, v674: i64, v677: i32, v680: i16, v683: i8, v1487: i64) cold:
+                                    store notrap v665, v1982+72
+                                    store notrap v668, v1982+73
+                                    store notrap v671, v1982+81
+                                    store notrap v674, v1982+89
+                                    store notrap v677, v1982+97
+                                    store notrap v680, v1982+101
+                                    store notrap v683, v1982+103
+                                    try_call fn14(v1982), sig14, block236, [ tag0: block246 ]
+
+                                block236:
+                                    try_call fn5(v1487), sig5, block196, [ tag0: block7(exn0) ]
+
+                                block7(v690: i64) cold:
+                                    v1970 = load.i8 notrap v1
+                                    v2055 = icmp eq v1970, v2054  ; v2054 = 5
+                                    brif v2055, block15, block16
+
+                                block16 cold:
+                                    try_call fn2(v1), sig2, block15, [ tag0: block246 ]
+
+                                block15 cold:
+                                    call fn5(v690)
+                                    trap user250
+
+                                block246 cold:
+                                    call fn10()
+                                    trap user250
+}
+

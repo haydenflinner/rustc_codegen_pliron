@@ -108,9 +108,13 @@ At the same backend (`86364df5`, med/5 interleaved, macOS `aarch64`):
 - **`bench/appbench-ext` (5 new runtime shapes, med/5 interleaved)**: geomean **`wall 1.242x /
   ins 1.271x / cyc 1.209x`** (`fft_f64 1.842x / 1.743x ins`, `petgraph_alloc 1.440x / 1.348x ins`,
   `lz4_roundtrip 1.085x / 1.229x ins`, `bigint_modpow 1.025x / 1.136x ins`, `chacha_arx 1.000x / 1.012x ins`).
-- **`crates.py --only-tier 2` refresh (`86364df5`, `--deps stock`, 9/11 ok)**: caught **2 pliron-only crashes**
-  — `serde_json-1.0.154` `tests/test.rs::test_effectively_string_keys` (`SIGSEGV`) and
-  `tokio-1.54.1` `unittests src/lib.rs::runtime::time::tests::change_waker` (`SIGILL`).
+- **`crates.py --only-tier 2` refresh (`86364df5`, `--deps stock`, 9/11 ok)**: caught **2 longstanding pliron-only crashes**
+  (unwired repros in `tests/repro/README.md`) — `serde_json-1.0.154` `tests/test.rs::test_effectively_string_keys`
+  (`SIGSEGV`, `PLIRON_DEADCONST` + `PLIRON_XZRFOLD` + `PLIRON_REMAT_STORE`) and `tokio-1.54.1`
+  `unittests src/lib.rs::runtime::time::tests::change_waker` (`SIGILL`, `push_stub` in `src/asm.rs:296` missing `.p2align 2`).
+- **Tier 1 expanded 20 → 23 crates (`86364df5`, `--deps stock`)**: promoted `unicode-normalization-0.1.26`
+  (`14/0`, 2.6 s), `lz4_flex-0.14.2` (`29/0`, 29.2 s), and `rustfft-6.4.1` (`143/0`, 31.1 s) —
+  all clean (`48.8 s` stock cached, `62.9 s` pliron recurring). `serde_json` stays tier 2 until fixed.
 
 Earlier: as of 2026-12-19 Round 11 (`history/2026-12-19-round11-offset-linux-jearena-ctime-v2.md`),
 `harness/ctime.py` defaulted to schema **`ctime-v2`** (8 inputs: keeps all 5 `v1` inputs

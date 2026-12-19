@@ -64,6 +64,9 @@ CRATES = [
     ("crc32fast", "1.5.3", [], 1),
     ("miniz_oxide", "0.9.1", [], 1),
     ("png", "0.18.1", [], 1),
+    ("unicode-normalization", "0.1.26", [], 1),
+    ("lz4_flex", "0.14.2", [], 1),
+    ("rustfft", "6.4.1", [], 1),
     # Tier 2: atomics, threads, async, heavier generics.
     ("crossbeam-utils", "0.8.23", [], 2),
     ("crossbeam-epoch", "0.9.21", [], 2),

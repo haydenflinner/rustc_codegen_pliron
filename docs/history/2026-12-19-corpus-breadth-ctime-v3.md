@@ -143,3 +143,59 @@ bugs inside the default ~10-min sweep (promote `serde_json` from tier 2 once its
 - `rustfft-6.4.1` (~45 s/side; FP-heavy FFT test suite — pairs with `appbench-ext` `fft_f64`)
 - `serde_json-1.0.154` (measured above: 71.6 s stock / 75.5 s pliron; currently **FAIL**)
 Total incremental tier-1 cost: **~2.5 min/side (~5 min total, stock cached after run 1)**.
+
+## 4. Round 2 follow-up: crash root causes, reproducers, and tier-1 promotion (`86364df5`)
+
+Unwired minimal reproducers live in `tests/repro/` (kept out of `test.sh` and
+`harness/gate.py` so `main` stays green). Both crashes are **longstanding**, not
+recent regressions from `mem-siz`:
+
+1. **`serde_json-1.0.154` `SIGSEGV` (`rc = -11`) — `tests/repro/serde_json_deadconst_xzrfold.clif`**
+   - Fault: `IntoIter<String, Value>::next +84` (`str q21, [x8]`, `far = 0x1`, write abort `esr = 0x92000046`).
+   - Caller: `<BTreeMap<Wrapper, i32> as Deserialize>::deserialize::<serde_json::Value>`.
+     In `block21 -> block40`, `mov x0, sp` (`v1981 = stack_addr.i64 ss4`) is dropped,
+     leaving stale `x0 = 1` from `block19` (`const0 = {1, 0}` via `mov w0, #1; fmov h26, w0`);
+     `block40` passes `x0` as `sret` in `x8` (back-edge `block47` emits `mov x0, sp` properly).
+   - Bisect: **fixes (`rc = 0`)**: `PLIRON_REMAT=0` (77/77 `tests/test.rs` pass),
+     `PLIRON_REMAT_STORE=0`, `PLIRON_DEADCONST=0`, `PLIRON_XZRFOLD=0`.
+     **Still crashes (`rc = -11`)**: `PLIRON_OPT=0`, `PLIRON_X16_BASECACHE=0`, `PLIRON_X17=0`,
+     `PLIRON_RA2_POSTOPT=0`, `PLIRON_RA2_REGION=0`, `PLIRON_RA2_SPILLHOIST=0`, `PLIRON_RELOADCSE=0`,
+     `PLIRON_SPILLCSE=0`, `PLIRON_RELOADCSE_ANY=0`, `PLIRON_REMATW=0`, `PLIRON_REMAT_SADDR=0`,
+     `PLIRON_PLACEFIX=0`, `PLIRON_VCONST_DEDUP=0`, `PLIRON_MCP=0`.
+   - Disasm diff: `PLIRON_XZRFOLD=0` emits `mov w0, wzr; str x0, [sp, #0x198]; mov x0, sp; b block40`.
+     `PLIRON_DEADCONST=0` keeps `Inst 22` (`mov x0, sp`) but still drops the `mov x0, sp` after
+     `str xzr, [sp, #0x198]`. Default drops both.
+   - Introducing commits: `3577fbd8` (`xzr_fold_scan`), `9589c9f7` (`dead_slots`), `d87a7bdd` (`PLIRON_DEADCONST`).
+
+2. **`tokio-1.54.1` `SIGILL` (`rc = -4`) — `tests/repro/tokio_isb_align.rs`**
+   - Fault: `___pliron_llvm_aarch64_isb` placed at `0x10002742b` (`mod 4 == 3`) immediately
+     after a 43-byte table (`0x100027400..0x10002742b`) in `__TEXT,__text`. AArch64 `bl`
+     truncates the low 2 bits to `0x100027428` (`df313731`, `<unknown>`) -> `SIGILL`.
+     Also hits `drop_timer`, `reset_future`, `single_timer`, and `mpsc::list::Tx::find_block`.
+   - Root cause: `push_stub` in `src/asm.rs:296` emits Mach-O stubs directly into
+     `__TEXT,__text,regular,pure_instructions` without `.p2align 2` (lines 300 COFF and
+     304 ELF also omit it; alias trampolines at lines 267/273 have `.p2align 2`).
+   - Introducing commit: `fa55db79` (initial Mach-O support).
+
+### Tier-1 promotion (measured at `86364df5`, `aarch64-apple-darwin`, `--deps stock`)
+Added 3 clean crates to tier 1 in `harness/crates.py` (now **23 crates**; `serde_json` stays
+in tier 2 until fixed):
+
+| status | crate | stock pass/fail (s) | pliron pass/fail (s) | pliron-only |
+|---|---|---:|---:|---:|
+| ok | `unicode-normalization-0.1.26` | 14/0 (1.5s) | 14/0 (2.6s) | 0 |
+| ok | `lz4_flex-0.14.2` | 29/0 (30.6s) | 29/0 (29.2s) | 0 |
+| ok | `rustfft-6.4.1` | 143/0 (16.7s) | 143/0 (31.1s) | 0 |
+
+Measured incremental cost: **48.8 s stock (cached after run 1) + 62.9 s pliron (~1.0 min recurring)**
+for 186 new passing tests.
+
+### Pending environment items
+- **`big-vps`**: `/tmp/dsa-build.lock` remained held by `/persist/lanes/slot-2` (`tools/memex web build`)
+  throughout this pass, so `ctime-v3`, `appbench-ext`, and tier-3 runs remain queued.
+- **Windows (`haydu@desktop-e1abthn`)**: confirmed reachable (`DESKTOP-E1ABTHN`, Windows `10.0.26300.10251`);
+  full card refresh remains queued behind crash fixes and `big-vps` breadth.
+
+Note on baselines: all ratios above (`ctime-v3`, `appbench-ext`, tier-1 additions, tier-2 refresh)
+were measured on `86364df5` (`aarch64-apple-darwin`), not re-run after later `main` commits;
+the `v2 -> v3` `SIZ` delta (`1.122 -> 1.203x`) is purely input mix on the same binary.
