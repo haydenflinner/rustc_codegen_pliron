@@ -188,7 +188,9 @@ def card_md(rows):
     tot = sum(w for _, _, w, _, _ in rows)
     ovr = sum(w * rating(r) for _, _, w, r, _ in rows) / tot if tot else None
     miss = [c for c, _, _ in CARD if c not in {r[0] for r in rows}]
-    md = [f"## Parity card: **{ovr:.0f}** overall" + (f" (no data: {', '.join(miss)})" if miss else ""), "",
+    worst = min(rows, key=lambda row: rating(row[3])) if rows else None
+    wtxt = f", worst: {worst[0]} **{rating(worst[3]):.0f}** ({worst[3]:.3f}x)" if worst else ""
+    md = [f"## Parity card: **{ovr:.0f}** overall" + wtxt + (f" (no data: {', '.join(miss)})" if miss else ""), "",
           "| " + " | ".join(c for c, *_ in rows) + " |", "|" + "---|" * len(rows),
           "| " + " | ".join(f"**{rating(r):.0f}**" for _, _, _, r, _ in rows) + " |", "",
           "| category | weight | pliron/LLVM | rating | from |", "|---|---|---|---|---|"]
@@ -255,7 +257,7 @@ def main():
     with open(os.path.join(OUT, "summary.json"), "w", encoding="utf-8") as jf:
         json.dump({"rev": rev, "host": host, "native": native, "wasm": wasm, "wasm_sizes": sizes,
                    "ctime": ctime, "native_geomean": gn, "wasm_geomean": gw, "stack": stack,
-                   "card": {"overall": ovr, "categories": {c: {"weight": w, "ratio": r, "rating": rating(r),
+                   "card": {"overall": ovr, "worst": (min(rows, key=lambda row: rating(row[3]))[0] if rows else None), "categories": {c: {"weight": w, "ratio": r, "rating": rating(r),
                                                                 "detail": d} for c, _, w, r, d in crows}}},
                   jf, indent=1)
     if hasattr(sys.stdout, "reconfigure"):
