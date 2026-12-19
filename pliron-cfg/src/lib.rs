@@ -38,6 +38,14 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_LTO_STREAM`: stream `SerFunc` records straight into
+    // `miniz_oxide::deflate::core::compress_to_output` without allocating
+    // `Vec<SerFunc>`, the full uncompressed `ir: Vec<u8>`, or `compress_to_vec`'s
+    // `ir.len()/2` pre-allocation. Cuts `regex-syntax` RSS 397.9 -> 391.7 MiB
+    // (fp 294.7 -> 286.9 MiB, 54% of remaining LTO_IR gap) and `syn` RSS
+    // 673.2 -> 668.8 MiB (fp 600.9 -> 596.4 MiB) with flat wall time and
+    // identical rlib size. Off switch: `PLIRON_LTO_STREAM=0`.
+    "PLIRON_LTO_STREAM",
     // 2026-12-18: `PLIRON_MEMFAST_NODROP`: skip `small_fn` expansion for
     // runtime-size `memcpy`/`memmove` inside `drop_glue` / `Drop::drop`
     // bodies while keeping cycle-block expansion on. Shaves 3,248 B on
