@@ -28,9 +28,44 @@ fn child_run() {
     } else {
         "system_v"
     };
-    let pat = "0x0102030405060708090a0b0c0d0e0f10";
-    let clif = format!(
-        "\
+    // On aarch64, `vconst.i8x16` goes through `VCodeConstantData::Generated`.
+    // On x86-64, `vconst.i8x16` uses `VCodeConstantData::Pool` (already
+    // deduplicated by Cranelift), whereas `shuffle` masks (`shuffle_0_15_mask`
+    // in `isa/x64/lower/isle.rs`) go through `VCodeConstantData::Generated`.
+    let clif = if cfg!(target_arch = "x86_64") {
+        let mask = "[1 0 3 2 5 4 7 6 9 8 11 10 13 12 15 14]";
+        format!(
+            "\
+function %dup_vconst(i64, i32) {cc} {{
+block0(v0: i64, v1: i32):
+    v2 = load.i8x16 notrap v0+64
+    br_table v1, block1, [block2, block3, block4]
+
+block1:
+    v10 = shuffle v2, v2, {mask}
+    store.i8x16 notrap v10, v0+0
+    return
+
+block2:
+    v20 = shuffle v2, v2, {mask}
+    store.i8x16 notrap v20, v0+16
+    return
+
+block3:
+    v30 = shuffle v2, v2, {mask}
+    store.i8x16 notrap v30, v0+32
+    return
+
+block4:
+    v40 = shuffle v2, v2, {mask}
+    store.i8x16 notrap v40, v0+48
+    return
+}}"
+        )
+    } else {
+        let pat = "0x0102030405060708090a0b0c0d0e0f10";
+        format!(
+            "\
 function %dup_vconst(i64, i32) {cc} {{
 block0(v0: i64, v1: i32):
     br_table v1, block1, [block2, block3, block4]
@@ -55,7 +90,8 @@ block4:
     store.i8x16 notrap v40, v0+48
     return
 }}"
-    );
+        )
+    };
     let f: Function = cranelift_reader::parse_functions(&clif).unwrap().remove(0);
     let mut ctx = Context::for_function(f);
     let isa = build_isa();
