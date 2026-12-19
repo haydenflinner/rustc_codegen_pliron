@@ -1453,11 +1453,12 @@ fn run_loop(
     if !dt.is_reachable(h) {
         return 0;
     }
-    let body: FxHashSet<Block> = func
+    let body_vec: Vec<Block> = func
         .layout
         .blocks()
         .filter(|&b| la.is_in_loop(b, lp))
         .collect();
+    let body: FxHashSet<Block> = body_vec.iter().copied().collect();
     // Before the forward `base + iv*K` scan, so the unroller later sees
     // a pointer rather than a shift of `A - iv`.
     let n_rev = if amode_scale {
@@ -1479,13 +1480,39 @@ fn run_loop(
         if !func.dfg.value_type(iv).is_int() {
             continue;
         }
+        // Do not strength-reduce `iv`'s own backedge increment (`iv + step`
+        // feeding `h`'s backedge arg at `idx`): turning it into a second
+        // param duplicates the recurrence, wastes a `MAX_PARAMS` slot, and
+        // — once aliased to a block param — destroys `step_form` for sibling
+        // `base + iv` adds so they fall back to `base + np` inside the loop.
+        let self_incs: FxHashSet<Inst> = edges
+            .iter()
+            .filter(|e| {
+                func.layout
+                    .inst_block(e.inst)
+                    .is_some_and(|b| body.contains(&b))
+            })
+            .filter_map(|e| edge_arg(func, e, idx))
+            .filter_map(|a| {
+                let a = func.dfg.resolve_aliases(a);
+                match func.dfg.value_def(a) {
+                    ValueDef::Result(i, _) if step_form(func, iv, &body, a).is_some() => Some(i),
+                    _ => None,
+                }
+            })
+            .collect();
         // Collect (iv*K insts) and (base + iv*K insts) inside the loop. The
         // `bare` flag records whether a `base + iv` add references the iv
         // directly (vs `imul iv, 1`): converting the former only buys
-        // regalloc parallel-copy movs.
+        // regalloc parallel-copy movs. Keep insertion order deterministic so
+        // value numbering never decides which candidate runs first.
         let mut targets: FxHashMap<(Option<Value>, Mul, bool), Vec<Inst>> = FxHashMap::default();
-        for &b in &body {
+        let mut target_order: Vec<(Option<Value>, Mul, bool)> = Vec::new();
+        for &b in &body_vec {
             for i in func.layout.block_insts(b) {
+                if self_incs.contains(&i) {
+                    continue;
+                }
                 match func.dfg.insts[i] {
                     InstructionData::Binary {
                         opcode: Opcode::Iadd,
@@ -1496,7 +1523,14 @@ fn run_loop(
                                 && def_block(func, x).is_some_and(|d| !body.contains(&d))
                             {
                                 let bare = func.dfg.resolve_aliases(y) == iv;
-                                targets.entry((Some(x), mul, bare)).or_default().push(i);
+                                let key = (Some(x), mul, bare);
+                                targets
+                                    .entry(key)
+                                    .or_insert_with(|| {
+                                        target_order.push(key);
+                                        Vec::new()
+                                    })
+                                    .push(i);
                             }
                         }
                     }
@@ -1506,14 +1540,23 @@ fn run_loop(
                     && let Some(mul) = scaled(func, iv, r, &body)
                     && mul != Mul::K(1)
                 {
-                    targets.entry((None, mul, false)).or_default().push(i);
+                    let key = (None, mul, false);
+                    targets
+                        .entry(key)
+                        .or_insert_with(|| {
+                            target_order.push(key);
+                            Vec::new()
+                        })
+                        .push(i);
                 }
             }
         }
         if targets.is_empty() {
             continue;
         }
-        for (&(base, mul, bare), insts) in &targets {
+        for key in &target_order {
+            let &(base, mul, bare) = key;
+            let insts = &targets[key];
             if n >= MAX_PARAMS {
                 break;
             }
@@ -4285,5 +4328,98 @@ mod tests {
             diff_b(&func, &cfg, p0, p2, u, v, 8, &mut memo, false),
             Some(Diff::Head),
         );
+    }
+
+    /// Regression for the `PLIRON_CONSTINTER=1` wasm `matmul` slowdown:
+    /// when `follow_block_params` is enabled (`amode_scale == false`),
+    /// `iv`'s own backedge increment `iv_next = iv + 8` flows into `iv` and
+    /// therefore into `load (base + iv)`. Strength-reducing `iv_next` into a
+    /// duplicate header param wasted a `MAX_PARAMS` slot and — whenever hash
+    /// order ran it before `base + iv` — aliased `iv_next` to a block param
+    /// so `step_form` failed and emitted `base + np` in the loop body.
+    #[test]
+    fn wasm_bare_ptr_keeps_step_form_over_self_inc() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I32)); // base
+        sig.params.push(AbiParam::new(types::I32)); // n
+        sig.returns.push(AbiParam::new(types::F64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+
+        let entry = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, h, exit] {
+            func.layout.append_block(b);
+        }
+        let base = func.dfg.append_block_param(entry, types::I32);
+        let n = func.dfg.append_block_param(entry, types::I32);
+        let j = func.dfg.append_block_param(h, types::I32);
+        let off = func.dfg.append_block_param(h, types::I32);
+        let acc = func.dfg.append_block_param(h, types::F64);
+        let res = func.dfg.append_block_param(exit, types::F64);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let z0 = cur.ins().iconst(types::I32, 0);
+        let c1 = cur.ins().iconst(types::I32, 1);
+        let c8 = cur.ins().iconst(types::I32, 8);
+        let f0 = cur.ins().f64const(0.0);
+        cur.ins().jump(h, &[z0.into(), z0.into(), f0.into()]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        // Put the self-increment before `base + off` with `c8` hoisted
+        // outside the loop, just as LICM leaves `matmul`'s inner loop: `off`
+        // only feeds `base + off` -> `load` and its own backedge `off2`.
+        let off2 = cur.ins().iadd(off, c8);
+        let p = cur.ins().iadd(base, off);
+        let v = cur.ins().load(
+            types::F64,
+            MemFlagsData::new().with_notrap(),
+            p,
+            0,
+        );
+        let acc2 = cur.ins().fadd(acc, v);
+        let j2 = cur.ins().iadd(j, c1);
+        let cond = cur.ins().icmp(IntCC::UnsignedLessThan, j2, n);
+        cur.ins().brif(
+            cond,
+            h,
+            &[j2.into(), off2.into(), acc2.into()],
+            exit,
+            &[acc2.into()],
+        );
+
+        FuncCursor::new(&mut func).at_bottom(exit).ins().return_(&[res]);
+
+        let mut an = crate::pipeline::Analysis::default();
+        let mut derived = crate::vmap::VMap::default();
+        let changed = run(&mut func, &mut an, false, &mut derived);
+        assert!(changed > 0, "expected stepped pointer param for base + off");
+        // Only the pointer param should be added — never a shadow param for `off2 = off + 8`.
+        assert_eq!(
+            func.dfg.block_params(h).len(),
+            4,
+            "unexpected extra params on header:\n{}",
+            func.display()
+        );
+        // The backedge must NOT recompute `base + <anything>` inside the loop.
+        for i in func.layout.block_insts(h) {
+            if let InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args: [a, b],
+            } = func.dfg.insts[i]
+            {
+                let a = func.dfg.resolve_aliases(a);
+                let b = func.dfg.resolve_aliases(b);
+                assert!(
+                    a != base && b != base,
+                    "loop still computes base + x instead of stepping pointer:\n{}",
+                    func.display()
+                );
+            }
+        }
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        if let Err(e) = cranelift_codegen::verify_function(&func, &flags) {
+            panic!("indvars produced invalid IR: {e}\n{}", func.display());
+        }
     }
 }
