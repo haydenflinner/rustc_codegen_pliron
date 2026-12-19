@@ -51,6 +51,20 @@ pub const DEFAULT_ON: &[&str] = &[
     // (`--perturb=8 --best`, range [-2.5%..-0.5%]).
     // Off switch: `PLIRON_LUTCORR=0`.
     "PLIRON_LUTCORR",
+    // 2026-12-19: `PLIRON_LUTCORR_SPLIT`: when a constant-sink `llvm.switch`
+    // spans > MAX_N (4096) due to sparse vendor discriminants (e.g. DWARF
+    // `i16` enums with `0x1f20..`/`0x2001..`), peel off dense clusters
+    // (`len >= 8`, `span <= MAX_N`, `density >= 25%`) behind an unsigned
+    // range guard so `lutcorr` folds the core table. Requires the unique
+    // `st.counter` LUT global naming fix in the preceding commit (two folds
+    // in one function previously collided on `__pliron_lut.<fn>.1`).
+    // `gimli` 65,836 -> 54,348 B (-11,488 B, -17.45%, 1.090x -> 0.900x LLVM;
+    // -29,574 B / -35.24% total from R12), 7/8 other ctime-v2 byte-identical,
+    // SIZ v2 geomean 1.177 -> 1.149. Exhaustive 8-enum gimli check (all
+    // 65,536 u16 inputs for DwAt/DwTag/DwForm/DwLang static_string+Display
+    // and 256 u8 for DwOp/DwAte/DwEhPe/DwCfa) matches LLVM bit-for-bit.
+    // Off switch: `PLIRON_LUTCORR_SPLIT=0`.
+    "PLIRON_LUTCORR_SPLIT",
     // 2026-12-19: `PLIRON_CONSTLOAD_UNIFORM`: fold a non-volatile `i8` load
     // from an `inbounds` (possibly dynamic) GEP into an immutable global
     // whose bytes are all identical (no relocs), e.g. `core::fmt`'s 64-byte
