@@ -943,9 +943,17 @@ in the scoreboard and in the linked history files.
   `LTO_IR` overhead (`-17.8M/-19.7M` -> `-5.8M/-5.3M` vs
   `PLIRON_LTO_IR=0`) and ~`18 MiB` peak footprint on `syn`. Together with
   default-on `PLIRON_MEMFAST_NOCOLD` (`89c37027`: `regex-syntax -1,824 B`,
-  `kernels -328 B`, `syn -96 B`), `ctime.py --runs 3` sits at **MEM
-  1.283x**, **SIZ 1.139x**, **CMP 0.954x**. Dead-shell sweeping was
-  measured as only
+  `kernels -328 B`, `syn -96 B`) and **`PLIRON_LTO_Z=2`**
+  (`c07a5d75`/`a529eaa0`, `miniz_oxide` level-2 raw deflate with
+  `MAGIC_Z`: `libsyn.rlib` `35.20 -> 7.56 MB`, `libregex_syntax.rlib`
+  `11.65 -> 3.37 MB`, `syn` RSS `701.8 -> 682.8M`,
+  `history/2026-12-18-lto-z-inline-attr.md`), `ctime.py --runs 3` sits at
+  **MEM 1.271x (79)** (`kernels` `1.242x`, `regex-syntax` `1.393x`,
+  `syn` `1.143x`), **SIZ 1.139x (88)**, **CMP 0.950x (105)**. Global
+  inline tightening (`PLIRON_INLINE=200/240`, `PLIRON_INLINE_ITER=0`)
+  was measured under `placement.py` and rejected (`hashmap +7..18%`,
+  `hmget +45.5%`, `sortw +1.2..2.1%` insns; other 16 kernels flat).
+  Dead-shell sweeping was measured as only
   single-digit MiB upside and rejected; slot-arena compaction needs a
   global operation/value identity remap or a stable value-id
   representation, so the next tractable structural lever is
