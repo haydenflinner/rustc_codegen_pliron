@@ -87,7 +87,7 @@ def main():
             base_env["RUSTUP_TOOLCHAIN"] = tc
         sides = {
             "llvm": dict(base_env),
-            "pliron": dict(base_env, RUSTFLAGS=f"-Zcodegen-backend={keyed}"),
+            "pliron": dict(base_env, RUSTFLAGS=f"-Zcodegen-backend={keyed.replace(os.sep, '/')}"),
         }
         exes, build_s = {}, {}
         for side, env in sides.items():
@@ -98,7 +98,7 @@ def main():
             build_s[side] = time.time() - t0
             if r.returncode != 0:
                 sys.exit(f"{side} build failed:\n{r.stderr[-800:]}")
-            exes[side] = os.path.join(tdir, "release", "appbench-ext")
+            exes[side] = os.path.join(tdir, "release", "appbench-ext.exe" if sys.platform == "win32" else "appbench-ext")
             print(f"built {side:6} in {build_s[side]:.1f}s", flush=True)
 
         data = {w: {s: {"chk": None, "ms": [], "ins": [], "cyc": []} for s in sides} for w in wls}

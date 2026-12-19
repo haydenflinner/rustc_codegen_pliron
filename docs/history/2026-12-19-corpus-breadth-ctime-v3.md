@@ -255,5 +255,60 @@ tier 2: 10 crates; all 34 green).
 - `MixedRadix8xnAvx::<f64, f64>::transpose` — `10.13%`
 
 ### Remaining environment notes
-- **Windows (`DESKTOP-E1ABTHN`)**: release `rustc_codegen_pliron.dll` (`49.2 MB`) built cleanly in `10m 51s` (`BelowNormal`) in `D:\pliron-win-card`, and captured 4/14 `ctime-v3` inputs before SSH timed out on `syn` (`D:` is an external `Elements` drive; retry on SSD or with `syn` split out).
-- **Tier 3 (`big-vps`)**: not yet run (`nushell`, `rapier`, `prql`, `rune` remain queued; `uiua`/`makepad` absent on macOS).
+- **Windows (`DESKTOP-E1ABTHN`)**: release `rustc_codegen_pliron.dll` (`49.2 MB`) built cleanly in `10m 51s` (`BelowNormal`) in `D:\pliron-win-card` (external `Elements` USB HDD). Moving the runner to internal NVMe SSD `C:\pliron-win-fast` resolved the HDD/SSH timeouts (archived JSONs to `D:\pliron-win-card\target\parity\`, cleaned `C:\pliron-win-fast` back to `24.3 GB` free).
+- **Tier 3 (`big-vps`)**: `prql` and `rapier` completed below; `rune` and `nushell` are cloned and `cargo fetch`ed under `/root/pliron-cb-x64/target/crates/src/`; `uiua`/`makepad` are absent on both macOS and `big-vps`.
+
+## 6. Round 4: `big-vps` tier-3 (`prql`, `rapier`) and Windows NVMe `ctime-v3`/`appbench-ext` (`d86627b3`)
+
+All measurements below used the `d86627b3` release dylib (prior to `9824ee13` on `main`, which landed `mem-siz`'s `aarch64` `fft_f64` work and `bd2c4bec` stepcache fixes).
+
+### `big-vps` x86-64 tier-3 partial (`--deps stock --jobs 4`, `nice -n 10`, under `/tmp/dsa-build.lock`)
+
+| status | crate | stock pass/fail (s) | pliron pass/fail (s) | pliron-only failure |
+|---|---|---|---|---|
+| ok | `prql-28bbf13c0482` | 543/15 (222.6s) | 543/15 (441.9s) | 0 |
+| **FAIL** | **`rapier-a306004de244`** | **155/0 (502.9s)** | **80/1 (973.4s)** | **`SIGILL` (signal 4)** in `rapier2d`, `rapier2d-f64`, `rapier3d`, `rapier3d-f64` + `rapier3d` doctest `PhysicsPipeline::step (line 449)` |
+
+- Isolated `rapier2d` crash (`--test-threads=1`): `pipeline::physics_pipeline::test::collider_removal_before_step` dies with `RC=132` (`SIGILL: illegal instruction`).
+- `rapier3d` doctest `crates/rapier3d/../../src/pipeline/physics_pipeline.rs - pipeline::physics_pipeline::PhysicsPipeline::step (line 449)`: `Test executable failed (terminated by signal)`.
+- Both point at the same `PhysicsPipeline::step` path on x86-64 Linux; handed off (no compiler edits in this lane).
+- Cloned and `cargo fetch`ed on `big-vps` for next run: `rune-f67a45eac99e`, `nushell-4c175fa99ad9`. `uiua` and `makepad` unavailable.
+
+### Windows x86-64 NVMe SSD (`DESKTOP-E1ABTHN`, `C:\pliron-win-fast`, `d86627b3`, `BelowNormal`)
+
+Staging a lightweight runner on the internal Samsung 970 EVO Plus NVMe SSD (`C:`, `24.6 GB` free) completed 13/14 `ctime-v3` inputs per-input in `5m 56s` (`futures-util` skipped: missing cached dependency in Windows cargo registry):
+
+| input | LLVM ms | pliron ms | CMP | MEM | SIZ | spread L/P |
+|---|---:|---:|---:|---:|---:|---:|
+| `kernels` | 974 | 1073 | 1.101x | 1.030x | 1.341x | 16.6% / 29.4% |
+| `kernels-wasm` | 1239 | 923 | 0.745x | 1.053x | 1.196x | 1.7% / 7.5% |
+| `regex-syntax` | 4181 | 4923 | 1.178x | 1.491x | 1.267x | 4.2% / 1.1% |
+| `regex-wasm` | 5976 | 4705 | 0.787x | 1.125x | 1.171x | 1.7% / 0.9% |
+| `syn` | 12320 | 11813 | 0.959x | 1.507x | 0.710x | 1.8% / 1.6% |
+| `aho-corasick` | 4257 | 4760 | 1.118x | 1.433x | 1.340x | 3.1% / 3.0% |
+| `regex-automata` | 9351 | 12170 | 1.302x | 1.557x | 1.364x | 9.4% / 1.6% |
+| `gimli` | 3515 | 3609 | 1.027x | 1.052x | 0.974x | 4.1% / 0.5% |
+| `serde-derive` | 9565 | 10256 | 1.072x | 1.708x | 1.015x | 6.3% / 1.8% |
+| `serde-json` | 1973 | 2296 | 1.164x | 1.104x | 1.444x | 11.7% / 6.3% |
+| `miniz-oxide` | 1427 | 1772 | 1.242x | 1.030x | 1.665x | 2.3% / 3.6% |
+| `num-bigint` (r2) | 4535 | 11059 | 2.438x* | 1.332x | 1.655x | 77.2% / 56.7% |
+| `unicode-norm` | 664 | 659 | 0.992x | 1.019x | 1.216x | 1.8% / 2.3% |
+| `futures-util` | — | — | *(missing cached dep)* | — | — | — |
+| **`v1` subset (5)** | | | **0.939x** | **1.223x** | **1.110x** | |
+| **`v2` subset (8)** | | | **1.011x** | **1.262x** | **1.147x** | |
+| **`v3` partial (13/14)** | | | **1.114x** | **1.243x** | **1.230x** | |
+
+\*`num-bigint` hit transient Windows jitter in both r1 (`min 3.34s vs 6.24s`, med `2.604x`) and r2 (`min 4.37s vs 6.51s`, med `2.438x`, min ratio `1.491x`).
+
+Fixed `bench/appbench-ext/run.py` for Windows (`.exe` suffix and forward-slash `-Zcodegen-backend` path) and ran `appbench-ext` (`--rounds 5 --clean`, MSVC wall clock only, 5/5 checksums OK):
+
+| workload | LLVM ms | pliron ms | wall | chk |
+|---|---:|---:|---:|---|
+| `lz4_roundtrip` | 115.63 | 73.69 | 0.637x | OK |
+| `fft_f64` | 124.21 | 1439.69 | **11.591x** | OK |
+| `petgraph_alloc` | 23.66 | 22.59 | 0.955x | OK |
+| `bigint_modpow` | 44.38 | 68.93 | 1.553x | OK |
+| `chacha_arx` | 56.17 | 57.65 | 1.026x | OK |
+| **GEOMEAN (5)** | | | **1.622x** | **5/5 OK** |
+
+`fft_f64` reproduces the x86-64 AVX gap on Windows MSVC (`11.591x`, routed to `mem-siz`).
