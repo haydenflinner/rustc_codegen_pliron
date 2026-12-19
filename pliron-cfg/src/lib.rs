@@ -38,6 +38,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_CONSTLOAD_UNIFORM`: fold a non-volatile `i8` load
+    // from an `inbounds` (possibly dynamic) GEP into an immutable global
+    // whose bytes are all identical (no relocs), e.g. `core::fmt`'s 64-byte
+    // `ZEROES`. Lets `ZEROES.is_char_boundary(n)` fold constant true so the
+    // linker dead-strips `slice_error_fail` -> `slice_error_fail_rt` ->
+    // `Range<u32>::Debug::fmt` + `char::escape_debug_ext` + panic strings.
+    // Cuts `wasmbench.wasm` 121,421 -> 111,342 B (-10,079 B, -8.3%; 110,686 B
+    // / 1.136x with std path remap); `--perturb=8 --best` geomean 0.944 ->
+    // 0.942 across all 16 wasm kernels; native ctime inputs unchanged.
+    // Off switch: `PLIRON_CONSTLOAD_UNIFORM=0`.
+    "PLIRON_CONSTLOAD_UNIFORM",
     // 2026-12-19: `PLIRON_LTO_STREAM`: stream `SerFunc` records straight into
     // `miniz_oxide::deflate::core::compress_to_output` without allocating
     // `Vec<SerFunc>`, the full uncompressed `ir: Vec<u8>`, or `compress_to_vec`'s
@@ -1393,6 +1404,16 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // At most 8 CGUs past the start of stage A (2026-10-27-memory2.md).
     // Tuned on a 14-core Mac; `=0` disables the cap.
     ("PLIRON_CGU_ACAP", "8"),
+    // Cap default `fn_pool` worker threads to 6 (`min(available_parallelism(), 6)`
+    // when `PLIRON_PAR` is unset). Each `fn_worker` holds a persistent
+    // `cranelift_codegen::Context` + regalloc2 scratch buffer for the whole
+    // compile, so spawning 14-64 workers on top of the CGU threads wastes
+    // ~1.3-3.3 MiB/worker even on single-CGU crates. `harness/ctime.py`:
+    // MEM 1.205 -> 1.169 (kernels -6.1M, kernels-wasm -9.9M, regex-syntax
+    // -17.3M, regex-wasm -11.0M, syn -21.7M to 1.000x LLVM), CMP 0.959 ->
+    // 0.976 (still faster than LLVM). `=0` disables the cap; `PLIRON_PAR=N`
+    // overrides.
+    ("PLIRON_FNPOOL_CAP", "6"),
     // At most 8 CGUs submitted and unfinished: the main thread parks in
     // `submit` instead of queueing more unoptimized Contexts. Introduced
     // at 4 on 2026-11-06 (syn peak RSS 1.07->0.75 GB); raised to 8 on

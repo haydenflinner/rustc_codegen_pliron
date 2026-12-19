@@ -161,10 +161,6 @@ fn setup(ctx: &mut Context) -> State {
 
 #[test]
 fn constload_uniform_byte_load() {
-    if std::env::var_os("PLIRON_CONSTLOAD_UNIFORM").is_none() {
-        // SAFETY: unit test binary owns the single process env before cfg init.
-        unsafe { std::env::set_var("PLIRON_CONSTLOAD_UNIFORM", "1") };
-    }
     let mut ctx = Context::new();
     let mut st = setup(&mut ctx);
     let mut images = ImageCache::default();
