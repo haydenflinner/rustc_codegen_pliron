@@ -270,8 +270,9 @@ All measurements below used the `d86627b3` release dylib (prior to `9824ee13` on
 | **FAIL** | **`rapier-a306004de244`** | **155/0 (502.9s)** | **80/1 (973.4s)** | **`SIGILL` (signal 4)** in `rapier2d`, `rapier2d-f64`, `rapier3d`, `rapier3d-f64` + `rapier3d` doctest `PhysicsPipeline::step (line 449)` |
 
 - Isolated `rapier2d` crash (`--test-threads=1`): `pipeline::physics_pipeline::test::collider_removal_before_step` dies with `RC=132` (`SIGILL: illegal instruction`).
-- `rapier3d` doctest `crates/rapier3d/../../src/pipeline/physics_pipeline.rs - pipeline::physics_pipeline::PhysicsPipeline::step (line 449)`: `Test executable failed (terminated by signal)`.
-- Both point at the same `PhysicsPipeline::step` path on x86-64 Linux; handed off (no compiler edits in this lane).
+- **Root cause (minimized, unrelated to AVX2/YMM)**: all four core lib binaries (`rapier2d` `0xcc908`, `rapier2d-f64` `0x112e90`, `rapier3d` `0x13e488`, `rapier3d-f64` `0x109de0`) trap on **`ud2`** inside **`__pliron_llvm_x86_sse_stmxcsr`** (with `__pliron_llvm_x86_sse_ldmxcsr` immediately after it, also `ud2`). `rapier/src/utils.rs:458-479` calls `_mm_getcsr()` / `_mm_setcsr(orig | _MM_FLUSH_ZERO_ON | (1 << 6))` to enable DAZ/FTZ and restore on drop. `src/asm.rs:232` falls through to `ud2` for both intrinsics (longstanding since `ee28fc45`).
+- Unwired minimal reproducer: `tests/repro/x86_stmxcsr_ldmxcsr.rs` (`STOCK_RC=0`, `PLIRON_RC=132`, `PLIRON_AVX2_YMM=0` `RC=132`). Preserved original failing binary: `/root/pliron-cb-x64/target/repro-rapier/rapier2d.orig`.
+- `rapier3d` doctest `crates/rapier3d/../../src/pipeline/physics_pipeline.rs - pipeline::physics_pipeline::PhysicsPipeline::step (line 449)`: `Test executable failed (terminated by signal)` (`dmesg`: `rust_out[3132868] trap invalid opcode`).
 - Cloned and `cargo fetch`ed on `big-vps` for next run: `rune-f67a45eac99e`, `nushell-4c175fa99ad9`. `uiua` and `makepad` unavailable.
 
 ### Windows x86-64 NVMe SSD (`DESKTOP-E1ABTHN`, `C:\pliron-win-fast`, `d86627b3`, `BelowNormal`)
