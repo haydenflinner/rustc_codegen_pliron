@@ -293,15 +293,15 @@ fn push_stub(
     if fmt == MachO {
         write!(
             asm,
-            ".section __TEXT,__text,regular,pure_instructions\n.weak_definition {sym}\n.private_extern {sym}\n{sym}:\n{syntax}{body}{back}"
+            ".section __TEXT,__text,regular,pure_instructions\n.weak_definition {sym}\n.private_extern {sym}\n.p2align 2\n{sym}:\n{syntax}{body}{back}"
         )
         .unwrap();
     } else if fmt == Coff {
-        write!(asm, ".text\n.globl {sym}\n{sym}:\n{syntax}{body}{back}").unwrap();
+        write!(asm, ".text\n.globl {sym}\n.p2align 2\n{sym}:\n{syntax}{body}{back}").unwrap();
     } else {
         write!(
             asm,
-            ".section .text.{sym},\"ax\",@progbits\n.weak {sym}\n.hidden {sym}\n.type {sym},@function\n{sym}:\n{syntax}{body}{back}.size {sym}, .-{sym}\n.text\n"
+            ".section .text.{sym},\"ax\",@progbits\n.weak {sym}\n.hidden {sym}\n.type {sym},@function\n.p2align 2\n{sym}:\n{syntax}{body}{back}.size {sym}, .-{sym}\n.text\n"
         )
         .unwrap();
     }

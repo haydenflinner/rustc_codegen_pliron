@@ -114,7 +114,12 @@ t_unwind() { rustc $BE $stockcfg --edition 2024 tests/unwind/main.rs -o $out/unw
 # r[verify front.asm.wrapper]
 # r[verify native.asm.inproc]
 # r[verify native.asm.wrapper]
-t_asm() { rustc $BE --edition 2024 tests/asm/main.rs -o $out/asm$exe && $out/asm$exe; }
+t_asm() {
+  rustc $BE --edition 2024 tests/asm/main.rs -o $out/asm$exe && $out/asm$exe || return 1
+  # Regression for tokio-1.54.1 SIGILL: push_stub must align stubs (.p2align 2)
+  # even when preceded by odd-length inline bytes in __TEXT,__text.
+  rustc $BE -O --edition 2021 tests/asm/stub_align.rs -o $out/stub_align$exe && $out/stub_align$exe
+}
 
 # r[verify clif.vendor.x64-shani]
 t_shani() {
