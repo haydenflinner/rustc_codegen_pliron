@@ -108,6 +108,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // (269 -> 246 MiB); 5/5 SHA-256 byte-identical across ctime inputs.
     // `=0` restores the `ascent!` runs.
     "PLIRON_NOCAP_FAST",
+    // 2026-12-19: `PLIRON_NOWRITE_FAST`: replace `nowrite`'s `WriteFx`
+    // `ascent!` Datalog table with a flat `Vec<bool>` reverse-BFS solver
+    // (exact match verified by `nowrite::tests::fast_matches_ascent_writefx`).
+    // 8/8 `ctime-v2` SHA-256 byte-identical; `regex-wasm` RSS 300.2 -> 292.4 MiB.
+    // `=0` restores the `ascent!` run.
+    "PLIRON_NOWRITE_FAST",
+    // 2026-12-19: `PLIRON_REPART_PRUNE_FREF`: after `cut_copies` and
+    // `add_copy_closure` finish, demote single-foreign-copy (`<= 1`)
+    // `repart`-promoted `Internal -> External/Hidden` roots back to
+    // `Internal` if every foreign caller now holds a local copy and no
+    // static ref / opaque slot / export requires `Hidden`. Zero MEM cost;
+    // shrinks 5/6 native `ctime-v2` inputs (0 regressions, -5,232 B total):
+    // kernels -288 B, regex-syntax -400 B, syn -64 B, aho-corasick -768 B,
+    // regex-automata -3,712 B, gimli +0 B. `=0` disables.
+    "PLIRON_REPART_PRUNE_FREF",
     // 2026-12-14: Wave 6, `PLIRON_UNREACH_PHI_X64` (x86-64 only: where it
     // was measured). `unreach` threads an edge whose constants decide a
     // test toward the `unreachable` trap into the trap, so the branch that
