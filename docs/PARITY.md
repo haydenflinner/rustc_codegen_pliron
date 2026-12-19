@@ -150,6 +150,16 @@ Round 16 (`history/2026-12-19-round16-cmp-v2-clctx-fnpool4-inline-pressure.md`, 
   `cap4` overlaps `base` RSS (`-6.8..+8.1M`) at `+0.5..+3.2%` time.
 - **`INLINE_CALLER_MAX` stopped**: `cmax4000` (`regex-automata -17.9 KB`) touches only `small_sort_network::<u64>`
   in `kernels` (`-176 B`), causing `sortw +2.866%` insns/op and `+2.68%` cycles/op (`REAL loss`).
+Round 17 (`history/2026-12-19-round17-ranges-rc-jumpthread-cgu-skew.md`, 8/8 `ctime-v2` SHA256 byte-identical, gate 159/159 green):
+- **`ranges.rs` `Rc` edge maps + `jumpthread.rs` constant-factor fixes**: eliminated per-idom-hop deep
+  `HashMap`/`Vec` clones in `Ranges::{at_d,known_rel,diff_bounds}`, empty-env hash in `known()`, non-`Icmp`
+  block work in `dominated_conds()`, `FxHashSet` + early exits in `remove_dead_params_bl()`, and per-edge
+  `Vec` allocs in `NonNull::new_ext()`. `vrp+vrp_late` **`-24.5..-57.3%`** (`gimli 132.7->56.6ms`,
+  `regex-automata 472.7->212.5ms`), `jumpthread` **`-4.6..-30.3%`**, `*pipeline*` **`-11.3..-27.4%`**;
+  **`ctime-v2` `CMP` `1.039 -> 1.022` (`97 -> 98`, `v1 0.991 -> 0.965`)**. `regalloc` is only `4.3-10.1%`
+  of backend `pipe+comp` CPU time (`~90-96%` is our own passes).
+- **`regex-automata` `cgu.01` skew attributed**: rustc assigns `35.5-41.2k` raw ops to `cgu.01/02/03` vs
+  `2.2-2.7k` to `cgu.05/12` (`15-19x`), and `cgu.01` runs `1.91x/op` vs `cgu.03` (`find_fwd`, `cache_next_state`, `PikeVM`).
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),

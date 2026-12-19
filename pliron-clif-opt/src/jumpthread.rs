@@ -55,7 +55,9 @@ fn bits(func: &Function, v: Value) -> Option<u32> {
 /// Constant value of `v`: from `env`, or an `iconst` anywhere in the function.
 pub fn known(func: &Function, env: &FxHashMap<Value, u64>, v: Value) -> Option<u64> {
     let v = func.dfg.resolve_aliases(v);
-    if let Some(&c) = env.get(&v) {
+    if !env.is_empty()
+        && let Some(&c) = env.get(&v)
+    {
         return Some(c);
     }
     let ValueDef::Result(inst, 0) = func.dfg.value_def(v) else {
@@ -568,6 +570,9 @@ impl<'a> NonNull<'a> {
                 );
             }
         }
+        if nn.params.is_empty() {
+            return nn;
+        }
         // Each seeded param survives iff every edge arg feeding it
         // proves non-null on that edge. Evaluate each (param, edge)
         // check once and record which params the proof relied on;
@@ -594,6 +599,7 @@ impl<'a> NonNull<'a> {
         let mut memo = Some(FxHashMap::default());
         // Only in-edges of blocks with candidate params can evict — walk
         // those preds via the CFG instead of every edge in the function.
+        let mut args: Vec<BlockArg> = Vec::new();
         for d in func.layout.blocks() {
             let bparams = func.dfg.block_params(d);
             if !bparams.iter().any(|p| nn.params.contains(p)) {
@@ -609,7 +615,8 @@ impl<'a> NonNull<'a> {
                     if bc.block(&func.dfg.value_lists) != d {
                         continue;
                     }
-                    let args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+                    args.clear();
+                    args.extend(bc.args(&func.dfg.value_lists));
                     for (i, &p) in bparams.iter().enumerate() {
                         if !nn.params.contains(&p) {
                             continue;
@@ -4667,6 +4674,13 @@ fn dominated_conds(
         if !range2 && fs.is_empty() && env.is_empty() {
             continue;
         }
+        if !func
+            .layout
+            .block_insts(b)
+            .any(|i| matches!(func.dfg.insts[i], InstructionData::IntCompare { opcode: Opcode::Icmp, .. }))
+        {
+            continue;
+        }
         // Nearest-ancestor-first, as `facts_at` produced.
         fsv.clear();
         fsv.extend(fs.iter().rev().copied());
@@ -5315,8 +5329,14 @@ pub(crate) fn remove_dead_params_bl(
         poff[b] = nparams as u32;
         nparams += func.dfg.num_block_params(b);
     }
+    if nparams == 0 {
+        return 0;
+    }
     let mut live = vec![false; nparams];
-    let mut protected: FxHashSet<Block> = func.layout.entry_block().into_iter().collect();
+    let mut protected: SecondaryMap<Block, bool> = SecondaryMap::new();
+    if let Some(entry) = func.layout.entry_block() {
+        protected[entry] = true;
+    }
     // In-edges come from the caller's CFG (`pred_iter`) instead of a
     // per-edge (inst, dest) map built here every round. Edge args are
     // re-read on demand, so edges whose target never marks a live param
@@ -5334,7 +5354,7 @@ pub(crate) fn remove_dead_params_bl(
                     .args(&func.dfg.value_lists)
                     .any(|arg| !matches!(arg, BlockArg::Value(_)))
                 {
-                    protected.insert(target);
+                    protected[target] = true;
                 }
             }
             for &value in func.dfg.inst_args(inst) {
@@ -5342,7 +5362,7 @@ pub(crate) fn remove_dead_params_bl(
             }
             if let Some(table) = data.exception_table() {
                 for target in func.dfg.exception_tables[table].all_branches() {
-                    protected.insert(target.block(&func.dfg.value_lists));
+                    protected[target.block(&func.dfg.value_lists)] = true;
                 }
                 for item in func.dfg.exception_tables[table].items() {
                     if let ExceptionTableItem::Context(value) = item {
@@ -5354,7 +5374,7 @@ pub(crate) fn remove_dead_params_bl(
     }
 
     for &block in &blocks {
-        if protected.contains(&block) {
+        if protected[block] {
             let s = poff[block] as usize;
             for (index, is_live) in live[s..s + func.dfg.num_block_params(block)]
                 .iter_mut()
@@ -5384,9 +5404,13 @@ pub(crate) fn remove_dead_params_bl(
         }
     }
 
+    if live.iter().all(|&b| b) {
+        return 0;
+    }
+
     let mut dead: FxHashMap<Block, Vec<usize>> = FxHashMap::default();
     for &block in &blocks {
-        if protected.contains(&block) {
+        if protected[block] {
             continue;
         }
         let s = poff[block] as usize;

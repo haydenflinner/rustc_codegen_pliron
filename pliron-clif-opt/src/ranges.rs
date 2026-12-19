@@ -25,6 +25,7 @@ use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{Block, Function, InstructionData, Opcode, Type, Value, ValueDef, types};
+use std::rc::Rc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_DEPTH: u32 = 12;
@@ -136,11 +137,11 @@ pub struct Ranges {
     /// (cond value, arm taken, branch-arg → block-param bindings).
     /// Compared values that cross the edge as arguments get renamed to
     /// the param so facts reach the param's uses.
-    edge_fact: FxHashMap<Block, (Value, bool, FxHashMap<Value, Value>)>,
+    edge_fact: Rc<FxHashMap<Block, (Value, bool, FxHashMap<Value, Value>)>>,
     /// Per multi-pred block whose EVERY pred is a `brif` with a
     /// distinct other dest: one (cond, arm-into-block, arg_map) per
     /// edge. A fact holds on entry only when every edge proves it.
-    edge_facts_multi: FxHashMap<Block, Vec<(Value, bool, FxHashMap<Value, Value>)>>,
+    edge_facts_multi: Rc<FxHashMap<Block, Vec<(Value, bool, FxHashMap<Value, Value>)>>>,
     /// Block param → its single incoming source value, when every
     /// non-self edge arg names the same value (loop-preserving self
     /// edges keep the induction). One pass at construction.
@@ -401,8 +402,8 @@ impl Ranges {
             memo: FxHashMap::default(),
             visiting: FxHashSet::default(),
             work: 0,
-            edge_fact,
-            edge_facts_multi,
+            edge_fact: Rc::new(edge_fact),
+            edge_facts_multi: Rc::new(edge_facts_multi),
             param_src,
             param_incoming,
             at_memo: FxHashMap::default(),
@@ -1300,13 +1301,11 @@ impl Ranges {
         };
         let mut b = at;
         let mut hops = 0;
+        let edge_fact = Rc::clone(&self.edge_fact);
+        let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
         loop {
-            let ef = self
-                .edge_fact
-                .get(&b)
-                .map(|(c, arm, m)| (*c, *arm, m.clone()));
-            if let Some((c, arm, arg_map)) = ef {
-                if let Some(f) = self.fact(func, c, arm, v, bits, &arg_map, &mut |s: &mut Self, f2, o| {
+            if let Some((c, arm, arg_map)) = edge_fact.get(&b) {
+                if let Some(f) = self.fact(func, *c, *arm, v, bits, arg_map, &mut |s: &mut Self, f2, o| {
                     if depth < MAX_TRANS_DEPTH {
                         s.at_d(f2, dt, o, b, depth + 1)
                     } else {
@@ -1318,12 +1317,11 @@ impl Ranges {
                     }
                 }
             }
-            if let Some(edges) = self.edge_facts_multi.get(&b) {
+            if let Some(edges) = edge_facts_multi.get(&b) {
                 // Each edge's fact is conditional on arriving via that
                 // edge: `v` at `b` is the JOIN of the per-edge ranges
                 // (unconditional), but only when every edge yields a
                 // bound — one that can't leaves `v` unrestricted.
-                let edges = edges.clone();
                 let mut u = None;
                 for (c, arm, arg_map) in edges.iter() {
                     match self.fact(func, *c, *arm, v, bits, arg_map, &mut |s: &mut Self, f2, o| {
@@ -1842,15 +1840,15 @@ impl Ranges {
         }
         let mut b = at;
         let mut hops = 0;
+        let edge_fact = Rc::clone(&self.edge_fact);
+        let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
         loop {
-            if let Some((c, arm, arg_map)) = self.edge_fact.get(&b) {
-                let (c, arm, arg_map) = (*c, *arm, arg_map.clone());
-                if let Some(r) = self.edge_rel(func, c, arm, &arg_map, x, y) {
+            if let Some((c, arm, arg_map)) = edge_fact.get(&b) {
+                if let Some(r) = self.edge_rel(func, *c, *arm, arg_map, x, y) {
                     return Some(r);
                 }
             }
-            if let Some(edges) = self.edge_facts_multi.get(&b) {
-                let edges = edges.clone();
+            if let Some(edges) = edge_facts_multi.get(&b) {
                 let mut verdict = None;
                 let mut ok = true;
                 for (c, arm, arg_map) in edges.iter() {
@@ -1887,16 +1885,15 @@ impl Ranges {
         let mut hi = ry.uhi as i128 - rx.ulo as i128;
         let mut b = at;
         let mut hops = 0;
+        let edge_fact = Rc::clone(&self.edge_fact);
+        let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
         loop {
-            if let Some((c, arm, arg_map)) = self.edge_fact.get(&b) {
-                let (c, arm) = (*c, *arm);
-                let arg_map = arg_map.clone();
-                self.edge_diff(func, dt, c, arm, xb, yb, b, &arg_map, &mut lo, &mut hi);
+            if let Some((c, arm, arg_map)) = edge_fact.get(&b) {
+                self.edge_diff(func, dt, *c, *arm, xb, yb, b, arg_map, &mut lo, &mut hi);
             }
-            if let Some(edges) = self.edge_facts_multi.get(&b) {
+            if let Some(edges) = edge_facts_multi.get(&b) {
                 // Per-edge bounds are conditional on the arrival path:
                 // `D` at `b` is the union (widening) of them.
-                let edges = edges.clone();
                 let mut elo = i128::MAX;
                 let mut ehi = i128::MIN;
                 for (c, arm, arg_map) in edges.iter() {
