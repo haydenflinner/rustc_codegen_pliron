@@ -1309,10 +1309,55 @@ pub(crate) fn finish_pre(
                     Exts::default(),
                 );
             }
+            // Instrument memops before `pgo::instrument`, which splits critical
+            // edges and would otherwise alter `fingerprint(ctx, fop)`.
+            let mut mhdr_sym = None;
+            if fmt != pgo::ObjFmt::Wasm && pgo::memop_on() {
+                if let Some(mhdr) = pgo::instrument_memop(ctx, st, name, fmt) {
+                    let ptr = type_ptr(ctx);
+                    let i64t: pliron::r#type::TypeHandle =
+                        pliron::builtin::types::IntegerType::get(ctx, 64, pliron::builtin::types::Signedness::Signless).into();
+                    let void = type_void(ctx);
+                    let fty = type_func(ctx, &[ptr, i64t], void);
+                    declare_fn_sym(
+                        ctx,
+                        st,
+                        module,
+                        pgo::MEMOP_SYM,
+                        fty,
+                        Linkage::Import,
+                        Exts::default(),
+                    );
+                    let rty = type_func(ctx, &[ptr], void);
+                    declare_fn_sym(
+                        ctx,
+                        st,
+                        module,
+                        "__pliron_prof_memop_register",
+                        rty,
+                        Linkage::Import,
+                        Exts::default(),
+                    );
+                    mhdr_sym = Some(mhdr);
+                }
+            }
             let crate_id = cfg.icp.as_ref().map_or((0, 0), |c| (c.crate_id, c.crate_hash));
             let (hdr, ctor, _) = pgo::instrument(ctx, st, name, fmt, crate_id);
             if !hdr.is_empty() {
                 asm = pgo::ctor_asm(&hdr, &ctor, cfg.target.is_aarch64(), fmt);
+            }
+            if let Some(mhdr) = mhdr_sym {
+                let mctor = if ctor.is_empty() {
+                    format!("{mhdr}_ctor")
+                } else {
+                    format!("{ctor}_memop")
+                };
+                if let Some(masm) = pgo::memop_ctor_asm(&mhdr, &mctor, cfg.target.is_aarch64(), fmt) {
+                    match asm.as_mut() {
+                        Some(a) => a.push_str(&masm),
+                        None => asm = Some(masm),
+                    }
+                }
             }
         }
         if let Some(f) = env_get("PLIRON_PGO_USE") {

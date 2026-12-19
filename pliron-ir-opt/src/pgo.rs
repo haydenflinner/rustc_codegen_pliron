@@ -55,6 +55,7 @@ pub const ICALL_MAGIC: u64 = u64::from_le_bytes(*b"PLICALL2");
 /// and optional `.prof` trailer magic (`PLMEM01\0`).
 pub const MEMOP_SYM: &str = "__pliron_prof_memop";
 pub const MEMOP_MAGIC: u64 = u64::from_le_bytes(*b"PLMEM01\0");
+pub const MEMHDR_MAGIC: u64 = u64::from_le_bytes(*b"PLMHDR01");
 pub const MEMOP_SLOTS: usize = 4;
 
 pub fn memop_on() -> bool {
@@ -266,6 +267,8 @@ pub struct ProfFn {
     pub edges: Vec<(u16, u16, u64)>,
     /// Indirect-call sites in `devirt::sites` order.
     pub sites: Vec<ProfSite>,
+    /// Runtime-size memory-intrinsic sites in `memop_sites` order.
+    pub memops: Vec<MemopSite>,
 }
 
 /// One counter site: `load ctr; add 1; store ctr` at the head of `block`
@@ -772,7 +775,137 @@ pub fn instrument(
 /// by the caller so the splice resolves it (Mach-O included, where it
 /// links as `___pliron_prof_register`).
 // r[impl native.pgo.ctor]
+/// Emit the optional `PLMHDR01` memop-size profiling table + calls for a CGU
+/// (`PLIRON_PGO_MEMOP=1`, native only). Returns the `memop_hdr` symbol name when
+/// at least one runtime-size site was instrumented.
+pub fn instrument_memop(
+    ctx: &mut Context,
+    st: &mut State,
+    cgu: &str,
+    fmt: ObjFmt,
+) -> Option<String> {
+    if fmt == ObjFmt::Wasm || !memop_on() {
+        return None;
+    }
+    let cgu = sanitize(cgu);
+    let table_sym = format!("__pliron_prof_memops.{cgu}");
+    let hdr_sym = format!("__pliron_prof_memop_hdr.{cgu}");
+    let ptr_t: TypeHandle = PointerType::get(ctx, 0).into();
+    let i8t: TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
+    let i64t: TypeHandle = IntegerType::get(ctx, 64, Signedness::Signless).into();
+
+    let funcs: Vec<(String, Ptr<Operation>)> = st
+        .funcs
+        .iter()
+        .filter(|(n, f)| has_body(ctx, f.op) && !st.dead_fns.contains(*n))
+        .map(|(n, f)| (n.clone(), f.op))
+        .collect();
+    let mut recs: Vec<u8> = Vec::new();
+    let mut nsites = 0u32;
+    let mut module = None;
+    for (sym, fop) in funcs {
+        let bs = blocks(ctx, fop);
+        let sites = memop_sites(ctx, st, &bs);
+        if sites.is_empty() {
+            continue;
+        }
+        if module.is_none() {
+            module = fop.deref(ctx).get_parent_op(ctx);
+        }
+        let (fp, _) = fingerprint(ctx, fop);
+        let sh = sym_hash(&sym);
+        for (k, &(op, len)) in sites.iter().enumerate() {
+            let site = crate::sroa::mk_const(
+                ctx,
+                st,
+                ptr_t,
+                ConstVal::Sym {
+                    sym: table_sym.clone(),
+                    off: (nsites as i64 + k as i64) * (MEMOP_SLOTS as i64 * 2 + 1) * 8,
+                },
+            );
+            record_memop(ctx, st, op, site, len);
+        }
+        recs.extend_from_slice(&sh.to_le_bytes());
+        recs.extend_from_slice(&fp.to_le_bytes());
+        recs.extend_from_slice(&(sites.len() as u32).to_le_bytes());
+        recs.extend_from_slice(&0u32.to_le_bytes());
+        nsites += sites.len() as u32;
+    }
+    if nsites == 0 {
+        return None;
+    }
+    let module = module?;
+    let sec = |elf: &str, macho: &str| match fmt {
+        ObjFmt::Wasm => None,
+        ObjFmt::MachO => Some(format!("__DATA,{macho}")),
+        _ => Some(elf.to_string()),
+    };
+    let words = nsites as u64 * (MEMOP_SLOTS as u64 * 2 + 1);
+    let ty = ArrayType::get(ctx, i64t, words).into();
+    let init = crate::sroa::mk_const(ctx, st, ty, ConstVal::Zero);
+    declare_global(
+        ctx,
+        st,
+        module,
+        &table_sym,
+        GlobalInfo {
+            ty,
+            init: Some(init),
+            align: 8,
+            mutable: true,
+            tls: false,
+            linkage: Linkage::Local,
+            used: true,
+            section: sec("pliron_prof_memop", "pliron_pmemop"),
+        },
+    );
+    let recs_ty = ArrayType::get(ctx, i8t, recs.len() as u64).into();
+    let hdr_ty = StructType::get_unnamed(
+        ctx,
+        (vec![i64t, ptr_t, i64t, i64t, recs_ty], StructLayout::Unpacked),
+    )
+    .into();
+    let h0 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(MEMHDR_MAGIC as u128));
+    let h1 = crate::sroa::mk_const(ctx, st, ptr_t, ConstVal::Sym { sym: table_sym, off: 0 });
+    let h2 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(nsites as u128));
+    let h3 = crate::sroa::mk_const(ctx, st, i64t, ConstVal::Bits(recs.len() as u128));
+    let h4 = crate::sroa::mk_const(ctx, st, recs_ty, ConstVal::Bytes(recs));
+    let hdr_init = crate::sroa::mk_const(ctx, st, hdr_ty, ConstVal::Agg(vec![h0, h1, h2, h3, h4]));
+    declare_global(
+        ctx,
+        st,
+        module,
+        &hdr_sym,
+        GlobalInfo {
+            ty: hdr_ty,
+            init: Some(hdr_init),
+            align: 8,
+            mutable: false,
+            tls: false,
+            linkage: Linkage::Local,
+            used: true,
+            section: sec("pliron_prof_mhdr", "pliron_pmhdr"),
+        },
+    );
+    Some(hdr_sym)
+}
+
+pub fn memop_ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<String> {
+    ctor_asm_sym(hdr, ctor, "__pliron_prof_memop_register", aarch64, fmt)
+}
+
 pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<String> {
+    ctor_asm_sym(hdr, ctor, "__pliron_prof_register", aarch64, fmt)
+}
+
+fn ctor_asm_sym(
+    hdr: &str,
+    ctor: &str,
+    reg: &str,
+    aarch64: bool,
+    fmt: ObjFmt,
+) -> Option<String> {
     // The ctor's section lands after other text whose size need not be a
     // multiple of the instruction size (a function may end in literal
     // bytes): an A64 instruction at an odd address faults.
@@ -780,9 +913,9 @@ pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<Str
     let asm = match fmt {
         ObjFmt::Elf => {
             let body = if aarch64 {
-                format!("adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b __pliron_prof_register")
+                format!("adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b {reg}")
             } else {
-                format!("lea {hdr}(%rip), %rdi\n  jmp __pliron_prof_register")
+                format!("lea {hdr}(%rip), %rdi\n  jmp {reg}")
             };
             let slot = if aarch64 { ".xword" } else { ".quad" };
             format!(
@@ -795,14 +928,12 @@ pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<Str
             let (att, body) = if aarch64 {
                 (
                     "",
-                    format!(
-                        "adrp x0, {hdr}@PAGE\n  add x0, x0, {hdr}@PAGEOFF\n  b __pliron_prof_register"
-                    ),
+                    format!("adrp x0, {hdr}@PAGE\n  add x0, x0, {hdr}@PAGEOFF\n  b {reg}"),
                 )
             } else {
                 (
                     ".att_syntax\n",
-                    format!("lea {hdr}(%rip), %rdi\n  jmp __pliron_prof_register"),
+                    format!("lea {hdr}(%rip), %rdi\n  jmp {reg}"),
                 )
             };
             format!(
@@ -818,13 +949,13 @@ pub fn ctor_asm(hdr: &str, ctor: &str, aarch64: bool, fmt: ObjFmt) -> Option<Str
                 (
                     "",
                     format!(
-                        "adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b __pliron_prof_register"
+                        "adrp x0, {hdr}\n  add x0, x0, :lo12:{hdr}\n  b {reg}"
                     ),
                 )
             } else {
                 (
                     ".att_syntax\n",
-                    format!("lea {hdr}(%rip), %rdi\n  jmp __pliron_prof_register"),
+                    format!("lea {hdr}(%rip), %rdi\n  jmp {reg}"),
                 )
             };
             format!(
@@ -989,7 +1120,19 @@ pub fn parse(b: &[u8]) -> Option<FxHashMap<(u64, u64), ProfFn>> {
             }
         }
     }
-    let _ = parse_icalls(b, &mut p, &mut m);
+    if b.get(p..p + 8) == Some(&ICALL_MAGIC.to_le_bytes()) {
+        let _ = parse_icalls(b, &mut p, &mut m);
+    }
+    if b.get(p..p + 8) == Some(&MEMOP_MAGIC.to_le_bytes()) {
+        let mut mm: FxHashMap<(u64, u64), Vec<MemopSite>> = FxHashMap::default();
+        if parse_memops(b, &mut p, &mut mm).is_some() {
+            for (k, sites) in mm {
+                let f = m.entry(k).or_default();
+                f.fingerprint = k.1;
+                f.memops = sites;
+            }
+        }
+    }
     Some(m)
 }
 
@@ -1130,6 +1273,19 @@ pub fn load(ctx: &Context, st: &mut State, path: &str) -> usize {
             }
         }
         st.prof.insert(f.op, pf.clone());
+        if memop_on() && !pf.memops.is_empty() {
+            let min_c: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_COUNT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32);
+            let min_p: u64 = crate::env_get("PLIRON_PGO_MEMOP_MIN_PCT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50);
+            for (k, (mop, _)) in memop_sites(ctx, st, &bs).into_iter().enumerate() {
+                if let Some(h) = pf.memops.get(k).and_then(|s| s.dominant(min_c, min_p)) {
+                    st.memop_hints.insert(mop, h);
+                }
+            }
+        }
         // Edge counts per terminator's successor slot.
         for (i, b) in bs.iter().enumerate() {
             let Some(t) = terminator(ctx, *b) else {

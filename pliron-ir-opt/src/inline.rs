@@ -5616,6 +5616,9 @@ fn inline_call_impl(
                 continue;
             }
             st.intrinsics.insert(new, iname.clone());
+            if let Some(&h) = st.memop_hints.get(op) {
+                st.memop_hints.insert(new, h);
+            }
         }
         if m & OP_RMW != 0 {
             st.rmw.insert(new, st.rmw[op].clone());

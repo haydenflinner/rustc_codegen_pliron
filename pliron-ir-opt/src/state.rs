@@ -904,6 +904,9 @@ pub struct State {
     /// single-pred block counts); drives profile-weighted block layout
     /// and `expect` seeding.
     pub prof_edges: ColMap<Ptr<Operation>, Vec<u64>>,
+    /// Profiled runtime-size `memcpy`/`memmove`/`memset` hints
+    /// (`PLIRON_PGO_MEMOP=1` + `PLIRON_PGO_USE`): intrinsic op -> `(hot_size, share_pct)`.
+    pub memop_hints: ColMap<Ptr<Operation>, (u64, u64)>,
     /// `leaves` leaf-decomposition memo. Types are interned and immutable
     /// for the Context's lifetime, so the decomposition is stable for the
     /// whole CGU. `Arc` not `Rc`: `State` is `Send` (cgupool moves it to
@@ -949,6 +952,7 @@ impl State {
         self.expect.retain(lo);
         self.prof.retain(lo);
         self.prof_edges.retain(lo);
+        self.memop_hints.retain(lo);
         self.opt_skip.retain(lo);
         self.lean_discount.retain(|k, _| lo(k));
         self.dead_unopt_ops.retain(lo);
