@@ -832,11 +832,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   targets `pliron::<pass>`, `pliron::stats`, `pliron::timing`,
   `pliron::dump`). Old `PLIRON_*_DEBUG`/`_PROF` knobs map onto it
   (`KNOB_TARGETS` in `src/lib.rs`).
-- `PLIRON_STEPCACHE=1` (opt-in) — content-addressed on-disk per-step
-  cache (`~/.cache/pliron-steps`); keyed on pass sources, vendored
-  Cranelift and Cargo.lock, so edits cold-miss. Size-bounded by
-  `PLIRON_STEPCACHE_MB` (default 2048, `0` uncapped): soft-cap LRU by
-  file mtime, hits refresh; `harness/stepcache_probe.py` exercises it.
+- `PLIRON_STEPCACHE` (default on; `=0` off) — content-addressed on-disk
+  per-step/whole-pipeline cache (`~/.cache/pliron-steps`); keyed on the
+  full transitive `pliron-clif-opt` dep graph, manifests, build scripts,
+  profile/target env, and `rustc -vV` (no `git HEAD`), so unrelated
+  commits keep hits. Size-bounded by `PLIRON_STEPCACHE_MB` (default 2048,
+  `0` uncapped): soft-cap LRU by file mtime, hits refresh;
+  `harness/stepcache_probe.py` exercises it.
 - `PLIRON_MEMCACHE` (default on; `=0` off) — in-process whole-pipeline
   cache sharing optimization results across CGU-duplicate functions
   (xcgu copies, shared generics). Symbol-normalized keys, `FuncId`

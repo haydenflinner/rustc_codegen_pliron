@@ -1,4 +1,4 @@
-//! Per-step and whole-pipeline memoization (`PLIRON_STEPCACHE=1`).
+//! Per-step and whole-pipeline memoization (`PLIRON_STEPCACHE`, default on; `=0` off).
 //!
 //! A pipeline step is a pure function of `(step name, backend build id,
 //! input function state, the FnJob input maps, the `PLIRON_*` vars it

@@ -38,6 +38,21 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_STEPCACHE`: content-addressed on-disk per-step /
+    // whole-pipeline cache (`~/.cache/pliron-steps`, soft-cap LRU
+    // `PLIRON_STEPCACHE_MB` default 2048). Soundness fixes landed in `bd2c4bec`
+    // and `da4ba39d` (`ns1` data-only verbatim remap ICE fix + full transitive
+    // dep-graph `PLIRON_BUILD_ID` hash without `git HEAD`). Verified:
+    // eviction pressure (`PLIRON_STEPCACHE_MB=1`, 6/6 byte-identical across
+    // `pulldown-cmark`/`rust-json`/`regex`, 39M -> 16M LRU drop), 5-crate
+    // cold/warm eval (45/45 byte-identical, cold -0.4%..+2.3%, warm -38.6%
+    // CPU / -29.9% wall), and `crates.py --tier 1` (`d5cc2e3f`: 23/23 ok
+    // both cold 926.9s and real warm 435.4s = -53.0%, 1.45x faster than
+    // stock 632.7s, 0 pliron-only; `rustfft` SIGILL reproduces identically
+    // with `PLIRON_STEPCACHE=0`).
+    // Automatically disabled under `PLIRON_OPT_BISECT`. Off switch:
+    // `PLIRON_STEPCACHE=0`.
+    "PLIRON_STEPCACHE",
     // 2026-12-19: `PLIRON_LUTCORR`: fold dense constant-sink `llvm.switch`
     // statements into linear/correction/raw lookup tables (LLVM
     // SwitchToLookupTable), after fixing cond_br range-check dominance,
