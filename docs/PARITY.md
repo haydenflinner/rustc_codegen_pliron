@@ -89,6 +89,16 @@ card (`Overall 92`, SPD `0.928`, CMP `1.272`, MEM `1.544`, SIZ
 `1.506`, STK `1.079`) was also taken under load. Windows x86-64 was
 last measured 2026-11-29.
 
+Note: as of 2026-12-19 Round 11 (`history/2026-12-19-round11-offset-linux-jearena-ctime-v2.md`),
+`harness/ctime.py` defaults to schema **`ctime-v2`** (8 inputs: keeps all 5 `v1` inputs
+and adds `aho-corasick`, `regex-automata`, `gimli`; `--v1` replays the original 5).
+Baseline `ctime-v2` (macOS `aarch64`, `bb0cd03a`, `--runs 3`): **`CMP 1.015 (99)`**,
+**`MEM 1.188 (88)`**, **`SIZ 1.216 (86)`** (`86` incl. `wasmbench.wasm 1.136x`) —
+exposing **`regex-automata`** (`1.344x` wall, `1.381x` RSS `+203M`, `1.455x` text `+233 KB`)
+and `gimli` (`1.390x` text). On Linux `x86_64`, `pliron-cfg/src/jearena.rs`'s `_rjem_mallctl`
+lookup is a silent no-op (`MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0` cuts `syn`
+`765 -> 617M`, `-133M`, matching macOS).
+
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
   SPD `0.919` (106) -> `0.911` (107), Overall `100 -> 101`** across

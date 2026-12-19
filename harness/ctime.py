@@ -2,9 +2,9 @@
 # r[verify verify.perf.ctime]
 """Compile-time parity: stock rustc (LLVM) vs the pliron backend on fixed inputs.
 
-Usage: harness/ctime.py [--runs N] [--debug-dylib] [--only a,b] [--json OUT]
+Usage: harness/ctime.py [--runs N] [--debug-dylib] [--only a,b] [--v1] [--json OUT]
 
-Inputs (single rustc invocations, no cargo, so nothing is cached):
+Schema `ctime-v2` (default; `--v1` runs only the original 5 inputs):
   kernels         bench/wasm/lib.rs (the 16 bench kernels, ~4 kLOC) -> native rlib
   kernels-wasm    same, --target wasm32-unknown-unknown --emit obj
   regex-syntax    regex-syntax 0.8.x lib from ~/.cargo/registry (~40 kLOC) -> native rlib
@@ -13,6 +13,12 @@ Inputs (single rustc invocations, no cargo, so nothing is cached):
                   deps (proc-macro2, quote, unicode-ident) are prebuilt once with
                   stock rustc into target/ctime-deps. Deep recursive AST types:
                   the input that exposed inliner blow-ups regex-syntax hid.
+  aho-corasick    aho-corasick 1.1.x (~21 kLOC, sightglass regex dep) -> native rlib;
+                  dep memchr prebuilt once with stock rustc into target/ctime-deps.
+  regex-automata  regex-automata 0.4.x (~66 kLOC, sightglass regex core engine) ->
+                  native rlib; deps memchr, aho-corasick, regex-syntax prebuilt once.
+  gimli           gimli 0.33.x (~55 kLOC, DWARF reader, read+std, zero deps, ed 2024)
+                  -> native rlib.
 All at -O, default codegen units. Median of --runs (default 3) wall times.
 
 The backend is the release dylib (`cargo build --release`, built first):
@@ -80,6 +86,13 @@ def latest(name, major="[0-9]"):
     return max(c, key=key) if c else None
 
 
+def _ensure_dep(deps, env, crate, src, ed, *extra):
+    if not os.path.exists(os.path.join(deps, f"lib{crate}.rlib")):
+        subprocess.run([RUSTC, "-O", "--crate-name", crate, "--crate-type", "rlib", "--edition", ed,
+                        "--cap-lints", "allow", "--out-dir", deps, "-L", deps, *extra, src + "/src/lib.rs"],
+                       env=env, check=True, capture_output=True)
+
+
 def syn_args():
     """rustc args for syn, prebuilding its deps with stock rustc."""
     syn = latest("syn", "2.")
@@ -89,15 +102,11 @@ def syn_args():
     deps = os.path.join(ROOT, "target/ctime-deps")
     os.makedirs(deps, exist_ok=True)
     env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
-    def dep(crate, src, ed, *extra):
-        if not os.path.exists(os.path.join(deps, f"lib{crate}.rlib")):
-            subprocess.run([RUSTC, "-O", "--crate-name", crate, "--crate-type", "rlib", "--edition", ed,
-                            "--cap-lints", "allow", "--out-dir", deps, "-L", deps, *extra, src + "/src/lib.rs"],
-                           env=env, check=True, capture_output=True)
-    dep("unicode_ident", ui, "2018")
-    dep("proc_macro2", pm, "2021", "--cfg", 'feature="proc-macro"',
-        "--extern", f"unicode_ident={deps}/libunicode_ident.rlib")
-    dep("quote", q, "2018", "--cfg", 'feature="proc-macro"', "--extern", f"proc_macro2={deps}/libproc_macro2.rlib")
+    _ensure_dep(deps, env, "unicode_ident", ui, "2018")
+    _ensure_dep(deps, env, "proc_macro2", pm, "2021", "--cfg", 'feature="proc-macro"',
+                "--extern", f"unicode_ident={deps}/libunicode_ident.rlib")
+    _ensure_dep(deps, env, "quote", q, "2018", "--cfg", 'feature="proc-macro"',
+                "--extern", f"proc_macro2={deps}/libproc_macro2.rlib")
     feats = ["derive", "parsing", "printing", "clone-impls", "proc-macro", "full"]
     return [syn + "/src/lib.rs", "--crate-name", "syn", "--crate-type", "rlib", "--edition", "2021",
             "--cap-lints", "allow", "-L", deps,
@@ -106,7 +115,55 @@ def syn_args():
         (["--cfg", f'feature="{f}"'] for f in feats), [])
 
 
-def inputs():
+def aho_corasick_args():
+    """rustc args for aho-corasick 1.1.x (~21 kLOC, sightglass regex dep)."""
+    ac, mc = latest("aho-corasick", "1.1."), latest("memchr", "2.")
+    if not all((ac, mc)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "memchr", mc, "2021", "--cfg", 'feature="alloc"', "--cfg", 'feature="std"')
+    return [ac + "/src/lib.rs", "--crate-name", "aho_corasick", "--crate-type", "rlib", "--edition", "2021",
+            "--cap-lints", "allow", "--cfg", 'feature="std"', "--cfg", 'feature="perf-literal"',
+            "--extern", f"memchr={deps}/libmemchr.rlib"]
+
+
+def regex_automata_args():
+    """rustc args for regex-automata 0.4.x (~66 kLOC, sightglass regex core engine)."""
+    ra, mc, ac, rs = (latest("regex-automata", "0.4."), latest("memchr", "2."),
+                      latest("aho-corasick", "1.1."), latest("regex-syntax", "0.8."))
+    if not all((ra, mc, ac, rs)):
+        return None
+    deps = os.path.join(ROOT, "target/ctime-deps")
+    os.makedirs(deps, exist_ok=True)
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN)
+    _ensure_dep(deps, env, "memchr", mc, "2021", "--cfg", 'feature="alloc"', "--cfg", 'feature="std"')
+    _ensure_dep(deps, env, "aho_corasick", ac, "2021", "--cfg", 'feature="std"', "--cfg", 'feature="perf-literal"',
+                "--extern", f"memchr={deps}/libmemchr.rlib")
+    _ensure_dep(deps, env, "regex_syntax", rs, "2021", "--cfg", 'feature="std"', "--cfg", 'feature="unicode"')
+    feats = ["std", "alloc", "syntax", "perf", "perf-literal", "perf-inline", "unicode",
+             "meta", "nfa", "nfa-pikevm", "nfa-backtrack", "nfa-thompson",
+             "dfa", "dfa-build", "dfa-search", "dfa-onepass", "hybrid"]
+    return [ra + "/src/lib.rs", "--crate-name", "regex_automata", "--crate-type", "rlib", "--edition", "2021",
+            "--cap-lints", "allow",
+            "--extern", f"memchr={deps}/libmemchr.rlib",
+            "--extern", f"aho_corasick={deps}/libaho_corasick.rlib",
+            "--extern", f"regex_syntax={deps}/libregex_syntax.rlib"] + sum(
+        (["--cfg", f'feature="{f}"'] for f in feats), [])
+
+
+def gimli_args():
+    """rustc args for gimli 0.33.x (~55 kLOC, DWARF reader, zero external deps)."""
+    g = latest("gimli", "0.33.")
+    if not g:
+        return None
+    return [g + "/src/lib.rs", "--crate-name", "gimli", "--crate-type", "rlib", "--edition", "2024",
+            "--cap-lints", "allow", "--cfg", 'feature="read-core"', "--cfg", 'feature="read"',
+            "--cfg", 'feature="std"']
+
+
+def inputs(v1=False):
     k = os.path.join(ROOT, "bench/wasm/lib.rs")
     out = {
         "kernels": [k, "--crate-type", "rlib", "--edition", "2021"],
@@ -121,6 +178,13 @@ def inputs():
     sa = syn_args()
     if sa:
         out["syn"] = sa
+    if not v1:
+        for name, fn in (("aho-corasick", aho_corasick_args),
+                         ("regex-automata", regex_automata_args),
+                         ("gimli", gimli_args)):
+            args = fn()
+            if args:
+                out[name] = args
     return out
 
 
@@ -217,15 +281,17 @@ def main():
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--debug-dylib", action="store_true")
     ap.add_argument("--only", default="")
+    ap.add_argument("--v1", action="store_true", help="only the original 5 inputs (ctime-v1)")
     ap.add_argument("--json", default=os.path.join(ROOT, "target/parity/ctime.json"))
     a = ap.parse_args()
     prof = "debug" if a.debug_dylib else "release"
     subprocess.run(["cargo", "build", "-q"] + ([] if a.debug_dylib else ["--release"]), cwd=ROOT, check=True)
     backend = os.path.join(ROOT, f"target/{prof}/{LIB}rustc_codegen_pliron.{SO}")
     only = set(filter(None, a.only.split(",")))
+    schema = "ctime-v1" if a.v1 else "ctime-v2"
     rows = []
-    print(f"{'input':<14} {'LLVM':>9} {'pliron':>9} {'ratio':>7}   ({prof} dylib, median of {a.runs}; peak RSS and output size go to the JSON)")
-    for name, args in inputs().items():
+    print(f"{'input':<14} {'LLVM':>9} {'pliron':>9} {'ratio':>7}   ({schema}, {prof} dylib, median of {a.runs}; peak RSS and output size go to the JSON)")
+    for name, args in inputs(v1=a.v1).items():
         if only and name not in only:
             continue
         res, rss, size = {}, {}, {}
@@ -253,7 +319,7 @@ def main():
               f"{name:<14} {f(res['llvm'])} {f(res['pliron'])}       -", flush=True)
     os.makedirs(os.path.dirname(a.json), exist_ok=True)
     rev = subprocess.run(SH + ["harness/src-rev.sh"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    json.dump({"rev": rev, "profile": prof, "runs": a.runs, "rows": rows, "when": int(time.time())},
+    json.dump({"schema": schema, "rev": rev, "profile": prof, "runs": a.runs, "rows": rows, "when": int(time.time())},
               open(a.json, "w"), indent=1)
 
 

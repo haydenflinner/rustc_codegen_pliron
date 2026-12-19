@@ -166,6 +166,7 @@ def correctness():
 def card(native, wasm, sizes, ctime, stack):
     """[(code, name, weight, ratio, detail)] for the categories with data."""
     rows = (ctime or {}).get("rows", [])
+    schema = (ctime or {}).get("schema", "ctime-v1")
     col = lambda k: [r[k] for r in rows if r.get(k)]
     gn, gw = geomean([r["ratio"] for r in native.values()]), geomean([r["ratio"] for r in wasm.values()])
     spd = geomean([g for g in (gn, gw) if g])
@@ -173,10 +174,10 @@ def card(native, wasm, sizes, ctime, stack):
     cor = correctness()
     have = {
         "SPD": (spd, " · ".join(f"{k} {g:.3f}" for k, g in (("native", gn), ("wasm", gw)) if g)),
-        "CMP": (geomean(col("ratio")), f"{len(col('ratio'))} inputs"),
-        "MEM": (geomean(col("rss_ratio")), f"peak RSS, {len(col('rss_ratio'))} inputs"),
+        "CMP": (geomean(col("ratio")), f"{len(col('ratio'))} inputs ({schema})"),
+        "MEM": (geomean(col("rss_ratio")), f"peak RSS, {len(col('rss_ratio'))} inputs ({schema})"),
         "SIZ": (geomean(col("size_ratio") + ([wsz] if wsz else [])),
-                f"machine code, {len(col('size_ratio'))} inputs" + (f" + wasm module {wsz:.2f}" if wsz else "")),
+                f"machine code, {len(col('size_ratio'))} inputs ({schema})" + (f" + wasm module {wsz:.2f}" if wsz else "")),
         "STK": ((stack or {}).get("ratio"),
                 f"{stack['input']}, {stack['shared_fns']} shared fns" if stack else ""),
         "COR": (geomean([r for r, _ in cor.values()]), " · ".join(f"{k}: {d}" for k, (_, d) in cor.items())),
