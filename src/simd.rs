@@ -1781,6 +1781,82 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            "llvm.x86.avx2.gather.d.d"
+            | "llvm.x86.avx2.gather.d.d.256"
+            | "llvm.x86.avx2.gather.d.q"
+            | "llvm.x86.avx2.gather.d.q.256"
+            | "llvm.x86.avx2.gather.q.d"
+            | "llvm.x86.avx2.gather.q.d.256"
+            | "llvm.x86.avx2.gather.q.q"
+            | "llvm.x86.avx2.gather.q.q.256"
+            | "llvm.x86.avx2.gather.d.pd"
+            | "llvm.x86.avx2.gather.d.pd.256"
+            | "llvm.x86.avx2.gather.q.pd"
+            | "llvm.x86.avx2.gather.q.pd.256"
+            | "llvm.x86.avx2.gather.d.ps"
+            | "llvm.x86.avx2.gather.d.ps.256"
+            | "llvm.x86.avx2.gather.q.ps"
+            | "llvm.x86.avx2.gather.q.ps.256" => {
+                // Scalarized AVX2 gather emulation: for each lane `i`, test the
+                // MSB of `mask[i]`; only branch to load `*(base + sext(off[i]) * scale)`
+                // when set (masked-off lanes must never fault), else keep `src[i]`.
+                // `q.d` and `q.ps` have fewer index lanes than result lanes; Intel
+                // SDM specifies upper result lanes are always zeroed.
+                let (_, ret_elem) = self.elem_of(args[0].layout.ty);
+                let et = self.element_type(ret);
+                let elem_bytes = if name.contains(".pd") || name.contains(".q") && !name.contains(".q.d") && !name.contains(".q.ps") {
+                    8u64
+                } else {
+                    4u64
+                };
+                let it = if elem_bytes == 8 { self.type_i64() } else { self.type_i32() };
+                let zero_it = self.const_int(it, 0);
+                let zero_et = if ret_elem.float { self.bitcast(zero_it, et) } else { zero_it };
+                let off_bits = if name.contains(".gather.q.") { 64u64 } else { 32u64 };
+                let isz = self.type_isize();
+                let ptr_bits = self.tcx.sess.target.pointer_width as u64;
+                let i8_ty = self.type_i8();
+                let one = rustc_abi::Align::ONE;
+                let srcs = self.arg_lanes(&args[0]);
+                let base = a(1);
+                let offs = self.arg_lanes(&args[2]);
+                let masks = self.arg_lanes(&args[3]);
+                let scale = self.zext(a(4), isz);
+                let slot = self.alloca(rustc_abi::Size::from_bytes(elem_bytes), one);
+                let mut out = Vec::with_capacity(srcs.len());
+                for i in 0..srcs.len() {
+                    if i >= offs.len() {
+                        out.push(zero_et);
+                        continue;
+                    }
+                    let m_bits = if ret_elem.float {
+                        self.bitcast(masks[i], it)
+                    } else {
+                        masks[i]
+                    };
+                    let cond = self.icmp(IntPredicate::IntSLT, m_bits, zero_it);
+                    self.store(srcs[i], slot, one);
+                    let load_bb = self.append_sibling_block("gather_ld");
+                    let join_bb = self.append_sibling_block("gather_jn");
+                    self.cond_br(cond, load_bb, join_bb);
+                    self.switch_to_block(load_bb);
+                    let idx = if off_bits < ptr_bits {
+                        self.sext(offs[i], isz)
+                    } else if off_bits > ptr_bits {
+                        self.trunc(offs[i], isz)
+                    } else {
+                        offs[i]
+                    };
+                    let byte_off = self.mul(idx, scale);
+                    let p = self.gep(i8_ty, base, &[byte_off]);
+                    let val = self.load(et, p, one);
+                    self.store(val, slot, one);
+                    self.br(join_bb);
+                    self.switch_to_block(join_bb);
+                    out.push(self.load(et, slot, one));
+                }
+                Some(self.build_vec(ret, out))
+            }
             "llvm.x86.avx2.permd" | "llvm.x86.avx2.permps" => {
                 if self.native_128(ret) {
                     return Some(self.intrinsic("pliron.vswizzle", ret, &[a(0), a(1)]));

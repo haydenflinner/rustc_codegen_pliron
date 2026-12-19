@@ -231,6 +231,112 @@ mod x64 {
         h
     }
 
+    // All 16 AVX2 gather intrinsics (rustfft raders shape): negative signed
+    // offsets, masked-off lanes pointing to null, and upper-lane zeroing on
+    // q.d / q.ps.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avx2_gather_ops() -> u64 {
+        let mut h = 0u64;
+        let data_i32 = [10i32, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        let data_i64 = [11i64, 22, 33, 44, 55, 66, 77, 88];
+        let data_f32 = [1.5f32, -2.5, 3.25, -4.75, 5.5, -6.25, 7.75, -8.5];
+        let data_f64 = [1.25f64, -2.5, 3.75, -5.0, 6.25, -7.5, 8.75, -10.0];
+        let p_i32 = data_i32.as_ptr().add(4);
+        let p_i64 = data_i64.as_ptr().add(3);
+        let p_f32 = data_f32.as_ptr().add(3);
+        let p_f64 = data_f64.as_ptr().add(3);
+        let idx32_4 = _mm_setr_epi32(-2, 0, 3, 1);
+        let idx32_8 = _mm256_setr_epi32(-3, 2, -1, 4, 0, 5, -2, 1);
+        let idx64_2 = _mm_set_epi64x(2, -1);
+        let idx64_4 = _mm256_setr_epi64x(-2, 0, 3, -1);
+
+        let src_d4 = _mm_setr_epi32(1001, 1002, 1003, 1004);
+        let src_d8 = _mm256_setr_epi32(1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008);
+        let src_q2 = _mm_set_epi64x(2002, 2001);
+        let src_q4 = _mm256_setr_epi64x(2001, 2002, 2003, 2004);
+        let src_ps4 = _mm_setr_ps(11.0, 12.0, 13.0, 14.0);
+        let src_ps8 = _mm256_setr_ps(11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0);
+        let src_pd2 = _mm_setr_pd(21.0, 22.0);
+        let src_pd4 = _mm256_setr_pd(21.0, 22.0, 23.0, 24.0);
+
+        let m_d4 = _mm_setr_epi32(-1, 0, -1, 0);
+        let m_d8 = _mm256_setr_epi32(-1, 0, 0, -1, -1, 0, -1, 0);
+        let m_q2 = _mm_set_epi64x(0, -1);
+        let m_q4 = _mm256_setr_epi64x(0, -1, -1, 0);
+        let m_ps4 = _mm_castsi128_ps(m_d4);
+        let m_ps8 = _mm256_castsi256_ps(m_d8);
+        let m_pd2 = _mm_castsi128_pd(m_q2);
+        let m_pd4 = _mm256_castsi256_pd(m_q4);
+
+        let mut o32_4 = [0u32; 4];
+        let mut o32_8 = [0u32; 8];
+        let mut o64_2 = [0u64; 2];
+        let mut o64_4 = [0u64; 4];
+
+        for v in [
+            _mm_i32gather_epi32::<4>(p_i32, idx32_4),
+            _mm_mask_i32gather_epi32::<4>(src_d4, p_i32, idx32_4, m_d4),
+            _mm_mask_i32gather_epi32::<4>(src_d4, std::ptr::null(), idx32_4, _mm_setzero_si128()),
+            _mm_i64gather_epi32::<4>(p_i32, idx64_2),
+            _mm_mask_i64gather_epi32::<4>(src_d4, p_i32, idx64_2, m_d4),
+            _mm256_i64gather_epi32::<4>(p_i32, idx64_4),
+            _mm256_mask_i64gather_epi32::<4>(src_d4, p_i32, idx64_4, m_d4),
+            _mm_castps_si128(_mm_i32gather_ps::<4>(p_f32, idx32_4)),
+            _mm_castps_si128(_mm_mask_i32gather_ps::<4>(src_ps4, p_f32, idx32_4, m_ps4)),
+            _mm_castps_si128(_mm_i64gather_ps::<4>(p_f32, idx64_2)),
+            _mm_castps_si128(_mm_mask_i64gather_ps::<4>(src_ps4, p_f32, idx64_2, m_ps4)),
+            _mm_castps_si128(_mm256_i64gather_ps::<4>(p_f32, idx64_4)),
+            _mm_castps_si128(_mm256_mask_i64gather_ps::<4>(src_ps4, p_f32, idx64_4, m_ps4)),
+        ] {
+            _mm_storeu_si128(o32_4.as_mut_ptr() as *mut __m128i, v);
+            for x in o32_4 {
+                h = h.rotate_left(7) ^ x as u64;
+            }
+        }
+        for v in [
+            _mm256_i32gather_epi32::<4>(p_i32, idx32_8),
+            _mm256_mask_i32gather_epi32::<4>(src_d8, p_i32, idx32_8, m_d8),
+            _mm256_castps_si256(_mm256_i32gather_ps::<4>(p_f32, idx32_8)),
+            _mm256_castps_si256(_mm256_mask_i32gather_ps::<4>(src_ps8, p_f32, idx32_8, m_ps8)),
+        ] {
+            _mm256_storeu_si256(o32_8.as_mut_ptr() as *mut __m256i, v);
+            for x in o32_8 {
+                h = h.rotate_left(9) ^ x as u64;
+            }
+        }
+        for v in [
+            _mm_i32gather_epi64::<8>(p_i64, idx32_4),
+            _mm_mask_i32gather_epi64::<8>(src_q2, p_i64, idx32_4, m_q2),
+            _mm_i64gather_epi64::<8>(p_i64, idx64_2),
+            _mm_mask_i64gather_epi64::<8>(src_q2, p_i64, idx64_2, m_q2),
+            _mm_castpd_si128(_mm_i32gather_pd::<8>(p_f64, idx32_4)),
+            _mm_castpd_si128(_mm_mask_i32gather_pd::<8>(src_pd2, p_f64, idx32_4, m_pd2)),
+            _mm_castpd_si128(_mm_i64gather_pd::<8>(p_f64, idx64_2)),
+            _mm_castpd_si128(_mm_mask_i64gather_pd::<8>(src_pd2, p_f64, idx64_2, m_pd2)),
+        ] {
+            _mm_storeu_si128(o64_2.as_mut_ptr() as *mut __m128i, v);
+            for x in o64_2 {
+                h = h.rotate_left(11) ^ x;
+            }
+        }
+        for v in [
+            _mm256_i32gather_epi64::<8>(p_i64, idx32_4),
+            _mm256_mask_i32gather_epi64::<8>(src_q4, p_i64, idx32_4, m_q4),
+            _mm256_i64gather_epi64::<8>(p_i64, idx64_4),
+            _mm256_mask_i64gather_epi64::<8>(src_q4, p_i64, idx64_4, m_q4),
+            _mm256_castpd_si256(_mm256_i32gather_pd::<8>(p_f64, idx32_4)),
+            _mm256_castpd_si256(_mm256_mask_i32gather_pd::<8>(src_pd4, p_f64, idx32_4, m_pd4)),
+            _mm256_castpd_si256(_mm256_i64gather_pd::<8>(p_f64, idx64_4)),
+            _mm256_castpd_si256(_mm256_mask_i64gather_pd::<8>(src_pd4, p_f64, idx64_4, m_pd4)),
+        ] {
+            _mm256_storeu_si256(o64_4.as_mut_ptr() as *mut __m256i, v);
+            for x in o64_4 {
+                h = h.rotate_left(13) ^ x;
+            }
+        }
+        h
+    }
+
     // Must never inline avx2_ops into baseline caller.
     #[inline(never)]
     pub fn baseline_dispatch(run_avx2: bool, a: [u8; 32], m: [u8; 32], x: u64) -> u64 {
@@ -297,6 +403,7 @@ fn main() {
                 0i32, 1, -1, 16_777_216, 16_777_217, -16_777_217, i32::MAX, i32::MIN,
             ]);
             println!("{:016x}", unsafe { x64::avx2_convert_ops(di) });
+            println!("{:016x}", unsafe { x64::avx2_gather_ops() });
         }
     }
 }
