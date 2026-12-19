@@ -256,24 +256,28 @@ tier 2: 10 crates; all 34 green).
 
 ### Remaining environment notes
 - **Windows (`DESKTOP-E1ABTHN`)**: release `rustc_codegen_pliron.dll` (`49.2 MB`) built cleanly in `10m 51s` (`BelowNormal`) in `D:\pliron-win-card` (external `Elements` USB HDD). Moving the runner to internal NVMe SSD `C:\pliron-win-fast` resolved the HDD/SSH timeouts (archived JSONs to `D:\pliron-win-card\target\parity\`, cleaned `C:\pliron-win-fast` back to `24.3 GB` free).
-- **Tier 3 (`big-vps`)**: `prql` and `rapier` completed below; `rune` and `nushell` are cloned and `cargo fetch`ed under `/root/pliron-cb-x64/target/crates/src/`; `uiua`/`makepad` are absent on both macOS and `big-vps`.
+- **Tier 3 (`big-vps`)**: all 4 available apps completed below (`prql`, `rune`, `nushell` **ok**, `rapier` **FAIL** due to `stmxcsr`/`ldmxcsr` `ud2` stubs); `uiua`/`makepad` are absent on both macOS and `big-vps`.
 
-## 6. Round 4: `big-vps` tier-3 (`prql`, `rapier`) and Windows NVMe `ctime-v3`/`appbench-ext` (`d86627b3`)
+## 6. Round 4: `big-vps` tier-3 (4/4 available apps) and Windows NVMe `ctime-v3`/`appbench-ext` (`d86627b3`)
 
-All measurements below used the `d86627b3` release dylib (prior to `9824ee13` on `main`, which landed `mem-siz`'s `aarch64` `fft_f64` work and `bd2c4bec` stepcache fixes).
+All measurements below used the `d86627b3` release dylib (prior to `b2cd531e` on `main`, which landed `mem-siz`'s `aarch64` `fft_f64` work, `PLIRON_PGO_INLINE_TWOPHASE`/`MEMOP`, `PLIRON_AVX1_YMM`/`VSHUF256_SPLIT`/`VEC_FMA`, and `bd2c4bec` stepcache fixes).
 
-### `big-vps` x86-64 tier-3 partial (`--deps stock --jobs 4`, `nice -n 10`, under `/tmp/dsa-build.lock`)
+### `big-vps` x86-64 tier-3 (`--deps stock --jobs 4`, `nice -n 10`, under `/tmp/dsa-build.lock`)
 
 | status | crate | stock pass/fail (s) | pliron pass/fail (s) | pliron-only failure |
 |---|---|---|---|---|
 | ok | `prql-28bbf13c0482` | 543/15 (222.6s) | 543/15 (441.9s) | 0 |
 | **FAIL** | **`rapier-a306004de244`** | **155/0 (502.9s)** | **80/1 (973.4s)** | **`SIGILL` (signal 4)** in `rapier2d`, `rapier2d-f64`, `rapier3d`, `rapier3d-f64` + `rapier3d` doctest `PhysicsPipeline::step (line 449)` |
+| ok | `rune-f67a45eac99e` | 608/2 (340.0s) | 608/2 (391.9s) | 0 *(w/ OpenSSL 3.5.9 dev)* |
+| ok | `nushell-4c175fa99ad9` | 3504/5 (2041.8s) | 3504/5 (2503.5s) | 0 *(w/ OpenSSL 3.5.9 dev)* |
+
+- First `rune` run printed a false **`ok 0/0`** because `openssl-sys` failed without `OPENSSL_LIB_DIR`/`OPENSSL_INCLUDE_DIR`/`PKG_CONFIG_PATH` and `harness/crates.py:230` only checked `"could not compile"`. Fixed `crates.py` to also match `"warning: build failed, waiting for other jobs to finish"`, `"error: build failed"`, and non-zero `0/0` exits; cleared poisoned `stock-cache` entry and re-ran cleanly with `/nix/store/*-openssl-3.5.9*`.
 
 - Isolated `rapier2d` crash (`--test-threads=1`): `pipeline::physics_pipeline::test::collider_removal_before_step` dies with `RC=132` (`SIGILL: illegal instruction`).
 - **Root cause (minimized, unrelated to AVX2/YMM)**: all four core lib binaries (`rapier2d` `0xcc908`, `rapier2d-f64` `0x112e90`, `rapier3d` `0x13e488`, `rapier3d-f64` `0x109de0`) trap on **`ud2`** inside **`__pliron_llvm_x86_sse_stmxcsr`** (with `__pliron_llvm_x86_sse_ldmxcsr` immediately after it, also `ud2`). `rapier/src/utils.rs:458-479` calls `_mm_getcsr()` / `_mm_setcsr(orig | _MM_FLUSH_ZERO_ON | (1 << 6))` to enable DAZ/FTZ and restore on drop. `src/asm.rs:232` falls through to `ud2` for both intrinsics (longstanding since `ee28fc45`).
 - Unwired minimal reproducer: `tests/repro/x86_stmxcsr_ldmxcsr.rs` (`STOCK_RC=0`, `PLIRON_RC=132`, `PLIRON_AVX2_YMM=0` `RC=132`). Preserved original failing binary: `/root/pliron-cb-x64/target/repro-rapier/rapier2d.orig`.
 - `rapier3d` doctest `crates/rapier3d/../../src/pipeline/physics_pipeline.rs - pipeline::physics_pipeline::PhysicsPipeline::step (line 449)`: `Test executable failed (terminated by signal)` (`dmesg`: `rust_out[3132868] trap invalid opcode`).
-- Cloned and `cargo fetch`ed on `big-vps` for next run: `rune-f67a45eac99e`, `nushell-4c175fa99ad9`. `uiua` and `makepad` unavailable.
+- `uiua` and `makepad` unavailable on both macOS and `big-vps`.
 
 ### Windows x86-64 NVMe SSD (`DESKTOP-E1ABTHN`, `C:\pliron-win-fast`, `d86627b3`, `BelowNormal`)
 

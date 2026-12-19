@@ -227,7 +227,11 @@ def run_tests(src, side, args, lib, jobs, timeout, release, deps_stock=False):
         if m:
             res["passed"] += int(m.group(1))
             res["failed"] += int(m.group(2))
-    res["build_error"] = "could not compile" in log
+    res["build_error"] = any(s in log for s in (
+        "could not compile",
+        "warning: build failed, waiting for other jobs to finish",
+        "error: build failed",
+    )) or (rc != 0 and rc != "timeout" and res["passed"] == 0 and res["failed"] == 0 and not res["fails"])
     res["ice"] = any(s in log for s in ("internal compiler error", "pipeline broke", "error: the compiler unexpectedly panicked"))
     res["fails"] = sorted(set(res["fails"]))
     return res, log
