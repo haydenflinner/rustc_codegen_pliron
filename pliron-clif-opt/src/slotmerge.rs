@@ -61,25 +61,33 @@ fn iconst_zero(func: &Function, v: Value) -> bool {
 // flow into destination params (a try_call's *return* payload inherits
 // the call args' union); every other inst's results take the union of
 // its args' sets. `wl`/`inq` are the caller's initial worklist.
-fn propagate(
+fn propagate<'a>(
     func: &Function,
     users: &SecondaryMap<Value, Vec<Inst>>,
     map: &mut SecondaryMap<Value, Vec<StackSlot>>,
-    mut wl: VecDeque<Inst>,
-    mut inq: FxHashSet<Inst>,
+    mut wl: crate::arena::ArenaVec<'a, Inst>,
+    mut inq: crate::arena::ArenaSet<'a, Inst>,
     contains: Option<&Vec<FxHashSet<StackSlot>>>,
     skip_loads: bool,
     ptr_bits: u32,
+    arena: crate::arena::BumpRef<'a>,
 ) {
-    while let Some(i) = wl.pop_front() {
+    let mut head = 0usize;
+    let mut call_slots: crate::arena::ArenaVec<'a, StackSlot> = crate::arena::vec_in(arena);
+    let mut s0: crate::arena::ArenaVec<'a, StackSlot> = crate::arena::vec_in(arena);
+    let mut src: crate::arena::ArenaVec<'a, StackSlot> = crate::arena::vec_in(arena);
+    let mut acc: crate::arena::ArenaVec<'a, StackSlot> = crate::arena::vec_in(arena);
+    while head < wl.len() {
+        let i = wl[head];
+        head += 1;
         inq.remove(&i);
         if func.dfg.insts[i].opcode().is_branch() {
-            let call_slots: Vec<StackSlot> = if func.dfg.insts[i].opcode().is_call() {
-                let mut v = Vec::new();
+            call_slots.clear();
+            if func.dfg.insts[i].opcode().is_call() {
                 for &a in func.dfg.inst_args(i) {
                     for &s in &map[func.dfg.resolve_aliases(a)] {
-                        if !v.contains(&s) {
-                            v.push(s);
+                        if !call_slots.contains(&s) {
+                            call_slots.push(s);
                         }
                     }
                 }
@@ -87,19 +95,17 @@ fn propagate(
                 // payloads it returns may name any slot reachable
                 // through the arg's bytes, not just the arg's slot.
                 if let Some(c) = contains {
-                    let s0: Vec<StackSlot> = v.clone();
-                    for s in s0 {
+                    s0.clear();
+                    s0.extend_from_slice(&call_slots);
+                    for &s in &s0 {
                         for &s2 in &c[s.index()] {
-                            if !v.contains(&s2) {
-                                v.push(s2);
+                            if !call_slots.contains(&s2) {
+                                call_slots.push(s2);
                             }
                         }
                     }
                 }
-                v
-            } else {
-                Vec::new()
-            };
+            }
             for bc in func.dfg.insts[i]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
             {
@@ -130,16 +136,17 @@ fn propagate(
                 };
                 for (k, ba) in bc.args(&func.dfg.value_lists).enumerate() {
                     let is_ret = matches!(ba, BlockArg::TryCallRet(_));
-                    let src: Vec<StackSlot> = match ba {
-                        BlockArg::Value(v) => map[func.dfg.resolve_aliases(v)].clone(),
+                    src.clear();
+                    match ba {
+                        BlockArg::Value(v) => src.extend_from_slice(&map[func.dfg.resolve_aliases(v)]),
                         // A normal-return payload can be the arg pointer
                         // itself (`fn(&T) -> &T`). The exception payload
                         // can't: the unwinder's object is fresh memory,
                         // and a pointer a callee could stash inside it
                         // already escaped via the call's own arg handling.
-                        BlockArg::TryCallRet(_) => call_slots.clone(),
-                        BlockArg::TryCallExn(_) => Vec::new(),
-                    };
+                        BlockArg::TryCallRet(_) => src.extend_from_slice(&call_slots),
+                        BlockArg::TryCallExn(_) => {}
+                    }
                     if src.is_empty() {
                         continue;
                     }
@@ -165,7 +172,7 @@ fn propagate(
                     if grew {
                         for &u in &users[p] {
                             if inq.insert(u) {
-                                wl.push_back(u);
+                                wl.push(u);
                             }
                         }
                     }
@@ -200,7 +207,7 @@ fn propagate(
         {
             continue;
         }
-        let mut acc: Vec<StackSlot> = Vec::new();
+        acc.clear();
         for &a in func.dfg.inst_args(i) {
             for &s in &map[func.dfg.resolve_aliases(a)] {
                 if !acc.contains(&s) {
@@ -246,7 +253,7 @@ fn propagate(
             if grew {
                 for &u in &users[r] {
                     if inq.insert(u) {
-                        wl.push_back(u);
+                        wl.push(u);
                     }
                 }
             }
@@ -1901,51 +1908,55 @@ fn run_impl(
     // address's slots). Both propagate over args like `derived` above;
     // a `try_call`'s payloads conservatively inherit call-arg unions.
     let mut derived: SecondaryMap<Value, Vec<StackSlot>> = SecondaryMap::new();
-    let mut wl: VecDeque<Inst> = VecDeque::new();
-    let mut inq: FxHashSet<Inst> = FxHashSet::default();
-    for &b in &order {
-        for i in func.layout.block_insts(b) {
-            if let InstructionData::StackAddr { stack_slot, .. } = func.dfg.insts[i]
-                && let Some(&r) = func.dfg.inst_results(i).first()
-            {
-                let r = func.dfg.resolve_aliases(r);
-                if !derived[r].contains(&stack_slot) {
-                    derived[r].push(stack_slot);
-                }
-            }
-            inq.insert(i);
-            wl.push_back(i);
-        }
-    }
     let ptr_bits = crate::target::ptr_type(target).bits();
-    propagate(func, &users, &mut derived, wl, inq, None, true, ptr_bits);
+    crate::arena::with_tls(|arena| {
+        let mut wl: crate::arena::ArenaVec<'_, Inst> = crate::arena::vec_in(arena);
+        let mut inq: crate::arena::ArenaSet<'_, Inst> = crate::arena::set_in(arena);
+        for &b in &order {
+            for i in func.layout.block_insts(b) {
+                if let InstructionData::StackAddr { stack_slot, .. } = func.dfg.insts[i]
+                    && let Some(&r) = func.dfg.inst_results(i).first()
+                {
+                    let r = func.dfg.resolve_aliases(r);
+                    if !derived[r].contains(&stack_slot) {
+                        derived[r].push(stack_slot);
+                    }
+                }
+                inq.insert(i);
+                wl.push(i);
+            }
+        }
+        propagate(func, &users, &mut derived, wl, inq, None, true, ptr_bits, arena);
+    });
 
     // `from_bytes` seeds: every load's results carry the byte image of
     // the slot its address derives from — an aggregate copy moves
     // contained pointers with it, so a store of the loaded bytes into
     // another slot must flow those pointers dst-ward.
     let mut from_bytes: SecondaryMap<Value, Vec<StackSlot>> = SecondaryMap::new();
-    let mut wl: VecDeque<Inst> = VecDeque::new();
-    let mut inq: FxHashSet<Inst> = FxHashSet::default();
-    for &b in &order {
-        for i in func.layout.block_insts(b) {
-            if func.dfg.insts[i].opcode().can_load() {
-                if let Some(&a) = func.dfg.inst_args(i).first() {
-                    for &s in &derived[func.dfg.resolve_aliases(a)] {
-                        for &r in func.dfg.inst_results(i) {
-                            let r = func.dfg.resolve_aliases(r);
-                            if !from_bytes[r].contains(&s) {
-                                from_bytes[r].push(s);
+    crate::arena::with_tls(|arena| {
+        let mut wl: crate::arena::ArenaVec<'_, Inst> = crate::arena::vec_in(arena);
+        let mut inq: crate::arena::ArenaSet<'_, Inst> = crate::arena::set_in(arena);
+        for &b in &order {
+            for i in func.layout.block_insts(b) {
+                if func.dfg.insts[i].opcode().can_load() {
+                    if let Some(&a) = func.dfg.inst_args(i).first() {
+                        for &s in &derived[func.dfg.resolve_aliases(a)] {
+                            for &r in func.dfg.inst_results(i) {
+                                let r = func.dfg.resolve_aliases(r);
+                                if !from_bytes[r].contains(&s) {
+                                    from_bytes[r].push(s);
+                                }
                             }
                         }
                     }
                 }
+                inq.insert(i);
+                wl.push(i);
             }
-            inq.insert(i);
-            wl.push_back(i);
         }
-    }
-    propagate(func, &users, &mut from_bytes, wl, inq, None, false, ptr_bits);
+        propagate(func, &users, &mut from_bytes, wl, inq, None, false, ptr_bits, arena);
+    });
 
     // Per-slot use positions and live interval [lo, hi] (`u32::MAX` hi is
     // normalized to `last` afterwards).
@@ -2291,48 +2302,51 @@ fn run_impl(
         // A load result may hold the address of any slot the source's
         // bytes contain — the reconstituted pointer attributes its
         // uses to the pointee, not the container.
-        let mut wl2: VecDeque<Inst> = VecDeque::new();
-        let mut inq2: FxHashSet<Inst> = FxHashSet::default();
-        for &b in &order {
-            for i in func.layout.block_insts(b) {
-                if !func.dfg.insts[i].opcode().can_load() {
-                    continue;
-                }
-                let Some(&a) = func.dfg.inst_args(i).first() else {
-                    continue;
-                };
-                // The loaded bytes name the slots stored into the
-                // pointee — not the pointee itself, unless it was
-                // actually self-stored (`contains` doesn't self-seed).
-                let mut acc: Vec<StackSlot> = Vec::new();
-                for &s0 in &derived[func.dfg.resolve_aliases(a)] {
-                    for &s in &contains[s0.index()] {
-                        if !acc.contains(&s) {
-                            acc.push(s);
+        crate::arena::with_tls(|arena| {
+            let mut wl2: crate::arena::ArenaVec<'_, Inst> = crate::arena::vec_in(arena);
+            let mut inq2: crate::arena::ArenaSet<'_, Inst> = crate::arena::set_in(arena);
+            let mut acc: crate::arena::ArenaVec<'_, StackSlot> = crate::arena::vec_in(arena);
+            for &b in &order {
+                for i in func.layout.block_insts(b) {
+                    if !func.dfg.insts[i].opcode().can_load() {
+                        continue;
+                    }
+                    let Some(&a) = func.dfg.inst_args(i).first() else {
+                        continue;
+                    };
+                    // The loaded bytes name the slots stored into the
+                    // pointee — not the pointee itself, unless it was
+                    // actually self-stored (`contains` doesn't self-seed).
+                    acc.clear();
+                    for &s0 in &derived[func.dfg.resolve_aliases(a)] {
+                        for &s in &contains[s0.index()] {
+                            if !acc.contains(&s) {
+                                acc.push(s);
+                            }
                         }
                     }
-                }
-                for &r in func.dfg.inst_results(i) {
-                    let r = func.dfg.resolve_aliases(r);
-                    let mut grew2 = false;
-                    for &s in &acc {
-                        if !derived[r].contains(&s) {
-                            derived[r].push(s);
-                            grew2 = true;
-                            grew += 1;
+                    for &r in func.dfg.inst_results(i) {
+                        let r = func.dfg.resolve_aliases(r);
+                        let mut grew2 = false;
+                        for &s in &acc {
+                            if !derived[r].contains(&s) {
+                                derived[r].push(s);
+                                grew2 = true;
+                                grew += 1;
+                            }
                         }
-                    }
-                    if grew2 {
-                        for &u in &users[r] {
-                            if inq2.insert(u) {
-                                wl2.push_back(u);
+                        if grew2 {
+                            for &u in &users[r] {
+                                if inq2.insert(u) {
+                                    wl2.push(u);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        propagate(func, &users, &mut derived, wl2, inq2, Some(&contains), true, ptr_bits);
+            propagate(func, &users, &mut derived, wl2, inq2, Some(&contains), true, ptr_bits, arena);
+        });
         if grew == 0 {
             break;
         }

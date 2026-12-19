@@ -1798,6 +1798,7 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
         crate::stepcache::pipeline_store(&mut claim, p, stats0.as_ref().unwrap(), reads, draws, ran);
     }
     crate::stepcache::flush(&mut an);
+    crate::arena::reset_tls();
     p.stats.cfg_builds += an.cfg_builds;
     p.stats.dt_builds += an.dt_builds;
     p.stats.cfg_ns += an.cfg_ns;
