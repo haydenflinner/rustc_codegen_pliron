@@ -370,25 +370,28 @@ fn mem_fill(k: [u8; 32], t: &std::sync::Arc<Pending>, vs: Vec<PipeVariant>) {
 }
 
 /// Per-position declared symbol for every `UserExternalName` in
-/// `params`, `None` for non-namespace-0 names. An empty vec marks a
-/// verbatim variant (no symbol table — applies only under a
-/// table-less consumer, where the raw indices are meaningful).
-/// `None` means a tabled run couldn't resolve a name — the variant
-/// is unshareable and must not be published: its indices belong to
+/// `params`, `None` for non-namespace-0 names (data objects rebound
+/// positionally). An empty vec means `params.user_named_funcs()` is
+/// empty (no external names to remap). `None` means a namespace-0
+/// function name could not be resolved in `p.uen_syms` — the variant
+/// is unshareable and must not be published: its raw indices belong to
 /// this module's numbering alone.
 fn uen_names(
     p: &Pipe,
     params: &FunctionParameters,
 ) -> Option<Vec<Option<String>>> {
-    if p.uen_syms.is_empty() {
+    let ufs = params.user_named_funcs();
+    if ufs.is_empty() {
         return Some(Vec::new());
     }
     let canon = crate::namecanon::Canon::of(p.fname);
-    params
-        .user_named_funcs()
-        .values()
+    ufs.values()
         .map(|n| {
             if n.namespace != 0 {
+                // Non-zero namespaces (ns1 data objects, etc.) must still
+                // emit a slot so `uen_remaps` rebinds them positionally
+                // instead of falling into the `names.is_empty()` fast path
+                // when a data-only function has empty `p.uen_syms`.
                 Some(None)
             } else {
                 // Canonicalized like the keys: a hit compares these
@@ -419,12 +422,14 @@ fn uen_remaps<'x>(
     names: &[Option<String>],
 ) -> Option<Vec<(UserExternalNameRef, cranelift_codegen::ir::UserExternalName)>> {
     if names.is_empty() {
-        // Verbatim variants carry no symbol table — a tabled consumer
-        // can't trust raw indices. Unless the params name nothing at
-        // all: an empty remap is trivially valid either way (this is
-        // also what keeps leaf functions hittable across CGUs — a
-        // tabled producer emits `names=[]` for them).
-        let ok = p.uen_syms.is_empty() || params.user_named_funcs().is_empty();
+        // Verbatim variants carry no remap table and are sound ONLY when
+        // the output references no external names at all (neither
+        // namespace-0 functions nor namespace!=0 data objects).
+        // Checking `p.uen_syms.is_empty()` allowed data-only functions
+        // (empty `uen_syms`, non-empty `ns1`) to replay raw producer
+        // `DataId`s across CGUs (`wild data ref dataid76 ns1` ICE on
+        // `rust-html-rewriter`, or silent wrong-data miscompiles).
+        let ok = params.user_named_funcs().is_empty();
         if !ok {
             log("uen-fail-verbatim");
         }
@@ -464,19 +469,12 @@ fn uen_remaps<'x>(
                 // the bytes of every content-known namespace!=0 entry),
                 // so the rebinding is semantics-transparent; unlike the
                 // raw indices, positions survive module renumbering
-                // across edits.
-                // Diagnostic (2026-12-16, cross-shape crash hunt): the
-                // rebind is only sound if the consumer input entry at
-                // this position is also a non-zero-namespace reference —
-                // installing a namespace-0 function index where the
-                // replayed code expects a data object resolves to a
-                // wild `DataId` at emission. Log the mismatch shape;
-                // refusing the hit is the soundness-conservative action
-                // either way.
-                if cn.namespace == 0 {
+                // across edits. Require exact namespace equality so
+                // distinct non-zero namespaces can never cross-bind.
+                if cn.namespace != n.namespace {
                     log(&format!(
-                        "uen-fail-ns out=ns{}:{} in=ns0:{}",
-                        n.namespace, n.index, cn.index
+                        "uen-fail-ns out=ns{}:{} in=ns{}:{}",
+                        n.namespace, n.index, cn.namespace, cn.index
                     ));
                     return None;
                 }
@@ -1953,5 +1951,83 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1, "no stale .tmp files may remain: {entries:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uen_data_only_function_rebinds_ns1_and_refuses_verbatim() {
+        let isa = make_isa(false);
+        let empty = crate::dbglabel::DbgSlots::default();
+
+        // Producer: data-only function referencing ns1:76 (empty uen_syms!).
+        let mut prod_params = FunctionParameters::new();
+        let uref = prod_params.ensure_user_func_name(UserExternalName {
+            namespace: 1,
+            index: 76,
+        });
+        let names = with_test_pipe(isa.as_ref(), &empty, |p| uen_names(p, &prod_params));
+        assert_eq!(
+            names,
+            Some(vec![None]),
+            "data-only function with empty uen_syms must emit positional ns1 entry, not verbatim []"
+        );
+
+        // Consumer: same logical data-only function, but module-local DataId is ns1:12.
+        let names = names.unwrap();
+        let remaps = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.clctx.func.params.ensure_user_func_name(UserExternalName {
+                namespace: 1,
+                index: 12,
+            });
+            uen_remaps(p, &prod_params, &names)
+        });
+        assert_eq!(
+            remaps,
+            Some(vec![(
+                uref,
+                UserExternalName {
+                    namespace: 1,
+                    index: 12,
+                },
+            )]),
+            "consumer must rebind producer ns1:76 to its own ns1:12"
+        );
+
+        // Legacy verbatim entry (names = []) with non-empty ns1 MUST be refused.
+        let legacy = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.clctx.func.params.ensure_user_func_name(UserExternalName {
+                namespace: 1,
+                index: 12,
+            });
+            uen_remaps(p, &prod_params, &[])
+        });
+        assert_eq!(
+            legacy, None,
+            "verbatim names=[] must be refused whenever params holds ns1 entries"
+        );
+
+        // Exact namespace equality: ns2 consumer must not rebind producer ns1.
+        let ns_mismatch = with_test_pipe(isa.as_ref(), &empty, |p| {
+            p.clctx.func.params.ensure_user_func_name(UserExternalName {
+                namespace: 2,
+                index: 12,
+            });
+            uen_remaps(p, &prod_params, &names)
+        });
+        assert_eq!(
+            ns_mismatch, None,
+            "cross-namespace non-zero rebind (ns1 vs ns2) must be refused"
+        );
+
+        // Unresolvable ns0 with empty uen_syms must refuse publication.
+        let mut fn_params = FunctionParameters::new();
+        fn_params.ensure_user_func_name(UserExternalName {
+            namespace: 0,
+            index: 3,
+        });
+        let fn_names = with_test_pipe(isa.as_ref(), &empty, |p| uen_names(p, &fn_params));
+        assert_eq!(
+            fn_names, None,
+            "unresolved namespace-0 function with empty uen_syms must not publish verbatim"
+        );
     }
 }
