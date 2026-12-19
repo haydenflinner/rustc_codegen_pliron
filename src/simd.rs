@@ -1142,6 +1142,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             }
             "fma" | "relaxed_fma" => {
                 let et = self.element_type(ret);
+                if pliron_cfg::env_is("PLIRON_VEC_FMA", "1")
+                    && !self.st.borrow().target.is_wasm()
+                    && matches!(self.float_width(et), 32 | 64)
+                {
+                    return Some(self.intrinsic("llvm.fma", ret, &[a(0), a(1), a(2)]));
+                }
                 let (xs, ys, zs) = (
                     self.arg_lanes(&args[0]),
                     self.arg_lanes(&args[1]),

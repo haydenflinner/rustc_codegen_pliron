@@ -52,7 +52,9 @@ const MAX_REWRITES: usize = 256;
 struct Group {
     header: Block,
     iv: Value,
-    base: Value,
+    /// Loop-invariant linear base: `sum(coef * val)`. Single `(base, 1)` on the
+    /// default path; multiple terms under `PLIRON_IVSR_INV=1`.
+    inv: Vec<(Value, i64)>,
     stride: i64,
     /// The constant part of the first address (`k0`).
     k0: i64,
@@ -86,6 +88,7 @@ pub fn run_with(func: &mut Function, an: &mut Analysis, min_size: usize) -> usiz
 /// `pow2_min`: power-of-two strides of at least this are rewritten too
 /// (`u64::MAX`: never, the long-standing rule).
 pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, pow2_min: u64) -> usize {
+    let inv_on = pliron_cfg::env_is("PLIRON_IVSR_INV", "1");
     let mut groups: Vec<Group> = Vec::new();
     {
         let CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
@@ -185,9 +188,31 @@ pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, po
                     }
                 }
             }
+            // Under `PLIRON_IVSR_INV=1`, only rewrite `iadd`s that actually
+            // feed a load/store address, so index temporaries like
+            // `v754 + (i << 1)` don't spawn dead IVs.
+            let mut mem_addrs: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
+            if inv_on {
+                for b in func.layout.blocks() {
+                    if !la.is_in_loop(b, lp) || la.innermost_loop(b) != Some(lp) {
+                        continue;
+                    }
+                    for inst in func.layout.block_insts(b) {
+                        match func.dfg.insts[inst] {
+                            InstructionData::Load { arg, .. } => {
+                                mem_addrs.insert(func.dfg.resolve_aliases(arg));
+                            }
+                            InstructionData::Store { args, .. } => {
+                                mem_addrs.insert(func.dfg.resolve_aliases(args[1]));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             // Candidates in the loop's blocks.
             let first_group = groups.len();
-            let mut local: FxHashMap<(Value, Value, i64), usize> = FxHashMap::default();
+            let mut local: FxHashMap<(Value, Vec<(Value, i64)>, i64), usize> = FxHashMap::default();
             for b in func.layout.blocks() {
                 if !la.is_in_loop(b, lp) {
                     continue;
@@ -199,11 +224,13 @@ pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, po
                 }
                 for inst in func.layout.block_insts(b) {
                     let InstructionData::Binary { opcode: Opcode::Iadd, args } = func.dfg.insts[inst] else { continue };
-                    if func.dfg.value_type(func.dfg.first_result(inst)) != types::I64
-                        || carried.contains(&func.dfg.first_result(inst))
+                    let res = func.dfg.first_result(inst);
+                    if func.dfg.value_type(res) != types::I64
+                        || carried.contains(&res)
                     {
                         continue;
                     }
+                    let mut matched = false;
                     for (bi, xi) in [(0, 1), (1, 0)] {
                         let base = func.dfg.resolve_aliases(args[bi]);
                         if in_loop(base, func) {
@@ -226,13 +253,48 @@ pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, po
                         if step.values().any(|&x| x == sc) {
                             continue;
                         }
-                        let key = (iv, base, s);
+                        let key = (iv, vec![(base, 1)], s);
                         let g = *local.entry(key).or_insert_with(|| {
-                            groups.push(Group { header: h, iv, base, stride: s, k0: l.k, step: c, uses: Vec::new(), lsize });
+                            groups.push(Group { header: h, iv, inv: vec![(base, 1)], stride: s, k0: l.k, step: c, uses: Vec::new(), lsize });
                             groups.len() - 1
                         });
                         groups[g].uses.push((inst, l.k));
+                        matched = true;
                         break;
+                    }
+                    if !matched && inv_on && mem_addrs.contains(&res) {
+                        let l = lin(func, res, 0);
+                        let mut iv_term: Option<(Value, i64)> = None;
+                        let mut inv: Vec<(Value, i64)> = Vec::new();
+                        let mut ok_l = true;
+                        for &(v, coef) in &l.t {
+                            if step.contains_key(&v) {
+                                if iv_term.is_some() {
+                                    ok_l = false;
+                                    break;
+                                }
+                                iv_term = Some((v, coef));
+                            } else if !in_loop(v, func) {
+                                inv.push((v, coef));
+                            } else {
+                                ok_l = false;
+                                break;
+                            }
+                        }
+                        if ok_l && !inv.is_empty() {
+                            if let Some((iv, s)) = iv_term {
+                                let c = step[&iv];
+                                let sc = s.wrapping_mul(c);
+                                if s != 1 && s != -1 && !step.values().any(|&x| x == sc) {
+                                    let key = (iv, inv.clone(), s);
+                                    let g = *local.entry(key).or_insert_with(|| {
+                                        groups.push(Group { header: h, iv, inv, stride: s, k0: l.k, step: c, uses: Vec::new(), lsize });
+                                        groups.len() - 1
+                                    });
+                                    groups[g].uses.push((inst, l.k));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -241,11 +303,24 @@ pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, po
             // block dominates each latch): an address in a conditional arm
             // saved its multiply on that arm's trips alone, and the extra
             // register cost spills elsewhere (html-rewriter +0.07%).
+            // Under `PLIRON_IVSR_INV=1`, also drop power-of-two groups that
+            // neither have a multi-term invariant base nor a 16-byte offset
+            // pair (for `ldp`/`stp` pairing).
             let every_trip = |b: Block| back.iter().all(|&l| dt.block_dominates(b, l));
             let mut k = first_group;
             for g in first_group..groups.len() {
-                let keep = groups[g].uses.iter().any(|&(i, _)| func.layout.inst_block(i).is_some_and(|b| every_trip(b)));
-                if keep {
+                let gr = &groups[g];
+                let dom_ok = gr.uses.iter().any(|&(i, _)| func.layout.inst_block(i).is_some_and(|b| every_trip(b)));
+                let pow2_ok = if !inv_on || !is_pow2(gr.stride) || gr.stride.unsigned_abs() >= pow2_min {
+                    true
+                } else if gr.inv.len() > 1 {
+                    true
+                } else {
+                    gr.uses.iter().any(|&(_, k1)| {
+                        gr.uses.iter().any(|&(_, k2)| k2.wrapping_sub(k1) == 16)
+                    })
+                };
+                if dom_ok && pow2_ok {
                     groups.swap(k, g);
                     k += 1;
                 }
@@ -258,7 +333,7 @@ pub fn run_with_pow2(func: &mut Function, an: &mut Analysis, min_size: usize, po
         if n + g.uses.len() > MAX_REWRITES || !pliron_cfg::bisect("ivsr") {
             break;
         }
-        tracing::debug!(target: "pliron::ivsr", "header {} iv {} base {} stride {} step {} uses {} loop {}", g.header, g.iv, g.base, g.stride, g.step, g.uses.len(), g.lsize);
+        tracing::debug!(target: "pliron::ivsr", "header {} iv {} inv {:?} stride {} step {} uses {} loop {}", g.header, g.iv, g.inv, g.stride, g.step, g.uses.len(), g.lsize);
         rewrite(func, &g);
         n += g.uses.len();
     }
@@ -303,11 +378,28 @@ fn rewrite(func: &mut Function, g: &Group) {
             // An entry edge: `base + S*a + k0`.
             let la = lin(cur.func, a, 0);
             let val = if la.t.len() == 1 && la.t[0] == (g.iv, 1) {
-                cur.ins().iadd_imm(p, g.stride.wrapping_mul(g.step))
+                cur.ins().iadd_imm_s(p, g.stride.wrapping_mul(g.step))
             } else {
-                let m = cur.ins().imul_imm(a, g.stride);
-                let m = if g.k0 != 0 { cur.ins().iadd_imm(m, g.k0) } else { m };
-                cur.ins().iadd(g.base, m)
+                let mut acc: Option<Value> = None;
+                for &(bv, bc) in &g.inv {
+                    let term = if bc == 1 {
+                        bv
+                    } else if bc == -1 {
+                        cur.ins().ineg(bv)
+                    } else if bc >= 2 && (bc as u64).is_power_of_two() {
+                        cur.ins().ishl_imm_s(bv, bc.trailing_zeros() as i64)
+                    } else {
+                        cur.ins().imul_imm_s(bv, bc)
+                    };
+                    acc = Some(match acc {
+                        None => term,
+                        Some(x) => cur.ins().iadd(x, term),
+                    });
+                }
+                let base = acc.expect("non-empty inv");
+                let m = cur.ins().imul_imm_s(a, g.stride);
+                let m = if g.k0 != 0 { cur.ins().iadd_imm_s(m, g.k0) } else { m };
+                cur.ins().iadd(base, m)
             };
             let dfg = &mut func.dfg;
             let bcm = &mut dfg.insts[t].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[d];

@@ -3875,6 +3875,35 @@ impl MachInstEmit for Inst {
                 let bit15_10 = 0b000100 | (o2 << 4) | (h << 1);
                 sink.put4(enc_vec_rrr(top11, rm, bit15_10, rn, rd));
             }
+            &Inst::VecFmulElem {
+                rd,
+                rn,
+                rm,
+                size,
+                idx,
+            } => {
+                let idx = u32::from(idx);
+                let (q, _size) = size.enc_size();
+                let (h, l) = match size {
+                    VectorSize::Size32x2 => {
+                        assert!(idx < 2);
+                        (idx >> 1, idx & 1)
+                    }
+                    VectorSize::Size32x4 => {
+                        assert!(idx < 4);
+                        (idx >> 1, idx & 1)
+                    }
+                    VectorSize::Size64x2 => {
+                        assert!(idx < 2);
+                        (idx, 0)
+                    }
+                    _ => unreachable!(),
+                };
+                // FMUL (by element): 0 Q 0 0 1 1 1 1 1 sz L M:Rm 1 0 0 1 H 0 Rn Rd
+                let top11 = 0b000_011111_00 | (q << 9) | (size.enc_float_size() << 1) | l;
+                let bit15_10 = 0b100100 | (h << 1);
+                sink.put4(enc_vec_rrr(top11, rm, bit15_10, rn, rd));
+            }
             &Inst::VecLoadReplicate {
                 rd,
                 rn,
@@ -5207,6 +5236,7 @@ impl MachInstEmit for Inst {
                 | Inst::VecRRR { .. }
                 | Inst::VecRRRMod { .. }
                 | Inst::VecFmlaElem { .. }
+                | Inst::VecFmulElem { .. }
                 | Inst::VecMisc { .. }
                 | Inst::VecLanes { .. }
                 | Inst::VecShiftImm { .. }

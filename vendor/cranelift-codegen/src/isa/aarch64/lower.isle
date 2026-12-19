@@ -898,7 +898,53 @@
 ;;;; Rules for `fmul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (fmul ty @ (multi_lane _ _) rn rm))
-      (vec_rrr (VecALUOp.Fmul) rn rm (vector_size ty)))
+      (lower_fmul rn rm (vector_size ty)))
+
+;; PLIRON: Lower vector `fmul` to indexed `fmul.<T> Vd, Vn, Vm[idx]` when an
+;; operand is a splat, an extractlane+splat, or a single-lane broadcast shuffle.
+(decl lower_fmul (Value Value VectorSize) Reg)
+
+(rule (lower_fmul rn rm size)
+      (vec_rrr (VecALUOp.Fmul) rn rm size))
+
+(rule 1 (lower_fmul (splat _ x) y size @ (VectorSize.Size32x2))
+        (vec_fmul_elem y x size 0))
+(rule 2 (lower_fmul x (splat _ y) size @ (VectorSize.Size32x2))
+        (vec_fmul_elem x y size 0))
+(rule 1 (lower_fmul (splat _ x) y size @ (VectorSize.Size32x4))
+        (vec_fmul_elem y x size 0))
+(rule 2 (lower_fmul x (splat _ y) size @ (VectorSize.Size32x4))
+        (vec_fmul_elem x y size 0))
+(rule 1 (lower_fmul (splat _ x) y size @ (VectorSize.Size64x2))
+        (vec_fmul_elem y x size 0))
+(rule 2 (lower_fmul x (splat _ y) size @ (VectorSize.Size64x2))
+        (vec_fmul_elem x y size 0))
+
+(rule 3 (lower_fmul (bitcast _ _ (shuffle _ x x (shuffle32_from_imm n n n n))) y size @ (VectorSize.Size32x4))
+        (if-let true (u64_lt n 4))
+        (vec_fmul_elem y x size n))
+(rule 4 (lower_fmul x (bitcast _ _ (shuffle _ y y (shuffle32_from_imm n n n n))) size @ (VectorSize.Size32x4))
+        (if-let true (u64_lt n 4))
+        (vec_fmul_elem x y size n))
+(rule 3 (lower_fmul (bitcast _ _ (shuffle _ x x (shuffle64_from_imm n n))) y size @ (VectorSize.Size64x2))
+        (if-let true (u64_lt n 2))
+        (vec_fmul_elem y x size n))
+(rule 4 (lower_fmul x (bitcast _ _ (shuffle _ y y (shuffle64_from_imm n n))) size @ (VectorSize.Size64x2))
+        (if-let true (u64_lt n 2))
+        (vec_fmul_elem x y size n))
+
+(rule 5 (lower_fmul (splat _ (extractlane _ x @ (value_type $F32X4) (u8_from_uimm8 n))) y size @ (VectorSize.Size32x4))
+        (if-let true (u64_lt n 4))
+        (vec_fmul_elem y x size n))
+(rule 6 (lower_fmul x (splat _ (extractlane _ y @ (value_type $F32X4) (u8_from_uimm8 n))) size @ (VectorSize.Size32x4))
+        (if-let true (u64_lt n 4))
+        (vec_fmul_elem x y size n))
+(rule 5 (lower_fmul (splat _ (extractlane _ x @ (value_type $F64X2) (u8_from_uimm8 n))) y size @ (VectorSize.Size64x2))
+        (if-let true (u64_lt n 2))
+        (vec_fmul_elem y x size n))
+(rule 6 (lower_fmul x (splat _ (extractlane _ y @ (value_type $F64X2) (u8_from_uimm8 n))) size @ (VectorSize.Size64x2))
+        (if-let true (u64_lt n 2))
+        (vec_fmul_elem x y size n))
 
 (rule 1 (lower (fmul $F16 rn rm))
       (if-let true (use_fp16))
@@ -1131,6 +1177,21 @@
         (if-let true (u64_lt n 2))
         (vec_fmla_elem op z y x size n))
 (rule 4 (lower_fmla op x (bitcast _ _ (shuffle _ y y (shuffle64_from_imm n n))) z size @ (VectorSize.Size64x2))
+        (if-let true (u64_lt n 2))
+        (vec_fmla_elem op z x y size n))
+
+;; PLIRON: Match `splat(extractlane(vec, n))` directly so `fmla` reads `vec[n]`
+;; instead of emitting a `mov` into a scalar register followed by `vec[0]`.
+(rule 5 (lower_fmla op (splat _ (extractlane _ x @ (value_type $F32X4) (u8_from_uimm8 n))) y z size @ (VectorSize.Size32x4))
+        (if-let true (u64_lt n 4))
+        (vec_fmla_elem op z y x size n))
+(rule 6 (lower_fmla op x (splat _ (extractlane _ y @ (value_type $F32X4) (u8_from_uimm8 n))) z size @ (VectorSize.Size32x4))
+        (if-let true (u64_lt n 4))
+        (vec_fmla_elem op z x y size n))
+(rule 5 (lower_fmla op (splat _ (extractlane _ x @ (value_type $F64X2) (u8_from_uimm8 n))) y z size @ (VectorSize.Size64x2))
+        (if-let true (u64_lt n 2))
+        (vec_fmla_elem op z y x size n))
+(rule 6 (lower_fmla op x (splat _ (extractlane _ y @ (value_type $F64X2) (u8_from_uimm8 n))) z size @ (VectorSize.Size64x2))
         (if-let true (u64_lt n 2))
         (vec_fmla_elem op z x y size n))
 
@@ -4045,6 +4106,26 @@
       (mov_from_vec (addv x (vector_size $I32X4)) 0 (scalar_size $I32)))
 
 ;;; Rules for `insertlane` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; PLIRON: swapping the two lanes of an f64x2 built from two extractlanes
+;; (`vcombine_f64(v[1], v[0])`) is a single `ext.16b v, v, #8`.
+(rule 4 (lower (insertlane _ (insertlane _ _ (extractlane _ v @ (value_type $F64X2) (u8_from_uimm8 1))
+                                         (u8_from_uimm8 0))
+                           (extractlane _ v (u8_from_uimm8 0)) (u8_from_uimm8 1)))
+      (let ((vr Reg (put_in_reg v)))
+        (vec_extract vr vr 8)))
+
+;; PLIRON: overwriting both lanes of an f64x2 needs no initial base vector
+;; (`mov.16b v, vzero; mov.d v[0], x[0]`). `x` already occupies lane 0 of its
+;; FP register; insert `y` directly into lane 1.
+(rule 3 (lower (insertlane _ (insertlane _ _ x @ (value_type $F64) (u8_from_uimm8 0))
+                           (extractlane _ y @ (value_type $F64X2) (u8_from_uimm8 n)) (u8_from_uimm8 1)))
+      (if-let true (u64_lt n 2))
+      (mov_vec_elem (put_in_reg x) y 1 n (VectorSize.Size64x2)))
+
+(rule 2 (lower (insertlane _ (insertlane _ _ x @ (value_type $F64) (u8_from_uimm8 0))
+                           y @ (value_type $F64) (u8_from_uimm8 1)))
+      (mov_vec_elem (put_in_reg x) y 1 0 (VectorSize.Size64x2)))
 
 (rule 1 (lower (insertlane _ vec @ (value_type vty)
                          val @ (value_type (ty_int _))

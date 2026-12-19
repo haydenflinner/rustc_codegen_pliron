@@ -4949,3 +4949,20 @@ def (faulting at `0x1` in `IntoIter::next`). `mirror_dead` now ignores
 `dead_slots` reloads as killing `r` (`mirror.remove(&r)`) without ever
 suppressing them. Regression: `pliron-clif-opt/tests/repro_serde_json.rs`
 (`tests/clif/serde_json_deadconst_xzrfold.clif`).
+
+---
+
+AArch64 vector lowering for `fmul` by element, `fmla` from
+`splat(extractlane)`, and `f64x2` `insertlane` double-overwrite / swap
+(2026-12-19; `fft_f64` parity):
+- Added `Inst::VecFmulElem` (`FMUL (by element)`, `.2s`/`.4s`/`.2d`,
+  non-destructive `rd = rn * rm[idx]`) and `lower_fmul` matching `splat`,
+  `splat(extractlane)`, and single-lane broadcast `shuffle` (`inst.isle`,
+  `inst/mod.rs`, `inst/emit.rs`, `lower.isle`).
+- Extended `lower_fmla` to match `splat(extractlane(vec, n))` directly
+  (`$F32X4`, `$F64X2`) so `fmla` reads `vec[n]` instead of `mov` + `vec[0]`.
+- Added `insertlane` rules on `$F64X2`: swapping two extracted lanes
+  (`v[1], v[0]`) lowers to a single `ext.16b v, v, #8`, and overwriting both
+  lanes drops the initial zero-vector `mov.16b` copy and inserts directly into
+  the lane-0 FP register (`mov.d v[1], v[0]`).
+Regression: `pliron-clif-opt/tests/aarch64_vec_fft.rs`.
