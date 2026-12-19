@@ -43,28 +43,29 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-19**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `ea8282cd` (`parity.py` fresh full-board run:
-native 19 kernels + wasm 16 kernels + `ctime` + `stack`; `COR` carried
-from the 2026-12-08 20/20 `crates.py` run). Note: `parity.py`'s wasm run
-uses single-layout `bench/wasm/run.sh` (no `--perturb`); `--perturb=8 --best`
-confirmed `PLIRON_CONSTLOAD_UNIFORM` improves geomean `0.944 -> 0.942`
-(`history/2026-12-19-round9-fnpool-constload-parity.md`).
+nightly-2026-10-22, backend `6806f92c` (`parity.py` fresh full-board run on
+**`ctime-v2`** 8 inputs + native 19 kernels + wasm 16 kernels + `stack`;
+`COR` carried from the 2026-12-08 20/20 `crates.py` run). Note: `parity.py`'s
+wasm run uses single-layout `bench/wasm/run.sh` (no `--perturb`); `PLIRON_LUTCORR`
+`strwork` was verified with `--perturb=8 --best` (`-1.3%`,
+`history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`).
 
-**Overall 101** (2026-12-19 Round 5: 100, 2026-12-08: 98, 2026-12-08
-pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95,
-2026-11-13: 94, 2026-11-07: 94).
+**Overall 100** (`99.65` on `ctime-v2` incl. carried `COR 100`; `parity.py`
+without `COR`: `99`; prior `ctime-v1` Round 9 `ea8282cd`: 101, Round 5: 100,
+2026-12-08: 98, 2026-12-08 pre-repart: 97, 2026-12-07: 97, 2026-12-06: 97,
+2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **107** | **103** | **89** | **91** | **102** | **100** |
+| **107** | **97** | **87** | **90** | **102** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.911 | 107 | native 0.898 · wasm 0.925 (`ea8282cd`, single-layout wasm) |
-| CMP compile time | 15 | 0.963 | 103 | 5 inputs (`ea8282cd`; kernels 0.979x, kernels-wasm 0.855x, regex-syntax 1.046x, regex-wasm 0.818x, syn 1.153x) |
-| MEM compile memory | 10 | 1.169 | 89 | peak RSS, 5 inputs (`ea8282cd`; kernels 1.184x, kernels-wasm 1.182x, regex-syntax 1.310x, regex-wasm 1.186x, syn 1.002x LLVM) |
-| SIZ code size | 10 | 1.130 | 91 | machine code, 5 inputs + wasm module 1.14 (`ea8282cd`; `wasmbench.wasm` 110,686 vs 97,403 B; kernels 1.295x, kernels-wasm 1.200x, regex-syntax 1.239x, regex-wasm 1.162x, syn 0.817x LLVM) |
-| STK stack frames | 15 | 0.976 | 102 | regex-syntax, 339 shared fns (`48,112` B vs LLVM `49,312` B) |
+| SPD runtime speed | 30 | 0.913 | 107 | native 0.897 · wasm 0.930 (`6806f92c`, single-layout wasm) |
+| CMP compile time | 15 | 1.039 | 97 | 8 inputs, `ctime-v2` (`6806f92c`; `v1` geomean **`0.991`**; kernels 1.153x, kernels-wasm 0.847x, regex-syntax 1.077x, regex-wasm 0.847x, syn 1.076x, aho-corasick 1.048x, regex-automata 1.316x, gimli 1.024x) |
+| MEM compile memory | 10 | 1.194 | 87 | peak RSS, 8 inputs, `ctime-v2` (`6806f92c`; `v1` geomean **`1.170`**; kernels 1.209x, kernels-wasm 1.171x, regex-syntax 1.267x, regex-wasm 1.184x, syn 1.034x, aho-corasick 1.315x, regex-automata 1.391x, gimli 1.031x) |
+| SIZ code size | 10 | 1.148 | 90 | machine code, 8 inputs, `ctime-v2` (`1.149`; `v1` **`1.125`**) + wasm module `1.139` (`wasmbench.wasm` 110,958 vs 97,403 B; kernels 1.285x, kernels-wasm 1.196x, regex-syntax 1.236x, regex-wasm 1.162x, syn 0.815x, aho-corasick 1.291x, regex-automata 1.454x, **gimli 0.901x**) |
+| STK stack frames | 15 | 0.975 | 102 | regex-syntax, 339 shared fns (`48,096` B vs LLVM `49,312` B) |
 | COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 crates (carried from 2026-12-08 run on macOS and `big-vps`) |
 
 Correctness inputs: carried 2026-12-08 tier-1 `crates.py` runs in the
@@ -126,6 +127,19 @@ Round 14 (`history/2026-12-19-round14-lutcorr-trampoline-mfmax-linux-dirt.md`):
   `108–191 MiB` (matching full-parallel `dirty_decay_ms:0`), proving single-arena 10 s decay rather
   than cross-thread fragmentation.
 - **`PLIRON_TAILDUP_COLD=1` / `BUDGET` closed**: `cold1` saves only `-160 B` (`<1%`) on `regex-automata`.
+Round 15 (`history/2026-12-19-round15-ra-spills-worker-mem-lutcorr-split.md`):
+- **`PLIRON_LUTCORR_SPLIT` + unique LUT global names** (`024ff506`, `6806f92c`, gate 159/159 green):
+  peels dense clusters (`len>=8`, `span<=4096`, density `>=25%`) from sparse `i16` switches and fixes
+  pre-existing `__pliron_lut.<fn>.{tabs}` name collisions (`st.counter`). **`gimli` `65,836 -> 54,412 B`
+  (`0.901x`, `-29,510 B` / `-35.2%` from R12)**, **`v2` SIZ `1.177 -> 1.149x` (90)**, exhaustive 8-enum
+  oracle matches LLVM bit-for-bit.
+- **`regex-automata` `1.454x` attributed**: across 803 matched fns (`+22,032` insns / `+88 KB`),
+  **`mov_reg +29.0%` + `ld_sp +20.0%` + `st_sp +16.9%` = `65.9%` of the gap** (`PikeVM::search_imp`
+  `5,040` vs `2,100` insns; `INLINE=0` still `2.8x`/`2.0x` LLVM spills), plus `PLIRON_MEMFAST_SMALL=loop`
+  on inlined `btree::node::Handle::remove_kv` (`2,475`/`1,874` vs `298`/`277`; `MEMFAST=0` cuts `-14.5 KB`).
+- **Per-worker MEM composition + `TLS_CLCTX`** (`024ff506`): `vmmap` shows `523.0M` dirty heap (`97.7%`),
+  thread stacks only `3.8M` across 21 threads; `stepcache`/`pipecache`/`xcgu_share`/`CGU_INFLIGHT` ~0;
+  unified duplicate `STEAL_CTX` + `Pending::Pool` `Context` per CGU thread (`with_tls_clctx`).
 
 What moved across Rounds 6-9 (`history/2026-12-19-round9-fnpool-constload-parity.md`):
 - **MEM `1.276` (82) -> `1.169` (89), SIZ `1.157` (89) -> `1.130` (91),
