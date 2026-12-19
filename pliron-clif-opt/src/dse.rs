@@ -114,17 +114,65 @@ impl Demands {
     fn union(&mut self, o: &Demands) {
         self.top_non_iso |= o.top_non_iso;
         self.top_non_stack |= o.top_non_stack;
-        for (r, v) in &o.locs {
-            for &(x, w) in v {
-                if rput(self.locs.entry(*r).or_default(), x, w) {
-                    self.nlocs += 1;
+        if !o.locs.is_empty() {
+            let mut merged: Ranges = Vec::new();
+            for (&r, v) in &o.locs {
+                if v.is_empty() {
+                    continue;
+                }
+                match self.locs.entry(r) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        self.nlocs += v.len();
+                        e.insert(v.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        let dst = e.get_mut();
+                        if v.len() == 1 {
+                            if rput(dst, v[0].0, v[0].1) {
+                                self.nlocs += 1;
+                            }
+                        } else if dst != v {
+                            // Linear sorted-set merge (both slices are sorted & deduped).
+                            merged.clear();
+                            merged.reserve(dst.len() + v.len());
+                            let (mut i, mut j) = (0usize, 0usize);
+                            let mut added = 0usize;
+                            while i < dst.len() && j < v.len() {
+                                match dst[i].cmp(&v[j]) {
+                                    std::cmp::Ordering::Less => {
+                                        merged.push(dst[i]);
+                                        i += 1;
+                                    }
+                                    std::cmp::Ordering::Greater => {
+                                        merged.push(v[j]);
+                                        j += 1;
+                                        added += 1;
+                                    }
+                                    std::cmp::Ordering::Equal => {
+                                        merged.push(dst[i]);
+                                        i += 1;
+                                        j += 1;
+                                    }
+                                }
+                            }
+                            merged.extend_from_slice(&dst[i..]);
+                            if j < v.len() {
+                                added += v.len() - j;
+                                merged.extend_from_slice(&v[j..]);
+                            }
+                            if added > 0 {
+                                std::mem::swap(dst, &mut merged);
+                                self.nlocs += added;
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if self.nlocs > MAX_LOCS {
-            self.roots.extend(self.locs.keys().copied());
-            self.locs.clear();
-            self.nlocs = 0;
+            if self.nlocs > MAX_LOCS {
+                self.roots.extend(self.locs.keys().copied());
+                self.locs.clear();
+                self.nlocs = 0;
+            }
         }
         self.roots.extend(o.roots.iter().copied());
     }

@@ -580,7 +580,7 @@ fn root_min(
     // Check the un-resolved value too: a scope root may itself be an
     // alias (`region_frozen_op`'s clone operand often is), and stopping
     // before the peel keeps the scope name as the root.
-    if na.contains(&v) {
+    if !na.is_empty() && na.contains(&v) {
         return (Root::V(v), 0);
     }
     let mut v = func.dfg.resolve_aliases(v);
@@ -589,7 +589,7 @@ fn root_min(
         // A `noalias` value is its own scope root: the name carries the
         // alias class (`&v[1..]` computes `pivot + 8` but is a different
         // object), so resolve no further.
-        if na.contains(&v) {
+        if !na.is_empty() && na.contains(&v) {
             break;
         }
         // A single-source param is its source (`param_src`); keep peeling.
@@ -1553,15 +1553,17 @@ pub fn isolated_escapes_x(
     // until the next unreachable sweep, and its call kept regex's `qcur`
     // escaped through licm3 (`PLIRON_ESC_REACH=0` scans every block).
     static REACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let reach: Option<FxHashSet<Block>> = REACH
+    let reach: Option<cranelift_codegen::entity::SecondaryMap<Block, bool>> = REACH
         .get_or_init(|| crate::pass_enabled("PLIRON_ESC_REACH"))
         .then(|| {
-            let mut seen = FxHashSet::default();
+            let mut seen: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+                cranelift_codegen::entity::SecondaryMap::new();
             let mut stack: Vec<Block> = func.layout.entry_block().into_iter().collect();
             while let Some(b) = stack.pop() {
-                if !seen.insert(b) {
+                if seen[b] {
                     continue;
                 }
+                seen[b] = true;
                 if let Some(t) = func.layout.last_inst(b) {
                     for c in func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
                         stack.push(c.block(&func.dfg.value_lists));
@@ -1575,7 +1577,7 @@ pub fn isolated_escapes_x(
             && func.layout.block_insts(b).all(|i| !func.dfg.insts[i].opcode().can_load())
     };
     for b in func.layout.blocks() {
-        if reach.as_ref().is_some_and(|r| !r.contains(&b)) {
+        if reach.as_ref().is_some_and(|r| !r[b]) {
             continue;
         }
         if trap_benign && dead_end(b) {
@@ -1588,6 +1590,10 @@ pub fn isolated_escapes_x(
             // benign iff the param it feeds is the same root — i.e., the
             // pointer stays inside this equivalence class.
             for (k, v) in func.dfg.inst_values(i).enumerate() {
+                let ty = func.dfg.value_type(v);
+                if !ty.is_int() || ty.bits() < 32 {
+                    continue;
+                }
                 let (r, _) = rt(func, v);
                 if !cand.contains(&r) {
                     continue;
@@ -2420,14 +2426,15 @@ fn transfer(
                 // `!invariant.load`: the location holds one value for the
                 // whole program point range the load is legal at — mark it
                 // unkillable so later stores can't evict the forwarding.
-                if inv_insts.contains(&i) {
+                if !inv_insts.is_empty() && inv_insts.contains(&i) {
                     invs.insert(loc);
                 }
                 // `*v` is frozen while the clone that binds `v` runs —
                 // inside the region, stores can't clobber locs rooted at
                 // the operand (`region_frozen_op`). The bytes bound keeps
                 // `pivot + 8` from claiming `pivot`'s frozen slot.
-                if let Root::V(rv) = r0
+                if !ofz.is_empty()
+                    && let Root::V(rv) = r0
                     && let Some(rs) = ofz.get(&rv)
                 {
                     for &(bytes, reg) in rs {

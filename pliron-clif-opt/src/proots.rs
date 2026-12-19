@@ -49,11 +49,14 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
     };
     // Reachable = BFS over the CFG (equivalent to `dt.is_reachable`,
     // without needing the dominator tree).
-    let mut reach: FxHashSet<Block> = [entry].into_iter().collect();
+    let mut reach: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+        cranelift_codegen::entity::SecondaryMap::new();
+    reach[entry] = true;
     let mut stack = vec![entry];
     while let Some(b) = stack.pop() {
         for s in cfg.succ_iter(b) {
-            if reach.insert(s) {
+            if !reach[s] {
+                reach[s] = true;
                 stack.push(s);
             }
         }
@@ -70,12 +73,13 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
     }
     // Layout order (not the `reach` set's iteration order) keeps `edge`
     // and `detail` deterministic — `acc_leaves`'s leaf order feeds
-    // downstream plan decisions.
+    // downstream plan decisions. Only block terminators have branch
+    // destinations in valid CLIF.
     for b in func.layout.blocks() {
-        if !reach.contains(&b) {
+        if !reach[b] {
             continue;
         }
-        for i in func.layout.block_insts(b) {
+        if let Some(i) = func.layout.last_inst(b) {
             for (slot, bc) in func.dfg.insts[i]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
                 .iter()
