@@ -1345,6 +1345,14 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // kernel inside its range. `PLIRON_PUNROLL_COUNTED_WASM=0` off.
     ("PLIRON_PUNROLL_COUNTED_WASM", "4"),
     ("PLIRON_PUNROLL_COUNTED_WASM_FNMAX", "800"),
+    // 2026-12-19: cap copied branch sites for loops with retained mid/latch
+    // exits on wasm only. Native `sortw` regressed +18.6% insns under
+    // `placement.py --copies 4 --stat min`, so native stays uncapped.
+    // On wasm (`--perturb=8 --best`), all 16 kernels are flat (geomean
+    // 1.001, hmget -0.8%, sortw +0.1%), `wasmbench.wasm` drops 123,842 ->
+    // 121,421 B (-2,421 B, 1.271x -> 1.247x), `kernels-wasm` -927 B (-2.8%),
+    // `regex-wasm` -1,398 B (-0.6%). Off switch: `PLIRON_PUNROLL_KEXIT_WASM=0`.
+    ("PLIRON_PUNROLL_KEXIT_WASM", "2"),
     // 2026-11-30: small wasm functions whose loops all have two or more
     // exits (search loops) skip loop rotation/peeling, keeping the body
     // below V8's 500-byte inline cutoff. In the dsa module this is what
