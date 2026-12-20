@@ -591,6 +591,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_CLIF_CONSTLOAD=0` disable each independently.
     "PLIRON_IRUNROLL",
     "PLIRON_CLIF_CONSTLOAD",
+    // 2026-12-20: include 1-byte immutable globals in `const_tables`
+    // (`pliron-clif-lower/src/lower.rs`) and fold `n == 1` constant operands
+    // in `memcmpk` (`pliron-clif-opt/src/memcmpk.rs`). Removes `.rodata`
+    // byte loads for `== "i"` / `== "s"` / `== "n"` and peeled
+    // `eq_ignore_ascii_case("i")` loops (`parse_attribute_flags` 576 -> 544 B
+    // matching LLVM, `eq_i_s` 108 -> 52 B, `eq_ci_i_s` 124 -> 68 B,
+    // `ctime-v3` -320 B across 4.39 MB). `PLIRON_CONST_BYTE=0` off.
+    "PLIRON_CONST_BYTE",
     // 2026-12-14: rewrite constant-core-template core::fmt::write calls
     // into their concrete write_str sequence. Linux appbench isolated the
     // pass against the same backend with PLIRON_FMTFAST=0: toml_roundtrip

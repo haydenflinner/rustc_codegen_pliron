@@ -101,7 +101,18 @@ Added opt-in `PLIRON_CONST_BYTE=1` covering both sites:
 
 ## Status
 
-Landed default-off as `PLIRON_CONST_BYTE=1` pending coordinator go-ahead on
-flipping into `DEFAULT_ON` (small but clean strictly-positive fix; `-320 B`
-across `4.39 MB` of `ctime-v3` and `-128 B` on `rust-html-rewriter`, folding
-constant `eq_ignore_ascii_case` operands as well as `== "x"`).
+Flipped into `DEFAULT_ON` (`pliron-cfg/src/lib.rs`; `PLIRON_CONST_BYTE=0`
+disables). Verdict reasoning: although the total byte delta is small
+(`-320 B` across `4.39 MB` of `ctime-v3`, `-128 B` on `rust-html-rewriter`),
+the change is strictly closer to correct codegen — a 1-byte constant
+`.rodata` load is never better than `cmp`-immediate on any supported target
+(no downside case exists), it removes real dynamic loads on paths that
+execute them, and `parse_attribute_flags` now matches LLVM exactly. This is
+residual elimination, closing one named item permanently.
+
+Dual-platform gates:
+- macOS aarch64: `gate.py` passed (`159/159` jobs in `827.3s`).
+- `big-vps` x86-64: `gate.py` `160/161` (`1715.7s`); sole failure was
+  `fuzzreg` `seed1276` `compile-timeout` under concurrent `polars_core`/`lina`
+  wasm load. Standalone rerun compiled in `14.7s` and matched stock rustc
+  (`hash: 13973626511912071725`).
