@@ -42,39 +42,48 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-12-19**, aarch64-apple-darwin,
-nightly-2026-10-22, backend `70405d6b` (`ctime-v2` 8 inputs refreshed on `70405d6b`,
-including `PLIRON_VCONST_DEDUP=1` and `PLIRON_PLACE_MERGE=5`; `STK` from `86364df5`;
-`SPD` and `wasmbench.wasm` from Round 20 `e5d6bd47` `parity.py`; `COR` **fresh**
-from 2026-12-19 20/20 `crates.py --tier 1` run on `7eda90ef`,
-`gate.py --only wasm` passed in 26.8 s on `a541ffdb`, full gate **159/159** green on `70405d6b` in 788.0 s). Note: `parity.py`'s
-wasm run uses single-layout `bench/wasm/run.sh` (no `--perturb`); `PLIRON_LUTCORR`
-`strwork` was verified with `--perturb=8 --best` (`-1.3%`,
-`history/2026-12-19-round13-lutcorr-linux-mmap-smallfn.md`).
+**Last measured 2026-12-20**, `aarch64-apple-darwin`,
+`nightly-2026-12-19`, backend **`b81bc946`** (full `harness/parity.py` on
+`ctime-v3` 14 inputs, release dylib, interleaved med/3, plus fresh
+`bench/appbench-ext` 5 rounds and `big-vps` x86-64 `ctime-v3` + `frames.py`;
+full log: [`history/2026-12-20-parity-refresh-b81bc946.md`](history/2026-12-20-parity-refresh-b81bc946.md);
+full gate **161/161** green at `69e90798` in 804.6 s before `b81bc946`).
+Includes default-on `PLIRON_COLMAP_HASH`, 8 B strict-provenance `CompactLoc`,
+ARM64 `PLIRON_EGSAFE_LIVE`, `PLIRON_VRP_LATCH_RANGE`, `PLIRON_ALIGN16_LOCAL`,
+`PLIRON_X64_FMADDSUB`, `PLIRON_LOOPVEC_BAND1`, `PLIRON_UNROLL_KEEP_VEC`,
+`PLIRON_INLINE_LOOPCOMB`, `PLIRON_INLINE_SINGLE_LIVE`, `PLIRON_LOOPIDIOM_NUW`,
+and `PLIRON_CARRYCHAIN`.
 
-**Overall 100** (`100.27` on `ctime-v2` incl. fresh `COR 100`; `86364df5`: `100.18`; `7c797dd1`: `100.09`; Round 20 `e5d6bd47`: `99.91`;
-Round 18 `19689078`: `99.65`; Round 15 `6806f92c`: `100` / `99` no-COR; prior `ctime-v1`
-Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-12-08 pre-repart: 97,
-2026-12-07: 97, 2026-12-06: 97, 2026-11-16: 95, 2026-11-13: 94, 2026-11-07: 94).
+**Overall 101** (`101.00` across the 5 measured axes, weight 80; `100.80` incl.
+carried `COR 100`, weight 20 — `COR` not present locally in this worktree; prior
+`70405d6b` `ctime-v2`: `100.27`; `86364df5`: `100.18`; `7c797dd1`: `100.09`;
+Round 20 `e5d6bd47`: `99.91`; Round 15 `6806f92c`: `100` / `99` no-COR; prior
+`ctime-v1` Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-11-16: 95,
+2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **107** | **99** | **88** | **92** | **101** | **100** |
+| **106** | **104** | **93** | **88** | **102** | *100 (carried)* |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.902 | 107 | native 0.883 · wasm 0.922 (`e5d6bd47`, single-layout wasm) |
-| CMP compile time | 15 | 1.009 | 99 | 8 inputs, `ctime-v2` (`70405d6b`; `v1` geomean **`0.981`**; kernels 1.159x, kernels-wasm 0.792x, regex-syntax 1.069x, regex-wasm 0.769x, syn 1.206x, **aho-corasick 0.859x**, regex-automata 1.350x, gimli 1.021x) |
-| MEM compile memory | 10 | 1.179 | 88 | peak RSS, 8 inputs, `ctime-v2` (`70405d6b`; `v1` geomean **`1.159`**; kernels 1.148x, kernels-wasm 1.183x, regex-syntax 1.281x, regex-wasm 1.182x, **syn 1.015x**, aho-corasick 1.307x, regex-automata 1.328x, **gimli 1.027x**) |
-| SIZ code size | 10 | 1.122 | 92 | machine code, 8 inputs, `ctime-v2` (**`1.120`**; `v1` **`1.105`**; 6-native sum `2,013,688` vs `1,964,080 B` = **`1.025x`**, `-7,908 B` vs `86364df5` from `PLIRON_VCONST_DEDUP=1` + `PLIRON_PLACE_MERGE=5`) + wasm module `1.139` (`wasmbench.wasm` 110,958 vs 97,403 B; kernels 1.263x, kernels-wasm 1.196x, regex-syntax 1.205x, regex-wasm 1.157x, **syn 0.781x**, aho-corasick 1.253x, regex-automata 1.372x, **gimli 0.876x**) |
-| STK stack frames | 15 | 0.986 | 101 | regex-syntax, 339 shared fns (`48,608` B vs LLVM `49,312` B) |
-| COR correctness | 20 | 1.000 | 100 | crates: 0 pliron-only across 20 tier-1 crates (**fresh** 2026-12-19 run on `7eda90ef`, `aarch64-apple-darwin`; `big-vps` last run 2026-12-08) |
+| SPD runtime speed | 30 | 0.919 | 106 | native 0.872 (19 kernels) · wasm 0.969 (16 kernels, single-layout) |
+| CMP compile time | 15 | 0.948 | 104 | 14 inputs, `ctime-v3` (`b81bc946`; `v2 0.971`, `v1 0.915`; **11/14 <= 1.00x**, `miniz-oxide 0.73x`, `kernels-wasm 0.72x`, `regex-wasm 0.75x`, `regex-syntax 0.85x`, `aho-corasick 0.92x`, `num-bigint 0.93x`, `unicode-norm 0.94x`, `serde-derive 0.96x`, `serde-json 0.98x`, `gimli 0.98x`, `futures-util 1.00x`, `syn 1.07x`, `kernels 1.31x`, `regex-automata 1.36x`) |
+| MEM compile memory | 10 | 1.100 | 93 | peak RSS, 14 inputs, `ctime-v3` (`b81bc946`; `v2 1.111`, `v1 1.103`; up from `1.179x` / `88`; **`syn 0.87x`**, `unicode-norm 0.98x`, `serde-derive 0.99x`, `futures-util 0.99x`, `gimli 1.04x`, `serde-json 1.10x`, `regex-automata 1.12x`) |
+| SIZ code size | 10 | 1.187 | 88 | machine code, 14 inputs, `ctime-v3` (`1.190` excl. wasm module; `v2 1.124`, `v1 1.098`; **`syn 0.74x`**, **`gimli 0.87x`**, `serde-derive 0.98x`, `num-bigint 1.41x`, `serde-json 1.49x`, `miniz-oxide 1.50x`) + wasm module `1.14` (`109 KiB` vs `96 KiB`) |
+| STK stack frames | 15 | 0.971 | 102 | `regex-syntax`, 339 shared fns (`46,336` B vs LLVM `47,728` B; up from `0.986x` / `101`) |
+| COR correctness | 20 | *1.000* | *100* | *carried from 2026-12-19 20/20 `crates.py --tier 1` run on `7eda90ef`, `aarch64-apple-darwin` (`big-vps` last run 2026-12-08); not present in this worktree* |
 
-Correctness inputs: fresh 2026-12-19 tier-1 `crates.py` run on
-`aarch64-apple-darwin` (`7eda90ef`, `--profile release`, default `--deps stock`,
-20/20 crates, 0 pliron-only; `x86_64-unknown-linux-gnu` last run 2026-12-08,
-20/20); the UI input is the 2026-10-27 stage-2 self-host run.
-**x86-64 Linux (`big-vps`, `70405d6b` `PLIRON_PLACE_MERGE=5` / `01574690` `PLIRON_VCONST_DEDUP=1`)** synced 2026-12-19 (`nice -n 10`,
+- **macOS `bench/appbench-ext` (`b81bc946`, 5 interleaved rounds, 5/5 OK)**:
+  geomean **`wall 1.044x · ins 1.113x · cyc 1.044x`** (down from `1.242x / 1.271x / 1.209x` at `86364df5`): **`bigint_modpow` `1.001x` wall / `1.060x` ins / `0.999x` cyc**, **`chacha_arx` `0.990x` wall / `1.012x` ins / `0.993x` cyc**, `fft_f64` `1.061x` wall / `1.071x` ins / `1.086x` cyc, `petgraph_alloc` `1.091x` wall / `1.190x` ins / `1.072x` cyc, `lz4_roundtrip` `1.078x` wall / `1.252x` ins / `1.074x` cyc.
+- **x86-64 Linux (`big-vps`, `b81bc946`, `ctime-v3` med/3 + `frames.py`, 2026-12-20)**:
+  **`MEM 1.337x (79)`** *(`v2 1.373x`, `v1 1.339x` — down from `1.462x / 73` at `f0dee821`; `syn 1.47x`, `futures-util 1.03x`, `unicode-norm 1.05x`, `gimli 1.08x`)* ·
+  **`SIZ 1.215x (86)`** *(`v2 1.164x`, `v1 1.146x` — down from `1.228x`; `syn 0.79x`, `serde-derive 0.97x`, `gimli 1.03x`)* ·
+  **`STK 0.983x (101)`** *(`regex-syntax`, 337 shared fns, `43,072` vs `43,824 B` — **inverted from `1.025x / 98`, now beats LLVM on x86-64 too**)* ·
+  `CMP 1.115x (92)` *(`v2 1.117x`, `v1 1.096x`; `syn 0.87x`, `unicode-norm 0.91x`, `kernels-wasm 0.94x`, `miniz-oxide 0.95x`, `regex-wasm 0.96x`, `gimli 1.00x` — **noisy: host load jumped `14.34 → 50.51` on 8 cores during `ctime-v3`**)*.
+
+Prior `70405d6b` (`2026-12-19`, `nightly-2026-10-22`, `ctime-v2`): Overall **100** (`100.27`) — SPD `107` (`0.902`: native `0.883`, wasm `0.922`), CMP `99` (`1.009`), MEM `88` (`1.179`), SIZ `92` (`1.122`), STK `101` (`0.986`), COR `100` (`1.000`).
+Prior **x86-64 Linux (`big-vps`, `70405d6b` `PLIRON_PLACE_MERGE=5` / `01574690` `PLIRON_VCONST_DEDUP=1`)** synced 2026-12-19 (`nice -n 10`,
 `history/2026-12-19-vconst-dedup-and-x64-pmu.md`,
 `history/2026-12-19-round3-x64-jmp-layout.md`): **`ctime-v2`** (8 inputs, `7eda90ef`) **CMP `1.146x` (`87`; `v1` `1.138x` / `88`, up from Dec 15 `1.409x` / `75`)**, **MEM `1.477x` (`68`; `v1` `1.424x` / `70`, single-arena 10 s `dirty_decay_ms` retention)**, **SIZ `1.196x` (`84`; `v1` `1.172x` / `85`; `gimli` `1.043x` `55,801/53,507 B`, `syn` `0.841x`, wasm byte-identical to macOS)**; **8-app PMU (`appbench`, 7 interleaved rounds vs fresh LLVM, 8/8 exact checksums)** at `01574690`+`PLIRON_PLACE_MERGE=5`: **insns `0.9935x`**, **cycles `0.9720x`**, **branches `1.0117x`**, **branch-misses `0.9674x`** (`-1.32%` cyc / `-4.96%` bm / `-31,893 B` `llvm-size` `text` `4,761,138 -> 4,729,245 B` vs `01574690`; `01574690` `.text` was `3,209,287` vs LLVM `2,845,687 B`, `1.128x`, `-20,480 B` from `PLIRON_VCONST_DEDUP=1`; `compress_inner` bwd `jmp`s `50 -> 18`, `decompress_fast` `23 -> 7`, `write_toml_value` `34 -> 12`; `hashbrown_100k` `cyc 0.9957 -> 0.9553x`, `flate2_deflate` `cyc 1.0590 -> 1.0388x`, `regex_search` `cyc 0.9537 -> 0.9429x`, `toml_roundtrip` `ins 1.0519 -> 1.0496x`).
 Earlier full x64 card (`0f0d4624`, 2026-12-15 UTC) was **Overall 93** — SPD **111**
