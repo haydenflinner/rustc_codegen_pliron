@@ -91,6 +91,737 @@ pub fn has_assume_edge(func: &Function) -> bool {
 pub static KEEP_DEFAULT: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_SWITCH_KEEPDEAD", "1"));
 
+/// `PLIRON_UNREACH_PHICMP=1` (opt-in): before `unreach` drops assume edges,
+/// fold uniform-constant block params (clearing dead arms behind them) and
+/// replace an unsigned `icmp cc, p, K` over a block param `p` with a new `i8`
+/// block param when every incoming edge proves the compare constant via its
+/// dominating `brif` / wrapping-sub `assume` range check.
+fn phicmp_on() -> bool {
+    pliron_cfg::env_is("PLIRON_UNREACH_PHICMP", "1")
+}
+
+/// Unsigned range `[lo, hi]` for `v` along edge `(pred_block, pred_inst, slot)`
+/// walking up a short chain of single-predecessor blocks. Only handles
+/// unsigned/eq/ne compares and non-wrapping `(w - lo) <=u span` range checks.
+fn edge_urange(
+    func: &Function,
+    preds: &cranelift_codegen::entity::SecondaryMap<
+        Block,
+        Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+    >,
+    table_target: &FxHashSet<Block>,
+    start_inst: cranelift_codegen::ir::Inst,
+    start_slot: u8,
+    raw_val: Value,
+) -> Option<(u64, u64)> {
+    let mut val = func.dfg.resolve_aliases(raw_val);
+    let mut bits = vbits(func, val)?;
+    let mut umask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+
+    // Constant value directly.
+    if let Opnd::K(k) = opnd(func, val) {
+        let ku = mask(k as u64, bits);
+        return Some((ku, ku));
+    }
+
+    // Peel `uextend` so a narrow byte test (`b0 <u 128`) bounds `uextend.i32(b0)`.
+    if let ValueDef::Result(i, _) = func.dfg.value_def(val)
+        && let InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } = func.dfg.insts[i]
+    {
+        let src = func.dfg.resolve_aliases(arg);
+        if let Some(sb) = vbits(func, src) {
+            val = src;
+            bits = sb;
+            umask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        }
+    }
+
+    let (mut lo, mut hi) = (0u64, umask);
+    let mut narrowed = false;
+    let mut cur = Some((start_inst, start_slot));
+    for _ in 0..8 {
+        let Some((ct, cs)) = cur else { break };
+        if let InstructionData::Brif { arg: c, .. } = func.dfg.insts[ct] {
+            let c = func.dfg.resolve_aliases(c);
+            if let ValueDef::Result(ci, _) = func.dfg.value_def(c)
+                && let InstructionData::IntCompare {
+                    cond,
+                    args: [lhs, rhs],
+                    ..
+                } = func.dfg.insts[ci]
+            {
+                let lhs = func.dfg.resolve_aliases(lhs);
+                let rhs = func.dfg.resolve_aliases(rhs);
+                let eff_cc = if cs == 0 { cond } else { cranelift_codegen::ir::condcodes::CondCode::complement(cond) };
+                if let Opnd::K(k) = opnd(func, rhs) {
+                    let k = mask(k as u64, bits);
+                    if lhs == val && vbits(func, lhs) == Some(bits) {
+                        match eff_cc {
+                            IntCC::UnsignedLessThan => {
+                                hi = hi.min(k.checked_sub(1)?);
+                                narrowed = true;
+                            }
+                            IntCC::UnsignedLessThanOrEqual => {
+                                hi = hi.min(k);
+                                narrowed = true;
+                            }
+                            IntCC::UnsignedGreaterThan => {
+                                lo = lo.max(k.checked_add(1)?.min(umask));
+                                narrowed = true;
+                            }
+                            IntCC::UnsignedGreaterThanOrEqual => {
+                                lo = lo.max(k);
+                                narrowed = true;
+                            }
+                            IntCC::Equal => {
+                                lo = lo.max(k);
+                                hi = hi.min(k);
+                                narrowed = true;
+                            }
+                            IntCC::NotEqual if k == lo && lo < umask => {
+                                lo += 1;
+                                narrowed = true;
+                            }
+                            IntCC::NotEqual if k == hi && hi > 0 => {
+                                hi -= 1;
+                                narrowed = true;
+                            }
+                            _ => {}
+                        }
+                    } else if let ValueDef::Result(si, _) = func.dfg.value_def(lhs)
+                        && let InstructionData::Binary {
+                            opcode: Opcode::Isub,
+                            args: [w, sub_k],
+                        } = func.dfg.insts[si]
+                        && func.dfg.resolve_aliases(w) == val
+                        && vbits(func, w) == Some(bits)
+                        && let Opnd::K(sk) = opnd(func, sub_k)
+                    {
+                        // `(val - base) <=u span` (with `base + span <= umask`)
+                        // proves `base <=u val <=u base + span`.
+                        let base = mask(sk as u64, bits);
+                        let span_opt = match eff_cc {
+                            IntCC::UnsignedLessThanOrEqual => Some(k),
+                            IntCC::UnsignedLessThan => k.checked_sub(1),
+                            _ => None,
+                        };
+                        if let Some(span) = span_opt
+                            && let Some(end) = base.checked_add(span)
+                            && end <= umask
+                        {
+                            lo = lo.max(base);
+                            hi = hi.min(end);
+                            narrowed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(q) = func.layout.inst_block(ct) else { break };
+        cur = match preds[q].as_slice() {
+            [(_, pt, ps)] if !table_target.contains(&q) && func.layout.inst_block(*pt) != Some(q) => {
+                Some((*pt, *ps))
+            }
+            _ => None,
+        };
+    }
+    if lo > hi {
+        return None;
+    }
+    narrowed.then_some((lo, hi))
+}
+
+fn decide_urange(cc: IntCC, lo: u64, hi: u64, k: u64) -> Option<bool> {
+    match cc {
+        IntCC::UnsignedLessThan => {
+            if hi < k {
+                Some(true)
+            } else if lo >= k {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IntCC::UnsignedLessThanOrEqual => {
+            if hi <= k {
+                Some(true)
+            } else if lo > k {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IntCC::UnsignedGreaterThan => {
+            if lo > k {
+                Some(true)
+            } else if hi <= k {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IntCC::UnsignedGreaterThanOrEqual => {
+            if lo >= k {
+                Some(true)
+            } else if hi < k {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IntCC::Equal => {
+            if lo == k && hi == k {
+                Some(true)
+            } else if hi < k || lo > k {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        IntCC::NotEqual => {
+            if hi < k || lo > k {
+                Some(true)
+            } else if lo == k && hi == k {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Build reachable and all predecessor edges `(pred_block, pred_inst, slot)`
+/// plus the set of `br_table` targets.
+fn build_reachable_preds(
+    func: &Function,
+) -> (
+    cranelift_codegen::dominator_tree::DominatorTree,
+    cranelift_codegen::entity::SecondaryMap<Block, Vec<(Block, cranelift_codegen::ir::Inst, u8)>>,
+    cranelift_codegen::entity::SecondaryMap<Block, Vec<(Block, cranelift_codegen::ir::Inst, u8)>>,
+    FxHashSet<Block>,
+) {
+    use cranelift_codegen::dominator_tree::DominatorTree;
+    use cranelift_codegen::flowgraph::ControlFlowGraph;
+    let cfg = ControlFlowGraph::with_function(func);
+    let dom = DominatorTree::with_function(func, &cfg);
+    let mut preds: cranelift_codegen::entity::SecondaryMap<
+        Block,
+        Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+    > = cranelift_codegen::entity::SecondaryMap::new();
+    let mut all_preds: cranelift_codegen::entity::SecondaryMap<
+        Block,
+        Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+    > = cranelift_codegen::entity::SecondaryMap::new();
+    let mut table_target: FxHashSet<Block> = FxHashSet::default();
+    for b in func.layout.blocks() {
+        let Some(t) = func.layout.last_inst(b) else {
+            continue;
+        };
+        let reach = dom.is_reachable(b);
+        match func.dfg.insts[t] {
+            InstructionData::Jump { destination, .. } => {
+                let d = destination.block(&func.dfg.value_lists);
+                all_preds[d].push((b, t, 0));
+                if reach {
+                    preds[d].push((b, t, 0));
+                }
+            }
+            InstructionData::Brif { blocks, .. } => {
+                for (k, bc) in blocks.iter().enumerate() {
+                    let d = bc.block(&func.dfg.value_lists);
+                    all_preds[d].push((b, t, k as u8));
+                    if reach {
+                        preds[d].push((b, t, k as u8));
+                    }
+                }
+            }
+            InstructionData::BranchTable { table, .. } => {
+                for bc in func.dfg.jump_tables[table].all_branches() {
+                    table_target.insert(bc.block(&func.dfg.value_lists));
+                }
+            }
+            _ => {}
+        }
+    }
+    (dom, preds, all_preds, table_target)
+}
+
+/// Resolve a block param argument through single-predecessor pass-through
+/// blocks (bounded depth) to find an underlying `iconst`.
+fn const_arg(
+    func: &Function,
+    preds: &cranelift_codegen::entity::SecondaryMap<
+        Block,
+        Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+    >,
+    table_target: &FxHashSet<Block>,
+    mut v: Value,
+) -> Option<u64> {
+    for _ in 0..4 {
+        v = func.dfg.resolve_aliases(v);
+        if let Opnd::K(k) = opnd(func, v) {
+            return Some(mask(k as u64, vbits(func, v)?));
+        }
+        let ValueDef::Param(pb, pk) = func.dfg.value_def(v) else {
+            return None;
+        };
+        if table_target.contains(&pb) {
+            return None;
+        }
+        let [(_, pt, ps)] = preds[pb].as_slice() else {
+            return None;
+        };
+        let bc = match func.dfg.insts[*pt] {
+            InstructionData::Jump { destination, .. } => destination,
+            InstructionData::Brif { blocks, .. } => blocks[*ps as usize],
+            _ => return None,
+        };
+        v = bc.args(&func.dfg.value_lists).nth(pk)?.as_value()?;
+    }
+    None
+}
+
+/// When a `brif` in `use_b` (or a short single-pred chain leading to `use_b`)
+/// rules out a specific value of `param` (e.g. `brif (p != -1), block25, block27`),
+/// or a companion flag param `valid` (e.g. `brif (valid & 1), block30, block31`),
+/// collect those edge-exclusion guards as `(param_value, must_equal_or_ne_val, is_ne)`.
+fn path_guards(
+    func: &Function,
+    preds: &cranelift_codegen::entity::SecondaryMap<
+        Block,
+        Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+    >,
+    table_target: &FxHashSet<Block>,
+    start_block: Block,
+) -> Vec<(Value, u64, bool)> {
+    let mut guards = Vec::new();
+    let mut cur = start_block;
+    for _ in 0..8 {
+        if table_target.contains(&cur) {
+            break;
+        }
+        let [(_, pt, ps)] = preds[cur].as_slice() else {
+            break;
+        };
+        let Some(pb) = func.layout.inst_block(*pt) else {
+            break;
+        };
+        if pb == cur {
+            break;
+        }
+        if let InstructionData::Brif { arg, .. } = func.dfg.insts[*pt] {
+            let mut c = func.dfg.resolve_aliases(arg);
+            let mut want_nz = *ps == 0;
+            // Peel `band (ireduce (select (x == k), 0, 1)), 1` (rustc's `Option` check).
+            if let ValueDef::Result(bi, _) = func.dfg.value_def(c)
+                && let InstructionData::Binary {
+                    opcode: Opcode::Band,
+                    args: [a, b],
+                } = func.dfg.insts[bi]
+                && matches!(opnd(func, b), Opnd::K(1))
+            {
+                c = func.dfg.resolve_aliases(a);
+            }
+            if let ValueDef::Result(ri, _) = func.dfg.value_def(c)
+                && let InstructionData::Unary {
+                    opcode: Opcode::Ireduce,
+                    arg: a,
+                } = func.dfg.insts[ri]
+            {
+                c = func.dfg.resolve_aliases(a);
+            }
+            if let ValueDef::Result(si, _) = func.dfg.value_def(c)
+                && let InstructionData::Ternary {
+                    opcode: Opcode::Select,
+                    args: [sc, tv, fv],
+                } = func.dfg.insts[si]
+                && let (Opnd::K(tk), Opnd::K(fk)) = (opnd(func, tv), opnd(func, fv))
+            {
+                if tk == 0 && fk != 0 {
+                    c = func.dfg.resolve_aliases(sc);
+                    want_nz = !want_nz;
+                } else if tk != 0 && fk == 0 {
+                    c = func.dfg.resolve_aliases(sc);
+                }
+            }
+            if let ValueDef::Result(ci, _) = func.dfg.value_def(c)
+                && let InstructionData::IntCompare {
+                    cond,
+                    args: [lhs, rhs],
+                    ..
+                } = func.dfg.insts[ci]
+                && let Opnd::K(k) = opnd(func, rhs)
+            {
+                let lhs = func.dfg.resolve_aliases(lhs);
+                if let Some(bits) = vbits(func, lhs) {
+                    let eff = if want_nz {
+                        cond
+                    } else {
+                        cranelift_codegen::ir::condcodes::CondCode::complement(cond)
+                    };
+                    match eff {
+                        IntCC::Equal => guards.push((lhs, mask(k as u64, bits), false)),
+                        IntCC::NotEqual => guards.push((lhs, mask(k as u64, bits), true)),
+                        _ => {}
+                    }
+                }
+            } else if let Some(bits) = vbits(func, c) {
+                // `brif (valid & 1), taken, not_taken` -> on taken, `valid != 0`.
+                if want_nz && bits == 8 {
+                    guards.push((c, 0, true));
+                } else if want_nz && bits == 32 {
+                    guards.push((c, 0, true));
+                }
+            }
+        }
+        cur = pb;
+    }
+    guards
+}
+
+/// Check whether `edge_args` entering `join` is provably ruled out by `guards`
+/// (e.g. `valid == 0` when `guard` requires `valid != 0`, or `arg == -1` when
+/// `guard` requires `p != -1`).
+fn edge_is_dead_for_guards(
+    func: &Function,
+    preds: &cranelift_codegen::entity::SecondaryMap<
+        Block,
+        Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+    >,
+    table_target: &FxHashSet<Block>,
+    join: Block,
+    bc_args: &[cranelift_codegen::ir::BlockArg],
+    guards: &[(Value, u64, bool)],
+) -> bool {
+    let params = func.dfg.block_params(join);
+    for &(gv, gk, is_ne) in guards {
+        let Some(idx) = params.iter().position(|&p| p == gv) else {
+            continue;
+        };
+        let Some(av) = bc_args.get(idx).and_then(|a| a.as_value()) else {
+            continue;
+        };
+        let Some(ck) = const_arg(func, preds, table_target, av) else {
+            continue;
+        };
+        if (is_ne && ck == gk) || (!is_ne && ck != gk) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeFlag {
+    Const(bool),
+    FromBlock(Block),
+}
+
+/// Before `unreach` drops assume edges, replace an unsigned/eq/ne `icmp cc, v, K`
+/// with a threaded `i8` block param across a short chain of param joins (e.g.
+/// `block38 -> block55 -> block32 -> block99` in `str::chars().filter(is_ascii)`).
+/// Edges provably ruled out on the path to `icmp` (such as `Option::None` arms
+/// where `valid == 0` or `cp == -1`) receive `0` as a don't-care value; every
+/// reachable live edge must prove `icmp cc, arg, K` constant via `edge_urange`
+/// (including non-wrapping `(w - lo) <=u span` assume edges).
+fn thread_phi_cmp(func: &mut Function) -> usize {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::{InstBuilder, types};
+    let (dom, preds, all_preds, table_target) = build_reachable_preds(func);
+    let entry = func.layout.entry_block();
+
+    struct Plan {
+        icmp_i: cranelift_codegen::ir::Inst,
+        /// Joins to append an `i8` flag param to, ordered so a child join's
+        /// `FromBlock(parent)` always refers to an already-added parent param.
+        joins: Vec<(Block, Vec<(cranelift_codegen::ir::Inst, u8, EdgeFlag)>)>,
+        /// Block whose flag param replaces `icmp_i` (or `None` if all constant).
+        result_join: Option<Block>,
+        const_val: bool,
+    }
+
+    let mut plans: Vec<Plan> = Vec::new();
+    for b in func.layout.blocks() {
+        if !dom.is_reachable(b) {
+            continue;
+        }
+        for i in func.layout.block_insts(b) {
+            let InstructionData::IntCompare {
+                cond,
+                args: [lhs, rhs],
+                ..
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            if !matches!(
+                cond,
+                IntCC::UnsignedLessThan
+                    | IntCC::UnsignedLessThanOrEqual
+                    | IntCC::UnsignedGreaterThan
+                    | IntCC::UnsignedGreaterThanOrEqual
+                    | IntCC::Equal
+                    | IntCC::NotEqual
+            ) {
+                continue;
+            }
+            let r = func.dfg.first_result(i);
+            if func.dfg.value_type(r) != types::I8 {
+                continue;
+            }
+            let lhs = func.dfg.resolve_aliases(lhs);
+            let rhs = func.dfg.resolve_aliases(rhs);
+            let Opnd::K(k) = opnd(func, rhs) else {
+                continue;
+            };
+            let Some(bits) = vbits(func, lhs) else {
+                continue;
+            };
+            let ku = mask(k as u64, bits);
+            let ValueDef::Param(top_join, _) = func.dfg.value_def(lhs) else {
+                continue;
+            };
+            if Some(top_join) == entry
+                || table_target.contains(&top_join)
+                || !dom.dominates(top_join, b, &func.layout)
+            {
+                continue;
+            }
+            let guards = path_guards(func, &preds, &table_target, b);
+
+            // Recursively resolve `v` (must be a block param) across up to
+            // depth 3 of joins, collecting the flag-param wiring for each join.
+            let mut visited: FxHashSet<Block> = FxHashSet::default();
+            let mut joins: Vec<(Block, Vec<(cranelift_codegen::ir::Inst, u8, EdgeFlag)>)> =
+                Vec::new();
+            let mut saw_true = false;
+            let mut saw_false = false;
+
+            #[allow(clippy::too_many_arguments)]
+            fn solve(
+                func: &Function,
+                preds: &cranelift_codegen::entity::SecondaryMap<
+                    Block,
+                    Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+                >,
+                all_preds: &cranelift_codegen::entity::SecondaryMap<
+                    Block,
+                    Vec<(Block, cranelift_codegen::ir::Inst, u8)>,
+                >,
+                table_target: &FxHashSet<Block>,
+                entry: Option<Block>,
+                guards: &[(Value, u64, bool)],
+                cond: IntCC,
+                ku: u64,
+                v: Value,
+                depth: usize,
+                visited: &mut FxHashSet<Block>,
+                joins: &mut Vec<(Block, Vec<(cranelift_codegen::ir::Inst, u8, EdgeFlag)>)>,
+                saw_true: &mut bool,
+                saw_false: &mut bool,
+            ) -> bool {
+                let v = func.dfg.resolve_aliases(v);
+                let ValueDef::Param(join, pk) = func.dfg.value_def(v) else {
+                    return false;
+                };
+                if Some(join) == entry
+                    || table_target.contains(&join)
+                    || visited.len() >= 16
+                    || !visited.insert(join)
+                {
+                    return false;
+                }
+                let ps = &preds[join];
+                if ps.is_empty() || ps.len() > 8 || all_preds[join].len() != ps.len() {
+                    return false;
+                }
+                let mut edges: Vec<(cranelift_codegen::ir::Inst, u8, EdgeFlag)> =
+                    Vec::with_capacity(ps.len());
+                for &(_pb, pt, slot) in ps {
+                    let bc = match func.dfg.insts[pt] {
+                        InstructionData::Jump { destination, .. } => destination,
+                        InstructionData::Brif { blocks, .. } => blocks[slot as usize],
+                        _ => return false,
+                    };
+                    let bc_args: Vec<cranelift_codegen::ir::BlockArg> =
+                        bc.args(&func.dfg.value_lists).collect();
+                    let Some(av) = bc_args.get(pk).and_then(|a| a.as_value()) else {
+                        return false;
+                    };
+                    let av = func.dfg.resolve_aliases(av);
+                    if av == v {
+                        return false;
+                    }
+                    // Dead edge under dominating guards (e.g. `valid == 0` or `cp == -1`).
+                    if edge_is_dead_for_guards(func, preds, table_target, join, &bc_args, guards) {
+                        edges.push((pt, slot, EdgeFlag::Const(false)));
+                        continue;
+                    }
+                    // Direct range proof along this edge.
+                    if let Some((lo, hi)) =
+                        edge_urange(func, preds, table_target, pt, slot, av)
+                        && let Some(val) = decide_urange(cond, lo, hi, ku)
+                    {
+                        if val {
+                            *saw_true = true;
+                        } else {
+                            *saw_false = true;
+                        }
+                        edges.push((pt, slot, EdgeFlag::Const(val)));
+                        continue;
+                    }
+                    // Otherwise recurse into a predecessor block param (bounded depth).
+                    if depth > 0
+                        && let ValueDef::Param(parent_join, _) = func.dfg.value_def(av)
+                        && parent_join != join
+                        && !visited.contains(&parent_join)
+                    {
+                        // Translate any guard on `join`'s params into `parent_join`'s
+                        // params through `bc_args` (e.g. `v201 != 0` on `block55`
+                        // becomes `v250 != 0` on `block38`).
+                        let mut sub_guards: Vec<(Value, u64, bool)> = guards
+                            .iter()
+                            .filter_map(|&(gv, gk, is_ne)| {
+                                if let Some(gi) = func
+                                    .dfg
+                                    .block_params(join)
+                                    .iter()
+                                    .position(|&p| p == gv)
+                                    && let Some(mapped) =
+                                        bc_args.get(gi).and_then(|a| a.as_value())
+                                {
+                                    Some((func.dfg.resolve_aliases(mapped), gk, is_ne))
+                                } else {
+                                    Some((gv, gk, is_ne))
+                                }
+                            })
+                            .collect();
+                        if let Some(pb) = func.layout.inst_block(pt) {
+                            sub_guards.extend(path_guards(func, preds, table_target, pb));
+                        }
+                        if solve(
+                            func,
+                            preds,
+                            all_preds,
+                            table_target,
+                            entry,
+                            &sub_guards,
+                            cond,
+                            ku,
+                            av,
+                            depth - 1,
+                            visited,
+                            joins,
+                            saw_true,
+                            saw_false,
+                        ) {
+                            edges.push((pt, slot, EdgeFlag::FromBlock(parent_join)));
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                joins.push((join, edges));
+                true
+            }
+
+            if solve(
+                func,
+                &preds,
+                &all_preds,
+                &table_target,
+                entry,
+                &guards,
+                cond,
+                ku,
+                lhs,
+                3,
+                &mut visited,
+                &mut joins,
+                &mut saw_true,
+                &mut saw_false,
+            ) {
+                if !saw_true && !saw_false {
+                    continue;
+                }
+                if saw_true && saw_false {
+                    plans.push(Plan {
+                        icmp_i: i,
+                        joins,
+                        result_join: Some(top_join),
+                        const_val: false,
+                    });
+                } else {
+                    plans.push(Plan {
+                        icmp_i: i,
+                        joins: Vec::new(),
+                        result_join: None,
+                        const_val: saw_true,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut n = 0;
+    for plan in plans {
+        if !matches!(func.dfg.insts[plan.icmp_i], InstructionData::IntCompare { .. }) {
+            continue;
+        }
+        let r = func.dfg.first_result(plan.icmp_i);
+        let Some(result_join) = plan.result_join else {
+            func.dfg.insts[plan.icmp_i] = InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm: (plan.const_val as i64).into(),
+            };
+            n += 1;
+            continue;
+        };
+        let mut param_of: rustc_hash::FxHashMap<Block, Value> = Default::default();
+        for (join, edges) in plan.joins {
+            let flag = func.dfg.append_block_param(join, types::I8);
+            param_of.insert(join, flag);
+            for (pt, slot, ef) in edges {
+                let arg_val = match ef {
+                    EdgeFlag::Const(val) => {
+                        let mut cur = FuncCursor::new(func).at_inst(pt);
+                        cur.ins().iconst(types::I8, val as i64)
+                    }
+                    EdgeFlag::FromBlock(pj) => param_of[&pj],
+                };
+                let bc = match func.dfg.insts[pt] {
+                    InstructionData::Jump { destination, .. } => destination,
+                    InstructionData::Brif { blocks, .. } => blocks[slot as usize],
+                    _ => unreachable!(),
+                };
+                let mut new_args: Vec<cranelift_codegen::ir::BlockArg> =
+                    bc.args(&func.dfg.value_lists).collect();
+                new_args.push(arg_val.into());
+                let new_bc = cranelift_codegen::ir::BlockCall::new(
+                    join,
+                    new_args,
+                    &mut func.dfg.value_lists,
+                );
+                match &mut func.dfg.insts[pt] {
+                    InstructionData::Jump { destination, .. } => *destination = new_bc,
+                    InstructionData::Brif { blocks, .. } => blocks[slot as usize] = new_bc,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let result_flag = param_of[&result_join];
+        func.dfg.detach_inst_results(plan.icmp_i);
+        func.layout.remove_inst(plan.icmp_i);
+        func.dfg.change_to_alias(r, result_flag);
+        n += 1;
+    }
+    n
+}
+
 /// An icmp operand: a value, or an `iconst` compared by its bits so two
 /// fresh copies of `n` still match before GVN.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -518,6 +1249,16 @@ pub fn run_with(func: &mut Function, fold_facts: bool, phi: bool) -> usize {
         return 0;
     }
     let mut n = 0;
+    // `PLIRON_UNREACH_PHICMP=1`: before dropping assume edges, fold
+    // uniform-constant params and thread edge-decided unsigned compares over
+    // block params into an `i8` flag param.
+    if phicmp_on() {
+        let k = thread_phi_cmp(func);
+        if k > 0 {
+            n += k;
+            dead = dead_blocks(func);
+        }
+    }
     // `phi` (`PLIRON_UNREACH_PHI`): constant edges that decide a test toward
     // unreachable code. A redirected edge can make its source block dead
     // in turn, so the dead set is recomputed (bounded rounds).
@@ -784,5 +1525,164 @@ mod tests {
         run_with(&mut func, false, true);
         assert_eq!(brifs(&func), 0);
         assert_eq!(jumps_to(&func, entry), Some(some));
+    }
+
+    /// `chars_ascii` shape: ASCII arm (`b0 <u 128`, `uextend`) and multibyte
+    /// arm (`(cp - 128) <=u 0xffff_ff7f` assume edge) merge through a
+    /// uniform-constant validity flag and a dead-armed join before
+    /// `icmp ule cp, 127`. `thread_phi_cmp` replaces the compare with an `i8`
+    /// block param (`1` on ASCII, `0` on multibyte), making `cp` dead once
+    /// the assume edges drop.
+    #[test]
+    fn phicmp_threads_ascii_flag_across_assume_merge() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I8));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let [
+            entry, ascii, ascii2, multi, multi_ok, multi_trap,
+            join, check_valid, valid_b, invalid_b, merge, after,
+        ] = [(); 12].map(|_| func.dfg.make_block());
+        for b in [
+            entry, ascii, ascii2, multi, multi_ok, multi_trap,
+            join, check_valid, valid_b, invalid_b, merge, after,
+        ] {
+            func.layout.append_block(b);
+        }
+        let b0 = func.dfg.append_block_param(entry, types::I8);
+        let mb = func.dfg.append_block_param(entry, types::I32);
+        let valid_p = func.dfg.append_block_param(join, types::I32);
+        let cp_p = func.dfg.append_block_param(join, types::I32);
+        let res_p = func.dfg.append_block_param(merge, types::I32);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let k128_8 = cur.ins().iconst(types::I8, -128);
+        let is_ascii = cur.ins().icmp(IntCC::UnsignedLessThan, b0, k128_8);
+        cur.ins().brif(is_ascii, ascii, &[], multi, &[]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(ascii);
+        let ext = cur.ins().uextend(types::I32, b0);
+        let one_a = cur.ins().iconst(types::I32, 1);
+        cur.ins().jump(ascii2, &[]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(ascii2);
+        cur.ins().jump(join, &[one_a.into(), ext.into()]);
+
+        let mut cur = FuncCursor::new(&mut func).at_bottom(multi);
+        let k128 = cur.ins().iconst(types::I32, 128);
+        let sub = cur.ins().isub(mb, k128);
+        let span = cur.ins().iconst(types::I32, -129);
+        let ok = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, sub, span);
+        cur.ins().brif(ok, multi_ok, &[], multi_trap, &[]);
+        FuncCursor::new(&mut func)
+            .at_bottom(multi_trap)
+            .ins()
+            .trap(TrapCode::unwrap_user(UNREACHABLE));
+        let mut cur = FuncCursor::new(&mut func).at_bottom(multi_ok);
+        let one_m = cur.ins().iconst(types::I32, 1);
+        cur.ins().jump(join, &[one_m.into(), mb.into()]);
+
+        FuncCursor::new(&mut func).at_bottom(join).ins().jump(check_valid, &[]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(check_valid);
+        let v8 = cur.ins().ireduce(types::I8, valid_p);
+        let m1 = cur.ins().iconst(types::I8, 1);
+        let vt = cur.ins().band(v8, m1);
+        cur.ins().brif(vt, valid_b, &[], invalid_b, &[]);
+        FuncCursor::new(&mut func).at_bottom(valid_b).ins().jump(merge, &[cp_p.into()]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(invalid_b);
+        let neg1 = cur.ins().iconst(types::I32, -1);
+        cur.ins().jump(merge, &[neg1.into()]);
+        FuncCursor::new(&mut func).at_bottom(merge).ins().jump(after, &[]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(after);
+        let k127 = cur.ins().iconst(types::I32, 127);
+        let cmp = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, res_p, k127);
+        let ret = cur.ins().uextend(types::I32, cmp);
+        cur.ins().return_(&[ret]);
+
+        let changed = thread_phi_cmp(&mut func);
+        assert!(changed > 0, "expected thread_phi_cmp to fire");
+        let after_has_icmp = func.layout.block_insts(after).any(|i| {
+            matches!(func.dfg.insts[i], InstructionData::IntCompare { .. })
+        });
+        assert!(!after_has_icmp, "icmp ule cp, 127 should be replaced by flag param");
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verify_function(&func, &flags).unwrap();
+    }
+
+    /// Without the assume edge on the multibyte arm, `mb` is unbounded and
+    /// `icmp ule cp, 127` must stay untouched.
+    #[test]
+    fn phicmp_skips_when_multibyte_edge_unbounded() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I8));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let [entry, ascii, multi, join] = [(); 4].map(|_| func.dfg.make_block());
+        for b in [entry, ascii, multi, join] {
+            func.layout.append_block(b);
+        }
+        let b0 = func.dfg.append_block_param(entry, types::I8);
+        let mb = func.dfg.append_block_param(entry, types::I32);
+        let cp = func.dfg.append_block_param(join, types::I32);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let k128_8 = cur.ins().iconst(types::I8, -128);
+        let is_ascii = cur.ins().icmp(IntCC::UnsignedLessThan, b0, k128_8);
+        cur.ins().brif(is_ascii, ascii, &[], multi, &[]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(ascii);
+        let ext = cur.ins().uextend(types::I32, b0);
+        cur.ins().jump(join, &[ext.into()]);
+        FuncCursor::new(&mut func).at_bottom(multi).ins().jump(join, &[mb.into()]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(join);
+        let k127 = cur.ins().iconst(types::I32, 127);
+        let cmp = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, cp, k127);
+        let ret = cur.ins().uextend(types::I32, cmp);
+        cur.ins().return_(&[ret]);
+
+        assert_eq!(thread_phi_cmp(&mut func), 0);
+    }
+
+    /// Wrapping `(mb - 128) <=u 0xffff_ff80` overflows `u32` (wraps around to 0),
+    /// so it must NOT prove `mb >= 128`.
+    #[test]
+    fn phicmp_skips_wrapping_sub_range() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I8));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let [entry, ascii, multi, multi_ok, multi_trap, join] =
+            [(); 6].map(|_| func.dfg.make_block());
+        for b in [entry, ascii, multi, multi_ok, multi_trap, join] {
+            func.layout.append_block(b);
+        }
+        let b0 = func.dfg.append_block_param(entry, types::I8);
+        let mb = func.dfg.append_block_param(entry, types::I32);
+        let cp = func.dfg.append_block_param(join, types::I32);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let k128_8 = cur.ins().iconst(types::I8, -128);
+        let is_ascii = cur.ins().icmp(IntCC::UnsignedLessThan, b0, k128_8);
+        cur.ins().brif(is_ascii, ascii, &[], multi, &[]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(ascii);
+        let ext = cur.ins().uextend(types::I32, b0);
+        cur.ins().jump(join, &[ext.into()]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(multi);
+        let k128 = cur.ins().iconst(types::I32, 128);
+        let sub = cur.ins().isub(mb, k128);
+        let span = cur.ins().iconst(types::I32, -128); // 128 + 0xffff_ff80 overflows u32!
+        let ok = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, sub, span);
+        cur.ins().brif(ok, multi_ok, &[], multi_trap, &[]);
+        FuncCursor::new(&mut func)
+            .at_bottom(multi_trap)
+            .ins()
+            .trap(TrapCode::unwrap_user(UNREACHABLE));
+        FuncCursor::new(&mut func).at_bottom(multi_ok).ins().jump(join, &[mb.into()]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(join);
+        let k127 = cur.ins().iconst(types::I32, 127);
+        let cmp = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, cp, k127);
+        let ret = cur.ins().uextend(types::I32, cmp);
+        cur.ins().return_(&[ret]);
+
+        assert_eq!(thread_phi_cmp(&mut func), 0);
     }
 }
