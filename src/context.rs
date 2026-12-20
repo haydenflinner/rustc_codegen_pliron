@@ -121,11 +121,33 @@ impl<'tcx> CodegenCx<'tcx> {
                 unopt: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
                 eh_personality: rustc_symbol_mangling::eh_personality_symbol(tcx),
                 dbg: crate::debuginfo::cu_info(tcx, name),
-                // Probed on every op/call across all passes (~2.5% of total
-                // insns under hash lookup); dense `idx` is only ~0.7–1.2 MB/CGU.
-                calls: pliron::cols::ColMap::new_dense(),
-                intrinsics: pliron::cols::ColMap::new_dense(),
-                invokes: pliron::cols::ColMap::new_dense(),
+                // Probed on every op/call across all passes. `PLIRON_COLMAP_HASH_HOT`
+                // (default `"1"` via `DEFAULT_VALUES`):
+                //   0: keep all 3 dense
+                //   1: compact `invokes` (sparse, 41-274 entries/CGU)
+                //   2: compact `invokes` + `intrinsics`
+                //   3: compact `invokes` + `intrinsics` + `calls`
+                calls: if matches!(pliron_cfg::env_get("PLIRON_COLMAP_HASH_HOT"), Some("3")) {
+                    pliron::cols::ColMap::default()
+                } else {
+                    pliron::cols::ColMap::new_dense()
+                },
+                intrinsics: if matches!(
+                    pliron_cfg::env_get("PLIRON_COLMAP_HASH_HOT"),
+                    Some("2" | "3")
+                ) {
+                    pliron::cols::ColMap::default()
+                } else {
+                    pliron::cols::ColMap::new_dense()
+                },
+                invokes: if matches!(
+                    pliron_cfg::env_get("PLIRON_COLMAP_HASH_HOT"),
+                    Some("1" | "2" | "3")
+                ) {
+                    pliron::cols::ColMap::default()
+                } else {
+                    pliron::cols::ColMap::new_dense()
+                },
                 ..State::default()
             }),
             const_allocs: Default::default(),
