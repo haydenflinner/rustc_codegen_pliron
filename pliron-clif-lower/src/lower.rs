@@ -773,7 +773,7 @@ struct FnJob {
     /// compiles the parked CLIF, with these callee sets installed.
     fcc: Option<FccJob>,
     /// Per-function extra `#[target_feature]` bitmask (`FuncInfo::target_features`).
-    target_features: u32,
+    target_features: u64,
 }
 
 /// One function's `PLIRON_FASTCC` compile: in, the clobber sets of its
@@ -895,7 +895,7 @@ struct JobShared {
     /// Derived per-function `TargetIsa`s keyed by `tf::isa_key(...)` for
     /// functions with extra `#[target_feature]` attributes beyond the crate
     /// baseline. Empty in CGUs with no per-function target features.
-    fn_isas: FxHashMap<u32, Arc<dyn TargetIsa>>,
+    fn_isas: FxHashMap<u64, Arc<dyn TargetIsa>>,
     /// `State::target`, handed on to every job's `Pipe`.
     target: crate::target::Target,
     tcfg: TargetFrontendConfig,
@@ -926,7 +926,7 @@ struct JobShared {
 
 impl JobShared {
     /// Effective `TargetIsa` for a function with extra `target_features` mask.
-    fn fn_isa(&self, mask: u32) -> &dyn TargetIsa {
+    fn fn_isa(&self, mask: u64) -> &dyn TargetIsa {
         if mask == 0 || self.fn_isas.is_empty() {
             return &*self.isa;
         }
@@ -944,7 +944,7 @@ impl JobShared {
 fn build_fn_isas(
     isa: &Arc<dyn TargetIsa>,
     st: &State,
-) -> FxHashMap<u32, Arc<dyn TargetIsa>> {
+) -> FxHashMap<u64, Arc<dyn TargetIsa>> {
     use cranelift_codegen::settings::Configurable;
     let mut out = FxHashMap::default();
     if crate::env_is("PLIRON_TF_ISA", "0") {

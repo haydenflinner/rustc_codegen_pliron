@@ -328,12 +328,12 @@ impl<'tcx> CodegenCx<'tcx> {
         let tf_bits = if attrs.target_features.is_empty() {
             0
         } else {
-            let mut fn_mask = 0u32;
+            let mut fn_mask = 0u64;
             for tf in &attrs.target_features {
                 fn_mask |= pliron_ir_opt::state::tf::mask_for_name(tf.name.as_str());
             }
             if fn_mask != 0 {
-                let mut crate_mask = 0u32;
+                let mut crate_mask = 0u64;
                 for &s in &self.tcx.sess.rust_target_features {
                     crate_mask |= pliron_ir_opt::state::tf::mask_for_name(s.as_str());
                 }

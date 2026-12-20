@@ -289,7 +289,7 @@ pub struct SerFunc {
     pub ret_nonnull: u64,
     pub nparams: usize,
     pub tail_cc: bool,
-    pub target_features: u32,
+    pub target_features: u64,
     pub body: Option<SerBody>,
 }
 

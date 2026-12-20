@@ -270,56 +270,58 @@ pub struct FuncInfo {
     /// Per-function extra `#[target_feature]` bits beyond the crate baseline
     /// (see [`tf`]). Used both to prevent unsound cross-feature inlining and
     /// to derive a per-function Cranelift `TargetIsa` with those ISA flags.
-    pub target_features: u32,
+    pub target_features: u64,
 }
 
 /// Bitmask encoding for per-function `#[target_feature]` sets beyond the
 /// crate-level target features.
 pub mod tf {
     // x86-64 Cranelift ISA flags.
-    pub const SSE3: u32 = 1 << 0;
-    pub const SSSE3: u32 = 1 << 1;
-    pub const SSE41: u32 = 1 << 2;
-    pub const SSE42: u32 = 1 << 3;
-    pub const POPCNT: u32 = 1 << 4;
-    pub const BMI1: u32 = 1 << 5;
-    pub const BMI2: u32 = 1 << 6;
-    pub const LZCNT: u32 = 1 << 7;
-    pub const CMPXCHG16B: u32 = 1 << 8;
-    pub const AVX: u32 = 1 << 9;
-    pub const AVX2: u32 = 1 << 10;
-    pub const FMA: u32 = 1 << 11;
-    pub const AVX512F: u32 = 1 << 12;
-    pub const AVX512BW: u32 = 1 << 13;
-    pub const AVX512VL: u32 = 1 << 14;
-    pub const AVX512DQ: u32 = 1 << 15;
-    pub const AVX512BITALG: u32 = 1 << 16;
-    pub const AVX512VBMI: u32 = 1 << 17;
-    pub const AVX512VNNI: u32 = 1 << 18;
-    pub const AVXVNNI: u32 = 1 << 19;
+    pub const SSE3: u64 = 1 << 0;
+    pub const SSSE3: u64 = 1 << 1;
+    pub const SSE41: u64 = 1 << 2;
+    pub const SSE42: u64 = 1 << 3;
+    pub const POPCNT: u64 = 1 << 4;
+    pub const BMI1: u64 = 1 << 5;
+    pub const BMI2: u64 = 1 << 6;
+    pub const LZCNT: u64 = 1 << 7;
+    pub const CMPXCHG16B: u64 = 1 << 8;
+    pub const AVX: u64 = 1 << 9;
+    pub const AVX2: u64 = 1 << 10;
+    pub const FMA: u64 = 1 << 11;
+    pub const AVX512F: u64 = 1 << 12;
+    pub const AVX512BW: u64 = 1 << 13;
+    pub const AVX512VL: u64 = 1 << 14;
+    pub const AVX512DQ: u64 = 1 << 15;
+    pub const AVX512BITALG: u64 = 1 << 16;
+    pub const AVX512VBMI: u64 = 1 << 17;
+    pub const AVX512VNNI: u64 = 1 << 18;
+    pub const AVXVNNI: u64 = 1 << 19;
 
     // AArch64 Cranelift ISA flags.
-    pub const LSE: u32 = 1 << 20;
-    pub const DOTPROD: u32 = 1 << 21;
-    pub const I8MM: u32 = 1 << 22;
-    pub const FP16: u32 = 1 << 23;
-    pub const BTI: u32 = 1 << 24;
+    pub const LSE: u64 = 1 << 20;
+    pub const DOTPROD: u64 = 1 << 21;
+    pub const I8MM: u64 = 1 << 22;
+    pub const FP16: u64 = 1 << 23;
+    pub const BTI: u64 = 1 << 24;
 
     // Other x86 features tracked for exact inlining compatibility
     // (e.g. inline asm / crypto intrinsics). SHA also has a Cranelift ISA
     // flag in the vendored x64 backend.
-    pub const AES: u32 = 1 << 25;
-    pub const PCLMULQDQ: u32 = 1 << 26;
-    pub const SHA: u32 = 1 << 27;
-    pub const F16C: u32 = 1 << 28;
-    pub const MOVBE: u32 = 1 << 29;
-    pub const ADX: u32 = 1 << 30;
+    pub const AES: u64 = 1 << 25;
+    pub const PCLMULQDQ: u64 = 1 << 26;
+    pub const SHA: u64 = 1 << 27;
+    pub const F16C: u64 = 1 << 28;
+    pub const MOVBE: u64 = 1 << 29;
+    pub const ADX: u64 = 1 << 30;
+    // Wasm32 SIMD.
+    pub const SIMD128: u64 = 1 << 31;
     /// Catch-all for any other `#[target_feature]` name: prevents unsound
     /// inlining into callers that might lack that feature.
-    pub const OTHER: u32 = 1 << 31;
+    pub const OTHER: u64 = 1 << 63;
 
     /// Feature bit + transitive implied features for a Rust target-feature name.
-    pub fn mask_for_name(name: &str) -> u32 {
+    pub fn mask_for_name(name: &str) -> u64 {
         match name {
             // Always baseline on x86-64 / aarch64.
             "sse" | "sse2" | "fxsr" | "neon" => 0,
@@ -360,6 +362,8 @@ pub mod tf {
             "i8mm" => I8MM,
             "fp16" => FP16,
             "bti" => BTI,
+            // Wasm32.
+            "simd128" => SIMD128,
             _ => OTHER,
         }
     }
@@ -368,14 +372,14 @@ pub mod tf {
     /// required by `callee` must be present on `caller`, and opaque `OTHER`
     /// features are conservatively kept out of line.
     #[inline]
-    pub fn inline_ok(caller: u32, callee: u32) -> bool {
+    pub fn inline_ok(caller: u64, callee: u64) -> bool {
         (callee & !caller) == 0 && (callee & OTHER) == 0
     }
 
     /// Mask of bits that actually affect Cranelift ISA flags (for deduplicating
     /// derived `TargetIsa` instances).
     #[inline]
-    pub fn isa_key(mask: u32, x64: bool, aarch64: bool, vex_ok: bool) -> u32 {
+    pub fn isa_key(mask: u64, x64: bool, aarch64: bool, vex_ok: bool) -> u64 {
         if x64 {
             let base = SSE3 | SSSE3 | SSE41 | SSE42 | POPCNT | BMI1 | BMI2 | LZCNT | CMPXCHG16B | SHA;
             let vex = AVX
@@ -398,14 +402,14 @@ pub mod tf {
     }
 
     /// Cranelift ISA flag names enabled by `mask`.
-    pub fn clif_flags(mask: u32, x64: bool, aarch64: bool, vex_ok: bool) -> Vec<&'static str> {
+    pub fn clif_flags(mask: u64, x64: bool, aarch64: bool, vex_ok: bool) -> Vec<&'static str> {
         let mut out = Vec::new();
         let m = isa_key(mask, x64, aarch64, vex_ok);
         if m == 0 {
             return out;
         }
         if x64 {
-            const X64_MAP: &[(u32, &str)] = &[
+            const X64_MAP: &[(u64, &str)] = &[
                 (SSE3, "has_sse3"),
                 (SSSE3, "has_ssse3"),
                 (SSE41, "has_sse41"),
@@ -434,7 +438,7 @@ pub mod tf {
                 }
             }
         } else if aarch64 {
-            const A64_MAP: &[(u32, &str)] = &[
+            const A64_MAP: &[(u64, &str)] = &[
                 (LSE, "has_lse"),
                 (DOTPROD, "has_dotprod"),
                 (I8MM, "has_i8mm"),
@@ -1750,5 +1754,16 @@ mod tests {
             assert_eq!(&op.deref(&ctx).loc(), loc);
             assert_eq!(op.deref(&ctx).dbg_loc(), expected_dbg);
         }
+    }
+
+    #[test]
+    fn tf_simd128_inline_compat() {
+        let m = tf::mask_for_name("simd128");
+        assert_eq!(m, tf::SIMD128);
+        assert_eq!(m & tf::OTHER, 0);
+        assert!(tf::inline_ok(tf::SIMD128, tf::SIMD128));
+        assert!(tf::inline_ok(0, 0));
+        assert!(!tf::inline_ok(0, tf::SIMD128));
+        assert!(!tf::inline_ok(tf::OTHER, tf::OTHER));
     }
 }
