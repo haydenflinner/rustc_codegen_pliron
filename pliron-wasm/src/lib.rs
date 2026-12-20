@@ -13281,6 +13281,9 @@ mod clif_emit {
                 (O::F32Eq, O::F32Ne, O::F32Lt, O::F32Le, O::F32Gt, O::F32Ge)
             };
             let ord = |cx: &mut Self| -> WV {
+                if a == b {
+                    return cx.op(eq, &[a, a], WT::I32);
+                }
                 // !(a!=a) & !(b!=b)
                 let l = cx.op(ne, &[a, a], WT::I32);
                 let r = cx.op(ne, &[b, b], WT::I32);
@@ -13289,6 +13292,9 @@ mod clif_emit {
                 cx.op(O::I32Xor, &[u, one], WT::I32)
             };
             let uno = |cx: &mut Self| -> WV {
+                if a == b {
+                    return cx.op(ne, &[a, a], WT::I32);
+                }
                 let l = cx.op(ne, &[a, a], WT::I32);
                 let r = cx.op(ne, &[b, b], WT::I32);
                 cx.op(O::I32Or, &[l, r], WT::I32)
