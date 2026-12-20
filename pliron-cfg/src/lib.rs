@@ -38,6 +38,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_LOOPVEC_BAND1`: let `loopvec` see through
+    // non-escaping `band(acc, K)` masking on `Opcode::Band` reductions
+    // (`acc &= cond` on Rust `bool`), accept `icmp` mask deltas when
+    // `post_mask == Some(1)`, retry `unroll=1` at full 128-bit `i8x16` width,
+    // and allow `db == xb` local defs in `exit_bare` so exact-16 post-tested
+    // loops skip the scalar remainder. `ctime-v3` 14/14: `+956 B` (mostly
+    // `exit_bare` fast-exit clones in `aho-corasick` `SlimNeon<1..4>` +576 B).
+    // `appbench-ext` 5/5: `1.052x` wall / `1.111x` ins / `1.050x` cyc (vs
+    // `1.071x / 1.111x / 1.054x`). `heldout` 8/8: `0.992x-1.013x` wall,
+    // `1.000x-1.002x` ins (2/8 IDENT). `nbody` `1.005x`, `sieve` `1.006x`.
+    // `PLIRON_VERIFY=full` corpus replay (x64): smoke 3,949 ok / 0 fail,
+    // std 265 ok / 0 fail. Off switch: `PLIRON_LOOPVEC_BAND1=0`.
+    "PLIRON_LOOPVEC_BAND1",
     // 2026-12-20: `PLIRON_VRP_LATCH_RANGE`: compute inductive `[0, hi]` upper
     // bounds for multi-predecessor block params whose every incoming edge
     // passes either an `iconst <= hi` or a `brif` arm proving `arg <= hi`

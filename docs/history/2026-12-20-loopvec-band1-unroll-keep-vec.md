@@ -105,9 +105,106 @@ For reference, LLVM's 4-copy `OnTagNameExpr` cluster was measured earlier at
 - Local `PLIRON_PROFILE=fast python3 harness/gate.py --only unit,unit:waffle,wasm_smoke,loopvec,unroll`:
   `passed — 6 jobs in 174.1s` (`unit:waffle`, `unroll`, `loopvec`, `wasm_smoke`, `unit`).
 - Both knobs remain **default-off** per repo policy.
-- Follow-ups before flipping to `DEFAULT_ON`: broad `ctime-v3` + `appbench-ext` +
-  8-app `heldout` sweep (especially checking whether `defer_pre_egraph` keeps any
-  non-vectorized loops un-unrolled that lose performance), and post-`loopvec`
-  deferred-unroll fallback if needed. Also note `eq_ci` emits a 4-step
+- Follow-ups before flipping `PLIRON_UNROLL_KEEP_VEC` to `DEFAULT_ON`: see
+  flip-evaluation sweep below. Also note `eq_ci` emits a 4-step
   `ext.16b`+`and.16b` horizontal reduction (480 B vs LLVM's 300 B); `uminv.16b`
   would tighten that further.
+
+---
+
+## Flip-evaluation sweep (`msg_729a0a47862c`)
+
+Verdict: **flip `PLIRON_LOOPVEC_BAND1` into `DEFAULT_ON`; HOLD
+`PLIRON_UNROLL_KEEP_VEC` default-off.**
+
+### 1. `ctime-v3` (14/14 inputs, native + wasm, `target/fast`, `--runs 1`)
+
+| Input | `def B` | `BAND1=1` | `KEEP_VEC=1` | Both |
+|---|---:|---:|---:|---:|
+| `kernels` | 37,660 | −128 | **−1,008** | −1,136 |
+| `kernels-wasm` | 32,457 | +0 | +0 | +0 |
+| `regex-syntax` | 263,072 | +96 | +0 | +96 |
+| `regex-wasm` | 243,978 | +0 | +0 | +0 |
+| `syn` | 754,044 | +0 | +0 | +0 |
+| `aho-corasick` | 161,840 | +656 | +0 | +656 |
+| `regex-automata` | 693,710 | +204 | **−576** | −372 |
+| `gimli` | 53,012 | +0 | +0 | +0 |
+| `serde-derive` | 1,830,512 | +0 | +0 | +0 |
+| `serde-json` | 89,408 | +0 | +0 | +0 |
+| `miniz-oxide` | 56,512 | +0 | +0 | +0 |
+| `num-bigint` | 175,072 | +128 | +0 | +128 |
+| `unicode-norm` | 4,612 | +0 | +0 | +0 |
+| `futures-util` | 4,492 | +0 | +0 | +0 |
+| **TOTAL (14/14)** | **4,400,381** | **+956** | **−1,584** | **−628** |
+
+`aho-corasick` `+656 B` attribution: 8 changed symbols, dominated by
+`SlimNeon<1..4>` (`+144`, `+128`, `+176`, `+128 B` = `+576 B`), plus two
+`quicksort` instantiations (`+32 B` each), `RabinKarp::find_at` (`+16 B`), and
+`AhoCorasick::min_pattern_len` (`−16 B`). Those are existing vectorized loops
+gaining `exit_bare` fast-exit clones from the `db == xb` fix (not `band1`
+reductions).
+
+### 2. `appbench-ext` (5/5 apps, macOS, 5 rounds, all checksums `OK`)
+
+| Config | Geomean wall | Geomean ins | Geomean cyc | `chacha_arx` ins |
+|---|---:|---:|---:|---:|
+| `def` | 1.071× | 1.111× | 1.054× | 1.012× |
+| `BAND1=1` | **1.052×** | 1.111× | **1.050×** | 1.012× |
+| `KEEP_VEC=1` | 1.062× | 1.111× | 1.051× | 1.012× |
+| Both | 1.064× | 1.111× | 1.054× | 1.012× |
+
+### 3. `heldout` (8/8 apps, macOS, 7 rounds, ratios vs `pliron`)
+
+| App | `BAND1=1` id (ms / ins / cyc) | `KEEP_VEC=1` id (ms / ins / cyc) | Both id (ms / ins / cyc) |
+|---|---|---|---|
+| `blake3-scalar` | IDENT (0.997 / 1.001 / 1.025) | IDENT (1.000 / 1.001 / 1.020) | IDENT (1.000 / 1.004 / 1.017) |
+| `blind-sig` | DIFF (0.992 / 1.001 / 0.984) | DIFF (0.997 / 1.002 / 0.991) | DIFF (0.989 / 1.002 / 1.037) |
+| `pulldown-cmark` | DIFF (1.004 / 1.001 / 1.006) | DIFF (1.002 / 1.001 / 1.015) | DIFF (0.999 / 1.001 / 1.021) |
+| `regex` | DIFF (0.992 / 1.000 / 0.999) | DIFF (0.988 / 0.998 / 1.022) | DIFF (0.987 / 0.999 / 1.010) |
+| `rust-compression` | DIFF (1.013 / 1.000 / 1.005) | DIFF (1.016 / 1.000 / 1.014) | DIFF (0.996 / 1.001 / 1.025) |
+| `rust-html-rewriter` | DIFF (1.005 / 1.000 / 1.001) | DIFF (0.992 / 0.997 / 1.009) | DIFF (1.000 / 1.005 / 1.004) |
+| `rust-json` | DIFF (1.004 / 1.002 / 1.050) | IDENT (1.008 / 1.003 / 1.051) | DIFF (1.001 / 1.002 / 1.019) |
+| `rust-protobuf` | IDENT (1.006 / 1.001 / 0.985) | IDENT (0.993 / 1.001 / 0.983) | IDENT (0.991 / 1.001 / 0.972) |
+
+### 4. Unroll-sensitive kernels (`nbody`, `sieve`, `md5` shape)
+
+- `md5` `[u32; 16]` stack-array load+rotate loop: **preserved** under
+  `KEEP_VEC=1` (`1,184 B → 1,184 B`, `0` conditional branches).
+- `bench/wasm/lib.rs` `kernels` symbol diff under `KEEP_VEC=1`:
+  `lib::nbody::advance` **`1,568 → 592 B` (`−976 B`)** and `_k_sieve`
+  `240 → 192 B` (`−48 B`).
+- Standalone runtime benchmark (7 interleaved rounds, macOS):
+
+| Kernel | `def` | `BAND1=1` | `KEEP_VEC=1` | Both |
+|---|---:|---:|---:|---:|
+| `nbody` (2 reps) | 133.94 ms (1.000×) | 134.56 ms (1.005×) | **148.02 ms (1.105×)** | **148.05 ms (1.105×)** |
+| `sieve` (5 reps) | 44.95 ms (1.000×) | 45.22 ms (1.006×) | 44.66 ms (0.993×) | 44.70 ms (0.994×) |
+
+**Blocker for `PLIRON_UNROLL_KEEP_VEC`:** `nbody::advance` is a triangular
+nested loop over `&mut [Body; 5]` with `f64` `div`/`sqrt` and 56-byte struct
+stride. Because `may_vectorize` only checked `no calls/atomics/traps/stack-stores`,
+it deferred `nbody::advance` at `s_unroll`, `loopvec` could not vectorize it,
+and there is no post-`loopvec` fallback unroll — losing **+10.5% wall time**
+(`min 133.84 → 147.94 ms`).
+
+### 5. Corpus deferral-miss rate (`big-vps`, `smoke` 4,329 fns & `std` 310 fns)
+
+- `std`: `0` exact skips, `0` defer skips (`loopvec` conversions `5`).
+- `smoke`:
+  - `BAND1=1, KEEP_VEC=0`: `loopvec` conversions **`73`**.
+  - `BAND1=1, KEEP_VEC=1`: `exact_skips = 13`, `defer_skips = 66`, `loopvec`
+    conversions **`71` (`−2` net)**.
+  - Only **9 / 4,329** functions changed `insts_after` (all 9 shrank: `cmp3`
+    `run_total{m,l,c,n,o,x,y}`, `o0std::small_sort_general`, `mcrdwrap::main`).
+  - Individual `clif-check pipeline` attribution on all 9 changed functions:
+    **`exact hit=0 miss=0 | defer hit=0 miss=17`** (100% deferral-miss rate;
+    bail reasons: `gather loop`, `early exit needs no stores`, `non-linear param`,
+    `elem type i128`, `addr load.i64`).
+
+### Next step to unblock `PLIRON_UNROLL_KEEP_VEC`
+
+Tighten `may_vectorize` (reject nested loops, `fdiv`/`fsqrt`, `i128`, non-unit
+pointer stride, and non-`i8`/non-reduction shapes) and/or add a post-`loopvec`
+unroll fallback for loops that `s_unroll` deferred and `loopvec` did not convert,
+then re-measure `nbody`, the `smoke` deferral-miss rate, and `rust-html-rewriter`
+`OnTagNameExpr`.
