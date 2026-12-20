@@ -38,6 +38,15 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_MEMSET_FWD`: after `sroa`/`srcfwd2`, forward
+    // constant-byte `llvm.memset` fills of non-escaping allocas through
+    // `llvm.memcpy`/`llvm.memmove`, coalesce adjacent/overlapping same-byte
+    // `llvm.memset`s, and drop `llvm.memset`s to dead allocas. Collapses
+    // `HuffmanOxide::default()` chains: `miniz-oxide` 59,472 -> 57,824 B
+    // (-1,648 B, -2.77%, 1.58x -> 1.53x), `CompressorOxide::reset` 992 -> 764 B
+    // with stack frame 6,928 -> 48 B; +0 B on all 10 other ctime-v3 crates.
+    // Off switch: `PLIRON_MEMSET_FWD=0`.
+    "PLIRON_MEMSET_FWD",
     // 2026-12-19: `PLIRON_CARRYCHAIN`: fold `h + (a+b <u a ? 1 : 0)` carry
     // chains into one `iadd.i128` (native only; wasm skipped) so x64 emits
     // `add; adc $0` instead of `cmp; mov; cmova [rip]; add` and aarch64 emits
