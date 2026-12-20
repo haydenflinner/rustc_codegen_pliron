@@ -90,6 +90,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // macOS ARM64: `-16.2` to `-50.7 MiB`, `+0.05%` to `+0.24%` retired insns.
     // Off switch: `PLIRON_COLMAP_HASH=0`.
     "PLIRON_COLMAP_HASH",
+    // 2026-12-20: `PLIRON_VREBUILD_ID` / `PLIRON_VWIDEN_ID`: fold
+    // `insertlane` chains that rebuild a vector from matching `extractlane`s
+    // of the same source back to the source (`ops_i32` 147 -> 92 lines,
+    // `ops_i64` 79 -> 63), and fold lane-by-lane `uextend`/`sextend` widen
+    // chains (including two-stage `i8x16 -> i8x8 -> i16x8` / `i16x8 -> i16x4
+    // -> i32x4` from `core::arch::wasm32`) to `uwiden_{low,high}` /
+    // `swiden_{low,high}` (`arch_u8x16_sum` 253 -> 55 lines, `ext=52 -> 4`).
+    // Together with `tf::SIMD128` (`777747d6`) and wasm `fcmp` (`f8c000ae`),
+    // `wasmsimd.wasm` drops `16,703 -> 14,140 B` (`13,900 B` with
+    // `PLIRON_VSIMD_FMINMAX=1`). Verified on `std` corpus (4,350 fns,
+    // `3,912 ok, 438 inconclusive, 0 panics`, `PLIRON_VERIFY=full`) and
+    // `tests/wasm/simd.sh`. Off switches: `PLIRON_VREBUILD_ID=0`,
+    // `PLIRON_VWIDEN_ID=0`.
+    "PLIRON_VREBUILD_ID",
+    "PLIRON_VWIDEN_ID",
     // 2026-12-20: `PLIRON_ADDRDIST_INV` (under `PLIRON_ADDRDIST`, x86-64 only):
     // distribute loop-invariant terms out of shifted load/store addresses
     // `base + ((inv + x) << K)` into a unique preheader (splitting a single
