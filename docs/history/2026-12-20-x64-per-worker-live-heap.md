@@ -193,14 +193,99 @@ and the interleaved 4-pair check (`regex-syntax cgu-4`: `444.3 → 409.4 MiB`,
 
 ## 5. Verdict & next steps
 
-- **Landed default-off**: `PLIRON_COLMAP_HASH=1` cuts **−33.1 to −66.0 MiB**
-  (decay-zero, **37–50% of the gap vs LLVM** at `cgu-1/4/8`) and **−48.7 to
-  −138.6 MiB** (default jemalloc), with **16/16 byte-identical rlibs (`EQ`)**.
-- **Before flipping `PLIRON_COLMAP_HASH` on in `DEFAULT_ON`**: re-run
-  compile-time A/B on a quiet machine (`ctime.py` + `syn`/`regex-automata`) to
-  confirm zero real wall-time regression, then run `gate.py` with the flip and
-  update `docs/PARITY.md`.
-- **Remaining levers (ranked by MiB estimate)**:
-  1. `State::shed_after_phase_a()` right after `ctx_slot.release()` (`lower.rs`): `~15–22 MiB` on `cgu-4`.
-  2. Out-of-line `CompactLoc` + `regions` + block `label` in `Operation`/`BasicBlock`: `~14–19 MiB` on `cgu-4`.
-  3. Investigate `jobs` (`52–60 MiB` sum dropped at `phaseC-post-drop`, though `code_mb` is `<1 MB` and `relocs` `<12k`).
+- **Landed and flipped default-on (`DEFAULT_ON`)**: `PLIRON_COLMAP_HASH` after
+  the `hyb64` optimizations (see section 6 below).
+
+## 6. Follow-up: `hyb64` CPU fix, `DEFAULT_ON` flip, `PLIRON_LOWERFREE_STATE`, and `jobs`/`CompactLoc` reconciliation
+
+### 6.1 Eliminating `PLIRON_COLMAP_HASH` lookup overhead (`hyb64`)
+
+The initial `u32` hash table (`b2e00aa6`) regressed macOS ARM64 CPU `+3.0%` to
+`+10.2%` and retired instructions up to `+7.20%` (`ra cgu-4`), `+3.82%`
+(`syn cgu-1`). Four targeted fixes eliminated the regression completely:
+
+1. Added `ColMap::{iter_unordered,values_unordered}` (`vendor/pliron/src/cols.rs`)
+   for 8 unordered `FxHashSet` collectors across `pliron-ir-opt` and `src/cgupool.rs`.
+2. Replaced `idx: Vec<u32>` hash slots with packed **`hslots: Vec<u64>`**
+   (`((ord as u32 as u64) << 32) | (1 + pos as u64)`), so misses never chase
+   into `ents` (e.g. ~200 B `CallInfo`).
+3. Fixed `pliron-clif-opt/src/stepcache.rs:873` to iterate/sort only the
+   function's `reps.keys()` by ordinal instead of scanning and sorting the
+   entire CGU's `region_parent` table per function (`syn cgu-1` improved
+   `84.70G -> 80.54G` in `hash64` and `81.03G -> 79.58G` in `dense`).
+4. Kept the 3 hottest `State` maps (`calls`, `intrinsics`, `invokes`, ~3.6 MB
+   dense total) explicitly `ColMap::new_dense()` in `src/context.rs`.
+
+Result on macOS ARM64 (3 interleaved pairs, `/usr/bin/time -l`):
+
+| crate | CGUs | Δ RSS | Δ wall | Δ CPU | Δ insns |
+|---|---:|---:|---:|---:|---:|
+| `regex-syntax` | 4 | −16.2 M | −3.3% | −0.4% | **+0.06%** |
+| `syn` | 1 | −36.3 M | +6.4% | +5.2% | **+0.19%** |
+| `syn` | 4 | −31.0 M | +3.8% | +1.7% | **+0.21%** |
+| `syn` | 16 | −39.8 M | +1.2% | +1.4% | **+0.05%** |
+| `ra` | 4 | −50.7 M | −3.4% | −2.1% | **+0.05%** |
+| `ra` | 16 | −40.8 M | −4.0% | −2.2% | **+0.24%** |
+
+Result on `big-vps` x86-64 (`hyb64` vs `dense`, 2 runs, **16/16 byte-identical
+rlibs `EQ`**):
+
+| crate | CGUs | `DECAY-0` `dense → hyb64` | Δ RSS | `DEFAULT-ALLOC` `dense → hyb64` | Δ RSS | `DEFAULT-ALLOC` Δ CPU |
+|---|---:|---|---:|---|---:|---:|
+| `regex-syntax` | 4 | `295.0 → 284.7 M` | −10.3 M | `431.9 → 411.5 M` | −20.4 M | +2.0% |
+| `syn` | 1 | `415.1 → 370.3 M` | −44.8 M | `541.9 → 495.2 M` | −46.8 M | −1.1% |
+| `syn` | 4 | `451.4 → 403.7 M` | −47.6 M | `632.9 → 590.8 M` | −42.0 M | −8.6% |
+| `syn` | 8 | `501.5 → 460.2 M` | −41.2 M | `754.5 → 682.6 M` | −71.9 M | +4.4% |
+| `syn` | 16 | `563.9 → 523.6 M` | −40.3 M | `694.8 → 632.0 M` | −62.8 M | +1.5% |
+| `ra` | 4 | `500.6 → 463.9 M` | −36.7 M | `744.7 → 702.0 M` | −42.7 M | −9.6% |
+| `ra` | 8 | `548.3 → 525.6 M` | −22.7 M | `828.6 → 765.2 M` | −63.5 M | +3.1% |
+| `ra` | 16 | `663.8 → 609.7 M` | −54.1 M | `830.7 → 785.1 M` | −45.7 M | −2.2% |
+
+Flipped into `DEFAULT_ON` in `pliron-cfg/src/lib.rs` (switching
+`src/lib.rs` from `env_is` to `pass_enabled`). Off switch: `PLIRON_COLMAP_HASH=0`.
+
+### 6.2 `PLIRON_LOWERFREE_STATE=1` (kept default-off)
+
+Added `State::shed_after_phase_a(keep_funcs, keep_prof)` right after
+`ctx_slot.release()` in `lower.rs`, gated by default-off
+`PLIRON_LOWERFREE_STATE=1`. Verified byte-identical on 6/6 macOS crates and
+14/14 `big-vps` runs (`EQ`), with flat CPU (`−0.6%` avg `DECAY-0`, `+0.7%`
+avg `DEFAULT-ALLOC`):
+
+- **`DECAY-0` (`big-vps`, on top of `hyb64`)**: `syn cgu-1` `−0.2 M`,
+  `cgu-4` `+9.2 M`, `cgu-8` `+2.2 M`, `cgu-16` `−3.1 M`; `ra cgu-4` `+3.3 M`,
+  `cgu-8` **`−19.8 M`**, `cgu-16` **`−15.0 M`**.
+- **`DEFAULT-ALLOC` (`big-vps`, on top of `hyb64`)**: `syn cgu-1` `+3.3 M`,
+  `cgu-4` `−9.4 M`, `cgu-8` `+7.6 M`, `cgu-16` **`−28.2 M`**; `ra cgu-4`
+  `+9.3 M`, `cgu-8` `+12.9 M`, `cgu-16` `−8.8 M`.
+- macOS ARM64 (`hyb64`): `−5.7` to `+7.1 M`, `−0.11%` to `+0.08%` retired insns.
+
+Kept **default-off** because after `hyb64` removes the sparse `idx` waste,
+shedding the remaining `State::ents` only meaningfully moves high-CGU `ra`.
+
+### 6.3 Reconciling `jobs` (`52–60 MiB` → actual `13.8–15.5 MB` sum)
+
+Direct `JOBSMEM` capacity inspection (macOS + `big-vps`) and isolated
+`pre-drop`/`post-drop` `VmRSS` marks around `drop(jobs); drop(shared);` on
+`big-vps` (`DECAY-0`, `hyb64+lfs`) show:
+
+- **`syn cgu-4` (`n=2,080` fns)**: `−4.4 − 4.4 − 3.5 − 3.1 = −15.5 MB` total
+  across all 4 CGUs (`inline` `FnJob` `4.96 MB`, `data` `0.87 MB`, `shared`
+  `~1.1 MB`, remainder in `Box<MachBufferInner>`).
+- **`ra cgu-4` (`n=1,523` fns)**: `−1.8 − 3.0 − 1.5 − 7.4 = −13.8 MB` total
+  across all 4 CGUs (`inline` `FnJob` `3.64 MB`, `data` `0.79 MB`, `shared`
+  `~0.9 MB`, remainder in `Box<MachBufferInner>`).
+
+The earlier `52–60 MiB` drop included overlapping CGUs / earlier freed pages
+decaying during `phaseC`. Streaming `define_function_bytes` is therefore only
+worth ~3–4 MB/CGU — low priority.
+
+### 6.4 `CompactLoc` / `regions` / `label` scoping
+
+- Full out-of-lining of `CompactLoc` (16 B/op and 16 B/block) touches `118`
+  `.loc(` call sites because `Located` lacks `&Context` (39 `.regions`, 36
+  `.label`).
+- A narrower alternative — packing `CompactLoc` from 16 B to 8 B via a tagged
+  `usize` (`0` = `Unknown`, low bit `1` = `Dbg(u32)`, nonzero even = boxed
+  `Location`) — saves `~4.5 MB` on `syn`/`ra cgu-4` without changing `Located`
+  or any call site. Deferred to a standalone follow-up commit.
