@@ -1552,4 +1552,68 @@ mod tests {
         assert_eq!(tf::isa_key(avx2 | tf::OTHER, true, false, true), avx2);
         assert_eq!(tf::isa_key(avx2, true, false, false) & tf::AVX2, 0);
     }
+
+    #[test]
+    fn colmap_compact_matches_dense() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct K {
+            ord: usize,
+            ver: u32,
+        }
+        impl pliron::cols::ColKey for K {
+            fn ord(&self) -> usize {
+                self.ord
+            }
+        }
+        let mut dense = ColMap::new_dense();
+        let mut compact = ColMap::new_compact();
+
+        for &(ord, ver, val) in &[
+            (500_000usize, 1u32, 10i32),
+            (3, 1, 20),
+            (1_000_000, 1, 30),
+            (42, 1, 40),
+        ] {
+            let k = K { ord, ver };
+            assert_eq!(dense.insert(k, val), compact.insert(k, val));
+        }
+        assert!(compact.mem_bytes().0 <= 64, "compact idx should be tiny: {:?}", compact.mem_bytes());
+        assert!(dense.mem_bytes().0 > 1_000_000, "dense idx spans max ord: {:?}", dense.mem_bytes());
+        assert_eq!(dense.iter().collect::<Vec<_>>(), compact.iter().collect::<Vec<_>>());
+
+        let stale = K { ord: 42, ver: 2 };
+        assert_eq!(dense.get(stale), compact.get(stale));
+        assert_eq!(dense.remove(stale), compact.remove(stale));
+        assert_eq!(dense.insert(stale, 99), compact.insert(stale, 99));
+        assert_eq!(compact.get(K { ord: 42, ver: 1 }), None);
+        assert_eq!(compact.get(stale), Some(&99));
+        assert_eq!(dense.insert(stale, 100), compact.insert(stale, 100));
+
+        for i in 0..2000usize {
+            let k = K { ord: i * 17 + 5, ver: 1 };
+            assert_eq!(dense.insert(k, i as i32), compact.insert(k, i as i32));
+        }
+        for i in (0..2000usize).step_by(2) {
+            let k = K { ord: i * 17 + 5, ver: 1 };
+            assert_eq!(dense.remove(k), compact.remove(k));
+            assert_eq!(dense.get(k), compact.get(k));
+        }
+        for i in (1..2000usize).step_by(2) {
+            let k = K { ord: i * 17 + 5, ver: 1 };
+            assert_eq!(dense.get(k), compact.get(k));
+        }
+        assert_eq!(dense.iter().collect::<Vec<_>>(), compact.iter().collect::<Vec<_>>());
+
+        dense.retain(|k| k.ord < 1000);
+        compact.retain(|k| k.ord < 1000);
+        assert_eq!(dense.iter().collect::<Vec<_>>(), compact.iter().collect::<Vec<_>>());
+        assert!(compact.mem_bytes().0 <= 1024, "retain should shrink idx: {:?}", compact.mem_bytes());
+
+        // Drain completely.
+        dense.retain(|_| false);
+        compact.retain(|_| false);
+        assert!(compact.is_empty());
+        assert_eq!(compact.mem_bytes().0, 0);
+        assert_eq!(compact.get(K { ord: 42, ver: 2 }), None);
+    }
 }
