@@ -38,6 +38,18 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_ALIGN16_LOCAL` (x86-64 only): keep non-escaping
+    // over-aligned local allocas (allowing `llvm.lifetime.{start,end}`,
+    // `llvm.memcpy`/`memmove`, and `llvm.memset`) at 16-byte `stack_addr`
+    // alignment instead of `band(iadd(stack_addr, align-1), -align)`, since
+    // every x86-64 vector load/store emits unaligned `vmovups`/`movdqu` and
+    // `plain_mf` never sets `aligned`. Removes dynamic 32-byte alignment
+    // across all 4 `rustfft` AVX kernels (`align32=0`) so `slotprom`/
+    // `loadfwd`/`dse` see them. Measured on `big-vps` x86-64 `fft_f64`:
+    // 427.49M -> 411.19M (-16.29M) initially and -7.24M further after
+    // `lifetime`/`mem` intrinsic allowance. Off switch:
+    // `PLIRON_ALIGN16_LOCAL=0`.
+    "PLIRON_ALIGN16_LOCAL",
     // 2026-12-20: `PLIRON_LOOPIDIOM_NUW`: record `GepNoWrapFlags::NUW` pointer
     // `iadd` results into isolated `VFacts::gep_nuw` (surviving `egraph`
     // `iconst K` GVN and `idx * 2 -> idx + idx` strength reduction, with
