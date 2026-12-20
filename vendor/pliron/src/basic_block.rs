@@ -162,7 +162,7 @@ impl BasicBlock {
             preds: DefNode::new(),
             region_links: RegionLinks::default(),
             attributes: None,
-            loc: CompactLoc::Unknown,
+            loc: CompactLoc::UNKNOWN,
         };
         let newblock = Self::alloc(ctx, f);
         // Let's update the args of the new block. Easier to do it here than during creation.

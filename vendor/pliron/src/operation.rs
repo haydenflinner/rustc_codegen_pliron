@@ -357,7 +357,7 @@ impl Operation {
             block_links: BlockLinks::default(),
             attrs: OpSpan::default(),
             regions: OpSpan::default(),
-            loc: CompactLoc::Unknown,
+            loc: CompactLoc::UNKNOWN,
         };
 
         // Create the new Operation.

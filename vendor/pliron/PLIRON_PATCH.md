@@ -26,7 +26,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   clones, mutates and re-interns.
 - **Compact locations** (`src/location.rs`): `Location::Dbg(u32)` indexes
   the embedder's debug-location table (`State::dbg` here), so every op is
-  stamped without allocating; ops and blocks store a 16-byte `CompactLoc`.
+  stamped without allocating; ops and blocks store a pointer-width tagged
+  `CompactLoc` (`*mut Location`, strict provenance: null = `Unknown`, odd =
+  inline `Dbg` when `i <= usize::MAX >> 1`, nonzero even = boxed `Location`,
+  falling back to boxed `Dbg` above `usize::MAX >> 1` on 32-bit/wasm32 hosts).
+  8 bytes on 64-bit (`Operation` 72 → 64 B, `BasicBlock` 104 → 96 B).
 - **Dense side tables** (`src/cols.rs`, new module): `Vec`-indexed maps and
   sets keyed by arena ordinals, with `retain`. `rustc_codegen_pliron`'s
   `State` tables (`ColMap`) are built on them. Opt-in

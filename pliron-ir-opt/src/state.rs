@@ -1708,4 +1708,47 @@ mod tests {
         assert_eq!(compact.mem_bytes().0, 0);
         assert_eq!(compact.get(K { ord: 42, ver: 2 }), None);
     }
+
+    #[test]
+    fn compact_loc_operation_and_block_roundtrip() {
+        use pliron::basic_block::BasicBlock;
+        use pliron::location::{Located, Location};
+        use pliron::op::Op;
+        use pliron::operation::Operation;
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<Operation>(), 64);
+            assert_eq!(std::mem::size_of::<BasicBlock>(), 96);
+        }
+
+        let mut ctx = Context::default();
+        let blk = BasicBlock::new(&mut ctx, None, vec![]);
+        let op = pliron::builtin::ops::ModuleOp::new(&mut ctx, "m".try_into().unwrap()).get_operation();
+
+        let locs = [
+            Location::Unknown,
+            Location::Dbg(0),
+            Location::Dbg(1),
+            Location::Dbg(0x7fff_ffff),
+            Location::Dbg(0x8000_0000),
+            Location::Dbg(u32::MAX),
+            Location::Named {
+                name: "test".to_string(),
+                child_loc: Box::new(Location::Dbg(7)),
+            },
+        ];
+        for loc in &locs {
+            blk.deref_mut(&ctx).set_loc(loc.clone());
+            assert_eq!(&blk.deref(&ctx).loc(), loc);
+            let expected_dbg = match loc {
+                Location::Dbg(i) => *i,
+                _ => 0,
+            };
+
+            op.deref_mut(&ctx).set_loc(loc.clone());
+            assert_eq!(&op.deref(&ctx).loc(), loc);
+            assert_eq!(op.deref(&ctx).dbg_loc(), expected_dbg);
+        }
+    }
 }
