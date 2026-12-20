@@ -38,6 +38,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_INLINE_SINGLE_LIVE`: require live
+    // `adj.callers(cs) == Some(1)` (not only the run-start `single` snapshot)
+    // before granting the `free` single-caller inline exemption. Earlier
+    // inlines clone calls into new callers, so stale `single` callees survive
+    // with `callers >= 2` (e.g. serde-json `ValueVisitor::deserialize_any`
+    // under `PLIRON_INLINE_GROWTH=640`: `single=true` with `callers=4`,
+    // exploding `3map::visit_map` `848 -> 6,880 B`; `SINGLE_LIVE` removes
+    // 94.7% of that jump). `ctime-v3` 14/14: `-5,824 B` (`syn -4,960 B`,
+    // `regex-wasm -648 B`, `serde-json -216 B`, 0 regressions). `appbench-ext`
+    // 5/5: `ins 1.112x` / `cyc 1.049x` (vs `1.111x` / `1.056x`). `heldout`
+    // 8/8: 5/8 byte-identical, `rust-html-rewriter` `-6,016 B` `.text`
+    // (`servo_arc` `7,040 -> 976 B`). Off switch: `PLIRON_INLINE_SINGLE_LIVE=0`.
+    "PLIRON_INLINE_SINGLE_LIVE",
     // 2026-12-20: `PLIRON_INLINE_LOOPCOMB`: shape dense warm-call `#[inline]`
     // dispatchers (`nwarm >= 12` and `nwarm_ops < nwarm * 160`) down to the
     // combinator hint band (`hint.min(2)`) even when called inside a loop
