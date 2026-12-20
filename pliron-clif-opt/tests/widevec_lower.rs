@@ -400,7 +400,8 @@ fn splat_512() {
 #[test]
 fn f64_ops_256() {
     let code = compile(256, F64_OPS);
-    // vaddpd 0x58, vminpd 0x5D, vfmadd213pd 0xA8, vpxor 0xEF (fneg mask).
+    // vaddpd 0x58, vminpd 0x5D, vfmadd213pd 0xA8, vxorpd 0x57 (fneg mask;
+    // b2cd531e/PLIRON_AVX1_YMM emits AVX1 vxorpd instead of AVX2 vpxor 0xEF).
     assert!(has_wide_op(&code, &[0x58]), "no vaddpd ymm: {code:02x?}");
     assert!(has_wide_op(&code, &[0x5D]), "no vminpd ymm: {code:02x?}");
     assert!(
@@ -408,8 +409,8 @@ fn f64_ops_256() {
         "no vfmadd213pd ymm: {code:02x?}"
     );
     assert!(
-        has_wide_op(&code, &[0xEF]),
-        "no vpxor (fneg) ymm: {code:02x?}"
+        has_wide_op(&code, &[0x57]),
+        "no vxorpd (fneg) ymm: {code:02x?}"
     );
 }
 

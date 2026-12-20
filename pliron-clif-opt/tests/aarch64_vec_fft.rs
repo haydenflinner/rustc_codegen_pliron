@@ -7,6 +7,8 @@
 //! - `PLIRON_IVSR_INV=1` strength-reducing a multi-term invariant base with a
 //!   power-of-two stride and a 16-byte offset pair into a running pointer IV.
 
+#![cfg(target_arch = "aarch64")]
+
 use cranelift_codegen::ir::types;
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MachMemFlags};
 use cranelift_codegen::isa::{self, TargetFrontendConfig};
