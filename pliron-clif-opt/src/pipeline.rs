@@ -768,6 +768,9 @@ pub struct Analysis {
     /// Bumped only when a step reported or showed a change (`run_step`'s
     /// `fired`), unlike `ver`, which every mutating step bumps.
     pub eff_ver: u64,
+    /// `change_ver` when `licm2` returned 0 with no size change.
+    pub(crate) licm2_idle: Option<u64>,
+    pub(crate) change_ver: u64,
     /// Per step family (the step name without its round suffix: `dse2`
     /// -> `dse`), the `eff_ver` at which a member last ran without effect.
     pub idle_at: FxHashMap<&'static str, u64>,
@@ -2198,6 +2201,10 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         .alloc_site
         .get_or_init(|| pliron_cfg::alloc_site_register(s.name));
     let aprev = pliron_cfg::alloc_site_set(asite);
+    let sz0 = (s.mutates && (s.name == "licm2" || an.licm2_idle.is_some())).then(|| {
+        let f = &p.clctx.func;
+        (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count())
+    });
     let k = if s.cached && p.clctx.func.dfg.values_labels.is_none() {
         match crate::stepcache::lookup(p, s, an) {
             Some(k) => k,
@@ -2212,6 +2219,17 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         k
     };
     pliron_cfg::alloc_site_set(aprev);
+    if let Some(s0) = sz0 {
+        let f = &p.clctx.func;
+        let s1 = (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count());
+        let fired = k > 0 || s1 != s0;
+        if fired {
+            an.change_ver += 1;
+        }
+        if s.name == "licm2" {
+            an.licm2_idle = (!fired).then_some(an.change_ver);
+        }
+    }
     if s.name == "slotmerge" && k > 0 {
         p.slots_merged = true;
     }
@@ -3323,6 +3341,20 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.dump("licm");
     }
     k
+}
+
+/// Skip `licm3` when `licm2` made no change and no mutating step between
+/// `licm2` and `licm3` fired (or changed IR size). Note: gating solely on
+/// `punroll` firing is NOT byte-identical (`10/16` `regex-automata` CGUs and
+/// `2/16` `syn` CGUs differ because `looprot`/`brifsel`/`ivalign`/etc. expose
+/// non-`punroll` hoists). `PLIRON_LICM3_GATE=0` disables the skip.
+fn s_licm3(p: &mut Pipe, an: &mut Analysis) -> usize {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_LICM3_GATE", "0"));
+    if *ON && an.licm2_idle == Some(an.change_ver) {
+        return 0;
+    }
+    s_licm(p, an)
 }
 
 // Rebase descending counted ivs (`(0..n).rev()`) to ascending so
@@ -6228,7 +6260,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // hoist could not move (e.g. bcheck's versioned loop header: the
         // thread-base chain is cloned K times into the unrolled group and
         // would recompute per iteration).
-        step("licm3", "", Gate::Flag(FlagId::Licm), s_licm)
+        step("licm3", "", Gate::Flag(FlagId::Licm), s_licm3)
             .needs(shape::LOOPS)
             .creates_all(),
         // Merge identical constants across dominated blocks — unroll/clone
