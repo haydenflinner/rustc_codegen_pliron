@@ -315,6 +315,22 @@ fn edge_value(
     e: &Edge,
     arg: Value,
 ) -> Value {
+    // PLIRON (`PLIRON_INDUCT_SELF_EDGE=1`, opt-in): a backedge passing `iv`
+    // unchanged (`step == 0`) carries `np` unchanged instead of recomputing
+    // `base + iv*mul` inside the loop (which also lets a second `indvars`
+    // round duplicate `np` into a shadow param — petgraph `dijkstra`'s
+    // `v4029`/`v4069`).
+    static SELF_EDGE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_INDUCT_SELF_EDGE", "1"));
+    if *SELF_EDGE
+        && func.dfg.resolve_aliases(arg) == iv
+        && func
+            .layout
+            .inst_block(e.inst)
+            .is_some_and(|b| body.contains(&b))
+    {
+        return np;
+    }
     // Wrapping arithmetic keeps the recurrence exact even when `mul*step`
     // overflows `i64`.
     match step_form(func, iv, body, arg) {

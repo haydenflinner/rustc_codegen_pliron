@@ -245,14 +245,97 @@ pub(crate) fn narrow_uext_clean(
 /// like loop-carried `y = phi(clean, band(y, k))`. Intermediate sets
 /// are NOT sound, so on the (unrealistic) non-convergence cap the
 /// result is thrown away rather than shipped half-proven.
+/// PLIRON: `PLIRON_UEXT32_CLEAN=1` (opt-in) treats `i32` values produced
+/// by W-register-writing ops (`load.i32`, `iconst.i32` that fits u32 or is
+/// `-1`, `icmp`/`fcmp`, `uextend`, and blockparams whose every incoming arg
+/// is clean) as already zero in bits 32..63, skipping redundant `mov w, w`
+/// for `uextend.i64`.
+pub(crate) fn uext32_clean_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_CLEAN").as_deref() == Ok("1"))
+}
+
+fn i32_uext_clean(
+    lctx: &Lower<'_, MInst>,
+    v: Value,
+    budget: &mut u32,
+    params: &FxHashSet<Value>,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let dfg = lctx.dfg();
+    if dfg.value_type(v) != I32 {
+        return false;
+    }
+    let def = dfg.value_def(v);
+    if let crate::ir::ValueDef::Param(..) = def {
+        return params.contains(&v);
+    }
+    let Some(inst) = def.inst() else {
+        return false;
+    };
+    match &dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => {
+            let bits = imm.bits() as u64;
+            bits >> 32 == 0 || bits == u64::MAX
+        }
+        InstructionData::IntCompare { .. } | InstructionData::FloatCompare { .. } => true,
+        InstructionData::Unary {
+            opcode: Opcode::Uextend | Opcode::BlackBox,
+            ..
+        } => true,
+        InstructionData::Load {
+            opcode: Opcode::Load | Opcode::Uload8 | Opcode::Uload16 | Opcode::Uload32,
+            ..
+        } => true,
+        InstructionData::Binary {
+            opcode: Opcode::Band,
+            args,
+        } => {
+            let [a, b] = *args;
+            i32_uext_clean(lctx, b, budget, params) || i32_uext_clean(lctx, a, budget, params)
+        }
+        InstructionData::Binary {
+            opcode: Opcode::Bor | Opcode::Bxor,
+            args,
+        } => {
+            let [a, b] = *args;
+            i32_uext_clean(lctx, a, budget, params) && i32_uext_clean(lctx, b, budget, params)
+        }
+        InstructionData::Ternary {
+            opcode: Opcode::Select | Opcode::SelectSpectreGuard,
+            args,
+        } => {
+            let [_, a, b] = *args;
+            i32_uext_clean(lctx, a, budget, params) && i32_uext_clean(lctx, b, budget, params)
+        }
+        InstructionData::Call { .. }
+        | InstructionData::CallIndirect { .. }
+        | InstructionData::TryCall { .. }
+        | InstructionData::TryCallIndirect { .. } => dfg
+            .call_signature(inst)
+            .and_then(|sig| dfg.signatures[sig].returns.get(def.num()))
+            .map(|p| p.extension == ArgumentExtension::Uext)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn build_clean_blockparams(lctx: &Lower<'_, MInst>) -> FxHashSet<Value> {
     let f = lctx.f;
     let dfg = &f.dfg;
     let mut edges: Vec<(Value, Option<Value>)> = Vec::new();
     let mut prev: FxHashSet<Value> = FxHashSet::default();
+    let include_i32 = uext32_clean_enabled();
     for block in f.layout.blocks() {
         for p in dfg.block_params(block) {
-            if matches!(dfg.value_type(*p), I8 | I16) {
+            if matches!(dfg.value_type(*p), I8 | I16) || (include_i32 && dfg.value_type(*p) == I32)
+            {
                 prev.insert(*p);
             }
         }
@@ -293,7 +376,11 @@ fn build_clean_blockparams(lctx: &Lower<'_, MInst>) -> FxHashSet<Value> {
             let ok = match arg {
                 Some(av) => {
                     let mut budget = 8;
-                    narrow_uext_clean(lctx, av, &mut budget, &prev)
+                    if include_i32 && dfg.value_type(p) == I32 {
+                        i32_uext_clean(lctx, av, &mut budget, &prev)
+                    } else {
+                        narrow_uext_clean(lctx, av, &mut budget, &prev)
+                    }
                 }
                 None => false,
             };
@@ -2470,6 +2557,14 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_TBNZ_IREDUCE").as_deref() != Ok("0"))
     }
 
+    /// PLIRON: `PLIRON_TBZ_SHL1=1` (opt-in), see `lower.isle`.
+    fn tbz_shl1_on(&mut self, ty: Type, band_val: Value) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_TBZ_SHL1").as_deref() == Ok("1"))
+            && matches!(ty, types::I32 | types::I64)
+            && self.lower_ctx.value_single_direct_use(band_val)
+    }
+
     /// PLIRON: `PLIRON_VTRUEBR=1` (opt-in), see `inst.isle`.
     fn vtruebr_on(&mut self, _bit: u64) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2645,6 +2740,16 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             EMPTY.get_or_init(FxHashSet::default)
         };
         narrow_uext_clean(self.lower_ctx, val, &mut budget, params)
+    }
+
+    /// PLIRON: `PLIRON_UEXT32_CLEAN=1` (opt-in), see `lower.isle`.
+    fn uext32_clean(&mut self, val: Value) -> bool {
+        if !uext32_clean_enabled() {
+            return false;
+        }
+        let mut budget = 16;
+        let params = self.lower_ctx.clean_blockparams(build_clean_blockparams);
+        i32_uext_clean(self.lower_ctx, val, &mut budget, &params)
     }
 
     /// PLIRON (`PLIRON_NARROWEXT` bit 64): `val`'s register is already zero

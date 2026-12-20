@@ -1910,6 +1910,16 @@
       (if-let true (val_already_extended (ArgumentExtension.Uext) x))
       (put_in_reg x))
 
+;; PLIRON (`PLIRON_UEXT32_CLEAN=1`, opt-in): an `i32` whose register is
+;; already zero in bits 32..63 (`uext32_clean` — `load.i32`, `iconst.i32`,
+;; `icmp`/`fcmp`, or a blockparam whose every incoming arg is clean) needs
+;; no `mov w, w` when zero-extended to `i64`.
+(rule uextend_clean_i32 -1 (lower (uextend $I64 x @ (value_type $I32)))
+      (if-let true (uext32_clean x))
+      (put_in_reg x))
+(decl pure uext32_clean (Value) bool)
+(extern constructor uext32_clean uext32_clean)
+
 ;; Extraction of a vector lane automatically extends as necessary, so we can
 ;; skip an explicit extending instruction.
 (rule 1 (lower (uextend (fits_in_64 out) (extractlane _ vec @ (value_type in)
@@ -4678,6 +4688,43 @@
 
 (decl pure tbnz_ireduce_on (u64) bool)
 (extern constructor tbnz_ireduce_on tbnz_ireduce_on)
+
+;; PLIRON (`PLIRON_TBZ_SHL1=1`, opt-in): `brif ((x & (1 << b)) ==/!= 0)` tests
+;; bit 0 of `lsr x, b` via `tbz`/`tbnz #0` (2 insns, no `#1` register) instead
+;; of `lsl #1, b; and; cbz/cbnz` (3 insns + pinned `#1`). Sound for all `b` on
+;; `i32`/`i64` because `ishl` and `lsr` mask the shift count identically.
+(type BandShl1
+  (enum
+    (Args (ty Type) (x Value) (b Value))))
+
+(decl pure partial band_shl1_match (Value) BandShl1)
+(rule 1 (band_shl1_match v @ (band ty (ishl _ (u64_from_iconst 1) b) x))
+      (if-let true (tbz_shl1_on ty v))
+      (BandShl1.Args ty x b))
+(rule 0 (band_shl1_match v @ (band ty x (ishl _ (u64_from_iconst 1) b)))
+      (if-let true (tbz_shl1_on ty v))
+      (BandShl1.Args ty x b))
+
+(decl band_shl1_lsr (BandShl1) Reg)
+(rule (band_shl1_lsr (BandShl1.Args ty x b))
+      (do_shift (ALUOp.Lsr) ty (put_in_reg x) b))
+
+(rule 4 (lower_branch (brif v _ _) (two_targets taken not_taken))
+  (if-let m (band_shl1_match v))
+  (emit_side_effect (tbnz taken not_taken (band_shl1_lsr m) 0)))
+
+(rule 5 (lower_branch (brif (icmp _ (IntCC.Equal) v (u64_from_iconst 0)) _ _)
+                     (two_targets taken not_taken))
+  (if-let m (band_shl1_match v))
+  (emit_side_effect (tbz taken not_taken (band_shl1_lsr m) 0)))
+
+(rule 5 (lower_branch (brif (icmp _ (IntCC.NotEqual) v (u64_from_iconst 0)) _ _)
+                     (two_targets taken not_taken))
+  (if-let m (band_shl1_match v))
+  (emit_side_effect (tbnz taken not_taken (band_shl1_lsr m) 0)))
+
+(decl pure tbz_shl1_on (Type Value) bool)
+(extern constructor tbz_shl1_on tbz_shl1_on)
 
 (decl pure partial test_and_compare_bit_const (Type u64) u8)
 (extern constructor test_and_compare_bit_const test_and_compare_bit_const)

@@ -5084,3 +5084,30 @@ guard (2026-12-20; `src/machinst/placement.rs`):
 - Verified on macOS 8-app heldout PGO (15 rounds): `pulldown-cmark`
   `pgo/pliron 0.920* -> 0.854*` (`-0.82%` ins), `rust-html-rewriter`
   `0.971* -> 0.961*` (`-1.18%` ins), geomean retired ins `0.9992x` vs off.
+
+---
+
+`PLIRON_TBZ_SHL1` (2026-12-20, opt-in `=1`, default off;
+`isa/aarch64/lower.isle`, `isa/aarch64/lower/isle.rs`):
+- Lowers `brif ((x & (1 << b)) ==/!= 0)` on `i32`/`i64` (when the `band` has a
+  single direct use) to `lsr x, b; tbz/tbnz #0` (2 insns, no pinned `#1`
+  register) instead of `lsl #1, b; and; cbz/cbnz` (3 insns). Sound for all
+  shift counts because `ishl` and `lsr` mask the shift count identically.
+- Eliminates the `FixedBitSet` bit-test overhead in `petgraph`
+  `dijkstra::with_dynamic_goal` and `toposort`.
+Regression: `pliron-clif-opt/tests/tbz_shl1.rs`.
+
+---
+
+`PLIRON_UEXT32_CLEAN` (2026-12-20, opt-in `=1`, default off;
+`isa/aarch64/lower.isle`, `isa/aarch64/lower/isle.rs`):
+- Extends the coinductive `build_clean_blockparams` sweep to `i32` and adds
+  `uextend_clean_i32` (for `uextend.i64` of `i32`): values produced by
+  W-register-writing ops (`load.i32`, `uload8`/`uload16`/`uload32`,
+  `iconst.i32` fitting `u32` or `-1`, `icmp`/`fcmp`, `uextend`, `black_box`,
+  `band`/`bor`/`bxor`/`select` preserving cleanliness, `Uext` call returns,
+  and clean blockparams) already have zero bits 32..63 and skip `mov w, w`.
+  `ireduce.i32` is excluded (no-op leaves upper 32 bits dirty).
+- Removes the redundant `mov w, w` at the top of `dijkstra::with_dynamic_goal`
+  and the `mov w10, w24` before `cmp x10, x11` in `toposort`.
+Regression: `pliron-clif-opt/tests/uext32_clean.rs`.
