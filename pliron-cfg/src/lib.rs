@@ -38,6 +38,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_VRP_LATCH_RANGE`: compute inductive `[0, hi]` upper
+    // bounds for multi-predecessor block params whose every incoming edge
+    // passes either an `iconst <= hi` or a `brif` arm proving `arg <= hi`
+    // (`ult`/`ule`, or `ne`/`slt`/`sle` on `pv + 1`), propagate `Ishl` in
+    // `Ranges::at_d`, and run `vrp_post_iv` right after `ivmerge`. Eliminates
+    // 10/10 bounds checks in `Butterfly512Avx64::column_butterflies_and_transpose`
+    // (`cmp=10 -> cmp=2`, 435 -> 379 static insns, `fft_f64` 409.12M -> 386.71M,
+    // -22.41M). Verified identical across `corpus-x64def` (10,825 fns) and
+    // `appcorpus` (11,196 fns). Off switch: `PLIRON_VRP_LATCH_RANGE=0`.
+    "PLIRON_VRP_LATCH_RANGE",
     // 2026-12-20: `PLIRON_ALIGN16_LOCAL` (x86-64 only): keep non-escaping
     // over-aligned local allocas (allowing `llvm.lifetime.{start,end}`,
     // `llvm.memcpy`/`memmove`, and `llvm.memset`) at 16-byte `stack_addr`
