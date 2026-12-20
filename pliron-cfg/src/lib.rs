@@ -1752,6 +1752,15 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     ("PLIRON_LICM_INNERPRESS", "2"),
     // At most 8 CGUs past the start of stage A (2026-10-27-memory2.md).
     // Tuned on a 14-core Mac; `=0` disables the cap.
+    // 2026-12-20: `PLIRON_COLMAP_HASH_HOT=1`: compact the sparse
+    // `State::invokes` table (41-274 entries/CGU, 2.0-5.9 MB dense across
+    // cgu-16 crates) under `PLIRON_COLMAP_HASH`, keeping `calls` and
+    // `intrinsics` dense (`=2`/`=3` cost +2.2% to +5.6% CPU on macOS).
+    // macOS ARM64 (5/5 byte-identical rlibs `EQ`): `syn-cgu1` -28.8 M
+    // (+0.29% ins, +0.7% CPU), `syn-cgu4` -10.2 M (+0.20% ins), `syn-cgu16`
+    // -5.6 M (+0.23% ins), `num-bigint` -1.2 M (+0.15% ins, -1.5% CPU).
+    // Off switch: `PLIRON_COLMAP_HASH_HOT=0`.
+    ("PLIRON_COLMAP_HASH_HOT", "1"),
     ("PLIRON_CGU_ACAP", "8"),
     // Cap default `fn_pool` worker threads to 6 (`min(available_parallelism(), 6)`
     // when `PLIRON_PAR` is unset). Each `fn_worker` holds a persistent
