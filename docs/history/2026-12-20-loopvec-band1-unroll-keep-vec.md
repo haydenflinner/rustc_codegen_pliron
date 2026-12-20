@@ -208,3 +208,11 @@ pointer stride, and non-`i8`/non-reduction shapes) and/or add a post-`loopvec`
 unroll fallback for loops that `s_unroll` deferred and `loopvec` did not convert,
 then re-measure `nbody`, the `smoke` deferral-miss rate, and `rust-html-rewriter`
 `OnTagNameExpr`.
+
+### Gate verification for `PLIRON_LOOPVEC_BAND1` `DEFAULT_ON` (`91e3e6aa`)
+
+- macOS full gate (`PLIRON_PROFILE=fast python3 harness/gate.py`):
+  `passed — 159 jobs in 782.0s (91e3e6aa)`.
+- `big-vps` x64 full gate (`PLIRON_PROFILE=fast python3 harness/gate.py`):
+  `passed — 161 jobs in 796.0s` (including `corpus:std 10.1s`,
+  `corpus:smoke 187.7s`, `fuzzreg 279.1s`, `unit 672.2s`).
