@@ -516,15 +516,50 @@ pub(crate) fn begin_serial(tcx: TyCtxt<'_>) {
     begin_inner(tcx, true);
 }
 
+/// Assign deterministic 1-based participant ordinals matching rustc's
+/// zig-zag CGU submission order (`0, N-1, 1, N-2, ...`).
+///
+/// `collect_and_partition_mono_items` orders CGUs descending by size, while
+/// `rustc_codegen_ssa` interleaves front and back when submitting them to
+/// `compile_codegen_unit`. Sequential ordinals (`1..=N`) put the highest
+/// ordinal (`N`) on submission #1 or #2, which makes `may_unblock` bypass
+/// `PLIRON_CGU_INFLIGHT` and parks `ord=N` waiting on `{1..N-1}` (bypassing
+/// `PLIRON_CGU_ACAP` via `needed` and spiking `syn` by +339 MiB).
+/// Zig-zag ordinals remain a pure deterministic function of the partition
+/// list (preserving `pardet`/`cacheident` byte-identity under all schedules)
+/// while letting CGUs publish and release in near-ordinal order.
+fn assign_zigzag_ordinals(
+    names: Vec<String>,
+) -> rustc_hash::FxHashMap<String, u32> {
+    let n = names.len();
+    let mut slots: Vec<Option<String>> = names.into_iter().map(Some).collect();
+    let mut out = rustc_hash::FxHashMap::with_capacity_and_hasher(n, Default::default());
+    let (mut lo, mut hi) = (0usize, n);
+    let mut ord = 1u32;
+    while lo < hi {
+        if let Some(s) = slots[lo].take() {
+            out.insert(s, ord);
+        }
+        ord += 1;
+        lo += 1;
+        if lo < hi {
+            hi -= 1;
+            if let Some(s) = slots[hi].take() {
+                out.insert(s, ord);
+            }
+            ord += 1;
+        }
+    }
+    out
+}
+
 fn begin_inner(tcx: TyCtxt<'_>, serial_defer: bool) {
     let cfg = Arc::new(CrateCfg::new(tcx));
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
     let total_cgus = cgus.len() as u32;
-    let ord_by_name: rustc_hash::FxHashMap<String, u32> = cgus
-        .iter()
-        .enumerate()
-        .map(|(i, cgu)| (cgu.name().as_str().to_string(), (i as u32) + 1))
-        .collect();
+    let ord_by_name = assign_zigzag_ordinals(
+        cgus.iter().map(|cgu| cgu.name().as_str().to_string()).collect(),
+    );
     pliron_ir_opt::state::reset_facts();
     *store_lock() = Store {
         hold: !serial_defer && two_phase(tcx),
@@ -561,6 +596,12 @@ pub(crate) fn serial_publish_or_defer(
     let mut g = store_lock();
     g.submitted.insert(ord);
     g.published.insert(ord);
+    // Wake any parked higher-ordinal CGUs whose last missing predecessor just
+    // published — otherwise `opt` threads waiting in `run_until_or_defer` see
+    // `has_unsubmitted_wait() == false` with an empty `ready` queue and sleep
+    // forever (e.g. `PLIRON_CGUPAR=0 -Ccodegen-units=16` on `tests/xcguhome`).
+    release_parked(&mut g);
+    CV.notify_all();
     let min_ord = if g.submitted.contains(&0) { 0 } else { 1 };
     let all_lower_pub = (min_ord..ord).all(|k| g.published.contains(&k));
     if all_lower_pub || g.incr {
@@ -684,11 +725,17 @@ pub(crate) fn submit(
     loop {
         let cap = inflight_cap().min(memcap_cap());
         let may_unblock = ord != u32::MAX
-            && (g.submitted.iter().any(|&o| o > ord) || g.has_unsubmitted_wait());
+            && (g.submitted.iter().any(|&o| o > ord && !g.published.contains(&o))
+                || g.has_unsubmitted_wait());
         if !(cap > 0 && !g.hold && !may_unblock && g.inflight >= cap) {
             break;
         }
-        if mthelp {
+        // Even with `PLIRON_MTHELP=0`, never sleep in `cv_wait` while runnable
+        // pool work exists: under `nightly-2026-12-19`'s parallel frontend (or
+        // `PLIRON_XFACTS=0` with `INFLIGHT=1`), rustc's coordinator can wait
+        // for `submit()` to return before any backend worker drains `ready`,
+        // deadlocking unconditionally.
+        if mthelp || g.has_runnable() {
             drop(g);
             let worked = help_once_main(prof, sess);
             g = store_lock();
@@ -700,7 +747,8 @@ pub(crate) fn submit(
             // useful thing left is the original condvar wait.
             let cap = inflight_cap().min(memcap_cap());
             let may_unblock = ord != u32::MAX
-                && (g.submitted.iter().any(|&o| o > ord) || g.has_unsubmitted_wait());
+                && (g.submitted.iter().any(|&o| o > ord && !g.published.contains(&o))
+                    || g.has_unsubmitted_wait());
             if !(cap > 0 && !g.hold && !may_unblock && g.inflight >= cap) {
                 break;
             }
@@ -2385,4 +2433,38 @@ pub(crate) fn finish_b(
     };
     let asm = std::mem::take(&mut st.asm);
     Finished { obj, ir, asm, lto_ir }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_zigzag_ordinals_matches_rustc_order() {
+        assert!(assign_zigzag_ordinals(Vec::new()).is_empty());
+
+        let m1 = assign_zigzag_ordinals(vec!["c0".to_string()]);
+        assert_eq!(m1["c0"], 1);
+
+        let m2 = assign_zigzag_ordinals(vec!["c0".to_string(), "c1".to_string()]);
+        assert_eq!((m2["c0"], m2["c1"]), (1, 2));
+
+        let m3 = assign_zigzag_ordinals(vec!["c0".to_string(), "c1".to_string(), "c2".to_string()]);
+        assert_eq!((m3["c0"], m3["c2"], m3["c1"]), (1, 2, 3));
+
+        let names: Vec<String> = (0..16).map(|i| format!("cgu.{i:02}")).collect();
+        let m16 = assign_zigzag_ordinals(names);
+        let mut by_ord: Vec<(u32, &str)> = m16.iter().map(|(k, &v)| (v, k.as_str())).collect();
+        by_ord.sort_unstable();
+        let got: Vec<&str> = by_ord.into_iter().map(|(_, k)| k).collect();
+        assert_eq!(
+            got,
+            vec![
+                "cgu.00", "cgu.15", "cgu.01", "cgu.14",
+                "cgu.02", "cgu.13", "cgu.03", "cgu.12",
+                "cgu.04", "cgu.11", "cgu.05", "cgu.10",
+                "cgu.06", "cgu.09", "cgu.07", "cgu.08",
+            ]
+        );
+    }
 }

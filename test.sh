@@ -1163,6 +1163,25 @@ t_pardet() {
     [[ "$ncmp" -gt 0 ]] || { echo "pardet: no objects compared for $cc" >&2; return 1; }
     [[ "$ndiff" -eq 0 ]] || { echo "pardet: $ndiff object pairs differ for $cc" >&2; return 1; }
   done
+  # Also verify `PLIRON_CGUPAR=0` (serial_publish_or_defer) against default
+  # parallel CGU pool at -Ccodegen-units=16 on xcguhome: guards both
+  # cross-schedule byte-identity and the missing release_parked/notify_all
+  # deadlock in serial_publish_or_defer (2026-12-19).
+  for t in par16 cgupar0_16; do
+    mkdir -p $out/pd-xcguhome-$t
+    if [[ $t == cgupar0_16 ]]; then
+      PLIRON_CGUPAR=0 rustc $BE --edition 2021 -O -Ccodegen-units=16 --emit obj --out-dir $out/pd-xcguhome-$t tests/xcguhome/main.rs 2>/dev/null || return 1
+    else
+      rustc $BE --edition 2021 -O -Ccodegen-units=16 --emit obj --out-dir $out/pd-xcguhome-$t tests/xcguhome/main.rs 2>/dev/null || return 1
+    fi
+  done
+  local f b ndiff=0 ncmp=0
+  for f in $out/pd-xcguhome-par16/*.o; do
+    b=$(basename $f); ncmp=$((ncmp+1))
+    cmp -s "$f" "$out/pd-xcguhome-cgupar0_16/$b" || { ndiff=$((ndiff+1)); echo "pardet: DIFF par16-vs-cgupar0 xcguhome/$b" >&2; }
+  done
+  [[ "$ncmp" -gt 0 ]] || { echo "pardet: no objects compared for xcguhome-16" >&2; return 1; }
+  [[ "$ndiff" -eq 0 ]] || { echo "pardet: $ndiff object pairs differ for xcguhome-16" >&2; return 1; }
 }
 
 t_repart() {
