@@ -13,8 +13,11 @@ both sides ran purely on the new nightly. The pre-rebase capstone
 |---|---:|---:|---:|---|
 | **macOS `aarch64`** (`med/5`) | `0.921x` → **`0.890x (108)`** (`1.158 → 1.500x`*) | `1.150x` → **`1.201x (87)`** ⚠️ | `1.200x` → **`1.206x (87)`** | `1.099/1.126/1.079` → **`1.205/1.144/1.183`** ⚠️ |
 | **`big-vps` x86-64** (`med/5`) | `1.022x` → **`0.974x (102)`** (`1.101 → 1.305x`*) | `1.400x` → **`1.462x (73)`** ⚠️ | `1.231x` → **`1.228x (85)`** | `1.270/1.330/1.265` → **`1.310/1.328/1.307`** ⚠️ |
+| **Windows x86-64 MSVC** (`13/14`, `med/3`) | `1.119x` → **`1.703x (62)`** ⚠️† | `1.239x` → **`1.241x (84)`** | `1.230x` → **`1.217x (86)`** | `1.342x` → **`1.453x`** (wall only) ⚠️‡ |
 
 \*macOS cold `r1` ex-`kernels`: `1.042x → 1.299x`.
+†Windows `CMP` regression is dominated by **`PLIRON_STEPCACHE=1` bimodal ~1.2 s NTFS stalls** plus upstream LLVM 23.1.8 speeding up 18–32% across every input; see §5.
+‡Windows `fft_f64` `1.115 → 2.522x` is upstream LLVM 23.1.8 getting 2.5× faster (`121.87 → 49.10 ms`) while pliron got slightly faster (`135.94 → 123.86 ms`).
 
 ## 2. Flagged Regressions (Pliron vs Upstream LLVM 23.1.8 Attribution)
 
@@ -67,4 +70,34 @@ both sides ran purely on the new nightly. The pre-rebase capstone
 | `chacha_arx` | 0.987 / 1.011 / 0.989 (28.80 / 28.43) | 1.034 / 0.979 / 1.033 (41.46 / 42.87) |
 | **GEOMEAN (5)** | **1.205 / 1.144 / 1.183** | **1.310 / 1.328 / 1.307** |
 
-Artifacts: `target/capstone/f0dee821-{arm64-darwin,x86_64-linux}/`.
+Artifacts: `target/capstone/f0dee821-{arm64-darwin,x86_64-linux,AMD64-win32}/`.
+
+## 5. Windows x86-64 MSVC Post-Rebase Leg (`f0dee821`, `DESKTOP-E1ABTHN`, NVMe `C:\pliron-win-post`)
+
+Installed `nightly-2026-12-19-x86_64-pc-windows-msvc` (`rustc 1.103.0-nightly`) + `wasm32-unknown-unknown`, built fresh `rustc_codegen_pliron.dll` (`49.6 MB`, 9m 14s, `BelowNormal`), and ran `capstone.py --per-input --runs 3 --rounds 5` (`7m 26s`). Archived to `D:\pliron-win-card\target\parity\post-rebase-f0dee821\`; `C:\pliron-win-post` cleaned (`45.6 GB` free).
+
+### Key Windows Findings
+1. **⚠️ `PLIRON_STEPCACHE=1` bimodal ~1.2 s NTFS stall**: `unicode-norm` ran `P_ts=[1913, 1996, 485] ms` (`3.86x` med), `kernels-wasm` `[1718, 775, 1620] ms`, and `kernels` `[2056, 1944, 1790] ms`. Control run with **`PLIRON_STEPCACHE=0`**:
+   - **`unicode-norm`**: `1,913 ms (3.86x)` → **`493 ms (0.96x)`** (`3.9×` faster!)
+   - **`kernels`**: `1,944 ms (2.73x)` → **`1,155 ms (1.63x)`** (`1.7×` faster!)
+   Consider gating `PLIRON_STEPCACHE` off on Windows until the NTFS stall is fixed.
+2. **Upstream LLVM 23.1.8 got 18–32% faster on every Windows compile** (`syn 12178→9905 ms`, `regex-automata 9146→7064 ms`, `gimli 3439→2347 ms`, `num-bigint 3091→2255 ms`, `unicode-norm 665→496 ms`, `kernels 913→713 ms`) and **2.5× faster on `fft_f64` (`121.87→49.10 ms`)** while pliron improved slightly (`135.94→123.86 ms`).
+3. **Same cross-platform rebase `MEM` jump on largest crates**: `syn 1.52 → 1.72x`, `serde-derive 1.71 → 1.87x`.
+4. **`bigint_modpow` flat on Windows MSVC**: `1.541 → 1.555x` wall (`L 40.86→38.79 ms`, `P 62.98→60.31 ms`).
+
+### Windows `ctime-v3` (`13/14`, `futures-util` missing cached dep) & `appbench-ext`
+
+| subset | n | CMP (rating) | MEM (rating) | SIZ (rating) |
+|---|---:|---:|---:|---:|
+| `v1` | 5 | 1.512x (70) | 1.259x (83) | 1.109x (93) |
+| `v2` | 8 | 1.522x (70) | 1.244x (84) | 1.148x (90) |
+| **`v3`** | **13** | **1.703x (62)** | **1.241x (84)** | **1.217x (86)** |
+
+| workload | L ms (`8c67→f0de`) | P ms (`8c67→f0de`) | wall (`8c67→f0de`) | chk |
+|---|---:|---:|---:|---|
+| `lz4_roundtrip` | 58.34 → 89.46 | 107.48 → 106.67 | 1.842 → 1.192x | OK |
+| `fft_f64` | 121.87 → **49.10** | 135.94 → 123.86 | 1.115 → **2.522x** | OK |
+| `petgraph_alloc` | 16.05 → 15.06 | 20.47 → 18.77 | 1.276 → 1.246x | OK |
+| `bigint_modpow` | 40.86 → 38.79 | 62.98 → 60.31 | 1.541 → 1.555x | OK |
+| `chacha_arx` | 51.72 → 48.12 | 55.77 → 53.41 | 1.078 → 1.110x | OK |
+| **GEOMEAN (5)** | — | — | **1.342 → 1.453x** | **5/5 OK** |
