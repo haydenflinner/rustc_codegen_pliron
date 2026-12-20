@@ -6304,6 +6304,57 @@ fn mk_memset_before(
 }
 
 fn memset_fwd_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> (usize, usize, usize) {
+    let xblk = pliron_cfg::env_is("PLIRON_MEMSET_FWD_XBLK", "1");
+    memset_fwd_fn_inner(ctx, st, f, xblk)
+}
+
+fn intersect_known(
+    preds: &[Ptr<BasicBlock>],
+    exit_known: &FxHashMap<Ptr<BasicBlock>, FxHashMap<Value, Vec<(u64, u64, u8)>>>,
+) -> FxHashMap<Value, Vec<(u64, u64, u8)>> {
+    let mut out: FxHashMap<Value, Vec<(u64, u64, u8)>> = FxHashMap::default();
+    let Some((&first, rest)) = preds.split_first() else {
+        return out;
+    };
+    let Some(first_map) = exit_known.get(&first) else {
+        return out;
+    };
+    if first_map.is_empty() {
+        return out;
+    }
+    let mut rest_maps = Vec::with_capacity(rest.len());
+    for p in rest {
+        let Some(m) = exit_known.get(p) else {
+            return out;
+        };
+        if m.is_empty() {
+            return out;
+        }
+        rest_maps.push(m);
+    }
+    for (&base, ivs) in first_map {
+        let mut kept = Vec::new();
+        for &(lo, hi, byte) in ivs {
+            if rest_maps
+                .iter()
+                .all(|m| m.get(&base).and_then(|v| lookup_fill(v, lo, hi)) == Some(byte))
+            {
+                kept.push((lo, hi, byte));
+            }
+        }
+        if !kept.is_empty() {
+            out.insert(base, kept);
+        }
+    }
+    out
+}
+
+fn memset_fwd_fn_inner(
+    ctx: &mut Context,
+    st: &mut State,
+    f: Ptr<Operation>,
+    xblk: bool,
+) -> (usize, usize, usize) {
     let blocks = crate::inline::blocks(ctx, f);
     let mut tracked: FxHashSet<Value> = FxHashSet::default();
     let mut allocas: Vec<Value> = Vec::new();
@@ -6321,12 +6372,113 @@ fn memset_fwd_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> (usize
     if tracked.is_empty() {
         return (0, 0, 0);
     }
+    // Cross-block propagation (`PLIRON_MEMSET_FWD_XBLK=1`): only carry `known`
+    // for tracked allocas that are both `memset`-filled and copied-from in
+    // different blocks, keeping `exit_known` empty for 99%+ of functions/blocks.
+    let (order, preds, xblk_srcs): (
+        Vec<Ptr<BasicBlock>>,
+        FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>>,
+        FxHashSet<Value>,
+    ) = if xblk && blocks.len() > 1 {
+        let mut ms_blk: FxHashMap<Value, Option<Ptr<BasicBlock>>> = FxHashMap::default();
+        let mut cp_blk: FxHashMap<Value, Option<Ptr<BasicBlock>>> = FxHashMap::default();
+        let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
+        for &b in &blocks {
+            for op in crate::inline::ops(ctx, b) {
+                if st.volatile.contains(op) || st.invokes.contains(op) {
+                    continue;
+                }
+                match st.intrinsics.get(op).map(|s| s.as_str()) {
+                    Some("llvm.memset") => {
+                        if let Some((base, _)) =
+                            alloca_base(ctx, st, None, op.deref(ctx).get_operand(ctx, 0))
+                            && tracked.contains(&base)
+                        {
+                            ms_blk
+                                .entry(base)
+                                .and_modify(|e| {
+                                    if *e != Some(b) {
+                                        *e = None;
+                                    }
+                                })
+                                .or_insert(Some(b));
+                        }
+                    }
+                    Some("llvm.memcpy" | "llvm.memmove") => {
+                        if let Some((base, _)) =
+                            alloca_base(ctx, st, None, op.deref(ctx).get_operand(ctx, 1))
+                            && tracked.contains(&base)
+                        {
+                            cp_blk
+                                .entry(base)
+                                .and_modify(|e| {
+                                    if *e != Some(b) {
+                                        *e = None;
+                                    }
+                                })
+                                .or_insert(Some(b));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for s in crate::domcheck::succs(ctx, st, b) {
+                let ps = preds.entry(s).or_default();
+                if !ps.contains(&b) {
+                    ps.push(b);
+                }
+            }
+        }
+        let xblk_srcs: FxHashSet<Value> = ms_blk
+            .into_iter()
+            .filter_map(|(base, mb)| {
+                let cb = cp_blk.get(&base)?;
+                (mb.is_none() || cb.is_none() || mb != *cb).then_some(base)
+            })
+            .collect();
+        if xblk_srcs.is_empty() {
+            (blocks, FxHashMap::default(), FxHashSet::default())
+        } else {
+            // Iterative RPO from entry block `blocks[0]`.
+            let mut visited: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+            let mut post: Vec<Ptr<BasicBlock>> = Vec::with_capacity(blocks.len());
+            let mut stack: Vec<(Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>)> =
+                vec![(blocks[0], crate::domcheck::succs(ctx, st, blocks[0]))];
+            visited.insert(blocks[0]);
+            while let Some((b, succ_it)) = stack.last_mut() {
+                if let Some(s) = succ_it.pop() {
+                    if visited.insert(s) {
+                        let next_s = crate::domcheck::succs(ctx, st, s);
+                        stack.push((s, next_s));
+                    }
+                } else {
+                    post.push(*b);
+                    stack.pop();
+                }
+            }
+            post.reverse();
+            (post, preds, xblk_srcs)
+        }
+    } else {
+        (blocks, FxHashMap::default(), FxHashSet::default())
+    };
+    let mut exit_known: FxHashMap<Ptr<BasicBlock>, FxHashMap<Value, Vec<(u64, u64, u8)>>> =
+        FxHashMap::default();
     let mut forwarded = 0usize;
     let mut merged = 0usize;
     let mut bname: Option<String> = None;
-    for b in blocks {
-        let mut known: FxHashMap<Value, Vec<(u64, u64, u8)>> = FxHashMap::default();
+    for b in order {
+        let mut known: FxHashMap<Value, Vec<(u64, u64, u8)>> = if !xblk_srcs.is_empty() {
+            match preds.get(&b).map(|v| v.as_slice()) {
+                Some([p]) => exit_known.get(p).cloned().unwrap_or_default(),
+                Some(ps) if ps.len() >= 2 => intersect_known(ps, &exit_known),
+                _ => FxHashMap::default(),
+            }
+        } else {
+            FxHashMap::default()
+        };
         // (lo, hi, byte, dst_ptr, op) of the most recent un-read memset per tracked alloca.
+        // Strictly per-block so we never erase a dominating memset read on a sibling branch.
         let mut last_ms: FxHashMap<Value, (u64, u64, u8, Value, Ptr<Operation>)> =
             FxHashMap::default();
         let ops = crate::inline::ops(ctx, b);
@@ -6481,6 +6633,10 @@ fn memset_fwd_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> (usize
                     }
                 }
             }
+        }
+        if !xblk_srcs.is_empty() {
+            known.retain(|k, v| !v.is_empty() && xblk_srcs.contains(k));
+            exit_known.insert(b, known);
         }
     }
     let mut dead = 0usize;
@@ -6657,5 +6813,124 @@ mod memset_fwd_tests {
         let ms = count_intr(&ctx, &st, bb, "llvm.memset");
         assert_eq!(ms.len(), 1);
         assert_eq!((ms[0].1.map(|x| x as u8), ms[0].2), (Some(0xaa), Some(40)));
+    }
+
+    #[test]
+    fn cross_block_heap_dst_memset_fwd_and_negatives() {
+        // Soundness / disjointness proof for cross-block forwarding to a
+        // non-alloca (e.g. `__rust_alloc` heap) destination:
+        // 1. `a` passes `alloca_non_esc_simple`, so its address never escapes:
+        //    every use through constant GEPs is a non-volatile, non-atomic
+        //    Load/Store, `llvm.memset` dst, `llvm.memcpy`/`llvm.memmove`
+        //    src/dst, or `llvm.lifetime.*`. Thus no call, store, or external
+        //    pointer (including `dst` from `__rust_alloc`) can alias or mutate
+        //    `a`, so `known[a]` stays exact across unrelated ops and branches.
+        // 2. `exit_known` only propagates across unique-predecessor edges or
+        //    full multi-predecessor intersections where every predecessor has
+        //    already been visited in RPO; `last_ms` stays strictly per-block so
+        //    dominating memsets are only erased by `dead_memset_ops` after all
+        //    readers are gone.
+        // 3. Each `llvm.memcpy(dst, a, len)` is replaced *in place* by a single
+        //    `llvm.memset(dst, byte, len)` at the exact same program point, so
+        //    no caller or thread can observe `dst` mid-copy.
+        let parse_xblk = |escape_src: bool, partial: bool, volatile_cp: bool| {
+            let fill_c = if partial { "c4096" } else { "c85196" };
+            let esc_line = if escape_src {
+                r#"      e0 = llvm.call_intrinsic @"llvm.external_touch" (a) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;"#
+            } else {
+                ""
+            };
+            let input = format!(
+                r#"builtin.module @m {{
+  ^b0():
+    llvm.func @t: llvm.func <llvm.void (llvm.ptr (0), builtin.integer i1) variadic = false> [] {{
+    ^entry(dst: llvm.ptr (0), cond: builtin.integer i1):
+      z = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+      c4096 = llvm.constant <builtin.integer <4096: i64>> : builtin.integer i64;
+      c85196 = llvm.constant <builtin.integer <85196: i64>> : builtin.integer i64;
+      a = llvm.alloca [builtin.integer i8 x c85196] : llvm.ptr (0);
+{esc_line}
+      m0 = llvm.call_intrinsic @"llvm.memset" (a, z, {fill_c}) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+      llvm.cond_br if cond ^copy() else ^done()
+    ^copy():
+      k0 = llvm.call_intrinsic @"llvm.memcpy" (dst, a, c85196) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+      llvm.br ^done()
+    ^done():
+      llvm.return
+    }}
+  }}"#
+            );
+            let mut ctx = Context::new();
+            let mut st = State::default();
+            let op = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, &input)
+                .expect("parse");
+            let mop = Operation::get_op::<ModuleOp>(op, &ctx).unwrap();
+            let fop = crate::inline::blocks(&ctx, mop.get_operation())
+                .into_iter()
+                .flat_map(|b| crate::inline::ops(&ctx, b))
+                .find(|&o| Operation::is_op::<FuncOp>(o, &ctx))
+                .unwrap();
+            let blks = crate::inline::blocks(&ctx, fop);
+            let (b0, b1) = (blks[0], blks[1]);
+            let dst = b0.deref(&ctx).get_argument(&ctx, 0);
+            for b in blks {
+                for o in crate::inline::ops(&ctx, b) {
+                    if Operation::is_op::<AllocaOp>(o, &ctx) {
+                        st.allocas.insert(o.deref(&ctx).get_result(&ctx, 0), (85196, 8));
+                    } else if Operation::is_op::<CallIntrinsicOp>(o, &ctx) {
+                        let s = o.disp(&ctx).to_string();
+                        let nm = s
+                            .split("@\"")
+                            .nth(1)
+                            .and_then(|r| r.split('"').next())
+                            .unwrap()
+                            .to_string();
+                        if volatile_cp && nm == "llvm.memcpy" {
+                            st.volatile.insert(o);
+                        }
+                        st.intrinsics.insert(o, nm);
+                    } else if Operation::get_opid(o, &ctx).to_string() == "llvm.constant" {
+                        let v = o.deref(&ctx).get_result(&ctx, 0);
+                        let s = o.disp(&ctx).to_string();
+                        if let Some(rest) = s.split("<builtin.integer <").nth(1)
+                            && let Some(num) = rest.split(':').next()
+                            && let Ok(bits) = num.trim().parse::<u128>()
+                        {
+                            st.consts.insert(v, ConstVal::Bits(bits));
+                        }
+                    }
+                }
+            }
+            (ctx, st, fop, b0, b1, dst)
+        };
+
+        // Positive: `memset(a, 0, 85196)` in ^entry forwards across cond_br into
+        // `memcpy(heap_dst, a, 85196)` in ^copy (unique pred ^entry), leaving
+        // ^entry's memset dead and erased.
+        let (mut ctx, mut st, fop, b0, b1, dst) = parse_xblk(false, false, false);
+        assert_eq!(memset_fwd_fn_inner(&mut ctx, &mut st, fop, false), (0, 0, 0));
+        let (fw, mg, dd) = memset_fwd_fn_inner(&mut ctx, &mut st, fop, true);
+        assert_eq!((fw, mg, dd), (1, 0, 1));
+        assert!(count_intr(&ctx, &st, b0, "llvm.memset").is_empty());
+        assert!(count_intr(&ctx, &st, b1, "llvm.memcpy").is_empty());
+        let ms = count_intr(&ctx, &st, b1, "llvm.memset");
+        assert_eq!(ms.len(), 1);
+        assert_eq!((ms[0].1, ms[0].2), (Some(0), Some(85196)));
+        assert_eq!(ms[0].0.deref(&ctx).get_operand(&ctx, 0), dst);
+
+        // Negative: escaping alloca must NOT forward.
+        let (mut ctx, mut st, fop, _, b1, _) = parse_xblk(true, false, false);
+        assert_eq!(memset_fwd_fn_inner(&mut ctx, &mut st, fop, true), (0, 0, 0));
+        assert_eq!(count_intr(&ctx, &st, b1, "llvm.memcpy").len(), 1);
+
+        // Negative: partial fill must NOT forward.
+        let (mut ctx, mut st, fop, _, b1, _) = parse_xblk(false, true, false);
+        assert_eq!(memset_fwd_fn_inner(&mut ctx, &mut st, fop, true), (0, 0, 0));
+        assert_eq!(count_intr(&ctx, &st, b1, "llvm.memcpy").len(), 1);
+
+        // Negative: volatile memcpy must NOT forward.
+        let (mut ctx, mut st, fop, _, b1, _) = parse_xblk(false, false, true);
+        assert_eq!(memset_fwd_fn_inner(&mut ctx, &mut st, fop, true), (0, 0, 0));
+        assert_eq!(count_intr(&ctx, &st, b1, "llvm.memcpy").len(), 1);
     }
 }

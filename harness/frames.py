@@ -23,17 +23,30 @@ def frames(obj):
     """Symbol -> frame bytes from its `sub sp` prologue."""
     txt = subprocess.run([OD, "-d", "--no-show-raw-insn", obj], capture_output=True, text=True).stdout
     out, cur, tot, x16, seen, eax = {}, None, 0, 0, 0, 0
+    probe_target = None  # (reg, size) for ARM64 looped stack probes
     for line in txt.splitlines():
         m = re.match(r"^[0-9a-f]+ <(.+)>:$", line)
         if m:
             if cur is not None:
                 out[cur] = tot
-            cur, tot, x16, seen, eax = m.group(1), 0, 0, 0, 0
+            cur, tot, x16, seen, eax, probe_target = m.group(1), 0, 0, 0, 0, None
             continue
-        if cur is None or seen > 24:  # the prologue only
+        if cur is None or seen > 28:  # the prologue only
             continue
         seen += 1
-        if m := re.search(r"mov\s+x16, #0x([0-9a-f]+)", line):
+        # ARM64 looped stack probe:
+        #   sub xN, sp, #imm, lsl #12
+        #   sub sp, sp, #0x1, lsl #12
+        #   ldr xzr, [sp]
+        #   cmp sp, xN
+        #   b.ne <loop>
+        if m := re.search(r"sub\s+(x\d+), sp, #0x([0-9a-f]+)(, lsl #12)?", line):
+            if m.group(3):
+                probe_target = (m.group(1), int(m.group(2), 16) << 12)
+        elif probe_target is not None and re.search(r"sub\s+sp, sp, #0x1, lsl #12", line):
+            tot += probe_target[1]
+            probe_target = None
+        elif m := re.search(r"mov\s+x16, #0x([0-9a-f]+)", line):
             x16 = int(m.group(1), 16)
         elif m := re.search(r"sub\s+sp, sp, #0x([0-9a-f]+)(, lsl #12)?", line):
             tot += int(m.group(1), 16) << (12 if m.group(2) else 0)
