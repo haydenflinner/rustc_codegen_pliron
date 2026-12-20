@@ -216,3 +216,75 @@ then re-measure `nbody`, the `smoke` deferral-miss rate, and `rust-html-rewriter
 - `big-vps` x64 full gate (`PLIRON_PROFILE=fast python3 harness/gate.py`):
   `passed — 161 jobs in 796.0s` (including `corpus:std 10.1s`,
   `corpus:smoke 187.7s`, `fuzzreg 279.1s`, `unit 672.2s`).
+
+---
+
+## Tightening `may_vectorize` + `harness/defer_miss.py` (`msg_0147410c77e0`)
+
+Added permanent corpus tool `harness/defer_miss.py` (diffs `PLIRON_UNROLL_KEEP_VEC=0`
+vs `=1` with `PLIRON_LOOPVEC_BAND1=1` and attributes exact/defer hits, misses,
+and bail reasons).
+
+Tightened `loopvec::may_vectorize(func, dt, header, body)`:
+
+1. Reject nested loops (any backedge `(b -> s)` inside `body` with `s != header`
+   and `dt.block_dominates(s, b)`).
+2. Reject `fdiv`, `sqrt`, `sdiv`, `udiv`, `srem`, `urem`, and any `i128` arg or
+   result inside `body`.
+3. Reject indirect/gather load-or-store addresses (address depending on an
+   in-body load) and non-unit-stride `imul(idx, C)` / `ishl(idx, sh)` scaling
+   (`C != 1 && C != elem_bytes`). Allow in-body `iconst` leaves so `eq_ci`'s
+   pre-`egraph` `v151 = iconst.i64 1; v152 = imul v337, v151` passes.
+4. Reject interior block params used as load/store addresses (`pb != header &&
+   body.contains(&pb)`).
+5. Reject multi-exit loops that contain stores (`stores > 0 && exits > 1`).
+
+### Results (macOS aarch64 `target/fast`, `PLIRON_LOOPVEC_BAND1` now `DEFAULT_ON`)
+
+- **`nbody` (7 rounds):** `131.24 → 127.63 ms` (**`0.973×`, `min 130.73 → 127.39 ms`**,
+  `nbody::advance` `1,568 → 1,856 B`, 86 NEON `fsub.2d`/`fmul.2d`/`fadd.2d` ops,
+  exact checksum match `932.13042909160219551`). The `+10.5%` regression is closed
+  and turned into a `−2.7%` speedup.
+- **`sieve` (7 rounds):** `43.83 → 44.13 ms` (`1.007×`).
+- **Standalone `eq_ci`:** **`480 B`** (`120` insns, `44` NEON ops; vs `2,308 B`
+  default and `300 B` LLVM).
+- **`rust-html-rewriter` (7 interleaved rounds):**
+  - Wall: `5.174 → 5.093 ms` (**`0.984×`, `min 4.935 → 4.832 ms`**)
+  - Retired instructions: `112.42M → 109.59M` (**`0.975×`, `−2.83M`**)
+  - Cycles: `24.86M → 24.52M` (**`0.986×`**)
+  - All 30 `OnTagNameExpr` symbols: `12,368 → 5,408 B` (**`−6,960 B`, `−56.3%`**)
+  - Binary `__TEXT`: `1,048,576 → 1,032,192 B` (**`−16 KB` page**)
+- **`ctime-v3` (14/14):** `4,391,499 → 4,391,179 B` (**`−320 B`**); 12/14 inputs
+  literally `+0 B`, `regex-automata −592 B`, `kernels +272 B` (the faster
+  `nbody::advance`).
+- **Unit tests:** `pliron-clif-opt/tests/loopvec_band1.rs` extended with
+  in-body `iconst` stride-1 slice loop (accept), stride-56 `fdiv` loop (reject),
+  indirect gather loop (reject), and nested loop (reject): 4/4 passed.
+- **Local targeted gate** (`unit:waffle,unroll,loopvec,wasm_smoke,cmp3,mcrdwrap`):
+  `passed — 7 jobs in 13.0s`.
+- **`big-vps` `PLIRON_VERIFY=full PLIRON_UNROLL_KEEP_VEC=1` corpus replay:**
+  `smoke` 3,949 ok / 380 inconclusive / 0 fail (`4,329 fns`), `std` 265 ok /
+  45 inconclusive / 0 fail (`310 fns`).
+
+### Corpus deferral-miss rate (`harness/defer_miss.py`, `big-vps`)
+
+- `std` (`310 fns`): `exact=0, defer=0`, `loopvec` `5 → 5`, `0` changed fns.
+- `smoke` (`4,329 fns`):
+  - Before tightening (`5a7ed5b8`): `exact=13, defer=66`, `loopvec` **`73 → 71 (−2)`**,
+    changed fns `9`, attribution `exact hit=0 miss=0 | defer hit=0 miss=17`.
+  - After tightening: `exact=17, defer=60`, `loopvec` **`73 → 73 (+0)`**,
+    changed fns **`8`** (`o0std::small_sort_general` eliminated), attribution
+    `exact hit=0 miss=0 | defer hit=0 miss=15`.
+  - All 8 remaining changed functions shrank (`cmp3` `run_total{c,l,m,n,o,x,y}`
+    `−1` to `−103` insts, `mcrdwrap::main` `−4` insts). In `cmp3`, `jumpthread`
+    merges single-pred `block1969(v46, v47)` (`ptr::swap`) before `s_unroll`, so
+    the interior-param guard no longer sees it; `cmp3` is a `ptr::swap` loop.
+
+### Fallback unroll verdict
+
+A post-`loopvec` fallback unroll is **not needed** now: tightening `may_vectorize`
+alone closed the `nbody` `+10.5%` regression (`→ −2.7%`) and eliminated the
+`smoke` `loopvec` drop (`73 → 71` → `73 → 73`), while every remaining `smoke`
+miss shrank in size without adding a second `unroll` pass to compile time.
+`PLIRON_UNROLL_KEEP_VEC` remains **default-off** in this commit, ready for flip
+review.

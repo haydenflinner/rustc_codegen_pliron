@@ -221,9 +221,11 @@ block0(v0: i64, v1: i64):
     jump block1(v2, v3)
 
 block1(v5: i64, v6: i8):
-    v7 = iadd.i64 v0, v5
+    v16 = iconst.i64 1
+    v17 = imul.i64 v5, v16
+    v7 = iadd.i64 v0, v17
     v8 = load.i8 notrap v7
-    v9 = iadd.i64 v1, v5
+    v9 = iadd.i64 v1, v17
     v10 = load.i8 notrap v9
     v11 = icmp eq v8, v10
     v12 = band.i8 v6, v11
@@ -237,8 +239,13 @@ block2:
 }
 "#;
     let f_slice = parse(slice_src);
-    let body_slice: FxHashSet<Block> = [find_block(&f_slice, 1)].into_iter().collect();
-    assert!(loopvec::may_vectorize(&f_slice, &body_slice));
+    let dt_slice = {
+        let cfg = ControlFlowGraph::with_function(&f_slice);
+        DominatorTree::with_function(&f_slice, &cfg)
+    };
+    let h_slice = find_block(&f_slice, 1);
+    let body_slice: FxHashSet<Block> = [h_slice].into_iter().collect();
+    assert!(loopvec::may_vectorize(&f_slice, &dt_slice, h_slice, &body_slice));
 
     let stack_src = r#"
 function %f(i64) {
@@ -266,8 +273,13 @@ block2:
 }
 "#;
     let f_stack = parse(stack_src);
-    let body_stack: FxHashSet<Block> = [find_block(&f_stack, 1)].into_iter().collect();
-    assert!(!loopvec::may_vectorize(&f_stack, &body_stack));
+    let dt_stack = {
+        let cfg = ControlFlowGraph::with_function(&f_stack);
+        DominatorTree::with_function(&f_stack, &cfg)
+    };
+    let h_stack = find_block(&f_stack, 1);
+    let body_stack: FxHashSet<Block> = [h_stack].into_iter().collect();
+    assert!(!loopvec::may_vectorize(&f_stack, &dt_stack, h_stack, &body_stack));
 
     let call_src = r#"
 function %f(i64) {
@@ -291,6 +303,122 @@ block2:
 }
 "#;
     let f_call = parse(call_src);
-    let body_call: FxHashSet<Block> = [find_block(&f_call, 1)].into_iter().collect();
-    assert!(!loopvec::may_vectorize(&f_call, &body_call));
+    let dt_call = {
+        let cfg = ControlFlowGraph::with_function(&f_call);
+        DominatorTree::with_function(&f_call, &cfg)
+    };
+    let h_call = find_block(&f_call, 1);
+    let body_call: FxHashSet<Block> = [h_call].into_iter().collect();
+    assert!(!loopvec::may_vectorize(&f_call, &dt_call, h_call, &body_call));
+
+    // Stride-56 struct loop with fdiv (nbody::advance shape) must be rejected.
+    let stride_src = r#"
+function %f(i64, f64) -> f64 {
+block0(v0: i64, v1: f64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 5
+    jump block1(v2, v1)
+
+block1(v4: i64, v5: f64):
+    v6 = iconst.i64 56
+    v7 = imul.i64 v4, v6
+    v8 = iadd.i64 v0, v7
+    v9 = load.f64 notrap v8
+    v10 = fdiv v5, v9
+    v11 = iconst.i64 1
+    v12 = iadd.i64 v4, v11
+    v13 = icmp ult v12, v3
+    brif v13, block1(v12, v10), block2
+
+block2:
+    return v10
+}
+"#;
+    let f_stride = parse(stride_src);
+    let dt_stride = {
+        let cfg = ControlFlowGraph::with_function(&f_stride);
+        DominatorTree::with_function(&f_stride, &cfg)
+    };
+    let h_stride = find_block(&f_stride, 1);
+    let body_stride: FxHashSet<Block> = [h_stride].into_iter().collect();
+    assert!(!loopvec::may_vectorize(&f_stride, &dt_stride, h_stride, &body_stride));
+
+    // Indirect (loaded) address (gather shape) must be rejected.
+    let gather_src = r#"
+function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 16
+    jump block1(v2, v2)
+
+block1(v4: i64, v5: i64):
+    v6 = iconst.i64 8
+    v7 = imul.i64 v4, v6
+    v8 = iadd.i64 v0, v7
+    v9 = load.i64 notrap v8
+    v10 = iadd.i64 v1, v9
+    v11 = load.i64 notrap v10
+    v12 = iadd.i64 v5, v11
+    v13 = iconst.i64 1
+    v14 = iadd.i64 v4, v13
+    v15 = icmp ult v14, v3
+    brif v15, block1(v14, v12), block2
+
+block2:
+    return v12
+}
+"#;
+    let f_gather = parse(gather_src);
+    let dt_gather = {
+        let cfg = ControlFlowGraph::with_function(&f_gather);
+        DominatorTree::with_function(&f_gather, &cfg)
+    };
+    let h_gather = find_block(&f_gather, 1);
+    let body_gather: FxHashSet<Block> = [h_gather].into_iter().collect();
+    assert!(!loopvec::may_vectorize(&f_gather, &dt_gather, h_gather, &body_gather));
+
+    // Nested loop (outer header containing inner backedge) must be rejected.
+    let nested_src = r#"
+function %f(i64) -> i8 {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 4
+    jump block1(v1, v1)
+
+block1(v3: i64, v4: i8):
+    jump block2(v1, v4)
+
+block2(v5: i64, v6: i8):
+    v7 = iadd.i64 v0, v5
+    v8 = load.i8 notrap v7
+    v9 = bor.i8 v6, v8
+    v10 = iconst.i64 1
+    v11 = iadd.i64 v5, v10
+    v12 = icmp ult v11, v2
+    brif v12, block2(v11, v9), block3
+
+block3:
+    v13 = iconst.i64 1
+    v14 = iadd.i64 v3, v13
+    v15 = icmp ult v14, v2
+    brif v15, block1(v14, v9), block4
+
+block4:
+    return v9
+}
+"#;
+    let f_nested = parse(nested_src);
+    let dt_nested = {
+        let cfg = ControlFlowGraph::with_function(&f_nested);
+        DominatorTree::with_function(&f_nested, &cfg)
+    };
+    let h_nested = find_block(&f_nested, 1);
+    let body_nested: FxHashSet<Block> = [
+        find_block(&f_nested, 1),
+        find_block(&f_nested, 2),
+        find_block(&f_nested, 3),
+    ]
+    .into_iter()
+    .collect();
+    assert!(!loopvec::may_vectorize(&f_nested, &dt_nested, h_nested, &body_nested));
 }

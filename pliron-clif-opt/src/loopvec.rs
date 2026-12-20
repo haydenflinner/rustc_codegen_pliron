@@ -5820,12 +5820,42 @@ pub fn wants_loop(
 /// before `clifpeep`/`egraph`/`indvars`/`bcheck` normalize a loop into the
 /// shape [`wants_loop`] expects.
 ///
-/// Returns `true` for small, call-free, non-atomic, non-volatile loops with at
-/// least one non-stack-slot scalar load or store and no stack-slot stores (so
-/// fixed-size stack-array loops still unroll early for `loadfwd`/`slotprom`).
-pub fn may_vectorize(func: &Function, body: &FxHashSet<Block>) -> bool {
+/// Returns `true` only for small, innermost, call-free, non-atomic, `notrap`
+/// loops without `fdiv`/`sqrt`/`div`/`rem`/`i128`, without indirect (loaded)
+/// addresses or non-unit-stride `imul` address scaling, without stores mixed
+/// with early exits, and with at least one non-stack-slot scalar load or store
+/// and no stack-slot stores (preserving early unrolling for fixed-size stack
+/// arrays like `md5`'s `[u32; 16]`).
+pub fn may_vectorize(
+    func: &Function,
+    dt: &DominatorTree,
+    header: Block,
+    body: &FxHashSet<Block>,
+) -> bool {
     if body.is_empty() || body.len() > 8 {
         return false;
+    }
+    // Reject nested loops and count exit blocks inside `body`.
+    let mut exits = 0usize;
+    for &b in body {
+        if let Some(t) = func.layout.last_inst(b) {
+            let mut leaves = false;
+            for bc in func.dfg.insts[t]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                let s = bc.block(&func.dfg.value_lists);
+                if body.contains(&s) {
+                    if s != header && dt.block_dominates(s, b) {
+                        return false;
+                    }
+                } else {
+                    leaves = true;
+                }
+            }
+            if leaves {
+                exits += 1;
+            }
+        }
     }
     let is_stack_ptr = |mut v: Value| -> bool {
         for _ in 0..8 {
@@ -5862,7 +5892,90 @@ pub fn may_vectorize(func: &Function, body: &FxHashSet<Block>) -> bool {
         }
         false
     };
+    let in_body_inst = |i: Inst| func.layout.inst_block(i).is_some_and(|b| body.contains(&b));
+    let is_load_op = |op: Opcode| {
+        matches!(
+            op,
+            Opcode::Load
+                | Opcode::Sload8
+                | Opcode::Uload8
+                | Opcode::Sload16
+                | Opcode::Uload16
+                | Opcode::Sload32
+                | Opcode::Uload32
+        )
+    };
+    // Reject gather/indirect addresses (depending on an in-body load) and
+    // non-unit-stride `imul(idx, C)` scaling (`C != 1 && C != elem_bytes`).
+    let addr_ok = |root: Value, elem_bytes: i64| -> bool {
+        let mut stack = vec![(root, 0u8)];
+        while let Some((mut v, depth)) = stack.pop() {
+            if depth >= 6 {
+                return true;
+            }
+            v = func.dfg.resolve_aliases(v);
+            let Some(i) = func.dfg.value_def(v).inst() else {
+                // Reject interior block params used as load/store addresses
+                // (e.g. `ptr::swap` loops before `clifpeep` forwards params).
+                if let ValueDef::Param(pb, _) = func.dfg.value_def(v)
+                    && pb != header
+                    && body.contains(&pb)
+                {
+                    return false;
+                }
+                continue;
+            };
+            if !in_body_inst(i) {
+                continue;
+            }
+            let d = func.dfg.insts[i];
+            let op = d.opcode();
+            if is_load_op(op) {
+                return false;
+            }
+            match d {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, .. } => continue,
+                InstructionData::Binary {
+                    opcode: Opcode::Iadd | Opcode::Isub,
+                    args: [a, b],
+                } => {
+                    stack.push((a, depth + 1));
+                    stack.push((b, depth + 1));
+                }
+                InstructionData::Binary {
+                    opcode: Opcode::Imul,
+                    args: [a, b],
+                } => {
+                    if let Some(k) = iconst(func, b)
+                        && (k == 1 || k == elem_bytes)
+                    {
+                        stack.push((a, depth + 1));
+                    } else if let Some(k) = iconst(func, a)
+                        && (k == 1 || k == elem_bytes)
+                    {
+                        stack.push((b, depth + 1));
+                    } else {
+                        return false;
+                    }
+                }
+                InstructionData::Binary {
+                    opcode: Opcode::Ishl,
+                    args: [a, b],
+                } => {
+                    match iconst(func, b) {
+                        Some(sh) if (0..=3).contains(&sh) && (1i64 << sh) == elem_bytes => {
+                            stack.push((a, depth + 1));
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    };
     let mut mem = false;
+    let mut stores = 0usize;
     for &b in body {
         for i in func.layout.block_insts(b) {
             let d = func.dfg.insts[i];
@@ -5877,23 +5990,48 @@ pub fn may_vectorize(func: &Function, body: &FxHashSet<Block>) -> bool {
                         | Opcode::AtomicStore
                         | Opcode::Fence
                         | Opcode::Trap
+                        | Opcode::Fdiv
+                        | Opcode::Sqrt
+                        | Opcode::Sdiv
+                        | Opcode::Udiv
+                        | Opcode::Srem
+                        | Opcode::Urem
                 )
+            {
+                return false;
+            }
+            if func
+                .dfg
+                .inst_results(i)
+                .iter()
+                .any(|&r| func.dfg.value_type(r).bits() == 128)
+                || func
+                    .dfg
+                    .inst_args(i)
+                    .iter()
+                    .any(|&a| func.dfg.value_type(a).bits() == 128)
             {
                 return false;
             }
             if d.memflags().is_some() && !loadfwd::notrap(func, i) {
                 return false;
             }
-            if matches!(op, Opcode::Load | Opcode::Sload8 | Opcode::Uload8 | Opcode::Sload16 | Opcode::Uload16 | Opcode::Sload32 | Opcode::Uload32)
-            {
+            if is_load_op(op) {
                 let ty = func.dfg.value_type(func.dfg.first_result(i));
                 if ty.is_vector() || ty.bits() > 64 {
                     return false;
                 }
-                if !is_stack_ptr(func.dfg.inst_args(i)[0]) {
+                let ptr = func.dfg.inst_args(i)[0];
+                if !is_stack_ptr(ptr) {
+                    if !addr_ok(ptr, ty.bytes() as i64) {
+                        return false;
+                    }
                     mem = true;
                 }
-            } else if matches!(op, Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32) {
+            } else if matches!(
+                op,
+                Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32
+            ) {
                 let args = func.dfg.inst_args(i);
                 let ty = func.dfg.value_type(args[0]);
                 if ty.is_vector() || ty.bits() > 64 {
@@ -5902,9 +6040,16 @@ pub fn may_vectorize(func: &Function, body: &FxHashSet<Block>) -> bool {
                 if is_stack_ptr(args[1]) {
                     return false;
                 }
+                if !addr_ok(args[1], ty.bytes() as i64) {
+                    return false;
+                }
+                stores += 1;
                 mem = true;
             }
         }
+    }
+    if stores > 0 && exits > 1 {
+        return false;
     }
     mem
 }

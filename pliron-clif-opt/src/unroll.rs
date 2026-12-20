@@ -255,7 +255,7 @@ fn run_round(
             }
             if let Some(vp) = probe {
                 let exact = crate::loopvec::wants_loop(func, cfg, dt, h, vp);
-                let defer = !exact && vp.defer_pre_egraph && crate::loopvec::may_vectorize(func, &body);
+                let defer = !exact && vp.defer_pre_egraph && crate::loopvec::may_vectorize(func, dt, h, &body);
                 if exact || defer {
                     if pliron_cfg::tracing_on()
                         && tracing::enabled!(target: "pliron::unroll", tracing::Level::DEBUG)
