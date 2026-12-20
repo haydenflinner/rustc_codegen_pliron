@@ -239,6 +239,15 @@ fn capped_use_save(
 /// the crate-size corpus: winnow/toml combinators sit at 70-116 ops/call,
 /// while hashbrown's `rehash_in_place` is 276 and miniz's `transfer` 349.
 const COMBINATOR_OPS_PER_CALL: usize = 160;
+/// Under `PLIRON_INLINE_LOOPCOMB=1`, dense warm-call dispatchers with at least
+/// this many warm calls are shaped down to the combinator hint band even when
+/// called inside a loop (e.g. `num-bigint` `Mul::mul`: 21 warm calls / 965 ops,
+/// `MulAssign`: 14 warm calls / 582 ops inside `BigUint::pow`).
+const LOOP_COMBINATOR_WARM: usize = 12;
+
+fn loop_comb_on() -> bool {
+    crate::env_is("PLIRON_INLINE_LOOPCOMB", "1")
+}
 
 /// The threshold multiplier a `#[inline]` callee earns at one site under
 /// `PLIRON_INLINE_SHAPE`. rustc's hint means "small or hot leaf": keep the
@@ -247,11 +256,12 @@ const COMBINATOR_OPS_PER_CALL: usize = 160;
 /// shape — or a dense wide warm-call DAG at a plain non-loop site gets
 /// LLVM's much smaller hint band instead. `hint` remains the explicit
 /// ceiling, so `PLIRON_INLINE_HINT=2` still means no callee gets more than 2x.
-fn combinator_shape_parts(
+fn combinator_shape_parts_with(
     nwarm: usize,
     nwarm_ops: usize,
     eh: bool,
     in_loop: bool,
+    loopcomb: bool,
 ) -> bool {
     // Dense warm-call traffic is the parser/combinator shape: the body mostly
     // forwards parser state between calls, so inlining one level only exposes
@@ -260,7 +270,18 @@ fn combinator_shape_parts(
     // their hint leaves the loop body out of line and grows leaf-heavy crates.
     let dense_calls =
         nwarm > 0 && nwarm_ops < nwarm.saturating_mul(COMBINATOR_OPS_PER_CALL);
-    !in_loop && dense_calls && (eh || nwarm >= 6)
+    dense_calls
+        && ((!in_loop && (eh || nwarm >= 6))
+            || (in_loop && loopcomb && nwarm >= LOOP_COMBINATOR_WARM))
+}
+
+fn combinator_shape_parts(
+    nwarm: usize,
+    nwarm_ops: usize,
+    eh: bool,
+    in_loop: bool,
+) -> bool {
+    combinator_shape_parts_with(nwarm, nwarm_ops, eh, in_loop, loop_comb_on())
 }
 
 fn shaped_hint_parts(
@@ -5904,5 +5925,20 @@ mod coldkeep_tests {
             capped_use_save([1, 2].into_iter(), MEM_USE, MEM_USE_ARG_CAP, usize::MAX),
             3 * MEM_USE
         );
+    }
+
+    #[test]
+    fn loop_combinator_predicate() {
+        use super::combinator_shape_parts_with;
+        // Off by default preserves existing in-loop exemption.
+        assert!(!combinator_shape_parts_with(21, 965, false, true, false));
+        assert!(!combinator_shape_parts_with(14, 582, false, true, false));
+        // Enabled: catches num-bigint Mul::mul (21/965) and MulAssign (14/582)
+        // inside loops, while leaving smaller loop helpers (<12 warm) and
+        // sparse compute loops (>=160 ops/call) untouched.
+        assert!(combinator_shape_parts_with(21, 965, false, true, true));
+        assert!(combinator_shape_parts_with(14, 582, false, true, true));
+        assert!(!combinator_shape_parts_with(6, 600, true, true, true));
+        assert!(!combinator_shape_parts_with(12, 12 * 200, false, true, true));
     }
 }
