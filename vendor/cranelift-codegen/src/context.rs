@@ -8753,8 +8753,9 @@ impl Context {
         if self.func.dfg.values().all(ok) {
             return true;
         }
-        // PLIRON (`PLIRON_EGSAFE_LIVE`, default on for an x86-64 build since
-        // 2026-12-14, `=0` off, `=1` on anywhere): the value table keeps the
+        // PLIRON (`PLIRON_EGSAFE_LIVE`, default on for x86-64 since
+        // 2026-12-14 and AArch64 since 2026-12-20, `=0` off, `=1` on
+        // anywhere): the value table keeps the
         // results of instructions that left the layout. A function whose
         // `i128` multiply `wide128` split into word halves still has the old
         // `i128` values there, failed the test above, and went without any
@@ -8763,7 +8764,7 @@ impl Context {
         // constants no GVN had seen). The egraph visits block parameters and
         // the instructions of the layout only, so only those count.
         static LIVE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        if !crate::pliron_x64_knob(&LIVE, "PLIRON_EGSAFE_LIVE") {
+        if !crate::pliron_native_knob(&LIVE, "PLIRON_EGSAFE_LIVE") {
             return false;
         }
         self.func.layout.blocks().all(|b| {

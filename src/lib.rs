@@ -251,9 +251,12 @@ pub(crate) fn build_isa(sess: &Session, tail_calls: bool) -> Arc<dyn TargetIsa> 
             rustc_target::spec::TlsModel::InitialExec | rustc_target::spec::TlsModel::LocalExec
         )
         && pass_enabled("PLIRON_TLS_IE");
-    // Vendored knobs measured on x86-64 only are on by default there.
+    // Vendored knobs measured on x86-64 (or native x86-64/AArch64) only.
     cranelift_codegen::pliron_set_x64_target(
         sess.target.arch == rustc_target::spec::Arch::X86_64,
+    );
+    cranelift_codegen::pliron_set_aarch64_target(
+        sess.target.arch == rustc_target::spec::Arch::AArch64,
     );
     crate::lower::RET_NOEXT.store(
         sess.target.arch == rustc_target::spec::Arch::X86_64 && pass_enabled("PLIRON_RET_NOEXT"),

@@ -108,17 +108,27 @@ pub fn pliron_thread_vector_ret() -> bool {
 static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// PLIRON: whether the build targets AArch64 (`pliron_set_aarch64_target`).
+static PLIRON_AARCH64_TARGET: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// PLIRON: the backend says once, before it compiles anything, whether the
 /// build targets x86-64. Knobs that were measured there only
-/// (`PLIRON_EGSAFE_LIVE`, `PLIRON_MASKZX`, `PLIRON_X64_MULHILO`,
+/// (`PLIRON_MASKZX`, `PLIRON_X64_MULHILO`,
 /// `PLIRON_EH_FREQ`, `PLIRON_X64_ADDRPARAM`, `PLIRON_NULLSEL`,
 /// `PLIRON_SW_SRET`) are on by
-/// default for such a build and opt-in for any other, although the first two
-/// also change aarch64 and wasm code: the gate records where they were
+/// default for such a build and opt-in for any other, although `PLIRON_MASKZX`
+/// also changes aarch64 and wasm code: the gate records where they were
 /// measured, not where they apply. Not derived from the ISA a pass happens
 /// to hold: a wasm build keeps a host ISA for bookkeeping.
 pub fn pliron_set_x64_target(on: bool) {
     PLIRON_X64_TARGET.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// PLIRON: the backend says once, before it compiles anything, whether the
+/// build targets AArch64 (see `pliron_set_x64_target`).
+pub fn pliron_set_aarch64_target(on: bool) {
+    PLIRON_AARCH64_TARGET.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// PLIRON: whether the build targets x86-64 (`pliron_set_x64_target`), for
@@ -138,6 +148,20 @@ pub(crate) fn pliron_x64_knob(env: &std::sync::OnceLock<Option<bool>>, var: &str
         _ => None,
     })
     .unwrap_or_else(|| PLIRON_X64_TARGET.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// PLIRON: a knob that is on by default for native x86-64 and AArch64 builds
+/// (leaving wasm opt-in): `VAR=0` off, `VAR=1` on, on any target.
+pub(crate) fn pliron_native_knob(env: &std::sync::OnceLock<Option<bool>>, var: &str) -> bool {
+    env.get_or_init(|| match std::env::var(var).as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+    .unwrap_or_else(|| {
+        PLIRON_X64_TARGET.load(core::sync::atomic::Ordering::Relaxed)
+            || PLIRON_AARCH64_TARGET.load(core::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 /// PLIRON: name the function this thread compiles next (debug output).

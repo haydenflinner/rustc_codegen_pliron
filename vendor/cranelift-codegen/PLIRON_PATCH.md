@@ -4403,8 +4403,9 @@ entries and is not in this bug class.
     with it).
 
 178. `egraph_safe` counts only what the layout holds (`PLIRON_EGSAFE_LIVE`,
-    2026-12-14, default on for an x86-64 build, `=0` off, `=1` on for any
-    target; `src/context.rs`, `src/lib.rs` `pliron_set_x64_target`). The test that keeps functions with
+    2026-12-14, default on for x86-64 builds; extended to AArch64 on
+    2026-12-20 via `pliron_set_aarch64_target` / `pliron_native_knob`, `=0`
+    off, `=1` on for any target; `src/context.rs`, `src/lib.rs`). The test that keeps functions with
     a value wider than 64 bits away from the egraph (#19: the ISLE prelude's
     masks are `u64`) walked the whole value table, which keeps the results of
     instructions that have left the layout. A function whose `i128` multiply
