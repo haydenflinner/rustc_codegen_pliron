@@ -1022,6 +1022,10 @@ pub const DEFAULT_ON: &[&str] = &[
     // html -0.119%).
     "PLIRON_WIDE128_VARSHIFT",
     "PLIRON_WIDE128_MULUNLOCK",
+    // Split sub-64-bit `uextend.i128` (i8/i16/i32) into `iconcat (uextend.i64 x), 0`:
+    // foldhash's `write_u32` on `NodeIndex(u32)` collapsed from 23 -> 4 x64 insns
+    // (petgraph_alloc -4.45% insns, -4.32% cycles; 13,536-fn corpus clean).
+    "PLIRON_WIDE128_NARROW",
     // Dead-default switches dispatch on the raw tag; tables keep the
     // `unreachable` default and drop their bounds clamp (vendored
     // Cranelift reads PLIRON_SWITCH_KEEPDEAD itself, `!= "0"`).
