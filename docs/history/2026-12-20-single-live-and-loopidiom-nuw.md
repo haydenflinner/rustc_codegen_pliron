@@ -82,3 +82,62 @@ Also spot-checked `g640 + slive` on the earlier native crates: `kernels −1,648
 - `loopvec` did not fire on the un-unrolled loop yet (empty `pliron::loopvec` trace), though `loopvec.rs:5843` already recognizes `to_ascii_lowercase`'s `is_ascii_uppercase() as u8 * 32` idiom.
 - `slp.rs` does **not** handle horizontal `band` reductions (only elementwise store packs and narrowing load packs); reverse-engineering 16 flattened `load.i8` + ASCII-fold + `icmp eq` + 15-way `band` trees post-hoc would be fragile and expensive.
 - **Recommended path:** unroll restraint for fixed-trip byte-streaming loops (preserving the inner `0..16` loop past `unroll`), paired with `loopvec` `band`-all-equal reduction support for `i8x16`.
+
+---
+
+## 5. `inline.rs` run-start snapshot audit
+
+- **`single` (`inline.rs:1880`):** **the** snapshot that allowed an unbounded optimization bypass (`free`) when the live call graph gained callers (`callers >= 2`). Fixed by `PLIRON_INLINE_SINGLE_LIVE`.
+- **`adj.taken` (`inline.rs:1273`):** safe/conservative as a run-start snapshot — inlining cannot introduce a new address-taken function (it can only make existing address-taking dead).
+- **`self_rec` (`inline.rs:2227`) & `scc` (`inline.rs:2237`):** also static run-start snapshots. Inlining `B` into `A` inside a mutual cycle can collapse `A -> B -> A` into a direct self-loop `A -> A` without updating `self_rec`; `scc` still contains both `A` and `B`, and `on_chain` blocks immediate re-inlining along the same chain, so the exposure is limited compared to `single`.
+
+---
+
+## 6. Flip evaluation (`appbench-ext`, `heldout`, `big-vps` corpus)
+
+### `appbench-ext` (5/5 apps, macOS, 5 rounds, all checksums `OK`)
+
+| Config | Geomean wall | Geomean ins | Geomean cyc | Notable |
+|---|---:|---:|---:|---|
+| `def` | 1.059× | 1.111× | 1.056× | `petgraph_alloc` cyc 1.142× |
+| `SINGLE_LIVE=1` | 1.065× | 1.112× | **1.049×** | `petgraph_alloc` cyc **1.096×** |
+| `LOOPIDIOM_NUW=1` | 1.064× | 1.111× | 1.058× | exact same `ins` on all 5/5 workloads |
+| **Both** | **1.057×** | **1.110×** | **1.052×** | `bigint_modpow` `1.062×` ins / `1.007×` cyc |
+
+### `heldout` (8/8 apps, macOS, 15 rounds, ratios vs `pliron`)
+
+| App | `SINGLE_LIVE` id | `SINGLE_LIVE` (ms / ins / cyc) | `LOOPIDIOM_NUW` id | `LOOPIDIOM_NUW` (ms / ins / cyc) |
+|---|---|---|---|---|
+| `blake3-scalar` | IDENT | 0.999 / 1.001 / 0.999 | IDENT | 1.001 / 1.000 / 0.988 |
+| `blind-sig` | IDENT | 0.998 / 1.001 / 0.999 | DIFF | 0.998 / 1.003 / 1.004 |
+| `pulldown-cmark` | IDENT | 0.999 / 1.000 / 1.008 | IDENT | 1.001 / 1.001 / 1.005 |
+| `regex` | DIFF | 0.999 / 1.000 / 0.993 | DIFF | 1.003 / 1.001 / 0.991 |
+| `rust-compression` | IDENT | 1.012 / 1.001 / 1.007 | DIFF | **0.987 / 1.000 / 0.989** |
+| `rust-html-rewriter` | DIFF (`−6,016 B` text) | 1.013 / 1.012 / 1.010 | **IDENT** | 1.008 / 1.005 / 1.001 |
+| `rust-json` | DIFF | 1.006 / 1.001 / 1.004 | IDENT | 0.998 / 1.000 / 1.005 |
+| `rust-protobuf` | IDENT | 1.019 / 1.001 / 1.006 | IDENT | 0.998 / 1.000 / 0.998 |
+
+Note on `rust-html-rewriter`: `SINGLE_LIVE` only changed 7 symbols (`servo_arc::from_header_and_iter_alloc` `7,040 → 0 B`, `from_header_and_iter` `0 → 976 B`, `SelectorBuilder::build` `+48 B`, and 4 `±16 B` changes; `−6,016 B` total `.text`). On standalone `default.input` (5 runs each), `pliron` ran `15.60M–15.69M` (median `15.63M`), `slive` ran `15.70M–15.76M` (median `15.71M`), and **byte-identical** `nuw` ran `15.69M–15.87M` (median `15.73M`, `+0.62%`), confirming the `+0.5–1.2%` instruction drift on `rust-html-rewriter` is run-to-run noise.
+
+### `big-vps` x64 `PLIRON_VERIFY=full` corpus replay (`PLIRON_LOOPIDIOM_NUW=1`)
+
+- `corpus/smoke`: `4,329 fns` in `48.05s` — `3,949 ok`, `380 inconclusive`, **`0` fail**
+- `corpus/std`: `310 fns` in `2.38s` — `265 ok`, `45 inconclusive`, **`0` fail**
+
+### `DEFAULT_ON` flips
+
+- `PLIRON_INLINE_SINGLE_LIVE`: flipped on in `pliron-cfg/src/lib.rs` (separate commit).
+- `PLIRON_LOOPIDIOM_NUW`: flipped on in `pliron-cfg/src/lib.rs` (separate commit).
+
+---
+
+## 7. `loopvec` remarks & `band(acc, 1)` design note (Item 3 follow-up)
+
+Checked `pliron-clif-opt/src/loopvec.rs` (`why!` macro at line 52 → `pliron_cfg::remark!("loopvec", ...)`):
+- Running `PLIRON_UNROLL=0 PLIRON_REMARKS=...` on `eq_ci` yields:
+  - `loopvec eq_ci loop non-linear param block68`
+  - `loopvec eq_ci loop non-linear param block56`
+  - `loopvec eq_ci loop no counting exit block9`
+  - `loopvec eq_ci loop gather loop loop1`
+- `loopvec.rs` **already** supports `Opcode::Band` in `Reduc` (lines 122, 4387) and `to_ascii_lowercase` (`line 5843`). It only bailed at `loopvec.rs:1575` (`non-linear param`, `extra use` at line 1525) because `eq_ignore_ascii_case_chunks::<16>` inserts `v188 = band.i8 v338, 1` between the accumulator `v338` and `v189 = band v188, eq`.
+- Clean next build: teach `loopvec`'s `Reduc` matcher to see through `band(acc, 1)` for `Opcode::Band` (when `acc` is `{0, 1}`-masked), then let `unroll` query whether `loopvec` can handle a candidate loop before flattening it.
