@@ -2705,10 +2705,181 @@ fn run_inner(
     if !pliron_cfg::env_is("PLIRON_SLP_BPVEC", "0") {
         changed += vectorize_i32x4_blockparam_gathers(func);
     }
+    if pliron_cfg::env_is("PLIRON_SLP_PAIR_INV", "1") {
+        changed += pair_inv_stores(func);
+    }
     if changed > 0 {
         crate::jumpthread::remove_dead_insts(func, false);
     }
     changed
+}
+
+/// Pack repeated adjacent pairs of `notrap` 8-byte scalar stores (`f64`/`i64`)
+/// whose values are both defined outside the block into 128-bit vector stores
+/// sharing one `splat` (+ `insertlane` when the lanes differ), default-off
+/// (`PLIRON_SLP_PAIR_INV=1`). Targets `SpecFromElem::from_elem` for
+/// `Complex<f64>` (`16` scalar `movsd`s -> `1` `unpcklpd` + `8` `movupd`s).
+fn pair_inv_stores(func: &mut Function) -> usize {
+    use cranelift_codegen::ir::{types, Endianness};
+
+    let def_outside = |func: &Function, b: Block, v: Value| -> bool {
+        match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
+            ValueDef::Result(di, _) => func.layout.inst_block(di) != Some(b),
+            ValueDef::Param(pb, _) => pb != b,
+            _ => false,
+        }
+    };
+
+    struct Pair {
+        s0: Inst,
+        s1: Inst,
+        base: Value,
+        off: i32,
+        flags: cranelift_codegen::ir::MemFlagsData,
+    }
+
+    let mut total = 0usize;
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    for b in blocks {
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        let mut groups: FxHashMap<(Type, Value, Value), Vec<Pair>> = FxHashMap::default();
+        let mut idx = 0usize;
+        while idx < insts.len() {
+            let s0 = insts[idx];
+            let InstructionData::Store {
+                opcode: Opcode::Store,
+                args: args0,
+                flags: f0,
+                offset: imm0,
+            } = func.dfg.insts[s0]
+            else {
+                idx += 1;
+                continue;
+            };
+            let fd0 = func.dfg.mem_flags[f0];
+            if !fd0.notrap() || fd0.explicit_endianness() == Some(Endianness::Big) {
+                idx += 1;
+                continue;
+            }
+            let v0 = func.dfg.resolve_aliases(args0[0]);
+            let ty = func.dfg.value_type(v0);
+            if ty != types::F64 && ty != types::I64 {
+                idx += 1;
+                continue;
+            }
+            if !def_outside(func, b, v0) {
+                idx += 1;
+                continue;
+            }
+            // Scan forward to the next memory/side-effect/control instruction.
+            let mut j = idx + 1;
+            let mut s1_opt = None;
+            while j < insts.len() {
+                let cand = insts[j];
+                let op = func.dfg.insts[cand].opcode();
+                if op == Opcode::Store {
+                    s1_opt = Some((j, cand));
+                    break;
+                }
+                if op.can_load()
+                    || op.can_store()
+                    || op.is_call()
+                    || op.other_side_effects()
+                    || op.can_trap()
+                    || op.is_branch()
+                    || op.is_terminator()
+                {
+                    break;
+                }
+                j += 1;
+            }
+            let Some((j, s1)) = s1_opt else {
+                idx += 1;
+                continue;
+            };
+            let InstructionData::Store {
+                opcode: Opcode::Store,
+                args: args1,
+                flags: f1,
+                offset: imm1,
+            } = func.dfg.insts[s1]
+            else {
+                idx += 1;
+                continue;
+            };
+            let fd1 = func.dfg.mem_flags[f1];
+            if !fd1.notrap()
+                || fd1.explicit_endianness() == Some(Endianness::Big)
+                || fd1.explicit_endianness() != fd0.explicit_endianness()
+            {
+                idx = j;
+                continue;
+            }
+            let v1 = func.dfg.resolve_aliases(args1[0]);
+            if func.dfg.value_type(v1) != ty || !def_outside(func, b, v1) {
+                idx = j;
+                continue;
+            }
+            let (base0, boff0) = base_off(func, args0[1]);
+            let (base1, boff1) = base_off(func, args1[1]);
+            let off0 = boff0 + i64::from(i32::from(imm0));
+            let off1 = boff1 + i64::from(i32::from(imm1));
+            let (lo, hi, v_lo, v_hi, base, off) = if base0 == base1 && off1 == off0.wrapping_add(8) {
+                let Ok(off32) = i32::try_from(off0) else {
+                    idx = j;
+                    continue;
+                };
+                (s0, s1, v0, v1, base0, off32)
+            } else if base0 == base1 && off0 == off1.wrapping_add(8) {
+                let Ok(off32) = i32::try_from(off1) else {
+                    idx = j;
+                    continue;
+                };
+                (s0, s1, v1, v0, base0, off32)
+            } else {
+                idx = j;
+                continue;
+            };
+            let _ = (lo, hi);
+            let flags = fd0.with_aligned(false);
+            groups
+                .entry((ty, v_lo, v_hi))
+                .or_default()
+                .push(Pair { s0, s1, base, off, flags });
+            idx = j + 1;
+        }
+        for ((ty, v_lo, v_hi), pairs) in groups {
+            // Two distinct lanes require a `splat + insertlane` setup (2 ops),
+            // so `>= 3` pairs guarantees strictly fewer ops even without LICM.
+            if pairs.len() < 2 || (v_lo != v_hi && pairs.len() < 3) {
+                continue;
+            }
+            let vt = if ty == types::F64 {
+                types::F64X2
+            } else {
+                types::I64X2
+            };
+            // Insert the shared vector right before the first pair's second
+            // store; `v_lo` and `v_hi` are defined outside `b`.
+            let vec_v = {
+                let mut cur = FuncCursor::new(func).at_inst(pairs[0].s1);
+                let sv = cur.ins().splat(vt, v_lo);
+                if v_hi == v_lo {
+                    sv
+                } else {
+                    cur.ins().insertlane(sv, v_hi, 1)
+                }
+            };
+            for pr in pairs {
+                let mut cur = FuncCursor::new(func).at_inst(pr.s1);
+                cur.ins().store(pr.flags, vec_v, pr.base, pr.off);
+                func.layout.remove_inst(pr.s0);
+                func.layout.remove_inst(pr.s1);
+                total += 1;
+            }
+        }
+    }
+    total
 }
 
 /// Vectorize 4-lane `i32x4` `splat`+`insertlane` gathers of distinct `i32`
