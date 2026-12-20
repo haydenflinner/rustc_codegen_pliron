@@ -5053,3 +5053,15 @@ Accept 256-bit and 512-bit hex literals in `ConstantData::from_str`
   `const0 = 0x<64 hex digits>` / `vconst.f64x4 const0` in `avx1_fma_f64_ops`).
 Regression: `ir::constant::tests::parse_constant_data`,
 `cranelift_reader::parser::tests::parse_wide_vector_constants`.
+
+---
+
+`PLIRON_X64_FMADDSUB=1` (2026-12-20, opt-in default-off; `isa/x64/inst.isle`,
+`isa/x64/lower/isle.rs`, `isa/x64/lower.isle`):
+- Lowers `x86_vblendpd_imm` over `bitcast(fma(a, b, c))` and
+  `bitcast(fma(a, b, fneg(c)))` with imm `5` or `10` (under `has_avx && use_fma`)
+  to `vfmaddsub213pd` / `vfmsubadd213pd` (cranelift-assembler-x64-meta patch 10).
+- Cuts `vmovups; vfmadd213pd; vxorpd [rip]; vfmadd213pd; vblendpd` (5 insns)
+  down to 1 instruction across all three `rustfft` AVX `f64` kernels
+  (`fft_f64` 379.47M -> 337.33M insns, -11.1%).
+Regression: `pliron-clif-opt/tests/x64_fmaddsub.rs`.

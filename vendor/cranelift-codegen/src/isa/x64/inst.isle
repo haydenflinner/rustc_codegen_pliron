@@ -1879,6 +1879,8 @@
 (extern constructor pliron_x64_band_movzx pliron_x64_band_movzx)
 (decl pure pliron_x64_vecbuild4 () bool)
 (extern constructor pliron_x64_vecbuild4 pliron_x64_vecbuild4)
+(decl pure pliron_x64_fmaddsub () bool)
+(extern constructor pliron_x64_fmaddsub pliron_x64_fmaddsub)
 (decl pure partial pliron_band_movzx_mode (Type u64) ExtMode)
 (extern constructor pliron_band_movzx_mode pliron_band_movzx_mode)
 (decl pure partial pliron_band_i64_hi_u32 (u64) u32)

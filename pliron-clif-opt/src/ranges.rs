@@ -24,7 +24,7 @@
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
-use cranelift_codegen::ir::{Block, Function, InstructionData, Opcode, Type, Value, ValueDef, types};
+use cranelift_codegen::ir::{Block, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef, types};
 use std::rc::Rc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -153,6 +153,11 @@ pub struct Ranges {
     /// `at()` results per (value, block); unrolled runs re-ask the
     /// same question down the same dominator chain.
     at_memo: FxHashMap<(Value, Block), Range>,
+    /// `PLIRON_VRP_LATCH_RANGE=1`: inductive `[0, hi]` upper bounds for
+    /// multi-predecessor block params whose every incoming edge is either
+    /// an `iconst <= hi` or a `brif` arm proving `arg <= hi` (including
+    /// `arg == pv + 1 && arg != hi + 1`).
+    latch_bounds: FxHashMap<Value, Range>,
     /// rustc's load ranges and no-wrap flags ([`Ranges::with_facts`]).
     facts: crate::vfacts::VFacts,
 }
@@ -398,6 +403,11 @@ impl Ranges {
                 edge_facts_multi.insert(b, edges);
             }
         }
+        let latch_bounds = if pliron_cfg::env_is("PLIRON_VRP_LATCH_RANGE", "1") {
+            compute_latch_bounds(func, cfg)
+        } else {
+            FxHashMap::default()
+        };
         Ranges {
             memo: FxHashMap::default(),
             visiting: FxHashSet::default(),
@@ -407,6 +417,7 @@ impl Ranges {
             param_src,
             param_incoming,
             at_memo: FxHashMap::default(),
+            latch_bounds,
             facts: Default::default(),
         }
     }
@@ -564,8 +575,9 @@ impl Ranges {
                     // low bound is kept when the start is non-negative and
                     // the unsigned one when the step is small enough to
                     // reach the top first — neither is exact under
-                    // wrapping, so keep nothing but the obvious: none).
-                    _ => None,
+                    // wrapping, so keep nothing but the obvious: none),
+                    // unless `latch_bounds` proved an inductive `[0, hi]`.
+                    _ => self.latch_bounds.get(&v).copied(),
                 }
             }
             ValueDef::Result(i, ri) => {
@@ -1393,6 +1405,14 @@ impl Ranges {
                             self.binary(bits, op, a, b, kb)
                         }
                     }
+                    InstructionData::Binary {
+                        opcode: Opcode::Ishl,
+                        args: [x, y],
+                    } if pliron_cfg::env_is("PLIRON_VRP_LATCH_RANGE", "1") => {
+                        let a = self.at_d(func, dt, x, at, depth + 1);
+                        let b = self.at_d(func, dt, y, at, depth + 1);
+                        self.binary(bits, Opcode::Ishl, a, b, b.is_const())
+                    }
                     InstructionData::Unary {
                         opcode: Opcode::Uextend,
                         arg,
@@ -2088,6 +2108,170 @@ pub fn decide(cc: IntCC, a: &Range, b: &Range) -> Option<bool> {
 
 pub fn bits_of(ty: Type) -> Option<u32> {
     width(ty)
+}
+
+fn is_plus_one(func: &Function, arg: Value, pv: Value) -> bool {
+    let arg = func.dfg.resolve_aliases(arg);
+    let ValueDef::Result(i, 0) = func.dfg.value_def(arg) else {
+        return false;
+    };
+    match func.dfg.insts[i] {
+        InstructionData::Binary { opcode: Opcode::Iadd, args: [x, y] } => {
+            let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+            (x == pv && iconst(func, y) == Some(1)) || (y == pv && iconst(func, x) == Some(1))
+        }
+        _ => false,
+    }
+}
+
+fn brif_edge_ub(
+    func: &Function,
+    inst: Inst,
+    dst: Block,
+    arg: Value,
+    pv: Value,
+    bits: u32,
+) -> Option<u64> {
+    let InstructionData::Brif { arg: cond_v, blocks, .. } = func.dfg.insts[inst] else {
+        return None;
+    };
+    let d0 = blocks[0].block(&func.dfg.value_lists);
+    let d1 = blocks[1].block(&func.dfg.value_lists);
+    if d0 == d1 {
+        return None;
+    }
+    let arm = if d0 == dst {
+        true
+    } else if d1 == dst {
+        false
+    } else {
+        return None;
+    };
+    let ci = func.dfg.value_def(func.dfg.resolve_aliases(cond_v)).inst()?;
+    let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: [x, y] } = func.dfg.insts[ci]
+    else {
+        return None;
+    };
+    let cc = if arm { cond } else { cond.complement() };
+    let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+    let (cc, k) = if x == arg {
+        (cc, iconst(func, y)?)
+    } else if y == arg {
+        (cc.swap_args(), iconst(func, x)?)
+    } else {
+        return None;
+    };
+    let m = umask(bits);
+    let ku = (k as u64) & m;
+    let ks = sext(ku, bits);
+    let sm = smax(bits);
+    match cc {
+        IntCC::UnsignedLessThan if ku > 0 => Some(ku - 1),
+        IntCC::UnsignedLessThanOrEqual => Some(ku),
+        IntCC::NotEqual if ku > 0 && is_plus_one(func, arg, pv) => Some(ku - 1),
+        IntCC::SignedLessThan if ks > 0 && ks <= sm && is_plus_one(func, arg, pv) => {
+            Some((ks - 1) as u64)
+        }
+        IntCC::SignedLessThanOrEqual if ks >= 0 && ks < sm && is_plus_one(func, arg, pv) => {
+            Some(ks as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Inductive `[0, hi]` bounds for multi-pred block params whose every incoming
+/// edge passes either an `iconst <= hi` or a `brif`-guarded value proving
+/// `arg <= hi` (with `pv <= hi` as the induction hypothesis).
+fn compute_latch_bounds(func: &Function, cfg: &ControlFlowGraph) -> FxHashMap<Value, Range> {
+    let mut out = FxHashMap::default();
+    let entry = func.layout.entry_block();
+    for b in func.layout.blocks() {
+        if Some(b) == entry {
+            continue;
+        }
+        let params = func.dfg.block_params(b);
+        if params.is_empty() {
+            continue;
+        }
+        let preds: Vec<_> = cfg.pred_iter(b).collect();
+        if preds.len() < 2 || preds.len() > MAX_EDGE_PREDS {
+            continue;
+        }
+        // Gather each pred's BlockCall targeting `b`. Reject if any pred
+        // targets `b` via more than one branch arm (rare; keep simple) or
+        // via an exception edge.
+        let mut edges: Vec<(Block, Inst, Vec<Value>)> = Vec::with_capacity(preds.len());
+        let mut ok = true;
+        for p in preds {
+            let mut found = None;
+            for bc in func.dfg.insts[p.inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(&func.dfg.value_lists) == b {
+                    if found.is_some() {
+                        ok = false;
+                        break;
+                    }
+                    let mut vs = Vec::with_capacity(params.len());
+                    for ba in bc.args(&func.dfg.value_lists) {
+                        match ba {
+                            cranelift_codegen::ir::BlockArg::Value(v) => {
+                                vs.push(func.dfg.resolve_aliases(v));
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if vs.len() != params.len() {
+                        ok = false;
+                        break;
+                    }
+                    found = Some(vs);
+                }
+            }
+            if !ok {
+                break;
+            }
+            let Some(vs) = found else {
+                ok = false;
+                break;
+            };
+            edges.push((p.block, p.inst, vs));
+        }
+        if !ok {
+            continue;
+        }
+        for (idx, &pv) in params.iter().enumerate() {
+            let Some(bits) = width(func.dfg.value_type(pv)) else {
+                continue;
+            };
+            let m = umask(bits);
+            let mut hi: Option<u64> = None;
+            for (_, pinst, vs) in &edges {
+                if let Some(ub) = brif_edge_ub(func, *pinst, b, vs[idx], pv, bits) {
+                    hi = Some(hi.map_or(ub, |h| h.max(ub)));
+                }
+            }
+            let Some(hi) = hi else {
+                continue;
+            };
+            if hi >= m {
+                continue;
+            }
+            let all_ok = edges.iter().all(|(_, pinst, vs)| {
+                let arg = vs[idx];
+                if let Some(c) = iconst(func, arg) {
+                    ((c as u64) & m) <= hi
+                } else {
+                    brif_edge_ub(func, *pinst, b, arg, pv, bits).is_some_and(|ub| ub <= hi)
+                }
+            });
+            if all_ok {
+                out.insert(pv, Range::unsigned(bits, 0, hi));
+            }
+        }
+    }
+    out
 }
 
 pub const I8: Type = types::I8;

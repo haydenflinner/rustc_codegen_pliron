@@ -117,6 +117,9 @@ pub fn list() -> Vec<Inst> {
         inst("vsqrtpd", fmt("Z", [w(xmm1), r(xmm_m512)]), z(Full)._66()._0f().w1().op(0x51).r(), (_64b | compat) & avx512f),
         inst("vfmadd213pd", fmt("Y", [rw(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().w1().op(0xA8).r(), (_64b | compat) & fma),
         inst("vfmadd213pd", fmt("Z", [rw(xmm1), r(xmm2), r(xmm_m512)]), z(Full)._66()._0f38().w1().op(0xA8).r(), (_64b | compat) & avx512f),
+        // pliron: alternating sub/add and add/sub FMA (complex multiply).
+        inst("vfmaddsub213pd", fmt("Y", [rw(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().w1().op(0xA6).r(), (_64b | compat) & fma),
+        inst("vfmsubadd213pd", fmt("Y", [rw(xmm1), r(xmm2), r(xmm_m256)]), y()._66()._0f38().w1().op(0xA7).r(), (_64b | compat) & fma),
 
         // pliron: missing packed-single ops (min/max/sqrt) at 256/512.
         inst("vminps", fmt("Y", [w(xmm1), r(xmm2), r(xmm_m256)]), y()._0f().op(0x5D).r(), (_64b | compat) & avx),

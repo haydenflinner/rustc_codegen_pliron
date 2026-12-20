@@ -5740,6 +5740,20 @@ fn s_vrp(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_vrp_post_iv(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::vrp::run_with_opts(&mut p.clctx.func, an, p.vfacts, true);
+    if k > 0 {
+        crate::jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+        an.invalidate(&p.clctx.func);
+        if p.target.is_x64() || pliron_cfg::env_is("PLIRON_ADDRDIST", "1") {
+            let _ = crate::clifpeep::addrdist(&mut p.clctx.func, &p.target);
+            an.invalidate(&p.clctx.func);
+        }
+        p.dump("vrp_post_iv");
+    }
+    k
+}
+
 fn s_vrp_late(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::vrp::run_with_opts(&mut p.clctx.func, an, p.vfacts, true);
     if k > 0 {
@@ -7060,6 +7074,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `q`'s end test becomes `p`'s and folds. After the last GVN and
         // retest, which leave the shape. Opt-in: `PLIRON_IVMERGE=1`.
         step("ivmerge", "ivmerge", Gate::OptIn("PLIRON_IVMERGE"), s_ivmerge).needs(shape::LOOPS),
+        // `ivmerge` can collapse a two-param Range loop (`for i in 0..4`)
+        // into a single-param latch-bounded counter after the earlier `vrp`
+        // steps have already run. Fold checks unlocked by the latch bound.
+        step("vrp_post_iv", "vrp", Gate::OptIn("PLIRON_VRP_LATCH_RANGE"), s_vrp_post_iv)
+            .needs(shape::CONDBR),
         // A cursor that a rotated loop's top block only steps is stepped
         // on the edges instead, next to the load of the same pointer
         // (post-index), so the block carries one cursor. After every

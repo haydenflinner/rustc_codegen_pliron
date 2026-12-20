@@ -38,6 +38,65 @@ use crate::{address_taken, has_body};
 
 type Vals = SmallVec<[ir::Value; 2]>;
 
+/// True when `root` (a local over-aligned `AllocaOp` result) never escapes
+/// through anything that could observe or require `>16`-byte alignment:
+/// every transitive use through `GetElementPtrOp` / pointer `BitcastOp` /
+/// `AddrSpaceCastOp` is the address operand of a non-volatile `LoadOp` or
+/// `StoreOp`.
+fn alloca_safe_align16(ctx: &Context, st: &State, root: Value) -> bool {
+    let mut work = vec![root];
+    let mut seen = FxHashSet::default();
+    seen.insert(root);
+    let mut steps = 0usize;
+    while let Some(v) = work.pop() {
+        for u in v.uses(ctx) {
+            steps += 1;
+            if steps > 256 {
+                return false;
+            }
+            let uop = u.user_op();
+            let idx = u.find_index(ctx);
+            if Operation::is_op::<LoadOp>(uop, ctx) {
+                if idx != 0 || st.volatile.contains(uop) {
+                    return false;
+                }
+            } else if Operation::is_op::<StoreOp>(uop, ctx) {
+                if idx != 1 || st.volatile.contains(uop) {
+                    return false;
+                }
+            } else if Operation::is_op::<GetElementPtrOp>(uop, ctx)
+                || Operation::is_op::<BitcastOp>(uop, ctx)
+                || Operation::is_op::<AddrSpaceCastOp>(uop, ctx)
+            {
+                if idx != 0 || uop.deref(ctx).get_num_results() != 1 {
+                    return false;
+                }
+                let r = uop.deref(ctx).get_result(ctx, 0);
+                if !matches!(classify(ctx, r.get_type(ctx)), TyK::Ptr) {
+                    return false;
+                }
+                if seen.insert(r) {
+                    work.push(r);
+                }
+            } else if Operation::is_op::<CallIntrinsicOp>(uop, ctx)
+                && let Some(nm) = st.intrinsics.get(uop)
+                && match nm.as_str() {
+                    "llvm.lifetime.start" | "llvm.lifetime.end" => idx == 1,
+                    "llvm.memcpy" | "llvm.memmove" => idx == 0 || idx == 1,
+                    "llvm.memset" => idx == 0,
+                    _ => false,
+                }
+            {
+                // Lifetime hints and byte-oriented memory intrinsics never
+                // observe or require >16-byte alignment on x86-64.
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `State::region_frozen_op` restricted to one function, in CLIF values.
 /// Probes the function's own lowered values: the table is a dense column
 /// over every pliron value in the CGU, so walking it once per function was
@@ -8110,6 +8169,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
         } else if is!(AllocaOp) {
             let res = op.deref(ctx).get_result(ctx, 0);
             let (size, align) = self.st.allocas[res];
+            // `PLIRON_ALIGN16_LOCAL=1` (opt-in, x86-64 only): every vector
+            // load/store on x86-64 emits unaligned `vmovups`/`movdqu`, and
+            // `plain_mf` never sets `aligned`. A non-escaping local alloca
+            // with `align > 16` (e.g. `[__m256d; N]`) gains nothing from the
+            // `band(iadd(stack_addr, align-1), -align)` round-up in `slot`,
+            // which hides it from `slotprom`, `loadfwd`, and `dse`.
+            let align = if self.st.target.is_x64()
+                && align > 16
+                && pliron_cfg::env_is("PLIRON_ALIGN16_LOCAL", "1")
+                && alloca_safe_align16(ctx, self.st, res)
+            {
+                16
+            } else {
+                align
+            };
             // `-g`: tag a slot that holds variables with their decl group
             // (key = group + 1), so its frame offset can be found after
             // compilation. Over-aligned slots have no fixed frame offset.
@@ -8597,6 +8671,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
             if t == rt { x } else { s.bitcast_to(rt, x) }
         };
 
+        // Identity (check before `halfsel`, which would emit `vperm2i128 0x10`/`0x32`).
+        if (0..32).all(|k| mask[k] == k as u8) {
+            let t = self.b.func.dfg.value_type(a[0]);
+            return finish(self, t, a[0]);
+        }
+        if (0..32).all(|k| mask[k] == 32 + k as u8) {
+            let t = self.b.func.dfg.value_type(a[1]);
+            return finish(self, t, a[1]);
+        }
+
         // vperm2i128 (or AVX1 vperm2f128 via lower.isle): each output 16-byte
         // half is one complete 16-byte input half. Bits 0/1 select the low half
         // and bits 4/5 the high half.
@@ -8625,16 +8709,6 @@ impl<'a, 'b> FnLower<'a, 'b> {
             let imm = lo | (hi << 4);
             let r = self.b.ins().x86_vperm2i128(x, y, imm);
             return finish(self, clt::I64X4, r);
-        }
-
-        // Identity.
-        if (0..32).all(|k| mask[k] == k as u8) {
-            let t = self.b.func.dfg.value_type(a[0]);
-            return finish(self, t, a[0]);
-        }
-        if (0..32).all(|k| mask[k] == 32 + k as u8) {
-            let t = self.b.func.dfg.value_type(a[1]);
-            return finish(self, t, a[1]);
         }
 
         // AVX1 vblendpd: each 64-bit lane keeps its own position from a or b.

@@ -64,3 +64,8 @@ Submit upstream once proven, then drop this copy.
    `vorps`/`vxorps` Y, `vandpd`/`vandnpd`/`vorpd`/`vxorpd` Y, `vperm2f128` YI,
    `vshufpd` YI, and `vblendpd` YI. Feeds AVX1 `ymm` lowering for `f64x4`/`f32x8`
    and `PLIRON_AVX1_YMM=1` (cranelift-codegen patch 37).
+
+10. `src/instructions/wide.rs`: `vfmaddsub213pd` (`66 0F 38 A6 /r`, `W1`) and
+    `vfmsubadd213pd` (`66 0F 38 A7 /r`, `W1`) Y forms (gated on `fma`), feeding
+    opt-in `PLIRON_X64_FMADDSUB=1` for alternating `fma`/`fneg`/`fma`/`vblendpd`
+    complex multiplies.
