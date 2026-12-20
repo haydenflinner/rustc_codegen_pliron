@@ -8282,6 +8282,101 @@ pub fn bitcast_pairs(func: &mut Function) -> usize {
     n
 }
 
+/// `insertlane(... insertlane(base, extractlane(src, 0), 0) ..., extractlane(src, N-1), N-1)`
+/// with `src` and the result sharing the same vector type simplifies to `src`
+/// (`PLIRON_VREBUILD_ID=1`). Rust's `core::simd` mask-select lowerings on wasm
+/// and SSE2 rebuild the comparison mask lane by lane into `vconst 0` before
+/// feeding `bitselect`.
+pub fn vrebuild_id(func: &mut Function) -> usize {
+    let mut n = 0;
+    let mut pos = FuncCursor::new(func);
+    while pos.next_block().is_some() {
+        while let Some(inst) = pos.next_inst() {
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                args: [base, lane_v],
+                imm: lane,
+            } = pos.func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let res = pos.func.dfg.first_result(inst);
+            let vt = pos.func.dfg.value_type(res);
+            let lc = vt.lane_count();
+            if lc == 0 || lc > 64 {
+                continue;
+            }
+            let lane_v = pos.func.dfg.resolve_aliases(lane_v);
+            let Some(ex) = pos.func.dfg.value_def(lane_v).inst() else {
+                continue;
+            };
+            let InstructionData::BinaryImm8 {
+                opcode: Opcode::Extractlane,
+                arg: src,
+                imm: ex_lane,
+            } = pos.func.dfg.insts[ex]
+            else {
+                continue;
+            };
+            if ex_lane != lane {
+                continue;
+            }
+            let src = pos.func.dfg.resolve_aliases(src);
+            if pos.func.dfg.value_type(src) != vt {
+                continue;
+            }
+            let full_mask: u64 = if lc == 64 { u64::MAX } else { (1u64 << lc) - 1 };
+            let mut seen: u64 = 1u64 << lane;
+            let mut cur = pos.func.dfg.resolve_aliases(base);
+            let mut steps = 1u32;
+            while seen != full_mask && steps < lc {
+                let Some(ci) = pos.func.dfg.value_def(cur).inst() else {
+                    break;
+                };
+                let InstructionData::TernaryImm8 {
+                    opcode: Opcode::Insertlane,
+                    args: [next_base, lv],
+                    imm: l,
+                } = pos.func.dfg.insts[ci]
+                else {
+                    break;
+                };
+                if l >= lc as u8 {
+                    break;
+                }
+                if (seen & (1u64 << l)) == 0 {
+                    let lv = pos.func.dfg.resolve_aliases(lv);
+                    let Some(ei) = pos.func.dfg.value_def(lv).inst() else {
+                        break;
+                    };
+                    let InstructionData::BinaryImm8 {
+                        opcode: Opcode::Extractlane,
+                        arg: esrc,
+                        imm: el,
+                    } = pos.func.dfg.insts[ei]
+                    else {
+                        break;
+                    };
+                    if el != l || pos.func.dfg.resolve_aliases(esrc) != src {
+                        break;
+                    }
+                    seen |= 1u64 << l;
+                }
+                cur = pos.func.dfg.resolve_aliases(next_base);
+                steps += 1;
+            }
+            if seen != full_mask || !pliron_cfg::bisect("vrebuild_id") {
+                continue;
+            }
+            pos.func.dfg.clear_results(inst);
+            pos.remove_inst_and_step_back();
+            pos.func.dfg.change_to_alias(res, src);
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn run(func: &mut Function, x64: bool) -> usize {
     let mut n = 0;
     // Read the checked recurrences before `deflag` rewrites their
@@ -8289,6 +8384,9 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
     let nn_ivs = nonnegative_ivs(func);
     if pliron_cfg::env_is("PLIRON_BITCAST2", "1") {
         n += bitcast_pairs(func);
+    }
+    if pliron_cfg::env_is("PLIRON_VREBUILD_ID", "1") {
+        n += vrebuild_id(func);
     }
     if crate::pass_enabled("PLIRON_DEFLAG") {
         n += deflag(func);
