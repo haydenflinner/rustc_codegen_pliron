@@ -1155,7 +1155,7 @@ impl CodegenBackend for PlironCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        pliron::cols::set_compact(env_is("PLIRON_COLMAP_HASH", "1"));
+        pliron::cols::set_compact(pass_enabled("PLIRON_COLMAP_HASH"));
         if cgupool::enabled(tcx) {
             cgupool::begin(tcx);
         } else {

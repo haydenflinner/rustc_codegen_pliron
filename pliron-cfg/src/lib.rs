@@ -67,6 +67,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_VERIFY=full` corpus replay (x64): smoke 3,949 ok / 0 fail,
     // std 265 ok / 0 fail. Off switch: `PLIRON_LOOPVEC_BAND1=0`.
     "PLIRON_LOOPVEC_BAND1",
+    // 2026-12-20: `PLIRON_COLMAP_HASH`: back sparse `State` `ColMap`/`ColSet`
+    // tables with a power-of-2 open-addressed Fibonacci-hash `Vec<u64>` index
+    // (`hslots`, packing `(ord << 32) | (1 + pos)` so misses never chase
+    // `ents`), keeping `calls`/`intrinsics`/`invokes` dense and scanning
+    // `reps.keys()` in `stepcache.rs` instead of the CGU's `region_parent`.
+    // Eliminates 96.7-112.3 MB of sparse `idx` waste per `cgu-4` crate.
+    // `big-vps` x86-64 A/B (16/16 byte-identical rlibs `EQ`): `DECAY-0`
+    // `-10.3` to `-54.1 MiB` (`syn cgu-4` `451.4 -> 403.7M`, `ra cgu-16`
+    // `663.8 -> 609.7M`); `DEFAULT-ALLOC` `-20.4` to `-71.9 MiB` (`syn cgu-8`
+    // `754.5 -> 682.6M`, `ra cgu-8` `828.6 -> 765.2M`), `dCPU` avg `-1.4%`.
+    // macOS ARM64: `-16.2` to `-50.7 MiB`, `+0.05%` to `+0.24%` retired insns.
+    // Off switch: `PLIRON_COLMAP_HASH=0`.
+    "PLIRON_COLMAP_HASH",
     // 2026-12-20: `PLIRON_VRP_LATCH_RANGE`: compute inductive `[0, hi]` upper
     // bounds for multi-predecessor block params whose every incoming edge
     // passes either an `iconst <= hi` or a `brif` arm proving `arg <= hi`
