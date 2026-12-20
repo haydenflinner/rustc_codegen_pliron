@@ -85,3 +85,15 @@ Baseline: `a591bc62`, cold serial (`PLIRON_CGUPAR=0 PLIRON_PAR=0 PLIRON_STEPCACH
 
 *(Remaining CFG/DT rebuild sites outside this cut's scope — the bulk of the 588 `samply` CFG/DT/LA samples — are `proots::alias_map` via `loadfwd::param_src` (17 CFG), `clifpeep::WmCtx::new` (8 CFG + 18 DT), `taildup::run_opts` (15 CFG + 12 DT), `clifpeep::nonnegative_ivs` (12 CFG + 10 DT), `edgefwd::run` (12 DT), `stubhoist::run` (4 CFG + 11 DT), `slotmerge::entry_kills` (7 CFG + 7 DT), and `verify_if` / `egraph`.)*
 
+> [!IMPORTANT]
+> **Headline correctness catch (`edgespec::sweep_blocks`):** The edge-for-edge `restore_cd` check added in `f309cff7` caught a pre-existing stale-`Cd` bug in `pliron-clif-opt/src/edgespec.rs`: `sweep_blocks` called `cd.get(func)` (marking `cd` fresh) and then removed unreachable blocks without calling `cd.stale()`, leaving deleted predecessors (e.g. `block77` in `block78`'s pred list in `regex-automata`) inside `cd`. Fixing `if !dead.is_empty() { ... cd.stale(); }` eliminates that latent hazard across all `edgespec` callers.
+
+## 5. Honest Reassessment & Pivot
+
+Why did the initial `16.8%` `CFG/domtree/loops` bucket only yield **`-0.8%` to `-1.6%` of `*pipeline*`** (`-60 ms` / `-132 ms`)? First, the initial classifier substring `"flowgraph"` accidentally captured `DataFlowGraph::resolve_aliases` (`~5.3–5.7%` of `jumpthread`/`licm`). Second, of the `588` genuine `samply` CFG/DT/LA samples across all of compile, only `~130` lived in `jumpthread::Cd::get`, `fold_null_tests`, `ifconv`, and `split_niche_tests` — and `Cd` already reused backing CSR/domtree allocations via `compute()` in place, while many `Cd::get` rebuilds follow *genuine* edge mutations where recomputation is unavoidable. The remaining `~450` samples are fragmented across a dozen unrelated passes (`proots::alias_map`, `WmCtx::new`, `taildup`, `nonnegative_ivs`, `edgefwd`, `stubhoist`, `slotmerge::entry_kills`, `verify_if`, `egraph`). Cold-CMP constant-factor trimming is now at diminishing returns against a ~2× cold gap; pivoting to the PGO endgame (`pliron+PGO` vs `LLVM+PGO` on heldout).
+
+Deferred cold-CMP follow-ups for a future round:
+- Platform-dependent default CGU cap on x64 (where high caps had only `+7–47 MiB` RSS delta vs `+127–194 MB` on macOS).
+- Cold stepcache write serialization cost (`~+1.5 s` CPU on cold compiles).
+- The `licm3` `+16 B` / `+176 B` code-size regressions noted when `licm3` does fire.
+
