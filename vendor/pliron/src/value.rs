@@ -41,22 +41,49 @@ impl DefUseParticipant for Ptr<BasicBlock> {}
 /// PLIRON: sentinel for empty/terminated use-list links.
 pub(crate) const USE_NIL: u32 = u32::MAX;
 
-/// PLIRON: one node in a definition's intrusive use list. Nodes live in
-/// the Context-wide [`UseLinks`] arena and are referenced by index;
-/// `use_uid` encodes `(generation << 32) | slot_index` — the generation
-/// bumps on every slot reuse so a stale `Use` can never alias the new
-/// occupant.
+/// PLIRON: one node in a definition's intrusive use list (20 bytes, align 4).
+/// Nodes live in the Context-wide [`UseLinks`] arena and are referenced by
+/// index; `slot_gen` + the slot's array index reconstruct
+/// `use_uid = (slot_gen << 32) | slot_index`, and `user_op` is split into two
+/// `u32` halves to avoid 4 bytes of trailing padding.
 #[derive(Debug)]
 pub(crate) struct UseSlot {
-    /// The operation owning the operand/successor that is this use.
-    pub(crate) user_op: Ptr<Operation>,
-    /// Identity of this use, also stored in the operand. High 32 bits
-    /// are the slot generation, low 32 bits the slot index.
-    pub(crate) use_uid: u64,
+    /// Low 32 bits of the owning operation's `ArenaIndex::ffi()`.
+    user_op_lo: u32,
+    /// High 32 bits of the owning operation's `ArenaIndex::ffi()`.
+    user_op_hi: u32,
+    /// Slot reuse generation (bumped on every realloc from the free list).
+    slot_gen: u32,
     /// Previous use slot of the same definition, or [`USE_NIL`].
     pub(crate) prev: u32,
     /// Next use slot of the same definition, or [`USE_NIL`].
     pub(crate) next: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UseSlot>() == 20);
+
+impl UseSlot {
+    #[inline]
+    pub(crate) fn user_op(&self) -> Ptr<Operation> {
+        Ptr {
+            idx: crate::context::ArenaIndex::from_ffi(
+                ((self.user_op_hi as u64) << 32) | (self.user_op_lo as u64),
+            ),
+            _dummy: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_user_op(&mut self, op: Ptr<Operation>) {
+        let raw = op.idx.ffi();
+        self.user_op_lo = raw as u32;
+        self.user_op_hi = (raw >> 32) as u32;
+    }
+
+    #[inline]
+    pub(crate) fn use_uid(&self, idx: u32) -> u64 {
+        ((self.slot_gen as u64) << 32) | (idx as u64)
+    }
 }
 
 /// PLIRON: Context-wide arena of [`UseSlot`]s plus a free list. All
@@ -78,23 +105,24 @@ impl UseLinks {
     }
 
     /// Allocate a slot for `user_op`, returning its index.
-    /// Reused slots get a bumped generation in `use_uid`.
+    /// Reused slots get a bumped generation.
     fn alloc(&mut self, user_op: Ptr<Operation>) -> u32 {
         if self.free != USE_NIL {
             let idx = self.free;
             let slot = &mut self.arena[idx as usize];
             self.free = slot.next;
-            let generation = (slot.use_uid >> 32) + 1;
-            slot.use_uid = (generation << 32) | idx as u64;
-            slot.user_op = user_op;
+            slot.slot_gen = slot.slot_gen.wrapping_add(1);
+            slot.set_user_op(user_op);
             slot.prev = USE_NIL;
             slot.next = USE_NIL;
             idx
         } else {
             let idx = self.arena.len() as u32;
+            let raw = user_op.idx.ffi();
             self.arena.push(UseSlot {
-                user_op,
-                use_uid: (1u64 << 32) | idx as u64,
+                user_op_lo: raw as u32,
+                user_op_hi: (raw >> 32) as u32,
+                slot_gen: 1,
                 prev: USE_NIL,
                 next: USE_NIL,
             });
@@ -130,8 +158,8 @@ impl<'a, T: DefUseParticipant> Iterator for UseIter<'a, T> {
         }
         let slot = &self.links.arena[self.cur as usize];
         let r#use = Use {
-            user_op: slot.user_op,
-            use_uid: slot.use_uid,
+            user_op: slot.user_op(),
+            use_uid: slot.use_uid(self.cur),
             _dummy: PhantomData,
         };
         self.cur = slot.next;
@@ -182,7 +210,7 @@ impl<T: DefUseParticipant> DefNode<T> {
         let mut cur = self.head;
         while cur != USE_NIL {
             let slot = &links.arena[cur as usize];
-            if slot.user_op == r#use.user_op && slot.use_uid == r#use.use_uid {
+            if slot.user_op() == r#use.user_op && slot.use_uid(cur) == r#use.use_uid {
                 return true;
             }
             cur = slot.next;
@@ -211,7 +239,7 @@ impl<T: DefUseParticipant> DefNode<T> {
         user_op: Ptr<Operation>,
     ) -> (UseNode<T>, u64) {
         let idx = links.alloc(user_op);
-        let uid = links.arena[idx as usize].use_uid;
+        let uid = links.arena[idx as usize].use_uid(idx);
         links.arena[idx as usize].prev = self.tail;
         if self.tail != USE_NIL {
             links.arena[self.tail as usize].next = idx;
@@ -230,8 +258,8 @@ impl<T: DefUseParticipant> DefNode<T> {
     pub(crate) fn remove_use(&mut self, links: &mut UseLinks, r#use: &Use<T>) {
         let x = (r#use.use_uid & 0xffff_ffff) as u32;
         debug_assert!(
-            links.arena[x as usize].use_uid == r#use.use_uid
-                && links.arena[x as usize].user_op == r#use.user_op,
+            links.arena[x as usize].use_uid(x) == r#use.use_uid
+                && links.arena[x as usize].user_op() == r#use.user_op,
             "Def: attempt to remove a use that doesn't exist"
         );
         let t = self.tail;

@@ -44,18 +44,24 @@ pub(crate) mod private {
 /// compile time. The `container` link intentionally stays inside the
 /// node: `get_parent_*` accessors have no `Context` to reach this table.
 ///
-/// `tag` stores the node's raw `ArenaIndex` bits (`ffi()`) so a stale
+/// `tag_hi` stores the high 32 bits (version) of the node's raw `ArenaIndex`
+/// bits (`ffi()`) — the low 32 bits are the array index itself — so a stale
 /// entry left by a deallocated node (whose slot index was reused) reads
-/// as unlinked rather than handing out the old node's links. 0 is
-/// vacant — a real key's version low bit is always set.
+/// as unlinked rather than handing out the old node's links. `next`/`prev`
+/// store split `u32` halves of `ffi()` with `hi == 0` meaning `None` (a real
+/// key's version low bit is always set). 20 bytes exact (align 4).
 pub struct NodeLinks<T: private::LinkedList> {
-    tag: u64,
-    next: Option<Ptr<T>>,
-    prev: Option<Ptr<T>>,
+    tag_hi: u32,
+    next_lo: u32,
+    next_hi: u32,
+    prev_lo: u32,
+    prev_hi: u32,
+    _t: core::marker::PhantomData<T>,
 }
 
-// Manual impls: derives would impose `T: Clone/Copy/Default`, which the
-// node types don't satisfy.
+const _: () = assert!(core::mem::size_of::<NodeLinks<crate::operation::Operation>>() == 20);
+const _: () = assert!(core::mem::size_of::<NodeLinks<crate::basic_block::BasicBlock>>() == 20);
+
 impl<T: private::LinkedList> Clone for NodeLinks<T> {
     fn clone(&self) -> Self {
         *self
@@ -65,10 +71,55 @@ impl<T: private::LinkedList> Copy for NodeLinks<T> {}
 impl<T: private::LinkedList> Default for NodeLinks<T> {
     fn default() -> Self {
         Self {
-            tag: 0,
-            next: None,
-            prev: None,
+            tag_hi: 0,
+            next_lo: 0,
+            next_hi: 0,
+            prev_lo: 0,
+            prev_hi: 0,
+            _t: core::marker::PhantomData,
         }
+    }
+}
+
+#[inline]
+fn decode_ptr<T: private::LinkedList>(lo: u32, hi: u32) -> Option<Ptr<T>> {
+    if hi == 0 {
+        None
+    } else {
+        Some(Ptr {
+            idx: crate::context::ArenaIndex::from_ffi(((hi as u64) << 32) | (lo as u64)),
+            _dummy: core::marker::PhantomData,
+        })
+    }
+}
+
+#[inline]
+fn encode_ptr<T: private::LinkedList>(p: Option<Ptr<T>>) -> (u32, u32) {
+    match p {
+        Some(p) => {
+            let raw = p.idx.ffi();
+            (raw as u32, (raw >> 32) as u32)
+        }
+        None => (0, 0),
+    }
+}
+
+impl<T: private::LinkedList> NodeLinks<T> {
+    #[inline]
+    fn next(self) -> Option<Ptr<T>> {
+        decode_ptr(self.next_lo, self.next_hi)
+    }
+    #[inline]
+    fn set_next(&mut self, p: Option<Ptr<T>>) {
+        (self.next_lo, self.next_hi) = encode_ptr(p);
+    }
+    #[inline]
+    fn prev(self) -> Option<Ptr<T>> {
+        decode_ptr(self.prev_lo, self.prev_hi)
+    }
+    #[inline]
+    fn set_prev(&mut self, p: Option<Ptr<T>>) {
+        (self.prev_lo, self.prev_hi) = encode_ptr(p);
     }
 }
 
@@ -85,10 +136,11 @@ impl<T: private::LinkedList> NodeLinks<T> {
     /// or belongs to a previous occupant of the slot (tag mismatch).
     #[inline]
     fn get(ctx: &Context, ptr: Ptr<T>) -> Self {
+        let hi = (ptr.idx.ffi() >> 32) as u32;
         T::links_store(ctx)
             .borrow()
             .get(links_index(ptr))
-            .filter(|links| links.tag == ptr.idx.ffi())
+            .filter(|links| links.tag_hi == hi)
             .copied()
             .unwrap_or_default()
     }
@@ -110,9 +162,10 @@ fn update_links<T: private::LinkedList>(
     // default, or a one-field update (`prev` only) would inherit the
     // other field. Ops freed while still linked — a block erased whole,
     // its ops deallocated in place — leave exactly such entries.
-    if links.tag != ptr.idx.ffi() {
+    let hi = (ptr.idx.ffi() >> 32) as u32;
+    if links.tag_hi != hi {
         *links = NodeLinks::default();
-        links.tag = ptr.idx.ffi();
+        links.tag_hi = hi;
     }
     f(links);
 }
@@ -227,21 +280,21 @@ where
     /// per-kind [NodeLinks] table — no node deref on the walk.
     #[inline]
     pub fn get_next(&self, ctx: &Context) -> Option<Ptr<T>> {
-        NodeLinks::get(ctx, *self).next
+        NodeLinks::get(ctx, *self).next()
     }
 
     /// The node before self in its linked list.
     #[inline]
     pub fn get_prev(&self, ctx: &Context) -> Option<Ptr<T>> {
-        NodeLinks::get(ctx, *self).prev
+        NodeLinks::get(ctx, *self).prev()
     }
 
     /// Assert self is currently unlinked (no list links, no container).
     fn assert_unlinked(&self, ctx: &Context) {
         let links = NodeLinks::get(ctx, *self);
         assert!(
-            links.prev.is_none()
-                && links.next.is_none()
+            links.prev().is_none()
+                && links.next().is_none()
                 && self.deref(ctx).get_container().is_none(),
             "LinkedList node must be unlinked before relinking"
         );
@@ -258,7 +311,7 @@ where
         match next {
             Some(next) => {
                 assert!(next.get_prev(ctx).unwrap() == mark);
-                update_links(ctx, next, |links| links.prev = Some(*self));
+                update_links(ctx, next, |links| links.set_prev(Some(*self)));
             }
             None => {
                 assert!(container.deref(ctx).get_tail().unwrap() == mark);
@@ -268,10 +321,10 @@ where
                 );
             }
         }
-        update_links(ctx, mark, |links| links.next = Some(*self));
+        update_links(ctx, mark, |links| links.set_next(Some(*self)));
         update_links(ctx, *self, |links| {
-            links.next = next;
-            links.prev = Some(mark);
+            links.set_next(next);
+            links.set_prev(Some(mark));
         });
         self.deref_mut(ctx).set_container(Some(container));
     }
@@ -287,7 +340,7 @@ where
         match prev {
             Some(prev) => {
                 assert!(prev.get_next(ctx).unwrap() == mark);
-                update_links(ctx, prev, |links| links.next = Some(*self));
+                update_links(ctx, prev, |links| links.set_next(Some(*self)));
             }
             None => {
                 assert!(container.deref(ctx).get_head().unwrap() == mark);
@@ -297,10 +350,10 @@ where
                 );
             }
         }
-        update_links(ctx, mark, |links| links.prev = Some(*self));
+        update_links(ctx, mark, |links| links.set_prev(Some(*self)));
         update_links(ctx, *self, |links| {
-            links.prev = prev;
-            links.next = Some(mark);
+            links.set_prev(prev);
+            links.set_next(Some(mark));
         });
         self.deref_mut(ctx).set_container(Some(container));
     }
@@ -313,13 +366,13 @@ where
         match head {
             Some(head) => {
                 assert!(head.get_prev(ctx).is_none());
-                update_links(ctx, head, |links| links.prev = Some(*self));
+                update_links(ctx, head, |links| links.set_prev(Some(*self)));
             }
             None => {
                 private::ContainsLinkedList::set_tail(&mut (*container_ref), Some(*self));
             }
         }
-        update_links(ctx, *self, |links| links.next = head);
+        update_links(ctx, *self, |links| links.set_next(head));
         private::ContainsLinkedList::set_head(&mut (*container_ref), Some(*self));
         self.deref_mut(ctx).set_container(Some(container));
     }
@@ -332,13 +385,13 @@ where
         match tail {
             Some(tail) => {
                 assert!(tail.get_next(ctx).is_none());
-                update_links(ctx, tail, |links| links.next = Some(*self));
+                update_links(ctx, tail, |links| links.set_next(Some(*self)));
             }
             None => {
                 private::ContainsLinkedList::set_head(&mut (*container_ref), Some(*self));
             }
         }
-        update_links(ctx, *self, |links| links.prev = tail);
+        update_links(ctx, *self, |links| links.set_prev(tail));
         private::ContainsLinkedList::set_tail(&mut (*container_ref), Some(*self));
         self.deref_mut(ctx).set_container(Some(container));
     }
@@ -349,7 +402,7 @@ where
         let has_container = node.get_container().is_some();
         let links = NodeLinks::get(ctx, *self);
         assert!(
-            has_container || links.next.is_none() && links.prev.is_none(),
+            has_container || links.next().is_none() && links.prev().is_none(),
             "LinkedList node has no container, but has next/prev node"
         );
         has_container
@@ -362,28 +415,28 @@ where
             .get_container()
             .expect("LinkedList: Attempt to remove unlinked node");
         let links = NodeLinks::get(ctx, *self);
-        match links.next {
-            Some(next) => update_links(ctx, next, |l| l.prev = links.prev),
+        match links.next() {
+            Some(next) => update_links(ctx, next, |l| l.set_prev(links.prev())),
             None => {
                 private::ContainsLinkedList::set_tail(
                     &mut (*container.deref_mut(ctx)),
-                    links.prev,
+                    links.prev(),
                 );
             }
         }
-        match links.prev {
-            Some(prev) => update_links(ctx, prev, |l| l.next = links.next),
+        match links.prev() {
+            Some(prev) => update_links(ctx, prev, |l| l.set_next(links.next())),
             None => {
                 private::ContainsLinkedList::set_head(
                     &mut (*container.deref_mut(ctx)),
-                    links.next,
+                    links.next(),
                 );
             }
         }
 
         update_links(ctx, *self, |l| {
-            l.next = None;
-            l.prev = None;
+            l.set_next(None);
+            l.set_prev(None);
         });
         self.deref_mut(ctx).set_container(None);
     }

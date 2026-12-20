@@ -12,12 +12,14 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   span without allocating; whole-list rewrites (`replace operands`, rebuild
   results/successors) append a fresh tail span.
 - **Intrusive use lists** (`src/value.rs`, `src/context.rs`): uses live in a
-  Context-wide arena of `UseSlot`s with a free list; a definition's uses are
-  a linked list through that arena.
+  Context-wide arena of 20-byte `UseSlot`s (align 4; split `u32` `user_op`
+  halves + `slot_gen: u32` reconstructing `use_uid = (slot_gen << 32) | idx`) with a
+  free list; a definition's uses are a linked list through that arena.
 - **Dense links and dispatch** (`src/linked_list.rs`, `src/context.rs`):
-  next/prev pointers of the op and block lists move to dense side tables
-  (`NodeLinks`); `op_kind` is a dense table giving each op's concrete-type
-  dispatch pair and `TypeId` without a hash lookup.
+  next/prev pointers of the op and block lists move to 20-byte dense side
+  tables (`NodeLinks`, align 4; `tag_hi: u32` + split `u32` `next`/`prev`
+  halves with `hi == 0` as `None`); `op_kind` is a dense table giving each
+  op's concrete-type dispatch pair and `TypeId` without a hash lookup.
 - **Interned attributes** (`src/attribute.rs`, `src/builtin/attributes.rs`,
   `src/builtin/given_names.rs`, `src/builtin/ops.rs`,
   `pliron-llvm/src/ops.rs`): attribute dictionaries hold `AttrInstId` handles

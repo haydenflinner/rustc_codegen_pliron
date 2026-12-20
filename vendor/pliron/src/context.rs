@@ -58,6 +58,11 @@ impl ArenaIndex {
     pub(crate) fn ffi(self) -> u64 {
         self.0.as_ffi()
     }
+
+    #[inline]
+    pub(crate) fn from_ffi(raw: u64) -> Self {
+        Self(slotmap::KeyData::from_ffi(raw))
+    }
 }
 
 /// An arena allocation pool for IR objects.
