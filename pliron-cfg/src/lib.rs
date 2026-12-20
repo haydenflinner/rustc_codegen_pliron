@@ -38,6 +38,18 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_SWITCH_BITTEST`: native non-dead-default switches
+    // that collapse into a single profitable `BitTest` cluster (`span < 64`,
+    // `<= 3` distinct targets; `switch_gcc::single_bit_test`) emit a 64-bit
+    // bitmask test + compares ahead of `dense_switch` instead of a sparse
+    // indirect jump table (e.g. `lol_html`'s `tag_name_state`). Reuses
+    // `switch_gcc` without enabling full `PLIRON_SWITCH_GCC=1`. 8-app
+    // held-out (macOS): 5/8 apps byte-identical, `rust-html-rewriter`
+    // `-1,728 B` `.text` (PGO) / `-1,216 B` (non-PGO), PGO cycles `-1.0%` to
+    // `-3.8%` (IPC `4.49->4.69` / `4.69->4.80`, reversed 15 rounds `4.748` vs
+    // `4.791 ms`, `23.03M` vs `23.25M` cyc). Off switch:
+    // `PLIRON_SWITCH_BITTEST=0`.
+    "PLIRON_SWITCH_BITTEST",
     // 2026-12-20: Two-phase PGO inlining (`inline`/`inline2` with PGO
     // thresholds suppressed, then `inline-pgo`/`inline2-pgo` with profile
     // thresholds enabled) and runtime-size `memcpy`/`memmove`/`memset`

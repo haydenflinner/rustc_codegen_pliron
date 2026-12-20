@@ -159,6 +159,8 @@ All measurements run on macOS (`aarch64-apple-darwin`, `fast` dylib, `bench/held
 | `PLIRON_MEMFAST_SMALLFN=0` | `1.0129×` | `1.0014×` | `0.9909×` | `0.9984×` (`−0.16%`) | **Keep on** (`regex +9.8%` wall, `rust-compression +3.4%` wall) |
 | `PLIRON_MEMFAST=0` | `1.0263×` | `1.0060×` | `1.0056×` | `0.9929×` (`−0.71%`) | **Keep on** (`rust-protobuf +8.1%` wall, `pulldown-cmark +7.5%` wall) |
 
+> **Do not revert `PLIRON_MEMFAST` / `PLIRON_MEMFAST_SMALL` chasing LLVM's `memmove` call:** LLVM's 9-instruction `memmove` call at `ptr/mod.rs:579` is a **size tradeoff, not a speed trick** — our 5-tier inline ladder is already speed-optimal across all 8 held-out apps.
+
 The 5-tier ladder (`[16,32]`, `[8,16)`, `[4,8)`, `[1,3]`, `>32` call) costs only `0.36%–0.71%` `.text` across the 8 apps (`2.88 KB` on `rust-html-rewriter`) and buys `2.0%–2.6%` wall time. One small untouched micro-cleanup remains in `small_copy_or_call`: test `n < 16` before `m = n - 16 <= 16` so `< 16` skips the redundant `sub` + branch.
 
 ### Switch lowering (`gcc_switch` / `dense_switch`, `lower.rs:5720,5846`)
@@ -171,4 +173,23 @@ The 5-tier ladder (`[16,32]`, `[8,16)`, `[4,8)`, `[1,3]`, `>32` call) costs only
 - With `PLIRON_SWITCH_GCC=1, PLIRON_SWITCH_GCC_MAX=0, PLIRON_SWITCH_JT_MIN=8`, `tag_name_state` matches LLVM's bitmask + 2-compare sequence verbatim (15-round clean A/B on `rust-html-rewriter`: `5.042 → 4.995 ms`, `min 4.953 → 4.849 ms`, cycles `25.37M → 25.00M` `−1.5%`, IPC `4.32 → 4.42`, ins `109.70M → 110.46M`). Globally, turning on full `GCC=1` also touches non-bit-test switches (e.g., `regex +0.7%` ins; default `JT_MIN=5` under `GCC=1` regresses `regex +4.5%` ins), so the clean follow-up is a **narrow, default-off `BitTest`-only path ahead of `dense_switch`** rather than flipping `GCC=1` globally.
 - **Noise calibration:** `pgo` and `pgo-jt3` (`PLIRON_SWITCH_GCC=3`, explicit default) produced **byte-identical binaries on 8/8 apps**, yet `rust-html-rewriter` still varied by `0.75M` ins (`0.6%`) across runs.
 - **Codegen-quality kill list (for `fft-residual` queue):** `raw_vec/mod.rs:635` giant-frame spill (6 loads + 5 spill-stores) and `Encoding::decode_without_bom_handling` residue (`__rust_no_alloc_shim_is_unstable_v2`, two `panic_bounds_check`s, `decode_to_utf8_without_replacement`).
+
+## 8. `PLIRON_SWITCH_BITTEST` (Default-Off `1e69ffa9`, Flipped On)
+
+Implemented a narrow BitTest-only switch lowering path ahead of `dense_switch` (`pliron-clif-lower/src/switch_gcc.rs::single_bit_test` + `lower.rs::bittest_switch`): native only, non-dead-default only, `vals.len() >= 4`, `ty.bits() <= 64`, firing only when the **entire** switch collapses into a single profitable `Cluster::BitTest` (`span < 64`, `<= 3` distinct targets, LLVM/GCC profitability rule). Reuses `emit_gcc_cluster` without enabling full `PLIRON_SWITCH_GCC=1`.
+
+### 8-app held-out evaluation (macOS, `fast` dylib, 9 interleaved rounds)
+
+| Suite | `blake3` | `blind-sig` | `pulldown` | `regex` | `compress` | **`html-rewr`** | `json` | `protobuf` | Geomean |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Non-PGO `.text` | SAME | `+0 B` | SAME | `−64 B` | SAME | **`−1,216 B`** | SAME | SAME | `0.9998×` |
+| Non-PGO wall | `1.004×` | `1.006×` | `1.000×` | `1.002×` | `1.006×` | `0.999×` | `1.002×` | `0.998×` | `1.0021×` |
+| Non-PGO cycles | `1.007×` | `0.990×` | `1.002×` | `1.006×` | `0.982×` | `1.000×` | `1.001×` | `1.016×` | `1.0005×` |
+| PGO `.text` | SAME | `+0 B` | SAME | `+0 B` | SAME | **`−1,728 B`** | SAME | SAME | `0.9997×` |
+| PGO wall | `1.011×` | `1.005×` | `1.005×` | `1.001×` | `1.019×` | **`0.958×`** | `1.015×` | `0.999×` | `1.0015×` |
+| PGO cycles | `0.996×` | `1.002×` | `1.014×` | `0.998×` | `1.015×` | **`0.962×`** | `1.009×` | `0.995×` | `0.9987×` |
+
+- Reversed 15-round check on `rust-html-rewriter` (`pgo-bt` first, `pgo` second): **`4.748` vs `4.791 ms`** (`pgo/pgo-bt = 1.009×`), **`23.03M` vs `23.25M` cycles** (`1.010×`), **IPC `4.80` vs `4.69`**, retired ins `110.52M` vs `109.13M` (direct predictable bitmask + 2 compares trade `+1.3%` ins for fewer branch misses and `−1,728 B` `.text`).
+- `tag_name_state` matches LLVM's `0x1_0000_3600` bitmask + `cmp '/'` + `cmp '>'` sequence verbatim.
+- **5/8 apps are byte-identical** (the remaining 2 non-`html-rewriter` apps are `+0 B` / `−64 B`), confirming the narrow path leaves unrelated switches untouched.
 
