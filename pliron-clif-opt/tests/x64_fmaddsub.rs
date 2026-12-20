@@ -112,8 +112,8 @@ fn x64_fmaddsub_modes() {
         assert!(has_vex256_0f38(&c_addsub, 0xA6), "expected vfmaddsub213pd: {c_addsub:02x?}");
         assert!(has_vex256_0f38(&c_subadd, 0xA7), "expected vfmsubadd213pd: {c_subadd:02x?}");
     } else {
-        assert!(!has_vex256_0f38(&c_addsub, 0xA6), "default-off must not emit vfmaddsub213pd");
-        assert!(!has_vex256_0f38(&c_subadd, 0xA7), "default-off must not emit vfmsubadd213pd");
+        assert!(!has_vex256_0f38(&c_addsub, 0xA6), "PLIRON_X64_FMADDSUB=0 must not emit vfmaddsub213pd");
+        assert!(!has_vex256_0f38(&c_subadd, 0xA7), "PLIRON_X64_FMADDSUB=0 must not emit vfmsubadd213pd");
     }
     assert!(!has_vex256_0f38(&c_mis, 0xA6), "mismatched operands must not fold");
 }

@@ -5056,7 +5056,7 @@ Regression: `ir::constant::tests::parse_constant_data`,
 
 ---
 
-`PLIRON_X64_FMADDSUB=1` (2026-12-20, opt-in default-off; `isa/x64/inst.isle`,
+`PLIRON_X64_FMADDSUB` (2026-12-20, default on, `=0` = off; `isa/x64/inst.isle`,
 `isa/x64/lower/isle.rs`, `isa/x64/lower.isle`):
 - Lowers `x86_vblendpd_imm` over `bitcast(fma(a, b, c))` and
   `bitcast(fma(a, b, fneg(c)))` with imm `5` or `10` (under `has_avx && use_fma`)

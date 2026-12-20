@@ -5726,7 +5726,7 @@
 (rule (lower (x86_vshufpd_imm $I64X4 x y (u8_from_uimm8 imm)))
       (if-let true (has_avx))
       (x64_vshufpd_yi x y imm))
-;; PLIRON (`PLIRON_X64_FMADDSUB=1`, opt-in): fold alternating fma/fneg/fma/vblendpd
+;; PLIRON (`PLIRON_X64_FMADDSUB`, default on, `=0` disables): fold alternating fma/fneg/fma/vblendpd
 ;; (rustfft complex multiply) into `vfmaddsub213pd` / `vfmsubadd213pd`.
 ;; `vblendpd` imm 5 selects `y` on even lanes (0, 2) and `x` on odd lanes (1, 3).
 (rule 3 (lower (x86_vblendpd_imm $I64X4

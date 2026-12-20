@@ -161,7 +161,7 @@ fn vrp_latch_range_child() {
     if on {
         assert_eq!(after, 1, "expected all 5 checks folded (only latch left):\n{f_ok}");
     } else {
-        assert_eq!(after, 6, "default-off must keep all checks:\n{f_ok}");
+        assert_eq!(after, 6, "PLIRON_VRP_LATCH_RANGE=0 must keep all checks:\n{f_ok}");
     }
 
     // Negative: checks that can fail when i == 3 (4*3+2 = 14 !< 14, 4*3+3 = 15 !< 15).

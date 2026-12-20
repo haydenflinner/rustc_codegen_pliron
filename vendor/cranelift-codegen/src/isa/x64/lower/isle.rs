@@ -583,7 +583,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     #[inline]
     fn pliron_x64_fmaddsub(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_FMADDSUB").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("PLIRON_X64_FMADDSUB").is_none_or(|v| v != "0"))
     }
 
     fn pliron_band_movzx_mode(&mut self, ty: Type, mask: u64) -> Option<ExtMode> {
