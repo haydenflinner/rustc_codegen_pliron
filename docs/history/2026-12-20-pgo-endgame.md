@@ -59,3 +59,32 @@ Key takeaways:
    - **`pulldown-cmark`:** `0.920×` vs `0.804×` (**`14.4%` gap** vs `llvm-pgo`) — `scan_containers` unrotated loop.
    - **`regex`:** `0.958×` vs `0.876×` (**`9.4%` gap** vs `llvm-pgo`).
    - **`blake3-scalar`:** `0.993×` vs `0.933×` (**`6.4%` gap** vs `llvm-pgo`).
+
+## 5. Follow-Up: PGO Block Placement & Loop Rotation Attribution (`placement.rs`)
+
+### Key findings
+1. **Unpinned `layout_score` illusion:** The `285.5M`-block / `64.5M`-backjump `scan_containers` score above came from `placement::analyze`'s unpinned `1e-4` exit-probability floor (already noted in `2026-11-12-pgo-baseline.md`). With `PLIRON_PLACE_PIN=1`, `pulldown-cmark` drops to **`26.37M` blocks (`0.537` vs `0.219` floor, `1.83M` backjumps)**, and the real top excess functions are `Parser::next` (`1.59M`), `FirstPass::parse_line::{closure#0}` (`1.21M`), and `FirstPass::parse_block` (`1.14M`).
+2. **2×2×2 ablation (`ROT`, `PIN`, `IMPUTE`) on macOS (11 interleaved rounds + retired insns):**
+   - `pulldown-cmark`: `none` `3.39 ms` (`62.58M` ins, `19.30M` cyc) → **`rot+pin` `3.23 ms` (`0.9542×`, `61.62M` ins `-1.53%`, `18.33M` cyc `-5.02%`)**.
+   - `rust-html-rewriter`: `none` `4.79 ms` (`110.85M` ins, `23.42M` cyc) → **`rot+pin` `4.73 ms` (`0.9869×`, `108.02M` ins `-2.55%`, `22.87M` cyc `-2.32%`)**.
+   - `PLIRON_PLACE_IMPUTE=1` **regressed** `rust-html-rewriter` (`+2.50M` ins / `+517k` cyc on top of `rot+pin`) — left opt-in.
+3. **Cold-head rotation bug in `PLIRON_PLACE_ROT`:** `PLIRON_PLACE_ROT=1` was rotating dead interior arms (`b4` `count=0`, then `b12` `freq~1e-9`) ahead of loop header `b2` (`count=56,698`) in `scan_containers`. Guarding `if empty[rot[0]] || (has_counts && freq[rot[0]] < 0.5 * freq[h]) { continue; }` restored `[0, 1, 2, 3, 35, 4, ...]`.
+4. **Shipped on `haydenflinner/cold-pass-cpu` (NOT pushed to `main`):** `PLIRON_PLACE_PIN` default-on (PGO-only) + `PLIRON_PLACE_ROT` default-on when PGO counts are present (`=1` forces on non-PGO, `=0` disables) + the `0.5 * freq[h]` rotated-head guard. Non-PGO byte-identity verified: **`0/16`** diffs on both `regex-automata` and `syn`.
+
+### 8-app exact retired instructions (`off` = `PLIRON_PLACE_ROT=0 PLIRON_PLACE_PIN=0`, median of 3 runs)
+
+| Program | `off` ins | `on` ins | `on/off` | `llvm-pgo` ins | **`on / llvm-pgo`** |
+|---|---:|---:|---:|---:|---:|
+| `blake3-scalar` | `64,221,088` | `64,479,066` | `+0.40%` | `64,028,722` | `1.0070` |
+| `blind-sig` | `47,810,177` | `47,999,667` | `+0.40%` | `47,382,964` | `1.0130` |
+| **`pulldown-cmark`** | `62,268,057` | `61,757,605` | **`−0.82%`** | `61,005,731` | **`1.0123`** |
+| `regex` | `62,618,889` | `62,614,601` | `−0.01%` | `59,967,244` | `1.0441` |
+| `rust-compression` | `57,286,189` | `57,434,910` | `+0.26%` | `55,370,853` | `1.0373` |
+| **`rust-html-rewriter`** | `110,500,428` | `109,196,162` | **`−1.18%`** | `98,728,719` | **`1.1060`** |
+| `rust-json` | `69,486,792` | `69,629,972` | `+0.21%` | `66,821,385` | `1.0420` |
+| `rust-protobuf` | `97,403,779` | `97,521,420` | `+0.12%` | `92,075,420` | `1.0591` |
+| **Geomean** | — | — | **`0.9992`** | — | **`1.0397`** (`off`: `1.0405`) |
+
+- Interleaved wall time (15 rounds, `pulldown-cmark` moved `0.920* → 0.854*` vs `pliron`; `rust-html-rewriter` `0.971* → 0.961*`; `rust-protobuf` `0.978* → 0.974*`; `rust-json` `0.970* → 0.961*`). With the unguarded `ROT=1 PIN=1`, `pliron-pgo/llvm` hit **`0.985*`** (`pliron-pgo/llvm-pgo 1.058*`); the guarded run showed `pliron-pgo/llvm = 1.001` (`pliron-pgo/llvm-pgo = 1.072*`), driven by `regex` wall-time noise (`[0.959, 1.106]`, exact ins delta `−0.01%`).
+- **True remaining PGO-vs-PGO gap is NOT loop rotation:** `rust-html-rewriter` executes **`+10.47M` (`+10.60%`)** more instructions than `llvm-pgo` (`109.20M` vs `98.73M`), `rust-protobuf` `+5.45M` (`+5.91%`), `regex` `+2.65M` (`+4.41%`), `rust-json` `+2.81M` (`+4.20%`), and `rust-compression` `+2.06M` (`+3.73%`). Meanwhile `pulldown-cmark` is now within **`+1.23%`** of `llvm-pgo` in retired instructions.
+

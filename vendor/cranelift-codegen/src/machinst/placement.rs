@@ -603,7 +603,8 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
             None => rel[b].min(FREQ_CAP),
         })
         .collect();
-    // `PLIRON_PLACE_PIN=1` (opt-in): where a block has a measured count,
+    // `PLIRON_PLACE_PIN` (default on since 2026-12-20; `=0` disables): where
+    // a block has a measured count (PGO builds only — zero non-PGO effect),
     // its frequency is that count over the entry's, not what the walk
     // above propagated. The walk only sees successor shares: a loop all
     // of whose exits the profiled run took from count-less blocks, or
@@ -612,7 +613,7 @@ fn analyze(entry: usize, succs: &[Vec<usize>], cold: &[bool], unlikely: &[Vec<bo
     // the whole profile's largest count is 0.85M). A block without a
     // count is rescaled by its nearest counted dominator's correction.
     static PIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *PIN.get_or_init(|| std::env::var("PLIRON_PLACE_PIN").as_deref() == Ok("1"))
+    if *PIN.get_or_init(|| std::env::var("PLIRON_PLACE_PIN").as_deref() != Ok("0"))
         && counts.len() == n
         && let Some(ec) = counts[entry].filter(|&c| c > 0 && c != u64::MAX)
     {
@@ -991,11 +992,20 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
         }
         cost
     };
-    // Loop rotation at emission (`PLIRON_PLACE_ROT=1`): costs a taken jump
-    // per loop entry that IR-level rotation (`looprot`) avoids with a
-    // fallthrough guard, so it is off by default.
-    static ROT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let rotate = *ROT.get_or_init(|| std::env::var("PLIRON_PLACE_ROT").as_deref() == Ok("1"));
+    let has_counts = COUNTS.with(|c| c.borrow().len() == n);
+    // Loop rotation at emission (`PLIRON_PLACE_ROT`): default-on when PGO
+    // counts are present (zero non-PGO effect; `=1` forces on non-PGO too,
+    // `=0` disables). On non-PGO builds it can cost a taken jump per loop
+    // entry that IR-level `looprot` avoids, so static builds keep it off.
+    static ROT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let rotate = match *ROT.get_or_init(|| match std::env::var("PLIRON_PLACE_ROT").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    }) {
+        Some(b) => b,
+        None => has_counts,
+    };
     let mut heads = vec![false; n];
     for &id in &asc {
         let h = loops[id].header;
@@ -1013,7 +1023,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             let mut rot = chains[c].clone();
             for r in 1..len {
                 rot.rotate_left(1);
-                if empty[rot[0]] {
+                if empty[rot[0]] || (has_counts && freq[rot[0]] < 0.5 * freq[h]) {
                     continue;
                 }
                 let cost = layout_cost(&rot, h, entry_mass);

@@ -5065,3 +5065,21 @@ Regression: `ir::constant::tests::parse_constant_data`,
   down to 1 instruction across all three `rustfft` AVX `f64` kernels
   (`fft_f64` 379.47M -> 337.33M insns, -11.1%).
 Regression: `pliron-clif-opt/tests/x64_fmaddsub.rs`.
+
+---
+
+PGO-only default-on `PLIRON_PLACE_PIN` + `PLIRON_PLACE_ROT` and rotated-head
+guard (2026-12-20; `src/machinst/placement.rs`):
+- `PLIRON_PLACE_PIN`: default-on (`=0` disables); only activates when
+  `counts.len() == n` (PGO builds only, zero non-PGO impact). Fixes the
+  `1e-4` unpinned loop-scale explosion (`pulldown-cmark::parse::scan_containers`
+  285M modelled blocks vs 26M pinned).
+- `PLIRON_PLACE_ROT`: default-on when PGO counts are present (`=1` forces on
+  non-PGO too, `=0` disables); non-PGO builds stay byte-identical (0/16 on
+  `regex-automata` and `syn`).
+- Rotation head guard: skips `rot[0]` when `has_counts && freq[rot[0]] < 0.5 * freq[h]`,
+  preventing cold interior arms (e.g. `scan_containers` `b4`/`b12`) from being
+  rotated ahead of the loop header.
+- Verified on macOS 8-app heldout PGO (15 rounds): `pulldown-cmark`
+  `pgo/pliron 0.920* -> 0.854*` (`-0.82%` ins), `rust-html-rewriter`
+  `0.971* -> 0.961*` (`-1.18%` ins), geomean retired ins `0.9992x` vs off.
