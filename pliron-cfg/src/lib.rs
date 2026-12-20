@@ -38,6 +38,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_CARRYCHAIN`: fold `h + (a+b <u a ? 1 : 0)` carry
+    // chains into one `iadd.i128` (native only; wasm skipped) so x64 emits
+    // `add; adc $0` instead of `cmp; mov; cmova [rip]; add` and aarch64 emits
+    // `adds; adc xzr`. Eliminates the post-rebase `bigint_modpow` regression:
+    // macOS aarch64 32.27 -> 19.56 ms (-39.4% wall, 1.667x -> 1.010x LLVM,
+    // 1.620x -> 1.007x cyc, 613.7M -> 536.9M ins); big-vps x86-64 629.6M ->
+    // 574.2M ins (0.9120x), 230.9M -> 209.2M cyc (0.9058x), 11/11 other
+    // appbench/appbench-ext workloads 0.9999x-1.0007x ins.
+    // Off switch: `PLIRON_CARRYCHAIN=0`.
+    "PLIRON_CARRYCHAIN",
     // 2026-12-19: `PLIRON_STEPCACHE`: content-addressed on-disk per-step /
     // whole-pipeline cache (`~/.cache/pliron-steps`, soft-cap LRU
     // `PLIRON_STEPCACHE_MB` default 2048). Soundness fixes landed in `bd2c4bec`
