@@ -38,6 +38,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_LOOPIDIOM_NUW`: record `GepNoWrapFlags::NUW` pointer
+    // `iadd` results into isolated `VFacts::gep_nuw` (surviving `egraph`
+    // `iconst K` GVN and `idx * 2 -> idx + idx` strength reduction, with
+    // `retarget_aliases` ahead of `egraph`) so `loopidiom::trips_ptr` drops
+    // redundant `uge` wraparound guards and constant/scaled alignment checks.
+    // `reset_u16` `184 -> 28 B`, `fill_dyn` `196 -> 32 B`, `miniz-oxide`
+    // `CompressorOxide::reset` `608 -> 256 B` (`miniz-oxide -672 B`).
+    // `ctime-v3` 14/14: `-672 B`, 0 regressions. `appbench-ext` 5/5: exact
+    // same `ins` on every workload (`1.111x`). `heldout` 8/8: 5/8
+    // byte-identical, `rust-compression` `0.987x` wall / `0.989x` cyc.
+    // `PLIRON_VERIFY=full` corpus replay (x64): smoke 3,949 ok / 0 fail,
+    // std 265 ok / 0 fail. Off switch: `PLIRON_LOOPIDIOM_NUW=0`.
+    "PLIRON_LOOPIDIOM_NUW",
     // 2026-12-20: `PLIRON_INLINE_SINGLE_LIVE`: require live
     // `adj.callers(cs) == Some(1)` (not only the run-start `single` snapshot)
     // before granting the `free` single-caller inline exemption. Earlier
