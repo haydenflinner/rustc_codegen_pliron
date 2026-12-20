@@ -180,3 +180,78 @@ Flip candidates for dual-platform gate: **`PLIRON_MUL_SHL_FOLD`** and
 cycles with clean regression tests; **`PLIRON_RED_ADD_CSE`** should wait or
 be evaluated on `appbench-ext` + `heldout` given its regalloc spill cascade
 when combined with G1+G3.
+
+## 6. Flip evaluation sweep (`appbench-ext`, `heldout`, `std` corpus) and G2 `ivscale`
+
+### `appbench-ext` (`--offline --rounds 5`, macOS aarch64, release dylib at `b1b611de`)
+
+| Build | `lz4_roundtrip` (wall / ins / cyc) | `fft_f64` | `petgraph_alloc` | `bigint_modpow` | `chacha_arx` | GEOMEAN (5) |
+|---|---|---|---|---|---|---|
+| baseline | `1.082x / 1.252x / 1.070x` | `1.084x / 1.063x / 1.080x` | `1.113x / 1.190x / 1.107x` | `0.997x / 1.060x / 0.991x` | `0.985x / 1.012x / 0.986x` | `1.051x / 1.112x / 1.046x` |
+| **`g13` (`MUL_SHL_FOLD` + `SUB_BOUND_FOLD`)** | **`1.044x / 1.191x / 1.044x`** | `1.085x / 1.063x / 1.072x` | `1.120x / 1.191x / 1.098x` | `1.010x / 1.063x / 1.012x` | `0.989x / 1.012x / 0.986x` | **`1.048x / 1.102x / 1.042x`** |
+| `rac` (`RED_ADD_CSE`) | `1.075x / 1.246x / 1.074x` | `1.091x / 1.063x / 1.077x` | `1.076x / 1.190x / 1.070x` | `1.011x / 1.065x / 1.011x` | `0.989x / 1.012x / 0.987x` | `1.048x / 1.112x / 1.043x` |
+| `g13r` (all 3) | `1.056x / 1.188x / 1.037x` | `1.084x / 1.063x / 1.088x` | `1.081x / 1.187x / 1.076x` | `1.006x / 1.060x / 1.013x` | `0.990x / 1.012x / 0.986x` | `1.043x / 1.100x / 1.039x` |
+
+Exact `nm` + `llvm-objdump` binary diffs on `appbench-ext`:
+- `g13`: `ldur 5155 -> 5151 (-4)`, `stur 3483 -> 3484 (+1)`, `5` changed fns (`-128 B` net):
+  `lz4_flex::compress_internal<HashTable4K>` `-80 B`, `<HashTable4KU16>` `-48 B`,
+  `rustfft::radixn` (`butterfly_4` `-32 B`, `butterfly_7` `+16 B`, `RadixNd::process` `+16 B`).
+- `rac`: `ldur 5155 -> 5156 (+1)`, `stur 3483 -> 3478 (-5)`, **`1` changed fn**:
+  `lz4_flex::compress_internal<HashTable4KU16>` `-64 B`.
+- `g13r`: `ldur 5155 -> 5161 (+6)`, `stur 3483 -> 3478 (-5)`, same `5` changed-size fns (`-128 B` net).
+
+### `heldout` 8/8 exact disassembly audit (`ab.py`, macOS aarch64)
+
+- **`g13`:** `7/8` programs (`blake3-scalar`, `blind-sig`, `pulldown-cmark`, `regex`,
+  `rust-html-rewriter`, `rust-json`, `rust-protobuf`) are instruction-for-instruction
+  identical (`SAME` body hash). **`rust-compression` (`brotli::enc`)** changed `9`
+  functions (`-128 B` net: `UnionHasher::StitchToPreviousBlock` `-48 B`,
+  `CreateBackwardReferences<H4Sub|H54Sub>` `-16 B` each, `FindLongestMatch<H2Sub|H4Sub>`
+  `-16 B`, `<H3Sub>` `+32 B`, `StoreRange<H3Sub|H4Sub|H54Sub>` `-16 B` each), all from
+  `PLIRON_MUL_SHL_FOLD` (`sbf` is `8/8` `SAME`). 10-round `ab.py` on `rust-compression`:
+  `pliron` `3.554 ms` -> `msf` `3.509 ms` (`0.987x`).
+- **`rac` (`RED_ADD_CSE`):** **`8/8` exact instruction-identical (`SAME`)**.
+
+### `big-vps` `target/corpus/std` replay (`PLIRON_VERIFY=full`)
+
+- `PLIRON_MUL_SHL_FOLD=1 PLIRON_SUB_BOUND_FOLD=1`: `5,427 fns in 29.91s` — **`4,798 ok, 629 inconclusive, 0 bad, 0 panic`**.
+- `PLIRON_RED_ADD_CSE=1`: `5,427 fns in 29.23s` — **`4,798 ok, 629 inconclusive, 0 bad, 0 panic`**.
+
+### Verdicts
+
+- **Flip `PLIRON_MUL_SHL_FOLD` + `PLIRON_SUB_BOUND_FOLD` to `DEFAULT_ON`:**
+  Compress static instructions in `compress_internal<HashTable4K>` are now
+  **smaller than LLVM (`489` vs `496`)** with isolated roundtrip cycles at
+  **`1.010x`** (decompress already faster at **`0.945x` cyc**); `appbench-ext`
+  `lz4_roundtrip` drops `1.252x -> 1.191x` ins (`-6.1 pp`) and `1.082x -> 1.044x`
+  wall; `brotli::enc` in `rust-compression` shrinks `-128 B` (`0.987x` wall).
+- **Keep `PLIRON_RED_ADD_CSE` default-off:** the `+4`-spill cost on
+  `HashTable4K`'s cold literal-copy block is incidental (not systemic — on
+  `HashTable4KU16` in `appbench-ext` it cut `-64 B` and improved `g13r` to
+  `1.188x` ins / `1.037x` cyc), but across all 13 apps only **1** function
+  changed, so coverage is thin for a default flip.
+
+### G2 `PLIRON_IVSCALE=1` (default-off) — exposes critical-edge spill bug
+
+Added `pliron-clif-opt/src/ivscale.rs` (unit test `pliron-clif-opt/tests/ivscale.rs`),
+which scales unit-step loop counters `i` directly to `i << k` (`k in 1..=3`) when
+every non-compare use is `ishl i, k` and every latch edge guards `i <_u lim` with
+`lim <=_u u_max >> k` (following single-predecessor block params for `block195`'s
+`umin(ushr(_, 3), ushr(_, 3))`).
+
+- On `lz4_flex::compress_internal<HashTable4K>`, `ivscale` **eliminated
+  `lsl x19, x10, #3` (`88/746` samples)** from `count_same_bytes`.
+- **However**, removing `block454`'s `ishl` let Cranelift merge the empty cold
+  exit block `block454` away, turning `block154 -> block147` (`count_same_bytes_tail`)
+  into a critical edge. `regalloc2` then placed **all three cold-call spill stores**
+  (`stp x0, x3, [sp, #0x18]; stur x1, [sp, #0x10]; stp x14, x15, [sp, #0x28]`)
+  **inside the hot `block154` loop latch right before `b.hs 0x1000681d0`** — the
+  exact same spill bug that broke `PLIRON_STEP_PTR_BACKEDGE`:
+  - `ivscale` solo: `lz4_roundtrip` `1.105x` wall / `1.370x` ins / `1.096x` cyc
+  - `g13 + ivscale`: `1.048x` wall / `1.268x` ins / `1.045x` cyc
+  - `g13 + ivscale + PLIRON_RA2_LOOPTRIM=1`: **`1.032x` wall / `1.268x` ins / `1.022x` cyc**
+    (even *with* the 3 dead spill stores executing on every 8-byte iteration!).
+- **Follow-up:** keep `PLIRON_IVSCALE` default-off until the critical-edge spill
+  placement in `vendor/regalloc2` / Cranelift keeps cold-exit spills in a split
+  edge block rather than the hot loop latch. Fixing that unlocks the remaining
+  G2 win toward LLVM parity.

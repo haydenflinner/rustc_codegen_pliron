@@ -4797,6 +4797,14 @@ fn s_ivmerge(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_ivscale(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::ivscale::run(&mut p.clctx.func, an);
+    if k > 0 && p.dump {
+        p.dump("ivscale");
+    }
+    k
+}
+
 fn s_retest(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = crate::edgeknown::retests(&mut p.clctx.func);
     if k > 0 {
@@ -7245,6 +7253,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `q`'s end test becomes `p`'s and folds. After the last GVN and
         // retest, which leave the shape. Opt-in: `PLIRON_IVMERGE=1`.
         step("ivmerge", "ivmerge", Gate::OptIn("PLIRON_IVMERGE"), s_ivmerge).needs(shape::LOOPS),
+        step("ivscale", "ivscale", Gate::OptIn("PLIRON_IVSCALE"), s_ivscale).needs(shape::LOOPS),
         // `ivmerge` can collapse a two-param Range loop (`for i in 0..4`)
         // into a single-param latch-bounded counter after the earlier `vrp`
         // steps have already run. Fold checks unlocked by the latch bound.
