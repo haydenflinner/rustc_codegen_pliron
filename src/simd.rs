@@ -1824,7 +1824,6 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let off_bits = if name.contains(".gather.q.") { 64u64 } else { 32u64 };
                 let isz = self.type_isize();
                 let ptr_bits = self.tcx.sess.target.pointer_width as u64;
-                let i8_ty = self.type_i8();
                 let one = rustc_abi::Align::ONE;
                 let srcs = self.arg_lanes(&args[0]);
                 let base = a(1);
@@ -1857,7 +1856,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         offs[i]
                     };
                     let byte_off = self.mul(idx, scale);
-                    let p = self.gep(i8_ty, base, &[byte_off]);
+                    let p = self.gep(rustc_abi::Size::from_bytes(1), base, byte_off);
                     let val = self.load(et, p, one);
                     self.store(val, slot, one);
                     self.br(join_bb);
