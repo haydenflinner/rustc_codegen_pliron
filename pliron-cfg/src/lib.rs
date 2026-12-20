@@ -164,6 +164,21 @@ pub const DEFAULT_ON: &[&str] = &[
     // `heldout` 8-app non-PGO: `ins 1.0002x`, `wall 0.9700x`, `cyc 1.0044x`.
     // Off switch: `PLIRON_INLINE_LOOPCOMB=0`.
     "PLIRON_INLINE_LOOPCOMB",
+    // 2026-12-20: `PLIRON_INLINE_SWITCHSHAPE`: prevent bottom-up self-blinding
+    // on large-enum `derive(Clone)` bodies (`Token::clone` <- `CowRcStr::clone`).
+    // (1) `param_uses` takes `max` instead of `sum` across mutually-exclusive
+    // `SwitchOp` arms (handling internal `if/else` diamonds; zero overhead when
+    // no `SwitchOp` exists); (2) `State::comb_shape` keeps `combinator_shape`
+    // sticky across all `inline::run` rounds in a CGU (separate non-loop/in-loop
+    // bits, captured before a caller absorbs its first callee).
+    // `rust-html-rewriter`: `bl Token::clone` `2 -> 27` (LLVM `24`), arm64
+    // `__text` `-16,832 B` (`-2.35%`; `cssparser -14.8%`, `selectors -33.6%`),
+    // x64 `.text` `1,153,693 -> 1,131,737 B` (`-21,956 B`, `-1.90%`), exact
+    // `callgrind` `60,867,271 -> 60,867,131` (`-140` ins, `-0.00023%`).
+    // `heldout` 8/8 net `__text` `-20,736 B`. `appbench-ext` 5/5 flat (`ins
+    // 1.114x` exact). `ctime-v3` 7 crates: `SIZ 1.209x -> 1.208x`, zero
+    // regressions. Off switch: `PLIRON_INLINE_SWITCHSHAPE=0`.
+    "PLIRON_INLINE_SWITCHSHAPE",
     // 2026-12-20: `PLIRON_SWITCH_BITTEST`: native non-dead-default switches
     // that collapse into a single profitable `BitTest` cluster (`span < 64`,
     // `<= 3` distinct targets; `switch_gcc::single_bit_test`) emit a 64-bit

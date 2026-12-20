@@ -2163,7 +2163,7 @@ pub fn run(
     let shape = crate::env_is("PLIRON_INLINE_SHAPE", "1");
     let shape_hint = shape && !crate::env_is("PLIRON_INLINE_SHAPEHINT", "0");
     let shape_cap = shape && !crate::env_is("PLIRON_INLINE_SHAPECAP", "0");
-    // `PLIRON_INLINE_SWITCHSHAPE` (default off; `=1` on): prevents bottom-up
+    // `PLIRON_INLINE_SWITCHSHAPE` (default on; `=0` off): prevents bottom-up
     // self-blinding on large-enum `derive(Clone)` bodies (`Token::clone` <-
     // `CowRcStr::clone`). Two halves: (1) `param_uses` takes `max` instead of
     // `sum` across mutually-exclusive `SwitchOp` arms; (2) `combinator_shape`

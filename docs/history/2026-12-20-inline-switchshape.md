@@ -2,7 +2,7 @@
 
 Date: 2026-12-20
 Base: `42d3888c` (following [`2026-12-20-token-clone-inline-cost.md`](2026-12-20-token-clone-inline-cost.md))
-Status: **default-off** (`PLIRON_INLINE_SWITCHSHAPE=1` opt-in; awaiting coordinator flip decision)
+Status: **flipped to `DEFAULT_ON`** (`PLIRON_INLINE_SWITCHSHAPE=0` off switch) following deterministic Linux `callgrind` confirmation
 
 ## Summary
 
@@ -116,11 +116,25 @@ Net `__text` across 8 held-out apps: **`-20,736 B` (`-20.25 KB`)**.
 
 Warm `regex-automata` compile-time sanity check (1 run each): `=0` `2,802 ms (1.755×)`, `=1` `2,851 ms (1.789×)`, `SIZ 1.367×` identical. (The first `=1` pass in the 7-crate run hit `6,795 ms` from a cold stepcache miss.)
 
-## Flip decision & follow-up attribution (hold)
+## Flip decision & deterministic `callgrind` confirmation
 
-Decision: **HOLD default-off** pending deterministic callgrind confirmation on Linux.
+Decision: **FLIPPED to `DEFAULT_ON`** (`pliron-cfg/src/lib.rs`, off switch
+`PLIRON_INLINE_SWITCHSHAPE=0`) after deterministic `valgrind --tool=callgrind`
+verification on Linux x86-64 (`big-vps`):
 
-Investigation into why `rust-html-rewriter` showed `+0.30M` (5r) / `+1.41M` (10r) / `+2.31M` (20r) retired instructions under `PLIRON_INLINE_SWITCHSHAPE=1`:
+| Metric (`rust-html-rewriter`, `x86_64-unknown-linux-gnu`) | `sw0` (`=0`) | `sw1` (`=1`) | Delta |
+|---|---:|---:|---:|
+| `.text` | `1,153,693 B` | `1,131,737 B` | **`-21,956 B` (`-1.90%`)** |
+| `callgrind` `I refs` (exact) | `60,867,271` | `60,867,131` | **`-140` (`-0.00023%`)** |
+
+(Note: building `cssparser` without `--target x86_64-unknown-linux-gnu` on
+`big-vps` — i.e., compiling host proc-macros/build scripts with pliron — hit
+`compiler/fallback mismatch L522`; separate from `SWITCHSHAPE`, not investigated
+here. With `--target`, matching `bench/heldout/run.py`, both `sw0` and `sw1`
+built cleanly.)
+
+macOS follow-up investigation confirming why the apparent `+0.30M/+1.41M/+2.31M`
+delta on `rust-html-rewriter` was noise:
 
 1. **Neither (a) call overhead nor (b) lost discriminant elimination explains it.**
    Disassembly of the two documented victim functions shows `pliron` got **zero**
@@ -181,14 +195,14 @@ and monotonicity across bottom-up rounds.
 
 ## Filed follow-up items
 
-1. **Deterministic Linux `callgrind` check** of `PLIRON_INLINE_SWITCHSHAPE=1`
-   on `rust-html-rewriter` (and flip if `0.00%` runtime delta as expected from
-   the mnemonic diff).
-2. **`OnAttributesExpr::compile_expr` closure duplication of vectorized
+1. **`OnAttributesExpr::compile_expr` closure duplication of vectorized
    `eq_ignore_ascii_case`** (`20 syms, ~14.9 KB vs LLVM ~2.4 KB`) — next in
    queue (`lol_html-2.7.0` confirmed present in cargo cache).
-3. **Minor codegen quality item (filed):** `eq_ci` (`i8x16` `band` reduction in
+2. **Minor codegen quality item (filed):** `eq_ci` (`i8x16` `band` reduction in
    `pliron-clif-opt/src/loopvec.rs`) emits a 4-step `ext.16b + and.16b` tree
    instead of aarch64 `uminv.16b` (`vendor/cranelift/codegen/src/isa/aarch64/`
    currently has no `uminv` instruction). Standalone `eq_ci` is `480 B` vs
    LLVM's `300 B`.
+3. **Separate note:** compiling `cssparser`'s host proc-macros/build scripts
+   through pliron on `x86_64-unknown-linux-gnu` (omitting `--target`) hit
+   `compiler/fallback mismatch L522`.

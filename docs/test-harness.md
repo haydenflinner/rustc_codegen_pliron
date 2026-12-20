@@ -115,6 +115,24 @@ harness/memattr.py [--crates syn,regex-syntax,kernels] [--matrix full|quick]
 Verified 2026-12-20 on macOS `arm64` (`50082a2c`, `syn,regex-syntax,kernels`,
 12 variants × 2 runs in 1m 44s).
 
+### macOS instruction-count noise floor (`/usr/bin/time -l`)
+
+On short held-out binaries (~5 ms), macOS `/usr/bin/time -l` `instructions
+retired` is **not** deterministic even on an unchanged binary. Measured
+2026-12-20 across 15 back-to-back runs of `rust-html-rewriter` (`default.input`,
+732 KB, four static selectors):
+
+- `llvm`: median `104.51M`, range `[102.40M, 110.52M]` (**`8.12M` spread**, `sd = 2.19M`)
+- `pliron`: median `110.51M`, range `[109.18M, 114.34M]` (`5.16M` spread, `sd = 1.56M`)
+- `pliron` with `PLIRON_INLINE_SWITCHSHAPE=1` (mnemonic-identical on every hot function):
+  median `112.64M`, range `[110.89M, 115.30M]` (`4.41M` spread, `sd = 1.26M`)
+
+In `ab.py --prof`, `mach_absolute_time` alone shifted `1569 -> 1938` samples
+(`+3.69%` of total cycles) between two otherwise identical runs. Treat macOS
+retired-instruction deltas below **~2M (~2%)** on short binaries as below the
+noise floor unless backed by a mnemonic diff or deterministic `valgrind
+--tool=callgrind` counts on Linux (`big-vps`).
+
 ### ICEs
 
 All rustc invocations get `RUSTC_ICE=target/harness/ices`, so ICE dumps land
