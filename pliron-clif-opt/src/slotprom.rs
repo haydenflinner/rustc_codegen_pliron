@@ -131,18 +131,22 @@ fn promo_member(w: &Web, notrap: bool) -> Option<(StackSlot, i64)> {
 /// slot member's range (`ty: None` keeps the bytes on memory); an `ANY`
 /// member can't be bounded and escapes its slot.
 #[allow(clippy::too_many_arguments)]
-fn access(
+fn access<'a>(
     w: &Web,
     i: Inst,
     func: &Function,
     off: i64,
     bytes: i64,
     ty: Option<Type>,
-    accs: &mut FxHashMap<StackSlot, Vec<Acc>>,
-    esc: &mut Vec<StackSlot>,
+    accs: &mut crate::arena::ArenaMap<'a, StackSlot, crate::arena::ArenaVec<'a, Acc>>,
+    esc: &mut crate::arena::ArenaVec<'a, StackSlot>,
+    arena: crate::arena::BumpRef<'a>,
 ) {
     match promo_member(w, loadfwd::notrap(func, i)) {
-        Some((ss, o)) => accs.entry(ss).or_default().push(Acc {
+        Some((ss, o)) => accs
+            .entry(ss)
+            .or_insert_with(|| crate::arena::vec_in(arena))
+            .push(Acc {
             off: o.wrapping_add(off),
             bytes,
             ty,
@@ -153,7 +157,9 @@ fn access(
                 if o == webroot::ANY {
                     esc.push(ss);
                 } else {
-                    accs.entry(ss).or_default().push(Acc {
+                    accs.entry(ss)
+                        .or_insert_with(|| crate::arena::vec_in(arena))
+                        .push(Acc {
                         off: o.wrapping_add(off),
                         bytes,
                         ty: None,
@@ -470,6 +476,7 @@ fn run_lt_inner(
     if func.sized_stack_slots.is_empty() || nblocks > MAX_BLOCKS {
         return 0;
     }
+    crate::arena::with_tls_scope(|arena| {
     let max_accs = crate::env_get("PLIRON_SLOTPROM_ACCS")
         .and_then(|s| s.parse().ok())
         .unwrap_or(MAX_ACCS);
@@ -490,8 +497,9 @@ fn run_lt_inner(
     let t1 = timer.then(std::time::Instant::now);
 
     // Reachable blocks only — dead blocks' accesses stay on memory.
-    let mut reach: FxHashSet<Block> = FxHashSet::default();
-    let mut st = vec![entry];
+    let mut reach: crate::arena::ArenaSet<'_, Block> = crate::arena::set_in(arena);
+    let mut st = crate::arena::vec_with_capacity_in(nblocks, arena);
+    st.push(entry);
     while let Some(b) = st.pop() {
         if reach.insert(b) {
             st.extend(cfg.succ_iter(b));
@@ -499,8 +507,9 @@ fn run_lt_inner(
     }
 
     // Per-slot access lists; `bad` = escaped slots.
-    let mut accs: FxHashMap<StackSlot, Vec<Acc>> = FxHashMap::default();
-    let mut bad: FxHashSet<StackSlot> = FxHashSet::default();
+    let mut accs: crate::arena::ArenaMap<'_, StackSlot, crate::arena::ArenaVec<'_, Acc>> =
+        crate::arena::map_in(arena);
+    let mut bad: crate::arena::ArenaSet<'_, StackSlot> = crate::arena::set_in(arena);
     if keep_keyed {
         bad.extend(func.sized_stack_slots.iter().filter(|(_, d)| d.key.is_some()).map(|(ss, _)| ss));
     }
@@ -508,7 +517,9 @@ fn run_lt_inner(
     // the operand's offset in the slot, and the bytes the callee can
     // reach through it (`arg_extent`; `u64::MAX` = unknown = whole
     // slot). Promoted fields sync only where the call can touch them.
-    let mut sync_calls: FxHashMap<StackSlot, Vec<(Inst, i64, u64)>> = FxHashMap::default();
+    let mut sync_calls: crate::arena::ArenaMap<'_, StackSlot, crate::arena::ArenaVec<'_, (Inst, i64, u64)>> =
+        crate::arena::map_in(arena);
+    let mut esc: crate::arena::ArenaVec<'_, StackSlot> = crate::arena::vec_in(arena);
     for b in func.layout.blocks() {
         if !reach.contains(&b) {
             continue;
@@ -527,7 +538,7 @@ fn run_lt_inner(
                     continue;
                 }
                 let data = &func.dfg.insts[i];
-                let mut esc: Vec<StackSlot> = Vec::new();
+                esc.clear();
                 match data {
                     InstructionData::Load {
                         opcode,
@@ -546,6 +557,7 @@ fn run_lt_inner(
                                 plain.then_some(rty),
                                 &mut accs,
                                 &mut esc,
+                                arena,
                             ),
                             None => esc.extend(w.slots.iter().map(|&(s, _)| s)),
                         }
@@ -568,6 +580,7 @@ fn run_lt_inner(
                                     plain.then_some(vty),
                                     &mut accs,
                                     &mut esc,
+                                    arena,
                                 ),
                                 None => esc.extend(w.slots.iter().map(|&(s, _)| s)),
                             }
@@ -618,7 +631,9 @@ fn run_lt_inner(
                                     off = 0;
                                     ext = u64::MAX;
                                 }
-                                let ss_ = sync_calls.entry(ss).or_default();
+                                let ss_ = sync_calls
+                                    .entry(ss)
+                                    .or_insert_with(|| crate::arena::vec_in(arena));
                                 if !ss_.contains(&(i, off, ext)) {
                                     ss_.push((i, off, ext));
                                     if pliron_cfg::tracing_on()
@@ -658,7 +673,7 @@ fn run_lt_inner(
                     _ if k >= nargs => {}
                     _ => esc.extend(w.slots.iter().map(|&(s, _)| s)),
                 }
-                for ss in esc {
+                for &ss in &esc {
                     if pliron_cfg::tracing_on()
                         && tracing::enabled!(target: "pliron::slotprom", tracing::Level::DEBUG)
                         && !bad.contains(&ss)
@@ -715,11 +730,12 @@ fn run_lt_inner(
     // A byte range partially overlapped by another access stays on memory
     // (its bytes are still read/written through the slot), as do ranges
     // touched by narrow ops or with mixed types.
-    let mut fields: Vec<Field> = Vec::new();
-    let mut slot_accs: FxHashMap<StackSlot, usize> = FxHashMap::default();
+    let mut fields: crate::arena::ArenaVec<'_, Field> = crate::arena::vec_in(arena);
+    let mut slot_accs: crate::arena::ArenaMap<'_, StackSlot, usize> = crate::arena::map_in(arena);
+    let mut ranges: crate::arena::ArenaVec<'_, (i64, i64)> = crate::arena::vec_in(arena);
     for (slot, list) in &accs {
         slot_accs.insert(*slot, list.len());
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        ranges.clear();
         for a in list {
             let rr = (a.off, a.bytes);
             if !ranges.contains(&rr) {
@@ -782,13 +798,15 @@ fn run_lt_inner(
         if !pliron_cfg::env_is("PLIRON_SLOTPROM_EVICT", "1") {
             return 0;
         }
-        let mut by_field: FxHashMap<StackSlot, usize> = FxHashMap::default();
+        let mut by_field: crate::arena::ArenaMap<'_, StackSlot, usize> = crate::arena::map_in(arena);
         for f in &fields {
             *by_field.entry(f.slot).or_default() += 1;
         }
-        let mut order: Vec<StackSlot> = by_field.keys().copied().collect();
+        let mut order: crate::arena::ArenaVec<'_, StackSlot> =
+            crate::arena::vec_with_capacity_in(by_field.len(), arena);
+        order.extend(by_field.keys().copied());
         order.sort_by_key(|s| (slot_accs.get(s).copied().unwrap_or(0), by_field[s]));
-        let mut drop = FxHashSet::default();
+        let mut drop = crate::arena::set_in(arena);
         let mut n = fields.len();
         for s in order {
             if n <= MAX_FIELDS {
@@ -820,8 +838,10 @@ fn run_lt_inner(
         fields.truncate(n);
     }
 
-    let mut blk_ix: FxHashMap<Block, u32> = FxHashMap::default();
-    let mut blocks_vec: Vec<Block> = Vec::new();
+    let mut blk_ix: crate::arena::ArenaMap<'_, Block, u32> =
+        crate::arena::map_with_capacity_in(nblocks, arena);
+    let mut blocks_vec: crate::arena::ArenaVec<'_, Block> =
+        crate::arena::vec_with_capacity_in(nblocks, arena);
     for (ix, b) in func.layout.blocks().enumerate() {
         blk_ix.insert(b, ix as u32);
         blocks_vec.push(b);
@@ -834,7 +854,8 @@ fn run_lt_inner(
 
     // Each access inst's slot site — field-invariant, so it is computed
     // once here rather than per field inside the livein scan.
-    let mut sites: FxHashMap<Inst, (Option<(StackSlot, i64)>, bool)> = FxHashMap::default();
+    let mut sites: crate::arena::ArenaMap<'_, Inst, (Option<(StackSlot, i64)>, bool)> =
+        crate::arena::map_in(arena);
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
             let s = match func.dfg.insts[i] {
@@ -861,17 +882,22 @@ fn run_lt_inner(
     // (slot, off) → field index and inst → its synced slots: the ue/def
     // scan below walks each inst once for *all* fields rather than once
     // per field.
-    let field_ix: FxHashMap<(StackSlot, i64), usize> = fields
-        .iter()
-        .enumerate()
-        .map(|(fi, f)| ((f.slot, f.off), fi))
-        .collect();
-    let mut slot_fields: FxHashMap<StackSlot, Vec<usize>> = FxHashMap::default();
+    let mut field_ix: crate::arena::ArenaMap<'_, (StackSlot, i64), usize> =
+        crate::arena::map_with_capacity_in(fields.len(), arena);
     for (fi, f) in fields.iter().enumerate() {
-        slot_fields.entry(f.slot).or_default().push(fi);
+        field_ix.insert((f.slot, f.off), fi);
+    }
+    let mut slot_fields: crate::arena::ArenaMap<'_, StackSlot, crate::arena::ArenaVec<'_, usize>> =
+        crate::arena::map_in(arena);
+    for (fi, f) in fields.iter().enumerate() {
+        slot_fields
+            .entry(f.slot)
+            .or_insert_with(|| crate::arena::vec_in(arena))
+            .push(fi);
     }
     // Narrow loads inside a container field: inst → (field, byte delta).
-    let mut contained: FxHashMap<Inst, (usize, i64)> = FxHashMap::default();
+    let mut contained: crate::arena::ArenaMap<'_, Inst, (usize, i64)> =
+        crate::arena::map_in(arena);
     for (&i, &(s, st)) in &sites {
         let Some((ss, off)) = s else { continue };
         if st {
@@ -893,29 +919,44 @@ fn run_lt_inner(
             contained.insert(i, (fi, off - fields[fi].off));
         }
     }
-    let mut sync_inst_slots: FxHashMap<Inst, Vec<(StackSlot, i64, u64)>> = FxHashMap::default();
+    let mut sync_inst_slots: crate::arena::ArenaMap<'_, Inst, crate::arena::ArenaVec<'_, (StackSlot, i64, u64)>> =
+        crate::arena::map_in(arena);
     for (slot, insts) in &sync_calls {
         for &(i, off, ext) in insts {
-            sync_inst_slots.entry(i).or_default().push((*slot, off, ext));
+            sync_inst_slots
+                .entry(i)
+                .or_insert_with(|| crate::arena::vec_in(arena))
+                .push((*slot, off, ext));
         }
     }
 
     // Lifetime kills of slots with fields: at a block's top, or right
     // after an inst.
-    let mut kill_top: FxHashMap<Block, Vec<StackSlot>> = FxHashMap::default();
-    let mut kill_after: FxHashMap<Inst, Vec<StackSlot>> = FxHashMap::default();
+    let mut kill_top: crate::arena::ArenaMap<'_, Block, crate::arena::ArenaVec<'_, StackSlot>> =
+        crate::arena::map_in(arena);
+    let mut kill_after: crate::arena::ArenaMap<'_, Inst, crate::arena::ArenaVec<'_, StackSlot>> =
+        crate::arena::map_in(arena);
     for k in kills {
         if !slot_fields.contains_key(&k.slot) {
             continue;
         }
         match k.anchor {
-            None => kill_top.entry(k.block).or_default().push(k.slot),
-            Some(a) => kill_after.entry(a).or_default().push(k.slot),
+            None => kill_top
+                .entry(k.block)
+                .or_insert_with(|| crate::arena::vec_in(arena))
+                .push(k.slot),
+            Some(a) => kill_after
+                .entry(a)
+                .or_insert_with(|| crate::arena::vec_in(arena))
+                .push(k.slot),
         }
     }
     // A kill counts as a store for liveness: the field's bytes are dead
     // above it.
-    let kill_def = |slots: &[StackSlot], ix: usize, stored: &mut [bool], defs: &mut [Vec<bool>]| {
+    let kill_def = |slots: &[StackSlot],
+                    ix: usize,
+                    stored: &mut [bool],
+                    defs: &mut [crate::arena::ArenaVec<'_, bool>]| {
         for ss in slots {
             for &fi in &slot_fields[ss] {
                 stored[fi] = true;
@@ -926,9 +967,23 @@ fn run_lt_inner(
 
     // Per field: upward-exposed use (ue) and any-store (def) per block,
     // then livein[b] = ue[b] | (liveout[b] & !def[b]) to a fixpoint.
-    let mut ues: Vec<Vec<bool>> = vec![vec![false; nblocks]; fields.len()];
-    let mut defs: Vec<Vec<bool>> = vec![vec![false; nblocks]; fields.len()];
-    let mut stored: Vec<bool> = vec![false; fields.len()];
+    let mut ues: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, bool>> =
+        crate::arena::vec_with_capacity_in(fields.len(), arena);
+    ues.resize_with(fields.len(), || {
+        let mut v = crate::arena::vec_with_capacity_in(nblocks, arena);
+        v.resize(nblocks, false);
+        v
+    });
+    let mut defs: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, bool>> =
+        crate::arena::vec_with_capacity_in(fields.len(), arena);
+    defs.resize_with(fields.len(), || {
+        let mut v = crate::arena::vec_with_capacity_in(nblocks, arena);
+        v.resize(nblocks, false);
+        v
+    });
+    let mut stored: crate::arena::ArenaVec<'_, bool> =
+        crate::arena::vec_with_capacity_in(fields.len(), arena);
+    stored.resize(fields.len(), false);
     for b in func.layout.blocks() {
         let ix = blk_ix[&b] as usize;
         stored.fill(false);
@@ -936,7 +991,7 @@ fn run_lt_inner(
             kill_def(slots, ix, &mut stored, &mut defs);
         }
         // The kill after the previous inst (the loop body `continue`s).
-        let mut pending: Option<&Vec<StackSlot>> = None;
+        let mut pending: Option<&crate::arena::ArenaVec<'_, StackSlot>> = None;
         for i in func.layout.block_insts(b) {
             if let Some(slots) = pending.take() {
                 kill_def(slots, ix, &mut stored, &mut defs);
@@ -967,17 +1022,20 @@ fn run_lt_inner(
             }
         }
     }
-    let mut liveins: Vec<Vec<bool>> = Vec::new();
-    let mut kept: Vec<usize> = Vec::new();
+    let mut liveins: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, bool>> =
+        crate::arena::vec_with_capacity_in(fields.len(), arena);
+    let mut kept: crate::arena::ArenaVec<'_, usize> =
+        crate::arena::vec_with_capacity_in(fields.len(), arena);
+    let mut wl: crate::arena::ArenaVec<'_, u32> = crate::arena::vec_in(arena);
     for (fi, f) in fields.iter().enumerate() {
-        let ue = std::mem::take(&mut ues[fi]);
+        let ue = std::mem::replace(&mut ues[fi], crate::arena::vec_in(arena));
         let def = &defs[fi];
         // Backward-propagation worklist: a block is live-in when any
         // successor is, unless it stores the field itself. One visit per
         // edge — a chain CFG would otherwise cost a full block scan per
         // fixpoint round (O(blocks²) per field).
         let mut livein = ue;
-        let mut wl: Vec<u32> = Vec::new();
+        wl.clear();
         for (ix, &x) in livein.iter().enumerate() {
             if x {
                 wl.push(ix as u32);
@@ -1026,9 +1084,13 @@ fn run_lt_inner(
         && !sync_calls.is_empty()
     {
         let w = |b: Option<Block>| b.map_or(0, |b| u64::from(weight.get(&b).copied().unwrap_or(1)));
-        let mut benefit: FxHashMap<StackSlot, u64> = FxHashMap::default();
-        let nkept: FxHashSet<StackSlot> = kept.iter().map(|&fi| fields[fi].slot).collect();
-        let kept_set: FxHashSet<usize> = kept.iter().copied().collect();
+        let mut benefit: crate::arena::ArenaMap<'_, StackSlot, u64> = crate::arena::map_in(arena);
+        let mut nkept = crate::arena::set_with_capacity_in(kept.len(), arena);
+        let mut kept_set = crate::arena::set_with_capacity_in(kept.len(), arena);
+        for &fi in &kept {
+            nkept.insert(fields[fi].slot);
+            kept_set.insert(fi);
+        }
         for (&i, &(s, _)) in &sites {
             if let Some((ss, off)) = s
                 && let Some(fi) = field_ix.get(&(ss, off)).copied().or_else(|| contained.get(&i).map(|c| c.0))
@@ -1038,7 +1100,7 @@ fn run_lt_inner(
                 *benefit.entry(ss).or_default() += w(func.layout.inst_block(i));
             }
         }
-        let mut drop_slots: FxHashSet<StackSlot> = FxHashSet::default();
+        let mut drop_slots: crate::arena::ArenaSet<'_, StackSlot> = crate::arena::set_in(arena);
         for (slot, insts) in &sync_calls {
             if !nkept.contains(slot) {
                 continue;
@@ -1070,9 +1132,9 @@ fn run_lt_inner(
             }
         }
         if !drop_slots.is_empty() {
-            let mut k2 = Vec::new();
-            let mut l2 = Vec::new();
-            for (fi, l) in kept.drain(..).zip(liveins.drain(..)) {
+            let mut k2 = crate::arena::vec_with_capacity_in(kept.len(), arena);
+            let mut l2 = crate::arena::vec_with_capacity_in(liveins.len(), arena);
+            for (fi, l) in kept.into_iter().zip(liveins.into_iter()) {
                 if !drop_slots.contains(&fields[fi].slot) {
                     k2.push(fi);
                     l2.push(l);
@@ -1090,22 +1152,27 @@ fn run_lt_inner(
     // only the ones the operand's extent can reach — and for try_call
     // terminators the single-pred destination blocks whose tops get the
     // reloads (normal + exception edges alike).
-    let mut sync: FxHashMap<Inst, Vec<usize>> = FxHashMap::default();
-    let mut reload_top: FxHashMap<Block, Vec<usize>> = FxHashMap::default();
+    let mut sync: crate::arena::ArenaMap<'_, Inst, crate::arena::ArenaVec<'_, usize>> =
+        crate::arena::map_in(arena);
+    let mut reload_top: crate::arena::ArenaMap<'_, Block, crate::arena::ArenaVec<'_, usize>> =
+        crate::arena::map_in(arena);
+    let mut kis: crate::arena::ArenaVec<'_, usize> = crate::arena::vec_in(arena);
     for (slot, insts) in &sync_calls {
         for &(i, off, ext) in insts {
-            let kis: Vec<usize> = kept
-                .iter()
-                .enumerate()
-                .filter(|&(_, &fi)| fields[fi].slot == *slot && covers(&fields[fi], off, ext))
-                .map(|(ki, _)| ki)
-                .collect();
+            kis.clear();
+            for (ki, &fi) in kept.iter().enumerate() {
+                if fields[fi].slot == *slot && covers(&fields[fi], off, ext) {
+                    kis.push(ki);
+                }
+            }
             if kis.is_empty() {
                 continue;
             }
             // A call can take several promoted slots — accumulate the
             // field sets; a plain `insert` would drop all but the last.
-            sync.entry(i).or_default().extend(kis.iter().copied());
+            sync.entry(i)
+                .or_insert_with(|| crate::arena::vec_in(arena))
+                .extend(kis.iter().copied());
             if matches!(
                 func.dfg.insts[i].opcode(),
                 Opcode::TryCall | Opcode::TryCallIndirect
@@ -1114,7 +1181,7 @@ fn run_lt_inner(
                 for bc in dfg.insts[i].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
                     reload_top
                         .entry(bc.block(&dfg.value_lists))
-                        .or_default()
+                        .or_insert_with(|| crate::arena::vec_in(arena))
                         .extend(kis.iter().copied());
                 }
             }
@@ -1137,19 +1204,21 @@ fn run_lt_inner(
                 .map_or(&[][..], |v| &v[..])
         })
         .collect();
-    let mut dbg: Vec<(Value, u32)> = Vec::new();
+    let mut dbg: crate::arena::ArenaVec<'_, (Value, u32)> = crate::arena::vec_in(arena);
     for &fi in &kept {
         func.sized_stack_slots[fields[fi].slot].key = None;
     }
 
     // New params: every reachable livein block gets one per kept field
     // (entry gets a materialized undef instead — it has no preds).
-    let mut params: Vec<FxHashMap<u32, Value>> = vec![FxHashMap::default(); kept.len()];
+    let mut params: crate::arena::ArenaVec<'_, crate::arena::ArenaMap<'_, u32, Value>> =
+        crate::arena::vec_with_capacity_in(kept.len(), arena);
+    params.resize_with(kept.len(), || crate::arena::map_in(arena));
     // Every materialized undef: a sync writeback of one stores undefined
     // bytes over undefined memory, a no-op (an sret temp passed to its
     // callee got 64 bytes of zeroing before each call: pulldown's
     // `Parser::next` -> `item_to_event`).
-    let mut undefs: FxHashSet<Value> = FxHashSet::default();
+    let mut undefs: crate::arena::ArenaSet<'_, Value> = crate::arena::set_in(arena);
     for (ki, &fi) in kept.iter().enumerate() {
         for b in func.layout.blocks().collect::<Vec<_>>() {
             let ix = blk_ix[&b] as usize;
@@ -1180,7 +1249,8 @@ fn run_lt_inner(
 
     // field index → kept index: the per-inst site check can't afford
     // linear `position` scans.
-    let mut kept_ix: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut kept_ix: crate::arena::ArenaMap<'_, usize, usize> =
+        crate::arena::map_with_capacity_in(kept.len(), arena);
     for (ki, &fi) in kept.iter().enumerate() {
         kept_ix.insert(fi, ki);
     }
@@ -1201,13 +1271,13 @@ fn run_lt_inner(
     let pty = crate::target::ptr_type(target);
     // Rewrite: alias loads, drop stores, append reaching values on edges.
     let mut n = 0;
-    let mut writebacks: Vec<(Inst, usize)> = Vec::new();
+    let mut writebacks: crate::arena::ArenaVec<'_, (Inst, usize)> = crate::arena::vec_in(arena);
     // Post-call reloads → their field: right after one, that field's
     // memory holds the reloaded value, and nothing touches it until the
     // next synced call (promoted stores are dropped; that call reloads
     // again). Only for the same field: the program may copy the value
     // into another field, whose memory doesn't hold it (blind-sig).
-    let mut reloads: FxHashMap<Value, usize> = FxHashMap::default();
+    let mut reloads: crate::arena::ArenaMap<'_, Value, usize> = crate::arena::map_in(arena);
     for b in func.layout.blocks().collect::<Vec<_>>() {
         if !reach.contains(&b) {
             // A dead block's accesses stay on memory, but its edges into
@@ -1218,25 +1288,27 @@ fn run_lt_inner(
             // slotprom: std `net::tcp::IntoIncoming::next` failed the
             // verifier with a short `brif`.
             if let Some(term) = func.layout.last_inst(b) {
-                let adds: Vec<Vec<Value>> = {
+                let mut adds: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, Value>> =
+                    crate::arena::vec_in(arena);
+                {
                     let dfg = &func.dfg;
-                    dfg.insts[term]
+                    for bc in dfg.insts[term]
                         .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
-                        .iter()
-                        .map(|bc| {
-                            let d = bc.block(&dfg.value_lists);
-                            match blk_ix.get(&d) {
-                                Some(&dix) if reach.contains(&d) => kept
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(ki, _)| liveins[*ki][dix as usize])
-                                    .map(|(ki, _)| fallback[ki])
-                                    .collect(),
-                                _ => Vec::new(),
+                    {
+                        let d = bc.block(&dfg.value_lists);
+                        let mut vs = crate::arena::vec_in(arena);
+                        if let Some(&dix) = blk_ix.get(&d)
+                            && reach.contains(&d)
+                        {
+                            for (ki, _) in kept.iter().enumerate() {
+                                if liveins[ki][dix as usize] {
+                                    vs.push(fallback[ki]);
+                                }
                             }
-                        })
-                        .collect()
-                };
+                        }
+                        adds.push(vs);
+                    }
+                }
                 let dfg = &mut func.dfg;
                 for (bc, vs) in dfg.insts[term]
                     .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
@@ -1251,7 +1323,9 @@ fn run_lt_inner(
             continue;
         }
         let bix = blk_ix[&b] as usize;
-        let mut cur: Vec<Option<Value>> = vec![None; kept.len()];
+        let mut cur: crate::arena::ArenaVec<'_, Option<Value>> =
+            crate::arena::vec_with_capacity_in(kept.len(), arena);
+        cur.resize(kept.len(), None);
         for (ki, _) in kept.iter().enumerate() {
             if liveins[ki][bix] {
                 cur[ki] = params[ki].get(&(bix as u32)).copied();
@@ -1266,7 +1340,7 @@ fn run_lt_inner(
         // stale value over the callee's writes.
         if let Some(kis) = reload_top.get(&b) {
             let mut pos = FuncCursor::new(func).at_first_insertion_point(b);
-            let mut sas: FxHashMap<StackSlot, Value> = FxHashMap::default();
+            let mut sas: crate::arena::ArenaMap<'_, StackSlot, Value> = crate::arena::map_in(arena);
             for &ki in kis {
                 let f = fields[kept[ki]];
                 let sa = *sas
@@ -1299,7 +1373,7 @@ fn run_lt_inner(
                 // operand's memory, so promoted fields become stores.
                 // (cur=None ⇒ the field's bytes are untouched on this
                 // path — nothing to push.)
-                let mut sas: FxHashMap<StackSlot, Value> = FxHashMap::default();
+                let mut sas: crate::arena::ArenaMap<'_, StackSlot, Value> = crate::arena::map_in(arena);
                 {
                     let mut pos = FuncCursor::new(func).at_inst(i);
                     for &ki in kis {
@@ -1405,27 +1479,27 @@ fn run_lt_inner(
         // storage if `append_argument` has to grow the list.
         // First resolve which destinations need which extra args while the
         // value list pool is only borrowed immutably.
-        let adds: Vec<Vec<Value>> = {
+        let mut adds: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, Value>> =
+            crate::arena::vec_in(arena);
+        {
             let dfg = &func.dfg;
-            dfg.insts[term]
+            for bc in dfg.insts[term]
                 .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
-                .iter()
-                .map(|bc| {
-                    let d = bc.block(&dfg.value_lists);
-                    let Some(&dix) = blk_ix.get(&d) else {
-                        return Vec::new();
-                    };
-                    if !reach.contains(&d) {
-                        return Vec::new();
+            {
+                let d = bc.block(&dfg.value_lists);
+                let mut vs = crate::arena::vec_in(arena);
+                if let Some(&dix) = blk_ix.get(&d)
+                    && reach.contains(&d)
+                {
+                    for (ki, _) in kept.iter().enumerate() {
+                        if liveins[ki][dix as usize] {
+                            vs.push(cur[ki].unwrap_or(fallback[ki]));
+                        }
                     }
-                    kept.iter()
-                        .enumerate()
-                        .filter(|(ki, _)| liveins[*ki][dix as usize])
-                        .map(|(ki, _)| cur[ki].unwrap_or(fallback[ki]))
-                        .collect()
-                })
-                .collect()
-        };
+                }
+                adds.push(vs);
+            }
+        }
         let dfg = &mut func.dfg;
         for (bc, vs) in dfg.insts[term]
             .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
@@ -1447,8 +1521,9 @@ fn run_lt_inner(
     // explicit 0, past telling apart), and `parse_block`'s special-byte
     // loop wrote its callback's last result back before each call.
     if !writebacks.is_empty() && pliron_cfg::env_is("PLIRON_SLOTPROM_UNDEFPARAM", "1") {
-        let mut pos_of: FxHashMap<Value, (Block, usize)> = FxHashMap::default();
-        let mut field_of: FxHashMap<Value, usize> = FxHashMap::default();
+        let mut pos_of: crate::arena::ArenaMap<'_, Value, (Block, usize)> =
+            crate::arena::map_in(arena);
+        let mut field_of: crate::arena::ArenaMap<'_, Value, usize> = crate::arena::map_in(arena);
         for (ki, m) in params.iter().enumerate() {
             for &v in m.values() {
                 if let ValueDef::Param(b, k) = func.dfg.value_def(v) {
@@ -1457,45 +1532,54 @@ fn run_lt_inner(
                 }
             }
         }
-        let keys: FxHashSet<(Block, usize)> = pos_of.values().copied().collect();
-        let mut und: FxHashSet<Value> = pos_of.keys().copied().collect();
+        let mut keys = crate::arena::set_with_capacity_in(pos_of.len(), arena);
+        let mut und = crate::arena::set_with_capacity_in(pos_of.len(), arena);
+        for (&k, &v) in &pos_of {
+            keys.insert(v);
+            und.insert(k);
+        }
         // Incoming args per (block, param index).
-        let mut inc: FxHashMap<(Block, usize), Vec<Option<Value>>> = FxHashMap::default();
+        let mut inc: crate::arena::ArenaMap<'_, (Block, usize), crate::arena::ArenaVec<'_, Option<Value>>> =
+            crate::arena::map_in(arena);
+        let mut args_buf = crate::arena::vec_in(arena);
         for b in func.layout.blocks() {
             let Some(t) = func.layout.last_inst(b) else { continue };
             let dfg = &func.dfg;
             for bc in dfg.insts[t].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
                 let d = bc.block(&dfg.value_lists);
-                let args: Vec<BlockArg> = bc.args(&dfg.value_lists).collect();
-                for (k, a) in args.iter().enumerate() {
+                args_buf.clear();
+                args_buf.extend(bc.args(&dfg.value_lists));
+                for (k, a) in args_buf.iter().enumerate() {
                     if keys.contains(&(d, k)) {
                         let v = match a {
                             BlockArg::Value(v) => Some(dfg.resolve_aliases(*v)),
                             _ => None,
                         };
-                        inc.entry((d, k)).or_default().push(v);
+                        inc.entry((d, k))
+                            .or_insert_with(|| crate::arena::vec_in(arena))
+                            .push(v);
                     }
                 }
             }
         }
         loop {
-            let next: FxHashSet<Value> = und
-                .iter()
-                .copied()
-                .filter(|p| {
-                    inc.get(&pos_of[p]).is_none_or(|vs| {
-                        let ki = field_of[p];
-                        vs.iter().all(|v| {
-                            v.is_some_and(|v| {
-                                v == *p
-                                    || undefs.contains(&v)
-                                    || reloads.get(&v) == Some(&ki)
-                                    || (und.contains(&v) && field_of.get(&v) == Some(&ki))
-                            })
+            let mut next = crate::arena::set_with_capacity_in(und.len(), arena);
+            for &p in &und {
+                let ok = inc.get(&pos_of[&p]).is_none_or(|vs| {
+                    let ki = field_of[&p];
+                    vs.iter().all(|v| {
+                        v.is_some_and(|v| {
+                            v == p
+                                || undefs.contains(&v)
+                                || reloads.get(&v) == Some(&ki)
+                                || (und.contains(&v) && field_of.get(&v) == Some(&ki))
                         })
                     })
-                })
-                .collect();
+                });
+                if ok {
+                    next.insert(p);
+                }
+            }
             if next.len() == und.len() {
                 break;
             }
@@ -1515,6 +1599,7 @@ fn run_lt_inner(
     }
     crate::dbglabel::add(&mut func.dfg, &dbg);
     n
+    })
 }
 
 #[cfg(test)]

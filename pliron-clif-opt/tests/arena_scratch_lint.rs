@@ -20,6 +20,7 @@ const CONVERTED_FNS: &[(&str, &str)] = &[
     ("src/slotmerge.rs", "fn stale_markers("),
     ("src/proots.rs", "pub fn paramize<"),
     ("src/clifpeep.rs", "pub fn webmerge_ctx("),
+    ("src/slotprom.rs", "fn run_lt_inner("),
 ];
 
 const BANNED_CALLS: &[&str] = &[
