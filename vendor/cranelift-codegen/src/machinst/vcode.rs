@@ -60,7 +60,11 @@ pub(crate) fn clear_anymem_spill_offset() {
 /// PLIRON: `PLIRON_EDGEMERGE` key (see `VCode::edge_merge_key`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum EdgeItem {
-    Move(Allocation, Allocation),
+    /// `(from, to, remat_def)`: a reload replaced by `PLIRON_REMAT` emits
+    /// `self.insts[di].rematerialize(to)` instead of loading `from`, so it
+    /// must not share a canonical edge block with a plain reload or a remat
+    /// of a different definition.
+    Move(Allocation, Allocation, Option<usize>),
     Inst(crate::machinst::PlironEdgeInst),
 }
 type EdgeKey = (SmallVec<[EdgeItem; 4]>, BlockIndex, bool);
@@ -3292,6 +3296,7 @@ impl<I: VCodeInst> VCode<I> {
                             &loop_head,
                             &ra_edits_per_block,
                             edgemerge_inst > 0,
+                            remat_def.as_ref(),
                         )
                     })
                     .flatten()
@@ -7002,6 +7007,7 @@ impl<I: VCodeInst> VCode<I> {
         loop_head: &[bool],
         ra_edits_per_block: &[u32],
         allow_inst: bool,
+        remat_def: Option<&crate::FxHashMap<usize, usize>>,
     ) -> Option<(EdgeKey, bool)> {
         let bi = block.index();
         if block == self.entry || loop_head[bi] {
@@ -7023,11 +7029,32 @@ impl<I: VCodeInst> VCode<I> {
         {
             return None;
         }
+        let edit_base = regalloc.edits.as_ptr() as usize;
+        let edit_sz = core::mem::size_of::<(regalloc2::ProgPoint, Edit)>();
+        let edit_off = core::mem::offset_of!((regalloc2::ProgPoint, Edit), 1);
         let mut items: SmallVec<[EdgeItem; 4]> = smallvec![];
         let mut used_inst = false;
         for it in regalloc.block_insts_and_edits(self, block) {
             match it {
-                InstOrEdit::Edit(Edit::Move { from, to }) => items.push(EdgeItem::Move(*from, *to)),
+                InstOrEdit::Edit(edit @ Edit::Move { from, to }) => {
+                    let remat = if from.is_stack()
+                        && let Some(preg) = to.as_reg()
+                    {
+                        remat_def.and_then(|m| {
+                            let at = (edit as *const Edit) as usize;
+                            let ei = (at - edit_base - edit_off) / edit_sz;
+                            let v = regalloc.edit_vregs.get(ei).copied().flatten()?;
+                            let &di = m.get(&v.vreg())?;
+                            self.insts[di]
+                                .rematerialize(Writable::from_reg(Reg::from(preg)))
+                                .is_some()
+                                .then_some(di)
+                        })
+                    } else {
+                        None
+                    };
+                    items.push(EdgeItem::Move(*from, *to, remat));
+                }
                 InstOrEdit::Inst(i) if i == iix => {}
                 InstOrEdit::Inst(i) if allow_inst => {
                     let key = self.insts[i.index()]

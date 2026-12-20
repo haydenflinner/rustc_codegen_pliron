@@ -5046,6 +5046,24 @@ Regression: `pliron-clif-opt/tests/edgemerge_inst.rs`.
 
 ---
 
+`PLIRON_EDGEMERGE` keys `Edit::Move` with its `PLIRON_REMAT` definition
+(2026-12-20, unconditional correctness guard; `machinst/vcode.rs`):
+- `EdgeItem::Move(from, to, remat_def)` now includes `Option<usize>` for the
+  single-def instruction index that `PLIRON_REMAT` rematerializes at emission
+  time via `Output::edit_vregs` (checking
+  `self.insts[di].rematerialize(to).is_some()`, matching `remat_inst`).
+- Previously `edge_merge_key` keyed edits only on `(from, to)`, allowing two
+  edge blocks that both moved the same spill slot into the same register to
+  share one canonical copy even when one edit was rematerialized to a
+  different definition (or left as a plain reload). Emission then
+  rematerialized the canonical block's `edit_vregs` entry for both paths,
+  causing the `regex_search` miscompile (`regex-automata-0.4.19` `find_fwd`
+  rematting `mov 0x30(%rsp), %r10` to `lea 0x180(%rsp), %r10` for an aliased
+  edge block whose `stack6` held another value).
+- See `docs/history/2026-12-20-edgemerge-remat.md`.
+
+---
+
 Accept 256-bit and 512-bit hex literals in `ConstantData::from_str`
 (2026-12-19; `src/ir/constant.rs`):
 - Raises the `cleaned.len()` cap in `ConstantData::from_str` from `32` (128-bit)
