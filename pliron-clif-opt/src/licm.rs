@@ -2297,7 +2297,8 @@ pub fn run_spec(
         || (opts.gte && !crate::env_is("PLIRON_LICM_GTE", "0"));
     let (cfg, dt) = an.cfg_dt(func);
     la.compute(func, cfg, dt);
-    let ps = &loadfwd::param_src(func);
+    let ps_owned = an.lf_inputs(func).2.clone();
+    let ps = &ps_owned;
     let (iso, escapes, ncc) =
         loadfwd::isolated_escapes(func, noalias, ps, cfrozen, nocap, scoped_na);
     // `PLIRON_LICM_SLOTPROV=1` (opt-in): slots that escaped only by a

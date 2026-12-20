@@ -4702,12 +4702,12 @@ fn pre(
 /// escapes, typically left behind once every load out of the slot has been
 /// forwarded (`PLIRON_SLOT_DSE`). Returns the number of stores removed.
 pub fn dead_slot_stores(func: &mut Function) -> usize {
-    let ps = &param_src(func);
-    let na: &FxHashSet<Value> = &FxHashSet::default();
     let mut dead: FxHashSet<StackSlot> = func.sized_stack_slots.keys().collect();
     if dead.is_empty() {
         return 0;
     }
+    let ps = &param_src(func);
+    let na: &FxHashSet<Value> = &FxHashSet::default();
     let mut stores = Vec::new();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {

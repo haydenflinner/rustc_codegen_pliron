@@ -3801,19 +3801,32 @@ fn bypass_forwarders(
     };
     let entry = func.layout.entry_block();
     let blocks: Vec<Block> = func.layout.blocks().collect();
+    // Skip the whole use/escape scan when no non-entry block ends in a jump.
+    let has_fwd = blocks.iter().any(|&b| {
+        Some(b) != entry
+            && func.layout.last_inst(b).is_some_and(|term| {
+                matches!(func.dfg.insts[term], InstructionData::Jump { destination, .. }
+                    if destination.block(&func.dfg.value_lists) != b)
+            })
+    });
+    if !has_fwd {
+        return 0;
+    }
     // Block params used outside their own block: bypassing that block would
     // leave those uses undominated.
-    let mut escaping: FxHashSet<Value> = FxHashSet::default();
-    let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
+    let mut escaping: cranelift_codegen::entity::SecondaryMap<Value, bool> =
+        cranelift_codegen::entity::SecondaryMap::new();
+    let mut uses: cranelift_codegen::entity::SecondaryMap<Value, u32> =
+        cranelift_codegen::entity::SecondaryMap::new();
     for &x in &blocks {
         for i in func.layout.block_insts(x) {
             let mut note = |v: Value| {
                 let v = func.dfg.resolve_aliases(v);
-                *uses.entry(v).or_default() += 1;
+                uses[v] += 1;
                 if let ValueDef::Param(d, _) = func.dfg.value_def(v)
                     && d != x
                 {
-                    escaping.insert(v);
+                    escaping[v] = true;
                 }
             };
             func.dfg.inst_args(i).iter().for_each(|&v| note(v));
@@ -3835,7 +3848,7 @@ fn bypass_forwarders(
                 .dfg
                 .block_params(b)
                 .iter()
-                .any(|p| escaping.contains(p))
+                .any(|&p| escaping[p])
         {
             continue;
         }
@@ -3872,7 +3885,7 @@ fn bypass_forwarders(
         if !body.iter().all(|&i| {
             pure_op(func, i) && {
                 let r = func.dfg.first_result(i);
-                uses.get(&r).copied().unwrap_or(0) == local.get(&r).copied().unwrap_or(0)
+                uses[r] == local.get(&r).copied().unwrap_or(0)
             }
         }) {
             continue;
