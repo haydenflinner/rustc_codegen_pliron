@@ -38,6 +38,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_INLINE_LOOPCOMB`: shape dense warm-call `#[inline]`
+    // dispatchers (`nwarm >= 12` and `nwarm_ops < nwarm * 160`) down to the
+    // combinator hint band (`hint.min(2)`) even when called inside a loop
+    // (e.g. `num-bigint` `Mul::mul`: 21/965, `MulAssign`: 14/582 inside
+    // `BigUint::pow`). `ctime-v3` 14/14: geomean `0.99726x` (`-24,044 B`
+    // total; `num-bigint -7,116 B` `0.9697x`, `serde-derive -16,384 B`,
+    // `regex-syntax -912 B`, `serde-json +0 B`, wasm `+0 B`). `appbench-ext`:
+    // `ins 1.111x` (vs `1.111x`), `bigint_modpow 1.065x` ins / `1.009x` cyc.
+    // `heldout` 8-app non-PGO: `ins 1.0002x`, `wall 0.9700x`, `cyc 1.0044x`.
+    // Off switch: `PLIRON_INLINE_LOOPCOMB=0`.
+    "PLIRON_INLINE_LOOPCOMB",
     // 2026-12-20: `PLIRON_SWITCH_BITTEST`: native non-dead-default switches
     // that collapse into a single profitable `BitTest` cluster (`span < 64`,
     // `<= 3` distinct targets; `switch_gcc::single_bit_test`) emit a 64-bit
