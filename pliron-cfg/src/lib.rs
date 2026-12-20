@@ -38,6 +38,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_MEMSET_FWD_XBLK`: propagate constant-byte
+    // `memset` fill facts in `memcpyopt::memset_fwd_fn` across unique-pred
+    // edges and full multi-pred RPO intersections (for tracked non-escaping
+    // allocas that are both filled and copied-from in different blocks;
+    // `last_ms` stays per-block). Cuts `miniz-oxide` stack frames 546,768 ->
+    // 202,544 B (-344,224 B, 2.787x -> 1.032x LLVM; `ParamsOxide::new`
+    // 89,360 -> 48 B, `CompressorOxide::{default,new,with_params}` 89,456 ->
+    // 4,480 B) and 12-crate native `ctime-v3` sum 1.415x -> 0.928x
+    // (geomean 1.194x -> 1.099x; +0 B on the other 11 crates).
+    // Off switch: `PLIRON_MEMSET_FWD_XBLK=0`.
+    "PLIRON_MEMSET_FWD_XBLK",
     // 2026-12-19: `PLIRON_MTHELP`: when `cgupool::submit` hits
     // `PLIRON_CGU_INFLIGHT`, run one runnable pool unit on the main thread
     // instead of sleeping in `cv_wait` (`src/cgupool.rs`). Evaluated after
