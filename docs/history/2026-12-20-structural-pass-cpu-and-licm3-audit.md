@@ -46,3 +46,42 @@ Takeaway:
 2. **Gate `licm3` on `punroll` firing** (tracks a single `bool` on `Analysis`/`Pipe`, zero false skips, saves ~`200 ms` CPU on crates where `punroll` barely fires like `syn`).
 3. **Eliminate redundant `ControlFlowGraph::with_function` / `DominatorTree::with_function` builds** in `jumpthread.rs` (`1767, 1800, 1855, 1946, 2066, 3797, 4023, 4642, 4662, 5767`), `loadfwd.rs` (`3124, 3835, 3920, 4039`), and `ifconv.rs:855` by threading `an.cfg_dt(func)` through.
 4. **Alias compaction / `resolve_aliases` (`5.3%` of `jumpthread`, `5.7%` of `licm`)**: check whether passes are calling `resolve_aliases` redundantly immediately after `pipeline.rs:2285` already compacts aliases.
+
+## 4. Implementation & Measurement Results (Cuts 1–3, `haydenflinner/cold-pass-cpu`)
+
+Baseline: `a591bc62`, cold serial (`PLIRON_CGUPAR=0 PLIRON_PAR=0 PLIRON_STEPCACHE=0`), `fast` dylib, macOS M-series.
+
+### Cut (1): `licm3` idle gate (`f9c9d930` + O(1) cleanup)
+- **Invariant check:** Gating `licm3` solely on `punroll` firing is **NOT byte-identical** (`10/16` `regex-automata` CGUs and `2/16` `syn` CGUs differ because `looprot`/`brifsel`/`ivalign`/`constbr2`/`switchmap`/`bytescan` expose non-`punroll` hoists).
+- **Shipped shape:** Skip `licm3` iff `licm2` returned `0` with no `(num_insts, num_values, num_blocks)` change and no intervening mutating step fired (`PLIRON_LICM3_GATE=0` disables). Clearing `an.licm2_idle` on the first intervening mutation and at `s_licm3`, and dropping the O(blocks) `layout.blocks().count()` walk, eliminated the initial `+0.23%`/`+0.30%` retired-instruction regression from `f9c9d930`.
+- **Result:** `licm3` **`-24.5 ms` (`-11.6%`)** on `regex-automata` and **`-22.9 ms` (`-23.9%`)** on `syn`; **`0/16` byte diffs** on both.
+
+### Cut (2): `loadfwd` `na: &FxHashSet<Value>` replacement — **REVERTED (not the culprit)**
+- Deeper `samply` attribution inside `loadfwd::run_deref` (`719` total samples, `282` / `39.2%` hash leaf):
+  - `HashMap<Value, (), FxBuildHasher>::contains_key` (`na`) is only **`19/719` (`2.6%`)** (plus part of `13/719` `hash_one::<&Value>`).
+  - The actual majority of `loadfwd`'s hash cost is **`Avail = FxHashMap<Loc, Value>`** (`(Root, i64, Type) -> Value`: `transfer`, `kill`, `kill_stops`, `meet`, `RawIterRange`, ~`15%+` of `loadfwd::run_deref`), **`isolated_escapes_x::rmemo`** (`2.9%`), and **`NrMemo`**.
+- An internal `NaBuf`/`NaRef` (`[Value; 8]` inline linear scan with `FxHashSet` fallback, `0/16` byte diffs) was flat/slightly worse on exact retired instructions (`252,278,901,613 -> 252,344,660,877`, `+0.03%`). Reverted cleanly.
+
+### Cut (3): CFG/domtree caching across `jumpthread`/`mergechain`/`jtround`/`ifconv2`/`edgespec`/`niche`/`loadfwd`
+- Threaded `Analysis::take_cd` / `restore_cd` (with `Cd::rebuilt` skipping redundant `edge_fp` scans when untouched, and `spare_cfg`/`spare_dt` reuse when stale) into `s_mergechain` (also dropping the redundant unconditional `cd.stale()` before `rebind_exports` and adding `thread_join_tests_cd`), `s_jtround` (`fold_nulls_late_cd` + `Cd` loop reuse), `s_jumpthread` (`run_rnn_cd` + `fold_null_tests_cd`), `s_ifconv2` (invalidating `an` when `cparm` fires), `s_edgespec`, `split_niche_tests` (`an.cfg` on iter 0 + `an.invalidate` on change), and `loadfwd::run_deref` (reusing `cfg2` storage after `pre`).
+- **Pre-existing latent bug caught & fixed:** An edge-for-edge `restore_cd` assertion (gated to `cfg!(test) || PLIRON_VERIFY=full`) caught `edgespec::sweep_blocks` removing unreachable blocks *after* `cd.get(func)` without marking `cd.stale()`, leaving deleted predecessors in `cd` (`block77` in `block78`'s pred list in `regex-automata`). Fixed with `if !dead.is_empty() { ... cd.stale(); }`.
+- **Adversarial tests added (`jumpthread::tests`):** `thread_join_tests_cd_invalidates_on_fold`, `fold_nulls_late_cd_invalidates_on_branch_fold`, `split_niche_tests_invalidates_analysis_on_split`, `analysis_restore_cd_parks_stale_and_clears_la`, and `edgespec_sweep_blocks_marks_cd_stale`.
+
+### Combined Cold-Serial Headline (`a591bc62` → Cut 1+3, `PLIRON_TIMING=1`, `/usr/bin/time -l`)
+
+| Metric | `regex-automata` | `syn` |
+|---|---:|---:|
+| `.rcgu.o` byte diffs | **`0 / 16`** | **`0 / 16`** |
+| `*pipeline*` | `8,281.0 → 8,149.5 ms` (**`-131.5 ms`, `-1.6%`**) | `7,271.3 → 7,210.9 ms` (**`-60.3 ms`, `-0.8%`**) |
+| `licm3` | `211.7 → 187.2 ms` (**`-24.5 ms`, `-11.6%`**) | `96.0 → 73.1 ms` (**`-22.9 ms`, `-23.9%`**) |
+| `jumpthread` | `760.9 → 745.0 ms` (**`-15.9 ms`, `-2.1%`**) | `691.4 → 681.7 ms` (**`-9.7 ms`, `-1.4%`**) |
+| `mergechain` | `269.7 → 258.6 ms` (**`-11.1 ms`, `-4.1%`**) | `256.5 → 245.9 ms` (**`-10.6 ms`, `-4.1%`**) |
+| `jtround` | `77.0 → 71.2 ms` (**`-5.7 ms`, `-7.5%`**) | `80.3 → 74.0 ms` (**`-6.2 ms`, `-7.8%`**) |
+| `ifconv2` | `339.7 → 334.8 ms` (**`-4.9 ms`, `-1.4%`**) | `304.9 → 302.1 ms` (**`-2.8 ms`, `-0.9%`**) |
+| `edgespec` | `216.3 → 214.5 ms` (`-1.8 ms`, `-0.8%`) | `222.0 → 221.8 ms` (`-0.3 ms`, `-0.1%`) |
+| `loadfwd` | `378.7 → 375.5 ms` (`-3.2 ms`, `-0.8%`) | `392.8 → 392.5 ms` (`-0.3 ms`, `-0.1%`) |
+| Total `ins` (whole rustc) | `+0.01%` | `-0.05%` (`-126.4M`) |
+| Total `cyc` (whole rustc) | `-0.18%` (`-114.3M`) | `+0.13%` |
+
+*(Remaining CFG/DT rebuild sites outside this cut's scope — the bulk of the 588 `samply` CFG/DT/LA samples — are `proots::alias_map` via `loadfwd::param_src` (17 CFG), `clifpeep::WmCtx::new` (8 CFG + 18 DT), `taildup::run_opts` (15 CFG + 12 DT), `clifpeep::nonnegative_ivs` (12 CFG + 10 DT), `edgefwd::run` (12 DT), `stubhoist::run` (4 CFG + 11 DT), `slotmerge::entry_kills` (7 CFG + 7 DT), and `verify_if` / `egraph`.)*
+
