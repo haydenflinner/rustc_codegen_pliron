@@ -5027,6 +5027,29 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             for &a in &vaccs[k][1..] {
                 v = red_emit(&mut pos, r.op, v, a);
             }
+            // `PLIRON_LOOPVEC_BAND1_ALLTRUE=1` (default off): for a 128-bit
+            // `band` reduction masked by `& 1`, `((acc0 & v[0] & ...) & 1)` is
+            // exact-equal to `acc0 & vall_true(v & splat(1))`. Emits `uminv.16b`
+            // on aarch64 and `pcmpeq`+`pmovmskb`/`ptest` on x86-64 instead of
+            // a 4-step `shuffle`+`band` (`ext.16b`+`and.16b`) tree.
+            if r.op == Opcode::Band
+                && r.post_mask == Some(1)
+                && r.vty().bytes() == 16
+                && crate::env_is("PLIRON_LOOPVEC_BAND1_ALLTRUE", "1")
+            {
+                let one = pos.ins().iconst(r.aty, 1);
+                let ones = pos.ins().splat(r.vty(), one);
+                let v1 = pos.ins().band(v, ones);
+                let all = pos.ins().vall_true(v1);
+                let s = if r.aty == types::I8 {
+                    all
+                } else {
+                    pos.ins().uextend(r.aty, all)
+                };
+                acc = pos.ins().band(acc, s);
+                epi.push(acc);
+                continue;
+            }
             let mut lanes = r.lanes();
             while lanes > 1 {
                 // Rotate the vector by half its live width so the upper
