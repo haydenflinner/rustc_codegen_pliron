@@ -8377,6 +8377,198 @@ pub fn vrebuild_id(func: &mut Function) -> usize {
     n
 }
 
+/// Trace `v = extractlane(mid, l)` back to `(src, src_lane)`, peeking through
+/// an `insertlane` chain on `mid` when lane `l` was itself copied from an
+/// `extractlane(src, src_lane)`.
+fn trace_extract(func: &Function, v: Value, l: u8) -> Option<(Value, u8)> {
+    let v = func.dfg.resolve_aliases(v);
+    let ei = func.dfg.value_def(v).inst()?;
+    let InstructionData::BinaryImm8 {
+        opcode: Opcode::Extractlane,
+        arg: mid,
+        imm: el,
+    } = func.dfg.insts[ei]
+    else {
+        return None;
+    };
+    if el != l {
+        return None;
+    }
+    let mut cur = func.dfg.resolve_aliases(mid);
+    let mid_lc = func.dfg.value_type(cur).lane_count();
+    let mut depth = 0u32;
+    while depth < mid_lc {
+        let Some(ci) = func.dfg.value_def(cur).inst() else {
+            break;
+        };
+        let InstructionData::TernaryImm8 {
+            opcode: Opcode::Insertlane,
+            args: [base, lv],
+            imm: il,
+        } = func.dfg.insts[ci]
+        else {
+            break;
+        };
+        if il == l {
+            let lv = func.dfg.resolve_aliases(lv);
+            let ei2 = func.dfg.value_def(lv).inst()?;
+            let InstructionData::BinaryImm8 {
+                opcode: Opcode::Extractlane,
+                arg: src,
+                imm: sl,
+            } = func.dfg.insts[ei2]
+            else {
+                return None;
+            };
+            return Some((func.dfg.resolve_aliases(src), sl));
+        }
+        cur = func.dfg.resolve_aliases(base);
+        depth += 1;
+    }
+    Some((func.dfg.resolve_aliases(mid), el))
+}
+
+/// Recognize an `insertlane` chain building a 128-bit vector whose every lane
+/// `0..N` is `uextend`/`sextend` of `extractlane(src, lane)` (low half) or
+/// `extractlane(src, lane + N)` (high half) from a 128-bit vector `src` with
+/// `2*N` lanes of half width, and fold it to `uwiden_{low,high}` /
+/// `swiden_{low,high}` (`PLIRON_VWIDEN_ID=1`). Handles an intermediate
+/// 64-bit `insertlane` chain (as emitted for `core::arch::wasm32`
+/// `u16x8_extend_{low,high}_u8x16` and `u32x4_extend_{low,high}_u16x8`).
+pub fn vwiden_id(func: &mut Function) -> usize {
+    let mut n = 0;
+    let mut pos = FuncCursor::new(func);
+    while pos.next_block().is_some() {
+        while let Some(inst) = pos.next_inst() {
+            let InstructionData::TernaryImm8 {
+                opcode: Opcode::Insertlane,
+                args: [_, _],
+                imm: top_lane,
+            } = pos.func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let res = pos.func.dfg.first_result(inst);
+            let rt = pos.func.dfg.value_type(res);
+            if !rt.is_vector() || rt.bits() != 128 || !rt.lane_type().is_int() {
+                continue;
+            }
+            let lc = rt.lane_count();
+            if lc == 0 || lc > 8 {
+                continue;
+            }
+            let full_mask: u32 = (1u32 << lc) - 1;
+            let mut seen: u32 = 0;
+            let mut cur_val = res;
+            let mut ext_op: Option<Opcode> = None;
+            let mut src_vec: Option<Value> = None;
+            let mut high_half: Option<bool> = None;
+            let mut ok = true;
+            let mut steps = 0u32;
+            let _ = top_lane;
+            while seen != full_mask && steps < lc {
+                let Some(ci) = pos.func.dfg.value_def(cur_val).inst() else {
+                    ok = false;
+                    break;
+                };
+                let InstructionData::TernaryImm8 {
+                    opcode: Opcode::Insertlane,
+                    args: [next_base, lv],
+                    imm: l,
+                } = pos.func.dfg.insts[ci]
+                else {
+                    ok = false;
+                    break;
+                };
+                if l as u32 >= lc {
+                    ok = false;
+                    break;
+                }
+                if (seen & (1u32 << l)) == 0 {
+                    let lv = pos.func.dfg.resolve_aliases(lv);
+                    let Some(ei) = pos.func.dfg.value_def(lv).inst() else {
+                        ok = false;
+                        break;
+                    };
+                    let InstructionData::Unary { opcode: op, arg: ev } = pos.func.dfg.insts[ei]
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !matches!(op, Opcode::Uextend | Opcode::Sextend) {
+                        ok = false;
+                        break;
+                    }
+                    let Some((s, sl)) = trace_extract(pos.func, ev, l) else {
+                        ok = false;
+                        break;
+                    };
+                    let st = pos.func.dfg.value_type(s);
+                    if !st.is_vector()
+                        || st.bits() != 128
+                        || !st.lane_type().is_int()
+                        || st.lane_count() != lc * 2
+                        || st.lane_bits() * 2 != rt.lane_bits()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let is_high = if sl == l {
+                        false
+                    } else if sl == l + lc as u8 {
+                        true
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    match (ext_op, src_vec, high_half) {
+                        (None, None, None) => {
+                            ext_op = Some(op);
+                            src_vec = Some(s);
+                            high_half = Some(is_high);
+                        }
+                        (Some(eo), Some(sv), Some(hh))
+                            if eo == op && sv == s && hh == is_high => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    seen |= 1u32 << l;
+                }
+                cur_val = pos.func.dfg.resolve_aliases(next_base);
+                steps += 1;
+            }
+            if !ok || seen != full_mask {
+                continue;
+            }
+            let (Some(eo), Some(s), Some(hh)) = (ext_op, src_vec, high_half) else {
+                continue;
+            };
+            if !pliron_cfg::bisect("vwiden_id") {
+                continue;
+            }
+            match (eo, hh) {
+                (Opcode::Uextend, false) => {
+                    pos.func.replace(inst).uwiden_low(s);
+                }
+                (Opcode::Uextend, true) => {
+                    pos.func.replace(inst).uwiden_high(s);
+                }
+                (Opcode::Sextend, false) => {
+                    pos.func.replace(inst).swiden_low(s);
+                }
+                (Opcode::Sextend, true) => {
+                    pos.func.replace(inst).swiden_high(s);
+                }
+                _ => unreachable!(),
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
 pub fn run(func: &mut Function, x64: bool) -> usize {
     let mut n = 0;
     // Read the checked recurrences before `deflag` rewrites their
@@ -8387,6 +8579,9 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
     }
     if pliron_cfg::env_is("PLIRON_VREBUILD_ID", "1") {
         n += vrebuild_id(func);
+    }
+    if pliron_cfg::env_is("PLIRON_VWIDEN_ID", "1") {
+        n += vwiden_id(func);
     }
     if crate::pass_enabled("PLIRON_DEFLAG") {
         n += deflag(func);
