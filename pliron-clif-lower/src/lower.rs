@@ -4753,16 +4753,19 @@ fn parse_macho_section(section: &str) -> (&str, &str, object::macho::SectionFlag
     (seg, sec, flags)
 }
 
-/// Immutable, relocation-free data objects of 2..=4096 bytes, by `DataId`
-/// index (see `Pipe::const_tables`). (From 2 bytes, not 16, since
-/// `memcmpk` reads short literals: `starts_with(b"\xFF\xFE")`.)
+/// Immutable, relocation-free data objects of 2..=4096 bytes (1..=4096 when
+/// `PLIRON_CONST_BYTE=1`), by `DataId` index (see `Pipe::const_tables`).
+/// (From 2 bytes, not 16, since `memcmpk` reads short literals:
+/// `starts_with(b"\xFF\xFE")`; from 1 byte for single-byte literals like
+/// `"i"`/`"s"`/`"n"`.)
 fn const_tables(ctx: &Context, st: &State, ids: &FxHashMap<String, Sym>) -> FxHashMap<u32, Arc<[u8]>> {
+    let min_size = if crate::env_is("PLIRON_CONST_BYTE", "1") { 1 } else { 2 };
     let mut out = FxHashMap::default();
     for (n, g) in st.globals.iter() {
         let (Some(init), false, false) = (g.init, g.mutable, g.tls) else { continue };
         let Some(Sym::D(id, _)) = ids.get(n).copied() else { continue };
         let (size, _) = size_align(ctx, init.get_type(ctx));
-        if !(2..=4096).contains(&size) {
+        if !(min_size..=4096).contains(&size) {
             continue;
         }
         let mut bytes = vec![0u8; size as usize];

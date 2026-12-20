@@ -261,8 +261,14 @@ fn expand(
 ) -> (Value, Option<(Value, Value)>) {
     let flags = MemFlagsData::new().with_notrap();
     if n == 1 {
-        let x = pos.ins().uload8(types::I32, flags, a, 0);
-        let y = pos.ins().uload8(types::I32, flags, b, 0);
+        let x = match ka.and_then(|b| b.first()) {
+            Some(&k) => pos.ins().iconst(types::I32, i64::from(k)),
+            None => pos.ins().uload8(types::I32, flags, a, 0),
+        };
+        let y = match kb.and_then(|b| b.first()) {
+            Some(&k) => pos.ins().iconst(types::I32, i64::from(k)),
+            None => pos.ins().uload8(types::I32, flags, b, 0),
+        };
         return (pos.ins().isub(x, y), None);
     }
     if exact {
@@ -364,6 +370,7 @@ pub fn run(func: &mut Function, fn_names: &[String], fname: &str) -> usize {
 pub fn run_with(func: &mut Function, fn_names: &[String], fname: &str, tables: &Tables, little: bool) -> usize {
     let eq_form = !pliron_cfg::env_is("PLIRON_MEMCMPK_EQ", "0");
     let fold = little && !pliron_cfg::env_is("PLIRON_MEMCMPK_CONST", "0");
+    let fold1 = fold && pliron_cfg::env_is("PLIRON_CONST_BYTE", "1");
     let cfg = ControlFlowGraph::with_function(func);
     if ["memcmp", "bcmp"].iter().any(|s| fname.contains(s)) {
         return 0;
@@ -428,7 +435,7 @@ pub fn run_with(func: &mut Function, fn_names: &[String], fname: &str, tables: &
             {
                 continue;
             }
-            let (ka, kb) = if fold && n > 1 {
+            let (ka, kb) = if fold && (n > 1 || fold1) {
                 let k = |p: Value| {
                     const_bytes_at(func, Some(&cfg), p, 0, tables)
                         .filter(|b| b.len() as u64 >= n)
