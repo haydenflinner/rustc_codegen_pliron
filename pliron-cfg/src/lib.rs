@@ -1552,6 +1552,18 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // `=0` disables the cap.
     ("PLIRON_LICM_PROMOTE_MAXEXITS", "4"),
     ("PLIRON_LTO_Z", "2"),
+    // 2026-12-20: cap early-exit scan loops (`!p.early.is_empty()`) whose
+    // replicated body-local ALU/compare predicate has >= 4 non-load,
+    // non-iconst ops at `unroll = 1` (keeping full `vb = 128` width).
+    // Stops `UNROLL=4` from duplicating fat multi-compare predicates such
+    // as `is_attr_whitespace` (9 ops -> 45 vector insns per iteration) and
+    // drops the SIMD entry threshold from 64 B to 16 B, while leaving
+    // tiny 1-compare scans (`num-bigint::sub2`, 1 op) at `UNROLL=4`.
+    // `ctime-v3` (14 crates): -800 B (`regex-automata -432`,
+    // `aho-corasick -304`, `serde-json -64`, `num-bigint +0`);
+    // `rust-html-rewriter`: -512 B. `PLIRON_VEC_EARLY_UNROLL=0` disables.
+    ("PLIRON_VEC_EARLY_UNROLL", "1"),
+    ("PLIRON_VEC_EARLY_MIN_OPS", "4"),
     // 2026-12-18: bound the wasm phase-(A) CLIF `FnJob` queue depth while
     // the pliron `Context` is still live, streaming finished jobs in
     // declaration order into waffle (`lower_clif_wasm`). 32 Pareto-dominates

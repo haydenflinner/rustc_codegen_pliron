@@ -76,12 +76,32 @@ Added opt-in measurement/policy knobs in `pliron-clif-opt/src/loopvec.rs`:
   `/usr/bin/time -l` instruction noise; `min=10` printed `1.0621x` vs `min=8`
   `1.0649x` on identical binaries).
 
-## Recommendation
+## Decision & Status
 
-Keep blanket `PLIRON_VEC_EARLY_UNROLL` off so tiny 1-compare scans like
-`num-bigint::sub2` stay at `UNROLL=4`. The cost-gated form
-(`PLIRON_VEC_EARLY_UNROLL=1` + `PLIRON_VEC_EARLY_MIN_OPS=4` or `6`) is a
-clean, surgical default candidate (`-800 B` / `-432 B` on `ctime-v3`,
-`-512 B` / `-448 B` on `rust-html-rewriter`, `+0 B` on `num-bigint`, lowers
-the `is_attr_whitespace` SIMD entry threshold from `64 B` to `16 B`).
-Pending coordinator choice on `MIN_OPS=4` vs `6` vs leaving opt-in.
+Flipped `PLIRON_VEC_EARLY_UNROLL=1` and `PLIRON_VEC_EARLY_MIN_OPS=4` into
+`DEFAULT_VALUES` (`pliron-cfg/src/lib.rs`; `PLIRON_VEC_EARLY_UNROLL=0`
+disables).
+
+Verdict reasoning:
+- Strictly larger size win than `MIN_OPS=6` (`-800 B` vs `-432 B` on
+  `ctime-v3`, `-512 B` vs `-448 B` on `rust-html-rewriter`).
+- `num-bigint` is verified `+0 B` at `min=4`: its early-exit scans count `1`
+  replicated op, so any cutoff `>= 2` protects them (wide margin, not
+  marginal).
+- Semantics favor dropping `UNROLL=4` for fat early-exit scans: an
+  early-exit loop must execute the full unrolled SIMD group before testing
+  for exit, so the burden of proof belongs on keeping `UNROLL=4` rather than
+  dropping it.
+- Exact binary diff on `appbench-ext` (`min=4` vs `eu4`): `changed=0,
+  net=+0 B` across all 5 workloads.
+
+Dual-platform gates:
+- macOS aarch64: `gate.py` passed (`159/159` jobs in `829.3s`).
+- `big-vps` x86-64: `gate.py` passed (`161/161` jobs in `878.4s`).
+
+### Deeper finding (filed for later)
+
+Hardcoding `const UNROLL: usize = 4` unconditionally for early-exit loops is
+the actual bug shape. The `MIN_OPS=4` cost gate is a principled heuristic
+patch; a proper scan-profitability model (scan length distribution vs exit
+probability) is the real fix, filed for later.
