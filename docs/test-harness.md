@@ -88,6 +88,33 @@ Each suite writes `target/harness/<suite>/results.json` and is compared with
 `--accept` rewrites the expectations file from the current run. Review its git
 diff like any other change.
 
+### Memory attribution: `harness/memattr.py`
+
+Answers "where does compile memory live?" without ad-hoc scripts by reusing
+`harness/ctime.py`'s cached inputs and exact RSS measurement (`wait4` on
+macOS/Linux, `PeakWorkingSetSize` on Windows):
+
+```sh
+harness/memattr.py [--crates syn,regex-syntax,kernels] [--matrix full|quick]
+                   [--runs 2] [--add NAME:K=V,-Cflag,...] [--dylib PATH]
+                   [--json OUT] [--md OUT] [--heap-cmd] [--dry-run]
+```
+
+- `--matrix full` (default): `stock`, `default`, `pipeline-empty`
+  (`PLIRON_PIPELINE=`), `inline-0`, `stepcache-0`, `stepcache-1` (fresh temp
+  `PLIRON_STEPCACHE_DIR`), `xfacts-0`, and `cgu-{1,2,4,8,16}`.
+- `--matrix quick`: `stock`, `default`, `pipeline-empty`, `inline-0`,
+  `stepcache-0`, `xfacts-0`, `cgu-1`.
+- `--add NAME:K=V,-Cflag,...`: append custom env or rustc-flag ablations.
+- `--heap-cmd`: prints the tested `big-vps` allocation-stack profiling
+  one-liner. `heaptrack` is absent in the `big-vps` Nix shell; `valgrind`
+  3.27.1 (`massif` + `ms_print`) works with `--pages-as-heap=yes
+  --trace-children=yes --ignore-fn=_dl_map_object_deps` (plain massif only
+  sees KB because rustc statically links unprefixed jemalloc).
+
+Verified 2026-12-20 on macOS `arm64` (`50082a2c`, `syn,regex-syntax,kernels`,
+12 variants × 2 runs in 1m 44s).
+
 ### ICEs
 
 All rustc invocations get `RUSTC_ICE=target/harness/ices`, so ICE dumps land
