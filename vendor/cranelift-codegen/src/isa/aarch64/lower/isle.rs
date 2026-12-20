@@ -245,14 +245,14 @@ pub(crate) fn narrow_uext_clean(
 /// like loop-carried `y = phi(clean, band(y, k))`. Intermediate sets
 /// are NOT sound, so on the (unrealistic) non-convergence cap the
 /// result is thrown away rather than shipped half-proven.
-/// PLIRON: `PLIRON_UEXT32_CLEAN=1` (opt-in) treats `i32` values produced
-/// by W-register-writing ops (`load.i32`, `iconst.i32` that fits u32 or is
-/// `-1`, `icmp`/`fcmp`, `uextend`, and blockparams whose every incoming arg
-/// is clean) as already zero in bits 32..63, skipping redundant `mov w, w`
-/// for `uextend.i64`.
+/// PLIRON: `PLIRON_UEXT32_CLEAN=0` off (default on since 2026-12-20) treats
+/// `i32` values produced by W-register-writing ops (`load.i32`, `iconst.i32`
+/// that fits u32 or is `-1`, `icmp`/`fcmp`, `uextend`, and blockparams whose
+/// every incoming arg is clean) as already zero in bits 32..63, skipping
+/// redundant `mov w, w` for `uextend.i64`.
 pub(crate) fn uext32_clean_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_CLEAN").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_UEXT32_CLEAN").as_deref() != Ok("0"))
 }
 
 fn i32_uext_clean(
@@ -2557,10 +2557,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_TBNZ_IREDUCE").as_deref() != Ok("0"))
     }
 
-    /// PLIRON: `PLIRON_TBZ_SHL1=1` (opt-in), see `lower.isle`.
+    /// PLIRON: `PLIRON_TBZ_SHL1=0` off (default on since 2026-12-20), see `lower.isle`.
     fn tbz_shl1_on(&mut self, ty: Type, band_val: Value) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_TBZ_SHL1").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_TBZ_SHL1").as_deref() != Ok("0"))
             && matches!(ty, types::I32 | types::I64)
             && self.lower_ctx.value_single_direct_use(band_val)
     }
@@ -2742,7 +2742,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         narrow_uext_clean(self.lower_ctx, val, &mut budget, params)
     }
 
-    /// PLIRON: `PLIRON_UEXT32_CLEAN=1` (opt-in), see `lower.isle`.
+    /// PLIRON: `PLIRON_UEXT32_CLEAN=0` off (default on since 2026-12-20), see `lower.isle`.
     fn uext32_clean(&mut self, val: Value) -> bool {
         if !uext32_clean_enabled() {
             return false;

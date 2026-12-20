@@ -166,3 +166,86 @@ with exact checksum parity.
 - Trace the entry edge keeping `mov w30, w23` in `toposort`.
 - Block placement (`55ff8` jump over `nop`, `55d78`, `56ca8`) and `sift_down`
   shared-base `ldr w` + `cinc`.
+
+## 5. Combined flip round and residual `1.147x` attribution
+
+Flipped `PLIRON_TBZ_SHL1`, `PLIRON_INDUCT_SELF_EDGE`, and `PLIRON_UEXT32_CLEAN`
+on by default (`pliron-cfg/src/lib.rs` `DEFAULT_ON`, `!= Ok("0")` in
+`lower/isle.rs` and `indvars.rs`; each retains its `=0` off switch).
+
+### 15-round `petgraph_alloc` (flipped default vs all 3 `=0`, checksum `9618738` OK)
+
+| Config | `L_ms` | `P_ms` | `wall` | `ins` | `cyc` |
+|---|---:|---:|---:|---:|---:|
+| All 3 off (`=0`) | `9.94` | `10.97` | `1.104x` | `1.164x` | `1.082x` |
+| **New default (all 3 on)** | `9.90` | `10.78` | **`1.089x`** | **`1.147x`** | **`1.076x`** |
+
+5-workload `bench/appbench-ext/run.py --rounds 5 --offline` (new default):
+`lz4_roundtrip 1.078x wall / 1.247x ins`, `fft_f64 1.092x / 1.063x`,
+`petgraph_alloc 1.064x / 1.145x`, `bigint_modpow 1.010x / 1.063x`,
+`chacha_arx 0.992x / 1.012x` (**GEOMEAN (5): `1.046x` wall / `1.103x` ins / `1.045x` cyc**, all checksums OK).
+`with_dynamic_goal` static size dropped `621 → 592` insns (`−29` insns; LLVM `480`).
+
+### Side-by-side hot loops: where the remaining `1.147x` actually lives
+
+1. **`dijkstra::with_dynamic_goal` hot edge loop (15 vs LLVM 13 insns)**:
+   LLVM (`100032314..100032344`) and pliron (`10005dfd0..10005e008`) are now
+   **instruction-for-instruction identical** (both emit `mov w, #0x14` inside
+   the loop) except for two stack reloads in pliron:
+   `ldur x5, [sp, #0x60]` (`visited.len`) and `ldur x5, [sp, #0x50]`
+   (`visited.ptr`).
+2. **`dijkstra::sift_down` inner loop (15 vs LLVM 13 insns)**:
+   LLVM (`1000321a4..1000321d4`) factors `add x11, x8, x12, lsl #3; ldr w15,
+   [x11]; ldr w11, [x11, #8]; cmp; cinc x11, x12, hs`. Because AArch64 `ldr w`
+   scaled-register addressing only supports `lsl #2` (not `lsl #3`), pliron
+   (`10005ddc0..10005ddf8`) emits two `lsl #3` + `ldr w` pairs plus
+   `add x7, x10, #2` and `csel` (+2 insns/sift step).
+3. **`toposort` / `with_dfs` hot edge loop (18 vs LLVM 14 insns, +28.6%)**:
+   pliron (`10005ec5c..10005ece8`) vs LLVM `with_dfs` (`100042814..10004284c`):
+   - `10005ec5c: mov w15, w23` still present (entry edge not yet proven clean
+     by `i32_uext_clean`).
+   - `10005ec78: ldur x8, [sp, #0x80]` reloaded before the cold cycle exit.
+   - `10005ec80: mov x2, x26; b 0x10005eccc` jumps over the `Incoming` block.
+   Static size: `toposort` `536` insns (inlined `Dfs::next`) vs LLVM `359 + 100 = 459`.
+4. **`bench_petgraph` graph construction (`10.6%` of runtime, `+39.8%`)**:
+   `add_node` (`10005f5e0..10005f5ec`) reloads the same slot twice
+   (`ldur w21, [sp, #0x70]` then `ldur x24, [sp, #0x70]`), plus un-hoisted
+   `mul` constants in `add_edge`.
+
+### Placement verdict on `55ff8` / `55d78` / `56ca8`
+
+- **`55ff8` / `55d78` (`10005dc88: b +8` over `nop`, `10005ddb0: b +16` over 3
+  `nop`s)**: these are `PLIRON_LOOPALIGN` 16-byte loop-header alignment pads,
+  not `PLACE_PIN`/`PLACE_ROT` bugs.
+- **`56ca8` (`toposort` `10005ec84: b 0x10005eccc` over `Incoming`)**: real
+  static-placement interaction with **`PLIRON_PLACE_MERGE`**
+  (`vendor/cranelift-codegen/src/machinst/placement.rs:1074`). Both `Outgoing`
+  and `Incoming` fall into the same `visited`-check merge block; because
+  `Incoming` contains a small `cmn w20, #-1; b.ne` skip loop, static
+  `loops[l].factor` scores `Incoming` hotter than `Outgoing`, so `PLACE_MERGE`
+  swaps `Incoming` into the fallthrough slot and forces every `Outgoing` edge
+  to take an unconditional `b` over it. PGO (`PLACE_PIN`/`PLACE_ROT`) already
+  fixes this directly with measured counts; static `PLACE_MERGE` would need a
+  loop-free/entry-direction tie-break rather than hand-rolled rotation.
+
+### Verification
+
+- Local macOS ARM64 `harness/gate.py`: passed **161/161 jobs in 840.3s**
+  (`corpus:smoke`, `corpus:std`, `fuzzreg`, `rafuzz`, `unit`, `debuginfo`,
+  all stanzas including `wasm_smoke`).
+- Linux x86-64 `harness/gate.py` (`big-vps`, on `be3445d4` + flip diff):
+  passed **161/161 jobs in 830.0s** (`corpus:std` 4,798 ok / 0 new failures,
+  `fuzzreg`, `rafuzz`, `unit`, all stanzas including `wasm_smoke`).
+- Heldout 8-app byte-watch: not run locally (`are-we-fast-yet` sibling checkout
+  absent on this host and on `big-vps`); `appbench-ext` 5-workload checksums
+  all OK on macOS ARM64 and `petgraph_alloc` checksum OK on x64 (`1.098x` wall,
+  no `perf` in default PATH on `big-vps`).
+
+### Bottom line
+
+`dijkstra`'s hot edge loop is essentially at parity with LLVM (15 vs 13 insns,
+only 2 `visited` reloads apart), and `reserve_rehash`/`foldhash`/`malloc` are
+already at parity. The remaining `1.147x` lives mainly in `toposort` (+4
+insns/edge from `mov w15, w23`, `ldur x8`, and `PLACE_MERGE` favoring the
+looping `Incoming` block), `dijkstra`'s 2 `visited` reloads + `sift_down`'s
+2 unshared `lsl #3` pairs, and `bench_petgraph`'s `add_node`/`add_edge` churn.

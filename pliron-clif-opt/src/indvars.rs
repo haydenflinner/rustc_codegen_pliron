@@ -315,13 +315,13 @@ fn edge_value(
     e: &Edge,
     arg: Value,
 ) -> Value {
-    // PLIRON (`PLIRON_INDUCT_SELF_EDGE=1`, opt-in): a backedge passing `iv`
-    // unchanged (`step == 0`) carries `np` unchanged instead of recomputing
-    // `base + iv*mul` inside the loop (which also lets a second `indvars`
-    // round duplicate `np` into a shadow param — petgraph `dijkstra`'s
-    // `v4029`/`v4069`).
+    // PLIRON (`PLIRON_INDUCT_SELF_EDGE=0` off, default on since 2026-12-20):
+    // a backedge passing `iv` unchanged (`step == 0`) carries `np` unchanged
+    // instead of recomputing `base + iv*mul` inside the loop (which also lets
+    // a second `indvars` round duplicate `np` into a shadow param — petgraph
+    // `dijkstra`'s `v4029`/`v4069`).
     static SELF_EDGE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_INDUCT_SELF_EDGE", "1"));
+        std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_INDUCT_SELF_EDGE", "0"));
     if *SELF_EDGE
         && func.dfg.resolve_aliases(arg) == iv
         && func

@@ -918,6 +918,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // within +-0.3% on a quiet machine (docs/history/2026-11-23-night.md).
     // Test aarch64_extclean. `PLIRON_EXTCLEAN=0` off.
     "PLIRON_EXTCLEAN",
+    // 2026-12-20: combined petgraph_alloc flip round (d0d3223e):
+    // - PLIRON_TBZ_SHL1: aarch64 `brif ((x & (1 << b)) ==/!= 0)` -> `lsr; tbz/tbnz #0`.
+    // - PLIRON_INDUCT_SELF_EDGE: indvars carries `np` unchanged on unchanged-`iv`
+    //   backedges instead of recomputing `imul` (kills `v4029`/`v4069` cascade).
+    // - PLIRON_UEXT32_CLEAN: coinductive clean `i32` blockparams skip `mov w, w`
+    //   for `uextend.i64`.
+    // `PLIRON_TBZ_SHL1=0`, `PLIRON_INDUCT_SELF_EDGE=0`, `PLIRON_UEXT32_CLEAN=0` off.
+    "PLIRON_TBZ_SHL1",
+    "PLIRON_INDUCT_SELF_EDGE",
+    "PLIRON_UEXT32_CLEAN",
     // 2026-11-24: on an edge-weight tie the chain walk prefers a
     // successor that jumps to the chain's head (the loop's latch) over
     // an if-arm — pulldown-cmark's byte loop goes from two taken
