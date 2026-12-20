@@ -5536,6 +5536,19 @@ impl<I: VCodeInst> VCode<I> {
                     td_used += tits.len();
                     items.extend(tits.iter().cloned());
                     td_count += 1;
+                    // Apply allocations to spliced instructions unconditionally
+                    // before EMITCSE / flags_dead_after / RELOADFOLD inspect
+                    // `preg_ops` (previously only done under `SUPPORTS_RELOADFOLD`,
+                    // leaving `preg_ops` empty for TAILDUP copies on aarch64 and
+                    // when `PLIRON_X64_RELOADFOLD=0`).
+                    for it in &items[td_copy_start..] {
+                        if let &InstOrEdit::Inst(iix) = it {
+                            if !applied[iix.index()] {
+                                apply_allocs(&mut self.insts, &mut preg_ops, iix);
+                                applied[iix.index()] = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -5559,17 +5572,6 @@ impl<I: VCodeInst> VCode<I> {
                 && *RELOADFOLD
                     .get_or_init(|| std::env::var("PLIRON_X64_RELOADFOLD").as_deref() != Ok("0"))
             {
-                // TAILDUP can splice instructions that have not been through
-                // the eager allocation pass above; the hook matches physical
-                // registers, so apply their allocations first.
-                for it in &items {
-                    if let &InstOrEdit::Inst(iix) = it {
-                        if !applied[iix.index()] {
-                            apply_allocs(&mut self.insts, &mut preg_ops, iix);
-                            applied[iix.index()] = true;
-                        }
-                    }
-                }
                 let edit_index_of = |e: &Edit| reloadfold_edit_index[&(e as *const Edit)];
                 // inst item position -> (reload edit position, preg, spill offset).
                 // Collect candidates in one forward scan. `active` holds
@@ -5976,6 +5978,10 @@ impl<I: VCodeInst> VCode<I> {
                             // break; the edge-specific edits after it
                             // are not part of the exit state.
                             if !squashed[ix.index()] {
+                                debug_assert!(
+                                    applied[ix.index()],
+                                    "EMITCSE read preg_ops before apply_allocs for {ix:?}"
+                                );
                                 for r in &preg_ops[ix.index()].1 {
                                     if let Some(ss) = r.to_spillslot() {
                                         // An `Any`-constraint stack def:

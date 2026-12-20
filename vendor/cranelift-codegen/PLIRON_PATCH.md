@@ -5011,3 +5011,18 @@ Guard `RELOADFOLD`/`TWOADDR` against `TAILDUP`-shared `InstIndex` aliasing
 - Adjusted `td_copy_start` when `RELOADFOLD` compacts folded edits at
   positions `< td_copy_start`.
 Regression: `pliron-clif-opt/tests/x64_reloadfold_taildup.rs`.
+
+---
+
+Apply allocations to `TAILDUP`-spliced instructions unconditionally
+(2026-12-19; `machinst/vcode.rs`, `pulldown-cmark` & `regex` aarch64 PGO miscompiles):
+- Moving `apply_allocs` for `items[td_copy_start..]` unconditionally right
+  after `PLIRON_TAILDUP` splices a copy (removing the duplicate loop that only
+  ran inside `if I::SUPPORTS_RELOADFOLD && RELOADFOLD`, which is x86-64-only)
+  ensures `preg_ops[ix.index()]` is populated before `PLIRON_EMITCSE` and
+  `flags_dead_after` run. Previously, on `aarch64` (and on x86-64 with
+  `PLIRON_X64_RELOADFOLD=0`), a `TAILDUP` source emitted later in `final_order`
+  or skipped by `EDGEMERGE` left `preg_ops` empty, so `EMITCSE` kept stale
+  `mirror[preg] = slot` entries across spliced writes and deleted live reloads
+  or stores.
+Regression: `pliron-clif-opt/tests/taildup_emitcse_allocs.rs`.
