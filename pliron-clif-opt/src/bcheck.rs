@@ -472,6 +472,149 @@ fn header_ne(func: &Function, body: &FxHashSet<Block>, h: Block, p: Value) -> Op
 /// steps by 1. The index values that enter the body are `entry .. entry+n`
 /// when `n*stride` does not wrap; the guard checks that and keeps the
 /// original loop otherwise. Native was not timed.
+/// `PLIRON_BCHECK_SCEV=1`: fallback IV discovery via `crate::scev::analyze`
+/// when `bcheck`'s `{latch, h}` single-`iadd` matcher finds no counting IV.
+/// Covers middle-block exit tests that dominate all latches, multi-instruction
+/// affine steps, multi-latch consistent `+1` steps, and `looprot`-style
+/// `p + 1 != bound` exits with constant zero entry.
+#[allow(clippy::too_many_arguments)]
+fn scev_counted(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    la: &LoopAnalysis,
+    lp: Loop,
+    body: &FxHashSet<Block>,
+    params: &[Value],
+    entries: &[Edge],
+    bargs: &[Option<Value>],
+    eargs: &[Option<Value>],
+) -> Option<(LoopInfo, Inst)> {
+    use crate::scev::{Rec, Step as SStep};
+    let sc = crate::scev::analyze(func, cfg, dt, la, lp)?;
+    if sc.params.len() != params.len() {
+        return None;
+    }
+    let h = la.loop_header(lp);
+    let latch_blocks: Vec<Block> = sc
+        .latches
+        .iter()
+        .filter_map(|l| func.layout.inst_block(l.inst))
+        .collect();
+    if latch_blocks.is_empty() {
+        return None;
+    }
+    for e in &sc.exits {
+        if e.d != Some(1) || e.ivs.len() != 1 {
+            continue;
+        }
+        // Skip cold (panic/trap) exits: those are bounds checks to fold,
+        // not the loop's real exit condition.
+        let dests = func.dfg.insts[e.inst]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        if dests
+            .get(e.slot)
+            .is_some_and(|bc| func.layout.is_cold(bc.block(&func.dfg.value_lists)))
+        {
+            continue;
+        }
+        let idx = e.ivs[0];
+        if !matches!(sc.recs[idx], Rec::Add(SStep::K(1))) {
+            continue;
+        }
+        let p = sc.params[idx];
+        let ty = func.dfg.value_type(p);
+        if !ty.is_int() || ty.bits() > 64 || e.ty != ty {
+            continue;
+        }
+        // Normalize `lhs stay rhs` so `p + k_l` is on the left and a single
+        // loop-invariant value `bound` (k_r == 0) is on the right.
+        let mut lhs = &e.lhs;
+        let mut rhs = &e.rhs;
+        let mut stay = e.stay;
+        if lhs.t.len() == 1 && rhs.t.len() == 1 && rhs.t[0] == (p, 1) {
+            std::mem::swap(&mut lhs, &mut rhs);
+            stay = stay.swap_args();
+        }
+        if lhs.t.as_slice() != [(p, 1)] || rhs.t.len() != 1 || rhs.t[0].1 != 1 || rhs.k != 0 {
+            continue;
+        }
+        let bound = func.dfg.resolve_aliases(rhs.t[0].0);
+        if sc.params.contains(&bound) && !matches!(sc.recs[sc.params.iter().position(|&q| q == bound)?], Rec::Inv) {
+            continue;
+        }
+        let k_l = lhs.k;
+        if !matches!(k_l, 0 | 1) {
+            continue;
+        }
+        let eb = func.layout.inst_block(e.inst)?;
+        let in_header = eb == h;
+        if !in_header && !latch_blocks.iter().all(|&lb| dt.block_dominates(eb, lb)) {
+            continue;
+        }
+        // Entry value constant check (needed for `NotEqual` wrap safety).
+        let mut iv0k = None;
+        let mut same = true;
+        for ent in entries {
+            match edge_arg(func, ent, idx).and_then(|v| iconst(func, v)) {
+                Some(c) if iv0k.is_none_or(|k| k == c) => iv0k = Some(c),
+                _ => {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if !same {
+            iv0k = None;
+        }
+        let adj = match (in_header, k_l, stay) {
+            (true, 0, IntCC::UnsignedLessThan) => 1,
+            (true, 0, IntCC::UnsignedLessThanOrEqual) => 0,
+            (true, 0, IntCC::NotEqual) if iv0k == Some(0) => 1,
+            (false, 1, IntCC::UnsignedLessThan) => 1,
+            (false, 1, IntCC::UnsignedLessThanOrEqual) => 0,
+            (false, 0, IntCC::UnsignedLessThan) => 0,
+            (false, 1, IntCC::NotEqual) if iv0k == Some(0) => 1,
+            _ => continue,
+        };
+        let mut lo = LoopInfo {
+            iv: p,
+            iv0: idx,
+            iv0k,
+            bound,
+            adj,
+            stepped: FxHashMap::default(),
+            g: None,
+            h,
+            bargs: bargs.to_vec(),
+            eargs: eargs.to_vec(),
+            span: None,
+        };
+        if !invariant_v(func, cfg, dt, &lo, body, bound, &mut FxHashSet::default(), 8) {
+            continue;
+        }
+        for (j, &q) in sc.params.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            let s = match sc.recs[j] {
+                Rec::Add(SStep::K(k)) => Step::K(k),
+                Rec::Add(SStep::V(sv)) => {
+                    let sv = func.dfg.resolve_aliases(sv);
+                    if !invariant_v(func, cfg, dt, &lo, body, sv, &mut FxHashSet::default(), 8) {
+                        continue;
+                    }
+                    Step::V(sv)
+                }
+                _ => continue,
+            };
+            lo.stepped.insert(q, (j, s));
+        }
+        return Some((lo, e.inst));
+    }
+    None
+}
+
 fn ptr_counted(
     func: &Function,
     dt: &DominatorTree,
@@ -1481,6 +1624,7 @@ fn run_loop(
     name: &str,
     throw_ret: bool,
     seen: &mut FxHashSet<Block>,
+    use_scev: bool,
 ) -> usize {
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::bcheck", tracing::Level::DEBUG);
@@ -1508,7 +1652,10 @@ fn run_loop(
         .iter()
         .map(|&b| func.layout.block_insts(b).count())
         .sum();
-    if n_insts > MAX_BODY {
+    let max_body = pliron_cfg::env_get("PLIRON_BCHECK_MAX_BODY")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(MAX_BODY);
+    if n_insts > max_body {
         bail!("too big");
     }
     let Some(region) = closed_region(func, cfg, &body) else {
@@ -1590,6 +1737,9 @@ fn run_loop(
             cs?
         };
         if body.contains(&dests[1 - cs].block(&func.dfg.value_lists)) {
+            return None;
+        }
+        if use_scev && func.layout.is_cold(dests[1 - cs].block(&func.dfg.value_lists)) {
             return None;
         }
         let InstructionData::Brif { arg: c, .. } = func.dfg.insts[i] else {
@@ -1711,9 +1861,18 @@ fn run_loop(
     // implied whenever `B - adj + k < len` — provable once in the guard
     // block with no trip count. `bsub_iv` marks the fallback: checks
     // matching `p`/`p + k` take the bound guard instead of affine `hi`.
+    let mut scev_trip_inst: Option<Inst> = None;
     let (mut info, bsub_iv) = match info {
         Some(i) => (i, None),
         None => {
+            if use_scev
+                && let Some((lo, ti)) = scev_counted(
+                    func, cfg, dt, la, lp, &body, &params, &entries, &bargs, &eargs,
+                )
+            {
+                scev_trip_inst = Some(ti);
+                (lo, None)
+            } else {
             let mut found = None;
             for (ix, &p) in params.iter().enumerate() {
                 let ty = func.dfg.value_type(p);
@@ -1749,6 +1908,7 @@ fn run_loop(
             } else {
                 bail!("no counting iv")
             }
+            }
         }
     };
 
@@ -1756,7 +1916,9 @@ fn run_loop(
     // the exit path, not a redundant panic — folding the test removes the
     // exit and turns the loop infinite even when the edge is dead.
     let mut trip_tests: FxHashSet<Inst> = FxHashSet::default();
-    {
+    if let Some(ti) = scev_trip_inst {
+        trip_tests.insert(ti);
+    } else {
         let iv = info.iv;
         let ba = bargs[info.iv0].unwrap_or(iv);
         for &site in sites {
@@ -2553,6 +2715,22 @@ pub fn run(
     name: &str,
     throw_ret: bool,
 ) -> usize {
+    run_with_scev(
+        func,
+        an,
+        name,
+        throw_ret,
+        pliron_cfg::env_is("PLIRON_BCHECK_SCEV", "1"),
+    )
+}
+
+pub fn run_with_scev(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    name: &str,
+    throw_ret: bool,
+    use_scev: bool,
+) -> usize {
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::bcheck", tracing::Level::DEBUG);
     let mut n = 0;
@@ -2572,7 +2750,7 @@ pub fn run(
             };
         }
         for lp in lps.into_iter().take(MAX_LOOPS) {
-            let k = run_loop(func, cfg, dt, la, lp, name, throw_ret, &mut seen);
+            let k = run_loop(func, cfg, dt, la, lp, name, throw_ret, &mut seen, use_scev);
             did += k;
             if k > 0 {
                 an.invalidate(func);
