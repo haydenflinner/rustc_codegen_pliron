@@ -855,32 +855,34 @@ fn safe_at_block_head(func: &Function, b: Block, target: Inst) -> bool {
 /// `vfacts` load ranges / `nuw` / `nsw`) must be demoted/dropped on it.
 fn guaranteed_insts(func: &Function, h: Block, body: &FxHashSet<Block>) -> FxHashSet<Inst> {
     const MAX_CHAIN: usize = 64;
-    let mut out = FxHashSet::default();
-    let mut cur = h;
-    for _ in 0..MAX_CHAIN {
-        for i in func.layout.block_insts(cur) {
-            let op = func.dfg.insts[i].opcode();
-            if op.is_terminator() {
-                break;
+    crate::arena::with_tls_scope(|arena| {
+        let mut out = crate::arena::set_in(arena);
+        let mut cur = h;
+        for _ in 0..MAX_CHAIN {
+            for i in func.layout.block_insts(cur) {
+                let op = func.dfg.insts[i].opcode();
+                if op.is_terminator() {
+                    break;
+                }
+                if may_exit_or_trap(func, i) {
+                    return out.iter().copied().collect();
+                }
+                out.insert(i);
             }
-            if may_exit_or_trap(func, i) {
-                return out;
+            let Some(t) = func.layout.last_inst(cur) else {
+                return out.iter().copied().collect();
+            };
+            let InstructionData::Jump { destination, .. } = func.dfg.insts[t] else {
+                return out.iter().copied().collect();
+            };
+            let next = destination.block(&func.dfg.value_lists);
+            if next == h || !body.contains(&next) {
+                return out.iter().copied().collect();
             }
-            out.insert(i);
+            cur = next;
         }
-        let Some(t) = func.layout.last_inst(cur) else {
-            return out;
-        };
-        let InstructionData::Jump { destination, .. } = func.dfg.insts[t] else {
-            return out;
-        };
-        let next = destination.block(&func.dfg.value_lists);
-        if next == h || !body.contains(&next) {
-            return out;
-        }
-        cur = next;
-    }
-    out
+        out.iter().copied().collect()
+    })
 }
 
 fn run_loop(
@@ -919,21 +921,24 @@ fn run_loop(
     let shel = pe.map(|pe| {
         let mut seen: u64 = 0;
         if !pe.esc.is_empty() {
-            let mut reachers: FxHashSet<Block> = FxHashSet::default();
-            let mut stack = vec![h];
-            while let Some(b) = stack.pop() {
-                for p in cfg.pred_iter(b) {
-                    if reachers.insert(p.block) {
-                        stack.push(p.block);
+            crate::arena::with_tls_scope(|arena| {
+                let mut reachers = crate::arena::set_in(arena);
+                let mut stack = crate::arena::vec_in(arena);
+                stack.push(h);
+                while let Some(b) = stack.pop() {
+                    for p in cfg.pred_iter(b) {
+                        if reachers.insert(p.block) {
+                            stack.push(p.block);
+                        }
                     }
                 }
-            }
-            reachers.insert(h);
-            for (&b, &m) in &pe.esc {
-                if reachers.contains(&b) {
-                    seen |= m;
+                reachers.insert(h);
+                for (&b, &m) in &pe.esc {
+                    if reachers.contains(&b) {
+                        seen |= m;
+                    }
                 }
-            }
+            });
         }
         Shel {
             pe,
@@ -1519,21 +1524,24 @@ fn promote(
     // enclosing loop's other blocks, which correctly stay disqualifying).
     let mut iso_l = iso.clone();
     if !escapes.is_empty() {
-        let mut reachers: FxHashSet<Block> = FxHashSet::default();
-        let mut stack = vec![h];
-        while let Some(b) = stack.pop() {
-            for p in cfg.pred_iter(b) {
-                if reachers.insert(p.block) {
-                    stack.push(p.block);
+        crate::arena::with_tls_scope(|arena| {
+            let mut reachers = crate::arena::set_in(arena);
+            let mut stack = crate::arena::vec_in(arena);
+            stack.push(h);
+            while let Some(b) = stack.pop() {
+                for p in cfg.pred_iter(b) {
+                    if reachers.insert(p.block) {
+                        stack.push(p.block);
+                    }
                 }
             }
-        }
-        reachers.insert(h);
-        for (r, bs) in escapes {
-            if bs.iter().all(|b| !reachers.contains(b)) {
-                iso_l.insert(*r);
+            reachers.insert(h);
+            for (r, bs) in escapes {
+                if bs.iter().all(|b| !reachers.contains(b)) {
+                    iso_l.insert(*r);
+                }
             }
-        }
+        });
     }
     let iso_l = &iso_l;
     // Candidacy adds `shel`'s live `noalias` roots: their locs promote

@@ -822,9 +822,11 @@ fn mark_flow(
     iv: &mut [(u32, u32)],
     segs: &mut [Option<Vec<(u32, u32)>>],
 ) {
+    crate::arena::with_tls_scope(|arena| {
     let nslots = marked.len();
-    let mut tid = vec![usize::MAX; nslots];
-    let mut tracked = Vec::new();
+    let mut tid = crate::arena::vec_with_capacity_in(nslots, arena);
+    tid.resize(nslots, usize::MAX);
+    let mut tracked = crate::arena::vec_in(arena);
     for s in 0..nslots {
         if marked[s] && esc_seen[s] {
             tid[s] = tracked.len();
@@ -843,7 +845,11 @@ fn mark_flow(
     // Events per block: (pos, order, tracked id), order 0 = kill just
     // before the inst at pos (`BEFORE_INST` kills), 1 = use, 2 = kill
     // just after it (an exact anchor's).
-    let mut ev: Vec<Vec<(u32, u8, usize)>> = vec![Vec::new(); nb];
+    let mut ev: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (u32, u8, usize)>> =
+        crate::arena::vec_with_capacity_in(nb, arena);
+    for _ in 0..nb {
+        ev.push(crate::arena::vec_in(arena));
+    }
     for (t, &s) in tracked.iter().enumerate() {
         for &p in &uses[s] {
             ev[block_of(p)].push((p, 1, t));
@@ -880,8 +886,10 @@ fn mark_flow(
     let w = tracked.len().div_ceil(64);
     let get = |v: &[u64], t: usize| v[t / 64] >> (t % 64) & 1 != 0;
     // gen/kill summary: the last event per slot decides its live-out.
-    let mut gen_b = vec![0u64; nb * w];
-    let mut kill_b = vec![0u64; nb * w];
+    let mut gen_b = crate::arena::vec_with_capacity_in(nb * w, arena);
+    gen_b.resize(nb * w, 0u64);
+    let mut kill_b = crate::arena::vec_with_capacity_in(nb * w, arena);
+    kill_b.resize(nb * w, 0u64);
     for k in 0..nb {
         for &(_, o, t) in &ev[k] {
             let (g, x) = (&mut gen_b[k * w..][..w], &mut kill_b[k * w..][..w]);
@@ -899,23 +907,29 @@ fn mark_flow(
     // through that terminator. A slot is masked only if every destination
     // index of the terminator that reaches the block kills it (a `brif`
     // with both arms to one block, one killed, still carries it).
-    let mut emask: FxHashMap<(Inst, Block), Vec<u64>> = FxHashMap::default();
+    let mut emask: crate::arena::ArenaMap<'_, (Inst, Block), crate::arena::ArenaVec<'_, u64>> =
+        crate::arena::map_in(arena);
     {
-        let mut by_term: FxHashMap<Inst, Vec<(u32, usize)>> = FxHashMap::default();
+        let mut by_term: crate::arena::ArenaMap<'_, Inst, crate::arena::ArenaVec<'_, (u32, usize)>> =
+            crate::arena::map_in(arena);
         for &(s, term, k) in edge_kills {
             let t = tid.get(s.index()).copied().unwrap_or(usize::MAX);
             if t != usize::MAX && k != BEFORE_INST && k != AFTER_INST && k != KILL_ALL && func.layout.inst_block(term).is_some() {
-                by_term.entry(term).or_default().push((k, t));
+                by_term.entry(term).or_insert_with(|| crate::arena::vec_in(arena)).push((k, t));
             }
         }
+        let mut dests = crate::arena::vec_in(arena);
         for (term, ks) in by_term {
-            let dests: Vec<Block> = func.dfg.insts[term]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                .iter()
-                .map(|bc| bc.block(&func.dfg.value_lists))
-                .collect();
+            dests.clear();
+            dests.extend(
+                func.dfg.insts[term]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    .iter()
+                    .map(|bc| bc.block(&func.dfg.value_lists)),
+            );
             for &d in &dests {
-                let mut m = vec![0u64; w];
+                let mut m = crate::arena::vec_with_capacity_in(w, arena);
+                m.resize(w, 0u64);
                 for t in 0..tracked.len() {
                     let all = dests.iter().enumerate().filter(|&(_, &x)| x == d).all(|(k, _)| {
                         ks.iter().any(|&(k2, t2)| dest_index(dests.len(), k2) == Some(k) && t2 == t)
@@ -930,12 +944,16 @@ fn mark_flow(
             }
         }
     }
-    let mut live_in = vec![0u64; nb * w];
-    let mut live_out = vec![0u64; nb * w];
+    let mut live_in = crate::arena::vec_with_capacity_in(nb * w, arena);
+    live_in.resize(nb * w, 0u64);
+    let mut live_out = crate::arena::vec_with_capacity_in(nb * w, arena);
+    live_out.resize(nb * w, 0u64);
+    let mut inn = crate::arena::vec_with_capacity_in(w, arena);
+    inn.resize(w, 0u64);
     loop {
         let mut changed = false;
         for k in 0..nb {
-            let mut inn = vec![0u64; w];
+            inn.fill(0);
             for pr in cfg.pred_iter(order[k]) {
                 let pk = bidx[pr.block];
                 if pk != usize::MAX {
@@ -960,8 +978,13 @@ fn mark_flow(
     }
     // Walk the blocks in position order: `open[t]` is the start of the
     // segment slot t is live in, if any.
-    let mut out: Vec<Vec<(u32, u32)>> = vec![Vec::new(); tracked.len()];
-    let mut open: Vec<Option<u32>> = vec![None; tracked.len()];
+    let mut out: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (u32, u32)>> =
+        crate::arena::vec_with_capacity_in(tracked.len(), arena);
+    for _ in 0..tracked.len() {
+        out.push(crate::arena::vec_in(arena));
+    }
+    let mut open = crate::arena::vec_with_capacity_in(tracked.len(), arena);
+    open.resize(tracked.len(), None);
     for k in 0..nb {
         let b = order[k];
         for t in 0..tracked.len() {
@@ -988,12 +1011,13 @@ fn mark_flow(
         }
     }
     for (t, &s) in tracked.iter().enumerate() {
-        let sg = std::mem::take(&mut out[t]);
+        let sg: Vec<(u32, u32)> = out[t].iter().copied().collect();
         if let (Some(f), Some(l)) = (sg.first(), sg.last()) {
             iv[s] = (f.0, l.1);
         }
         segs[s] = Some(sg);
     }
+    });
 }
 
 /// `PLIRON_SM_FLOWIV=1`: byte liveness for every bounded slot that
@@ -1053,22 +1077,27 @@ fn use_flow(
     iv: &mut [(u32, u32)],
     segs: &mut [Option<Vec<(u32, u32)>>],
 ) {
-    let tracked: Vec<usize> = (0..iv.len())
-        .filter(|&s| iv[s].0 != u32::MAX && !escaped[s] && segs[s].is_none() && !uses[s].is_empty())
-        .collect();
+    crate::arena::with_tls_scope(|arena| {
+    let mut tracked = crate::arena::vec_in(arena);
+    for s in 0..iv.len() {
+        if iv[s].0 != u32::MAX && !escaped[s] && segs[s].is_none() && !uses[s].is_empty() {
+            tracked.push(s);
+        }
+    }
     if tracked.is_empty() {
         return;
     }
     let nb = order.len();
     let mut bidx = SecondaryMap::<Block, usize>::with_default(usize::MAX);
-    let mut inst_at: Vec<Inst> = Vec::new();
+    let mut inst_at = crate::arena::vec_in(arena);
     for (k, &b) in order.iter().enumerate() {
         bidx[b] = k;
         inst_at.extend(func.layout.block_insts(b));
     }
     let block_of = |p: u32| order.partition_point(|&b| bfirst[b] <= p) - 1;
     let cfg = ControlFlowGraph::with_function(func);
-    let mut memo: FxHashMap<(Value, StackSlot), Option<i64>> = FxHashMap::default();
+    let mut memo: crate::arena::ArenaMap<'_, (Value, StackSlot), Option<i64>> =
+        crate::arena::map_in(arena);
     let mut base_off = |v: Value, s: StackSlot| slot_offset(func, &cfg, &mut memo, v, s);
     // Byte range a definite write of `s` at `i` stores, when constant.
     let mut write_range = |i: Inst, s: StackSlot| -> Option<(i64, i64)> {
@@ -1098,7 +1127,8 @@ fn use_flow(
             _ => None,
         }
     };
-    let mut tid = vec![usize::MAX; iv.len()];
+    let mut tid = crate::arena::vec_with_capacity_in(iv.len(), arena);
+    tid.resize(iv.len(), usize::MAX);
     for (t, &s) in tracked.iter().enumerate() {
         tid[s] = t;
     }
@@ -1106,20 +1136,32 @@ fn use_flow(
     // sorted. Order 0 = dead just before the inst at pos, 1 = the use at
     // pos, 2 = dead just after it. A use's `kill` is a covering write
     // run's start (dead before it).
-    let mut ev: Vec<Vec<(usize, u32, u8, bool, bool)>> = vec![Vec::new(); nb];
+    let mut ev: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (usize, u32, u8, bool, bool)>> =
+        crate::arena::vec_with_capacity_in(nb, arena);
+    for _ in 0..nb {
+        ev.push(crate::arena::vec_in(arena));
+    }
+    let mut rd = crate::arena::set_in(arena);
+    let mut wr = crate::arena::set_in(arena);
+    let mut ps = crate::arena::vec_in(arena);
+    let mut cov = crate::arena::vec_in(arena);
+    let mut mine = crate::arena::vec_in(arena);
     for (t, &s) in tracked.iter().enumerate() {
         let ss = StackSlot::from_u32(s as u32);
         let size = i64::from(func.sized_stack_slots[ss].size);
-        let rd: FxHashSet<Inst> = reads[s].iter().copied().collect();
-        let wr: FxHashSet<Inst> = writes[s].iter().copied().collect();
-        let mut ps: Vec<u32> = uses[s].clone();
+        rd.clear();
+        rd.extend(reads[s].iter().copied());
+        wr.clear();
+        wr.extend(writes[s].iter().copied());
+        ps.clear();
+        ps.extend(uses[s].iter().copied());
         ps.sort_unstable();
         ps.dedup();
         // Forward scan for covering write runs, block by block.
         let mut cur_block = usize::MAX;
         let mut run: Option<usize> = None; // index into this slot's events
-        let mut cov: Vec<(i64, i64)> = Vec::new();
-        let mut mine: Vec<(usize, u32, u8, bool, bool)> = Vec::new();
+        cov.clear();
+        mine.clear();
         for &p in &ps {
             let k = block_of(p);
             if k != cur_block {
@@ -1146,7 +1188,7 @@ fn use_flow(
                 }
             }
         }
-        for (k, p, o, g, x) in mine {
+        for &(k, p, o, g, x) in &mine {
             ev[k].push((t, p, o, g, x));
         }
     }
@@ -1183,8 +1225,10 @@ fn use_flow(
     }
     let w = tracked.len().div_ceil(64);
     // Transfer: the first event from the top decides (gen or kill).
-    let mut gen_b = vec![0u64; nb * w];
-    let mut kill_b = vec![0u64; nb * w];
+    let mut gen_b = crate::arena::vec_with_capacity_in(nb * w, arena);
+    gen_b.resize(nb * w, 0u64);
+    let mut kill_b = crate::arena::vec_with_capacity_in(nb * w, arena);
+    kill_b.resize(nb * w, 0u64);
     for k in 0..nb {
         let mut seen_t = usize::MAX;
         for &(t, _, o, g, x) in &ev[k] {
@@ -1201,7 +1245,8 @@ fn use_flow(
         }
     }
     // fin: reachable from a use over at least one edge.
-    let mut any_b = vec![0u64; nb * w];
+    let mut any_b = crate::arena::vec_with_capacity_in(nb * w, arena);
+    any_b.resize(nb * w, 0u64);
     for k in 0..nb {
         for &(t, _, o, _, _) in &ev[k] {
             if o == 1 {
@@ -1209,7 +1254,8 @@ fn use_flow(
             }
         }
     }
-    let mut fin = vec![0u64; nb * w];
+    let mut fin = crate::arena::vec_with_capacity_in(nb * w, arena);
+    fin.resize(nb * w, 0u64);
     loop {
         let mut changed = false;
         for k in 0..nb {
@@ -1234,16 +1280,19 @@ fn use_flow(
     // Per block: (successor index, edge mask) — an edge kill masks a slot
     // only if every destination index of the terminator that reaches
     // that successor kills it (as in `mark_flow`).
-    let mut by_term: FxHashMap<Inst, Vec<(u32, usize)>> = FxHashMap::default();
+    let mut by_term: crate::arena::ArenaMap<'_, Inst, crate::arena::ArenaVec<'_, (u32, usize)>> =
+        crate::arena::map_in(arena);
     for &(s, term, kk) in edge_kills {
         let t = tid.get(s.index()).copied().unwrap_or(usize::MAX);
         if t != usize::MAX && kk != BEFORE_INST && kk != AFTER_INST && kk != KILL_ALL && func.layout.inst_block(term).is_some() {
-            by_term.entry(term).or_default().push((kk, t));
+            by_term.entry(term).or_insert_with(|| crate::arena::vec_in(arena)).push((kk, t));
         }
     }
-    let succs = succ_masks(func, order, &bidx, &by_term, w);
-    let mut live_in = vec![0u64; nb * w];
-    let mut live_out = vec![0u64; nb * w];
+    let succs = succ_masks(func, order, &bidx, &by_term, w, arena);
+    let mut live_in = crate::arena::vec_with_capacity_in(nb * w, arena);
+    live_in.resize(nb * w, 0u64);
+    let mut live_out = crate::arena::vec_with_capacity_in(nb * w, arena);
+    live_out.resize(nb * w, 0u64);
     loop {
         let mut changed = false;
         for k in (0..nb).rev() {
@@ -1265,7 +1314,11 @@ fn use_flow(
         }
     }
     let get = |v: &[u64], k: usize, t: usize| v[k * w + t / 64] >> (t % 64) & 1 != 0;
-    let mut out: Vec<Vec<(u32, u32)>> = vec![Vec::new(); tracked.len()];
+    let mut out: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (u32, u32)>> =
+        crate::arena::vec_with_capacity_in(tracked.len(), arena);
+    for _ in 0..tracked.len() {
+        out.push(crate::arena::vec_in(arena));
+    }
     for k in 0..nb {
         let b = order[k];
         // Walk each slot's events bottom-up from its live-out.
@@ -1322,12 +1375,13 @@ fn use_flow(
         }
     }
     for (t, &s) in tracked.iter().enumerate() {
-        let sg = std::mem::take(&mut out[t]);
+        let sg: Vec<(u32, u32)> = out[t].iter().copied().collect();
         if let (Some(f), Some(l)) = (sg.first(), sg.last()) {
             iv[s] = (f.0, l.1);
             segs[s] = Some(sg);
         }
     }
+    });
 }
 
 /// Per block (in `order`): its terminator's distinct successors (as
@@ -1336,30 +1390,34 @@ fn use_flow(
 /// terminator that reaches the successor kills it (a `brif` with both
 /// arms to one block, one killed, still carries it). `by_term`:
 /// terminator -> (edge-kill destination index, id).
-fn succ_masks(
+fn succ_masks<'a>(
     func: &Function,
     order: &[Block],
     bidx: &SecondaryMap<Block, usize>,
-    by_term: &FxHashMap<Inst, Vec<(u32, usize)>>,
+    by_term: &crate::arena::ArenaMap<'a, Inst, crate::arena::ArenaVec<'a, (u32, usize)>>,
     w: usize,
-) -> Vec<Vec<(usize, Vec<u64>)>> {
-    order
-        .iter()
-        .map(|&b| {
-            let Some(term) = func.layout.last_inst(b) else { return Vec::new() };
-            let dests: Vec<Block> = func.dfg.insts[term]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                .iter()
-                .map(|bc| bc.block(&func.dfg.value_lists))
-                .collect();
+    arena: crate::arena::BumpRef<'a>,
+) -> crate::arena::ArenaVec<'a, crate::arena::ArenaVec<'a, (usize, crate::arena::ArenaVec<'a, u64>)>> {
+    let mut all_out = crate::arena::vec_with_capacity_in(order.len(), arena);
+    let mut dests = crate::arena::vec_in(arena);
+    for &b in order {
+        let mut out = crate::arena::vec_in(arena);
+        if let Some(term) = func.layout.last_inst(b) {
+            dests.clear();
+            dests.extend(
+                func.dfg.insts[term]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    .iter()
+                    .map(|bc| bc.block(&func.dfg.value_lists)),
+            );
             let ks = by_term.get(&term);
-            let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
             for (j, &d) in dests.iter().enumerate() {
                 let qk = bidx[d];
                 if qk == usize::MAX || dests[..j].contains(&d) {
                     continue;
                 }
-                let mut m = vec![0u64; w];
+                let mut m = crate::arena::vec_with_capacity_in(w, arena);
+                m.resize(w, 0u64);
                 if let Some(ks) = ks {
                     for &(_, t) in ks {
                         let all = dests.iter().enumerate().filter(|&(_, &x)| x == d).all(|(i2, _)| {
@@ -1372,9 +1430,10 @@ fn succ_masks(
                 }
                 out.push((qk, m));
             }
-            out
-        })
-        .collect()
+        }
+        all_out.push(out);
+    }
+    all_out
 }
 
 /// `PLIRON_SM_KILLSLIDE=1`: an end kill moves past the reads of its slot
@@ -1457,6 +1516,7 @@ fn stale_markers(
     edge_kills: &[(StackSlot, Inst, u32)],
     starts: &[(StackSlot, Block, u32, u8)],
 ) -> Vec<bool> {
+    crate::arena::with_tls_scope(|arena| {
     let nslots = uses.len();
     let nb = order.len();
     let mut bidx = SecondaryMap::<Block, usize>::with_default(usize::MAX);
@@ -1468,8 +1528,14 @@ fn stale_markers(
     // pos, 1 = at it, 2 = after it; kind 0 = end kill, 1 = load-like
     // read, 2 = write, 3 = start kill, 4 = read by a call (a call both
     // reading and writing reads first).
-    let mut ev: Vec<Vec<(u32, u8, u8, usize)>> = vec![Vec::new(); nb];
-    let mut used: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); nb];
+    let mut ev: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (u32, u8, u8, usize)>> =
+        crate::arena::vec_with_capacity_in(nb, arena);
+    let mut used: crate::arena::ArenaVec<'_, crate::arena::ArenaSet<'_, usize>> =
+        crate::arena::vec_with_capacity_in(nb, arena);
+    for _ in 0..nb {
+        ev.push(crate::arena::vec_in(arena));
+        used.push(crate::arena::set_in(arena));
+    }
     for s in 0..nslots {
         for &p in &uses[s] {
             used[block_of(p)].insert(s);
@@ -1497,7 +1563,8 @@ fn stale_markers(
             ev[k].push((p, o, 3, s.index()));
         }
     }
-    let mut by_term: FxHashMap<Inst, Vec<(u32, usize)>> = FxHashMap::default();
+    let mut by_term: crate::arena::ArenaMap<'_, Inst, crate::arena::ArenaVec<'_, (u32, usize)>> =
+        crate::arena::map_in(arena);
     for &(s, n, kk) in edge_kills {
         let Some(k) = func.layout.inst_block(n).map(|b| bidx[b]).filter(|&k| k != usize::MAX) else { continue };
         if kk == KILL_ALL || s.index() >= nslots {
@@ -1507,17 +1574,18 @@ fn stale_markers(
         } else if kk == AFTER_INST {
             ev[k].push((ipos[n], 2, 0, s.index()));
         } else {
-            by_term.entry(n).or_default().push((kk, s.index()));
+            by_term.entry(n).or_insert_with(|| crate::arena::vec_in(arena)).push((kk, s.index()));
         }
     }
     for e in &mut ev {
         e.sort_unstable();
     }
     let w = nslots.div_ceil(64).max(1);
-    let succs = succ_masks(func, order, &bidx, &by_term, w);
+    let succs = succ_masks(func, order, &bidx, &by_term, w, arena);
     // State per slot: dead after an end kill (first w words) or after a
     // start kill (next w). Joins OR both.
-    let mut dead_in = vec![0u64; nb * 2 * w];
+    let mut dead_in = crate::arena::vec_with_capacity_in(nb * 2 * w, arena);
+    dead_in.resize(nb * 2 * w, 0u64);
     let run = |k: usize, st: &mut [u64], stale: &mut Option<&mut Vec<bool>>| {
         for &(pos, _, kind, s) in &ev[k] {
             let (j, bit) = (s / 64, 1u64 << (s % 64));
@@ -1549,10 +1617,12 @@ fn stale_markers(
             }
         }
     };
+    let mut st = crate::arena::vec_with_capacity_in(2 * w, arena);
+    st.resize(2 * w, 0u64);
     loop {
         let mut changed = false;
         for k in 0..nb {
-            let mut st = dead_in[k * 2 * w..][..2 * w].to_vec();
+            st.copy_from_slice(&dead_in[k * 2 * w..][..2 * w]);
             run(k, &mut st, &mut None);
             for (qk, m) in &succs[k] {
                 for j in 0..2 * w {
@@ -1569,12 +1639,13 @@ fn stale_markers(
             break;
         }
     }
-    let mut stale = vec![false; nslots];
+    let mut stale = vec![false; nslots]; // arena-return
     for k in 0..nb {
-        let mut st = dead_in[k * 2 * w..][..2 * w].to_vec();
+        st.copy_from_slice(&dead_in[k * 2 * w..][..2 * w]);
         run(k, &mut st, &mut Some(&mut stale));
     }
     stale
+    })
 }
 
 /// `v`'s constant offset into slot `s` when it is always `stack_addr
@@ -1584,7 +1655,7 @@ fn stale_markers(
 fn slot_offset(
     func: &Function,
     cfg: &ControlFlowGraph,
-    memo: &mut FxHashMap<(Value, StackSlot), Option<i64>>,
+    memo: &mut crate::arena::ArenaMap<'_, (Value, StackSlot), Option<i64>>,
     v: Value,
     s: StackSlot,
 ) -> Option<i64> {
@@ -1644,25 +1715,28 @@ fn slot_offset(
 }
 
 /// [`add_seg`] over half-open byte ranges.
-fn add_seg_i64(v: &mut Vec<(i64, i64)>, (lo, hi): (i64, i64)) {
+fn add_seg_i64<A: std::alloc::Allocator>(v: &mut Vec<(i64, i64), A>, (lo, hi): (i64, i64)) {
     if lo >= hi {
         return;
     }
     v.push((lo, hi));
     v.sort_unstable();
-    let mut m: Vec<(i64, i64)> = Vec::with_capacity(v.len());
-    for &(a, b) in v.iter() {
-        match m.last_mut() {
-            Some(l) if a <= l.1 => l.1 = l.1.max(b),
-            _ => m.push((a, b)),
+    let mut out = 0usize;
+    for i in 0..v.len() {
+        let (a, b) = v[i];
+        if out > 0 && a <= v[out - 1].1 {
+            v[out - 1].1 = v[out - 1].1.max(b);
+        } else {
+            v[out] = (a, b);
+            out += 1;
         }
     }
-    *v = m;
+    v.truncate(out);
 }
 
 /// Union `(lo, hi)` into the sorted, disjoint segment list `v`, merging
 /// overlapping and adjacent segments.
-fn add_seg(v: &mut Vec<(u32, u32)>, (lo, hi): (u32, u32)) {
+fn add_seg<A: std::alloc::Allocator>(v: &mut Vec<(u32, u32), A>, (lo, hi): (u32, u32)) {
     let a = v.partition_point(|&(_, h)| h.saturating_add(1) < lo);
     let mut b = a;
     let (mut lo2, mut hi2) = (lo, hi);
@@ -1671,7 +1745,16 @@ fn add_seg(v: &mut Vec<(u32, u32)>, (lo, hi): (u32, u32)) {
         hi2 = hi2.max(v[b].1);
         b += 1;
     }
-    v.splice(a..b, [(lo2, hi2)]);
+    if a == b {
+        v.insert(a, (lo2, hi2));
+    } else {
+        v[a] = (lo2, hi2);
+        if b > a + 1 {
+            let tail = v.len() - b;
+            v.copy_within(b.., a + 1);
+            v.truncate(a + 1 + tail);
+        }
+    }
 }
 
 /// Whether two sorted, disjoint segment lists share a position.
@@ -1842,29 +1925,32 @@ fn run_impl(
         }
     }
     let mut order: Vec<Block> = Vec::with_capacity(func.layout.blocks().count());
-    let mut seen: FxHashSet<Block> = FxHashSet::default();
-    if let Some(entry) = func.layout.entry_block() {
-        seen.insert(entry);
-        let mut stack = vec![(entry, 0usize)];
-        while let Some(&(b, ci)) = stack.last() {
-            if ci < succ_map[b].len() {
-                stack.last_mut().unwrap().1 += 1;
-                let s = succ_map[b][ci];
-                if seen.insert(s) {
-                    stack.push((s, 0));
+    crate::arena::with_tls_scope(|arena| {
+        let mut seen = crate::arena::set_in(arena);
+        if let Some(entry) = func.layout.entry_block() {
+            seen.insert(entry);
+            let mut stack = crate::arena::vec_in(arena);
+            stack.push((entry, 0usize));
+            while let Some(&(b, ci)) = stack.last() {
+                if ci < succ_map[b].len() {
+                    stack.last_mut().unwrap().1 += 1;
+                    let s = succ_map[b][ci];
+                    if seen.insert(s) {
+                        stack.push((s, 0));
+                    }
+                } else {
+                    order.push(b);
+                    stack.pop();
                 }
-            } else {
-                order.push(b);
-                stack.pop();
             }
         }
-    }
-    order.reverse();
-    for b in func.layout.blocks() {
-        if seen.insert(b) {
-            order.push(b);
+        order.reverse();
+        for b in func.layout.blocks() {
+            if seen.insert(b) {
+                order.push(b);
+            }
         }
-    }
+    });
     let mut bpos = SecondaryMap::<Block, u32>::new();
     let mut bfirst = SecondaryMap::<Block, u32>::new();
     let mut blast = SecondaryMap::<Block, u32>::new();
@@ -1909,7 +1995,7 @@ fn run_impl(
     // a `try_call`'s payloads conservatively inherit call-arg unions.
     let mut derived: SecondaryMap<Value, Vec<StackSlot>> = SecondaryMap::new();
     let ptr_bits = crate::target::ptr_type(target).bits();
-    crate::arena::with_tls(|arena| {
+    crate::arena::with_tls_scope(|arena| {
         let mut wl: crate::arena::ArenaVec<'_, Inst> = crate::arena::vec_in(arena);
         let mut inq: crate::arena::ArenaSet<'_, Inst> = crate::arena::set_in(arena);
         for &b in &order {
@@ -1934,7 +2020,7 @@ fn run_impl(
     // contained pointers with it, so a store of the loaded bytes into
     // another slot must flow those pointers dst-ward.
     let mut from_bytes: SecondaryMap<Value, Vec<StackSlot>> = SecondaryMap::new();
-    crate::arena::with_tls(|arena| {
+    crate::arena::with_tls_scope(|arena| {
         let mut wl: crate::arena::ArenaVec<'_, Inst> = crate::arena::vec_in(arena);
         let mut inq: crate::arena::ArenaSet<'_, Inst> = crate::arena::set_in(arena);
         for &b in &order {

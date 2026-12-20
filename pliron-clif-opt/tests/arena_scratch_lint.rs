@@ -12,7 +12,13 @@ use std::path::Path;
 
 /// `(path relative to pliron-clif-opt, function header prefix)` pairs that
 /// must use `crate::arena::{vec_in, map_in, set_in}` for local scratch.
-const CONVERTED_FNS: &[(&str, &str)] = &[("src/slotmerge.rs", "fn propagate<")];
+const CONVERTED_FNS: &[(&str, &str)] = &[
+    ("src/slotmerge.rs", "fn propagate<"),
+    ("src/slotmerge.rs", "fn mark_flow("),
+    ("src/slotmerge.rs", "fn use_flow("),
+    ("src/slotmerge.rs", "fn succ_masks<"),
+    ("src/slotmerge.rs", "fn stale_markers("),
+];
 
 const BANNED_CALLS: &[&str] = &[
     "Vec::new()",
@@ -80,6 +86,9 @@ fn converted_arena_fns_do_not_use_global_scratch() {
         let src = std::fs::read_to_string(root.join(rel)).unwrap();
         let body = extract_fn_body(&src, prefix);
         for (lno, line) in body.lines().enumerate() {
+            if line.contains("arena-return") {
+                continue;
+            }
             let code = line.split("//").next().unwrap_or("");
             for banned in BANNED_CALLS {
                 if code.contains(banned) {

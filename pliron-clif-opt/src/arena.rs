@@ -56,6 +56,7 @@ pub struct BumpArena {
     cur_bytes: Cell<u64>,
     allocs: Cell<u64>,
     resets: Cell<u64>,
+    depth: Cell<usize>,
     enabled: bool,
 }
 
@@ -102,6 +103,7 @@ impl BumpArena {
             cur_bytes: Cell::new(0),
             allocs: Cell::new(0),
             resets: Cell::new(0),
+            depth: Cell::new(0),
             enabled,
         }
     }
@@ -343,8 +345,18 @@ pub fn map_in<'a, K, V>(a: BumpRef<'a>) -> ArenaMap<'a, K, V> {
 }
 
 #[inline]
+pub fn map_with_capacity_in<'a, K, V>(cap: usize, a: BumpRef<'a>) -> ArenaMap<'a, K, V> {
+    hashbrown::HashMap::with_capacity_and_hasher_in(cap, FxBuildHasher, a)
+}
+
+#[inline]
 pub fn set_in<'a, K>(a: BumpRef<'a>) -> ArenaSet<'a, K> {
     hashbrown::HashSet::with_hasher_in(FxBuildHasher, a)
+}
+
+#[inline]
+pub fn set_with_capacity_in<'a, K>(cap: usize, a: BumpRef<'a>) -> ArenaSet<'a, K> {
+    hashbrown::HashSet::with_capacity_and_hasher_in(cap, FxBuildHasher, a)
 }
 
 #[inline]
@@ -352,8 +364,25 @@ pub fn vec_in<'a, T>(a: BumpRef<'a>) -> ArenaVec<'a, T> {
     Vec::new_in(a)
 }
 
+#[inline]
+pub fn vec_with_capacity_in<'a, T>(cap: usize, a: BumpRef<'a>) -> ArenaVec<'a, T> {
+    Vec::with_capacity_in(cap, a)
+}
+
 thread_local! {
     static TLS_ARENA: BumpArena = BumpArena::new(enabled());
+}
+
+struct ScopeGuard<'a>(&'a BumpArena);
+
+impl Drop for ScopeGuard<'_> {
+    fn drop(&mut self) {
+        let d = self.0.depth.get() - 1;
+        self.0.depth.set(d);
+        if d == 0 {
+            self.0.reset();
+        }
+    }
 }
 
 /// Borrow the current worker thread's scratch arena for the duration of `f`.
@@ -362,10 +391,29 @@ pub fn with_tls<R>(f: impl FnOnce(BumpRef<'_>) -> R) -> R {
     TLS_ARENA.with(|a| f(a.as_ref()))
 }
 
+/// Borrow the current worker thread's scratch arena and reset it when the
+/// outermost `with_tls_scope` returns (or unwinds).
+///
+/// Do not call `with_tls` outside a scope and retain values across a nested
+/// `with_tls_scope`; pass entry points use `with_tls_scope` and helpers take
+/// `BumpRef<'a>`.
+#[inline]
+pub fn with_tls_scope<R>(f: impl FnOnce(BumpRef<'_>) -> R) -> R {
+    TLS_ARENA.with(|a| {
+        a.depth.set(a.depth.get() + 1);
+        let _guard = ScopeGuard(a);
+        f(a.as_ref())
+    })
+}
+
 /// Reset the current worker thread's scratch arena (call between functions/CGUs).
 #[inline]
 pub fn reset_tls() {
-    TLS_ARENA.with(|a| a.reset());
+    TLS_ARENA.with(|a| {
+        if a.depth.get() == 0 {
+            a.reset();
+        }
+    });
 }
 
 /// One-line summary when `PLIRON_ARENA_STATS=1`.

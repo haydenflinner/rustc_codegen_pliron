@@ -38,8 +38,11 @@ Top 8 files (`1,134` sites, `47%` of `pliron-clif-opt`):
 
 2. **`Vec` and `Box` (stable `core::alloc::Allocator`)**
    - Replace `Vec::new()` → `crate::arena::vec_in(arena)` (`ArenaVec<'a, T>` = `Vec<T, BumpRef<'a>>`).
+   - Replace `Vec::with_capacity(n)` → `crate::arena::vec_with_capacity_in(n, arena)`.
    - Replace `Box::new(x)` → `Box::new_in(x, arena)`.
    - Replace repeated per-iteration `let mut tmp = Vec::new();` inside loops with one hoisted `let mut tmp = vec_in(arena);` plus `tmp.clear();` (see `slotmerge::propagate`).
+   - On `rustc 1.103.0-nightly` (`nightly-2026-12-19`), `Vec::splice` and `Vec::drain` require unstable `AllocatorNightly`; use `insert` + `copy_within` + `truncate` instead (see `slotmerge::add_seg`).
+   - For genuinely returned `Global` allocations inside a converted function, annotate the line with `// arena-return` so `arena_scratch_lint` allows it without a redundant copy.
 
 3. **`HashMap` / `HashSet` (`hashbrown 0.17` + `allocator-api2` bridge)**
    - `std::collections::HashMap::new_in` is still gated behind `#![feature(allocator_ext)]` (`#163177`) on `nightly-2026-10-22`.
