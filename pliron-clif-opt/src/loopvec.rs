@@ -143,6 +143,9 @@ struct Reduc {
     /// loads and the delta are still vectorized, but lanes fold into a
     /// scalar `acc` in iteration order via `extractlane`.
     ordered: bool,
+    /// `Some(k)` for `band(band(acc, k), d)` (`PLIRON_LOOPVEC_BAND1=1`): the
+    /// constant mask commutes to the final scalar reduction fold.
+    post_mask: Option<i64>,
 }
 
 /// A conditional-update predicate, planned to evaluate per lane: `insts` are
@@ -287,6 +290,7 @@ struct Plan {
     /// Shared lane-reversal immediate for descending streams (one pool
     /// entry, not one per emitted shuffle).
     rev_imm: Option<Immediate>,
+    has_rev: bool,
     /// No memory streams: the iv itself is the lane stream. Each group's
     /// `vmap` seeds `iv` with `splat(base) + iota*step`.
     iv_stream: bool,
@@ -1055,14 +1059,37 @@ fn upd_decomp(
                 func.dfg.resolve_aliases(args[1]),
             );
             let (xa, ya) = (cx.is_acc(x), cx.is_acc(y));
-            let d = if xa && !ya {
-                y
-            } else if ya && !xa {
-                x
-            } else {
-                return None;
-            };
-            Some((opcode, d, vec![], vec![]))
+            if xa && !ya {
+                return Some((opcode, y, vec![], vec![]));
+            }
+            if ya && !xa {
+                return Some((opcode, x, vec![], vec![]));
+            }
+            // `PLIRON_LOOPVEC_BAND1=1`: see through `band(acc, K)` masking on
+            // `Opcode::Band` reductions (`acc &= cond` on Rust `bool`). By
+            // bitwise independence & associativity, `((init & K) & d0) & K ...`
+            // equals `(init & d0 & d1 & ...) & K` for any `init`, `d_i`, `K`.
+            if opcode == Opcode::Band && !xa && !ya && crate::env_is("PLIRON_LOOPVEC_BAND1", "1") {
+                for (cand, other) in [(x, y), (y, x)] {
+                    if let ValueDef::Result(mi, 0) = func.dfg.value_def(cand)
+                        && let InstructionData::Binary {
+                            opcode: Opcode::Band,
+                            args: margs,
+                        } = func.dfg.insts[mi]
+                    {
+                        let (mx, my) = (
+                            func.dfg.resolve_aliases(margs[0]),
+                            func.dfg.resolve_aliases(margs[1]),
+                        );
+                        let is_k = (cx.is_acc(mx) && iconst(func, my).is_some())
+                            || (cx.is_acc(my) && iconst(func, mx).is_some());
+                        if is_k {
+                            return Some((opcode, other, vec![mi], vec![]));
+                        }
+                    }
+                }
+            }
+            return None;
         }
         InstructionData::Ternary {
             opcode: Opcode::Select,
@@ -1198,7 +1225,7 @@ impl WideCaps {
 }
 
 fn plan(
-    func: &mut Function,
+    func: &Function,
     ps: &VMap<Value>,
     facts: &proots::Facts,
     cfg: &ControlFlowGraph,
@@ -1547,6 +1574,66 @@ fn plan(
             other_ok = false;
             continue;
         }
+        // If `upd_decomp` looked through `band(acc, K)` into `aux`, verify
+        // that inner masked value is only consumed by `ui` (never escapes or
+        // feeds another live op).
+        let post_mask: Option<i64> = if op == Opcode::Band {
+            let mut mk = None;
+            let mut aux_bad = false;
+            for &ai in &aux {
+                if let InstructionData::Binary {
+                    opcode: Opcode::Band,
+                    args: [a0, a1],
+                } = func.dfg.insts[ai]
+                {
+                    let (a0, a1) = (func.dfg.resolve_aliases(a0), func.dfg.resolve_aliases(a1));
+                    let k = if is_acc_arg(a0) {
+                        iconst(func, a1)
+                    } else if is_acc_arg(a1) {
+                        iconst(func, a0)
+                    } else {
+                        None
+                    };
+                    if let Some(k) = k {
+                        let mres = func.dfg.first_result(ai);
+                        let mres = func.dfg.resolve_aliases(mres);
+                        let escaped = info
+                            .body
+                            .iter()
+                            .flat_map(|&b| func.layout.block_insts(b))
+                            .any(|other| {
+                                other != ui
+                                    && func
+                                        .dfg
+                                        .inst_args(other)
+                                        .iter()
+                                        .any(|&a| func.dfg.resolve_aliases(a) == mres)
+                            });
+                        let escaped_out = func.layout.blocks().any(|b| {
+                            !info.body.contains(&b)
+                                && func.layout.block_insts(b).any(|other| {
+                                    func.dfg
+                                        .inst_args(other)
+                                        .iter()
+                                        .any(|&a| func.dfg.resolve_aliases(a) == mres)
+                                })
+                        });
+                        if escaped || escaped_out {
+                            aux_bad = true;
+                        } else {
+                            mk = Some(k);
+                        }
+                    }
+                }
+            }
+            if aux_bad {
+                other_ok = false;
+                continue;
+            }
+            mk
+        } else {
+            None
+        };
         acc_like.extend(cx.like.iter().copied());
         reducs.push(Reduc {
             idx: j,
@@ -1569,6 +1656,7 @@ fn plan(
             upd: ui,
             aux,
             ordered,
+            post_mask,
         });
     }
     if !other_ok {
@@ -2178,7 +2266,12 @@ fn plan(
             why!(fname; "reduction type/op {:?}", info.h);
         }
         let d = func.dfg.resolve_aliases(r.delta);
-        if !can_vec.contains(&d) {
+        if !can_vec.contains(&d)
+            && !(r.op == Opcode::Band
+                && r.post_mask == Some(1)
+                && crate::env_is("PLIRON_LOOPVEC_BAND1", "1")
+                && masks.contains(&d))
+        {
             why!(fname; "reduction delta {:?}", info.h);
         }
     }
@@ -2333,15 +2426,21 @@ fn plan(
     // `data_state` +182k), and on aarch64 at half width, so 8..15-byte
     // trips reach vector code too and at most `vf/2 - 1` iterations stay
     // scalar (LLVM's epilogue loop runs on `d` registers).
+    let band1_full = unroll == 1
+        && crate::env_is("PLIRON_LOOPVEC_BAND1", "1")
+        && !reducs.is_empty()
+        && reducs.iter().all(|r| r.post_mask == Some(1))
+        && early.is_empty();
     if unroll == 1 {
-        if !early.is_empty() || !reducs.is_empty() {
+        if !band1_full && (!early.is_empty() || !reducs.is_empty()) {
             why!(fname; "rem: early exit or reduction");
         }
         // Half width only for plain contiguous ascending streams: lane
         // reversal shuffles through a fixed `i8x16` (descending streams in
         // the sorts), gathers and extending accesses were never built for
         // 64-bit vectors.
-        if !x64
+        if !band1_full
+            && !x64
             && elem.bits() <= 32
             && streams.iter().all(|s| !s.neg && s.stride == 1)
             && mems.iter().all(|&i| matches!(func.dfg.insts[i].opcode(), Opcode::Load | Opcode::Store))
@@ -2410,10 +2509,8 @@ fn plan(
     else {
         why!(fname; "iv not a header param {:?}", info.h);
     };
-    let rev_imm = streams
-        .iter()
-        .any(|s| s.neg)
-        .then(|| func.dfg.immediates.push(rev_mask(vt)));
+    let has_rev = streams.iter().any(|s| s.neg);
+    let rev_imm = None;
     // The epilogue can clone `xb` for the `rem == 0` exit-skip when `xb`
     // is arg-free and every in-body value it reads is a header param
     // (last-iteration value = epi - step) or a backedge arg (post-loop
@@ -2446,7 +2543,8 @@ fn plan(
                     if info.body.contains(&db) {
                         latch_args.contains(&a)
                     } else {
-                        dt.block_dominates(db, entry_blk)
+                        (db == xb && crate::env_is("PLIRON_LOOPVEC_BAND1", "1"))
+                            || dt.block_dominates(db, entry_blk)
                     }
                 }
                 ValueDef::Union(..) => false,
@@ -2598,6 +2696,7 @@ fn plan(
         extra_vec,
         early,
         rev_imm,
+        has_rev,
         iv_stream,
         iv_affines,
         exit_bare,
@@ -4948,6 +5047,10 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             }
             let s = pos.ins().extractlane(v, 0);
             acc = red_emit(&mut pos, r.op, acc, s);
+            if let Some(k) = r.post_mask {
+                let kv = pos.ins().iconst(r.aty, k);
+                acc = pos.ins().band(acc, kv);
+            }
             epi.push(acc);
             continue;
         }
@@ -5637,6 +5740,175 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     }
 }
 
+/// Read-only parameters for [`wants_loop`] queries made by other loop passes
+/// (such as `unroll`) before flattening a loop.
+pub struct VecProbe<'a> {
+    pub noalias: &'a FxHashSet<Value>,
+    pub fname: &'a str,
+    pub cmp64: bool,
+    pub x64: bool,
+    pub wc: WideCaps,
+    /// When `true` (pre-`egraph` callers such as `s_unroll`), also defer
+    /// loops that satisfy [`may_vectorize`] so `clifpeep`/`egraph`/`bcheck`
+    /// can normalize them before `loopvec` decides.
+    pub defer_pre_egraph: bool,
+}
+
+fn plan_with_band1(
+    func: &Function,
+    ps: &VMap<Value>,
+    facts: &proots::Facts,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    la: &LoopAnalysis,
+    lp: Loop,
+    noalias: &FxHashSet<Value>,
+    fname: &str,
+    cmp64: bool,
+    x64: bool,
+    wc: WideCaps,
+) -> Option<Plan> {
+    plan(
+        func, ps, facts, cfg, dt, la, lp, noalias, fname, cmp64, x64, wc, UNROLL,
+    )
+    .or_else(|| {
+        if crate::env_is("PLIRON_LOOPVEC_BAND1", "1") {
+            let p = plan(
+                func, ps, facts, cfg, dt, la, lp, noalias, fname, cmp64, x64, wc, 1,
+            )?;
+            p.reducs.iter().any(|r| r.post_mask == Some(1)).then_some(p)
+        } else {
+            None
+        }
+    })
+}
+
+/// Ask `loopvec` whether it could vectorize the natural loop headed at
+/// `header` using the same [`plan_with_band1`] analysis as [`run`].
+pub fn wants_loop(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    header: Block,
+    probe: &VecProbe<'_>,
+) -> bool {
+    let mut la = LoopAnalysis::new();
+    la.compute(func, cfg, dt);
+    let Some(lp) = la.loops().find(|&l| la.loop_header(l) == header) else {
+        return false;
+    };
+    let facts = proots::facts_cfg(func, cfg);
+    let ps = proots::alias_of(&facts);
+    plan_with_band1(
+        func,
+        &ps,
+        &facts,
+        cfg,
+        dt,
+        &la,
+        lp,
+        probe.noalias,
+        probe.fname,
+        probe.cmp64,
+        probe.x64,
+        probe.wc,
+    )
+    .is_some()
+}
+
+/// Conservative pre-`egraph` check for callers (such as `s_unroll`) that run
+/// before `clifpeep`/`egraph`/`indvars`/`bcheck` normalize a loop into the
+/// shape [`wants_loop`] expects.
+///
+/// Returns `true` for small, call-free, non-atomic, non-volatile loops with at
+/// least one non-stack-slot scalar load or store and no stack-slot stores (so
+/// fixed-size stack-array loops still unroll early for `loadfwd`/`slotprom`).
+pub fn may_vectorize(func: &Function, body: &FxHashSet<Block>) -> bool {
+    if body.is_empty() || body.len() > 8 {
+        return false;
+    }
+    let is_stack_ptr = |mut v: Value| -> bool {
+        for _ in 0..8 {
+            v = func.dfg.resolve_aliases(v);
+            let Some(i) = func.dfg.value_def(v).inst() else {
+                return false;
+            };
+            match func.dfg.insts[i] {
+                d if d.opcode() == Opcode::StackAddr => return true,
+                InstructionData::Binary {
+                    opcode: Opcode::Iadd | Opcode::Isub,
+                    args: [a, b],
+                } => {
+                    if func
+                        .dfg
+                        .value_def(func.dfg.resolve_aliases(a))
+                        .inst()
+                        .is_some_and(|di| func.dfg.insts[di].opcode() == Opcode::StackAddr)
+                    {
+                        return true;
+                    }
+                    if func
+                        .dfg
+                        .value_def(func.dfg.resolve_aliases(b))
+                        .inst()
+                        .is_some_and(|di| func.dfg.insts[di].opcode() == Opcode::StackAddr)
+                    {
+                        return true;
+                    }
+                    v = a;
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    let mut mem = false;
+    for &b in body {
+        for i in func.layout.block_insts(b) {
+            let d = func.dfg.insts[i];
+            let op = d.opcode();
+            if op.is_call()
+                || matches!(
+                    op,
+                    Opcode::BlackBox
+                        | Opcode::AtomicRmw
+                        | Opcode::AtomicCas
+                        | Opcode::AtomicLoad
+                        | Opcode::AtomicStore
+                        | Opcode::Fence
+                        | Opcode::Trap
+                )
+            {
+                return false;
+            }
+            if d.memflags().is_some() && !loadfwd::notrap(func, i) {
+                return false;
+            }
+            if matches!(op, Opcode::Load | Opcode::Sload8 | Opcode::Uload8 | Opcode::Sload16 | Opcode::Uload16 | Opcode::Sload32 | Opcode::Uload32)
+            {
+                let ty = func.dfg.value_type(func.dfg.first_result(i));
+                if ty.is_vector() || ty.bits() > 64 {
+                    return false;
+                }
+                if !is_stack_ptr(func.dfg.inst_args(i)[0]) {
+                    mem = true;
+                }
+            } else if matches!(op, Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32) {
+                let args = func.dfg.inst_args(i);
+                let ty = func.dfg.value_type(args[0]);
+                if ty.is_vector() || ty.bits() > 64 {
+                    return false;
+                }
+                if is_stack_ptr(args[1]) {
+                    return false;
+                }
+                mem = true;
+            }
+        }
+    }
+    mem
+}
+
 pub fn run(
     func: &mut Function,
     an: &mut crate::pipeline::Analysis,
@@ -5685,11 +5957,14 @@ pub fn run(
         }
         let facts = proots::facts_cfg(func, &cfg);
         let ps = proots::alias_of(&facts);
-        let Some(p) = plan(
-            func, &ps, &facts, &cfg, &dt, &la, lp, noalias, fname, cmp64, x64, wc, UNROLL,
+        let Some(mut p) = plan_with_band1(
+            func, &ps, &facts, &cfg, &dt, &la, lp, noalias, fname, cmp64, x64, wc,
         ) else {
             continue;
         };
+        if p.has_rev {
+            p.rev_imm = Some(func.dfg.immediates.push(rev_mask(p.vt)));
+        }
         if debug {
             if pliron_cfg::tracing_on() {
                 tracing::debug!(target: "pliron::loopvec", "vec {:?}: {}x{}", p.h, p.vf, p.elem)
@@ -5734,9 +6009,12 @@ pub fn run(
             };
             let facts = proots::facts_cfg(func, &cfg);
             let ps = proots::alias_of(&facts);
-            let Some(p) = plan(func, &ps, &facts, &cfg, &dt, &la, lp, noalias, fname, cmp64, x64, wc, 1) else {
+            let Some(mut p) = plan(func, &ps, &facts, &cfg, &dt, &la, lp, noalias, fname, cmp64, x64, wc, 1) else {
                 continue;
             };
+            if p.has_rev {
+                p.rev_imm = Some(func.dfg.immediates.push(rev_mask(p.vt)));
+            }
             if debug {
                 tracing::debug!(target: "pliron::loopvec", "vec rem {:?}: {}x{}", p.h, p.vf, p.elem);
             }

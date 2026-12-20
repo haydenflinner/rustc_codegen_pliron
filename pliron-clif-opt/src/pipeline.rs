@@ -2709,11 +2709,36 @@ fn s_unroll(p: &mut Pipe, an: &mut Analysis) -> usize {
     unroll_round(p, an, false)
 }
 
+fn unroll_probe_on(p: &Pipe) -> bool {
+    p.simd && p.flags.loopvec && pliron_cfg::env_is("PLIRON_UNROLL_KEEP_VEC", "1")
+}
+
 fn unroll_round(p: &mut Pipe, an: &mut Analysis, pure_only: bool) -> usize {
     // Symbolic cursors: wasm only, a measurement boundary (native was
     // not timed).
     let sym = p.target.is_wasm() && pliron_cfg::env_is("PLIRON_UNROLL_SYM", "1");
-    let k = unroll::run_opts(&mut p.clctx.func, an, p.nonnull, p.derived, p.prof, sym, pure_only);
+    let probe = if unroll_probe_on(p) {
+        Some(loopvec::VecProbe {
+            noalias: p.noalias,
+            fname: p.fname,
+            cmp64: p.cmp64,
+            x64: p.target.is_x64(),
+            wc: loopvec_wc(p),
+            defer_pre_egraph: !pure_only,
+        })
+    } else {
+        None
+    };
+    let k = unroll::run_opts_probe(
+        &mut p.clctx.func,
+        an,
+        p.nonnull,
+        p.derived,
+        p.prof,
+        sym,
+        pure_only,
+        probe.as_ref(),
+    );
     // The skipped loop is now unreachable, and its trip count still
     // flows into dead params/branches; dropping them frees the slot
     // address arithmetic so slot DSE can see the slot doesn't escape.
@@ -2767,7 +2792,19 @@ fn unroll_round(p: &mut Pipe, an: &mut Analysis, pure_only: bool) -> usize {
 // result: `loadfwd` (the per-element stores become values), `slotprom`,
 // `dse` and the `egraph`.
 fn s_unroll3(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = unroll::run_late(&mut p.clctx.func, an, p.nonnull, p.derived, p.prof);
+    let probe = if unroll_probe_on(p) {
+        Some(loopvec::VecProbe {
+            noalias: p.noalias,
+            fname: p.fname,
+            cmp64: p.cmp64,
+            x64: p.target.is_x64(),
+            wc: loopvec_wc(p),
+            defer_pre_egraph: false,
+        })
+    } else {
+        None
+    };
+    let k = unroll::run_late_probe(&mut p.clctx.func, an, p.nonnull, p.derived, p.prof, probe.as_ref());
     if k > 0 {
         if config().enabled("PLIRON_UNROLL_CLEANUP") {
             jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
@@ -3609,32 +3646,34 @@ fn s_divconst(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
-fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
+fn loopvec_wc(p: &Pipe) -> loopvec::WideCaps {
     // Per-function wide-vector probing off the ISA flags: 256-bit lanes
     // under AVX2, 512 under AVX512F — capped by the codegen-wide
     // `wide_vector_bits` ceiling. loopvec drops a loop back to 128
     // whenever its ops lack wide lowerings.
-    let wc = {
-        let isa_flag = |n: &str| {
-            p.isa
-                .isa_flags()
-                .iter()
-                .find(|f| f.name == n)
-                .map_or(false, |v| v.as_bool().unwrap_or(false))
-        };
-        let vb = if isa_flag("has_avx512f") {
-            512
-        } else if isa_flag("has_avx2") {
-            256
-        } else {
-            128
-        };
-        loopvec::WideCaps {
-            vbits: if p.target.is_x64() { vb.min(x64_wide_bits()) } else { 128 },
-            fma: isa_flag("has_fma"),
-            avx512bw: isa_flag("has_avx512bw"),
-        }
+    let isa_flag = |n: &str| {
+        p.isa
+            .isa_flags()
+            .iter()
+            .find(|f| f.name == n)
+            .map_or(false, |v| v.as_bool().unwrap_or(false))
     };
+    let vb = if isa_flag("has_avx512f") {
+        512
+    } else if isa_flag("has_avx2") {
+        256
+    } else {
+        128
+    };
+    loopvec::WideCaps {
+        vbits: if p.target.is_x64() { vb.min(x64_wide_bits()) } else { 128 },
+        fma: isa_flag("has_fma"),
+        avx512bw: isa_flag("has_avx512bw"),
+    }
+}
+
+fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let wc = loopvec_wc(p);
     let k = loopvec::run(
         &mut p.clctx.func,
         an,

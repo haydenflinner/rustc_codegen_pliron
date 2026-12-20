@@ -76,9 +76,20 @@ pub fn run_late(
     derived: &VMap<Value>,
     prof: &FxHashMap<Block, u64>,
 ) -> usize {
+    run_late_probe(func, an, loads, derived, prof, None)
+}
+
+pub fn run_late_probe(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    loads: &FxHashSet<Value>,
+    derived: &VMap<Value>,
+    prof: &FxHashMap<Block, u64>,
+    probe: Option<&crate::loopvec::VecProbe<'_>>,
+) -> usize {
     ROUND_CAP.with(|c| c.set(LATE_INSTS));
     ROUND_ITERS.with(|c| c.set(16));
-    let n = run_round(func, an, loads, derived, prof, false, true, MAX_LOOPS);
+    let n = run_round(func, an, loads, derived, prof, false, true, MAX_LOOPS, probe);
     ROUND_CAP.with(|c| c.set(usize::MAX));
     ROUND_ITERS.with(|c| c.set(usize::MAX));
     n
@@ -123,6 +134,19 @@ pub fn run_opts(
     symon: bool,
     pure_only: bool,
 ) -> usize {
+    run_opts_probe(func, an, loads, derived, prof, symon, pure_only, None)
+}
+
+pub fn run_opts_probe(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    loads: &FxHashSet<Value>,
+    derived: &VMap<Value>,
+    prof: &FxHashMap<Block, u64>,
+    symon: bool,
+    pure_only: bool,
+    probe: Option<&crate::loopvec::VecProbe<'_>>,
+) -> usize {
     let cap = if pure_only {
         crate::env_get("PLIRON_UNROLL2_INSTS")
             .and_then(|v| v.parse().ok())
@@ -142,7 +166,7 @@ pub fn run_opts(
         MAX_LOOPS
     };
     ROUND_CAP.with(|c| c.set(cap));
-    let n = run_round(func, an, loads, derived, prof, symon, pure_only, max_loops);
+    let n = run_round(func, an, loads, derived, prof, symon, pure_only, max_loops, probe);
     ROUND_CAP.with(|c| c.set(usize::MAX));
     n
 }
@@ -156,6 +180,7 @@ fn run_round(
     symon: bool,
     pure_only: bool,
     max_loops: usize,
+    probe: Option<&crate::loopvec::VecProbe<'_>>,
 ) -> usize {
     // PGO ablation: PLIRON_PGO_LOOP=0 blinds all profile reads.
     let empty_prof = FxHashMap::default();
@@ -224,6 +249,19 @@ fn run_round(
                         if pliron_cfg::tracing_on() {
                             tracing::debug!(target: "pliron::unroll", "unroll: candidate {h} undecidable, bound_ub={ub:?}")
                         };
+                    }
+                    continue;
+                }
+            }
+            if let Some(vp) = probe {
+                let exact = crate::loopvec::wants_loop(func, cfg, dt, h, vp);
+                let defer = !exact && vp.defer_pre_egraph && crate::loopvec::may_vectorize(func, &body);
+                if exact || defer {
+                    if pliron_cfg::tracing_on()
+                        && tracing::enabled!(target: "pliron::unroll", tracing::Level::DEBUG)
+                    {
+                        let why = if exact { "loopvec wants loop" } else { "defer for loopvec" };
+                        tracing::debug!(target: "pliron::unroll", "unroll: skip {h} — {why} ({})", vp.fname);
                     }
                     continue;
                 }
