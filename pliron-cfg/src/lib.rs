@@ -80,6 +80,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // macOS ARM64: `-16.2` to `-50.7 MiB`, `+0.05%` to `+0.24%` retired insns.
     // Off switch: `PLIRON_COLMAP_HASH=0`.
     "PLIRON_COLMAP_HASH",
+    // 2026-12-20: `PLIRON_LOADFWD_SLOTPROV`, `PLIRON_DSE_SLOTPROV`,
+    // `PLIRON_VECSLOTFWD_DSE`: consult `slotprov` in `loadfwd` and `dse` for
+    // stack slots whose only non-benign uses are pure-counter dynamic-offset
+    // accesses, decode `icmp ult/ule idx, bound` (`bound <= 16`) dynamic slot
+    // loads into exact element demands in DSE, and run `s_dse3` after
+    // `s_vecslotfwd` when it fires. Eliminates all 7 `ss32` reloads and all 8
+    // `ss32` stores in `MixedRadix8xnAvx::perform_column_butterflies`
+    // (`fft_f64` 339.34M -> 326.61M, -12.73M; `petgraph_alloc` 1.270x ->
+    // 1.265x). Verified on `std` corpus (4,350 fns, 0 panics,
+    // `PLIRON_VERIFY=full`) and 5/5 `appbench-ext`. Off switches: `=0`.
+    "PLIRON_LOADFWD_SLOTPROV",
+    "PLIRON_DSE_SLOTPROV",
+    "PLIRON_VECSLOTFWD_DSE",
     // 2026-12-20: `PLIRON_VRP_LATCH_RANGE`: compute inductive `[0, hi]` upper
     // bounds for multi-predecessor block params whose every incoming edge
     // passes either an `iconst <= hi` or a `brif` arm proving `arg <= hi`
