@@ -858,6 +858,18 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         ("sub", true) => Some(self.fsub(x, y)),
                         ("mul", true) => Some(self.fmul(x, y)),
                         ("div", true) => Some(self.fdiv(x, y)),
+                        ("fmin", true)
+                            if self.native_128(ret)
+                                && pliron_cfg::env_is("PLIRON_VSIMD_FMINMAX", "1") =>
+                        {
+                            Some(self.intrinsic("llvm.minnum", ret, &[x, y]))
+                        }
+                        ("fmax", true)
+                            if self.native_128(ret)
+                                && pliron_cfg::env_is("PLIRON_VSIMD_FMINMAX", "1") =>
+                        {
+                            Some(self.intrinsic("llvm.maxnum", ret, &[x, y]))
+                        }
                         _ => None,
                     };
                     if r.is_some() {
