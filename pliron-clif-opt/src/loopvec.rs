@@ -2448,6 +2448,49 @@ fn plan(
             vb = 64;
         }
     }
+    // `PLIRON_VEC_EARLY_UNROLL=1|2` (default-off measurement/policy knob):
+    // override the vector unroll factor for early-exit scan loops without
+    // overloading `unroll == 1` (`PLIRON_VEC_REM`), so `vb` stays full width.
+    // `PLIRON_VEC_EARLY_MIN_OPS=K` restricts the cap to predicates whose
+    // replicated body-local ALU/compare expression has at least `K` ops,
+    // keeping tiny 1-compare scans (e.g. `num-bigint`'s `sub2`) at `UNROLL`.
+    let mut unroll = unroll;
+    if !early.is_empty()
+        && unroll > 1
+        && let Some(eu) = crate::env_get("PLIRON_VEC_EARLY_UNROLL")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&k| (1..unroll).contains(&k))
+    {
+        let min_ops = crate::env_get("PLIRON_VEC_EARLY_MIN_OPS")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let apply = if min_ops == 0 {
+            true
+        } else {
+            let mut seen: FxHashSet<Inst> = FxHashSet::default();
+            let mut stack: Vec<Value> = early.iter().map(|&(cv, _)| func.dfg.resolve_aliases(cv)).collect();
+            while let Some(v) = stack.pop() {
+                let Some(i) = func.dfg.value_def(v).inst() else { continue };
+                let Some(ib) = func.layout.inst_block(i) else { continue };
+                if !la.is_in_loop(ib, lp) {
+                    continue;
+                }
+                let op = func.dfg.insts[i].opcode();
+                if matches!(op, Opcode::Load | Opcode::Uload8 | Opcode::Sload8 | Opcode::Uload16 | Opcode::Sload16 | Opcode::Uload32 | Opcode::Sload32 | Opcode::Iconst) {
+                    continue;
+                }
+                if seen.insert(i) {
+                    for &a in func.dfg.inst_args(i) {
+                        stack.push(func.dfg.resolve_aliases(a));
+                    }
+                }
+            }
+            seen.len() >= min_ops
+        };
+        if apply {
+            unroll = eu;
+        }
+    }
     let vf = vb / elem.bits();
     let Some(vt) = elem.by(vf) else {
         why!(fname; "vec ty");
