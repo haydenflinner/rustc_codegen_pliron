@@ -38,6 +38,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_MTHELP`: when `cgupool::submit` hits
+    // `PLIRON_CGU_INFLIGHT`, run one runnable pool unit on the main thread
+    // instead of sleeping in `cv_wait` (`src/cgupool.rs`). Evaluated after
+    // zig-zag ordinal alignment (`662fece0`): macOS `ctime-v2` (8 inputs)
+    // MEM 1.194x -> 1.155x (-3.3%, +2.4 pts; v1 1.176x -> 1.143x), CMP
+    // 0.927x (every raw pliron input faster, syn 0.96x RSS / 0.90x wall),
+    // SIZ 1.128x identical; big-vps x86-64 `sc1` warm mean wall -2.3% at
+    // flat RSS (+0.33%; regex-automata -14.3 MiB / -410 ms), 16/16 syn
+    // `.rcgu.o` byte-identical. Off switch: `PLIRON_MTHELP=0`.
+    "PLIRON_MTHELP",
     // 2026-12-19: `PLIRON_MEMSET_FWD`: after `sroa`/`srcfwd2`, forward
     // constant-byte `llvm.memset` fills of non-escaping allocas through
     // `llvm.memcpy`/`llvm.memmove`, coalesce adjacent/overlapping same-byte
