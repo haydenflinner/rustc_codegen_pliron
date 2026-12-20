@@ -4564,9 +4564,15 @@ fn s_vecslotfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
     if !vecslot_roundtrip(&p.clctx.func) {
         return 0;
     }
-    let k = s_loadfwd2(p, an);
+    let mut k = s_loadfwd2(p, an);
     if k > 0 && p.dump {
         p.dump("vecslotfwd");
+    }
+    if k > 0 && pliron_cfg::env_is("PLIRON_VECSLOTFWD_DSE", "1") {
+        // Forwarding unrolled vector round-trips after `unroll3` leaves
+        // the defining slot stores dead (e.g. `MixedRadix8xnAvx`).
+        an.invalidate(&p.clctx.func);
+        k += s_dse3(p, an);
     }
     k
 }

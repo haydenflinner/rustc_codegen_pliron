@@ -335,6 +335,9 @@ fn mem_loc(
 enum Op {
     /// Plain load: add its loc to `locs`.
     Read(DLoc),
+    /// Dynamic-offset load into a contained stack slot (`slotprov`):
+    /// conservatively demand the whole slot without polluting other roots.
+    ReadRoot(Root),
     /// Plain store: `killable` = notrap + plain-opcode family (the
     /// dead-store candidate test); otherwise it just `written`s.
     Store(Inst, DLoc, bool),
@@ -360,17 +363,151 @@ fn no_unwind_env() -> bool {
     *V.get_or_init(|| pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_DSE_UNWIND"))
 }
 
+/// If `i` loads `w` bytes from `stack_addr(s, sa_off) + (idx << sh)` where
+/// `1 << sh == w` and `b`'s sole predecessor branches to `b` only when
+/// `idx <u bound` (`bound <= 16`), return `(base_off, bound)` so DSE can
+/// emit exact element demands instead of poisoning the whole slot.
+fn bounded_slot_reads(
+    func: &Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    b: Block,
+    i: Inst,
+    s: cranelift_codegen::ir::StackSlot,
+    w: i64,
+) -> Option<(i64, u64)> {
+    use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
+    if w <= 0 || !(w as u64).is_power_of_two() {
+        return None;
+    }
+    let mut preds = cfg.pred_iter(b);
+    let pred = preds.next()?;
+    if preds.next().is_some() {
+        return None;
+    }
+    let InstructionData::Brif {
+        arg: cond,
+        blocks: [bt, be],
+        ..
+    } = func.dfg.insts[pred.inst]
+    else {
+        return None;
+    };
+    let then_b = bt.block(&func.dfg.value_lists);
+    let else_b = be.block(&func.dfg.value_lists);
+    if then_b == else_b {
+        return None;
+    }
+    let want_true = if then_b == b {
+        true
+    } else if else_b == b {
+        false
+    } else {
+        return None;
+    };
+    let ci = func.dfg.value_def(func.dfg.resolve_aliases(cond)).inst()?;
+    let InstructionData::IntCompare {
+        cond: cc,
+        args: [lhs, rhs],
+        ..
+    } = func.dfg.insts[ci]
+    else {
+        return None;
+    };
+    let cc = if want_true { cc } else { cc.complement() };
+    let rconst = match func.dfg.insts[func.dfg.value_def(func.dfg.resolve_aliases(rhs)).inst()?] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => imm.bits() as u64,
+        _ => return None,
+    };
+    let bound = match cc {
+        IntCC::UnsignedLessThan => rconst,
+        IntCC::UnsignedLessThanOrEqual => rconst.checked_add(1)?,
+        _ => return None,
+    };
+    if bound == 0 || bound > 16 {
+        return None;
+    }
+    let idx_want = func.dfg.resolve_aliases(lhs);
+    let InstructionData::Load { arg, offset, .. } = func.dfg.insts[i] else {
+        return None;
+    };
+    let add_i = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst()?;
+    let InstructionData::Binary {
+        opcode: Opcode::Iadd,
+        args: [a0, a1],
+    } = func.dfg.insts[add_i]
+    else {
+        return None;
+    };
+    let want_sh = (w as u64).trailing_zeros() as i64;
+    let is_slot = |v: Value| -> Option<i64> {
+        let di = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst()?;
+        match func.dfg.insts[di] {
+            InstructionData::StackAddr {
+                stack_slot,
+                offset: so,
+                ..
+            } if stack_slot == s => Some(i64::from(i32::from(so))),
+            _ => None,
+        }
+    };
+    let is_scaled_idx = |v: Value| -> bool {
+        let Some(di) = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst() else {
+            return false;
+        };
+        let InstructionData::Binary {
+            opcode: Opcode::Ishl,
+            args: [x, shv],
+        } = func.dfg.insts[di]
+        else {
+            return false;
+        };
+        if func.dfg.resolve_aliases(x) != idx_want {
+            return false;
+        }
+        let Some(si) = func.dfg.value_def(func.dfg.resolve_aliases(shv)).inst() else {
+            return false;
+        };
+        matches!(
+            func.dfg.insts[si],
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } if imm.bits() == want_sh
+        )
+    };
+    let sa_off = if let Some(so) = is_slot(a0)
+        && is_scaled_idx(a1)
+    {
+        so
+    } else if let Some(so) = is_slot(a1)
+        && is_scaled_idx(a0)
+    {
+        so
+    } else {
+        return None;
+    };
+    let base_off = sa_off.checked_add(i64::from(i32::from(offset)))?;
+    let last_off = base_off.checked_add(((bound - 1) as i64).checked_mul(w)?)?;
+    last_off.checked_add(w)?;
+    Some((base_off, bound))
+}
+
 /// Resolve every inst's demand effect in `order`'s reachable blocks.
 /// `store_blks` collects the blocks holding a killable store — the only
 /// blocks the kill sweep can produce dead insts in.
 fn decode(
     func: &Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
     ps: &VMap<Value>,
     na: &FxHashSet<Value>,
     nw: &FxHashMap<FuncRef, bool>,
     nounwind: &FxHashSet<FuncRef>,
     eh: bool,
     order: &[Block],
+    sp: Option<&crate::slotprov::SlotProv>,
 ) -> (SecondaryMap<Block, Vec<Op>>, Vec<Block>) {
     let mut ops: SecondaryMap<Block, Vec<Op>> = SecondaryMap::new();
     let mut memo: FxHashMap<Value, (Root, i64)> = FxHashMap::default();
@@ -381,13 +518,28 @@ fn decode(
         for i in func.layout.block_insts(b) {
             match func.dfg.insts[i] {
                 InstructionData::Load { .. } => match mem_loc(func, ps, na, &mut memo, i) {
-                    Some(l) => v.push(Op::Read(l)),
+                    Some(l @ (r, _, w)) => {
+                        if let Some(s) = sp
+                            .filter(|_| matches!(r, Root::V(_)))
+                            .and_then(|sp| sp.slot_of(func, r))
+                        {
+                            if let Some((base_off, bound)) = bounded_slot_reads(func, cfg, b, i, s, w) {
+                                for k in 0..bound {
+                                    v.push(Op::Read((Root::S(s), base_off + (k as i64) * w, w)));
+                                }
+                            } else {
+                                v.push(Op::ReadRoot(Root::S(s)));
+                            }
+                        } else {
+                            v.push(Op::Read(l));
+                        }
+                    }
                     None => v.push(Op::RwAll),
                 },
                 InstructionData::Store { opcode, .. } => {
                     match mem_loc(func, ps, na, &mut memo, i) {
-                        Some(l) => {
-                            let k = loadfwd::notrap(func, i)
+                        Some(l @ (r, _, _)) => {
+                            let plain = loadfwd::notrap(func, i)
                                 && matches!(
                                     opcode,
                                     Opcode::Store
@@ -395,8 +547,21 @@ fn decode(
                                         | Opcode::Istore16
                                         | Opcode::Istore32
                                 );
-                            killable |= k;
-                            v.push(Op::Store(i, l, k));
+                            if sp
+                                .filter(|_| matches!(r, Root::V(_)))
+                                .and_then(|sp| sp.slot_of(func, r))
+                                .is_some()
+                            {
+                                // Unknown-offset write inside a contained slot:
+                                // cannot be killed, satisfies no known-offset
+                                // demand, and touches no other root.
+                                if !plain {
+                                    v.push(Op::RwAll);
+                                }
+                            } else {
+                                killable |= plain;
+                                v.push(Op::Store(i, l, plain));
+                            }
                         }
                         None => v.push(Op::RwAll),
                     }
@@ -444,6 +609,9 @@ fn transfer(ops: &[Op], d: &mut Demands, iso: &FxHashSet<Root>, mut dead: Option
     for op in ops.iter().rev() {
         match *op {
             Op::Read((r, o, w)) => d.demand(r, o, w),
+            Op::ReadRoot(r) => {
+                d.roots.insert(r);
+            }
             Op::ReadAll => d.read_barrier(iso),
             Op::Exit => d.exit(),
             Op::RwAll => d.barrier(iso),
@@ -510,6 +678,29 @@ pub fn run(
     // Shared per-`ver` inputs: the three pipeline runs (and any other
     // pass wired to `Analysis`) build these at most once per IR state.
     let (cfg, ps, iso, t_ps, t_iso) = an.dse_inputs(func, noalias, scoped_na, cfrozen);
+    // `PLIRON_DSE_SLOTPROV=1`: keep contained stack slots isolated in DSE
+    // when their only non-benign uses are dynamic-offset loads/stores.
+    let sp: Option<crate::slotprov::SlotProv> =
+        if crate::env_is("PLIRON_DSE_SLOTPROV", "1")
+            && func.sized_stack_slots.keys().any(|s| !iso.contains(&Root::S(s)))
+        {
+            let uses = crate::uses::Uses::new(func);
+            crate::slotprov::compute(func, &uses)
+        } else {
+            None
+        };
+    let iso_owned: Option<FxHashSet<Root>> = sp.as_ref().and_then(|sp| {
+        let cs = sp.contained();
+        if cs.is_empty() {
+            return None;
+        }
+        let mut s = iso.clone();
+        for slot in cs {
+            s.insert(Root::S(slot));
+        }
+        Some(s)
+    });
+    let iso = iso_owned.as_ref().unwrap_or(iso);
     let eh = crate::pass_enabled("PLIRON_NOWRITE_EH");
     let t = prof.then(std::time::Instant::now);
     let mut order = Vec::new();
@@ -528,7 +719,7 @@ pub fn run(
     // Decode each inst's demand effect once: the fixpoint and the kill
     // sweep then replay `Demands` ops instead of re-reading the DFG and
     // re-peeling `root` chains.
-    let (ops, store_blks) = decode(func, ps, noalias, nw, nounwind, eh, &order);
+    let (ops, store_blks) = decode(func, cfg, ps, noalias, nw, nounwind, eh, &order, sp.as_ref());
     let t_dec = t.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     if store_blks.is_empty() {
         // Every candidate's address failed `mem_loc` — the fixpoint and

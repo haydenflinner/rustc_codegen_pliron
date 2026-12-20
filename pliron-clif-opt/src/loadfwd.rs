@@ -1310,6 +1310,25 @@ pub fn kill(
     invreg: &FxHashMap<Loc, Vec<Region>>,
     rpar: &pliron::cols::ColMap<Region, Region>,
 ) {
+    kill_inner(av, r, o, ty, ms, own_roots, iso, ncc, invs, cur, invreg, rpar, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kill_inner(
+    av: &mut Avail,
+    r: Root,
+    o: i64,
+    ty: Type,
+    ms: Option<(Root, i64)>,
+    own_roots: &[Root],
+    iso: &FxHashSet<Root>,
+    ncc: &FxHashSet<Root>,
+    invs: &FxHashSet<Loc>,
+    cur: Option<Region>,
+    invreg: &FxHashMap<Loc, Vec<Region>>,
+    rpar: &pliron::cols::ColMap<Region, Region>,
+    sp: Option<(&Function, &crate::slotprov::SlotProv)>,
+) {
     let n = i64::from(ty.bytes());
     // `iso` roots can't be reached by untracked pointers at all; `ncc`
     // roots only escape through `nocapture` call operands, so no
@@ -1328,6 +1347,12 @@ pub fn kill(
         let own = (r == r2
             && !(o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes()))))
             || own_roots.contains(&r2);
+        // Contained stack slots (`slotprov`): a dynamic-offset access
+        // derived from a slot stays inside that slot, and no external
+        // pointer can reach it.
+        if !own && sp.is_some_and(|(func, sp)| sp.apart(func, r, r2)) {
+            return true;
+        }
         // An `!invariant.load` location holds the same value for the
         // load's whole scope: a write to it through another pointer would
         // be UB, so such a store can't clobber it.
@@ -1380,6 +1405,7 @@ fn kill_stops<T>(
     iso: &FxHashSet<Root>,
     ncc: &FxHashSet<Root>,
     imm: &dyn Fn(&Loc) -> bool,
+    sp: Option<(&Function, &crate::slotprov::SlotProv)>,
 ) {
     let (r, o, ty) = w;
     let n = i64::from(ty.bytes());
@@ -1396,6 +1422,9 @@ fn kill_stops<T>(
             return ot >= o.saturating_add(n) || o >= ot.saturating_add(i64::from(t2.bytes()));
         }
         if imm(&(r2, o2, t2)) {
+            return true;
+        }
+        if sp.is_some_and(|(func, sp)| sp.apart(func, r, rx)) {
             return true;
         }
         match (r, rx) {
@@ -2372,7 +2401,9 @@ fn transfer(
     eh: bool,
     nm: &NrMemo,
     sc: Option<&ScopedNa>,
+    sp: Option<&crate::slotprov::SlotProv>,
 ) {
+    let sp_ctx = sp.map(|sp| (func, sp));
     let mut rw = rw;
     // `na` is `na0` plus the `ofrozen` stop names (`run`'s `stop`): any
     // extra member means a loc can be keyed under a stop name.
@@ -2710,13 +2741,13 @@ fn transfer(
                 } else {
                     Vec::new()
                 };
-                kill(av, r, o, ty, ms, &own_roots, iso, ncc, invs, cur, invreg, rpar);
+                kill_inner(av, r, o, ty, ms, &own_roots, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
                 // `na` includes `ofrozen` stops but `iso`/`ncc` classify
                 // under `na0` — the same memory can carry two root names.
                 // Kill under the `na0` name too or the store dodges the
                 // classification it was made under.
                 if r0 != r || o0 != o {
-                    kill(av, r0, o0, ty, None, &own_roots, iso, ncc, invs, cur, invreg, rpar);
+                    kill_inner(av, r0, o0, ty, None, &own_roots, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
                 }
                 // Locs kept under an `ofrozen` stop name (`kill_stops`).
                 let stop0 = |x: Value| {
@@ -2732,7 +2763,7 @@ fn transfer(
                         })
                 };
                 if has_stops {
-                    kill_stops(av, (r0, o0, ty), &stop0, iso, ncc, &imm);
+                    kill_stops(av, (r0, o0, ty), &stop0, iso, ncc, &imm, sp_ctx);
                 }
                 // A store through `select c, pa, pb` may write either
                 // arm's location — kill both so kept locs don't forward
@@ -2758,14 +2789,14 @@ fn transfer(
                         } else {
                             Vec::new()
                         };
-                        kill(av, ra, oa, ty, ms, &aown, iso, ncc, invs, cur, invreg, rpar);
+                        kill_inner(av, ra, oa, ty, ms, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
                         let (ra0, oa0) = nm.n0(func, ps, na0, a);
                         let oa0 = oa0.wrapping_add(o);
                         if ra0 != ra || oa0 != oa {
-                            kill(av, ra0, oa0, ty, None, &aown, iso, ncc, invs, cur, invreg, rpar);
+                            kill_inner(av, ra0, oa0, ty, None, &aown, iso, ncc, invs, cur, invreg, rpar, sp_ctx);
                         }
                         if has_stops {
-                            kill_stops(av, (ra0, oa0, ty), &stop0, iso, ncc, &imm);
+                            kill_stops(av, (ra0, oa0, ty), &stop0, iso, ncc, &imm, sp_ctx);
                         }
                     }
                 }
@@ -2858,6 +2889,7 @@ fn transfer(
                     }
                     av.retain(|&(r, o, t), _| {
                         let keep = iso.contains(&r)
+                            || sp_ctx.is_some_and(|(f, sp)| sp.slot_of(f, r).is_some())
                             || (ncc.contains(&r) && !reach.contains(&r))
                             || invs.contains(&(r, o, t));
                         // The freeze is a derived fact (inline leaf
@@ -3065,6 +3097,18 @@ pub fn run_deref(
     let (iso, _escapes, ncc) = pliron_cfg::asite!("lf::iso", || {
         isolated_escapes_x(func, noalias, ps, cfrozen, nocap, scoped_na, trap_benign)
     });
+    // `PLIRON_LOADFWD_SLOTPROV=1`: consult `slotprov` for stack slots
+    // whose only non-benign uses are dynamic-offset `load`/`store`s
+    // (e.g. a vector scratch slot shared with a dynamic-index tail loop).
+    let slotprov: Option<crate::slotprov::SlotProv> =
+        if crate::env_is("PLIRON_LOADFWD_SLOTPROV", "1")
+            && _escapes.keys().any(|r| matches!(r, Root::S(_)))
+        {
+            let uses = crate::uses::Uses::new(func);
+            crate::slotprov::compute(func, &uses)
+        } else {
+            None
+        };
     if let Some(f) = crate::env_get("PLIRON_LF_DEBUG") {
         if (f == "dump" && lf_dump()) || func.name.to_string().contains(&f) {
             if pliron_cfg::tracing_on() {
@@ -3202,6 +3246,7 @@ pub fn run_deref(
             eh,
             &nm,
             sc.as_ref(),
+            slotprov.as_ref(),
         );
         if out.get(&b) != Some(&av) {
             out.insert(b, av);
@@ -3263,6 +3308,7 @@ pub fn run_deref(
                 eh,
                 &nm,
                 sc.as_ref(),
+                slotprov.as_ref(),
             );
         }
     }
@@ -4226,6 +4272,7 @@ fn pre(
             eh,
             &nm,
             None,
+            None,
         );
         let ks: FxHashSet<Loc> = av.into_keys().collect();
         if out.get(&b) != Some(&ks) {
@@ -4296,6 +4343,7 @@ fn pre(
             eh,
             &nm,
             None,
+            None,
         );
         av.get(&loc).copied()
     };
@@ -4324,6 +4372,7 @@ fn pre(
             pm,
             eh,
             &nm,
+            None,
             None,
         );
         av.get(&loc) == Some(&Value::reserved_value())
@@ -4425,7 +4474,7 @@ fn pre(
                             .then(|| nm.n0(func, ps, na0, x))
                     };
                     if has_stops {
-                        kill_stops(&mut st, (r0, o0, ty), &stop0, &iso, ncc, &|_| false);
+                        kill_stops(&mut st, (r0, o0, ty), &stop0, &iso, ncc, &|_| false, None);
                     }
                     // A store through `select c, pa, pb` may write either
                     // arm's location — kill both, mirroring `transfer` (a
@@ -4456,7 +4505,7 @@ fn pre(
                                 writes.push((a0, None));
                             }
                             if has_stops {
-                                kill_stops(&mut st, (ra0, oa0, ty), &stop0, &iso, ncc, &|_| false);
+                                kill_stops(&mut st, (ra0, oa0, ty), &stop0, &iso, ncc, &|_| false, None);
                             }
                         }
                     }
