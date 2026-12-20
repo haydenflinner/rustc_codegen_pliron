@@ -80,6 +80,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // macOS ARM64: `-16.2` to `-50.7 MiB`, `+0.05%` to `+0.24%` retired insns.
     // Off switch: `PLIRON_COLMAP_HASH=0`.
     "PLIRON_COLMAP_HASH",
+    // 2026-12-20: `PLIRON_ADDRDIST_INV` (under `PLIRON_ADDRDIST`, x86-64 only):
+    // distribute loop-invariant terms out of shifted load/store addresses
+    // `base + ((inv + x) << K)` into a unique preheader (splitting a single
+    // non-loop `brif` edge on demand), folding `iadd(a, a)` as `sh + 1` and
+    // sharing one `i << (J + K)` per block. Cuts `MixedRadix8xnAvx::transpose`
+    // (`n=146 -> 130`, `rsp=7 -> 0`), `perform_column_butterflies` (`404 -> 380`),
+    // and `Butterfly512Avx64::row_butterflies` (`565 -> 513`, `rsp=105 -> 86`).
+    // Combined with `slotprov`: `fft_f64` 337.45M -> 299.38M (-38.07M, 1.326x
+    // LLVM, 1.041x wall), `GEOMEAN (5)` `wall 0.996x / ins 1.197x`. Verified on
+    // `std` corpus (4,350 fns, 0 panics, `PLIRON_VERIFY=full`) and 5/5
+    // `appbench-ext`. Off switch: `PLIRON_ADDRDIST_INV=0`.
+    "PLIRON_ADDRDIST_INV",
     // 2026-12-20: `PLIRON_LOADFWD_SLOTPROV`, `PLIRON_DSE_SLOTPROV`,
     // `PLIRON_VECSLOTFWD_DSE`: consult `slotprov` in `loadfwd` and `dse` for
     // stack slots whose only non-benign uses are pure-counter dynamic-offset
