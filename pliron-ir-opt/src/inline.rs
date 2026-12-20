@@ -304,8 +304,77 @@ fn shaped_hint_parts(
     }
 }
 
-fn shaped_hint_mul(hint: usize, ci: &CInfo, in_loop: bool) -> usize {
-    shaped_hint_parts(hint, ci.nwarm, ci.nwarm_ops, ci.eh, in_loop)
+const SHAPE_STICKY_NONLOOP: u8 = 1;
+const SHAPE_STICKY_LOOP: u8 = 2;
+
+fn shape_bits(nwarm: usize, nwarm_ops: usize, eh: bool) -> u8 {
+    (u8::from(combinator_shape_parts(nwarm, nwarm_ops, eh, false)) * SHAPE_STICKY_NONLOOP)
+        | (u8::from(combinator_shape_parts(nwarm, nwarm_ops, eh, true)) * SHAPE_STICKY_LOOP)
+}
+
+fn record_shape_bits(
+    comb_shape: &mut FxHashMap<Ptr<Operation>, u8>,
+    op: Ptr<Operation>,
+    nwarm: usize,
+    nwarm_ops: usize,
+    eh: bool,
+) {
+    let bits = shape_bits(nwarm, nwarm_ops, eh);
+    if bits != 0 {
+        *comb_shape.entry(op).or_default() |= bits;
+    }
+}
+
+fn is_comb_shaped(
+    comb_shape: &FxHashMap<Ptr<Operation>, u8>,
+    ci: &CInfo,
+    in_loop: bool,
+    sticky: bool,
+) -> bool {
+    if combinator_shape_parts(ci.nwarm, ci.nwarm_ops, ci.eh, in_loop) {
+        return true;
+    }
+    if sticky {
+        let bit = if in_loop {
+            SHAPE_STICKY_LOOP
+        } else {
+            SHAPE_STICKY_NONLOOP
+        };
+        return comb_shape.get(&ci.op).is_some_and(|&b| b & bit != 0);
+    }
+    false
+}
+
+/// Quick scan of `(nwarm, nwarm_ops, eh)` for recording sticky combinator
+/// shape on a caller before its first inlining mutation (Order B: bottom-up
+/// visits `Token::clone` as a caller before any caller scores it as a callee).
+fn body_shape_facts(ctx: &Context, st: &State, f: Ptr<Operation>) -> (usize, usize, bool) {
+    let (mut nwarm, mut nwarm_ops, mut eh) = (0usize, 0usize, false);
+    for b in blocks_iter(ctx, f) {
+        let mut bn = 0usize;
+        let mut panic_block = false;
+        for op in b.deref(ctx).iter(ctx) {
+            let intr = st.intrinsics.get(op);
+            if intr.is_some_and(|s| s == "llvm.assume") {
+                continue;
+            }
+            bn += 1;
+            eh |= st.invokes.contains(op) || intr.is_some_and(|s| s.starts_with("pliron.eh"));
+            if Operation::is_op::<CallOp>(op, ctx) {
+                let noret = st.calls.get(op).is_some_and(|i| i.noret);
+                let cold = direct_callee(ctx, st, op)
+                    .is_some_and(|c| st.funcs.get(c).is_some_and(|f| f.cold));
+                if !noret && !cold {
+                    nwarm += 1;
+                }
+                panic_block |= noret;
+            }
+        }
+        if !panic_block {
+            nwarm_ops += bn;
+        }
+    }
+    (nwarm, nwarm_ops, eh)
 }
 /// `#[cold]` callees pollute the caller's hot layout: cost doubles.
 const COLD_W: usize = 2;
@@ -571,7 +640,8 @@ fn callee_info(
         ci.conds = cond_params(ctx, &params, &cond_roots);
     }
     if model {
-        (ci.mem, ci.fold) = param_uses(ctx, st, f.op);
+        let switchshape = crate::env_is("PLIRON_INLINE_SWITCHSHAPE", "1");
+        (ci.mem, ci.fold) = param_uses(ctx, st, f.op, switchshape);
     }
     Some(ci)
 }
@@ -755,20 +825,166 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
     tags
 }
 
+/// Combine un-owned (`base`) parameter uses with per-`SwitchOp`-arm counts,
+/// taking `max` across mutually-exclusive arms of each switch and summing
+/// across distinct switches.
+fn switch_arm_tally(base: u32, arms: &FxHashMap<(u32, u32), u32>) -> u32 {
+    if arms.is_empty() {
+        return base;
+    }
+    let mut by_sw: FxHashMap<u32, u32> = FxHashMap::default();
+    for (&(sw_id, _), &cnt) in arms {
+        let e = by_sw.entry(sw_id).or_default();
+        if cnt > *e {
+            *e = cnt;
+        }
+    }
+    by_sw.values().fold(base, |a, &m| a.saturating_add(m))
+}
+
+/// Map each block exclusively reachable from one target of a top-level
+/// `SwitchOp` to `(sw_id, arm_idx)`. Returns `None` immediately if the body
+/// has no `SwitchOp`. One iterative RPO walk (`O(B + E)`): internal diamonds
+/// inside an arm inherit the arm tag, while merge blocks and loop headers
+/// revert to un-owned (`None`).
+fn switch_arm_owners(
+    ctx: &Context,
+    bs: &[Ptr<BasicBlock>],
+) -> Option<FxHashMap<Ptr<BasicBlock>, (u32, u32)>> {
+    let mut has_switch = false;
+    for &b in bs {
+        if let Some(t) = b.deref(ctx).get_terminator(ctx)
+            && Operation::is_op::<SwitchOp>(t, ctx)
+        {
+            has_switch = true;
+            break;
+        }
+    }
+    if !has_switch || bs.is_empty() {
+        return None;
+    }
+    let block_set: FxHashSet<Ptr<BasicBlock>> = bs.iter().copied().collect();
+    let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
+    let mut is_switch: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    let mut succ_map: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
+    for &b in bs {
+        let Some(t) = b.deref(ctx).get_terminator(ctx) else {
+            continue;
+        };
+        if Operation::is_op::<SwitchOp>(t, ctx) {
+            is_switch.insert(b);
+        }
+        let mut succs: Vec<Ptr<BasicBlock>> = Vec::new();
+        for s in t.deref(ctx).successors(ctx) {
+            if block_set.contains(&s) && !succs.contains(&s) {
+                succs.push(s);
+                preds.entry(s).or_default().push(b);
+            }
+        }
+        succ_map.insert(b, succs);
+    }
+    // Iterative DFS post-order -> reverse post-order from `bs[0]`.
+    let mut seen: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    let mut post: Vec<Ptr<BasicBlock>> = Vec::with_capacity(bs.len());
+    let mut stack: Vec<(Ptr<BasicBlock>, usize)> = vec![(bs[0], 0)];
+    seen.insert(bs[0]);
+    while let Some((b, idx)) = stack.last_mut() {
+        let cur = *b;
+        let next = succ_map.get(&cur).and_then(|v| v.get(*idx).copied());
+        if let Some(s) = next {
+            *idx += 1;
+            if seen.insert(s) {
+                stack.push((s, 0));
+            }
+        } else {
+            stack.pop();
+            post.push(cur);
+        }
+    }
+    post.reverse();
+    let mut owner: FxHashMap<Ptr<BasicBlock>, (u32, u32)> = FxHashMap::default();
+    let mut seed: FxHashMap<Ptr<BasicBlock>, (u32, u32)> = FxHashMap::default();
+    let mut visited: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+    let mut next_sw = 0u32;
+    for b in post {
+        if let Some(&tag) = seed.get(&b) {
+            owner.insert(b, tag);
+        } else if let Some(ps) = preds.get(&b)
+            && !ps.is_empty()
+        {
+            let mut common: Option<(u32, u32)> = None;
+            let mut ok = true;
+            for p in ps {
+                if !visited.contains(p) {
+                    ok = false;
+                    break;
+                }
+                let Some(&t) = owner.get(p) else {
+                    ok = false;
+                    break;
+                };
+                if let Some(c) = common {
+                    if c != t {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    common = Some(t);
+                }
+            }
+            if ok && let Some(tag) = common {
+                owner.insert(b, tag);
+            }
+        }
+        visited.insert(b);
+        if !owner.contains_key(&b) && is_switch.contains(&b) {
+            let sw_id = next_sw;
+            next_sw += 1;
+            let mut arm_idx = 0u32;
+            if let Some(succs) = succ_map.get(&b) {
+                for &s in succs {
+                    if s != b
+                        && !visited.contains(&s)
+                        && preds.get(&s).is_some_and(|ps| ps.len() == 1)
+                    {
+                        seed.insert(s, (sw_id, arm_idx));
+                        arm_idx += 1;
+                    }
+                }
+            }
+        }
+    }
+    (!owner.is_empty()).then_some(owner)
+}
+
 /// Per entry-param use shape: `mem` = loads/stores/mem intrinsics reached
 /// through GEP/bitcast chains (a by-ref arg whose actual is a local slot or a
 /// constant becomes direct access the cleanup passes can resolve); `fold` =
 /// other uses a constant actual can fold. Call/branch/return uses earn
 /// neither — calls are priced by `ncalls`, block args don't fold in place.
-fn param_uses(ctx: &Context, st: &State, f: Ptr<Operation>) -> (Vec<u32>, Vec<u32>) {
+/// When `switch_max` is true (`PLIRON_INLINE_SWITCHSHAPE`), uses inside
+/// mutually-exclusive `SwitchOp` arms take `max` across arms instead of `sum`.
+fn param_uses(
+    ctx: &Context,
+    st: &State,
+    f: Ptr<Operation>,
+    switch_max: bool,
+) -> (Vec<u32>, Vec<u32>) {
     let bs = blocks(ctx, f);
     let Some(&entry) = bs.first() else {
         return (Vec::new(), Vec::new());
+    };
+    let arm_owners = if switch_max {
+        switch_arm_owners(ctx, &bs)
+    } else {
+        None
     };
     let nparams = entry.deref(ctx).arguments(ctx).count();
     let (mut mem, mut fold) = (vec![0u32; nparams], vec![0u32; nparams]);
     for (i, p) in entry.deref(ctx).arguments(ctx).enumerate() {
         let (mut work, mut seen, mut budget) = (vec![p], FxHashSet::default(), 64);
+        let mut arm_mem: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+        let mut arm_fold: FxHashMap<(u32, u32), u32> = FxHashMap::default();
         while let Some(v) = work.pop() {
             if budget == 0 {
                 break;
@@ -793,7 +1009,14 @@ fn param_uses(ctx: &Context, st: &State, f: Ptr<Operation>) -> (Vec<u32>, Vec<u3
                         .intrinsics.get(o)
                         .is_some_and(|s| s.starts_with("llvm.mem") && ui <= 1)
                 {
-                    mem[i] += 1;
+                    if let Some(tag) = arm_owners
+                        .as_ref()
+                        .and_then(|m| o.deref(ctx).get_parent_block().and_then(|b| m.get(&b)))
+                    {
+                        *arm_mem.entry(*tag).or_default() += 1;
+                    } else {
+                        mem[i] += 1;
+                    }
                 } else if !(Operation::is_op::<CallOp>(o, ctx)
                     || Operation::is_op::<BrOp>(o, ctx)
                     || Operation::is_op::<CondBrOp>(o, ctx)
@@ -802,10 +1025,19 @@ fn param_uses(ctx: &Context, st: &State, f: Ptr<Operation>) -> (Vec<u32>, Vec<u3
                     || Operation::is_op::<ReturnOp>(o, ctx)
                     || Operation::is_op::<UnreachableOp>(o, ctx))
                 {
-                    fold[i] += 1;
+                    if let Some(tag) = arm_owners
+                        .as_ref()
+                        .and_then(|m| o.deref(ctx).get_parent_block().and_then(|b| m.get(&b)))
+                    {
+                        *arm_fold.entry(*tag).or_default() += 1;
+                    } else {
+                        fold[i] += 1;
+                    }
                 }
             }
         }
+        mem[i] = switch_arm_tally(mem[i], &arm_mem);
+        fold[i] = switch_arm_tally(fold[i], &arm_fold);
     }
     (mem, fold)
 }
@@ -1931,6 +2163,19 @@ pub fn run(
     let shape = crate::env_is("PLIRON_INLINE_SHAPE", "1");
     let shape_hint = shape && !crate::env_is("PLIRON_INLINE_SHAPEHINT", "0");
     let shape_cap = shape && !crate::env_is("PLIRON_INLINE_SHAPECAP", "0");
+    // `PLIRON_INLINE_SWITCHSHAPE` (default off; `=1` on): prevents bottom-up
+    // self-blinding on large-enum `derive(Clone)` bodies (`Token::clone` <-
+    // `CowRcStr::clone`). Two halves: (1) `param_uses` takes `max` instead of
+    // `sum` across mutually-exclusive `SwitchOp` arms; (2) `combinator_shape`
+    // is sticky across the CGU's inlining passes (`st.comb_shape`, recorded
+    // before a caller absorbs callees), so dropping `nwarm` to 0 cannot lift
+    // `shape_hint` / `shape_cap`.
+    let switchshape = crate::env_is("PLIRON_INLINE_SWITCHSHAPE", "1");
+    let mut comb_shape = if switchshape {
+        std::mem::take(&mut st.comb_shape)
+    } else {
+        FxHashMap::default()
+    };
     // Cap how many sites may inline one callee per run — a fat helper
     // cloned into every caller duplicates its body module-wide
     // (`PLIRON_INLINE_MAXDUP`; 0 = unbounded). `#[inline(always)]`
@@ -2428,12 +2673,13 @@ pub fn run(
     // profiles only the callees its callers actually reference.
     let mut infos: FxHashMap<String, Option<CInfo>> = FxHashMap::default();
     macro_rules! add_info {
-        ($sym:expr) => {
-            infos.insert(
-                $sym.to_string(),
-                callee_info(ctx, st, $sym, model, limit, bonus, fold, leancost_fp > 0),
-            );
-        };
+        ($sym:expr) => {{
+            let info = callee_info(ctx, st, $sym, model, limit, bonus, fold, leancost_fp > 0);
+            if switchshape && let Some(ci) = info.as_ref() {
+                record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
+            }
+            infos.insert($sym.to_string(), info);
+        }};
     }
     let order: Vec<String> = if bottom_up {
         post_order(ctx, st, callers)
@@ -2529,6 +2775,7 @@ pub fn run(
         // `PLIRON_INLINE_ONCE=3`: this caller already took a single-caller
         // callee that has a loop.
         let mut took_loop = false;
+        let mut caller_shape_checked = !switchshape || infos.contains_key(&sym);
         for _round in 0..32 {
             let mut sites = Vec::new();
             let mut lean_add: Vec<[usize; 5]> = Vec::new();
@@ -2613,10 +2860,11 @@ pub fn run(
                     }
                     if !infos.contains_key(cs) {
                         let ti = std::time::Instant::now();
-                        infos.insert(
-                            cs.clone(),
-                            callee_info(ctx, st, cs, model, limit, bonus, fold, leancost_fp > 0),
-                        );
+                        let info = callee_info(ctx, st, cs, model, limit, bonus, fold, leancost_fp > 0);
+                        if switchshape && let Some(ci) = info.as_ref() {
+                            record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
+                        }
+                        infos.insert(cs.clone(), info);
                         t_info += ti.elapsed().as_secs_f64() * 1e3;
                     }
                     let ci = &infos[cs];
@@ -2868,9 +3116,14 @@ pub fn run(
                     } else {
                         false
                     };
+                    let comb_shaped = if (shape_hint && f.inline_hint) || (shape_cap && !spec) {
+                        is_comb_shaped(&comb_shape, ci, in_loop, switchshape)
+                    } else {
+                        false
+                    };
                     let mut hint_mul = hint;
                     if shape_hint && f.inline_hint {
-                        hint_mul = shaped_hint_mul(hint, ci, in_loop);
+                        hint_mul = if comb_shaped { hint.min(2) } else { hint };
                     }
                     if hint > 1 && f.inline_hint {
                         t = t.max(limit.saturating_mul(hint_mul));
@@ -3085,10 +3338,7 @@ pub fn run(
                         // real register/slot traffic there, and capping it
                         // recreates the leaf-crate size regression the shape
                         // split is meant to avoid.
-                        if shape_cap
-                            && !spec
-                            && combinator_shape_parts(ci.nwarm, ci.nwarm_ops, ci.eh, in_loop)
-                        {
+                        if shape_cap && !spec && comb_shaped {
                             let fold_save = capped_use_save(
                                 args.iter().enumerate().filter_map(|(i, a)| {
                                     const_arg(st, a).then(|| ci.fold.get(i).copied().unwrap_or(0))
@@ -3628,6 +3878,13 @@ pub fn run(
             if sites.is_empty() {
                 break;
             }
+            if !caller_shape_checked {
+                caller_shape_checked = true;
+                if !comb_shape.contains_key(&caller) {
+                    let (nwarm, nwarm_ops, eh) = body_shape_facts(ctx, st, caller);
+                    record_shape_bits(&mut comb_shape, caller, nwarm, nwarm_ops, eh);
+                }
+            }
             for (cs, k) in hot_add {
                 *st.inline_hot_copies.entry(sym.to_string()).or_default().entry(cs).or_default() += k;
             }
@@ -3809,6 +4066,9 @@ pub fn run(
         {
             let _ = fh.write_all(out.as_bytes());
         }
+    }
+    if switchshape {
+        st.comb_shape = comb_shape;
     }
     delta
 }
@@ -5974,5 +6234,129 @@ mod coldkeep_tests {
         assert!(!single_is_live(true, Some(0), true));
         assert!(single_is_live(true, Some(1), true));
         assert!(!single_is_live(false, Some(1), true));
+    }
+
+    #[test]
+    fn switch_arm_tally_takes_max_per_switch_and_sums_distinct() {
+        use super::switch_arm_tally;
+        let mut arms = rustc_hash::FxHashMap::default();
+        assert_eq!(switch_arm_tally(3, &arms), 3);
+        // Three mutually-exclusive arms of switch 0: take max (5), not sum (9).
+        arms.insert((0, 0), 2);
+        arms.insert((0, 1), 5);
+        arms.insert((0, 2), 2);
+        assert_eq!(switch_arm_tally(1, &arms), 6);
+        // A second distinct switch 1 contributes its own max (4).
+        arms.insert((1, 0), 4);
+        arms.insert((1, 1), 3);
+        assert_eq!(switch_arm_tally(1, &arms), 10);
+    }
+
+    #[test]
+    fn sticky_comb_shape_survives_nwarm_drop_and_respects_loop() {
+        use super::{is_comb_shaped, record_shape_bits, CInfo};
+        use crate::state::State;
+        use pliron::builtin::ops::ModuleOp;
+        use pliron::context::Context;
+        use pliron::identifier::Identifier;
+        use pliron::op::Op;
+        let mut ctx = Context::default();
+        let m = ModuleOp::new(&mut ctx, Identifier::try_from("m").unwrap());
+        let mut st = State::default();
+        let op = m.get_operation();
+        // Token::clone before absorbing CowRcStr::clone: nwarm=10, nwarm_ops=290.
+        record_shape_bits(&mut st.comb_shape, op, 10, 290, false);
+        // After absorbing 11x CowRcStr::clone: nwarm=0, nwarm_ops=950.
+        let post = CInfo {
+            op,
+            eh: false,
+            n: 950,
+            ncalls: 0,
+            nwarm: 0,
+            nwarm_ops: 950,
+            dvirt: Vec::new(),
+            conds: Vec::new(),
+            mem: Vec::new(),
+            fold: Vec::new(),
+            fp: 0,
+        };
+        // Without stickiness, nwarm=0 blinds combinator_shape_parts.
+        assert!(!is_comb_shaped(&st.comb_shape, &post, false, false));
+        // With stickiness, non-loop shape stays on while loop exemption
+        // (10 < LOOP_COMBINATOR_WARM=12) is preserved.
+        assert!(is_comb_shaped(&st.comb_shape, &post, false, true));
+        assert!(!is_comb_shaped(&st.comb_shape, &post, true, true));
+        // A loop-combinator (num-bigint Mul::mul: nwarm=21, nwarm_ops=965)
+        // stays shaped inside loops too when LOOPCOMB is active.
+        let m2 = ModuleOp::new(&mut ctx, Identifier::try_from("m2").unwrap());
+        let op2 = m2.get_operation();
+        if super::loop_comb_on() {
+            record_shape_bits(&mut st.comb_shape, op2, 21, 965, false);
+            let post2 = CInfo { op: op2, ..post };
+            assert!(is_comb_shaped(&st.comb_shape, &post2, true, true));
+        }
+    }
+
+    #[test]
+    fn param_uses_switch_arm_max_with_internal_diamond() {
+        use super::param_uses;
+        use crate::state::State;
+        use pliron::context::Context;
+        use pliron::irfmt::parsers::spaced;
+        use pliron::linked_list::ContainsLinkedList;
+        use pliron::operation::Operation;
+        use pliron::parsable::parse_from_str;
+        use pliron_llvm::ops::FuncOp;
+        // Entry loads discriminant from %p (base = 1), switches across 3 arms:
+        //   arm 0 (default): 1 store to %p
+        //   arm 1 (case 0): internal if/else diamond storing to %p on each
+        //     branch + 1 store after merge (3 stores total, all inside arm 1)
+        //   arm 2 (case 1): 1 store to %p
+        // Old (sum): base 1 + 1 + 3 + 1 = 6. New (max): base 1 + max(1, 3, 1) = 4.
+        let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i32(llvm.ptr (0), builtin.integer i1) variadic = false> [] {
+  ^entry(p: llvm.ptr (0), c: builtin.integer i1):
+    tag = llvm.load p : builtin.integer i32;
+    k1 = llvm.constant <builtin.integer <1: i32>> : builtin.integer i32;
+    llvm.switch tag, ^arm0() [
+      { <0: i32>: ^arm1() },
+      { <1: i32>: ^arm2() }
+    ]
+  ^arm0():
+    llvm.store *p <- k1;
+    llvm.br ^exit()
+  ^arm1():
+    llvm.cond_br if c ^arm1_a() else ^arm1_b()
+  ^arm1_a():
+    llvm.store *p <- k1;
+    llvm.br ^arm1_m()
+  ^arm1_b():
+    llvm.store *p <- k1;
+    llvm.br ^arm1_m()
+  ^arm1_m():
+    llvm.store *p <- k1;
+    llvm.br ^exit()
+  ^arm2():
+    llvm.store *p <- k1;
+    llvm.br ^exit()
+  ^exit():
+    llvm.return k1
+  }
+}
+"#;
+        let mut ctx = Context::default();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, src).unwrap();
+        let fop = super::blocks(&ctx, m)
+            .into_iter()
+            .flat_map(|b| b.deref(&ctx).iter(&ctx))
+            .find(|&o| Operation::is_op::<FuncOp>(o, &ctx))
+            .unwrap();
+        let st = State::default();
+        let (mem_sum, _) = param_uses(&ctx, &st, fop, false);
+        let (mem_max, _) = param_uses(&ctx, &st, fop, true);
+        assert_eq!(mem_sum[0], 6);
+        assert_eq!(mem_max[0], 4);
     }
 }

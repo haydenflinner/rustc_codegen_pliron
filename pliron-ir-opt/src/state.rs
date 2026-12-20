@@ -752,6 +752,11 @@ pub struct State {
     /// function's `lean_cost`: lean ops and lean calls, so it also stays
     /// as lean as it was.
     pub lean_discount: rustc_hash::FxHashMap<Ptr<Operation>, [usize; 5]>,
+    /// `PLIRON_INLINE_SWITCHSHAPE`: sticky `combinator_shape` bits (bit 0:
+    /// non-loop, bit 1: in-loop) recorded before a callee absorbs callees, so
+    /// bottom-up inlining cannot erase the shape guardrail by dropping `nwarm`
+    /// to zero (`Token::clone` <- `CowRcStr::clone`).
+    pub comb_shape: rustc_hash::FxHashMap<Ptr<Operation>, u8>,
     /// `PLIRON_INLINE_HOTCAP`: copies of a callee (second) each caller
     /// (first) took only because of the wasm loop-site bonus, over every
     /// inliner round of this CGU, so the cap holds across rounds.
@@ -957,6 +962,7 @@ impl State {
         self.prof_edges.retain(lo);
         self.opt_skip.retain(lo);
         self.lean_discount.retain(|k, _| lo(k));
+        self.comb_shape.retain(|k, _| lo(k));
         self.dead_unopt_ops.retain(lo);
         self.region_blocks.retain(lb);
         self.region_parent.retain(lb);
@@ -1032,6 +1038,7 @@ impl State {
         self.dead_fns = Default::default();
         self.opt_skip = Default::default();
         self.lean_discount = Default::default();
+        self.comb_shape = Default::default();
         self.inline_hot_copies = Default::default();
         self.xcgu_copies = Default::default();
         self.xcgu_home = Default::default();
