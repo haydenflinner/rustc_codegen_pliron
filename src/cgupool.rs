@@ -2282,6 +2282,9 @@ pub(crate) fn iropt_tail(
         dumpfn(ctx, st, "srcfwd2");
         pt!(prof, cgu, "srcfwd2", memcpyopt::run_srcfwd(ctx, st));
     }
+    if pass_enabled("PLIRON_MEMCPYOPT") && env_is("PLIRON_MEMSET_FWD", "1") {
+        pt!(prof, cgu, "memset_fwd", memcpyopt::run_memset_fwd(ctx, st));
+    }
     // `PLIRON_SROA_TAILSPLIT=1`: re-split allocas that deferred on a
     // bodiless-callee pin — adopt + nocap3 may have proven the pin
     // nonretaining, turning the `pin_a` fallback into a synced promote.

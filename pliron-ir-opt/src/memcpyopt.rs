@@ -15,18 +15,24 @@
 //! `PLIRON_MEMCPYOPT=0` disables it.
 
 use pliron::{
+    builtin::{
+        attributes::StringAttr,
+        types::{IntegerType, Signedness},
+    },
     context::{Context, Ptr},
     linked_list::ContainsLinkedList,
+    op::Op,
     operation::Operation,
+    r#type::{TypeHandle, Typed},
     value::Value,
 };
 use pliron::builtin::op_interfaces::BranchOpInterface;
 use pliron::op::op_cast;
-use pliron::r#type::Typed;
 use pliron_llvm::ops::{
-    AllocaOp, AtomicLoadOp, AtomicStoreOp, CallOp, GetElementPtrOp, ICmpOp, LoadOp, SelectOp,
-    StoreOp,
+    AllocaOp, AtomicLoadOp, AtomicStoreOp, CallIntrinsicOp, CallOp, GetElementPtrOp, ICmpOp,
+    LoadOp, SelectOp, StoreOp,
 };
+use pliron_llvm::types::{FuncType, VoidType};
 use rustc_hash::{FxHashMap, FxHashSet};
 use pliron::basic_block::BasicBlock;
 
@@ -6102,4 +6108,554 @@ fn fresh_alloc(ctx: &Context, st: &State, v: Value) -> bool {
             && st.calls.get(d).and_then(|i| i.callee.as_deref()).is_some_and(|c| c.ends_with("___rust_alloc") || c.ends_with("___rust_alloc_zeroed"));
     }
     false
+}
+
+/// `PLIRON_MEMSET_FWD=1` (opt-in): within each basic block, forward
+/// constant-byte `llvm.memset` fills of non-escaping allocas through
+/// `llvm.memcpy`/`llvm.memmove` reads, coalesce adjacent/overlapping
+/// same-byte `llvm.memset`s on the same non-escaping alloca, and drop
+/// `llvm.memset`s to non-escaping allocas that have no remaining reads
+/// or other memory uses (only GEPs, `llvm.lifetime.*`, and non-volatile
+/// `llvm.memset` as dst).
+///
+/// Targets nested zero-initialized `Default::default()` structs such as
+/// `miniz_oxide`'s `HuffmanOxide::default()`:
+/// `memset(a1, 0, 576)` -> 3x `memcpy(a2+i*576, a1, 576)` -> coalesced
+/// `memset(a2, 0, 1728)` -> `memcpy(dst, a2, 1728)` -> `memset(dst, 0, 1728)`
+/// with the intermediate stack buffers dead.
+pub fn run_memset_fwd(ctx: &mut Context, st: &mut State) {
+    if !pliron_cfg::env_is("PLIRON_MEMSET_FWD", "1") {
+        return;
+    }
+    let funcs: Vec<Ptr<Operation>> = st.funcs.iter().map(|(_, f)| f.op).collect();
+    let mut forwarded = 0usize;
+    let mut merged = 0usize;
+    let mut dead = 0usize;
+    for f in funcs {
+        if !opt_body(ctx, st, f) {
+            continue;
+        }
+        let (fw, mg, dd) = memset_fwd_fn(ctx, st, f);
+        forwarded += fw;
+        merged += mg;
+        dead += dd;
+    }
+    if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::stats", tracing::Level::INFO) {
+        tracing::info!(
+            target: "pliron::stats",
+            "memset_fwd {}: {forwarded} forwarded, {merged} merged, {dead} dead",
+            st.cgu
+        );
+    }
+}
+
+/// True iff every use of `a` (through constant-offset GEPs) is non-volatile,
+/// non-atomic memory access that cannot escape `a`'s address.
+fn alloca_non_esc_simple(ctx: &Context, st: &State, a: Value) -> bool {
+    if !st.allocas.contains(a) {
+        return false;
+    }
+    let mut seen: FxHashSet<Value> = FxHashSet::default();
+    let mut stack = vec![a];
+    seen.insert(a);
+    let mut steps = 0usize;
+    while let Some(v) = stack.pop() {
+        for u in v.uses(ctx) {
+            steps += 1;
+            if steps > 1024 {
+                return false;
+            }
+            let op = u.user_op();
+            let idx = u.find_index(ctx);
+            if st.volatile.contains(op) || st.invokes.contains(op) {
+                return false;
+            }
+            if Operation::is_op::<GetElementPtrOp>(op, ctx) {
+                if idx != 0 || gep_offset(ctx, st, op).is_none() {
+                    return false;
+                }
+                let r = op.deref(ctx).get_result(ctx, 0);
+                if seen.insert(r) {
+                    stack.push(r);
+                }
+                continue;
+            }
+            if Operation::is_op::<LoadOp>(op, ctx) {
+                if idx != 0 {
+                    return false;
+                }
+                continue;
+            }
+            if Operation::is_op::<StoreOp>(op, ctx) {
+                if idx != 1 {
+                    return false;
+                }
+                continue;
+            }
+            match st.intrinsics.get(op).map(|s| s.as_str()) {
+                Some("llvm.memset") if idx == 0 => continue,
+                Some("llvm.memcpy" | "llvm.memmove") if idx <= 1 => continue,
+                Some("llvm.lifetime.start" | "llvm.lifetime.end") => continue,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// If `a` is used ONLY by constant GEPs, `llvm.lifetime.*`, and non-volatile
+/// `llvm.memset` (as dst), returns the list of those `llvm.memset` ops.
+fn dead_memset_ops(ctx: &Context, st: &State, a: Value) -> Option<Vec<Ptr<Operation>>> {
+    if !st.allocas.contains(a) {
+        return None;
+    }
+    let mut seen: FxHashSet<Value> = FxHashSet::default();
+    let mut stack = vec![a];
+    let mut memsets = Vec::new();
+    let mut ms_seen: FxHashSet<Ptr<Operation>> = FxHashSet::default();
+    seen.insert(a);
+    let mut steps = 0usize;
+    while let Some(v) = stack.pop() {
+        for u in v.uses(ctx) {
+            steps += 1;
+            if steps > 1024 {
+                return None;
+            }
+            let op = u.user_op();
+            let idx = u.find_index(ctx);
+            if st.volatile.contains(op) || st.invokes.contains(op) {
+                return None;
+            }
+            if Operation::is_op::<GetElementPtrOp>(op, ctx) {
+                if idx != 0 || gep_offset(ctx, st, op).is_none() {
+                    return None;
+                }
+                let r = op.deref(ctx).get_result(ctx, 0);
+                if seen.insert(r) {
+                    stack.push(r);
+                }
+                continue;
+            }
+            match st.intrinsics.get(op).map(|s| s.as_str()) {
+                Some("llvm.memset") if idx == 0 => {
+                    if ms_seen.insert(op) {
+                        memsets.push(op);
+                    }
+                }
+                Some("llvm.lifetime.start" | "llvm.lifetime.end") => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(memsets)
+}
+
+fn record_fill(ivals: &mut Vec<(u64, u64, u8)>, mut lo: u64, mut hi: u64, byte: u8) {
+    let mut i = 0;
+    while i < ivals.len() {
+        let (ilo, ihi, ib) = ivals[i];
+        if ib == byte && ilo <= hi && lo <= ihi {
+            lo = lo.min(ilo);
+            hi = hi.max(ihi);
+            ivals.swap_remove(i);
+        } else if ib != byte && ilo < hi && lo < ihi {
+            ivals.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if ivals.len() >= 16 {
+        ivals.clear();
+    }
+    ivals.push((lo, hi, byte));
+}
+
+fn lookup_fill(ivals: &[(u64, u64, u8)], lo: u64, hi: u64) -> Option<u8> {
+    ivals
+        .iter()
+        .find(|&&(ilo, ihi, _)| ilo <= lo && hi <= ihi)
+        .map(|&(_, _, b)| b)
+}
+
+fn mk_memset_before(
+    ctx: &mut Context,
+    st: &mut State,
+    before: Ptr<Operation>,
+    dst: Value,
+    byte: u8,
+    len: u64,
+    len_ty: TypeHandle,
+) -> Ptr<Operation> {
+    let i8_ty: TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
+    let val = crate::sroa::mk_const(ctx, st, i8_ty, ConstVal::Bits(byte as u128));
+    let len_v = crate::sroa::mk_const(ctx, st, len_ty, ConstVal::Bits(len as u128));
+    let void_ty: TypeHandle = VoidType::get(ctx).into();
+    let fty = FuncType::get(ctx, void_ty, vec![dst.get_type(ctx), i8_ty, len_ty], false);
+    let ms = CallIntrinsicOp::new(
+        ctx,
+        StringAttr::new("llvm.memset".to_string()),
+        fty,
+        vec![dst, val, len_v],
+    )
+    .get_operation();
+    ms.insert_before(ctx, before);
+    st.intrinsics.insert(ms, "llvm.memset".to_string());
+    ms
+}
+
+fn memset_fwd_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> (usize, usize, usize) {
+    let blocks = crate::inline::blocks(ctx, f);
+    let mut tracked: FxHashSet<Value> = FxHashSet::default();
+    let mut allocas: Vec<Value> = Vec::new();
+    for &b in &blocks {
+        for op in crate::inline::ops(ctx, b) {
+            if Operation::is_op::<AllocaOp>(op, ctx) {
+                let a = op.deref(ctx).get_result(ctx, 0);
+                if alloca_non_esc_simple(ctx, st, a) {
+                    tracked.insert(a);
+                    allocas.push(a);
+                }
+            }
+        }
+    }
+    if tracked.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut forwarded = 0usize;
+    let mut merged = 0usize;
+    let mut bname: Option<String> = None;
+    for b in blocks {
+        let mut known: FxHashMap<Value, Vec<(u64, u64, u8)>> = FxHashMap::default();
+        // (lo, hi, byte, dst_ptr, op) of the most recent un-read memset per tracked alloca.
+        let mut last_ms: FxHashMap<Value, (u64, u64, u8, Value, Ptr<Operation>)> =
+            FxHashMap::default();
+        let ops = crate::inline::ops(ctx, b);
+        for op in ops {
+            if st.volatile.contains(op) || st.invokes.contains(op) {
+                continue;
+            }
+            let intr = st.intrinsics.get(op).map(|s| s.as_str());
+            match intr {
+                Some("llvm.memset") => {
+                    let dst = op.deref(ctx).get_operand(ctx, 0);
+                    let val_v = op.deref(ctx).get_operand(ctx, 1);
+                    let len_v = op.deref(ctx).get_operand(ctx, 2);
+                    let Some((base, off)) = alloca_base(ctx, st, None, dst) else {
+                        continue;
+                    };
+                    if !tracked.contains(&base) {
+                        continue;
+                    }
+                    let (Some(bv), Some(len)) = (const_int(ctx, st, val_v), const_int(ctx, st, len_v))
+                    else {
+                        known.remove(&base);
+                        last_ms.remove(&base);
+                        continue;
+                    };
+                    let len = len as u64;
+                    let Some(hi) = (len > 0).then(|| off.checked_add(len)).flatten() else {
+                        known.remove(&base);
+                        last_ms.remove(&base);
+                        continue;
+                    };
+                    let byte = (bv & 0xff) as u8;
+                    record_fill(known.entry(base).or_default(), off, hi, byte);
+                    if let Some(&(p_lo, p_hi, p_byte, p_dst, p_op)) = last_ms.get(&base)
+                        && p_byte == byte
+                        && p_lo <= hi
+                        && off <= p_hi
+                    {
+                        let bn = bname.get_or_insert_with(|| crate::bisect_name(st, f));
+                        if crate::bisect_in("memset_fwd", bn) {
+                            let new_lo = p_lo.min(off);
+                            let new_hi = p_hi.max(hi);
+                            let new_len = new_hi - new_lo;
+                            let new_dst = if off <= p_lo { dst } else { p_dst };
+                            let len_ty = len_v.get_type(ctx);
+                            let new_ms = mk_memset_before(ctx, st, op, new_dst, byte, new_len, len_ty);
+                            st.intrinsics.remove(p_op);
+                            Operation::erase(p_op, ctx);
+                            st.intrinsics.remove(op);
+                            Operation::erase(op, ctx);
+                            last_ms.insert(base, (new_lo, new_hi, byte, new_dst, new_ms));
+                            merged += 1;
+                            continue;
+                        }
+                    }
+                    last_ms.insert(base, (off, hi, byte, dst, op));
+                }
+                Some("llvm.memcpy" | "llvm.memmove") => {
+                    let dst = op.deref(ctx).get_operand(ctx, 0);
+                    let src = op.deref(ctx).get_operand(ctx, 1);
+                    let len_v = op.deref(ctx).get_operand(ctx, 2);
+                    let fill = const_int(ctx, st, len_v)
+                        .map(|l| l as u64)
+                        .filter(|&l| l > 0)
+                        .and_then(|len| {
+                            let (sb, soff) = alloca_base(ctx, st, None, src)?;
+                            if !tracked.contains(&sb) {
+                                return None;
+                            }
+                            let shi = soff.checked_add(len)?;
+                            let byte = lookup_fill(known.get(&sb)?, soff, shi)?;
+                            Some((len, byte))
+                        });
+                    if let Some((len, byte)) = fill {
+                        let bn = bname.get_or_insert_with(|| crate::bisect_name(st, f));
+                        if crate::bisect_in("memset_fwd", bn) {
+                            let len_ty = len_v.get_type(ctx);
+                            let new_ms = mk_memset_before(ctx, st, op, dst, byte, len, len_ty);
+                            st.intrinsics.remove(op);
+                            Operation::erase(op, ctx);
+                            forwarded += 1;
+                            if let Some((db, doff)) = alloca_base(ctx, st, None, dst)
+                                && tracked.contains(&db)
+                                && let Some(dhi) = doff.checked_add(len)
+                            {
+                                record_fill(known.entry(db).or_default(), doff, dhi, byte);
+                                if let Some(&(p_lo, p_hi, p_byte, p_dst, p_op)) = last_ms.get(&db)
+                                    && p_byte == byte
+                                    && p_lo <= dhi
+                                    && doff <= p_hi
+                                {
+                                    let new_lo = p_lo.min(doff);
+                                    let new_hi = p_hi.max(dhi);
+                                    let new_len = new_hi - new_lo;
+                                    let new_dst = if doff <= p_lo { dst } else { p_dst };
+                                    let m_ms = mk_memset_before(
+                                        ctx, st, new_ms, new_dst, byte, new_len, len_ty,
+                                    );
+                                    st.intrinsics.remove(p_op);
+                                    Operation::erase(p_op, ctx);
+                                    st.intrinsics.remove(new_ms);
+                                    Operation::erase(new_ms, ctx);
+                                    last_ms.insert(db, (new_lo, new_hi, byte, new_dst, m_ms));
+                                    merged += 1;
+                                } else {
+                                    last_ms.insert(db, (doff, dhi, byte, dst, new_ms));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some((db, _)) = alloca_base(ctx, st, None, dst)
+                        && tracked.contains(&db)
+                    {
+                        known.remove(&db);
+                        last_ms.remove(&db);
+                    }
+                    if let Some((sb, _)) = alloca_base(ctx, st, None, src)
+                        && tracked.contains(&sb)
+                    {
+                        last_ms.remove(&sb);
+                    }
+                }
+                Some("llvm.lifetime.start" | "llvm.lifetime.end") => {
+                    let nopds = op.deref(ctx).get_num_operands();
+                    let ptr_idx = if nopds >= 2 { 1 } else { 0 };
+                    if nopds > ptr_idx
+                        && let Some((base, _)) =
+                            alloca_base(ctx, st, None, op.deref(ctx).get_operand(ctx, ptr_idx))
+                        && tracked.contains(&base)
+                    {
+                        known.remove(&base);
+                        last_ms.remove(&base);
+                    }
+                }
+                _ => {
+                    if Operation::is_op::<StoreOp>(op, ctx) {
+                        if let Some((base, _)) =
+                            alloca_base(ctx, st, None, op.deref(ctx).get_operand(ctx, 1))
+                            && tracked.contains(&base)
+                        {
+                            known.remove(&base);
+                            last_ms.remove(&base);
+                        }
+                    } else if Operation::is_op::<LoadOp>(op, ctx) {
+                        if let Some((base, _)) =
+                            alloca_base(ctx, st, None, op.deref(ctx).get_operand(ctx, 0))
+                            && tracked.contains(&base)
+                        {
+                            last_ms.remove(&base);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut dead = 0usize;
+    if forwarded > 0 || merged > 0 {
+        for a in allocas {
+            if let Some(ms_ops) = dead_memset_ops(ctx, st, a) {
+                for op in ms_ops {
+                    st.intrinsics.remove(op);
+                    Operation::erase(op, ctx);
+                    dead += 1;
+                }
+            }
+        }
+    }
+    (forwarded, merged, dead)
+}
+
+#[cfg(test)]
+mod memset_fwd_tests {
+    use super::*;
+    use pliron::builtin::ops::ModuleOp;
+    use pliron::irfmt::parsers::spaced;
+    use pliron::parsable::parse_from_str;
+    use pliron::printable::Printable;
+    use pliron_llvm::ops::{AllocaOp, CallIntrinsicOp, FuncOp};
+
+    fn parse_fixture(body: &str, alloca_sizes: &[u64]) -> (Context, State, Ptr<Operation>, Ptr<BasicBlock>) {
+        let input = format!(
+            "builtin.module @m {{\n  ^b0():\n    llvm.func @t: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [] {{\n    ^entry(dst: llvm.ptr (0)):\n{body}\n      llvm.return\n    }}\n  }}\n"
+        );
+        let mut ctx = Context::new();
+        let mut st = State::default();
+        let op = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, &input).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(op, &ctx).unwrap();
+        let fop = crate::inline::blocks(&ctx, mop.get_operation())
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(&ctx, b))
+            .find(|&o| Operation::is_op::<FuncOp>(o, &ctx))
+            .unwrap();
+        let bb = crate::inline::blocks(&ctx, fop)[0];
+        let mut ai = 0usize;
+        for o in crate::inline::ops(&ctx, bb) {
+            if Operation::is_op::<AllocaOp>(o, &ctx) {
+                let sz = alloca_sizes[ai];
+                ai += 1;
+                st.allocas.insert(o.deref(&ctx).get_result(&ctx, 0), (sz, 8));
+            } else if Operation::is_op::<CallIntrinsicOp>(o, &ctx) {
+                let s = o.disp(&ctx).to_string();
+                let nm = s.split("@\"").nth(1).and_then(|r| r.split('"').next()).unwrap().to_string();
+                st.intrinsics.insert(o, nm);
+            } else if Operation::get_opid(o, &ctx).to_string() == "llvm.constant" {
+                let v = o.deref(&ctx).get_result(&ctx, 0);
+                let s = o.disp(&ctx).to_string();
+                if let Some(rest) = s.split("<builtin.integer <").nth(1)
+                    && let Some(num) = rest.split(':').next()
+                {
+                    if let Ok(bits) = num.trim().parse::<u128>() {
+                        st.consts.insert(v, ConstVal::Bits(bits));
+                    } else if let Ok(sbits) = num.trim().parse::<i128>() {
+                        st.consts.insert(v, ConstVal::Bits(sbits as u128));
+                    }
+                }
+            }
+        }
+        (ctx, st, fop, bb)
+    }
+
+    fn count_intr(ctx: &Context, st: &State, bb: Ptr<BasicBlock>, name: &str) -> Vec<(Ptr<Operation>, Option<u64>, Option<u64>)> {
+        let mut out = Vec::new();
+        for op in crate::inline::ops(ctx, bb) {
+            if st.intrinsics.get(op).map(|s| s.as_str()) == Some(name) {
+                let a1 = const_int(ctx, st, op.deref(ctx).get_operand(ctx, 1)).map(|x| x as u64);
+                let a2 = const_int(ctx, st, op.deref(ctx).get_operand(ctx, 2)).map(|x| x as u64);
+                out.push((op, a1, a2));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn huffman_default_chain_collapses() {
+        let (mut ctx, mut st, fop, bb) = parse_fixture(
+            r#"
+      z = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+      c576 = llvm.constant <builtin.integer <576: i64>> : builtin.integer i64;
+      c1152 = llvm.constant <builtin.integer <1152: i64>> : builtin.integer i64;
+      c1728 = llvm.constant <builtin.integer <1728: i64>> : builtin.integer i64;
+      a1 = llvm.alloca [builtin.integer i8 x c576] : llvm.ptr (0);
+      a2 = llvm.alloca [builtin.integer i8 x c1728] : llvm.ptr (0);
+      m0 = llvm.call_intrinsic @"llvm.memset" (a1, z, c576) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+      g1 = llvm.gep <builtin.integer i8> (a2, c576)[OperandIdx(1)] : llvm.ptr (0);
+      g2 = llvm.gep <builtin.integer i8> (a2, c1152)[OperandIdx(1)] : llvm.ptr (0);
+      k0 = llvm.call_intrinsic @"llvm.memcpy" (a2, a1, c576) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+      k1 = llvm.call_intrinsic @"llvm.memcpy" (g1, a1, c576) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+      k2 = llvm.call_intrinsic @"llvm.memcpy" (g2, a1, c576) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+      k3 = llvm.call_intrinsic @"llvm.memcpy" (dst, a2, c1728) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+"#,
+            &[576, 1728],
+        );
+        let dst = bb.deref(&ctx).get_argument(&ctx, 0);
+        let (fw, mg, dd) = memset_fwd_fn(&mut ctx, &mut st, fop);
+        assert_eq!((fw, mg, dd), (4, 2, 2), "{}", fop.disp(&ctx));
+        assert!(count_intr(&ctx, &st, bb, "llvm.memcpy").is_empty());
+        let ms = count_intr(&ctx, &st, bb, "llvm.memset");
+        assert_eq!(ms.len(), 1);
+        assert_eq!((ms[0].1, ms[0].2), (Some(0), Some(1728)));
+        assert_eq!(ms[0].0.deref(&ctx).get_operand(&ctx, 0), dst);
+    }
+
+    #[test]
+    fn store_invalidates_memset_fwd() {
+        let (mut ctx, mut st, fop, bb) = parse_fixture(
+            r#"
+      z = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+      one = llvm.constant <builtin.integer <1: i8>> : builtin.integer i8;
+      c8 = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+      c64 = llvm.constant <builtin.integer <64: i64>> : builtin.integer i64;
+      a = llvm.alloca [builtin.integer i8 x c64] : llvm.ptr (0);
+      m0 = llvm.call_intrinsic @"llvm.memset" (a, z, c64) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+      g = llvm.gep <builtin.integer i8> (a, c8)[OperandIdx(1)] : llvm.ptr (0);
+      llvm.store *g <- one;
+      k0 = llvm.call_intrinsic @"llvm.memcpy" (dst, a, c64) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+"#,
+            &[64],
+        );
+        let (fw, _, dd) = memset_fwd_fn(&mut ctx, &mut st, fop);
+        assert_eq!((fw, dd), (0, 0));
+        assert_eq!(count_intr(&ctx, &st, bb, "llvm.memcpy").len(), 1);
+    }
+
+    #[test]
+    fn different_byte_does_not_coalesce_and_load_blocks_merge() {
+        let (mut ctx, mut st, fop, bb) = parse_fixture(
+            r#"
+      z = llvm.constant <builtin.integer <0: i8>> : builtin.integer i8;
+      one = llvm.constant <builtin.integer <1: i8>> : builtin.integer i8;
+      c16 = llvm.constant <builtin.integer <16: i64>> : builtin.integer i64;
+      c32 = llvm.constant <builtin.integer <32: i64>> : builtin.integer i64;
+      c48 = llvm.constant <builtin.integer <48: i64>> : builtin.integer i64;
+      a = llvm.alloca [builtin.integer i8 x c48] : llvm.ptr (0);
+      g1 = llvm.gep <builtin.integer i8> (a, c16)[OperandIdx(1)] : llvm.ptr (0);
+      g2 = llvm.gep <builtin.integer i8> (a, c32)[OperandIdx(1)] : llvm.ptr (0);
+      m0 = llvm.call_intrinsic @"llvm.memset" (a, z, c16) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+      m1 = llvm.call_intrinsic @"llvm.memset" (g1, one, c16) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+      lv = llvm.load g1 : builtin.integer i8;
+      m2 = llvm.call_intrinsic @"llvm.memset" (g2, one, c16) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+"#,
+            &[48],
+        );
+        let (fw, mg, dd) = memset_fwd_fn(&mut ctx, &mut st, fop);
+        assert_eq!((fw, mg, dd), (0, 0, 0));
+        assert_eq!(count_intr(&ctx, &st, bb, "llvm.memset").len(), 3);
+    }
+
+    #[test]
+    fn memmove_self_overlap_forwards() {
+        let (mut ctx, mut st, fop, bb) = parse_fixture(
+            r#"
+      aa = llvm.constant <builtin.integer <170: i8>> : builtin.integer i8;
+      c8 = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+      c32 = llvm.constant <builtin.integer <32: i64>> : builtin.integer i64;
+      c40 = llvm.constant <builtin.integer <40: i64>> : builtin.integer i64;
+      c48 = llvm.constant <builtin.integer <48: i64>> : builtin.integer i64;
+      a = llvm.alloca [builtin.integer i8 x c48] : llvm.ptr (0);
+      m0 = llvm.call_intrinsic @"llvm.memset" (a, aa, c32) : llvm.func <llvm.void (llvm.ptr (0), builtin.integer i8, builtin.integer i64) variadic = false>;
+      g8 = llvm.gep <builtin.integer i8> (a, c8)[OperandIdx(1)] : llvm.ptr (0);
+      k0 = llvm.call_intrinsic @"llvm.memmove" (g8, a, c32) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+      k1 = llvm.call_intrinsic @"llvm.memcpy" (dst, a, c40) : llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i64) variadic = false>;
+"#,
+            &[48],
+        );
+        let (fw, mg, dd) = memset_fwd_fn(&mut ctx, &mut st, fop);
+        assert_eq!((fw, mg, dd), (2, 1, 1));
+        let ms = count_intr(&ctx, &st, bb, "llvm.memset");
+        assert_eq!(ms.len(), 1);
+        assert_eq!((ms[0].1.map(|x| x as u8), ms[0].2), (Some(0xaa), Some(40)));
+    }
 }
