@@ -116,13 +116,74 @@ Net `__text` across 8 held-out apps: **`-20,736 B` (`-20.25 KB`)**.
 
 Warm `regex-automata` compile-time sanity check (1 run each): `=0` `2,802 ms (1.755×)`, `=1` `2,851 ms (1.789×)`, `SIZ 1.367×` identical. (The first `=1` pass in the 7-crate run hit `6,795 ms` from a cold stepcache miss.)
 
+## Flip decision & follow-up attribution (hold)
+
+Decision: **HOLD default-off** pending deterministic callgrind confirmation on Linux.
+
+Investigation into why `rust-html-rewriter` showed `+0.30M` (5r) / `+1.41M` (10r) / `+2.31M` (20r) retired instructions under `PLIRON_INLINE_SWITCHSHAPE=1`:
+
+1. **Neither (a) call overhead nor (b) lost discriminant elimination explains it.**
+   Disassembly of the two documented victim functions shows `pliron` got **zero**
+   discriminant elimination from inlining `Token::clone` — it simply duplicated
+   every arm inline:
+
+   | Function | `llvm` | `pliron` (`=0`) | `sw` (`=1`) |
+   |---|---|---|---|
+   | `parse_attribute_flags` | `312 B`, `79` insns, `14` br, `bl=1`, `0` `ldur` | `2,896 B`, `723` insns, **`135` br**, `bl=0`, `26` `ldur` | `576 B`, `144` insns, **`15` br**, `bl=2`, `12` `ldur` |
+   | `parse_nth` | `1,780 B`, `446` insns, `92` br, `bl=2`, `9` `ldur` | `6,192 B`, `1,547` insns, **`338` br**, `bl=0`, `87` `ldur` | `3,232 B`, `808` insns, **`140` br**, `bl=5`, `64` `ldur` |
+
+   Partial inlining of `Token::clone` is therefore **not** needed to recover
+   caller optimizations.
+
+2. **`rust-html-rewriter` does not spend time in `Token::clone`/`cssparser`/`selectors`.**
+   Its `main.rs` calls `rewrite_str` **once** on a 732 KB `default.input` with
+   four static selectors (`"div"`, `"a[href]"`, `"head"`, `"img"`). Neither
+   `parse_nth` nor `parse_attribute_flags` is called; `ab.py --prof` (9,305 /
+   9,329 samples) shows **zero** samples (`<0.01%`) in `cssparser`/`selectors`.
+
+3. **Full binary mnemonic diff (`1,510` vs `1,508` symbols): zero hot-path changes.**
+   - Non-`OUTLINED` mnemonic diffs: **`15` total** — `14` in `cssparser`/`selectors`
+     plus **1** outside: `TreeBuilderSimulator::get_feedback_for_start_tag_in_foreign_contents0_0::call_once::vtable`
+     (`912 -> 16 B`, `227 -> 3` insns, now a single `b` tail-call to the identical
+     closure body, matching LLVM's `4 B` vtable thunk).
+   - Non-`cssparser`/non-`selectors` `_OUTLINED_FUNCTION_*` call-count diffs: **`0`**.
+   - Every hot function (`TagScanner`, `Dispatcher`, `ExecutionCtx`, `RawTable`,
+     `RawVec`, `encoding_rs`, `Lexer`, `TransformStream`, `rewrite_str`, `Stack`)
+     has identical instruction mnemonics in both builds.
+
+4. **macOS `/usr/bin/time -l` instruction noise + unresolved residual shift.**
+   Across 15 back-to-back runs of each **unchanged** binary:
+   - `llvm`: med `104.51M`, range `[102.40, 110.52]` (**`8.12M` spread**, `sd=2.19M`)
+   - `pliron`: med `110.51M`, range `[109.18, 114.34]` (`5.16M` spread, `sd=1.56M`)
+   - `sw`: med `112.64M`, range `[110.89, 115.30]` (`4.41M` spread, `sd=1.26M`)
+   `ab.py --prof` showed `mach_absolute_time` swinging `+369` (`1569 -> 1938`
+   samples, `+3.69%` of total cycles) even as `pliron` and `sw` tied on wall
+   (`5.145` vs `5.127 ms`, `0.997×`). Because `sw` still sat `~0.3–2.3M` above
+   `pliron` in multiple macOS runs with no changed hot instruction (and Docker
+   was unavailable locally for `callgrind`), `PLIRON_INLINE_SWITCHSHAPE` stays
+   **default-off** until verified under deterministic `callgrind` on Linux.
+
+## Deeper pattern: inliner cost-model invariants audit
+
+Three distinct inliner cost-model bug classes surfaced in one night:
+1. **Stale call-graph snapshots** (`PLIRON_INLINE_SINGLE_LIVE` — reading
+   run-start caller counts instead of live adjacency).
+2. **Free-callee growth accounting** (single-caller callees bypassing both the
+   growth cap and `grown` counter even when they survived or multi-inlined).
+3. **Bottom-up self-blinding** (`PLIRON_INLINE_SWITCHSHAPE` — absorbing
+   `CowRcStr::clone` dropped `nwarm` `10 -> 0`, erasing `combinator_shape`'s
+   own guardrails and inflating `MEM_USE` `80 -> 1,340` across 33
+   mutually-exclusive `SwitchOp` arms).
+
+Next-week lane item: write a documented-invariants audit of `pliron-ir-opt/src/inline.rs`
+covering snapshot freshness, growth accounting, mutual-exclusion in `param_uses`,
+and monotonicity across bottom-up rounds.
+
 ## Filed follow-up items
 
-1. **Decision on flipping `PLIRON_INLINE_SWITCHSHAPE` into `DEFAULT_ON`:**
-   Clean win on `Token::clone` (`bl 2 -> 27`, `-16.8 KB` on `rust-html-rewriter`,
-   `-20.7 KB` across 8 heldout binaries, zero leaf-crate size regressions, flat
-   `appbench-ext`), with a small `+1.27%` ins / `+0.5%` cycles cost on
-   `rust-html-rewriter`.
+1. **Deterministic Linux `callgrind` check** of `PLIRON_INLINE_SWITCHSHAPE=1`
+   on `rust-html-rewriter` (and flip if `0.00%` runtime delta as expected from
+   the mnemonic diff).
 2. **`OnAttributesExpr::compile_expr` closure duplication of vectorized
    `eq_ignore_ascii_case`** (`20 syms, ~14.9 KB vs LLVM ~2.4 KB`) — next in
    queue (`lol_html-2.7.0` confirmed present in cargo cache).
