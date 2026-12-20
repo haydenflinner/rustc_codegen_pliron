@@ -112,7 +112,7 @@ pub fn report(ctx: &Context, st: &State, phase: &str) {
     let mut names: FxHashMap<pliron::op::OpId, String> = FxHashMap::default();
     let mut seen: FxHashMap<(String, Vec<String>, String), u32> = FxHashMap::default();
     // Landing pads: entered by unwinding, not by a visible edge.
-    let pads: rustc_hash::FxHashSet<Ptr<BasicBlock>> = st.invokes.iter().map(|(_, &(lp, _))| lp).collect();
+    let pads: rustc_hash::FxHashSet<Ptr<BasicBlock>> = st.invokes.iter_unordered().map(|(_, &(lp, _))| lp).collect();
     let (mut merge1, mut bronly, mut intr) = (0u64, 0u64, FxHashMap::<String, u64>::default());
     for (sym, f) in st.funcs.iter() {
         if !has_body(ctx, f.op) || st.dead_fns.contains(sym.as_str()) {

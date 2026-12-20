@@ -27,13 +27,13 @@ pub fn address_taken_ex(
 ) -> rustc_hash::FxHashSet<String> {
     use rustc_hash::FxHashSet;
     let mut escaped: FxHashSet<Value> = st.globals.values().filter_map(|g| g.init).collect();
-    for c in st.consts.values() {
+    for c in st.consts.values_unordered() {
         if let ConstVal::Agg(vs) = c {
             escaped.extend(vs.iter().copied());
         }
     }
     let mut taken = FxHashSet::default();
-    for (v, c) in st.consts.iter() {
+    for (v, c) in st.consts.iter_unordered() {
         if let ConstVal::Sym { sym, .. } = c {
             if v.is_used(ctx) || escaped.contains(&v) {
                 taken.insert(sym.clone());

@@ -202,7 +202,7 @@ fn fold_dead_backedges(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> 
         .filter(|&o| Operation::is_op::<AllocaOp>(o, ctx))
         .map(|o| o.deref(ctx).get_result(ctx, 0))
         .collect();
-    let pads: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(lp, _)| lp).collect();
+    let pads: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(lp, _)| lp).collect();
     let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
     for &b in &dom.order {
         for s in crate::domcheck::succs(ctx, st, b) {
@@ -1113,7 +1113,7 @@ fn merge_blocks(ctx: &mut Context, st: &mut State, pure: &Pure, f: Ptr<Operation
             pred_term.insert(s, t);
         }
     }
-    let pads: FxHashSet<Ptr<BasicBlock>> = st.invokes.iter().map(|(_, &(lp, _))| lp).collect();
+    let pads: FxHashSet<Ptr<BasicBlock>> = st.invokes.iter_unordered().map(|(_, &(lp, _))| lp).collect();
     let pinned_val = |st: &State, v: Value| {
         st.region_frozen.contains(v)
             || st.region_noalias.contains(v)

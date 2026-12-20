@@ -118,7 +118,7 @@ fn reachable(ctx: &Context, st: &State, bs: &[Ptr<BasicBlock>]) -> FxHashSet<Ptr
 // r[impl iropt.phisimp]
 /// One function's phisimp; returns the number of block args removed.
 pub fn run_fn(ctx: &mut Context, st: &State, f: Ptr<Operation>) -> usize {
-    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(b, _)| b).collect();
+    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(b, _)| b).collect();
     run_fn_with(ctx, st, f, &landing)
 }
 
@@ -281,7 +281,7 @@ fn run_impl(ctx: &mut Context, st: &State, filt: Option<&FxHashSet<String>>) {
         .filter(|(n, f)| filt.is_none_or(|s| s.contains(n.as_str())) && opt_body(ctx, st, f.op))
         .map(|(_, f)| f.op)
         .collect();
-    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(b, _)| b).collect();
+    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(b, _)| b).collect();
     let mut n = 0;
     for f in fns {
         n += run_fn_with(ctx, st, f, &landing);

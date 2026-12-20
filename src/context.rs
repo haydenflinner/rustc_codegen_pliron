@@ -121,6 +121,11 @@ impl<'tcx> CodegenCx<'tcx> {
                 unopt: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
                 eh_personality: rustc_symbol_mangling::eh_personality_symbol(tcx),
                 dbg: crate::debuginfo::cu_info(tcx, name),
+                // Probed on every op/call across all passes (~2.5% of total
+                // insns under hash lookup); dense `idx` is only ~0.7–1.2 MB/CGU.
+                calls: pliron::cols::ColMap::new_dense(),
+                intrinsics: pliron::cols::ColMap::new_dense(),
+                invokes: pliron::cols::ColMap::new_dense(),
                 ..State::default()
             }),
             const_allocs: Default::default(),

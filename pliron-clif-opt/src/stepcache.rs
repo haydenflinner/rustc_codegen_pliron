@@ -868,12 +868,15 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     );
     // Only the reachable ancestor graph is observable (see
     // `region_reps`) — a rep'd key's parent is rep'd by construction.
+    // Walk `reps` (the function's own regions) sorted by ordinal instead
+    // of scanning/sorting the whole CGU's `region_parent` table per fn.
+    let mut rkeys: Vec<_> = reps.keys().copied().collect();
+    rkeys.sort_unstable_by_key(|k| k.ord());
     seq_hash(
         &mut h,
-        p.region_parent
-            .iter()
-            .filter(|(k, _)| reps.contains_key(k))
-            .map(|(k, v)| (rep_of(&k), rep_of(v))),
+        rkeys
+            .into_iter()
+            .filter_map(|k| p.region_parent.get(k).map(|v| (rep_of(&k), rep_of(v)))),
     );
     seq_hash(&mut h, p.lifetimes.iter());
     seq_hash(&mut h, p.nocap.iter().map(|(&k, &v)| (k, v)));

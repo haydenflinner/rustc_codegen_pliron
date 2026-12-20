@@ -1369,7 +1369,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                     let st = &job.parts.st;
                     let mut escaped = FxHashSet::default();
                     escaped.extend(st.globals.values().filter_map(|g| g.init));
-                    for c in st.consts.values() {
+                    for c in st.consts.values_unordered() {
                         if let crate::context::ConstVal::Agg(vs) = c {
                             escaped.extend(vs.iter().copied());
                         }
@@ -1378,7 +1378,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                     let mut keys = FxHashSet::default();
                     let mut ukeys = FxHashSet::default();
                     let mut unused_keys = FxHashSet::default();
-                    for (v, cv) in st.consts.iter() {
+                    for (v, cv) in st.consts.iter_unordered() {
                         total += 1;
                         let key = (v.get_type(ctx), cv);
                         keys.insert(key);

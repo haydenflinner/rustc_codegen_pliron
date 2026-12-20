@@ -83,7 +83,7 @@ pub fn run(ctx: &Context, st: &mut State) {
             matches!(classify(ctx, st.funcs[s].ty), TyK::Func(r, ..) if matches!(classify(ctx, r), TyK::Ptr))
         })
         .collect();
-    let pads: FxHashSet<_> = st.invokes.values().map(|&(l, _)| l).collect();
+    let pads: FxHashSet<_> = st.invokes.values_unordered().map(|&(l, _)| l).collect();
     let ptr = |v: Value| v.get_type(ctx).deref(ctx).is::<PointerType>();
     let mut ids = Syms::default();
     let mut p = MayNull::default();

@@ -907,7 +907,7 @@ fn plan_lcssa_repair(
     Vec<(Ptr<BasicBlock>, Vec<Value>)>,
     Vec<(Ptr<Operation>, usize, Ptr<BasicBlock>)>,
 )> {
-    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(b, _)| b).collect();
+    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(b, _)| b).collect();
     let mut uses: FxHashMap<Ptr<BasicBlock>, FxHashSet<Value>> = FxHashMap::default();
     let mut preds_map: FxHashMap<Ptr<BasicBlock>, Vec<(Ptr<BasicBlock>, Ptr<Operation>, usize)>> =
         FxHashMap::default();
@@ -1243,7 +1243,7 @@ fn detect_one_loop(
             preds_map.entry(s).or_default().push(b);
         }
     }
-    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values().map(|&(b, _)| b).collect();
+    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(b, _)| b).collect();
 
     // Process headers bottom-up in reverse RPO so innermost loops unroll first.
     for &h in dom.order.iter().rev() {

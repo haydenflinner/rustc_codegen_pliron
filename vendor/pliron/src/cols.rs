@@ -75,9 +75,12 @@ impl ColKey for Ptr<BasicBlock> {
 #[derive(Clone, Debug)]
 pub struct ColMap<K: ColKey, V> {
     /// Dense ordinal table (`!hash`): ordinal → 1 + position in `ents`; 0 = empty.
-    /// Open-addressed hash table (`hash`): power-of-2 slots storing 1 + position
-    /// in `ents`; 0 = empty. Every entry `e` is referenced from exactly one slot.
     idx: Vec<u32>,
+    /// Open-addressed hash table (`hash`): power-of-2 slots packing
+    /// `((ord as u32 as u64) << 32) | (1 + pos as u64)`; `0` = empty.
+    /// Keeping `ord` inline avoids chasing into `ents` (e.g. ~200 B `CallInfo`)
+    /// on negative probes and collisions.
+    hslots: Vec<u64>,
     ents: Vec<(K, V)>,
     hash: bool,
 }
@@ -86,6 +89,7 @@ impl<K: ColKey, V> Default for ColMap<K, V> {
     fn default() -> Self {
         Self {
             idx: Vec::new(),
+            hslots: Vec::new(),
             ents: Vec::new(),
             hash: compact(),
         }
@@ -116,11 +120,17 @@ impl<'a, K: ColKey, V> Iterator for OrderedIter<'a, K, V> {
     }
 }
 
+#[inline]
+fn pack_slot(ord: usize, pos_plus_1: u32) -> u64 {
+    ((ord as u32 as u64) << 32) | (pos_plus_1 as u64)
+}
+
 impl<K: ColKey, V> ColMap<K, V> {
     /// Create a map explicitly using compact open-addressed indexing.
     pub fn new_compact() -> Self {
         Self {
             idx: Vec::new(),
+            hslots: Vec::new(),
             ents: Vec::new(),
             hash: true,
         }
@@ -129,67 +139,70 @@ impl<K: ColKey, V> ColMap<K, V> {
     pub fn new_dense() -> Self {
         Self {
             idx: Vec::new(),
+            hslots: Vec::new(),
             ents: Vec::new(),
             hash: false,
         }
     }
     #[inline]
     fn hash_find_pos(&self, o: usize) -> Option<usize> {
-        if self.idx.is_empty() {
+        if self.hslots.is_empty() {
             return None;
         }
-        let mask = self.idx.len() - 1;
+        let mask = self.hslots.len() - 1;
+        let tag = o as u32;
         let mut p = hash_ord(o, mask);
         loop {
-            let s = self.idx[p];
+            let s = self.hslots[p];
             if s == 0 {
                 return None;
             }
-            if self.ents[s as usize - 1].0.ord() == o {
+            if (s >> 32) as u32 == tag && self.ents[(s as u32) as usize - 1].0.ord() == o {
                 return Some(p);
             }
             p = (p + 1) & mask;
         }
     }
     fn hash_rebuild(&mut self, cap: usize) {
-        self.idx.clear();
+        self.hslots.clear();
         if self.ents.is_empty() {
-            self.idx.shrink_to_fit();
+            self.hslots.shrink_to_fit();
             return;
         }
-        self.idx.resize(cap, 0);
-        if cap * 4 <= self.idx.capacity() {
-            self.idx.shrink_to_fit();
+        self.hslots.resize(cap, 0);
+        if cap * 4 <= self.hslots.capacity() {
+            self.hslots.shrink_to_fit();
         }
         let mask = cap - 1;
         for (i, (k, _)) in self.ents.iter().enumerate() {
-            let mut p = hash_ord(k.ord(), mask);
-            while self.idx[p] != 0 {
+            let ord = k.ord();
+            let mut p = hash_ord(ord, mask);
+            while self.hslots[p] != 0 {
                 p = (p + 1) & mask;
             }
-            self.idx[p] = i as u32 + 1;
+            self.hslots[p] = pack_slot(ord, i as u32 + 1);
         }
     }
     #[inline]
     fn hash_insert_slot(&mut self, o: usize, val: u32) {
-        if (self.ents.len()) * 2 > self.idx.len() {
+        if self.ents.len() * 2 > self.hslots.len() {
             let new_cap = (self.ents.len() * 2).next_power_of_two().max(8);
             self.hash_rebuild(new_cap);
             return;
         }
-        let mask = self.idx.len() - 1;
+        let mask = self.hslots.len() - 1;
         let mut p = hash_ord(o, mask);
-        while self.idx[p] != 0 {
+        while self.hslots[p] != 0 {
             p = (p + 1) & mask;
         }
-        self.idx[p] = val;
+        self.hslots[p] = pack_slot(o, val);
     }
     /// The `ents` position for ordinal `o`, if occupied (by any key).
     #[inline]
     fn slot(&self, o: usize) -> Option<usize> {
         if self.hash {
             let p = self.hash_find_pos(o)?;
-            Some(self.idx[p] as usize - 1)
+            Some((self.hslots[p] as u32) as usize - 1)
         } else {
             match self.idx.get(o) {
                 Some(&i) if i != 0 => Some(i as usize - 1),
@@ -214,7 +227,7 @@ impl<K: ColKey, V> ColMap<K, V> {
         let o = k.ord();
         if self.hash {
             if let Some(p) = self.hash_find_pos(o) {
-                let i = self.idx[p] as usize - 1;
+                let i = (self.hslots[p] as u32) as usize - 1;
                 let (ek, ev) = core::mem::replace(&mut self.ents[i], (k, v));
                 return (ek == k).then_some(ev);
             }
@@ -238,34 +251,34 @@ impl<K: ColKey, V> ColMap<K, V> {
         let o = k.ord();
         if self.hash {
             let p = self.hash_find_pos(o)?;
-            let i = self.idx[p] as usize - 1;
+            let i = (self.hslots[p] as u32) as usize - 1;
             if self.ents[i].0 != k {
                 return None;
             }
-            // Look up the last entry's slot BEFORE swap_remove shrinks `ents`
-            // (otherwise probing across hole `p` would index `self.ents[i]`
-            // with `self.idx[p] == len + 1`).
             let mp = (i + 1 < self.ents.len()).then(|| {
                 let moved_ord = self.ents[self.ents.len() - 1].0.ord();
-                self.hash_find_pos(moved_ord)
-                    .expect("ColMap: moved key missing")
+                (
+                    moved_ord,
+                    self.hash_find_pos(moved_ord)
+                        .expect("ColMap: moved key missing"),
+                )
             });
             let (_, v) = self.ents.swap_remove(i);
-            if let Some(mp) = mp {
-                self.idx[mp] = i as u32 + 1;
+            if let Some((moved_ord, mp)) = mp {
+                self.hslots[mp] = pack_slot(moved_ord, i as u32 + 1);
             }
-            let mask = self.idx.len() - 1;
+            let mask = self.hslots.len() - 1;
             let mut hole = p;
             let mut cur = (hole + 1) & mask;
             loop {
-                let s = self.idx[cur];
+                let s = self.hslots[cur];
                 if s == 0 {
-                    self.idx[hole] = 0;
+                    self.hslots[hole] = 0;
                     break;
                 }
-                let ideal = hash_ord(self.ents[s as usize - 1].0.ord(), mask);
+                let ideal = hash_ord(self.ents[(s as u32) as usize - 1].0.ord(), mask);
                 if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
-                    self.idx[hole] = s;
+                    self.hslots[hole] = s;
                     hole = cur;
                 }
                 cur = (cur + 1) & mask;
@@ -327,10 +340,12 @@ impl<K: ColKey, V> ColMap<K, V> {
     }
     /// PLIRON: `(index_bytes, entries_bytes)` allocated capacity.
     pub fn mem_bytes(&self) -> (usize, usize) {
-        (
-            self.idx.capacity() * core::mem::size_of::<u32>(),
-            self.ents.capacity() * core::mem::size_of::<(K, V)>(),
-        )
+        let idx_b = if self.hash {
+            self.hslots.capacity() * core::mem::size_of::<u64>()
+        } else {
+            self.idx.capacity() * core::mem::size_of::<u32>()
+        };
+        (idx_b, self.ents.capacity() * core::mem::size_of::<(K, V)>())
     }
     /// Entries in ordinal order (walks the index, as the inline-slot
     /// layout did — callers' output order depends on it).
@@ -354,6 +369,17 @@ impl<K: ColKey, V> ColMap<K, V> {
     }
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.ordered().map(|(_, v)| v)
+    }
+    /// PLIRON: entries in dense storage order (no index scan, no sort).
+    /// Only for callers that build an unordered set/map or reduce commutatively.
+    #[inline]
+    pub fn iter_unordered(&self) -> impl Iterator<Item = (K, &V)> {
+        self.ents.iter().map(|(k, v)| (*k, v))
+    }
+    /// PLIRON: values in dense storage order (no index scan, no sort).
+    #[inline]
+    pub fn values_unordered(&self) -> impl Iterator<Item = &V> {
+        self.ents.iter().map(|(_, v)| v)
     }
     /// `entry(k).or_insert_with(f)` shape — returns the existing or
     /// freshly inserted slot's value.

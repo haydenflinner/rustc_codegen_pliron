@@ -1457,7 +1457,7 @@ pub fn home_copies(ctx: &mut Context, st: &mut State) -> usize {
     // `indirect_callee` today, so only data-held `Sym` consts can produce
     // such late callers.
     let mut data: FxHashSet<Value> = st.globals.values().filter_map(|g| g.init).collect();
-    for c in st.consts.values() {
+    for c in st.consts.values_unordered() {
         if let ConstVal::Agg(vs) = c {
             data.extend(vs.iter().copied());
         }

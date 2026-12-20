@@ -31,9 +31,12 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   sets keyed by arena ordinals, with `retain`. `rustc_codegen_pliron`'s
   `State` tables (`ColMap`) are built on them. Opt-in
   `PLIRON_COLMAP_HASH=1` (`cols::set_compact`) switches newly created tables
-  to a power-of-2 open-addressed Fibonacci-hash `Vec<u32>` index with
+  to a power-of-2 open-addressed Fibonacci-hash `Vec<u64>` index (`hslots`,
+  packing `(ord << 32) | (1 + pos)` so misses never chase `ents`) with
   backward-shift deletion, shrinking `State`'s sparse `idx` overhead while
   preserving ordinal iteration order and stale-key semantics.
+  `iter_unordered` and `values_unordered` expose dense storage order for
+  unordered collectors.
 - **Cloning** (`src/irbuild/cloning.rs`): value and block maps use dense
   ordinal tables up to a span limit, hash maps beyond it.
 - **Interface casts** (`src/utils/trait_cast.rs`): the registered
