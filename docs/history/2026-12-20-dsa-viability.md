@@ -98,6 +98,22 @@ transient sibling-lane contention spikes on `big-vps`.
   `148,135,892 B` (**`+6,935,282 B` net crate-only codegen overhead**, `+4.68%` of whole binaries).
   `literate-eval` (`gen`) alone accounts for `+3.48 MB` (`77.28` → `80.76 MB`).
 
+### Calibration: exact vs. load-suspect numbers
+
+Treat the results in three confidence tiers (`big-vps` ran at load `11–30` alongside other lanes'
+builds). **Exact / deterministic** (load-independent): `cargo metadata --offline` exit `0`, the
+static `asm!`/`core::arch`/`#![feature]` counts, all **1,005/1,005** passing test verdicts and
+`7` identical shared failures (`0` pliron-only failures, `0` crashes, `0` ICEs), and the **`.text`
+byte counts** (`pliron − stock`, `+6.94 MB` sum across the 10 `--lib` crates). **Near-firm**:
+**peak RSS** (`ru_maxrss`, `1.921×` geomean; `literate-seal` `3.102×`, `literate-mls` `2.830×`,
+`literate-eval-gen` `2.419×` / `5.35 GB`) — single-process memory peaks do not shift with CPU
+contention, aside from minor thread-count/allocator-timing drift. **Load-suspect** (do not read
+as clean speed benchmarks): all **rebuild wall-clock ratios** (`literate-page` stock `189.01 s`,
+`literate-mls` stock `57.23 s`, `literate-agent-mcp` pliron `38.65 s`, `literate-eval-gen`
+`324.85` vs `242.60 s`), per-test wall durations (`literate-seal` stock `test_s` `201.44 s` vs
+libtest `0.35 s`), and `literate-eval-gen` hitting the `600 s` test-runner timeout — treat the
+`1.239×` non-spike rebuild geomean as directional only until re-timed on a quiet host.
+
 ## 3. What was not yet widened (remaining surface & risks)
 
 Not yet compiled through pliron in this pass:
