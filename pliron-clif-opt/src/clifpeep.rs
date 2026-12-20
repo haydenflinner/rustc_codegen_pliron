@@ -5108,8 +5108,8 @@ impl WmCtx {
 fn subtree_hashes(
     k: &crate::proots::Key,
     hm: &mut crate::proots::KHash,
-    seen: &mut FxHashSet<*const crate::proots::Key>,
-    out: &mut FxHashSet<u64>,
+    seen: &mut crate::arena::ArenaSet<'_, *const crate::proots::Key>,
+    out: &mut crate::arena::ArenaSet<'_, u64>,
 ) {
     use crate::proots::Key;
     if !seen.insert(k as *const Key) {
@@ -5188,21 +5188,22 @@ pub fn webmerge_ctx(
     // Flat `edges × params` matrix: `m[e]` yields the row slice, so the
     // `m[e][ix]` indexing below reads exactly like the `Vec<Vec>` it
     // replaced — one allocation per matrix instead of one per edge.
-    struct Mat<T> {
+    struct Mat<'a, T> {
         stride: usize,
-        v: Vec<T>,
+        v: crate::arena::ArenaVec<'a, T>,
     }
-    impl<T> Mat<T> {
+    impl<T> Mat<'_, T> {
         fn rows(&self) -> std::slice::ChunksExact<'_, T> {
             self.v.chunks_exact(self.stride)
         }
     }
-    impl<T> std::ops::Index<usize> for Mat<T> {
+    impl<T> std::ops::Index<usize> for Mat<'_, T> {
         type Output = [T];
         fn index(&self, e: usize) -> &[T] {
             &self.v[e * self.stride..(e + 1) * self.stride]
         }
     }
+    crate::arena::with_tls_scope(|arena| {
     // `var_os` reads /proc-level state per call — hoisted out of the
     // per-block loop (16k lookups per webmerge round otherwise). Every
     // clock read in this function only feeds these `wmprof` log lines,
@@ -5234,15 +5235,16 @@ pub fn webmerge_ctx(
     // immutable borrows of the cell matrices.
     let memo = std::cell::RefCell::new(VMap::<crate::proots::Key>::default());
     let vhnmemo = std::cell::RefCell::new(VMap::<(u64, usize)>::default());
-    let mut pmap: FxHashMap<Value, Value> = FxHashMap::default();
-    let mut param_drops: Vec<Value> = vec![];
-    let mut drop_ixs: FxHashMap<(Inst, usize), Vec<usize>> = FxHashMap::default();
+    let mut pmap: FxHashMap<Value, Value> = FxHashMap::default(); // arena-return
+    let mut param_drops: crate::arena::ArenaVec<'_, Value> = crate::arena::vec_in(arena);
+    let mut drop_ixs: crate::arena::ArenaMap<'_, (Inst, usize), crate::arena::ArenaVec<'_, usize>> =
+        crate::arena::map_in(arena);
     let mut nblk = 0usize;
     let mut tkeys_sum = std::time::Duration::ZERO;
     let mut tblk_sum = std::time::Duration::ZERO;
     // (target block, class key, param to rebind) — emission happens after
     // the scan so `Value`s stay valid and insertions keep operand order.
-    let mut inserts: Vec<(Block, Key, Value)> = vec![];
+    let mut inserts: crate::arena::ArenaVec<'_, (Block, Key, Value)> = crate::arena::vec_in(arena);
     let twloop = wmprof.then(std::time::Instant::now);
     let mut tpre_sum = std::time::Duration::ZERO;
     let wm_nodiffb = pliron_cfg::env_set("PLIRON_WM_NODIFFB");
@@ -5263,18 +5265,21 @@ pub fn webmerge_ctx(
     let el = |t: Option<std::time::Instant>| t.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     // Per-block matrices reused across iterations (and across rounds of
     // the calling fixpoint) — capacity persists, contents reset.
-    let mut eargs = Mat { stride: 0, v: Vec::new() };
-    let mut svh = Mat { stride: 0, v: Vec::new() };
-    let mut okey = Mat { stride: 0, v: Vec::new() };
-    let mut skc = Mat { stride: 0, v: Vec::new() };
-    let mut pk = Mat { stride: 0, v: Vec::new() };
-    let mut args_buf: Vec<BlockArg> = Vec::new();
+    let mut eargs = Mat { stride: 0, v: crate::arena::vec_in(arena) };
+    let mut svh = Mat { stride: 0, v: crate::arena::vec_in(arena) };
+    let mut okey = Mat { stride: 0, v: crate::arena::vec_in(arena) };
+    let mut skc = Mat { stride: 0, v: crate::arena::vec_in(arena) };
+    let mut pk = Mat { stride: 0, v: crate::arena::vec_in(arena) };
+    let mut args_buf: crate::arena::ArenaVec<'_, BlockArg> = crate::arena::vec_in(arena);
     // Per-block / per-slot scratch reused across the loop — every
     // buffer is cleared at the point the block's processing would have
     // created it fresh, so contents never leak between blocks or slots.
-    let mut ps: Vec<Value> = Vec::new();
-    let mut rels: Vec<(Key, FxHashSet<usize>, FxHashSet<usize>)> = vec![];
-    let mut candset: FxHashSet<usize> = FxHashSet::default();
+    let mut ps: crate::arena::ArenaVec<'_, Value> = crate::arena::vec_in(arena);
+    let mut rels: crate::arena::ArenaVec<
+        '_,
+        (Key, crate::arena::ArenaSet<'_, usize>, crate::arena::ArenaSet<'_, usize>),
+    > = crate::arena::vec_in(arena);
+    let mut candset: crate::arena::ArenaSet<'_, usize> = crate::arena::set_in(arena);
     let _g_scan = pliron_cfg::asite_guard!("wm::scan");
     for (&b, es) in edges.iter() {
         let tb0 = wmprof.then(std::time::Instant::now);
@@ -5441,8 +5446,10 @@ pub fn webmerge_ctx(
         // either merge at phase A or are never a viable sibling, so an
         // eager `edges × slots` matrix of deep `Key` clones dominated
         // the pass on param-heavy blocks.
-        let vmap: FxHashMap<Value, u32> =
-            ps.iter().enumerate().map(|(i, &p)| (p, i as u32)).collect();
+        let mut vmap = crate::arena::map_with_capacity_in(ps.len(), arena);
+        for (i, &p) in ps.iter().enumerate() {
+            vmap.insert(p, i as u32);
+        }
         // Keys stay lazy: `skey_of` materializes `skc[e][ix]` on demand
         // — the hash gates above decide most slots never need one.
         skc.stride = ps.len();
@@ -5465,7 +5472,9 @@ pub fn webmerge_ctx(
         // lazily: an `E×P` hash table is a real cost on megablocks and
         // `paramize` is its only consumer.
         let hmemo = crate::proots::KHash::default();
-        let hmaps: std::cell::OnceCell<Vec<FxHashMap<u64, u32>>> = std::cell::OnceCell::new();
+        let hmaps: std::cell::OnceCell<
+            crate::arena::ArenaVec<'_, crate::arena::ArenaMap<'_, u64, u32>>,
+        > = std::cell::OnceCell::new();
         // Each cell carries the key's hash alongside — the scan
         // compares keys `O(slots × edges)` times and a failed
         // structural `==` on a 10⁴-node key costs as much as computing
@@ -5499,18 +5508,19 @@ pub fn webmerge_ctx(
                         &ps,
                         i,
                         &hmaps.get_or_init(|| {
-                            svh.rows()
-                                .map(|row| {
-                                    let mut m = FxHashMap::default();
-                                    for (i, &h) in row.iter().enumerate() {
-                                        m.entry(h).or_insert(i as u32);
-                                    }
-                                    m
-                                })
-                                .collect()
+                            let mut out = crate::arena::vec_with_capacity_in(es.len(), arena);
+                            for row in svh.rows() {
+                                let mut m = crate::arena::map_with_capacity_in(row.len(), arena);
+                                for (i, &h) in row.iter().enumerate() {
+                                    m.entry(h).or_insert(i as u32);
+                                }
+                                out.push(m);
+                            }
+                            out
                         })[e],
                         &vmap,
                         &mut hm,
+                        arena,
                     )
                 });
                 let h = crate::proots::khash_m(&k, &mut hm);
@@ -5522,18 +5532,23 @@ pub fn webmerge_ctx(
         // Slot -> merge key pending materialization in this block. Phase-A
         // keys are `P`-free; phase-B candidates keep `P` leaves until
         // `resolve_p` inlines them.
-        let mut pend: FxHashMap<usize, Key> = FxHashMap::default();
-        let mut cands: Vec<(usize, Key)> = vec![];
+        let mut pend: crate::arena::ArenaMap<'_, usize, Key> = crate::arena::map_in(arena);
+        let mut cands: crate::arena::ArenaVec<'_, (usize, Key)> = crate::arena::vec_in(arena);
         // `key_sub` only proves a relation between keys sharing a
         // subtree — every success branch anchors on `a == x`,
         // `bx == by`, or `c == c2` — so a sibling whose probe-edge key
         // shares no subtree hash with the target's can never fire it.
         // Index subtree hashes per probe edge lazily: O(slots×keysize)
         // once, instead of slots² oracle probes on wide loop headers.
-        let mut edge_submap: FxHashMap<
+        let mut edge_submap: crate::arena::ArenaMap<
+            '_,
             usize,
-            (FxHashMap<u64, Vec<usize>>, Vec<FxHashSet<u64>>, Vec<usize>),
-        > = FxHashMap::default();
+            (
+                crate::arena::ArenaMap<'_, u64, crate::arena::ArenaVec<'_, usize>>,
+                crate::arena::ArenaVec<'_, crate::arena::ArenaSet<'_, u64>>,
+                crate::arena::ArenaVec<'_, usize>,
+            ),
+        > = crate::arena::map_in(arena);
         // Phase D's diff-seeded probes only pay on loop headers (a
         // deferring edge must reach back into the head's dominance
         // region). Loop-invariant — once per block, not per slot.
@@ -5635,7 +5650,10 @@ pub fn webmerge_ctx(
                 }
                 param_drops.push(p);
                 for e in 0..es.len() {
-                    drop_ixs.entry((es[e].0, es[e].1)).or_default().push(ix);
+                    drop_ixs
+                        .entry((es[e].0, es[e].1))
+                        .or_insert_with(|| crate::arena::vec_in(arena))
+                        .push(ix);
                 }
                 continue;
             }
@@ -5702,7 +5720,11 @@ pub fn webmerge_ctx(
             if no_phased {
                 continue;
             }
-            let kjs: Vec<&Key> = es.iter().enumerate().map(|(e, _)| pk_of(e, ix)).collect();
+            let mut kjs: crate::arena::ArenaVec<'_, &Key> =
+                crate::arena::vec_with_capacity_in(es.len(), arena);
+            for e in 0..es.len() {
+                kjs.push(pk_of(e, ix));
+            }
             let selfstep = |k: &Key| {
                 // A `p_j + o` self-step (`Q(ix)` base — the param's old
                 // value) can only defer — it can never seed `R` (the
@@ -5722,7 +5744,12 @@ pub fn webmerge_ctx(
                     (Key::Q(x), 0) if *x == k
                 )
             };
-            let defers = |e: usize, r: &Key, rh: u64, proven: &FxHashSet<usize>, heads: &FxHashSet<usize>| -> bool {
+            let defers = |e: usize,
+                          r: &Key,
+                          rh: u64,
+                          proven: &crate::arena::ArenaSet<'_, usize>,
+                          heads: &crate::arena::ArenaSet<'_, usize>|
+             -> bool {
                 let kj = &kjs[e];
                 let dbg = |v: bool| {
                     if wm_rel {
@@ -5814,15 +5841,13 @@ pub fn webmerge_ctx(
                 && let Some(se) = seed
                 && has_p(kjs[se])
             {
-                rels.push((
-                    kjs[se].clone(),
-                    kjs.iter()
-                        .enumerate()
-                        .filter(|(e, k)| pkh(*e, ix) == pkh(se, ix) && ***k == *kjs[se])
-                        .map(|(e, _)| e)
-                        .collect(),
-                    FxHashSet::default(),
-                ));
+                let mut proven = crate::arena::set_in(arena);
+                for (e, k) in kjs.iter().enumerate() {
+                    if pkh(e, ix) == pkh(se, ix) && **k == *kjs[se] {
+                        proven.insert(e);
+                    }
+                }
+                rels.push((kjs[se].clone(), proven, crate::arena::set_in(arena)));
             }
             // (2) Diff-seeded: `arg_j = arg_i ∓ D` uniformly per sibling
             // slot `i` over non-self-step edges — `isub(P(i), D)` /
@@ -5962,25 +5987,32 @@ pub fn webmerge_ctx(
                 };
                 let _g_sh = pliron_cfg::asite_guard!("wm::subhash");
                 let (submap, subsets, zeros) = edge_submap.entry(e0).or_insert_with(|| {
-                    let mut submap: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
-                    let mut subsets: Vec<FxHashSet<u64>> = Vec::with_capacity(ps.len());
-                    let mut zeros: Vec<usize> = vec![];
+                    let mut submap: crate::arena::ArenaMap<'_, u64, crate::arena::ArenaVec<'_, usize>> =
+                        crate::arena::map_in(arena);
+                    let mut subsets: crate::arena::ArenaVec<'_, crate::arena::ArenaSet<'_, u64>> =
+                        crate::arena::vec_with_capacity_in(ps.len(), arena);
+                    let mut zeros: crate::arena::ArenaVec<'_, usize> = crate::arena::vec_in(arena);
+                    let mut seen_ptrs = crate::arena::set_in(arena);
                     for i in 0..ps.len() {
                         let (k, _) = pkm(e0, i);
                         if matches!(k, Key::K(_, 0)) {
                             zeros.push(i);
                         }
-                        let mut s = FxHashSet::default();
+                        let mut sa = crate::arena::set_in(arena);
+                        seen_ptrs.clear();
                         subtree_hashes(
                             k,
                             &mut hmemo.borrow_mut(),
-                            &mut FxHashSet::default(),
-                            &mut s,
+                            &mut seen_ptrs,
+                            &mut sa,
                         );
-                        for &h in &s {
-                            submap.entry(h).or_default().push(i);
+                        for &h in &sa {
+                            submap
+                                .entry(h)
+                                .or_insert_with(|| crate::arena::vec_in(arena))
+                                .push(i);
                         }
-                        subsets.push(s);
+                        subsets.push(sa);
                     }
                     (submap, subsets, zeros)
                 });
@@ -6022,8 +6054,8 @@ pub fn webmerge_ctx(
                         continue;
                     }
                     let mut rel: Option<Key> = None;
-                    let mut proven: FxHashSet<usize> = FxHashSet::default();
-                    let mut heads: FxHashSet<usize> = FxHashSet::default();
+                    let mut proven = crate::arena::set_in(arena);
+                    let mut heads = crate::arena::set_in(arena);
                     let mut uni_ok = true;
                     for (e, kj) in kjs.iter().enumerate() {
                         if selfstep(kj) {
@@ -6056,7 +6088,8 @@ pub fn webmerge_ctx(
                     }
                 }
             }
-            for (rk, pr, hd) in rels.drain(..) {
+            rels.reverse();
+            while let Some((rk, pr, hd)) = rels.pop() {
                 let hold = has_p(&rk) && (0..es.len()).all(|e| defers(e, &rk, khash(&rk), &pr, &hd));
                 if wm_rel {
                     if pliron_cfg::tracing_on() {
@@ -6147,7 +6180,7 @@ pub fn webmerge_ctx(
                     crate::proots::Key::N(
                         Opcode::Ireduce,
                         ti,
-                        std::rc::Rc::from(vec![crate::proots::Key::P(j as u32)]),
+                        std::rc::Rc::from([crate::proots::Key::P(j as u32)]),
                         crate::proots::tag::UNARY,
                     ),
                 );
@@ -6169,7 +6202,7 @@ pub fn webmerge_ctx(
             let resolved = crate::proots::resolve_p(
                 &rk,
                 &mut |i, stack| resolve_slot(i, stack, &ps, &pmap, &pend),
-                &mut Vec::new(),
+                &mut crate::arena::vec_in(arena),
             );
             let Some(k2) = resolved else {
                 pend.remove(&ix);
@@ -6188,7 +6221,10 @@ pub fn webmerge_ctx(
             inserts.push((b, k2, p));
             param_drops.push(p);
             for e in 0..es.len() {
-                drop_ixs.entry((es[e].0, es[e].1)).or_default().push(ix);
+                drop_ixs
+                    .entry((es[e].0, es[e].1))
+                    .or_insert_with(|| crate::arena::vec_in(arena))
+                    .push(ix);
             }
         }
 
@@ -6223,22 +6259,25 @@ pub fn webmerge_ctx(
         // allocation. Coinductive pairs in real code are tiny (`P(i)`,
         // `V` refs, small steps) — a giant key is never worth refining.
         const BISIM_KEY_CAP: usize = 256;
-        let surv: Vec<usize> = (0..ps.len())
-            .filter(|&i| {
-                !pmap.contains_key(&ps[i])
-                    && !param_drops.contains(&ps[i])
-                    && (0..es.len()).all(|e| {
-                        eargs[e][i].is_some_and(|v| {
-                            crate::proots::vhn(func, &nf, &canon, &mut vhnmemo.borrow_mut(), v).1
-                                <= BISIM_KEY_CAP
-                        })
+        let mut surv: crate::arena::ArenaVec<'_, usize> = crate::arena::vec_in(arena);
+        for i in 0..ps.len() {
+            if !pmap.contains_key(&ps[i])
+                && !param_drops.contains(&ps[i])
+                && (0..es.len()).all(|e| {
+                    eargs[e][i].is_some_and(|v| {
+                        crate::proots::vhn(func, &nf, &canon, &mut vhnmemo.borrow_mut(), v).1
+                            <= BISIM_KEY_CAP
                     })
-            })
-            .collect();
+                })
+            {
+                surv.push(i);
+            }
+        }
         if surv.len() >= 2 {
             let tbis = wmprof.then(std::time::Instant::now);
             // Initial partition: one class per value type.
-            let mut cls: FxHashMap<usize, usize> = FxHashMap::default();
+            let mut cls: crate::arena::ArenaMap<'_, usize, usize> =
+                crate::arena::map_with_capacity_in(surv.len(), arena);
             for &i in &surv {
                 let ty = func.dfg.value_type(ps[i]);
                 let leader = *surv
@@ -6266,18 +6305,17 @@ pub fn webmerge_ctx(
                         .map(|&l| ps[l])
                         .unwrap_or(w)
                 };
-                let sigs: FxHashMap<usize, Vec<Key>> = surv
-                    .iter()
-                    .map(|&i| {
-                        (
-                            i,
-                            (0..es.len())
-                                .map(|e| crate::proots::key_rep(skey_of(e, i), &ps, &leaf))
-                                .collect(),
-                        )
-                    })
-                    .collect();
-                let mut next: FxHashMap<usize, usize> = FxHashMap::default();
+                let mut sigs: crate::arena::ArenaMap<'_, usize, crate::arena::ArenaVec<'_, Key>> =
+                    crate::arena::map_with_capacity_in(surv.len(), arena);
+                for &i in &surv {
+                    let mut row = crate::arena::vec_with_capacity_in(es.len(), arena);
+                    for e in 0..es.len() {
+                        row.push(crate::proots::key_rep(skey_of(e, i), &ps, &leaf));
+                    }
+                    sigs.insert(i, row);
+                }
+                let mut next: crate::arena::ArenaMap<'_, usize, usize> =
+                    crate::arena::map_with_capacity_in(surv.len(), arena);
                 for &i in &surv {
                     let ty = func.dfg.value_type(ps[i]);
                     let leader = surv
@@ -6318,7 +6356,10 @@ pub fn webmerge_ctx(
                 pmap.insert(ps[i], ps[l]);
                 param_drops.push(ps[i]);
                 for e in 0..es.len() {
-                    drop_ixs.entry((es[e].0, es[e].1)).or_default().push(i);
+                    drop_ixs
+                        .entry((es[e].0, es[e].1))
+                        .or_insert_with(|| crate::arena::vec_in(arena))
+                        .push(i);
                 }
             }
         }
@@ -6334,18 +6375,23 @@ pub fn webmerge_ctx(
         }
     }
     if param_drops.is_empty() {
-        return (0, pmap, FxHashSet::default());
+        return (0, pmap, FxHashSet::default()); // arena-return
     }
     let tprep = wmprof.then(std::time::Instant::now);
     // Materialize each non-member class at its block's head, operands
     // before users, then insert the run before the original first inst.
-    let mut orders: FxHashMap<Block, Vec<Inst>> = FxHashMap::default();
-    let mut failed = FxHashSet::<Value>::default();
+    let mut orders: crate::arena::ArenaMap<'_, Block, crate::arena::ArenaVec<'_, Inst>> =
+        crate::arena::map_in(arena);
+    let mut failed = crate::arena::set_in(arena);
+    let mut order_buf = Vec::new(); // arena-return
     for (b, key, p) in inserts {
-        let mut order = vec![];
-        if let Some(v) = emit_key(func, &mut order, &key) {
+        order_buf.clear();
+        if let Some(v) = emit_key(func, &mut order_buf, &key) {
             pmap.insert(p, v);
-            orders.entry(b).or_default().extend(order);
+            orders
+                .entry(b)
+                .or_insert_with(|| crate::arena::vec_in(arena))
+                .extend_from_slice(&order_buf);
         } else {
             // Emission failed despite `mat_ok` — un-commit the drop so
             // the param keeps its slots and uses instead of dangling.
@@ -6365,7 +6411,7 @@ pub fn webmerge_ctx(
     }
     // Blocks that actually changed — param drops still attached below,
     // so `value_def` still names their owner block.
-    let mut merged: FxHashSet<Block> = orders.keys().copied().collect();
+    let mut merged: FxHashSet<Block> = orders.keys().copied().collect(); // arena-return
     for (b, insts) in orders {
         match func.layout.first_inst(b) {
             Some(fi) => {
@@ -6380,11 +6426,11 @@ pub fn webmerge_ctx(
             }
         }
     }
-    let arg_drops: Vec<(Inst, usize, Vec<usize>)> = drop_ixs
+    let arg_drops: Vec<(Inst, usize, Vec<usize>)> = drop_ixs // arena-return
         .into_iter()
         .map(|((i, d), mut ixs)| {
             ixs.sort_unstable_by(|a, b| b.cmp(a));
-            (i, d, ixs)
+            (i, d, ixs.into_iter().collect())
         })
         .collect();
     for &p in &param_drops {
@@ -6394,7 +6440,8 @@ pub fn webmerge_ctx(
     }
     let n = param_drops.len();
     let temit = wmprof.then(std::time::Instant::now);
-    apply_param_drops(func, pmap.clone(), arg_drops, param_drops);
+    let param_drops_global: Vec<Value> = param_drops.iter().copied().collect(); // arena-return
+    apply_param_drops(func, pmap.clone(), arg_drops, param_drops_global);
     let demit = temit.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     if wmprof {
         if pliron_cfg::tracing_on() {
@@ -6412,6 +6459,7 @@ pub fn webmerge_ctx(
         };
     }
     (n, pmap, merged)
+    })
 }
 
 /// Does `key` contain a `P` leaf — i.e. is it a slot-relative shape?
@@ -6431,10 +6479,10 @@ fn has_p(key: &crate::proots::Key) -> bool {
 /// the shared `stack`); a surviving param resolves to itself.
 fn resolve_slot(
     i: u32,
-    stack: &mut Vec<u32>,
+    stack: &mut crate::arena::ArenaVec<'_, u32>,
     ps: &[Value],
     pmap: &FxHashMap<Value, Value>,
-    pend: &FxHashMap<usize, crate::proots::Key>,
+    pend: &crate::arena::ArenaMap<'_, usize, crate::proots::Key>,
 ) -> Option<crate::proots::Key> {
     use crate::proots::Key;
     let q = ps[i as usize];
@@ -6442,7 +6490,7 @@ fn resolve_slot(
         return Some(Key::V(w));
     }
     if let Some(k) = pend.get(&(i as usize)) {
-        let mut rs = |j: u32, st: &mut Vec<u32>| resolve_slot(j, st, ps, pmap, pend);
+        let mut rs = |j: u32, st: &mut crate::arena::ArenaVec<'_, u32>| resolve_slot(j, st, ps, pmap, pend);
         return crate::proots::resolve_p(k, &mut rs, stack);
     }
     Some(Key::V(q))

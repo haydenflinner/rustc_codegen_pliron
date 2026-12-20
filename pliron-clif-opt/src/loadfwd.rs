@@ -16,7 +16,6 @@ use cranelift_codegen::ir::{
 };
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::VecDeque;
 
 const MAX_ENTRIES: usize = 512;
 const MAX_ITERS: usize = 32;
@@ -63,7 +62,7 @@ enum Fwd {
 /// An available integer covering `[off, off + bytes)` of root `r` from a
 /// wider store: `(value, bit shift)`. regex's `cached_state` stored an
 /// `ip: usize` to a stack slot and reloaded its low half (`u32::try_from`).
-fn narrow_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Option<(Value, u32)> {
+fn narrow_src(func: &Function, av: &Avail<'_>, r: Root, off: i64, bytes: u32) -> Option<(Value, u32)> {
     av.iter().find_map(|(&(r2, o2, t2), &v)| {
         (r2 == r
             && t2.is_int()
@@ -148,7 +147,7 @@ fn const_vec_bytes(func: &Function, v: Value) -> Option<([u8; 16], usize)> {
 
 /// Little-endian constant bytes covering `[off, off + bytes)` of root `r`
 /// from an available `vconst` or `splat(const)` vector store.
-fn vconst_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Option<u64> {
+fn vconst_src(func: &Function, av: &Avail<'_>, r: Root, off: i64, bytes: u32) -> Option<u64> {
     if !matches!(bytes, 1 | 2 | 4 | 8) {
         return None;
     }
@@ -174,7 +173,7 @@ fn vconst_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Opt
 /// from contiguous narrow values in `av` (2×`I8`, 2×`I16`, 4×`I8`, or 2×`I32`),
 /// eliminating narrow-store → wide-load store-forwarding stalls (e.g. 4-byte
 /// pixel structs, `Span`, small tagged enums).
-fn join_src(func: &Function, av: &Avail, i: Inst, r: Root, off: i64, ty: Type) -> Option<Vec<(Value, u8)>> {
+fn join_src(func: &Function, av: &Avail<'_>, i: Inst, r: Root, off: i64, ty: Type) -> Option<Vec<(Value, u8)>> {
     if let InstructionData::Load { flags, .. } = func.dfg.insts[i]
         && func.dfg.mem_flags[flags].explicit_endianness()
             == Some(cranelift_codegen::ir::Endianness::Big)
@@ -313,7 +312,7 @@ fn copy_src(
     ps: &VMap<Value>,
     na: &FxHashSet<Value>,
     nm: &NrMemo,
-    av: &Avail,
+    av: &Avail<'_>,
     r: Root,
     off: i64,
     mty: Type,
@@ -381,7 +380,7 @@ fn copy_src_join(
     ps: &VMap<Value>,
     na: &FxHashSet<Value>,
     nm: &NrMemo,
-    av: &Avail,
+    av: &Avail<'_>,
     i: Inst,
     r: Root,
     off: i64,
@@ -480,7 +479,7 @@ pub enum Root {
 }
 
 pub type Loc = (Root, i64, Type);
-type Avail = FxHashMap<Loc, Value>;
+type Avail<'a> = crate::arena::ArenaMap<'a, Loc, Value>;
 
 type Region = pliron::context::Ptr<pliron::basic_block::BasicBlock>;
 
@@ -1297,7 +1296,7 @@ fn store_own_roots(
 /// derives from, so `invs`/`invreg` cannot shelter a root from its own
 /// indexed writes.
 pub fn kill(
-    av: &mut Avail,
+    av: &mut Avail<'_>,
     r: Root,
     o: i64,
     ty: Type,
@@ -1374,7 +1373,7 @@ pub fn kill(
 /// grants (`!invariant.load`, region-frozen) and `kill`'s root rules.
 /// `stop0(x)` is `Some(n0(x))` exactly for stop-only names.
 fn kill_stops<T>(
-    av: &mut FxHashMap<Loc, T>,
+    av: &mut crate::arena::ArenaMap<'_, Loc, T>,
     w: Loc,
     stop0: &dyn Fn(Value) -> Option<(Root, i64)>,
     iso: &FxHashSet<Root>,
@@ -2283,7 +2282,7 @@ impl ScopedNa {
     /// minus those whose caller-side root is `wr` (rule 5).
     fn sheltered(
         &self,
-        av: &Avail,
+        av: &Avail<'_>,
         cur: Region,
         rpar: &pliron::cols::ColMap<Region, Region>,
         wr: Option<Root>,
@@ -2309,7 +2308,7 @@ fn sel_split(
     func: &Function,
     ps: &VMap<Value>,
     na: &FxHashSet<Value>,
-    av: &Avail,
+    av: &Avail<'_>,
     arg: Value,
     off: i64,
     ty: Type,
@@ -2354,7 +2353,7 @@ fn transfer(
     na: &FxHashSet<Value>,
     na0: &FxHashSet<Value>,
     b: Block,
-    av: &mut Avail,
+    av: &mut Avail<'_>,
     rw: Option<&mut Vec<(Inst, Fwd)>>,
     iso: &FxHashSet<Root>,
     ncc: &FxHashSet<Root>,
@@ -2912,7 +2911,7 @@ fn transfer(
     }
 }
 
-fn meet(acc: &mut Option<Avail>, x: &Avail) {
+fn meet<'a>(acc: &mut Option<Avail<'a>>, x: &Avail<'a>) {
     match acc {
         None => *acc = Some(x.clone()),
         Some(a) => a.retain(|k, v| x.get(k) == Some(v)),
@@ -2974,11 +2973,13 @@ pub fn run_deref(
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
+    crate::arena::with_tls_scope(|arena| {
     let rpo_of = |cfg: &ControlFlowGraph| {
         // Reverse postorder.
-        let mut post = Vec::new();
-        let mut seen: FxHashSet<Block> = FxHashSet::default();
-        let mut stack = vec![(entry, false)];
+        let mut post = crate::arena::vec_in(arena);
+        let mut seen: crate::arena::ArenaSet<'_, Block> = crate::arena::set_in(arena);
+        let mut stack = crate::arena::vec_in(arena);
+        stack.push((entry, false));
         while let Some((b, done)) = stack.pop() {
             if done {
                 post.push(b);
@@ -3116,6 +3117,7 @@ pub fn run_deref(
                 pbnd,
                 ppm,
                 deref,
+                arena,
             );
             n += k;
             if k == 0 {
@@ -3131,10 +3133,19 @@ pub fn run_deref(
     let eh = crate::pass_enabled("PLIRON_NOWRITE_EH");
     let mut invs: FxHashSet<Loc> = FxHashSet::default();
     let mut invreg: FxHashMap<Loc, Vec<Region>> = FxHashMap::default();
-    let mut out: FxHashMap<Block, Avail> = FxHashMap::default();
-    let input = |out: &FxHashMap<Block, Avail>, b: Block| -> Option<Avail> {
+    fn input<'a>(
+        func: &Function,
+        entry: Block,
+        cfg: &ControlFlowGraph,
+        eh: bool,
+        nw: &FxHashMap<FuncRef, bool>,
+        iso: &FxHashSet<Root>,
+        out: &crate::arena::ArenaMap<'a, Block, Avail<'a>>,
+        b: Block,
+        arena: crate::arena::BumpRef<'a>,
+    ) -> Option<Avail<'a>> {
         if b == entry {
-            return Some(Avail::default());
+            return Some(crate::arena::map_in(arena));
         }
         let mut acc = None;
         for p in cfg.pred_iter(b) {
@@ -3149,7 +3160,8 @@ pub fn run_deref(
             }
         }
         acc
-    };
+    }
+    let mut out: crate::arena::ArenaMap<'_, Block, Avail<'_>> = crate::arena::map_in(arena);
     let t0 = prof2.then(std::time::Instant::now);
     let mut iters = 0;
     let _g_fxpt = pliron_cfg::asite_guard!("lf::fxpt");
@@ -3160,9 +3172,15 @@ pub fn run_deref(
     // stable blocks. The bail mirrors `MAX_ITERS` rounds: a block
     // whose out changes more than that would have needed one more
     // RPO round than the old loop allowed.
-    let mut work: VecDeque<Block> = rpo.iter().copied().collect();
-    let mut inq: FxHashSet<Block> = work.iter().copied().collect();
-    let mut nch: FxHashMap<Block, u32> = FxHashMap::default();
+    let mut work: crate::arena::ArenaVec<'_, Block> =
+        crate::arena::vec_with_capacity_in(rpo.len(), arena);
+    work.extend_from_slice(&rpo);
+    let mut inq: crate::arena::ArenaSet<'_, Block> =
+        crate::arena::set_with_capacity_in(rpo.len(), arena);
+    for &b in &rpo {
+        inq.insert(b);
+    }
+    let mut nch: crate::arena::ArenaMap<'_, Block, u32> = crate::arena::map_in(arena);
     let mut stable = true;
     // One root-walk memo for the whole fixpoint + scan pair — `ps`/
     // `stop`/`fbnd`/`fpm` are fixed for this phase.
@@ -3172,9 +3190,12 @@ pub fn run_deref(
     let sc = pliron_cfg::asite!("lf::scna", || {
         ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
     });
-    while let Some(b) = work.pop_front() {
+    let mut work_head = 0usize;
+    while work_head < work.len() {
+        let b = work[work_head];
+        work_head += 1;
         inq.remove(&b);
-        let Some(mut av) = input(&out, b) else {
+        let Some(mut av) = input(func, entry, cfg, eh, nw, &iso, &out, b, arena) else {
             continue;
         };
         iters += 1;
@@ -3213,12 +3234,12 @@ pub fn run_deref(
             }
             for s in cfg.succ_iter(b) {
                 if inq.insert(s) {
-                    work.push_back(s);
+                    work.push(s);
                 }
             }
         }
     }
-    let stable = stable && work.is_empty();
+    let stable = stable && work_head == work.len();
     drop(_g_fxpt);
     if prof2 {
         if pliron_cfg::tracing_on() {
@@ -3238,7 +3259,7 @@ pub fn run_deref(
     let _g_apply = pliron_cfg::asite_guard!("lf::apply");
     let mut fwd: Vec<(Inst, Fwd)> = Vec::new();
     for &b in &rpo {
-        if let Some(mut av) = input(&out, b) {
+        if let Some(mut av) = input(func, entry, cfg, eh, nw, &iso, &out, b, arena) {
             transfer(
                 func,
                 ps,
@@ -3362,6 +3383,7 @@ pub fn run_deref(
         func.dfg.change_to_alias(r, v);
     }
     n + fwd_cnt
+    })
 }
 
 /// A location's state inside a block: a known value, or whatever it held on
@@ -3372,26 +3394,26 @@ enum St {
     In,
 }
 
-struct Pre<'a> {
+struct Pre<'a, 'b> {
     cfg: &'a ControlFlowGraph,
-    end: FxHashMap<Block, FxHashMap<Loc, St>>,
-    start: FxHashMap<(Block, Loc), Value>,
-    pending: Vec<(Block, Loc)>,
+    end: crate::arena::ArenaMap<'b, Block, crate::arena::ArenaMap<'b, Loc, St>>,
+    start: crate::arena::ArenaMap<'b, (Block, Loc), Value>,
+    pending: crate::arena::ArenaVec<'b, (Block, Loc)>,
     /// Compensating loads inserted at the end of a predecessor that lacked
     /// the location (partial-availability PRE): `(block, loc, pred)` → the
     /// inserted load's result, used as the edge arg instead of `end_val`.
-    inserted: FxHashMap<(Block, Loc, Block), Value>,
+    inserted: crate::arena::ArenaMap<'b, (Block, Loc, Block), Value>,
     /// `PLIRON_LOADPRE_CARRY`: block-transfer evaluations left for the
     /// region walks (`region_value`/`region_preserves`) this function;
     /// 0 disables them (rustlantis seed 74680 compiled past the fuzz
     /// timeout with unbounded climbs), and a memo keyed by (block, loc,
     /// seed) makes repeated walks over the same region free.
     budget: std::cell::Cell<usize>,
-    memo: std::cell::RefCell<FxHashMap<(Block, Loc, Value), Option<Value>>>,
+    memo: std::cell::RefCell<crate::arena::ArenaMap<'b, (Block, Loc, Value), Option<Value>>>,
     /// Merges where PRE of a loc already failed: `out` is fixed for the
     /// pass and the other inputs only tighten, so a retry from the next
     /// load of the same loc would redo the same climb for the same answer.
-    failed: FxHashSet<(Block, Loc, bool)>,
+    failed: crate::arena::ArenaSet<'b, (Block, Loc, bool)>,
 }
 
 /// Region-walk budget per function (block transfers).
@@ -3409,7 +3431,7 @@ fn pred_blocks(cfg: &ControlFlowGraph, b: Block) -> Vec<Block> {
 /// end state lacks `loc` — `ins[b]` comes from the `out` fixpoint while
 /// `pre.end` comes from the scan, and the two can disagree (MAX_ENTRIES
 /// cap, a back-edge pred not yet scanned).
-fn start_val(func: &mut Function, pre: &mut Pre, b: Block, loc: Loc) -> Option<Value> {
+fn start_val(func: &mut Function, pre: &mut Pre<'_, '_>, b: Block, loc: Loc) -> Option<Value> {
     if let Some(&v) = pre.start.get(&(b, loc)) {
         return Some(v);
     }
@@ -3426,7 +3448,7 @@ fn start_val(func: &mut Function, pre: &mut Pre, b: Block, loc: Loc) -> Option<V
     Some(v)
 }
 
-fn end_val(func: &mut Function, pre: &mut Pre, b: Block, loc: Loc) -> Option<Value> {
+fn end_val(func: &mut Function, pre: &mut Pre<'_, '_>, b: Block, loc: Loc) -> Option<Value> {
     match pre.end.get(&b)?.get(&loc) {
         Some(&St::Local(v)) => Some(v),
         Some(St::In) => start_val(func, pre, b, loc),
@@ -3435,7 +3457,7 @@ fn end_val(func: &mut Function, pre: &mut Pre, b: Block, loc: Loc) -> Option<Val
 }
 
 fn kill_st(
-    st: &mut FxHashMap<Loc, St>,
+    st: &mut crate::arena::ArenaMap<'_, Loc, St>,
     r: Root,
     o: i64,
     ty: Type,
@@ -3539,7 +3561,7 @@ fn region_preserves(
     func: &Function,
     cfg: &ControlFlowGraph,
     reach: &FxHashSet<Block>,
-    pre: &Pre,
+    pre: &Pre<'_, '_>,
     top: Block,
     from: Block,
     incl_from: bool,
@@ -3598,7 +3620,7 @@ fn region_value(
     func: &Function,
     cfg: &ControlFlowGraph,
     reach: &FxHashSet<Block>,
-    pre: &Pre,
+    pre: &Pre<'_, '_>,
     top: Block,
     p: Block,
     loc: Loc,
@@ -3733,9 +3755,9 @@ fn edge_pre(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     dom: &mut Option<DominatorTree>,
-    out: &FxHashMap<Block, FxHashSet<Loc>>,
+    out: &crate::arena::ArenaMap<'_, Block, crate::arena::ArenaSet<'_, Loc>>,
     reach: &FxHashSet<Block>,
-    pre: &mut Pre,
+    pre: &mut Pre<'_, '_>,
     b: Block,
     i: Inst,
     loc: Loc,
@@ -3761,9 +3783,9 @@ fn edge_pre_inner(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     dom: &mut Option<DominatorTree>,
-    out: &FxHashMap<Block, FxHashSet<Loc>>,
+    out: &crate::arena::ArenaMap<'_, Block, crate::arena::ArenaSet<'_, Loc>>,
     reach: &FxHashSet<Block>,
-    pre: &mut Pre,
+    pre: &mut Pre<'_, '_>,
     b: Block,
     i: Inst,
     loc: Loc,
@@ -4128,7 +4150,7 @@ fn peel_const(func: &Function, v: Value) -> (Value, i64) {
 /// promotion for loop-carried fields): a location available from every
 /// predecessor, even as different values, becomes a block param. The key
 /// sets follow `transfer` exactly, so every needed end value exists.
-fn pre(
+fn pre<'a>(
     func: &mut Function,
     ps: &VMap<Value>,
     na: &FxHashSet<Value>,
@@ -4141,6 +4163,7 @@ fn pre(
     bnd: &VMap<u64>,
     pm: &VMap<(Root, i64)>,
     deref: &FxHashMap<Value, (u64, bool)>,
+    arena: crate::arena::BumpRef<'a>,
 ) -> usize {
     let nw: &FxHashMap<FuncRef, bool> = &FxHashMap::default();
     let nocap: &FxHashMap<(Inst, u32), u64> = &FxHashMap::default();
@@ -4148,15 +4171,23 @@ fn pre(
     let eh = false;
     let has_stops = na.len() > na0.len();
     let reach: FxHashSet<Block> = rpo.iter().copied().collect();
-    let mut out: FxHashMap<Block, FxHashSet<Loc>> = FxHashMap::default();
-    let input = |out: &FxHashMap<Block, FxHashSet<Loc>>, b: Block| -> Option<FxHashSet<Loc>> {
+    let mut out: crate::arena::ArenaMap<'_, Block, crate::arena::ArenaSet<'_, Loc>> =
+        crate::arena::map_in(arena);
+    fn input_set<'a>(
+        entry: Block,
+        cfg: &ControlFlowGraph,
+        reach: &FxHashSet<Block>,
+        out: &crate::arena::ArenaMap<'a, Block, crate::arena::ArenaSet<'a, Loc>>,
+        b: Block,
+        arena: crate::arena::BumpRef<'a>,
+    ) -> Option<crate::arena::ArenaSet<'a, Loc>> {
         if b == entry || cfg.pred_iter(b).any(|p| !reach.contains(&p.block)) {
-            return Some(FxHashSet::default());
+            return Some(crate::arena::set_in(arena));
         }
         // Seed from the smallest pred set: the intersection can't
         // outgrow it, so a 16k-pred merge pays O(min) per pred instead
         // of O(first-set × preds).
-        let mut min: Option<&FxHashSet<Loc>> = None;
+        let mut min: Option<&crate::arena::ArenaSet<'a, Loc>> = None;
         for p in cfg.pred_iter(b) {
             if let Some(o) = out.get(&p.block)
                 && min.is_none_or(|m| o.len() < m.len())
@@ -4177,26 +4208,35 @@ fn pre(
             }
         }
         Some(acc)
-    };
+    }
     // Same worklist shape as the forwarding fixpoint above: the key-set
     // meet only shrinks, so re-transferring is needed only when an
     // input changed. Per-block change cap mirrors `MAX_ITERS` rounds.
-    let mut work: VecDeque<Block> = rpo.iter().copied().collect();
-    let mut inq: FxHashSet<Block> = work.iter().copied().collect();
-    let mut nch: FxHashMap<Block, u32> = FxHashMap::default();
+    let mut work: crate::arena::ArenaVec<'_, Block> =
+        crate::arena::vec_with_capacity_in(rpo.len(), arena);
+    work.extend_from_slice(rpo);
+    let mut inq: crate::arena::ArenaSet<'_, Block> =
+        crate::arena::set_with_capacity_in(rpo.len(), arena);
+    for &b in rpo {
+        inq.insert(b);
+    }
+    let mut nch: crate::arena::ArenaMap<'_, Block, u32> = crate::arena::map_in(arena);
     let mut stable = true;
     // One root-walk memo for this whole fixpoint + the apply scan —
     // `ps`/`na`/`na0`/`bnd`/`pm` are fixed for the phase.
     let nm = NrMemo::default();
-    while let Some(b) = work.pop_front() {
+    let mut work_head = 0usize;
+    while work_head < work.len() {
+        let b = work[work_head];
+        work_head += 1;
         inq.remove(&b);
-        let Some(keys) = input(&out, b) else {
+        let Some(keys) = input_set(entry, cfg, &reach, &out, b, arena) else {
             continue;
         };
-        let mut av: Avail = keys
-            .into_iter()
-            .map(|k| (k, Value::reserved_value()))
-            .collect();
+        let mut av: Avail<'_> = crate::arena::map_with_capacity_in(keys.len(), arena);
+        for k in keys {
+            av.insert(k, Value::reserved_value());
+        }
         transfer(
             func,
             ps,
@@ -4227,7 +4267,10 @@ fn pre(
             &nm,
             None,
         );
-        let ks: FxHashSet<Loc> = av.into_keys().collect();
+        let mut ks = crate::arena::set_with_capacity_in(av.len(), arena);
+        for k in av.into_keys() {
+            ks.insert(k);
+        }
         if out.get(&b) != Some(&ks) {
             out.insert(b, ks);
             let c = nch.entry(b).or_default();
@@ -4238,27 +4281,28 @@ fn pre(
             }
             for s in cfg.succ_iter(b) {
                 if inq.insert(s) {
-                    work.push_back(s);
+                    work.push(s);
                 }
             }
         }
     }
-    if !(stable && work.is_empty()) {
+    if !(stable && work_head == work.len()) {
         return 0;
     }
-    let ins: FxHashMap<Block, FxHashSet<Loc>> = rpo
-        .iter()
-        .map(|&b| (b, input(&out, b).unwrap_or_default()))
-        .collect();
+    let mut ins: crate::arena::ArenaMap<'_, Block, crate::arena::ArenaSet<'_, Loc>> =
+        crate::arena::map_with_capacity_in(rpo.len(), arena);
+    for &b in rpo {
+        ins.insert(b, input_set(entry, cfg, &reach, &out, b, arena).unwrap_or_else(|| crate::arena::set_in(arena)));
+    }
     let mut pre = Pre {
         cfg,
-        end: FxHashMap::default(),
-        start: FxHashMap::default(),
-        pending: Vec::new(),
-        inserted: FxHashMap::default(),
+        end: crate::arena::map_in(arena),
+        start: crate::arena::map_in(arena),
+        pending: crate::arena::vec_in(arena),
+        inserted: crate::arena::map_in(arena),
         budget: std::cell::Cell::new(CARRY_BUDGET),
-        memo: std::cell::RefCell::new(FxHashMap::default()),
-        failed: FxHashSet::default(),
+        memo: std::cell::RefCell::new(crate::arena::map_in(arena)),
+        failed: crate::arena::set_in(arena),
     };
     let mut dom: Option<DominatorTree> = None;
     let mut fwd: Vec<(Inst, Value)> = Vec::new();
@@ -4271,7 +4315,8 @@ fn pre(
     // `out` fixpoint had dropped the reload at `MAX_ENTRIES`, so PRE
     // went upward through block27).
     let carry = |f: &Function, x: Block, loc: Loc, seed: Value| -> Option<Value> {
-        let mut av: Avail = std::iter::once((loc, seed)).collect();
+        let mut av: Avail<'_> = crate::arena::map_with_capacity_in(1, arena);
+        av.insert(loc, seed);
         transfer(
             f,
             ps,
@@ -4300,7 +4345,8 @@ fn pre(
         av.get(&loc).copied()
     };
     let preserves = |f: &Function, x: Block, loc: Loc| -> bool {
-        let mut av: Avail = std::iter::once((loc, Value::reserved_value())).collect();
+        let mut av: Avail<'_> = crate::arena::map_with_capacity_in(1, arena);
+        av.insert(loc, Value::reserved_value());
         transfer(
             f,
             ps,
@@ -4331,7 +4377,11 @@ fn pre(
     // `nm` covers the apply scan too — `func` mutates only through
     // `edge_pre`'s add-only inserts and the `fwd` rewrites below.
     for &b in rpo {
-        let mut st: FxHashMap<Loc, St> = ins[&b].iter().map(|&l| (l, St::In)).collect();
+        let mut st: crate::arena::ArenaMap<'_, Loc, St> =
+            crate::arena::map_with_capacity_in(ins[&b].len(), arena);
+        for &l in &ins[&b] {
+            st.insert(l, St::In);
+        }
         // May-write footprints since block start plus a cleared-state flag,
         // so a load miss can tell "never tracked — it still reads
         // block-start memory" from "clobbered on the way" (edge PRE would

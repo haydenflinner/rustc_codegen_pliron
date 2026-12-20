@@ -2642,6 +2642,7 @@ pub(crate) fn round<'a>(
     domtree: &DominatorTree,
     mut evict: Option<&mut FxHashSet<Block>>,
 ) -> usize {
+    crate::arena::with_tls_scope(|arena| {
     // Both whole-function indexes are consulted only once a candidate
     // edge actually threads — lazy so a no-work round is a linear scan.
     let mut users_l: Option<Users> = None;
@@ -2661,28 +2662,29 @@ pub(crate) fn round<'a>(
         ValueDef::Param(b, _) => Some(b),
         _ => None,
     };
-    let mut edits: Vec<Edit> = Vec::new();
-    let mut touched: FxHashSet<Inst> = FxHashSet::default();
+    let mut edits: crate::arena::ArenaVec<'_, Edit> = crate::arena::vec_in(arena);
+    let mut touched: crate::arena::ArenaSet<'_, Inst> = crate::arena::set_in(arena);
     // Blocks taking part in any edit, and blocks no later edit may touch.
-    let mut seen: FxHashSet<Block> = FxHashSet::default();
-    let mut locked: FxHashSet<Block> = FxHashSet::default();
+    let mut seen: crate::arena::ArenaSet<'_, Block> = crate::arena::set_in(arena);
+    let mut locked: crate::arena::ArenaSet<'_, Block> = crate::arena::set_in(arena);
     // `region(b, s)` and `facts_at(pblock)` are stable for the whole edit-
     // collection phase (the cfg is immutable until edits apply below), but
     // were being recomputed per predecessor edge — a merge block has only
     // two `s` candidates yet one walk per pred. Memoize per round.
-    let mut regions: FxHashMap<(Block, Block), Option<Vec<Block>>> = FxHashMap::default();
+    let mut regions: crate::arena::ArenaMap<'_, (Block, Block), Option<Vec<Block>>> =
+        crate::arena::map_in(arena);
     let mut reg_stamp: SecondaryMap<Block, u32> = SecondaryMap::new();
     let mut reg_gen: u32 = 0;
     let mut reg_work: Vec<Block> = Vec::new();
-    let mut fact_memo: FxHashMap<Block, Vec<Cmp>> = FxHashMap::default();
+    let mut fact_memo: crate::arena::ArenaMap<'_, Block, Vec<Cmp>> = crate::arena::map_in(arena);
     // Per-edge scratch, cleared and reused across (pred, dest) pairs —
     // these used to be five fresh HashMap allocations per edge.
-    let mut args: Vec<BlockArg> = Vec::new();
+    let mut args: crate::arena::ArenaVec<'_, BlockArg> = crate::arena::vec_in(arena);
     let mut env: FxHashMap<Value, u64> = FxHashMap::default();
     let mut argv: FxHashMap<Value, Value> = FxHashMap::default();
-    let mut pn: FxHashSet<Value> = FxHashSet::default();
+    let mut pn: crate::arena::ArenaSet<'_, Value> = crate::arena::set_in(arena);
     let mut kenv: KBits = FxHashMap::default();
-    let mut prange: FxHashMap<Value, (u64, u64)> = FxHashMap::default();
+    let mut prange: crate::arena::ArenaMap<'_, Value, (u64, u64)> = crate::arena::map_in(arena);
     // `NonNull::is_m` memo — valid for the whole collection phase since
     // `func` is only rewritten once `edits` apply below. RefCell so the
     // `&dyn Fn` `nz` closure can share it.
@@ -3085,7 +3087,7 @@ pub(crate) fn round<'a>(
         .max()
         .map_or(0, |m| (m >> 6) + 1);
     let mut reach_work: Vec<Block> = Vec::new();
-    let mut memo: FxHashMap<Block, Vec<u64>> = FxHashMap::default();
+    let mut memo: crate::arena::ArenaMap<'_, Block, Vec<u64>> = crate::arena::map_in(arena);
     let mut post_safe = |func: &Function, v: Value, u: Inst| -> bool {
         let pp = match func.dfg.value_def(v) {
             ValueDef::Result(di, _) => ProgramPoint::Inst(di),
@@ -3114,12 +3116,15 @@ pub(crate) fn round<'a>(
         let w = idx >> 6;
         w >= r.len() || (r[w] & (1u64 << (idx & 63))) == 0
     };
-    let mut benvs: FxHashMap<Block, FxHashMap<Value, u64>> = FxHashMap::default();
-    let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
+    let mut benvs: crate::arena::ArenaMap<'_, Block, FxHashMap<Value, u64>> =
+        crate::arena::map_in(arena);
+    let mut kept: crate::arena::ArenaVec<'_, Edit> =
+        crate::arena::vec_with_capacity_in(edits.len(), arena);
     'edits: for mut e in edits {
         // `V` leaves carried onto the retargeted edge itself.
         let mut bad = {
-            let mut stack: Vec<&Arg> = e.args.iter().collect();
+            let mut stack: crate::arena::ArenaVec<'_, &Arg> = crate::arena::vec_in(arena);
+            stack.extend(e.args.iter());
             let mut bad = false;
             while let Some(a) = stack.pop() {
                 match a {
@@ -3255,6 +3260,7 @@ pub(crate) fn round<'a>(
             .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[e.di] = bc;
     }
     n
+    })
 }
 
 /// Splice `jump`-only successors that have no other predecessor into their

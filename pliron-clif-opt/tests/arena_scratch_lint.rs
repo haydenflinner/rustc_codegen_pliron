@@ -14,10 +14,12 @@ use std::path::Path;
 /// must use `crate::arena::{vec_in, map_in, set_in}` for local scratch.
 const CONVERTED_FNS: &[(&str, &str)] = &[
     ("src/slotmerge.rs", "fn propagate<"),
-    ("src/slotmerge.rs", "fn mark_flow("),
-    ("src/slotmerge.rs", "fn use_flow("),
+    ("src/slotmerge.rs", "fn mark_flow<"),
+    ("src/slotmerge.rs", "fn use_flow<"),
     ("src/slotmerge.rs", "fn succ_masks<"),
     ("src/slotmerge.rs", "fn stale_markers("),
+    ("src/proots.rs", "pub fn paramize<"),
+    ("src/clifpeep.rs", "pub fn webmerge_ctx("),
 ];
 
 const BANNED_CALLS: &[&str] = &[

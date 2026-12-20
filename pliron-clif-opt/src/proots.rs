@@ -852,15 +852,16 @@ pub mod tag {
 /// trivially equals itself). `kmap`/`vmap` are the O(1) lookup forms
 /// of `slots`/`ps` — the linear scans with deep `Key` equality this
 /// replaces were the pass's dominant cost on param-heavy blocks.
-pub fn paramize<'k>(
+pub fn paramize<'a, 'k>(
     k: &Key,
     nslots: usize,
     slotk: &dyn Fn(usize) -> &'k Key,
     ps: &[Value],
     skip: usize,
-    hmap: &FxHashMap<u64, u32>,
-    vmap: &FxHashMap<Value, u32>,
+    hmap: &crate::arena::ArenaMap<'a, u64, u32>,
+    vmap: &crate::arena::ArenaMap<'a, Value, u32>,
     hmemo: &mut KHash,
+    arena: crate::arena::BumpRef<'a>,
 ) -> Key {
     // A subtree equal to a sibling slot's whole key is that slot's
     // incoming value — `P(i)`. `hmap` is keyed on *hashes* because a
@@ -872,7 +873,7 @@ pub fn paramize<'k>(
     // before rewriting.
     // `slotk` materializes sibling keys lazily — a hit is the only
     // point they're needed.
-    let mut memo = FxHashMap::default();
+    let mut memo = crate::arena::map_in(arena);
     paramize_r(k, nslots, slotk, ps, skip, hmap, vmap, hmemo, &mut memo)
         .unwrap_or_else(|| k.clone())
 }
@@ -889,16 +890,16 @@ pub fn paramize<'k>(
 /// memoized answer is structurally the one the walk would have rebuilt;
 /// every node stays alive through `k`/`slotk` for the call, so no
 /// address is recycled while the memo lives.
-fn paramize_r<'k>(
+fn paramize_r<'a, 'k>(
     k: &Key,
     nslots: usize,
     slotk: &dyn Fn(usize) -> &'k Key,
     ps: &[Value],
     skip: usize,
-    hmap: &FxHashMap<u64, u32>,
-    vmap: &FxHashMap<Value, u32>,
+    hmap: &crate::arena::ArenaMap<'a, u64, u32>,
+    vmap: &crate::arena::ArenaMap<'a, Value, u32>,
     hmemo: &mut KHash,
-    memo: &mut FxHashMap<*const Key, Option<Key>>,
+    memo: &mut crate::arena::ArenaMap<'a, *const Key, Option<Key>>,
 ) -> Option<Key> {
     let inner = matches!(k, Key::A(..) | Key::N(..));
     if inner && let Some(r) = memo.get(&(k as *const Key)) {
@@ -911,16 +912,16 @@ fn paramize_r<'k>(
     r
 }
 
-fn paramize_node<'k>(
+fn paramize_node<'a, 'k>(
     k: &Key,
     nslots: usize,
     slotk: &dyn Fn(usize) -> &'k Key,
     ps: &[Value],
     skip: usize,
-    hmap: &FxHashMap<u64, u32>,
-    vmap: &FxHashMap<Value, u32>,
+    hmap: &crate::arena::ArenaMap<'a, u64, u32>,
+    vmap: &crate::arena::ArenaMap<'a, Value, u32>,
     hmemo: &mut KHash,
-    memo: &mut FxHashMap<*const Key, Option<Key>>,
+    memo: &mut crate::arena::ArenaMap<'a, *const Key, Option<Key>>,
 ) -> Option<Key> {
     if let Some(&i) = hmap.get(&khash_m(k, hmemo)) {
         let mut i = i as usize;
@@ -1325,8 +1326,8 @@ pub fn key_sub_h(
 /// `p_j = g(p_i)`): revisiting an in-progress slot fails the resolve.
 pub fn resolve_p(
     k: &Key,
-    resolve: &mut dyn FnMut(u32, &mut Vec<u32>) -> Option<Key>,
-    stack: &mut Vec<u32>,
+    resolve: &mut dyn FnMut(u32, &mut crate::arena::ArenaVec<'_, u32>) -> Option<Key>,
+    stack: &mut crate::arena::ArenaVec<'_, u32>,
 ) -> Option<Key> {
     Some(match k {
         Key::P(i) | Key::Q(i) => {
@@ -1733,12 +1734,14 @@ mod tests {
         let mut hmemo = KHash::default();
         let slot1 = Key::K(types::I64, 3);
         let slots = [leaf.clone(), slot1];
-        let mut hmap = FxHashMap::default();
-        hmap.insert(khash_m(&leaf, &mut hmemo), 0u32);
-        let vmap = FxHashMap::default();
-        let ps = [Value::from_u32(100), Value::from_u32(101)];
-        let slotk = |i: usize| -> &Key { &slots[i] };
-        let r = paramize(&k, 2, &slotk, &ps, 1, &hmap, &vmap, &mut hmemo);
+        let r = crate::arena::with_tls_scope(|arena| {
+            let mut hmap = crate::arena::map_in(arena);
+            hmap.insert(khash_m(&leaf, &mut hmemo), 0u32);
+            let vmap = crate::arena::map_in(arena);
+            let ps = [Value::from_u32(100), Value::from_u32(101)];
+            let slotk = |i: usize| -> &Key { &slots[i] };
+            paramize(&k, 2, &slotk, &ps, 1, &hmap, &vmap, &mut hmemo, arena)
+        });
         let mut d = &r;
         let mut depth = 0;
         while let Key::N(Opcode::Iadd, _, args, _) = d {

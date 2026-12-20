@@ -30,7 +30,7 @@ use cranelift_codegen::ir::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap};
 
 /// Is `v` an `iconst` of literal zero? `coldargs` disguises its cold-arg
 /// rebinds as `umulhi x, 0` — a provable 0 whose result doesn't observe
@@ -67,7 +67,7 @@ fn propagate<'a>(
     map: &mut SecondaryMap<Value, Vec<StackSlot>>,
     mut wl: crate::arena::ArenaVec<'a, Inst>,
     mut inq: crate::arena::ArenaSet<'a, Inst>,
-    contains: Option<&Vec<FxHashSet<StackSlot>>>,
+    contains: Option<&[FxHashSet<StackSlot>]>,
     skip_loads: bool,
     ptr_bits: u32,
     arena: crate::arena::BumpRef<'a>,
@@ -593,7 +593,7 @@ fn copy_groups(
     users: &SecondaryMap<Value, Vec<Inst>>,
     derived: &SecondaryMap<Value, Vec<StackSlot>>,
     iv: &[(u32, u32)],
-    segs: &[Option<Vec<(u32, u32)>>],
+    segs: &[Option<crate::arena::ArenaVec<'_, (u32, u32)>>],
     escaped: &[bool],
     esc_seen: &[bool],
 ) -> FxHashMap<StackSlot, (StackSlot, (u32, u32), Vec<(Inst, Inst)>)> {
@@ -684,8 +684,14 @@ fn copy_groups(
             if !clean {
                 continue;
             }
-            let ls = segs[s.index()].clone().unwrap_or_else(|| vec![iv[s.index()]]);
-            let ld = segs[d.index()].clone().unwrap_or_else(|| vec![iv[d.index()]]);
+            let ls: Vec<(u32, u32)> = segs[s.index()]
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![iv[s.index()]]);
+            let ld: Vec<(u32, u32)> = segs[d.index()]
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![iv[d.index()]]);
             if !seg_isect(&ls, &ld).iter().all(|&(a, z)| lo <= a && z <= hi) {
                 continue;
             }
@@ -742,8 +748,14 @@ fn copy_groups(
                 continue;
             }
             let p = ipos[i];
-            let ls = segs[s.index()].clone().unwrap_or_else(|| vec![iv[s.index()]]);
-            let ld = segs[d.index()].clone().unwrap_or_else(|| vec![iv[d.index()]]);
+            let ls: Vec<(u32, u32)> = segs[s.index()]
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![iv[s.index()]]);
+            let ld: Vec<(u32, u32)> = segs[d.index()]
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![iv[d.index()]]);
             if !seg_isect(&ls, &ld).iter().all(|&(a, z)| p <= a && z <= p) {
                 continue;
             }
@@ -808,7 +820,7 @@ fn seg_isect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
 /// dropped when the block also uses the slot (a new life may start after
 /// the true marker).
 #[allow(clippy::too_many_arguments)]
-fn mark_flow(
+fn mark_flow<'a>(
     func: &Function,
     order: &[Block],
     bfirst: &SecondaryMap<Block, u32>,
@@ -818,9 +830,10 @@ fn mark_flow(
     edge_kills: &[(StackSlot, Inst, u32)],
     marked: &[bool],
     esc_seen: &[bool],
-    uses: &[Vec<u32>],
+    uses: &[crate::arena::ArenaVec<'a, u32>],
     iv: &mut [(u32, u32)],
-    segs: &mut [Option<Vec<(u32, u32)>>],
+    segs: &mut [Option<crate::arena::ArenaVec<'a, (u32, u32)>>],
+    out_arena: crate::arena::BumpRef<'a>,
 ) {
     crate::arena::with_tls_scope(|arena| {
     let nslots = marked.len();
@@ -1011,7 +1024,8 @@ fn mark_flow(
         }
     }
     for (t, &s) in tracked.iter().enumerate() {
-        let sg: Vec<(u32, u32)> = out[t].iter().copied().collect();
+        let mut sg = crate::arena::vec_with_capacity_in(out[t].len(), out_arena);
+        sg.extend_from_slice(&out[t]);
         if let (Some(f), Some(l)) = (sg.first(), sg.last()) {
             iv[s] = (f.0, l.1);
         }
@@ -1060,22 +1074,23 @@ fn mark_flow(
 /// round every loop it sat in — regex-syntax `NestLimiter::check`'s
 /// 128-byte `ast::Error` across the whole inlined visitor loop.
 #[allow(clippy::too_many_arguments)]
-fn use_flow(
+fn use_flow<'a>(
     func: &Function,
     order: &[Block],
     bfirst: &SecondaryMap<Block, u32>,
     blast: &SecondaryMap<Block, u32>,
     ipos: &SecondaryMap<Inst, u32>,
     derived: &SecondaryMap<Value, Vec<StackSlot>>,
-    uses: &[Vec<u32>],
-    reads: &[Vec<Inst>],
-    writes: &[Vec<Inst>],
+    uses: &[crate::arena::ArenaVec<'a, u32>],
+    reads: &[crate::arena::ArenaVec<'a, Inst>],
+    writes: &[crate::arena::ArenaVec<'a, Inst>],
     escaped: &[bool],
     kills: &[(StackSlot, Block, u32, bool)],
     edge_kills: &[(StackSlot, Inst, u32)],
     starts: &[(StackSlot, Block, u32, u8)],
     iv: &mut [(u32, u32)],
-    segs: &mut [Option<Vec<(u32, u32)>>],
+    segs: &mut [Option<crate::arena::ArenaVec<'a, (u32, u32)>>],
+    out_arena: crate::arena::BumpRef<'a>,
 ) {
     crate::arena::with_tls_scope(|arena| {
     let mut tracked = crate::arena::vec_in(arena);
@@ -1375,7 +1390,8 @@ fn use_flow(
         }
     }
     for (t, &s) in tracked.iter().enumerate() {
-        let sg: Vec<(u32, u32)> = out[t].iter().copied().collect();
+        let mut sg = crate::arena::vec_with_capacity_in(out[t].len(), out_arena);
+        sg.extend_from_slice(&out[t]);
         if let (Some(f), Some(l)) = (sg.first(), sg.last()) {
             iv[s] = (f.0, l.1);
             segs[s] = Some(sg);
@@ -1450,8 +1466,8 @@ fn succ_masks<'a>(
 fn slide_kills(
     func: &Function,
     ipos: &SecondaryMap<Inst, u32>,
-    reads: &[Vec<Inst>],
-    writes: &[Vec<Inst>],
+    reads: &[crate::arena::ArenaVec<'_, Inst>],
+    writes: &[crate::arena::ArenaVec<'_, Inst>],
     starts: &[(StackSlot, Block, u32, u8)],
     kills: &mut [(StackSlot, Block, u32, bool)],
 ) {
@@ -1509,9 +1525,9 @@ fn stale_markers(
     order: &[Block],
     bfirst: &SecondaryMap<Block, u32>,
     ipos: &SecondaryMap<Inst, u32>,
-    uses: &[Vec<u32>],
-    reads: &[Vec<Inst>],
-    writes: &[Vec<Inst>],
+    uses: &[crate::arena::ArenaVec<'_, u32>],
+    reads: &[crate::arena::ArenaVec<'_, Inst>],
+    writes: &[crate::arena::ArenaVec<'_, Inst>],
     kills: &[(StackSlot, Block, u32, bool)],
     edge_kills: &[(StackSlot, Inst, u32)],
     starts: &[(StackSlot, Block, u32, u8)],
@@ -1874,6 +1890,7 @@ fn run_impl(
     target: &crate::target::Target,
     giant: bool,
 ) -> usize {
+    crate::arena::with_tls_scope(|arena| {
     let wide = nocap_by_callee(func, nocap);
     let nocap = wide.as_ref().unwrap_or(nocap);
     // A resume reached through a `try_call` (a callee's, inlined at a call
@@ -1924,8 +1941,9 @@ fn run_impl(
             }
         }
     }
-    let mut order: Vec<Block> = Vec::with_capacity(func.layout.blocks().count());
-    crate::arena::with_tls_scope(|arena| {
+    let mut order: crate::arena::ArenaVec<'_, Block> =
+        crate::arena::vec_with_capacity_in(func.layout.blocks().count(), arena);
+    {
         let mut seen = crate::arena::set_in(arena);
         if let Some(entry) = func.layout.entry_block() {
             seen.insert(entry);
@@ -1950,7 +1968,7 @@ fn run_impl(
                 order.push(b);
             }
         }
-    });
+    }
     let mut bpos = SecondaryMap::<Block, u32>::new();
     let mut bfirst = SecondaryMap::<Block, u32>::new();
     let mut blast = SecondaryMap::<Block, u32>::new();
@@ -2047,26 +2065,36 @@ fn run_impl(
     // Per-slot use positions and live interval [lo, hi] (`u32::MAX` hi is
     // normalized to `last` afterwards).
     let nslots = func.sized_stack_slots.len();
-    let mut iv: Vec<(u32, u32)> = vec![(u32::MAX, 0); nslots];
-    let mut uses: Vec<Vec<u32>> = vec![Vec::new(); nslots];
+    let mut iv: crate::arena::ArenaVec<'_, (u32, u32)> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    iv.resize(nslots, (u32::MAX, 0));
+    let mut uses: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, u32>> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    uses.resize_with(nslots, || crate::arena::vec_in(arena));
     // Per-slot byte accesses. `reads` can observe stored bytes; `writes`
     // definitely store them. A backward-edge span must stretch the
     // interval of a slot whose bytes can be live across trips — reads in
     // the span not dominated by an in-span write — but a slot every
     // in-span read of which is dominated by an in-span write is
     // re-initialized each trip, so its plain use window already suffices.
-    let mut reads: Vec<Vec<Inst>> = vec![Vec::new(); nslots];
-    let mut writes: Vec<Vec<Inst>> = vec![Vec::new(); nslots];
+    let mut reads: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, Inst>> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    reads.resize_with(nslots, || crate::arena::vec_in(arena));
+    let mut writes: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, Inst>> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    writes.resize_with(nslots, || crate::arena::vec_in(arena));
     // Any slot that may be written by any store, call, atomic, or side-effect
     // (including multi-slot pointer stores that `writes[s]` skips). A non-escaping
     // slot with `!maybe_written[s]` has zero writes anywhere in the function, so
     // any remaining loads read uninitialized enum-padding bytes (e.g. after
     // `loadfwd`+`dse` eliminated the payload stores) and cannot contradict a
     // lifetime marker.
-    let mut maybe_written: Vec<bool> = vec![false; nslots];
+    let mut maybe_written: crate::arena::ArenaVec<'_, bool> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    maybe_written.resize(nslots, false);
     let dbg = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::slotmerge", tracing::Level::DEBUG);
-    let mut esc: Vec<(StackSlot, Inst)> = Vec::new();
+    let mut esc: crate::arena::ArenaVec<'_, (StackSlot, Inst)> = crate::arena::vec_in(arena);
     // `llvm.lifetime.{start,end}` markers (MIR StorageLive/Dead) pin
     // validity windows in LLVM's model: a pointer into dead storage can't
     // be validly dereferenced, so escapes couldn't extend a marked slot's
@@ -2082,10 +2110,15 @@ fn run_impl(
     // resolves — one lost end marker leaves the window unbounded, which
     // is worse than no marker at all (the escape exemption would clip a
     // live range the source semantics extended to function end).
-    let in_layout: FxHashSet<Block> = order.iter().copied().collect();
-    let mut marked = vec![false; nslots];
-    let mut mark_lost = vec![false; nslots];
-    let mut marker_pos: Vec<Option<u32>> = Vec::new();
+    let mut in_layout = crate::arena::set_with_capacity_in(order.len(), arena);
+    for &b in &order {
+        in_layout.insert(b);
+    }
+    let mut marked = crate::arena::vec_with_capacity_in(nslots, arena);
+    marked.resize(nslots, false);
+    let mut mark_lost = crate::arena::vec_with_capacity_in(nslots, arena);
+    mark_lost.resize(nslots, false);
+    let mut marker_pos: crate::arena::ArenaVec<'_, Option<u32>> = crate::arena::vec_in(arena);
     let convex_mark = giant;
     let mark_on = convex_mark || crate::env_is("PLIRON_SLOTMERGE_MARK", "1");
     // `PLIRON_SM_MARKFLOW=1` (with MARK): only end markers count, as kills
@@ -2094,18 +2127,25 @@ fn run_impl(
     let markflow = !giant
         && crate::env_is("PLIRON_SLOTMERGE_MARK", "1")
         && pliron_cfg::env_is("PLIRON_SM_MARKFLOW", "1");
-    let mut kills: Vec<(StackSlot, Block, u32, bool)> = Vec::new();
+    let mut kills: crate::arena::ArenaVec<'_, (StackSlot, Block, u32, bool)> =
+        crate::arena::vec_in(arena);
     // Per-slot resolved singleton marker sites for giant convex-marked validation.
-    let mut start_sites: Vec<Vec<(Block, u32)>> = if convex_mark {
-        vec![Vec::new(); nslots]
-    } else {
-        Vec::new()
-    };
-    let mut end_sites: Vec<Vec<(Block, u32, bool)>> = if convex_mark {
-        vec![Vec::new(); nslots]
-    } else {
-        Vec::new()
-    };
+    let mut start_sites: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (Block, u32)>> =
+        if convex_mark {
+            let mut v = crate::arena::vec_with_capacity_in(nslots, arena);
+            v.resize_with(nslots, || crate::arena::vec_in(arena));
+            v
+        } else {
+            crate::arena::vec_in(arena)
+        };
+    let mut end_sites: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (Block, u32, bool)>> =
+        if convex_mark {
+            let mut v = crate::arena::vec_with_capacity_in(nslots, arena);
+            v.resize_with(nslots, || crate::arena::vec_in(arena));
+            v
+        } else {
+            crate::arena::vec_in(arena)
+        };
     if mark_on {
         let (mut single, mut multi, mut none, mut lost) = (0u32, 0u32, 0u32, 0u32);
         let mut lost_start = 0u32;
@@ -2227,16 +2267,21 @@ fn run_impl(
     // pointer's identity — interval disjointness can't rule that out.
     // `esc_seen` records escapes on marked slots too: markers widen a
     // marked-escaped slot's interval to its declared window below.
-    let mut escaped = vec![false; nslots];
+    let mut escaped = crate::arena::vec_with_capacity_in(nslots, arena);
+    escaped.resize(nslots, false);
     // Slots whose address outlives the frame (tail calls, stack
     // switches): escaped whatever their markers say.
-    let mut hard_esc: Vec<StackSlot> = Vec::new();
-    let mut esc_seen = vec![false; nslots];
-    let mut esc_insts: Vec<Vec<Inst>> = if convex_mark {
-        vec![Vec::new(); nslots]
-    } else {
-        Vec::new()
-    };
+    let mut hard_esc: crate::arena::ArenaVec<'_, StackSlot> = crate::arena::vec_in(arena);
+    let mut esc_seen = crate::arena::vec_with_capacity_in(nslots, arena);
+    esc_seen.resize(nslots, false);
+    let mut esc_insts: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, Inst>> =
+        if convex_mark {
+            let mut v = crate::arena::vec_with_capacity_in(nslots, arena);
+            v.resize_with(nslots, || crate::arena::vec_in(arena));
+            v
+        } else {
+            crate::arena::vec_in(arena)
+        };
     macro_rules! escape {
         ($s:expr, $i:expr) => {{
             esc_seen[$s.index()] = true;
@@ -2268,16 +2313,17 @@ fn run_impl(
     // A reload through the container can expose the pointer at any point
     // in the container's live range, so the stored slot's interval must
     // contain the container's — still bounded when the container is.
-    let mut edges: FxHashSet<(StackSlot, StackSlot)> = FxHashSet::default();
+    let mut edges: crate::arena::ArenaSet<'_, (StackSlot, StackSlot)> = crate::arena::set_in(arena);
     // (src, dst): src's byte image was copied into dst — a `memcpy`/
     // `memmove` libcall or an aggregate load/store move — so pointers
     // contained in src are now contained in dst as well.
-    let mut cpy: FxHashSet<(StackSlot, StackSlot)> = FxHashSet::default();
+    let mut cpy: crate::arena::ArenaSet<'_, (StackSlot, StackSlot)> = crate::arena::set_in(arena);
     // contains[d] = slots a pointer reloaded out of d's bytes may name:
     // every slot whose pointer was stored into d (d itself only via an
     // actual self-store), and the closure through byte-copies.
-    let mut contains: Vec<FxHashSet<StackSlot>> =
-        (0..nslots).map(|_| FxHashSet::default()).collect();
+    let mut contains: crate::arena::ArenaVec<'_, FxHashSet<StackSlot>> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    contains.resize_with(nslots, FxHashSet::default);
 
     // The prepass edges are built from `derived`, and `derived` gains
     // entries once load results resolve through `contains` — a reloaded
@@ -2285,13 +2331,14 @@ fn run_impl(
     // so iterate the three to a joint fixpoint. All inserts are
     // monotone; a pathological function that fails to converge still
     // exits soundly (unmerged is always safe).
+    let mut add_buf: crate::arena::ArenaVec<'_, StackSlot> = crate::arena::vec_in(arena);
     for round in 0..8 {
         let mut grew = 0usize;
         for &b in &order {
             for i in func.layout.block_insts(b) {
                 let d = &func.dfg.insts[i];
                 let op = d.opcode();
-                let args = func.dfg.inst_args(i).to_vec();
+                let args = func.dfg.inst_args(i);
                 let aslot = |k: usize| -> &[StackSlot] {
                     args.get(k)
                         .map(|&a| derived[func.dfg.resolve_aliases(a)].as_slice())
@@ -2374,8 +2421,9 @@ fn run_impl(
                 }
             }
             for &(x, d) in &cpy {
-                let add: Vec<StackSlot> = contains[x.index()].iter().copied().collect();
-                for s in add {
+                add_buf.clear();
+                add_buf.extend(contains[x.index()].iter().copied());
+                for &s in &add_buf {
                     if contains[d.index()].insert(s) {
                         changed = true;
                     }
@@ -2431,7 +2479,7 @@ fn run_impl(
                     }
                 }
             }
-            propagate(func, &users, &mut derived, wl2, inq2, Some(&contains), true, ptr_bits, arena);
+            propagate(func, &users, &mut derived, wl2, inq2, Some(&contains[..]), true, ptr_bits, arena);
         });
         if grew == 0 {
             break;
@@ -2440,7 +2488,10 @@ fn run_impl(
             return 0;
         }
     }
-    let use_at = |iv: &mut Vec<(u32, u32)>, uses: &mut Vec<Vec<u32>>, s: StackSlot, p: u32| {
+    let use_at = |iv: &mut [(u32, u32)],
+                  uses: &mut [crate::arena::ArenaVec<'_, u32>],
+                  s: StackSlot,
+                  p: u32| {
         uses[s.index()].push(p);
         let e = &mut iv[s.index()];
         e.0 = e.0.min(p);
@@ -2813,13 +2864,16 @@ fn run_impl(
             iv[s.index()].1 = u32::MAX;
         }
     }
-    let mut segs: Vec<Option<Vec<(u32, u32)>>> = vec![None; nslots];
+    let mut segs: crate::arena::ArenaVec<'_, Option<crate::arena::ArenaVec<'_, (u32, u32)>>> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    segs.resize_with(nslots, || None);
     let flowiv = !giant && crate::env_is("PLIRON_SM_FLOWIV", "1");
     // Exactly placed start markers: dead just after the anchor, or just
     // before the first inst of the block they head. Kills for `use_flow`;
     // without FLOWIV they still tell `stale_markers` where a new life
     // begins.
-    let mut starts: Vec<(StackSlot, Block, u32, u8)> = Vec::new();
+    let mut starts: crate::arena::ArenaVec<'_, (StackSlot, Block, u32, u8)> =
+        crate::arena::vec_in(arena);
     if markflow {
         for (ds, anchor, b, start) in lifetimes {
             let (&[s], true) = (ds.as_slice(), *start) else { continue };
@@ -2838,7 +2892,9 @@ fn run_impl(
     // correctness guard: unconditional. The old `PLIRON_SM_STALECHECK=0`
     // bypass is gone deliberately; `PLIRON_UNSAFE_SM_STALECHECK=1` trusts
     // the markers as before for bisection only.
-    let mut ek_ok: Vec<(StackSlot, Inst, u32)> = edge_kills.to_vec();
+    let mut ek_ok: crate::arena::ArenaVec<'_, (StackSlot, Inst, u32)> =
+        crate::arena::vec_with_capacity_in(edge_kills.len(), arena);
+    ek_ok.extend_from_slice(edge_kills);
     if markflow && !pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_SM_STALECHECK") {
         if crate::env_is("PLIRON_SM_KILLSLIDE", "1") {
             slide_kills(func, &ipos, &reads, &writes, &starts, &mut kills);
@@ -2877,12 +2933,12 @@ fn run_impl(
     }
     let edge_kills: &[(StackSlot, Inst, u32)] = &ek_ok;
     if markflow {
-        mark_flow(func, &order, &bfirst, &blast, &ipos, &kills, edge_kills, &marked, &esc_seen, &uses, &mut iv, &mut segs);
+        mark_flow(func, &order, &bfirst, &blast, &ipos, &kills, edge_kills, &marked, &esc_seen, &uses, &mut iv, &mut segs, arena);
     }
     if flowiv {
         // The marker kills are only collected (and trusted) in flow mode.
         let (k, ek, st): (&[_], &[_], &[_]) = if markflow { (&kills, edge_kills, &starts) } else { (&[], &[], &[]) };
-        use_flow(func, &order, &bfirst, &blast, &ipos, &derived, &uses, &reads, &writes, &escaped, k, ek, st, &mut iv, &mut segs);
+        use_flow(func, &order, &bfirst, &blast, &ipos, &derived, &uses, &reads, &writes, &escaped, k, ek, st, &mut iv, &mut segs, arena);
     }
     // `PLIRON_SM_INFO_SLOT=n`: slot n's accesses and kills by position
     // (positions are RPO, not layout — find a poison site's culprit).
@@ -2936,7 +2992,7 @@ fn run_impl(
     // any read not dominated by an in-span write of the same slot —
     // stays live across the whole span. Slot addresses are fixed, so a
     // carried pointer alone doesn't force this; only stale data does.
-    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut spans: crate::arena::ArenaVec<'_, (u32, u32)> = crate::arena::vec_in(arena);
     for &b in &order {
         for i in func.layout.block_insts(b) {
             for bc in func.dfg.insts[i]
@@ -2967,7 +3023,8 @@ fn run_impl(
     // a monotonic stack in O(M log M).
     if spans.len() > 1 {
         spans.sort_unstable();
-        let mut dedup: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        let mut dedup: crate::arena::ArenaVec<'_, (u32, u32)> =
+            crate::arena::vec_with_capacity_in(spans.len(), arena);
         for (lo, hi) in spans {
             if let Some(last_sp) = dedup.last_mut()
                 && last_sp.0 == lo
@@ -2977,7 +3034,7 @@ fn run_impl(
                 dedup.push((lo, hi));
             }
         }
-        let mut stack: Vec<(u32, u32)> = Vec::new();
+        let mut stack: crate::arena::ArenaVec<'_, (u32, u32)> = crate::arena::vec_in(arena);
         for sp in dedup.iter_mut().rev() {
             let mut hi = sp.1;
             while let Some(&(blo, bhi)) = stack.last() {
@@ -2994,7 +3051,7 @@ fn run_impl(
         spans = dedup;
     }
     if info_on() {
-        let mut big: Vec<(u32, u32)> = spans.clone();
+        let mut big: Vec<(u32, u32)> = spans.to_vec();
         big.sort();
         big.dedup();
         big.sort_by_key(|&(lo, hi)| hi - lo);
@@ -3004,7 +3061,8 @@ fn run_impl(
             big.iter().rev().take(6).collect::<Vec<_>>()
         );
     }
-    let mut used_in_div = vec![false; nslots];
+    let mut used_in_div = crate::arena::vec_with_capacity_in(nslots, arena);
+    used_in_div.resize(nslots, false);
     if !spans.is_empty() || convex_mark {
         let cfg = ControlFlowGraph::with_function(func);
         let dt = DominatorTree::with_function(func, &cfg);
@@ -3013,7 +3071,9 @@ fn run_impl(
         // held `&requirements`; the calls read only the env, so the
         // once-written `requirements` slot looked fresh in the loop and
         // `log` temps were merged onto it (2026-10-22).
-        let mut via: Vec<Vec<Inst>> = vec![Vec::new(); nslots];
+        let mut via: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, Inst>> =
+            crate::arena::vec_with_capacity_in(nslots, arena);
+        via.resize_with(nslots, || crate::arena::vec_in(arena));
         for d in 0..nslots {
             for &s in &contains[d] {
                 if s.index() < nslots {
@@ -3033,11 +3093,12 @@ fn run_impl(
         //     never return to normal blocks, so keeping `used_in_div` slots in
         //     a separate coloring pool guarantees no merged neighbor can ever
         //     execute during unwinding.
-        let mut start_ok = vec![false; nslots];
+        let mut start_ok = crate::arena::vec_with_capacity_in(nslots, arena);
+        start_ok.resize(nslots, false);
         if convex_mark {
             let mut preds: SecondaryMap<Block, Vec<Block>> = SecondaryMap::new();
             let mut reaches_return: SecondaryMap<Block, bool> = SecondaryMap::new();
-            let mut rq: VecDeque<Block> = VecDeque::new();
+            let mut rq: crate::arena::ArenaVec<'_, Block> = crate::arena::vec_in(arena);
             for &b in &order {
                 for &succ in &succ_map[b] {
                     preds[succ].push(b);
@@ -3046,15 +3107,18 @@ fn run_impl(
                     let op = func.dfg.insts[last_i].opcode();
                     if op.is_return() {
                         reaches_return[b] = true;
-                        rq.push_back(b);
+                        rq.push(b);
                     }
                 }
             }
-            while let Some(b) = rq.pop_front() {
+            let mut rq_head = 0usize;
+            while rq_head < rq.len() {
+                let b = rq[rq_head];
+                rq_head += 1;
                 for &p in &preds[b] {
                     if !reaches_return[p] {
                         reaches_return[p] = true;
-                        rq.push_back(p);
+                        rq.push(p);
                     }
                 }
             }
@@ -3065,8 +3129,8 @@ fn run_impl(
             let mut cm_rej_after = 0u32;
             let mut cm_rej_leak = 0u32;
             let mut shown_rej = 0u32;
-            let mut bfs_vis: FxHashSet<Block> = FxHashSet::default();
-            let mut bfs_q: VecDeque<Block> = VecDeque::new();
+            let mut bfs_vis: crate::arena::ArenaSet<'_, Block> = crate::arena::set_in(arena);
+            let mut bfs_q: crate::arena::ArenaVec<'_, Block> = crate::arena::vec_in(arena);
             for s in 0..nslots {
                 if iv[s].0 == u32::MAX {
                     continue;
@@ -3190,10 +3254,13 @@ fn run_impl(
                     bfs_q.clear();
                     for &succ in &succ_map[be] {
                         if bfs_vis.insert(succ) {
-                            bfs_q.push_back(succ);
+                            bfs_q.push(succ);
                         }
                     }
-                    while let Some(b) = bfs_q.pop_front() {
+                    let mut bfs_head = 0usize;
+                    while bfs_head < bfs_q.len() {
+                        let b = bfs_q[bfs_head];
+                        bfs_head += 1;
                         if end_sites[s].iter().any(|&(eb, _, _)| eb == b) {
                             continue;
                         }
@@ -3211,7 +3278,7 @@ fn run_impl(
                                     leak = true;
                                     break 'esc_check;
                                 }
-                                bfs_q.push_back(succ);
+                                bfs_q.push(succ);
                             }
                         }
                     }
@@ -3270,7 +3337,8 @@ fn run_impl(
             }
         }
         if !spans.is_empty() {
-            let mut prefix_max_hi: Vec<u32> = Vec::with_capacity(spans.len());
+            let mut prefix_max_hi: crate::arena::ArenaVec<'_, u32> =
+                crate::arena::vec_with_capacity_in(spans.len(), arena);
             let mut mx = 0u32;
             for &(_, hi) in &spans {
                 mx = mx.max(hi);
@@ -3359,7 +3427,18 @@ fn run_impl(
             let (dlo, dhi) = iv[d];
             for &s in &contains[d] {
                 if s.index() < nslots && dlo != u32::MAX && iv[s.index()].0 != u32::MAX {
-                    if let Some(ds) = segs[d].clone().or(segs[s.index()].as_ref().map(|_| vec![(dlo, dhi)]))
+                    let ds_opt = if let Some(v) = &segs[d] {
+                        let mut c = crate::arena::vec_with_capacity_in(v.len(), arena);
+                        c.extend_from_slice(v);
+                        Some(c)
+                    } else if segs[s.index()].is_some() {
+                        let mut c = crate::arena::vec_with_capacity_in(1, arena);
+                        c.push((dlo, dhi));
+                        Some(c)
+                    } else {
+                        None
+                    };
+                    if let Some(ds) = ds_opt
                         && let Some(sv) = &mut segs[s.index()]
                     {
                         let n0: u32 = sv.iter().map(|&(a, b)| b - a + 1).sum();
@@ -3551,22 +3630,25 @@ fn run_impl(
     // holds for members taken in `lo` order. Ties go by `lo`, so a copy
     // source still precedes its same-size destination for coalescing.
     let bysize = !giant && crate::env_is("PLIRON_SM_BYSIZE", "1");
-    let mut cand: Vec<(std::cmp::Reverse<u32>, u32, StackSlot)> = (0..nslots)
-        .map(|s| StackSlot::from_u32(s as u32))
-        .filter(|&s| iv[s.index()].0 != u32::MAX && !escaped[s.index()])
-        .map(|s| {
+    let mut cand: crate::arena::ArenaVec<'_, (std::cmp::Reverse<u32>, u32, StackSlot)> =
+        crate::arena::vec_with_capacity_in(nslots, arena);
+    for s in 0..nslots {
+        let s = StackSlot::from_u32(s as u32);
+        if iv[s.index()].0 != u32::MAX && !escaped[s.index()] {
             let key = if bysize { func.sized_stack_slots[s].size } else { 0 };
-            (std::cmp::Reverse(key), iv[s.index()].0, s)
-        })
-        .collect();
+            cand.push((std::cmp::Reverse(key), iv[s.index()].0, s));
+        }
+    }
     cand.sort();
     let segs_on = markflow || coalesce || bysize || flowiv;
     // (region end, region size, region align_shift, representative)
-    let mut regions: Vec<(u32, u32, u8, StackSlot)> = Vec::new();
+    let mut regions: crate::arena::ArenaVec<'_, (u32, u32, u8, StackSlot)> =
+        crate::arena::vec_in(arena);
     // With flow-tracked slots a region's occupancy has holes: its members'
     // positions as one sorted, disjoint segment list (flow mode only — for
     // convex members taken in `lo` order it equals `..=end`).
-    let mut occ: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut occ: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (u32, u32)>> =
+        crate::arena::vec_in(arena);
     // `PLIRON_SM_STARTS=1` (with segments): LLVM StackColoring's
     // interference test. Two slots are in use together only if one starts
     // being in use while the other is live, so they conflict iff a start
@@ -3578,24 +3660,27 @@ fn run_impl(
     // use at an access, so its recorded uses are its starts. `ost[r]`:
     // every member's starts, sorted.
     let starts_on = segs_on && crate::env_is("PLIRON_SM_STARTS", "1");
-    let mut ost: Vec<Vec<u32>> = Vec::new();
+    let mut ost: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, u32>> =
+        crate::arena::vec_in(arena);
     // Each region's members, for the coalescing test under `starts_on`
     // (members' live sets may overlap there, so the source's segments
     // can't simply be subtracted from `occ`).
-    let mut members: Vec<Vec<StackSlot>> = Vec::new();
+    let mut members: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, StackSlot>> =
+        crate::arena::vec_in(arena);
     // Each region's coalesced copy windows (see the coalescing test).
-    let mut wins: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut wins: crate::arena::ArenaVec<'_, crate::arena::ArenaVec<'_, (u32, u32)>> =
+        crate::arena::vec_in(arena);
     let pts_in = |pts: &[u32], sg: &[(u32, u32)]| {
         pts.iter().any(|&p| {
             let k = sg.partition_point(|&(_, b)| b < p);
             sg.get(k).is_some_and(|&(a, _)| a <= p)
         })
     };
-    let mut rep: FxHashMap<StackSlot, StackSlot> = FxHashMap::default();
+    let mut rep: crate::arena::ArenaMap<'_, StackSlot, StackSlot> = crate::arena::map_in(arena);
     // Region index of each region's representative slot, and the copy
     // destinations that joined their source's region.
-    let mut reg_of: FxHashMap<StackSlot, usize> = FxHashMap::default();
-    let mut coalesced: Vec<StackSlot> = Vec::new();
+    let mut reg_of: crate::arena::ArenaMap<'_, StackSlot, usize> = crate::arena::map_in(arena);
+    let mut coalesced: crate::arena::ArenaVec<'_, StackSlot> = crate::arena::vec_in(arena);
     if !segs_on {
         // O(S log S) sweep-line interval coloring for convex intervals sorted
         // by `lo`: active regions live in a min-heap by `end`, expired regions
@@ -3679,14 +3764,26 @@ fn run_impl(
     } else {
     for (_, _, s) in cand {
         let (lo, hi) = iv[s.index()];
-        let mine: Vec<(u32, u32)> = segs[s.index()].clone().unwrap_or_else(|| vec![(lo, hi)]);
-        let my_starts: Vec<u32> = if starts_on {
-            let mut v = uses[s.index()].clone();
+        let mine: crate::arena::ArenaVec<'_, (u32, u32)> = match &segs[s.index()] {
+            Some(v) => {
+                let mut c = crate::arena::vec_with_capacity_in(v.len(), arena);
+                c.extend_from_slice(v);
+                c
+            }
+            None => {
+                let mut c = crate::arena::vec_with_capacity_in(1, arena);
+                c.push((lo, hi));
+                c
+            }
+        };
+        let my_starts: crate::arena::ArenaVec<'_, u32> = if starts_on {
+            let mut v = crate::arena::vec_with_capacity_in(uses[s.index()].len(), arena);
+            v.extend_from_slice(&uses[s.index()]);
             v.sort_unstable();
             v.dedup();
             v
         } else {
-            Vec::new()
+            crate::arena::vec_in(arena)
         };
         let (size, align) = {
             let d = &func.sized_stack_slots[s];
@@ -3704,7 +3801,10 @@ fn run_impl(
             && regions[r].1 >= size
             && regions[r].2 >= align
         {
-            let sseg: Vec<(u32, u32)> = segs[src.index()].clone().unwrap_or_else(|| vec![iv[src.index()]]);
+            let sseg: Vec<(u32, u32)> = segs[src.index()]
+                .as_deref()
+                .map(|v| v.to_vec())
+                .unwrap_or_else(|| vec![iv[src.index()]]);
             let inside = seg_isect(&mine, &sseg).iter().all(|&(a, b)| w.0 <= a && b <= w.1);
             let win = (!crate::env_is("PLIRON_SM_COALWIN", "0")).then_some(*w);
             let free = if starts_on {
@@ -3793,10 +3893,12 @@ fn run_impl(
                 rep.insert(s, s);
                 reg_of.insert(s, regions.len());
                 regions.push((hi, size, align, s));
-                occ.push(if segs_on { mine } else { Vec::new() });
+                occ.push(if segs_on { mine } else { crate::arena::vec_in(arena) });
                 ost.push(my_starts);
-                members.push(vec![s]);
-                wins.push(Vec::new());
+                let mut mv = crate::arena::vec_with_capacity_in(1, arena);
+                mv.push(s);
+                members.push(mv);
+                wins.push(crate::arena::vec_in(arena));
             }
         }
     }
@@ -3844,7 +3946,7 @@ fn run_impl(
     // interval may still be referenced by `stack_addr` insts whose
     // derived uses we failed to track — keep their size unless no
     // `stack_addr` in the function names them at all.
-    let mut addr_refs: FxHashSet<StackSlot> = FxHashSet::default();
+    let mut addr_refs: crate::arena::ArenaSet<'_, StackSlot> = crate::arena::set_in(arena);
     for &b in &order {
         for i in func.layout.block_insts(b) {
             if let InstructionData::StackAddr { stack_slot, .. } = func.dfg.insts[i] {
@@ -3853,7 +3955,7 @@ fn run_impl(
         }
     }
     let mut merged = 0;
-    let mut grown: Vec<(StackSlot, u32, u8)> = Vec::new();
+    let mut grown: crate::arena::ArenaVec<'_, (StackSlot, u32, u8)> = crate::arena::vec_in(arena);
     for s in 0..nslots {
         let s = StackSlot::from_u32(s as u32);
         match rep.get(&s).copied() {
@@ -3901,10 +4003,10 @@ fn run_impl(
         eprintln!("sm-info: post: {nz} nonzero slots {bytes}B by-kind {cat:?}");
     }
     if merged > 0 {
-        let insts: Vec<Inst> = order
-            .iter()
-            .flat_map(|&b| func.layout.block_insts(b))
-            .collect();
+        let mut insts: crate::arena::ArenaVec<'_, Inst> = crate::arena::vec_in(arena);
+        for &b in &order {
+            insts.extend(func.layout.block_insts(b));
+        }
         for i in insts {
             if let InstructionData::StackAddr { stack_slot, .. } = &mut func.dfg.insts[i]
                 && let Some(&r) = rep.get(stack_slot)
@@ -3944,6 +4046,7 @@ fn run_impl(
         }
     }
     merged
+    })
 }
 
 /// Bytes of each slot `poison_dead` overwrites (the rest stay as they are:
@@ -3965,7 +4068,7 @@ fn poison_dead(
     blast: &SecondaryMap<Block, u32>,
     succ_map: &SecondaryMap<Block, Vec<Block>>,
     iv: &[(u32, u32)],
-    segs: &[Option<Vec<(u32, u32)>>],
+    segs: &[Option<crate::arena::ArenaVec<'_, (u32, u32)>>],
     escaped: &[bool],
     // The pointer type `stack_store` needs (i32 on wasm32).
     pty: cranelift_codegen::ir::Type,
@@ -3996,7 +4099,10 @@ fn poison_dead(
         // A flow-tracked slot is dead in its segments' holes too: poison
         // after every segment's end and at every block entered from live
         // code that its segments miss.
-        let sg: Vec<(u32, u32)> = segs[s].clone().unwrap_or_else(|| vec![(lo, hi)]);
+        let sg: Vec<(u32, u32)> = segs[s]
+            .as_deref()
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![(lo, hi)]);
         let live = |b: Block| sg.iter().any(|&(l, h)| overlaps(b, l, h));
         for &(_, h) in &sg {
             if let Some(&i) = pos_inst.get(h as usize)
