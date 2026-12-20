@@ -5027,7 +5027,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             for &a in &vaccs[k][1..] {
                 v = red_emit(&mut pos, r.op, v, a);
             }
-            // `PLIRON_LOOPVEC_BAND1_ALLTRUE=1` (default off): for a 128-bit
+            // `PLIRON_LOOPVEC_BAND1_ALLTRUE` (default on; `=0` off): for a 128-bit
             // `band` reduction masked by `& 1`, `((acc0 & v[0] & ...) & 1)` is
             // exact-equal to `acc0 & vall_true(v & splat(1))`. Emits `uminv.16b`
             // on aarch64 and `pcmpeq`+`pmovmskb`/`ptest` on x86-64 instead of

@@ -179,6 +179,28 @@ pub const DEFAULT_ON: &[&str] = &[
     // 1.114x` exact). `ctime-v3` 7 crates: `SIZ 1.209x -> 1.208x`, zero
     // regressions. Off switch: `PLIRON_INLINE_SWITCHSHAPE=0`.
     "PLIRON_INLINE_SWITCHSHAPE",
+    // 2026-12-20: `PLIRON_INLINE_TRAMPOLINE`: cap the callsite threshold at
+    // `limit` when duplicating a large (`n > limit`) address-taken (`taken=true`)
+    // callee into a `FnOnce::call_once` / `vtable::call_once` shim or thin
+    // forwarding/negation wrapper (`size <= 16` ops, e.g. `move |s, a| !f(s, a)`).
+    // `rust-html-rewriter`: `OnAttributesExpr` `32,896 -> 13,824 B` (`-58.0%`),
+    // `compiles1_0s_0` `6,512 -> 1,904 B` (`-70.8%`), `selectors_vm`
+    // `142,512 -> 120,368 B` (`-15.6%`), `__text -22,720 B` (`-3.25%`).
+    // Combined with `PLIRON_LOOPVEC_BAND1_ALLTRUE`: `heldout` 8/8 net `__text`
+    // `-24,448 B` (`6/8` exact `+0 B`, `pulldown-cmark -1,728 B`,
+    // `rust-html-rewriter -22,720 B`, `0.994x` wall / `0.970x` cycles);
+    // `appbench-ext` 5/5 flat (`ins 1.114x`); `ctime-v3` 7 crates `SIZ 1.208x`
+    // exact. Off switch: `PLIRON_INLINE_TRAMPOLINE=0`.
+    "PLIRON_INLINE_TRAMPOLINE",
+    // 2026-12-20: `PLIRON_LOOPVEC_BAND1_ALLTRUE`: lower 128-bit `Band`
+    // reductions with `post_mask == Some(1)` via `vall_true(band(v, splat(1)))`
+    // (`uminv.16b` on aarch64, `pcmpeq`+`pmovmskb`/`ptest` on x86-64,
+    // `i8x16.all_true` on wasm) instead of a 4-step `shuffle`+`band`
+    // (`ext.16b`+`and.16b`) tree. Exact-equal for all lane values.
+    // Standalone `eq_ci`: `123 -> 115` instructions (`-8` insns / `-32 B`);
+    // `rust-html-rewriter` `selectors_vm -48 B`. Off switch:
+    // `PLIRON_LOOPVEC_BAND1_ALLTRUE=0`.
+    "PLIRON_LOOPVEC_BAND1_ALLTRUE",
     // 2026-12-20: `PLIRON_SWITCH_BITTEST`: native non-dead-default switches
     // that collapse into a single profitable `BitTest` cluster (`span < 64`,
     // `<= 3` distinct targets; `switch_gcc::single_bit_test`) emit a 64-bit

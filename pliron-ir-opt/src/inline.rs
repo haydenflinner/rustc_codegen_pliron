@@ -201,6 +201,27 @@ fn is_drop_glue(sym: &str) -> bool {
     sym.contains("4core3ptr9drop_glue") || sym.contains("13drop_in_place")
 }
 
+/// Rust v0-mangled `FnOnce::call_once` shim or its vtable thunk (cold
+/// trampolines that should not absorb large address-taken closures).
+fn is_call_once_shim(sym: &str) -> bool {
+    (sym.starts_with("_RNvY") || sym.starts_with("_RNSNvY")) && sym.contains("9call_once")
+}
+
+/// `PLIRON_INLINE_TRAMPOLINE` (default on; `=0` off): cap the callsite threshold at `limit` when
+/// duplicating a large (`callee_n > limit`) address-taken (`callee_taken`)
+/// callee into a `FnOnce::call_once` shim or thin wrapper (`caller_size <= 16`
+/// ops, e.g. `move |s, a| !f(s, a)`). Because `callee_taken`, the callee stays
+/// out-of-line regardless, so inlining only duplicates it.
+fn trampoline_cap(
+    caller_sym: &str,
+    caller_size: usize,
+    callee_taken: bool,
+    callee_n: usize,
+    limit: usize,
+) -> bool {
+    callee_taken && callee_n > limit && (is_call_once_shim(caller_sym) || caller_size <= 16)
+}
+
 // Cost-model weights (`PLIRON_INLINE_MODEL`): a callsite is inlined when
 // `cost <= threshold`.
 /// Each call inside the callee costs this much on top of its own op: inlining
@@ -2171,6 +2192,10 @@ pub fn run(
     // before a caller absorbs callees), so dropping `nwarm` to 0 cannot lift
     // `shape_hint` / `shape_cap`.
     let switchshape = crate::env_is("PLIRON_INLINE_SWITCHSHAPE", "1");
+    let trampoline = crate::env_is("PLIRON_INLINE_TRAMPOLINE", "1");
+    if trampoline {
+        adj.get_or_insert_with(|| Adj::build(ctx, st));
+    }
     let mut comb_shape = if switchshape {
         std::mem::take(&mut st.comb_shape)
     } else {
@@ -3528,6 +3553,20 @@ pub fn run(
                         && is_drop_glue(cs)
                     {
                         t = t.min(droplim);
+                    }
+                    if trampoline
+                        && !free
+                        && !hot_site
+                        && !f.always_inline
+                        && trampoline_cap(
+                            &sym,
+                            size,
+                            adj.as_ref().is_some_and(|a| a.taken.contains(cs)),
+                            ci.n,
+                            limit,
+                        )
+                    {
+                        t = t.min(limit);
                     }
                     // After the `DROPLIM` cap: a floor under it.
                     if glue_t > 0 && !f.always_inline && !f.cold && is_drop_glue(cs) {
@@ -6358,5 +6397,24 @@ builtin.module @m {
         let (mem_max, _) = param_uses(&ctx, &st, fop, true);
         assert_eq!(mem_sum[0], 6);
         assert_eq!(mem_max[0], 4);
+    }
+
+    #[test]
+    fn trampoline_cap_matches_call_once_and_thin_wrappers() {
+        use super::{is_call_once_shim, trampoline_cap};
+        let vtable = "_RNSNvYNCINvMs0_NtNtCs2NAkApWBvyP_8lol_html12selectors_vm8compiler9call_once6vtableBh_";
+        let once = "_RNvYNCINvMs0_NtNtCs2NAkApWBvyP_8lol_html12selectors_vm8compiler9call_onceBf_";
+        let neg = "_RNCINvMs0_NtNtCs2NAkApWBvyP_8lol_html12selectors_vm8compiler12compile_expr";
+        assert!(is_call_once_shim(vtable));
+        assert!(is_call_once_shim(once));
+        assert!(!is_call_once_shim(neg));
+        // Large address-taken callee into call_once shim or thin wrapper -> capped.
+        assert!(trampoline_cap(vtable, 37, true, 777, 320));
+        assert!(trampoline_cap(once, 37, true, 777, 320));
+        assert!(trampoline_cap(neg, 3, true, 774, 320));
+        // Small callee, non-taken callee, or fat non-shim caller -> untouched.
+        assert!(!trampoline_cap(once, 37, true, 3, 320));
+        assert!(!trampoline_cap(once, 37, false, 777, 320));
+        assert!(!trampoline_cap(neg, 80, true, 774, 320));
     }
 }
