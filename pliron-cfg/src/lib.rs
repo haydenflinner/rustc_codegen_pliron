@@ -1613,7 +1613,14 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // x1.012; with the WARMCALLS warm-body bound fix in inline.rs,
     // blind-sig x1.019 -> x1.015. `PLIRON_XCGU_LEAF=100` restores it,
     // `=0` / `PLIRON_XCGU_LASTCALL=0` off.
-    ("PLIRON_XCGU_LEAF", "128"),
+    // 2026-12-20: 128 -> 256 admits petgraph's `Edges::next` (265 B x64).
+    // x86-64 8-app appbench: .text 3,178,439 -> 3,177,015 B (-1,424 B),
+    // insns 1.0000x geomean (8-rd cyc_med: tiny_skia_2d 0.9829, hashbrown_100k
+    // 0.9792, flate2_deflate 1.0041). appbench-ext: x64 petgraph_alloc 0.9096x
+    // ins / 0.9743x cyc (ext .text +80 B, geomean 0.9812x ins); aarch64
+    // petgraph_alloc 0.9155x ins / 0.9379x cyc (__text +192 B, geomean 0.9825x
+    // ins / 0.9882x cyc). `PLIRON_XCGU_LEAF=128` restores it.
+    ("PLIRON_XCGU_LEAF", "256"),
     ("PLIRON_XCGU_LASTCALL", "20"),
     // 2026-11-22: the leaf walk goes 12 levels deep (was 8): a by-value
     // `Vec::push` reaches the allocator through ten levels of unwind

@@ -61,16 +61,38 @@ Allowing `wide128` to split `uextend.i128` of sub-64-bit integers (`i8`/`i16`/`i
 - Total `petgraph_alloc`: `91.33M -> 87.21M` insns (`-4.51%`), `58.39M -> 55.72M` cycles (`-4.57%`)
 - Regression test: `pliron-clif-opt/tests/wide128_narrow.rs` (`foldhash_sponge_u32_folds`, `foldhash_sponge_u16_and_u8_fold`, `diffcheck` 2048 trials each).
 
-### 2. Backlog (needs 8-app sweep): cross-CGU `xcgu` refused `Edges::next`, `IntoNeighbors::neighbors`, `NodeIndices::next`
+### 2. Flipped (`PLIRON_XCGU_LEAF` `128 -> 256`): cross-CGU `xcgu` refused `Edges::next`
 
-`PLIRON_REMARKS` shows all three cross-CGU calls rejected with `external (no body in this CGU)`:
+`PLIRON_REMARKS` showed three cross-CGU calls rejected with `external (no body in this CGU)`:
 
-- `dijkstra::with_dynamic_goal -> Edges::next` (`265 B`, `293,766` calls, `7.64M` self insns). Out-of-line `Edges::next` branches on the 3-way `Outgoing`/`Incoming`/`All` enum on every edge and bounces `EdgeIndex(u32)` through a stack slot (`movl %ecx, 0x10(%rsp); movq 0x10(%rsp), %rcx`) for the 24-byte `sret` return. Raising `PLIRON_XCGU_LEAF` from `128` to `256` copies and inlines it (`87.20M -> 79.47M`, `-7.73M` insns, `-1.70M` branches).
+- `dijkstra::with_dynamic_goal -> Edges::next` (`265 B`, `293,766` calls, `7.64M` self insns). Out-of-line `Edges::next` branches on the 3-way `Outgoing`/`Incoming`/`All` enum on every edge and bounces `EdgeIndex(u32)` through a stack slot (`movl %ecx, 0x10(%rsp); movq 0x10(%rsp), %rcx`) for the 24-byte `sret` return. Raising `PLIRON_XCGU_LEAF` from `128` to `256` copies and inlines it (`87.20M -> 79.47M`, `-7.73M` insns, `-1.70M` branches; `-12.92%` combined with `PLIRON_WIDE128_NARROW`).
 - `with_dfs -> IntoNeighbors::neighbors` (`65 B`, `60,000` calls, `0.96M`) and `NodeIndices::next` (`33 B`, `60,150` calls, `0.42M`). Under `-C codegen-units=1`, both inline, though `with_dfs` self cost did not shrink (`17.85M` vs `17.88M`).
 
-`PLIRON_XCGU_LEAF` was not changed here because raising cross-CGU copy limits historically traded off against `serde_json` / `protobuf` code size and needs a full 8-app check.
+#### 8-app `appbench` and `appbench-ext` verification (`PLIRON_XCGU_LEAF=256` vs `128`)
 
-### 3. Remaining `+19.12M` gap (distributed across regalloc, `sift_down`, `with_dfs`, `bench_petgraph`)
+x86-64 8-app suite (`/root/appbench-carb-x64`, `big-vps`, on top of `PLIRON_WIDE128_NARROW=1`):
+- `.text` size: `3,178,439 B -> 3,177,015 B` (`-1,424 B`, `-0.04%`).
+- Build: `wall 37.41s -> 40.17s` (`+2.76s`), `maxrss 852,932 -> 815,948 KB` (`-37 MB`).
+- 4-round interleaved `perf stat` (all checksums `OK`; geomean `l256/base` `ins=1.0000`, `cyc=1.0010`; vs LLVM `ins=0.9954`, `cyc=0.9932`):
+
+| Workload | `l256/base-ins` | `l256/base-cyc` (4-rd min) | `l256/llvm-ins` | `l256/llvm-cyc` | 8-rd `cyc_min` / `cyc_med` / `ins_med` |
+|---|---:|---:|---:|---:|---|
+| `syn_parse` | `1.0000` | `0.9919` | `0.9876` | `1.0155` | — |
+| `serde_json` | `1.0000` | `0.9984` | `0.9794` | `0.9834` | — |
+| `toml_roundtrip` | `1.0000` | `1.0007` | `1.0496` | `1.0176` | — |
+| `regex_search` | `1.0000` | `0.9948` | `1.0429` | `1.0062` | — |
+| `flate2_deflate` | `1.0000` | `1.0109` | `1.0001` | `1.0377` | `1.0019` / `1.0041` / `1.0001` |
+| `sha256` | `1.0000` | `0.9977` | `1.0056` | `0.9972` | — |
+| `tiny_skia_2d` | `1.0001` | `1.0378` | `0.9034` | `0.9243` | `0.9926` / `0.9829` / `1.0002` |
+| `hashbrown_100k` | `0.9999` | `0.9766` | `1.0016` | `0.9682` | `0.9883` / `0.9792` / `0.9981` |
+
+`appbench-ext` (`l256/base`, all checksums `OK`):
+- x86-64 (`big-vps`, `.text 1,517,735 -> 1,517,815 B`, `+80 B`): `lz4_roundtrip` `1.0000` ins / `1.0195` cyc (8-rd: `ins_med=1.0001`, `cyc_min=1.0104`, `cyc_med=1.0183` — placement shift from `+80 B` `.text`, `223.6-225.5M` vs `225.9-230.4M`), `fft_f64` `1.0000` / `0.9856`, `petgraph_alloc` `0.9096` / `0.9743`, `bigint_modpow` `1.0000` / `1.0006`, `chacha_arx` `1.0000` / `1.0010` (geomean `0.9812` ins / `0.9961` cyc).
+- aarch64 (macOS `arm64`, `__text 864,880 -> 865,072 B`, `+192 B`): `lz4_roundtrip` `0.9999` / `1.0039`, `fft_f64` `0.9999` / `0.9985`, `petgraph_alloc` `0.9155` / `0.9379`, `bigint_modpow` `1.0001` / `1.0024`, `chacha_arx` `0.9999` / `0.9998` (geomean `0.9825` ins / `0.9882` cyc).
+
+Flipped `PLIRON_XCGU_LEAF` from `128` to `256` in `pliron-cfg/src/lib.rs` (`PLIRON_XCGU_LEAF=128` restores the previous value).
+
+### 3. Post-mission backlog: remaining `+19.12M` gap (distributed across regalloc, `sift_down`, `with_dfs`, `bench_petgraph`)
 
 - **`dijkstra::with_dynamic_goal` (`30.57M` vs `22.62M`, `+7.94M`)**:
   - `stack_mem`: `6.04M` vs LLVM `2.81M` (`+3.23M` under `cgu=1`); `sift_down` reloads the heap length limit from `0x38(%rsp)` on every iteration (`449,839` times).
