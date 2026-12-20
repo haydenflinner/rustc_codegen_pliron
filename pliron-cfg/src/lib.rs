@@ -38,6 +38,22 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_UNROLL_KEEP_VEC`: query `loopvec::wants_loop`
+    // (exact read-only `plan_with_band1`) in `s_unroll2`/`s_unroll3` and
+    // tightened `loopvec::may_vectorize` (pre-`egraph` deferral in `s_unroll`)
+    // before flattening fixed-trip loops. `eq_ci` `2,308 -> 480 B` (44 NEON).
+    // `rust-html-rewriter` `OnTagNameExpr` `12,368 -> 5,408 B` (`-16 KB`
+    // `__TEXT`), wall `0.977x`, ins `0.973x`, cyc `0.984x`. `nbody` `0.973x`
+    // (86 NEON, exact checksum), `sortw` `0.994x`, `sieve` `1.007x`.
+    // `appbench-ext` 5/5: wall `1.066x -> 1.066x`, ins `1.111x -> 1.111x`,
+    // cyc `1.060x -> 1.055x`. `heldout` 8/8 non-PGO: wall geomean `0.994x`
+    // (3/8 IDENT); PGO spot-check: `rust-html-rewriter` `0.997x` ins /
+    // `0.999x` cyc, `pulldown-cmark` `1.001x` ins / `1.003x` wall. `ctime-v3`
+    // 14/14: `-320 B` (12/14 `+0 B`). `smoke` `defer_miss.py`: `vec 73->73`,
+    // 8 changed fns (all shrank; 15 residual `cmp3`/`mcrdwrap` misses from
+    // `jumpthread` merging). `PLIRON_VERIFY=full`: smoke 3,949 ok / 0 fail,
+    // std 265 ok / 0 fail. Off switch: `PLIRON_UNROLL_KEEP_VEC=0`.
+    "PLIRON_UNROLL_KEEP_VEC",
     // 2026-12-20: `PLIRON_LOOPVEC_BAND1`: let `loopvec` see through
     // non-escaping `band(acc, K)` masking on `Opcode::Band` reductions
     // (`acc &= cond` on Rust `bool`), accept `icmp` mask deltas when

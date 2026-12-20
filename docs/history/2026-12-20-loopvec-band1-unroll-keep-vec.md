@@ -288,3 +288,61 @@ alone closed the `nbody` `+10.5%` regression (`→ −2.7%`) and eliminated the
 miss shrank in size without adding a second `unroll` pass to compile time.
 `PLIRON_UNROLL_KEEP_VEC` remains **default-off** in this commit, ready for flip
 review.
+
+---
+
+## Final flip evaluation & `DEFAULT_ON` flip (`msg_b51a4aef199a`)
+
+### 1. `appbench-ext` (5/5 apps, macOS, 5 rounds, all checksums `OK`)
+
+| Config | Geomean wall | Geomean ins | Geomean cyc | Notable |
+|---|---:|---:|---:|---|
+| `def` (`BAND1` on) | 1.066× | 1.111× | 1.060× | `petgraph_alloc` 1.176× ins / 1.168× cyc |
+| `KEEP_VEC=1` | **1.066×** | **1.111×** | **1.055×** | `petgraph_alloc` **1.173× ins / 1.135× cyc** |
+
+`lz4_roundtrip` (`1.252×`), `fft_f64` (`1.071×`), `bigint_modpow` (`1.062×`),
+and `chacha_arx` (`1.012×`) had identical `ins` on both sides.
+
+### 2. `sortw` watcher kernel (7 interleaved rounds, macOS)
+
+- `def`: `28.52 ms` (`min 28.41 ms`, `__TEXT 311,296 B`)
+- `KEEP_VEC=1`: **`28.34 ms` (`0.994×`, `min 28.28 ms`, `__TEXT 311,296 B`)**
+
+### 3. `heldout` (8/8 non-PGO + 2/2 PGO spot-check, macOS, 7 rounds)
+
+| App | id | wall | min | ins | cyc |
+|---|---|---|---|---|---|
+| `blake3-scalar` | `IDENT` | 0.991× | 0.999× | 1.001× | 1.000× |
+| `blind-sig` | `DIFF` | 0.997× | 1.000× | 1.002× | 1.022× |
+| `pulldown-cmark` | `DIFF` | 0.995× | 0.998× | 1.002× | 0.986× |
+| `regex` | `DIFF` | **0.987×** | 0.981× | **0.997×** | 1.004× |
+| `rust-compression` | `DIFF` | 1.003× | 1.001× | 1.000× | 1.001× |
+| `rust-html-rewriter` | `DIFF` | **0.977×** | 0.975× | **0.973×** | **0.984×** |
+| `rust-json` | `IDENT` | 1.018× | 1.038× | 1.002× | 0.998× |
+| `rust-protobuf` | `IDENT` | 0.983× | 0.999× | 1.002× | 0.989× |
+
+Wall geomean across 8/8: **`0.994×`** (3/8 `IDENT`). PGO spot-check (7 rounds):
+
+- `rust-html-rewriter` PGO: `ins 109.49M → 109.11M` (**`0.997×`**), `cyc 24.20M → 24.19M` (`0.999×`), wall `4.892 → 4.957 ms` (`1.013×`).
+- `pulldown-cmark` PGO: `ins 61.83M → 61.91M` (`1.001×`), `cyc 19.37M → 19.52M` (`1.008×`), wall `3.374 → 3.383 ms` (`1.003×`, `min 3.243 → 3.220 ms`).
+
+Residual watch item: the 15 `cmp3`/`mcrdwrap` deferral misses on `smoke`
+remain documented as `jumpthread`-merge artifacts (`ptr::swap` loops where
+`jumpthread` merges single-pred interior blocks before `s_unroll`); all 8
+changed functions shrank and zero `loopvec` conversions were lost (`73 → 73`).
+
+### Generalizable pass-cooperation pattern
+
+Extracting a **read-only capability query** (`&Function`, no constant-pool or
+IR mutation, sharing `plan_with_band1` with `run`) lets an earlier aggressive
+pass ask a later specialized pass *"could you fire here?"* instead of
+duplicating heuristics or guessing from surface syntax. Pairing that exact
+probe with a conservative pre-normalization deferral predicate — **measured by
+a permanent corpus miss-rate script (`harness/defer_miss.py`)** — keeps
+pass ordering decoupled and catches over-eager deferral before it lands. The
+same pattern applies directly to other pass pairs where early rewriting can
+destroy a later pass's input shape: `jumpthread` / `licm` (avoiding threading
+through loop latches `licm` still needs structured), `egraph` / `unroll2` or
+`loopidiom` (querying idiom recognition before algebraic rewrites obscure it),
+and `punroll` / `loopvec` (avoiding partial unrolling of loops `loopvec` is
+about to widen).
