@@ -13940,6 +13940,421 @@ pub fn addrdist(func: &mut Function, target: &pliron_cfg::target::Target) -> usi
     total_rw
 }
 
+/// Distribute loop-invariant terms out of shifted load/store addresses
+/// (`PLIRON_ADDRDIST_INV=1`, opt-in):
+///
+/// ```text
+/// pre:  jump H
+/// H(i): t = iadd(inv, ishl(i, J))
+///       s = ishl(t, K)
+///       a = iadd(base, s)
+///       load a
+/// ```
+///
+/// becomes (exact in modular 2's-complement arithmetic):
+///
+/// ```text
+/// pre:  base2 = iadd(base, ishl(inv, K))
+///       jump H
+/// H(i): x_sh = ishl(i, J + K)    // shared across all rows in the block
+///       a2   = iadd(base2, x_sh)
+///       load a2
+/// ```
+///
+/// Only hoists into a unique unconditional-`Jump` preheader, and only
+/// when `base` and every `inv` term dominate that preheader.
+pub fn addrdist_inv(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    target: &pliron_cfg::target::Target,
+) -> usize {
+    use smallvec::SmallVec;
+    let pt = crate::target::ptr_type(target);
+    let ptr_bits = pt.bits();
+    if ptr_bits != 64 && ptr_bits != 32 {
+        return 0;
+    }
+
+    struct Cand {
+        inst: Inst,
+        is_store: bool,
+        lp_header: Block,
+        pre: Block,
+        pre_term: Inst,
+        split_brif: bool,
+        block: Block,
+        base: Value,
+        inv_terms: SmallVec<[(Value, u32); 2]>,
+        var: Value,
+        var_sh: u32,
+    }
+
+    fn def_block(func: &Function, v: Value) -> Option<Block> {
+        match func.dfg.value_def(func.dfg.resolve_aliases(v)) {
+            ValueDef::Result(i, _) => func.layout.inst_block(i),
+            ValueDef::Param(b, _) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn collect_shift_inv(
+        func: &Function,
+        dt: &DominatorTree,
+        la: &cranelift_codegen::loop_analysis::LoopAnalysis,
+        lp: cranelift_codegen::loop_analysis::Loop,
+        pre: Block,
+        pt: Type,
+        ptr_bits: u32,
+        v: Value,
+        sh: u32,
+        depth: u8,
+        inv_terms: &mut SmallVec<[(Value, u32); 2]>,
+        var_terms: &mut SmallVec<[(Value, u32); 1]>,
+    ) -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        if func.dfg.value_type(v) != pt {
+            return false;
+        }
+        let Some(db) = def_block(func, v) else {
+            return false;
+        };
+        if !la.is_in_loop(db, lp) {
+            if sh == 0 || !dt.block_dominates(db, pre) || inv_terms.len() >= 2 {
+                return false;
+            }
+            inv_terms.push((v, sh));
+            return true;
+        }
+        if depth > 0 {
+            if let ValueDef::Result(inst, _) = func.dfg.value_def(v) {
+                match func.dfg.insts[inst] {
+                    InstructionData::Binary {
+                        opcode: Opcode::Ishl,
+                        args,
+                    } => {
+                        if let Some(k) = iconst(func, args[1])
+                            && k > 0
+                            && sh + (k as u32) < ptr_bits
+                        {
+                            return collect_shift_inv(
+                                func,
+                                dt,
+                                la,
+                                lp,
+                                pre,
+                                pt,
+                                ptr_bits,
+                                args[0],
+                                sh + (k as u32),
+                                depth - 1,
+                                inv_terms,
+                                var_terms,
+                            );
+                        }
+                    }
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args,
+                    } => {
+                        let a0 = func.dfg.resolve_aliases(args[0]);
+                        let a1 = func.dfg.resolve_aliases(args[1]);
+                        if a0 == a1 && sh + 1 < ptr_bits {
+                            return collect_shift_inv(
+                                func,
+                                dt,
+                                la,
+                                lp,
+                                pre,
+                                pt,
+                                ptr_bits,
+                                a0,
+                                sh + 1,
+                                depth - 1,
+                                inv_terms,
+                                var_terms,
+                            );
+                        }
+                        if sh > 0 && var_terms.is_empty() && inv_terms.len() < 2 {
+                            let mut inv_try = inv_terms.clone();
+                            let mut var_try = var_terms.clone();
+                            if collect_shift_inv(
+                                func,
+                                dt,
+                                la,
+                                lp,
+                                pre,
+                                pt,
+                                ptr_bits,
+                                a0,
+                                sh,
+                                depth - 1,
+                                &mut inv_try,
+                                &mut var_try,
+                            ) && collect_shift_inv(
+                                func,
+                                dt,
+                                la,
+                                lp,
+                                pre,
+                                pt,
+                                ptr_bits,
+                                a1,
+                                sh,
+                                depth - 1,
+                                &mut inv_try,
+                                &mut var_try,
+                            ) {
+                                *inv_terms = inv_try;
+                                *var_terms = var_try;
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if sh == 0 || var_terms.len() >= 1 {
+            return false;
+        }
+        var_terms.push((v, sh));
+        true
+    }
+
+    let mut cands: Vec<Cand> = Vec::new();
+    {
+        let crate::pipeline::CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);
+        for lp in la.loops() {
+            let h = la.loop_header(lp);
+            let mut pre: Option<(Block, Inst, bool)> = None;
+            let mut bad_pre = false;
+            for pred in cfg.pred_iter(h) {
+                if la.is_in_loop(pred.block, lp) {
+                    continue;
+                }
+                let op = func.dfg.insts[pred.inst].opcode();
+                let split_brif = match op {
+                    Opcode::Jump => false,
+                    Opcode::Brif => {
+                        let InstructionData::Brif {
+                            blocks: [bt, be],
+                            ..
+                        } = func.dfg.insts[pred.inst]
+                        else {
+                            bad_pre = true;
+                            break;
+                        };
+                        if bt.block(&func.dfg.value_lists) == be.block(&func.dfg.value_lists) {
+                            bad_pre = true;
+                            break;
+                        }
+                        true
+                    }
+                    _ => {
+                        bad_pre = true;
+                        break;
+                    }
+                };
+                if pre.is_some() || !dt.block_dominates(pred.block, h) {
+                    bad_pre = true;
+                    break;
+                }
+                pre = Some((pred.block, pred.inst, split_brif));
+            }
+            if bad_pre {
+                continue;
+            }
+            let Some((pre, pre_term, split_brif)) = pre else {
+                continue;
+            };
+            let is_inv = |v: Value| -> bool {
+                let v = func.dfg.resolve_aliases(v);
+                def_block(func, v)
+                    .is_some_and(|db| !la.is_in_loop(db, lp) && dt.block_dominates(db, pre))
+            };
+            for b in func.layout.blocks() {
+                if la.innermost_loop(b) != Some(lp) {
+                    continue;
+                }
+                for inst in func.layout.block_insts(b) {
+                    let (addr, is_store) = match func.dfg.insts[inst] {
+                        InstructionData::Load {
+                            opcode: Opcode::Load,
+                            arg,
+                            ..
+                        } => (arg, false),
+                        InstructionData::Store {
+                            opcode: Opcode::Store,
+                            args,
+                            ..
+                        } => (args[1], true),
+                        _ => continue,
+                    };
+                    let a = func.dfg.resolve_aliases(addr);
+                    let ValueDef::Result(ai, _) = func.dfg.value_def(a) else {
+                        continue;
+                    };
+                    let InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args,
+                    } = func.dfg.insts[ai]
+                    else {
+                        continue;
+                    };
+                    let (a0, a1) = (
+                        func.dfg.resolve_aliases(args[0]),
+                        func.dfg.resolve_aliases(args[1]),
+                    );
+                    let pairs = [(a0, a1), (a1, a0)];
+                    for (base, sh_cand) in pairs {
+                        if !is_inv(base) || func.dfg.value_type(base) != pt {
+                            continue;
+                        }
+                        let ValueDef::Result(si, _) = func.dfg.value_def(sh_cand) else {
+                            continue;
+                        };
+                        let InstructionData::Binary {
+                            opcode: Opcode::Ishl,
+                            args: sargs,
+                        } = func.dfg.insts[si]
+                        else {
+                            continue;
+                        };
+                        let Some(k) = iconst(func, sargs[1]) else {
+                            continue;
+                        };
+                        if k <= 0 || (k as u32) >= ptr_bits {
+                            continue;
+                        }
+                        let mut inv_terms = SmallVec::<[(Value, u32); 2]>::new();
+                        let mut var_terms = SmallVec::<[(Value, u32); 1]>::new();
+                        if collect_shift_inv(
+                            func,
+                            dt,
+                            la,
+                            lp,
+                            pre,
+                            pt,
+                            ptr_bits,
+                            sargs[0],
+                            k as u32,
+                            4,
+                            &mut inv_terms,
+                            &mut var_terms,
+                        ) && !inv_terms.is_empty()
+                            && var_terms.len() == 1
+                        {
+                            inv_terms.sort_unstable_by_key(|&(v, s)| (v.as_u32(), s));
+                            let (var, var_sh) = var_terms[0];
+                            cands.push(Cand {
+                                inst,
+                                is_store,
+                                lp_header: h,
+                                pre,
+                                pre_term,
+                                split_brif,
+                                block: b,
+                                base,
+                                inv_terms,
+                                var,
+                                var_sh,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cands.is_empty() {
+        return 0;
+    }
+
+    let mut split_map: FxHashMap<(Block, Block), (Block, Inst)> = FxHashMap::default();
+    let mut base_cache: FxHashMap<(Block, Value, SmallVec<[(Value, u32); 2]>), Value> =
+        FxHashMap::default();
+    let mut shl_cache: FxHashMap<(Block, Value, u32), Value> = FxHashMap::default();
+
+    // Note: `x_sh` is inserted at the top of `b` (or right after `var`'s def
+    // when `var` is defined in `b`), so it dominates every candidate in `b`
+    // and any later `ishl(var, var_sh)` in the same block is CSE'd by `dgvn`.
+    let mut n = 0usize;
+    for c in cands {
+        let (pre, pre_term) = if c.split_brif {
+            *split_map
+                .entry((c.pre, c.lp_header))
+                .or_insert_with(|| {
+                    let ph = func.dfg.make_block();
+                    func.layout.insert_block(ph, c.lp_header);
+                    let dest_idx = func.dfg.insts[c.pre_term]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        .iter()
+                        .position(|bc| bc.block(&func.dfg.value_lists) == c.lp_header)
+                        .expect("brif targets loop header");
+                    let args: Vec<cranelift_codegen::ir::BlockArg> = func.dfg.insts[c.pre_term]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        [dest_idx]
+                        .args(&func.dfg.value_lists)
+                        .collect();
+                    let dfg = &mut func.dfg;
+                    let bcm = &mut dfg.insts[c.pre_term]
+                        .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                        [dest_idx];
+                    bcm.set_block(ph, &mut dfg.value_lists);
+                    bcm.clear(&mut dfg.value_lists);
+                    let mut cur = FuncCursor::new(func).at_bottom(ph);
+                    let j = cur.ins().jump(c.lp_header, &args);
+                    (ph, j)
+                })
+        } else {
+            (c.pre, c.pre_term)
+        };
+        let base_key = (pre, c.base, c.inv_terms.clone());
+        let base2 = if let Some(&v) = base_cache.get(&base_key) {
+            v
+        } else {
+            let mut cur = FuncCursor::new(func).at_inst(pre_term);
+            let mut acc = c.base;
+            for &(iv, sh) in &c.inv_terms {
+                let s = cur.ins().ishl_imm_u(iv, sh as i64);
+                acc = cur.ins().iadd(acc, s);
+            }
+            base_cache.insert(base_key, acc);
+            acc
+        };
+        let shl_key = (c.block, c.var, c.var_sh);
+        let x_sh = if let Some(&v) = shl_cache.get(&shl_key) {
+            v
+        } else {
+            let v = match func.dfg.value_def(c.var) {
+                ValueDef::Result(di, _) if func.layout.inst_block(di) == Some(c.block) => {
+                    let mut cur = FuncCursor::new(func).after_inst(di);
+                    cur.ins().ishl_imm_u(c.var, c.var_sh as i64)
+                }
+                _ => {
+                    let mut cur = FuncCursor::new(func).at_first_inst(c.block);
+                    cur.ins().ishl_imm_u(c.var, c.var_sh as i64)
+                }
+            };
+            shl_cache.insert(shl_key, v);
+            v
+        };
+        let mut cur = FuncCursor::new(func).at_inst(c.inst);
+        let new_addr = cur.ins().iadd(base2, x_sh);
+        match &mut func.dfg.insts[c.inst] {
+            InstructionData::Load { arg, .. } if !c.is_store => *arg = new_addr,
+            InstructionData::Store { args, .. } if c.is_store => args[1] = new_addr,
+            _ => unreachable!(),
+        }
+        n += 1;
+    }
+    if n > 0 {
+        an.invalidate(func);
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     /// `emit_key` reduces a key's constant to the width of the `iconst` it

@@ -4212,12 +4212,19 @@ fn s_addrdist(p: &mut Pipe, an: &mut Analysis) -> usize {
     if !p.target.is_x64() && !pliron_cfg::env_is("PLIRON_ADDRDIST", "1") {
         return 0;
     }
-    let k = crate::clifpeep::addrdist(&mut p.clctx.func, &p.target);
+    let mut k = crate::clifpeep::addrdist(&mut p.clctx.func, &p.target);
     if k > 0 {
         an.invalidate(&p.clctx.func);
-        if p.dump {
-            p.dump("addrdist");
+    }
+    if pliron_cfg::env_is("PLIRON_ADDRDIST_INV", "1") {
+        let k2 = crate::clifpeep::addrdist_inv(&mut p.clctx.func, an, &p.target);
+        if k2 > 0 {
+            an.invalidate(&p.clctx.func);
+            k += k2;
         }
+    }
+    if k > 0 && p.dump {
+        p.dump("addrdist");
     }
     k
 }
