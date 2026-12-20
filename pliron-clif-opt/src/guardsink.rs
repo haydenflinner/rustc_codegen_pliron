@@ -18,9 +18,9 @@
 
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
-use cranelift_codegen::ir::{Block, Function, Inst, InstructionData, Opcode};
+use cranelift_codegen::ir::{Block, Function, Inst, InstructionData, Opcode, StackSlot, Value};
 use cranelift_codegen::loop_analysis::LoopAnalysis;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 fn movable(func: &Function, i: Inst) -> Option<bool> {
     let d = &func.dfg.insts[i];
@@ -138,4 +138,289 @@ pub fn run(func: &mut Function) -> usize {
         }
     }
     n
+}
+
+/// Sink stores to a local `explicit_slot` into a cold single-predecessor
+/// successor block when every read or escape of the slot is dominated by
+/// that cold block (`PLIRON_COLDSTORE_SINK=1`, opt-in).
+///
+/// Rust bounds checks materialize the failing index into a stack slot
+/// right above `brif in_bounds, hot, cold_panic` so the cold arm can hand
+/// `&idx` to `panic_fmt`. Because the slot's address escapes inside the
+/// cold arm, `slotprom` leaves the slot on memory and the hot loop pays a
+/// stack store on every iteration (`petgraph::algo::toposort` stores into
+/// `ss34`/`ss45`/`ss48` on every node and edge check).
+///
+/// Soundness: for a slot `ss`, every instruction referencing `ss` outside
+/// blocks dominated by a single cold block `cold` (with `single_pred(cold)
+/// == Some(b)` and `func.layout.is_cold(cold)`) must be a direct non-offset
+/// `Store` through `stack_addr(ss)` in `b`. On the hot edge `ss` is never
+/// observed before being overwritten or returning; on the cold edge the
+/// sunk stores execute in their original order at the top of `cold` before
+/// any read or escape of `ss`.
+pub fn cold_stores(func: &mut Function) -> usize {
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::InstBuilder;
+
+    let cfg = ControlFlowGraph::with_function(func);
+    let dt = DominatorTree::with_function(func, &cfg);
+    let uses = crate::uses::Uses::new(func);
+
+    let single_pred = |s: Block| -> Option<Block> {
+        let mut it = cfg.pred_iter(s);
+        match (it.next(), it.next()) {
+            (Some(p), None) => Some(p.block),
+            _ => None,
+        }
+    };
+
+    // Map each `stack_addr(ss)` value to `(def_inst, def_block, ss)`.
+    let mut slot_addrs: FxHashMap<StackSlot, Vec<(Inst, Block, Value)>> = FxHashMap::default();
+    let mut banned: FxHashSet<StackSlot> = FxHashSet::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            match func.dfg.insts[i] {
+                InstructionData::StackAddr {
+                    opcode: Opcode::StackAddr,
+                    stack_slot,
+                    offset,
+                } => {
+                    if i32::from(offset) != 0 {
+                        banned.insert(stack_slot);
+                        continue;
+                    }
+                    let v = func.dfg.first_result(i);
+                    slot_addrs.entry(stack_slot).or_default().push((i, b, v));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut moved: FxHashSet<Inst> = FxHashSet::default();
+    let mut n = 0usize;
+    let mut slots: Vec<StackSlot> = slot_addrs.keys().copied().collect();
+    slots.sort_by_key(|s| s.as_u32());
+
+    for ss in slots {
+        if banned.contains(&ss) {
+            continue;
+        }
+        let addrs = &slot_addrs[&ss];
+        // Identify direct non-escaping stores vs all other (read/escape) uses.
+        let mut store_uses: Vec<(Inst, Block, Value, i32)> = Vec::new();
+        let mut other_blocks: Vec<Block> = Vec::new();
+        let mut ok = true;
+        for &(_ai, _ab, av) in addrs {
+            for &(_, u) in uses.sites(av) {
+                let Some(ub) = func.layout.inst_block(u) else { continue };
+                if let InstructionData::Store {
+                    opcode: Opcode::Store,
+                    flags,
+                    args: [val, addr],
+                    offset,
+                } = func.dfg.insts[u]
+                    && func.dfg.resolve_aliases(addr) == av
+                    && func.dfg.resolve_aliases(val) != av
+                    && func.dfg.mem_flags[flags].notrap()
+                {
+                    // Could `ub` be a cold block that already runs after a
+                    // chosen `cold`? We check below once we know `cold`.
+                    store_uses.push((u, ub, val, i32::from(offset)));
+                } else {
+                    other_blocks.push(ub);
+                }
+            }
+        }
+        if !ok || store_uses.is_empty() || other_blocks.is_empty() {
+            continue;
+        }
+        // Pick a unique `(pred, cold)` pair from `store_uses` that lie in a
+        // non-cold block ending in `brif` to a single-pred cold block.
+        let mut candidate: Option<(Block, Block)> = None;
+        for &(_u, ub, _val, _off) in &store_uses {
+            if func.layout.is_cold(ub) {
+                continue;
+            }
+            let Some(t) = func.layout.last_inst(ub) else {
+                ok = false;
+                break;
+            };
+            let InstructionData::Brif { blocks: bs, .. } = func.dfg.insts[t] else {
+                continue;
+            };
+            let s0 = bs[0].block(&func.dfg.value_lists);
+            let s1 = bs[1].block(&func.dfg.value_lists);
+            if s0 == s1 {
+                continue;
+            }
+            let c0 = func.layout.is_cold(s0) && single_pred(s0) == Some(ub);
+            let c1 = func.layout.is_cold(s1) && single_pred(s1) == Some(ub);
+            let cold = match (c0, c1) {
+                (true, false) => s0,
+                (false, true) => s1,
+                _ => continue,
+            };
+            match candidate {
+                None => candidate = Some((ub, cold)),
+                Some((pb, pc)) if pb == ub && pc == cold => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let Some((src, cold)) = candidate else { continue };
+        if !dt.is_reachable(src) || !dt.is_reachable(cold) {
+            continue;
+        }
+        // Every non-sunk use (and every store not in `src`) must be dominated
+        // by `cold`, so skipping the stores on the hot arm is unobservable.
+        if !other_blocks.iter().all(|&eb| dt.block_dominates(cold, eb)) {
+            continue;
+        }
+        let mut to_sink: Vec<(Inst, Value, i32)> = Vec::new();
+        for &(u, ub, val, off) in &store_uses {
+            if ub == src {
+                let rv = func.dfg.resolve_aliases(val);
+                if moved.contains(&u) {
+                    continue;
+                }
+                // `val` must dominate `cold` (true whenever defined before `src`'s terminator).
+                to_sink.push((u, rv, off));
+            } else if !dt.block_dominates(cold, ub) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || to_sink.is_empty() {
+            continue;
+        }
+        if !pliron_cfg::bisect("coldstore") {
+            continue;
+        }
+        // Preserve original block order when inserting at the top of `cold`.
+        let sink_set: FxHashSet<Inst> = to_sink.iter().map(|&(i, _, _)| i).collect();
+        let ordered: Vec<(Inst, Value, i32)> = func
+            .layout
+            .block_insts(src)
+            .filter_map(|i| {
+                sink_set
+                    .contains(&i)
+                    .then(|| to_sink.iter().copied().find(|&(si, _, _)| si == i).unwrap())
+            })
+            .collect();
+        let Some(top) = func.layout.first_inst(cold) else { continue };
+        // Materialize a single `stack_addr` at the top of `cold` for the sunk stores.
+        let addr_ty = func.dfg.value_type(addrs[0].2);
+        let mut cur = FuncCursor::new(func).at_inst(top);
+        let cold_addr = cur.ins().stack_addr(addr_ty, ss, 0);
+        for (si, val, off) in ordered {
+            let flags = match func.dfg.insts[si] {
+                InstructionData::Store { flags, .. } => func.dfg.mem_flags[flags],
+                _ => unreachable!(),
+            };
+            let mut cur = FuncCursor::new(func).at_inst(top);
+            cur.ins().store(flags, val, cold_addr, off);
+            func.layout.remove_inst(si);
+            moved.insert(si);
+            n += 1;
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::cursor::{Cursor, FuncCursor};
+    use cranelift_codegen::ir::{
+        AbiParam, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, UserFuncName, types,
+    };
+    use cranelift_codegen::isa::CallConv;
+
+    fn make_fn(other_in_hot: bool, second_store_outside: bool) -> (Function, Block, Block, Block) {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::testcase("cs"), sig);
+        let ss = func.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let b0 = func.dfg.make_block();
+        let b_mid = func.dfg.make_block();
+        let b_hot = func.dfg.make_block();
+        let b_cold = func.dfg.make_block();
+        for b in [b0, b_mid, b_hot, b_cold] {
+            func.layout.append_block(b);
+        }
+        func.layout.set_cold(b_cold);
+        let x = func.dfg.append_block_param(b0, types::I64);
+        let len = func.dfg.append_block_param(b0, types::I64);
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+            if second_store_outside {
+                let a = cur.ins().stack_addr(types::I64, ss, 0);
+                cur.ins().store(MemFlagsData::trusted(), x, a, 0);
+            }
+            cur.ins().jump(b_mid, &[]);
+        }
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b_mid);
+            let a = cur.ins().stack_addr(types::I64, ss, 0);
+            cur.ins().store(MemFlagsData::trusted(), x, a, 0);
+            let c = cur.ins().icmp(
+                cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+                x,
+                len,
+            );
+            cur.ins().brif(c, b_hot, &[], b_cold, &[]);
+        }
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b_hot);
+            if other_in_hot {
+                let a = cur.ins().stack_addr(types::I64, ss, 0);
+                let _ = cur.ins().load(types::I64, MemFlagsData::trusted(), a, 0);
+            }
+            cur.ins().return_(&[]);
+        }
+        {
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b_cold);
+            let a = cur.ins().stack_addr(types::I64, ss, 0);
+            let _ = cur.ins().load(types::I64, MemFlagsData::trusted(), a, 0);
+            cur.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        }
+        (func, b_mid, b_hot, b_cold)
+    }
+
+    fn count_stores(func: &Function, b: Block) -> usize {
+        func.layout
+            .block_insts(b)
+            .filter(|&i| matches!(func.dfg.insts[i], InstructionData::Store { .. }))
+            .count()
+    }
+
+    #[test]
+    fn cold_store_sinks_into_cold_panic_block() {
+        let (mut func, b_mid, _b_hot, b_cold) = make_fn(false, false);
+        assert_eq!(count_stores(&func, b_mid), 1);
+        assert_eq!(count_stores(&func, b_cold), 0);
+        assert_eq!(cold_stores(&mut func), 1);
+        assert_eq!(count_stores(&func, b_mid), 0);
+        assert_eq!(count_stores(&func, b_cold), 1);
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verify_function(&func, &flags).unwrap();
+    }
+
+    #[test]
+    fn cold_store_bails_when_hot_or_outside_touches_slot() {
+        let (mut func, b_mid, _b_hot, _b_cold) = make_fn(true, false);
+        assert_eq!(cold_stores(&mut func), 0);
+        assert_eq!(count_stores(&func, b_mid), 1);
+
+        let (mut func, b_mid, _b_hot, _b_cold) = make_fn(false, true);
+        assert_eq!(cold_stores(&mut func), 0);
+        assert_eq!(count_stores(&func, b_mid), 1);
+    }
 }

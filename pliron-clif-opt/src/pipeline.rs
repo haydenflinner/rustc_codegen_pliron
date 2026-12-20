@@ -4572,6 +4572,17 @@ fn s_guardsink(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_coldstore(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::guardsink::cold_stores(&mut p.clctx.func);
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        if p.dump {
+            p.dump("coldstore");
+        }
+    }
+    k
+}
+
 fn s_edgesink(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = edgesink::run(&mut p.clctx.func);
     if k > 0 && p.dump {
@@ -7032,6 +7043,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // That GVN is also what shows a rotated loop's guard to be the
         // test the block's only predecessor just made.
         step("retest", "edgeknown", Gate::Env("PLIRON_RETEST"), s_retest).needs(shape::CONDBR),
+        // Sink stores to local `explicit_slot`s whose reads/escapes are all
+        // dominated by a single-pred cold block (`PLIRON_COLDSTORE_SINK=1`, opt-in).
+        step("coldstore", "coldstore", Gate::OptIn("PLIRON_COLDSTORE_SINK"), s_coldstore)
+            .needs(shape::SLOT | shape::STORE | shape::CONDBR),
         // Rotate `(h << k) ^ byte` hash recurrences so the shift input is
         // truncated instead of every loop iteration masking the xor
         // (`((h << 5) ^ b) & 0x7fff` in miniz). This must run late: the
