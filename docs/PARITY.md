@@ -43,40 +43,44 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 
 <!-- SCOREBOARD:BEGIN -->
 **Last measured 2026-12-20**, `aarch64-apple-darwin`,
-`nightly-2026-12-19`, backend **`b81bc946`** (full `harness/parity.py` on
-`ctime-v3` 14 inputs, release dylib, interleaved med/3, plus fresh
-`bench/appbench-ext` 5 rounds and `big-vps` x86-64 `ctime-v3` + `frames.py`;
-full log: [`history/2026-12-20-parity-refresh-b81bc946.md`](history/2026-12-20-parity-refresh-b81bc946.md);
-full gate **161/161** green at `69e90798` in 804.6 s before `b81bc946`).
-Includes default-on `PLIRON_COLMAP_HASH`, 8 B strict-provenance `CompactLoc`,
-ARM64 `PLIRON_EGSAFE_LIVE`, `PLIRON_VRP_LATCH_RANGE`, `PLIRON_ALIGN16_LOCAL`,
-`PLIRON_X64_FMADDSUB`, `PLIRON_LOOPVEC_BAND1`, `PLIRON_UNROLL_KEEP_VEC`,
-`PLIRON_INLINE_LOOPCOMB`, `PLIRON_INLINE_SINGLE_LIVE`, `PLIRON_LOOPIDIOM_NUW`,
-and `PLIRON_CARRYCHAIN`.
+`nightly-2026-12-19`, backend **`1fab892e`** (`ctime-v3` 14 inputs, release
+dylib, interleaved med/3, plus fresh `bench/appbench-ext` 5 rounds and
+`bench/heldout` 8/8 `ab.py` + `__text`; `SPD`, `STK`, `COR`, wasm module `1.14`,
+and `big-vps` x86-64 rows carried from `b81bc946`; full log:
+[`history/2026-12-20-parity-refresh-1fab892e.md`](history/2026-12-20-parity-refresh-1fab892e.md)).
+Adds default-on `PLIRON_LOADFWD_SLOTPROV`, `PLIRON_DSE_SLOTPROV`,
+`PLIRON_VECSLOTFWD_DSE`, `PLIRON_ADDRDIST_INV`, `PLIRON_INLINE_SWITCHSHAPE`,
+`PLIRON_INLINE_TRAMPOLINE`, `PLIRON_LOOPVEC_BAND1_ALLTRUE`, and
+`PLIRON_SLP_PAIR_INV` on top of `b81bc946`.
+*(Commit boundary: `4ba8f608`..`e6beeb7a` — 20 B `UseSlot`/`NodeLinks` +
+`PLIRON_COLMAP_HASH_HOT=1` — landed mid-measurement and is not included in
+the `1fab892e` numbers below.)*
 
-**Overall 101** (`101.00` across the 5 measured axes, weight 80; `100.80` incl.
+**Overall 101** (`100.65` across the 5 measured axes, weight 80; `100.52` incl.
 carried `COR 100`, weight 20 — `COR` not present locally in this worktree; prior
-`70405d6b` `ctime-v2`: `100.27`; `86364df5`: `100.18`; `7c797dd1`: `100.09`;
-Round 20 `e5d6bd47`: `99.91`; Round 15 `6806f92c`: `100` / `99` no-COR; prior
-`ctime-v1` Round 9 `ea8282cd`: 101, Round 5: 100, 2026-12-08: 98, 2026-11-16: 95,
-2026-11-07: 94).
+`b81bc946`: `101.00` / `100.80`; `70405d6b` `ctime-v2`: `100.27`; `86364df5`:
+`100.18`; `7c797dd1`: `100.09`; Round 20 `e5d6bd47`: `99.91`; Round 15
+`6806f92c`: `100` / `99` no-COR; prior `ctime-v1` Round 9 `ea8282cd`: 101,
+Round 5: 100, 2026-12-08: 98, 2026-11-16: 95, 2026-11-07: 94).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **106** | **104** | **93** | **88** | **102** | *100 (carried)* |
+| **106** | **102** | **93** | **88** | **102** | *100 (carried)* |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.919 | 106 | native 0.872 (19 kernels) · wasm 0.969 (16 kernels, single-layout) |
-| CMP compile time | 15 | 0.948 | 104 | 14 inputs, `ctime-v3` (`b81bc946`; `v2 0.971`, `v1 0.915`; **11/14 <= 1.00x**, `miniz-oxide 0.73x`, `kernels-wasm 0.72x`, `regex-wasm 0.75x`, `regex-syntax 0.85x`, `aho-corasick 0.92x`, `num-bigint 0.93x`, `unicode-norm 0.94x`, `serde-derive 0.96x`, `serde-json 0.98x`, `gimli 0.98x`, `futures-util 1.00x`, `syn 1.07x`, `kernels 1.31x`, `regex-automata 1.36x`) |
-| MEM compile memory | 10 | 1.100 | 93 | peak RSS, 14 inputs, `ctime-v3` (`b81bc946`; `v2 1.111`, `v1 1.103`; up from `1.179x` / `88`; **`syn 0.87x`**, `unicode-norm 0.98x`, `serde-derive 0.99x`, `futures-util 0.99x`, `gimli 1.04x`, `serde-json 1.10x`, `regex-automata 1.12x`) |
-| SIZ code size | 10 | 1.187 | 88 | machine code, 14 inputs, `ctime-v3` (`1.190` excl. wasm module; `v2 1.124`, `v1 1.098`; **`syn 0.74x`**, **`gimli 0.87x`**, `serde-derive 0.98x`, `num-bigint 1.41x`, `serde-json 1.49x`, `miniz-oxide 1.50x`) + wasm module `1.14` (`109 KiB` vs `96 KiB`) |
-| STK stack frames | 15 | 0.971 | 102 | `regex-syntax`, 339 shared fns (`46,336` B vs LLVM `47,728` B; up from `0.986x` / `101`) |
+| SPD runtime speed | 30 | 0.919 | 106 | *carried from `b81bc946`*: native 0.872 (19 kernels) · wasm 0.969 (16 kernels, single-layout) |
+| CMP compile time | 15 | 0.971 | 102 | 14 inputs, `ctime-v3` (`1fab892e`; `v2 1.000`, `v1 0.895`; **9/14 <= 1.00x**, `regex-wasm 0.74x`, `kernels-wasm 0.76x`, `miniz-oxide 0.78x`, `regex-syntax 0.89x`, **`syn 0.92x`**, `num-bigint 0.92x`, `unicode-norm 0.92x`, `serde-json 0.93x`, `futures-util 0.98x`, `gimli 1.03x`, `serde-derive 1.10x`, `aho-corasick 1.22x`, `kernels 1.24x`, `regex-automata 1.39x`) |
+| MEM compile memory | 10 | 1.104 | 93 | peak RSS, 14 inputs, `ctime-v3` (`1fab892e`; `v2 1.116`, `v1 1.105`; **`syn 0.90x`**, `unicode-norm 0.98x`, `futures-util 0.99x`, `serde-derive 1.00x`, `gimli 1.05x`, `regex-wasm 1.10x`, `serde-json 1.11x`, `regex-automata 1.14x`) |
+| SIZ code size | 10 | 1.187 | 88 | machine code, 14 inputs, `ctime-v3` (`1fab892e`: `1.190` excl. wasm module; `v2 1.124`, `v1 1.098`; **`syn 0.74x`**, **`gimli 0.87x`**, `serde-derive 0.98x`, `num-bigint 1.41x`, `serde-json 1.49x`, `miniz-oxide 1.50x`) + carried wasm module `1.14` (`109 KiB` vs `96 KiB`) |
+| STK stack frames | 15 | 0.971 | 102 | *carried from `b81bc946`*: `regex-syntax`, 339 shared fns (`46,336` B vs LLVM `47,728` B; up from `0.986x` / `101`) |
 | COR correctness | 20 | *1.000* | *100* | *carried from 2026-12-19 20/20 `crates.py --tier 1` run on `7eda90ef`, `aarch64-apple-darwin` (`big-vps` last run 2026-12-08); not present in this worktree* |
 
-- **macOS `bench/appbench-ext` (`b81bc946`, 5 interleaved rounds, 5/5 OK)**:
-  geomean **`wall 1.044x · ins 1.113x · cyc 1.044x`** (down from `1.242x / 1.271x / 1.209x` at `86364df5`): **`bigint_modpow` `1.001x` wall / `1.060x` ins / `0.999x` cyc**, **`chacha_arx` `0.990x` wall / `1.012x` ins / `0.993x` cyc**, `fft_f64` `1.061x` wall / `1.071x` ins / `1.086x` cyc, `petgraph_alloc` `1.091x` wall / `1.190x` ins / `1.072x` cyc, `lz4_roundtrip` `1.078x` wall / `1.252x` ins / `1.074x` cyc.
-- **x86-64 Linux (`big-vps`, `b81bc946`, `ctime-v3` med/3 + `frames.py`, 2026-12-20)**:
+- **macOS `bench/appbench-ext` (`1fab892e`, 5 interleaved rounds, 5/5 OK)**:
+  geomean **`wall 1.048x · ins 1.112x · cyc 1.042x`** (vs `b81bc946` `1.044x / 1.113x / 1.044x`): **`chacha_arx` `0.992x` wall / `1.012x` ins / `0.993x` cyc**, **`bigint_modpow` `1.003x` wall / `1.060x` ins / `1.003x` cyc**, `fft_f64` `1.085x` wall / **`1.063x` ins** (down from `1.071x`) / `1.081x` cyc, `petgraph_alloc` `1.081x` wall / `1.190x` ins / `1.062x` cyc, `lz4_roundtrip` `1.087x` wall / `1.252x` ins / `1.076x` cyc.
+- **macOS `bench/heldout` 8/8 (`1fab892e`, `ab.py`, 5 interleaved rounds)**:
+  geomean **`wall 1.036x · ins 1.007x · cyc 1.030x`**, total `__text` **`3,825,984 B` vs LLVM `3,352,704 B` (`1.141x`)**; **`rust-html-rewriter` `__text` `676,656 B` (`1.153x`, `-39,552 B` / `-5.5%` vs `716,208 B` at `2551dcca`)**, `rust-protobuf 0.960x` wall / `0.974x` ins, `blind-sig 0.984x` wall / `0.998x` ins, `rust-json 0.984x` wall / `1.008x` ins.
+- **x86-64 Linux (`big-vps`, `b81bc946`, `ctime-v3` med/3 + `frames.py`, 2026-12-20 — carried)**:
   **`MEM 1.337x (79)`** *(`v2 1.373x`, `v1 1.339x` — down from `1.462x / 73` at `f0dee821`; `syn 1.47x`, `futures-util 1.03x`, `unicode-norm 1.05x`, `gimli 1.08x`)* ·
   **`SIZ 1.215x (86)`** *(`v2 1.164x`, `v1 1.146x` — down from `1.228x`; `syn 0.79x`, `serde-derive 0.97x`, `gimli 1.03x`)* ·
   **`STK 0.983x (101)`** *(`regex-syntax`, 337 shared fns, `43,072` vs `43,824 B` — **inverted from `1.025x / 98`, now beats LLVM on x86-64 too**)* ·
