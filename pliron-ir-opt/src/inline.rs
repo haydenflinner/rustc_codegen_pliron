@@ -153,6 +153,12 @@ fn freeframe_cap(v: Option<&str>) -> usize {
 /// into its caller merely because the out-of-line copy can die. `frame_cap`
 /// is the non-loop caller+callee ceiling (`PLIRON_INLINE_FREEFRAME`); loop
 /// sites keep the wider ceiling the loop-nest rule already used.
+/// True when a callee in the run-start `single` snapshot still has a single
+/// live call site when `require_live` is set.
+fn single_is_live(in_snapshot: bool, live_callers: Option<usize>, require_live: bool) -> bool {
+    in_snapshot && (!require_live || live_callers == Some(1))
+}
+
 fn free_big_frame_blocked(
     once_mode: &str,
     ci_n: usize,
@@ -2021,6 +2027,13 @@ pub fn run(
     // frame at every level (`inlinerec`).
     let recself = crate::env_is("PLIRON_INLINE_RECSELF", "1");
     let once1 = crate::env_is("PLIRON_INLINE_ONCE1", "1");
+    // `PLIRON_INLINE_SINGLE_LIVE=1` (opt-in): require `adj.callers(cs) == Some(1)`
+    // live at decision time, not only in the run-start `single` snapshot. Earlier
+    // inlines clone calls into new callers, so a stale `single` callee no longer
+    // dies on inline (e.g. serde-json `ValueVisitor::deserialize_any` under G640:
+    // `single=true` with `callers=4`, slipping under `loopeng` and pasting
+    // 1,332 + 1,605 ops of `callers=2..4` callees with zero `grown` charge).
+    let single_live = crate::env_is("PLIRON_INLINE_SINGLE_LIVE", "1");
     let scc_limit = crate::env_is("PLIRON_INLINE_SCCLIMIT", "1");
     // `PLIRON_INLINE_SMALLSCC=1` (small mode only): no inlining at all
     // along a call-graph cycle — a callee in the caller's own SCC (or a
@@ -2697,7 +2710,17 @@ pub fn run(
                     let mut free_guard = "-";
                     let free = f.always_inline
                         || (once
-                            && single.contains(cs)
+                            && {
+                                let ok = single_is_live(
+                                    single.contains(cs),
+                                    adj.as_ref().and_then(|a| a.callers(cs.as_str())),
+                                    single_live,
+                                );
+                                if single_live && single.contains(cs) && !ok {
+                                    free_guard = "stale-single";
+                                }
+                                ok
+                            }
                             && !rec_caller
                             && !(cold_once && f.cold && !f.inline_hint)
                             && !(once1 && free_used.contains(cs.as_str()))
@@ -5940,5 +5963,16 @@ mod coldkeep_tests {
         assert!(combinator_shape_parts_with(14, 582, false, true, true));
         assert!(!combinator_shape_parts_with(6, 600, true, true, true));
         assert!(!combinator_shape_parts_with(12, 12 * 200, false, true, true));
+    }
+
+    #[test]
+    fn single_live_rejects_stale_callers() {
+        use super::single_is_live;
+        assert!(single_is_live(true, Some(4), false));
+        assert!(!single_is_live(true, Some(4), true));
+        assert!(!single_is_live(true, Some(2), true));
+        assert!(!single_is_live(true, Some(0), true));
+        assert!(single_is_live(true, Some(1), true));
+        assert!(!single_is_live(false, Some(1), true));
     }
 }
