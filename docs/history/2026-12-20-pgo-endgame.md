@@ -137,3 +137,38 @@ Both full gates passed on `c6034e1f` before pushing to `origin/main`:
 
 **Conclusion:** Cold-code outlining and cold-callsite rejection are **not** the primary lever behind `rust-html-rewriter`'s `+10.6%` gap (`llvm-pgo` gains `<0.3%` from either). The gap is **~60% non-PGO codegen/register-pressure/branch-shape quality** (`.text 1.26×`, `selectors_vm 1.81×`, `raw_vec` spilling, `state_body.rs:58` jump-table vs 3-way compare chain, `decode_without_bom_handling` bounds checks) and **~40% PGO inlining aggressiveness/targeting** (`PGO_HOT=25` and `PGO_HEAVY=0` already recover `0.6–0.9M` ins, and `PLIRON_PGO_MEMOP=0` saves `1.27M` ins with flat cycles on this app).
 
+## 7. 8-App Validation of Flip Candidates, `memfast`, and `switch_gcc` (`32602646`)
+
+All measurements run on macOS (`aarch64-apple-darwin`, `fast` dylib, `bench/heldout/ab.py`, 5 interleaved rounds per sweep unless noted; `pgo-` prefix verified to pass `PLIRON_PGO_USE`). Fresh 8-app baseline from `run.py --pgo --rounds 5`: `pliron/llvm = 0.994`, `pliron-pgo/llvm = 0.943`, `llvm-pgo/llvm = 0.870`, `pliron-pgo/llvm-pgo = 1.084*` (`69 s` vs `52 s`).
+
+### Flip candidates vs default `pgo` (8-app geomean)
+
+| Knob | Wall | Retired ins | Cycles | Verdict |
+|---|---:|---:|---:|---|
+| `PLIRON_PGO_HOT=25` | `0.9960×` | `1.0025×` | `0.9957×` | **Do not flip** (keep `13`; `pulldown-cmark +1.1%` ins, `rust-json +0.9%` ins) |
+| `PLIRON_PGO_HEAVY=0` | `1.0111×` | `1.0123×` | `1.0172×` | **Do not flip** (keep `256`; `regex +8.6%` ins / `+11.0%` wall / `+7.5%` cyc) |
+| `PLIRON_COLD_SWITCH=1` | `0.9988×` | `1.0010×` | `1.0038×` | **Do not flip** (flat/noise; `blake3 +1.9%`, `blind-sig +2.4%`, `pulldown-cmark +2.1%` cyc) |
+
+`PLIRON_PGO_MEMOP=0` (`−1.27M` ins / flat cycles on `rust-html-rewriter`) is noted as a call-vs-instruction tradeoff with no action taken.
+
+### Memcpy ladder (`small_copy_or_call`, `lower.rs:10455`) vs default `pgo` (8-app geomean)
+
+| Knob | Wall | Retired ins | Cycles | `.text` ratio | Verdict |
+|---|---:|---:|---:|---:|---|
+| `PLIRON_MEMFAST_SMALL=0` | `1.0195×` | `1.0056×` | `1.0137×` | `0.9964×` (`−0.36%`) | **Keep on** (`rust-protobuf +7.0%` wall, `pulldown-cmark +3.0%` wall) |
+| `PLIRON_MEMFAST_SMALLFN=0` | `1.0129×` | `1.0014×` | `0.9909×` | `0.9984×` (`−0.16%`) | **Keep on** (`regex +9.8%` wall, `rust-compression +3.4%` wall) |
+| `PLIRON_MEMFAST=0` | `1.0263×` | `1.0060×` | `1.0056×` | `0.9929×` (`−0.71%`) | **Keep on** (`rust-protobuf +8.1%` wall, `pulldown-cmark +7.5%` wall) |
+
+The 5-tier ladder (`[16,32]`, `[8,16)`, `[4,8)`, `[1,3]`, `>32` call) costs only `0.36%–0.71%` `.text` across the 8 apps (`2.88 KB` on `rust-html-rewriter`) and buys `2.0%–2.6%` wall time. One small untouched micro-cleanup remains in `small_copy_or_call`: test `n < 16` before `m = n - 16 <= 16` so `< 16` skips the redundant `sub` + branch.
+
+### Switch lowering (`gcc_switch` / `dense_switch`, `lower.rs:5720,5846`)
+
+- 8-app geomeans vs default `pgo` (`PLIRON_SWITCH_GCC=3`):
+  - `PLIRON_SWITCH_JT_MIN=13` (LLVM's aarch64 min): `wall 1.0027×`, `instr 1.0011×`, `cycles 0.9968×`, `.text 1.0009×` (wash).
+  - `PLIRON_SWITCH_GCC=0`: `wall 1.0062×`, `instr 1.0057×`, `cycles 1.0082×` (`regex +3.6%` ins / `+4.8%` wall, `rust-compression +6.0%` wall / `+6.5%` cyc) — `GCC=3` is earning its keep.
+  - `PLIRON_SWITCH_DENSE=0`: `rust-html-rewriter +2.45M` ins (`+2.3%`).
+- **Correction on `state_body.rs:58`:** `asmvs` paired macro line `state_body.rs:58` from `tag_name_state` (`pliron`) against `tag_open_state` (`LLVM`). Disassembling `tag_name_state` directly in both binaries exposes the **real** switch-lowering miss: it is a sparse 7-value byte switch (`\t, \n, \f, \r, ' ', '/', '>'`, `span=54`, 4 distinct targets, non-dead default). LLVM lowers it to a 64-bit bitmask test (`0x1_0000_3600`) + 2 compares (`'/'`, `'>'`). Our `PLIRON_SWITCH_GCC=3` skips it (only fires on `dead_default && vals.len() > 4`), so `dense_switch` (`span <= 10 * vals.len()`) emits a 54-entry indirect jump table (`br x2`).
+- With `PLIRON_SWITCH_GCC=1, PLIRON_SWITCH_GCC_MAX=0, PLIRON_SWITCH_JT_MIN=8`, `tag_name_state` matches LLVM's bitmask + 2-compare sequence verbatim (15-round clean A/B on `rust-html-rewriter`: `5.042 → 4.995 ms`, `min 4.953 → 4.849 ms`, cycles `25.37M → 25.00M` `−1.5%`, IPC `4.32 → 4.42`, ins `109.70M → 110.46M`). Globally, turning on full `GCC=1` also touches non-bit-test switches (e.g., `regex +0.7%` ins; default `JT_MIN=5` under `GCC=1` regresses `regex +4.5%` ins), so the clean follow-up is a **narrow, default-off `BitTest`-only path ahead of `dense_switch`** rather than flipping `GCC=1` globally.
+- **Noise calibration:** `pgo` and `pgo-jt3` (`PLIRON_SWITCH_GCC=3`, explicit default) produced **byte-identical binaries on 8/8 apps**, yet `rust-html-rewriter` still varied by `0.75M` ins (`0.6%`) across runs.
+- **Codegen-quality kill list (for `fft-residual` queue):** `raw_vec/mod.rs:635` giant-frame spill (6 loads + 5 spill-stores) and `Encoding::decode_without_bom_handling` residue (`__rust_no_alloc_shim_is_unstable_v2`, two `panic_bounds_check`s, `decode_to_utf8_without_replacement`).
+
