@@ -162,8 +162,10 @@ impl FromStr for ConstantData {
             Err("Hexadecimal string must have some digits")
         } else if cleaned.len() % 2 != 0 {
             Err("Hexadecimal string must have an even number of digits")
-        } else if cleaned.len() > 32 {
-            Err("Hexadecimal string has too many digits to fit in a 128-bit vector")
+        } else if cleaned.len() > 128 {
+            // PLIRON: accept 256-bit (64 hex digits) and 512-bit (128 hex digits)
+            // vector literals printed by `ConstantData::fmt` (e.g. AVX `vconst.f64x4`).
+            Err("Hexadecimal string has too many digits to fit in a 512-bit vector")
         } else {
             let mut buffer = Vec::with_capacity((s.len() - 2) / 2);
             for i in (0..cleaned.len()).step_by(2) {
@@ -430,9 +432,19 @@ mod tests {
             "0x042",
             "Hexadecimal string must have an even number of digits",
         );
+        parse_ok(
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+        );
+        parse_ok(
+            "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+             202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+            "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+             202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        );
         parse_err(
-            "0x00000000000000000000000000000000000000000000000000",
-            "Hexadecimal string has too many digits to fit in a 128-bit vector",
+            &format!("0x{}", "00".repeat(65)),
+            "Hexadecimal string has too many digits to fit in a 512-bit vector",
         );
         parse_err("0xrstu", "Unable to parse as hexadecimal");
         parse_err("0x__", "Hexadecimal string must have some digits");

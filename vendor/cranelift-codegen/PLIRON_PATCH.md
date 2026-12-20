@@ -5042,3 +5042,14 @@ Regression: `pliron-clif-opt/tests/taildup_emitcse_allocs.rs`.
   additionally skips any block that breaks a fallthrough
   (`!prev_is_pred && next_is_not_succ && !in_loop`).
 Regression: `pliron-clif-opt/tests/edgemerge_inst.rs`.
+
+---
+
+Accept 256-bit and 512-bit hex literals in `ConstantData::from_str`
+(2026-12-19; `src/ir/constant.rs`):
+- Raises the `cleaned.len()` cap in `ConstantData::from_str` from `32` (128-bit)
+  to `128` (512-bit) so `clif-check` / `cranelift-reader` can round-trip 256-bit
+  and 512-bit vector constants emitted by `ConstantData::fmt` (e.g. AVX
+  `const0 = 0x<64 hex digits>` / `vconst.f64x4 const0` in `avx1_fma_f64_ops`).
+Regression: `ir::constant::tests::parse_constant_data`,
+`cranelift_reader::parser::tests::parse_wide_vector_constants`.

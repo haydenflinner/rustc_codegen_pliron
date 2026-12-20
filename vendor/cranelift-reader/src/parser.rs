@@ -727,6 +727,13 @@ impl<'a> Parser<'a> {
             // parse using a hexadecimal value, e.g. 0x000102...
             let uimm128 =
                 self.match_hexadecimal_constant("expected an immediate hexadecimal operand")?;
+            // PLIRON: return a parse error instead of panicking in `expand_to`
+            // now that `ConstantData::from_str` accepts 256/512-bit literals.
+            if uimm128.len() > expected_size {
+                return Err(self.error(&format!(
+                    "expected parsed constant to have {expected_size} bytes"
+                )));
+            }
             uimm128.expand_to(expected_size)
         };
 
@@ -3666,6 +3673,33 @@ mod tests {
                 .match_hexadecimal_constant("err message")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_wide_vector_constants() {
+        let src = "\
+function %avx_const() -> f64x4 {
+    const0 = 0x0000000000000000000000000000000000000000000000000000000000000000
+block0:
+    v0 = vconst.f64x4 const0
+    v1 = vconst.i64x4 0x0000000000000000000000000000000000000000000000000000000000000001
+    v2 = bitcast.f64x4 little v1
+    v3 = fadd.f64x4 v0, v2
+    return v3
+}";
+        let fs = parse_functions(src).expect("should parse 256-bit vector constants");
+        assert_eq!(fs.len(), 1);
+        let c0 = fs[0].dfg.constants.iter().next().unwrap().1;
+        assert_eq!(c0.len(), 32);
+
+        // Oversized hex literal for a 128-bit vector must return Err, not panic.
+        let bad = "\
+function %bad() -> i32x4 {
+block0:
+    v0 = vconst.i32x4 0x0000000000000000000000000000000000000000000000000000000000000001
+    return v0
+}";
+        assert!(parse_functions(bad).is_err());
     }
 
     #[test]
