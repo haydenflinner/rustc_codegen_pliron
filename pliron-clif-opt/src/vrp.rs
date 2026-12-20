@@ -16,7 +16,7 @@
 //! function; `PLIRON_VRP_STATS` is folded into `PLIRON_STATS`.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{Block, Function, Inst, InstBuilder, InstructionData, Opcode, Value, ValueDef};
 
 use crate::pipeline::{Analysis, CfgDtLa};
@@ -315,7 +315,353 @@ fn collect(
                 }
             }
         }
+    if pliron_cfg::env_is("PLIRON_SUB_BOUND_FOLD", "1") {
+        sub_bound_fixes(func, cfg, dt, fold_brif_same_pass, &mut fixes);
+    }
     fixes
+}
+
+/// Eliminate redundant `v + K <= base` and `v + K` wraparound checks when
+/// `v <= base - M` (`0 <= K <= M`) and `base >= M` dominates the test.
+///
+/// Matches safe-Rust bounded scan loops such as `lz4_flex::compress_internal`:
+/// `len >= 13; end = len - 12; while cur <= end { get_u64(cur) }`. Even LLVM
+/// leaves `cur + 8` overflow and `<= len` checks in the probe loop.
+/// `PLIRON_SUB_BOUND_FOLD=1` (default-off).
+fn sub_bound_fixes(
+    func: &Function,
+    cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
+    dt: &cranelift_codegen::dominator_tree::DominatorTree,
+    fold_brif_same_pass: bool,
+    fixes: &mut Vec<Fix>,
+) {
+    let iconst_of = |v: Value| -> Option<i64> {
+        let i = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst()?;
+        match func.dfg.insts[i] {
+            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+            _ => None,
+        }
+    };
+    // 1. Collect `bound = base - M` (1 <= M <= i64::MAX / 2, scalar i32/i64).
+    let mut sub_bounds: rustc_hash::FxHashMap<Value, (Value, u64)> = rustc_hash::FxHashMap::default();
+    let mut add_k: rustc_hash::FxHashMap<Value, (Value, u64)> = rustc_hash::FxHashMap::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Binary { opcode, args } = func.dfg.insts[i] else {
+                continue;
+            };
+            if !matches!(opcode, Opcode::Iadd | Opcode::Isub) {
+                continue;
+            }
+            let r = func.dfg.first_result(i);
+            let Some(bits) = bits_of(func.dfg.value_type(r)) else { continue };
+            if bits != 32 && bits != 64 {
+                continue;
+            }
+            let max_m = 1u64 << (bits - 2);
+            let (a0, a1) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+            match opcode {
+                Opcode::Iadd => {
+                    if let Some(c) = iconst_of(a1) {
+                        if c < 0 {
+                            let m = (c as i128).unsigned_abs() as u64;
+                            if (1..=max_m).contains(&m) {
+                                sub_bounds.insert(r, (a0, m));
+                            }
+                        } else if (c as u64) <= max_m {
+                            add_k.insert(r, (a0, c as u64));
+                        }
+                    } else if let Some(c) = iconst_of(a0) {
+                        if c < 0 {
+                            let m = (c as i128).unsigned_abs() as u64;
+                            if (1..=max_m).contains(&m) {
+                                sub_bounds.insert(r, (a1, m));
+                            }
+                        } else if (c as u64) <= max_m {
+                            add_k.insert(r, (a1, c as u64));
+                        }
+                    }
+                }
+                Opcode::Isub => {
+                    if let Some(c) = iconst_of(a1) {
+                        let m = c as u64;
+                        if (1..=max_m).contains(&m) {
+                            sub_bounds.insert(r, (a0, m));
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    if sub_bounds.is_empty() {
+        return;
+    }
+
+    // Parse an `icmp` into a `brif` arm's unsigned `base >= min_val` fact.
+    let brif_ge_const = |term: Inst, arm: usize| -> Option<(Value, u64)> {
+        let InstructionData::Brif { arg, .. } = func.dfg.insts[term] else { return None };
+        let ci = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst()?;
+        let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[ci] else { return None };
+        let cc = if arm == 0 { cond } else { cond.complement() };
+        let (a0, a1) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+        let (x, cc, k) = if let Some(c) = iconst_of(a1) {
+            (a0, cc, c as u64)
+        } else if let Some(c) = iconst_of(a0) {
+            (a1, cc.swap_args(), c as u64)
+        } else {
+            return None;
+        };
+        match cc {
+            IntCC::UnsignedGreaterThanOrEqual => Some((x, k)),
+            IntCC::UnsignedGreaterThan => Some((x, k.checked_add(1)?)),
+            _ => None,
+        }
+    };
+
+    // Parse an `icmp` into a `brif` arm's unsigned `lhs <= rhs` fact.
+    let brif_le_val = |term: Inst, arm: usize| -> Option<(Value, Value)> {
+        let InstructionData::Brif { arg, .. } = func.dfg.insts[term] else { return None };
+        let ci = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst()?;
+        let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[ci] else { return None };
+        let cc = if arm == 0 { cond } else { cond.complement() };
+        let (a0, a1) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+        match cc {
+            IntCC::UnsignedLessThanOrEqual => Some((a0, a1)),
+            IntCC::UnsignedGreaterThanOrEqual => Some((a1, a0)),
+            _ => None,
+        }
+    };
+
+    // 2. Collect edge guards on single-predecessor blocks and per-edge facts.
+    let mut ge_guards: rustc_hash::FxHashMap<Value, Vec<(Block, u64)>> = rustc_hash::FxHashMap::default();
+    let mut le_guards: rustc_hash::FxHashMap<(Value, Value), Vec<Block>> = rustc_hash::FxHashMap::default();
+    let mut le_val_all: rustc_hash::FxHashMap<(Value, Value), Vec<Block>> = rustc_hash::FxHashMap::default();
+    let mut ge_pending_sub: Vec<(Value, Value, Block, u64)> = Vec::new();
+    for b in func.layout.blocks() {
+        let mut preds = cfg.pred_iter(b);
+        let (Some(pr), None) = (preds.next(), preds.next()) else { continue };
+        let InstructionData::Brif { blocks, .. } = func.dfg.insts[pr.inst] else { continue };
+        let b0 = blocks[0].block(&func.dfg.value_lists);
+        let b1 = blocks[1].block(&func.dfg.value_lists);
+        if b0 == b1 {
+            continue;
+        }
+        let arm = if b0 == b { 0 } else if b1 == b { 1 } else { continue };
+        if let Some((x, k)) = brif_ge_const(pr.inst, arm) {
+            ge_guards.entry(x).or_default().push((b, k));
+            if let Some(xi) = func.dfg.value_def(x).inst()
+                && let InstructionData::Binary {
+                    opcode: Opcode::Isub,
+                    args,
+                } = func.dfg.insts[xi]
+            {
+                let base = func.dfg.resolve_aliases(args[0]);
+                let sub = func.dfg.resolve_aliases(args[1]);
+                ge_pending_sub.push((base, sub, b, k));
+            }
+        }
+        if let Some((lo, hi)) = brif_le_val(pr.inst, arm) {
+            le_val_all.entry((lo, hi)).or_default().push(b);
+            if sub_bounds.contains_key(&hi) {
+                le_guards.entry((lo, hi)).or_default().push(b);
+            }
+        }
+    }
+    // If `diff = base - sub`, `sub <= base` dominates `b`, and `diff >= k` at `b`,
+    // then `base - sub` cannot underflow so `base >= k` holds at `b`.
+    for (base, sub, b, k) in ge_pending_sub {
+        if le_val_all
+            .get(&(sub, base))
+            .is_some_and(|gs| gs.iter().any(|&g| dt.dominates(g, b, &func.layout)))
+        {
+            ge_guards.entry(base).or_default().push((b, k));
+        }
+    }
+
+    let edge_proves_le = |pred_b: Block, pred_t: Inst, target: Block, arg: Value, bound: Value| -> bool {
+        if let InstructionData::Brif { blocks, .. } = func.dfg.insts[pred_t] {
+            let b0 = blocks[0].block(&func.dfg.value_lists);
+            let b1 = blocks[1].block(&func.dfg.value_lists);
+            if b0 != b1 {
+                let arm = if b0 == target { Some(0) } else if b1 == target { Some(1) } else { None };
+                if let Some(arm) = arm
+                    && brif_le_val(pred_t, arm) == Some((arg, bound))
+                {
+                    return true;
+                }
+            }
+        }
+        le_guards
+            .get(&(arg, bound))
+            .is_some_and(|gs| gs.iter().any(|&g| dt.dominates(g, pred_b, &func.layout)))
+    };
+
+    let base_ge_at = |base: Value, m: u64, at: Block| -> bool {
+        ge_guards
+            .get(&base)
+            .is_some_and(|gs| gs.iter().any(|&(g, k)| k >= m && dt.dominates(g, at, &func.layout)))
+    };
+
+    // 3. Derive block-param `p <= bound` when every incoming edge proves it.
+    let mut param_le: rustc_hash::FxHashMap<Value, Vec<(Block, Value, u64)>> = rustc_hash::FxHashMap::default();
+    for b in func.layout.blocks() {
+        let params: Vec<Value> = func.dfg.block_params(b).to_vec();
+        if params.is_empty() {
+            continue;
+        }
+        let preds: Vec<_> = cfg.pred_iter(b).collect();
+        if preds.is_empty() || preds.len() > 16 {
+            continue;
+        }
+        for (k, &pv) in params.iter().enumerate() {
+            // Collect candidate `bound` from the first non-self predecessor edge.
+            let mut cands: Vec<Value> = Vec::new();
+            for &pr in &preds {
+                let Some(bc) = func.dfg.insts[pr.inst]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    .iter()
+                    .find(|bc| bc.block(&func.dfg.value_lists) == b)
+                else {
+                    cands.clear();
+                    break;
+                };
+                let Some(av) = bc.args(&func.dfg.value_lists).nth(k).and_then(|a| a.as_value()) else {
+                    cands.clear();
+                    break;
+                };
+                let av = func.dfg.resolve_aliases(av);
+                if av == pv {
+                    continue;
+                }
+                if let InstructionData::Brif { blocks, .. } = func.dfg.insts[pr.inst] {
+                    let b0 = blocks[0].block(&func.dfg.value_lists);
+                    let b1 = blocks[1].block(&func.dfg.value_lists);
+                    if b0 != b1 {
+                        let arm = if b0 == b { 0 } else { 1 };
+                        if let Some((lo, hi)) = brif_le_val(pr.inst, arm)
+                            && lo == av
+                            && sub_bounds.contains_key(&hi)
+                        {
+                            cands.push(hi);
+                            break;
+                        }
+                    }
+                }
+                if let Some((&(_, hi), _)) = le_guards.iter().find(|((lo, _), gs)| {
+                    *lo == av && gs.iter().any(|&g| dt.dominates(g, pr.block, &func.layout))
+                }) {
+                    cands.push(hi);
+                    break;
+                }
+            }
+            for bound in cands {
+                let Some(&(base, m)) = sub_bounds.get(&bound) else { continue };
+                let Some(bound_i) = func.dfg.value_def(bound).inst() else { continue };
+                let Some(bound_b) = func.layout.inst_block(bound_i) else { continue };
+                if !dt.dominates(bound_b, b, &func.layout) || !base_ge_at(base, m, b) {
+                    continue;
+                }
+                let all_ok = preds.iter().all(|&pr| {
+                    let mut dests = func.dfg.insts[pr.inst]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        .iter()
+                        .filter(|bc| bc.block(&func.dfg.value_lists) == b);
+                    let (Some(bc), None) = (dests.next(), dests.next()) else { return false };
+                    let Some(av) = bc.args(&func.dfg.value_lists).nth(k).and_then(|a| a.as_value()) else {
+                        return false;
+                    };
+                    let av = func.dfg.resolve_aliases(av);
+                    av == pv || edge_proves_le(pr.block, pr.inst, b, av, bound)
+                });
+                if all_ok {
+                    param_le.entry(pv).or_default().push((b, base, m));
+                    break;
+                }
+            }
+        }
+    }
+
+    let prove_le_sub = |v: Value, at: Block| -> Option<(Value, u64)> {
+        if let Some(fs) = param_le.get(&v)
+            && let Some(&(_, base, m)) = fs.iter().find(|&&(db, _, _)| dt.dominates(db, at, &func.layout))
+        {
+            return Some((base, m));
+        }
+        for (&(lo, bound), gs) in &le_guards {
+            if lo == v
+                && let Some(&(base, m)) = sub_bounds.get(&bound)
+                && base_ge_at(base, m, at)
+                && gs.iter().any(|&g| dt.dominates(g, at, &func.layout))
+            {
+                return Some((base, m));
+            }
+        }
+        None
+    };
+
+    // 4. Fold `icmp`s settled by `v <= base - M` (base >= M).
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[i] else {
+                continue;
+            };
+            let (a0, a1) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+            let mut truth: Option<bool> = None;
+            // Case A: overflow test between `v` and `v + K` (`0 <= K <= M`).
+            for (s, v, cc) in [(a0, a1, cond), (a1, a0, cond.swap_args())] {
+                if let Some(&(sv, k)) = add_k.get(&s)
+                    && sv == v
+                    && let Some((_, m)) = prove_le_sub(v, b)
+                    && k <= m
+                {
+                    truth = match cc {
+                        IntCC::UnsignedLessThan => Some(false),
+                        IntCC::UnsignedGreaterThanOrEqual => Some(true),
+                        _ => None,
+                    };
+                    if truth.is_some() {
+                        break;
+                    }
+                }
+            }
+            // Case B: upper-bound test between `v + K` and `base` (`0 <= K <= M`).
+            if truth.is_none() {
+                for (s, base_cmp, cc) in [(a0, a1, cond), (a1, a0, cond.swap_args())] {
+                    if let Some(&(v, k)) = add_k.get(&s)
+                        && let Some((base, m)) = prove_le_sub(v, b)
+                        && base == base_cmp
+                        && k <= m
+                    {
+                        truth = match cc {
+                            IntCC::UnsignedLessThanOrEqual => Some(true),
+                            IntCC::UnsignedGreaterThan => Some(false),
+                            IntCC::UnsignedLessThan if k < m => Some(true),
+                            IntCC::UnsignedGreaterThanOrEqual if k < m => Some(false),
+                            _ => None,
+                        };
+                        if truth.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(tv) = truth else { continue };
+            let r = func.dfg.first_result(i);
+            let mut folded_brif = false;
+            if fold_brif_same_pass
+                && let Some(t) = func.layout.last_inst(b)
+                && let InstructionData::Brif { arg, .. } = func.dfg.insts[t]
+                && func.dfg.resolve_aliases(arg) == r
+            {
+                fixes.push(Fix::Jump(t, usize::from(!tv)));
+                folded_brif = true;
+            }
+            if !folded_brif {
+                fixes.push(Fix::Const(r, i64::from(tv)));
+            }
+        }
+    }
 }
 
 fn apply(func: &mut Function, an: &mut Analysis, fixes: Vec<Fix>) -> usize {

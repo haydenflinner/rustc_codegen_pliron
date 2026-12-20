@@ -9916,6 +9916,179 @@ fn divchk(pos: &mut FuncCursor, inst: Inst, cond: IntCC, args: [Value; 2], ty: T
 /// `umul_overflow → imul` rewrite (`ovf`) only produces the plain
 /// `imul x, 10` there. x64 only — the `·2^k` tail is a real extra
 /// inst everywhere else.
+/// `(x << k) * C` -> `x * (C << k)` (exact mod `2^W` for constant `k`, `C`).
+/// Cranelift's `arithmetic.isle:733` handles only `k == 1`; multiplicative
+/// hashes such as `lz4_flex`'s `((x << 24) * 0x00cf_1bbc_dcbb) >> 52` keep an
+/// extra shift on every probe (`PLIRON_MUL_SHL_FOLD=1`, default-off).
+fn mul_shl_fold(func: &mut Function) -> usize {
+    let mut edits: Vec<(Inst, Value, types::Type, u64)> = Vec::new();
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            let InstructionData::Binary {
+                opcode: Opcode::Imul,
+                args,
+            } = func.dfg.insts[inst]
+            else {
+                continue;
+            };
+            let res = func.dfg.first_result(inst);
+            let ty = func.dfg.value_type(res);
+            if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+                continue;
+            }
+            let hit = (0..2).find_map(|i| {
+                let c = iconst(func, args[i])? as u64;
+                let other = func.dfg.resolve_aliases(args[1 - i]);
+                let si = func.dfg.value_def(other).inst()?;
+                let InstructionData::Binary {
+                    opcode: Opcode::Ishl,
+                    args: sargs,
+                } = func.dfg.insts[si]
+                else {
+                    return None;
+                };
+                let k = iconst(func, sargs[1])? as u64;
+                let x = func.dfg.resolve_aliases(sargs[0]);
+                Some((x, c, k))
+            });
+            let Some((x, c, k)) = hit else { continue };
+            let sh = (k as u32) & (ty.bits() - 1);
+            if sh == 0 {
+                continue;
+            }
+            let c_new = c.wrapping_shl(sh) & umax_ty(ty);
+            edits.push((inst, x, ty, c_new));
+        }
+    }
+    let n = edits.len();
+    for (inst, x, ty, c_new) in edits {
+        let mut pos = FuncCursor::new(func).at_inst(inst);
+        if c_new == 0 {
+            let r = pos.func.dfg.first_result(inst);
+            let z = pos.ins().iconst(ty, 0);
+            pos.func.dfg.clear_results(inst);
+            pos.func.dfg.change_to_alias(r, z);
+            pos.func.layout.remove_inst(inst);
+        } else {
+            let kc = pos.ins().iconst(ty, c_new as i64);
+            pos.func.replace(inst).imul(x, kc);
+        }
+    }
+    n
+}
+
+/// Fold `iadd.T(ireduce.T(a), ireduce.T(b))` to `ireduce.T(s)` when the same
+/// block already computes `s = iadd.W(a, b)` (or `b, a`). Eliminates the
+/// duplicate narrow add in `lz4_flex::compress_internal`'s hash update
+/// (`PLIRON_RED_ADD_CSE=1`, default-off).
+fn red_add_cse(func: &mut Function) -> usize {
+    let mut n = 0;
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    for b in blocks {
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        // Map canonical wide pair -> (first index, inst, result).
+        let mut wide: rustc_hash::FxHashMap<(Value, Value), (usize, Inst, Value)> =
+            rustc_hash::FxHashMap::default();
+        let mut pos_in_b: rustc_hash::FxHashMap<Value, usize> = rustc_hash::FxHashMap::default();
+        for (idx, &i) in insts.iter().enumerate() {
+            for &r in func.dfg.inst_results(i) {
+                pos_in_b.insert(func.dfg.resolve_aliases(r), idx);
+            }
+            let InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let res = func.dfg.first_result(i);
+            let ty = func.dfg.value_type(res);
+            if !ty.is_int() || ty.is_vector() {
+                continue;
+            }
+            let a = func.dfg.resolve_aliases(args[0]);
+            let c = func.dfg.resolve_aliases(args[1]);
+            let key = if a.as_u32() <= c.as_u32() { (a, c) } else { (c, a) };
+            wide.entry(key).or_insert((idx, i, res));
+        }
+        if wide.is_empty() {
+            continue;
+        }
+        let reduce_src = |func: &Function, v: Value, dst_ty: types::Type| -> Option<Value> {
+            let rv = func.dfg.resolve_aliases(v);
+            let di = func.dfg.value_def(rv).inst()?;
+            let InstructionData::Unary {
+                opcode: Opcode::Ireduce,
+                arg,
+            } = func.dfg.insts[di]
+            else {
+                return None;
+            };
+            if func.dfg.value_type(rv) != dst_ty {
+                return None;
+            }
+            Some(func.dfg.resolve_aliases(arg))
+        };
+        let mut moved: rustc_hash::FxHashSet<Inst> = rustc_hash::FxHashSet::default();
+        for (idx, &i) in insts.iter().enumerate() {
+            let InstructionData::Binary {
+                opcode: Opcode::Iadd,
+                args,
+            } = func.dfg.insts[i]
+            else {
+                continue;
+            };
+            let res = func.dfg.first_result(i);
+            let dst_ty = func.dfg.value_type(res);
+            if !dst_ty.is_int() || dst_ty.is_vector() {
+                continue;
+            }
+            let (Some(a), Some(c)) = (
+                reduce_src(func, args[0], dst_ty),
+                reduce_src(func, args[1], dst_ty),
+            ) else {
+                continue;
+            };
+            let wide_ty = func.dfg.value_type(a);
+            if wide_ty != func.dfg.value_type(c) || wide_ty.bits() <= dst_ty.bits() {
+                continue;
+            }
+            let key = if a.as_u32() <= c.as_u32() { (a, c) } else { (c, a) };
+            let Some(&(widx, wi, wres)) = wide.get(&key) else {
+                continue;
+            };
+            if wi == i {
+                continue;
+            }
+            // If `wi` sits later in this block, it is pure so hoist it before
+            // `i` provided both operands are already available before `i`.
+            if widx > idx {
+                if moved.contains(&wi) {
+                    continue;
+                }
+                let ok_a = pos_in_b.get(&a).is_none_or(|&p| p < idx);
+                let ok_c = pos_in_b.get(&c).is_none_or(|&p| p < idx);
+                if !(ok_a && ok_c) {
+                    continue;
+                }
+                func.layout.remove_inst(wi);
+                func.layout.insert_inst(wi, i);
+                moved.insert(wi);
+                if let Some(slot) = wide.get_mut(&key) {
+                    slot.0 = idx;
+                }
+            }
+            let mut pos = FuncCursor::new(func).at_inst(i);
+            let nr = pos.ins().ireduce(dst_ty, wres);
+            pos.func.dfg.clear_results(i);
+            pos.func.dfg.change_to_alias(res, nr);
+            pos.func.layout.remove_inst(i);
+            n += 1;
+        }
+    }
+    n
+}
+
 fn mulea_sweep(func: &mut Function) -> usize {
     let mut n = 0;
     let mut uses: Option<crate::uses::Uses> = None;
@@ -11725,6 +11898,12 @@ fn post_sweep(func: &mut Function, x64: bool) -> usize {
             pos.func.layout.remove_inst(i);
             n += 1;
         }
+    }
+    if crate::env_is("PLIRON_MUL_SHL_FOLD", "1") {
+        n += mul_shl_fold(func);
+    }
+    if crate::env_is("PLIRON_RED_ADD_CSE", "1") {
+        n += red_add_cse(func);
     }
     if x64 && crate::pass_enabled("PLIRON_FPEEL64_IMULEA") {
         n += mulea_sweep(func);
