@@ -346,3 +346,11 @@ through loop latches `licm` still needs structured), `egraph` / `unroll2` or
 `loopidiom` (querying idiom recognition before algebraic rewrites obscure it),
 and `punroll` / `loopvec` (avoiding partial unrolling of loops `loopvec` is
 about to widen).
+
+### Gate verification for `PLIRON_UNROLL_KEEP_VEC` `DEFAULT_ON` (`74d6dc20`)
+
+- macOS full gate (`PLIRON_PROFILE=fast python3 harness/gate.py`):
+  `passed — 159 jobs in 788.6s (74d6dc20)`.
+- `big-vps` x64 full gate (`PLIRON_PROFILE=fast python3 harness/gate.py`):
+  `passed — 161 jobs in 627.4s` (including `corpus:std 7.6s`,
+  `corpus:smoke 121.7s`, `fuzzreg 183.9s`, `unit 561.7s`).
