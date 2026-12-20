@@ -27,6 +27,20 @@ pub struct VFacts {
     /// `iadd`/`isub`/`imul` result -> its `NSW | NUW` bits and the
     /// opcode and operands they were given for.
     pub nw: FxHashMap<Value, Nw>,
+    /// Pointer `iadd` result from a `gep nuw` (`PLIRON_LOOPIDIOM_NUW=1`),
+    /// kept separate from `nw` so `vrp`/`ranges` stay untouched when
+    /// `PLIRON_VFACTS` is off.
+    pub gep_nuw: FxHashMap<Value, GepNuw>,
+}
+
+/// Recorded `gep nuw` pointer `iadd` (`args[0] + args[1]`), keeping enough
+/// shape to survive `egraph` deduplicating `iconst K` or strength-reducing
+/// `idx * 2` to `idx + idx` / `idx << 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GepNuw {
+    pub args: [Value; 2],
+    pub const_off: Option<u64>,
+    pub scaled_off: Option<(Value, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +52,83 @@ pub struct Nw {
 
 impl VFacts {
     pub fn is_empty(&self) -> bool {
-        self.range.is_empty() && self.nw.is_empty()
+        self.range.is_empty() && self.nw.is_empty() && self.gep_nuw.is_empty()
+    }
+
+    /// Operands of `v` if `v` is still defined by the `iadd` recorded in
+    /// `gep_nuw` (or `nw` with `NUW`), up to alias resolution and `egraph`
+    /// `iconst` GVN / power-of-two `imul` strength reduction.
+    pub fn gep_nuw_iadd_args(&self, func: &Function, v: Value) -> Option<[Value; 2]> {
+        let same = |a: Value, b: Value| match (
+            func.dfg.try_resolve_aliases(a),
+            func.dfg.try_resolve_aliases(b),
+        ) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        };
+        let ValueDef::Result(inst, 0) = func.dfg.value_def(v) else {
+            return None;
+        };
+        let InstructionData::Binary { opcode, args } = func.dfg.insts[inst] else {
+            return None;
+        };
+        if opcode != Opcode::Iadd {
+            return None;
+        }
+        if let Some(g) = self.gep_nuw.get(&v) {
+            let off_matches = |cur: Value| {
+                if same(cur, g.args[1]) {
+                    return true;
+                }
+                if let Some(k) = g.const_off
+                    && let ValueDef::Result(ci, 0) = func.dfg.value_def(cur)
+                    && let InstructionData::UnaryImm {
+                        opcode: Opcode::Iconst,
+                        imm,
+                    } = func.dfg.insts[ci]
+                    && (imm.bits() as u64) == k
+                {
+                    return true;
+                }
+                if let Some((idx, scale)) = g.scaled_off
+                    && let ValueDef::Result(oi, 0) = func.dfg.value_def(cur)
+                {
+                    match func.dfg.insts[oi] {
+                        InstructionData::Binary {
+                            opcode: Opcode::Iadd,
+                            args: [x, y],
+                        } if scale == 2 && same(x, idx) && same(y, idx) => return true,
+                        InstructionData::Binary {
+                            opcode: Opcode::Ishl,
+                            args: [x, y],
+                        } if scale.is_power_of_two()
+                            && same(x, idx)
+                            && let ValueDef::Result(si, 0) = func.dfg.value_def(y)
+                            && let InstructionData::UnaryImm {
+                                opcode: Opcode::Iconst,
+                                imm,
+                            } = func.dfg.insts[si]
+                            && (imm.bits() as u32) == scale.trailing_zeros() =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            };
+            if (same(args[0], g.args[0]) && off_matches(args[1]))
+                || (same(args[1], g.args[0]) && off_matches(args[0]))
+            {
+                return Some(args);
+            }
+            return None;
+        }
+        let nw = self.nw.get(&v)?;
+        if (nw.bits & NUW) == 0 || nw.op != Opcode::Iadd {
+            return None;
+        }
+        (same(args[0], nw.args[0]) && same(args[1], nw.args[1])).then_some(args)
     }
 
     /// `v`'s no-wrap bits, while `v` is still defined by the operation
@@ -52,6 +142,26 @@ impl VFacts {
             _ => false,
         };
         (opcode == nw.op && same(args[0], nw.args[0]) && same(args[1], nw.args[1])).then_some(nw.bits)
+    }
+
+    /// Resolve recorded `gep_nuw` operand aliases while alias chains are still
+    /// live (before `egraph` resolves/tombstones them).
+    pub fn retarget_aliases(&mut self, func: &Function) {
+        if self.gep_nuw.is_empty() {
+            return;
+        }
+        for g in self.gep_nuw.values_mut() {
+            for a in &mut g.args {
+                if let Some(r) = func.dfg.try_resolve_aliases(*a) {
+                    *a = r;
+                }
+            }
+            if let Some((idx, _)) = g.scaled_off.as_mut()
+                && let Some(r) = func.dfg.try_resolve_aliases(*idx)
+            {
+                *idx = r;
+            }
+        }
     }
 
     /// Whether `x` (the value's bits, zero-extended) satisfies `v`'s range.

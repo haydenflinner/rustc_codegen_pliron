@@ -548,6 +548,11 @@ static VFACTS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::en
 static VFACTS_RANGE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| *VFACTS && !crate::env_is("PLIRON_VFACTS_RANGE", "0"));
 static VFACTS_NW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| *VFACTS && !crate::env_is("PLIRON_VFACTS_NW", "0"));
+/// Opt-in (`PLIRON_LOOPIDIOM_NUW=1`): record `gep nuw` pointer `iadd` results
+/// into `vfacts.gep_nuw` so `loopidiom::trips_ptr` can drop redundant
+/// wraparound guards without waking `vrp`/`ranges`.
+static LOOPIDIOM_NUW: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| crate::env_is("PLIRON_LOOPIDIOM_NUW", "1"));
 
 fn lowerfree() -> bool {
     crate::env_is("PLIRON_LOWERFREE", "1")
@@ -9384,6 +9389,24 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     self.vfacts.nw.insert(v, Nw { bits: NUW, op: opcode, args });
                 }
             }
+            if *LOOPIDIOM_NUW
+                && let cranelift_codegen::ir::ValueDef::Result(i, 0) =
+                    self.b.func.dfg.value_def(addr)
+                && let cranelift_codegen::ir::InstructionData::Binary {
+                    opcode: cranelift_codegen::ir::Opcode::Iadd,
+                    args,
+                } = self.b.func.dfg.insts[i]
+                && !self.vfacts.gep_nuw.contains_key(&addr)
+            {
+                self.vfacts.gep_nuw.insert(
+                    addr,
+                    pliron_clif_opt::vfacts::GepNuw {
+                        args,
+                        const_off: None,
+                        scaled_off: Some((x, scale)),
+                    },
+                );
+            }
         }
         addr
     }
@@ -9505,6 +9528,28 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             .b
                             .ins()
                             .iadd_imm_s(addr, (c as i64).wrapping_mul(scale as i64));
+                        if *LOOPIDIOM_NUW
+                            && gep_nuw
+                            && c > 0
+                            && c.checked_mul(scale as i128)
+                                .is_some_and(|o| o > 0 && o <= i64::MAX as i128)
+                            && let cranelift_codegen::ir::ValueDef::Result(i, 0) =
+                                self.b.func.dfg.value_def(addr)
+                            && let cranelift_codegen::ir::InstructionData::Binary {
+                                opcode: cranelift_codegen::ir::Opcode::Iadd,
+                                args,
+                            } = self.b.func.dfg.insts[i]
+                            && !self.vfacts.gep_nuw.contains_key(&addr)
+                        {
+                            self.vfacts.gep_nuw.insert(
+                                addr,
+                                pliron_clif_opt::vfacts::GepNuw {
+                                    args,
+                                    const_off: Some((c as i64).wrapping_mul(scale as i64) as u64),
+                                    scaled_off: None,
+                                },
+                            );
+                        }
                     }
                 }
                 (None, GepIndex::Value(v)) => addr = self.dyn_index(addr, *v, scale, gep_nuw),

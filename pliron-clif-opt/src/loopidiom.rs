@@ -1904,6 +1904,19 @@ pub fn plan(
     lp: Loop,
     noalias: &FxHashSet<Value>,
 ) -> Option<Plan> {
+    plan_with(func, ps, cfg, dt, la, lp, noalias, None)
+}
+
+pub fn plan_with(
+    func: &Function,
+    ps: &VMap<Value>,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    la: &LoopAnalysis,
+    lp: Loop,
+    noalias: &FxHashSet<Value>,
+    vfacts: Option<&crate::vfacts::VFacts>,
+) -> Option<Plan> {
     let info = gather(func, cfg, dt, la, lp)?;
     let kinds = param_kinds(func, &info);
     // Collect the store, any load, and reject everything else that is not a
@@ -2042,10 +2055,67 @@ pub fn plan(
             matches!(func.dfg.insts[l], InstructionData::Load { arg, .. } if func.dfg.resolve_aliases(arg) == cnt.iv)
         });
     let (len, mut preds) = if iv_is_addr {
-        let Some(t) = trips_ptr(&cnt, size) else {
+        let Some((len, mut preds)) = trips_ptr(&cnt, size) else {
             why!("trips_ptr: {:?}", la.loop_header(lp));
         };
-        t
+        if crate::env_is("PLIRON_LOOPIDIOM_NUW", "1")
+            && let Some(vf) = vfacts
+            && let Some([a, b]) = vf.gep_nuw_iadd_args(func, cnt.bound)
+        {
+            let iv0 = func.dfg.resolve_aliases(cnt.iv0);
+            let ar = func.dfg.resolve_aliases(a);
+            let br = func.dfg.resolve_aliases(b);
+            let other = if ar == iv0 {
+                Some(br)
+            } else if br == iv0 {
+                Some(ar)
+            } else {
+                None
+            };
+            if let Some(off) = other {
+                // `gep nuw` guarantees `cnt.iv0 + off` does not wrap unsigned,
+                // so `cnt.bound >=u cnt.iv0` holds unconditionally.
+                preds.retain(|pr| {
+                    !matches!(
+                        pr,
+                        Pred::Cmp(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            Ins::Val(hi),
+                            Ins::Val(lo),
+                        ) if *hi == cnt.bound && *lo == cnt.iv0
+                    )
+                });
+                let aligned = iconst(func, off).is_some_and(|k| k >= 0 && k % size == 0)
+                    || matches!(
+                        func.dfg.value_def(off),
+                        ValueDef::Result(oi, 0)
+                            if match func.dfg.insts[oi] {
+                                InstructionData::Binary {
+                                    opcode: Opcode::Imul,
+                                    args: [x, y],
+                                } => iconst(func, x).is_some_and(|k| k >= 0 && k % size == 0)
+                                    || iconst(func, y).is_some_and(|k| k >= 0 && k % size == 0),
+                                InstructionData::Binary {
+                                    opcode: Opcode::Iadd,
+                                    args: [x, y],
+                                } => size == 2
+                                    && func.dfg.resolve_aliases(x) == func.dfg.resolve_aliases(y),
+                                InstructionData::Binary {
+                                    opcode: Opcode::Ishl,
+                                    args: [_, s],
+                                } => size > 0
+                                    && (size as u64).is_power_of_two()
+                                    && iconst(func, s)
+                                        .is_some_and(|k| k >= 0 && k >= size.trailing_zeros() as i64),
+                                _ => false,
+                            }
+                    );
+                if aligned {
+                    preds.retain(|pr| !matches!(pr, Pred::Aligned(_, s) if *s == size));
+                }
+            }
+        }
+        (len, preds)
     } else {
         let Some((count, preds)) = trips_idx(&cnt) else {
             why!("trips_idx: {:?}", la.loop_header(lp));
@@ -3265,6 +3335,17 @@ pub fn run(
     tcfg: cranelift_codegen::isa::TargetFrontendConfig,
     fname: &str,
 ) -> usize {
+    run_with(func, an, noalias, tcfg, fname, None)
+}
+
+pub fn run_with(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    noalias: &FxHashSet<Value>,
+    tcfg: cranelift_codegen::isa::TargetFrontendConfig,
+    fname: &str,
+    vfacts: Option<&crate::vfacts::VFacts>,
+) -> usize {
     // A libcall inside `memset`/`memcpy` itself would be an infinite call cycle.
     if ["memset", "memcpy", "memmove", "memcmp", "bcmp"]
         .iter()
@@ -3285,7 +3366,7 @@ pub fn run(
             if done.contains(&la.loop_header(lp)) {
                 continue;
             }
-            if let Some(p) = plan(func, &ps, cfg, dt, la, lp, noalias) {
+            if let Some(p) = plan_with(func, &ps, cfg, dt, la, lp, noalias, vfacts) {
                 if debug {
                     if pliron_cfg::tracing_on() {
                         tracing::debug!(target: "pliron::loopidiom", "idiom {fname}: loop {:?} -> {}",

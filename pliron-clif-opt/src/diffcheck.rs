@@ -3314,6 +3314,25 @@ impl OwnedFacts {
                             out.vfacts.nw.insert(v, crate::vfacts::Nw { bits, op, args: [a, b] });
                         }
                     }
+                    "vgepnuw" if parts.len() == 4 => {
+                        if let (Some(v), Some(a), Some(b)) =
+                            (val(parts[0]), val(parts[1]), val(parts[2]))
+                        {
+                            let const_off = if parts[3] == "-" {
+                                None
+                            } else {
+                                parts[3].parse().ok()
+                            };
+                            out.vfacts.gep_nuw.insert(
+                                v,
+                                crate::vfacts::GepNuw {
+                                    args: [a, b],
+                                    const_off,
+                                    scaled_off: None,
+                                },
+                            );
+                        }
+                    }
                     "nowrite" if parts.len() == 2 => {
                         if let Some(r) = fref(parts[0]) {
                             out.nowrite.insert(r, parts[1] == "1");
@@ -3433,6 +3452,20 @@ pub fn facts_header(f: &Function, facts: &Facts) -> String {
             vf.nw.iter().map(|(v, n)| format!("{v}:{}:{}:{}:{}", n.bits, n.op, n.args[0], n.args[1])).collect(),
         );
         let _ = write!(s, " vrange={vrange} vnw={vnw}");
+        if !vf.gep_nuw.is_empty() {
+            let vgepnuw = sorted(
+                vf.gep_nuw
+                    .iter()
+                    .map(|(v, g)| {
+                        let k = g
+                            .const_off
+                            .map_or_else(|| "-".to_string(), |k| k.to_string());
+                        format!("{v}:{}:{}:{k}", g.args[0], g.args[1])
+                    })
+                    .collect(),
+            );
+            let _ = write!(s, " vgepnuw={vgepnuw}");
+        }
     }
     if let Some(n) = &facts.self_name {
         let _ = write!(s, " self={n}");

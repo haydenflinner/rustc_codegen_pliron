@@ -891,6 +891,13 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
         &mut h,
         p.vfacts.nw.iter().map(|(&v, nw)| (v.index(), nw.bits)),
     );
+    seq_hash(
+        &mut h,
+        p.vfacts
+            .gep_nuw
+            .iter()
+            .map(|(&v, g)| (v.index(), g.const_off, g.scaled_off.map(|(_, s)| s))),
+    );
     seq_hash(&mut h, p.nounwind.iter());
     seq_hash(&mut h, p.wclean.iter().map(|&(i, a)| (i.index(), a)));
     seq_hash(

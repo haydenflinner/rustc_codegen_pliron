@@ -3193,6 +3193,7 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let mut cp = ControlPlane::default();
     // The egraph indexes values directly; our passes leave
     // `Value` aliases it doesn't resolve.
+    p.vfacts.retarget_aliases(&p.clctx.func);
     p.clctx.func.dfg.resolve_all_aliases();
     p.clctx.compute_cfg();
     p.clctx.compute_domtree();
@@ -3351,6 +3352,7 @@ fn demote_speculated(p: &mut Pipe, speculated: &FxHashMap<Inst, (Block, bool)>) 
             }
             p.vfacts.range.remove(&v);
             p.vfacts.nw.remove(&v);
+            p.vfacts.gep_nuw.remove(&v);
         }
     }
 }
@@ -3443,7 +3445,7 @@ fn s_revnorm(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_loopidiom(p: &mut Pipe, an: &mut Analysis) -> usize {
-    loopidiom::run(&mut p.clctx.func, an, p.noalias, p.tcfg, p.fname)
+    loopidiom::run_with(&mut p.clctx.func, an, p.noalias, p.tcfg, p.fname, Some(p.vfacts))
 }
 
 // The Hacker's Delight trailing-zeros loop `lb=1; while n%(lb*2)==0
