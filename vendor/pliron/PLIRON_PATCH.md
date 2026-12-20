@@ -73,7 +73,9 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
 - **Span-pool compaction** (`src/context.rs`): at a pass boundary
   `Context::compact_ir_pools` rebuilds each flat span pool with only the
   entries live spans still reference, rewriting span offsets but not the
-  entries' order or contents. Empty spans can carry stale nonzero offsets;
+  entries' order or contents, with `+(total / 64).max(64)` headroom so
+  post-compaction tail passes do not immediately double every pool.
+  Empty spans can carry stale nonzero offsets;
   they receive any valid compacted offset because they own no entries.
   The embedder invokes it under `PLIRON_IRCOMPACT=1`.
 - **Cross-context replication visibility** (`src/operation.rs`,

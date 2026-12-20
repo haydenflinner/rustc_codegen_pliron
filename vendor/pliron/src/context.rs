@@ -241,6 +241,17 @@ impl Context {
             false
         }
 
+        fn compact_cap(total: usize) -> usize {
+            if total == 0 {
+                0
+            } else {
+                // Keep ~1.5% headroom so a handful of `iropt_tail` pushes do
+                // not immediately double every compacted pool (syn/ra cgu-1:
+                // +26.5/+29.0 MiB capacity jump at `pre-lower`).
+                total + (total / 64).max(64)
+            }
+        }
+
         macro_rules! compact_op_pool {
             ($pool:ident, $field:ident) => {{
                 let mut owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
@@ -259,7 +270,7 @@ impl Context {
                     let before = self.$pool.borrow().len();
                     let old = core::mem::take(self.$pool.get_mut());
                     let total: usize = owners.iter().map(|&(_, len, _)| len as usize).sum();
-                    let mut new = Vec::with_capacity(total);
+                    let mut new = Vec::with_capacity(compact_cap(total));
                     let mut it = old.into_iter();
                     let mut pos = 0u32;
                     for (off, len, ptr) in owners {
@@ -312,7 +323,7 @@ impl Context {
             let before = self.block_arg_pool.borrow().len();
             let old = core::mem::take(self.block_arg_pool.get_mut());
             let total: usize = owners.iter().map(|&(_, len, _)| len as usize).sum();
-            let mut new = Vec::with_capacity(total);
+            let mut new = Vec::with_capacity(compact_cap(total));
             let mut it = old.into_iter();
             let mut pos = 0u32;
             for (off, len, ptr) in owners {
@@ -342,6 +353,12 @@ impl Context {
         };
 
         [results, operands, successors, block_args, regions]
+    }
+
+    #[doc(hidden)]
+    pub fn op_operand_pool_len_cap_for_test(&self) -> (usize, usize) {
+        let p = self.op_operand_pool.borrow();
+        (p.len(), p.capacity())
     }
 
     pub fn new() -> Context {

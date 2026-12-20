@@ -85,6 +85,14 @@ fn compaction_preserves_ir_and_drops_orphan_spans() {
     let add = add.deref(ctx);
     assert_eq!(add.get_num_operands(), 2);
 
+    // Compacted non-empty pools keep small headroom so a subsequent append
+    // (e.g. from `iropt_tail`) does not immediately double the whole pool.
+    let (op_len, op_cap) = {
+        let p = ctx.op_operand_pool_len_cap_for_test();
+        p
+    };
+    assert!(op_len > 0 && op_cap > op_len, "expected headroom: len={op_len} cap={op_cap}");
+
     // Empty spans can carry a stale nonzero offset (`set_operands(..., [])`
     // leaves one at the old pool tail). Slice accesses must nevertheless stay
     // in bounds after compaction, even when the span itself has no entries.
