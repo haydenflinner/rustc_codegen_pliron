@@ -972,6 +972,91 @@ impl State {
         ctx.dbg_notes.borrow_mut().retain(|v, _| v.is_live(ctx));
     }
 
+    /// Release every table phase (B)/(C) of native lowering never reads,
+    /// right after `PLIRON_LOWERFREE` drops the pliron `Context`.
+    /// Callers must only set `keep_funcs`/`keep_prof` false when
+    /// `PLIRON_FNORDER` and `PLIRON_FNORDER_FILE` won't read them.
+    pub fn shed_after_phase_a(&mut self, keep_funcs: bool, keep_prof: bool) {
+        self.consts = Default::default();
+        self.const_intern = Default::default();
+        if !keep_funcs {
+            self.funcs = Default::default();
+        }
+        self.globals = Default::default();
+        self.extern_bytes = Default::default();
+        self.ident_to_sym = Default::default();
+        self.sym_to_ident = Default::default();
+        self.allocas = Default::default();
+        self.promoted = Default::default();
+        self.lt_slices = Default::default();
+        self.lt_root = Default::default();
+        self.escape_copies = Default::default();
+        self.homes = Default::default();
+        self.sroa_defer = Default::default();
+        self.sroa_why = Default::default();
+        self.calls = Default::default();
+        self.intrinsics = Default::default();
+        self.rmw = Default::default();
+        self.strs = Default::default();
+        self.fn_align = Default::default();
+        self.invokes = Default::default();
+        self.fmtfast_sites = Default::default();
+        self.last_call = None;
+        self.llvm_stubs = Default::default();
+        self.volatile = Default::default();
+        self.nonnull = Default::default();
+        self.ne_null = Default::default();
+        self.eq_null = Default::default();
+        self.frozen = Default::default();
+        self.noalias = Default::default();
+        self.nowrite = Default::default();
+        self.willreturn = Default::default();
+        self.nocapture = Default::default();
+        self.capsum = Default::default();
+        self.freenodes = Default::default();
+        self.writefx = Default::default();
+        self.nnret = Default::default();
+        self.fnheat = Default::default();
+        self.region_frozen = Default::default();
+        self.region_frozen_op = Default::default();
+        self.region_nn_op = Default::default();
+        self.frozen_loads = Default::default();
+        self.invariant = Default::default();
+        self.region_blocks = Default::default();
+        self.region_parent = Default::default();
+        self.inline_hist = Default::default();
+        self.inline_hist_nodes = Default::default();
+        self.region_noalias = Default::default();
+        self.nnargs = Default::default();
+        self.inbounds = Default::default();
+        self.dead_fns = Default::default();
+        self.opt_skip = Default::default();
+        self.lean_discount = Default::default();
+        self.inline_hot_copies = Default::default();
+        self.xcgu_copies = Default::default();
+        self.xcgu_home = Default::default();
+        self.xcgu_extra = Default::default();
+        self.xcgu_made = Default::default();
+        self.xcrate_body = Default::default();
+        self.dead_unopt = Default::default();
+        self.dead_unopt_ops = Default::default();
+        self.expect = Default::default();
+        self.wasm_imports = Default::default();
+        if !keep_prof {
+            self.prof = Default::default();
+        }
+        self.prof_bcount = Default::default();
+        self.icall_sites = Default::default();
+        self.icp_calls = Default::default();
+        self.icp_inlined = Default::default();
+        self.icp_aliases = Default::default();
+        self.prof_as = Default::default();
+        self.memop_hints = Default::default();
+        self.prof_edges = Default::default();
+        self.leaf_memo.borrow_mut().clear();
+        self.leaf_memo.borrow_mut().shrink_to_fit();
+    }
+
     /// `crate::types::leaves` through the per-CGU memo.
     pub fn leaves(
         &self,

@@ -581,7 +581,7 @@ pub fn lower_to_object(
     unwind: bool,
     hot: bool,
     ctx: CtxSlot<'_>,
-    st: &State,
+    st: &mut State,
     isa: Arc<dyn TargetIsa>,
     name: &str,
     host: &dyn Host,
@@ -2555,12 +2555,12 @@ fn per_fn_wide_avx(
 /// (an `ObjectModule`, a `JITModule`, ...).
 #[allow(clippy::too_many_arguments)]
 // r[impl native.obj.align]
-pub fn lower_module<'a>(
+pub fn lower_module(
     m: &mut dyn Module,
     unwind: bool,
     hot: bool,
     ctx_slot: &mut CtxSlot<'_>,
-    st: &'a State,
+    st: &mut State,
     isa: &Arc<dyn TargetIsa>,
     name: &str,
     host: &dyn Host,
@@ -3267,29 +3267,46 @@ pub fn lower_module<'a>(
     // `PLIRON_PAR=0` overrides. `PLIRON_PAR=N` sizes the shared pool.
 
     let pending = start_jobs(nthreads, &mut produce);
+    drop(produce);
     drop((_sfl, _pgfl));
     pliron_cfg::trace("*phaseA*", tpa.elapsed().as_secs_f64() * 1e3, name);
     // Data initializers, serialized now: they are the last readers of the
     // pliron `Context`. Defined after phase (C), in this order, as before.
     // `_tls_start` must land at the head of .tls — the merged section is
     // input-ordered, so emit it before every other TLS datum.
-    let mut globals: Vec<_> = st.globals.iter().collect();
-    globals.sort_by_key(|(n, _)| usize::from(n.as_str() != "_tls_start"));
     let mut gdata = Vec::new();
-    for (n, g) in globals {
-        let Some(init) = g.init else { continue };
-        let Some(Sym::D(id, _)) = ids.get(n).copied() else {
-            continue;
-        };
-        let (size, _) = size_align(ctx, init.get_type(ctx));
-        let mut bytes = vec![0u8; size as usize];
-        let mut relocs = Vec::new();
-        write_const(ctx, st, init, 0, &mut bytes, &mut relocs);
-        gdata.push((n, g, id, size, bytes, relocs));
+    {
+        let mut globals: Vec<_> = st.globals.iter().collect();
+        globals.sort_by_key(|(n, _)| usize::from(n.as_str() != "_tls_start"));
+        for (n, g) in globals {
+            let Some(init) = g.init else { continue };
+            let Some(Sym::D(id, _)) = ids.get(n).copied() else {
+                continue;
+            };
+            let (size, _) = size_align(ctx, init.get_type(ctx));
+            let mut bytes = vec![0u8; size as usize];
+            let mut relocs = Vec::new();
+            write_const(ctx, st, init, 0, &mut bytes, &mut relocs);
+            gdata.push((
+                n.clone(),
+                (g.align, g.mutable, g.used, g.section.clone(), g.linkage),
+                id,
+                size,
+                bytes,
+                relocs,
+            ));
+        }
     }
     if free_ctx {
         let t = std::time::Instant::now();
         ctx_slot.release();
+        if crate::env_is("PLIRON_LOWERFREE_STATE", "1") {
+            let fnorder = crate::env_get("PLIRON_FNORDER");
+            let fnorder_file = crate::env_get("PLIRON_FNORDER_FILE").is_some();
+            let keep_prof = fnorder == Some("pgo") || fnorder_file;
+            let keep_funcs = fnorder == Some("1") || keep_prof;
+            st.shed_after_phase_a(keep_funcs, keep_prof);
+        }
         pliron_cfg::trace("*lowerfree*", t.elapsed().as_secs_f64() * 1e3, name);
         if pliron_cfg::tracing_on() {
             tracing::info!(target: "pliron::stats", "lowerfree {name}: pliron Context released after phase (A)");
@@ -3507,8 +3524,8 @@ pub fn lower_module<'a>(
     }
     // (name, bytes, align, relocs, writable, used, section name, linkage)
     let mut custom_secs: Vec<CustomSec> = Vec::new();
-    for (n, g, id, size, bytes, relocs) in gdata {
-        if macho && g.section.is_some() {
+    for (n, (g_align, g_mutable, g_used, g_section, g_linkage), id, size, bytes, relocs) in gdata {
+        if macho && g_section.is_some() {
             // cranelift-object calls add_section per data object, and it never
             // merges same-named sections, so N linkme/#[link_section] statics
             // would produce N sections and overflow Mach-O's u8 n_sect field.
@@ -3516,12 +3533,12 @@ pub fn lower_module<'a>(
             custom_secs.push((
                 n.clone(),
                 bytes,
-                g.align.max(1),
+                g_align.max(1),
                 relocs,
-                g.mutable,
-                g.used,
-                g.section.clone().unwrap(),
-                g.linkage,
+                g_mutable,
+                g_used,
+                g_section.clone().unwrap(),
+                g_linkage,
             ));
             continue;
         }
@@ -3530,8 +3547,8 @@ pub fn lower_module<'a>(
         // LLVM places constants in 16-byte-capped mergeable/aligned sections;
         // crates that reinterpret `&[u8]` statics rely on that by accident.
         // r[impl front.const.align]
-        let mut align = g.align.max(1);
-        if !g.mutable && g.section.is_none() {
+        let mut align = g_align.max(1);
+        if !g_mutable && g_section.is_none() {
             let pref = if size > 16 {
                 16
             } else if size.is_power_of_two() {
@@ -3542,10 +3559,10 @@ pub fn lower_module<'a>(
             align = align.max(pref);
         }
         desc.set_align(align);
-        if g.used {
+        if g_used {
             desc.set_used(true);
         }
-        if let Some(sec) = &g.section {
+        if let Some(sec) = &g_section {
             desc.set_custom_section(sec);
         }
         for (off, sym, addend) in relocs {
