@@ -205,7 +205,7 @@ t_edgespec() {
   # iterator spun forever. It must also see through enum tag+payload merges:
   # parse() exit blocks re-pack a Result whose tag is per-edge constant, so
   # the join's tag test and the packed word itself must both fold away.
-  PLIRON_STATS=1 rustc $BE --edition 2021 -O tests/edgespec/main.rs -o $out/edgespec$exe 2> $out/edgespec.stats && $out/edgespec$exe
+  PLIRON_STEPCACHE=0 PLIRON_STATS=1 rustc $BE --edition 2021 -O tests/edgespec/main.rs -o $out/edgespec$exe 2> $out/edgespec.stats && $out/edgespec$exe
   grep -Eq 'edgespec [1-9]' $out/edgespec.stats || { echo "edgespec did not fire" >&2; exit 1; }
 }
 
@@ -349,7 +349,7 @@ t_unswitch() {
   # blocks: the folded side of HashMap::get's capacity check leaves a
   # self-referencing dead cycle whose defs feed live clones — removing
   # only pred-less blocks detached v-defs still in use (hmget verifier hit).
-  PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=1 tests/unswitch/main.rs -o $out/unswitch$exe 2> $out/unswitch.stats && $out/unswitch$exe
+  PLIRON_STEPCACHE=0 PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=1 tests/unswitch/main.rs -o $out/unswitch$exe 2> $out/unswitch.stats && $out/unswitch$exe
   grep -Eq 'unswitch [1-9]' $out/unswitch.stats || { echo "unswitch did not fire" >&2; exit 1; }
 }
 
@@ -2419,7 +2419,7 @@ t_commute() {
   # commute must order the fewer-use operand first on commutative binops so
   # two-address isel clobbers the dead operand (a loop-invariant splat in
   # `a * b[i]` must become `mulpd splat, load`, not `movdqa` + `mulpd`).
-  PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=1 tests/commute/main.rs -o $out/commute$exe 2> $out/commute.stats && $out/commute$exe
+  PLIRON_STEPCACHE=0 PLIRON_STATS=1 rustc $BE --edition 2021 -O -C codegen-units=1 tests/commute/main.rs -o $out/commute$exe 2> $out/commute.stats && $out/commute$exe
   grep -Eq 'commute [1-9][0-9]* .*saxpy' $out/commute.stats || { echo "commute did not fire on saxpy" >&2; exit 1; }
 }
 
