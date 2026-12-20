@@ -5029,7 +5029,7 @@ Regression: `pliron-clif-opt/tests/taildup_emitcse_allocs.rs`.
 
 ---
 
-`PLIRON_EDGEMERGE_INST=1|2` (2026-12-19, default `0` = off; `machinst/mod.rs`,
+`PLIRON_EDGEMERGE_INST=1|2` (2026-12-19, default `2`, `0` = off; `machinst/mod.rs`,
 `machinst/vcode.rs`, `isa/aarch64/inst/mod.rs`, `isa/x64/inst/mod.rs`):
 - Extends `PLIRON_EDGEMERGE` from `Edit::Move`-only blocks to blocks of up to
   8 instructions whose non-branch ops are pure, side-effect-free insts keyed by

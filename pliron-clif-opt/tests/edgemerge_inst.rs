@@ -91,13 +91,13 @@ fn edgemerge_inst_shrinks_identical_const_arms() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    let run = |mode: &str| -> usize {
+    let run = |em: &str, mode: &str| -> usize {
         let out = Command::new(&exe)
             .arg("--exact")
             .arg("edgemerge_inst_shrinks_identical_const_arms")
             .arg("--nocapture")
             .env(CHILD_ENV, "1")
-            .env("PLIRON_EDGEMERGE", "3")
+            .env("PLIRON_EDGEMERGE", em)
             .env("PLIRON_EDGEMERGE_INST", mode)
             .output()
             .unwrap();
@@ -108,13 +108,18 @@ fn edgemerge_inst_shrinks_identical_const_arms() {
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| panic!("missing LEN in:\n{s}"))
     };
-    let off = run("0");
-    let m1 = run("1");
-    let m2 = run("2");
+    let off = run("3", "0");
+    let m1 = run("3", "1");
+    let m2 = run("3", "2");
+    // Must not panic when PLIRON_EDGEMERGE != 3 (where `in_loop` used to be empty).
+    let m2_em1 = run("1", "2");
+    let m2_em2 = run("2", "2");
     assert!(m1 < off, "EDGEMERGE_INST=1 did not shrink code: {off} -> {m1}");
     assert!(m2 < off, "EDGEMERGE_INST=2 did not shrink code: {off} -> {m2}");
+    assert!(m2_em1 < off, "EDGEMERGE=1 EDGEMERGE_INST=2 did not shrink code: {off} -> {m2_em1}");
+    assert!(m2_em2 < off, "EDGEMERGE=2 EDGEMERGE_INST=2 did not shrink code: {off} -> {m2_em2}");
     eprintln!(
-        "edgemerge_inst: off={off} B, m1={m1} B ({} B), m2={m2} B ({} B)",
+        "edgemerge_inst: off={off} B, m1={m1} B ({} B), m2={m2} B ({} B), em1/m2={m2_em1} B, em2/m2={m2_em2} B",
         m1 as isize - off as isize,
         m2 as isize - off as isize
     );

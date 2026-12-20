@@ -3241,12 +3241,17 @@ impl<I: VCodeInst> VCode<I> {
             .pliron_shrink_wrap(regalloc, &final_order)
             .filter(|(sb, _)| !noret_dead.as_ref().is_some_and(|d| d[sb.index()]));
         let sw_block = shrink.as_ref().map(|(sb, _)| *sb);
+        static EDGEMERGE_INST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let edgemerge_inst = *EDGEMERGE_INST
+            .get_or_init(|| pliron_mode("PLIRON_EDGEMERGE_INST", 2));
         // `PLIRON_EDGEMERGE=3`: like 2 (merge every duplicate) except for
         // blocks inside a loop, approximated as the emission-order interval
         // from a back-edge target to its source: a merged dup there would put
         // an extra taken branch on a path that can run every iteration.
-        let mut in_loop = vec![false; if edgemerge == 3 { final_order.len() } else { 0 }];
-        if edgemerge == 3 {
+        // `PLIRON_EDGEMERGE_INST=2` uses the same loop filter.
+        let need_in_loop = edgemerge == 3 || (edgemerge > 0 && edgemerge_inst == 2);
+        let mut in_loop = vec![false; if need_in_loop { final_order.len() } else { 0 }];
+        if need_in_loop {
             let mut order_of = vec![usize::MAX; self.num_blocks()];
             for (i, &b) in final_order.iter().enumerate() {
                 order_of[b.index()] = i;
@@ -3271,9 +3276,6 @@ impl<I: VCodeInst> VCode<I> {
             }
         }
         if edgemerge > 0 && !flags.machine_code_cfg_info() {
-            static EDGEMERGE_INST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-            let edgemerge_inst = *EDGEMERGE_INST
-                .get_or_init(|| pliron_mode("PLIRON_EDGEMERGE_INST", 0));
             let mut canon: FxHashMap<EdgeKey, BlockIndex> = FxHashMap::default();
             // The last block kept for emission.
             let mut prev: Option<BlockIndex> = None;

@@ -1529,6 +1529,11 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // defaults unset the same way; `=0` off, `=1` placement-aware merge,
     // `=2` merge-everything, EDGEMERGE `=3` merge-everything-outside-loops).
     ("PLIRON_EDGEMERGE", "3"),
+    // 2026-12-19: Extend EDGEMERGE to pure, side-effect-free inst blocks
+    // (<=8 insts, exact MachInst key); mode `2` avoids breaking fallthrough.
+    // macOS 8 crates: -9,536 B (-0.44%, 8/8 <= 0); x86-64 8-app appbench:
+    // -10,352 B (-0.33%), ins=1.0002x (6-rd, 8/8 OK). `=0` off.
+    ("PLIRON_EDGEMERGE_INST", "2"),
     ("PLIRON_EPIMERGE", "2"),
     // Post-RA tail dup at emit (`=1` ⇒ 3 insts per tail): pulldown
     // -88k, protobuf -8k executed insts at `=3`/`=6` for bounded .text
