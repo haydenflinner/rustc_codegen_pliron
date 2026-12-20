@@ -38,6 +38,16 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_SLP_PAIR_INV`: pack repeated adjacent `notrap`
+    // 8-byte scalar store pairs (`f64`/`i64`, values defined outside the
+    // block, `>= 2` pairs or `>= 3` when lanes differ) into unaligned 128-bit
+    // vector stores sharing one `splat` (+ `insertlane`). Turns
+    // `SpecFromElem::from_elem` (`Complex<f64>`) from `movsd=20` to `4`
+    // (`movupd=6 -> 14`). `fft_f64` 299.55M -> 291.23M (-8.33M, 1.290x LLVM),
+    // `lz4_roundtrip` -1.84M, `petgraph_alloc` -7.5k, `GEOMEAN (5) ins 1.192x`.
+    // Verified on `std` corpus (4,350 fns, 0 panics, `PLIRON_VERIFY=full`).
+    // Off switch: `PLIRON_SLP_PAIR_INV=0`.
+    "PLIRON_SLP_PAIR_INV",
     // 2026-12-20: `PLIRON_UNROLL_KEEP_VEC`: query `loopvec::wants_loop`
     // (exact read-only `plan_with_band1`) in `s_unroll2`/`s_unroll3` and
     // tightened `loopvec::may_vectorize` (pre-`egraph` deferral in `s_unroll`)
