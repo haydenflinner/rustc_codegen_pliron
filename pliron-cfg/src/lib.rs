@@ -50,8 +50,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // both cold 926.9s and real warm 435.4s = -53.0%, 1.45x faster than
     // stock 632.7s, 0 pliron-only; `rustfft` SIGILL reproduces identically
     // with `PLIRON_STEPCACHE=0`).
+    // Gated off by default on Windows (`#[cfg(not(windows))]`): 33k tiny pipe
+    // files hit bimodal ~1.2 s NTFS stalls (`unicode-norm` 1913 -> 493 ms and
+    // `kernels` 1944 -> 1155 ms with `PLIRON_STEPCACHE=0`, `e7b85589`).
     // Automatically disabled under `PLIRON_OPT_BISECT`. Off switch:
-    // `PLIRON_STEPCACHE=0`.
+    // `PLIRON_STEPCACHE=0` (opt-in on Windows: `PLIRON_STEPCACHE=1`).
+    #[cfg(not(windows))]
     "PLIRON_STEPCACHE",
     // 2026-12-19: `PLIRON_LUTCORR`: fold dense constant-sink `llvm.switch`
     // statements into linear/correction/raw lookup tables (LLVM
