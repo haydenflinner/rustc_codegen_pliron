@@ -200,6 +200,80 @@ pub fn run(func: &mut Function) -> usize {
     n
 }
 
+/// 3-bit trichotomy mask for `IntCompare`: bit 0 = `<`, bit 1 = `==`, bit 2 = `>`.
+/// Returns `(is_signed_opt, mask)` where `is_signed_opt == None` for `==`/`!=`
+/// (valid for both signed and unsigned comparisons).
+fn rel_mask(cc: IntCC) -> (Option<bool>, u8) {
+    match cc {
+        IntCC::Equal => (None, 0b010),
+        IntCC::NotEqual => (None, 0b101),
+        IntCC::UnsignedLessThan => (Some(false), 0b001),
+        IntCC::UnsignedLessThanOrEqual => (Some(false), 0b011),
+        IntCC::UnsignedGreaterThan => (Some(false), 0b100),
+        IntCC::UnsignedGreaterThanOrEqual => (Some(false), 0b110),
+        IntCC::SignedLessThan => (Some(true), 0b001),
+        IntCC::SignedLessThanOrEqual => (Some(true), 0b011),
+        IntCC::SignedGreaterThan => (Some(true), 0b100),
+        IntCC::SignedGreaterThanOrEqual => (Some(true), 0b110),
+    }
+}
+
+fn swap_mask(m: u8) -> u8 {
+    ((m & 1) << 2) | (m & 2) | ((m >> 2) & 1)
+}
+
+/// Canonical `(a, b, is_signed_opt, mask)` for an `IntCompare` (`a.as_u32() <= b.as_u32()`).
+fn cmp_key(func: &Function, v: Value) -> Option<(Value, Value, Option<bool>, u8)> {
+    let InstructionData::IntCompare { cond, args, .. } =
+        func.dfg.insts[func.dfg.value_def(v).inst()?]
+    else {
+        return None;
+    };
+    let (a, b) = (
+        func.dfg.resolve_aliases(args[0]),
+        func.dfg.resolve_aliases(args[1]),
+    );
+    let (sgn, m) = rel_mask(cond);
+    if a.as_u32() <= b.as_u32() {
+        Some((a, b, sgn, m))
+    } else {
+        Some((b, a, sgn, swap_mask(m)))
+    }
+}
+
+/// Resolve a pure single-`jump` trampoline block with no block params.
+fn follow_trampoline(
+    func: &Function,
+    bc: cranelift_codegen::ir::BlockCall,
+) -> (Block, Vec<BlockArg>) {
+    let mut b = bc.block(&func.dfg.value_lists);
+    let mut args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+    for _ in 0..2 {
+        if !args.is_empty() || !func.dfg.block_params(b).is_empty() {
+            break;
+        }
+        let first = func.layout.first_inst(b);
+        let last = func.layout.last_inst(b);
+        if first.is_some()
+            && first == last
+            && let InstructionData::Jump { destination, .. } = func.dfg.insts[last.unwrap()]
+        {
+            b = destination.block(&func.dfg.value_lists);
+            args = destination.args(&func.dfg.value_lists).collect();
+            continue;
+        }
+        break;
+    }
+    let args = args
+        .into_iter()
+        .map(|a| match a {
+            BlockArg::Value(v) => BlockArg::Value(func.dfg.resolve_aliases(v)),
+            other => other,
+        })
+        .collect();
+    (b, args)
+}
+
 /// Same relational compare: identical predicate and operands. Equality
 /// tests stay on `eq_key`, which also folds a swapped `==`/`!=`.
 fn rel_key(func: &Function, v: Value) -> Option<(IntCC, Value, Value)> {
@@ -242,9 +316,14 @@ fn eq_key(func: &Function, v: Value) -> Option<(Value, Value, bool)> {
 /// same operands is the same fact: `assume(i < n)` lowered as a branch
 /// to unreachable, then the slice bounds check on `i < n`.
 pub fn retests(func: &mut Function) -> usize {
+    retests_inner(func, pliron_cfg::env_is("PLIRON_RETEST_TRICHOTOMY", "1"))
+}
+
+fn retests_inner(func: &mut Function, trich: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let blocks: Vec<Block> = func.layout.blocks().collect();
     let mut n = 0;
+    let mut folded_cmps: Vec<(Inst, Value)> = Vec::new();
     for b in blocks {
         let Some(t) = func.layout.last_inst(b) else { continue };
         let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[t] else {
@@ -253,6 +332,9 @@ pub fn retests(func: &mut Function) -> usize {
         let c = func.dfg.resolve_aliases(arg);
         let ck = eq_key(func, c);
         let rk = rel_key(func, c);
+        let tk = if trich { cmp_key(func, c) } else { None };
+        let mut avail: u8 = 0b111;
+        let mut avail_sgn: Option<bool> = tk.and_then(|(_, _, s, _)| s);
         let mut cur = b;
         let mut known: Option<bool> = None;
         for _ in 0..8 {
@@ -283,6 +365,28 @@ pub fn retests(func: &mut Function) -> usize {
                         known = Some(taken);
                         break;
                     }
+                    if let (Some((tx, ty, _, tmask)), Some((px, py, psgn, pmask))) =
+                        (tk, if trich { cmp_key(func, pc) } else { None })
+                        && (tx, ty) == (px, py)
+                        && (avail_sgn.is_none() || psgn.is_none() || avail_sgn == psgn)
+                    {
+                        if avail_sgn.is_none() {
+                            avail_sgn = psgn;
+                        }
+                        let em = if taken { pmask } else { !pmask & 0b111 };
+                        avail &= em;
+                        if avail == 0 {
+                            break;
+                        }
+                        if (avail & tmask) == avail {
+                            known = Some(true);
+                            break;
+                        }
+                        if (avail & tmask) == 0 {
+                            known = Some(false);
+                            break;
+                        }
+                    }
                 }
             }
             cur = p.block;
@@ -296,6 +400,211 @@ pub fn retests(func: &mut Function) -> usize {
             (keep.block(&func.dfg.value_lists), keep.args(&func.dfg.value_lists).collect());
         func.layout.remove_inst(t);
         FuncCursor::new(func).at_bottom(b).ins().jump(kb, &kargs);
+        if trich
+            && let Some(ci) = func.dfg.value_def(c).inst()
+            && func.layout.inst_block(ci) == Some(b)
+            && matches!(func.dfg.insts[ci], InstructionData::IntCompare { .. })
+        {
+            folded_cmps.push((ci, c));
+        }
+        n += 1;
+    }
+    if trich {
+        if !folded_cmps.is_empty() {
+            let mut used: rustc_hash::FxHashSet<Value> = folded_cmps.iter().map(|&(_, v)| v).collect();
+            let mut live: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
+            for blk in func.layout.blocks() {
+                for inst in func.layout.block_insts(blk) {
+                    for v in func.dfg.inst_values(inst) {
+                        let rv = func.dfg.resolve_aliases(v);
+                        if used.contains(&rv) {
+                            live.insert(rv);
+                        }
+                    }
+                }
+            }
+            used.clear();
+            for (ci, v) in folded_cmps {
+                if !live.contains(&v) {
+                    func.layout.remove_inst(ci);
+                }
+            }
+        }
+        n += fold_trichotomy_pairs(func);
+    }
+    n
+}
+
+/// Collapse 2-block `Ord::cmp` cascades left after trichotomy folds the 3rd
+/// compare to an unconditional jump:
+///
+/// ```text
+/// b:   brif (icmp eq a, b), T(args), mid
+/// mid: brif (icmp ult a, b), F(fargs), T(args)   ; single pred b, pure
+/// ```
+///
+/// becomes `brif (icmp ult a, b), F(fargs), T(args)` directly (and looks
+/// through a pure single-`jump` trampoline on either arm of `mid`).
+///
+/// Soundness: `mid` has `b` as its sole predecessor and contains only pure
+/// `IntCompare` definitions whose operands are available in `b`. When `a == b`,
+/// `a < b` is false so the merged branch goes to `T(args)` — identical to `b`.
+/// When `a != b`, the merged branch tests the exact same `a < b` condition and
+/// takes the exact same edge (`F(fargs)` or `T(args)`).
+fn fold_trichotomy_pairs(func: &mut Function) -> usize {
+    let cfg = ControlFlowGraph::with_function(func);
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut touched = rustc_hash::FxHashSet::default();
+    let mut n = 0;
+    for b in blocks {
+        if !func.layout.is_block_inserted(b) || touched.contains(&b) {
+            continue;
+        }
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        let InstructionData::Brif { arg: pa, blocks: [pt, pf], .. } = func.dfg.insts[t] else {
+            continue;
+        };
+        if pt.block(&func.dfg.value_lists) == pf.block(&func.dfg.value_lists) {
+            continue;
+        }
+        let pc = func.dfg.resolve_aliases(pa);
+        let Some((px, py, psgn, pmask)) = cmp_key(func, pc) else { continue };
+        // Only handle `eq` (0b010) or `ne` (0b101) outer tests.
+        let (mid_bc, outer_bc) = if pmask == 0b010 && psgn.is_none() {
+            (pf, pt)
+        } else if pmask == 0b101 && psgn.is_none() {
+            (pt, pf)
+        } else {
+            continue;
+        };
+        if mid_bc.args(&func.dfg.value_lists).next().is_some() {
+            continue;
+        }
+        let mid = mid_bc.block(&func.dfg.value_lists);
+        if mid == b
+            || touched.contains(&mid)
+            || !func.layout.is_block_inserted(mid)
+            || Some(mid) == func.layout.entry_block()
+        {
+            continue;
+        }
+        let mut ps = cfg.pred_iter(mid);
+        let (Some(p0), None) = (ps.next(), ps.next()) else { continue };
+        if p0.block != b || !func.dfg.block_params(mid).is_empty() {
+            continue;
+        }
+        let Some(mt) = func.layout.last_inst(mid) else { continue };
+        let InstructionData::Brif { arg: ma, blocks: [mt_t, mt_f], .. } = func.dfg.insts[mt]
+        else {
+            continue;
+        };
+        let mc = func.dfg.resolve_aliases(ma);
+        let Some(mc_inst) = func.dfg.value_def(mc).inst() else { continue };
+        let InstructionData::IntCompare { args: margs, .. } = func.dfg.insts[mc_inst] else {
+            continue;
+        };
+        // `mid` must contain only `mc_inst` (optional) and `mt`.
+        let mut pure_mid = true;
+        for inst in func.layout.block_insts(mid) {
+            if inst != mt && inst != mc_inst {
+                pure_mid = false;
+                break;
+            }
+        }
+        if !pure_mid {
+            continue;
+        }
+        let Some((mx, my, _, mmask)) = cmp_key(func, mc) else { continue };
+        if (mx, my) != (px, py) {
+            continue;
+        }
+        // Only merge strict `<` / `>` (`0b001` or `0b100`): when `a == b`,
+        // `mc` is guaranteed false, so `mt_f` must match `outer_bc`.
+        if mmask != 0b001 && mmask != 0b100 {
+            continue;
+        }
+        let (outer_b, outer_args) = follow_trampoline(func, outer_bc);
+        let (mt_f_b, mt_f_args) = follow_trampoline(func, mt_f);
+        let (mt_t_b, mt_t_args) = follow_trampoline(func, mt_t);
+        if mt_f_b != outer_b || mt_f_args != outer_args {
+            continue;
+        }
+        if mt_t_b == mid || outer_b == mid {
+            continue;
+        }
+        // Ensure `margs` are available in `b` (i.e. not defined inside `mid`).
+        if margs.iter().any(|&v| {
+            func.dfg
+                .value_def(func.dfg.resolve_aliases(v))
+                .inst()
+                .is_some_and(|i| func.layout.inst_block(i) == Some(mid))
+        }) {
+            continue;
+        }
+        if !pliron_cfg::bisect("edgeknown") {
+            continue;
+        }
+        touched.insert(b);
+        touched.insert(mid);
+        touched.insert(outer_bc.block(&func.dfg.value_lists));
+        touched.insert(mt_t.block(&func.dfg.value_lists));
+        touched.insert(mt_f.block(&func.dfg.value_lists));
+        touched.insert(outer_b);
+        touched.insert(mt_t_b);
+        if func.layout.inst_block(mc_inst) == Some(mid) {
+            func.layout.remove_inst(mc_inst);
+            func.layout.insert_inst(mc_inst, t);
+        }
+        func.layout.remove_inst(t);
+        if mt_t_b == outer_b && mt_t_args.len() == outer_args.len() {
+            let mut diffs = 0usize;
+            let mut ok = true;
+            for (ta, fa) in mt_t_args.iter().zip(outer_args.iter()) {
+                if ta == fa {
+                    continue;
+                }
+                diffs += 1;
+                match (ta, fa) {
+                    (BlockArg::Value(tv), BlockArg::Value(fv))
+                        if func.dfg.value_type(*tv) == func.dfg.value_type(*fv)
+                            && (func.dfg.value_type(*tv).is_int()
+                                || func.dfg.value_type(*tv).is_float()) => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if diffs == 0 {
+                FuncCursor::new(func)
+                    .at_bottom(b)
+                    .ins()
+                    .jump(outer_b, &outer_args);
+            } else if ok && diffs <= 2 {
+                let mut cur = FuncCursor::new(func).at_bottom(b);
+                let mut merged = Vec::with_capacity(outer_args.len());
+                for (ta, fa) in mt_t_args.iter().zip(outer_args.iter()) {
+                    if ta == fa {
+                        merged.push(*ta);
+                    } else if let (BlockArg::Value(tv), BlockArg::Value(fv)) = (ta, fa) {
+                        merged.push(BlockArg::Value(cur.ins().select(mc, *tv, *fv)));
+                    }
+                }
+                cur.ins().jump(outer_b, &merged);
+            } else {
+                FuncCursor::new(func)
+                    .at_bottom(b)
+                    .ins()
+                    .brif(mc, mt_t_b, &mt_t_args, outer_b, &outer_args);
+            }
+        } else {
+            FuncCursor::new(func)
+                .at_bottom(b)
+                .ins()
+                .brif(mc, mt_t_b, &mt_t_args, outer_b, &outer_args);
+        }
+        func.layout.remove_inst(mt);
+        func.layout.remove_block(mid);
         n += 1;
     }
     n
@@ -538,5 +847,153 @@ mod tests {
         assert_eq!(retests(&mut func), 1);
         let term = func.layout.last_inst(mid).unwrap();
         assert_eq!(func.dfg.insts[term].opcode(), Opcode::Jump);
+    }
+
+    #[test]
+    fn trichotomy_folds_ord_cmp_cascade_and_pairs() {
+        let build = |pcc: IntCC, mcc: IntCC, tcc: IntCC, swap_m: bool, same_target: bool| {
+            let mut sig = Signature::new(CallConv::Fast);
+            sig.params.push(AbiParam::new(types::I32));
+            sig.params.push(AbiParam::new(types::I32));
+            let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+            let b0 = func.dfg.make_block();
+            let b1 = func.dfg.make_block();
+            let b2 = func.dfg.make_block();
+            let eqg = func.dfg.make_block();
+            let lt = func.dfg.make_block();
+            let bad = func.dfg.make_block();
+            for b in [b0, b1, b2, eqg, lt, bad] {
+                func.layout.append_block(b);
+            }
+            let x = func.dfg.append_block_param(b0, types::I32);
+            let y = func.dfg.append_block_param(b0, types::I32);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+            let c0 = cur.ins().icmp(pcc, x, y);
+            cur.ins().brif(c0, eqg, &[], b1, &[]);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
+            let c1 = if swap_m {
+                cur.ins().icmp(mcc, y, x)
+            } else {
+                cur.ins().icmp(mcc, x, y)
+            };
+            cur.ins().brif(c1, lt, &[], b2, &[]);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b2);
+            let c2 = cur.ins().icmp(tcc, x, y);
+            cur.ins().brif(c2, if same_target { eqg } else { lt }, &[], bad, &[]);
+            for b in [eqg, lt, bad] {
+                FuncCursor::new(&mut func).at_bottom(b).ins().return_(&[]);
+            }
+            (func, b0, b1, b2, eqg, lt)
+        };
+
+        // Direct test of trichotomy mask logic (env-free).
+        let (x, y) = (Value::from_u32(1), Value::from_u32(2));
+        let _ = (x, y);
+        assert_eq!(rel_mask(IntCC::Equal), (None, 0b010));
+        assert_eq!(rel_mask(IntCC::NotEqual), (None, 0b101));
+        assert_eq!(swap_mask(0b001), 0b100);
+        assert_eq!(swap_mask(0b110), 0b011);
+
+        // Unsigned `eq -> ult -> ugt` with eq/gt sharing `eqg` collapses to one `ult` via `retests_inner`!
+        let (mut func, b0, _b1, _b2, eqg, lt) =
+            build(IntCC::Equal, IntCC::UnsignedLessThan, IntCC::UnsignedGreaterThan, false, true);
+        assert_eq!(retests_inner(&mut func, true), 2);
+        let term = func.layout.last_inst(b0).unwrap();
+        let InstructionData::Brif { blocks: [t0, f0], .. } = func.dfg.insts[term] else {
+            panic!();
+        };
+        assert_eq!(t0.block(&func.dfg.value_lists), lt);
+        assert_eq!(f0.block(&func.dfg.value_lists), eqg);
+        cranelift_codegen::verify_function(&func, &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder())).unwrap();
+
+        // Negative: mixed signedness (`eq -> slt -> ugt`) must NOT fold `ugt`!
+        let (mut func, _b0, _b1, b2, _eqg, _lt) =
+            build(IntCC::Equal, IntCC::SignedLessThan, IntCC::UnsignedGreaterThan, false, true);
+        assert_eq!(retests_inner(&mut func, true), 0);
+        assert!(matches!(func.dfg.insts[func.layout.last_inst(b2).unwrap()], InstructionData::Brif { .. }));
+
+        // Negative: different targets (`eq` -> eqg, `gt` -> lt) must NOT merge.
+        let (mut func, _b0, _b1, b2, _eqg, lt) =
+            build(IntCC::Equal, IntCC::UnsignedLessThan, IntCC::UnsignedGreaterThan, false, false);
+        assert_eq!(retests_inner(&mut func, true), 1);
+        assert!(matches!(func.dfg.insts[func.layout.last_inst(b2).unwrap()], InstructionData::Jump { .. }));
+        let _ = lt;
+
+        // Signed swapped: `eq(x,y) -> sgt(y,x) [== slt(x,y)] -> sgt(x,y)` merges too!
+        let (mut func, b0, _b1, _b2, eqg, lt) =
+            build(IntCC::Equal, IntCC::SignedGreaterThan, IntCC::SignedGreaterThan, true, true);
+        assert_eq!(retests_inner(&mut func, true), 2);
+        let term = func.layout.last_inst(b0).unwrap();
+        let InstructionData::Brif { blocks: [t0, f0], .. } = func.dfg.insts[term] else {
+            panic!();
+        };
+        assert_eq!(t0.block(&func.dfg.value_lists), lt);
+        assert_eq!(f0.block(&func.dfg.value_lists), eqg);
+        cranelift_codegen::verify_function(&func, &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder())).unwrap();
+
+        // Aliased block args on `eq` vs `gt` trampoline arms (the real
+        // `BinaryHeap::sift_down` shape: `v4394 -> v873`, `v4398 -> v873`).
+        {
+            let mut sig = Signature::new(CallConv::SystemV);
+            for _ in 0..4 {
+                sig.params.push(cranelift_codegen::ir::AbiParam::new(types::I32));
+            }
+            let mut func = Function::with_name_signature(
+                UserFuncName::testcase("trichotomy_alias_args"),
+                sig,
+            );
+            let b0 = func.dfg.make_block();
+            let b1 = func.dfg.make_block();
+            let b2 = func.dfg.make_block();
+            let t1 = func.dfg.make_block();
+            let merge = func.dfg.make_block();
+            let cold = func.dfg.make_block();
+            for b in [b0, b1, b2, t1, merge, cold] {
+                func.layout.append_block(b);
+            }
+            let x = func.dfg.append_block_param(b0, types::I32);
+            let y = func.dfg.append_block_param(b0, types::I32);
+            let a_lt = func.dfg.append_block_param(b0, types::I32);
+            let a_ge = func.dfg.append_block_param(b0, types::I32);
+            let _mp = func.dfg.append_block_param(merge, types::I32);
+            let dummy1 = FuncCursor::new(&mut func).at_bottom(b0).ins().iconst(types::I32, 0);
+            let dummy2 = FuncCursor::new(&mut func).at_bottom(b0).ins().iconst(types::I32, 1);
+            let d1i = func.dfg.value_def(dummy1).unwrap_inst();
+            let d2i = func.dfg.value_def(dummy2).unwrap_inst();
+            func.layout.remove_inst(d1i);
+            func.layout.remove_inst(d2i);
+            func.dfg.clear_results(d1i);
+            func.dfg.clear_results(d2i);
+            func.dfg.change_to_alias(dummy1, a_ge);
+            func.dfg.change_to_alias(dummy2, a_ge);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b0);
+            let c0 = cur.ins().icmp(IntCC::Equal, x, y);
+            cur.ins().brif(c0, merge, &[BlockArg::Value(dummy1)], b1, &[]);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b1);
+            let c1 = cur.ins().icmp(IntCC::UnsignedLessThan, x, y);
+            cur.ins().brif(c1, merge, &[BlockArg::Value(a_lt)], b2, &[]);
+            let mut cur = FuncCursor::new(&mut func).at_bottom(b2);
+            let c2 = cur.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+            cur.ins().brif(c2, t1, &[], cold, &[]);
+            FuncCursor::new(&mut func).at_bottom(t1).ins().jump(merge, &[BlockArg::Value(dummy2)]);
+            FuncCursor::new(&mut func).at_bottom(cold).ins().jump(merge, &[BlockArg::Value(a_lt)]);
+            FuncCursor::new(&mut func).at_bottom(merge).ins().return_(&[]);
+            assert_eq!(retests_inner(&mut func, true), 2);
+            let term = func.layout.last_inst(b0).unwrap();
+            let InstructionData::Jump { destination, .. } = func.dfg.insts[term] else {
+                panic!("expected branchless select+jump, got {:?}", func.dfg.insts[term]);
+            };
+            assert_eq!(destination.block(&func.dfg.value_lists), merge);
+            let args: Vec<_> = destination.args(&func.dfg.value_lists).collect();
+            assert_eq!(args.len(), 1);
+            let BlockArg::Value(sel) = args[0] else { panic!() };
+            let si = func.dfg.value_def(sel).unwrap_inst();
+            assert!(matches!(func.dfg.insts[si], InstructionData::Ternary { opcode: Opcode::Select, .. }));
+            cranelift_codegen::verify_function(
+                &func,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .unwrap();
+        }
     }
 }
