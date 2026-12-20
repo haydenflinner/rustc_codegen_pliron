@@ -1506,6 +1506,42 @@ impl MachInst for Inst {
         Some(4)
     }
 
+    fn pliron_edge_inst_key(
+        &self,
+        allocs: &[regalloc2::Allocation],
+    ) -> Option<crate::machinst::PlironEdgeInst> {
+        use crate::machinst::PlironEdgeInst as E;
+        let sz_tag = |s: OperandSize| match s {
+            OperandSize::Size32 => 0u8,
+            OperandSize::Size64 => 1u8,
+        };
+        match self {
+            Inst::LoadExtNameGot { name, .. } if allocs.len() <= 2 => {
+                Some(E::A64LoadGot((**name).clone(), allocs.into()))
+            }
+            Inst::LoadExtNameNear { name, offset, .. } if allocs.len() <= 2 => {
+                Some(E::A64LoadNear((**name).clone(), *offset, allocs.into()))
+            }
+            Inst::MovWide { op, imm, size, .. } if allocs.len() <= 2 => {
+                let op_tag = match op {
+                    MoveWideOp::MovZ => 0u8,
+                    MoveWideOp::MovN => 1u8,
+                };
+                Some(E::A64MovWide(op_tag, imm.bits, imm.shift, sz_tag(*size), allocs.into()))
+            }
+            Inst::MovK { imm, size, .. } if allocs.len() <= 2 => {
+                Some(E::A64MovK(imm.bits, imm.shift, sz_tag(*size), allocs.into()))
+            }
+            Inst::AluRRR { alu_op: ALUOp::Orr, size, rn, rm, .. }
+                if *rn == zero_reg() && allocs.len() <= 3 =>
+            {
+                Some(E::A64Orr(sz_tag(*size), *rn == zero_reg(), *rm == zero_reg(), allocs.into()))
+            }
+            Inst::Nop0 | Inst::Nop4 => Some(E::A64Nop),
+            _ => None,
+        }
+    }
+
     // PLIRON XZRFOLD: the two zero-materialization idioms. `movz` of a
     // zero immediate is zero at any shift; `orr` of the zero register
     // with itself is zero at either width (a 32-bit def zero-extends).

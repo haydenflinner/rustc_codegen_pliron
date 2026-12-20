@@ -58,7 +58,12 @@ pub(crate) fn clear_anymem_spill_offset() {
 }
 
 /// PLIRON: `PLIRON_EDGEMERGE` key (see `VCode::edge_merge_key`).
-type EdgeKey = (SmallVec<[(Allocation, Allocation); 4]>, BlockIndex, bool);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum EdgeItem {
+    Move(Allocation, Allocation),
+    Inst(crate::machinst::PlironEdgeInst),
+}
+type EdgeKey = (SmallVec<[EdgeItem; 4]>, BlockIndex, bool);
 
 /// PLIRON: a `PLIRON_*` mode knob for EDGEMERGE/EPIMERGE. Unset defaults
 /// to `default`; `0` is off; a digit is itself; anything else is the
@@ -3266,6 +3271,9 @@ impl<I: VCodeInst> VCode<I> {
             }
         }
         if edgemerge > 0 && !flags.machine_code_cfg_info() {
+            static EDGEMERGE_INST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            let edgemerge_inst = *EDGEMERGE_INST
+                .get_or_init(|| pliron_mode("PLIRON_EDGEMERGE_INST", 0));
             let mut canon: FxHashMap<EdgeKey, BlockIndex> = FxHashMap::default();
             // The last block kept for emission.
             let mut prev: Option<BlockIndex> = None;
@@ -3275,24 +3283,41 @@ impl<I: VCodeInst> VCode<I> {
                 let dead = noret_dead.as_ref().is_some_and(|d| d[block.index()])
                     || sw_block == Some(block);
                 let dup = (!dead)
-                    .then(|| self.edge_merge_key(regalloc, block, &loop_head, &ra_edits_per_block))
+                    .then(|| {
+                        self.edge_merge_key(
+                            regalloc,
+                            block,
+                            &loop_head,
+                            &ra_edits_per_block,
+                            edgemerge_inst > 0,
+                        )
+                    })
                     .flatten()
-                    .and_then(|key| match canon.entry(key) {
-                        Entry::Occupied(e) => Some(*e.get()),
-                        Entry::Vacant(e) => {
-                            e.insert(block);
-                            None
+                    .and_then(|(key, used_inst)| {
+                        let c = match canon.entry(key) {
+                            Entry::Occupied(e) => *e.get(),
+                            Entry::Vacant(e) => {
+                                e.insert(block);
+                                return None;
+                            }
+                        };
+                        Some((c, used_inst))
+                    })
+                    .filter(|&(_, used_inst)| {
+                        let no_fallthrough = !prev
+                            .is_some_and(|p| self.block_preds(block).contains(&p))
+                            && final_order.get(oi + 1) != self.block_succs(block).first();
+                        if used_inst && edgemerge_inst == 2 {
+                            !in_loop[oi] && no_fallthrough
+                        } else {
+                            edgemerge == 2
+                                || (edgemerge == 3 && !in_loop[oi])
+                                || edgemerge > 3
+                                || self.block_order.is_cold(block)
+                                || no_fallthrough
                         }
                     })
-                    .filter(|_| {
-                        edgemerge == 2
-                            || (edgemerge == 3 && !in_loop[oi])
-                            || edgemerge > 3
-                            || self.block_order.is_cold(block)
-                            || (!prev.is_some_and(|p| self.block_preds(block).contains(&p))
-                                && final_order.get(oi + 1)
-                                    != self.block_succs(block).first())
-                    });
+                    .map(|(c, _)| c);
                 if let Some(c) = dup {
                     merged[block.index()] = true;
                     canon_dups[c.index()].push(block);
@@ -6974,16 +6999,21 @@ impl<I: VCodeInst> VCode<I> {
         block: BlockIndex,
         loop_head: &[bool],
         ra_edits_per_block: &[u32],
-    ) -> Option<EdgeKey> {
+        allow_inst: bool,
+    ) -> Option<(EdgeKey, bool)> {
         let bi = block.index();
-        if block == self.entry || loop_head[bi] || ra_edits_per_block[bi] == 0 {
+        if block == self.entry || loop_head[bi] {
             return None;
         }
         let range = self.block_ranges.get(bi);
-        if range.end != range.start + 1 {
+        if allow_inst {
+            if range.len() == 0 || range.len() > 8 {
+                return None;
+            }
+        } else if ra_edits_per_block[bi] == 0 || range.end != range.start + 1 {
             return None;
         }
-        let iix = InsnIndex::new(range.start);
+        let iix = InsnIndex::new(range.end - 1);
         let succs = self.block_succs(block);
         if succs.len() != 1
             || self.insts[iix.index()].is_term() != MachTerminator::Branch
@@ -6991,18 +7021,28 @@ impl<I: VCodeInst> VCode<I> {
         {
             return None;
         }
-        let mut moves: SmallVec<[(Allocation, Allocation); 4]> = smallvec![];
+        let mut items: SmallVec<[EdgeItem; 4]> = smallvec![];
+        let mut used_inst = false;
         for it in regalloc.block_insts_and_edits(self, block) {
             match it {
-                InstOrEdit::Edit(Edit::Move { from, to }) => moves.push((*from, *to)),
+                InstOrEdit::Edit(Edit::Move { from, to }) => items.push(EdgeItem::Move(*from, *to)),
                 InstOrEdit::Inst(i) if i == iix => {}
+                InstOrEdit::Inst(i) if allow_inst => {
+                    let key = self.insts[i.index()]
+                        .pliron_edge_inst_key(regalloc.inst_allocs(i))?;
+                    items.push(EdgeItem::Inst(key));
+                    used_inst = true;
+                }
                 _ => return None,
             }
         }
-        if moves.is_empty() {
+        if items.is_empty() {
             return None;
         }
-        Some((moves, succs[0], self.block_order.is_indirect_branch_target(block)))
+        Some((
+            (items, succs[0], self.block_order.is_indirect_branch_target(block)),
+            used_inst,
+        ))
     }
 
     /// PLIRON EDGEHOIST measurement control (`PLIRON_EH_LIVEIN=0`): the

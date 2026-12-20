@@ -292,6 +292,23 @@ pub use reg::*;
 pub use valueregs::*;
 pub mod reg;
 
+/// PLIRON (`PLIRON_EDGEMERGE_INST=1`): canonical exact key for a pure,
+/// side-effect-free, non-branching machine instruction in an edge block.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PlironEdgeInst {
+    A64LoadGot(crate::ir::ExternalName, SmallVec<[regalloc2::Allocation; 2]>),
+    A64LoadNear(crate::ir::ExternalName, i64, SmallVec<[regalloc2::Allocation; 2]>),
+    A64MovWide(u8, u16, u8, u8, SmallVec<[regalloc2::Allocation; 2]>),
+    A64MovK(u16, u8, u8, SmallVec<[regalloc2::Allocation; 2]>),
+    A64Orr(u8, bool, bool, SmallVec<[regalloc2::Allocation; 3]>),
+    A64Nop,
+    X64LoadExt(crate::ir::ExternalName, i64, u8, SmallVec<[regalloc2::Allocation; 2]>),
+    X64GprZeros(SmallVec<[regalloc2::Allocation; 2]>),
+    X64XmmZeros(SmallVec<[regalloc2::Allocation; 2]>),
+    X64MovImm(u8, u64, SmallVec<[regalloc2::Allocation; 2]>),
+}
+
 /// A machine instruction.
 pub trait MachInst: Clone + Debug {
     /// The ABI machine spec for this `MachInst`.
@@ -390,6 +407,12 @@ pub trait MachInst: Clone + Debug {
     /// value of at most 64 bits survives a call in them. Empty: none.
     fn pliron_call_half_clobbered() -> regalloc2::PRegSet {
         regalloc2::PRegSet::empty()
+    }
+
+    /// PLIRON (`PLIRON_EDGEMERGE_INST=1`): exact key for a pure,
+    /// non-branching edge-block instruction. `None` excludes the inst.
+    fn pliron_edge_inst_key(&self, _allocs: &[regalloc2::Allocation]) -> Option<PlironEdgeInst> {
+        None
     }
 
     /// PLIRON: the trap code of an unconditional trap (`is_trap`), if the

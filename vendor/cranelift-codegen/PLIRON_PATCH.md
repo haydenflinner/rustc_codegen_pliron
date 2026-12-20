@@ -5026,3 +5026,19 @@ Apply allocations to `TAILDUP`-spliced instructions unconditionally
   `mirror[preg] = slot` entries across spliced writes and deleted live reloads
   or stores.
 Regression: `pliron-clif-opt/tests/taildup_emitcse_allocs.rs`.
+
+---
+
+`PLIRON_EDGEMERGE_INST=1|2` (2026-12-19, default `0` = off; `machinst/mod.rs`,
+`machinst/vcode.rs`, `isa/aarch64/inst/mod.rs`, `isa/x64/inst/mod.rs`):
+- Extends `PLIRON_EDGEMERGE` from `Edit::Move`-only blocks to blocks of up to
+  8 instructions whose non-branch ops are pure, side-effect-free insts keyed by
+  `MachInst::pliron_edge_inst_key` (exact allocations + op fields + reloc
+  target/offset/distance; no pretty-print hashing).
+- AArch64: `LoadExtNameGot`, `LoadExtNameNear`, `MovWide`, `MovK`,
+  `AluRRR(Orr, rn=zero_reg)`, `Nop0`/`Nop4`.
+  x86-64: `LoadExtName`, `GprZeros`, `XmmZeros`, `movl_oi`, `movabsq_oi`.
+- Mode `1` follows `PLIRON_EDGEMERGE` (`!in_loop` under `=3`); mode `2`
+  additionally skips any block that breaks a fallthrough
+  (`!prev_is_pred && next_is_not_succ && !in_loop`).
+Regression: `pliron-clif-opt/tests/edgemerge_inst.rs`.

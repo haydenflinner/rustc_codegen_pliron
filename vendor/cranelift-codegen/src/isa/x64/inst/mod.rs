@@ -2309,6 +2309,35 @@ impl MachInst for Inst {
         Some(Inst::imm(OperandSize::Size32, 0, dst))
     }
 
+    fn pliron_edge_inst_key(
+        &self,
+        allocs: &[regalloc2::Allocation],
+    ) -> Option<crate::machinst::PlironEdgeInst> {
+        use crate::machinst::PlironEdgeInst as E;
+        use asm::inst::Inst as I;
+        if allocs.len() > 2 {
+            return None;
+        }
+        match self {
+            Inst::LoadExtName { name, offset, distance, .. } => {
+                let dist = match distance {
+                    RelocDistance::Near => 0u8,
+                    RelocDistance::Far => 1u8,
+                };
+                Some(E::X64LoadExt((**name).clone(), *offset, dist, allocs.into()))
+            }
+            Inst::GprZeros { .. } => Some(E::X64GprZeros(allocs.into())),
+            Inst::XmmZeros { .. } => Some(E::X64XmmZeros(allocs.into())),
+            Inst::External { inst: I::movl_oi(i) } => {
+                Some(E::X64MovImm(0, i.imm32.value() as u64, allocs.into()))
+            }
+            Inst::External { inst: I::movabsq_oi(i) } => {
+                Some(E::X64MovImm(1, i.imm64.value(), allocs.into()))
+            }
+            _ => None,
+        }
+    }
+
     fn zero_mov_to_flag_clobber(&self) -> Option<Inst> {
         use asm::inst::Inst as I;
         match self {
