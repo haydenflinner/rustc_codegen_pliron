@@ -3121,9 +3121,9 @@ pub fn run_deref(
             if k == 0 {
                 break;
             }
-            let c = ControlFlowGraph::with_function(func);
-            rpo = rpo_of(&c);
-            cfg2 = Some(c);
+            let c = cfg2.get_or_insert_with(ControlFlowGraph::new);
+            c.compute(func);
+            rpo = rpo_of(c);
         }
         tt("pre", t0);
     }

@@ -1696,6 +1696,18 @@ fn single_edge_source(func: &Function, cfg: &ControlFlowGraph, v: Value) -> Valu
 }
 
 fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) -> usize {
+    fold_null_tests_cd(func, nn, rnn, None)
+}
+
+/// `fold_null_tests`, optionally borrowing a guaranteed-fresh `(cfg, dt)`
+/// from the caller's `Cd`. All reads happen during collection (`hits`);
+/// mutations only apply after the scan, so the borrowed pair stays valid.
+fn fold_null_tests_cd(
+    func: &mut Function,
+    nn: &NonNull,
+    rnn: Option<&RegionNN>,
+    cd: Option<(&ControlFlowGraph, Option<&DominatorTree>)>,
+) -> usize {
     let none = FxHashMap::default();
     enum Fold {
         Const(i64),
@@ -1721,6 +1733,8 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
     let mut hits = Vec::new();
     let mut cfg_lazy: Option<ControlFlowGraph> = None;
     let mut dt_lazy: Option<DominatorTree> = None;
+    let cfg_ext = cd.map(|(c, _)| c);
+    let dt_ext = cd.and_then(|(_, d)| d);
     // `ne_params` sets per sentinel constant, built on first use.
     let mut ne_sets: FxHashMap<u64, FxHashSet<Value>> = FxHashMap::default();
     // `nn` queries run only inside this immutable scan — `hits` apply
@@ -1764,7 +1778,10 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
                 else {
                     continue;
                 };
-                let cfg = cfg_lazy.get_or_insert_with(|| ControlFlowGraph::with_function(func));
+                let cfg = match cfg_ext {
+                    Some(c) => c,
+                    None => cfg_lazy.get_or_insert_with(|| ControlFlowGraph::with_function(func)),
+                };
                 let cand = ne_sets
                     .entry(k)
                     .or_insert_with(|| ne_params(func, cfg, &none, k));
@@ -1797,7 +1814,10 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
             // single `jump` in): look through it, a few levels deep.
             let mut x = func.dfg.resolve_aliases(x);
             if single_src {
-                let cfg = cfg_lazy.get_or_insert_with(|| ControlFlowGraph::with_function(func));
+                let cfg = match cfg_ext {
+                    Some(c) => c,
+                    None => cfg_lazy.get_or_insert_with(|| ControlFlowGraph::with_function(func)),
+                };
                 for _ in 0..4 {
                     // `select (a != 0), a, 0` is `a` (and `select (a == 0), 0, a`):
                     // the second level of an `Option` merge after if-conversion.
@@ -1852,7 +1872,10 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
             if paramnull
                 && let ValueDef::Param(d, pidx) = func.dfg.value_def(x)
             {
-                let cfg = cfg_lazy.get_or_insert_with(|| ControlFlowGraph::with_function(func));
+                let cfg = match cfg_ext {
+                    Some(c) => c,
+                    None => cfg_lazy.get_or_insert_with(|| ControlFlowGraph::with_function(func)),
+                };
                 let mut edges: Vec<(bool, bool)> = Vec::new();
                 let mut guard: Option<(Block, Value)> = None;
                 let mut ok = true;
@@ -1943,7 +1966,10 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
                 // block passes the guard, so it does — except a guard
                 // inside the merge block itself (self-edge), where the
                 // compare could precede `c`'s def.
-                let dt = dt_lazy.get_or_insert_with(|| DominatorTree::with_function(func, cfg));
+                let dt = match dt_ext {
+                    Some(d) => d,
+                    None => dt_lazy.get_or_insert_with(|| DominatorTree::with_function(func, cfg)),
+                };
                 let pp = match func.dfg.value_def(c) {
                     ValueDef::Result(ci, _) => ProgramPoint::Inst(ci),
                     ValueDef::Param(cb, _) => ProgramPoint::Block(cb),
@@ -2031,7 +2057,7 @@ fn fold_null_tests(func: &mut Function, nn: &NonNull, rnn: Option<&RegionNN>) ->
 /// `sel == K` on every path into it (`x == K` on the mid edge is the same
 /// value), `X_target` sees `sel == x` — provided the block had no other
 /// preds, so `b`/`mid` alone decide entry.
-pub fn split_niche_tests(func: &mut Function, an: &crate::pipeline::Analysis) -> usize {
+pub fn split_niche_tests(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
     struct Plan {
         b: Block,
         term: Inst,
@@ -2063,7 +2089,7 @@ pub fn split_niche_tests(func: &mut Function, an: &crate::pipeline::Analysis) ->
                 }
             }
         }
-        let cfg = ControlFlowGraph::with_function(func);
+        let cfg = an.cfg(func);
         // Collect every viable split against the pre-apply state, then
         // apply them in a batch — the old loop rebuilt `uses` and the
         // cfg per accepted split. A plan goes stale if an earlier apply
@@ -2365,6 +2391,7 @@ pub fn split_niche_tests(func: &mut Function, an: &crate::pipeline::Analysis) ->
         if changed == prev {
             break;
         }
+        an.invalidate(func);
         // One use index for the whole sweep: removals only delete
         // uses, so a stale entry just skips a removal the next
         // outer round catches — a per-inst whole-function scan
@@ -4018,9 +4045,16 @@ fn join_decided(func: &Function, cfg: &ControlFlowGraph, mut x: Block, c: Value)
 /// insts, so the successor's args dominate it and hence every
 /// predecessor. Returns the branches folded plus the edges retargeted.
 pub fn thread_join_tests(func: &mut Function) -> usize {
+    let mut cd = Cd::new();
+    thread_join_tests_cd(func, &mut cd)
+}
+
+/// `thread_join_tests` reusing the caller's `Cd` storage; marks `cd` stale
+/// whenever a fold or edge retarget mutates the CFG.
+pub fn thread_join_tests_cd(func: &mut Function, cd: &mut Cd) -> usize {
     let mut n = 0;
     for _ in 0..4 {
-        let cfg = ControlFlowGraph::with_function(func);
+        let cfg = cd.get(func).0;
         let mut edits: Vec<(Inst, Block, bool)> = Vec::new();
         let mut walked: FxHashSet<Block> = FxHashSet::default();
         for b in func.layout.blocks() {
@@ -4037,7 +4071,7 @@ pub fn thread_join_tests(func: &mut Function) -> usize {
                 if e.block == b || func.dfg.insts[e.inst].opcode() != Opcode::Jump {
                     continue;
                 }
-                if let Some((k, chain)) = join_decided(func, &cfg, e.block, c) {
+                if let Some((k, chain)) = join_decided(func, cfg, e.block, c) {
                     walked.extend(chain);
                     edits.push((e.inst, b, k));
                 }
@@ -4051,7 +4085,7 @@ pub fn thread_join_tests(func: &mut Function) -> usize {
         for b in func.layout.blocks() {
             let Some(term) = func.layout.last_inst(b) else { continue };
             let InstructionData::Brif { arg, .. } = func.dfg.insts[term] else { continue };
-            if let Some((k, _)) = join_decided(func, &cfg, b, truth_root(func, arg)) {
+            if let Some((k, _)) = join_decided(func, cfg, b, truth_root(func, arg)) {
                 folds.push((term, k));
             }
         }
@@ -4064,6 +4098,7 @@ pub fn thread_join_tests(func: &mut Function) -> usize {
         }
         if !folds.is_empty() {
             n += folds.len();
+            cd.stale();
             continue;
         }
         // A retarget adds an edge into its destination; one landing in a
@@ -4088,6 +4123,7 @@ pub fn thread_join_tests(func: &mut Function) -> usize {
         if k == 0 {
             break;
         }
+        cd.stale();
     }
     n
 }
@@ -5683,16 +5719,30 @@ pub fn remove_dead_insts(func: &mut Function, pure: bool) -> usize {
 /// instead of being dropped and regrown (`with_function` per epoch was
 /// a measurable allocator leaf on 8-round giant functions). `as_ref`/
 /// `as_mut` hand out the pair only while fresh.
-pub struct Cd(Option<(ControlFlowGraph, DominatorTree)>, bool);
+/// Field 2 tracks whether `get`/`get_mut` recomputed since construction so
+/// `Analysis::restore_cd` can skip `edge_fp` when returning an untouched pair.
+pub struct Cd(Option<(ControlFlowGraph, DominatorTree)>, bool, bool);
 
 impl Cd {
     pub fn new() -> Self {
-        Cd(None, false)
+        Cd(None, false, false)
     }
     /// Adopt an already-built pair (e.g. `Analysis::take_cfg_dt`) so a
     /// pass's refreshes reuse the shared cache's storage.
     pub fn from_parts(c: ControlFlowGraph, d: DominatorTree) -> Self {
-        Cd(Some((c, d)), false)
+        Cd(Some((c, d)), false, false)
+    }
+    /// Adopt an already-allocated cfg+dt pair as stale (storage reuse only).
+    pub fn from_spare(c: ControlFlowGraph, d: DominatorTree) -> Self {
+        Cd(Some((c, d)), true, false)
+    }
+    /// Extract `(cfg, dt, fresh, rebuilt)` when populated so the caller can
+    /// return them to `Analysis`.
+    pub fn into_parts(self) -> Option<(ControlFlowGraph, DominatorTree, bool, bool)> {
+        self.0.map(|(c, d)| (c, d, !self.1, self.2))
+    }
+    pub fn is_stale(&self) -> bool {
+        self.1
     }
     pub fn stale(&mut self) {
         self.1 = true;
@@ -5708,8 +5758,25 @@ impl Cd {
             c.compute(func);
             d.compute(func, c);
             self.1 = false;
+            self.2 = true;
         }
         let (c, d) = self.0.as_ref().unwrap();
+        (c, d)
+    }
+    pub fn get_mut<'a>(
+        &'a mut self,
+        func: &Function,
+    ) -> (&'a mut ControlFlowGraph, &'a mut DominatorTree) {
+        if self.1 || self.0.is_none() {
+            let (c, d) = self.0.get_or_insert_with(|| {
+                (ControlFlowGraph::new(), DominatorTree::new())
+            });
+            c.compute(func);
+            d.compute(func, c);
+            self.1 = false;
+            self.2 = true;
+        }
+        let (c, d) = self.0.as_mut().unwrap();
         (c, d)
     }
     pub fn as_ref(&self) -> Option<(&ControlFlowGraph, &DominatorTree)> {
@@ -5736,16 +5803,14 @@ fn fnn<'a>(
     if crate::pipeline::shape_of(func) & crate::pipeline::shape::TESTC == 0 {
         return 0;
     }
+    let (c, d) = cd.get(func);
     let nn = match nn {
         Some(nn) => nn,
-        None => {
-            let (c, _) = cd.get(func);
-            asite!("jt::nn", || NonNull::with_sites(
-                func, c, loads, derived, sites
-            ))
-        }
+        None => asite!("jt::nn", || NonNull::with_sites(
+            func, c, loads, derived, sites
+        )),
     };
-    asite!("jt::foldnn", || fold_null_tests(func, &nn, rnn))
+    asite!("jt::foldnn", || fold_null_tests_cd(func, &nn, rnn, Some((c, Some(d)))))
 }
 
 /// Late null-test folds (`PLIRON_NULLFOLD2=0` disables; from `jtround`): the
@@ -5761,16 +5826,30 @@ pub fn fold_nulls_late(
     derived: &VMap<Value>,
     sites: &SiteFacts,
 ) -> usize {
+    let mut cd = Cd::new();
+    fold_nulls_late_cd(func, loads, derived, sites, &mut cd)
+}
+
+/// `fold_nulls_late` reusing the caller's `Cd`; marks `cd` stale if branch
+/// folding changes the CFG.
+pub fn fold_nulls_late_cd(
+    func: &mut Function,
+    loads: &FxHashSet<Value>,
+    derived: &VMap<Value>,
+    sites: &SiteFacts,
+    cd: &mut Cd,
+) -> usize {
     if crate::pipeline::shape_of(func) & crate::pipeline::shape::TESTC == 0 {
         return 0;
     }
-    let cfg = ControlFlowGraph::with_function(func);
+    let (c, d) = cd.get(func);
     let nn = asite!("jt::nn", || {
-        NonNull::with_sites(func, &cfg, loads, derived, sites)
+        NonNull::with_sites(func, c, loads, derived, sites)
     });
-    let k = asite!("jt::foldnn", || fold_null_tests(func, &nn, None));
+    let k = asite!("jt::foldnn", || fold_null_tests_cd(func, &nn, None, Some((c, Some(d)))));
     if k > 0 && fold_const_branches(func) > 0 {
         remove_unreachable_blocks(func);
+        cd.stale();
     }
     k
 }
@@ -5796,6 +5875,21 @@ pub fn run_rnn(
     sites: &SiteFacts,
     ifconv_tables: bool,
 ) -> (usize, usize, usize, FxHashMap<Value, Value>) {
+    let mut cd = Cd::new();
+    run_rnn_cd(func, loads, derived, sh, rnn, sites, ifconv_tables, &mut cd)
+}
+
+/// [`run_rnn`] reusing the caller's `Cd` epoch box across pipeline steps.
+pub fn run_rnn_cd(
+    func: &mut Function,
+    loads: &FxHashSet<Value>,
+    derived: &mut VMap<Value>,
+    sh: u32,
+    rnn: Option<&RegionNN>,
+    sites: &SiteFacts,
+    ifconv_tables: bool,
+    cd: &mut Cd,
+) -> (usize, usize, usize, FxHashMap<Value, Value>) {
     use crate::pipeline::shape;
     let prof = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::jumpthread", tracing::Level::INFO);
@@ -5807,18 +5901,17 @@ pub fn run_rnn(
     // no-op scan. JUMP/TESTC *can* appear (domcond folds `brif`→`jump`,
     // threading rewrites args to `iconst`), but nothing below consumes
     // a stale-false JUMP and `fnn` checks TESTC fresh when it runs.
-    let mut cd = Cd::new();
     // Null tests on block params first, before `merge_chains`/`trivp`/
     // `deadp` dissolve single-source params into their incoming values: an
     // inlined clone's entry param carries its callee's `nonnull` fact
     // (`PLIRON_INLINENN`), which must not move to the caller's value.
     if pliron_cfg::pass_enabled("PLIRON_INLINENN") {
         asite!("jt::fnn0", || fnn(
-            func, loads, derived, sites, None, &mut cd, rnn
+            func, loads, derived, sites, None, cd, rnn
         ));
     }
     if sh & shape::JUMP != 0 {
-        asite!("jt::mergechains", || merge_chains(func, &mut cd));
+        asite!("jt::mergechains", || merge_chains(func, cd));
     }
     if prof {
         if pliron_cfg::tracing_on() {
@@ -6083,7 +6176,7 @@ pub fn run_rnn(
             // `fold_null_tests` on the converged function — a fresh
             // `NonNull` matches the proofs a rebuild would produce.
             fnn_cur = Some(asite!("jt::fnn", || {
-                fnn(func, loads, derived, sites, None, &mut cd, rnn)
+                fnn(func, loads, derived, sites, None, cd, rnn)
             }));
             break;
         }
@@ -6099,7 +6192,7 @@ pub fn run_rnn(
     let fnn = match fnn_cur {
         Some(x) => x,
         None => asite!("jt::fnn", || {
-            fnn(func, loads, derived, sites, None, &mut cd, rnn)
+            fnn(func, loads, derived, sites, None, cd, rnn)
         }),
     };
     if prof {
@@ -6404,6 +6497,208 @@ mod tests {
             ),
         )
         .expect("verifier");
+    }
+
+    fn assert_cfg_matches_fresh(func: &Function, cfg: &ControlFlowGraph) {
+        let fresh = ControlFlowGraph::with_function(func);
+        for b in func.layout.blocks() {
+            let got_p: Vec<_> = cfg.pred_iter(b).map(|e| (e.block, e.inst)).collect();
+            let exp_p: Vec<_> = fresh.pred_iter(b).map(|e| (e.block, e.inst)).collect();
+            assert_eq!(got_p, exp_p, "stale preds for {b}");
+            let got_s: Vec<_> = cfg.succ_iter(b).collect();
+            let exp_s: Vec<_> = fresh.succ_iter(b).collect();
+            assert_eq!(got_s, exp_s, "stale succs for {b}");
+        }
+    }
+
+    /// Adversarial: `thread_join_tests_cd` folds a `brif` decided by its
+    /// dominating `brif` arm. The pre-warmed `Cd` must be invalidated so
+    /// subsequent consumers never see the removed edge.
+    #[test]
+    fn thread_join_tests_cd_invalidates_on_fold() {
+        let mut func = Function::new();
+        func.signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        let mut bctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+            let entry = b.create_block();
+            let t1 = b.create_block();
+            let f1 = b.create_block();
+            let t2 = b.create_block();
+            let f2 = b.create_block();
+            b.append_block_param(entry, types::I8);
+            let c = b.block_params(entry)[0];
+            b.switch_to_block(entry);
+            b.ins().brif(c, t1, &[], f1, &[]);
+            b.switch_to_block(t1);
+            b.ins().brif(c, t2, &[], f2, &[]);
+            b.switch_to_block(f1);
+            let zero = b.ins().iconst(types::I32, 0);
+            b.ins().return_(&[zero]);
+            b.switch_to_block(t2);
+            let one = b.ins().iconst(types::I32, 1);
+            b.ins().return_(&[one]);
+            b.switch_to_block(f2);
+            let two = b.ins().iconst(types::I32, 2);
+            b.ins().return_(&[two]);
+            b.seal_all_blocks();
+        }
+        let mut cd = super::Cd::new();
+        let _ = cd.get(&func);
+        let k = super::thread_join_tests_cd(&mut func, &mut cd);
+        assert!(k > 0, "expected join fold");
+        let (c, _) = cd.as_ref().expect("cd refreshed on the following iteration");
+        assert_cfg_matches_fresh(&func, c);
+    }
+
+    /// Adversarial: `fold_nulls_late_cd` folds `p == 0` -> `iconst 0`,
+    /// then `fold_const_branches` + `remove_unreachable_blocks` drop the
+    /// dead arm. A pre-warmed `Cd` must be invalidated and rebuilt cleanly.
+    #[test]
+    fn fold_nulls_late_cd_invalidates_on_branch_fold() {
+        let mut func = Function::new();
+        func.signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        let mut bctx = FunctionBuilderContext::new();
+        let p = {
+            let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+            let entry = b.create_block();
+            let dead = b.create_block();
+            let live = b.create_block();
+            b.append_block_param(entry, types::I64);
+            let p = b.block_params(entry)[0];
+            b.switch_to_block(entry);
+            let z = b.ins().iconst(types::I64, 0);
+            let cmp = b.ins().icmp(IntCC::Equal, p, z);
+            b.ins().brif(cmp, dead, &[], live, &[]);
+            b.switch_to_block(dead);
+            let k1 = b.ins().iconst(types::I32, 1);
+            b.ins().return_(&[k1]);
+            b.switch_to_block(live);
+            let k2 = b.ins().iconst(types::I32, 2);
+            b.ins().return_(&[k2]);
+            b.seal_all_blocks();
+            p
+        };
+        let mut loads = FxHashSet::default();
+        loads.insert(p);
+        let derived = VMap::default();
+        let sites = super::SiteFacts::default();
+        let mut cd = super::Cd::new();
+        let _ = cd.get(&func);
+        let k = super::fold_nulls_late_cd(&mut func, &loads, &derived, &sites, &mut cd);
+        assert_eq!(k, 1, "expected null test fold");
+        assert!(cd.is_stale(), "Cd must be marked stale after dead-block removal");
+        assert_eq!(func.layout.blocks().count(), 2, "dead arm must be removed");
+        let (c, _) = cd.get(&func);
+        assert_cfg_matches_fresh(&func, c);
+    }
+
+    /// Adversarial: `split_niche_tests` inserts a new `mid` block and
+    /// rewires `b`'s terminator. `Analysis::cfg` must reflect the new CFG
+    /// afterward and never serve the pre-split graph.
+    #[test]
+    fn split_niche_tests_invalidates_analysis_on_split() {
+        let mut func = Function::new();
+        func.signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        let mut bctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+            let entry = b.create_block();
+            let kt = b.create_block();
+            let xt = b.create_block();
+            b.append_block_param(entry, types::I8);
+            b.append_block_param(entry, types::I32);
+            let cond = b.block_params(entry)[0];
+            let x = b.block_params(entry)[1];
+            b.switch_to_block(entry);
+            let sent = b.ins().iconst(types::I32, -1);
+            let sel = b.ins().select(cond, sent, x);
+            let cmp = b.ins().icmp(IntCC::Equal, sel, sent);
+            b.ins().brif(cmp, kt, &[], xt, &[]);
+            b.switch_to_block(kt);
+            let k1 = b.ins().iconst(types::I32, 1);
+            b.ins().return_(&[k1]);
+            b.switch_to_block(xt);
+            let k2 = b.ins().iconst(types::I32, 2);
+            b.ins().return_(&[k2]);
+            b.seal_all_blocks();
+        }
+        let mut an = crate::pipeline::Analysis::default();
+        let _ = an.cfg(&func);
+        let k = super::split_niche_tests(&mut func, &mut an);
+        assert!(k > 0, "expected niche split");
+        assert!(func.layout.blocks().count() >= 4, "mid block must exist");
+        let cfg = an.cfg(&func);
+        assert_cfg_matches_fresh(&func, cfg);
+    }
+
+    /// Adversarial: `Analysis::restore_cd` with a stale `Cd` must clear
+    /// `cfg`/`dt`/`la` (and recompute fresh on the next `cfg_dt_la` call)
+    /// while preserving `LoopAnalysis` consistency across mutated edges.
+    #[test]
+    fn analysis_restore_cd_parks_stale_and_clears_la() {
+        let mut func = Function::new();
+        func.signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        let mut bctx = FunctionBuilderContext::new();
+        let (br_inst, live) = {
+            let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+            let entry = b.create_block();
+            let dead = b.create_block();
+            let live = b.create_block();
+            b.append_block_param(entry, types::I8);
+            let c = b.block_params(entry)[0];
+            b.switch_to_block(entry);
+            let br = b.ins().brif(c, dead, &[], live, &[]);
+            b.switch_to_block(dead);
+            let k1 = b.ins().iconst(types::I32, 1);
+            b.ins().return_(&[k1]);
+            b.switch_to_block(live);
+            let k2 = b.ins().iconst(types::I32, 2);
+            b.ins().return_(&[k2]);
+            b.seal_all_blocks();
+            (br, live)
+        };
+        let mut an = crate::pipeline::Analysis::default();
+        let _ = an.cfg_dt_la(&func);
+        let mut cd = an.take_cd(&func);
+        func.replace(br_inst).jump(live, &[]);
+        super::remove_unreachable_blocks(&mut func);
+        cd.stale();
+        an.restore_cd(&func, cd);
+        let cdl = an.cfg_dt_la(&func);
+        assert_cfg_matches_fresh(&func, cdl.cfg);
+        assert_eq!(cdl.la.loops().count(), 0);
+    }
+
+    /// Regression for the stale-`Cd` bug caught in `edgespec::sweep_blocks`:
+    /// it removed unreachable blocks *after* calling `cd.get(func)` without
+    /// calling `cd.stale()`, leaving deleted predecessors in `cd`.
+    #[test]
+    fn edgespec_sweep_blocks_marks_cd_stale() {
+        let mut func = Function::new();
+        func.signature.returns.push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        let mut bctx = FunctionBuilderContext::new();
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+            let entry = b.create_block();
+            let dead = b.create_block();
+            let live = b.create_block();
+            b.switch_to_block(entry);
+            b.ins().jump(live, &[]);
+            b.switch_to_block(dead);
+            b.ins().jump(live, &[]);
+            b.switch_to_block(live);
+            let k = b.ins().iconst(types::I32, 7);
+            b.ins().return_(&[k]);
+            b.seal_all_blocks();
+        }
+        let mut cd = super::Cd::new();
+        let _ = cd.get(&func);
+        crate::edgespec::sweep_blocks(&mut func, &mut cd);
+        assert!(cd.is_stale(), "sweep_blocks must mark Cd stale after removing blocks");
+        assert_eq!(func.layout.blocks().count(), 2);
+        let (c, _) = cd.get(&func);
+        assert_cfg_matches_fresh(&func, c);
     }
 }
 

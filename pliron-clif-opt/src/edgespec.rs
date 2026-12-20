@@ -1160,11 +1160,14 @@ pub fn sweep_blocks(func: &mut Function, cd: &mut crate::jumpthread::Cd) {
         .blocks()
         .filter(|&b| !dom.is_reachable(b))
         .collect();
-    for b in dead {
-        while let Some(i) = func.layout.first_inst(b) {
-            func.layout.remove_inst(i);
+    if !dead.is_empty() {
+        for b in dead {
+            while let Some(i) = func.layout.first_inst(b) {
+                func.layout.remove_inst(i);
+            }
+            func.layout.remove_block(b);
         }
-        func.layout.remove_block(b);
+        cd.stale();
     }
 }
 

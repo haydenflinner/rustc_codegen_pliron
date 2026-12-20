@@ -963,6 +963,70 @@ impl Analysis {
         }
     }
 
+    /// Borrow/move the cached cfg+domtree (or spare allocations if missing)
+    /// into a `jumpthread::Cd` epoch box. Return it via `restore_cd`.
+    pub fn take_cd(&mut self, func: &Function) -> jumpthread::Cd {
+        if self.cfg.is_some() {
+            self.materialize(func);
+        }
+        if let (Some(c), Some(d)) = (self.cfg.take(), self.dt.take()) {
+            jumpthread::Cd::from_parts(c, d)
+        } else {
+            let sc = self.cfg.take().or_else(|| self.spare_cfg.take());
+            let sd = self.dt.take().or_else(|| self.spare_dt.take());
+            self.cfg_fp = None;
+            self.cfg_dirty = false;
+            match (sc, sd) {
+                (Some(c), Some(d)) => jumpthread::Cd::from_spare(c, d),
+                (Some(c), None) => jumpthread::Cd::from_spare(c, DominatorTree::new()),
+                (None, Some(d)) => jumpthread::Cd::from_spare(ControlFlowGraph::new(), d),
+                (None, None) => jumpthread::Cd::new(),
+            }
+        }
+    }
+
+    /// Return a `jumpthread::Cd` to the cache: a fresh pair repopulates
+    /// `cfg`/`dt` (clearing `la` and refreshing `cfg_fp` only if `Cd`
+    /// actually recomputed); a stale pair parks its backing storage in
+    /// `spare_cfg`/`spare_dt`.
+    pub fn restore_cd(&mut self, func: &Function, cd: jumpthread::Cd) {
+        let Some((c, d, fresh, rebuilt)) = cd.into_parts() else {
+            return;
+        };
+        if fresh {
+            #[cfg(debug_assertions)]
+            if cfg!(test) || pliron_cfg::env_is("PLIRON_VERIFY", "full") {
+                let check = ControlFlowGraph::with_function(func);
+                for b in func.layout.blocks() {
+                    let a: Vec<_> = c.pred_iter(b).map(|e| (e.block, e.inst)).collect();
+                    let e: Vec<_> = check.pred_iter(b).map(|e| (e.block, e.inst)).collect();
+                    debug_assert_eq!(a, e, "cd restored fresh with stale preds for {b}");
+                    let sa: Vec<_> = c.succ_iter(b).collect();
+                    let se: Vec<_> = check.succ_iter(b).collect();
+                    debug_assert_eq!(sa, se, "cd restored fresh with stale succs for {b}");
+                }
+            }
+            if rebuilt || self.cfg_fp.is_none() {
+                let fp = edge_fp(func);
+                if self.cfg_fp != Some(fp) {
+                    self.spare_la = self.la.take().or_else(|| self.spare_la.take());
+                    self.cfg_fp = Some(fp);
+                }
+            }
+            self.cfg = Some(c);
+            self.dt = Some(d);
+            self.cfg_dirty = false;
+        } else {
+            self.cfg_fp = None;
+            self.cfg_dirty = false;
+            self.spare_cfg = Some(c);
+            self.spare_dt = Some(d);
+            self.spare_la = self.la.take().or_else(|| self.spare_la.take());
+            self.cfg = None;
+            self.dt = None;
+        }
+    }
+
     /// Recompute whatever is missing, then borrow all three.
     pub fn cfg_dt_la<'a>(&'a mut self, func: &Function) -> CfgDtLa<'a> {
         self.materialize(func);
@@ -2203,7 +2267,7 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     let aprev = pliron_cfg::alloc_site_set(asite);
     let sz0 = (s.mutates && (s.name == "licm2" || an.licm2_idle.is_some())).then(|| {
         let f = &p.clctx.func;
-        (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count())
+        (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks())
     });
     let k = if s.cached && p.clctx.func.dfg.values_labels.is_none() {
         match crate::stepcache::lookup(p, s, an) {
@@ -2221,10 +2285,13 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     pliron_cfg::alloc_site_set(aprev);
     if let Some(s0) = sz0 {
         let f = &p.clctx.func;
-        let s1 = (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks(), f.layout.blocks().count());
+        let s1 = (f.dfg.num_insts(), f.dfg.num_values(), f.dfg.num_blocks());
         let fired = k > 0 || s1 != s0;
         if fired {
             an.change_ver += 1;
+            if s.name != "licm2" {
+                an.licm2_idle = None;
+            }
         }
         if s.name == "licm2" {
             an.licm2_idle = (!fired).then_some(an.change_ver);
@@ -2355,8 +2422,8 @@ fn s_mergechain(p: &mut Pipe, an: &mut Analysis) -> usize {
     // bits merely over-admit a no-op scan.
     let mc = an.shape_bits(&p.clctx.func);
     // Shared cfg/domtree epoch across the merge + dispatch fixpoints:
-    // marked stale on edge edits, recomputed in place on next use.
-    let mut cd = jumpthread::Cd::new();
+    // adopts `an`'s cached pair (or spare buffers) and restores on exit.
+    let mut cd = an.take_cd(&p.clctx.func);
     if crate::pass_enabled("PLIRON_CHAINMERGE") && mc & shape::JUMP != 0 {
         let t0 = prof2.then(std::time::Instant::now);
         jumpthread::merge_chains(&mut p.clctx.func, &mut cd);
@@ -2383,7 +2450,7 @@ fn s_mergechain(p: &mut Pipe, an: &mut Analysis) -> usize {
     }
     if cond && pliron_cfg::env_is("PLIRON_JOINTHREAD", "1") {
         let t0 = prof2.then(std::time::Instant::now);
-        let k = jumpthread::thread_join_tests(&mut p.clctx.func);
+        let k = jumpthread::thread_join_tests_cd(&mut p.clctx.func, &mut cd);
         if k > 0 {
             // The bypassed test block's uses would still count as exports
             // of the merge it tested (`rebind_exports` below).
@@ -2394,7 +2461,6 @@ fn s_mergechain(p: &mut Pipe, an: &mut Analysis) -> usize {
         tt("jointhread", t0);
     }
     if cond && crate::pass_enabled("PLIRON_EDGESPEC2") {
-        cd.stale();
         if crate::pass_enabled("PLIRON_REBIND") {
             let t0 = prof2.then(std::time::Instant::now);
             n += jumpthread::rebind_exports(&mut p.clctx.func, an, &mut cd);
@@ -2427,13 +2493,18 @@ fn s_mergechain(p: &mut Pipe, an: &mut Analysis) -> usize {
         0
     };
     tt("brifold", t0);
+    if k > 0 {
+        cd.stale();
+    }
     n += k;
     if n > 0 {
         let t0 = prof2.then(std::time::Instant::now);
         jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
         edgespec::sweep_dead(&mut p.clctx.func);
+        cd.stale();
         tt("sweep", t0);
     }
+    an.restore_cd(&p.clctx.func, cd);
     if p.dump {
         p.dump("mergechain");
     }
@@ -2442,13 +2513,13 @@ fn s_mergechain(p: &mut Pipe, an: &mut Analysis) -> usize {
 
 // Late single threading round: edge args turned constant by sameargs/celim
 // decide merge-block brifs jumpthread's early fixpoint couldn't see.
-fn s_jtround(p: &mut Pipe, _an: &mut Analysis) -> usize {
+fn s_jtround(p: &mut Pipe, an: &mut Analysis) -> usize {
     let mut total = 0;
     // One `round` can apply at most one export-repair per merge block
     // (the `seen`/`locked` guards), and every repair locks the region it
     // touched. Later dispatch-dup edges decided by constants (the
     // block388 -> block935 disc) need follow-up rounds.
-    let mut cd: Option<(ControlFlowGraph, DominatorTree)> = None;
+    let mut cd = an.take_cd(&p.clctx.func);
     // NonNull builds lazily inside `round` on the first candidate edge;
     // a round that threads nothing never pays for the fixpoint.
     let mut nn: Option<jumpthread::NonNull> = None;
@@ -2456,7 +2527,13 @@ fn s_jtround(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // before the rounds thread the decided edges (`PLIRON_NULLFOLD2=0`
     // disables; on since 2026-11-03).
     if pliron_cfg::env_is("PLIRON_NULLFOLD2", "1") {
-        let k = jumpthread::fold_nulls_late(&mut p.clctx.func, p.nonnull, p.derived, &p.site_facts);
+        let k = jumpthread::fold_nulls_late_cd(
+            &mut p.clctx.func,
+            p.nonnull,
+            p.derived,
+            &p.site_facts,
+            &mut cd,
+        );
         if k > 0 {
             total += k;
             if p.dump {
@@ -2467,11 +2544,7 @@ fn s_jtround(p: &mut Pipe, _an: &mut Analysis) -> usize {
     for i in 0..8 {
         let mut evict = FxHashSet::default();
         let n = {
-            let (c, d) = cd.get_or_insert_with(|| {
-                let c = ControlFlowGraph::with_function(&p.clctx.func);
-                let d = DominatorTree::with_function(&p.clctx.func, &c);
-                (c, d)
-            });
+            let (c, d) = cd.get(&p.clctx.func);
             jumpthread::round(
                 &mut p.clctx.func,
                 p.nonnull,
@@ -2485,7 +2558,7 @@ fn s_jtround(p: &mut Pipe, _an: &mut Analysis) -> usize {
             )
         };
         if n > 0 {
-            cd = None;
+            cd.stale();
             if let Some(nnv) = &mut nn {
                 nnv.evict_params(&p.clctx.func, &evict);
             }
@@ -2502,7 +2575,9 @@ fn s_jtround(p: &mut Pipe, _an: &mut Analysis) -> usize {
         // Threaded edges strand the merge blocks they bypassed.
         jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
         edgespec::sweep_dead(&mut p.clctx.func);
+        cd.stale();
     }
+    an.restore_cd(&p.clctx.func, cd);
     p.stats.threaded += total;
     total
 }
@@ -2558,7 +2633,8 @@ fn s_jumpthread(p: &mut Pipe, an: &mut Analysis) -> usize {
         block_region: p.block_region,
         region_parent: p.region_parent,
     });
-    let (n, dead, folds, pmap) = jumpthread::run_rnn(
+    let mut cd = an.take_cd(&p.clctx.func);
+    let (n, dead, folds, pmap) = jumpthread::run_rnn_cd(
         &mut p.clctx.func,
         p.nonnull,
         p.derived,
@@ -2566,7 +2642,9 @@ fn s_jumpthread(p: &mut Pipe, an: &mut Analysis) -> usize {
         rnn.as_ref(),
         &p.site_facts,
         /* ifconv_tables */ !p.target.cheap_br_table(),
+        &mut cd,
     );
+    an.restore_cd(&p.clctx.func, cd);
     if !pmap.is_empty() {
         carry_pmap(p, &pmap);
     }
@@ -3351,9 +3429,10 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
 fn s_licm3(p: &mut Pipe, an: &mut Analysis) -> usize {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_LICM3_GATE", "0"));
-    if *ON && an.licm2_idle == Some(an.change_ver) {
+    if *ON && an.licm2_idle.take() == Some(an.change_ver) {
         return 0;
     }
+    an.licm2_idle = None;
     s_licm(p, an)
 }
 
@@ -3383,7 +3462,7 @@ fn s_lowbit(p: &mut Pipe, an: &mut Analysis) -> usize {
 // `filter(pred)` range-check diamonds folded only now that they're
 // pure forwarders. Flattening them to `select` chains is what lets
 // loopvec see the count-if/conditional-update shapes.
-fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
+fn s_ifconv2(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Carried-constant params (`RangeInclusive`'s exhausted flag
     // — a self-edge param fed a literal at entry) fold here so
     // the dispatch arms they drive die before flattening
@@ -3397,6 +3476,7 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
             carry_pmap(p, &pmap);
         }
         if k > 0 {
+            an.invalidate(&p.clctx.func);
             // Const folds leave dead `iconst`s inside the arm
             // chains; `resolve_arm`'s speculation cap counts
             // them and the diamond then looks too wide.
@@ -3421,9 +3501,16 @@ fn s_ifconv2(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = if shape_of(&p.clctx.func) & (shape::CONDBR | shape::JUMP)
         == (shape::CONDBR | shape::JUMP)
     {
-        pliron_cfg::asite!("ifconv2::run", || {
-            ifconv::run(&mut p.clctx.func, p.derived, None, /* tables */ !p.target.cheap_br_table())
-        })
+        let mut cd = an.take_cd(&p.clctx.func);
+        let k = pliron_cfg::asite!("ifconv2::run", || {
+            let (c, d) = cd.get_mut(&p.clctx.func);
+            ifconv::run(&mut p.clctx.func, p.derived, Some((c, d)), /* tables */ !p.target.cheap_br_table())
+        });
+        if k > 0 {
+            cd.stale();
+        }
+        an.restore_cd(&p.clctx.func, cd);
+        k
     } else {
         0
     };
@@ -4482,11 +4569,9 @@ fn s_mask01(p: &mut Pipe, _an: &mut Analysis) -> usize {
 fn s_edgespec(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Adopt the shared cache's cfg/dt storage: refreshes inside
     // edgespec then reuse it rather than allocating afresh.
-    let mut cd = match an.take_cfg_dt(&p.clctx.func) {
-        Some((c, d)) => jumpthread::Cd::from_parts(c, d),
-        None => jumpthread::Cd::new(),
-    };
+    let mut cd = an.take_cd(&p.clctx.func);
     let k = edgespec::run(&mut p.clctx.func, &mut cd);
+    an.restore_cd(&p.clctx.func, cd);
     if k > 0 && p.dump {
         p.dump("edgespec");
     }
