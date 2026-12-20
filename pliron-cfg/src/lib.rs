@@ -38,6 +38,23 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_MUL_SHL_FOLD` / `PLIRON_SUB_BOUND_FOLD`: fold
+    // `(x << k) * C` to `x * (C << k)` (exact mod `2^W`, `arithmetic.isle:733`
+    // only handles `k == 1`) and eliminate redundant `v + K` wraparound and
+    // `v + K <= base` bounds checks when `v <= base - M` (`0 <= K <= M`) and
+    // `base >= M` (including non-underflowing `isub` guards `sub <= base` &&
+    // `base - sub >= k`). `lz4_flex::compress_internal<HashTable4K>`: `489`
+    // static insns (smaller than LLVM `496`), isolated 4k roundtrip `1.201x ->
+    // 1.144x` ins (`-276.5M`) and `1.032x -> 1.010x` cyc (decompress `0.945x`
+    // cyc). `appbench-ext` 5/5: `lz4_roundtrip` `1.082x -> 1.044x` wall,
+    // `1.252x -> 1.191x` ins (`-6.1 pp`), `1.070x -> 1.044x` cyc; geomean
+    // `1.051x -> 1.048x` wall, `1.112x -> 1.102x` ins, `1.046x -> 1.042x` cyc.
+    // `heldout` 8/8: 7/8 exact disasm `SAME`; `rust-compression` (`brotli::enc`)
+    // 9 fns `-128 B` (`3.554 -> 3.509 ms`, `0.987x`). `big-vps` `std` corpus
+    // (`PLIRON_VERIFY=full`): 5,427 fns, `4,798 ok, 0 bad, 0 panic`.
+    // Off switches: `PLIRON_MUL_SHL_FOLD=0`, `PLIRON_SUB_BOUND_FOLD=0`.
+    "PLIRON_MUL_SHL_FOLD",
+    "PLIRON_SUB_BOUND_FOLD",
     // 2026-12-20: `PLIRON_SLP_PAIR_INV`: pack repeated adjacent `notrap`
     // 8-byte scalar store pairs (`f64`/`i64`, values defined outside the
     // block, `>= 2` pairs or `>= 3` when lanes differ) into unaligned 128-bit
