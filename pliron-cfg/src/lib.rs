@@ -38,6 +38,21 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-19: `PLIRON_RETEST_TRICHOTOMY`: track a signedness-safe 3-bit
+    // `< / == / >` trichotomy mask in `edgeknown::retests`, resolve `BlockArg`
+    // aliases across single-`jump` trampolines, collapse 2-block `Ord::cmp`
+    // cascades into one strict relational compare, and emit branchless
+    // `select` when both arms converge on one block (diffing ≤ 2 scalar args).
+    // Eliminates the triple/double `cmp` in `BinaryHeap::sift_down` and 3 more
+    // sites in `petgraph::algo::dijkstra::with_dynamic_goal`:
+    // x86-64 `petgraph_alloc` 12.675 -> 10.896 ms, 79.11M -> 77.23M insns
+    // (-1.88M, -2.37%, 1.267x LLVM), 52.72M -> 45.71M cycles (-7.01M, -13.29%,
+    // 1.160x LLVM); ARM64 9.592 -> 8.551 ms, 90.25M -> 88.47M insns (-1.78M,
+    // -1.97%, 1.172x LLVM), 41.00M -> 37.85M cycles (-3.15M, -7.69%, 1.120x
+    // LLVM). All 4 other `appbench-ext` workloads 0.9995x-1.0005x insns on
+    // both architectures (all checksums exact). `std` corpus 4,075/4,075 clean
+    // under `PLIRON_VERIFY=full --check`. Off switch: `PLIRON_RETEST_TRICHOTOMY=0`.
+    "PLIRON_RETEST_TRICHOTOMY",
     // 2026-12-19: `PLIRON_MEMSET_FWD_XBLK`: propagate constant-byte
     // `memset` fill facts in `memcpyopt::memset_fwd_fn` across unique-pred
     // edges and full multi-pred RPO intersections (for tracked non-escaping
