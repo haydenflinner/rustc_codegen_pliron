@@ -6119,6 +6119,41 @@ impl<'a, 'b> FnLower<'a, 'b> {
         }
     }
 
+    /// `PLIRON_SWITCH_BITTEST=1` (opt-in, native, non-dead-default): emit a
+    /// single-word bitmask test (+ up to 2 compares) ahead of `dense_switch`
+    /// when the entire switch collapses into one profitable `BitTest` cluster
+    /// (`span < 64`, `<= 3` distinct targets). Reuses `switch_gcc` without
+    /// enabling full `PLIRON_SWITCH_GCC=1` clustering on unrelated switches.
+    fn bittest_switch(
+        &mut self,
+        x: ir::Value,
+        vals: &[(u128, Block)],
+        d: Block,
+        dead_default: bool,
+    ) -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_SWITCH_BITTEST", "1"));
+        let ty = self.b.func.dfg.value_type(x);
+        if !*ON || self.wasm || dead_default || vals.len() < 4 || ty.bits() > 64 {
+            return false;
+        }
+        let bits = ty.bits();
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let pairs: Vec<(u64, Block)> = vals
+            .iter()
+            .map(|&(v, b)| (v as u64 & mask, b))
+            .collect();
+        let Some(cluster) = crate::switch_gcc::single_bit_test(&pairs) else {
+            return false;
+        };
+        self.emit_gcc_cluster(x, &cluster, d, dead_default);
+        true
+    }
+
     /// `PLIRON_SWITCH_CHAIN`: a switch with at most four cases becomes a
     /// compare chain on `x` itself, with consecutive values that share a
     /// target tested as one range (`x - lo <=u hi - lo`). Cranelift's
@@ -7604,6 +7639,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .is_some_and(|o| Operation::is_op::<UnreachableOp>(o, ctx));
             if !self.gcc_switch(x, &vals, d, dead_default)
                 && !self.small_switch(x, &vals, d, dead_default)
+                && !self.bittest_switch(x, &vals, d, dead_default)
                 && !self.dense_switch(x, &vals, d, dead_default)
             {
                 if self.b.func.dfg.value_type(x) == clt::I128 {

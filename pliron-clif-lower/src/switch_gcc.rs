@@ -303,6 +303,25 @@ pub fn find_jump_tables<D: Copy + Eq>(
     out
 }
 
+/// If the entire switch collapses into a single profitable bit-test cluster
+/// (`span < 64`, `<= 3` distinct targets, LLVM/GCC profitability rule), return
+/// it. Used by `PLIRON_SWITCH_BITTEST` ahead of `dense_switch` so sparse
+/// byte-class switches (e.g. `lol_html`'s `tag_name_state`) emit a 64-bit
+/// bitmask test + compares instead of a sparse indirect jump table without
+/// enabling full `PLIRON_SWITCH_GCC=1` clustering on unrelated switches.
+pub fn single_bit_test<D: Copy + Eq>(vals: &[(u64, D)]) -> Option<Cluster<D>> {
+    let ranges = collapse_ranges(vals);
+    if ranges.is_empty() {
+        return None;
+    }
+    let clusters = find_bit_tests(&ranges);
+    if clusters.len() == 1 && matches!(clusters[0], Cluster::BitTest { .. }) {
+        clusters.into_iter().next()
+    } else {
+        None
+    }
+}
+
 /// Full GCC pipeline on value/dest pairs: bit tests, then jump tables on
 /// remaining simple runs, leaves intact for a decision tree.
 pub fn clusterize<D: Copy + Eq>(
@@ -448,5 +467,40 @@ mod tests {
                 dest: 7
             })]
         );
+        assert_eq!(single_bit_test(&vals), None);
+    }
+
+    #[test]
+    fn tag_name_state_is_single_bit_test() {
+        // lol_html's tag_name_state: whitespace (target 1), '/' (2), '>' (3).
+        let vals = [
+            (b'\t' as u64, 1),
+            (b'\n' as u64, 1),
+            (b'\x0c' as u64, 1),
+            (b'\r' as u64, 1),
+            (b' ' as u64, 1),
+            (b'/' as u64, 2),
+            (b'>' as u64, 3),
+        ];
+        let cl = single_bit_test(&vals).expect("expected single bit-test cluster");
+        match cl {
+            Cluster::BitTest { lo, hi, edges } => {
+                assert_eq!(lo, 9);
+                assert_eq!(hi, 62);
+                assert_eq!(edges.len(), 3);
+                // Most cases first: whitespace mask shifted relative to lo=9.
+                assert_eq!(edges[0].1, 1);
+                assert_eq!(edges[0].0 << lo, 0x1_0000_3600);
+            }
+            other => panic!("unexpected cluster: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_bit_test_rejects_four_dests_and_wide_span() {
+        let four = [(1, 1), (3, 2), (5, 3), (7, 4), (9, 1), (11, 2)];
+        assert_eq!(single_bit_test(&four), None);
+        let wide = [(0, 1), (10, 1), (20, 1), (30, 1), (64, 1)];
+        assert_eq!(single_bit_test(&wide), None);
     }
 }
