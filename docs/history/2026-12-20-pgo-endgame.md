@@ -53,7 +53,7 @@ Key takeaways:
 ## 4. Highest-Leverage Remaining PGO Gaps
 
 1. **Unrotated hot loops dominate layout excess:** `pulldown-cmark` (`scan_containers`: **`64.5M` unrotated backward unconditional jumps**, `0.499` vs `0.005` floor) and `rust-json` (`Post::serialize`: `5.42M` unrotated backjumps, `0.468` vs `0.034` floor) together account for the vast majority of layout waste across the suite.
-2. **Flip `PLIRON_PGO_INLINE_TWOPHASE=1` (and evaluate `PLIRON_PGO_MEMOP=1`):** Already measured on x64 (`−2.34%` exact `Ir` geomean) and now confirmed on macOS (`pliron-pgo/llvm-pgo` `1.082× → 1.061×`, fixing `regex`'s `+9.0%` regression to `−4.2%`).
+2. **Flip `PLIRON_PGO_INLINE_TWOPHASE=1` + `PLIRON_PGO_MEMOP=1` (DONE — flipped into `DEFAULT_ON` on 2026-12-20):** Already measured on x64 (`−2.34%` exact `Ir` geomean) and confirmed on macOS (`pliron-pgo/pliron 0.999 → 0.981*`, `pliron-pgo/llvm 1.010 → 0.992`, `pliron-pgo/llvm-pgo 1.082* → 1.061*`, fixing `regex`'s `+9.0%` regression to `−4.2%`). Documented build-loop tradeoff: ~`+7 s` across the 8-app held-out loop (`70 s` vs `54 s` for `llvm-pgo`, `2.84×` plain LLVM; non-PGO builds are byte-identical). Off switches: `PLIRON_PGO_INLINE_TWOPHASE=0`, `PLIRON_PGO_MEMOP=0`.
 3. **Largest remaining `pliron-pgo` vs `llvm-pgo` gaps after `TP+MEM`:**
    - **`rust-html-rewriter`:** `0.971×` vs `0.818×` (**`18.7%` gap** vs `llvm-pgo`) — `utf8_valid_up_to` and `SpecFromIterNested`.
    - **`pulldown-cmark`:** `0.920×` vs `0.804×` (**`14.4%` gap** vs `llvm-pgo`) — `scan_containers` unrotated loop.

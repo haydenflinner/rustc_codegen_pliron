@@ -38,6 +38,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: Two-phase PGO inlining (`inline`/`inline2` with PGO
+    // thresholds suppressed, then `inline-pgo`/`inline2-pgo` with profile
+    // thresholds enabled) and runtime-size `memcpy`/`memmove`/`memset`
+    // profiling (`PLMEM01`, native only; guarded exact-width fast path in
+    // `lower.rs`). Affects PGO builds only (0% non-PGO byte change).
+    // Held-out 8-app macOS (15 rounds): `pliron-pgo/pliron` 0.999 -> 0.981*
+    // (-1.9%), `pliron-pgo/llvm` 1.010 -> 0.992, `pliron-pgo/llvm-pgo`
+    // 1.082* -> 1.061* (`regex` 1.090* -> 0.958). Build-loop tradeoff:
+    // ~+7 s across the 8-app suite (70 s vs 54 s for `llvm-pgo`;
+    // `docs/history/2026-12-20-pgo-endgame.md`). Off switches:
+    // `PLIRON_PGO_INLINE_TWOPHASE=0`, `PLIRON_PGO_MEMOP=0`.
+    "PLIRON_PGO_INLINE_TWOPHASE",
+    "PLIRON_PGO_MEMOP",
     // 2026-12-19: `PLIRON_RETEST_TRICHOTOMY`: track a signedness-safe 3-bit
     // `< / == / >` trichotomy mask in `edgeknown::retests`, resolve `BlockArg`
     // aliases across single-`jump` trampolines, collapse 2-block `Ord::cmp`

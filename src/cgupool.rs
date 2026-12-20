@@ -1875,9 +1875,9 @@ pub(crate) fn iropt_head(
         );
         pt!(prof, cgu, "always-dead", inline::dead_fns(ctx, st));
     }
-    // `PLIRON_PGO_INLINE_TWOPHASE=1` (opt-in, default-off): run the first
-    // `inline`/`inline2` round without PGO inline thresholds so ordinary
-    // helpers inline normally, then run a second PGO-threshold pass.
+    // `PLIRON_PGO_INLINE_TWOPHASE` (default-on since 2026-12-20; `=0` disables):
+    // run the first `inline`/`inline2` round without PGO inline thresholds so
+    // ordinary helpers inline normally, then run a second PGO-threshold pass.
     let memop_native = cfg.fmt != pgo::ObjFmt::Wasm && pgo::memop_on();
     let pgo_twophase = env_set("PLIRON_PGO_USE")
         && !env_is("PLIRON_PGO_INLINE", "0")

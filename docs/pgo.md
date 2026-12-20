@@ -132,6 +132,18 @@ Consumers:
    count is 0 is rejected outright (unless the callee is
    `#[inline(always)]`); a callsite with count >= 4 adds twice the base
    limit to its threshold.
+   Two-phase PGO inlining (`PLIRON_PGO_INLINE_TWOPHASE`, **default-on**
+   since 2026-12-20; `=0` disables) runs plain `inline`/`inline2` first
+   with PGO thresholds suppressed, then runs `inline-pgo`/`inline2-pgo`
+   with profile thresholds enabled. Runtime-size memory-intrinsic
+   profiling (`PLIRON_PGO_MEMOP`, **default-on** on native since
+   2026-12-20; `=0` disables; off on wasm) records 4-slot histograms for
+   `memcpy`/`memmove`/`memset` (`PLMEM01` trailer) after plain inlining
+   and emits a guarded exact-width fast path in `lower.rs`. Tradeoff:
+   non-PGO builds are byte-identical (0% impact); PGO builds pay ~+7 s
+   total across the 8-app held-out build loop (70 s vs 54 s for
+   `llvm-pgo`) for **−1.9%** runtime (`pliron-pgo/pliron 0.999 → 0.981*`,
+   `pliron-pgo/llvm-pgo 1.082* → 1.061*`, `regex 1.090* → 0.958`).
 3. **Branch expectations** (`pgo::load`): a two-way `cond_br` with at
    least 8 samples and a 4:1 or stronger bias seeds `st.expect`, so the
    existing expect-consumers behave as if the user annotated it.
