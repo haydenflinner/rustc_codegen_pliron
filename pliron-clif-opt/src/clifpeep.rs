@@ -16157,6 +16157,68 @@ mod tests {
         assert_eq!(carrychain(&mut func), 0, "\n{}", func.display());
     }
 
+    /// Signed comparisons (`slt`/`sgt`) test signed overflow/ordering, not
+    /// unsigned carry-out; `carrychain` must leave them untouched.
+    #[test]
+    fn carrychain_signed_cmp_kept() {
+        for (cc, a, b) in [("slt", "v3", "v0"), ("sgt", "v0", "v3")] {
+            let src = format!(
+                "function %f(i64, i64, i64) -> i64 {{
+                block0(v0: i64, v1: i64, v2: i64):
+                    v3 = iadd v0, v1
+                    v4 = icmp {cc} {a}, {b}
+                    v5 = iconst.i64 1
+                    v6 = iconst.i64 0
+                    v7 = select v4, v5, v6
+                    v8 = iadd v2, v7
+                    v9 = iadd v3, v8
+                    return v9
+                }}"
+            );
+            let mut func = cranelift_reader::parse_functions(&src).unwrap().remove(0);
+            assert_eq!(carrychain(&mut func), 0, "{cc}:\n{}", func.display());
+        }
+    }
+
+    /// Edge-case equivalence across `diffcheck` trials (including `0`, `1`,
+    /// `u64::MAX`, carry propagation across loop iterations) for `carrychain`.
+    #[test]
+    fn carrychain_edge_cases_and_loop_equiv() {
+        let loop_src = "function %f(i64, i64, i64) -> i64 {
+        block0(v0: i64, v1: i64, v2: i64):
+            v10 = iconst.i64 0
+            v11 = iconst.i64 4
+            jump block1(v0, v2, v10)
+        block1(v20: i64, v21: i64, v22: i64):
+            v30 = iadd v20, v1
+            v31 = icmp ult v30, v20
+            v32 = iconst.i64 1
+            v33 = iconst.i64 0
+            v34 = select v31, v32, v33
+            v35 = iadd v21, v34
+            v36 = iadd v22, v32
+            v37 = icmp ult v36, v11
+            brif v37, block1(v30, v35, v36), block2(v30, v35)
+        block2(v40: i64, v41: i64):
+            v42 = bxor v40, v41
+            return v42
+        }";
+        let before = cranelift_reader::parse_functions(loop_src).unwrap().remove(0);
+        let mut after = before.clone();
+        assert_eq!(carrychain(&mut after), 1, "\n{}", after.display());
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        if let Err(e) = cranelift_codegen::verify_function(&after, &flags) {
+            panic!("invalid IR:\n{e}\n{}", after.display());
+        }
+        let cfg = crate::diffcheck::Config {
+            trials: 2048,
+            ..crate::diffcheck::Config::default()
+        };
+        let sum = crate::diffcheck::check(&before, &after, &crate::diffcheck::Facts::default(), &cfg)
+            .expect("diffcheck mismatch");
+        assert_eq!(sum.compared, 2048, "unexpected diffcheck summary: {sum:?}");
+    }
+
     /// Regression for wasm fuzz seed 4181 (`k15`): in `minmax`, `ks` cast the
     /// shift count instead of the shifted value, so `ks(-1)` evaluated as
     /// `u64::MAX` and `ks(K1) <= ks(-1)` falsely held for positive `K1`,
