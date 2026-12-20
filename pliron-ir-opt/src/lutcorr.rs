@@ -602,10 +602,11 @@ fn analyze(ctx: &Context, st: &State, swb: Ptr<BasicBlock>, swop: Ptr<Operation>
     vs.sort_unstable();
     vs.dedup();
     let (&min, &max) = (vs.first()?, vs.last()?);
-    let n = max - min + 1;
-    if n < 2 || n > MAX_N {
+    let span = max - min;
+    if span == 0 || span >= MAX_N {
         return None;
     }
+    let n = span + 1;
     let dense = vs.len() as u64 == n;
     if default_else.is_some() && !dense {
         return None; // hole inputs must reach the default's own dest
@@ -1972,5 +1973,35 @@ mod tests {
             "LUT global names collided in st.globals: {:?}",
             st.globals.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn full_u64_switch_span_does_not_overflow() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @f: llvm.func <builtin.integer i64 (builtin.integer i64) variadic = false> [] {
+          ^entry(x: builtin.integer i64):
+            llvm.switch x, ^default()
+            [
+              { <0: i64> : ^b0() },
+              { <-1: i64> : ^b1() }
+            ]
+            ^default():
+            cd = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+            llvm.return cd
+            ^b0():
+            c0 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+            llvm.return c0
+            ^b1():
+            c1 = llvm.constant <builtin.integer <2: i64>> : builtin.integer i64;
+            llvm.return c1
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let _module = setup(ctx, st, input);
+        assert_eq!(fold_switches_inner(ctx, st, true), 0);
     }
 }
