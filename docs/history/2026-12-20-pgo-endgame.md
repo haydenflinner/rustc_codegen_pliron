@@ -88,3 +88,52 @@ Key takeaways:
 - Interleaved wall time (15 rounds, `pulldown-cmark` moved `0.920* → 0.854*` vs `pliron`; `rust-html-rewriter` `0.971* → 0.961*`; `rust-protobuf` `0.978* → 0.974*`; `rust-json` `0.970* → 0.961*`). With the unguarded `ROT=1 PIN=1`, `pliron-pgo/llvm` hit **`0.985*`** (`pliron-pgo/llvm-pgo 1.058*`); the guarded run showed `pliron-pgo/llvm = 1.001` (`pliron-pgo/llvm-pgo = 1.072*`), driven by `regex` wall-time noise (`[0.959, 1.106]`, exact ins delta `−0.01%`).
 - **True remaining PGO-vs-PGO gap is NOT loop rotation:** `rust-html-rewriter` executes **`+10.47M` (`+10.60%`)** more instructions than `llvm-pgo` (`109.20M` vs `98.73M`), `rust-protobuf` `+5.45M` (`+5.91%`), `regex` `+2.65M` (`+4.41%`), `rust-json` `+2.81M` (`+4.20%`), and `rust-compression` `+2.06M` (`+3.73%`). Meanwhile `pulldown-cmark` is now within **`+1.23%`** of `llvm-pgo` in retired instructions.
 
+## 6. `rust-html-rewriter` PGO Instruction-Gap Attribution (`c6034e1f`)
+
+Both full gates passed on `c6034e1f` before pushing to `origin/main`:
+- **macOS (`aarch64-apple-darwin`):** `gate: passed — 160 jobs in 770.7s` (including `pardet`, `cacheident`, `pgo`, `poison:pgo`, `wasm`, `rafuzz`, `unit`, `debuginfo`).
+- **`big-vps` (`x86_64-unknown-linux-gnu`):** `gate: passed — 162 jobs in 937.9s` (including `corpus:smoke`, `corpus:std`, `pardet`, `cacheident`, `pgo`, `poison:pgo`, `wasm`, `rafuzz`, `unit`, `debuginfo`).
+
+### Static audit: cold-code inlining, outlining, and match arms
+
+- **(a) Cold callees/callsites in `pliron-ir-opt/src/inline.rs`:** Only `site_count == Some(0)` is rejected (`pgo_coldsite`, line 2628). Nonzero rare callsites have **no caller-relative coldness check** (`site_count >= 4` adds the `2×` `pgo_warm` bonus regardless of caller count). `heavy` (line 2845) only strips the PGO bonus when average blocks/call `> 256`; `inline_cost.rs` does not read PGO counts at all.
+- **(b) Cold-block outlining / fission:** None exists in `pliron-ir-opt` or `pliron-clif-opt`. `coldedges`/`coldargs`/`errcold`/`coldrets` in `clifpeep.rs` and `lower.rs:cold_blocks` are intra-procedural only.
+- **(c) Match arms:** `PLIRON_COLD_SWITCH` (`lower.rs:541`) is still opt-in (not in `DEFAULT_ON`). `lower.rs:cold_blocks` (line 11722) only marks `count == 0` blocks cold, so rare nonzero arms (`count >= 1`) remain inside the loop region during placement.
+
+### Empirical attribution (`rust-html-rewriter`, macOS, `ab.py`)
+
+| Side | Wall (ms) | Ratio | Retired ins (M) | Ratio | Cycles (M) | IPC |
+|---|---:|---:|---:|---:|---:|---:|
+| `llvm` | `4.730` | `1.000` | `103.65` | `1.000` | `23.05` | `4.50` |
+| `llvm-pgo` | `4.044` | `0.855` | `98.65` | `0.952` | `20.70` | `4.76` |
+| `pliron` | `4.966` | `1.050` | `110.42` | `1.065` | `24.08` | `4.58` |
+| `pliron-pgo` | `4.803` | `1.015` | `109.24` | `1.054` | `23.42` | `4.66` |
+
+- **~60% of the `+10.6M` instruction gap is non-PGO baseline** (`pliron 110.42M` vs `llvm 103.65M` = `+6.77M`); PGO gains `−5.00M` (`−14.5%` wall) on LLVM vs `−1.18M` (`−3.3%` wall) on pliron.
+- **LLVM flag ablations rule out cold outlining / cold-callsite rejection as the `−5.0M` source:**
+  - `-hot-cold-split=false`: `98.98M` vs `99.21M` (`−0.2%` ins, `4.175` vs `4.274 ms`).
+  - `-inline-cold-callsite-threshold=45`: `98.96M` vs `99.21M` (`−0.3%` ins, `4.127 ms`).
+  - `-disable-block-placement=true`: `98.29M` vs `99.21M` (`−0.9%` ins, `+3.7%` wall `4.431 ms`).
+  - `-inline-threshold=225`: `97.65M` vs `98.84M` (`−1.2%` ins, `+4.3%` wall `4.205 ms`).
+  - `-simplifycfg-sink-common=false`: `98.87M` vs `98.84M` (`+2.7%` wall `4.142 ms`, `+3.2%` cyc).
+  - `ab.py --prof` (`llvm` → `llvm-pgo`) shows LLVM inlining `encoding_rs::utf_8::utf8_valid_up_to` (`−197 → 0`), `TagScanner` sub-methods (`−189, −172, −128, −124 → 0`), `SelectorMatchingVm` (`−178 → 0`), and `DispatcherDelegate` (`−165 → 0`).
+- **Our PGO & codegen ablations (`pliron-pgo`):**
+  - `PLIRON_PGO_HOT=0`: `+2.87M` ins (`112.11M`), `4.961 ms` — `HOT` is strongly positive.
+  - `PLIRON_PGO_HOT=25`: **`−0.86M` ins** (`109.17M` vs `110.03M`), **`−0.38M` cyc** (`23.00M` vs `23.38M`), `4.830 → 4.774 ms`, IPC `4.71 → 4.75`.
+  - `PLIRON_PGO_INLINE_TWOPHASE=0`: `+0.62M` ins (`109.86M`), `4.848 ms`.
+  - `PLIRON_PGO_WARM=0`: `+0.34M` ins (`109.58M`), flat wall.
+  - `PLIRON_PGO_HEAVY=0`: `−0.64M` ins (`109.40M`), `−0.24M` cyc.
+  - `PLIRON_COLD_SWITCH=1`: `−0.45M` ins (`109.58M`), flat cyc.
+  - `PLIRON_PGO_MEMOP=0`: **`−1.27M` ins** (`107.97M` vs `109.24M`), flat cyc (`23.47M` vs `23.42M`), `4.780` vs `4.803 ms`.
+  - `PLIRON_MEMFAST_SMALL=0`: `+0.86M` ins (`109.94M`), `−0.24M` cyc; `PLIRON_MEMFAST=0`: `+1.79M` ins (`110.87M`), `+1.9%` wall (`4.856 ms`).
+- **Codegen / `.text` bloat (`llvm-pgo` vs `pliron-pgo`):**
+  - Total `.text`: `593,016 B` (1,473 fns) vs **`746,444 B` (1,522 fns) = `1.26×`** (`selectors_vm` **`1.81×`**: `161.6` vs `89.4 KB`; `lexer` `1.55×`: `64.9` vs `41.9 KB`; `raw_vec` `1.41×`; `encoding_rs` `1.28×`; `dispatcher` `1.19×`; `tag_scanner` `1.07×`).
+  - `ab.py --prof` (`llvm-pgo` vs `pliron-pgo`, `4.143` vs `4.834 ms`, `1.167×`): top inclusive gaps are `Dispatcher` (`+978`), `Lexer` (`+890`), and `TagScanner` (`+804`); top self gaps include `_platform_memmove` (`+128`), `Encoding::decode_without_bom_handling` (`+108`), and `Attributes::set_attribute` (`+86`).
+  - `asmvs.py` (`pliron` vs `llvm` non-PGO, class gap dominated by `load +77`, `store +45`, `slot-load +36`, `slot-store +29`, `cmp +34`, `spill-store +14`, `spill-load +13`):
+    - `library/alloc/src/raw_vec/mod.rs:635` (`29` vs `2`): 6 loads + 5 spill-stores in a row (register pressure in a giant frame).
+    - `library/core/src/ptr/mod.rs:579` (`26` vs `2`, `57` insts vs `9`): inline memcpy size ladder in `DispatcherDelegate::token_produced::{closure#0}` vs a call to `_platform_memmove`.
+    - `lol_html/src/parser/state_machine/syntax_dsl/state_body.rs:58` (`46` vs `28`): indirect jump table (`cmp #0x3f; csel; adr; ldrb; adr; add; br x3`) vs LLVM's 3-way `cmp`/`b.eq` chain.
+  - `Encoding::decode_without_bom_handling` in `pliron-pgo` still calls `__rust_no_alloc_shim_is_unstable_v2`, two `panic_bounds_check`s, and `decode_to_utf8_without_replacement` (vs `try_allocate_in` and `decode_to_string` in `llvm-pgo`). In Phase 1 remarks, `utf8_valid_up_to` (`warm=0/437`, `calls=10`) was rejected at `cost=663 > t=320` before Phase 2 inlined it into `decode_without_bom_handling`.
+
+**Conclusion:** Cold-code outlining and cold-callsite rejection are **not** the primary lever behind `rust-html-rewriter`'s `+10.6%` gap (`llvm-pgo` gains `<0.3%` from either). The gap is **~60% non-PGO codegen/register-pressure/branch-shape quality** (`.text 1.26×`, `selectors_vm 1.81×`, `raw_vec` spilling, `state_body.rs:58` jump-table vs 3-way compare chain, `decode_without_bom_handling` bounds checks) and **~40% PGO inlining aggressiveness/targeting** (`PGO_HOT=25` and `PGO_HEAVY=0` already recover `0.6–0.9M` ins, and `PLIRON_PGO_MEMOP=0` saves `1.27M` ins with flat cycles on this app).
+
