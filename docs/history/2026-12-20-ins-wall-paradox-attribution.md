@@ -166,7 +166,7 @@ placement swing is `~4.0%` (`15.06M..15.66M`), and on top of that sits a real
    5 consecutive runs of the **exact same `ab-pliron` binary** inside `target/heldout/src/rust-html-rewriter` retired `112.33M`, `111.83M`, `108.79M`, `108.86M`, and `108.25M` instructions (`4.08M` / `3.77%` spread).
 3. **`PLIRON_LOOPALIGN=0` ruled out**: with `LOOPALIGN=0`, `popt_la0` vs `la0` still moved `6.973 -> 7.069 ms` (`+1.4%`), `23.68M -> 23.84M` cycles (`+0.7%`), `110.24M -> 111.01M` insns (`+0.7%`).
 4. **Static diff** (`ab-pliron` vs `ab-popt1`): 247/1,487 functions changed, net **`-230` insns, `-174` unconditional `b`s, `-66` `nop`s**.
-5. **Unrelated side finding**: `SelectorMatcher::exec_without_attrs` showed `x28` vs `x27` regalloc nondeterminism across independent builds (`ab-pliron`, `ab-plbase_p0_`, `ab-plbase_p12_`, `ab-plbase_p36_`, `ab-plpopt1_p12_` chose `x28`; `ab-plpopt1_p0_` / `ab-popt1` chose `x27`). `PLIRON_PLACE_OPT` is read in exactly one place (`vendor/cranelift-codegen/src/machinst/placement.rs:1128`, called from `VCode::emit` after `regalloc2`).
+5. **Follow-up correction (`task_673466b223a0`)**: the `x28` vs `x27` split seen in `SelectorMatcher::exec_without_attrs` (`ab-pliron`, `ab-plbase_p0_`, `ab-plbase_p12_`, `ab-plbase_p36_`, `ab-plpopt1_p12_` chose `x28`; `ab-plpopt1_p0_` / `ab-popt1` / `ab-plpopt1_p48_` chose `x27`) is **not** `regalloc2` nondeterminism — it is a deterministic `PLIRON_PLACE_PHASE % 16` leak through `PLIRON_COST_NOPAD` (`PLIRON_PADJUMP=2` / `PLIRON_ALIGNFT=2` jump covers omitted from `pad_cum` in `vcode.rs`) into `PLIRON_IVSR=2`'s `ivsr::pick`. Full trace: `docs/history/2026-12-20-exec-without-attrs-determinism.md`.
 
 ### 7.2 `ctime-v3` compile-time, RSS, and code-size audit
 
