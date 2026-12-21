@@ -1,0 +1,10 @@
+[package]
+name = "heapprof-dm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rustc-demangle = "0.1.27"
+
+[workspace]

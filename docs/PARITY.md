@@ -95,6 +95,22 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   `literate-page` auto-chunked cleanly. Compile wall improves with chunking
   (`seal` `0.71x` of baseline). `34/34` tier-1+2 crates pass with `0` pliron-only
   failures at `cgu-1` with chunking forced.
+- **Compile memory on normal-sized crates, attributed (`f2a5fb7f`, macOS,
+  `history/2026-12-21-compile-mem-attrib.md`, tools `harness/heapprof/`)**:
+  - **No fixed floor**: `--emit=metadata` RSS is equal on both backends;
+    a one-function lib is +2 MiB.
+  - **Crates with 9 or more CGUs**: the gap is the concurrent live IR of
+    the 8 CGUs in IR-opt at once. The peak falls during IR-opt, mostly
+    `Context` arenas (`CodegenCx::new` 54.8 MiB on regex-syntax) plus the
+    inliner's growth. That is about 50-80 MiB per 100k in-flight ops.
+    Serial is at LLVM's level: aho 0, num-bigint +10, regex-syntax −3,
+    regex-automata +2 MiB footprint.
+  - **Crates with 3-7 CGUs**: jemalloc's 10 s dirty retention of our
+    churn (kernels +20, miniz +14 MiB footprint) plus one CGU's IR at
+    about 2x LLVM's module (serial residual +5..+19 MiB).
+  - **rustc's heap is identical**, and LLVM loses 82-199 MiB to arena
+    spread on regex-automata and syn.
+  - Fix candidates: purge at `doneB`, admit stage A by ops, IR density.
 - **Compile time (`b475b154` freeze, `ctime-v3` med/5 interleaved, `STEPCACHE=0`,
   loadavg 22-28 — pessimistic)**:
   **CMP `1.017x` med / `1.014x` min** (vs `1.108x` at the morning baseline, `-8.5%`

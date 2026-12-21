@@ -323,6 +323,15 @@ time, memory, code size, stack frames) in ~20 min and writes
   dSYM. If `sample` hangs (it can wedge system-wide), use
   `samply record --save-only --unstable-presymbolicate -o p.json.gz --
   rustc ...` and `harness/sprof.py p.json.gz [--under FN]`.
+- Compile **memory**: `harness/heapprof/` (README there).
+  - `memprobe.py` gives peak RSS of `ctime.py` inputs under env variants:
+    stock or pliron, `--emit=metadata` floor, `_RJEM_MALLOC_CONF`
+    allocator splits.
+  - `libhprof.dylib` + `hpsym.py` is a sampled heap profile at the peak,
+    by subsystem; rustc's jemalloc has no stats to read.
+  - On normal-sized crates the gap is in-flight CGU IR plus jemalloc
+    retention; there is no fixed floor
+    (`docs/history/2026-12-21-compile-mem-attrib.md`).
 - Known structure of the gap (details in PARITY.md): per-instruction
   cost of our passes on giant functions and IR-opt dominate, not
   Cranelift's own codegen. CGUs run IR-opt and lowering in parallel on
