@@ -436,13 +436,16 @@ fn trip(
     symon: bool,
 ) -> Option<(Block, Vec<Value>, FxHashMap<Value, Value>)> {
     let mut env: FxHashMap<Value, u64> = FxHashMap::default();
+    // Nothing below mutates `func` until the walk: one predecessor index
+    // serves every query.
+    let mut preds: Preds = None;
     // Constants defined before the loop that `known` alone can't see.
     for &b in body {
         for i in func.layout.block_insts(b) {
             for v in func.dfg.inst_values(i) {
                 let v = func.dfg.resolve_aliases(v);
                 if !env.contains_key(&v)
-                    && let Some(c) = cval(func, body, v, 6)
+                    && let Some(c) = cval_p(func, body, v, 6, &mut preds)
                 {
                     env.insert(v, c);
                 }
@@ -450,7 +453,7 @@ fn trip(
         }
     }
     for &a in &entry {
-        if let Some(c) = cval(func, body, a, 6) {
+        if let Some(c) = cval_p(func, body, a, 6, &mut preds) {
             env.insert(a, c);
         }
     }
@@ -966,6 +969,34 @@ fn sym_cmp(
 }
 
 fn cval(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32) -> Option<u64> {
+    cval_p(func, body, v, depth, &mut None)
+}
+
+/// Each block's branching predecessors (their terminators, layout order),
+/// built on the first block-param query of an unmutated `func`.
+type Preds = Option<FxHashMap<Block, Vec<Inst>>>;
+
+fn preds_of<'a>(func: &Function, preds: &'a mut Preds) -> &'a FxHashMap<Block, Vec<Inst>> {
+    preds.get_or_insert_with(|| {
+        let mut m: FxHashMap<Block, Vec<Inst>> = FxHashMap::default();
+        for p in func.layout.blocks() {
+            let Some(t) = func.layout.last_inst(p) else { continue };
+            for bc in func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                let v = m.entry(bc.block(&func.dfg.value_lists)).or_default();
+                if v.last() != Some(&t) {
+                    v.push(t);
+                }
+            }
+        }
+        m
+    })
+}
+
+/// `cval` sharing a predecessor index across calls on one unmutated `func`.
+/// A param's answer is the one constant every incoming edge agrees on, so
+/// visiting the edges through the index finds the same answer as the
+/// whole-layout scan it replaces.
+fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds: &mut Preds) -> Option<u64> {
     use cranelift_codegen::ir::{Opcode, ValueDef};
     let v = func.dfg.resolve_aliases(v);
     let ty = func.dfg.value_type(v);
@@ -998,14 +1029,14 @@ fn cval(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32) -> Optio
                     {
                         let (p, q) = (func.dfg.resolve_aliases(p), func.dfg.resolve_aliases(q));
                         if p == y {
-                            return cval(func, body, q, depth - 1);
+                            return cval_p(func, body, q, depth - 1, preds);
                         }
                         if q == y {
-                            return cval(func, body, p, depth - 1);
+                            return cval_p(func, body, p, depth - 1, preds);
                         }
                     }
-                    let a = cval(func, body, x, depth - 1)?;
-                    let b = cval(func, body, y, depth - 1)?;
+                    let a = cval_p(func, body, x, depth - 1, preds)?;
+                    let b = cval_p(func, body, y, depth - 1, preds)?;
                     Some(m(match opcode {
                         Opcode::Iadd => a.wrapping_add(b),
                         Opcode::Isub => a.wrapping_sub(b),
@@ -1025,11 +1056,9 @@ fn cval(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32) -> Optio
             if body.contains(&b) {
                 return None;
             }
-            let cfg_preds: Vec<Inst> = func
-                .layout
-                .blocks()
-                .filter_map(|p| func.layout.last_inst(p))
-                .collect();
+            let Some(cfg_preds) = preds_of(func, preds).get(&b).cloned() else {
+                return None;
+            };
             let mut out = None;
             let mut any = false;
             for t in cfg_preds {
@@ -1042,7 +1071,7 @@ fn cval(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32) -> Optio
                     let BlockArg::Value(a) = bc.args(&func.dfg.value_lists).nth(k)? else {
                         return None;
                     };
-                    let c = cval(func, body, a, depth - 1)?;
+                    let c = cval_p(func, body, a, depth - 1, preds)?;
                     if out.is_some_and(|o| o != c) {
                         return None;
                     }
