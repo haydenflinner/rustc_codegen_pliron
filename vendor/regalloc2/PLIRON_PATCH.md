@@ -1112,3 +1112,4 @@ Kept default-off (20r interleaved A/B neutral within noise; see
 
 - `src/ion/regionsplit.rs` (`Flow`): reuse `q` and `path` `Vec<u32>` buffers across `bfs`/`max_flow` calls (and `self.level.fill(-1)`), avoiding a fresh `Vec` allocation per Dinic BFS.
 - `src/ion/postopt.rs` (`run_inner`): drop the redundant final `for b in 0..nb { meet_into(...) }` sweep when the forward dataflow converged (the final `!changed` sweep already computed every `ins[b]` against the final unchanged `outs`).
+- `src/ion/regionsplit.rs` (`try_region_split`, `Flow::max_flow_bounded`): reuse one `Flow` across candidate registers via `reset`, prune candidates whose `forced` lower bound cannot beat `best.min(total_s * ratio)` before building the graph, abort Dinic early once `!(flow as f32 / 4.0 + forced < limit)`, and reuse `free` as `in_r`.

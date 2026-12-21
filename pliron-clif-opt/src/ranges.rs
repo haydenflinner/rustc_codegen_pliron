@@ -128,20 +128,103 @@ impl Range {
     }
 }
 
+/// Exact superset of values `Ranges::fact` can constrain for one edge
+/// `(c, arg_map)`: `map(c)`, `map(rx)`, `map(ry)`, and the `base` of any
+/// `Isub(base, const)` / `Iadd(base, const)` compare operand.
+#[derive(Clone, Copy)]
+struct FactVars {
+    vs: [Value; 5],
+    len: u8,
+}
+
+impl FactVars {
+    #[inline]
+    fn contains(&self, v: Value) -> bool {
+        self.vs[..self.len as usize].contains(&v)
+    }
+}
+
+fn fact_vars_of(func: &Function, c: Value, arg_map: &FxHashMap<Value, Value>) -> FactVars {
+    let mut vs = [c; 5];
+    let mut len = 0usize;
+    let map = |u: Value| {
+        if arg_map.is_empty() {
+            u
+        } else {
+            arg_map.get(&u).copied().unwrap_or(u)
+        }
+    };
+    let mut push = |u: Value| {
+        if !vs[..len].contains(&u) && len < 5 {
+            vs[len] = u;
+            len += 1;
+        }
+    };
+    push(map(c));
+    if let Some(ci) = func.dfg.value_def(c).inst()
+        && let InstructionData::IntCompare {
+            opcode: Opcode::Icmp,
+            args: [rx, ry],
+            ..
+        } = func.dfg.insts[ci]
+    {
+        for raw in [rx, ry] {
+            let r = func.dfg.resolve_aliases(raw);
+            push(map(r));
+            if let Some(di) = func.dfg.value_def(r).inst() {
+                let base = match func.dfg.insts[di] {
+                    InstructionData::Binary {
+                        opcode: Opcode::Isub,
+                        args: [a, b],
+                    } if iconst(func, b).is_some() => Some(a),
+                    InstructionData::Binary {
+                        opcode: Opcode::Iadd,
+                        args: [a, b],
+                    } => {
+                        if iconst(func, b).is_some() {
+                            Some(a)
+                        } else if iconst(func, a).is_some() {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(b) = base {
+                    push(map(func.dfg.resolve_aliases(b)));
+                }
+            }
+        }
+    }
+    FactVars {
+        vs,
+        len: len as u8,
+    }
+}
+
 /// The analysis state for one function (rebuild after mutation).
 pub struct Ranges {
     memo: FxHashMap<Value, Range>,
     visiting: FxHashSet<Value>,
     work: usize,
     /// Per block: the single-pred `brif` fact that holds on entry:
-    /// (cond value, arm taken, branch-arg → block-param bindings).
+    /// (cond value, arm taken, branch-arg → block-param bindings, FactVars).
     /// Compared values that cross the edge as arguments get renamed to
     /// the param so facts reach the param's uses.
-    edge_fact: Rc<FxHashMap<Block, (Value, bool, FxHashMap<Value, Value>)>>,
+    edge_fact: Rc<FxHashMap<Block, (Value, bool, FxHashMap<Value, Value>, FactVars)>>,
     /// Per multi-pred block whose EVERY pred is a `brif` with a
-    /// distinct other dest: one (cond, arm-into-block, arg_map) per
-    /// edge. A fact holds on entry only when every edge proves it.
-    edge_facts_multi: Rc<FxHashMap<Block, Vec<(Value, bool, FxHashMap<Value, Value>)>>>,
+    /// distinct other dest: one (cond, arm-into-block, arg_map, FactVars)
+    /// per edge. A fact holds on entry only when every edge proves it.
+    edge_facts_multi: Rc<FxHashMap<Block, Vec<(Value, bool, FxHashMap<Value, Value>, FactVars)>>>,
+    /// Union of all `FactVars` across `edge_fact` and `edge_facts_multi` —
+    /// `at_d` skips the entire `MAX_FACT_HOPS` dominator walk for any value
+    /// outside this set while `fact_vars_valid` is true.
+    fact_vars: FxHashSet<Value>,
+    /// False once a caller mutates `func` in place after `Ranges::new`
+    /// (currently `clifpeep`'s cursor loop), forcing live inspection of
+    /// edge compare instructions.
+    fact_vars_valid: bool,
     /// Block param → its single incoming source value, when every
     /// non-self edge arg names the same value (loop-preserving self
     /// edges keep the induction). One pass at construction.
@@ -281,6 +364,7 @@ fn fits(m: u64, r: &Range, off: i128) -> bool {
 impl Ranges {
     pub fn new(func: &Function, cfg: &ControlFlowGraph) -> Ranges {
         let mut edge_fact = FxHashMap::default();
+        let mut fact_vars: FxHashSet<Value> = FxHashSet::default();
         // Param single-sources: one pass over every branch arg in the
         // function (the `resolve_param` queries would otherwise rescan
         // the layout per block param).
@@ -328,7 +412,7 @@ impl Ranges {
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
             .collect();
-        let mut edge_facts_multi: FxHashMap<Block, Vec<(Value, bool, FxHashMap<Value, Value>)>> =
+        let mut edge_facts_multi: FxHashMap<Block, Vec<(Value, bool, FxHashMap<Value, Value>, FactVars)>> =
             FxHashMap::default();
         for b in func.layout.blocks() {
             let mut preds = cfg.pred_iter(b);
@@ -357,7 +441,12 @@ impl Ranges {
                         }
                     }
                     poison_self_params(func, b, p.block, &mut arg_map);
-                    edge_fact.insert(b, (func.dfg.resolve_aliases(arg), arm, arg_map));
+                    let c = func.dfg.resolve_aliases(arg);
+                    let fv = fact_vars_of(func, c, &arg_map);
+                    for &u in &fv.vs[..fv.len as usize] {
+                        fact_vars.insert(u);
+                    }
+                    edge_fact.insert(b, (c, arm, arg_map, fv));
                 }
                 continue;
             }
@@ -397,7 +486,12 @@ impl Ranges {
                     }
                 }
                 poison_self_params(func, b, p.block, &mut arg_map);
-                edges.push((func.dfg.resolve_aliases(arg), arm, arg_map));
+                let c = func.dfg.resolve_aliases(arg);
+                let fv = fact_vars_of(func, c, &arg_map);
+                for &u in &fv.vs[..fv.len as usize] {
+                    fact_vars.insert(u);
+                }
+                edges.push((c, arm, arg_map, fv));
             }
             if ok {
                 edge_facts_multi.insert(b, edges);
@@ -414,6 +508,8 @@ impl Ranges {
             work: 0,
             edge_fact: Rc::new(edge_fact),
             edge_facts_multi: Rc::new(edge_facts_multi),
+            fact_vars,
+            fact_vars_valid: true,
             param_src,
             param_incoming,
             at_memo: FxHashMap::default(),
@@ -1285,6 +1381,12 @@ impl Ranges {
         out
     }
 
+    /// Disable the precomputed `FactVars` filter after an in-place DFG
+    /// mutation so `fact` inspects current compare instructions live.
+    pub fn invalidate_fact_vars(&mut self) {
+        self.fact_vars_valid = false;
+    }
+
     /// Range of `v` at the entry of `at`: the definition range refined by
     /// the compare facts of dominating single-predecessor edges.
     pub fn at(&mut self, func: &Function, dt: &DominatorTree, v: Value, at: Block) -> Range {
@@ -1311,63 +1413,70 @@ impl Ranges {
             }
             return r;
         };
-        let mut b = at;
-        let mut hops = 0;
-        let edge_fact = Rc::clone(&self.edge_fact);
-        let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
-        loop {
-            if let Some((c, arm, arg_map)) = edge_fact.get(&b) {
-                if let Some(f) = self.fact(func, *c, *arm, v, bits, arg_map, &mut |s: &mut Self, f2, o| {
-                    if depth < MAX_TRANS_DEPTH {
-                        s.at_d(f2, dt, o, b, depth + 1)
-                    } else {
-                        s.def(f2, o)
-                    }
-                }) {
-                    if let Some(m) = r.meet(&f) {
-                        r = m;
-                    }
-                }
-            }
-            if let Some(edges) = edge_facts_multi.get(&b) {
-                // Each edge's fact is conditional on arriving via that
-                // edge: `v` at `b` is the JOIN of the per-edge ranges
-                // (unconditional), but only when every edge yields a
-                // bound — one that can't leaves `v` unrestricted.
-                let mut u = None;
-                for (c, arm, arg_map) in edges.iter() {
-                    match self.fact(func, *c, *arm, v, bits, arg_map, &mut |s: &mut Self, f2, o| {
+        if !self.fact_vars_valid || self.fact_vars.contains(&v) {
+            let mut b = at;
+            let mut hops = 0;
+            let edge_fact = Rc::clone(&self.edge_fact);
+            let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
+            loop {
+                if let Some((c, arm, arg_map, fv)) = edge_fact.get(&b)
+                    && (!self.fact_vars_valid || fv.contains(v))
+                    && let Some(f) = self.fact(func, *c, *arm, v, bits, arg_map, &mut |s: &mut Self, f2, o| {
                         if depth < MAX_TRANS_DEPTH {
                             s.at_d(f2, dt, o, b, depth + 1)
                         } else {
                             s.def(f2, o)
                         }
-                    }) {
-                        Some(f) => {
-                            u = Some(u.map_or(f, |u: Range| u.join(&f)));
-                        }
-                        None => {
+                    })
+                {
+                    if let Some(m) = r.meet(&f) {
+                        r = m;
+                    }
+                }
+                if let Some(edges) = edge_facts_multi.get(&b) {
+                    // Each edge's fact is conditional on arriving via that
+                    // edge: `v` at `b` is the JOIN of the per-edge ranges
+                    // (unconditional), but only when every edge yields a
+                    // bound — one that can't leaves `v` unrestricted.
+                    let mut u = None;
+                    for (c, arm, arg_map, fv) in edges.iter() {
+                        if self.fact_vars_valid && !fv.contains(v) {
                             u = None;
                             break;
                         }
+                        match self.fact(func, *c, *arm, v, bits, arg_map, &mut |s: &mut Self, f2, o| {
+                            if depth < MAX_TRANS_DEPTH {
+                                s.at_d(f2, dt, o, b, depth + 1)
+                            } else {
+                                s.def(f2, o)
+                            }
+                        }) {
+                            Some(f) => {
+                                u = Some(u.map_or(f, |u: Range| u.join(&f)));
+                            }
+                            None => {
+                                u = None;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(u) = u
+                        && let Some(m) = r.meet(&u)
+                    {
+                        r = m;
                     }
                 }
-                if let Some(u) = u
-                    && let Some(m) = r.meet(&u)
-                {
-                    r = m;
+                hops += 1;
+                if hops > MAX_FACT_HOPS {
+                    break;
                 }
-            }
-            hops += 1;
-            if hops > MAX_FACT_HOPS {
-                break;
-            }
-            match dt.idom(b) {
-                Some(i) => b = i,
-                None => break,
-            }
-            if b == at {
-                break;
+                match dt.idom(b) {
+                    Some(i) => b = i,
+                    None => break,
+                }
+                if b == at {
+                    break;
+                }
             }
         }
         if depth < MAX_TRANS_DEPTH {
@@ -1443,7 +1552,14 @@ impl Ranges {
     fn fact(&mut self, func: &Function, c: Value, arm: bool, v: Value, bits: u32, arg_map: &FxHashMap<Value, Value>, ob: &mut dyn FnMut(&mut Self, &Function, Value) -> Range) -> Option<Range> {
         // `c` itself (or the param it binds on this edge): 0 on the
         // false arm, nonzero on the true (brif tests != 0 at any width).
-        if arg_map.get(&c).copied().unwrap_or(c) == v {
+        let map = |u: Value| {
+            if arg_map.is_empty() {
+                u
+            } else {
+                arg_map.get(&u).copied().unwrap_or(u)
+            }
+        };
+        if map(c) == v {
             return Some(if arm {
                 Range::unsigned(bits, 1, umask(bits))
             } else {
@@ -1455,8 +1571,8 @@ impl Ranges {
             InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: [x, y] } => (cond, func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y)),
             _ => return None,
         };
-        let x = arg_map.get(&x).copied().unwrap_or(x);
-        let y = arg_map.get(&y).copied().unwrap_or(y);
+        let x = map(x);
+        let y = map(y);
         // A poisoned operand (self-edge old binding) invalidates the fact.
         if !func.dfg.value_is_valid(x) || !func.dfg.value_is_valid(y) {
             return None;
@@ -1500,7 +1616,7 @@ impl Ranges {
                 if k == 0 {
                     return None;
                 }
-                let mapped = arg_map.get(&base).copied().unwrap_or(base);
+                let mapped = map(base);
                 (func.dfg.value_is_valid(mapped) && mapped == v).then_some(k)
             };
             // Match against the pre-renamed icmp operands (`x`/`y` already
@@ -1863,7 +1979,7 @@ impl Ranges {
         let edge_fact = Rc::clone(&self.edge_fact);
         let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
         loop {
-            if let Some((c, arm, arg_map)) = edge_fact.get(&b) {
+            if let Some((c, arm, arg_map, _)) = edge_fact.get(&b) {
                 if let Some(r) = self.edge_rel(func, *c, *arm, arg_map, x, y) {
                     return Some(r);
                 }
@@ -1871,7 +1987,7 @@ impl Ranges {
             if let Some(edges) = edge_facts_multi.get(&b) {
                 let mut verdict = None;
                 let mut ok = true;
-                for (c, arm, arg_map) in edges.iter() {
+                for (c, arm, arg_map, _) in edges.iter() {
                     match self.edge_rel(func, *c, *arm, arg_map, x, y) {
                         Some(v) if verdict.is_none_or(|w| w == v) => verdict = Some(v),
                         _ => {
@@ -1908,7 +2024,7 @@ impl Ranges {
         let edge_fact = Rc::clone(&self.edge_fact);
         let edge_facts_multi = Rc::clone(&self.edge_facts_multi);
         loop {
-            if let Some((c, arm, arg_map)) = edge_fact.get(&b) {
+            if let Some((c, arm, arg_map, _)) = edge_fact.get(&b) {
                 self.edge_diff(func, dt, *c, *arm, xb, yb, b, arg_map, &mut lo, &mut hi);
             }
             if let Some(edges) = edge_facts_multi.get(&b) {
@@ -1916,7 +2032,7 @@ impl Ranges {
                 // `D` at `b` is the union (widening) of them.
                 let mut elo = i128::MAX;
                 let mut ehi = i128::MIN;
-                for (c, arm, arg_map) in edges.iter() {
+                for (c, arm, arg_map, _) in edges.iter() {
                     let (mut l, mut h) = (lo, hi);
                     self.edge_diff(func, dt, *c, *arm, xb, yb, b, arg_map, &mut l, &mut h);
                     elo = elo.min(l);

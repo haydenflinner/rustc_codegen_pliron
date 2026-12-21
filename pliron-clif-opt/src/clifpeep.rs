@@ -11965,9 +11965,16 @@ fn post_sweep(func: &mut Function, x64: bool) -> usize {
         let rs = crate::ranges::Ranges::new(func, &cfg);
         (cfg, dt, rs)
     });
+    let mut prev_n = n;
     let mut pos = FuncCursor::new(func);
     while pos.next_block().is_some() {
         while let Some(inst) = pos.next_inst() {
+            if n != prev_n {
+                if let Some((_, _, rs)) = range_ctx.as_mut() {
+                    rs.invalidate_fact_vars();
+                }
+                prev_n = n;
+            }
             match pos.func.dfg.insts[inst] {
                 InstructionData::IntCompare {
                     opcode: Opcode::Icmp,

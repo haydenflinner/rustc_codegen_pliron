@@ -95,6 +95,18 @@ impl Flow {
         }
     }
 
+    pub(crate) fn reset(&mut self, n: usize) {
+        self.head.clear();
+        self.head.resize(n, NONE);
+        self.next.clear();
+        self.to.clear();
+        self.cap.clear();
+        self.level.clear();
+        self.level.resize(n, 0);
+        self.it.clear();
+        self.it.resize(n, NONE);
+    }
+
     pub(crate) fn add(&mut self, u: usize, v: usize, c_uv: i64, c_vu: i64) {
         let a = self.to.len() as u32;
         self.to.push(v as u32);
@@ -131,6 +143,20 @@ impl Flow {
 
     /// Max flow, or `None` when the budget runs out.
     pub(crate) fn max_flow(&mut self, s: usize, t: usize, budget: usize) -> Option<i64> {
+        self.max_flow_bounded(s, t, budget, 0.0, f32::INFINITY)
+    }
+
+    /// Max flow, returning `None` when the budget runs out or when the
+    /// exact lower bound `flow as f32 / 4.0 + forced` can no longer beat
+    /// `limit`.
+    pub(crate) fn max_flow_bounded(
+        &mut self,
+        s: usize,
+        t: usize,
+        budget: usize,
+        forced: f32,
+        limit: f32,
+    ) -> Option<i64> {
         let mut flow = 0i64;
         let mut ops = 0usize;
         loop {
@@ -155,6 +181,9 @@ impl Flow {
                         self.cap[(a ^ 1) as usize] += f;
                     }
                     flow += f;
+                    if !(flow as f32 / 4.0 + forced < limit) {
+                        return None;
+                    }
                     self.path.clear();
                     u = s;
                     continue;
@@ -369,19 +398,29 @@ impl<'a, F: Function> Env<'a, F> {
 
         let n = infos.len();
         let budget = 64 * (n + edges.len()) + 4096;
+        let ratio_limit = total_s * crate::region_ratio();
+        let mut fl = Flow::new(n + 2);
         let mut best: Option<(f32, PReg, Vec<bool>)> = None;
-        for (gain, preg, free) in cands {
+        for (gain, preg, mut free) in cands {
             let (s, t) = (n, n + 1);
-            let mut fl = Flow::new(n + 2);
             let mut forced = 0.0f32;
+            for (k, info) in infos.iter().enumerate() {
+                if !free[k] {
+                    forced += info.cost_s;
+                }
+            }
+            let limit = best.as_ref().map_or(ratio_limit, |b| b.0.min(ratio_limit));
+            if !(forced < limit) {
+                explain!("  region {:?} {:?}: forced {forced} >= limit {limit}", bundle, preg);
+                continue;
+            }
+            fl.reset(n + 2);
             for (k, info) in infos.iter().enumerate() {
                 if free[k] {
                     let c = to_cap(info.cost_s);
                     if c > 0 {
                         fl.add(s, k, c, 0);
                     }
-                } else {
-                    forced += info.cost_s;
                 }
             }
             for &(i, j, w) in &edges {
@@ -394,13 +433,20 @@ impl<'a, F: Function> Env<'a, F> {
                     (false, false) => {}
                 }
             }
-            let Some(f) = fl.max_flow(s, t, budget) else {
-                explain!("  region {:?}: budget out on {:?}", bundle, preg);
+            let Some(f) = fl.max_flow_bounded(s, t, budget, forced, limit) else {
+                explain!("  region {:?}: budget or bound out on {:?}", bundle, preg);
                 continue;
             };
-            let side = fl.source_side(s);
-            let in_r: Vec<bool> = (0..n).map(|k| free[k] && side[k]).collect();
             let cost = f as f32 / 4.0 + forced;
+            if !(cost < limit) {
+                continue;
+            }
+            let mut ops = 0;
+            fl.bfs(s, &mut ops);
+            for k in 0..n {
+                free[k] = free[k] && fl.level[k] >= 0;
+            }
+            let in_r = free;
             explain!(
                 "  region {:?} {:?}: gain<= {gain} cost {cost} (all-stack {total_s}), {} of {n} blocks in reg",
                 bundle,
@@ -410,9 +456,7 @@ impl<'a, F: Function> Env<'a, F> {
             if !in_r.iter().zip(infos.iter()).any(|(&r, i)| r && i.reg_uses > 0) {
                 continue;
             }
-            if best.as_ref().map_or(true, |b| cost < b.0) {
-                best = Some((cost, preg, in_r));
-            }
+            best = Some((cost, preg, in_r));
         }
         let Some((cost, preg, in_r)) = best else {
             return false;
