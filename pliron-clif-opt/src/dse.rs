@@ -28,6 +28,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 use crate::loadfwd::{self, Root};
+use crate::pmap::{Meet, PKey, PMap, Weight};
+
+impl PKey for Root {
+    #[inline]
+    fn code(&self) -> u64 {
+        match *self {
+            Root::V(v) => u64::from(v.as_u32()) << 1,
+            Root::S(s) => (u64::from(s.as_u32()) << 1) | 1,
+        }
+    }
+}
 
 /// A read demand: root, byte offset, byte width.
 type DLoc = (Root, i64, i64);
@@ -35,6 +46,13 @@ type DLoc = (Root, i64, i64);
 /// Byte ranges `(off, width)` under one root, kept sorted and deduped so
 /// `Demands`'s `PartialEq` is insensitive to union order.
 type Ranges = smallvec::SmallVec<[(i64, i64); 2]>;
+
+impl Weight for Ranges {
+    #[inline]
+    fn weight(&self) -> u32 {
+        self.len() as u32
+    }
+}
 
 /// Insert `(o, w)` into a sorted `Ranges`; false if already present.
 fn rput(v: &mut Ranges, o: i64, w: i64) -> bool {
@@ -56,13 +74,13 @@ fn rkill(v: &mut Ranges, o: i64, w: i64) -> usize {
 }
 
 /// `a ∩= b` on per-root range maps (entry-wise set intersection).
-fn isect(a: &mut FxHashMap<Root, Ranges>, b: &FxHashMap<Root, Ranges>) {
-    a.retain(|r, v| match b.get(r) {
-        Some(bv) => {
-            v.retain(|x| bv.binary_search(x).is_ok());
-            !v.is_empty()
+fn isect(a: &mut PMap<Root, Ranges>, b: &PMap<Root, Ranges>) {
+    a.intersect_with(b, |v, bv| {
+        if v.iter().all(|x| bv.binary_search(x).is_ok()) {
+            return Meet::Same;
         }
-        None => false,
+        let nv: Ranges = v.iter().copied().filter(|x| bv.binary_search(x).is_ok()).collect();
+        if nv.is_empty() { Meet::Empty } else { Meet::New(nv) }
     });
 }
 
@@ -96,15 +114,15 @@ const MAX_POP_ROUNDS: usize = 6;
 struct Demands {
     top_non_iso: bool,
     top_non_stack: bool,
-    locs: FxHashMap<Root, Ranges>,
+    locs: PMap<Root, Ranges>,
     nlocs: usize,
     /// Whole-root demands for when `locs` overflows: conservative, never
     /// cleared (a store covers one range, not a whole root).
-    roots: FxHashSet<Root>,
+    roots: PMap<Root, ()>,
     /// Bytes a live store provably rewrites before any still-pending read.
     /// Satisfies top demands per-range; `roots` demands stay unsatisfiable
     /// (the lost precision means the read may predate the covering store).
-    cov: FxHashMap<Root, Ranges>,
+    cov: PMap<Root, Ranges>,
     ncov: usize,
 }
 
@@ -116,69 +134,45 @@ impl Demands {
         self.top_non_iso |= o.top_non_iso;
         self.top_non_stack |= o.top_non_stack;
         if !o.locs.is_empty() {
-            if self.locs.is_empty() {
-                self.locs.reserve(o.locs.len());
-            }
-            let mut merged: Ranges = Ranges::new();
-            for (&r, v) in &o.locs {
-                if v.is_empty() {
-                    continue;
+            // Both range lists are sorted and deduped: a linear merge.
+            let added = self.locs.union_with(&o.locs, |dst, v| {
+                if dst == v {
+                    return None;
                 }
-                match self.locs.entry(r) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        self.nlocs += v.len();
-                        e.insert(v.clone());
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let dst = e.get_mut();
-                        if v.len() == 1 {
-                            if rput(dst, v[0].0, v[0].1) {
-                                self.nlocs += 1;
-                            }
-                        } else if dst != v {
-                            // Linear sorted-set merge (both slices are sorted & deduped).
-                            merged.clear();
-                            merged.reserve(dst.len() + v.len());
-                            let (mut i, mut j) = (0usize, 0usize);
-                            let mut added = 0usize;
-                            while i < dst.len() && j < v.len() {
-                                match dst[i].cmp(&v[j]) {
-                                    std::cmp::Ordering::Less => {
-                                        merged.push(dst[i]);
-                                        i += 1;
-                                    }
-                                    std::cmp::Ordering::Greater => {
-                                        merged.push(v[j]);
-                                        j += 1;
-                                        added += 1;
-                                    }
-                                    std::cmp::Ordering::Equal => {
-                                        merged.push(dst[i]);
-                                        i += 1;
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            merged.extend_from_slice(&dst[i..]);
-                            if j < v.len() {
-                                added += v.len() - j;
-                                merged.extend_from_slice(&v[j..]);
-                            }
-                            if added > 0 {
-                                std::mem::swap(dst, &mut merged);
-                                self.nlocs += added;
-                            }
+                let mut merged = Ranges::new();
+                merged.reserve(dst.len() + v.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < dst.len() && j < v.len() {
+                    match dst[i].cmp(&v[j]) {
+                        std::cmp::Ordering::Less => {
+                            merged.push(dst[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            merged.push(v[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            merged.push(dst[i]);
+                            i += 1;
+                            j += 1;
                         }
                     }
                 }
-            }
+                merged.extend_from_slice(&dst[i..]);
+                merged.extend_from_slice(&v[j..]);
+                (merged.len() > dst.len()).then_some(merged)
+            });
+            self.nlocs += added as usize;
             if self.nlocs > MAX_LOCS {
-                self.roots.extend(self.locs.keys().copied());
+                for r in self.locs.keys() {
+                    self.roots.insert(*r, ());
+                }
                 self.locs.clear();
                 self.nlocs = 0;
             }
         }
-        self.roots.extend(o.roots.iter().copied());
+        self.roots.union_with(&o.roots, |_, _| None);
     }
 
     /// Does some live read demand a byte of `[o, o+w)` on root `r`?
@@ -192,7 +186,7 @@ impl Demands {
         // may-aliases any demand on another non-isolated root.
         let hit = self.locs.get(&r).is_some_and(overlap)
             || (!iso.contains(&r) && self.locs.keys().any(|r2| *r2 != r && !iso.contains(r2)));
-        if hit || self.roots.contains(&r) {
+        if hit || self.roots.contains_key(&r) {
             return true;
         }
         ((self.top_non_iso && !iso.contains(&r)) || (self.top_non_stack && matches!(r, Root::V(_))))
@@ -210,29 +204,55 @@ impl Demands {
     /// own range also joins `cov` so earlier stores under a blanket demand
     /// can die.
     fn written(&mut self, r: Root, o: i64, w: i64) {
-        if let Some(v) = self.locs.get_mut(&r) {
-            self.nlocs -= rkill(v, o, w);
-            if v.is_empty() {
-                self.locs.remove(&r);
+        if let Some(v) = self.locs.get(&r) {
+            let mut v = v.clone();
+            let k = rkill(&mut v, o, w);
+            if k > 0 {
+                self.nlocs -= k;
+                if v.is_empty() {
+                    self.locs.remove(&r);
+                } else {
+                    self.locs.insert(r, v);
+                }
             }
         }
-        if let Some(v) = self.cov.get_mut(&r) {
-            self.ncov -= rkill(v, o, w);
-            if v.is_empty() {
-                self.cov.remove(&r);
+        let mut cv = self.cov.get(&r).cloned();
+        if let Some(v) = cv.as_mut() {
+            let k = rkill(v, o, w);
+            self.ncov -= k;
+        }
+        if self.ncov < MAX_LOCS {
+            let v = cv.get_or_insert_with(Ranges::new);
+            if rput(v, o, w) {
+                self.ncov += 1;
             }
         }
-        if self.ncov < MAX_LOCS && rput(self.cov.entry(r).or_default(), o, w) {
-            self.ncov += 1;
+        // Write back only what changed, so an untouched entry stays shared.
+        match cv {
+            Some(v) if v.is_empty() => {
+                if self.cov.contains_key(&r) {
+                    self.cov.remove(&r);
+                }
+            }
+            Some(v) => {
+                if self.cov.get(&r) != Some(&v) {
+                    self.cov.insert(r, v);
+                }
+            }
+            None => {}
         }
     }
 
     /// Add a read of `[o, o+w)` on `r`.
     fn demand(&mut self, r: Root, o: i64, w: i64) {
         if self.nlocs >= MAX_LOCS {
-            self.roots.insert(r);
-        } else if rput(self.locs.entry(r).or_default(), o, w) {
+            self.roots.insert(r, ());
+            return;
+        }
+        let mut v = self.locs.get(&r).cloned().unwrap_or_default();
+        if rput(&mut v, o, w) {
             self.nlocs += 1;
+            self.locs.insert(r, v);
         }
     }
 
@@ -244,7 +264,7 @@ impl Demands {
     fn exit(&mut self) {
         self.top_non_stack = true;
         self.cov.retain(|r, _| !matches!(r, Root::V(_)));
-        self.ncov = self.cov.values().map(|v| v.len()).sum();
+        self.ncov = self.cov.sum();
     }
 
     /// A may-read barrier (call/atomic/other side effect): observes any
@@ -258,7 +278,7 @@ impl Demands {
             self.ncov = 0;
         } else {
             self.cov.retain(|r, _| iso.contains(r));
-            self.ncov = self.cov.values().map(|v| v.len()).sum();
+            self.ncov = self.cov.sum();
         }
     }
 
@@ -274,8 +294,8 @@ impl Demands {
             self.roots.clear();
         } else {
             self.locs.retain(|r, _| iso.contains(r));
-            self.nlocs = self.locs.values().map(|v| v.len()).sum();
-            self.roots.retain(|r| iso.contains(r));
+            self.nlocs = self.locs.sum();
+            self.roots.retain(|r, _| iso.contains(r));
         }
     }
 }
@@ -614,7 +634,7 @@ fn transfer(ops: &[Op], d: &mut Demands, iso: &FxHashSet<Root>, mut dead: Option
         match *op {
             Op::Read((r, o, w)) => d.demand(r, o, w),
             Op::ReadRoot(r) => {
-                d.roots.insert(r);
+                d.roots.insert(r, ());
             }
             Op::ReadAll => d.read_barrier(iso),
             Op::Exit => d.exit(),
@@ -802,7 +822,7 @@ pub fn run(
                     d.union(i);
                 }
                 if cov_changed {
-                    d.ncov = d.cov.values().map(|v| v.len()).sum();
+                    d.ncov = d.cov.sum();
                 }
                 Rc::new(d)
             }
@@ -834,7 +854,7 @@ pub fn run(
             if done[b] {
                 din.union(&inn[b]);
                 isect(&mut din.cov, &inn[b].cov);
-                din.ncov = din.cov.values().map(|v| v.len()).sum();
+                din.ncov = din.cov.sum();
             }
             Rc::new(din)
         };
