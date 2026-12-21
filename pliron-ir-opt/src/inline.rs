@@ -3806,15 +3806,22 @@ pub fn run(
                                 twopass_spec_cache.entry(cs.clone()).or_default().insert(key, v);
                                 v
                             }
-                        } else if twopass_keep_slotmem {
+                        } else if twopass_keep_slotmem || twopass_spec {
+                            // Use internal store-to-load forwarding (`specmem`)
+                            // whenever `TWOPASS_SPEC=1`, even with no callsite
+                            // constant/alloca args: rustc's MIR lowering leaves
+                            // fresh local-state initializers (`RandomState::
+                            // hash_one`'s `len = 0` + 4x72 B state copies)
+                            // behind memory, pricing it 753 vs 143 ops.
                             if let Some(&v) = twopass_memo.get(cs) {
                                 v
                             } else {
+                                let sm = specmem_env || twopass_spec;
                                 let v = {
                                     let mut rs = refsetups.borrow_mut();
                                     let setup = rs
-                                        .entry((ci.op, specmem_env))
-                                        .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
+                                        .entry((ci.op, sm))
+                                        .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, sm));
                                     crate::inline_cost::clean_cost_ref_with(
                                         ctx,
                                         st,
@@ -3823,7 +3830,7 @@ pub fn run(
                                         &lean_pure,
                                         &[],
                                         setup,
-                                        false,
+                                        !twopass_keep_slotmem,
                                     )
                                 };
                                 twopass_memo.insert(cs.clone(), v);
