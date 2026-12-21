@@ -188,6 +188,18 @@ Possible later consumers (design only):
   `lz4_roundtrip` (`+18%`–`+30%` wall). Gating outlining on `c == Some(0)`
   or below-hot block counts keeps hot copies inline while capturing the
   cold-copy size win (`docs/history/2026-12-20-memfast-small-outline.md`).
+- **Count-aware epilogue merging**: `PLIRON_EPIMERGE=2` captures an extra
+  `-19,384 B` on `ctime-v3` beyond the default `=5` (`-79,984 B` vs
+  `-60,600 B`, bringing 14-crate total below LLVM), but cannot flip
+  default-on without profile counts because static `block_freq` fails to
+  separate hot multi-branch decode returns (`decode_varint`, `string::merge`,
+  `uint32::merge`, `uint64::merge`, `bool::merge`, `hash_map::merge`,
+  `grow_amortized`) from cold short epilogues — causing `+0.76%` paired
+  cycles / `+1.13%` median / `+0.145%` insn on `rust-protobuf` under
+  4-phase `placement.py` (`docs/history/2026-12-21-epimerge2-rust-protobuf-attrib.md`).
+  Under real PGO counts, merging `epi.len() >= 2` returns only when the
+  block count is `0` or below a hot fraction of entry count should recover
+  most of that `-19 KB` while keeping hot decode returns inline.
 
 ## Wasm
 
