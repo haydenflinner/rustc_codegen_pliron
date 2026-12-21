@@ -3045,7 +3045,12 @@ fn unswitch_loop(
         bail!("no entry/back edge");
     }
     let params = func.dfg.block_params(h).to_vec();
-    let Some(region) = closed_region(func, cfg, &body) else {
+    // Keep `unswitch_loop` on the legacy region builder: `tight=1` changed
+    // 14 extra functions in `appbench-ext` via `unswitch_loop`, though even
+    // scoped to `run_loop` alone `tight=1` causes +45 `stur` / +29 `ldur`
+    // spills in `lz4_flex::block::decompress_safe::decompress` (+496 B,
+    // +2.2% instructions on `lz4_roundtrip`). Keep default-off.
+    let Some(region) = closed_region_opt(func, cfg, &body, false) else {
         if pliron_cfg::env_is("PLIRON_UNSWITCH_LOOP", "1") {
             let k = unswitch_loop_only(func, cfg, dt, h, &body, &entries, &backs, name, debug, seen);
             if k > 0 {

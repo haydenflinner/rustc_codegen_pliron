@@ -355,3 +355,66 @@ pub fn run(func: &mut Function) -> usize {
     }
     n
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::ir::types;
+    use cranelift_codegen::ir::{AbiParam, JumpTableData, Signature, UserFuncName};
+    use cranelift_codegen::isa::CallConv;
+    use cranelift_codegen::settings::{self, Flags};
+
+    #[test]
+    fn folds_eqtree_linear_offset_table() {
+        // Mirror `Error::io_error_kind`'s post-eqtree `br_table`:
+        //   idx = x - 1
+        //   br_table idx, default, [merge(1), merge(2), ..., merge(42)]
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I8));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+
+        let entry = func.dfg.make_block();
+        let merge = func.dfg.make_block();
+        let dflt = func.dfg.make_block();
+        for b in [entry, merge, dflt] {
+            func.layout.append_block(b);
+        }
+        let x = func.dfg.append_block_param(entry, types::I32);
+        let mv = func.dfg.append_block_param(merge, types::I8);
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(entry);
+            let idx = pos.ins().iadd_imm_s(x, -1);
+            let dcall = cranelift_codegen::ir::BlockCall::new(dflt, [], &mut pos.func.dfg.value_lists);
+            let mut entries = Vec::with_capacity(42);
+            for k in 1..=42i64 {
+                let c = pos.ins().iconst(types::I8, k);
+                let bc = cranelift_codegen::ir::BlockCall::new(
+                    merge,
+                    [BlockArg::Value(c)],
+                    &mut pos.func.dfg.value_lists,
+                );
+                entries.push(bc);
+            }
+            let tbl = pos.func.create_jump_table(JumpTableData::new(dcall, &entries));
+            pos.ins().br_table(idx, tbl);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(merge);
+            pos.ins().return_(&[mv]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(dflt);
+            let m1 = pos.ins().iconst(types::I8, -1);
+            pos.ins().return_(&[m1]);
+        }
+
+        let n = run(&mut func);
+        assert_eq!(n, 1, "expected switchmap to fold linear eqtree br_table");
+        let text = func.display().to_string();
+        assert!(!text.contains("br_table"), "br_table should be gone:\n{text}");
+        assert!(text.contains("icmp ult") && text.contains("brif"), "{text}");
+        let flags = Flags::new(settings::builder());
+        cranelift_codegen::verify_function(&func, &flags).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    }
+}

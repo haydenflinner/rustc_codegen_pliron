@@ -188,6 +188,17 @@ Possible later consumers (design only):
   `lz4_roundtrip` (`+18%`–`+30%` wall). Gating outlining on `c == Some(0)`
   or below-hot block counts keeps hot copies inline while capturing the
   cold-copy size win (`docs/history/2026-12-20-memfast-small-outline.md`).
+  Re-attributing `serde-json` at `6678a8d9` showed the non-`SMALLFN`
+  cycle-local sites are even larger: `PLIRON_MEMFAST=0` cuts `-10,544 B`
+  (`1.3903x -> 1.2147x`, 45% of the entire gap to LLVM), of which
+  `-6,052 B` is non-`SMALLFN` copies inside `self.cycles` — led by 15
+  runtime-size `memmove`/`memcpy` sites (`10x _memmove`, `5x _memcpy`) in
+  `btree::node::Handle::insert_recursing` (`5,120 -> 2,736 B`, `-2,384 B`;
+  LLVM `2,504 B`). `PLIRON_MEMFAST_OUTLINE=2` cuts `-8,512 B` (`1.2485x`)
+  and `=3` cuts `-8,944 B` (`1.2413x`), but loop outlining without real
+  hot/cold counts is a trap for hot loops — so cycle-local sites belong
+  to the same count-aware PGO outlining gate
+  (`docs/history/2026-12-21-tight-region-eval-and-serde-json-siz.md`).
 - **Count-aware epilogue merging**: `PLIRON_EPIMERGE=2` captures an extra
   `-19,384 B` on `ctime-v3` beyond the default `=5` (`-79,984 B` vs
   `-60,600 B`, bringing 14-crate total below LLVM), but cannot flip
