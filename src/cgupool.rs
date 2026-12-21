@@ -261,6 +261,8 @@ struct Job {
     /// of the pre-inline footprint (post-inline ops ≈ 2×). Approximate
     /// by design: emit/regalloc transients ride on top.
     est_mib: u64,
+    /// The Context's op count at submit (`PLIRON_CGU_IOPS`/`_AOPS`).
+    ops: u64,
     /// `PLIRON_XCGU_SHARE` parallel replication: syms whose copy bodies
     /// modgen left as predeclared shells, in `extra`-list order. The
     /// worker replicates them out of the crate-wide template context
@@ -339,6 +341,10 @@ struct Store {
     needed: rustc_hash::FxHashSet<u32>,
     /// Σ `Job::est_mib` over started-not-done jobs (`PLIRON_CGU_MEMCAP`).
     started_mib: u64,
+    /// Σ `Job::ops` over submitted-not-done jobs (`PLIRON_CGU_IOPS`).
+    inflight_ops: u64,
+    /// Σ `Job::ops` over started-not-done jobs (`PLIRON_CGU_AOPS`).
+    started_ops: u64,
 }
 
 /// `PLIRON_CGU_ACAP=N`: at most N CGUs between the start of their first
@@ -358,6 +364,30 @@ fn acap() -> u32 {
     *C
 }
 
+/// `PLIRON_CGU_AOPS=<ops>` (opt-in, measured in
+/// docs/history/2026-12-21-compile-mem-fix.md): `PLIRON_CGU_ACAP` weighed by
+/// size. A stage-A job starts only while the CGUs started and not done hold
+/// at most this many ops (counted at submit) with it, or when none is
+/// started. Scheduling only (docs/determinism.md R3); an ordinal a parked
+/// stage-B job waits on is exempt, as for `ACAP`. `=0` (default) off.
+fn aops_cap() -> u64 {
+    static C: LazyLock<u64> = LazyLock::new(|| {
+        pliron_cfg::env_get("PLIRON_CGU_AOPS").and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    *C
+}
+
+/// `PLIRON_CGU_IOPS=<ops>` (opt-in, same doc): `PLIRON_CGU_INFLIGHT` weighed
+/// by size. The main thread parks in `submit` while the CGUs submitted and
+/// not done would hold more than this many ops with the new one, unless
+/// none is in flight. Same exemptions as `INFLIGHT`. `=0` (default) off.
+fn iops_cap() -> u64 {
+    static C: LazyLock<u64> = LazyLock::new(|| {
+        pliron_cfg::env_get("PLIRON_CGU_IOPS").and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    *C
+}
+
 impl Store {
     fn admissible(&self, j: &Job) -> bool {
         let cap = acap();
@@ -370,6 +400,16 @@ impl Store {
             || matches!(j.step, Step::B)
             || self.started < cap
             || self.needed.contains(&j.ord))
+        {
+            return false;
+        }
+        let aops = aops_cap();
+        if aops > 0
+            && !self.hold
+            && matches!(j.step, Step::A | Step::Whole)
+            && self.started > 0
+            && self.started_ops + j.ops > aops
+            && !self.needed.contains(&j.ord)
         {
             return false;
         }
@@ -444,6 +484,7 @@ impl Store {
         if !matches!(j.step, Step::B) {
             self.started += 1;
             self.started_mib += j.est_mib;
+            self.started_ops += j.ops;
         }
         Some(j)
     }
@@ -626,6 +667,7 @@ pub(crate) fn serial_publish_or_defer(
             adopt_all: false,
             iropt,
             est_mib: 0,
+            ops: 0,
             share_repl: Vec::new(),
         },
     );
@@ -722,12 +764,17 @@ pub(crate) fn submit(
     // real backend work that had to run anyway, and inventory stays capped
     // because the new CGU is still not submitted while it runs.
     let mthelp = env_is("PLIRON_MTHELP", "1");
+    let jops = ctx.ir_stats().0 as u64;
+    let iops = iops_cap();
+    let capped = |g: &Store, cap: u32| {
+        (cap > 0 && g.inflight >= cap) || (iops > 0 && g.inflight > 0 && g.inflight_ops + jops > iops)
+    };
     loop {
         let cap = inflight_cap().min(memcap_cap());
         let may_unblock = ord != u32::MAX
             && (g.submitted.iter().any(|&o| o > ord && !g.published.contains(&o))
                 || g.has_unsubmitted_wait());
-        if !(cap > 0 && !g.hold && !may_unblock && g.inflight >= cap) {
+        if !(!g.hold && !may_unblock && capped(&g, cap)) {
             break;
         }
         // Even with `PLIRON_MTHELP=0`, never sleep in `cv_wait` while runnable
@@ -749,7 +796,7 @@ pub(crate) fn submit(
             let may_unblock = ord != u32::MAX
                 && (g.submitted.iter().any(|&o| o > ord && !g.published.contains(&o))
                     || g.has_unsubmitted_wait());
-            if !(cap > 0 && !g.hold && !may_unblock && g.inflight >= cap) {
+            if !(!g.hold && !may_unblock && capped(&g, cap)) {
                 break;
             }
             if g.has_runnable() {
@@ -762,6 +809,7 @@ pub(crate) fn submit(
         g = cv_wait(g);
     }
     g.inflight += 1;
+    g.inflight_ops += jops;
     // A stage-A job's live footprint grows well past its raw context:
     // IR-opt amplifies the op count (measured ~2x ops post-inline, plus
     // the operand/link pools) and the arenas hold the high-water mark
@@ -813,6 +861,7 @@ pub(crate) fn submit(
         adopt_all: false,
         iropt: std::time::Duration::ZERO,
         est_mib,
+        ops: jops,
         share_repl,
     });
     CV.notify_one();
@@ -854,6 +903,7 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
     let jkey = job.key;
     let jord = job.ord;
     let jest = job.est_mib;
+    let jops = job.ops;
     drop(g);
     let r = catch_unwind(AssertUnwindSafe(|| run_job(job, prof)));
     g = store_lock();
@@ -868,6 +918,8 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
             g.inflight = g.inflight.saturating_sub(1);
             g.started = g.started.saturating_sub(1);
             g.started_mib = g.started_mib.saturating_sub(jest);
+            g.inflight_ops = g.inflight_ops.saturating_sub(jops);
+            g.started_ops = g.started_ops.saturating_sub(jops);
             CV.notify_all();
         }
         Ok(RunOut::Published { job }) if g.hold => {
@@ -930,6 +982,8 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
             g.inflight = g.inflight.saturating_sub(1);
             g.started = g.started.saturating_sub(1);
             g.started_mib = g.started_mib.saturating_sub(jest);
+            g.inflight_ops = g.inflight_ops.saturating_sub(jops);
+            g.started_ops = g.started_ops.saturating_sub(jops);
             CV.notify_all();
             // A job that never reached publish would stall every
             // higher-ordinal parked job (and the coordinator, which

@@ -1172,10 +1172,15 @@ t_pardet() {
   # parallel CGU pool at -Ccodegen-units=16 on xcguhome: guards both
   # cross-schedule byte-identity and the missing release_parked/notify_all
   # deadlock in serial_publish_or_defer (2026-12-19).
-  for t in par16 cgupar0_16; do
+  # `ops1_16`: the op-count admission budgets (`PLIRON_CGU_IOPS`/`_AOPS`)
+  # at 1 op admit one CGU at a time through their exemptions only; the
+  # schedule changes, the objects must not (2026-12-21).
+  for t in par16 cgupar0_16 ops1_16; do
     mkdir -p $out/pd-xcguhome-$t
     if [[ $t == cgupar0_16 ]]; then
       PLIRON_CGUPAR=0 rustc $BE --edition 2021 -O -Ccodegen-units=16 --emit obj --out-dir $out/pd-xcguhome-$t tests/xcguhome/main.rs 2>/dev/null || return 1
+    elif [[ $t == ops1_16 ]]; then
+      PLIRON_CGU_IOPS=1 PLIRON_CGU_AOPS=1 rustc $BE --edition 2021 -O -Ccodegen-units=16 --emit obj --out-dir $out/pd-xcguhome-$t tests/xcguhome/main.rs 2>/dev/null || return 1
     else
       rustc $BE --edition 2021 -O -Ccodegen-units=16 --emit obj --out-dir $out/pd-xcguhome-$t tests/xcguhome/main.rs 2>/dev/null || return 1
     fi
@@ -1184,6 +1189,7 @@ t_pardet() {
   for f in $out/pd-xcguhome-par16/*.o; do
     b=$(basename $f); ncmp=$((ncmp+1))
     cmp -s "$f" "$out/pd-xcguhome-cgupar0_16/$b" || { ndiff=$((ndiff+1)); echo "pardet: DIFF par16-vs-cgupar0 xcguhome/$b" >&2; }
+    cmp -s "$f" "$out/pd-xcguhome-ops1_16/$b" || { ndiff=$((ndiff+1)); echo "pardet: DIFF par16-vs-ops1 xcguhome/$b" >&2; }
   done
   [[ "$ncmp" -gt 0 ]] || { echo "pardet: no objects compared for xcguhome-16" >&2; return 1; }
   [[ "$ndiff" -eq 0 ]] || { echo "pardet: $ndiff object pairs differ for xcguhome-16" >&2; return 1; }
