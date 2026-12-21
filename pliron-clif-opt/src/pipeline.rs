@@ -6331,6 +6331,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_unswitch,
         )
         .needs(shape::LOOPS),
+        // Fold dominating-edge bounds checks (e.g. `slice::reverse`'s
+        // `(n - 1) - i < n` under `i < n`) before `bcheck` clones the loop
+        // and emits an `i128` preheader guard around them.
+        cstep("celim0", "celim", Gate::OptIn("PLIRON_CELIM_PRE_BCHECK"), s_celim)
+            .needs(shape::CONDBR),
         cstep("bcheck", "bcheck", Gate::Flag(FlagId::Bcheck), s_bcheck).needs(shape::CONDBR),
         // `x / k` / `x % k` → magic-multiply + shift sequences. The div/rem
         // ops are `can_trap` side effects to loopvec, so expanding here is
