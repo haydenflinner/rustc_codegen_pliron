@@ -38,6 +38,24 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-21 (`docs/history/2026-12-21-sortw-reverse-vec.md`): native
+    // `sortw` ran 1.305x LLVM's instructions, almost all in
+    // `slice::reverse` (ipnsort reverses a descending run). The reverse
+    // loop tests `n > i`, iv on the right: `loopidiom::count` kept the
+    // predicate unswapped and `loopvec` bailed (`COUNT_SWAP`); bcheck saw
+    // `(n-1)-(i+k) u< n` was a tautology but only skipped versioning, so
+    // punroll's copies each kept the check (`BCHECK_FOLD_REVSUB` folds
+    // it); loadfwd's load PRE put reloads of the Vec's ptr/len on the
+    // back edge for a load after the loop (`LOADPRE_LOOPGUARD`: an edge
+    // into a header carries a load only from inside that loop). sortw
+    // 1.305x -> 0.908x instructions, 1.094x -> 0.941x cycles; sieve
+    // 0.793x -> 0.747x; 19-kernel geomean -1.0%, none worse. Held-out
+    // exact counts (callgrind): blind-sig -0.25%, regex +0.016%, the rest
+    // within +-0.005%. Off switches: `PLIRON_COUNT_SWAP=0`,
+    // `PLIRON_BCHECK_FOLD_REVSUB=0`, `PLIRON_LOADPRE_LOOPGUARD=0`.
+    "PLIRON_COUNT_SWAP",
+    "PLIRON_BCHECK_FOLD_REVSUB",
+    "PLIRON_LOADPRE_LOOPGUARD",
     // 2026-12-21 (`docs/history/2026-12-21-chars-alpha-attrib.md`): native
     // `chars_alpha` ran 0.89x LLVM's instructions at 1.10x its cycles: the
     // loop is bound by conditional-branch throughput (an M3 retires two a
