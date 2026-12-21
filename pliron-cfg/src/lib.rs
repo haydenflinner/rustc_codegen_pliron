@@ -1154,6 +1154,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // a balanced search tree. Exact counts: html -0.384%, the rest within
     // noise. `PLIRON_EQTREE=0` off.
     "PLIRON_EQTREE",
+    // 2026-12-21: `PLIRON_EQTREE_SWITCHMAP`: run `switchmap::run` immediately
+    // after `eqtree` when `eqtree` fired so linear `br_table`s emitted by
+    // `eqtree` collapse instead of lowering as jump tables. Collapses
+    // `serde_json::error::Error::io_error_kind` `624 -> 224 B` (`-400 B`),
+    // `serde-json` `-384 B` (`1.3903 -> 1.3839x`), `13/14` other `ctime-v3`
+    // crates and `7/7` `heldout` binaries `+0 B`. Off: `PLIRON_EQTREE_SWITCHMAP=0`.
+    "PLIRON_EQTREE_SWITCHMAP",
     // 2026-11-22: selargs looks through `uextend` of a compare and then
     // threads edges whose arguments decide the destination's compare
     // (`Vec::with_capacity(len)` + extend: the reserve test). Exact
