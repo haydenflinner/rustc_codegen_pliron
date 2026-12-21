@@ -1284,6 +1284,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // Wasm `chars_ascii` +59.2% -> -0.6%, geomean 0.960x -> 0.932x, -844 B
     // (docs/history/2026-12-20-unreach-phicmp.md).
     "PLIRON_UNREACH_PHICMP",
+    // Forward scalar/narrow loads from 128-bit vector stores via `extractlane`
+    // and 128-bit vector loads from contiguous scalar/sub-vector stores via
+    // `splat`+`insertlane` (little-endian only, big-endian guard).
+    // Wasm `wasmsimd.wasm` -454 B (-3.2%), 11/15 functions sp=0
+    // (docs/history/2026-12-20-wasm-simd-loadfwd.md). Off: `PLIRON_VEC_LOADFWD=0`.
+    "PLIRON_VEC_LOADFWD",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
