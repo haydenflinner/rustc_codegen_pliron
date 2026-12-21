@@ -54,3 +54,17 @@ Other notable delta: `chars_alpha` upper perturbation tail narrowed
 
 `PLIRON_SGNTEST=0` on wasm saved another `-86 B` (`-101 B` standalone) with
 flat runtime (`0.933x -> 0.934x`); tracked as a separate follow-up.
+
+## Flip Verification
+
+- Wasm sysroot gate (`PLIRON_UNREACH_PHICMP=1 harness/gate.py --only wasm`):
+  **passed** (`wasm 32.6s`, `87.9s` total).
+- `big-vps` `std` corpus replay (5,428 fns, `PLIRON_UNREACH_PHICMP=1 PLIRON_VERIFY=full`):
+  **`4798 ok`, `630 inconclusive`, `0 bad`** in `31.53s`
+  (smaller 310-fn `rebase-verify` corpus: `265 ok`, `45 inconclusive`, `0 bad`).
+- `big-vps` `x86_64` `harness/gate.py` (`PLIRON_UNREACH_PHICMP=1`):
+  **passed** (`159/159` jobs in `810.2s`).
+- macOS `aarch64` `harness/gate.py` (with `DEFAULT_ON` flip):
+  **passed** (`159/159` jobs in `874.3s`).
+- Flipped `PLIRON_UNREACH_PHICMP` into `DEFAULT_ON` in `pliron-cfg/src/lib.rs`
+  (`PLIRON_UNREACH_PHICMP=0` off switch preserved).

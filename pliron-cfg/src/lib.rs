@@ -1265,6 +1265,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // Edges that decide a test toward the unreachable trap are dropped
     // with their guard (`unwrap_unchecked` on a branchy `Option<&T>`).
     "PLIRON_UNREACH_PHI",
+    // Before `unreach` drops assume edges, thread edge-decided unsigned/eq/ne
+    // compares over block params (e.g. `is_ascii` across UTF-8 decode joins).
+    // Wasm `chars_ascii` +59.2% -> -0.6%, geomean 0.960x -> 0.932x, -844 B
+    // (docs/history/2026-12-20-unreach-phicmp.md).
+    "PLIRON_UNREACH_PHICMP",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
