@@ -976,10 +976,20 @@ fn step_once_main(prof: &SelfProfilerRef, sess: &Session) -> bool {
 /// into the owning CGU's result channel, so it needs neither profiler nor
 /// emitter plumbing here; its Cranelift context is a lazily-created TLS reuse
 /// slot, not a context the caller must supply.
+///
+/// `PLIRON_MTHELP_FN=1` (opt-in, scheduling only: output is byte-identical)
+/// tries the function job first. A whole stage on the main thread is up to a
+/// CGU's `finish_b` (regex-automata: 0.7 s), and the cap usually frees
+/// inside it, so the main thread translated the next CGUs that much later;
+/// a function job returns to the cap check within milliseconds. A stage
+/// still runs when no function job is there, for the deadlock above.
 fn help_once_main(prof: &SelfProfilerRef, sess: &Session) -> bool {
     let _arena = pliron_cfg::jearena::bind_scoped();
-    step_once_main(prof, sess)
-        || (pass_enabled("PLIRON_CGUSTEAL") && pliron_clif_lower::lower::steal_fnjob())
+    let steal = pass_enabled("PLIRON_CGUSTEAL");
+    if steal && env_is("PLIRON_MTHELP_FN", "1") {
+        return pliron_clif_lower::lower::steal_fnjob() || step_once_main(prof, sess);
+    }
+    step_once_main(prof, sess) || (steal && pliron_clif_lower::lower::steal_fnjob())
 }
 
 /// Two-phase `optimize`: work jobs until module `key` has published
