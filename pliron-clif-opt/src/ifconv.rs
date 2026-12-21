@@ -393,29 +393,33 @@ const MAX_MSET: usize = 1024;
 struct Msets {
     children: FxHashMap<Block, Vec<Block>>,
     sets: FxHashMap<Block, FxHashSet<Block>>,
+    ready: bool,
 }
 
 impl Msets {
-    fn new(func: &Function, domtree: &DominatorTree) -> Self {
-        let mut m = Self {
+    fn new() -> Self {
+        Self {
             children: FxHashMap::default(),
             sets: FxHashMap::default(),
-        };
-        m.recompute(func, domtree);
-        m
-    }
-
-    fn recompute(&mut self, func: &Function, domtree: &DominatorTree) {
-        self.children.clear();
-        for b in func.layout.blocks() {
-            if let Some(p) = domtree.idom(b) {
-                self.children.entry(p).or_default().push(b);
-            }
+            ready: false,
         }
-        self.sets.clear();
     }
 
-    fn get(&mut self, m: Block) -> &FxHashSet<Block> {
+    fn recompute(&mut self) {
+        self.children.clear();
+        self.sets.clear();
+        self.ready = false;
+    }
+
+    fn get(&mut self, func: &Function, domtree: &DominatorTree, m: Block) -> &FxHashSet<Block> {
+        if !self.ready {
+            for b in func.layout.blocks() {
+                if let Some(p) = domtree.idom(b) {
+                    self.children.entry(p).or_default().push(b);
+                }
+            }
+            self.ready = true;
+        }
         if !self.sets.contains_key(&m) {
             let mut s = FxHashSet::default();
             let mut st = vec![m];
@@ -678,7 +682,7 @@ fn conv_table(
         if *dirty {
             cfg.compute(func);
             domtree.compute(func, &cfg);
-            msets.recompute(func, domtree);
+            msets.recompute();
             flat.ok = false;
             *dirty = false;
         }
@@ -712,7 +716,7 @@ fn conv_table(
         return false;
     }
     let chains: FxHashSet<Block> = arms.iter().flat_map(|a| a.chain.iter().copied()).collect();
-    let mset = msets.get(m);
+    let mset = msets.get(func, domtree, m);
     let t0 = EDGE_PROF.with(|c| c.get()).then(std::time::Instant::now);
     let ok = !mset.is_empty() && edge_ok(func, domtree, m, mset, &chains, term);
     if let Some(t0) = t0 {
@@ -863,7 +867,7 @@ pub fn run(
         la: LoopAnalysis::new(),
         interior: FxHashMap::default(),
     };
-    let mut msets = Msets::new(func, domtree);
+    let mut msets = Msets::new();
     let mut dirty = false;
     // Exact pred deltas for applied folds — (gained direct preds, lost
     // preds) per block — so checks that need fresh pred sets don't pay a
@@ -1015,7 +1019,7 @@ pub fn run(
                     nrc += 1;
                     cfg.compute(func);
                     domtree.compute(func, cfg);
-                    msets.recompute(func, domtree);
+                    msets.recompute();
                     flat.ok = false;
                     dirty = false;
                 }
@@ -1026,7 +1030,7 @@ pub fn run(
             }
             let chains: FxHashSet<Block> =
                 ta.chain.iter().chain(ea.chain.iter()).copied().collect();
-            let mset = msets.get(m);
+            let mset = msets.get(func, domtree, m);
             let t0 = EDGE_PROF.with(|c| c.get()).then(std::time::Instant::now);
             let ok = !mset.is_empty() && edge_ok(func, domtree, m, mset, &chains, term);
             if let Some(t0) = t0 {

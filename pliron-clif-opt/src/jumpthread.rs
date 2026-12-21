@@ -811,18 +811,40 @@ impl<'a> NonNull<'a> {
         derived: &'a VMap<Value>,
         sites: &'a SiteFacts,
     ) -> Self {
+        let mut nn = Self::with_sites_nodt(func, cfg, loads, derived, sites);
+        if !sites.is_empty() {
+            nn.dt = Some(DominatorTree::with_function(func, cfg));
+        }
+        nn
+    }
+
+    /// `with_sites` without allocating a `DominatorTree`: callers that
+    /// never query `is_m_at` (e.g. `round`), or already hold a fresh
+    /// `DominatorTree` to pass via `is_m_at_dt`, skip the rebuild.
+    fn with_sites_nodt(
+        func: &Function,
+        cfg: &ControlFlowGraph,
+        loads: &'a FxHashSet<Value>,
+        derived: &'a VMap<Value>,
+        sites: &'a SiteFacts,
+    ) -> Self {
         let mut nn = Self::new_ext(func, cfg, loads, derived, false);
         if !sites.is_empty() {
             nn.sites = Some(sites);
-            nn.dt = Some(DominatorTree::with_function(func, cfg));
         }
         nn
     }
 
     /// A recorded site covers the use when it dominates it; a site whose
     /// instruction or block left the layout covers nothing.
-    fn site_covers(&self, func: &Function, s: ProgramPoint, at: ProgramPoint) -> bool {
-        let Some(dt) = &self.dt else {
+    fn site_covers(
+        &self,
+        func: &Function,
+        s: ProgramPoint,
+        at: ProgramPoint,
+        dt_ext: Option<&DominatorTree>,
+    ) -> bool {
+        let Some(dt) = dt_ext.or(self.dt.as_ref()) else {
             return false;
         };
         let live = match s {
@@ -836,17 +858,29 @@ impl<'a> NonNull<'a> {
         live && at_live && dt.dominates(s, at, &func.layout)
     }
 
-    fn site_nn(&self, func: &Function, v: Value, at: Option<ProgramPoint>) -> bool {
+    fn site_nn(
+        &self,
+        func: &Function,
+        v: Value,
+        at: Option<ProgramPoint>,
+        dt_ext: Option<&DominatorTree>,
+    ) -> bool {
         let (Some(sites), Some(at)) = (self.sites, at) else {
             return false;
         };
         sites
             .nonnull
             .get(&v)
-            .is_some_and(|ss| ss.iter().any(|&s| self.site_covers(func, s, at)))
+            .is_some_and(|ss| ss.iter().any(|&s| self.site_covers(func, s, at, dt_ext)))
     }
 
-    fn site_derived(&self, func: &Function, v: Value, at: Option<ProgramPoint>) -> Option<Value> {
+    fn site_derived(
+        &self,
+        func: &Function,
+        v: Value,
+        at: Option<ProgramPoint>,
+        dt_ext: Option<&DominatorTree>,
+    ) -> Option<Value> {
         let (Some(sites), Some(at)) = (self.sites, at) else {
             return None;
         };
@@ -854,7 +888,7 @@ impl<'a> NonNull<'a> {
             .derived
             .get(&v)?
             .iter()
-            .filter(|&&(_, s)| self.site_covers(func, s, at))
+            .filter(|&&(_, s)| self.site_covers(func, s, at, dt_ext))
             // Recorded bases go stale as passes alias or delete them:
             // a chain ending at the reserved slot means the fact is
             // unusable, not that the query is unanswerable — skip it and
@@ -872,12 +906,23 @@ impl<'a> NonNull<'a> {
         at: ProgramPoint,
         memo: &mut FxHashMap<AtKey, bool>,
     ) -> bool {
+        self.is_m_at_dt(func, v, at, None, memo)
+    }
+
+    fn is_m_at_dt(
+        &self,
+        func: &Function,
+        v: Value,
+        at: ProgramPoint,
+        dt_ext: Option<&DominatorTree>,
+        memo: &mut FxHashMap<AtKey, bool>,
+    ) -> bool {
         let v = func.dfg.resolve_aliases(v);
         let k = at_key(v, at);
         if let Some(&r) = memo.get(&k) {
             return r;
         }
-        let r = self.is_deps_at(func, v, Some(at), &mut FxHashSet::default());
+        let r = self.is_deps_at(func, v, Some(at), dt_ext, &mut FxHashSet::default());
         memo.insert(k, r);
         r
     }
@@ -927,7 +972,7 @@ impl<'a> NonNull<'a> {
     }
 
     fn is_deps(&self, func: &Function, v: Value, deps: &mut FxHashSet<Value>) -> bool {
-        self.is_deps_at(func, v, None, deps)
+        self.is_deps_at(func, v, None, None, deps)
     }
 
     fn is_deps_at(
@@ -935,6 +980,7 @@ impl<'a> NonNull<'a> {
         func: &Function,
         v: Value,
         at: Option<ProgramPoint>,
+        dt_ext: Option<&DominatorTree>,
         deps: &mut FxHashSet<Value>,
     ) -> bool {
         // `select c, a, b` is non-null iff both arms are; every term on
@@ -951,7 +997,7 @@ impl<'a> NonNull<'a> {
                 if self.loads.contains(&v)
                     || addr_of_symbol(func, v, self.nn_addr)
                     || non_zero_const(func, v)
-                    || self.site_nn(func, v, at)
+                    || self.site_nn(func, v, at, dt_ext)
                 {
                     continue 'terms;
                 }
@@ -999,12 +1045,13 @@ impl<'a> NonNull<'a> {
                         // inbounds offset from null by a non-zero
                         // amount is UB, so either operand non-null
                         // suffices.
-                        if let Some(b) = self.site_derived(func, v, at) {
+                        if let Some(b) = self.site_derived(func, v, at, dt_ext) {
                             v = b;
                             continue;
                         }
                         if let Some((a, b)) = self.tomb_pair(func, v)
-                            && (self.is_deps_at(func, a, at, deps) || self.is_deps_at(func, b, at, deps))
+                            && (self.is_deps_at(func, a, at, dt_ext, deps)
+                                || self.is_deps_at(func, b, at, dt_ext, deps))
                         {
                             continue 'terms;
                         }
@@ -1885,9 +1932,9 @@ fn fold_null_tests_cd(
             }
             let ib = func.layout.inst_block(inst);
             if pliron_cfg::tracing_on() {
-                tracing::trace!(target: "pliron::jumpthread", "nulltest {inst}: x={x} (from {}) nn={}", args[0], nn.is_m_at(func, x, ProgramPoint::Inst(inst), &mut nnm));
+                tracing::trace!(target: "pliron::jumpthread", "nulltest {inst}: x={x} (from {}) nn={}", args[0], nn.is_m_at_dt(func, x, ProgramPoint::Inst(inst), dt_ext, &mut nnm));
             }
-            if nn.is_m_at(func, x, ProgramPoint::Inst(inst), &mut nnm)
+            if nn.is_m_at_dt(func, x, ProgramPoint::Inst(inst), dt_ext, &mut nnm)
                 || rnn.zip(ib).is_some_and(|(r, ib)| r.holds(func, nn.derived, x, ib))
                 || nn.koff_test(func, x)
             {
@@ -1938,7 +1985,7 @@ fn fold_null_tests_cd(
                         match known(func, &none, arg) {
                             Some(0) => edges.push((arm, true)),
                             Some(_) => edges.push((arm, false)),
-                            None if nn.is_m_at(func, arg, ProgramPoint::Inst(pred.inst), &mut nnm)
+                            None if nn.is_m_at_dt(func, arg, ProgramPoint::Inst(pred.inst), dt_ext, &mut nnm)
                                 || rnn.is_some_and(|r| r.holds(func, nn.derived, arg, pred.block)) =>
                             {
                                 edges.push((arm, false))
@@ -2029,8 +2076,8 @@ fn fold_null_tests_cd(
                 continue;
             };
             // `select c, 0, X == 0` iff `c` (X ≠ 0); `select c, X, 0` mirrors.
-            let t0 = known(func, &none, sa[1]) == Some(0) && nn.is_m_at(func, sa[2], ProgramPoint::Inst(inst), &mut nnm);
-            let t1 = known(func, &none, sa[2]) == Some(0) && nn.is_m_at(func, sa[1], ProgramPoint::Inst(inst), &mut nnm);
+            let t0 = known(func, &none, sa[1]) == Some(0) && nn.is_m_at_dt(func, sa[2], ProgramPoint::Inst(inst), dt_ext, &mut nnm);
+            let t1 = known(func, &none, sa[2]) == Some(0) && nn.is_m_at_dt(func, sa[1], ProgramPoint::Inst(inst), dt_ext, &mut nnm);
             let c = sa[0];
             let f = match (t0, t1, ne) {
                 (true, _, false) | (false, true, true) if booly(func, c) => Fold::Alias(c),
@@ -2885,7 +2932,7 @@ fn round_reuse<'a>(
                 // never reach it.
                 let nnr = nn.get_or_insert_with(|| {
                     let t = std::time::Instant::now();
-                    let r = NonNull::with_sites(func, cfg, loads, derived, sites);
+                    let r = NonNull::with_sites_nodt(func, cfg, loads, derived, sites);
                     let el = t.elapsed();
                     if pliron_cfg::tracing_on()
                         && tracing::enabled!(target: "pliron::jumpthread", tracing::Level::INFO)
@@ -2953,25 +3000,27 @@ fn round_reuse<'a>(
                 };
                 // Ranges of the incoming args implied by branches dominating the pred.
                 prange.clear();
-                let fs = fact_memo.entry(pblock).or_insert_with(|| {
-                    facts_at(
-                        &domtree,
-                        facts_l.get_or_insert_with(|| {
-                            if domcond {
-                                edge_facts(func, cfg)
-                            } else {
-                                FxHashMap::default()
+                if argv.len() > env.len() {
+                    let fs = fact_memo.entry(pblock).or_insert_with(|| {
+                        facts_at(
+                            &domtree,
+                            facts_l.get_or_insert_with(|| {
+                                if domcond {
+                                    edge_facts(func, cfg)
+                                } else {
+                                    FxHashMap::default()
+                                }
+                            }),
+                            pblock,
+                        )
+                    });
+                    if !fs.is_empty() {
+                        for (&p, &v) in &argv {
+                            if !env.contains_key(&p)
+                                && let Some(r) = urange(func, &fs, v, 0, range2)
+                            {
+                                prange.insert(p, r);
                             }
-                        }),
-                        pblock,
-                    )
-                });
-                if !fs.is_empty() {
-                    for (&p, &v) in &argv {
-                        if !env.contains_key(&p)
-                            && let Some(r) = urange(func, &fs, v, 0, range2)
-                        {
-                            prange.insert(p, r);
                         }
                     }
                 }
@@ -3025,7 +3074,7 @@ fn round_reuse<'a>(
                 let Some(reg) = regions
                     .entry((b, s))
                     .or_insert_with(|| region(&cfg, b, s, &mut reg_stamp, &mut reg_gen, &mut reg_work))
-                    .clone()
+                    .as_deref()
                 else {
                     if dbg {
                         if pliron_cfg::tracing_on() {
@@ -3038,7 +3087,7 @@ fn round_reuse<'a>(
                 let mut needed: Vec<Value> = Vec::new();
                 let umap = users_l.get_or_insert_with(|| Users::build(func));
                 if reg.iter().any(|&x| umap.contains(b, x)) {
-                    for &x in &reg {
+                    for &x in reg {
                         if !umap.contains(b, x) {
                             continue;
                         }
@@ -3169,7 +3218,7 @@ fn round_reuse<'a>(
                     touched.insert(term);
                     locked.extend([b, s, pblock]);
                     locked.extend(reg.iter().copied());
-                    (term, ti, needed, reg, extra)
+                    (term, ti, needed, reg.to_vec(), extra)
                 });
                 edits.push(Edit {
                     pinst,
@@ -4014,12 +4063,13 @@ fn bypass_forwarders(
     };
     let entry = func.layout.entry_block();
     let blocks: Vec<Block> = func.layout.blocks().collect();
-    // Skip the whole use/escape scan when no non-entry block ends in a jump.
+    // Skip the whole use/escape scan when no non-entry block ends in a pure jump.
     let has_fwd = blocks.iter().any(|&b| {
         Some(b) != entry
             && func.layout.last_inst(b).is_some_and(|term| {
                 matches!(func.dfg.insts[term], InstructionData::Jump { destination, .. }
                     if destination.block(&func.dfg.value_lists) != b)
+                    && func.layout.block_insts(b).all(|i| i == term || pure_op(func, i))
             })
     });
     if !has_fwd {
@@ -4088,6 +4138,9 @@ fn bypass_forwarders(
             continue;
         }
         // Any other insts must be pure and used only by each other.
+        if !func.layout.block_insts(b).all(|i| i == term || pure_op(func, i)) {
+            continue;
+        }
         let body: Vec<Inst> = func.layout.block_insts(b).filter(|&i| i != term).collect();
         let mut local: FxHashMap<Value, u32> = FxHashMap::default();
         for &i in &body {
@@ -4096,10 +4149,8 @@ fn bypass_forwarders(
             }
         }
         if !body.iter().all(|&i| {
-            pure_op(func, i) && {
-                let r = func.dfg.first_result(i);
-                uses[r] == local.get(&r).copied().unwrap_or(0)
-            }
+            let r = func.dfg.first_result(i);
+            uses[r] == local.get(&r).copied().unwrap_or(0)
         }) {
             continue;
         }
@@ -5095,7 +5146,8 @@ fn scc_ids(func: &Function, cfg: &ControlFlowGraph) -> SecondaryMap<Block, u32> 
     let mut comp = SecondaryMap::<Block, u32>::new();
     let mut on = SecondaryMap::<Block, bool>::new();
     let mut s: Vec<Block> = Vec::new();
-    let mut call: Vec<(Block, Vec<Block>, usize)> = Vec::new();
+    let mut pred_buf: Vec<Block> = Vec::new();
+    let mut call: Vec<(Block, usize, usize)> = Vec::new();
     let mut next = 1u32;
     let mut ncomp = 0u32;
     for b in func.layout.blocks() {
@@ -5107,11 +5159,13 @@ fn scc_ids(func: &Function, cfg: &ControlFlowGraph) -> SecondaryMap<Block, u32> 
         next += 1;
         s.push(b);
         on[b] = true;
-        call.push((b, cfg.pred_iter(b).map(|p| p.block).collect(), 0));
-        while let Some((w, ps, i)) = call.last_mut() {
+        let lo = pred_buf.len();
+        pred_buf.extend(cfg.pred_iter(b).map(|p| p.block));
+        call.push((b, lo, pred_buf.len()));
+        while let Some((w, i, hi)) = call.last_mut() {
             let w = *w;
-            if *i < ps.len() {
-                let u = ps[*i];
+            if *i < *hi {
+                let u = pred_buf[*i];
                 *i += 1;
                 if idx_of[u] == 0 {
                     idx_of[u] = next;
@@ -5119,12 +5173,15 @@ fn scc_ids(func: &Function, cfg: &ControlFlowGraph) -> SecondaryMap<Block, u32> 
                     next += 1;
                     s.push(u);
                     on[u] = true;
-                    call.push((u, cfg.pred_iter(u).map(|p| p.block).collect(), 0));
+                    let ulo = pred_buf.len();
+                    pred_buf.extend(cfg.pred_iter(u).map(|p| p.block));
+                    call.push((u, ulo, pred_buf.len()));
                 } else if on[u] {
                     low[w] = low[w].min(idx_of[u]);
                 }
             } else {
-                call.pop();
+                let (_, _, _) = call.pop().unwrap();
+                pred_buf.truncate(call.last().map_or(0, |f| f.2));
                 if let Some((p, _, _)) = call.last() {
                     let p = *p;
                     low[p] = low[p].min(low[w]);
@@ -5986,17 +6043,31 @@ fn fnn<'a>(
     cd: &mut Cd,
     rnn: Option<&RegionNN>,
 ) -> usize {
+    fnn_keep(func, loads, derived, sites, nn, cd, rnn, false).0
+}
+
+fn fnn_keep<'a>(
+    func: &mut Function,
+    loads: &'a FxHashSet<Value>,
+    derived: &'a VMap<Value>,
+    sites: &'a SiteFacts,
+    nn: Option<NonNull<'a>>,
+    cd: &mut Cd,
+    rnn: Option<&RegionNN>,
+    keep: bool,
+) -> (usize, Option<FxHashSet<Value>>) {
     if crate::pipeline::shape_of(func) & crate::pipeline::shape::TESTC == 0 {
-        return 0;
+        return (0, None);
     }
     let (c, d) = cd.get(func);
     let nn = match nn {
         Some(nn) => nn,
-        None => asite!("jt::nn", || NonNull::with_sites(
+        None => asite!("jt::nn", || NonNull::with_sites_nodt(
             func, c, loads, derived, sites
         )),
     };
-    asite!("jt::foldnn", || fold_null_tests_cd(func, &nn, rnn, Some((c, Some(d)))))
+    let k = asite!("jt::foldnn", || fold_null_tests_cd(func, &nn, rnn, Some((c, Some(d)))));
+    (k, keep.then_some(nn.params))
 }
 
 /// Late null-test folds (`PLIRON_NULLFOLD2=0` disables; from `jtround`): the
@@ -6030,7 +6101,7 @@ pub fn fold_nulls_late_cd(
     }
     let (c, d) = cd.get(func);
     let nn = asite!("jt::nn", || {
-        NonNull::with_sites(func, c, loads, derived, sites)
+        NonNull::with_sites_nodt(func, c, loads, derived, sites)
     });
     let k = asite!("jt::foldnn", || fold_null_tests_cd(func, &nn, None, Some((c, Some(d)))));
     if k > 0 && fold_const_branches(func) > 0 {
@@ -6091,14 +6162,20 @@ pub fn run_rnn_cd(
     // `deadp` dissolve single-source params into their incoming values: an
     // inlined clone's entry param carries its callee's `nonnull` fact
     // (`PLIRON_INLINENN`), which must not move to the caller's value.
-    if pliron_cfg::pass_enabled("PLIRON_INLINENN") {
-        asite!("jt::fnn0", || fnn(
-            func, loads, derived, sites, None, cd, rnn
+    let (fnn0_clean, fnn0_params) = if pliron_cfg::pass_enabled("PLIRON_INLINENN") {
+        let (k0, ps0) = asite!("jt::fnn0", || fnn_keep(
+            func, loads, derived, sites, None, cd, rnn, true
         ));
-    }
-    if sh & shape::JUMP != 0 {
+        (k0 == 0, ps0)
+    } else {
+        (false, None)
+    };
+    let mc_changed = if sh & shape::JUMP != 0 {
         asite!("jt::mergechains", || merge_chains(func, cd));
-    }
+        cd.is_stale()
+    } else {
+        false
+    };
     if prof {
         if pliron_cfg::tracing_on() {
             tracing::info!(target: "pliron::jumpthread", "  merge_chains {:?}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
@@ -6160,7 +6237,13 @@ pub fn run_rnn_cd(
     // only shrink), and `ifconv` conversions drop it wholesale. The
     // `Option<NonNull>` itself can't outlive a round: `ifconv` needs
     // `&mut *derived` while `NonNull` holds it shared.
-    let mut nn_params: Option<FxHashSet<Value>> = None;
+    let mut nn_params: Option<FxHashSet<Value>> = if fnn0_clean && !mc_changed {
+        fnn0_params
+    } else {
+        None
+    };
+    let fnn0_reusable = fnn0_clean && !mc_changed;
+    let mut mutated_since_fnn0 = false;
     // `trivp`'s in-edge fold survives rounds the same way: entries stay
     // valid under edge loss and gain `dirty` blocks on retargets/param
     // removals; `ifconv`+`unreach` clear it wholesale.
@@ -6355,15 +6438,20 @@ pub fn run_rnn_cd(
             ic_dirty = true;
         }
         let n = dc + ic + bpn + rn;
+        mutated_since_fnn0 |= changed || rn > 0;
         deadp_stale |= changed || rn > 0;
         bypass_stale |= changed || rn > 0;
         total += n;
         if n == 0 {
-            // `fold_null_tests` on the converged function — a fresh
-            // `NonNull` matches the proofs a rebuild would produce.
-            fnn_cur = Some(asite!("jt::fnn", || {
-                fnn(func, loads, derived, sites, None, cd, rnn)
-            }));
+            if fnn0_reusable && !mutated_since_fnn0 {
+                fnn_cur = Some(0);
+            } else {
+                // `fold_null_tests` on the converged function — a fresh
+                // `NonNull` matches the proofs a rebuild would produce.
+                fnn_cur = Some(asite!("jt::fnn", || {
+                    fnn(func, loads, derived, sites, None, cd, rnn)
+                }));
+            }
             break;
         }
         // No refresh needed: the guarded bits can only shrink inside
