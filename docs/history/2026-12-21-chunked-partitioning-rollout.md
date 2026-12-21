@@ -143,3 +143,56 @@ After passing `--unique` (via `-Wl,--unique` for `Cc::Yes` GNU/Unix flavors,
   `crossbeam-channel` 463/0, `parking_lot` 116/0, `rayon-core` 137/0,
   `rayon` 578/0, `tokio` 2310/0, `toml` 17/0). Combined with tier-1 (`24/24`
   forced `min=1`), **`34/34` crates passed with `0` pliron-only failures**.
+
+## 6. Final Tuning Chapter — `K`-Sweep & `.text` Decomposition (`msg_9f71f250dcbc`)
+
+Measured on `big-vps` using the final `f083a857` release dylib
+(`e2e0d88cea501bef1dbb139a32b43b77a6864c5a2761d6a001e9ae12f29cac09`, key
+`b054a45e5e050274`, `d0=1`, warm deps):
+
+### 6.1 The `1.39×` residual on `seal`/`mls` is tunable (`K` too small), not inherent
+
+| crate | `K` | RSS (`d0=1`) | vs stock | wall | `.text` (B) | peak ops | `copies` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `literate-seal` (`stock` `435.4 MB`) | `base` | `877.2 MB` | `2.015×` | `30.8s` | `4,374,147` | — | `0` |
+| `literate-seal` | `2` | `830.3 MB` | `1.907×` | `28.6s` | `4,447,395` | `234,550` | `1,000` |
+| `literate-seal` | `4` | `655.8 MB` | `1.506×` | `28.6s` | `4,465,767` | `127,270` | `1,402` |
+| `literate-seal` | `5` (default) | `609.5 MB` | `1.400×` | `24.5s` | `4,488,067` | `103,825` | `1,404` |
+| `literate-seal` | `8` | `551.9 MB` | `1.268×` | `26.6s` | `4,462,583` | `66,910` | `2,139` |
+| `literate-seal` | `12` | `533.2 MB` | `1.225×` | `27.6s` | `4,476,047` | `49,819` | `2,263` |
+| `literate-seal` | `16` | `502.9 MB` | `1.155×` | `26.2s` | `4,475,523` | `36,857` | `2,925` |
+| `literate-seal` | `24` | **`483.6 MB`** | **`1.111×`** | **`24.1s`** | **`4,447,707`** | `28,785` | `3,207` |
+| `literate-mls` (`stock` `362.3 MB`) | `base` | `703.8 MB` | `1.943×` | `34.4s` | `3,631,300` | — | `0` |
+| `literate-mls` | `2` | `699.6 MB` | `1.931×` | `23.7s` | `3,670,376` | `292,007` | `1,147` |
+| `literate-mls` | `4` | `534.6 MB` | `1.476×` | `29.8s` | `3,659,892` | `169,906` | `1,930` |
+| `literate-mls` | `5` (default) | `502.7 MB` | `1.388×` | `34.9s` | `3,727,196` | `143,876` | `2,406` |
+| `literate-mls` | `8` | `477.7 MB` | `1.319×` | `40.8s` | `3,757,476` | `97,857` | `3,098` |
+| `literate-mls` | `12` | `439.8 MB` | `1.214×` | `42.3s` | `3,847,720` | `71,849` | `3,888` |
+| `literate-mls` | `16` | `432.3 MB` | `1.193×` | `41.9s` | `3,763,996` | `55,616` | `3,999` |
+| `literate-mls` | `24` | **`400.7 MB`** | **`1.106×`** | `41.0s` | `3,807,720` | `48,634` | `5,010` |
+| `literate-eval-gen` (`stock` `2,166.7 MB`) | `16` (default) | `2,107.1 MB` | `0.972×` | `120.3s` | `80,942,412` | `299,433` | `16,044` |
+| `literate-eval-gen` | `24` | **`2,011.4 MB`** | **`0.928×`** | `181.1s` | **`80,894,768`** | `200,656` | `18,302` |
+| `literate-eval-gen` | `32` | **`1,977.1 MB`** | **`0.912×`** | `145.1s` | `81,012,312` | `146,672` | `19,423` |
+
+*(Note: `eval-gen` `k=16` `d0=1` cold run in the sweep reported `2,374.4 MB`,
+the same workspace-dep peak seen earlier; `2,107.1 MB` is the warm `final-w`
+measurement from the same binary.)*
+
+RSS scales cleanly with `1/K` toward each crate's fixed baseline; raising
+`nitems.div_ceil(2048)` to `div_ceil(1024)` (with `max_k = 24` or `32`) is a
+clean follow-up that would bring `seal` and `mls` from `~1.40×` to
+`1.11–1.22×` stock and `eval-gen` to `0.912×` stock.
+
+### 6.2 `.text` cost decomposition (`llvm-nm --defined-only -S`, `base` vs `k=5` `cc=80`)
+
+| bucket | `literate-seal` (`+113,920 B` / `+2.60%`) | `literate-mls` (`+95,896 B` / `+2.64%`) |
+|---|---:|---:|
+| Duplicate copies (surviving `cut_copies`) | `+10,642 B` (`61` syms, `9.3%`) | `+47,775 B` (`262` syms, `49.8%`) |
+| Extra unique symbols | `+107,476 B` (`141` syms) | `+159,561 B` (`208` syms) |
+| Removed unique symbols | `−68,015 B` (`59` syms) | `−130,272 B` (`87` syms) |
+| Net unique churn | `+39,461 B` (`34.6%`) | `+29,289 B` (`30.5%`) |
+| Shared symbols resized | `+27,003 B` (`385` syms, `23.7%`) | `−33,302 B` (`723` syms, `−34.7%`) |
+| Alignment / padding / merge residual | `+36,814 B` (`32.3%`) | `+52,134 B` (`54.4%`) |
+
+*(Control `k=5 cc=0`: `seal` symbol bytes `−139,203 B`, `dup_copies` `7` syms /
+`+1,332 B`; `mls` symbol bytes `−96,187 B`, `dup_copies` `3` syms / `+658 B`.)*
