@@ -238,6 +238,69 @@ pub(crate) fn param_idx(func: &Function, h: Block, v: Value) -> Option<usize> {
     None
 }
 
+/// Match `(p + base) + d` or `base + (p + d)` where `base` is
+/// loop-invariant (dominates every entry edge of `h`). Used when `cparm`
+/// dropped a stepped pointer param in favor of its 0-based counter.
+fn affine_with_inv(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    h: Block,
+    body: &FxHashSet<Block>,
+    a: Value,
+) -> Option<(usize, i64, Value)> {
+    let is_inv = |v: Value| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        if let Some(bi) = func.dfg.value_def(v).inst() {
+            let Some(bb) = func.layout.inst_block(bi) else {
+                return false;
+            };
+            if body.contains(&bb) {
+                return false;
+            }
+            cfg.pred_iter(h)
+                .filter(|p| !body.contains(&p.block))
+                .all(|p| dt.try_dominates(bi, p.inst, &func.layout))
+        } else {
+            matches!(
+                func.dfg.value_def(v),
+                cranelift_codegen::ir::ValueDef::Param(bb, _)
+                    if bb != h && dt.try_dominates(bb, h, &func.layout)
+            )
+        }
+    };
+    let av = func.dfg.resolve_aliases(a);
+    let ai = func.dfg.value_def(av).inst()?;
+    let InstructionData::Binary { opcode: Opcode::Iadd, args: [l, r] } = func.dfg.insts[ai] else {
+        return None;
+    };
+    let try_pair = |x: Value, y: Value| -> Option<(usize, i64, Value)> {
+        let xv = func.dfg.resolve_aliases(x);
+        let yv = func.dfg.resolve_aliases(y);
+        if let Some(k) = iconst(func, yv)
+            && let Some(xi) = func.dfg.value_def(xv).inst()
+            && let InstructionData::Binary { opcode: Opcode::Iadd, args: [xl, xr] } =
+                func.dfg.insts[xi]
+        {
+            for (pa, bv) in [(xl, xr), (xr, xl)] {
+                let bv = func.dfg.resolve_aliases(bv);
+                if is_inv(bv)
+                    && let Some((pidx, d0)) = resolve_affine(func, cfg, h, body, pa, 16)
+                {
+                    return Some((pidx, d0.wrapping_add(k), bv));
+                }
+            }
+        }
+        if is_inv(yv)
+            && let Some((pidx, d0)) = resolve_affine(func, cfg, h, body, xv, 16)
+        {
+            return Some((pidx, d0, yv));
+        }
+        None
+    };
+    try_pair(l, r).or_else(|| try_pair(r, l))
+}
+
 /// `v` as `param[h][i] + d` (d = 0 for a bare param).
 fn affine_param(func: &Function, h: Block, v: Value) -> Option<(usize, i64)> {
     let v = func.dfg.resolve_aliases(v);
@@ -277,6 +340,11 @@ pub(crate) struct Cnt {
     /// `a_{K-2} < bound` check is the same — a monotone counter that
     /// hasn't reached `bound` can't equal it.
     pub(crate) eq: bool,
+    /// Optional loop-invariant base added to `p + d` in `eq` tests
+    /// (`(p + base + d) != bound`, `PLIRON_PUNROLL_BASEINV=1`). When
+    /// `cparm` drops a stepped pointer in favor of its 0-based counter,
+    /// the latch compare arrives in this form.
+    pub(crate) base: Option<Value>,
 }
 
 /// `size -= size/2` until `size <= 1`, entry size a constant in 2..=64.
@@ -1322,7 +1390,7 @@ fn guard_cap(
     k: i64,
     trip: Option<u64>,
 ) -> Result<i64, u64> {
-    if trip.is_some() {
+    if trip.is_some() || cnt.base.is_some() {
         return Ok(k);
     }
     let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx);
@@ -1647,7 +1715,7 @@ fn exact_max_trips(
     iv0: Value,
     cnt: &Cnt,
 ) -> Option<u64> {
-    if cnt.d != 0 && cnt.d != cnt.step {
+    if cnt.base.is_some() || (cnt.d != 0 && cnt.d != cnt.step) {
         return None;
     }
     let m = crate::loopidiom::trip_max_exact(
@@ -2051,8 +2119,15 @@ fn find_count(
             IntCC::NotEqual => (false, false, true),
             _ => continue,
         };
-        let Some((pidx, d)) = affine_param(func, h, a) else {
-            continue;
+        let (pidx, d, base) = match affine_param(func, h, a) {
+            Some((pidx, d)) => (pidx, d, None),
+            None if eq && pliron_cfg::env_is("PLIRON_PUNROLL_BASEINV", "1") => {
+                let Some((pidx, d, bv)) = affine_with_inv(func, cfg, dt, h, body, a) else {
+                    continue;
+                };
+                (pidx, d, Some(bv))
+            }
+            None => continue,
         };
         let pty = func.dfg.value_type(hparams[pidx]);
         if !pty.is_int() || pty.bits() < 16 || pty.bits() > 64 {
@@ -2123,6 +2198,7 @@ fn find_count(
             le,
             signed,
             eq,
+            base,
         });
     }
     None
@@ -2481,11 +2557,15 @@ fn emit_trip_guard(
         Some(q) => huparams[q],
         None => cnt.bound,
     };
+    let a0 = match cnt.base {
+        Some(b) => pos.ins().iadd(huparams[cnt.pidx], b),
+        None => huparams[cnt.pidx],
+    };
     let a0 = if cnt.d == 0 {
-        huparams[cnt.pidx]
+        a0
     } else {
         let dc = pos.ins().iconst(ity, cnt.d);
-        pos.ins().iadd(huparams[cnt.pidx], dc)
+        pos.ins().iadd(a0, dc)
     };
     // Exit-on-eq latches reduce to the strict unsigned test: a monotone
     // counter below the bound can't equal it.
@@ -2759,6 +2839,9 @@ fn run_loop(
     let mut k = k;
     if !rotated && mid_exits.is_empty() && trip.is_none() && !counted_on() {
         let known = (|| {
+            if cnt.base.is_some() {
+                return None;
+            }
             let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx)?;
             let (a, b) = (iconst(func, iv0)?, iconst(func, cnt.bound)?);
             (cnt.step > 0).then(|| b.wrapping_sub(a).wrapping_sub(cnt.d) / cnt.step)
@@ -3594,7 +3677,14 @@ pub(crate) fn latch_count(
             IntCC::NotEqual => (false, false, true),
             _ => return None,
         };
-        let (pidx, d) = resolve_affine(func, cfg, h, body, a, 16)?;
+        let (pidx, d, base) = match resolve_affine(func, cfg, h, body, a, 16) {
+            Some((pidx, d)) => (pidx, d, None),
+            None if eq && pliron_cfg::env_is("PLIRON_PUNROLL_BASEINV", "1") => {
+                let (pidx, d, bv) = affine_with_inv(func, cfg, dt, h, body, a)?;
+                (pidx, d, Some(bv))
+            }
+            None => return None,
+        };
         let pty = func.dfg.value_type(hparams[pidx]);
         if !pty.is_int() || pty.bits() < 16 || pty.bits() > 64 {
             return None;
@@ -3672,6 +3762,7 @@ pub(crate) fn latch_count(
             le,
             signed,
             eq,
+            base,
         })
     };
     try_one(x, y, cond).or_else(|| try_one(y, x, cond.swap_args()))
@@ -3851,7 +3942,8 @@ fn run_region(
                     && u.bound == c.bound
                     && u.le == c.le
                     && u.signed == c.signed
-                    && u.eq == c.eq => {}
+                    && u.eq == c.eq
+                    && u.base == c.base => {}
             Some(_) => bail!("inconsistent counting tests"),
         }
         l.counting = true;
@@ -4207,6 +4299,9 @@ fn peel_trip_cap(
         }
     }
     let cnt = cnt?;
+    if cnt.base.is_some() {
+        return None;
+    }
     let iv0 = crate::loopidiom::entry_arg(func, cfg, dt, h, cnt.pidx)?;
     // Floor on trips: `bound`'s lower range minus the counter's upper
     // one (`p + d` starts at `iv0 + d`), `step` at a time. Unsigned
@@ -8577,6 +8672,54 @@ mod tests {
             None,
             "an exact 15-trip worst case must not peel eight copies ahead of the residual"
         );
+    }
+
+    /// `contains_rng` shape after `cparm` drops the stepped pointer param:
+    /// `p = off + base`, `next = p + 4`, `icmp eq next, end`. `affine_with_inv`
+    /// recovers `(pidx, 4, base)` while refusing a loop-variant base.
+    #[test]
+    fn affine_with_inv_matches_cparm_ptr_latch() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let e = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let x = func.dfg.make_block();
+        for b in [e, h, x] {
+            func.layout.append_block(b);
+        }
+        let base = func.dfg.append_block_param(e, types::I32);
+        let end = func.dfg.append_block_param(e, types::I32);
+        let acc = func.dfg.append_block_param(h, types::I32);
+        let off = func.dfg.append_block_param(h, types::I32);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(e);
+        let c0 = cur.ins().iconst(types::I32, 0);
+        cur.ins().jump(h, &[BlockArg::Value(c0), BlockArg::Value(c0)]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(h);
+        let c4 = cur.ins().iconst(types::I32, 4);
+        let ptr = cur.ins().iadd(off, base);
+        let next = cur.ins().iadd(ptr, c4);
+        let var_next = cur.ins().iadd(off, acc);
+        let var_cmp = cur.ins().iadd(var_next, c4);
+        let done = cur.ins().icmp(IntCC::Equal, next, end);
+        let off2 = cur.ins().iadd(off, c4);
+        let acc2 = cur.ins().iadd(acc, c4);
+        cur.ins().brif(
+            done,
+            x,
+            &[BlockArg::Value(acc2)],
+            h,
+            &[BlockArg::Value(acc2), BlockArg::Value(off2)],
+        );
+        FuncCursor::new(&mut func).at_bottom(x).ins().return_(&[acc2]);
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dt = DominatorTree::with_function(&func, &cfg);
+        let body: FxHashSet<Block> = [h].into_iter().collect();
+        assert_eq!(affine_with_inv(&func, &cfg, &dt, h, &body, next), Some((1, 4, base)));
+        assert_eq!(affine_with_inv(&func, &cfg, &dt, h, &body, ptr), Some((1, 0, base)));
+        // A loop-variant base (`acc`) must be rejected.
+        assert_eq!(affine_with_inv(&func, &cfg, &dt, h, &body, var_cmp), None);
     }
 
 }
