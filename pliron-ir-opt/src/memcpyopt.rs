@@ -98,6 +98,70 @@ fn op_dominates(
 /// could observe the difference. Same-block position is settled by op
 /// order, cross-block by the domtree (`m` being strictly dominated by
 /// `prod`, a third block is "before prod" only if it dominates `prod`'s).
+/// Whether `PLIRON_MEMCPYOPT_PATHWIN` may treat sibling blocks outside
+/// `prod..m` paths as clear of touches for this window. Under
+/// `PLIRON_MEMCPYOPT_PW_LOOP=1`, partial non-`sret` forwards inside loops
+/// stay conservative (forwarding cold error-path partial writes into a
+/// hot loop body forces `sroa` to preserve unwritten bytes as loop-carried
+/// phis — `lz4_flex`'s `decompress` grew 2 -> 15 header params).
+fn pathwin_ok_for(
+    ctx: &Context,
+    st: &State,
+    dom: &mut Option<Dom>,
+    loops: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>,
+    f: Ptr<Operation>,
+    sret_args: &[Value],
+    dbase: Value,
+    full_range: bool,
+    ops: &[Ptr<Operation>],
+) -> bool {
+    pathwin_ok_for_with(
+        ctx,
+        st,
+        dom,
+        loops,
+        f,
+        sret_args,
+        dbase,
+        full_range,
+        ops,
+        pliron_cfg::env_is("PLIRON_MEMCPYOPT_PW_LOOP", "1"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pathwin_ok_for_with(
+    ctx: &Context,
+    st: &State,
+    dom: &mut Option<Dom>,
+    loops: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>,
+    f: Ptr<Operation>,
+    sret_args: &[Value],
+    dbase: Value,
+    full_range: bool,
+    ops: &[Ptr<Operation>],
+    pw_loop: bool,
+) -> bool {
+    if !pw_loop {
+        return true;
+    }
+    if sret_args.contains(&dbase) || full_range {
+        return true;
+    }
+    if loops.is_none() {
+        let Some(d) = dom_of(ctx, st, dom, f) else {
+            return true;
+        };
+        *loops = Some(d.loop_depths(ctx, st));
+    }
+    let depths = loops.as_ref().unwrap();
+    ops.iter().all(|o| {
+        o.deref(ctx)
+            .get_parent_block()
+            .is_none_or(|b| depths.get(&b).copied().unwrap_or(0) == 0)
+    })
+}
+
 fn any_between(
     ctx: &Context,
     st: &State,
@@ -106,8 +170,9 @@ fn any_between(
     m: Ptr<Operation>,
     prod: Ptr<Operation>,
     set: &FxHashSet<Ptr<Operation>>,
+    pathwin_ok: bool,
 ) -> bool {
-    let pathwin = pliron_cfg::env_is("PLIRON_MEMCPYOPT_PATHWIN", "1");
+    let pathwin = pathwin_ok && pliron_cfg::env_is("PLIRON_MEMCPYOPT_PATHWIN", "1");
     any_between_with(ctx, st, dom, f, m, prod, set, pathwin)
 }
 
@@ -762,7 +827,7 @@ fn try_forward(
     sret_args: &[Value],
     m: Ptr<Operation>,
 ) -> bool {
-    try_forward_sret(ctx, st, f, dom, pin, sret_args, 0, 1, m)
+    try_forward_sret(ctx, st, f, dom, pin, &mut None, sret_args, 0, 1, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -772,6 +837,7 @@ fn try_forward_sret(
     f: Ptr<Operation>,
     dom: &mut Option<Dom>,
     pin: &mut Option<IncMap>,
+    loops: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>,
     sret_args: &[Value],
     sret_size: u64,
     sret_align: u64,
@@ -1242,7 +1308,18 @@ fn try_forward_sret(
             let mut set: FxHashSet<Ptr<Operation>> = t.keys().copied().collect();
             set.remove(&m);
             set.remove(&w);
-            if any_between(ctx, st, dom, f, m, w, &set) {
+            let pw_ok = pathwin_ok_for(
+                ctx,
+                st,
+                dom,
+                loops,
+                f,
+                sret_args,
+                dbase,
+                lo == 0 && hi == n,
+                &[w, m],
+            );
+            if any_between(ctx, st, dom, f, m, w, &set, pw_ok) {
                 why!("dst touched in writer-to-copy window");
             }
             // The window above is the first visit only. A copy in a loop
@@ -1356,7 +1433,20 @@ fn try_forward_sret(
         for &(w, _, _) in &writers {
             set.remove(&w);
         }
-        if any_between(ctx, st, dom, f, r, m, &set) {
+        let pw_ops: Vec<Ptr<Operation>> =
+            std::iter::once(m).chain(writers.iter().map(|&(w, _, _)| w)).collect();
+        let pw_ok = pathwin_ok_for(
+            ctx,
+            st,
+            dom,
+            loops,
+            f,
+            sret_args,
+            dbase,
+            writers.iter().all(|&(_, a, b)| a == 0 && b == n),
+            &pw_ops,
+        );
+        if any_between(ctx, st, dom, f, r, m, &set, pw_ok) {
             why!("dst touched between copy and post-copy read");
         }
         // The window above is the first visit only: it calls everything
@@ -2893,6 +2983,7 @@ pub fn run(ctx: &mut Context, st: &mut State) {
         let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).collect_vec(ctx);
         let mut dom = None;
         let mut pin = None;
+        let mut loops = None;
         for b in blocks {
             let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
             for op in ops {
@@ -2910,6 +3001,7 @@ pub fn run(ctx: &mut Context, st: &mut State) {
                     f,
                     &mut dom,
                     &mut pin,
+                    &mut loops,
                     &sret_args,
                     sret_size,
                     sret_align,
@@ -3748,7 +3840,7 @@ mod tests {
             }
             let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head().unwrap();
             let p = entry.deref(ctx).get_argument(ctx, 0);
-            try_forward_sret(ctx, st, f, &mut None, &mut None, &[p], sret_size, sret_align, m)
+            try_forward_sret(ctx, st, f, &mut None, &mut None, &mut None, &[p], sret_size, sret_align, m)
         };
         // Aligned + in-bounds (e.g. enum payload at sret + 8): forwarded even across may-unwind call.
         assert!(run_case(8, 16, 8, 8));
@@ -6937,5 +7029,60 @@ mod memset_fwd_tests {
         let (mut ctx, mut st, fop, _, b1, _) = parse_xblk(false, false, true);
         assert_eq!(memset_fwd_fn_inner(&mut ctx, &mut st, fop, true), (0, 0, 0));
         assert_eq!(count_intr(&ctx, &st, b1, "llvm.memcpy").len(), 1);
+    }
+
+    #[test]
+    fn pw_loop_gates_partial_non_sret_in_loop() {
+        use crate::inline::{blocks, ops};
+        let input = r#"
+        builtin.module @m {
+        ^b():
+          llvm.func @f: llvm.func <llvm.void (llvm.ptr, llvm.ptr, builtin.integer i1) variadic = false> [] {
+          ^entry(sret_p: llvm.ptr, local_p: llvm.ptr, c: builtin.integer i1):
+            llvm.br ^hdr()
+          ^hdr():
+            llvm.cond_br if c ^body() else ^exit()
+          ^body():
+            llvm.br ^hdr()
+          ^exit():
+            llvm.return
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let st = State::default();
+        let (f, _) = {
+            let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).unwrap();
+            let mop = Operation::get_op::<ModuleOp>(op, ctx).unwrap();
+            let f = blocks(ctx, mop.get_operation())
+                .into_iter()
+                .flat_map(|b| ops(ctx, b))
+                .find(|&o| Operation::is_op::<FuncOp>(o, ctx))
+                .unwrap();
+            (f, ())
+        };
+        let bs = blocks(ctx, f);
+        let entry = bs[0];
+        let sret_p = entry.deref(ctx).get_argument(ctx, 0);
+        let local_p = entry.deref(ctx).get_argument(ctx, 1);
+        let entry_op = ops(ctx, entry)[0];
+        let body_op = ops(ctx, bs[2])[0];
+        let mut dom = None;
+        let mut loops = None;
+
+        // Knob off: always allowed.
+        assert!(pathwin_ok_for_with(ctx, &st, &mut dom, &mut loops, f, &[sret_p], local_p, false, &[body_op], false));
+        // Partial non-sret inside loop: refused when pw_loop is on.
+        assert!(!pathwin_ok_for_with(ctx, &st, &mut dom, &mut loops, f, &[sret_p], local_p, false, &[body_op], true));
+        // Cache populated once.
+        assert!(loops.is_some());
+        // Partial sret inside loop: allowed.
+        assert!(pathwin_ok_for_with(ctx, &st, &mut dom, &mut loops, f, &[sret_p], sret_p, false, &[body_op], true));
+        // Full-range non-sret inside loop: allowed.
+        assert!(pathwin_ok_for_with(ctx, &st, &mut dom, &mut loops, f, &[sret_p], local_p, true, &[body_op], true));
+        // Partial non-sret outside loop: allowed.
+        assert!(pathwin_ok_for_with(ctx, &st, &mut dom, &mut loops, f, &[sret_p], local_p, false, &[entry_op], true));
+        // Writer outside loop + copy inside loop: refused.
+        assert!(!pathwin_ok_for_with(ctx, &st, &mut dom, &mut loops, f, &[sret_p], local_p, false, &[entry_op, body_op], true));
     }
 }

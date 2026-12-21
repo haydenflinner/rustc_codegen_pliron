@@ -531,8 +531,60 @@ pub fn run_with(func: &mut Function, target: &Target, la: &LoopAnalysis) -> usiz
     k
 }
 
-/// Constant `band`/`bor`/`bxor` on bits nobody demands.
+/// Bits of `v` provably 0 (bounded recursion — never a fixpoint).
+fn known_zero(func: &Function, v: Value, depth: u8) -> u64 {
+    let v = func.dfg.resolve_aliases(v);
+    let ty = func.dfg.value_type(v);
+    if !tracked(ty) {
+        return 0;
+    }
+    let w = ty.bits();
+    let tm = tymask(ty);
+    let Some(i) = func.dfg.value_def(v).inst() else { return 0 };
+    match func.dfg.insts[i] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => !(imm.bits() as u64) & tm,
+        InstructionData::Unary { opcode: Opcode::Uextend, arg } => {
+            let src_m = tymask(func.dfg.value_type(func.dfg.resolve_aliases(arg)));
+            let kz = if depth > 0 { known_zero(func, arg, depth - 1) } else { 0 };
+            (kz | !src_m) & tm
+        }
+        InstructionData::Unary { opcode: Opcode::Ireduce, arg } if depth > 0 => {
+            known_zero(func, arg, depth - 1) & tm
+        }
+        InstructionData::Binary { opcode: Opcode::Ushr, args: [x, s] } if depth > 0 => {
+            let Some(k) = iconst(func, s).filter(|&k| k < w as u64) else { return 0 };
+            let k = k as u32;
+            let top = if k == 0 { 0 } else { !(tm >> k) & tm };
+            ((known_zero(func, x, depth - 1) >> k) | top) & tm
+        }
+        InstructionData::Binary { opcode: Opcode::Ishl, args: [x, s] } if depth > 0 => {
+            let Some(k) = iconst(func, s).filter(|&k| k < w as u64) else { return 0 };
+            let k = k as u32;
+            let low = if k == 0 { 0 } else { (1u64 << k) - 1 };
+            ((known_zero(func, x, depth - 1) << k) | low) & tm
+        }
+        InstructionData::Binary { opcode: Opcode::Band, args: [a, b] } if depth > 0 => {
+            (known_zero(func, a, depth - 1) | known_zero(func, b, depth - 1)) & tm
+        }
+        InstructionData::Binary { opcode: Opcode::Bor | Opcode::Bxor, args: [a, b] } if depth > 0 => {
+            known_zero(func, a, depth - 1) & known_zero(func, b, depth - 1) & tm
+        }
+        InstructionData::Ternary { opcode: Opcode::Select, args: [_, a, b] } if depth > 0 => {
+            known_zero(func, a, depth - 1) & known_zero(func, b, depth - 1) & tm
+        }
+        _ => 0,
+    }
+}
+
+/// Constant `band`/`bor`/`bxor` on bits nobody demands, plus (when
+/// `PLIRON_DEMANDED_BOR=1`) `bor`/`bxor` whose non-constant operand has
+/// zero in every demanded bit and `ushr(ishl(y, k), k)` when `y`'s top
+/// `k` bits are provably zero (sum_postcard's `(id << 32) | len` repack).
 fn drop_masks(func: &mut Function, dm: &Demanded) -> usize {
+    drop_masks_with(func, dm, pliron_cfg::env_is("PLIRON_DEMANDED_BOR", "1"))
+}
+
+fn drop_masks_with(func: &mut Function, dm: &Demanded, bor_opt: bool) -> usize {
     let mut drops: Vec<(Inst, Value, Value)> = Vec::new();
     // `uextend`/`sextend` of `ireduce y` whose extended bits nobody reads,
     // `y` wider than the result: `ireduce y` to the result type.
@@ -556,6 +608,41 @@ fn drop_masks(func: &mut Function, dm: &Demanded) -> usize {
                 }
                 continue;
             }
+            if bor_opt
+                && let InstructionData::Binary { opcode: Opcode::Ushr, args: [x, s] } = func.dfg.insts[i]
+            {
+                let r = func.dfg.first_result(i);
+                let ty = func.dfg.value_type(r);
+                let w = ty.bits();
+                let tm = tymask(ty);
+                if tracked(ty)
+                    && let Some(k) = iconst(func, s).filter(|&k| k > 0 && k < w as u64)
+                {
+                    let k = k as u32;
+                    let top = !(tm >> k) & tm;
+                    let shifted_in = ((tm >> k) << k) & tm;
+                    let mut src = func.dfg.resolve_aliases(x);
+                    // Look through a single `bor` whose other arm is zero in
+                    // the bits `ushr` shifts in (`[k..w)`).
+                    if let Some(InstructionData::Binary { opcode: Opcode::Bor, args: [a, b] }) =
+                        func.dfg.value_def(src).inst().map(|d| func.dfg.insts[d])
+                    {
+                        if shifted_in & !known_zero(func, a, 4) == 0 {
+                            src = func.dfg.resolve_aliases(b);
+                        } else if shifted_in & !known_zero(func, b, 4) == 0 {
+                            src = func.dfg.resolve_aliases(a);
+                        }
+                    }
+                    if let Some(InstructionData::Binary { opcode: Opcode::Ishl, args: [y, s2] }) =
+                        func.dfg.value_def(src).inst().map(|d| func.dfg.insts[d])
+                        && iconst(func, s2) == Some(k as u64)
+                        && top & !known_zero(func, y, 4) == 0
+                    {
+                        drops.push((i, r, func.dfg.resolve_aliases(y)));
+                        continue;
+                    }
+                }
+            }
             let InstructionData::Binary { opcode: opcode @ (Opcode::Band | Opcode::Bor | Opcode::Bxor), args: [a, b] } =
                 func.dfg.insts[i]
             else {
@@ -565,12 +652,22 @@ fn drop_masks(func: &mut Function, dm: &Demanded) -> usize {
             if !tracked(func.dfg.value_type(r)) {
                 continue;
             }
+            let d = dm.of(func, r);
+            if bor_opt && matches!(opcode, Opcode::Bor | Opcode::Bxor) {
+                if d & !known_zero(func, a, 4) == 0 {
+                    drops.push((i, r, func.dfg.resolve_aliases(b)));
+                    continue;
+                }
+                if d & !known_zero(func, b, 4) == 0 {
+                    drops.push((i, r, func.dfg.resolve_aliases(a)));
+                    continue;
+                }
+            }
             let (x, c) = match (iconst(func, a), iconst(func, b)) {
                 (_, Some(c)) => (a, c),
                 (Some(c), None) => (b, c),
                 _ => continue,
             };
-            let d = dm.of(func, r);
             let tm = tymask(func.dfg.value_type(r));
             let c = c & tm;
             let useless = match opcode {
@@ -1523,4 +1620,115 @@ fn single_use_fuses(func: &Function, r: Value) -> bool {
         cur = func.layout.next_inst(u);
     }
     false
+}
+
+#[cfg(test)]
+mod bor_tests {
+    use super::*;
+    use crate::diffcheck::{Config, Facts, check};
+
+    fn run_bor(src: &str) -> (Function, usize) {
+        let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut after = before.clone();
+        let dm = analyze(&after).unwrap();
+        let n = drop_masks_with(&mut after, &dm, true);
+        cranelift_codegen::verifier::verify_function(
+            &after,
+            &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+        )
+        .unwrap_or_else(|e| panic!("verifier: {e}\n{after}"));
+        let s = check(&before, &after, &Facts::default(), &Config { trials: 256, ..Config::default() })
+            .unwrap_or_else(|m| panic!("bor_opt changed behavior: {m:?}\n{after}"));
+        assert!(s.compared > 0);
+        (after, n)
+    }
+
+    fn count_op(f: &Function, op: Opcode) -> usize {
+        f.layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .filter(|&i| f.dfg.insts[i].opcode() == op)
+            .count()
+    }
+
+    /// Exact `sum_postcard` shape: `ushr(bor(ushr(x, 32), ishl(uextend(y), 32)), 32)` -> `uextend(y)`.
+    #[test]
+    fn ushr_bor_ishl_collapses_sum_postcard() {
+        let (f, n) = run_bor(
+            "function %f(i64, i16, i64) -> i64 {
+block0(v0: i64, v1: i16, v2: i64):
+    v3 = iconst.i64 32
+    v4 = ushr.i64 v0, v3
+    v5 = uextend.i64 v1
+    v6 = ishl.i64 v5, v3
+    v7 = bor.i64 v4, v6
+    v8 = ushr.i64 v7, v3
+    v9 = iadd.i64 v8, v2
+    return v9
+}",
+        );
+        assert!(n >= 1, "{f}");
+        assert_eq!(count_op(&f, Opcode::Bor), 0, "{f}");
+        assert_eq!(count_op(&f, Opcode::Ushr), 1, "{f}");
+    }
+
+    /// `i32` with `k = 8` tests `shifted_in != top`: bits `[8..32)` of the
+    /// dropped `bor` arm must be zero (`uextend.i32 i8`), and bits `[24..32)`
+    /// of `y` must be zero (`uextend.i32 i16`).
+    #[test]
+    fn ushr_bor_ishl_i32_k8() {
+        let (f, n) = run_bor(
+            "function %f(i8, i16) -> i32 {
+block0(v0: i8, v1: i16):
+    v2 = iconst.i32 8
+    v3 = uextend.i32 v0
+    v4 = uextend.i32 v1
+    v5 = ishl.i32 v4, v2
+    v6 = bor.i32 v3, v5
+    v7 = ushr.i32 v6, v2
+    return v7
+}",
+        );
+        assert!(n >= 1, "{f}");
+        assert_eq!(count_op(&f, Opcode::Ushr), 0, "{f}");
+    }
+
+    /// Negative: when `a` has nonzero bits in `[8..32)` (`uextend.i32 i16`),
+    /// `ushr(bor(a, ishl(y, 8)), 8)` must NOT drop `a`.
+    #[test]
+    fn ushr_bor_ishl_i32_k8_preserves_overlapping_arm() {
+        let (f, n) = run_bor(
+            "function %f(i16, i16) -> i32 {
+block0(v0: i16, v1: i16):
+    v2 = iconst.i32 8
+    v3 = uextend.i32 v0
+    v4 = uextend.i32 v1
+    v5 = ishl.i32 v4, v2
+    v6 = bor.i32 v3, v5
+    v7 = ushr.i32 v6, v2
+    return v7
+}",
+        );
+        assert_eq!(n, 0, "{f}");
+        assert_eq!(count_op(&f, Opcode::Bor), 1, "{f}");
+        assert_eq!(count_op(&f, Opcode::Ushr), 1, "{f}");
+    }
+
+    /// Negative: when `y`'s top `k` bits are not known zero, `ushr(ishl(y, k), k)`
+    /// cannot become `y` because `iadd` reads the upper bits.
+    #[test]
+    fn ushr_ishl_keeps_mask_when_top_unknown() {
+        let (f, n) = run_bor(
+            "function %f(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 32
+    v3 = ishl.i64 v0, v2
+    v4 = ushr.i64 v3, v2
+    v5 = iadd.i64 v4, v1
+    return v5
+}",
+        );
+        assert_eq!(n, 0, "{f}");
+        assert_eq!(count_op(&f, Opcode::Ushr), 1, "{f}");
+    }
 }
