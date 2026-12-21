@@ -1037,7 +1037,11 @@ fn subint_fits(
         })
 }
 
-fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str> {
+fn slices(
+    ctx: &mut Context,
+    acc: &[Access],
+    st_size: Option<(&State, u64)>,
+) -> Result<Vec<Slice>, &'static str> {
     let subint = crate::pass_enabled("PLIRON_SROA_SUBINT");
     let subint_npot = subint && crate::env_is("PLIRON_SROA_SUBINT_NPOT", "1");
     let wide = crate::pass_enabled("PLIRON_SROA_GAPWIDE");
@@ -1151,10 +1155,31 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
     if has_copy
         && !gaps.is_empty()
         && crate::env_is("PLIRON_SROA_NO_PINCOPY_GAP", "1")
-        && !crate::env_is("PLIRON_SROA_SRETNOSYNC", "1")
-        && gaps.iter().any(|&(off, k)| {
-            pins.iter().any(|&(lo, hi)| lo < off + k && off < hi)
-        })
+        && {
+            let sret_nosync = crate::env_is("PLIRON_SROA_SRETNOSYNC", "1");
+            let gap_pin = |lo: u64, hi: u64| gaps.iter().any(|&(off, k)| lo < off + k && off < hi);
+            acc.iter().any(|a| {
+                let n = match a.kind {
+                    Kind::Pin { n, idx } if n > 0 => {
+                        if sret_nosync
+                            && let Some((st, alloca_size)) = st_size
+                            && a.off == 0
+                            && n >= alloca_size
+                            && sret_arg(ctx, st, a.op, idx)
+                        {
+                            return false;
+                        }
+                        n
+                    }
+                    Kind::Copy { n, .. } | Kind::Set { n, .. } if a.flow => n,
+                    Kind::Load | Kind::Store if a.flow => {
+                        access_ty(ctx, a).map(|t| size_align(ctx, t).0).unwrap_or(0)
+                    }
+                    _ => return false,
+                };
+                n > 0 && gap_pin(a.off, a.off + n)
+            })
+        }
     {
         return Err("pinned copy gap");
     }
@@ -1364,7 +1389,7 @@ fn split(
         st.promoted.insert(a, t);
         return true;
     }
-    let sl = match slices(ctx, &acc) {
+    let sl = match slices(ctx, &acc, Some((st, size))) {
         Ok(sl) => sl,
         Err(e) => return refuse(st, a, e),
     };
@@ -3030,7 +3055,7 @@ fn why2(ctx: &mut Context, st: &State, a: Value) -> String {
     if acc.is_empty() {
         return "no accesses".into();
     }
-    match slices(ctx, &acc) {
+    match slices(ctx, &acc, Some((st, size))) {
         Err(e) => e.into(),
         Ok(_) => "splittable (round limit?)".into(),
     }
