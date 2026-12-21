@@ -540,6 +540,29 @@ struct CInfo {
 /// profile callees a devirt/fold multiplier could rescue (as the old `dv` map
 /// did); the model profiles every plausibly inlinable body.
 // r[impl iropt.inline.scope]
+/// `PLIRON_INLINE_NOSCAFFOLD` (default `0`): exclude zero-cost scaffolding
+/// ops from `callee_info`'s op counts (`n` and `nwarm_ops`).
+/// - `1`: `llvm.br` (`BrOp`), `llvm.alloca` (`AllocaOp`), `llvm.lifetime.*`
+/// - `2`: `llvm.alloca`, `llvm.lifetime.*`
+/// - `3`: `llvm.lifetime.*`
+/// - `4`: `llvm.br`
+fn is_scaffold(ctx: &Context, op: Ptr<Operation>, intr: Option<&str>, mode: u8) -> bool {
+    match mode {
+        1 => {
+            intr.is_some_and(|s| s.starts_with("llvm.lifetime."))
+                || Operation::is_op::<BrOp>(op, ctx)
+                || Operation::is_op::<AllocaOp>(op, ctx)
+        }
+        2 => {
+            intr.is_some_and(|s| s.starts_with("llvm.lifetime."))
+                || Operation::is_op::<AllocaOp>(op, ctx)
+        }
+        3 => intr.is_some_and(|s| s.starts_with("llvm.lifetime.")),
+        4 => Operation::is_op::<BrOp>(op, ctx),
+        _ => false,
+    }
+}
+
 fn callee_info(
     ctx: &Context,
     st: &State,
@@ -549,6 +572,7 @@ fn callee_info(
     bonus: usize,
     fold: usize,
     count_fp: bool,
+    no_scaffold: u8,
 ) -> Option<CInfo> {
     let f = &st.funcs[sym];
     if f.no_inline || f.linkage == Linkage::Preemptible || !has_body(ctx, f.op) {
@@ -570,7 +594,9 @@ fn callee_info(
             // An `assume` marker emits no code: the body costs what it
             // would without it. (Its compare is counted either way: the
             // frontend emits it with or without the marker.)
-            if intr.is_some_and(|s| s == "llvm.assume") {
+            if intr.is_some_and(|s| s == "llvm.assume")
+                || (no_scaffold != 0 && is_scaffold(ctx, op, intr.map(String::as_str), no_scaffold))
+            {
                 continue;
             }
             n += 1;
@@ -2333,6 +2359,9 @@ pub fn run(
     let hot_cap_min: usize = crate::env_get("PLIRON_INLINE_HOTCAP_MIN").and_then(|s| s.parse().ok()).unwrap_or(0);
     let glue_warm = crate::env_is("PLIRON_INLINE_GLUEWARM", "1");
     let warm_callw: u8 = crate::env_get("PLIRON_INLINE_WARMCALLW").and_then(|v| v.parse().ok()).unwrap_or(0);
+    // `PLIRON_INLINE_NOSCAFFOLD` (default 0, opt-in): exclude zero-cost
+    // scaffolding (`br`, `alloca`, `llvm.lifetime.*`) from `callee_info` op counts.
+    let no_scaffold: u8 = crate::env_get("PLIRON_INLINE_NOSCAFFOLD").and_then(|v| v.parse().ok()).unwrap_or(0);
     // `PLIRON_INLINE_FREEMAX=<n>` (opt-in): a single-site callee over n ops
     // gets no "free" threshold. memchr's 809-op search closure, inlined
     // into its one site in `search_slice_with_raw`, made pulldown's
@@ -2699,7 +2728,17 @@ pub fn run(
     let mut infos: FxHashMap<String, Option<CInfo>> = FxHashMap::default();
     macro_rules! add_info {
         ($sym:expr) => {{
-            let info = callee_info(ctx, st, $sym, model, limit, bonus, fold, leancost_fp > 0);
+            let info = callee_info(
+                ctx,
+                st,
+                $sym,
+                model,
+                limit,
+                bonus,
+                fold,
+                leancost_fp > 0,
+                no_scaffold,
+            );
             if switchshape && let Some(ci) = info.as_ref() {
                 record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
             }
@@ -2885,7 +2924,17 @@ pub fn run(
                     }
                     if !infos.contains_key(cs) {
                         let ti = std::time::Instant::now();
-                        let info = callee_info(ctx, st, cs, model, limit, bonus, fold, leancost_fp > 0);
+                        let info = callee_info(
+                            ctx,
+                            st,
+                            cs,
+                            model,
+                            limit,
+                            bonus,
+                            fold,
+                            leancost_fp > 0,
+                            no_scaffold,
+                        );
                         if switchshape && let Some(ci) = info.as_ref() {
                             record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
                         }
@@ -4371,7 +4420,7 @@ fn left_stats(
                     "target_feature"
                 } else if let Some(ci) = infos
                     .entry(cs.clone())
-                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false))
+                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false, 0))
                     .as_ref()
                 {
                     if ci.eh && st.invokes.contains(op) {
@@ -6416,5 +6465,92 @@ builtin.module @m {
         assert!(!trampoline_cap(once, 37, true, 3, 320));
         assert!(!trampoline_cap(once, 37, false, 777, 320));
         assert!(!trampoline_cap(neg, 80, true, 774, 320));
+    }
+
+    #[test]
+    fn callee_info_noscaffold_modes() {
+        use super::callee_info;
+        use crate::state::{FuncInfo, State};
+        use cranelift_module::Linkage;
+        use pliron::context::Context;
+        use pliron::irfmt::parsers::spaced;
+        use pliron::linked_list::ContainsLinkedList;
+        use pliron::operation::Operation;
+        use pliron::parsable::parse_from_str;
+        use pliron_llvm::ops::{CallIntrinsicOp, FuncOp};
+
+        let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @f: llvm.func <builtin.integer i32(builtin.integer i32) variadic = false> [] {
+  ^entry(x: builtin.integer i32):
+    k1 = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    p = llvm.alloca [builtin.integer i32 x k1] : llvm.ptr (0);
+    ls = llvm.call_intrinsic @"llvm.lifetime.start" (k1, p) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    llvm.store *p <- x;
+    llvm.br ^exit()
+  ^exit():
+    v = llvm.load p : builtin.integer i32;
+    le = llvm.call_intrinsic @"llvm.lifetime.end" (k1, p) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+    llvm.return v
+  }
+}
+"#;
+        let mut ctx = Context::default();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), &mut ctx, src).unwrap();
+        let fop = super::blocks(&ctx, m)
+            .into_iter()
+            .flat_map(|b| b.deref(&ctx).iter(&ctx))
+            .find(|&o| Operation::is_op::<FuncOp>(o, &ctx))
+            .unwrap();
+        let fty = Operation::get_op::<FuncOp>(fop, &ctx)
+            .unwrap()
+            .get_type(&ctx);
+        let mut st = State::default();
+        for b in super::blocks(&ctx, fop) {
+            for o in b.deref(&ctx).iter(&ctx) {
+                if let Some(ci) = Operation::get_op::<CallIntrinsicOp>(o, &ctx) {
+                    let name = ci
+                        .get_attr_llvm_intrinsic_name(&ctx)
+                        .unwrap()
+                        .as_ref()
+                        .to_string();
+                    st.intrinsics.insert(o, name);
+                }
+            }
+        }
+        st.funcs.insert(
+            "f".to_string(),
+            FuncInfo {
+                op: fop,
+                ty: fty.into(),
+                linkage: Linkage::Local,
+                exts: Default::default(),
+                no_inline: false,
+                always_inline: false,
+                inline_hint: false,
+                cold: false,
+                nounwind: false,
+                odr: false,
+                sret_ty: None,
+                frozen: Vec::new(),
+                noalias: Vec::new(),
+                nonnull: Vec::new(),
+                ret_nonnull: 0,
+                nparams: 1,
+                tail_cc: false,
+                target_features: 0,
+            },
+        );
+        // Ops: k1, alloca, lifetime.start, store, br, load, lifetime.end, return (8 total).
+        let c = |mode| {
+            let ci = callee_info(&ctx, &st, "f", true, 320, 1, 1, false, mode).unwrap();
+            (ci.n, ci.nwarm_ops)
+        };
+        assert_eq!(c(0), (8, 8));
+        assert_eq!(c(1), (4, 4)); // excludes alloca + 2 lifetimes + br
+        assert_eq!(c(2), (5, 5)); // excludes alloca + 2 lifetimes
+        assert_eq!(c(3), (6, 6)); // excludes 2 lifetimes
+        assert_eq!(c(4), (7, 7)); // excludes br
     }
 }
