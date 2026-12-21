@@ -1695,23 +1695,245 @@ pub(crate) fn thread_cpu_ms() -> f64 {
     }
 }
 
+/// Number of backend-internal sub-CGU chunks to split a single-CGU crate into
+/// under `PLIRON_CHUNK=1` (default-off). Returns `None` when disabled or
+/// ineligible (see `docs/history/2026-12-21-chunked-partitioning-design.md`).
+fn chunk_count<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu: &rustc_middle::mono::CodegenUnit<'tcx>,
+    bitcode_needed: bool,
+) -> Option<usize> {
+    if !pliron_cfg::env_is("PLIRON_CHUNK", "1") {
+        return None;
+    }
+    let sess = tcx.sess;
+    if sess.opts.optimize == OptLevel::No
+        || sess.opts.incremental.is_some()
+        || sess.target.is_like_wasm
+        || env_set("PLIRON_HOT")
+        || devirt::enabled()
+        || bitcode_needed
+        || sess.lto() == rustc_session::config::Lto::Fat
+        || sess.opts.debuginfo != rustc_session::config::DebugInfo::None
+        || env_get("PLIRON_OPT_FNS").is_some()
+        || env_get("PLIRON_OPT_BISECT").is_some()
+        || env_get("PLIRON_PGO").is_some()
+        || env_get("PLIRON_PGO_USE").is_some()
+        || cgu.is_code_coverage_dead_code_cgu()
+        || tcx.collect_and_partition_mono_items(()).codegen_units.len() != 1
+        || lto::partial_link_cmd(sess).is_err()
+    {
+        return None;
+    }
+    let nitems = cgu.items().len();
+    let min_items: usize = env_get("PLIRON_CHUNK_MIN_ITEMS")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
+    if nitems < min_items {
+        return None;
+    }
+    let max_k: usize = env_get("PLIRON_CHUNK_MAX")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16)
+        .max(2);
+    let k = env_get("PLIRON_CHUNK_K")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| nitems.div_ceil(2048).clamp(2, max_k))
+        .clamp(2, max_k);
+    Some(k)
+}
+
+/// Finish one chunk synchronously with prefix `xfacts` (`ord = chunk_idx`),
+/// dropping its `Context` right after phase A (`PLIRON_LOWERFREE`).
+fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule {
+    let cfg = cgupool::CrateCfg::new(cx.tcx);
+    let mut ctx = cx.pctx.into_inner();
+    let mut st = cx.st.into_inner();
+    let (ir, lto_ir) = cgupool::finish_pre(&mut ctx, &mut st, cx.module, name, &cfg);
+    let iropt = if cfg.optimize {
+        let _siro = tracing::info_span!(target: "pliron::phase", "iropt").entered();
+        let _pgiro = cx.tcx.sess.prof.generic_activity("pliron_iropt");
+        let t = std::time::Instant::now();
+        if cfg.xfacts {
+            cgupool::iropt_head(
+                &mut ctx,
+                &mut st,
+                &cx.tcx.sess.prof,
+                name,
+                &cfg,
+                cgupool::FactsMode::Publish(ord),
+            );
+            if env_is("PLIRON_IRCOMPACT", "1") {
+                ctx.compact_ir_pools();
+            }
+            cgupool::iropt_tail(
+                &mut ctx,
+                &mut st,
+                &cx.tcx.sess.prof,
+                name,
+                &cfg,
+                Some((ord, false)),
+            );
+        } else {
+            cgupool::iropt_head(
+                &mut ctx,
+                &mut st,
+                &cx.tcx.sess.prof,
+                name,
+                &cfg,
+                cgupool::FactsMode::Skip,
+            );
+            if env_is("PLIRON_IRCOMPACT", "1") {
+                ctx.compact_ir_pools();
+            }
+            cgupool::iropt_tail(&mut ctx, &mut st, &cx.tcx.sess.prof, name, &cfg, None);
+        }
+        t.elapsed()
+    } else {
+        std::time::Duration::ZERO
+    };
+    let host = RustcHost {
+        sess: cx.tcx.sess,
+        prof: Arc::new(RustcProf(cx.tcx.sess.prof.clone())),
+    };
+    let mut ctx_opt = Some(ctx);
+    let fin = cgupool::finish_b(
+        lower::CtxSlot::Own(&mut ctx_opt),
+        &mut st,
+        cx.module,
+        name,
+        &cfg,
+        &host,
+        ir,
+        lto_ir,
+        iropt,
+    );
+    PlironModule {
+        obj: fin.obj,
+        ir: fin.ir,
+        asm: fin.asm,
+        lto_ir: fin.lto_ir,
+        pending: None,
+    }
+}
+
+/// Partition an oversized single-CGU crate into `k` affinity-clustered chunks
+/// before `CodegenCx::new` / `define`, compile each chunk sequentially with
+/// prefix `xfacts`, write each chunk object to a temp file so neither IR nor
+/// object bytes accumulate, and relocatable-link them into one `PlironModule`.
+fn module_codegen_chunked<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu_name: Symbol,
+    cgu: &rustc_middle::mono::CodegenUnit<'tcx>,
+    k: usize,
+) -> Option<ModuleCodegen<PlironModule>> {
+    let items = cgu.items_in_deterministic_order(tcx);
+    let plan = repart::chunk_plan(tcx, cgu_name.as_str(), items, k)?;
+    let order = plan.slot_order();
+    let (moved, movable, copies, homes, home_copies) = plan.stats();
+    if pliron_cfg::tracing_on() {
+        tracing::info!(
+            target: "pliron::stats",
+            "chunk {cgu_name}: k={k} moved={moved}/{movable} copies={copies} homes={homes} home_copies={home_copies}"
+        );
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "pliron-chunk-{}-{}",
+        std::process::id(),
+        cgu_name.as_str().replace(['/', '\\', '.'], "_")
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create pliron chunk temp dir");
+
+    pliron_ir_opt::state::reset_facts();
+    let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(order.len());
+    let mut ir_all = String::new();
+    let emit_ir = tcx
+        .sess
+        .opts
+        .output_types
+        .contains_key(&OutputType::LlvmAssembly)
+        || env_set("PLIRON_DUMP");
+
+    for (ci, slot_name) in order.iter().enumerate() {
+        let slot_items = plan.slot_items(slot_name);
+        if slot_items.is_empty() && ci > 0 {
+            continue;
+        }
+        let m = build_one_module(
+            tcx,
+            cgu,
+            slot_name,
+            slot_items.to_vec(),
+            Some((&plan, ci)),
+            false,
+        );
+        if emit_ir {
+            ir_all.push_str(&m.ir);
+        }
+        let path = tmp_dir.join(format!("chunk-{ci:03}.o"));
+        std::fs::write(&path, &m.obj).expect("write chunk object");
+        obj_paths.push(path);
+    }
+
+    let merged_path = tmp_dir.join("merged.o");
+    let mut cmd = lto::partial_link_cmd(tcx.sess).expect("partial_link_cmd");
+    cmd.arg("-o").arg(&merged_path);
+    for p in &obj_paths {
+        cmd.arg(p);
+    }
+    let status = cmd.status().expect("spawn relocatable linker for chunks");
+    assert!(status.success(), "relocatable link of chunked CGU {cgu_name} failed: {status}");
+    let merged = std::fs::read(&merged_path).expect("read merged chunk object");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Some(ModuleCodegen::new_regular(
+        cgu_name.to_string(),
+        PlironModule {
+            obj: merged,
+            ir: ir_all,
+            asm: String::new(),
+            lto_ir: None,
+            pending: None,
+        },
+    ))
+}
+
 // r[impl front.cgu.order]
 fn module_codegen(
     tcx: TyCtxt<'_>,
     cgu_name: Symbol,
     bitcode_needed: bool,
 ) -> ModuleCodegen<PlironModule> {
+    let cgu = tcx.codegen_unit(cgu_name);
+    if let Some(k) = chunk_count(tcx, cgu, bitcode_needed)
+        && let Some(m) = module_codegen_chunked(tcx, cgu_name, cgu, k)
+    {
+        return m;
+    }
+    let mono_items = repart::items(tcx, cgu);
+    repart::dump(tcx);
+    let m = build_one_module(tcx, cgu, cgu_name.as_str(), mono_items, None, bitcode_needed);
+    ModuleCodegen::new_regular(cgu_name.to_string(), m)
+}
+
+fn build_one_module<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu: &rustc_middle::mono::CodegenUnit<'tcx>,
+    cgu_name: &str,
+    mono_items: Vec<(rustc_middle::mono::MonoItem<'tcx>, rustc_middle::mono::MonoItemData)>,
+    chunk: Option<(&repart::Plan<'tcx>, usize)>,
+    bitcode_needed: bool,
+) -> PlironModule {
     let tmod = std::time::Instant::now();
     let _smod = tracing::info_span!(target: "pliron::module", "module", cgu = %cgu_name).entered();
     let _pgmod = tcx
         .sess
         .prof
-        .generic_activity_with_arg("pliron_module", cgu_name.as_str());
+        .generic_activity_with_arg("pliron_module", cgu_name);
     // Measurement-only phase timers (PLIRON_MODGEN_FILE rows): thread CPU
     // time, noise-free under machine load. A handful of clock reads per CGU.
     let tphase = thread_cpu_ms();
-    let cgu = tcx.codegen_unit(cgu_name);
-    let mut cx = CodegenCx::new(tcx, cgu_name.as_str(), Some(cgu.items().len()));
+    let mut cx = CodegenCx::new(tcx, cgu_name, Some(mono_items.len()));
     let ms_cxnew = thread_cpu_ms() - tphase;
     cx.st.borrow_mut().cgu = cgu_name.to_string();
     // rustc wants "bitcode" in this CGU's object (an rlib a later -Clto
@@ -1726,18 +1948,17 @@ fn module_codegen(
         pass_enabled("PLIRON_EARLYDEAD") && env_get("PLIRON_OPT_FNS").is_none();
     // `PLIRON_HOT_LAYOUT=1`: the crate's type-layout table, for the
     // hot-reload loader's patch check.
-    {
+    if chunk.is_none_or(|(_, ci)| ci == 0) {
         let t = hot_layout::asm(tcx);
         if !t.is_empty() {
             cx.st.borrow_mut().asm.push_str(&t);
         }
     }
-    let mono_items = repart::items(tcx, cgu);
-    repart::dump(tcx);
     let mut extra = if tcx.sess.opts.optimize != OptLevel::No
         && pass_enabled("PLIRON_XCGU")
         && !crate::env_set("PLIRON_HOT")
         && !repart::active(tcx)
+        && chunk.is_none()
     {
         xcgu_share::copies(tcx, cgu)
     } else {
@@ -1756,7 +1977,9 @@ fn module_codegen(
     // pliron-wasm-ld, untested here.
     let home_mode = env_get("PLIRON_XCGU_HOME")
         .filter(|_| !extra.is_empty() && !tcx.sess.target.is_like_wasm);
-    let mono_home = (env_get("PLIRON_XCGU_HOME") == Some("mono") || repart::active(tcx))
+    let mono_home = (env_get("PLIRON_XCGU_HOME") == Some("mono")
+        || repart::active(tcx)
+        || chunk.is_some())
         && !tcx.sess.target.is_like_wasm;
     // `=skip`: don't make degraded copies whose home is linkable at all, so
     // the inliner never inlines a body whose callees are calls here and the
@@ -1792,7 +2015,7 @@ fn module_codegen(
                 || (m == "mono"
                     && xcgu::inlined_home(tcx)
                         .get(sym)
-                        .is_some_and(|owner| owner != cgu_name.as_str())))
+                        .is_some_and(|owner| owner != cgu_name)))
         {
             cx.st
                 .borrow_mut()
@@ -1818,7 +2041,7 @@ fn module_codegen(
             .insert(tcx.symbol_name(inst).name.to_string());
         rustc_middle::mono::MonoItem::Fn(inst).predefine::<Builder<'_, '_>>(
             &mut cx,
-            cgu_name.as_str(),
+            cgu_name,
             rustc_attr_ir::Linkage::Internal,
             rustc_middle::mono::Visibility::Default,
         );
@@ -1851,7 +2074,7 @@ fn module_codegen(
                 .insert(tcx.symbol_name(inst).name.to_string());
             rustc_middle::mono::MonoItem::Fn(inst).predefine::<Builder<'_, '_>>(
                 &mut cx,
-                cgu_name.as_str(),
+                cgu_name,
                 rustc_attr_ir::Linkage::Internal,
                 rustc_middle::mono::Visibility::Default,
             );
@@ -1874,14 +2097,16 @@ fn module_codegen(
                 // Non-owner copies may go back to an import of the owner's
                 // definition after inlining (`xcgu_home`). In the legacy path
                 // `xcgu_extra` also suppresses the predefine-time promotion
-                // flip; in repart mode the plan wrote final linkage already
+                // flip; in repart/chunk mode the plan wrote final linkage already
                 // and these sets are only copy-role metadata for the IR passes.
-                let nonowner_copy = if repart::active(tcx) {
-                    repart::home_copy(tcx, cgu_name.as_str(), sym.as_str())
+                let nonowner_copy = if let Some((plan, _)) = chunk {
+                    plan.is_home_copy(cgu_name, sym.as_str())
+                } else if repart::active(tcx) {
+                    repart::home_copy(tcx, cgu_name, sym.as_str())
                 } else {
                     mono_home && data.inlined
                         && xcgu::inlined_home(tcx).get(sym.as_str())
-                            .is_some_and(|owner| owner != cgu_name.as_str())
+                            .is_some_and(|owner| owner != cgu_name)
                 };
                 if nonowner_copy {
                     cx.st.borrow_mut().xcgu_extra.insert(sym.clone());
@@ -1891,7 +2116,7 @@ fn module_codegen(
         }
         mono_item.predefine::<Builder<'_, '_>>(
             &mut cx,
-            cgu_name.as_str(),
+            cgu_name,
             data.linkage,
             data.visibility,
         );
@@ -1901,7 +2126,7 @@ fn module_codegen(
     let _sdef = tracing::info_span!(target: "pliron::phase", "define").entered();
     let _pgdef = tcx.sess.prof.generic_activity("pliron_define");
     for &(mono_item, data) in &mono_items {
-        mono_item.define::<Builder<'_, '_>>(&mut cx, cgu_name.as_str(), data);
+        mono_item.define::<Builder<'_, '_>>(&mut cx, cgu_name, data);
     }
     let ms_define_mono = thread_cpu_ms() - tphase;
     let tphase = thread_cpu_ms();
@@ -1924,7 +2149,7 @@ fn module_codegen(
         };
         rustc_middle::mono::MonoItem::Fn(inst).define::<Builder<'_, '_>>(
             &mut cx,
-            cgu_name.as_str(),
+            cgu_name,
             data,
         );
         if let Some(w) = crate::env_get("PLIRON_STATS_XCGU")
@@ -1952,7 +2177,7 @@ fn module_codegen(
         };
         rustc_middle::mono::MonoItem::Fn(inst).define::<Builder<'_, '_>>(
             &mut cx,
-            cgu_name.as_str(),
+            cgu_name,
             data,
         );
     }
@@ -1999,19 +2224,23 @@ fn module_codegen(
             }
         }
     }
-    maybe_create_entry_wrapper::<Builder<'_, '_>>(&cx, cgu);
+    if chunk.is_none_or(|(_, ci)| ci == 0) {
+        maybe_create_entry_wrapper::<Builder<'_, '_>>(&cx, cgu);
+    }
     if field_order::heat_on() {
         let fns = mono_items.iter().filter_map(|&(m, _)| match m {
             rustc_middle::mono::MonoItem::Fn(i) => Some(i),
             _ => None,
         });
-        field_order::record_cgu(&cx, cgu_name.as_str(), fns.chain(extra.iter().copied()));
+        field_order::record_cgu(&cx, cgu_name, fns.chain(extra.iter().copied()));
     }
     drop(_sdef);
     let ms_define = thread_cpu_ms() - tphase;
     let tphase = thread_cpu_ms();
     let (ir_ops, ir_blocks, _) = cx.pctx.borrow().ir_stats();
-    let m = if cgupool::enabled(tcx) {
+    let m = if let Some((_, ci)) = chunk {
+        finish_module_chunk(cx, cgu_name, ci as u32)
+    } else if cgupool::enabled(tcx) {
         // Hand the finished pliron module to the worker pool: IR-opt,
         // the facts merge and CLIF lowering all run off the main thread.
         let pending = cgupool::submit(
@@ -2031,9 +2260,9 @@ fn module_codegen(
             pending: Some(pending),
         }
     } else {
-        finish_module(cx, cgu_name.as_str())
+        finish_module(cx, cgu_name)
     };
-    pliron_cfg::trace("*modgen*", tmod.elapsed().as_secs_f64() * 1e3, cgu_name.as_str());
+    pliron_cfg::trace("*modgen*", tmod.elapsed().as_secs_f64() * 1e3, cgu_name);
     // Measurement-only per-phase rows (no-op unless PLIRON_MODGEN_FILE is
     // set). Separate from PLIRON_TRACE_FILE: that one logs every pipeline
     // step (~70MB/compile on syn), and its write overhead would contaminate
@@ -2048,13 +2277,13 @@ fn module_codegen(
         };
         let line = format!(
             "modgen {} cxnew {ms_cxnew:.3} xcgu {ms_xcgu:.3} predefx {ms_predef_extra:.3} predefxc {ms_predef_xcrate:.3} predefm {ms_predef_mono:.3} defmono {ms_define_mono:.3} defx {ms_define:.3} submit {ms_submit:.3} nxc {} nx {} nm {} ops {} blk {}{share_row}\n",
-            cgu_name.as_str(), xcrate.len(), extra.len(), mono_items.len(), ir_ops, ir_blocks
+            cgu_name, xcrate.len(), extra.len(), mono_items.len(), ir_ops, ir_blocks
         );
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = f.write_all(line.as_bytes());
         }
     }
-    ModuleCodegen::new_regular(cgu_name.to_string(), m)
+    m
 }
 
 fn wrapper(

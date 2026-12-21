@@ -501,7 +501,7 @@ fn file_name(s: &str) -> String {
 /// A relocatable-link command (`-o out inputs...` still to append) for the
 /// session's linker: the cc driver or ld rustc itself would link with.
 // r[impl native.lto.refuse]
-fn partial_link_cmd(sess: &Session) -> Result<Command, String> {
+pub(crate) fn partial_link_cmd(sess: &Session) -> Result<Command, String> {
     let (linker, flavor) = rustc_codegen_ssa::back::link::linker_and_flavor(sess);
     let target = &sess.target;
     // As rustc's `add_apple_link_args`: `-arch` is the llvm triple's arch

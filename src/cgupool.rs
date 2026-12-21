@@ -1939,6 +1939,14 @@ pub(crate) fn iropt_head(
         domcheck::run(ctx, st, "inline")
     );
     pliron_ir_opt::irstat::report(ctx, st, "post-inline");
+    if env_is("PLIRON_IRCOMPACT_POSTINLINE", "1") {
+        let dropped = ctx.compact_ir_pools();
+        if pliron_cfg::env_set("PLIRON_MEM_MARK") {
+            pliron_cfg::mark(&format!(
+                "ircompact-postinline {cgu} dropped-result/operand/succ/barg/region={dropped:?}"
+            ));
+        }
+    }
     dumpfn(ctx, st, "inline");
     if memop_native {
         if env_set("PLIRON_PGO") {

@@ -41,6 +41,28 @@ pub(crate) struct Plan<'tcx> {
     copies_added: usize,
 }
 
+impl<'tcx> Plan<'tcx> {
+    pub(crate) fn slot_order(&self) -> &[String] {
+        &self.order
+    }
+    pub(crate) fn slot_items(&self, slot: &str) -> &[(MonoItem<'tcx>, MonoItemData)] {
+        self.by_slot.get(slot).map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub(crate) fn is_home_copy(&self, slot: &str, sym: &str) -> bool {
+        self.home_copies
+            .contains(&(slot.to_string(), sym.to_string()))
+    }
+    pub(crate) fn stats(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.moved,
+            self.movable,
+            self.copies_added,
+            self.homes.len(),
+            self.home_copies.len(),
+        )
+    }
+}
+
 pub(crate) fn requested() -> bool {
     crate::env_get("PLIRON_REPART").is_some_and(|v| v != "0" && v != "off")
 }
@@ -869,13 +891,61 @@ impl AffinityUf {
 /// when another slot actually references them, and adds bounded direct-call
 /// cut-edge micro-copies (`PLIRON_REPART_CUTCOPY`, default 80 MIR stmts) for
 /// tiny hot callees that remain split across slots.
+/// Build a backend-internal chunk plan for a single CGU's mono items across
+/// `k` synthetic slots (`{cgu_name}.chunk0..k`). All items start in slot 0 so
+/// pinned statics, global asm, entry points, and non-movable roots remain
+/// co-located there while movable roots are affinity-clustered and balanced
+/// across all `k` slots. Returns `None` if copy closure cannot be represented.
+pub(crate) fn chunk_plan<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu_name: &str,
+    items: Vec<(MonoItem<'tcx>, MonoItemData)>,
+    k: usize,
+) -> Option<Plan<'tcx>> {
+    if k <= 1 || items.is_empty() {
+        return None;
+    }
+    let order: Vec<String> = (0..k).map(|i| format!("{cgu_name}.chunk{i}")).collect();
+    let mut input_slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); k];
+    input_slots[0] = items;
+    let dead_cgus = vec![false; k];
+    build_affinity_plan_from(tcx, order, input_slots, &dead_cgus)
+}
+
 fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
     let parts = tcx.collect_and_partition_mono_items(()).codegen_units;
-    let n = parts.len();
     let order: Vec<String> = parts
         .iter()
         .map(|p| p.name().as_str().to_string())
         .collect();
+    let dead_cgus: Vec<bool> = parts
+        .iter()
+        .map(|p| p.is_code_coverage_dead_code_cgu())
+        .collect();
+    let input_slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = parts
+        .iter()
+        .map(|p| p.items().iter().map(|(&i, &d)| (i, d)).collect())
+        .collect();
+    build_affinity_plan_from(tcx, order.clone(), input_slots, &dead_cgus).unwrap_or_else(|| {
+        tracing::info!(target: "pliron::stats",
+            "repart(affinity): copy closure cannot be represented; using upstream placement");
+        let movable_len = parts
+            .iter()
+            .filter(|p| !p.is_code_coverage_dead_code_cgu())
+            .flat_map(|p| p.items().iter())
+            .filter(|&(&i, &d)| !d.inlined && movable_root(tcx, i, d))
+            .count();
+        finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0)
+    })
+}
+
+fn build_affinity_plan_from<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    order: Vec<String>,
+    input_slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>>,
+    dead_cgus: &[bool],
+) -> Option<Plan<'tcx>> {
+    let n = order.len();
 
     let mut pinned_nonfn: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); n];
     let mut upstream_inlined: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); n];
@@ -898,9 +968,9 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
     let mut static_refs: Vec<FxHashSet<MonoItem<'tcx>>> = vec![FxHashSet::default(); n];
     let mut internal_nonfn_slot: FxHashMap<MonoItem<'tcx>, usize> = FxHashMap::default();
 
-    for (pi, p) in parts.iter().enumerate() {
-        let dead_cgu = p.is_code_coverage_dead_code_cgu();
-        for (&item, &data) in p.items() {
+    for (pi, items) in input_slots.into_iter().enumerate() {
+        let dead_cgu = dead_cgus[pi];
+        for (item, data) in items {
             known_data.entry(item).or_insert(data);
             if data.inlined && !dead_cgu {
                 upstream_inlined[pi].push((item, data));
@@ -1501,9 +1571,7 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         .unwrap_or(80usize);
     let mut closure_copies = 0usize;
     if !add_copy_closure(tcx, &known_data, &mut slots, &mut closure_copies, Some(cut_limit)) {
-        tracing::info!(target: "pliron::stats",
-            "repart(affinity): copy closure cannot be represented; using upstream placement");
-        return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
+        return None;
     }
 
     // Plan-owned cut-edge micro-copies: for tiny inlineable direct callees
@@ -1748,9 +1816,7 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
 
     let mut copies_added = closure_copies + cut_copies;
     if !add_copy_closure(tcx, &known_data, &mut slots, &mut copies_added, None) {
-        tracing::info!(target: "pliron::stats",
-            "repart(affinity): copy closure cannot be represented; using upstream placement");
-        return finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0);
+        return None;
     }
     let mut demoted_hidden = 0usize;
     if prune_fref {
@@ -1823,7 +1889,7 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
             "repart(affinity): {moved}/{movable_len} movable roots reassigned across {n} slots, {internalized} internalized, {demoted_hidden} demoted_hidden, {cut_copies} cut copies, {copies_added} total copies, {} elected homes, {} non-owner copies",
             p.homes.len(), p.home_copies.len());
     }
-    p
+    Some(p)
 }
 
 fn build_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {

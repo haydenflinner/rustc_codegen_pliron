@@ -1243,6 +1243,32 @@ t_repart() {
   (export PLIRON_REPART=1; out="$d/g1-link" t_xcgulink)
 }
 
+t_chunk() {
+  # PLIRON_CHUNK=1 (default-off): backend-internal sub-CGU partitioning of a
+  # single-CGU crate before `CodegenCx::new` / `define`, merged via `ld -r`.
+  # Verifies roots actually move across chunks with elected homes, runtime
+  # behavior (including unwind) matches expected.out, and emitted objects are
+  # byte-identical across builds.
+  local d=$out/chunk
+  rm -rf "$d"; mkdir -p "$d"
+  PLIRON_TRACE=pliron::stats PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+    rustc $BE --edition 2021 -O -C codegen-units=1 tests/unwindstd/main.rs -o "$d/unwindstd$exe" 2>"$d/unwindstd.log" || return 1
+  "$d/unwindstd$exe" | diff --strip-trailing-cr - tests/unwindstd/expected.out || return 1
+  grep -Eq 'chunk .*: k=4 moved=[1-9][0-9]*/[0-9]+ .* homes=[1-9][0-9]*' "$d/unwindstd.log" || {
+    echo "chunk: expected moved roots and elected homes" >&2; cat "$d/unwindstd.log" >&2; return 1
+  }
+  PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+    rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/unwindstd/main.rs -o "$d/uw1.o" || return 1
+  PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+    rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/unwindstd/main.rs -o "$d/uw2.o" || return 1
+  cmp "$d/uw1.o" "$d/uw2.o" || { echo "chunk: non-deterministic object output" >&2; return 1; }
+  PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+    rustc $BE --edition 2021 -O -C codegen-units=1 tests/xcguhome/main.rs -o "$d/xcguhome$exe" || return 1
+  "$d/xcguhome$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1
+  PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
+    rustc $BE --edition 2021 -O -C codegen-units=1 tests/sroa/main.rs -o "$d/sroa$exe" && "$d/sroa$exe" >/dev/null || return 1
+}
+
 t_selmul() {
   # Late select-chain folds, the madd carry, the stepped exit compare and
   # same-loop remat (all opt-in): output must match stock LLVM rustc's.
@@ -2741,6 +2767,7 @@ want xcgufnptr && t_xcgufnptr
 want xcguhome && t_xcguhome
 want xcgulink && t_xcgulink
 want repart && t_repart
+want chunk && t_chunk
 want selmul && t_selmul
 want elabloops && t_elabloops
 want ehlivein && t_ehlivein
