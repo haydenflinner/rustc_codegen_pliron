@@ -103,6 +103,13 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   *(only at `cgu-1` with `-C embed-bitcode=no`: the `ctime-v3` invocation is 16 CGUs with
   default embed-bitcode, so its `regex-automata` CMP is unchunked —
   [`history/2026-12-21-regex-automata-cmp-attribution.md`](history/2026-12-21-regex-automata-cmp-attribution.md))*.
+  After the freeze, byte-identical: regex-automata `134.9G -> 133.0G` retired
+  instructions (`-1.4%`, `c95bd770 -> d87c2081`, same session; LLVM `78.3G`):
+  memcpyopt `-23%` CPU and the embedded IR encode `-15%`. The encode still costs `4.4x` LLVM's bitcode (raw payload `5.7x` its
+  size, a format question), and exact analysis reuse across CLIF passes is worth
+  at most `4-6%` of the CLIF pipeline
+  ([`history/2026-12-21-memcpyopt-and-lto-encode.md`](history/2026-12-21-memcpyopt-and-lto-encode.md),
+  [`history/2026-12-21-shared-analyses-scope.md`](history/2026-12-21-shared-analyses-scope.md)).
   **SIZ total `4,240,199 B` vs LLVM `4,272,846 B` = `0.9924x` — pliron smaller outright**;
   `ctime-v3` per-crate geomean `1.136x`, all 14 crates under `1.40x`.
 - **Correctness at freeze**: `gate.py` **162/162** (unit, waffle, wasm smoke, debuginfo,
