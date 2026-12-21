@@ -1548,6 +1548,12 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_DEADFREE",
     "PLIRON_LOWERFREE",
     "PLIRON_JEARENA",
+    // 2026-12-21: every jemalloc arena's decay 0 once codegen starts
+    // (`jearena::codegen_start`): the Contexts built on rustc's main thread
+    // free into its arena, which held the pages 10 s. ctime-v3 MEM 1.089x
+    // -> 1.008x, CPU unchanged, byte-identical
+    // (docs/history/2026-12-21-compile-mem-fix.md). `=0` off.
+    "PLIRON_JEDECAY",
     // Lifetime-undef on SROA-promoted locals (2026-10-27-spills.md;
     // side-table form in 922d8f7 keeps RSS flat).
     "PLIRON_LTUNDEF",
