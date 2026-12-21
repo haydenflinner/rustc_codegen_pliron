@@ -34,7 +34,7 @@ type DLoc = (Root, i64, i64);
 
 /// Byte ranges `(off, width)` under one root, kept sorted and deduped so
 /// `Demands`'s `PartialEq` is insensitive to union order.
-type Ranges = Vec<(i64, i64)>;
+type Ranges = smallvec::SmallVec<[(i64, i64); 2]>;
 
 /// Insert `(o, w)` into a sorted `Ranges`; false if already present.
 fn rput(v: &mut Ranges, o: i64, w: i64) -> bool {
@@ -51,7 +51,7 @@ fn rput(v: &mut Ranges, o: i64, w: i64) -> bool {
 fn rkill(v: &mut Ranges, o: i64, w: i64) -> usize {
     let n = v.len();
     // End offsets in i128: generated code can use offsets near i64::MAX.
-    v.retain(|&(o2, w2)| o2 < o || o2 as i128 + w2 as i128 > o as i128 + w as i128);
+    v.retain(|&mut (o2, w2)| o2 < o || o2 as i128 + w2 as i128 > o as i128 + w as i128);
     n - v.len()
 }
 
@@ -119,7 +119,7 @@ impl Demands {
             if self.locs.is_empty() {
                 self.locs.reserve(o.locs.len());
             }
-            let mut merged: Ranges = Vec::new();
+            let mut merged: Ranges = Ranges::new();
             for (&r, v) in &o.locs {
                 if v.is_empty() {
                     continue;
@@ -244,7 +244,7 @@ impl Demands {
     fn exit(&mut self) {
         self.top_non_stack = true;
         self.cov.retain(|r, _| !matches!(r, Root::V(_)));
-        self.ncov = self.cov.values().map(Vec::len).sum();
+        self.ncov = self.cov.values().map(|v| v.len()).sum();
     }
 
     /// A may-read barrier (call/atomic/other side effect): observes any
@@ -258,7 +258,7 @@ impl Demands {
             self.ncov = 0;
         } else {
             self.cov.retain(|r, _| iso.contains(r));
-            self.ncov = self.cov.values().map(Vec::len).sum();
+            self.ncov = self.cov.values().map(|v| v.len()).sum();
         }
     }
 
@@ -274,7 +274,7 @@ impl Demands {
             self.roots.clear();
         } else {
             self.locs.retain(|r, _| iso.contains(r));
-            self.nlocs = self.locs.values().map(Vec::len).sum();
+            self.nlocs = self.locs.values().map(|v| v.len()).sum();
             self.roots.retain(|r| iso.contains(r));
         }
     }
@@ -802,7 +802,7 @@ pub fn run(
                     d.union(i);
                 }
                 if cov_changed {
-                    d.ncov = d.cov.values().map(Vec::len).sum();
+                    d.ncov = d.cov.values().map(|v| v.len()).sum();
                 }
                 Rc::new(d)
             }
@@ -834,7 +834,7 @@ pub fn run(
             if done[b] {
                 din.union(&inn[b]);
                 isect(&mut din.cov, &inn[b].cov);
-                din.ncov = din.cov.values().map(Vec::len).sum();
+                din.ncov = din.cov.values().map(|v| v.len()).sum();
             }
             Rc::new(din)
         };
