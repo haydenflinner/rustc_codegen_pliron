@@ -3,8 +3,9 @@
 //! padded to 16 bytes, so that block falls through instead of taking a `b`
 //! on every trip (`chars().filter(is_alphabetic)`: the count block ahead of
 //! the header paid two taken branches a letter;
-//! `docs/history/2026-12-21-chars-alpha-attrib.md`). The knob is read once
-//! per process, so each setting compiles in a child test.
+//! `docs/history/2026-12-21-chars-alpha-attrib.md`). `=2` moves the pad to
+//! that block, the loop's first block in layout. The knob is read once per
+//! process, so each setting compiles in a child test.
 
 #![cfg(target_arch = "aarch64")]
 
@@ -110,6 +111,10 @@ fn latch_falls_into_an_unpadded_head() {
     // child process.
     let Some((jumps1, nops1)) = child("1") else { return };
     let (jumps0, nops0) = child("0").unwrap();
-    eprintln!("off: {jumps0} b, {nops0} nop; on: {jumps1} b, {nops1} nop");
+    let (jumps2, nops2) = child("2").unwrap();
+    eprintln!("off: {jumps0} b, {nops0} nop; =1: {jumps1} b, {nops1} nop; =2: {jumps2} b, {nops2} nop");
     assert!(jumps1 < jumps0, "the count block still jumps to the head ({jumps1} b, {jumps0} without the knob)");
+    // `=2` aligns the count block (the loop's first block) instead: the
+    // same fallthrough, with its pad ahead of the loop.
+    assert!(jumps2 < jumps0, "=2: the count block still jumps to the head ({jumps2} b, {jumps0} without the knob)");
 }

@@ -2758,10 +2758,14 @@ impl<I: VCodeInst> VCode<I> {
         // turns that fallthrough into a taken `b` on every trip: a
         // `chars().filter(is_alphabetic)` loop whose count block sits
         // ahead of the header paid two taken branches a letter (LLVM aligns
-        // the loop's first block in layout, not its header).
-        static ALIGN_JMPFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let align_jmpft = *ALIGN_JMPFT
-            .get_or_init(|| std::env::var("PLIRON_ALIGN_JMPFT").is_ok_and(|v| v == "1"));
+        // the loop's first block in layout, not its header). `=1` leaves
+        // the loop unaligned; `=2` aligns that predecessor instead, the
+        // loop's first block in layout, as LLVM does.
+        static ALIGN_JMPFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let jmpft_mode = *ALIGN_JMPFT.get_or_init(|| {
+            std::env::var("PLIRON_ALIGN_JMPFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
+        let align_jmpft = jmpft_mode != 0;
         if align_loops {
             for (pred, range) in self.block_succ_range.iter() {
                 for succ in &self.block_succs[range] {
@@ -2808,14 +2812,23 @@ impl<I: VCodeInst> VCode<I> {
                         (ps.len() >= 2 || (align_jmpft && ps.len() == 1))
                             && ps.iter().any(|&t| reaches(t))
                     };
-                    if s < self.num_blocks()
+                    let is_head = s < self.num_blocks()
                         && order_of[s] <= order_of[pred]
-                        && !cond_fallthrough
                         && (self.block_order.is_back_edge_target(BlockIndex::new(s))
-                            || chain_heads.as_ref().is_some_and(|h| h[s]))
-                    {
+                            || chain_heads.as_ref().is_some_and(|h| h[s]));
+                    if is_head && !cond_fallthrough {
                         loop_head[s] = true;
                         loop_end[s] = loop_end[s].max(order_of[pred]);
+                    } else if is_head && jmpft_mode == 2 {
+                        // The skipped head's layout predecessor is the
+                        // loop's first block: align it (only when the
+                        // skip came from a jump-only predecessor).
+                        let p = final_order[order_of[s] - 1];
+                        let ps = &self.block_succs[self.block_succ_range.get(p.index())];
+                        if ps.len() == 1 && (order_of[s] - 1) <= order_of[pred] {
+                            loop_head[p.index()] = true;
+                            loop_end[p.index()] = loop_end[p.index()].max(order_of[pred]);
+                        }
                     }
                 }
             }

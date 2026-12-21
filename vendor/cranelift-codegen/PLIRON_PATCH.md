@@ -5196,4 +5196,7 @@ Regression: `pliron-clif-opt/tests/uext32_clean.rs`.
   taken branches a letter -> one. Kernels (2 copies): instructions -0.6%
   (arrayvec, hashmap) to -1.8% (varint), but arrayvec +4.2% and hashmap
   +0.9% cycles: measured mixed, not a default.
+- `=2` aligns that predecessor (the loop's first block in layout) instead
+  of leaving the loop unaligned: standalone 4.7..4.9M cycles; kernels
+  mostly placement, strwork +3.9% cycles. Also not a default.
 Regression: `pliron-clif-opt/tests/align_jmpft.rs`.
