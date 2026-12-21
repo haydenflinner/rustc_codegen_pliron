@@ -4565,6 +4565,14 @@ pub fn fusechains(func: &mut Function) -> usize {
 /// edge) merge the same way. Jumpthread/merge-shaped CFGs leave thousands
 /// of these; iterate to a fixpoint since each drop can expose more.
 pub fn sameargs(func: &mut Function) -> (usize, FxHashMap<Value, Value>) {
+    let entry = func.layout.entry_block();
+    if !func
+        .layout
+        .blocks()
+        .any(|b| Some(b) != entry && func.dfg.num_block_params(b) > 0)
+    {
+        return (0, FxHashMap::default());
+    }
     let mut n = 0;
     let mut pmap: FxHashMap<Value, Value> = FxHashMap::default();
     // `webmerge` rounds only rewrite values — topology-derived state
@@ -4792,6 +4800,14 @@ pub fn coldrets(func: &mut Function, cfg: &ControlFlowGraph, domtree: &Dominator
 /// rewritten to the constant, but keep their edge args — no arity
 /// changes outside the folded headers.
 pub fn cparm(func: &mut Function) -> (usize, FxHashMap<Value, Value>) {
+    let entry = func.layout.entry_block();
+    if !func
+        .layout
+        .blocks()
+        .any(|b| Some(b) != entry && func.dfg.num_block_params(b) > 0)
+    {
+        return (0, FxHashMap::default());
+    }
     let mut n = 0;
     let mut pmap: FxHashMap<Value, Value> = FxHashMap::default();
     // Topology-derived `webmerge` state is round-invariant, but
@@ -5216,6 +5232,16 @@ pub fn webmerge_ctx(
     let WmCtx { cfg, dom, edges, keep_count } = ctx;
     let keep_count = *keep_count;
     let wide = crate::pass_enabled("PLIRON_WM_WIDE");
+    let dirty_opt = if pliron_cfg::env_set("PLIRON_WM_NODIRTY") {
+        None
+    } else {
+        dirty
+    };
+    if let Some(d) = dirty_opt {
+        if !d.iter().any(|&b| func.dfg.num_block_params(b) > 0) {
+            return (0, FxHashMap::default(), FxHashSet::default());
+        }
+    }
     // One edge-fact scan feeds both the web normal forms and the
     // canonical-class proots — nothing mutates between them.
     let facts = pliron_cfg::asite!("wm::facts", || crate::proots::facts_cfg(func, cfg));
@@ -5256,11 +5282,7 @@ pub fn webmerge_ctx(
     let no_phased = pliron_cfg::env_set("PLIRON_WM_NOPHASED");
     let no_phasec = pliron_cfg::env_set("PLIRON_WM_NOPHASEC");
     let no_phaseb = pliron_cfg::env_set("PLIRON_WM_NOPHASEB");
-    let dirty = if pliron_cfg::env_set("PLIRON_WM_NODIRTY") {
-        None
-    } else {
-        dirty
-    };
+    let dirty = dirty_opt;
     // The per-block clocks only feed `wmprof` diagnostics — don't pay
     // two syscalls per block per round when it's off.
     let el = |t: Option<std::time::Instant>| t.map_or(std::time::Duration::ZERO, |t| t.elapsed());

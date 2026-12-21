@@ -4612,8 +4612,18 @@ fn pre(
     // (fuzz seed 27992: block27 stored to `v6` and reloaded it; the
     // `out` fixpoint had dropped the reload at `MAX_ENTRIES`, so PRE
     // went upward through block27).
+    // Scratch reused across `carry` and `preserves` checks (non-reentrant:
+    // `transfer` never invokes either closure).
+    let av_sc = std::cell::RefCell::new(Avail::default());
+    let empty_set: FxHashSet<Inst> = FxHashSet::default();
+    let empty_map: FxHashMap<Value, Vec<(u64, Region)>> = FxHashMap::default();
+    let empty_col: pliron::cols::ColMap<Region, Region> = pliron::cols::ColMap::default();
+    let invs_sc = std::cell::RefCell::new(FxHashSet::default());
+    let invreg_sc = std::cell::RefCell::new(FxHashMap::default());
     let carry = |f: &Function, x: Block, loc: Loc, seed: Value| -> Option<Value> {
-        let mut av: Avail = std::iter::once((loc, seed)).collect();
+        let mut av = av_sc.borrow_mut();
+        av.clear();
+        av.insert(loc, seed);
         transfer(
             f,
             ps,
@@ -4624,12 +4634,12 @@ fn pre(
             None,
             iso,
             ncc,
-            &FxHashSet::default(),
-            &mut FxHashSet::default(),
+            &empty_set,
+            &mut invs_sc.borrow_mut(),
             None,
-            &FxHashMap::default(),
-            &mut FxHashMap::default(),
-            &pliron::cols::ColMap::default(),
+            &empty_map,
+            &mut invreg_sc.borrow_mut(),
+            &empty_col,
             nw,
             nocap,
             wclean,
@@ -4644,7 +4654,9 @@ fn pre(
         av.get(&loc).copied()
     };
     let preserves = |f: &Function, x: Block, loc: Loc| -> bool {
-        let mut av: Avail = std::iter::once((loc, Value::reserved_value())).collect();
+        let mut av = av_sc.borrow_mut();
+        av.clear();
+        av.insert(loc, Value::reserved_value());
         transfer(
             f,
             ps,
@@ -4655,12 +4667,12 @@ fn pre(
             None,
             iso,
             ncc,
-            &FxHashSet::default(),
-            &mut FxHashSet::default(),
+            &empty_set,
+            &mut invs_sc.borrow_mut(),
             None,
-            &FxHashMap::default(),
-            &mut FxHashMap::default(),
-            &pliron::cols::ColMap::default(),
+            &empty_map,
+            &mut invreg_sc.borrow_mut(),
+            &empty_col,
             nw,
             nocap,
             wclean,

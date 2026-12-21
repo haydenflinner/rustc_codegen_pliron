@@ -1129,30 +1129,58 @@ impl DataFlowGraph {
     }
 
     /// Construct a read-only visitor context for the values of this instruction.
-#[inline]
-    pub fn inst_values<'dfg>(
-        &'dfg self,
-        inst: Inst,
-    ) -> impl DoubleEndedIterator<Item = Value> + 'dfg {
-        self.inst_args(inst)
-            .iter()
-            .copied()
-            .chain(
-                self.insts[inst]
-                    .branch_destination(&self.jump_tables, &self.exception_tables)
-                    .into_iter()
-                    .flat_map(|branch| {
-                        branch
-                            .args(&self.value_lists)
-                            .filter_map(|arg| arg.as_value())
-                    }),
-            )
-            .chain(
-                self.insts[inst]
-                    .exception_table()
-                    .into_iter()
-                    .flat_map(|et| self.exception_tables[et].contexts()),
-            )
+    // PLIRON: single-match fast-path iterator; non-branching instructions
+    // skip `branch_destination` / `exception_table` chains completely.
+    #[inline]
+    pub fn inst_values<'dfg>(&'dfg self, inst: Inst) -> InstValues<'dfg> {
+        let data = &self.insts[inst];
+        let args = data.arguments(&self.value_lists).iter();
+        match data {
+            InstructionData::Jump { destination, .. } => InstValues {
+                args,
+                branches: core::slice::from_ref(destination),
+                cur_front: [].iter(),
+                cur_back: [].iter(),
+                value_lists: Some(&self.value_lists),
+                exc: [].iter(),
+            },
+            InstructionData::Brif { blocks, .. } => InstValues {
+                args,
+                branches: blocks.as_slice(),
+                cur_front: [].iter(),
+                cur_back: [].iter(),
+                value_lists: Some(&self.value_lists),
+                exc: [].iter(),
+            },
+            InstructionData::BranchTable { table, .. } => InstValues {
+                args,
+                branches: self.jump_tables.get(*table).unwrap().all_branches(),
+                cur_front: [].iter(),
+                cur_back: [].iter(),
+                value_lists: Some(&self.value_lists),
+                exc: [].iter(),
+            },
+            InstructionData::TryCall { exception, .. }
+            | InstructionData::TryCallIndirect { exception, .. } => {
+                let et = self.exception_tables.get(*exception).unwrap();
+                InstValues {
+                    args,
+                    branches: et.all_branches(),
+                    cur_front: [].iter(),
+                    cur_back: [].iter(),
+                    value_lists: Some(&self.value_lists),
+                    exc: et.items_slice().iter(),
+                }
+            }
+            _ => InstValues {
+                args,
+                branches: &[],
+                cur_front: [].iter(),
+                cur_back: [].iter(),
+                value_lists: None,
+                exc: [].iter(),
+            },
+        }
     }
 
     /// Map a function over the values of the instruction.
@@ -1725,6 +1753,97 @@ impl BlockData {
     /// Get the parameters on `block`.
     pub fn params<'a>(&self, pool: &'a ValueListPool) -> &'a [Value] {
         self.params.as_slice(pool)
+    }
+}
+
+/// PLIRON: Fast-path iterator over all value references in an instruction.
+/// Non-branching instructions leave `value_lists == None`, so `next`/`next_back`
+/// only step through `args`.
+pub struct InstValues<'dfg> {
+    args: core::slice::Iter<'dfg, Value>,
+    branches: &'dfg [ir::BlockCall],
+    cur_front: core::slice::Iter<'dfg, Value>,
+    cur_back: core::slice::Iter<'dfg, Value>,
+    value_lists: Option<&'dfg ir::ValueListPool>,
+    exc: core::slice::Iter<'dfg, ir::exception_table::InternalExceptionTableItem>,
+}
+
+impl<'dfg> InstValues<'dfg> {
+    #[inline]
+    fn next_slow(&mut self) -> Option<Value> {
+        let pool = self.value_lists?;
+        loop {
+            while let Some(&raw) = self.cur_front.next() {
+                if let Some(v) = ir::BlockArg::decode_from_value(raw).as_value() {
+                    return Some(v);
+                }
+            }
+            if let Some((bc, rest)) = self.branches.split_first() {
+                self.branches = rest;
+                self.cur_front = bc.raw_args(pool).iter();
+                continue;
+            }
+            while let Some(&raw) = self.cur_back.next() {
+                if let Some(v) = ir::BlockArg::decode_from_value(raw).as_value() {
+                    return Some(v);
+                }
+            }
+            while let Some(item) = self.exc.next() {
+                if let ir::exception_table::InternalExceptionTableItem::Context(v) = item {
+                    return Some(*v);
+                }
+            }
+            return None;
+        }
+    }
+
+    #[inline]
+    fn next_back_slow(&mut self) -> Option<Value> {
+        if let Some(pool) = self.value_lists {
+            loop {
+                while let Some(item) = self.exc.next_back() {
+                    if let ir::exception_table::InternalExceptionTableItem::Context(v) = item {
+                        return Some(*v);
+                    }
+                }
+                while let Some(&raw) = self.cur_back.next_back() {
+                    if let Some(v) = ir::BlockArg::decode_from_value(raw).as_value() {
+                        return Some(v);
+                    }
+                }
+                if let Some((bc, rest)) = self.branches.split_last() {
+                    self.branches = rest;
+                    self.cur_back = bc.raw_args(pool).iter();
+                    continue;
+                }
+                while let Some(&raw) = self.cur_front.next_back() {
+                    if let Some(v) = ir::BlockArg::decode_from_value(raw).as_value() {
+                        return Some(v);
+                    }
+                }
+                break;
+            }
+        }
+        self.args.next_back().copied()
+    }
+}
+
+impl Iterator for InstValues<'_> {
+    type Item = Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Value> {
+        if let Some(&v) = self.args.next() {
+            return Some(v);
+        }
+        self.next_slow()
+    }
+}
+
+impl DoubleEndedIterator for InstValues<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Value> {
+        self.next_back_slow()
     }
 }
 

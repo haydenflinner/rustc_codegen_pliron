@@ -66,11 +66,6 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
         blocked: Vec::new(),
         detail: FxHashMap::default(),
     };
-    for b in func.layout.blocks() {
-        for p in func.dfg.block_params(b) {
-            f.detail.entry(*p).or_default();
-        }
-    }
     // Layout order (not the `reach` set's iteration order) keeps `edge`
     // and `detail` deterministic — `acc_leaves`'s leaf order feeds
     // downstream plan decisions. Only block terminators have branch
@@ -193,6 +188,9 @@ pub fn canon_map_cfg(func: &Function, cfg: &ControlFlowGraph) -> VMap< Value> {
 /// `canon_map_cfg` over caller-supplied edge facts — the same `Facts`
 /// can feed `web_nf_facts` when nothing mutates in between.
 pub fn canon_map_facts(f: &Facts) -> VMap< Value> {
+    if f.edge.is_empty() {
+        return VMap::default();
+    }
     let mut p = Proots::default();
     p.edge_arg = f.edge.clone();
     p.blocked = f.blocked.iter().map(|&v| (v,)).collect();
@@ -343,7 +341,11 @@ pub fn web_nf_cfg(func: &Function, cfg: &ControlFlowGraph) -> VMap< (Value, i64)
 /// serve both this and `canon_map_facts` while the IR stays still.
 pub fn web_nf_facts(func: &Function, f: &Facts) -> VMap< (Value, i64)> {
     let mut nf = affine_nf(func);
+    if f.edge.is_empty() {
+        return nf;
+    }
     let blocked: FxHashSet<Value> = f.blocked.iter().copied().collect();
+    let mut any_grew = false;
     loop {
         let mut grew = false;
         for (&p, es) in &f.detail {
@@ -372,11 +374,17 @@ pub fn web_nf_facts(func: &Function, f: &Facts) -> VMap< (Value, i64)> {
             {
                 nf.insert(p, (r, k));
                 grew = true;
+                any_grew = true;
             }
         }
         if !grew {
             break;
         }
+    }
+    // `affine_nf` already returns fully path-compressed `(root, Σk)` rows;
+    // normalization is only needed when the param-lifting loop inserted one.
+    if !any_grew {
+        return nf;
     }
     // A row `p ↦ (r,k)` inserted while `r` was still its own leaf stays
     // unnormalized when `r` later gains a row — equal values would key

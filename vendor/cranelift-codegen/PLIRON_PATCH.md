@@ -5169,3 +5169,14 @@ Regression: `pliron-clif-opt/tests/tbz_shl1.rs`.
 - Removes the redundant `mov w, w` at the top of `dijkstra::with_dynamic_goal`
   and the `mov w10, w24` before `cmp x10, x11` in `toposort`.
 Regression: `pliron-clif-opt/tests/uext32_clean.rs`.
+
+---
+
+`DataFlowGraph::inst_values` fast path (2026-12-21, byte-identical;
+`ir/dfg.rs`, `ir/instructions.rs`, `ir/exception_table.rs`):
+- Replaces the 3-way nested `Chain<Copied<Iter>, FlatMap, FlatMap>` iterator
+  (which triple-matched `InstructionData` across `inst_args`,
+  `branch_destination`, and `exception_table` on every call) with a
+  single-match `InstValues<'dfg>` iterator whose non-branching fast path
+  yields `args` directly with zero branch/exception dispatch.
+- Adds `BlockCall::raw_args` and `ExceptionTableData::items_slice` helpers.

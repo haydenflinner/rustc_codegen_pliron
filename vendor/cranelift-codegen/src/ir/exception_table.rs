@@ -101,7 +101,7 @@ pub enum ExceptionTableItem {
 /// block-call is referenced via an index.
 #[derive(Clone, Debug, PartialEq, Hash)]
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
-enum InternalExceptionTableItem {
+pub(crate) enum InternalExceptionTableItem {
     Tag(ExceptionTag, u32),
     Default(u32),
     Context(Value),
@@ -222,6 +222,12 @@ impl ExceptionTableData {
     /// Get a mutable handle to this exception table's signature.
     pub(crate) fn signature_mut(&mut self) -> &mut SigRef {
         &mut self.sig
+    }
+
+    /// PLIRON: Raw exception-table items slice for `DataFlowGraph::inst_values`.
+    #[inline]
+    pub(crate) fn items_slice(&self) -> &[InternalExceptionTableItem] {
+        &self.items
     }
 
     /// Get an iterator over context values.

@@ -105,6 +105,12 @@ impl BlockCall {
         self.values.len(pool) - 1
     }
 
+    /// PLIRON: Raw encoded arguments slice for `DataFlowGraph::inst_values`.
+    #[inline]
+    pub(crate) fn raw_args<'a>(&self, pool: &'a ValueListPool) -> &'a [Value] {
+        &self.values.as_slice(pool)[1..]
+    }
+
     /// Return an iterator over the arguments of this block.
     pub fn args<'a>(
         &self,
@@ -239,7 +245,7 @@ impl BlockArg {
 
     /// Decode a raw `Value` encoding of this block argument.
     #[inline] // PLIRON: hot cross-crate call in dev builds
-    fn decode_from_value(v: Value) -> Self {
+    pub(crate) fn decode_from_value(v: Value) -> Self {
         let raw = v.as_u32();
         let tag = raw >> 30;
         let payload = raw & ((1 << 30) - 1);
