@@ -2778,6 +2778,7 @@ pub fn run(
     let twopass_fanin_raw = crate::env_is("PLIRON_INLINE_TWOPASS_FANIN", "1");
     let twopass_nonoret = crate::env_is("PLIRON_INLINE_TWOPASS_NONORET", "1");
     let twopass_zero_warm = crate::env_is("PLIRON_INLINE_TWOPASS_ZERO_WARM", "1");
+    let twopass_inval = crate::env_is("PLIRON_INLINE_TWOPASS_INVAL", "1");
     let twopass_rt_cap: usize = crate::env_get("PLIRON_INLINE_TWOPASS_RT_CAP")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -4338,6 +4339,13 @@ pub fn run(
         tagcache.remove(&caller);
         refsetups.borrow_mut().remove(&(caller, specmem_env));
         refsetups.borrow_mut().remove(&(caller, true));
+        if twopass_inval && delta.callers.contains(&sym) {
+            twopass_memo.remove(sym.as_str());
+            twopass_spec_cache.remove(sym.as_str());
+            lean_memo.remove(sym.as_str());
+            specref_cache.remove(sym.as_str());
+            specref_lean_cache.remove(sym.as_str());
+        }
     }
     if freed_ops > 0 {
         st.purge_dead(ctx);
