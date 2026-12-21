@@ -20,7 +20,7 @@
 use pliron::builtin::op_interfaces::{BranchOpInterface, CallOpCallable, CallOpInterface};
 use pliron::context::Context;
 use pliron::linked_list::ContainsLinkedList;
-use pliron::op::op_cast;
+use pliron::op::{Op, op_cast};
 use pliron::operation::{OpDbg, Operation};
 use pliron::printable::Printable;
 use pliron::r#type::Typed;
@@ -893,6 +893,21 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
         p.nparams.push((c, MAX_PARAMS));
         p.captured.extend((0..MAX_PARAMS).filter(|i| !set.contains(i)).map(|i| (c, i)));
     }
+    let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
+    let atomic_load_tid = <AtomicLoadOp as Op>::get_concrete_op_info().1;
+    let icmp_tid = <ICmpOp as Op>::get_concrete_op_info().1;
+    let fcmp_tid = <FCmpOp as Op>::get_concrete_op_info().1;
+    let ptrtoint_tid = <PtrToIntOp as Op>::get_concrete_op_info().1;
+    let inttoptr_tid = <IntToPtrOp as Op>::get_concrete_op_info().1;
+    let extract_tid = <ExtractValueOp as Op>::get_concrete_op_info().1;
+    let call_tid = <CallOp as Op>::get_concrete_op_info().1;
+    let store_tid = <StoreOp as Op>::get_concrete_op_info().1;
+    let atomic_store_tid = <AtomicStoreOp as Op>::get_concrete_op_info().1;
+    let atomic_rmw_tid = <AtomicRmwOp as Op>::get_concrete_op_info().1;
+    let atomic_cmpxchg_tid = <AtomicCmpxchgOp as Op>::get_concrete_op_info().1;
+    let intrinsic_tid = <CallIntrinsicOp as Op>::get_concrete_op_info().1;
+    let ret_tid = <ReturnOp as Op>::get_concrete_op_info().1;
+    let asm_tid = <InlineAsmOp as Op>::get_concrete_op_info().1;
     for s in &bodied {
         let f = ids.id(s);
         let bs = blocks(ctx, st.funcs[s].op);
@@ -908,13 +923,10 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
         }
         for &b in &bs {
             for op in b.deref(ctx).iter(ctx) {
-                macro_rules! is {
-                    ($t:ty) => {
-                        Operation::is_op::<$t>(op, ctx)
-                    };
-                }
+                let tid = Operation::op_type_id(op, ctx);
                 let d = op.deref(ctx);
-                if node_on && (is!(LoadOp) || is!(AtomicLoadOp)) {
+                let is_load = tid == load_tid || tid == atomic_load_tid;
+                if node_on && is_load {
                     ld.push((d.get_operand(ctx, 0), d.get_result(ctx, 0)));
                 }
                 // Comparisons encode nothing, and a load yields the
@@ -944,31 +956,39 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                     let (rp, ri) = pk(r);
                     if fields { vp && rp || vi && ri } else { !(vp && ri) && !(vi && rp) }
                 };
-                if !(is!(ICmpOp) || is!(FCmpOp) || is!(LoadOp) || is!(AtomicLoadOp)) {
-                    let bridge = is!(PtrToIntOp) || is!(IntToPtrOp);
+                if !is_load && tid != icmp_tid && tid != fcmp_tid {
+                    let bridge = tid == ptrtoint_tid || tid == inttoptr_tid;
                     // A field read back from an aggregate carries only what
                     // was inserted at that index, not the whole aggregate's
                     // mask: `Enumerate::next`'s `{i64 index, ptr}` pair made
                     // every loop index "derive" from the iterated pointer, so
                     // `*w = seed * (i + 1)` captured the slice's owner.
                     // `PLIRON_NOCAP_FIELDS=1` (default off for now).
-                    let field = (fields && is!(ExtractValueOp)).then(|| extract_src(ctx, op)).flatten();
+                    let field = (fields && tid == extract_tid)
+                        .then(|| extract_src(ctx, op))
+                        .flatten();
                     // An allocator shim's result is a fresh allocation, not
                     // derived from its args (`__rust_realloc` only ever sees a
                     // heap pointer in a valid program).
-                    let fresh = is!(CallOp) && direct_callee(ctx, st, op).is_some_and(|c| alloc_shim(c));
-                    for r in d.results(ctx) {
-                        let srcs: Vec<Value> = match field {
-                            _ if fresh => Vec::new(),
-                            Some(v) => vec![v],
-                            None => d.operands(ctx).collect(),
-                        };
-                        for v in srcs {
-                            // `PLIRON_NOCAP_FIELDS`: by what each type's
-                            // leaves can hold, so an all-int struct a call
-                            // returns can't carry its ptr operand.
-                            if bridge || flows(v, r) {
-                                p.flow.push((v, r));
+                    let fresh = tid == call_tid
+                        && direct_callee(ctx, st, op).is_some_and(|c| alloc_shim(c));
+                    if !fresh {
+                        if let Some(v) = field {
+                            for r in d.results(ctx) {
+                                if bridge || flows(v, r) {
+                                    p.flow.push((v, r));
+                                }
+                            }
+                        } else {
+                            for r in d.results(ctx) {
+                                for v in d.operands(ctx) {
+                                    // `PLIRON_NOCAP_FIELDS`: by what each type's
+                                    // leaves can hold, so an all-int struct a call
+                                    // returns can't carry its ptr operand.
+                                    if bridge || flows(v, r) {
+                                        p.flow.push((v, r));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1001,7 +1021,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                 };
                 // Stored operands: (value, ptr), (ptr, value) and
                 // (ptr, expected, new).
-                if is!(StoreOp) {
+                if tid == store_tid {
                     // A store into a frame-confined temp (loads, stores and
                     // memcpy *into* it only — `slot_loads`'s purity test) is
                     // not a capture: the pointer can only come back through
@@ -1048,23 +1068,24 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                             None => retain(sv),
                         },
                     }
-                } else if is!(AtomicStoreOp) {
+                } else if tid == atomic_store_tid {
                     retain(d.get_operand(ctx, 0));
                     if wf_on {
                         wstore.push((f, d.get_operand(ctx, 1)));
                     }
-                } else if is!(AtomicRmwOp) {
+                } else if tid == atomic_rmw_tid {
                     retain(d.get_operand(ctx, 1));
                     if wf_on {
                         wstore.push((f, d.get_operand(ctx, 0)));
                     }
-                } else if is!(AtomicCmpxchgOp) {
+                } else if tid == atomic_cmpxchg_tid {
                     retain(d.get_operand(ctx, 2));
                     if wf_on {
                         wstore.push((f, d.get_operand(ctx, 0)));
                     }
-                } else if is!(CallOp) {
-                    let args = Operation::get_op::<CallOp>(op, ctx).unwrap().args(ctx);
+                } else if tid == call_tid {
+                    let cop = Operation::get_op::<CallOp>(op, ctx).unwrap();
+                    let args = cop.args(ctx);
                     match direct_callee(ctx, st, op) {
                         // The allocator shims retain no argument: the old block
                         // of a realloc/dealloc is dead once they return. (Was
@@ -1088,7 +1109,6 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                             // whose stores are all visible resolves to its
                             // possible callees — arg-typed like a direct
                             // call to each of them.
-                            let cop = Operation::get_op::<CallOp>(op, ctx).unwrap();
                             let resolved = if let CallOpCallable::Indirect(c) = cop.callee(ctx) {
                                 indirect_callees(ctx, st, c)
                             } else {
@@ -1098,7 +1118,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                                 Some(cs) => {
                                     for c in cs {
                                         let c = ids.id(&c);
-                                        for (k, a) in args.clone().into_iter().enumerate() {
+                                        for (k, &a) in args.iter().enumerate() {
                                             p.arg.push((f, c, k as u32, a));
                                         }
                                     }
@@ -1114,8 +1134,9 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                             }
                         }
                     }
-                } else if is!(CallIntrinsicOp) {
-                    match st.intrinsics.get(op).map(|s| s.as_str()) {
+                } else if tid == intrinsic_tid {
+                    let iname = st.intrinsics.get(op).map(|s| s.as_str());
+                    match iname {
                         // A bulk read+region write: neither operand is
                         // retained — the bytes move, but every derived
                         // pointer inside was already retained by the store
@@ -1123,7 +1144,7 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                         Some("llvm.memcpy") | Some("llvm.memmove") | Some("llvm.memset") => {
                             // `CapNode`: copying a param's memory elsewhere
                             // carries its depth-1 pointers along.
-                            if node_on && st.intrinsics.get(op).map(|s| s.as_str()) != Some("llvm.memset") {
+                            if node_on && iname != Some("llvm.memset") {
                                 memsrc.push((f, d.get_operand(ctx, 1)));
                             }
                             if wf_on {
@@ -1145,8 +1166,8 @@ pub fn run_with(ctx: &Context, st: &mut State, deep: bool, capsum_on: bool) {
                             }
                         }),
                     }
-                } else if is!(ReturnOp) || is!(InlineAsmOp) {
-                    let asm = is!(InlineAsmOp);
+                } else if tid == ret_tid || tid == asm_tid {
+                    let asm = tid == asm_tid;
                     d.operands(ctx).for_each(|a| {
                         retain(a);
                         // Inline asm may write memory through any operand;

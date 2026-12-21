@@ -108,20 +108,17 @@ impl Uses {
         }
     }
 
-    /// One `inst_values` walk producing the index plus caller-side
-    /// per-use work — the histogram is folded into the walk over a
-    /// dense (idx, site) pairs vec, then a stable counting-sort
-    /// scatter fills `flat`.
+    /// One histogram pass plus direct CSR scatter into `flat` — avoids
+    /// allocating and repeatedly growing a 12-byte/use `(u32, Block, Inst)`
+    /// staging buffer.
     pub fn build(func: &Function, mut extra: impl FnMut(Value, Block, Inst)) -> Self {
         let n = func.dfg.num_values();
         let mut off = vec![0u32; n + 1];
-        let mut pairs: Vec<(u32, Block, Inst)> = Vec::new();
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
                 for v in func.dfg.inst_values(i) {
                     let v = func.dfg.resolve_aliases(v);
                     off[v.index() + 1] += 1;
-                    pairs.push((v.index() as u32, b, i));
                     extra(v, b, i);
                 }
             }
@@ -129,11 +126,23 @@ impl Uses {
         for i in 1..=n {
             off[i] += off[i - 1];
         }
-        let mut flat = vec![(Block::new(0), Inst::new(0)); off[n] as usize];
-        for (idx, b, i) in pairs {
-            let p = &mut off[idx as usize];
-            flat[*p as usize] = (b, i);
-            *p += 1;
+        let total = off[n] as usize;
+        if total == 0 {
+            return Self {
+                off,
+                flat: Vec::new(),
+            };
+        }
+        let mut flat = vec![(Block::new(0), Inst::new(0)); total];
+        for b in func.layout.blocks() {
+            for i in func.layout.block_insts(b) {
+                for v in func.dfg.inst_values(i) {
+                    let idx = func.dfg.resolve_aliases(v).index();
+                    let p = &mut off[idx];
+                    flat[*p as usize] = (b, i);
+                    *p += 1;
+                }
+            }
         }
         // Scatter advanced each bucket cursor `off[i]` to bucket `i`'s end
         // (`off[i + 1]` before scatter); shift right by 1 to restore starts.
