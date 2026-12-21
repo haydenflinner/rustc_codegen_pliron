@@ -143,3 +143,12 @@ Note on placement comparisons (`harness/placement.py`): prior to the
 
 All rustc invocations get `RUSTC_ICE=target/harness/ices`, so ICE dumps land
 there instead of in the cwd.
+
+### `big-vps` x64 stdin corruption (host artifact)
+
+Confirmed twice (including `optin:wasm_smoke` on `8fba15a1`, where `rustc -`
+saw `3017` NUL bytes followed by `[PLUGIN_TIMINGS] JavaScript callbacks ran
+for 4.3s of this 4.4s build (97%).` on `<anon>:1:1`, then passed standalone in
+`0.2s` on `70589a7d`): x64 gate failures showing NUL bytes or foreign
+build-log text in `rustc -` stdin are host-side cross-process noise under
+load. Verify standalone before treating them as real regressions.

@@ -84,11 +84,17 @@ x86-64 at `1` and ARM64 silently at `0`. Same bug genus as `EDGEMERGE`'s
 merge-key soundness omission (`be3445d4`): state that should be uniform
 silently varying.
 
-**Next-week audit list item:** audit all target-conditional knob defaults for
-asymmetry. Initial hits in `vendor/cranelift-codegen/src/`:
-- `context.rs:494` — `PLIRON_X64_ADDRPARAM` defaults to `crate::pliron_x64_target() as u8`
-- `isa/x64/abi.rs:1595` — `crate::pliron_x64_target() && !PLIRON_TARGET_WINDOWS`
-- (fixed here) `machinst/vcode.rs:4489` — `PLIRON_EH_FREQ` defaulted to `crate::pliron_x64_target() as u8`
+**Audit of remaining target-conditional knob defaults in `vendor/cranelift-codegen/src/` (completed 2026-12-20 at `70589a7d`):**
+
+| Site | Knob / Guard | What it does / origin | ARM64 status |
+|---|---|---|---|
+| `machinst/vcode.rs:4489` | `PLIRON_EH_FREQ` (fixed in `3b43fd02`) | Edge-hoist cold-edge frequency gating | **Was wrong-untested** (ARM64 defaulted to `0`, hoisting cold spills into hot loops); now `1` on all targets |
+| `context.rs:494` | `PLIRON_X64_ADDRPARAM` (`pliron_x64_target() as u8`) | Undoes `paramsink` when every incoming edge computes `base + (index << k)` solely for load/store addresses (`bba44739`, patch #183; `flate2_deflate` `1.0215x -> 1.0048x` ins on Linux, `1.061x -> 1.013x` wall on Windows) | **Safe / redundant guard** — call site `context.rs:333` is inside `Architecture::X86_64`, so ARM64 never executes it (passing `=1` on ARM64 is a no-op). Missed *perf* evaluation opportunity on ARM64 (`[base, index, lsl #scale]`), not a correctness bug |
+| `isa/x64/abi.rs:1595` | `PLIRON_X64_TAILLEAF` (`pliron_x64_target() && !PLIRON_TARGET_WINDOWS`) | Skips 8-byte alignment pad on frameless `TailOnly` functions with `total == 0` (`78c216e7` / `3d82c25d`, patch #184; Linux `syn_parse` `1.0664x -> 1.0495x` ins; excluded on Windows where 10 tables never resolved a win) | **Strictly x64-only ABI file** — ARM64 uses `isa/aarch64/abi.rs` (16-byte SP, no pushed return address on entry). Real asymmetry is Linux x64 vs Windows x64, explicitly measured; `PLIRON_TARGET_WINDOWS` is reset unconditionally per call in `Context::optimize` (`context.rs:297`) |
+| `opts.rs:400` | `PLIRON_MASKZX` (`pliron_x64_knob`) | Zero-extend mask fold in egraph (`lib.rs:120` notes it applies to ARM64 and wasm too) | **Measurement-scope asymmetry** (not a bug): runs on all targets, default on only for x64 |
+| `context.rs:219, 332, 8344` | `PLIRON_NULLSEL`, `PLIRON_X64_MULHILO`, `PLIRON_SW_SRET` (`pliron_x64_knob`) | x64-measured rewrites / shrink-wrap sret | **Safe / guarded** — all three call sites are explicitly guarded by `Architecture::X86_64` |
+
+No other target-asymmetric correctness bug like `PLIRON_EH_FREQ` was found in `vendor/cranelift-codegen/src/`.
 
 ## 5. `PLIRON_IVSCALE=1` re-evaluation (post-`0082d849`)
 
