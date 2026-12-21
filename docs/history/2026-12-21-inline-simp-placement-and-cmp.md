@@ -136,3 +136,35 @@ Note on `ctime.py` noise: an earlier accidental un-split `env` invocation ran `b
 
 `pre_mc2` is actually **faster to compile (`-0.39%`)**, smaller (`-3,763 B`, `STK -272 B`), and better on `lz4`/`tokenize`/`pulldown-cmark`, so the only blockers are `rust-json` (`+1.08%`) and `varint_postcard` (`+2.86%`). The `+34.5%` / `+10.1%` spike in `pre_mc1` mirrors the `sroa::run_in` double-run re-litigation hazard: running a second full `sroa` after `memcpyopt`/`phisimp` splits slots the first run declined.
 
+## 5. Attribution of `varint_postcard` and `rust-json` (`85f83bdd`, `task_b6f8fdc7e0f9`)
+
+**Verdict: inherent pass-order tradeoff — close `PLIRON_SROA_PRE_MC` as hold / do not flip.** Both regressions stem from the same cause: running `sroa` **before** `memcpyopt` (and `nowrite`/`nocap`/`sroa-fwd`/`phisimp`) denies `memcpyopt` the temp-to-temp copy chains it exists to erase, forcing `sroa` to make irreversible scalarization decisions on raw pre-collapsed IR.
+
+### `rust-json` (`+1.081%` ins / `+3.77%` cyc under `pre_mc2`; `+1.188%` ins under `pre_mc1`)
+
+Changed `serde_core::de::Deserialize` functions (identical blowup in both `pre_mc1` and `pre_mc2`):
+
+| Function | `base -> pre_mc2` bytes (insns) | Opcode shift (`pre_mc2` vs `base`) |
+|---|---|---|
+| `User::deserialize` (`visit_map`/`seq`) | `9,040 -> 10,368 B` (`+1,328 B`) | — |
+| `User::deserialize` (inner) | `3,952 -> 4,800 B` (`+848 B`, `3,354 -> 3,902` insns, **`+548`**) | `ldr +249`, `stur +243`, `stp +96`, `ldur +71`, `ldp +65`, **`mov.d 16->0`, `dup.2d 16->0`** |
+| `Profile::deserialize` | `2,304 -> 3,056 B` (`+752 B`, `1,376 -> 1,573` insns, **`+197`**) | `ldur +97`, `stur +86`, `stp +22`, `ldp +13`, **`mov.d 13->0`, `dup.2d 13->0`** |
+| `Post::deserialize` | `2,352 -> 2,832 B` (`+480 B`, `1,896 -> 1,986` insns, **`+90`**) | `stur +74`, `ldur +71`, `stp +17`, `ldp +15`, **`mov.d 13->0`, `dup.2d 13->0`** |
+
+IR trace on `Profile::deserialize`:
+- `base`: `instcombine` `111/71` (`alloca/memcpy`) -> `memcpyopt` **`64/24`** (erased **47** temp copies) -> `sroa` **`76/11`** (`1,951` lines, `147 ld`, `169 st`, **`2` `movewhole`, `2` `perslice`**). The `120–128 B` `Profile` / `Result<Profile, Error>` aggregates (`v34202`, `v34192`, `v34196`, `v34584`) and `String` (`24 B`) fields keep `11` whole vector `memcpy`s.
+- `pre_mc2`: `sroa-pre` runs before `memcpyopt`, turning `Profile::deserialize` into **`171/0`** (`2,728` lines, `231 ld`, **`417 st (+248)`**, **`1` `movewhole`, `13` `perslice`**). All five `120–128 B` allocas (`v34202`, `v34192`, `v34196`, `v34584`, `v34201`) are reduced to 3-line dead `alloca + lifetime.{start,end}` stubs.
+- **Domino cascade**: splitting an upstream `120 B` temp (`v34201`) into 15 scalar `load`/`store` pairs targeting `v34202` erases `whole_copy` on `v34202`, disabling `MOVEWHOLE` downstream and shattering the entire aggregate into scalar spills (losing every `16 B` `mov.d`/`dup.2d` copy).
+
+### `varint_postcard` (`+2.859%` ins / `+3.02%` cyc under `pre_mc2`; `+34.483%` ins under `pre_mc1`)
+
+Single hot symbol: `kernels::varint::sum_postcard` (`base 1,168 B` / 294 lines, `pre_mc2 1,184 B` / 297 lines, `pre_mc1 1,328 B` / 332 lines):
+- **`base`**: `instcombine` `124/36` (`alloca/memcpy`) -> `memcpyopt` **`90/2`** (erased **34** `Rec` temp copies, including `v51633` `24 B`, `v51635` `40 B`, `v51692` `24 B`) -> `sroa` `166/0` (`3,412` lines, `gep=63`, `shl=71`, `lshr=27`, `or=71`, `and=129`, `zext=118`, `trunc=137`).
+- **`pre_mc2` (`+2.86%`)**: `sroa-pre` runs before `memcpyopt`, splitting `v51633`/`v51635`/`v51692` to dead stubs first (`183/0`, `3,480` lines), leaving **`+2` extra `i64` `shl`/`lshr`/`or`/`and`/`zext`/`trunc` ops** (`shl=73, lshr=29, or=73, and=131, zext=120, trunc=139`). In the hot loop, `base`'s 3-instruction accumulate (`add x30, x7, x11, lsr #32; add x30, x30, x4; add x30, x30, w8, uxth`) becomes 5 instructions (`uxth w30, w6; add x5, x7, x11, lsr #32; extr x30, x30, x11, #0x20; add x4, x5, x4; add x30, x4, x30, lsr #32`).
+- **`pre_mc1` (`+34.48%`)**: after `sroa-pre` leaves `183` allocas (`16 B: 38, 8 B: 41`), the **second `sroa`** splits 4 more `16 B` allocas into 9 `8 B` allocas (`16 B: 34, 8 B: 50`, `gep 63 -> 29`), destroying **all 9 `bfi` instructions** (`ldrsb`/`uxtb`/`bfi` -> `ldrb`/`and`/`orr`, `mov 11->29`, `csel 6->14`, `tst 0->8`, plus a callee-save `str x19`).
+
+### Why this does not yield to a clean `pre_mc2` flip
+
+A `MOVEWHOLE`-destination guard inside `sroa-pre` would only patch the `120 B` `rust-json` cascade — it does not fix `sum_postcard` (whose `v51633`/`v51635`/`v51692` are `24–40 B` temp chains that `memcpyopt` must erase before `sroa`), nor does it fix the fact that `pre_mc2`'s main runtime win (`lz4_roundtrip 1.156 -> 1.118x`) is a side effect of interfering with `PATHWIN`'s 24 cold `Err` copy forwards in `decompress` rather than an intrinsic early-`sroa` win. Keep `memcpyopt -> sroa` as the default pipeline order and leave `PLIRON_SROA_PRE_MC` default-off.
+
+
