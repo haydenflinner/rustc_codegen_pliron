@@ -33,12 +33,14 @@ Replaces the 4-way probe `PLIRON_MEMCPYOPT_PW_MODE` (`=1..4`). Under
 `PLIRON_MEMCPYOPT_PW_LOOP=1`, `PATHWIN` stays enabled for:
 - `sret` destinations (`sret_args.contains(&dbase)` — preserves `dsa`
   `step_one`),
-- full-range writers (`[0, n)`), and
+- full-coverage writers (`writers_cover(&writers, n)` — union of writer
+  ranges covers `[0, n)`, preserving field-by-field struct inits such as
+  `cond_copy_in_loop_hidden_*` while blocking partial `Err` writes), and
 - partial non-`sret` writes whose writers and copy are all at loop depth 0.
 
 `Dom::loop_depths` is cached lazily once per function inside
 `memcpyopt_fn` (`loops: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>`).
-Regression unit test: `memcpyopt::tests::pw_loop_gates_partial_non_sret_in_loop`.
+Regression unit test: `memcpyopt::memset_fwd_tests::pw_loop_gates_partial_non_sret_in_loop`.
 
 Probe results for `PW_MODE` (`=4` == `PW_LOOP`):
 - `appbench-ext` `lz4_roundtrip`: `1.151..1.155x` -> `1.123..1.127x`

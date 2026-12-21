@@ -104,6 +104,26 @@ fn op_dominates(
 /// stay conservative (forwarding cold error-path partial writes into a
 /// hot loop body forces `sroa` to preserve unwritten bytes as loop-carried
 /// phis — `lz4_flex`'s `decompress` grew 2 -> 15 header params).
+/// Whether the union of `writers` covers every byte in `[0, n)`.
+/// Unlike a single `(0, n)` check, this still treats a field-by-field
+/// struct init (`[0, 8)` + `[8, 16)`) as full coverage while blocking
+/// genuinely partial writes (`Err` tag 8 B into a 24 B `Result` slot).
+fn writers_cover(writers: &[(Ptr<Operation>, u64, u64)], n: u64) -> bool {
+    let mut ranges: Vec<(u64, u64)> = writers.iter().map(|&(_, a, b)| (a, b)).collect();
+    ranges.sort_unstable();
+    let mut end = 0u64;
+    for (lo, hi) in ranges {
+        if lo > end {
+            return false;
+        }
+        end = end.max(hi);
+        if end >= n {
+            return true;
+        }
+    }
+    end >= n
+}
+
 fn pathwin_ok_for(
     ctx: &Context,
     st: &State,
@@ -1316,7 +1336,7 @@ fn try_forward_sret(
                 f,
                 sret_args,
                 dbase,
-                lo == 0 && hi == n,
+                writers_cover(&writers, n),
                 &[w, m],
             );
             if any_between(ctx, st, dom, f, m, w, &set, pw_ok) {
@@ -1443,7 +1463,7 @@ fn try_forward_sret(
             f,
             sret_args,
             dbase,
-            writers.iter().all(|&(_, a, b)| a == 0 && b == n),
+            writers_cover(&writers, n),
             &pw_ops,
         );
         if any_between(ctx, st, dom, f, r, m, &set, pw_ok) {
@@ -7037,8 +7057,8 @@ mod memset_fwd_tests {
         let input = r#"
         builtin.module @m {
         ^b():
-          llvm.func @f: llvm.func <llvm.void (llvm.ptr, llvm.ptr, builtin.integer i1) variadic = false> [] {
-          ^entry(sret_p: llvm.ptr, local_p: llvm.ptr, c: builtin.integer i1):
+          llvm.func @f: llvm.func <llvm.void (llvm.ptr (0), llvm.ptr (0), builtin.integer i1) variadic = false> [] {
+          ^entry(sret_p: llvm.ptr (0), local_p: llvm.ptr (0), c: builtin.integer i1):
             llvm.br ^hdr()
           ^hdr():
             llvm.cond_br if c ^body() else ^exit()
