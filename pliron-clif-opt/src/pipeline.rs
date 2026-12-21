@@ -1633,8 +1633,8 @@ pub(crate) fn selected(p: &Pipe, quiet: bool) -> Vec<&'static Step> {
     }
 }
 
-/// `FnFlags` packed for the `SEL_MEMO` key — field order only.
-fn flags_key(f: &FnFlags) -> u64 {
+/// `FnFlags` packed for the `SEL_MEMO` and `stepcache` keys — field order only.
+pub(crate) fn flags_key(f: &FnFlags) -> u64 {
     (f.jumpthread as u64)
         | (f.unreach as u64) << 1
         | (f.peep as u64) << 2
@@ -1650,6 +1650,7 @@ fn flags_key(f: &FnFlags) -> u64 {
         | (f.loopvec as u64) << 12
         | (f.bcheck as u64) << 13
         | (f.slp as u64) << 14
+        | (f.keep_dbg_slots as u64) << 15
 }
 
 // r[impl clif.step.select]

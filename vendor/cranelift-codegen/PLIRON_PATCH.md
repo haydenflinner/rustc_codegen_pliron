@@ -35,6 +35,8 @@ are authoritative for what is present. Rebase-specific integration decisions:
 - upstream's new aarch64 `bitfield_move.isle` and `mov.isle` sources are part
   of the 0.138 base and are tracked as upstream files, not pliron patches.
 
+- **R10 audit (`src/machinst/vcode.rs` `EMITCSE`):** `EMITCSE` now checks `emitcse_is_remat_reload` (using `remat_def` + bounds-checked `regalloc.edit_vregs`) in addition to `dead_slots` for `Stack -> Reg` edits, so a rematerializable vreg sharing a spill slot with a plain vreg is neither dropped as a mirror hit nor recorded as mirroring the slot. Regression: `pliron-clif-opt/tests/r10_emitcse.rs`.
+
 The historical 0.137.3 sync-point discussion below is retained because most
 structural decisions are unchanged; read version references there as applying
 to the replayed series unless this section says otherwise.

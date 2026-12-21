@@ -94,10 +94,18 @@ fn writes_impl(
         };
     }
     if is!(CallOp) {
-        // A call itself only writes through its callee; invokes to
-        // write-free callees can't write before their pad either.
+        // A call itself only writes through its callee. An invoke of a
+        // relaxed `nowrite=false` callee may write on the unwind path into
+        // the caller's own landing pad (matches `nowrite.rs`), so only
+        // strictly `nowrite=true` invokes are write-free.
         return match direct_callee(ctx, st, op) {
-            Some(c) => !st.nowrite.contains_key(c),
+            Some(c) => {
+                if st.invokes.contains(op) {
+                    st.nowrite.get(c) != Some(&true)
+                } else {
+                    !st.nowrite.contains_key(c)
+                }
+            }
             None => true,
         };
     }
@@ -740,5 +748,88 @@ fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) {
                 op.insert_before(ctx, term);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::CallInfo;
+    use pliron::basic_block::BasicBlock;
+    use pliron::context::Context;
+    use pliron::builtin::op_interfaces::CallOpCallable;
+    use pliron::op::Op;
+    use pliron_llvm::ops::FuncOp;
+    use pliron_llvm::types::VoidType;
+
+    #[test]
+    fn r10_invoke_of_relaxed_nowrite_writes() {
+        let input = r#"
+        builtin.module @m {
+        ^b():
+          llvm.func @relaxed_writer: llvm.func <llvm.void() variadic = false> [] {
+          ^e():
+            llvm.return
+          }
+        }"#;
+        let mut ctx = Context::new();
+        let mod_op = pliron::parsable::parse_from_str(
+            pliron::irfmt::parsers::spaced(pliron::operation::Operation::top_level_parser()),
+            &mut ctx,
+            input,
+        )
+        .expect("parse fixture");
+        let fop = crate::inline::blocks(&ctx, mod_op)
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(&ctx, b))
+            .next()
+            .expect("func op");
+        let fty = Operation::get_op::<FuncOp>(fop, &ctx).unwrap().get_type(&ctx);
+        let bb = crate::inline::blocks(&ctx, fop)[0];
+        let pad = BasicBlock::new(&mut ctx, None, vec![]);
+        let call = CallOp::new(
+            &mut ctx,
+            CallOpCallable::Direct(pliron::identifier::Identifier::try_from("relaxed_writer").unwrap()),
+            fty,
+            vec![],
+        );
+        let op = call.get_operation();
+        op.insert_at_back(bb, &ctx);
+        let _ = VoidType::get(&ctx);
+        let mut st = State::default();
+        st.calls.insert(
+            op,
+            CallInfo {
+                fn_ty: fty.into(),
+                exts: Default::default(),
+                foreign: false,
+                cc: None,
+                tail: false,
+                nocap: None,
+                sret_nocap: false,
+                arg_extent: None,
+                arg_noalias: None,
+                arg_byval_ro: None,
+                arg_ro: None,
+                bb: false,
+                callee: Some("relaxed_writer".into()),
+                noret: false,
+            },
+        );
+        st.nowrite.insert("relaxed_writer".into(), false);
+        assert!(
+            !writes_impl(&ctx, &st, op, &FxHashSet::default()),
+            "plain call to nowrite=false does not write on normal continuation"
+        );
+        st.invokes.insert(op, (pad, false));
+        assert!(
+            writes_impl(&ctx, &st, op, &FxHashSet::default()),
+            "invoke of nowrite=false may write before landing pad"
+        );
+        st.nowrite.insert("relaxed_writer".into(), true);
+        assert!(
+            !writes_impl(&ctx, &st, op, &FxHashSet::default()),
+            "invoke of strict nowrite=true does not write"
+        );
     }
 }

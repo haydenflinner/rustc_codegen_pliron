@@ -180,6 +180,14 @@ Possible later consumers (design only):
   inline callees with real frequencies without a ThinLTO-style import.
 - **Sampling mode**: a PC→block map so periodic PC samples approximate
   counts with zero instrumentation overhead.
+- **Count-aware `small_copy_or_call` outlining**: `PLIRON_MEMFAST_OUTLINE=1`
+  saves `-34,128 B` on 14-crate `ctime-v3` (`serde-json -7,248 B`,
+  `regex-automata -14,292 B`) and improves top-8 `CMP` (`1.071x → 0.962x`),
+  but cannot flip default-on without profile counts because outlining hot
+  copies regresses x86-64 `serde_json` (`+5.508%` ins) and macOS
+  `lz4_roundtrip` (`+18%`–`+30%` wall). Gating outlining on `c == Some(0)`
+  or below-hot block counts keeps hot copies inline while capturing the
+  cold-copy size win (`docs/history/2026-12-20-memfast-small-outline.md`).
 
 ## Wasm
 

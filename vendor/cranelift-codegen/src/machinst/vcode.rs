@@ -5971,12 +5971,21 @@ impl<I: VCodeInst> VCode<I> {
                                 to.as_stack(),
                             ) {
                                 (_, Some(s), Some(r), _) => {
-                                    // A `dead_slots` reload is rematerialized: its
-                                    // spill store was never emitted and `DEADCONST`
-                                    // may have squashed the original def, so it
+                                    // A `dead_slots` reload is rematerialized, AND a
+                                    // rematerializable vreg may share spill slot `s`
+                                    // with a non-remat vreg (so `s` is NOT in
+                                    // `dead_slots`). Either way, emission executes
+                                    // `rematerialize(r)` instead of reading `s`: it
                                     // must never be dropped as a mirror hit or
-                                    // recorded as mirroring the dead slot.
-                                    if dead_slots.contains(&s.index()) {
+                                    // recorded as mirroring `s`.
+                                    let is_remat = pliron_emitcse_is_remat_reload(
+                                        &self.insts,
+                                        regalloc,
+                                        remat_def.as_ref(),
+                                        it,
+                                        r,
+                                    );
+                                    if dead_slots.contains(&s.index()) || is_remat {
                                         mirror.remove(&r);
                                     } else if mirror.get(&r) == Some(&s) {
                                         mirror_dead.insert(k);
@@ -8363,4 +8372,90 @@ fn cost_nopad_on() -> bool {
 fn deadconst_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PLIRON_DEADCONST").as_deref() != Ok("0"))
+}
+
+/// PLIRON (R10 audit): whether `EMITCSE` edit `it` (`Stack -> Reg(to)`)
+/// will be rematerialized at emission rather than reloaded from its spill
+/// slot. Checks `remat_def` directly instead of only `dead_slots`, because
+/// a rematerializable vreg can share a spill slot with a plain vreg (leaving
+/// the slot out of `dead_slots`).
+#[doc(hidden)]
+pub fn pliron_emitcse_is_remat_reload<I: MachInst>(
+    insts: &[I],
+    regalloc: &regalloc2::Output,
+    remat_def: Option<&crate::FxHashMap<usize, usize>>,
+    it: &InstOrEdit,
+    to: PReg,
+) -> bool {
+    let (Some(m), InstOrEdit::Edit(edit)) = (remat_def, it) else {
+        return false;
+    };
+    let edit_sz = core::mem::size_of::<(regalloc2::ProgPoint, Edit)>();
+    if regalloc.edits.is_empty() || edit_sz == 0 {
+        return false;
+    }
+    let base = regalloc.edits.as_ptr() as usize;
+    let off = core::mem::offset_of!((regalloc2::ProgPoint, Edit), 1);
+    let at = (*edit as *const Edit) as usize;
+    let end = base + regalloc.edits.len() * edit_sz;
+    if at < base + off || at >= end {
+        return false;
+    }
+    let ei = (at - base - off) / edit_sz;
+    regalloc
+        .edit_vregs
+        .get(ei)
+        .copied()
+        .flatten()
+        .and_then(|v| m.get(&v.vreg()))
+        .is_some_and(|&di| insts[di].rematerialize(Writable::from_reg(Reg::from(to))).is_some())
+}
+
+/// Self-test hook for `pliron-clif-opt/tests/r10_emitcse.rs` (cranelift-codegen's
+/// own test binary requires workspace-external dev-deps).
+#[doc(hidden)]
+pub fn pliron_emitcse_shared_slot_selftest() -> (bool, bool, bool) {
+    #[cfg(feature = "arm64")]
+    let inst = crate::isa::aarch64::inst::Inst::MovWide {
+        op: crate::isa::aarch64::inst::MoveWideOp::MovZ,
+        rd: Writable::from_reg(Reg::from(regalloc2::PReg::new(0, regalloc2::RegClass::Int))),
+        imm: crate::isa::aarch64::inst::MoveWideConst { bits: 42, shift: 0 },
+        size: crate::isa::aarch64::inst::OperandSize::Size64,
+    };
+    #[cfg(all(not(feature = "arm64"), feature = "x86"))]
+    let inst = crate::isa::x64::Inst::imm(
+        crate::isa::x64::OperandSize::Size32,
+        42,
+        Writable::from_reg(Reg::from(regalloc2::PReg::new(0, regalloc2::RegClass::Int))),
+    );
+    let slot = regalloc2::SpillSlot::new(0);
+    let preg = regalloc2::PReg::new(0, regalloc2::RegClass::Int);
+    let v_remat = regalloc2::VReg::new(10, regalloc2::RegClass::Int);
+    let v_plain = regalloc2::VReg::new(11, regalloc2::RegClass::Int);
+    let pp = regalloc2::ProgPoint::before(regalloc2::Inst::new(0));
+    let edits = vec![
+        (pp, Edit::Move { from: Allocation::stack(slot), to: Allocation::reg(preg) }),
+        (pp, Edit::Move { from: Allocation::stack(slot), to: Allocation::reg(preg) }),
+    ];
+    let ra = regalloc2::Output {
+        edits,
+        edit_vregs: vec![Some(v_remat), Some(v_plain)],
+        allocs: vec![],
+        inst_alloc_offsets: vec![],
+        num_spillslots: 1,
+        debug_locations: vec![],
+        stats: Default::default(),
+    };
+    let insts = vec![inst];
+    let mut remat_def = crate::FxHashMap::default();
+    remat_def.insert(v_remat.vreg(), 0usize);
+    let it_remat = InstOrEdit::Edit(&ra.edits[0].1);
+    let it_plain = InstOrEdit::Edit(&ra.edits[1].1);
+    let outside = Edit::Move { from: Allocation::stack(slot), to: Allocation::reg(preg) };
+    let it_out = InstOrEdit::Edit(&outside);
+    (
+        pliron_emitcse_is_remat_reload(&insts, &ra, Some(&remat_def), &it_remat, preg),
+        pliron_emitcse_is_remat_reload(&insts, &ra, Some(&remat_def), &it_plain, preg),
+        pliron_emitcse_is_remat_reload(&insts, &ra, Some(&remat_def), &it_out, preg),
+    )
 }

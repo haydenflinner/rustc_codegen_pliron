@@ -833,6 +833,57 @@ fn region_reps(
     rep
 }
 
+/// Hash every mutable `Pipe` fact table read by steps (`nonnull`, `frozen`,
+/// `noalias`, `scoped_na`, `deref`, `operand_frozen`, `vfacts`). Shared by
+/// `fn_inputs` and `step_state_hash` so intra-pipeline mutations (e.g.
+/// `pipeline.rs:3384-3392`, `carry_one`) never miss invalidation.
+fn hash_mutable_facts(
+    h: &mut Sha,
+    p: &Pipe,
+    rep_of: &dyn Fn(&pliron::context::Ptr<pliron::basic_block::BasicBlock>) -> u64,
+) {
+    seq_hash(h, p.nonnull.iter());
+    seq_hash(h, p.frozen.iter());
+    seq_hash(h, p.noalias.iter());
+    seq_hash(h, p.scoped_na.iter());
+    seq_hash(h, p.deref.iter());
+    seq_hash(
+        h,
+        p.operand_frozen.iter().map(|(v, es)| {
+            (
+                v.index(),
+                es.iter().map(|(x, r)| (*x, rep_of(r))).collect::<Vec<_>>(),
+            )
+        }),
+    );
+    seq_hash(
+        h,
+        p.vfacts
+            .range
+            .iter()
+            .map(|(&v, &(bits, s, e))| (v.index(), bits, s, e)),
+    );
+    seq_hash(
+        h,
+        p.vfacts
+            .nw
+            .iter()
+            .map(|(&v, nw)| (v.index(), nw.bits, nw.op, nw.args[0].index(), nw.args[1].index())),
+    );
+    seq_hash(
+        h,
+        p.vfacts.gep_nuw.iter().map(|(&v, g)| {
+            (
+                v.index(),
+                g.args[0].index(),
+                g.args[1].index(),
+                g.const_off,
+                g.scaled_off.map(|(idx, s)| (idx.index(), s)),
+            )
+        }),
+    );
+}
+
 /// Everything a step can observe besides the function: the FnLower
 /// fact maps plus target/config fields. Hashed once per function.
 fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
@@ -844,24 +895,16 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
         reps.get(r).copied().unwrap_or(1 << 63 | r.ord() as u64)
     };
     let mut h = Sha(sha2::Sha256::new());
-    seq_hash(&mut h, p.nonnull.iter());
-    seq_hash(&mut h, p.frozen.iter());
-    seq_hash(&mut h, p.noalias.iter());
-    seq_hash(&mut h, p.scoped_na.iter());
-    seq_hash(&mut h, p.deref.iter());
-    seq_hash(&mut h, p.nowrite.iter());
-    seq_hash(&mut h, p.call_frozen.iter());
-    seq_hash(&mut h, p.scoped.iter().map(|(i, r)| (i.index(), rep_of(r))));
-    seq_hash(&mut h, p.invariant.iter());
+    // `vfacts` and the six mutable `Pipe` fact tables are hashed via a
+    // shared helper so `fn_inputs` and `step_state_hash` never drift.
+    hash_mutable_facts(&mut h, p, &rep_of);
     seq_hash(
         &mut h,
-        p.operand_frozen.iter().map(|(v, es)| {
-            (
-                v.index(),
-                es.iter().map(|(x, r)| (*x, rep_of(r))).collect::<Vec<_>>(),
-            )
-        }),
+        p.scoped.iter().map(|(i, r)| (i.index(), rep_of(r))),
     );
+    seq_hash(&mut h, p.invariant.iter());
+    seq_hash(&mut h, p.nowrite.iter());
+    seq_hash(&mut h, p.call_frozen.iter());
     seq_hash(
         &mut h,
         p.block_region.iter().map(|(b, r)| (b.index(), rep_of(r))),
@@ -880,27 +923,6 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     );
     seq_hash(&mut h, p.lifetimes.iter());
     seq_hash(&mut h, p.nocap.iter().map(|(&k, &v)| (k, v)));
-    // rustc's value facts are compilation inputs exactly like the
-    // fact tables above: two instantiations with byte-identical
-    // bodies can still carry different load ranges/no-wrap flags
-    // (rustc emits them per-instance), and a hit replaying output
-    // compiled under different facts compiles a different function.
-    // Keyed positionally like the rest.
-    seq_hash(
-        &mut h,
-        p.vfacts.range.iter().map(|(&v, &(bits, s, e))| (v.index(), bits, s, e)),
-    );
-    seq_hash(
-        &mut h,
-        p.vfacts.nw.iter().map(|(&v, nw)| (v.index(), nw.bits)),
-    );
-    seq_hash(
-        &mut h,
-        p.vfacts
-            .gep_nuw
-            .iter()
-            .map(|(&v, g)| (v.index(), g.const_off, g.scaled_off.map(|(_, s)| s))),
-    );
     seq_hash(&mut h, p.nounwind.iter());
     seq_hash(&mut h, p.wclean.iter().map(|&(i, a)| (i.index(), a)));
     seq_hash(
@@ -929,10 +951,9 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
         p.tcfg.page_size_align_log2,
     )
         .hash(&mut h);
-    // `p.flags` deliberately excluded: flag fields are only read by
-    // `Gate::ok` before a step runs — a flip changes *which* steps run
-    // (caught by `PipeVariant::ran`), not what a running step sees, and
-    // flag reads through the config accessors land in the read-set.
+    // R10 audit: step bodies read `p.flags` directly (`keep_dbg_slots`,
+    // `loopvec`, `Loadfwd`, `Dse`, `slot_dse`, `indvars`), not only `Gate::ok`.
+    crate::pipeline::flags_key(p.flags).hash(&mut h);
     // `p.unopt` keys *which* steps run like the flag fields — a dead-
     // candidate fn must not replay a full-pipeline variant nor publish
     // one (uncached output would diverge either way).
@@ -1562,6 +1583,11 @@ fn step_state_hash(p: &Pipe) -> [u8; 32] {
     );
     seq_hash(&mut h, p.lifetimes.iter());
     seq_hash(&mut h, p.edge_kills.iter());
+    let reps = region_reps(p);
+    let rep_of = |r: &pliron::context::Ptr<pliron::basic_block::BasicBlock>| -> u64 {
+        reps.get(r).copied().unwrap_or(1 << 63 | r.ord() as u64)
+    };
+    hash_mutable_facts(&mut h, p, &rep_of);
     h.0.finalize().into()
 }
 
@@ -2039,5 +2065,116 @@ mod tests {
             fn_names, None,
             "unresolved namespace-0 function with empty uen_syms must not publish verbatim"
         );
+    }
+
+    #[test]
+    fn r10_stepcache_keys_cover_vfacts_flags_and_mutable_tables() {
+        use cranelift_codegen::ir::Opcode;
+        let isa = make_isa(false);
+        let empty = FxHashMap::default();
+        let key_with = |f: &dyn Fn(&mut Pipe)| -> [u8; 32] {
+            with_test_pipe(isa.as_ref(), &empty, |p| {
+                f(p);
+                let mut an = Analysis::default();
+                fn_inputs(p, &mut an)
+            })
+        };
+        let step_with = |f: &dyn Fn(&mut Pipe)| -> [u8; 32] {
+            with_test_pipe(isa.as_ref(), &empty, |p| {
+                f(p);
+                step_state_hash(p)
+            })
+        };
+        let v0 = Value::from_u32(0);
+        let v1 = Value::from_u32(1);
+        let v2 = Value::from_u32(2);
+        let v3 = Value::from_u32(3);
+        let v4 = Value::from_u32(4);
+
+        // Bug #2: vfacts.nw.{op, args} must distinguish keys.
+        let nw_add = key_with(&|p| {
+            p.vfacts.nw.insert(
+                v2,
+                crate::vfacts::Nw {
+                    bits: crate::vfacts::NUW,
+                    op: Opcode::Iadd,
+                    args: [v0, v1],
+                },
+            );
+        });
+        let nw_sub = key_with(&|p| {
+            p.vfacts.nw.insert(
+                v2,
+                crate::vfacts::Nw {
+                    bits: crate::vfacts::NUW,
+                    op: Opcode::Isub,
+                    args: [v0, v1],
+                },
+            );
+        });
+        let nw_arg = key_with(&|p| {
+            p.vfacts.nw.insert(
+                v2,
+                crate::vfacts::Nw {
+                    bits: crate::vfacts::NUW,
+                    op: Opcode::Iadd,
+                    args: [v0, v3],
+                },
+            );
+        });
+        assert_ne!(nw_add, nw_sub, "vfacts.nw.op must affect fn_inputs");
+        assert_ne!(nw_add, nw_arg, "vfacts.nw.args must affect fn_inputs");
+
+        // Bug #3: vfacts.gep_nuw.{args, scaled_off.0} must distinguish keys.
+        let gn_a = key_with(&|p| {
+            p.vfacts.gep_nuw.insert(
+                v2,
+                crate::vfacts::GepNuw {
+                    args: [v0, v1],
+                    const_off: None,
+                    scaled_off: Some((v3, 2)),
+                },
+            );
+        });
+        let gn_idx = key_with(&|p| {
+            p.vfacts.gep_nuw.insert(
+                v2,
+                crate::vfacts::GepNuw {
+                    args: [v0, v1],
+                    const_off: None,
+                    scaled_off: Some((v4, 2)),
+                },
+            );
+        });
+        let gn_arg = key_with(&|p| {
+            p.vfacts.gep_nuw.insert(
+                v2,
+                crate::vfacts::GepNuw {
+                    args: [v0, v4],
+                    const_off: None,
+                    scaled_off: Some((v3, 2)),
+                },
+            );
+        });
+        assert_ne!(gn_a, gn_idx, "vfacts.gep_nuw.scaled_off.0 must affect fn_inputs");
+        assert_ne!(gn_a, gn_arg, "vfacts.gep_nuw.args must affect fn_inputs");
+
+        // Bug #4 & #9: flags_key (incl. keep_dbg_slots) must affect fn_inputs.
+        let mut f_dbg = crate::pipeline::FnFlags::default();
+        f_dbg.keep_dbg_slots = true;
+        let k_plain = crate::pipeline::flags_key(&crate::pipeline::FnFlags::default());
+        let k_dbg = crate::pipeline::flags_key(&f_dbg);
+        assert_ne!(k_plain, k_dbg, "flags_key must include keep_dbg_slots");
+
+        // Bug #5: step_state_hash must cover nonnull and vfacts mutations.
+        let sh0 = step_with(&|_| {});
+        let sh_nn = step_with(&|p| {
+            p.nonnull.insert(v0);
+        });
+        let sh_vf = step_with(&|p| {
+            p.vfacts.range.insert(v0, (8, 0, 1));
+        });
+        assert_ne!(sh0, sh_nn, "step_state_hash must cover p.nonnull");
+        assert_ne!(sh0, sh_vf, "step_state_hash must cover p.vfacts.range");
     }
 }

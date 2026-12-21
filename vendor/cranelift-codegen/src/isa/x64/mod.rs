@@ -28,6 +28,7 @@ mod abi;
 mod inst;
 mod lower;
 pub mod settings;
+pub(crate) use inst::args::OperandSize;
 
 #[cfg(feature = "unwind")]
 pub use inst::unwind::systemv::create_cie;

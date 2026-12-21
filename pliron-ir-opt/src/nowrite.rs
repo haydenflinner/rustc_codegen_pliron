@@ -276,9 +276,14 @@ pub fn run(ctx: &Context, st: &mut State) {
                 }
                 if is!(CallOp) {
                     let inv = st.invokes.contains(op);
-                    let unr = os
-                        .get(k + 1)
-                        .is_some_and(|&n| Operation::is_op::<UnreachableOp>(n, ctx));
+                    // A tail call *is* the caller's exit: `unreachable` after
+                    // it can't hide writes from a normal return (matches
+                    // `can_ret` above and `willreturn.rs`).
+                    let tail = st.calls.get(op).is_some_and(|ci| ci.tail);
+                    let unr = !tail
+                        && os
+                            .get(k + 1)
+                            .is_some_and(|&n| Operation::is_op::<UnreachableOp>(n, ctx));
                     match direct_callee(ctx, st, op) {
                         Some(c) => {
                             let cid = ids.id(c);
@@ -419,5 +424,98 @@ mod tests {
             assert_eq!(fs[f as usize], s.contains(&f), "strict mismatch on {f}");
             assert_eq!(fr[f as usize], r.contains(&f), "on_return mismatch on {f}");
         }
+    }
+
+    #[test]
+    fn r10_tail_call_before_unreachable_still_writes_on_return() {
+        use crate::state::{CallInfo, FuncInfo};
+        use pliron::builtin::op_interfaces::CallOpCallable;
+        use pliron::op::Op;
+        use pliron_llvm::ops::FuncOp;
+
+        let input = r#"
+        builtin.module @m {
+        ^b():
+          llvm.func @caller: llvm.func <llvm.void() variadic = false> [] {
+          ^e():
+            llvm.unreachable
+          }
+        }"#;
+        let mut ctx = Context::new();
+        let mod_op = pliron::parsable::parse_from_str(
+            pliron::irfmt::parsers::spaced(pliron::operation::Operation::top_level_parser()),
+            &mut ctx,
+            input,
+        )
+        .expect("parse fixture");
+        let fop = blocks(&ctx, mod_op)
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(&ctx, b))
+            .next()
+            .expect("func op");
+        let fty = Operation::get_op::<FuncOp>(fop, &ctx).unwrap().get_type(&ctx);
+        let entry = blocks(&ctx, fop)[0];
+        let unr = crate::inline::ops(&ctx, entry)[0];
+        let call = CallOp::new(
+            &mut ctx,
+            CallOpCallable::Direct(pliron::identifier::Identifier::try_from("ext_writer").unwrap()),
+            fty,
+            vec![],
+        );
+        let cop = call.get_operation();
+        cop.insert_before(&ctx, unr);
+
+        let mut st = State::default();
+        st.funcs.insert(
+            "caller".into(),
+            FuncInfo {
+                op: fop,
+                ty: fty.into(),
+                linkage: pliron_ir_opt_linkage(),
+                exts: Default::default(),
+                no_inline: false,
+                always_inline: false,
+                inline_hint: false,
+                cold: false,
+                nounwind: false,
+                odr: false,
+                sret_ty: None,
+                frozen: vec![],
+                noalias: vec![],
+                nonnull: vec![],
+                ret_nonnull: 0,
+                nparams: 0,
+                tail_cc: false,
+                target_features: 0,
+            },
+        );
+        st.calls.insert(
+            cop,
+            CallInfo {
+                fn_ty: fty.into(),
+                exts: Default::default(),
+                foreign: false,
+                cc: None,
+                tail: true,
+                nocap: None,
+                sret_nocap: false,
+                arg_extent: None,
+                arg_noalias: None,
+                arg_byval_ro: None,
+                arg_ro: None,
+                bb: false,
+                callee: Some("ext_writer".into()),
+                noret: false,
+            },
+        );
+        run(&ctx, &mut st);
+        assert!(
+            !st.nowrite.contains_key("caller"),
+            "tail call to unknown writer followed by unreachable must not be marked nowrite=false"
+        );
+    }
+
+    fn pliron_ir_opt_linkage() -> cranelift_module::Linkage {
+        cranelift_module::Linkage::Local
     }
 }

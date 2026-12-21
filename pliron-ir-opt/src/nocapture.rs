@@ -124,6 +124,9 @@ fn solve_mask_fixpoint(
                     } else {
                         callers.entry((c, k)).or_default().push((f, m));
                     }
+                } else {
+                    // Params past `MAX_PARAMS - 1` are always treated as captured.
+                    *out.entry(f).or_insert(0) |= m;
                 }
             }
         }
@@ -222,6 +225,7 @@ ascent::ascent! {
     relation keeps(u32, u32);
     keeps(c, k) <-- arg(_, c, k, _), !nparams(c, _);
     keeps(c, k) <-- arg(_, c, k, _), nparams(c, n), if *k >= *n;
+    keeps(c, k) <-- arg(_, c, k, _), if *k >= MAX_PARAMS;
     keeps(c, k) <-- arg(_, c, k, _), captured(c, k);
 
     relation captured(u32, u32);
@@ -1983,5 +1987,38 @@ mod capsum_tests {
             &seed_map,
         );
         assert_eq!(got_wf, want_wf, "CapNode::wf mismatch");
+    }
+
+    #[test]
+    fn r10_solve_mask_fixpoint_captures_arg_past_max_params() {
+        let input = r#"
+        builtin.module @m {
+        ^b():
+          llvm.func @f: llvm.func <llvm.void(llvm.ptr (0)) variadic = false> [] {
+          ^e(v0: llvm.ptr (0)):
+            llvm.return
+          }
+        }"#;
+        let ctx = &mut Context::new();
+        let mod_op = pliron::parsable::parse_from_str(
+            pliron::irfmt::parsers::spaced(pliron::operation::Operation::top_level_parser()),
+            ctx,
+            input,
+        )
+        .expect("parse fixture");
+        let fop = blocks(ctx, mod_op)
+            .into_iter()
+            .flat_map(|b| crate::inline::ops(ctx, b))
+            .next()
+            .expect("func op");
+        let entry = blocks(ctx, fop).into_iter().next().expect("entry block");
+        let v0 = entry.deref(ctx).get_argument(ctx, 0);
+        let param = vec![(v0, 0)];
+        let mut nparams_map = FxHashMap::default();
+        nparams_map.insert(1u32, 65u32);
+        // Caller f=0 passes param 0 as arg k=64 of callee c=1 (65 params).
+        let arg = vec![(0u32, 1u32, 64u32, v0)];
+        let got = solve_mask_fixpoint(&param, &[], &[], &nparams_map, &[], &[], &arg, &FxHashMap::default());
+        assert_eq!(got.get(&0).copied().unwrap_or(0) & 1, 1);
     }
 }
