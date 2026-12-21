@@ -70,6 +70,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // appbench-ext 5/5 `1.020/1.081/1.024`, kernels 19/19 clean.
     // Off switch: `PLIRON_INLINE_TWOPASS_ZERO_WARM=0`.
     "PLIRON_INLINE_TWOPASS_ZERO_WARM",
+    // 2026-12-21: invalidate `twopass_memo`, `twopass_spec_cache`, `lean_memo`,
+    // `specref_cache`, and `specref_lean_cache` when `inline::run` mutates a
+    // caller (matching `refsetups.remove` right above it), fixing stale cost
+    // cache hits on SCC cycles. `ctime-v3` -5,040 B (`syn -5,376 B`, `SIZ
+    // 1.1374 -> 1.1369x`, `CMP 1.151 -> 1.114x`, `wasm +0 B`); ARM64 heldout
+    // 8/8 `__text -640 B` (6/8 exact `+0 B`, `regex -256 B`, `rust-html-rewriter
+    // -384 B` on `cssparser::parse_until_before`); `appbench-ext` 5/5 `ins
+    // 1.082 -> 1.081x`, `wall 1.039 -> 1.024x`.
+    // Off switch: `PLIRON_INLINE_TWOPASS_INVAL=0`.
+    "PLIRON_INLINE_TWOPASS_INVAL",
     // 2026-12-20: `PLIRON_EDGESEL_CMP`: walk up to 4 single-predecessor `brif`
     // hops in `edgesel::run` collecting canonicalized scalar `IntCC` facts and
     // fold implied `select` / `brif` ops (removes redundant `cmp x22, x21; csel`
