@@ -768,8 +768,15 @@ macro_rules! pt {
         // `pliron_ir_<pass>` next to LLVM's own `LLVM_*` activities.
         let _pg = $prof.generic_activity(concat!("pliron_ir_", $n));
         let _t = std::time::Instant::now();
+        // `PLIRON_TIMING_CPU`: the pass's thread CPU time instead of wall
+        // (reporting only, as for the CLIF steps).
+        let _c = pliron_cfg::step_cpu_timing_on().then($crate::thread_cpu_ms);
         let _r = $e;
-        pliron_cfg::trace($n, _t.elapsed().as_secs_f64() * 1e3, $cgu);
+        let _ms = match _c {
+            Some(c) => $crate::thread_cpu_ms() - c,
+            None => _t.elapsed().as_secs_f64() * 1e3,
+        };
+        pliron_cfg::trace($n, _ms, $cgu);
         if pliron_cfg::env_set("PLIRON_MEM_MARK") {
             pliron_cfg::mark(concat!("pass ", $n));
         }

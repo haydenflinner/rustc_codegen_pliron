@@ -627,16 +627,17 @@ fn range_insert(rs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
     if lo >= hi {
         return;
     }
-    rs.push((lo, hi));
-    rs.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(rs.len());
-    for &(a, b) in rs.iter() {
-        match out.last_mut() {
-            Some(x) if a <= x.1 => x.1 = x.1.max(b),
-            _ => out.push((a, b)),
-        }
+    // `rs` is sorted with gaps between its intervals (every set here is
+    // built from empty by these functions): the new range absorbs the
+    // run of intervals it overlaps or touches, `[i, j)`.
+    let i = rs.partition_point(|&(_, b)| b < lo);
+    let j = rs.partition_point(|&(a, _)| a <= hi);
+    if i == j {
+        rs.insert(i, (lo, hi));
+        return;
     }
-    *rs = out;
+    rs[i] = (lo.min(rs[i].0), hi.max(rs[j - 1].1));
+    rs.drain(i + 1..j);
 }
 
 /// Does `[lo, hi)` intersect the interval set?
@@ -686,13 +687,21 @@ fn cap_route_ranges(rs: &mut Vec<(u64, u64)>) {
 }
 
 /// Union `add` into a normalized interval set; returns whether it grew.
+/// A range inside one interval of the (normalized) set adds nothing; any
+/// other non-empty range grows it, and the hull a cap may take is larger
+/// still. The set is capped on entry, so an unchanged set needs no cap.
 fn add_ranges(rs: &mut Vec<(u64, u64)>, add: &[(u64, u64)]) -> bool {
-    let before = rs.clone();
+    let mut grew = false;
     for &(lo, hi) in add {
-        range_insert(rs, lo, hi);
+        if lo < hi && !rs.iter().any(|&(a, b)| a <= lo && hi <= b) {
+            range_insert(rs, lo, hi);
+            grew = true;
+        }
     }
-    cap_route_ranges(rs);
-    *rs != before
+    if grew {
+        cap_route_ranges(rs);
+    }
+    grew
 }
 
 /// The `dst`-reader mirror scan, shared by the coverage and dominance
@@ -753,6 +762,19 @@ fn dst_reader_scan(
         }
     }
 
+    // One lookup per op: its `tmp` writer ranges and its `dst` touch.
+    type Info<'a> = (Option<&'a [(u64, u64)]>, Option<&'a BaseTouch>);
+    let mut info: FxHashMap<Ptr<Operation>, Info<'_>> = FxHashMap::default();
+    for (&o, wr) in &wmap {
+        info.insert(o, (Some(wr.as_slice()), None));
+    }
+    for (&o, access) in touch {
+        info.entry(o).or_insert((None, None)).1 = Some(access);
+    }
+    let is_reader = |o: &Ptr<Operation>| {
+        info.get(o).and_then(|e| e.1).is_some_and(|a| a.kind != TouchKind::Write)
+    };
+
     let mut steps = 0usize;
     let mut ops: Vec<Ptr<Operation>> = Vec::new();
     let mut bytes: Vec<(u64, u64)> = Vec::new();
@@ -764,15 +786,16 @@ fn dst_reader_scan(
         }
         ops.clear();
         b.deref(ctx).extend_vec(ctx, &mut ops);
-        let first_reader = ops
-            .iter()
-            .position(|o| touch.get(o).is_some_and(|a| a.kind != TouchKind::Write));
+        // The block's earliest reader, found when the break below first
+        // asks for it.
+        let mut first_reader: Option<Option<usize>> = None;
         for (pos, o) in ops.iter().copied().enumerate().rev() {
             steps += 1;
             if steps > DST_SCAN_BUDGET {
                 return Some("route scan over budget");
             }
-            if let Some(wr) = wmap.get(&o) {
+            let e = info.get(&o);
+            if let Some(&(Some(wr), _)) = e {
                 if wr.iter().any(|&(lo, hi)| range_overlaps(&bytes, lo, hi)) {
                     return Some("tmp write reaches a dst reader after the copy");
                 }
@@ -781,7 +804,7 @@ fn dst_reader_scan(
                 bytes.clear();
                 continue;
             }
-            let Some(access) = touch.get(&o) else {
+            let Some(&(_, Some(access))) = e else {
                 continue;
             };
             match access.kind {
@@ -807,7 +830,11 @@ fn dst_reader_scan(
             // Once the propagated bytes are gone and the earliest reader
             // in this block has been seeded, earlier ops cannot affect
             // any reader whose suffix passes through this block.
-            if bytes.is_empty() && first_reader.is_none_or(|r| pos <= r) {
+            if bytes.is_empty()
+                && first_reader
+                    .get_or_insert_with(|| ops.iter().position(is_reader))
+                    .is_none_or(|r| pos <= r)
+            {
                 break;
             }
         }
@@ -1044,6 +1071,9 @@ fn try_forward_sret(
         why!("dst base does not dominate all rebase sites");
     }
     let size = st.allocas.get(dbase).map(|x| x.0).or(param_dst).unwrap_or(u64::MAX);
+    // `dst`'s use-cone, walked once for every range asked about below
+    // (nothing changes the IR until the forward commits).
+    let mut dwalk: Option<Option<BaseWalk>> = None;
     // The caller sees a `noalias` parameter's pointee when the function
     // returns or unwinds, which a local slot it cannot reach is not: the
     // rewritten writers must not become visible before the copy would
@@ -1073,7 +1103,7 @@ fn try_forward_sret(
     // the home — `sret` and the byval arg can't share `dst`. Keep the
     // copy so `try_byval` fires (it only runs under PLIRON_BYVALHOME).
     if pliron_cfg::env_is("PLIRON_BYVALHOME", "1") {
-        let Some(t) = base_touches(ctx, st, dbase, size, 0, size) else {
+        let Some(t) = base_touches_in(ctx, st, &mut dwalk, dbase, size, 0, size) else {
             why!("dst use-cone not fully walkable");
         };
         let home_src = t.keys().any(|&c| {
@@ -1179,7 +1209,7 @@ fn try_forward_sret(
         if !tmp_esc {
             let t = match all_touch {
                 Some(t) => t,
-                None => match base_touches(ctx, st, dbase, size, 0, size) {
+                None => match base_touches_in(ctx, st, &mut dwalk, dbase, size, 0, size) {
                     Some(t) => t,
                     None => {
                         why!("dst use-cone not fully walkable");
@@ -1193,7 +1223,7 @@ fn try_forward_sret(
                 why!("tmp could promote; dst escapes to a call");
             }
         }
-        let Some(touch) = base_touches(ctx, st, dbase, size, doff, n) else {
+        let Some(touch) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff, n) else {
             why!("dst use-cone not fully walkable");
         };
         let wset: FxHashSet<Ptr<Operation>> = writers.iter().map(|&(w, _, _)| w).collect();
@@ -1242,12 +1272,23 @@ fn try_forward_sret(
         // `m`'s own block still poisons a wrap).
         let mut seen: FxHashSet<(Ptr<BasicBlock>, Option<Ptr<Operation>>, u64)> =
             FxHashSet::default();
+        // One lookup per op: a writer's piece mask, or `None` for a
+        // poisoning `dst` touch (no writer is poison).
+        let mut what: FxHashMap<Ptr<Operation>, Option<u64>> = FxHashMap::default();
+        for &o in &poison {
+            what.insert(o, None);
+        }
+        for (&w, &k) in &wmask {
+            what.insert(w, Some(k));
+        }
         let mut steps = 0usize;
+        let mut ops: Vec<Ptr<Operation>> = Vec::new();
         while let Some((b, upto, left)) = stack.pop() {
             if !seen.insert((b, upto, left)) {
                 continue;
             }
-            let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
+            ops.clear();
+            b.deref(ctx).extend_vec(ctx, &mut ops);
             let end = upto
                 .and_then(|u| ops.iter().position(|&o| o == u))
                 .unwrap_or(ops.len());
@@ -1257,15 +1298,15 @@ fn try_forward_sret(
                 if steps > 8192 {
                     why!("route scan over budget");
                 }
-                if let Some(&k) = wmask.get(&o) {
-                    left &= !k;
-                    if left == 0 {
-                        break;
+                match what.get(&o) {
+                    Some(&Some(k)) => {
+                        left &= !k;
+                        if left == 0 {
+                            break;
+                        }
                     }
-                    continue;
-                }
-                if poison.contains(&o) {
-                    why!("dst touched on an uncovered route");
+                    Some(None) => why!("dst touched on an uncovered route"),
+                    None => {}
                 }
             }
             if left == 0 {
@@ -1311,7 +1352,7 @@ fn try_forward_sret(
         // clobbered the accepted payload). The scan is over the whole
         // copy range, so it needs the range's own touch set — the
         // per-writer windows below only cover each writer's bytes.
-        let Some(dtouch) = base_touches(ctx, st, dbase, size, doff, n) else {
+        let Some(dtouch) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff, n) else {
             why!("dst use-cone not fully walkable");
         };
         if let Some(e) = dst_reader_scan(ctx, &dtouch, &writers, m, n) {
@@ -1322,7 +1363,7 @@ fn try_forward_sret(
         // the range keep reading `dst`'s old bytes, which is what they saw
         // before `m` ran anyway.
         for &(w, lo, hi) in &writers {
-            let Some(t) = base_touches(ctx, st, dbase, size, doff + lo, hi - lo) else {
+            let Some(t) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff + lo, hi - lo) else {
                 why!("dst use-cone not fully walkable");
             };
             let mut set: FxHashSet<Ptr<Operation>> = t.keys().copied().collect();
@@ -1444,7 +1485,7 @@ fn try_forward_sret(
         if !op_dominates(ctx, st, dom, f, m, r) {
             why!("post-copy read not dominated by the copy");
         }
-        let Some(t) = base_touches(ctx, st, dbase, size, doff + ro, rh - ro) else {
+        let Some(t) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff + ro, rh - ro) else {
             why!("dst use-cone not fully walkable");
         };
         let mut set: FxHashSet<Ptr<Operation>> = t.keys().copied().collect();
@@ -1564,11 +1605,22 @@ fn try_forward_sret(
             // scan ran out of budget and may have missed some.
             let mut hits: Vec<Ptr<Operation>> = Vec::new();
             let mut over = false;
+            // One lookup per op: `true` for a `dst` marker, `false` for a
+            // writer (a marker is never a writer).
+            let mut stop: FxHashMap<Ptr<Operation>, bool> = FxHashMap::default();
+            for &w in &wset {
+                stop.insert(w, false);
+            }
+            for &d in &dmarks {
+                stop.insert(d, true);
+            }
+            let mut ops: Vec<Ptr<Operation>> = Vec::new();
             'scan: while let Some((b, upto)) = stack.pop() {
                 if !seen.insert((b, upto)) {
                     continue;
                 }
-                let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
+                ops.clear();
+                b.deref(ctx).extend_vec(ctx, &mut ops);
                 let end = upto
                     .and_then(|u| ops.iter().position(|&o| o == u))
                     .unwrap_or(ops.len());
@@ -1579,14 +1631,10 @@ fn try_forward_sret(
                         over = true;
                         break 'scan;
                     }
-                    if dmarks.contains(&o) {
-                        if !hits.contains(&o) {
+                    if let Some(&mark) = stop.get(&o) {
+                        if mark && !hits.contains(&o) {
                             hits.push(o);
                         }
-                        cut = true;
-                        break;
-                    }
-                    if wset.contains(&o) {
                         cut = true;
                         break;
                     }
@@ -2391,7 +2439,70 @@ fn base_touches(
     off: u64,
     len: u64,
 ) -> Option<Touches> {
-    let mut out: Touches = FxHashMap::default();
+    base_walk(ctx, st, base, size).map(|w| w.touches(off, len))
+}
+
+/// [`base_touches`] for one `(base, size)` asked about several ranges:
+/// the walk runs once, on first need, and each range replays it. Only
+/// valid while the IR does not change (one forward candidate's checks).
+fn base_touches_in(
+    ctx: &Context,
+    st: &State,
+    cache: &mut Option<Option<BaseWalk>>,
+    base: Value,
+    size: u64,
+    off: u64,
+    len: u64,
+) -> Option<Touches> {
+    cache
+        .get_or_insert_with(|| base_walk(ctx, st, base, size))
+        .as_ref()
+        .map(|w| w.touches(off, len))
+}
+
+/// The part of [`base_touches`] that does not depend on the queried
+/// range: every access the use-cone walk met, in the order it met them
+/// (`(op, kind, (offset in base, width))`, no extent when unplaced), and,
+/// when the address escaped, the region's ops the wild scan classifies as
+/// possible touches, in region order. [`BaseWalk::touches`] replays both
+/// in that order, so the map (and its iteration order) is the one a
+/// direct walk for the range builds.
+struct BaseWalk {
+    acc: Vec<(Ptr<Operation>, TouchKind, Option<(u64, u64)>)>,
+    wild: Vec<Ptr<Operation>>,
+}
+
+impl BaseWalk {
+    fn touches(&self, off: u64, len: u64) -> Touches {
+        let mut out: Touches = FxHashMap::default();
+        for &(op, kind, range) in &self.acc {
+            match range {
+                Some((lo, width)) => {
+                    // Clip the access to the query and record it relative
+                    // to `off`; a zero-width access touches nothing.
+                    let qend = off.saturating_add(len);
+                    let a = lo.max(off);
+                    let b = lo.saturating_add(width).min(qend);
+                    if a < b {
+                        record_touch(&mut out, op, kind, Some((a - off, b - off)));
+                    }
+                }
+                None => record_touch(&mut out, op, kind, None),
+            }
+        }
+        // An op the cone placed in this range keeps its own touch; one
+        // it did not (outside the range, or never met) becomes `Other`.
+        for &op in &self.wild {
+            if !out.contains_key(&op) {
+                record_touch(&mut out, op, TouchKind::Other, None);
+            }
+        }
+        out
+    }
+}
+
+fn base_walk(ctx: &Context, st: &State, base: Value, size: u64) -> Option<BaseWalk> {
+    let mut acc: Vec<(Ptr<Operation>, TouchKind, Option<(u64, u64)>)> = Vec::new();
     let mut seen = 0usize;
     // The address left the use-def cone (stored as a value, used as an
     // index, turned into an integer): from then on any access through a
@@ -2420,7 +2531,7 @@ fn base_touches(
             if Operation::is_op::<GetElementPtrOp>(op, ctx) {
                 if i != 0 {
                     // The pointer is an index — it escapes as a scalar.
-                    record_touch(&mut out, op, TouchKind::Other, None);
+                    acc.push((op, TouchKind::Other, None));
                     escaped = true;
                     continue;
                 }
@@ -2457,7 +2568,7 @@ fn base_touches(
                 if !positional {
                     escaped = true;
                 }
-                record_touch(&mut out, op, TouchKind::Other, None);
+                acc.push((op, TouchKind::Other, None));
                 continue;
             }
             // Byte range of the access, when it is statically known.
@@ -2499,21 +2610,10 @@ fn base_touches(
                 }
                 (None, TouchKind::Other)
             };
-            match range {
-                Some((lo, width)) => {
-                    // Clip the access to the query and record it relative
-                    // to `off`; a zero-width access touches nothing.
-                    let qend = off.saturating_add(len);
-                    let a = lo.max(off);
-                    let b = lo.saturating_add(width).min(qend);
-                    if a < b {
-                        record_touch(&mut out, op, kind, Some((a - off, b - off)));
-                    }
-                }
-                None => record_touch(&mut out, op, kind, None),
-            }
+            acc.push((op, kind, range));
         }
     }
+    let mut wild_ops: Vec<Ptr<Operation>> = Vec::new();
     if escaped {
         // Reads and writes of `base` can now come through pointers the
         // cone never saw (`let r = &mut x;` kept in a closure environment
@@ -2537,9 +2637,6 @@ fn base_touches(
                 if n > 40_000 {
                     return None;
                 }
-                if out.contains_key(&op) {
-                    continue;
-                }
                 let o = op.deref(ctx);
                 let wild = if Operation::is_op::<LoadOp>(op, ctx) {
                     !elsewhere(o.get_operand(ctx, 0))
@@ -2562,12 +2659,12 @@ fn base_touches(
                         || Operation::is_op::<AtomicStoreOp>(op, ctx)
                 };
                 if wild {
-                    record_touch(&mut out, op, TouchKind::Other, None);
+                    wild_ops.push(op);
                 }
             }
         }
     }
-    Some(out)
+    Some(BaseWalk { acc, wild: wild_ops })
 }
 
 // `PLIRON_TRACE=pliron::memcpyopt=debug`: why a by-value copy was not
@@ -3075,6 +3172,71 @@ mod tests {
     use pliron::op::Op;
     use pliron::parsable::parse_from_str;
     use pliron_llvm::ops::{CallIntrinsicOp, FuncOp};
+
+    /// The in-place `range_insert` and the clone-free `add_ranges` give
+    /// the sets (and the "grew" answers) of the sort-and-merge versions
+    /// they replaced, on every normalized set the route scan can build.
+    #[test]
+    fn range_ops_match_sort_and_merge() {
+        fn insert_ref(rs: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+            if lo >= hi {
+                return;
+            }
+            rs.push((lo, hi));
+            rs.sort_unstable();
+            let mut out: Vec<(u64, u64)> = Vec::new();
+            for &(a, b) in rs.iter() {
+                match out.last_mut() {
+                    Some(x) if a <= x.1 => x.1 = x.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+            *rs = out;
+        }
+        fn add_ref(rs: &mut Vec<(u64, u64)>, add: &[(u64, u64)]) -> bool {
+            let before = rs.clone();
+            for &(lo, hi) in add {
+                insert_ref(rs, lo, hi);
+            }
+            cap_route_ranges(rs);
+            *rs != before
+        }
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |k: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % k
+        };
+        for _ in 0..20_000 {
+            let (mut a, mut b): (Vec<(u64, u64)>, Vec<(u64, u64)>) = (Vec::new(), Vec::new());
+            for _ in 0..rnd(40) {
+                let add: Vec<(u64, u64)> = (0..rnd(3) + 1)
+                    .map(|_| {
+                        let lo = rnd(64);
+                        (lo, lo + rnd(9))
+                    })
+                    .collect();
+                if rnd(4) == 0 {
+                    let (lo, hi) = (rnd(64), rnd(64));
+                    range_subtract(&mut a, lo, hi);
+                    cap_route_ranges(&mut a);
+                    range_subtract(&mut b, lo, hi);
+                    cap_route_ranges(&mut b);
+                } else if rnd(2) == 0 {
+                    assert_eq!(add_ranges(&mut a, &add), add_ref(&mut b, &add));
+                } else {
+                    for &(lo, hi) in &add {
+                        range_insert(&mut a, lo, hi);
+                        insert_ref(&mut b, lo, hi);
+                    }
+                    cap_route_ranges(&mut a);
+                    cap_route_ranges(&mut b);
+                }
+                assert_eq!(a, b);
+            }
+        }
+    }
 
     /// Parse `input`; register the memcpy in `st.intrinsics` and the two
     /// 8-byte allocas in `st.allocas` (builder-side tables the parser
