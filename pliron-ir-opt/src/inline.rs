@@ -4922,6 +4922,7 @@ fn store_src(
     preds: &Preds,
     load: Ptr<Operation>,
     mem: &mut FxHashSet<Ptr<Operation>>,
+    memo: Option<&mut PtrBaseMemo>,
 ) -> Option<Value> {
     let scan = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::frozen", tracing::Level::DEBUG);
@@ -4937,7 +4938,8 @@ fn store_src(
         return fail("volatile");
     }
     let addr = load.deref(ctx).get_operand(ctx, 0);
-    let Some((lb, ll, loff)) = ptr_base(ctx, st, preds, addr, mem) else {
+    let mut memo = memo;
+    let Some((lb, ll, loff)) = ptr_base_memo(ctx, st, preds, addr, mem, memo.as_deref_mut()) else {
         return fail("ptr_base");
     };
     let Some(loff) = loff else {
@@ -4950,7 +4952,7 @@ fn store_src(
     let pos = b.deref(ctx).iter(ctx).position(|o| o == load);
     let mut fuel = 32;
     store_src_in(
-        ctx, st, preds, lb, ll, loff, lsz, b, pos, &mut fuel, scan, load, mem,
+        ctx, st, preds, lb, ll, loff, lsz, b, pos, &mut fuel, scan, load, mem, memo,
     )
 }
 
@@ -4973,6 +4975,7 @@ fn store_src_in(
     scan: bool,
     load: Ptr<Operation>,
     mem: &mut FxHashSet<Ptr<Operation>>,
+    mut memo: Option<&mut PtrBaseMemo>,
 ) -> Option<Value> {
     loop {
         *fuel = fuel.checked_sub(1)?;
@@ -4999,7 +5002,9 @@ fn store_src_in(
                 let Some(n) = crate::sroa::const_int(ctx, st, od.get_operand(ctx, 2)) else {
                     return None;
                 };
-                let Some((db, dl, doff)) = ptr_base(ctx, st, preds, od.get_operand(ctx, 0), mem) else {
+                let Some((db, dl, doff)) =
+                    ptr_base_memo(ctx, st, preds, od.get_operand(ctx, 0), mem, memo.as_deref_mut())
+                else {
                     return None;
                 };
                 let Some(doff) = doff else { return None };
@@ -5007,7 +5012,7 @@ fn store_src_in(
                     let (lo, hi) = (doff, doff + n as i64);
                     if loff >= lo && loff + lsz <= hi {
                         let Some((sb2, sl2, soff2)) =
-                            ptr_base(ctx, st, preds, od.get_operand(ctx, 1), mem)
+                            ptr_base_memo(ctx, st, preds, od.get_operand(ctx, 1), mem, memo.as_deref_mut())
                         else {
                             return None;
                         };
@@ -5026,6 +5031,7 @@ fn store_src_in(
                             scan,
                             load,
                             mem,
+                            memo,
                         );
                     }
                     if hi <= loff || lo >= loff + lsz {
@@ -5040,7 +5046,8 @@ fn store_src_in(
             }
             if Operation::is_op::<StoreOp>(o, ctx) && !st.volatile.contains(o) {
                 let od = o.deref(ctx);
-                let (sb, sl, soff) = ptr_base(ctx, st, preds, od.get_operand(ctx, 1), mem)?;
+                let (sb, sl, soff) =
+                    ptr_base_memo(ctx, st, preds, od.get_operand(ctx, 1), mem, memo.as_deref_mut())?;
                 let soff = soff?;
                 let ssz = size_align(ctx, od.get_operand(ctx, 0).get_type(ctx)).0 as i64;
                 if sb == lb && sl == ll {
@@ -5115,10 +5122,24 @@ fn store_src_in(
             scan,
             load,
             mem,
+            memo.as_deref_mut(),
         )?;
         for &p in it {
             let pv = store_src_in(
-                ctx, st, preds, lb, ll, loff, lsz, p, None, fuel, scan, load, mem,
+                ctx,
+                st,
+                preds,
+                lb,
+                ll,
+                loff,
+                lsz,
+                p,
+                None,
+                fuel,
+                scan,
+                load,
+                mem,
+                memo.as_deref_mut(),
             );
             if pv != Some(v)
                 && !pv.is_some_and(|w| {
@@ -5207,7 +5228,7 @@ fn same_ptr(
                 // `(a, b)` tuple is rebuilt and re-spilled per diamond
                 // arm, so the arms' `b` values are distinct loads of
                 // what is nonetheless the same source pointer.
-                match store_src(ctx, st, preds, op, mem) {
+                match store_src(ctx, st, preds, op, mem, None) {
                     Some(sv) => v = sv,
                     None => return (v, off),
                 }
@@ -5250,14 +5271,40 @@ fn same_ptr(
 /// leaf position — so callers can match a recorded frozen leaf.
 /// `llvm.load` pointers forward through same-block stores — see
 /// `store_src`.
-fn ptr_base(
+type PtrBaseRes = Option<(Value, Option<usize>, Option<i64>)>;
+
+/// Memo for [`ptr_base_memo`] valid while the IR, `preds`, and
+/// `st.region_frozen` are unchanged.
+#[derive(Default)]
+struct PtrBaseMemo {
+    /// Chains that never entered `LoadOp` (`store_src`) — independent of
+    /// `mem`, so sound for both top-level and recursive callers.
+    pure: FxHashMap<Value, PtrBaseRes>,
+    /// Top-level results (`mem.is_empty()` on entry) — queried and filled
+    /// only when `mem.is_empty()` on entry so cycle cuts stay exact.
+    top: FxHashMap<Value, PtrBaseRes>,
+}
+
+fn ptr_base_memo(
     ctx: &Context,
     st: &State,
     preds: &Preds,
     mut v: Value,
     mem: &mut FxHashSet<Ptr<Operation>>,
-) -> Option<(Value, Option<usize>, Option<i64>)> {
+    mut memo: Option<&mut PtrBaseMemo>,
+) -> PtrBaseRes {
+    let start_v = v;
+    let top_level = mem.is_empty();
+    if let Some(m) = memo.as_deref() {
+        if let Some(&r) = m.pure.get(&start_v) {
+            return r;
+        }
+        if top_level && let Some(&r) = m.top.get(&start_v) {
+            return r;
+        }
+    }
     let mut off = Some(0i64);
+    let mut entered_load = false;
     let mut seen_small: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
     let mut seen_big: Option<FxHashSet<Value>> = None;
     let gep_tid = <GetElementPtrOp as Op>::get_concrete_op_info().1;
@@ -5266,13 +5313,13 @@ fn ptr_base(
     let asc_tid = <AddrSpaceCastOp as Op>::get_concrete_op_info().1;
     let ev_tid = <ExtractValueOp as Op>::get_concrete_op_info().1;
     let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
-    loop {
+    let res: PtrBaseRes = loop {
         if let Some(ref mut big) = seen_big {
             if !big.insert(v) {
-                return None;
+                break None;
             }
         } else if seen_small.contains(&v) {
-            return None;
+            break None;
         } else if seen_small.len() < 8 {
             seen_small.push(v);
         } else {
@@ -5292,7 +5339,7 @@ fn ptr_base(
             continue;
         }
         let Some(op) = v.defining_op() else {
-            return Some((v, None, off));
+            break Some((v, None, off));
         };
         let tid = Operation::op_type_id(op, ctx);
         if tid == gep_tid {
@@ -5312,7 +5359,7 @@ fn ptr_base(
             let agg = op.deref(ctx).get_operand(ctx, 0);
             let (s, n, _) = leaf_range(ctx, agg.get_type(ctx), &idx);
             if n != 1 {
-                return Some((v, None, off));
+                break Some((v, None, off));
             }
             // Same rule as the arg case: don't decompose a recorded
             // aggregate arg past its own leaf record.
@@ -5320,11 +5367,11 @@ fn ptr_base(
                 .region_frozen.get(agg)
                 .is_some_and(|rs| rs.iter().any(|&(ss, _, _)| ss as usize == s))
             {
-                return Some((agg, Some(s), off));
+                break Some((agg, Some(s), off));
             }
             match extract_leaf(ctx, preds, agg, s, 0) {
                 Some(l) => v = l,
-                None => return Some((agg, Some(s), off)),
+                None => break Some((agg, Some(s), off)),
             }
         } else if tid == load_tid {
             // A pointer fetched through memory — the comparator's args
@@ -5334,17 +5381,26 @@ fn ptr_base(
             // recursion: store pointers can themselves be load results,
             // and without it a value cycle overflows the stack (stage1
             // `core` did — SIGBUS).
+            entered_load = true;
             if mem.len() >= 64 || !mem.insert(op) {
-                return Some((v, None, off));
+                break Some((v, None, off));
             }
-            match store_src(ctx, st, preds, op, mem) {
+            match store_src(ctx, st, preds, op, mem, memo.as_deref_mut()) {
                 Some(sv) => v = sv,
-                None => return Some((v, None, off)),
+                None => break Some((v, None, off)),
             }
         } else {
-            return Some((v, None, off));
+            break Some((v, None, off));
+        }
+    };
+    if let Some(m) = memo.as_deref_mut() {
+        if !entered_load {
+            m.pure.insert(start_v, res);
+        } else if top_level {
+            m.top.insert(start_v, res);
         }
     }
+    res
 }
 
 /// `(bytes, region)` for a base resolved at leaf `bl`: an enclosing
@@ -5579,7 +5635,9 @@ fn frozen_args(
         // `a` may cover several leaves (comparator tuples pack both refs
         // into one operand) — resolve the `sub`-th leaf of the operand.
         let lv = cv.and_then(|v| extract_leaf(ctx, &preds, v, sub, 0));
-        let rb = lv.and_then(|v| ptr_base(ctx, st, &preds, v, &mut FxHashSet::default()));
+        let rb = lv.and_then(|v| {
+            ptr_base_memo(ctx, st, &preds, v, &mut FxHashSet::default(), None)
+        });
         // Inherit the enclosing region only when the operand's pointee
         // provably sits inside the outer frozen range — `a = pivot + 8`
         // resolves to pivot's base but points *past* its 8 frozen bytes.
@@ -5648,17 +5706,21 @@ fn frozen_args(
         || !st.region_frozen.is_empty()
         || !st.region_frozen_op.is_empty();
     if any_frozen {
+        let mut pb_memo = PtrBaseMemo::default();
+        let mut pb_mem: FxHashSet<Ptr<Operation>> = FxHashSet::default();
+        let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
         for &b in src {
             let Some(nb) = map.lookup_block(b) else {
                 continue;
             };
             for op in nb.deref(ctx).iter(ctx) {
-                if !Operation::is_op::<LoadOp>(op, ctx) {
+                if Operation::op_type_id(op, ctx) != load_tid {
                     continue;
                 }
                 let ptr = op.deref(ctx).get_operand(ctx, 0);
+                pb_mem.clear();
                 let Some((base, bl, Some(off))) =
-                    ptr_base(ctx, st, &preds, ptr, &mut FxHashSet::default())
+                    ptr_base_memo(ctx, st, &preds, ptr, &mut pb_mem, Some(&mut pb_memo))
                 else {
                     continue;
                 };
