@@ -1,0 +1,128 @@
+# Chunked Partitioning Rollout Verification (`2026-12-21`)
+
+Covers the four rollout gates from coordinator `msg_286dcf61fee4` following
+[`2026-12-21-chunked-partitioning-results.md`](2026-12-21-chunked-partitioning-results.md):
+(1) `syn cgu-1` (and `regex_automata cgu-1`), (2) generated-code runtime effect
+and `cc=80` vs `cc=0`, (3) correctness breadth (`crates.py --tier 1` +
+`appbench-w11` + `dsa` + `harness/gate.py`), and (4) the `ld -r --unique`
+`--gc-sections` fix found during rollout.
+
+## 1. Backend Dylib Provenance
+
+- **Local macOS ARM64 release dylib (`e141abab`):**
+  - `/Users/wow/orca/workspaces/rustc_codegen_pliron/mem-siz/target/release/librustc_codegen_pliron.dylib`
+  - SHA256: `0d7f76514da62f9fc1d4ae965b9bd053e2983d9856ab8791737a30e1990925cc`
+- **`big-vps` x86-64 release dylib (pre-`--unique`, `16e92396` + `fae889dc`):**
+  - `/root/pliron-fft-x64/target/release/librustc_codegen_pliron.so`
+  - Built: `2026-12-21 09:57:47 UTC` (`74,552,848` bytes)
+  - SHA256: `0031c1ca769ea72d422c0ef091e9da628c4b0c67a89b7504237990321aa1a0a1`
+- **`big-vps` x86-64 release dylib (with `ld -r --unique`, `4bdb44f3` + `d1008192`):**
+  - `/root/pliron-fft-x64/target/release/librustc_codegen_pliron.so`
+  - Built: `2026-12-21 10:32:56 UTC` (`74,413,864` bytes)
+  - SHA256: `a5dc9589e794a0f4481ed4d6e5e5662d9599256eb6f7ef7e663c6d49dac8a07d`
+
+## 2. Step 1 — `syn` & `regex_automata` `cgu-1` (macOS ARM64)
+
+Plain `rustc --crate-type rlib` defaults to `-C embed-bitcode=yes`, which sets
+`bitcode_needed = true` and intentionally disables `PLIRON_CHUNK` (so LTO
+bitcode consumers are never silently stripped). With `-C embed-bitcode=no`:
+
+| crate (`cgu-1`) | variant | wall | peak RSS | `__text` (`llvm-size -A`) | chunk stats |
+|---|---|---:|---:|---:|---|
+| `syn` (`2.x`, `full`) | `stock` | `7.6s` | `491.1 MB` | `652,808` | — |
+| `syn` (`2.x`, `full`) | `pliron-base` | `9.1s` | `489.4 MB` | `645,228` | — |
+| `syn` (`2.x`, `full`) | `chunk-cc80` (natural `>=4096`) | `9.1s` | `493.9 MB` | `645,228` | did not trigger (`3,915` movable roots) |
+| `syn` (`2.x`, `full`) | `chunk-f80` (`min=1`) | `7.6s` | `488.7 MB` | `640,092` (`−5.1 KB`) | `k=2`, `moved=1,931/3,915`, `copies=767`, `homes=332`, `localize=352` |
+| `regex_automata` | `stock` | `8.9s` | `464.3 MB` | `396,056` | — |
+| `regex_automata` | `pliron-base` | `6.2s` | `566.5 MB` | `588,584` | — |
+| `regex_automata` | `chunk-cc80` (natural `>=4096`) | `7.2s` | `551.7 MB` (`−14.8 MB`) | `595,196` (`+1.1%`) | `k=3`, `moved=3,087/4,307`, `copies=783`, `homes=159`, `localize=379` |
+| `regex_automata` | `chunk-cc0` (`min=4096`) | `7.8s` | `516.7 MB` | `548,680` | `k=3`, `moved=3,087/4,307`, `copies=0`, `localize=470` |
+
+Mach-O `ld64 -r` preserves `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`) automatically
+(`otool -h` checked on `regex_automata` base vs `chunk-cc80`).
+
+## 3. Step 2 — Runtime Effect & `cc=80` vs `cc=0`
+
+### 3.1 `bench/appbench-ext` (`cgu-1`, macOS ARM64, 7 interleaved rounds, `/usr/bin/time -l`)
+
+All 5 workloads matched checksums identically. Forced `min=1` chunked all 16
+crates (`__text`: `base=901,120`, `chunk80f=917,504` `+1.8%`, `chunk0f=1,130,496`
+`+25.5%`).
+
+| workload | `base` (ins) | `chunk80f` (`cc=80`) | `chunk0f` (`cc=0`) | wall (`80f` / `0f`) | cyc (`80f` / `0f`) |
+|---|---:|---:|---:|---:|---:|
+| `lz4_roundtrip` | `556,533,456` | `1.0334×` (`+18.6M`) | `1.3072×` (`+171.0M`) | `1.126×` / `1.242×` | `1.128×` / `1.237×` |
+| `fft_f64` | `567,669,968` | **`1.0000×`** (`+21.7k`) | **`2.9427×` (`+1,102.8M`)** | `0.998×` / **`3.523×`** | `1.000×` / **`3.367×`** |
+| `petgraph_alloc` | `85,689,044` | **`1.0005×`** (`+44.5k`) | `1.0285×` (`+2.4M`) | `0.998×` / `1.105×` | `0.995×` / `1.088×` |
+| `bigint_modpow` | `574,627,266` | **`0.8684×`** (`−75.6M`) | `0.9199×` (`−46.0M`) | `1.031×` / `1.074×` | `1.037×` / `1.071×` |
+| `chacha_arx` | `442,530,357` | **`1.0000×`** (`+13.8k`) | `1.0000×` (`+8.5k`) | `1.000×` / `1.008×` | `0.993×` / `0.998×` |
+
+### 3.2 `appbench-w11` copy (`/tmp/appbench-chunk`, `debug=0`, `cgu-1`, x86-64, 5 interleaved rounds)
+
+All 8/8 workloads matched checksums identically. With natural `>=4096`
+threshold, only `syn` chunked (`k=3`, `moved=3,047/4,867`, `copies=1,215`,
+`homes=530`, `home_copies=694`, `localize=618`). With `min=1`, all 47 crates
+chunked cleanly.
+
+Pre-`--unique` (`0031c1ca...`) vs post-`--unique` (`a5dc9589...`) wall ratios:
+
+| workload | `chunk80` (pre / post) | `chunk80f` (pre / post) | `chunk0f` (pre / post) |
+|---|---:|---:|---:|
+| `syn_parse` | `1.007×` / `0.963×` | `1.001×` / `0.986×` | `1.124×` / `1.065×` |
+| `serde_json` | `0.992×` / `0.978×` | `0.975×` / `1.004×` | `1.267×` / `1.241×` |
+| `toml_roundtrip` | `0.994×` / `0.949×` | `1.007×` / `1.079×` | `1.285×` / `0.748×` |
+| `regex_search` | `1.000×` / `1.003×` | `1.071×` / `1.008×` | `1.040×` / `1.067×` |
+| `flate2_deflate` | `1.023×` / `1.015×` | `1.023×` / `1.036×` | `1.040×` / `1.043×` |
+| `sha256` | `0.989×` / `0.988×` | `1.008×` / `1.009×` | `1.144×` / `1.190×` |
+| `tiny_skia_2d` | `0.994×` / `1.001×` | `0.847×` / `0.852×` | `1.032×` / `1.039×` |
+| `hashbrown_100k` | `1.039×` / `1.104×` | `1.034×` / `0.984×` | `1.175×` / `1.176×` |
+
+**Decision on `cc=0` vs `cc=80`:** `cc=0` is decisively disqualified (up to
+`2.94×` ins / `3.52×` wall on `fft_f64`, `+24–29%` on `serde_json` /
+`toml_roundtrip`). Default `cc=80` stays.
+
+## 4. Rollout Bug Found & Fixed — `ld -r --unique` (`d1008192`)
+
+Before `d1008192`, ELF `ld -r` collapsed all `2,511` `.text.subsection`
+sections of `libsyn.rlib` into `1` monolithic `.text` section, defeating
+`-Wl,--gc-sections` and pulling `1,978` unused `syn` functions into
+`appbench-w11` (`+559 KB` on `syn` alone, `+2.05 MB / +51.6%` on `chunk80f`).
+
+Both `ld.bfd -r --unique` and `rust-lld -flavor gnu -r --unique` preserve all
+`2,511` `.text.subsection`, `958` `.rodata.subsection`, and `585`
+`.data.rel.ro.subsection` sections while still merging `.eh_frame` cleanly.
+
+After passing `--unique` (via `-Wl,--unique` for `Cc::Yes` GNU/Unix flavors,
+`--unique` for `Cc::No`) in `lto::partial_link_cmd(sess, true)` (leaving
+`lto::fat` unchanged at `false`), plus an ELF `t_chunk` assertion checking
+`>1` `.text.subsection` sections in `uw1.o`:
+
+| target | `base` `.text` | pre-`--unique` | post-`--unique` | delta vs `base` | RSS / tests |
+|---|---:|---:|---:|---:|---|
+| `appbench-w11` `chunk80` (`syn` `k=3`) | `3,940,322` | `4,524,930` | **`4,018,238`** (`−506.7 KB`) | `+2.0%` | 8/8 checksums |
+| `appbench-w11` `chunk80f` (47 crates) | `3,940,322` | `6,012,901` | **`4,133,218`** (`−1.88 MB`) | `+4.9%` | 8/8 checksums |
+| `appbench-w11` `chunk0f` (47 crates) | `3,940,322` | `5,810,001` | **`4,140,074`** (`−1.67 MB`) | `+5.1%` | 8/8 checksums |
+| `literate-eval-gen` (`tight`, `cc=80`) | `80,436,032` | `83,011,677` | **`80,942,708`** (`−2.07 MB`) | **`+0.63%`** | **`2,106.3 MB` (`0.972×` stock)**, `117.1s` warm |
+| `literate-seal` (`tight`, `cc=80`) | `4,388,139` | `4,577,895` | **`4,488,067`** (`−89.8 KB`) | **`+2.28%`** | **`613.7 MB`**, `81/81` |
+| `literate-mls` (`tight`, `cc=80`) | `3,649,688` | `3,851,284` | **`3,727,196`** (`−124.1 KB`) | **`+2.12%`** | `612.6 MB` (cold deps), `5/5` |
+
+## 5. Step 3 — Correctness Breadth
+
+- **`harness/crates.py --tier 1 --deps stock`** with
+  `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1`
+  (forced chunking across every crate, macOS ARM64 release dylib `0d7f7651...`):
+  **`24/24` crates, `0` pliron-only problems** (`ryu` 50/0, `itoa` 13/0,
+  `lexical-core` 35/0, `memchr` 136/0, `aho-corasick` 252/0, `regex-syntax`
+  195/0, `regex-automata` 723/0, `regex` 319/0, `hashbrown` 388/0, `indexmap`
+  224/0, `smallvec` 77/0, `bytes` 1303/0, `num-traits` 245/0, `num-bigint`
+  202/0, `libm` 115/1 matching stock, `sha2` 16/0, `blake3` 50/0, `crc32fast`
+  17/0, `miniz_oxide` 31/0, `png` 77/14 matching stock,
+  `unicode-normalization` 14/0, `lz4_flex` 29/0, `rustfft` 143/0, `serde_json`
+  241/0).
+- **ELF `test.sh --only=chunk,lto`**: passed on `big-vps` (`a5dc9589...`).
+- **`dsa` unit tests**: `literate-seal` `81/81`, `literate-mls` `5/5`.
+- **`harness/gate.py` (`d1008192`)**: **`160/160` passed** (`862.3s`).
+- **Status:** `d1008192` pushed; `PLIRON_CHUNK` remains default-off pending
+  coordinator approval to add it to `DEFAULT_ON` (scoped to `>=4096`-item
+  `cgu-1` crates, `debuginfo == None`, `bitcode_needed == false`, default
+  `cc=80`).
