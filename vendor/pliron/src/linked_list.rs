@@ -186,6 +186,38 @@ pub trait ContainsLinkedList<T: LinkedList>: private::ContainsLinkedList<T> {
             ctx,
         }
     }
+    /// PLIRON: append every element to `out`, borrowing the dense link
+    /// table once for the whole walk instead of once per hop.
+    #[inline]
+    fn extend_vec(&self, ctx: &Context, out: &mut alloc::vec::Vec<Ptr<T>>) {
+        let (Some(mut cur), Some(tail)) = (self.get_head(), self.get_tail()) else {
+            return;
+        };
+        let store = T::links_store(ctx).borrow();
+        loop {
+            out.push(cur);
+            if cur == tail {
+                break;
+            }
+            let hi = (cur.idx.ffi() >> 32) as u32;
+            match store
+                .get(links_index(cur))
+                .filter(|l| l.tag_hi == hi)
+                .and_then(|l| l.next())
+            {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    /// PLIRON: collect every element into a `Vec`, borrowing the dense
+    /// link table once for the whole walk.
+    #[inline]
+    fn collect_vec(&self, ctx: &Context) -> alloc::vec::Vec<Ptr<T>> {
+        let mut out = alloc::vec::Vec::new();
+        self.extend_vec(ctx, &mut out);
+        out
+    }
 }
 
 /// An iterator over the elements of a [LinkedList]

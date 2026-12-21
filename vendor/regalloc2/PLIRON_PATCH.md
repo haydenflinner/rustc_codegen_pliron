@@ -1107,3 +1107,8 @@ code-size growth: one store moves to one edge block). Unit test:
 ×3 past `b.hi`/`b.lo`), `changed fns non-nop: 0, net +0`, all checksums OK.
 Kept default-off (20r interleaved A/B neutral within noise; see
 `docs/history/2026-12-20-dijkstra-storesink-edgehoist.md`).
+
+## 2026-12-21 compile-cost cuts (`regionsplit.rs`, `postopt.rs`)
+
+- `src/ion/regionsplit.rs` (`Flow`): reuse `q` and `path` `Vec<u32>` buffers across `bfs`/`max_flow` calls (and `self.level.fill(-1)`), avoiding a fresh `Vec` allocation per Dinic BFS.
+- `src/ion/postopt.rs` (`run_inner`): drop the redundant final `for b in 0..nb { meet_into(...) }` sweep when the forward dataflow converged (the final `!changed` sweep already computed every `ins[b]` against the final unchanged `outs`).

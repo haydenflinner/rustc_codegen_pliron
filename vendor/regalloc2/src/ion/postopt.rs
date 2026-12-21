@@ -251,11 +251,9 @@ fn run_inner<F: Function>(
             // `ins` of a block with a later predecessor used `TOP -> NONE`
             // for it, which is what the rewrite below must see too: keep
             // `ins` as computed in this sweep.
-        } else {
-            for b in 0..nb {
-                meet_into(&mut ins, &outs, b, false);
-            }
         }
+        // When converged, the final `!changed` sweep already computed every
+        // `ins[b]` against the final unchanged `outs`.
 
         // Decide per edit. A rewrite changes no location's value, so the
         // states computed above stay exact for the rewritten code.

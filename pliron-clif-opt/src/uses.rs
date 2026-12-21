@@ -130,11 +130,17 @@ impl Uses {
             off[i] += off[i - 1];
         }
         let mut flat = vec![(Block::new(0), Inst::new(0)); off[n] as usize];
-        let mut cur = off.clone();
         for (idx, b, i) in pairs {
-            flat[cur[idx as usize] as usize] = (b, i);
-            cur[idx as usize] += 1;
+            let p = &mut off[idx as usize];
+            flat[*p as usize] = (b, i);
+            *p += 1;
         }
+        // Scatter advanced each bucket cursor `off[i]` to bucket `i`'s end
+        // (`off[i + 1]` before scatter); shift right by 1 to restore starts.
+        for i in (1..=n).rev() {
+            off[i] = off[i - 1];
+        }
+        off[0] = 0;
         Self { off, flat }
     }
 

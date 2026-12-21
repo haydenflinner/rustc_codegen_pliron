@@ -678,7 +678,7 @@ fn dst_reader_scan(
             bytes.extend_from_slice(ob);
         }
         ops.clear();
-        ops.extend(b.deref(ctx).iter(ctx));
+        b.deref(ctx).extend_vec(ctx, &mut ops);
         let first_reader = ops
             .iter()
             .position(|o| touch.get(o).is_some_and(|a| a.kind != TouchKind::Write));

@@ -20,6 +20,8 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   tables (`NodeLinks`, align 4; `tag_hi: u32` + split `u32` `next`/`prev`
   halves with `hi == 0` as `None`); `op_kind` is a dense table giving each
   op's concrete-type dispatch pair and `TypeId` without a hash lookup.
+  `ContainsLinkedList::{extend_vec, collect_vec}` borrow the dense link
+  table once per walk instead of once per hop.
 - **Interned attributes** (`src/attribute.rs`, `src/builtin/attributes.rs`,
   `src/builtin/given_names.rs`, `src/builtin/ops.rs`,
   `pliron-llvm/src/ops.rs`): attribute dictionaries hold `AttrInstId` handles

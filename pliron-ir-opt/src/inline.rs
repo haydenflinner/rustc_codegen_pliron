@@ -416,11 +416,11 @@ pub fn blocks(ctx: &Context, f: Ptr<Operation>) -> Vec<Ptr<BasicBlock>> {
     let Some(r) = f.deref(ctx).regions(ctx).next() else {
         return Vec::new();
     };
-    r.deref(ctx).iter(ctx).collect()
+    r.deref(ctx).collect_vec(ctx)
 }
 
 pub fn ops(ctx: &Context, b: Ptr<BasicBlock>) -> Vec<Ptr<Operation>> {
-    b.deref(ctx).iter(ctx).collect()
+    b.deref(ctx).collect_vec(ctx)
 }
 
 /// Lazy `ops` — no `Vec` collect for read-only scans. The iterated
@@ -445,7 +445,7 @@ pub fn blocks_iter<'a>(
 /// `ops` into a caller-owned buffer so per-block walks allocate once.
 pub fn ops_into(ctx: &Context, b: Ptr<BasicBlock>, out: &mut Vec<Ptr<Operation>>) {
     out.clear();
-    out.extend(b.deref(ctx).iter(ctx));
+    b.deref(ctx).extend_vec(ctx, out);
 }
 
 pub fn direct_callee<'a>(ctx: &Context, st: &'a State, op: Ptr<Operation>) -> Option<&'a String> {

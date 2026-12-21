@@ -75,6 +75,8 @@ pub(crate) struct Flow {
     cap: Vec<i64>,
     level: Vec<i32>,
     it: Vec<u32>,
+    q: Vec<u32>,
+    path: Vec<u32>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -88,6 +90,8 @@ impl Flow {
             cap: Vec::new(),
             level: vec![0; n],
             it: vec![NONE; n],
+            q: Vec::new(),
+            path: Vec::new(),
         }
     }
 
@@ -103,15 +107,14 @@ impl Flow {
         self.head[v] = a + 1;
     }
 
-    fn bfs(&mut self, s: usize, ops: &mut usize) -> Vec<u32> {
-        for l in self.level.iter_mut() {
-            *l = -1;
-        }
-        let mut q = vec![s as u32];
+    fn bfs(&mut self, s: usize, ops: &mut usize) {
+        self.level.fill(-1);
+        self.q.clear();
+        self.q.push(s as u32);
         self.level[s] = 0;
         let mut i = 0;
-        while i < q.len() {
-            let u = q[i] as usize;
+        while i < self.q.len() {
+            let u = self.q[i] as usize;
             i += 1;
             let mut a = self.head[u];
             while a != NONE {
@@ -119,19 +122,17 @@ impl Flow {
                 let v = self.to[a as usize] as usize;
                 if self.cap[a as usize] > 0 && self.level[v] < 0 {
                     self.level[v] = self.level[u] + 1;
-                    q.push(v as u32);
+                    self.q.push(v as u32);
                 }
                 a = self.next[a as usize];
             }
         }
-        q
     }
 
     /// Max flow, or `None` when the budget runs out.
     pub(crate) fn max_flow(&mut self, s: usize, t: usize, budget: usize) -> Option<i64> {
         let mut flow = 0i64;
         let mut ops = 0usize;
-        let mut path: Vec<u32> = Vec::new();
         loop {
             self.bfs(s, &mut ops);
             if self.level[t] < 0 {
@@ -141,20 +142,20 @@ impl Flow {
                 return None;
             }
             self.it.copy_from_slice(&self.head);
-            path.clear();
+            self.path.clear();
             let mut u = s;
             loop {
                 if u == t {
                     let mut f = i64::MAX;
-                    for &a in &path {
+                    for &a in &self.path {
                         f = f.min(self.cap[a as usize]);
                     }
-                    for &a in &path {
+                    for &a in &self.path {
                         self.cap[a as usize] -= f;
                         self.cap[(a ^ 1) as usize] += f;
                     }
                     flow += f;
-                    path.clear();
+                    self.path.clear();
                     u = s;
                     continue;
                 }
@@ -164,7 +165,7 @@ impl Flow {
                     let a = self.it[u] as usize;
                     let v = self.to[a] as usize;
                     if self.cap[a] > 0 && self.level[v] == self.level[u] + 1 {
-                        path.push(a as u32);
+                        self.path.push(a as u32);
                         u = v;
                         advanced = true;
                         break;
@@ -180,7 +181,7 @@ impl Flow {
                     }
                     // Dead end: retreat and skip the arc that led here.
                     self.level[u] = -1;
-                    let a = path.pop().unwrap() as usize;
+                    let a = self.path.pop().unwrap() as usize;
                     u = self.to[a ^ 1] as usize;
                     self.it[u] = self.next[a];
                 }
