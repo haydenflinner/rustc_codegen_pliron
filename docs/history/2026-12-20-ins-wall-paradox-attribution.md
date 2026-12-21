@@ -234,7 +234,15 @@ Re-verified all three queued items against `0645558d` (includes `3b43fd02` `PLIR
    - `PLIRON_INLINE_SINGLE_LIVE=0`: `68.17M` vs `68.03M` (flat; not the blocker).
    - `PLIRON_INLINE_ONCE=2`: `69.66M` vs `68.50M` (`closure#0` still out-of-line, `n=1,569`).
    - `PLIRON_INLINE_FREEFRAME=10000`: `69.54M` vs `68.50M` (`closure#0` still out-of-line, `n=1,716`).
-   - `PLIRON_INLINE=6000,PLIRON_INLINE_GROWTH=8000`: **`3.707 vs 3.938 ms (0.942x)`, `63.67M vs 67.52M` ins (`0.943x`, `-4.47M` vs `68.14M` default!), `21.38M vs 21.91M` cyc (`0.976x`)** — even with `closure#0` still out-of-line (`n=4,214`), unblocking its **inner** `growth=1280` cap recovers `-4.47M` instructions (`-6.6%`).
+   - `PLIRON_INLINE=6000,PLIRON_INLINE_GROWTH=8000`: **`3.707 vs 3.938 ms (0.942x)`, `63.67M vs 67.52M` ins (`0.943x`, `-4.47M` vs `68.14M` default!), `21.38M vs 21.91M` cyc (`0.976x`)**.
+   - **Follow-up attribution (`task_d6d727c0250d`)**: the `-4.72M` drop came from
+     `PLIRON_INLINE=6000` alone (not `GROWTH=8000`) and from 8 other callees
+     (`escape_html_scalar`, `Vec<u8>::reserve`, `append_text`, `scan_nextline`,
+     `handle_emphasis`, `scan_paragraph_interrupt`, `scan_link_label_rest`,
+     `append_code_text`), **not** `parse_line::{closure#0}`. Full 3-layer
+     cost-inflation breakdown (`br`/`lifetime`/`alloca`, pre-`srcfwd2`
+     measurement, and `CALL_OP_W=20` on panic/cold calls):
+     `docs/history/2026-12-20-pulldown-inline-cost-attribution.md`.
 
 ### 8.3 Dead `b 0xc30` before loop-align `nop` in `slotprom_lt::walk`
 
