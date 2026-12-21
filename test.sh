@@ -1274,6 +1274,13 @@ t_chunk() {
       echo "chunk: promoted bridge symbols leaked as globals:" >&2; echo "$leaked" >&2; return 1
     fi
   fi
+  if [[ "$(uname -s)" == Linux ]]; then
+    local tsubs
+    tsubs=$("$llvmbin/llvm-readobj" -S "$d/uw1.o" | grep -c 'Name: \.text\.subsection' || true)
+    if (( tsubs <= 1 )); then
+      echo "chunk: expected >1 .text.subsection sections after ld -r --unique, got $tsubs" >&2; return 1
+    fi
+  fi
   PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 tests/xcguhome/main.rs -o "$d/xcguhome$exe" || return 1
   "$d/xcguhome$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1

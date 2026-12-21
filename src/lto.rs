@@ -229,7 +229,7 @@ pub fn fat(
     if target.is_like_wasm {
         dcx.fatal("fat LTO (-Clto) is not supported by the pliron backend on wasm targets");
     }
-    let partial_link = partial_link_cmd(sess).unwrap_or_else(|why| {
+    let partial_link = partial_link_cmd(sess, false).unwrap_or_else(|why| {
         dcx.fatal(format!(
             "fat LTO (-Clto) is not supported by the pliron backend for target `{}`: {why}",
             sess.opts.target_triple
@@ -500,8 +500,12 @@ fn file_name(s: &str) -> String {
 
 /// A relocatable-link command (`-o out inputs...` still to append) for the
 /// session's linker: the cc driver or ld rustc itself would link with.
+/// When `unique_sections` is true, GNU/Unix ELF links also pass `--unique`
+/// so `ld -r` preserves per-item `.text.subsection` / `.rodata.subsection` /
+/// `.data.rel.ro.subsection` sections for `--gc-sections` instead of merging
+/// them into one monolithic section.
 // r[impl native.lto.refuse]
-pub(crate) fn partial_link_cmd(sess: &Session) -> Result<Command, String> {
+pub(crate) fn partial_link_cmd(sess: &Session, unique_sections: bool) -> Result<Command, String> {
     let (linker, flavor) = rustc_codegen_ssa::back::link::linker_and_flavor(sess);
     let target = &sess.target;
     // As rustc's `add_apple_link_args`: `-arch` is the llvm triple's arch
@@ -537,15 +541,24 @@ pub(crate) fn partial_link_cmd(sess: &Session) -> Result<Command, String> {
         }
         LinkerFlavor::Gnu(Cc::Yes, _) | LinkerFlavor::Unix(Cc::Yes) => {
             cmd.args(["-r", "-nostdlib"]);
+            if unique_sections {
+                cmd.arg("-Wl,--unique");
+            }
         }
         LinkerFlavor::Gnu(Cc::No, lld) => {
             if lld == Lld::Yes && is_multiflavor_lld(&linker) {
                 cmd.args(["-flavor", "gnu"]);
             }
             cmd.arg("-r");
+            if unique_sections {
+                cmd.arg("--unique");
+            }
         }
         LinkerFlavor::Unix(Cc::No) => {
             cmd.arg("-r");
+            if unique_sections {
+                cmd.arg("--unique");
+            }
         }
         f => return Err(format!("linker flavor {f:?} has no relocatable (-r) link")),
     }

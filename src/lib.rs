@@ -1721,7 +1721,7 @@ fn chunk_count<'tcx>(
         || env_get("PLIRON_PGO_USE").is_some()
         || cgu.is_code_coverage_dead_code_cgu()
         || tcx.collect_and_partition_mono_items(()).codegen_units.len() != 1
-        || lto::partial_link_cmd(sess).is_err()
+        || lto::partial_link_cmd(sess, true).is_err()
     {
         return None;
     }
@@ -1917,7 +1917,7 @@ fn module_codegen_chunked<'tcx>(
     }
 
     let merged_path = tmp_dir.join("merged.o");
-    let mut cmd = lto::partial_link_cmd(tcx.sess).expect("partial_link_cmd");
+    let mut cmd = lto::partial_link_cmd(tcx.sess, true).expect("partial_link_cmd");
     cmd.arg("-o").arg(&merged_path);
     for p in &obj_paths {
         cmd.arg(p);
