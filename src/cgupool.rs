@@ -1482,6 +1482,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 job.iropt,
             );
             pliron_cfg::mark(&format!("doneB {} ord={}", job.name, job.ord));
+            pliron_cfg::jearena::purge_at(1);
             RunOut::Done { key: job.key, out }
         }
         Step::Whole => {
@@ -1529,6 +1530,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
                 job.lto_ir,
                 job.iropt,
             );
+            pliron_cfg::jearena::purge_at(1);
             RunOut::Done { key: job.key, out }
         }
     }

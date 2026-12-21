@@ -3302,6 +3302,7 @@ pub fn lower_module(
     if free_ctx {
         let t = std::time::Instant::now();
         ctx_slot.release();
+        pliron_cfg::jearena::purge_at(2);
         if crate::env_is("PLIRON_LOWERFREE_STATE", "1") {
             let fnorder = crate::env_get("PLIRON_FNORDER");
             let fnorder_file = crate::env_get("PLIRON_FNORDER_FILE").is_some();

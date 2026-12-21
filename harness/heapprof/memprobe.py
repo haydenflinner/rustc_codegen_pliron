@@ -12,13 +12,30 @@ Peak RSS (wait4) of ctime.py inputs under variants:
 DYLIB=<path> overrides target/release/librustc_codegen_pliron.dylib.
 Inject harness/heapprof libraries with DYLD_INSERT_LIBRARIES=... as a variant env.
 """
-import json, os, shutil, statistics, sys, tempfile
+import json, os, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 import ctime  # noqa: E402
 
 DYLIB = os.environ.get("DYLIB", os.path.join(ROOT, "target/release/librustc_codegen_pliron.dylib"))
+
+
+def run_one(args, backend, tmp, xenv):
+    """ctime.time_one's command, plus CPU time and minor faults from wait4."""
+    cmd = [ctime.RUSTC, "-O", "--out-dir", tmp] + args
+    if backend:
+        cmd.append(f"-Zcodegen-backend={backend}")
+    env = dict(os.environ, RUSTUP_TOOLCHAIN=ctime.TOOLCHAIN, RUSTC_ICE=os.path.join(ROOT, "target/ices"), **(xenv or {}))
+    t = time.time()
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    err = p.stderr.read()
+    _, status, ru = os.wait4(p.pid, 0)
+    dt = time.time() - t
+    if os.waitstatus_to_exitcode(status) != 0:
+        return None, err[-800:]
+    rss = ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024
+    return dict(rss=rss / 2**20, wall=dt, cpu=ru.ru_utime + ru.ru_stime, sys=ru.ru_stime, minflt=ru.ru_minflt), ""
 
 
 def strip_emit(args):
@@ -72,20 +89,21 @@ def main():
                 env = dict(ctime._INPUT_ENV.get(c) or {}, **env)
                 tmp = tempfile.mkdtemp(prefix="memprobe")
                 try:
-                    dt, rss, size, err = ctime.time_one(a, be, tmp, xenv=env)
+                    m, err = run_one(a, be, tmp, env)
                 finally:
                     shutil.rmtree(tmp, ignore_errors=True)
-                if rss is None:
+                if m is None:
                     print(f"FAIL {c} {v}: {err}", file=sys.stderr)
                     continue
-                res.setdefault(c, {}).setdefault(v, []).append((rss / 2**20, dt))
-                print(f"{c:15s} {v:40s} {rss/2**20:8.1f} MiB {dt:6.2f}s", flush=True)
+                res.setdefault(c, {}).setdefault(v, []).append(m)
+                print(f"{c:15s} {v:40s} {m['rss']:8.1f} MiB {m['wall']:6.2f}s cpu {m['cpu']:6.2f}s sys {m['sys']:5.2f}s minflt {m['minflt']:8d}", flush=True)
     print()
     for c in crates:
-        line = [f"{c:15s}"]
+        line = [f"{c:15s}"]  # medians: rss/wall/cpu(user+sys)/minor faults
         for v in variants:
-            xs = [x[0] for x in res.get(c, {}).get(v, [])]
-            line.append(f"{v}={statistics.median(xs):.1f}" if xs else f"{v}=NA")
+            xs = res.get(c, {}).get(v, [])
+            md = lambda k: statistics.median(x[k] for x in xs)
+            line.append(f"{v}={md('rss'):.1f}MiB/{md('wall'):.2f}s/cpu{md('cpu'):.2f}s/flt{md('minflt')/1e3:.0f}k" if xs else f"{v}=NA")
         print("  ".join(line))
     if out:
         json.dump(res, open(out, "w"), indent=1)

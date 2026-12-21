@@ -188,3 +188,74 @@ pub fn thread_arena() -> Option<u32> {
     };
     (r == 0).then_some(ind)
 }
+
+/// `PLIRON_JEPURGE=1|2` (opt-in, measured in
+/// docs/history/2026-12-21-compile-mem-fix.md): return every jemalloc arena's
+/// freed pages to the kernel when a CGU's pliron `Context` dies. `JEARENA`
+/// only covers allocations made on backend threads; a CGU's `Context` is
+/// built on rustc's main thread (`define`), so its buffers come from that
+/// thread's arena, which keeps freed pages dirty for 10 s, past the end of
+/// most compiles. `=1` purges when a CGU is done (`doneB`), `=2` also when
+/// `PLIRON_LOWERFREE` drops the `Context` after lowering's phase (A).
+/// `point` is 1 for `doneB`, 2 for the `LOWERFREE` drop.
+pub fn purge_at(point: u32) {
+    static MODE: OnceLock<u32> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        crate::env_get("PLIRON_JEPURGE").and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    if mode == 0 || point > mode {
+        return;
+    }
+    purge_all();
+}
+
+/// Purge the dirty and muzzy pages of every arena (`arena.<ALL>.purge`).
+pub fn purge_all() {
+    let Some(ctl) = mallctl() else {
+        return;
+    };
+    // MALLCTL_ARENAS_ALL = 4096.
+    // SAFETY: `arena.<i>.purge` takes no old or new value.
+    unsafe {
+        ctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
+    };
+}
+
+/// `PLIRON_JEDECAY=1` (`=0` off; docs/history/2026-12-21-compile-mem-fix.md):
+/// when codegen starts, set the dirty and muzzy decay of every existing
+/// arena, and the default of arenas created later, to `PLIRON_JEDECAY_MS`
+/// (default 0: purge freed pages at once). A CGU's `Context` is built on
+/// rustc's main thread, outside `JEARENA`'s arenas, and its freed buffers
+/// otherwise stay dirty for 10 s, past the end of most compiles. Unlike
+/// `_RJEM_MALLOC_CONF` it leaves rustc's frontend before codegen alone.
+/// Setting `PLIRON_JEDECAY_MS` alone also turns it on.
+pub fn codegen_start() {
+    let ms_set = crate::env_get("PLIRON_JEDECAY_MS");
+    if crate::env_is("PLIRON_JEDECAY", "0") || !(crate::env_is("PLIRON_JEDECAY", "1") || ms_set.is_some()) {
+        return;
+    }
+    let ms: isize = ms_set.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let Some(ctl) = mallctl() else {
+        return;
+    };
+    let mut n: u32 = 0;
+    let mut len = std::mem::size_of::<u32>();
+    // SAFETY: `arenas.narenas` reads an `unsigned`.
+    if unsafe { ctl(c"arenas.narenas".as_ptr(), (&raw mut n).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return;
+    }
+    let set = |name: String| {
+        let mut d = ms;
+        // SAFETY: the decay knobs take an `ssize_t`; an uninitialized
+        // arena fails the call, which is ignored.
+        unsafe {
+            ctl(name.as_ptr().cast(), std::ptr::null_mut(), std::ptr::null_mut(), (&raw mut d).cast(), std::mem::size_of::<isize>())
+        };
+    };
+    for k in ["dirty_decay_ms", "muzzy_decay_ms"] {
+        for i in 0..n {
+            set(format!("arena.{i}.{k}\0"));
+        }
+        set(format!("arenas.{k}\0"));
+    }
+}
