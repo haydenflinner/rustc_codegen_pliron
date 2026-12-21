@@ -2470,12 +2470,51 @@ fn fold_sel_arg(func: &Function, a: BlockArg, c: Value, side: usize) -> BlockArg
     }
 }
 
+#[derive(Clone)]
 enum Arg {
     V(Value),
     K(u64, Type),
     /// Clone of a merge-block body inst, args already rewritten to `Arg`s
     /// resolved in the pred — materialized before `pinst` at apply time.
     R(Inst, Vec<Arg>),
+}
+
+fn arg_eq(dfg: &cranelift_codegen::ir::DataFlowGraph, a: &Arg, b: &Arg) -> bool {
+    match (a, b) {
+        (Arg::V(x), Arg::V(y)) => dfg.resolve_aliases(*x) == dfg.resolve_aliases(*y),
+        (Arg::K(x, xt), Arg::K(y, yt)) => x == y && xt == yt,
+        (Arg::R(xi, xs), Arg::R(yi, ys)) => {
+            xi == yi
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| arg_eq(dfg, x, y))
+        }
+        _ => false,
+    }
+}
+
+fn val_matches_arg(
+    dfg: &cranelift_codegen::ir::DataFlowGraph,
+    v: Value,
+    a: &Arg,
+) -> bool {
+    let rv = dfg.resolve_aliases(v);
+    match a {
+        Arg::V(x) => rv == dfg.resolve_aliases(*x),
+        Arg::K(k, ty) => {
+            dfg.value_type(rv) == *ty
+                && match dfg.value_def(rv) {
+                    ValueDef::Result(i, 0) => match dfg.insts[i] {
+                        InstructionData::UnaryImm {
+                            opcode: Opcode::Iconst,
+                            imm,
+                        } => imm.bits() as u64 == *k,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+        }
+        Arg::R(..) => false,
+    }
 }
 
 /// Resolve `v` (a merge-block value) to something usable on the threaded
@@ -2698,7 +2737,34 @@ pub(crate) fn round<'a>(
     domcond: bool,
     cfg: &ControlFlowGraph,
     domtree: &DominatorTree,
+    evict: Option<&mut FxHashSet<Block>>,
+) -> usize {
+    round_reuse(
+        func,
+        loads,
+        derived,
+        sites,
+        nn,
+        domcond,
+        cfg,
+        domtree,
+        evict,
+        pliron_cfg::env_is("PLIRON_JT_REUSE_PARAM", "1"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn round_reuse<'a>(
+    func: &mut Function,
+    loads: &'a FxHashSet<Value>,
+    derived: &'a VMap<Value>,
+    sites: &'a SiteFacts,
+    nn: &mut Option<NonNull<'a>>,
+    domcond: bool,
+    cfg: &ControlFlowGraph,
+    domtree: &DominatorTree,
     mut evict: Option<&mut FxHashSet<Block>>,
+    reuse_param: bool,
 ) -> usize {
     // Both whole-function indexes are consulted only once a candidate
     // edge actually threads — lazy so a no-work round is a linear scan.
@@ -3229,6 +3295,7 @@ pub(crate) fn round<'a>(
         if let Some(ev) = evict.as_deref_mut() {
             ev.insert(e.s);
         }
+        let mut keep_args: Option<Vec<Arg>> = None;
         if let Some((term, ti, needed, reg, extra)) = e.repair {
             // Repairs append params to `e.s` and rewrite `reg`/`term`/
             // `extra` inst operands — those terminators' edge args feed
@@ -3255,10 +3322,90 @@ pub(crate) fn round<'a>(
                     }
                 }
             }
+            let orig_n = func.dfg.num_block_params(e.s);
             let mut to: FxHashMap<Value, Value> = FxHashMap::default();
-            for &w in &needed {
+            let mut append_wi: Vec<usize> = Vec::with_capacity(needed.len());
+            let mut used_j: FxHashSet<usize> = FxHashSet::default();
+            let term_args: Option<Vec<Value>> = if reuse_param && e.args.len() == orig_n + needed.len() {
+                let dfg = &func.dfg;
+                dfg.insts[term].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[ti]
+                    .args(&dfg.value_lists)
+                    .map(|a| match a {
+                        BlockArg::Value(v) => Some(dfg.resolve_aliases(v)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                None
+            };
+            let needed_res: FxHashSet<Value> = if reuse_param {
+                needed.iter().map(|&w| func.dfg.resolve_aliases(w)).collect()
+            } else {
+                FxHashSet::default()
+            };
+            let reg_set: FxHashSet<Block> = if reuse_param {
+                reg.iter().copied().collect()
+            } else {
+                FxHashSet::default()
+            };
+            for (wi, &w) in needed.iter().enumerate() {
                 let ty = func.dfg.value_type(w);
-                to.insert(w, func.dfg.append_block_param(e.s, ty));
+                let rw = func.dfg.resolve_aliases(w);
+                let mut reused = None;
+                if let Some(ref targs) = term_args {
+                    if targs.len() == orig_n {
+                        for j in 0..orig_n {
+                            if used_j.contains(&j) {
+                                continue;
+                            }
+                            let p = func.dfg.block_params(e.s)[j];
+                            if func.dfg.value_type(p) != ty
+                                || needed_res.contains(&func.dfg.resolve_aliases(p))
+                                || targs[j] != rw
+                                || !arg_eq(&func.dfg, &e.args[j], &e.args[orig_n + wi])
+                            {
+                                continue;
+                            }
+                            let extra_ok = extra.iter().zip(&e.eargs).all(|((q, dj), es)| {
+                                let dfg = &func.dfg;
+                                let qbc = &dfg.insts[*q]
+                                    .branch_destination(&dfg.jump_tables, &dfg.exception_tables)[*dj];
+                                if qbc.block(&dfg.value_lists) != e.s {
+                                    return true;
+                                }
+                                if let Some(qb) = func.layout.inst_block(*q)
+                                    && reg_set.contains(&qb)
+                                    && !domtree.block_dominates(e.s, qb)
+                                {
+                                    return false;
+                                }
+                                match qbc.args(&dfg.value_lists).nth(j) {
+                                    Some(BlockArg::Value(qv)) => val_matches_arg(dfg, qv, &es[wi]),
+                                    _ => false,
+                                }
+                            });
+                            if extra_ok {
+                                reused = Some((j, p));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((j, p)) = reused {
+                    used_j.insert(j);
+                    to.insert(w, p);
+                } else {
+                    append_wi.push(wi);
+                    to.insert(w, func.dfg.append_block_param(e.s, ty));
+                }
+            }
+            if append_wi.len() != needed.len() {
+                let mut trimmed = Vec::with_capacity(orig_n + append_wi.len());
+                trimmed.extend(e.args[..orig_n].iter().cloned());
+                for &wi in &append_wi {
+                    trimmed.push(e.args[orig_n + wi].clone());
+                }
+                keep_args = Some(trimmed);
             }
             for x in reg {
                 let insts: Vec<Inst> = func.layout.block_insts(x).collect();
@@ -3278,33 +3425,41 @@ pub(crate) fn round<'a>(
             // b-values when they still dominate that edge post-edit,
             // freshly rematerialized constants otherwise (both resolved
             // during validation into `e.eargs`).
-            for ((q, dj), es) in extra.iter().zip(&e.eargs) {
-                let dest_ok = {
-                    let dfg = &func.dfg;
-                    dfg.insts[*q].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[*dj]
-                        .block(&dfg.value_lists)
-                        == e.s
-                };
-                if !dest_ok {
-                    continue;
+            if !append_wi.is_empty() {
+                for ((q, dj), es) in extra.iter().zip(&e.eargs) {
+                    let dest_ok = {
+                        let dfg = &func.dfg;
+                        dfg.insts[*q]
+                            .branch_destination(&dfg.jump_tables, &dfg.exception_tables)[*dj]
+                            .block(&dfg.value_lists)
+                            == e.s
+                    };
+                    if !dest_ok {
+                        continue;
+                    }
+                    let vals: Vec<Value> = append_wi
+                        .iter()
+                        .map(|&wi| emit_arg(func, *q, &es[wi]))
+                        .collect();
+                    let dfg = &mut func.dfg;
+                    let bc = &mut dfg.insts[*q]
+                        .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
+                        [*dj];
+                    for v in vals {
+                        bc.append_argument(v, &mut dfg.value_lists);
+                    }
                 }
-                let vals: Vec<Value> = es.iter().map(|a| emit_arg(func, *q, a)).collect();
                 let dfg = &mut func.dfg;
-                let bc = &mut dfg.insts[*q]
-                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[*dj];
-                for v in vals {
-                    bc.append_argument(v, &mut dfg.value_lists);
+                let bc = &mut dfg.insts[term]
+                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[ti];
+                for &wi in &append_wi {
+                    bc.append_argument(needed[wi], &mut dfg.value_lists);
                 }
-            }
-            let dfg = &mut func.dfg;
-            let bc = &mut dfg.insts[term]
-                .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[ti];
-            for &w in &needed {
-                bc.append_argument(w, &mut dfg.value_lists);
             }
         }
-        let mut args = Vec::with_capacity(e.args.len());
-        for a in &e.args {
+        let final_args = keep_args.as_deref().unwrap_or(&e.args);
+        let mut args = Vec::with_capacity(final_args.len());
+        for a in final_args {
             args.push(BlockArg::Value(emit_arg(func, e.pinst, a)));
         }
         let bc = BlockCall::new(e.s, args, &mut func.dfg.value_lists);
@@ -6730,6 +6885,122 @@ mod tests {
         assert_eq!(func.layout.blocks().count(), 2);
         let (c, _) = cd.get(&func);
         assert_cfg_matches_fresh(&func, c);
+    }
+
+    /// Regression for the miniz_oxide `decompress_with_limit` shift-register
+    /// blowup: `jumpthread::round`'s `repair` path used to unconditionally
+    /// append a fresh block param on `s` for every exported merge-block value,
+    /// even when `s` already carried that exact value across `term`, every
+    /// `extra` edge, and the retargeted edge — turning 2 values into 40+ live
+    /// shift-register params on `block1488` (`+5,376 B`, `781 sp_ld`).
+    #[test]
+    fn jt_repair_reuses_existing_param() {
+        let build = || {
+            let mut func = Function::new();
+            func.signature
+                .params
+                .push(cranelift_codegen::ir::AbiParam::new(types::I8));
+            func.signature
+                .params
+                .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+            func.signature
+                .params
+                .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+            func.signature
+                .returns
+                .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+            let mut bctx = FunctionBuilderContext::new();
+            let s = {
+                let mut b = FunctionBuilder::new(&mut func, &mut bctx);
+                let entry = b.create_block();
+                let merge = b.create_block();
+                let s = b.create_block();
+                let body = b.create_block();
+                let arm = b.create_block();
+                let exit = b.create_block();
+
+                b.append_block_param(entry, types::I8);
+                b.append_block_param(entry, types::I64);
+                b.append_block_param(entry, types::I64);
+                let (cond0, x0, y0) = (
+                    b.block_params(entry)[0],
+                    b.block_params(entry)[1],
+                    b.block_params(entry)[2],
+                );
+                b.switch_to_block(entry);
+                b.ins()
+                    .jump(merge, &[cond0.into(), x0.into(), y0.into()]);
+
+                b.append_block_param(merge, types::I8);
+                b.append_block_param(merge, types::I64);
+                b.append_block_param(merge, types::I64);
+                let (mf, mx, my) = (
+                    b.block_params(merge)[0],
+                    b.block_params(merge)[1],
+                    b.block_params(merge)[2],
+                );
+                b.switch_to_block(merge);
+                b.ins()
+                    .brif(mf, exit, &[mx.into()], s, &[mx.into(), my.into()]);
+
+                // `s` ALREADY carries `mx` and `my` as its two params.
+                b.append_block_param(s, types::I64);
+                b.append_block_param(s, types::I64);
+                let (sx, sy) = (b.block_params(s)[0], b.block_params(s)[1]);
+                b.switch_to_block(s);
+                let sum = b.ins().iadd(sx, sy);
+                let cmp = b.ins().icmp_imm(IntCC::UnsignedLessThan, sum, 100);
+                b.ins().brif(cmp, body, &[], arm, &[sx.into(), sy.into()]);
+
+                b.switch_to_block(body);
+                // `body` (in `s`'s cone) consumes `mx` and `my` and passes them
+                // back to `s` — triggering `repair` when `arm -> merge -> s` threads.
+                let t = b.ins().iadd(mx, my);
+                let cmp2 = b.ins().icmp_imm(IntCC::Equal, t, 0);
+                b.ins()
+                    .brif(cmp2, s, &[mx.into(), my.into()], exit, &[t.into()]);
+
+                // `arm` sits inside `merge`'s loop (dominated by `merge` and `s`)
+                // and jumps back to `merge` with constant flag `0`.
+                b.append_block_param(arm, types::I64);
+                b.append_block_param(arm, types::I64);
+                let (ax, ay) = (b.block_params(arm)[0], b.block_params(arm)[1]);
+                b.switch_to_block(arm);
+                let c0 = b.ins().iconst(types::I8, 0);
+                b.ins().jump(merge, &[c0.into(), ax.into(), ay.into()]);
+
+                b.append_block_param(exit, types::I64);
+                let ev = b.block_params(exit)[0];
+                b.switch_to_block(exit);
+                b.ins().return_(&[ev]);
+                b.seal_all_blocks();
+                s
+            };
+            (func, s)
+        };
+
+        let run = |reuse: bool| {
+            let (mut func, s) = build();
+            let loads = FxHashSet::default();
+            let derived = VMap::default();
+            let sites = super::SiteFacts::default();
+            let mut nn = None;
+            let cfg = ControlFlowGraph::with_function(&func);
+            let dt = cranelift_codegen::dominator_tree::DominatorTree::with_function(&func, &cfg);
+            let n = super::round_reuse(&mut func, &loads, &derived, &sites, &mut nn, false, &cfg, &dt, None, reuse);
+            cranelift_codegen::verify_function(
+                &func,
+                &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+            )
+            .expect("verifier");
+            (n, func.dfg.num_block_params(s))
+        };
+
+        let (n_off, p_off) = run(false);
+        let (n_on, p_on) = run(true);
+        assert!(n_off > 0 && n_on > 0, "expected arm->merge->s to thread (off={n_off}, on={n_on})");
+        assert!(p_off > 2, "without reuse, repair appends duplicate params (got {p_off})");
+        assert_eq!(p_on, 2, "with reuse, repair must reuse s's existing params (got {p_on})");
     }
 }
 
