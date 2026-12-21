@@ -1312,6 +1312,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // so each `return` site's `store tmp; memcpy(sret, tmp)` forwards
     // (the interpreter's `step_one`: vm_* 1.17..1.56x LLVM -> 0.96..1.06x).
     "PLIRON_MEMCPYOPT_PATHWIN",
+    // 2026-12-21: keep PATHWIN enabled for sret, full-coverage writers, and
+    // loop-depth-0 sites while refusing partial non-sret forwards inside loops
+    // (lz4_flex decompress grew 2 -> 15 loop-header params under PATHWIN).
+    // `lz4_roundtrip` 1.155x -> 1.127x LLVM ins (-256 B); keeps 80.3% of
+    // PATHWIN's ctime-v3 text-size win. `docs/history/2026-12-21-lz4-pathwin-loop-and-demanded-bor.md`.
+    "PLIRON_MEMCPYOPT_PW_LOOP",
     // 2026-12-14: memcpyopt's remaining copy-forwarding proofs, measured
     // together as retired instructions on Linux appbench over the fmtfast
     // baseline: toml_roundtrip -1.59% (1.40914B -> 1.38676B, LLVM gap
@@ -1741,6 +1747,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // std every 8th, wasm-bench every 8th, no mismatch. `=0` off.
     // `docs/history/2026-11-17-demanded-bits.md`.
     "PLIRON_DEMANDED",
+    // 2026-12-21: drop bor/bxor arms whose unknown bits are outside the
+    // result's demanded mask, and fold ushr(ishl(y, k), k) (through one bor)
+    // when y's top k bits are provably zero. `varint_postcard` -5.25% ins /
+    // -2.28% cyc (reverses PW_LOOP's +2.76% shift); smoke/std corpora clean.
+    // `docs/history/2026-12-21-lz4-pathwin-loop-and-demanded-bor.md`.
+    "PLIRON_DEMANDED_BOR",
     "PLIRON_LUCARRY",
     // 2026-11-18: 128-bit ops on word halves (`wide128`/`wide128b`). Use
     // gate + FNMAX=512 keep montgomery out (was +2.9% blind-sig). Callgrind
