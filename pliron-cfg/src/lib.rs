@@ -45,6 +45,18 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_INLINE_TWOPASS_SPEC",
     "PLIRON_INLINE_TWOPASS_NOSAVE",
     "PLIRON_INLINE_TWOPASS_SLOTMEM",
+    // 2026-12-21: keep `fanin` unit-consistent (`sn * n > orig_t * fanin`)
+    // under `TWOPASS` instead of mixing clean `lc.n` with raw `orig_t`.
+    // Eliminates the +31.0 KB `ctime-v3` growth over `TWOPASS=0` (and cuts
+    // `num-bigint` +25.1 KB -> +7.1 KB, `regex-automata` +8.6 -> -2.5 KB,
+    // `syn` -5.3 -> -21.9 KB): `ctime-v3` drops -66,214 B vs `FANIN=0`
+    // (`-35,170 B` below `TWOPASS=0`, SIZ `1.1704 -> 1.1529x`, wasm +0 B).
+    // Strictly beats `TWOPASS=0` on both architectures: ARM64 heldout 8/8
+    // `ins 0.9969x`, `__text -17,088 B`; appbench-ext 5/5 `wall 0.998x` /
+    // `cyc 1.011x` / `ins 1.083x`; kernels 19/19 clean; x86-64 appbench-w11
+    // `instructions:u -0.049%`, `.text -59,584 B` (`-26,220 B` vs `FANIN=0`).
+    // Off switch: `PLIRON_INLINE_TWOPASS_FANIN=0`.
+    "PLIRON_INLINE_TWOPASS_FANIN",
     // 2026-12-20: `PLIRON_EDGESEL_CMP`: walk up to 4 single-predecessor `brif`
     // hops in `edgesel::run` collecting canonicalized scalar `IntCC` facts and
     // fold implied `select` / `brif` ops (removes redundant `cmp x22, x21; csel`
