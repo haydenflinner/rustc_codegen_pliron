@@ -31,8 +31,11 @@ pub struct LoopAnalysis {
     tin: SecondaryMap<Loop, u32>,
     tout: SecondaryMap<Loop, u32>,
     valid: bool,
+    /// PLIRON: generation of the `analysis_memo` key, 0 when none.
+    tag: u64,
 }
 
+#[derive(Clone)]
 struct LoopData {
     header: Block,
     parent: PackedOption<Loop>,
@@ -98,6 +101,7 @@ impl LoopAnalysis {
     pub fn new() -> Self {
         Self {
             valid: false,
+            tag: 0,
             loops: PrimaryMap::new(),
             block_loop_map: SecondaryMap::new(),
             tin: SecondaryMap::new(),
@@ -173,6 +177,45 @@ impl LoopAnalysis {
     /// Detects the loops in a function. Needs the control flow graph and the dominator tree.
     pub fn compute(&mut self, func: &Function, cfg: &ControlFlowGraph, domtree: &DominatorTree) {
         let _tt = timing::loop_analysis();
+        // PLIRON: loops for a CFG and domtree of the memo's key
+        // (`analysis_memo`): they read nothing else but the block count.
+        #[cfg(feature = "std")]
+        if cfg.tag != 0 && cfg.tag == domtree.tag && crate::analysis_memo::on() {
+            let done = crate::analysis_memo::MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.kgen != cfg.tag || m.nblocks != func.dfg.num_blocks() {
+                    return false;
+                }
+                let g = m.kgen;
+                match m.la.as_ref() {
+                    Some(la) if la.valid && la.tag == g => self.copy_from(la),
+                    _ => {
+                        self.compute_x(func, cfg, domtree);
+                        self.tag = g;
+                        m.la.get_or_insert_with(LoopAnalysis::new).copy_from(self);
+                    }
+                }
+                true
+            });
+            if done {
+                return;
+            }
+        }
+        self.compute_x(func, cfg, domtree);
+    }
+
+    /// PLIRON: become a copy of `o` (the analysis memo).
+    fn copy_from(&mut self, o: &Self) {
+        self.loops.clone_from(&o.loops);
+        self.block_loop_map.clone_from(&o.block_loop_map);
+        self.tin.clone_from(&o.tin);
+        self.tout.clone_from(&o.tout);
+        self.valid = o.valid;
+        self.tag = o.tag;
+    }
+
+    fn compute_x(&mut self, func: &Function, cfg: &ControlFlowGraph, domtree: &DominatorTree) {
+        self.tag = 0;
         self.loops.clear();
         self.block_loop_map.clear();
         self.block_loop_map.resize(func.dfg.num_blocks());
@@ -201,6 +244,7 @@ impl LoopAnalysis {
         self.tin.clear();
         self.tout.clear();
         self.valid = false;
+        self.tag = 0;
     }
 
     // Determines if a block dominates any predecessor

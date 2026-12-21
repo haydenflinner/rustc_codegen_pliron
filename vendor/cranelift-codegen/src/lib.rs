@@ -180,6 +180,8 @@ pub mod cfg_printer;
 pub mod cursor;
 pub mod data_value;
 pub mod dbg;
+#[cfg(feature = "std")]
+mod analysis_memo;
 pub mod dominator_tree;
 pub mod flowgraph;
 pub mod inline;

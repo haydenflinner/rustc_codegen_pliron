@@ -839,6 +839,11 @@ time, memory, code size, stack frames) in ~20 min and writes
   commits keep hits. Size-bounded by `PLIRON_STEPCACHE_MB` (default 2048,
   `0` uncapped): soft-cap LRU by file mtime, hits refresh;
   `harness/stepcache_probe.py` exercises it.
+- `PLIRON_ANMEMO` (vendored Cranelift, default on, `=0` off) — a
+  per-thread memo of the last CFG, dominator tree and loop analysis,
+  reused when a step's function has exactly the same edge list
+  (`analysis_memo.rs`); byte-identical, about -3% of the CLIF pipeline's
+  instructions.
 - `PLIRON_MEMCACHE` (default on; `=0` off) — in-process whole-pipeline
   cache sharing optimization results across CGU-duplicate functions
   (xcgu copies, shared generics). Symbol-normalized keys, `FuncId`

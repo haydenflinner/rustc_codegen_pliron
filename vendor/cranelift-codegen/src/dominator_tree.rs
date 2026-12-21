@@ -225,6 +225,9 @@ pub struct DominatorTree {
     eval_worklist: Vec<u32>,
 
     valid: bool,
+    /// PLIRON: generation of the `analysis_memo` key this tree was built
+    /// from, 0 when none.
+    pub(crate) tag: u64,
 }
 
 impl core::fmt::Debug for DominatorTree {
@@ -433,6 +436,7 @@ impl DominatorTree {
             dfs_worklist: Vec::new(),
             eval_worklist: Vec::new(),
             valid: false,
+            tag: 0,
         }
     }
 
@@ -446,6 +450,7 @@ impl DominatorTree {
             dfs_worklist: Vec::new(),
             eval_worklist: Vec::new(),
             valid: false,
+            tag: 0,
         };
         domtree.compute(func, cfg);
         domtree
@@ -462,7 +467,45 @@ impl DominatorTree {
     pub fn compute(&mut self, func: &Function, cfg: &ControlFlowGraph) {
         let _tt = timing::domtree();
         debug_assert!(cfg.is_valid());
+        // PLIRON: a tree for this CFG's key, when the function still has
+        // the key's edges (`analysis_memo`).
+        #[cfg(feature = "std")]
+        if cfg.tag != 0 && crate::analysis_memo::on() {
+            let done = crate::analysis_memo::MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.kgen != cfg.tag
+                    || m.nblocks != func.dfg.num_blocks()
+                    || m.entry != func.layout.entry_block()
+                    || !crate::analysis_memo::edges_are(func, &m.key)
+                {
+                    return false;
+                }
+                let g = m.kgen;
+                match m.dt.as_ref() {
+                    Some(d) if d.tag == g => self.copy_from(d),
+                    _ => {
+                        self.compute_from_graph(&ForwardGraph { func, cfg });
+                        self.tag = g;
+                        m.dt.get_or_insert_with(DominatorTree::new).copy_from(self);
+                    }
+                }
+                true
+            });
+            if done {
+                return;
+            }
+        }
         self.compute_from_graph(&ForwardGraph { func, cfg });
+    }
+
+    /// PLIRON: become a copy of `o` (the analysis memo), reusing this
+    /// tree's storage.
+    pub(crate) fn copy_from(&mut self, o: &Self) {
+        self.stree.nodes.clone_from(&o.stree.nodes);
+        self.postorder.clone_from(&o.postorder);
+        self.nodes.clone_from(&o.nodes);
+        self.valid = o.valid;
+        self.tag = o.tag;
     }
 
     /// Reset and compute a post-order and dominator tree over an arbitrary
@@ -473,6 +516,7 @@ impl DominatorTree {
     /// control-flow graph augmented with a virtual sink).
     pub(crate) fn compute_from_graph(&mut self, graph: &impl DomTreeGraph) {
         self.clear();
+        self.tag = 0;
         self.compute_spanning_tree(graph);
         self.compute_domtree(graph);
         self.compute_domtree_preorder();
@@ -487,6 +531,7 @@ impl DominatorTree {
         self.nodes.clear();
         self.postorder.clear();
         self.valid = false;
+        self.tag = 0;
     }
 
     /// Check if the dominator tree is in a valid state.

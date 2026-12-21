@@ -180,3 +180,21 @@ Check byte-identity with `ident.py` and the corpus vcode check per
 step. Skip B and C. At about 2% of regex-automata's compile, the whole
 ceiling is smaller than the concentrated items already taken this
 round (dse treap, memcpyopt, encode).
+
+## Addendum: the CFG family, done as a memo (same day)
+
+Instead of plumbing `Analysis` through 63 step files, vendored Cranelift
+now memoizes the last CFG, dominator tree and loop analysis per thread,
+keyed on the exact edge list (`analysis_memo.rs`, `PLIRON_ANMEMO=0` off;
+`PLIRON_PATCH.md`). The key check is a walk of `visit_block_succs` and a
+`Vec` compare: it does not eat the win.
+
+| measurement | memo off | memo on |
+|---|---|---|
+| regex-automata corpus, `clif-check bench`, instructions | 54.77G | 52.99G (-3.3%) |
+| std every 8th fn, instructions | 28.94G | 28.26G (-2.4%) |
+| whole regex-automata compile, instructions (3 runs) | 132.75-132.98G | 130.72-130.85G (-1.6%) |
+
+Byte-identity: 92/92 objects of the ctime inputs, and `clif-check codegen
+--vcode` identical on both corpora. The value-level caches (option B)
+stay out: they have no exact check cheaper than a rebuild.

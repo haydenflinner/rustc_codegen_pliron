@@ -5200,3 +5200,28 @@ Regression: `pliron-clif-opt/tests/uext32_clean.rs`.
   of leaving the loop unaligned: standalone 4.7..4.9M cycles; kernels
   mostly placement, strwork +3.9% cycles. Also not a default.
 Regression: `pliron-clif-opt/tests/align_jmpft.rs`.
+
+Thread-local CFG/domtree/loop-analysis memo (2026-12-21, byte-identical;
+`analysis_memo.rs`, `flowgraph.rs`, `dominator_tree.rs`,
+`loop_analysis.rs`; off switch `PLIRON_ANMEMO=0`):
+- `ControlFlowGraph::compute` keeps the raw edge list `(block, inst, dest)`
+  in `visit_block_succs` order, with the block count and entry block, as
+  the key of a per-thread memo of the last CFG, dominator tree and loop
+  analysis built. A `compute` whose key equals the memo's (exact `Vec`
+  equality, no hash) copies the memo's CFG; anything else rebuilds and
+  replaces the memo. All three analyses are pure functions of this key.
+- Each object carries the `tag` of the key generation it was built for
+  (0: none, and `clear`/`recompute_block`/`compute_from_graph` reset it).
+  `DominatorTree::compute` reuses only for a CFG tagged with the memo's
+  generation and only after `edges_are(func, key)` holds for the function
+  it is given (a CFG left stale by an edit is not trusted).
+  `LoopAnalysis::compute` reuses only when the CFG and the tree both carry
+  that generation and the block count matches.
+- The CLIF pipeline's 63 step files build their own analyses (210
+  `with_function` sites) and the compile path rebuilds them again; most of
+  those builds see unchanged edges. regex-automata corpus `clif-check
+  bench`: instructions -3.3%; std every 8th function -2.4%; whole
+  regex-automata compile -1.6%. Objects of the 14 ctime inputs (92) and
+  corpus vcode identical with the memo on and off. Test
+  `pliron-clif-opt/tests/analysis_memo.rs` (memo against a fresh thread:
+  hit, reordered `brif`, stale CFG, `recompute_block`).

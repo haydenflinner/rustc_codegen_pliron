@@ -75,6 +75,9 @@ pub struct ControlFlowGraph {
     cur: Vec<u32>,
     nblocks: u32,
     valid: bool,
+    /// PLIRON: generation of the `analysis_memo` key this graph was built
+    /// from, 0 when none (or changed since).
+    pub(crate) tag: u64,
 }
 
 impl ControlFlowGraph {
@@ -90,6 +93,7 @@ impl ControlFlowGraph {
             cur: Vec::new(),
             nblocks: 0,
             valid: false,
+            tag: 0,
         }
     }
 
@@ -105,6 +109,7 @@ impl ControlFlowGraph {
         self.preds.clear();
         self.nblocks = 0;
         self.valid = false;
+        self.tag = 0;
     }
 
     /// Allocate and compute the control flow graph for `func`.
@@ -125,8 +130,51 @@ impl ControlFlowGraph {
                 self.edges.push((block, inst, dest));
             });
         }
+        #[cfg(feature = "std")]
+        if crate::analysis_memo::on() {
+            let nb = func.dfg.num_blocks();
+            let entry = func.layout.entry_block();
+            crate::analysis_memo::MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.kgen != 0 && m.nblocks == nb && m.entry == entry && m.key == self.edges {
+                    self.copy_from(&m.cfg);
+                    self.tag = m.kgen;
+                    return;
+                }
+                m.key.clone_from(&self.edges);
+                self.build(nb as u32);
+                self.valid = true;
+                m.kgen = crate::analysis_memo::next_gen();
+                m.nblocks = nb;
+                m.entry = entry;
+                m.cfg.copy_from(self);
+                m.dt = m.dt.take().map(|mut d| {
+                    d.clear();
+                    d
+                });
+                if let Some(la) = m.la.as_mut() {
+                    la.clear();
+                }
+                self.tag = m.kgen;
+            });
+            return;
+        }
         self.build(func.dfg.num_blocks() as u32);
         self.valid = true;
+        self.tag = 0;
+    }
+
+    /// PLIRON: become a copy of `o` (the analysis memo's hit path),
+    /// reusing this graph's storage.
+    pub(crate) fn copy_from(&mut self, o: &Self) {
+        self.edges.clone_from(&o.edges);
+        self.succ_off.clone_from(&o.succ_off);
+        self.succs.clone_from(&o.succs);
+        self.pred_off.clone_from(&o.pred_off);
+        self.preds.clone_from(&o.preds);
+        self.nblocks = o.nblocks;
+        self.valid = o.valid;
+        self.tag = o.tag;
     }
 
     /// Rebuild the CSR tables from `edges`.
@@ -254,6 +302,7 @@ impl ControlFlowGraph {
     /// the arrays — still just O(E), and nothing calls it hot.
     pub fn recompute_block(&mut self, func: &Function, block: Block) {
         debug_assert!(self.is_valid());
+        self.tag = 0;
         self.edges.retain(|&(from, _, _)| from != block);
         inst_predicates::visit_block_succs(func, block, |inst, dest, _| {
             self.edges.push((block, inst, dest));
