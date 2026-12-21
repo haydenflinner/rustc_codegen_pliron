@@ -829,6 +829,22 @@ pub const DEFAULT_ON: &[&str] = &[
     // -23.8 to -31.9 MB on top of `PLIRON_CHUNK=1`. Pure live-span
     // compaction; `PLIRON_IRCOMPACT_POSTINLINE=0` off.
     "PLIRON_IRCOMPACT_POSTINLINE",
+    // 2026-12-21: backend-internal MIR-level sub-CGU chunking for oversized
+    // single-CGU crates (`cgu-1`, `>=4096` mono items, `optimize != No`,
+    // non-incremental, non-wasm, `debuginfo == None`, `bitcode_needed == false`,
+    // non-LTO, default `cutcopy=80`), merged via `ld -r --unique` with promoted
+    // bridge symbols localized via `llvm-objcopy --localize-symbols`.
+    // Eliminates the `cgu-1` live-IR spike (`literate-eval-gen` `DECAY-0`:
+    // 3901.2 -> 2106.3 MB, 0.972x stock 2166.7 MB, .text +0.63%;
+    // `literate-seal` 967.8 -> 613.7 MB, 81/81 tests; `literate-mls` 778.2 ->
+    // 503.4 MB warm, 5/5 tests). On `ctime-v3` `cgu-1` (`-C embed-bitcode=no`),
+    // `regex-automata` (4,395 roots) drops 5.2s/590MB -> 4.4s/533MB (-15.4%
+    // wall, -9.7% RSS); all smaller crates stay below threshold (0 delta).
+    // `appbench-w11` (x86-64, `syn` k=3): 8/8 checksums match, flat runtime.
+    // `crates.py --tier 1` forced `min=1`: 24/24 crates, 0 pliron-only failures.
+    // Full x64 `std` corpus (`PLIRON_VERIFY=full`): 5428 fns, 4798 ok, 630
+    // inconclusive, 0 bad, 0 panic. Off switch: `PLIRON_CHUNK=0`.
+    "PLIRON_CHUNK",
     // 2026-12-18: intern identical live constant undef shells in
     // `sroa::mk_const` (keyed by `(type, ConstVal)`). Eliminates ~36% of
     // arena ops on syn and cuts peak RSS across `harness/ctime.py`:
