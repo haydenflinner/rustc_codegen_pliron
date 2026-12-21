@@ -122,7 +122,24 @@ After passing `--unique` (via `-Wl,--unique` for `Cc::Yes` GNU/Unix flavors,
 - **ELF `test.sh --only=chunk,lto`**: passed on `big-vps` (`a5dc9589...`).
 - **`dsa` unit tests**: `literate-seal` `81/81`, `literate-mls` `5/5`.
 - **`harness/gate.py` (`d1008192`)**: **`160/160` passed** (`862.3s`).
-- **Status:** `d1008192` pushed; `PLIRON_CHUNK` remains default-off pending
-  coordinator approval to add it to `DEFAULT_ON` (scoped to `>=4096`-item
-  `cgu-1` crates, `debuginfo == None`, `bitcode_needed == false`, default
-  `cc=80`).
+- **Pre-flip x64 `std` corpus replay (`d13b2f6b`, `/root/pliron-fuzz/target/corpus/std`, `PLIRON_VERIFY=full --check`)**: `5,428` fns in `32.10s` — `4,798 ok, 630 inconclusive, 0 bad, 0 panic` (`rebase-verify` 310 fns: `265 ok, 45 inconclusive`).
+- **Pre-flip `ctime-v3` `cgu-1` CMP/RSS (`-C embed-bitcode=no`, macOS ARM64, med/3)**:
+  - `regex-automata` (`4,395` roots, only `ctime-v3` crate above `4,096`): `5.2s / 590 MB` (`chunk0`) → **`4.4s / 533 MB` (`chunk1`, `−15.4%` wall, `−9.7%` RSS; faster than `stock` `5.2s / 477 MB`)**.
+  - All smaller crates (`syn` `3,780r`, `regex-syntax` `1,860r`, `aho-corasick` `1,249r`, `num-bigint` `634r`, `miniz-oxide` `374r`, `gimli` `239r`, `futures-util` `125r`, `unicode-norm` `78r`): below threshold, zero delta.
+  - Note: `finish_module_chunk` runs chunks sequentially (each chunk parallelizes its functions inside `cgupool`) to cap live IR at `1/K`.
+- **Default-on flip landed (`f083a857` on `origin/main`)**: `harness/gate.py` passed **`160/160` (`834.2s` on `c3f59c8a`)**.
+- **Definitive post-flip `dsa` trio (`big-vps`, no `PLIRON_CHUNK` env var, dylib `e2e0d88cea501bef1dbb139a32b43b77a6864c5a2761d6a001e9ae12f29cac09`, `2026-12-21 11:01:20 UTC`, `74,375,696` B, key `b054a45e5e050274`)**:
+
+| crate (`cgu-1`) | `stock` (`d0=1`) | `base` (`d0=1` / `d0=0`) | final (`d0=1` warm) | final (`d0=0` warm) | warm wall (`d0=1` / `d0=0`) | `.text` vs `base` | tests |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `literate-eval-gen` | `2,166.7 MB` | `3,901.2 MB` / — | **`2,107.1 MB`** (`0.972×` stock, `−46.0%`) | **`2,215.8 MB`** | `120.3s` / `108.5s` | `80,942,412` (`+0.63%`) | `rc=0` |
+| `literate-seal` | `435.4 MB` | `967.8 MB` / `1,105.8 MB` | **`608.3 MB`** (`1.397×` stock, `−37.1%`) | **`696.3 MB`** (`−37.0%`) | `24.1s` / `20.9s` | `4,488,067` (`+2.28%`) | `81/81` |
+| `literate-mls` | `362.3 MB` | `778.2 MB` / `849.6 MB` | **`505.4 MB`** (`1.395×` stock, `−35.1%`) | **`563.4 MB`** (`−33.7%`) | `18.7s` / `17.0s` | `3,727,996` (`+2.15%`) | `5/5` |
+
+  *(Auto-chunking triggered cleanly with no env var: `literate-seal` `k=5`, `literate-mls` `k=5`, `literate-page` `k=3`, `literate-eval-gen` `k=16`.)*
+- **Post-flip `crates.py --only-tier 2 --deps stock` (`f083a857`, default-on `PLIRON_CHUNK`, `cgu-1`, macOS ARM64)**:
+  **`10/10` crates, `0` pliron-only problems** (`crossbeam-utils` 221/0,
+  `crossbeam-epoch` 93/0, `crossbeam-deque` 72/0, `crossbeam-queue` 42/0,
+  `crossbeam-channel` 463/0, `parking_lot` 116/0, `rayon-core` 137/0,
+  `rayon` 578/0, `tokio` 2310/0, `toml` 17/0). Combined with tier-1 (`24/24`
+  forced `min=1`), **`34/34` crates passed with `0` pliron-only failures**.
