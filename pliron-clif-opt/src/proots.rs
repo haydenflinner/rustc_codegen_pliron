@@ -103,63 +103,33 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
     f
 }
 
-ascent::ascent! {
-    struct Proots;
-
-    /// param → in-edge arg.
-    relation edge_arg(Value, Value);
-    /// param with an opaque (non-`Value`) edge arg.
-    relation blocked(Value);
-
-    /// param fed ≥2 distinct values — computed in Rust (`alias_of`),
-    /// an O(E) scan instead of the O(E_p²) self-join.
-    relation diffs(Value);
-
-    /// Every in-edge delivers the same value — `param_src`'s relation.
-    relation alias(Value, Value);
-    alias(p, a) <-- edge_arg(p, a), !diffs(p), !blocked(p);
-
-    /// Canonical member of a param's equivalence web: chase uniform
-    /// sources transitively until a value with no uniform source (a
-    /// param's source that is itself merged is not the web's root —
-    /// `q` feeding `p` everywhere makes `q` `p`'s representative, and
-    /// if `q` is uniform-sourced too, *its* root is). Cyclic webs emit
-    /// no row, which is sound — a self-sustaining alias cycle has no
-    /// entry seed anyway.
-    relation canon(Value, Value);
-    canon(p, a) <-- alias(p, a), !alias(a, _);
-    canon(p, r) <-- alias(p, m), canon(m, r);
-}
-
-/// `diffs` as a datalog join costs Σ E_p² comparisons (all arg pairs
-/// per param) just to prove existence; a single scan is O(E). Every
-/// `Proots` run must seed it as an input.
-fn diffs_rows(f: &Facts) -> Vec<(Value,)> {
+/// Every in-edge delivers the same value — `param_src`'s relation.
+/// Replaces the 2-rule Ascent `Proots` program (whose per-call runtime
+/// tables dominated `proots` on `syn`) with a single O(E) pass.
+pub fn alias_of(f: &Facts) -> VMap< Value> {
+    if f.edge.is_empty() {
+        return VMap::default();
+    }
+    let mut bad: FxHashSet<Value> = FxHashSet::default();
+    bad.extend(f.blocked.iter().copied());
     let mut first: FxHashMap<Value, Value> = FxHashMap::default();
-    let mut diffs: Vec<(Value,)> = Vec::new();
     for &(p, v) in &f.edge {
-        match first.get(&p) {
-            Some(&old) => {
-                if old != v {
-                    diffs.push((p,));
-                }
+        if bad.contains(&p) {
+            continue;
+        }
+        match first.entry(p) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(v);
             }
-            None => {
-                first.insert(p, v);
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if *e.get() != v {
+                    e.remove();
+                    bad.insert(p);
+                }
             }
         }
     }
-    diffs
-}
-
-/// The alias relation over pre-extracted `facts` — `param_src`'s job.
-pub fn alias_of(f: &Facts) -> VMap< Value> {
-    let mut p = Proots::default();
-    p.edge_arg = f.edge.clone();
-    p.blocked = f.blocked.iter().map(|&v| (v,)).collect();
-    p.diffs = diffs_rows(f);
-    p.run();
-    p.alias.into_iter().collect()
+    first.into_iter().collect()
 }
 
 /// The alias relation alone — `param_src`'s job.
@@ -187,16 +157,53 @@ pub fn canon_map_cfg(func: &Function, cfg: &ControlFlowGraph) -> VMap< Value> {
 
 /// `canon_map_cfg` over caller-supplied edge facts — the same `Facts`
 /// can feed `web_nf_facts` when nothing mutates in between.
+/// Canonical member of a param's equivalence web: chase `alias` links
+/// transitively to a value with no `alias` entry; cyclic webs emit no
+/// row, matching the least fixpoint of the original `Proots` rules.
 pub fn canon_map_facts(f: &Facts) -> VMap< Value> {
-    if f.edge.is_empty() {
+    let alias = alias_of(f);
+    if alias.is_empty() {
         return VMap::default();
     }
-    let mut p = Proots::default();
-    p.edge_arg = f.edge.clone();
-    p.blocked = f.blocked.iter().map(|&v| (v,)).collect();
-    p.diffs = diffs_rows(f);
-    p.run();
-    p.canon.into_iter().collect()
+    // state: absent = unseen, 1 = on current walk, 2 = cyclic (no row), 3 = resolved in `canon`.
+    let mut state: FxHashMap<Value, u8> = FxHashMap::default();
+    let mut canon: VMap< Value> = VMap::default();
+    let mut path: Vec<Value> = Vec::new();
+    for (p, _) in alias.iter() {
+        if state.contains_key(&p) {
+            continue;
+        }
+        path.clear();
+        let mut cur = p;
+        let root = loop {
+            if let Some(&st) = state.get(&cur) {
+                break match st {
+                    3 => canon.get(&cur).copied(),
+                    _ => None, // 1 = cycle on stack, 2 = known cyclic
+                };
+            }
+            let Some(&next) = alias.get(&cur) else {
+                break Some(cur);
+            };
+            state.insert(cur, 1);
+            path.push(cur);
+            cur = next;
+        };
+        match root {
+            Some(r) => {
+                for &node in &path {
+                    canon.insert(node, r);
+                    state.insert(node, 3);
+                }
+            }
+            None => {
+                for &node in &path {
+                    state.insert(node, 2);
+                }
+            }
+        }
+    }
+    canon
 }
 
 /// `v = base + k` definitions: `iadd base, iconst k` (either operand
@@ -585,15 +592,15 @@ pub fn key_of(
                 flags,
                 offset,
             } => {
-                let mut a = args(&[arg]).to_vec();
-                a.push(Key::K(
-                    cranelift_codegen::ir::types::I32,
-                    i32::from(offset) as i64,
-                ));
+                let a = func.dfg.resolve_aliases(arg);
+                let ak = go(func, nf, canon, memo, a, d + 1);
                 Key::N(
                     opcode,
                     rty,
-                    std::rc::Rc::from(a),
+                    std::rc::Rc::new([
+                        ak,
+                        Key::K(cranelift_codegen::ir::types::I32, i32::from(offset) as i64),
+                    ]),
                     tag::LOAD | (flags.as_u32() as u64) << 8,
                 )
             }
@@ -930,7 +937,9 @@ fn paramize_node<'k>(
     hmemo: &mut KHash,
     memo: &mut FxHashMap<*const Key, Option<Key>>,
 ) -> Option<Key> {
-    if let Some(&i) = hmap.get(&khash_m(k, hmemo)) {
+    if !hmap.is_empty()
+        && let Some(&i) = hmap.get(&khash_m(k, hmemo))
+    {
         let mut i = i as usize;
         if i == skip || slotk(i) != k {
             // The first-match slot is the one being keyed, or the hash

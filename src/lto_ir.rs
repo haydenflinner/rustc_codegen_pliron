@@ -612,85 +612,94 @@ fn de_llvm_linkage(v: u8) -> Option<LinkageAttr> {
 }
 
 fn op_info_by_name(name: &str) -> Option<ConcreteOpInfo> {
-    macro_rules! ops {
-        ($($op:ty),* $(,)?) => {
-            $(
-                if name == <$op as Op>::get_opid_static().to_string() {
-                    return Some(<$op as Op>::get_concrete_op_info());
-                }
-            )*
-        };
-    }
-    ops!(
-        AddOp,
-        SubOp,
-        MulOp,
-        ShlOp,
-        UDivOp,
-        SDivOp,
-        URemOp,
-        SRemOp,
-        AndOp,
-        OrOp,
-        XorOp,
-        LShrOp,
-        AShrOp,
-        FAddOp,
-        FSubOp,
-        FMulOp,
-        FDivOp,
-        FRemOp,
-        FNegOp,
-        ICmpOp,
-        FCmpOp,
-        AllocaOp,
-        LoadOp,
-        StoreOp,
-        GetElementPtrOp,
-        BitcastOp,
-        IntToPtrOp,
-        PtrToIntOp,
-        AddrSpaceCastOp,
-        SExtOp,
-        ZExtOp,
-        TruncOp,
-        FPExtOp,
-        FPTruncOp,
-        FPToSIOp,
-        FPToUIOp,
-        SIToFPOp,
-        UIToFPOp,
-        SelectOp,
-        InsertValueOp,
-        ExtractValueOp,
-        InsertElementOp,
-        ExtractElementOp,
-        ShuffleVectorOp,
-        AtomicLoadOp,
-        AtomicStoreOp,
-        AtomicRmwOp,
-        AtomicCmpxchgOp,
-        FenceOp,
-        CallOp,
-        CallIntrinsicOp,
-        BrOp,
-        CondBrOp,
-        SwitchOp,
-        IndirectBrOp,
-        ReturnOp,
-        UnreachableOp,
-        ConstantOp,
-        UndefOp,
-        PoisonOp,
-        FreezeOp,
-        ZeroOp,
-        AddressOfOp,
-        InlineAsmOp,
-        BlockTagOp,
-        BlockAddressOp,
-        VAArgOp,
-    );
-    None
+    static TABLE: std::sync::OnceLock<FxHashMap<String, ConcreteOpInfo>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let mut m = FxHashMap::default();
+            macro_rules! ops {
+                ($($op:ty),* $(,)?) => {
+                    $(
+                        m.insert(
+                            <$op as Op>::get_opid_static().to_string(),
+                            <$op as Op>::get_concrete_op_info(),
+                        );
+                    )*
+                };
+            }
+            ops!(
+                AddOp,
+                SubOp,
+                MulOp,
+                ShlOp,
+                UDivOp,
+                SDivOp,
+                URemOp,
+                SRemOp,
+                AndOp,
+                OrOp,
+                XorOp,
+                LShrOp,
+                AShrOp,
+                FAddOp,
+                FSubOp,
+                FMulOp,
+                FDivOp,
+                FRemOp,
+                FNegOp,
+                ICmpOp,
+                FCmpOp,
+                AllocaOp,
+                LoadOp,
+                StoreOp,
+                GetElementPtrOp,
+                BitcastOp,
+                IntToPtrOp,
+                PtrToIntOp,
+                AddrSpaceCastOp,
+                SExtOp,
+                ZExtOp,
+                TruncOp,
+                FPExtOp,
+                FPTruncOp,
+                FPToSIOp,
+                FPToUIOp,
+                SIToFPOp,
+                UIToFPOp,
+                SelectOp,
+                InsertValueOp,
+                ExtractValueOp,
+                InsertElementOp,
+                ExtractElementOp,
+                ShuffleVectorOp,
+                AtomicLoadOp,
+                AtomicStoreOp,
+                AtomicRmwOp,
+                AtomicCmpxchgOp,
+                FenceOp,
+                CallOp,
+                CallIntrinsicOp,
+                BrOp,
+                CondBrOp,
+                SwitchOp,
+                IndirectBrOp,
+                ReturnOp,
+                UnreachableOp,
+                ConstantOp,
+                UndefOp,
+                PoisonOp,
+                FreezeOp,
+                ZeroOp,
+                AddressOfOp,
+                InlineAsmOp,
+                BlockTagOp,
+                BlockAddressOp,
+                VAArgOp,
+            );
+            m
+        })
+        .get(name)
+        .copied()
 }
 
 // ---- Encoder ----
