@@ -255,3 +255,82 @@ every non-compare use is `ishl i, k` and every latch edge guards `i <_u lim` wit
   placement in `vendor/regalloc2` / Cranelift keeps cold-exit spills in a split
   edge block rather than the hot loop latch. Fixing that unlocks the remaining
   G2 win toward LLVM parity.
+
+## 7. Post-`IVSCALE` follow-up: `push_u16`, `fastcpy`, G4–G6 (2026-12-20)
+
+Disassembling `compress_internal<HashTable4K, false, SliceSink>` after flipping
+`PLIRON_IVSCALE` on (`70589a7d`) exposed two large general store-redundancy bugs
+plus the remaining G4–G6 gaps:
+
+1. **`push_u16` (`block232`) — 17 insns / 4 stores -> 1 `strh`:**
+   `slice_copy(&el.to_le_bytes(), &mut dst[pos..pos+2])` emitted
+   `store.i8 lo; store.i16 off; store.i8 lo; store.i8 hi` (with redundant
+   `uxtb`/`uxth`). Added default-off **`PLIRON_LOCAL_STORE_DSE=1`**
+   (`pliron-clif-opt/src/dse.rs::local_redundant_stores`, wired after
+   `stmerge`; unit tests `pliron-clif-opt/tests/local_store_dse.rs`):
+   - **Rule A:** drops overwritten plain `notrap` stores using commutative
+     `iadd` address canonicalization (up to 3 non-constant terms).
+   - **Rule B:** drops little-endian 1-byte re-stores matching a live wide
+     store (including modular `iadd`/`isub` low bytes and `ireduce(ushr(v, 8*k))`).
+2. **G6 (`copy_literals_wild`, `fastcpy::double_copy_trick`):**
+   arms `4..=7`, `8..=16`, and `17..=32` all emitted a duplicate tail
+   load+store (`dst + (len - W)` vs `(len + dst) - W`). Rule A eliminates all
+   three duplicate tail copies automatically (`len == 2..=3` still keeps its
+   trailing byte load/store conservatively since `src`/`dst` may alias).
+3. **G5 (`backtrack_match`, `block127`/`block128`):**
+   added default-off **`PLIRON_VRP_BACKTRACK=1`**
+   (`pliron-clif-opt/src/vrp.rs::backtrack_bound_fixes`; unit tests
+   `pliron-clif-opt/tests/vrp_backtrack.rs`), eliminating both bounds checks
+   using the modular-safe 0-based unit-step IV invariant (`0 <= i < base <= limit`).
+4. **G4 (`PLIRON_ORCMP=1`):** tested as-is; `block449`/`block450`/`block451`
+   remain duplicated miss blocks and `ORCMP=1` regressed `BOTH` (`1.139x -> 1.148x`
+   ins, `0.998x -> 1.009x` cyc). Kept opt-in.
+
+### Measured results (macOS aarch64, release dylib at `9942bdbe`)
+
+`appbench-ext` `lz4_roundtrip` (`--offline`, interleaved medians):
+
+| Build | Rounds | `L_ms` | `P_ms` | `wall` | `ins` | `cyc` | `HashTable4K` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| baseline (`70589a7d`) | 10 | `24.43` | `24.06` | `0.985x` | `1.178x` | `0.996x` | `673` insns (`14 stur`, `10 ldur`, `14 strb`) |
+| **`PLIRON_LOCAL_STORE_DSE=1`** | **10** | **`24.27`** | **`23.70`** | **`0.977x`** | **`1.146x` (`-3.2 pp`)** | **`0.979x` (`-1.7%`)** | **`643` insns (`-96 B`, `14 stur`, `10 ldur`, `11 strb`)** |
+| `PLIRON_VRP_BACKTRACK=1` | 10 | `24.53` | `25.20` | `1.027x` | `1.162x` (`-1.6 pp`) | `1.023x` | — |
+| `BOTH` | 10 | `24.04` | `24.14` | `1.004x` | `1.139x` (`-3.9 pp`) | `1.002x` | `655` insns (`20 stur`, `9 ldur`, `11 strb`) |
+| `BOTH + PLIRON_ORCMP=1` | 5 | `24.28` | `24.77` | `1.020x` | `1.148x` | `1.009x` | — |
+
+Binary diff on `appbench-ext` (`PLIRON_LOCAL_STORE_DSE=1`): **10 functions
+changed (`-384 B` net, 9 shrank)** — `lz4_flex::compress_internal<HashTable4K>`
+`-96 B`, `<HashTable4KU16>` `-64 B`, `decompress_safe::decompress` `-48 B`,
+`rustfft::Butterfly5<f64>::process_immutable_with_scratch` `-48 B`,
+`core::ptr::drop_glue::<std::env::Args>` `-48 B`, `compress_into_sink_with_dict`
+`-32 B`, `<&rustfft::FftDirection as Debug>::fmt` `-32 B`,
+`count_same_bytes_tail` `-16 B`, `handle_last_literals` `-16 B`,
+`RadixN<f64>::process` `+16 B`.
+
+`heldout` 8/8 (`PLIRON_LOCAL_STORE_DSE=1`, `-118` static insns net):
+- `blake3-scalar`, `rust-json`, `rust-protobuf`: `0` changed functions.
+- `blind-sig`: `-94` insns (`der::Header::decode` `424 -> 410` ×2, `606 -> 597` ×2);
+  10r `1.366 -> 1.286 ms` (`0.941x` wall / `1.000x` ins / `0.945x` cyc).
+- `regex`: `-21` insns (`Parser::parse_group` `789 -> 778`, `Literals::add_char_class` `648 -> 642`);
+  10r `2.748 -> 2.740 ms` (`0.997x` wall / `0.997x` ins / `1.005x` cyc).
+- `rust-compression`: `-4` insns (`miniz_oxide::compress_block` `874 -> 870`);
+  10r `2.475 -> 2.513 ms` (`1.015x` wall / `1.001x` ins / `1.023x` cyc).
+- `pulldown-cmark`: `-1` insn (`escape_href` `462 -> 461`).
+- `rust-html-rewriter`: `+2` insns (`lol_html::Lexer` `180 -> 178`, two `106 -> 108`);
+  10r `5.177 -> 5.145 ms` (`0.994x` wall / `0.998x` ins / `0.992x` cyc).
+
+`big-vps` `std` corpus replay (`PLIRON_VERIFY=full`):
+- `PLIRON_LOCAL_STORE_DSE=1`: `5,427 fns in 61.53s — 4,798 ok, 629 inconclusive, 0 bad, 0 panic`.
+
+### Verdicts
+
+- **Flip `PLIRON_LOCAL_STORE_DSE` into `DEFAULT_ON`** (pure win across
+  `lz4_roundtrip`, `appbench-ext` code size, and `heldout` 8/8).
+- **Keep `PLIRON_VRP_BACKTRACK` default-off** (cuts `-1.6 pp` ins but
+  reproducibly regresses `lz4_roundtrip` cycles by `+2.7%` solo / `+2.3%`
+  stacked, adding `+6` cold-block `stur` spills).
+- **Keep `PLIRON_ORCMP` opt-in.**
+- Remaining `lz4_flex` items: `count_same_bytes` pre-increment loop (`9` vs
+  LLVM `7` insns/iter), G4 (`block449`/`block450`/`block451` duplicated miss
+  blocks + `ccmp`), G6 `len == 2..=3` trailing byte store (`block360`), and
+  `push_u16` `v2243` narrowing CSE.

@@ -38,6 +38,24 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_LOCAL_STORE_DSE`: linear per-block redundant-store
+    // cleanup (`dse::local_redundant_stores`, right after `stmerge`). Rule A
+    // drops plain `notrap` stores covered by a later plain `notrap` store on
+    // the same commutative-`iadd` base (collapsing `fastcpy`'s duplicate tail
+    // copies); Rule B drops little-endian 1-byte re-stores matching a live
+    // wide store (including modular `iadd`/`isub` low bytes, collapsing
+    // `lz4_flex::push_u16`'s 4 stores / 17 insns to 1 `strh`).
+    // `appbench-ext` `lz4_roundtrip` (10r interleaved, macOS aarch64):
+    // `0.985x / 1.178x / 0.996x` -> `0.977x / 1.146x / 0.979x` (-3.2 pp ins,
+    // -1.7% cyc; `HashTable4K` `673 -> 643` insns, -96 B, zero extra spills);
+    // 10 fns changed across `appbench-ext` (-384 B net, 9 shrank across
+    // `lz4_flex`, `rustfft`, `core::ptr::drop_glue`, and `fmt::Debug`).
+    // `heldout` 8/8: -118 static insns net (`blind-sig` `0.941x` wall /
+    // `0.945x` cyc, `regex` `0.997x`, `rust-html-rewriter` `0.994x`,
+    // `rust-compression` `1.015x` / `compress_block` -4 insns). `big-vps`
+    // `std` corpus (`PLIRON_VERIFY=full`): 5,427 fns, `4,798 ok, 629
+    // inconclusive, 0 bad, 0 panic`. Off switch: `PLIRON_LOCAL_STORE_DSE=0`.
+    "PLIRON_LOCAL_STORE_DSE",
     // 2026-12-20: `PLIRON_IVSCALE`: scale a unit-step loop counter `i` directly
     // to `i << k` (`k in 1..=3`) when every non-compare use is `ishl i, k` and
     // every latch edge proves `i <_u lim` with `lim <=_u u_max >> k` (including
