@@ -67,12 +67,19 @@ struct BlockInfo {
     hi: u32,
 }
 
+/// One directed residual arc packed into 16 bytes for single-cache-line BFS/DFS steps.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Arc {
+    to: u32,
+    next: u32,
+    cap: i64,
+}
+
 /// Dinic max-flow on a small graph with an operation budget.
 pub(crate) struct Flow {
     head: Vec<u32>,
-    next: Vec<u32>,
-    to: Vec<u32>,
-    cap: Vec<i64>,
+    arcs: Vec<Arc>,
     level: Vec<i32>,
     it: Vec<u32>,
     q: Vec<u32>,
@@ -85,9 +92,7 @@ impl Flow {
     pub(crate) fn new(n: usize) -> Self {
         Flow {
             head: vec![NONE; n],
-            next: Vec::new(),
-            to: Vec::new(),
-            cap: Vec::new(),
+            arcs: Vec::new(),
             level: vec![0; n],
             it: vec![NONE; n],
             q: Vec::new(),
@@ -96,26 +101,34 @@ impl Flow {
     }
 
     pub(crate) fn reset(&mut self, n: usize) {
-        self.head.clear();
-        self.head.resize(n, NONE);
-        self.next.clear();
-        self.to.clear();
-        self.cap.clear();
-        self.level.clear();
-        self.level.resize(n, 0);
-        self.it.clear();
-        self.it.resize(n, NONE);
+        if self.head.len() == n {
+            self.head.fill(NONE);
+            self.level.fill(0);
+            self.it.fill(NONE);
+        } else {
+            self.head.clear();
+            self.head.resize(n, NONE);
+            self.level.clear();
+            self.level.resize(n, 0);
+            self.it.clear();
+            self.it.resize(n, NONE);
+        }
+        self.arcs.clear();
     }
 
     pub(crate) fn add(&mut self, u: usize, v: usize, c_uv: i64, c_vu: i64) {
-        let a = self.to.len() as u32;
-        self.to.push(v as u32);
-        self.cap.push(c_uv);
-        self.next.push(self.head[u]);
+        let a = self.arcs.len() as u32;
+        self.arcs.push(Arc {
+            to: v as u32,
+            next: self.head[u],
+            cap: c_uv,
+        });
         self.head[u] = a;
-        self.to.push(u as u32);
-        self.cap.push(c_vu);
-        self.next.push(self.head[v]);
+        self.arcs.push(Arc {
+            to: u as u32,
+            next: self.head[v],
+            cap: c_vu,
+        });
         self.head[v] = a + 1;
     }
 
@@ -128,15 +141,17 @@ impl Flow {
         while i < self.q.len() {
             let u = self.q[i] as usize;
             i += 1;
+            let next_l = self.level[u] + 1;
             let mut a = self.head[u];
             while a != NONE {
                 *ops += 1;
-                let v = self.to[a as usize] as usize;
-                if self.cap[a as usize] > 0 && self.level[v] < 0 {
-                    self.level[v] = self.level[u] + 1;
+                let arc = self.arcs[a as usize];
+                let v = arc.to as usize;
+                if arc.cap > 0 && self.level[v] < 0 {
+                    self.level[v] = next_l;
                     self.q.push(v as u32);
                 }
-                a = self.next[a as usize];
+                a = arc.next;
             }
         }
     }
@@ -146,9 +161,10 @@ impl Flow {
         self.max_flow_bounded(s, t, budget, 0.0, f32::INFINITY)
     }
 
-    /// Max flow, returning `None` when the budget runs out or when the
-    /// exact lower bound `flow as f32 / 4.0 + forced` can no longer beat
-    /// `limit`.
+    /// Max flow, returning `None` when the budget runs out or when the exact
+    /// lower bound `flow as f32 / 4.0 + forced` can no longer beat `limit`.
+    /// On `Some(flow)`, `self.level` already holds the exact residual
+    /// reachability from `s` (no follow-up `bfs` required).
     pub(crate) fn max_flow_bounded(
         &mut self,
         s: usize,
@@ -174,11 +190,12 @@ impl Flow {
                 if u == t {
                     let mut f = i64::MAX;
                     for &a in &self.path {
-                        f = f.min(self.cap[a as usize]);
+                        f = f.min(self.arcs[a as usize].cap);
                     }
                     for &a in &self.path {
-                        self.cap[a as usize] -= f;
-                        self.cap[(a ^ 1) as usize] += f;
+                        let ai = a as usize;
+                        self.arcs[ai].cap -= f;
+                        self.arcs[ai ^ 1].cap += f;
                     }
                     flow += f;
                     if !(flow as f32 / 4.0 + forced < limit) {
@@ -192,14 +209,15 @@ impl Flow {
                 while self.it[u] != NONE {
                     ops += 1;
                     let a = self.it[u] as usize;
-                    let v = self.to[a] as usize;
-                    if self.cap[a] > 0 && self.level[v] == self.level[u] + 1 {
+                    let arc = self.arcs[a];
+                    let v = arc.to as usize;
+                    if arc.cap > 0 && self.level[v] == self.level[u] + 1 {
                         self.path.push(a as u32);
                         u = v;
                         advanced = true;
                         break;
                     }
-                    self.it[u] = self.next[a];
+                    self.it[u] = arc.next;
                 }
                 if ops > budget {
                     return None;
@@ -211,8 +229,8 @@ impl Flow {
                     // Dead end: retreat and skip the arc that led here.
                     self.level[u] = -1;
                     let a = self.path.pop().unwrap() as usize;
-                    u = self.to[a ^ 1] as usize;
-                    self.it[u] = self.next[a];
+                    u = self.arcs[a ^ 1].to as usize;
+                    self.it[u] = self.arcs[a].next;
                 }
             }
         }
@@ -399,6 +417,11 @@ impl<'a, F: Function> Env<'a, F> {
         let n = infos.len();
         let budget = 64 * (n + edges.len()) + 4096;
         let ratio_limit = total_s * crate::region_ratio();
+        let node_cap: Vec<i64> = infos.iter().map(|info| to_cap(info.cost_s)).collect();
+        let edge_caps: Vec<(u32, u32, i64)> = edges
+            .iter()
+            .map(|&(i, j, w)| (i, j, to_cap(w)))
+            .collect();
         let mut fl = Flow::new(n + 2);
         let mut best: Option<(f32, PReg, Vec<bool>)> = None;
         for (gain, preg, mut free) in cands {
@@ -415,17 +438,13 @@ impl<'a, F: Function> Env<'a, F> {
                 continue;
             }
             fl.reset(n + 2);
-            for (k, info) in infos.iter().enumerate() {
-                if free[k] {
-                    let c = to_cap(info.cost_s);
-                    if c > 0 {
-                        fl.add(s, k, c, 0);
-                    }
+            for (k, &c) in node_cap.iter().enumerate() {
+                if free[k] && c > 0 {
+                    fl.add(s, k, c, 0);
                 }
             }
-            for &(i, j, w) in &edges {
+            for &(i, j, c) in &edge_caps {
                 let (i, j) = (i as usize, j as usize);
-                let c = to_cap(w);
                 match (free[i], free[j]) {
                     (true, true) => fl.add(i, j, c, c),
                     (true, false) => fl.add(i, t, c, 0),
@@ -441,8 +460,9 @@ impl<'a, F: Function> Env<'a, F> {
             if !(cost < limit) {
                 continue;
             }
-            let mut ops = 0;
-            fl.bfs(s, &mut ops);
+            // `fl.level` already holds the exact final residual reachability
+            // from `s` (`max_flow_bounded` exited after a complete BFS that
+            // did not reach `t`).
             for k in 0..n {
                 free[k] = free[k] && fl.level[k] >= 0;
             }
