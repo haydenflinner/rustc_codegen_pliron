@@ -38,6 +38,22 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-21: on wasm `-O` (`small && hot > 1`), raise the cold inline
+    // threshold from `limit.min(160)` to `limit.min(320)` and exempt from
+    // `loopy` when a callee has `ci.nwarm == 0` (only cold/panic callees),
+    // `ci.n <= 320`, and at most 3 distinct callers (`PLIRON_INLINE_WASM_LEAF_MAX`,
+    // `PLIRON_INLINE_WASM_LEAF_CALLERS`). Lets `dragon::div_2pow10` (n=188,
+    // 1 caller), `Big32x40::add` (n=299, 2 callers), and `Big32x40::mul_pow2`
+    // (n=159, 3 callers) inline while leaving `dlmalloc::{insert,unlink}_large_chunk`
+    // (5-6 callers) out of line. `bench/wasm`: `strwork` +11.8% -> +6.5%
+    // (`--layouts=3`), +16.3% -> +9.9% (`--perturb=4`, 13.773ms -> 12.880ms),
+    // `sieve` flat (-6.0% -> -6.1% `--perturb=4`), 16-kernel geomean 0.913 ->
+    // 0.911 (+2,836 B). `regex-wasm`: code -660 B, obj -5,803 B. `dsa-bench`
+    // (`literate-wasm`, 19 workloads, all equal results): swapped-order mean
+    // 1.1035 -> 1.1000 (18 clean 1.110 -> 1.1055), raw +53.8 KiB (+0.18%),
+    // pkg +21.7 KiB (+0.07%). `tests/wasm/run.sh`: all 4 legs pass.
+    // Off switch: `PLIRON_INLINE_WASM_LEAF=0`.
+    "PLIRON_INLINE_WASM_LEAF",
     // 2026-12-21: sub-knobs for the two-pass refined inline cost model
     // (`PLIRON_INLINE_TWOPASS=4`, `MODE=2`, `T=170`, `WARMCALL=0` in
     // `DEFAULT_VALUES`; off switch: `PLIRON_INLINE_TWOPASS=0`).

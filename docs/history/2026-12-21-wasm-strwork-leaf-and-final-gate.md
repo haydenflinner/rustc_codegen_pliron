@@ -84,9 +84,57 @@ Note: `target/corpus/` contains `smoke` and `std` (no `clcg` corpus present
 locally). `origin/main` advanced by two docs-only commits (`adfbaf76`,
 `2c407582`) during the gate run.
 
-## 5. Follow-up to flip `PLIRON_INLINE_WASM_LEAF`
+## 5. `dsa-bench` + `tests/wasm/run.sh` verification and `DEFAULT_ON` flip (`task_4dde7da7cc75`)
 
-Before adding `PLIRON_INLINE_WASM_LEAF` to `DEFAULT_ON`: run
-`~/code/dsa/pliron-bench` (size + workloads) and `harness/gate.py --only wasm`
-with `PLIRON_INLINE_WASM_LEAF=1`. Separately, `Big32x40::mul_pow2` remains
-689 lines / 8 loops vs LLVM's 298 lines / 2 loops.
+### Setup note
+
+`~/code/dsa` had submodule skew (`host/eval/Cargo.toml` requests `mimas-jit`
+feature `async-compile`, absent in `~/code/dsa/mimas` at `f7afac0` but present
+in `remotes/fork/master` via `f5c9247`), and `pliron-bench/build.sh` pins
+`nightly-2026-10-22`. Without touching `~/code/dsa`, we created `/tmp/dsa-clean`
+(symlinks to untouched `~/code/dsa` dirs, `mimas` archived from
+`remotes/fork/master` `66fad7b2`, isolated `Cargo.lock` copy) and used a
+`/tmp/dsa-cargo-1219.sh` wrapper mapping `+nightly-2026-10-22` to
+`+nightly-2026-12-19` and dropping `--locked`.
+
+### `tests/wasm/run.sh` (`PLIRON_INLINE_WASM_LEAF=1`, release dylib at `2153cee0`)
+
+All 4 legs passed in **21 s** with `PLIRON_WASM_AUDIT=panic`:
+`wasm OK`, `wasm std OK`, `wasi std OK`, `wasm unknown EH OK`.
+
+### `dsa-bench` (`literate-wasm`, `--no-default-features --features eval,squish,cad`)
+
+| Build | `cargo_secs` | `raw_wasm_bytes` | `pkg_wasm_bytes` |
+|---|---:|---:|---:|
+| `llvm` | `150 s` | `23,518,237 B` | `22,427,540 B` |
+| `pliron` base (`2153cee0`) | `174 s` | `30,161,897 B` | `30,789,503 B` |
+| `pliron` + `PLIRON_INLINE_WASM_LEAF=1` | `149 s` (warm host deps) | `30,215,707 B` (**`+0.18%`**) | `30,811,252 B` (**`+0.07%`**) |
+
+Zero fallback crates, zero errors, and **19/19 workloads returned identical
+results to LLVM** across every run.
+
+Slot-order-controlled comparison (`bench.mjs`):
+
+| Run | Slot 1 (`--pliron`) | Slot 2 (`--extra`) | Base geomean (19 / 18 clean) | Leaf geomean (19 / 18 clean) |
+|---|---|---|---|---|
+| 9 rounds (`--pliron=base --extra=leaf`) | `base` | `leaf` | `1.097` / `1.103` | `1.103` / `1.109` |
+| 9 rounds (`--pliron=leaf --extra=base`, swapped) | `leaf` | `base` | `1.110` / `1.117` | **`1.097` / `1.102`** |
+| 12 rounds (8 mover workloads, `base` then `leaf`) | `base` | `leaf` | `1.117` | **`1.112`** |
+| **Symmetric mean (19-workload swapped pair)** | — | — | `1.1035` / `1.110` | **`1.1000` / `1.1055`** (**`-0.35 pp`**) |
+
+Note on `bench.mjs` slot-order bias: in both full 9-round runs, whichever
+pliron module sat in slot 1 (`--pliron`) ran faster on `vm_loop` (`1.060..1.065`
+vs `1.095..1.111`), `vm_mandelbrot` (`1.090..1.095` vs `1.126..1.148`), and
+`vm_physics` (`0.908` vs `0.949..0.964`); in the swapped run `leaf` in slot 1
+matched or beat `base` in slot 1 (`1.097` vs `1.097`, clean `1.102` vs `1.103`),
+and `leaf` consistently beat `base` on `dims_page`, `checks_page`, `live_page`,
+`game_asteroids`, `crdt_sync`, and `vm_fib_rec`.
+
+### Decision
+
+Flipped `PLIRON_INLINE_WASM_LEAF` on in `pliron-cfg/src/lib.rs` (`DEFAULT_ON`;
+off switch `PLIRON_INLINE_WASM_LEAF=0`). Post-flip
+`python3 harness/gate.py --only unit,wasm_smoke,wasm,corpus:smoke,corpus:std`:
+**`gate: passed — 7 jobs in 222.2s`** (`unit` 190.7s, `unit:waffle` 0.5s,
+`wasm` 37.3s, `wasm_smoke` 4.6s, `corpus:smoke` 11.5s, `corpus:std` 10.3s). Separately, `Big32x40::mul_pow2` remains 689 lines / 8 loops vs
+LLVM's 298 lines / 2 loops.
