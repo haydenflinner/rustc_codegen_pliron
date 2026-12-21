@@ -2514,23 +2514,25 @@ impl<I: VCodeInst> VCode<I> {
             regalloc
         };
         let mut buffer = MachBuffer::new();
-        // PLIRON: `PLIRON_PLACE_PHASE` (measurement aid, 0 = off).
-        let phase = super::pliron_place_phase();
-        buffer.set_pliron_phase(phase);
-        buffer.set_log2_min_function_alignment(self.log2_min_function_alignment);
-        let mut bb_starts: Vec<Option<CodeOffset>> = vec![];
         // PLIRON: `pliron_cost_begin` — (block start, static frequency) of
         // every emitted block, for a frequency-weighted size of the code.
         let want_cost = PLIRON_COST_WANT.with(|c| c.get());
         let mut cost_starts: Vec<(CodeOffset, f64, u32)> = vec![];
-        // PLIRON (`PLIRON_COST_NOPAD`, default on, `=0` off): alignment pad
-        // bytes emitted so far, left out of the cost. Pads move with
-        // `PLIRON_PLACE_PHASE` and with every byte emitted before a loop, so
-        // a cost that counts them flips `ivsr::pick` on placement alone
-        // (brotli's `BrotliCreateHqZopfliBackwardReferences`: +906k
-        // instructions in one placement copy, -53k in the other).
+        // PLIRON (`PLIRON_COST_NOPAD`, default on, `=0` off): during
+        // `want_cost` scratch compiles (`ivsr::pick`), force `phase = 0` and
+        // skip `LOOPALIGN`/`ALIGN64`/`PADJUMP`/`ALIGNFT`/`skip_jmp` pads and
+        // jump covers completely so `pliron_cost_take()` cannot leak
+        // `PLIRON_PLACE_PHASE` or earlier byte offsets (previously
+        // `PADJUMP=2` and `ALIGNFT=2` emitted jump covers before updating
+        // `pad_cum`, and `LOOPALIGN=16` had a residual offset leak; see
+        // `docs/history/2026-12-20-exec-without-attrs-determinism.md`).
         let cost_nopad = want_cost && cost_nopad_on();
-        let mut pad_cum: u32 = 0;
+        let pad_cum: u32 = 0;
+        // PLIRON: `PLIRON_PLACE_PHASE` (measurement aid, 0 = off).
+        let phase = if cost_nopad { 0 } else { super::pliron_place_phase() };
+        buffer.set_pliron_phase(phase);
+        buffer.set_log2_min_function_alignment(self.log2_min_function_alignment);
+        let mut bb_starts: Vec<Option<CodeOffset>> = vec![];
 
         // The first M MachLabels are reserved for block indices.
         buffer.reserve_labels_for_blocks(self.num_blocks());
@@ -3936,9 +3938,10 @@ impl<I: VCodeInst> VCode<I> {
                     break;
                 }
             }
-            // PLIRON: loop headers get 16-byte alignment.
+            // PLIRON: loop headers get 16-byte alignment (skipped during
+            // `want_cost` scratch compiles under `PLIRON_COST_NOPAD`).
             let mut pad_align: u32 = 0;
-            if loop_head[block.index()] && !(alignft == 1 && hot_fall) {
+            if !cost_nopad && loop_head[block.index()] && !(alignft == 1 && hot_fall) {
                 // PLIRON: emitted size of the loop body (insts × inst
                 // size), for the size gates below.
                 let (mut est, mut calls) = (0u32, false);
@@ -4015,27 +4018,28 @@ impl<I: VCodeInst> VCode<I> {
             let padjump = *PADJUMP.get_or_init(|| {
                 std::env::var("PLIRON_PADJUMP").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
             });
-            let pad_starts_jump = match I::fixed_inst_size() {
-                // `PLIRON_ALIGNFT=2`: a pad on a hot fallthrough entry is
-                // covered by a jump to the head — one executed
-                // instruction instead of the pad's NOPs, the head keeps
-                // its alignment (a 4-byte pad is just the `b`).
-                Some(sz) if alignft == 2 && hot_fall => {
-                    new_offset - buffer.cur_offset() > sz
+            let pad_starts_jump = if cost_nopad {
+                false
+            } else {
+                match I::fixed_inst_size() {
+                    // `PLIRON_ALIGNFT=2`: a pad on a hot fallthrough entry is
+                    // covered by a jump to the head — one executed
+                    // instruction instead of the pad's NOPs, the head keeps
+                    // its alignment (a 4-byte pad is just the `b`).
+                    Some(sz) if alignft == 2 && hot_fall => {
+                        new_offset - buffer.cur_offset() > sz
+                    }
+                    Some(sz) => {
+                        padjump > 0
+                            && block != self.entry
+                            && new_offset - buffer.cur_offset() >= padjump * sz
+                    }
+                    None => false,
                 }
-                Some(sz) => {
-                    padjump > 0
-                        && block != self.entry
-                        && new_offset - buffer.cur_offset() >= padjump * sz
-                }
-                None => false,
             };
             if pad_starts_jump {
                 let j = I::gen_jump(MachLabel::from_block(block));
                 j.emit(&mut buffer, &self.emit_info, &mut Default::default());
-            }
-            if cost_nopad {
-                pad_cum += new_offset - buffer.cur_offset();
             }
             let pad_start = buffer.cur_offset();
             while new_offset > buffer.cur_offset() {
@@ -6844,7 +6848,7 @@ impl<I: VCodeInst> VCode<I> {
 
             // PLIRON: for a skipped header jump, land the pad here — the
             // block falls through it to the aligned header label.
-            if skip_jmp.is_some() {
+            if !cost_nopad && skip_jmp.is_some() {
                 // PLIRON_ALIGNFT: this pad sits on the head's
                 // fallthrough entry too (the `b` it replaces landed the
                 // same way). When the block is inside a loop span the
@@ -6860,9 +6864,6 @@ impl<I: VCodeInst> VCode<I> {
                     j.emit(&mut buffer, &self.emit_info, &mut Default::default());
                 }
                 if !(alignft == 1 && hot) {
-                    if cost_nopad {
-                        pad_cum += (16 - (buffer.cur_offset() & 15)) & 15;
-                    }
                     while buffer.cur_offset() & 15 != 0 {
                         let pad = 16 - (buffer.cur_offset() & 15) as usize;
                         let nop = I::gen_nop(pad);

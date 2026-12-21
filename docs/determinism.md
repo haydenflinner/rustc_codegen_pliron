@@ -151,6 +151,25 @@ so, and is not used in a measured or cached build.
 the serial paths (`cgupool::enabled`, `lower.rs` `nthreads`). Any global
 counter whose value reaches output must do the same.
 
+### R10. Decision inputs must capture everything that affects the decision's outcome
+
+Whenever a pass caches, compares, or keys a decision on a summary or scratch
+compile, the key or cost model must capture every factor that changes the
+outcome (or exclude factors that are not supposed to matter, such as placement
+phase). Four instances appeared in the 24 h ending 2026-12-20:
+
+1. **Merge keys** (incomplete `edge_merge_key` / cache-key capture).
+2. **Inliner snapshots** (stale run-start `single` snapshot after earlier
+   inlines cloned callers; fixed by `PLIRON_INLINE_SINGLE_LIVE`).
+3. **Knob asymmetry** (differing default/read behavior between config layers
+   or target gates).
+4. **Cost-scratch leakage** (`PLIRON_COST_NOPAD` omitted `PLIRON_PADJUMP=2`
+   and `PLIRON_ALIGNFT=2` jump covers from `pad_cum`, plus a residual
+   `LOOPALIGN=16` delta, leaking `PLIRON_PLACE_PHASE` into `PLIRON_IVSR=2`'s
+   `ivsr::pick` on `rust-html-rewriter::exec_without_attrs`; fixed by forcing
+   `phase = 0` and skipping alignment pads/jump covers during `want_cost`
+   scratch compiles, checked by `pliron-clif-opt/tests/cost_phase_invariance.rs`).
+
 ## Checks
 
 - `harness/run.py --suite determinism` (`run.py` tier 0; not part of

@@ -2586,6 +2586,16 @@ ran +906k instructions, in the other -53k. With the fix both phases give
 identical costs. Alone: noise on seven programs, blind-sig +0.084% (its
 copies under the old cost disagree; logged as accepted).
 
+**2026-12-20 fix**: `PLIRON_ALIGNFT=2` (2026-11-26) and `PLIRON_PADJUMP=2`
+(2026-11-27) later added 4-byte jump-covered pads before `pad_cum` was
+updated, and `LOOPALIGN=16` retained a residual offset leak (`-0.9697` on
+`rust-html-rewriter::exec_without_attrs`). Under `cost_nopad` (`want_cost &&
+cost_nopad_on()`), `VCode::emit` now forces `phase = 0` and skips
+`LOOPALIGN`, `ALIGN64`, `PADJUMP`, `ALIGNFT`, and `skip_jmp` alignment pads
+and jump covers outright rather than subtracting them after the fact.
+Regression: `pliron-clif-opt/tests/cost_phase_invariance.rs`. Details:
+`docs/history/2026-12-20-exec-without-attrs-determinism.md`.
+
 ## `PLIRON_BUMPHOIST_LOOPONLY` (default on since 2026-11-22, `=0` off)
 
 `src/context.rs` (`bump_hoist`): only parameters of blocks inside loops are

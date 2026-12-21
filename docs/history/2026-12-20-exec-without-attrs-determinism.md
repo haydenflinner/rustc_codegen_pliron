@@ -128,3 +128,34 @@ In `VCode::emit` when `want_cost` is true (`ivsr::pick`'s scratch compile):
    loops), so land it behind its own measurement/gate pass — and re-check
    `rust-html-rewriter`'s 8-copy `PLIRON_PLACE_OPT` paired cycle result since
    `p0`/`p48` were the two copies where `ivsr::pick` flipped.
+
+## 8. Fix, regression test, clean verdict, and gates (`task_a2c7821404cc`)
+
+### 8.1 Fix in `vendor/cranelift-codegen/src/machinst/vcode.rs`
+
+Under `cost_nopad` (`want_cost && cost_nopad_on()`, default on, `PLIRON_COST_NOPAD=0`
+retains the legacy behavior):
+- Force `phase = 0` before `buffer.set_pliron_phase(phase)`.
+- Skip `LOOPALIGN` and `ALIGN64` (`if !cost_nopad && loop_head[block.index()] && !(alignft == 1 && hot_fall)`), keeping `loop_head` itself unchanged so `edge_merge_key` matches real codegen.
+- Skip `PADJUMP` and `ALIGNFT=2` hot-fallthrough jump covers (`pad_starts_jump = false`).
+- Skip the `skip_jmp` alignment pad and `ALIGNFT=2` jump cover (`if !cost_nopad && skip_jmp.is_some()`).
+- Removed the now-dead `pad_cum += ...` increments.
+
+### 8.2 Verification
+
+1. **Regression test (`pliron-clif-opt/tests/cost_phase_invariance.rs`)**:
+   - **Pre-fix**: failed (`phase=0` `[138.25, 4.5]` vs `phase=48` `[137.75, 4.0]`).
+   - **Post-fix**: passed (`0.02 s`, bit-identical `[total, once]` across `phase = 0, 4, 8, 12, 48`).
+2. **Real-world `rust-html-rewriter::exec_without_attrs` (`PLIRON_TRACE=pliron::ivsr=debug`, release dylib)**:
+   - `phase=0`:  `[244.56437017458666, 118.97510005968797] -> [238.49773037248815, 118.56408679300512]`, `take = true`
+   - `phase=12`: `[244.56437017458666, 118.97510005968797] -> [238.49773037248815, 118.56408679300512]`, `take = true`
+   - `phase=48`: `[244.56437017458666, 118.97510005968797] -> [238.49773037248815, 118.56408679300512]`, `take = true`
+   - **16/16** fresh `ab-plbase_p*` (`PLACE_OPT=1`) and `ab-plpopt0_p*` (`PLACE_OPT=0`) binaries match identically: `mov x28, x0 | mov x3, x22 | madd x27, x3, x30, x26 | madd x27, x0, x19, x26`.
+3. **Unconfounded 8-copy `rust-html-rewriter` placement verdict** (`harness/placement.py heldout rust-html-rewriter --cand popt0:PLIRON_PLACE_OPT=0 --copies 8 --no-exact --rounds 7`, load `15.3` on 14 CPUs):
+   - Paired cycles (`popt0` vs default `PLACE_OPT=1`): `-0.442% [-1.185..+2.636]`, `p=0.5703` (`placement`, MDE `2.455%`; median over copies `+0.05%`).
+   - Paired instructions: `-0.243% [-0.744..+1.751]`, `p=0.7500` (`placement`, MDE `1.445%`; median `-0.101%`).
+   - With `p0`/`p48` no longer polluted by the `ivsr::pick` flip, the earlier `p=0.0156` cycle regression does not reproduce (though host load raised MDE from `0.72%` to `2.46%`).
+4. **Dual-platform `harness/gate.py`**:
+   - macOS ARM64 (`73fc3e41-dirty`): `160/161` ok (`cost_phase_invariance`, `slotpromlt`, `corpus:std` `3,632 ok / 443 inconclusive / 0 fail`, `corpus:smoke` `3,802 ok / 353 inconclusive / 0 fail`). Single failure was `repro_serde_json`, caused by `d86627b3` landing on `origin/main` while `7a474013` was in flight and expecting `block21 -> block40` adjacency under `PLIRON_PLACE_OPT=0`; pinned `PLIRON_PLACE_OPT=0` in `pliron-clif-opt/tests/repro_serde_json.rs` and confirmed it passes (`0.01 s`).
+   - Linux x64 (`big-vps`, `73fc3e41-dirty`): `161/161` passed (`1235.9 s`, `corpus:std` `4,798 ok / 629 inconclusive / 0 fail`, `corpus:smoke` `3,890 ok / 280 inconclusive / 0 fail`).
+5. **Invariant documented**: added `R10` ("Decision inputs must capture everything that affects the decision's outcome") and the 4-instance 24 h genus ledger to `docs/determinism.md`, and added the placement-comparison confound warning to `docs/test-harness.md`.

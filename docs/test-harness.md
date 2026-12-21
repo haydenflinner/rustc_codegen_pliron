@@ -133,6 +133,12 @@ retired-instruction deltas below **~2M (~2%)** on short binaries as below the
 noise floor unless backed by a mnemonic diff or deterministic `valgrind
 --tool=callgrind` counts on Linux (`big-vps`).
 
+Note on placement comparisons (`harness/placement.py`): prior to the
+2026-12-20 `PLIRON_COST_NOPAD` fix, `PLIRON_PLACE_PHASE` leaked into
+`PLIRON_IVSR=2`'s `ivsr::pick` scratch cost (`PADJUMP=2`, `ALIGNFT=2`, and
+`LOOPALIGN=16`), so earlier `rust-html-rewriter` placement verdicts carried a
+`p0`/`p48` confound (`docs/history/2026-12-20-exec-without-attrs-determinism.md`).
+
 ### ICEs
 
 All rustc invocations get `RUSTC_ICE=target/harness/ices`, so ICE dumps land
