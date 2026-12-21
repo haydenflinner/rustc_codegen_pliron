@@ -95,10 +95,10 @@ pub struct Context {
     /// `ArenaIndex::ffi()` (0 = vacant), `kind_id` indexes `op_kind_table`
     /// (parallel `Vec<u64>` + `Vec<u16>` = 10 B/slot vs 32 B/slot inline
     /// `(u64, ConcreteOpInfo)`).
-    pub(crate) op_kind_tags: RefCell<Vec<u64>>,
-    pub(crate) op_kind_ids: RefCell<Vec<u16>>,
-    pub(crate) op_kind_table: RefCell<Vec<crate::op::ConcreteOpInfo>>,
-    pub(crate) op_kind_map: RefCell<HMap<core::any::TypeId, u16>>,
+    pub(crate) op_kind_tags: Vec<u64>,
+    pub(crate) op_kind_ids: Vec<u16>,
+    pub(crate) op_kind_table: Vec<crate::op::ConcreteOpInfo>,
+    pub(crate) op_kind_map: HMap<core::any::TypeId, u16>,
     /// PLIRON: global pool of region ids owned by [Operation]s — each op
     /// stores an [`crate::operation::OpSpan`] into this Vec instead of an
     /// inline list (DoD step 5). Length changes append a new span and
@@ -175,8 +175,8 @@ impl Context {
             + v(&self.use_links.borrow().arena)
             + v(&self.op_links.borrow())
             + v(&self.block_links.borrow())
-            + v(&self.op_kind_tags.borrow())
-            + v(&self.op_kind_ids.borrow())
+            + v(&self.op_kind_tags)
+            + v(&self.op_kind_ids)
             + v(&self.op_operand_pool.borrow())
             + v(&self.op_result_pool.borrow())
             + v(&self.op_successor_pool.borrow())
@@ -200,10 +200,10 @@ impl Context {
             v("block_links", &self.block_links.borrow()),
             format!(
                 "op_kind={}MB/{}",
-                (self.op_kind_tags.borrow().capacity() * size_of::<u64>()
-                    + self.op_kind_ids.borrow().capacity() * size_of::<u16>())
+                (self.op_kind_tags.capacity() * size_of::<u64>()
+                    + self.op_kind_ids.capacity() * size_of::<u16>())
                     >> 20,
-                self.op_kind_tags.borrow().len()
+                self.op_kind_tags.len()
             ),
             v("operands", &self.op_operand_pool.borrow()),
             v("results", &self.op_result_pool.borrow()),
@@ -379,8 +379,8 @@ impl Context {
         self.regions.reserve(256);
         self.op_links.borrow_mut().reserve(ops);
         self.block_links.borrow_mut().reserve(ops / 6 + 256);
-        self.op_kind_tags.borrow_mut().reserve(ops);
-        self.op_kind_ids.borrow_mut().reserve(ops);
+        self.op_kind_tags.reserve(ops);
+        self.op_kind_ids.reserve(ops);
         self.op_operand_pool.borrow_mut().reserve(ops * 2 + 1024);
         self.op_result_pool.borrow_mut().reserve(ops + 1024);
         self.op_successor_pool.borrow_mut().reserve(ops / 2 + 256);
@@ -406,14 +406,13 @@ impl Context {
     }
 
     /// PLIRON: intern a `ConcreteOpInfo` to a compact `u16` index.
-    pub(crate) fn intern_op_kind(&self, kind: crate::op::ConcreteOpInfo) -> u16 {
-        if let Some(&id) = self.op_kind_map.borrow().get(&kind.1) {
+    pub(crate) fn intern_op_kind(&mut self, kind: crate::op::ConcreteOpInfo) -> u16 {
+        if let Some(&id) = self.op_kind_map.get(&kind.1) {
             return id;
         }
-        let mut table = self.op_kind_table.borrow_mut();
-        let id = u16::try_from(table.len()).expect("more than 65535 distinct op types");
-        table.push(kind);
-        self.op_kind_map.borrow_mut().insert(kind.1, id);
+        let id = u16::try_from(self.op_kind_table.len()).expect("more than 65535 distinct op types");
+        self.op_kind_table.push(kind);
+        self.op_kind_map.insert(kind.1, id);
         id
     }
 
@@ -450,10 +449,10 @@ impl Default for Context {
             regions: Arena::default(),
             op_links: RefCell::new(Vec::new()),
             block_links: RefCell::new(Vec::new()),
-            op_kind_tags: RefCell::new(Vec::new()),
-            op_kind_ids: RefCell::new(Vec::new()),
-            op_kind_table: RefCell::new(Vec::new()),
-            op_kind_map: RefCell::new(HMap::default()),
+            op_kind_tags: Vec::new(),
+            op_kind_ids: Vec::new(),
+            op_kind_table: Vec::new(),
+            op_kind_map: HMap::default(),
             op_region_pool: RefCell::new(Vec::new()),
             op_successor_pool: RefCell::new(Vec::new()),
             op_result_pool: RefCell::new(Vec::new()),

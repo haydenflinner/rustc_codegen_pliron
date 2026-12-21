@@ -811,6 +811,8 @@ type NoteIds = smallvec::SmallVec<[u32; 2]>;
 
 fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags {
     let src = blocks(ctx, callee);
+    let call_tid = <CallOp as Op>::get_concrete_op_info().1;
+    let ret_tid = <ReturnOp as Op>::get_concrete_op_info().1;
     let notes_ref = ctx.dbg_notes.borrow();
     let notes = (!notes_ref.is_empty()).then_some(&*notes_ref);
     let mut tags = CalleeTags::default();
@@ -845,11 +847,12 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             olo = olo.min(o);
             ohi = ohi.max(o);
             no += 1;
+            let tid = Operation::op_type_id(op, ctx);
             let mut m = 0;
             if st.calls.contains(op) {
                 m |= OP_CALLS;
             }
-            if m & OP_CALLS != 0 || Operation::is_op::<CallOp>(op, ctx) {
+            if m & OP_CALLS != 0 || tid == call_tid {
                 tags.call_ops.push((b, op));
             }
             if st.intrinsics.contains(op) {
@@ -876,7 +879,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             if st.frozen_loads.contains(op) {
                 m |= OP_FROZEN_LOADS;
             }
-            if Operation::is_op::<ReturnOp>(op, ctx) {
+            if tid == ret_tid {
                 m |= OP_RETURN;
             }
             if m != 0 {

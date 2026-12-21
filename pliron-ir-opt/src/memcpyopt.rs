@@ -669,10 +669,16 @@ fn dst_reader_scan(
     }
 
     let mut steps = 0usize;
+    let mut ops: Vec<Ptr<Operation>> = Vec::new();
+    let mut bytes: Vec<(u64, u64)> = Vec::new();
     while let Some(b) = work.pop() {
         inwork.remove(&b);
-        let mut bytes = out.get(&b).cloned().unwrap_or_default();
-        let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        bytes.clear();
+        if let Some(ob) = out.get(&b) {
+            bytes.extend_from_slice(ob);
+        }
+        ops.clear();
+        ops.extend(b.deref(ctx).iter(ctx));
         let first_reader = ops
             .iter()
             .position(|o| touch.get(o).is_some_and(|a| a.kind != TouchKind::Write));
@@ -709,8 +715,7 @@ fn dst_reader_scan(
                     if access.kind == TouchKind::Other || access.unknown {
                         add_ranges(&mut bytes, &[(0, n)]);
                     } else {
-                        let rs = access.ranges.clone();
-                        add_ranges(&mut bytes, &rs);
+                        add_ranges(&mut bytes, &access.ranges);
                     }
                 }
             }

@@ -97,7 +97,10 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
 - **Compact `op_kind` table** (`src/context.rs`, `src/operation.rs`):
   replaces `Vec<(u64, ConcreteOpInfo)>` (32 B/slot) with parallel
   `op_kind_tags: Vec<u64>` + `op_kind_ids: Vec<u16>` (10 B/slot) indexing
-  a small per-`Context` `op_kind_table` of `ConcreteOpInfo`.
+  a small per-`Context` `op_kind_table` of `ConcreteOpInfo`. All mutators
+  (`reserve_ir`, `alloc_with_kind`, `dealloc`, `intern_op_kind`) take
+  `&mut Context`, so none of the four fields use `RefCell` (`Operation::dispatch`
+  is three plain slice loads with no borrow counters or drop guards).
 - **Operation attributes in flat pool (`OpSpan`)** (`src/operation.rs`,
   `src/context.rs`, `src/attribute.rs`, `src/irbuild/{cloning,equivalence}.rs`,
   `src/irfmt/outlined.rs`, `src/builtin/{given_names,op_interfaces,ops}.rs`,

@@ -1156,15 +1156,14 @@ impl Operation {
     #[inline]
     fn dispatch(ptr: Ptr<Self>, ctx: &Context) -> ConcreteOpInfo {
         let i = crate::linked_list::links_index(ptr);
-        let tags = ctx.op_kind_tags.borrow();
-        let Some(&tag) = tags.get(i) else {
+        let Some(&tag) = ctx.op_kind_tags.get(i) else {
             panic!("Dangling Ptr deref");
         };
         if tag != ptr.idx.ffi() {
             panic!("Dangling Ptr deref");
         }
-        let kid = ctx.op_kind_ids.borrow()[i];
-        ctx.op_kind_table.borrow()[kid as usize]
+        let kid = ctx.op_kind_ids[i];
+        ctx.op_kind_table[kid as usize]
     }
 
     /// Create an [OpObj] corresponding to self.
@@ -1231,8 +1230,8 @@ impl Operation {
         };
         let kid = ctx.intern_op_kind(kind);
         let i = crate::linked_list::links_index(ptr);
-        let mut tags = ctx.op_kind_tags.borrow_mut();
-        let mut ids = ctx.op_kind_ids.borrow_mut();
+        let tags = &mut ctx.op_kind_tags;
+        let ids = &mut ctx.op_kind_ids;
         if tags.len() <= i {
             tags.resize(i + 1, 0);
             ids.resize(i + 1, 0);
@@ -1410,7 +1409,6 @@ impl ArenaObj for Operation {
         Self::get_arena_mut(ctx).remove(ptr.idx);
         if let Some(tag) = ctx
             .op_kind_tags
-            .borrow_mut()
             .get_mut(crate::linked_list::links_index(ptr))
         {
             *tag = 0;
