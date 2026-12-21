@@ -36,6 +36,7 @@
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
+use cranelift_codegen::entity::{EntityRef, SecondaryMap};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::I8;
@@ -485,7 +486,7 @@ struct W<'a> {
     pterm: Inst,
     /// Blocks whose non-terminator insts are all side-effect-free —
     /// computed once per `run`; `resolve` queried this per hop per edge.
-    pure_blocks: &'a FxHashSet<Block>,
+    pure_blocks: &'a SecondaryMap<Block, bool>,
     /// `cone` results are CFG-invariant during planning; landing checks
     /// hit the same `d` from many preds.
     cones: &'a std::cell::RefCell<FxHashMap<Block, Cone>>,
@@ -494,7 +495,7 @@ struct W<'a> {
 impl<'a> W<'a> {
     /// Every non-terminator inst in `b` is side-effect-free.
     fn pure(&self, b: Block) -> bool {
-        self.pure_blocks.contains(&b)
+        self.pure_blocks[b]
     }
 
     /// Substitute walked-block params in a call's args with pred values.
@@ -977,7 +978,7 @@ fn plan(
     func: &Function,
     cfg: &ControlFlowGraph,
     dom: &DominatorTree,
-    pure_blocks: &FxHashSet<Block>,
+    pure_blocks: &SecondaryMap<Block, bool>,
     cones: &std::cell::RefCell<FxHashMap<Block, Cone>>,
     p: Block,
     pterm: Inst,
@@ -993,6 +994,12 @@ fn plan(
     };
     match func.dfg.insts[pterm] {
         InstructionData::Jump { destination, .. } => {
+            let d = destination.block(&func.dfg.value_lists);
+            // Non-pure / self target lands immediately without threading,
+            // so `d2 != d` is always false regardless of `fin_edge`.
+            if d == p || !pure_blocks[d] {
+                return None;
+            }
             let (d, args) = call_parts(func, destination)?;
             let od = (d, args.clone());
             match w.resolve(
@@ -1078,11 +1085,17 @@ fn plan(
                         let (eb, ea) = thread(ebc)?;
                         return Some(NewTerm::Brif(cva, tb, ta, eb, ea));
                     }
-                    // Cond opaque: still thread each arm past dispatch blocks.
+                    // Cond opaque: if neither arm can thread past its target,
+                    // both arms stay unchanged and we always return None.
+                    let b0 = blocks[0].block(&func.dfg.value_lists);
+                    let b1 = blocks[1].block(&func.dfg.value_lists);
+                    if (b0 == p || !pure_blocks[b0]) && (b1 == p || !pure_blocks[b1]) {
+                        return None;
+                    }
                     let (tb, ta) = thread(blocks[0])?;
                     let (eb, ea) = thread(blocks[1])?;
-                    if tb == blocks[0].block(&func.dfg.value_lists)
-                        && eb == blocks[1].block(&func.dfg.value_lists)
+                    if tb == b0
+                        && eb == b1
                         && ta == call_parts(func, blocks[0])?.1
                         && ea == call_parts(func, blocks[1])?.1
                     {
@@ -1186,12 +1199,12 @@ pub fn run(func: &mut Function, cd: &mut crate::jumpthread::Cd) -> usize {
     let (cfg, dom) = cd.get(func);
     // All-pure blocks — plans are collected before any apply, so this
     // stays valid for every `plan` below.
-    let mut pure_blocks: FxHashSet<Block> = FxHashSet::default();
+    let mut pure_blocks: SecondaryMap<Block, bool> = SecondaryMap::new();
     for b in func.layout.blocks() {
         let mut it = func.layout.block_insts(b);
         it.next_back(); // terminator exempt from the purity check
         if it.all(|i| crate::jumpthread::pure_op(func, i)) {
-            pure_blocks.insert(b);
+            pure_blocks[b] = true;
         }
     }
     if prof {
@@ -1329,9 +1342,19 @@ pub fn run(func: &mut Function, cd: &mut crate::jumpthread::Cd) -> usize {
 /// unconstrained: substitute `iconst 0` at every use, which folds the whole
 /// `band`/`bor` merge chain feeding it to dead code.
 fn deadbits(func: &mut Function) -> usize {
+    // No scalar-int block params means `deadp` is guaranteed empty.
+    if !func.layout.blocks().any(|b| {
+        func.dfg
+            .block_params(b)
+            .iter()
+            .any(|&p| bits(func, p).is_some())
+    }) {
+        return 0;
+    }
     // Operand-bit demand for a value instruction given the need on its
     // result(s). `kth` = the operand's constant value when it is an iconst.
-    fn demand(func: &Function, i: Inst, out_need: u64) -> Vec<u64> {
+    fn demand_into(func: &Function, i: Inst, out_need: u64, out: &mut Vec<u64>) {
+        out.clear();
         let wm_of = |func: &Function, v: Value| mask(u64::MAX, bits(func, v).unwrap_or(64));
         match func.dfg.insts[i] {
             InstructionData::Binary {
@@ -1339,10 +1362,9 @@ fn deadbits(func: &mut Function) -> usize {
                     op @ (Opcode::Band | Opcode::Bor | Opcode::Bxor | Opcode::Iadd | Opcode::Isub),
                 args,
             } => {
-                let mut d = vec![out_need; 2];
                 for (k, &a) in args.iter().enumerate() {
                     let other = iconst(func, args[1 - k]);
-                    d[k] = match (op, other) {
+                    let mut d = match (op, other) {
                         (Opcode::Band, Some(c)) => out_need & c,
                         (Opcode::Band, None) => out_need,
                         (Opcode::Bor, Some(c)) => out_need & !c,
@@ -1352,9 +1374,9 @@ fn deadbits(func: &mut Function) -> usize {
                         _ if out_need != 0 => out_need | (out_need - 1),
                         _ => 0,
                     };
-                    d[k] &= wm_of(func, a);
+                    d &= wm_of(func, a);
+                    out.push(d);
                 }
-                d
             }
             InstructionData::Binary {
                 opcode: op @ (Opcode::Ushr | Opcode::Ishl | Opcode::Sshr),
@@ -1375,7 +1397,8 @@ fn deadbits(func: &mut Function) -> usize {
                     }
                     _ => wm,
                 };
-                vec![l, if out_need != 0 { wm } else { 0 }]
+                out.push(l);
+                out.push(if out_need != 0 { wm } else { 0 });
             }
             InstructionData::BinaryImm8 {
                 opcode: op,
@@ -1398,7 +1421,7 @@ fn deadbits(func: &mut Function) -> usize {
                     }
                     _ => wm,
                 };
-                vec![l]
+                out.push(l);
             }
             InstructionData::Unary { opcode, arg } => {
                 let w = bits(func, arg).unwrap_or(64);
@@ -1416,22 +1439,28 @@ fn deadbits(func: &mut Function) -> usize {
                     Opcode::Bnot => out_need,
                     _ => mask(u64::MAX, w),
                 };
-                vec![m & mask(u64::MAX, w)]
+                out.push(m & mask(u64::MAX, w));
             }
             InstructionData::Ternary {
                 opcode: Opcode::Select,
                 args,
-            } => vec![wm_of(func, args[0]), out_need, out_need],
-            _ => func
-                .dfg
-                .inst_args(i)
-                .iter()
-                .map(|&a| wm_of(func, a))
-                .collect(),
+            } => {
+                out.push(wm_of(func, args[0]));
+                out.push(out_need);
+                out.push(out_need);
+            }
+            _ => {
+                out.extend(
+                    func.dfg
+                        .inst_args(i)
+                        .iter()
+                        .map(|&a| wm_of(func, a)),
+                );
+            }
         }
     }
 
-    let mut need: FxHashMap<Value, u64> = FxHashMap::default();
+    let mut need: Vec<u64> = vec![0u64; func.dfg.num_values()];
     // param -> resolved edge args feeding it: one terminator walk instead
     // of every block's calls being re-scanned per fixpoint round.
     let mut inargs: FxHashMap<Value, Vec<Value>> = FxHashMap::default();
@@ -1463,30 +1492,33 @@ fn deadbits(func: &mut Function) -> usize {
         Param(Value),
     }
     let mut work: Vec<Work> = Vec::new();
-    let grow = |need: &mut FxHashMap<Value, u64>,
+    let grow = |need: &mut Vec<u64>,
                 work: &mut Vec<Work>,
                 func: &Function,
                 v: Value,
                 d: u64| {
-        if d & !need.get(&v).copied().unwrap_or(0) == 0 {
+        let vi = v.index();
+        if vi >= need.len() {
+            need.resize(vi + 1, 0);
+        }
+        if d & !need[vi] == 0 {
             return;
         }
-        *need.entry(v).or_default() |= d;
+        need[vi] |= d;
         match func.dfg.value_def(v) {
             ValueDef::Result(i, _) => work.push(Work::Inst(i)),
             ValueDef::Param(..) => work.push(Work::Param(v)),
             _ => {}
         }
     };
-    for i in func
-        .layout
-        .blocks()
-        .flat_map(|b| func.layout.block_insts(b))
-        .collect::<Vec<_>>()
-    {
-        work.push(Work::Inst(i));
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            work.push(Work::Inst(i));
+        }
     }
-    let mut seen_inst: FxHashSet<Inst> = FxHashSet::default();
+    let mut seen_inst: SecondaryMap<Inst, bool> = SecondaryMap::new();
+    let mut ds: Vec<u64> = Vec::new();
+    let mut av: Vec<Value> = Vec::new();
     while let Some(w) = work.pop() {
         match w {
             Work::Inst(i) => {
@@ -1495,16 +1527,17 @@ fn deadbits(func: &mut Function) -> usize {
                     continue;
                 }
                 let out_need = func.dfg.inst_results(i).iter().fold(0u64, |m, r| {
-                    m | need
-                        .get(&func.dfg.resolve_aliases(*r))
-                        .copied()
-                        .unwrap_or(0)
+                    let ri = func.dfg.resolve_aliases(*r).index();
+                    m | need.get(ri).copied().unwrap_or(0)
                 });
-                if !seen_inst.insert(i) && out_need == 0 {
+                let first = !seen_inst[i];
+                seen_inst[i] = true;
+                if !first && out_need == 0 {
                     continue;
                 }
-                let ds = demand(func, i, out_need);
-                let av: Vec<Value> = func.dfg.inst_args(i).to_vec();
+                demand_into(func, i, out_need, &mut ds);
+                av.clear();
+                av.extend_from_slice(func.dfg.inst_args(i));
                 for (k, &a) in av.iter().enumerate() {
                     let d = ds
                         .get(k)
@@ -1515,7 +1548,7 @@ fn deadbits(func: &mut Function) -> usize {
                 }
                 // Exception contexts are opaque reads: demand all bits.
                 if let Some(et) = func.dfg.insts[i].exception_table() {
-                    for item in func.dfg.exception_tables[et].items().collect::<Vec<_>>() {
+                    for item in func.dfg.exception_tables[et].items() {
                         let ExceptionTableItem::Context(ctx) = item else {
                             continue;
                         };
@@ -1526,10 +1559,10 @@ fn deadbits(func: &mut Function) -> usize {
                 }
             }
             Work::Param(p) => {
-                let pn = need.get(&p).copied().unwrap_or(0);
-                for &av in inargs.get(&p).into_iter().flatten() {
-                    let d = pn & mask(u64::MAX, bits(func, av).unwrap_or(64));
-                    grow(&mut need, &mut work, func, av, d);
+                let pn = need.get(p.index()).copied().unwrap_or(0);
+                for &a in inargs.get(&p).into_iter().flatten() {
+                    let d = pn & mask(u64::MAX, bits(func, a).unwrap_or(64));
+                    grow(&mut need, &mut work, func, a, d);
                 }
             }
         }
@@ -1540,7 +1573,7 @@ fn deadbits(func: &mut Function) -> usize {
     for b in func.layout.blocks() {
         for &p in func.dfg.block_params(b) {
             let p = func.dfg.resolve_aliases(p);
-            if bits(func, p).is_some() && need.get(&p).copied().unwrap_or(0) == 0 {
+            if bits(func, p).is_some() && need.get(p.index()).copied().unwrap_or(0) == 0 {
                 deadp.push(p);
             }
         }
@@ -1607,12 +1640,17 @@ fn splices(func: &mut Function, cfg: &ControlFlowGraph, dom: &DominatorTree) -> 
     let mut uses: Option<FxHashMap<Value, FxHashSet<Block>>> = None;
     let mut preds: Option<FxHashMap<Block, FxHashSet<Block>>> = None;
     let mut n = 0;
+    let mut env: FxHashMap<Value, E> = FxHashMap::default();
+    let sub: FxHashMap<Value, Value> = FxHashMap::default();
+    let mut rpjs: Vec<Value> = Vec::new();
+    let mut args_buf: Vec<BlockArg> = Vec::new();
+    let mut es_buf: Vec<E> = Vec::new();
     for j in func.layout.blocks().collect::<Vec<_>>() {
         if !dom.is_reachable(j) {
             continue;
         }
-        let params = func.dfg.block_params(j).to_vec();
-        if params.is_empty() {
+        let nparams = func.dfg.num_block_params(j);
+        if nparams == 0 {
             continue;
         }
         let Some(t) = func.layout.last_inst(j) else {
@@ -1632,21 +1670,9 @@ fn splices(func: &mut Function, cfg: &ControlFlowGraph, dom: &DominatorTree) -> 
         {
             continue;
         }
-        let rpjs: Vec<Value> = params
-            .iter()
-            .map(|&p| func.dfg.resolve_aliases(p))
-            .collect();
-        let jdefs: Vec<Value> = params
-            .iter()
-            .map(|&p| func.dfg.resolve_aliases(p))
-            .chain(func.layout.block_insts(j).flat_map(|i| {
-                func.dfg
-                    .inst_results(i)
-                    .iter()
-                    .map(|r| func.dfg.resolve_aliases(*r))
-                    .collect::<Vec<_>>()
-            }))
-            .collect();
+        let params = func.dfg.block_params(j).to_vec();
+        rpjs.clear();
+        rpjs.extend(params.iter().map(|&p| func.dfg.resolve_aliases(p)));
         // Edges into J and which successor each one decides (if any). Taken
         // from J's cfg preds — the function-wide edge list and use-map are
         // O(function) and only needed past this point, so they build lazily
@@ -1666,26 +1692,30 @@ fn splices(func: &mut Function, cfg: &ControlFlowGraph, dom: &DominatorTree) -> 
                 if bc.block(&func.dfg.value_lists) != j {
                     continue;
                 }
-                let args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
-                if args.len() != params.len() {
+                args_buf.clear();
+                args_buf.extend(bc.args(&func.dfg.value_lists));
+                if args_buf.len() != params.len() {
                     continue;
                 }
-                let mut env: FxHashMap<Value, E> = FxHashMap::default();
-                let sub: FxHashMap<Value, Value> = FxHashMap::default();
+                env.clear();
+                es_buf.clear();
                 // Evaluate every arg before binding any param: an edge from
                 // inside a loop may pass J's own params, meaning their old
                 // values.
-                let es: Option<Vec<E>> = args
-                    .iter()
-                    .map(|a| match a {
-                        BlockArg::Value(a) => Some(eval(func, &mut env, &sub, *a, 0)),
-                        _ => None,
-                    })
-                    .collect();
-                let Some(es) = es else {
+                let mut all_val = true;
+                for a in &args_buf {
+                    match a {
+                        BlockArg::Value(a) => es_buf.push(eval(func, &mut env, &sub, *a, 0)),
+                        _ => {
+                            all_val = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_val {
                     continue;
-                };
-                for (&rpj, e) in rpjs.iter().zip(es) {
+                }
+                for (&rpj, &e) in rpjs.iter().zip(&es_buf) {
                     env.insert(rpj, e);
                 }
                 let E::K(k) = eval(func, &mut env, &sub, c, 0) else {
@@ -1696,7 +1726,7 @@ fn splices(func: &mut Function, cfg: &ControlFlowGraph, dom: &DominatorTree) -> 
                     p,
                     pt,
                     di,
-                    args,
+                    args_buf.clone(),
                     bc.block(&func.dfg.value_lists),
                     bc.args(&func.dfg.value_lists).collect(),
                 ));
@@ -1704,6 +1734,12 @@ fn splices(func: &mut Function, cfg: &ControlFlowGraph, dom: &DominatorTree) -> 
         }
         if decided.is_empty() {
             continue;
+        }
+        let mut jdefs: Vec<Value> = rpjs.clone();
+        for i in func.layout.block_insts(j) {
+            for r in func.dfg.inst_results(i) {
+                jdefs.push(func.dfg.resolve_aliases(*r));
+            }
         }
         // Uses of values outside their def block: v -> blocks containing a
         // use.

@@ -3649,18 +3649,13 @@ pub fn rebind_exports(
     }
     let t0 = prof2.then(std::time::Instant::now);
     let mut edits = Vec::new();
+    let mut quals: Vec<Block> = Vec::new();
+    let mut qual: FxHashSet<Block> = FxHashSet::default();
+    let mut exports: Vec<Value> = Vec::new();
     for y in func.layout.blocks().collect::<Vec<_>>() {
-        // Params then inst results — deterministic order.
-        let mut exports: Vec<Value> = func.dfg.block_params(y).to_vec();
-        for i in func.layout.block_insts(y) {
-            exports.extend(func.dfg.inst_results(i).iter().copied());
-        }
         let Some(term) = func.layout.last_inst(y) else {
             continue;
         };
-        let dests = func.dfg.insts[term]
-            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            .to_vec();
         // Qualifying successors: `s`'s only pred edges must come from `y`'s
         // own terminator — which also means idom(s) == y, so `s` dominates a
         // site iff `s` is the node directly below `y` on the site's
@@ -3668,22 +3663,30 @@ pub fn rebind_exports(
         // one idom walk; the old per-(succ, export, site)
         // `block_dominates` product was quadratic on giant dispatches
         // (arms × exports × sites × dom depth).
-        let mut quals: Vec<Block> = Vec::new();
-        let mut done: FxHashSet<Block> = FxHashSet::default();
-        for bc in &dests {
+        quals.clear();
+        qual.clear();
+        for bc in func.dfg.insts[term]
+            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        {
             let s = bc.block(&func.dfg.value_lists);
             // Every edge into `s` must leave `y`'s terminator — `pred_iter`
             // counts instructions, so a brif with both arms on `s` still
             // qualifies (all its calls get args appended below).
-            if s == y || !done.insert(s) || !cfg.pred_iter(s).all(|e| e.inst == term) {
+            if s == y || qual.contains(&s) || !cfg.pred_iter(s).all(|e| e.inst == term) {
                 continue;
             }
+            qual.insert(s);
             quals.push(s);
         }
         if quals.is_empty() {
             continue;
         }
-        let qual: FxHashSet<Block> = quals.iter().copied().collect();
+        // Params then inst results — deterministic order.
+        exports.clear();
+        exports.extend_from_slice(func.dfg.block_params(y));
+        for i in func.layout.block_insts(y) {
+            exports.extend(func.dfg.inst_results(i).iter().copied());
+        }
         // s -> w -> insts inside s's cone that use w.
         let mut cone: FxHashMap<Block, FxHashMap<Value, Vec<Inst>>> = FxHashMap::default();
         for &w in &exports {
@@ -3712,7 +3715,7 @@ pub fn rebind_exports(
                 cone.entry(s).or_default().entry(w).or_default().push(i);
             }
         }
-        for s in quals {
+        for &s in &quals {
             let Some(ws) = cone.get(&s) else {
                 continue;
             };
