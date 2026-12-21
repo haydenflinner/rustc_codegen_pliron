@@ -18,7 +18,11 @@
 //! their decay. Placement never reaches output (docs/determinism.md R6).
 //!
 //! A no-op when the host has no `_rjem_mallctl` (a rustc built without
-//! jemalloc, Windows) or when a `mallctl` call fails.
+//! jemalloc, Windows) or when a `mallctl` call fails. That includes
+//! **Linux**: rustc's jemalloc there has no prefix (it is `malloc`, reads
+//! `MALLOC_CONF`), and `mallctl` is in the executable's static symbol
+//! table only, so `dlsym` cannot find it
+//! (docs/history/2026-12-21-compile-mem-fix.md, "Linux x86-64").
 
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};

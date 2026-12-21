@@ -11,7 +11,7 @@ repeated runs agree to about 2 MiB of RSS and about 1% of CPU.
 
 | item | status | effect |
 |---|---|---|
-| 1. return freed pages | **default on**: `PLIRON_JEDECAY` (`cead7909`); opt-in `PLIRON_JEPURGE` | MEM geomean (memprobe, 14 inputs) **1.089x -> 1.008x**; CPU from -0.7% to +1.3% per crate; output identical |
+| 1. return freed pages | **default on**: `PLIRON_JEDECAY` (`cead7909`); opt-in `PLIRON_JEPURGE` | macOS: MEM geomean (memprobe, 14 inputs) **1.089x -> 1.008x**; CPU from -0.7% to +1.3% per crate; output identical. **Linux: a no-op** (`mallctl` is not exported there; see below) |
 | 2. admission by IR ops | opt-in: `PLIRON_CGU_IOPS`, `PLIRON_CGU_AOPS` (`9edc1ca2`) | no memory saved at the same wall time: the curve is the same one `PLIRON_CGU_INFLIGHT` gives; output byte-identical at every setting |
 | 3. IR bytes per op | measured; one fix tried and dropped | 238 B/op at submit; a peak of 317-395 B/op before `ircompact-postinline`; compacting during the inliner saves nothing measurable |
 
@@ -101,8 +101,68 @@ Output: objects are byte-identical with decay on and off
 (`harness/heapprof/sameout.py`). jemalloc is found through `dlsym`
 (`_rjem_mallctl`). Where rustc is built without that symbol, every knob
 in this item has no effect.
-**Not measured on Linux x86-64** (big-vps). The x64 lane should check
-two things there: that the symbol resolves, and the MEM change.
+
+### Linux x86-64: a no-op (big-vps, `2afdf225`)
+
+**`PLIRON_JEDECAY` and `PLIRON_JEARENA` do nothing on Linux and never
+have.** The two platforms build rustc's jemalloc differently:
+
+- **macOS** uses the `_rjem_` prefix, and `_rjem_mallctl` is exported.
+- **Linux** has no prefix: rustc's jemalloc replaces `malloc` itself.
+  - It reads `MALLOC_CONF`, not `_RJEM_MALLOC_CONF`.
+    `MALLOC_CONF=abort_conf:true,bogus_opt:1 rustc -V` aborts with
+    `<jemalloc>: Invalid conf pair`.
+  - The rustc executable exports only the libc allocation API: `malloc`,
+    `free`, `calloc`, `realloc`, `memalign`, `posix_memalign`,
+    `aligned_alloc`, `valloc`, `malloc_usable_size` and the glibc hooks.
+  - `mallctl` is in the binary's static symbol table (`nm` shows
+    `T mallctl`), but not in its dynamic symbol table (`nm -D`).
+
+So `dlsym` finds neither `_rjem_mallctl` nor `mallctl`, `find_mallctl`
+returns `None`, and every jemalloc knob of the backend is skipped.
+
+RSS in MiB, 3 runs. `Pmc` sets `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`
+for the whole process, as the closest stand-in for what the two knobs
+would do if they could reach jemalloc:
+
+| crate | LLVM | P | `PLIRON_JEDECAY=0` | `Pmc` | P / L | `Pmc` / L |
+|---|---:|---:|---:|---:|---:|---:|
+| kernels | 162.5 | 196.1 | 201.9 | 169.0 | 1.207 | 1.040 |
+| miniz-oxide | 165.4 | 213.4 | 204.4 | 175.6 | 1.290 | 1.062 |
+| gimli | 322.8 | 360.4 | 353.2 | 337.1 | 1.116 | 1.044 |
+| serde-json | 229.8 | 268.4 | 272.1 | 257.8 | 1.168 | 1.122 |
+| regex-syntax | 265.7 | 451.5 | 443.8 | 361.2 | 1.699 | 1.359 |
+| syn | 416.2 | 594.9 | 600.0 | 496.2 | 1.429 | 1.192 |
+| geomean | | | | | **1.305** | **1.131** |
+
+- `P` and `JEDECAY=0` agree within run-to-run noise on every crate
+  (the mechanism does not fire).
+- Allocator retention explains much of the x64 MEM gap: the x64 card
+  reads 1.40-1.46x, macOS 1.15x before this round. On macOS
+  `PLIRON_JEARENA` has returned the worker threads' freed pages since
+  October; Linux never got that.
+- `Pmc` is an upper bound for the CPU cost. It applies decay 0 from the
+  start of the process, so rustc's frontend churn is faulted in again
+  too: minor faults go up 2-3x (regex-syntax 107k -> 297k). The knobs,
+  which act only on codegen, would pay less.
+- syn on Linux is above LLVM (1.43x) while it is below LLVM on macOS
+  (0.83x). This is not explained here.
+
+**Not fixed in this round. A follow-up for the x64 lane:** resolve
+`mallctl` from the executable's own symbol table.
+1. `dladdr(dlsym(RTLD_DEFAULT, "malloc"))` names the module that defines
+   `malloc` and its load base. Require that module to be the main
+   executable.
+2. Parse that file's ELF `.symtab`/`.strtab` (`/proc/self/exe`) for
+   `mallctl` and `malloc`.
+3. Require `base + st_value(malloc)` to equal the `dlsym` result before
+   using `base + st_value(mallctl)`.
+
+This is about 60 lines. Every step can only fail closed: no symbol table
+(a stripped rustc), or a different module or address, gives `None` as
+today. The rows above say it would be worth up to 1.30x -> 1.13x on x64
+MEM. `MALLOC_CONF` set by the user does the same today with no code
+change, for the whole process.
 
 ## Item 2: admission by IR ops instead of CGU count
 

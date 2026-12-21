@@ -1103,8 +1103,11 @@ time, memory, code size, stack frames) in ~20 min and writes
   faults: minor faults +3% on big crates); 100 ms already keeps nearly
   all the retention. `PLIRON_JEPURGE=1|2` (opt-in): purge every arena
   when a CGU finishes stage B (`2`: also when lowering frees its
-  `Context`); it saves much less than decay 0. A no-op where rustc has
-  no `_rjem_mallctl`; not measured on Linux.
+  `Context`); it saves much less than decay 0. **A no-op on Linux**, as
+  is `PLIRON_JEARENA`: rustc's jemalloc there has no prefix and does not
+  export `mallctl`. `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`
+  measured x64 MEM 1.305x -> 1.131x on six inputs
+  (`docs/history/2026-12-21-compile-mem-fix.md`, "Linux x86-64").
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.

@@ -113,7 +113,12 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   - `PLIRON_JEDECAY` (default on) gives the retention back: MEM
     1.087x -> **1.013x** (`ctime.py`). CPU changes by -0.7..+1.3% per
     crate (page faults); a decay of 100 ms already keeps nearly all
-    the retention. Not yet measured on x86-64 Linux.
+    the retention.
+  - **On Linux it is a no-op, and so is `PLIRON_JEARENA`.** rustc's
+    jemalloc there does not export `mallctl`. `MALLOC_CONF` decay 0 is
+    x64 MEM 1.305x -> 1.131x on six inputs, which explains much of the
+    1.40-1.46x x64 MEM. The follow-up is to resolve `mallctl` from
+    `/proc/self/exe`'s symbol table.
   - Admission by IR ops (`PLIRON_CGU_IOPS`/`AOPS`, opt-in) is
     byte-identical but only moves along the RSS/wall curve that
     `INFLIGHT` gives. What is left of the gap on 9+-CGU crates is the
