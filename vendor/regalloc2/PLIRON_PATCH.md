@@ -1094,3 +1094,16 @@ Checked: rafuzz seeds 5000000..5040000 with `=1`, 5100000..5120000 with
 stack counter reports 15002 and 43430 piece assignments in the last two
 runs; the default build's appbench binary is byte-identical with and
 without the code. `harness/rafuzz.py` has the knob.
+
+## `PLIRON_RA2_STORESINK=1` (runtime, default off): branch spill-store sinking
+
+`src/ion/postopt.rs` (`sink_stores`), `src/lib.rs` (`storesink_on`): sinks a
+spill store `r -> s` at `Before(branch)` into the head of its unique live
+single-predecessor successor when every other successor is dead for `s` (zero
+code-size growth: one store moves to one edge block). Unit test:
+`storesink_moves_branch_spill_into_unique_live_succ`. On `appbench-ext`
+(macOS ARM64, `PLIRON_RA_CHECK=1`), sank 10 stores across 8 functions
+(`rustfft::factor_transpose::{2,3}` past `cbz`, `lz4_flex::decompress_safe`
+×3 past `b.hi`/`b.lo`), `changed fns non-nop: 0, net +0`, all checksums OK.
+Kept default-off (20r interleaved A/B neutral within noise; see
+`docs/history/2026-12-20-dijkstra-storesink-edgehoist.md`).

@@ -41,6 +41,7 @@
 use super::data_structures::Ctx;
 use crate::{Allocation, Block, Edit, Function, InstPosition, OperandKind, PReg, ProgPoint, RegClass};
 use alloc::vec;
+use alloc::vec::Vec;
 
 /// A spill slot extent: first word and word count.
 type Slot = (u32, u32);
@@ -146,6 +147,7 @@ pub fn run<F: Function>(func: &F, ctx: &mut Ctx) {
         &stack_preg,
         bits,
         crate::reloadcopy_on(),
+        crate::storesink_on(),
         crate::postopt_stats(),
     );
 }
@@ -156,6 +158,7 @@ fn run_inner<F: Function>(
     stack_preg: &[bool],
     bits: u32,
     reloadcopy: bool,
+    storesink: bool,
     stats_on: bool,
 ) {
     let nb = func.num_blocks();
@@ -329,6 +332,17 @@ fn run_inner<F: Function>(
         }
     }
 
+    if storesink && out.num_spillslots > 0 {
+        let sunk = sink_stores(func, out, stack_preg, &first);
+        if sunk > 0 {
+            compute_first(func, &out.edits, &mut first);
+            if stats_on {
+                #[cfg(feature = "std")]
+                std::eprintln!("ra2post: storesink {sunk}");
+            }
+        }
+    }
+
     if reloadcopy {
         let n = reload_into_copy(func, out, stack_preg);
         if stats_on && n > 0 {
@@ -479,6 +493,275 @@ fn dead_stores<F: Function>(func: &F, out: &mut crate::Output, first: &[usize], 
     if has_vregs {
         out.edit_vregs.truncate(k);
     }
+}
+
+/// `PLIRON_RA2_STORESINK=1`: sink a spill store `r -> s` at `Before(term)`
+/// of block `b` into the head of its unique live successor `t` when `t` has
+/// `b` as its sole predecessor and every other successor of `b` is dead for
+/// `s` (zero code-size growth: one store moves to one edge block).
+fn sink_stores<F: Function>(
+    func: &F,
+    out: &mut crate::Output,
+    stack_preg: &[bool],
+    first: &[usize],
+) -> usize {
+    let nb = func.num_blocks();
+    let nw = out.num_spillslots + 8;
+    let words = (nw + 63) / 64;
+    let set = |v: &mut [u64], s: Slot, on: bool| {
+        for w in s.0..(s.0 + s.1).min(nw as u32) {
+            let (i, m) = ((w / 64) as usize, 1u64 << (w % 64));
+            if on {
+                v[i] |= m;
+            } else {
+                v[i] &= !m;
+            }
+        }
+    };
+    let any = |v: &[u64], s: Slot| {
+        s.0 + s.1 > nw as u32
+            || (s.0..s.0 + s.1).any(|w| v[(w / 64) as usize] & (1u64 << (w % 64)) != 0)
+    };
+    let slot_overlaps = |a: Slot, b: Slot| overlaps(a, b);
+
+    let walk = |live: &mut [u64], b: usize, out: &crate::Output| {
+        let edits = &out.edits;
+        let mut e = first[b + 1];
+        let apply = |live: &mut [u64], e: usize| {
+            let Edit::Move { from, to } = edits[e].1;
+            if let Some(s) = to.as_stack() {
+                let n = from.as_reg().map_or(4, |r| size_of(func, r.class()));
+                let slot = (s.index() as u32, n);
+                if from.is_reg() {
+                    set(live, slot, false);
+                }
+            }
+            if let Some(s) = from.as_stack() {
+                let n = to.as_reg().map_or(4, |r| size_of(func, r.class()));
+                set(live, (s.index() as u32, n), true);
+            }
+        };
+        for inst in func.block_insns(Block::new(b)).iter().rev() {
+            while e > first[b] && edits[e - 1].0 >= ProgPoint::new(inst, InstPosition::After) {
+                e -= 1;
+                apply(live, e);
+            }
+            let ops = func.inst_operands(inst);
+            let base = out.inst_alloc_offsets[inst.index()] as usize;
+            for (i, op) in ops.iter().enumerate() {
+                if op.kind() == OperandKind::Def {
+                    if let Some(s) = out.allocs[base + i].as_stack() {
+                        set(live, (s.index() as u32, size_of(func, op.class())), false);
+                    }
+                }
+            }
+            for (i, op) in ops.iter().enumerate() {
+                if op.kind() != OperandKind::Def {
+                    if let Some(s) = out.allocs[base + i].as_stack() {
+                        set(live, (s.index() as u32, size_of(func, op.class())), true);
+                    }
+                }
+            }
+            while e > first[b] && edits[e - 1].0 >= ProgPoint::new(inst, InstPosition::Before) {
+                e -= 1;
+                apply(live, e);
+            }
+        }
+    };
+
+    let mut live_in = vec![0u64; nb * words];
+    let mut live = vec![0u64; words];
+    let live_out = |live: &mut [u64], live_in: &[u64], b: usize| {
+        live.fill(0);
+        for &s in func.block_succs(Block::new(b)) {
+            for (d, &x) in live.iter_mut().zip(&live_in[s.index() * words..(s.index() + 1) * words]) {
+                *d |= x;
+            }
+        }
+    };
+    loop {
+        let mut changed = false;
+        for b in (0..nb).rev() {
+            live_out(&mut live, &live_in, b);
+            walk(&mut live, b, out);
+            let dst = &mut live_in[b * words..(b + 1) * words];
+            if dst != &live[..] {
+                dst.copy_from_slice(&live);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let entry = func.entry_block();
+    let has_vregs = out.edit_vregs.len() == out.edits.len();
+    let mut del = vec![false; out.edits.len()];
+    let mut add: Vec<(ProgPoint, Edit, Option<crate::VReg>, usize)> = Vec::new();
+    let mut sunk_order = 0usize;
+
+    for b in 0..nb {
+        let blk = Block::new(b);
+        let succs = func.block_succs(blk);
+        if succs.len() < 2 {
+            continue;
+        }
+        let term = func.block_insns(blk).last();
+        if !func.is_branch(term) || func.is_ret(term) {
+            continue;
+        }
+        if func.inst_clobbers(term) != crate::PRegSet::empty() {
+            continue;
+        }
+        let (lo, hi) = (first[b], first[b + 1]);
+        if lo == hi {
+            continue;
+        }
+        let pt = ProgPoint::new(term, InstPosition::Before);
+        let after_pt = ProgPoint::new(term, InstPosition::After);
+        if out.edits[hi - 1].0 >= after_pt {
+            continue;
+        }
+        let mut e_lo = hi;
+        while e_lo > lo && out.edits[e_lo - 1].0 == pt {
+            e_lo -= 1;
+        }
+        if e_lo == hi {
+            continue;
+        }
+        let term_ops = func.inst_operands(term);
+        let term_base = out.inst_alloc_offsets[term.index()] as usize;
+        for e in e_lo..hi {
+            let Edit::Move { from, to } = out.edits[e].1;
+            let (Some(r), Some(s)) = (from.as_reg(), to.as_stack()) else {
+                continue;
+            };
+            if stack_preg.get(r.index()).copied().unwrap_or(true) {
+                continue;
+            }
+            let slot = (s.index() as u32, size_of(func, r.class()));
+            if slot.0 + slot.1 > nw as u32 {
+                continue;
+            }
+            // No later edit at `Before(term)` may overwrite `r` or touch `slot`.
+            let blocked_edit = (e + 1..hi).any(|k| {
+                if del[k] {
+                    return false;
+                }
+                let Edit::Move { from: kf, to: kt } = out.edits[k].1;
+                if kt.as_reg() == Some(r) {
+                    return true;
+                }
+                if let Some(ks) = kf.as_stack() {
+                    let kn = kt.as_reg().map_or(4, |tr| size_of(func, tr.class()));
+                    if slot_overlaps(slot, (ks.index() as u32, kn)) {
+                        return true;
+                    }
+                }
+                if let Some(ks) = kt.as_stack() {
+                    let kn = kf.as_reg().map_or(4, |fr| size_of(func, fr.class()));
+                    if slot_overlaps(slot, (ks.index() as u32, kn)) {
+                        return true;
+                    }
+                }
+                false
+            });
+            if blocked_edit {
+                continue;
+            }
+            // `term` must not overwrite `r` or access `slot`.
+            let blocked_term = term_ops.iter().enumerate().any(|(i, op)| {
+                let a = out.allocs[term_base + i];
+                if op.kind() == OperandKind::Def && a.as_reg() == Some(r) {
+                    return true;
+                }
+                if let Some(ts) = a.as_stack() {
+                    if slot_overlaps(slot, (ts.index() as u32, size_of(func, op.class()))) {
+                        return true;
+                    }
+                }
+                false
+            });
+            if blocked_term {
+                continue;
+            }
+            // Collect unique live successors; sink only when exactly one
+            // successor needs `slot` (zero code-size growth).
+            let mut live_target: Option<Block> = None;
+            let mut ok = true;
+            let mut saw_dead = false;
+            for &succ in succs {
+                let is_live = any(&live_in[succ.index() * words..(succ.index() + 1) * words], slot);
+                if !is_live {
+                    saw_dead = true;
+                    continue;
+                }
+                match live_target {
+                    None => live_target = Some(succ),
+                    Some(prev) if prev == succ => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let (true, true, Some(target)) = (ok, saw_dead, live_target) else {
+                continue;
+            };
+            if target == blk || target == entry {
+                continue;
+            }
+            let preds = func.block_preds(target);
+            if preds.len() != 1 || preds[0] != blk {
+                continue;
+            }
+            let tpt = ProgPoint::new(func.block_insns(target).first(), InstPosition::Before);
+            let vr = if has_vregs { out.edit_vregs[e] } else { None };
+            del[e] = true;
+            add.push((tpt, Edit::Move { from, to }, vr, sunk_order));
+            sunk_order += 1;
+        }
+    }
+
+    if add.is_empty() {
+        return 0;
+    }
+    let count = add.len();
+    add.sort_by_key(|x| (x.0, x.3));
+    let old_edits = core::mem::take(&mut out.edits);
+    let old_vregs = core::mem::take(&mut out.edit_vregs);
+    let mut edits = Vec::with_capacity(old_edits.len());
+    let mut vregs = if has_vregs { Vec::with_capacity(old_vregs.len()) } else { Vec::new() };
+    let mut j = 0;
+    for (i, (pos, e)) in old_edits.into_iter().enumerate() {
+        // Sunk stores run ahead of existing edits at the successor's entry.
+        while j < add.len() && add[j].0 <= pos {
+            edits.push((add[j].0, add[j].1.clone()));
+            if has_vregs {
+                vregs.push(add[j].2);
+            }
+            j += 1;
+        }
+        if !del[i] {
+            edits.push((pos, e));
+            if has_vregs {
+                vregs.push(old_vregs[i]);
+            }
+        }
+    }
+    while j < add.len() {
+        edits.push((add[j].0, add[j].1.clone()));
+        if has_vregs {
+            vregs.push(add[j].2);
+        }
+        j += 1;
+    }
+    out.edits = edits;
+    if has_vregs {
+        out.edit_vregs = vregs;
+    }
+    count
 }
 
 /// Recompute per-block start indices into `edits` after compaction.
@@ -728,8 +1011,8 @@ mod tests {
     }
 
     impl Function for LoopFunc {
-        fn num_insts(&self) -> usize { 2 }
-        fn num_blocks(&self) -> usize { 2 }
+        fn num_insts(&self) -> usize { self.ranges.len() }
+        fn num_blocks(&self) -> usize { self.ranges.len() }
         fn block_insns(&self, b: Block) -> InstRange { self.ranges[b.index()] }
         fn block_preds(&self, b: Block) -> &[Block] { &self.preds[b.index()] }
         fn block_succs(&self, b: Block) -> &[Block] { &self.succs[b.index()] }
@@ -771,7 +1054,43 @@ mod tests {
         };
         // Dead spill store in a self-loop block is truncated; `region_census`
         // must see recomputed `first` indices and not index past `out.edits`.
-        run_inner(&f, &mut out, &[], 8, false, true);
+        run_inner(&f, &mut out, &[], 8, false, false, true);
         assert!(out.edits.is_empty());
+    }
+
+    #[test]
+    fn storesink_moves_branch_spill_into_unique_live_succ() {
+        // b0 -> {b1, b2}; b1 reloads s0, b2 loops back to b0.
+        let r0 = Allocation::reg(PReg::new(0, RegClass::Int));
+        let s0 = Allocation::stack(SpillSlot::new(0));
+        let f = LoopFunc {
+            preds: vec![vec![Block::new(2)], vec![Block::new(0)], vec![Block::new(0)]],
+            succs: vec![vec![Block::new(1), Block::new(2)], vec![], vec![Block::new(0)]],
+            ranges: vec![
+                InstRange::new(Inst::new(0), Inst::new(1)),
+                InstRange::new(Inst::new(1), Inst::new(2)),
+                InstRange::new(Inst::new(2), Inst::new(3)),
+            ],
+        };
+        let mut out = Output {
+            edits: vec![
+                (ProgPoint::new(Inst::new(0), InstPosition::Before), Edit::Move { from: r0, to: s0 }),
+                (ProgPoint::new(Inst::new(1), InstPosition::Before), Edit::Move { from: s0, to: r0 }),
+            ],
+            allocs: vec![],
+            inst_alloc_offsets: vec![0, 0, 0],
+            num_spillslots: 1,
+            debug_locations: vec![],
+            stats: Default::default(),
+            edit_vregs: vec![],
+        };
+        run_inner(&f, &mut out, &[false], 8, false, true, false);
+        assert_eq!(out.edits.len(), 2);
+        assert_eq!(out.edits[0].0, ProgPoint::new(Inst::new(1), InstPosition::Before));
+        let Edit::Move { from: f0, to: t0 } = out.edits[0].1;
+        assert_eq!((f0, t0), (r0, s0));
+        assert_eq!(out.edits[1].0, ProgPoint::new(Inst::new(1), InstPosition::Before));
+        let Edit::Move { from: f1, to: t1 } = out.edits[1].1;
+        assert_eq!((f1, t1), (s0, r0));
     }
 }

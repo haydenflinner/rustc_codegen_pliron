@@ -600,6 +600,20 @@ pub(crate) fn srcvreg_on() -> bool {
     false
 }
 
+/// PLIRON (`PLIRON_RA2_STORESINK=1`, opt-in): sink a spill store sitting at
+/// `Before(branch)` into its unique live successor block when every other
+/// successor is dead for that slot (zero code-size growth). Targets
+/// `dijkstra`'s `hashbrown` probe-loop `stur x2, [sp, #0xe0]`.
+pub(crate) fn storesink_on() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_STORESINK").as_deref() == Ok("1"))
+    }
+    #[cfg(not(feature = "std"))]
+    false
+}
+
 /// PLIRON (`PLIRON_RA2_MOVESTATS=1`, reporting only): every move the
 /// allocator emits, register-to-register and through memory, tallied by
 /// why it exists (`MV_NAMES`, `ion/moves.rs`), each weighted by its
