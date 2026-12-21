@@ -1014,8 +1014,32 @@ fn int_bytes(ctx: &Context, t: TypeHandle) -> Option<u64> {
 /// inconsistently or a copy/set cuts through a typed slice. An integer access
 /// inside a wider integer slice (an enum tag byte of a register-returned
 /// `Result`, say) is allowed and rewritten as shift/mask of the slice.
+/// Whether an overlapping `inner` integer access fits inside the `outer`
+/// integer slice for `PLIRON_SROA_SUBINT`. With `subint_npot`, non-power-of-2
+/// byte-multiple containers (`i24`, `i40`, `i48`, `i56`) may hold sub-word
+/// accesses strictly inside their semantic `int_bytes` width (bytes
+/// `[0..sb)`), rejecting any byte in the rounded-up storage padding.
+fn subint_fits(
+    ctx: &Context,
+    outer_ty: TypeHandle,
+    outer_off: u64,
+    outer_size: u64,
+    inner_ty: TypeHandle,
+    inner_off: u64,
+    inner_size: u64,
+    subint_npot: bool,
+) -> bool {
+    outer_off <= inner_off
+        && int_bytes(ctx, inner_ty) == Some(inner_size)
+        && int_bytes(ctx, outer_ty).is_some_and(|sb| {
+            (sb == outer_size || (subint_npot && sb < outer_size))
+                && inner_off + inner_size <= outer_off + sb
+        })
+}
+
 fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str> {
     let subint = crate::pass_enabled("PLIRON_SROA_SUBINT");
+    let subint_npot = subint && crate::env_is("PLIRON_SROA_SUBINT_NPOT", "1");
     let wide = crate::pass_enabled("PLIRON_SROA_GAPWIDE");
     let mut order: Vec<(&Access, TypeHandle, u64)> = acc
         .iter()
@@ -1037,10 +1061,7 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
             Some(s) if s.off == a.off && s.size == size && leaf_compatible(ctx, s.ty, ty) => {}
             Some(s)
                 if subint
-                    && s.off <= a.off
-                    && a.off + size <= s.off + s.size
-                    && int_bytes(ctx, ty) == Some(size)
-                    && int_bytes(ctx, s.ty) == Some(s.size) => {}
+                    && subint_fits(ctx, s.ty, s.off, s.size, ty, a.off, size, subint_npot) => {}
             Some(_) => return Err("typed accesses overlap"),
             None => typed.push(Slice {
                 off: a.off,
@@ -2234,9 +2255,10 @@ fn split(
                     let z = ins(ctx, z);
                     let z = ShlOp::new_with_overflow_flag(ctx, z, shc, flags).get_operation();
                     let z = ins(ctx, z);
+                    let s_bits = (int_bytes(ctx, s.ty).unwrap_or(s.size) * 8) as u32;
                     let keep = mask(
                         !(mask(u128::MAX, (n * 8) as u32) << sh),
-                        (s.size * 8) as u32,
+                        s_bits,
                     );
                     let kc = mk_const(ctx, st, s.ty, ConstVal::Bits(keep));
                     let m = AndOp::new(ctx, w, kc).get_operation();
@@ -3674,5 +3696,26 @@ mod tests {
         );
         assert!(!acc.iter().any(|x| matches!(x.kind, Kind::Escape { .. })));
         TEST_PINE.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn subint_npot_i48_bounds() {
+        let mut ctx = Context::default();
+        let i48: TypeHandle = IntegerType::get(&mut ctx, 48, Signedness::Signless).into();
+        let i64t: TypeHandle = IntegerType::get(&mut ctx, 64, Signedness::Signless).into();
+        let i8t: TypeHandle = IntegerType::get(&mut ctx, 8, Signedness::Signless).into();
+        assert_eq!(size_align(&ctx, i48).0, 8);
+        assert_eq!(int_bytes(&ctx, i48), Some(6));
+        // Off by default: i48 (sb=6 != size=8) rejects byte stores.
+        assert!(!subint_fits(&ctx, i48, 0, 8, i8t, 0, 1, false));
+        // Enabled: bytes 0..6 fit inside i48's semantic width; padding bytes 6..8 are rejected.
+        for off in 0..6 {
+            assert!(subint_fits(&ctx, i48, 0, 8, i8t, off, 1, true));
+        }
+        assert!(!subint_fits(&ctx, i48, 0, 8, i8t, 6, 1, true));
+        assert!(!subint_fits(&ctx, i48, 0, 8, i8t, 7, 1, true));
+        // Power-of-two i64 behavior is unchanged regardless of subint_npot.
+        assert!(subint_fits(&ctx, i64t, 0, 8, i8t, 7, 1, false));
+        assert!(subint_fits(&ctx, i64t, 0, 8, i8t, 7, 1, true));
     }
 }
