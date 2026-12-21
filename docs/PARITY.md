@@ -472,6 +472,22 @@ Fresh scoreboard at `ce4f59a9`, the evening of 2026-12-21
   strwork by less than the noise
   (`history/2026-12-21-wasm-strwork-inline-closure.md`).
 
+Later the same evening (`history/2026-12-21-sortw-reverse-vec.md`):
+- **sortw** native went to **0.908x** LLVM's instructions (was 1.305x)
+  and **0.941x** its cycles (was 1.094x). `slice::reverse` is now
+  vectorized; three knobs are on by default: `PLIRON_COUNT_SWAP`,
+  `PLIRON_BCHECK_FOLD_REVSUB`, `PLIRON_LOADPRE_LOOPGUARD`. Native sieve
+  went 0.793x -> 0.747x instructions, and the 19-kernel geomean -1.0%.
+- wasm (`--perturb=8`): geomean 0.902 -> **0.897**. sieve went -6.0% ->
+  -12.3% and sortw +0.6% -> -1.3%. strwork went +7.4% -> +8.6%, an
+  accepted trade: `mul_pow2`'s zero fill is now a `memory.fill`, as in
+  LLVM's code.
+- **wasm parse_only did not regress.** It is bimodal on the 4-byte pad
+  (pad=0 -4%, pad=1 +10%, LLVM flat), and `93db402c`'s module splits the
+  same way. The +9.7% was `run.mjs` taking the upper element of a 4/4
+  split. The even-count median now averages the middle two: +2.3%.
+  Explaining the alignment sensitivity is open.
+
 **wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 
 | kernel | LLVM | pliron | pliron/LLVM |

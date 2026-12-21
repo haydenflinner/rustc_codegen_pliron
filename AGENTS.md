@@ -1083,6 +1083,22 @@ time, memory, code size, stack frames) in ~20 min and writes
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.
+- `PLIRON_COUNT_SWAP`, `PLIRON_BCHECK_FOLD_REVSUB`,
+  `PLIRON_LOADPRE_LOOPGUARD` (default on since 2026-12-21, `=0` off) —
+  `slice::reverse` vectorizes. `loopidiom::count` swaps the stay
+  predicate when the iv is the right operand (`n > i`; `loopvec` bailed).
+  `bcheck` folds the reversed index's tautological check
+  `(n-1)-(i+k) u< n` instead of only skipping versioning. `loadfwd`'s
+  load PRE carries a load onto a back edge only from inside that header's
+  loop. sortw native 1.305x -> 0.908x LLVM instructions (cycles 1.094x ->
+  0.941x), sieve 0.793x -> 0.747x; held-out callgrind blind-sig -0.25%,
+  the rest within ±0.02%; wasm geomean 0.902 -> 0.897 (strwork +1%:
+  `mul_pow2`'s zero fill became `memory.fill`). Tests
+  `loopvec_revswap.rs`, `loadpre_loopguard.rs`;
+  `docs/history/2026-12-21-sortw-reverse-vec.md`. Also there:
+  `bench/wasm/run.mjs`'s even-count median averages the middle two, and
+  `WASM_PER=1` prints each perturbed copy (parse_only is bimodal on the
+  4-byte pad).
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s
