@@ -4473,29 +4473,34 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             continue;
                         }
-                        // PLIRON (`PLIRON_EH_FREQ`, default `1` for an
-                        // x86-64 build since 2026-12-14, `=0` off; elsewhere
-                        // opt-in, not measured): the hoisted moves run on
-                        // both ways out of the block, so hoisting pays only
-                        // when E is the way usually taken. An edge colder than the
-                        // other one (a loop exit whose edge block reloads
-                        // what the code after the loop wants) keeps its
-                        // block: the loop would run those reloads on every
-                        // trip to save the exit one jump. `=1` any edge
+                        // PLIRON (`PLIRON_EH_FREQ`, default `1` on all targets
+                        // since 2026-12-20, x86-64 since 2026-12-14, `=0` off):
+                        // the hoisted moves run on both ways out of the block,
+                        // so hoisting pays only when E is the way usually taken.
+                        // An edge colder than the other one (a loop exit whose
+                        // edge block spills cold-call live ranges or reloads
+                        // what the code after the loop wants) keeps its block:
+                        // the loop would run those moves on every trip to save
+                        // the exit one jump. `=1` any edge explicitly cold or
                         // under half the block's frequency; `=2` only edges
                         // whose moves touch the stack; `=3` as 2 and under
                         // an eighth of the block's frequency.
                         static EH_FREQ: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-                        let eh_freq = *EH_FREQ.get_or_init(|| {
-                            pliron_mode("PLIRON_EH_FREQ", crate::pliron_x64_target() as u8)
-                        });
+                        let eh_freq = *EH_FREQ.get_or_init(|| pliron_mode("PLIRON_EH_FREQ", 1));
+                        let cold_edge = self.block_order.is_cold(e)
+                            && !self.block_order.is_cold(block);
+                        let freq_cold = match (
+                            self.block_freq.get(ei),
+                            self.block_freq.get(block.index()),
+                        ) {
+                            (Some(&fe), Some(&fb)) => {
+                                fe * (if eh_freq == 3 { 8.0 } else { 2.0 }) < fb
+                            }
+                            _ => false,
+                        };
                         if eh_freq != 0
                             && !edits.is_empty()
-                            && let (Some(&fe), Some(&fb)) = (
-                                self.block_freq.get(ei),
-                                self.block_freq.get(block.index()),
-                            )
-                            && fe * (if eh_freq == 3 { 8.0 } else { 2.0 }) < fb
+                            && (cold_edge || freq_cold)
                             && (eh_freq == 1
                                 || edits.iter().any(|it| {
                                     matches!(it, InstOrEdit::Edit(Edit::Move { from, to })
