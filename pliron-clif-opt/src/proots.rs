@@ -49,10 +49,12 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
     };
     // Reachable = BFS over the CFG (equivalent to `dt.is_reachable`,
     // without needing the dominator tree).
+    let nb = func.dfg.num_blocks().min(2048);
     let mut reach: cranelift_codegen::entity::SecondaryMap<Block, bool> =
-        cranelift_codegen::entity::SecondaryMap::new();
+        cranelift_codegen::entity::SecondaryMap::with_capacity(nb);
     reach[entry] = true;
-    let mut stack = vec![entry];
+    let mut stack = Vec::with_capacity(nb.min(256).max(1));
+    stack.push(entry);
     while let Some(b) = stack.pop() {
         for s in cfg.succ_iter(b) {
             if !reach[s] {
@@ -62,9 +64,9 @@ pub fn facts_cfg(func: &Function, cfg: &ControlFlowGraph) -> Facts {
         }
     }
     let mut f = Facts {
-        edge: Vec::new(),
+        edge: Vec::with_capacity(nb),
         blocked: Vec::new(),
-        detail: FxHashMap::default(),
+        detail: FxHashMap::with_capacity_and_hasher(nb / 2, Default::default()),
     };
     // Layout order (not the `reach` set's iteration order) keeps `edge`
     // and `detail` deterministic — `acc_leaves`'s leaf order feeds
@@ -277,11 +279,17 @@ pub fn affine_nf(func: &Function) -> VMap< (Value, i64)> {
     // Sparse: only affine-chain members get rows — a dense `VMap`
     // slots vec over the whole value space was ~50KB/call on mid-size
     // functions where Ascent's relation index paid for rows only.
-    let mut aff: FxHashMap<Value, (Value, i64)> = FxHashMap::default();
+    let mut aff: FxHashMap<Value, (Value, i64)> =
+        FxHashMap::with_capacity_and_hasher(affs.len(), Default::default());
+    let mut max_idx = 0usize;
     for &(v, m, k) in &affs {
         aff.insert(v, (m, k));
+        max_idx = max_idx.max(v.index()).max(m.index());
     }
     let mut nf: VMap< (Value, i64)> = VMap::default();
+    if !affs.is_empty() {
+        nf.reserve_slots(max_idx + 1);
+    }
     let mut path: Vec<(Value, i64)> = Vec::new();
     for &(v, _, _) in &affs {
         if nf.get(&v).is_some() {
@@ -631,6 +639,9 @@ pub fn key_of(
             _ => Key::V(v),
         }
     }
+    if memo.is_empty() {
+        memo.reserve_slots(func.dfg.num_values().min(4096));
+    }
     go(func, nf, canon, memo, v, 0)
 }
 
@@ -836,6 +847,9 @@ pub fn vhn(
         }
         tag.hash(&mut h);
         (h.finish(), ncnt)
+    }
+    if memo.is_empty() {
+        memo.reserve_slots(func.dfg.num_values().min(4096));
     }
     go(func, nf, canon, memo, v, 0)
 }

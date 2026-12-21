@@ -375,8 +375,10 @@ fn fits(m: u64, r: &Range, off: i128) -> bool {
 
 impl Ranges {
     pub fn new(func: &Function, cfg: &ControlFlowGraph) -> Ranges {
-        let mut edge_fact = FxHashMap::default();
-        let mut fact_vars: FxHashMap<Value, FactLoc> = FxHashMap::default();
+        let nb = func.dfg.num_blocks().min(4096);
+        let mut edge_fact = FxHashMap::with_capacity_and_hasher(nb / 2, Default::default());
+        let mut fact_vars: FxHashMap<Value, FactLoc> =
+            FxHashMap::with_capacity_and_hasher(nb, Default::default());
         let mut record_fact_var = |u: Value, b: Block| {
             fact_vars
                 .entry(u)
@@ -392,9 +394,10 @@ impl Ranges {
         // Param single-sources: one pass over every branch arg in the
         // function (the `resolve_param` queries would otherwise rescan
         // the layout per block param).
-        let mut param_src: FxHashMap<Value, Option<Value>> = FxHashMap::default();
+        let mut param_src: FxHashMap<Value, Option<Value>> =
+            FxHashMap::with_capacity_and_hasher(nb / 2, Default::default());
         let mut param_incoming: FxHashMap<(Block, usize), Vec<(Block, Option<Value>)>> =
-            FxHashMap::default();
+            FxHashMap::with_capacity_and_hasher(nb / 2, Default::default());
         for pb in func.layout.blocks() {
             let Some(t) = func.layout.last_inst(pb) else { continue };
             let data = &func.dfg.insts[t];

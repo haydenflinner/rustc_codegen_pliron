@@ -214,7 +214,13 @@ pub trait ContainsLinkedList<T: LinkedList>: private::ContainsLinkedList<T> {
     /// link table once for the whole walk.
     #[inline]
     fn collect_vec(&self, ctx: &Context) -> alloc::vec::Vec<Ptr<T>> {
-        let mut out = alloc::vec::Vec::new();
+        let (Some(head), Some(tail)) = (self.get_head(), self.get_tail()) else {
+            return alloc::vec::Vec::new();
+        };
+        if head == tail {
+            return alloc::vec![head];
+        }
+        let mut out = alloc::vec::Vec::with_capacity(16);
         self.extend_vec(ctx, &mut out);
         out
     }

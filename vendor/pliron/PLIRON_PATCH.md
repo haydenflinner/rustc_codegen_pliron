@@ -131,3 +131,7 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   `clone_op_shell` passes `Vec::new()` as the operand list —
   `Operation::new` reads it as a slice, so the `with_capacity`
   reservation was a malloc nothing used.
+- **Pre-sized `collect_vec`** (`src/linked_list.rs`):
+  Return `Vec::new()` for empty lists, `vec![head]` for single-element
+  lists, and `Vec::with_capacity(16)` before `extend_vec` for 2+ elements
+  to avoid `0 -> 4 -> 8 -> 16` `do_rallocx` cascades in `inline::{ops, blocks}`.

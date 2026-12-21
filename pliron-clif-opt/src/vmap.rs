@@ -84,6 +84,16 @@ impl<K: EntityRef, V> EMap<K, V> {
         }
     }
 
+    /// Reserve backing capacity for at least `cap` entity slots without
+    /// initializing them. Avoids repeated `do_rallocx` doubling cascades
+    /// during dense DAG memoization.
+    #[inline]
+    pub fn reserve_slots(&mut self, cap: usize) {
+        if self.slots.capacity() < cap {
+            self.slots.reserve(cap - self.slots.len());
+        }
+    }
+
     /// Grow `slots` to cover `k` and ensure its slot is in the current
     /// generation (first touch pushes `keys`). Field-level so callers
     /// can touch `len` while a slot borrow is live.

@@ -472,11 +472,18 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
     if cands == 0 {
         return false;
     }
-    let bops: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>> =
-        bs.iter().map(|&b| (b, ops(ctx, b))).collect();
+    let mut bops: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>> =
+        FxHashMap::with_capacity_and_hasher(bs.len(), Default::default());
+    for &b in &bs {
+        bops.insert(b, ops(ctx, b));
+    }
     let Some(dom) = Dom::new(ctx, st, fop) else {
         return false;
     };
+    let store_tid = <StoreOp as Op>::get_concrete_op_info().1;
+    let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
+    let intrinsic_tid = <CallIntrinsicOp as Op>::get_concrete_op_info().1;
+    let gep_tid = <GetElementPtrOp as Op>::get_concrete_op_info().1;
     // Slots whose address escapes (operand of a non-load/store/gep/pure op)
     // can't carry load-equality reasoning.
     let mut escaped = FxHashSet::default();
@@ -485,27 +492,24 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
     let mut stores_by_slot: FxHashMap<Value, Vec<Ptr<Operation>>> = FxHashMap::default();
     for &b in &bs {
         for &op in &bops[&b] {
-            if Operation::is_op::<StoreOp>(op, ctx)
+            let tid = Operation::op_type_id(op, ctx);
+            if tid == store_tid
                 && let Some(s) = slot_base(ctx, op.deref(ctx).get_operand(ctx, 1))
             {
                 store_slots.insert(s);
                 stores_by_slot.entry(s).or_default().push(op);
             }
-            if Operation::is_op::<LoadOp>(op, ctx)
+            if tid == load_tid
                 && !st.volatile.contains(op)
                 && let Some(s) = slot_base(ctx, op.deref(ctx).get_operand(ctx, 0))
             {
                 load_slots.insert(s);
             }
-            let pure_intr = Operation::is_op::<CallIntrinsicOp>(op, ctx)
+            let pure_intr = tid == intrinsic_tid
                 && st
                     .intrinsics.get(op)
                     .is_some_and(|n| PURE.iter().any(|p| n.starts_with(p)));
-            if Operation::is_op::<LoadOp>(op, ctx)
-                || Operation::is_op::<StoreOp>(op, ctx)
-                || Operation::is_op::<GetElementPtrOp>(op, ctx)
-                || pure_intr
-            {
+            if tid == load_tid || tid == store_tid || tid == gep_tid || pure_intr {
                 continue;
             }
             for i in 0..op.deref(ctx).get_num_operands() {
@@ -517,8 +521,9 @@ fn run_fn(ctx: &mut Context, st: &mut State, fop: Ptr<Operation>) -> bool {
     }
     // Reachable-block preds, shared by the needed-slot closure (arg
     // forwarding edges), the fixpoint, and arg_sources.
-    let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
-    let mut reach: Vec<Ptr<BasicBlock>> = Vec::new();
+    let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> =
+        FxHashMap::with_capacity_and_hasher(bs.len(), Default::default());
+    let mut reach: Vec<Ptr<BasicBlock>> = Vec::with_capacity(bs.len());
     for &b in &bs {
         if !dom.contains(b) {
             continue;

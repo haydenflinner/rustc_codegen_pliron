@@ -115,6 +115,9 @@ impl Demands {
         self.top_non_iso |= o.top_non_iso;
         self.top_non_stack |= o.top_non_stack;
         if !o.locs.is_empty() {
+            if self.locs.is_empty() {
+                self.locs.reserve(o.locs.len());
+            }
             let mut merged: Ranges = Vec::new();
             for (&r, v) in &o.locs {
                 if v.is_empty() {
@@ -766,30 +769,39 @@ pub fn run(
             break;
         }
         budget -= 1;
-        let mut d = Demands {
-            top_non_stack: func.layout.last_inst(b).is_some_and(|t| {
-                matches!(
-                    func.dfg.insts[t].opcode(),
-                    Opcode::Return | Opcode::ReturnCall | Opcode::ReturnCallIndirect
-                )
-            }),
-            ..Demands::default()
-        };
+        let ret_exit = func.layout.last_inst(b).is_some_and(|t| {
+            matches!(
+                func.dfg.insts[t].opcode(),
+                Opcode::Return | Opcode::ReturnCall | Opcode::ReturnCallIndirect
+            )
+        });
         // Demands union over successors; coverage intersects — a byte
         // counts covered only when every successor path rewrites it. A
         // successor with no recorded state claims no coverage — a
         // never-written `inn` entry is the empty `Demands`, same thing.
-        let mut cov: Option<FxHashMap<Root, Ranges>> = None;
-        for s in cfg.succ_iter(b) {
-            let i = &inn[s];
-            match &mut cov {
-                None => cov = Some(i.cov.clone()),
-                Some(c) => isect(c, &i.cov),
+        // Clone the first successor directly instead of rehashing every
+        // entry from an empty `Demands`.
+        let mut succs = cfg.succ_iter(b);
+        let mut d = if let Some(s0) = succs.next() {
+            let mut d = inn[s0].clone();
+            d.top_non_stack |= ret_exit;
+            let mut cov_changed = false;
+            for s in succs {
+                let i = &inn[s];
+                isect(&mut d.cov, &i.cov);
+                cov_changed = true;
+                d.union(i);
             }
-            d.union(i);
-        }
-        d.cov = cov.unwrap_or_default();
-        d.ncov = d.cov.values().map(Vec::len).sum();
+            if cov_changed {
+                d.ncov = d.cov.values().map(Vec::len).sum();
+            }
+            d
+        } else {
+            Demands {
+                top_non_stack: ret_exit,
+                ..Demands::default()
+            }
+        };
         // The old sweep also unioned `out[b]` back in (widen demands,
         // intersect coverage) to stop a store-demand flip-flop from
         // oscillating (hashmap's loop-carried `&key` slot). The worklist
