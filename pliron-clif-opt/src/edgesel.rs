@@ -469,6 +469,7 @@ pub fn edge_rel(func: &mut Function) -> usize {
 pub fn run(func: &mut Function) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let blocks: Vec<_> = func.layout.blocks().collect();
+    let cmp_on = pliron_cfg::env_is("PLIRON_EDGESEL_CMP", "1");
     let mut n = 0;
     for b in blocks {
         // c's value on each incoming edge: Some(true) = nonzero,
@@ -508,43 +509,210 @@ pub fn run(func: &mut Function) -> usize {
                 break;
             }
         }
-        if facts.is_empty() {
-            continue;
-        }
-        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
-        for i in insts {
-            match func.dfg.insts[i] {
-                InstructionData::Ternary {
-                    opcode: Opcode::Select | Opcode::SelectSpectreGuard,
-                    args,
-                } => {
-                    if let Some(&k) = facts.get(&func.dfg.resolve_aliases(args[0])) {
-                        let arm = args[usize::from(!k) + 1];
-                        let rs: Vec<Value> = func.dfg.inst_results(i).to_vec();
-                        func.dfg.detach_inst_results(i);
-                        for r in rs {
-                            func.dfg.change_to_alias(r, arm);
+        if !facts.is_empty() {
+            let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+            for i in insts {
+                match func.dfg.insts[i] {
+                    InstructionData::Ternary {
+                        opcode: Opcode::Select | Opcode::SelectSpectreGuard,
+                        args,
+                    } => {
+                        if let Some(&k) = facts.get(&func.dfg.resolve_aliases(args[0])) {
+                            let arm = args[usize::from(!k) + 1];
+                            let rs: Vec<Value> = func.dfg.inst_results(i).to_vec();
+                            func.dfg.detach_inst_results(i);
+                            for r in rs {
+                                func.dfg.change_to_alias(r, arm);
+                            }
+                            func.layout.remove_inst(i);
+                            n += 1;
                         }
-                        func.layout.remove_inst(i);
-                        n += 1;
                     }
-                }
-                InstructionData::Brif { arg, blocks, .. } => {
-                    if let Some(&k) = facts.get(&func.dfg.resolve_aliases(arg)) {
-                        let destination = blocks[usize::from(!k)];
-                        func.dfg.insts[i] = InstructionData::Jump {
-                            opcode: Opcode::Jump,
-                            destination,
-                        };
-                        n += 1;
+                    InstructionData::Brif { arg, blocks, .. } => {
+                        if let Some(&k) = facts.get(&func.dfg.resolve_aliases(arg)) {
+                            let destination = blocks[usize::from(!k)];
+                            func.dfg.insts[i] = InstructionData::Jump {
+                                opcode: Opcode::Jump,
+                                destination,
+                            };
+                            n += 1;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+        if cmp_on {
+            n += fold_cmp_chain(func, &cfg, b);
         }
     }
     if pliron_cfg::env_is("PLIRON_EDGESEL_REL", "1") {
         n += edge_rel(func);
+    }
+    n
+}
+
+/// Canonical `(a, b, cc)` for a scalar integer `icmp`, ordered so `a <= b`
+/// by `Value::as_u32()` (flipping `cc` via `swap_args` when swapped).
+fn canon_cmp(
+    func: &Function,
+    v: Value,
+) -> Option<(Value, Value, cranelift_codegen::ir::condcodes::IntCC)> {
+    use cranelift_codegen::ir::condcodes::CondCode;
+    let v = func.dfg.resolve_aliases(v);
+    let ci = func.dfg.value_def(v).inst()?;
+    let InstructionData::IntCompare {
+        opcode: Opcode::Icmp,
+        cond,
+        args,
+    } = func.dfg.insts[ci]
+    else {
+        return None;
+    };
+    let a = func.dfg.resolve_aliases(args[0]);
+    let b = func.dfg.resolve_aliases(args[1]);
+    let ty = func.dfg.value_type(a);
+    if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+        return None;
+    }
+    if a.as_u32() <= b.as_u32() {
+        Some((a, b, cond))
+    } else {
+        Some((b, a, cond.swap_args()))
+    }
+}
+
+/// Whether `known` (on the same canonicalized `(a, b)` operands) implies
+/// `test` is always `Some(true)` or `Some(false)`.
+fn cc_implies(
+    known: cranelift_codegen::ir::condcodes::IntCC,
+    test: cranelift_codegen::ir::condcodes::IntCC,
+) -> Option<bool> {
+    use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
+    if known == test {
+        return Some(true);
+    }
+    if known == test.complement() {
+        return Some(false);
+    }
+    match known {
+        IntCC::Equal => match test {
+            IntCC::UnsignedLessThanOrEqual
+            | IntCC::UnsignedGreaterThanOrEqual
+            | IntCC::SignedLessThanOrEqual
+            | IntCC::SignedGreaterThanOrEqual => Some(true),
+            IntCC::UnsignedLessThan
+            | IntCC::UnsignedGreaterThan
+            | IntCC::SignedLessThan
+            | IntCC::SignedGreaterThan => Some(false),
+            _ => None,
+        },
+        IntCC::UnsignedLessThan => match test {
+            IntCC::NotEqual | IntCC::UnsignedLessThanOrEqual => Some(true),
+            IntCC::Equal | IntCC::UnsignedGreaterThan | IntCC::UnsignedGreaterThanOrEqual => {
+                Some(false)
+            }
+            _ => None,
+        },
+        IntCC::UnsignedGreaterThan => match test {
+            IntCC::NotEqual | IntCC::UnsignedGreaterThanOrEqual => Some(true),
+            IntCC::Equal | IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual => Some(false),
+            _ => None,
+        },
+        IntCC::SignedLessThan => match test {
+            IntCC::NotEqual | IntCC::SignedLessThanOrEqual => Some(true),
+            IntCC::Equal | IntCC::SignedGreaterThan | IntCC::SignedGreaterThanOrEqual => {
+                Some(false)
+            }
+            _ => None,
+        },
+        IntCC::SignedGreaterThan => match test {
+            IntCC::NotEqual | IntCC::SignedGreaterThanOrEqual => Some(true),
+            IntCC::Equal | IntCC::SignedLessThan | IntCC::SignedLessThanOrEqual => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Walk up to 4 single-predecessor hops from `b`, collecting exact `IntCC`
+/// facts from `brif` edges, and fold any implied `select` or `brif` in `b`
+/// (`PLIRON_EDGESEL_CMP=1`). Catches `toposort`'s `brif (x < n); bounds_check;
+/// select (x < n), x + 1, x`.
+fn fold_cmp_chain(func: &mut Function, cfg: &ControlFlowGraph, b: Block) -> usize {
+    use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
+    let mut facts: Vec<(Value, Value, IntCC)> = Vec::new();
+    let mut cur = b;
+    let mut seen = [b; 5];
+    let mut slen = 1usize;
+    for _ in 0..4 {
+        let mut preds = cfg.pred_iter(cur);
+        let (Some(p), None) = (preds.next(), preds.next()) else {
+            break;
+        };
+        if seen[..slen].contains(&p.block) {
+            break;
+        }
+        if let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[p.inst] {
+            let b0 = blocks[0].block(&func.dfg.value_lists);
+            let b1 = blocks[1].block(&func.dfg.value_lists);
+            if b0 != b1
+                && (b0 == cur || b1 == cur)
+                && let Some((a, c, cc)) = canon_cmp(func, arg)
+            {
+                let eff = if b0 == cur { cc } else { cc.complement() };
+                facts.push((a, c, eff));
+            }
+        }
+        cur = p.block;
+        seen[slen] = cur;
+        slen += 1;
+    }
+    if facts.is_empty() {
+        return 0;
+    }
+    let lookup = |func: &Function, cond_v: Value| -> Option<bool> {
+        let (a, c, test_cc) = canon_cmp(func, cond_v)?;
+        for &(fa, fc, known_cc) in &facts {
+            if fa == a && fc == c {
+                if let Some(tv) = cc_implies(known_cc, test_cc) {
+                    return Some(tv);
+                }
+            }
+        }
+        None
+    };
+    let mut n = 0;
+    let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+    for i in insts {
+        match func.dfg.insts[i] {
+            InstructionData::Ternary {
+                opcode: Opcode::Select | Opcode::SelectSpectreGuard,
+                args,
+            } => {
+                if let Some(tv) = lookup(func, args[0]) {
+                    let arm = args[usize::from(!tv) + 1];
+                    let rs: Vec<Value> = func.dfg.inst_results(i).to_vec();
+                    func.dfg.detach_inst_results(i);
+                    for r in rs {
+                        func.dfg.change_to_alias(r, arm);
+                    }
+                    func.layout.remove_inst(i);
+                    n += 1;
+                }
+            }
+            InstructionData::Brif { arg, blocks, .. } => {
+                if let Some(tv) = lookup(func, arg) {
+                    let destination = blocks[usize::from(!tv)];
+                    func.dfg.insts[i] = InstructionData::Jump {
+                        opcode: Opcode::Jump,
+                        destination,
+                    };
+                    n += 1;
+                }
+            }
+            _ => {}
+        }
     }
     n
 }

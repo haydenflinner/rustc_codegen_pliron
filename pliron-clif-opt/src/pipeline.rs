@@ -5523,6 +5523,10 @@ fn s_localdse(p: &mut Pipe, _an: &mut Analysis) -> usize {
     dse::local_redundant_stores(&mut p.clctx.func)
 }
 
+fn s_widenpair(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    loadfwd::widen_narrow_load_pairs(&mut p.clctx.func)
+}
+
 fn s_cmpmerge(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = cmpmerge::run(&mut p.clctx.func, an);
     p.stats.merged += k;
@@ -7194,6 +7198,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `PLIRON_LOCAL_STORE_DSE=1`.
         step("localdse", "dse", Gate::OptIn("PLIRON_LOCAL_STORE_DSE"), s_localdse)
             .needs(shape::STORE),
+        // Widen `load.i32`/`uload32` followed by `load.i64` at the same address
+        // (same block, or sole-pred `brif` target on an in-bounds stack slot)
+        // into one `load.i64` + `ireduce.i32`. Opt-in: `PLIRON_WIDEN_LOAD_PAIR=1`.
+        step("widenpair", "loadfwd", Gate::OptIn("PLIRON_WIDEN_LOAD_PAIR"), s_widenpair)
+            .needs(shape::LOAD),
         // Guarded byte-compare cascades (unrolled slice equality):
         // a wide-compare fast path on the edge into the first compare
         // block. After ldmerge2 — the same late trees are done.
