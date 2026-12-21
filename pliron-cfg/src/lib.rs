@@ -1715,6 +1715,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // compression -1.7k, the others and the native kernels unchanged; the
     // wasm kernel module is byte-identical (PARITY item 5). `=0` off.
     "PLIRON_PUNROLL_DWLATCH",
+    // 2026-12-21: let `punroll` match `eq` latches of the form
+    // `(p + base) + d == bound` with loop-invariant `base`, recovering
+    // `PLIRON_PUNROLL_COUNTED_WASM=4` after `cparm` drops the stepped
+    // pointer param. Wasm `contains_rng` +13.7% -> +0.6% (geomean 0.920 ->
+    // 0.914, +850 B); smoke/std corpora and heldout 8/8 clean.
+    // `docs/history/2026-12-21-wasm-contains-rng-and-strwork.md`.
+    "PLIRON_PUNROLL_BASEINV",
     // 2026-11-17 (PARITY item 10): `slotconst`, a stack-slot load of bytes
     // that constant stores in the same block just wrote becomes the
     // constant (stdarch's NEON constants built through memory). Exact
