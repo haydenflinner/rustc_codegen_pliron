@@ -113,3 +113,18 @@ Remaining `lz4_flex` gaps (G4-G6 + `count_same_bytes`'s `add x8, x6, x21` and
 pre-increment `cmp x21, x7; b.hs; mov x21, x9` = 9 vs LLVM 7 insns/iter):
 `MAX_DISTANCE` `ccmp` fusion, `backtrack_match` double bounds check, and
 small literal copy.
+
+## 6. Cross-lane check: `regex::dfa::Fsm::exec_byte` reloads (`task_33a364302f47`)
+
+Checked at `0645558d` whether `PLIRON_EH_FREQ=1` (`3b43fd02`) resolved the
+`exec_byte` `sp_ld=32 / sp_st=22` gap noted in
+`docs/history/2026-12-20-ins-wall-paradox-attribution.md`: it did **not**.
+`exec_byte` (`586` insns, `sp_ld=32`, `sp_st=22`), `cached_state` (`440`
+insns), and `follow_epsilons` (`176` insns) are identical under `EH_FREQ=1`
+and `EH_FREQ=0` (12 of the `+22` `sp_ld` gap are 2 extra tail-duplicated
+epilogues, 4 `sp_ld` + 14 byte/half stores are an un-SROA'd 6-byte local at
+`[sp]..[sp+0x14]`, and ~10 vs 4 are real `regalloc2` spills). `EH_FREQ=1`'s
+`pulldown-cmark` (`-0.86M` ins, `1.040x -> 1.017x` wall) and `regex`
+(`-0.09M` ins, `0.982x -> 0.975x` wall) gains come from other functions. Full
+re-verification: Section 8 of
+`docs/history/2026-12-20-ins-wall-paradox-attribution.md`.

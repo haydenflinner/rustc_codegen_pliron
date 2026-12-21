@@ -194,3 +194,49 @@ The initial full 14-input `base` run hit background host load (e.g. `kernels` ro
   - macOS ARM64 (`26e68216-dirty`): `159/161` ok, `corpus:std` `3,632 ok / 443 inconclusive / 0 fail`, `corpus:smoke` `3,802 ok / 353 inconclusive / 0 fail`; only failures were `place_merge` and `slotpromlt`, both passing after the test updates.
   - Linux x64 (`big-vps`, `26e68216-dirty`): `159/161` ok, `corpus:std` `4,798 ok / 629 inconclusive / 0 fail`; exact same 2 failures, both passing after the test updates. `/tmp/flip-gate` removed.
 - **Left queued (not implemented here)**: `regex::dfa::Fsm::exec_byte` 3.3x reloads, `pulldown-cmark` `FirstPass::parse_line::{closure#0}` inlining, and the unreachable `b` emitted before loop-align `nop` observed in `slotprom_lt::walk`.
+
+## 8. Post-`EH_FREQ` / `COST_NOPAD` re-verification at `0645558d` (`task_33a364302f47`)
+
+Re-verified all three queued items against `0645558d` (includes `3b43fd02` `PLIRON_EH_FREQ=1`, `8fba15a1` `PLIRON_IVSCALE=1`, `7a474013` `PLIRON_PLACE_OPT=1`, and `39a0c7b6` `PLIRON_COST_NOPAD` fix; macOS ARM64 release dylib):
+
+### 8.1 `regex::dfa::Fsm::exec_byte` reloads — NOT fixed by `PLIRON_EH_FREQ=1`, now attributed
+
+1. **`ab.py regex llvm pliron eh0:PLIRON_EH_FREQ=0 --rounds 15`**:
+   - `llvm`: `2.841 ms (1.000x)`, `62.87M` ins `(1.000x)`, `16.89M` cyc `(1.000x)`, IPC `3.72`.
+   - `pliron`: **`2.769 ms (0.975x)`**, **`62.41M` ins `(0.993x)`**, **`16.85M` cyc `(0.998x)`**, IPC `3.70`.
+   - `eh0:PLIRON_EH_FREQ=0`: `2.790 ms (0.982x)`, `62.50M` ins `(0.994x)`, `16.92M` cyc `(1.002x)`, IPC `3.69`.
+2. **Cross-lane causal check**: `PLIRON_EH_FREQ=1` (`3b43fd02`, `docs/history/2026-12-21-edgehoist-freq-arm64.md`) did **not** change `exec_byte`, `cached_state`, or `follow_epsilons` at all — all three have identical static counts with `EH_FREQ=1` and `EH_FREQ=0`:
+   - `exec_byte`: `586` insns, `sp_ld=32`, `sp_st=22`, `ld=105`, `st=58`, `b=31`, `nop=3` (LLVM `next_state`: `519` insns, `sp_ld=10`, `sp_st=11`, `ld=100`, `st=36`, `b=19`).
+   - `cached_state`: `440` insns, `sp_ld=40`, `sp_st=17`, `ld=81`, `st=33`, `b=31`.
+   - `follow_epsilons`: `176` insns.
+   `EH_FREQ=1`'s modest `regex` gain (`-0.09M` ins, `-0.07M` cyc) came from other functions.
+3. **Exact breakdown of `exec_byte`'s `sp_ld=32 / sp_st=22` vs LLVM `10 / 11`**:
+   - **12 of the `+22` `sp_ld` gap**: 3 tail-duplicated epilogues (`3 × 6 ldp = 18`) vs LLVM's 1 shared epilogue (`6 ldp`); static only (1 runs per return).
+   - **4 `sp_ld` + 14 `sturb`/`stur`/`sturh` stores**: an un-SROA'd 6-byte local at `[sp]..[sp, #0x14]` copied bytewise into `[sp, #0x10]` and reloaded as `x3`.
+   - **~10 `sp_ld` / ~10 `sp_st` vs LLVM `4 / 4`**: actual `regalloc2` spills (`w3, x13, x19, x20, x22, x24, x25, x26, x27, x28`).
+   `regex` already beats LLVM on wall, instructions, and cycles at `0645558d`.
+
+### 8.2 `pulldown-cmark` `FirstPass::parse_line::{closure#0}` inlining
+
+1. **`ab.py pulldown-cmark llvm pliron eh0:PLIRON_EH_FREQ=0 --rounds 15`**:
+   - `llvm`: `3.811 ms (1.000x)`, `67.76M` ins `(1.000x)`, `21.52M` cyc `(1.000x)`, IPC `3.15`.
+   - `pliron`: **`3.876 ms (1.017x)`**, **`68.30M` ins `(1.008x)`**, **`21.63M` cyc `(1.005x)`**, IPC **`3.16`** (vs `1.044x / 1.021x / 1.033x` at `c981f57d`).
+   - `eh0:PLIRON_EH_FREQ=0`: `3.965 ms (1.040x)`, `69.16M` ins `(1.021x)`, `21.42M` cyc `(0.995x)`, IPC `3.23`.
+   `PLIRON_EH_FREQ=1` alone eliminated **`-0.86M` instructions (`1.021x -> 1.008x`) and `-2.3%` wall (`1.040x -> 1.017x`)** on `pulldown-cmark`.
+2. **`parse_line::{closure#0}` is still out-of-line**:
+   - LLVM `FirstPass::parse_line`: `n=1,154, bl=71` (closure fully inlined).
+   - pliron: `parse_line` (`n=91, bl=2`) and `parse_table_row_inner` (`0x100016300`) both call `parse_line::{closure#0}` (`n=1,716, bl=62`), paying 7 closure-env stores + 40-byte sret reload + 7 env reloads per special byte.
+   - `PLIRON_REMARKS` cause:
+     - `scalar_iterate_special_bytes` -> `parse_line::{closure#0}`: `reject (score) n=3563 calls=103 warm=50/3429 cost=5623 t=720 size=65`
+     - `parse_line` -> `parse_line::{closure#0}`: `reject (score) n=5265 calls=130 warm=56/5072 cost=7865 t=720 size=141 (x2)`
+     - Inside `parse_line::{closure#0}`, it hits `grown=1267 / growth=1280`, blocking `28x append_text`, `9x append`, `5x delim_run_can_open`, `5x delim_run_can_close`, `4x scan_ch_repeat`, `3x allocate_cow`, `1x with_capacity_in`, and `1x drop_glue<String>`.
+3. **Probe results** (10 rounds each):
+   - `PLIRON_INLINE_SINGLE_LIVE=0`: `68.17M` vs `68.03M` (flat; not the blocker).
+   - `PLIRON_INLINE_ONCE=2`: `69.66M` vs `68.50M` (`closure#0` still out-of-line, `n=1,569`).
+   - `PLIRON_INLINE_FREEFRAME=10000`: `69.54M` vs `68.50M` (`closure#0` still out-of-line, `n=1,716`).
+   - `PLIRON_INLINE=6000,PLIRON_INLINE_GROWTH=8000`: **`3.707 vs 3.938 ms (0.942x)`, `63.67M vs 67.52M` ins (`0.943x`, `-4.47M` vs `68.14M` default!), `21.38M vs 21.91M` cyc (`0.976x`)** — even with `closure#0` still out-of-line (`n=4,214`), unblocking its **inner** `growth=1280` cap recovers `-4.47M` instructions (`-6.6%`).
+
+### 8.3 Dead `b 0xc30` before loop-align `nop` in `slotprom_lt::walk`
+
+Root-caused in `vendor/cranelift-codegen/src/machinst/vcode.rs:4026-4035`:
+`pad_starts_jump` (`PLIRON_PADJUMP=2`) checks `padjump > 0 && block != self.entry && new_offset - buffer.cur_offset() >= padjump * sz` without checking whether the preceding block can fall through into `block`. After `0xc24: b 0xc5c`, the 8-byte pad at `0xc28..0xc30` is unreachable, so `pad_starts_jump` emits `b 0xc30; nop` instead of `nop; nop` — exact same 8 bytes, zero runtime cost, only perturbing non-`nop` instruction counts such as `slotpromlt`.
