@@ -152,3 +152,12 @@ for 4.3s of this 4.4s build (97%).` on `<anon>:1:1`, then passed standalone in
 `0.2s` on `70589a7d`): x64 gate failures showing NUL bytes or foreign
 build-log text in `rustc -` stdin are host-side cross-process noise under
 load. Verify standalone before treating them as real regressions.
+
+### Audits must record the measured dylib build hash
+
+Performance and lowering audits must record the exact backend dylib path,
+build timestamp, and content hash (or `harness/backend_path.py` key) next to
+`HEAD`, because a stale `target/release` dylib can report already-fixed bugs.
+Example: `2026-12-20-wasm-parity-audit.md` measured `simd_add_mul` at `4.0x`
+`v128` ops against a Dec 19 20:53 release dylib predating `d6103fdc`
+(`docs/history/2026-12-20-wasm-simd-loadfwd.md`).
