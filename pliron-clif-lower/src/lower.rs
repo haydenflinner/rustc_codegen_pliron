@@ -3034,6 +3034,7 @@ pub fn lower_module(
                 small_fn: false,
                     ltdom: None,
                     dbg_slots: Default::default(),
+                    small_copy_fids: scratch.small_copy_fids,
                 };
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::lower", lowerfn = %n);
@@ -3152,6 +3153,7 @@ pub fn lower_module(
                     scratch, fl, vals, cconst, blocks, frefs, cfrefs, gvs, vars, va_fids, opnds,
                     succs
                 );
+                scratch.small_copy_fids = fl.small_copy_fids;
             }
             if !deferred.is_empty() {
                 referenced.extend(
@@ -3477,6 +3479,21 @@ pub fn lower_module(
 
     if needs_pshufb {
         x86_pshufb_helper(&mut *m, &mut clctx, &mut fbc, cc, cfg);
+    }
+    for (idx, fid) in scratch.small_copy_fids.into_iter().enumerate() {
+        if let Some(fid) = fid {
+            small_copy_helper(
+                &mut *m,
+                fid,
+                idx == 1,
+                &mut clctx,
+                &mut fbc,
+                cc,
+                cfg,
+                st.notrap,
+                true,
+            );
+        }
     }
 
     if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::timing", tracing::Level::INFO)
@@ -3882,6 +3899,150 @@ fn x86_pshufb_helper(
     m.clear_context(clctx);
 }
 
+/// Define `__pliron_small_memcpy` / `__pliron_small_memmove` as a private
+/// per-CGU leaf-fast-path helper (`PLIRON_MEMFAST_OUTLINE`).
+///
+/// Handles `0..=2k` bytes (`k = 16` with SIMD, `8` otherwise) with two
+/// overlapping loads before stores (valid for both `memcpy` and overlapping
+/// `memmove`), using `src_end = src + n` / `dst_end = dst + n` negative
+/// displacements so every tier skips recomputing `n - w` and pointer adds.
+/// Sizes `> 2k` call libc `memcpy`/`memmove` from a cold block.
+#[allow(clippy::too_many_arguments)]
+fn small_copy_helper(
+    m: &mut dyn Module,
+    fid: FuncId,
+    memcpy: bool,
+    clctx: &mut cranelift_codegen::Context,
+    fbc: &mut FunctionBuilderContext,
+    cc: CallConv,
+    tcfg: TargetFrontendConfig,
+    notrap: bool,
+    vec128: bool,
+) {
+    let pt = tcfg.pointer_type();
+    let mut sig = Signature::new(cc);
+    sig.params.push(AbiParam::new(pt));
+    sig.params.push(AbiParam::new(pt));
+    sig.params.push(AbiParam::new(pt));
+    sig.returns.push(AbiParam::new(pt));
+    let t = if crate::pass_enabled("PLIRON_SIMD") && vec128 {
+        clt::I8X16
+    } else {
+        clt::I64
+    };
+    let k = t.bytes() as i64;
+    let f = if notrap {
+        MemFlagsData::new().with_notrap()
+    } else {
+        MemFlagsData::new()
+    };
+    let mut func =
+        ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.index() as u32), sig);
+    {
+        let mut b = FunctionBuilder::new(&mut func, fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let dst = b.block_params(entry)[0];
+        let src = b.block_params(entry)[1];
+        let n = b.block_params(entry)[2];
+
+        let le = b.create_block();
+        let big = b.create_block();
+        b.set_cold_block(big);
+        let gt = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, n, 2 * k);
+        b.ins().brif(gt, big, &[], le, &[]);
+
+        b.switch_to_block(le);
+        let src_end = b.ins().iadd(src, n);
+        let dst_end = b.ins().iadd(dst, n);
+
+        let fast = b.create_block();
+        let below_k = b.create_block();
+        let ge_k = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, k);
+        b.ins().brif(ge_k, fast, &[], below_k, &[]);
+
+        b.switch_to_block(fast);
+        let v0 = b.ins().load(t, f, src, 0);
+        let v1 = b.ins().load(t, f, src_end, -(k as i32));
+        b.ins().store(f, v0, dst, 0);
+        b.ins().store(f, v1, dst_end, -(k as i32));
+        b.ins().return_(&[dst]);
+
+        b.switch_to_block(below_k);
+        let mut widths: Vec<(i64, ir::Type)> = Vec::new();
+        if k == 16 {
+            widths.push((8, clt::I64));
+        }
+        widths.push((4, clt::I32));
+        for (w, wt) in widths {
+            let hit = b.create_block();
+            let miss = b.create_block();
+            let ge = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, w);
+            b.ins().brif(ge, hit, &[], miss, &[]);
+            b.switch_to_block(hit);
+            let v0 = b.ins().load(wt, f, src, 0);
+            let v1 = b.ins().load(wt, f, src_end, -(w as i32));
+            b.ins().store(f, v0, dst, 0);
+            b.ins().store(f, v1, dst_end, -(w as i32));
+            b.ins().return_(&[dst]);
+            b.switch_to_block(miss);
+        }
+
+        let some = b.create_block();
+        let zero = b.create_block();
+        b.ins().brif(n, some, &[], zero, &[]);
+
+        b.switch_to_block(some);
+        let half = b.ins().ushr_imm_u(n, 1);
+        let sm = b.ins().iadd(src, half);
+        let dm = b.ins().iadd(dst, half);
+        let b0 = b.ins().load(clt::I8, f, src, 0);
+        let b1 = b.ins().load(clt::I8, f, sm, 0);
+        let b2 = b.ins().load(clt::I8, f, src_end, -1);
+        b.ins().store(f, b0, dst, 0);
+        b.ins().store(f, b1, dm, 0);
+        b.ins().store(f, b2, dst_end, -1);
+        b.ins().return_(&[dst]);
+
+        b.switch_to_block(zero);
+        b.ins().return_(&[dst]);
+
+        b.switch_to_block(big);
+        let mut msig = Signature::new(tcfg.default_call_conv);
+        msig.params.push(AbiParam::new(pt));
+        msig.params.push(AbiParam::new(pt));
+        msig.params.push(AbiParam::new(pt));
+        msig.returns.push(AbiParam::new(pt));
+        let msig_ref = b.import_signature(msig);
+        let mf = b.import_function(ir::ExtFuncData {
+            name: ir::ExternalName::LibCall(if memcpy {
+                ir::LibCall::Memcpy
+            } else {
+                ir::LibCall::Memmove
+            }),
+            signature: msig_ref,
+            colocated: false,
+            patchable: false,
+        });
+        let ci = b.ins().call(mf, &[dst, src, n]);
+        let rv = b.inst_results(ci)[0];
+        b.ins().return_(&[rv]);
+
+        b.seal_all_blocks();
+        b.finalize(tcfg);
+    }
+    clctx.func = func;
+    let nm = if memcpy {
+        "__pliron_small_memcpy"
+    } else {
+        "__pliron_small_memmove"
+    };
+    m.define_function(fid, clctx)
+        .unwrap_or_else(|e| panic!("define {nm}: {e}"));
+    m.clear_context(clctx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3961,6 +4122,39 @@ mod tests {
             .symbol_id(b"__cranelift_x86_pshufb")
             .expect("__cranelift_x86_pshufb symbol");
         assert!(!product.object.symbol(sym).is_undefined());
+    }
+
+    #[test]
+    fn small_copy_helper_emits_valid_local_def() {
+        let mut fb = settings::builder();
+        fb.set("is_pic", "true").unwrap();
+        fb.set("enable_verifier", "true").unwrap();
+        let flags = settings::Flags::new(fb);
+        let isa = cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
+            .unwrap()
+            .finish(flags)
+            .unwrap();
+        let b = ObjectBuilder::new(isa.clone(), "t".to_string(), default_libcall_names()).unwrap();
+        let mut m = ObjectModule::new(b);
+        let cc = isa.default_call_conv();
+        let cfg = m.target_config();
+        let pt = cfg.pointer_type();
+        let mut clctx = m.make_context();
+        let mut fbc = FunctionBuilderContext::new();
+        for (memcpy, name) in [(true, "__pliron_small_memcpy"), (false, "__pliron_small_memmove")] {
+            let mut sig = Signature::new(cc);
+            sig.params.push(AbiParam::new(pt));
+            sig.params.push(AbiParam::new(pt));
+            sig.params.push(AbiParam::new(pt));
+            sig.returns.push(AbiParam::new(pt));
+            let fid = m.declare_function(name, Linkage::Local, &sig).unwrap();
+            small_copy_helper(&mut m, fid, memcpy, &mut clctx, &mut fbc, cc, cfg, true, true);
+        }
+        let product = m.finish();
+        for name in [b"__pliron_small_memcpy".as_slice(), b"__pliron_small_memmove".as_slice()] {
+            let sym = product.object.symbol_id(name).expect("helper symbol");
+            assert!(!product.object.symbol(sym).is_undefined());
+        }
     }
 
     #[test]
@@ -4273,6 +4467,7 @@ pub fn lower_clif_wasm(
                 small_fn: false,
                 ltdom: None,
                 dbg_slots: Default::default(),
+                small_copy_fids: [None; 2],
             };
             fl.lower(f.op);
             let lifetimes = fl
@@ -5127,6 +5322,8 @@ struct FnLower<'a, 'b> {
     ltdom: Option<pliron_ir_opt::domcheck::Dom>,
     /// `-g`: see `FnJob::dbg_slots`.
     dbg_slots: pliron_clif_opt::dbglabel::DbgSlots,
+    /// Per-CGU `FuncId`s for `__pliron_small_{memmove,memcpy}` (`[0]`/`[1]`).
+    small_copy_fids: [Option<FuncId>; 2],
 }
 
 /// Tables `FnLower` rebuilds per function that are *not* extracted into
@@ -5146,6 +5343,7 @@ struct FlScratch {
     va_fids: FxHashMap<String, FuncId>,
     opnds: Vec<Value>,
     succs: Vec<Ptr<BasicBlock>>,
+    small_copy_fids: [Option<FuncId>; 2],
 }
 
 impl<'a, 'b> FnLower<'a, 'b> {
@@ -10553,7 +10751,138 @@ impl<'a, 'b> FnLower<'a, 'b> {
         done
     }
 
+    fn call_small_copy_helper(
+        &mut self,
+        memcpy: bool,
+        dst: ir::Value,
+        src: ir::Value,
+        n: ir::Value,
+    ) {
+        let idx = usize::from(memcpy);
+        let fid = match self.small_copy_fids[idx] {
+            Some(id) => id,
+            None => {
+                let pt = self.tcfg.pointer_type();
+                let mut sig = Signature::new(self.cc);
+                sig.params.push(AbiParam::new(pt));
+                sig.params.push(AbiParam::new(pt));
+                sig.params.push(AbiParam::new(pt));
+                sig.returns.push(AbiParam::new(pt));
+                let nm = if memcpy {
+                    "__pliron_small_memcpy"
+                } else {
+                    "__pliron_small_memmove"
+                };
+                let id = self.m.declare_function(nm, Linkage::Local, &sig).unwrap();
+                self.small_copy_fids[idx] = Some(id);
+                id
+            }
+        };
+        let fr = self.call_fref(fid);
+        let inst = self.b.ins().call(fr, &[dst, src, n]);
+        self.nocap.insert((inst, 0), u64::MAX);
+        self.nocap.insert((inst, 1), u64::MAX);
+    }
+
+    /// Compact `small=true` inline expansion (`PLIRON_MEMFAST_COMPACT`):
+    /// - Tests `n < k` first so `[0, k)` drops one compare/sub vs `m = n - k`
+    ///   (faster on string-heavy crates like `syn`, `serde_json`, `toml`, and
+    ///   `lz4_roundtrip`).
+    /// - Uses `src_end = src + n` / `dst_end = dst + n` with negative
+    ///   displacements (`-k`, `-8`, `-4`, `-1`) so Cranelift emits post-index
+    ///   (ARM64) or SIB (x86-64) addressing with zero per-tier `n - w` subs.
+    fn small_copy_or_call_compact(
+        &mut self,
+        memcpy: bool,
+        dst: ir::Value,
+        src: ir::Value,
+        n: ir::Value,
+    ) {
+        let t = if crate::pass_enabled("PLIRON_SIMD") && self.vec128 {
+            clt::I8X16
+        } else {
+            clt::I64
+        };
+        let k = t.bytes() as i64;
+        let f = if self.st.notrap {
+            MemFlagsData::new().with_notrap()
+        } else {
+            MemFlagsData::new()
+        };
+        let (below_k, ge_k, fast, slow, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let lt = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, n, k);
+        self.b.ins().brif(lt, below_k, &[], ge_k, &[]);
+
+        // `n >= k`: `[k, 2k]` inline, `> 2k` libc.
+        self.b.switch_to_block(ge_k);
+        let gt = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, n, 2 * k);
+        self.b.ins().brif(gt, slow, &[], fast, &[]);
+
+        self.b.switch_to_block(fast);
+        let se_f = self.b.ins().iadd(src, n);
+        let de_f = self.b.ins().iadd(dst, n);
+        let v0 = self.b.ins().load(t, f, src, 0);
+        let v1 = self.b.ins().load(t, f, se_f, -(k as i32));
+        self.b.ins().store(f, v0, dst, 0);
+        self.b.ins().store(f, v1, de_f, -(k as i32));
+        self.b.ins().jump(done, &[]);
+
+        // `n < k`: compute end pointers once for the `[8, 15]`, `[4, 7]`, `[1, 3]` tiers.
+        self.b.switch_to_block(below_k);
+        let src_end = self.b.ins().iadd(src, n);
+        let dst_end = self.b.ins().iadd(dst, n);
+        let mut widths: Vec<(i64, ir::Type)> = Vec::new();
+        if k == 16 {
+            widths.push((8, clt::I64));
+        }
+        widths.push((4, clt::I32));
+        for (w, wt) in widths {
+            let (hit, miss) = (self.b.create_block(), self.b.create_block());
+            let ge = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, w);
+            self.b.ins().brif(ge, hit, &[], miss, &[]);
+            self.b.switch_to_block(hit);
+            let v0 = self.b.ins().load(wt, f, src, 0);
+            let v1 = self.b.ins().load(wt, f, src_end, -(w as i32));
+            self.b.ins().store(f, v0, dst, 0);
+            self.b.ins().store(f, v1, dst_end, -(w as i32));
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(miss);
+        }
+        let some = self.b.create_block();
+        self.b.ins().brif(n, some, &[], done, &[]);
+        self.b.switch_to_block(some);
+        let half = self.b.ins().ushr_imm_u(n, 1);
+        let (sm, dm) = (self.b.ins().iadd(src, half), self.b.ins().iadd(dst, half));
+        let b0 = self.b.ins().load(clt::I8, f, src, 0);
+        let b1 = self.b.ins().load(clt::I8, f, sm, 0);
+        let b2 = self.b.ins().load(clt::I8, f, src_end, -1);
+        self.b.ins().store(f, b0, dst, 0);
+        self.b.ins().store(f, b1, dm, 0);
+        self.b.ins().store(f, b2, dst_end, -1);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(slow);
+        let inst = self.call_memcpymove(memcpy, dst, src, n);
+        self.nocap.insert((inst, 0), u64::MAX);
+        self.nocap.insert((inst, 1), u64::MAX);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
     fn small_copy_or_call(&mut self, memcpy: bool, dst: ir::Value, src: ir::Value, n: ir::Value, small: bool) {
+        if small
+            && crate::env_is("PLIRON_MEMFAST_COMPACT", "1")
+            && !crate::env_is("PLIRON_MEMFAST_MED", "1")
+        {
+            self.small_copy_or_call_compact(memcpy, dst, src, n);
+            return;
+        }
         // `vec128`: without simd128 a wasm module may not carry the vector
         // memory ops the wide chunk emits (see the field's comment).
         let t = if crate::pass_enabled("PLIRON_SIMD") && self.vec128 {
@@ -11274,7 +11603,33 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
                         _ => false,
                     };
-                    self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small);
+                    let in_cycle = op
+                        .deref(self.ctx)
+                        .get_parent_block()
+                        .is_some_and(|b| self.cycles.contains(&b));
+                    // `PLIRON_MEMFAST_OUTLINE` (default-off): outline the
+                    // runtime-size copy diamond to a shared per-CGU
+                    // `__pliron_small_{memcpy,memmove}` helper.
+                    //   =1: `small` non-cycle sites only (`small_fn`)
+                    //   =2: all `small` sites (including loops)
+                    //   =3: all runtime-size sites (including `small=false`)
+                    //   =4: all non-cycle runtime-size sites (loops stay inline)
+                    let outline = if !self.wasm {
+                        match crate::env_get("PLIRON_MEMFAST_OUTLINE") {
+                            Some("1") => small && !in_cycle,
+                            Some("2") => small,
+                            Some("3") => true,
+                            Some("4") => !in_cycle,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if outline {
+                        self.call_small_copy_helper(name == "llvm.memcpy", a[0], a[1], a[2]);
+                    } else {
+                        self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small);
+                    }
                     if let Some(done) = memop_done {
                         self.b.ins().jump(done, &[]);
                         self.b.switch_to_block(done);
