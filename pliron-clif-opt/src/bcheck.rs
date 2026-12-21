@@ -1739,7 +1739,9 @@ fn run_loop(
         if body.contains(&dests[1 - cs].block(&func.dfg.value_lists)) {
             return None;
         }
-        if use_scev && func.layout.is_cold(dests[1 - cs].block(&func.dfg.value_lists)) {
+        if (use_scev || pliron_cfg::env_is("PLIRON_BCHECK_COLDEXIT", "1"))
+            && func.layout.is_cold(dests[1 - cs].block(&func.dfg.value_lists))
+        {
             return None;
         }
         let InstructionData::Brif { arg: c, .. } = func.dfg.insts[i] else {
@@ -2097,6 +2099,18 @@ fn run_loop(
     }
     if checks.is_empty() {
         bail!("no foldable checks");
+    }
+    // Profitability guard for `PLIRON_BCHECK_SCEV`: in `appbench-w11`, all 9
+    // `miniz_oxide` loops that caused `flate2_deflate` `+4.65M` (`+0.347%`,
+    // `rsp` spills 30 -> 79) had `checks.len() == 1` and `total_checks == 0`
+    // (no cold panic/trap bounds check). Requiring at least one cold bounds
+    // check removes 100% of that regression while keeping `tiny_skia_2d`'s
+    // `-2.25M` win.
+    if scev_trip_inst.is_some()
+        && total_checks == 0
+        && !pliron_cfg::env_is("PLIRON_BCHECK_SCEV_NONCOLD", "1")
+    {
+        bail!("scev loop has no cold bounds checks");
     }
     // A single foldable check that leaves other checks behind isn't always
     // worth a loop clone: the fast copy still pays a cold branch per

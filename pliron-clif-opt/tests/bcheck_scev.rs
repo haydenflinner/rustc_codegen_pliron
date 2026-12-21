@@ -20,7 +20,7 @@ fn tcfg() -> TargetFrontendConfig {
 /// an in-loop bounds check `i < len -> trap`, and a plain `jump` latch.
 /// Standard `bcheck` bails with `no counting iv`; `PLIRON_BCHECK_SCEV=1`
 /// versions the loop and folds the check in the clone.
-fn build_mid_exit_loop(undominated_latch: bool) -> Function {
+fn build_mid_exit_loop(undominated_latch: bool, cold_trap: bool) -> Function {
     let mut sig = Signature::new(CallConv::SystemV);
     sig.params.push(AbiParam::new(I64)); // n
     sig.params.push(AbiParam::new(I64)); // len
@@ -83,7 +83,9 @@ fn build_mid_exit_loop(undominated_latch: bool) -> Function {
 
     b.switch_to_block(trap);
     b.ins().trap(TrapCode::user(1).unwrap());
-    b.func.layout.set_cold(trap);
+    if cold_trap {
+        b.func.layout.set_cold(trap);
+    }
 
     b.seal_all_blocks();
     b.finalize(tcfg());
@@ -92,12 +94,12 @@ fn build_mid_exit_loop(undominated_latch: bool) -> Function {
 
 #[test]
 fn bcheck_scev_handles_mid_block_exit() {
-    let mut f_off = build_mid_exit_loop(false);
+    let mut f_off = build_mid_exit_loop(false, true);
     let mut an_off = pliron_clif_opt::pipeline::Analysis::default();
     let k_off = pliron_clif_opt::bcheck::run_with_scev(&mut f_off, &mut an_off, "mid", false, false);
     assert_eq!(k_off, 0, "baseline bcheck should not version mid-block exit");
 
-    let mut f_on = build_mid_exit_loop(false);
+    let mut f_on = build_mid_exit_loop(false, true);
     let mut an_on = pliron_clif_opt::pipeline::Analysis::default();
     let k_on = pliron_clif_opt::bcheck::run_with_scev(&mut f_on, &mut an_on, "mid", false, true);
     assert_eq!(k_on, 1, "PLIRON_BCHECK_SCEV should version mid-block exit:\n{f_on}");
@@ -106,8 +108,16 @@ fn bcheck_scev_handles_mid_block_exit() {
 
 #[test]
 fn bcheck_scev_rejects_undominated_latch() {
-    let mut f = build_mid_exit_loop(true);
+    let mut f = build_mid_exit_loop(true, true);
     let mut an = pliron_clif_opt::pipeline::Analysis::default();
     let k = pliron_clif_opt::bcheck::run_with_scev(&mut f, &mut an, "undom", false, true);
     assert_eq!(k, 0);
+}
+
+#[test]
+fn bcheck_scev_rejects_non_cold_only_check() {
+    let mut f = build_mid_exit_loop(false, false);
+    let mut an = pliron_clif_opt::pipeline::Analysis::default();
+    let k = pliron_clif_opt::bcheck::run_with_scev(&mut f, &mut an, "noncold", false, true);
+    assert_eq!(k, 0, "scev must not version loop with total_checks == 0:\n{f}");
 }
