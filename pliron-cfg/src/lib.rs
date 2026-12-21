@@ -471,6 +471,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // +0.16% cyc) and sortw (-0.007% insns, +0.03% cyc) flat within noise.
     // Off switch: `PLIRON_MEMFAST_NOCOLD=0`.
     "PLIRON_MEMFAST_NOCOLD",
+    // 2026-12-20: `PLIRON_MEMFAST_COMPACT`: compact `small=true` inline
+    // `small_copy_or_call` expansion (`n < k` before `n > 2k`, shared
+    // `src_end`/`dst_end` negative displacements). `ctime-v3` 14-crate exact
+    // text bytes -6,552 B (1.1896 -> 1.1874, zero crates grew); macOS
+    // `appbench-ext` 5/5 flat-or-faster (lz4 1.146 -> 1.143x ins); Linux
+    // x86-64 `appbench` 8/8 .text -1,876 B and 6/8 faster (geomean -0.103%
+    // ins; syn -0.345%, serde_json -0.338%, regex_search +0.393%).
+    // Off switch: `PLIRON_MEMFAST_COMPACT=0`.
+    "PLIRON_MEMFAST_COMPACT",
     // 2026-12-18: `PLIRON_NOCAP_FAST`: replace the `Capture` and depth-0
     // `CapNode::wf` `ascent!` Datalog tables with a flat CSR `u64` bitmask
     // worklist solver (`nocapture::solve_mask_fixpoint`, exact match).
