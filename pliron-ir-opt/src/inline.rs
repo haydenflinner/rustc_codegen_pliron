@@ -3763,7 +3763,7 @@ pub fn run(
                     // warm-only call weights and re-anchored threshold).
                     let mut grow = sn;
                     let mut eff_sn = sn;
-                    let mut eff_t = t;
+                    let eff_t = t;
                     let mut twopass_active = false;
                     let mut twopass_hit = false;
                     if twopass_cap > 0
@@ -3858,7 +3858,10 @@ pub fn run(
                             cost = rc;
                             t = rt;
                             eff_sn = lc.n;
-                            eff_t = rt;
+                            // Keep `eff_t` at the unscaled `t` budget for `fanin`:
+                            // scaling it down to `rt` (0.53x at T=170) falsely
+                            // rejected pure-SIMD leaves like `tiny_skia`'s
+                            // `u16x16::{add,mul}` (133->114, 149->130; +25% ins).
                             grow = lc.n;
                         } else if rc <= rt {
                             twopass_active = true;
@@ -3866,7 +3869,6 @@ pub fn run(
                             lean_n = lc.n;
                             t = cost;
                             eff_sn = lc.n;
-                            eff_t = rt;
                             grow = lc.n;
                         }
                     }
