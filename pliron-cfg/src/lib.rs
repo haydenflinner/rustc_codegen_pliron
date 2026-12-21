@@ -38,6 +38,21 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_IVSCALE`: scale a unit-step loop counter `i` directly
+    // to `i << k` (`k in 1..=3`) when every non-compare use is `ishl i, k` and
+    // every latch edge proves `i <_u lim` with `lim <=_u u_max >> k` (including
+    // single-predecessor block params such as `umin(ushr(_, 3), ushr(_, 3))`).
+    // Unblocked by defaulting `PLIRON_EH_FREQ=1` on ARM64 (`0082d849`).
+    // Eliminates `lsl x19, x10, #3` (`88/746` samples) in `lz4_flex`'s
+    // `count_same_bytes`. `appbench-ext` 5/5: `lz4_roundtrip` `1.016x / 1.180x /
+    // 1.018x` -> `0.996x / 1.178x / 0.995x` (wall / ins / cyc, inverting LLVM
+    // on wall and cycles), geomean `1.027x / 1.089x / 1.030x`. `heldout` 8/8:
+    // 7/8 exact disasm `SAME`; `rust-compression` (`brotli::enc`) 6 fns
+    // (`FindAllMatchesH10` `591 -> 589`), `56.22 -> 56.26M` ins, `15.99 ->
+    // 15.91M` (`0.995x`) cyc in 10r. `big-vps` `std` corpus
+    // (`PLIRON_VERIFY=full`): 5,427 fns, `4,798 ok, 0 bad, 0 panic`.
+    // Off switch: `PLIRON_IVSCALE=0`.
+    "PLIRON_IVSCALE",
     // 2026-12-20: `PLIRON_PLACE_OPT`: local search on the finished machine-block
     // placement order (`vendor/cranelift-codegen/src/machinst/placement.rs`,
     // `MAX_OPT = 320`, up to 3 passes): moves a block's hottest successor

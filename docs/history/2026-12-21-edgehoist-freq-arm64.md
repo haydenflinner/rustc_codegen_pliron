@@ -75,3 +75,41 @@ to **`1.031x` wall / `1.180x` ins / `1.033x` cyc** (vs `1.048x / 1.268x /
 `PLIRON_EH_FREQ=1` beats `=3` on `pulldown-cmark`, `regex`,
 `rust-compression`, `rust-html-rewriter`, `rust-json`, `rust-protobuf`, and
 `lz4_roundtrip`, and matches x86-64's existing default.
+
+## 4. Pattern ledger: target-asymmetric knob defaults
+
+This bug was not in any algorithm — it lived in a config table
+(`pliron_mode("PLIRON_EH_FREQ", crate::pliron_x64_target() as u8)`), leaving
+x86-64 at `1` and ARM64 silently at `0`. Same bug genus as `EDGEMERGE`'s
+merge-key soundness omission (`be3445d4`): state that should be uniform
+silently varying.
+
+**Next-week audit list item:** audit all target-conditional knob defaults for
+asymmetry. Initial hits in `vendor/cranelift-codegen/src/`:
+- `context.rs:494` — `PLIRON_X64_ADDRPARAM` defaults to `crate::pliron_x64_target() as u8`
+- `isa/x64/abi.rs:1595` — `crate::pliron_x64_target() && !PLIRON_TARGET_WINDOWS`
+- (fixed here) `machinst/vcode.rs:4489` — `PLIRON_EH_FREQ` defaulted to `crate::pliron_x64_target() as u8`
+
+## 5. `PLIRON_IVSCALE=1` re-evaluation (post-`0082d849`)
+
+With `PLIRON_EH_FREQ=1` on ARM64, `PLIRON_IVSCALE=1` cleanly eliminates
+`lsl x19, x10, #3` from `lz4_flex::count_same_bytes` with zero loop spills
+(superseding `step_ptr_backedge`, which only existed to let `exit_sink` sink
+that same shift and fought `ivrefold`):
+
+- **`appbench-ext` 5/5:** `lz4_roundtrip` **`1.016x / 1.180x / 1.018x` ->
+  `0.996x / 1.178x / 0.995x`** (beats LLVM on both wall clock and cycles!);
+  geomean `1.024x / 1.089x / 1.031x` -> `1.027x / 1.089x / 1.030x`. Only
+  `HashTable4K` (`478 -> 478` insns) and `HashTable4KU16` (`496 -> 494` insns)
+  changed.
+- **`heldout` 8/8:** `7/8` exact disasm `SAME`; `rust-compression`
+  (`brotli::enc`) changed `6` functions (`FindAllMatchesH10` `591 -> 589`
+  insns), `56.22 -> 56.26M` ins, **`15.99 -> 15.91M` (`0.995x`) cyc** in 10r.
+- **`big-vps` `std` corpus (`PLIRON_VERIFY=full`):** `5,427 fns in 23.45s` —
+  **`4,798 ok, 629 inconclusive, 0 bad, 0 panic`**.
+
+Flipped `PLIRON_IVSCALE` into `DEFAULT_ON` in `pliron-cfg/src/lib.rs`.
+Remaining `lz4_flex` gaps (G4-G6 + `count_same_bytes`'s `add x8, x6, x21` and
+pre-increment `cmp x21, x7; b.hs; mov x21, x9` = 9 vs LLVM 7 insns/iter):
+`MAX_DISTANCE` `ccmp` fusion, `backtrack_match` double bounds check, and
+small literal copy.
