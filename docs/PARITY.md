@@ -42,7 +42,70 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-12-20**, `aarch64-apple-darwin`,
+**Last measured 2026-12-21** (noon freeze, end of the overnight
+structural operation), `aarch64-apple-darwin`, `nightly-2026-12-19`,
+backend **`b475b154`/`3c69a74e`** (~55 gated commits since the `1fab892e`
+card: inliner cost-model structural reform, chunked sub-CGU partitioning,
+twelve byte-identical compile-cost rounds, the size/wasm closure stacks;
+full logs: [`history/2026-12-21-final-ctime-v3-b475b154.md`](history/2026-12-21-final-ctime-v3-b475b154.md),
+[`history/2026-12-21-morning-runtime-verification.md`](history/2026-12-21-morning-runtime-verification.md),
+[`history/2026-12-21-chunked-partitioning-rollout.md`](history/2026-12-21-chunked-partitioning-rollout.md);
+`COR` carried, `big-vps` rows carried from `b81bc946`).
+
+**Overall 104** (was `101` at `1fab892e`, `100` at `70405d6b`). Every
+measured axis improved; `SPD` and `CMP` are now both decisively better
+than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
+`ctime-v3` machine code now **smaller than LLVM outright** (`0.9924x`).
+
+| SPD | CMP | MEM | SIZ | STK | COR |
+|---|---|---|---|---|---|
+| **111** | **108** | **94** | **91** | **102** | *100 (carried)* |
+
+| category | weight | pliron/LLVM | rating | from |
+|---|---|---|---|---|
+| SPD runtime speed | 30 | 0.860 | 111 | native **0.811** (19 kernels; `varint_postcard 0.595`, `iterw 0.608`, `contains_rng 0.779`, `nbody 0.802`, `chars_ascii 0.095`) · wasm **0.912** (16 kernels; `matmul 0.476`, `tokenize 0.689`, `iterw 0.772`) |
+| CMP compile time | 15 | 0.898 | 108 | 14 inputs, `ctime-v3` (`v2 0.891`, `v1 0.810`; `miniz-oxide 0.63x`, `regex-wasm 0.68x`, `kernels-wasm 0.68x`, `regex-syntax 0.77x`, **`syn 0.85x`**, `num-bigint 0.89x`, `aho-corasick 0.92x`, `unicode-norm 0.92x`, `gimli 0.94x` — **9/14 inputs faster than LLVM**; `regex-automata 1.33x` the remaining outlier) |
+| MEM compile memory | 10 | 1.087 | 94 | peak RSS, 14 inputs (`v2 1.103`, `v1 1.083`; down from `1.104` — and the giant-`cgu-1` dsa crates, the axis's worst case, now measure **`0.930x` stock** under default-on `PLIRON_CHUNK`, see below) |
+| SIZ code size | 10 | 1.135 | 91 | machine code, 14 inputs + wasm module `1.12` (`v2 1.073`, `v1 1.039`; **total `ctime-v3` bytes `0.9924x` LLVM — smaller outright**; `syn 0.74x`, `gimli 0.87x` hold; per-crate worst now `serde-json 1.39x` down from `1.49x`, `miniz-oxide 1.30x` down from `1.50x`, `num-bigint 1.15x` down from `1.41x`) |
+| STK stack frames | 15 | 0.969 | 102 | `regex-syntax`, 348 shared fns — beats LLVM |
+| COR correctness | 20 | *1.000* | *100* | *carried; at freeze `b475b154`: macOS gate **162/162**, `big-vps` x64 gate **161/161**, corpus `~9,600` fns `0` bad / `0` panic both platforms, `34/34` tier-1+2 crates `0` pliron-only failures* |
+
+- **macOS `bench/appbench-ext` (`2d8e925e` verification stack, 5 interleaved rounds, 5/5 OK)**:
+  geomean **`wall 1.030x · ins 1.076x · cyc 1.027x`** (vs `1fab892e` `1.048x / 1.112x / 1.042x`):
+  `lz4_roundtrip` **`0.998x` wall / `0.996x` cyc** / `1.127x` ins (down from `1.252x` ins),
+  `petgraph_alloc` `1.126x` ins (down from `1.190x`), `fft_f64` `1.060x` ins (down from `1.063x`),
+  `bigint_modpow` sub-parity. lz4 disassembly confirms **zero remaining hot-loop spill
+  cascade** — fast path spill-free, `compress` statically smaller than LLVM.
+- **macOS `bench/heldout` 8/8 (`2d8e925e`, 5 rounds + 4-phase placement control)**:
+  geomean **`wall 0.999x · ins 1.002x · cyc 0.993x`** (single-layout `0.996/1.000/1.006x`;
+  vs `1fab892e` `1.036/1.007/1.030x`) — **wall and cycles now at-or-below LLVM**,
+  total `__text` **`3,717,248 B` (`1.109x`, `-108,736 B` vs the previous card)**.
+- **wasm kernels (`70e9a5f1`+`b475b154`)**: 16-kernel geomean **`0.914x`** single-layout
+  (`0.937x` `--perturb=4`) — `contains_rng` closed `+13.7% -> +0.6%`
+  (`PLIRON_PUNROLL_BASEINV`), `strwork` improved to `+6.5%` (`PLIRON_INLINE_WASM_LEAF`;
+  `dsa-bench` `literate-wasm` matched LLVM on all 19 workloads), `chars_ascii`
+  inversion permanent (`+59.2%` -> `-0.6%` on the `PHICMP` stack).
+  Linked `wasmbench.wasm` `110,057 B` vs LLVM `98,561 B` (`1.117x` total, down from
+  `112,482 B` at the audit; `s10` code `1.126x`).
+- **`dsa` large-workspace memory (`ae6f1aef`+retune, `big-vps` x86-64, default config,
+  no env vars — `history/2026-12-21-chunked-partitioning-rollout.md`)**:
+  `PLIRON_CHUNK` default-on. **`literate-eval-gen` `2,015.2 MB` = `0.930x` stock LLVM
+  (`-48.3%` vs pre-chunk base, `-151.5 MB` BELOW stock)**, `literate-seal` `1.280x`
+  (`-42.4%` vs base, `81/81` tests), `literate-mls` `1.256x` (`-41.5%`, `5/5` tests),
+  `literate-page` auto-chunked cleanly. Compile wall improves with chunking
+  (`seal` `0.71x` of baseline). `34/34` tier-1+2 crates pass with `0` pliron-only
+  failures at `cgu-1` with chunking forced.
+- **Compile time (`b475b154` freeze, `ctime-v3` med/5 interleaved, `STEPCACHE=0`,
+  loadavg 22-28 — pessimistic)**:
+  **CMP `1.017x` med / `1.014x` min** (vs `1.108x` at the morning baseline, `-8.5%`
+  from the twelve byte-identical compile-cost rounds); `v2` `1.006x`, `v1` `0.936x`;
+  `regex-automata` additionally benefits `-15%` wall from chunking parallelism.
+  **SIZ total `4,240,199 B` vs LLVM `4,272,846 B` = `0.9924x` — pliron smaller outright**;
+  `ctime-v3` per-crate geomean `1.136x`, all 14 crates under `1.40x`.
+- **Correctness at freeze**: `gate.py` **162/162** (unit, waffle, wasm smoke, debuginfo,
+  fuzzreg, rafuzz, corpus smoke+std `~8,000` fns, `0` mismatch / `0` panic).
+
+Prior card: **measured 2026-12-20**, `aarch64-apple-darwin`,
 `nightly-2026-12-19`, backend **`1fab892e`** (`ctime-v3` 14 inputs, release
 dylib, interleaved med/3, plus fresh `bench/appbench-ext` 5 rounds and
 `bench/heldout` 8/8 `ab.py` + `__text`; `SPD`, `STK`, `COR`, wasm module `1.14`,
