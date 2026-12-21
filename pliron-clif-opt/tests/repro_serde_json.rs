@@ -29,6 +29,15 @@ fn is_str_xzr_sp(w: u32) -> bool {
     (w & 0xffc0_03ff) == 0xf900_03ff
 }
 
+fn branch_target(i: usize, w: u32, len: usize) -> Option<usize> {
+    if (w & 0xfc00_0000) != 0x1400_0000 {
+        return None;
+    }
+    let off = (((w & 0x03ff_ffff) as i32) << 6) >> 6;
+    let tgt = i as isize + off as isize;
+    (tgt >= 0 && (tgt as usize) < len).then_some(tgt as usize)
+}
+
 #[test]
 fn serde_json_dead_slot_remat_reload_not_dropped() {
     let mut b = settings::builder();
@@ -51,14 +60,19 @@ fn serde_json_dead_slot_remat_reload_not_dropped() {
 
     let mut checked = false;
     for i in 0..words.len() {
-        if words[i] == MOV_X8_X0 {
+        // Under `PLIRON_PLACE_OPT=0`, `block21` falls straight through into
+        // `block40` (`mov x8, x0`); under `PLIRON_PLACE_OPT=1` (default since
+        // 2026-12-20), `block21` ends with `b block40`.
+        let enters_block40 = words[i] == MOV_X8_X0
+            || branch_target(i, words[i], words.len()).is_some_and(|t| words[t] == MOV_X8_X0);
+        if enters_block40 {
             let start = i.saturating_sub(6);
             let win = &words[start..i];
             if let Some(rel_xzr) = win.iter().rposition(|&w| is_str_xzr_sp(w)) {
                 checked = true;
                 assert!(
                     win[rel_xzr + 1..].contains(&MOV_X0_SP),
-                    "missing `mov x0, sp` between `str xzr, [sp, #...]` and `mov x8, x0` at {:#x}: {:08x?}",
+                    "missing `mov x0, sp` between `str xzr, [sp, #...]` and `block40` entry at {:#x}: {:08x?}",
                     i * 4,
                     win
                 );
@@ -67,6 +81,6 @@ fn serde_json_dead_slot_remat_reload_not_dropped() {
     }
     assert!(
         checked,
-        "expected `str xzr, [sp, #...]; ...; mov x8, x0` (block21 -> block40) in repro"
+        "expected `str xzr, [sp, #...]; ...; (mov x8, x0 | b block40)` (block21 -> block40) in repro"
     );
 }
