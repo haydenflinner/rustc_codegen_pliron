@@ -1875,6 +1875,16 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // kernel inside its range. `PLIRON_PUNROLL_COUNTED_WASM=0` off.
     ("PLIRON_PUNROLL_COUNTED_WASM", "4"),
     ("PLIRON_PUNROLL_COUNTED_WASM_FNMAX", "800"),
+    // 2026-12-20: cap successful unroll/jam/peel transforms per function at 2
+    // (down from 8). Evaluated across all suites (docs/history/2026-12-20-jt-
+    // punroll-dwl-deadparams.md): ctime-v3 -4,686 B (SIZ 1.1879 -> 1.1829, 0
+    // crates grew); heldout 8/8 -12,416 B (rust-compression -10,432 B, wall
+    // 0.9905x, cyc 0.9945x, ins 1.0011x); wasm --perturb=8 111,239 -> 109,088 B
+    // (-2,151 B, 1.107x, geomean 0.934x vs 0.959x audit); all 19 native kernels
+    // within [-0.035%, +0.013%] exact insns/op (sortw +0.002%, -0.274% cyc);
+    // appbench-ext 0 petgraph symbols changed; x86-64 appbench-w11 -5,856 B
+    // .text. Off switch: `PLIRON_PUNROLL_MAX=8` (or `=0` for none).
+    ("PLIRON_PUNROLL_MAX", "2"),
     // 2026-12-19: cap copied branch sites for loops with retained mid/latch
     // exits on wasm only. Native `sortw` regressed +18.6% insns under
     // `placement.py --copies 4 --stat min`, so native stays uncapped.
