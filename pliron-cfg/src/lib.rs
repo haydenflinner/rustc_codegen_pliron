@@ -38,6 +38,20 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_EDGESEL_CMP`: walk up to 4 single-predecessor `brif`
+    // hops in `edgesel::run` collecting canonicalized scalar `IntCC` facts and
+    // fold implied `select` / `brif` ops (removes redundant `cmp x22, x21; csel`
+    // in `toposort`'s `visited` scan loop). `appbench-ext`: 16 functions
+    // changed, net `-50` non-nop static insns (`-512 B` padded; `BigInt::sub`
+    // -10/-6, `GoodThomasAlgorithm::reindex_output` -8, `biguint_shl2` -8,
+    // `bench_lz4` -6, `BigInt::add` -5, `div_three_halves_by_two` -4,
+    // `BigUint::cmp` -3). Direct 20r interleaved A/B on macOS ARM64:
+    // `petgraph_alloc` `0.9850x` wall / `0.9995x` ins (-39k) / `0.9961x` cyc
+    // (-143k); other 4 workloads flat (`0.9999x..1.0003x` ins,
+    // `1.0012x..1.0019x` cyc). `big-vps` `std` corpus (`PLIRON_VERIFY=full`):
+    // 5,427 fns, `4,798 ok, 629 inconclusive, 0 bad, 0 panic`.
+    // Off switch: `PLIRON_EDGESEL_CMP=0`.
+    "PLIRON_EDGESEL_CMP",
     // 2026-12-20: `PLIRON_LOCAL_STORE_DSE`: linear per-block redundant-store
     // cleanup (`dse::local_redundant_stores`, right after `stmerge`). Rule A
     // drops plain `notrap` stores covered by a later plain `notrap` store on
