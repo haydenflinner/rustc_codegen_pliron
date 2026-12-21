@@ -693,6 +693,34 @@ fn callee_info(
     Some(ci)
 }
 
+#[inline]
+fn twopass_score(
+    lean_n: usize,
+    lean_calls: usize,
+    nwarm: usize,
+    warmcall: bool,
+    call_w: usize,
+) -> usize {
+    let cw = if warmcall {
+        lean_calls.min(nwarm)
+    } else {
+        lean_calls
+    };
+    lean_n.saturating_add(cw.saturating_mul(call_w))
+}
+
+#[inline]
+fn twopass_threshold(
+    t: usize,
+    save: usize,
+    limit: usize,
+    twopass_t: usize,
+    drop_save: bool,
+) -> usize {
+    let base_t = if drop_save { t.saturating_sub(save) } else { t };
+    base_t.saturating_mul(twopass_t) / limit.max(1)
+}
+
 // Side-table annotation bits for [`CalleeTags`]. A callee's annotations
 // are discovered once (lazily, on first inline) and replayed for every
 // later inline of that body — otherwise each clone pays ~15 `ColMap`
@@ -2699,6 +2727,44 @@ pub fn run(
     }
     let lean_pure = crate::cleanup::Pure::new();
     let mut lean_memo: FxHashMap<String, crate::inline_cost::SpecCost> = FxHashMap::default();
+    // `PLIRON_INLINE_TWOPASS=<cap>` (default `0` = off): two-pass refined
+    // post-opt scoring (`docs/history/2026-12-21-inline-cost-model-design.md`).
+    // Pass 1 keeps `callee_info` for cheap ordering/bounds (`ci.n <= limit * cap`).
+    // Pass 2 evaluates `inline_cost::lean_cost` (optionally with site constants
+    // + slot forwarding under `PLIRON_INLINE_TWOPASS_SPEC=1`) and warm-only
+    // call weights (`PLIRON_INLINE_TWOPASS_WARMCALL=1`, default) against a
+    // re-anchored threshold (`PLIRON_INLINE_TWOPASS_T`, default `limit / 2`),
+    // charging `grown`/`fanin` in the same clean unit.
+    // - `MODE=1`: borderline rescue (only when raw `cost > t`).
+    // - `MODE=2`: unified clean-unit scoring for all eligible sites <= cap*limit.
+    let twopass_cap: usize = if always_only || !model {
+        0
+    } else {
+        crate::env_get("PLIRON_INLINE_TWOPASS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    let twopass_mode: u8 = crate::env_get("PLIRON_INLINE_TWOPASS_MODE")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let twopass_t: usize = crate::env_get("PLIRON_INLINE_TWOPASS_T")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| (limit / 2).max(1));
+    let twopass_callw: usize = crate::env_get("PLIRON_INLINE_TWOPASS_CALLW")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(call_w);
+    let twopass_warmcall = !crate::env_is("PLIRON_INLINE_TWOPASS_WARMCALL", "0");
+    let twopass_spec = crate::env_is("PLIRON_INLINE_TWOPASS_SPEC", "1");
+    let twopass_nosave = crate::env_is("PLIRON_INLINE_TWOPASS_NOSAVE", "1");
+    let twopass_keep_slotmem = crate::env_is("PLIRON_INLINE_TWOPASS_SLOTMEM", "1");
+    let twopass_growth: usize = crate::env_get("PLIRON_INLINE_TWOPASS_GROWTH")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| twopass_t.saturating_mul(GROWTH_MULT));
+    let mut twopass_spec_cache: FxHashMap<
+        String,
+        FxHashMap<Vec<Option<u128>>, crate::inline_cost::SpecCost>,
+    > = FxHashMap::default();
+    let mut twopass_memo: FxHashMap<String, crate::inline_cost::SpecCost> = FxHashMap::default();
     let growth: usize = crate::env_get("PLIRON_INLINE_GROWTH")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| limit.saturating_mul(GROWTH_MULT));
@@ -3366,6 +3432,7 @@ pub fn run(
                         (ci.n, ci.ncalls)
                     };
                     let mut cost = sn;
+                    let mut site_save = 0usize;
                     if model {
                         // `PLIRON_INLINE_WARMCALLW=1`: only calls that can run
                         // on a normal path pay `call_w`. A panic or unwind
@@ -3446,6 +3513,7 @@ pub fn run(
                             }
                         }
                         t = t.saturating_add(save);
+                        site_save = save;
                         if f.cold {
                             cost = cost.saturating_mul(COLD_W);
                         }
@@ -3690,12 +3758,116 @@ pub fn run(
                             t = cost;
                         }
                     }
+                    // `PLIRON_INLINE_TWOPASS`: two-pass refined cost model
+                    // (Pass 1 raw filter, Pass 2 `inline_cost::lean_cost` with
+                    // warm-only call weights and re-anchored threshold).
+                    let mut grow = sn;
+                    let mut eff_sn = sn;
+                    let mut eff_t = t;
+                    let mut twopass_active = false;
+                    let mut twopass_hit = false;
+                    if twopass_cap > 0
+                        && !free
+                        && !f.always_inline
+                        && !f.cold
+                        && !lean
+                        && !leancost
+                        && ci.n <= limit.saturating_mul(twopass_cap)
+                        && (twopass_mode == 2 || cost > t)
+                    {
+                        let lc = if twopass_spec && args.iter().any(|a| const_arg(st, a) || st.allocas.contains(*a)) {
+                            let key: Vec<Option<u128>> = args
+                                .iter()
+                                .map(|a| match st.consts.get(*a) {
+                                    Some(ConstVal::Bits(b)) => Some(*b),
+                                    Some(ConstVal::Zero) => Some(0),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(&v) = twopass_spec_cache.get(cs.as_str()).and_then(|m| m.get(&key)) {
+                                v
+                            } else {
+                                let v = {
+                                    let mut rs = refsetups.borrow_mut();
+                                    let setup = rs
+                                        .entry((ci.op, true))
+                                        .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, true));
+                                    crate::inline_cost::clean_cost_ref_with(
+                                        ctx,
+                                        st,
+                                        ci.op,
+                                        &args,
+                                        &lean_pure,
+                                        &[],
+                                        setup,
+                                        !twopass_keep_slotmem,
+                                    )
+                                };
+                                twopass_spec_cache.entry(cs.clone()).or_default().insert(key, v);
+                                v
+                            }
+                        } else if twopass_keep_slotmem {
+                            if let Some(&v) = twopass_memo.get(cs) {
+                                v
+                            } else {
+                                let v = {
+                                    let mut rs = refsetups.borrow_mut();
+                                    let setup = rs
+                                        .entry((ci.op, specmem_env))
+                                        .or_insert_with(|| crate::inline_cost::ref_setup(&*ctx, st, ci.op, specmem_env));
+                                    crate::inline_cost::clean_cost_ref_with(
+                                        ctx,
+                                        st,
+                                        ci.op,
+                                        &[],
+                                        &lean_pure,
+                                        &[],
+                                        setup,
+                                        false,
+                                    )
+                                };
+                                twopass_memo.insert(cs.clone(), v);
+                                v
+                            }
+                        } else if let Some(&v) = lean_memo.get(cs) {
+                            v
+                        } else {
+                            let v = crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure);
+                            lean_memo.insert(cs.clone(), v);
+                            v
+                        };
+                        let rc = twopass_score(lc.n, lc.ncalls, ci.nwarm, twopass_warmcall, twopass_callw);
+                        let rt = twopass_threshold(
+                            t,
+                            site_save,
+                            limit,
+                            twopass_t,
+                            twopass_mode == 2 && twopass_nosave,
+                        );
+                        if twopass_mode == 2 {
+                            twopass_active = true;
+                            twopass_hit = true;
+                            lean_n = lc.n;
+                            cost = rc;
+                            t = rt;
+                            eff_sn = lc.n;
+                            eff_t = rt;
+                            grow = lc.n;
+                        } else if rc <= rt {
+                            twopass_active = true;
+                            twopass_hit = true;
+                            lean_n = lc.n;
+                            t = cost;
+                            eff_sn = lc.n;
+                            eff_t = rt;
+                            grow = lc.n;
+                        }
+                    }
                     // `PLIRON_INLINE_SPECREF_LEAN`: scored by its lean size
                     // with the site's by-reference constants folded. The
                     // caller's growth budget is charged that size too
                     // (`grow`): the hot sites sit in callers that have
                     // already taken the combinators around them.
-                    let mut grow = sn;
                     if !site_refs.is_empty() && !lean && !leancost && cost > t {
                         let key: Vec<Option<u128>> = args
                             .iter()
@@ -3825,7 +3997,7 @@ pub fn run(
                         && adj
                             .as_ref()
                             .and_then(|a| a.callers(cs.as_str()))
-                            .is_some_and(|n| sn.saturating_mul(n) > t.saturating_mul(fanin))
+                            .is_some_and(|n| eff_sn.saturating_mul(n) > eff_t.saturating_mul(fanin))
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
                             .contains(&b)
@@ -3855,6 +4027,8 @@ pub fn run(
                                         .contains(&b))
                             {
                                 growth.saturating_mul(4)
+                            } else if twopass_active && twopass_mode == 2 {
+                                twopass_growth
                             } else {
                                 growth
                             }
@@ -3933,7 +4107,7 @@ pub fn run(
                                 d[4] += lean_calls.saturating_sub(1);
                             }
                         }
-                        if leancost {
+                        if leancost || (twopass_hit && twopass_mode != 2) {
                             // Its caller is scored as what it absorbed.
                             d[0] += ci.n.saturating_sub(lean_n);
                         }
@@ -6552,5 +6726,18 @@ builtin.module @m {
         assert_eq!(c(2), (5, 5)); // excludes alloca + 2 lifetimes
         assert_eq!(c(3), (6, 6)); // excludes 2 lifetimes
         assert_eq!(c(4), (7, 7)); // excludes br
+    }
+
+    #[test]
+    fn twopass_score_and_threshold_reanchor() {
+        // Warm-only call weight drops phantom panic calls without raising limit.
+        assert_eq!(super::twopass_score(100, 10, 2, true, 20), 140);
+        assert_eq!(super::twopass_score(100, 10, 2, false, 20), 300);
+        // Threshold scales proportionally from raw `limit=320` to `twopass_t=160`.
+        assert_eq!(super::twopass_threshold(320, 0, 320, 160, false), 160);
+        assert_eq!(super::twopass_threshold(960, 0, 320, 160, false), 480);
+        // Dropping compensating `save` removes FOLD_USE/MEM_USE before scaling.
+        assert_eq!(super::twopass_threshold(520, 200, 320, 160, true), 160);
+        assert_eq!(super::twopass_threshold(520, 200, 320, 160, false), 260);
     }
 }

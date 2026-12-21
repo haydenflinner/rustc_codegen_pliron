@@ -2266,6 +2266,50 @@ pub(crate) fn iropt_head(
     if rescan {
         pt!(prof, cgu, "constbr_ir", pliron_ir_opt::cleanup::sweep_const_branches(ctx, st));
     }
+    // `PLIRON_INLINE_POSTSROA=1` (opt-in): re-run bottom-up inlining after
+    // phisimp/srcfwd/sroa/constload/devirt/guardelim/constbr_ir have shrunk
+    // callee bodies (append_text drops 479 -> 193 before srcfwd2), with
+    // `touched`-only cleanup matching devirt-inline. Clears stale pre-SROA
+    // `lean_discount` first so shrunk bodies are not double-discounted.
+    if env_is("PLIRON_INLINE_POSTSROA", "1") {
+        st.lean_discount.clear();
+        adj = None;
+        let dp = pt!(
+            prof,
+            cgu,
+            "postsroa-inline",
+            inline::run(ctx, st, mode, None, false, None, &mut adj)
+        );
+        if !dp.callers.is_empty() {
+            grew = true;
+            pt!(
+                prof,
+                cgu,
+                "domcheck:psi",
+                domcheck::run(ctx, st, "postsroa-inline")
+            );
+            let touched = dp.callers;
+            if pass_enabled("PLIRON_SROA") && pass_enabled("PLIRON_SROA_FWD") {
+                pt!(prof, cgu, "sroa-fwd-ps", sroa::forward_in(ctx, st, &touched));
+            }
+            if pass_enabled("PLIRON_PHISIMP") && pass_enabled("PLIRON_DEVIRT_PHI") {
+                pt!(prof, cgu, "phisimp-ps", phisimp::run_in(ctx, st, &touched));
+            }
+            if pass_enabled("PLIRON_SROA") && pass_enabled("PLIRON_DEVIRT_SROA") {
+                pt!(prof, cgu, "sroa-ps", sroa::run_in(ctx, st, &touched));
+            }
+            if pass_enabled("PLIRON_DEVIRT_CL") {
+                pt!(prof, cgu, "constload-ps", constload::run_in(ctx, st, &touched));
+            }
+            pt!(
+                prof,
+                cgu,
+                "constbr_ir-ps",
+                pliron_ir_opt::cleanup::sweep_const_branches(ctx, st)
+            );
+            dumpfn(ctx, st, "postsroa-inline");
+        }
+    }
     if (pass_enabled("PLIRON_NOUNWIND") || cfg.coff_eh) && rescan {
         pt!(prof, cgu, "nounwind2", nounwind::run(ctx, st));
     }

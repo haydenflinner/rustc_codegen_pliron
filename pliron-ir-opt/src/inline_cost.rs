@@ -280,7 +280,7 @@ pub fn spec_cost_ref_with(
     setup: &RefSetup,
 ) -> SpecCost {
     debug_assert!(setup.specmem, "spec_cost_ref walks with specmem on");
-    cost_of_ref(ctx, st, callee, actuals, None, refs, setup)
+    cost_of_ref(ctx, st, callee, actuals, None, refs, setup, true)
 }
 
 /// The constant bytes a call's pointer arguments address when the call
@@ -723,7 +723,24 @@ pub fn lean_cost_ref_with(
     setup: &RefSetup,
 ) -> SpecCost {
     debug_assert!(setup.specmem, "lean_cost_ref walks with specmem on");
-    cost_of_ref(ctx, st, callee, actuals, Some(pure), refs, setup)
+    cost_of_ref(ctx, st, callee, actuals, Some(pure), refs, setup, true)
+}
+
+/// Like [`lean_cost_ref_with`], with explicit `skip_slotmem`: when `false`,
+/// un-forwarded loads/stores to local stack slots (e.g. SHA-256/512/BigInt
+/// state buffers) remain counted while `free_op` scaffolding, forwarded
+/// constant loads, folded branches, and dead pure ops are still excluded.
+pub fn clean_cost_ref_with(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    pure: &crate::cleanup::Pure,
+    refs: &[RefConst],
+    setup: &RefSetup,
+    skip_slotmem: bool,
+) -> SpecCost {
+    cost_of_ref(ctx, st, callee, actuals, Some(pure), refs, setup, skip_slotmem)
 }
 
 fn cost_of(
@@ -735,7 +752,7 @@ fn cost_of(
     refs: &[RefConst],
     setup: &RefSetup,
 ) -> SpecCost {
-    cost_of_ref(ctx, st, callee, actuals, lean, refs, setup)
+    cost_of_ref(ctx, st, callee, actuals, lean, refs, setup, true)
 }
 
 /// Per-callee data [`cost_of_ref`]'s walk needs, functions of the callee
@@ -856,6 +873,7 @@ fn cost_of_ref(
     lean: Option<&crate::cleanup::Pure>,
     refs: &[RefConst],
     setup: &RefSetup,
+    skip_slotmem: bool,
 ) -> SpecCost {
     let RefSetup { bs, npred, alias, escaped, specmem } = setup;
     let specmem = *specmem;
@@ -1121,14 +1139,16 @@ fn cost_of_ref(
                     continue;
                 }
                 if let Some(pure) = lean {
-                    let slot_mem = (Operation::is_op::<LoadOp>(op, ctx)
-                        && !st.volatile.contains(op)
-                        && slot_addr(ctx, st, op.deref(ctx).get_operand(ctx, 0)))
-                        || (Operation::is_op::<StoreOp>(op, ctx)
+                    if skip_slotmem {
+                        let slot_mem = (Operation::is_op::<LoadOp>(op, ctx)
                             && !st.volatile.contains(op)
-                            && slot_addr(ctx, st, op.deref(ctx).get_operand(ctx, 1)));
-                    if slot_mem {
-                        continue;
+                            && slot_addr(ctx, st, op.deref(ctx).get_operand(ctx, 0)))
+                            || (Operation::is_op::<StoreOp>(op, ctx)
+                                && !st.volatile.contains(op)
+                                && slot_addr(ctx, st, op.deref(ctx).get_operand(ctx, 1)));
+                        if slot_mem {
+                            continue;
+                        }
                     }
                     if pure.erasable(ctx, st, op) && op.deref(ctx).get_num_results() == 1 {
                         counted.push(op);
