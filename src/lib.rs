@@ -1734,11 +1734,11 @@ fn chunk_count<'tcx>(
     }
     let max_k: usize = env_get("PLIRON_CHUNK_MAX")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(16)
+        .unwrap_or(24)
         .max(2);
     let k = env_get("PLIRON_CHUNK_K")
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| nitems.div_ceil(2048).clamp(2, max_k))
+        .unwrap_or_else(|| nitems.div_ceil(1024).clamp(2, max_k))
         .clamp(2, max_k);
     Some(k)
 }
