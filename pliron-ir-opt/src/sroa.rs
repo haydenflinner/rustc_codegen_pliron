@@ -1073,9 +1073,13 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
     }
     let mut cuts: Vec<u64> = Vec::new();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut has_copy = false;
     for a in acc {
         match a.kind {
             Kind::Copy { n, .. } | Kind::Set { n, .. } => {
+                if matches!(a.kind, Kind::Copy { .. }) {
+                    has_copy = true;
+                }
                 if n == 0 {
                     continue;
                 }
@@ -1118,7 +1122,7 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
             o += k;
         }
     }
-    for (off, k) in gaps {
+    for &(off, k) in &gaps {
         let ty = IntegerType::get(ctx, (k * 8) as u32, Signedness::Signless).into();
         typed.push(Slice {
             off,
@@ -1143,6 +1147,15 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
         s.pinned = pins
             .iter()
             .any(|&(lo, hi)| lo < s.off + s.size && s.off < hi);
+    }
+    if has_copy
+        && !gaps.is_empty()
+        && crate::env_is("PLIRON_SROA_NO_PINCOPY_GAP", "1")
+        && gaps.iter().any(|&(off, k)| {
+            pins.iter().any(|&(lo, hi)| lo < off + k && off < hi)
+        })
+    {
+        return Err("pinned copy gap");
     }
     typed.sort_by_key(|s| s.off);
     if typed.is_empty() {
