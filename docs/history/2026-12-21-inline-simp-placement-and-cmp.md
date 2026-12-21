@@ -101,3 +101,38 @@ Compiler retired instructions & `__text` bytes (vs `base`):
 | `rust-protobuf` | `-0.507%` (REAL win) | **`-0.408%`** (`-0.343%`, **REAL win**) | **`-0.290%`** (`-0.281%`, **REAL win**) |
 
 All cycle deltas for `pre_mc1`/`pre_mc2` were placement noise under host load `14.6–22.1`.
+
+## 4. Full `PLIRON_SROA_PRE_MC` Spread & Hold Decision (`404ac717`, `task_b9624c8273d5`)
+
+**Decision: hold both `PLIRON_SROA_PRE_MC=1` and `=2` default-off.** Neither holds across the full spread — `pre_mc1` severely regresses `varint_postcard` (`+34.5%`) and `tokenize` (`+10.1%`), and both regress `rust-json` (`+1.19%` / `+1.08%` ins, `+3.77%` cyc on `=2`) and `varint_postcard` (`+2.86%` ins / `+3.02%` cyc on `=2`).
+
+| Metric | `base` | `pre_mc1` (`=1`) | `pre_mc2` (`=2`) |
+|---|---:|---:|---:|
+| `appbench-ext` 5/5 ins (5r, 5/5 match LLVM) | `1.082x` | **`1.071x`** (`lz4 1.119`, `fft 1.060`, `petg 1.117`, `bigi 1.062`, `chac 1.002`) | **`1.073x`** (`lz4 1.118`, `fft 1.061`, `petg 1.118`, `bigi 1.060`, `chac 1.012`) |
+| `appbench-ext` 5/5 wall / cyc (load-noisy) | `1.125 / 1.058` | `1.034 / 1.037` | `1.014 / 1.020` |
+| `heldout` 8/8 ins avg (4 copies, 5r) | `0.000%` | `+0.057%` | `+0.083%` |
+| `heldout` REAL wins / losses | — | wins: `pulldown -0.892%`, `protobuf -0.184%`; loss: **`rust-json +1.188%`** | win: `pulldown -0.566%`; loss: **`rust-json +1.081%` ins, `+3.77%` cyc** |
+| `kernels` 19/19 notable (`--copies 2`) | — | **`varint_postcard +34.483%` (+2.60% cyc)**, **`tokenize +10.076%`** | **`varint_postcard +2.859%` (+3.02% cyc)**, `tokenize -5.085%`, `strwork -0.335%` |
+| `ctime-v3` compiler insns (14 crates, load-proof) | `0.000%` | `+0.95%` (`regex-automata +4.90%`, `regex-syntax +4.74%`, `syn +2.91%`, `miniz -2.39%`) | **`-0.39%`** (`miniz -5.22%`, `gimli -2.16%`, `kernels -1.73%`, `num-bigint -1.55%`, `regex-syntax +3.45%`, `regex-automata +3.05%`) |
+| `ctime-v3` wall `CMP` (load 18.2, noisy) | `1.070x` | `1.044x` | `1.041x` |
+| `ctime-v3` `MEM` | `1.127x` | `1.126x` | **`1.115x`** |
+| `ctime-v3` total bytes / `SIZ` | `4,238,851 B` / `1.1352x` | `-3,156 B` / `1.1352x` | **`-3,763 B`** / `1.1351x` |
+| `STK` (`frames.py` `regex-syntax`, 348 fns) | `46,560 B` (`0.966x`) | `46,320 B` (`0.961x`, `-240 B`) | **`46,288 B`** (`0.960x`, `-272 B`) |
+
+Complete `heldout` 8/8 `placement.py` table (`--no-exact --copies 4 --rounds 5`, load 14.5–23.8):
+
+| Program | `pre_mc1` cyc / ins | `pre_mc2` cyc / ins |
+|---|---|---|
+| `blake3-scalar` | `+0.35%` (pl) / `+0.054%` (pl) | `-0.29%` (pl) / `-0.098%` (pl) |
+| `blind-sig` | `-0.00%` (pl) / `+0.074%` (pl) | `-0.49%` (pl) / `+0.207%` (pl) |
+| `pulldown-cmark` | `+0.62%` (pl) / **`-0.892%` (REAL win)** | `+0.12%` (pl) / **`-0.566%` (REAL win)** |
+| `regex` | `+0.90%` (pl) / `+0.109%` (pl) | `-4.47%` (pl) / `+0.166%` (pl) |
+| `rust-compression` | `+7.19%` (pl) / `+0.214%` (pl) | `+6.31%` (pl) / `+0.355%` (pl) |
+| `rust-html-rewriter` | `-0.02%` (pl) / `-0.104%` (pl) | `+0.37%` (pl) / `-0.116%` (pl) |
+| `rust-json` | `+0.75%` (pl) / **`+1.188%` (REAL loss)** | **`+3.77%` (REAL loss)** / **`+1.081%` (REAL loss)** |
+| `rust-protobuf` | `-0.45%` (pl) / **`-0.184%` (REAL win)** | `-0.20%` (pl) / `-0.368%` (pl) |
+
+Note on `ctime.py` noise: an earlier accidental un-split `env` invocation ran `base` three times identically (`+0 B` on all 14 crates) and swung `CMP` `1.019 -> 1.053 -> 1.072x` under load 18–22; the properly exported run above (`-3,156 B` / `-3,763 B`) confirmed `PLIRON_SROA_PRE_MC` was active, and the 14-crate retired-instruction geomean (`+0.95%` / `-0.39%`) is the load-proof compile-cost verdict.
+
+`pre_mc2` is actually **faster to compile (`-0.39%`)**, smaller (`-3,763 B`, `STK -272 B`), and better on `lz4`/`tokenize`/`pulldown-cmark`, so the only blockers are `rust-json` (`+1.08%`) and `varint_postcard` (`+2.86%`). The `+34.5%` / `+10.1%` spike in `pre_mc1` mirrors the `sroa::run_in` double-run re-litigation hazard: running a second full `sroa` after `memcpyopt`/`phisimp` splits slots the first run declined.
+
