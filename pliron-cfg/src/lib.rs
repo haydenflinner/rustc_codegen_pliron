@@ -1327,6 +1327,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // `dragon -45 B`, `tokenize -41 B`), geomean flat 0.933x under `--perturb=8`.
     // Off: `PLIRON_TAILMERGE_STORE=0`.
     "PLIRON_TAILMERGE_STORE",
+    // 2026-12-21: `PLIRON_BCHECK_SKIP_REVSUB`: skip versioning bounds checks
+    // proven unconditionally true by a single-predecessor header `0 <= iv < bound`
+    // test (`(bound - 1) - iv < bound`, `(bound - iv) - 1 < bound`,
+    // `bound - iv <= bound`). `ctime-v3` 14-crate exact text bytes -8,918 B
+    // (`1.1636 -> 1.1569x`, zero crates grew: `num-bigint -3,968 B`,
+    // `regex-automata -1,424 B`, `regex-syntax -976 B`, `kernels-wasm -937 B`,
+    // `regex-wasm -829 B`, `kernels -576 B`, `aho-corasick -208 B`);
+    // `appbench-ext` 5/5 flat (`petgraph_alloc 1.139 -> 1.137x` ins);
+    // `heldout` 7/7 flat (`0.993x` wall / `1.000x` ins); `wasmbench` -937 B
+    // (`0.999 -> 1.001x` `--perturb=4`). Off: `PLIRON_BCHECK_SKIP_REVSUB=0`.
+    "PLIRON_BCHECK_SKIP_REVSUB",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
