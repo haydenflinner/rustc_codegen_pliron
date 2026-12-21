@@ -196,3 +196,48 @@ clean follow-up that would bring `seal` and `mls` from `~1.40×` to
 
 *(Control `k=5 cc=0`: `seal` symbol bytes `−139,203 B`, `dup_copies` `7` syms /
 `+1,332 B`; `mls` symbol bytes `−96,187 B`, `dup_copies` `3` syms / `+658 B`.)*
+
+## 7. Noon Retune — `div_ceil(1024), max_k=24` (`ae6f1aef`, `msg_8d2a35caaedb`)
+
+### 7.1 Interleaved wall / CPU / RSS resolution (`task-11288` & `task-11289`)
+
+The earlier `eval-gen` `K=24` `181.1s` spike was host contention. In 3
+interleaved rounds on `big-vps` (`load1=2.1–3.2` during `eval-gen` `r1/r2`),
+higher `K` was flat-to-faster on both wall and CPU (`utime+stime`) while
+cutting RSS substantially:
+
+- **`literate-eval-gen`**: `K=16` `116.03s / 179.32s cpu / 2,105.4 MB` →
+  `K=24` **`116.93s (1.008×) / 173.69s cpu (0.969×) / 2,008.6 MB`** →
+  `K=32` `116.27s (1.002×) / 175.03s cpu (0.976×) / 1,974.1 MB`.
+- **`literate-seal`**: `K=5` `33.98s / 41.10s cpu / 609.4 MB` →
+  `K=9` `32.54s / 41.21s cpu / 556.7 MB` →
+  `K=16` `29.05s / 36.50s cpu / 504.4 MB` →
+  `K=24` **`24.12s (0.710×) / 32.62s cpu (0.794×) / 477.2 MB` (`1.096×` stock)**.
+- **`literate-mls`**: `K=5` `23.46s / 30.71s cpu / 500.7 MB` →
+  `K=10` `20.82s / 31.40s cpu / 452.5 MB` →
+  `K=16` `20.79s / 30.22s cpu / 423.6 MB` →
+  `K=24` **`21.32s (0.909×) / 29.89s cpu (0.973×) / 398.4 MB` (`1.100×` stock)**.
+- **`regex-automata` (`cgu-1`, macOS ARM64, `stock` `5.2s / 477 MB`)**:
+  `K=3` `4.87s / 532.2 MB` → `K=5` **`4.17s / 496.3 MB`** →
+  `K=8` **`4.12s / 457.6 MB`** (below `stock` on both wall and RSS).
+
+### 7.2 Landed config & final definitive `dsa` trio (`ae6f1aef`)
+
+Retuned `src/lib.rs` to `nitems.div_ceil(1024).clamp(2, max_k)` with
+`max_k = 24`; `harness/gate.py` passed **`160/160` (`831.6s` on `584c62d9`)**
+and pushed as `ae6f1aef`.
+
+Measured with NO `PLIRON_CHUNK` env var (`big-vps`, release dylib
+`7c6f950bdd5e58584372bbaa36ceb4c835e1bb35dace73fdaa816a7af5b867f8`,
+`2026-12-21 12:47:19 UTC`, `74,391,544` B, key `a0baa5be431bd99e`;
+`literate-page` auto-chunked `k=6`):
+
+| crate (`cgu-1`) | auto `K` | `stock` (`d0=1`) | `base` (`d0=1` / `d0=0`) | final (`d0=1` warm) | final (`d0=0` warm) | warm wall (`d0=1` / `d0=0`) | `.text` vs `base` | tests |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `literate-eval-gen` | `24` | `2,166.7 MB` | `3,901.2 MB` / — | **`2,015.2 MB`** (`0.930×`, `−48.3%`) | **`2,126.7 MB`** | `114.3s` / `105.1s` | `80,904,392` (`+0.58%`) | `rc=0` |
+| `literate-seal` | `9` | `435.4 MB` | `967.8 MB` / `1,105.8 MB` | **`557.5 MB`** (`1.280×`, `−42.4%`) | **`646.0 MB`** (`−41.6%`) | `21.8s` / `19.5s` | `4,476,279` (`+2.01%`) | `81/81` |
+| `literate-mls` | `10` | `362.3 MB` | `778.2 MB` / `849.6 MB` | **`455.0 MB`** (`1.256×`, `−41.5%`) | **`519.5 MB`** (`−38.9%`) | `19.2s` / `17.8s` | `3,767,672` (`+3.23%`) | `5/5` |
+
+*(Optional future note: lowering `div_ceil(1024)` to `div_ceil(512)` with
+`max_k=24` would move `seal` and `mls` from `1.26–1.28×` down to `1.10×`
+stock with equal or lower wall time.)*
