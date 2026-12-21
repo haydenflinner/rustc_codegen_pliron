@@ -441,6 +441,21 @@ cycle on the M3), and `PLIRON_RANGEFOLD_EARLY` merges `a-z | A-Z` before
 `ifconv2` can split it. `chars_mixed` stays at about 1.02x
 (`history/2026-12-21-chars-alpha-attrib.md`).
 
+Fresh scoreboard at `ce4f59a9`, the evening of 2026-12-21
+(`history/2026-12-21-kernel-scoreboard-ce4f59a9.md`):
+- Native, interleaved exact counts: geomean **0.897x** instructions and
+  **0.797x** cycles over 19 kernels, **0.926x / 0.894x** without
+  `chars_ascii`. Stock LLVM's `chars_ascii` went from 1.56 ms to 9.0 ms
+  with the `nightly-2026-12-19` toolchain rebase.
+- Slower than LLVM in cycles: eqbug 1.18x, sortw 1.09x, chars_mixed and
+  sieve 1.05x, matmul 1.045x.
+- wasm (`--perturb=8`): geomean **0.913**. Behind LLVM: strwork +7.6%
+  and parse_only +9.7%; parse_only is bimodal over layouts, with a range of
+  -4.4..+10.3%.
+- Making our inlining into `dragon::format_exact` match LLVM's moves
+  strwork by less than the noise
+  (`history/2026-12-21-wasm-strwork-inline-closure.md`).
+
 **wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 
 | kernel | LLVM | pliron | pliron/LLVM |
