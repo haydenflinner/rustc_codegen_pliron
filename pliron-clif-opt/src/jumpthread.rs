@@ -174,6 +174,37 @@ pub fn eval(
         InstructionData::FloatCompare { cond, args, .. } if *FCMP => {
             u64::from(fcmp(cond, fconst(func, args[0])?, fconst(func, args[1])?))
         }
+        // `PLIRON_BITCAST_FOLD=1`: bitcast of a scalar float constant to a
+        // same-width integer (e.g. `SpecFromElem`'s `0.0.to_bits() == 0` guard
+        // ahead of dead `RawVec` zero-fill loops in `vec![0.0; N]`).
+        InstructionData::LoadNoOffset {
+            opcode: Opcode::Bitcast,
+            arg,
+            ..
+        } if !func.dfg.value_type(res).is_vector()
+            && pliron_cfg::env_is("PLIRON_BITCAST_FOLD", "1") => {
+            let a = func.dfg.resolve_aliases(arg);
+            let ValueDef::Result(ai, 0) = func.dfg.value_def(a) else {
+                return None;
+            };
+            match (func.dfg.insts[ai], w) {
+                (
+                    InstructionData::UnaryIeee32 {
+                        opcode: Opcode::F32const,
+                        imm,
+                    },
+                    32,
+                ) => u64::from(imm.bits()),
+                (
+                    InstructionData::UnaryIeee64 {
+                        opcode: Opcode::F64const,
+                        imm,
+                    },
+                    64,
+                ) => imm.bits(),
+                _ => return None,
+            }
+        }
         InstructionData::Unary { opcode, arg } => {
             let aw = bits(func, arg)?;
             let a = known(func, env, arg)?;
