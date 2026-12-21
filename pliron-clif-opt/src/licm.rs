@@ -279,6 +279,20 @@ fn clobbers(
     noalias: &FxHashSet<Value>,
     ac: &ArmBnd,
 ) -> bool {
+    let pre = clobber_pre(func, ps, loc, deref, scoped_na);
+    clobbers_pre(func, ps, w, pre, iso, shel, nw, deref, scoped_na, noalias, ac)
+}
+
+/// The writer-independent half of `clobbers` for `loc`: `None` when no
+/// writer can touch it, else the concrete loc the writers are tested
+/// against. A writer scan computes it once instead of once per writer.
+fn clobber_pre(
+    func: &Function,
+    ps: &VMap<Value>,
+    loc: Loc,
+    deref: &FxHashMap<Value, (u64, bool)>,
+    scoped_na: &FxHashSet<Value>,
+) -> Option<Loc> {
     // A `noalias`+`readonly` (`deref` with `!writable`) pointee is
     // exclusively read through this root for the call's duration —
     // no store or call in the loop may write it (writing through the
@@ -300,18 +314,38 @@ fn clobbers(
                 }
         })
     {
-        return false;
+        return None;
     }
     // A scope name is an alias class, not an object: an operand-frozen
     // `&param.field` and a store through `param` share bytes. Key the
     // disjointness checks on the concrete object so `iso` can't hide the
     // overlap (licm_frozen_region).
-    let cloc: Loc = match loc.0 {
+    Some(match loc.0 {
         Root::V(v) => {
             let (r, k) = loadfwd::concrete(func, ps, v);
             (r, k.wrapping_add(loc.1), loc.2)
         }
         _ => loc,
+    })
+}
+
+/// `clobbers` with `clobber_pre`'s answer for the loc.
+#[allow(clippy::too_many_arguments)]
+fn clobbers_pre(
+    func: &Function,
+    ps: &VMap<Value>,
+    w: Inst,
+    pre: Option<Loc>,
+    iso: &FxHashSet<Root>,
+    shel: Option<&Shel>,
+    nw: &FxHashMap<FuncRef, bool>,
+    deref: &FxHashMap<Value, (u64, bool)>,
+    scoped_na: &FxHashSet<Value>,
+    noalias: &FxHashSet<Value>,
+    ac: &ArmBnd,
+) -> bool {
+    let Some(cloc) = pre else {
+        return false;
     };
     let op = func.dfg.insts[w].opcode();
     if op.is_call() {
@@ -729,7 +763,10 @@ fn hoists_inner(
     if !scan_matters && !dbg && ac.settled() {
         return false;
     }
-    let own_write = writers.iter().any(|&w| match func.dfg.insts[w] {
+    // Pure, and read only on the two in-region paths: computed on demand
+    // (a per-writer `norm_root` for every candidate load otherwise).
+    let own_write_c = std::cell::OnceCell::new();
+    let own_write = || *own_write_c.get_or_init(|| writers.iter().any(|&w| match func.dfg.insts[w] {
         InstructionData::Store { args, offset, .. } => {
             let ty2 = func.dfg.value_type(func.dfg.resolve_aliases(args[0]));
             let (r2, o2) = loadfwd::norm_root(func, ps, na, args[1]);
@@ -739,7 +776,7 @@ fn hoists_inner(
             r2 == loc.0 && !(l >= o + i128::from(ty2.bytes()) || o >= l + i128::from(ty.bytes()))
         }
         _ => false,
-    });
+    }));
     // `own_write`'s exact same-root test is necessary but not
     // sufficient: a writer whose root resolves through a `select`,
     // alias, or call escapes it while still clobbering the loc
@@ -749,19 +786,20 @@ fn hoists_inner(
     // come back clean before an in-region hoist can skip it.
     // Only `nw_w == 0` decides; the count is for the debug line. Stop at
     // the first clobbering writer once `ac` is settled.
+    let pre = clobber_pre(func, ps, loc, deref, scoped_na);
     let nw_w = if dbg || !ac.settled() {
         writers
             .iter()
-            .filter(|&&w| clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac))
+            .filter(|&&w| clobbers_pre(func, ps, w, pre, iso, shel, nw, deref, scoped_na, noalias, ac))
             .count()
     } else {
         usize::from(
             writers
                 .iter()
-                .any(|&w| clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac)),
+                .any(|&w| clobbers_pre(func, ps, w, pre, iso, shel, nw, deref, scoped_na, noalias, ac)),
         )
     };
-    if !own_write && nw_w == 0 && let Some(&target) = scoped.get(&i) {
+    if nw_w == 0 && let Some(&target) = scoped.get(&i) && !own_write() {
         let mut r = breg.get(&pb).copied();
         let mut chain = Vec::new();
         while let Some(x) = r {
@@ -794,14 +832,14 @@ fn hoists_inner(
     // can land the load in a block whose region is the sibling's. As long
     // as the load's block and the hoist target both sit inside the
     // record's region, the hoist can't observe a write.
-    if !own_write
-        && nw_w == 0
+    if nw_w == 0
         && let Root::V(rv) = r
         && let Some(rs) = ofz.get(&rv)
         && let (Some(&pbreg), Some(&breg_)) = (
             breg.get(&pb),
             func.layout.inst_block(i).and_then(|b| breg.get(&b)),
         )
+        && !own_write()
     {
         let off = o.wrapping_add(i64::from(i32::from(offset)));
         for &(bytes, reg) in rs {
@@ -2070,6 +2108,7 @@ fn promote_loc(
     // runtime but not `phi_cong`, so without this `phimerge` leaves two
     // copies and regalloc pays a per-iteration spill on one.
     let mut seed: Option<Value> = None;
+    let seed_pre = clobber_pre(func, ps, loc, deref, scoped_na);
     for i in func.layout.block_insts(pb) {
         if i == pinst {
             break;
@@ -2089,7 +2128,7 @@ fn promote_loc(
             }
             // With no seed a clobber changes nothing (once `ac` is settled).
             _ if (seed.is_some() || !ac.settled())
-                && clobbers(func, ps, i, loc, iso, shel, nw, deref, scoped_na, noalias, ac) =>
+                && clobbers_pre(func, ps, i, seed_pre, iso, shel, nw, deref, scoped_na, noalias, ac) =>
             {
                 seed = None
             }
