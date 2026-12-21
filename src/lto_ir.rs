@@ -308,7 +308,9 @@ pub struct SerBlock {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SerOp {
-    pub opid: String,
+    /// Serialized as a string either way; borrowed from the op table when
+    /// encoding.
+    pub opid: std::borrow::Cow<'static, str>,
     pub result_types: Vec<u32>,
     pub operands: Vec<u32>,
     pub successors: Vec<u32>,
@@ -612,18 +614,37 @@ fn de_llvm_linkage(v: u8) -> Option<LinkageAttr> {
 }
 
 fn op_info_by_name(name: &str) -> Option<ConcreteOpInfo> {
-    static TABLE: std::sync::OnceLock<FxHashMap<String, ConcreteOpInfo>> =
-        std::sync::OnceLock::new();
+    op_table().0.get(name).copied()
+}
+
+/// The LTO IR name of an op the format carries (`None`: it carries no op
+/// of that type), without formatting its `OpId`.
+fn op_name(o: Ptr<Operation>, ctx: &Context) -> Option<&'static str> {
+    op_table().1.get(&Operation::op_type_id(o, ctx)).copied()
+}
+
+/// Every op the LTO IR format carries: by name (decode) and by concrete
+/// type (encode). The names are leaked once per process.
+#[allow(clippy::type_complexity)]
+fn op_table() -> &'static (
+    FxHashMap<&'static str, ConcreteOpInfo>,
+    FxHashMap<std::any::TypeId, &'static str>,
+) {
+    static TABLE: std::sync::OnceLock<(
+        FxHashMap<&'static str, ConcreteOpInfo>,
+        FxHashMap<std::any::TypeId, &'static str>,
+    )> = std::sync::OnceLock::new();
     TABLE
         .get_or_init(|| {
             let mut m = FxHashMap::default();
+            let mut by_ty = FxHashMap::default();
             macro_rules! ops {
                 ($($op:ty),* $(,)?) => {
                     $(
-                        m.insert(
-                            <$op as Op>::get_opid_static().to_string(),
-                            <$op as Op>::get_concrete_op_info(),
-                        );
+                        let name: &'static str =
+                            Box::leak(<$op as Op>::get_opid_static().to_string().into_boxed_str());
+                        m.insert(name, <$op as Op>::get_concrete_op_info());
+                        by_ty.insert(std::any::TypeId::of::<$op>(), name);
                     )*
                 };
             }
@@ -696,10 +717,8 @@ fn op_info_by_name(name: &str) -> Option<ConcreteOpInfo> {
                 BlockAddressOp,
                 VAArgOp,
             );
-            m
+            (m, by_ty)
         })
-        .get(name)
-        .copied()
 }
 
 // ---- Encoder ----
@@ -992,13 +1011,13 @@ impl<'a> Encoder<'a> {
                     .unwrap_or(ident_str);
                 let idx = self.attrs.len() as u32;
                 self.attrs.push(SerAttr::CalleeSym(sym));
-                out.push((k.to_string(), idx));
+                out.push((k.as_ref().to_owned(), idx));
                 continue;
             }
             if attr_get(self.ctx, id).downcast_ref::<GivenNamesAttr>().is_some() {
                 continue;
             }
-            out.push((k.to_string(), self.enc_attr(id)?));
+            out.push((k.as_ref().to_owned(), self.enc_attr(id)?));
         }
         Some(out)
     }
@@ -1278,9 +1297,8 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
         let raw_ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
         let mut ops = Vec::with_capacity(raw_ops.len());
         for o in raw_ops {
-            let opid = Operation::get_opid(o, ctx).to_string();
-            // Verify the op can be reconstructed on decode.
-            op_info_by_name(&opid)?;
+            // An op the decoder can rebuild, by its name in the table.
+            let opid = std::borrow::Cow::Borrowed(op_name(o, ctx)?);
             let (rtypes_h, opnds_v, succs_b, attrs_d) = {
                 let or = o.deref(ctx);
                 (
