@@ -3926,7 +3926,13 @@ fn s_ovkill2(p: &mut Pipe, an: &mut Analysis) -> usize {
 
 // `brif (icmp x <u 0x80)` / `brif (icmp x <s 0)` sign-bit tests →
 // `brif (band v, 1<<b)` — see `clifpeep::sgntest`.
+// Skipped on wasm: `i32.const k; i32.and; i32.const 0; i32.ne; br_if` is
+// larger than `i32.const k; i32.lt_u; br_if` (-86 B on wasmbench, geomean flat
+// 0.930x under `--perturb=8`).
 fn s_sgntest(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if p.target.is_wasm() {
+        return 0;
+    }
     clifpeep::sgntest(&mut p.clctx.func)
 }
 
