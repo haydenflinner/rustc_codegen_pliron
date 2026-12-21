@@ -1095,6 +1095,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   predecessor is an in-loop block that only jumps into it (`=2` pads
   that block instead). Tests `rangefold_early.rs`, `align_jmpft.rs`;
   `docs/history/2026-12-21-chars-alpha-attrib.md`.
+- `PLIRON_SELCHAIN_EARLY=1`, `PLIRON_SELEQ_EXT=1` (opt-in, 2026-12-21) —
+  `clifpeep` folds `select c, (x + a), (x + b)` to `x + select c, a, b`
+  before the mid-pipeline egraph shares `x + a` between the arms (the late
+  `selchain` step did it until that egraph went default), and `sel_eqchain`
+  decides an arm that is a compare as a value (`zext(x+3 == k)` is 0 where
+  `x-5 == k`), with `zext(b) + K` then `select b, K+1, K` (aarch64
+  `csinc`). eqbug's accumulator: `bench/run.sh` +17.5% -> +11.4% against
+  LLVM, the kernels' other code unchanged; std 6 functions change.
+  Tests `pliron-clif-opt/tests/selchain_early.rs`;
+  `docs/history/2026-12-21-eqbug-selchain.md`.
 - `PLIRON_PUNROLL_SEARCH=1` (opt-in) — `punroll` also group-unrolls
   search loops (a data exit into warm code: `position`, `any`,
   `take_while(..).count()`). Off by default without a measured trip

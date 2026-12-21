@@ -3486,7 +3486,45 @@ fn sel_eqchain(func: &mut Function, inst: Inst, args: [Value; 3]) -> bool {
         }
         return true;
     }
+    // `PLIRON_SELEQ_EXT`: the arm is the compare itself as a value,
+    // `uextend (icmp ..)` or the bare `icmp`: the same fact decides it, and
+    // the arm becomes its constant. eqbug's `if x+3==k {a+=1} if x-5!=k
+    // {a+=2}` is `select (x-5 != k), (e + 2), e` with `e = zext(x+3 == k)`,
+    // and `e` is 0 where `x-5 == k`; with the arm a constant `e` has one
+    // use left and `e + 2` lowers as `cinc` (LLVM's `cinc; csel xzr`).
+    if seleq_ext_on() {
+        let ty = func.dfg.value_type(inner);
+        let c1 = match func.dfg.value_def(inner).inst().map(|i| func.dfg.insts[i]) {
+            Some(InstructionData::Unary {
+                opcode: Opcode::Uextend,
+                arg,
+            }) => func.dfg.resolve_aliases(arg),
+            Some(InstructionData::IntCompare { .. }) => inner,
+            _ => return false,
+        };
+        if ty.is_int()
+            && !ty.is_vector()
+            && let Some((eq1, x1, a1, k1)) = icmp_chain(func, c1)
+            && func.dfg.resolve_aliases(x1) == x2
+            && let Some(v) = eq_decided(func, func.dfg.value_type(k1).bits(), a1, k1, a2, k2)
+        {
+            let kv = FuncCursor::new(func).at_inst(inst).ins().iconst(ty, (v == eq1) as i64);
+            if let InstructionData::Ternary { args, .. } = &mut func.dfg.insts[inst] {
+                args[arm_i] = kv;
+            }
+            return true;
+        }
+    }
     false
+}
+
+/// `PLIRON_SELEQ_EXT` (opt-in): `sel_eqchain` decides an arm that is a
+/// compare as a value, and `selchain` turns `uextend(b) + K` into
+/// `select b, K+1, K` (aarch64 `cinc`). Read once.
+fn seleq_ext_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_SELEQ_EXT", "1"));
+    *ON
 }
 
 /// Late select folds, after `mergechain` joins the blocks that kept a
@@ -3550,6 +3588,24 @@ pub fn selchain(func: &mut Function) -> usize {
                         };
                         let (k1, k2) = (keval(pos.func, sa[1])?, keval(pos.func, sa[2])?);
                         Some((sa[0], k1.wrapping_add(k), k2.wrapping_add(k)))
+                    });
+                    // `PLIRON_SELEQ_EXT`: `iadd (uextend b), K`, `b` a
+                    // 0/1 `i8` and the extension used only here, is
+                    // `select b, K+1, K`: one `csinc` on aarch64 instead
+                    // of `cset; add`.
+                    let hit = hit.or_else(|| {
+                        if !seleq_ext_on() {
+                            return None;
+                        }
+                        (0..2).find_map(|i| {
+                            let k = keval(pos.func, args[i ^ 1])?;
+                            let ev = pos.func.dfg.resolve_aliases(args[i]);
+                            if u.get(&ev).copied().unwrap_or(0) != 1 {
+                                return None;
+                            }
+                            let b = uext01(pos.func, ev)?;
+                            Some((b, k.wrapping_add(1), k))
+                        })
                     });
                     if let Some((c, a, b)) = hit {
                         let ty = pos.func.dfg.value_type(pos.func.dfg.first_result(inst));
@@ -8627,6 +8683,7 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
     let selnot_on = crate::pass_enabled("PLIRON_SELNOT");
     let minmax_on = crate::pass_enabled("PLIRON_MINMAX");
     let seladd = crate::pass_enabled("PLIRON_SELADD");
+    let selop_early = pliron_cfg::env_is("PLIRON_SELCHAIN_EARLY", "1");
     let vmax_on = crate::pass_enabled("PLIRON_VMAX");
     let bittab_on = crate::pass_enabled("PLIRON_BITTAB");
     let icmpeq = crate::pass_enabled("PLIRON_ICMPEQFOLD");
@@ -9006,6 +9063,22 @@ pub fn run(func: &mut Function, x64: bool) -> usize {
                     // if x-5!=k {a+=2}` only ever applies `+2`. Rewrite
                     // the outer arm to the nested select's dead arm.
                     if sel_eqchain(pos.func, inst, args) {
+                        n += 1;
+                        continue;
+                    }
+                    // `select c, (x + a), (x + b)` → `x + select c, a, b`
+                    // (`PLIRON_SELCHAIN_EARLY`): `selchain`'s fold, before
+                    // the egraph reassociates `x + (y + k)` to `(x + y) + k`
+                    // and shares `x + y` between the arms, which leaves
+                    // `select c, s + k, s` on a loop-carried sum. jumpthread
+                    // copies a merge's `acc + p` into both arms of eqbug's
+                    // `if .. { a += 4 }`: add, add, csel on the
+                    // accumulator per trip instead of one add.
+                    if selop_early
+                        && let Some((x, ra, rb)) = sel_common_add(pos.func, args, &mut uses)
+                    {
+                        let sv = pos.ins().select(args[0], ra, rb);
+                        pos.func.replace(inst).iadd(x, sv);
                         n += 1;
                         continue;
                     }

@@ -110,6 +110,9 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   at most `4-6%` of the CLIF pipeline
   ([`history/2026-12-21-memcpyopt-and-lto-encode.md`](history/2026-12-21-memcpyopt-and-lto-encode.md),
   [`history/2026-12-21-shared-analyses-scope.md`](history/2026-12-21-shared-analyses-scope.md)).
+  The CFG/domtree/loop part of that reuse is now in (`ce4f59a9`, vendored
+  `analysis_memo.rs`, byte-identical): regex-automata `-1.6%` instructions on
+  the whole compile, `-3.3%` in `clif-check bench` on its corpus.
   **SIZ total `4,240,199 B` vs LLVM `4,272,846 B` = `0.9924x` — pliron smaller outright**;
   `ctime-v3` per-crate geomean `1.136x`, all 14 crates under `1.40x`.
 - **Correctness at freeze**: `gate.py` **162/162** (unit, waffle, wasm smoke, debuginfo,
@@ -928,19 +931,18 @@ in the scoreboard and in the linked history files.
   exit's `i == max` check used to fail the free-var cone check).
   Same-state A/B −16%.
   History: `history/2026-11-05-bunroll-lcssa-varint.md`.
-- **`eqbug` native.** Root-caused: the kernel is ALU-port-bound
-  (~5 int ops/cycle) and our loop executes ~6 more ALU ops/iter than
-  LLVM's. The difference is `black_box` materialisation: LLVM lowers it
-  to a `strb`/`ldrb` stack round-trip, so every narrow operand arrives
-  pre-truncated — zero standalone `uxtb`/`uxth` in the loop (the wrap
-  semantics then ride the compares' flag-extension for free). Ours is a
-  zero-cost op on native, so each of the six narrow values pays one
-  ALU-port `uxtb`/`uxth`. Loop shape is irrelevant: a `while` rewrite
-  producing the ideal single-block form (`add x,x,#1` in place, one
-  `b.lt`) timed *slower* than the `for` version. Fixing this means
-  forcing `black_box` through byte memory on native too — a deliberate
-  divergence (the wasm path already does it), not a bug.
-  History: `history/2026-10-27-slow-kernels.md`.
+- **`eqbug` native.** 1.175x -> 1.114x (`bench/run.sh`, 2026-12-21) with
+  `PLIRON_SELEQ_EXT` and `PLIRON_SELCHAIN_EARLY`. The 1.07 -> 1.19 jump of
+  2026-11-04..07 was the mid-pipeline egraph's default flip (`31d01f58`), not
+  a size knob: it reassociates `acc + (a + 4)` and shares `acc + a` between the
+  two arms jumpthread built, so the late `SELCHAIN` fold no longer matched and
+  the accumulator paid `add #4; csel` every trip. The two knobs restore the
+  pre-flip code exactly (6.315G instructions in the standalone, as with
+  `PLIRON_EGRAPH=0`). What is left is the old cause: five `uxtb`/`uxth` from
+  the narrow `black_box` results (42 ALU ops a trip against LLVM's 38 plus
+  11 loads and stores); LLVM gets them free from its `strb`/`ldrb` barrier.
+  History: `history/2026-12-21-eqbug-selchain.md`,
+  `history/2026-10-27-slow-kernels.md`.
 - **Register pressure from loop-invariant hoists.** `PLIRON_ELABLOOPS=1`
   (vendored Cranelift egraph elaboration) hoists correctly and helps
   `parse_only`, but costs `strwork` spills. It stays opt-in until the
@@ -2781,8 +2783,9 @@ Ranked by expected card gain per effort. Each item links its evidence.
    pipeline job.
 7. **Pressure-aware loop-invariant hoisting**, so `PLIRON_ELABLOOPS` can
    be default-on.
-8. **`eqbug` is port-bound, not shape-bound** (see above) — the only
-   remaining lever is `black_box` materialisation; `uxtb` after
+8. **`eqbug` is port-bound** once the select folds are back (see above,
+   2026-12-21: 1.114x) — the only remaining lever is `black_box`
+   materialisation; `uxtb` after
    `zeroext` bool call results (trust the callee's extension on Apple
    arm64) is worth its own look elsewhere.
 9. **Compile time on giant functions**: per-instruction cost of the top
