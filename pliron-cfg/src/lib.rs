@@ -1290,6 +1290,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // Wasm `wasmsimd.wasm` -454 B (-3.2%), 11/15 functions sp=0
     // (docs/history/2026-12-20-wasm-simd-loadfwd.md). Off: `PLIRON_VEC_LOADFWD=0`.
     "PLIRON_VEC_LOADFWD",
+    // Lower native 128-bit float vector `simd_fmin`/`simd_fmax` via
+    // `llvm.minnum`/`llvm.maxnum` (`vecsel::fminmax_num`). Matches stock LLVM
+    // bit-for-bit on +-0.0 ties and NaN propagation/payloads; wasmsimd -240 B.
+    // Off: `PLIRON_VSIMD_FMINMAX=0`.
+    "PLIRON_VSIMD_FMINMAX",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
