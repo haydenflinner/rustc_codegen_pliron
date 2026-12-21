@@ -1321,6 +1321,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // `vec![0.0; N]`: `k_matmul_prep` 1,255 -> 357 B, wasmbench -898 B).
     // Off: `PLIRON_BITCAST_FOLD=0`.
     "PLIRON_BITCAST_FOLD",
+    // Allow `tailmerge` (plus a late pass before `tailmergep`) to merge small
+    // identical `store; jump exit` blocks whose successor returns (e.g. `sret`
+    // `return None` blocks in `grisu`). wasmbench -327 B (`grisu -171 B`,
+    // `dragon -45 B`, `tokenize -41 B`), geomean flat 0.933x under `--perturb=8`.
+    // Off: `PLIRON_TAILMERGE_STORE=0`.
+    "PLIRON_TAILMERGE_STORE",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
