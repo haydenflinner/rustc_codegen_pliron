@@ -339,12 +339,13 @@ fn build_reachable_preds(
                     }
                 }
             }
-            InstructionData::BranchTable { table, .. } => {
-                for bc in func.dfg.jump_tables[table].all_branches() {
+            _ => {
+                for bc in func.dfg.insts[t]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
                     table_target.insert(bc.block(&func.dfg.value_lists));
                 }
             }
-            _ => {}
         }
     }
     (dom, preds, all_preds, table_target)
@@ -1069,12 +1070,13 @@ fn thread_const_edges(func: &mut Function, dead: &FxHashSet<Block>) -> usize {
                     preds[bc.block(&func.dfg.value_lists)].push((t, k as u8));
                 }
             }
-            InstructionData::BranchTable { table, .. } => {
-                for bc in func.dfg.jump_tables[table].all_branches() {
+            _ => {
+                for bc in func.dfg.insts[t]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                {
                     table_target.insert(bc.block(&func.dfg.value_lists));
                 }
             }
-            _ => {}
         }
     }
     let all_quiet = |func: &Function, b: Block| {
@@ -1684,5 +1686,67 @@ mod tests {
         cur.ins().return_(&[ret]);
 
         assert_eq!(thread_phi_cmp(&mut func), 0);
+    }
+
+    /// A join block entered by a `try_call` (normal return or exception edge)
+    /// must be treated as a `table_target` so `thread_phi_cmp` neither appends
+    /// an unmatched block param nor corrupts the `try_call` argument count.
+    /// Regression for `literate-seal`/`literate-mls`/`literate-eval-gen` ICE
+    /// at `remove_constant_phis.rs:299` (`edge.args.len() != dst_formals.len()`).
+    #[test]
+    fn phicmp_skips_try_call_target() {
+        use cranelift_codegen::ir::{
+            BlockArg, BlockCall, ExceptionTableData, ExceptionTableItem, ExtFuncData,
+            ExternalName,
+        };
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(types::I8));
+        sig.returns.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let mut csig = Signature::new(CallConv::SystemV);
+        csig.returns.push(AbiParam::new(types::I32));
+        let sig_ref = func.import_signature(csig);
+        let uname = func.declare_imported_user_function(
+            cranelift_codegen::ir::UserExternalName::new(0, 1),
+        );
+        let callee = func.import_function(ExtFuncData {
+            name: ExternalName::user(uname),
+            signature: sig_ref,
+            colocated: false,
+            patchable: false,
+        });
+        let [entry, ascii, callb, lpad, join] = [(); 5].map(|_| func.dfg.make_block());
+        for b in [entry, ascii, callb, lpad, join] {
+            func.layout.append_block(b);
+        }
+        let b0 = func.dfg.append_block_param(entry, types::I8);
+        let cp = func.dfg.append_block_param(join, types::I32);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(entry);
+        let k128 = cur.ins().iconst(types::I8, -128);
+        let is_ascii = cur.ins().icmp(IntCC::UnsignedLessThan, b0, k128);
+        cur.ins().brif(is_ascii, ascii, &[], callb, &[]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(ascii);
+        let ext = cur.ins().uextend(types::I32, b0);
+        cur.ins().jump(join, &[ext.into()]);
+        let normal = BlockCall::new(join, [BlockArg::TryCallRet(0)], &mut func.dfg.value_lists);
+        let eh = BlockCall::new(lpad, [], &mut func.dfg.value_lists);
+        let et = func.dfg.exception_tables.push(ExceptionTableData::new(
+            sig_ref,
+            normal,
+            [ExceptionTableItem::Default(eh)],
+        ));
+        FuncCursor::new(&mut func).at_bottom(callb).ins().try_call(callee, &[], et);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(lpad);
+        let neg1 = cur.ins().iconst(types::I32, -1);
+        cur.ins().jump(join, &[neg1.into()]);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(join);
+        let k127 = cur.ins().iconst(types::I32, 127);
+        let cmp = cur.ins().icmp(IntCC::UnsignedLessThanOrEqual, cp, k127);
+        let ret = cur.ins().uextend(types::I32, cmp);
+        cur.ins().return_(&[ret]);
+
+        assert_eq!(thread_phi_cmp(&mut func), 0);
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        cranelift_codegen::verify_function(&func, &flags).unwrap();
     }
 }
