@@ -493,6 +493,18 @@ pub const DEFAULT_ON: &[&str] = &[
     // 8/8 `ctime-v2` SHA-256 byte-identical; `regex-wasm` RSS 300.2 -> 292.4 MiB.
     // `=0` restores the `ascent!` run.
     "PLIRON_NOWRITE_FAST",
+    // 2026-12-20: `PLIRON_JT_REUSE_PARAM`: `jumpthread::round`'s export
+    // `repair` path checks whether `s` already has a block param carrying the
+    // exact same value across `term`, every `extra` edge, and the retargeted
+    // edge before appending a new param. Eliminates shift-register duplicate
+    // params (miniz_oxide `decompress_with_limit` had 60 params on `block1488`,
+    // mostly copies of `(v8427, v8647)` and `(v6623, v6799, v6975)` added on
+    // every `jtr` round): dwl `15,184 -> 9,808 B` (`-5,376 B` / `-35.4%`),
+    // max params `60 -> 10`, spills `781/798 -> 200/192`, frame `0x250 -> 0x120`;
+    // `ctime-v3` `SIZ 1.1896 -> 1.1811` (13/14 crates byte-identical);
+    // `rust-compression` `-4,800 B`, wall `0.969x`, cyc `0.974x`, ins `1.000x`
+    // (other 7 heldout binaries byte-identical). `=0` disables.
+    "PLIRON_JT_REUSE_PARAM",
     // 2026-12-19: `PLIRON_REPART_PRUNE_FREF`: after `cut_copies` and
     // `add_copy_closure` finish, demote single-foreign-copy (`<= 1`)
     // `repart`-promoted `Internal -> External/Hidden` roots back to
