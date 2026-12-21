@@ -25,6 +25,7 @@ use cranelift_codegen::entity::SecondaryMap;
 use cranelift_codegen::ir::{Block, FuncRef, Function, Inst, InstructionData, Opcode, Value};
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::rc::Rc;
 
 use crate::loadfwd::{self, Root};
 
@@ -741,8 +742,12 @@ pub fn run(
     // `Root::V` — including isolated noalias params, whose pointee is
     // caller memory — but not stack slots, which die with the frame.
     // Unreachable/tarpit ends demand nothing.
-    let mut inn: SecondaryMap<Block, Demands> = SecondaryMap::new();
-    let mut out: SecondaryMap<Block, Demands> = SecondaryMap::new();
+    // States are shared, not copied: a block with one successor starts
+    // from that successor's `inn` as is, and a block without memory ops
+    // passes it through unchanged. On regex-automata's 2k-block PikeVM
+    // bodies the two deep copies per pop were most of the fixpoint.
+    let mut inn: SecondaryMap<Block, Rc<Demands>> = SecondaryMap::new();
+    let mut out: SecondaryMap<Block, Rc<Demands>> = SecondaryMap::new();
     // `done[b]`: `inn[b]` already includes `transfer(out[b])` — so a pop
     // where `out[b]` is unchanged needs no re-transfer, just the merge
     // check. Without it the fixpoint re-transfers every block on every
@@ -781,26 +786,31 @@ pub fn run(
         // never-written `inn` entry is the empty `Demands`, same thing.
         // Clone the first successor directly instead of rehashing every
         // entry from an empty `Demands`.
-        let mut succs = cfg.succ_iter(b);
-        let mut d = if let Some(s0) = succs.next() {
-            let mut d = inn[s0].clone();
-            d.top_non_stack |= ret_exit;
-            let mut cov_changed = false;
-            for s in succs {
-                let i = &inn[s];
-                isect(&mut d.cov, &i.cov);
-                cov_changed = true;
-                d.union(i);
+        let mut succs = cfg.succ_iter(b).peekable();
+        let d: Rc<Demands> = if let Some(s0) = succs.next() {
+            if succs.peek().is_none() && (!ret_exit || inn[s0].top_non_stack) {
+                // One successor and nothing to add: its state as is.
+                inn[s0].clone()
+            } else {
+                let mut d = (*inn[s0]).clone();
+                d.top_non_stack |= ret_exit;
+                let mut cov_changed = false;
+                for s in succs {
+                    let i = &*inn[s];
+                    isect(&mut d.cov, &i.cov);
+                    cov_changed = true;
+                    d.union(i);
+                }
+                if cov_changed {
+                    d.ncov = d.cov.values().map(Vec::len).sum();
+                }
+                Rc::new(d)
             }
-            if cov_changed {
-                d.ncov = d.cov.values().map(Vec::len).sum();
-            }
-            d
         } else {
-            Demands {
+            Rc::new(Demands {
                 top_non_stack: ret_exit,
                 ..Demands::default()
-            }
+            })
         };
         // The old sweep also unioned `out[b]` back in (widen demands,
         // intersect coverage) to stop a store-demand flip-flop from
@@ -809,22 +819,28 @@ pub fn run(
         // `din.union(old)`/`cov.retain(old)` — and since every `inn`
         // entry only grows demands and shrinks coverage, the succ merge
         // already subsumes the old `out[b]`: re-unioning it is a no-op.
-        if done[b] && out[b] == d {
+        if done[b] && (Rc::ptr_eq(&out[b], &d) || *out[b] == *d) {
             continue;
         }
-        let mut din = d.clone();
-        transfer(&ops[b], &mut din, iso, None);
         // `done` is also "inn[b] was computed": only then does the old
         // state widen this result — the flip-flop guard. A first visit
         // keeps its coverage whole, else `∩ empty` would erase it.
-        if done[b] {
-            din.union(&inn[b]);
-            isect(&mut din.cov, &inn[b].cov);
-            din.ncov = din.cov.values().map(Vec::len).sum();
-        }
+        let din: Rc<Demands> = if ops[b].is_empty() && !done[b] {
+            // `transfer` of no ops is the identity.
+            d.clone()
+        } else {
+            let mut din = (*d).clone();
+            transfer(&ops[b], &mut din, iso, None);
+            if done[b] {
+                din.union(&inn[b]);
+                isect(&mut din.cov, &inn[b].cov);
+                din.ncov = din.cov.values().map(Vec::len).sum();
+            }
+            Rc::new(din)
+        };
         out[b] = d;
         done[b] = true;
-        if din != inn[b] {
+        if !Rc::ptr_eq(&din, &inn[b]) && *din != *inn[b] {
             inn[b] = din;
             for p in cfg.pred_iter(b) {
                 if seen[p.block] && !inq[p.block] {
@@ -868,7 +884,7 @@ pub fn run(
     // Only a block holding a killable store can produce a dead inst —
     // skip the re-transfer for every other reachable block.
     for &b in &store_blks {
-        let mut d = out[b].clone();
+        let mut d = (*out[b]).clone();
         if dump {
             if pliron_cfg::tracing_on() {
                 tracing::info!(target: "pliron::dse", "  sweep {b:?} out locs={:?} tops={}/{}", d.locs, d.top_non_iso, d.top_non_stack)
