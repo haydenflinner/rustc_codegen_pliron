@@ -2775,6 +2775,11 @@ pub fn run(
     let twopass_spec = crate::env_is("PLIRON_INLINE_TWOPASS_SPEC", "1");
     let twopass_nosave = crate::env_is("PLIRON_INLINE_TWOPASS_NOSAVE", "1");
     let twopass_keep_slotmem = crate::env_is("PLIRON_INLINE_TWOPASS_SLOTMEM", "1");
+    let twopass_fanin_raw = crate::env_is("PLIRON_INLINE_TWOPASS_FANIN", "1");
+    let twopass_nonoret = crate::env_is("PLIRON_INLINE_TWOPASS_NONORET", "1");
+    let twopass_rt_cap: usize = crate::env_get("PLIRON_INLINE_TWOPASS_RT_CAP")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let twopass_growth: usize = crate::env_get("PLIRON_INLINE_TWOPASS_GROWTH")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| twopass_t.saturating_mul(GROWTH_MULT));
@@ -3861,21 +3866,36 @@ pub fn run(
                             lean_memo.insert(cs.clone(), v);
                             v
                         };
-                        let rc = twopass_score(lc.n, lc.ncalls, ci.nwarm, twopass_warmcall, twopass_callw);
-                        let rt = twopass_threshold(
+                        let eff_calls = if twopass_nonoret {
+                            lc.ncalls.saturating_sub(lc.noret_calls)
+                        } else {
+                            lc.ncalls
+                        };
+                        let rc = twopass_score(lc.n, eff_calls, ci.nwarm, twopass_warmcall, twopass_callw);
+                        let mut rt = twopass_threshold(
                             t,
                             site_save,
                             limit,
                             twopass_t,
                             twopass_mode == 2 && twopass_nosave,
                         );
+                        if twopass_rt_cap > 0
+                            && eff_calls > 0
+                            && !loops
+                                .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                                .contains(&b)
+                        {
+                            rt = rt.min(twopass_t.saturating_mul(twopass_rt_cap));
+                        }
                         if twopass_mode == 2 {
                             twopass_active = true;
                             twopass_hit = true;
                             lean_n = lc.n;
                             cost = rc;
                             t = rt;
-                            eff_sn = lc.n;
+                            if !twopass_fanin_raw {
+                                eff_sn = lc.n;
+                            }
                             // Keep `eff_t` at the unscaled `t` budget for `fanin`:
                             // scaling it down to `rt` (0.53x at T=170) falsely
                             // rejected pure-SIMD leaves like `tiny_skia`'s
@@ -3886,7 +3906,9 @@ pub fn run(
                             twopass_hit = true;
                             lean_n = lc.n;
                             t = cost;
-                            eff_sn = lc.n;
+                            if !twopass_fanin_raw {
+                                eff_sn = lc.n;
+                            }
                             grow = lc.n;
                         }
                     }

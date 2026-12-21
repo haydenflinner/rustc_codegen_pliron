@@ -65,13 +65,13 @@ fn constant_actuals_shrink_the_callee() {
 
     let (x, c) = (fparams[0], fparams[1]);
     // Nothing known: the cond_br, four ops and two returns.
-    assert_eq!(spec_cost(ctx, &st, f, &[x, c]), SpecCost { n: 7, ncalls: 0 });
+    assert_eq!(spec_cost(ctx, &st, f, &[x, c]), SpecCost { n: 7, ncalls: 0, noret_calls: 0 });
     // `c` false: only `return x` is left.
-    assert_eq!(spec_cost(ctx, &st, f, &[x, k0]), SpecCost { n: 1, ncalls: 0 });
+    assert_eq!(spec_cost(ctx, &st, f, &[x, k0]), SpecCost { n: 1, ncalls: 0, noret_calls: 0 });
     // `c` true: the arithmetic arm and its return.
-    assert_eq!(spec_cost(ctx, &st, f, &[x, k1]), SpecCost { n: 5, ncalls: 0 });
+    assert_eq!(spec_cost(ctx, &st, f, &[x, k1]), SpecCost { n: 5, ncalls: 0, noret_calls: 0 });
     // `c` true and `x` = 3: the arm folds to a constant.
-    assert_eq!(spec_cost(ctx, &st, f, &[k3, k1]), SpecCost { n: 1, ncalls: 0 });
+    assert_eq!(spec_cost(ctx, &st, f, &[k3, k1]), SpecCost { n: 1, ncalls: 0, noret_calls: 0 });
 }
 
 // `lean_cost` (`PLIRON_INLINE_LEAN`): the callee as the code generator
@@ -108,12 +108,12 @@ fn lean_cost_leaves_out_slot_traffic_and_dead_ops() {
     st.consts.insert(fops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
     let pure = pliron_ir_opt::cleanup::Pure::new();
     // The raw walk: store, load, sub, icmp, add, return.
-    assert_eq!(spec_cost(ctx, &st, f, &[x]), SpecCost { n: 6, ncalls: 0 });
+    assert_eq!(spec_cost(ctx, &st, f, &[x]), SpecCost { n: 6, ncalls: 0, noret_calls: 0 });
     // The slot is not known to be one: only the dead `sub`/`icmp` pair goes.
-    assert_eq!(lean_cost(ctx, &st, f, &pure), SpecCost { n: 4, ncalls: 0 });
+    assert_eq!(lean_cost(ctx, &st, f, &pure), SpecCost { n: 4, ncalls: 0, noret_calls: 0 });
     // A local slot: its store and load go too; `add` and `return` are left.
     st.allocas.insert(slot, (4, 4));
-    assert_eq!(lean_cost(ctx, &st, f, &pure), SpecCost { n: 2, ncalls: 0 });
+    assert_eq!(lean_cost(ctx, &st, f, &pure), SpecCost { n: 2, ncalls: 0, noret_calls: 0 });
 }
 
 // `specmem` (`PLIRON_INLINE_SPECMEM`): a constant that round-trips
@@ -168,5 +168,5 @@ fn mem_carried_constants_fold_with_specmem() {
     // live arm goes too.
     let mem = spec_cost_mem(ctx, &st, f, &[], true);
     assert!(mem.n < plain.n, "specmem {mem:?} should beat plain {plain:?}");
-    assert_eq!(mem, SpecCost { n: 2, ncalls: 0 });
+    assert_eq!(mem, SpecCost { n: 2, ncalls: 0, noret_calls: 0 });
 }

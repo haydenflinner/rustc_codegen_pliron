@@ -39,6 +39,8 @@ use crate::types::{TyK, classify};
 pub struct SpecCost {
     pub n: usize,
     pub ncalls: usize,
+    /// Subset of `ncalls` whose callee is marked noreturn (`panic_*`, etc.).
+    pub noret_calls: usize,
 }
 
 fn width(ctx: &Context, v: Value) -> Option<u32> {
@@ -1157,6 +1159,9 @@ fn cost_of_ref(
                 cost.n += 1;
                 if Operation::is_op::<CallOp>(op, ctx) {
                     cost.ncalls += 1;
+                    if st.calls.get(op).is_some_and(|i| i.noret) {
+                        cost.noret_calls += 1;
+                    }
                 }
             }
         }
