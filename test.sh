@@ -660,6 +660,7 @@ t_closurehint() {
     (
       [ $f = off ] && export PLIRON_CLOSURE_HINT=0
       PLIRON_INLINE_LOOPENG_LEAF=0 \
+      PLIRON_INLINE_TWOPASS=0 \
       PLIRON_REMARKS=$out/closurehint_$f.rem \
         rustc $BE --edition 2021 -O -C codegen-units=1 tests/closurehint/main.rs -o $out/closurehint_$f$exe
     ) && $out/closurehint_$f$exe | diff --strip-trailing-cr - tests/closurehint/expected.out || return 1
@@ -875,7 +876,7 @@ t_inlinerecself() {
     rm -f $out/inlinerecself_$f.log
     local k=0
     [ $f = on ] && k=1
-    PLIRON_INLINE_RECSELF=$k PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O tests/inlinerecself/main.rs -o $out/inlinerecself_$f$exe 2> $out/inlinerecself_$f.log || { tail -20 $out/inlinerecself_$f.log >&2; return 1; }
+    PLIRON_INLINE_TWOPASS=0 PLIRON_INLINE_RECSELF=$k PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O tests/inlinerecself/main.rs -o $out/inlinerecself_$f$exe 2> $out/inlinerecself_$f.log || { tail -20 $out/inlinerecself_$f.log >&2; return 1; }
     $out/inlinerecself_$f$exe | diff --strip-trailing-cr - tests/inlinerecself/expected.out || return 1
   done
   grep -aqE ' -> .*5patch: n=[0-9]+ .*reject \(score\)' $out/inlinerecself_off.log || { echo "inlinerecself: patch inlined even without the knob" >&2; return 1; }
@@ -888,7 +889,7 @@ t_inlinerecx() {
   # (PLIRON_INLINE_RECX): the sites cloned out of that inline stay calls
   # (66 sites into `defaulted` without the rule, 2 with it); output
   # matches stock rustc's.
-  PLIRON_INLINE_RECX=1 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O tests/inlinerecx/main.rs -o $out/inlinerecx$exe 2> $out/inlinerecx.log || { tail -20 $out/inlinerecx.log >&2; return 1; }
+  PLIRON_INLINE_TWOPASS=0 PLIRON_INLINE_RECX=1 PLIRON_TRACE=pliron::inline=debug rustc $BE --edition 2021 -O tests/inlinerecx/main.rs -o $out/inlinerecx$exe 2> $out/inlinerecx.log || { tail -20 $out/inlinerecx.log >&2; return 1; }
   local n; n=$(grep -acE '9defaulted.* -> .*: accept' $out/inlinerecx.log)
   if [ "$n" -gt 8 ]; then echo "inlinerecx: $n sites inlined into defaulted, the clone cycle was unrolled" >&2; return 1; fi
   # On Windows the same sites are rejected earlier (score/ineligible)
