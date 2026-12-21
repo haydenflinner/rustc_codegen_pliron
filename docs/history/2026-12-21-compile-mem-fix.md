@@ -12,8 +12,16 @@ repeated runs agree to about 2 MiB of RSS and about 1% of CPU.
 | item | status | effect |
 |---|---|---|
 | 1. return freed pages | **default on**: `PLIRON_JEDECAY` (`cead7909`); opt-in `PLIRON_JEPURGE` | MEM geomean (memprobe, 14 inputs) **1.089x -> 1.008x**; CPU from -0.7% to +1.3% per crate; output identical |
-| 2. admission by IR ops | opt-in: `PLIRON_CGU_IOPS`, `PLIRON_CGU_AOPS` (`c1bc317d`) | no memory saved at the same wall time: the curve is the same one `PLIRON_CGU_INFLIGHT` gives; output byte-identical at every setting |
+| 2. admission by IR ops | opt-in: `PLIRON_CGU_IOPS`, `PLIRON_CGU_AOPS` (`9edc1ca2`) | no memory saved at the same wall time: the curve is the same one `PLIRON_CGU_INFLIGHT` gives; output byte-identical at every setting |
 | 3. IR bytes per op | measured; one fix tried and dropped | 238 B/op at submit; a peak of 317-395 B/op before `ircompact-postinline`; compacting during the inliner saves nothing measurable |
+
+The card's own tool, `harness/ctime.py --runs 3` at `df1ce3e9` with
+`PLIRON_JEDECAY` on, gives **MEM 1.013x** (`v2 1.014`, `v1 0.975`; the
+`b475b154` card had 1.087x), CMP 0.887x and SIZ 1.137x. Per crate: syn
+0.83x, regex-wasm 0.90x, serde-derive 0.94x, unicode-norm 0.94x. The
+worst are num-bigint 1.26x, aho-corasick 1.16x and regex-syntax 1.15x:
+these crates have 9 or more CGUs, and their gap is the IR in flight
+(item 2).
 
 ## Item 1: jemalloc retention
 

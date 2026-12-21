@@ -59,13 +59,13 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **111** | **108** | **94** | **91** | **102** | *100 (carried)* |
+| **111** | **108** | **99** | **91** | **102** | *100 (carried)* |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
 | SPD runtime speed | 30 | 0.860 | 111 | native **0.811** (19 kernels; `varint_postcard 0.595`, `iterw 0.608`, `contains_rng 0.779`, `nbody 0.802`, `chars_ascii 0.095`) · wasm **0.912** (16 kernels; `matmul 0.476`, `tokenize 0.689`, `iterw 0.772`) |
 | CMP compile time | 15 | 0.898 | 108 | 14 inputs, `ctime-v3` (`v2 0.891`, `v1 0.810`; `miniz-oxide 0.63x`, `regex-wasm 0.68x`, `kernels-wasm 0.68x`, `regex-syntax 0.77x`, **`syn 0.85x`**, `num-bigint 0.89x`, `aho-corasick 0.92x`, `unicode-norm 0.92x`, `gimli 0.94x` — **9/14 inputs faster than LLVM**; `regex-automata 1.33x` the remaining outlier) |
-| MEM compile memory | 10 | 1.087 | 94 | peak RSS, 14 inputs (`v2 1.103`, `v1 1.083`; down from `1.104` — and the giant-`cgu-1` dsa crates, the axis's worst case, now measure **`0.930x` stock** under default-on `PLIRON_CHUNK`, see below) |
+| MEM compile memory | 10 | 1.013 | 99 | peak RSS, 14 inputs, **`df1ce3e9` (`PLIRON_JEDECAY` on), `ctime.py --runs 3`** (`v2 1.014`, `v1 0.975`; was `1.087` / 94 at `b475b154`: jemalloc's 10 s retention of the main-thread arena returned, [`history/2026-12-21-compile-mem-fix.md`](history/2026-12-21-compile-mem-fix.md); `syn 0.83x`, `regex-wasm 0.90x`, `serde-derive 0.94x`, worst `num-bigint 1.26x`, `aho-corasick 1.16x`, `regex-syntax 1.15x`, the CGU-parallel IR in flight; the same run's CMP `0.887x`; the giant-`cgu-1` dsa crates measure **`0.930x` stock** under default-on `PLIRON_CHUNK`, see below) |
 | SIZ code size | 10 | 1.135 | 91 | machine code, 14 inputs + wasm module `1.12` (`v2 1.073`, `v1 1.039`; **total `ctime-v3` bytes `0.9924x` LLVM — smaller outright**; `syn 0.74x`, `gimli 0.87x` hold; per-crate worst now `serde-json 1.39x` down from `1.49x`, `miniz-oxide 1.30x` down from `1.50x`, `num-bigint 1.15x` down from `1.41x`) |
 | STK stack frames | 15 | 0.969 | 102 | `regex-syntax`, 348 shared fns — beats LLVM |
 | COR correctness | 20 | *1.000* | *100* | *carried; at freeze `b475b154`: macOS gate **162/162**, `big-vps` x64 gate **161/161**, corpus `~9,600` fns `0` bad / `0` panic both platforms, `34/34` tier-1+2 crates `0` pliron-only failures* |
@@ -108,6 +108,18 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   - **Crates with 3-7 CGUs**: jemalloc's 10 s dirty retention of our
     churn (kernels +20, miniz +14 MiB footprint) plus one CGU's IR at
     about 2x LLVM's module (serial residual +5..+19 MiB).
+- **Compile memory, fix round (`df1ce3e9`, macOS,
+  `history/2026-12-21-compile-mem-fix.md`)**:
+  - `PLIRON_JEDECAY` (default on) gives the retention back: MEM
+    1.087x -> **1.013x** (`ctime.py`). CPU changes by -0.7..+1.3% per
+    crate (page faults); a decay of 100 ms already keeps nearly all
+    the retention. Not yet measured on x86-64 Linux.
+  - Admission by IR ops (`PLIRON_CGU_IOPS`/`AOPS`, opt-in) is
+    byte-identical but only moves along the RSS/wall curve that
+    `INFLIGHT` gives. What is left of the gap on 9+-CGU crates is the
+    parallelism itself.
+  - IR is 238 B/op at submit. Compacting inside the inliner saves
+    nothing measurable.
   - **rustc's heap is identical**, and LLVM loses 82-199 MiB to arena
     spread on regex-automata and syn.
   - Fix candidates: purge at `doneB`, admit stage A by ops, IR density.
