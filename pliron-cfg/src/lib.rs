@@ -38,6 +38,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-21: sub-knobs for the two-pass refined inline cost model
+    // (`PLIRON_INLINE_TWOPASS=4`, `MODE=2`, `T=170`, `WARMCALL=0` in
+    // `DEFAULT_VALUES`; off switch: `PLIRON_INLINE_TWOPASS=0`).
+    // See `docs/history/2026-12-21-inline-cost-model-results.md`.
+    "PLIRON_INLINE_TWOPASS_SPEC",
+    "PLIRON_INLINE_TWOPASS_NOSAVE",
+    "PLIRON_INLINE_TWOPASS_SLOTMEM",
     // 2026-12-20: `PLIRON_EDGESEL_CMP`: walk up to 4 single-predecessor `brif`
     // hops in `edgesel::run` collecting canonicalized scalar `IntCC` facts and
     // fold implied `select` / `brif` ops (removes redundant `cmp x22, x21; csel`
@@ -1907,6 +1914,24 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // appbench-ext 0 petgraph symbols changed; x86-64 appbench-w11 -5,856 B
     // .text. Off switch: `PLIRON_PUNROLL_MAX=8` (or `=0` for none).
     ("PLIRON_PUNROLL_MAX", "2"),
+    // 2026-12-21: two-pass refined inline cost model (`!small && model` only;
+    // wasm stays untouched). Pass 1 filters `ci.n <= limit * 4`; Pass 2 scores
+    // with `clean_cost_ref_with` (internal `specmem`, retaining un-forwarded
+    // local-slot loads/stores, counting all calls at `CALL_OP_W`) against
+    // `twopass_threshold` with `T=170` and unscaled `fanin` budget (`eff_t`).
+    // Dual-platform wins (docs/history/2026-12-21-inline-cost-model-results.md):
+    // macOS ARM64 heldout 8/8: ins 0.9951x (-0.49%), wall 0.9964x (-0.36%),
+    // __text -14,272 B; appbench-ext 5/5: wall 1.018x (vs 1.080x), ins 1.080x
+    // (vs 1.083x), cyc 1.020x (vs 1.032x); native kernels 19/19 clean (hashmap
+    // +0.010%, hmget -0.082%, strwork -0.419%, chars_ascii -0.076%); x86-64
+    // appbench-w11 8/8: instructions:u 0.99786x (-0.214%), .text -29,540 B
+    // (sha256 -2.626%, toml_roundtrip -1.283%, serde_json -0.145%, tiny_skia
+    // +1.575% after keeping unscaled fanin budget); ctime-v3 14/14: CMP 0.994x,
+    // MEM 1.113x, SIZ 1.184x (wasm +0 B). Off switch: `PLIRON_INLINE_TWOPASS=0`.
+    ("PLIRON_INLINE_TWOPASS", "4"),
+    ("PLIRON_INLINE_TWOPASS_MODE", "2"),
+    ("PLIRON_INLINE_TWOPASS_T", "170"),
+    ("PLIRON_INLINE_TWOPASS_WARMCALL", "0"),
     // 2026-12-19: cap copied branch sites for loops with retained mid/latch
     // exits on wasm only. Native `sortw` regressed +18.6% insns under
     // `placement.py --copies 4 --stat min`, so native stays uncapped.
