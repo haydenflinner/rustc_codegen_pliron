@@ -5796,6 +5796,55 @@ fn peep_body_opts(
                     continue;
                 }
             }
+            // Quad: `i32.const M1; i32.and; i32.const M2; i32.and` -> keep the
+            // tighter mask when one mask is a subset of the other (e.g.
+            // `ireduce.i8` followed by `band 1`: `& 255; & 1` -> `& 1`).
+            if let (
+                Some(&(WPeek::Other, s2a, _, _)),
+                Some(&(WPeek::Other, s3a, e3a, _)),
+                Some(&(WPeek::Other, s4a, e4a, _)),
+            ) = (ins.get(wi + 1), ins.get(wi + 2), ins.get(wi + 3))
+            {
+                if b[s] == 0x41
+                    && b[s2a] == 0x71
+                    && b[s3a] == 0x41
+                    && b[s4a] == 0x71
+                    && !prel.iter().any(|&(pp, _)| pp == s3a)
+                {
+                    let dec_s32 = |sl: &[u8]| -> Option<i32> {
+                        let mut v = 0i32;
+                        let mut sh = 0u32;
+                        for (idx, &byte) in sl.iter().enumerate() {
+                            if idx >= 5 {
+                                return None;
+                            }
+                            v |= ((byte & 0x7f) as i32) << sh;
+                            sh += 7;
+                            if byte & 0x80 == 0 {
+                                if sh < 32 && (byte & 0x40) != 0 {
+                                    v |= !0i32 << sh;
+                                }
+                                return Some(v);
+                            }
+                        }
+                        None
+                    };
+                    if let (Some(m1), Some(m2)) = (dec_s32(&b[s + 1..e]), dec_s32(&b[s3a + 1..e3a])) {
+                        let both = m1 & m2;
+                        if both == m2 {
+                            nb.extend_from_slice(&b[s3a..e3a]);
+                            nb.extend_from_slice(&b[s4a..e4a]);
+                            wi += 4;
+                            continue;
+                        } else if both == m1 {
+                            nb.extend_from_slice(&b[s..e]);
+                            nb.extend_from_slice(&b[s2a..ins[wi + 1].2]);
+                            wi += 4;
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         // `set L; get L` is exactly `tee L` — decode fuses them, but
         // later passes keep creating adjacent pairs; catch them here.
@@ -6199,6 +6248,8 @@ mod wpeep_tests {
                 0x20, 0x01, 0x42, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x83, 0xa7, 0x1a,
                 0x20, 0x01, 0x42, 0x20, 0x87, 0xa7, 0xad, 0x1a, // >>_s32 quad
                 0x20, 0x01, 0x42, 0x00, 0x54, 0x1a, //      i64.lt_u 0 -> i32.const 0
+                0x20, 0x00, 0x41, 0xff, 0x01, 0x71, 0x41, 0x01, 0x71, 0x1a, // &255;&1 -> &1
+                0x20, 0x00, 0x41, 0x01, 0x71, 0x41, 0xff, 0x01, 0x71, 0x1a, // &1;&255 -> &1
             ],
         );
         let out = peep_body_opts(&b, &[], &[], 1, &opts(false, false)).unwrap();
@@ -6210,11 +6261,13 @@ mod wpeep_tests {
         );
         assert!(!has_seq(&out, &[0xac, 0xa7]), "ext+wrap: {out:02x?}");
         assert!(!has_seq(&out, &[0x41, 0x00, 0x6a]), "add0: {out:02x?}");
-        assert!(!has_seq(&out, &[0x71, 0x1a]), "and -1: {out:02x?}");
+        assert!(!has_seq(&out, &[0x41, 0x7f, 0x71]), "and -1: {out:02x?}");
         assert!(!has_seq(&out, &[0x71, 0xc0]), "mask+ext: {out:02x?}");
         assert!(!has_seq(&out, &[0x83, 0xa7]), "mask+wrap: {out:02x?}");
         assert!(!has_seq(&out, &[0x87, 0xa7]), "shr_s+wrap: {out:02x?}");
         assert!(has_seq(&out, &[0x42, 0x20, 0x88]), "quad: {out:02x?}");
+        assert!(!has_seq(&out, &[0x41, 0xff, 0x01, 0x71]), "double-and survived: {out:02x?}");
+        assert!(has_seq(&out, &[0x41, 0x01, 0x71, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x71, 0x1a]), "expected &1;&1: {out:02x?}");
         // The compare's result is i32 and its deeper operand must be
         // dropped — the `i64.const`/`missing drop` bugs from
         // sieve8u128work and flt2dec.
