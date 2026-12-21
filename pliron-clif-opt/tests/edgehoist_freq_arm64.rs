@@ -7,6 +7,8 @@
 //! into `lz4_flex::count_same_bytes` when `PLIRON_IVSCALE=1` or
 //! `step_ptr_backedge` emptied `block454`.
 
+#![cfg(target_arch = "aarch64")]
+
 use std::process::Command;
 use std::str::FromStr;
 
