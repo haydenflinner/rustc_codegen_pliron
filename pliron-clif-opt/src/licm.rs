@@ -112,7 +112,10 @@ fn peel_on() -> bool {
         2 => return false,
         _ => {}
     }
-    pliron_cfg::pass_enabled("PLIRON_LICM_PEEL")
+    // Read once: `deref_fact` asks per (writer, loc) pair, and
+    // `pass_enabled` was 3.7% of licm on regex-automata's PikeVM bodies.
+    static PEEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PEEL.get_or_init(|| pliron_cfg::pass_enabled("PLIRON_LICM_PEEL"))
 }
 
 /// `[off, off + ty.bytes())` lies inside an object of `bytes` bytes.
@@ -249,6 +252,15 @@ impl ArmBnd<'_> {
             .get_or_insert_with(|| crate::ranges::Ranges::new(func, self.cfg))
             .at(func, self.dt, v, at);
         (!r.is_full()).then_some((r.ulo, r.uhi))
+    }
+
+    /// The lazy `Ranges` exists. Until then a skipped `clobbers` call could
+    /// move its construction past a mutation (a hoist's edge split, a
+    /// promotion) and change later bound answers; once built, `clobbers`
+    /// has no side effect and a call whose answer cannot matter can be
+    /// skipped without changing the output.
+    fn settled(&self) -> bool {
+        self.rs.borrow().is_some()
     }
 }
 
@@ -709,6 +721,14 @@ fn hoists_inner(
     // a loop store through the loc's own root that overlaps it is a real
     // write (stale region tag after CFG merging) or UB — never hoist past
     // it (loadfwd_frozen_same_root_store).
+    // Every `true` below needs `nw_w == 0` and one of `safe`, a scoped tag
+    // or an operand-frozen root: without those the scan's answer is unused.
+    let scan_matters = safe
+        || scoped.contains_key(&i)
+        || matches!(r, Root::V(rv) if ofz.contains_key(&rv));
+    if !scan_matters && !dbg && ac.settled() {
+        return false;
+    }
     let own_write = writers.iter().any(|&w| match func.dfg.insts[w] {
         InstructionData::Store { args, offset, .. } => {
             let ty2 = func.dfg.value_type(func.dfg.resolve_aliases(args[0]));
@@ -727,10 +747,20 @@ fn hoists_inner(
     // `select` over `ss61+40`-ish arms). The region-frozen tag only
     // covers the clone's own accesses — the full `clobbers` scan must
     // come back clean before an in-region hoist can skip it.
-    let nw_w = writers
-        .iter()
-        .filter(|&&w| clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac))
-        .count();
+    // Only `nw_w == 0` decides; the count is for the debug line. Stop at
+    // the first clobbering writer once `ac` is settled.
+    let nw_w = if dbg || !ac.settled() {
+        writers
+            .iter()
+            .filter(|&&w| clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac))
+            .count()
+    } else {
+        usize::from(
+            writers
+                .iter()
+                .any(|&w| clobbers(func, ps, w, loc, iso, shel, nw, deref, scoped_na, noalias, ac)),
+        )
+    };
     if !own_write && nw_w == 0 && let Some(&target) = scoped.get(&i) {
         let mut r = breg.get(&pb).copied();
         let mut chain = Vec::new();
@@ -2057,7 +2087,12 @@ fn promote_loc(
             {
                 seed = Some(func.dfg.resolve_aliases(args[0]));
             }
-            _ if clobbers(func, ps, i, loc, iso, shel, nw, deref, scoped_na, noalias, ac) => seed = None,
+            // With no seed a clobber changes nothing (once `ac` is settled).
+            _ if (seed.is_some() || !ac.settled())
+                && clobbers(func, ps, i, loc, iso, shel, nw, deref, scoped_na, noalias, ac) =>
+            {
+                seed = None
+            }
             _ => {}
         }
     }
