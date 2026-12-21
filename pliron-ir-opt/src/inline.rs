@@ -100,6 +100,25 @@ impl Mode {
         hot: 0,
     };
 }
+/// Whether a callee qualifies for the `PLIRON_INLINE_WASM_LEAF` waiver on
+/// wasm `-O`: zero warm calls (only cold/panic callees), size within `max_n`,
+/// and called from at most `max_callers` distinct functions (`0` = unbounded).
+/// Note: callees may still contain loops (`dragon::div_2pow10`,
+/// `Big32x40::add`, `Big32x40::mul_pow2` all have loops).
+fn wasm_leaf_ok(
+    enabled: bool,
+    nwarm: usize,
+    n: usize,
+    max_n: usize,
+    caller_fns: Option<usize>,
+    max_callers: usize,
+) -> bool {
+    enabled
+        && nwarm == 0
+        && n <= max_n
+        && (max_callers == 0 || caller_fns.is_some_and(|c| c <= max_callers))
+}
+
 /// Above this size, cold callsites under `PLIRON_INLINE_WASM_COLDKEEP`
 /// (default off, `=1` on) only give allowlisted callees (hash/num/str/ast-parse)
 /// the full `WASM_LIMIT`; everything else uses this flat cold cap — same
@@ -2210,6 +2229,22 @@ pub fn run(
     let hot_warm: usize = crate::env_get("PLIRON_INLINE_HOTWARM")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // `PLIRON_INLINE_WASM_LEAF=1` (wasm -O; default off): raise the cold
+    // threshold and exempt from `loopy` when a callee has zero warm calls
+    // (only cold/panic callees), fits within `PLIRON_INLINE_WASM_LEAF_MAX`
+    // (default 320), and is called from at most
+    // `PLIRON_INLINE_WASM_LEAF_CALLERS` distinct functions (default 3; 0 =
+    // unbounded). On `bench/wasm`, `dragon::div_2pow10` (n=188, 1 caller),
+    // `Big32x40::add` (n=299, 2 callers), and `Big32x40::mul_pow2` (n=159,
+    // 3 callers) all have loops but zero warm calls; capping distinct callers
+    // avoids duplicating `dlmalloc::{insert,unlink}_large_chunk` (5-6 callers).
+    let wasm_leaf = small && hot > 1 && crate::env_is("PLIRON_INLINE_WASM_LEAF", "1");
+    let wasm_leaf_max: usize = crate::env_get("PLIRON_INLINE_WASM_LEAF_MAX")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(320);
+    let wasm_leaf_callers: usize = crate::env_get("PLIRON_INLINE_WASM_LEAF_CALLERS")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
     // `PLIRON_INLINE_CLEAN=1`: DCE + block merge on each caller once its
     // inlining is done, before it is cloned into its own callers.
     let pure = (!always_only && crate::env_is("PLIRON_INLINE_CLEAN", "1"))
@@ -2237,7 +2272,7 @@ pub fn run(
             .unwrap_or(0)
     };
     let pair_mul: usize = 2;
-    if once || callers.is_some() || st.deadfree || fanin > 0 || hot_warm > 0 || pair > 0 {
+    if once || callers.is_some() || st.deadfree || fanin > 0 || hot_warm > 0 || pair > 0 || wasm_leaf {
         adj.get_or_insert_with(|| Adj::build(ctx, st));
     }
     let single: FxHashSet<String> = if once {
@@ -3266,7 +3301,20 @@ pub fn run(
                                 wasm_cold_explicit.unwrap_or(keep_thresh)
                             }
                         } else if hot > 1 {
-                            wasm_cold_explicit.unwrap_or_else(|| limit.min(160))
+                            let is_wasm_leaf = wasm_leaf_ok(
+                                wasm_leaf,
+                                ci.nwarm,
+                                ci.n,
+                                wasm_leaf_max,
+                                adj.as_ref().and_then(|a| a.caller_fns(cs.as_str())),
+                                wasm_leaf_callers,
+                            );
+                            let default_cold = if is_wasm_leaf {
+                                limit.min(wasm_leaf_max)
+                            } else {
+                                limit.min(160)
+                            };
+                            wasm_cold_explicit.unwrap_or(default_cold)
                         } else {
                             wasm_cold_explicit.unwrap_or(limit)
                         }
@@ -3692,11 +3740,20 @@ pub fn run(
                     // unrolls ~30 live byte values into the loop's frame
                     // and spills; LLVM keeps it a call. inlinehint raises
                     // LLVM's threshold too but doesn't force the inline.
+                    let is_wasm_leaf = wasm_leaf_ok(
+                        wasm_leaf,
+                        ci.nwarm,
+                        ci.n,
+                        wasm_leaf_max,
+                        adj.as_ref().and_then(|a| a.caller_fns(cs.as_str())),
+                        wasm_leaf_callers,
+                    );
                     let loopy = (small || loopy_native)
                         && loopy_min > 0
                         && !hot_site
                         && !free
                         && !(f.inline_hint && !loopy_hint)
+                        && !is_wasm_leaf
                         && ci.n > loopy_min
                         && !loops
                             .get_or_insert_with(|| loop_blocks(ctx, st, caller))
@@ -6497,7 +6554,21 @@ fn inline_call_impl(
 
 #[cfg(test)]
 mod coldkeep_tests {
-    use super::{is_drop_glue, wasm_cold_keep};
+    use super::{is_drop_glue, wasm_cold_keep, wasm_leaf_ok};
+
+    #[test]
+    fn wasm_leaf_waiver_checks_warm_size_and_callers() {
+        assert!(wasm_leaf_ok(true, 0, 159, 320, Some(3), 3));
+        assert!(wasm_leaf_ok(true, 0, 188, 320, Some(1), 3));
+        assert!(wasm_leaf_ok(true, 0, 299, 320, Some(2), 3));
+        assert!(!wasm_leaf_ok(false, 0, 159, 320, Some(1), 3));
+        assert!(!wasm_leaf_ok(true, 1, 159, 320, Some(1), 3));
+        assert!(!wasm_leaf_ok(true, 0, 321, 320, Some(1), 3));
+        assert!(!wasm_leaf_ok(true, 0, 159, 320, Some(5), 3));
+        assert!(!wasm_leaf_ok(true, 0, 159, 320, Some(6), 3));
+        assert!(!wasm_leaf_ok(true, 0, 159, 320, None, 3));
+        assert!(wasm_leaf_ok(true, 0, 159, 320, None, 0));
+    }
 
     #[test]
     fn keep_matches_hash_num_str_parse() {
