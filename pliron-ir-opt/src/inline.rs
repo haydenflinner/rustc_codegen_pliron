@@ -2777,6 +2777,7 @@ pub fn run(
     let twopass_keep_slotmem = crate::env_is("PLIRON_INLINE_TWOPASS_SLOTMEM", "1");
     let twopass_fanin_raw = crate::env_is("PLIRON_INLINE_TWOPASS_FANIN", "1");
     let twopass_nonoret = crate::env_is("PLIRON_INLINE_TWOPASS_NONORET", "1");
+    let twopass_zero_warm = crate::env_is("PLIRON_INLINE_TWOPASS_ZERO_WARM", "1");
     let twopass_rt_cap: usize = crate::env_get("PLIRON_INLINE_TWOPASS_RT_CAP")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -3871,7 +3872,9 @@ pub fn run(
                         } else {
                             lc.ncalls
                         };
-                        let rc = twopass_score(lc.n, eff_calls, ci.nwarm, twopass_warmcall, twopass_callw);
+                        let wc = twopass_warmcall
+                            || (twopass_zero_warm && ci.nwarm == 0 && ci.n <= limit);
+                        let rc = twopass_score(lc.n, eff_calls, ci.nwarm, wc, twopass_callw);
                         let mut rt = twopass_threshold(
                             t,
                             site_save,
