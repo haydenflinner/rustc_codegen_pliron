@@ -38,6 +38,22 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-21 (`docs/history/2026-12-21-parse-only-attrib.md`): native
+    // `parse_only` was 1.12x LLVM. `cmpcancel` rewrites `(p - a) == b`
+    // (a, b loop-invariant, the sub used only by the test) as
+    // `p == a + b`: `cparm` merged `from_str_radix`'s lockstep len/ptr
+    // params, so the digit loop paid a `sub` per digit. `bunroll` fully
+    // unrolls a loop whose counter a dominating fact bounds (`len <= 8`
+    // ahead of the unchecked digit loop), the last copy's exit a jump:
+    // LLVM's `-unroll-max-upperbound` (without it LLVM's own repro runs
+    // 1.20x the cycles). parse_only 5841M -> 4940M instructions per 100M
+    // (LLVM 5340M), cycles ~1.13x -> ~0.89x LLVM; strwork -3.2%
+    // instructions; the other kernels within 0.1%. Held-out exact counts
+    // (callgrind) within +-0.01% on all eight. wasm: the module is
+    // byte-identical (later steps reach the same code). Off switches:
+    // `PLIRON_CMPCANCEL_SUB=0`, `PLIRON_BUNROLL_UB=0`.
+    "PLIRON_CMPCANCEL_SUB",
+    "PLIRON_BUNROLL_UB",
     // 2026-12-21: on wasm `-O` (`small && hot > 1`), raise the cold inline
     // threshold from `limit.min(160)` to `limit.min(320)` and exempt from
     // `loopy` when a callee has `ci.nwarm == 0` (only cold/panic callees),

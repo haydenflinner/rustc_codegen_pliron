@@ -1069,6 +1069,16 @@ time, memory, code size, stack frames) in ~20 min and writes
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.
+- `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
+  2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
+  dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s
+  unchecked digit loop: LLVM's `-unroll-max-upperbound`, at most 12
+  visits, the last copy's exit a jump). `cmpcancel` turns `(p - a) == b`
+  with `a`, `b` loop-invariant into `p == a + b` (the end pointer that
+  `cparm`'s merged len/ptr param lost). Native `parse_only` 1.094x ->
+  0.925x LLVM instructions, `strwork` -3.2%, held-out within ±0.01%, wasm
+  module byte-identical. Tests `pliron-clif-opt/tests/parse_digits.rs`;
+  `docs/history/2026-12-21-parse-only-attrib.md`.
 - `PLIRON_PUNROLL_SEARCH=1` (opt-in) — `punroll` also group-unrolls
   search loops (a data exit into warm code: `position`, `any`,
   `take_while(..).count()`). Off by default without a measured trip

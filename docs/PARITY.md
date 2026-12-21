@@ -416,6 +416,16 @@ runtime 0.922 -> 0.890. The 12-06 full run happened under heavy load
 | varint | 4.576 ms | 4.467 ms | 0.976 |
 | varint_postcard | 4.166 ms | 2.622 ms | 0.629 ◄ faster |
 
+2026-12-21, after this table: `parse_only` (1.121x in the morning run)
+went to **0.925x** LLVM in instructions and about **0.885x** in cycles
+(5841M → 4940M per 100M, LLVM 5340M). `PLIRON_CMPCANCEL_SUB`
+(the end-pointer exit test) and `PLIRON_BUNROLL_UB` (full unroll of the
+`len <= 8` digit loop, as LLVM's `-unroll-max-upperbound` does) are on
+by default. `strwork` is -3.2% instructions (191.07M per op, LLVM
+193.71M); the other kernels are within 0.1%. `chars_alpha` runs fewer
+instructions than LLVM (0.89x) but 1.10x the cycles: the gap is IPC,
+not work (`history/2026-12-21-parse-only-attrib.md`).
+
 **wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 
 | kernel | LLVM | pliron | pliron/LLVM |
