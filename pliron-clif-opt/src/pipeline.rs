@@ -5519,6 +5519,10 @@ fn s_stmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_localdse(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    dse::local_redundant_stores(&mut p.clctx.func)
+}
+
 fn s_cmpmerge(p: &mut Pipe, an: &mut Analysis) -> usize {
     let k = cmpmerge::run(&mut p.clctx.func, an);
     p.stats.merged += k;
@@ -7184,6 +7188,12 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // 2-byte aggregate copies in sort swaps) widen to `i16`. After
         // ldmerge2: its rewrites create new byte-pair sources.
         step("stmerge", "stmerge", Gate::OptIn("PLIRON_STMERGE"), s_stmerge),
+        // Same-block redundant-store cleanup (Rule A: overwritten stores with
+        // commutative `iadd` address canonicalization; Rule B: redundant byte
+        // re-stores matching a live little-endian wide store). Opt-in:
+        // `PLIRON_LOCAL_STORE_DSE=1`.
+        step("localdse", "dse", Gate::OptIn("PLIRON_LOCAL_STORE_DSE"), s_localdse)
+            .needs(shape::STORE),
         // Guarded byte-compare cascades (unrolled slice equality):
         // a wide-compare fast path on the edge into the first compare
         // block. After ldmerge2 — the same late trees are done.

@@ -885,6 +885,339 @@ pub fn run(
     dead.len()
 }
 
+/// Same-block redundant-store cleanup (`PLIRON_LOCAL_STORE_DSE=1`, opt-in).
+///
+/// Runs linearly per block with no global alias analysis, eliminating two
+/// patterns missed by the global `dse` pass:
+///
+/// - **Rule A (overwritten store):** a plain `notrap` store to `(base, off, w)`
+///   followed (with no intervening load, call, barrier, or other-base store)
+///   by a plain `notrap` store to `(base, off2, w2)` covering `[off, off+w)`.
+///   `canon_addr` normalizes commutative `iadd` trees (up to 3 non-constant
+///   terms) and folds `iadd` constants into `off`, catching e.g. `fastcpy`'s
+///   `dst + (len - 4)` vs `(len + dst) - 4`.
+/// - **Rule B (redundant narrow byte re-store, little-endian):** a plain
+///   `notrap` 1-byte store to `(base, off + k, 1)` following a still-live
+///   little-endian plain `notrap` wide store `val` (`2|4|8` bytes) at
+///   `(base, off, w)` where `is_byte_of(byte_val, val, k)` holds (including
+///   modular `iadd`/`isub` low-byte matches such as `push_u16`'s `to_le_bytes`
+///   after `slice_copy`).
+pub fn local_redundant_stores(func: &mut Function) -> usize {
+    use cranelift_codegen::ir::Endianness;
+
+    const MAX_TERMS: usize = 3;
+    const MAX_LIVE: usize = 16;
+    const MAX_OFF_SPAN: i128 = 1i128 << 30;
+
+    #[derive(Clone, Copy)]
+    struct BaseKey {
+        terms: [Value; MAX_TERMS],
+        len: usize,
+    }
+
+    impl PartialEq for BaseKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.len == other.len && self.terms[..self.len] == other.terms[..other.len]
+        }
+    }
+
+    impl Eq for BaseKey {}
+
+    impl BaseKey {
+        fn new(mut terms: [Value; MAX_TERMS], len: usize) -> Self {
+            terms[..len].sort_by_key(|v| v.as_u32());
+            Self { terms, len }
+        }
+    }
+
+    struct LiveStore {
+        inst: Inst,
+        base: BaseKey,
+        off: i64,
+        w: i64,
+        val: Value,
+        /// Whether this wide store is known little-endian (eligible for Rule B).
+        le_wide: bool,
+    }
+
+    let iconst_of = |f: &Function, v: Value| -> Option<i64> {
+        let di = f.dfg.value_def(f.dfg.resolve_aliases(v)).inst()?;
+        match f.dfg.insts[di] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    };
+
+    // Flatten up to `MAX_TERMS` non-constant additive terms and fold constants.
+    let canon_addr = |f: &Function, addr: Value, mem_off: i32| -> Option<(BaseKey, i64)> {
+        let mut off = i64::from(mem_off);
+        let mut terms = [addr; MAX_TERMS];
+        let mut len = 0usize;
+        let mut work = [(addr, 0u8); 8];
+        let mut wlen = 1usize;
+        while wlen > 0 {
+            wlen -= 1;
+            let (cur, depth) = work[wlen];
+            let cur = f.dfg.resolve_aliases(cur);
+            if let Some(c) = iconst_of(f, cur) {
+                off = off.wrapping_add(c);
+                continue;
+            }
+            if depth < 4
+                && let Some(di) = f.dfg.value_def(cur).inst()
+                && let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    args,
+                } = f.dfg.insts[di]
+                && wlen + 2 <= work.len()
+            {
+                work[wlen] = (args[0], depth + 1);
+                work[wlen + 1] = (args[1], depth + 1);
+                wlen += 2;
+                continue;
+            }
+            if len >= MAX_TERMS {
+                return None;
+            }
+            terms[len] = cur;
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        Some((BaseKey::new(terms, len), off))
+    };
+
+    fn is_byte_of(
+        f: &Function,
+        byte_v: Value,
+        wide_v: Value,
+        k: u32,
+        depth: u8,
+    ) -> bool {
+        let byte_v = f.dfg.resolve_aliases(byte_v);
+        let wide_v = f.dfg.resolve_aliases(wide_v);
+        let wbits = f.dfg.value_type(wide_v).bits();
+        if !f.dfg.value_type(wide_v).is_int()
+            || f.dfg.value_type(wide_v).is_vector()
+            || !f.dfg.value_type(byte_v).is_int()
+            || f.dfg.value_type(byte_v).bytes() != 1
+        {
+            return false;
+        }
+        if k == 0 && byte_v == wide_v {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let iconst = |v: Value| -> Option<i64> {
+            let di = f.dfg.value_def(f.dfg.resolve_aliases(v)).inst()?;
+            match f.dfg.insts[di] {
+                InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        let Some(bi) = f.dfg.value_def(byte_v).inst() else {
+            return false;
+        };
+        if k == 0 {
+            match f.dfg.insts[bi] {
+                InstructionData::Unary {
+                    opcode: Opcode::Ireduce,
+                    arg,
+                } => {
+                    let arg = f.dfg.resolve_aliases(arg);
+                    if arg == wide_v {
+                        return true;
+                    }
+                    // `ireduce.i8(x)` matches `ireduce.iW(x)` mod 2^8.
+                    if let Some(wi) = f.dfg.value_def(wide_v).inst()
+                        && let InstructionData::Unary {
+                            opcode: Opcode::Ireduce,
+                            arg: warg,
+                        } = f.dfg.insts[wi]
+                    {
+                        return f.dfg.resolve_aliases(warg) == arg;
+                    }
+                    false
+                }
+                InstructionData::Binary { opcode, args }
+                    if matches!(opcode, Opcode::Iadd | Opcode::Isub) =>
+                {
+                    let Some(wi) = f.dfg.value_def(wide_v).inst() else {
+                        return false;
+                    };
+                    let InstructionData::Binary {
+                        opcode: wop,
+                        args: wargs,
+                    } = f.dfg.insts[wi]
+                    else {
+                        return false;
+                    };
+                    if wop != opcode {
+                        return false;
+                    }
+                    (is_byte_of(f, args[0], wargs[0], 0, depth - 1)
+                        && is_byte_of(f, args[1], wargs[1], 0, depth - 1))
+                        || (opcode == Opcode::Iadd
+                            && is_byte_of(f, args[0], wargs[1], 0, depth - 1)
+                            && is_byte_of(f, args[1], wargs[0], 0, depth - 1))
+                }
+                _ => false,
+            }
+        } else {
+            let need_sh = i64::from(k * 8);
+            if wbits < (k + 1) * 8 {
+                return false;
+            }
+            let InstructionData::Unary {
+                opcode: Opcode::Ireduce,
+                arg,
+            } = f.dfg.insts[bi]
+            else {
+                return false;
+            };
+            let arg = f.dfg.resolve_aliases(arg);
+            let Some(si) = f.dfg.value_def(arg).inst() else {
+                return false;
+            };
+            let InstructionData::Binary {
+                opcode: Opcode::Ushr,
+                args: [src, sh],
+            } = f.dfg.insts[si]
+            else {
+                return false;
+            };
+            let src = f.dfg.resolve_aliases(src);
+            src == wide_v && iconst(sh) == Some(need_sh)
+        }
+    }
+
+    let mut dead: Vec<Inst> = Vec::new();
+    let mut live: Vec<LiveStore> = Vec::new();
+    for b in func.layout.blocks() {
+        live.clear();
+        for inst in func.layout.block_insts(b) {
+            match func.dfg.insts[inst] {
+                InstructionData::Store {
+                    opcode,
+                    args,
+                    flags,
+                    offset,
+                } => {
+                    let plain = loadfwd::notrap(func, inst)
+                        && matches!(
+                            opcode,
+                            Opcode::Store | Opcode::Istore8 | Opcode::Istore16 | Opcode::Istore32
+                        );
+                    let Some(w) = mem_width(func, inst) else {
+                        live.clear();
+                        continue;
+                    };
+                    let val = func.dfg.resolve_aliases(args[0]);
+                    let val_ty = func.dfg.value_type(val);
+                    if !plain
+                        || !val_ty.is_int()
+                        || val_ty.is_vector()
+                        || !matches!(w, 1 | 2 | 4 | 8)
+                    {
+                        live.clear();
+                        continue;
+                    }
+                    let Some((base, off)) = canon_addr(func, args[1], i32::from(offset)) else {
+                        live.clear();
+                        continue;
+                    };
+                    // Drop entries that may alias on another base or huge span.
+                    if live.iter().any(|s| {
+                        s.base != base
+                            || ((off as i128) - (s.off as i128)).abs() >= MAX_OFF_SPAN
+                    }) {
+                        live.clear();
+                    }
+
+                    // Rule B: redundant 1-byte re-store matching a live little-endian wide store.
+                    let explicit_end = func.dfg.mem_flags[flags].explicit_endianness();
+                    if w == 1 && explicit_end != Some(Endianness::Big) {
+                        let redundant = live.iter().any(|s| {
+                            if !s.le_wide || s.base != base {
+                                return false;
+                            }
+                            let delta = (off as i128) - (s.off as i128);
+                            delta >= 0
+                                && delta < s.w as i128
+                                && is_byte_of(func, val, s.val, delta as u32, 6)
+                        });
+                        if redundant {
+                            dead.push(inst);
+                            continue;
+                        }
+                    }
+
+                    // Rule A: kill earlier stores covered by `[off, off+w)`;
+                    // drop any partially overlapping live store so Rule B stays sound.
+                    let (lo2, hi2) = (off as i128, off as i128 + w as i128);
+                    let mut idx = 0;
+                    while idx < live.len() {
+                        let (lo1, hi1) =
+                            (live[idx].off as i128, live[idx].off as i128 + live[idx].w as i128);
+                        if lo2 <= lo1 && hi1 <= hi2 {
+                            dead.push(live[idx].inst);
+                            live.swap_remove(idx);
+                        } else if lo2 < hi1 && lo1 < hi2 {
+                            live.swap_remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+
+                    let le_wide = matches!(w, 2 | 4 | 8)
+                        && explicit_end != Some(Endianness::Big);
+                    if live.len() >= MAX_LIVE {
+                        live.clear();
+                    }
+                    live.push(LiveStore {
+                        inst,
+                        base,
+                        off,
+                        w,
+                        val,
+                        le_wide,
+                    });
+                }
+                InstructionData::Load { .. } => {
+                    // Any load invalidates tracked stores conservatively.
+                    // (Same-block store-to-load forwarding runs earlier.)
+                    live.clear();
+                }
+                _ => {
+                    let op = func.dfg.insts[inst].opcode();
+                    if op.can_load()
+                        || op.can_store()
+                        || op.is_call()
+                        || op.other_side_effects()
+                        || matches!(op, Opcode::AtomicLoad | Opcode::Fence)
+                    {
+                        live.clear();
+                    }
+                }
+            }
+        }
+    }
+    let k = dead.len();
+    for i in dead {
+        func.layout.remove_inst(i);
+    }
+    k
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
