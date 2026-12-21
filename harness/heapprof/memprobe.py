@@ -32,8 +32,10 @@ def run_one(args, backend, tmp, xenv):
     err = p.stderr.read()
     _, status, ru = os.wait4(p.pid, 0)
     dt = time.time() - t
-    if os.waitstatus_to_exitcode(status) != 0:
-        return None, err[-800:]
+    code = os.waitstatus_to_exitcode(status)
+    if code != 0:
+        # A negative code is a signal: -15 is usually earlyoom on a loaded host.
+        return None, f"exit {code}: " + err[-800:]
     rss = ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024
     return dict(rss=rss / 2**20, wall=dt, cpu=ru.ru_utime + ru.ru_stime, sys=ru.ru_stime, minflt=ru.ru_minflt), ""
 

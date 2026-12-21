@@ -185,6 +185,39 @@ impl Context {
             + v(&self.op_attr_pool.borrow())
     }
 
+    /// PLIRON: bytes *in use* (length x element size, not capacity) per big
+    /// container, with the live op count, for `PLIRON_MEM_MARK`'s `ctxlen`
+    /// mark: what one op costs, container by container.
+    pub fn mem_len_report(&self) -> alloc::string::String {
+        use core::mem::size_of;
+        fn vb<T>(x: &Vec<T>) -> (usize, usize) {
+            (x.len() * size_of::<T>(), size_of::<T>())
+        }
+        let nops = self.operations.len();
+        // Slot = the value plus slotmap's u32 version.
+        let slot_op = size_of::<RefCell<Operation>>() + 8;
+        let slot_bb = size_of::<RefCell<BasicBlock>>() + 8;
+        let parts: [(&str, (usize, usize)); 11] = [
+            ("ops", (nops * slot_op, slot_op)),
+            ("blocks", (self.basic_blocks.len() * slot_bb, slot_bb)),
+            ("use_links", vb(&self.use_links.borrow().arena)),
+            ("op_links", vb(&self.op_links.borrow())),
+            ("block_links", vb(&self.block_links.borrow())),
+            ("op_kind", (self.op_kind_tags.len() * 10, 10)),
+            ("operands", vb(&self.op_operand_pool.borrow())),
+            ("results", vb(&self.op_result_pool.borrow())),
+            ("succs", vb(&self.op_successor_pool.borrow())),
+            ("bargs", vb(&self.block_arg_pool.borrow())),
+            ("attrs", vb(&self.op_attr_pool.borrow())),
+        ];
+        let tot: usize = parts.iter().map(|p| p.1.0).sum();
+        let mut out = alloc::format!("nops={nops} total={}KB perop={}B", tot >> 10, tot / nops.max(1));
+        for (n, (b, sz)) in parts.iter() {
+            out += &alloc::format!(" {n}={}B@{sz}", b / nops.max(1));
+        }
+        out
+    }
+
     pub fn mem_report(&self) -> alloc::string::String {
         use core::mem::size_of;
         fn v<T>(name: &str, x: &Vec<T>) -> alloc::string::String {

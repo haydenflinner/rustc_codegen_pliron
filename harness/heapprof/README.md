@@ -25,6 +25,15 @@ H=$PWD/target/heapprof
       jemalloc's conf has commas.
   - Example: `python3 harness/heapprof/memprobe.py kernels,gimli
     "L;P;P1:PLIRON_CGU_INFLIGHT=1+PLIRON_CGU_ACAP=1"`.
+  - Each run also records user+sys CPU and minor faults (the summary
+    prints `rss/wall/cpu/flt` medians). This is the CPU-cost check for an
+    allocator knob, such as `PLIRON_JEDECAY`
+    (`docs/history/2026-12-21-compile-mem-fix.md`).
+- `sameout.py CRATES "ENV1;ENV2;.."`: compiles each input once per env
+  and hashes the outputs. It prints `SAME` or `DIFF` per crate and exits
+  nonzero on a `DIFF`. Run it on a scheduling or allocator knob before
+  it lands: output must not depend on admission order. For example,
+  `";PLIRON_CGU_IOPS=60000;PLIRON_CGU_INFLIGHT=1+PLIRON_CGU_ACAP=1"`.
 - **Allocator decomposition**: set `_RJEM_MALLOC_CONF` in a variant.
   - `dirty_decay_ms:0,muzzy_decay_ms:0` turns off retention.
   - `narenas:1` gives one arena (default here: 56).

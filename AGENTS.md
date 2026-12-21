@@ -329,9 +329,15 @@ time, memory, code size, stack frames) in ~20 min and writes
     allocator splits.
   - `libhprof.dylib` + `hpsym.py` is a sampled heap profile at the peak,
     by subsystem; rustc's jemalloc has no stats to read.
+  - `sameout.py` checks that a scheduling or allocator knob leaves the
+    outputs byte-identical.
   - On normal-sized crates the gap is in-flight CGU IR plus jemalloc
     retention; there is no fixed floor
-    (`docs/history/2026-12-21-compile-mem-attrib.md`).
+    (`docs/history/2026-12-21-compile-mem-attrib.md`). The retention has
+    been returned since `PLIRON_JEDECAY`. The in-flight IR is the
+    parallelism itself: an op budget only moves along the RSS/wall
+    curve that `PLIRON_CGU_INFLIGHT` gives
+    (`docs/history/2026-12-21-compile-mem-fix.md`).
 - Known structure of the gap (details in PARITY.md): per-instruction
   cost of our passes on giant functions and IR-opt dominate, not
   Cranelift's own codegen. CGUs run IR-opt and lowering in parallel on
@@ -1080,6 +1086,25 @@ time, memory, code size, stack frames) in ~20 min and writes
   committed growth of running jobs plus its own estimate stays under the
   cap. Deadlock floors: one job always runs, and an ordinal a parked
   stage-B job waits on is exempt. macOS only (`footprint_mib`).
+- `PLIRON_CGU_IOPS=<ops>`, `PLIRON_CGU_AOPS=<ops>` (opt-in, 2026-12-21)
+  — `PLIRON_CGU_INFLIGHT`/`ACAP` weighed by the ops counted at submit.
+  `submit` waits while the CGUs in flight hold more than `IOPS` ops;
+  a stage-A job starts only while the started jobs stay under `AOPS`
+  (same floors as `MEMCAP`). Output is byte-identical at every setting
+  (the `pardet` leg `ops1_16`). Neither saves memory at the default's
+  wall time: `IOPS=150000` gives syn 502 -> 485 MiB for 2.62 -> 2.85 s,
+  as a lower `INFLIGHT` would (`docs/history/2026-12-21-compile-mem-fix.md`).
+- `PLIRON_JEDECAY` (default on since 2026-12-21, `=0` off;
+  `pliron-cfg/src/jearena.rs`) — when codegen starts, every jemalloc
+  arena's dirty and muzzy decay is set to `PLIRON_JEDECAY_MS` (0). Each
+  CGU's `Context` is built on rustc's main thread, whose arena kept freed
+  pages for 10 s, past the end of the compile. MEM geomean (memprobe,
+  14 inputs) 1.089x -> 1.008x. CPU from -0.7% to +1.3% per crate (page
+  faults: minor faults +3% on big crates); 100 ms already keeps nearly
+  all the retention. `PLIRON_JEPURGE=1|2` (opt-in): purge every arena
+  when a CGU finishes stage B (`2`: also when lowering frees its
+  `Context`); it saves much less than decay 0. A no-op where rustc has
+  no `_rjem_mallctl`; not measured on Linux.
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.

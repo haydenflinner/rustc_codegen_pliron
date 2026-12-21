@@ -135,3 +135,7 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   Return `Vec::new()` for empty lists, `vec![head]` for single-element
   lists, and `Vec::with_capacity(16)` before `extend_vec` for 2+ elements
   to avoid `0 -> 4 -> 8 -> 16` `do_rallocx` cascades in `inline::{ops, blocks}`.
+- **`Context::mem_len_report`** (`src/context.rs`): bytes in use (length x
+  element size, not capacity) per arena and pool, divided by the live op
+  count. `PLIRON_MEM_MARK`'s `ctxlen` marks in `src/cgupool.rs` print it
+  (`docs/history/2026-12-21-compile-mem-fix.md`, item 3). Reporting only.

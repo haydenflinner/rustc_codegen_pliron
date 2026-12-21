@@ -826,6 +826,9 @@ pub(crate) fn submit(
         g.submitted.insert(ord);
     }
     pliron_cfg::mark(&format!("submit {name} ord={ord} key={key} ir={:?}", ctx.ir_stats()));
+    if pliron_cfg::env_set("PLIRON_MEM_MARK") {
+        pliron_cfg::mark(&format!("ctxlen-submit {name} {}", ctx.mem_len_report()));
+    }
     if pliron_cfg::env_set("PLIRON_MEM_MARK") && key == 0 {
         use std::mem::size_of;
         pliron_cfg::mark(&format!(
@@ -1423,6 +1426,7 @@ fn run_job(mut job: Job, prof: &SelfProfilerRef) -> RunOut {
             pliron_cfg::mark(&format!("publish {} ord={} ir={:?}", job.name, job.ord, job.parts.ctx.ir_stats()));
             if pliron_cfg::env_set("PLIRON_MEM_MARK") {
                 pliron_cfg::mark(&format!("ctxmem {} {}", job.name, job.parts.ctx.mem_report()));
+                pliron_cfg::mark(&format!("ctxlen {} {}", job.name, job.parts.ctx.mem_len_report()));
                 // Memory attribution: constants' undef shells, their
                 // duplicate ratio, and the unused part a boundary sweep
                 // could collect. `escaped` covers the non-IR edges
@@ -2006,11 +2010,15 @@ pub(crate) fn iropt_head(
     );
     pliron_ir_opt::irstat::report(ctx, st, "post-inline");
     if env_is("PLIRON_IRCOMPACT_POSTINLINE", "1") {
+        if pliron_cfg::env_set("PLIRON_MEM_MARK") {
+            pliron_cfg::mark(&format!("ctxlen-postinline {cgu} {}", ctx.mem_len_report()));
+        }
         let dropped = ctx.compact_ir_pools();
         if pliron_cfg::env_set("PLIRON_MEM_MARK") {
             pliron_cfg::mark(&format!(
                 "ircompact-postinline {cgu} dropped-result/operand/succ/barg/region={dropped:?}"
             ));
+            pliron_cfg::mark(&format!("ctxlen-compacted {cgu} {}", ctx.mem_len_report()));
         }
     }
     dumpfn(ctx, st, "inline");
