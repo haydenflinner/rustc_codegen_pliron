@@ -1151,6 +1151,7 @@ fn slices(ctx: &mut Context, acc: &[Access]) -> Result<Vec<Slice>, &'static str>
     if has_copy
         && !gaps.is_empty()
         && crate::env_is("PLIRON_SROA_NO_PINCOPY_GAP", "1")
+        && !crate::env_is("PLIRON_SROA_SRETNOSYNC", "1")
         && gaps.iter().any(|&(off, k)| {
             pins.iter().any(|&(lo, hi)| lo < off + k && off < hi)
         })
