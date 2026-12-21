@@ -41,7 +41,7 @@ each `if x+3==k {a+=1} if x-5!=k {a+=2}` paid `cset; add` where LLVM has one
 2026-11-07 (`862ce3a`). `PLIRON_EGRAPH=0` on today's build gives 6.315G
 instructions and 0.0886 ms, the same as the two knobs below.
 
-## The fix, two opt-in knobs in `clifpeep`
+## The fix, two knobs in `clifpeep` (default on)
 
 - **`PLIRON_SELCHAIN_EARLY=1`**: the `select c, (x + a), (x + b)` → `x +
   select c, a, b` fold runs in the early `clifpeep` sweep, between
@@ -72,6 +72,11 @@ the only one whose length changes (196 -> 192); 14 others differ only in
 addresses. The cycle verdicts on unchanged code (varint_postcard +2.6%,
 chars_mixed +1.0% for both; sortw +2.0% for `SELEQ_EXT` alone) are
 placement.
+
+wasm32 (`harness/v8/variant.sh`, node `bench/wasm/run.mjs`, one run,
+against LLVM): eqbug **+18.3% -> +3.5%**, module 110,563 -> 110,532 B,
+geomean 0.898 -> 0.889; the other kernels within their run-to-run noise
+(chars_mixed and fib swing several percent between runs either way).
 
 Corpora (`clif-check codegen --vcode`, knob against default):
 

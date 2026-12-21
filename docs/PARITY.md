@@ -931,8 +931,9 @@ in the scoreboard and in the linked history files.
   exit's `i == max` check used to fail the free-var cone check).
   Same-state A/B −16%.
   History: `history/2026-11-05-bunroll-lcssa-varint.md`.
-- **`eqbug` native.** 1.175x -> 1.114x (`bench/run.sh`, 2026-12-21) with
-  `PLIRON_SELEQ_EXT` and `PLIRON_SELCHAIN_EARLY`. The 1.07 -> 1.19 jump of
+- **`eqbug` native.** 1.175x -> 1.114x (`bench/run.sh`, 2026-12-21; wasm
+  1.183x -> 1.035x in node) with `PLIRON_SELEQ_EXT` and
+  `PLIRON_SELCHAIN_EARLY`. The 1.07 -> 1.19 jump of
   2026-11-04..07 was the mid-pipeline egraph's default flip (`31d01f58`), not
   a size knob: it reassociates `acc + (a + 4)` and shares `acc + a` between the
   two arms jumpthread built, so the late `SELCHAIN` fold no longer matched and

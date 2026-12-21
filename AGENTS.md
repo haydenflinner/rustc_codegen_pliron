@@ -1095,7 +1095,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   predecessor is an in-loop block that only jumps into it (`=2` pads
   that block instead). Tests `rangefold_early.rs`, `align_jmpft.rs`;
   `docs/history/2026-12-21-chars-alpha-attrib.md`.
-- `PLIRON_SELCHAIN_EARLY=1`, `PLIRON_SELEQ_EXT=1` (opt-in, 2026-12-21) —
+- `PLIRON_SELCHAIN_EARLY`, `PLIRON_SELEQ_EXT` (default on since
+  2026-12-21, `=0` off) —
   `clifpeep` folds `select c, (x + a), (x + b)` to `x + select c, a, b`
   before the mid-pipeline egraph shares `x + a` between the arms (the late
   `selchain` step did it until that egraph went default), and `sel_eqchain`

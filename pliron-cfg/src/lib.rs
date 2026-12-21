@@ -1558,6 +1558,10 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_SELCHAIN",
     "PLIRON_MULCARRY",
     "PLIRON_STEPCMP",
+    // The same folds ahead of the mid-pipeline egraph, which hid them
+    // from eqbug (2026-12-21-eqbug-selchain.md).
+    "PLIRON_SELCHAIN_EARLY",
+    "PLIRON_SELEQ_EXT",
     // Wasm size (2026-10-27-wasm-size.md): refuse irreducible/recursive
     // loop-rule splices, GC dead locals, keep CLIF CFGs reducible, and
     // stop IR inlining along call-graph cycles in small/wasm mode.
