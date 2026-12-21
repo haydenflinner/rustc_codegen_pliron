@@ -1295,6 +1295,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // bit-for-bit on +-0.0 ties and NaN propagation/payloads; wasmsimd -240 B.
     // Off: `PLIRON_VSIMD_FMINMAX=0`.
     "PLIRON_VSIMD_FMINMAX",
+    // Constant-fold scalar `bitcast` of `f32const`/`f64const` to exact integer
+    // bits in `jumpthread::eval` (eliminates dead `RawVec` zero-fill loops in
+    // `vec![0.0; N]`: `k_matmul_prep` 1,255 -> 357 B, wasmbench -898 B).
+    // Off: `PLIRON_BITCAST_FOLD=0`.
+    "PLIRON_BITCAST_FOLD",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
