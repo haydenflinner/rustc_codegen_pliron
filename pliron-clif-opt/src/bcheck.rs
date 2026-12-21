@@ -1443,40 +1443,65 @@ fn closed_region(
     cfg: &ControlFlowGraph,
     body: &FxHashSet<Block>,
 ) -> Option<FxHashSet<Block>> {
+    closed_region_opt(
+        func,
+        cfg,
+        body,
+        pliron_cfg::env_is("PLIRON_BCHECK_TIGHT_REGION", "1"),
+    )
+}
+
+fn closed_region_opt(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    body: &FxHashSet<Block>,
+    tight: bool,
+) -> Option<FxHashSet<Block>> {
     let mut region: FxHashSet<Block> = body.clone();
     // "All preds in region" as a decremental count + worklist rather
     // than rescanning every block per growth round: `pending[b]` is the
     // number of b's preds still outside the region and each edge is
     // decremented once for the whole call — O(edges) total, not
     // O(rounds * blocks). Zero-pred blocks are never absorbed.
+    //
+    // Under `tight` (`PLIRON_BCHECK_TIGHT_REGION=1`), skip the eager
+    // all-preds-in-region seeding: only absorb boundary targets that
+    // actually leak a region value (or re-enter an absorbed non-body
+    // block). This prevents cloning a whole downstream sibling loop
+    // (like `serde_json::error::make_error`'s `block372 -> block377`),
+    // which otherwise gets duplicated and re-versioned independently.
     let mut pending: FxHashMap<Block, usize> = FxHashMap::default();
     let mut ready: Vec<Block> = Vec::new();
-    for b in func.layout.blocks() {
-        if region.contains(&b) || cfg.pred_iter(b).next().is_none() {
-            continue;
+    if !tight {
+        for b in func.layout.blocks() {
+            if region.contains(&b) || cfg.pred_iter(b).next().is_none() {
+                continue;
+            }
+            let n = cfg
+                .pred_iter(b)
+                .filter(|p| !region.contains(&p.block))
+                .count();
+            if n == 0 {
+                ready.push(b);
+            }
+            pending.insert(b, n);
         }
-        let n = cfg
-            .pred_iter(b)
-            .filter(|p| !region.contains(&p.block))
-            .count();
-        if n == 0 {
-            ready.push(b);
-        }
-        pending.insert(b, n);
     }
     loop {
         while let Some(x) = ready.pop() {
             if !region.insert(x) {
                 continue;
             }
-            for s in cfg.succ_iter(x) {
-                if region.contains(&s) {
-                    continue;
-                }
-                if let Some(c) = pending.get_mut(&s) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        ready.push(s);
+            if !tight {
+                for s in cfg.succ_iter(x) {
+                    if region.contains(&s) {
+                        continue;
+                    }
+                    if let Some(c) = pending.get_mut(&s) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            ready.push(s);
+                        }
                     }
                 }
             }
@@ -3772,5 +3797,107 @@ mod tests {
             verify_ok(&f_on);
             assert!(k_on >= 1, "shape {shape}: non-tautology must NOT be skipped");
         }
+    }
+
+    #[test]
+    fn tight_region_skips_independent_exit_loop() {
+        // Sequential loops: h1 -> mid -> h2, where neither mid nor h2 uses
+        // any value defined in h1, while h1's trap block does use h1's IV.
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let entry = func.dfg.make_block();
+        let h1 = func.dfg.make_block();
+        let b1 = func.dfg.make_block();
+        let t1 = func.dfg.make_block();
+        let c1 = func.dfg.make_block();
+        let mid = func.dfg.make_block();
+        let h2 = func.dfg.make_block();
+        let b2 = func.dfg.make_block();
+        let t2 = func.dfg.make_block();
+        let c2 = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, h1, b1, t1, c1, mid, h2, b2, t2, c2, exit] {
+            func.layout.append_block(b);
+        }
+        func.layout.set_cold(t1);
+        func.layout.set_cold(t2);
+        let n = func.dfg.append_block_param(entry, types::I64);
+        let (zero, one, lim);
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(entry);
+            zero = pos.ins().iconst(types::I64, 0);
+            one = pos.ins().iconst(types::I64, 1);
+            lim = pos.ins().iconst(types::I64, 16);
+            pos.ins().jump(h1, &[BlockArg::from(zero)]);
+        }
+        let i1 = func.dfg.append_block_param(h1, types::I64);
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(h1);
+            let cond = pos.ins().icmp(IntCC::UnsignedLessThan, i1, n);
+            pos.ins().brif(cond, b1, &[], mid, &[]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(b1);
+            let ok = pos.ins().icmp(IntCC::UnsignedLessThan, i1, lim);
+            pos.ins().brif(ok, c1, &[], t1, &[]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(t1);
+            // Reference i1 so t1 genuinely uses a region value.
+            let _ = pos.ins().iadd(i1, one);
+            pos.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(c1);
+            let nx = pos.ins().iadd(i1, one);
+            pos.ins().jump(h1, &[BlockArg::from(nx)]);
+        }
+        let off;
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(mid);
+            // Mirror `serde_json::error::make_error`'s `block932`: `mid`
+            // computes a value from outer-scope vars and passes it into `h2`.
+            // Legacy `closed_region` absorbs `mid` (only pred is `h1`), which
+            // makes `off` a region value and drags all of `h2` into the clone.
+            off = pos.ins().isub(n, one);
+            pos.ins().jump(h2, &[BlockArg::from(zero)]);
+        }
+        let i2 = func.dfg.append_block_param(h2, types::I64);
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(h2);
+            let cond = pos.ins().icmp(IntCC::UnsignedLessThan, i2, n);
+            pos.ins().brif(cond, b2, &[], exit, &[]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(b2);
+            let idx = pos.ins().iadd(i2, off);
+            let ok = pos.ins().icmp(IntCC::UnsignedLessThan, idx, lim);
+            pos.ins().brif(ok, c2, &[], t2, &[]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(t2);
+            let _ = pos.ins().iadd(i2, one);
+            pos.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(2));
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(c2);
+            let nx = pos.ins().iadd(i2, one);
+            pos.ins().jump(h2, &[BlockArg::from(nx)]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(exit);
+            pos.ins().return_(&[]);
+        }
+        let cfg = ControlFlowGraph::with_function(&func);
+        let body: FxHashSet<Block> = [h1, b1, c1].into_iter().collect();
+        let old = closed_region_opt(&func, &cfg, &body, false).unwrap();
+        assert!(old.contains(&h2), "legacy closed_region absorbs sibling loop");
+        assert!(old.contains(&t1));
+        let tight = closed_region_opt(&func, &cfg, &body, true).unwrap();
+        assert!(tight.contains(&t1), "trap block using loop IV must stay in region");
+        assert!(!tight.contains(&mid), "independent exit block should stay shared");
+        assert!(!tight.contains(&h2), "independent sibling loop must not be cloned");
+        verify_ok(&func);
     }
 }

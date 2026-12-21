@@ -966,7 +966,14 @@ is local, else through the PLT) instead of a GOT load plus `call *reg`.
     insts — the `ldp x29, x30, [sp], #N; ret` form included (−453 `ret`s,
     −1,728 B `__text` on rust-html-rewriter's benchmark). `=1` merges an
     epilogue of 5 or more insts, or any epilogue in a cold block: `fib`'s
-    3-inst base-case return is hot (+8% when merged). Frameless `ret`
+    3-inst base-case return was +8% when merged prior to shrink-wrapping
+    (post shrink-wrapping `fib`'s base case is frame-only and unaffected,
+    but `=2` still costs +0.76% paired cycles / +1.13% median / +0.145%
+    retired instructions on `rust-protobuf` under `placement.py` by
+    merging hot 2-4 inst returns in `decode_varint`, `decode_varint_slow`,
+    `string::merge`, `uint32::merge`, `uint64::merge`, `bool::merge`,
+    `hash_map::merge`, and `RawVecInner::grow_amortized`; `=3` is also a
+    real loss at +2.02% paired cycles / +0.142% retired instructions). Frameless `ret`
     stays inline, and return calls are not changed. `=3` (opt-in) keeps
     the `=2` merge set but hosts the shared epilogue at the hottest
     `return` by `block_freq` rather than the first one in emission
