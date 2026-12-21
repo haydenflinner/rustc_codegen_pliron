@@ -3711,6 +3711,35 @@ struct Pre<'a> {
     /// pass and the other inputs only tighten, so a retry from the next
     /// load of the same loc would redo the same climb for the same answer.
     failed: FxHashSet<(Block, Loc, bool)>,
+    /// `PLIRON_LOADPRE_LOOPGUARD=1`: no compensating load on a back edge
+    /// for a load outside that back edge's loop (see `edge_pre_inner`).
+    loopguard: bool,
+    /// The loop of each header the guard asked about (every block on a
+    /// cycle through it); `None` past `LOOPGUARD_BLOCKS`.
+    loops: FxHashMap<Block, Option<FxHashSet<Block>>>,
+}
+
+/// Blocks a natural-loop walk for `PLIRON_LOADPRE_LOOPGUARD` may visit; a
+/// larger loop counts as not containing the load (no PRE).
+const LOOPGUARD_BLOCKS: usize = 1024;
+
+/// The loop of header `h`: `h` plus every block that reaches one of its
+/// back edges (`latches`, the preds `h` dominates) without passing `h`.
+/// `None` past `LOOPGUARD_BLOCKS`.
+fn natural_loop(cfg: &ControlFlowGraph, h: Block, latches: Vec<Block>) -> Option<FxHashSet<Block>> {
+    let mut set: FxHashSet<Block> = FxHashSet::default();
+    set.insert(h);
+    let mut stack = latches;
+    while let Some(x) = stack.pop() {
+        if !set.insert(x) {
+            continue;
+        }
+        if set.len() > LOOPGUARD_BLOCKS {
+            return None;
+        }
+        stack.extend(cfg.pred_iter(x).map(|p| p.block));
+    }
+    Some(set)
 }
 
 /// Region-walk budget per function (block transfers).
@@ -4329,6 +4358,45 @@ fn edge_pre_inner(
     let speculatable = func.dfg.insts[i].memflags_data(&func.dfg).is_some_and(|f| f.can_move())
         || in_deref_arg()
         || in_deref(loc);
+    // `PLIRON_LOADPRE_LOOPGUARD=1`: a compensating load on a back edge of
+    // `b` runs once per trip of that loop. That pays only when the load it
+    // serves is in the loop too; for a load behind the loop's exit (the
+    // upward climb reaches the header from there) it trades one load after
+    // the loop for one per trip. `sortw`: `v.sort_unstable()` after
+    // `v.reverse()` reloaded `Vec`'s pointer and length on every swap, and
+    // the two loop-carried values kept loopvec off the loop. LLVM's GVN
+    // refuses a PRE insertion into a block hotter than the load's.
+    if pre.loopguard {
+        let lb = func.layout.inst_block(i);
+        for (&(p, _), c) in missing.iter().zip(&carried) {
+            if c.is_some() {
+                continue;
+            }
+            if dom.is_none() {
+                *dom = Some(DominatorTree::with_function(func, cfg));
+            }
+            let d = dom.as_ref().unwrap();
+            if !d.block_dominates(b, p) {
+                continue;
+            }
+            let inside = lb.is_some_and(|lb| {
+                pre.loops
+                    .entry(b)
+                    .or_insert_with(|| {
+                        let latches = cfg.pred_iter(b).map(|q| q.block).filter(|&q| d.block_dominates(b, q)).collect();
+                        natural_loop(cfg, b, latches)
+                    })
+                    .as_ref()
+                    .is_some_and(|l| l.contains(&lb))
+            });
+            if !inside {
+                if *LOADPRE_DEBUG {
+                    eprintln!("  bail: back edge {p} -> {b}, load outside its loop");
+                }
+                return None;
+            }
+        }
+    }
     for (&(p, pinst), c) in missing.iter().zip(&carried) {
         if c.is_some() {
             continue;
@@ -4601,6 +4669,8 @@ fn pre(
         budget: std::cell::Cell::new(CARRY_BUDGET),
         memo: std::cell::RefCell::new(FxHashMap::default()),
         failed: FxHashSet::default(),
+        loopguard: pliron_cfg::env_is("PLIRON_LOADPRE_LOOPGUARD", "1"),
+        loops: FxHashMap::default(),
     };
     let mut dom: Option<DominatorTree> = None;
     let mut fwd: Vec<(Inst, Value)> = Vec::new();

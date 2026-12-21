@@ -1315,10 +1315,16 @@ pub fn count(
             (relax && iconst(func, v).is_some()).then_some(v)
         })
     };
-    let ((idx, on_next), bound) = if let Some(t) = iv_side(func, info, kinds, x) {
-        (t, bound_of(y)?)
+    let ((idx, on_next), bound, stay) = if let Some(t) = iv_side(func, info, kinds, x) {
+        (t, bound_of(y)?, stay)
     } else {
-        (iv_side(func, info, kinds, y)?, bound_of(x)?)
+        // `stay` reads `x cc y`; with the iv on the right it holds for
+        // `iv swap(cc) bound` (`n > i` is `i < n`). Without
+        // `PLIRON_COUNT_SWAP=1` it stays unswapped, which every consumer
+        // then reads as a test it does not model (`slice::reverse`'s
+        // `while i < n` is `icmp ugt n, i`: loopvec bailed on `ugt`).
+        let stay = if pliron_cfg::env_is("PLIRON_COUNT_SWAP", "1") { stay.swap_args() } else { stay };
+        (iv_side(func, info, kinds, y)?, bound_of(x)?, stay)
     };
     let Param::Step(step) = kinds[idx] else {
         return None;

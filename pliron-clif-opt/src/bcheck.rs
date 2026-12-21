@@ -803,6 +803,42 @@ fn skip_revsub_on() -> bool {
     pliron_cfg::env_is("PLIRON_BCHECK_SKIP_REVSUB", "1")
 }
 
+/// `PLIRON_BCHECK_FOLD_REVSUB=1` (with `SKIP_REVSUB`): a revsub tautology
+/// is folded where `bcheck` proves it, its `brif` becoming a jump to the
+/// safe side. `celim` folds the same checks, but only after `punroll`:
+/// by then each unrolled copy of `slice::reverse`'s swap carries its own
+/// `(n - 1) - (i + k) < n` test, with the header fact gone (`sortw`: eight
+/// `cmp; b.hs` per eight swaps).
+fn fold_revsub_on() -> bool {
+    pliron_cfg::env_is("PLIRON_BCHECK_FOLD_REVSUB", "1")
+}
+
+/// Rewrites each `(brif, safe slot)` of `folds` into a jump to its safe
+/// side. Returns how many it rewrote.
+fn apply_revsub_folds(func: &mut Function, folds: &[(Inst, usize)]) -> usize {
+    let mut n = 0;
+    for &(t, slot) in folds {
+        let Some(b) = func.layout.inst_block(t) else {
+            continue;
+        };
+        if func.layout.last_inst(b) != Some(t) || !func.dfg.insts[t].opcode().is_branch() {
+            continue;
+        }
+        let dests = func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        if dests.len() != 2 {
+            continue;
+        }
+        let bc = dests[slot];
+        let args: Vec<BlockArg> = bc.args(&func.dfg.value_lists).collect();
+        let d = bc.block(&func.dfg.value_lists);
+        func.layout.remove_inst(t);
+        let mut pos = FuncCursor::new(func).at_bottom(b);
+        pos.ins().jump(d, &args);
+        n += 1;
+    }
+    n
+}
+
 fn is_const_bits(func: &Function, v: Value, bits: u32, want: u64) -> bool {
     let m = if bits >= 64 {
         u64::MAX
@@ -1752,6 +1788,7 @@ fn run_loop(
     seen: &mut FxHashSet<Block>,
     use_scev: bool,
     skip_revsub: bool,
+    fold_revsub: bool,
 ) -> usize {
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::bcheck", tracing::Level::DEBUG);
@@ -1759,12 +1796,15 @@ fn run_loop(
     if !seen.insert(h) {
         return 0;
     }
+    // Revsub tautologies proven below (`PLIRON_BCHECK_FOLD_REVSUB`): folded
+    // on every way out of this function, versioned or not.
+    let mut revsub_folds: Vec<(Inst, usize)> = Vec::new();
     macro_rules! bail {
         ($why:expr) => {{
             if debug {
                 if pliron_cfg::tracing_on() { tracing::debug!(target: "pliron::bcheck", "bcheck {name} block{}: {}", h.as_u32(), $why) };
             }
-            return 0;
+            return apply_revsub_folds(func, &revsub_folds);
         }};
     }
     if !dt.is_reachable(h) {
@@ -2252,6 +2292,9 @@ fn run_loop(
                 }
                 if to_cold && iconst(func, c).is_none() {
                     total_checks = total_checks.saturating_sub(1);
+                }
+                if fold_revsub {
+                    revsub_folds.push((t, safe_slot));
                 }
                 continue 'blk;
             }
@@ -2825,7 +2868,11 @@ fn run_loop(
 
     // Clone the region blocks in RPO so in-loop defs precede their uses;
     // each check's brif folds to its safe slot in the clone.
-    let fold: FxHashMap<Inst, usize> = checks.iter().map(|c| (c.inst, c.safe_slot)).collect();
+    let fold: FxHashMap<Inst, usize> = checks
+        .iter()
+        .map(|c| (c.inst, c.safe_slot))
+        .chain(revsub_folds.iter().copied())
+        .collect();
     let bmap = clone_region(func, h, &region, &fold);
     // Redirect every entry edge through the guard, keeping its args.
     retarget_entries(func, &entries, g);
@@ -2892,7 +2939,7 @@ fn run_loop(
         func.layout.remove_block_and_insts(b);
     }
     seen.insert(hc);
-    1
+    1 + apply_revsub_folds(func, &revsub_folds)
 }
 
 pub fn run(
@@ -2929,6 +2976,19 @@ fn run_with_opts(
     use_scev: bool,
     skip_revsub: bool,
 ) -> usize {
+    let fold_revsub = skip_revsub && fold_revsub_on();
+    run_with_opts_fold(func, an, name, throw_ret, use_scev, skip_revsub, fold_revsub)
+}
+
+fn run_with_opts_fold(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    name: &str,
+    throw_ret: bool,
+    use_scev: bool,
+    skip_revsub: bool,
+    fold_revsub: bool,
+) -> usize {
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::bcheck", tracing::Level::DEBUG);
     let mut n = 0;
@@ -2959,6 +3019,7 @@ fn run_with_opts(
                 &mut seen,
                 use_scev,
                 skip_revsub,
+                fold_revsub,
             );
             did += k;
             if k > 0 {
@@ -3791,16 +3852,52 @@ mod tests {
 
             let mut f_on = make_revsub_fn(shape);
             let mut an_on = crate::pipeline::Analysis::default();
-            let k_on = run_with_opts(&mut f_on, &mut an_on, "revsub", false, false, true);
+            let k_on = run_with_opts_fold(&mut f_on, &mut an_on, "revsub", false, false, true, false);
             verify_ok(&f_on);
             assert_eq!(k_on, 0, "shape {shape}: revsub tautology should be skipped");
         }
         for shape in [4u8, 5] {
             let mut f_on = make_revsub_fn(shape);
             let mut an_on = crate::pipeline::Analysis::default();
-            let k_on = run_with_opts(&mut f_on, &mut an_on, "revsub", false, false, true);
+            let k_on = run_with_opts_fold(&mut f_on, &mut an_on, "revsub", false, false, true, false);
             verify_ok(&f_on);
             assert!(k_on >= 1, "shape {shape}: non-tautology must NOT be skipped");
+        }
+    }
+
+    /// Whether any `brif` still targets a cold block (the panic edge).
+    fn has_cold_brif(f: &Function) -> bool {
+        f.layout.blocks().any(|b| {
+            f.layout.last_inst(b).is_some_and(|t| {
+                f.dfg.insts[t].opcode() == Opcode::Brif
+                    && f.dfg.insts[t]
+                        .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)
+                        .iter()
+                        .any(|bc| f.layout.is_cold(bc.block(&f.dfg.value_lists)))
+            })
+        })
+    }
+
+    /// `PLIRON_BCHECK_FOLD_REVSUB`: the proven tautologies lose their panic
+    /// edge right in `bcheck`; the non-tautologies (shape 4: `n - 2 - i`,
+    /// shape 5: a latch-only test) keep it.
+    #[test]
+    fn bcheck_folds_revsub_tautology() {
+        for shape in [0u8, 1, 2, 3] {
+            let mut f = make_revsub_fn(shape);
+            assert!(has_cold_brif(&f));
+            let mut an = crate::pipeline::Analysis::default();
+            let k = run_with_opts_fold(&mut f, &mut an, "revsub", false, false, true, true);
+            verify_ok(&f);
+            assert_eq!(k, 1, "shape {shape}: expected one fold\n{}", f.display());
+            assert!(!has_cold_brif(&f), "shape {shape}: check left\n{}", f.display());
+        }
+        for shape in [4u8, 5] {
+            let mut f = make_revsub_fn(shape);
+            let mut an = crate::pipeline::Analysis::default();
+            run_with_opts_fold(&mut f, &mut an, "revsub", false, false, true, true);
+            verify_ok(&f);
+            assert!(has_cold_brif(&f), "shape {shape}: non-tautology folded\n{}", f.display());
         }
     }
 
