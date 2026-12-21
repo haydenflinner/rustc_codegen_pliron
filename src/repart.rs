@@ -36,6 +36,9 @@ pub(crate) struct Plan<'tcx> {
     home_copies: FxHashSet<(String, String)>,
     /// Symbols whose planned definition is visible across object boundaries.
     linkable: FxHashSet<String>,
+    /// Symbols promoted `Internal -> External/Hidden` purely for cross-chunk
+    /// linking (localized back to local after `ld -r`).
+    localize_syms: Vec<String>,
     moved: usize,
     movable: usize,
     copies_added: usize,
@@ -51,6 +54,9 @@ impl<'tcx> Plan<'tcx> {
     pub(crate) fn is_home_copy(&self, slot: &str, sym: &str) -> bool {
         self.home_copies
             .contains(&(slot.to_string(), sym.to_string()))
+    }
+    pub(crate) fn localize_syms(&self) -> &[String] {
+        &self.localize_syms
     }
     pub(crate) fn stats(&self) -> (usize, usize, usize, usize, usize) {
         (
@@ -85,7 +91,19 @@ pub(crate) fn active<'tcx>(tcx: TyCtxt<'tcx>) -> bool {
 }
 
 fn movable_root<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemData) -> bool {
-    if data.inlined || !matches!(data.linkage, Linkage::Internal | Linkage::External) {
+    movable_root_ex(tcx, item, data, false, false)
+}
+
+fn movable_root_ex<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    data: MonoItemData,
+    allow_inlined: bool,
+    allow_unowned: bool,
+) -> bool {
+    if (!allow_inlined && data.inlined)
+        || !matches!(data.linkage, Linkage::Internal | Linkage::External)
+    {
         return false;
     }
     let MonoItem::Fn(inst) = item else {
@@ -96,11 +114,15 @@ fn movable_root<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemDat
     {
         return false;
     }
-    // Only move/promote symbols owned by this crate (`crate_owns_symbol`):
-    // upstream concrete items (including lifetime-parameterized ones) and
-    // upstream generics instantiated solely over upstream/primitive types
-    // can appear with identical symbol names in other crates (tests/xcgulink).
-    if !crate::xcgu::crate_owns_symbol(tcx, inst) {
+    // Only move/promote symbols owned by this crate (`crate_owns_symbol`) when
+    // emitting separate objects: upstream concrete items (including lifetime-
+    // parameterized ones) and upstream generics instantiated solely over
+    // upstream/primitive types can appear with identical symbol names in other
+    // crates (tests/xcgulink). In `PLIRON_CHUNK` mode all chunks are `ld -r`
+    // merged back into one object and promoted `Internal -> Hidden` symbols
+    // are localized with `llvm-objcopy --localize-symbols`, so unowned items
+    // can safely move across chunks.
+    if !allow_unowned && !crate::xcgu::crate_owns_symbol(tcx, inst) {
         return false;
     }
     let a = tcx.codegen_instance_attrs(inst.def);
@@ -501,6 +523,19 @@ fn finish_plan<'tcx>(
     for s in &mut slots {
         s.sort_by_cached_key(|&(item, _)| sym(tcx, item));
     }
+    let mut localize_syms: Vec<String> = Vec::new();
+    for s in slots.iter() {
+        for &(item, data) in s {
+            if let MonoItem::Fn(inst) = item
+                && data.linkage == Linkage::External
+                && data.visibility == Visibility::Hidden
+            {
+                localize_syms.push(tcx.symbol_name(inst).name.to_string());
+            }
+        }
+    }
+    localize_syms.sort();
+    localize_syms.dedup();
     let by_slot = order
         .iter()
         .cloned()
@@ -512,6 +547,7 @@ fn finish_plan<'tcx>(
         homes,
         home_copies,
         linkable,
+        localize_syms,
         moved,
         movable,
         copies_added,
@@ -895,21 +931,48 @@ impl AffinityUf {
 /// `k` synthetic slots (`{cgu_name}.chunk0..k`). All items start in slot 0 so
 /// pinned statics, global asm, entry points, and non-movable roots remain
 /// co-located there while movable roots are affinity-clustered and balanced
-/// across all `k` slots. Returns `None` if copy closure cannot be represented.
+/// across all `k` slots. When `allow_unowned` is true (caller will localize
+/// `plan.localize_syms()` in the merged object via `llvm-objcopy`), `inlined`
+/// and `!crate_owns_symbol` `Internal` items in this single-CGU crate are also
+/// treated as movable roots so crates dominated by generic instantiations
+/// (`literate-mls`, `literate-eval-gen`) split evenly instead of pinning them
+/// in chunk 0. Returns `None` if copy closure cannot be represented.
 pub(crate) fn chunk_plan<'tcx>(
     tcx: TyCtxt<'tcx>,
     cgu_name: &str,
-    items: Vec<(MonoItem<'tcx>, MonoItemData)>,
+    mut items: Vec<(MonoItem<'tcx>, MonoItemData)>,
     k: usize,
+    allow_unowned: bool,
 ) -> Option<Plan<'tcx>> {
     if k <= 1 || items.is_empty() {
         return None;
+    }
+    let mut orig_internal: FxHashSet<String> = FxHashSet::default();
+    if allow_unowned {
+        for &mut (item, ref mut data) in &mut items {
+            if let MonoItem::Fn(inst) = item
+                && data.linkage == Linkage::Internal
+            {
+                orig_internal.insert(tcx.symbol_name(inst).name.to_string());
+                // In a single-CGU crate, `data.inlined` marks generic/inline
+                // items unique to this CGU rather than duplicates from sibling
+                // CGUs; treating them as roots avoids dumping the whole crate
+                // into chunk 0 (mls had only 44/9,212 movable roots otherwise).
+                if data.inlined {
+                    data.inlined = false;
+                }
+            }
+        }
     }
     let order: Vec<String> = (0..k).map(|i| format!("{cgu_name}.chunk{i}")).collect();
     let mut input_slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); k];
     input_slots[0] = items;
     let dead_cgus = vec![false; k];
-    build_affinity_plan_from(tcx, order, input_slots, &dead_cgus)
+    let mut p = build_affinity_plan_from(tcx, order, input_slots, &dead_cgus, allow_unowned)?;
+    // Only localize symbols that *we* promoted from `Internal` to
+    // `External/Hidden` (never touch intentionally exported or hidden symbols).
+    p.localize_syms.retain(|s| orig_internal.contains(s));
+    Some(p)
 }
 
 fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
@@ -926,17 +989,19 @@ fn build_affinity_plan<'tcx>(tcx: TyCtxt<'tcx>) -> Plan<'tcx> {
         .iter()
         .map(|p| p.items().iter().map(|(&i, &d)| (i, d)).collect())
         .collect();
-    build_affinity_plan_from(tcx, order.clone(), input_slots, &dead_cgus).unwrap_or_else(|| {
-        tracing::info!(target: "pliron::stats",
-            "repart(affinity): copy closure cannot be represented; using upstream placement");
-        let movable_len = parts
-            .iter()
-            .filter(|p| !p.is_code_coverage_dead_code_cgu())
-            .flat_map(|p| p.items().iter())
-            .filter(|&(&i, &d)| !d.inlined && movable_root(tcx, i, d))
-            .count();
-        finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0)
-    })
+    build_affinity_plan_from(tcx, order.clone(), input_slots, &dead_cgus, false).unwrap_or_else(
+        || {
+            tracing::info!(target: "pliron::stats",
+                "repart(affinity): copy closure cannot be represented; using upstream placement");
+            let movable_len = parts
+                .iter()
+                .filter(|p| !p.is_code_coverage_dead_code_cgu())
+                .flat_map(|p| p.items().iter())
+                .filter(|&(&i, &d)| !d.inlined && movable_root(tcx, i, d))
+                .count();
+            finish_plan(tcx, order, identity_slots(tcx, parts), 0, movable_len, 0)
+        },
+    )
 }
 
 fn build_affinity_plan_from<'tcx>(
@@ -944,6 +1009,7 @@ fn build_affinity_plan_from<'tcx>(
     order: Vec<String>,
     input_slots: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>>,
     dead_cgus: &[bool],
+    chunk_all_roots: bool,
 ) -> Option<Plan<'tcx>> {
     let n = order.len();
 
@@ -995,7 +1061,9 @@ fn build_affinity_plan_from<'tcx>(
                 }
                 continue;
             };
-            let pinned = if dead_cgu || !movable_root(tcx, item, data) {
+            let pinned = if dead_cgu
+                || !movable_root_ex(tcx, item, data, chunk_all_roots, chunk_all_roots)
+            {
                 Some(pi)
             } else {
                 None
@@ -1136,7 +1204,13 @@ fn build_affinity_plan_from<'tcx>(
             direct_in_deg[v] == 1
                 && used_in_deg[v] <= 1
                 && !exported_syms.contains(&roots[v].sym)
-                && movable_root(tcx, roots[v].item, roots[v].data)
+                && movable_root_ex(
+                    tcx,
+                    roots[v].item,
+                    roots[v].data,
+                    chunk_all_roots,
+                    chunk_all_roots,
+                )
         })
         .collect();
 
@@ -1553,7 +1627,7 @@ fn build_affinity_plan_from<'tcx>(
                     && data.linkage == Linkage::External
                     && !foreign_ref[u]
                     && !exported_syms.contains(&roots[u].sym)
-                    && movable_root(tcx, item, *data)
+                    && movable_root_ex(tcx, item, *data, chunk_all_roots, chunk_all_roots)
                 {
                     data.linkage = Linkage::Internal;
                     data.visibility = Visibility::Default;

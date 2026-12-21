@@ -1254,7 +1254,7 @@ t_chunk() {
   PLIRON_TRACE=pliron::stats PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 tests/unwindstd/main.rs -o "$d/unwindstd$exe" 2>"$d/unwindstd.log" || return 1
   "$d/unwindstd$exe" | diff --strip-trailing-cr - tests/unwindstd/expected.out || return 1
-  grep -Eq 'chunk .*: k=4 moved=[1-9][0-9]*/[0-9]+ .* homes=[1-9][0-9]*' "$d/unwindstd.log" || {
+  grep -Eq 'chunk .*: k=4 .*moved=[1-9][0-9]*/[0-9]+ .* homes=[1-9][0-9]*' "$d/unwindstd.log" || {
     echo "chunk: expected moved roots and elected homes" >&2; cat "$d/unwindstd.log" >&2; return 1
   }
   PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \

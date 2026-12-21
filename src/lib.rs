@@ -1817,6 +1817,38 @@ fn finish_module_chunk(cx: CodegenCx<'_>, name: &str, ord: u32) -> PlironModule 
     }
 }
 
+/// Locate `llvm-objcopy` (preferring the sysroot's bundled tool, falling back
+/// to `llvm-objcopy` / `objcopy` on `PATH`) for localizing chunk-bridge symbols.
+fn find_objcopy(tcx: TyCtxt<'_>) -> Option<PathBuf> {
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    for root in tcx.sess.opts.sysroot.all_paths() {
+        let rustlib = root.join("lib").join("rustlib");
+        if let Ok(entries) = std::fs::read_dir(&rustlib) {
+            for entry in entries.flatten() {
+                let cand = entry
+                    .path()
+                    .join("bin")
+                    .join(format!("llvm-objcopy{exe}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    for name in ["llvm-objcopy", "objcopy"] {
+        if let Ok(st) = std::process::Command::new(name)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && st.success()
+        {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
 /// Partition an oversized single-CGU crate into `k` affinity-clustered chunks
 /// before `CodegenCx::new` / `define`, compile each chunk sequentially with
 /// prefix `xfacts`, write each chunk object to a temp file so neither IR nor
@@ -1827,14 +1859,22 @@ fn module_codegen_chunked<'tcx>(
     cgu: &rustc_middle::mono::CodegenUnit<'tcx>,
     k: usize,
 ) -> Option<ModuleCodegen<PlironModule>> {
+    let objcopy = if !env_is("PLIRON_CHUNK_ALLROOTS", "0") {
+        find_objcopy(tcx)
+    } else {
+        None
+    };
     let items = cgu.items_in_deterministic_order(tcx);
-    let plan = repart::chunk_plan(tcx, cgu_name.as_str(), items, k)?;
+    let plan = repart::chunk_plan(tcx, cgu_name.as_str(), items, k, objcopy.is_some())?;
     let order = plan.slot_order();
     let (moved, movable, copies, homes, home_copies) = plan.stats();
+    let loc_syms = plan.localize_syms();
     if pliron_cfg::tracing_on() {
         tracing::info!(
             target: "pliron::stats",
-            "chunk {cgu_name}: k={k} moved={moved}/{movable} copies={copies} homes={homes} home_copies={home_copies}"
+            "chunk {cgu_name}: k={k} allroots={} moved={moved}/{movable} copies={copies} homes={homes} home_copies={home_copies} localize={}",
+            objcopy.is_some(),
+            loc_syms.len()
         );
     }
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1884,7 +1924,31 @@ fn module_codegen_chunked<'tcx>(
     }
     let status = cmd.status().expect("spawn relocatable linker for chunks");
     assert!(status.success(), "relocatable link of chunked CGU {cgu_name} failed: {status}");
-    let merged = std::fs::read(&merged_path).expect("read merged chunk object");
+    let final_obj_path = if let Some(ref tool) = objcopy
+        && !loc_syms.is_empty()
+    {
+        let prefix = if tcx.sess.target.is_like_darwin { "_" } else { "" };
+        let list_path = tmp_dir.join("localize.txt");
+        let mut text = String::new();
+        for s in loc_syms {
+            text.push_str(prefix);
+            text.push_str(s);
+            text.push('\n');
+        }
+        std::fs::write(&list_path, &text).expect("write localize symbol list");
+        let loc_path = tmp_dir.join("merged-loc.o");
+        let st = std::process::Command::new(tool)
+            .arg(format!("--localize-symbols={}", list_path.display()))
+            .arg(&merged_path)
+            .arg(&loc_path)
+            .status()
+            .expect("spawn objcopy to localize chunk symbols");
+        assert!(st.success(), "objcopy localize-symbols failed for {cgu_name}: {st}");
+        loc_path
+    } else {
+        merged_path
+    };
+    let merged = std::fs::read(&final_obj_path).expect("read merged chunk object");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Some(ModuleCodegen::new_regular(
         cgu_name.to_string(),
