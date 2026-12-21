@@ -431,7 +431,12 @@ went to **0.925x** LLVM in instructions and about **0.885x** in cycles
 by default. `strwork` is -3.2% instructions (191.07M per op, LLVM
 193.71M); the other kernels are within 0.1%. `chars_alpha` runs fewer
 instructions than LLVM (0.89x) but 1.10x the cycles: the gap is IPC,
-not work (`history/2026-12-21-parse-only-attrib.md`).
+not work (`history/2026-12-21-parse-only-attrib.md`). Later the same
+day `chars_alpha` went to **0.89x** LLVM's cycles (5.99M → 4.84M per op,
+LLVM 5.43M). The loop was bound by conditional-branch throughput (two a
+cycle on the M3), and `PLIRON_RANGEFOLD_EARLY` merges `a-z | A-Z` before
+`ifconv2` can split it. `chars_mixed` stays at about 1.02x
+(`history/2026-12-21-chars-alpha-attrib.md`).
 
 **wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 

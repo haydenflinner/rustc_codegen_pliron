@@ -38,6 +38,19 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-21 (`docs/history/2026-12-21-chars-alpha-attrib.md`): native
+    // `chars_alpha` ran 0.89x LLVM's instructions at 1.10x its cycles: the
+    // loop is bound by conditional-branch throughput (an M3 retires two a
+    // cycle) and `'a'..='z' | 'A'..='Z'` stayed four compares. Step
+    // `rangefold0` runs `rangefold` ahead of `ifconv2` and keeps the
+    // result only when two intervals merged (`(c | 32) - 97 u< 26`).
+    // chars_alpha 5.99M -> 4.84M cycles per op (LLVM 5.43M), chars_mixed
+    // within placement; no other kernel's code changes. Held-out exact
+    // counts: html +0.011% (lol_html's tag scanner: -71.8k conditional
+    // branches, +81.8k other), blind-sig +0.064% in allocator/RNG
+    // functions with no letter test (its known noise), the rest within
+    // 0.002%. Off switch: `PLIRON_RANGEFOLD_EARLY=0`.
+    "PLIRON_RANGEFOLD_EARLY",
     // 2026-12-21 (`docs/history/2026-12-21-parse-only-attrib.md`): native
     // `parse_only` was 1.12x LLVM. `cmpcancel` rewrites `(p - a) == b`
     // (a, b loop-invariant, the sub used only by the test) as

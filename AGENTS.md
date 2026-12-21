@@ -1079,6 +1079,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   0.925x LLVM instructions, `strwork` -3.2%, held-out within ±0.01%, wasm
   module byte-identical. Tests `pliron-clif-opt/tests/parse_digits.rs`;
   `docs/history/2026-12-21-parse-only-attrib.md`.
+- `PLIRON_RANGEFOLD_EARLY` (default on since 2026-12-21, `=0` off) and
+  `PLIRON_ALIGN_JMPFT=1|2` (vendored Cranelift, opt-in, measured mixed)
+  — step `rangefold0` runs `rangefold` ahead of `ifconv2` and keeps the
+  result only when two intervals merged (`'a'..='z' | 'A'..='Z'` →
+  `(c | 32) - 97 u< 26`; a lone interval stays a chain for `bittab`).
+  Apple cores retire two conditional branches a cycle, and
+  `chars_alpha`'s letter path took four: 5.99M -> 4.84M cycles per op
+  (LLVM 5.43M). `ALIGN_JMPFT`: a loop head is not padded when its layout
+  predecessor is an in-loop block that only jumps into it (`=2` pads
+  that block instead). Tests `rangefold_early.rs`, `align_jmpft.rs`;
+  `docs/history/2026-12-21-chars-alpha-attrib.md`.
 - `PLIRON_PUNROLL_SEARCH=1` (opt-in) — `punroll` also group-unrolls
   search loops (a data exit into warm code: `position`, `any`,
   `take_while(..).count()`). Off by default without a measured trip
