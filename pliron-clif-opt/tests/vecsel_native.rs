@@ -299,6 +299,45 @@ fn minmax_x86_tie_second_zero() {
     }
 }
 
+/// CanonicalZero checks `x` before `y` so both-NaN pairs pick the first
+/// operand (matching aarch64 `fminnm`/`fmaxnm`).
+#[test]
+fn minmax_canonical_zero_both_nan_first() {
+    for opt in OPTS {
+        for max in [false, true] {
+            let scalar = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::CanonicalZero)
+            });
+            let vec = compile(opt, |b, inp| {
+                let a = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 0);
+                let c = b.ins().load(types::F32X4, MemFlagsData::trusted(), inp, 16);
+                vecsel::fminmax_num(b, max, a, c, vecsel::MinmaxSemantics::CanonicalZero)
+            });
+            let n1 = f32::from_bits(0x7fc00001);
+            let n2 = f32::from_bits(0x7fc00002);
+            for (x, y, want) in [(n1, n2, n1), (n1, 1.0, 1.0), (1.0, n2, 1.0)] {
+                let mut inp = [0u8; 32];
+                for lane in 0..4 {
+                    inp[lane * 4..(lane + 1) * 4].copy_from_slice(&x.to_le_bytes());
+                    inp[16 + lane * 4..20 + lane * 4].copy_from_slice(&y.to_le_bytes());
+                }
+                let mut out = [0u8; 16];
+                run(&scalar, &inp, &mut out);
+                let got = f32::from_le_bytes(out[..4].try_into().unwrap());
+                assert_eq!(got.to_bits(), want.to_bits(), "scalar opt={opt} max={max} {x:?} {y:?}");
+                out.fill(0);
+                run(&vec, &inp, &mut out);
+                for lane in 0..4 {
+                    let got = f32::from_le_bytes(out[lane * 4..(lane + 1) * 4].try_into().unwrap());
+                    assert_eq!(got.to_bits(), want.to_bits(), "vec lane={lane} opt={opt} max={max} {x:?} {y:?}");
+                }
+            }
+        }
+    }
+}
+
 // ---- select(fcmp/icmp) fusion ------------------------------------------------
 
 struct Rng(u64);

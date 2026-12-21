@@ -93,24 +93,41 @@ pub fn fminmax_num(
         MinmaxSemantics::CanonicalZero => b.ins().fmin(x, y),
         MinmaxSemantics::X86TieSecond | MinmaxSemantics::WasmTieSecond => ordered_select(b),
     };
-    let yn = b.ins().fcmp(FloatCC::Unordered, y, y);
-    if t.is_vector() {
-        let yn = bitcast_to(b, t, yn);
-        let r = b.ins().bitselect(yn, x, m);
-        match sem {
-            MinmaxSemantics::X86TieSecond => r,
-            MinmaxSemantics::CanonicalZero | MinmaxSemantics::WasmTieSecond => {
-                let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+    match sem {
+        MinmaxSemantics::CanonicalZero => {
+            // aarch64 `fminnm`/`fmaxnm` returns the first operand when both
+            // sides are quiet NaNs, so repair `x` first and `y` second.
+            let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+            let yn = b.ins().fcmp(FloatCC::Unordered, y, y);
+            if t.is_vector() {
                 let xn = bitcast_to(b, t, xn);
-                b.ins().bitselect(xn, y, r)
+                let yn = bitcast_to(b, t, yn);
+                let r = b.ins().bitselect(xn, y, m);
+                b.ins().bitselect(yn, x, r)
+            } else {
+                let r = b.ins().select(xn, y, m);
+                b.ins().select(yn, x, r)
             }
         }
-    } else {
-        let r = b.ins().select(yn, x, m);
-        match sem {
-            MinmaxSemantics::X86TieSecond => r,
-            MinmaxSemantics::CanonicalZero | MinmaxSemantics::WasmTieSecond => {
-                let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+        MinmaxSemantics::X86TieSecond => {
+            let yn = b.ins().fcmp(FloatCC::Unordered, y, y);
+            if t.is_vector() {
+                let yn = bitcast_to(b, t, yn);
+                b.ins().bitselect(yn, x, m)
+            } else {
+                b.ins().select(yn, x, m)
+            }
+        }
+        MinmaxSemantics::WasmTieSecond => {
+            let yn = b.ins().fcmp(FloatCC::Unordered, y, y);
+            let xn = b.ins().fcmp(FloatCC::Unordered, x, x);
+            if t.is_vector() {
+                let yn = bitcast_to(b, t, yn);
+                let xn = bitcast_to(b, t, xn);
+                let r = b.ins().bitselect(yn, x, m);
+                b.ins().bitselect(xn, y, r)
+            } else {
+                let r = b.ins().select(yn, x, m);
                 b.ins().select(xn, y, r)
             }
         }
