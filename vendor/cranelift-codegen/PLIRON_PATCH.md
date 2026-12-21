@@ -5180,3 +5180,20 @@ Regression: `pliron-clif-opt/tests/uext32_clean.rs`.
   single-match `InstValues<'dfg>` iterator whose non-branching fast path
   yields `args` directly with zero branch/exception dispatch.
 - Adds `BlockCall::raw_args` and `ExceptionTableData::items_slice` helpers.
+
+---
+
+`PLIRON_ALIGN_JMPFT` (2026-12-21, opt-in `=1`, default off;
+`machinst/vcode.rs`, the loop-head alignment scan):
+- The fallthrough skip that leaves a loop head unpadded when its layout
+  predecessor branches conditionally into it from inside the loop also takes
+  a predecessor whose only successor is the head (an in-loop latch placed
+  right before it). Padding the head turned that fallthrough into a taken
+  `b` on every trip; LLVM aligns a loop's first block in layout, not its
+  header.
+- `chars().filter(is_alphabetic).count()` (standalone, with
+  `PLIRON_RANGEFOLD_EARLY=1`): 7.3M -> 4.9M cycles a run (LLVM 5.2M), two
+  taken branches a letter -> one. Kernels (2 copies): instructions -0.6%
+  (arrayvec, hashmap) to -1.8% (varint), but arrayvec +4.2% and hashmap
+  +0.9% cycles: measured mixed, not a default.
+Regression: `pliron-clif-opt/tests/align_jmpft.rs`.

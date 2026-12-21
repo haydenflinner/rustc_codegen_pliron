@@ -4301,6 +4301,10 @@ fn s_deadrec(p: &mut Pipe, an: &mut Analysis) -> usize {
 // (the vectorizer's separate load/store address streams,
 // rustc's repeated index math) collapse to one value before
 // sameargs merges the now-identical edge args.
+fn s_rangefold0(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    rangefold::run_early(&mut p.clctx.func)
+}
+
 fn s_rangefold(p: &mut Pipe, _an: &mut Analysis) -> usize {
     rangefold::run(&mut p.clctx.func)
 }
@@ -6309,6 +6313,15 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         .creates_all(),
         step("lowbit", "lowbit", Gate::Env("PLIRON_LOWBIT"), s_lowbit)
             .needs(shape::LOOPS | shape::DIVREM),
+        // `rangefold` ahead of `ifconv2` (opt-in): `char::is_alphabetic`'s
+        // `'a'..='z' | 'A'..='Z'` is still the four-branch chain with one
+        // hit and one miss edge here; `ifconv2` turns the second interval
+        // into a `select`, after which the late round cannot merge the
+        // pair. The merged `(c | 32) - 97 u< 26` is one branch a letter
+        // (`chars_alpha`: Apple cores retire two conditional branches a
+        // cycle, and the chain was four per byte).
+        step("rangefold0", "rangefold", Gate::OptIn("PLIRON_RANGEFOLD_EARLY"), s_rangefold0)
+            .needs(shape::CONDBR),
         cstep(
             "ifconv2",
             "ifconv2",

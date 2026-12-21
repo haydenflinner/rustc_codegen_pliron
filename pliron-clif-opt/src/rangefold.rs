@@ -737,7 +737,46 @@ pub fn run(func: &mut Function) -> usize {
 
 /// [`run`] with the hit-arg tree depth chosen by the caller (filetests).
 pub fn run_with(func: &mut Function, depth: u32) -> usize {
-    let mut n = 0;
+    let (a, b) = run_counts(func, depth);
+    a + b
+}
+
+/// The early round (`PLIRON_RANGEFOLD_EARLY`, step `rangefold0` ahead of
+/// `ifconv2`): fold a copy and keep it only when a pair of intervals
+/// merged (`a-z | A-Z`). A lone interval stays a two-branch chain for
+/// `bittab`/`switch` to take: split_whitespace's `' ' | '\t'..='\r'`
+/// as offset tests cost tokenize 15% more instructions.
+pub fn run_early(func: &mut Function) -> usize {
+    // Two intervals need at least four compares against constants.
+    let mut k = 0;
+    'scan: for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            if let InstructionData::IntCompare { args, .. } = func.dfg.insts[i]
+                && iconst(func, args[1]).is_some()
+            {
+                k += 1;
+                if k >= 4 {
+                    break 'scan;
+                }
+            }
+        }
+    }
+    if k < 4 {
+        return 0;
+    }
+    let depth = if pliron_cfg::env_is("PLIRON_RANGEFOLD_TREE", "1") { TREE_DEPTH } else { 1 };
+    let mut g = func.clone();
+    let (a, b) = run_counts(&mut g, depth);
+    if b == 0 {
+        return 0;
+    }
+    *func = g;
+    a + b
+}
+
+/// `(interval folds, union merges)`.
+fn run_counts(func: &mut Function, depth: u32) -> (usize, usize) {
+    let (mut na, mut nb) = (0, 0);
     // bound_pairs creates the `isub`+`icmp ult` shape range_unions
     // consumes; iterate so a union exposing the next pair gets folded.
     // The dominator tree is rebuilt per round: rewrites move edges.
@@ -747,12 +786,13 @@ pub fn run_with(func: &mut Function, depth: u32) -> usize {
     // neutral elsewhere — default on; PLIRON_RF2=0 disables.
     let r2 = crate::config::config().enabled("PLIRON_RF2");
     for _ in 0..4 {
-        let k =
-            (if r1 { bound_pairs(func, depth) } else { 0 }) + (if r2 { range_unions(func, depth) } else { 0 });
-        n += k;
-        if k == 0 {
+        let a = if r1 { bound_pairs(func, depth) } else { 0 };
+        let b = if r2 { range_unions(func, depth) } else { 0 };
+        na += a;
+        nb += b;
+        if a + b == 0 {
             break;
         }
     }
-    n
+    (na, nb)
 }

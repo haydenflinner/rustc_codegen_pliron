@@ -2752,6 +2752,16 @@ impl<I: VCodeInst> VCode<I> {
                 *v = run;
             }
         }
+        // PLIRON (`PLIRON_ALIGN_JMPFT=1`, opt-in): the fallthrough skip
+        // below also takes a layout predecessor that only jumps into the
+        // head (an in-loop latch placed right before it). Padding the head
+        // turns that fallthrough into a taken `b` on every trip: a
+        // `chars().filter(is_alphabetic)` loop whose count block sits
+        // ahead of the header paid two taken branches a letter (LLVM aligns
+        // the loop's first block in layout, not its header).
+        static ALIGN_JMPFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let align_jmpft = *ALIGN_JMPFT
+            .get_or_init(|| std::env::var("PLIRON_ALIGN_JMPFT").is_ok_and(|v| v == "1"));
         if align_loops {
             for (pred, range) in self.block_succ_range.iter() {
                 for succ in &self.block_succs[range] {
@@ -2795,7 +2805,8 @@ impl<I: VCodeInst> VCode<I> {
                             }
                             false
                         };
-                        ps.len() >= 2 && ps.iter().any(|&t| reaches(t))
+                        (ps.len() >= 2 || (align_jmpft && ps.len() == 1))
+                            && ps.iter().any(|&t| reaches(t))
                     };
                     if s < self.num_blocks()
                         && order_of[s] <= order_of[pred]
