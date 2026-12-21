@@ -5755,8 +5755,10 @@ fn peep_body_opts(
             }
             // Triples: a mask whose bits a sign-extension ignores is
             // dead — `v & 0xff; extend8_s` == `extend8_s(v)`,
-            // `v & 0xffffffff; i32.wrap` == `wrap(v)`.
-            if let Some(&(WPeek::Other, s3, _, _)) = ins.get(wi + 2) {
+            // `v & 0xffffffff; i32.wrap` == `wrap(v)`,
+            // `v & 0xff; i32.store8` == `i32.store8(v)`,
+            // `v & 0xffff; i32.store16` == `i32.store16(v)`.
+            if let Some(&(WPeek::Other, s3, e3, _)) = ins.get(wi + 2) {
                 let m3: Option<u8> = match (b[s], b[s2], b[s3]) {
                     (0x41, 0x71, 0xc0) if b[s + 1..e] == [0xff, 0x01] => Some(0xc0),
                     (0x41, 0x71, 0xc1) if b[s + 1..e] == [0xff, 0xff, 0x03] => Some(0xc1),
@@ -5770,6 +5772,48 @@ fn peep_body_opts(
                 if let Some(z) = m3 {
                     nb.push(z);
                     wi += 3;
+                    continue;
+                }
+                if b[s] == 0x41
+                    && b[s2] == 0x71
+                    && ((b[s3] == 0x3a && b[s + 1..e] == [0xff, 0x01])
+                        || (b[s3] == 0x3b && b[s + 1..e] == [0xff, 0xff, 0x03]))
+                    && !prel.iter().any(|&(pp, _)| pp == s3)
+                {
+                    nb.extend_from_slice(&b[s3..e3]);
+                    wi += 3;
+                    continue;
+                }
+            }
+            // Quintuple: modular low-bit mask before add/sub/mul/and/or/xor
+            // whose result is immediately masked with the same 0xff/0xffff:
+            // `((a op (b & M)) & M) == ((a op b) & M)`.
+            if let (
+                Some(&(WPeek::Other, s2m, _, _)),
+                Some(&(WPeek::Other, s3m, e3m, _)),
+                Some(&(WPeek::Other, s4m, e4m, _)),
+                Some(&(WPeek::Other, s5m, e5m, _)),
+            ) = (
+                ins.get(wi + 1),
+                ins.get(wi + 2),
+                ins.get(wi + 3),
+                ins.get(wi + 4),
+            ) {
+                let is_low_mask =
+                    |sl: &[u8]| sl == [0xff, 0x01] || sl == [0xff, 0xff, 0x03];
+                if b[s] == 0x41
+                    && b[s2m] == 0x71
+                    && matches!(b[s3m], 0x6a | 0x6b | 0x6c | 0x71 | 0x72 | 0x73)
+                    && b[s4m] == 0x41
+                    && b[s5m] == 0x71
+                    && is_low_mask(&b[s + 1..e])
+                    && b[s + 1..e] == b[s4m + 1..e4m]
+                    && !prel.iter().any(|&(pp, _)| pp == s3m || pp == s4m)
+                {
+                    nb.extend_from_slice(&b[s3m..e3m]);
+                    nb.extend_from_slice(&b[s4m..e4m]);
+                    nb.extend_from_slice(&b[s5m..e5m]);
+                    wi += 5;
                     continue;
                 }
             }
@@ -6250,6 +6294,8 @@ mod wpeep_tests {
                 0x20, 0x01, 0x42, 0x00, 0x54, 0x1a, //      i64.lt_u 0 -> i32.const 0
                 0x20, 0x00, 0x41, 0xff, 0x01, 0x71, 0x41, 0x01, 0x71, 0x1a, // &255;&1 -> &1
                 0x20, 0x00, 0x41, 0x01, 0x71, 0x41, 0xff, 0x01, 0x71, 0x1a, // &1;&255 -> &1
+                0x20, 0x00, 0x20, 0x00, 0x41, 0xff, 0x01, 0x71, 0x3a, 0x00, 0x04, // &255;store8 -> store8
+                0x20, 0x00, 0x20, 0x00, 0x41, 0xff, 0xff, 0x03, 0x71, 0x6b, 0x41, 0xff, 0xff, 0x03, 0x71, 0x1a, // (&65535;sub;&65535) -> (sub;&65535)
             ],
         );
         let out = peep_body_opts(&b, &[], &[], 1, &opts(false, false)).unwrap();
@@ -6268,6 +6314,8 @@ mod wpeep_tests {
         assert!(has_seq(&out, &[0x42, 0x20, 0x88]), "quad: {out:02x?}");
         assert!(!has_seq(&out, &[0x41, 0xff, 0x01, 0x71]), "double-and survived: {out:02x?}");
         assert!(has_seq(&out, &[0x41, 0x01, 0x71, 0x1a, 0x20, 0x00, 0x41, 0x01, 0x71, 0x1a]), "expected &1;&1: {out:02x?}");
+        assert!(has_seq(&out, &[0x20, 0x00, 0x20, 0x00, 0x3a, 0x00, 0x04]), "mask+store8: {out:02x?}");
+        assert!(has_seq(&out, &[0x20, 0x00, 0x20, 0x00, 0x6b, 0x41, 0xff, 0xff, 0x03, 0x71, 0x1a]), "mod mask+sub: {out:02x?}");
         // The compare's result is i32 and its deeper operand must be
         // dropped — the `i64.const`/`missing drop` bugs from
         // sieve8u128work and flt2dec.
