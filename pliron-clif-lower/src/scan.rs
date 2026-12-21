@@ -98,7 +98,7 @@ fn base_intrinsic(n: &str) -> String {
 }
 
 fn walk_block(ctx: &Context, st: &mut State, b: Ptr<BasicBlock>) {
-    let ops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+    let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
     for op in ops {
         if let Some(c) = Operation::get_op::<ConstantOp>(op, ctx) {
             if let Some(cv) = const_of(ctx, &c) {
@@ -155,7 +155,7 @@ fn walk_block(ctx: &Context, st: &mut State, b: Ptr<BasicBlock>) {
         }
         let regions: Vec<_> = op.deref(ctx).regions(ctx).collect();
         for r in regions {
-            let blocks: Vec<_> = r.deref(ctx).iter(ctx).collect();
+            let blocks: Vec<_> = r.deref(ctx).collect_vec(ctx);
             for b in blocks {
                 walk_block(ctx, st, b);
             }
@@ -192,7 +192,7 @@ pub fn scan(ctx: &mut Context, module: Ptr<Operation>) -> State {
     let body = Operation::get_op::<ModuleOp>(module, ctx)
         .unwrap()
         .get_body(ctx, 0);
-    let top: Vec<_> = body.deref(ctx).iter(ctx).collect();
+    let top: Vec<_> = body.deref(ctx).collect_vec(ctx);
     let mut wide_funcs = Vec::new();
     for &op in &top {
         if Operation::get_op::<FuncOp>(op, ctx).is_some() && crate::has_body(ctx, op) {
@@ -239,7 +239,7 @@ pub fn scan(ctx: &mut Context, module: Ptr<Operation>) -> State {
                 crate::scalarize::run(ctx, op);
                 let regions: Vec<_> = op.deref(ctx).regions(ctx).collect();
                 for r in regions {
-                    let blocks: Vec<_> = r.deref(ctx).iter(ctx).collect();
+                    let blocks: Vec<_> = r.deref(ctx).collect_vec(ctx);
                     for b in blocks {
                         walk_block(ctx, &mut st, b);
                     }

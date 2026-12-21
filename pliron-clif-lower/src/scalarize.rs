@@ -465,9 +465,9 @@ pub fn promote(ctx: &mut Context, func: Ptr<Operation>) {
     let mut hfv = Vec::new();
     let regions: Vec<_> = func.deref(ctx).regions(ctx).collect();
     for &r in &regions {
-        let blocks: Vec<_> = r.deref(ctx).iter(ctx).collect();
+        let blocks: Vec<_> = r.deref(ctx).collect_vec(ctx);
         for b in blocks {
-            let ops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+            let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
             hfv.extend(ops.into_iter().filter(|&op| f16_vec_promotable(ctx, op)));
         }
     }
@@ -477,9 +477,9 @@ pub fn promote(ctx: &mut Context, func: Ptr<Operation>) {
     let mut bfv = Vec::new();
     let regions: Vec<_> = func.deref(ctx).regions(ctx).collect();
     for &r in &regions {
-        let blocks: Vec<_> = r.deref(ctx).iter(ctx).collect();
+        let blocks: Vec<_> = r.deref(ctx).collect_vec(ctx);
         for b in blocks {
-            let ops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+            let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
             bfv.extend(ops.into_iter().filter(|&op| bf16_vec_promotable(ctx, op)));
         }
     }

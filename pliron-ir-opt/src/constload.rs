@@ -317,7 +317,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
         .get_region(ctx, 0)
         .deref(ctx)
         .iter(ctx)
-        .flat_map(|b| b.deref(ctx).iter(ctx).collect::<Vec<_>>())
+        .flat_map(|b| b.deref(ctx).collect_vec(ctx))
         .collect();
     for op in ops {
         if st.volatile.contains(op) {

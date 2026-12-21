@@ -235,5 +235,5 @@ pub fn report(ctx: &Context, st: &State, phase: &str) {
 }
 
 fn block_ops(ctx: &Context, b: Ptr<BasicBlock>) -> Vec<Ptr<Operation>> {
-    b.deref(ctx).iter(ctx).collect()
+    b.deref(ctx).collect_vec(ctx)
 }

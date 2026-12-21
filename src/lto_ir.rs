@@ -1222,7 +1222,7 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
     let ctx = enc.ctx;
     let st = enc.st;
     let region = func_op.deref(ctx).get_region(ctx, 0);
-    let raw_blocks: Vec<Ptr<BasicBlock>> = region.deref(ctx).iter(ctx).collect();
+    let raw_blocks: Vec<Ptr<BasicBlock>> = region.deref(ctx).collect_vec(ctx);
     let mut bidx: FxHashMap<Ptr<BasicBlock>, u32> = FxHashMap::default();
     for (i, &b) in raw_blocks.iter().enumerate() {
         bidx.insert(b, i as u32);
@@ -1275,7 +1275,7 @@ fn encode_body(enc: &mut Encoder<'_>, func_op: Ptr<Operation>) -> Option<SerBody
         };
         drop(br);
 
-        let raw_ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        let raw_ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
         let mut ops = Vec::with_capacity(raw_ops.len());
         for o in raw_ops {
             let opid = Operation::get_opid(o, ctx).to_string();

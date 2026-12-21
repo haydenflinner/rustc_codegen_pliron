@@ -503,7 +503,7 @@ fn move_start_marker(
     let Some(b) = mk.deref(ctx).get_parent_block() else {
         return false;
     };
-    let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+    let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
     let Some(mi) = ops.iter().position(|&o| o == mk) else {
         return false;
     };
@@ -1161,7 +1161,7 @@ fn try_forward_sret(
             if !seen.insert((b, upto, left)) {
                 continue;
             }
-            let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+            let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
             let end = upto
                 .and_then(|u| ops.iter().position(|&o| o == u))
                 .unwrap_or(ops.len());
@@ -1268,7 +1268,7 @@ fn try_forward_sret(
                 if !seen.insert((b, upto)) {
                     continue;
                 }
-                let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+                let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
                 let end = upto
                     .and_then(|u| ops.iter().position(|&o| o == u))
                     .unwrap_or(ops.len());
@@ -1385,7 +1385,7 @@ fn try_forward_sret(
                 if !seen.insert((b, upto)) {
                     continue;
                 }
-                let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+                let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
                 let end = upto
                     .and_then(|u| ops.iter().position(|&o| o == u))
                     .unwrap_or(ops.len());
@@ -1458,7 +1458,7 @@ fn try_forward_sret(
                 if !seen.insert((b, upto)) {
                     continue;
                 }
-                let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+                let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
                 let end = upto
                     .and_then(|u| ops.iter().position(|&o| o == u))
                     .unwrap_or(ops.len());
@@ -2890,11 +2890,11 @@ pub fn run(ctx: &mut Context, st: &mut State) {
             .filter(|(i, e)| **e == ArgExt::SRet && *i < entry.deref(ctx).get_num_arguments())
             .map(|(i, _)| entry.deref(ctx).get_argument(ctx, i))
             .collect();
-        let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).iter(ctx).collect();
+        let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).collect_vec(ctx);
         let mut dom = None;
         let mut pin = None;
         for b in blocks {
-            let ops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+            let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
             for op in ops {
                 // Only candidate copies consume bisect units.
                 if matches!(
@@ -2938,9 +2938,9 @@ pub fn run_byval(ctx: &mut Context, st: &mut State) {
         if !opt_body(ctx, st, f) {
             continue;
         }
-        let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).iter(ctx).collect();
+        let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).collect_vec(ctx);
         for b in blocks {
-            let ops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+            let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
             for op in ops {
                 n += try_byval(ctx, st, op) as usize;
             }
@@ -5728,7 +5728,7 @@ fn source_markers_stale(
         if !seen.insert((b, upto)) {
             continue;
         }
-        let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
         let end = upto
             .and_then(|u| ops.iter().position(|&o| o == u))
             .unwrap_or(ops.len());

@@ -586,6 +586,14 @@ fn callee_info(
         (0usize, 0usize, 0usize, 0usize, false, 0usize);
     let mut dvirt_tgt = Vec::new();
     let mut cond_roots = Vec::new();
+    let fadd_tid = <FAddOp as Op>::get_concrete_op_info().1;
+    let fsub_tid = <FSubOp as Op>::get_concrete_op_info().1;
+    let fmul_tid = <FMulOp as Op>::get_concrete_op_info().1;
+    let fdiv_tid = <FDivOp as Op>::get_concrete_op_info().1;
+    let fneg_tid = <FNegOp as Op>::get_concrete_op_info().1;
+    let call_tid = <CallOp as Op>::get_concrete_op_info().1;
+    let condbr_tid = <CondBrOp as Op>::get_concrete_op_info().1;
+    let switch_tid = <SwitchOp as Op>::get_concrete_op_info().1;
     for b in blocks_iter(ctx, f.op) {
         let mut bn = 0usize;
         let mut panic_block = false;
@@ -601,25 +609,36 @@ fn callee_info(
             }
             n += 1;
             bn += 1;
+            let tid = Operation::op_type_id(op, ctx);
             if count_fp {
                 fp += usize::from(
-                    Operation::is_op::<FAddOp>(op, ctx)
-                        || Operation::is_op::<FSubOp>(op, ctx)
-                        || Operation::is_op::<FMulOp>(op, ctx)
-                        || Operation::is_op::<FDivOp>(op, ctx)
-                        || Operation::is_op::<FNegOp>(op, ctx),
+                    tid == fadd_tid
+                        || tid == fsub_tid
+                        || tid == fmul_tid
+                        || tid == fdiv_tid
+                        || tid == fneg_tid,
                 );
             }
+            let cinfo = st.calls.get(op);
+            let dc = cinfo
+                .and_then(|ci| ci.callee.as_deref())
+                .or_else(|| {
+                    (tid == call_tid)
+                        .then(|| direct_callee(ctx, st, op))
+                        .flatten()
+                        .map(String::as_str)
+                });
             if intr.is_some_and(|s| s.starts_with("llvm.va_") || s.starts_with("pliron.va."))
-                || direct_callee(ctx, st, op).is_some_and(|c| c == sym)
+                || dc.is_some_and(|c| c == sym)
             {
                 return None;
             }
             eh |= st.invokes.contains(op) || intr.is_some_and(|s| s.starts_with("pliron.eh"));
-            if let Some(c) = Operation::get_op::<CallOp>(op, ctx) {
+            if tid == call_tid {
+                let c = CallOp::from_operation(op);
                 ncalls += 1;
-                let noret = st.calls.get(op).is_some_and(|i| i.noret);
-                let cold = direct_callee(ctx, st, op).is_some_and(|c| st.funcs.get(c).is_some_and(|f| f.cold));
+                let noret = cinfo.is_some_and(|i| i.noret);
+                let cold = dc.is_some_and(|c| st.funcs.get(c).is_some_and(|f| f.cold));
                 if !noret && !cold {
                     nwarm += 1;
                 }
@@ -630,9 +649,7 @@ fn callee_info(
                     dvirt_tgt.push(op.deref(ctx).get_operand(ctx, 0));
                 }
             }
-            if Operation::is_op::<CondBrOp>(op, ctx)
-                || (model && Operation::is_op::<SwitchOp>(op, ctx))
-            {
+            if tid == condbr_tid || (model && tid == switch_tid) {
                 cond_roots.push(op.deref(ctx).get_operand(ctx, 0));
             }
         }
@@ -1059,10 +1076,30 @@ fn param_uses(
     };
     let nparams = entry.deref(ctx).arguments(ctx).count();
     let (mut mem, mut fold) = (vec![0u32; nparams], vec![0u32; nparams]);
+    let gep_tid = <GetElementPtrOp as Op>::get_concrete_op_info().1;
+    let bc_tid = <BitcastOp as Op>::get_concrete_op_info().1;
+    let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
+    let aload_tid = <AtomicLoadOp as Op>::get_concrete_op_info().1;
+    let store_tid = <StoreOp as Op>::get_concrete_op_info().1;
+    let astore_tid = <AtomicStoreOp as Op>::get_concrete_op_info().1;
+    let call_tid = <CallOp as Op>::get_concrete_op_info().1;
+    let br_tid = <BrOp as Op>::get_concrete_op_info().1;
+    let condbr_tid = <CondBrOp as Op>::get_concrete_op_info().1;
+    let switch_tid = <SwitchOp as Op>::get_concrete_op_info().1;
+    let ibr_tid = <IndirectBrOp as Op>::get_concrete_op_info().1;
+    let ret_tid = <ReturnOp as Op>::get_concrete_op_info().1;
+    let unreach_tid = <UnreachableOp as Op>::get_concrete_op_info().1;
+    let mut work: Vec<Value> = Vec::new();
+    let mut seen: FxHashSet<Value> = FxHashSet::default();
+    let mut arm_mem: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    let mut arm_fold: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     for (i, p) in entry.deref(ctx).arguments(ctx).enumerate() {
-        let (mut work, mut seen, mut budget) = (vec![p], FxHashSet::default(), 64);
-        let mut arm_mem: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-        let mut arm_fold: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+        work.clear();
+        work.push(p);
+        seen.clear();
+        let mut budget = 64;
+        arm_mem.clear();
+        arm_fold.clear();
         while let Some(v) = work.pop() {
             if budget == 0 {
                 break;
@@ -1071,18 +1108,15 @@ fn param_uses(
             for u in v.uses_iter(ctx) {
                 let o = u.user_op();
                 let ui = u.find_index(ctx);
-                if (Operation::is_op::<GetElementPtrOp>(o, ctx)
-                    || Operation::is_op::<BitcastOp>(o, ctx))
-                    && ui == 0
-                {
-                    if seen.insert(o.deref(ctx).get_result(ctx, 0)) {
-                        work.push(o.deref(ctx).get_result(ctx, 0));
+                let tid = Operation::op_type_id(o, ctx);
+                if (tid == gep_tid || tid == bc_tid) && ui == 0 {
+                    let r = o.deref(ctx).get_result(ctx, 0);
+                    if seen.insert(r) {
+                        work.push(r);
                     }
-                } else if Operation::is_op::<LoadOp>(o, ctx)
-                    || Operation::is_op::<AtomicLoadOp>(o, ctx)
-                    || ((Operation::is_op::<StoreOp>(o, ctx)
-                        || Operation::is_op::<AtomicStoreOp>(o, ctx))
-                        && ui != 0)
+                } else if tid == load_tid
+                    || tid == aload_tid
+                    || ((tid == store_tid || tid == astore_tid) && ui != 0)
                     || st
                         .intrinsics.get(o)
                         .is_some_and(|s| s.starts_with("llvm.mem") && ui <= 1)
@@ -1095,13 +1129,13 @@ fn param_uses(
                     } else {
                         mem[i] += 1;
                     }
-                } else if !(Operation::is_op::<CallOp>(o, ctx)
-                    || Operation::is_op::<BrOp>(o, ctx)
-                    || Operation::is_op::<CondBrOp>(o, ctx)
-                    || Operation::is_op::<SwitchOp>(o, ctx)
-                    || Operation::is_op::<IndirectBrOp>(o, ctx)
-                    || Operation::is_op::<ReturnOp>(o, ctx)
-                    || Operation::is_op::<UnreachableOp>(o, ctx))
+                } else if !(tid == call_tid
+                    || tid == br_tid
+                    || tid == condbr_tid
+                    || tid == switch_tid
+                    || tid == ibr_tid
+                    || tid == ret_tid
+                    || tid == unreach_tid)
                 {
                     if let Some(tag) = arm_owners
                         .as_ref()
@@ -1466,9 +1500,12 @@ fn devirt_params(ctx: &Context, params: &[Value], targets: &[Value]) -> Vec<usiz
 /// (it decides whether `switch` conditions are included).
 fn cond_params(ctx: &Context, params: &[Value], roots: &[Value]) -> Vec<usize> {
     let mut out = Vec::new();
+    let mut work: Vec<Value> = Vec::new();
+    let mut seen: FxHashSet<Value> = FxHashSet::default();
     for &root in roots {
-        let mut work = vec![root];
-        let mut seen: FxHashSet<Value> = FxHashSet::default();
+        work.clear();
+        work.push(root);
+        seen.clear();
         let mut budget = 32;
         while let Some(v) = work.pop() {
             if budget == 0 {
@@ -6077,10 +6114,11 @@ fn inline_call_impl(
         && let Some(d) = st.dbg.as_deref_mut()
     {
         let memo = &mut dbg_memo;
+        let mut dbg_ops: Vec<Ptr<Operation>> = Vec::new();
         for &b in src {
             let nb = map.lookup_block(b).unwrap();
-            let ops: Vec<Ptr<Operation>> = nb.deref(ctx).iter(ctx).collect();
-            for op in ops {
+            ops_into(ctx, nb, &mut dbg_ops);
+            for &op in &dbg_ops {
                 let l = op.deref(ctx).dbg_loc();
                 if l != 0 {
                     let n = d.inline_at(l, site, memo);

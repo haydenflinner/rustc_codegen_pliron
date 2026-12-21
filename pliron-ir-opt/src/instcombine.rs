@@ -280,10 +280,10 @@ fn run_fn_egg(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> (usize, u
     let mut ids: FxHashMap<Value, Id> = FxHashMap::default();
     let mut leaves: FxHashMap<Symbol, Value> = FxHashMap::default();
     let mut roots: Vec<(Ptr<Operation>, Value, Id)> = Vec::new();
-    let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).iter(ctx).collect();
+    let blocks: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).collect_vec(ctx);
     let mut nops = 0;
     for b in blocks {
-        let ops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+        let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
         for op in ops {
             nops += 1;
             if nops > MAX_OPS || op.deref(ctx).get_num_results() != 1 {
@@ -755,11 +755,11 @@ pub fn fold_niche_discr(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) ->
     use pliron::utils::apint::APInt;
 
     let bname = crate::bisect_name(st, f);
-    let bs: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).iter(ctx).collect();
+    let bs: Vec<_> = f.deref(ctx).get_region(ctx, 0).deref(ctx).collect_vec(ctx);
     let mut folds = 0usize;
 
     for b in bs {
-        let bops: Vec<_> = b.deref(ctx).iter(ctx).collect();
+        let bops: Vec<_> = b.deref(ctx).collect_vec(ctx);
         for op in bops {
             if let Some(ic) = Operation::get_op::<ICmpOp>(op, ctx) {
                 let res = op.deref(ctx).get_result(ctx, 0);

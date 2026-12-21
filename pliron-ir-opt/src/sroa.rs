@@ -2595,7 +2595,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
         let bs = crate::inline::blocks(ctx, f);
         let all: FxHashMap<Ptr<pliron::basic_block::BasicBlock>, Vec<Ptr<Operation>>> = bs
             .iter()
-            .map(|&b| (b, b.deref(ctx).iter(ctx).collect()))
+            .map(|&b| (b, b.deref(ctx).collect_vec(ctx)))
             .collect();
         crate::helpers::erase_unreachable(ctx, st, &bs, &|b| all[&b].clone());
     }

@@ -5366,7 +5366,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
     fn lower(&mut self, f: Ptr<Operation>) {
         let ctx = self.ctx;
         let region = f.deref(ctx).get_region(ctx, 0);
-        let pblocks: Vec<Ptr<BasicBlock>> = region.deref(ctx).iter(ctx).collect();
+        let pblocks: Vec<Ptr<BasicBlock>> = region.deref(ctx).collect_vec(ctx);
         for pb in &pblocks {
             let cb = self.b.create_block();
             self.blocks.insert(*pb, cb);
@@ -5619,7 +5619,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             self.cconst.clear();
             self.terminated = false;
-            let ops: Vec<Ptr<Operation>> = pb.deref(ctx).iter(ctx).collect();
+            let ops: Vec<Ptr<Operation>> = pb.deref(ctx).collect_vec(ctx);
             for op in ops {
                 if self.terminated {
                     let d = self.b.create_block();
@@ -6710,7 +6710,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .partition(|(uop, _)| uop.deref(ctx).get_parent_block() == Some(lb));
             // A store in the load's own block: the latest one before the load
             // wins outright — nothing can write between them.
-            let lops: Vec<Ptr<Operation>> = lb.deref(ctx).iter(ctx).collect();
+            let lops: Vec<Ptr<Operation>> = lb.deref(ctx).collect_vec(ctx);
             let lpos = lops.iter().position(|o| *o == op)?;
             // Unless the block is on a cycle: a store positioned after the
             // load ran on an earlier iteration, so every store is a
@@ -6754,7 +6754,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         return None;
                     }
                     // Sequential stores in one block: the later wins.
-                    let bl: Vec<Ptr<Operation>> = b1.deref(ctx).iter(ctx).collect();
+                    let bl: Vec<Ptr<Operation>> = b1.deref(ctx).collect_vec(ctx);
                     let p1 = bl.iter().position(|o| *o == rest[0].0)?;
                     let p2 = bl.iter().position(|o| *o == rest[1].0)?;
                     if p1 > p2 { rest[0].1.0 } else { rest[1].1.0 }

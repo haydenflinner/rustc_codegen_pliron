@@ -635,7 +635,7 @@ fn fold_dead_backedges(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> 
                 let bs_now = blocks(ctx, f);
                 let om: FxHashMap<_, _> = bs_now
                     .iter()
-                    .map(|&b| (b, b.deref(ctx).iter(ctx).collect::<Vec<_>>()))
+                    .map(|&b| (b, b.deref(ctx).collect_vec(ctx)))
                     .collect();
                 crate::helpers::erase_unreachable(ctx, st, &bs_now, &|b| om[&b].clone());
                 return 1;
@@ -684,7 +684,7 @@ pub fn fold_branches(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> us
     }
     if n > 0 {
         let bs = blocks(ctx, f);
-        let om: FxHashMap<_, _> = bs.iter().map(|&b| (b, b.deref(ctx).iter(ctx).collect::<Vec<_>>())).collect();
+        let om: FxHashMap<_, _> = bs.iter().map(|&b| (b, b.deref(ctx).collect_vec(ctx))).collect();
         crate::helpers::erase_unreachable(ctx, st, &bs, &|b| om[&b].clone());
     }
     let db = if deadback_on() && has_loop(ctx, f) {
@@ -796,7 +796,7 @@ pub fn fold_const_ops(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) -> u
     };
     let mut n = 0;
     for b in blocks(ctx, f) {
-        let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
         for op in ops {
             if op.deref(ctx).get_num_results() != 1 {
                 continue;
@@ -1185,7 +1185,7 @@ fn merge_blocks(ctx: &mut Context, st: &mut State, pure: &Pure, f: Ptr<Operation
         for (arg, v) in args.iter().zip(&opnds) {
             arg.replace_all_uses_with(ctx, v);
         }
-        let ops: Vec<Ptr<Operation>> = b.deref(ctx).iter(ctx).collect();
+        let ops: Vec<Ptr<Operation>> = b.deref(ctx).collect_vec(ctx);
         for op in ops {
             op.unlink(ctx);
             op.insert_at_back(a, ctx);
