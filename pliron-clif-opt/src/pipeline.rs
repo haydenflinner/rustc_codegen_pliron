@@ -7228,6 +7228,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // Before brhint: stubs replace members' terminators.
         step("tailmergep", "tailmergep", Gate::OptIn("PLIRON_TMPARAM"), s_tailmergep)
             .needs(shape::BLOCKS2),
+        step("tailmerge_late", "", Gate::OptIn("PLIRON_TAILMERGE_STORE"), s_tailmerge)
+            .needs(shape::BLOCKS2),
         // `select c`/`brif c` inside a block whose every incoming edge
         // pins `c` (chars' `next().unwrap_or(0)` address/cursor clamps
         // -> dup `cmp` + `cmov` per tokenize char). Late: the clamps

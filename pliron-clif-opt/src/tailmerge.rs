@@ -177,7 +177,27 @@ pub fn run(func: &mut Function) -> usize {
                     let op = func.dfg.insts[i].opcode();
                     !(op.can_store() || op.can_trap() || op.is_call() || op.other_side_effects())
                 });
-            if !pure_test
+            // `PLIRON_TAILMERGE_STORE=1`: also merge small identical
+            // `store; jump exit` blocks (e.g. duplicated `sret` `return None`
+            // blocks in `grisu::format_exact_opt` and `format_shortest`).
+            let store_exit = !pure_test
+                && pliron_cfg::env_is("PLIRON_TAILMERGE_STORE", "1")
+                && insts.len() <= 8
+                && func.dfg.insts[last].opcode() == Opcode::Jump
+                && insts.iter().all(|&i| {
+                    let op = func.dfg.insts[i].opcode();
+                    !(op.can_trap() || op.is_call() || op.other_side_effects())
+                })
+                && func.dfg.insts[last]
+                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                    .first()
+                    .is_some_and(|bc| {
+                        let succ = bc.block(&func.dfg.value_lists);
+                        func.layout
+                            .last_inst(succ)
+                            .is_some_and(|sl| func.dfg.insts[sl].opcode().is_return())
+                    });
+            if !(pure_test || store_exit)
                 || !insts.iter().all(|&i| {
                     func.dfg
                         .inst_results(i)
