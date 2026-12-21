@@ -99,7 +99,10 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   loadavg 22-28 — pessimistic)**:
   **CMP `1.017x` med / `1.014x` min** (vs `1.108x` at the morning baseline, `-8.5%`
   from the twelve byte-identical compile-cost rounds); `v2` `1.006x`, `v1` `0.936x`;
-  `regex-automata` additionally benefits `-15%` wall from chunking parallelism.
+  `regex-automata` additionally benefits `-15%` wall from chunking parallelism
+  *(only at `cgu-1` with `-C embed-bitcode=no`: the `ctime-v3` invocation is 16 CGUs with
+  default embed-bitcode, so its `regex-automata` CMP is unchunked —
+  [`history/2026-12-21-regex-automata-cmp-attribution.md`](history/2026-12-21-regex-automata-cmp-attribution.md))*.
   **SIZ total `4,240,199 B` vs LLVM `4,272,846 B` = `0.9924x` — pliron smaller outright**;
   `ctime-v3` per-crate geomean `1.136x`, all 14 crates under `1.40x`.
 - **Correctness at freeze**: `gate.py` **162/162** (unit, waffle, wasm smoke, debuginfo,
