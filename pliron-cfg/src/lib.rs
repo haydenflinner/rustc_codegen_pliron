@@ -1338,6 +1338,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // `heldout` 7/7 flat (`0.993x` wall / `1.000x` ins); `wasmbench` -937 B
     // (`0.999 -> 1.001x` `--perturb=4`). Off: `PLIRON_BCHECK_SKIP_REVSUB=0`.
     "PLIRON_BCHECK_SKIP_REVSUB",
+    // Skip cold panic/trap exits in `bcheck`'s primary `bound_test` matcher so
+    // header bounds checks do not mask the loop's real trip-count exit.
+    // Captures 100% of `tiny_skia_2d`'s -2.23M (-0.758%) win with flat
+    // `flate2_deflate` (0.000%) and +224 B `.text`. Off: `PLIRON_BCHECK_COLDEXIT=0`.
+    "PLIRON_BCHECK_COLDEXIT",
     // Full unroll of fixed-array pointer loops (`p == arr + N*size`).
     "PLIRON_UNROLL_SYM",
     // `binary_search` over a constant-length table as a select chain.
