@@ -1535,7 +1535,10 @@ fn split(
         }
         let nt = touched.iter().filter(|&&t| t).count();
         let pieces: Vec<(u64, u64)> = sl.iter().map(|x| (x.off, x.size)).collect();
-        if whole_copy && move_whole_stays_whole(size, &pieces, direct, nt, word) {
+        let mw_min: u64 = crate::env_get("PLIRON_SROA_MOVEWHOLE_MIN")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+        if whole_copy && size >= mw_min.saturating_mul(word) && move_whole_stays_whole(size, &pieces, direct, nt, word) {
             // `PLIRON_SROA_MWLW=<base>` (default 1024, `=1` the
             // unweighted rule): an access at loop-nesting depth `d`
             // counts `base^d` against the direct-access cap — a field
