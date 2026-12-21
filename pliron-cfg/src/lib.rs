@@ -820,6 +820,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // RSS drops 26.7 MiB by construction; the compaction runs once per
     // CGU rather than adding an optimization tradeoff. `=0` off.
     "PLIRON_IRCOMPACT",
+    // 2026-12-21: also run `compact_ir_pools()` immediately after `inline`
+    // (`src/cgupool.rs:iropt_head`), before `iropt_tail` peaks. On `dsa`
+    // `cgu-1` (`DECAY-0`, `big-vps`): `literate-seal` 967.8 -> 878.6 MB
+    // (-89.2 MB / -9.2%, .text +0 B), `literate-mls` 778.2 -> 700.8 MB
+    // (-77.4 MB / -9.9%, .text +0 B), `literate-eval-gen` 3901.2 -> 3712.2 MB
+    // (-189.0 MB / -4.8%, 427.1 -> 410.5s, .text +216 B); also saves another
+    // -23.8 to -31.9 MB on top of `PLIRON_CHUNK=1`. Pure live-span
+    // compaction; `PLIRON_IRCOMPACT_POSTINLINE=0` off.
+    "PLIRON_IRCOMPACT_POSTINLINE",
     // 2026-12-18: intern identical live constant undef shells in
     // `sroa::mk_const` (keyed by `(type, ConstVal)`). Eliminates ~36% of
     // arena ops on syn and cuts peak RSS across `harness/ctime.py`:
