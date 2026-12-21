@@ -183,7 +183,16 @@ function timed(e, name, iters) {
   e[name](iters);
   return performance.now() - t0;
 }
-const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+// An even count takes the mean of the two middle values. With
+// `--perturb=8` a kernel whose loop cares about the 4-byte pad shift
+// splits 4/4 (parse_only: -4% with pad=0, +10% with pad=1, LLVM flat);
+// taking element [n >> 1] reported the upper mode alone (+9.7% on the
+// 2026-12-21 scoreboard), the mean of the middle two is the layout average.
+const median = (a) => {
+  const s = a.slice().sort((x, y) => x - y);
+  const h = s.length >> 1;
+  return s.length & 1 ? s[h] : (s[h - 1] + s[h]) / 2;
+};
 const ms = (t) => (t.toFixed(3) + "ms").padStart(9);
 const pct = (r) => (((r - 1) * 100).toFixed(1) + "%").padStart(8);
 
@@ -273,6 +282,16 @@ for (const name of Object.keys(L.e)
       per.push(measure(name, Lj, mj));
     }
   }
+  // WASM_PER=1: one line per (variant, layout) with both sides' best
+  // times, to tell a bimodal kernel (loop alignment) from a shifted one.
+  if (process.env.WASM_PER)
+    per.forEach((x, k) => {
+      const v = VARIANTS[Math.floor(k / LAYOUTS)];
+      console.log(
+        `  v${Math.floor(k / LAYOUTS)} fns=${v.fns} pad=${v.pad ? 1 : 0} L=${ms(Math.min(...x.ls))}` +
+          mods.map((m, i) => ` ${m.tag}=${ms(Math.min(...x.pss[i]))} ${pct(Math.min(...x.pss[i]) / Math.min(...x.ls))}`).join(""),
+      );
+    });
   const ls = per.flatMap((x) => x.ls);
   const pss = mods.map((_, i) => per.flatMap((x) => x.pss[i]));
   const rrs = mods.map((_, i) =>
