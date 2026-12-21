@@ -40,10 +40,6 @@ fn branch_target(i: usize, w: u32, len: usize) -> Option<usize> {
 
 #[test]
 fn serde_json_dead_slot_remat_reload_not_dropped() {
-    // Keep `block21 -> block40` adjacent for the 6-word window check below
-    // (`PLIRON_PLACE_OPT` became default-on in `7a474013`, after `d86627b3`).
-    // SAFETY: single-test binary, read once before compiling.
-    unsafe { std::env::set_var("PLIRON_PLACE_OPT", "0") };
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     b.set("is_pic", "true").unwrap();
