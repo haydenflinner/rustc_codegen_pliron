@@ -80,6 +80,17 @@ pub const DEFAULT_ON: &[&str] = &[
     // 1.082 -> 1.081x`, `wall 1.039 -> 1.024x`.
     // Off switch: `PLIRON_INLINE_TWOPASS_INVAL=0`.
     "PLIRON_INLINE_TWOPASS_INVAL",
+    // 2026-12-21: refuse `sroa::split` when a `Kind::Copy` alloca has an
+    // untyped gap slice overlapping a `Kind::Pin` range (splitting it into
+    // `i64` chunks cannot promote a single byte and severs `<2 x f64>` vectors
+    // through GPR bounces in `NeonF64Butterfly16::perform_fft_contiguous`,
+    // +64 insns / +6.2 pp `fft_f64` under early `sroa`). Alone: `ctime-v3`
+    // -14,661 B (`syn -11,124 B`, `serde-derive -2,240 B`, `regex-syntax
+    // -1,088 B`, `SIZ 1.1369 -> 1.1348x`, `CMP 1.131 -> 1.092x`), ARM64
+    // heldout 8/8 `__text -5,184 B` (6/8 shrank), `STK` flat (`46,480 ->
+    // 46,496 B`), `kernels` 19/19 clean, `appbench-ext` flat (`1.083x`).
+    // Off switch: `PLIRON_SROA_NO_PINCOPY_GAP=0`.
+    "PLIRON_SROA_NO_PINCOPY_GAP",
     // 2026-12-20: `PLIRON_EDGESEL_CMP`: walk up to 4 single-predecessor `brif`
     // hops in `edgesel::run` collecting canonicalized scalar `IntCC` facts and
     // fold implied `select` / `brif` ops (removes redundant `cmp x22, x21; csel`
