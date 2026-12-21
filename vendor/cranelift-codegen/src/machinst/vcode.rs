@@ -3605,10 +3605,10 @@ impl<I: VCodeInst> VCode<I> {
         // through and the colder ones pay the `b`; `=4`/`=5` (opt-in)
         // shrink the merge set: only a `return` cold by block-order mark
         // or by `block_freq` (<= 2% of the entry's) jumps to the shared
-        // copy — a hot exit never pays a taken `b` — and `=5` still
-        // always merges epilogues of 5+ insts like `=1`.
+        // copy — a hot exit never pays a taken `b` — and `=5` (default)
+        // still always merges epilogues of 5+ insts like `=1`.
         static EPIMERGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let epimerge = *EPIMERGE.get_or_init(|| pliron_mode("PLIRON_EPIMERGE", 4));
+        let epimerge = *EPIMERGE.get_or_init(|| pliron_mode("PLIRON_EPIMERGE", 5));
         // PLIRON: `=3` host selection — the `Ret` block in `final_order`
         // with the highest `block_freq` that would take the shared
         // epilogue (not a frame-only return, a merged block or a

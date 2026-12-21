@@ -786,17 +786,13 @@ fn ubound(func: &Function, v: Value) -> Option<u64> {
 
 /// `PLIRON_BCHECK_UBOUND=0` disables bounded-index versioning.
 fn ubound_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::pass_enabled("PLIRON_BCHECK_UBOUND"));
-    *ON
+    crate::pass_enabled("PLIRON_BCHECK_UBOUND")
 }
 
 /// `PLIRON_BCHECK_DIAMOND=0` disables non-panic (rejoining-bad-edge)
 /// checks — see the comment at the admission site.
 fn diamond_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::pass_enabled("PLIRON_BCHECK_DIAMOND"));
-    *ON
+    crate::pass_enabled("PLIRON_BCHECK_DIAMOND")
 }
 
 /// `PLIRON_BCHECK_SKIP_REVSUB=1` skips versioning bounds checks of the

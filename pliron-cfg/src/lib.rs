@@ -2023,7 +2023,14 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // macOS 8 crates: -9,536 B (-0.44%, 8/8 <= 0); x86-64 8-app appbench:
     // -10,352 B (-0.33%), ins=1.0002x (6-rd, 8/8 OK). `=0` off.
     ("PLIRON_EDGEMERGE_INST", "2"),
-    ("PLIRON_EPIMERGE", "2"),
+    // 2026-12-21: synced with `vcode.rs::pliron_mode("PLIRON_EPIMERGE", 5)`
+    // (previously stale `"2"` while `vcode.rs` ran `4`). Mode `5` merges
+    // cold exits (>= 2 insts) or any epilogue of >= 5 insts: `ctime-v3`
+    // -60,600 B (`1.1569 -> 1.1399x`, zero crates grew), `heldout` 7/7
+    // -37,568 B (`0.998x` wall / `1.001x` ins / `0.997x` cyc),
+    // `appbench-ext` 5/5 `1.028x` wall / `1.084x` ins (vs def `1.030x`).
+    // `PLIRON_EPIMERGE=4` restores cold-only; `=0` off.
+    ("PLIRON_EPIMERGE", "5"),
     // Post-RA tail dup at emit (`=1` ⇒ 3 insts per tail): pulldown
     // -88k, protobuf -8k executed insts at `=3`/`=6` for bounded .text
     // growth; BUDGET caps duplicated insts per fn at 96 (worst observed

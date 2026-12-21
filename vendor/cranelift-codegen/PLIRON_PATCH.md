@@ -959,7 +959,7 @@ is local, else through the PLT) instead of a GOT load plus `call *reg`.
     changes no code. On regex-syntax, `=1` removes 1,291 `b`s and 14.7 KB
     of `__text`, and `=2` removes 1,716 `b`s and 20.4 KB
     (docs/history/2026-10-27-branches.md).
-67. Shared epilogue, `PLIRON_EPIMERGE=1|2|3|4|5` (default mode `4`, `=0` off;
+67. Shared epilogue, `PLIRON_EPIMERGE=1|2|3|4|5` (default mode `5`, `=0` off;
     `src/machinst/vcode.rs`). The first `return` that merges binds a label
     in front of its epilogue. Each later merging `return` jumps to that
     label in place of its own copy. `=2` merges every epilogue of 2 or more
