@@ -180,6 +180,15 @@ Possible later consumers (design only):
   inline callees with real frequencies without a ThinLTO-style import.
 - **Sampling mode**: a PC→block map so periodic PC samples approximate
   counts with zero instrumentation overhead.
+- **Scope of the two items below** (`docs/history/2026-12-21-pgo-size-scoping.md`):
+  - The SIZ card compiles without a profile, so a count gate moves SIZ by
+    zero. The whole copy genus is worth at most SIZ 1.142x -> 1.102x
+    (`PLIRON_MEMFAST=0`).
+  - About a third of it needs no counts: tiers that a known stride of
+    the size makes dead (`PLIRON_MEMFAST_STRIDE`, planned).
+  - Under PGO, `hotloop` already drops the small tiers at count-0 sites.
+    The next PGO piece is a general `size_first(block)` predicate for the
+    copy expansion and `EPIMERGE`.
 - **Count-aware `small_copy_or_call` outlining**: `PLIRON_MEMFAST_OUTLINE=1`
   saves `-34,128 B` on 14-crate `ctime-v3` (`serde-json -7,248 B`,
   `regex-automata -14,292 B`) and improves top-8 `CMP` (`1.071x → 0.962x`),
