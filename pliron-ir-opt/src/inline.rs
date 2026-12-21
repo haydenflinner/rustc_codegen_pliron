@@ -1204,6 +1204,22 @@ pub fn with_lean_for_test<T>(k: usize, f: impl FnOnce() -> T) -> T {
 }
 
 thread_local! {
+    static TEST_TWOPASS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_TWOPASS` on the current thread for `f` (tests).
+pub fn with_twopass_for_test<T>(cap: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TWOPASS.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_TWOPASS.with(|c| c.replace(Some(cap))));
+    f()
+}
+
+thread_local! {
     static TEST_LEAN_DISC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2739,6 +2755,8 @@ pub fn run(
     // - `MODE=2`: unified clean-unit scoring for all eligible sites <= cap*limit.
     let twopass_cap: usize = if always_only || !model {
         0
+    } else if let Some(cap) = TEST_TWOPASS.with(|c| c.get()) {
+        cap
     } else {
         crate::env_get("PLIRON_INLINE_TWOPASS")
             .and_then(|s| s.parse().ok())
@@ -3919,6 +3937,7 @@ pub fn run(
                             lean_n = with;
                             leancost = true;
                             t = cost;
+                            eff_sn = with;
                             grow = with;
                         }
                     }

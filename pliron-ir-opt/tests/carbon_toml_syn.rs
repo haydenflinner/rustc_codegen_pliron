@@ -1275,19 +1275,21 @@ builtin.module @m {{
 
         let mut adj = None;
         with_specleaf_for_test(specleaf, || {
-            run(
-                ctx,
-                &mut st,
-                Mode {
-                    small: false,
-                    small_limit: 50,
-                    hot: 1,
-                },
-                None,
-                false,
-                None,
-                &mut adj,
-            );
+            pliron_ir_opt::inline::with_twopass_for_test(0, || {
+                run(
+                    ctx,
+                    &mut st,
+                    Mode {
+                        small: false,
+                        small_limit: 50,
+                        hot: 1,
+                    },
+                    None,
+                    false,
+                    None,
+                    &mut adj,
+                );
+            });
         });
 
         let count_calls = |sym: &str| -> usize {
@@ -2659,19 +2661,21 @@ builtin.module @m {{
         }
         let mut adj = None;
         with_specleaf_mode_for_test(mode, || {
-            run(
-                ctx,
-                &mut st,
-                Mode {
-                    small: false,
-                    small_limit: 50,
-                    hot: 1,
-                },
-                None,
-                false,
-                None,
-                &mut adj,
-            );
+            pliron_ir_opt::inline::with_twopass_for_test(0, || {
+                run(
+                    ctx,
+                    &mut st,
+                    Mode {
+                        small: false,
+                        small_limit: 50,
+                        hot: 1,
+                    },
+                    None,
+                    false,
+                    None,
+                    &mut adj,
+                );
+            });
         });
         let count_calls = |sym: &str| {
             blocks(ctx, st.funcs[sym].op)
@@ -2851,19 +2855,21 @@ builtin.module @m {{
         let mut adj = None;
         with_lean_for_test(lean, || {
             with_lean_disc_for_test(disc, || {
-                run(
-                    ctx,
-                    &mut st,
-                    Mode {
-                        small: false,
-                        small_limit: 50,
-                        hot: 1,
-                    },
-                    None,
-                    false,
-                    None,
-                    &mut adj,
-                );
+                pliron_ir_opt::inline::with_twopass_for_test(0, || {
+                    run(
+                        ctx,
+                        &mut st,
+                        Mode {
+                            small: false,
+                            small_limit: 50,
+                            hot: 1,
+                        },
+                        None,
+                        false,
+                        None,
+                        &mut adj,
+                    );
+                });
             })
         });
         blocks(ctx, st.funcs["top_a"].op)
@@ -3015,19 +3021,21 @@ builtin.module @m {{
         let mut adj = None;
         with_lean_for_test(lean, || {
             with_lean_fanin_for_test(mode, || {
-                run(
-                    ctx,
-                    &mut st,
-                    Mode {
-                        small: false,
-                        small_limit: 50,
-                        hot: 1,
-                    },
-                    None,
-                    false,
-                    None,
-                    &mut adj,
-                );
+                pliron_ir_opt::inline::with_twopass_for_test(0, || {
+                    run(
+                        ctx,
+                        &mut st,
+                        Mode {
+                            small: false,
+                            small_limit: 50,
+                            hot: 1,
+                        },
+                        None,
+                        false,
+                        None,
+                        &mut adj,
+                    );
+                });
             })
         });
         (0..CALLERS)
