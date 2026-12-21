@@ -1257,11 +1257,23 @@ t_chunk() {
   grep -Eq 'chunk .*: k=4 .*moved=[1-9][0-9]*/[0-9]+ .* homes=[1-9][0-9]*' "$d/unwindstd.log" || {
     echo "chunk: expected moved roots and elected homes" >&2; cat "$d/unwindstd.log" >&2; return 1
   }
+  if grep -q 'allroots=true' "$d/unwindstd.log"; then
+    grep -Eq 'chunk .*: .* localize=[1-9][0-9]*' "$d/unwindstd.log" || {
+      echo "chunk: expected localized bridge symbols" >&2; cat "$d/unwindstd.log" >&2; return 1
+    }
+  fi
   PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/unwindstd/main.rs -o "$d/uw1.o" || return 1
   PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/unwindstd/main.rs -o "$d/uw2.o" || return 1
   cmp "$d/uw1.o" "$d/uw2.o" || { echo "chunk: non-deterministic object output" >&2; return 1; }
+  if grep -q 'allroots=true' "$d/unwindstd.log"; then
+    local leaked
+    leaked=$("$llvmnm" --defined-only -g "$d/uw1.o" | awk '$2=="T" {print $3}' | grep -Ev '(^_?main$|lang_start|4main4main)' || true)
+    if [[ -n "$leaked" ]]; then
+      echo "chunk: promoted bridge symbols leaked as globals:" >&2; echo "$leaked" >&2; return 1
+    fi
+  fi
   PLIRON_CHUNK=1 PLIRON_CHUNK_MIN_ITEMS=1 PLIRON_CHUNK_K=4 \
     rustc $BE --edition 2021 -O -C codegen-units=1 tests/xcguhome/main.rs -o "$d/xcguhome$exe" || return 1
   "$d/xcguhome$exe" | diff --strip-trailing-cr - tests/xcguhome/expected.out || return 1

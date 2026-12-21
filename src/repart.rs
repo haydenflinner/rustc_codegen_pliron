@@ -1317,9 +1317,21 @@ fn build_affinity_plan_from<'tcx>(
     let min_cap = crate::env_get("PLIRON_REPART_MINCAP")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1_200usize);
-    let cap = (total_size.saturating_mul(115) / (100 * n.max(1))).max(min_cap);
-    let tiny_cap = cap.saturating_mul(135) / 100;
-    let single_cap = cap.saturating_mul(160) / 100;
+    let cap = if chunk_all_roots {
+        (total_size.saturating_mul(105) / (100 * n.max(1))).max(min_cap)
+    } else {
+        (total_size.saturating_mul(115) / (100 * n.max(1))).max(min_cap)
+    };
+    let tiny_cap = if chunk_all_roots {
+        cap.saturating_mul(110) / 100
+    } else {
+        cap.saturating_mul(135) / 100
+    };
+    let single_cap = if chunk_all_roots {
+        cap.saturating_mul(120) / 100
+    } else {
+        cap.saturating_mul(160) / 100
+    };
 
     let mut edges: Vec<(usize, usize, usize)> = edge_map
         .into_iter()
@@ -1405,7 +1417,11 @@ fn build_affinity_plan_from<'tcx>(
         s2.cmp(s1).then_with(|| n1.cmp(n2)).then_with(|| r1.cmp(r2))
     });
 
-    let assign_cap = cap.saturating_mul(125) / 100;
+    let assign_cap = if chunk_all_roots {
+        cap
+    } else {
+        cap.saturating_mul(125) / 100
+    };
     for (rep, csize, _) in unpinned_clusters {
         let members = &cluster_members[&rep];
         let mut slot_aff = vec![0usize; n];
