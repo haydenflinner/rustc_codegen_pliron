@@ -57,6 +57,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // `instructions:u -0.049%`, `.text -59,584 B` (`-26,220 B` vs `FANIN=0`).
     // Off switch: `PLIRON_INLINE_TWOPASS_FANIN=0`.
     "PLIRON_INLINE_TWOPASS_FANIN",
+    // 2026-12-21: preserve `WARMCALLS=3`'s zero-warm-call waiver inside
+    // `TWOPASS` (`ci.nwarm == 0 && ci.n <= limit`) so panic-only leaves like
+    // `tiny_skia::alpha_runs::AlphaRuns::break_run` (`n=167, lean=143,
+    // calls=12, warm=0`) do not pay +240 phantom panic-call cost.
+    // Closes the final speed regression from the inliner cost-model reform:
+    // Linux x86-64 `tiny_skia_2d` drops `297,068k -> 292,161k` (-4.91M,
+    // -1.652%, 3/3 runs identical; `-0.095%` vs `TWOPASS=0`), `hashbrown_100k`
+    // `-0.594%` vs `def` (5/5 runs identical); `ctime-v3` +1,952 B (`SIZ
+    // 1.1364 -> 1.1378x`, still -27,786 B below `TWOPASS=0`, `wasm +0 B`);
+    // ARM64 heldout 8/8 `ins 1.0011x` vs `def` (`rust-html-rewriter 0.990x`),
+    // appbench-ext 5/5 `1.020/1.081/1.024`, kernels 19/19 clean.
+    // Off switch: `PLIRON_INLINE_TWOPASS_ZERO_WARM=0`.
+    "PLIRON_INLINE_TWOPASS_ZERO_WARM",
     // 2026-12-20: `PLIRON_EDGESEL_CMP`: walk up to 4 single-predecessor `brif`
     // hops in `edgesel::run` collecting canonicalized scalar `IntCC` facts and
     // fold implied `select` / `brif` ops (removes redundant `cmp x22, x21; csel`
