@@ -799,6 +799,111 @@ fn diamond_on() -> bool {
     *ON
 }
 
+/// `PLIRON_BCHECK_SKIP_REVSUB=1` skips versioning bounds checks of the
+/// `slice::reverse` shape `(bound - 1) - iv < bound` (and `(bound - iv) - 1 <
+/// bound`, `bound - iv <= bound`) when a dominating header test guarantees
+/// `0 <= iv < bound`. `celim` folds these unconditionally later in the pipeline.
+fn skip_revsub_on() -> bool {
+    pliron_cfg::env_is("PLIRON_BCHECK_SKIP_REVSUB", "1")
+}
+
+fn is_const_bits(func: &Function, v: Value, bits: u32, want: u64) -> bool {
+    let m = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    iconst(func, v).is_some_and(|k| (k as u64 & m) == (want & m))
+}
+
+/// True when `v` is `target - 1` (`isub target, 1` or `iadd target, -1`).
+fn is_sub_one(func: &Function, v: Value, target: Value, bits: u32) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    let Some(i) = func.dfg.value_def(v).inst() else {
+        return false;
+    };
+    match func.dfg.insts[i] {
+        InstructionData::Binary {
+            opcode: Opcode::Isub,
+            args: [x, y],
+        } => func.dfg.resolve_aliases(x) == target && is_const_bits(func, y, bits, 1),
+        InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [x, y],
+        } => {
+            let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+            (x == target && is_const_bits(func, y, bits, u64::MAX))
+                || (y == target && is_const_bits(func, x, bits, u64::MAX))
+        }
+        _ => false,
+    }
+}
+
+/// True when unsigned `a < len` (or `a <= len` when `le`) is unconditionally
+/// guaranteed by `0 <= iv < bound` (hence `bound >= 1`):
+/// - `a == (bound - 1) - iv`
+/// - `a == (bound - iv) - 1`
+/// - `le && a == bound - iv`
+fn is_revsub_tautology(
+    func: &Function,
+    a: Value,
+    len: Value,
+    le: bool,
+    iv: Value,
+    bound: Value,
+) -> bool {
+    let (a, len, iv, bound) = (
+        func.dfg.resolve_aliases(a),
+        func.dfg.resolve_aliases(len),
+        func.dfg.resolve_aliases(iv),
+        func.dfg.resolve_aliases(bound),
+    );
+    if len != bound {
+        return false;
+    }
+    let ty = func.dfg.value_type(iv);
+    if !ty.is_int() || func.dfg.value_type(len) != ty || func.dfg.value_type(a) != ty {
+        return false;
+    }
+    let bits = ty.bits();
+    let Some(i) = func.dfg.value_def(a).inst() else {
+        return false;
+    };
+    let is_bound_minus_iv = |v: Value| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        let Some(j) = func.dfg.value_def(v).inst() else {
+            return false;
+        };
+        matches!(
+            func.dfg.insts[j],
+            InstructionData::Binary {
+                opcode: Opcode::Isub,
+                args: [p, q],
+            } if func.dfg.resolve_aliases(p) == bound && func.dfg.resolve_aliases(q) == iv
+        )
+    };
+    match func.dfg.insts[i] {
+        InstructionData::Binary {
+            opcode: Opcode::Isub,
+            args: [x, y],
+        } => {
+            let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+            (y == iv && is_sub_one(func, x, bound, bits))
+                || (le && x == bound && y == iv)
+                || (is_const_bits(func, y, bits, 1) && is_bound_minus_iv(x))
+        }
+        InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: [x, y],
+        } => {
+            let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+            (is_const_bits(func, y, bits, u64::MAX) && is_bound_minus_iv(x))
+                || (is_const_bits(func, x, bits, u64::MAX) && is_bound_minus_iv(y))
+        }
+        _ => false,
+    }
+}
+
 /// `v` is loop-invariant *by value*: `invariant()` (defined outside the
 /// body / pass-through header param) plus in-body insts that are pure and
 /// speculatable with recursively invariant operands — an in-header `imul`
@@ -1625,6 +1730,7 @@ fn run_loop(
     throw_ret: bool,
     seen: &mut FxHashSet<Block>,
     use_scev: bool,
+    skip_revsub: bool,
 ) -> usize {
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::bcheck", tracing::Level::DEBUG);
@@ -1918,14 +2024,42 @@ fn run_loop(
     // the exit path, not a redundant panic — folding the test removes the
     // exit and turns the loop infinite even when the edge is dead.
     let mut trip_tests: FxHashSet<Inst> = FxHashSet::default();
+    let mut header_strict_lt: Option<(Value, Block)> = None;
     if let Some(ti) = scev_trip_inst {
         trip_tests.insert(ti);
     } else {
         let iv = info.iv;
         let ba = bargs[info.iv0].unwrap_or(iv);
         for &site in sites {
-            if let Some((_, _, ti)) = bound_test(site, iv, ba) {
+            if let Some((bval, adj, ti)) = bound_test(site, iv, ba) {
                 trip_tests.insert(ti);
+                if skip_revsub
+                    && site == h
+                    && adj == 1
+                    && info.span.is_none()
+                    && bsub_iv.is_none()
+                    && header_strict_lt.is_none()
+                {
+                    let dests = func.dfg.insts[ti]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                    let mut cont = None;
+                    let mut unique = true;
+                    for bc in dests {
+                        let d = bc.block(&func.dfg.value_lists);
+                        if body.contains(&d) {
+                            if cont.replace(d).is_some() {
+                                unique = false;
+                                break;
+                            }
+                        }
+                    }
+                    if unique
+                        && let Some(cs_blk) = cont
+                        && cfg.pred_iter(cs_blk).count() == 1
+                    {
+                        header_strict_lt = Some((func.dfg.resolve_aliases(bval), cs_blk));
+                    }
+                }
             }
         }
     }
@@ -2082,6 +2216,23 @@ fn run_loop(
                     }
                     continue;
                 }
+            }
+            if let Some((bound, cs_blk)) = header_strict_lt
+                && dt.block_dominates(cs_blk, b)
+                && is_revsub_tautology(func, a, bb, le, info.iv, bound)
+            {
+                if debug && pliron_cfg::tracing_on() {
+                    tracing::debug!(
+                        target: "pliron::bcheck",
+                        "bcheck {name} block{}: blk{} skipped revsub tautology",
+                        h.as_u32(),
+                        b.as_u32()
+                    );
+                }
+                if to_cold && iconst(func, c).is_none() {
+                    total_checks = total_checks.saturating_sub(1);
+                }
+                continue 'blk;
             }
             checks.push(Chk {
                 inst: t,
@@ -2729,12 +2880,13 @@ pub fn run(
     name: &str,
     throw_ret: bool,
 ) -> usize {
-    run_with_scev(
+    run_with_opts(
         func,
         an,
         name,
         throw_ret,
         pliron_cfg::env_is("PLIRON_BCHECK_SCEV", "1"),
+        skip_revsub_on(),
     )
 }
 
@@ -2744,6 +2896,17 @@ pub fn run_with_scev(
     name: &str,
     throw_ret: bool,
     use_scev: bool,
+) -> usize {
+    run_with_opts(func, an, name, throw_ret, use_scev, skip_revsub_on())
+}
+
+fn run_with_opts(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    name: &str,
+    throw_ret: bool,
+    use_scev: bool,
+    skip_revsub: bool,
 ) -> usize {
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::bcheck", tracing::Level::DEBUG);
@@ -2764,7 +2927,18 @@ pub fn run_with_scev(
             };
         }
         for lp in lps.into_iter().take(MAX_LOOPS) {
-            let k = run_loop(func, cfg, dt, la, lp, name, throw_ret, &mut seen, use_scev);
+            let k = run_loop(
+                func,
+                cfg,
+                dt,
+                la,
+                lp,
+                name,
+                throw_ret,
+                &mut seen,
+                use_scev,
+                skip_revsub,
+            );
             did += k;
             if k > 0 {
                 an.invalidate(func);
@@ -3492,5 +3666,115 @@ mod tests {
         eprintln!("after unswitch:\n{func}");
         assert!(n >= 1, "unswitch did not fire");
         verify_ok(&func);
+    }
+
+    /// Build a `slice::reverse`-style loop checking `idx < n` where `idx` is
+    /// constructed according to `shape`:
+    /// - `0`: `(n - 1) - i` (`< n`), header `i < n`
+    /// - `1`: `(n - i) - 1` (`< n`, `isub`), header `i < n`
+    /// - `2`: `(n - i) + (-1)` (`< n`, `iadd`), header `i < n`
+    /// - `3`: `n - i` (`<= n`), header `i < n`
+    /// - `4`: `(n - 2) - i` (`< n`, NOT a tautology when `n == 1, i == 0`)
+    /// - `5`: `(n - 1) - i` (`< n`), latch-only `i + 1 < n` (NOT a tautology when `n == 0`)
+    fn make_revsub_fn(shape: u8) -> Function {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+
+        let entry = func.dfg.make_block();
+        let h = func.dfg.make_block();
+        let body = func.dfg.make_block();
+        let cont = func.dfg.make_block();
+        let panic_blk = func.dfg.make_block();
+        let exit = func.dfg.make_block();
+        for b in [entry, h, body, cont, panic_blk, exit] {
+            func.layout.append_block(b);
+        }
+        func.layout.set_cold(panic_blk);
+
+        let n = func.dfg.append_block_param(entry, types::I64);
+        let (zero, one, two, n_minus_1, n_minus_2);
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(entry);
+            zero = pos.ins().iconst(types::I64, 0);
+            one = pos.ins().iconst(types::I64, 1);
+            two = pos.ins().iconst(types::I64, 2);
+            n_minus_1 = pos.ins().isub(n, one);
+            n_minus_2 = pos.ins().isub(n, two);
+            pos.ins().jump(h, &[BlockArg::from(zero)]);
+        }
+        let i = func.dfg.append_block_param(h, types::I64);
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(h);
+            if shape == 5 {
+                pos.ins().jump(body, &[]);
+            } else {
+                let cond = pos.ins().icmp(IntCC::UnsignedLessThan, i, n);
+                pos.ins().brif(cond, body, &[], exit, &[]);
+            }
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(body);
+            let (idx, cc) = match shape {
+                0 | 5 => (pos.ins().isub(n_minus_1, i), IntCC::UnsignedLessThan),
+                1 => {
+                    let d = pos.ins().isub(n, i);
+                    (pos.ins().isub(d, one), IntCC::UnsignedLessThan)
+                }
+                2 => {
+                    let d = pos.ins().isub(n, i);
+                    let neg1 = pos.ins().iconst(types::I64, -1);
+                    (pos.ins().iadd(d, neg1), IntCC::UnsignedLessThan)
+                }
+                3 => (pos.ins().isub(n, i), IntCC::UnsignedLessThanOrEqual),
+                4 => (pos.ins().isub(n_minus_2, i), IntCC::UnsignedLessThan),
+                _ => unreachable!(),
+            };
+            let chk = pos.ins().icmp(cc, idx, n);
+            pos.ins().brif(chk, cont, &[], panic_blk, &[]);
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(cont);
+            let next = pos.ins().iadd(i, one);
+            if shape == 5 {
+                let cond = pos.ins().icmp(IntCC::UnsignedLessThan, next, n);
+                pos.ins().brif(cond, h, &[BlockArg::from(next)], exit, &[]);
+            } else {
+                pos.ins().jump(h, &[BlockArg::from(next)]);
+            }
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(panic_blk);
+            pos.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        }
+        {
+            let mut pos = FuncCursor::new(&mut func).at_bottom(exit);
+            pos.ins().return_(&[]);
+        }
+        func
+    }
+
+    #[test]
+    fn bcheck_skips_revsub_tautology() {
+        for shape in [0u8, 1, 2, 3] {
+            let mut f_off = make_revsub_fn(shape);
+            let mut an_off = crate::pipeline::Analysis::default();
+            let k_off = run_with_opts(&mut f_off, &mut an_off, "revsub", false, false, false);
+            verify_ok(&f_off);
+            assert!(k_off >= 1, "shape {shape}: expected versioning without skip_revsub");
+
+            let mut f_on = make_revsub_fn(shape);
+            let mut an_on = crate::pipeline::Analysis::default();
+            let k_on = run_with_opts(&mut f_on, &mut an_on, "revsub", false, false, true);
+            verify_ok(&f_on);
+            assert_eq!(k_on, 0, "shape {shape}: revsub tautology should be skipped");
+        }
+        for shape in [4u8, 5] {
+            let mut f_on = make_revsub_fn(shape);
+            let mut an_on = crate::pipeline::Analysis::default();
+            let k_on = run_with_opts(&mut f_on, &mut an_on, "revsub", false, false, true);
+            verify_ok(&f_on);
+            assert!(k_on >= 1, "shape {shape}: non-tautology must NOT be skipped");
+        }
     }
 }
