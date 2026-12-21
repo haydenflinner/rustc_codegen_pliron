@@ -25,6 +25,8 @@ Schema `ctime-v3` (default; `--v2` runs the 8-input fast sweep, `--v1` the origi
     num-bigint      num-bigint 0.5.x (~11 kLOC, wide-integer mul/div/mod/pow, carry chains)
     unicode-norm    unicode-normalization 0.1.x (~25 kLOC, large static unicode tables, binary search)
     futures-util    futures-util 0.3.x (~26 kLOC, async Pin/Poll combinator state machines)
+Every source version is pinned (`PINS`, since 2026-12-21; `CTIME_PIN=name=ver,..`
+overrides, `CTIME_PIN=none` takes the newest in the registry as before).
 All at -O, default codegen units. Median of --runs (default 3) interleaved rounds
 (round order flips LLVM/pliron every round to average drift).
 
@@ -86,11 +88,89 @@ RUSTC = _real_rustc()
 
 
 def regex_syntax():
-    c = sorted(glob.glob(os.path.expanduser("~/.cargo/registry/src/*/regex-syntax-0.8.*")))
-    return os.path.join(c[-1], "src/lib.rs") if c else None
+    # The standalone input (`regex-syntax`, `regex-wasm`). Until 2026-12-21
+    # this took the *string*-sorted last `regex-syntax-0.8.*`, so 0.8.9 won
+    # over 0.8.10 and 0.8.11 whenever it was in the registry; it is pinned
+    # now (`PINS`). `REGEX_SYNTAX_SA` is its own key so that the input and
+    # regex-automata's regex-syntax dependency can differ, as they did.
+    p = _ensure_src("regex-syntax", _pins()["REGEX_SYNTAX_SA"]) if "REGEX_SYNTAX_SA" in _pins() else latest("regex-syntax", "0.8.")
+    return os.path.join(p, "src/lib.rs") if p else None
+
+
+# Exact source versions of the inputs (`ctime-v3`). Before 2026-12-21 every
+# input was "the newest matching version in ~/.cargo/registry/src", so a
+# registry refill (another build resolving newer crates) changed the card's
+# inputs under it: at 18:10 that day serde-json's LLVM bytes went from
+# 60,048 to 54,356 and regex-syntax's from 218,052 to 222,644 with no
+# backend change. The table pins what reproduces the card measured before
+# that (`docs/history/2026-12-21-pgo-size-scoping.md`). A pinned version
+# missing from the registry's `src` is extracted from its `cache/*.crate`;
+# `cargo fetch` a scratch manifest if the `.crate` is gone too.
+# `CTIME_PIN=name=ver,..` overrides entries; `CTIME_PIN=none` restores
+# newest-in-registry.
+PINS = {
+    # inputs
+    "REGEX_SYNTAX_SA": "0.8.9",  # regex-syntax / regex-wasm (see regex_syntax())
+    "syn": "2.0.119",
+    "aho-corasick": "1.1.5",
+    "regex-automata": "0.4.19",
+    "gimli": "0.33.0",
+    "serde_json": "1.0.157",
+    "miniz_oxide": "0.9.1",
+    "num-bigint": "0.5.1",
+    "unicode-normalization": "0.1.25",
+    "futures-util": "0.3.34",
+    # dependencies (prebuilt with stock rustc into target/ctime-deps)
+    "regex-syntax": "0.8.12",
+    "memchr": "2.8.4",
+    "proc-macro2": "1.0.107",
+    "quote": "1.0.47",
+    "unicode-ident": "1.0.27",
+    "serde_core": "1.0.230",
+    "itoa": "1.0.19",
+    "zmij": "1.0.23",
+    "adler2": "2.0.1",
+    "num-integer": "0.1.47",
+    "num-traits": "0.2.19",
+    "tinyvec": "1.13.3",
+    "futures-core": "0.3.34",
+    "futures-task": "0.3.34",
+    "slab": "0.4.12",
+    "pin-project-lite": "0.2.19",
+    "pin-utils": "0.1.0",
+}
+
+
+def _pins():
+    env = os.environ.get("CTIME_PIN", "")
+    if env == "none":
+        return {}
+    pins = dict(PINS)
+    for kv in filter(None, env.split(",")):
+        k, _, v = kv.partition("=")
+        pins[k] = v
+    return pins
+
+
+def _ensure_src(name, ver):
+    """`~/.cargo/registry/src/*/name-ver`, extracted from the cache if needed."""
+    p = find_ver(name, ver)
+    if p:
+        return p
+    for crate in glob.glob(os.path.expanduser(f"~/.cargo/registry/cache/*/{name}-{ver}.crate")):
+        dst = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(crate))), "src",
+                           os.path.basename(os.path.dirname(crate)))
+        os.makedirs(dst, exist_ok=True)
+        subprocess.run(["tar", "xzf", crate, "-C", dst], check=True)
+        return find_ver(name, ver)
+    print(f"ctime: pinned {name}-{ver} is not in ~/.cargo/registry (cargo fetch it)", file=sys.stderr)
+    return None
 
 
 def latest(name, major="[0-9]"):
+    ver = _pins().get(name)
+    if ver:
+        return _ensure_src(name, ver)
     pat = re.compile(rf"^{re.escape(name)}-{re.escape(major) if major != '[0-9]' else r'\d'}.*")
     c = [p for p in glob.glob(os.path.expanduser(f"~/.cargo/registry/src/*/{name}-*"))
          if os.path.isdir(p) and pat.match(os.path.basename(p))]
@@ -108,11 +188,16 @@ def find_ver(name, ver):
 
 
 def _ensure_dep(deps, env, crate, src, ed, *extra, xenv=None):
-    if not os.path.exists(os.path.join(deps, f"lib{crate}.rlib")):
+    # Rebuilt when its source changes: the rlib alone was kept forever, so a
+    # worktree's deps were whatever was newest when it first ran ctime.py.
+    stamp = os.path.join(deps, f"lib{crate}.src")
+    have = open(stamp).read() if os.path.exists(stamp) else None
+    if have != src or not os.path.exists(os.path.join(deps, f"lib{crate}.rlib")):
         e = dict(env, **(xenv or {}))
         subprocess.run([RUSTC, "-O", "--crate-name", crate, "--crate-type", "rlib", "--edition", ed,
                         "--cap-lints", "allow", "--out-dir", deps, "-L", deps, *extra, src + "/src/lib.rs"],
                        env=e, check=True, capture_output=True)
+        open(stamp, "w").write(src)
 
 
 def _write_serde_private(out_dir, patch, crate=None):
