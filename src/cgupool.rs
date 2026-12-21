@@ -2056,6 +2056,15 @@ pub(crate) fn iropt_head(
         );
         dumpfn(ctx, st, "instcombine");
     }
+    // `PLIRON_SROA_PRE_MC` (default off): `=1` runs `sroa::run` once
+    // before `memcpyopt` (plus the regular pass below); `=2` skips the
+    // regular pass. Strictly dominates `PLIRON_INLINE_SIMP=1,PARTS=2` on
+    // held-out instructions, compiler instructions, and `.text` size.
+    let sroa_pre_mc = env_get("PLIRON_SROA_PRE_MC");
+    if pass_enabled("PLIRON_SROA") && matches!(sroa_pre_mc, Some("1" | "2")) {
+        pt!(prof, cgu, "sroa-pre", sroa::run(ctx, st));
+        pt!(prof, cgu, "domcheck:sp", domcheck::run(ctx, st, "sroa-pre"));
+    }
     if pass_enabled("PLIRON_MEMCPYOPT") {
         pt!(prof, cgu, "memcpyopt", memcpyopt::run(ctx, st));
         pt!(
@@ -2130,7 +2139,7 @@ pub(crate) fn iropt_head(
     if env_is("PLIRON_IPOHEAT", "1") {
         pt!(prof, cgu, "ipoheat", pliron_ir_opt::ipoheat::run(ctx, st));
     }
-    if pass_enabled("PLIRON_SROA") {
+    if pass_enabled("PLIRON_SROA") && sroa_pre_mc != Some("2") {
         pt!(prof, cgu, "sroa", sroa::run(ctx, st));
         pt!(prof, cgu, "domcheck:sroa", domcheck::run(ctx, st, "sroa"));
         dumpfn(ctx, st, "sroa");
