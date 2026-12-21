@@ -9,10 +9,23 @@
 //! tail, so the transform stays correct wherever the bound read misses
 //! (worst case: dead code). Per-copy constants (`7*i` shift amounts, IV
 //! offsets) fold in later steps; `unreach`/`jumpthread` drop the tail.
+//!
+//! `PLIRON_BUNROLL_UB=1` (default off) also takes a loop with no constant
+//! start whose trip count a dominating fact bounds: a header param
+//! stepped by -1 on every back edge, tested every trip as `x uge c`
+//! (`ugt`, `ne 0`), whose entry value carries `n0 ule U` from a branch
+//! above the loop (LLVM's `-unroll-max-upperbound`, 8 there). core's
+//! `from_str_radix` takes its unchecked digit loop only for
+//! `digits.len() <= 8` (u32, radix 10): the loop is cloned `U + 1`
+//! times, each copy keeping its own exits, so its back edges are
+//! straight-line code and each copy's exit test is its own branch (bench
+//! kernel `parse_only`; LLVM without its upper-bound unroll runs that
+//! kernel in 1.2x the cycles). The params of the copies stay params
+//! (later steps fold them); the original loop is still the tail.
 
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::instructions::InstructionMapper;
 use cranelift_codegen::ir::{
     Block, BlockArg, BlockCall, Constant, DynamicStackSlot, ExceptionTable, FuncRef, Function,
@@ -346,9 +359,183 @@ struct Plan {
     /// `(terminator inst, target)` for every in-loop or in-cone pred
     /// edge into a repaired block — where the new args get appended.
     repair_edges: Vec<(Inst, Block)>,
+    /// `PLIRON_BUNROLL_UB`: the block holding the counted test and the
+    /// index of its continuing destination. The bound is a proof there,
+    /// so the last copy's test always leaves: it becomes a jump to the
+    /// exit, and the original loop (the tail) is unreachable.
+    last_exit: Option<(Block, usize)>,
 }
 
-fn detect(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, la: &LoopAnalysis, lp: Loop) -> Option<Plan> {
+/// [`rec_expr`], also through `isub x, k` (a down-counting length).
+fn rec_expr_sub(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    h: Block,
+    inset: &FxHashSet<Block>,
+    v: Value,
+) -> Option<(usize, i64)> {
+    let v = func.dfg.resolve_aliases(v);
+    if let Some(i) = func.dfg.value_def(v).inst()
+        && let InstructionData::Binary { opcode: Opcode::Isub, args } = func.dfg.insts[i]
+        && let Some(k) = iconst(func, args[1])
+    {
+        let (pi, d) = rec_expr(func, cfg, h, inset, args[0], 6)?;
+        return Some((pi, d.checked_sub(k)?));
+    }
+    rec_expr(func, cfg, h, inset, v, 6)
+}
+
+/// Header visits of a loop whose trip count a dominating fact bounds
+/// (`PLIRON_BUNROLL_UB`): see the module comment. Bail-outs only lose
+/// the unroll; the original loop stays as the tail either way.
+#[allow(clippy::too_many_arguments)]
+fn fact_iters(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    ef: &FxHashMap<Block, crate::jumpthread::Cmp>,
+    h: Block,
+    blocks: &[Block],
+    inset: &FxHashSet<Block>,
+    entries: &[Inst],
+    backs: &[Inst],
+) -> Option<(usize, Block, usize)> {
+    let pool = &func.dfg.value_lists;
+    let nparams = func.dfg.num_block_params(h);
+    // Params stepped by -1 on every back edge: index -> entry values.
+    let mut down: FxHashMap<usize, Vec<(Inst, Value)>> = FxHashMap::default();
+    'p: for pi in 0..nparams {
+        for &bi in backs {
+            for bc in func.dfg.insts[bi].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(pool) != h {
+                    continue;
+                }
+                let Some(BlockArg::Value(a)) = bc.args(pool).nth(pi) else { continue 'p };
+                if rec_expr_sub(func, cfg, h, inset, a) != Some((pi, -1)) {
+                    continue 'p;
+                }
+            }
+        }
+        let mut ev = Vec::new();
+        for &ei in entries {
+            for bc in func.dfg.insts[ei].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                if bc.block(pool) != h {
+                    continue;
+                }
+                let Some(BlockArg::Value(a)) = bc.args(pool).nth(pi) else { continue 'p };
+                ev.push((ei, func.dfg.resolve_aliases(a)));
+            }
+        }
+        if !ev.is_empty() {
+            down.insert(pi, ev);
+        }
+    }
+    if down.is_empty() {
+        return None;
+    }
+    let latches: Vec<Block> = backs.iter().filter_map(|&bi| func.layout.inst_block(bi)).collect();
+    let mut best: Option<(usize, Block, usize)> = None;
+    for &b in blocks {
+        // Run every trip: the test's block dominates every latch.
+        if !latches.iter().all(|&l| dt.block_dominates(b, l)) {
+            continue;
+        }
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        let InstructionData::Brif { arg, blocks: dests, .. } = func.dfg.insts[t] else { continue };
+        let in0 = inset.contains(&dests[0].block(pool));
+        let in1 = inset.contains(&dests[1].block(pool));
+        if in0 == in1 {
+            continue;
+        }
+        let Some(ci) = crate::jumpthread::cond_icmp(func, arg) else { continue };
+        if func.dfg.resolve_aliases(arg) != func.dfg.first_result(ci) {
+            continue;
+        }
+        let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[ci] else { continue };
+        // `x cc c` meaning "continue".
+        let (mut cc, x, c) = if let Some(c) = iconst(func, args[1]) {
+            (cond, args[0], c)
+        } else if let Some(c) = iconst(func, args[0]) {
+            (cond.swap_args(), args[1], c)
+        } else {
+            continue;
+        };
+        if !in0 {
+            cc = cc.complement();
+        }
+        // Continue iff x >= lo (unsigned), lo >= 1: x steps by -1 and
+        // cannot wrap before the test fails.
+        let lo = match cc {
+            IntCC::UnsignedGreaterThanOrEqual if c >= 1 => c,
+            IntCC::UnsignedGreaterThan if c >= 0 => c + 1,
+            IntCC::NotEqual if c == 0 => 1,
+            _ => continue,
+        };
+        let Some((pi, off)) = rec_expr_sub(func, cfg, h, inset, x) else { continue };
+        // `x = n + off` with `off >= 0`: `x` is `n0 + off - t` exactly
+        // while it continues (a negative offset can wrap `x` above `lo`
+        // on the first trip).
+        if off < 0 {
+            continue;
+        }
+        let Some(ev) = down.get(&pi) else { continue };
+        // Every entry value `n0 ule U`: from the entry branch or a
+        // dominating one.
+        let mut ub: Option<i64> = None;
+        for &(ei, e) in ev {
+            let eb = func.layout.inst_block(ei)?;
+            let mut facts = crate::jumpthread::facts_at(dt, ef, eb);
+            if let InstructionData::Brif { arg, blocks: bl, .. } = func.dfg.insts[ei]
+                && bl[0].block(pool) != bl[1].block(pool)
+                && let Some(i) = crate::jumpthread::cond_icmp(func, arg)
+                && let Some(mut f) = crate::jumpthread::norm_icmp(func, i)
+            {
+                if bl[1].block(pool) == h {
+                    f.0 = f.0.complement();
+                }
+                facts.push(f);
+            }
+            let mut u: Option<i64> = None;
+            for (fc, fx, fy) in facts {
+                let (fx, fy) = (func.dfg.resolve_aliases(fx), func.dfg.resolve_aliases(fy));
+                let k = match fc {
+                    IntCC::UnsignedLessThan if fx == e => iconst(func, fy).map(|k| k - 1),
+                    IntCC::UnsignedLessThanOrEqual if fx == e => iconst(func, fy),
+                    IntCC::UnsignedGreaterThan if fy == e => iconst(func, fx).map(|k| k - 1),
+                    IntCC::UnsignedGreaterThanOrEqual if fy == e => iconst(func, fx),
+                    _ => None,
+                };
+                if let Some(k) = k
+                    && k >= 0
+                    && u.is_none_or(|v| k < v)
+                {
+                    u = Some(k);
+                }
+            }
+            let u = u?;
+            ub = Some(ub.map_or(u, |v| v.max(u)));
+        }
+        let ub = ub?;
+        // x = n + off at trip t is n0 + off - t; it continues while
+        // >= lo, so at most n0 + off - lo + 1 trips, and one header
+        // visit more.
+        let trips = ub.checked_add(off)?.checked_sub(lo)?.checked_add(1)?.max(0);
+        let visits = (trips + 1) as usize;
+        if (2..=MAX_ITERS).contains(&visits) && best.is_none_or(|v| visits < v.0) {
+            best = Some((visits, b, if in0 { 0 } else { 1 }));
+        }
+    }
+    best
+}
+
+fn detect(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    la: &LoopAnalysis,
+    lp: Loop,
+    ef: &mut Option<FxHashMap<Block, crate::jumpthread::Cmp>>,
+) -> Option<Plan> {
     let h = la.loop_header(lp);
     if !dt.is_reachable(h) {
         return None;
@@ -497,7 +684,8 @@ fn detect(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, la: &Loop
             }
         }
     }
-    if ivs.is_empty() {
+    let ub_on = late.is_none() && pliron_cfg::env_is("PLIRON_BUNROLL_UB", "1");
+    if ivs.is_empty() && !ub_on {
         dbg("iv");
         return None;
     }
@@ -584,9 +772,27 @@ fn detect(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, la: &Loop
             iters = Some(k as usize);
         }
     }
-    let Some(iters) = iters else {
-        dbg("bound");
-        return None;
+    let mut last_exit = None;
+    let iters = match iters {
+        Some(n) if !ivs.is_empty() => n,
+        _ if ub_on => {
+            let ef = ef.get_or_insert_with(|| crate::jumpthread::edge_facts(func, cfg));
+            match fact_iters(func, cfg, dt, ef, h, &blocks, &inset, &entries, &backs) {
+                Some((n, tb, cont)) => {
+                    dbg(&format!("fact bound iters={n}"));
+                    last_exit = Some((tb, cont));
+                    n
+                }
+                None => {
+                    dbg("bound");
+                    return None;
+                }
+            }
+        }
+        _ => {
+            dbg("bound");
+            return None;
+        }
     };
     // LCSSA cone: cloned exits must not reach a block that references a
     // loop-defined value outside an edge arg — clone paths aren't
@@ -763,6 +969,7 @@ fn detect(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, la: &Loop
         entries,
         repair,
         repair_edges,
+        last_exit,
     })
 }
 
@@ -888,6 +1095,15 @@ fn apply(func: &mut Function, plan: &Plan) {
             }
         }
     }
+    // The last copy's counted test cannot continue: it leaves.
+    if let Some((tb, cont)) = plan.last_exit {
+        let nb = cmap[iters - 1][&tb];
+        if let Some(t) = func.layout.last_inst(nb)
+            && let InstructionData::Brif { blocks, .. } = func.dfg.insts[t]
+        {
+            func.dfg.insts[t] = InstructionData::Jump { opcode: Opcode::Jump, destination: blocks[1 - cont] };
+        }
+    }
     // Entry edges: out-of-loop preds of h now enter copy 0's header.
     for &ei in &plan.entries {
         retarget(func, ei, plan.h, cmap[0][&plan.h]);
@@ -911,8 +1127,9 @@ fn run_inner(func: &mut Function, an: &mut crate::pipeline::Analysis) -> usize {
         // stale. Keep the plans disjoint (the first one in loop order
         // wins; the next round sees the rest).
         let mut taken: FxHashSet<Block> = FxHashSet::default();
+        let mut ef = None;
         for lp in la.loops().take(16) {
-            if let Some(p) = detect(func, cfg, dt, la, lp) {
+            if let Some(p) = detect(func, cfg, dt, la, lp, &mut ef) {
                 if p.blocks.iter().any(|b| taken.contains(b)) {
                     continue;
                 }

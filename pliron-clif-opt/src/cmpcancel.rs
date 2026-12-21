@@ -30,6 +30,16 @@
 //!   the pointer stayed live for the compare, so the load could not use
 //!   `[base, idx]` and the loop ran eight instructions a trip; with
 //!   `len - found` outside it runs LLVM's six.
+//!
+//! A third (`PLIRON_CMPCANCEL_SUB=1`, default off): inside a loop,
+//! `(p - a) == b` (or `(a - p) == b`) with `a`, `b` defined outside the
+//! loop and the subtraction used only by the test becomes `p == a + b`
+//! (`p == a - b`), the invariant computed once in the block that enters
+//! the loop. `cparm`'s param merge rewrites a slice's length counter as
+//! `len0 - (ptr - ptr0)`, so `while let [c, rest @ ..] = digits` (core's
+//! `from_str_radix` digit loop, bench kernel `parse_only`) tested
+//! `(ptr + 1 - ptr0) != len0` each digit: one `sub` a byte more than
+//! the end-pointer test LLVM keeps.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
@@ -399,8 +409,93 @@ pub fn run_with(func: &mut Function, descale: bool) -> usize {
         }
         n += 1;
     }
+    if pliron_cfg::env_is("PLIRON_CMPCANCEL_SUB", "1") {
+        n += sub_inv(func);
+    }
     if descale {
         n += descale_scaled_eqs(func);
+    }
+    n
+}
+
+/// `(p - a) ==/!= b` inside a loop, `a` and `b` loop-invariant and the
+/// subtraction used only by the test: `p ==/!= a + b` (and `(a - p) ==
+/// b` as `p == a - b`), the invariant built at the end of the header's
+/// immediate dominator. Linear: one use-count walk, one loop analysis.
+fn sub_inv(func: &mut Function) -> usize {
+    let mut uses: FxHashMap<Value, u32> = FxHashMap::default();
+    let mut tests: Vec<(Block, Inst)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            for v in func.dfg.inst_values(i) {
+                *uses.entry(func.dfg.resolve_aliases(v)).or_default() += 1;
+            }
+            if let InstructionData::IntCompare { opcode: Opcode::Icmp, cond, .. } = func.dfg.insts[i]
+                && matches!(cond, IntCC::Equal | IntCC::NotEqual)
+            {
+                tests.push((b, i));
+            }
+        }
+    }
+    if tests.is_empty() {
+        return 0;
+    }
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    let mut la = LoopAnalysis::new();
+    la.compute(func, &cfg, &domtree);
+    let mut n = 0;
+    for (b, t) in tests {
+        let Some(lp) = la.innermost_loop(b) else { continue };
+        let inside = |func: &Function, v: Value| match func.dfg.value_def(v) {
+            ValueDef::Result(i, _) => func.layout.inst_block(i).is_none_or(|db| la.is_in_loop(db, lp)),
+            ValueDef::Param(pb, _) => la.is_in_loop(pb, lp),
+            _ => true,
+        };
+        let InstructionData::IntCompare { args, .. } = func.dfg.insts[t] else { continue };
+        let ty = func.dfg.value_type(args[0]);
+        if !ty.is_int() || ty.is_vector() || ty.bits() > 64 {
+            continue;
+        }
+        let mut found = None;
+        for (s, other) in [(args[0], args[1]), (args[1], args[0])] {
+            let s = func.dfg.resolve_aliases(s);
+            let other = func.dfg.resolve_aliases(other);
+            if uses.get(&s).copied() != Some(1) || inside(func, other) {
+                continue;
+            }
+            let Some(si) = func.dfg.value_def(s).inst() else { continue };
+            if func.layout.inst_block(si).is_none() {
+                continue;
+            }
+            let InstructionData::Binary { opcode: Opcode::Isub, args: sa } = func.dfg.insts[si] else {
+                continue;
+            };
+            let (x, y) = (func.dfg.resolve_aliases(sa[0]), func.dfg.resolve_aliases(sa[1]));
+            // (variant, invariant, variant is the minuend)
+            let pick = match (inside(func, x), inside(func, y)) {
+                (true, false) => (x, y, true),
+                (false, true) => (y, x, false),
+                _ => continue,
+            };
+            found = Some((pick, other));
+            break;
+        }
+        let Some(((p, a, p_minuend), bv)) = found else { continue };
+        let Some(ht) = domtree.idom(la.loop_header(lp)).and_then(|hb| func.layout.last_inst(hb)) else {
+            continue;
+        };
+        if !pliron_cfg::bisect("cmpcancel") {
+            continue;
+        }
+        let mut hpos = FuncCursor::new(func).at_inst(ht);
+        // p - a == b  <=>  p == a + b;   a - p == b  <=>  p == a - b.
+        let rhs = if p_minuend { hpos.ins().iadd(a, bv) } else { hpos.ins().isub(a, bv) };
+        if let InstructionData::IntCompare { args, .. } = &mut func.dfg.insts[t] {
+            args[0] = p;
+            args[1] = rhs;
+        }
+        n += 1;
     }
     n
 }
