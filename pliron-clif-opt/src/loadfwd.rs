@@ -1500,24 +1500,40 @@ fn kill_inner(
     rpar: &pliron::cols::ColMap<Region, Region>,
     sp: Option<(&Function, &crate::slotprov::SlotProv)>,
 ) {
+    if av.is_empty() {
+        return;
+    }
     let n = i64::from(ty.bytes());
+    let hi = o.saturating_add(n);
     // `iso` roots can't be reached by untracked pointers at all; `ncc`
     // roots only escape through `nocapture` call operands, so no
     // *lasting* untracked alias exists — for a store's kill set the two
     // are equivalent (calls that receive the root still clobber it —
     // that's the call arm's job, not the store rule's).
-    let shel = |x: &Root| iso.contains(x) || ncc.contains(x);
+    let r_is_shel = iso.contains(&r) || ncc.contains(&r);
+    if r_is_shel {
+        // Every entry with `r2 != r` is unconditionally sheltered by `r`
+        // itself; same-root entries survive iff disjoint.
+        av.retain(|&(r2, o2, t2), _| {
+            r2 != r || o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()))
+        });
+        return;
+    }
+    let r_is_slot = matches!(r, Root::S(_));
+    let invs_nonempty = !invs.is_empty();
+    let cur = cur.filter(|_| !invreg.is_empty());
     av.retain(|&(r2, o2, t2), _| {
+        if r == r2 {
+            // Same-root overlap is always killed; disjoint always survives.
+            return o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()));
+        }
+        if r_is_slot && matches!(r2, Root::S(_)) {
+            return true;
+        }
         // Both immunities below are about stores through *other*
-        // pointers. A store through the loc's own root that overlaps it
-        // (or a variable-offset store derived from the loc's own root)
-        // is a real write (the region tag can be stale: CFG merging left
-        // smallvec `into_iter`'s `set_len(0)` store in a block still
-        // tagged with the inlined `len(&self)` clone — double drop) or
-        // UB; killing is sound either way.
-        let own = (r == r2
-            && !(o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes()))))
-            || own_roots.contains(&r2);
+        // pointers; a dynamic-offset store derived from the loc's own
+        // base root is a real write (see `own_roots`).
+        let own = own_roots.contains(&r2);
         // Contained stack slots (`slotprov`): a dynamic-offset access
         // derived from a slot stays inside that slot, and no external
         // pointer can reach it.
@@ -1527,7 +1543,7 @@ fn kill_inner(
         // An `!invariant.load` location holds the same value for the
         // load's whole scope: a write to it through another pointer would
         // be UB, so such a store can't clobber it.
-        if !own && invs.contains(&(r2, o2, t2)) {
+        if !own && invs_nonempty && invs.contains(&(r2, o2, t2)) {
             return true;
         }
         // A region-frozen operand's pointee can't be written while the
@@ -1542,15 +1558,9 @@ fn kill_inner(
         {
             return true;
         }
-        match (r, r2) {
-            _ if r == r2 => o2 >= o.saturating_add(n) || o >= o2.saturating_add(i64::from(t2.bytes())),
-            (Root::S(_), Root::S(_)) => true,
-            _ => {
-                shel(&r)
-                    || shel(&r2)
-                    || ms.is_some_and(|(mr, mo)| mr == r2 && mo >= o2.saturating_add(i64::from(t2.bytes())))
-            }
-        }
+        iso.contains(&r2)
+            || ncc.contains(&r2)
+            || ms.is_some_and(|(mr, mo)| mr == r2 && mo >= o2.saturating_add(i64::from(t2.bytes())))
     });
 }
 
@@ -1785,26 +1795,28 @@ pub fn isolated_escapes_x(
         }
         for i in func.layout.block_insts(b) {
             let data = &func.dfg.insts[i];
+            // A comparison can't carry the pointer anywhere.
+            if data.opcode() == Opcode::Icmp {
+                continue;
+            }
             let nargs = func.dfg.inst_args(i).len();
             // A use that is a branch arg (index ≥ the inst's own args):
             // benign iff the param it feeds is the same root — i.e., the
             // pointer stays inside this equivalence class.
-            for (k, v) in func.dfg.inst_values(i).enumerate() {
+            let is_mem_nob = matches!(data, InstructionData::Load { .. } | InstructionData::Store { .. });
+            let check_val = |k: usize,
+                             v: Value,
+                             rt: &mut dyn FnMut(&Function, Value) -> (Root, i64),
+                             escapes: &mut FxHashMap<Root, Vec<Block>>,
+                             ncc_bad: &mut FxHashSet<Root>| {
                 let ty = func.dfg.value_type(v);
                 if !ty.is_int() || ty.bits() < 32 {
-                    continue;
+                    return;
                 }
                 let (r, _) = rt(func, v);
                 if !cand.contains(&r) {
-                    continue;
+                    return;
                 }
-                // Benign iff the fed param itself peels to `r` — then
-                // `root` keys its memory ops under `r` and the pointer
-                // stays inside the tracked class. (A param whose in-edge
-                // args merely root at `r` — `base + k` cursors — is not
-                // enough: `root` would key them under `V(param)`, their
-                // stores would dodge the same-root kill, and the param's
-                // own uses would escape scanning entirely.)
                 let fwd = |j: usize| {
                     fwd_arg(func, i, j).is_some_and(|(dst, pos)| {
                         norm_root(
@@ -1819,14 +1831,6 @@ pub fn isolated_escapes_x(
                 let ok = match data {
                     InstructionData::Load { .. } => k == 0,
                     InstructionData::Store { .. } => k == 1,
-                    // The result must itself normalize to `r`: a `base + k`
-                    // cursor keys under `r` only when the peel reaches the
-                    // same object. A scoped (`noalias`) result that does NOT
-                    // normalize to `r` — e.g. `slot + i*16`, whose demand
-                    // keys under `V(res)` — is an untracked alias of the
-                    // slot's memory, not a benign use: keeping the slot
-                    // isolated would let stores die under demands rooted at
-                    // the scope name (trait-object-arrays-11205 SIGSEGV).
                     InstructionData::Binary {
                         opcode: Opcode::Iadd,
                         ..
@@ -1834,11 +1838,6 @@ pub fn isolated_escapes_x(
                         let res = func.dfg.first_result(i);
                         rt(func, res).0 == r
                     }
-                    // A comparison can't carry the pointer anywhere.
-                    _ if matches!(data.opcode(), Opcode::Icmp) => true,
-                    // A call use is never benign: the callee reads the
-                    // pointee and can stash the pointer, so the root has
-                    // untracked aliases either way.
                     _ if data.opcode().is_call() => false,
                     _ => k >= nargs && fwd(k - nargs),
                 };
@@ -1857,6 +1856,15 @@ pub fn isolated_escapes_x(
                     if !bounded {
                         ncc_bad.insert(r);
                     }
+                }
+            };
+            if is_mem_nob {
+                for (k, &v) in func.dfg.inst_args(i).iter().enumerate() {
+                    check_val(k, v, &mut rt, &mut escapes, &mut ncc_bad);
+                }
+            } else {
+                for (k, v) in func.dfg.inst_values(i).enumerate() {
+                    check_val(k, v, &mut rt, &mut escapes, &mut ncc_bad);
                 }
             }
         }
@@ -3200,19 +3208,21 @@ pub fn run_deref(
     let rpo_of = |cfg: &ControlFlowGraph| {
         // Reverse postorder.
         let mut post = Vec::new();
-        let mut seen: FxHashSet<Block> = FxHashSet::default();
+        let mut seen: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+            cranelift_codegen::entity::SecondaryMap::new();
         let mut stack = vec![(entry, false)];
         while let Some((b, done)) = stack.pop() {
             if done {
                 post.push(b);
                 continue;
             }
-            if !seen.insert(b) {
+            if seen[b] {
                 continue;
             }
+            seen[b] = true;
             stack.push((b, true));
             for s in cfg.succ_iter(b) {
-                if !seen.contains(&s) {
+                if !seen[s] {
                     stack.push((s, false));
                 }
             }
@@ -3396,7 +3406,11 @@ pub fn run_deref(
     // whose out changes more than that would have needed one more
     // RPO round than the old loop allowed.
     let mut work: VecDeque<Block> = rpo.iter().copied().collect();
-    let mut inq: FxHashSet<Block> = work.iter().copied().collect();
+    let mut inq: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+        cranelift_codegen::entity::SecondaryMap::new();
+    for &b in &rpo {
+        inq[b] = true;
+    }
     let mut nch: FxHashMap<Block, u32> = FxHashMap::default();
     let mut stable = true;
     // One root-walk memo for the whole fixpoint + scan pair — `ps`/
@@ -3409,7 +3423,7 @@ pub fn run_deref(
     });
     let vec_fwd = pliron_cfg::env_is("PLIRON_VEC_LOADFWD", "1") && !has_big_endian_store(func);
     while let Some(b) = work.pop_front() {
-        inq.remove(&b);
+        inq[b] = false;
         let Some(mut av) = input(&out, b) else {
             continue;
         };
@@ -3450,7 +3464,8 @@ pub fn run_deref(
                 break;
             }
             for s in cfg.succ_iter(b) {
-                if inq.insert(s) {
+                if !inq[s] {
+                    inq[s] = true;
                     work.push_back(s);
                 }
             }
@@ -3842,7 +3857,7 @@ static LOADPRE_CARRY: std::sync::LazyLock<bool> =
 fn region_preserves(
     func: &Function,
     cfg: &ControlFlowGraph,
-    reach: &FxHashSet<Block>,
+    reach: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
     pre: &Pre,
     top: Block,
     from: Block,
@@ -3879,7 +3894,7 @@ fn region_preserves(
         if x == top || !seen.insert(x) {
             continue;
         }
-        if seen.len() > 256 || !reach.contains(&x) || ((incl_from || x != from) && !keeps(x)) {
+        if seen.len() > 256 || !reach[x] || ((incl_from || x != from) && !keeps(x)) {
             return false;
         }
         let ps = pred_blocks(cfg, x);
@@ -3901,7 +3916,7 @@ fn region_preserves(
 fn region_value(
     func: &Function,
     cfg: &ControlFlowGraph,
-    reach: &FxHashSet<Block>,
+    reach: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
     pre: &Pre,
     top: Block,
     p: Block,
@@ -3929,7 +3944,7 @@ fn region_value(
         if x == top || !region.insert(x) {
             continue;
         }
-        if region.len() > 256 || !reach.contains(&x) {
+        if region.len() > 256 || !reach[x] {
             return None;
         }
         let ps = pred_blocks(cfg, x);
@@ -4037,8 +4052,8 @@ fn edge_pre(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     dom: &mut Option<DominatorTree>,
-    out: &FxHashMap<Block, FxHashSet<Loc>>,
-    reach: &FxHashSet<Block>,
+    out: &FxHashMap<Block, Avail>,
+    reach: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
     pre: &mut Pre,
     b: Block,
     i: Inst,
@@ -4065,8 +4080,8 @@ fn edge_pre_inner(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     dom: &mut Option<DominatorTree>,
-    out: &FxHashMap<Block, FxHashSet<Loc>>,
-    reach: &FxHashSet<Block>,
+    out: &FxHashMap<Block, Avail>,
+    reach: &cranelift_codegen::entity::SecondaryMap<Block, bool>,
     pre: &mut Pre,
     b: Block,
     i: Inst,
@@ -4100,10 +4115,10 @@ fn edge_pre_inner(
     let mut avail = false;
     let mut missing: Vec<(Block, Inst)> = Vec::new();
     for p in cfg.pred_iter(b) {
-        if !reach.contains(&p.block) {
+        if !reach[p.block] {
             return None;
         }
-        if out.get(&p.block).is_some_and(|o| o.contains(&loc)) {
+        if out.get(&p.block).is_some_and(|o| o.contains_key(&loc)) {
             avail = true;
         } else {
             missing.push((p.block, p.inst));
@@ -4139,7 +4154,7 @@ fn edge_pre_inner(
                 *dom = Some(DominatorTree::with_function(func, cfg));
             }
             let Some(idom) = dom.as_ref().unwrap().idom(m) else { return None };
-            if !reach.contains(&idom) || !region_preserves(func, cfg, reach, pre, idom, m, m != b, loc, preserves) {
+            if !reach[idom] || !region_preserves(func, cfg, reach, pre, idom, m, m != b, loc, preserves) {
                 if *LOADPRE_DEBUG {
                     eprintln!("edge_pre {b} {i} {loc:?}: merge climb stops at {idom}");
                 }
@@ -4152,7 +4167,7 @@ fn edge_pre_inner(
             if let Some(v) = edge_pre(func, cfg, dom, out, reach, pre, m, i, loc, deref, Some(preserves), carry, false) {
                 return Some(v);
             }
-            if cfg.pred_iter(m).any(|p| out.get(&p.block).is_some_and(|o| o.contains(&loc))) {
+            if cfg.pred_iter(m).any(|p| out.get(&p.block).is_some_and(|o| o.contains_key(&loc))) {
                 return None;
             }
         }
@@ -4178,13 +4193,13 @@ fn edge_pre_inner(
         let mut m = missing[0].0;
         let mut chain: Vec<Block> = Vec::new();
         loop {
-            if m == b || chain.contains(&m) || !reach.contains(&m) || !preserves(func, m, loc) {
+            if m == b || chain.contains(&m) || !reach[m] || !preserves(func, m, loc) {
                 if *LOADPRE_DEBUG {
                     eprintln!(
                         "edge_pre {b} {i} {loc:?}: upward bail at {m}: self={} seen={} reach={} preserves={}",
                         m == b,
                         chain.contains(&m),
-                        reach.contains(&m),
+                        reach[m],
                         preserves(func, m, loc)
                     );
                 }
@@ -4217,14 +4232,14 @@ fn edge_pre_inner(
             if let Some(v) = edge_pre(func, cfg, dom, out, reach, pre, m, i, loc, deref, Some(preserves), carry, false) {
                 return Some(v);
             }
-            if cfg.pred_iter(m).any(|p| out.get(&p.block).is_some_and(|o| o.contains(&loc))) {
+            if cfg.pred_iter(m).any(|p| out.get(&p.block).is_some_and(|o| o.contains_key(&loc))) {
                 return None;
             }
             if dom.is_none() {
                 *dom = Some(DominatorTree::with_function(func, cfg));
             }
             let Some(idom) = dom.as_ref().unwrap().idom(m) else { return None };
-            if !reach.contains(&idom) || !region_preserves(func, cfg, reach, pre, idom, m, true, loc, preserves) {
+            if !reach[idom] || !region_preserves(func, cfg, reach, pre, idom, m, true, loc, preserves) {
                 if *LOADPRE_DEBUG {
                     eprintln!("edge_pre {b} {i} {loc:?}: climb stops at {idom}");
                 }
@@ -4451,16 +4466,20 @@ fn pre(
     let wclean: &FxHashSet<(Inst, u32)> = &FxHashSet::default();
     let eh = false;
     let has_stops = na.len() > na0.len();
-    let reach: FxHashSet<Block> = rpo.iter().copied().collect();
-    let mut out: FxHashMap<Block, FxHashSet<Loc>> = FxHashMap::default();
-    let input = |out: &FxHashMap<Block, FxHashSet<Loc>>, b: Block| -> Option<FxHashSet<Loc>> {
-        if b == entry || cfg.pred_iter(b).any(|p| !reach.contains(&p.block)) {
-            return Some(FxHashSet::default());
+    let mut reach: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+        cranelift_codegen::entity::SecondaryMap::new();
+    for &b in rpo {
+        reach[b] = true;
+    }
+    let mut out: FxHashMap<Block, Avail> = FxHashMap::default();
+    let input = |out: &FxHashMap<Block, Avail>, b: Block| -> Option<Avail> {
+        if b == entry || cfg.pred_iter(b).any(|p| !reach[p.block]) {
+            return Some(Avail::default());
         }
         // Seed from the smallest pred set: the intersection can't
         // outgrow it, so a 16k-pred merge pays O(min) per pred instead
         // of O(first-set × preds).
-        let mut min: Option<&FxHashSet<Loc>> = None;
+        let mut min: Option<&Avail> = None;
         for p in cfg.pred_iter(b) {
             if let Some(o) = out.get(&p.block)
                 && min.is_none_or(|m| o.len() < m.len())
@@ -4469,6 +4488,9 @@ fn pre(
             }
         }
         let m = min?;
+        if m.is_empty() {
+            return Some(Avail::default());
+        }
         let mut acc = m.clone();
         for p in cfg.pred_iter(b) {
             if acc.is_empty() {
@@ -4477,7 +4499,7 @@ fn pre(
             if let Some(o) = out.get(&p.block)
                 && !std::ptr::eq(o, m)
             {
-                acc.retain(|k| o.contains(k));
+                acc.retain(|k, _| o.contains_key(k));
             }
         }
         Some(acc)
@@ -4485,22 +4507,25 @@ fn pre(
     // Same worklist shape as the forwarding fixpoint above: the key-set
     // meet only shrinks, so re-transferring is needed only when an
     // input changed. Per-block change cap mirrors `MAX_ITERS` rounds.
+    // Keep `out` as `Avail` (values pinned to `reserved_value()`) to
+    // avoid converting `FxHashSet<Loc> -> Avail -> FxHashSet<Loc>` on
+    // every block transfer.
     let mut work: VecDeque<Block> = rpo.iter().copied().collect();
-    let mut inq: FxHashSet<Block> = work.iter().copied().collect();
+    let mut inq: cranelift_codegen::entity::SecondaryMap<Block, bool> =
+        cranelift_codegen::entity::SecondaryMap::new();
+    for &b in rpo {
+        inq[b] = true;
+    }
     let mut nch: FxHashMap<Block, u32> = FxHashMap::default();
     let mut stable = true;
     // One root-walk memo for this whole fixpoint + the apply scan —
     // `ps`/`na`/`na0`/`bnd`/`pm` are fixed for the phase.
     let nm = NrMemo::default();
     while let Some(b) = work.pop_front() {
-        inq.remove(&b);
-        let Some(keys) = input(&out, b) else {
+        inq[b] = false;
+        let Some(mut av) = input(&out, b) else {
             continue;
         };
-        let mut av: Avail = keys
-            .into_iter()
-            .map(|k| (k, Value::reserved_value()))
-            .collect();
         transfer(
             func,
             ps,
@@ -4533,9 +4558,14 @@ fn pre(
             None,
             false,
         );
-        let ks: FxHashSet<Loc> = av.into_keys().collect();
-        if out.get(&b) != Some(&ks) {
-            out.insert(b, ks);
+        let same = out.get(&b).is_some_and(|prev| {
+            prev.len() == av.len() && prev.keys().all(|k| av.contains_key(k))
+        });
+        if !same {
+            for v in av.values_mut() {
+                *v = Value::reserved_value();
+            }
+            out.insert(b, av);
             let c = nch.entry(b).or_default();
             *c += 1;
             if *c > MAX_ITERS as u32 {
@@ -4543,7 +4573,8 @@ fn pre(
                 break;
             }
             for s in cfg.succ_iter(b) {
-                if inq.insert(s) {
+                if !inq[s] {
+                    inq[s] = true;
                     work.push_back(s);
                 }
             }
@@ -4554,7 +4585,12 @@ fn pre(
     }
     let ins: FxHashMap<Block, FxHashSet<Loc>> = rpo
         .iter()
-        .map(|&b| (b, input(&out, b).unwrap_or_default()))
+        .map(|&b| {
+            let ks = input(&out, b)
+                .map(|m| m.into_keys().collect())
+                .unwrap_or_default();
+            (b, ks)
+        })
         .collect();
     let mut pre = Pre {
         cfg,

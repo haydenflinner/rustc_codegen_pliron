@@ -41,6 +41,7 @@ pub fn worklist_dce(func: &mut Function, killable: impl Fn(&Function, Inst) -> b
         })
         .collect();
     let mut n = 0;
+    let mut vals: Vec<Value> = Vec::new();
     while let Some(i) = work.pop() {
         // Skip insts already removed by an earlier wave, and defs pushed
         // when one result died while a sibling result stayed live.
@@ -53,7 +54,9 @@ pub fn worklist_dce(func: &mut Function, killable: impl Fn(&Function, Inst) -> b
         {
             continue;
         }
-        for v in func.dfg.inst_values(i).collect::<Vec<_>>() {
+        vals.clear();
+        vals.extend(func.dfg.inst_values(i));
+        for &v in &vals {
             let rv = func.dfg.resolve_aliases(v);
             let u = &mut uses[rv.index()];
             *u -= 1;

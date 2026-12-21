@@ -986,14 +986,17 @@ impl<'a> NonNull<'a> {
         // `select c, a, b` is non-null iff both arms are; every term on
         // the worklist must justify itself (a `!nonnull` load, a param
         // the fixpoint kept, a symbol/stack address, or an `inbounds`
-        // offset of a non-null base).
-        let mut work = vec![func.dfg.resolve_aliases(v)];
+        // offset of a non-null base). Allocate `work`/`seen` lazily on
+        // the first `Select` split so leaf/chain queries stay heap-free.
+        let mut cur = Some(func.dfg.resolve_aliases(v));
+        let mut work: Vec<Value> = Vec::new();
         let mut seen: FxHashSet<Value> = FxHashSet::default();
-        'terms: while let Some(mut v) = work.pop() {
-            if !seen.insert(v) {
+        let mut use_seen = false;
+        'terms: while let Some(mut v) = cur.take().or_else(|| work.pop()) {
+            if use_seen && !seen.insert(v) {
                 continue;
             }
-            for _ in 0..8 {
+            for step in 0..8 {
                 if self.loads.contains(&v)
                     || addr_of_symbol(func, v, self.nn_addr)
                     || non_zero_const(func, v)
@@ -1014,6 +1017,10 @@ impl<'a> NonNull<'a> {
                         args,
                     } = func.dfg.insts[i]
                 {
+                    if !use_seen {
+                        use_seen = true;
+                        seen.insert(v);
+                    }
                     work.push(func.dfg.resolve_aliases(args[1]));
                     work.push(func.dfg.resolve_aliases(args[2]));
                     continue 'terms;
@@ -1032,6 +1039,7 @@ impl<'a> NonNull<'a> {
                     } = func.dfg.insts[i]
                 {
                     v = func.dfg.resolve_aliases(arg);
+                    let _ = step;
                     continue;
                 }
                 match self.derived_base(func, v) {
@@ -3085,17 +3093,21 @@ fn round_reuse<'a>(
                 };
                 // B's values used from `s` on (resolved), in first-use order.
                 let mut needed: Vec<Value> = Vec::new();
-                let umap = users_l.get_or_insert_with(|| Users::build(func));
-                if reg.iter().any(|&x| umap.contains(b, x)) {
-                    for &x in reg {
-                        if !umap.contains(b, x) {
-                            continue;
-                        }
-                        for inst in func.layout.block_insts(x) {
-                            for v in func.dfg.inst_values(inst) {
-                                let r = func.dfg.resolve_aliases(v);
-                                if def_block(r) == Some(b) && !needed.contains(&r) {
-                                    needed.push(r);
+                let b_has_defs = !func.dfg.block_params(b).is_empty()
+                    || body().any(|i| !func.dfg.inst_results(i).is_empty());
+                if b_has_defs {
+                    let umap = users_l.get_or_insert_with(|| Users::build(func));
+                    if reg.iter().any(|&x| umap.contains(b, x)) {
+                        for &x in reg {
+                            if !umap.contains(b, x) {
+                                continue;
+                            }
+                            for inst in func.layout.block_insts(x) {
+                                for v in func.dfg.inst_values(inst) {
+                                    let r = func.dfg.resolve_aliases(v);
+                                    if def_block(r) == Some(b) && !needed.contains(&r) {
+                                        needed.push(r);
+                                    }
                                 }
                             }
                         }

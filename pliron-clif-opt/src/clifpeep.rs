@@ -432,9 +432,9 @@ pub(crate) fn canon_nonneg_iv_compares(func: &mut Function) -> usize {
     if nn.is_empty() {
         return 0;
     }
-    let mut n = 0;
-    for b in func.layout.blocks().collect::<Vec<_>>() {
-        for i in func.layout.block_insts(b).collect::<Vec<_>>() {
+    let mut edits: Vec<(Inst, IntCC)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
             let InstructionData::IntCompare {
                 opcode: Opcode::Icmp,
                 cond,
@@ -461,11 +461,14 @@ pub(crate) fn canon_nonneg_iv_compares(func: &mut Function) -> usize {
             let um = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
             let k = sext((k as u64) & um, bits);
             if k > 0 && nn.contains(&func.dfg.resolve_aliases(args[0])) {
-                if let InstructionData::IntCompare { cond: ccp, .. } = &mut func.dfg.insts[i] {
-                    *ccp = ucc;
-                }
-                n += 1;
+                edits.push((i, ucc));
             }
+        }
+    }
+    let n = edits.len();
+    for (i, ucc) in edits {
+        if let InstructionData::IntCompare { cond: ccp, .. } = &mut func.dfg.insts[i] {
+            *ccp = ucc;
         }
     }
     n
