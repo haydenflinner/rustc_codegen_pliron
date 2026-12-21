@@ -50,7 +50,7 @@ fn asymmetric_diamond() -> (Vec<Vec<usize>>, Vec<bool>, Vec<bool>, Vec<Vec<bool>
 
 const CHILD: &str = "place_merge_child_hidden";
 
-fn run_child(mode: Option<&str>) -> String {
+fn run_child(mode: Option<&str>, place_opt: Option<&str>) -> String {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.args(["--ignored", "--exact", CHILD, "--nocapture"]);
@@ -60,6 +60,14 @@ fn run_child(mode: Option<&str>) -> String {
         }
         None => {
             cmd.env_remove("PLIRON_PLACE_MERGE");
+        }
+    }
+    match place_opt {
+        Some(o) => {
+            cmd.env("PLIRON_PLACE_OPT", o);
+        }
+        None => {
+            cmd.env_remove("PLIRON_PLACE_OPT");
         }
     }
     let out = cmd.output().expect("spawn child test");
@@ -99,7 +107,7 @@ fn parse_vec(out: &str, key: &str) -> Vec<usize> {
 #[test]
 fn place_merge_defers_multi_exit_and_preserves_hot_diamond() {
     // Baseline (off): strands at least one arm after merge 8.
-    let off = run_child(Some("0"));
+    let off = run_child(Some("0"), Some("0"));
     let ord0 = parse_vec(&off, "MULTI=");
     let pos0 = |b: usize| ord0.iter().position(|&x| x == b).unwrap();
     assert!(
@@ -107,11 +115,12 @@ fn place_merge_defers_multi_exit_and_preserves_hot_diamond() {
         "expected PLIRON_PLACE_MERGE=0 to strand an arm after b8: {ord0:?}"
     );
 
-    // Default (5): all arms precede merge 8, hottest in the contiguous run
-    // immediately before b8 (b6 or b7 at freq 0.25, not b5 at 0.125) gets the
-    // fallthrough slot, and an 89/11 asymmetric diamond still keeps hot b1
+    // Default (5) with `PLIRON_PLACE_OPT=0` to isolate the chain-walk
+    // deferral invariant: all arms precede merge 8, hottest in the contiguous
+    // run immediately before b8 (b6 or b7 at freq 0.25, not b5 at 0.125) gets
+    // the fallthrough slot, and an 89/11 asymmetric diamond still keeps hot b1
     // falling through into merge b3.
-    let on = run_child(None);
+    let on = run_child(None, Some("0"));
     let ord5 = parse_vec(&on, "MULTI=");
     let pos5 = |b: usize| ord5.iter().position(|&x| x == b).unwrap();
     let p_merge = pos5(8);
@@ -133,5 +142,28 @@ fn place_merge_defers_multi_exit_and_preserves_hot_diamond() {
         asym5,
         vec![0, 1, 3, 4, 2],
         "expected 89/11 diamond to keep hot arm b1 falling through to b3: {asym5:?}"
+    );
+
+    // With default `PLIRON_PLACE_OPT` (on since 2026-12-20), local search
+    // moves [b8, b10] directly behind b4 (0.375 > 0.250), strictly reducing
+    // expected taken-transfer mass from 0.750 to 0.625.
+    let opt = run_child(None, None);
+    let ord_opt = parse_vec(&opt, "MULTI=");
+    let pos_opt = |b: usize| ord_opt.iter().position(|&x| x == b).unwrap();
+    assert_eq!(
+        ord_opt[pos_opt(8) - 1],
+        4,
+        "expected PLIRON_PLACE_OPT to give fallthrough into b8 to b4 (0.375): {ord_opt:?}"
+    );
+    assert_eq!(
+        ord_opt[pos_opt(8) + 1],
+        10,
+        "expected PLIRON_PLACE_OPT to keep b10 following b8: {ord_opt:?}"
+    );
+    let asym_opt = parse_vec(&opt, "ASYM=");
+    assert_eq!(
+        asym_opt,
+        vec![0, 1, 3, 4, 2],
+        "expected 89/11 diamond unchanged under PLIRON_PLACE_OPT: {asym_opt:?}"
     );
 }

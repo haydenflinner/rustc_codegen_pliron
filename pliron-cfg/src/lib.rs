@@ -38,6 +38,25 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-20: `PLIRON_PLACE_OPT`: local search on the finished machine-block
+    // placement order (`vendor/cranelift-codegen/src/machinst/placement.rs`,
+    // `MAX_OPT = 320`, up to 3 passes): moves a block's hottest successor
+    // fallthrough run directly behind it whenever expected taken-transfer mass
+    // drops. Repairs all three ins-wall paradox held-out programs (macOS ARM64,
+    // 15 interleaved rounds): `pulldown-cmark` `1.044 -> 1.013x` wall (`-3.0%`),
+    // `1.033 -> 1.011x` cyc; `regex` `1.008 -> 0.986x` wall (`-2.2%`),
+    // `1.008 -> 0.999x` cyc; `rust-compression` `1.044 -> 1.031x` wall
+    // (`-1.2%`), `1.025 -> 1.011x` cyc; `rust-protobuf` `0.908 -> 0.901x` wall.
+    // Flat on `blind-sig`, `blake3-scalar`, `rust-json`. Caveat:
+    // `rust-html-rewriter` shows a small paired cycle regression on 8-copy
+    // `placement.py` (`+0.80%` `[+0.43..+1.77]`, `p=0.0156`; paired ins
+    // `-0.066%`, `p=0.29`; apparent `+1.27M` ins in single-binary A/B was
+    // runtime `RandomState` variance of `4.08M` / `3.77%`). `ctime-v3` 14/14:
+    // zero compile-time penalty on clean 5-crate re-check (`0.997x-1.003x`
+    // low-spread inputs), RSS flat, code size smaller on 5/5 big crates
+    // (`-0.11%..-0.30%`, 14-crate geomean `1.189x -> 1.188x`; wasm untouched).
+    // Off switch: `PLIRON_PLACE_OPT=0`.
+    "PLIRON_PLACE_OPT",
     // 2026-12-20: `PLIRON_MUL_SHL_FOLD` / `PLIRON_SUB_BOUND_FOLD`: fold
     // `(x << k) * C` to `x * (C << k)` (exact mod `2^W`, `arithmetic.isle:733`
     // only handles `k == 1`) and eliminate redundant `v + K` wraparound and

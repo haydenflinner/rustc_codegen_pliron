@@ -5105,6 +5105,16 @@ guard (2026-12-20; `src/machinst/placement.rs`):
 
 ---
 
+`PLIRON_PLACE_OPT` (2026-12-20, flipped default-on; `=0` off;
+`src/machinst/placement.rs`):
+- Changed `std::env::var("PLIRON_PLACE_OPT").as_deref() == Ok("1")` to
+  `!= Ok("0")` (runs local search on finished placement order for functions
+  with `<= MAX_OPT` (320) blocks, up to 3 passes).
+- Removed dead `if !improved { break; }` immediately after `improved = true;`.
+- Details and measurements: `docs/history/2026-12-20-ins-wall-paradox-attribution.md`.
+
+---
+
 `PLIRON_TBZ_SHL1` (2026-12-20, opt-in `=1`, default off;
 `isa/aarch64/lower.isle`, `isa/aarch64/lower/isle.rs`):
 - Lowers `brif ((x & (1 << b)) ==/!= 0)` on `i32`/`i64` (when the `band` has a

@@ -1115,7 +1115,8 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
             i += 1;
         }
     }
-    // `PLIRON_PLACE_OPT=1` (opt-in): local search on the finished order.
+    // `PLIRON_PLACE_OPT` (default on since 2026-12-20; `=0` disables): local
+    // search on the finished order.
     // The chain walk commits greedily; a block whose likeliest successor
     // ended up elsewhere pays a taken transfer on its hottest edge. For
     // each such block, try moving the successor's fallthrough run (the
@@ -1125,7 +1126,7 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
     // for functions up to `MAX_OPT` placed blocks; up to 3 passes.
     static OPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     const MAX_OPT: usize = 320;
-    if *OPT.get_or_init(|| std::env::var("PLIRON_PLACE_OPT").as_deref() == Ok("1")) && order.len() <= MAX_OPT {
+    if *OPT.get_or_init(|| std::env::var("PLIRON_PLACE_OPT").as_deref() != Ok("0")) && order.len() <= MAX_OPT {
         let hottest = |b: usize| -> Option<usize> {
             let mut best: Option<(f64, usize)> = None;
             for (k, &t) in succs[b].iter().enumerate() {
@@ -1209,9 +1210,6 @@ pub fn place(entry: usize, succs: &[Vec<usize>], cold: &[bool], empty: &[bool], 
                     improved = true;
                     // `b` may have moved: rescan from the start of the order.
                     i = 0;
-                    if !improved {
-                        break;
-                    }
                 }
             }
             if !improved {
