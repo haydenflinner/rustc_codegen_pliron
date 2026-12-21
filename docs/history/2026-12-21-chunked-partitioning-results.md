@@ -20,7 +20,9 @@ All `dsa` measurements used read-only `/root/dsa-pliron-bench`, `nice -n 10`,
 | `literate-eval-gen` | `chunk` (`allroots=false`) | `2,497.4 MB` | `−1,403.8 MB` (`−36.0%`) | `1.153×` | `−80.9%` | `407.1s` | `83,967,149` | — |
 | `literate-eval-gen` | `chunk+pi` (`allroots=false`) | `2,404.1 MB` | `−1,497.1 MB` (`−38.4%`) | `1.110×` | `−86.3%` | `383.7s` | `83,965,677` | — |
 | `literate-eval-gen` | `chunk-all` (`b86f0b1e`, warm) | `2,282.3 MB` | `−1,618.9 MB` (`−41.5%`) | `1.053×` | `−93.3%` | `131.4s` | `82,952,665` | — |
-| `literate-eval-gen` | `chunk-all+pi` (`b86f0b1e`, warm) | **`2,250.4 MB`** | **`−1,650.8 MB` (`−42.3%`)** | **`1.039×`** | **`−95.2%`** | `134.4s` | `82,965,725` | — |
+| `literate-eval-gen` | `chunk-all+pi` (`b86f0b1e`, warm) | `2,250.4 MB` | `−1,650.8 MB` (`−42.3%`) | `1.039×` | `−95.2%` | `134.4s` | `82,965,725` | — |
+| `literate-eval-gen` | **`tight` (`cc=80`, warm)** | **`2,103.2 MB`** | **`−1,798.0 MB` (`−46.1%`)** | **`0.971×`** | **`−103.7%`** | `125.1s` | `83,011,677` | — |
+| `literate-eval-gen` | **`tight` (`cc=0`, warm)** | **`1,988.5 MB`** | **`−1,912.7 MB` (`−49.0%`)** | **`0.918×`** | **`−110.3%`** | **`78.6s`** | `82,302,953` | — |
 | `literate-seal` | `stock` (`cgu-1`) | `435.4 MB` | — | `1.000×` | — | — | — | — |
 | `literate-seal` | `base` (`edfb8a9b`) | `967.8 MB` | — | `2.223×` | `0.0%` | — | `4,388,139` | `81/81` |
 | `literate-seal` | `+postinline` (`edfb8a9b`) | `878.6 MB` | `−89.2 MB` (`−9.2%`) | `2.018×` | `−16.8%` | — | `4,388,139` | — |
@@ -28,13 +30,17 @@ All `dsa` measurements used read-only `/root/dsa-pliron-bench`, `nice -n 10`,
 | `literate-seal` | `chunk+pi` (`allroots=false`) | `670.1 MB` | `−297.7 MB` (`−30.8%`) | `1.539×` | `−55.9%` | — | `4,674,907` | — |
 | `literate-seal` | `chunk-all` (`b86f0b1e`) | `707.7 MB` | `−260.1 MB` (`−26.9%`) | `1.625×` | `−48.9%` | `28.4s` | `4,584,443` | `81/81` |
 | `literate-seal` | `chunk-all+pi` (`b86f0b1e`) | `682.6 MB` | `−285.2 MB` (`−29.5%`) | `1.568×` | `−53.6%` | `26.9s` | `4,584,507` | — |
-| `literate-seal` | `chunk-all` `cc=0` (`b86f0b1e`) | **`662.1 MB`** | **`−305.7 MB` (`−31.6%`)** | **`1.521×`** | **`−57.4%`** | `30.2s` | **`4,325,983`** | — |
+| `literate-seal` | `chunk-all` `cc=0` (`b86f0b1e`) | `662.1 MB` | `−305.7 MB` (`−31.6%`) | `1.521×` | `−57.4%` | `30.2s` | `4,325,983` | — |
+| `literate-seal` | **`tight` (`cc=80`)** | **`615.1 MB`** | **`−352.7 MB` (`−36.4%`)** | **`1.413×`** | **`−66.2%`** | `34.9s` | `4,577,895` | `81/81` |
+| `literate-seal` | **`tight` (`cc=0`)** | **`514.3 MB`** | **`−453.5 MB` (`−46.9%`)** | **`1.181×`** | **`−85.2%`** | **`16.5s`** | **`4,324,867`** | `81/81` |
 | `literate-mls` | `stock` (`cgu-1`) | `362.3 MB` | — | `1.000×` | — | — | — | — |
 | `literate-mls` | `base` (`edfb8a9b`) | `778.2 MB` | — | `2.148×` | `0.0%` | — | `3,649,688` | `5/5` |
 | `literate-mls` | `+postinline` (`edfb8a9b`) | `700.8 MB` | `−77.4 MB` (`−9.9%`) | `1.934×` | `−18.6%` | — | `3,649,688` | — |
 | `literate-mls` | `chunk` (`allroots=false`) | `923.8 MB` | `+145.6 MB` (`+18.7%`) | `2.550×` | — | — | — | `5/5` |
 | `literate-mls` | `chunk-all` (`b86f0b1e`) | `546.4 MB` | `−231.8 MB` (`−29.8%`) | `1.508×` | `−55.7%` | `21.1s` | `3,772,380` | `5/5` |
-| `literate-mls` | `chunk-all+pi` (`b86f0b1e`, warm) | **`522.6 MB`** | **`−255.6 MB` (`−32.8%`)** | **`1.442×`** | **`−61.5%`** | `23.0s` | `3,772,380` | — |
+| `literate-mls` | `chunk-all+pi` (`b86f0b1e`, warm) | `522.6 MB` | `−255.6 MB` (`−32.8%`) | `1.442×` | `−61.5%` | `23.0s` | `3,772,380` | — |
+| `literate-mls` | **`tight` (`cc=80`, warm)** | **`503.4 MB`** | **`−274.8 MB` (`−35.3%`)** | **`1.389×`** | **`−66.1%`** | `20.6s` | `3,851,284` | `5/5` |
+| `literate-mls` | **`tight` (`cc=0`, warm)** | **`438.9 MB`** | **`−339.3 MB` (`−43.6%`)** | **`1.211×`** | **`−81.6%`** | **`12.5s`** | `3,671,436` | `5/5` |
 
 *(Default-allocator RSS with `chunk-all` `d0=0`: `literate-eval-gen` `2,392.1 MB`
 (`452.5s`, cold deps), `literate-seal` `789.1 MB` vs `1,105.8 MB` base
@@ -68,6 +74,12 @@ were dep-crate peaks (`2,250.4 MB` and `522.6 MB` warm).
   - Keys: `f85132165dea0955` (`chunk-all`), `494ebf8afbc94677` (`chunk-all+pi`),
     `96f6b0b58399a204` (`cc=0`), `4235eb36bc81ab3f` (`cc=20`),
     `36f93b7388b600e9` (`cc=40`).
+- **Tight `chunk_plan` balance + `PLIRON_IRCOMPACT_POSTINLINE` default-on (`16e92396` + `fae889dc`):**
+  - `/root/pliron-fft-x64/target/release/librustc_codegen_pliron.so`
+  - Built: `2026-12-21 09:57:47 UTC` (`74,552,848` bytes)
+  - SHA256: `0031c1ca769ea72d422c0ef091e9da628c4b0c67a89b7504237990321aa1a0a1`
+  - Keys: `3cc9c35e50cdb482` (`tight` default `cc=80`), `7a72b133b611d455` (`tight cc=0`).
+  - Verified locally with `harness/gate.py` `160/160` (`802.3s` on `451931d0`, rebased cleanly to `fae889dc` and pushed to `origin/main`).
 
 ## 3. Plan Balance & `cutcopy` Findings (`b86f0b1e`)
 
@@ -104,13 +116,36 @@ skips the cut-edge copy phase (eliminating all `+3.4%..+4.5%` `.text` growth
 and dropping `seal` RSS from `707.7 MB` to `662.1 MB`; `mls` `cc=0/20/40` all
 reported `612.1–612.3 MB` because a cold workspace dep peaked at `612 MB`).
 
-## 4. Next Steps
+## 4. Tight Balance Verification (`16e92396` + `fae889dc`, `task-11064`)
 
-1. Tighten `cap` / `tiny_cap` / `single_cap` / `assign_cap` when
-   `chunk_all_roots` is true in `src/repart.rs` (leaving non-chunk
-   `PLIRON_REPART=affinity` byte-for-byte unchanged) and add an `llvm-nm`
-   symbol-localization assertion to `t_chunk`.
-2. Flip `PLIRON_IRCOMPACT_POSTINLINE` to `DEFAULT_ON` in a separate commit
-   after `harness/gate.py` passes.
-3. Re-measure `literate-eval-gen`, `literate-seal`, and `literate-mls` with
-   tight chunk balance (and `cc=0` vs default `cc=80`).
+Setting `cap=1.05×`, `tiny_cap=1.10×`, `single_cap=1.20×`, and
+`assign_cap=cap` when `chunk_all_roots` is true (leaving non-chunk
+`PLIRON_REPART=affinity` untouched) eliminated every empty tail chunk:
+
+- **`literate-seal`** (`k=5`, `moved=6,807/8,200`, `localize=594` / `770` at `cc=0`):
+  - `cc=80`: `94.7k / 103.8k / 83.0k / 97.0k / 67.6k` ops (peak `−22.0%` vs `133.1k`).
+  - `cc=0`: `89.2k / 93.0k / 74.6k / 86.9k / 63.5k` ops.
+- **`literate-mls`** (`k=5`, `moved=7,246/9,245`, `localize=700` / `1,008` at `cc=0`):
+  - `cc=80`: `105.5k / 143.9k / 109.3k / 89.0k / 84.4k` ops (`chunk4` `65 → 84.4k`).
+  - `cc=0`: `95.4k / 115.7k / 95.1k / 83.4k / 79.1k` ops.
+- **`literate-eval-gen`** (`k=16`, `moved=53,046/56,960`, `localize=5,451` / `6,132` at `cc=0`):
+  - `cc=80`: peak `299.4k` ops (down from `386.0k`, `−22.4%`), `chunk14=99.0k`, `chunk15=60.3k`.
+  - `cc=0`: peak `264.9k` ops (`−31.4%`), `chunk14=89.7k`, `chunk15=55.1k`.
+- **`literate-page`** (workspace dep compiled during `eval-gen`) auto-chunked to `k=3` (`moved=3,685/5,502`, `localize=329` / `399`).
+
+The identical `2,374.0–2,374.9 MB` RSS printed on all three cold `eval-gen`
+runs (`task-10977`, `tight-cold`, `tight-cc0-c`) is a workspace dependency
+peak captured by `RUSAGE_CHILDREN.ru_maxrss`; warm runs (`2,103.2 MB` at
+`cc=80`, `1,988.5 MB` at `cc=0`) isolate `literate-eval-gen` itself and both
+beat stock `rustc+LLVM` (`2,166.7 MB`).
+
+## 5. Status & Follow-Ups
+
+- **Landed on `origin/main`:** `8be000b3` (`remove_constant_phis.rs:299` fix),
+  `edfb8a9b` (`PLIRON_CHUNK` default-off + `PLIRON_IRCOMPACT_POSTINLINE`),
+  `b86f0b1e` (`chunk_all_roots` + `llvm-objcopy --localize-symbols`),
+  `16e92396` (tight `chunk_plan` balance + `t_chunk` `llvm-nm` assertion),
+  `fae889dc` (`PLIRON_IRCOMPACT_POSTINLINE` default-on).
+- **Still default-off:** `PLIRON_CHUNK` (pending coordinator approval and
+  wider verification on `syn cgu-1` / runtime trade-off between `cc=80` and
+  `cc=0`).
