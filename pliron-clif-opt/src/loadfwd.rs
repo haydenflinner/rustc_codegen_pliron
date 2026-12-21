@@ -21,6 +21,23 @@ use std::collections::VecDeque;
 const MAX_ENTRIES: usize = 512;
 const MAX_ITERS: usize = 32;
 
+/// Source of one lane when synthesizing a 128-bit vector load from
+/// contiguous scalar or sub-vector entries in `av`.
+enum VecLaneSrc {
+    Scalar(Value),
+    SubLane(Value, u8),
+}
+
+/// Plan for synthesizing a 128-bit little-endian vector load from `av`.
+enum VecBuildPlan {
+    Lanes(Vec<VecLaneSrc>),
+    Pair64 {
+        lo: Value,
+        hi: Value,
+        half_ty: Type,
+    },
+}
+
 /// A forwarded load's replacement: an available value, or a select of the
 /// two arms' forwarded values for `load (select c, pa, pb)` — niche
 /// dispatch materialises field addresses this way (RangeInclusive's
@@ -46,6 +63,19 @@ enum Fwd {
     /// already in `av` (e.g. four `store.i8`s into a stack temp feeding a
     /// `load.i32`, eliminating x86 store-to-load forwarding stalls).
     Join(Vec<(Value, u8)>),
+    /// Scalar lane extracted from an available 128-bit little-endian vector
+    /// store (`PLIRON_VEC_LOADFWD=1`), extended to the load's result type if
+    /// needed (`uloadN`/`sloadN`).
+    VecExtract {
+        v: Value,
+        lane: u8,
+        mty: Type,
+        signed: bool,
+    },
+    /// 128-bit little-endian vector synthesized from contiguous scalar or
+    /// sub-vector stores already in `av` (`PLIRON_VEC_LOADFWD=1`), avoiding
+    /// stack-slot assembly round-trips.
+    VecBuild(VecBuildPlan),
     /// Re-read `rty`-typed `op` bytes from `(addr, offset)` — the
     /// covering store's value is itself a `load` and the source bytes
     /// are still available, so the stack round-trip is bypassed (LLVM
@@ -209,6 +239,147 @@ fn join_src(func: &Function, av: &Avail, i: Inst, r: Root, off: i64, ty: Type) -
         }
         if ok {
             return Some(parts);
+        }
+    }
+    None
+}
+
+fn vec_canon_type(mty: Type) -> Option<Type> {
+    match mty {
+        types::I8 => Some(types::I8X16),
+        types::I16 => Some(types::I16X8),
+        types::I32 => Some(types::I32X4),
+        types::I64 => Some(types::I64X2),
+        types::F32 => Some(types::F32X4),
+        types::F64 => Some(types::F64X2),
+        _ => None,
+    }
+}
+
+fn has_big_endian_store(func: &Function) -> bool {
+    func.layout.blocks().any(|b| {
+        func.layout.block_insts(b).any(|i| {
+            matches!(
+                func.dfg.insts[i],
+                InstructionData::Store { flags, .. }
+                    if func.dfg.mem_flags[flags].explicit_endianness()
+                        == Some(cranelift_codegen::ir::Endianness::Big)
+            )
+        })
+    })
+}
+
+/// Forward a little-endian scalar load (`load`/`uloadN`/`sloadN`) from an
+/// aligned lane of an available 128-bit vector store.
+fn vec_extract_src(
+    func: &Function,
+    av: &Avail,
+    i: Inst,
+    r: Root,
+    off: i64,
+    mty: Type,
+    signed: bool,
+) -> Option<Fwd> {
+    if let InstructionData::Load { flags, .. } = func.dfg.insts[i]
+        && func.dfg.mem_flags[flags].explicit_endianness()
+            == Some(cranelift_codegen::ir::Endianness::Big)
+    {
+        return None;
+    }
+    vec_canon_type(mty)?;
+    let bytes = i64::from(mty.bytes());
+    let end = off.checked_add(bytes)?;
+    av.iter().find_map(|(&(r2, o2, vty), &v)| {
+        if r2 != r
+            || !vty.is_vector()
+            || vty.bytes() != 16
+            || func.dfg.value_type(v) != vty
+            || o2 > off
+        {
+            return None;
+        }
+        let cov_end = o2.checked_add(16)?;
+        let delta = off - o2;
+        if end > cov_end || delta % bytes != 0 {
+            return None;
+        }
+        let lane = u8::try_from(delta / bytes).ok()?;
+        Some(Fwd::VecExtract { v, lane, mty, signed })
+    })
+}
+
+/// Synthesize a 128-bit little-endian vector load from contiguous scalar or
+/// sub-vector entries in `av` (e.g. `f32x4(a, b, c, d)` or `i64x2` lowered
+/// through a 16-byte stack slot).
+fn vec_build_src(
+    func: &Function,
+    av: &Avail,
+    i: Inst,
+    r: Root,
+    off: i64,
+    ty: Type,
+) -> Option<Fwd> {
+    if !ty.is_vector() || ty.bytes() != 16 {
+        return None;
+    }
+    if let InstructionData::Load { flags, .. } = func.dfg.insts[i]
+        && func.dfg.mem_flags[flags].explicit_endianness()
+            == Some(cranelift_codegen::ir::Endianness::Big)
+    {
+        return None;
+    }
+    let lty = ty.lane_type();
+    let eb = i64::from(lty.bytes());
+    let n = usize::try_from(ty.lane_count()).ok()?;
+    let mut lanes = Vec::with_capacity(n);
+    let mut all_lanes = true;
+    for k in 0..n {
+        let Some(loff) = off.checked_add((k as i64) * eb) else {
+            all_lanes = false;
+            break;
+        };
+        if let Some(&v) = av.get(&(r, loff, lty))
+            && func.dfg.value_type(v) == lty
+        {
+            lanes.push(VecLaneSrc::Scalar(v));
+            continue;
+        }
+        let sub = av.iter().find_map(|(&(r2, o2, svty), &v)| {
+            if r2 != r
+                || !svty.is_vector()
+                || svty.bytes() >= 16
+                || svty.lane_type() != lty
+                || func.dfg.value_type(v) != svty
+                || o2 > loff
+            {
+                return None;
+            }
+            let lend = loff.checked_add(eb)?;
+            let send = o2.checked_add(i64::from(svty.bytes()))?;
+            let delta = loff - o2;
+            if lend > send || delta % eb != 0 {
+                return None;
+            }
+            Some(VecLaneSrc::SubLane(v, u8::try_from(delta / eb).ok()?))
+        });
+        match sub {
+            Some(src) => lanes.push(src),
+            None => {
+                all_lanes = false;
+                break;
+            }
+        }
+    }
+    if all_lanes && lanes.len() == n {
+        return Some(Fwd::VecBuild(VecBuildPlan::Lanes(lanes)));
+    }
+    let hi_off = off.checked_add(8)?;
+    for half_ty in [types::I64, types::F64] {
+        if let (Some(&lo), Some(&hi)) = (av.get(&(r, off, half_ty)), av.get(&(r, hi_off, half_ty)))
+            && func.dfg.value_type(lo) == half_ty
+            && func.dfg.value_type(hi) == half_ty
+        {
+            return Some(Fwd::VecBuild(VecBuildPlan::Pair64 { lo, hi, half_ty }));
         }
     }
     None
@@ -2402,6 +2573,7 @@ fn transfer(
     nm: &NrMemo,
     sc: Option<&ScopedNa>,
     sp: Option<&crate::slotprov::SlotProv>,
+    vec_fwd: bool,
 ) {
     let sp_ctx = sp.map(|sp| (func, sp));
     let mut rw = rw;
@@ -2581,6 +2753,21 @@ fn transfer(
                     // re-read cannot answer.
                     rw.push((i, Fwd::Narrow { v, shift, mty: ty, signed: false }));
                     av.insert(loc, res);
+                } else if vec_fwd
+                    && ty.is_vector()
+                    && ty.bytes() == 16
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some(f) = vec_build_src(func, av, i, r, off, ty)
+                {
+                    rw.push((i, f));
+                    av.insert(loc, res);
+                } else if vec_fwd
+                    && !ty.is_vector()
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some(f) = vec_extract_src(func, av, i, r, off, ty, false)
+                {
+                    rw.push((i, f));
+                    av.insert(loc, res);
                 } else if *NARROW
                     && ty.is_int()
                     && !ty.is_vector()
@@ -2623,6 +2810,10 @@ fn transfer(
                     rw.as_deref_mut().unwrap().push((i, Fwd::Const { bits, mty, signed }));
                 } else if let Some((v, shift)) = hit {
                     rw.as_deref_mut().unwrap().push((i, Fwd::Narrow { v, shift, mty, signed }));
+                } else if vec_fwd
+                    && let Some(f) = vec_extract_src(func, av, i, r, off, mty, signed)
+                {
+                    rw.as_deref_mut().unwrap().push((i, f));
                 } else if *SRCCOPY
                     && let Some((addr, offset, flags)) = {
                         let (_, (r2, o2)) = kpair(func, ps, na, nm, arg);
@@ -3216,6 +3407,7 @@ pub fn run_deref(
     let sc = pliron_cfg::asite!("lf::scna", || {
         ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
     });
+    let vec_fwd = pliron_cfg::env_is("PLIRON_VEC_LOADFWD", "1") && !has_big_endian_store(func);
     while let Some(b) = work.pop_front() {
         inq.remove(&b);
         let Some(mut av) = input(&out, b) else {
@@ -3247,6 +3439,7 @@ pub fn run_deref(
             &nm,
             sc.as_ref(),
             slotprov.as_ref(),
+            vec_fwd,
         );
         if out.get(&b) != Some(&av) {
             out.insert(b, av);
@@ -3309,6 +3502,7 @@ pub fn run_deref(
                 &nm,
                 sc.as_ref(),
                 slotprov.as_ref(),
+                vec_fwd,
             );
         }
     }
@@ -3369,6 +3563,70 @@ pub fn run_deref(
                     acc = pos.ins().bor(acc, shifted);
                 }
                 acc
+            }
+            Fwd::VecExtract { v, lane, mty, signed } => {
+                let rty = func.dfg.value_type(r);
+                let vty = func.dfg.value_type(v);
+                let mut pos = cranelift_codegen::cursor::FuncCursor::new(func).at_inst(i);
+                use cranelift_codegen::cursor::Cursor;
+                let vec = if vty.lane_type() == mty {
+                    v
+                } else {
+                    let canon = vec_canon_type(mty).unwrap();
+                    let mf = cranelift_codegen::ir::MemFlagsData::new()
+                        .with_endianness(cranelift_codegen::ir::Endianness::Little);
+                    pos.ins().bitcast(canon, mf, v)
+                };
+                let mut x = pos.ins().extractlane(vec, lane);
+                if rty != mty {
+                    x = if signed {
+                        pos.ins().sextend(rty, x)
+                    } else {
+                        pos.ins().uextend(rty, x)
+                    };
+                }
+                x
+            }
+            Fwd::VecBuild(plan) => {
+                let rty = func.dfg.value_type(r);
+                let mut pos = cranelift_codegen::cursor::FuncCursor::new(func).at_inst(i);
+                use cranelift_codegen::cursor::Cursor;
+                match plan {
+                    VecBuildPlan::Lanes(lanes) => {
+                        let vals: Vec<Value> = lanes
+                            .into_iter()
+                            .map(|src| match src {
+                                VecLaneSrc::Scalar(v) => v,
+                                VecLaneSrc::SubLane(sv, l) => pos.ins().extractlane(sv, l),
+                            })
+                            .collect();
+                        let l0 = vals[0];
+                        let mut acc = pos.ins().splat(rty, l0);
+                        for (k, &lv) in vals.iter().enumerate().skip(1) {
+                            if lv != l0 {
+                                acc = pos.ins().insertlane(acc, lv, k as u8);
+                            }
+                        }
+                        acc
+                    }
+                    VecBuildPlan::Pair64 { lo, hi, half_ty } => {
+                        let pvty = if half_ty == types::F64 {
+                            types::F64X2
+                        } else {
+                            types::I64X2
+                        };
+                        let mut acc = pos.ins().splat(pvty, lo);
+                        if hi != lo {
+                            acc = pos.ins().insertlane(acc, hi, 1);
+                        }
+                        if rty != pvty {
+                            let mf = cranelift_codegen::ir::MemFlagsData::new()
+                                .with_endianness(cranelift_codegen::ir::Endianness::Little);
+                            acc = pos.ins().bitcast(rty, mf, acc);
+                        }
+                        acc
+                    }
+                }
             }
             Fwd::Const { bits, mty, signed } => {
                 let rty = func.dfg.value_type(r);
@@ -4273,6 +4531,7 @@ fn pre(
             &nm,
             None,
             None,
+            false,
         );
         let ks: FxHashSet<Loc> = av.into_keys().collect();
         if out.get(&b) != Some(&ks) {
@@ -4344,6 +4603,7 @@ fn pre(
             &nm,
             None,
             None,
+            false,
         );
         av.get(&loc).copied()
     };
@@ -4374,6 +4634,7 @@ fn pre(
             &nm,
             None,
             None,
+            false,
         );
         av.get(&loc) == Some(&Value::reserved_value())
     };
