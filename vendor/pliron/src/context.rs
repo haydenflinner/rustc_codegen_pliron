@@ -225,22 +225,6 @@ impl Context {
     pub fn compact_ir_pools(&mut self) -> [usize; 5] {
         use crate::operation::OpSpan;
 
-        fn overlapped(spans: &[(u32, u32)]) -> bool {
-            let mut end = 0u32;
-            for &(off, len) in spans {
-                // Empty spans carry no entries; their stale offset only has
-                // to be made valid, so they neither overlap nor extend `end`.
-                if len == 0 {
-                    continue;
-                }
-                if off < end {
-                    return true;
-                }
-                end = off.saturating_add(len);
-            }
-            false
-        }
-
         fn compact_cap(total: usize) -> usize {
             if total == 0 {
                 0
@@ -252,31 +236,64 @@ impl Context {
             }
         }
 
-        macro_rules! compact_op_pool {
-            ($pool:ident, $field:ident) => {{
-                let mut owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
-                for (idx, cell) in self.operations.iter() {
-                    let span = cell.borrow().$field;
-                    owners.push((span.off, span.len, Ptr::<Operation> {
-                        idx,
-                        _dummy: PhantomData,
-                    }));
+        // Single scan over `operations` collecting only non-empty spans;
+        // empty spans own no entries so they are immediately reset to off=0.
+        let mut res_owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
+        let mut opd_owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
+        let mut suc_owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
+        let mut reg_owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
+        let mut att_owners: Vec<(u32, u32, Ptr<Operation>)> = Vec::new();
+        for (idx, cell) in self.operations.iter() {
+            let mut op = cell.borrow_mut();
+            let ptr = Ptr::<Operation> {
+                idx,
+                _dummy: PhantomData,
+            };
+            macro_rules! push_or_zero {
+                ($owners:ident, $field:ident) => {
+                    let span = op.$field;
+                    if span.len == 0 {
+                        op.$field.off = 0;
+                    } else {
+                        $owners.push((span.off, span.len, ptr));
+                    }
+                };
+            }
+            push_or_zero!(res_owners, results);
+            push_or_zero!(opd_owners, operands);
+            push_or_zero!(suc_owners, successors);
+            push_or_zero!(reg_owners, regions);
+            push_or_zero!(att_owners, attrs);
+        }
+
+        macro_rules! compact_pool {
+            ($pool:ident, $owners:ident, $field:ident) => {{
+                let mut owners = $owners;
+                owners.sort_unstable_by_key(|&(off, _, _)| off);
+                let mut end = 0u32;
+                let mut overlapped = false;
+                let mut in_order = true;
+                for &(off, len, _) in &owners {
+                    if off < end {
+                        overlapped = true;
+                        break;
+                    }
+                    if off != end {
+                        in_order = false;
+                    }
+                    end = off.saturating_add(len);
                 }
-                owners.sort_by_key(|&(off, _, _)| off);
-                let span_keys: Vec<(u32, u32)> = owners.iter().map(|&(off, len, _)| (off, len)).collect();
-                if overlapped(&span_keys) {
+                let before = self.$pool.borrow().len();
+                if overlapped || (in_order && end as usize == before) {
                     0
                 } else {
-                    let before = self.$pool.borrow().len();
                     let old = core::mem::take(self.$pool.get_mut());
                     let total: usize = owners.iter().map(|&(_, len, _)| len as usize).sum();
                     let mut new = Vec::with_capacity(compact_cap(total));
                     let mut it = old.into_iter();
                     let mut pos = 0u32;
                     for (off, len, ptr) in owners {
-                        // Empty spans have no entries to preserve; give them
-                        // any in-bounds offset without disturbing the scan.
-                        if len != 0 && off > pos {
+                        if off > pos {
                             for _ in pos..off {
                                 let _ = it.next();
                             }
@@ -301,56 +318,30 @@ impl Context {
             }};
         }
 
-        let results = compact_op_pool!(op_result_pool, results);
-        let operands = compact_op_pool!(op_operand_pool, operands);
-        let successors = compact_op_pool!(op_successor_pool, successors);
-        let regions = compact_op_pool!(op_region_pool, regions);
-        let _attrs = compact_op_pool!(op_attr_pool, attrs);
+        let results = compact_pool!(op_result_pool, res_owners, results);
+        let operands = compact_pool!(op_operand_pool, opd_owners, operands);
+        let successors = compact_pool!(op_successor_pool, suc_owners, successors);
+        let regions = compact_pool!(op_region_pool, reg_owners, regions);
+        let _attrs = compact_pool!(op_attr_pool, att_owners, attrs);
 
-        let mut owners: Vec<(u32, u32, Ptr<BasicBlock>)> = Vec::new();
+        let mut blk_owners: Vec<(u32, u32, Ptr<BasicBlock>)> = Vec::new();
         for (idx, cell) in self.basic_blocks.iter() {
-            let span = cell.borrow().args;
-            owners.push((span.off, span.len, Ptr::<BasicBlock> {
-                idx,
-                _dummy: PhantomData,
-            }));
-        }
-        owners.sort_by_key(|&(off, _, _)| off);
-        let span_keys: Vec<(u32, u32)> = owners.iter().map(|&(off, len, _)| (off, len)).collect();
-        let block_args = if overlapped(&span_keys) {
-            0
-        } else {
-            let before = self.block_arg_pool.borrow().len();
-            let old = core::mem::take(self.block_arg_pool.get_mut());
-            let total: usize = owners.iter().map(|&(_, len, _)| len as usize).sum();
-            let mut new = Vec::with_capacity(compact_cap(total));
-            let mut it = old.into_iter();
-            let mut pos = 0u32;
-            for (off, len, ptr) in owners {
-                // Empty spans have no entries to preserve; give them
-                // any in-bounds offset without disturbing the scan.
-                if len != 0 && off > pos {
-                    for _ in pos..off {
-                        let _ = it.next();
-                    }
-                    pos = off;
-                }
-                let new_off = new.len() as u32;
-                for _ in 0..len {
-                    new.push(it.next().unwrap_or_else(|| {
-                        panic!(
-                            "IR pool span outside its pool: off={off} len={len} pos={pos} live={} before={before}",
-                            new.len()
-                        )
-                    }));
-                    pos += 1;
-                }
-                ptr.deref_mut(self).args = OpSpan { off: new_off, len };
+            let mut blk = cell.borrow_mut();
+            let span = blk.args;
+            if span.len == 0 {
+                blk.args.off = 0;
+            } else {
+                blk_owners.push((
+                    span.off,
+                    span.len,
+                    Ptr::<BasicBlock> {
+                        idx,
+                        _dummy: PhantomData,
+                    },
+                ));
             }
-            let dropped = before - new.len();
-            *self.block_arg_pool.get_mut() = new;
-            dropped
-        };
+        }
+        let block_args = compact_pool!(block_arg_pool, blk_owners, args);
 
         [results, operands, successors, block_args, regions]
     }

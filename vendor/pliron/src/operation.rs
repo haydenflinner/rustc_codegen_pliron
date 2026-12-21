@@ -717,14 +717,18 @@ impl Operation {
     /// current operand use and writes fresh operand nodes into a new
     /// pool span. Existing `Use`s are invalidated (documented
     /// behaviour of operand mutation).
-    fn rewrite_operands(ptr: Ptr<Self>, ctx: &Context, defs: Vec<Value>) {
+    fn rewrite_operands(ptr: Ptr<Self>, ctx: &Context, defs: impl AsRef<[Value]>) {
+        let defs = defs.as_ref();
+        if defs.is_empty() && ptr.deref(ctx).operands.len == 0 {
+            return;
+        }
         Self::drop_operand_uses(ptr, ctx);
         let span = {
             let mut pool = ctx.op_operand_pool.borrow_mut();
             let mut links = ctx.use_links.borrow_mut();
             pool.reserve(defs.len());
             let off = pool.len() as u32;
-            for def in defs.into_iter() {
+            for &def in defs {
                 pool.push(Operand::new(ctx, def, ptr, &mut links));
             }
             OpSpan {
@@ -989,7 +993,7 @@ impl Operation {
     /// one at a time via [`Operation::push_operand`] pays a span realloc plus
     /// a full use-node rebuild per element; bulk construction (op cloning)
     /// does a single drop + span append.
-    pub fn set_operands(this: Ptr<Operation>, ctx: &Context, defs: Vec<Value>) {
+    pub fn set_operands(this: Ptr<Operation>, ctx: &Context, defs: impl AsRef<[Value]>) {
         Self::rewrite_operands(this, ctx, defs);
     }
 

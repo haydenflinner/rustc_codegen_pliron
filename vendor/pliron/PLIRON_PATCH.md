@@ -46,7 +46,11 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   `iter_unordered` and `values_unordered` expose dense storage order for
   unordered collectors.
 - **Cloning** (`src/irbuild/cloning.rs`): value and block maps use dense
-  ordinal tables up to a span limit, hash maps beyond it.
+  ordinal tables up to a span limit, hash maps beyond it. `clone_blocks_into`
+  reuses scratch `result_types`/`successors`/`operands`/`block_ops` buffers,
+  stores `(src_op, new_op)` flat (skipping per-block `Vec`s and phase-3
+  `lookup_op`), and copies raw `op_attr_pool` spans via `extend_from_within`
+  instead of cloning `AttributeDict`s.
 - **Interface casts** (`src/utils/trait_cast.rs`): the registered
   `(from, to)` pairs can be enumerated, so interface `TypeId`s are
   precomputed once.
@@ -78,7 +82,9 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   entries' order or contents, with `+(total / 64).max(64)` headroom so
   post-compaction tail passes do not immediately double every pool.
   Empty spans can carry stale nonzero offsets;
-  they receive any valid compacted offset because they own no entries.
+  they receive `off = 0` immediately in a single arena pass, skipping sorting
+  and rebuilding entirely when all non-empty spans are already packed in order
+  (`sort_unstable_by_key`, no separate `span_keys` allocation).
   The embedder invokes it under `PLIRON_IRCOMPACT=1`.
 - **Cross-context replication visibility** (`src/operation.rs`,
   `src/attribute.rs`, `src/basic_block.rs`): `Operation::concrete_op_info`

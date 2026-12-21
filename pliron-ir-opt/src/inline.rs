@@ -5258,10 +5258,27 @@ fn ptr_base(
     mem: &mut FxHashSet<Ptr<Operation>>,
 ) -> Option<(Value, Option<usize>, Option<i64>)> {
     let mut off = Some(0i64);
-    let mut seen = FxHashSet::default();
+    let mut seen_small: smallvec::SmallVec<[Value; 8]> = smallvec::SmallVec::new();
+    let mut seen_big: Option<FxHashSet<Value>> = None;
+    let gep_tid = <GetElementPtrOp as Op>::get_concrete_op_info().1;
+    let bc_tid = <BitcastOp as Op>::get_concrete_op_info().1;
+    let frz_tid = <FreezeOp as Op>::get_concrete_op_info().1;
+    let asc_tid = <AddrSpaceCastOp as Op>::get_concrete_op_info().1;
+    let ev_tid = <ExtractValueOp as Op>::get_concrete_op_info().1;
+    let load_tid = <LoadOp as Op>::get_concrete_op_info().1;
     loop {
-        if !seen.insert(v) {
+        if let Some(ref mut big) = seen_big {
+            if !big.insert(v) {
+                return None;
+            }
+        } else if seen_small.contains(&v) {
             return None;
+        } else if seen_small.len() < 8 {
+            seen_small.push(v);
+        } else {
+            let mut big: FxHashSet<Value> = seen_small.iter().copied().collect();
+            big.insert(v);
+            seen_big = Some(big);
         }
         if let Some(b) = v.defining_block()
             // A recorded arg is already the best base — `frozen_args`
@@ -5277,25 +5294,21 @@ fn ptr_base(
         let Some(op) = v.defining_op() else {
             return Some((v, None, off));
         };
-        if Operation::is_op::<GetElementPtrOp>(op, ctx) {
+        let tid = Operation::op_type_id(op, ctx);
+        if tid == gep_tid {
             // A dynamic index poisons the offset but not the base — region
             // inheritance only needs which frozen arg it lands in.
             off = off
                 .and_then(|o| crate::sroa::gep_offset(ctx, st, op).and_then(|d| o.checked_add(d)));
             v = op.deref(ctx).get_operand(ctx, 0);
-        } else if Operation::is_op::<BitcastOp>(op, ctx)
-            || Operation::is_op::<FreezeOp>(op, ctx)
-            || Operation::is_op::<AddrSpaceCastOp>(op, ctx)
-        {
+        } else if tid == bc_tid || tid == frz_tid || tid == asc_tid {
             v = op.deref(ctx).get_operand(ctx, 0);
-        } else if Operation::is_op::<ExtractValueOp>(op, ctx) {
+        } else if tid == ev_tid {
             // `extractvalue agg, idx` of a pointer leaf: decomposing `agg`
             // (`insertvalue` chains) keeps provenance; an opaque aggregate
             // returns the leaf position so callers can match a recorded
             // frozen leaf of the aggregate.
-            let idx = Operation::get_op::<ExtractValueOp>(op, ctx)
-                .unwrap()
-                .indices(ctx);
+            let idx = ExtractValueOp::from_operation(op).indices(ctx);
             let agg = op.deref(ctx).get_operand(ctx, 0);
             let (s, n, _) = leaf_range(ctx, agg.get_type(ctx), &idx);
             if n != 1 {
@@ -5313,7 +5326,7 @@ fn ptr_base(
                 Some(l) => v = l,
                 None => return Some((agg, Some(s), off)),
             }
-        } else if Operation::is_op::<LoadOp>(op, ctx) {
+        } else if tid == load_tid {
             // A pointer fetched through memory — the comparator's args
             // tuple is spilled to an alloca. Forward through the store
             // that produced it when the clobber scan proves it out.

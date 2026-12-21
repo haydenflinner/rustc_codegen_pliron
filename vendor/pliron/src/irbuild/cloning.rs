@@ -221,36 +221,62 @@ pub fn clone_operation(
 ///
 /// The returned op is **unlinked**.
 fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping) -> Ptr<Operation> {
-    let (concrete_op, result_types, successors, num_regions, attributes, loc) = {
+    let mut rty = Vec::new();
+    let mut succ = Vec::new();
+    clone_op_shell_buf(op, ctx, mapper, &mut rty, &mut succ)
+}
+
+/// `clone_op_shell` reusing caller-owned `result_types`/`successors`
+/// buffers and copying the op's raw `op_attr_pool` span directly via
+/// `extend_from_within` (same `Context`, so interned key ids and
+/// `AttrInstId` handles are identical — no `AttributeDict` clone).
+fn clone_op_shell_buf(
+    op: Ptr<Operation>,
+    ctx: &mut Context,
+    mapper: &mut IrMapping,
+    result_types: &mut Vec<crate::r#type::TypeHandle>,
+    successors: &mut Vec<Ptr<BasicBlock>>,
+) -> Ptr<Operation> {
+    let (concrete_op, num_regions, src_attrs, loc) = {
         let op_ref = op.deref(ctx);
-        let successors: Vec<Ptr<BasicBlock>> = op_ref
-            .successors(ctx)
-            .map(|b| mapper.lookup_block_or_default(b))
-            .collect();
+        result_types.clear();
+        result_types.extend(op_ref.result_types(ctx));
+        successors.clear();
+        successors.extend(
+            op_ref
+                .successors(ctx)
+                .map(|b| mapper.lookup_block_or_default(b)),
+        );
         (
             Operation::concrete_op_info_in(op, ctx),
-            op_ref.result_types(ctx).collect::<Vec<_>>(),
-            successors,
             op_ref.num_regions(),
-            op_ref.attr_dict(ctx),
+            op_ref.attrs,
             op_ref.loc(),
         )
     };
 
     // No operands yet: they are pushed, remapped, in `fill_operation`.
-    // PLIRON: `Vec::new()`, not `Vec::with_capacity` — `Operation::new`
-    // reads it as a slice only, so the capacity was a dead allocation.
+    // PLIRON: empty slice `&[]` — `Operation::new` reads it as a slice
+    // only, paying no per-op intermediate allocation.
     let new_op = Operation::new(
         ctx,
         concrete_op,
-        result_types,
-        Vec::new(),
-        successors,
+        result_types.as_slice(),
+        &[] as &[Value],
+        successors.as_slice(),
         num_regions,
     );
     {
         let mut new_ref = new_op.deref_mut(ctx);
-        new_ref.set_attr_dict(ctx, &attributes);
+        if src_attrs.len > 0 {
+            let mut pool = ctx.op_attr_pool.borrow_mut();
+            let new_off = pool.len() as u32;
+            pool.extend_from_within(src_attrs.range());
+            new_ref.attrs = crate::operation::OpSpan {
+                off: new_off,
+                len: src_attrs.len,
+            };
+        }
         new_ref.set_loc(loc);
     }
 
@@ -276,23 +302,37 @@ fn fill_operation(
     let new_op = mapper
         .lookup_op(op)
         .expect("op shell must be created before it is filled");
+    let mut operands = Vec::new();
+    fill_operation_buf(op, new_op, ctx, rewriter, mapper, &mut operands);
+}
 
+fn fill_operation_buf(
+    op: Ptr<Operation>,
+    new_op: Ptr<Operation>,
+    ctx: &mut Context,
+    rewriter: &mut dyn Rewriter,
+    mapper: &mut IrMapping,
+    operands: &mut Vec<Value>,
+) {
     // Operands, remapped through the now-complete mapping, set in one
     // rewrite — a push per operand would rebuild the pool span each time.
-    let operands: Vec<Value> = op
-        .deref(ctx)
-        .operands(ctx)
-        .map(|v| mapper.lookup_value_or_default(v))
-        .collect();
-    Operation::set_operands(new_op, ctx, operands);
+    operands.clear();
+    operands.extend(
+        op.deref(ctx)
+            .operands(ctx)
+            .map(|v| mapper.lookup_value_or_default(v)),
+    );
+    Operation::set_operands(new_op, ctx, operands.as_slice());
 
     // Clone the blocks of each region into the corresponding (empty) region of
     // the clone.
     let num_regions = op.deref(ctx).num_regions();
-    for region_idx in 0..num_regions {
-        let src_region = op.deref(ctx).get_region(ctx, region_idx);
-        let dest_region = new_op.deref(ctx).get_region(ctx, region_idx);
-        clone_region_into(src_region, dest_region, ctx, rewriter, mapper);
+    if num_regions > 0 {
+        for region_idx in 0..num_regions {
+            let src_region = op.deref(ctx).get_region(ctx, region_idx);
+            let dest_region = new_op.deref(ctx).get_region(ctx, region_idx);
+            clone_region_into(src_region, dest_region, ctx, rewriter, mapper);
+        }
     }
 }
 
@@ -309,7 +349,7 @@ pub fn clone_region_into(
     rewriter: &mut dyn Rewriter,
     mapper: &mut IrMapping,
 ) {
-    let blocks: Vec<Ptr<BasicBlock>> = src_region.deref(ctx).iter(ctx).collect();
+    let blocks: Vec<Ptr<BasicBlock>> = src_region.deref(ctx).collect_vec(ctx);
     clone_blocks_into(&blocks, dest_region, ctx, rewriter, mapper);
 }
 
@@ -328,14 +368,15 @@ pub fn clone_blocks_into(
     mapper: &mut IrMapping,
 ) {
     let mut rewriter = ScopedRewriter::new(rewriter, OpInsertionPoint::Unset);
+    let mut arg_types: Vec<crate::r#type::TypeHandle> = Vec::new();
 
     // Phase 1: create the clone blocks and their arguments, and record them.
     for &src_block in blocks {
-        let (arg_types, label, attrs, loc) = {
+        let (label, attrs, loc) = {
             let block_ref = src_block.deref(ctx);
-            let arg_types: Vec<_> = block_ref.arguments(ctx).map(|arg| arg.get_type(ctx)).collect();
+            arg_types.clear();
+            arg_types.extend(block_ref.arguments(ctx).map(|arg| arg.get_type(ctx)));
             (
-                arg_types,
                 block_ref.label.clone(),
                 block_ref.attr_dict(),
                 block_ref.loc(),
@@ -345,7 +386,7 @@ pub fn clone_blocks_into(
             ctx,
             BlockInsertionPoint::AtRegionEnd(dest_region),
             label,
-            arg_types,
+            core::mem::take(&mut arg_types),
         );
 
         {
@@ -365,25 +406,32 @@ pub fn clone_blocks_into(
 
     // Phase 2: create each block's op shells (no operands, empty regions) and
     // record their results, so later phases can refer to them in any order.
-    // The op list is collected once here and reused by phase 3.
-    let mut block_ops: Vec<Vec<Ptr<Operation>>> = Vec::with_capacity(blocks.len());
+    // All `(src_op, new_op)` pairs are stored flat and reused by phase 3,
+    // avoiding per-block Vec allocations and phase-3 `lookup_op` calls.
+    let mut op_pairs: Vec<(Ptr<Operation>, Ptr<Operation>)> = Vec::new();
+    let mut block_ops: Vec<Ptr<Operation>> = Vec::new();
+    let mut result_types: Vec<crate::r#type::TypeHandle> = Vec::new();
+    let mut successors: Vec<Ptr<BasicBlock>> = Vec::new();
     for &src_block in blocks {
         let new_block = mapper
             .lookup_block(src_block)
             .expect("block was mapped in phase one");
         rewriter.set_insertion_point(OpInsertionPoint::AtBlockEnd(new_block));
-        block_ops.push(src_block.deref(ctx).iter(ctx).collect());
-        for &src_op in block_ops.last().unwrap() {
-            let shell = clone_op_shell(src_op, ctx, mapper);
+        block_ops.clear();
+        src_block.deref(ctx).extend_vec(ctx, &mut block_ops);
+        op_pairs.reserve(block_ops.len());
+        for &src_op in &block_ops {
+            let shell =
+                clone_op_shell_buf(src_op, ctx, mapper, &mut result_types, &mut successors);
             rewriter.append_operation(ctx, shell);
+            op_pairs.push((src_op, shell));
         }
     }
 
     // Phase 3: add operands and clone nested regions, now that every op result
     // in `blocks` is recorded.
-    for ops in &block_ops {
-        for &src_op in ops {
-            fill_operation(src_op, ctx, &mut rewriter, mapper);
-        }
+    let mut operands: Vec<Value> = Vec::new();
+    for (src_op, new_op) in op_pairs {
+        fill_operation_buf(src_op, new_op, ctx, &mut rewriter, mapper, &mut operands);
     }
 }
