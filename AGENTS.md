@@ -234,6 +234,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   `target/heldout/ir-pliron-<tag>` afterwards: ~0.5 GB each). The
   function table is by innermost inlined function (DWARF), not by ELF
   symbol.
+- `bench/popular/run.py [crate..]` / `bench/popular/irdiff.py CRATE
+  --iters K --sub` — ten popular crates (ripgrep, rayon, blake3,
+  ruzstd, image, arrow, csv, sha2, httparse, tokio), each a pinned driver
+  with a deterministic in-memory workload: instructions/cycles per
+  iteration against LLVM, and exact counts per function and line
+  (`bench/popular/README.md`, results in PARITY "Popular crates").
 - `bench/heldout/asmvs.py [--only prog] [--fn F | --line FILE:LINE]` —
   our code next to LLVM's for a held-out program, keyed by source line
   (so inlining differences don't break the pairing) with every

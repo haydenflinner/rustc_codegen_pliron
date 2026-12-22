@@ -1,0 +1,18 @@
+[package]
+name = "popular-ripgrep"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# ripgrep's search stack as a library (the `rg` binary is grep-searcher +
+# grep-regex + grep-matcher over the regex crates). Searches an in-memory
+# corpus: codegen, not IO.
+[dependencies]
+grep-searcher = "=0.1.18"
+grep-regex = "=0.1.15"
+grep-matcher = "=0.1.10"
+
+[profile.release]
+opt-level = 3
+
+[workspace]

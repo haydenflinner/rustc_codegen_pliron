@@ -1,0 +1,16 @@
+[package]
+name = "popular-arrow"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# arrow-rs compute kernels (the roster's "polars/arrow2" slot: arrow2 is
+# unmaintained, and polars runs its kernels on a rayon pool by default, so
+# its instruction count is not deterministic). No IO features.
+[dependencies]
+arrow = { version = "=60.2.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+
+[workspace]

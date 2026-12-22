@@ -776,6 +776,35 @@ since `5d703d0` (two bugs in stages that run with every pass off).
 `docs/history/2026-11-16-wasm-night.md` has the five bugs this program
 found and what moved the numbers.
 
+### Popular crates runtime (not in the card)
+
+`bench/popular/run.py` (2026-12-22, `de1b2aa0`, macOS, per iteration,
+pliron/LLVM; workloads and pins in `bench/popular/README.md`):
+
+| crate | instr | cycles | exact (callgrind) |
+|---|---:|---:|---:|
+| ripgrep | 1.069x | 1.070x | 1.114x |
+| rayon (1 worker) | 1.199x | 1.261x | 1.196x |
+| blake3 (`pure`) | 1.010x | 1.034x | — |
+| ruzstd (zstd slot) | 1.223x | 1.089x | 1.265x |
+| image (png) | 2.551x | 2.515x | 2.433x |
+| arrow (polars slot) | 1.395x | 1.001x | 1.350x |
+| csv | 1.093x | 0.977x | 1.102x |
+| sha2 | 5.826x | 2.450x | 1.745x |
+| httparse | 1.603x | 1.259x | 1.621x |
+| tokio | 1.245x | 1.302x | 1.242x |
+
+Geomean instructions 1.533x, cycles 1.311x (without sha2 1.321x /
+1.223x).
+- The large ones are aarch64 intrinsics as stub calls: sha2's crypto
+  ops, and `vqtbl1q_u8` in httparse and ripgrep's Teddy.
+- image is byte loops LLVM vectorizes (png filters, pixel casts).
+- The rest is loop shape (rayon's pdqsort, csv_core's DFA), a `#[cold]`
+  callee inlined into its hot wrapper (ruzstd), and an undef array
+  zeroed by `memset` (tokio).
+Per-crate genus and fix candidates:
+`docs/history/2026-12-22-popular-crates.md`.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

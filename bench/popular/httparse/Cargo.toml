@@ -1,0 +1,13 @@
+[package]
+name = "popular-httparse"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+httparse = "=1.10.1"
+
+[profile.release]
+opt-level = 3
+
+[workspace]

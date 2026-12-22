@@ -1,0 +1,19 @@
+[package]
+name = "popular-blake3"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# `pure`: no C or assembly. By default blake3's build script compiles its C
+# NEON file on aarch64 and links C/asm SIMD on x86-64, and that code would be
+# the same on both sides. With `pure` the hashing is blake3's portable Rust
+# (and, on x86-64, its Rust SSE/AVX2 intrinsics), all through the backend
+# under test. bench/heldout's blake3-scalar is the same compressor driven
+# by a different program.
+[dependencies]
+blake3 = { version = "=1.8.9", features = ["pure"] }
+
+[profile.release]
+opt-level = 3
+
+[workspace]

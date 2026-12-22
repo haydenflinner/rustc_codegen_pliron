@@ -1,0 +1,15 @@
+[package]
+name = "popular-zstd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The `zstd` crate binds the C libzstd: its hot code would be the same object
+# on both sides. ruzstd is the pure-Rust implementation of the format.
+[dependencies]
+ruzstd = "=0.9.1"
+
+[profile.release]
+opt-level = 3
+
+[workspace]

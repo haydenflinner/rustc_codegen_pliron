@@ -1,0 +1,15 @@
+[package]
+name = "popular-image"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# PNG only: its codec (png, fdeflate, miniz_oxide, crc32fast) is pure Rust.
+# No rayon: the resize and conversions stay on one thread.
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+
+[workspace]

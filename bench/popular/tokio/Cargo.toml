@@ -1,0 +1,16 @@
+[package]
+name = "popular-tokio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Current-thread runtime only (no IO or timer driver, no worker threads):
+# with a task always ready the scheduler never parks, so the instruction
+# count is a property of the code, not of the OS.
+[dependencies]
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "sync"] }
+
+[profile.release]
+opt-level = 3
+
+[workspace]

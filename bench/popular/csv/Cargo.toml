@@ -1,0 +1,14 @@
+[package]
+name = "popular-csv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+csv = "=1.4.0"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+
+[workspace]
