@@ -17,11 +17,13 @@
 //! one of them round-robin. rustc's own threads keep their arenas and
 //! their decay. Placement never reaches output (docs/determinism.md R6).
 //!
-//! A no-op when the host has no `_rjem_mallctl` (a rustc built without
-//! jemalloc, Windows) or when a `mallctl` call fails. That includes
-//! **Linux**: rustc's jemalloc there has no prefix (it is `malloc`, reads
-//! `MALLOC_CONF`), and `mallctl` is in the executable's static symbol
-//! table only, so `dlsym` cannot find it
+//! A no-op when the host has no `mallctl` (a rustc built without
+//! jemalloc, Windows) or when a `mallctl` call fails. On **Linux** rustc's
+//! jemalloc has no prefix (it is `malloc`, reads `MALLOC_CONF`) and
+//! `mallctl` is in the executable's static symbol table only, so `dlsym`
+//! cannot find it: [`find_mallctl`] reads `/proc/self/exe`'s `.symtab`
+//! instead (`elf_mallctl`), and trusts the result only if the same table's
+//! `malloc`, moved by the same load bias, is the `malloc` `dlsym` returns
 //! (docs/history/2026-12-21-compile-mem-fix.md, "Linux x86-64").
 
 use std::cell::Cell;
@@ -44,8 +46,107 @@ fn find_mallctl() -> Option<Mallctl> {
     let default = std::ptr::null_mut();
     // SAFETY: dlsym with a NUL-terminated name; a non-null result for
     // this name is jemalloc's `mallctl`, whose signature `Mallctl` is.
-    let p = unsafe { dlsym(default, c"_rjem_mallctl".as_ptr()) };
+    let mut p = unsafe { dlsym(default, c"_rjem_mallctl".as_ptr()) };
+    #[cfg(target_os = "linux")]
+    if p.is_null() && !crate::env_is("PLIRON_JEELF", "0") {
+        // SAFETY: as above, for the global `malloc`.
+        let malloc = unsafe { dlsym(default, c"malloc".as_ptr()) } as usize;
+        if let Some(a) = elf_mallctl(malloc) {
+            p = a as *mut c_void;
+        }
+    }
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Mallctl>(p) })
+}
+
+/// Linux: rustc's unprefixed jemalloc keeps `mallctl` out of the dynamic
+/// symbol table. Find it in `/proc/self/exe`'s static `.symtab` (64-bit
+/// little-endian ELF only), and accept it only when that table also
+/// defines `malloc` and the global `malloc` (`dlsym`, the executable's
+/// exported one) is that `malloc` moved by the executable's load bias
+/// (`AT_PHDR` less `PT_PHDR`'s address): then both symbols are this
+/// process's jemalloc in the mapped executable. Anything else (a stripped
+/// binary, a `malloc` from libc, a header that does not parse) is `None`.
+/// `PLIRON_JEELF=0` skips it.
+#[cfg(target_os = "linux")]
+fn elf_mallctl(malloc: usize) -> Option<usize> {
+    use std::io::{Read, Seek, SeekFrom};
+    if malloc == 0 {
+        return None;
+    }
+    let mut f = std::fs::File::open("/proc/self/exe").ok()?;
+    let mut read_at = |off: u64, len: usize| -> Option<Vec<u8>> {
+        if len > 64 << 20 {
+            return None;
+        }
+        let mut b = vec![0u8; len];
+        f.seek(SeekFrom::Start(off)).ok()?;
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    };
+    let u16_at = |b: &[u8], o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |b: &[u8], o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let u64_at = |b: &[u8], o: usize| Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?));
+    let eh = read_at(0, 64)?;
+    // ELFCLASS64, ELFDATA2LSB.
+    if eh.get(0..4)? != b"\x7fELF" || eh[4] != 2 || eh[5] != 1 {
+        return None;
+    }
+    let (shoff, shentsize, shnum) = (u64_at(&eh, 0x28)?, u16_at(&eh, 0x3a)? as usize, u16_at(&eh, 0x3c)? as usize);
+    if shentsize < 64 || shnum == 0 {
+        return None;
+    }
+    let sh = read_at(shoff, shentsize * shnum)?;
+    let sec = |i: usize| {
+        let o = i * shentsize;
+        // (sh_type, sh_offset, sh_size, sh_link, sh_entsize)
+        Some((u32_at(&sh, o + 4)?, u64_at(&sh, o + 0x18)?, u64_at(&sh, o + 0x20)?, u32_at(&sh, o + 0x28)?, u64_at(&sh, o + 0x38)?))
+    };
+    // SHT_SYMTAB = 2; its sh_link is the string table.
+    let (_, symoff, symsize, link, entsize) = (0..shnum).filter_map(sec).find(|s| s.0 == 2)?;
+    if entsize < 24 || link as usize >= shnum {
+        return None;
+    }
+    let (_, stroff, strsize, _, _) = sec(link as usize)?;
+    let syms = read_at(symoff, symsize as usize)?;
+    let strs = read_at(stroff, strsize as usize)?;
+    let name = |o: usize| {
+        let s = strs.get(o..)?;
+        s.get(..s.iter().position(|&c| c == 0)?)
+    };
+    let (mut v_mallctl, mut v_malloc) = (None, None);
+    for e in syms.chunks_exact(entsize as usize) {
+        // STT_FUNC = 2, defined (st_shndx != SHN_UNDEF).
+        if e[4] & 0xf != 2 || u16_at(e, 6)? == 0 {
+            continue;
+        }
+        let value = u64_at(e, 8)? as usize;
+        match name(u32_at(e, 0)? as usize) {
+            Some(b"mallctl") => v_mallctl = Some(value),
+            Some(b"malloc") => v_malloc = Some(value),
+            _ => {}
+        }
+    }
+    let (ctl, m) = (v_mallctl?, v_malloc?);
+    // The executable's load bias, from where the kernel mapped its program
+    // headers (`AT_PHDR`) less their address in the file (`PT_PHDR`).
+    unsafe extern "C" {
+        fn getauxval(t: std::ffi::c_ulong) -> std::ffi::c_ulong;
+    }
+    // SAFETY: getauxval reads the auxiliary vector; AT_PHDR = 3.
+    let at_phdr = unsafe { getauxval(3) } as usize;
+    let (phoff, phentsize, phnum) = (u64_at(&eh, 0x20)?, u16_at(&eh, 0x36)? as usize, u16_at(&eh, 0x38)? as usize);
+    if phentsize < 56 {
+        return None;
+    }
+    let ph = read_at(phoff, phentsize * phnum)?;
+    // PT_PHDR = 6; p_vaddr at 0x10.
+    let phdr_vaddr = (0..phnum)
+        .find(|&i| u32_at(&ph, i * phentsize) == Some(6))
+        .and_then(|i| u64_at(&ph, i * phentsize + 0x10))?;
+    let bias = at_phdr.checked_sub(phdr_vaddr as usize)?;
+    // The global `malloc` must be this table's: then `mallctl` is the
+    // same jemalloc's, at the same bias.
+    (bias.checked_add(m)? == malloc).then(|| bias + ctl)
 }
 
 #[cfg(not(unix))]

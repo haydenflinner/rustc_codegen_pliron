@@ -11,7 +11,7 @@ repeated runs agree to about 2 MiB of RSS and about 1% of CPU.
 
 | item | status | effect |
 |---|---|---|
-| 1. return freed pages | **default on**: `PLIRON_JEDECAY` (`cead7909`); opt-in `PLIRON_JEPURGE` | macOS: MEM geomean (memprobe, 14 inputs) **1.089x -> 1.008x**; CPU from -0.7% to +1.3% per crate; output identical. **Linux: a no-op** (`mallctl` is not exported there; see below) |
+| 1. return freed pages | **default on**: `PLIRON_JEDECAY` (`cead7909`); opt-in `PLIRON_JEPURGE` | macOS: MEM geomean (memprobe, 14 inputs) **1.089x -> 1.008x**; CPU from -0.7% to +1.3% per crate; output identical. **Linux**: a no-op until 2026-12-22 (`mallctl` is not exported there); with the `.symtab` resolver x64 MEM (6 inputs) **1.306x -> 1.138x**, CPU +4.5% (see below) |
 | 2. admission by IR ops | opt-in: `PLIRON_CGU_IOPS`, `PLIRON_CGU_AOPS` (`9edc1ca2`) | no memory saved at the same wall time: the curve is the same one `PLIRON_CGU_INFLIGHT` gives; output byte-identical at every setting |
 | 3. IR bytes per op | measured; one fix tried and dropped | 238 B/op at submit; a peak of 317-395 B/op before `ircompact-postinline`; compacting during the inliner saves nothing measurable |
 
@@ -102,7 +102,7 @@ Output: objects are byte-identical with decay on and off
 (`_rjem_mallctl`). Where rustc is built without that symbol, every knob
 in this item has no effect.
 
-### Linux x86-64: a no-op (big-vps, `2afdf225`)
+### Linux x86-64: a no-op until the `.symtab` resolver (big-vps, `2afdf225`)
 
 **`PLIRON_JEDECAY` and `PLIRON_JEARENA` do nothing on Linux and never
 have.** The two platforms build rustc's jemalloc differently:
@@ -148,21 +148,54 @@ would do if they could reach jemalloc:
 - syn on Linux is above LLVM (1.43x) while it is below LLVM on macOS
   (0.83x). This is not explained here.
 
-**Not fixed in this round. A follow-up for the x64 lane:** resolve
-`mallctl` from the executable's own symbol table.
-1. `dladdr(dlsym(RTLD_DEFAULT, "malloc"))` names the module that defines
-   `malloc` and its load base. Require that module to be the main
-   executable.
-2. Parse that file's ELF `.symtab`/`.strtab` (`/proc/self/exe`) for
-   `mallctl` and `malloc`.
-3. Require `base + st_value(malloc)` to equal the `dlsym` result before
-   using `base + st_value(mallctl)`.
+**Fixed on 2026-12-22: `elf_mallctl` (`pliron-cfg/src/jearena.rs`,
+`PLIRON_JEELF=0` off).** When `dlsym` finds no `_rjem_mallctl`, the
+backend reads `/proc/self/exe`'s section headers and its `.symtab` and
+`.strtab` (64-bit little-endian ELF only; about 30 KB of the 657 KB
+rustc). It takes the defined `STT_FUNC` symbols `mallctl` and `malloc`,
+and the executable's load bias from `getauxval(AT_PHDR)` less the
+`PT_PHDR` address. It uses `bias + mallctl` only when `bias + malloc` is
+the address `dlsym(RTLD_DEFAULT, "malloc")` returns, so both are the
+jemalloc of this process's executable. A stripped binary, a `malloc`
+from another module, or a header that does not parse gives `None`, as
+before. The rustc of the pinned nightly on NixOS (`rust-default
+1.103.0-nightly-2026-12-19`) is a PIE, not stripped.
 
-This is about 60 lines. Every step can only fail closed: no symbol table
-(a stripped rustc), or a different module or address, gives `None` as
-today. The rows above say it would be worth up to 1.30x -> 1.13x on x64
-MEM. `MALLOC_CONF` set by the user does the same today with no code
-change, for the whole process.
+memprobe on big-vps (`2afdf225` + the resolver, release `.so`), RSS MiB /
+user+sys CPU s, median of 5. The host's load average was 10-15 from
+other agents: CPU is the noisiest column.
+
+| crate | LLVM | `JEELF=0` (before) | default (resolver) | `MALLOC_CONF` decay 0 |
+|---|---:|---:|---:|---:|
+| kernels | 158.1 / 1.24 | 197.3 / 1.32 | 170.4 / 1.27 | 170.3 / 1.37 |
+| miniz-oxide | 166.3 / 1.64 | 206.3 / 1.40 | 176.0 / 1.46 | 174.9 / 1.44 |
+| gimli | 323.4 / 3.84 | 364.1 / 3.68 | 343.7 / 3.90 | 335.9 / 3.88 |
+| serde-json | 226.4 / 3.03 | 265.5 / 2.67 | 256.3 / 2.79 | 252.7 / 2.86 |
+| regex-syntax | 268.2 / 7.33 | 456.1 / 7.56 | 359.2 / 8.36 | 359.3 / 8.29 |
+| syn | 423.1 / 27.67 | 603.9 / 19.05 | 499.4 / 20.14 | 505.9 / 20.00 |
+| MEM geomean (P/L) | | **1.306** | **1.138** | 1.132 |
+
+- The resolver does what `MALLOC_CONF` does, from codegen on only.
+- CPU against `JEELF=0`: geomean +4.5%; regex-syntax +10.6%, syn
+  +5.7%, kernels -3.8%. Wall geomean +0.3% (regex-syntax 3.01 -> 3.38 s,
+  syn 7.92 -> 8.26 s, kernels 0.85 -> 0.77 s). Minor faults rise 2-3x
+  (regex-syntax 108k -> 281k), as with `MALLOC_CONF`. Linux pays more
+  for decay 0 than macOS (-0.7..+1.3%): each purge is an
+  `madvise(MADV_DONTNEED)`, and the page is faulted in again on reuse.
+- A longer decay does not buy the CPU back. Second sweep, 5 runs,
+  RSS / CPU:
+
+  | crate | `JEELF=0` | decay 0 | 100 ms | 1000 ms |
+  |---|---|---|---|---|
+  | gimli | 356.6 / 3.89 | 339.6 / 3.96 | 347.5 / 3.38 | 346.5 / 3.19 |
+  | serde-json | 265.7 / 2.37 | 257.6 / 2.60 | 260.8 / 2.48 | 260.0 / 2.63 |
+  | regex-syntax | 452.5 / 7.52 | 357.6 / 8.28 | 366.9 / 8.21 | 372.5 / 8.13 |
+  | syn | 605.6 / 17.83 | 501.0 / 18.77 | 510.4 / 19.14 | 509.1 / 20.01 |
+
+  Minor faults are within 3% across the three decays. The default stays
+  0, the same as on macOS.
+- The first single run showed regex-syntax at 15 s wall and 16 s CPU; the
+  repeats did not. That was the loaded host.
 
 ## Item 2: admission by IR ops instead of CGU count
 
