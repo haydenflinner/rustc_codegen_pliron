@@ -5365,7 +5365,8 @@ Function entry alignment only where a loop pad needs it (2026-12-22; knob
   with the guard at `fits_in_64` only).
 
 The `a + k == b + k` cancels keep a loop test on a stepped register
-(2026-12-22; knob `PLIRON_LFTR_KEEP=1`, opt-in; `opts/icmp.isle`,
+(2026-12-22; knob `PLIRON_LFTR_KEEP`, default on for an x86-64 build
+since 2026-12-22 through `pliron_x64_knob`, `=0` off, `=1` on any target; `opts/icmp.isle`,
 `opts/cprop.isle`, `pliron_cmp_cancel_ok` in `opts.rs`):
 - `eq`/`ne` of `a + k` and `b + k` (and `cprop`'s `x + K1 == y + K2`)
   is left alone when one side has another use and the other is used once

@@ -18,7 +18,7 @@
 ;; This applies for arbitrary expressions, not just constants, so we need to
 ;; check all possible orderings since nothing normalizes it.
 
-;; PLIRON (`PLIRON_LFTR_KEEP=1`, opt-in): `pliron_cmp_cancel_ok` keeps
+;; PLIRON (`PLIRON_LFTR_KEEP`, default on for x86-64): `pliron_cmp_cancel_ok` keeps
 ;; `a+k != b+k` when `a+k` has another use and `b+k` is used once and
 ;; computed in a block that strictly dominates `a+k`'s (the loop test that
 ;; `postinc_ne` puts on the stepped register against a hoisted `n+1`).

@@ -1390,9 +1390,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   1.062x LLVM) but lz4 +3.73%, so neither is a default. Test
   `carbon_x64_parity::step_sink_moves_a_loop_step_below_its_folded_reads`;
   `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §8.
-- `PLIRON_INDUCT2_SHARED=1|0` (2026-12-22; targets with scaled
-  addressing; `PLIRON_INDUCT2_SHARED_X64=1` the same on x86-64 only, where
-  it was measured; `PLIRON_INDUCT2_SHARED` set either way overrides it) —
+- `PLIRON_INDUCT2_SHARED_X64` (default on since 2026-12-22, x86-64 only,
+  where it was measured, `=0` off) and `PLIRON_INDUCT2_SHARED=1|0` (the
+  same on every target with scaled addressing, set either way it overrides
+  the `_X64` default; aarch64 not flipped: no held-out run) —
   `indvars` leaves `base + i*{1,2,4,8}` (memory only, or
   passed out of the loop) in `(base, i, K)` form even when a pointer would
   evict `base`, if another array indexed by the same `i` keeps its form:
@@ -1403,8 +1404,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   instructions: bigint_modpow -3.82%, hashbrown_100k -1.32%, the other
   eleven unchanged (lz4, the case for `indvars2`, too); with
   `PLIRON_STEPSINK=1` bigint -7.31% (petgraph +0.11%). aarch64 corpus:
-  std unchanged, clcg weighted -0.05%. Test `tests/indvars_shared.rs`;
-  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §9.
+  std unchanged, clcg weighted -0.05%. Tests `tests/indvars_shared.rs`,
+  `tests/indvars_shared_x64.rs`;
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §9, §10.
 - `PLIRON_EGSAFE_I128=1` (opt-in probe, vendored Cranelift) — the egraph
   (pipeline and compile path) also takes functions with a live scalar
   `i128`; `PLIRON_EGSAFE_LIVE` still skips wider values and vectors over
@@ -1417,8 +1419,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   hashbrown -2.24%, lz4 -0.40%, regex -0.15%, petgraph +0.35%, `.text`
   -8.6 / -6.1 KB; aarch64 std weighted +0.29% (core's `Big64x20::mul_digits`
   gets a two-header outer loop: one extra end test a digit, weighted 8x by
-  the static depth model), so not a default. `PLIRON_LFTR_KEEP=1`
-  (opt-in, vendored egraph): the `a + k == b + k` cancels leave a loop test
+  the static depth model), so not a default. `PLIRON_LFTR_KEEP`
+  (vendored egraph, default on for an x86-64 build since 2026-12-22, `=0`
+  off, `=1` on any target): the `a + k == b + k` cancels leave a loop test
   on a stepped register against a hoisted `n + k` (`postinc_ne`'s, which
   every egraph undid: `lea; cmp; mov` on the back edge); hashbrown -0.65%
   alone. `PLIRON_POSTINC_NEZ=1` (opt-in): `postinc_ne` also reads an entry

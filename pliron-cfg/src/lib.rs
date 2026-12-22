@@ -1944,6 +1944,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // runs changes (hashbrown_100k +0.33% is placement: two app functions
     // change, aho-corasick's `sort8_stable` and miniz's `flush_block`).
     "PLIRON_UNROLL_GUARD_X64",
+    // 2026-12-22 (`docs/history/2026-12-22-x64-appbench-ext-attrib.md` §9,
+    // §10): `indvars` keeps `base + i*K` indexed when another array of the
+    // same `i` keeps its form (x86-64 only; `PLIRON_INDUCT2_SHARED=1|0`
+    // overrides it on every target with scaled addressing). appbench-ext
+    // exact instructions bigint_modpow -3.82%, hashbrown_100k -1.32%, the
+    // other eleven unchanged; aarch64 clcg weighted -0.05% (not flipped
+    // there: no held-out run). `PLIRON_INDUCT2_SHARED_X64=0` off.
+    "PLIRON_INDUCT2_SHARED_X64",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.

@@ -512,7 +512,7 @@ fn base_live(
 /// in the loop) and left `base + off + 8 <u end`, two `lea`s a trip on
 /// x86-64.
 ///
-/// `PLIRON_INDUCT2_SHARED_X64=1` (opt-in) is
+/// `PLIRON_INDUCT2_SHARED_X64` (default on since 2026-12-22, `=0` off) is
 /// the same on x86-64, where it was measured; `PLIRON_INDUCT2_SHARED=1` /
 /// `=0` turns it on / off on every target with scaled addressing.
 fn shared_on(target: &crate::target::Target) -> bool {

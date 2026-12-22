@@ -421,15 +421,16 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         dfg.value_type(w).bits() <= 64 || pliron_eclass_single_use(dfg, self.ctx.orig_use_count, w)
     }
 
-    /// PLIRON (`PLIRON_LFTR_KEEP=1`, opt-in): false when `x == y` / `x != y`
+    /// PLIRON (`PLIRON_LFTR_KEEP`, default on for x86-64 since 2026-12-22,
+    /// `=0` off, `=1` on any target): false when `x == y` / `x != y`
     /// (both `iadd _ k`) is a loop test on a stepped register: one side has
     /// another use (the back-edge argument) and the other is used once and
     /// available in a block that strictly dominates the first's (a hoisted
     /// `n + k`). Cancelling `k` then saves only the hoisted add and keeps the
     /// unstepped register live next to the stepped one.
     fn pliron_cmp_cancel_ok(&mut self, x: Value, y: Value) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_LFTR_KEEP").as_deref() == Ok("1")) {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_x64_knob(&ON, "PLIRON_LFTR_KEEP") {
             return true;
         }
         let dfg = &self.ctx.func.dfg;
