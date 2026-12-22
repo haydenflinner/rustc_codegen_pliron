@@ -412,6 +412,29 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         !crate::pliron_div32_keep()
     }
 
+    /// PLIRON (`PLIRON_LFTR_KEEP=1`, opt-in): false when `x == y` / `x != y`
+    /// (both `iadd _ k`) is a loop test on a stepped register: one side has
+    /// another use (the back-edge argument) and the other is used once and
+    /// available in a block that strictly dominates the first's (a hoisted
+    /// `n + k`). Cancelling `k` then saves only the hoisted add and keeps the
+    /// unstepped register live next to the stepped one.
+    fn pliron_cmp_cancel_ok(&mut self, x: Value, y: Value) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_LFTR_KEEP").as_deref() == Ok("1")) {
+            return true;
+        }
+        let dfg = &self.ctx.func.dfg;
+        let cnt = &*self.ctx.orig_use_count;
+        let (bx, by) = (self.ctx.available_block[x], self.ctx.available_block[y]);
+        let hoisted = |stepped: Value, inv: Value, bs: Block, bi: Block| {
+            bs != bi
+                && self.ctx.domtree.block_dominates(bi, bs)
+                && !pliron_eclass_single_use(dfg, cnt, stepped)
+                && pliron_eclass_single_use(dfg, cnt, inv)
+        };
+        !(hoisted(x, y, bx, by) || hoisted(y, x, by, bx))
+    }
+
     fn pliron_mincmp_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_MINCMP").as_deref() != Ok("0"))

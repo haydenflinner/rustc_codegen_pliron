@@ -350,6 +350,19 @@ fn mem_addr_only(
     insts: &[Inst],
     follow_block_params: bool,
 ) -> bool {
+    mem_addr_uses(func, body, insts, follow_block_params, false)
+}
+
+/// [`mem_addr_only`], and `exit_ok`: an argument of an edge that leaves
+/// the loop is allowed too (the value is rebuilt on the exit edge, outside
+/// the loop).
+fn mem_addr_uses(
+    func: &Function,
+    body: &FxHashSet<Block>,
+    insts: &[Inst],
+    follow_block_params: bool,
+    exit_ok: bool,
+) -> bool {
     let mut addr: FxHashSet<Value> = insts.iter().map(|&i| func.dfg.first_result(i)).collect();
     loop {
         let mut grew = false;
@@ -368,7 +381,7 @@ fn mem_addr_only(
                     // is wasm-only; the native check still rejects any
                     // branch use so a folded amode is not disturbed.
                     if k >= fixed {
-                        if follow_block_params && op.is_branch() {
+                        if (follow_block_params || exit_ok) && op.is_branch() {
                             continue;
                         }
                         return false;
@@ -403,11 +416,15 @@ fn mem_addr_only(
                 {
                     let params = follow_block_params
                         .then(|| params_of(bc.block(&func.dfg.value_lists)));
+                    let leaves = exit_ok && !body.contains(&bc.block(&func.dfg.value_lists));
                     for (ai, a) in bc.args(&func.dfg.value_lists).enumerate() {
                         let BlockArg::Value(v) = a else {
                             continue;
                         };
                         if !addr.contains(&func.dfg.resolve_aliases(v)) {
+                            continue;
+                        }
+                        if leaves {
                             continue;
                         }
                         let Some(params) = params.as_ref() else {
@@ -481,6 +498,43 @@ fn base_live(
         }
     }
     (false, outside)
+}
+
+/// `PLIRON_INDUCT2_SHARED=1` (opt-in): on a target with scaled addressing,
+/// `base + iv*K` used only as an address (or passed out of the loop, also
+/// through a header param: a slice iterator's last pointer) stays in
+/// `(base, iv, K)` form even when the pointer would evict `base`, if another
+/// `base2 + iv*K2` of the same `iv` keeps its form (memory only, `base2` not
+/// evicted): the loop keeps an index register for that one, so the pointer
+/// is a second induction variable, and its end test cannot fold an address.
+/// num-bigint's `montgomery` limb loop (`a[i]`, `b[i]`): the pointer for one
+/// array, then `ivrefold` rebased it on the other's byte offset (`base` back
+/// in the loop) and left `base + off + 8 <u end`, two `lea`s a trip on
+/// x86-64.
+static SHARED: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_INDUCT2_SHARED", "1"));
+
+fn shared_index(
+    func: &Function,
+    body: &FxHashSet<Block>,
+    targets: &FxHashMap<(Option<Value>, Mul, bool), Vec<Inst>>,
+    order: &[(Option<Value>, Mul, bool)],
+    key: (Option<Value>, Mul, bool),
+) -> bool {
+    order.iter().any(|&k2| {
+        if k2 == key {
+            return false;
+        }
+        let (Some(b2), m2, _) = k2 else {
+            return false;
+        };
+        let insts = &targets[&k2];
+        matches!(m2, Mul::K(1 | 2 | 4 | 8))
+            // Not one an earlier key of this round already turned into a param.
+            && insts.iter().all(|&i| func.layout.inst_block(i).is_some())
+            && mem_addr_only(func, body, insts, false)
+            && !evicts_base(func, body, insts, b2)
+    })
 }
 
 /// Would replacing `insts`' uses of `base` leave `base` with no use inside
@@ -1623,6 +1677,15 @@ fn run_loop(
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && mem_addr_only(func, &body, insts, false)
                 && !base.is_some_and(|b| evicts_base(func, &body, insts, b))
+            {
+                continue;
+            }
+            if amode_scale
+                && *SHARED
+                && matches!(mul, Mul::K(1 | 2 | 4 | 8))
+                && base.is_some()
+                && shared_index(func, &body, &targets, &target_order, *key)
+                && mem_addr_uses(func, &body, insts, true, true)
             {
                 continue;
             }
@@ -3399,6 +3462,13 @@ pub fn postinc(func: &mut Function, an: &mut crate::pipeline::Analysis, smax: i6
 }
 
 /// `(x, n)` when the edge `inst`/`slot` into `h` is taken iff `x <u n`.
+///
+/// `PLIRON_POSTINC_NEZ=1` (opt-in): `n != 0` (and `n == 0` on the other
+/// side) is `0 <u n`, with `x` the zero constant. The egraph writes the
+/// zero-trip guard `0 <u n` that way (`ult 0, n -> ne n, 0`): where it ran
+/// before `postinc` (num-bigint's `montgomery` under `PLIRON_EGSAFE_I128=1`)
+/// the guard no longer proved the entry `p = 1 <= n`, and the limb loop
+/// kept its pre-increment compare (`lea; cmp; mov` a trip).
 fn ult_guard(func: &Function, inst: Inst, slot: usize, h: Block) -> Option<(Value, Value, Inst)> {
     let InstructionData::Brif {
         arg: cond, blocks, ..
@@ -3416,6 +3486,16 @@ fn ult_guard(func: &Function, inst: Inst, slot: usize, h: Block) -> Option<(Valu
     else {
         return None;
     };
+    static NEZ: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_POSTINC_NEZ", "1"));
+    if *NEZ && matches!((slot, cond), (0, IntCC::NotEqual) | (1, IntCC::Equal)) {
+        let (x, y) = (func.dfg.resolve_aliases(x), func.dfg.resolve_aliases(y));
+        return match (iconst(func, x), iconst(func, y)) {
+            (_, Some(0)) => Some((y, x, ci)),
+            (Some(0), _) => Some((x, y, ci)),
+            _ => None,
+        };
+    }
     matches!(
         (slot, cond),
         (0, IntCC::UnsignedLessThan) | (1, IntCC::UnsignedGreaterThanOrEqual)

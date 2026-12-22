@@ -391,3 +391,7 @@
 ;; the engine strength-reduces a constant divisor itself).
 (decl pure pliron_div32_magic_ok () bool)
 (extern constructor pliron_div32_magic_ok pliron_div32_magic_ok)
+
+;; PLIRON (`PLIRON_LFTR_KEEP=1`): see the `eq`/`ne` cancel rules in icmp.isle.
+(decl pure pliron_cmp_cancel_ok (Value Value) bool)
+(extern constructor pliron_cmp_cancel_ok pliron_cmp_cancel_ok)

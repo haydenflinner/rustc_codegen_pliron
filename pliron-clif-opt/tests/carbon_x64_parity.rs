@@ -2740,3 +2740,130 @@ fn step_sink_moves_a_loop_step_below_its_folded_reads() {
     assert_eq!(child_count(&on, "LOOPLEA2="), 0, "{on}");
     assert_eq!(child_count(&on, "LOOPINSTS=") + 1, child_count(&off, "LOOPINSTS="), "{off}\n{on}");
 }
+
+/// Instruction count of the loop that `marker` (a mnemonic prefix) is in:
+/// from the block holding it to its back branch (`jb`/`jnz`).
+fn loop_insts<'a>(asm: &'a str, marker: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = asm.lines().map(str::trim).collect();
+    let m = lines.iter().position(|l| l.starts_with(marker)).unwrap_or_else(|| panic!("no {marker}:\n{asm}"));
+    let start = lines[..m].iter().rposition(|l| l.starts_with("block")).unwrap() + 1;
+    let end = m + lines[m..]
+        .iter()
+        .position(|l| l.starts_with("jb") || l.starts_with("jnz") || l.starts_with("jnb"))
+        .unwrap();
+    lines[start..=end]
+        .iter()
+        .copied()
+        .filter(|l| !l.is_empty() && !l.starts_with("block") && !l.ends_with(':'))
+        .collect()
+}
+
+/// Compiles a loop whose test `postinc_ne` left on the stepped register
+/// (`i + 1 != n + 1`) and prints the loop's instruction count.
+#[test]
+#[ignore]
+fn lftr_keep_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "function %f(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    v4 = icmp ult v3, v2
+    v20 = iconst.i64 1
+    v21 = iadd v2, v20
+    brif v4, block1(v3, v3), block2(v3)
+
+block1(v5: i64, v6: i64):
+    v7 = iconst.i64 8
+    v8 = imul v5, v7
+    v9 = iadd v0, v8
+    v10 = load.i64 notrap v9
+    v11 = iadd v6, v10
+    v12 = iadd v1, v8
+    store notrap v11, v12
+    v13 = iconst.i64 1
+    v14 = iadd v5, v13
+    v16 = icmp ne v14, v21
+    brif v16, block1(v14, v11), block2(v11)
+
+block2(v17: i64):
+    return v17
+}",
+    );
+    println!("{asm}");
+    println!("LOOPINSTS={}", loop_insts(&asm, "add").len());
+}
+
+#[test]
+fn lftr_keep_leaves_the_loop_test_on_the_stepped_register() {
+    // `PLIRON_LFTR_KEEP=1` (opt-in): the egraph's `a+k == b+k` cancel rules
+    // (`icmp.isle`, `cprop.isle`) undid `postinc_ne`'s `i+1 != n+1` against
+    // a hoisted `n+1`: `lea 1(%i), %t; cmp %n, %i; mov %t, %i` on the back
+    // edge. Kept, the step is in place (`inc`/`lea` into `%i`; one fewer).
+    let Some(off) = run_child_test("lftr_keep_child", &[("PLIRON_LFTR_KEEP", "0")]) else {
+        return;
+    };
+    let on = run_child_test("lftr_keep_child", &[("PLIRON_LFTR_KEEP", "1")]).unwrap();
+    assert_eq!(child_count(&on, "LOOPINSTS=") + 1, child_count(&off, "LOOPINSTS="), "{off}\n{on}");
+}
+
+/// The `montgomery` limb shape with the low half read by `ireduce` next to
+/// the `isplit`, compiled with `PLIRON_EGSAFE_I128=1` (the egraph sees the
+/// `i128`): prints how many `imul`s the loop holds.
+#[test]
+#[ignore]
+fn egsafe_i128_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "function %mac(i64, i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 0
+    v40 = uextend.i128 v3
+    v41 = icmp ult v4, v2
+    brif v41, block1(v4, v4), block2(v4)
+
+block1(v5: i64, v6: i64):
+    v9 = iconst.i64 8
+    v10 = imul v5, v9
+    v11 = iadd v0, v10
+    v12 = iadd v1, v10
+    v13 = load.i64 notrap v11
+    v14 = load.i64 notrap v12
+    v15 = uextend.i128 v13
+    v16 = imul v15, v40
+    v17 = uextend.i128 v14
+    v18 = iadd v16, v17
+    v30, v31 = isplit v18
+    v32 = ireduce.i64 v18
+    v33 = iadd v6, v32
+    v34 = icmp ugt v32, v33
+    v35 = uextend.i64 v34
+    store notrap v33, v12
+    v36 = iadd v31, v35
+    v7 = iconst.i64 1
+    v8 = iadd v5, v7
+    v23 = icmp ult v8, v2
+    brif v23, block1(v8, v36), block2(v36)
+
+block2(v24: i64):
+    return v24
+}",
+    );
+    println!("{asm}");
+    println!("IMUL={}", loop_insts(&asm, "mul").iter().filter(|l| l.starts_with("imul")).count());
+}
+
+#[test]
+fn egsafe_i128_keeps_the_low_limb_on_the_wide_multiply() {
+    // `PLIRON_EGSAFE_I128=1` (opt-in): `ireduce` pushed through an `i128`
+    // `iadd`/`imul` (`extends.isle`) built a second, narrow `imul` for the
+    // low limb next to the `mulq` whose high half stays live: num-bigint's
+    // `montgomery` ran +34% instructions. The push-down takes sources of at
+    // most 64 bits.
+    let Some(on) = run_child_test("egsafe_i128_child", &[("PLIRON_EGSAFE_I128", "1")]) else {
+        return;
+    };
+    assert_eq!(child_count(&on, "IMUL="), 0, "{on}");
+}

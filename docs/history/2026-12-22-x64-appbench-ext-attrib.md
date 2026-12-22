@@ -792,3 +792,128 @@ then, so the keep rule did not apply. Result: bigint 546.8M alone and
   understood first.
 - 8.2 item 3 (one copy a trip, 19.05M), the outer loop's saturated-end
   test, and `div_rem_core` (+3.07M) are not attributed further.
+
+## 9. The egraph and `i128`; a narrow `indvars2` rule
+
+### 9.1 Why `i128` skips the egraph
+
+- `Context::egraph_safe` (vendored `context.rs`) refuses a function with
+  any value wider than 64 bits. It came in on 2026-10-14, after a panic
+  in rustc_ty_utils' `layout_of_enum` in the stage2 build; the rule that
+  panicked was never named.
+- It is conservatism, not a design limit:
+  - The ISLE prelude's `ty_mask`, `ty_lane_mask`, `ty_smin` and
+    `ty_smax` expect at most 64 bits. Every upstream rule that uses them
+    is guarded (`fits_in_64`, `ty_int`).
+  - `iconst` cannot be `i128`. The `iconst_u ty` / `iconst_s ty`
+    extractors never bind `ty = i128`; the prelude builds wide constants
+    by extension.
+  - The pliron helpers (`pliron_ishl_clears`, `pliron_band_clears`,
+    `pliron_field_clear`, `lowbits`) check the width or are correct
+    modulo 2^128.
+- Probe `PLIRON_EGSAFE_I128=1` (opt-in): a scalar `i128` no longer counts
+  as wide. aarch64 std and clcg (41,140 functions), `clif-check report
+  --check` under `PLIRON_VERIFY=full`: no panic, no mismatch, the same
+  inconclusive rows as without it; 209 functions change.
+
+### 9.2 What the egraph did to `montgomery` once it could see it
+
+Sweep `egi` (`EGSAFE_I128=1` alone): bigint **+34.4%**.
+
+1. **`ireduce` push-down.** `extends.isle` rewrites `ireduce (iadd x y)`
+   as `iadd (ireduce x) (ireduce y)`, and the same for `imul`, `isub`,
+   `ineg`, `bnot`, `band`, `bor`, `bxor`. With an `i128` source, the
+   narrow copy was extracted while the wide value stayed live for its
+   `isplit` high half: an `imul` for the low limb next to the `mulq`, and
+   a `lea`. The rules now take sources of at most 64 bits. This is
+   byte-identical without the knob. bigint +34% -> +4.53%.
+2. **The egraph undoes `postinc_ne`.** `postinc_ne` puts a count loop's
+   test on the stepped register, `i + 1 != n + 1`, with `n + 1` hoisted.
+   Upstream `icmp.isle` (`a + k != b + k` -> `a != b`, subsumed) and
+   `cprop.isle` (`x + K1 != y + K2` -> `x != y + (K2 - K1)`) cancel it
+   again. The result is `lea 1(%i), %t; cmp %n, %i; mov %t, %i` on the
+   back edge (aarch64: `add; cmp; mov`).
+   - This is not specific to `i128`. It happens in every function the
+     egraph sees, wherever `postinc_ne` fired with a runtime bound.
+     `montgomery` met it only because no egraph ran there before.
+   - `PLIRON_LFTR_KEEP=1` (opt-in, `pliron_cmp_cancel_ok`) keeps the
+     compare when one side has another use (the back-edge argument) and
+     the other is used once and available in a strictly dominating block.
+     Alone: hashbrown -0.65%, the rest unchanged. aarch64 corpus: std
+     -31, clcg -767 weighted.
+3. **The entry guard.** The early egraph writes `0 <u n` as `n != 0`, so
+   `postinc_ne` could not prove `p <= n` on entry ("entry not provably <=
+   bound"). `PLIRON_POSTINC_NEZ=1` (opt-in) reads `n != 0` (and `0 != n`,
+   `== 0` on the other side) as that guard. With all three, `montgomery`'s
+   first limb loop is back to 11 instructions.
+
+The cost outside x86-64: aarch64 std weighted +0.29% under `EGSAFE_I128`
+(clcg -6.3%, nearly all in the generated `constructor_simplify`).
+- core's `Big64x20::mul_digits` goes from 3,182 to 25,749 weighted, but
+  its static count drops (200 -> 185). The egraph-on CFG gives the outer
+  digit loop two headers: the `a == 0` `continue` re-enters at one, the
+  other latches at the second. The static weight model then counts the
+  inner limb loop at depth 3.
+- In execution it is the same loop plus one extra end test per digit:
+  the iterator's and the index's end tests are no longer merged.
+- dragon's `mul_pow10` goes 730 -> 1,615 weighted.
+
+No held-out aarch64 exact counts were taken: `EGSAFE_I128` stays a probe.
+
+### 9.3 `indvars2`: what separates `montgomery` from lz4
+
+- **montgomery** (`b[i] += a[i] * k + carry`, two arrays, one index).
+  The second `indvars` round (after `slp`'s licm) keeps `b + i*8` (its
+  base stays live in the loop) and makes `a + i*8` a pointer, because
+  that evicts `a`. `ivelim` then moves the exit test onto the pointer
+  (`p + 8 <u end`, with a saturating `end`). `ivrefold` rebases the
+  pointer on `b`'s byte offset, which brings `a` back into the loop.
+  What is left: two `lea`s a trip and a pointer end test.
+- **lz4** (`compress_internal`): one base. Without `indvars2`, `input +
+  cur` is computed, held across the loop and spilled. With it, the
+  accesses fold `(base, idx)`.
+- **Rule, `PLIRON_INDUCT2_SHARED=1`** (opt-in; scaled-addressing
+  targets). A memory-only `base + i*K` (also allowed: passed out of the
+  loop, or through a header param that carries it out) is not made a
+  pointer when another `base2 + i*K2` of the same `i` keeps its
+  `(base2, i, K2)` form. The loop keeps the index register either way,
+  so the pointer is only a second induction variable. Test
+  `tests/indvars_shared.rs` (fails with the knob off).
+- A first version also counted a bare `i*K` key. That covers
+  single-array loops too, which is not the shape: aarch64 clcg had 143
+  functions changed (67 worse) against 20 (3 worse) for the final rule.
+
+### 9.4 Measured (13 x86-64 workloads, exact instructions, checksums equal)
+
+| spec | bigint | elsewhere | `.text` app / ext |
+|---|---|---|---|
+| `INDUCT2_SHARED=1` | **-3.82%** (530.15M -> 509.90M) | hashbrown -1.32%, none worse | -96 / -16 B |
+| + `STEPSINK=1` | **-7.31%** (491.41M, about 1.066x LLVM) | hashbrown -0.84%, petgraph +0.11% | -96 / -32 B |
+| `LFTR_KEEP=1` + `INDUCT2_SHARED=1` | -3.82% | hashbrown -0.97% | -176 / -32 B |
+| `LFTR_KEEP=1` alone | 0 | hashbrown -0.65% | -80 / -16 B |
+| `EGSAFE_I128=1 LFTR_KEEP=1` | +4.53% | hashbrown -1.17%, lz4 -0.40%, regex -0.15%, petgraph +0.33% | -8.5 / -6.0 KB |
+| + `POSTINC_NEZ=1 INDUCT2_SHARED=1` | -6.59% | hashbrown -2.24%, lz4 -0.40%, regex -0.15%, petgraph +0.35% | -8.6 / -6.1 KB |
+
+- x86-64 appbench-ext corpus, static weighted: `INDUCT2_SHARED` -0.04%
+  (4 functions: hashbrown `rehash_in_place` x2 -2.7%, montgomery +20, one
+  rustfft -2).
+- aarch64 corpora: std unchanged, clcg -0.05% weighted (20 functions, 3
+  worse, the worst +953 on 520k).
+- With every knob off, the default is byte-identical (the base `.text`
+  hashes match before and after).
+
+### 9.5 What is left
+
+- **`INDUCT2_SHARED` is the flip candidate.** On x86-64 it costs nothing
+  measured. It needs an `_X64` scope (`indvars::run` takes `amode_scale`,
+  not the target), an x86-64 `gate --full`, and the corpus.
+- **`EGSAFE_I128` as a default.** Every `i128` function gets the egraph;
+  the risks:
+  - petgraph +0.35% is not attributed;
+  - the remaining bigint gap, against `SHARED` + `STEPSINK`
+    (-6.59% vs -7.31%): loop B at 13, the pre-increment compare against
+    a bound `postinc_ne` does not take;
+  - aarch64 `mul_digits`' two-header outer loop. Before any aarch64
+    default, the held-out exact counts.
+- **`div_rem_core`** (+3.07M) and the high-word copy (8.2 item 3): not
+  attributed.

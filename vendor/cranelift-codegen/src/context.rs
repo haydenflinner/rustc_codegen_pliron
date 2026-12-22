@@ -8905,9 +8905,16 @@ impl Context {
     /// ≤64), so a >64-bit scalar or >64-lane vector anywhere in the
     /// function panics the whole pass. rustc emits i128 routinely.
     pub fn egraph_safe(&self) -> bool {
+        // PLIRON (`PLIRON_EGSAFE_I128=1`, opt-in): a scalar `i128` does not
+        // count as wide. The upstream rules that compute a type's mask or
+        // bounds are guarded `fits_in_64`, and `iconst_u`/`iconst_s` build an
+        // `i128` constant by extension (rules tagged `i128`).
+        static I128: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let i128_ok = *I128.get_or_init(|| std::env::var("PLIRON_EGSAFE_I128").as_deref() == Ok("1"));
         let ok = |v: crate::ir::Value| {
             let ty = self.func.dfg.value_type(v);
-            (ty.is_vector() || ty.bits() <= 64) && ty.lane_count() <= 64
+            ((ty.is_vector() || ty.bits() <= 64) && ty.lane_count() <= 64)
+                || (i128_ok && ty == crate::ir::types::I128)
         };
         if self.func.dfg.values().all(ok) {
             return true;

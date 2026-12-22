@@ -255,9 +255,13 @@
 (rule (simplify (ne ty1 (isub ty2 x k1@(iconst _ _)) k2@(iconst _ _)))
       (ne ty1 x (iadd ty2 k2 k1)))
 ;; `x + K1 == y + K2` --> `x == y + (K2 - K1)`
-(rule (simplify (eq ty1 (iadd ty2 x k1@(iconst _ _)) (iadd ty3 y k2@(iconst _ _))))
+;; PLIRON (`PLIRON_LFTR_KEEP=1`): not for a loop test on a stepped register
+;; against a hoisted bound (`pliron_cmp_cancel_ok`, icmp.isle).
+(rule (simplify (eq ty1 a@(iadd ty2 x k1@(iconst _ _)) b@(iadd ty3 y k2@(iconst _ _))))
+      (if-let true (pliron_cmp_cancel_ok a b))
       (eq ty1 x (iadd ty2 y (isub ty3 k2 k1))))
-(rule (simplify (ne ty1 (iadd ty2 x k1@(iconst _ _)) (iadd ty3 y k2@(iconst _ _))))
+(rule (simplify (ne ty1 a@(iadd ty2 x k1@(iconst _ _)) b@(iadd ty3 y k2@(iconst _ _))))
+      (if-let true (pliron_cmp_cancel_ok a b))
       (ne ty1 x (iadd ty2 y (isub ty3 k2 k1))))
 ;; An icmp rule normalizes (eq sub sub), so we don't need to handle it here.
 

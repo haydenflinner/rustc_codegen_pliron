@@ -1390,6 +1390,39 @@ time, memory, code size, stack frames) in ~20 min and writes
   1.062x LLVM) but lz4 +3.73%, so neither is a default. Test
   `carbon_x64_parity::step_sink_moves_a_loop_step_below_its_folded_reads`;
   `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §8.
+- `PLIRON_INDUCT2_SHARED=1` (opt-in, 2026-12-22; targets with scaled
+  addressing) — `indvars` leaves `base + i*{1,2,4,8}` (memory only, or
+  passed out of the loop) in `(base, i, K)` form even when a pointer would
+  evict `base`, if another array indexed by the same `i` keeps its form:
+  the index register stays anyway, so the pointer is a second induction
+  variable, which `ivrefold` later rebased on the index (`base` back in the
+  loop, end test `base + off + 8 <u end`: two `lea`s a trip on x86-64).
+  num-bigint `montgomery`'s `a[i]`/`b[i]` limb loop. x86-64 exact
+  instructions: bigint_modpow -3.82%, hashbrown_100k -1.32%, the other
+  eleven unchanged (lz4, the case for `indvars2`, too); with
+  `PLIRON_STEPSINK=1` bigint -7.31% (petgraph +0.11%). aarch64 corpus:
+  std unchanged, clcg weighted -0.05%. Test `tests/indvars_shared.rs`;
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §9.
+- `PLIRON_EGSAFE_I128=1` (opt-in probe, vendored Cranelift) — the egraph
+  (pipeline and compile path) also takes functions with a live scalar
+  `i128`; `PLIRON_EGSAFE_LIVE` still skips wider values and vectors over
+  64 lanes. The skip was conservatism: no rule mis-handles `i128` (41,140
+  aarch64 corpus functions replay clean under `PLIRON_VERIFY=full`). The
+  `ireduce` push-down (`extends.isle`) now takes sources of at most 64
+  bits (otherwise montgomery +34%). With `PLIRON_LFTR_KEEP=1
+  PLIRON_POSTINC_NEZ=1 PLIRON_INDUCT2_SHARED=1`: bigint -6.59%,
+  hashbrown -2.24%, lz4 -0.40%, regex -0.15%, petgraph +0.35%, `.text`
+  -8.6 / -6.1 KB; aarch64 std weighted +0.29% (core's `Big64x20::mul_digits`
+  gets a two-header outer loop: one extra end test a digit, weighted 8x by
+  the static depth model), so not a default. `PLIRON_LFTR_KEEP=1`
+  (opt-in, vendored egraph): the `a + k == b + k` cancels leave a loop test
+  on a stepped register against a hoisted `n + k` (`postinc_ne`'s, which
+  every egraph undid: `lea; cmp; mov` on the back edge); hashbrown -0.65%
+  alone. `PLIRON_POSTINC_NEZ=1` (opt-in): `postinc_ne` also reads an entry
+  guard `n != 0` as `0 <u n` (the egraph's form of it). Tests
+  `carbon_x64_parity::{egsafe_i128_keeps_the_low_limb_on_the_wide_multiply,
+  lftr_keep_leaves_the_loop_test_on_the_stepped_register}`; §9 of the same
+  history file.
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s

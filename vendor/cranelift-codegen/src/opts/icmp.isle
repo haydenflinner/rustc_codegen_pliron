@@ -18,21 +18,35 @@
 ;; This applies for arbitrary expressions, not just constants, so we need to
 ;; check all possible orderings since nothing normalizes it.
 
-(rule (simplify (eq ty (iadd _ a k) (iadd _ b k)))
+;; PLIRON (`PLIRON_LFTR_KEEP=1`, opt-in): `pliron_cmp_cancel_ok` keeps
+;; `a+k != b+k` when `a+k` has another use and `b+k` is used once and
+;; computed in a block that strictly dominates `a+k`'s (the loop test that
+;; `postinc_ne` puts on the stepped register against a hoisted `n+1`).
+;; Cancelling saves only the hoisted add and keeps `a` live next to `a+k`
+;; (x86-64: `lea; cmp; mov` on the back edge instead of `inc; cmp`).
+(rule (simplify (eq ty x@(iadd _ a k) y@(iadd _ b k)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (eq ty a b)))
-(rule (simplify (eq ty (iadd _ a k) (iadd _ k b)))
+(rule (simplify (eq ty x@(iadd _ a k) y@(iadd _ k b)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (eq ty a b)))
-(rule (simplify (eq ty (iadd _ k a) (iadd _ b k)))
+(rule (simplify (eq ty x@(iadd _ k a) y@(iadd _ b k)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (eq ty a b)))
-(rule (simplify (eq ty (iadd _ k a) (iadd _ k b)))
+(rule (simplify (eq ty x@(iadd _ k a) y@(iadd _ k b)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (eq ty a b)))
-(rule (simplify (ne ty (iadd _ a k) (iadd _ b k)))
+(rule (simplify (ne ty x@(iadd _ a k) y@(iadd _ b k)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (ne ty a b)))
-(rule (simplify (ne ty (iadd _ a k) (iadd _ k b)))
+(rule (simplify (ne ty x@(iadd _ a k) y@(iadd _ k b)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (ne ty a b)))
-(rule (simplify (ne ty (iadd _ k a) (iadd _ b k)))
+(rule (simplify (ne ty x@(iadd _ k a) y@(iadd _ b k)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (ne ty a b)))
-(rule (simplify (ne ty (iadd _ k a) (iadd _ k b)))
+(rule (simplify (ne ty x@(iadd _ k a) y@(iadd _ k b)))
+      (if-let true (pliron_cmp_cancel_ok x y))
       (subsume (ne ty a b)))
 
 ;; To avoid repeating all the above rules again, normalize isub to iadd

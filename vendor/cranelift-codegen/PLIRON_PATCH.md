@@ -5319,7 +5319,6 @@ A loop step sinks to its first use where the egraph did not run
 - Test `pliron-clif-opt/tests/carbon_x64_parity.rs`
   `step_sink_moves_a_loop_step_below_its_folded_reads` (a reduced
   `add_mul_vvw` loop, 12 -> 11 instructions).
-||||||| parent of b632667e (WIP fnalign (not for push))
 
 Function entry alignment only where a loop pad needs it (2026-12-22; knob
 `PLIRON_FNALIGN_LOOPONLY=1`, opt-in, aarch64; `isa/aarch64/inst/mod.rs`
@@ -5339,3 +5338,37 @@ Function entry alignment only where a loop pad needs it (2026-12-22; knob
   (every function holding a pad `nop` starts on 16; with the
   `require_alignment` change reverted, 8 padded functions of `tests/std`
   start off 16).
+
+`egraph_safe` lets a scalar `i128` through (2026-12-22; knob
+`PLIRON_EGSAFE_I128=1`, opt-in, a probe; `context.rs`):
+- The blanket skip (2026-10-14, after a panic in the stage2 build whose
+  rule was never named) is conservatism, not a limit of the rules: the
+  ISLE prelude's `ty_mask`/`ty_smin`/`ty_smax` panic above 64 bits, and
+  every rule that uses them is guarded (`fits_in_64`, `ty_int`);
+  `iconst` cannot be `i128`, so the `iconst_u ty` extractors never bind
+  it. aarch64 std + clcg replay (`report --check`, `PLIRON_VERIFY=full`,
+  41,140 functions): no panic, no mismatch.
+- `ireduce` pushed through `iadd`/`isub`/`imul`/`ineg`/`bnot`/`band`/
+  `bor`/`bxor` (`extends.isle`) now takes sources of at most 64 bits.
+  With an `i128` the narrow copy was extracted while the wide value stayed
+  live for its `isplit` high half: num-bigint's `montgomery` limb loop got
+  an `imul` next to the `mulq` (+34% instructions). Byte-identical without
+  the knob (no `i128` reaches the egraph).
+- Test `pliron-clif-opt/tests/carbon_x64_parity.rs`
+  `egsafe_i128_keeps_the_low_limb_on_the_wide_multiply` (fails without the
+  `extends.isle` guard).
+
+The `a + k == b + k` cancels keep a loop test on a stepped register
+(2026-12-22; knob `PLIRON_LFTR_KEEP=1`, opt-in; `opts/icmp.isle`,
+`opts/cprop.isle`, `pliron_cmp_cancel_ok` in `opts.rs`):
+- `eq`/`ne` of `a + k` and `b + k` (and `cprop`'s `x + K1 == y + K2`)
+  is left alone when one side has another use and the other is used once
+  and available in a block that strictly dominates the first's: the test
+  `postinc_ne` puts on the stepped register against a hoisted `n + 1`.
+  Cancelled, it saved only the hoisted add and kept `i` live next to
+  `i + 1`: `lea 1(%i), %t; cmp %n, %i; mov %t, %i` on the back edge
+  (aarch64 `add; cmp; mov`). Every function the egraph sees; montgomery
+  met it once `PLIRON_EGSAFE_I128` let the egraph in.
+- Test `pliron-clif-opt/tests/carbon_x64_parity.rs`
+  `lftr_keep_leaves_the_loop_test_on_the_stepped_register` (one
+  instruction fewer in the loop).
