@@ -1323,7 +1323,21 @@ pub fn count(
         // `PLIRON_COUNT_SWAP=1` it stays unswapped, which every consumer
         // then reads as a test it does not model (`slice::reverse`'s
         // `while i < n` is `icmp ugt n, i`: loopvec bailed on `ugt`).
-        let stay = if pliron_cfg::env_is("PLIRON_COUNT_SWAP", "1") { stay.swap_args() } else { stay };
+        // `PLIRON_COUNT_SWAP_ONEEXIT=1`: only for a loop with no other
+        // live exit (the edges left lead to dead ends or are never
+        // taken). The swap was for `slice::reverse`; what else it opened
+        // in regex-syntax was `loopvec`'s early-exit conversion of
+        // `[ClassUnicodeRange]` equality (two `i32` compares per element,
+        // about 270 instructions per loop, LLVM keeps it scalar): SIZ
+        // regex-syntax +2.3% (docs/history/2026-12-21-memstride.md).
+        let swap = pliron_cfg::env_is("PLIRON_COUNT_SWAP", "1")
+            && (!pliron_cfg::env_is("PLIRON_COUNT_SWAP_ONEEXIT", "1")
+                || info.exits.iter().all(|&e| {
+                    (e.inst == exit.inst && e.slot == exit.slot)
+                        || never_taken(func, e)
+                        || deadend(func, edge_dest(func, e))
+                }));
+        let stay = if swap { stay.swap_args() } else { stay };
         (iv_side(func, info, kinds, y)?, bound_of(x)?, stay)
     };
     let Param::Step(step) = kinds[idx] else {

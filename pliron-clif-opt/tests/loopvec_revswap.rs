@@ -5,6 +5,11 @@
 //! 200k-element reverses ran a scalar swap; LLVM vectorizes them with
 //! `ldp q; ext; stp q`. Checked against the interpreter at trip counts
 //! around each vector tier.
+//!
+//! `PLIRON_COUNT_SWAP_ONEEXIT=1`: the swap only for a loop without another
+//! live exit. A slice equality over a two-field struct (regex-syntax's
+//! `[ClassUnicodeRange]`) has the same `n > i` test and an early exit;
+//! with the swap loopvec converted it at about 270 instructions a loop.
 
 use cranelift_codegen::ir::{Function, Opcode};
 use cranelift_codegen::isa::{CallConv, TargetFrontendConfig};
@@ -14,8 +19,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use target_lexicon::PointerWidth;
 
 fn run_vec(f: &mut Function) -> usize {
-    // The knob is parsed once per process; every test here wants it on.
+    // The knobs are parsed once per process; every test here wants them on.
     unsafe { std::env::set_var("PLIRON_COUNT_SWAP", "1") };
+    unsafe { std::env::set_var("PLIRON_COUNT_SWAP_ONEEXIT", "1") };
     pliron_clif_opt::loopvec::run(
         f,
         &mut Analysis::default(),
@@ -111,4 +117,62 @@ fn reverse_swap_matches_the_interpreter() {
     if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
         panic!("masked n: {m}\n---- after\n{}", after.display());
     }
+}
+
+/// `[(u32, u32)]` equality on two stack slots, the bound on the left
+/// (`n > i`), an index and a pointer stepping together as rustc lowers it:
+/// each field exits early to `block4` on a mismatch. With the swap alone
+/// loopvec converts it (this test fails without `ONEEXIT`).
+fn pair_eq() -> &'static str {
+    "function %f(i64) -> i8 {
+    ss0 = explicit_slot 1024, align = 16
+    ss1 = explicit_slot 1024, align = 16
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v2 = stack_addr.i64 ss1
+    v30 = iconst.i64 63
+    v3 = band v0, v30
+    v4 = iconst.i64 0
+    v20 = iconst.i64 3
+    v21 = iconst.i64 4
+    v22 = iconst.i64 8
+    v23 = iconst.i64 1
+    jump block1(v4, v2)
+block1(v5: i64, v6: i64):
+    v7 = icmp ugt v3, v5
+    brif v7, block2, block5
+block2:
+    v8 = ishl v5, v20
+    v9 = iadd v1, v8
+    v10 = load.i32 notrap v9
+    v11 = load.i32 notrap v6
+    v12 = icmp eq v10, v11
+    brif v12, block3, block4
+block3:
+    v13 = iadd v9, v21
+    v14 = load.i32 notrap v13
+    v15 = iadd v6, v21
+    v16 = load.i32 notrap v15
+    v17 = icmp eq v14, v16
+    brif v17, block6, block4
+block6:
+    v18 = iadd v5, v23
+    v19 = iadd v6, v22
+    jump block1(v18, v19)
+block4:
+    v24 = iconst.i8 0
+    return v24
+block5:
+    v25 = iconst.i8 1
+    return v25
+}"
+}
+
+#[test]
+fn early_exit_loop_with_bound_on_the_left_stays_scalar() {
+    let before = cranelift_reader::parse_functions(pair_eq()).unwrap().remove(0);
+    let mut after = before.clone();
+    let k = run_vec(&mut after);
+    assert_eq!(k, 0, "converted\n{}", after.display());
+    assert_eq!(vector_ops(&after), 0, "vector loads\n{}", after.display());
 }
