@@ -151,6 +151,14 @@ static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
 static PLIRON_AARCH64_TARGET: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// PLIRON: `PLIRON_FNALIGN_LOOPONLY=1` (opt-in, aarch64): functions are
+/// aligned to 4 bytes unless their code asks for more (a padded loop head,
+/// a constant pool), instead of the 16-byte preferred entry alignment.
+pub fn pliron_fnalign_looponly() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_FNALIGN_LOOPONLY").as_deref() == Ok("1"))
+}
+
 /// PLIRON: the backend says once, before it compiles anything, whether the
 /// build targets x86-64. Knobs that were measured there only
 /// (`PLIRON_MASKZX`, `PLIRON_X64_MULHILO`,

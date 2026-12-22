@@ -10,7 +10,7 @@
 #   nostd std unwind asm unroll licm loadpre pairfuse zext128 shani atomic128 edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
-#   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
+#   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
@@ -1406,6 +1406,284 @@ t_applestackargs() {
 
 # r[verify front.fn.attrs]
 # r[verify native.obj.align]
+t_fnalign() {
+  # #[rustc_align(N)] reaches the object: plain fns and dyn shims.
+  rustc $BE --edition 2021 tests/fnalign/main.rs -o $out/fnalign$exe && $out/fnalign$exe && \
+  rustc $BE --edition 2021 -O tests/fnalign/main.rs -o $out/fnalign$exe && $out/fnalign$exe
+}
+
+# r[verify front.abi.internal]
+# r[verify clif.lower.tailcc]
+# r[verify clif.lower.tailcc.except]
+# r[verify clif.lower.byval]
+t_rusttailcc() {
+  # extern "tail" with byval (OnStack) aggregates: StructArgument exists
+  # only on SysV x86-64; arm64 and Windows pass them as plain pointers.
+  rustc $BE $stockcfg --edition 2021 --cfg aarch64 tests/rusttailcc/main.rs -o $out/rusttailcc$exe && $out/rusttailcc$exe >/dev/null 2>&1 && \
+  rustc $BE $stockcfg --edition 2021 --cfg aarch64 -O tests/rusttailcc/main.rs -o $out/rusttailcc$exe && $out/rusttailcc$exe >/dev/null 2>&1
+}
+
+t_asmlabels() {
+  # GAS numeric local labels with a leading zero (`01b`); aarch64 only.
+  [ "$(uname -m)" = arm64 ] || return 0
+  rustc $BE --edition 2021 tests/asmlabels/main.rs -o $out/asmlabels$exe
+}
+
+# r[verify front.abi.variadic]
+# r[verify native.win.crtfree]
+t_cvariadic() {
+  # C-variadic defs: va_list layout per target; VaList forwarded to libc.
+  if [[ -z "$exe" ]]; then
+    rustc $BE --edition 2024 tests/cvariadic/main.rs -o $out/cvariadic$exe && $out/cvariadic$exe && \
+    rustc $BE --edition 2024 -O tests/cvariadic/main.rs -o $out/cvariadic$exe && $out/cvariadic$exe
+    return
+  fi
+  # Windows: `vsnprintf` isn't in the MSVC import libs here — msvcrt.lib
+  # weak-aliases it to `_vsnprintf`, which lives only in the WinSDK's
+  # legacy_stdio_definitions.lib (absent on this box), and ucrt.lib has
+  # no import entry at all. The DLL itself exports it, so link CRT-free
+  # against mkwinlibs' synthesized implibs instead.
+  local libs=target/winlibs
+  if [[ ! -f $libs/msvcrt.lib ]]; then
+    uv run --no-project tools/mkwinlibs/mkwinlibs.py $libs \
+      || python tools/mkwinlibs/mkwinlibs.py $libs \
+      || py -3 tools/mkwinlibs/mkwinlibs.py $libs
+  fi
+  PLIRON_CRTFREE=1 rustc $BE --edition 2024 -Clinker=rust-lld -Lnative=$libs tests/cvariadic/main.rs -o $out/cvariadic$exe && $out/cvariadic$exe && \
+  PLIRON_CRTFREE=1 rustc $BE --edition 2024 -O -Clinker=rust-lld -Lnative=$libs tests/cvariadic/main.rs -o $out/cvariadic$exe && $out/cvariadic$exe
+}
+
+t_narrowlsr() {
+  # aarch64 add-with-lsr fold on i8/i16 operands (fuzz 1939/3441).
+  rustc $BE --edition 2021 tests/narrowlsr/main.rs -o $out/narrowlsr$exe && $out/narrowlsr$exe && \
+  rustc $BE --edition 2021 -O tests/narrowlsr/main.rs -o $out/narrowlsr$exe && $out/narrowlsr$exe
+}
+
+# r[verify clif.vendor.jt]
+t_narrowext() {
+  # aarch64 clean-narrow-int facts (PLIRON_NARROWEXT) and shared br_table
+  # edge blocks (PLIRON_EDGEDEDUP): both default-on; also force-on and
+  # kill-switch (=0) legs.
+  rustc $BE --edition 2021 -O tests/narrowext/main.rs -o $out/narrowext$exe && $out/narrowext$exe >/dev/null && \
+  PLIRON_NARROWEXT=1 PLIRON_EDGEDEDUP=1 rustc $BE --edition 2021 -O tests/narrowext/main.rs -o $out/narrowext$exe && $out/narrowext$exe >/dev/null && \
+  PLIRON_NARROWEXT=0 PLIRON_EDGEDEDUP=0 rustc $BE --edition 2021 -O tests/narrowext/main.rs -o $out/narrowext$exe && $out/narrowext$exe >/dev/null && \
+  PLIRON_NARROWEXT=1 PLIRON_EDGEDEDUP=1 rustc $BE --edition 2021 tests/narrowext/main.rs -o $out/narrowext$exe && $out/narrowext$exe >/dev/null
+}
+
+t_cmp3() {
+  # Ordering / Option<Ordering> tests folded through three-way-compare
+  # joins (PLIRON_CMP3, default on): every test form, int/float boundaries,
+  # derived lexicographic structs, sort/binary_search. Checksum pinned from
+  # stock. Legs: defaults, force-on, kill-switch.
+  local want=6973952887107744103
+  rustc $BE --edition 2021 -O tests/cmp3/main.rs -o $out/cmp3$exe && [[ "$($out/cmp3$exe)" == $want ]] && \
+  PLIRON_CMP3=1 rustc $BE --edition 2021 -O tests/cmp3/main.rs -o $out/cmp3$exe && [[ "$($out/cmp3$exe)" == $want ]] && \
+  PLIRON_CMP3=0 rustc $BE --edition 2021 -O tests/cmp3/main.rs -o $out/cmp3$exe && [[ "$($out/cmp3$exe)" == $want ]] && \
+  PLIRON_CMP3=1 rustc $BE --edition 2021 tests/cmp3/main.rs -o $out/cmp3$exe && [[ "$($out/cmp3$exe)" == $want ]]
+}
+
+t_floatminmax() {
+  # f32/f64 `max`/`min` bit-exactness: the `maximum_number_nsz`/
+  # `minimum_number_nsz` intrinsics must reach the `llvm.maxnum`/`minnum`
+  # lowering chain, not the fallback MIR body — the fallback is spec-legal
+  # but returns the second operand on ±0 ties where stock (aarch64
+  # `fmaxnm`) deterministically orders +0 > -0. Checksum pinned from stock;
+  # the test also self-asserts the spec-determined NaN cases. Legs:
+  # defaults, inline chain force-on, kill-switch (libm libcalls), -O0-ish.
+  local want_aarch64=6599552506581394963 want_x86=8082481507239276709 want
+  # The zero-tie pin is target-specific stock semantics. x86 stock uses the
+  # second operand on a tie (maxsd/minsd) and the first NaN when both inputs
+  # are NaN; aarch64 stock canonicalizes zero ties. Both are valid nsz
+  # choices, so the stock binary selects the oracle.
+  rustc --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax-stock$exe || return 1
+  local stockout stockrc
+  if stockout=$($out/floatminmax-stock$exe 2>/dev/null); then stockrc=0; else stockrc=$?; fi
+  case "$stockout" in
+    $want_aarch64) want=$want_aarch64 ;;
+    $want_x86) want=$want_x86 ;;
+    *)
+      echo "floatminmax: skipped (stock rustc has unrecognized min/max semantics on this host)"
+      return 0
+      ;;
+  esac
+  if [[ $stockrc != 0 ]]; then
+    echo "floatminmax: skipped (stock rustc assertions failed on this host)"
+    return 0
+  fi
+  rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+  [[ "$($out/floatminmax$exe)" == $want ]] || return 1
+  PLIRON_FMINMAX=1 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+  [[ "$($out/floatminmax$exe)" == $want ]] || return 1
+  # The libcall kill-switch exposes the host libm's own tie/NaN choices. On
+  # x86 glibc those are neither stock LLVM's nor internally consistent across
+  # min/max; it remains a valid nsz experiment but is not a bit-parity path.
+  if [[ $want != $want_x86 ]]; then
+    PLIRON_FMINMAX=0 rustc $BE --edition 2021 -O tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+    [[ "$($out/floatminmax$exe)" == $want ]] || return 1
+  fi
+  PLIRON_FMINMAX=1 rustc $BE --edition 2021 tests/floatminmax/main.rs -o $out/floatminmax$exe || return 1
+  [[ "$($out/floatminmax$exe)" == $want ]]
+}
+
+t_sretnosync() {
+  # PLIRON_SROA_SRETNOSYNC=1 (opt-in): sroa skips the writeback of a split
+  # temporary before a call whose only pin on it is its whole sret argument
+  # (a call's destination is uninitialized when the call starts). Shapes: a
+  # dispatch loop refilling one sret destination, a destination built in
+  # place then refilled, an unwinding call into a live destination.
+  # Checksum pinned from stock. Legs: defaults, opt-in (which must skip at
+  # least one writeback), kill-switch.
+  local want=16546534420139252717
+  # Windows skips the unwinding leg (stock-SEH catch_unwind); the hash differs.
+  [[ -n "$stockcfg" ]] && want=3536152279510845128
+  # `Flow` has 19 scalar slices ([Val; 8] + tag + target + n), above the
+  # default `PLIRON_SROA_MAXSLICES=16` cap; raise the slice cap on the
+  # opt-in trace leg so SROA splits `Flow` and exercises SRETNOSYNC.
+  rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe && [[ "$($out/sretnosync$exe)" == $want ]] && \
+  PLIRON_SROA_MAXSLICES=32 PLIRON_SROA_SRETNOSYNC=1 PLIRON_TRACE=pliron::sroa=debug rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe 2> $out/sretnosync.log && [[ "$($out/sretnosync$exe)" == $want ]] && \
+  { grep -aq 'sret writeback skipped' $out/sretnosync.log || { echo "sretnosync: no writeback skipped" >&2; false; }; } && \
+  PLIRON_SROA_SRETNOSYNC=0 rustc $BE $stockcfg --edition 2021 -O tests/sretnosync/main.rs -o $out/sretnosync$exe && [[ "$($out/sretnosync$exe)" == $want ]]
+}
+
+t_bigtmp() {
+  # PLIRON_MEMCPYOPT_BIGTMP: driftsort_main's 4 KiB scratch, filled by an
+  # inlined memset in a temporary and copied whole into the slot drift::sort
+  # receives, is one slot (frame 4 KiB like LLVM's, not 8). memcpyopt's
+  # "tmp could promote" guard must not protect a temporary larger than
+  # sroa's MAX_SIZE. Output pinned from stock. Legs: defaults, the knob on
+  # (stack slots under 8 KiB), the knob off.
+  local want="300 8020576894555092059" s
+  rustc $BE --edition 2021 -O tests/bigtmp/main.rs -o $out/bigtmp$exe && [[ "$($out/bigtmp$exe)" == "$want" ]] || return 1
+  PLIRON_MEMCPYOPT_BIGTMP=1 PLIRON_FRAME_INFO=driftsort_main rustc $BE --edition 2021 -O tests/bigtmp/main.rs -o $out/bigtmp$exe 2> $out/bigtmp.fi && [[ "$($out/bigtmp$exe)" == "$want" ]] || return 1
+  s=$(sed -nE 's/^frame-info .*driftsort_main.*: slots=([0-9]+).*/\1/p' $out/bigtmp.fi | head -1)
+  [[ -n "$s" && "$s" -lt 8192 ]] || { echo "bigtmp: driftsort_main stack slots '${s}' (want < 8192)" >&2; return 1; }
+  PLIRON_MEMCPYOPT_BIGTMP=0 rustc $BE --edition 2021 -O tests/bigtmp/main.rs -o $out/bigtmp$exe && [[ "$($out/bigtmp$exe)" == "$want" ]]
+}
+
+t_fragcopyout() {
+  # PLIRON_SROA_FRAGCOPY_OUT=<min bytes>: an 80-byte struct of words, u32s
+  # and bools (FRAGCOPY's sub-word pieces) that stores build and one copy
+  # moves into a new Box is split, so the copy becomes the stores into the
+  # box and `make` keeps no stack slot (regex-syntax Properties::empty).
+  # Output pinned from stock. Legs: defaults, the rule at 64 (no slots in
+  # `make`), the rule off.
+  local want=14794945474585521765 s
+  rustc $BE --edition 2021 -O tests/fragcopyout/main.rs -o $out/fragcopyout$exe && [[ "$($out/fragcopyout$exe)" == "$want" ]] || return 1
+  PLIRON_SROA_FRAGCOPY_OUT=64 PLIRON_FRAME_INFO=4main4make rustc $BE --edition 2021 -O tests/fragcopyout/main.rs -o $out/fragcopyout$exe 2> $out/fragcopyout.fi && [[ "$($out/fragcopyout$exe)" == "$want" ]] || return 1
+  s=$(sed -nE 's/^frame-info .*4main4make: slots=([0-9]+).*/\1/p' $out/fragcopyout.fi | head -1)
+  [[ "$s" == 0 ]] || { echo "fragcopyout: make has stack slots '${s}' (want 0)" >&2; return 1; }
+  PLIRON_SROA_FRAGCOPY_OUT=0 rustc $BE --edition 2021 -O tests/fragcopyout/main.rs -o $out/fragcopyout$exe && [[ "$($out/fragcopyout$exe)" == "$want" ]]
+}
+
+t_pwritecut() {
+  # memcpyopt's dst-reader scan must not let a partial dst write on the
+  # copy-bypassing arm hide the tmp writes behind it: rejected leaves may
+  # update x, not tear the rest of the accepted leaf.
+  rustc $BE --edition 2021 -O tests/pwritecut/main.rs -o $out/pwritecut$exe &&
+    $out/pwritecut$exe | diff --strip-trailing-cr - tests/pwritecut/expected.out
+}
+
+t_nopcopy() {
+  # PLIRON_MEMCPYOPT_NOPCOPY (default on since 2026-12-13, `=0` off): erase
+  # `memcpy`/`memmove` whose dst
+  # and src resolve to the same `(base, offset)`. `phisimp` binding a
+  # block-parameter copy destination to its source leaves `memcpy(a, a)`;
+  # a surviving self-copy makes sroa refuse the alloca ("accesses: out of
+  # range / self-copy"), so `selfcopy`'s `Option<Fb>` temp round-trips
+  # through the stack. Legs: refusal present with the knob off (it is in
+  # `DEFAULT_ON`, so the off leg says `=0`), gone with it, identical output
+  # both ways (also against stock rustc).
+  rustc --edition 2021 -O tests/nopcopy/main.rs -o $out/nopcopy-stock$exe || return 1
+  PLIRON_MEMCPYOPT_NOPCOPY=0 PLIRON_STATS_WHY=1 PLIRON_SROA_WHYFN=selfcopy rustc $BE --edition 2021 -O -C codegen-units=1 tests/nopcopy/main.rs -o $out/nopcopy-off$exe 2> $out/nopcopy-off.why || return 1
+  grep -q "whyfn .* self-copy .*selfcopy" $out/nopcopy-off.why || { echo "nopcopy: expected sroa self-copy refusal without the fix" >&2; return 1; }
+  PLIRON_MEMCPYOPT_NOPCOPY=1 PLIRON_STATS_WHY=1 PLIRON_SROA_WHYFN=selfcopy rustc $BE --edition 2021 -O -C codegen-units=1 tests/nopcopy/main.rs -o $out/nopcopy-on$exe 2> $out/nopcopy-on.why || return 1
+  ! grep -q "whyfn .* self-copy .*selfcopy" $out/nopcopy-on.why || { echo "nopcopy: sroa self-copy refusal still present" >&2; return 1; }
+  diff <($out/nopcopy-stock$exe) <($out/nopcopy-off$exe) || { echo "nopcopy: output differs (off)" >&2; return 1; }
+  diff <($out/nopcopy-stock$exe) <($out/nopcopy-on$exe) || { echo "nopcopy: output differs (on)" >&2; return 1; }
+}
+
+t_sibcall() {
+  # PLIRON_SIBCALL (default on, aarch64): `call; return` becomes `return_call`
+  # on the platform ABIs and the internal `tail` one when nothing in the
+  # caller's frame is visible to the callee. The program hands a slot
+  # address to a callee, stores one in memory a callee reads, passes stack
+  # arguments, returns through sret, and keeps sixteen values live across a
+  # function that tail-calls a leaf (FASTCC must count the leaf's writes).
+  # Output pinned by stock rustc with the step off, by default, and on
+  # with 4 CGUs and the regalloc2 checker. On aarch64, `walk_even` must branch to
+  # `walk_odd`, and `slot_arg` / `slot_stored` / `stack_args` must still
+  # call theirs.
+  rustc --edition 2021 -O tests/sibcall/main.rs -o $out/sibcall-stock$exe || return 1
+  local v i=0
+  for v in "PLIRON_SIBCALL=0 CGU=1" " CGU=1" "PLIRON_SIBCALL=1 PLIRON_RA_CHECK=1 CGU=4"; do
+    i=$((i + 1))
+    env ${v% CGU=*} rustc $BE --edition 2021 -O -C codegen-units=${v##*CGU=} tests/sibcall/main.rs -o $out/sibcall$i$exe || return 1
+    [[ -n "$exe" ]] && continue
+    diff <($out/sibcall-stock$exe) <($out/sibcall$i$exe) || { echo "sibcall: output differs ($v)" >&2; return 1; }
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  local dis f
+  dis=$("$llvmod" -d --no-show-raw-insn $out/sibcall2$exe)
+  body() { awk -v f="$1" '$0 ~ "^[0-9a-f]+ <_*[^ ]*" f ">:$" {p=1; next} /^$/ {p=0} p' <<< "$dis"; }
+  body 9walk_even | grep -qE "\sb\s.*walk_odd>" || { echo "sibcall: walk_even does not branch to walk_odd" >&2; return 1; }
+  for f in "8slot_arg read_ptr" "11slot_stored read_held" "10stack_args 3ten"; do
+    body "${f% *}" | grep -qE "\sbl\s.*${f#* }>" || { echo "sibcall: ${f% *} lost its call to ${f#* }" >&2; return 1; }
+  done
+}
+
+t_mergefn() {
+  # PLIRON_MERGEFN: identical bodies of one CGU become one body with alias
+  # symbols, as LLVM's MergeFunctions does for stock rustc
+  # (`-Zmerge-functions=aliases`). Output pinned by stock rustc with the knob
+  # off, on, on with 4 CGUs, and on with `-Zmerge-functions=disabled`. In the
+  # 1-CGU object: the two `area` impls (direct and vtable calls), the two
+  # guards (landing pads), the two exports, `fib_a` / `fib_b` (each calls
+  # itself) and `wrap_a` / `wrap_b` (callers of two merged leaves) share an
+  # address; `call_a` / `call_b` (same code, different callee) do not, and
+  # nothing does under `-Zmerge-functions=disabled`.
+  rustc --edition 2021 -O tests/mergefn/main.rs -o $out/mergefn-stock$exe || return 1
+  local v i=0
+  for v in "PLIRON_MERGEFN=0 CGU=1" "PLIRON_MERGEFN=1 CGU=1" "PLIRON_MERGEFN=1 CGU=4" "PLIRON_MERGEFN=1 -Zmerge-functions=disabled CGU=1"; do
+    i=$((i + 1))
+    local e=${v% CGU=*} fl=
+    [[ "$e" == *" -Z"* ]] && { fl=${e#* }; e=${e%% *}; }
+    env $e rustc $BE $fl --edition 2021 -O -C codegen-units=${v##*CGU=} tests/mergefn/main.rs -o $out/mergefn$i$exe || return 1
+    [[ -n "$exe" ]] && continue
+    diff <($out/mergefn-stock$exe) <($out/mergefn$i$exe) || { echo "mergefn: output differs ($v)" >&2; return 1; }
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in *-windows-*) return 0 ;; esac
+  local syms addr
+  PLIRON_MERGEFN=1 rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/mergefn/main.rs -o $out/mergefn-on.o || return 1
+  PLIRON_MERGEFN=1 rustc $BE -Zmerge-functions=disabled --edition 2021 -O -C codegen-units=1 --emit obj tests/mergefn/main.rs -o $out/mergefn-dis.o || return 1
+  addr() { awk -v s="$2" '$3 ~ s"$" {print $1}' <<< "$1"; }
+  syms=$("$llvmnm" --defined-only $out/mergefn-on.o)
+  for p in "RectNtB2_5Shape4area TileNtB4_5Shape4area" "7guard_a 7guard_b" "mergefn_exported_a mergefn_exported_b" "5fib_a 5fib_b" "6wrap_a 6wrap_b"; do
+    [[ -n "$(addr "$syms" "${p% *}")" && "$(addr "$syms" "${p% *}")" == "$(addr "$syms" "${p#* }")" ]] || { echo "mergefn: ${p% *} and ${p#* } not merged" >&2; return 1; }
+  done
+  for p in "6call_a 6call_b"; do
+    [[ "$(addr "$syms" "${p% *}")" != "$(addr "$syms" "${p#* }")" ]] || { echo "mergefn: ${p% *} and ${p#* } merged" >&2; return 1; }
+  done
+  syms=$("$llvmnm" --defined-only $out/mergefn-dis.o)
+  [[ "$(addr "$syms" 7guard_a)" != "$(addr "$syms" 7guard_b)" ]] || { echo "mergefn: merged under -Zmerge-functions=disabled" >&2; return 1; }
+}
+
+t_fnalign() {
+  # PLIRON_FNALIGN_LOOPONLY=1 (aarch64): functions start on 4 bytes unless
+  # their code asks for more. A loop-head pad is buffer-relative, so a
+  # function holding one (its `nop`s) must still start on 16; at least one
+  # function must start off 16 (the knob did something). The program runs.
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_FNALIGN_LOOPONLY=1 rustc $BE $stockcfg --edition 2024 -O -C codegen-units=1 --emit obj tests/std/main.rs -o $out/fnalign.o || return 1
+  local tab
+  tab=$("$llvmod" -d --no-show-raw-insn $out/fnalign.o | awk '/^[0-9a-f]+ <.*>:$/ {if (f != "") print substr(a, length(a)), n, f; a = $1; f = $2; n = 0; next} /\tnop/ {n++} END {print substr(a, length(a)), n, f}')
+  local bad un pad
+  bad=$(awk '$2 > 0 && $1 != "0"' <<< "$tab" | wc -l); un=$(awk '$1 != "0"' <<< "$tab" | wc -l); pad=$(awk '$2 > 0' <<< "$tab" | wc -l)
+  (( pad > 0 )) || { echo "fnalign: no padded function" >&2; return 1; }
+  (( bad == 0 )) || { echo "fnalign: $bad padded functions off a 16-byte boundary" >&2; awk '$2 > 0 && $1 != "0"' <<< "$tab" >&2; return 1; }
+  (( un > 0 )) || { echo "fnalign: every function is 16-aligned" >&2; return 1; }
+  PLIRON_FNALIGN_LOOPONLY=1 rustc $BE $stockcfg --edition 2024 -O tests/std/main.rs -o $out/fnalign$exe && $out/fnalign$exe > /dev/null
+}
+
 t_partinline() {
   # PLIRON_PARTINLINE (default on): the entry guard of drop glue the inliner kept is
   # copied in front of each call. Output (with a drop count) pinned by stock
@@ -2608,6 +2886,7 @@ want pairret && t_pairret
 want bytescan && t_bytescan
 want slpsplat && t_slpsplat
 want applestackargs && t_applestackargs
+want fnalign && t_fnalign
 # rusttailcc: byval args pass as plain pointers on Windows (x64
 # StructArgument's copy-out calls memcpy with SysV-ordered regs); the
 # panic-catch half is cfg'd out under pliron_stock_seh.

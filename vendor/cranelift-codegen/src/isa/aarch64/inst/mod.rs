@@ -1766,13 +1766,17 @@ impl MachInst for Inst {
         // mean anything. 32-byte entry alignment cost regex-syntax about
         // 9.7 KB of inter-function padding with no measured runtime win.
         // `PLIRON_FNALIGN=<bytes>` overrides the preferred alignment.
+        // `PLIRON_FNALIGN_LOOPONLY=1` (opt-in): prefer 4 (no entry pad, as
+        // LLVM's aarch64 code); a function that pads a loop head asks for
+        // the loop alignment through `min_alignment` (`vcode.rs`,
+        // `crate::pliron_fnalign_looponly`), so its pads still hold.
         static FA: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let preferred = *FA.get_or_init(|| {
             std::env::var("PLIRON_FNALIGN")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|v: &u32| v.is_power_of_two())
-                .unwrap_or(16)
+                .unwrap_or(if crate::pliron_fnalign_looponly() { 4 } else { 16 })
         });
         FunctionAlignment {
             minimum: 4,

@@ -215,7 +215,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   delta is the candidate's real code; timing verdicts call a delta real
   only when each side's median is outside the other's range. Prints the
   load average: on a busy machine (other agents) the cycle ranges are
-  mostly noise; `--stat min` helps. Summaries in `target/placement/`.
+  mostly noise; `--stat min` helps. The phase pad masks a candidate that
+  changes function alignment (both sides start every function at 64n+P):
+  `--phases 0,0,0,0` times four random link orders of the real layouts
+  instead. Summaries in `target/placement/`.
 - `bench/heldout/run.py --pgo` — the profile loop for all eight
   programs, ours and LLVM's, with build-time totals; `tune.py PROG`
   searches the profile knobs for one program. `harness/pgofuzz.py`
@@ -637,6 +640,15 @@ time, memory, code size, stack frames) in ~20 min and writes
   inputs (serde-json -8.2%, regex-automata -3.3%, syn -2.8%); held-out
   exact counts unchanged. `PLIRON_TRACE=pliron::mergefn=debug` names each
   alias. Stanza `mergefn`; `docs/history/2026-12-22-native-siz-attack.md`.
+- `PLIRON_FNALIGN_LOOPONLY=1` (opt-in, aarch64, vendored Cranelift,
+  2026-12-22, measured mixed): functions start on 4 bytes (LLVM's aarch64
+  code has no entry pad) unless their code asks for more; a 16-byte
+  loop-head pad now requests its alignment through `min_alignment`, so a
+  function with one still starts on 16. `__text` -25.0 KB on the eight
+  sizgenus inputs (about 1%), exact counts unchanged, but held-out cycles
+  over four link orders move both ways: rust-compression -1.0%, rust-json
+  +1.7% (paired +1.6% [+0.6..+3.1]). Stanza `fnalign`;
+  `docs/history/2026-12-22-native-siz-attack.md`.
 - `PLIRON_PUNROLL_FNMAX_WASM` (default `800` since 2026-12-22, `=0` off)
   — `PLIRON_PUNROLL_FNMAX` read on wasm when that is unset: `punroll`
   leaves functions of more than N instructions alone. Wasm bench

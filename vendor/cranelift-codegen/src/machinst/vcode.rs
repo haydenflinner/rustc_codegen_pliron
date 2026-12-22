@@ -4007,7 +4007,11 @@ impl<I: VCodeInst> VCode<I> {
                     new_offset = new_offset
                         .max(((buffer.cur_offset() + phase + la - 1) & !(la - 1)) - phase);
                     pad_align = la;
-                    if la > 16 {
+                    // PLIRON: the pad is buffer-relative, so the function
+                    // must start on `la`. A 16-byte pad relied on the
+                    // 16-byte preferred entry alignment; under
+                    // `PLIRON_FNALIGN_LOOPONLY` the entry asks for it.
+                    if la > 16 || crate::pliron_fnalign_looponly() {
                         buffer.require_alignment(la);
                     }
                 }

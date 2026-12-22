@@ -574,6 +574,10 @@ def main():
         p.add_argument("--cand", action="append", default=[], help="NAME:K=V,.. (repeatable)")
         p.add_argument("--base", default="", help="K=V,.. for every side")
         p.add_argument("--copies", type=int, default=4)
+        p.add_argument("--phases", default="",
+                       help="comma list of PLIRON_PLACE_PHASE values, one per copy (overrides --copies). "
+                            "`0,0,0,0`: four random function orders of the real layout, for a candidate "
+                            "that changes function alignment, which a phase pad would mask")
         p.add_argument("--rounds", type=int, default=7 if name == "heldout" else 9)
         p.add_argument("--stat", choices=["min", "median"], default="median" if name == "heldout" else "min",
                        help="per-copy statistic over rounds (min resists a loaded machine)")
@@ -590,6 +594,9 @@ def main():
             p.add_argument("--tries", type=int, default=3, help="runs per count, the smallest kept")
     a = ap.parse_args()
     DYLIB = os.path.abspath(a.backend)
+    if a.phases:
+        PHASES[:] = [int(x) for x in a.phases.split(",")]
+        a.copies = len(PHASES)
     a.copies = max(1, min(len(PHASES), a.copies))
     # Timings are only as good as the machine is quiet: say how busy it is.
     print(f"load average {' '.join(f'{x:.1f}' for x in os.getloadavg())} on {os.cpu_count()} cpus", flush=True)

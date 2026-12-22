@@ -118,3 +118,217 @@ every delta is inside the placement spread.
 **Validation.** `harness/gate.py` with `PLIRON_MERGEFN=1`: 162 jobs pass
 (both the single-pass version and the fixpoint). `harness/crates.py --tier 2`
 with `PLIRON_MERGEFN=1` (the fixpoint): 34 crates, no pliron-only failure.
+Default on since 2026-12-22 (`25e69425`); the gate passes with it on by
+default.
+
+## 2. `PLIRON_FNALIGN_LOOPONLY`: entry alignment only where a loop needs it
+
+**Why we pad entries.** The aarch64 `function_alignment()` prefers 16
+bytes because the loop-head pads are buffer-relative: a pad aligns a
+loop head to 16 only if the function starts on 16. A 16-byte pad did not
+ask for it (only wider pads called `require_alignment`); it relied on the
+preferred entry alignment. LLVM's aarch64 code has no entry pad. The genus
+table puts 26.9 KB of entry gaps ahead of functions that have no padded
+loop.
+
+**Change** (vendored Cranelift, opt-in, aarch64):
+
+- The preferred alignment is 4 under `PLIRON_FNALIGN_LOOPONLY=1`.
+- A 16-byte loop-head pad calls `require_alignment(16)`, so a function
+  with a pad still starts on 16.
+- Constant pools and the 64-byte line rule already raised `min_alignment`
+  themselves.
+- x86-64 is unchanged: its preferred alignment stays 16, as LLVM's x86
+  code has.
+- With the knob off the build is byte-identical (the pad's request equals
+  the preferred alignment): base `__text` equal on all eight inputs.
+
+**Test.** Stanza `fnalign` (aarch64). Under the knob, compile `tests/std`
+and check three things:
+
+- every function holding a pad `nop` starts on 16;
+- at least one function does not;
+- the program runs.
+
+With the `require_alignment` change reverted, 8 of the 14 padded functions
+start off 16 and the stanza fails.
+
+**Size** (`__text` bytes):
+
+| input | base | FNALIGN_LOOPONLY | delta |
+|---|---:|---:|---:|
+| syn | 699,144 | 688,716 | -10,428 |
+| regex-automata | 656,578 | 648,854 | -7,724 |
+| regex-syntax | 248,414 | 245,790 | -2,624 |
+| aho-corasick | 154,152 | 152,328 | -1,824 |
+| serde-json | 81,900 | 80,736 | -1,164 |
+| num-bigint | 172,952 | 172,380 | -572 |
+| gimli | 50,312 | 49,884 | -428 |
+| miniz-oxide | 44,844 | 44,596 | -248 |
+| total | | | **-25,012** |
+
+**Exact counts.** Exact callgrind counts on all eight held-out programs,
+4 placement copies: every total delta is inside the placement range, and
+nop counts are unchanged (entry pads never execute). Only blind-sig moves,
+with +0.076% non-nop against a base spread of 0.19%: its allocator and RNG
+noise. An entry pad never runs, so exact counts cannot see a cost. A cost
+would show up only as fetch alignment in cycles.
+
+**Cycles: a placement trade, so not flipped.** `harness/placement.py`'s
+phase copies mask this knob. `PLIRON_PLACE_PHASE` starts every function at
+64n+P on both sides, so only copy 0 compares the real layouts (the first
+4-copy run reads as all-placement for that reason). New option
+`--phases 0,0,0,0`: four random function orders (ld64 `-order_file`) of
+each side's real layout. Held-out macOS cycles, median over the four
+orders against base's own range:
+
+| program | median | paired | verdict |
+|---|---:|---|---|
+| rust-compression | -0.96% | -1.70% [-4.14..+0.08] | win (outside base range) |
+| rust-html-rewriter | -0.81% | -0.39% | placement |
+| blake3-scalar | -0.74% | -0.61% | placement |
+| blind-sig | -0.70% | -1.31% | placement |
+| regex | +0.06% | -0.03% | placement |
+| pulldown-cmark | +0.08% | -0.55% | placement |
+| rust-protobuf | +1.48% | +1.44% [-0.91..+2.93] | placement |
+| rust-json | +1.67% | +1.57% [+0.58..+3.08] | **loss** |
+
+Mean over the eight: about 0.
+
+The kernels, one real layout each (`--copies 1`, 11 rounds), are mixed
+both ways:
+
+- varint +5.0%, sortw +0.95%;
+- strwork -2.4%, nbody -1.7%;
+- the rest within ±0.8%.
+
+Their hot loops are padded and aligned either way.
+
+The Pareto read is about 1% of `__text` on the inputs (syn -1.5%,
+serde-json -1.4%, regex-automata -1.2%) against single programs moving
+±1.5% in cycles, one each way outside noise. That is a trade, not a pure
+win. It stays opt-in (memory rule: don't trade wins).
+
+A refinement to try first: keep the 16-byte entry for small leaf
+functions (the ones called from loops). rust-json's loss is the place to
+look, with `bench/heldout/ab.py rust-json pliron fa:PLIRON_FNALIGN_LOOPONLY=1
+--prof` across link orders.
+
+x86-64 is not touched: its preferred alignment stays 16, as LLVM's x86
+code has.
+
+## 3. Dead internalized globals: object-only, not mechanical here (not done)
+
+**What the 7.8 KB is.** regex-automata has 119 such bodies (7,500 B in
+the current build). All are `private external` (hidden) generic instances
+that no object of the crate references, other than through their own FDE:
+`Vec::spec_from_iter` over regex-syntax's range types, btree
+`move_to_slice`/`slice_insert`, `copy_from_slice_impl`, hashbrown's
+`new_uninitialized`. Each was placed in one home CGU because other CGUs
+used it. Those CGUs then got an `xcgu` copy (internal) and inlined it, so
+the home body lost its last caller. LLVM's crate-local ThinLTO
+internalizes such symbols and GlobalDCE deletes them.
+
+**It does not reach a binary.** rustc links Mach-O with `-dead_strip` and
+ELF with `--gc-sections` (`rustc --print link-args`, both targets), and our
+ELF functions have sections of their own. An unreferenced hidden body is
+already dropped at link time. The 7.8 KB is object bytes (the card's SIZ
+counts object `__text`) and the compile time spent on dead bodies, not
+size in what ships.
+
+**Why it is not mechanical in this backend.** Deciding that a home body is
+dead needs every CGU's final references. Those are not known until the
+other CGUs have run IR-opt. `xcgu-home` (`inline::home_copies`) turns a
+copy that inlining left called back into a declaration of the home
+definition. That happens in each CGU's parallel IR-opt, so CGU B's
+reference to the home body in A appears or disappears after A has started.
+
+The CGU pool has one cross-CGU edge by design: the xfacts merge, where a
+CGU waits only on *lower* ordinals, which keeps the parallel output
+byte-identical to the serial path. A home CGU would have to wait on every
+ordinal, higher ones included, before lowering. That is a crate-wide
+barrier, and it holds every CGU's IR in memory at once: MEM is the
+card's other weak axis.
+
+**What could get some of it cheaply.** These are untried; each needs its
+own measurement.
+
+- *Internalize at partition time.* A hidden home definition whose users
+  in other CGUs all receive copies becomes `Internal` in its home CGU,
+  and `dead_fns` strips it there. For that symbol, `xcgu-home`
+  conversion must then be refused. That costs the copies-to-home
+  benefit (blind-sig's `SmallVec::extend`) exactly where it applies, so
+  the rule needs a size/speed read per crate.
+- *A post-pass over the written objects* (a linker's `-dead_strip` on
+  each crate's object set). Dropping a body from a written Mach-O or ELF
+  section means moving code, relocations, symbols, FDEs, the LSDA and line
+  tables. That is a linker, for bytes the real linker already drops.
+
+Recommendation: leave it. It does not change shipped binary size, and
+both routes cost more (compile memory, or a speed trade, or a linker)
+than 0.2-1% of object bytes is worth.
+
+## 4. Beyond: the two deep projects (scoped, not built)
+
+### The regalloc call-argument move genus
+
+A static census over every `bl`/`blr` (`mov` into x0-x7 inside the call's
+block, classified by the source register). These are new numbers, not the
+genus table's ablation:
+
+| regex-automata | calls | arg copies | x0-x7 → x0-x7 | from x8-x18 | from x19-x28 | from x30 |
+|---|---:|---:|---:|---:|---:|---:|
+| LLVM | 8,130 | 4,612 (18.4 KB) | 274 | 705 | 3,633 | 0 |
+| pliron | 7,448 | 6,601 (26.4 KB) | 1,424 | 526 | 4,296 | 355 |
+
+serde-json: LLVM 693 copies (85 shuffles), pliron 971 (338 shuffles, 63
+from x30).
+
+We make fewer calls and more copies. The excess (+8.0 KB on regex-automata)
+breaks down as:
+
+- **x0-x7 → x0-x7 shuffles, +4.6 KB.** This is the largest part. The
+  typical shape (btree `insert_recursing`, 96 sites of `mov x0, x3`):
+  ```
+  add x3, x26, #0x8        ; the call's first argument
+  add x0, x20, #0x1        ; a temporary, read once on the next line
+  add x1, x2, x0, lsl #3   ; second argument
+  mov x0, x3
+  bl  ...
+  ```
+  A short-lived temporary took x0, which the call needs a moment later, so
+  the argument was built elsewhere and copied. LLVM gives the temporary a
+  scratch register.
+  First step: in regalloc2's register probe order, a bundle that ends
+  before a fixed use of `r` in the same block should prefer any free
+  register other than `r`, and the argument's bundle should take its
+  fixed-use hint. Static census first: how many shuffles have their
+  target register occupied only by a value that dies before the call.
+  Then a knob.
+- **Copies from x30, +1.4 KB.** `PLIRON_X30=3` makes the link register
+  allocatable. A value in x30 dies at every call and is copied out first.
+  These copies may be replacing spills, so they need their own A/B
+  before anyone calls them waste.
+- **Copies from callee-saved registers, +2.6 KB.** Values that live
+  across the call are copied in both compilers; ours has 663 more with
+  fewer calls. That is the live-across-call allocation, not coalescing.
+
+The regalloc lane owns this (standing priority).
+
+### The `memcpy` expansion genus (24%, 56.7 KB on four crates)
+
+Scoped on 2026-12-21 as B5 (`2026-12-21-pgo-size-scoping.md`): a private
+helper calling convention. Arguments go in fixed scratch registers and
+nothing else is clobbered, so an out-of-line copy costs about 2
+instructions at the site instead of about 7. Every runtime-size copy could
+then go out of line for a little speed. It needs three things:
+
+- a vendored Cranelift calling convention on three targets;
+- helper bodies written against it;
+- fixed-register operands in lowering.
+
+That is about a week, with regalloc and unwind work.
+`PLIRON_MEMFAST_STRIDE` (default on since 2026-12-21) took the slice that
+needed no convention. The rest is a speed trade until the convention
+exists. Nothing new here: the register-argument shuffle above would also
+cut the cost of today's helper calls.

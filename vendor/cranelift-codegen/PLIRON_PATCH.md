@@ -5319,3 +5319,23 @@ A loop step sinks to its first use where the egraph did not run
 - Test `pliron-clif-opt/tests/carbon_x64_parity.rs`
   `step_sink_moves_a_loop_step_below_its_folded_reads` (a reduced
   `add_mul_vvw` loop, 12 -> 11 instructions).
+||||||| parent of b632667e (WIP fnalign (not for push))
+
+Function entry alignment only where a loop pad needs it (2026-12-22; knob
+`PLIRON_FNALIGN_LOOPONLY=1`, opt-in, aarch64; `isa/aarch64/inst/mod.rs`
+`function_alignment`, `machinst/vcode.rs` loop-head pad, `lib.rs`
+`pliron_fnalign_looponly`):
+- The preferred aarch64 function alignment is 4 instead of 16, and a
+  16-byte loop-head pad asks for its alignment through the buffer's
+  `min_alignment` (`require_alignment`), as wider pads already did. A
+  function without a padded loop (or a constant pool, or the 64-byte line
+  rule) starts wherever the previous one ended, as LLVM's aarch64 code
+  does; one with a pad still starts on 16, so the pad still aligns.
+- Default off: the default build is byte-identical (the pad's request
+  equals the preferred 16).
+- `__text` -25.0 KB on the eight sizgenus inputs (syn -10.4 KB,
+  regex-automata -7.7 KB); speed in
+  `docs/history/2026-12-22-native-siz-attack.md`. Stanza `fnalign`
+  (every function holding a pad `nop` starts on 16; with the
+  `require_alignment` change reverted, 8 padded functions of `tests/std`
+  start off 16).
