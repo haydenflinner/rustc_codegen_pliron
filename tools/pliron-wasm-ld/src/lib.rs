@@ -1009,9 +1009,10 @@ pub fn link(args: Vec<String>) -> Result<(), String> {
     }
 
     // Identical anonymous constants share one copy
-    // (`PLIRON_WASM_DATAMERGE=1`, opt-in, read by the linker).
+    // (`PLIRON_WASM_DATAMERGE`, default on since 2026-12-21, `=0` off;
+    // read by the linker).
     // r[impl wasm.ld.datamerge]
-    let dmerged = if std::env::var_os("PLIRON_WASM_DATAMERGE").is_some_and(|v| v == "1") {
+    let dmerged = if std::env::var_os("PLIRON_WASM_DATAMERGE").is_none_or(|v| v != "0") {
         let t0 = std::time::Instant::now();
         let (m, st) = datamerge::merge(&objs, &included, &live_d, &resolve);
         if std::env::var_os("PLIRON_WASM_LD_VERBOSE").is_some() {

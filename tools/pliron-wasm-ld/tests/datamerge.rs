@@ -1,4 +1,4 @@
-//! Identical-constant merging (`PLIRON_WASM_DATAMERGE=1`): two objects
+//! Identical-constant merging (`PLIRON_WASM_DATAMERGE`, `=0` off): two objects
 //! each carry a copy of one panic location (a file-name string and a
 //! `Location` pointing at it). The copies share an address once merged,
 //! the `Location`s included (their relocation targets merged first);
@@ -144,11 +144,10 @@ fn objects() -> Vec<Vec<u8>> {
 fn identical_constants_share_one_address() {
     // SAFETY: this test binary has one test; nothing else reads the
     // environment concurrently.
-    unsafe { std::env::remove_var("PLIRON_WASM_DATAMERGE") };
+    unsafe { std::env::set_var("PLIRON_WASM_DATAMERGE", "0") };
     let off = link("dm-off", &objects());
-    unsafe { std::env::set_var("PLIRON_WASM_DATAMERGE", "1") };
-    let on = link("dm-on", &objects());
     unsafe { std::env::remove_var("PLIRON_WASM_DATAMERGE") };
+    let on = link("dm-on", &objects());
 
     // Off: every copy is its own.
     assert_eq!(count(&off, FILE), 4);
