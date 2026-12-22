@@ -1167,6 +1167,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   `bench/wasm/run.mjs`'s even-count median averages the middle two, and
   `WASM_PER=1` prints each perturbed copy (parse_only is bimodal on the
   4-byte pad).
+- `PLIRON_VEC_LOADFWD` (default on since 2026-12-20, `=0` off; not on
+  x86-64 since 2026-12-21, `PLIRON_VEC_LOADFWD_X64=1` turns it on there)
+  — loadfwd forwards scalar loads from 128-bit vector stores
+  (`extractlane`) and builds vector loads from scalar stores. Measured on
+  wasm32 (`wasmsimd` -454 B, `docs/history/2026-12-20-wasm-simd-loadfwd.md`).
+  On x86-64 tiny-skia's lowp stages ran 1.240x LLVM's instructions with
+  it, 0.867x without; 8-app geomean 1.040x -> 0.993x, no app worse,
+  `.text` -56.5 KB, ctime -10.1 KB. aarch64 held-out `=0` is mixed within
+  0.7% (html -0.66%, compression +0.14%), so it stays on there
+  (`pipeline::vec_loadfwd_target`, `docs/history/2026-12-21-x64-rerating.md`).
 - `PLIRON_IDIOM2=1` (opt-in, 2026-12-21, measured mixed) — step
   `loopidiom2` after `bcheck`: `loopidiom` again ahead of `loopvec`. The
   first run bails on a fill loop that still passes its invariant base and

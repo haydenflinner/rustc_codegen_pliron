@@ -3075,6 +3075,7 @@ fn s_loadfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
     if an.shape_bits(&p.clctx.func) & shape::LOAD != 0 {
         loadfwd::LF_DUMP.with(|c| c.set(p.dump));
         loadfwd::LF_SYM.with(|n| *n.borrow_mut() = p.fname.to_string());
+        loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
         let breg_now = live_block_region(p);
         let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
         p.stats.forwarded += loadfwd::run_deref(
@@ -4503,7 +4504,20 @@ fn s_seltest(p: &mut Pipe, an: &mut Analysis) -> usize {
 // `p_j = p_i + k` collapse) turn formerly opaque param addresses into
 // `iadd` chains that `concrete` peels to exact (root, offset) locs —
 // making stores/loads that were unprovable at the early run disjoint.
+/// `PLIRON_VEC_LOADFWD` (vector/scalar forwarding through 128-bit
+/// stores) was measured on wasm32, where it removed stack round trips
+/// (`docs/history/2026-12-20-wasm-simd-loadfwd.md`). On x86-64 it costs:
+/// tiny-skia's lowp stages (`[u16; 16]` lanes) ran 1.240x LLVM's
+/// instructions with it and 0.867x without, the 8-app geomean 1.040x ->
+/// 0.993x, `.text` -56.5 KB (`docs/history/2026-12-21-x64-rerating.md`).
+/// aarch64 measured mixed within 0.7% and keeps it.
+/// `PLIRON_VEC_LOADFWD_X64=1` turns it on for x86-64.
+fn vec_loadfwd_target(p: &Pipe) -> bool {
+    !p.target.is_x64() || pliron_cfg::env_is("PLIRON_VEC_LOADFWD_X64", "1")
+}
+
 fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
+    loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
     let breg_now = live_block_region(p);
     let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
     // After `slotmerge` reuses a physical `StackSlot` for distinct-lifetime

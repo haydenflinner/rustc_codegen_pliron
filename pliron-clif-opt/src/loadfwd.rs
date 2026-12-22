@@ -1710,6 +1710,10 @@ thread_local! {
     pub static LF_DUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The function's symbol, for `PLIRON_OPT_BISECT_DEBUG` lines.
     pub static LF_SYM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether `PLIRON_VEC_LOADFWD` applies to the target loadfwd runs
+    /// for (`vec_loadfwd_target` in the pipeline sets it per call; callers
+    /// outside the pipeline keep the knob as is).
+    pub static LF_VEC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 fn lf_dump() -> bool {
@@ -3421,7 +3425,9 @@ pub fn run_deref(
     let sc = pliron_cfg::asite!("lf::scna", || {
         ScopedNa::build(func, ps, noalias, scoped_na, cfrozen, nocap, entry, sstops)
     });
-    let vec_fwd = pliron_cfg::env_is("PLIRON_VEC_LOADFWD", "1") && !has_big_endian_store(func);
+    let vec_fwd = pliron_cfg::env_is("PLIRON_VEC_LOADFWD", "1")
+        && LF_VEC.with(|c| c.get())
+        && !has_big_endian_store(func);
     while let Some(b) = work.pop_front() {
         inq[b] = false;
         let Some(mut av) = input(&out, b) else {
