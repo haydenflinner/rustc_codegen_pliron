@@ -240,7 +240,7 @@ fn run_round(
             }
             let nn = nn.get_or_insert_with(|| NonNull::new(func, cfg, loads, derived));
             match trip(func, nn, &body, h, entry.clone(), None, symon) {
-                Some((_, _, map)) if used_out.iter().all(|v| map.contains_key(v)) => {}
+                Some((_, _, map, _)) if used_out.iter().all(|v| map.contains_key(v)) => {}
                 _ => {
                     if pliron_cfg::tracing_on()
                         && tracing::enabled!(target: "pliron::unroll", tracing::Level::TRACE)
@@ -268,7 +268,8 @@ fn run_round(
             }
             let nb = func.dfg.make_block();
             func.layout.insert_block_after(nb, pred);
-            let (exit, out, map) = trip(func, &nn, &body, h, entry, Some(nb), symon).unwrap();
+            let (exit, out, map, last) = trip(func, &nn, &body, h, entry, Some(nb), symon).unwrap();
+            let last = last.unwrap_or(nb);
             // Uses past the loop see the last trip's definitions (the loop is
             // only entered via `pred`, so `nb` dominates them now).
             if !used_out.is_empty() {
@@ -295,7 +296,7 @@ fn run_round(
                 }
             }
             let out: Vec<BlockArg> = out.into_iter().map(BlockArg::Value).collect();
-            FuncCursor::new(func).at_bottom(nb).ins().jump(exit, &out);
+            FuncCursor::new(func).at_bottom(last).ins().jump(exit, &out);
             let dfg = &mut func.dfg;
             for bc in dfg.insts[pinst]
                 .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)
@@ -434,7 +435,11 @@ fn trip(
     entry: Vec<Value>,
     nb: Option<Block>,
     symon: bool,
-) -> Option<(Block, Vec<Value>, FxHashMap<Value, Value>)> {
+) -> Option<(Block, Vec<Value>, FxHashMap<Value, Value>, Option<Block>)> {
+    // With `PLIRON_UNROLL_GUARD`, emission moves on to a new block after
+    // each guard it keeps (`guard_trap`): `nb` is the block being filled.
+    let mut nb = nb;
+    let mut guards = 0usize;
     let mut env: FxHashMap<Value, u64> = FxHashMap::default();
     // Nothing below mutates `func` until the walk: one predecessor index
     // serves every query.
@@ -480,7 +485,7 @@ fn trip(
     loop {
         if !body.contains(&b) {
             let out = args.iter().map(|v| *map.get(v).unwrap_or(v)).collect();
-            return Some((b, out, map));
+            return Some((b, out, map, nb));
         }
         steps += 1;
         if steps > max_steps {
@@ -714,14 +719,134 @@ fn trip(
                 }
             }
         }
-        let d = decide(func, &env, t).or_else(|| {
+        let mut d = decide(func, &env, t).or_else(|| {
             merge_arms(func, nb, &mut env, &mut map, &mut src, &mut slots, &mut insts, t)
         });
+        if d.is_none() && guard_on() && guards < MAX_GUARDS {
+            if let Some((g, next)) = guard_trap(func, body, &map, t, nb) {
+                guards += 1;
+                nb = next;
+                d = Some(g);
+            }
+        }
         let Some(d) = d else {
             return why(&format!("undecided {b} {}", func.dfg.display_inst(t)));
         };
         (b, args) = d;
     }
+}
+
+/// `PLIRON_UNROLL_GUARD=1` (opt-in): a branch the trip cannot decide is
+/// kept when one side leaves the loop into a block that only traps
+/// (`call panic_bounds_check(..); trap`): the copy keeps the test, with a
+/// clone of the trapping block of its own, and the trip goes on along the
+/// other side. rustfft's `for chunk in 0..4 { .. twiddle_chunk[4 * chunk
+/// - 1] .. }` under `chunks_exact(15)` checks the chunk's length, which
+/// the trip does not know (the iterator's `None` join hides that it is
+/// 15), and stayed a loop that kept its `[__m256d; 16]` in memory.
+fn guard_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD", "1"));
+    static X64: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_GUARD_X64", "1"));
+    *ON || (*X64 && TARGET_X64.with(|c| c.get()))
+}
+
+thread_local! {
+    /// The function being optimized is for x86-64 (`set_target_x64`).
+    static TARGET_X64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipeline says whether the function is for x86-64 before each
+/// round: `PLIRON_UNROLL_GUARD_X64` (default on since 2026-12-22, `=0`
+/// off) is `PLIRON_UNROLL_GUARD` there, where it was measured.
+pub fn set_target_x64(on: bool) {
+    TARGET_X64.with(|c| c.set(on));
+}
+
+/// Guards one unroll may keep.
+const MAX_GUARDS: usize = 64;
+
+/// The trap side of `t` for `PLIRON_UNROLL_GUARD`: `t` is `brif` with one
+/// successor outside `body` that takes no arguments and holds no branch,
+/// ending in `trap`. Returns the other side and, when emitting, the block
+/// emission continues in (`nb` ends in the kept `brif`; the trapping block
+/// is cloned with the trip's values).
+fn guard_trap(
+    func: &mut Function,
+    body: &FxHashSet<Block>,
+    map: &FxHashMap<Value, Value>,
+    t: Inst,
+    nb: Option<Block>,
+) -> Option<((Block, Vec<Value>), Option<Block>)> {
+    let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else {
+        return None;
+    };
+    let pool = &func.dfg.value_lists;
+    let traps = |b: Block| -> bool {
+        !body.contains(&b)
+            && func.dfg.num_block_params(b) == 0
+            && func.layout.last_inst(b).is_some_and(|l| func.dfg.insts[l].opcode() == Opcode::Trap)
+            && func.layout.block_insts(b).all(|i| {
+                let op = func.dfg.insts[i].opcode();
+                op == Opcode::Trap || !(op.is_branch() || op.is_terminator() || op.is_return())
+            })
+    };
+    let (tb, fb) = (blocks[0], blocks[1]);
+    let (trap_side, go) = match (traps(tb.block(pool)), traps(fb.block(pool))) {
+        (true, false) if tb.args(pool).next().is_none() => (0, fb),
+        (false, true) if fb.args(pool).next().is_none() => (1, tb),
+        _ => return None,
+    };
+    let mut args = Vec::new();
+    for a in go.args(pool) {
+        let BlockArg::Value(v) = a else {
+            return None;
+        };
+        args.push(func.dfg.resolve_aliases(v));
+    }
+    let next_b = go.block(pool);
+    let tblock = blocks[trap_side].block(pool);
+    let Some(cur) = nb else {
+        return Some(((next_b, args), None));
+    };
+    let mapv = |func: &Function, v: Value| {
+        let v = func.dfg.resolve_aliases(v);
+        *map.get(&v).unwrap_or(&v)
+    };
+    let cold = func.dfg.make_block();
+    func.layout.append_block(cold);
+    func.layout.set_cold(cold);
+    let tinsts: Vec<Inst> = func.layout.block_insts(tblock).collect();
+    let mut cmap: FxHashMap<Value, Value> = FxHashMap::default();
+    for i in tinsts {
+        let ni = func.dfg.clone_inst(i);
+        func.set_srcloc(ni, func.srcloc(i));
+        let vals: Vec<Value> = func
+            .dfg
+            .inst_values(ni)
+            .map(|v| {
+                let r = func.dfg.resolve_aliases(v);
+                cmap.get(&r).copied().unwrap_or_else(|| mapv(func, r))
+            })
+            .collect();
+        func.dfg.overwrite_inst_values(ni, vals.into_iter());
+        func.layout.append_inst(ni, cold);
+        let (rs, nrs) = (func.dfg.inst_results(i).to_vec(), func.dfg.inst_results(ni).to_vec());
+        for (r, nr) in rs.into_iter().zip(nrs) {
+            cmap.insert(r, nr);
+        }
+    }
+    let next = func.dfg.make_block();
+    func.layout.insert_block_after(next, cur);
+    let c = mapv(func, arg);
+    let mut pos = FuncCursor::new(func).at_bottom(cur);
+    if trap_side == 0 {
+        pos.ins().brif(c, cold, &[], next, &[]);
+    } else {
+        pos.ins().brif(c, next, &[], cold, &[]);
+    }
+    Some(((next_b, args), Some(next)))
 }
 
 /// `brif c, B(t_args), B(f_args)` whose arms reconverge on one block: the

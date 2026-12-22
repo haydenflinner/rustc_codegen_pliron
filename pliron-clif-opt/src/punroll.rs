@@ -2723,8 +2723,16 @@ fn run_loop(
     // already vf-wide in the element domain — but a streaming-store loop
     // (cubecl memory_write: 2x256b stores/iter) still amortizes its loop
     // overhead exactly like LLVM's 4x unroll of the same loop.
-    if loop_uses_vectors(func, &chain)
+    let vec_loop = loop_uses_vectors(func, &chain);
+    // `PLIRON_PUNROLL_COUNTED_VEC`: `=1` float-lane loops, `=2` any.
+    let cvec = match counted_vec_mode() {
+        1 => vec_loop && loop_uses_float_vectors(func, &chain),
+        2 => vec_loop,
+        _ => false,
+    };
+    if vec_loop
         && !vec_on()
+        && !cvec
         && !(fill_on() && pure_fill(func, &body, &chain))
     {
         bail!("vector-typed loop");
@@ -2858,7 +2866,7 @@ fn run_loop(
         })();
         if known.is_none_or(|t| t < 2 * k) {
             let fill = fill_on() && pure_fill(func, &body, &chain);
-            if wk < 2 && !fill {
+            if wk < 2 && !fill && !cvec {
                 bail!("counted loop of unknown length");
             }
             if wk >= 2 {
@@ -3442,6 +3450,55 @@ fn run_loop(
 /// mizes addressing (post-index forms get cloned into reg+imm offsets).
 /// `PLIRON_PUNROLL_VEC=1` lifts the `loop_uses_vectors` bail — see the
 /// call site comment.
+/// `PLIRON_PUNROLL_COUNTED_VEC=1` (opt-in): a counted loop of unknown
+/// length unrolls when it works on vectors of floats
+/// (`PLIRON_PUNROLL_COUNTED` for those alone, which also passes them
+/// through the vector-typed rule). A float vector body does a lane
+/// group's arithmetic per trip, so the guard is paid back after fewer
+/// trips than a scalar loop's; LLVM interleaves its vectorized loops 4
+/// wide. appbench-ext's `for v in &mut buf { v.re *= s; v.im *= s }` over
+/// `Complex<f64>` (one `mulpd` a trip after `slp`): 6 x86-64 instructions
+/// an element, LLVM's 3.75; fft_f64 -3.23% exact instructions. `=2`
+/// takes integer vector loops too (measured, a loss: fixedbitset's
+/// `union_with`/`intersect_with`, which `loopvec` vectorized, run a few
+/// trips on petgraph's small sets, petgraph_alloc +2.68%).
+/// `PLIRON_PUNROLL_COUNTED_VEC_X64` (default `1` since 2026-12-22, `=0`
+/// off) is the value read on x86-64, where it was measured, when
+/// `PLIRON_PUNROLL_COUNTED_VEC` is unset.
+fn counted_vec_mode() -> u8 {
+    static M: pliron_cfg::EnvMemo<Option<u8>> = pliron_cfg::EnvMemo::new(|| {
+        pliron_cfg::env_get("PLIRON_PUNROLL_COUNTED_VEC").and_then(|v| v.parse().ok())
+    });
+    static X64: pliron_cfg::EnvMemo<u8> = pliron_cfg::EnvMemo::new(|| {
+        pliron_cfg::env_get("PLIRON_PUNROLL_COUNTED_VEC_X64").and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    (*M).unwrap_or_else(|| if TARGET_X64.with(|c| c.get()) { *X64 } else { 0 })
+}
+
+thread_local! {
+    /// The function being optimized is for x86-64 (`set_target_x64`).
+    static TARGET_X64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipeline says whether the function is for x86-64 before `run`.
+pub fn set_target_x64(on: bool) {
+    TARGET_X64.with(|c| c.set(on));
+}
+
+/// [`loop_uses_vectors`], for vectors with float lanes.
+fn loop_uses_float_vectors(func: &Function, blocks: &[Block]) -> bool {
+    let fv = |v: Value| {
+        let t = func.dfg.value_type(v);
+        t.is_vector() && t.lane_type().is_float()
+    };
+    blocks.iter().any(|&b| {
+        func.dfg.block_params(b).iter().any(|&v| fv(v))
+            || func.layout.block_insts(b).any(|i| {
+                func.dfg.inst_args(i).iter().chain(func.dfg.inst_results(i)).any(|&v| fv(v))
+            })
+    })
+}
+
 fn vec_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_get("PLIRON_PUNROLL_VEC").is_some_and(|v| v != "0"));

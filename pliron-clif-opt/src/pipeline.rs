@@ -2729,6 +2729,7 @@ fn unroll_round(p: &mut Pipe, an: &mut Analysis, pure_only: bool) -> usize {
     } else {
         None
     };
+    unroll::set_target_x64(p.target.is_x64());
     let k = unroll::run_opts_probe(
         &mut p.clctx.func,
         an,
@@ -2804,6 +2805,7 @@ fn s_unroll3(p: &mut Pipe, an: &mut Analysis) -> usize {
     } else {
         None
     };
+    unroll::set_target_x64(p.target.is_x64());
     let k = unroll::run_late_probe(&mut p.clctx.func, an, p.nonnull, p.derived, p.prof, probe.as_ref());
     if k > 0 {
         if config().enabled("PLIRON_UNROLL_CLEANUP") {
@@ -3847,6 +3849,7 @@ fn s_punroll(p: &mut Pipe, an: &mut Analysis) -> usize {
         return 0;
     }
     // The wasm-only rules in punroll are measurement boundaries.
+    punroll::set_target_x64(p.target.is_x64());
     let k = punroll::run(&mut p.clctx.func, an, p.fname, p.prof, p.target.is_wasm());
     if k > 0 && p.dump {
         p.dump("punroll");
