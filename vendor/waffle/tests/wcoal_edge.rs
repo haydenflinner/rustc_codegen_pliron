@@ -486,3 +486,30 @@ fn branch_threading_random_cfgs() {
     assert!(fired > 0, "threading never fired");
     assert!(s_on <= s_off, "{} > {}", s_on, s_off);
 }
+
+/// `PLIRON_WBRIF`'s modes rewrite different subsets of the `if`s into
+/// `block`+`br_if` (`=lean`: inside loops and loop guards only); every
+/// mode, with branch threading on top, must compute what `=0` computes,
+/// and `=lean` must not be larger than the full rewrite.
+#[test]
+fn wbrif_modes_random_cfgs() {
+    let modes: [[(&str, &str); 1]; 4] = [
+        [("PLIRON_WBRIF", "0")],
+        [("PLIRON_WBRIF", "1")],
+        [("PLIRON_WBRIF", "lean")],
+        [("PLIRON_WBRIF", "exit")],
+    ];
+    let mut sizes = [0usize; 4];
+    for cross in [false, true] {
+        for seed in 0..400u64 {
+            let (s0, r0) = compile_and_run_x(seed, &modes[0], cross);
+            sizes[0] += s0;
+            for (k, m) in modes.iter().enumerate().skip(1) {
+                let (s, r) = compile_and_run_x(seed, m, cross);
+                assert_eq!(r0, r, "seed {} cross {}: PLIRON_WBRIF={} changed results", seed, cross, m[0].1);
+                sizes[k] += s;
+            }
+        }
+    }
+    assert!(sizes[2] <= sizes[1], "lean {} > full {}", sizes[2], sizes[1]);
+}

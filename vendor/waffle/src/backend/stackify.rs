@@ -295,11 +295,17 @@ impl<'a, 'b> Context<'a, 'b> {
         // shape). Default on — with wasm `SWITCH_GCC` this is the
         // parse_only ≤1× config (the sign split only pays once the
         // `if`s are flat). Grows CODE. `PLIRON_WBRIF=0` off; `=exit`
-        // rewrites only Ifs whose both arms already exit past the if.
+        // rewrites only Ifs whose both arms already exit past the if;
+        // `=loop` only Ifs inside a `loop`; `=lean` those and the guard
+        // of a loop (2026-12-22: bench -1,085 B, real.sh -1,399 B, kernel
+        // times unchanged; `=0` and `=exit` lose hmget, hashmap and fib,
+        // `=loop` fib).
         match std::env::var_os("PLIRON_WBRIF").as_deref().and_then(|v| v.to_str()) {
             Some("0") => {}
-            Some("exit") => rewrite_ifs_to_brif(&mut out, /* only_exits */ true),
-            _ => rewrite_ifs_to_brif(&mut out, /* only_exits */ false),
+            Some("exit") => rewrite_ifs_to_brif(&mut out, /* only_exits */ true, false, false),
+            Some("loop") => rewrite_ifs_to_brif(&mut out, false, true, false),
+            Some("lean") => rewrite_ifs_to_brif_m(&mut out, false, true, false, true),
+            _ => rewrite_ifs_to_brif(&mut out, /* only_exits */ false, false, false),
         }
         // PLIRON: promote If arms that both end in the same BlockParams
         // into a typed if (values on stack, one set after). Default on;
@@ -1283,21 +1289,71 @@ fn strip_trailing_br0<'a>(arm: &mut Vec<WasmBlock<'a>>) {
 ///   T'           ;; true arm (labels unchanged vs old if)
 /// end
 /// ```
-fn rewrite_ifs_to_brif<'a>(body: &mut Vec<WasmBlock<'a>>, only_exits: bool) {
+fn rewrite_ifs_to_brif<'a>(
+    body: &mut Vec<WasmBlock<'a>>,
+    only_exits: bool,
+    only_loops: bool,
+    in_loop: bool,
+) {
+    rewrite_ifs_to_brif_m(body, only_exits, only_loops, in_loop, false)
+}
+
+/// A `loop` at the top level of `arm` or in its blocks (not its `if`s).
+fn has_loop(arm: &[WasmBlock<'_>]) -> bool {
+    arm.iter().any(|b| match b {
+        WasmBlock::Loop { .. } => true,
+        WasmBlock::Block { body, .. } => has_loop(body),
+        _ => false,
+    })
+}
+
+/// An arm with no code of its own: edge moves at most, then at most one
+/// `br`.
+fn arm_trivial(arm: &[WasmBlock<'_>]) -> bool {
+    let body = match arm.last() {
+        Some(WasmBlock::Br { .. }) => &arm[..arm.len() - 1],
+        _ => arm,
+    };
+    body.iter().all(|b| matches!(b, WasmBlock::BlockParams { .. }))
+}
+
+fn rewrite_ifs_to_brif_m<'a>(
+    body: &mut Vec<WasmBlock<'a>>,
+    only_exits: bool,
+    only_loops: bool,
+    in_loop: bool,
+    lean: bool,
+) {
     let mut i = 0;
     while i < body.len() {
         // Recurse first so nested Ifs rewrite bottom-up.
         match &mut body[i] {
-            WasmBlock::Block { body: inner, .. } | WasmBlock::Loop { body: inner, .. } => {
-                rewrite_ifs_to_brif(inner, only_exits);
+            WasmBlock::Block { body: inner, .. } => {
+                rewrite_ifs_to_brif_m(inner, only_exits, only_loops, in_loop, lean);
+            }
+            WasmBlock::Loop { body: inner, .. } => {
+                rewrite_ifs_to_brif_m(inner, only_exits, only_loops, true, lean);
             }
             WasmBlock::If {
                 if_true, if_false, ..
             } => {
-                rewrite_ifs_to_brif(if_true, only_exits);
-                rewrite_ifs_to_brif(if_false, only_exits);
+                rewrite_ifs_to_brif_m(if_true, only_exits, only_loops, in_loop, lean);
+                rewrite_ifs_to_brif_m(if_false, only_exits, only_loops, in_loop, lean);
             }
             _ => {}
+        }
+        // `=loop`: only Ifs inside a loop. `=lean`: also, outside loops,
+        // the guard of a loop (one arm with no code of its own, a loop
+        // in the other: looprot's zero-trip test, `fib`'s `n < 2`).
+        if only_loops && !in_loop {
+            let lean_ok = lean
+                && matches!(&body[i], WasmBlock::If { if_true, if_false, .. }
+                    if (arm_trivial(if_true) && has_loop(if_false))
+                        || (arm_trivial(if_false) && has_loop(if_true)));
+            if !lean_ok {
+                i += 1;
+                continue;
+            }
         }
         let Some((cond, mut if_true, mut if_false, results)) = (match &mut body[i] {
             WasmBlock::If {
