@@ -279,6 +279,15 @@ fn copy_trampoline(
             } else {
                 return None;
             };
+            // The bypass moves this store ahead of `j`: an address `j`
+            // computes itself (a `gep` into the caller's slot) is not there
+            // (naga's `LocalType::from_inner`: the trampoline became
+            // unreachable with its `gep` still read by the moved store).
+            if p.defining_op()
+                .is_some_and(|d| d.deref(ctx).get_parent_block() == Some(j))
+            {
+                return None;
+            }
             out_stores.push((p, rv));
             continue;
         }
@@ -1862,6 +1871,81 @@ mod tests {
         let out = module.deref(ctx).print(ctx, &pliron::printable::State::default()).to_string();
         assert!(!out.contains("llvm.switch"), "switch must be gone:\n{out}");
         assert!(out.contains("__pliron_lut"), "expected LUT global:\n{out}");
+    }
+
+    /// A trampoline that computes its own outer address (`gep out, 4`, as
+    /// naga's `LocalType::from_inner` writes a field of its result) cannot be
+    /// bypassed: the store moved ahead of it would read a `gep` of a block
+    /// that becomes unreachable (`erase_unreachable` panicked "Attempting to
+    /// erase block .. with use outside the block").
+    #[test]
+    fn keeps_a_trampoline_whose_store_address_is_its_own() {
+        let input = r#"
+        builtin.module @m {
+        ^block_0_0():
+          llvm.func @f: llvm.func <builtin.integer i32 (builtin.integer i8) variadic = false> [] {
+          ^entry(x: builtin.integer i8):
+            sz = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+            four = llvm.constant <builtin.integer <4: i64>> : builtin.integer i64;
+            tmp = llvm.alloca [builtin.integer i32 x sz] : llvm.ptr (0);
+            out = llvm.alloca [builtin.integer i64 x sz] : llvm.ptr (0);
+            llvm.switch x, ^default()
+            [
+              { <0: i8> : ^bb0() },
+              { <1: i8> : ^bb1() },
+              { <2: i8> : ^bb2() },
+              { <3: i8> : ^bb3() }
+            ]
+            ^bb0():
+            c0 = llvm.constant <builtin.integer <10: i32>> : builtin.integer i32;
+            llvm.store *tmp <- c0 [align : 4];
+            llvm.br ^copy()
+            ^bb1():
+            c1 = llvm.constant <builtin.integer <20: i32>> : builtin.integer i32;
+            llvm.store *tmp <- c1 [align : 4];
+            llvm.br ^copy()
+            ^bb2():
+            c2 = llvm.constant <builtin.integer <35: i32>> : builtin.integer i32;
+            llvm.store *tmp <- c2 [align : 4];
+            llvm.br ^copy()
+            ^bb3():
+            c3 = llvm.constant <builtin.integer <40: i32>> : builtin.integer i32;
+            llvm.store *tmp <- c3 [align : 4];
+            llvm.br ^copy()
+            ^copy():
+            lv = llvm.load tmp [align : 4] : builtin.integer i32;
+            p = llvm.gep <builtin.integer i8> (out, four)[OperandIdx(1)] : llvm.ptr (0);
+            llvm.store *p <- lv [align : 4];
+            le0 = llvm.call_intrinsic @"llvm.lifetime.end" (sz, tmp) : llvm.func <llvm.void (builtin.integer i64, llvm.ptr (0)) variadic = false>;
+            llvm.br ^join()
+            ^default():
+            llvm.unreachable
+            ^join():
+            q = llvm.gep <builtin.integer i8> (out, four)[OperandIdx(1)] : llvm.ptr (0);
+            rv = llvm.load q [align : 4] : builtin.integer i32;
+            llvm.return rv
+          }
+        }
+        "#;
+        let ctx = &mut Context::new();
+        let st = &mut State::default();
+        let module = setup(ctx, st, input);
+        for b in blocks(ctx, module) {
+            for fop in ops(ctx, b) {
+                for fb in blocks(ctx, fop) {
+                    for o in ops(ctx, fb) {
+                        if Operation::is_op::<pliron_llvm::ops::CallIntrinsicOp>(o, ctx) {
+                            st.intrinsics.insert(o, "llvm.lifetime.end".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // Folding the switch into the trampoline (whose `p` stays where it
+        // is) is fine; bypassing the trampoline is not.
+        fold_switches(ctx, st);
+        let out = module.deref(ctx).print(ctx, &pliron::printable::State::default()).to_string();
+        assert!(out.contains("llvm.store *p <-") || out.contains("^copy"), "trampoline bypassed:\n{out}");
     }
 
     /// Sparse `i16` switch spanning > MAX_N with a dense core cluster splits

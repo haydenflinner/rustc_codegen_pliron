@@ -2507,6 +2507,7 @@ pub(crate) fn iropt_tail(
     // scheme): almost-linear switch results get a narrow correction-table
     // load instead of a br_table jump.
     if env_is("PLIRON_LUTCORR", "1") {
+        dumpfn(ctx, st, "pre-lutcorr");
         pt!(prof, cgu, "lutcorr", lutcorr::run(ctx, st));
         pt!(prof, cgu, "domcheck:lc", domcheck::run(ctx, st, "lutcorr"));
     }
