@@ -93,7 +93,15 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   `PLIRON_WBACKBRIF`**: loops close with `<moves>; br_if` as LLVM's do
   (`br` to a loop 303 -> 50, LLVM 46; real.sh `174,410 B`, `1.234x`), and
   **`105,660 B` (`1.072x`) with `PLIRON_WTHREAD`** (branch threading on the
-  stackify tree; real.sh `172,693 B`, `1.222x`). real.sh's
+  stackify tree; real.sh `172,693 B`, `1.222x`). 2026-12-22: **`104,543 B`
+  (`1.061x`)** with `PLIRON_WBRIF=lean` (the if -> `block`+`br_if`
+  rewrite only in loops and loop guards) and `PLIRON_WASM_DATAMERGE`
+  (identical constants merged at link: `-32 B` here); real.sh
+  **`169,352 B` (`1.198x`)** after `PLIRON_LDMERGE_MASK` (sha256's word
+  loads, `-270 B`), `DATAMERGE` (`-1,672 B`) and `WBRIF=lean`
+  (`-1,399 B`). punroll's bytes, measured and left to decide (`FNMAX=800`
+  keeps every timed kernel at bench `-1,495 B`, real.sh `-2,627 B`):
+  `history/2026-12-22-wasm-size-pure-wins.md`. real.sh's
   `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
   count `+36%` (loop copies, a missed `i32.load` combine), the same
   control-flow shapes, duplicate path strings. The gap's first decomposition is in

@@ -81,10 +81,17 @@ or `PLIRON_WCOAL=0` kills.
   `SelectJoin` (per-param `select` + `br`) instead of `if`/`else`.
 - `PLIRON_WBFORK=1`: different-join CondBr → `block`+`br_if` fork.
   Removes if/else but **grows** CODE (~+7 KiB regex); opt-in only.
-- `PLIRON_WBRIF` (default on, `=0` off, `=exit` both-exit Ifs only):
-  post-pass If→block+br_if. Grows CODE. With wasm `SWITCH_GCC`
+- `PLIRON_WBRIF` (default `=lean` since 2026-12-22, `=all`/`=1` every
+  untyped If, `=exit` both-exit Ifs only, `=loop` Ifs inside a loop,
+  `=0` off): post-pass If→block+br_if. Grows CODE. With wasm `SWITCH_GCC`
   limited to 2-case switches, parse_only is ≤1× LLVM and
-  tokenize keeps its −17% (geomean 0.921).
+  tokenize keeps its −17% (geomean 0.921). `=lean` rewrites the Ifs
+  inside loops and, outside them, the guard of a loop (one arm with no
+  code of its own, a `loop` in the other): bench 105,628 -> 104,543 B,
+  real.sh 170,751 -> 169,352 B, kernel times unchanged, where `=0` and
+  `=exit` lose hmget, hashmap and fib and `=loop` fib
+  (`docs/history/2026-12-22-wasm-size-pure-wins.md`). Test
+  `tests/wcoal_edge.rs::wbrif_modes_random_cfgs`.
 - `PLIRON_WASM_COLDBR=1`: force `FunctionBody.cold` (CLIF cold marks)
   and short CondBr→join error tails into `merge_nodes`, so stackify
   emits a labeled `br` instead of inlining them into an `if` arm.

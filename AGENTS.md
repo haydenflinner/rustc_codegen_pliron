@@ -284,7 +284,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   `mcode.sh mod k_parse_only parse_only` (TurboFan listing; diff before
   trusting a delta). Score with `node bench/wasm/run.mjs llvm.wasm
   a.wasm [b.wasm] --layouts=3`. Wasm defaults for parse_only ≤1×:
-  `WBRIF` on (`PLIRON_WBRIF=0` off) and `SWITCH_GCC` on for wasm
+  `WBRIF` on (`=lean` since 2026-12-22, `=all` the full rewrite,
+  `PLIRON_WBRIF=0` off) and `SWITCH_GCC` on for wasm
   only (`PLIRON_SWITCH_GCC=0` off, `=1` also on native). Together
   parse_only is **0.99×** LLVM and tokenize **−17%** (geomean
   0.921). The parse win is a 2-case `byte < '+'` split.
@@ -1183,7 +1184,35 @@ time, memory, code size, stack frames) in ~20 min and writes
   names. Typed `if`s are opaque. Wasm bench module 106,554 -> 105,660 B,
   real.sh 174,410 -> 172,693 B, run time within noise. COALSTATS counts it
   (last column). Test `vendor/waffle/tests/wcoal_edge.rs`
-  `branch_threading_random_cfgs`.
+  `branch_threading_random_cfgs`. It exposed a wpeep `btr` bug (an `if`'s
+  end reached by falling off its first arm was taken for dead code, and a
+  `continue` after it deleted; `chars_alpha` returned 0 under
+  `PLIRON_WBRIF=0`), fixed in `a6d7c13c`
+  (`docs/history/2026-12-22-wasm-size-pure-wins.md`).
+- `PLIRON_WBRIF=lean` (vendored waffle, the default since 2026-12-22;
+  `=all` or `=1` the full rewrite, `=exit`, `=loop`, `=0` off) — the
+  `if`/`else` -> `block`+`br_if` rewrite only inside loops and on the guard
+  of a loop (one arm with no code, a `loop` in the other: `fib`'s `n < 2`).
+  Bench 105,628 -> 104,543 B, real.sh 170,751 -> 169,352 B, kernel times
+  unchanged; `=0` and `=exit` lose hmget, hashmap and fib, `=loop` fib.
+  Test `wcoal_edge::wbrif_modes_random_cfgs`.
+- `PLIRON_LDMERGE_MASK` (default on since 2026-12-21, `=0` off) — `ldmerge`
+  walks through a constant `band` that clears no bit the `bor` tree under
+  it can set: slotprom builds `u32::from_be_bytes([c[4i], ..])` in a
+  promoted word as byte inserts with lane-clearing masks. real.sh sha256
+  30 `i32.load8_u` -> 0 (`-270 B`); native has the shape too (a
+  `from_le_bytes` copy: 30 `ldrb` + 15 `ldrh` -> 16 `ldr`) but no held-out
+  binary changes. Filetest `ldmerge_mask`.
+- `PLIRON_WASM_DATAMERGE` (default on since 2026-12-21, `=0` off; read by
+  `pliron-wasm-ld`) — rustc's anonymous constants (`__rcg_alloc.N`, flagged
+  `MERGEABLE` in `pliron.link`) with the same alignment, bytes and
+  relocation targets share one address (`tools/pliron-wasm-ld/src/
+  datamerge.rs`; targets compared by class, so `Location`s merge with
+  their file names). real.sh 172,423 -> 170,751 B (each CGU had its own
+  copy of every panic path); `PLIRON_WASM_LD_VERBOSE=1` prints the count.
+  Native has the same duplication (regex 5.9 KB of repeated `.rs` paths,
+  LLVM 0.55 KB): not addressed. Test `tools/pliron-wasm-ld/tests/
+  datamerge.rs`.
 - `PLIRON_COUNT_SWAP`, `PLIRON_BCHECK_FOLD_REVSUB`,
   `PLIRON_LOADPRE_LOOPGUARD` (default on since 2026-12-21, `=0` off) —
   `slice::reverse` vectorizes. `loopidiom::count` swaps the stay
