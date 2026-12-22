@@ -60,6 +60,67 @@ impl<'a, F: Function> Env<'a, F> {
         None
     }
 
+    /// PLIRON (`PLIRON_RA2_MOVEHINT`): the register a program move
+    /// (`Function::pliron_move`) hands `bundle`'s value to or takes it
+    /// from. The other side's register if it has one; otherwise its fixed
+    /// register constraint, if it has one (a call argument the lowering
+    /// copied into a fresh vreg, `arg_detach`). Weighted by block frequency,
+    /// heaviest first. LLVM's greedy allocator takes the same hint from the
+    /// `COPY` into the physical register at the call. Budgets as
+    /// `copy_hint`: 64 ranges per bundle, 64 per neighbour vreg.
+    pub(crate) fn move_hint(&self, bundle: LiveBundleIndex) -> PReg {
+        let mut w: SmallVec<[(PReg, f32); 8]> = SmallVec::new();
+        let hot = &self.ctx.cfginfo.hot_bonus;
+        for entry in self.bundles[bundle].ranges.iter().take(MAX_RANGES) {
+            let r = &self.ranges[entry.index];
+            let v = r.vreg;
+            for u in r.uses.iter() {
+                let inst = u.pos.inst();
+                let Some((src, dst)) = self.func.pliron_move(inst) else { continue };
+                let (other, at) = if VRegIndex::new(src.vreg()) == v && u.operand.kind() == crate::OperandKind::Use {
+                    (VRegIndex::new(dst.vreg()), ProgPoint::after(inst))
+                } else if VRegIndex::new(dst.vreg()) == v && u.operand.kind() == crate::OperandKind::Def {
+                    (VRegIndex::new(src.vreg()), ProgPoint::before(inst))
+                } else {
+                    continue;
+                };
+                if other == v {
+                    continue;
+                }
+                let p = self.reg_of_vreg_at(other, at, bundle).or_else(|| self.fixed_reg_of(other));
+                let Some(p) = p else { continue };
+                let b = self.cfginfo.insn_block[inst.index()];
+                let x = hot.get(b.index()).copied().unwrap_or(1.0);
+                if let Some(e) = w.iter_mut().find(|e| e.0 == p) {
+                    e.1 += x;
+                } else {
+                    w.push((p, x));
+                }
+            }
+        }
+        w.iter()
+            .copied()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal))
+            .map_or(PReg::invalid(), |e| e.0)
+    }
+
+    /// The one fixed register `vreg`'s operands ask for, if they ask for
+    /// exactly one.
+    fn fixed_reg_of(&self, vreg: VRegIndex) -> Option<PReg> {
+        let mut found: Option<PReg> = None;
+        for e in self.vregs[vreg].ranges.iter().take(MAX_RANGES) {
+            for u in self.ranges[e.index].uses.iter() {
+                if let crate::OperandConstraint::FixedReg(p) = u.operand.constraint() {
+                    if found.is_some_and(|f| f != p) {
+                        return None;
+                    }
+                    found = Some(p);
+                }
+            }
+        }
+        found.filter(|p| !self.pregs[p.index()].is_stack)
+    }
+
     /// The copy hint of `bundle` (see the module doc), or `PReg::invalid()`.
     pub(crate) fn copy_hint(&self, bundle: LiveBundleIndex) -> PReg {
         let mut w: SmallVec<[(PReg, f32); 8]> = SmallVec::new();

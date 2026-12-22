@@ -978,6 +978,22 @@ pub(crate) fn potts_take() -> bool {
     true
 }
 
+/// PLIRON (`PLIRON_RA2_MOVEHINT`, default 0): program-move hints
+/// (`ion/hints.rs`, `move_hint`). `1`: a bundle without a spillset hint
+/// takes the register its value is copied to or from; `2`: also in place
+/// of a spillset hint.
+pub(crate) fn movehint_mode() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            std::env::var("PLIRON_RA2_MOVEHINT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    0
+}
+
 /// PLIRON (`PLIRON_RA2_COPYHINT`, default 0): copy hints (`ion/hints.rs`).
 /// `1`: a bundle without a spillset hint takes the register of its
 /// heaviest already-allocated move neighbour as its hint; `2`: the copy

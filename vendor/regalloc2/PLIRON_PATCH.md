@@ -1116,3 +1116,22 @@ Kept default-off (20r interleaved A/B neutral within noise; see
 - `src/ion/postopt.rs` (`run_inner`): drop the redundant final `for b in 0..nb { meet_into(...) }` sweep when the forward dataflow converged (the final `!changed` sweep already computed every `ins[b]` against the final unchanged `outs`).
 - `src/ion/regionsplit.rs` (`try_region_split`, `Flow::max_flow_bounded`): reuse one `Flow` across candidate registers via `reset`, prune candidates whose `forced` lower bound cannot beat `best.min(total_s * ratio)` before building the graph, abort Dinic early once `!(flow as f32 / 4.0 + forced < limit)`, and reuse `free` as `in_r`.
 - `src/ion/regionsplit.rs` (`Flow`, `try_region_split`): pack arc `(to, next, cap)` into a single 16-byte `#[repr(C)] struct Arc`, fill `head`/`level`/`it` in place on `reset` when length matches, hoist `node_cap`/`edge_caps` outside the candidate loop, and drop the redundant post-`max_flow_bounded` `bfs(s)` call (strictly `ops`- and byte-identical).
+
+## `PLIRON_RA2_MOVEHINT=1|2` (2026-12-22): program-move hints
+
+`src/ion/hints.rs` (`move_hint`, `fixed_reg_of`), `src/ion/process.rs`
+(`process_bundle` takes the hint), `src/lib.rs` (`movehint_mode`). A bundle
+about to be allocated prefers the register a program move
+(`Function::pliron_move`) hands its value to or takes it from: the other
+side's register if it has one, else that side's single fixed-register
+constraint. Cranelift copies a multi-use call argument into a fresh vreg
+(`arg_detach`) whose use is fixed to the argument register; the source took
+the first free register in scan order and kept a `mov x0, x1` in front of
+the call (regex-automata: 1,320 such x0-x7 shuffles left after
+`POTTS_COPY`, LLVM 274 shuffles in all). `1`: only for a bundle without a
+spillset hint; `2`: also in place of one. Held-out exact non-nop, `=2`:
+pulldown -0.573%, compression -0.322%, blind-sig -0.220%, protobuf
+-0.120%, html -0.045%, blake3 -0.032%, regex -0.020%, json -0.002%;
+`=1` costs compression +0.016%. `__text` on four genus crates -4.7 KB
+(`=2`). rafuzz: 100k seeds at each value, no failure
+(`docs/history/2026-12-22-memcpy-frontier.md`, item 2).

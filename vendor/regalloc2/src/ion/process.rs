@@ -1585,6 +1585,18 @@ impl<'a, F: Function> Env<'a, F> {
             }
             _ => {}
         }
+        // PLIRON (`PLIRON_RA2_MOVEHINT`): the register a program move
+        // passes this value to (`ion/hints.rs`, `move_hint`).
+        match crate::movehint_mode() {
+            1 if hint == PReg::invalid() => hint = self.move_hint(bundle),
+            2 => {
+                let c = self.move_hint(bundle);
+                if c != PReg::invalid() {
+                    hint = c;
+                }
+            }
+            _ => {}
+        }
         trace!("process_bundle: bundle {bundle:?} hint {hint:?}");
         explain!("process {}", self.explain_bundle(bundle));
 

@@ -410,6 +410,7 @@ impl<'a, F: Function> Env<'a, F> {
             if as_ == ad {
                 continue;
             }
+            explain!("potts copy pair {:?}: v{} {} -> v{} {}", inst, vs.index(), as_, vd.index(), ad);
             // Try the source taking the destination's register, then the
             // destination taking the source's.
             for (v, lr, to) in [(vs, rs, ad), (vd, rd, as_)] {
