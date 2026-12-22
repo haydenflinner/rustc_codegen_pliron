@@ -1146,6 +1146,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   ops: `wasm-interp --trace` (see the history note). Test
   `pliron-clif-opt/tests/wasm_div64.rs`;
   `docs/history/2026-12-21-wasm-strwork-div64.md`.
+- `PLIRON_WCOAL_VAL` (vendored waffle, default on since 2026-12-21, `=0`
+  off) — edge-copy coalescing at value level. Waffle merged an edge
+  argument's local with its parameter's only when the two *locals* did not
+  interfere. A local holds every value the freelist packed into it, so of
+  11,748 conflicting transfers in the wasm bench build only 162 were real
+  lost copies. Now one of the two values moves into the other's local,
+  or both into a fresh one, when no value overlapping it sits there. The
+  wasm bench module goes 109,434 -> 108,023 B, `tests/wasm/real.sh`
+  178,493 -> 175,574 B, run time within noise (hashmap +1.5% is placement:
+  TurboFan code the same size). `PLIRON_WASM_COALSTATS=<file>` appends
+  the counters per module (copies, merges, interference causes, moves,
+  refusals). `vendor/waffle/PLIRON_PATCH.md`;
+  `docs/history/2026-12-21-wasm-module-size.md`.
 - `PLIRON_COUNT_SWAP`, `PLIRON_BCHECK_FOLD_REVSUB`,
   `PLIRON_LOADPRE_LOOPGUARD` (default on since 2026-12-21, `=0` off) —
   `slice::reverse` vectorizes. `loopidiom::count` swaps the stay

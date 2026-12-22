@@ -193,6 +193,65 @@ default caches, `COUNTED_WASM=0` now gives 107,847 B, `DIV64=0` 110,163 B
 and `ELABKEEP=0` 109,467 B, the same as with the caches off. The sweep
 above was run with the caches off.
 
+## Fix 1: value-level edge-copy coalescing (`PLIRON_WCOAL_VAL`)
+
+Waffle's `coalesce_edge_copies` (`PLIRON_WCOAL_EDGE`) joins the local of
+a block parameter and the local of an argument passed to it when the two
+locals do not interfere. `PLIRON_WASM_COALSTATS=<file>` now also counts
+why a pair is refused. For the bench build (all crates, `std` included)
+the counts were:
+
+| | pairs |
+|---|---:|
+| edge transfers between different locals | 13,131 |
+| locals interfere: parameter's old value read after the argument (lost copy) | 162 |
+| locals interfere through other values packed into them | 3,100 |
+| locals interfere, argument defined outside the predecessor | 8,486 |
+
+The linear-range freelist puts many values in one local, and interference
+between locals is the union of theirs. `VInter` records, during the same
+backward liveness walk, which values overlap each value on such an edge.
+A pair whose locals conflict is then joined by moving one value into the
+other's local, or both into a fresh local, when no value overlapping it
+sits there. After that, 5,886 values moved. 1,227 pairs stay apart because
+the two values overlap each other (a real conflict).
+
+- Bench module: 109,434 -> 108,190 B with the first form, 108,023 B with
+  fresh locals.
+- `get; set` copies: 579 -> 415 (LLVM 191). Stacked parallel moves:
+  74 -> 35 groups.
+- `tests/wasm/real.sh --wasm-only`: 178,493 -> 175,574 B. Run-time
+  geomean 1.187 -> 1.176 against LLVM, no mismatches.
+- Kernels: geomean within noise. hashmap reads +0.4% -> +1.8% against
+  LLVM, repeatably. Its closure got 64 B smaller and its probe loop lost
+  two copies. TurboFan's machine code for it is the same length
+  (1,110 lines, 226 -> 223 stack references), and the tick profile spreads
+  the same way. I read it as placement and log it as accepted.
+- The dsa whole-program check could not run: dsa's HEAD does not resolve
+  (`mimas-jit` has no `async-compile` feature) during the user's workspace
+  refactor.
+
+Default on since the same day (`PLIRON_WCOAL_VAL=0` off). Tests:
+`vendor/waffle/tests/wcoal_edge.rs` `value_level_coalescing_keeps_semantics`.
+
+## What is left
+
+- 1,227 transfers where the argument and parameter really overlap,
+  mostly a loop parameter still read after the next value is computed.
+  LLVM shares the same problem in principle.
+- Back edges: LLVM closes 222 loops with `br_if 0` and we close 3.
+  Ours are `br_if <exit>; <moves>; br 0`. Hoisting the moves above the
+  test when the parameters are dead on the exit path would save about
+  2 bytes per back edge (~600 B).
+- Branches to a block whose `end` is directly followed by another `end`
+  or a `br`: 324. Retargeting them lets more blocks be elided, about 2 B
+  each.
+- Duplication passes cost size in cold code: `JUMPTHREAD` adds 626 B to
+  dlmalloc's `sys_alloc`, which runs once per heap growth. Without a
+  profile there is no coldness signal to gate on.
+- `tests/wasm/real.sh` modules are 1.24x LLVM's (175,574 against 141,321),
+  a wider gap than the bench module. Not yet decomposed.
+
 ## Tools
 
 The scripts are in this session's scratchpad. Each is about 30 lines and

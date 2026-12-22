@@ -280,7 +280,7 @@ inside a loop; knob on and off through the interpreter; with the knob no
 value is parked across openers; moving the run to the end of the block
 instead fails it).
 
-## `src/backend/localify.rs` — value-level edge-copy coalescing (`PLIRON_WCOAL_VAL=1`, opt-in, 2026-12-21)
+## `src/backend/localify.rs` — value-level edge-copy coalescing (`PLIRON_WCOAL_VAL`, default on since 2026-12-21, `=0` off)
 
 `coalesce_edge_copies` merges whole *locals* and refuses a pair whose
 locals interfere. A local holds every value the linear-range freelist
@@ -308,7 +308,9 @@ without fresh locals, 108,190). In the bench build 5,886 values moved;
 1,227 pairs stay apart because the two values themselves overlap. Kernel
 geomean within noise. hashmap +0.4% -> +1.8% against LLVM, repeatable, but
 TurboFan's code for its closure is the same size (226 -> 223 stack
-references): placement, not work. Test:
+references): placement, not work. `tests/wasm/real.sh --wasm-only`: module
+178,493 -> 175,574 B, run-time geomean 1.187 -> 1.176 against LLVM, no
+mismatches. Test:
 `tests/wcoal_edge.rs` `value_level_coalescing_keeps_semantics` (the edge
 shapes plus `branchy`, whose back-edge arguments come from two
 predecessors: 145 -> 133 bytes, all inputs interpreted).

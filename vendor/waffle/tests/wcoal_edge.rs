@@ -153,11 +153,8 @@ fn run_val(on: bool, val: bool, shape: Shape) -> usize {
         // Default on since 2026-11-17: off has to be asked for.
         std::env::set_var("PLIRON_WCOAL_EDGE", "0");
     }
-    if val {
-        std::env::set_var("PLIRON_WCOAL_VAL", "1");
-    } else {
-        std::env::remove_var("PLIRON_WCOAL_VAL");
-    }
+    // Default on since 2026-12-21: off has to be asked for.
+    std::env::set_var("PLIRON_WCOAL_VAL", if val { "1" } else { "0" });
     let mut module = Module::empty();
     let (sig, body) = (shape.0)(&mut module);
     body.validate().expect("valid");

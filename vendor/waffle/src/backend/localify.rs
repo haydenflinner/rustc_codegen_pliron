@@ -726,7 +726,7 @@ impl<'a> Context<'a> {
         let n_params = self.body.blocks[self.body.entry].params.len();
         let mut inter = vec![Bitset::default(); n];
 
-        // PLIRON (`PLIRON_WCOAL_VAL=1`): value-level interference of the
+        // PLIRON (`PLIRON_WCOAL_VAL`, `=0` off): value-level interference of the
         // values on edge transfers, for `coalesce_edge_copies`.
         let mut vi = VInter::new(self);
         for &block in self.cfg.rpo.values() {
@@ -1039,7 +1039,7 @@ impl<'a> Context<'a> {
                 continue;
             }
             if inter[ra].contains(rp as u32) || inter[rp].contains(ra as u32) {
-                // PLIRON (`PLIRON_WCOAL_VAL=1`): the locals interfere, often
+                // PLIRON (`PLIRON_WCOAL_VAL`, `=0` off): the locals interfere, often
                 // only through other values packed into them. Move one of
                 // the two values into the other's local when no value it
                 // interferes with sits there.
@@ -1111,7 +1111,7 @@ impl<'a> Context<'a> {
     }
 }
 
-/// PLIRON (`PLIRON_WCOAL_VAL=1`, opt-in): value-level interference for the
+/// PLIRON (`PLIRON_WCOAL_VAL`, default on since 2026-12-21, `=0` off): value-level interference for the
 /// values on edge transfers whose locals differ. `coalesce_holes` marks
 /// interference between *locals*, and a local holds every value the
 /// linear-range allocator packed into it, so an argument and its parameter
@@ -1144,7 +1144,8 @@ pub static EDGE_VMOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 impl VInter {
     fn new(cx: &Context) -> Option<Self> {
-        if std::env::var_os("PLIRON_WCOAL_VAL").map_or(true, |v| v != "1")
+        // Default on since 2026-12-21 (`=0` off).
+        if std::env::var_os("PLIRON_WCOAL_VAL").is_some_and(|v| v == "0")
             || std::env::var_os("PLIRON_WCOAL_EDGE").is_some_and(|v| v == "0")
         {
             return None;

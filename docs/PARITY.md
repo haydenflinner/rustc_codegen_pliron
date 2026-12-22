@@ -86,7 +86,14 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   `dsa-bench` `literate-wasm` matched LLVM on all 19 workloads), `chars_ascii`
   inversion permanent (`+59.2%` -> `-0.6%` on the `PHICMP` stack).
   Linked `wasmbench.wasm` `110,057 B` vs LLVM `98,561 B` (`1.117x` total, down from
-  `112,482 B` at the audit; `s10` code `1.126x`).
+  `112,482 B` at the audit; `s10` code `1.126x`). **2026-12-21: `108,023 B`
+  (`1.096x`)** after `PLIRON_WASM_DIV64` (`-729 B`) and `PLIRON_WCOAL_VAL`
+  (waffle value-level edge-copy coalescing, `-1,411 B`; `tests/wasm/real.sh`
+  module `-1.6%`). The gap's first decomposition is in
+  `history/2026-12-21-wasm-module-size.md`. Code is `+8.5 KB` at `109,434 B`:
+  locals `+7.6 KB`, structured control flow `+4.4 KB`, with LLVM's padded
+  relocations `-3.4 KB` in our favour. Data `+1.6 KB` is the `-Zbuild-std` panic
+  paths, a property of the measurement.
 - **`dsa` large-workspace memory (`ae6f1aef`+retune, `big-vps` x86-64, default config,
   no env vars — `history/2026-12-21-chunked-partitioning-rollout.md`)**:
   `PLIRON_CHUNK` default-on. **`literate-eval-gen` `2,015.2 MB` = `0.930x` stock LLVM
