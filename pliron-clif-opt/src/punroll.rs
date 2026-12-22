@@ -1421,7 +1421,18 @@ pub fn run(
     // already exceeds N instructions — every clone in a huge function is
     // pure code size and register pressure (brotli's HqZopfli gained ~400
     // unexecuted insns, `docs/history/2026-11-09-hqzopfli-insn-bloat.md`).
-    if let Some(max) = crate::env_get("PLIRON_PUNROLL_FNMAX")
+    // `PLIRON_PUNROLL_FNMAX_WASM=N` is the same cap read on wasm when
+    // `PLIRON_PUNROLL_FNMAX` is unset: dragon's `format_shortest` /
+    // `format_exact` copies are 1.5 KB of the wasm bench module that no
+    // timed kernel runs, while native rust-compression loses 0.57% exact
+    // instructions under the cap
+    // (`docs/history/2026-12-22-wasm-op-genus.md`).
+    let max_knob = match crate::env_get("PLIRON_PUNROLL_FNMAX") {
+        Some(s) => Some(s),
+        None if wasm => crate::env_get("PLIRON_PUNROLL_FNMAX_WASM"),
+        None => None,
+    };
+    if let Some(max) = max_knob
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&m| m > 0)
         && func.dfg.num_insts() > max
