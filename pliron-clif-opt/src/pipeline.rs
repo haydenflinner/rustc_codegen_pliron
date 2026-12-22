@@ -6370,6 +6370,20 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         cstep("celim0", "celim", Gate::OptIn("PLIRON_CELIM_PRE_BCHECK"), s_celim)
             .needs(shape::CONDBR),
         cstep("bcheck", "bcheck", Gate::Flag(FlagId::Bcheck), s_bcheck).needs(shape::CONDBR),
+        // loopidiom again, ahead of loopvec: the first run bails on a fill
+        // loop that still passes its invariant base and end around the back
+        // edge ("loop def in edge arg"); `cparm` has dropped those params by
+        // now. `vec![None; n]` of a non-`IsZero` type (regex-automata's
+        // `create_captures`) was vectorized as a 512-byte store loop with
+        // tails, where LLVM emits a `memset` (or `__rust_alloc_zeroed`).
+        step(
+            "loopidiom2",
+            "idiom",
+            Gate::All(&[Gate::Flag(FlagId::Loopidiom), Gate::OptIn("PLIRON_IDIOM2")]),
+            s_loopidiom,
+        )
+        .needs(shape::LOOPS | shape::MEM)
+        .creates_all(),
         // `x / k` / `x % k` → magic-multiply + shift sequences. The div/rem
         // ops are `can_trap` side effects to loopvec, so expanding here is
         // what lets a `x % 3 != 0` filter predicate vectorize at all — and

@@ -1167,6 +1167,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   `bench/wasm/run.mjs`'s even-count median averages the middle two, and
   `WASM_PER=1` prints each perturbed copy (parse_only is bimodal on the
   4-byte pad).
+- `PLIRON_IDIOM2=1` (opt-in, 2026-12-21, measured mixed) — step
+  `loopidiom2` after `bcheck`: `loopidiom` again ahead of `loopvec`. The
+  first run bails on a fill loop that still passes its invariant base and
+  end around the back edge ("loop def in edge arg"); `cparm` (inside
+  `ifconv2`) drops them before this point, and without the second run
+  loopvec took the loop. `vec![None; n]` of a type without `IsZero`
+  (regex-automata's `create_captures`, `Captures::matches`) became a
+  512-byte store loop with tails; LLVM emits `__rust_alloc_zeroed` or a
+  `memset`. ctime -8.5 KB (regex-automata -8.3 KB, SIZ 1.1332 ->
+  1.1320); held-out macOS instructions blake3 -0.20%, protobuf -0.13%,
+  pulldown -0.10%, but blind-sig +0.24%, json +0.17%, html +0.10% (short
+  fills now pay the call). Test `pliron-clif-opt/tests/loopidiom2_fill.rs`;
+  `docs/history/2026-12-21-x64-rerating.md`.
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s
