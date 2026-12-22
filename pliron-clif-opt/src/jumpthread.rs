@@ -2679,6 +2679,49 @@ struct Edit {
     /// Resolved args for each `repair` extra edge, filled in by the
     /// post-edit dominance validation (parallel to the `extra` list).
     eargs: Vec<Vec<Arg>>,
+    /// Parallel to `eargs`: the extra edge carries the new param itself
+    /// (a back edge from `s`'s own region, where the bypassed merge's
+    /// value would be stale once the threaded edge skips it).
+    eparam: Vec<Vec<bool>>,
+}
+
+/// Blocks reachable from `start` along at least one edge without entering
+/// any of `avoid`, in the graph with each planned edit's edge added.
+fn reach_from(
+    cfg: &ControlFlowGraph,
+    new_succs: &FxHashMap<Block, Vec<Block>>,
+    start: Block,
+    avoid: [Block; 2],
+    nwords: usize,
+    work: &mut Vec<Block>,
+) -> Vec<u64> {
+    let mut bits = vec![0u64; nwords];
+    work.clear();
+    work.push(start);
+    let mut first = true;
+    while let Some(x) = work.pop() {
+        if !first && avoid.contains(&x) {
+            continue;
+        }
+        first = false;
+        let extra = new_succs.get(&x).into_iter().flatten().copied();
+        for nx in cfg.succ_iter(x).chain(extra) {
+            let idx = nx.as_u32() as usize;
+            let (w, m) = (idx >> 6, 1u64 << (idx & 63));
+            if w < bits.len() && bits[w] & m == 0 {
+                bits[w] |= m;
+                if !avoid.contains(&nx) {
+                    work.push(nx);
+                }
+            }
+        }
+    }
+    bits
+}
+
+fn bit_has(bits: &[u64], b: Block) -> bool {
+    let idx = b.as_u32() as usize;
+    bits.get(idx >> 6).is_some_and(|w| w & (1u64 << (idx & 63)) != 0)
 }
 
 /// Blocks reachable from the entry without passing `defb`, in the graph
@@ -3237,6 +3280,7 @@ fn round_reuse<'a>(
                     args: new,
                     repair,
                     eargs: Vec::new(),
+                    eparam: Vec::new(),
                 });
                 break;
             }
@@ -3298,6 +3342,10 @@ fn round_reuse<'a>(
         w >= r.len() || (r[w] & (1u64 << (idx & 63))) == 0
     };
     let mut benvs: FxHashMap<Block, FxHashMap<Value, u64>> = FxHashMap::default();
+    let mut s_reach: FxHashMap<(Block, Block), Vec<u64>> = FxHashMap::default();
+    let mut b_reach: FxHashMap<(Block, Block), Vec<u64>> = FxHashMap::default();
+    let mut s_dom: FxHashMap<Block, Vec<u64>> = FxHashMap::default();
+    let mut reach_work2: Vec<Block> = Vec::new();
     let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
     'edits: for mut e in edits {
         // `V` leaves carried onto the retargeted edge itself.
@@ -3322,8 +3370,33 @@ fn round_reuse<'a>(
         if !bad && let Some((term, _, needed, _, extra)) = &e.repair {
             let b = func.layout.inst_block(*term).unwrap();
             let benv = benvs.entry(b).or_insert_with(|| const_env(func, b));
+            let s = e.s;
             for &(q, _) in extra {
                 let mut es = Vec::with_capacity(needed.len());
+                let mut ep = Vec::with_capacity(needed.len());
+                // `b`'s value is current on the edge `q -> s` only when every
+                // path from `s` to `q` runs `b` again: after the threaded
+                // edge enters `s` past `b`, a back edge from `s`'s own loop
+                // that skips `b` must hand on the new param (its value since
+                // that entry), not `b`'s value from an earlier trip
+                // (matrixmultiply's kernel test: the inner loop's latch fed
+                // the outer loop's first-trip state back to the header).
+                let qb = func.layout.inst_block(q).unwrap();
+                let via_s = qb == s || {
+                    let r1 = s_reach.entry((s, b)).or_insert_with(|| {
+                        reach_from(&cfg, &new_succs, s, [s, b], nwords, &mut reach_work2)
+                    });
+                    bit_has(r1, qb)
+                };
+                let param_ok = via_s && {
+                    let r2 = b_reach.entry((s, b)).or_insert_with(|| {
+                        reach_from(&cfg, &new_succs, b, [s, s], nwords, &mut reach_work2)
+                    });
+                    let ds = s_dom.entry(s).or_insert_with(|| {
+                        reach_avoid(func, &cfg, &new_succs, s, nwords, &mut reach_work2)
+                    });
+                    (qb == s || !bit_has(r2, qb)) && !bit_has(ds, qb)
+                };
                 for &w in needed {
                     let k = benv
                         .get(&w)
@@ -3331,8 +3404,13 @@ fn round_reuse<'a>(
                         .copied();
                     if let Some(k) = k {
                         es.push(Arg::K(k, func.dfg.value_type(w)));
-                    } else if post_safe(func, w, q) {
+                        ep.push(false);
+                    } else if !via_s && post_safe(func, w, q) {
                         es.push(Arg::V(w));
+                        ep.push(false);
+                    } else if via_s && param_ok {
+                        es.push(Arg::V(w));
+                        ep.push(true);
                     } else {
                         bad = true;
                         break;
@@ -3342,6 +3420,7 @@ fn round_reuse<'a>(
                     break;
                 }
                 e.eargs.push(es);
+                e.eparam.push(ep);
             }
         }
         if bad {
@@ -3425,7 +3504,7 @@ fn round_reuse<'a>(
                             {
                                 continue;
                             }
-                            let extra_ok = extra.iter().zip(&e.eargs).all(|((q, dj), es)| {
+                            let extra_ok = extra.iter().zip(e.eargs.iter().zip(&e.eparam)).all(|((q, dj), (es, ep))| {
                                 let dfg = &func.dfg;
                                 let qbc = &dfg.insts[*q]
                                     .branch_destination(&dfg.jump_tables, &dfg.exception_tables)[*dj];
@@ -3439,6 +3518,18 @@ fn round_reuse<'a>(
                                     return false;
                                 }
                                 match qbc.args(&dfg.value_lists).nth(j) {
+                                    // The edge must hand on `p`: it does already, or
+                                    // it passes `w`, which the region rewrite below
+                                    // turns into `p`.
+                                    Some(BlockArg::Value(qv)) if ep[wi] => {
+                                        let rv = dfg.resolve_aliases(qv);
+                                        rv == dfg.resolve_aliases(p)
+                                            || (rv == rw
+                                                && func
+                                                    .layout
+                                                    .inst_block(*q)
+                                                    .is_some_and(|qb| reg_set.contains(&qb)))
+                                    }
                                     Some(BlockArg::Value(qv)) => val_matches_arg(dfg, qv, &es[wi]),
                                     _ => false,
                                 }
@@ -3485,7 +3576,7 @@ fn round_reuse<'a>(
             // freshly rematerialized constants otherwise (both resolved
             // during validation into `e.eargs`).
             if !append_wi.is_empty() {
-                for ((q, dj), es) in extra.iter().zip(&e.eargs) {
+                for ((q, dj), (es, ep)) in extra.iter().zip(e.eargs.iter().zip(&e.eparam)) {
                     let dest_ok = {
                         let dfg = &func.dfg;
                         dfg.insts[*q]
@@ -3498,7 +3589,13 @@ fn round_reuse<'a>(
                     }
                     let vals: Vec<Value> = append_wi
                         .iter()
-                        .map(|&wi| emit_arg(func, *q, &es[wi]))
+                        .map(|&wi| {
+                            if ep[wi] {
+                                to[&needed[wi]]
+                            } else {
+                                emit_arg(func, *q, &es[wi])
+                            }
+                        })
                         .collect();
                     let dfg = &mut func.dfg;
                     let bc = &mut dfg.insts[*q]
@@ -7150,6 +7247,78 @@ mod tests {
         assert!(n_off > 0 && n_on > 0, "expected arm->merge->s to thread (off={n_off}, on={n_on})");
         assert!(p_off > 2, "without reuse, repair appends duplicate params (got {p_off})");
         assert_eq!(p_on, 2, "with reuse, repair must reuse s's existing params (got {p_on})");
+    }
+
+    /// The outer loop's latch `block3` threads past `block1` (its `brif` is
+    /// decided by constants) straight into the inner header `block2`, so
+    /// `block1`'s `w = i << 3` becomes a param of `block2`. The inner latch
+    /// `block4` is inside `block2`'s loop and does not run `block1` again:
+    /// it must hand on that param, not `block1`'s `w`, which after the
+    /// threaded edge is the first outer trip's (matrixmultiply's
+    /// `test_a_kernel` at opt-level s looped forever on it, found by the
+    /// 2026-12-22 x86-64 crates sweep).
+    #[test]
+    fn repair_back_edge_hands_on_the_new_param() {
+        let src = "function %f(i64) -> i64 {
+        block0(v0: i64):
+            v1 = iconst.i64 0
+            v2 = iconst.i64 15
+            v3 = band v0, v2
+            v7 = iconst.i64 4
+            v4 = ushr v0, v7
+            v8 = iconst.i64 3
+            v5 = band v4, v8
+            v9 = iconst.i64 1
+            v6 = iadd v5, v9
+            v50 = ireduce.i32 v0
+            br_table v50, block1(v1, v1), [block1(v1, v1)]
+
+        block1(v10: i64, v11: i64):
+            v12 = iconst.i64 3
+            v13 = ishl v10, v12
+            v14 = iconst.i64 0
+            v15 = iconst.i64 8
+            v16 = icmp ult v14, v15
+            brif v16, block2(v14, v11), block3(v11, v10)
+
+        block2(v20: i64, v21: i64):
+            v22 = iadd v20, v13
+            v23 = iadd v21, v22
+            v24 = iconst.i64 1
+            v25 = iadd v20, v24
+            v27 = icmp ult v25, v6
+            brif v27, block4, block3(v23, v10)
+
+        block4:
+            jump block2(v25, v23)
+
+        block3(v30: i64, v35: i64):
+            v31 = iconst.i64 1
+            v32 = iadd v35, v31
+            v33 = icmp ult v32, v3
+            brif v33, block1(v32, v30), block5(v30)
+
+        block5(v40: i64):
+            return v40
+        }";
+        let before = cranelift_reader::parse_functions(src).unwrap().remove(0);
+        let mut func = before.clone();
+        let loads = FxHashSet::default();
+        let derived = VMap::default();
+        let sites = super::SiteFacts::default();
+        let mut nn = None;
+        let cfg = ControlFlowGraph::with_function(&func);
+        let dt = cranelift_codegen::dominator_tree::DominatorTree::with_function(&func, &cfg);
+        let n = super::round(&mut func, &loads, &derived, &sites, &mut nn, false, &cfg, &dt, None);
+        assert!(n > 0, "expected block3 -> block1 -> block2 to thread:\n{}", func.display());
+        let cfg = crate::diffcheck::Config {
+            trials: 256,
+            ..crate::diffcheck::Config::default()
+        };
+        match crate::diffcheck::check(&before, &func, &crate::diffcheck::Facts::default(), &cfg) {
+            Ok(st) => assert!(st.compared > 0, "{st:?}"),
+            Err(m) => panic!("{m}\n---- after\n{}", func.display()),
+        }
     }
 }
 
