@@ -310,6 +310,14 @@ fn value_level_coalescing_keeps_semantics() {
 /// into the exit block, so every run ends. Compiled with all coalescing off
 /// and with `PLIRON_WCOAL_VAL`, both interpreted over the same inputs.
 fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
+    random_body_x(module, seed, false)
+}
+
+/// `random_body`; with `cross`, every block also reads the first block's
+/// parameters (it dominates them all, and the back edges into it rewrite
+/// them), and the exit returns one of them too: values live across edges
+/// and on the way out of loops.
+fn random_body_x(module: &mut Module, seed: u64, cross: bool) -> (Signature, FunctionBody) {
     let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     let mut rnd = |m: u64| -> u64 {
         st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -322,8 +330,6 @@ fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
     let nb = 3 + rnd(5) as usize;
     let exit = b.add_block();
     let r = b.add_blockparam(exit, Type::I32);
-    let rx = op(&mut b, exit, Operator::I32Xor, r, x);
-    b.set_terminator(exit, Terminator::Return { values: vec![rx] });
     let mut blocks = Vec::new();
     for _ in 0..nb {
         let blk = b.add_block();
@@ -331,6 +337,14 @@ fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
         let ps: Vec<Value> = (0..np).map(|_| b.add_blockparam(blk, Type::I32)).collect();
         blocks.push((blk, ps));
     }
+    let rx = op(&mut b, exit, Operator::I32Xor, r, x);
+    let rx = if cross {
+        let p0 = *blocks[0].1.last().unwrap();
+        op(&mut b, exit, Operator::I32Add, rx, p0)
+    } else {
+        rx
+    };
+    b.set_terminator(exit, Terminator::Return { values: vec![rx] });
     let ops = [Operator::I32Add, Operator::I32Xor, Operator::I32Sub, Operator::I32Mul];
     let fifteen = k(&mut b, e, 15);
     let fuel0 = op(&mut b, e, Operator::I32And, n, fifteen);
@@ -343,6 +357,9 @@ fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
         let (blk, ps) = blocks[i].clone();
         let mut vals: Vec<Value> = ps.clone();
         vals.push(x);
+        if cross && i > 0 {
+            vals.extend(blocks[0].1.iter().copied());
+        }
         for _ in 0..rnd(4) {
             let a = vals[rnd(vals.len() as u64) as usize];
             let c = vals[rnd(vals.len() as u64) as usize];
@@ -375,12 +392,16 @@ fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
 }
 
 fn compile_and_run(seed: u64, mode: &[(&str, &str)]) -> (usize, Vec<ConstVal>) {
+    compile_and_run_x(seed, mode, false)
+}
+
+fn compile_and_run_x(seed: u64, mode: &[(&str, &str)], cross: bool) -> (usize, Vec<ConstVal>) {
     let _g = ENV.lock().unwrap();
     for (k, v) in mode {
         std::env::set_var(k, v);
     }
     let mut module = Module::empty();
-    let (sig, body) = random_body(&mut module, seed);
+    let (sig, body) = random_body_x(&mut module, seed, cross);
     body.validate().expect("valid");
     module.funcs.push(FuncDecl::Body(sig, "f".into(), body));
     let bytes = module.to_wasm_bytes();
@@ -395,7 +416,12 @@ fn compile_and_run(seed: u64, mode: &[(&str, &str)]) -> (usize, Vec<ConstVal>) {
     let mut out = Vec::new();
     for a in [0u32, 1, 2, 5, 9, 15, 0x1234_5677] {
         for x in [0u32, 3, 0x8000_0001] {
-            let r = cx.call(&m2, f, &[ConstVal::I32(a), ConstVal::I32(x)]).ok().expect("returns");
+            // A miscompiled loop may never end: a bounded run fails instead.
+            cx.fuel = 10_000_000;
+            let r = cx
+                .call(&m2, f, &[ConstVal::I32(a), ConstVal::I32(x)])
+                .ok()
+                .unwrap_or_else(|e| panic!("seed {}: ({}, {}): {}", seed, a, x, e));
             out.push(r[0].clone());
         }
     }
@@ -415,4 +441,25 @@ fn value_level_coalescing_random_cfgs() {
         s_val += b;
     }
     assert!(s_val < s_off, "{} >= {}", s_val, s_off);
+}
+
+/// `PLIRON_WBACKBRIF=1` closes loops with one `br_if` and moves the back
+/// edge's parameter transfer ahead of it, onto the exit path too; the
+/// random CFGs (with values live across edges and out of loops) must
+/// compute the same results, and the rewrite must fire.
+#[test]
+fn back_edge_brif_random_cfgs() {
+    let off = [("PLIRON_WBACKBRIF", "0")];
+    let on = [("PLIRON_WBACKBRIF", "1")];
+    let (mut s_off, mut s_on) = (0, 0);
+    for cross in [false, true] {
+        for seed in 0..600u64 {
+            let (a, ra) = compile_and_run_x(seed, &off, cross);
+            let (b, rb) = compile_and_run_x(seed, &on, cross);
+            assert_eq!(ra, rb, "seed {} cross {}: PLIRON_WBACKBRIF changed results", seed, cross);
+            s_off += a;
+            s_on += b;
+        }
+    }
+    assert!(s_on < s_off, "{} >= {}", s_on, s_off);
 }

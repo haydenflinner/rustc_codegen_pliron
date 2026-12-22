@@ -9,6 +9,9 @@
 //!
 //! for more details on how this algorithm works.
 
+use crate::backend::bitset::Bitset;
+use crate::backend::localify::Localifier;
+use crate::backend::treeify::Trees;
 use crate::cfg::CFGInfo;
 use crate::entity::EntityRef;
 use crate::ir::{Block, BlockTarget, FunctionBody, Terminator, Type, Value, ValueDef};
@@ -37,6 +40,18 @@ pub enum WasmBlock<'a> {
     /// PLIRON: conditional branch (`br_if`), used when rewriting
     /// `If` into the LLVM-style `block`+`br_if` shape.
     BrIf { cond: Value, target: WasmLabel },
+    /// PLIRON (`PLIRON_WBACKBRIF=1`): a loop latch's back edge as one
+    /// conditional branch, LLVM's shape: `cond` (negated when the back
+    /// edge is the false side), the header-parameter transfer, then
+    /// `br_if target`. The transfer runs on the exit path too, so it is
+    /// only formed when the locals it writes are dead there.
+    BrIfMoves {
+        cond: Value,
+        negate: bool,
+        from: &'a [Value],
+        to: &'a [(Type, Value)],
+        target: WasmLabel,
+    },
     /// A translated conditional. `results`, when set, is the merge
     /// param list both arms produce on the operand stack instead of
     /// via `BlockParams`+`local.set` (LLVM's typed-`if` shape).
@@ -253,7 +268,13 @@ impl<'a, 'b> Context<'a, 'b> {
         Ok((merge_nodes, loop_headers))
     }
 
-    pub fn compute(mut self) -> Vec<WasmBlock<'a>> {
+    pub fn compute(self) -> Vec<WasmBlock<'a>> {
+        self.compute_with(None)
+    }
+
+    /// `compute`, plus the back-edge `br_if` rewrite (`close_back_edges`)
+    /// when `locals` carries per-block live-in locals.
+    pub fn compute_with(mut self, locals: Option<(&Localifier, &Trees)>) -> Vec<WasmBlock<'a>> {
         self.result.push(vec![]);
         self.process_stack
             .push(StackEntry::DomSubtree(self.cfg.entry));
@@ -261,6 +282,15 @@ impl<'a, 'b> Context<'a, 'b> {
             self.process(top);
         }
         let mut out = self.result.pop().unwrap();
+        if let Some((locals, trees)) = locals {
+            let cx = BackCx {
+                body: self.body,
+                locals,
+                trees,
+            };
+            let n = close_back_edges(&cx, &mut out, &mut Vec::new());
+            BACKBRIF.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
         // PLIRON: rewrite `if`/`else` into `block`+`br_if` (LLVM's
         // shape). Default on — with wasm `SWITCH_GCC` this is the
         // parse_only ≤1× config (the sign split only pays once the
@@ -697,6 +727,276 @@ impl<'a, 'b> Context<'a, 'b> {
     }
 }
 
+/// PLIRON (reporting, `PLIRON_WASM_COALSTATS`): back edges `close_back_edges`
+/// turned into one `br_if`.
+pub static BACKBRIF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BACKBRIF_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a branch in `arm` names the frame `depth` levels out of the
+/// arm's top (0 = the construct that holds the arm).
+fn names_label(arm: &[WasmBlock<'_>], depth: u32) -> bool {
+    arm.iter().any(|b| match b {
+        WasmBlock::Br { target }
+        | WasmBlock::BrIf { target, .. }
+        | WasmBlock::BrIfMoves { target, .. } => target.index() == depth,
+        WasmBlock::Select {
+            targets, default, ..
+        } => default.index() == depth || targets.iter().any(|t| t.index() == depth),
+        WasmBlock::Block { body, .. } | WasmBlock::Loop { body, .. } => {
+            names_label(body, depth + 1)
+        }
+        WasmBlock::If {
+            if_true, if_false, ..
+        } => names_label(if_true, depth + 1) || names_label(if_false, depth + 1),
+        _ => false,
+    })
+}
+
+/// Shift every label in `arm` that names a frame outside the removed
+/// construct (index > nesting depth) down by one.
+fn unwrap_labels(arm: &mut [WasmBlock<'_>], depth: u32) {
+    for b in arm {
+        match b {
+            WasmBlock::Br { target }
+            | WasmBlock::BrIf { target, .. }
+            | WasmBlock::BrIfMoves { target, .. } => {
+                if target.index() > depth {
+                    target.0 -= 1;
+                }
+            }
+            WasmBlock::Select {
+                targets, default, ..
+            } => {
+                for t in targets.iter_mut().chain(std::iter::once(default)) {
+                    if t.index() > depth {
+                        t.0 -= 1;
+                    }
+                }
+            }
+            WasmBlock::Block { body, .. } | WasmBlock::Loop { body, .. } => {
+                unwrap_labels(body, depth + 1)
+            }
+            WasmBlock::If {
+                if_true, if_false, ..
+            } => {
+                unwrap_labels(if_true, depth + 1);
+                unwrap_labels(if_false, depth + 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct BackCx<'a, 'c> {
+    body: &'a FunctionBody,
+    locals: &'c Localifier,
+    trees: &'c Trees,
+}
+
+/// The locals that lowering `v` reads: its own local, or, for a
+/// rematerialized or tree-owned value (emitted in place, operands and
+/// all: `lower_value` / `lower_inst`), the locals of its operands.
+fn value_locals(cx: &BackCx<'_, '_>, v: Value, out: &mut Bitset) {
+    let mut work = vec![v];
+    while let Some(v) = work.pop() {
+        let v = cx.body.resolve_alias(v);
+        if cx.trees.remat.contains(&v) || cx.trees.owner.contains_key(&v) {
+            if let ValueDef::Operator(_, args, _) = &cx.body.values[v] {
+                work.extend(cx.body.arg_pool[*args].iter().copied());
+            }
+            continue;
+        }
+        for l in cx.locals.values[v].iter() {
+            out.insert(l.index() as u32);
+        }
+        if let ValueDef::PickOutput(orig, idx, _) = cx.body.values[v] {
+            if let Some(l) = cx.locals.values[orig].get(idx as usize) {
+                out.insert(l.index() as u32);
+            }
+        }
+    }
+}
+
+/// PLIRON (`PLIRON_WBACKBRIF=1`): a latch `brif c, H(args), E(eargs)`
+/// with `H` a loop header the If's arm branches back to is emitted by
+/// stackify as
+/// ```text
+/// <latch>; c; if; <H's param moves>; br H; else; <E: moves, br or code>; end
+/// ```
+/// (and `rewrite_ifs_to_brif` makes that `block`+`br_if`). LLVM closes
+/// the loop with one conditional branch:
+/// ```text
+/// <latch>; c; <H's param moves>; br_if H; <E>
+/// ```
+/// The moves then also run when the loop exits, so the rewrite is taken
+/// only when no local they write is read on the way out: not by `E`'s
+/// edge arguments (operands of rematerialized ones included) and not live
+/// on entry to `E` (`Localifier::live_in`).
+/// The condition is read before the moves, as before. A back edge on the
+/// false side branches on `i32.eqz c`. `frames` holds, outermost first,
+/// the loop header of each enclosing frame (`None` for a block or an if).
+/// Returns the number of rewrites.
+fn close_back_edges<'a>(
+    cx: &BackCx<'a, '_>,
+    list: &mut Vec<WasmBlock<'a>>,
+    frames: &mut Vec<Option<Block>>,
+) -> u64 {
+    let (body, locals) = (cx.body, cx.locals);
+    let mut n = 0;
+    let mut i = 0;
+    while i < list.len() {
+        match &mut list[i] {
+            WasmBlock::Block { body: inner, .. } => {
+                frames.push(None);
+                n += close_back_edges(cx, inner, frames);
+                frames.pop();
+            }
+            WasmBlock::Loop { body: inner, header } => {
+                frames.push(Some(*header));
+                n += close_back_edges(cx, inner, frames);
+                frames.pop();
+            }
+            WasmBlock::If {
+                if_true, if_false, ..
+            } => {
+                frames.push(None);
+                n += close_back_edges(cx, if_true, frames);
+                n += close_back_edges(cx, if_false, frames);
+                frames.pop();
+            }
+            _ => {}
+        }
+        let rewritten = (|| {
+            let WasmBlock::Leaf { block: latch } = list.get(i.checked_sub(1)?)? else {
+                return None;
+            };
+            let Terminator::CondBr {
+                cond: tcond,
+                ref if_true,
+                ref if_false,
+            } = body.blocks[*latch].terminator
+            else {
+                return None;
+            };
+            let WasmBlock::If {
+                cond,
+                if_true: arm_t,
+                if_false: arm_f,
+                results: None,
+            } = &list[i]
+            else {
+                return None;
+            };
+            if *cond != tcond {
+                return None;
+            }
+            // `[BlockParams; Br k]` to the loop frame of `t.block`.
+            let back = |arm: &[WasmBlock<'a>], t: &BlockTarget| -> Option<(
+                &'a [Value],
+                &'a [(Type, Value)],
+                u32,
+            )> {
+                let (from, to, k) = match arm {
+                    [WasmBlock::BlockParams { from, to }, WasmBlock::Br { target }] => {
+                        (*from, *to, target.index())
+                    }
+                    _ => return None,
+                };
+                let k1 = k as usize;
+                if k1 == 0 || k1 > frames.len() || frames[frames.len() - k1] != Some(t.block) {
+                    return None;
+                }
+                if from.len() != to.len() || from.len() != t.args.len() {
+                    return None;
+                }
+                Some((from, to, k))
+            };
+            let (from, to, k, negate, exit, exit_t) = if let Some((f, t, k)) = back(arm_t, if_true)
+            {
+                (f, t, k, false, arm_f, if_false)
+            } else if let Some((f, t, k)) = back(arm_f, if_false) {
+                (f, t, k, true, arm_t, if_true)
+            } else {
+                return None;
+            };
+            if exit_t.block == (if negate { if_false.block } else { if_true.block }) {
+                return None;
+            }
+            if names_label(exit, 0) {
+                return None;
+            }
+            // Locals the back-edge moves write (identity transfers emit
+            // nothing, as in the `BlockParams` lowering).
+            let mut written = Bitset::default();
+            for (&f, &(_, p)) in from.iter().zip(to.iter()) {
+                let tl = &locals.values[p];
+                if tl.is_empty() {
+                    continue;
+                }
+                let fr = body.resolve_alias(f);
+                let fl = &locals.values[fr];
+                if fl.len() == 1 && tl.len() == 1 && fl[0] == tl[0] {
+                    continue;
+                }
+                for l in tl.iter() {
+                    written.insert(l.index() as u32);
+                }
+            }
+            let mut read = locals.live_in[exit_t.block].clone();
+            for &a in exit_t.args.iter() {
+                value_locals(cx, a, &mut read);
+            }
+            if written.iter().any(|l| read.contains(l)) {
+                return None;
+            }
+            Some((*cond, negate, from, to, k - 1))
+        })();
+        let Some((cond, negate, from, to, target)) = rewritten else {
+            i += 1;
+            continue;
+        };
+        // Bisecting: `PLIRON_WBACKBRIF_LIMIT=N` takes only the first N
+        // rewrites of the process.
+        if let Some(lim) = std::env::var("PLIRON_WBACKBRIF_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            if BACKBRIF_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= lim {
+                i += 1;
+                continue;
+            }
+        }
+        let WasmBlock::If {
+            if_true, if_false, ..
+        } = &mut list[i]
+        else {
+            unreachable!()
+        };
+        let mut exit = if negate {
+            std::mem::take(if_true)
+        } else {
+            std::mem::take(if_false)
+        };
+        unwrap_labels(&mut exit, 0);
+        let len = exit.len();
+        list.splice(
+            i..i + 1,
+            std::iter::once(WasmBlock::BrIfMoves {
+                cond,
+                negate,
+                from,
+                to,
+                target: WasmLabel(target),
+            })
+            .chain(exit),
+        );
+        n += 1;
+        // The exit arm was already visited inside the If.
+        i += 1 + len;
+    }
+    n
+}
+
 /// PLIRON: single-pred CondBr arm that only rematerializes constants
 /// and jumps to a multi-pred join — the `Result::Err` / `len == 0`
 /// shape. Without a merge label, stackify inlines it into the `if` arm
@@ -765,7 +1065,9 @@ fn bump_br_labels<'a>(body: &mut [WasmBlock<'a>], extra: u32) {
 fn bump_br_labels_at<'a>(body: &mut [WasmBlock<'a>], extra: u32, depth: u32) {
     for b in body {
         match b {
-            WasmBlock::Br { target } | WasmBlock::BrIf { target, .. } => {
+            WasmBlock::Br { target }
+            | WasmBlock::BrIf { target, .. }
+            | WasmBlock::BrIfMoves { target, .. } => {
                 if target.index() >= depth {
                     target.0 = target.0.saturating_add(extra);
                 }

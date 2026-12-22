@@ -249,9 +249,14 @@ impl<'a> WasmFuncBackend<'a> {
         log::debug!("CFG:\n{:?}\n", self.cfg);
         let trees = Trees::compute(&self.body, &self.cfg);
         log::debug!("Trees:\n{:?}\n", trees);
-        let ctrl = StackifyContext::new(&self.body, &self.cfg)?.compute();
+        // PLIRON: `PLIRON_WBACKBRIF=1` (opt-in): stackify closes loops with
+        // one `br_if` where the back edge's moves are dead on the exit
+        // path, which needs localify's per-block live-in locals.
+        let backbrif = std::env::var_os("PLIRON_WBACKBRIF").is_some_and(|v| v == "1");
+        let mut locals = Localifier::compute_with_live_in(&self.body, &self.cfg, &trees, backbrif);
+        let ctrl = StackifyContext::new(&self.body, &self.cfg)?
+            .compute_with(if backbrif { Some((&locals, &trees)) } else { None });
         log::debug!("Ctrl:\n{:?}\n", ctrl);
-        let mut locals = Localifier::compute(&self.body, &self.cfg, &trees);
         log::debug!("Locals:\n{:?}\n", locals);
         // PLIRON: read once per function, like the other backend knobs.
         let (const_local, prologue) =
@@ -399,6 +404,23 @@ impl<'a> WasmFuncBackend<'a> {
             // PLIRON: `br_if` from the if→block rewrite in stackify.
             WasmBlock::BrIf { cond, target } => {
                 self.lower_value(ctx, *cond, func);
+                func.instruction(&wasm_encoder::Instruction::BrIf(target.index()));
+            }
+            // PLIRON: back edge as one `br_if` (`stackify::close_back_edges`):
+            // the condition goes on the stack first, the transfer's
+            // `local.get`/`local.set`s leave it there.
+            WasmBlock::BrIfMoves {
+                cond,
+                negate,
+                from,
+                to,
+                target,
+            } => {
+                self.lower_value(ctx, *cond, func);
+                if *negate {
+                    func.instruction(&wasm_encoder::Instruction::I32Eqz);
+                }
+                self.lower_leaf_block(ctx, &WasmBlock::BlockParams { from, to }, func);
                 func.instruction(&wasm_encoder::Instruction::BrIf(target.index()));
             }
             WasmBlock::Select {

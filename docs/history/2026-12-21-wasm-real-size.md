@@ -127,3 +127,41 @@ that the bench module does not show:
 
 The back-edge `br_if` and branch-threading work (items 2 and 3) applies to
 both modules.
+
+## Back edges as one `br_if` (`PLIRON_WBACKBRIF`)
+
+Most loop latches compute a header-parameter transfer on the back edge
+and branch back with `br`, after a `br_if` out. That is 303 loops in the
+bench module and 470 in real.sh, against LLVM's 46 and 65. Across the
+whole std build, the `if` at a latch has the back edge on the true side
+in most cases. The exit arm carries moves or code more often than not,
+so the rewrite has to know what the exit path reads.
+
+Waffle's stackify now forms `c; <moves>; br_if H; <exit>` when the locals
+the moves write are dead on the exit path: not read by the exit edge's
+arguments (rematerialized ones followed to their operands), and not live
+on entry to the exit block. localify exports that live-in set. Details
+are in `vendor/waffle/PLIRON_PATCH.md`.
+
+The random-CFG test (`back_edge_brif_random_cfgs`) found the
+rematerialized-argument case. Waffle rematerializes an edge argument such
+as `i32.xor p, x` at the edge, so it reads `p`'s local after the moves
+had rewritten it. Without the live-in check the same test hangs at seed
+28.
+
+| | bench module | real.sh module |
+|---|---:|---:|
+| before | 107,379 | 175,574 |
+| `PLIRON_WBACKBRIF=1` | 106,554 (-825) | 174,410 (-1,164) |
+| `br` -> loop (LLVM) | 303 -> 50 (46) | 470 -> 96 (65) |
+| `br_if` -> loop (LLVM) | 10 -> 263 (222) | 19 -> 393 (288) |
+
+Speed (the guardrail):
+- Kernels with `--perturb=8`: geomean 0.896 -> 0.894 against LLVM, with
+  every kernel's interval overlapping. parse_only 5.9% -> 4.1%, strwork
+  1.5% -> 0.2%, hashmap 2.3% both.
+- real.sh, four interleaved runs: geomean 1.181/1.217/1.188/1.184 off,
+  1.178/1.181/1.200/1.203 on.
+
+No divergence between bytes and cycles showed up, so there was no
+hot/cold decision to bring back.

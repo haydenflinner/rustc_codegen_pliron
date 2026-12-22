@@ -1162,6 +1162,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   the counters per module (copies, merges, interference causes, moves,
   refusals). `vendor/waffle/PLIRON_PATCH.md`;
   `docs/history/2026-12-21-wasm-module-size.md`.
+- `PLIRON_WBACKBRIF=1` (vendored waffle, opt-in, 2026-12-21) — stackify
+  closes a loop with `<header moves>; br_if H` and falls through to the
+  exit, as LLVM does, instead of `br_if exit; <moves>; br H`. The moves
+  then also run on the way out, so the rewrite is taken only where the
+  locals they write are dead on the exit path (exit edge arguments,
+  rematerialized ones followed to their operands, and localify's live-in
+  set of the exit block). Wasm bench module 107,379 -> 106,554 B (`br` to
+  a loop 303 -> 50, LLVM 46), real.sh 175,574 -> 174,410 B, run time
+  within noise. `PLIRON_WBACKBRIF_LIMIT=N` bisects; the COALSTATS line's
+  last column counts rewrites. Test `vendor/waffle/tests/wcoal_edge.rs`
+  `back_edge_brif_random_cfgs`; `docs/history/2026-12-21-wasm-real-size.md`.
 - `PLIRON_COUNT_SWAP`, `PLIRON_BCHECK_FOLD_REVSUB`,
   `PLIRON_LOADPRE_LOOPGUARD` (default on since 2026-12-21, `=0` off) —
   `slice::reverse` vectorizes. `loopidiom::count` swaps the stay

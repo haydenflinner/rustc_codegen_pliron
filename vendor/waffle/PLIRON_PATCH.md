@@ -321,3 +321,47 @@ emitted them as trap stubs, which no test called. Fixed the same day;
 `value_level_coalescing_random_cfgs` (400 seeded random CFGs, coalescing
 off against on, interpreted) fails without the fix. The wasm test scripts
 now set `PLIRON_WASM_STUB_FATAL=1`.
+
+## `src/backend/stackify.rs` — loop back edges as one `br_if` (`PLIRON_WBACKBRIF=1`, opt-in, 2026-12-21)
+
+Stackify emits a loop latch `brif c, H(args), E(eargs)`, with `H` the
+loop's header, as an `if` whose arm transfers `H`'s parameters and
+branches back (`br H`), and whose other arm is the exit. The
+`if` -> `block`+`br_if` rewrite and wpeep's threading then leave
+`c; br_if E; <moves>; br 0; end`. In the wasm bench module 303 loops
+were closed with `br`, against LLVM's 46. LLVM closes them with
+`<moves>; br_if 0` and falls through to the exit (222 `br_if` to a loop,
+ours 10).
+
+`close_back_edges` runs on the tree before `rewrite_ifs_to_brif`. It
+replaces such an `If` (the element after the latch's `Leaf`, its
+condition the latch's) with `WasmBlock::BrIfMoves`, followed by the exit
+arm with its labels shifted out by one. `BrIfMoves` emits the condition,
+then the header-parameter transfer, then `br_if H`. A back edge on the
+false side branches on `i32.eqz c`. The transfer now also runs when the
+loop exits, so the rewrite is taken only when no local it writes is read
+on the exit path. Identity transfers write nothing. The read set is
+(1) the locals of the exit edge's arguments, following rematerialized and
+tree-owned arguments to their operands' locals (`lower_inst` emits those
+in place); and (2) the locals live on entry to the exit block,
+`Localifier::live_in`, which localify fills when asked
+(`compute_with_live_in`; one backward walk per block from
+`block_end_live`, mapped through the final value -> local assignment).
+An exit arm that names the `if`'s own label is left alone.
+
+`PLIRON_WBACKBRIF_LIMIT=N` takes only the first N rewrites of the process
+(bisecting). `PLIRON_WASM_COALSTATS=<file>` reports the count (last
+column).
+
+Test: `tests/wcoal_edge.rs::back_edge_brif_random_cfgs`, 1,200 random
+CFGs compiled with the knob off and on and run in the interpreter with a
+fuel bound. Half of them read the first loop header's parameters in every
+block and on the way out. It fails at seed 28 (a loop that never ends)
+without the live-in check, and at seed 24 without following
+rematerialized arguments: an exit edge's `i32.xor` read the parameter
+local the moves had just written.
+
+Wasm bench module 107,379 -> 106,554 B (`br` to a loop 303 -> 50,
+`br_if` to a loop 10 -> 263); `tests/wasm/real.sh` 175,574 -> 174,410 B.
+Kernel and real.sh run times are within noise
+(`docs/history/2026-12-21-wasm-real-size.md`).

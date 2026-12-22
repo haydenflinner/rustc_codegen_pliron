@@ -23,11 +23,25 @@ use std::ops::Range;
 pub struct Localifier {
     pub values: PerEntity<Value, SmallVec<[Local; 2]>>,
     pub locals: EntityVec<Local, Type>,
+    /// PLIRON: the locals live on entry to each block (bit = local
+    /// index), after allocation and coalescing; filled only by
+    /// `compute_with_live_in(.., true)` (the back-edge `br_if` rewrite in
+    /// stackify, `PLIRON_WBACKBRIF`).
+    pub live_in: PerEntity<Block, Bitset>,
 }
 
 impl Localifier {
     pub fn compute(body: &FunctionBody, cfg: &CFGInfo, trees: &Trees) -> Self {
-        Context::new(body, cfg, trees).compute()
+        Context::new(body, cfg, trees).compute(false)
+    }
+
+    pub fn compute_with_live_in(
+        body: &FunctionBody,
+        cfg: &CFGInfo,
+        trees: &Trees,
+        live_in: bool,
+    ) -> Self {
+        Context::new(body, cfg, trees).compute(live_in)
     }
 }
 
@@ -688,7 +702,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn compute(mut self) -> Localifier {
+    fn compute(mut self, live_in: bool) -> Localifier {
         self.find_cross_block_values();
         self.compute_liveness();
         self.find_ranges();
@@ -696,7 +710,68 @@ impl<'a> Context<'a> {
         self.compute_steal();
         self.allocate();
         self.coalesce_holes();
+        if live_in {
+            self.compute_live_in_locals();
+        }
         self.results
+    }
+
+    /// PLIRON: `results.live_in[b]` = the locals of every value live on
+    /// entry to `b` (one backward walk of each block from its
+    /// `block_end_live`, as `compute_liveness` does at its fixpoint),
+    /// mapped through the final value -> local assignment.
+    fn compute_live_in_locals(&mut self) {
+        struct LiveIn<'b> {
+            cross_blocks: &'b CrossBlockValues,
+            live: DenseLiveSet,
+        }
+        impl<'b> Visitor for LiveIn<'b> {
+            fn visit_use(&mut self, value: Value) {
+                if let Some(id) = self.cross_blocks.get(value) {
+                    self.live.set_live(id.as_u32());
+                }
+            }
+            fn visit_def(&mut self, value: Value) {
+                if let Some(id) = self.cross_blocks.get(value) {
+                    self.live.set_dead(id.as_u32());
+                }
+            }
+        }
+        let mut visitor = BlockVisitor::new(
+            self.body,
+            self.trees,
+            LiveIn {
+                cross_blocks: &self.cross_blocks,
+                live: DenseLiveSet::new(self.cross_blocks.len()),
+            },
+        );
+        let mut out: PerEntity<Block, Bitset> = PerEntity::default();
+        for &block in self.cfg.rpo.values() {
+            visitor.visitor.live.next_epoch();
+            for id in self.block_end_live[block].iter() {
+                visitor.visitor.live.set_live(id);
+            }
+            visitor.visit_block(block);
+            let live = &visitor.visitor.live;
+            let set = &mut out[block];
+            for &id in live.touched() {
+                if !live.is_live(id) {
+                    continue;
+                }
+                let v = self.cross_blocks.value(CrossBlockId::new(id));
+                let v = self.body.resolve_alias(v);
+                for l in self.results.values[v].iter() {
+                    set.insert(l.index() as u32);
+                }
+                // A pick output lives in its producer's locals.
+                if let ValueDef::PickOutput(orig, idx, _) = self.body.values[v] {
+                    if let Some(l) = self.results.values[orig].get(idx as usize) {
+                        set.insert(l.index() as u32);
+                    }
+                }
+            }
+        }
+        self.results.live_in = out;
     }
 
     /// PLIRON: merge locals that the linearized-range freelist kept
