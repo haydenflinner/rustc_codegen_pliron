@@ -1660,14 +1660,24 @@ t_mergefn() {
   PLIRON_MERGEFN=1 rustc $BE --edition 2021 -O -C codegen-units=1 --emit obj tests/mergefn/main.rs -o $out/mergefn-on.o || return 1
   PLIRON_MERGEFN=1 rustc $BE -Zmerge-functions=disabled --edition 2021 -O -C codegen-units=1 --emit obj tests/mergefn/main.rs -o $out/mergefn-dis.o || return 1
   addr() { awk -v s="$2" '$3 ~ s"$" {print $1}' <<< "$1"; }
-  syms=$("$llvmnm" --defined-only $out/mergefn-on.o)
+  # ELF objects put every function in a section of its own, where llvm-nm
+  # prints address 0 for all of them: key a symbol by section index and
+  # value there (`NDX:VALUE t NAME`, the columns `addr` reads).
+  symtab() {
+    if [[ "$(head -c4 "$1" | od -An -c | tr -d ' ')" == "177ELF" ]]; then
+      "$llvmbin/llvm-readobj$exe" --elf-output-style=GNU --symbols "$1" | awk '$4 == "FUNC" && $7 ~ /^[0-9]+$/ {print $7 ":" $2, "t", $8}'
+    else
+      "$llvmnm" --defined-only "$1"
+    fi
+  }
+  syms=$(symtab $out/mergefn-on.o)
   for p in "RectNtB2_5Shape4area TileNtB4_5Shape4area" "7guard_a 7guard_b" "mergefn_exported_a mergefn_exported_b" "5fib_a 5fib_b" "6wrap_a 6wrap_b"; do
     [[ -n "$(addr "$syms" "${p% *}")" && "$(addr "$syms" "${p% *}")" == "$(addr "$syms" "${p#* }")" ]] || { echo "mergefn: ${p% *} and ${p#* } not merged" >&2; return 1; }
   done
   for p in "6call_a 6call_b"; do
     [[ "$(addr "$syms" "${p% *}")" != "$(addr "$syms" "${p#* }")" ]] || { echo "mergefn: ${p% *} and ${p#* } merged" >&2; return 1; }
   done
-  syms=$("$llvmnm" --defined-only $out/mergefn-dis.o)
+  syms=$(symtab $out/mergefn-dis.o)
   [[ "$(addr "$syms" 7guard_a)" != "$(addr "$syms" 7guard_b)" ]] || { echo "mergefn: merged under -Zmerge-functions=disabled" >&2; return 1; }
 }
 
