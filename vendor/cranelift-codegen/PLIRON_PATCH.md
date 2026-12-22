@@ -5244,6 +5244,18 @@ knob `PLIRON_WASM_DIV64`, read by `pliron-clif-opt`):
   against LLVM (whose wasm backend keeps `i64.div_u` too), the other 15
   kernels unchanged. Test `pliron-clif-opt/tests/wasm_div64.rs`.
 
+i32 division by a constant kept on wasm (2026-12-22; `lib.rs`
+`pliron_set_div32_keep`/`pliron_div32_keep`, `opts.rs`
+`pliron_div32_magic_ok`, `opts/pliron.isle`, `opts/arithmetic.isle`;
+knob `PLIRON_WASM_DIV32`, read by `pliron-clif-opt`):
+- The same per-thread flag for 32-bit and narrower types: while it is on,
+  the six `apply_div_const_magic_u32`/`_s32` rules of `arithmetic.isle`
+  (`udiv`/`sdiv`/`urem`/`srem` on `I32`, and the narrow `udiv`/`sdiv`)
+  do not fire. The pipeline sets it on wasm only. wasm has
+  `i32.div_u`/`i32.div_s` (one op; V8 reduces a constant divisor to the
+  multiply itself); the expansion is about ten ops. Test
+  `pliron-clif-opt/tests/wasm_div32.rs`.
+
 x86-64 two-address float ops and `lea`-folded sums (2026-12-22; knobs
 `PLIRON_X64_TWOADDR_F`, default on since 2026-12-22 (`=0` off), and
 `PLIRON_X64_SUAMODE_LEA`, opt-in `=1`;

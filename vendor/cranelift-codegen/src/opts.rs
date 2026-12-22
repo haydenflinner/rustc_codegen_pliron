@@ -406,6 +406,12 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         !crate::pliron_div64_keep()
     }
 
+    /// PLIRON (`PLIRON_WASM_DIV32`): false when this thread's function
+    /// keeps i32 and narrower divisions by constants (`pliron_set_div32_keep`).
+    fn pliron_div32_magic_ok(&mut self) -> bool {
+        !crate::pliron_div32_keep()
+    }
+
     fn pliron_mincmp_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_MINCMP").as_deref() != Ok("0"))

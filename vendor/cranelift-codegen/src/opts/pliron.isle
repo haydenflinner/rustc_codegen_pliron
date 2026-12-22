@@ -385,3 +385,9 @@
 ;; (wasm32: `i64.div_u` is one instruction, the multiply-high ~20).
 (decl pure pliron_div64_magic_ok () bool)
 (extern constructor pliron_div64_magic_ok pliron_div64_magic_ok)
+
+;; PLIRON (`PLIRON_WASM_DIV32`): the same for the 32-bit and narrower rules
+;; (wasm32: `i32.div_u` is one instruction, the magic multiply about ten, and
+;; the engine strength-reduces a constant divisor itself).
+(decl pure pliron_div32_magic_ok () bool)
+(extern constructor pliron_div32_magic_ok pliron_div32_magic_ok)

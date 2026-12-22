@@ -578,6 +578,27 @@ pub fn run(func: &mut Function, mulhi64_expensive: bool) -> usize {
         crate::vmap::BSet,
     )> = None;
     let narrow_on = crate::pass_enabled("PLIRON_DIVNARROW");
+    // `PLIRON_WASM_DIV32` (`pliron_set_div32_keep`): a division by a
+    // constant that is not a power of two stays a division at 32 bits
+    // or less, and a narrowed i64 one becomes an i32 division.
+    let keep32 = cranelift_codegen::pliron_div32_keep();
+    // A division `keep32` leaves may be dead: `divchk` rewrote
+    // `x % C != 0` into a divisibility test, and only the magic
+    // expansion (pure ops) let DCE take the `srem` away; a division
+    // counts as trapping. One scan of the uses, only when kept.
+    let used: crate::vmap::VSet = if keep32 {
+        let mut u = crate::vmap::VSet::default();
+        for b in func.layout.blocks() {
+            for i in func.layout.block_insts(b) {
+                for v in func.dfg.inst_values(i) {
+                    u.insert(func.dfg.resolve_aliases(v));
+                }
+            }
+        }
+        u
+    } else {
+        Default::default()
+    };
     let mut pos = FuncCursor::new(func);
     let mut done = 0;
     for (i, x, d, op) in hits128 {
@@ -595,6 +616,26 @@ pub fn run(func: &mut Function, mulhi64_expensive: bool) -> usize {
         }
     }
     for (i, ty, x, d, op) in hits {
+        // The divisor's magnitude as `expand` sees it: a signed divisor's
+        // power-of-two test ignores its sign.
+        let w = ty.bits();
+        let dmag = if matches!(op, Opcode::Sdiv | Opcode::Srem) {
+            sext(d, w).unsigned_abs()
+        } else {
+            d
+        };
+        let magic = !dmag.is_power_of_two();
+        if keep32 && magic && w <= 32 {
+            // Dead and unable to trap (`d` is neither 0 nor, signed, -1:
+            // `dmag == 1` only for +-1, a power of two): delete it.
+            let res = pos.func.dfg.first_result(i);
+            if !used.contains(&res) {
+                pos.func.dfg.clear_results(i);
+                pos.func.layout.remove_inst(i);
+                done += 1;
+            }
+            continue;
+        }
         pos.goto_inst(i);
         let res = pos.func.dfg.first_result(i);
         // Proven leading zeros on the dividend shrink `nc`, often
@@ -642,7 +683,18 @@ pub fn run(func: &mut Function, mulhi64_expensive: bool) -> usize {
         } else {
             0
         };
-        let v = if narrow {
+        let v = if narrow && keep32 && magic {
+            // An i32 division of the narrowed dividend: `u32` because
+            // `narrow` is unsigned only and `d <= u32::MAX`.
+            let x32 = pos.ins().ireduce(types::I32, x);
+            let dv = pos.ins().iconst(types::I32, d as u32 as i64);
+            let q = if matches!(op, Opcode::Udiv) {
+                pos.ins().udiv(x32, dv)
+            } else {
+                pos.ins().urem(x32, dv)
+            };
+            Some(pos.ins().uextend(ty, q))
+        } else if narrow {
             let x32 = pos.ins().ireduce(types::I32, x);
             let lz32 = if vm >= d {
                 ((vm as u32) | 1).leading_zeros()

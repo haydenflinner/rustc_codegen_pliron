@@ -3648,6 +3648,14 @@ fn set_div64_keep(p: &Pipe) {
     cranelift_codegen::pliron_set_div64_keep(
         !p.target.mulhi64() && pliron_cfg::env_is("PLIRON_WASM_DIV64", "1"),
     );
+    // `PLIRON_WASM_DIV32` (wasm only): the same for i32 and narrower
+    // divisions by a constant that is not a power of two. wasm has
+    // `i32.div_u`/`i32.div_s` (one op, and V8's TurboFan reduces a
+    // constant divisor to the multiply itself); the expansion is about
+    // ten ops (`docs/history/2026-12-22-wasm-waste.md`).
+    cranelift_codegen::pliron_set_div32_keep(
+        p.target.is_wasm() && pliron_cfg::env_is("PLIRON_WASM_DIV32", "1"),
+    );
 }
 
 fn s_divconst(p: &mut Pipe, _an: &mut Analysis) -> usize {

@@ -124,6 +124,25 @@ pub fn pliron_div64_keep() -> bool {
     PLIRON_DIV64_KEEP.with(|c| c.get())
 }
 
+// PLIRON (`PLIRON_WASM_DIV32`): as `PLIRON_DIV64_KEEP`, for 32-bit and
+// narrower divisions by a constant that is not a power of two (wasm32:
+// `i32.div_u` is one op, the magic multiply about ten, and the engine
+// strength-reduces a constant divisor itself).
+std::thread_local! {
+    static PLIRON_DIV32_KEEP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// PLIRON: set this thread's `PLIRON_WASM_DIV32` state, returning the old one.
+pub fn pliron_set_div32_keep(on: bool) -> bool {
+    PLIRON_DIV32_KEEP.with(|c| c.replace(on))
+}
+
+/// PLIRON: whether i32 (and narrower) divisions by constants stay
+/// divisions on this thread.
+pub fn pliron_div32_keep() -> bool {
+    PLIRON_DIV32_KEEP.with(|c| c.get())
+}
+
 /// PLIRON: whether the build targets x86-64 (`pliron_set_x64_target`).
 static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);

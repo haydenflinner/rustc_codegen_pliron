@@ -5957,7 +5957,27 @@ pub fn removable(func: &Function, inst: Inst, pure: bool) -> bool {
                 *data,
                 InstructionData::Binary { opcode: Opcode::Udiv | Opcode::Urem, args }
                     if nonzero_iconst(func, args[1])
+            )
+            || matches!(
+                *data,
+                InstructionData::Binary { opcode: Opcode::Sdiv | Opcode::Srem, args }
+                    if safe_signed_divisor(func, args[1])
             ))
+}
+
+/// A signed divisor that cannot trap: a constant that is neither 0 nor
+/// -1 at the operand's width (`INT_MIN / -1` overflows).
+fn safe_signed_divisor(func: &Function, v: Value) -> bool {
+    let Some(i) = func.dfg.resolved_value_def(v).inst() else {
+        return false;
+    };
+    let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = func.dfg.insts[i] else {
+        return false;
+    };
+    let w = func.dfg.value_type(v).bits();
+    let m = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    let d = imm.bits() as u64 & m;
+    d != 0 && d != m
 }
 
 /// Delete instructions whose results are all unused (see `removable`),
