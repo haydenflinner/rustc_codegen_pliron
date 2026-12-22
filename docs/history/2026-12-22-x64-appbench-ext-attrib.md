@@ -1,0 +1,436 @@
+# x86-64 appbench-ext attribution and the platform-knob audit (2026-12-22)
+
+The 2026-12-21 re-rating (`2026-12-21-x64-rerating.md`) left
+appbench-ext at **1.150x** LLVM's exact instructions on x86-64, the worst
+x64 runtime row. The same five programs are **1.076x** on macOS
+(aarch64). This note:
+
+- audits the default-on knobs that were tuned on aarch64 and never
+  measured on x86-64;
+- splits the gap by program and by function;
+- lands three x64-only fixes, which take the row to about **1.128x**.
+
+It does not edit `PARITY.md`.
+
+## 0. Method
+
+- Host: `big-vps` (i7-7700, shared, load 7 – 30 during this work).
+- Measure: Linux `perf stat -e instructions:u`, the minimum of 2 runs per
+  workload. Exact instruction counts do not move with load. Cycles were
+  not read.
+- Builds: the 8-app bench (`bench/appbench`) and appbench-ext
+  (`bench/appbench-ext`) were built per variant against one dylib, with
+  `/root/x64-sweep.py SPECFILE WORKER NWORKERS`. When a variant's
+  `.text` hash equals the base's, the workloads are not run. The script
+  also records every workload's checksum; all variants below match the
+  base's checksums.
+- Per-function work used:
+  - callgrind (`--dump-instr=yes`) on both binaries;
+  - `clif-check vcode` with `CLIF_CHECK_TRIPLE=x86_64-unknown-linux-gnu
+    CLIF_CHECK_FP=0` on an appbench-ext corpus (4,278 functions);
+  - inliner remarks (`PLIRON_REMARKS`);
+  - perf uprobes (`perf probe -x BIN -a 'name=FILEOFF'`; the address is
+    a file offset, vaddr minus 0x1000 for these binaries) to count block
+    executions in native runs.
+
+## 1. Per-program split
+
+Exact instructions, ratio to LLVM, main at `0aa722f9`:
+
+| program | x86-64 | aarch64 (macOS) | after this note (x86-64) |
+|---|---|---|---|
+| lz4_roundtrip | 1.067 | 1.127 | 1.067 |
+| fft_f64 | **1.293** | 1.060 | 1.275 (`TWOADDR_F` -1.42%) |
+| petgraph_alloc | **1.202** | 1.121 | 1.193 (`SELCARRY` -0.74%) |
+| bigint_modpow | **1.240** | 1.062 | 1.150 (`IVPTR_X64IDX` -7.32%) |
+| chacha_arx | 0.979 | 1.012 | 0.979 |
+| geomean | 1.150 | 1.076 | ~1.128 |
+
+The x86-64-only damage is in fft, bigint and petgraph. lz4 is worse on
+aarch64.
+
+## 2. The knob audit
+
+### 2.1 Static: which defaults were ever measured on x86-64
+
+A default is platform-scoped only when its code says so. Two forms do
+that:
+
+- a pass reads `Target` (`is_x64`, `is_aarch64`, `post_index`, ...);
+- a knob name carries a target suffix (`_X64`, `_WASM`, `_NATIVE`), or a
+  vendored knob is read in one ISA's lowering.
+
+Everything else in `DEFAULT_ON` (290 entries), `DEFAULT_VALUES` (65) and
+the 69 `Gate::Env` pipeline steps is on for every target.
+
+The AGENTS.md knob notes and the history notes were mined for x86-64
+evidence. Most of the default-on knobs from 2026-11-13 to 2026-11-25
+were measured with aarch64 callgrind on the held-out programs and with
+wasm kernels, and never on x86-64. Among them:
+
+- every `PLIRON_RA2_*` except `REGION` and `HOLEVICT`;
+- `LOOPROT_MULTI`, `LATCHSPEC_LIVE`;
+- `PARTINLINE(_WIDE)`, `MERGETHREAD(2)`, `JOINCMP`, `BRTHREAD`, `EQTREE`;
+- `SWITCH_GCC=3`, `SELARGS_EXT`, `AMODESPLIT`, `ARGPARAM`, `DEADCONST`,
+  `CSE_SYM`, `TAILARGCOPY`, `SLOTCOMB`;
+- `MEMCPYOPT_SRCFWD`, `SCOPED_NOALIAS`, `CLOSELATCH`;
+- `INLINE_WARMCALLW`, `COUNT_SWAP`;
+- the loop/IV steps `ivptr`, `ivdown`, `postinc`, `bumpedge`, `bumphoist`,
+  `looprot`, `latchspec`, `punroll`, `unroll2`, `ivmerge`, `demanded`.
+
+`VEC_LOADFWD` was the first of these found to invert on x86-64 (§4 of
+the re-rating note).
+
+### 2.2 Empirical: every off switch on x86-64
+
+Each `K=0` variant (or `K=<old value>`) was built and run on the 8 apps
+plus appbench-ext, against the base dylib (`0aa722f9`). Rows show
+changes of at least 0.05% (exact instructions, the variant against the
+base; **positive means turning the knob off costs instructions**, so the
+default helps).
+
+Wave 1 (regalloc, inliner, CFG, memory knobs; all 79):
+
+| off switch | .text app / ext | changes |
+|---|---|---|
+| `RA2_REGION=0` | +28.3 / +13.3 KB | petgraph +6.53%, tiny_skia +4.18%, flate2 +2.82%, regex +2.54%, lz4 +1.08%, toml +0.97%; hashbrown -2.83% |
+| `UNROLL2=0` | -1.9 / -2.0 KB | flate2 +30.5%, fft +14.9%, regex +8.65%, sha256 +2.26% |
+| `IVMERGE=0` | +1.2 / +5.1 KB | fft +10.6%, lz4 +5.86%, flate2 +0.40%, toml +0.40% |
+| `DEMANDED=0` | +3.9 / +0.1 KB | regex +3.18%, petgraph +1.73%, lz4 +1.46% |
+| `LUCARRY=0` | +1.1 / +0.7 KB | bigint +3.13% |
+| `PUNROLL_DWLATCH=0` | +1.4 / +0.6 KB | fft +2.82% |
+| `RA2_MAXSPLITS=2` | -1.3 / -0.9 KB | regex +1.75%, hashbrown +1.15%, petgraph +0.38%; bigint -0.40%, sha256 -0.38%, lz4 -0.29% |
+| `RA2_REGION_CAP=1` | +0.9 / +1.2 KB | lz4 +1.75%, toml +0.44%, tiny_skia +0.37% |
+| `RA2_POTTS=0` | +13.3 / +2.1 KB | petgraph +0.67%, sha256 +0.32%, toml/tiny_skia/lz4 +0.2% |
+| `RA2_POTTS_PIECES=0` | +10.6 / +1.4 KB | petgraph +0.71%, sha256 +0.32% |
+| `RA2_POSTOPT=0` | +8.6 / +3.2 KB | petgraph +0.48%, syn +0.20% |
+| `RA2_RELOADCOPY=0`, `RA2_NOPINMERGE=0` | +4.5 / +1.2 KB | hashbrown +1.2..1.3% |
+| `LATCHSPEC_LIVE=0` | -0.1 / +0.7 KB | hashbrown +0.72%, petgraph +0.32%, flate2 +0.26% |
+| `LICM_INNERPRESS=1` | +0.7 / +0.2 KB | chacha +1.88%; petgraph -0.97% |
+| `LOOPROT_MULTI=1` | -8.9 / -0.2 KB | lz4 +4.58%, flate2 +2.16%, syn +0.48%; bigint -3.72% |
+| `COUNT_SWAP=0` | +1.2 / -3.6 KB | petgraph +0.45% |
+| `MERGETHREAD2=0` | +0.4 / 0 KB | toml +0.35% |
+| `PARTINLINE=0` | -11.3 / -0.9 KB | syn +1.94%, toml +0.66%; hashbrown -0.76%, petgraph -0.28% |
+| `PARTINLINE_WIDE=0` | -3.4 / -0.4 KB | toml +0.66%; hashbrown -1.08%, petgraph -0.32% |
+| `SWITCH_GCC=2` | +2.2 / 0 KB | serde +0.63%; hashbrown -0.42% |
+| `RA2_SLOTPAIR=0` | +2.8 / +13.7 KB | hashbrown -1.10%, regex -0.31% |
+| `RA2_SRCVREG=0` | +1.7 / +0.3 KB | hashbrown -0.62%; lz4 +0.21% |
+| `RA2_USESPLIT=0`, `RA2_REMATW=0`, `EQTREE=0`, `SWITCH_BITTEST=0` | small | hashbrown -0.1..-0.4% only |
+| `SCOPED_NOALIAS=0` | +5.6 / -0.3 KB | flate2 +30.6%, serde +0.33%; bigint -3.23%, petgraph -1.25% |
+| `CHAINJOIN=0` | -1.4 / +1.2 KB | flate2 +15.8%, lz4 +4.66%, serde +0.37%; petgraph -4.16%, bigint -0.60%, tiny_skia -0.37% |
+| `REMAT_SADDR=0` | +13.5 / +1.0 KB | hashbrown +8.01%, regex +2.88%, syn +0.76%, toml +0.58% |
+| `ELABPOP=0` | +7.2 / +4.8 KB | regex +7.11%, lz4 +3.56%, hashbrown +0.90%; petgraph -1.64%, tiny_skia -1.35% |
+| `WIDE128_PHI=0` | +0.4 / +0.7 KB | petgraph +5.24%; hashbrown -0.95% |
+| `MEMCPYOPT_SRCFWD=0` | +40.7 / +0.1 KB | chacha +5.08%, toml +3.84%, tiny_skia +0.86%, syn +0.75%, regex +0.68%; sha256 -2.03% |
+| `TMPARAM_DEDUP=0` | +6.8 / +0.6 KB | flate2 +4.64%, petgraph +0.81%, lz4 +0.63% |
+| `JOIN_PROJ=0` | +0.1 / 0 KB | flate2 +3.56% |
+| `INLINE_FANIN=0` | +4.4 / +68.8 KB | serde +2.78%; syn -1.05%, toml -0.47%, tiny_skia -0.27%, petgraph -0.25% |
+| `MEMFAST_SMALLFN=0` | -14.7 / -0.3 KB | serde +2.00%, syn +1.33%, toml +0.56%, tiny_skia +0.41% |
+| `ELABKEEP_WIDE=0` | 0 / -0.1 KB | lz4 +1.67% |
+| `SIBCALL=0` | +5.0 / -0.6 KB | syn +1.63%, toml +0.99%, serde +0.75%, tiny_skia +0.37% |
+| `UNREACH_PHI=0` | +5.3 / 0 KB | syn +0.86% |
+| `ARGDIRECT=0` | +0.1 / +1.6 KB | regex +0.65% |
+| `MCPBB=0`, `TAILARGCOPY=0`, `CSE_SYM=0`, `CMPCANCEL_SUB=0`, `DEADSLOT_WRITEONLY=0`, `CLOSELATCH=0`, `SLOTCONST=0`, `EDGEDEDUP=0` | small | under 0.3% outside hashbrown |
+| `SLOTCOMB=0`, `IMMSYNTH=0`, `NARROWEXT=0`, `CONSTSINK_V=0`, `SLOT_VECALIGN=0` | 0 | no workload change |
+| `RA2_POTTS_COPY=0`, `RA2_EDITPAIR=0`, `RA2_XBLOCK=0`, `LINDIS=0`, `INLINE_WARMCALLW=0`, `EDGECONST=0`, `MERGETHREAD=0` | 0 | byte-identical or no workload change |
+
+How to read the table:
+
+- **Every default measured so far holds on x86-64.** The large rows all
+  cost instructions when turned off.
+- The only "off wins" are on hashbrown_100k, which moves ±1% with code
+  placement and allocator state (its loop is a few dozen instructions).
+  None of those rows wins on another program without losing one (the
+  `PARTINLINE` pair costs syn and toml).
+- `INLINE_FANIN=0` is the other trade: syn -1.05% and toml -0.47%
+  against serde +2.78%, for appbench-ext `.text` +68.8 KB. `fanin`
+  refuses callees with many callers; the wave-5 `LEAN_FANIN` probe
+  (AGENTS.md) is the narrow form of the same question.
+- `CHAINJOIN=0`, `ELABPOP=0` and `SCOPED_NOALIAS=0` each win petgraph
+  (1.3 to 4.2%) and lose flate2, lz4 or regex by more. Together with
+  `LOOPROT` (§2.3) they say that petgraph's Dijkstra loop is
+  pressure-bound: every transform that lengthens a live range in it
+  costs spills there.
+- `LOOPROT_MULTI=1` is the trade worth remembering: bigint -3.72%
+  against lz4 +4.58% and flate2 +2.16%. It is §3.1's IV problem seen
+  from another side.
+
+Wave 2 (the loop and IV steps): see §2.3.
+
+### 2.3 Wave 2: loop, IV, addressing, layout and inliner steps
+
+These are 40 off switches with the same base, method and sign convention
+as §2.2 (positive: turning the knob off costs instructions). Rows show
+changes of at least 0.05%.
+
+| off switch | .text app / ext | changes |
+|---|---|---|
+| `UNROLL=0` | +14.7 / +5.1 KB | fft +55.3%, flate2 +30.5%, regex +8.65%, sha256 +2.26% |
+| `INLINE_ONCE=0` | +114.8 / +6.5 KB | flate2 +26.7%, sha256 +10.0%, tiny_skia +6.25%, syn +3.66%, toml +3.49%, serde +2.70% |
+| `PUNROLL=0` | -11.1 / -6.1 KB | fft +18.4%, flate2 +0.43% |
+| `BRIFSEL=0` | +0.2 / +0.8 KB | bigint +17.2%; lz4 -1.67% |
+| `ADDRDIST=0` | -0.9 / +2.7 KB | fft +12.2%; regex -1.08% |
+| `SELARGS=0` | +1.0 / +2.9 KB | fft +10.8% |
+| `LATCHSPEC=0` | -0.9 / +1.3 KB | fft +9.12%, bigint +5.67%, petgraph +1.94%, flate2 +1.78%, chacha +1.15%; hashbrown -4.04%, lz4 -1.05% |
+| `X64_ANYMEM=0` | +9.7 / +7.0 KB | chacha +6.72%, petgraph +2.63%, regex +0.83%, fft +0.76% |
+| `IVPTR=0` | 0 / +0.2 KB | bigint +6.51% |
+| `PANICSTUB=0` | +0.1 / -0.1 KB | lz4 +5.23% |
+| `SPLINK=0` | -0.8 / +0.8 KB | bigint +3.56%, chacha +1.23%, serde +1.01%, syn +0.55% |
+| `TAILDUP=0` | -13.2 / -3.6 KB | regex +3.41%, syn +1.36%, toml +0.96% |
+| `DEM64=0` | +4.6 / -1.8 KB | flate2 +3.44%, regex +2.44%; lz4 -0.63% |
+| `POSTINC=0` | 0 / +0.1 KB | bigint +3.24% |
+| `RETEST=0` | +0.4 / +0.4 KB | petgraph +3.06%, hashbrown +1.32%, fft +1.06% |
+| `X64_SUAMODE=0` | +7.1 / -0.2 KB | regex +2.55%, lz4 +0.55%; bigint -3.54%, serde -0.29%, tiny_skia -0.22% |
+| `X64_TWOADDR=0` | +0.2 / +0.1 KB | hashbrown +2.41%, petgraph +0.79% |
+| `LOOPROT2=0` | -9.1 / +0.6 KB | serde +1.63%, syn +0.71%; tiny_skia -0.41% |
+| `LOOPROT=0` | +26.7 / +5.5 KB | regex +1.84%, hashbrown +1.23%, lz4 +0.93%, flate2 +0.92%, serde +0.54%; **bigint -6.44%, petgraph -3.93%** |
+| `INLINE_TWOPASS=0` | +50.0 / -10.9 KB | sha256 +2.73%, toml +0.70%; syn -0.86%, lz4 -0.49%, flate2 -0.26% |
+| `EPIMERGE=0`, `EDGEMERGE=0` | +32.1 / +7.5, +43.0 / +8.2 KB | under 0.5% either way: these are size passes |
+| `PLACE_OPT=0` | -10.1 / 0 KB | petgraph +0.53%, syn +0.17%; hashbrown -0.93%, tiny_skia -0.16%, regex -0.15% |
+| `LSR=0` | -0.7 / 0 KB | hashbrown +0.49%; regex -0.38% |
+| **`MINTRIP=0`** | **-1.5 / -1.2 KB** | **tiny_skia -1.27%, lz4 -0.28%, hashbrown -0.18%; nothing worse** |
+| `IVCMP=0`, `ULOAD32=0`, `SEXTLOAD=0`, `CMPCANCEL=0`, `FUSE=0`, `EDGESEL=0`, `IVDOWN=0`, `BUNROLL=0` | small | at most ±0.5% outside hashbrown, all the default's way |
+| `BUMPEDGE=0`, `BUMPHOIST=0`, `IVALIGN=0`, `FASTCC=0` | 0 | byte-identical or no change: aarch64 post-index and ELF/Mach-O-aarch64 work, not run on x86-64 |
+| `LOOPVEC=0`, `LOOPALIGN=0`, `ELABLOOPS=0` | 0 | not off switches: loopvec's gate is `PLIRON_VEC`; `LOOPALIGN` takes a power of two and fell back to 16; `ELABLOOPS` is off by default |
+
+How to read it:
+
+- **One free win: `MINTRIP`.** It was measured on aarch64 (blind-sig's
+  `SmallVec` fills) and costs instructions on x86-64 wherever it fires.
+  It is off on x86-64 since this note (`pipeline::mintrip_target`,
+  `PLIRON_MINTRIP_X64=1` turns it back on), as `VEC_LOADFWD` was.
+- **`LOOPROT` is subsumed for bigint.** Its -6.44% on bigint is the
+  three-IV loop of §3.1. `clif-check codegen` on `montgomery`, weighted
+  by loop depth: 3,826 at the default, 3,632 with `LOOPROT=0`, 3,292 with
+  `IVPTR_X64IDX` (now the default), and 3,632 with both
+  (`run_index` needs the rotated loop). With `IVPTR_X64IDX` on,
+  turning looprot off makes bigint worse.
+- **`LOOPROT` on petgraph is a lead.** In petgraph's
+  `dijkstra::with_dynamic_goal`, the edge loop inlines a hashbrown
+  probe. With looprot on, it spills and reloads about three more
+  values per edge at the loop head (`movq %rax, 0x60(%rsp)`; ...). The
+  vcode of both forms, depth 3, is 100 against 93 instructions. This is
+  regalloc pressure after rotation, not rotation itself, and looprot
+  off costs four other programs, so it is not a knob to scope.
+- `X64_SUAMODE=0` repeats §3.1's trade: bigint against regex. The fix
+  that keeps both is `IVPTR_X64IDX` plus a `search_imp` look
+  (`SUAMODE_LEA`).
+- `LSR=0` (regex -0.38%) and `INLINE_TWOPASS=0` (syn -0.86%) are
+  single-program wins against a loss elsewhere. They were not flipped.
+- Two of the 40 rows (`LOOPVEC`, `LOOPALIGN`) need a correct spec to say
+  anything. `PLIRON_VEC=0` was not rerun: loopvec off costs the
+  vectorized kernels by construction.
+
+## 3. Programs
+
+### 3.1 bigint_modpow: three IVs where LLVM keeps one
+
+94% of the program is `num_bigint::biguint::monty::montgomery`. Its two
+inner limb loops are 13 and 14 instructions against LLVM's 11. There
+were three causes.
+
+1. **`ivptr` (with `ivdown`) builds aarch64's shape.** Two zipped slices
+   indexed by one counter become two pointer parameters stepped by 8 plus
+   a count-down. On aarch64 that is post-index addressing
+   (`ldr x, [p], #8`), and the step notes call it "LLVM's shape" from
+   blind-sig. On x86-64 every pointer is a register and an `add` per
+   iteration, while LLVM keeps one index and addresses `(a, i, 8)`.
+   - Fix: `ivptr::run_index` (`PLIRON_IVPTR_X64IDX`, x86-64 only). When
+     two or more pointer header parameters step by one element of a
+     shared index (`p = base + i*s`, `s` in 1/2/4/8, one base leaf, a
+     single entry edge), they are dropped. At the header top they are
+     rebuilt as `base + (i << log2 s)`, and the access folds the sum into
+     its addressing mode.
+   - Loop 1: 13 -> 11 instructions (`movq -8(%rdi,%r9,8)` ... `leaq
+     1(%r9); cmpq; jnz`), LLVM's count.
+   - bigint -7.32%; the 8 apps byte-identical; ext `.text` +80 B.
+   - The appbench-ext corpus `clif-check report --check` under
+     `PLIRON_VERIFY=full` is unchanged: ok 3,799, inconclusive 478,
+     mismatch 1 (pre-existing, §5).
+   - Tests: `pliron-clif-opt/tests/ivptr.rs`, `x64_index_mode_*` (a
+     two-slice zip, differentially checked; a single pointer left alone).
+     Checked: the zip test fails when the rebuilt offset is off by one
+     element.
+2. **`PLIRON_X64_SUAMODE` refuses a fold that costs nothing.** It does
+   not fold `v = a + i` into a load when `v` has a non-address use.
+   Here that use is the end test's `v + 8`, which lowers to its own
+   `lea 8(a, i)` and folds `v` as well.
+   - `PLIRON_X64_SUAMODE_LEA=1` (opt-in) does not count a use as `iadd
+     v, K`.
+   - Loop 2: 14 -> 13.
+   - bigint -3.53%, hashbrown -0.77%, serde_json -0.28%, but
+     **regex_search +0.54%**. Under callgrind all of regex's +19M is in
+     PikeVM `search_imp` (inlined `ptr`/`pikevm` lines, not
+     investigated). Left opt-in.
+   - With `IVPTR_X64IDX`: bigint -10.65% in total.
+3. One regalloc `mov`, and a pointer end compare (`lea 8(a, i); cmp
+   end`) where LLVM compares the index. Not addressed.
+
+### 3.2 fft_f64
+
+Callgrind exact counts, ours 289.5M. LLVM's total is 355.0M under
+callgrind, but 131.1M of that is `__memset_avx2_unaligned_erms`
+executing `rep stosb`. Valgrind counts each iteration; the PMU retires
+the string instruction in a few counts. The per-function gap:
+
+| function | ours | LLVM |
+|---|---|---|
+| `Butterfly512Avx64::column_butterflies_and_transpose` | 95.8M | 85.1M |
+| `Butterfly512Avx64::row_butterflies` | 63.4M | 55.2M |
+| `MixedRadix8xnAvx::perform_column_butterflies` | 60.6M | 52.8M |
+| `bench_fft` (the scaling loop) | 28.8M | 15.5M (`main`) |
+| `<Complex<f64> as SpecFromElem>::from_elem` | 20.7M | memset |
+| `MixedRadix8xnAvx::transpose` | 16.0M | 11.9M |
+
+- **Scaling loop** (`v.re *= s; v.im *= s`, vectorized to one `f64x2`
+  per iteration). The stock x64 rule `(fmul $F64X2 (sinkable_load x) y)
+  => mulpd y, x` makes the load the memory operand. Without AVX a 128-bit
+  memory operand folds only if the load is `aligned`, so it was emitted
+  as `movdqu` anyway, and the destination was tied to the loop-invariant
+  splat: `movdqu (p), a; movdqa c, t; mulpd a, t`.
+  - Fix (`PLIRON_X64_TWOADDR_F`, vendored x64 lowering): for an
+    unaligned load without AVX, keep the load tied when `y` lives on.
+    That gives `movupd (p), a; mulpd c, a`, 7 -> 6 instructions per
+    iteration.
+  - Also in the knob: a scalar or vector `fadd`/`fmul` ties to the
+    operand that dies at it.
+  - fft -1.42%, hashbrown -0.63%, nothing worse, checksums equal.
+  - LLVM's loop is still shorter: it unrolls by 4 (3.75 instructions an
+    element).
+- **`from_elem`**: rustfft's `Fft::process` does `vec![Complex::zero();
+  scratch_len]` 2,000 times (4,096 elements).
+  - LLVM inlines `from_elem` and the zero element turns the fill into a
+    `memset`.
+  - We reject the inline: `from_elem` is 558 IR ops, `cost=328 t=170`
+    (remark from `Fft::process`, 44 ops). The fill loop that runs
+    instead is already eight 16-byte stores per trip.
+  - Most of the 20.7M is how the PMU counts `rep stosb` (a few retired
+    instructions for 64 KB), not code. A real-time gap remains (64 KB by
+    `movupd` against `rep stosb`), which instruction counts overstate.
+  - Not chased. Options, if wanted: an inline bonus for a constant
+    argument that a callee's fill loop stores (LLVM's simplification of
+    the call site), or IPO specialization of `from_elem` on its constant
+    element.
+- **`transpose`**, 31 instructions a loop against 23.
+  - We recompute `i << 5` and `i << 8` every iteration. That needs IV
+    strength reduction for scales above 8; `ivsr` is aarch64-only
+    (`PLIRON_IVSR`).
+  - LLVM folds the second source loads into `vperm2f128`/`vinsertf128`
+    memory operands, duplicating a load that has two uses. We keep the
+    load in a register because it has two uses.
+- **The three butterfly kernels** (+24.4M together) are AVX intrinsic
+  code. They were not dissected here. Read the listings next to each
+  other first (same `transpose` genus suspected: two-use loads not folded
+  into `vperm2f128`, scaled index recomputation).
+
+### 3.3 petgraph_alloc
+
+Callgrind, ours 71.5M against 59.6M:
+
+| function | ours | LLVM |
+|---|---|---|
+| `dijkstra::with_dynamic_goal` | 27.2M | 23.0M |
+| `bench_petgraph` (inlined graph build) | 21.6M | 16.0M + 1.2M (`main`, `from_iter`) |
+| `toposort` closure | 15.5M | 12.9M |
+| `RawTable::reserve_rehash` | 3.39M | 2.63M |
+
+- **Binary-heap sift-down** (`BinaryHeap::sift_down_to_bottom` in
+  dijkstra): 13 instructions an iteration against 11.
+  - `child += (data[child] <= data[child + 1]) as usize` is a `select`
+    for us. We build both children with three `lea`s and a `cmovb`, and
+    reload the spilled end bound from the stack.
+  - LLVM does `cmp; sbb $-1, child`: the carry flag added to the index.
+  - This is a platform genus. On aarch64 the `select` is one `csinc`
+    (and `PLIRON_SELEQ_EXT` turns `zext(b) + K` into `select b, K+1, K`
+    for that reason). On x86-64 the add of a compare's carry is the
+    cheap form.
+  - Fix: `PLIRON_X64_SELCARRY` (vendored x64 lowering). `select (icmp
+    uCC a, b), x, y` with `y = x + 1` (or `b + k` and `b + k + 1`) goes
+    through the existing `x + uextend(icmp)` `adc`/`sbb` rules. The loop
+    is 12 instructions (`cmpl; sbbq $-1, %rdx`).
+  - petgraph -0.74%, hashbrown -0.57%, regex -0.16%, nothing worse,
+    checksums equal.
+  - Test `pliron-clif-opt/tests/x64_selcarry.rs` JIT-runs every unsigned
+    code, both arm orders and both successor forms on a value grid. It
+    fails with the knob off.
+- **The hashbrown probe count is a seed lottery under valgrind.**
+  - The callgrind run showed our probe loop at 3x LLVM's iterations
+    (358,802 groups for 119,857 lookups, against 122,977). That was
+    about 4M of dijkstra's "gap" in the table above.
+  - It is not code. foldhash derives its global and per-hasher seeds from
+    addresses, and valgrind's fixed layout freezes one seed per binary.
+    For sequential `u32` keys, some seeds spread badly. In a probe
+    program that hashes the keys 0..400 with foldhash's `RandomState`,
+    the LLVM build under valgrind put them into 110 and 193 distinct
+    buckets of 512 on two runs (a random hash gives about 278), while
+    ours gave 269 and 292. Natively both builds land at 266 – 301.
+  - Natively (perf uprobes at the probe-loop head, three runs) ours runs
+    122k – 127k groups, LLVM's count.
+  - So **callgrind's per-function split of hash-heavy code needs a native
+    check**. The dijkstra gap natively is the sift-down and the code
+    around the lookups, not the probes.
+- `bench_petgraph`'s graph build and toposort were not dissected.
+
+### 3.4 lz4 and chacha
+
+- lz4 (1.067) is worse on aarch64 (1.127) than on x86-64.
+- chacha is ahead of LLVM.
+
+Neither was looked at.
+
+## 4. What landed
+
+1. `f90497ed`: `PLIRON_IVPTR_X64IDX=1`,
+   `PLIRON_X64_TWOADDR_F=1`, `PLIRON_X64_SUAMODE_LEA=1`, all opt-in, with
+   tests, AGENTS.md knob notes and a `vendor/cranelift-codegen/
+   PLIRON_PATCH.md` entry. Gate passed (161 jobs).
+2. The flip: `PLIRON_IVPTR_X64IDX` goes into `DEFAULT_ON`. The step
+   checks `is_x64`, so the default does not change other targets.
+   `PLIRON_X64_TWOADDR_F` becomes default on (`=0` off) in the vendored
+   x64 lowering.
+   - Both together: bigint -7.32%, fft -1.42%, hashbrown -0.26%, no
+     workload worse, checksums equal.
+   - The gate was not re-run for the flip, which changes x86-64 code
+     only. The macOS gate cannot exercise it.
+   - Pushed together as `f9a5c806`.
+3. `23b1fdcd` `PLIRON_X64_SELCARRY=1` (opt-in, with its test), and
+   `3bcbd31b` default on: petgraph -0.74%, hashbrown -0.57%, regex
+   -0.16%, nothing worse. The x64 parity tests (`carbon_x64_parity`, 48)
+   pass with it on.
+4. `mintrip` is not run on x86-64 (`PLIRON_MINTRIP_X64=1` turns it on;
+   §2.3): tiny_skia -1.27%, lz4 -0.28%, no app worse. It is the sweep's
+   `MINTRIP=0` row, a step switched off, so the gate was not re-run for
+   it (memory rule: a measured win, skip noted).
+
+## 5. Open items found on the way
+
+- **`slp` mismatch in rustfft's `Butterfly32<f64>`: a checker artifact,
+  not a miscompile.** The appbench-ext corpus replay reports one mismatch
+  at the `slp` step
+  (`_RINvMsl_NtNtCs7mgscQFp8io_7rustfft9algorithm11butterfliesINtB6_11Butterfly32dE2_4465bf3e.36.clif`;
+  it also shows up under aarch64 replay on macOS). Triage:
+  - `PLIRON_DIFFCHECK_WATCH=2000020117 PLIRON_TRACE=pliron::diffcheck=info
+    clif-check pipeline <file>`: trial 10 differs in one byte, the top
+    byte of an `f64` at `0x2000020110`: `0x7f` before, `0xff` after.
+  - Before the step, `v2685 = fadd (load v5+152), v2304` is stored there
+    as `0x7ff8000000000000` (+NaN). After it, the store is lane 1 of
+    `v4868 = fadd (load.f64x2 v5+144), (insertlane (splat v2303), v2304, 1)`:
+    the same operands, stored as `0xfff8000000000000` (-NaN). Lane 0 is
+    `+inf`, so the input is an `inf - inf` NaN.
+  - The two runs differ only in the sign of a NaN that arithmetic made.
+    Cranelift (like wasm and Rust) leaves that sign unspecified. The
+    interpreter's scalar and vector `fadd` produce different default
+    NaNs, and `slp` legitimately turns one into the other. No `fneg` or
+    `fcopysign` is involved.
+  - Fix direction, for the checker, not `slp`: compare an `f64`/`f32`
+    NaN that an arithmetic op produced as "any NaN" (or canonicalize the
+    NaNs the interpreter's float ops produce).
+- **num-bigint `.text`**: `PLIRON_COUNT_SWAP` vectorizes `slice::reverse`
+  as LLVM does (re-rating note §5). Honest parity, not a gap; documented,
+  not chased.
+- The x64 genera above, in order of expected value:
+  1. Two-use load folding into `vperm2f128`/`vinsertf128` under AVX.
+  2. IV strength reduction for scales above 8 on x86-64 (`ivsr` is
+     aarch64-only).
+  3. The scaling loop's ×4 unroll.
+  4. `from_elem` constant-element inlining.
