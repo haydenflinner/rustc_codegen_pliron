@@ -1195,9 +1195,25 @@ fn backend_isa() -> std::sync::Arc<dyn TargetIsa> {
     let triple = std::env::var("CLIF_CHECK_TRIPLE").unwrap_or_else(|_| "aarch64-apple-darwin".into());
     // A `host-arch` build has only the host ISA (x86_64-pc-windows-msvc
     // can't construct aarch64's); fall back to it rather than panic.
-    let isa = cranelift_codegen::isa::lookup_by_name(&triple).unwrap_or_else(|_| {
+    let mut isa = cranelift_codegen::isa::lookup_by_name(&triple).unwrap_or_else(|_| {
         cranelift_codegen::isa::lookup(target_lexicon::Triple::host()).expect("host ISA")
     });
+    // `CLIF_CHECK_ISA_FLAGS=has_avx,has_avx2,has_fma`: ISA extension flags,
+    // to replay a function the backend compiled under `#[target_feature]`
+    // (rustfft's AVX kernels); without them such a function fails to lower.
+    if let Ok(s) = std::env::var("CLIF_CHECK_ISA_FLAGS") {
+        for f in s.split(',').filter(|f| !f.is_empty()) {
+            isa.enable(f).unwrap_or_else(|e| panic!("CLIF_CHECK_ISA_FLAGS: {f}: {e}"));
+        }
+        // The backend raises the x64 vector ceiling with AVX (`src/lib.rs`);
+        // without it a `f64x4` value fails to lower.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let bits = if s.contains("has_avx512f") { 512 } else if s.contains("has_avx") { 256 } else { 128 };
+            cranelift_codegen::isa::x64::WIDE_VECTOR_BITS
+                .store(bits, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let tname = isa.triple().to_string();
     // The backend's per-target knob defaults (`src/lib.rs`): on for an
     // x86-64 build, unless this replays a wasm corpus on an x86-64 host.
