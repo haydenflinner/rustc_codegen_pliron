@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
-#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -2457,6 +2457,25 @@ t_memstride() {
   [[ "$n1" -gt 0 && "$n1" -lt "$n0" ]] || { echo "memstride: copy_s40 not shorter with the knob ($n0 -> $n1)" >&2; return 1; }
 }
 
+t_copyleaf() {
+  # PLIRON_MEMFAST_LEAF: runtime-size copies whose inline size tiers survive
+  # the pipeline become calls to the CGU's leaf copy helper (aarch64, with
+  # FASTCC). Every length goes through each site; the output is pinned from
+  # stock. Legs: =1, =2, =2 with the helper for one site, the knob off;
+  # shape (aarch64): the helper is in the object.
+  local pin l
+  rustc --edition 2021 -O tests/copyleaf/main.rs -o $out/copyleaf-stock$exe || return 1
+  pin=$($out/copyleaf-stock$exe) || return 1
+  for l in 0 1 2 2:1; do
+    PLIRON_MEMFAST_LEAF=${l%%:*} PLIRON_MEMFAST_LEAF_MIN=${l#*:} rustc $BE --edition 2021 -O tests/copyleaf/main.rs -o $out/copyleaf$exe &&
+      [[ "$($out/copyleaf$exe)" == "$pin" ]] || { echo "copyleaf: output differs (leaf '$l')" >&2; return 1; }
+  done
+  [[ "$(uname -m)" == arm64 || "$(uname -m)" == aarch64 ]] || return 0
+  [[ -x "$llvmod" ]] || { echo "copyleaf: no llvm-objdump, shape leg skipped" >&2; return 0; }
+  PLIRON_MEMFAST_LEAF=1 rustc $BE --edition 2021 -O --emit obj tests/copyleaf/main.rs -o $out/copyleaf1.o || return 1
+  $llvmod -t $out/copyleaf1.o | grep -q __pliron_copy_leaf || { echo "copyleaf: no helper with the knob" >&2; return 1; }
+}
+
 # r[verify iropt.ipo.willreturn]
 t_willret() {
   # willreturn must deny loops and recursion (Rust has no forward-progress
@@ -2857,6 +2876,7 @@ want cacheident && t_cacheident
 want pardet && t_pardet
 want memfastcmp && t_memfastcmp
 want memstride && t_memstride
+want copyleaf && t_copyleaf
 want shift128k && t_shift128k
 want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2

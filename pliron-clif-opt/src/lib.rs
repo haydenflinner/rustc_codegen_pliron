@@ -64,6 +64,7 @@ pub mod wide128;
 pub mod slotconst;
 pub mod constdedup;
 pub mod constsink;
+pub mod copyleaf;
 pub mod copypair;
 pub mod vstpair;
 pub mod diffcheck;

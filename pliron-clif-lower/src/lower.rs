@@ -782,6 +782,11 @@ struct FnJob {
     fcc: Option<FccJob>,
     /// Per-function extra `#[target_feature]` bitmask (`FuncInfo::target_features`).
     target_features: u64,
+    /// `PLIRON_MEMFAST_LEAF`: the CGU's leaf copy helper, set between the
+    /// FASTCC phases when the CGU defines it; phase 2 then rewrites.
+    copyleaf: Option<FuncId>,
+    /// `PLIRON_MEMFAST_LEAF`: sites phase 1 found that check.
+    copyleaf_n: u32,
 }
 
 /// One function's `PLIRON_FASTCC` compile: in, the clobber sets of its
@@ -868,6 +873,8 @@ impl FnJob {
             unopt: true,
             fcc: None,
             target_features: 0,
+            copyleaf: None,
+            copyleaf_n: 0,
         }
     }
 }
@@ -1218,6 +1225,48 @@ pub fn steal_fnjob() -> bool {
 
 /// Phase (B) of one function: CLIF pipeline, verify, cranelift compile.
 /// Self-contained — everything it touches is `j`/`clctx`/`sh`.
+/// `PLIRON_MEMFAST_LEAF`: `(k, loops)` when on: the inline copy's chunk
+/// and whether sites inside loops are taken (`=2`; `=1` outside loops).
+fn copyleaf_mode() -> Option<(i64, bool)> {
+    let loops = match crate::env_get("PLIRON_MEMFAST_LEAF") {
+        Some("1") => false,
+        Some("2") => true,
+        _ => return None,
+    };
+    Some((if crate::pass_enabled("PLIRON_SIMD") { 16 } else { 8 }, loops))
+}
+
+/// `PLIRON_MEMFAST_LEAF`: rewrite the checked copy sites of `func` into
+/// calls to the CGU's leaf helper `fid`.
+fn copyleaf_apply(func: &mut ir::Function, fid: FuncId, sh: &JobShared, n: &str) {
+    let Some((k, loops)) = copyleaf_mode() else { return };
+    let pt = sh.tcfg.pointer_type();
+    let cc = sh.isa.default_call_conv();
+    let nl = pliron_clif_opt::copyleaf::run(func, pt, k, loops, &mut |f| {
+        let mut sig = Signature::new(cc);
+        for _ in 0..3 {
+            sig.params.push(AbiParam::new(pt));
+        }
+        let sr = f.import_signature(sig);
+        let nr = f.declare_imported_user_function(ir::UserExternalName::new(0, fid.as_u32()));
+        f.import_function(ir::ExtFuncData {
+            name: ir::ExternalName::User(nr),
+            signature: sr,
+            colocated: true,
+            patchable: false,
+        })
+    });
+    if nl > 0 && pliron_cfg::tracing_on() {
+        tracing::debug!(target: "pliron::memfast", "copyleaf\t{n}\t{nl}");
+    }
+    if nl > 0
+        && sh.verify_env
+        && let Err(e) = cranelift_codegen::verify_function(func, sh.isa.flags())
+    {
+        panic!("copyleaf broke `{n}`: {e}\n{}", func.display());
+    }
+}
+
 fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared) {
     // `PLIRON_DEBUG_PANIC=<substr>`: panic on any job whose name contains
     // the substring — exercises the pooled-worker panic propagation path
@@ -1244,6 +1293,9 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
             fn drop(&mut self) {
                 let _ = cranelift_codegen::pliron_fastcc_end();
             }
+        }
+        if let Some(fid) = j.copyleaf {
+            copyleaf_apply(&mut clctx.func, fid, sh, &j.name);
         }
         cranelift_codegen::pliron_fastcc_begin(std::mem::take(&mut fcc.callees));
         let end = End;
@@ -1414,6 +1466,13 @@ fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared
                 ef.colocated = true;
             }
         }
+    }
+    // `PLIRON_MEMFAST_LEAF` (opt-in): count the copy sites whose size tiers
+    // survived the pipeline and check (`pliron_clif_opt::copyleaf`); the
+    // CGU defines its leaf helper when there are enough, and the FASTCC
+    // phase rewrites them (`copyleaf_apply`).
+    if sh.fastcc && !sh.wasm && let Some((k, loops)) = copyleaf_mode() {
+        j.copyleaf_n = pliron_clif_opt::copyleaf::count(&mut clctx.func, sh.tcfg.pointer_type(), k, loops) as u32;
     }
     // `PLIRON_IVSR=2` (opt-in): apply `ivsr` to a copy of the optimized
     // function and keep the copy when it compiles to less frequency-weighted
@@ -1709,7 +1768,13 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
 /// `PLIRON_TRACE=pliron::fastcc` prints one `fastcc-sites` line per CGU
 /// (what happened to every direct call site), `=debug` one `fastcc-site`
 /// line per site.
-fn fastcc_compile(jobs: Vec<FnJob>, ok: &FxHashSet<u32>, name: &str, nthreads: usize) -> Vec<FnJob> {
+fn fastcc_compile(
+    jobs: Vec<FnJob>,
+    ok: &FxHashSet<u32>,
+    seed: &[(u32, cranelift_codegen::PlironRegSet)],
+    name: &str,
+    nthreads: usize,
+) -> Vec<FnJob> {
     let t0 = std::time::Instant::now();
     let n = jobs.len();
     let idx: FxHashMap<u32, usize> =
@@ -1928,6 +1993,7 @@ fn fastcc_compile(jobs: Vec<FnJob>, ok: &FxHashSet<u32>, name: &str, nthreads: u
                 let callees: Vec<((u32, u32), cranelift_codegen::PlironRegSet)> = succ[i]
                     .iter()
                     .filter_map(|&c| sets.get(&ids[c]).map(|&s| ((0, ids[c]), s)))
+                    .chain(seed.iter().map(|&(id, s)| ((0, id), s)))
                     .collect();
                 let mut j = slots[i].take().unwrap();
                 j.fcc = Some(FccJob { callees, written: None });
@@ -3342,6 +3408,8 @@ pub fn lower_module(
                     unopt: st.unopt || st.dead_unopt.contains(n),
                     fcc: None,
                     target_features: f.target_features,
+                    copyleaf: None,
+                    copyleaf_n: 0,
                 },
             );
             m.clear_context(&mut clctx);
@@ -3447,7 +3515,30 @@ pub fn lower_module(
     }
     let mut jobs = finish_jobs(pending, name, None);
     if fastcc {
-        jobs = fastcc_compile(jobs, &fastcc_ok, name, nthreads);
+        // `PLIRON_MEMFAST_LEAF`: compile the leaf copy helper first and
+        // hand its written-register set to every caller.
+        // `PLIRON_MEMFAST_LEAF_MIN` (default 2): sites the CGU must have
+        // for the helper's body to pay for itself.
+        let mut seed = Vec::new();
+        let sites: u32 = jobs.iter().map(|j| j.copyleaf_n).sum();
+        let min = crate::env_get("PLIRON_MEMFAST_LEAF_MIN").and_then(|v| v.parse().ok()).unwrap_or(2u32);
+        if sites > 0 && sites >= min {
+            let pt = cfg.pointer_type();
+            let mut sig = Signature::new(cc);
+            for _ in 0..3 {
+                sig.params.push(AbiParam::new(pt));
+            }
+            let fid = m.declare_function("__pliron_copy_leaf", Linkage::Local, &sig).unwrap();
+            cranelift_codegen::pliron_fastcc_begin(std::iter::empty());
+            copy_leaf_helper(&mut *m, fid, &mut clctx, &mut fbc, cc, cfg, st.notrap, true);
+            if let Some(w) = cranelift_codegen::pliron_fastcc_end() {
+                seed.push((fid.as_u32(), w));
+            }
+            for j in jobs.iter_mut().filter(|j| j.copyleaf_n > 0) {
+                j.copyleaf = Some(fid);
+            }
+        }
+        jobs = fastcc_compile(jobs, &fastcc_ok, &seed, name, nthreads);
     }
     let jobs = jobs;
     let tpc = std::time::Instant::now();
@@ -4054,6 +4145,83 @@ fn x86_pshufb_helper(
     clctx.func = func;
     m.define_function(fid, clctx)
         .unwrap_or_else(|e| panic!("define __cranelift_x86_pshufb: {e}"));
+    m.clear_context(clctx);
+}
+
+/// Define `__pliron_copy_leaf(dst, src, n)` (`PLIRON_MEMFAST_LEAF`): copies
+/// `n <= 2k` bytes (`k = 16` with SIMD, `8` otherwise; the caller sends
+/// larger sizes to libc) and returns nothing. Every tier loads before it
+/// stores, so the one body serves `memcpy` and `memmove`. No call, no
+/// stack: the compiled body has no frame, and FASTCC gives its callers a
+/// clobber set of only the registers it writes.
+#[allow(clippy::too_many_arguments)]
+fn copy_leaf_helper(
+    m: &mut dyn Module,
+    fid: FuncId,
+    clctx: &mut cranelift_codegen::Context,
+    fbc: &mut FunctionBuilderContext,
+    cc: CallConv,
+    tcfg: TargetFrontendConfig,
+    notrap: bool,
+    vec128: bool,
+) {
+    let pt = tcfg.pointer_type();
+    let mut sig = Signature::new(cc);
+    sig.params.push(AbiParam::new(pt));
+    sig.params.push(AbiParam::new(pt));
+    sig.params.push(AbiParam::new(pt));
+    let t = if crate::pass_enabled("PLIRON_SIMD") && vec128 { clt::I8X16 } else { clt::I64 };
+    let k = t.bytes() as i64;
+    let f = if notrap { MemFlagsData::new().with_notrap() } else { MemFlagsData::new() };
+    let mut func =
+        ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.index() as u32), sig);
+    {
+        let mut b = FunctionBuilder::new(&mut func, fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let dst = b.block_params(entry)[0];
+        let src = b.block_params(entry)[1];
+        let n = b.block_params(entry)[2];
+        let src_end = b.ins().iadd(src, n);
+        let dst_end = b.ins().iadd(dst, n);
+        let mut widths: Vec<(i64, ir::Type)> = vec![(k, t)];
+        if k == 16 {
+            widths.push((8, clt::I64));
+        }
+        widths.push((4, clt::I32));
+        for (w, wt) in widths {
+            let (hit, miss) = (b.create_block(), b.create_block());
+            let ge = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, w);
+            b.ins().brif(ge, hit, &[], miss, &[]);
+            b.switch_to_block(hit);
+            let v0 = b.ins().load(wt, f, src, 0);
+            let v1 = b.ins().load(wt, f, src_end, -(w as i32));
+            b.ins().store(f, v0, dst, 0);
+            b.ins().store(f, v1, dst_end, -(w as i32));
+            b.ins().return_(&[]);
+            b.switch_to_block(miss);
+        }
+        let (some, zero) = (b.create_block(), b.create_block());
+        b.ins().brif(n, some, &[], zero, &[]);
+        b.switch_to_block(some);
+        let half = b.ins().ushr_imm_u(n, 1);
+        let sm = b.ins().iadd(src, half);
+        let dm = b.ins().iadd(dst, half);
+        let b0 = b.ins().load(clt::I8, f, src, 0);
+        let b1 = b.ins().load(clt::I8, f, sm, 0);
+        let b2 = b.ins().load(clt::I8, f, src_end, -1);
+        b.ins().store(f, b0, dst, 0);
+        b.ins().store(f, b1, dm, 0);
+        b.ins().store(f, b2, dst_end, -1);
+        b.ins().return_(&[]);
+        b.switch_to_block(zero);
+        b.ins().return_(&[]);
+        b.seal_all_blocks();
+        b.finalize(tcfg);
+    }
+    clctx.func = func;
+    m.define_function(fid, clctx).unwrap_or_else(|e| panic!("define __pliron_copy_leaf: {e}"));
     m.clear_context(clctx);
 }
 
@@ -4720,6 +4888,8 @@ pub fn lower_clif_wasm(
                 unopt: st.unopt || st.dead_unopt.contains(n),
                 fcc: None,
                 target_features: 0,
+                copyleaf: None,
+                copyleaf_n: 0,
             };
         m.clear_context(&mut clctx);
         emit(&m, idx, job);
