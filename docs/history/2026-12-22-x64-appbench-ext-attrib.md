@@ -917,3 +917,60 @@ No held-out aarch64 exact counts were taken: `EGSAFE_I128` stays a probe.
     default, the held-out exact counts.
 - **`div_rem_core`** (+3.07M) and the high-word copy (8.2 item 3): not
   attributed.
+
+## 10. Landing §9: what is a fix, what is a knob
+
+### 10.1 `INDUCT2_SHARED` on x86-64
+
+- `indvars::run` now takes the `Target` (it took `amode_scale`). The rule
+  reads `PLIRON_INDUCT2_SHARED_X64`, which is in `DEFAULT_ON`, and applies
+  it on x86-64 only. `PLIRON_INDUCT2_SHARED=1|0`, set either way, overrides
+  it on every target with scaled addressing.
+- aarch64 is not flipped. Its corpus is neutral to slightly better (clcg
+  -0.05% weighted), but it has no held-out run.
+- Tests: `indvars_shared.rs` (knob forced on) and `indvars_shared_x64.rs`
+  (no knob: x86-64 keeps the index, aarch64 does not).
+
+### 10.2 The `ireduce` push-down: a cost-model tradeoff, not a 64-bit bug
+
+- The upstream rules push `ireduce` through `iadd`/`imul`/... and let
+  extraction pick. Extraction does not count sharing; it picks per e-class
+  by cost.
+- From a 64-bit source the narrow op costs the same as the wide one, so
+  the wide op, which another use keeps anyway, is chosen. The low half of
+  `a * b + c` read both as `ireduce.i32` and as `>> 32`: one `imulq; leaq`
+  on x86-64 and one `madd` on aarch64. Nothing is duplicated, so there was
+  no 64-bit bug to fix.
+- From an `i128` the narrow op is cheaper (the wide multiply is a
+  `mulq; adc` sequence), so the narrow copy was extracted even where the
+  wide value stayed live for its high half. Both ran: montgomery +34%.
+- The `fits_in_64` source guard of §9 also blocked the good case: an
+  `i128` whose only use is the `ireduce`. The guard is now
+  `pliron_reduce_push_ok`: always for 64 bits or less, and for a wider
+  source only when that source has no other use. It is unconditional (it
+  decides a cost, so a knob would only bring back the bad case), and the
+  default is byte-identical because no live `i128` reaches the egraph
+  without `PLIRON_EGSAFE_I128=1`.
+- Tests, under `EGSAFE_I128=1`:
+  - `egsafe_i128_keeps_the_low_limb_on_the_wide_multiply`: a live wide
+    value keeps the wide op alone. It fails with no guard.
+  - `egsafe_i128_narrows_a_single_use_truncated_product`: `imulq; leaq`
+    instead of `mulq; addq; adcq`. It fails with the `fits_in_64` guard.
+
+### 10.3 `LFTR_KEEP`: a phase-ordering defect, so a knob, now default on x86-64
+
+- Neither rule is unsound. `postinc_ne` (every target) rewrites a loop
+  test onto the stepped register against a hoisted `n + k`. The egraph's
+  `a + k == b + k` cancel rules undo it on every target, because the
+  cancelled form looks cheaper to them.
+- `pliron_cmp_cancel_ok` keeps the cancel off that one shape. That makes it
+  an optimization gate in the AGENTS.md sense: `=0` loses the
+  optimization and cannot miscompile. It keeps its off switch.
+- x86-64: `pliron_x64_knob` (the `EGSAFE_LIVE` pattern) turns it on by
+  default for an x86-64 build. Measured alone: hashbrown -0.65%, the
+  other twelve unchanged. With `INDUCT2_SHARED`: bigint -3.82%, hashbrown
+  -0.97%.
+- aarch64 corpus: std -31 and clcg -767 weighted, wmov -0.031%. It is not
+  flipped there without a held-out run.
+- `POSTINC_NEZ` stays opt-in. It was only measured inside the
+  four-knob set.
