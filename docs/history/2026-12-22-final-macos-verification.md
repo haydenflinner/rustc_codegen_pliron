@@ -325,3 +325,67 @@ Against `0efaae88` (0.892):
 - Two regressions since `0efaae88`, both small:
   - native hmget +1.55% instructions, caused by `PLIRON_ARGREMAT`;
   - wasm hashmap +2.0%, cause not found.
+
+## Follow-up (task `task_408712b91659`): neither regression is a code regression
+
+### hmget +1.55% instructions: placement, not ARGREMAT's cost model
+
+ARGREMAT's cost model is not the question. It rematerializes only
+one-instruction values (a `stack_addr`, or an `iconst` that one
+`movz`/`movn` builds) in place of the one `mov` from a callee-saved
+register. hmget's lookup loop has no call sites at all: `run`, SipHash
+and hashbrown's probe are inlined into `Bencher::iter`'s closure
+(`kernels4mains6_00`). The only calls are `Instant::now`/`elapsed` and
+`expect_failed`, outside the loop.
+
+I diffed the phase-0 binaries (default against `PLIRON_ARGREMAT=0`). The
+rematerialized arguments change register assignment: the default saves
+`x28` too, so the prologue and epilogue grow by one instruction each, the
+frame goes from `0x30` to `0x40`, and every block behind them moves
+8 bytes. The probe loop's head then needs a two-`nop` alignment pad on
+the path the hash code falls through, and the emitter jumps over it:
+`mov x17, xzr; b L; nop; nop; L: ldr d18, [x2, x11]`. That is one more
+executed instruction per lookup: 1.5M lookups per op, against the
+measured 1.67M per op (105.42M -> 103.75M).
+
+`harness/placement.py kernels hmget --copies 4 --cand
+argr:PLIRON_ARGREMAT=0`:
+- instructions: median **+0.003%**, verdict **placement**. Phase 0 is
+  -1.331%; the other three are -0.02..+0.09%.
+- cycles: +0.30%, inside its own range [-1.78..+1.08].
+
+No static predicate on the rematerialized value tells this case from the
+winning ones. Kept as is.
+
+### wasm hashmap +2.0%: not from this batch, and not new
+
+Each flip below was switched off in turn on `00679e4a`, with its own
+module built by `harness/v8/variant.sh`. Each module was timed with
+`node bench/wasm/run.mjs LLVM base variant hashmap --perturb=8`. The
+`base` module is byte-identical to `parity.py`'s.
+
+| flip off | module B | base vs LLVM | variant vs LLVM |
+|---|---:|---|---|
+| `PLIRON_WASM_DIV32=0` | 101,636 | +2.0% [1.2..2.6] | +2.0% [1.3..2.5] |
+| `PLIRON_WCOAL_VAL=0` | 102,769 | +1.9% [1.5..2.9] | +1.5% [1.1..2.5] |
+| `PLIRON_WTREE_EFFECT=0` | 101,557 | +2.0% [1.3..2.6] | +1.8% [1.4..2.6] |
+| `PLIRON_WBACKBRIF=0` | 102,169 | +1.7% [1.2..2.7] | +1.8% [1.2..2.3] |
+| `PLIRON_WTHREAD=0` | 102,246 | +2.0% [1.2..2.6] | +2.0% [1.2..2.2] |
+| `PLIRON_WASM_IFARM=0` | 101,626 | +1.9% [1.2..3.0] | +1.7% [1.1..2.6] |
+| `PLIRON_WASM_DATAMERGE=0` | 101,326 | +2.1% [1.5..3.0] | +2.1% [1.8..3.9] |
+| `PLIRON_PUNROLL_FNMAX_WASM=0` | 102,752 | +1.9% [1.2..3.2] | +1.8% [1.2..2.9] |
+| `PLIRON_WDCE=0` | 101,933 | +2.1% [1.7..2.7] | +2.1% [1.4..2.7] |
+| `PLIRON_WIVREBASE=0` | 101,331 | +1.9% [0.9..2.9] | +2.0% [1.2..3.4] |
+| `PLIRON_WBRIF=all` | 102,457 | +2.1% [1.2..2.5] | +1.9% [-1.6..7.3] |
+| `PLIRON_EGSAFE_I128=0` | — | +2.0% [1.3..2.9] | +1.8% [1.3..2.5] |
+
+The base module is 101,294 B. No flip moves hashmap by more than 0.4%.
+
+Older records show the gap is not new:
+- `PARITY.md`'s wasm tables have hashmap at **1.037x** and **1.045x**.
+- `ce4f59a9` had +0.9% [0.0..17.5].
+- The `0efaae88` -0.1% had a copy range of [-4.8%..+1.0%] and was taken
+  at load 8-16. That value was the outlier.
+
+So wasm hashmap has sat about 1-4% behind LLVM for a long time. It is not
+a regression from the 2026-12-21/22 batch, and it is left as is.
