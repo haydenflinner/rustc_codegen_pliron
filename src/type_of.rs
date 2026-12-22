@@ -237,6 +237,9 @@ impl<'tcx> CodegenCx<'tcx> {
     pub fn element_type(&self, ty: TypeHandle) -> TypeHandle {
         match self.kind(ty) {
             TyK::Array(e, _) | TyK::Vector(e, _) => e,
+            // A non-power-of-two `Simd<T, N>` is laid out in memory: its
+            // backend type is a struct around the lane array.
+            TyK::Struct(fs, _) if fs.len() == 1 => self.element_type(fs[0]),
             k => panic!("element_type of {k:?}"),
         }
     }

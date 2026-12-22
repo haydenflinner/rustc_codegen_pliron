@@ -1157,7 +1157,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     f.to_string()
                 };
                 let out = self
-                    .lanes(a(0), n)
+                    .arg_lanes(&args[0])
                     .into_iter()
                     .map(|x| self.call_sym(&name, et, &[x]))
                     .collect();
@@ -1165,9 +1165,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             }
             "fma" | "relaxed_fma" => {
                 let et = self.element_type(ret);
+                // A memory-laid-out `Simd` (non-power-of-two lanes) has no
+                // vector immediate: per lane.
                 if pliron_cfg::env_is("PLIRON_VEC_FMA", "1")
                     && !self.st.borrow().target.is_wasm()
                     && matches!(self.float_width(et), 32 | 64)
+                    && args.iter().all(|x| matches!(x.val, OperandValue::Immediate(_)))
                 {
                     return Some(self.intrinsic("llvm.fma", ret, &[a(0), a(1), a(2)]));
                 }
