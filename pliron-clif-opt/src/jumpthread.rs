@@ -3794,6 +3794,11 @@ pub fn rebind_exports(
 
 /// `PLIRON_REDUCIBLE=1`: block-cloning transforms (`dispatch_dup`,
 /// `taildup`) refuse a clone that would create a loop side entrance.
+fn all_latch_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_DDUP_ALLLATCH", "1"));
+    *ON
+}
+
 pub fn keep_reducible() -> bool {
     pliron_cfg::env_is("PLIRON_REDUCIBLE", "1")
 }
@@ -3986,6 +3991,29 @@ pub fn dispatch_dup(func: &mut Function, cfg: &ControlFlowGraph, dom: &Dominator
         if ok {
             edits.push((p, term, y, map));
         }
+    }
+    // `PLIRON_DDUP_ALLLATCH=1` (opt-in): a copy of a loop header into one
+    // of its latches rotates that latch (the latch tests the exit and
+    // branches straight into the body). Only when every back edge into the
+    // header is being copied: otherwise the latches that end in a
+    // conditional branch (a `continue`) keep the old header, the others
+    // enter the body directly, and the loop has two headers (core's
+    // `Big64x20::mul_digits`, whose `retsz = max(..)` latches became
+    // `umax; jump` once the egraph saw them: weighted 3,182 -> 25,749 on
+    // aarch64). `looprot` rotates all latches of a loop at once.
+    if all_latch_on() && !edits.is_empty() {
+        let copied: FxHashSet<(Block, Block)> = edits.iter().map(|e| (e.0, e.2)).collect();
+        let mut partial: FxHashMap<Block, bool> = FxHashMap::default();
+        edits.retain(|e| {
+            let (p, y) = (e.0, e.2);
+            if !dom.block_dominates(y, p) {
+                return true;
+            }
+            let part = *partial.entry(y).or_insert_with(|| {
+                cfg.pred_iter(y).any(|pr| dom.block_dominates(y, pr.block) && !copied.contains(&(pr.block, y)))
+            });
+            !part
+        });
     }
     let mut n = 0;
     for (_p, term, y, mut map) in edits {

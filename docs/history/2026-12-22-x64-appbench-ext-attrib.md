@@ -974,3 +974,78 @@ No held-out aarch64 exact counts were taken: `EGSAFE_I128` stays a probe.
   flipped there without a held-out run.
 - `POSTINC_NEZ` stays opt-in. It was only measured inside the
   four-knob set.
+
+## 11. `EGSAFE_I128` again, `mul_digits`' second header, rustfft
+
+### 11.1 `EGSAFE_I128` on top of the §10 defaults
+
+Exact x86-64 instructions (13 workloads, checksums equal), against the
+new default (`INDUCT2_SHARED_X64`, `LFTR_KEEP` on):
+
+- **Better:** hashbrown -1.62%, lz4 -0.25%, regex -0.15%, petgraph -0.15%.
+  Petgraph was +0.35% before §10; it is no longer a blocker.
+- **Worse:** bigint +0.61% (`montgomery`).
+- `.text`: app -8.1 KB, ext -6.2 KB.
+
+bigint is the one blocker left on x86-64.
+
+### 11.2 aarch64 `mul_digits`: a header copied into some of its latches
+
+The chain:
+
+1. The egraph rewrites `retsz = max(retsz, i + sz)` in two of the outer
+   loop's latches. Each was a diamond (`brif` to the header twice); it
+   becomes `umax; jump header`.
+2. `mergechain`'s `dispatch_dup` copies a small pure block into each
+   `jump` predecessor. Here that block is the loop header (the end test),
+   so the copy goes into those two latches.
+3. The `continue` latch (`a == 0`) ends in a `brif` and gets no copy.
+   The loop now has two headers. `looprot` cannot repair that, and the
+   static depth model scores the outer loop as a nest: 3,182 -> 25,749
+   weighted.
+
+The egraph is not producing a form the loop passes cannot unify. It makes
+latches uniform, and the copy then splits them. The `select`s on the
+header's test left in the body are a red herring: they are there with or
+without the egraph.
+
+`PLIRON_DDUP_ALLLATCH=1` (opt-in, `jumpthread::dispatch_dup`) copies a
+header into its latches only when every back edge gets a copy.
+- `mul_digits` under `EGSAFE_I128`: 25,749 -> 3,409.
+- aarch64 static, weighted:
+  - std -2.84% (44 functions better, 3 worse);
+  - clcg -6.43% (371 better, 34 worse);
+  - `report --check` clean.
+- x86-64 exact instructions:
+  - better: hashbrown -0.92%, petgraph -0.55%, toml -0.10%, syn -0.06%;
+  - worse: regex +1.27%, tiny_skia +0.38%, serde_json +0.34%,
+    lz4 +0.34%, bigint +0.05%.
+
+It stays opt-in. Most of the static gain is the depth model reading a
+two-header loop as a nest, and the executed counts do not follow
+everywhere. Next step: the regex loop that a partial copy made cheaper.
+Test: `tests/ddup_alllatch.rs`.
+
+`mul_pow10` under `EGSAFE_I128` (730 -> 1,615) has another cause, not
+yet found.
+
+A measurement trap from this round: in zsh, `env $e` with
+`e="A=1 B=1"` sets one variable `A` to `"1 B=1"`. Two-knob specs ran as
+the baseline and looked like fixes. Run spec loops under bash.
+
+### 11.3 rustfft `Butterfly32<f64>`: a checker artifact, fixed in the checker
+
+The appbench-ext corpus (re-recorded) replays with one mismatch, at
+`slp`:
+- One byte differs, the top byte of an `f64`.
+- Before, `fadd` stores `0x7ff8000000000000`. After, lane 1 of an `f64x2`
+  `fadd` stores `0xfff8000000000000`.
+- Both are quiet NaNs that differ only in sign. The sign of a NaN that
+  arithmetic produces is unspecified in Rust (RFC 3514), wasm and
+  IEEE 754, so this is not a miscompile.
+
+The checker made scalar arithmetic NaNs canonical but not vector lanes.
+It now makes them canonical lane by lane (`diffcheck::canonical_nan_lanes`;
+test `arithmetic_nan_lanes_in_memory_are_not_pinned`, which fails without
+the change). The ext corpus now replays with 0 mismatches (3,831 ok,
+447 inconclusive).

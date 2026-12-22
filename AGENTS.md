@@ -1430,6 +1430,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   egsafe_i128_narrows_a_single_use_truncated_product,
   lftr_keep_leaves_the_loop_test_on_the_stepped_register}`; §9 of the same
   history file.
+- `PLIRON_DDUP_ALLLATCH=1` (opt-in, 2026-12-22, measured mixed) —
+  `mergechain`'s `dispatch_dup` copies a loop header into its latches only
+  when every back edge gets a copy. A copy into the latches that end in a
+  `jump` but not into a `continue` latch that ends in a `brif` gives the
+  loop a second header (core's `Big64x20::mul_digits` under
+  `PLIRON_EGSAFE_I128=1`: 3,182 -> 25,749 weighted; with the knob 3,409).
+  aarch64 static weighted std -2.84%, clcg -6.43%; x86-64 exact
+  instructions hashbrown -0.92%, petgraph -0.55%, but regex +1.27%,
+  tiny_skia +0.38%, serde_json +0.34%, lz4 +0.34%. Test
+  `tests/ddup_alllatch.rs`;
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §11.
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s
