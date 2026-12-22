@@ -5380,7 +5380,7 @@ since 2026-12-22 through `pliron_x64_knob`, `=0` off, `=1` on any target; `opts/
   `lftr_keep_leaves_the_loop_test_on_the_stepped_register` (one
   instruction fewer in the loop).
 
-## `PLIRON_ARGREMAT` (default on for aarch64 since 2026-12-22, `=0` off, `=1` any target): rematerialize stack addresses and constants at each call
+## `PLIRON_ARGREMAT` (default on for aarch64 and x86-64 since 2026-12-22, `=0` off, `=1` any target): rematerialize stack addresses and constants at each call
 
 `Context::arg_remat` in `src/context.rs`, on the compile path after
 `step_sink`. A call argument that is a `stack_addr` or a one-instruction
@@ -5390,8 +5390,11 @@ uses is removed. One shared `stack_addr` lived in a callee-saved
 register across the calls in between and every call copied it into the
 argument register (`add x20, sp, #K` once, `mov x8, x20` per call); LLVM
 folds the frame index into each use (`add x8, sp, #K`). `=1` on any
-target, `=0` off; the unset default is per target (`ARG_REMAT_A64_DEFAULT`,
-aarch64, where it was measured). Four genus crates -5,208 B
+target, `=0` off; unset, it is on for aarch64 and x86-64, where it was
+measured. x86-64 Linux exact instructions (8-app + appbench-ext, `=1`
+against the default): serde_json -0.441%, toml_roundtrip -0.199%,
+syn_parse -0.134%, tiny_skia_2d -0.124%, lz4_roundtrip -0.077%,
+hashbrown_100k +0.042% (accepted), `.text` -10.3 KB. Four genus crates -5,208 B
 (regex-automata -3,744); held-out exact non-nop json -0.179%, html
 -0.138%, blake3 -0.071%, compression +0.010%. Test
 `pliron-clif-opt/tests/aarch64_argremat.rs`;

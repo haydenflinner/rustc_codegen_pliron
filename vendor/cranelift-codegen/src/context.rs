@@ -343,7 +343,7 @@ impl Context {
             self.step_sink();
             self.arg_remat(matches!(
                 isa.triple().architecture,
-                target_lexicon::Architecture::Aarch64(_)
+                target_lexicon::Architecture::Aarch64(_) | target_lexicon::Architecture::X86_64
             ));
         }
 
@@ -360,8 +360,8 @@ impl Context {
         Ok(())
     }
 
-    /// PLIRON (`PLIRON_ARGREMAT`, default on for aarch64 since 2026-12-22,
-    /// where it was measured: `=1` on any target, `=0` off;
+    /// PLIRON (`PLIRON_ARGREMAT`, default on for aarch64 and x86-64 since
+    /// 2026-12-22, where it was measured: `=1` on any target, `=0` off;
     /// compile path, last): a call
     /// argument whose value is a `stack_addr` or a one-instruction `iconst`
     /// with other uses gets its own copy of that instruction right before
@@ -372,16 +372,16 @@ impl Context {
     /// use: `add x8, sp, #K`). The copy costs the instruction the move
     /// did. An original left without uses is removed. Linear: one scan to
     /// count uses, one over the calls.
-    fn arg_remat(&mut self, aarch64: bool) {
+    fn arg_remat(&mut self, measured_target: bool) {
         use crate::ir::{InstructionData, Opcode, Value};
-        const ARG_REMAT_A64_DEFAULT: bool = true;
+        const ARG_REMAT_DEFAULT: bool = true;
         static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_ARGREMAT").as_deref() {
             Ok("0") => Some(false),
             Ok("1") => Some(true),
             _ => None,
         });
-        if !mode.unwrap_or(aarch64 && ARG_REMAT_A64_DEFAULT) {
+        if !mode.unwrap_or(measured_target && ARG_REMAT_DEFAULT) {
             return;
         }
         let one_insn = |ty: crate::ir::Type, k: i64| -> bool {
