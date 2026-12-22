@@ -12057,10 +12057,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     // `PLIRON_MEMFAST_STRIDE_FORCE=<s>` (test probe)
                     // claims `s` at every site.
                     let stride = self.memfast_stride(a[2]);
-                    // `PLIRON_MEMFAST_BARE=1` (opt-in, measurement): a site
-                    // that takes no small tiers is the plain libc call, as
-                    // LLVM emits, instead of `[k, 2k]` inline in front of it.
-                    let bare = !small && crate::env_is("PLIRON_MEMFAST_BARE", "1");
+                    // `PLIRON_MEMFAST_BARE` (default on, not on x86-64): a
+                    // site that takes no small tiers is the plain libc call,
+                    // as LLVM emits, instead of `[k, 2k]` inline in front
+                    // of it. x86-64 keeps the tier: glibc's `memcpy` costs
+                    // more a call, appbench-ext bigint_modpow +6.9% exact
+                    // instructions with it (`PLIRON_MEMFAST_BARE_X64=1`
+                    // turns it on there).
+                    let bare = !small
+                        && crate::env_is("PLIRON_MEMFAST_BARE", "1")
+                        && (!self.st.target.is_x64() || crate::env_is("PLIRON_MEMFAST_BARE_X64", "1"));
                     if bare || stride > 2 * self.memfast_k() as u64 {
                         // A `small` site kept 0 out of libc (the tiers end
                         // in `n == 0`); it still does, one test instead of
