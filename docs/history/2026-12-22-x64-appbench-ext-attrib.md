@@ -470,3 +470,183 @@ pushed, scoped or not. Both checks ran afterwards.
   - All 19 rlibs (rustfft, num-bigint, petgraph, lz4_flex, hashbrown,
     ...) and the `appbench-ext` binary are byte-identical. The macOS
     gate was therefore not re-run.
+
+## 7. fft_f64, second pass; petgraph's rotation cost
+
+Linux x86-64 (i7-7700, big-vps), appbench-ext, `perf stat -e
+instructions:u` (exact; the host was shared, so no cycle numbers). At
+`84b72131` fft_f64 is 285,371,453 against LLVM's 223,915,858 (1.274x),
+checksums 363713 on both.
+
+Each sub-item was measured on its own over all 13 workloads (8-app +
+appbench-ext, `x64-sweep.py`: one build per knob set, `.text` hash per
+suite, min of two runs per workload). A no-knob build of each test dylib
+was byte-identical to main's in both suites.
+
+| knobs | fft_f64 | other moves |
+|---|---|---|
+| `PLIRON_UNROLL_GUARD=1` | -1.62% | hashbrown_100k +0.33% (placement) |
+| `PLIRON_PUNROLL_COUNTED_VEC=1` (float lanes) | -3.23% | none; the 8 apps byte-identical |
+| both | -4.85% (1.274x -> 1.212x) | hashbrown_100k +0.58%, petgraph_alloc +0.19% (placement) |
+| `PLIRON_PUNROLL_COUNTED_VEC=2` (any vector) | -3.23% | petgraph_alloc +2.68% |
+| `PLIRON_PUNROLL_VEC=1` (existing) | 0 | - |
+| `PLIRON_PUNROLL_VEC=1 PLIRON_PUNROLL_COUNTED=1` | -3.23% | petgraph +2.66%, lz4 +0.55%, serde_json +0.28%, toml +0.13%, bigint -1.81% |
+| `PLIRON_PUNROLL_COUNTED=1` (existing) | 0 | lz4 +0.55%, serde_json +0.28%, toml +0.13%, bigint -1.81%, hashbrown -0.23% |
+| `PLIRON_UNROLL2_INSTS=400` | -0.57% | hashbrown -0.17% |
+
+"Placement" means no function that workload runs changed. Under
+`UNROLL_GUARD` only two app functions differ (aho-corasick's
+`sort8_stable` instance, miniz's `flush_block`), and only rustfft
+functions in the ext binary. A bigger function moves the ones after it,
+and the executed loop-alignment NOPs change.
+
+### 7.1 The butterfly kernels: `for chunk in 0..4` stayed a loop
+
+`Butterfly512Avx64::column_butterflies_and_transpose` (the hottest
+function) runs a `for chunk in 0..4` inside each column set. The loop
+applies twiddles `twiddle_chunk[4 * chunk - 1]` and transposes
+`mid_uninit[4 * chunk + k]`, a `[__m256d; 16]` on the stack. LLVM unrolls
+it fully, so the array lives in registers. 19 `vfmaddsub` in its listing,
+against our 8 in a loop.
+
+- `unroll` refused it: `undecided block61 brif v1128`. That is the bounds
+  check of `twiddle_chunk[..]` against the chunk's length.
+- The length is a block parameter of the `chunks_exact(15).enumerate()`
+  loop. The iterator's `next` was if-converted into `select`s on `15 >
+  remaining`, and the body is reached only when the returned pointer is
+  non-null. So the length is 15 on every path into the body, but no
+  pass connects the `select` join to the null test.
+- **Fix, `PLIRON_UNROLL_GUARD`.** The trip walk keeps a branch it cannot
+  decide when its other side leaves the loop into a block that only
+  traps (no parameters, no branch, ends in `trap`: `call
+  panic_bounds_check; trap`).
+  - Each copy keeps the test and branches to a clone of that block, with
+    the trip's values.
+  - Emission then continues in a new block, so `trip` now returns the
+    block it ended in.
+  - At most 64 guards per unroll.
+- The other `perform_column_butterflies` instances unroll the same way.
+- Test `pliron-clif-opt/tests/unroll_guard.rs`: a `0..4` loop whose
+  bounds check is against an unknown length. With the knob it unrolls
+  to four guarded copies with four trapping blocks and agrees with the
+  interpreter on 3,000 inputs. It fails without the knob.
+- The root fix (thread the iterator's `select` join so the length is the
+  constant 15 in the body, and the checks fold as in LLVM) is open.
+
+### 7.2 The scaling loop: a vector loop of unknown length stays rolled
+
+`for v in &mut buf { v.re *= s; v.im *= s }` after `slp` is one `f64x2`
+load, `mulpd` and store per trip: 6 instructions an element. LLVM
+interleaves 4 wide: 3.75.
+
+- `punroll` refused it twice: `vector-typed loop`, then `counted loop of
+  unknown length`.
+- `PLIRON_PUNROLL_COUNTED_VEC=1` lifts both for loops with float-vector
+  values. A float vector trip is a lane group's arithmetic, so the group
+  guard pays back after fewer trips than a scalar loop's.
+- The result is an 8-copy group: 3.4 instructions an element.
+- `=2` also takes integer vector loops. That is a loss: fixedbitset's
+  `union_with`/`intersect_with`, which `loopvec` vectorized, run a few
+  trips on petgraph's small sets (petgraph_alloc +2.68%).
+- Test `pliron-clif-opt/tests/punroll_counted_vec.rs` (fails without the
+  knob).
+
+Both are default on x86-64 only (`PLIRON_UNROLL_GUARD_X64`,
+`PLIRON_PUNROLL_COUNTED_VEC_X64=1`; `=0` off), where they were measured.
+The pipeline sets a per-thread x86-64 flag before `unroll`/`punroll`, so
+aarch64 and wasm output cannot change.
+
+### 7.3 Tried and parked: two-use load folding into `vperm2f128`
+
+`MixedRadix8xnAvx::transpose`: LLVM folds each second-source load into
+`vinsertf128 $1, mem` and `vperm2f128 $0x31, mem` (4 instructions a trip
+fewer).
+
+- A lowering rule that reads a 256-bit `notrap` load again as the memory
+  operand, when nothing between writes memory, could not fire here.
+- In our CLIF the `0x31` permutes come after the stores of the `0x20`
+  results into `output`, and lowering does not know `output` (`&mut`)
+  and `input` do not alias. LLVM has `noalias` there.
+- About 2M instructions (0.7% of fft). It needs alias facts at lowering,
+  or a step that orders both permutes of a pair ahead of the stores.
+  The patch is not committed.
+
+The other `transpose` item, `i << 5` and `i << 8` recomputed per trip
+(an IV for scales above 8), is worth about 1.5M (0.5%). Not done.
+
+Left in the kernels: after 7.1 the arithmetic mix still differs from
+LLVM's (more `vsubpd`/`vshufpd`, fewer `vfmaddsub`/`vmovddup`), which
+points at how `mul_complex`'s intrinsics lower. Not compared sequence
+by sequence yet.
+
+### 7.4 petgraph: rotation against register pressure
+
+The question was whether `looprot`'s pressure cost in Dijkstra's edge
+loop exceeds its arithmetic win, and whether that is systematic.
+
+- **Per function.** `clif-check codegen` measures depth-weighted
+  instructions (8^loop-depth), x86-64 flags, on the appbench-ext corpus
+  (4,278 functions).
+  - `with_dynamic_goal`: 79,036 with rotation, 74,837 with
+    `PLIRON_LOOPROT=0`.
+  - One of its five rotations makes the whole difference. It is
+    hashbrown's group-match loop (`while bitmask != 0 { ctz; compare key;
+    bitmask &= bitmask - 1 }`), inlined into the edge loop's map
+    lookup. Skipping only that rotation (a temporary per-rotation mask,
+    not committed) gives 74,789.
+  - That rotation saves nothing in the loop itself (15 and 14
+    instructions at depths 4 and 5 both ways).
+  - It adds 7 stack accesses at depth 3 and 7 at depth 2. The bitmask is
+    spilled inside the match loop (`andq 0x68(%rsp)`), and the edge loop
+    gains five spill/reload moves. The nest is at x86-64's 15 GPRs.
+- **Across the corpus rotation is a clear win.** Depth-weighted total
+  -151,650 of 4.57M (-3.3%).
+  - 287 functions better: lz4 `decompress` -22.8k, hashbrown
+    `rehash_in_place` -18.5k, stable quicksort -15.2k.
+  - 792 worse, mostly small. Dijkstra (+4.2k) and driftsort (+5.3k) are
+    the largest.
+- **A depth gate does not separate them** (probe
+  `PLIRON_LOOPROT_MAXLVL=d`, not committed: no rotation at loop level
+  `>= d`).
+  - `d=2` fixes Dijkstra (-4,470) but the corpus is +165,724 (hashbrown
+    `rehash_in_place` +23k, `miller_rabin` +33k).
+  - `d=3`/`d=4` make Dijkstra worse.
+- So the cost is not systematic in nesting depth. It is a regalloc
+  interaction specific to an already-saturated nest. A gate would need a
+  pressure model: max-live GPRs across the enclosing loop before and
+  after the rotation, against `Target::int_regs_alloc`. Or an
+  `ivsr::pick`-style compile of both forms, limited to functions where a
+  rotated loop sits inside a loop that already spills.
+- Not done. Removing or depth-gating the transform would lose more than
+  petgraph's +4.2k.
+
+### 7.5 Gate for the two x86-64 defaults
+
+Run before the push, on the tree with both defaults on (`84b72131` +
+the opt-in commit + the flip).
+
+- **x86-64, big-vps, `harness/gate.py --full`:** 162 jobs in 812 s. 160
+  passed, including `unit` (both new tests run on x86-64), `unroll`,
+  `punroll`, `loopvec`, `poison:*` and `optin:*`.
+  - `wasm_smoke` failed in the run: the smoke passed, but peepdiff found
+    no `target/wasm-smoke/moddump`. The script deletes and recreates that
+    directory, and the host was loaded (load 35, the job took 185 s
+    instead of 3).
+  - Rerun alone on the same tree, `--only wasm_smoke` passed in 3.1 s.
+    The knobs cannot reach wasm: the pipeline sets the x86-64 flag from
+    `Target::is_x64`.
+- **No corpus replays ran in that gate** (this host has no recorded
+  corpora). Instead, `clif-check report --check` (interpreter diff,
+  `PLIRON_VERIFY=full`) ran on the appbench-ext corpus (4,278 functions)
+  as x86-64, with and without the AVX flags.
+  - Defaults on: 3,830 ok, 447 inconclusive, 1 mismatch.
+  - Both knobs `=0`: 3,799 ok, 478 inconclusive, the same 1 mismatch
+    (`Butterfly32<f64>` SSE `perform_fft`, a pre-existing report; fft's
+    checksum matches LLVM's).
+  - No function goes from ok to mismatch; 31 go from inconclusive to ok.
+- **With no knobs set**, the flipped release build gives fft_f64
+  271,534,609 (-4.85%), petgraph -0.06%, and lz4/bigint/chacha within
+  0.01%, checksums equal.
+- aarch64 and wasm: unchanged by construction (the flag is false off
+  x86-64). The macOS `quick.py` (16 steps, unit tests included) passed
+  on the opt-in commit.

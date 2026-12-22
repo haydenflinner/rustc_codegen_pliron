@@ -1919,6 +1919,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // the 8 apps byte-identical, x64 corpus report unchanged.
     // `PLIRON_IVPTR_X64IDX=0` off.
     "PLIRON_IVPTR_X64IDX",
+    // 2026-12-22: `unroll` keeps a branch whose other side only traps
+    // (`PLIRON_UNROLL_GUARD`, x86-64 here, where it was measured; `=0`
+    // off): rustfft's `for chunk in 0..4` under `chunks_exact(15)` checks
+    // the chunk's length, which the trip walk does not know. appbench-ext
+    // fft_f64 -1.62% exact instructions; no other function a workload
+    // runs changes (hashbrown_100k +0.33% is placement: two app functions
+    // change, aho-corasick's `sort8_stable` and miniz's `flush_block`).
+    "PLIRON_UNROLL_GUARD_X64",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.
@@ -2060,6 +2068,12 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // geomean against LLVM 1.026 -> 1.012.
     // docs/history/2026-12-14-wave4-specref.md, "Wave 5".
     ("PLIRON_INLINE_LEAN_X64", "32"),
+    // 2026-12-22: `punroll` unrolls a counted loop of unknown length whose
+    // body works on float vectors (`PLIRON_PUNROLL_COUNTED_VEC`, read on
+    // x86-64 when that is unset; `=0` off, `=2` any vector: petgraph
+    // +2.68%). appbench-ext's scaling loop over `Complex<f64>`: fft_f64
+    // -3.23% exact instructions, the 8 apps byte-identical.
+    ("PLIRON_PUNROLL_COUNTED_VEC_X64", "1"),
     // 2026-12-14: Wave 9, `PLIRON_NN_KOFF=1` (`=0` off, `=2` a measured
     // probe): a null test of `b + k`, `b` the base `derived` records and
     // `k` a non-zero constant, folds whatever is known of `b` (the test of

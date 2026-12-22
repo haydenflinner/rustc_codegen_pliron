@@ -1325,6 +1325,21 @@ time, memory, code size, stack frames) in ~20 min and writes
   bigint -7.32%, fft -1.42%,
   hashbrown -0.26%, nothing worse. Tests `pliron-clif-opt/tests/ivptr.rs`
   (`x64_index_mode_*`).
+- `PLIRON_UNROLL_GUARD_X64` and `PLIRON_PUNROLL_COUNTED_VEC_X64` (default
+  on since 2026-12-22, x86-64 only, `=0` off; `PLIRON_UNROLL_GUARD=1` /
+  `PLIRON_PUNROLL_COUNTED_VEC=1|2` on any target). `UNROLL_GUARD`:
+  `unroll`'s trip walk keeps a branch it cannot decide when the other side
+  only traps (a bounds check against a length it does not know), with a
+  trapping block of its own per copy, and unrolls the rest (rustfft's
+  `for chunk in 0..4` under `chunks_exact(15)`: the iterator's `None`
+  join hides that the chunk is 15 long). `COUNTED_VEC`: `punroll` unrolls
+  a counted loop of unknown length whose body works on float vectors
+  (`=2` any vector: fixedbitset's short `loopvec` loops, petgraph
+  +2.68%). appbench-ext fft_f64 exact instructions: -1.62% / -3.23%,
+  -4.85% together (1.274x -> 1.212x LLVM); no other function a workload
+  runs changes (hashbrown/petgraph moves are placement). Tests
+  `pliron-clif-opt/tests/unroll_guard.rs`, `punroll_counted_vec.rs`;
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §7.
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s
