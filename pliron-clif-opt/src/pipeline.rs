@@ -1358,6 +1358,11 @@ pub fn run_pipeline(p: &mut Pipe) {
     // immediate (clifpeep `amode_off_fits`; `PLIRON_BIGOFF=0` disables).
     // Not for wasm, whose host ISA is bookkeeping only.
     clifpeep::set_bigoff(p.target.is_aarch64() && !pliron_cfg::env_is("PLIRON_BIGOFF", "0"));
+    // `PLIRON_WASM_DIV64=1` (opt-in): no one-instruction i64 mulhi (wasm32)
+    // keeps i64 divisions by constants that `divconst` cannot narrow.
+    cranelift_codegen::pliron_set_div64_keep(
+        !p.target.mulhi64() && pliron_cfg::env_is("PLIRON_WASM_DIV64", "1"),
+    );
     // `inst_region` and the scoped-noalias seed are derived from keyed
     // inputs and used only by steps — never keyed themselves, never read
     // post-pipeline — so they seed lazily inside `run_steps` after the

@@ -106,6 +106,24 @@ pub fn pliron_thread_vector_ret() -> bool {
     PLIRON_THREAD_VECTOR_RET.with(|c| c.get())
 }
 
+// PLIRON (`PLIRON_WASM_DIV64`): the function the pipeline runs on this
+// thread targets a machine with no one-instruction 64-bit multiply-high
+// (wasm32), so the egraph keeps an i64 division by a constant as the
+// division instead of the magic-number multiply (`opts/arithmetic.isle`).
+std::thread_local! {
+    static PLIRON_DIV64_KEEP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// PLIRON: set this thread's `PLIRON_WASM_DIV64` state, returning the old one.
+pub fn pliron_set_div64_keep(on: bool) -> bool {
+    PLIRON_DIV64_KEEP.with(|c| c.replace(on))
+}
+
+/// PLIRON: whether i64 divisions by constants stay divisions on this thread.
+pub fn pliron_div64_keep() -> bool {
+    PLIRON_DIV64_KEEP.with(|c| c.get())
+}
+
 /// PLIRON: whether the build targets x86-64 (`pliron_set_x64_target`).
 static PLIRON_X64_TARGET: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);

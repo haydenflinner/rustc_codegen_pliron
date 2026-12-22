@@ -5225,3 +5225,21 @@ Thread-local CFG/domtree/loop-analysis memo (2026-12-21, byte-identical;
   corpus vcode identical with the memo on and off. Test
   `pliron-clif-opt/tests/analysis_memo.rs` (memo against a fresh thread:
   hit, reordered `brif`, stale CFG, `recompute_block`).
+
+i64 division by a constant kept on wasm (2026-12-21; `lib.rs`
+`pliron_set_div64_keep`/`pliron_div64_keep`, `opts.rs`
+`pliron_div64_magic_ok`, `opts/pliron.isle`, `opts/arithmetic.isle`;
+knob `PLIRON_WASM_DIV64`, read by `pliron-clif-opt`):
+- A per-thread flag the CLIF pipeline sets per function: on when the
+  target has no one-instruction 64-bit multiply-high (`Target::mulhi64`
+  false: wasm32) and the knob is on. While it is on, the general
+  `udiv`/`sdiv`/`urem`/`srem` by an i64 constant rules of
+  `arithmetic.isle` do not fire (the power-of-two and 32-bit rules do).
+  `divconst` leaves the same divisions alone unless it can narrow them to
+  i32.
+- wasm has `i64.div_u`, and the magic multiply needs `umulhi.i64`, which
+  the wasm emitter builds from four 32-bit products (about 60 ops a
+  division). dragon's `format_exact` divides a bignum by 10^9 limb by
+  limb, 113 steps a call (`div_2pow10`): strwork on wasm +8.2% -> +2.3%
+  against LLVM (whose wasm backend keeps `i64.div_u` too), the other 15
+  kernels unchanged. Test `pliron-clif-opt/tests/wasm_div64.rs`.

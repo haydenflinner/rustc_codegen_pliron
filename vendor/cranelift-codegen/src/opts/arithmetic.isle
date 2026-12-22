@@ -116,6 +116,7 @@
       (apply_div_const_magic_u32 (Opcode.Udiv) x d))
 (rule (simplify_skeleton (udiv x (iconst_u $I64 (u64_extract_non_zero d))))
       (if-let false (u64_is_power_of_two d))
+      (if-let true (pliron_div64_magic_ok))
       (apply_div_const_magic_u64 (Opcode.Udiv) x d))
 
 ;; Narrow `udiv`s with constant divisors are performed in 32 bits so that they
@@ -131,6 +132,7 @@
       (apply_div_const_magic_s32 (Opcode.Sdiv) x d))
 (rule (simplify_skeleton (sdiv x (iconst_s $I64 (i64_extract_non_zero d))))
       (if-let false (i64_is_any_sign_power_of_two d))
+      (if-let true (pliron_div64_magic_ok))
       (apply_div_const_magic_s64 (Opcode.Sdiv) x d))
 
 ;; Same as above for narrow `sdiv`s.
@@ -171,6 +173,7 @@
       (apply_div_const_magic_u32 (Opcode.Urem) x d))
 (rule (simplify_skeleton (urem x (iconst_u $I64 (u64_extract_non_zero d))))
       (if-let false (u64_is_power_of_two d))
+      (if-let true (pliron_div64_magic_ok))
       (apply_div_const_magic_u64 (Opcode.Urem) x d))
 
 ;; General cases for `srem` with constant divisors
@@ -179,6 +182,7 @@
       (apply_div_const_magic_s32 (Opcode.Srem) x d))
 (rule (simplify_skeleton (srem x (iconst_s $I64 (i64_extract_non_zero d))))
       (if-let false (i64_is_any_sign_power_of_two d))
+      (if-let true (pliron_div64_magic_ok))
       (apply_div_const_magic_s64 (Opcode.Srem) x d))
 
 ;; x*2 == x+x

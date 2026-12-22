@@ -379,3 +379,9 @@
       (if-let true (pliron_value_known_nonzero x))
       (if-let true (pliron_niche_select_arm_ok sel y))
       (subsume (bor $I8 (ne cond_ty cond (all_zero cond_ty)) (ne cty y zero))))
+
+;; PLIRON (`PLIRON_WASM_DIV64`): the general i64 division-by-constant rules of
+;; `arithmetic.isle` apply unless this thread's function keeps the division
+;; (wasm32: `i64.div_u` is one instruction, the multiply-high ~20).
+(decl pure pliron_div64_magic_ok () bool)
+(extern constructor pliron_div64_magic_ok pliron_div64_magic_ok)

@@ -654,6 +654,15 @@ pub fn run(func: &mut Function, mulhi64_expensive: bool) -> usize {
         } else {
             None
         };
+        // `PLIRON_WASM_DIV64`: an i64 division that did not narrow stays a
+        // division on a target with no one-instruction i64 mulhi (wasm32:
+        // `i64.div_u` is one op, the expansion ~60, and the engine
+        // strength-reduces a constant divisor itself). LLVM's wasm backend
+        // does the same. `div_2pow10` in dragon's `format_exact` runs 113
+        // `div_rem_small(10^9)` steps a call.
+        if v.is_none() && ty == types::I64 && cranelift_codegen::pliron_div64_keep() {
+            continue;
+        }
         let Some(v) = v.or_else(|| expand(&mut pos, ty, x, d, op, lz)) else {
             continue;
         };
