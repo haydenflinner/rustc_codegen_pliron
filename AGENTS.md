@@ -1162,7 +1162,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   the counters per module (copies, merges, interference causes, moves,
   refusals). `vendor/waffle/PLIRON_PATCH.md`;
   `docs/history/2026-12-21-wasm-module-size.md`.
-- `PLIRON_WBACKBRIF=1` (vendored waffle, opt-in, 2026-12-21) — stackify
+- `PLIRON_WBACKBRIF` (vendored waffle, default on since 2026-12-21, `=0`
+  off) — stackify
   closes a loop with `<header moves>; br_if H` and falls through to the
   exit, as LLVM does, instead of `br_if exit; <moves>; br H`. The moves
   then also run on the way out, so the rewrite is taken only where the

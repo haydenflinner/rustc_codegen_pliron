@@ -322,7 +322,7 @@ emitted them as trap stubs, which no test called. Fixed the same day;
 off against on, interpreted) fails without the fix. The wasm test scripts
 now set `PLIRON_WASM_STUB_FATAL=1`.
 
-## `src/backend/stackify.rs` — loop back edges as one `br_if` (`PLIRON_WBACKBRIF=1`, opt-in, 2026-12-21)
+## `src/backend/stackify.rs` — loop back edges as one `br_if` (`PLIRON_WBACKBRIF`, default on since 2026-12-21, `=0` off)
 
 Stackify emits a loop latch `brif c, H(args), E(eargs)`, with `H` the
 loop's header, as an `if` whose arm transfers `H`'s parameters and

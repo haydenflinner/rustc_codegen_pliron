@@ -40,7 +40,7 @@ pub enum WasmBlock<'a> {
     /// PLIRON: conditional branch (`br_if`), used when rewriting
     /// `If` into the LLVM-style `block`+`br_if` shape.
     BrIf { cond: Value, target: WasmLabel },
-    /// PLIRON (`PLIRON_WBACKBRIF=1`): a loop latch's back edge as one
+    /// PLIRON (`PLIRON_WBACKBRIF`, default on): a loop latch's back edge as one
     /// conditional branch, LLVM's shape: `cond` (negated when the back
     /// edge is the false side), the header-parameter transfer, then
     /// `br_if target`. The transfer runs on the exit path too, so it is
@@ -817,7 +817,7 @@ fn value_locals(cx: &BackCx<'_, '_>, v: Value, out: &mut Bitset) {
     }
 }
 
-/// PLIRON (`PLIRON_WBACKBRIF=1`): a latch `brif c, H(args), E(eargs)`
+/// PLIRON (`PLIRON_WBACKBRIF`, default on, `=0` off): a latch `brif c, H(args), E(eargs)`
 /// with `H` a loop header the If's arm branches back to is emitted by
 /// stackify as
 /// ```text

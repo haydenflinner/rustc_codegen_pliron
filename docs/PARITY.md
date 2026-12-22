@@ -89,7 +89,12 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   `112,482 B` at the audit; `s10` code `1.126x`). **2026-12-21: `108,023 B`
   (`1.096x`; `107,379 B`, `1.089x`, with std paths remapped as `run.sh` does)** after `PLIRON_WASM_DIV64` (`-729 B`) and `PLIRON_WCOAL_VAL`
   (waffle value-level edge-copy coalescing, `-1,411 B`; `tests/wasm/real.sh`
-  module `-1.6%`). The gap's first decomposition is in
+  module `-1.6%`), then **`106,554 B` (`1.081x`, remapped) with
+  `PLIRON_WBACKBRIF`**: loops close with `<moves>; br_if` as LLVM's do
+  (`br` to a loop 303 -> 50, LLVM 46; real.sh `174,410 B`, `1.234x`). real.sh's
+  `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
+  count `+36%` (loop copies, a missed `i32.load` combine), the same
+  control-flow shapes, duplicate path strings. The gap's first decomposition is in
   `history/2026-12-21-wasm-module-size.md`. Code is `+8.5 KB` at `109,434 B`:
   locals `+7.6 KB`, structured control flow `+4.4 KB`, with LLVM's padded
   relocations `-3.4 KB` in our favour. Data `+1.6 KB` is the `-Zbuild-std` panic

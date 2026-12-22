@@ -249,10 +249,11 @@ impl<'a> WasmFuncBackend<'a> {
         log::debug!("CFG:\n{:?}\n", self.cfg);
         let trees = Trees::compute(&self.body, &self.cfg);
         log::debug!("Trees:\n{:?}\n", trees);
-        // PLIRON: `PLIRON_WBACKBRIF=1` (opt-in): stackify closes loops with
-        // one `br_if` where the back edge's moves are dead on the exit
-        // path, which needs localify's per-block live-in locals.
-        let backbrif = std::env::var_os("PLIRON_WBACKBRIF").is_some_and(|v| v == "1");
+        // PLIRON: `PLIRON_WBACKBRIF` (default on since 2026-12-21, `=0` off):
+        // stackify closes loops with one `br_if` where the back edge's moves
+        // are dead on the exit path, which needs localify's per-block
+        // live-in locals.
+        let backbrif = !std::env::var_os("PLIRON_WBACKBRIF").is_some_and(|v| v == "0");
         let mut locals = Localifier::compute_with_live_in(&self.body, &self.cfg, &trees, backbrif);
         let ctrl = StackifyContext::new(&self.body, &self.cfg)?
             .compute_with(if backbrif { Some((&locals, &trees)) } else { None });
