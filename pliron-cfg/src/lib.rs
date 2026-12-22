@@ -30,7 +30,8 @@ pub struct PassConfig {
 /// `PLIRON_EPIMERGE`, `PLIRON_BJALIAS`, `PLIRON_TBNZ_IREDUCE`,
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
-/// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`, and the vendored
+/// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -1955,6 +1956,25 @@ pub const DEFAULT_ON: &[&str] = &[
     // other eleven unchanged; aarch64 clcg weighted -0.05% (not flipped
     // there: no held-out run). `PLIRON_INDUCT2_SHARED_X64=0` off.
     "PLIRON_INDUCT2_SHARED_X64",
+    // 2026-12-22 (`docs/history/2026-12-22-x64-appbench-ext-attrib.md`
+    // §12): the egraph takes functions with a live `i128` (vendored
+    // `PLIRON_EGSAFE_I128`, default on with these), and three passes read
+    // the forms it leaves. `POSTINC_NEZ`: `postinc_ne` reads the entry
+    // guard `n != 0` as `0 <u n` (num-bigint `montgomery`).
+    // `LOOPVERSION_UB`: `loopversion`'s trip bound reads `select (a <u b),
+    // a, b` and `band x, K` (num-bigint-dig `montgomery` versioned again).
+    // `RETEST_SEL`: `retest` folds a `select` the dominating `eq`/`ult`
+    // chain decides (petgraph's `BinaryHeap` sift-down). All five on,
+    // against the defaults before: x86-64 exact instructions bigint_modpow
+    // -3.13%, petgraph_alloc -2.24%, lz4 -0.25%, regex -0.15%, the other
+    // nine unchanged (hashbrown within its foldhash noise); aarch64
+    // held-out exact non-nop blind-sig -0.92%, rust-compression +0.016%
+    // (accepted: `BrotliCompareAndPushToQueue` spills one more value),
+    // html +0.004%, the other five within 0.002%; wasm bench module -128 B,
+    // executed ops unchanged or better on the kernels. Each `=0` off.
+    "PLIRON_POSTINC_NEZ",
+    "PLIRON_LOOPVERSION_UB",
+    "PLIRON_RETEST_SEL",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.

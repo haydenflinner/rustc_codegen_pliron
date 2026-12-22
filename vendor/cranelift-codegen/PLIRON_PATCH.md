@@ -5340,7 +5340,10 @@ Function entry alignment only where a loop pad needs it (2026-12-22; knob
   start off 16).
 
 `egraph_safe` lets a scalar `i128` through (2026-12-22; knob
-`PLIRON_EGSAFE_I128=1`, opt-in, a probe; `context.rs`):
+`PLIRON_EGSAFE_I128`, default on since 2026-12-22 together with
+`PLIRON_MULHI_ONEUSE` and the pipeline's `POSTINC_NEZ`, `LOOPVERSION_UB`,
+`RETEST_SEL`, `=0` off; `context.rs`; measurements in
+`docs/history/2026-12-22-x64-appbench-ext-attrib.md` §12):
 - The blanket skip (2026-10-14, after a panic in the stage2 build whose
   rule was never named) is conservatism, not a limit of the rules: the
   ISLE prelude's `ty_mask`/`ty_smin`/`ty_smax` panic above 64 bits, and
@@ -5401,7 +5404,8 @@ hashbrown_100k +0.042% (accepted), `.text` -10.3 KB. Four genus crates -5,208 B
 `docs/history/2026-12-22-siz-ra-moves.md`.
 
 The open-coded `mulhi` rules take a single-use wide product only
-(2026-12-22; knob `PLIRON_MULHI_ONEUSE=1`, opt-in; `opts/arithmetic.isle`,
+(2026-12-22; knob `PLIRON_MULHI_ONEUSE`, default on since 2026-12-22,
+`=0` off; `opts/arithmetic.isle`,
 `pliron_mulhi_ok` in `opts.rs`):
 - Upstream rewrites `ushr (imul (uextend x) (uextend y)), half` to
   `uextend (umulhi x y)` (and the `sshr`/`smulhi` form) whatever else reads

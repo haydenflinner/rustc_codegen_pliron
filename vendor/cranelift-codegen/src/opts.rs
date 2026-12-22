@@ -412,7 +412,8 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         !crate::pliron_div32_keep()
     }
 
-    /// PLIRON (`PLIRON_MULHI_ONEUSE=1`, opt-in): the open-coded `mulhi`
+    /// PLIRON (`PLIRON_MULHI_ONEUSE`, default on since 2026-12-22, `=0`
+    /// off): the open-coded `mulhi`
     /// rules (arithmetic.isle) rewrite `(uext x * uext y) >> half` as
     /// `uextend (umulhi x y)` only when the wide product `w` has no other
     /// use. Extraction does not count sharing: where the low half of the same
@@ -420,7 +421,7 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     /// second multiply next to the wide one, which stays live.
     fn pliron_mulhi_ok(&mut self, w: Value) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_MULHI_ONEUSE").as_deref() == Ok("1")) {
+        if !*ON.get_or_init(|| std::env::var("PLIRON_MULHI_ONEUSE").as_deref() != Ok("0")) {
             return true;
         }
         pliron_eclass_single_use(&self.ctx.func.dfg, self.ctx.orig_use_count, w)

@@ -1421,7 +1421,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   std unchanged, clcg weighted -0.05%. Tests `tests/indvars_shared.rs`,
   `tests/indvars_shared_x64.rs`;
   `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §9, §10.
-- `PLIRON_EGSAFE_I128=1` (opt-in probe, vendored Cranelift) — the egraph
+- `PLIRON_EGSAFE_I128` (vendored Cranelift, default on since 2026-12-22
+  with `POSTINC_NEZ`, `LOOPVERSION_UB`, `RETEST_SEL`, `MULHI_ONEUSE`
+  below, `=0` off) — the egraph
   (pipeline and compile path) also takes functions with a live scalar
   `i128`; `PLIRON_EGSAFE_LIVE` still skips wider values and vectors over
   64 lanes. The skip was conservatism: no rule mis-handles `i128` (41,140
@@ -1433,19 +1435,24 @@ time, memory, code size, stack frames) in ~20 min and writes
   hashbrown -2.24%, lz4 -0.40%, regex -0.15%, petgraph +0.35%, `.text`
   -8.6 / -6.1 KB; aarch64 std weighted +0.29% (core's `Big64x20::mul_digits`
   gets a two-header outer loop: one extra end test a digit, weighted 8x by
-  the static depth model), so not a default. `PLIRON_LFTR_KEEP`
+  the static depth model). The flip, with the four readers below (§12):
+  x86-64 bigint -3.13%, petgraph -2.24%, lz4 -0.25%, regex -0.15%;
+  aarch64 held-out blind-sig -0.92%, compression +0.016% (accepted), the
+  rest within 0.004%; clcg weighted -7.66%. `PLIRON_LFTR_KEEP`
   (vendored egraph, default on for an x86-64 build since 2026-12-22, `=0`
   off, `=1` on any target): the `a + k == b + k` cancels leave a loop test
   on a stepped register against a hoisted `n + k` (`postinc_ne`'s, which
   every egraph undid: `lea; cmp; mov` on the back edge); hashbrown -0.65%
   alone. `PLIRON_POSTINC_NEZ=1` (opt-in): `postinc_ne` also reads an entry
-  guard `n != 0` as `0 <u n` (the egraph's form of it). Tests
+  guard `n != 0` as `0 <u n` (the egraph's form of it); default on since
+  2026-12-22, `=0` off. Tests
   `carbon_x64_parity::{egsafe_i128_keeps_the_low_limb_on_the_wide_multiply,
   egsafe_i128_narrows_a_single_use_truncated_product,
   lftr_keep_leaves_the_loop_test_on_the_stepped_register}`; §9 of the same
   history file.
-- `PLIRON_MULHI_ONEUSE=1` (vendored egraph), `PLIRON_LOOPVERSION_UB=1`,
-  `PLIRON_RETEST_SEL=1` (opt-in, 2026-12-22) — the three places where an
+- `PLIRON_MULHI_ONEUSE` (vendored egraph), `PLIRON_LOOPVERSION_UB`,
+  `PLIRON_RETEST_SEL` (default on since 2026-12-22 with `EGSAFE_I128`,
+  each `=0` off) — the three places where an
   egraph ahead of a pass (`EGSAFE_I128`) left a form the pass did not read.
   `MULHI_ONEUSE`: the open-coded `umulhi`/`smulhi` rules take only a wide
   `imul` nothing else reads (a shared `u64 x u64 -> u128` product kept

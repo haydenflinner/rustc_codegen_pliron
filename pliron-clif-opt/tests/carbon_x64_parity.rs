@@ -2650,11 +2650,12 @@ fn egraph_safe_counts_only_values_in_the_layout() {
     // layout no longer keeps the whole function away from the egraph (every
     // function that inlined foldhash's folded multiply: hashbrown's probe
     // loops went without GVN). A wide value still in the layout, or a wide
-    // block parameter, keeps it away as before.
-    let Some(off) = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "0")]) else {
+    // block parameter, keeps it away as before. The `i128` cases need
+    // `PLIRON_EGSAFE_I128=0` since that is default on (2026-12-22).
+    let Some(off) = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "0"), ("PLIRON_EGSAFE_I128", "0")]) else {
         return;
     };
-    let on = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "1")]).unwrap();
+    let on = run_child_test("egraph_safe_live_child", &[("PLIRON_EGSAFE_LIVE", "1"), ("PLIRON_EGSAFE_I128", "0")]).unwrap();
     assert_eq!((child_count(&off, "DEADWIDE_SAFE="), child_count(&off, "DEADWIDE_SUMS=")), (0, 2), "{off}");
     assert_eq!((child_count(&on, "DEADWIDE_SAFE="), child_count(&on, "DEADWIDE_SUMS=")), (1, 1), "{on}");
     assert_eq!((child_count(&on, "LIVEWIDE_SAFE="), child_count(&on, "PARAMWIDE_SAFE=")), (0, 0), "{on}");
@@ -2732,10 +2733,12 @@ fn step_sink_moves_a_loop_step_below_its_folded_reads() {
     // store that fold `i * 8` into their address needs a second register
     // (`lea 1(%r), %r2`) and a copy on the back edge; sunk to the latch
     // compare it steps the index's own register (12 -> 11 instructions).
-    let Some(off) = run_child_test("step_sink_child", &[("PLIRON_STEPSINK", "0")]) else {
+    // The shape is the one the egraph skips: `PLIRON_EGSAFE_I128=0` since
+    // that is default on (2026-12-22).
+    let Some(off) = run_child_test("step_sink_child", &[("PLIRON_STEPSINK", "0"), ("PLIRON_EGSAFE_I128", "0")]) else {
         return;
     };
-    let on = run_child_test("step_sink_child", &[("PLIRON_STEPSINK", "1")]).unwrap();
+    let on = run_child_test("step_sink_child", &[("PLIRON_STEPSINK", "1"), ("PLIRON_EGSAFE_I128", "0")]).unwrap();
     assert_eq!(child_count(&off, "LOOPLEA2="), 1, "the shape no longer shows the early step:\n{off}");
     assert_eq!(child_count(&on, "LOOPLEA2="), 0, "{on}");
     assert_eq!(child_count(&on, "LOOPINSTS=") + 1, child_count(&off, "LOOPINSTS="), "{off}\n{on}");

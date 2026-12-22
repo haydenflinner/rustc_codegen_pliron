@@ -1160,10 +1160,26 @@ clcg 33,630 / 3,381, both identical to base; no mismatch, no panic.
 
 wasm32: bench module 101,422 -> 101,294 B, real.sh 163,459 -> 163,598 B
 (+139: `f64::from_str` +92 ops, grisu `format_shortest_opt` +9). Exact
-executed ops (`wasm-interp --trace`, `all`): k_strwork -0.055% (it was
-+0.054% with `EGSAFE_I128` alone, the `__multi3` multiply), k_sieve
--0.002%, real.sh records +0.010% (+406 ops), the other kernels and
+executed ops (`wasm-interp --trace`, `allr`): k_strwork -0.139% (+0.054%
+with `EGSAFE_I128` alone, the `__multi3` multiply; -0.055% with `all`),
+k_sieve -0.001%, real.sh records +0.010% (+406 ops), the other kernels and
 programs identical. All results equal.
+
+### 12.2a The flip's gate: a `vmax` shift on an `i128`
+
+The x86-64 `gate --full` of the flip found four fuzz regression seeds
+(1276, 2542, 30177, 5042) that ICE in a debug build at `clifpeep.rs`
+`vmax_d`. Its `ushr` arm shifted the type's `u64` ceiling by the amount,
+and its `ishl` arm tested `a < 1 << (w - s)`. For an `i128` the ceiling
+is the "unknown" `u64::MAX`, and a shift of 64 or more overflows. The
+release result was also not a bound: `x >>u 1` of an `i128` can be 2^127.
+Once the egraph ran in such functions, a shift of an `i128` reached it.
+The arms now leave a type wider than 64 bits unbounded (test
+`tests/vmax_wide.rs`). aarch64 compiles the same seeds to different code,
+and the local gate passed them. Two x86-64-only tests
+(`egraph_safe_counts_only_values_in_the_layout`,
+`step_sink_moves_a_loop_step_below_its_folded_reads`) model a function the
+egraph skips because of its `i128`. They now pin `PLIRON_EGSAFE_I128=0`.
 
 ### 12.3 `DDUP_ALLLATCH`: dropped for this round
 
