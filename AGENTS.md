@@ -1689,6 +1689,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   Exact counts: protobuf -0.45%, html -0.43%, regex -0.23%, json -0.22%,
   pulldown -0.19%, blind-sig -0.09%, compression -0.08%, none worse.
   `rastat.py static` splits weighted moves by kind (`mov:edge`, ...).
+- `PLIRON_RA2_MOVEHINT` (vendored regalloc2, default `2` since 2026-12-22,
+  `=0` off; `=1` only without a spillset hint) — a bundle about to be
+  allocated tries first the register a program move hands its value to or
+  takes it from (the other side's register, else its fixed-register
+  constraint): a multi-use call argument copied into a fresh vreg
+  (`arg_detach`) no longer leaves `mov x0, x1` ahead of the call.
+  regex-automata argument shuffles 1,378 -> 1,020 (LLVM 274); ctime 14
+  inputs -10.5 KB; held-out exact pulldown -0.57%, compression -0.32%,
+  blind-sig -0.22%, protobuf -0.12%, none worse. `PLIRON_RA_EXPLAIN` prints
+  each copy `POTTS_COPY` leaves and why (`potts copy vN: refuse rK`)
+  (`docs/history/2026-12-22-memcpy-frontier.md`, item 2).
 - `PLIRON_RA2_POTTS_STACK=1` (opt-in, 2026-12-15) — `POTTS` also tries a
   value's own spill slot as a label for use-free block pieces. A split
   piece cut behind a loop held its register through the loop blocks in

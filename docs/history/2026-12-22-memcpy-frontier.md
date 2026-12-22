@@ -129,3 +129,115 @@ It needs:
 - `PLIRON_MEMFAST_DROP=<mask>` (measurement probe): at sites outside
   cycles, the compact tiers in the mask call libc (1 `[1,3]`, 2 `[4,7]`,
   4 `[8,15]`, 8 `[16,32]`).
+
+# Item 2: call-argument shuffles (`PLIRON_RA2_MOVEHINT`)
+
+The native genus note counted, on regex-automata, 1,424 copies from one
+argument register into another ahead of a call, against LLVM's 274
+(`2026-12-22-native-siz-attack.md`). The question was whether the ABI's
+assignment forces them or how we place the values does.
+
+## They are an artifact
+
+For each argument shuffle, the census looks at what defined the source
+register in the same block (scratchpad `shuf.py`/`shuf2.py`;
+`llvm-objdump` of the ctime objects):
+
+| source of `mov xA, xB` (A, B in x0-x7) | ours | LLVM |
+|---|---:|---:|
+| live into the block (parameter, earlier result) | 642 | 265 |
+| constant or GOT load in the block | 395 | 1 |
+| computed in the block | 221 | 6 |
+| copy in the block | 125 | 2 |
+| **total** | **1,383** | **274** |
+
+LLVM almost never computes a value into the wrong argument register. We
+do it 741 times. Two things combine:
+
+- **The copy.** Cranelift copies a call argument with other uses into a
+  fresh vreg before the call (`arg_detach`, vendored `machinst/lower.rs`).
+  Only that copy carries the fixed-register use. Without the copy the
+  value would require the register over its whole range and split around
+  every clobber (serde_json's escape scan).
+- **No hint for the copy.** regalloc2 sees the copy as an ordinary
+  instruction. The source took the first free register in scan order.
+  LLVM's greedy allocator takes the physical register of the `COPY` as a
+  hint.
+
+`PLIRON_RA2_POTTS_COPY` makes copies identities after allocation, but it
+leaves these. `PLIRON_RA_EXPLAIN` now names the refusal (`potts copy vN:
+refuse rK`). Of 1,320 x0-x7 copy pairs:
+
+- 601: the source has more than one live range;
+- 291: the source is live into the block;
+- 223: relabelling would break another copy of the range;
+- 123: the target register is busy.
+
+`PLIRON_ARGPARAM=2` (no detach copy for any block's parameters) takes 210
+shuffles away but grows every genus crate (regex-automata +2.0 KB, stack
++936 B): the fixed requirement reaches back into hot loops (`find_fwd`).
+
+## The fix: a move hint at allocation time
+
+`move_hint` (vendored regalloc2, `ion/hints.rs`): a bundle about to be
+allocated tries first the register that a program move hands its value to
+(or takes it from). That is the other side's register if it has one,
+else the other side's single fixed-register constraint (the call
+argument). A hint is taken only when the whole bundle fits, so nothing
+else changes.
+
+- `=1` uses it only when the bundle has no spillset hint;
+- `=2` also uses it in place of the spillset hint.
+
+| | `=1` | `=2` |
+|---|---:|---:|
+| `__text`, four genus crates | -4,880 B | -4,748 B |
+| `__text`, 14 ctime inputs | | -10,464 B (every native input smaller, wasm unchanged) |
+| pulldown-cmark | -0.554% | **-0.573%** |
+| rust-compression | +0.016% | **-0.322%** |
+| blind-sig | -0.182% | **-0.220%** |
+| rust-protobuf | -0.121% | **-0.120%** |
+| rust-html-rewriter | -0.063% | **-0.045%** |
+| blake3 | -0.003% | **-0.032%** |
+| regex | -0.019% | **-0.020%** |
+| rust-json | -0.004% | **-0.002%** |
+| kernels (instructions/op) | fib -3.6% | fib -3.7%, the rest within noise |
+
+The program rows are held-out exact counts, non-`nop`.
+
+**Default `2` since 2026-12-22** (`=0` off).
+- The gate passed (163/163), and so did crates tier 2 (34/34, 0 pliron-only).
+  The `repro_serde_json` shape test pins
+  `=0`: its spill/remat shape no longer arises.
+- rafuzz: 100k seeds at `=1` and at `=2`, no failure.
+- Measured on aarch64 only; the hint is target-neutral.
+
+regex-automata after the flip:
+
+| argument copies ahead of calls | default before | `MOVEHINT=2` | LLVM |
+|---|---:|---:|---:|
+| from x0-x7 (shuffles) | 1,378 | 1,020 | 274 |
+| from x8-x18 (dies at the call) | 518 | 381 | 705 |
+| from fp/lr (x30 as a temporary) | 332 | 146 | 0 |
+| from x19-x28 (lives across the call) | 4,132 | 4,072 | 3,633 |
+| **total** | **6,360 (25.4 KB)** | **5,619 (22.5 KB)** | **4,612 (18.4 KB)** |
+
+## What is left
+
+- **Live-in shuffles (548).** The value reaches the block in a register
+  and its bundle spans several blocks. The hint must fit the whole
+  bundle, and the argument register is clobbered by the calls the bundle
+  crosses. LLVM has 265 of these, some inherent (a parameter passed on
+  in another position).
+  - The next step is to split such a bundle at the last call before the
+    copy, then hint the tail.
+  - That is the same job as `POTTS_COPY`'s multi-range case: 601 of its
+    refusals.
+- **The same constant in two arguments (168).** For example `(n, 8, 8)`
+  as `mov x2, #8; mov x1, x2`.
+  - Equal bytes to LLVM's two `mov #8`; not waste on aarch64.
+  - Waste only where the constant takes more than one instruction to
+    build.
+- **Values that live across the call (4,072 vs 3,633).** These are
+  inherent copies out of callee-saved registers. The excess follows our
+  larger live-across sets (inlining and pass copies), not the shuffle.

@@ -86,7 +86,7 @@ KNOBS = [
     ("PLIRON_RA2_FIXDETACH", "4", ["0", "1", "2", "3", "5", "6"], "ra2", "4"),
     ("PLIRON_RA2_FIXDETACH_MAX", "8", ["1", "100"], "ra2", "8"),
     ("PLIRON_RA2_LOOPTRIM", "0", ["1", "2"], "ra2", "0"),
-    ("PLIRON_RA2_MOVEHINT", "0", ["1", "2"], "ra2,clif", "1"),
+    ("PLIRON_RA2_MOVEHINT", "2", ["0", "1"], "ra2,clif", "2"),
     # Cranelift (vendor/cranelift-codegen/src/machinst, isa/aarch64).
     ("PLIRON_RA2_REMATW", "7", ["0", "1", "2", "3", "4", "5", "6"], "clif", "7"),
     ("PLIRON_RA2_REMATW_MAXUSES", "4", ["2", "8", "16"], "clif", "4"),

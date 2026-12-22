@@ -1117,7 +1117,7 @@ Kept default-off (20r interleaved A/B neutral within noise; see
 - `src/ion/regionsplit.rs` (`try_region_split`, `Flow::max_flow_bounded`): reuse one `Flow` across candidate registers via `reset`, prune candidates whose `forced` lower bound cannot beat `best.min(total_s * ratio)` before building the graph, abort Dinic early once `!(flow as f32 / 4.0 + forced < limit)`, and reuse `free` as `in_r`.
 - `src/ion/regionsplit.rs` (`Flow`, `try_region_split`): pack arc `(to, next, cap)` into a single 16-byte `#[repr(C)] struct Arc`, fill `head`/`level`/`it` in place on `reset` when length matches, hoist `node_cap`/`edge_caps` outside the candidate loop, and drop the redundant post-`max_flow_bounded` `bfs(s)` call (strictly `ops`- and byte-identical).
 
-## `PLIRON_RA2_MOVEHINT=1|2` (2026-12-22): program-move hints
+## `PLIRON_RA2_MOVEHINT` (default `2` since 2026-12-22, `=0` off, `=1`): program-move hints
 
 `src/ion/hints.rs` (`move_hint`, `fixed_reg_of`), `src/ion/process.rs`
 (`process_bundle` takes the hint), `src/lib.rs` (`movehint_mode`). A bundle
