@@ -2127,6 +2127,16 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // regex_search 1.001x -> 0.986x (the placement regression that kept
     // it opt-in is gone), syn 0.969x -> 0.961x, nothing worse.
     ("PLIRON_FASTPATH_X64", "1"),
+    // 2026-12-22 (`docs/history/2026-12-22-memcpy-frontier.md`, "B5"):
+    // copy sites outside loops whose inline size tiers survived the
+    // pipeline call the CGU's leaf helper (aarch64 with FASTCC; a CGU needs
+    // `PLIRON_MEMFAST_LEAF_MIN` (2) checked sites). 12 native ctime inputs
+    // -3,532 B; held-out exact non-nop html +0.012% (the helper's floor,
+    // about two instructions a call at lol_html's attribute copies: logged
+    // as accepted), json +0.001%, blind-sig -0.054%, the rest within
+    // 0.002%. Crates tier 2 34/34 at `=2`. `=2` also takes sites in loops
+    // (-5,084 B, regex +0.010%); `=0` off.
+    ("PLIRON_MEMFAST_LEAF", "1"),
     ("PLIRON_INLINE_LEANCOST_FP", "4"),
     // 2026-12-06: warm-leaf numeric constructors in wasm loops may use
     // the hot inline bonus while distinct-caller fan-in stays within 2x.

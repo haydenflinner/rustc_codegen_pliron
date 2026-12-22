@@ -1181,8 +1181,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   sites outside cycles (1 `[1,3]`, 2 `[4,7]`, 4 `[8,15]`, 8 `[16,32]`):
   each costs 0.1-0.8% on json/protobuf/pulldown/html
   (`docs/history/2026-12-22-memcpy-frontier.md`).
-- `PLIRON_MEMFAST_LEAF=1|2` (opt-in, aarch64 with FASTCC, 2026-12-22;
-  B5) — after the pipeline, a copy whose inline size tiers survived
+- `PLIRON_MEMFAST_LEAF` (default `1` since 2026-12-22, `=0` off, `=2`
+  also in loops; aarch64 with FASTCC; B5) — after the pipeline, a copy whose inline size tiers survived
   becomes a call to a per-CGU frameless leaf helper
   (`__pliron_copy_leaf`, `n <= 2k`; libc above). `pliron_clif_opt::
   copyleaf` interprets the tiers for every size and rewrites only what

@@ -217,7 +217,9 @@ Held-out exact counts, non-`nop`:
 one or two load/store pairs inline, which is less than the call's
 argument setup.
 
-**Status.** It landed opt-in (`8bafec70`). Gate passed at the default and
+**Status.** It landed opt-in (`8bafec70`), then became the default at
+`=1` (sites outside loops; html +0.012% is logged here as accepted).
+Crates tier 2 at `=2`: 34/34, 0 pliron-only. Gate passed at the default and
 with `=2`. Tests: `copyleaf::tests` (six shapes; a wrong tier, an
 out-of-range read, or a differing tail is refused), and the stanza
 `copyleaf` (every length through five sites, overlapping moves both ways;
@@ -281,8 +283,8 @@ All checksums are equal.
 
 - `PLIRON_MEMFAST_BARE` (default on, not on x86-64, `=0` off;
   `PLIRON_MEMFAST_BARE_X64=1` on there).
-- `PLIRON_MEMFAST_LEAF=1|2` (opt-in, aarch64 with FASTCC; `=2` takes
-  sites in loops too), `PLIRON_MEMFAST_LEAF_MIN=<sites>` (2): the
+- `PLIRON_MEMFAST_LEAF` (default `1`, `=0` off; aarch64 with FASTCC;
+  `=2` takes sites in loops too), `PLIRON_MEMFAST_LEAF_MIN=<sites>` (2): the
   checked leaf-helper rewrite; `PLIRON_TRACE=pliron::copyleaf=debug`
   names each refusal, `pliron::memfast=debug` each rewrite.
 - `PLIRON_MEMFAST_DROP=<mask>` (measurement probe): at sites outside
