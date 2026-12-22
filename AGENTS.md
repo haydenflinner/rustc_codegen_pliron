@@ -1150,7 +1150,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   the rest within ±0.02%; wasm geomean 0.902 -> 0.897 (strwork +1%:
   `mul_pow2`'s zero fill became `memory.fill`). Tests
   `loopvec_revswap.rs`, `loadpre_loopguard.rs`;
-  `docs/history/2026-12-21-sortw-reverse-vec.md`. Also there:
+  `docs/history/2026-12-21-sortw-reverse-vec.md`.
+  `PLIRON_COUNT_SWAP_ONEEXIT` (default on since 2026-12-21, `=0` off)
+  limits the swap to loops with no other live exit: the swap also let
+  loopvec convert early-exit slice-equality loops over two-field structs
+  (regex-syntax +2.3% bytes, `docs/history/2026-12-21-memstride.md`).
+  Also there:
   `bench/wasm/run.mjs`'s even-count median averages the middle two, and
   `WASM_PER=1` prints each perturbed copy (parse_only is bimodal on the
   4-byte pad).

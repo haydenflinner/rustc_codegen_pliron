@@ -77,6 +77,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // exact counts: html -0.022%, blind-sig -0.16% (its RNG noise), the
     // other six within 0.001%. Off switch: `PLIRON_MEMFAST_STRIDE=0`.
     "PLIRON_MEMFAST_STRIDE",
+    // 2026-12-21 (`docs/history/2026-12-21-memstride.md`): `COUNT_SWAP`
+    // also let loopvec convert the early-exit equality loops of
+    // `[ClassUnicodeRange]` (two fields, an exit each; ~270 instructions a
+    // loop, LLVM keeps them scalar): regex-syntax +2.3% bytes. The swap now
+    // applies only to loops with no other live exit. regex-syntax 256,958
+    // -> 250,494 bytes (SIZ 1.142x -> 1.140x); native kernel object
+    // byte-identical (sortw keeps its reverse); held-out exact counts:
+    // html -0.009%, regex -0.0003%, the rest unchanged code. Off switch:
+    // `PLIRON_COUNT_SWAP_ONEEXIT=0`.
+    "PLIRON_COUNT_SWAP_ONEEXIT",
     // 2026-12-21 (`docs/history/2026-12-21-chars-alpha-attrib.md`): native
     // `chars_alpha` ran 0.89x LLVM's instructions at 1.10x its cycles: the
     // loop is bound by conditional-branch throughput (an M3 retires two a
