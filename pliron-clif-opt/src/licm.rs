@@ -114,8 +114,8 @@ fn peel_on() -> bool {
     }
     // Read once: `deref_fact` asks per (writer, loc) pair, and
     // `pass_enabled` was 3.7% of licm on regex-automata's PikeVM bodies.
-    static PEEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PEEL.get_or_init(|| pliron_cfg::pass_enabled("PLIRON_LICM_PEEL"))
+    static PEEL: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_LICM_PEEL"));
+    *PEEL
 }
 
 /// `[off, off + ty.bytes())` lies inside an object of `bytes` bytes.

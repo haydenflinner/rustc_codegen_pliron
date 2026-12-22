@@ -757,8 +757,7 @@ fn only_muls_left(func: &Function) -> bool {
 }
 
 fn varshift_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_WIDE128_VARSHIFT", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_WIDE128_VARSHIFT", "1"));
     *ON
 }
 

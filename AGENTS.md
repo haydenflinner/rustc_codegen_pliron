@@ -853,7 +853,15 @@ time, memory, code size, stack frames) in ~20 min and writes
   profile/target env, and `rustc -vV` (no `git HEAD`), so unrelated
   commits keep hits. Size-bounded by `PLIRON_STEPCACHE_MB` (default 2048,
   `0` uncapped): soft-cap LRU by file mtime, hits refresh;
-  `harness/stepcache_probe.py` exercises it.
+  `harness/stepcache_probe.py` exercises it. An entry is valid for the
+  `PLIRON_*` reads made while it was computed, so a knob a pass memoizes
+  goes in a `pliron_cfg::EnvMemo` (not a `LazyLock`/`OnceLock`, which
+  records only in the first window of a process) and a knob vendored
+  Cranelift reads inside a step goes in `stepcache::VENDOR_KNOBS`; both
+  are linted (`pliron-clif-opt/tests/stepcache_knobs.rs`). Until
+  2026-12-21 they were not: `=0` A/B builds could replay entries made
+  with the knob on (`PUNROLL_COUNTED_WASM=0` and `WASM_DIV64=0` gave the
+  default module).
 - `PLIRON_ANMEMO` (vendored Cranelift, default on, `=0` off) — a
   per-thread memo of the last CFG, dominator tree and loop analysis,
   reused when a step's function has exactly the same edge list

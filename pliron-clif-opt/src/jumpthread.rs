@@ -140,10 +140,8 @@ pub fn eval(
     rg: &dyn Fn(Value) -> Option<(u64, u64)>,
     inst: Inst,
 ) -> Option<u64> {
-    static ARITH: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::pass_enabled("PLIRON_EVAL_ARITH"));
-    static FCMP: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_FCMPFOLD", "1"));
+    static ARITH: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| crate::pass_enabled("PLIRON_EVAL_ARITH"));
+    static FCMP: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_FCMPFOLD", "1"));
     let res = func.dfg.first_result(inst);
     let w = bits(func, res)?;
     let r = match func.dfg.insts[inst] {
@@ -1105,7 +1103,7 @@ pub fn with_nn_koff_for_test<T>(mode: u8, f: impl FnOnce() -> T) -> T {
 
 fn nn_koff_mode() -> u8 {
     TEST_NN_KOFF.with(|c| c.get()).unwrap_or_else(|| {
-        static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| match crate::env_get("PLIRON_NN_KOFF") {
+        static M: pliron_cfg::EnvMemo<u8> = pliron_cfg::EnvMemo::new(|| match crate::env_get("PLIRON_NN_KOFF") {
             Some("1") => 1,
             Some("2") => 2,
             _ => 0,
@@ -4744,8 +4742,8 @@ pub(crate) fn edge_facts(func: &Function, cfg: &ControlFlowGraph) -> FxHashMap<B
 
 /// `PLIRON_SELFACT=1` (opt-in; docs/loop-unswitch-pressure.md section 1).
 fn selfact_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pliron_cfg::env_is("PLIRON_SELFACT", "1"))
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SELFACT", "1"));
+    *ON
 }
 
 /// The fact a `brif arg` edge gives about the condition of a select with

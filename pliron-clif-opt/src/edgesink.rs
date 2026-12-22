@@ -80,7 +80,7 @@ fn sinkable_def(func: &Function, b: Block, v: Value) -> Option<Inst> {
 }
 
 fn quiet_loads_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::pass_enabled("PLIRON_EDGESINK_LOADS"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_EDGESINK_LOADS"));
     *ON
 }
 
@@ -416,7 +416,7 @@ fn analyses(func: &Function) -> (ControlFlowGraph, DominatorTree, LoopAnalysis) 
 }
 
 fn exit_sink_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::pass_enabled("PLIRON_EXITSINK"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_EXITSINK"));
     *ON
 }
 

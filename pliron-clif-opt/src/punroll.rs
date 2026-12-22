@@ -1357,7 +1357,7 @@ fn cap_unroll(k: i64, trip: Option<u64>) -> Option<i64> {
 /// retired instructions, 4 against 2: rust-protobuf -0.2%, regex -0.5%,
 /// pulldown-cmark 0, rust-html-rewriter +0.2%, rust-json +0.2%.
 fn min_trip_unroll() -> u64 {
-    static V: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    static V: pliron_cfg::EnvMemo<u64> = pliron_cfg::EnvMemo::new(|| {
         crate::env_get("PLIRON_PUNROLL_MINTRIP").and_then(|s| s.parse().ok()).unwrap_or(4)
     });
     *V
@@ -1370,7 +1370,7 @@ fn min_trip_unroll() -> u64 {
 /// for 0.1–0.5% on the other programs. The copy count is still capped
 /// at the measured trips plus one.
 fn min_trip_peel() -> u64 {
-    static V: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    static V: pliron_cfg::EnvMemo<u64> = pliron_cfg::EnvMemo::new(|| {
         crate::env_get("PLIRON_PEEL_MINTRIP").and_then(|s| s.parse().ok()).unwrap_or(0)
     });
     *V
@@ -1443,7 +1443,7 @@ pub fn run(
     // otherwise stop at 4 copies and leave a residual loop the 8-digit
     // word still runs. Live env read so a unit test can flip it.
     let peel_digit = wasm
-        && std::env::var_os("PLIRON_PEEL_DIGIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        && pliron_cfg::env_live_is("PLIRON_PEEL_DIGIT", "1");
     // Wasm `from_str`: ifconv2 can leave several digit-loop clones; peeling
     // each yields ~45 always-reachable `imul 10`s. Peel at most one
     // mul-loop per function when `PLIRON_PEEL_MULONCE=1`.
@@ -1635,7 +1635,7 @@ pub fn run(
 /// carried ~400 instructions of copies that never ran,
 /// `docs/history/2026-11-09-hqzopfli-insn-bloat.md`).
 fn growth_budget(func: &Function) -> Option<usize> {
-    static CFG: std::sync::LazyLock<Option<(usize, usize)>> = std::sync::LazyLock::new(|| {
+    static CFG: pliron_cfg::EnvMemo<Option<(usize, usize)>> = pliron_cfg::EnvMemo::new(|| {
         let pct = pliron_cfg::env_get("PLIRON_PUNROLL_GROWTH")?.parse::<usize>().ok().filter(|&p| p > 0)?;
         let min = pliron_cfg::env_get("PLIRON_PUNROLL_GROWTH_MIN").and_then(|s| s.parse().ok()).unwrap_or(256);
         Some((pct, min))
@@ -1647,7 +1647,7 @@ fn growth_budget(func: &Function) -> Option<usize> {
 
 /// `PLIRON_PUNROLL_SEARCH=1`: unroll search loops too (see `warm_exit`).
 fn search_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_SEARCH", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_SEARCH", "1"));
     *ON
 }
 
@@ -1656,7 +1656,7 @@ fn search_on() -> bool {
 /// `PLIRON_PUNROLL_COUNTED_WASM_FNMAX=N`: the `COUNTED_WASM` rule only in
 /// functions of at most N instructions (see `run_loop`).
 fn counted_wasm_fnmax() -> Option<usize> {
-    static M: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+    static M: pliron_cfg::EnvMemo<Option<usize>> = pliron_cfg::EnvMemo::new(|| {
         pliron_cfg::env_get("PLIRON_PUNROLL_COUNTED_WASM_FNMAX").and_then(|s| s.parse().ok()).filter(|&m| m > 0)
     });
     *M
@@ -1665,7 +1665,7 @@ fn counted_wasm_fnmax() -> Option<usize> {
 /// `PLIRON_PUNROLL_COUNTED_WASM_FNMIN=N`: the `COUNTED_WASM` rule not in
 /// functions of fewer than N instructions (see `run_loop`).
 fn counted_wasm_fnmin() -> Option<usize> {
-    static M: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+    static M: pliron_cfg::EnvMemo<Option<usize>> = pliron_cfg::EnvMemo::new(|| {
         pliron_cfg::env_get("PLIRON_PUNROLL_COUNTED_WASM_FNMIN").and_then(|s| s.parse().ok()).filter(|&m| m > 0)
     });
     *M
@@ -1674,15 +1674,14 @@ fn counted_wasm_fnmin() -> Option<usize> {
 /// `PLIRON_PUNROLL_COUNTED_WASM_NOSTORE=1`: the `COUNTED_WASM` rule only
 /// for loops without stores (see `run_loop`).
 fn nostore_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_COUNTED_WASM_NOSTORE", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_COUNTED_WASM_NOSTORE", "1"));
     *ON
 }
 
 /// `PLIRON_PUNROLL_PEELFIRST=1`: a loop the `COUNTED_WASM` rule would
 /// unroll is peeled first (see `run_loop`).
 fn peelfirst_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_PEELFIRST", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_PEELFIRST", "1"));
     *ON
 }
 
@@ -1693,7 +1692,7 @@ fn peelfirst_on() -> bool {
 /// pushes are ~16 chain instructions, but peeling all eight recovers
 /// LLVM's compare-cascade shape.
 fn exactfull_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PEEL_EXACTFULL", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PEEL_EXACTFULL", "1"));
     *ON
 }
 
@@ -1768,21 +1767,21 @@ thread_local! {
 /// `PLIRON_PUNROLL_DWLATCH=1`: a do-while's counting latch test is not
 /// kept per copy (see `run_loop`).
 fn dw_latch_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_DWLATCH", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_DWLATCH", "1"));
     *ON
 }
 
 /// `PLIRON_PUNROLL_COUNTED_WASM=K`: the unroll width for counted loops of
 /// unknown length on wasm (0 or 1: they stay rolled). See `run_loop`.
 fn counted_wasm_k() -> i64 {
-    static K: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+    static K: pliron_cfg::EnvMemo<i64> = pliron_cfg::EnvMemo::new(|| {
         pliron_cfg::env_get("PLIRON_PUNROLL_COUNTED_WASM").and_then(|s| s.parse().ok()).unwrap_or(0)
     });
     *K
 }
 
 fn counted_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_COUNTED", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_COUNTED", "1"));
     *ON
 }
 
@@ -1793,7 +1792,7 @@ fn counted_on() -> bool {
 /// cost (`vec![elem; n]`/`extend_with` fills: ~7 insts/element rolled,
 /// LLVM compiles them ~3), and nothing else in the body can degrade.
 fn fill_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_FILL", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_PUNROLL_FILL", "1"));
     *ON
 }
 
@@ -3433,8 +3432,8 @@ fn run_loop(
 /// `PLIRON_PUNROLL_VEC=1` lifts the `loop_uses_vectors` bail — see the
 /// call site comment.
 fn vec_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("PLIRON_PUNROLL_VEC").is_some_and(|v| v != "0"));
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_get("PLIRON_PUNROLL_VEC").is_some_and(|v| v != "0"));
     *ON
 }
 
@@ -4541,7 +4540,7 @@ fn run_peel(
     // pure code size. LLVM rolls `from_str`'s checked (`len >= 9`)
     // digit loop for the same reason. Live env read so a unit test can
     // flip it.
-    if std::env::var_os("PLIRON_PEEL_GT").as_deref() == Some(std::ffi::OsStr::new("1"))
+    if pliron_cfg::env_live_is("PLIRON_PEEL_GT", "1")
         && trip_min > k as u64
     {
         bail!("min trip above peel width");

@@ -320,8 +320,7 @@ fn edge_value(
     // instead of recomputing `base + iv*mul` inside the loop (which also lets
     // a second `indvars` round duplicate `np` into a shadow param — petgraph
     // `dijkstra`'s `v4029`/`v4069`).
-    static SELF_EDGE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_INDUCT_SELF_EDGE", "0"));
+    static SELF_EDGE: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_INDUCT_SELF_EDGE", "0"));
     if *SELF_EDGE
         && func.dfg.resolve_aliases(arg) == iv
         && func
@@ -1878,8 +1877,7 @@ fn rev_index_ptrs(
     h: Block,
     debug: bool,
 ) -> usize {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::pass_enabled("PLIRON_REVIND"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_REVIND"));
     if !*ON {
         return 0;
     }

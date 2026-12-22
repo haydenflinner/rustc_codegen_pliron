@@ -1032,8 +1032,7 @@ fn fold_known(func: &mut Function, cfg: &ControlFlowGraph, cx: &Cx, cmps: &[Inst
 /// Run over every loop: params dropped plus compares folded.
 pub fn run(func: &mut Function, an: &mut Analysis, am: Amode) -> usize {
     // The step's gate, read here too so direct callers (tests) honor it.
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_IVMERGE", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_IVMERGE", "1"));
     if !*ON {
         return 0;
     }

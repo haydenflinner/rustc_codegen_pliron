@@ -88,8 +88,7 @@ pub fn has_assume_edge(func: &Function) -> bool {
 /// `PLIRON_SWITCH_KEEPDEAD=1`: `br_table`s keep an `unreachable` default
 /// (only their entries are redirected), so a table that reaches Cranelift
 /// drops its bounds clamp; brchain treats such a default as a don't-care.
-pub static KEEP_DEFAULT: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_SWITCH_KEEPDEAD", "1"));
+pub static KEEP_DEFAULT: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SWITCH_KEEPDEAD", "1"));
 
 /// `PLIRON_UNREACH_PHICMP=1` (opt-in): before `unreach` drops assume edges,
 /// fold uniform-constant block params (clearing dead arms behind them) and

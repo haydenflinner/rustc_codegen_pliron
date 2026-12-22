@@ -264,8 +264,7 @@ fn test_of(func: &Function, b: Block) -> Option<(Inst, IntCC, Value, u64, u64)> 
     Some((ci, cond, v, k, 0))
 }
 
-static OFF_IADD: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_SWITCH_CHAIN", "1"));
+static OFF_IADD: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SWITCH_CHAIN", "1"));
 
 /// `b` may join the fold region: every inst is `iconst`/`icmp`/`brif`/`jump`
 /// (and, with `PLIRON_SWITCH_CHAIN`, the `iadd` of an offset test);
@@ -318,8 +317,7 @@ pub(crate) fn canon(func: &Function, cfg: &ControlFlowGraph, v: Value) -> Value 
 }
 
 fn canon_args() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_BITTAB_CANON", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_BITTAB_CANON", "1"));
     *ON
 }
 

@@ -290,8 +290,7 @@ fn apply(func: &mut Function, dt: &DominatorTree, p: Plan, uses_at: &FxHashMap<V
 }
 
 pub fn run(func: &mut Function) -> usize {
-    static EVAL: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_MERGETHREAD_EVAL", "1"));
+    static EVAL: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_MERGETHREAD_EVAL", "1"));
     run_with(func, *EVAL)
 }
 

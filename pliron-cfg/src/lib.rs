@@ -2458,10 +2458,64 @@ pub fn reads_open() -> bool {
     ARMED.with(|a| a.get() != 0)
 }
 
+/// A process-wide memo of a value computed from `PLIRON_*` reads, for
+/// `static`s: `static ON: pliron_cfg::EnvMemo<bool> =
+/// pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_X", "1"));`
+/// then `*ON`. A plain `LazyLock` records its reads only in the window
+/// open when it first runs, so a step cache entry made later in the
+/// process did not name the knob and a build with it changed hit the
+/// entry (`PLIRON_PUNROLL_COUNTED_WASM=0` gave a byte-identical module,
+/// 2026-12-21). While a window is open on this thread, `deref` runs the
+/// initializer again for its reads alone: the environment is fixed for
+/// the process, so it yields the value the memo holds.
+/// It does that once per window (`window_id`), so a memo read per
+/// instruction stays as cheap as the `LazyLock` it replaces.
+pub struct EnvMemo<T> {
+    lazy: std::sync::LazyLock<T, fn() -> T>,
+    init: fn() -> T,
+    /// The last window the reads went into.
+    seen: AtomicU64,
+}
+
+impl<T> EnvMemo<T> {
+    pub const fn new(init: fn() -> T) -> Self {
+        Self { lazy: std::sync::LazyLock::new(init), init, seen: AtomicU64::new(0) }
+    }
+}
+
+impl<T> std::ops::Deref for EnvMemo<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        if reads_open() {
+            let w = window_id();
+            if self.seen.load(Ordering::Relaxed) != w {
+                // A read lands in every open frame, so the frames around
+                // `w` have it too.
+                let _ = (self.init)();
+                self.seen.store(w, Ordering::Relaxed);
+            }
+        }
+        &self.lazy
+    }
+}
+
+/// The innermost read window open on this thread: unique in the process,
+/// 0 when none is open.
+pub fn window_id() -> u64 {
+    WIN_IDS.with(|w| w.borrow().last().copied().unwrap_or(0))
+}
+
+static NEXT_WIN: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static WIN_IDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Open a read-recording frame. Always succeeds — frames nest, and each
 /// frame sees only the reads that happen inside it.
 pub fn reads_begin() -> bool {
     ARMED.with(|a| a.set(a.get() + 1));
+    WIN_IDS.with(|w| w.borrow_mut().push(NEXT_WIN.fetch_add(1, Ordering::Relaxed)));
     READS.with(|r| {
         r.borrow_mut().push(Default::default());
         true
@@ -2488,6 +2542,7 @@ pub fn reads_take() -> std::collections::BTreeMap<String, Option<String>> {
     let m = READS.with(|r| r.borrow_mut().pop());
     if m.is_some() {
         ARMED.with(|a| a.set(a.get() - 1));
+        WIN_IDS.with(|w| w.borrow_mut().pop());
     }
     m.unwrap_or_default().into_iter().collect()
 }
@@ -2538,6 +2593,23 @@ fn record(k: &str, v: Option<&str>) {
             }
         }
     });
+}
+
+/// Record `k = v` in the open read windows for a value that is not an
+/// environment variable of its own (the step cache's fingerprint of the
+/// knobs vendored Cranelift reads). Whoever checks the recorded reads
+/// must know `k`.
+pub fn record_value(k: &str, v: Option<&str>) {
+    record(k, v);
+}
+
+/// `var == v` in the live environment, not the process snapshot
+/// `config()` holds, recorded in the open read windows: for a knob a test
+/// sets and clears with `std::env::set_var` between runs.
+pub fn env_live_is(var: &str, v: &str) -> bool {
+    let cur = std::env::var(var).ok();
+    record(var, cur.as_deref());
+    cur.as_deref() == Some(v)
 }
 
 /// PLIRON_MCPROF: top recorded keys (debug only).

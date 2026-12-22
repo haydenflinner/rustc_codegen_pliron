@@ -74,8 +74,7 @@ struct Field {
 
 /// `PLIRON_SLOTPROM_CONTAINER=0`: keep fields read by narrower loads in
 /// memory (the pre-container behaviour).
-static CONTAINER: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_SLOTPROM_CONTAINER", "0"));
+static CONTAINER: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_SLOTPROM_CONTAINER", "0"));
 
 /// One memory access against a slot's bytes.
 #[derive(Clone, Copy)]

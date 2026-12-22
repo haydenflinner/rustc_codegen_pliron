@@ -166,8 +166,8 @@ fn cheap_scalar(func: &Function, d: Inst, x64: bool) -> bool {
 
 pub fn run(func: &mut Function, la: &LoopAnalysis, x64: bool) -> usize {
     let addr_remat = x64 || {
-        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ALL.get_or_init(|| std::env::var("PLIRON_SPLINK_ADDR").as_deref() == Ok("1"))
+        static ALL: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SPLINK_ADDR", "1"));
+        *ALL
     };
     if func.layout.blocks().count() > MAX_BLOCKS {
         return 0;

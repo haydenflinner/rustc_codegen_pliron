@@ -383,8 +383,8 @@ enum Op {
 /// cost. The unwind-exit guard is unconditional otherwise; the old
 /// `PLIRON_DSE_UNWIND=0` bypass is gone deliberately.
 fn no_unwind_env() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_DSE_UNWIND"))
+    static V: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::unsafe_enabled("PLIRON_UNSAFE_DSE_UNWIND"));
+    *V
 }
 
 /// If `i` loads `w` bytes from `stack_addr(s, sa_off) + (idx << sh)` where

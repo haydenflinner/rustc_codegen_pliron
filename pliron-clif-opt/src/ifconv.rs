@@ -842,8 +842,7 @@ pub fn run(
         _ => tables,
     };
     // Default: do not speculate `imul` (see `arm_speculates_mul`).
-    static SPECMUL: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_IFCONV_SPECMUL", "1"));
+    static SPECMUL: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_IFCONV_SPECMUL", "1"));
     let specmul = *SPECMUL;
     EDGE_NS.set(0);
     EDGE_PROF.set(

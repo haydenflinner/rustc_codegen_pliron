@@ -1116,11 +1116,16 @@ fn store<T: Serialize>(path: &PathBuf, variants: &[T]) {
     evict_scan();
 }
 
+/// What a recorded read's key holds in this process.
+fn cur_read(k: &str) -> Option<&'static str> {
+    if k == VENDOR_FP_KEY { vendor_fp() } else { config().get(k) }
+}
+
 // r[impl par.cache.read-set]
 fn reads_ok(reads: &[(String, Option<String>)]) -> bool {
     reads
         .iter()
-        .all(|(k, v)| config().get(k.as_str()) == v.as_deref())
+        .all(|(k, v)| cur_read(k) == v.as_deref())
 }
 
 /// Apply a cached func+derived to the pipe, mirroring `clctx.clear`'s
@@ -1218,12 +1223,12 @@ fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
             } else if let Some((k, want, got)) = v0
                 .reads
                 .iter()
-                .find(|(k, v)| config().get(k.as_str()) != v.as_deref())
+                .find(|(k, v)| cur_read(k) != v.as_deref())
                 .map(|(k, v)| {
                     (
                         k.clone(),
                         v.clone().unwrap_or_else(|| "<unset>".into()),
-                        config().get(k.as_str()).unwrap_or("<unset>").to_string(),
+                        cur_read(k).unwrap_or("<unset>").to_string(),
                     )
                 })
             {
@@ -1628,6 +1633,109 @@ pub fn lookup(p: &mut Pipe, s: &Step, an: &mut Analysis) -> Option<usize> {
     Some(k)
 }
 
+/// `PLIRON_*` knobs vendored Cranelift reads with `std::env` (or its own
+/// memos) inside our pipeline steps: the egraph rules (`opts.rs`), the
+/// elaborator (`egraph/`) and the `Context` passes steps call
+/// (`context.rs`). Those reads never reach `pliron_cfg`, so a cache window
+/// records the knobs here; a few of them affect only the compile path, and
+/// recording those only makes a key finer. `tests/stepcache_knobs.rs`
+/// checks the list against the vendored sources.
+pub const VENDOR_KNOBS: &[&str] = &[
+    "PLIRON_ADD_REASSOC_DOM",
+    "PLIRON_AFFINE_SELECT",
+    "PLIRON_AMODESPLIT",
+    "PLIRON_AMODESPLIT_MAX",
+    "PLIRON_BUMPHOIST",
+    "PLIRON_BUMPHOIST_FOLD",
+    "PLIRON_BUMPHOIST_HOIST",
+    "PLIRON_BUMPHOIST_INLOOP",
+    "PLIRON_BUMPHOIST_LOOPONLY",
+    "PLIRON_BUMPHOIST_REMAT",
+    "PLIRON_COMPILE_EGRAPH",
+    "PLIRON_CONSTSINK_OLD",
+    "PLIRON_CONSTSINK_V",
+    "PLIRON_CONST_JOIN_THREAD",
+    "PLIRON_CSCLONE",
+    "PLIRON_CSEDGE",
+    "PLIRON_CSMOVE",
+    "PLIRON_DEDUP_ADJ_ALU",
+    "PLIRON_DUPPARAM",
+    "PLIRON_EDGECONST",
+    "PLIRON_EGRAPH_RULES",
+    "PLIRON_EGSAFE_LIVE",
+    "PLIRON_ELABHOT",
+    "PLIRON_ELABKEEP",
+    "PLIRON_ELABKEEP_C2",
+    "PLIRON_ELABKEEP_LD",
+    "PLIRON_ELABKEEP_SYM",
+    "PLIRON_ELABKEEP_SYMLIM",
+    "PLIRON_ELABKEEP_SYMU",
+    "PLIRON_ELABKEEP_WIDE",
+    "PLIRON_ELABLOOPS",
+    "PLIRON_ELABPOP",
+    "PLIRON_EXITCONST",
+    "PLIRON_FCMPFOLD",
+    "PLIRON_FMUL1",
+    "PLIRON_GUARD_HOIST",
+    "PLIRON_JOIN_PROJ",
+    "PLIRON_JOIN_PROJ_SUBMASK",
+    "PLIRON_JOIN_SHIFT_UNPACK",
+    "PLIRON_LASTUSE",
+    "PLIRON_LATCH_EQ_SHIFT",
+    "PLIRON_LOADREMAT",
+    "PLIRON_LOADREMAT_DIST",
+    "PLIRON_LOWBITS",
+    "PLIRON_LUCALLX",
+    "PLIRON_LUCARRY",
+    "PLIRON_MASKZX",
+    "PLIRON_MERGE_JMP_BLOCKS",
+    "PLIRON_MINCMP",
+    "PLIRON_NARROW_BAND_CSE",
+    "PLIRON_NULLSEL",
+    "PLIRON_POSTOPT",
+    "PLIRON_PRECOMPILE",
+    "PLIRON_REMATCALL",
+    "PLIRON_REMATLOOP",
+    "PLIRON_REMATSINK",
+    "PLIRON_REMAT_CARRIED",
+    "PLIRON_REMAT_SADDR",
+    "PLIRON_SELECT_ZERO_EQ",
+    "PLIRON_SHRINKWRAP",
+    "PLIRON_SHRINKWRAP_COLD",
+    "PLIRON_SHRINKWRAP_FNS",
+    "PLIRON_SHRINKWRAP_LEAF",
+    "PLIRON_SHRINKWRAP_MAXLIVEIN",
+    "PLIRON_SLOT_BYTEFWD",
+    "PLIRON_SLOT_BYTEFWD_POST",
+    "PLIRON_SW_SRET",
+    "PLIRON_X64_ADDRPARAM",
+    "PLIRON_X64_CONST_EDGE",
+    "PLIRON_X64_EXIT_CONST",
+    "PLIRON_X64_MULHILO",
+    "PLIRON_XREDUCE",
+];
+
+/// The recorded read that stands for all of `VENDOR_KNOBS`: one entry
+/// per window instead of seventy.
+const VENDOR_FP_KEY: &str = "PLIRON_VENDOR_KNOBS#";
+
+/// `VENDOR_KNOBS` that are set, as `K=V;..` (`None`: none is set).
+fn vendor_fp() -> Option<&'static str> {
+    static FP: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        let s: String = VENDOR_KNOBS
+            .iter()
+            .filter_map(|k| config().get(k).map(|v| format!("{k}={v};")))
+            .collect();
+        (!s.is_empty()).then_some(s)
+    });
+    FP.as_deref()
+}
+
+/// Record `VENDOR_KNOBS` in the open read windows.
+pub fn record_vendor_knobs() {
+    pliron_cfg::record_value(VENDOR_FP_KEY, vendor_fp());
+}
+
 /// Run the step for real, recording its env reads and appending the
 /// variant to the in-memory step file (written back by `flush`).
 pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
@@ -1639,6 +1747,7 @@ pub fn compute(p: &mut Pipe, s: &Step, an: &mut Analysis) -> usize {
     let before = p.stats.clone();
     let cmark = p.carry_log.len();
     let armed = reads_begin();
+    record_vendor_knobs();
     let k = (s.run)(p, an);
     let reads = reads_take();
     if !armed {

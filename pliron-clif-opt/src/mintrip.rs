@@ -100,7 +100,7 @@ fn clin(func: &Function, cfg: &ControlFlowGraph, v: Value, depth: u32) -> Lin {
 }
 
 fn canon_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_MINTRIP_CANON", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_MINTRIP_CANON", "1"));
     *ON
 }
 

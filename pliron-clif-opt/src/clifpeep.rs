@@ -89,8 +89,7 @@ fn hit(r: usize) {
 /// (`trace:<rule> <inst> <= [defs]` under `pliron::stats`), so the shapes
 /// a migrated rule still leaves for the late sweep can be classified.
 fn hit_trace(r: usize, func: &Function, inst: Inst) {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_RULE_TRACE", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_RULE_TRACE", "1"));
     if *ON && pliron_cfg::tracing_on() {
         let args: Vec<String> = func
             .dfg
@@ -851,8 +850,7 @@ fn widen(pos: &mut FuncCursor, inst: Inst, arg: Value) -> bool {
 }
 
 fn widen_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::pass_enabled("PLIRON_WIDEN"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| crate::pass_enabled("PLIRON_WIDEN"));
     *ON
 }
 
@@ -3522,8 +3520,7 @@ fn sel_eqchain(func: &mut Function, inst: Inst, args: [Value; 3]) -> bool {
 /// compare as a value, and `selchain` turns `uextend(b) + K` into
 /// `select b, K+1, K` (aarch64 `cinc`). Read once.
 fn seleq_ext_on() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_SELEQ_EXT", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SELEQ_EXT", "1"));
     *ON
 }
 
@@ -12579,15 +12576,14 @@ fn cse_key(func: &Function, i: Inst) -> Option<CseKey> {
     }
 }
 
-static CSE_SYM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+static CSE_SYM: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| {
     pliron_cfg::env_is("PLIRON_CSE_SYM", "1") || pliron_cfg::env_is("PLIRON_CSE_SYM", "2")
 });
 /// `PLIRON_CSE_SYM=2`: one `symbol_value` per global within a block only
 /// (`lcse`), not across a dominator scope (`dgvn`): one copy that lives
 /// through a large function spills and reloads where separate copies are
 /// rematerialized (pulldown's `parse_block`, +14k loads with `=1`).
-static CSE_SYM_BLOCK: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_CSE_SYM", "2"));
+static CSE_SYM_BLOCK: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_CSE_SYM", "2"));
 
 /// Per-block CSE with the shared keying: later insts in a block alias
 /// the earliest equivalent def, which dominates them.

@@ -1264,7 +1264,7 @@ pub struct Lin {
     pub k: i64,
 }
 
-static LINDIS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LINDIS", "1"));
+static LINDIS: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LINDIS", "1"));
 
 /// [`Lin`] of address `v`: `iadd(base, s)` where `s` is `ishl(t, c)`,
 /// `imul(t, c)` (constant `c`) or, with scale 1, `t` itself, and `t`
@@ -3843,14 +3843,12 @@ pub(crate) fn may_write_iso(
 
 /// `PLIRON_LOADFWD_NARROW=0` disables forwarding a narrower or extending
 /// load from a wider stored value.
-static NARROW: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_LOADFWD_NARROW", "0"));
+static NARROW: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_LOADFWD_NARROW", "0"));
 
 /// `PLIRON_LOADFWD_SRCCOPY` (opt-in): a load covered by `store (load s)`
 /// re-reads `s` directly instead of the copied destination — memcpy→load
 /// forwarding through a stack round-trip.
-static SRCCOPY: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_SRCCOPY", "1"));
+static SRCCOPY: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_SRCCOPY", "1"));
 
 /// `PLIRON_LOADFWD_NARROWFIRST=1` (opt-in): try narrow extraction before
 /// the copy-source re-read in the plain-load arm. Narrow-first is strictly
@@ -3864,8 +3862,7 @@ static SRCCOPY: std::sync::LazyLock<bool> =
 /// self-copy session exposed (neonpair `addp16`; fixed in the pre scan —
 /// non-call memory writers are not calls) — narrow-first only widened
 /// that bug's exposure, it was never the cause. Kept as an opt-in.
-static NARROWFIRST: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_NARROWFIRST", "1"));
+static NARROWFIRST: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADFWD_NARROWFIRST", "1"));
 
 /// `PLIRON_LOADPRE_CARRY=1`: loop-carried PRE. At a merge, a missing pred
 /// that the merge dominates and that preserves the location all the way
@@ -3878,8 +3875,7 @@ static NARROWFIRST: std::sync::LazyLock<bool> =
 /// element because the only loads sat in one arm of the loop body, so no
 /// pred of the arm's merge had them, while the loop header had them on
 /// the arm's back edge and lost them only after the `follow_epsilons` call.
-static LOADPRE_CARRY: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_LOADPRE_CARRY", "1"));
+static LOADPRE_CARRY: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOADPRE_CARRY", "1"));
 
 /// Every block on a path from `top` to `from` (both inclusive) preserves
 /// `loc`, and every path into `from` passes `top` (so `top` dominates it).
@@ -4041,16 +4037,15 @@ fn carry_app(kind: &str, b: Block, loc: Loc) -> bool {
     n <= limit
 }
 
-static CARRY_ONLY: std::sync::LazyLock<Option<String>> =
-    std::sync::LazyLock::new(|| std::env::var("PLIRON_LOADPRE_CARRY_ONLY").ok());
+static CARRY_ONLY: pliron_cfg::EnvMemo<Option<String>> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_get("PLIRON_LOADPRE_CARRY_ONLY").map(str::to_string));
 
-static CARRY_LIMIT: std::sync::LazyLock<Option<u64>> =
-    std::sync::LazyLock::new(|| std::env::var("PLIRON_LOADPRE_CARRY_LIMIT").ok().and_then(|v| v.parse().ok()));
+static CARRY_LIMIT: pliron_cfg::EnvMemo<Option<u64>> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_get("PLIRON_LOADPRE_CARRY_LIMIT").and_then(|v| v.parse().ok()));
 
 static LOADPRE_DEBUG: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("PLIRON_LOADPRE_DEBUG").is_some());
-static LOADPRE_UP: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_LOADPRE_UP", "0"));
+static LOADPRE_UP: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_LOADPRE_UP", "0"));
 
 /// Bound on compensating loads `edge_pre` inserts per function.
 const MAX_INSERTS: usize = 64;

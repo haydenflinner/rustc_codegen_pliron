@@ -416,8 +416,7 @@ impl Pipe<'_> {
     }
 }
 
-static CLIF_STEPS: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_CLIF_STEPS", "1"));
+static CLIF_STEPS: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_CLIF_STEPS", "1"));
 
 #[derive(Clone, Copy)]
 // r[impl clif.step.gate]
@@ -1679,8 +1678,7 @@ fn gate_sel(p: &Pipe) -> Vec<&'static Step> {
 /// those the ones whose block did too (unresolvable for slotmerge). Diff
 /// consecutive lines of one function to see which steps drop markers.
 fn lt_probe(p: &Pipe, step: &str) {
-    static ON: std::sync::LazyLock<Option<&'static str>> =
-        std::sync::LazyLock::new(|| crate::env_get("PLIRON_LT_PROBE"));
+    static ON: pliron_cfg::EnvMemo<Option<&'static str>> = pliron_cfg::EnvMemo::new(|| crate::env_get("PLIRON_LT_PROBE"));
     let Some(sel) = *ON else { return };
     if sel != "1" && !p.fname.contains(sel) {
         return;
@@ -1825,6 +1823,7 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
         // the first function of a process. Record it explicitly so a
         // pipe variant made under one budget can never hit under another.
         let _ = config().get("PLIRON_OPT_BISECT");
+        crate::stepcache::record_vendor_knobs();
     }
     let draws0 = bisect_count();
     let sel = selected(p, false);
@@ -2083,7 +2082,7 @@ fn giant_steps_env() -> Vec<String> {
 /// (33,000 functions, one step). `PLIRON_STEP_FNS_LOG=<file>` appends
 /// `<hash> <name>` for every function the step was allowed in.
 fn step_fn_allowed(step: &str, fname: &str) -> bool {
-    static SEL: std::sync::LazyLock<Option<(String, u32, u64)>> = std::sync::LazyLock::new(|| {
+    static SEL: pliron_cfg::EnvMemo<Option<(String, u32, u64)>> = pliron_cfg::EnvMemo::new(|| {
         let v = crate::env_get("PLIRON_STEP_FNS")?;
         let (step, range) = v.split_once('=')?;
         let (lo, hi) = range.split_once("..")?;
@@ -2831,7 +2830,7 @@ fn s_unroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
     // loops allowed (`bunroll::run_late`) for the constant-bound loops whose
     // body branches on data, and `unroll` again for the inner loops the
     // copies' constant IVs decide.
-    static LB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    static LB: pliron_cfg::EnvMemo<usize> = pliron_cfg::EnvMemo::new(|| {
         pliron_cfg::env_get("PLIRON_UNROLL2_BUNROLL").and_then(|v| v.parse().ok()).unwrap_or(0)
     });
     if *LB > 0 {
@@ -3468,8 +3467,7 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
 /// `2/16` `syn` CGUs differ because `looprot`/`brifsel`/`ivalign`/etc. expose
 /// non-`punroll` hoists). `PLIRON_LICM3_GATE=0` disables the skip.
 fn s_licm3(p: &mut Pipe, an: &mut Analysis) -> usize {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_LICM3_GATE", "0"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_LICM3_GATE", "0"));
     if *ON && an.licm2_idle.take() == Some(an.change_ver) {
         return 0;
     }
@@ -3818,7 +3816,7 @@ fn wasm_small_fn(p: &Pipe, an: &mut Analysis) -> bool {
 }
 
 fn wasm_small_size(p: &Pipe) -> bool {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    static N: pliron_cfg::EnvMemo<usize> = pliron_cfg::EnvMemo::new(|| {
         pliron_cfg::env_get("PLIRON_WASM_SMALLFN").and_then(|v| v.parse().ok()).unwrap_or(0)
     });
     if *N == 0 || !p.target.is_wasm() {
@@ -5288,8 +5286,7 @@ pub(crate) fn carry_one(p: &mut Pipe, d: Value, w: Value) {
 /// Default since 11-03 (held-out 0.994 [0.990, 0.998] of base, regex
 /// 0.973, json 0.983, nothing worse); `PLIRON_REKEY=0` disables.
 fn rekey_after(p: &mut Pipe, merged: impl IntoIterator<Item = Value>) {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| !pliron_cfg::env_is("PLIRON_REKEY", "0"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| !pliron_cfg::env_is("PLIRON_REKEY", "0"));
     if !*ON {
         return;
     }
@@ -5911,8 +5908,7 @@ fn s_armhoist(p: &mut Pipe, an: &mut Analysis) -> usize {
 fn s_vrp2(p: &mut Pipe, an: &mut Analysis) -> usize {
     // Wasm only, a measurement boundary (native was not timed);
     // `PLIRON_VRP2_NATIVE=1` (opt-in) runs it on native too.
-    static NATIVE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| crate::env_is("PLIRON_VRP2_NATIVE", "1"));
+    static NATIVE: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| crate::env_is("PLIRON_VRP2_NATIVE", "1"));
     if !p.target.is_wasm() && !*NATIVE {
         return 0;
     }

@@ -502,8 +502,7 @@ fn find(up: &mut SecondaryMap<Value, Value>, v: Value) -> Value {
 }
 
 fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pliron_cfg::env_is("PLIRON_DEMANDED", "1"));
+    static ON: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_DEMANDED", "1"));
     *ON
 }
 
