@@ -1,5 +1,5 @@
 //! PLIRON: rebase uses of a loop parameter onto its stepped value
-//! (`PLIRON_WIVREBASE=1`, opt-in).
+//! (`PLIRON_WIVREBASE`, default on since 2026-12-22, `=0` off).
 //!
 //! A loop parameter `p` whose back edge passes `a = p + K` (`K` a
 //! constant) is still read after `a` exists when the loop body uses `p`

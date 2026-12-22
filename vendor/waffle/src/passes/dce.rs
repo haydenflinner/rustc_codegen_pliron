@@ -1,5 +1,5 @@
 //! PLIRON: dead code elimination of pure instructions
-//! (`PLIRON_WDCE=1`, opt-in).
+//! (`PLIRON_WDCE`, default on since 2026-12-22, `=0` off).
 //!
 //! Waffle has no DCE, and the backend gives every instruction in a
 //! block a place in the output: an unused pure value is computed and

@@ -1220,6 +1220,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   noise. Tests `pliron-clif-opt/tests/wasm_div32.rs`, `pliron-wasm`
   `ifarm_*`, `vendor/waffle/tests/tree_effect.rs`. `br` before `end` is
   not waste (none target the fallthrough; the excess is join layout).
+- `PLIRON_WDCE` and `PLIRON_WIVREBASE` (vendored waffle, default on since
+  2026-12-22, `=0` off; `docs/history/2026-12-22-wasm-edge-copies.md`).
+  `WDCE` (`waffle::passes::dce`): waffle had no dead code elimination and
+  emits every instruction, so an unused pure value (a `p + k` that `waddr`
+  folded into a load offset) was computed into a local nobody read.
+  `WIVREBASE` (`passes::ivrebase`): reads of a loop parameter below its
+  step (`p + C`, `p == C`, all of them) use the stepped value, so the back
+  edge's copy coalesces. Bench 102,102 -> 101,422 B (1.029x), real.sh
+  165,162 -> 163,459 B (1.157x), times within noise. Tests
+  `vendor/waffle/tests/wcoal_edge.rs` `dce_random_cfgs`,
+  `iv_rebase_random_cfgs`. The remaining edge copies are real overlaps
+  (the coalescer's 2,010 refusals are all `direct`); `set; set` chains
+  are parallel copies, the same size as sequential ones.
 - `PLIRON_LDMERGE_MASK` (default on since 2026-12-21, `=0` off) — `ldmerge`
   walks through a constant `band` that clears no bit the `bor` tree under
   it can set: slotprom builds `u32::from_be_bytes([c[4i], ..])` in a

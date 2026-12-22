@@ -115,7 +115,16 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   consumer's tree), times within noise. The locals excess is phi/edge
   copies (899 back-to-back `local.set`s, LLVM 0), not single-use values;
   `br` before `end` is join layout, not dead jumps:
-  `history/2026-12-22-wasm-waste.md`. real.sh's
+  `history/2026-12-22-wasm-waste.md`. Then **`101,422 B` (`1.029x`)**,
+  real.sh **`163,459 B` (`1.157x`)** with `PLIRON_WDCE` (waffle had no
+  DCE: folded address adds were still computed into locals) and
+  `PLIRON_WIVREBASE` (reads of a loop parameter below its step use the
+  stepped value). The remaining edge copies are real overlaps. Final
+  genus accounting of real.sh's +11,924 ops: copies 3,825 and the
+  `WASM_LEAF` inliner 2,963 (speed tradeoffs), residual 5,136 (locals
+  3,430 of which edge moves ~1,060, control 1,487 = join layout, memory
+  468, ext/wrap 212, const/compute -395):
+  `history/2026-12-22-wasm-edge-copies.md`. real.sh's
   `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
   count `+36%` (loop copies, a missed `i32.load` combine), the same
   control-flow shapes, duplicate path strings. The gap's first decomposition is in

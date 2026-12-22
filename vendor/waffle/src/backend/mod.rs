@@ -234,15 +234,16 @@ impl<'a> WasmFuncBackend<'a> {
         // in this stack frame, then construct the `WasmFuncBackend`
         // state and run the rest of the compilation in `lower()`.
         let mut body = Reducifier::new(body).run();
-        // PLIRON: `PLIRON_WDCE=1` (opt-in): unused pure instructions go
-        // before trees and locals are computed (`passes::dce`).
-        if std::env::var_os("PLIRON_WDCE").is_some_and(|v| v == "1") {
+        // PLIRON: `PLIRON_WDCE` (default on since 2026-12-22, `=0` off):
+        // unused pure instructions go before trees and locals are computed
+        // (`passes::dce`).
+        if !std::env::var_os("PLIRON_WDCE").is_some_and(|v| v == "0") {
             crate::passes::dce::run(&mut body);
         }
-        // PLIRON: `PLIRON_WIVREBASE=1` (opt-in): uses of a loop parameter
-        // below its step read the stepped value (`passes::ivrebase`), so
-        // the back edge's copy coalesces.
-        if std::env::var_os("PLIRON_WIVREBASE").is_some_and(|v| v == "1") {
+        // PLIRON: `PLIRON_WIVREBASE` (default on since 2026-12-22, `=0`
+        // off): uses of a loop parameter below its step read the stepped
+        // value (`passes::ivrebase`), so the back edge's copy coalesces.
+        if !std::env::var_os("PLIRON_WIVREBASE").is_some_and(|v| v == "0") {
             crate::passes::ivrebase::run(&mut body);
         }
         let cfg = CFGInfo::new(&body);

@@ -202,7 +202,7 @@ Wasm bench module 102,381 -> 102,102 B, `tests/wasm/real.sh`
 between two calls that must not move: reference results with the knob on
 and off, and a smaller module with it on).
 
-## `src/passes/dce.rs` — dead pure instructions (`PLIRON_WDCE=1`, opt-in, 2026-12-22)
+## `src/passes/dce.rs` — dead pure instructions (`PLIRON_WDCE`, default on since 2026-12-22, `=0` off)
 
 Waffle had no dead code elimination, and the backend emits every
 instruction of a block: an unused pure value was computed and written to a
@@ -224,7 +224,7 @@ within noise. Test `tests/wcoal_edge.rs` `dce_random_cfgs` (results equal
 on 800 random CFGs, total size down; 11 bodies come out up to a few bytes
 larger, from the allocator's packing).
 
-## `src/passes/ivrebase.rs` — reads of a loop parameter below its step (`PLIRON_WIVREBASE=1`, opt-in, 2026-12-22)
+## `src/passes/ivrebase.rs` — reads of a loop parameter below its step (`PLIRON_WIVREBASE`, default on since 2026-12-22, `=0` off)
 
 A back edge passing `a = p + K` into the loop parameter `p` cannot
 coalesce while `p` is still read after `a` exists (`a = p - 1; ...;
