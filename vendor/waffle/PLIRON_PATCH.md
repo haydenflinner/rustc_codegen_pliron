@@ -366,7 +366,7 @@ Wasm bench module 107,379 -> 106,554 B (`br` to a loop 303 -> 50,
 Kernel and real.sh run times are within noise
 (`docs/history/2026-12-21-wasm-real-size.md`).
 
-## `src/backend/stackify.rs` — branch threading on the tree (`PLIRON_WTHREAD=1`, opt-in, 2026-12-21)
+## `src/backend/stackify.rs` — branch threading on the tree (`PLIRON_WTHREAD`, default on since 2026-12-21, `=0` off)
 
 After the stackify rewrites, the bench module had branches to a `block`
 whose `end` is directly followed by `br` (23 `br`, 85 `br_if`), or by

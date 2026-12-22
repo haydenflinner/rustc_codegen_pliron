@@ -91,7 +91,9 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   (waffle value-level edge-copy coalescing, `-1,411 B`; `tests/wasm/real.sh`
   module `-1.6%`), then **`106,554 B` (`1.081x`, remapped) with
   `PLIRON_WBACKBRIF`**: loops close with `<moves>; br_if` as LLVM's do
-  (`br` to a loop 303 -> 50, LLVM 46; real.sh `174,410 B`, `1.234x`). real.sh's
+  (`br` to a loop 303 -> 50, LLVM 46; real.sh `174,410 B`, `1.234x`), and
+  **`105,660 B` (`1.072x`) with `PLIRON_WTHREAD`** (branch threading on the
+  stackify tree; real.sh `172,693 B`, `1.222x`). real.sh's
   `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
   count `+36%` (loop copies, a missed `i32.load` combine), the same
   control-flow shapes, duplicate path strings. The gap's first decomposition is in

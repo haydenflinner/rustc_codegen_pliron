@@ -312,8 +312,9 @@ impl<'a, 'b> Context<'a, 'b> {
         if !std::env::var_os("PLIRON_WASM_BLKHOIST").is_some_and(|v| v == "0") {
             hoist_into_blocks(&mut out);
         }
-        // PLIRON: `PLIRON_WTHREAD=1` (opt-in), see `thread_branches`.
-        if std::env::var_os("PLIRON_WTHREAD").is_some_and(|v| v == "1") {
+        // PLIRON: `PLIRON_WTHREAD` (default on since 2026-12-21, `=0` off),
+        // see `thread_branches`.
+        if !std::env::var_os("PLIRON_WTHREAD").is_some_and(|v| v == "0") {
             let mut n = 0;
             thread_branches(&mut out, &mut Vec::new(), &mut n);
             THREADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -1026,7 +1027,7 @@ struct ThreadFrame {
     after: Cont,
 }
 
-/// PLIRON (`PLIRON_WTHREAD=1`): branch threading on the finished tree.
+/// PLIRON (`PLIRON_WTHREAD`, default on, `=0` off): branch threading on the finished tree.
 /// Reaching a `block`'s (or untyped `if`'s) label is reaching what follows
 /// its `end`: a `br k` right after it (skipping empty transfers), or, when
 /// it is the last thing in its parent, the parent's own label (`block`,

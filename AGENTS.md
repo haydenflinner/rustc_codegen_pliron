@@ -1174,7 +1174,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   within noise. `PLIRON_WBACKBRIF_LIMIT=N` bisects; the COALSTATS line's
   last column counts rewrites. Test `vendor/waffle/tests/wcoal_edge.rs`
   `back_edge_brif_random_cfgs`; `docs/history/2026-12-21-wasm-real-size.md`.
-- `PLIRON_WTHREAD=1` (vendored waffle, opt-in, 2026-12-21) — branch
+- `PLIRON_WTHREAD` (vendored waffle, default on since 2026-12-21, `=0`
+  off) — branch
   threading on stackify's finished tree: every `br`/`br_if`/`br_table`
   label moves to the outermost label that is the same place (a block's
   end followed by `br k` or by an enclosing end), and a tail `br` to where
