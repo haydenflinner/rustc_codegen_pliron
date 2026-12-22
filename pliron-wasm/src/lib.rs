@@ -10523,6 +10523,10 @@ const INIT_ARRAY: u8 = 4;
 /// `#[used(linker)]`: keep the object alive through link-time GC even
 /// when nothing references it.
 const USED: u8 = 8;
+/// An anonymous constant (rustc's `static_addr_of`: `unnamed_addr`, never
+/// written): the linker may give two with the same contents one address
+/// (`PLIRON_WASM_DATAMERGE`).
+const MERGEABLE: u8 = 16;
 /// Priority of a plain `.init_array` entry (LLVM's `UINT16_MAX`).
 const INIT_PRIO_DEFAULT: u32 = 65535;
 
@@ -10551,7 +10555,8 @@ fn link_flags(l: Linkage) -> u8 {
 /// `ndata { name, u8 flags, align, bytes, nrelocs { off, u8 is_func, sym, i32 addend } }`
 /// for defined data objects. Flags: bit 0 global, bit 1 preemptible, bit 2 an
 /// `.init_array` entry (constructor pointers the linker calls from
-/// `__wasm_call_ctors`), bit 3 `#[used(linker)]` (GC root). When a data
+/// `__wasm_call_ctors`), bit 3 `#[used(linker)]` (GC root), bit 4 an
+/// anonymous constant whose address is not observable (`MERGEABLE`). When a data
 /// object is an `.init_array.N` entry with `N` other than the default
 /// 65535, the section ends with `nprios { data index, priority }`: a
 /// trailer, so a linker that does not know it reads the rest unchanged.
@@ -10569,6 +10574,17 @@ fn link_funcs(ctx: &Context, st: &State) -> Vec<(String, u8)> {
             (n.clone(), link_flags(l))
         })
         .collect()
+}
+
+/// A constant allocation of rustc's (`CodegenCx::static_addr_of`): local,
+/// immutable, named `__rcg_alloc.N`. Statics keep their own address.
+fn mergeable(name: &str, g: &pliron_ir_opt::state::GlobalInfo) -> bool {
+    name.starts_with("__rcg_alloc.")
+        && !g.mutable
+        && !g.tls
+        && g.linkage == Linkage::Local
+        && !g.used
+        && g.section.is_none()
 }
 
 /// The data half of `pliron.link`, kept structured until emit so `wgc` can
@@ -10593,7 +10609,8 @@ fn link_data(ctx: &Context, st: &State) -> Vec<LinkDatum> {
             let prio = g.section.as_deref().and_then(init_array_priority);
             let flags = link_flags(l)
                 | if prio.is_some() { INIT_ARRAY } else { 0 }
-                | if g.used { USED } else { 0 };
+                | if g.used { USED } else { 0 }
+                | if mergeable(n, g) { MERGEABLE } else { 0 };
             let relocs = relocs
                 .into_iter()
                 .map(|(off, sym, addend)| {

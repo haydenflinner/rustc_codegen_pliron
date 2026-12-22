@@ -18,6 +18,7 @@
 //! before the first export's body (`wrap_exports` below).
 
 mod addroff;
+mod datamerge;
 pub mod icf;
 mod brhint;
 mod llvm;
@@ -49,6 +50,10 @@ pub(crate) const GLOBAL: u8 = 1;
 pub(crate) const INIT_ARRAY: u8 = 4;
 /// `#[used(linker)]`: keep through GC even when unreferenced.
 pub(crate) const USED: u8 = 8;
+/// An anonymous constant (`unnamed_addr`): its address is not observable,
+/// so a copy with the same contents may stand in for it
+/// (`PLIRON_WASM_DATAMERGE`, `datamerge.rs`).
+pub(crate) const MERGEABLE: u8 = 16;
 /// Constructor priority of a plain `.init_array` entry (LLVM's default).
 pub(crate) const DEFAULT_PRIO: u32 = 65535;
 const CALL_CTORS: &str = "__wasm_call_ctors";
@@ -1003,13 +1008,40 @@ pub fn link(args: Vec<String>) -> Result<(), String> {
         fmaps.insert(oi, m);
     }
 
+    // Identical anonymous constants share one copy
+    // (`PLIRON_WASM_DATAMERGE=1`, opt-in, read by the linker).
+    // r[impl wasm.ld.datamerge]
+    let dmerged = if std::env::var_os("PLIRON_WASM_DATAMERGE").is_some_and(|v| v == "1") {
+        let t0 = std::time::Instant::now();
+        let (m, st) = datamerge::merge(&objs, &included, &live_d, &resolve);
+        if std::env::var_os("PLIRON_WASM_LD_VERBOSE").is_some() {
+            eprintln!(
+                "pliron-wasm-ld: datamerge: {} of {} constants merged, {} bytes ({} rounds), {:?}",
+                st.merged,
+                st.candidates,
+                st.bytes,
+                st.rounds,
+                t0.elapsed()
+            );
+        }
+        m
+    } else {
+        HashMap::default()
+    };
+
     // r[impl wasm.ld.layout]
-    // Data layout: live objects only.
+    // Data layout: live objects only; a merged constant takes its
+    // representative's address (laid out earlier: representatives come
+    // first in link order).
     let mut addr: HashMap<(usize, usize), u32> = HashMap::default();
     let mut cur = 1024 + stack();
     for &oi in &included {
         for (di, d) in objs[oi].data.iter().enumerate() {
             if !live_d.contains(&(oi, di)) {
+                continue;
+            }
+            if let Some(r) = dmerged.get(&(oi, di)) {
+                addr.insert((oi, di), addr[r]);
                 continue;
             }
             cur = cur.next_multiple_of(d.align.max(1));
@@ -1166,7 +1198,7 @@ pub fn link(args: Vec<String>) -> Result<(), String> {
     let mut segs: Vec<(u32, Vec<u8>)> = Vec::new();
     for &oi in &included {
         for (di, d) in objs[oi].data.iter().enumerate() {
-            if !live_d.contains(&(oi, di)) {
+            if !live_d.contains(&(oi, di)) || dmerged.contains_key(&(oi, di)) {
                 continue;
             }
             let mut bytes = d.bytes.clone();
