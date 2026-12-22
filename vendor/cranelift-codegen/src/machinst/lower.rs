@@ -2757,6 +2757,26 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.cur_inst.and_then(|i| self.f.layout.inst_block(i))
     }
 
+    /// PLIRON: whether the root instruction being lowered (not one merged
+    /// into it) reads `val` as a direct argument, or is not an `icmp`.
+    /// A rule that sinks `val`'s defining load into a compare it emits for
+    /// such a root may see the root read `val` again (scalar `smax x, 0`
+    /// lowers as `cmp x, 0; csel x, 0`), and the second read finds the load
+    /// sunk.
+    pub fn root_rereads(&self, val: Value) -> bool {
+        let Some(inst) = self.cur_inst else {
+            return true;
+        };
+        if self.f.dfg.insts[inst].opcode() == crate::ir::Opcode::Icmp {
+            return false;
+        }
+        let val = self.f.dfg.resolve_aliases(val);
+        self.f
+            .dfg
+            .inst_values(inst)
+            .any(|a| self.f.dfg.resolve_aliases(a) == val)
+    }
+
     /// PLIRON: the block that defines `val` (its instruction's block, or
     /// the block whose parameter it is).
     pub fn value_def_block(&self, val: Value) -> Option<Block> {

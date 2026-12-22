@@ -2781,6 +2781,13 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_CMN_NARROW").as_deref() != Ok("0"))
     }
 
+    /// PLIRON: `put_in_reg_sext32_sink` may sink `val`'s load only when
+    /// the instruction being lowered does not read `val` itself (a scalar
+    /// `smax`/`smin` reads it again for its `csel`).
+    fn sext_sink_ok(&mut self, val: Value) -> bool {
+        !self.lower_ctx.root_rereads(val)
+    }
+
     /// PLIRON (`PLIRON_CCMP`, default on): `band`/`bor` of two integer
     /// compares consumed as a condition → `cmp; ccmp` flag chain
     /// (`a && b` / `a || b`). `mode`: bit0 inverts the primary guard,

@@ -141,3 +141,32 @@ block0(v0: i64):
     assert!(asm.lines().any(|l| l.contains("cmn") && l.contains("#64")), "{asm}");
     assert!(!asm.contains("sxtb"), "{asm}");
 }
+
+/// Scalar min/max lower as `emit_icmp x, y` then `csel x, y`: the root
+/// reads the loaded value again, so the compare must not sink the load
+/// into `ldrsb`. zune-jpeg's `validate_progression` (`smax (load.i8), 0`)
+/// hit `!self.inst_sunk.contains(&inst)` in `put_value_in_regs`.
+#[test]
+fn minmax_of_a_narrow_load_keeps_the_load() {
+    let ops: [(&str, fn(i64, i64) -> i64); 2] = [("smax", |a, b| a.max(b)), ("smin", |a, b| a.min(b))];
+    for (op, f) in ops {
+        for k in [0i64, 5, -1, -65] {
+            let (code, asm) = compile(&format!(
+                "function %f(i64) -> i8 apple_aarch64 {{
+block0(v0: i64):
+    v1 = load.i8 notrap aligned v0
+    v2 = iconst.i8 {k}
+    v3 = {op} v1, v2
+    return v3
+}}"
+            ));
+            let j = Jit::new(&code);
+            let jf: unsafe extern "C" fn(*const u8) -> u8 = unsafe { std::mem::transmute(j.0) };
+            for x in -128i64..=127 {
+                let mem = (x as u64).to_le_bytes();
+                let want = f(x, k) as u8;
+                assert_eq!(unsafe { jf(mem.as_ptr()) }, want, "{op} {x}, {k}\n{asm}");
+            }
+        }
+    }
+}

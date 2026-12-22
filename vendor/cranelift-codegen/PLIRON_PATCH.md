@@ -2654,6 +2654,16 @@ as LLVM's. Extended-register compares: pulldown-cmark 117 -> 0, regex 74
 an `i16` sweep) against eleven constants and four conditions, from memory
 and from a register with junk above the narrow value.
 
+Fix (2026-12-22): the load sinks only when the root instruction being
+lowered does not read the value itself (`sext_sink_ok`,
+`Lower::root_rereads`). Scalar `smax`/`smin`/`umax`/`umin` lower as
+`emit_icmp x, y` then `csel x, y`, so the `csel` read the load after the
+compare had sunk it: `assertion failed: !self.inst_sunk.contains(&inst)`
+in `put_value_in_regs` on zune-jpeg 0.5.17's `validate_progression`
+(`smax (load.i8), 0`; the `image` crate). Test
+`minmax_of_a_narrow_load_keeps_the_load` in the same file (fails without
+the check).
+
 ## `PLIRON_EXTCLEAN` (aarch64, default on since 2026-11-24, `=0` off; opt-in 2026-11-23)
 
 `src/isa/aarch64/lower/isle.rs` (`wide_uext_clean`: `uload8`/`uload16`/

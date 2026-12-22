@@ -6067,8 +6067,14 @@
 ;; The operand sign-extended to 32 bits; a single-use narrow load becomes
 ;; the extending load itself (`ldrsb`), as `sextend` of a load does.
 (decl put_in_reg_sext32_sink (Value) Reg)
+;; PLIRON: the root being lowered does not read the value again itself
+;; (scalar min/max: `emit_icmp x y` then `csel x y`; zune-jpeg's
+;; `smax (load.i8), 0` hit the sunk-load assertion).
+(decl pure sext_sink_ok (Value) bool)
+(extern constructor sext_sink_ok sext_sink_ok)
 (rule 0 (put_in_reg_sext32_sink x) (put_in_reg_ext32_maybe x (ArgumentExtension.Sext)))
 (rule 1 (put_in_reg_sext32_sink x @ (load in_ty (little_or_native_endian flags) address offset))
+  (if-let true (sext_sink_ok x))
   (if-let inst (is_sinkable_inst x))
   (let ((_ Unit (sink_inst inst)))
     (aarch64_sload in_ty (amode in_ty address offset) flags)))
