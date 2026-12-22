@@ -202,6 +202,50 @@ Wasm bench module 102,381 -> 102,102 B, `tests/wasm/real.sh`
 between two calls that must not move: reference results with the knob on
 and off, and a smaller module with it on).
 
+## `src/passes/dce.rs` — dead pure instructions (`PLIRON_WDCE=1`, opt-in, 2026-12-22)
+
+Waffle had no dead code elimination, and the backend emits every
+instruction of a block: an unused pure value was computed and written to a
+local nobody reads. The pliron emitter leaves such values when it folds
+them into something else: `waddr` puts `p + k` into a load's offset and
+the add stays (`local.get 5; i32.const 40; i32.add; local.set 8;
+local.get 5; i32.load offset=44; local.set 8`). real.sh had 140 locals
+written and overwritten with no read in between, LLVM 0. `passes::dce`
+runs in `compile_with_block_types` after the reducifier: use counts over
+instructions and terminators (aliases and `PickOutput` count against the
+operator they name), a worklist removes pure operators with no uses
+(`Operator::is_pure`: loads and divisions stay). Instruction lists may
+hold non-operator entries (`ValueDef::None`); the pass reads operands of
+operators only (`ValueDef::visit_uses` panics on `None`: the first version
+stubbed proc_macro's `span_parent` under `PLIRON_JUMPTHREAD=0`).
+
+Wasm bench 102,102 -> 101,461 B, real.sh 165,162 -> 163,556 B, run time
+within noise. Test `tests/wcoal_edge.rs` `dce_random_cfgs` (results equal
+on 800 random CFGs, total size down; 11 bodies come out up to a few bytes
+larger, from the allocator's packing).
+
+## `src/passes/ivrebase.rs` — reads of a loop parameter below its step (`PLIRON_WIVREBASE=1`, opt-in, 2026-12-22)
+
+A back edge passing `a = p + K` into the loop parameter `p` cannot
+coalesce while `p` is still read after `a` exists (`a = p - 1; ...;
+t = p - 5; br_if (t != end) H(a)`): every trip runs `local.get a;
+local.set p`. When every use of `p` that `a`'s definition dominates is
+`p + C`, `C + p`, `p - C`, `p == C` or `p != C` (`C` constant), they are
+rewritten to `a + (C - K)`, `a + (-C - K)`, `a == C + K`, `a != C + K`
+(exact mod 2^n), with the constant inserted in front of the use. Any other
+use (a terminator, an ordered compare, an address, `x - p`) refuses the
+pair: a partial rewrite would only lengthen `a`'s range. On real.sh 260
+step-shaped pairs exist in all compiled code and most are refused (68 by
+an edge passing `p`, 62 by `x - p`, 31 by `p < end`): those need an extra
+op to rebase.
+
+Wasm bench 101,461 -> 101,422 B, real.sh 163,556 -> 163,459 B, run time
+within noise. Test `tests/wcoal_edge.rs` `iv_rebase_random_cfgs`: random
+CFGs whose step blocks read the fuel parameter as `p + c`, `p - c`,
+`p == c` on both sides of the step (and, with `cross`, from other
+blocks), compiled with and without the pass under two coalescing
+settings; a wrong constant and a reversed dominance test both fail it.
+
 ## Shared `br_table` edge blocks (`PLIRON_WASM_BRTAB_SHARE`, default on since 2026-11-17, `=0` off)
 
 `backend/stackify.rs` `do_branch_select` wraps the `br_table` in one

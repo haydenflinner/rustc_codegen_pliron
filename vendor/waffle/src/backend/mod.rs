@@ -233,7 +233,18 @@ impl<'a> WasmFuncBackend<'a> {
         // body), we have to run the Reducifier first, own its result
         // in this stack frame, then construct the `WasmFuncBackend`
         // state and run the rest of the compilation in `lower()`.
-        let body = Reducifier::new(body).run();
+        let mut body = Reducifier::new(body).run();
+        // PLIRON: `PLIRON_WDCE=1` (opt-in): unused pure instructions go
+        // before trees and locals are computed (`passes::dce`).
+        if std::env::var_os("PLIRON_WDCE").is_some_and(|v| v == "1") {
+            crate::passes::dce::run(&mut body);
+        }
+        // PLIRON: `PLIRON_WIVREBASE=1` (opt-in): uses of a loop parameter
+        // below its step read the stepped value (`passes::ivrebase`), so
+        // the back edge's copy coalesces.
+        if std::env::var_os("PLIRON_WIVREBASE").is_some_and(|v| v == "1") {
+            crate::passes::ivrebase::run(&mut body);
+        }
         let cfg = CFGInfo::new(&body);
         let state = WasmFuncBackend { body, cfg };
         ALLOW_MULTI_WIFRET.with(|c| c.set(block_types.is_some()));

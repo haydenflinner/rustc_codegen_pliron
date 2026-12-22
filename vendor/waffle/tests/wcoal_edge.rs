@@ -318,6 +318,14 @@ fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
 /// them), and the exit returns one of them too: values live across edges
 /// and on the way out of loops.
 fn random_body_x(module: &mut Module, seed: u64, cross: bool) -> (Signature, FunctionBody) {
+    random_body_xi(module, seed, cross, false)
+}
+
+/// `random_body_x`; with `iv`, each step block also reads its block's
+/// fuel parameter below the step (`p + c`, `p - c`, `p == c`) and passes
+/// those on its edges, without passing `p` itself: the shape
+/// `PLIRON_WIVREBASE` rewrites.
+fn random_body_xi(module: &mut Module, seed: u64, cross: bool, iv: bool) -> (Signature, FunctionBody) {
     let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     let mut rnd = |m: u64| -> u64 {
         st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -360,6 +368,15 @@ fn random_body_x(module: &mut Module, seed: u64, cross: bool) -> (Signature, Fun
         if cross && i > 0 {
             vals.extend(blocks[0].1.iter().copied());
         }
+        if iv {
+            // Every read of a fuel parameter is rebaseable (`p + c`,
+            // `p == 0` below), above the step too: a rewrite that ignored
+            // dominance would read the stepped value before it exists.
+            vals.retain(|v| !blocks.iter().any(|(_, bps)| bps[0] == *v));
+            let c0 = k(&mut b, blk, 1 + rnd(5) as u32);
+            let pre = op(&mut b, blk, Operator::I32Add, ps[0], c0);
+            vals.push(pre);
+        }
         for _ in 0..rnd(4) {
             let a = vals[rnd(vals.len() as u64) as usize];
             let c = vals[rnd(vals.len() as u64) as usize];
@@ -374,6 +391,17 @@ fn random_body_x(module: &mut Module, seed: u64, cross: bool) -> (Signature, Fun
         b.set_terminator(blk, Terminator::CondBr { cond: done, if_true: to(exit, vec![res]), if_false: to(mid, vec![]) });
         let one = k(&mut b, mid, 1);
         let fuel = op(&mut b, mid, Operator::I32Sub, ps[0], one);
+        if iv {
+            // Below the step: rebaseable reads of `ps[0]` only.
+            let c1 = k(&mut b, mid, rnd(7) as u32);
+            let q1 = op(&mut b, mid, Operator::I32Add, ps[0], c1);
+            let c2 = k(&mut b, mid, rnd(4) as u32);
+            let q2 = op(&mut b, mid, Operator::I32Sub, ps[0], c2);
+            let c3 = k(&mut b, mid, rnd(3) as u32);
+            let q3 = op(&mut b, mid, Operator::I32Eq, ps[0], c3);
+            let q4 = op(&mut b, mid, Operator::I32Add, q1, q3);
+            vals.extend([q2, q4]);
+        }
         let pick = vals[rnd(vals.len() as u64) as usize];
         let bit = op(&mut b, mid, Operator::I32And, pick, one);
         let mut tgt = |b: &mut FunctionBody| -> BlockTarget {
@@ -396,12 +424,21 @@ fn compile_and_run(seed: u64, mode: &[(&str, &str)]) -> (usize, Vec<ConstVal>) {
 }
 
 fn compile_and_run_x(seed: u64, mode: &[(&str, &str)], cross: bool) -> (usize, Vec<ConstVal>) {
+    compile_and_run_xi(seed, mode, cross, false)
+}
+
+fn compile_and_run_xi(
+    seed: u64,
+    mode: &[(&str, &str)],
+    cross: bool,
+    iv: bool,
+) -> (usize, Vec<ConstVal>) {
     let _g = ENV.lock().unwrap();
     for (k, v) in mode {
         std::env::set_var(k, v);
     }
     let mut module = Module::empty();
-    let (sig, body) = random_body_x(&mut module, seed, cross);
+    let (sig, body) = random_body_xi(&mut module, seed, cross, iv);
     body.validate().expect("valid");
     module.funcs.push(FuncDecl::Body(sig, "f".into(), body));
     let bytes = module.to_wasm_bytes();
@@ -512,4 +549,57 @@ fn wbrif_modes_random_cfgs() {
         }
     }
     assert!(sizes[2] <= sizes[1], "lean {} > full {}", sizes[2], sizes[1]);
+}
+
+/// `PLIRON_WDCE=1` deletes unused pure instructions (the random bodies
+/// compute ops nobody reads); results must not change and the module must
+/// shrink.
+#[test]
+fn dce_random_cfgs() {
+    let off = [("PLIRON_WDCE", "0")];
+    let on = [("PLIRON_WDCE", "1")];
+    let (mut s_off, mut s_on, mut grew) = (0, 0, 0);
+    for cross in [false, true] {
+        for seed in 0..400u64 {
+            let (a, ra) = compile_and_run_x(seed, &off, cross);
+            let (b, rb) = compile_and_run_x(seed, &on, cross);
+            assert_eq!(ra, rb, "seed {} cross {}: PLIRON_WDCE changed results", seed, cross);
+            if b > a {
+                grew += 1;
+            }
+            s_off += a;
+            s_on += b;
+        }
+    }
+    // Fewer values can change the allocator's packing: a few bodies may
+    // come out a little larger, the total may not.
+    eprintln!("dce: {} -> {} bytes, {} of 800 bodies larger", s_off, s_on, grew);
+    assert!(s_on < s_off, "{} >= {}", s_on, s_off);
+    assert!(grew < 40, "{} bodies larger", grew);
+}
+
+/// `PLIRON_WIVREBASE=1` rewrites reads of a loop parameter below its step
+/// (`p + c`, `p - c`, `p == c`) onto the stepped value; the random CFGs
+/// with such reads must compute the same results (with values live across
+/// edges too), under every combination with the coalescer and back-edge
+/// `br_if`, and the rewrite must remove copies.
+#[test]
+fn iv_rebase_random_cfgs() {
+    let mut s = [0usize; 2];
+    for cross in [false, true] {
+        for seed in 0..500u64 {
+            for extra in [[("PLIRON_WBACKBRIF", "1"), ("PLIRON_WCOAL_VAL", "1")], [("PLIRON_WBACKBRIF", "0"), ("PLIRON_WCOAL", "0")]] {
+                let off = [("PLIRON_WIVREBASE", "0"), extra[0], extra[1]];
+                let on = [("PLIRON_WIVREBASE", "1"), extra[0], extra[1]];
+                let (a, ra) = compile_and_run_xi(seed, &off, cross, true);
+                let (b, rb) = compile_and_run_xi(seed, &on, cross, true);
+                assert_eq!(ra, rb, "seed {} cross {} {:?}: PLIRON_WIVREBASE changed results", seed, cross, extra);
+                if extra[0].1 == "1" {
+                    s[0] += a;
+                    s[1] += b;
+                }
+            }
+        }
+    }
+    assert!(s[1] < s[0], "{} >= {}", s[1], s[0]);
 }
