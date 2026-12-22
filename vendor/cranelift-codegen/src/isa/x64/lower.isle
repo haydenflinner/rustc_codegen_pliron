@@ -159,7 +159,7 @@
                                              a @ (value_type (fits_in_64 cty)) b)) x))
       (iadd_uext_ucmp cty cc a b x y))
 
-;; pliron (`PLIRON_X64_SELCARRY=1`, opt-in): `select (icmp uCC a, b), x, y`
+;; pliron (`PLIRON_X64_SELCARRY`, default on, `=0` off): `select (icmp uCC a, b), x, y`
 ;; with `y = x + 1` is `x + uextend(!c)`, and `select c, y, x` is
 ;; `x + uextend(c)`: the carry of `cmp` rides `adc`/`sbb` as above
 ;; instead of building both arms for a `cmov`. `BinaryHeap`'s sift-down

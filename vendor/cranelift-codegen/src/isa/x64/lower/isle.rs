@@ -1275,12 +1275,13 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         )
     }
 
-    /// pliron (`PLIRON_X64_SELCARRY=1`, opt-in): is `y` exactly `x + 1`?
+    /// pliron (`PLIRON_X64_SELCARRY`, default on, `=0` off): is `y` exactly
+    /// `x + 1`?
     /// `y = iadd x, 1`, or `x = iadd b, k` and `y = iadd b, k + 1` with
     /// constant `k` (the two children `2i + 1`, `2i + 2` of a heap index).
     fn pliron_succ(&mut self, x: Value, y: Value) -> bool {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            matches!(std::env::var("PLIRON_X64_SELCARRY").as_deref(), Ok("1"))
+            !matches!(std::env::var("PLIRON_X64_SELCARRY").as_deref(), Ok("0"))
         });
         if !*ON {
             return false;

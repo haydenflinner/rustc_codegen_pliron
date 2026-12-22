@@ -5274,7 +5274,7 @@ bigint_modpow -3.53%, hashbrown_100k -0.77%, serde_json -0.28%,
 regex_search +0.54% (PikeVM `search_imp`, not investigated).
 
 `select` of a successor as a carry add on x86-64 (2026-12-22; knob
-`PLIRON_X64_SELCARRY`, opt-in `=1`; `isa/x64/lower.isle`,
+`PLIRON_X64_SELCARRY`, default on since 2026-12-22, `=0` off; `isa/x64/lower.isle`,
 `isa/x64/lower/isle.rs` `pliron_succ`/`pliron_intcc_cf`):
 - `select (icmp uCC a, b), x, y` with `y = x + 1` (`iadd x, 1`, or `x =
   b + k` and `y = b + (k + 1)`) lowers as `x + uextend(!c)`, and `select
