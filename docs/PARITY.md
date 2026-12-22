@@ -66,7 +66,7 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
 | SPD runtime speed | 30 | 0.860 | 111 | native **0.811** (19 kernels; `varint_postcard 0.595`, `iterw 0.608`, `contains_rng 0.779`, `nbody 0.802`, `chars_ascii 0.095`) · wasm **0.912** (16 kernels; `matmul 0.476`, `tokenize 0.689`, `iterw 0.772`) |
 | CMP compile time | 15 | 0.898 | 108 | 14 inputs, `ctime-v3` (`v2 0.891`, `v1 0.810`; `miniz-oxide 0.63x`, `regex-wasm 0.68x`, `kernels-wasm 0.68x`, `regex-syntax 0.77x`, **`syn 0.85x`**, `num-bigint 0.89x`, `aho-corasick 0.92x`, `unicode-norm 0.92x`, `gimli 0.94x` — **9/14 inputs faster than LLVM**; `regex-automata 1.33x` the remaining outlier) |
 | MEM compile memory | 10 | 1.013 | 99 | peak RSS, 14 inputs, **`df1ce3e9` (`PLIRON_JEDECAY` on), `ctime.py --runs 3`** (`v2 1.014`, `v1 0.975`; was `1.087` / 94 at `b475b154`: jemalloc's 10 s retention of the main-thread arena returned, [`history/2026-12-21-compile-mem-fix.md`](history/2026-12-21-compile-mem-fix.md); `syn 0.83x`, `regex-wasm 0.90x`, `serde-derive 0.94x`, worst `num-bigint 1.26x`, `aho-corasick 1.16x`, `regex-syntax 1.15x`, the CGU-parallel IR in flight; the same run's CMP `0.887x`; the giant-`cgu-1` dsa crates measure **`0.930x` stock** under default-on `PLIRON_CHUNK`, see below) |
-| SIZ code size | 10 | 1.135 | 91 | machine code, 14 inputs + wasm module `1.12` (`v2 1.073`, `v1 1.039`; **total `ctime-v3` bytes `0.9924x` LLVM — smaller outright**; `syn 0.74x`, `gimli 0.87x` hold; per-crate worst now `serde-json 1.39x` down from `1.49x`, `miniz-oxide 1.30x` down from `1.50x`, `num-bigint 1.15x` down from `1.41x`) |
+| SIZ code size | 10 | 1.135 | 91 | machine code, 14 inputs + wasm module `1.12` (`v2 1.073`, `v1 1.039`; **total `ctime-v3` bytes `0.9924x` LLVM — smaller outright**; `syn 0.74x`, `gimli 0.87x` hold; per-crate worst now `serde-json 1.39x` down from `1.49x`, `miniz-oxide 1.30x` down from `1.50x`, `num-bigint 1.42x` on the pinned inputs, `history/2026-12-22-native-siz-genus.md`) |
 | STK stack frames | 15 | 0.969 | 102 | `regex-syntax`, 348 shared fns — beats LLVM |
 | COR correctness | 20 | *1.000* | *100* | *carried; at freeze `b475b154`: macOS gate **162/162**, `big-vps` x64 gate **161/161**, corpus `~9,600` fns `0` bad / `0` panic both platforms, `34/34` tier-1+2 crates `0` pliron-only failures* |
 
@@ -173,6 +173,16 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
     byte-identical but only moves along the RSS/wall curve that
     `INFLIGHT` gives. What is left of the gap on 9+-CGU crates is the
     parallelism itself.
+- **Native code size by genus (`history/2026-12-22-native-siz-genus.md`,
+  tools `harness/sizgenus/`)**: serde-json, miniz-oxide, num-bigint and
+  regex-automata are +233 KB over LLVM in all. The `memcpy` expansion is
+  24% of it, register moves and stack traffic 22%, pass copies 14%, entry
+  and loop padding 11%. Two pure-size wins that LLVM has and we lack:
+  MergeFunctions (30.7 KB of identical same-CGU bodies on seven inputs)
+  and deleting uncalled internalized globals (7.8 KB). Machine outlining is
+  not one of them: LLVM does none at `-O`, and our code repeats sequences
+  less than LLVM's. num-bigint is `1.424x` on the pinned inputs (the
+  `1.15x` in the SIZ row is stale).
 - **Code size, copy tiers and the swap (`history/2026-12-21-memstride.md`)**:
   `ctime-v3` pinned inputs, 14 (no wasm module), SIZ **1.142x -> 1.134x**
   (-26.6 KB), with both default on:
