@@ -1111,6 +1111,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   jemalloc knob is a no-op there). x64 MEM 1.306x -> 1.138x on six
   inputs, CPU +4.5% geomean (minor faults 2-3x), wall +0.3%
   (`docs/history/2026-12-21-compile-mem-fix.md`, "Linux x86-64").
+- `PLIRON_MEMFAST_STRIDE` (default on since 2026-12-21, `=0` off) — a
+  runtime-size copy whose size is a known multiple of a stride (`len *
+  size_of::<T>()`; `clif_stride` in `lower.rs` reads it from the size's
+  CLIF) keeps only the inline tiers that hold a multiple of it: over 32
+  bytes no tier is left and the copy is the plain libc call (a `small`
+  site keeps its inline `n == 0`). Sizes a dropped tier covered still
+  reach libc, so a wrong stride costs speed only;
+  `PLIRON_MEMFAST_STRIDE_FORCE=<s>` claims `s` everywhere (stanza
+  `memstride`). ctime -20.3 KB, SIZ 1.142x -> 1.136x; held-out exact
+  counts flat. `PLIRON_TRACE=pliron::memfast=debug` prints one census
+  line per copy site (count, cycle, stride)
+  (`docs/history/2026-12-21-memstride.md`).
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.

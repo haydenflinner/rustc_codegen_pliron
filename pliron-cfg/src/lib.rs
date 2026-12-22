@@ -67,6 +67,16 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_COUNT_SWAP",
     "PLIRON_BCHECK_FOLD_REVSUB",
     "PLIRON_LOADPRE_LOOPGUARD",
+    // 2026-12-21 (`docs/history/2026-12-21-memstride.md`): a runtime-size
+    // copy whose size is a known multiple of a stride (`len *
+    // size_of::<T>()`, read from its CLIF) keeps only the inline tiers
+    // that hold a multiple of it; over 32 bytes it is the plain libc
+    // call. Sizes a dropped tier covered still reach libc (a wrong stride
+    // costs speed only; stanza `memstride` forces wrong ones). ctime
+    // -20.3 KB, SIZ 1.142x -> 1.136x (regex-automata -11.6 KB). Held-out
+    // exact counts: html -0.022%, blind-sig -0.16% (its RNG noise), the
+    // other six within 0.001%. Off switch: `PLIRON_MEMFAST_STRIDE=0`.
+    "PLIRON_MEMFAST_STRIDE",
     // 2026-12-21 (`docs/history/2026-12-21-chars-alpha-attrib.md`): native
     // `chars_alpha` ran 0.89x LLVM's instructions at 1.10x its cycles: the
     // loop is bound by conditional-branch throughput (an M3 retires two a

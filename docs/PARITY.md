@@ -123,6 +123,16 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
     byte-identical but only moves along the RSS/wall curve that
     `INFLIGHT` gives. What is left of the gap on 9+-CGU crates is the
     parallelism itself.
+- **Code size, copy tiers and the swap (`history/2026-12-21-memstride.md`)**:
+  `ctime-v3` pinned inputs, 14 (no wasm module), SIZ **1.142x -> 1.134x**
+  (-26.6 KB), with both default on:
+  - `PLIRON_MEMFAST_STRIDE`: no inline copy tier that holds no multiple
+    of the size's stride (-20.3 KB, regex-automata -11.6 KB).
+  - `PLIRON_COUNT_SWAP_ONEEXIT`: regex-syntax -8.5 KB together with it,
+    giving back `53c6bb66`'s +2.3%.
+
+  Held-out exact counts flat, kernels byte-identical. The card row above
+  is not re-rated: it is still `b475b154`'s inputs plus the wasm module.
   - IR is 238 B/op at submit. Compacting inside the inliner saves
     nothing measurable.
   - **rustc's heap is identical**, and LLVM loses 82-199 MiB to arena
