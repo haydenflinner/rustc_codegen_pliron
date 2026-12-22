@@ -10955,6 +10955,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
         dst: ir::Value,
         src: ir::Value,
         n: ir::Value,
+        drop: u8,
     ) {
         let t = if crate::pass_enabled("PLIRON_SIMD") && self.vec128 {
             clt::I8X16
@@ -10979,8 +10980,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
 
         // `n >= k`: `[k, 2k]` inline, `> 2k` libc.
         self.b.switch_to_block(ge_k);
-        let gt = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, n, 2 * k);
-        self.b.ins().brif(gt, slow, &[], fast, &[]);
+        if drop & 8 != 0 {
+            self.b.ins().jump(slow, &[]);
+        } else {
+            let gt = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, n, 2 * k);
+            self.b.ins().brif(gt, slow, &[], fast, &[]);
+        }
 
         self.b.switch_to_block(fast);
         let se_f = self.b.ins().iadd(src, n);
@@ -11003,8 +11008,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
         for (w, wt) in widths {
             let (hit, miss) = (self.b.create_block(), self.b.create_block());
             let ge = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, w);
-            self.b.ins().brif(ge, hit, &[], miss, &[]);
+            let dropped = drop & (if w == 8 { 4 } else { 2 }) != 0;
+            self.b.ins().brif(ge, if dropped { slow } else { hit }, &[], miss, &[]);
             self.b.switch_to_block(hit);
+            if dropped {
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(miss);
+                continue;
+            }
             let v0 = self.b.ins().load(wt, f, src, 0);
             let v1 = self.b.ins().load(wt, f, src_end, -(w as i32));
             self.b.ins().store(f, v0, dst, 0);
@@ -11013,8 +11024,18 @@ impl<'a, 'b> FnLower<'a, 'b> {
             self.b.switch_to_block(miss);
         }
         let some = self.b.create_block();
-        self.b.ins().brif(n, some, &[], done, &[]);
+        self.b.ins().brif(n, if drop & 1 != 0 { slow } else { some }, &[], done, &[]);
         self.b.switch_to_block(some);
+        if drop & 1 != 0 {
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(slow);
+            let inst = self.call_memcpymove(memcpy, dst, src, n);
+            self.nocap.insert((inst, 0), u64::MAX);
+            self.nocap.insert((inst, 1), u64::MAX);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            return;
+        }
         let half = self.b.ins().ushr_imm_u(n, 1);
         let (sm, dm) = (self.b.ins().iadd(src, half), self.b.ins().iadd(dst, half));
         let b0 = self.b.ins().load(clt::I8, f, src, 0);
@@ -11058,6 +11079,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
         n: ir::Value,
         small: bool,
         stride: u64,
+        drop: u8,
     ) {
         // Does `[lo, hi]` hold a multiple of `stride`? The tiers are
         // `[1, 3]`, `[4, 7]`, `[8, 15]`, `[k, 2k]`: each at least as long as
@@ -11068,7 +11090,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             && crate::env_is("PLIRON_MEMFAST_COMPACT", "1")
             && !crate::env_is("PLIRON_MEMFAST_MED", "1")
         {
-            self.small_copy_or_call_compact(memcpy, dst, src, n);
+            self.small_copy_or_call_compact(memcpy, dst, src, n, drop);
             return;
         }
         // `vec128`: without simd128 a wasm module may not carry the vector
@@ -11865,7 +11887,11 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     // `PLIRON_MEMFAST_STRIDE_FORCE=<s>` (test probe)
                     // claims `s` at every site.
                     let stride = self.memfast_stride(a[2]);
-                    if stride > 2 * self.memfast_k() as u64 {
+                    // `PLIRON_MEMFAST_BARE=1` (opt-in, measurement): a site
+                    // that takes no small tiers is the plain libc call, as
+                    // LLVM emits, instead of `[k, 2k]` inline in front of it.
+                    let bare = !small && crate::env_is("PLIRON_MEMFAST_BARE", "1");
+                    if bare || stride > 2 * self.memfast_k() as u64 {
                         // A `small` site kept 0 out of libc (the tiers end
                         // in `n == 0`); it still does, one test instead of
                         // the tiers. Elsewhere 0 always reached libc.
@@ -11885,7 +11911,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     } else if outline {
                         self.call_small_copy_helper(name == "llvm.memcpy", a[0], a[1], a[2]);
                     } else {
-                        self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small, stride);
+                        // `PLIRON_MEMFAST_DROP=<mask>` (measurement probe):
+                        // at sites outside a cycle, the compact tiers in the
+                        // mask call libc instead (1 `[1,3]`, 2 `[4,7]`,
+                        // 4 `[8,15]`, 8 `[k,2k]`).
+                        let drop = if in_cycle {
+                            0
+                        } else {
+                            crate::env_get("PLIRON_MEMFAST_DROP").and_then(|s| s.parse().ok()).unwrap_or(0)
+                        };
+                        self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small, stride, drop);
                     }
                     if let Some(done) = memop_done {
                         self.b.ins().jump(done, &[]);
