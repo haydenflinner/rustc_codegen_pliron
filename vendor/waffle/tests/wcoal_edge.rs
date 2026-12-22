@@ -463,3 +463,26 @@ fn back_edge_brif_random_cfgs() {
     }
     assert!(s_on < s_off, "{} >= {}", s_on, s_off);
 }
+
+/// `PLIRON_WTHREAD=1` moves branches to the outermost label that is the
+/// same place and drops tail `br`s that go where the body falls anyway; the
+/// random CFGs must compute the same results, and it must fire.
+#[test]
+fn branch_threading_random_cfgs() {
+    let off = [("PLIRON_WTHREAD", "0")];
+    let on = [("PLIRON_WTHREAD", "1")];
+    let before = waffle::THREADED.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut s_off, mut s_on) = (0, 0);
+    for cross in [false, true] {
+        for seed in 0..600u64 {
+            let (a, ra) = compile_and_run_x(seed, &off, cross);
+            let (b, rb) = compile_and_run_x(seed, &on, cross);
+            assert_eq!(ra, rb, "seed {} cross {}: PLIRON_WTHREAD changed results", seed, cross);
+            s_off += a;
+            s_on += b;
+        }
+    }
+    let fired = waffle::THREADED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(fired > 0, "threading never fired");
+    assert!(s_on <= s_off, "{} > {}", s_on, s_off);
+}

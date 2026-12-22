@@ -312,6 +312,12 @@ impl<'a, 'b> Context<'a, 'b> {
         if !std::env::var_os("PLIRON_WASM_BLKHOIST").is_some_and(|v| v == "0") {
             hoist_into_blocks(&mut out);
         }
+        // PLIRON: `PLIRON_WTHREAD=1` (opt-in), see `thread_branches`.
+        if std::env::var_os("PLIRON_WTHREAD").is_some_and(|v| v == "1") {
+            let mut n = 0;
+            thread_branches(&mut out, &mut Vec::new(), &mut n);
+            THREADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
         out
     }
 
@@ -995,6 +1001,153 @@ fn close_back_edges<'a>(
         i += 1 + len;
     }
     n
+}
+
+/// PLIRON (reporting, `PLIRON_WASM_COALSTATS`): branch labels and tail
+/// `br`s `thread_branches` changed.
+pub static THREADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where control goes, for `thread_branches`: the label of the frame at a
+/// position of the frame stack, the function's end, or somewhere no label
+/// names.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cont {
+    Label(usize),
+    FuncEnd,
+    Opaque,
+}
+
+/// A frame on `thread_branches`' stack. `canon` is the stack position of
+/// the outermost frame whose label is the same place as this frame's
+/// label; `after`, for a loop, is where falling off its end goes.
+struct ThreadFrame {
+    is_loop: bool,
+    canon: usize,
+    after: Cont,
+}
+
+/// PLIRON (`PLIRON_WTHREAD=1`): branch threading on the finished tree.
+/// Reaching a `block`'s (or untyped `if`'s) label is reaching what follows
+/// its `end`: a `br k` right after it (skipping empty transfers), or, when
+/// it is the last thing in its parent, the parent's own label (`block`,
+/// `if`) or what follows the parent (`loop`, whose label is its start).
+/// Every `br`, `br_if`, `br_table` entry and back-edge `br_if` moves to the
+/// outermost label that is the same place, and a `br` that ends a body and
+/// goes where falling off that body goes is dropped. All block types here
+/// are empty, so a label jump leaves the same operand stack at either
+/// label; typed `if`s (`promote_if_results`) are neither threaded into
+/// nor through. Blocks no branch names any more are left for wpeep's
+/// unused-block elision.
+fn thread_branches<'a>(list: &mut Vec<WasmBlock<'a>>, st: &mut Vec<ThreadFrame>, n: &mut u64) {
+    // A label index at this level (0 = the frame that holds `list`).
+    let label = |st: &Vec<ThreadFrame>, k: u32| -> Cont {
+        let k = k as usize;
+        if k >= st.len() {
+            return Cont::FuncEnd;
+        }
+        Cont::Label(st[st.len() - 1 - k].canon)
+    };
+    // Where falling off the end of `list` goes.
+    let fall = |st: &Vec<ThreadFrame>| -> Cont {
+        match st.last() {
+            None => Cont::FuncEnd,
+            Some(f) if f.is_loop => f.after,
+            Some(f) => Cont::Label(f.canon),
+        }
+    };
+    let empty = |b: &WasmBlock<'_>| matches!(b, WasmBlock::BlockParams { from, to } if from.is_empty() && to.is_empty());
+    let retarget = |st: &Vec<ThreadFrame>, t: &mut WasmLabel, n: &mut u64| {
+        if let Cont::Label(p) = label(st, t.0) {
+            let k = (st.len() - 1 - p) as u32;
+            if k != t.0 {
+                t.0 = k;
+                *n += 1;
+            }
+        }
+    };
+    for i in 0..list.len() {
+        // What follows element i.
+        let after = match list[i + 1..].iter().find(|b| !empty(b)) {
+            Some(WasmBlock::Br { target }) => label(st, target.0),
+            None => fall(st),
+            Some(_) => Cont::Opaque,
+        };
+        let me = st.len();
+        match &mut list[i] {
+            WasmBlock::Block { body, .. } => {
+                let canon = match after {
+                    Cont::Label(p) => p,
+                    _ => me,
+                };
+                st.push(ThreadFrame {
+                    is_loop: false,
+                    canon,
+                    after: Cont::Opaque,
+                });
+                thread_branches(body, st, n);
+                st.pop();
+            }
+            WasmBlock::Loop { body, .. } => {
+                st.push(ThreadFrame {
+                    is_loop: true,
+                    canon: me,
+                    after,
+                });
+                thread_branches(body, st, n);
+                st.pop();
+            }
+            WasmBlock::If {
+                if_true,
+                if_false,
+                results,
+                ..
+            } => {
+                let canon = match after {
+                    Cont::Label(p) if results.is_none() => p,
+                    _ => me,
+                };
+                st.push(ThreadFrame {
+                    is_loop: false,
+                    canon,
+                    // A typed `if`'s arm cannot fall into an outer label.
+                    after: Cont::Opaque,
+                });
+                if results.is_some() {
+                    // Nothing inside may name a label past a typed `if`
+                    // through it: its arms end with results on the stack.
+                    let f = st.last_mut().unwrap();
+                    f.is_loop = true;
+                    f.after = Cont::Opaque;
+                }
+                thread_branches(if_true, st, n);
+                thread_branches(if_false, st, n);
+                st.pop();
+            }
+            WasmBlock::Br { target }
+            | WasmBlock::BrIf { target, .. }
+            | WasmBlock::BrIfMoves { target, .. } => retarget(st, target, n),
+            WasmBlock::Select {
+                targets, default, ..
+            } => {
+                for t in targets.iter_mut() {
+                    retarget(st, t, n);
+                }
+                retarget(st, default, n);
+            }
+            _ => {}
+        }
+    }
+    // A tail `br` to where the body falls anyway.
+    if let Some(WasmBlock::Br { target }) = list.last() {
+        let pushes = list.len() >= 2
+            && matches!(&list[list.len() - 2], WasmBlock::BlockParams { from, to } if to.is_empty() && !from.is_empty());
+        if let (Cont::Label(a), Cont::Label(b)) = (label(st, target.0), fall(st)) {
+            if a == b && !pushes {
+                list.pop();
+                *n += 1;
+            }
+        }
+    }
 }
 
 /// PLIRON: single-pred CondBr arm that only rematerializes constants

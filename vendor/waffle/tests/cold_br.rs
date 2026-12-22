@@ -218,8 +218,10 @@ fn read_i33(bytes: &[u8], pos: &mut usize) -> i64 {
 #[test]
 fn coldbr_makes_err_arm_bare() {
     let _g = ENV.lock().unwrap();
-    // WBRIF is default on and flattens the if this assertion looks for.
+    // WBRIF is default on and flattens the if this assertion looks for;
+    // WTHREAD drops the arm's `br` (it goes where the `if` falls anyway).
     std::env::set_var("PLIRON_WBRIF", "0");
+    std::env::set_var("PLIRON_WTHREAD", "0");
     std::env::set_var("PLIRON_WASM_COLDBR", "1");
     let mut module = Module::empty();
     let body = err_tail_body(&mut module);
@@ -227,6 +229,7 @@ fn coldbr_makes_err_arm_bare() {
     let bytes = body.compile().expect("compile").into_raw_body();
     std::env::remove_var("PLIRON_WASM_COLDBR");
     std::env::remove_var("PLIRON_WBRIF");
+    std::env::remove_var("PLIRON_WTHREAD");
     assert!(
         has_bare_if_br_arm(&bytes),
         "expected a bare br if-arm under COLDBR; bytes={:02x?}",

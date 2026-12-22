@@ -165,3 +165,31 @@ Speed (the guardrail):
 
 No divergence between bytes and cycles showed up, so there was no
 hot/cold decision to bring back.
+
+## Branch threading (`PLIRON_WTHREAD`)
+
+The `br`/`br_if` -> `br`/`end` classes are the other control-flow excess.
+The stackify tree knows where every `block` ends, so threading runs there:
+each label moves to the outermost label that is the same place, and a tail
+`br` that goes where the body falls anyway is dropped
+(`vendor/waffle/PLIRON_PATCH.md`). wpeep's unused-block elision then
+removes the blocks nobody names.
+
+| | bench module | real.sh module |
+|---|---:|---:|
+| with `PLIRON_WBACKBRIF` | 106,554 | 174,410 |
+| `PLIRON_WTHREAD=1` | 105,660 (-894) | 172,693 (-1,717) |
+
+Bench branch classes: `br` -> `end` 69 -> 3, `br_if` -> `end` 113 -> 51,
+`br`/`br_if` -> `br` 108 -> 33, tail `br`s that only fall through 16 -> 0.
+What is left is mostly made by wpeep after the tree (its `if` rewrites).
+
+Speed:
+- Kernels with `--perturb=8`: geomean 0.895 both ways, every interval
+  overlapping.
+- real.sh, two runs each: 1.182/1.181 against 1.184/1.185, 0 mismatches.
+
+The waffle test `cold_br.rs::coldbr_makes_err_arm_bare` checks a shape: an
+`if` arm that is a bare `br`. Threading drops that `br` because it only
+goes where the `if` falls, so the test pins `PLIRON_WTHREAD=0`, as it
+already pinned `PLIRON_WBRIF=0`.

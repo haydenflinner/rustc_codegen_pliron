@@ -1174,6 +1174,15 @@ time, memory, code size, stack frames) in ~20 min and writes
   within noise. `PLIRON_WBACKBRIF_LIMIT=N` bisects; the COALSTATS line's
   last column counts rewrites. Test `vendor/waffle/tests/wcoal_edge.rs`
   `back_edge_brif_random_cfgs`; `docs/history/2026-12-21-wasm-real-size.md`.
+- `PLIRON_WTHREAD=1` (vendored waffle, opt-in, 2026-12-21) — branch
+  threading on stackify's finished tree: every `br`/`br_if`/`br_table`
+  label moves to the outermost label that is the same place (a block's
+  end followed by `br k` or by an enclosing end), and a tail `br` to where
+  the body falls anyway goes; wpeep's elision then drops the blocks nobody
+  names. Typed `if`s are opaque. Wasm bench module 106,554 -> 105,660 B,
+  real.sh 174,410 -> 172,693 B, run time within noise. COALSTATS counts it
+  (last column). Test `vendor/waffle/tests/wcoal_edge.rs`
+  `branch_threading_random_cfgs`.
 - `PLIRON_COUNT_SWAP`, `PLIRON_BCHECK_FOLD_REVSUB`,
   `PLIRON_LOADPRE_LOOPGUARD` (default on since 2026-12-21, `=0` off) —
   `slice::reverse` vectorizes. `loopidiom::count` swaps the stay

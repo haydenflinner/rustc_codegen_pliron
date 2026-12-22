@@ -365,3 +365,35 @@ Wasm bench module 107,379 -> 106,554 B (`br` to a loop 303 -> 50,
 `br_if` to a loop 10 -> 263); `tests/wasm/real.sh` 175,574 -> 174,410 B.
 Kernel and real.sh run times are within noise
 (`docs/history/2026-12-21-wasm-real-size.md`).
+
+## `src/backend/stackify.rs` — branch threading on the tree (`PLIRON_WTHREAD=1`, opt-in, 2026-12-21)
+
+After the stackify rewrites, the bench module had branches to a `block`
+whose `end` is directly followed by `br` (23 `br`, 85 `br_if`), or by
+another `end` (69 and 113). It also had 16 `br`s that end a body and go
+where the body falls through anyway. LLVM has almost none of these.
+wpeep has no branch threading; its unused-block elision removes a block
+once nothing names it.
+
+`thread_branches` walks the finished tree with a frame stack. A frame's
+`canon` is the outermost frame whose label is the same place as its own.
+For a `block` (or an untyped `if`) that is what directly follows its
+`end`, skipping empty transfers: a `br k` there gives `k`'s canonical
+frame; a parent's end gives the parent's `canon` for a `block`/`if`, and,
+for a `loop`, where falling off the loop goes. Anything else leaves the
+frame as its own canon. A loop's label is its start and stays its own.
+Every `br`, `br_if`, back-edge `br_if` and `br_table` entry then names its
+target's canonical frame. A `br` that ends a body is dropped when its
+target is the same place as the body's fall-through, unless the element
+before it pushes values. Typed `if`s (`promote_if_results`) are opaque:
+no label threads into one, and nothing inside one falls into an outer
+label. Every other block type is empty, so either label sees the same
+operand stack.
+
+Test: `tests/wcoal_edge.rs::branch_threading_random_cfgs` (the 1,200
+random CFGs, knob off against on). It fails at seed 0 when a loop's label
+is treated as its end.
+
+Wasm bench module 106,554 -> 105,660 B (with `PLIRON_WBACKBRIF`); tail
+`br`s that only fall through 16 -> 0, `br` -> `end` 69 -> 3; real.sh
+174,410 -> 172,693 B. Run time within noise.
