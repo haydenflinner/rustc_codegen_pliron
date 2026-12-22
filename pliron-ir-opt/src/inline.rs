@@ -520,6 +520,38 @@ fn indirect_callee<'a>(ctx: &Context, st: &'a State, mut p: Value) -> Option<&'a
     None
 }
 
+/// `v` is a constant function or vtable address: a `Sym` constant or an
+/// `addressof`, through casts and through block parameters every
+/// predecessor feeds the same value (what an inlined body's params
+/// become). `PLIRON_INLINE_ONCE_DEVIRT`'s site test.
+fn const_fn_arg(ctx: &Context, st: &State, mut v: Value) -> bool {
+    let preds = Preds::new(ctx);
+    for _ in 0..8 {
+        if let Some(ConstVal::Sym { .. }) = st.consts.get(v) {
+            return true;
+        }
+        if let Some(b) = v.defining_block() {
+            match arg_src(ctx, &preds, b, v) {
+                Some(w) => {
+                    v = w;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let Some(d) = v.defining_op() else { return false };
+        if Operation::is_op::<pliron_llvm::ops::AddressOfOp>(d, ctx) {
+            return true;
+        }
+        if Operation::is_op::<BitcastOp>(d, ctx) || Operation::is_op::<AddrSpaceCastOp>(d, ctx) {
+            v = d.deref(ctx).get_operand(ctx, 0);
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 /// Callee-body facts the callsite score is computed from.
 struct CInfo {
     op: Ptr<Operation>,
@@ -592,6 +624,7 @@ fn callee_info(
     fold: usize,
     count_fp: bool,
     no_scaffold: u8,
+    dvirt_always: bool,
 ) -> Option<CInfo> {
     let f = &st.funcs[sym];
     if f.no_inline || f.linkage == Linkage::Preemptible || !has_body(ctx, f.op) {
@@ -709,14 +742,22 @@ fn callee_info(
     } else {
         n > limit && n <= limit.saturating_mul(bonus.max(fold))
     };
+    // `PLIRON_INLINE_ONCE_DEVIRT` reads `dvirt` whatever the size.
     if !want {
+        if dvirt_always
+            && !dvirt_tgt.is_empty()
+            && let Some(entry) = blocks_iter(ctx, f.op).next()
+        {
+            let params: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
+            ci.dvirt = devirt_params(ctx, &params, &dvirt_tgt);
+        }
         return Some(ci);
     }
     let params: Vec<Value> = match blocks_iter(ctx, f.op).next() {
         Some(entry) => entry.deref(ctx).arguments(ctx).collect(),
         None => return Some(ci),
     };
-    if model || bonus > 1 {
+    if model || bonus > 1 || dvirt_always {
         ci.dvirt = devirt_params(ctx, &params, &dvirt_tgt);
     }
     if model || fold > 1 {
@@ -1320,6 +1361,22 @@ pub fn with_loopeng_leaf_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
         }
     }
     let _g = Reset(TEST_LOOPENG_LEAF.with(|c| c.replace(Some(on))));
+    f()
+}
+
+thread_local! {
+    static TEST_ONCE_DEVIRT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override `PLIRON_INLINE_ONCE_DEVIRT` on the current thread for `f` (tests).
+pub fn with_once_devirt_for_test<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ONCE_DEVIRT.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Reset(TEST_ONCE_DEVIRT.with(|c| c.replace(Some(on))));
     f()
 }
 
@@ -2202,6 +2259,22 @@ pub fn run(
     // control loops keep mode 3's one-loop bar.
     let once_manyloops = once_mode == "4" || once_mode == "5";
     let once_calldense = once_mode == "5";
+    // `PLIRON_INLINE_ONCE_DEVIRT=1` (opt-in): modes 3-5 still take a
+    // single-caller callee with a loop into a caller with loops when the
+    // site devirtualizes it: a constant function address (a vtable) reaches
+    // a param that feeds the callee's indirect call target, and the site is
+    // outside the caller's loops. hashbrown's `reserve_rehash` calls
+    // `rehash_in_place(&dyn Fn)` with its `make_hasher` closure: out of
+    // line the closure lives in the caller's frame (its address escapes to
+    // the call), the resize loop next to it re-reads the `RandomState`
+    // keys through two slots for every element and recomputes the
+    // key-only start of SipHash. Inlined, the callback is a direct call,
+    // the closure is SROA'd, and the frozen `&RandomState` loads hoist
+    // (LLVM inlines it: one caller in the CGU). The body dies, so the
+    // module shrinks.
+    let once_devirt = TEST_ONCE_DEVIRT
+        .with(|c| c.get())
+        .unwrap_or_else(|| crate::env_is("PLIRON_INLINE_ONCE_DEVIRT", "1"));
     // `PLIRON_INLINE_FANIN=<m>` (0 = off; default 8 via DEFAULT_VALUES):
     // a callee is inlined at a plain site only while `its size x its
     // remaining call sites <= m x the site's threshold` — a fat helper
@@ -2538,11 +2611,13 @@ pub fn run(
     // `PLIRON_INLINE_SPECREF_MAX` (default 4096) caps the raw size of the
     // callees it looks at.
     let specref = model && specref_on();
-    // `PLIRON_INLINE_PROBE=<symbol substring>` (measurement probe, never a
-    // default): a callee whose symbol contains the substring scores as
-    // free at every site, so "what would inlining X buy" is one build.
-    // Every structural rule (recursion, EH, growth caps) still applies.
-    let probe: Option<&str> = crate::env_get("PLIRON_INLINE_PROBE").filter(|s| !s.is_empty());
+    // `PLIRON_INLINE_PROBE=<substr>[,<substr>..]` (measurement probe, never
+    // a default): a callee whose symbol contains one of the substrings
+    // scores as free at every site, so "what would inlining X buy" is one
+    // build. Every structural rule (recursion, EH, growth caps) still applies.
+    let probe: Vec<&str> = crate::env_get("PLIRON_INLINE_PROBE")
+        .map(|s| s.split(',').filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
     // `PLIRON_INLINE_NOPROBE=<substr>[,<substr>..]` (measurement probe,
     // never a default): a callee whose symbol contains one of the
     // substrings is never inlined, so "what does inlining X cost" is one
@@ -2911,6 +2986,7 @@ pub fn run(
                 fold,
                 leancost_fp > 0,
                 no_scaffold,
+                once_devirt,
             );
             if switchshape && let Some(ci) = info.as_ref() {
                 record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
@@ -3110,6 +3186,7 @@ pub fn run(
                             fold,
                             leancost_fp > 0,
                             no_scaffold,
+                            once_devirt,
                         );
                         if switchshape && let Some(ci) = info.as_ref() {
                             record_shape_bits(&mut comb_shape, ci.op, ci.nwarm, ci.nwarm_ops, ci.eh);
@@ -3206,6 +3283,22 @@ pub fn run(
                     // Which frame guard kept a single-caller callee from the
                     // free rule (`guard=` in the debug trace).
                     let mut free_guard = "-";
+                    // `PLIRON_INLINE_ONCE_DEVIRT`: a constant function
+                    // address reaches the callee's indirect-call param here.
+                    let devirt_site = once_devirt
+                        && (once_oneloop || once_manyloops)
+                        && !ci.dvirt.is_empty()
+                        && {
+                            let a = Operation::get_op::<CallOp>(op, ctx)
+                                .map(|c| c.args(ctx))
+                                .unwrap_or_default();
+                            ci.dvirt.iter().any(|&i| {
+                                a.get(i).is_some_and(|&v| const_fn_arg(ctx, st, v))
+                            })
+                        }
+                        && !loops
+                            .get_or_insert_with(|| loop_blocks(ctx, st, caller))
+                            .contains(&b);
                     let free = f.always_inline
                         || (once
                             && {
@@ -3278,6 +3371,7 @@ pub fn run(
                             && !(once_noloop
                                 && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op))
                             && !((once_oneloop || once_manyloops)
+                                && !devirt_site
                                 && callee_has_loop(ctx, st, &mut has_loop, cs, ci.op)
                                 && if once_manyloops {
                                     loops
@@ -3537,7 +3631,7 @@ pub fn run(
                     } else {
                         None
                     };
-                    let probed = probe.is_some_and(|p| cs.contains(p));
+                    let probed = probe.iter().any(|p| cs.contains(p));
                     let (sn, scalls) = if let Some(sized) = specref_here {
                         sized
                     } else if spec {
@@ -4284,13 +4378,14 @@ pub fn run(
                     }
                     if verbose {
                         if pliron_cfg::tracing_on() {
-                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: n={} calls={} warm={}/{} cost={cost} t={t}: {why} [lean={} single={} local={} taken={} callers={} rec={} used={} guard={free_guard} size={size}]",
+                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: n={} calls={} warm={}/{} cost={cost} t={t}: {why} [lean={} single={} local={} taken={} callers={} rec={} used={} guard={free_guard} dv={devirt_site}/{:?} size={size}]",
                                 st.cgu, ci.n, ci.ncalls, ci.nwarm, ci.nwarm_ops,
                                 if lean_n == usize::MAX { -1 } else { lean_n as i64 },
                                 single.contains(cs), f.linkage == Linkage::Local,
                                 adj.as_ref().is_some_and(|a| a.taken.contains(cs.as_str())),
                                 adj.as_ref().and_then(|a| a.callers(cs.as_str())).unwrap_or(0),
-                                rec_caller, free_used.contains(cs.as_str())
+                                rec_caller, free_used.contains(cs.as_str()),
+                                ci.dvirt
                             )
                         };
                     }
@@ -4762,7 +4857,7 @@ fn left_stats(
                     "target_feature"
                 } else if let Some(ci) = infos
                     .entry(cs.clone())
-                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false, 0))
+                    .or_insert_with(|| callee_info(ctx, st, cs, model, limit, bonus, fold, false, 0, false))
                     .as_ref()
                 {
                     if ci.eh && st.invokes.contains(op) {
@@ -6976,7 +7071,7 @@ builtin.module @m {
         );
         // Ops: k1, alloca, lifetime.start, store, br, load, lifetime.end, return (8 total).
         let c = |mode| {
-            let ci = callee_info(&ctx, &st, "f", true, 320, 1, 1, false, mode).unwrap();
+            let ci = callee_info(&ctx, &st, "f", true, 320, 1, 1, false, mode, false).unwrap();
             (ci.n, ci.nwarm_ops)
         };
         assert_eq!(c(0), (8, 8));

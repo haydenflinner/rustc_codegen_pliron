@@ -4097,3 +4097,152 @@ fn inline_loopeng_leaf_exempts_a_call_free_looping_leaf_from_the_engine_guard() 
     assert_eq!(run_case(true, true), 1, "an engine that calls out stays out of line under the knob");
     assert_eq!(run_case(false, true), 1);
 }
+
+/// `PLIRON_INLINE_ONCE_DEVIRT`: wasm's single-caller mode 3 keeps a callee
+/// with a loop out of a caller with a loop, unless the site hands the
+/// callee a constant vtable that feeds its indirect call (hashbrown's
+/// `reserve_rehash` -> `rehash_in_place(&dyn Fn)`). The vtable reaches the
+/// site through a block parameter, as it does once `reserve_rehash_inner`
+/// is inlined in the same round.
+#[test]
+fn inline_once_devirt_takes_a_looping_callee_whose_vtable_is_constant_at_the_site() {
+    use pliron_ir_opt::inline::{Mode, run, with_once_devirt_for_test};
+    use pliron_ir_opt::state::CallInfo;
+
+    const I64: &str = "builtin.integer i64";
+    const I1: &str = "builtin.integer i1";
+    const PTR: &str = "llvm.ptr (0)";
+    let ft_hook = format!("llvm.func <{I64}({I64}) variadic = false>");
+    let ft_rip = format!("llvm.func <{I64}({I64}, {PTR}, {I1}) variadic = false>");
+    let ft_stage = format!("llvm.func <{I64}({I64}, {PTR}, {I1}) variadic = false>");
+    let mut adds = format!("    a0 = llvm.add x, x <{{nsw=false,nuw=false}}> : {I64};\n");
+    for k in 1..300 {
+        adds.push_str(&format!(
+            "    a{k} = llvm.add a{}, x <{{nsw=false,nuw=false}}> : {I64};\n",
+            k - 1
+        ));
+    }
+    // `vt_src`: how `@stage` gets the vtable; `in_loop`: the site is in
+    // `@stage`'s loop.
+    let build_src = |vt_src: &str, in_loop: bool| {
+        let rip = format!(
+            "  llvm.func @rip: {ft_rip} [] {{\n  ^entry(x: {I64}, vt: {PTR}, c: {I1}):\n    fp = llvm.load vt : {PTR};\n{adds}    r = llvm.call fp (a299) : {ft_hook};\n    llvm.br ^hdr()\n  ^hdr():\n    llvm.cond_br if c ^hdr() else ^exit()\n  ^exit():\n    llvm.return r\n  }};\n"
+        );
+        let vt = match vt_src {
+            "const" => format!("    v = llvm.addressof @vtab : {PTR};\n"),
+            _ => format!("    v = llvm.load p : {PTR};\n"),
+        };
+        let stage = if in_loop {
+            format!(
+                "  llvm.func @stage: {ft_stage} [] {{\n  ^entry(x: {I64}, p: {PTR}, c: {I1}):\n{vt}    llvm.br ^hdr(v)\n  ^hdr(w: {PTR}):\n    s = llvm.call @rip (x, w, c) : {ft_rip};\n    llvm.cond_br if c ^hdr(w) else ^exit()\n  ^exit():\n    llvm.return x\n  }}\n"
+            )
+        } else {
+            format!(
+                "  llvm.func @stage: {ft_stage} [] {{\n  ^entry(x: {I64}, p: {PTR}, c: {I1}):\n{vt}    llvm.br ^pre(v)\n  ^pre(w: {PTR}):\n    s = llvm.call @rip (x, w, c) : {ft_rip};\n    llvm.br ^hdr()\n  ^hdr():\n    llvm.cond_br if c ^hdr() else ^exit()\n  ^exit():\n    llvm.return s\n  }}\n"
+            )
+        };
+        format!("\nbuiltin.module @m {{\n^block_0_0():\n{rip}{stage}}}\n")
+    };
+
+    // Direct calls of `@rip` left in `@stage`.
+    let run_case = |knob: bool, vt_src: &str, in_loop: bool| -> usize {
+        let ctx = &mut Context::new();
+        let ir = build_src(vt_src, in_loop);
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, &ir).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let mut st = State::default();
+        for fop in blocks(ctx, mop).into_iter().flat_map(|b| ops(ctx, b)) {
+            let Some(func) = Operation::get_op::<FuncOp>(fop, ctx) else {
+                continue;
+            };
+            let sym = func.get_symbol_name(ctx).to_string();
+            st.ident_to_sym.insert(sym.clone(), sym.clone());
+            st.funcs.insert(
+                sym.clone(),
+                FuncInfo {
+                    op: fop,
+                    ty: func.get_type(ctx).into(),
+                    // `@rip` is a private function with one call site.
+                    linkage: if sym == "rip" { Linkage::Local } else { Linkage::Export },
+                    exts: Exts::default(),
+                    no_inline: false,
+                    always_inline: false,
+                    inline_hint: false,
+                    cold: false,
+                    nounwind: false,
+                    odr: false,
+                    sret_ty: None,
+                    frozen: Vec::new(),
+                    noalias: Vec::new(),
+                    nonnull: Vec::new(),
+                    ret_nonnull: 0,
+                    nparams: 3,
+                    tail_cc: false,
+                    target_features: 0,
+                },
+            );
+        }
+        for fop in st.funcs.values().map(|fi| fi.op).collect::<Vec<_>>() {
+            for b in blocks(ctx, fop) {
+                for op in ops(ctx, b) {
+                    if let Some(c) = Operation::get_op::<CallOp>(op, ctx)
+                        && let Some(id) = c.get_attr_llvm_call_callee(ctx)
+                    {
+                        let callee_sym = AsRef::<str>::as_ref(id.as_ref()).to_string();
+                        let fn_ty = st.funcs[&callee_sym].ty;
+                        st.calls.insert(
+                            op,
+                            CallInfo {
+                                fn_ty,
+                                exts: Exts::default(),
+                                foreign: false,
+                                cc: None,
+                                tail: false,
+                                nocap: None,
+                                sret_nocap: false,
+                                arg_extent: None,
+                                arg_noalias: None,
+                                arg_byval_ro: None,
+                                arg_ro: None,
+                                bb: false,
+                                callee: Some(callee_sym),
+                                noret: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let mut adj = None;
+        with_once_devirt_for_test(knob, || {
+            // Wasm's small mode: `PLIRON_INLINE_ONCE_WASM=3` applies.
+            run(
+                ctx,
+                &mut st,
+                Mode {
+                    small: true,
+                    small_limit: 50,
+                    hot: 1,
+                },
+                None,
+                false,
+                None,
+                &mut adj,
+            );
+        });
+        blocks(ctx, st.funcs["stage"].op)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .filter(|&o| {
+                Operation::get_op::<CallOp>(o, ctx)
+                    .and_then(|c| c.get_attr_llvm_call_callee(ctx).map(|id| AsRef::<str>::as_ref(id.as_ref()) == "rip"))
+                    .unwrap_or(false)
+            })
+            .count()
+    };
+
+    assert_eq!(run_case(false, "const", false), 1, "mode 3 keeps a looping callee out of a looping caller");
+    assert_eq!(run_case(true, "const", false), 0, "a constant vtable at the site devirtualizes the callee: inline it");
+    assert_eq!(run_case(true, "load", false), 1, "a vtable loaded from memory devirtualizes nothing");
+    assert_eq!(run_case(true, "const", true), 1, "a site inside the caller's loop stays a call");
+}
