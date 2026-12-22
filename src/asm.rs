@@ -498,6 +498,10 @@ fn aarch64_stub_body(name: &str) -> Option<String> {
         ("sqrshrun", "srshl", "sqxtun"),
         ("uqshrun", "ushl", "uqxtn"),
         ("uqrshrun", "urshl", "uqxtn"),
+        // `rshrn` (`vrshrn_n_*`, no saturation): the rounded shift in full
+        // precision, then the low half of each lane, as Arm's `RShrN`.
+        // zune-jpeg's NEON IDCT; a `brk #1` until 2026-12-22 (stanza `rshrn`).
+        ("rshrn", "urshl", "xtn"),
     ];
     if let Some(&(_, sh, xt)) = SHRN.iter().find(|(n, ..)| *n == op) {
         let (d, s, g) = match suf {
