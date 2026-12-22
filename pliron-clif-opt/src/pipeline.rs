@@ -1358,11 +1358,6 @@ pub fn run_pipeline(p: &mut Pipe) {
     // immediate (clifpeep `amode_off_fits`; `PLIRON_BIGOFF=0` disables).
     // Not for wasm, whose host ISA is bookkeeping only.
     clifpeep::set_bigoff(p.target.is_aarch64() && !pliron_cfg::env_is("PLIRON_BIGOFF", "0"));
-    // `PLIRON_WASM_DIV64=1` (opt-in): no one-instruction i64 mulhi (wasm32)
-    // keeps i64 divisions by constants that `divconst` cannot narrow.
-    cranelift_codegen::pliron_set_div64_keep(
-        !p.target.mulhi64() && pliron_cfg::env_is("PLIRON_WASM_DIV64", "1"),
-    );
     // `inst_region` and the scoped-noalias seed are derived from keyed
     // inputs and used only by steps — never keyed themselves, never read
     // post-pipeline — so they seed lazily inside `run_steps` after the
@@ -3186,6 +3181,7 @@ fn s_egraph(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // stanzas and fuzz pass; on rust-compression it covers 994 of 925+
     // functions instead of 850 and halves the late sweep's survivors
     // again. `PLIRON_EGRAPH_SKIP_TRYCALL=1` restores the skip.
+    set_div64_keep(p);
     let skip_try = pliron_cfg::env_is("PLIRON_EGRAPH_SKIP_TRYCALL", "1");
     let unsupported = skip_try
         && p
@@ -3642,7 +3638,21 @@ fn s_bcheck(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+/// `PLIRON_WASM_DIV64` (default on, `=0` off): on a target with no
+/// one-instruction i64 mulhi (wasm32), i64 divisions by constants that
+/// `divconst` cannot narrow stay divisions, in `divconst` and in the
+/// egraph (`cranelift_codegen::pliron_set_div64_keep`). Read inside each
+/// step that depends on it: the step cache keys a step on the env reads
+/// made during it, and a read anywhere else let a `=0` build hit
+/// entries made with the knob on.
+fn set_div64_keep(p: &Pipe) {
+    cranelift_codegen::pliron_set_div64_keep(
+        !p.target.mulhi64() && pliron_cfg::env_is("PLIRON_WASM_DIV64", "1"),
+    );
+}
+
 fn s_divconst(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    set_div64_keep(p);
     // Where `umulhi.i64` is a synthesized sequence rather than one
     // `umulh`/`mul` (wasm32), divnarrow's i32 expansion wins.
     let k = divconst::run(&mut p.clctx.func, !p.target.mulhi64());
