@@ -3364,7 +3364,7 @@ fn s_ldrot(p: &mut Pipe, an: &mut Analysis) -> usize {
     // shared base from the loop.
     if k > 0 && p.flags.indvars && config().enabled("PLIRON_INDUCT2") && bisect("indvars2") {
         an.invalidate(&p.clctx.func);
-        indvars::run(&mut p.clctx.func, an, p.target.amode_scale(), p.derived);
+        indvars::run(&mut p.clctx.func, an, &p.target, p.derived);
     }
     k
 }
@@ -3456,7 +3456,7 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
         if p.dump {
             p.dump("licm (before indvars2)");
         }
-        indvars::run(&mut p.clctx.func, an, p.target.amode_scale(), p.derived);
+        indvars::run(&mut p.clctx.func, an, &p.target, p.derived);
     }
     if k > 0 && p.dump {
         p.dump("licm");
@@ -3716,7 +3716,7 @@ fn s_loopvec(p: &mut Pipe, an: &mut Analysis) -> usize {
     if k > 0 && p.flags.indvars && config().enabled("PLIRON_INDUCT2") && bisect("indvars2") {
         // loopvec rewrote the loop the cache describes.
         an.invalidate(&p.clctx.func);
-        indvars::run(&mut p.clctx.func, an, p.target.amode_scale(), p.derived);
+        indvars::run(&mut p.clctx.func, an, &p.target, p.derived);
     }
     k
 }
@@ -5843,7 +5843,7 @@ fn s_coldret(p: &mut Pipe, an: &mut Analysis) -> usize {
 /// host ISA purely for bookkeeping) pass their own `Pipe::amode_scale`.
 
 fn s_indvars(p: &mut Pipe, an: &mut Analysis) -> usize {
-    indvars::run(&mut p.clctx.func, an, p.target.amode_scale(), p.derived)
+    indvars::run(&mut p.clctx.func, an, &p.target, p.derived)
 }
 
 fn s_zipiv(p: &mut Pipe, an: &mut Analysis) -> usize {

@@ -60,7 +60,7 @@ fn shared_index_keeps_the_second_array_indexed() {
     unsafe { std::env::set_var("PLIRON_INDUCT2_SHARED", "1") };
     let mut f = cranelift_reader::parse_functions(SRC).unwrap().remove(0);
     let mut derived = pliron_clif_opt::vmap::VMap::default();
-    pliron_clif_opt::indvars::run(&mut f, &mut Analysis::default(), true, &mut derived);
+    pliron_clif_opt::indvars::run(&mut f, &mut Analysis::default(), &pliron_clif_opt::target::Target::host(), &mut derived);
     let mut b = settings::builder();
     b.enable("enable_verifier").unwrap();
     cranelift_codegen::verifier::verify_function(&f, &settings::Flags::new(b))

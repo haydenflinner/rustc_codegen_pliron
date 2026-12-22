@@ -1390,8 +1390,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   1.062x LLVM) but lz4 +3.73%, so neither is a default. Test
   `carbon_x64_parity::step_sink_moves_a_loop_step_below_its_folded_reads`;
   `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §8.
-- `PLIRON_INDUCT2_SHARED=1` (opt-in, 2026-12-22; targets with scaled
-  addressing) — `indvars` leaves `base + i*{1,2,4,8}` (memory only, or
+- `PLIRON_INDUCT2_SHARED=1|0` (2026-12-22; targets with scaled
+  addressing; `PLIRON_INDUCT2_SHARED_X64=1` the same on x86-64 only, where
+  it was measured; `PLIRON_INDUCT2_SHARED` set either way overrides it) —
+  `indvars` leaves `base + i*{1,2,4,8}` (memory only, or
   passed out of the loop) in `(base, i, K)` form even when a pointer would
   evict `base`, if another array indexed by the same `i` keeps its form:
   the index register stays anyway, so the pointer is a second induction

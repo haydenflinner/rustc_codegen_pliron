@@ -39,7 +39,7 @@ fn run(amode_scale: bool) -> Function {
     pliron_clif_opt::indvars::run(
         &mut f,
         &mut Analysis::default(),
-        amode_scale,
+        &if amode_scale { pliron_clif_opt::target::Target::host() } else { pliron_clif_opt::target::Target::wasm32() },
         &mut pliron_clif_opt::vmap::VMap::default(),
     );
     f
@@ -96,7 +96,7 @@ fn wasm_steps_a_reversed_index() {
     pliron_clif_opt::indvars::run(
         &mut f,
         &mut Analysis::default(),
-        false,
+        &pliron_clif_opt::target::Target::wasm32(),
         &mut pliron_clif_opt::vmap::VMap::default(),
     );
     let text = f.display().to_string();
@@ -112,7 +112,7 @@ fn native_keeps_a_reversed_index() {
     pliron_clif_opt::indvars::run(
         &mut f,
         &mut Analysis::default(),
-        true,
+        &pliron_clif_opt::target::Target::host(),
         &mut pliron_clif_opt::vmap::VMap::default(),
     );
     let text = f.display().to_string();

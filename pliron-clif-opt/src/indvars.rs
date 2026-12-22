@@ -511,8 +511,24 @@ fn base_live(
 /// array, then `ivrefold` rebased it on the other's byte offset (`base` back
 /// in the loop) and left `base + off + 8 <u end`, two `lea`s a trip on
 /// x86-64.
-static SHARED: pliron_cfg::EnvMemo<bool> =
-    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_INDUCT2_SHARED", "1"));
+///
+/// `PLIRON_INDUCT2_SHARED_X64=1` (opt-in) is
+/// the same on x86-64, where it was measured; `PLIRON_INDUCT2_SHARED=1` /
+/// `=0` turns it on / off on every target with scaled addressing.
+fn shared_on(target: &crate::target::Target) -> bool {
+    static ON: pliron_cfg::EnvMemo<Option<bool>> = pliron_cfg::EnvMemo::new(|| {
+        if pliron_cfg::env_is("PLIRON_INDUCT2_SHARED", "1") {
+            Some(true)
+        } else if pliron_cfg::env_is("PLIRON_INDUCT2_SHARED", "0") {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    static X64: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_INDUCT2_SHARED_X64", "1"));
+    (*ON).unwrap_or_else(|| *X64 && target.is_x64())
+}
 
 fn shared_index(
     func: &Function,
@@ -1516,6 +1532,7 @@ fn run_loop(
     lp: Loop,
     debug: bool,
     amode_scale: bool,
+    shared: bool,
     derived: &mut crate::vmap::VMap<Value>,
 ) -> usize {
     let h = la.loop_header(lp);
@@ -1680,8 +1697,7 @@ fn run_loop(
             {
                 continue;
             }
-            if amode_scale
-                && *SHARED
+            if shared
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && base.is_some()
                 && shared_index(func, &body, &targets, &target_order, *key)
@@ -2091,9 +2107,11 @@ fn rev_index_ptrs(
 pub fn run(
     func: &mut Function,
     an: &mut crate::pipeline::Analysis,
-    amode_scale: bool,
+    target: &crate::target::Target,
     derived: &mut crate::vmap::VMap<Value>,
 ) -> usize {
+    let amode_scale = target.amode_scale();
+    let shared = amode_scale && shared_on(target);
     let debug = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::indvars", tracing::Level::DEBUG);
     let mut n = 0;
@@ -2113,7 +2131,7 @@ pub fn run(
             break;
         };
         done.insert(la.loop_header(lp));
-        let m = run_loop(func, cfg, dt, la, lp, debug, amode_scale, derived);
+        let m = run_loop(func, cfg, dt, la, lp, debug, amode_scale, shared, derived);
         n += m;
         if m > 0 {
             an.invalidate(func);
@@ -4486,7 +4504,7 @@ mod tests {
 
         let mut an = crate::pipeline::Analysis::default();
         let mut derived = crate::vmap::VMap::default();
-        let changed = run(&mut func, &mut an, false, &mut derived);
+        let changed = run(&mut func, &mut an, &crate::target::Target::wasm32(), &mut derived);
         assert!(changed > 0, "expected stepped pointer param for base + off");
         // Only the pointer param should be added — never a shadow param for `off2 = off + 8`.
         assert_eq!(

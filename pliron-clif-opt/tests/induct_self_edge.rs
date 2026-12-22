@@ -71,7 +71,7 @@ block4(v30: i64):
 
     let mut an = Analysis::default();
     let mut derived = VMap::default();
-    let changed = indvars::run(&mut func, &mut an, true, &mut derived);
+    let changed = indvars::run(&mut func, &mut an, &pliron_clif_opt::target::Target::host(), &mut derived);
     assert!(changed > 0, "expected indvars to reduce v10 * 8:\n{}", func.display());
     assert_eq!(
         func.dfg.block_params(h).len(),
@@ -90,7 +90,7 @@ block4(v30: i64):
 
     // A second `indvars` round must NOT duplicate the derived param.
     an.invalidate(&func);
-    indvars::run(&mut func, &mut an, true, &mut derived);
+    indvars::run(&mut func, &mut an, &pliron_clif_opt::target::Target::host(), &mut derived);
     assert_eq!(
         func.dfg.block_params(h).len(),
         params_before + 1,

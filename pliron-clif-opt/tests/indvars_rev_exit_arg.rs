@@ -40,7 +40,7 @@ fn sub_passed_on_the_exit_edge_stays_defined() {
     let mut f = cranelift_reader::parse_functions(SRC).unwrap().remove(0);
     let mut derived = pliron_clif_opt::vmap::VMap::default();
     // `amode_scale` false is the wasm configuration.
-    pliron_clif_opt::indvars::run(&mut f, &mut Analysis::default(), false, &mut derived);
+    pliron_clif_opt::indvars::run(&mut f, &mut Analysis::default(), &pliron_clif_opt::target::Target::wasm32(), &mut derived);
     let mut b = settings::builder();
     b.enable("enable_verifier").unwrap();
     cranelift_codegen::verifier::verify_function(&f, &settings::Flags::new(b))
