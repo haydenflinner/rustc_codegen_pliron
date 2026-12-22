@@ -54,21 +54,21 @@ full logs: [`history/2026-12-21-final-ctime-v3-b475b154.md`](history/2026-12-21-
 
 **Overall 104** (was `101` at `1fab892e`, `100` at `70405d6b`). Every
 measured axis improved; `SPD` and `CMP` are now both decisively better
-than LLVM, and the worst axis (`SIZ 94`, `91` before `PLIRON_MERGEFN`
-on 2026-12-22, `88` before that) has total `ctime-v3` machine code
-**smaller than LLVM outright** (`0.9924x` before MERGEFN). Overall
-`104.1` with SIZ `94`.
+than LLVM, and the worst axis (`SIZ 95`; `94` before `PLIRON_MEMFAST_BARE`
+and `PLIRON_RA2_MOVEHINT`, `91` before `PLIRON_MERGEFN`, all 2026-12-22;
+`88` before that) has total `ctime-v3` machine code **smaller than LLVM
+outright** (`0.9924x` before MERGEFN). Overall `104.2` with SIZ `95`.
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **111** | **108** | **99** | **94** | **102** | *100 (carried)* |
+| **111** | **108** | **99** | **95** | **102** | *100 (carried)* |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
 | SPD runtime speed | 30 | 0.860 | 111 | native **0.811** (19 kernels; `varint_postcard 0.595`, `iterw 0.608`, `contains_rng 0.779`, `nbody 0.802`, `chars_ascii 0.095`) · wasm **0.912** (16 kernels; `matmul 0.476`, `tokenize 0.689`, `iterw 0.772`) |
 | CMP compile time | 15 | 0.898 | 108 | 14 inputs, `ctime-v3` (`v2 0.891`, `v1 0.810`; `miniz-oxide 0.63x`, `regex-wasm 0.68x`, `kernels-wasm 0.68x`, `regex-syntax 0.77x`, **`syn 0.85x`**, `num-bigint 0.89x`, `aho-corasick 0.92x`, `unicode-norm 0.92x`, `gimli 0.94x` — **9/14 inputs faster than LLVM**; `regex-automata 1.33x` the remaining outlier) |
 | MEM compile memory | 10 | 1.013 | 99 | peak RSS, 14 inputs, **`df1ce3e9` (`PLIRON_JEDECAY` on), `ctime.py --runs 3`** (`v2 1.014`, `v1 0.975`; was `1.087` / 94 at `b475b154`: jemalloc's 10 s retention of the main-thread arena returned, [`history/2026-12-21-compile-mem-fix.md`](history/2026-12-21-compile-mem-fix.md); `syn 0.83x`, `regex-wasm 0.90x`, `serde-derive 0.94x`, worst `num-bigint 1.26x`, `aho-corasick 1.16x`, `regex-syntax 1.15x`, the CGU-parallel IR in flight; the same run's CMP `0.887x`; the giant-`cgu-1` dsa crates measure **`0.930x` stock** under default-on `PLIRON_CHUNK`, see below) |
-| SIZ code size | 10 | 1.084 | 94 | machine code, 14 inputs `1.088x` (`ctime-v3`, `85cad8c4`, 2026-12-22: `v2 1.038`, `v1 1.003`) + wasm module `1.029`. Was `1.134x` on the 14 before `PLIRON_MERGEFN` (MergeFunctions with aliases at emission, default on, -53.3 KB on the sizgenus inputs, [`history/2026-12-22-native-siz-attack.md`](history/2026-12-22-native-siz-attack.md)). `syn 0.67x`, `gimli 0.83x`; worst `num-bigint 1.41x`, `aho-corasick 1.27x`, `regex-automata 1.26x`, `serde-json 1.25x` (was `1.39x`), `kernels 1.21x` |
+| SIZ code size | 10 | 1.077 | 95 | machine code, 14 inputs `1.080x` (`ctime-v3`, `707d74c5`, 2026-12-22: `v2 1.031`, `v1 0.999`; the same run's CMP `0.873x`, MEM `1.028x`) + wasm module `1.029`. `1.088x` at `85cad8c4` before `PLIRON_MEMFAST_BARE` (-9.2 KB) and `PLIRON_RA2_MOVEHINT` (-10.5 KB), [`history/2026-12-22-memcpy-frontier.md`](history/2026-12-22-memcpy-frontier.md); `1.134x` before `PLIRON_MERGEFN` (MergeFunctions with aliases at emission, default on, -53.3 KB on the sizgenus inputs, [`history/2026-12-22-native-siz-attack.md`](history/2026-12-22-native-siz-attack.md)). `syn 0.67x`, `gimli 0.82x`; worst `num-bigint 1.39x`, `aho-corasick 1.25x`, `regex-automata 1.25x`, `serde-json 1.24x` (was `1.39x`), `kernels 1.20x` |
 | STK stack frames | 15 | 0.969 | 102 | `regex-syntax`, 348 shared fns — beats LLVM |
 | COR correctness | 20 | *1.000* | *100* | *carried; at freeze `b475b154`: macOS gate **162/162**, `big-vps` x64 gate **161/161**, corpus `~9,600` fns `0` bad / `0` panic both platforms, `34/34` tier-1+2 crates `0` pliron-only failures* |
 
@@ -188,7 +188,18 @@ on 2026-12-22, `88` before that) has total `ctime-v3` machine code
   `xcgu-home`: not done). Entry alignment only where a loop is padded
   (`PLIRON_FNALIGN_LOOPONLY=1`, aarch64, -25.0 KB) is a cycles trade
   (rust-json +1.7%, rust-compression -1.0%) and stays opt-in
-  ([`history/2026-12-22-native-siz-attack.md`](history/2026-12-22-native-siz-attack.md)). Machine outlining is
+  ([`history/2026-12-22-native-siz-attack.md`](history/2026-12-22-native-siz-attack.md)).
+  The `memcpy` genus's speed/size frontier
+  ([`history/2026-12-22-memcpy-frontier.md`](history/2026-12-22-memcpy-frontier.md)):
+  only `PLIRON_MEMFAST_BARE` is free (sites without small tiers call libc
+  plainly, -9.2 KB, default on). Every tier outside loops costs 0.1-0.8% on
+  json/protobuf/pulldown/html, so the rest waits for B5's helper
+  convention. Today's outlined helper runs about 21 instructions a call
+  (json +7.2%). The argument-register shuffles are an artifact of
+  `arg_detach`'s copy plus no copy hint, not the ABI.
+  `PLIRON_RA2_MOVEHINT=2` (default on) cuts them on regex-automata
+  1,378 -> 1,020 (LLVM 274): -10.5 KB, pulldown -0.57%, compression
+  -0.32%, none worse. Machine outlining is
   not one of them: LLVM does none at `-O`, and our code repeats sequences
   less than LLVM's. num-bigint is `1.424x` on the pinned inputs (the
   `1.15x` in the SIZ row is stale).
