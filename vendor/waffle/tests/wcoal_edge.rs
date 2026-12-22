@@ -495,7 +495,7 @@ fn branch_threading_random_cfgs() {
 fn wbrif_modes_random_cfgs() {
     let modes: [[(&str, &str); 1]; 4] = [
         [("PLIRON_WBRIF", "0")],
-        [("PLIRON_WBRIF", "1")],
+        [("PLIRON_WBRIF", "all")],
         [("PLIRON_WBRIF", "lean")],
         [("PLIRON_WBRIF", "exit")],
     ];

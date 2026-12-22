@@ -300,12 +300,14 @@ impl<'a, 'b> Context<'a, 'b> {
         // of a loop (2026-12-22: bench -1,085 B, real.sh -1,399 B, kernel
         // times unchanged; `=0` and `=exit` lose hmget, hashmap and fib,
         // `=loop` fib).
+        // Default `=lean` since 2026-12-22; `=all` (or `=1`) the full
+        // rewrite it was before.
         match std::env::var_os("PLIRON_WBRIF").as_deref().and_then(|v| v.to_str()) {
             Some("0") => {}
             Some("exit") => rewrite_ifs_to_brif(&mut out, /* only_exits */ true, false, false),
             Some("loop") => rewrite_ifs_to_brif(&mut out, false, true, false),
-            Some("lean") => rewrite_ifs_to_brif_m(&mut out, false, true, false, true),
-            _ => rewrite_ifs_to_brif(&mut out, /* only_exits */ false, false, false),
+            Some("all" | "1") => rewrite_ifs_to_brif(&mut out, /* only_exits */ false, false, false),
+            _ => rewrite_ifs_to_brif_m(&mut out, false, true, false, true),
         }
         // PLIRON: promote If arms that both end in the same BlockParams
         // into a typed if (values on stack, one set after). Default on;
