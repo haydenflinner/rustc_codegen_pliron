@@ -542,6 +542,13 @@ fn bound_pairs(func: &mut Function, depth: u32) -> usize {
             return n;
         };
         let hbc = hit_call(func, &dom, term, hdest, &mats);
+        // The miss edge is another branch's `BlockCall`, and that branch
+        // may stay (its block has other predecessors): copy the handle and
+        // the two share one value list, so a later pass that edits one
+        // edge's arguments rewrites the other's too (cparm's parameter
+        // drops then indexed past the end of the emptied list: binggan's
+        // `LenWithoutControlChars`, x86-64).
+        let fbc = fbc.deep_clone(&mut func.dfg.value_lists);
         let ty = func.dfg.value_type(x);
         let mut pos = FuncCursor::new(func).at_inst(term);
         let k = pos.ins().iconst(ty, lo as i64);
@@ -713,6 +720,13 @@ fn range_unions(func: &mut Function, depth: u32) -> usize {
             return n;
         };
         let hbc = hit_call(func, &dom, term, hdest, &mats);
+        // The miss edge is another branch's `BlockCall`, and that branch
+        // may stay (its block has other predecessors): copy the handle and
+        // the two share one value list, so a later pass that edits one
+        // edge's arguments rewrites the other's too (cparm's parameter
+        // drops then indexed past the end of the emptied list: binggan's
+        // `LenWithoutControlChars`, x86-64).
+        let fbc = fbc.deep_clone(&mut func.dfg.value_lists);
         let ty = func.dfg.value_type(x);
         let mut pos = FuncCursor::new(func).at_inst(term);
         let dv = pos.ins().iconst(ty, d as i64);

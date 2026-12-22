@@ -1986,6 +1986,11 @@ pub fn run_named(p: &mut Pipe, name: &str) -> Option<usize> {
     let aprev = pliron_cfg::alloc_site_set(asite);
     let k = (s.run)(p, &mut Analysis::default());
     pliron_cfg::alloc_site_set(aprev);
+    if p.verify_full
+        && let Some((a, b)) = shared_block_call(&p.clctx.func)
+    {
+        panic!("{} left {a} and {b} sharing one branch argument list in `{}`", s.name, p.fname);
+    }
     Some(k)
 }
 
@@ -2390,6 +2395,34 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
             p.clctx.func.display()
         );
     }
+    if p.verify_full
+        && let Some((a, b)) = shared_block_call(&p.clctx.func)
+    {
+        panic!("{} left {a} and {b} sharing one branch argument list in `{}`", s.name, p.fname);
+    }
+}
+
+/// Two branch destinations holding the same `BlockCall` handle share one
+/// value list: an edit of one edge's arguments rewrites the other's
+/// (`rangefold` copied a surviving branch's miss edge; `cparm` then
+/// stripped it twice). Cranelift's verifier does not look for it, and the
+/// printed CLIF cannot show it. Checked under `PLIRON_VERIFY=full`.
+pub fn shared_block_call(func: &Function) -> Option<(Inst, Inst)> {
+    let mut seen: FxHashMap<cranelift_codegen::ir::BlockCall, Inst> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            for bc in func.dfg.insts[i]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if let Some(prev) = seen.insert(*bc, i)
+                    && prev != i
+                {
+                    return Some((prev, i));
+                }
+            }
+        }
+    }
+    None
 }
 
 // Late dispatch merge: `edgespec`/`bittab` leave a dispatch block whose
