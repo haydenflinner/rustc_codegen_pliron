@@ -657,6 +657,21 @@ time, memory, code size, stack frames) in ~20 min and writes
   target-wide `FNMAX=800` cost rust-compression +0.567% exact
   instructions (`docs/history/2026-12-22-wasm-op-genus.md`, which also
   has the genus table of real.sh's op-count excess).
+- `PLIRON_INLINE_ONCE_DEVIRT` (default on since 2026-12-22, `=0` off;
+  read only in single-caller modes 3-5, so wasm by default) — a
+  single-caller callee with a loop goes into a caller with loops when the
+  site, outside the caller's loops, passes a constant function or vtable
+  address (followed through casts and uniform block parameters) to a
+  param that feeds the callee's indirect call. hashbrown's
+  `reserve_rehash` -> `rehash_in_place(&dyn Fn)`: out of line the hasher
+  closure is in memory and the resize loop reloads the `RandomState` keys
+  per element. Wasm hashmap +2.1% -> 0.0% against LLVM (perturb=8),
+  module -1,279 B (only the rehash bodies change), real.sh -436 B. The
+  `inline` debug trace prints `dv=<site>/<params>`. `PLIRON_INLINE_PROBE`
+  takes a comma list too. Test
+  `inline_once_devirt_takes_a_looping_callee_whose_vtable_is_constant_at_the_site`
+  (`pliron-ir-opt/tests/carbon_toml_syn.rs`);
+  `docs/history/2026-12-22-wasm-hashmap-attrib.md`.
 - `PLIRON_INLINE_V8CAP=<lean ops>` (opt-in, wasm, 2026-11-17): the
   inliner refuses an inline that would take a caller from at most that
   many `lean_cost` ops past it, when the caller has at least

@@ -1435,6 +1435,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // all 19 workloads equal, the 14 like-for-like rows 1.063 -> 1.061
     // against LLVM; the wasm kernel module is byte-identical.
     "PLIRON_INLINE_RECX_WASM",
+    // 2026-12-22, read only in the single-caller modes 3-5 (wasm's
+    // default `PLIRON_INLINE_ONCE_WASM=3`; native's mode 1 has no loop
+    // rule): a looping single-caller callee goes into a looping caller when
+    // the site, outside the caller's loops, hands it a constant vtable for
+    // its indirect call. hashbrown's `rehash_in_place(&dyn Fn)`: wasm
+    // hashmap +2.1% -> 0.0% vs LLVM (perturb=8), module -1,279 B, only the
+    // rehash bodies change; real.sh -436 B
+    // (docs/history/2026-12-22-wasm-hashmap-attrib.md).
+    "PLIRON_INLINE_ONCE_DEVIRT",
     // 2026-11-16, the dsa wasm module (docs/history/2026-11-16-wasm-night.md,
     // "dsa, performance"). Gate and `harness/crates.py --tier 1` clean
     // with both on; the wasm kernels are unchanged (geomean 0.931 ->

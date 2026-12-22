@@ -627,6 +627,14 @@ Kernel chapter close, scoreboard at `0efaae88`
   - native cycles: eqbug 1.10x and chars_mixed 1.05x;
   - wasm: parse_only +4.0% (the pad=1 mode only), strwork +2.7%,
     chars_mixed +2.0% and nbody +1.2%.
+- **wasm hashmap** (2026-12-22): +2.1% -> **0.0%** against LLVM
+  (`--perturb=8`), with `PLIRON_INLINE_ONCE_DEVIRT` default on. The gap
+  was hashbrown's resize, not the probe loop: `rehash_in_place(&dyn Fn)`
+  stayed a call (wasm single-caller mode 3 refuses a looping callee in a
+  looping caller), so the hasher closure lived in memory and the resize
+  loop reloaded the `RandomState` keys per element. Executed wasm ops at 3
+  rounds 16.50M -> 15.95M (LLVM 14.71M), module -1,279 B, no other kernel
+  changes (`history/2026-12-22-wasm-hashmap-attrib.md`).
 
 **wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 
