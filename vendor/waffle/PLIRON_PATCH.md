@@ -177,6 +177,31 @@ page failed). `validate_load_sinks` now drops such loads from the tree
 its 64-step walk. Regression: `tests/wasm/smoke/raw.rs`, compiled with
 `PLIRON_OPT_BISECT=0`.
 
+## `src/backend/treeify.rs` — single-use effectful values in their consumer's tree (`PLIRON_WTREE_EFFECT=1`, opt-in, 2026-12-22)
+
+`is_movable` gains `effects_ok`: under the knob every single-result op
+(a call, a division, `global.get`, `memory.size`) may be owned by its
+consumer's tree, as loads are. `validate_load_sinks` checks every owned
+value that is not pure: a load may still pass pure ops and other loads
+(`bad`), anything else pure ops only (`impure`, which counts loads too).
+A call result used once by the next instruction took a `local.set` and
+a `local.get` (`call g; local.set 1; local.get 1; local.get 0; i32.sub`).
+
+Under the knob a tree whose root is rematerialized at its one use (an
+edge-only pure value: `remat_once`), when that use is an argument of the
+def block's own `return` or `br`, counts as emitted once at the end of
+the block (position `insts.len()`). Such a root was treated like any
+remat, emitted at every use, and dropped every impure value under it:
+`return (call h) - d`. Roots used by `br_if`/`br_table` arguments stay
+excluded (the arguments are evaluated before the condition).
+
+Wasm bench module 102,381 -> 102,102 B, `tests/wasm/real.sh`
+165,505 -> 165,162 B (both with `PLIRON_WASM_DIV32` and
+`PLIRON_WASM_IFARM`), run time within noise. Test
+`tests/tree_effect.rs` (a call whose result feeds the next op, a load
+between two calls that must not move: reference results with the knob on
+and off, and a smaller module with it on).
+
 ## Shared `br_table` edge blocks (`PLIRON_WASM_BRTAB_SHARE`, default on since 2026-11-17, `=0` off)
 
 `backend/stackify.rs` `do_branch_select` wraps the `br_table` in one

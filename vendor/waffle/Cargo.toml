@@ -64,6 +64,10 @@ name = "brtab_share"
 path = "tests/brtab_share.rs"
 
 [[test]]
+name = "tree_effect"
+path = "tests/tree_effect.rs"
+
+[[test]]
 name = "maxssa_cut"
 path = "tests/maxssa_cut.rs"
 

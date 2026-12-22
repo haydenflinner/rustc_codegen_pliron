@@ -74,8 +74,17 @@ impl Trees {
         let mut owned = HashMap::default();
         let mut remat = HashSet::default();
         let mut multi_use = HashSet::default();
+        // PLIRON: values rematerialized at their one use, an edge or
+        // terminator argument (emitted exactly once, at the terminator).
+        let mut remat_once: HashSet<Value> = HashSet::default();
         // PLIRON: read once per pass.
         let loads_ok = !std::env::var_os("PLIRON_WTREELOAD").is_some_and(|v| v == "0");
+        // PLIRON: `PLIRON_WTREE_EFFECT=1`: any single-result op (a call, a
+        // division, `global.get`, `memory.size`) may sit in its consumer's
+        // tree too, when only pure ops lie between it and the root
+        // (`validate_sinks`). Without it a call result used once by the
+        // next instruction took a `local.set` and a `local.get`.
+        let effects_ok = std::env::var_os("PLIRON_WTREE_EFFECT").is_some_and(|v| v == "1");
         // PLIRON: keep a tree from pulling a def into a loop it sits
         // outside of — a single-use invariant licm hoisted would otherwise
         // be re-emitted at its in-loop use. `PLIRON_WTREE_LOOP=0` off.
@@ -111,7 +120,7 @@ impl Trees {
                             } else if let Some(old_owner) = owner.remove(&arg) {
                                 owned.remove(&old_owner);
                                 multi_use.insert(arg);
-                            } else if Self::is_movable(body, arg, loads_ok) {
+                            } else if Self::is_movable(body, arg, loads_ok, effects_ok) {
                                 // A use this tree can't serve still counts:
                                 // `multi_use` stops a later use owning it.
                                 if nest
@@ -236,6 +245,7 @@ impl Trees {
                 if iu == 0 && tu == 1 {
                     if !cond_arg[v.index()] {
                         remat.insert(v);
+                        remat_once.insert(v);
                     }
                     continue;
                 }
@@ -260,8 +270,14 @@ impl Trees {
         // divides, and any other effect block the sink. The root must
         // also be in the def's own block: sinking onto a successor's
         // path would execute the load on edges that never reached it.
-        if loads_ok {
-            Self::validate_load_sinks(body, &mut owner, &mut owned, &remat);
+        if loads_ok || effects_ok {
+            Self::validate_load_sinks(
+                body,
+                &mut owner,
+                &mut owned,
+                &remat,
+                effects_ok.then_some(&remat_once),
+            );
         }
 
         Trees {
@@ -286,8 +302,16 @@ impl Trees {
         owner: &mut HashMap<Value, ValueArg>,
         owned: &mut HashMap<ValueArg, Value>,
         remat: &HashSet<Value>,
+        remat_once: Option<&HashSet<Value>>,
     ) {
+        // Every owned value that is not pure is checked: a load may pass
+        // pure ops and other loads, anything else (a call, a division,
+        // `global.get`) pure ops only.
         let is_load = |v: Value| match &body.values[v] {
+            &ValueDef::Operator(op, _, _) => !op.is_pure(),
+            _ => false,
+        };
+        let is_real_load = |v: Value| match &body.values[v] {
             &ValueDef::Operator(op, _, _) => op.is_load(),
             _ => false,
         };
@@ -319,15 +343,43 @@ impl Trees {
             for (i, &iv) in insts.iter().enumerate() {
                 pos.insert(iv, i);
             }
-            // bad[i] = count of non-(pure|load) insts in insts[..i).
+            // bad[i] = count of non-(pure|load) insts in insts[..i);
+            // impure[i] = count of non-pure insts (loads too).
             let mut bad = Vec::with_capacity(insts.len() + 1);
+            let mut impure = Vec::with_capacity(insts.len() + 1);
             bad.push(0usize);
+            impure.push(0usize);
             for &iv in insts.iter() {
-                let b = match &body.values[iv] {
-                    &ValueDef::Operator(op, _, _) if op.is_pure() || op.is_load() => 0,
-                    _ => 1,
+                let (b, m) = match &body.values[iv] {
+                    &ValueDef::Operator(op, _, _) if op.is_pure() => (0, 0),
+                    &ValueDef::Operator(op, _, _) if op.is_load() => (0, 1),
+                    _ => (1, 1),
                 };
                 bad.push(bad.last().unwrap() + b);
+                impure.push(impure.last().unwrap() + m);
+            }
+            // Roots emitted once at this block's `return`/`br`.
+            let mut once_at_end: HashSet<Value> = HashSet::default();
+            if let Some(once) = remat_once {
+                match &body.blocks[db].terminator {
+                    crate::ir::Terminator::Return { values } => {
+                        for &u in values {
+                            let u = body.resolve_alias(u);
+                            if once.contains(&u) {
+                                once_at_end.insert(u);
+                            }
+                        }
+                    }
+                    crate::ir::Terminator::Br { target } => {
+                        for &u in &target.args {
+                            let u = body.resolve_alias(u);
+                            if once.contains(&u) {
+                                once_at_end.insert(u);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             let mut unown = Vec::new();
             for v in vs {
@@ -344,15 +396,32 @@ impl Trees {
                     }
                 }
                 // (A chain longer than the walk has an unknown root.)
-                if rematted || owner.contains_key(&root) {
+                if owner.contains_key(&root) {
                     unown.push(v);
                     continue;
                 }
-                let (Some(&p), Some(&q)) = (pos.get(&v), pos.get(&root)) else {
+                // PLIRON: under `PLIRON_WTREE_EFFECT=1` a tree whose root
+                // is rematerialized at its one use, an argument of this
+                // block's own `return` or `br` (no condition is evaluated
+                // there), runs once, at the end of the block: its
+                // position is `insts.len()`. Intermediate nodes are never
+                // rematted (`remat` skips owned values).
+                let at_end = rematted && once_at_end.contains(&root) && pos.contains_key(&root);
+                if rematted && !at_end {
+                    unown.push(v);
+                    continue;
+                }
+                let q_end = at_end.then_some(insts.len());
+                let (Some(&p), Some(q)) = (pos.get(&v), q_end.or_else(|| pos.get(&root).copied())) else {
                     unown.push(v);
                     continue;
                 };
-                if p >= q || bad[q] - bad[p + 1] != 0 {
+                let blocked = if is_real_load(v) {
+                    bad[q] - bad[p + 1]
+                } else {
+                    impure[q] - impure[p + 1]
+                };
+                if p >= q || blocked != 0 {
                     unown.push(v);
                 }
             }
@@ -370,11 +439,12 @@ impl Trees {
         }
     }
 
-    fn is_movable(body: &FunctionBody, value: Value, loads_ok: bool) -> bool {
+    fn is_movable(body: &FunctionBody, value: Value, loads_ok: bool, effects_ok: bool) -> bool {
         Self::is_single_output_op(body, value)
-            // PLIRON: loads are tentatively movable; unsafe sinks are
-            // reverted by `validate_load_sinks`.
-            .map(|op| op.is_pure() || (loads_ok && op.is_load()))
+            // PLIRON: loads (and, under `PLIRON_WTREE_EFFECT=1`, every
+            // other single-result op) are tentatively movable; unsafe
+            // sinks are reverted by `validate_load_sinks`.
+            .map(|op| op.is_pure() || (loads_ok && op.is_load()) || effects_ok)
             .unwrap_or(false)
     }
 }
