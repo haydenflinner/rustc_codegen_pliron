@@ -1754,6 +1754,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // across 77 fns, all shrinks, diff+gate clean under the flag
     // (FindMatchLengthWithLimitMin4 872->696 emitted).
     "PLIRON_LDMERGE",
+    // ldmerge walks through constant `band`s that clear no bit the tree
+    // under them can set (slotprom's byte inserts into a promoted word:
+    // `u32::from_le_bytes([c[4i], ..])`). real.sh sha256 30 load8 -> 0,
+    // module -270 B; wasm bench module and the eight held-out native
+    // binaries byte-identical; gate --full clean under the flag
+    // (2026-12-21).
+    "PLIRON_LDMERGE_MASK",
     // Adjacent `store.i8` pairs fed by adjacent `load.i8`s (scalarized
     // 2-byte aggregate copies, sort-element swaps) -> `load.i16`/
     // `store.i16` (LLVM's MergeConsecutiveStores). regex-syntax
