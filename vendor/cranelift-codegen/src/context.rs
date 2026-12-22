@@ -339,6 +339,9 @@ impl Context {
         // strand a later use past a `rotl`-like op, forcing a live-range
         // copy at codegen.
         self.lastuse_schedule();
+        if opt_level != OptLevel::None {
+            self.step_sink();
+        }
 
         if *POSTOPT.get_or_init(|| std::env::var_os("PLIRON_POSTOPT").is_some()) {
             eprintln!(
@@ -977,6 +980,162 @@ impl Context {
         }
         if any {
             self.func.dfg.resolve_all_aliases();
+        }
+    }
+
+    /// PLIRON (`PLIRON_STEPSINK=1`, opt-in): a loop step `s = p + k` (or
+    /// `p - k`) that the block passes on an edge, with `p` a parameter of
+    /// that block, moves down to its first use when every read of `p` in
+    /// the block comes before that use. `s` then is `p`'s last use and
+    /// lowers in place (`add $1, %r`) instead of into a second register
+    /// (`lea 1(%r), %r2`) and a back-edge copy (`mov %r2, %r`).
+    ///
+    /// The egraph's elaborator already places a pure inst at its use; this
+    /// is for the functions it skips (`egraph_safe`: a live `i128`, as in
+    /// num-bigint's `mac_with_carry` loops, where `Range::next` leaves
+    /// `i + 1` at the top of the body). A read of `p` counts where the
+    /// machine reads it: `p * {1,2,4,8}`, `p << {0..3}` and `base + p`
+    /// fold into the addressing mode of the loads and stores that use
+    /// them, so `p` is live until the last of those, not until the
+    /// multiply. A parameter read outside the block, or passed on an
+    /// edge, is never moved past. One pass over each block; linear.
+    fn step_sink(&mut self) {
+        use crate::ir::{Block, BlockArg, Inst, InstructionData, Opcode, Value, ValueDef};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_STEPSINK").as_deref() == Ok("1")) {
+            return;
+        }
+        // Every reading inst of every value, branch arguments included.
+        let mut uses: FxHashMap<Value, Vec<Inst>> = FxHashMap::default();
+        for b in self.func.layout.blocks() {
+            for inst in self.func.layout.block_insts(b) {
+                for a in self.func.dfg.inst_values(inst) {
+                    uses.entry(self.func.dfg.resolve_aliases(a)).or_default().push(inst);
+                }
+            }
+        }
+        let iconst = |func: &crate::ir::Function, v: Value| -> Option<i64> {
+            let i = func.dfg.value_def(func.dfg.resolve_aliases(v)).inst()?;
+            match func.dfg.insts[i] {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        let mut pos: FxHashMap<Inst, u32> = FxHashMap::default();
+        let mut moves: Vec<(Inst, Inst)> = Vec::new();
+        let blocks: Vec<Block> = self.func.layout.blocks().collect();
+        for block in blocks {
+            let Some(term) = self.func.layout.last_inst(block) else { continue };
+            if self.func.dfg.block_params(block).is_empty() {
+                continue;
+            }
+            pos.clear();
+            for (k, inst) in self.func.layout.block_insts(block).enumerate() {
+                pos.insert(inst, k as u32);
+            }
+            // The last position in `block` where the machine reads `v`
+            // through `u` (`None`: past the block).
+            let reach = |func: &crate::ir::Function, pos: &FxHashMap<Inst, u32>, u: Inst, v: Value| -> Option<u32> {
+                let pu = *pos.get(&u)?;
+                // A plain read, or `v` handed on an edge.
+                let folds = match func.dfg.insts[u] {
+                    InstructionData::Binary { opcode: Opcode::Imul, args } => {
+                        func.dfg.resolve_aliases(args[0]) == v
+                            && matches!(iconst(func, args[1]), Some(1 | 2 | 4 | 8))
+                    }
+                    InstructionData::Binary { opcode: Opcode::Ishl, args } => {
+                        func.dfg.resolve_aliases(args[0]) == v && matches!(iconst(func, args[1]), Some(0..=3))
+                    }
+                    InstructionData::Binary { opcode: Opcode::Iadd, .. } => true,
+                    _ => false,
+                };
+                if u == term {
+                    // `v` passed to a successor stays live past the block.
+                    return None;
+                }
+                if !folds {
+                    return Some(pu);
+                }
+                // The address chain: `v * s`, then `base + v * s`, read
+                // by the accesses that fold it.
+                let mut last = pu;
+                let r = func.dfg.first_result(u);
+                for &w in uses.get(&r).map(|x| x.as_slice()).unwrap_or(&[]) {
+                    let pw = *pos.get(&w)?;
+                    if w == term {
+                        return None;
+                    }
+                    last = last.max(pw);
+                    if let InstructionData::Binary { opcode: Opcode::Iadd, .. } = func.dfg.insts[w] {
+                        let r2 = func.dfg.first_result(w);
+                        for &x in uses.get(&r2).map(|x| x.as_slice()).unwrap_or(&[]) {
+                            let px = *pos.get(&x)?;
+                            if x == term {
+                                return None;
+                            }
+                            last = last.max(px);
+                        }
+                    }
+                }
+                Some(last)
+            };
+            for inst in self.func.layout.block_insts(block) {
+                if inst == term {
+                    break;
+                }
+                let InstructionData::Binary { opcode: Opcode::Iadd | Opcode::Isub, args } = self.func.dfg.insts[inst]
+                else {
+                    continue;
+                };
+                let p = self.func.dfg.resolve_aliases(args[0]);
+                if !matches!(self.func.dfg.value_def(p), ValueDef::Param(b, _) if b == block)
+                    || iconst(&self.func, args[1]).is_none()
+                {
+                    continue;
+                }
+                let s = self.func.dfg.first_result(inst);
+                // `s` is carried on an edge out of the block.
+                let carried = self.func.dfg.insts[term]
+                    .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
+                    .iter()
+                    .any(|bc| {
+                        bc.args(&self.func.dfg.value_lists)
+                            .any(|a| matches!(a, BlockArg::Value(a) if self.func.dfg.resolve_aliases(a) == s))
+                    });
+                if !carried {
+                    continue;
+                }
+                let ps = pos[&inst];
+                // First use of `s` in the block (the terminator at the latest).
+                let Some(first) = uses[&s].iter().filter_map(|u| pos.get(u).map(|&q| (q, *u))).min() else {
+                    continue;
+                };
+                // Last machine read of `p` other than `s` itself.
+                let mut lastp = 0u32;
+                let mut ok = true;
+                for &u in uses.get(&p).map(|x| x.as_slice()).unwrap_or(&[]) {
+                    if u == inst {
+                        continue;
+                    }
+                    match reach(&self.func, &pos, u, p) {
+                        Some(q) => lastp = lastp.max(q),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && lastp > ps && lastp < first.0 {
+                    moves.push((inst, first.1));
+                }
+            }
+            for &(inst, before) in &moves {
+                self.func.layout.remove_inst(inst);
+                self.func.layout.insert_inst(inst, before);
+            }
+            moves.clear();
         }
     }
 

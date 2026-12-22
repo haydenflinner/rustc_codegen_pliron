@@ -650,3 +650,145 @@ the opt-in commit + the flip).
 - aarch64 and wasm: unchanged by construction (the flag is false off
   x86-64). The macOS `quick.py` (16 steps, unit tests included) passed
   on the opt-in commit.
+
+## 8. bigint_modpow, second pass: the residual after `IVPTR_X64IDX`
+
+Main at `5fea4836`, Linux x86-64 (i7-7700), exact `instructions:u`:
+ours 530.18M, LLVM 461.21M, **1.150x** (checksums equal). Callgrind:
+
+| function | ours | LLVM | delta |
+|---|---|---|---|
+| `num_bigint::biguint::monty::montgomery` | 509.29M | 444.73M | +64.56M |
+| `division::div_rem_core` | 10.16M | 7.09M | +3.07M |
+| `mac_digit` (LLVM: `mac3`) | 3.16M | 2.40M | +0.76M |
+
+Inside `montgomery`, by execution count (`--dump-instr`, joined with
+`objdump`):
+
+| block | trips | ours | LLVM | delta |
+|---|---|---|---|---|
+| the two `add_mul_vvw` limb loops | 19,046,400 each | 25 | 22 | +57.14M |
+| the outer loop | 595,200 | 45 | 39 | +3.57M |
+| a saturated-end block on the outer path | 576,600 | 5 | (1) | +2.32M |
+| setup and the rest | | | | +1.5M |
+
+### 8.1 The genera the dispatch named
+
+- **(a) The mul/adc chain is LLVM's.** Both limb loops are `mov; mul;
+  add; adc $0; add; adc $0; mov` with no flag round trip, on both sides.
+  The first loop (`block104`) is 11 instructions, as LLVM's. The whole
+  gap is the second loop (`block419`), 14 instructions against 11, around
+  the chain.
+- **(b) Limb memory is not the shape here.** `z.data` is a heap `Vec`, and
+  LLVM loads and stores every limb every trip too. Nothing would scalarize.
+- **(c) `mul_pow2` and limb shifts are not hot in this workload.** They
+  appear nowhere in either profile above 0.2%.
+- **wasm overlap: none.** num-bigint uses `u64` digits only when
+  `target_pointer_width = "64"`. On wasm32 the multiply-add is `u32 *
+  u32 -> u64`, with no `i128`, so 8.3's cause does not exist there.
+  `Big32x40` (core's `u32`-limb bignum behind strwork) has no `i128` on
+  any target. 8.2's `indvars` rule is native-only (`amode_scale`).
+
+### 8.2 Loop B: three extra instructions, three causes
+
+```
+ours (14)                              LLVM (11)
+lea  (%r14,%r11),%rax                  mov  %rsi,%rax
+mov  (%rax),%rax                       mulq (x,i,8)
+mul  %r8                               add  (z,i,8),%rax
+mov  %rdx,%r10                         adc  $0,%rdx
+add  (%rcx,%r11),%rax                  add  %r8,%rax
+adc  $0,%r10                           mov  %rax,(z,i,8)
+add  %r9,%rax                          lea  1(%rbx),%rbx
+adc  $0,%r10                           mov  %rdx,%r8
+mov  %rax,(%rcx,%r11)                  adc  $0,%r8
+lea  8(%r14,%r11),%rax                 cmp
+add  $8,%r11                           jne
+cmp  %rsi,%rax
+mov  %r10,%r9
+jb
+```
+
+1. **`indvars2` makes it a pointer loop, and the pointer does not stay.**
+   - The second `indvars` round (inside `s_licm`, `PLIRON_INDUCT2`)
+     turns both limb addresses `base + i*8` into stepped pointers. One
+     reaches the conversion because `mem_addr_only` rejects it: the address
+     is also passed to a block parameter, the slice iterator's position
+     handed to the exit block, which no longer reads it (`sameargs` drops it
+     later). The other base is evicted from the loop (the `evicts_base`
+     exception).
+   - The end test `i < n` becomes `p < select(ovf, -1, base + n*8)`.
+   - `ivrefold` then rebases the pointer onto `base + off`. `base` is back
+     in the loop, and the access no longer folds: `lea; mov (%rax)`, and
+     `lea 8(..); cmp` at the end.
+   - `PLIRON_INDUCT2=0`: bigint 530.18M -> 511.13M (-3.59%, exactly one
+     instruction a trip). `X64_SUAMODE_LEA=1` (3.1 item 2) removes the same
+     instruction from the other side (-19.05M).
+2. **The step is computed at the top of the body.**
+   - The function has a live `i128` (`(a as u128) * (b as u128) + c as
+     u128 + carry as u128`, num-bigint's `mac_with_carry`). `egraph_safe`
+     refuses it (`egsafe: insts 2030 wide 16 first v1090: i128 =
+     uextend`), so `montgomery` gets **no egraph at all**, neither the
+     pipeline's nor the compile path's.
+   - Nothing then places `Range::next`'s `i + 1` at its use. On x86-64,
+     `i` is still read by the scaled accesses after it, so the step is a
+     `lea 1(%r), %r2` into another register and a `mov` on the back edge.
+   - `wide128` would split the multiplies, but it leaves `montgomery` alone
+     on purpose: aarch64 blind-sig +2.9..12.7%, in the module's notes.
+     `WIDE128_FNMAX=100000` changes nothing either: there are `i128` adds,
+     so `MULUNLOCK` does not apply.
+3. **One regalloc copy of the high word.** The first loop keeps it in
+   `%rdx` (`adc $0, %rdx`, one `mov` at the end). The second moves it to
+   `%r8` right after `mul` and to the carry register at the end. Not
+   attributed further.
+
+### 8.3 `PLIRON_STEPSINK=1` (opt-in)
+
+- Vendored compile path, after `lastuse_schedule`
+  (`Context::step_sink`, `vendor/cranelift-codegen/PLIRON_PATCH.md`).
+- `s = p +- k`, passed on an edge, moves down to its first use when every
+  read of `p` comes before that use. A read through `p * {1,2,4,8}`,
+  `p << {0..3}` or `base + p` counts at the last access that folds it
+  into an addressing mode.
+- Test `carbon_x64_parity::step_sink_moves_a_loop_step_below_its_folded_reads`:
+  a reduced `add_mul_vvw` loop, 12 -> 11 instructions. It fails when the
+  pass does nothing.
+
+### 8.4 Measured (13 x86-64 workloads, exact instructions)
+
+| spec | bigint | elsewhere | `.text` app / ext |
+|---|---|---|---|
+| `STEPSINK=1` | 0 | hashbrown -1.50%, petgraph +0.11% | +0 / +0 (code differs) |
+| `INDUCT2=0` | -3.59% | hashbrown -3.35%, petgraph -1.88%, tiny_skia -0.80%, syn -0.08%, **lz4 +3.73%** | -7.8 / -1.9 KB |
+| both | **-7.64%** (1.150x -> 1.062x) | as `INDUCT2=0`, **lz4 +3.73%** | -7.8 / -1.9 KB |
+
+- `STEPSINK` alone does nothing for bigint: with `indvars2` on, the step
+  is a pointer step.
+- With the index kept, loop B is 12 instructions; LLVM's is 11. The
+  12th is 8.2 item 3.
+
+**What was tried for a narrow `INDUCT2` rule, and why it is not in.**
+`PLIRON_INDVARS_KEEPSCALE` (scratch, not committed) dropped the
+`evicts_base` exception and let `mem_addr_only` follow an address into
+block parameters that nothing reads. The second `indvars2` conversion
+went away, but the first `indvars` round (before licm) had already made
+z's address a pointer. Its base was still computed inside the loop
+then, so the keep rule did not apply. Result: bigint 546.8M alone and
+511.1M with `STEPSINK`, against 489.7M for `INDUCT2=0` with `STEPSINK`.
+
+### 8.5 What is left
+
+- **Narrowing `INDUCT2` (`-3.6%` / `-7.6%` with `STEPSINK`).** Not
+  flipped: lz4 +3.73% (no trading gains). Two things to look at:
+  - which lz4 loop needs the second round;
+  - whether the rule should be "no pointer conversion that `ivrefold`
+    will rebase", decided where both are known.
+  hashbrown -3.35% and tiny_skia -0.80% come with it.
+- **No egraph for `i128` functions on x86-64.** `montgomery` and 171
+  other functions in the appbench build (`PLIRON_EGSAFE_DEBUG=1`) skip
+  every egraph step. Lowering the `mac_with_carry` add chain to i64
+  halves with carries (what `wide128` refuses here) would let them in.
+  It is a structural item: the aarch64 split losses have to be
+  understood first.
+- 8.2 item 3 (one copy a trip, 19.05M), the outer loop's saturated-end
+  test, and `div_rem_core` (+3.07M) are not attributed further.

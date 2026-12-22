@@ -2659,3 +2659,84 @@ fn egraph_safe_counts_only_values_in_the_layout() {
     assert_eq!((child_count(&on, "DEADWIDE_SAFE="), child_count(&on, "DEADWIDE_SUMS=")), (1, 1), "{on}");
     assert_eq!((child_count(&on, "LIVEWIDE_SAFE="), child_count(&on, "PARAMWIDE_SAFE=")), (0, 0), "{on}");
 }
+
+/// num-bigint's `mac_with_carry` loop (`add_mul_vvw` in `montgomery`) as
+/// rustc leaves it: `Range::next` computes `i + 1` at the top of the body,
+/// the limbs are read and written at `base + i * 8`, and the `u128`
+/// product keeps the function out of the egraph, so nothing moves the
+/// step to its use. Prints the loop's instruction count and its `lea`s
+/// into another register.
+#[test]
+#[ignore]
+fn step_sink_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "
+function %mac(i64, i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 0
+    v40 = uextend.i128 v3
+    v41 = icmp ult v4, v2
+    brif v41, block1(v4, v4), block2(v4)
+
+block1(v5: i64, v6: i64):
+    v7 = iconst.i64 1
+    v8 = iadd v5, v7
+    v9 = iconst.i64 8
+    v10 = imul v5, v9
+    v11 = iadd v0, v10
+    v12 = iadd v1, v10
+    v13 = load.i64 notrap v11
+    v14 = load.i64 notrap v12
+    v15 = uextend.i128 v13
+    v16 = imul v15, v40
+    v17 = uextend.i128 v14
+    v18 = iadd v16, v17
+    v19 = uextend.i128 v6
+    v20 = iadd v18, v19
+    v21, v22 = isplit v20
+    store notrap v21, v12
+    v23 = icmp ult v8, v2
+    brif v23, block1(v8, v22), block2(v22)
+
+block2(v24: i64):
+    return v24
+}",
+    );
+    println!("{asm}");
+    // The loop: from the block holding the multiply to its back branch.
+    let lines: Vec<&str> = asm.lines().map(str::trim).collect();
+    let mul = lines.iter().position(|l| l.starts_with("mul")).expect("no mul");
+    let start = lines[..mul].iter().rposition(|l| l.starts_with("block")).unwrap() + 1;
+    let end = mul + lines[mul..].iter().position(|l| l.starts_with("jb") || l.starts_with("jnb")).unwrap();
+    let body = &lines[start..=end];
+    let insts = body.iter().filter(|l| !l.is_empty() && !l.starts_with("block") && !l.ends_with(':')).count();
+    println!("LOOPINSTS={insts}");
+    // A `lea k(%a), %b` into another register: the step kept apart from
+    // the index it reads.
+    let lea2 = body
+        .iter()
+        .filter(|l| l.starts_with("lea"))
+        .filter(|l| {
+            let src = l.split('(').nth(1).and_then(|r| r.split(')').next()).unwrap_or("");
+            !l.trim_end().ends_with(src)
+        })
+        .count();
+    println!("LOOPLEA2={lea2}");
+}
+
+#[test]
+fn step_sink_moves_a_loop_step_below_its_folded_reads() {
+    // `PLIRON_STEPSINK=1` (opt-in): `i + 1` computed ahead of loads and a
+    // store that fold `i * 8` into their address needs a second register
+    // (`lea 1(%r), %r2`) and a copy on the back edge; sunk to the latch
+    // compare it steps the index's own register (12 -> 11 instructions).
+    let Some(off) = run_child_test("step_sink_child", &[("PLIRON_STEPSINK", "0")]) else {
+        return;
+    };
+    let on = run_child_test("step_sink_child", &[("PLIRON_STEPSINK", "1")]).unwrap();
+    assert_eq!(child_count(&off, "LOOPLEA2="), 1, "the shape no longer shows the early step:\n{off}");
+    assert_eq!(child_count(&on, "LOOPLEA2="), 0, "{on}");
+    assert_eq!(child_count(&on, "LOOPINSTS=") + 1, child_count(&off, "LOOPINSTS="), "{off}\n{on}");
+}

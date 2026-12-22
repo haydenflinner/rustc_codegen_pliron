@@ -1340,6 +1340,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   runs changes (hashbrown/petgraph moves are placement). Tests
   `pliron-clif-opt/tests/unroll_guard.rs`, `punroll_counted_vec.rs`;
   `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §7.
+- `PLIRON_STEPSINK=1` (opt-in, vendored Cranelift compile path,
+  2026-12-22) — a loop step `s = p +- k` that a block passes on an edge
+  moves down to its first use when every read of `p` comes before it,
+  counting a scaled-index read (`p * 8`, `base + p`) at the last access
+  that folds it into an amode. For functions the egraph skips (a live
+  `i128`: num-bigint's `mac_with_carry` in `montgomery`), where
+  `Range::next`'s `i + 1` stays at the top of the body and costs `lea`
+  into a second register plus a back-edge `mov` on x86-64. Alone: bigint
+  unchanged (with `indvars2` on, the step is a pointer step),
+  hashbrown -1.50%; with `PLIRON_INDUCT2=0` bigint -7.64% (1.150x ->
+  1.062x LLVM) but lz4 +3.73%, so neither is a default. Test
+  `carbon_x64_parity::step_sink_moves_a_loop_step_below_its_folded_reads`;
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §8.
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s

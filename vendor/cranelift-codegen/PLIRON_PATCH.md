@@ -5301,3 +5301,21 @@ regex_search +0.54% (PikeVM `search_imp`, not investigated).
   -0.57%, regex_search -0.16%, none worse, checksums equal.
 - Test `pliron-clif-opt/tests/x64_selcarry.rs` (every unsigned code,
   both arm orders, `x`/`x + 1` and `b + 7`/`b + 8`, run on a value grid).
+
+A loop step sinks to its first use where the egraph did not run
+(2026-12-22; knob `PLIRON_STEPSINK=1`, opt-in; `context.rs`
+`Context::step_sink`, after `lastuse_schedule`):
+- In a block with parameter `p`, `s = p + k` (or `p - k`) that the block
+  passes on an edge moves down to its first use when every read of `p`
+  comes before that use. A read of `p` through `p * {1,2,4,8}`, `p <<
+  {0..3}` or `base + p` counts at the last access that folds it into its
+  addressing mode. `p` read past the block or handed on an edge: no move.
+- The egraph's elaborator already places pure insts at their uses; a
+  function `egraph_safe` refuses (a live `i128`: num-bigint's
+  `mac_with_carry`, `u64 * u64 + u64 + u64` as `u128`) keeps rustc's
+  order, `Range::next`'s `i + 1` at the top of the body. On x86-64 `i` is
+  still read by the scaled accesses after it: `lea 1(%r), %r2` and a
+  back-edge `mov %r2, %r`. Sunk, the step is in place.
+- Test `pliron-clif-opt/tests/carbon_x64_parity.rs`
+  `step_sink_moves_a_loop_step_below_its_folded_reads` (a reduced
+  `add_mul_vvw` loop, 12 -> 11 instructions).
