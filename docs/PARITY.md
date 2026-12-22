@@ -87,7 +87,7 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   inversion permanent (`+59.2%` -> `-0.6%` on the `PHICMP` stack).
   Linked `wasmbench.wasm` `110,057 B` vs LLVM `98,561 B` (`1.117x` total, down from
   `112,482 B` at the audit; `s10` code `1.126x`). **2026-12-21: `108,023 B`
-  (`1.096x`)** after `PLIRON_WASM_DIV64` (`-729 B`) and `PLIRON_WCOAL_VAL`
+  (`1.096x`; `107,379 B`, `1.089x`, with std paths remapped as `run.sh` does)** after `PLIRON_WASM_DIV64` (`-729 B`) and `PLIRON_WCOAL_VAL`
   (waffle value-level edge-copy coalescing, `-1,411 B`; `tests/wasm/real.sh`
   module `-1.6%`). The gap's first decomposition is in
   `history/2026-12-21-wasm-module-size.md`. Code is `+8.5 KB` at `109,434 B`:

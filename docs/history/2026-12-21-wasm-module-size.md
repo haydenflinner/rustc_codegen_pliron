@@ -250,6 +250,22 @@ data gap above. With the remap the default module is **107,379 B
 
 ## What is left
 
+At `ad4ec614`, with the remap, the module is 107,379 B (code 84,614 B).
+Ops still differ by +7.2 KB:
+
+| op | LLVM | ours | delta |
+|---|---:|---:|---:|
+| `local.get` | 19,074 B | 23,252 B | +4,178 B |
+| `local.set` | 4,542 B | 6,768 B | +2,226 B |
+| `br` | 920 B | 2,520 B | +1,600 B |
+| `block` | 2,364 B | 3,720 B | +1,356 B |
+
+`local.get` is 26.0% of LLVM's ops and 26.7% of ours. The locals excess
+mostly scales with our 19% more ops (43,588 against 36,705, from the
+duplication passes and inlining), not with a stack-machine idiom gap
+(hypothesis b). The part that does not scale is edge transfers: 415
+`get; set` copies against 191.
+
 - 1,227 transfers where the argument and parameter really overlap,
   mostly a loop parameter still read after the next value is computed.
   LLVM shares the same problem in principle.
