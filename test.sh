@@ -11,7 +11,7 @@
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
-#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart
+#   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
 #   (sysroot/mold still need their flags)
@@ -2366,6 +2366,30 @@ t_memfastcmp() {
   [[ "$c17" -ge 1 ]] || { echo "memfastcmp: n=17 lost its memcmp call" >&2; return 1; }
 }
 
+t_memstride() {
+  # PLIRON_MEMFAST_STRIDE: a runtime-size copy whose size is a known
+  # multiple of a stride keeps only the inline tiers that hold a multiple
+  # (stride over 32: the plain libc call). Every length is copied and
+  # hashed; the output is pinned from stock. Legs: the knob on, wrong
+  # strides forced at every site (the dropped tiers' sizes must reach
+  # libc), the knob off; shape: copy_s40 (stride 40) is shorter with it.
+  local pin f n0 n1
+  rustc --edition 2021 -O tests/memstride/main.rs -o $out/memstride-stock$exe || return 1
+  pin=$($out/memstride-stock$exe) || return 1
+  for f in "" 2 3 4 8 12 16 33; do
+    PLIRON_MEMFAST_STRIDE=1 PLIRON_MEMFAST_STRIDE_FORCE=$f rustc $BE --edition 2021 -O tests/memstride/main.rs -o $out/memstride$exe &&
+      [[ "$($out/memstride$exe)" == "$pin" ]] || { echo "memstride: output differs (force '$f')" >&2; return 1; }
+  done
+  PLIRON_MEMFAST_STRIDE=0 rustc $BE --edition 2021 -O tests/memstride/main.rs -o $out/memstride$exe &&
+    [[ "$($out/memstride$exe)" == "$pin" ]] || { echo "memstride: output differs (knob off)" >&2; return 1; }
+  [[ -x "$llvmod" ]] || { echo "memstride: no llvm-objdump, shape leg skipped" >&2; return 0; }
+  PLIRON_MEMFAST_STRIDE=0 rustc $BE --edition 2021 -O --emit obj tests/memstride/main.rs -o $out/memstride0.o || return 1
+  PLIRON_MEMFAST_STRIDE=1 rustc $BE --edition 2021 -O --emit obj tests/memstride/main.rs -o $out/memstride1.o || return 1
+  n0=$($llvmod -d --no-show-raw-insn $out/memstride0.o | sed -nE '/copy_s40>:/,/^$/p' | grep -cE '^ +[0-9a-f]+:' || true)
+  n1=$($llvmod -d --no-show-raw-insn $out/memstride1.o | sed -nE '/copy_s40>:/,/^$/p' | grep -cE '^ +[0-9a-f]+:' || true)
+  [[ "$n1" -gt 0 && "$n1" -lt "$n0" ]] || { echo "memstride: copy_s40 not shorter with the knob ($n0 -> $n1)" >&2; return 1; }
+}
+
 # r[verify iropt.ipo.willreturn]
 t_willret() {
   # willreturn must deny loops and recursion (Rust has no forward-progress
@@ -2765,6 +2789,7 @@ want smallmem && t_smallmem
 want cacheident && t_cacheident
 want pardet && t_pardet
 want memfastcmp && t_memfastcmp
+want memstride && t_memstride
 want shift128k && t_shift128k
 want immsynth && t_immsynth
 want elabkeepc2 && t_elabkeepc2

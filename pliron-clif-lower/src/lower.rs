@@ -10876,8 +10876,38 @@ impl<'a, 'b> FnLower<'a, 'b> {
         self.b.switch_to_block(done);
     }
 
-    fn small_copy_or_call(&mut self, memcpy: bool, dst: ir::Value, src: ir::Value, n: ir::Value, small: bool) {
+    /// The inline copy's wide chunk in bytes: 16 with SIMD, else 8.
+    fn memfast_k(&self) -> i64 {
+        if crate::pass_enabled("PLIRON_SIMD") && self.vec128 { 16 } else { 8 }
+    }
+
+    /// `PLIRON_MEMFAST_STRIDE`: what `n` is known to be a multiple of
+    /// (1 when the knob is off or nothing is known).
+    fn memfast_stride(&self, n: ir::Value) -> u64 {
+        if !crate::env_is("PLIRON_MEMFAST_STRIDE", "1") {
+            return 1;
+        }
+        if let Some(s) = crate::env_get("PLIRON_MEMFAST_STRIDE_FORCE").and_then(|s| s.parse::<u64>().ok()) {
+            return s.max(1);
+        }
+        clif_stride(&self.b.func.dfg, n, 4)
+    }
+
+    fn small_copy_or_call(
+        &mut self,
+        memcpy: bool,
+        dst: ir::Value,
+        src: ir::Value,
+        n: ir::Value,
+        small: bool,
+        stride: u64,
+    ) {
+        // Does `[lo, hi]` hold a multiple of `stride`? The tiers are
+        // `[1, 3]`, `[4, 7]`, `[8, 15]`, `[k, 2k]`: each at least as long as
+        // every bound below it, so the dead ones are always the lowest.
+        let live = |lo: i64, hi: i64| (lo as u64).div_ceil(stride) * stride <= hi as u64;
         if small
+            && stride == 1
             && crate::env_is("PLIRON_MEMFAST_COMPACT", "1")
             && !crate::env_is("PLIRON_MEMFAST_MED", "1")
         {
@@ -10904,48 +10934,62 @@ impl<'a, 'b> FnLower<'a, 'b> {
             .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, m, k);
         if small {
             let f = if self.st.notrap { MemFlagsData::new().with_notrap() } else { MemFlagsData::new() };
-            let (tiny, big) = (self.b.create_block(), self.b.create_block());
+            let tiny = self.b.create_block();
             self.b.ins().brif(c, fast, &[], tiny, &[]);
             self.b.switch_to_block(tiny);
-            // Not in [k, 2k]: below k is ours, above 2k is libc's.
-            let lt = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, n, k);
-            self.b.ins().brif(lt, big, &[], slow, &[]);
-            self.b.switch_to_block(big);
-            // Two overlapping `w`-byte moves cover [w, 2w).
-            let mut widths: Vec<(i64, ir::Type)> = Vec::new();
-            if k == 16 {
-                widths.push((8, clt::I64));
+            if !live(1, k - 1) {
+                // No tier below `k` can run: 0 is done (as the tiers
+                // would have), any other size outside [k, 2k] is libc's.
+                self.b.ins().brif(n, slow, &[], done, &[]);
+            } else {
+                // Not in [k, 2k]: below k is ours, above 2k is libc's.
+                let lt = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, n, k);
+                let big = self.b.create_block();
+                self.b.ins().brif(lt, big, &[], slow, &[]);
+                self.b.switch_to_block(big);
+                // Two overlapping `w`-byte moves cover [w, 2w).
+                let mut widths: Vec<(i64, ir::Type)> = Vec::new();
+                if k == 16 {
+                    widths.push((8, clt::I64));
+                }
+                widths.push((4, clt::I32));
+                widths.retain(|&(w, _)| live(w, (2 * w - 1).min(k - 1)));
+                for (w, wt) in widths {
+                    let (hit, miss) = (self.b.create_block(), self.b.create_block());
+                    let ge = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, w);
+                    self.b.ins().brif(ge, hit, &[], miss, &[]);
+                    self.b.switch_to_block(hit);
+                    let off = self.b.ins().iadd_imm_s(n, -w);
+                    let (se, de) = (self.b.ins().iadd(src, off), self.b.ins().iadd(dst, off));
+                    let v0 = self.b.ins().load(wt, f, src, 0);
+                    let v1 = self.b.ins().load(wt, f, se, 0);
+                    self.b.ins().store(f, v0, dst, 0);
+                    self.b.ins().store(f, v1, de, 0);
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(miss);
+                }
+                if !live(1, 3) {
+                    // Below the lowest live tier: 0 is done, anything else
+                    // (no multiple of the stride) goes to libc.
+                    self.b.ins().brif(n, slow, &[], done, &[]);
+                } else {
+                    // 0..3 bytes: first, middle and last byte cover 1, 2 and 3.
+                    let some = self.b.create_block();
+                    self.b.ins().brif(n, some, &[], done, &[]);
+                    self.b.switch_to_block(some);
+                    let half = self.b.ins().ushr_imm_u(n, 1);
+                    let last = self.b.ins().iadd_imm_s(n, -1);
+                    let (sm, dm) = (self.b.ins().iadd(src, half), self.b.ins().iadd(dst, half));
+                    let (sl, dl) = (self.b.ins().iadd(src, last), self.b.ins().iadd(dst, last));
+                    let b0 = self.b.ins().load(clt::I8, f, src, 0);
+                    let b1 = self.b.ins().load(clt::I8, f, sm, 0);
+                    let b2 = self.b.ins().load(clt::I8, f, sl, 0);
+                    self.b.ins().store(f, b0, dst, 0);
+                    self.b.ins().store(f, b1, dm, 0);
+                    self.b.ins().store(f, b2, dl, 0);
+                    self.b.ins().jump(done, &[]);
+                }
             }
-            widths.push((4, clt::I32));
-            for (w, wt) in widths {
-                let (hit, miss) = (self.b.create_block(), self.b.create_block());
-                let ge = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, w);
-                self.b.ins().brif(ge, hit, &[], miss, &[]);
-                self.b.switch_to_block(hit);
-                let off = self.b.ins().iadd_imm_s(n, -w);
-                let (se, de) = (self.b.ins().iadd(src, off), self.b.ins().iadd(dst, off));
-                let v0 = self.b.ins().load(wt, f, src, 0);
-                let v1 = self.b.ins().load(wt, f, se, 0);
-                self.b.ins().store(f, v0, dst, 0);
-                self.b.ins().store(f, v1, de, 0);
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(miss);
-            }
-            // 0..3 bytes: first, middle and last byte cover 1, 2 and 3.
-            let some = self.b.create_block();
-            self.b.ins().brif(n, some, &[], done, &[]);
-            self.b.switch_to_block(some);
-            let half = self.b.ins().ushr_imm_u(n, 1);
-            let last = self.b.ins().iadd_imm_s(n, -1);
-            let (sm, dm) = (self.b.ins().iadd(src, half), self.b.ins().iadd(dst, half));
-            let (sl, dl) = (self.b.ins().iadd(src, last), self.b.ins().iadd(dst, last));
-            let b0 = self.b.ins().load(clt::I8, f, src, 0);
-            let b1 = self.b.ins().load(clt::I8, f, sm, 0);
-            let b2 = self.b.ins().load(clt::I8, f, sl, 0);
-            self.b.ins().store(f, b0, dst, 0);
-            self.b.ins().store(f, b1, dm, 0);
-            self.b.ins().store(f, b2, dl, 0);
-            self.b.ins().jump(done, &[]);
         } else {
             self.b.ins().brif(c, fast, &[], slow, &[]);
         }
@@ -11626,10 +11670,65 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     } else {
                         false
                     };
-                    if outline {
+                    // `PLIRON_TRACE=pliron::memfast=debug` (reporting only):
+                    // one census line per runtime-size copy site, with the
+                    // static facts a count-free outlining rule could use
+                    // (docs/history/2026-12-21-pgo-size-scoping.md).
+                    if tracing::enabled!(target: "pliron::memfast", tracing::Level::DEBUG) {
+                        let blk = op.deref(self.ctx).get_parent_block();
+                        let cnt = blk.and_then(|b| crate::pgo::block_count(self.st, b));
+                        let cold_blk = self.b.current_block().is_some_and(|cb| self.b.func.layout.is_cold(cb));
+                        let fn_cold = CUR_FN.with(|c| self.st.funcs.get(c.borrow().as_str()).is_some_and(|f| f.cold));
+                        let stride = clif_stride(&self.b.func.dfg, a[2], 4);
+                        CUR_FN.with(|c| {
+                            tracing::debug!(
+                                target: "pliron::memfast",
+                                "site\t{}\t{}\tsmall={}\tcyc={}\tsmallfn={}\tcoldblk={}\tcoldfn={}\tstride={}\tcount={:?}\thot={:?}\toutline={}",
+                                c.borrow(),
+                                if name == "llvm.memcpy" { "memcpy" } else { "memmove" },
+                                small as u8,
+                                in_cycle as u8,
+                                self.small_fn as u8,
+                                cold_blk as u8,
+                                fn_cold as u8,
+                                stride,
+                                cnt,
+                                self.st.prof_hot,
+                                outline as u8
+                            )
+                        });
+                    }
+                    // `PLIRON_MEMFAST_STRIDE`: `n` is a known multiple of
+                    // `stride` (`len * size_of::<T>()`), so a tier holding
+                    // no multiple of it never runs. Over `2k` no inline
+                    // tier can run: the plain libc call, as LLVM emits.
+                    // Only a size hint: every size a dropped tier covered
+                    // still reaches the libc call, so a wrong stride
+                    // costs speed, never correctness.
+                    // `PLIRON_MEMFAST_STRIDE_FORCE=<s>` (test probe)
+                    // claims `s` at every site.
+                    let stride = self.memfast_stride(a[2]);
+                    if stride > 2 * self.memfast_k() as u64 {
+                        // A `small` site kept 0 out of libc (the tiers end
+                        // in `n == 0`); it still does, one test instead of
+                        // the tiers. Elsewhere 0 always reached libc.
+                        let done = small.then(|| {
+                            let (call, done) = (self.b.create_block(), self.b.create_block());
+                            self.b.ins().brif(a[2], call, &[], done, &[]);
+                            self.b.switch_to_block(call);
+                            done
+                        });
+                        let inst = self.call_memcpymove(name == "llvm.memcpy", a[0], a[1], a[2]);
+                        self.nocap.insert((inst, 0), u64::MAX);
+                        self.nocap.insert((inst, 1), u64::MAX);
+                        if let Some(done) = done {
+                            self.b.ins().jump(done, &[]);
+                            self.b.switch_to_block(done);
+                        }
+                    } else if outline {
                         self.call_small_copy_helper(name == "llvm.memcpy", a[0], a[1], a[2]);
                     } else {
-                        self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small);
+                        self.small_copy_or_call(name == "llvm.memcpy", a[0], a[1], a[2], small, stride);
                     }
                     if let Some(done) = memop_done {
                         self.b.ins().jump(done, &[]);
@@ -11991,6 +12090,63 @@ impl<'a, 'b> FnLower<'a, 'b> {
 
 /// Blocks that lie on a CFG cycle (successor edges only): those that can
 /// reach themselves. Quadratic; functions over 4,000 blocks get nothing.
+/// The largest power of two, or small constant factor, a CLIF integer is
+/// known to be a multiple of (`n = len * size_of::<T>()`): 1 when nothing
+/// is known. Reporting only (`pliron::memfast` census).
+fn clif_stride(dfg: &ir::DataFlowGraph, v: ir::Value, depth: u32) -> u64 {
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let Some(inst) = dfg.value_def(v).inst() else {
+        return 1;
+    };
+    let rec = |x: ir::Value| if depth == 0 { 1 } else { clif_stride(dfg, x, depth - 1) };
+    let cap = |x: u64| x.clamp(1, 1 << 20);
+    match dfg.insts[inst] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => {
+            // A divisor of the constant: itself when small, else its
+            // power-of-two part (an `iadd x, -24` must not claim more).
+            let c = (imm.bits() as i64).unsigned_abs();
+            if c == 0 {
+                1 << 20
+            } else if c <= 1 << 20 {
+                c
+            } else {
+                1 << c.trailing_zeros().min(20)
+            }
+        }
+        InstructionData::Binary { opcode, args } => match opcode {
+            Opcode::Imul => cap(rec(args[0]).saturating_mul(rec(args[1]))),
+            Opcode::Iadd | Opcode::Isub => gcd(rec(args[0]), rec(args[1])),
+            // `x & mask`: a multiple of the mask's low zero bits.
+            Opcode::Band => {
+                let tz = |x: ir::Value| match dfg.value_def(x).inst().map(|i| &dfg.insts[i]) {
+                    Some(InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }) => {
+                        Some(1u64 << (imm.bits() as u64).trailing_zeros().min(20))
+                    }
+                    _ => None,
+                };
+                match (tz(args[0]), tz(args[1])) {
+                    (_, Some(m)) => m.max(1 << rec(args[0]).trailing_zeros().min(20)),
+                    (Some(m), _) => m.max(1 << rec(args[1]).trailing_zeros().min(20)),
+                    _ => 1,
+                }
+            }
+            Opcode::Ishl => match dfg.value_def(args[1]).inst().map(|i| &dfg.insts[i]) {
+                Some(InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }) => {
+                    cap(rec(args[0]).saturating_mul(1u64 << ((imm.bits() as u64) & 63).min(20)))
+                }
+                _ => 1,
+            },
+            _ => 1,
+        },
+        InstructionData::Unary { opcode: Opcode::Uextend | Opcode::Sextend, arg } => rec(arg),
+        InstructionData::Ternary { opcode: Opcode::Select, args } => gcd(rec(args[1]), rec(args[2])),
+        _ => 1,
+    }
+}
+
 fn cycle_blocks(ctx: &Context, pblocks: &[Ptr<BasicBlock>]) -> rustc_hash::FxHashSet<Ptr<BasicBlock>> {
     let mut out = rustc_hash::FxHashSet::default();
     let n = pblocks.len();
