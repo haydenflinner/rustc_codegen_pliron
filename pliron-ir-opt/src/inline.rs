@@ -2543,6 +2543,13 @@ pub fn run(
     // free at every site, so "what would inlining X buy" is one build.
     // Every structural rule (recursion, EH, growth caps) still applies.
     let probe: Option<&str> = crate::env_get("PLIRON_INLINE_PROBE").filter(|s| !s.is_empty());
+    // `PLIRON_INLINE_NOPROBE=<substr>[,<substr>..]` (measurement probe,
+    // never a default): a callee whose symbol contains one of the
+    // substrings is never inlined, so "what does inlining X cost" is one
+    // build (`docs/history/2026-12-22-wasm-op-genus.md`).
+    let noprobe: Vec<&str> = crate::env_get("PLIRON_INLINE_NOPROBE")
+        .map(|s| s.split(',').filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
     let specref_max: usize =
         crate::env_get("PLIRON_INLINE_SPECREF_MAX").and_then(|s| s.parse().ok()).unwrap_or(4096);
     let specref_pct: usize =
@@ -3070,6 +3077,9 @@ pub fn run(
                     // `always_only` profiles `#[inline(always)]` callees
                     // only — the old upfront profiling skipped the rest.
                     if always_only && !f.always_inline {
+                        continue;
+                    }
+                    if noprobe.iter().any(|p| cs.contains(p)) {
                         continue;
                     }
                     // Never inline a callee that requires target features the
