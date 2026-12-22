@@ -614,14 +614,14 @@ pub(crate) fn storesink_on() -> bool {
     false
 }
 
-/// PLIRON (`PLIRON_RA2_EDGESINK=1`, opt-in): a block every predecessor of
+/// PLIRON (`PLIRON_RA2_EDGESINK`, default on since 2026-12-22, `=0` off): a block every predecessor of
 /// which ends in the same move group ahead of an operand-free jump to it
 /// takes that group once at its start (`ion::postopt::edge_sink`).
 pub(crate) fn edgesink_on() -> bool {
     #[cfg(feature = "std")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_RA2_EDGESINK").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_RA2_EDGESINK").as_deref() != Ok("0"))
     }
     #[cfg(not(feature = "std"))]
     false

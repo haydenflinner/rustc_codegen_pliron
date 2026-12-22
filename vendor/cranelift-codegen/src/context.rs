@@ -360,8 +360,8 @@ impl Context {
         Ok(())
     }
 
-    /// PLIRON (`PLIRON_ARGREMAT`, opt-in: `=1` on any target, `=0` off,
-    /// unset `ARG_REMAT_A64_DEFAULT` on aarch64, where it was measured;
+    /// PLIRON (`PLIRON_ARGREMAT`, default on for aarch64 since 2026-12-22,
+    /// where it was measured: `=1` on any target, `=0` off;
     /// compile path, last): a call
     /// argument whose value is a `stack_addr` or a one-instruction `iconst`
     /// with other uses gets its own copy of that instruction right before
@@ -374,7 +374,7 @@ impl Context {
     /// count uses, one over the calls.
     fn arg_remat(&mut self, aarch64: bool) {
         use crate::ir::{InstructionData, Opcode, Value};
-        const ARG_REMAT_A64_DEFAULT: bool = false;
+        const ARG_REMAT_A64_DEFAULT: bool = true;
         static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_ARGREMAT").as_deref() {
             Ok("0") => Some(false),

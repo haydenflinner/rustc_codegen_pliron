@@ -1,4 +1,4 @@
-//! `PLIRON_ARGREMAT=1` (opt-in, vendored compile path): a `stack_addr` or
+//! `PLIRON_ARGREMAT` (default on for aarch64, vendored compile path): a `stack_addr` or
 //! one-instruction `iconst` passed to several calls is rebuilt in front of
 //! each call (`add x0, sp, #K`, `mov x1, #64`), as LLVM folds a frame index
 //! into each use, instead of living in a callee-saved register across the

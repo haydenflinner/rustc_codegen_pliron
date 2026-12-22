@@ -1136,7 +1136,7 @@ pulldown -0.573%, compression -0.322%, blind-sig -0.220%, protobuf
 (`=2`). rafuzz: 100k seeds at each value, no failure
 (`docs/history/2026-12-22-memcpy-frontier.md`, item 2).
 
-## `PLIRON_RA2_EDGESINK` (opt-in `=1`, 2026-12-22): one copy of a join's identical edge-move groups
+## `PLIRON_RA2_EDGESINK` (default on since 2026-12-22, `=0` off; x86-64 not measured): one copy of a join's identical edge-move groups
 
 `src/ion/postopt.rs` (`edge_sink`), `src/lib.rs` (`edgesink_on`). After
 the other post-allocation cleanups: when every predecessor of a block ends

@@ -5380,7 +5380,7 @@ since 2026-12-22 through `pliron_x64_knob`, `=0` off, `=1` on any target; `opts/
   `lftr_keep_leaves_the_loop_test_on_the_stepped_register` (one
   instruction fewer in the loop).
 
-## `PLIRON_ARGREMAT` (opt-in, 2026-12-22): rematerialize stack addresses and constants at each call
+## `PLIRON_ARGREMAT` (default on for aarch64 since 2026-12-22, `=0` off, `=1` any target): rematerialize stack addresses and constants at each call
 
 `Context::arg_remat` in `src/context.rs`, on the compile path after
 `step_sink`. A call argument that is a `stack_addr` or a one-instruction

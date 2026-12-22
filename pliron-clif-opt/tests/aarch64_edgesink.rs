@@ -1,4 +1,4 @@
-//! `PLIRON_RA2_EDGESINK=1` (opt-in, vendored regalloc2 post-pass): when
+//! `PLIRON_RA2_EDGESINK` (default on, vendored regalloc2 post-pass): when
 //! every predecessor of a join ends in the same move group ahead of its
 //! jump (each arm copies its call result into the register the join keeps
 //! across the next call), the join runs the group once and the arms lose

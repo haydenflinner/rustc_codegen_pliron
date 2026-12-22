@@ -1732,6 +1732,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   blind-sig -0.22%, protobuf -0.12%, none worse. `PLIRON_RA_EXPLAIN` prints
   each copy `POTTS_COPY` leaves and why (`potts copy vN: refuse rK`)
   (`docs/history/2026-12-22-memcpy-frontier.md`, item 2).
+- `PLIRON_ARGREMAT` (vendored compile path, default on for aarch64 since
+  2026-12-22, `=0` off, `=1` on any target) and `PLIRON_RA2_EDGESINK`
+  (vendored regalloc2, default on since 2026-12-22, `=0` off; x86-64 not
+  measured) — the RA move genus. In code of the same size LLVM has fewer
+  moves (regex-automata 1.26x, num-bigint 1.41x; aarch64 has no encoding
+  excuse). `ARGREMAT`: a multi-use `stack_addr` or one-instruction
+  `iconst` call argument is rebuilt right before each call instead of
+  living in a callee-saved register that every call copies from (`add x20,
+  sp, #K; .. mov x8, x20`, LLVM `add x8, sp, #K`). `EDGESINK`: when every
+  predecessor ends in the same move group ahead of a jump into a join, the
+  join takes the group once (each `if` arm's `mov x21, x0; b join`).
+  Four genus crates -5.2 KB / -3.0 KB, -8.7 KB together; held-out exact
+  together json -0.185%, html -0.131%, pulldown -0.126%, compression
+  +0.007% (accepted). The `spills` frame-info legs and `repro_serde_json`
+  pin `ARGREMAT=0`. Tests `aarch64_argremat`, `aarch64_edgesink`;
+  `docs/history/2026-12-22-siz-ra-moves.md`.
 - `PLIRON_RA2_POTTS_STACK=1` (opt-in, 2026-12-15) — `POTTS` also tries a
   value's own spill slot as a label for use-free block pieces. A split
   piece cut behind a loop held its register through the loop blocks in
