@@ -622,6 +622,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   `Big32x40` subtraction loop 1.61x -> 0.94x LLVM). Loses `sieve` at 100
   (its `vec![x; n]` fill is a small function with a long loop): not for
   default (PARITY queue item 10).
+- `PLIRON_PUNROLL_FNMAX_WASM` (default `800` since 2026-12-22, `=0` off)
+  — `PLIRON_PUNROLL_FNMAX` read on wasm when that is unset: `punroll`
+  leaves functions of more than N instructions alone. Wasm bench
+  104,543 -> 103,048 B (dragon's `format_shortest`/`format_exact`, no
+  timed kernel changes), real.sh 169,352 -> 166,723 B. Not native:
+  target-wide `FNMAX=800` cost rust-compression +0.567% exact
+  instructions (`docs/history/2026-12-22-wasm-op-genus.md`, which also
+  has the genus table of real.sh's op-count excess).
 - `PLIRON_INLINE_V8CAP=<lean ops>` (opt-in, wasm, 2026-11-17): the
   inliner refuses an inline that would take a caller from at most that
   many `lean_cost` ops past it, when the caller has at least
@@ -1795,6 +1803,11 @@ time, memory, code size, stack frames) in ~20 min and writes
   default): a callee whose symbol contains the substring scores as free
   at every site, so "what would inlining X buy" is one build; the
   structural rules (recursion, EH, growth caps) still apply.
+  `PLIRON_INLINE_NOPROBE=<substr>[,<substr>..]` (measurement probe,
+  never a default) is the inverse: a matching callee is never inlined, so
+  "what does inlining X cost" is one build (real.sh: keeping
+  `Big32x40::mul_pow2` out of line is -3,587 B,
+  `docs/history/2026-12-22-wasm-op-genus.md`).
 - `PLIRON_INLINE_LEAN_X64` (default `32` since 2026-12-14, x86-64 only;
   `PLIRON_INLINE_LEAN=<k>` overrides it on every target, `=0` off) and
   `PLIRON_INLINE_LEAN_DISC` (default on, `=0` off). A callee of at most

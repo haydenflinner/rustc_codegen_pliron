@@ -99,9 +99,16 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   (identical constants merged at link: `-32 B` here); real.sh
   **`169,352 B` (`1.198x`)** after `PLIRON_LDMERGE_MASK` (sha256's word
   loads, `-270 B`), `DATAMERGE` (`-1,672 B`) and `WBRIF=lean`
-  (`-1,399 B`). punroll's bytes, measured and left to decide (`FNMAX=800`
-  keeps every timed kernel at bench `-1,495 B`, real.sh `-2,627 B`):
-  `history/2026-12-22-wasm-size-pure-wins.md`. real.sh's
+  (`-1,399 B`): `history/2026-12-22-wasm-size-pure-wins.md`. Then
+  **`103,048 B` (`1.046x`)**, real.sh **`166,723 B` (`1.180x`)** with
+  `PLIRON_PUNROLL_FNMAX_WASM=800` (dragon's loop copies; timed kernels
+  unchanged; wasm only, native rust-compression lost 0.57%). real.sh's
+  op-count excess (+28.3%) by genus: code copies 29% (jump threading,
+  load-bearing for speed: bench geomean 0.895 -> 0.999 without it), the
+  inliner's `WASM_LEAF` waiver 22% (`Big32x40::mul_pow2` alone 3.6 KB, a
+  strwork trade), expansions 5%, backend locals/control/frames 45%
+  (stackify leaves single-use values in locals; every `if` has an `else`):
+  `history/2026-12-22-wasm-op-genus.md`. real.sh's
   `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
   count `+36%` (loop copies, a missed `i32.load` combine), the same
   control-flow shapes, duplicate path strings. The gap's first decomposition is in
