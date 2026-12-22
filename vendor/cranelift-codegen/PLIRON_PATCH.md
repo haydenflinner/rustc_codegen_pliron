@@ -5429,3 +5429,20 @@ The open-coded `mulhi` rules take a single-use wide product only
   (`pliron_eclass_single_use`, as `pliron_reduce_push_ok`).
 - Test `pliron-clif-opt/tests/egraph_rules.rs`
   `mulhi_oneuse_keeps_a_shared_wide_product` (fails with the knob at 0).
+
+## x64 wide `select` on a scalar condition (correctness, 2026-12-22)
+
+(`src/isa/x64/lower.isle`, the 256-bit AVX/AVX2 and 512-bit `select`
+rules next to `x64_fcmp_256`):
+- These rules blend with a lane mask: `(c Xmm c)`, then `and`/`andn`/`or`.
+  They matched every `select` of that width, so a scalar `i8` condition
+  (a GPR) panicked "cannot construct Xmm from register vN with register
+  class Int". clifpeep makes the shape out of `load (select c, p, q)`:
+  `select c, (load p), (load q)` of `f32x8` in matrixmultiply 0.3.10's
+  AVX/FMA sgemm kernels (nushell via polars, rapier via nalgebra).
+- They now require the condition to be as wide as the result. A scalar
+  condition goes to `lower_select`'s `XmmCmove`, whose `gen_move` already
+  moves 256/512-bit registers whole (`vmovups`).
+- Test `pliron-clif-opt/tests/x64_wide_select.rs` (x86-64 Linux host:
+  runs the AVX1 and AVX2 code on all three condition values, compiles
+  the 512-bit form). It fails without the change.

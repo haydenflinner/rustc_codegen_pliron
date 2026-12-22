@@ -6991,22 +6991,29 @@
         (x64_vinsertf64x4_z lo (xmm_to_xmm_mem_256 hi) 1)))
 
 
-(rule 6 (lower (select ty c x y))
+;; PLIRON: these three take a lane mask `c` as wide as the result. A scalar
+;; condition (pliron's `select c, (load p), (load q)` of `f32x8`, from
+;; matrixmultiply's AVX kernel) is `lower_select`'s cmove: `(c Xmm c)` on a
+;; GPR panicked "cannot construct Xmm from register .. Int".
+(rule 6 (lower (select ty c @ (value_type cty) x y))
       (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (u64_eq (ty_bits_u64 cty) 256))
       (if-let true (use_avx2))
       (let ((c Xmm c)
             (t Xmm (x64_vpand_y x (xmm_to_xmm_mem_256 c)))
             (f Xmm (x64_vpandn_y c (xmm_to_xmm_mem_256 y))))
         (x64_vpor_y f (xmm_to_xmm_mem_256 t))))
-(rule 5 (lower (select ty c x y))
+(rule 5 (lower (select ty c @ (value_type cty) x y))
       (if-let true (u64_eq (ty_bits_u64 ty) 256))
+      (if-let true (u64_eq (ty_bits_u64 cty) 256))
       (if-let true (has_avx))
       (let ((c Xmm c)
             (t Xmm (x64_vandpd_y x (xmm_to_xmm_mem_256 c)))
             (f Xmm (x64_vandnpd_y c (xmm_to_xmm_mem_256 y))))
         (x64_vorpd_y f (xmm_to_xmm_mem_256 t))))
-(rule 2 (lower (select ty c x y))
+(rule 2 (lower (select ty c @ (value_type cty) x y))
       (if-let true (u64_eq (ty_bits_u64 ty) 512))
+      (if-let true (u64_eq (ty_bits_u64 cty) 512))
       (let ((c Xmm c)
             (t Xmm (x64_vpandd_z x (xmm_to_xmm_mem_512 c)))
             (f Xmm (x64_vpandnd_z c (xmm_to_xmm_mem_512 y))))
