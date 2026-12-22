@@ -31,7 +31,8 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`, and the vendored
-/// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`
+/// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
+/// `PLIRON_WTREE_EFFECT`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
 /// `pliron-wasm-ld` `PLIRON_WASM_ICF` and `PLIRON_WASM_DATAMERGE`, read them
 /// itself and
@@ -51,6 +52,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // 15 kernels within noise, module -366 B. Native never sets it. Off
     // switch: `PLIRON_WASM_DIV64=0`.
     "PLIRON_WASM_DIV64",
+    // 2026-12-22 (`docs/history/2026-12-22-wasm-waste.md`): the same for
+    // i32 and narrower divisions by a constant that is not a power of two
+    // (the egraph's `apply_div_const_magic_u32/s32` rules fired on every
+    // target): `i32.div_u` is one op, the expansion about ten. wasm only;
+    // `divconst` also deletes a dead kept division (`divchk` leaves one).
+    // Bench -341 B, real.sh -795 B, kernel times within noise. Off switch:
+    // `PLIRON_WASM_DIV32=0`.
+    "PLIRON_WASM_DIV32",
+    // 2026-12-22 (same note): wpeep's `ifarm_round` drops `i32.const 0;
+    // i32.ne` and `eqz; eqz` ahead of `if`/`br_if`/`select`, an empty
+    // `else`, and an empty then arm (condition inverted). Bench -327 B,
+    // real.sh -425 B, times within noise. Off switch: `PLIRON_WASM_IFARM=0`.
+    "PLIRON_WASM_IFARM",
     // 2026-12-21 (`docs/history/2026-12-21-sortw-reverse-vec.md`): native
     // `sortw` ran 1.305x LLVM's instructions, almost all in
     // `slice::reverse` (ipnsort reverses a descending run). The reverse

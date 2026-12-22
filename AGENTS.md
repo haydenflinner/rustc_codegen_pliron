@@ -1204,6 +1204,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   Bench 105,628 -> 104,543 B, real.sh 170,751 -> 169,352 B, kernel times
   unchanged; `=0` and `=exit` lose hmget, hashmap and fib, `=loop` fib.
   Test `wcoal_edge::wbrif_modes_random_cfgs`.
+- `PLIRON_WASM_DIV32`, `PLIRON_WASM_IFARM` and `PLIRON_WTREE_EFFECT`
+  (vendored waffle) (default on since 2026-12-22, `=0` off; wasm byte
+  waste, `docs/history/2026-12-22-wasm-waste.md`). `DIV32`: i32 and
+  narrower divisions by a constant that is not a power of two stay
+  `i32.div_*`/`rem_*` (egraph `apply_div_const_magic_u32/s32` rules and
+  `divconst`, through `cranelift_codegen::pliron_set_div32_keep`; about ten
+  ops each otherwise); `divconst` deletes a dead kept division. `IFARM`
+  (wpeep `ifarm_round`): `i32.const 0; i32.ne` and `eqz; eqz` ahead of
+  `if`/`br_if`/`select` go, an empty `else` goes, an empty then arm is
+  flipped by inverting the condition. `WTREE_EFFECT`: a single-use call,
+  division or `global.get` sits in its consumer's tree when only pure ops
+  lie between (as loads already did). Together: bench 103,048 ->
+  102,102 B (1.036x), real.sh 166,723 -> 165,162 B (1.169x), times within
+  noise. Tests `pliron-clif-opt/tests/wasm_div32.rs`, `pliron-wasm`
+  `ifarm_*`, `vendor/waffle/tests/tree_effect.rs`. `br` before `end` is
+  not waste (none target the fallthrough; the excess is join layout).
 - `PLIRON_LDMERGE_MASK` (default on since 2026-12-21, `=0` off) — `ldmerge`
   walks through a constant `band` that clears no bit the `bor` tree under
   it can set: slotprom builds `u32::from_be_bytes([c[4i], ..])` in a

@@ -108,7 +108,14 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   inliner's `WASM_LEAF` waiver 22% (`Big32x40::mul_pow2` alone 3.6 KB, a
   strwork trade), expansions 5%, backend locals/control/frames 45%
   (stackify leaves single-use values in locals; every `if` has an `else`):
-  `history/2026-12-22-wasm-op-genus.md`. real.sh's
+  `history/2026-12-22-wasm-op-genus.md`. Then **`102,102 B` (`1.036x`)**,
+  real.sh **`165,162 B` (`1.169x`)** with `PLIRON_WASM_DIV32` (i32
+  divisions by constants kept), `PLIRON_WASM_IFARM` (empty `if` arms,
+  `!= 0` tests) and `PLIRON_WTREE_EFFECT` (single-use calls in their
+  consumer's tree), times within noise. The locals excess is phi/edge
+  copies (899 back-to-back `local.set`s, LLVM 0), not single-use values;
+  `br` before `end` is join layout, not dead jumps:
+  `history/2026-12-22-wasm-waste.md`. real.sh's
   `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
   count `+36%` (loop copies, a missed `i32.load` combine), the same
   control-flow shapes, duplicate path strings. The gap's first decomposition is in

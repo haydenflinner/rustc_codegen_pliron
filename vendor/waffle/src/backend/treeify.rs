@@ -79,12 +79,13 @@ impl Trees {
         let mut remat_once: HashSet<Value> = HashSet::default();
         // PLIRON: read once per pass.
         let loads_ok = !std::env::var_os("PLIRON_WTREELOAD").is_some_and(|v| v == "0");
-        // PLIRON: `PLIRON_WTREE_EFFECT=1`: any single-result op (a call, a
-        // division, `global.get`, `memory.size`) may sit in its consumer's
-        // tree too, when only pure ops lie between it and the root
-        // (`validate_sinks`). Without it a call result used once by the
-        // next instruction took a `local.set` and a `local.get`.
-        let effects_ok = std::env::var_os("PLIRON_WTREE_EFFECT").is_some_and(|v| v == "1");
+        // PLIRON: `PLIRON_WTREE_EFFECT` (default on since 2026-12-22,
+        // `=0` off): any single-result op (a call, a division,
+        // `global.get`, `memory.size`) may sit in its consumer's tree
+        // too, when only pure ops lie between it and the root
+        // (`validate_load_sinks`). Without it a call result used once by
+        // the next instruction took a `local.set` and a `local.get`.
+        let effects_ok = !std::env::var_os("PLIRON_WTREE_EFFECT").is_some_and(|v| v == "0");
         // PLIRON: keep a tree from pulling a def into a loop it sits
         // outside of — a single-use invariant licm hoisted would otherwise
         // be re-emitted at its in-loop use. `PLIRON_WTREE_LOOP=0` off.
@@ -400,7 +401,7 @@ impl Trees {
                     unown.push(v);
                     continue;
                 }
-                // PLIRON: under `PLIRON_WTREE_EFFECT=1` a tree whose root
+                // PLIRON: under `PLIRON_WTREE_EFFECT` a tree whose root
                 // is rematerialized at its one use, an argument of this
                 // block's own `return` or `br` (no condition is evaluated
                 // there), runs once, at the end of the block: its
@@ -441,7 +442,7 @@ impl Trees {
 
     fn is_movable(body: &FunctionBody, value: Value, loads_ok: bool, effects_ok: bool) -> bool {
         Self::is_single_output_op(body, value)
-            // PLIRON: loads (and, under `PLIRON_WTREE_EFFECT=1`, every
+            // PLIRON: loads (and, under `PLIRON_WTREE_EFFECT`, every
             // other single-result op) are tentatively movable; unsafe
             // sinks are reverted by `validate_load_sinks`.
             .map(|op| op.is_pure() || (loads_ok && op.is_load()) || effects_ok)

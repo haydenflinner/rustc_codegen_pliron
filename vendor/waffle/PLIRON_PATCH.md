@@ -177,7 +177,7 @@ page failed). `validate_load_sinks` now drops such loads from the tree
 its 64-step walk. Regression: `tests/wasm/smoke/raw.rs`, compiled with
 `PLIRON_OPT_BISECT=0`.
 
-## `src/backend/treeify.rs` — single-use effectful values in their consumer's tree (`PLIRON_WTREE_EFFECT=1`, opt-in, 2026-12-22)
+## `src/backend/treeify.rs` — single-use effectful values in their consumer's tree (`PLIRON_WTREE_EFFECT`, default on since 2026-12-22, `=0` off)
 
 `is_movable` gains `effects_ok`: under the knob every single-result op
 (a call, a division, `global.get`, `memory.size`) may be owned by its
