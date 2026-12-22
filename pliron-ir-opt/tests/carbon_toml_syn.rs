@@ -383,6 +383,95 @@ builtin.module @m {
     }
 }
 
+/// Regression test (image-webp 0.2.5 `lossy::prediction::predict_4x4`): a
+/// counted loop whose body holds a promoted slot (an inlined callee's
+/// scalar local) that a cold exit path reads again. Unrolling would carry
+/// each copy's slot out to the exit as a block argument, but lowering keeps
+/// a promoted alloca as SSA variables with no address to pass: "value used
+/// before its definition was lowered ... defined by `llvm.alloca`".
+/// `plan_lcssa_repair` refuses such a loop.
+#[test]
+fn irunroll_keeps_promoted_slots_out_of_exit_block_args() {
+    use pliron_llvm::ops::StoreOp;
+    let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @slice_fail: llvm.func <llvm.void(builtin.integer i64) variadic = false> [];
+  llvm.func @f: llvm.func <builtin.integer i64(builtin.integer i64) variadic = false> [] {
+  ^entry(lim: builtin.integer i64):
+    z = llvm.constant <builtin.integer <0: i64>> : builtin.integer i64;
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    three = llvm.constant <builtin.integer <3: i64>> : builtin.integer i64;
+    i_slot = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *i_slot <- z;
+    llvm.br ^hdr()
+  ^hdr():
+    i = llvm.load i_slot : builtin.integer i64;
+    done = llvm.icmp i <EQ> three : builtin.integer i1;
+    llvm.cond_br if done ^exit() else ^body()
+  ^body():
+    s = llvm.alloca [builtin.integer i64 x one] : llvm.ptr (0);
+    llvm.store *s <- i;
+    v = llvm.load s : builtin.integer i64;
+    bad = llvm.icmp v <UGT> lim : builtin.integer i1;
+    llvm.cond_br if bad ^fail() else ^latch()
+  ^latch():
+    nx = llvm.add i, one <{nsw=false,nuw=false}> : builtin.integer i64;
+    llvm.store *i_slot <- nx;
+    llvm.br ^hdr()
+  ^fail():
+    x = llvm.load s : builtin.integer i64;
+    fc = llvm.call @slice_fail (x) : llvm.func <llvm.void(builtin.integer i64) variadic = false>;
+    llvm.unreachable
+  ^exit():
+    llvm.return z
+  }
+}
+"#;
+    let ctx = &mut Context::new();
+    let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+    let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+    let f = blocks(ctx, mop)
+        .into_iter()
+        .flat_map(|b| ops(ctx, b))
+        .filter(|&o| Operation::is_op::<FuncOp>(o, ctx))
+        .last()
+        .unwrap();
+    let mut st = State::default();
+    let i64_ty: TypeHandle = IntegerType::get(ctx, 64, Signedness::Signless).into();
+    let bs = blocks(ctx, f);
+    let eops = ops(ctx, bs[0]);
+    for (k, c) in [(0, 0u128), (1, 1), (2, 3)] {
+        st.consts.insert(eops[k].deref(ctx).get_result(ctx, 0), ConstVal::Bits(c));
+    }
+    let i_slot = eops[3].deref(ctx).get_result(ctx, 0);
+    st.allocas.insert(i_slot, (8, 8));
+    st.promoted.insert(i_slot, i64_ty);
+    let s = ops(ctx, bs[2])[0].deref(ctx).get_result(ctx, 0);
+    st.allocas.insert(s, (8, 8));
+    st.promoted.insert(s, i64_ty);
+
+    let pure = Pure::new();
+    let mut images = ImageCache::default();
+    pliron_ir_opt::irunroll::run_fn(ctx, &mut st, &pure, &mut images, f);
+
+    // Every remaining use of a promoted slot is a load's address or a
+    // store's address: what lowering's variables can stand for.
+    for b in blocks(ctx, f) {
+        for op in ops(ctx, b) {
+            let is_load = Operation::is_op::<LoadOp>(op, ctx);
+            let is_store = Operation::is_op::<StoreOp>(op, ctx);
+            for (k, v) in op.deref(ctx).operands(ctx).enumerate() {
+                if !st.promoted.contains(v) {
+                    continue;
+                }
+                let ok = (is_load && k == 0) || (is_store && k == 1);
+                assert!(ok, "promoted slot used by `{}`", Operation::get_opid(op, ctx));
+            }
+        }
+    }
+}
+
 /// Regression test (`syn::buffer::Entry` in `peek_punct` / `peek_keyword`):
 /// `discr = select(raw >= 2, zext(raw - 2) + 1, 0)` compared against `4`
 /// (`Entry::End`) and switched over `1..=4` folds directly to `raw == 5` and

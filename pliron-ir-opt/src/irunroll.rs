@@ -935,6 +935,12 @@ fn plan_lcssa_repair(
     if uses.is_empty() {
         return Some((Vec::new(), Vec::new()));
     }
+    // A promoted slot is SSA variables in lowering, with no address: it
+    // cannot ride a block argument out of the loop (image-webp's
+    // `predict_4x4`: an inlined callee's slots read again on a panic exit).
+    if uses.values().flatten().any(|v| st.promoted.contains(*v)) {
+        return None;
+    }
 
     let mut reach_need: FxHashSet<Ptr<BasicBlock>> = uses.keys().copied().collect();
     {
