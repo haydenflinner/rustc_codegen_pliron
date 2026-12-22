@@ -177,12 +177,13 @@ fn pass(name: &str) -> Pass {
             pliron_clif_opt::lsr::run(f, &mut an)
         },
         "ldmerge" => pliron_clif_opt::ldmerge::run,
+        "ldmerge_mask" => |f| pliron_clif_opt::ldmerge::run_with(f, true),
         "stmerge" => pliron_clif_opt::stmerge::run,
         "cmpmerge" => |f| {
             let mut an = pliron_clif_opt::pipeline::Analysis::default();
             pliron_clif_opt::cmpmerge::run(f, &mut an)
         },
-        "tailmergep" => |f| pliron_clif_opt::tailmergep::run_with(f, false),
+        "tailmergep" => |f| pliron_clif_opt::tailmergep::run_with(f, true),
         "tailmergep_dedup" => |f| pliron_clif_opt::tailmergep::run_with(f, true),
         "wide128_phi" => |f| pliron_clif_opt::wide128::run(f, true),
         "exnconst" => pliron_clif_opt::exnconst::run,

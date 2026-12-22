@@ -161,7 +161,12 @@ fn shifted(func: &Function, v: Value) -> (Value, i64) {
 fn term(func: &Function, leaf: Value) -> Option<Term> {
     let (inner, shift) = shifted(func, leaf);
     let (ld, base, off, width, flags) = narrow_load(func, inner)?;
-    if !flags.notrap() {
+    if !flags.notrap() || flags.volatile() {
+        return None;
+    }
+    // The merged load is little-endian: a wider term read big-endian
+    // would land its bytes in the wrong order.
+    if width > 1 && flags.explicit_endianness() == Some(Endianness::Big) {
         return None;
     }
     Some(Term {
@@ -174,22 +179,76 @@ fn term(func: &Function, leaf: Value) -> Option<Term> {
     })
 }
 
+/// The bits a `bor`-tree leaf may set: a (shifted) narrow load sets only
+/// its own bytes; anything else may set every bit.
+fn leaf_bits(func: &Function, leaf: Value) -> u128 {
+    let (inner, shift) = shifted(func, leaf);
+    match narrow_load(func, inner) {
+        Some((_, _, _, w, _)) if 8 * w + shift <= 128 => ((1u128 << (8 * w)) - 1) << shift,
+        _ => u128::MAX,
+    }
+}
+
+/// `band x, K` (`K` a constant, either side): `(x, K as a mask of the
+/// type's bits)`.
+fn band_const(func: &Function, i: Inst) -> Option<(Value, u128)> {
+    let InstructionData::Binary {
+        opcode: Opcode::Band,
+        args: [a, b],
+    } = func.dfg.insts[i]
+    else {
+        return None;
+    };
+    let bits = func.dfg.value_type(func.dfg.first_result(i)).bits();
+    if bits > 64 {
+        return None;
+    }
+    let ty_mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let (x, k) = match (iconst(func, a), iconst(func, b)) {
+        (_, Some(k)) => (a, k),
+        (Some(k), None) => (b, k),
+        _ => return None,
+    };
+    Some((x, u128::from(k as u64 & ty_mask) | !u128::from(ty_mask)))
+}
+
 /// Collect the leaves of the `bor` tree at `v` into `out` (non-`bor`
 /// defs included as leaves). `in_tree` gets every `bor` inst walked.
-fn collect(func: &Function, v: Value, out: &mut Vec<Value>, in_tree: &mut FxHashSet<Inst>) {
+/// With `masks` (`PLIRON_LDMERGE_MASK`), a `band x, K` whose `x` can set
+/// no bit `K` clears is the identity and is walked through: slotprom
+/// builds `[b0, b1, b2, b3]` in a promoted word as
+/// `(w & !(0xff << 8k)) | (bk << 8k)`, each mask a no-op on the zero
+/// bits above the bytes already in. Returns the bits the tree may set.
+fn collect(
+    func: &Function,
+    v: Value,
+    out: &mut Vec<Value>,
+    in_tree: &mut FxHashSet<Inst>,
+    masks: bool,
+) -> u128 {
     let v = func.dfg.resolve_aliases(v);
-    if let ValueDef::Result(i, 0) = func.dfg.value_def(v)
-        && let InstructionData::Binary {
+    if let ValueDef::Result(i, 0) = func.dfg.value_def(v) {
+        if let InstructionData::Binary {
             opcode: Opcode::Bor,
             args: [a, b],
         } = func.dfg.insts[i]
-    {
-        in_tree.insert(i);
-        collect(func, a, out, in_tree);
-        collect(func, b, out, in_tree);
-        return;
+        {
+            in_tree.insert(i);
+            return collect(func, a, out, in_tree, masks) | collect(func, b, out, in_tree, masks);
+        }
+        if masks && let Some((x, k)) = band_const(func, i) {
+            let (mut sub_out, mut sub_tree) = (Vec::new(), FxHashSet::default());
+            let m = collect(func, x, &mut sub_out, &mut sub_tree, masks);
+            if m & !k == 0 {
+                out.extend(sub_out);
+                in_tree.extend(sub_tree);
+                in_tree.insert(i);
+                return m;
+            }
+        }
     }
     out.push(v);
+    leaf_bits(func, v)
 }
 
 /// Flags the merged load keeps: minus `aligned` (a wider access is not
@@ -388,8 +447,17 @@ fn rewrite(func: &mut Function, root: Inst, leaves: &[Value]) -> usize {
 
 /// Returns the number of wide loads emitted.
 pub fn run(func: &mut Function) -> usize {
+    run_with(func, pliron_cfg::env_is("PLIRON_LDMERGE_MASK", "1"))
+}
+
+/// [`run`] with `PLIRON_LDMERGE_MASK` given: `masks` walks through
+/// constant `band`s that clear no bit the tree under them can set.
+pub fn run_with(func: &mut Function, masks: bool) -> usize {
     // Values that feed a `bor`: a `bor` result among them is mid-tree.
+    // With `masks`, a value under a constant `band` that feeds a `bor`
+    // is mid-tree too (the outer tree may walk through the `band`).
     let mut feeds_bor: FxHashSet<Value> = FxHashSet::default();
+    let mut under_band: Vec<(Value, Value)> = Vec::new();
     for b in func.layout.blocks() {
         for i in func.layout.block_insts(b) {
             if let InstructionData::Binary {
@@ -399,36 +467,57 @@ pub fn run(func: &mut Function) -> usize {
             {
                 feeds_bor.insert(func.dfg.resolve_aliases(args[0]));
                 feeds_bor.insert(func.dfg.resolve_aliases(args[1]));
+            } else if masks && let Some((x, _)) = band_const(func, i) {
+                under_band.push((func.dfg.resolve_aliases(x), func.dfg.first_result(i)));
             }
+        }
+    }
+    let mut mid: FxHashSet<Value> = feeds_bor.clone();
+    // Bands of bands: follow each chain to its end (bounded by the
+    // number of bands).
+    for _ in 0..under_band.len().min(8) {
+        let before = mid.len();
+        for &(x, r) in &under_band {
+            if mid.contains(&r) {
+                mid.insert(x);
+            }
+        }
+        if mid.len() == before {
+            break;
         }
     }
     let mut n = 0;
     let mut done: FxHashSet<Inst> = FxHashSet::default();
     let blocks: Vec<_> = func.layout.blocks().collect();
-    for b in blocks {
-        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
-        for i in insts {
-            if done.contains(&i)
-                || !matches!(
-                    func.dfg.insts[i],
-                    InstructionData::Binary {
-                        opcode: Opcode::Bor,
-                        ..
-                    }
-                )
-            {
-                continue;
-            }
-            let rv = func.dfg.first_result(i);
-            if feeds_bor.contains(&func.dfg.resolve_aliases(rv)) {
-                continue;
-            }
-            let mut leaves = Vec::new();
-            let mut in_tree = FxHashSet::default();
-            collect(func, rv, &mut leaves, &mut in_tree);
-            done.extend(in_tree.iter().copied());
-            if leaves.len() >= 2 && pliron_cfg::bisect("ldmerge") {
-                n += rewrite(func, i, &leaves);
+    // Pass 0 takes the roots; pass 1 (with `masks`) the trees left under
+    // a `band` that was not the identity, as roots of their own.
+    for pass in 0..(1 + usize::from(masks)) {
+        let roots = if pass == 0 { &mid } else { &feeds_bor };
+        for &b in &blocks {
+            let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+            for i in insts {
+                if done.contains(&i)
+                    || !matches!(
+                        func.dfg.insts[i],
+                        InstructionData::Binary {
+                            opcode: Opcode::Bor,
+                            ..
+                        }
+                    )
+                {
+                    continue;
+                }
+                let rv = func.dfg.first_result(i);
+                if roots.contains(&func.dfg.resolve_aliases(rv)) {
+                    continue;
+                }
+                let mut leaves = Vec::new();
+                let mut in_tree = FxHashSet::default();
+                collect(func, rv, &mut leaves, &mut in_tree, masks);
+                done.extend(in_tree.iter().copied());
+                if leaves.len() >= 2 && pliron_cfg::bisect("ldmerge") {
+                    n += rewrite(func, i, &leaves);
+                }
             }
         }
     }

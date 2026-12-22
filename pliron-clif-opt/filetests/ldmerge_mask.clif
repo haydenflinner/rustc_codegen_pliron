@@ -1,0 +1,47 @@
+; test ldmerge_mask
+; diffcheck
+; slotprom builds `u32::from_le_bytes([c[0], c[1], c[2], c[3]])` in a
+; promoted word, clearing each byte's lane before or-ing it in. Each mask
+; clears only bits the bytes already in cannot set, so the tree is one
+; little-endian word load (sha256's message schedule). The second word's
+; mask clears byte 1 after it went in: it is not the identity, and the
+; four bytes at +8 must not become one word.
+;
+; check: load.i32 notrap little v0
+; check-not: load.i32 notrap little v0+8
+function %f(i64) -> i32 {
+block0(v0: i64):
+    v1 = uload8.i32 notrap v0
+    v2 = uload8.i32 notrap v0+1
+    v3 = uload8.i32 notrap v0+2
+    v4 = uload8.i32 notrap v0+3
+    v10 = iconst.i32 -65281
+    v11 = band v1, v10
+    v12 = iconst.i32 8
+    v13 = ishl v2, v12
+    v14 = bor v11, v13
+    v15 = iconst.i32 -16711681
+    v16 = band v14, v15
+    v17 = iconst.i32 16
+    v18 = ishl v3, v17
+    v19 = bor v16, v18
+    v20 = iconst.i32 0x00ff_ffff
+    v21 = band v19, v20
+    v22 = iconst.i32 24
+    v23 = ishl v4, v22
+    v24 = bor v21, v23
+    v30 = uload8.i32 notrap v0+8
+    v31 = uload8.i32 notrap v0+9
+    v32 = uload8.i32 notrap v0+10
+    v33 = uload8.i32 notrap v0+11
+    v40 = ishl v31, v12
+    v41 = bor v30, v40
+    v42 = iconst.i32 0xffff_00ff
+    v43 = band v41, v42
+    v44 = ishl v32, v17
+    v45 = bor v43, v44
+    v46 = ishl v33, v22
+    v47 = bor v45, v46
+    v50 = bxor v24, v47
+    return v50
+}
