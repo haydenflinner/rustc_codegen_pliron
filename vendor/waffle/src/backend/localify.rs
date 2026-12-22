@@ -813,10 +813,16 @@ impl<'a> Context<'a> {
         // to it when the two do not interfere, so the transfer on that
         // edge is `local.get L; local.set L` (skipped by the emitter).
         let vi = vi.filter(|vi| !vi.over);
-        let (rep_of, moves) = self.coalesce_edge_copies(&mut inter, n_params, vi.as_ref());
+        let mut fresh: Vec<Type> = Vec::new();
+        let (rep_of, moves) =
+            self.coalesce_edge_copies(&mut inter, n_params, vi.as_ref(), &mut fresh);
+        for ty in fresh {
+            self.results.locals.push(ty);
+        }
         for (v, l) in moves {
             self.results.values[v] = smallvec![Local::new(l)];
         }
+        let n = self.results.locals.len();
 
         let mut mapping: Vec<Local> = (0..n).map(Local::new).collect();
         for i in 0..n {
@@ -969,9 +975,10 @@ impl<'a> Context<'a> {
     /// local's representative (itself when the knob is off).
     fn coalesce_edge_copies(
         &self,
-        inter: &mut [Bitset],
+        inter: &mut Vec<Bitset>,
         n_params: usize,
         vi: Option<&VInter>,
+        fresh: &mut Vec<Type>,
     ) -> (Vec<usize>, Vec<(Value, usize)>) {
         let n = inter.len();
         let mut rep: Vec<usize> = (0..n).collect();
@@ -1037,14 +1044,38 @@ impl<'a> Context<'a> {
                 // the two values into the other's local when no value it
                 // interferes with sits there.
                 if let Some(vi) = vi {
+                    let mut done = false;
                     for (x, to) in [(a, rp), (p, ra)] {
                         if vi.can_move(x, to, n_params, &moved, &mut rep, &self.results) {
                             vi.mark_moved(x, to, inter, &moved, &mut rep, &self.results);
                             moved.insert(x, to);
                             merged += 1;
                             EDGE_VMOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            done = true;
                             break;
                         }
+                    }
+                    let direct = vi.vint.get(&a).is_some_and(|s| s.contains(&p))
+                        || vi.vint.get(&p).is_some_and(|s| s.contains(&a));
+                    // Each overlaps a value in the other's local, not each
+                    // other: both go to a local of their own, which the
+                    // recolor below may still share.
+                    if !done && !direct && vi.cands.contains(&a) && vi.cands.contains(&p) {
+                        let t = inter.len();
+                        inter.push(Bitset::default());
+                        rep.push(t);
+                        fresh.push(self.results.locals[Local::new(la)]);
+                        for x in [a, p] {
+                            vi.mark_moved(x, t, inter, &moved, &mut rep, &self.results);
+                            moved.insert(x, t);
+                        }
+                        merged += 1;
+                        EDGE_VMOVED.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                        done = true;
+                    }
+                    if !done && diag {
+                        let c = if direct { &EDGE_VFAIL_DIRECT } else if !vi.cands.contains(&a) || !vi.cands.contains(&p) { &EDGE_VFAIL_NOCAND } else { &EDGE_VFAIL_THIRD };
+                        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 continue;
@@ -1068,8 +1099,8 @@ impl<'a> Context<'a> {
             }
             merged += 1;
         }
-        // Flatten for the caller.
-        for i in 0..n {
+        // Flatten for the caller (fresh locals included).
+        for i in 0..rep.len() {
             rep[i] = find(&mut rep, i);
         }
         use std::sync::atomic::Ordering::Relaxed;
@@ -1102,6 +1133,12 @@ struct VInter {
 /// Marks before `VInter` gives up on a function (nothing moves then).
 const VINTER_BUDGET: usize = 1 << 21;
 
+/// PLIRON (reporting): pairs `PLIRON_WCOAL_VAL` could not join: the two
+/// values overlap (`DIRECT`), one is no candidate (`NOCAND`), or each
+/// overlaps a value in the other's local (`THIRD`).
+pub static EDGE_VFAIL_DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static EDGE_VFAIL_NOCAND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static EDGE_VFAIL_THIRD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// PLIRON (reporting): values `PLIRON_WCOAL_VAL` moved.
 pub static EDGE_VMOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

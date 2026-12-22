@@ -23,7 +23,7 @@ mod backend;
 /// PLIRON: multi-value `if` blocktype intern (see `FunctionBody::compile_with_block_types`).
 pub use backend::BlockTypeIntern;
 /// PLIRON: `PLIRON_WCOAL_EDGE` counters (edge copies seen, non-interfering, merged).
-pub use backend::localify::{EDGE_COPIES, EDGE_LOST, EDGE_MERGED, EDGE_NONINTERF, EDGE_OTHER, EDGE_PACK};
+pub use backend::localify::{EDGE_COPIES, EDGE_LOST, EDGE_MERGED, EDGE_NONINTERF, EDGE_OTHER, EDGE_PACK, EDGE_VFAIL_DIRECT, EDGE_VFAIL_NOCAND, EDGE_VFAIL_THIRD, EDGE_VMOVED};
 pub mod cfg;
 pub mod entity;
 mod errors;

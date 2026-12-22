@@ -583,18 +583,23 @@ fn emit_obj(
     // `PLIRON_WASM_COALSTATS=<file>`: append the waffle edge-coalescing
     // counters (`PLIRON_WCOAL_EDGE`) gathered since the last report:
     // `<module> <edge copies> <non-interfering> <merged> <lost> <packing>
-    // <other>`, the last three splitting the interfering copies by cause
-    // (`waffle::EDGE_LOST`).
+    // <other> <vmoved> <vfail-direct> <vfail-nocand> <vfail-third>`: lost..other
+    // split the interfering copies by cause (`waffle::EDGE_LOST`), the
+    // rest are `PLIRON_WCOAL_VAL`'s moves and refusals.
     if let Some(f) = pliron_cfg::env_get("PLIRON_WASM_COALSTATS") {
         use std::sync::atomic::Ordering::Relaxed;
         let line = format!(
-            "{name} {} {} {} {} {} {}\n",
+            "{name} {} {} {} {} {} {} {} {} {} {}\n",
             waffle::EDGE_COPIES.swap(0, Relaxed),
             waffle::EDGE_NONINTERF.swap(0, Relaxed),
             waffle::EDGE_MERGED.swap(0, Relaxed),
             waffle::EDGE_LOST.swap(0, Relaxed),
             waffle::EDGE_PACK.swap(0, Relaxed),
-            waffle::EDGE_OTHER.swap(0, Relaxed)
+            waffle::EDGE_OTHER.swap(0, Relaxed),
+            waffle::EDGE_VMOVED.swap(0, Relaxed),
+            waffle::EDGE_VFAIL_DIRECT.swap(0, Relaxed),
+            waffle::EDGE_VFAIL_NOCAND.swap(0, Relaxed),
+            waffle::EDGE_VFAIL_THIRD.swap(0, Relaxed)
         );
         let _ = std::fs::OpenOptions::new()
             .create(true)

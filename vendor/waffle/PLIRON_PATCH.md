@@ -298,13 +298,17 @@ across it, and sibling block params against each other. The walk is
 budgeted (`VINTER_BUDGET` marks, then nothing moves). For a pair whose
 locals still conflict after the local merge, `coalesce_edge_copies` then
 moves the argument into the parameter's local, or the parameter into the
-argument's, when no value overlapping it sits there. The move adds the
-value's overlaps to the target's local interference, so the recolor that
-follows stays sound.
+argument's, when no value overlapping it sits there. When each overlaps a
+value in the other's local but not each other, both move to a fresh local,
+which the recolor can still share. A move adds the value's overlaps to the
+target's local interference, so the recolor that follows stays sound.
 
-Wasm bench module 109,434 -> 108,190 B (code -1,244 B). Kernel geomean
-0.894 -> 0.893; hashmap +0.1% -> +1.5% against LLVM, repeatable (its
-probe loop has fewer ops, the profile spreads as before). Test:
+Wasm bench module 109,434 -> 108,023 B (code -1,411 B; the first form,
+without fresh locals, 108,190). In the bench build 5,886 values moved;
+1,227 pairs stay apart because the two values themselves overlap. Kernel
+geomean within noise. hashmap +0.4% -> +1.8% against LLVM, repeatable, but
+TurboFan's code for its closure is the same size (226 -> 223 stack
+references): placement, not work. Test:
 `tests/wcoal_edge.rs` `value_level_coalescing_keeps_semantics` (the edge
 shapes plus `branchy`, whose back-edge arguments come from two
 predecessors: 145 -> 133 bytes, all inputs interpreted).
