@@ -10,7 +10,7 @@
 #   nostd std unwind asm unroll licm loadpre pairfuse zext128 shani atomic128 edgespec cparm celim
 #   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
-#   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
+#   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob vecfma regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf
 #   asmcfi asmextern debuginfo dbgnested dbgextpath nocapfields stackmove xfactsall
 #   wasm_smoke — wasm emit smoke, no sysroot build (~1 s)
@@ -1892,6 +1892,18 @@ t_x16() {
   fi
 }
 
+t_vecfma() {
+  # PLIRON_VEC_FMA keeps simd_fma as one vector llvm.fma; with scalar lane
+  # leaves (PLIRON_SIMD=0 here, x86-64 __m512 in matrixmultiply) lowering
+  # panicked "expected a scalar". Fused results pinned from stock, both ways.
+  local k
+  for k in 1 0; do
+    PLIRON_SIMD=$k rustc $BE --edition 2021 -O tests/vecfma/main.rs -o $out/vecfma$k$exe || { echo "vecfma: build failed (PLIRON_SIMD=$k)" >&2; return 1; }
+    [[ -n "$exe" ]] && continue
+    $out/vecfma$k$exe | diff --strip-trailing-cr - tests/vecfma/expected.out || { echo "vecfma: output differs (PLIRON_SIMD=$k)" >&2; return 1; }
+  done
+}
+
 t_halfclob() {
   # PLIRON_A64_HALFCLOB=1 (opt-in, aarch64): v8-v15 keep their low 64 bits
   # across calls, so a call across which no value wider than 64 bits is
@@ -2947,6 +2959,7 @@ want fnalign && t_fnalign
 want x18 && t_x18
 want x16 && t_x16
 want halfclob && t_halfclob
+want vecfma && t_vecfma
 want partinline && t_partinline
 want vtablehome && t_vtablehome
 want solecopy && t_solecopy

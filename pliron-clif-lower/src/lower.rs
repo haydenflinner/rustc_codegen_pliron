@@ -11859,9 +11859,17 @@ impl<'a, 'b> FnLower<'a, 'b> {
             && (!matches!(name, "llvm.minnum" | "llvm.maxnum") || fminmax_on())
         {
             let ls: Vec<Vals> = opnds.iter().map(|v| self.get(*v)).collect();
-            if ls[0]
+            // Per piece: 128-bit (and wider) SIMD leaves, or a vector whose
+            // type flattens to f32/f64 lanes (`PLIRON_VEC_FMA` keeps
+            // `simd_fma` as one vector `llvm.fma` whatever the width: x64's
+            // `<16 x f32>` without wide leaves is 16 scalars, which reached
+            // `get1` below).
+            let tys: Vec<_> = ls[0]
                 .iter()
-                .all(|x| self.b.func.dfg.value_type(*x).bits() >= 128)
+                .map(|x| self.b.func.dfg.value_type(*x))
+                .collect();
+            if tys.iter().all(|t| t.bits() >= 128)
+                || (tys.len() > 1 && tys.iter().all(|&t| t == clt::F32 || t == clt::F64))
             {
                 let r: Vals = (0..ls[0].len())
                     .map(|j| {
