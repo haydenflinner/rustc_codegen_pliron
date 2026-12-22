@@ -959,6 +959,11 @@ fn btr_pass(
     let mut sd: Vec<Option<Option<u32>>> = Vec::with_capacity(ins.len());
     // construct stack: (arm base, depth after this construct's end)
     let mut cst: Vec<(Option<u32>, Option<u32>, bool, usize)> = Vec::new();
+    // Beside `cst`, per open `if`: (opener live, has an `else`, first arm
+    // fell off live). Its `end` is reached without a branch when the
+    // first arm falls off it live, or, with no `else`, when the opener
+    // ran (a false condition): flow resumes there whatever was dead.
+    let mut ifl: Vec<(bool, bool, bool)> = Vec::new();
     let mut end_op: Vec<u8> = vec![0; ins.len()]; // opener opcode per `end`
     let mut end_r: Vec<u32> = vec![u32::MAX; ins.len()]; // result arity
     let mut d: Option<u32> = Some(0);
@@ -1112,6 +1117,7 @@ fn btr_pass(
                     let base = d;
                     let post = base.and_then(|x| x.checked_add(r));
                     cst.push((base, post, op == 0x03, i));
+                    ifl.push((op == 0x04 && dead_at.is_none(), false, false));
                     // result arity rides along in `end_r`'s slot:
                     // the low 8 bits of the opener index are never
                     // touched here — stash `r` separately below.
@@ -1119,6 +1125,10 @@ fn btr_pass(
                     d = base.and_then(|x| x.checked_add(p));
                 }
                 0x05 => {
+                    if let Some(f) = ifl.last_mut() {
+                        f.1 = true;
+                        f.2 = dead_at.is_none();
+                    }
                     // arm2 is reachable when this `if` was open at
                     // the dead marker — the marker is in arm1, and
                     // arm2 is the other path.
@@ -1140,7 +1150,8 @@ fn btr_pass(
                     if cst.is_empty() {
                         break 'model; // the function's own `end`
                     }
-                    if dead_at == Some(cst.len()) {
+                    let (opener_live, has_else, arm1_live) = ifl.pop().unwrap_or_default();
+                    if dead_at == Some(cst.len()) || arm1_live || (opener_live && !has_else) {
                         dead_at = None;
                         dead_pos = None;
                     }
@@ -8189,6 +8200,61 @@ mod wpeep_tests {
         );
         let out = peep_body_opts(&b, &[], &[], 0, &opts_btr()).unwrap();
         assert!(has_seq(&out, &[0x0c, 0x00]), "back-edge br 0 deleted: {out:02x?}");
+    }
+
+    // An `if`'s end is reached by falling off its first arm, not only
+    // by branches to its label: a `br` out in the `else` arm leaves the
+    // code after the `if` live. Here that code is a back-edge `br 1`;
+    // modelled dead it was deleted unconditionally, turning `continue`
+    // into a loop exit (chars_alpha under `PLIRON_WBRIF=0` once
+    // `PLIRON_WTHREAD` dropped the arm's own `br` to the end).
+    #[test]
+    fn btr_if_end_live_from_first_arm() {
+        let b = body(
+            1,
+            &[
+                0x02, 0x40, // block B (the exit)
+                0x03, 0x40, // loop L
+                0x20, 0x00, // get 0
+                0x04, 0x40, // if C
+                0x20, 0x00, // get 0
+                0x04, 0x40, // if A (empty first arm: falls to A's end)
+                0x05, // else
+                0x0c, 0x03, // br 3 -> B's end
+                0x0b, // end A: live through A's first arm
+                0x0c, 0x01, // br 1 -> L's header
+                0x0b, // end C
+                0x0b, // end L
+                0x0b, // end B
+            ],
+        );
+        let out = peep_body_opts(&b, &[], &[], 0, &opts_btr()).unwrap();
+        assert!(has_seq(&out, &[0x0c, 0x01, 0x0b]), "back-edge br 1 deleted: {out:02x?}");
+    }
+
+    // The same with `A` an `if` without `else`: a false condition goes
+    // straight to its end.
+    #[test]
+    fn btr_if_end_live_without_else() {
+        let b = body(
+            1,
+            &[
+                0x02, 0x40, // block B
+                0x03, 0x40, // loop L
+                0x20, 0x00, // get 0
+                0x04, 0x40, // if C
+                0x20, 0x00, // get 0
+                0x04, 0x40, // if A
+                0x0c, 0x03, // br 3 -> B's end
+                0x0b, // end A: live when the condition is false
+                0x0c, 0x01, // br 1 -> L's header
+                0x0b, // end C
+                0x0b, // end L
+                0x0b, // end B
+            ],
+        );
+        let out = peep_body_opts(&b, &[], &[], 0, &opts_btr()).unwrap();
+        assert!(has_seq(&out, &[0x0c, 0x01, 0x0b]), "back-edge br 1 deleted: {out:02x?}");
     }
 
     // `br` last in an `if` arm — the next inst is `else`, not `end`.
