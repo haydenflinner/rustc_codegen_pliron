@@ -104,9 +104,21 @@ CRATES = [
                                  "-p", "makepad-live-compiler", "-p", "makepad-shader-compiler",
                                  "-p", "makepad-script-test"], 3,
      (os.path.expanduser("~/code/makepad-upstream"), "e72677c8803646971526bfc0caf0998c743d1efb", WS)),
+    # Tier 4: the 2026-12-22 popular-crate roster (rayon, blake3, sha2 and
+    # tokio are already in tiers 1-2). The repos at their release tags where
+    # the published package lacks test data (zstd's C sources are a
+    # submodule of its repo: clones recurse).
+    ("ripgrep", "16.0.0", ["--workspace"], 4,
+     ("https://github.com/BurntSushi/ripgrep", "16.0.0", WS)),
+    ("zstd", "0.14.6", [], 4, ("https://github.com/gyscos/zstd-rs", "v0.14.6")),
+    ("image", "0.25.10", [], 4, ("https://github.com/image-rs/image", "v0.25.10")),
+    ("csv", "1.4.0", [], 4, ("https://github.com/BurntSushi/rust-csv", "1.4.0")),
+    ("httparse", "1.10.1", [], 4, ("https://github.com/seanmonstar/httparse", "v1.10.1")),
+    ("polars", "0.55.2", ["-p", "polars-core", "--lib", "--features", "object"], 4,
+     ("https://github.com/pola-rs/polars", "rs-0.55.2", WS)),
 ]
 # Per-side timeouts for the applications (seconds); the rest use --timeout.
-TIMEOUTS = {"nushell": 7200, "rune": 5400, "makepad": 5400}
+TIMEOUTS = {"nushell": 7200, "rune": 5400, "makepad": 5400, "polars": 5400}
 
 TEST_LINE = re.compile(r"^test (.+?) (?:- should panic )?\.\.\. (ok|FAILED|ignored)$")
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed")
@@ -126,7 +138,8 @@ def fetch_git(name, ver, url, tag, *_):
                             tag], check=True)
         else:
             subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "-q", "--depth",
-                            "1", "--branch", tag, url, d], check=True)
+                            "1", "--recurse-submodules", "--shallow-submodules", "--branch",
+                            tag, url, d], check=True)
         # A single-crate repo has no workspace table: without one, cargo
         # adopts it into ours (it sits under our target/).
         manifest = os.path.join(d, "Cargo.toml")
