@@ -586,7 +586,14 @@ fn vmax_d(func: &Function, v: Value, depth: usize) -> u64 {
             opcode: Opcode::Ushr,
             args,
         } => {
-            if let Some(s) = iconst(func, args[1]) {
+            // A type wider than 64 bits has no `u64` bound to shift: its
+            // `ty_umax` is the "unknown" `u64::MAX`, and `x >>u 1` of an
+            // `i128` can be 2^127 (an `i128` reaches here once the egraph
+            // takes such functions, `PLIRON_EGSAFE_I128`; a shift of 64 or
+            // more overflowed in a debug build: fuzz seeds 1276, 30177).
+            if let Some(s) = iconst(func, args[1])
+                && ty.bits() <= 64
+            {
                 // CLIF masks the shift amount to the operand width.
                 let s = (s as u64) % (ty.bits() as u64);
                 hi = hi.min(ty_umax >> s);
@@ -648,7 +655,11 @@ fn vmax_d(func: &Function, v: Value, depth: usize) -> u64 {
             opcode: Opcode::Ishl,
             args,
         } => {
-            if let Some(s) = iconst(func, args[1]) {
+            // As `ushr`: no `u64` bound for a type wider than 64 bits
+            // (`1 << (w - s)` overflowed for an `i128`: seeds 2542, 5042).
+            if let Some(s) = iconst(func, args[1])
+                && ty.bits() <= 64
+            {
                 let w = u64::from(ty.bits());
                 let s = (s as u64) % w;
                 let a = vmax_d(func, args[0], depth - 1);
