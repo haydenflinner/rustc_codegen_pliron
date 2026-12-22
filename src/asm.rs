@@ -319,6 +319,18 @@ fn aarch64_stub_body(name: &str) -> Option<String> {
         "llvm.aarch64.isb" => return Some("    isb\n    ret\n".into()),
         "llvm.aarch64.dmb" => return Some("    dmb ish\n    ret\n".into()),
         "llvm.aarch64.dsb" => return Some("    dsb ish\n    ret\n".into()),
+        // Polynomial multiplies (rsasm doesn't know PMULL: words).
+        // `pmull64` is `vmull_p64` (crc32fast's PMULL path since 1.5.6):
+        // the two `i64`s arrive in x0/x1, the 128-bit product returns in
+        // v0: `fmov d0, x0; fmov d1, x1; pmull v0.1q, v0.1d, v1.1d`.
+        // `pmull.v8i16` is `vmull_p8`: `pmull v0.8h, v0.8b, v1.8b`. Both
+        // were `brk #1` until 2026-12-22 (stanza `pmull`).
+        "llvm.aarch64.neon.pmull64" => {
+            return Some(
+                "    .word 0x9e670000\n    .word 0x9e670021\n    .word 0x0ee1e000\n    ret\n".into(),
+            );
+        }
+        "llvm.aarch64.neon.pmull.v8i16" => return Some("    .word 0x0e21e000\n    ret\n".into()),
         _ => {}
     }
     // FEAT_SHA1/SHA256/SHA512/AES (`llvm.aarch64.crypto.*`): sha2's and

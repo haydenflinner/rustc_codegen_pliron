@@ -8,7 +8,7 @@
 # Links with the pure-Rust `wild` linker when it is on PATH (cargo install wild-linker).
 # --only runs only the comma-listed test names:
 #   nostd std unwind asm unroll licm loadpre pairfuse zext128 shani atomic128 edgespec cparm celim
-#   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair bcheck unswitch slotmerge bittab polsw tailrec
+#   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair pmull bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob vecfma regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf
@@ -305,6 +305,18 @@ t_neonpair() {
   local n
   n=$("$llvmod" -d --no-show-raw-insn $out/neonpair$exe | grep -c 'bl.*__pliron_llvm_aarch64_neon' || true)
   (( n == 0 )) || { echo "neonpair: $n stub calls left" >&2; return 1; }
+}
+
+t_pmull() {
+  # `vmull_p64` and `vmull_p8` (`llvm.aarch64.neon.pmull64`,
+  # `pmull.v8i16`) against a scalar carry-less multiply, and the output
+  # equals stock rustc's. Their stubs were `brk #1` until 2026-12-22:
+  # crc32fast 1.5.6's PMULL path trapped (image's PNG encoder).
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  rustc --edition 2021 -O tests/pmull/main.rs -o $out/pmull-stock$exe || return 1
+  rustc $BE --edition 2021 -O tests/pmull/main.rs -o $out/pmull$exe || return 1
+  diff <($out/pmull-stock$exe) <($out/pmull$exe) || { echo "pmull: output differs" >&2; return 1; }
+  if $out/pmull$exe | grep -qv "mismatches 0 \|no pmull"; then echo "pmull: differs from the scalar model" >&2; return 1; fi
 }
 
 t_scopedna() {
@@ -2861,6 +2873,7 @@ want coldcopy && t_coldcopy
 want fastcc && t_fastcc
 want scopedna && t_scopedna
 want neonpair && t_neonpair
+want pmull && t_pmull
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge
