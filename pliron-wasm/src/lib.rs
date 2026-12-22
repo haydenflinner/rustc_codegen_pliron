@@ -546,6 +546,12 @@ fn emit_obj(
                     Ok(c) => c,
                     Err(e) => {
                         stubs += 1;
+                        // Check knob: a stub is a function that traps when
+                        // called, which no run of the module may reach to
+                        // notice. The wasm test scripts make it fatal.
+                        if pliron_cfg::env_is("PLIRON_WASM_STUB_FATAL", "1") {
+                            panic!("pliron-wasm: {name}: {} stubbed (backend): {e}", d.name);
+                        }
                         if let Some(f) = pliron_cfg::env_get("PLIRON_WASM_STUBLOG") {
                             let _ = std::fs::OpenOptions::new()
                                 .create(true)

@@ -314,4 +314,10 @@ mismatches. Test:
 `tests/wcoal_edge.rs` `value_level_coalescing_keeps_semantics` (the edge
 shapes plus `branchy`, whose back-edge arguments come from two
 predecessors: 145 -> 133 bytes, all inputs interpreted).
-`EDGE_VMOVED` counts the moves.
+`EDGE_VMOVED` counts the moves. The first default-on commit looked up a
+fresh local's type with an index that could itself be a fresh local: the
+backend panicked on three std/rustc_demangle functions, and pliron-wasm
+emitted them as trap stubs, which no test called. Fixed the same day;
+`value_level_coalescing_random_cfgs` (400 seeded random CFGs, coalescing
+off against on, interpreted) fails without the fix. The wasm test scripts
+now set `PLIRON_WASM_STUB_FATAL=1`.

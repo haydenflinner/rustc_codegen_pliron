@@ -20,6 +20,9 @@ cargo build -q --release --manifest-path tools/pliron-wasm-ld/Cargo.toml
 # Keep the wpeep Datalog audit on the smoke bodies too.
 # r[impl verify.audit.wasm]
 export PLIRON_WASM_AUDIT=${PLIRON_WASM_AUDIT:-panic}
+# A function the backend fails on is emitted as a trap stub, which no
+# test notices unless it calls that function: make it fail the build.
+export PLIRON_WASM_STUB_FATAL=${PLIRON_WASM_STUB_FATAL:-1}
 # The keyed private copy of the dylib (harness/backend_path.py), as every
 # script that passes the flag uses. Nothing here is cached (plain rustc,
 # --emit obj), so the dylib itself is as good where the helper cannot run.

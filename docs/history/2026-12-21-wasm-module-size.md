@@ -21,7 +21,7 @@ and `i32.const` relocations are 5-byte padded LEBs. That costs LLVM about
 3.4 KB in our favour (`call` -2,209 B, `i32.const` -769, `global.*` -636),
 so the code gap with relocation padding removed is nearer +11.9 KB.
 
-## Data (+1,639): mostly a property of the measurement
+## Data (+1,639): mostly a property of the measurement (variant.sh only)
 
 Our side builds std with `-Zbuild-std`. LLVM's module links the
 precompiled std. So every panic `Location` in our module holds the local
@@ -231,7 +231,21 @@ the two values overlap each other (a real conflict).
   (`mimas-jit` has no `async-compile` feature) during the user's workspace
   refactor.
 
-Default on since the same day (`PLIRON_WCOAL_VAL=0` off). Tests:
+Default on since the same day (`PLIRON_WCOAL_VAL=0` off). The flip
+commit (`3969b391`) had a bug: a pair could need a fresh local for a value
+already moved to one, and the type lookup indexed the new local before it
+existed. The backend panicked on `std::path::Path::normalize_lexically` and
+two `rustc_demangle` printers. pliron-wasm turns a backend failure into a
+trap stub, and no test called those functions, so the gate stayed green.
+The fix is in the next commit. With it, `PLIRON_WASM_STUB_FATAL=1` is set by
+the wasm test scripts, and a seeded random-CFG test in
+`vendor/waffle/tests/wcoal_edge.rs` fails without the fix.
+
+Module sizes in this note come from `harness/v8/variant.sh`. Until this
+commit it did not pass bench/wasm/run.sh's `--remap-path-prefix` for std
+sources, so its modules carried the long local paths: about 700 B of the
+data gap above. With the remap the default module is **107,379 B
+(1.089x LLVM)**, and 109,519 B with `WASM_DIV64=0 WCOAL_VAL=0`. Tests:
 `vendor/waffle/tests/wcoal_edge.rs` `value_level_coalescing_keeps_semantics`.
 
 ## What is left

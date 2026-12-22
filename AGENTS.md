@@ -445,7 +445,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   under parallel CGUs — and `PLIRON_WASM_TRACE_BODY=N` dumps the body
   after each `wpeep` sub-pass, `PLIRON_WASM_BODYDUMP=<dir>` saves raw
   pre/post bytes), `PLIRON_WASM_DUMP=<substr>` dumps waffle bodies,
-  `PLIRON_WASM_STUBLOG=<file>` lists functions that fell back to stubs.
+  `PLIRON_WASM_STUBLOG=<file>` lists functions that fell back to stubs
+  (a function the backend fails on is emitted as a trap: nothing notices
+  until it is called), `PLIRON_WASM_STUB_FATAL=1` makes that a panic
+  (`tests/wasm/run.sh` and `smoke.sh` set it, so it is in the gate).
   `PLIRON_WASM_MODDUMP=<dir>` writes each module before and after the
   peepholes (`<name>.pre.wasm` / `.post.wasm`): `wasm-objdump -d` both
   and diff one function (`PLIRON_WASM_SFWD_FWLIM=N` / `_FWSKIP=N` pin a

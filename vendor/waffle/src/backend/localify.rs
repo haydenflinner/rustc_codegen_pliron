@@ -1064,7 +1064,9 @@ impl<'a> Context<'a> {
                         let t = inter.len();
                         inter.push(Bitset::default());
                         rep.push(t);
-                        fresh.push(self.results.locals[Local::new(la)]);
+                        // `la` may itself be a fresh local by now: take
+                        // the type from `a`'s local as allocated.
+                        fresh.push(self.results.locals[self.results.values[a][0]]);
                         for x in [a, p] {
                             vi.mark_moved(x, t, inter, &moved, &mut rep, &self.results);
                             moved.insert(x, t);

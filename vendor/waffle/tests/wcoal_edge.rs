@@ -302,3 +302,117 @@ fn value_level_coalescing_keeps_semantics() {
     let (edge, val) = sizes[4];
     assert!(val < edge, "value-level coalescing found nothing in branchy: {} vs {}", val, edge);
 }
+
+/// Seeded random CFGs: `n` blocks, each with a fuel parameter and up to
+/// four more, a few ops, and a branch block that picks one of two random
+/// successors with random arguments (values of the block above it, so
+/// arguments defined outside their predecessor are common). Fuel runs out
+/// into the exit block, so every run ends. Compiled with all coalescing off
+/// and with `PLIRON_WCOAL_VAL`, both interpreted over the same inputs.
+fn random_body(module: &mut Module, seed: u64) -> (Signature, FunctionBody) {
+    let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut rnd = |m: u64| -> u64 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (st >> 33) % m
+    };
+    let sig = sig2(module);
+    let mut b = FunctionBody::new(module, sig);
+    let e = b.entry;
+    let (n, x) = (b.blocks[e].params[0].1, b.blocks[e].params[1].1);
+    let nb = 3 + rnd(5) as usize;
+    let exit = b.add_block();
+    let r = b.add_blockparam(exit, Type::I32);
+    let rx = op(&mut b, exit, Operator::I32Xor, r, x);
+    b.set_terminator(exit, Terminator::Return { values: vec![rx] });
+    let mut blocks = Vec::new();
+    for _ in 0..nb {
+        let blk = b.add_block();
+        let np = 1 + rnd(5) as usize;
+        let ps: Vec<Value> = (0..np).map(|_| b.add_blockparam(blk, Type::I32)).collect();
+        blocks.push((blk, ps));
+    }
+    let ops = [Operator::I32Add, Operator::I32Xor, Operator::I32Sub, Operator::I32Mul];
+    let fifteen = k(&mut b, e, 15);
+    let fuel0 = op(&mut b, e, Operator::I32And, n, fifteen);
+    let mut entry_args = vec![fuel0];
+    for _ in 1..blocks[0].1.len() {
+        entry_args.push(if rnd(2) == 0 { x } else { n });
+    }
+    b.set_terminator(e, Terminator::Br { target: to(blocks[0].0, entry_args) });
+    for i in 0..nb {
+        let (blk, ps) = blocks[i].clone();
+        let mut vals: Vec<Value> = ps.clone();
+        vals.push(x);
+        for _ in 0..rnd(4) {
+            let a = vals[rnd(vals.len() as u64) as usize];
+            let c = vals[rnd(vals.len() as u64) as usize];
+            let o = ops[rnd(4) as usize].clone();
+            let v = op(&mut b, blk, o, a, c);
+            vals.push(v);
+        }
+        let zero = k(&mut b, blk, 0);
+        let done = op(&mut b, blk, Operator::I32Eq, ps[0], zero);
+        let mid = b.add_block();
+        let res = vals[rnd(vals.len() as u64) as usize];
+        b.set_terminator(blk, Terminator::CondBr { cond: done, if_true: to(exit, vec![res]), if_false: to(mid, vec![]) });
+        let one = k(&mut b, mid, 1);
+        let fuel = op(&mut b, mid, Operator::I32Sub, ps[0], one);
+        let pick = vals[rnd(vals.len() as u64) as usize];
+        let bit = op(&mut b, mid, Operator::I32And, pick, one);
+        let mut tgt = |b: &mut FunctionBody| -> BlockTarget {
+            let (t, tps) = &blocks[rnd(nb as u64) as usize];
+            let mut args = vec![fuel];
+            for _ in 1..tps.len() {
+                args.push(vals[rnd(vals.len() as u64) as usize]);
+            }
+            let _ = b;
+            to(*t, args)
+        };
+        let (tt, tf) = (tgt(&mut b), tgt(&mut b));
+        b.set_terminator(mid, Terminator::CondBr { cond: bit, if_true: tt, if_false: tf });
+    }
+    (sig, b)
+}
+
+fn compile_and_run(seed: u64, mode: &[(&str, &str)]) -> (usize, Vec<ConstVal>) {
+    let _g = ENV.lock().unwrap();
+    for (k, v) in mode {
+        std::env::set_var(k, v);
+    }
+    let mut module = Module::empty();
+    let (sig, body) = random_body(&mut module, seed);
+    body.validate().expect("valid");
+    module.funcs.push(FuncDecl::Body(sig, "f".into(), body));
+    let bytes = module.to_wasm_bytes();
+    for (k, _) in mode {
+        std::env::remove_var(k);
+    }
+    let bytes = bytes.unwrap_or_else(|e| panic!("seed {}: compile: {}", seed, e));
+    let mut m2 = Module::from_wasm_bytes(&bytes, &FrontendOptions::default()).expect("reparse");
+    m2.expand_all_funcs().expect("expand");
+    let f = m2.funcs.iter().next().expect("one function");
+    let mut cx = InterpContext::new(&m2).expect("interp");
+    let mut out = Vec::new();
+    for a in [0u32, 1, 2, 5, 9, 15, 0x1234_5677] {
+        for x in [0u32, 3, 0x8000_0001] {
+            let r = cx.call(&m2, f, &[ConstVal::I32(a), ConstVal::I32(x)]).ok().expect("returns");
+            out.push(r[0].clone());
+        }
+    }
+    (bytes.len(), out)
+}
+
+#[test]
+fn value_level_coalescing_random_cfgs() {
+    let off = [("PLIRON_WCOAL", "0")];
+    let val = [("PLIRON_WCOAL_VAL", "1")];
+    let (mut s_off, mut s_val) = (0, 0);
+    for seed in 0..400u64 {
+        let (a, ra) = compile_and_run(seed, &off);
+        let (b, rb) = compile_and_run(seed, &val);
+        assert_eq!(ra, rb, "seed {}: PLIRON_WCOAL_VAL changed results", seed);
+        s_off += a;
+        s_val += b;
+    }
+    assert!(s_val < s_off, "{} >= {}", s_val, s_off);
+}

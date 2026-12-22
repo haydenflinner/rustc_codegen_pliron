@@ -16,9 +16,13 @@ T=$OUT/wb-$name; [ "$keep" = 1 ] || rm -rf "$T"
 # The helper runs under the same PLIRON_* as the build below.
 BE=$(env "$@" "$ROOT/harness/backend_path.py" \
   --dylib "${PLIRON_BACKEND:-$ROOT/target/debug/librustc_codegen_pliron.dylib}" --gc "$T")
+# std source paths as bench/wasm/run.sh and bootstrap spell them
+# (`/rustc/<hash>/...`), so module sizes match run.sh's.
+SYSROOT=$(rustc --print sysroot)
+RUSTC_HASH=$(rustc -vV | awk '/^commit-hash:/{print $2}')
 cd "$ROOT/bench/wasm"
 env "$@" CARGO_TARGET_DIR="$T" RUSTC_ICE="${RUSTC_ICE:-$ROOT/target/ices}" \
-  RUSTFLAGS="-Zcodegen-backend=$BE -Clinker=${PLIRON_WASM_LD:-$ROOT/tools/pliron-wasm-ld/target/release/pliron-wasm-ld}" \
+  RUSTFLAGS="-Zcodegen-backend=$BE -Clinker=${PLIRON_WASM_LD:-$ROOT/tools/pliron-wasm-ld/target/release/pliron-wasm-ld} --remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$RUSTC_HASH" \
   cargo build -q --release --target wasm32-unknown-unknown -Zbuild-std=std,panic_abort \
   --config 'profile.release.package."*".codegen-units=1'
 cp "$T/wasm32-unknown-unknown/release/wasmbench.wasm" "$OUT/$name.wasm"; [ "$keep" = 1 ] || rm -rf "$T"
