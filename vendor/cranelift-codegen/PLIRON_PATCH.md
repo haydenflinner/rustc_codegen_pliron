@@ -5349,14 +5349,20 @@ Function entry alignment only where a loop pad needs it (2026-12-22; knob
   it. aarch64 std + clcg replay (`report --check`, `PLIRON_VERIFY=full`,
   41,140 functions): no panic, no mismatch.
 - `ireduce` pushed through `iadd`/`isub`/`imul`/`ineg`/`bnot`/`band`/
-  `bor`/`bxor` (`extends.isle`) now takes sources of at most 64 bits.
-  With an `i128` the narrow copy was extracted while the wide value stayed
-  live for its `isplit` high half: num-bigint's `montgomery` limb loop got
-  an `imul` next to the `mulq` (+34% instructions). Byte-identical without
-  the knob (no `i128` reaches the egraph).
-- Test `pliron-clif-opt/tests/carbon_x64_parity.rs`
+  `bor`/`bxor` (`extends.isle`) takes a source wider than 64 bits only
+  when the source has no other use (`pliron_reduce_push_ok`, `opts.rs`,
+  unconditional). With an `i128` the narrow copy was extracted (it costs
+  less than the wide op) while the wide value stayed live for its `isplit`
+  high half: num-bigint's `montgomery` limb loop got an `imul` next to the
+  `mulq` (+34% instructions). From 64 bits or less the narrow and wide ops
+  cost the same and extraction keeps the shared one: no duplication there
+  (checked on aarch64 and x86-64), so the rule is not a fix for 64-bit
+  code. Byte-identical without the knob (no live `i128` reaches the
+  egraph).
+- Tests `pliron-clif-opt/tests/carbon_x64_parity.rs`
   `egsafe_i128_keeps_the_low_limb_on_the_wide_multiply` (fails without the
-  `extends.isle` guard).
+  guard) and `egsafe_i128_narrows_a_single_use_truncated_product` (fails
+  with the guard at `fits_in_64` only).
 
 The `a + k == b + k` cancels keep a loop test on a stepped register
 (2026-12-22; knob `PLIRON_LFTR_KEEP=1`, opt-in; `opts/icmp.isle`,

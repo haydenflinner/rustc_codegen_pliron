@@ -1410,8 +1410,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   `i128`; `PLIRON_EGSAFE_LIVE` still skips wider values and vectors over
   64 lanes. The skip was conservatism: no rule mis-handles `i128` (41,140
   aarch64 corpus functions replay clean under `PLIRON_VERIFY=full`). The
-  `ireduce` push-down (`extends.isle`) now takes sources of at most 64
-  bits (otherwise montgomery +34%). With `PLIRON_LFTR_KEEP=1
+  `ireduce` push-down (`extends.isle`) takes a source wider than 64 bits
+  only when it has no other use (`pliron_reduce_push_ok`; otherwise the
+  live wide value runs next to its narrow copy: montgomery +34%). With `PLIRON_LFTR_KEEP=1
   PLIRON_POSTINC_NEZ=1 PLIRON_INDUCT2_SHARED=1`: bigint -6.59%,
   hashbrown -2.24%, lz4 -0.40%, regex -0.15%, petgraph +0.35%, `.text`
   -8.6 / -6.1 KB; aarch64 std weighted +0.29% (core's `Big64x20::mul_digits`
@@ -1423,6 +1424,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   alone. `PLIRON_POSTINC_NEZ=1` (opt-in): `postinc_ne` also reads an entry
   guard `n != 0` as `0 <u n` (the egraph's form of it). Tests
   `carbon_x64_parity::{egsafe_i128_keeps_the_low_limb_on_the_wide_multiply,
+  egsafe_i128_narrows_a_single_use_truncated_product,
   lftr_keep_leaves_the_loop_test_on_the_stepped_register}`; §9 of the same
   history file.
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since

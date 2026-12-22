@@ -412,6 +412,15 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         !crate::pliron_div32_keep()
     }
 
+    /// PLIRON: `ireduce` may be pushed through the op defining `w` (see
+    /// extends.isle): always from 64 bits or less, from a wider source only
+    /// when `w` has no other use (a live `i128` would run next to its
+    /// narrow copy).
+    fn pliron_reduce_push_ok(&mut self, w: Value) -> bool {
+        let dfg = &self.ctx.func.dfg;
+        dfg.value_type(w).bits() <= 64 || pliron_eclass_single_use(dfg, self.ctx.orig_use_count, w)
+    }
+
     /// PLIRON (`PLIRON_LFTR_KEEP=1`, opt-in): false when `x == y` / `x != y`
     /// (both `iadd _ k`) is a loop test on a stepped register: one side has
     /// another use (the back-edge argument) and the other is used once and

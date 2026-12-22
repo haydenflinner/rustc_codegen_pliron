@@ -395,3 +395,8 @@
 ;; PLIRON (`PLIRON_LFTR_KEEP=1`): see the `eq`/`ne` cancel rules in icmp.isle.
 (decl pure pliron_cmp_cancel_ok (Value Value) bool)
 (extern constructor pliron_cmp_cancel_ok pliron_cmp_cancel_ok)
+
+;; PLIRON: `ireduce` pushed through an op of a source wider than 64 bits only
+;; when that source has no other use (extends.isle).
+(decl pure pliron_reduce_push_ok (Value) bool)
+(extern constructor pliron_reduce_push_ok pliron_reduce_push_ok)

@@ -83,21 +83,22 @@
 ;; the output, and thus the inputs can be reduced before the operation rather
 ;; than doing the wide operation then reducing afterwards.
 ;;
-;; PLIRON: only from a source of at most 64 bits. From an `i128` the narrow
-;; copy is cheaper to extract, but the wide value usually stays live for its
-;; high half (`isplit` of `a * b + c + carry` in a bignum limb loop), so both
-;; run: num-bigint's `montgomery` grew `imul; lea` per limb (+34% bigint on
-;; x86-64 under `PLIRON_EGSAFE_I128=1`). `wide128` narrows the `i128`
-;; chains whose high half is dead before the egraph.
-(rule (simplify (ireduce ty (ineg (fits_in_64 _) x))) (ineg ty (ireduce ty x)))
-(rule (simplify (ireduce ty (bnot (fits_in_64 _) x))) (bnot ty (ireduce ty x)))
+;; PLIRON (`pliron_reduce_push_ok`): from a source wider than 64 bits only
+;; when the wide value has no other use. Its narrow copy is cheaper to
+;; extract, but a wide value that stays live (the `isplit` high half of
+;; `a * b + c + carry` in a bignum limb loop) then runs too: num-bigint's
+;; `montgomery` grew `imul; lea` per limb (+34% bigint on x86-64 under
+;; `PLIRON_EGSAFE_I128=1`). From 64 bits or less the two ops cost the same
+;; and extraction keeps the shared wide one, so nothing is duplicated.
+(rule (simplify (ireduce ty w@(ineg _ x))) (if-let true (pliron_reduce_push_ok w)) (ineg ty (ireduce ty x)))
+(rule (simplify (ireduce ty w@(bnot _ x))) (if-let true (pliron_reduce_push_ok w)) (bnot ty (ireduce ty x)))
 
-(rule (simplify (ireduce ty (iadd (fits_in_64 _) x y))) (iadd ty (ireduce ty x) (ireduce ty y)))
-(rule (simplify (ireduce ty (isub (fits_in_64 _) x y))) (isub ty (ireduce ty x) (ireduce ty y)))
-(rule (simplify (ireduce ty (imul (fits_in_64 _) x y))) (imul ty (ireduce ty x) (ireduce ty y)))
-(rule (simplify (ireduce ty (bor  (fits_in_64 _) x y))) (bor  ty (ireduce ty x) (ireduce ty y)))
-(rule (simplify (ireduce ty (bxor (fits_in_64 _) x y))) (bxor ty (ireduce ty x) (ireduce ty y)))
-(rule (simplify (ireduce ty (band (fits_in_64 _) x y))) (band ty (ireduce ty x) (ireduce ty y)))
+(rule (simplify (ireduce ty w@(iadd _ x y))) (if-let true (pliron_reduce_push_ok w)) (iadd ty (ireduce ty x) (ireduce ty y)))
+(rule (simplify (ireduce ty w@(isub _ x y))) (if-let true (pliron_reduce_push_ok w)) (isub ty (ireduce ty x) (ireduce ty y)))
+(rule (simplify (ireduce ty w@(imul _ x y))) (if-let true (pliron_reduce_push_ok w)) (imul ty (ireduce ty x) (ireduce ty y)))
+(rule (simplify (ireduce ty w@(bor  _ x y))) (if-let true (pliron_reduce_push_ok w)) (bor  ty (ireduce ty x) (ireduce ty y)))
+(rule (simplify (ireduce ty w@(bxor _ x y))) (if-let true (pliron_reduce_push_ok w)) (bxor ty (ireduce ty x) (ireduce ty y)))
+(rule (simplify (ireduce ty w@(band _ x y))) (if-let true (pliron_reduce_push_ok w)) (band ty (ireduce ty x) (ireduce ty y)))
 
 ;; Try to transform an `iconcat` into an i128 into either an sextend or uextend
 (rule (simplify (iconcat $I64 x (all_zero _))) (uextend $I128 x))

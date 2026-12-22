@@ -2797,7 +2797,7 @@ block2(v17: i64):
 
 #[test]
 fn lftr_keep_leaves_the_loop_test_on_the_stepped_register() {
-    // `PLIRON_LFTR_KEEP=1` (opt-in): the egraph's `a+k == b+k` cancel rules
+    // `PLIRON_LFTR_KEEP` (default on for x86-64): the egraph's `a+k == b+k` cancel rules
     // (`icmp.isle`, `cprop.isle`) undid `postinc_ne`'s `i+1 != n+1` against
     // a hoisted `n+1`: `lea 1(%i), %t; cmp %n, %i; mov %t, %i` on the back
     // edge. Kept, the step is in place (`inc`/`lea` into `%i`; one fewer).
@@ -2853,6 +2853,43 @@ block2(v24: i64):
     );
     println!("{asm}");
     println!("IMUL={}", loop_insts(&asm, "mul").iter().filter(|l| l.starts_with("imul")).count());
+}
+
+#[test]
+#[ignore = "child process of egsafe_i128_narrows_a_single_use_truncated_product"]
+fn egsafe_i128_single_use_child() {
+    let (asm, _) = compile_disasm_and_size(
+        "x86_64-unknown-linux-gnu",
+        false,
+        "function %lo(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = uextend.i128 v0
+    v4 = uextend.i128 v1
+    v5 = imul v3, v4
+    v6 = uextend.i128 v2
+    v7 = iadd v5, v6
+    v8 = ireduce.i64 v7
+    return v8
+}",
+    );
+    println!("{asm}");
+    let count = |p: &str| {
+        asm.lines().filter(|l| l.split_whitespace().next().is_some_and(|m| m.starts_with(p))).count()
+    };
+    // `mulq` is the widening multiply (`mulq; addq; adcq` for the whole
+    // `i128`), `imulq` the 64-bit one.
+    println!("WIDE={} NARROW={}", count("mul"), count("imul"));
+}
+
+#[test]
+fn egsafe_i128_narrows_a_single_use_truncated_product() {
+    // The other side of the guard above: an `i128` whose only use is the
+    // `ireduce` is narrowed (`pliron_reduce_push_ok`), so the low half of
+    // `a * b + c` is one 64-bit `imul`, not the 128-bit multiply sequence.
+    let Some(on) = run_child_test("egsafe_i128_single_use_child", &[("PLIRON_EGSAFE_I128", "1")]) else {
+        return;
+    };
+    assert_eq!((child_count(&on, "WIDE="), child_count(&on, "NARROW=")), (0, 1), "{on}");
 }
 
 #[test]
