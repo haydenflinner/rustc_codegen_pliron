@@ -394,6 +394,15 @@ regex-automata after the flip:
     copy, then hint the tail.
   - That is the same job as `POTTS_COPY`'s multi-range case: 601 of its
     refusals.
+  - Not done (reasoning, not measured): a split relocates the copy
+    rather than removing it. Past the last call the value is in a
+    callee-saved register or a spill slot, so `mov x0, x19` is inherent.
+    Without a call between, splitting at the block entry puts the same
+    `mov` at the split point. A split wins only when its point runs less
+    often than the copy, or when the earlier piece could take the
+    argument register too, which is what the hint already tries. Count
+    the 548 by the frequency of their split point first, before building
+    it.
 - **The same constant in two arguments (168).** For example `(n, 8, 8)`
   as `mov x2, #8; mov x1, x2`.
   - Equal bytes to LLVM's two `mov #8`; not waste on aarch64.
