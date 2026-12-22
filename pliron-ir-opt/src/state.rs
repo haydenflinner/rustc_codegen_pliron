@@ -810,6 +810,11 @@ pub struct State {
     /// `PLIRON_DEADUNOPT` (default on): `xcgu_copies`-protected fns that
     /// Crate built with `-Copt-level=0`: skip non-essential CLIF passes.
     pub unopt: bool,
+    /// rustc would run LLVM's `MergeFunctions` with aliases for this crate
+    /// (`-Zmerge-functions=aliases`, the target default, at an optimizing
+    /// level): emission may fold identical bodies into one under
+    /// `PLIRON_MERGEFN` (`lower.rs`, `merge_key`).
+    pub merge_fns: bool,
     /// `dead_fns` finds callerless get the minimal (`Gate::Always`)
     /// pipeline instead of the full opt — they still lower and emit, so
     /// any caller `direct_callee` can't see links and runs fine, but

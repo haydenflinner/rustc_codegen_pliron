@@ -376,6 +376,10 @@ pub struct Lowered {
     va_asm: String,
     /// `-g`: each defined function's srcloc ranges (`State::dbg`).
     pub dbg_fns: Vec<crate::dwarf::FnLines>,
+    /// `PLIRON_MERGEFN`: `(alias, target)`, a function whose body is
+    /// identical to `target`'s, emitted as a second symbol on it
+    /// (`ObjectModule::define_function_alias`, after `lower_module`).
+    pub aliases: Vec<(FuncId, FuncId)>,
 }
 
 impl Lowered {
@@ -595,6 +599,10 @@ pub fn lower_to_object(
     let mut m = ObjectModule::new(b);
     let mut ctx = ctx;
     let lw = lower_module(&mut m, unwind, hot, &mut ctx, st, &isa, name, host);
+    for &(alias, target) in &lw.aliases {
+        m.define_function_alias(alias, target)
+            .unwrap_or_else(|e| panic!("merged function alias: {e}"));
+    }
     let mut product = m.finish();
     let asm = lw.pending_asm(st, macho);
     let Lowered {
@@ -2555,6 +2563,128 @@ fn per_fn_wide_avx(
 /// (an `ObjectModule`, a `JITModule`, ...).
 #[allow(clippy::too_many_arguments)]
 // r[impl native.obj.align]
+/// `PLIRON_MERGEFN`: which functions of a CGU become aliases of which
+/// (`alias -> target`). Two functions merge when their `merge_key`s are
+/// equal, with a reference to the function itself read as `SELF` and a
+/// reference to a function already merged read as its target: as LLVM's
+/// `FunctionComparator`, a call to `x` and a call to an identical `y` that
+/// becomes an alias of `x` execute the same code, so their callers merge in
+/// the next round, and so do two recursive functions that differ only in
+/// calling themselves. Each round is one linear pass over the CGU's code;
+/// the merged set only grows, and the loop stops when a round adds nothing
+/// (at most `MAX_ROUNDS`). Only symbols that cannot be preempted or
+/// discarded on their own take part (`Local`, `Hidden`, `Export`: an alias
+/// into a weak or COMDAT body would go with it).
+fn merge_plan(jobs: &[FnJob], emit: &[usize], m: &dyn Module) -> FxHashMap<FuncId, FuncId> {
+    const MAX_ROUNDS: usize = 6;
+    let cands: Vec<(&FnJob, Vec<cranelift_module::ModuleReloc>)> = emit
+        .iter()
+        .map(|&i| &jobs[i])
+        .filter(|j| {
+            j.code.is_some()
+                && matches!(
+                    m.declarations().get_function_decl(j.id).linkage,
+                    cranelift_module::Linkage::Local
+                        | cranelift_module::Linkage::Hidden
+                        | cranelift_module::Linkage::Export
+                )
+        })
+        .map(|j| {
+            let code = j.code.as_ref().unwrap();
+            let relocs = code
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &j.func, j.id))
+                .collect();
+            (j, relocs)
+        })
+        .collect();
+    let mut canon: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+    for _ in 0..MAX_ROUNDS {
+        let mut seen: FxHashMap<Vec<u8>, FuncId> = FxHashMap::default();
+        let mut next: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+        for (j, relocs) in &cands {
+            let code = j.code.as_ref().unwrap();
+            let align = u64::from(code.buffer.min_alignment).max(j.align);
+            match seen.entry(merge_key(code, relocs, align, j.id, &canon)) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    next.insert(j.id, *e.get());
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(j.id);
+                }
+            }
+        }
+        let grew = next.len() > canon.len();
+        canon = next;
+        if !grew {
+            break;
+        }
+    }
+    canon
+}
+
+/// `PLIRON_MERGEFN`: everything of a compiled function that reaches the
+/// object, as one key: bytes, alignment, relocations (offset, kind, target,
+/// addend; a target in `canon` is written as the function it merges into,
+/// the function `me` itself as `SELF`), and the unwind instructions, frame
+/// layout and call sites from which `eh::add_function` builds the FDE and
+/// LSDA.
+fn merge_key(
+    code: &cranelift_codegen::CompiledCode,
+    relocs: &[cranelift_module::ModuleReloc],
+    align: u64,
+    me: FuncId,
+    canon: &FxHashMap<FuncId, FuncId>,
+) -> Vec<u8> {
+    use cranelift_module::ModuleRelocTarget as T;
+    use std::fmt::Write;
+    let data = code.buffer.data();
+    let mut k = Vec::with_capacity(data.len() + 16 + 48 * relocs.len());
+    k.extend_from_slice(&align.to_le_bytes());
+    k.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    k.extend_from_slice(data);
+    let canon_fn = |f: FuncId| -> Option<FuncId> {
+        (f != me).then(|| canon.get(&f).copied().unwrap_or(f))
+    };
+    let mut s = String::new();
+    for r in relocs {
+        let _ = write!(s, "{}:{:?}:", r.offset, r.kind);
+        match &r.name {
+            &T::User { namespace: 0, index } => match canon_fn(FuncId::from_u32(index)) {
+                Some(f) => {
+                    let _ = write!(s, "fn{}", f.as_u32());
+                }
+                None => s.push_str("SELF"),
+            },
+            &T::FunctionOffset(f, off) => match canon_fn(f) {
+                Some(f) => {
+                    let _ = write!(s, "fn{}+{off}", f.as_u32());
+                }
+                None => {
+                    let _ = write!(s, "SELF+{off}");
+                }
+            },
+            other => {
+                let _ = write!(s, "{other:?}");
+            }
+        }
+        let _ = write!(s, ":{};", r.addend);
+    }
+    let _ = write!(
+        s,
+        "|{:?}|{:?}|",
+        code.buffer.unwind_info(),
+        code.buffer.frame_layout()
+    );
+    for cs in code.buffer.call_sites() {
+        let _ = write!(s, "{}:{:?};", cs.ret_addr, cs.exception_handlers);
+    }
+    k.extend_from_slice(s.as_bytes());
+    k
+}
+
 pub fn lower_module(
     m: &mut dyn Module,
     unwind: bool,
@@ -3383,6 +3513,29 @@ pub fn lower_module(
             let _ = f.write_all(buf.as_bytes());
         }
     }
+    // `PLIRON_MERGEFN=1` (opt-in): LLVM's `MergeFunctions` at emission
+    // (`merge_plan`): a function whose body equals another's of this CGU
+    // becomes a second symbol on that body. rustc declares every function
+    // `unnamed_addr` ("function addresses in Rust are never significant",
+    // rustc_codegen_llvm `declare.rs`) and runs the LLVM pass with
+    // `-mergefunc-use-aliases` (`-Zmerge-functions`, target default
+    // `aliases`, at opt-levels 2, 3, s and z: `State::merge_fns`), which
+    // aliases address-taken and exported functions alike, so this is no
+    // weaker than stock. ELF and Mach-O only, and not with hot-reload thunks
+    // (one per function). The alias keeps no DWARF subprogram and no FDE of
+    // its own: its address range is the target's, as with LLVM's alias.
+    let merged: FxHashMap<FuncId, FuncId> = if st.merge_fns
+        && !hot
+        && crate::env_is("PLIRON_MERGEFN", "1")
+        && matches!(
+            isa.triple().binary_format,
+            target_lexicon::BinaryFormat::Macho | target_lexicon::BinaryFormat::Elf
+        ) {
+        merge_plan(&jobs, &emit, &*m)
+    } else {
+        FxHashMap::default()
+    };
+    let mut aliases: Vec<(FuncId, FuncId)> = Vec::new();
     for j in emit.iter().map(|&i| &jobs[i]) {
         stats.merge(&j.stats);
         let Some(code) = &j.code else {
@@ -3424,13 +3577,16 @@ pub fn lower_module(
                 mr
             })
             .collect();
-        m.define_function_bytes(
-            j.id,
-            u64::from(code.buffer.min_alignment).max(j.align),
-            code.buffer.data(),
-            &relocs,
-        )
-        .unwrap_or_else(|e| panic!("define {}: {e}", j.name));
+        let align = u64::from(code.buffer.min_alignment).max(j.align);
+        if let Some(&target) = merged.get(&j.id) {
+            aliases.push((j.id, target));
+            if pliron_cfg::tracing_on() {
+                tracing::debug!(target: "pliron::mergefn", "alias {} = {}", j.name, m.declarations().get_function_decl(target).linkage_name(target));
+            }
+            continue;
+        }
+        m.define_function_bytes(j.id, align, code.buffer.data(), &relocs)
+            .unwrap_or_else(|e| panic!("define {}: {e}", j.name));
         if st.dbg.is_some() {
             dbg_fns.push(crate::dwarf::FnLines {
                 id: j.id,
@@ -3615,6 +3771,7 @@ pub fn lower_module(
         ),
         va_asm,
         dbg_fns,
+        aliases,
     }
 }
 

@@ -622,6 +622,21 @@ time, memory, code size, stack frames) in ~20 min and writes
   `Big32x40` subtraction loop 1.61x -> 0.94x LLVM). Loses `sieve` at 100
   (its `vec![x; n]` fill is a small function with a long loop): not for
   default (PARITY queue item 10).
+- `PLIRON_MERGEFN=1` (opt-in, 2026-12-22; ELF and Mach-O) — LLVM's
+  `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
+  function whose bytes, relocations, alignment, unwind instructions and
+  call sites equal another's of its CGU becomes an alias symbol on that
+  body (vendored `ObjectModule::define_function_alias`). As in LLVM's
+  `FunctionComparator`, a self-reference compares equal and a call to a
+  merged function counts as a call to its target (a fixpoint of linear
+  rounds). Only where rustc would run the LLVM pass (`State::merge_fns`:
+  `-Zmerge-functions=aliases`, the default, at opt-levels 2/3/s/z), only
+  `Local`/`Hidden`/`Export` symbols. Rust function addresses are not
+  significant (`unnamed_addr`), so address-taken and exported functions
+  merge, as under stock rustc. `__text` -53.3 KB on the eight sizgenus
+  inputs (serde-json -8.2%, regex-automata -3.3%, syn -2.8%); held-out
+  exact counts unchanged. `PLIRON_TRACE=pliron::mergefn=debug` names each
+  alias. Stanza `mergefn`; `docs/history/2026-12-22-native-siz-attack.md`.
 - `PLIRON_PUNROLL_FNMAX_WASM` (default `800` since 2026-12-22, `=0` off)
   — `PLIRON_PUNROLL_FNMAX` read on wasm when that is unset: `punroll`
   leaves functions of more than N instructions alone. Wasm bench

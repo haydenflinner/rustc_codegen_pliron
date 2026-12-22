@@ -631,6 +631,46 @@ impl Module for ObjectModule {
 }
 
 impl ObjectModule {
+    /// PLIRON: define `func_id` as a second symbol on the body already
+    /// defined for `target` (same section, offset and size), as LLVM's
+    /// `MergeFunctions` does with `-mergefunc-use-aliases`. The caller
+    /// guarantees the two bodies are identical, relocations included, and
+    /// that neither symbol is preemptible (a weak or COMDAT body can be
+    /// discarded at link time, and an alias into it with it).
+    pub fn define_function_alias(
+        &mut self,
+        func_id: FuncId,
+        target: FuncId,
+    ) -> Result<(), ModuleError> {
+        let decl = self.declarations.get_function_decl(func_id);
+        let decl_name = decl.linkage_name(func_id);
+        if !decl.linkage.is_definable() {
+            return Err(ModuleError::InvalidImportDefinition(decl_name.into_owned()));
+        }
+        let (tsym, tdefined) = self.functions[target].unwrap();
+        if !tdefined {
+            return Err(ModuleError::Backend(anyhow::anyhow!(
+                "alias {decl_name}: target {target} is not defined"
+            )));
+        }
+        let (section, value, size) = {
+            let t = self.object.symbol(tsym);
+            let object::write::SymbolSection::Section(section) = t.section else {
+                return Err(ModuleError::Backend(anyhow::anyhow!(
+                    "alias {decl_name}: target {target} has no section"
+                )));
+            };
+            (section, t.value, t.size)
+        };
+        let &mut (symbol, ref mut defined) = self.functions[func_id].as_mut().unwrap();
+        if *defined {
+            return Err(ModuleError::DuplicateDefinition(decl_name.into_owned()));
+        }
+        *defined = true;
+        self.object.set_symbol_data(symbol, section, value, size);
+        Ok(())
+    }
+
     fn define_function_inner(
         &mut self,
         func_id: FuncId,

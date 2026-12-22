@@ -119,6 +119,17 @@ impl<'tcx> CodegenCx<'tcx> {
                 target: crate::target::of(tcx.sess),
                 panic_abort: tcx.sess.panic_strategy() != rustc_target::spec::PanicStrategy::Unwind,
                 unopt: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
+                // rustc_codegen_ssa's `ModuleConfig::merge_functions`: only
+                // `Aliases` (a `Trampolines` thunk is not what we emit), and
+                // only when optimizing for speed or size, as rustc asks LLVM.
+                merge_fns: matches!(
+                    tcx.sess.merge_functions(),
+                    rustc_target::spec::MergeFunctions::Aliases
+                ) && matches!(
+                    tcx.sess.optimization_objective(),
+                    rustc_session::config::OptimizationObjective::Speed
+                        | rustc_session::config::OptimizationObjective::Size
+                ),
                 eh_personality: rustc_symbol_mangling::eh_personality_symbol(tcx),
                 dbg: crate::debuginfo::cu_info(tcx, name),
                 // Probed on every op/call across all passes. `PLIRON_COLMAP_HASH_HOT`

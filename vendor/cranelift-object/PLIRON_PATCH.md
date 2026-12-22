@@ -1,6 +1,6 @@
 # Why cranelift-object is vendored
 
-Vendored from crates.io cranelift-object 0.138.0 for three changes, each
+Vendored from crates.io cranelift-object 0.138.0 for four changes, each
 marked `PLIRON:` in `src/backend.rs`. They serve patches described in
 `vendor/cranelift-codegen/PLIRON_PATCH.md`:
 
@@ -14,6 +14,10 @@ marked `PLIRON:` in `src/backend.rs`. They serve patches described in
 - `define_function_inner` places a function `PLIRON_PLACE_PHASE` bytes
   past a 64-byte boundary behind a never-executed pad (measurement aid,
   default 0 = off; cranelift-codegen item 135).
+- `ObjectModule::define_function_alias(func, target)` defines `func` as a
+  second symbol on `target`'s body (same section, offset and size), for
+  `PLIRON_MERGEFN` (MergeFunctions at emission, `pliron-clif-lower`
+  `lower.rs` `merge_plan`; `docs/history/2026-12-22-native-siz-attack.md`).
 
 0.138.0 sync note: the 0.136.7 local Mach-O `N_NO_DEAD_STRIP` ordering fix is
 dropped as upstreamed. Upstream now applies the mutation after
