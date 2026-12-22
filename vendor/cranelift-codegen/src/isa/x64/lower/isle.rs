@@ -921,7 +921,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON && self.pliron_not_iconst(val) && self.sinkable_load(val).is_none()
     }
 
-    /// pliron (`PLIRON_X64_TWOADDR_F=1`, opt-in): tie a commutative SSE
+    /// pliron (`PLIRON_X64_TWOADDR_F`, default on, `=0` off): tie a commutative SSE
     /// `fadd`/`fmul` destination to `y` instead of `x` when `y` dies here
     /// (one use, defined in this block, a register operand) and `x` lives
     /// on (other uses, or defined in another block: a loop-invariant
@@ -929,7 +929,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     /// (`movdqa c, t; mulpd v, t` instead of `mulpd c, v`).
     fn pliron_tie_rhs(&mut self, x: Value, y: Value) -> bool {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            matches!(std::env::var("PLIRON_X64_TWOADDR_F").as_deref(), Ok("1"))
+            !matches!(std::env::var("PLIRON_X64_TWOADDR_F").as_deref(), Ok("0"))
         });
         // `y` may be a single-use load: SSE does not fold an unaligned
         // one (`movdqu`), so it is loaded either way, and when it does
@@ -945,7 +945,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         !self.lower_ctx.value_single_direct_use(x) || self.lower_ctx.value_def_block(x) != cur
     }
 
-    /// pliron (`PLIRON_X64_TWOADDR_F=1`, opt-in): the stock
+    /// pliron (`PLIRON_X64_TWOADDR_F`, default on, `=0` off): the stock
     /// `(fmul (sinkable_load x) y) => mulpd y, x` swap ties the
     /// destination to `y` so the load can be the memory operand, but SSE
     /// (no AVX) folds a 128-bit operand only when it is `aligned`: an
@@ -956,7 +956,7 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     /// swap would cost the copy: keep `x` as the tied operand.
     fn pliron_sse_unfolded_load(&mut self, x: Value, y: Value) -> bool {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            matches!(std::env::var("PLIRON_X64_TWOADDR_F").as_deref(), Ok("1"))
+            !matches!(std::env::var("PLIRON_X64_TWOADDR_F").as_deref(), Ok("0"))
         });
         if !*ON || self.backend.x64_flags.has_avx() {
             return false;

@@ -1228,9 +1228,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   pulldown -0.10%, but blind-sig +0.24%, json +0.17%, html +0.10% (short
   fills now pay the call). Test `pliron-clif-opt/tests/loopidiom2_fill.rs`;
   `docs/history/2026-12-21-x64-rerating.md`.
-- `PLIRON_IVPTR_X64IDX=1`, `PLIRON_X64_TWOADDR_F=1`,
-  `PLIRON_X64_SUAMODE_LEA=1` (opt-in, x86-64, 2026-12-22; appbench-ext
-  attribution, `docs/history/2026-12-22-x64-appbench-ext-attrib.md`).
+- `PLIRON_IVPTR_X64IDX`, `PLIRON_X64_TWOADDR_F` (default on since
+  2026-12-22, x86-64 only, `=0` off) and `PLIRON_X64_SUAMODE_LEA=1`
+  (opt-in, x86-64; appbench-ext attribution,
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md`).
   `IVPTR_X64IDX`: in step `ivptr`, when two or more pointer header
   parameters step by one element of a shared index (`p = base + i*s`,
   `s` in 1/2/4/8), they are dropped for `base + (i << log2 s)` at the
@@ -1249,7 +1250,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   byte-identical; `TWOADDR_F` fft_f64 -1.42%, hashbrown_100k -0.63%,
   none worse; `SUAMODE_LEA` bigint -3.53%, hashbrown -0.77%, serde_json
   -0.28%, but regex_search +0.54% (PikeVM `search_imp`): not for
-  default. Tests `pliron-clif-opt/tests/ivptr.rs` (`x64_index_mode_*`).
+  default. The two defaults together: bigint -7.32%, fft -1.42%,
+  hashbrown -0.26%, nothing worse. Tests `pliron-clif-opt/tests/ivptr.rs`
+  (`x64_index_mode_*`).
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s

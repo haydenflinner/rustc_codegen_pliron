@@ -5245,7 +5245,8 @@ knob `PLIRON_WASM_DIV64`, read by `pliron-clif-opt`):
   kernels unchanged. Test `pliron-clif-opt/tests/wasm_div64.rs`.
 
 x86-64 two-address float ops and `lea`-folded sums (2026-12-22; knobs
-`PLIRON_X64_TWOADDR_F`, `PLIRON_X64_SUAMODE_LEA`, both opt-in `=1`;
+`PLIRON_X64_TWOADDR_F`, default on since 2026-12-22 (`=0` off), and
+`PLIRON_X64_SUAMODE_LEA`, opt-in `=1`;
 `isa/x64/lower.isle`, `isa/x64/lower/isle.rs`, `machinst/lower.rs`):
 - `pliron_sse_unfolded_load`: the stock `(fmul $F64X2 (sinkable_load x)
   y) => (x64_mulpd y x)` swap (and its `fadd`/`F32X4` siblings) ties the

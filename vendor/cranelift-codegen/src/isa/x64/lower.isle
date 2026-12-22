@@ -3321,7 +3321,7 @@
 (rule 1 (lower (fadd $F64X2 (sinkable_load_128 x) y))
       (x64_addpd y x))
 
-;; pliron (`PLIRON_X64_TWOADDR_F=1`): tie the destination to the operand
+;; pliron (`PLIRON_X64_TWOADDR_F`, default on, `=0` off): tie the destination to the operand
 ;; that dies here (`pliron_tie_rhs`), so a live-on lhs needs no copy.
 (decl pure pliron_tie_rhs (Value Value) bool)
 (extern constructor pliron_tie_rhs pliron_tie_rhs)

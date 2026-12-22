@@ -1897,6 +1897,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // zero-mismatch with the knob on; five negative pins reject
     // near-miss shapes. `PLIRON_LOOPVERSION=0` off.
     "PLIRON_LOOPVERSION",
+    // 2026-12-22: x86-64 only (the step checks `is_x64`): zipped pointer
+    // IVs of one index become `base + (i << log2 s)`, one scaled index as
+    // LLVM's. Linux appbench-ext exact instructions bigint_modpow -7.32%,
+    // the 8 apps byte-identical, x64 corpus report unchanged.
+    // `PLIRON_IVPTR_X64IDX=0` off.
+    "PLIRON_IVPTR_X64IDX",
 ];
 
 /// Valued defaults: an unset variable reads as the given string.
