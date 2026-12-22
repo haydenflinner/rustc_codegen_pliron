@@ -752,6 +752,28 @@ fn norm(v: &DataValue) -> (Type, [u8; 16]) {
     (v.ty(), b)
 }
 
+/// The canonical NaN in every NaN lane of a float vector's bytes (little
+/// endian), as scalar arithmetic results get it.
+fn canonical_nan_lanes(b: &mut [u8], lane: ir::Type) {
+    match lane {
+        ir::types::F32 => {
+            for c in b.chunks_exact_mut(4) {
+                if f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())).is_nan() {
+                    c.copy_from_slice(&0x7fc0_0000u32.to_le_bytes());
+                }
+            }
+        }
+        ir::types::F64 => {
+            for c in b.chunks_exact_mut(8) {
+                if f64::from_bits(u64::from_le_bytes(c.try_into().unwrap())).is_nan() {
+                    c.copy_from_slice(&0x7ff8_0000_0000_0000u64.to_le_bytes());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Equality that treats any two NaNs as equal: passes may change payloads.
 fn same(a: &Outcome, b: &Outcome) -> bool {
     let nv = |vs: &[DataValue]| vs.iter().map(norm).collect::<Vec<_>>();
@@ -2262,7 +2284,11 @@ fn exec_body(s: &mut Sandbox, entry: ir::Block, left: &mut u64) -> Result<Vec<Da
                 // arguments; a NaN stored to memory is bytes by then. So
                 // every arithmetic NaN is the canonical one in both runs.
                 // `fneg`, `fabs`, `fcopysign`, casts and copies are exact
-                // on NaNs and stay so.
+                // on NaNs and stay so. Vector results are canonical lane by
+                // lane: `slp` turns a scalar `fadd` into a lane of an
+                // `f64x2` one, and the interpreter's two paths made
+                // different NaNs (rustfft's `Butterfly32<f64>`: `+NaN`
+                // stored before, `-NaN` after, reported as a mismatch).
                 if matches!(
                     data.opcode(),
                     Opcode::Fadd
@@ -2288,6 +2314,8 @@ fn exec_body(s: &mut Sandbox, entry: ir::Block, left: &mut u64) -> Result<Vec<Da
                             DataValue::F64(f) if f.is_nan() => {
                                 *v = DataValue::F64(ir::immediates::Ieee64::with_bits(0x7ff8_0000_0000_0000))
                             }
+                            DataValue::V128(b) => canonical_nan_lanes(b, f.dfg.ctrl_typevar(i).lane_type()),
+                            DataValue::V64(b) => canonical_nan_lanes(b, f.dfg.ctrl_typevar(i).lane_type()),
                             _ => {}
                         }
                     }

@@ -679,6 +679,51 @@ fn arithmetic_nan_bits_in_memory_are_not_pinned() {
     assert!(check(&c, &d, &Facts::default(), &cfg()).is_err());
 }
 
+/// The same rule lane by lane: `slp` makes a scalar `fadd` a lane of a
+/// vector one, and the two produce NaNs of different signs (rustfft's
+/// `Butterfly32<f64>`, the one appbench-ext corpus mismatch: `+NaN`
+/// stored before the step, `-NaN` after). A `-NaN` operand propagates
+/// through a vector `fadd` with its sign, the scalar one is made
+/// canonical: without lanes, the stores differ.
+#[test]
+fn arithmetic_nan_lanes_in_memory_are_not_pinned() {
+    let head = "function %f(i64) {
+            block0(v0: i64):
+                v1 = iconst.i32 0xffc0_0001
+                v2 = bitcast.f32 v1
+                v3 = f32const 0.0";
+    let a = parse(&format!(
+        "{head}
+                v4 = fadd v2, v3
+                store v4, v0
+                return
+            }}"
+    ));
+    let b = parse(&format!(
+        "{head}
+                v5 = splat.f32x4 v2
+                v6 = splat.f32x4 v3
+                v7 = fadd v5, v6
+                v4 = extractlane v7, 0
+                store v4, v0
+                return
+            }}"
+    ));
+    let s = check(&a, &b, &Facts::default(), &cfg()).unwrap();
+    assert_eq!(s.compared, 32, "{s:?}");
+    // An exact lane op still is: `fneg` flips the sign.
+    let c = parse(&format!(
+        "{head}
+                v5 = splat.f32x4 v2
+                v7 = fneg v5
+                v4 = extractlane v7, 0
+                store v4, v0
+                return
+            }}"
+    ));
+    assert!(check(&a, &c, &Facts::default(), &cfg()).is_err());
+}
+
 /// Distinct stack slots are distinct objects: a write inside one never
 /// changes another, however large the slot is. The sandbox gave every
 /// slot one 4 KiB page, so the store at byte 4096 of the 8 KiB `ss1` hit
