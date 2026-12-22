@@ -124,7 +124,12 @@ than LLVM, and the worst axis (`SIZ 91`) is up from `88` with total
   `WASM_LEAF` inliner 2,963 (speed tradeoffs), residual 5,136 (locals
   3,430 of which edge moves ~1,060, control 1,487 = join layout, memory
   468, ext/wrap 212, const/compute -395):
-  `history/2026-12-22-wasm-edge-copies.md`. real.sh's
+  `history/2026-12-22-wasm-edge-copies.md`. Reordering stackify's
+  joins so a `br` before `end` becomes a fallthrough
+  (`PLIRON_WJOINPLACE`, not kept) saved 21 B of real.sh and none of the
+  bench: the control excess is the number of joins, not their order
+  (`history/2026-12-22-wasm-join-layout.md`). The wasm size chapter is
+  closed. real.sh's
   `1.24x` is decomposed in `history/2026-12-21-wasm-real-size.md`: op
   count `+36%` (loop copies, a missed `i32.load` combine), the same
   control-flow shapes, duplicate path strings. The gap's first decomposition is in

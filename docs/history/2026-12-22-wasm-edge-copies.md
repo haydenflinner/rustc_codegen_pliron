@@ -201,7 +201,7 @@ with the same method as `2026-12-22-wasm-op-genus.md`:
 | B. inliner beyond LLVM | 2,963 | 3,456 | **tradeoff** | `INLINE_WASM_LEAF`, mostly `Big32x40::mul_pow2` (strwork) |
 | C. residual locals: edge moves | ~1,060 | | structural, not waste | 530 more moves than LLVM, all real overlaps (§1): forward joins 245 vs 96, back edges 210 vs 51, loop entry 202 vs 76, panic joins 54 vs 6 |
 | C. residual locals: other | ~2,370 | | structural | values live across control: sets read later (`3+ defs` locals +2,072 ops) |
-| D. residual control | 1,487 | | speed-exposed | `br` before `end` is join layout, not dead jumps (`2026-12-22-wasm-waste.md`); a placement change, left alone |
+| D. residual control | 1,487 | | structural | `br` before `end` is join layout, not dead jumps (`2026-12-22-wasm-waste.md`); reordering the joins saves 21 B (`2026-12-22-wasm-join-layout.md`): the excess is the number of joins, not their order |
 | E. residual memory | 468 | | | shadow-stack frames and slot traffic |
 | F. residual ext/wrap | 212 | | | narrow-type masks |
 | const, compute | -395 | | parity | ours fewer |
