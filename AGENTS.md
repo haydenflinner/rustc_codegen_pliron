@@ -1114,6 +1114,18 @@ time, memory, code size, stack frames) in ~20 min and writes
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.
+- `PLIRON_WASM_DIV64` (default on since 2026-12-21, `=0` off) — on a
+  target with no one-instruction i64 multiply-high (`Target::mulhi64`
+  false: wasm32), an i64 `udiv`/`urem`/`sdiv`/`srem` by a constant that
+  `divconst` cannot narrow to i32 stays a division (`divconst`, and the
+  egraph's `arithmetic.isle` rules through the per-thread
+  `cranelift_codegen::pliron_set_div64_keep` the pipeline sets). The
+  magic multiply's `umulhi.i64` is ~60 wasm ops; LLVM keeps `i64.div_u`.
+  dragon's `div_2pow10` (113 `u64 / 10^9` a `format_exact` call): wasm
+  strwork +8.2% -> +2.3% vs LLVM, other kernels flat. Exact executed wasm
+  ops: `wasm-interp --trace` (see the history note). Test
+  `pliron-clif-opt/tests/wasm_div64.rs`;
+  `docs/history/2026-12-21-wasm-strwork-div64.md`.
 - `PLIRON_COUNT_SWAP`, `PLIRON_BCHECK_FOLD_REVSUB`,
   `PLIRON_LOADPRE_LOOPGUARD` (default on since 2026-12-21, `=0` off) —
   `slice::reverse` vectorizes. `loopidiom::count` swaps the stay

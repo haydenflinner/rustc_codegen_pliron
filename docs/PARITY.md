@@ -505,6 +505,21 @@ Later the same evening (`history/2026-12-21-sortw-reverse-vec.md`):
   split. The even-count median now averages the middle two: +2.3%.
   Explaining the alignment sensitivity is open.
 
+Kernel chapter close, scoreboard at `0efaae88`
+(`history/2026-12-21-kernel-scoreboard-0efaae88.md`):
+- **Native**, interleaved exact counts: geomean **0.872x** instructions
+  and **0.788x** cycles; **0.900x / 0.884x** without `chars_ascii`.
+- **wasm** (`--perturb=8`, middle-two median): geomean **0.892**.
+- **strwork on wasm**: +7.6% -> **+2.7%**. The gap was not limb memory;
+  dynamic `i32.load`/`store` are within 0.7M of LLVM's per run. It was
+  `div_2pow10`'s 113 `u64 / 10^9` a call, expanded into a ~60-op magic
+  multiply where LLVM keeps `i64.div_u`. `PLIRON_WASM_DIV64` is now on
+  (`history/2026-12-21-wasm-strwork-div64.md`).
+- **Still behind LLVM**:
+  - native cycles: eqbug 1.10x and chars_mixed 1.05x;
+  - wasm: parse_only +4.0% (the pad=1 mode only), strwork +2.7%,
+    chars_mixed +2.0% and nbody +1.2%.
+
 **wasm kernels** (node, single-layout `parity.py` run, 2026-12-19 `93db402c`):
 
 | kernel | LLVM | pliron | pliron/LLVM |
