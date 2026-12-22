@@ -42,35 +42,49 @@ The CubeCL CPU-kernel path has its own card (`harness/cubecl_card.py`,
 ## Scoreboard
 
 <!-- SCOREBOARD:BEGIN -->
-**Last measured 2026-12-21** (noon freeze, end of the overnight
-structural operation), `aarch64-apple-darwin`, `nightly-2026-12-19`,
-backend **`b475b154`/`3c69a74e`** (~55 gated commits since the `1fab892e`
-card: inliner cost-model structural reform, chunked sub-CGU partitioning,
-twelve byte-identical compile-cost rounds, the size/wasm closure stacks;
-full logs: [`history/2026-12-21-final-ctime-v3-b475b154.md`](history/2026-12-21-final-ctime-v3-b475b154.md),
-[`history/2026-12-21-morning-runtime-verification.md`](history/2026-12-21-morning-runtime-verification.md),
-[`history/2026-12-21-chunked-partitioning-rollout.md`](history/2026-12-21-chunked-partitioning-rollout.md);
-`COR` carried, `big-vps` rows carried from `b81bc946`).
+**Last measured 2026-12-22** (the wrap freeze, end of the two-day
+multi-lane operation), `aarch64-apple-darwin`, `nightly-2026-12-19`,
+backend **`e2459412`** — verified simultaneously on x86-64
+(`big-vps`, [`history/2026-12-22-x64-final-verification.md`](history/2026-12-22-x64-final-verification.md))
+and macOS ([`history/2026-12-22-final-macos-verification.md`](history/2026-12-22-final-macos-verification.md)).
+One latent x64 lowering ICE (`SINKCHAIN`, dormant since 12-13) was found
+by the verification itself and fixed in `b9839d61` with a regression
+test. The size/speed tradeoff methodology this operation developed is
+synthesized in [`size-speed.md`](size-speed.md).
 
-**Overall 104** (was `101` at `1fab892e`, `100` at `70405d6b`). Every
-measured axis improved; `SPD` and `CMP` are now both decisively better
-than LLVM, and the worst axis (`SIZ 95`; `94` before `PLIRON_MEMFAST_BARE`
-and `PLIRON_RA2_MOVEHINT`, `91` before `PLIRON_MERGEFN`, all 2026-12-22;
-`88` before that) has total `ctime-v3` machine code **smaller than LLVM
-outright** (`0.9924x` before MERGEFN). Overall `104.2` with SIZ `95`.
+**Overall 105** (was `104` at the 2026-12-21 noon freeze, `101` at
+`1fab892e`). The official `harness/parity.py` card at the freeze; every
+axis at 95 or above, three axes decisively better than LLVM. Worst axis
+`SIZ 95` — closed, with total `ctime-v3` machine code **smaller than LLVM
+outright** (`0.957x`).
 
 | SPD | CMP | MEM | SIZ | STK | COR |
 |---|---|---|---|---|---|
-| **111** | **108** | **99** | **95** | **102** | *100 (carried)* |
+| **113** | **110** | **98** | **95** | **103** | **100** |
 
 | category | weight | pliron/LLVM | rating | from |
 |---|---|---|---|---|
-| SPD runtime speed | 30 | 0.860 | 111 | native **0.811** (19 kernels; `varint_postcard 0.595`, `iterw 0.608`, `contains_rng 0.779`, `nbody 0.802`, `chars_ascii 0.095`) · wasm **0.912** (16 kernels; `matmul 0.476`, `tokenize 0.689`, `iterw 0.772`) |
-| CMP compile time | 15 | 0.898 | 108 | 14 inputs, `ctime-v3` (`v2 0.891`, `v1 0.810`; `miniz-oxide 0.63x`, `regex-wasm 0.68x`, `kernels-wasm 0.68x`, `regex-syntax 0.77x`, **`syn 0.85x`**, `num-bigint 0.89x`, `aho-corasick 0.92x`, `unicode-norm 0.92x`, `gimli 0.94x` — **9/14 inputs faster than LLVM**; `regex-automata 1.33x` the remaining outlier) |
-| MEM compile memory | 10 | 1.013 | 99 | peak RSS, 14 inputs, **`df1ce3e9` (`PLIRON_JEDECAY` on), `ctime.py --runs 3`** (`v2 1.014`, `v1 0.975`; was `1.087` / 94 at `b475b154`: jemalloc's 10 s retention of the main-thread arena returned, [`history/2026-12-21-compile-mem-fix.md`](history/2026-12-21-compile-mem-fix.md); `syn 0.83x`, `regex-wasm 0.90x`, `serde-derive 0.94x`, worst `num-bigint 1.26x`, `aho-corasick 1.16x`, `regex-syntax 1.15x`, the CGU-parallel IR in flight; the same run's CMP `0.887x`; the giant-`cgu-1` dsa crates measure **`0.930x` stock** under default-on `PLIRON_CHUNK`, see below) |
-| SIZ code size | 10 | 1.070 | 95 | machine code, 14 inputs `1.073x` (`ctime-v3`, `0966df53`, 2026-12-22: `v2 1.026`, `v1 0.994`; total `4,088,954 B` vs LLVM `4,272,846 B`, `0.957x`) + wasm module `1.029`. `1.079x` at `642a59cd` before `PLIRON_ARGREMAT` and `PLIRON_RA2_EDGESINK` (-35.7 KB on the 14 inputs; RA move census: on same-size functions LLVM has 1.26x / 1.41x fewer moves in regex-automata / num-bigint, all 4-byte aarch64 instructions, so not an encoding artifact, [`history/2026-12-22-siz-ra-moves.md`](history/2026-12-22-siz-ra-moves.md)); `1.080x` at `707d74c5`. **Closing statement** (what is left: 53% speed tradeoffs, 17.5% RA quality, the inliner's function set, num-bigint's carry code; pure waste ~6.5 KB on the four genus crates; floor ~95 at the current speed choices): [`history/2026-12-22-siz-closing.md`](history/2026-12-22-siz-closing.md). `1.088x` at `85cad8c4` before `PLIRON_MEMFAST_BARE` (-9.2 KB) and `PLIRON_RA2_MOVEHINT` (-10.5 KB), [`history/2026-12-22-memcpy-frontier.md`](history/2026-12-22-memcpy-frontier.md); `1.134x` before `PLIRON_MERGEFN` (MergeFunctions with aliases at emission, default on, -53.3 KB on the sizgenus inputs, [`history/2026-12-22-native-siz-attack.md`](history/2026-12-22-native-siz-attack.md)). `syn 0.66x`, `gimli 0.82x`, `serde-derive 0.95x`; worst `num-bigint 1.37x`, `aho-corasick 1.24x`, `regex-automata 1.24x`, `serde-json 1.22x` (was `1.39x`), `kernels 1.20x`, `unicode-norm 1.17x`, `miniz-oxide 1.16x` |
-| STK stack frames | 15 | 0.969 | 102 | `regex-syntax`, 348 shared fns — beats LLVM |
-| COR correctness | 20 | *1.000* | *100* | *carried; at freeze `b475b154`: macOS gate **162/162**, `big-vps` x64 gate **161/161**, corpus `~9,600` fns `0` bad / `0` panic both platforms, `34/34` tier-1+2 crates `0` pliron-only failures* |
+| SPD runtime speed | 30 | 0.836 | 113 | native **0.791** (19 kernels; exact geomean `0.881x` ins / **`0.794x` cycles**, `0.909/0.891` without `chars_ascii`) · wasm **0.885** (16 kernels, perturb=8 `0.891`; `matmul 0.476`, `iterw 0.779`, `tokenize 0.692`) — [`history/2026-12-22-final-macos-verification.md`](history/2026-12-22-final-macos-verification.md) |
+| CMP compile time | 15 | 0.865 | 110 | 14 inputs, `ctime-v3` at the freeze (`v2 0.860`, `v1 0.796` — **small crates in 80% of LLVM's time**; `regex-wasm 0.71x`, `syn 0.79x`, `regex-syntax 0.79x`; `regex-automata` the remaining outlier, its residual diffuse across ~200 passes: [`history/2026-12-21-regex-automata-cmp-reprofile.md`](history/2026-12-21-regex-automata-cmp-reprofile.md)) |
+| MEM compile memory | 10 | 1.027 | 98 | peak RSS, 14 inputs (`v2 1.029`, `v1 0.976` — small crates under LLVM; the overhead is CGU-parallel IR in flight, [`history/2026-12-21-compile-mem-attrib.md`](history/2026-12-21-compile-mem-attrib.md); the giant-`cgu-1` dsa crates measure **`0.930x` stock** under default-on `PLIRON_CHUNK` — memory superiority where it matters most) |
+| SIZ code size | 10 | 1.068 | 95 | machine code, 14 inputs `1.071x` + wasm module `1.029`; total bytes `0.957x` LLVM. **Axis closed** — genus accounting: 53% deliberate speed purchases, 17.5% RA quality, ~3.5% remaining waste; floor ~95 at current speed choices: [`history/2026-12-22-siz-closing.md`](history/2026-12-22-siz-closing.md), methodology in [`size-speed.md`](size-speed.md) |
+| STK stack frames | 15 | 0.961 | 103 | `regex-syntax`, 345 shared fns — beats LLVM |
+| COR correctness | 20 | 1.000 | 100 | at freeze `e2459412`: macOS `gate --full` **168/168** (twice), x64 **168/168**; corpora `0` bad on both platforms incl. the full x64 `clcg` corpus **18,291 fns** at `b9839d61`; `34/34` tier-1+2 crates `0` pliron-only failures |
+
+**x86-64 at the freeze** (`big-vps`, i7-7700; instruction/byte/RSS columns
+are exact, wall/cycles annotated by load — full table in the x64
+verification doc): ctime-v3 CMP `0.967x`/`1.008x` (two runs, mean
+`0.987x`), MEM `1.145x`/`1.156x` (worst `num-bigint 1.46x`,
+`regex-automata 1.45x`), SIZ **`1.109x`** (was `1.163x` the day before —
+the 12-22 size work transferred: `MERGEFN`, `ARGREMAT`/`EDGESINK`,
+`MOVEHINT`, wasm rounds), STK `0.977x`. **8-app PMU instructions
+`0.9865x`** (cycles `0.9775x` at load ~4) — real applications below
+parity; `appbench-ext` instructions `1.094x` (was `1.150x`, wall/cycles
+`1.057x`; residual carriers `fft`/`bigint`/`petgraph` documented in
+[`history/2026-12-22-x64-appbench-ext-attrib.md`](history/2026-12-22-x64-appbench-ext-attrib.md)).
+Known x64 remainders: `num-bigint` SIZ `1.55x` / MEM `1.46x` (the
+vectorized `reverse` plus carry code), an x64 crates.py compile sweep
+pending.
 
 - **macOS `bench/appbench-ext` (`2d8e925e` verification stack, 5 interleaved rounds, 5/5 OK)**:
   geomean **`wall 1.030x · ins 1.076x · cyc 1.027x`** (vs `1fab892e` `1.048x / 1.112x / 1.042x`):
