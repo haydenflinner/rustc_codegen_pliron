@@ -17,8 +17,8 @@ BE="${BACKEND:-$ROOT/target/debug/$lib}"
 W=$ROOT/target/wasm-real
 mkdir -p "$W/crate"
 cp tests/wasm/real/real.rs tests/wasm/real/lib.rs tests/wasm/real/main.rs "$W/crate/"
-secs() { python -c "import time,sys;print(f'{time.time()-float(sys.argv[1]):.1f}')" "$1"; }
-now() { python -c "import time;print(time.time())"; }
+secs() { python3 -c "import time,sys;print(f'{time.time()-float(sys.argv[1]):.1f}')" "$1"; }
+now() { python3 -c "import time;print(time.time())"; }
 if [ "$MODE" != native ]; then
   cargo build -q --release --manifest-path tools/pliron-wasm-ld/Cargo.toml
   LD="$ROOT/tools/pliron-wasm-ld/target/release/pliron-wasm-ld$exe"
