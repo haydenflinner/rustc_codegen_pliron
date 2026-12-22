@@ -9716,6 +9716,63 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "pliron.vsha256msg1" => self.b.ins().x86_sha256msg1(a[0], a[1]),
             "pliron.vsha256msg2" => self.b.ins().x86_sha256msg2(a[0], a[1]),
             "pliron.vswizzle" => self.b.ins().vswizzle(a[0], a[1]),
+            // aarch64 cryptographic extension ops (`src/simd.rs`,
+            // `PLIRON_A64_CRYPTO`). Operands are cast to the op's lane shape
+            // and the result back to the intrinsic's type.
+            n if n.starts_with("pliron.va64.") => {
+                use pliron_clif_opt::vecsel::bitcast_to;
+                let (b8, w4, d2) = (clt::I8X16, clt::I32X4, clt::I64X2);
+                let mut c = |t: ClType, v: cranelift_codegen::ir::Value| {
+                    if self.b.func.dfg.value_type(v) == t { v } else { bitcast_to(&mut self.b, t, v) }
+                };
+                let r = match &n["pliron.va64.".len()..] {
+                    "aese" => { let (x, y) = (c(b8, a[0]), c(b8, a[1])); self.b.ins().a64_aese(x, y) }
+                    "aesd" => { let (x, y) = (c(b8, a[0]), c(b8, a[1])); self.b.ins().a64_aesd(x, y) }
+                    "aesmc" => { let x = c(b8, a[0]); self.b.ins().a64_aesmc(x) }
+                    "aesimc" => { let x = c(b8, a[0]); self.b.ins().a64_aesimc(x) }
+                    "sha1h" => self.b.ins().a64_sha1h(a[0]),
+                    op @ ("sha1c" | "sha1p" | "sha1m") => {
+                        let (x, z) = (c(w4, a[0]), c(w4, a[2]));
+                        match op {
+                            "sha1c" => self.b.ins().a64_sha1c(x, a[1], z),
+                            "sha1p" => self.b.ins().a64_sha1p(x, a[1], z),
+                            _ => self.b.ins().a64_sha1m(x, a[1], z),
+                        }
+                    }
+                    op @ ("sha1su0" | "sha256h" | "sha256h2" | "sha256su1") => {
+                        let (x, y, z) = (c(w4, a[0]), c(w4, a[1]), c(w4, a[2]));
+                        match op {
+                            "sha1su0" => self.b.ins().a64_sha1su0(x, y, z),
+                            "sha256h" => self.b.ins().a64_sha256h(x, y, z),
+                            "sha256h2" => self.b.ins().a64_sha256h2(x, y, z),
+                            _ => self.b.ins().a64_sha256su1(x, y, z),
+                        }
+                    }
+                    op @ ("sha1su1" | "sha256su0") => {
+                        let (x, y) = (c(w4, a[0]), c(w4, a[1]));
+                        match op {
+                            "sha1su1" => self.b.ins().a64_sha1su1(x, y),
+                            _ => self.b.ins().a64_sha256su0(x, y),
+                        }
+                    }
+                    op @ ("sha512h" | "sha512h2" | "sha512su1") => {
+                        let (x, y, z) = (c(d2, a[0]), c(d2, a[1]), c(d2, a[2]));
+                        match op {
+                            "sha512h" => self.b.ins().a64_sha512h(x, y, z),
+                            "sha512h2" => self.b.ins().a64_sha512h2(x, y, z),
+                            _ => self.b.ins().a64_sha512su1(x, y, z),
+                        }
+                    }
+                    "sha512su0" => { let (x, y) = (c(d2, a[0]), c(d2, a[1])); self.b.ins().a64_sha512su0(x, y) }
+                    "pmull64" => {
+                        let x = self.b.ins().scalar_to_vector(d2, a[0]);
+                        let y = self.b.ins().scalar_to_vector(d2, a[1]);
+                        self.b.ins().a64_pmull(x, y)
+                    }
+                    other => unreachable!("pliron.va64.{other}"),
+                };
+                if self.b.func.dfg.value_type(r) == rt { r } else { bitcast_to(&mut self.b, rt, r) }
+            }
             "pliron.vfmin_x86" => {
                 // Exact x86 minps/minpd semantics: returns y unless x < y.
                 // Matches Cranelift lower.isle rule `bitselect(bitcast(fcmp(lt, x, y)), x, y)`.

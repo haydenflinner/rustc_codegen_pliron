@@ -1531,6 +1531,45 @@ where
             }
             assign(DataValue::V128(out))
         }
+        // PLIRON: vendored cranelift-codegen adds the aarch64 crypto ops.
+        Opcode::A64Aese | Opcode::A64Aesd | Opcode::A64Aesmc | Opcode::A64Aesimc
+        | Opcode::A64Sha256h | Opcode::A64Sha256h2 | Opcode::A64Sha256su0
+        | Opcode::A64Sha256su1 | Opcode::A64Sha1c | Opcode::A64Sha1p | Opcode::A64Sha1m
+        | Opcode::A64Sha1h | Opcode::A64Sha1su0 | Opcode::A64Sha1su1 | Opcode::A64Sha512h
+        | Opcode::A64Sha512h2 | Opcode::A64Sha512su0 | Opcode::A64Sha512su1
+        | Opcode::A64Pmull => {
+            use crate::a64crypto as c;
+            let b = |i: usize| match arg(i) {
+                DataValue::V128(v) => v,
+                _ => unreachable!(),
+            };
+            let w = |i: usize| match arg(i) {
+                DataValue::I32(v) => v as u32,
+                _ => unreachable!(),
+            };
+            let out = match inst.opcode() {
+                Opcode::A64Aese => c::aese(b(0), b(1)),
+                Opcode::A64Aesd => c::aesd(b(0), b(1)),
+                Opcode::A64Aesmc => c::aesmc(b(0)),
+                Opcode::A64Aesimc => c::aesimc(b(0)),
+                Opcode::A64Sha256h => c::from4(c::sha256h(c::v4(&b(0)), c::v4(&b(1)), c::v4(&b(2)))),
+                Opcode::A64Sha256h2 => c::from4(c::sha256h2(c::v4(&b(0)), c::v4(&b(1)), c::v4(&b(2)))),
+                Opcode::A64Sha256su0 => c::from4(c::sha256su0(c::v4(&b(0)), c::v4(&b(1)))),
+                Opcode::A64Sha256su1 => c::from4(c::sha256su1(c::v4(&b(0)), c::v4(&b(1)), c::v4(&b(2)))),
+                Opcode::A64Sha1c => c::from4(c::sha1c(c::v4(&b(0)), w(1), c::v4(&b(2)))),
+                Opcode::A64Sha1p => c::from4(c::sha1p(c::v4(&b(0)), w(1), c::v4(&b(2)))),
+                Opcode::A64Sha1m => c::from4(c::sha1m(c::v4(&b(0)), w(1), c::v4(&b(2)))),
+                Opcode::A64Sha1h => return Ok(assign(DataValue::I32(c::sha1h(w(0)) as i32))),
+                Opcode::A64Sha1su0 => c::from4(c::sha1su0(c::v4(&b(0)), c::v4(&b(1)), c::v4(&b(2)))),
+                Opcode::A64Sha1su1 => c::from4(c::sha1su1(c::v4(&b(0)), c::v4(&b(1)))),
+                Opcode::A64Sha512h => c::from2(c::sha512h(c::v2(&b(0)), c::v2(&b(1)), c::v2(&b(2)))),
+                Opcode::A64Sha512h2 => c::from2(c::sha512h2(c::v2(&b(0)), c::v2(&b(1)), c::v2(&b(2)))),
+                Opcode::A64Sha512su0 => c::from2(c::sha512su0(c::v2(&b(0)), c::v2(&b(1)))),
+                Opcode::A64Sha512su1 => c::from2(c::sha512su1(c::v2(&b(0)), c::v2(&b(1)), c::v2(&b(2)))),
+                _ => c::pmull64(c::v2(&b(0))[0], c::v2(&b(1))[0]).to_le_bytes(),
+            };
+            assign(DataValue::V128(out))
+        }
         // PLIRON: vendored cranelift-codegen adds `x86_psadbw`.
         Opcode::X86Psadbw => {
             let (DataValue::V128(x), DataValue::V128(y)) = (arg(0), arg(1)) else {

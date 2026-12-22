@@ -885,6 +885,32 @@
         (rn Reg)
         (rm Reg))
 
+       ;; PLIRON: cryptographic extension op that reads and writes `rd`
+       ;; (`ri` is constrained to `rd`'s allocation) and reads `rn`, `rm`:
+       ;; sha256h/h2/su1, sha1c/p/m/su0, sha512h/h2/su1.
+       (VecCrypto3
+        (op VecCryptoOp)
+        (rd WritableReg)
+        (ri Reg)
+        (rn Reg)
+        (rm Reg))
+
+       ;; PLIRON: cryptographic extension op that reads and writes `rd`
+       ;; and reads `rn`: aese, aesd, sha256su0, sha1su1, sha512su0.
+       (VecCrypto2
+        (op VecCryptoOp)
+        (rd WritableReg)
+        (ri Reg)
+        (rn Reg))
+
+       ;; PLIRON: cryptographic extension op that only writes `rd`:
+       ;; aesmc, aesimc, sha1h (`rm` unused) and pmull (.1q).
+       (VecCryptoPure
+        (op VecCryptoOp)
+        (rd WritableReg)
+        (rn Reg)
+        (rm Reg))
+
        ;; Table vector lookup - single register table. The table
        ;; consists of 8-bit elements and is stored in `rn`, while `rm`
        ;; contains 8-bit element indices. This variant emits `TBX`,
@@ -2039,6 +2065,29 @@
 ))
 
 ;; A Vector ALU operation which modifies a source register.
+(type VecCryptoOp
+  (enum
+    (Aese)
+    (Aesd)
+    (Aesmc)
+    (Aesimc)
+    (Sha256h)
+    (Sha256h2)
+    (Sha256su0)
+    (Sha256su1)
+    (Sha1c)
+    (Sha1p)
+    (Sha1m)
+    (Sha1h)
+    (Sha1su0)
+    (Sha1su1)
+    (Sha512h)
+    (Sha512h2)
+    (Sha512su0)
+    (Sha512su1)
+    (Pmull64)
+))
+
 (type VecALUModOp
   (enum
     ;; Bitwise select
@@ -2782,6 +2831,23 @@
       (let ((dst WritableReg (temp_writable_reg $F64))
             (_ Unit (emit (MInst.FpuRR op size dst src))))
        dst))
+
+;; PLIRON: helpers for the cryptographic extension ops.
+(decl vec_crypto3 (VecCryptoOp Reg Reg Reg) Reg)
+(rule (vec_crypto3 op x y z)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecCrypto3 op dst x y z))))
+        dst))
+(decl vec_crypto2 (VecCryptoOp Reg Reg) Reg)
+(rule (vec_crypto2 op x y)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecCrypto2 op dst x y))))
+        dst))
+(decl vec_crypto_pure (VecCryptoOp Reg Reg) Reg)
+(rule (vec_crypto_pure op x y)
+      (let ((dst WritableReg (temp_writable_reg $I8X16))
+            (_ Unit (emit (MInst.VecCryptoPure op dst x y))))
+        dst))
 
 ;; Helper for emitting `MInst.VecRRRMod` instructions which use three registers,
 ;; one of which is both source and output.
@@ -6777,6 +6843,9 @@
 (attr MInst.VecRRPairLong (tag vector))
 (attr MInst.VecRRR (tag vector))
 (attr MInst.VecRRRMod (tag vector))
+(attr MInst.VecCrypto3 (tag vector))
+(attr MInst.VecCrypto2 (tag vector))
+(attr MInst.VecCryptoPure (tag vector))
 (attr MInst.VecFmlaElem (tag vector))
 (attr MInst.VecFmulElem (tag vector))
 (attr MInst.VecMisc (tag vector))

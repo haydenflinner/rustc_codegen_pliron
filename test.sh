@@ -330,6 +330,26 @@ t_rshrn() {
   $out/rshrn$exe | grep -q "mismatches 0$" || { echo "rshrn: differs from the scalar model" >&2; return 1; }
 }
 
+t_a64crypto() {
+  # The aarch64 crypto intrinsics (AES, SHA-1, SHA-256, SHA-512, PMULL)
+  # against an ARM-pseudocode model and a SHA-256 compression loop; output
+  # equals stock rustc's with PLIRON_A64_CRYPTO off (`.word` stub calls) and
+  # on (one `a64_*` CLIF op each), at -O and -O0. On, no stub is left.
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  rustc --edition 2021 -O tests/a64crypto/main.rs -o $out/a64crypto-stock$exe || return 1
+  local k o
+  for k in 0 1; do
+    for o in "-O" "-Copt-level=0"; do
+      PLIRON_A64_CRYPTO=$k rustc $BE --edition 2021 $o tests/a64crypto/main.rs -o $out/a64crypto$k$exe || return 1
+      diff <($out/a64crypto-stock$exe) <($out/a64crypto$k$exe) || { echo "a64crypto: PLIRON_A64_CRYPTO=$k $o differs from stock" >&2; return 1; }
+      if $out/a64crypto$k$exe | grep -q "^mismatches [1-9]"; then echo "a64crypto: differs from the model" >&2; return 1; fi
+      if [[ $k == 1 ]] && nm $out/a64crypto$k$exe | grep -q pliron_llvm_aarch64_crypto; then
+        echo "a64crypto: PLIRON_A64_CRYPTO=1 $o left a stub call" >&2; return 1
+      fi
+    done
+  done
+}
+
 t_scopedna() {
   # PLIRON_SCOPED_NOALIAS=1 (opt-in): an inlined callee's `&mut` param is a
   # second name for the caller's memory inside the inlined body. A `&self`
@@ -2886,6 +2906,7 @@ want scopedna && t_scopedna
 want neonpair && t_neonpair
 want pmull && t_pmull
 want rshrn && t_rshrn
+want a64crypto && t_a64crypto
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

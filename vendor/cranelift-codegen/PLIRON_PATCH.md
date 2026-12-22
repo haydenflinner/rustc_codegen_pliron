@@ -5456,3 +5456,20 @@ rules next to `x64_fcmp_256`):
 - Test `pliron-clif-opt/tests/x64_wide_select.rs` (x86-64 Linux host:
   runs the AVX1 and AVX2 code on all three condition values, compiles
   the 512-bit form). It fails without the change.
+
+## aarch64 cryptographic extension ops (2026-12-22, `PLIRON_A64_CRYPTO`)
+
+(`src/isa/aarch64/inst.isle` `VecCryptoOp`, `MInst.VecCrypto3`/`VecCrypto2`/
+`VecCryptoPure`; `inst/mod.rs` operands, printing, `VecCryptoOp::base_word`;
+`inst/emit.rs`; rules at the end of `lower.isle`):
+- One instruction for each of the 19 `a64_*` CLIF ops (cranelift-codegen-meta):
+  AESE/AESD/AESMC/AESIMC, SHA1C/P/M/H/SU0/SU1, SHA256H/H2/SU0/SU1,
+  SHA512H/H2/SU0/SU1 and PMULL `Vd.1Q, Vn.1D, Vm.1D`. The destructive forms
+  tie `rd` to their first operand (`reg_reuse_def`, as `VecRRRMod`); sha1c/p/m's
+  scalar `e` and sha1h's operand go through `fmov s, w`.
+- Before, `src/simd.rs` sent `llvm.aarch64.crypto.*` to `.word` stubs
+  (`src/asm.rs`): a call per instruction, and stdarch's `sha2`/`sha3`
+  wrappers never inlined (`OTHER` target feature). sha2's driver 5.83x ->
+  1.51x LLVM's instructions, 2.45x -> 1.017x cycles.
+- Test stanza `a64crypto` (every op against an ARM-pseudocode model, a
+  SHA-256 compression loop; -O and -O0).

@@ -47,3 +47,9 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
    opcodes on `I64x4` (marked `PLIRON:`). Used by pliron's 256-bit shuffle
    recognizer for `_mm256_permute_pd`, `_mm256_movedup_pd`,
    `_mm256_unpacklo/hi_pd`, and `_mm256_blend_pd` without requiring AVX2.
+7. `a64_aese` .. `a64_pmull` (2026-12-22, at the end of
+   `shared/instructions.rs`, after `black_box`: opcode numbering of
+   everything before is unchanged): the aarch64 crypto extension as pure
+   CLIF ops, one instruction each in the aarch64 backend
+   (`cranelift-codegen/PLIRON_PATCH.md`), semantics in
+   `cranelift-interpreter/src/a64crypto.rs`.

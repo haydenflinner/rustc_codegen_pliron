@@ -4102,4 +4102,139 @@ pub(crate) fn define(
         .can_store()
         .other_side_effects(),
     );
+
+    // PLIRON: aarch64 cryptographic extension ops (FEAT_AES, FEAT_SHA1,
+    // FEAT_SHA256, FEAT_SHA512, FEAT_PMULL). Pure vector ops with the exact
+    // semantics of the instruction of the same name, operands in encoding
+    // order (`x` is Vd/Qd, `y` is Vn/Qn/Sn, `z` is Vm): what LLVM's
+    // `llvm.aarch64.crypto.*` intrinsics take. They were calls to
+    // one-instruction asm stubs, which spilled every vector across each
+    // round (sha2 5.8x LLVM's instructions on aarch64).
+    let A64B = &TypeVar::new(
+        "A64B",
+        "A SIMD vector with exactly 16 lanes of 8-bit values",
+        TypeSetBuilder::new()
+            .ints(8..8)
+            .simd_lanes(16..16)
+            .includes_scalars(false)
+            .build(),
+    );
+    let A64W = &TypeVar::new(
+        "A64W",
+        "A SIMD vector with exactly 4 lanes of 32-bit values",
+        TypeSetBuilder::new()
+            .ints(32..32)
+            .simd_lanes(4..4)
+            .includes_scalars(false)
+            .build(),
+    );
+    let A64D = &TypeVar::new(
+        "A64D",
+        "A SIMD vector with exactly 2 lanes of 64-bit values",
+        TypeSetBuilder::new()
+            .ints(64..64)
+            .simd_lanes(2..2)
+            .includes_scalars(false)
+            .build(),
+    );
+    let A64S = &TypeVar::new(
+        "A64S",
+        "A 32-bit scalar integer",
+        TypeSetBuilder::new().ints(32..32).build(),
+    );
+    for (name, doc) in [
+        ("a64_aese", "AESE: AddRoundKey (`x ^ y`), ShiftRows, SubBytes."),
+        ("a64_aesd", "AESD: AddRoundKey (`x ^ y`), InvShiftRows, InvSubBytes."),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.binary)
+                .operands_in(&[Operand::new("x", A64B), Operand::new("y", A64B)])
+                .operands_out(&[Operand::new("a", A64B)]),
+        );
+    }
+    for (name, doc) in [
+        ("a64_aesmc", "AESMC: AES MixColumns."),
+        ("a64_aesimc", "AESIMC: AES InvMixColumns."),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.unary)
+                .operands_in(&[Operand::new("x", A64B)])
+                .operands_out(&[Operand::new("a", A64B)]),
+        );
+    }
+    for (name, doc) in [
+        ("a64_sha256h", "SHA256H: four SHA-256 rounds, the new `abcd` (`x` abcd, `y` efgh, `z` W+K)."),
+        ("a64_sha256h2", "SHA256H2: four SHA-256 rounds, the new `efgh` (`x` efgh, `y` abcd, `z` W+K)."),
+        ("a64_sha256su1", "SHA256SU1: SHA-256 schedule update, part 2."),
+        ("a64_sha1su0", "SHA1SU0: SHA-1 schedule update, part 1."),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.ternary)
+                .operands_in(&[
+                    Operand::new("x", A64W),
+                    Operand::new("y", A64W),
+                    Operand::new("z", A64W),
+                ])
+                .operands_out(&[Operand::new("a", A64W)]),
+        );
+    }
+    for (name, doc) in [
+        ("a64_sha256su0", "SHA256SU0: SHA-256 schedule update, part 1."),
+        ("a64_sha1su1", "SHA1SU1: SHA-1 schedule update, part 2."),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.binary)
+                .operands_in(&[Operand::new("x", A64W), Operand::new("y", A64W)])
+                .operands_out(&[Operand::new("a", A64W)]),
+        );
+    }
+    for (name, doc) in [
+        ("a64_sha1c", "SHA1C: four SHA-1 rounds with Choose (`y` is the scalar `e`)."),
+        ("a64_sha1p", "SHA1P: four SHA-1 rounds with Parity (`y` is the scalar `e`)."),
+        ("a64_sha1m", "SHA1M: four SHA-1 rounds with Majority (`y` is the scalar `e`)."),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.ternary)
+                .operands_in(&[
+                    Operand::new("x", A64W),
+                    Operand::new("y", A64S),
+                    Operand::new("z", A64W),
+                ])
+                .operands_out(&[Operand::new("a", A64W)]),
+        );
+    }
+    ig.push(
+        Inst::new("a64_sha1h", "SHA1H: `x` rotated left by 30.", &formats.unary)
+            .operands_in(&[Operand::new("x", A64S)])
+            .operands_out(&[Operand::new("a", A64S)]),
+    );
+    for (name, doc) in [
+        ("a64_sha512h", "SHA512H: SHA-512 hash update, part 1."),
+        ("a64_sha512h2", "SHA512H2: SHA-512 hash update, part 2."),
+        ("a64_sha512su1", "SHA512SU1: SHA-512 schedule update, part 2."),
+    ] {
+        ig.push(
+            Inst::new(name, doc, &formats.ternary)
+                .operands_in(&[
+                    Operand::new("x", A64D),
+                    Operand::new("y", A64D),
+                    Operand::new("z", A64D),
+                ])
+                .operands_out(&[Operand::new("a", A64D)]),
+        );
+    }
+    ig.push(
+        Inst::new("a64_sha512su0", "SHA512SU0: SHA-512 schedule update, part 1.", &formats.binary)
+            .operands_in(&[Operand::new("x", A64D), Operand::new("y", A64D)])
+            .operands_out(&[Operand::new("a", A64D)]),
+    );
+    ig.push(
+        Inst::new(
+            "a64_pmull",
+            "PMULL (.1q): the 128-bit carry-less product of lane 0 of `x` and lane 0 of `y`.",
+            &formats.binary,
+        )
+        .operands_in(&[Operand::new("x", A64D), Operand::new("y", A64D)])
+        .operands_out(&[Operand::new("a", A64D)]),
+    );
 }

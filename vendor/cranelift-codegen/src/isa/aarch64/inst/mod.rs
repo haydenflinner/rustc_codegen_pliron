@@ -36,7 +36,7 @@ mod emit_tests;
 pub use crate::isa::aarch64::lower::isle::generated_code::{
     ALUOp, ALUOp3, AMode, APIKey, AtomicRMWLoopOp, AtomicRMWOp, BfmOp, BitOp, BranchTargetType,
     FPUOp1, FPUOp2, FPUOp3, FpuRoundMode, FpuToIntOp, IntToFpuOp, LoadPostOp, MInst as Inst, MoveWideOp, StorePostOp,
-    VecALUModOp, VecALUOp, VecExtendOp, VecLanesOp, VecMisc2, VecPairOp, VecRRLongOp,
+    VecALUModOp, VecALUOp, VecCryptoOp, VecExtendOp, VecLanesOp, VecMisc2, VecPairOp, VecRRLongOp,
     VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp, VecRRRLongOp, VecShiftImmModOp, VecShiftImmOp,
 };
 
@@ -789,6 +789,25 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::VecTbl { rd, rn, rm } => {
             collector.reg_use(rn);
             collector.reg_use(rm);
+            collector.reg_def(rd);
+        }
+        // PLIRON: cryptographic extension ops.
+        Inst::VecCrypto3 { rd, ri, rn, rm, .. } => {
+            collector.reg_reuse_def(rd, 1); // `rd` == `ri`.
+            collector.reg_use(ri);
+            collector.reg_use(rn);
+            collector.reg_use(rm);
+        }
+        Inst::VecCrypto2 { rd, ri, rn, .. } => {
+            collector.reg_reuse_def(rd, 1); // `rd` == `ri`.
+            collector.reg_use(ri);
+            collector.reg_use(rn);
+        }
+        Inst::VecCryptoPure { op, rd, rn, rm } => {
+            collector.reg_use(rn);
+            if *op == VecCryptoOp::Pmull64 {
+                collector.reg_use(rm);
+            }
             collector.reg_def(rd);
         }
         Inst::VecTblExt { rd, ri, rn, rm } => {
@@ -3415,6 +3434,29 @@ impl Inst {
                 let rm = pretty_print_vreg_vector(rm, VectorSize::Size8x16);
                 format!("ext {rd}, {rn}, {rm}, #{imm4}")
             }
+            &Inst::VecCrypto3 { op, rd, rn, rm, .. } => {
+                let (rd, rn, rm) = (
+                    pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size32x4),
+                    pretty_print_vreg_vector(rn, VectorSize::Size32x4),
+                    pretty_print_vreg_vector(rm, VectorSize::Size32x4),
+                );
+                format!("{} {rd}, {rn}, {rm}", op.mnemonic())
+            }
+            &Inst::VecCrypto2 { op, rd, rn, .. } => {
+                let rd = pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size32x4);
+                let rn = pretty_print_vreg_vector(rn, VectorSize::Size32x4);
+                format!("{} {rd}, {rn}", op.mnemonic())
+            }
+            &Inst::VecCryptoPure { op, rd, rn, rm } => {
+                let rd = pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size32x4);
+                let rn = pretty_print_vreg_vector(rn, VectorSize::Size32x4);
+                if op == VecCryptoOp::Pmull64 {
+                    let rm = pretty_print_vreg_vector(rm, VectorSize::Size64x2);
+                    format!("pmull {rd}, {rn}, {rm}")
+                } else {
+                    format!("{} {rd}, {rn}", op.mnemonic())
+                }
+            }
             &Inst::VecTbl { rd, rn, rm } => {
                 let rn = pretty_print_vreg_vector(rn, VectorSize::Size8x16);
                 let rm = pretty_print_vreg_vector(rm, VectorSize::Size8x16);
@@ -4227,4 +4269,58 @@ fn inst_size_test() {
     // This test will help with unintentionally growing the size
     // of the Inst enum.
     assert_eq!(48, core::mem::size_of::<Inst>());
+}
+
+impl VecCryptoOp {
+    /// PLIRON: assembler mnemonic of a cryptographic extension op.
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            VecCryptoOp::Aese => "aese",
+            VecCryptoOp::Aesd => "aesd",
+            VecCryptoOp::Aesmc => "aesmc",
+            VecCryptoOp::Aesimc => "aesimc",
+            VecCryptoOp::Sha256h => "sha256h",
+            VecCryptoOp::Sha256h2 => "sha256h2",
+            VecCryptoOp::Sha256su0 => "sha256su0",
+            VecCryptoOp::Sha256su1 => "sha256su1",
+            VecCryptoOp::Sha1c => "sha1c",
+            VecCryptoOp::Sha1p => "sha1p",
+            VecCryptoOp::Sha1m => "sha1m",
+            VecCryptoOp::Sha1h => "sha1h",
+            VecCryptoOp::Sha1su0 => "sha1su0",
+            VecCryptoOp::Sha1su1 => "sha1su1",
+            VecCryptoOp::Sha512h => "sha512h",
+            VecCryptoOp::Sha512h2 => "sha512h2",
+            VecCryptoOp::Sha512su0 => "sha512su0",
+            VecCryptoOp::Sha512su1 => "sha512su1",
+            VecCryptoOp::Pmull64 => "pmull",
+        }
+    }
+
+    /// PLIRON: the instruction word with all register fields zero; the
+    /// emitter ORs in `Rd`, `Rn << 5` and `Rm << 16`.
+    pub fn base_word(self) -> u32 {
+        match self {
+            VecCryptoOp::Aese => 0x4e28_4800,
+            VecCryptoOp::Aesd => 0x4e28_5800,
+            VecCryptoOp::Aesmc => 0x4e28_6800,
+            VecCryptoOp::Aesimc => 0x4e28_7800,
+            VecCryptoOp::Sha256h => 0x5e00_4000,
+            VecCryptoOp::Sha256h2 => 0x5e00_5000,
+            VecCryptoOp::Sha256su0 => 0x5e28_2800,
+            VecCryptoOp::Sha256su1 => 0x5e00_6000,
+            VecCryptoOp::Sha1c => 0x5e00_0000,
+            VecCryptoOp::Sha1p => 0x5e00_1000,
+            VecCryptoOp::Sha1m => 0x5e00_2000,
+            VecCryptoOp::Sha1h => 0x5e28_0800,
+            VecCryptoOp::Sha1su0 => 0x5e00_3000,
+            VecCryptoOp::Sha1su1 => 0x5e28_1800,
+            VecCryptoOp::Sha512h => 0xce60_8000,
+            VecCryptoOp::Sha512h2 => 0xce60_8400,
+            VecCryptoOp::Sha512su0 => 0xcec0_8000,
+            VecCryptoOp::Sha512su1 => 0xce60_8800,
+            // PMULL Vd.1Q, Vn.1D, Vm.1D (FEAT_PMULL).
+            VecCryptoOp::Pmull64 => 0x0ee0_e000,
+        }
+    }
 }

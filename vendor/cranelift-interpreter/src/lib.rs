@@ -2,6 +2,7 @@
 //!
 //! This module is a project for interpreting Cranelift IR.
 
+pub mod a64crypto;
 pub mod address;
 pub mod environment;
 pub mod frame;

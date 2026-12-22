@@ -1440,6 +1440,26 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            // aarch64 cryptographic extension (FEAT_AES/SHA1/SHA256/SHA512/PMULL):
+            // one CLIF op each (`a64_*`, vendored Cranelift), one instruction on
+            // aarch64. Without `PLIRON_A64_CRYPTO` they are calls to the
+            // `.word` stubs of `asm.rs`.
+            n if (n.starts_with("llvm.aarch64.crypto.") || n == "llvm.aarch64.neon.pmull64")
+                && pliron_cfg::env_is("PLIRON_A64_CRYPTO", "1")
+                && (n == "llvm.aarch64.crypto.sha1h" || self.exact_128(ret)) =>
+            {
+                let op = n.rsplit('.').next().unwrap();
+                let ops = [
+                    "aese", "aesd", "aesmc", "aesimc", "sha1c", "sha1p", "sha1m", "sha1h",
+                    "sha1su0", "sha1su1", "sha256h", "sha256h2", "sha256su0", "sha256su1",
+                    "sha512h", "sha512h2", "sha512su0", "sha512su1", "pmull64",
+                ];
+                if !ops.contains(&op) {
+                    return None;
+                }
+                let xs: Vec<Value> = (0..args.len()).map(a).collect();
+                Some(self.intrinsic(&format!("pliron.va64.{op}"), ret, &xs))
+            }
             "llvm.x86.sha256rnds2" | "llvm.x86.sha256msg1" | "llvm.x86.sha256msg2" => {
                 if self.exact_128(ret) {
                     let v = match name {

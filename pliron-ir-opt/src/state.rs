@@ -316,6 +316,15 @@ pub mod tf {
     pub const ADX: u64 = 1 << 30;
     // Wasm32 SIMD.
     pub const SIMD128: u64 = 1 << 31;
+    // AArch64 features with no Cranelift ISA flag, tracked so that stdarch's
+    // `#[target_feature(enable = "sha2")]` wrappers (`vsha256hq_u32`, ...)
+    // can inline into callers that have the feature (`PLIRON_A64_CRYPTO`;
+    // without it they count as `OTHER` and stay calls).
+    pub const A64_SHA2: u64 = 1 << 32;
+    pub const A64_SHA3: u64 = 1 << 33;
+    pub const A64_CRC: u64 = 1 << 34;
+    pub const A64_SM4: u64 = 1 << 35;
+    pub const A64_RDM: u64 = 1 << 36;
     /// Catch-all for any other `#[target_feature]` name: prevents unsound
     /// inlining into callers that might lack that feature.
     pub const OTHER: u64 = 1 << 63;
@@ -362,10 +371,20 @@ pub mod tf {
             "i8mm" => I8MM,
             "fp16" => FP16,
             "bti" => BTI,
+            "sha2" | "sha3" | "crc" | "sm4" | "rdm" if !a64_known() => OTHER,
+            "sha2" => A64_SHA2,
+            "sha3" => A64_SHA3 | A64_SHA2,
+            "crc" => A64_CRC,
+            "sm4" => A64_SM4,
+            "rdm" => A64_RDM,
             // Wasm32.
             "simd128" => SIMD128,
             _ => OTHER,
         }
+    }
+
+    fn a64_known() -> bool {
+        pliron_cfg::env_is("PLIRON_A64_CRYPTO", "1")
     }
 
     /// True when `callee` may legally inline into `caller`: every feature

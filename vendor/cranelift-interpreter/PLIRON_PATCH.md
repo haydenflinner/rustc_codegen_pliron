@@ -32,3 +32,7 @@ Drop this copy once those opcodes are upstream or no longer vendored.
   *address* type: right with 64-bit addresses, an `I32` result with
   32-bit ones (wasm32), which made the differential checker report
   false miscompiles after the `uload32` step.
+- `a64_*` crypto ops (2026-12-22, `src/a64crypto.rs` + the arm in
+  `step.rs`): ARM ARM pseudocode for AES, SHA-1, SHA-256, SHA-512 and
+  PMULL, checked against Apple M-series hardware on 100k random inputs per
+  op when written (and by the `a64crypto` stanza on every run).

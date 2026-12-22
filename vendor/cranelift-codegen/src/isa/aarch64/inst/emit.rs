@@ -3167,6 +3167,24 @@ impl MachInstEmit for Inst {
             &Inst::VecTbl { rd, rn, rm } => {
                 sink.put4(enc_tbl(/* is_extension = */ false, 0b00, rd, rn, rm));
             }
+            // PLIRON: cryptographic extension ops.
+            &Inst::VecCrypto3 { op, rd, ri, rn, rm } => {
+                debug_assert_eq!(rd.to_reg(), ri);
+                sink.put4(
+                    op.base_word()
+                        | machreg_to_vec(rm) << 16
+                        | machreg_to_vec(rn) << 5
+                        | machreg_to_vec(rd.to_reg()),
+                );
+            }
+            &Inst::VecCrypto2 { op, rd, ri, rn } => {
+                debug_assert_eq!(rd.to_reg(), ri);
+                sink.put4(op.base_word() | machreg_to_vec(rn) << 5 | machreg_to_vec(rd.to_reg()));
+            }
+            &Inst::VecCryptoPure { op, rd, rn, rm } => {
+                let m = if op == VecCryptoOp::Pmull64 { machreg_to_vec(rm) << 16 } else { 0 };
+                sink.put4(op.base_word() | m | machreg_to_vec(rn) << 5 | machreg_to_vec(rd.to_reg()));
+            }
             &Inst::VecTblExt { rd, ri, rn, rm } => {
                 debug_assert_eq!(rd.to_reg(), ri);
                 sink.put4(enc_tbl(/* is_extension = */ true, 0b00, rd, rn, rm));
@@ -5235,6 +5253,9 @@ impl MachInstEmit for Inst {
                 | Inst::VecRRPairLong { .. }
                 | Inst::VecRRR { .. }
                 | Inst::VecRRRMod { .. }
+                | Inst::VecCrypto3 { .. }
+                | Inst::VecCrypto2 { .. }
+                | Inst::VecCryptoPure { .. }
                 | Inst::VecFmlaElem { .. }
                 | Inst::VecFmulElem { .. }
                 | Inst::VecMisc { .. }
