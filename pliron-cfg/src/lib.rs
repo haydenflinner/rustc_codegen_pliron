@@ -41,6 +41,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
+    // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
+    // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`
+    // -53.3 KB on the eight sizgenus inputs (serde-json -8.2%,
+    // regex-automata -3.3%, syn -2.8%), held-out exact counts unchanged,
+    // gate and crates tier 2 green. Off switch: `PLIRON_MERGEFN=0`.
+    "PLIRON_MERGEFN",
     // 2026-12-21 (`docs/history/2026-12-21-wasm-strwork-div64.md`): on a
     // target with no one-instruction i64 multiply-high (wasm32), an i64
     // division by a constant that `divconst` cannot narrow stays

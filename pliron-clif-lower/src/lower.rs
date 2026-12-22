@@ -3513,7 +3513,7 @@ pub fn lower_module(
             let _ = f.write_all(buf.as_bytes());
         }
     }
-    // `PLIRON_MERGEFN=1` (opt-in): LLVM's `MergeFunctions` at emission
+    // `PLIRON_MERGEFN` (default on, `=0` off): LLVM's `MergeFunctions` at emission
     // (`merge_plan`): a function whose body equals another's of this CGU
     // becomes a second symbol on that body. rustc declares every function
     // `unnamed_addr` ("function addresses in Rust are never significant",

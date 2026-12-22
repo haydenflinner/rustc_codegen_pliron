@@ -622,7 +622,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   `Big32x40` subtraction loop 1.61x -> 0.94x LLVM). Loses `sieve` at 100
   (its `vec![x; n]` fill is a small function with a long loop): not for
   default (PARITY queue item 10).
-- `PLIRON_MERGEFN=1` (opt-in, 2026-12-22; ELF and Mach-O) — LLVM's
+- `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and
   call sites equal another's of its CGU becomes an alias symbol on that
