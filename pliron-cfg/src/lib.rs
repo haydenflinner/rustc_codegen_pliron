@@ -100,6 +100,16 @@ pub const DEFAULT_ON: &[&str] = &[
     // exact counts: html -0.022%, blind-sig -0.16% (its RNG noise), the
     // other six within 0.001%. Off switch: `PLIRON_MEMFAST_STRIDE=0`.
     "PLIRON_MEMFAST_STRIDE",
+    // 2026-12-22 (`docs/history/2026-12-22-memcpy-frontier.md`):
+    // `PLIRON_MEMFAST_BARE`: a runtime-size copy site without the small
+    // tiers (outside loops, in functions over `MEMFAST_SMALLFN` ops) is the
+    // plain libc call, as LLVM emits, not `[16, 32]` inline ahead of it.
+    // ctime 14 inputs -9.2 KB; held-out exact non-nop rust-json -0.07%,
+    // the other seven within noise; kernels within noise. The only point
+    // of the copy-expansion frontier that costs no speed: dropping any
+    // small tier outside loops costs 0.1-0.8% on json/protobuf/pulldown.
+    // Off switch: `PLIRON_MEMFAST_BARE=0`.
+    "PLIRON_MEMFAST_BARE",
     // 2026-12-21 (`docs/history/2026-12-21-memstride.md`): `COUNT_SWAP`
     // also let loopvec convert the early-exit equality loops of
     // `[ClassUnicodeRange]` (two fields, an exit each; ~270 instructions a

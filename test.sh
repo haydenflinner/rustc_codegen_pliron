@@ -583,7 +583,11 @@ t_slotpromlt() {
   # removes `stur x1, [sp, #0x50]` (-1) in `walk`, but the -4 B shift exposes
   # an unreachable `b` before the loop-alignment `nop` (+1), cancelling the
   # global non-`nop` count (1289 -> 1289 vs 1287 -> 1284 pinned off).
-  local _ra_off="PLIRON_RA2_REGION=0 PLIRON_RA2_SPILLHOIST=0 PLIRON_RA2_POSTOPT=0 PLIRON_RA2_SLOTPAIR=0 PLIRON_RA2_FIXDETACH=0 PLIRON_REMAT=0 PLIRON_X64_ANYMEM=0 PLIRON_X64_RELOADFOLD=0 PLIRON_LF_TRIVPHI=0 PLIRON_LICM_DOMCOND=0 PLIRON_MEMFAST_SMALL=0 PLIRON_BUMPHOIST=0 PLIRON_EDGESEL=0 PLIRON_ZFRESH=0 PLIRON_PEEL_BLIND=1 PLIRON_VRP_LATE=0 PLIRON_NICHE_DISCR=0 PLIRON_PLACE_OPT=0"
+  # And `PLIRON_MEMFAST_BARE` (default on since 2026-12-22): with
+  # `MEMFAST_SMALL=0` pinned every copy site is bare, a plain libc call, and
+  # the `[16, 32]` diamond whose store-back SPILLCSE removes is gone
+  # (1258 -> 1258); pinned off.
+  local _ra_off="PLIRON_MEMFAST_BARE=0 PLIRON_RA2_REGION=0 PLIRON_RA2_SPILLHOIST=0 PLIRON_RA2_POSTOPT=0 PLIRON_RA2_SLOTPAIR=0 PLIRON_RA2_FIXDETACH=0 PLIRON_REMAT=0 PLIRON_X64_ANYMEM=0 PLIRON_X64_RELOADFOLD=0 PLIRON_LF_TRIVPHI=0 PLIRON_LICM_DOMCOND=0 PLIRON_MEMFAST_SMALL=0 PLIRON_BUMPHOIST=0 PLIRON_EDGESEL=0 PLIRON_ZFRESH=0 PLIRON_PEEL_BLIND=1 PLIRON_VRP_LATE=0 PLIRON_NICHE_DISCR=0 PLIRON_PLACE_OPT=0"
   env $_ra_off PLIRON_RA2_XBLOCK=0 PLIRON_SPILLCSE=0 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl0.o
   env $_ra_off PLIRON_RA2_XBLOCK=0 PLIRON_SPILLCSE=1 rustc $BE --edition 2021 -O -C codegen-units=1 --emit=obj tests/slotprom_lt/main.rs -o $out/spl4.o
   local z0 z4
