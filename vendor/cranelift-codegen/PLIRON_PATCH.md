@@ -5272,3 +5272,20 @@ Linux appbench exact instructions: `TWOADDR_F` fft_f64 -1.42%,
 hashbrown_100k -0.63%, none worse, checksums equal; `SUAMODE_LEA`
 bigint_modpow -3.53%, hashbrown_100k -0.77%, serde_json -0.28%,
 regex_search +0.54% (PikeVM `search_imp`, not investigated).
+
+`select` of a successor as a carry add on x86-64 (2026-12-22; knob
+`PLIRON_X64_SELCARRY`, opt-in `=1`; `isa/x64/lower.isle`,
+`isa/x64/lower/isle.rs` `pliron_succ`/`pliron_intcc_cf`):
+- `select (icmp uCC a, b), x, y` with `y = x + 1` (`iadd x, 1`, or `x =
+  b + k` and `y = b + (k + 1)`) lowers as `x + uextend(!c)`, and `select
+  c, y, x` as `x + uextend(c)`, through the existing
+  `iadd_uext_ucmp` `adc`/`sbb` rules (`ult`, `ugt`, `ule`, `uge` only:
+  the codes `cmp` leaves in CF).
+- `BinaryHeap::sift_down_to_bottom`'s `child += (data[child] <=
+  data[child + 1]) as usize` reached lowering as `select (a <u b), 2i +
+  1, 2i + 2`: three `lea`s and a `cmovb` against LLVM's `cmp; sbb $-1`.
+  petgraph's dijkstra sift-down loop 13 -> 12 instructions. Linux
+  appbench exact instructions: petgraph_alloc -0.74%, hashbrown_100k
+  -0.57%, regex_search -0.16%, none worse, checksums equal.
+- Test `pliron-clif-opt/tests/x64_selcarry.rs` (every unsigned code,
+  both arm orders, `x`/`x + 1` and `b + 7`/`b + 8`, run on a value grid).

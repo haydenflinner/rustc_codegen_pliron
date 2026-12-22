@@ -159,6 +159,25 @@
                                              a @ (value_type (fits_in_64 cty)) b)) x))
       (iadd_uext_ucmp cty cc a b x y))
 
+;; pliron (`PLIRON_X64_SELCARRY=1`, opt-in): `select (icmp uCC a, b), x, y`
+;; with `y = x + 1` is `x + uextend(!c)`, and `select c, y, x` is
+;; `x + uextend(c)`: the carry of `cmp` rides `adc`/`sbb` as above
+;; instead of building both arms for a `cmov`. `BinaryHeap`'s sift-down
+;; `child += (data[child] <= data[child + 1]) as usize` (LLVM: `cmp;
+;; sbb $-1, child`).
+(decl pure pliron_succ (Value Value) bool)
+(extern constructor pliron_succ pliron_succ)
+(decl pure pliron_intcc_cf (IntCC) bool)
+(extern constructor pliron_intcc_cf pliron_intcc_cf)
+(rule 3 (lower (select $I64 (maybe_uextend (icmp $I8 cc a @ (value_type (fits_in_64 cty)) b)) x y))
+      (if-let true (pliron_intcc_cf cc))
+      (if-let true (pliron_succ x y))
+      (iadd_uext_ucmp cty (intcc_complement cc) a b x y))
+(rule 4 (lower (select $I64 (maybe_uextend (icmp $I8 cc a @ (value_type (fits_in_64 cty)) b)) y x))
+      (if-let true (pliron_intcc_cf cc))
+      (if-let true (pliron_succ x y))
+      (iadd_uext_ucmp cty cc a b x y))
+
 ;; SSE.
 
 (rule (lower (iadd (multi_lane 8 16) x y))

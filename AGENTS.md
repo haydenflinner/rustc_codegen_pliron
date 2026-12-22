@@ -1250,7 +1250,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   byte-identical; `TWOADDR_F` fft_f64 -1.42%, hashbrown_100k -0.63%,
   none worse; `SUAMODE_LEA` bigint -3.53%, hashbrown -0.77%, serde_json
   -0.28%, but regex_search +0.54% (PikeVM `search_imp`): not for
-  default. The two defaults together: bigint -7.32%, fft -1.42%,
+  default. `PLIRON_X64_SELCARRY=1` (opt-in, vendored x64 lowering):
+  `select (icmp uCC a, b), x, x + 1` (or `b + k`, `b + k + 1`) is `cmp;
+  adc`/`sbb` on `x`, LLVM's form of `BinaryHeap`'s sift-down
+  (`docs/history/2026-12-22-x64-appbench-ext-attrib.md`, test
+  `pliron-clif-opt/tests/x64_selcarry.rs`). The two defaults together:
+  bigint -7.32%, fft -1.42%,
   hashbrown -0.26%, nothing worse. Tests `pliron-clif-opt/tests/ivptr.rs`
   (`x64_index_mode_*`).
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since

@@ -1263,6 +1263,60 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     /// from a zero-extended value to its memory width without knowing the
     /// other operand's upper bits (the constant forms separately range-check
     /// their immediate).
+    /// pliron: `ult`/`ugt`/`ule`/`uge`, the codes whose result `cmp` leaves
+    /// in CF (`iadd_uext_ucmp`'s `adc`/`sbb` rules).
+    fn pliron_intcc_cf(&mut self, cc: &IntCC) -> bool {
+        matches!(
+            cc,
+            IntCC::UnsignedLessThan
+                | IntCC::UnsignedGreaterThan
+                | IntCC::UnsignedLessThanOrEqual
+                | IntCC::UnsignedGreaterThanOrEqual
+        )
+    }
+
+    /// pliron (`PLIRON_X64_SELCARRY=1`, opt-in): is `y` exactly `x + 1`?
+    /// `y = iadd x, 1`, or `x = iadd b, k` and `y = iadd b, k + 1` with
+    /// constant `k` (the two children `2i + 1`, `2i + 2` of a heap index).
+    fn pliron_succ(&mut self, x: Value, y: Value) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            matches!(std::env::var("PLIRON_X64_SELCARRY").as_deref(), Ok("1"))
+        });
+        if !*ON {
+            return false;
+        }
+        let dfg = self.lower_ctx.dfg();
+        let konst = |v: Value| -> Option<i64> {
+            let v = dfg.resolve_aliases(v);
+            let i = dfg.value_def(v).inst()?;
+            match dfg.insts[i] {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        // `v` as `base + k` (`k = 0` when `v` is not an add of a constant).
+        let split = |v: Value| -> (Value, i64) {
+            let v = dfg.resolve_aliases(v);
+            if let Some(i) = dfg.value_def(v).inst()
+                && let InstructionData::Binary { opcode: Opcode::Iadd, args } = dfg.insts[i]
+            {
+                if let Some(k) = konst(args[1]) {
+                    return (dfg.resolve_aliases(args[0]), k);
+                }
+                if let Some(k) = konst(args[0]) {
+                    return (dfg.resolve_aliases(args[1]), k);
+                }
+            }
+            (v, 0)
+        };
+        let (bx, kx) = split(x);
+        let (by, ky) = split(y);
+        if by == dfg.resolve_aliases(x) && ky == 1 {
+            return true;
+        }
+        bx == by && kx.checked_add(1) == Some(ky)
+    }
+
     fn pliron_intcc_eq_ne(&mut self, cc: &IntCC) -> bool {
         matches!(cc, IntCC::Equal | IntCC::NotEqual)
     }
