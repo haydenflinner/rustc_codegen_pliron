@@ -2120,6 +2120,15 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // kernel inside its range. `PLIRON_PUNROLL_COUNTED_WASM=0` off.
     ("PLIRON_PUNROLL_COUNTED_WASM", "4"),
     ("PLIRON_PUNROLL_COUNTED_WASM_FNMAX", "800"),
+    // 2026-12-22: on wasm, `punroll` leaves functions of more than 800
+    // instructions alone (`PLIRON_PUNROLL_FNMAX` read as the wasm value):
+    // dragon's `format_shortest`/`format_exact` copies were 1.5 KB of the
+    // wasm bench module that no timed kernel runs. Bench 104,543 ->
+    // 103,048 B, timed kernels unchanged (geomean 0.895 -> 0.896); real.sh
+    // every workload kept. Native target-wide `FNMAX=800` cost
+    // rust-compression +0.567% exact instructions, hence wasm only.
+    // `PLIRON_PUNROLL_FNMAX_WASM=0` off.
+    ("PLIRON_PUNROLL_FNMAX_WASM", "800"),
     // 2026-12-20: cap successful unroll/jam/peel transforms per function at 2
     // (down from 8). Evaluated across all suites (docs/history/2026-12-20-jt-
     // punroll-dwl-deadparams.md): ctime-v3 -4,686 B (SIZ 1.1879 -> 1.1829, 0
