@@ -612,6 +612,12 @@ fn cmp_edge_dominates(
     false
 }
 
+fn ub_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LOOPVERSION_UB", "1"));
+    *ON
+}
+
 /// Exact integer upper bound of a machine value as a linear form
 /// `k + sum(coef * leaf)` over machine leaf values, coefficients positive.
 /// Soundness of each step relies only on wrapping arithmetic being unable
@@ -774,6 +780,46 @@ fn exact_ub(func: &Function, pf: &crate::proots::Facts, v: Value, depth: u32) ->
             InstructionData::Binary { opcode: Opcode::Umin, args } => {
                 let cands: Vec<Option<Lin>> = args.iter().map(|&w| exact_ub(func, pf, w, depth + 1)).collect();
                 pick(cands, &leaf)
+            }
+            // `PLIRON_LOOPVERSION_UB`: `a & b` is at most each operand as
+            // an unsigned machine integer. The egraph writes a slice length
+            // recovered from its end pointer, `((p + n*8) - p) >> 3`, as
+            // `n & (2^61 - 1)` (bit-exact); where an egraph ran ahead of this
+            // pass (num-bigint-dig's `montgomery` under `PLIRON_EGSAFE_I128`)
+            // the zip bound no longer collapsed to `n` and the loop stayed
+            // unversioned.
+            // `select (x <u y), x, y` (or `<=u`) is `min(x, y)`, at most each
+            // input: the select form of the control-flow min above, which
+            // `ifconv2` makes of that diamond.
+            InstructionData::Ternary { opcode: Opcode::Select, args } if ub_on() => {
+                let (c, a, b) = (
+                    func.dfg.resolve_aliases(args[0]),
+                    func.dfg.resolve_aliases(args[1]),
+                    func.dfg.resolve_aliases(args[2]),
+                );
+                let is_min = func.dfg.value_def(c).inst().is_some_and(|ci| {
+                    matches!(func.dfg.insts[ci], InstructionData::IntCompare {
+                        cond: IntCC::UnsignedLessThan | IntCC::UnsignedLessThanOrEqual, args: cargs, ..
+                    } if func.dfg.resolve_aliases(cargs[0]) == a && func.dfg.resolve_aliases(cargs[1]) == b)
+                });
+                if !is_min {
+                    return leaf();
+                }
+                let cands = vec![exact_ub(func, pf, a, depth + 1), exact_ub(func, pf, b, depth + 1)];
+                pick(cands, &leaf)
+            }
+            // With a constant mask the other operand's bound is the one the
+            // diagonal proof can use (the mask's is a bare constant).
+            InstructionData::Binary { opcode: Opcode::Band, args } if ub_on() => {
+                match (iconst(func, args[0]), iconst(func, args[1])) {
+                    (None, Some(_)) => exact_ub(func, pf, args[0], depth + 1),
+                    (Some(_), None) => exact_ub(func, pf, args[1], depth + 1),
+                    _ => {
+                        let cands: Vec<Option<Lin>> =
+                            args.iter().map(|&w| exact_ub(func, pf, w, depth + 1)).collect();
+                        pick(cands, &leaf)
+                    }
+                }
             }
             _ => leaf(),
         },

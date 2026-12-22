@@ -1444,6 +1444,20 @@ time, memory, code size, stack frames) in ~20 min and writes
   egsafe_i128_narrows_a_single_use_truncated_product,
   lftr_keep_leaves_the_loop_test_on_the_stepped_register}`; §9 of the same
   history file.
+- `PLIRON_MULHI_ONEUSE=1` (vendored egraph), `PLIRON_LOOPVERSION_UB=1`,
+  `PLIRON_RETEST_SEL=1` (opt-in, 2026-12-22) — the three places where an
+  egraph ahead of a pass (`EGSAFE_I128`) left a form the pass did not read.
+  `MULHI_ONEUSE`: the open-coded `umulhi`/`smulhi` rules take only a wide
+  `imul` nothing else reads (a shared `u64 x u64 -> u128` product kept
+  both multiplies: wasm `__multi3` 6 -> 8 `i64.mul`). `LOOPVERSION_UB`:
+  `loopversion`'s trip bound reads `select (a <u b), a, b` (a min) and
+  `band x, K` (`((p + n*8) - p) >> 3` after the egraph), so
+  num-bigint-dig's `montgomery` limb loop is versioned again on aarch64.
+  `RETEST_SEL`: `retest` folds a `select` whose compare the dominating
+  `eq`/`ult` chain decides, and the cascade folds to one `select` again
+  (petgraph's `BinaryHeap` sift-down). Tests `egraph_rules::mulhi_oneuse_keeps_a_shared_wide_product`,
+  `loopversion::diagonal_egraph_form_*`, `tests/retest_sel.rs`;
+  `docs/history/2026-12-22-x64-appbench-ext-attrib.md` §12.
 - `PLIRON_DDUP_ALLLATCH=1` (opt-in, 2026-12-22, measured mixed) —
   `mergechain`'s `dispatch_dup` copies a loop header into its latches only
   when every back edge gets a copy. A copy into the latches that end in a

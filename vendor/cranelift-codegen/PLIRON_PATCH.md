@@ -5399,3 +5399,19 @@ hashbrown_100k +0.042% (accepted), `.text` -10.3 KB. Four genus crates -5,208 B
 -0.138%, blake3 -0.071%, compression +0.010%. Test
 `pliron-clif-opt/tests/aarch64_argremat.rs`;
 `docs/history/2026-12-22-siz-ra-moves.md`.
+
+The open-coded `mulhi` rules take a single-use wide product only
+(2026-12-22; knob `PLIRON_MULHI_ONEUSE=1`, opt-in; `opts/arithmetic.isle`,
+`pliron_mulhi_ok` in `opts.rs`):
+- Upstream rewrites `ushr (imul (uextend x) (uextend y)), half` to
+  `uextend (umulhi x y)` (and the `sshr`/`smulhi` form) whatever else reads
+  the wide `imul`. When the same product's low half is read too (an
+  `ireduce` or `ishl` of it: a `u64 x u64 -> u128` split), extraction
+  keeps both the wide multiply and the new `umulhi`: two multiplies where
+  there was one. Under `PLIRON_EGSAFE_I128` this cost wasm32's
+  `__multi3` two `i64.mul` (6 -> 8) and aarch64's num-bigint-dig
+  `montgomery` an `umulh` next to its `mul`/`umulh` pair.
+- The rule now fires only when the `imul` eclass has one use
+  (`pliron_eclass_single_use`, as `pliron_reduce_push_ok`).
+- Test `pliron-clif-opt/tests/egraph_rules.rs`
+  `mulhi_oneuse_keeps_a_shared_wide_product` (fails with the knob at 0).

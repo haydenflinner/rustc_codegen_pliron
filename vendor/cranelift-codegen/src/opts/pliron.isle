@@ -396,6 +396,11 @@
 (decl pure pliron_cmp_cancel_ok (Value Value) bool)
 (extern constructor pliron_cmp_cancel_ok pliron_cmp_cancel_ok)
 
+;; PLIRON: the open-coded `mulhi` rules (arithmetic.isle) take the wide product
+;; only when nothing else uses it.
+(decl pure pliron_mulhi_ok (Value) bool)
+(extern constructor pliron_mulhi_ok pliron_mulhi_ok)
+
 ;; PLIRON: `ireduce` pushed through an op of a source wider than 64 bits only
 ;; when that source has no other use (extends.isle).
 (decl pure pliron_reduce_push_ok (Value) bool)

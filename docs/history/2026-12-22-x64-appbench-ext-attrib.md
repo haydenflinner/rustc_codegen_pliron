@@ -1049,3 +1049,140 @@ It now makes them canonical lane by lane (`diffcheck::canonical_nan_lanes`;
 test `arithmetic_nan_lanes_in_memory_are_not_pinned`, which fails without
 the change). The ext corpus now replays with 0 mismatches (3,831 ok,
 447 inconclusive).
+
+## 12. Finishing `EGSAFE_I128`: three readers of the egraph's forms
+
+### 12.1 What was left, and why
+
+§11 left `EGSAFE_I128` with one x86-64 blocker (bigint +0.61%) and no
+aarch64 or wasm held-out numbers. With those numbers, every regression
+had the same cause. A function with a live `i128` gets an egraph for the
+first time. The egraph's canonical form is fine locally, but a later pass
+matches only the form the egraph replaced, or extraction keeps two
+copies of a value that has another use. None of the regressions is a bad
+local decision that only a cost weight could tune. Each is a reader that
+did not know the form. Four fixes:
+
+1. **x86-64 bigint +0.61% (`num_bigint::monty::montgomery`).** This is
+   §9.2 item 3 again, not `mul_pow10`. The early egraph writes the entry
+   guard `0 <u n` as `n != 0`, so `postinc_ne` cannot prove `p <= n`.
+   `PLIRON_POSTINC_NEZ` (§9, opt-in until now) is the fix. Exact
+   instructions: 509.87M base, 513.56M `EGSAFE_I128`, 493.91M with
+   `POSTINC_NEZ` (-3.13%). `montgomery` alone: +4.5M, then -15.2M.
+   Without `EGSAFE_I128`, `POSTINC_NEZ` changes no x86-64 app byte (ext
+   +48 B, no count moves).
+2. **aarch64 blind-sig +15.8% (num-bigint-dig `montgomery`).**
+   `loopversion` versions the limb loop on a `SmallVec` spill test. It
+   needs the loop's trip bound, which `exact_ub` reads from the zip
+   minimum. After the egraph, the minimum is `select (a <u b), a, b`
+   (`ifconv2`'s form of the min diamond), and the length recovered from
+   the end pointer, `((p + n*8) - p) >> 3`, is `n & (2^61 - 1)`. Neither
+   form was read, so the loop was not versioned. `PLIRON_LOOPVERSION_UB`
+   reads both: the min is the smaller of the two bounds, and a `band`
+   with a constant is bounded by its other operand. On the Linux-musl
+   corpus copy of `montgomery`: base 649 weighted, `EGSAFE_I128` 435, with
+   `LOOPVERSION_UB` 580 and the loop versioned ("3 tests, cap+40, 131
+   body insts", d2 back from 23 to 50). Tests
+   `loopversion::diagonal_egraph_form_bound_versions` (fails at `=0`) and
+   `diagonal_egraph_form_max_rejects` (a max is not a bound).
+3. **The open-coded `mulhi` rules duplicate a shared product.** Upstream
+   rewrites `ushr (imul (uextend x) (uextend y)), 64` as `uextend (umulhi
+   x y)` even when the same `imul`'s low half is also read. Extraction
+   then keeps both multiplies: wasm32's `__multi3` went from 6 to 8
+   `i64.mul`, and aarch64's `montgomery` got an extra `umulh`.
+   `PLIRON_MULHI_ONEUSE` (vendored) fires the rule only on a single-use
+   product. Test `egraph_rules::mulhi_oneuse_keeps_a_shared_wide_product`
+   (fails at `=0`).
+4. **x86-64 petgraph +0.31%.** In `dijkstra::with_dynamic_goal`
+   (callgrind +226k), `BinaryHeap`'s sift-down is an `Ord::cmp` cascade:
+   `eq`, `ult`, then the `ugt` arm. Without the egraph that arm is a
+   `brif`. `retest`'s trichotomy decides it, and `fold_trichotomy_pairs`
+   turns the two remaining compares into one `select (ult)` (`cmp; sbb`
+   with `SELCARRY`). With the egraph, the arm is already `select (ugt),
+   x, y`, and `retest` read only branches. `PLIRON_RETEST_SEL` folds a
+   `select` whose compare the dominating chain decides (the same
+   `decided_on_entry` the branch fold uses, now one function). It also
+   drops the compare when nothing else reads it, so the block becomes a
+   trampoline and the pair fold takes it. Test `tests/retest_sel.rs`
+   (the cascade collapses to one `select`; fails at `=0`). Even after the
+   select fold, the dead `ugt` compare kept the block from being a
+   trampoline, until its removal was added.
+
+`mul_pow10` (§11) is a separate case. It changes static weight only
+(aarch64 std +885 weighted) and appears in no executed count below.
+
+### 12.2 Measured, `EGSAFE_I128` + the four fixes (`allr`)
+
+x86-64, 13 workloads, exact instructions, checksums equal, against the
+default at 5fd491ce (`/root/wk5-sweep3`):
+
+| | `all` (without `RETEST_SEL`) | `allr` | `RETEST_SEL` alone |
+|---|---|---|---|
+| bigint_modpow | -3.13% | -3.13% | 0 |
+| petgraph_alloc | +0.31% | **-2.24%** | 0 |
+| lz4_roundtrip | -0.25% | -0.25% | 0 |
+| regex_search | -0.15% | -0.15% | 0 |
+| hashbrown_100k | +0.81% (-1.98% in an earlier sweep) | -0.49% | +0.17% |
+| other 8 | 0 | 0 | 0 |
+| `.text` app / ext | -8,512 / -6,000 B | -8,672 / -6,016 B | -128 / 0 B |
+
+hashbrown_100k uses foldhash's `RandomState`, and its count moves run to
+run by about 1%: two sweeps of the same `all` binary read -1.98% and
++0.81%. It is not a signal either way.
+
+aarch64 held-out, callgrind exact non-nop, 2 placement copies:
+
+| program | `allr` | verdict |
+|---|---|---|
+| blind-sig | **-0.92%** (`montgomery` -393k; `mac::long` +65k, allocator +30k) | REAL win |
+| rust-compression | +0.016% (+6.4k) | accepted (below) |
+| rust-html-rewriter | +0.004% (+3.5k) | noise-level |
+| rust-protobuf | +0.002% | noise-level |
+| rust-json | +0.001% | noise-level |
+| blake3, pulldown-cmark, regex | 0 | |
+
+`RETEST_SEL` alone on aarch64: blind-sig copy 0 +0.131% but median
++0.007%, all in `alloc_slot`/`malloc`/`free` (placement); the rest 0.
+
+The compression +6.4k is `BrotliCompareAndPushToQueue<HistogramLiteral>`.
+The egraph now sees it (it inlines a `u128` hash) and its extraction
+spills one more value. It is the same with `EGSAFE_I128` alone, and none
+of the four fixes touches it. It is **accepted** against blind-sig -0.92%
+and bigint -3.13%: 0.016% on one program, with a cause in the register
+allocator rather than in a missing reader.
+
+aarch64 static (`clif-check codegen`, local corpora, weighted, `all`):
+std +0.25% (all of it `Big64x20::mul_digits` +22.6k, §11.2, plus
+`mul_pow10` +885; better: `gimli` -10k, `f64::from_str` -1.4k); clcg
+**-7.66%** (moves -22.3%, stack -3.7%). `report --check` under
+`PLIRON_VERIFY=full`, all five knobs: std 3,660 ok / 469 inconclusive,
+clcg 33,630 / 3,381, both identical to base; no mismatch, no panic.
+
+wasm32: bench module 101,422 -> 101,294 B, real.sh 163,459 -> 163,598 B
+(+139: `f64::from_str` +92 ops, grisu `format_shortest_opt` +9). Exact
+executed ops (`wasm-interp --trace`, `all`): k_strwork -0.055% (it was
++0.054% with `EGSAFE_I128` alone, the `__multi3` multiply), k_sieve
+-0.002%, real.sh records +0.010% (+406 ops), the other kernels and
+programs identical. All results equal.
+
+### 12.3 `DDUP_ALLLATCH`: dropped for this round
+
+`PLIRON_DDUP_ALLLATCH` (§11.2) stays opt-in and is not pursued further.
+It removes `mul_digits`' second header, but most of that is the static
+depth model reading a two-header loop as a nest. In execution, the cost is
+one extra end test per digit, in a function no held-out program runs hot.
+The x86-64 cost is real: regex +1.27%, tiny_skia +0.38%, serde_json
++0.34%, lz4 +0.34%. Copying a header into only some latches is a shape
+problem in `dispatch_dup`. The fix belongs there (do not copy a loop
+header into a latch at all, or rotate first), not in an all-or-nothing
+knob.
+
+### 12.4 Left for the backlog
+
+- The `div_rem_core` and high-word-copy leftovers from the bignum
+  attribution. Neither is a reader of an egraph form, and neither is
+  cheap, so they are not part of this flip. Related: num-bigint-dig
+  `mac::long` +65k on blind-sig under `allr` (inside the -0.92%).
+- dragon `mul_pow10` static weight (730 -> 1,615, §11). It does not show
+  in any executed count.
+- `BrotliCompareAndPushToQueue` +6.4k (above).

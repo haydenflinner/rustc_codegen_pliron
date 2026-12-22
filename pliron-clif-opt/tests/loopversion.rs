@@ -368,3 +368,55 @@ fn diagonal_unchained_min_input_rejects() {
     let (k, f) = run_src(&src);
     assert_eq!(k, 0, "{}", f.display());
 }
+
+// `PLIRON_LOOPVERSION_UB`: the zip minimum in the form an egraph leaves it.
+// The length recovered from the end pointer, `((sb + d*8) - sb) >> 3`, is
+// `d & (2^61 - 1)` there, and `ifconv2` turns the min diamond into
+// `select (a <u b), a, b`. num-bigint-dig's `montgomery` under
+// `PLIRON_EGSAFE_I128=1` (an egraph ahead of this pass) kept both forms and
+// the loop stayed unversioned: blind-sig +15.8% on aarch64.
+fn diag_egraph_form(select_min: bool) -> String {
+    let join = if select_min {
+        "    v58 = select v57, v56, v1\n    jump block8\n"
+    } else {
+        // `select (a <u b), b, a` is the maximum: no bound on either input.
+        "    v58 = select v57, v1, v56\n    jump block8\n"
+    };
+    DIAG.replace(
+        "    v52 = imul v51, v50
+    v53 = iadd v40, v52
+    v54 = isub v53, v40
+    v55 = iconst.i64 3
+    v56 = ushr v54, v55
+    v57 = icmp ult v56, v1
+    brif v57, block8(v56), block8(v1)
+",
+        &format!(
+            "    v55 = iconst.i64 0x1fff_ffff_ffff_ffff
+    v56 = band v51, v55
+    v57 = icmp ult v56, v1
+{join}"
+        ),
+    )
+    // The select is the inner loop's bound itself, as in `montgomery`.
+    .replace("block8(v60: i64):", "block8:")
+    .replace("    v63 = icmp ult v62, v60\n", "    v63 = icmp ult v62, v58\n")
+}
+
+#[test]
+fn diagonal_egraph_form_bound_versions() {
+    unsafe { std::env::set_var("PLIRON_LOOPVERSION_UB", "1") };
+    let src = diag_egraph_form(true);
+    assert_ne!(src, DIAG);
+    let (k, f) = run_src(&src);
+    assert_eq!(k, 1, "{}", f.display());
+    cranelift_codegen::verify_function(&f, &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()))
+        .unwrap_or_else(|e| panic!("{e}\n{}", f.display()));
+}
+
+#[test]
+fn diagonal_egraph_form_max_rejects() {
+    unsafe { std::env::set_var("PLIRON_LOOPVERSION_UB", "1") };
+    let (k, f) = run_src(&diag_egraph_form(false));
+    assert_eq!(k, 0, "{}", f.display());
+}

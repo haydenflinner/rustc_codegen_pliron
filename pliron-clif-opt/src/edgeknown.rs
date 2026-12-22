@@ -319,78 +319,134 @@ pub fn retests(func: &mut Function) -> usize {
     retests_inner(func, pliron_cfg::env_is("PLIRON_RETEST_TRICHOTOMY", "1"))
 }
 
+/// What the single-predecessor chain above `b` (at most eight edges) says
+/// of the compare `c`: the same value tested, an `eq`/`ne` of the same
+/// operands, the same relational compare, or (`trich`) the trichotomy of
+/// the operands narrowed edge by edge.
+fn decided_on_entry(func: &Function, cfg: &ControlFlowGraph, b: Block, c: Value, trich: bool) -> Option<bool> {
+    let ck = eq_key(func, c);
+    let rk = rel_key(func, c);
+    let tk = if trich { cmp_key(func, c) } else { None };
+    let mut avail: u8 = 0b111;
+    let mut avail_sgn: Option<bool> = tk.and_then(|(_, _, s, _)| s);
+    let mut cur = b;
+    for _ in 0..8 {
+        let mut ps = cfg.pred_iter(cur);
+        let (Some(p), None) = (ps.next(), ps.next()) else { break };
+        if p.block == cur {
+            break;
+        }
+        if let InstructionData::Brif { arg: pa, blocks: [pt, pf], .. } = func.dfg.insts[p.inst] {
+            let (tb, fb) = (pt.block(&func.dfg.value_lists), pf.block(&func.dfg.value_lists));
+            if tb != fb {
+                let taken = tb == cur;
+                let pc = func.dfg.resolve_aliases(pa);
+                if pc == c {
+                    return Some(taken);
+                }
+                if let (Some((x, y, ne)), Some((px, py, pne))) = (ck, eq_key(func, pc))
+                    && (x, y) == (px, py)
+                {
+                    // The operands differ on this edge iff `pne == taken`.
+                    return Some((pne == taken) == ne);
+                }
+                if let (Some(rc), Some(prc)) = (rk, rel_key(func, pc))
+                    && rc == prc
+                {
+                    return Some(taken);
+                }
+                if let (Some((tx, ty, _, tmask)), Some((px, py, psgn, pmask))) =
+                    (tk, if trich { cmp_key(func, pc) } else { None })
+                    && (tx, ty) == (px, py)
+                    && (avail_sgn.is_none() || psgn.is_none() || avail_sgn == psgn)
+                {
+                    if avail_sgn.is_none() {
+                        avail_sgn = psgn;
+                    }
+                    let em = if taken { pmask } else { !pmask & 0b111 };
+                    avail &= em;
+                    if avail == 0 {
+                        return None;
+                    }
+                    if (avail & tmask) == avail {
+                        return Some(true);
+                    }
+                    if (avail & tmask) == 0 {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        cur = p.block;
+    }
+    None
+}
+
+/// `PLIRON_RETEST_SEL`: a `select` whose condition the chain above its block
+/// decides becomes the chosen arm. An early if-conversion leaves the third
+/// compare of an `Ord::cmp` cascade as `select (a >u b), x, y` where the
+/// branch form was `brif`: petgraph's `BinaryHeap` sift-down under
+/// `PLIRON_EGSAFE_I128` (foldhash's `u128` in the same function gave it the
+/// egraph) kept `eq`, `ult` and the select, and the trichotomy pair fold
+/// below never saw the decided third compare.
+fn retest_selects(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    blocks: &[Block],
+    trich: bool,
+    folded_cmps: &mut Vec<(Inst, Value)>,
+) -> usize {
+    let mut n = 0;
+    for &b in blocks {
+        let mut i = func.layout.first_inst(b);
+        while let Some(inst) = i {
+            i = func.layout.next_inst(inst);
+            let InstructionData::Ternary { opcode: Opcode::Select, args } = func.dfg.insts[inst] else {
+                continue;
+            };
+            let c = func.dfg.resolve_aliases(args[0]);
+            if func.dfg.value_def(c).inst().is_none_or(|ci| {
+                !matches!(func.dfg.insts[ci], InstructionData::IntCompare { .. })
+            }) {
+                continue;
+            }
+            let Some(k) = decided_on_entry(func, cfg, b, c, trich) else { continue };
+            if !pliron_cfg::bisect("edgeknown") {
+                continue;
+            }
+            let pick = func.dfg.resolve_aliases(if k { args[1] } else { args[2] });
+            let r = func.dfg.first_result(inst);
+            func.layout.remove_inst(inst);
+            func.dfg.clear_results(inst);
+            func.dfg.change_to_alias(r, pick);
+            // The compare goes too when nothing else reads it (the sweep
+            // below), so the block can become a trampoline for the pair fold.
+            if let Some(ci) = func.dfg.value_def(c).inst()
+                && func.layout.inst_block(ci) == Some(b)
+            {
+                folded_cmps.push((ci, c));
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
 fn retests_inner(func: &mut Function, trich: bool) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let blocks: Vec<Block> = func.layout.blocks().collect();
     let mut n = 0;
     let mut folded_cmps: Vec<(Inst, Value)> = Vec::new();
+    if pliron_cfg::env_is("PLIRON_RETEST_SEL", "1") {
+        n += retest_selects(func, &cfg, &blocks, trich, &mut folded_cmps);
+    }
     for b in blocks {
         let Some(t) = func.layout.last_inst(b) else { continue };
         let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[t] else {
             continue;
         };
         let c = func.dfg.resolve_aliases(arg);
-        let ck = eq_key(func, c);
-        let rk = rel_key(func, c);
-        let tk = if trich { cmp_key(func, c) } else { None };
-        let mut avail: u8 = 0b111;
-        let mut avail_sgn: Option<bool> = tk.and_then(|(_, _, s, _)| s);
-        let mut cur = b;
-        let mut known: Option<bool> = None;
-        for _ in 0..8 {
-            let mut ps = cfg.pred_iter(cur);
-            let (Some(p), None) = (ps.next(), ps.next()) else { break };
-            if p.block == cur {
-                break;
-            }
-            if let InstructionData::Brif { arg: pa, blocks: [pt, pf], .. } = func.dfg.insts[p.inst] {
-                let (tb, fb) = (pt.block(&func.dfg.value_lists), pf.block(&func.dfg.value_lists));
-                if tb != fb {
-                    let taken = tb == cur;
-                    let pc = func.dfg.resolve_aliases(pa);
-                    if pc == c {
-                        known = Some(taken);
-                        break;
-                    }
-                    if let (Some((x, y, ne)), Some((px, py, pne))) = (ck, eq_key(func, pc))
-                        && (x, y) == (px, py)
-                    {
-                        // The operands differ on this edge iff `pne == taken`.
-                        known = Some((pne == taken) == ne);
-                        break;
-                    }
-                    if let (Some(rc), Some(prc)) = (rk, rel_key(func, pc))
-                        && rc == prc
-                    {
-                        known = Some(taken);
-                        break;
-                    }
-                    if let (Some((tx, ty, _, tmask)), Some((px, py, psgn, pmask))) =
-                        (tk, if trich { cmp_key(func, pc) } else { None })
-                        && (tx, ty) == (px, py)
-                        && (avail_sgn.is_none() || psgn.is_none() || avail_sgn == psgn)
-                    {
-                        if avail_sgn.is_none() {
-                            avail_sgn = psgn;
-                        }
-                        let em = if taken { pmask } else { !pmask & 0b111 };
-                        avail &= em;
-                        if avail == 0 {
-                            break;
-                        }
-                        if (avail & tmask) == avail {
-                            known = Some(true);
-                            break;
-                        }
-                        if (avail & tmask) == 0 {
-                            known = Some(false);
-                            break;
-                        }
-                    }
-                }
-            }
-            cur = p.block;
-        }
+        let known = decided_on_entry(func, &cfg, b, c, trich);
         let Some(k) = known else { continue };
         if !pliron_cfg::bisect("edgeknown") {
             continue;
@@ -424,6 +480,9 @@ fn retests_inner(func: &mut Function, trich: bool) -> usize {
                 }
             }
             used.clear();
+            // A compare both a select and the block's `brif` read is listed twice.
+            folded_cmps.sort_unstable();
+            folded_cmps.dedup();
             for (ci, v) in folded_cmps {
                 if !live.contains(&v) {
                     func.layout.remove_inst(ci);

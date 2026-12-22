@@ -236,3 +236,35 @@ block0(v117: i8, v120: i8):
     println!("{t}");
     assert!(!t.contains("ishl") && !t.contains("ireduce.i8 v130"), "{t}");
 }
+
+/// `PLIRON_MULHI_ONEUSE`: upstream's open-coded `mulhi` rule takes
+/// `(uext a * uext b) >> 32` only when nothing else reads the wide product.
+/// compiler_builtins' `__multi3` reads both halves of its 32x32 partial
+/// products; `umulhi` there was a second multiply next to the first (wasm
+/// `__multi3` 6 -> 8 `i64.mul` under `PLIRON_EGSAFE_I128=1`).
+#[test]
+fn mulhi_oneuse_keeps_a_shared_wide_product() {
+    unsafe { std::env::set_var("PLIRON_MULHI_ONEUSE", "1") };
+    let shared = opt("function %f(i32, i32) -> i64, i64 {
+block0(v0: i32, v1: i32):
+    v2 = uextend.i64 v0
+    v3 = uextend.i64 v1
+    v4 = imul v2, v3
+    v5 = iconst.i64 32
+    v6 = ushr v4, v5
+    v7 = ishl v4, v5
+    return v6, v7
+}");
+    assert!(!shared.contains("umulhi"), "the shared product stays one multiply:\n{shared}");
+    assert_eq!(shared.lines().filter(|l| l.contains("= imul")).count(), 1, "{shared}");
+    let alone = opt("function %f(i32, i32) -> i64 {
+block0(v0: i32, v1: i32):
+    v2 = uextend.i64 v0
+    v3 = uextend.i64 v1
+    v4 = imul v2, v3
+    v5 = iconst.i64 32
+    v6 = ushr v4, v5
+    return v6
+}");
+    assert!(alone.contains("umulhi"), "a product read only for its high half is still a mulhi:\n{alone}");
+}
