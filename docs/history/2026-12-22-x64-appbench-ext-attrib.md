@@ -195,10 +195,15 @@ changes of at least 0.05%.
 
 How to read it:
 
-- **One free win: `MINTRIP`.** It was measured on aarch64 (blind-sig's
-  `SmallVec` fills) and costs instructions on x86-64 wherever it fires.
-  It is off on x86-64 since this note (`pipeline::mintrip_target`,
-  `PLIRON_MINTRIP_X64=1` turns it back on), as `VEC_LOADFWD` was.
+- **`MINTRIP=0` looked free and is not.** It was measured on aarch64
+  (blind-sig's `SmallVec` fills), and on the 13 x86-64 workloads it only
+  costs instructions. It was switched off on x86-64 in `b3a055f9` and
+  reverted the same day: the x86-64 gate's `loopvec` stanza fails
+  without it. That stanza's bounds-checked matmul inner loop is
+  vectorized only through mintrip's counted pre-loop (8 packed f64 ops
+  with mintrip, none without), and no appbench workload has such a loop.
+  What mintrip costs tiny_skia and lz4 is open: a fix gates the pre-loop
+  on whether loopidiom/loopvec then take it, not on the target.
 - **`LOOPROT` is subsumed for bigint.** Its -6.44% on bigint is the
   three-IV loop of §3.1. `clif-check codegen` on `montgomery`, weighted
   by loop depth: 3,826 at the default, 3,632 with `LOOPROT=0`, 3,292 with
@@ -397,10 +402,9 @@ Neither was looked at.
    `3bcbd31b` default on: petgraph -0.74%, hashbrown -0.57%, regex
    -0.16%, nothing worse. The x64 parity tests (`carbon_x64_parity`, 48)
    pass with it on.
-4. `mintrip` is not run on x86-64 (`PLIRON_MINTRIP_X64=1` turns it on;
-   §2.3): tiny_skia -1.27%, lz4 -0.28%, no app worse. It is the sweep's
-   `MINTRIP=0` row, a step switched off, so the gate was not re-run for
-   it (memory rule: a measured win, skip noted).
+4. `b3a055f9` switched mintrip off on x86-64 without a gate run, and
+   the retroactive x86-64 `gate.py --full` failed on it (`loopvec`,
+   `poison:loopvec`; §2.3). It is reverted. §6 has the retroactive gate.
 
 ## 5. Open items found on the way
 
@@ -434,3 +438,35 @@ Neither was looked at.
      aarch64-only).
   3. The scaling loop's ×4 unroll.
   4. `from_elem` constant-element inlining.
+
+## 6. Retroactive gate for the x86-64 flips
+
+The four x86-64 default changes (`IVPTR_X64IDX`, `X64_TWOADDR_F`,
+`X64_SELCARRY`, mintrip off) were pushed without a gate run. That is
+against the rule that a default flip needs a green gate before it is
+pushed, scoped or not. Both checks ran afterwards.
+
+- **x86-64, big-vps, `harness/gate.py --full` at `41ca081e`:** 162 jobs
+  in 924 s. 160 passed. `loopvec` and `poison:loopvec` failed with
+  `loopvec: no packed f64 emitted`.
+  - The cause was mintrip-off. Built with `PLIRON_MINTRIP_X64=1`, the
+    stanza object has 8 `mulpd`/`addpd`, against 0 at the default.
+  - `PLIRON_X64_TWOADDR_F=0`, `PLIRON_IVPTR_X64IDX=0` and
+    `PLIRON_X64_SELCARRY=0` each leave it at 0. The other three flips
+    are not involved.
+  - The mintrip flip is reverted. With the revert, `--only
+    loopvec,poison:loopvec,unit` passes (5 jobs, `unit` includes
+    `x64_selcarry` and `ivptr` on x86-64).
+- **macOS (aarch64): the flips change no aarch64 output.**
+  - Shared code changed: the `pliron-clif-opt` steps check
+    `Target::is_x64`, and vendored `machinst/lower.rs` gained
+    use-count queries that only the x64 ISLE calls.
+  - Evidence: `bench/appbench-ext` built `--release` for
+    aarch64-apple-darwin, once with the debug backend at `f90497ed^`
+    (before the first flip commit) and once at `41ca081e`.
+  - Both builds went through one dylib path, because cargo hashes
+    `RUSTFLAGS` into crate metadata and so into symbol names.
+  - `PLIRON_STEPCACHE=0 PLIRON_MEMCACHE=0`.
+  - All 19 rlibs (rustfft, num-bigint, petgraph, lz4_flex, hashbrown,
+    ...) and the `appbench-ext` binary are byte-identical. The macOS
+    gate was therefore not re-run.
