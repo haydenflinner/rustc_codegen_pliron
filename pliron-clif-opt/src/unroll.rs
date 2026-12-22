@@ -450,7 +450,7 @@ fn trip(
             for v in func.dfg.inst_values(i) {
                 let v = func.dfg.resolve_aliases(v);
                 if !env.contains_key(&v)
-                    && let Some(c) = cval_p(func, body, v, 6, &mut preds)
+                    && let Some(c) = cval_p(func, body, v, cval_depth(), &mut preds)
                 {
                     env.insert(v, c);
                 }
@@ -458,7 +458,7 @@ fn trip(
         }
     }
     for &a in &entry {
-        if let Some(c) = cval_p(func, body, a, 6, &mut preds) {
+        if let Some(c) = cval_p(func, body, a, cval_depth(), &mut preds) {
             env.insert(a, c);
         }
     }
@@ -1122,10 +1122,37 @@ fn preds_of<'a>(func: &Function, preds: &'a mut Preds) -> &'a FxHashMap<Block, V
 /// visiting the edges through the index finds the same answer as the
 /// whole-layout scan it replaces.
 fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds: &mut Preds) -> Option<u64> {
+    CVAL_WORK.with(|c| c.set(CVAL_BUDGET));
+    cv(func, body, v, depth, preds)
+}
+
+thread_local! {
+    /// Steps left to one top-level `cval_p` (`cv` and `edge_feasible`
+    /// calls): with `PLIRON_UNROLL_PATHVAL` a query fans out over
+    /// predecessors as well as operands.
+    static CVAL_WORK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+const CVAL_BUDGET: u32 = 512;
+
+/// The trip walk's look-back depth for a loop's entry values: deeper with
+/// `PLIRON_UNROLL_PATHVAL`, whose edge tests cost depth too.
+fn cval_depth() -> u32 {
+    if pathval_on() { 14 } else { 6 }
+}
+
+fn spend() -> bool {
+    CVAL_WORK.with(|c| {
+        let n = c.get();
+        c.set(n.saturating_sub(1));
+        n > 0
+    })
+}
+
+fn cv(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds: &mut Preds) -> Option<u64> {
     use cranelift_codegen::ir::{Opcode, ValueDef};
     let v = func.dfg.resolve_aliases(v);
     let ty = func.dfg.value_type(v);
-    if !ty.is_int() || ty.bits() > 64 || depth == 0 {
+    if !ty.is_int() || ty.bits() > 64 || depth == 0 || !spend() {
         return None;
     }
     let w = ty.bits();
@@ -1154,14 +1181,14 @@ fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds:
                     {
                         let (p, q) = (func.dfg.resolve_aliases(p), func.dfg.resolve_aliases(q));
                         if p == y {
-                            return cval_p(func, body, q, depth - 1, preds);
+                            return cv(func, body, q, depth - 1, preds);
                         }
                         if q == y {
-                            return cval_p(func, body, p, depth - 1, preds);
+                            return cv(func, body, p, depth - 1, preds);
                         }
                     }
-                    let a = cval_p(func, body, x, depth - 1, preds)?;
-                    let b = cval_p(func, body, y, depth - 1, preds)?;
+                    let a = cv(func, body, x, depth - 1, preds)?;
+                    let b = cv(func, body, y, depth - 1, preds)?;
                     Some(m(match opcode {
                         Opcode::Iadd => a.wrapping_add(b),
                         Opcode::Isub => a.wrapping_sub(b),
@@ -1171,8 +1198,48 @@ fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds:
                         Opcode::Band => a & b,
                         Opcode::Bor => a | b,
                         Opcode::Bxor => a ^ b,
+                        Opcode::Ishl if pathval_on() => a.wrapping_shl((b % w as u64) as u32),
+                        Opcode::Ushr if pathval_on() => a.wrapping_shr((b % w as u64) as u32),
                         _ => return None,
                     }))
+                }
+                // `PLIRON_UNROLL_PATHVAL`: the ops a range iterator's trip
+                // count is computed with ahead of the egraph (`StepBy`'s
+                // `(end - start) / step` and its remainder test).
+                InstructionData::Unary { opcode: op @ (Opcode::Ireduce | Opcode::Uextend | Opcode::Sextend), arg }
+                    if pathval_on() =>
+                {
+                    let sw = func.dfg.value_type(func.dfg.resolve_aliases(arg)).bits();
+                    let a = cv(func, body, arg, depth - 1, preds)?;
+                    Some(m(if op == Opcode::Sextend && sw < 64 {
+                        (((a << (64 - sw)) as i64) >> (64 - sw)) as u64
+                    } else {
+                        a
+                    }))
+                }
+                InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args } if pathval_on() => {
+                    use cranelift_codegen::ir::condcodes::IntCC;
+                    let sw = func.dfg.value_type(func.dfg.resolve_aliases(args[0])).bits();
+                    let a = cv(func, body, args[0], depth - 1, preds)?;
+                    let b = cv(func, body, args[1], depth - 1, preds)?;
+                    let sx = |x: u64| if sw >= 64 { x as i64 } else { ((x << (64 - sw)) as i64) >> (64 - sw) };
+                    let r = match cond {
+                        IntCC::Equal => a == b,
+                        IntCC::NotEqual => a != b,
+                        IntCC::UnsignedLessThan => a < b,
+                        IntCC::UnsignedLessThanOrEqual => a <= b,
+                        IntCC::UnsignedGreaterThan => a > b,
+                        IntCC::UnsignedGreaterThanOrEqual => a >= b,
+                        IntCC::SignedLessThan => sx(a) < sx(b),
+                        IntCC::SignedLessThanOrEqual => sx(a) <= sx(b),
+                        IntCC::SignedGreaterThan => sx(a) > sx(b),
+                        IntCC::SignedGreaterThanOrEqual => sx(a) >= sx(b),
+                    };
+                    Some(r as u64)
+                }
+                InstructionData::Ternary { opcode: Opcode::Select, args } if pathval_on() => {
+                    let c = cv(func, body, args[0], depth - 1, preds)?;
+                    cv(func, body, args[if c != 0 { 1 } else { 2 }], depth - 1, preds)
                 }
                 _ => None,
             }
@@ -1187,6 +1254,9 @@ fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds:
             let mut out = None;
             let mut any = false;
             for t in cfg_preds {
+                if pathval_on() && !edge_feasible(func, body, t, b, depth - 1, preds) {
+                    continue;
+                }
                 for bc in func.dfg.insts[t]
                     .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
                 {
@@ -1196,7 +1266,7 @@ fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds:
                     let BlockArg::Value(a) = bc.args(&func.dfg.value_lists).nth(k)? else {
                         return None;
                     };
-                    let c = cval_p(func, body, a, depth - 1, preds)?;
+                    let c = cv(func, body, a, depth - 1, preds)?;
                     if out.is_some_and(|o| o != c) {
                         return None;
                     }
@@ -1208,6 +1278,46 @@ fn cval_p(func: &Function, body: &FxHashSet<Block>, v: Value, depth: u32, preds:
         }
         _ => None,
     }
+}
+
+/// `PLIRON_UNROLL_PATHVAL=1` (opt-in): `cval` follows a value through
+/// block parameters along the edges that can run, skipping an edge whose
+/// `brif` condition it evaluates to the other side (or whose source block
+/// only such edges reach), and evaluates `icmp`, `select`, shifts and
+/// extensions. sha2's SHA-512 rounds `for t in (16..80).step_by(16)`
+/// enter their loop with `StepBy`'s count as a join of `64 >> 4` and
+/// `(64 >> 4) + 1` behind the test `64 & 15 != 0`: the trip walk saw an
+/// undecided count and kept the loop (and the `rk(t)` bounds checks
+/// LLVM's full unroll folds).
+fn pathval_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_PATHVAL", "1"));
+    *ON
+}
+
+/// Whether the edge(s) from terminator `t` into `dest` may run: false only
+/// when proven dead (a `brif` whose condition `cval` decides for its other
+/// side, or a source block every one of whose incoming edges is dead).
+/// Unknown is feasible.
+fn edge_feasible(func: &Function, body: &FxHashSet<Block>, t: Inst, dest: Block, depth: u32, preds: &mut Preds) -> bool {
+    if let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] {
+        let (yes, no) = (blocks[0].block(&func.dfg.value_lists), blocks[1].block(&func.dfg.value_lists));
+        if yes != no
+            && let Some(c) = cv(func, body, arg, depth.saturating_sub(1), preds)
+            && (if c != 0 { yes } else { no }) != dest
+        {
+            return false;
+        }
+    }
+    let Some(src) = func.layout.inst_block(t) else { return true };
+    if depth == 0 || !spend() || body.contains(&src) || func.layout.entry_block() == Some(src) {
+        return true;
+    }
+    let Some(ps) = preds_of(func, preds).get(&src).cloned() else { return true };
+    if ps.is_empty() {
+        return true;
+    }
+    ps.into_iter().any(|p| edge_feasible(func, body, p, src, depth - 1, preds))
 }
 
 #[derive(Clone, Copy, PartialEq)]
