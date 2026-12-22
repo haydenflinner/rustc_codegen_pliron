@@ -482,8 +482,9 @@ t_spills() {
   # inside a loop (a `Result<(), E>` per iteration, an inlined inner visitor
   # loop) and one carried across iterations must print the same either way.
   # PLIRON_REMATCALL rematerializes cheap constants into loops that contain
-  # calls: `ltu_visit`'s spill area must also shrink under it.
-  PLIRON_LTUNDEF=0 PLIRON_REMATCALL=0 PLIRON_FRAME_INFO=ltu_visit rustc $BE --edition 2021 -O -C codegen-units=1 tests/spills/main.rs -o $out/spills0$exe 2> $out/spills0.fi &&
+  # calls: `ltu_visit`'s spill area must also shrink under it (the two
+  # frame-info legs pin PLIRON_ARGREMAT=0, which already removes that spill).
+  PLIRON_ARGREMAT=0 PLIRON_LTUNDEF=0 PLIRON_REMATCALL=0 PLIRON_FRAME_INFO=ltu_visit rustc $BE --edition 2021 -O -C codegen-units=1 tests/spills/main.rs -o $out/spills0$exe 2> $out/spills0.fi &&
       $out/spills0$exe > $out/spills.out
   PLIRON_LTUNDEF=1 PLIRON_REMATCALL=0 rustc $BE --edition 2021 -O -C codegen-units=1 tests/spills/main.rs -o $out/spills1$exe &&
       $out/spills1$exe | diff --strip-trailing-cr - $out/spills.out
@@ -491,7 +492,7 @@ t_spills() {
   # high-pressure loops (docs/history/2026-10-31-tokenize.md).
   PLIRON_LTUNDEF=1 PLIRON_LTUNDEF_ALL=1 PLIRON_REMATCALL=0 rustc $BE --edition 2021 -O -C codegen-units=1 tests/spills/main.rs -o $out/spills3$exe &&
       $out/spills3$exe | diff --strip-trailing-cr - $out/spills.out
-  PLIRON_REMATCALL=1 PLIRON_LTUNDEF=1 PLIRON_FRAME_INFO=ltu_visit rustc $BE --edition 2021 -O -C codegen-units=1 tests/spills/main.rs -o $out/spills2$exe 2> $out/spills2.fi &&
+  PLIRON_ARGREMAT=0 PLIRON_REMATCALL=1 PLIRON_LTUNDEF=1 PLIRON_FRAME_INFO=ltu_visit rustc $BE --edition 2021 -O -C codegen-units=1 tests/spills/main.rs -o $out/spills2$exe 2> $out/spills2.fi &&
       $out/spills2$exe | diff --strip-trailing-cr - $out/spills.out
   local s0 s2
   s0=$(sed -nE 's/^frame-info .*ltu_visit: .*spills=([0-9]+).*/\1/p' $out/spills0.fi)

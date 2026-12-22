@@ -341,6 +341,10 @@ impl Context {
         self.lastuse_schedule();
         if opt_level != OptLevel::None {
             self.step_sink();
+            self.arg_remat(matches!(
+                isa.triple().architecture,
+                target_lexicon::Architecture::Aarch64(_)
+            ));
         }
 
         if *POSTOPT.get_or_init(|| std::env::var_os("PLIRON_POSTOPT").is_some()) {
@@ -354,6 +358,106 @@ impl Context {
         self.verify_if(isa)?;
 
         Ok(())
+    }
+
+    /// PLIRON (`PLIRON_ARGREMAT`, opt-in: `=1` on any target, `=0` off,
+    /// unset `ARG_REMAT_A64_DEFAULT` on aarch64, where it was measured;
+    /// compile path, last): a call
+    /// argument whose value is a `stack_addr` or a one-instruction `iconst`
+    /// with other uses gets its own copy of that instruction right before
+    /// the call. Otherwise the one value lives from its first use across
+    /// the calls in between, in a callee-saved register, and each call
+    /// copies it into the argument register (`add x20, sp, #K` then
+    /// `mov x8, x20` at every call; LLVM folds the frame index into each
+    /// use: `add x8, sp, #K`). The copy costs the instruction the move
+    /// did. An original left without uses is removed. Linear: one scan to
+    /// count uses, one over the calls.
+    fn arg_remat(&mut self, aarch64: bool) {
+        use crate::ir::{InstructionData, Opcode, Value};
+        const ARG_REMAT_A64_DEFAULT: bool = false;
+        static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("PLIRON_ARGREMAT").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        });
+        if !mode.unwrap_or(aarch64 && ARG_REMAT_A64_DEFAULT) {
+            return;
+        }
+        let one_insn = |ty: crate::ir::Type, k: i64| -> bool {
+            let bits = ty.bits();
+            if bits > 64 {
+                return false;
+            }
+            let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let u = (k as u64) & m;
+            let chunks = |x: u64| (0..bits / 16).filter(|i| (x >> (16 * i)) & 0xffff != 0).count();
+            chunks(u) <= 1 || chunks(!u & m) <= 1
+        };
+        let remat = |f: &crate::ir::Function, v: Value| -> Option<crate::ir::Inst> {
+            let d = f.dfg.value_def(v).inst()?;
+            match f.dfg.insts[d] {
+                InstructionData::StackAddr { opcode: Opcode::StackAddr, .. } => Some(d),
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => {
+                    let ty = f.dfg.value_type(v);
+                    (ty.is_int() && one_insn(ty, imm.bits())).then_some(d)
+                }
+                _ => None,
+            }
+        };
+        let mut uses: crate::FxHashMap<Value, u32> = crate::FxHashMap::default();
+        let mut calls = Vec::new();
+        for b in self.func.layout.blocks() {
+            for i in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(i) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    if remat(&self.func, v).is_some() {
+                        *uses.entry(v).or_default() += 1;
+                    }
+                }
+                if self.func.dfg.insts[i].opcode().is_call() {
+                    calls.push(i);
+                }
+            }
+        }
+        // Values with more than one use; every call use of one gets a copy
+        // (the last one too: the original sits ahead of its first use).
+        let multi: crate::FxHashSet<Value> =
+            uses.iter().filter(|&(_, &n)| n > 1).map(|(&v, _)| v).collect();
+        if multi.is_empty() {
+            return;
+        }
+        let mut changed = 0usize;
+        for call in calls {
+            let nargs = self.func.dfg.inst_args(call).len();
+            for k in 0..nargs {
+                let v = self.func.dfg.resolve_aliases(self.func.dfg.inst_args(call)[k]);
+                if !multi.contains(&v) {
+                    continue;
+                }
+                let Some(d) = remat(&self.func, v) else { continue };
+                *uses.get_mut(&v).unwrap() -= 1;
+                let c = self.func.dfg.clone_inst(d);
+                self.func.layout.insert_inst(c, call);
+                let nv = self.func.dfg.first_result(c);
+                self.func.dfg.inst_args_mut(call)[k] = nv;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return;
+        }
+        // Originals whose every use went to a copy.
+        let dead: Vec<_> = uses
+            .iter()
+            .filter(|&(v, &n)| n == 0 && multi.contains(v))
+            .filter_map(|(&v, _)| self.func.dfg.value_def(v).inst())
+            .collect();
+        for d in dead {
+            if self.func.layout.inst_block(d).is_some() {
+                self.func.layout.remove_inst(d);
+            }
+        }
     }
 
     /// PLIRON (`PLIRON_NULLSEL`, default on for an x86-64 build, `=0` off;

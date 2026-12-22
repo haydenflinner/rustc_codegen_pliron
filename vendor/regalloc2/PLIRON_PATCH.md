@@ -1135,3 +1135,23 @@ pulldown -0.573%, compression -0.322%, blind-sig -0.220%, protobuf
 `=1` costs compression +0.016%. `__text` on four genus crates -4.7 KB
 (`=2`). rafuzz: 100k seeds at each value, no failure
 (`docs/history/2026-12-22-memcpy-frontier.md`, item 2).
+
+## `PLIRON_RA2_EDGESINK` (opt-in `=1`, 2026-12-22): one copy of a join's identical edge-move groups
+
+`src/ion/postopt.rs` (`edge_sink`), `src/lib.rs` (`edgesink_on`). After
+the other post-allocation cleanups: when every predecessor of a block ends
+in an operand-free, clobber-free jump to it, and the edits ahead of each
+jump (`after(prev)` through `before(jump)`) are the same moves in the same
+order, the block takes the group once at its start, ahead of its own
+edits there, and the predecessors lose theirs. Each path still runs one
+copy; the code is smaller (`if c { x = f() } else { x = g() }`: each arm
+`mov x21, x0; b join`, LLVM one `mov` after the join). `edit_vregs` is
+rebuilt in step. Labels must be equal on stack moves (they decide
+rematerialization and dead spill stores). Register moves whose labels
+differ (each arm passes its own value) sink unlabelled, and each
+predecessor keeps a labelled self-move (`r -> r`, emitted as nothing)
+so label-counting users (`PLIRON_CSETBR`'s dead-cset test) still see the
+use. Linear in edits plus blocks. Size on four genus crates -3,036 B
+(regex-automata -1,932, num-bigint -800); held-out exact non-nop within
+-0.054%..+0.007%. Test `pliron-clif-opt/tests/aarch64_edgesink.rs`
+(under `PLIRON_RA_CHECK=1`); `docs/history/2026-12-22-siz-ra-moves.md`.

@@ -349,6 +349,17 @@ fn run_inner<F: Function>(
         }
     }
 
+    if crate::edgesink_on() {
+        let n = edge_sink(func, out);
+        if stats_on && n > 0 {
+            #[cfg(feature = "std")]
+            std::eprintln!("ra2post: edgesink {n}");
+        }
+        if n > 0 {
+            compute_first(func, &out.edits, &mut first);
+        }
+    }
+
     if stats_on {
         region_census(func, out, &first);
     }
@@ -763,6 +774,184 @@ fn sink_stores<F: Function>(
 }
 
 /// Recompute per-block start indices into `edits` after compaction.
+/// `PLIRON_RA2_EDGESINK=1`: a block `b` with two or more predecessors,
+/// each of which has `b` as its only successor and ends in an
+/// operand-free, clobber-free jump preceded by the same move group (the
+/// edits after the instruction ahead of the jump and before the jump: the
+/// parallel move of `b`'s block parameters, or a split's move, the same
+/// sequence), gets the group once, ahead
+/// of everything else at its first instruction, and the predecessors lose
+/// theirs. Every path into `b` ran the group just before entering it, so
+/// running it on entry instead is the same state. A call result that every
+/// arm of a `match` copies into the join's callee-saved register is one
+/// `mov` instead of one per arm (LLVM copies after the join). Returns the
+/// number of moves removed. Linear in edits plus blocks.
+fn edge_sink<F: Function>(func: &F, out: &mut crate::Output) -> usize {
+    let nb = func.num_blocks();
+    let edits = &out.edits;
+    // The edit range at `before(last inst)` of each block.
+    let mut tail: Vec<(usize, usize)> = vec![(0, 0); nb];
+    {
+        let mut e = 0;
+        for b in 0..nb {
+            let r = func.block_insns(Block::new(b));
+            // `after(prev)` and `before(last)` both run between the jump's
+            // predecessor instruction and the jump, in that order.
+            let from = if r.len() >= 2 {
+                ProgPoint::after(crate::Inst::new(r.last().index() - 1))
+            } else {
+                ProgPoint::before(r.last())
+            };
+            let at = ProgPoint::before(r.last());
+            while e < edits.len() && edits[e].0 < from {
+                e += 1;
+            }
+            let s = e;
+            while e < edits.len() && edits[e].0 <= at {
+                e += 1;
+            }
+            tail[b] = (s, e);
+            let end = r.last().index() + 1;
+            while e < edits.len() && edits[e].0.inst().index() < end {
+                e += 1;
+            }
+        }
+    }
+    let has_vregs = out.edit_vregs.len() == edits.len();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Act {
+        Keep,
+        Drop,
+        SelfMove,
+    }
+    let mut remove = vec![Act::Keep; edits.len()];
+    // The group's first copy: its edits and their `edit_vregs` labels,
+    // dropped where the predecessors' labels differ (`differs`, indexed
+    // by the first copy's edits).
+    let mut add: Vec<(ProgPoint, usize, usize)> = Vec::new();
+    let mut differs = vec![false; edits.len()];
+    let mut removed = 0;
+    for b in 0..nb {
+        let blk = Block::new(b);
+        let preds = func.block_preds(blk);
+        if preds.len() < 2 || blk == func.entry_block() {
+            continue;
+        }
+        let mut group: Option<(usize, usize)> = None;
+        let ok = preds.iter().all(|&p| {
+            if func.block_succs(p).len() != 1 {
+                return false;
+            }
+            let last = func.block_insns(p).last();
+            if !func.is_branch(last)
+                || !func.inst_operands(last).is_empty()
+                || func.inst_clobbers(last) != crate::PRegSet::empty()
+            {
+                return false;
+            }
+            let (s, e) = tail[p.index()];
+            if s == e {
+                return false;
+            }
+            match group {
+                None => {
+                    group = Some((s, e));
+                    true
+                }
+                Some((gs, ge)) => {
+                    ge - gs == e - s && (0..e - s).all(|i| {
+                            let (Edit::Move { from: f1, to: t1 }, Edit::Move { from: f2, to: t2 }) =
+                                (&edits[gs + i].1, &edits[s + i].1);
+                            if f1 != f2 || t1 != t2 {
+                                return false;
+                            }
+                            if !has_vregs || out.edit_vregs[gs + i] == out.edit_vregs[s + i] {
+                                return true;
+                            }
+                            // Labels differ (each arm passes its own value
+                            // in the same register). A label on a stack
+                            // move decides rematerialization and whether
+                            // the slot's store is dead: refuse. A
+                            // register move is emitted as a plain `mov`
+                            // whatever its label, so the sunk copy goes
+                            // unlabelled; the labels are still read as
+                            // uses (`PLIRON_CSETBR`'s dead-cset count), so
+                            // each predecessor keeps its edit as a
+                            // labelled self-move, which emits nothing.
+                            if f1.is_reg() && t1.is_reg() {
+                                differs[gs + i] = true;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                }
+            }
+        });
+        if !ok {
+            continue;
+        }
+        let (gs, ge) = group.unwrap();
+        add.push((ProgPoint::before(func.block_insns(blk).first()), gs, ge));
+        for &p in preds {
+            let (s, e) = tail[p.index()];
+            for k in s..e {
+                remove[k] = if differs[gs + k - s] { Act::SelfMove } else { Act::Drop };
+            }
+            removed += e - s;
+        }
+        removed -= ge - gs;
+    }
+    if add.is_empty() {
+        return 0;
+    }
+    // Rebuild: the sunk groups go first among the edits at their point.
+    // `edit_vregs` (one label per edit) is rebuilt in step.
+    add.sort_by_key(|x| x.0);
+    let old = core::mem::take(&mut out.edits);
+    let old_vregs = core::mem::take(&mut out.edit_vregs);
+    let mut vregs = Vec::with_capacity(old_vregs.len());
+    let mut ai = 0;
+    let push_group = |out: &mut crate::Output,
+                      vregs: &mut Vec<Option<crate::VReg>>,
+                      (pt, gs, ge): (ProgPoint, usize, usize)| {
+        for k in gs..ge {
+            out.edits.push((pt, old[k].1.clone()));
+            if has_vregs {
+                vregs.push(if differs[k] { None } else { old_vregs[k] });
+            }
+        }
+    };
+    for i in 0..old.len() {
+        while ai < add.len() && add[ai].0 <= old[i].0 {
+            push_group(out, &mut vregs, add[ai]);
+            ai += 1;
+        }
+        match remove[i] {
+            Act::Drop => {}
+            Act::Keep => {
+                out.edits.push(old[i].clone());
+                if has_vregs {
+                    vregs.push(old_vregs[i]);
+                }
+            }
+            Act::SelfMove => {
+                let Edit::Move { from, .. } = old[i].1;
+                out.edits.push((old[i].0, Edit::Move { from, to: from }));
+                if has_vregs {
+                    vregs.push(old_vregs[i]);
+                }
+            }
+        }
+    }
+    while ai < add.len() {
+        push_group(out, &mut vregs, add[ai]);
+        ai += 1;
+    }
+    out.edit_vregs = vregs;
+    removed
+}
+
 fn compute_first<F: Function>(func: &F, edits: &[(ProgPoint, Edit)], first: &mut [usize]) {
     let nb = func.num_blocks();
     let mut e = 0;

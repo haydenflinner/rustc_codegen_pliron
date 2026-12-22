@@ -45,7 +45,10 @@ fn serde_json_dead_slot_remat_reload_not_dropped() {
     // value `x0` directly and leaves no `str xzr` / reload pair to check:
     // pin it off so the test keeps exercising the `mirror_dead` fix. The
     // knob is read once per process (this binary's only test).
+    // `PLIRON_ARGREMAT` likewise rebuilds the `mov x0, sp` at the call
+    // instead of spilling it: pinned off too.
     unsafe { std::env::set_var("PLIRON_RA2_MOVEHINT", "0") };
+    unsafe { std::env::set_var("PLIRON_ARGREMAT", "0") };
     let mut b = settings::builder();
     b.set("opt_level", "speed").unwrap();
     b.set("is_pic", "true").unwrap();
