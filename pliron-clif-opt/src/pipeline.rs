@@ -5896,7 +5896,13 @@ fn s_ivretro(p: &mut Pipe, an: &mut Analysis) -> usize {
 }
 
 fn s_ivptr(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = crate::ivptr::run(&mut p.clctx.func, an);
+    // x86-64 folds `base + i * s` into the access: keep the index where
+    // two or more pointers follow it (opt-in, `ivptr::run_index`).
+    let mut k = 0;
+    if p.target.is_x64() && pliron_cfg::env_is("PLIRON_IVPTR_X64IDX", "1") {
+        k += crate::ivptr::run_index(&mut p.clctx.func, an);
+    }
+    let k = k + crate::ivptr::run(&mut p.clctx.func, an);
     if k > 0 {
         p.dump("ivptr");
     }

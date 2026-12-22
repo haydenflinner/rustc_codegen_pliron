@@ -5243,3 +5243,31 @@ knob `PLIRON_WASM_DIV64`, read by `pliron-clif-opt`):
   limb, 113 steps a call (`div_2pow10`): strwork on wasm +8.2% -> +2.3%
   against LLVM (whose wasm backend keeps `i64.div_u` too), the other 15
   kernels unchanged. Test `pliron-clif-opt/tests/wasm_div64.rs`.
+
+x86-64 two-address float ops and `lea`-folded sums (2026-12-22; knobs
+`PLIRON_X64_TWOADDR_F`, `PLIRON_X64_SUAMODE_LEA`, both opt-in `=1`;
+`isa/x64/lower.isle`, `isa/x64/lower/isle.rs`, `machinst/lower.rs`):
+- `pliron_sse_unfolded_load`: the stock `(fmul $F64X2 (sinkable_load x)
+  y) => (x64_mulpd y x)` swap (and its `fadd`/`F32X4` siblings) ties the
+  destination to `y` so the load becomes the memory operand. Without AVX
+  a 128-bit memory operand folds only when the load is `aligned`
+  (`XmmMemAligned`), so an unaligned load is emitted as `movdqu` anyway
+  and a `y` that lives on is copied first. A rule 3 keeps `x` tied when
+  the load is not `aligned`, AVX is off and `y` is used again or defined
+  in another block: appbench-ext `fft_f64`'s scaling loop
+  `movdqu (p), a; movdqa c, t; mulpd a, t` -> `movdqu (p), a; mulpd c, a`.
+- `pliron_tie_rhs`: rule 2 for `fadd`/`fmul` on `F32`/`F64`/`F32X4`/
+  `F64X2` ties the destination to `y` when `y` is a non-constant value
+  used only here and defined in this block and `x` lives on.
+- `Lower::value_reg_use` / `has_reg_use`: `value_non_amode_use` less the
+  uses as `iadd v, iconst` (`arg_is_lea_base`). `PLIRON_X64_SUAMODE`
+  refuses to fold `v = a + b` into an access when `v` has a non-amode use;
+  under `SUAMODE_LEA` the end test's `v + 8` does not count, because its
+  own `lea 8(a, b)` folds `v`. num-bigint `montgomery`: one `lea` a limb
+  fewer.
+- `Lower::cur_inst_block`, `Lower::value_def_block`: helpers for the
+  above.
+Linux appbench exact instructions: `TWOADDR_F` fft_f64 -1.42%,
+hashbrown_100k -0.63%, none worse, checksums equal; `SUAMODE_LEA`
+bigint_modpow -3.53%, hashbrown_100k -0.77%, serde_json -0.28%,
+regex_search +0.54% (PikeVM `search_imp`, not investigated).

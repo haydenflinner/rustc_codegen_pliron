@@ -921,6 +921,57 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
         *ON && self.pliron_not_iconst(val) && self.sinkable_load(val).is_none()
     }
 
+    /// pliron (`PLIRON_X64_TWOADDR_F=1`, opt-in): tie a commutative SSE
+    /// `fadd`/`fmul` destination to `y` instead of `x` when `y` dies here
+    /// (one use, defined in this block, a register operand) and `x` lives
+    /// on (other uses, or defined in another block: a loop-invariant
+    /// factor). Without the swap the two-address form copies `x` first
+    /// (`movdqa c, t; mulpd v, t` instead of `mulpd c, v`).
+    fn pliron_tie_rhs(&mut self, x: Value, y: Value) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            matches!(std::env::var("PLIRON_X64_TWOADDR_F").as_deref(), Ok("1"))
+        });
+        // `y` may be a single-use load: SSE does not fold an unaligned
+        // one (`movdqu`), so it is loaded either way, and when it does
+        // fold the tied form `movdqa x, t; mulpd (m), t` is no shorter
+        // than `movdqu (m), y; mulpd x, y`. A constant stays in the rhs.
+        if !*ON || !self.pliron_not_iconst(y) || !self.lower_ctx.value_single_direct_use(y) {
+            return false;
+        }
+        let cur = self.lower_ctx.cur_inst_block();
+        if cur.is_none() || self.lower_ctx.value_def_block(y) != cur {
+            return false;
+        }
+        !self.lower_ctx.value_single_direct_use(x) || self.lower_ctx.value_def_block(x) != cur
+    }
+
+    /// pliron (`PLIRON_X64_TWOADDR_F=1`, opt-in): the stock
+    /// `(fmul (sinkable_load x) y) => mulpd y, x` swap ties the
+    /// destination to `y` so the load can be the memory operand, but SSE
+    /// (no AVX) folds a 128-bit operand only when it is `aligned`: an
+    /// unaligned load is emitted as its own `movdqu` anyway, and a `y`
+    /// that lives on is copied first. appbench-ext's `fft_f64` scales a
+    /// buffer by a hoisted splat: `movdqu (p), a; movdqa c, t; mulpd a, t`
+    /// per vector instead of `movdqu (p), a; mulpd c, a`. True when that
+    /// swap would cost the copy: keep `x` as the tied operand.
+    fn pliron_sse_unfolded_load(&mut self, x: Value, y: Value) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            matches!(std::env::var("PLIRON_X64_TWOADDR_F").as_deref(), Ok("1"))
+        });
+        if !*ON || self.backend.x64_flags.has_avx() {
+            return false;
+        }
+        let Some(load) = self.sinkable_load(x) else {
+            return false;
+        };
+        let dfg = self.lower_ctx.dfg();
+        if dfg.insts[load.inst].memflags_data(dfg).is_none_or(|f| f.aligned()) {
+            return false;
+        }
+        let cur = self.lower_ctx.cur_inst_block();
+        !self.lower_ctx.value_single_direct_use(y) || self.lower_ctx.value_def_block(y) != cur
+    }
+
     /// pliron: `PLIRON_X64_AMODEIADD=0` disables folding `K<<s` of an
     /// `iadd`-inside-`ishl` index into the amode displacement.
     #[inline]
@@ -1009,8 +1060,22 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     /// Under `PLIRON_X64_SUAMODE` (default on) refuse that decomposition;
     /// memory-only multi-use addresses still decompose (no register is
     /// otherwise needed). `=0` keeps the stock unconditional form.
+    ///
+    /// `PLIRON_X64_SUAMODE_LEA=1` (opt-in): a use as `iadd v, K` is not a
+    /// reason, because that add's own `lea` folds `v` (`lea K(a, b)`)
+    /// and `v` then needs no register at all. num-bigint's `montgomery`
+    /// walks `a + i` with `load (a + i)` and the end test `a + i + 8 <
+    /// end`: the refusal kept `lea (a, i), t; mov (t), x` next to `lea
+    /// 8(a, i)`, one instruction a limb more than `mov (a, i), x`.
     fn pliron_amode_sum_materializes(&mut self, v: Value) -> bool {
-        su_amode_enabled() && self.lower_ctx.has_non_amode_use(v)
+        if !su_amode_enabled() {
+            return false;
+        }
+        if su_amode_lea() {
+            self.lower_ctx.has_reg_use(v)
+        } else {
+            self.lower_ctx.has_non_amode_use(v)
+        }
     }
 
     /// pliron: `iadd x, K` as an amode operand. Under
@@ -3265,6 +3330,13 @@ fn mul_lea_shift(c: u64) -> Option<u8> {
 fn su_amode_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("PLIRON_X64_SUAMODE").as_deref(), Ok("0")))
+}
+
+/// PLIRON (`PLIRON_X64_SUAMODE_LEA=1`, opt-in): see
+/// `pliron_amode_sum_materializes`.
+fn su_amode_lea() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("PLIRON_X64_SUAMODE_LEA").as_deref(), Ok("1")))
 }
 
 #[inline]

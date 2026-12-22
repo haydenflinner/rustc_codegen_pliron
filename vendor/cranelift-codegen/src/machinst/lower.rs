@@ -11,7 +11,7 @@ use crate::inst_predicates::{
 };
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
-    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
+    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, Opcode, RelSourceLoc, SigRef,
     Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
 };
 use crate::machinst::valueregs::InvalidSentinel;
@@ -237,6 +237,12 @@ pub struct Lower<'func, I: VCodeInst> {
     /// of a plain load/store. A value needed as a value keeps its
     /// register live regardless of amode choice.
     value_non_amode_use: SecondaryMap<Value, bool>,
+
+    /// PLIRON: as `value_non_amode_use`, but a use as `iadd v, iconst`
+    /// does not count either: the backend folds `v` into that add's own
+    /// `lea` (`lea k(a, b)` for `v = a + b`), so `v` needs no register for
+    /// it. Read by x64's `PLIRON_X64_SUAMODE_LEA`.
+    value_reg_use: SecondaryMap<Value, bool>,
 
     /// PLIRON: per SSA value, the highest live-in count of any block
     /// the value is defined or used in — a register-pressure proxy.
@@ -563,7 +569,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             block_end_colors[bb] = InstColor::new(cur_color);
         }
 
-        let (value_ir_uses, value_direct_uses, value_non_amode_use, value_max_pressure) =
+        let (value_ir_uses, value_direct_uses, value_non_amode_use, value_reg_use, value_max_pressure) =
             compute_use_states(f, sret_param);
 
         Ok(Lower {
@@ -577,6 +583,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             value_ir_uses,
             value_direct_uses,
             value_non_amode_use,
+            value_reg_use,
             value_max_pressure,
             value_lowered_uses: SecondaryMap::default(),
             opportunistic_defs: FxHashMap::default(),
@@ -1973,6 +1980,7 @@ fn compute_use_states(
     SecondaryMap<Value, ValueUseState>,
     SecondaryMap<Value, u8>,
     SecondaryMap<Value, bool>,
+    SecondaryMap<Value, bool>,
     SecondaryMap<Value, u32>,
 ) {
     // We perform the analysis without recursion, so we don't
@@ -1995,6 +2003,7 @@ fn compute_use_states(
     let mut value_ir_uses = SecondaryMap::with_default(ValueUseState::Unused);
     let mut value_direct_uses = SecondaryMap::with_default(0u8);
     let mut value_non_amode_use = SecondaryMap::with_default(false);
+    let mut value_reg_use = SecondaryMap::with_default(false);
     // PLIRON: block live-in counts — uses of values defined in a
     // different block — as a register-pressure proxy for
     // `amode_shareable`.
@@ -2012,6 +2021,7 @@ fn compute_use_states(
         multiple_stack.push(sret_param);
         value_direct_uses[sret_param] = 2;
         value_non_amode_use[sret_param] = true;
+        value_reg_use[sret_param] = true;
     }
 
     let mut mark_use = |val: Value, multiple_stack: &mut SmallVec<[Value; 16]>| {
@@ -2048,6 +2058,9 @@ fn compute_use_states(
             // `inst_values` appends past `inst_args`).
             if pos >= arg_count || !arg_is_mem_addr(&f.dfg.insts[inst], pos) {
                 value_non_amode_use[arg] = true;
+                if pos >= arg_count || !arg_is_lea_base(f, inst, pos) {
+                    value_reg_use[arg] = true;
+                }
             }
             // PLIRON: cross-block uses inflate the block's live-in
             // pressure (params count as defs in their own block).
@@ -2109,7 +2122,26 @@ fn compute_use_states(
         value_ir_uses,
         value_direct_uses,
         value_non_amode_use,
+        value_reg_use,
         value_max_pressure,
+    )
+}
+
+/// PLIRON: is the `pos`'th arg of `inst` the variable operand of an
+/// `iadd x, iconst`? x64 lowers that add as `lea k(..)` and folds an
+/// `iadd` behind `x` into it, so `x` itself needs no register there.
+fn arg_is_lea_base(f: &Function, inst: Inst, pos: usize) -> bool {
+    use crate::ir::InstructionData::*;
+    let Binary { opcode: Opcode::Iadd, args } = f.dfg.insts[inst] else {
+        return false;
+    };
+    if pos > 1 {
+        return false;
+    }
+    let other = f.dfg.resolve_aliases(args[1 - pos]);
+    matches!(
+        f.dfg.value_def(other).inst().map(|d| &f.dfg.insts[d]),
+        Some(UnaryImm { opcode: Opcode::Iconst, .. })
     )
 }
 
@@ -2709,6 +2741,21 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.value_ir_uses[val] == ValueUseState::Multiple
     }
 
+    /// PLIRON: the block of the instruction being lowered.
+    pub fn cur_inst_block(&self) -> Option<Block> {
+        self.cur_inst.and_then(|i| self.f.layout.inst_block(i))
+    }
+
+    /// PLIRON: the block that defines `val` (its instruction's block, or
+    /// the block whose parameter it is).
+    pub fn value_def_block(&self, val: Value) -> Option<Block> {
+        match self.f.dfg.value_def(self.f.dfg.resolve_aliases(val)) {
+            ValueDef::Result(i, _) => self.f.layout.inst_block(i),
+            ValueDef::Param(b, _) => Some(b),
+            _ => None,
+        }
+    }
+
     /// PLIRON: is `val` used by at most one instruction
     /// (`value_direct_uses`, the non-transitive map)? Amode
     /// displacement folds decompose a producer `iadd x, K` into
@@ -2798,6 +2845,12 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
     /// the aarch64 `amode` iconst fold (`PLIRON_AMODEMAT`).
     pub fn has_non_amode_use(&self, val: Value) -> bool {
         self.value_non_amode_use[val]
+    }
+
+    /// PLIRON: `has_non_amode_use` less the uses as `iadd v, iconst`
+    /// (`value_reg_use`).
+    pub fn has_reg_use(&self, val: Value) -> bool {
+        self.value_reg_use[val]
     }
 
     /// Retrieve immediate data given a handle.

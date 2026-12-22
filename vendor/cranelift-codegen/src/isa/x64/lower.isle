@@ -3321,6 +3321,19 @@
 (rule 1 (lower (fadd $F64X2 (sinkable_load_128 x) y))
       (x64_addpd y x))
 
+;; pliron (`PLIRON_X64_TWOADDR_F=1`): tie the destination to the operand
+;; that dies here (`pliron_tie_rhs`), so a live-on lhs needs no copy.
+(decl pure pliron_tie_rhs (Value Value) bool)
+(extern constructor pliron_tie_rhs pliron_tie_rhs)
+(rule 2 (lower (fadd $F32 x y)) (if-let true (pliron_tie_rhs x y)) (x64_addss y x))
+(rule 2 (lower (fadd $F64 x y)) (if-let true (pliron_tie_rhs x y)) (x64_addsd y x))
+(rule 2 (lower (fadd $F32X4 x y)) (if-let true (pliron_tie_rhs x y)) (x64_addps y x))
+(rule 2 (lower (fadd $F64X2 x y)) (if-let true (pliron_tie_rhs x y)) (x64_addpd y x))
+(decl pure pliron_sse_unfolded_load (Value Value) bool)
+(extern constructor pliron_sse_unfolded_load pliron_sse_unfolded_load)
+(rule 3 (lower (fadd $F32X4 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_addps x y))
+(rule 3 (lower (fadd $F64X2 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_addpd x y))
+
 ;; Rules for `fsub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (fsub $F32 x y))
@@ -3353,6 +3366,13 @@
       (x64_mulps y x))
 (rule 1 (lower (fmul $F64X2 (sinkable_load_128 x) y))
       (x64_mulpd y x))
+
+(rule 2 (lower (fmul $F32 x y)) (if-let true (pliron_tie_rhs x y)) (x64_mulss y x))
+(rule 2 (lower (fmul $F64 x y)) (if-let true (pliron_tie_rhs x y)) (x64_mulsd y x))
+(rule 2 (lower (fmul $F32X4 x y)) (if-let true (pliron_tie_rhs x y)) (x64_mulps y x))
+(rule 2 (lower (fmul $F64X2 x y)) (if-let true (pliron_tie_rhs x y)) (x64_mulpd y x))
+(rule 3 (lower (fmul $F32X4 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_mulps x y))
+(rule 3 (lower (fmul $F64X2 x y)) (if-let true (pliron_sse_unfolded_load x y)) (x64_mulpd x y))
 
 ;; Rules for `fdiv` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

@@ -1228,6 +1228,28 @@ time, memory, code size, stack frames) in ~20 min and writes
   pulldown -0.10%, but blind-sig +0.24%, json +0.17%, html +0.10% (short
   fills now pay the call). Test `pliron-clif-opt/tests/loopidiom2_fill.rs`;
   `docs/history/2026-12-21-x64-rerating.md`.
+- `PLIRON_IVPTR_X64IDX=1`, `PLIRON_X64_TWOADDR_F=1`,
+  `PLIRON_X64_SUAMODE_LEA=1` (opt-in, x86-64, 2026-12-22; appbench-ext
+  attribution, `docs/history/2026-12-22-x64-appbench-ext-attrib.md`).
+  `IVPTR_X64IDX`: in step `ivptr`, when two or more pointer header
+  parameters step by one element of a shared index (`p = base + i*s`,
+  `s` in 1/2/4/8), they are dropped for `base + (i << log2 s)` at the
+  header top, so every access is `(base, i, s)` (`ivptr::run_index`):
+  `ivptr`/`ivdown` were tuned on aarch64 (post-index bumps) and left
+  num-bigint's `montgomery` three induction variables on x86-64, where
+  LLVM keeps one index. `TWOADDR_F` (vendored x64 lowering): a vector
+  `fadd`/`fmul` whose lhs is an unaligned load keeps the load as the tied
+  operand under SSE (the stock swap made it the memory operand, which SSE
+  cannot fold unaligned, and copied a live-on rhs first:
+  `movdqu; movdqa c, t; mulpd`), and a scalar or vector one ties to the
+  operand that dies here. `SUAMODE_LEA` (vendored): a use as `iadd v, K`
+  does not make `SUAMODE` refuse folding `v = a + b` into an access
+  (the add's own `lea` folds it). Linux 8-app + appbench-ext exact
+  instructions: `IVPTR_X64IDX` bigint_modpow -7.32%, the 8 apps
+  byte-identical; `TWOADDR_F` fft_f64 -1.42%, hashbrown_100k -0.63%,
+  none worse; `SUAMODE_LEA` bigint -3.53%, hashbrown -0.77%, serde_json
+  -0.28%, but regex_search +0.54% (PikeVM `search_imp`): not for
+  default. Tests `pliron-clif-opt/tests/ivptr.rs` (`x64_index_mode_*`).
 - `PLIRON_BUNROLL_UB`, `PLIRON_CMPCANCEL_SUB` (default on since
   2026-12-21, `=0` off) — `bunroll` fully unrolls a count-down loop that a
   dominating fact bounds (`len <= 8` ahead of `from_str_radix`'s

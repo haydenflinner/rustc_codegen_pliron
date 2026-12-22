@@ -16,6 +16,17 @@
 //! the back-edge value is `p + s`. Rewriting it so takes the index (and a
 //! shifted add) off each load's address: the shape LLVM's LSR picks.
 //! num-bigint-dig's `add_mul_vvw` zip in blind-sig's montgomery.
+//!
+//! On aarch64 that is the right shape: a post-indexed load steps the
+//! pointer for free. x86-64 has no post-index but folds `base + i * s`
+//! (`s` 1, 2, 4 or 8) into the access, so LLVM keeps the index there and
+//! drops the pointers: a zip of two slices steps one register, not three
+//! (`ivdown`'s counter plus two pointers). `run_index`
+//! (`PLIRON_IVPTR_X64IDX=1`, x86-64 only) takes that form when an index
+//! has at least two such pointer params: each becomes `B + s * i - s`
+//! computed at the top of the header, which the backend folds into every
+//! load and store through it (appbench-ext `bigint_modpow`'s
+//! `montgomery`, num-bigint's `mac_digit`).
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{Block, BlockArg, Function, InstBuilder, InstructionData, Opcode, Value};
@@ -98,61 +109,78 @@ fn entry_args(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGr
     (!out.is_empty()).then_some(out)
 }
 
-pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
-    // (latch inst, dest index, param slot, pointer param, step)
-    let mut edits: Vec<(cranelift_codegen::ir::Inst, usize, usize, Value, i64)> = Vec::new();
-    {
-        let CfgDtLa { cfg, la, .. } = an.cfg_dt_la(func);
-        for lp in la.loops() {
-            let h = la.loop_header(lp);
-            let params: Vec<Value> = func.dfg.block_params(h).to_vec();
-            let Some(entries) = entry_args(func, cfg, la, lp, h) else { continue };
-            let latches: Vec<_> = cfg.pred_iter(h).filter(|p| la.is_in_loop(p.block, lp)).collect();
-            let [latch] = latches[..] else { continue };
-            let dests = func.dfg.insts[latch.inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
-            let Some(di) = dests.iter().position(|bc| bc.block(&func.dfg.value_lists) == h) else { continue };
-            if dests.iter().filter(|bc| bc.block(&func.dfg.value_lists) == h).count() != 1 {
-                continue;
-            }
-            let Some(back) = dests[di].args(&func.dfg.value_lists).map(|a| match a {
-                BlockArg::Value(v) => Some(func.dfg.resolve_aliases(v)),
-                _ => None,
-            }).collect::<Option<Vec<_>>>() else { continue };
-            if back.len() != params.len() {
-                continue;
-            }
-            // Index params: `i' = i + 1`, a constant entry value on every edge.
-            let idx: Vec<(usize, i64)> = (0..params.len())
-                .filter(|&k| lin(func, back[k], 0) == Lin { k: 1, t: vec![(params[k], 1)] })
-                .filter_map(|k| {
-                    let e0 = iconst_of(func, entries[0][k])?;
-                    entries.iter().all(|e| iconst_of(func, e[k]) == Some(e0)).then_some((k, e0))
-                })
-                .collect();
-            for &(ki, i0) in &idx {
-                let i = params[ki];
-                for (kp, &p) in params.iter().enumerate() {
-                    if kp == ki {
-                        continue;
-                    }
-                    // `p' = B + s * i`: split the back-edge form's `i` term off.
-                    let f = lin(func, back[kp], 0);
-                    let Some(&(_, s)) = f.t.iter().find(|&&(v, _)| v == i) else { continue };
-                    if s == 0 || f.t.iter().any(|&(v, _)| v == p || params.contains(&v) && v != i) {
-                        continue;
-                    }
-                    let base = f.add(&Lin { k: 0, t: vec![(i, s)] }, -1);
-                    // Every entry: p0 == B + s * (i0 - 1).
-                    let want = base.add(&Lin { k: s.wrapping_mul(i0.wrapping_sub(1)), t: vec![] }, 1);
-                    if entries.iter().all(|e| lin(func, e[kp], 0) == want) && pliron_cfg::bisect("ivptr") {
-                        edits.push((latch.inst, di, kp, p, s));
-                    }
+/// A pointer param `p` (slot `kp`) of header `h` with `p = base + s * (i - 1)`
+/// on every trip, `i` the index param in slot `ki`.
+struct Cand {
+    h: Block,
+    latch: cranelift_codegen::ir::Inst,
+    di: usize,
+    kp: usize,
+    ki: usize,
+    p: Value,
+    s: i64,
+    base: Lin,
+    single_entry: bool,
+}
+
+fn find(func: &Function, an: &mut Analysis) -> Vec<Cand> {
+    let mut out = Vec::new();
+    let CfgDtLa { cfg, la, .. } = an.cfg_dt_la(func);
+    for lp in la.loops() {
+        let h = la.loop_header(lp);
+        let params: Vec<Value> = func.dfg.block_params(h).to_vec();
+        let Some(entries) = entry_args(func, cfg, la, lp, h) else { continue };
+        let latches: Vec<_> = cfg.pred_iter(h).filter(|p| la.is_in_loop(p.block, lp)).collect();
+        let [latch] = latches[..] else { continue };
+        let dests = func.dfg.insts[latch.inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        let Some(di) = dests.iter().position(|bc| bc.block(&func.dfg.value_lists) == h) else { continue };
+        if dests.iter().filter(|bc| bc.block(&func.dfg.value_lists) == h).count() != 1 {
+            continue;
+        }
+        let Some(back) = dests[di].args(&func.dfg.value_lists).map(|a| match a {
+            BlockArg::Value(v) => Some(func.dfg.resolve_aliases(v)),
+            _ => None,
+        }).collect::<Option<Vec<_>>>() else { continue };
+        if back.len() != params.len() {
+            continue;
+        }
+        // Index params: `i' = i + 1`, a constant entry value on every edge.
+        let idx: Vec<(usize, i64)> = (0..params.len())
+            .filter(|&k| lin(func, back[k], 0) == Lin { k: 1, t: vec![(params[k], 1)] })
+            .filter_map(|k| {
+                let e0 = iconst_of(func, entries[0][k])?;
+                entries.iter().all(|e| iconst_of(func, e[k]) == Some(e0)).then_some((k, e0))
+            })
+            .collect();
+        let single_entry = entries.len() == 1 && cfg.pred_iter(h).filter(|p| !la.is_in_loop(p.block, lp)).count() == 1;
+        for &(ki, i0) in &idx {
+            let i = params[ki];
+            for (kp, &p) in params.iter().enumerate() {
+                if kp == ki {
+                    continue;
+                }
+                // `p' = B + s * i`: split the back-edge form's `i` term off.
+                let f = lin(func, back[kp], 0);
+                let Some(&(_, s)) = f.t.iter().find(|&&(v, _)| v == i) else { continue };
+                if s == 0 || f.t.iter().any(|&(v, _)| v == p || params.contains(&v) && v != i) {
+                    continue;
+                }
+                let base = f.add(&Lin { k: 0, t: vec![(i, s)] }, -1);
+                // Every entry: p0 == B + s * (i0 - 1).
+                let want = base.add(&Lin { k: s.wrapping_mul(i0.wrapping_sub(1)), t: vec![] }, 1);
+                if entries.iter().all(|e| lin(func, e[kp], 0) == want) {
+                    out.push(Cand { h, latch: latch.inst, di, kp, ki, p, s, base, single_entry });
                 }
             }
         }
     }
+    out
+}
+
+pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
+    let edits: Vec<Cand> = find(func, an).into_iter().filter(|_| pliron_cfg::bisect("ivptr")).collect();
     let n = edits.len();
-    for (inst, di, kp, p, s) in edits {
+    for Cand { latch: inst, di, kp, p, s, .. } in edits {
         let mut cur = FuncCursor::new(func).at_inst(inst);
         let np = cur.ins().iadd_imm_s(p, s);
         let func = cur.func;
@@ -162,6 +190,96 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
         let mut args: Vec<BlockArg> = bc.args(&dfg.value_lists).collect();
         args[kp] = BlockArg::Value(np);
         *bc = cranelift_codegen::ir::BlockCall::new(blk, args, &mut dfg.value_lists);
+    }
+    if n > 0 {
+        an.invalidate(func);
+    }
+    n
+}
+
+/// x86-64 (`PLIRON_IVPTR_X64IDX=1`): an index `i` that at least two
+/// pointer params follow (`p = B + s * (i - 1)`, `s` 1, 2, 4 or 8, `B` one
+/// value plus a constant, one entry edge) keeps the addressing: each
+/// pointer param goes, and its uses read `B + (i << log2 s) + (k - s)`
+/// computed at the top of the header, which the backend folds into a
+/// `[B + i * s + d]` access. Runs ahead of `run`, which then bumps the
+/// pointers of the loops left over.
+pub fn run_index(func: &mut Function, an: &mut Analysis) -> usize {
+    let cands = find(func, an);
+    // Group by (header, index slot).
+    let mut groups: Vec<((Block, usize), Vec<Cand>)> = Vec::new();
+    for c in cands {
+        let ok_s = matches!(c.s, 1 | 2 | 4 | 8);
+        let ok_base = c.base.t.len() <= 1 && c.base.t.iter().all(|&(_, k)| k == 1);
+        if !(ok_s && ok_base && c.single_entry) {
+            continue;
+        }
+        let key = (c.h, c.ki);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.push(c),
+            None => groups.push((key, vec![c])),
+        }
+    }
+    // A pointer param is taken once (two index params can both describe it).
+    let mut taken: FxHashMap<Value, ()> = FxHashMap::default();
+    let mut per_header: FxHashMap<Block, Vec<usize>> = FxHashMap::default();
+    let mut alias: Vec<(Value, Value)> = Vec::new();
+    let mut n = 0;
+    for ((h, ki), g) in groups {
+        let g: Vec<Cand> = g.into_iter().filter(|c| !taken.contains_key(&c.p)).collect();
+        if g.len() < 2 || !pliron_cfg::bisect("ivptr-x64idx") {
+            continue;
+        }
+        let i = func.dfg.block_params(h)[ki];
+        let ty = func.dfg.value_type(i);
+        let top = func.layout.first_inst(h).expect("header has a terminator");
+        let mut shifted: FxHashMap<i64, Value> = FxHashMap::default();
+        for c in &g {
+            taken.insert(c.p, ());
+            let mut cur = FuncCursor::new(func).at_inst(top);
+            let sh = *shifted.entry(c.s).or_insert_with(|| {
+                if c.s == 1 {
+                    i
+                } else {
+                    let k = cur.ins().iconst(ty, c.s.trailing_zeros() as i64);
+                    cur.ins().ishl(i, k)
+                }
+            });
+            let mut v = match c.base.t.first() {
+                Some(&(b, _)) => cur.ins().iadd(b, sh),
+                None => sh,
+            };
+            let d = c.base.k.wrapping_sub(c.s);
+            if d != 0 {
+                v = cur.ins().iadd_imm_s(v, d);
+            }
+            per_header.entry(h).or_default().push(c.kp);
+            alias.push((c.p, v));
+            n += 1;
+        }
+    }
+    for (h, mut drop) in per_header {
+        drop.sort_unstable_by(|a, b| b.cmp(a));
+        drop.dedup();
+        let params: Vec<Value> = func.dfg.block_params(h).to_vec();
+        let preds: Vec<cranelift_codegen::ir::Inst> = an.cfg_dt_la(func).cfg.pred_iter(h).map(|p| p.inst).collect();
+        for inst in preds {
+            let dfg = &mut func.dfg;
+            for call in dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables) {
+                if call.block(&dfg.value_lists) == h {
+                    for &k in &drop {
+                        call.remove(k, &mut dfg.value_lists);
+                    }
+                }
+            }
+        }
+        for &k in &drop {
+            func.dfg.remove_block_param(params[k]);
+        }
+    }
+    // The params are detached now: their uses read the header's sums.
+    for (p, v) in alias {
+        func.dfg.change_to_alias(p, v);
     }
     if n > 0 {
         an.invalidate(func);
