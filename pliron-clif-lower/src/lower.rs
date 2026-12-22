@@ -9722,17 +9722,58 @@ impl<'a, 'b> FnLower<'a, 'b> {
             n if n.starts_with("pliron.va64.") => {
                 use pliron_clif_opt::vecsel::bitcast_to;
                 let (b8, w4, d2) = (clt::I8X16, clt::I32X4, clt::I64X2);
-                let mut c = |t: ClType, v: cranelift_codegen::ir::Value| {
-                    if self.b.func.dfg.value_type(v) == t { v } else { bitcast_to(&mut self.b, t, v) }
-                };
+                fn cast(b: &mut FunctionBuilder, t: ClType, v: ir::Value) -> ir::Value {
+                    if b.func.dfg.value_type(v) == t { v } else { bitcast_to(b, t, v) }
+                }
+                // A 64-bit vector widened to `i8x16` through `i64x2`.
+                fn wide(b: &mut FunctionBuilder, v: ir::Value) -> ir::Value {
+                    if b.func.dfg.value_type(v).bits() == 128 {
+                        return cast(b, clt::I8X16, v);
+                    }
+                    let w = bitcast_to(b, clt::I64, v);
+                    let w = b.ins().scalar_to_vector(clt::I64X2, w);
+                    bitcast_to(b, clt::I8X16, w)
+                }
                 let r = match &n["pliron.va64.".len()..] {
-                    "aese" => { let (x, y) = (c(b8, a[0]), c(b8, a[1])); self.b.ins().a64_aese(x, y) }
-                    "aesd" => { let (x, y) = (c(b8, a[0]), c(b8, a[1])); self.b.ins().a64_aesd(x, y) }
-                    "aesmc" => { let x = c(b8, a[0]); self.b.ins().a64_aesmc(x) }
-                    "aesimc" => { let x = c(b8, a[0]); self.b.ins().a64_aesimc(x) }
+                    // tbl: `out[i] = table[idx[i]]`, 0 past the table; tbx
+                    // keeps the passthru lane there. A 64-bit operand is
+                    // widened through `i64x2` (its upper lanes are dropped).
+                    op if op.starts_with("tbl") || op.starts_with("tbx") => {
+                        let nt: usize = op[3..].parse().unwrap();
+                        let ext = op.starts_with("tbx");
+                        let (pass, tabs) = if ext { (Some(a[0]), &a[1..1 + nt]) } else { (None, &a[..nt]) };
+                        let idx = wide(&mut self.b, a[a.len() - 1]);
+                        let tabs: Vec<_> = tabs.iter().map(|&t| wide(&mut self.b, t)).collect();
+                        let mut r = self.b.ins().swizzle(tabs[0], idx);
+                        for (k, &t) in tabs.iter().enumerate().skip(1) {
+                            let off = self.b.ins().iconst(clt::I8, (16 * k) as i64);
+                            let off = self.b.ins().splat(b8, off);
+                            let ik = self.b.ins().isub(idx, off);
+                            let s = self.b.ins().swizzle(t, ik);
+                            r = self.b.ins().bor(r, s);
+                        }
+                        if let Some(p) = pass {
+                            let p = wide(&mut self.b, p);
+                            let lim = self.b.ins().iconst(clt::I8, (16 * nt) as i64);
+                            let lim = self.b.ins().splat(b8, lim);
+                            let m = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, lim);
+                            r = self.b.ins().bitselect(m, r, p);
+                        }
+                        if rt.bits() == 128 {
+                            r
+                        } else {
+                            let w = bitcast_to(&mut self.b, d2, r);
+                            let lo = self.b.ins().extractlane(w, 0);
+                            return bitcast_to(&mut self.b, rt, lo);
+                        }
+                    }
+                    "aese" => { let (x, y) = (cast(&mut self.b, b8, a[0]), cast(&mut self.b, b8, a[1])); self.b.ins().a64_aese(x, y) }
+                    "aesd" => { let (x, y) = (cast(&mut self.b, b8, a[0]), cast(&mut self.b, b8, a[1])); self.b.ins().a64_aesd(x, y) }
+                    "aesmc" => { let x = cast(&mut self.b, b8, a[0]); self.b.ins().a64_aesmc(x) }
+                    "aesimc" => { let x = cast(&mut self.b, b8, a[0]); self.b.ins().a64_aesimc(x) }
                     "sha1h" => self.b.ins().a64_sha1h(a[0]),
                     op @ ("sha1c" | "sha1p" | "sha1m") => {
-                        let (x, z) = (c(w4, a[0]), c(w4, a[2]));
+                        let (x, z) = (cast(&mut self.b, w4, a[0]), cast(&mut self.b, w4, a[2]));
                         match op {
                             "sha1c" => self.b.ins().a64_sha1c(x, a[1], z),
                             "sha1p" => self.b.ins().a64_sha1p(x, a[1], z),
@@ -9740,7 +9781,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
                     }
                     op @ ("sha1su0" | "sha256h" | "sha256h2" | "sha256su1") => {
-                        let (x, y, z) = (c(w4, a[0]), c(w4, a[1]), c(w4, a[2]));
+                        let (x, y, z) = (cast(&mut self.b, w4, a[0]), cast(&mut self.b, w4, a[1]), cast(&mut self.b, w4, a[2]));
                         match op {
                             "sha1su0" => self.b.ins().a64_sha1su0(x, y, z),
                             "sha256h" => self.b.ins().a64_sha256h(x, y, z),
@@ -9749,21 +9790,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
                     }
                     op @ ("sha1su1" | "sha256su0") => {
-                        let (x, y) = (c(w4, a[0]), c(w4, a[1]));
+                        let (x, y) = (cast(&mut self.b, w4, a[0]), cast(&mut self.b, w4, a[1]));
                         match op {
                             "sha1su1" => self.b.ins().a64_sha1su1(x, y),
                             _ => self.b.ins().a64_sha256su0(x, y),
                         }
                     }
                     op @ ("sha512h" | "sha512h2" | "sha512su1") => {
-                        let (x, y, z) = (c(d2, a[0]), c(d2, a[1]), c(d2, a[2]));
+                        let (x, y, z) = (cast(&mut self.b, d2, a[0]), cast(&mut self.b, d2, a[1]), cast(&mut self.b, d2, a[2]));
                         match op {
                             "sha512h" => self.b.ins().a64_sha512h(x, y, z),
                             "sha512h2" => self.b.ins().a64_sha512h2(x, y, z),
                             _ => self.b.ins().a64_sha512su1(x, y, z),
                         }
                     }
-                    "sha512su0" => { let (x, y) = (c(d2, a[0]), c(d2, a[1])); self.b.ins().a64_sha512su0(x, y) }
+                    "sha512su0" => { let (x, y) = (cast(&mut self.b, d2, a[0]), cast(&mut self.b, d2, a[1])); self.b.ins().a64_sha512su0(x, y) }
                     "pmull64" => {
                         let x = self.b.ins().scalar_to_vector(d2, a[0]);
                         let y = self.b.ins().scalar_to_vector(d2, a[1]);

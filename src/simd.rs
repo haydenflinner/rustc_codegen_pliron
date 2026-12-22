@@ -1440,6 +1440,19 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            // aarch64 byte-table lookups `tbl1..4`/`tbx1..4` (`vqtbl1q_u8`, ...)
+            // as CLIF `swizzle`s (`lower.rs`, `pliron.va64.tbl*`). Without
+            // `PLIRON_A64_TBL` the 16-byte forms call `asm.rs` stubs and the
+            // 8-byte ones trap.
+            n if (n.starts_with("llvm.aarch64.neon.tbl") || n.starts_with("llvm.aarch64.neon.tbx"))
+                && (n.ends_with(".v16i8") || n.ends_with(".v8i8"))
+                && pliron_cfg::env_is("PLIRON_A64_TBL", "1")
+                && self.native(ret) =>
+            {
+                let op = n.split('.').nth(3).unwrap();
+                let xs: Vec<Value> = (0..args.len()).map(a).collect();
+                Some(self.intrinsic(&format!("pliron.va64.{op}"), ret, &xs))
+            }
             // aarch64 cryptographic extension (FEAT_AES/SHA1/SHA256/SHA512/PMULL):
             // one CLIF op each (`a64_*`, vendored Cranelift), one instruction on
             // aarch64. Without `PLIRON_A64_CRYPTO` they are calls to the

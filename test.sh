@@ -350,6 +350,22 @@ t_a64crypto() {
   done
 }
 
+t_a64tbl() {
+  # vqtbl{1..4}[q]_u8, vqtbx{1..4}[q]_u8, vtbl2_u8 and vtbx1_u8 against a
+  # scalar model; output equals stock rustc's at -O and -O0, with no stub
+  # left (the 8-byte forms were `brk #1`). PLIRON_A64_TBL=1 lowers them to
+  # CLIF `swizzle`; vtbx1_u8 also needs aarch64's 64-bit `bitselect`.
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  rustc --edition 2021 -O tests/a64tbl/main.rs -o $out/a64tbl-stock$exe || return 1
+  local o
+  for o in "-O" "-Copt-level=0"; do
+    PLIRON_A64_TBL=1 rustc $BE --edition 2021 $o tests/a64tbl/main.rs -o $out/a64tbl$exe || return 1
+    diff <($out/a64tbl-stock$exe) <($out/a64tbl$exe) || { echo "a64tbl: $o differs from stock" >&2; return 1; }
+    if $out/a64tbl$exe | grep -q "^mismatches [1-9]"; then echo "a64tbl: differs from the model" >&2; return 1; fi
+    if nm $out/a64tbl$exe | grep -q pliron_llvm_aarch64_neon_tb; then echo "a64tbl: $o left a stub call" >&2; return 1; fi
+  done
+}
+
 t_scopedna() {
   # PLIRON_SCOPED_NOALIAS=1 (opt-in): an inlined callee's `&mut` param is a
   # second name for the caller's memory inside the inlined body. A `&self`
@@ -2907,6 +2923,7 @@ want neonpair && t_neonpair
 want pmull && t_pmull
 want rshrn && t_rshrn
 want a64crypto && t_a64crypto
+want a64tbl && t_a64tbl
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

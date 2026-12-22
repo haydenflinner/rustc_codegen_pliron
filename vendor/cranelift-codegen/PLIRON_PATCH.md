@@ -5473,3 +5473,9 @@ rules next to `x64_fcmp_256`):
   1.51x LLVM's instructions, 2.45x -> 1.017x cycles.
 - Test stanza `a64crypto` (every op against an ARM-pseudocode model, a
   SHA-256 compression loop; -O and -O0).
+
+## aarch64 `bitselect` on 64-bit vectors (2026-12-22)
+
+(`src/isa/aarch64/lower.isle`, next to the `ty_vec128` rule): `bsl Vd.8B`.
+stdarch's `vtbx1_u8` is a `simd_select` on `uint8x8_t`; the backend had
+no rule and failed with "should be implemented in ISLE". Stanza `a64tbl`.

@@ -3171,6 +3171,11 @@
 (rule 1 (lower (bitselect (ty_vec128 ty) c x y))
         (bsl ty c x y))
 
+;; PLIRON: 64-bit vectors too (`bsl Vd.8B`): stdarch's `vtbx1_u8` selects
+;; with `simd_select` on `uint8x8_t`, which reached here unlowered.
+(rule 3 (lower (bitselect (ty_vec64 ty) c x y))
+        (bsl ty c x y))
+
 ;;;; Rules for `ireduce` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; T -> I{64,32,16,8}: We can simply pass through the value: values
