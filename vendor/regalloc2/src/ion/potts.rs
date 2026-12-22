@@ -398,10 +398,14 @@ impl<'a, F: Function> Env<'a, F> {
             let Some((src, dst)) = self.func.pliron_move(inst) else { continue };
             let (vs, vd) = (VRegIndex::new(src.vreg()), VRegIndex::new(dst.vreg()));
             if vs == vd || overlap[vs.index()] || overlap[vd.index()] {
+                explain!("potts copy {:?}: v{} -> v{} skipped (overlap)", inst, vs.index(), vd.index());
                 continue;
             }
             let (ps, pd) = (ProgPoint::before(inst), ProgPoint::after(inst));
-            let (Some(rs), Some(rd)) = (self.rehome_lr_at(vs, ps), self.rehome_lr_at(vd, pd)) else { continue };
+            let (Some(rs), Some(rd)) = (self.rehome_lr_at(vs, ps), self.rehome_lr_at(vd, pd)) else {
+                explain!("potts copy {:?}: v{} -> v{} skipped (no range)", inst, vs.index(), vd.index());
+                continue;
+            };
             let (as_, ad) = (self.get_alloc_for_range(rs.index), self.get_alloc_for_range(rd.index));
             if as_ == ad {
                 continue;
@@ -429,19 +433,19 @@ impl<'a, F: Function> Env<'a, F> {
             let a = ib[lr.range.from.inst().index()].index();
             let b = ib[ProgPoint::from_index(lr.range.to.to_index() - 1).inst().index()].index();
             if (a..=b).any(|blk| !csr_blocks[blk]) {
-                return false;
+                { explain!("potts copy v{}: refuse r1", v.index()); return false }
             }
         }
         if self.ctx.pregs[preg.index()].is_stack || self.ctx.vregs[v].ranges.len() != 1 {
-            return false;
+            { explain!("potts copy v{}: refuse r2", v.index()); return false }
         }
         let r = &self.ctx.ranges[lr.index];
         if self.ctx.bundles[r.bundle].limit.is_some() {
-            return false;
+            { explain!("potts copy v{}: refuse r3", v.index()); return false }
         }
         let from = self.get_alloc_for_range(lr.index);
         if from.as_reg().is_none() {
-            return false;
+            { explain!("potts copy v{}: refuse r4", v.index()); return false }
         }
         // Defined by an instruction inside the range (not a block parameter),
         // every operand plain.
@@ -449,20 +453,20 @@ impl<'a, F: Function> Env<'a, F> {
         for u in r.uses.iter() {
             match u.operand.constraint() {
                 OperandConstraint::Any | OperandConstraint::Reg => {}
-                _ => return false,
+                _ => { explain!("potts copy v{}: refuse r10 constraint {:?}", v.index(), u.operand); return false }
             }
             if u.operand.kind() == OperandKind::Def {
                 has_def = true;
             }
         }
         if !has_def {
-            return false;
+            { explain!("potts copy v{}: refuse r5", v.index()); return false }
         }
         // Not a branch argument.
         let outs = &self.ctx.blockparam_outs;
         let lo = outs.partition_point(|o| o.from_vreg < v);
         if outs.get(lo).is_some_and(|o| o.from_vreg == v) {
-            return false;
+            { explain!("potts copy v{}: refuse r6", v.index()); return false }
         }
         // Pareto over the range's copies.
         let mut gain = 0i32;
@@ -476,21 +480,21 @@ impl<'a, F: Function> Env<'a, F> {
             } else {
                 continue;
             };
-            let Some(oe) = self.rehome_lr_at(other, at) else { return false };
+            let Some(oe) = self.rehome_lr_at(other, at) else { explain!("potts copy v{}: refuse r11", v.index()); return false };
             let oa = self.get_alloc_for_range(oe.index);
             if oa == from {
-                return false;
+                { explain!("potts copy v{}: refuse r7", v.index()); return false }
             }
             if oa == to {
                 gain += 1;
             }
         }
         if gain <= 0 {
-            return false;
+            { explain!("potts copy v{}: refuse r8", v.index()); return false }
         }
         let key = LiveRangeKey::from_range(&lr.range);
         if self.ctx.pregs[preg.index()].allocations.btree.contains_key(&key) {
-            return false;
+            { explain!("potts copy v{}: refuse r9", v.index()); return false }
         }
         if !crate::potts_take() {
             return false;

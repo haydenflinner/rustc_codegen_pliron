@@ -629,6 +629,8 @@ range defined by an instruction (no block parameter, no branch argument)
 takes the other side's register when free over the range; kept only when
 no copy of that range stops being an identity. `pliron_potts_counts()`
 reports how many values / copy ranges were relabelled (rafuzz prints it).
+`PLIRON_RA_EXPLAIN` prints why a copy is left (`potts copy vN: refuse rK`,
+the numbered checks of `potts_copy_try`; `skipped (overlap|no range)`).
 
 ## `PLIRON_RA2_MAXSPLITS=<n>` (default 4 since 2026-11-20, upstream 2)
 
