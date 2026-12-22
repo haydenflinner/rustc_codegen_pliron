@@ -882,6 +882,9 @@ struct PeepOpts {
     btr2: bool,
     /// Branch-over-branch fold (`PLIRON_WASM_BOB=1`; `wpeep_elide::bob_round`).
     bob: bool,
+    /// Empty `if` arms and `!= 0` tests before `if`/`br_if`/`select`
+    /// (`PLIRON_WASM_IFARM=1`; `wpeep_elide::ifarm_round`).
+    ifarm: bool,
     /// Decode `0xfd` (SIMD) opcodes instead of skipping the body
     /// (`PLIRON_WASM_PEEP_SIMD=1`, N3). SIMD instructions are opaque to
     /// every rewrite (unknown to their effect tables, a clobber for
@@ -916,6 +919,7 @@ impl PeepOpts {
             deadtail: pliron_cfg::env_is("PLIRON_WASM_DEADTAIL", "1"),
             btr2: pliron_cfg::env_is("PLIRON_WASM_BTR2", "1"),
             bob: pliron_cfg::env_is("PLIRON_WASM_BOB", "1"),
+            ifarm: pliron_cfg::env_is("PLIRON_WASM_IFARM", "1"),
             simd: pliron_cfg::env_is("PLIRON_WASM_PEEP_SIMD", "1"),
             v128_sig: false,
         }
@@ -5597,6 +5601,22 @@ fn peep_body_opts(
         }
         wtrace!("bob", ins);
     }
+    // `PLIRON_WASM_IFARM=1`: empty `if` arms and `!= 0` tests (after
+    // `bob`, whose compares it may flip back as `Op1`).
+    if opts.ifarm {
+        let anchor = |s: usize| prel.iter().any(|&(pp, _)| pp == s);
+        let before = ins.clone();
+        if wpeep_elide::ifarm_round(b, &mut ins, anchor) > 0 {
+            if let Err(e) = wpeep_elide::wellformed(b, &ins) {
+                if opts.audit_panic {
+                    panic!("wpeep ifarm: rejected in {}: {e}", opts.tag);
+                }
+                tracing::debug!(target: "pliron::wasm", "wpeep ifarm: reverted in {}: {e}", opts.tag);
+                ins = before;
+            }
+        }
+        wtrace!("ifarm", ins);
+    }
     let mut nb = Vec::with_capacity(p);
     leb(&mut nb, groups.len() as u32);
     for &(c, t) in &groups {
@@ -6508,6 +6528,7 @@ mod wpeep_tests {
             deadtail: false,
             btr2: false,
             bob: false,
+            ifarm: false,
             simd: false,
             v128_sig: false,
         }
@@ -8112,6 +8133,82 @@ mod wpeep_tests {
         );
         let out = peep_body_opts(&self_br, &[], &[], 0, &opts_bob()).unwrap();
         assert_eq!(count_seq(&out, &[0x02, 0x40]), 1, "{out:02x?}");
+    }
+
+    fn opts_ifarm(on: bool) -> PeepOpts {
+        let mut o = opts(false, false);
+        o.ifarm = on;
+        o.audit_panic = true;
+        o
+    }
+
+    const STORE: [u8; 7] = [0x20, 0x01, 0x20, 0x00, 0x36, 0x02, 0x00]; // get 1; get 0; i32.store
+
+    // `x != 0` before `if`/`br_if`/`select`, and `eqz; eqz`, go.
+    #[test]
+    fn ifarm_drops_nonzero_tests() {
+        for (test, consumer) in [
+            (&[0x41u8, 0x00, 0x47][..], &[0x04u8, 0x40][..]), // const 0; ne; if
+            (&[0x45, 0x45][..], &[0x04, 0x40][..]),          // eqz; eqz; if
+            (&[0x41, 0x00, 0x47][..], &[0x0d, 0x00][..]),     // const 0; ne; br_if 0
+        ] {
+            let mut ins = vec![0x02, 0x40, 0x20, 0x00];
+            ins.extend_from_slice(test);
+            ins.extend_from_slice(consumer);
+            ins.extend_from_slice(&STORE);
+            if consumer[0] == 0x04 {
+                ins.push(0x0b);
+            }
+            ins.push(0x0b);
+            let b = body(2, &ins);
+            let off = peep_body_opts(&b, &[], &[], 0, &opts_ifarm(false)).unwrap();
+            assert!(has_seq(&off, test), "shape gone without the rule: {off:02x?}");
+            let out = peep_body_opts(&b, &[], &[], 0, &opts_ifarm(true)).unwrap();
+            let mut want = vec![0x20, 0x00];
+            want.extend_from_slice(consumer);
+            assert!(has_seq(&out, &want), "{out:02x?}");
+        }
+        // `select`'s condition too.
+        let b = body(2, &[0x20, 0x00, 0x20, 0x01, 0x20, 0x00, 0x41, 0x00, 0x47, 0x1b, 0x21, 0x00]);
+        let out = peep_body_opts(&b, &[], &[], 0, &opts_ifarm(true)).unwrap();
+        assert!(has_seq(&out, &[0x20, 0x00, 0x1b]), "{out:02x?}");
+    }
+
+    // `if; A; else; end` -> `if; A; end`.
+    #[test]
+    fn ifarm_drops_empty_else() {
+        let mut ins = vec![0x20, 0x00, 0x04, 0x40];
+        ins.extend_from_slice(&STORE);
+        ins.extend_from_slice(&[0x05, 0x0b]);
+        let b = body(2, &ins);
+        let off = peep_body_opts(&b, &[], &[], 0, &opts_ifarm(false)).unwrap();
+        assert_eq!(count_seq(&off, &[0x05, 0x0b]), 1, "{off:02x?}");
+        let out = peep_body_opts(&b, &[], &[], 0, &opts_ifarm(true)).unwrap();
+        assert_eq!(count_seq(&out, &[0x05]), 0, "{out:02x?}");
+        assert!(has_seq(&out, &[0x36, 0x02, 0x00, 0x0b]), "{out:02x?}");
+    }
+
+    // `a < b; if; else; B; end` -> `a >= b; if; B; end`; an `eqz`
+    // condition goes; a plain value keeps its `else`.
+    #[test]
+    fn ifarm_flips_empty_then() {
+        for (cond, want) in [
+            (&[0x20u8, 0x00, 0x20, 0x01, 0x49][..], &[0x20u8, 0x00, 0x20, 0x01, 0x4f, 0x04, 0x40][..]),
+            (&[0x20, 0x00, 0x45][..], &[0x20, 0x00, 0x04, 0x40][..]),
+        ] {
+            let mut ins = cond.to_vec();
+            ins.extend_from_slice(&[0x04, 0x40, 0x05]);
+            ins.extend_from_slice(&STORE);
+            ins.push(0x0b);
+            let out = peep_body_opts(&body(2, &ins), &[], &[], 0, &opts_ifarm(true)).unwrap();
+            assert!(has_seq(&out, want), "{out:02x?}");
+            assert_eq!(count_seq(&out, &[0x05]), 0, "{out:02x?}");
+        }
+        let mut ins = vec![0x20, 0x00, 0x04, 0x40, 0x05];
+        ins.extend_from_slice(&STORE);
+        ins.push(0x0b);
+        let out = peep_body_opts(&body(2, &ins), &[], &[], 0, &opts_ifarm(true)).unwrap();
+        assert!(has_seq(&out, &[0x04, 0x40, 0x05]), "kept: {out:02x?}");
     }
 
     // `br 2` across three void blocks folds too.

@@ -617,6 +617,117 @@ fn invert_icmp(op: u8) -> Option<u8> {
     })
 }
 
+/// `if`-arm and test canonicalization (`PLIRON_WASM_IFARM`), run last:
+///
+/// - `{i32.const 0; i32.ne | i32.eqz; i32.eqz}` right before an `if`,
+///   `br_if` or `select` goes: each consumer tests its i32 operand for
+///   non-zero itself.
+/// - An empty `else` arm of a void `if` goes (`else; end` -> `end`).
+/// - An empty then-arm of a void `if` whose condition is an integer
+///   compare or an `eqz` (`c; if; else; B; end`) becomes `!c; if; B; end`:
+///   the compare flips (`lt_u` to `ge_u`) or the `eqz` goes.
+///
+/// waffle's emitter writes these: an arm that held only block-parameter
+/// moves the coalescer removed, and a `!= 0` test lowered from CLIF's
+/// `icmp ne x, 0` feeding a `brif`. No rewrite moves a label: the `if`
+/// keeps its level, so no branch depth changes. Instructions anchored by a
+/// `local.get` prelude are never deleted. Returns the number of rewrites.
+pub(super) fn ifarm_round(
+    b: &[u8],
+    ins: &mut Vec<(WPeek, usize, usize, usize)>,
+    is_anchor: impl Fn(usize) -> bool,
+) -> u32 {
+    let live = |k: WPeek| !matches!(k, WPeek::Del | WPeek::Nop(_));
+    let prev_live = |ins: &[(WPeek, usize, usize, usize)], from: usize| {
+        (0..from).rev().find(|&x| live(ins[x].0))
+    };
+    let other = |ins: &[(WPeek, usize, usize, usize)], x: usize, op: u8| {
+        matches!(ins[x].0, WPeek::Other) && b.get(ins[x].1) == Some(&op)
+    };
+    let eqz = |ins: &[(WPeek, usize, usize, usize)], x: usize| {
+        matches!(ins[x].0, WPeek::Eqz) || other(ins, x, 0x45)
+    };
+    let ctl = |ins: &[(WPeek, usize, usize, usize)], x: usize, op: u8| {
+        matches!(ins[x].0, WPeek::Ctl) && b.get(ins[x].1) == Some(&op)
+    };
+    let void_if = |ins: &[(WPeek, usize, usize, usize)], x: usize| {
+        ctl(ins, x, 0x04) && b.get(ins[x].1 + 1) == Some(&0x40) && ins[x].2 == ins[x].1 + 2
+    };
+    let mut n = 0u32;
+    // Tests before a consumer that only asks "non-zero?".
+    for i in 0..ins.len() {
+        let consumer = match ins[i].0 {
+            WPeek::Ctl => matches!(b.get(ins[i].1), Some(0x04 | 0x0d)),
+            WPeek::BrIf(_) => true,
+            WPeek::Other => matches!(b.get(ins[i].1), Some(0x1b | 0x1c)),
+            _ => false,
+        };
+        if !consumer {
+            continue;
+        }
+        let Some(c) = prev_live(ins, i) else { continue };
+        let Some(p) = prev_live(ins, c) else { continue };
+        let zero = |x: usize| {
+            other(ins, x, 0x41) && ins[x].2 == ins[x].1 + 2 && b[ins[x].1 + 1] == 0
+        };
+        let redundant = (other(ins, c, 0x47) && zero(p)) || (eqz(ins, c) && eqz(ins, p));
+        if redundant && !is_anchor(ins[c].1) && !is_anchor(ins[p].1) {
+            ins[c].0 = WPeek::Del;
+            ins[p].0 = WPeek::Del;
+            n += 1;
+        }
+    }
+    // Empty arms.
+    let mut open: Vec<usize> = Vec::new();
+    for i in 0..ins.len() {
+        if !matches!(ins[i].0, WPeek::Ctl) {
+            continue;
+        }
+        match b.get(ins[i].1).copied() {
+            Some(0x02 | 0x03 | 0x04) => open.push(i),
+            Some(0x0b) => {
+                open.pop();
+            }
+            Some(0x05) => {
+                let Some(&o) = open.last() else { continue };
+                if !void_if(ins, o) || is_anchor(ins[i].1) {
+                    continue;
+                }
+                let next = (i + 1..ins.len()).find(|&x| live(ins[x].0));
+                if next.is_some_and(|x| ctl(ins, x, 0x0b)) {
+                    ins[i].0 = WPeek::Del;
+                    n += 1;
+                    continue;
+                }
+                if prev_live(ins, i) != Some(o) {
+                    continue;
+                }
+                let Some(c) = prev_live(ins, o) else { continue };
+                if is_anchor(ins[c].1) {
+                    continue;
+                }
+                let flip = match ins[c].0 {
+                    WPeek::Eqz => Some(WPeek::Del),
+                    WPeek::Other if b[ins[c].1] == 0x45 => Some(WPeek::Del),
+                    WPeek::Other => invert_icmp(b[ins[c].1]).map(WPeek::Op1),
+                    WPeek::Op1(op) => invert_icmp(op).map(WPeek::Op1),
+                    _ => None,
+                };
+                if let Some(k) = flip {
+                    ins[c].0 = k;
+                    ins[i].0 = WPeek::Del;
+                    n += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if n > 0 {
+        ins.retain(|it| !matches!(it.0, WPeek::Del));
+    }
+    n
+}
+
 /// Branch over branch (N9 #2, `PLIRON_WASM_BOB=1`):
 /// `block; S; br_if 0; br K; end` with `S` straight-line becomes
 /// `S'; br_if K-1`, where `S'` ends in the inverted test: an integer
