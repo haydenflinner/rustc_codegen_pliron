@@ -147,6 +147,9 @@ type Shape = (fn(&mut Module) -> (Signature, FunctionBody), fn(u32, u32) -> u32)
 
 fn run(on: bool, shape: Shape) -> usize {
     let _g = ENV.lock().unwrap();
+    // The shapes are the `block`+`br_if` form WBRIF (default on) gives;
+    // a run under `PLIRON_WBRIF=0` (an off-switch gate) keeps the `if`s.
+    std::env::remove_var("PLIRON_WBRIF");
     if on {
         std::env::set_var("PLIRON_WASM_BLKHOIST", "1");
     } else {
