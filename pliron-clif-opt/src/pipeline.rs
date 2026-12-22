@@ -5728,7 +5728,19 @@ fn s_slotmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
 // `call %Mem{cpy,move,set}(dst, src, iconst n)` for small n becomes inline
 // unaligned load/store chunks — rustc's element-wise copy intrinsics reach
 // CLIF with a runtime len that only folds to `iconst` here.
+/// `mintrip` was measured on aarch64 (blind-sig's `SmallVec` fills). On
+/// x86-64 the 8-app bench plus appbench-ext loses nothing with it off and
+/// tiny_skia_2d gains 1.27% exact instructions, lz4 0.28%
+/// (`docs/history/2026-12-22-x64-appbench-ext-attrib.md` §2.3), so it is
+/// off there; `PLIRON_MINTRIP_X64=1` turns it on.
+fn mintrip_target(p: &Pipe) -> bool {
+    !p.target.is_x64() || pliron_cfg::env_is("PLIRON_MINTRIP_X64", "1")
+}
+
 fn s_mintrip(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !mintrip_target(p) {
+        return 0;
+    }
     let k = crate::mintrip::run(&mut p.clctx.func, an);
     if k > 0 {
         p.dump("mintrip");

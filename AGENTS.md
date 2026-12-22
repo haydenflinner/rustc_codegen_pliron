@@ -1244,6 +1244,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   `.text` -56.5 KB, ctime -10.1 KB. aarch64 held-out `=0` is mixed within
   0.7% (html -0.66%, compression +0.14%), so it stays on there
   (`pipeline::vec_loadfwd_target`, `docs/history/2026-12-21-x64-rerating.md`).
+- `PLIRON_MINTRIP` (default on, `=0` off) is not run on x86-64 since
+  2026-12-22 (`PLIRON_MINTRIP_X64=1` turns it on there;
+  `pipeline::mintrip_target`). It was measured on aarch64 (blind-sig's
+  `SmallVec` fills). The x86-64 off-switch sweep: tiny_skia_2d -1.27%,
+  lz4_roundtrip -0.28% exact instructions, no app worse, `.text` -1.5 KB
+  (8 apps) and -1.2 KB (appbench-ext)
+  (`docs/history/2026-12-22-x64-appbench-ext-attrib.md` §2.3).
 - `PLIRON_IDIOM2=1` (opt-in, 2026-12-21, measured mixed) — step
   `loopidiom2` after `bcheck`: `loopidiom` again ahead of `loopvec`. The
   first run bails on a fill loop that still passes its invariant base and
