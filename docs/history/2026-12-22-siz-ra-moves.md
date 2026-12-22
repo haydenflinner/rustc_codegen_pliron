@@ -156,7 +156,32 @@ no longer exists under it:
 - the `spills` stanza's frame-info legs;
 - `repro_serde_json`.
 
-Crates tier 2 with both on: see the flip commit.
+Crates tier 2 with both on: 34/34, no pliron-only failure. Both knobs
+were flipped in `0966df53`. `ARGREMAT` is on for aarch64 only, where it
+was measured (`=1` turns it on for any target). `EDGESINK` is on for
+every target, but it was not measured on x86-64.
+
+`ctime.py --runs 1` at `0966df53` gives SIZ (14 inputs) 1.079x ->
+1.073x, a total of 4,088,954 B (-35.7 KB). The card with the wasm module
+is 1.070, rating 95.1 (was 94.7). The inputs that moved:
+
+| input | LLVM B | pliron B | SIZ | delta B |
+|---|---:|---:|---:|---:|
+| num-bigint | 121,428 | 166,508 | 1.371x | -1,872 |
+| aho-corasick | 120,824 | 150,184 | 1.243x | -1,240 |
+| regex-automata | 503,816 | 623,046 | 1.237x | -6,012 |
+| serde-json | 60,048 | 73,352 | 1.222x | -552 |
+| kernels | 29,468 | 35,356 | 1.200x | -80 |
+| miniz-oxide | 37,756 | 43,944 | 1.164x | -240 |
+| regex-syntax | 218,052 | 240,870 | 1.105x | -1,960 |
+| futures-util | 3,692 | 3,700 | 1.002x | -32 |
+| serde-derive | 1,865,008 | 1,778,544 | 0.954x | -14,720 |
+| syn | 1,013,504 | 667,612 | 0.659x | -8,984 |
+
+The wasm inputs did not change, because neither pass runs there.
+
+The same run's CMP read 1.152x, but that number is not usable: `kernels`
+read 8.84x, a cold step cache after the release rebuild.
 
 ## 4. What is left
 
