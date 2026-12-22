@@ -38,6 +38,17 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-21 (`docs/history/2026-12-21-wasm-strwork-div64.md`): on a
+    // target with no one-instruction i64 multiply-high (wasm32), an i64
+    // division by a constant that `divconst` cannot narrow stays
+    // `i64.div_u`/`rem_u`/`div_s`/`rem_s` instead of a ~60-op magic
+    // multiply built from four 32-bit products (`divconst` and the
+    // egraph's `arithmetic.isle` rules), as LLVM's wasm backend keeps it.
+    // dragon's `format_exact` divides by 10^9 113 times a call
+    // (`div_2pow10`): wasm strwork +8.2% -> +2.3% against LLVM, the other
+    // 15 kernels within noise, module -366 B. Native never sets it. Off
+    // switch: `PLIRON_WASM_DIV64=0`.
+    "PLIRON_WASM_DIV64",
     // 2026-12-21 (`docs/history/2026-12-21-sortw-reverse-vec.md`): native
     // `sortw` ran 1.305x LLVM's instructions, almost all in
     // `slice::reverse` (ipnsort reverses a descending run). The reverse
