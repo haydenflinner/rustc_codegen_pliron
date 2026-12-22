@@ -726,13 +726,23 @@ impl<'a> Context<'a> {
         let n_params = self.body.blocks[self.body.entry].params.len();
         let mut inter = vec![Bitset::default(); n];
 
+        // PLIRON (`PLIRON_WCOAL_VAL=1`): value-level interference of the
+        // values on edge transfers, for `coalesce_edge_copies`.
+        let mut vi = VInter::new(self);
         for &block in self.cfg.rpo.values() {
             let mut state = HoleLive::default();
+            if let Some(vi) = vi.as_mut() {
+                vi.live.clear();
+            }
             for id in self.block_end_live[block].iter() {
                 let v = self
                     .body
                     .resolve_alias(self.cross_blocks.value(CrossBlockId::new(id)));
-                state.add_val(&mut inter, &self.results, v);
+                if state.add_val(&mut inter, &self.results, v) {
+                    if let Some(vi) = vi.as_mut() {
+                        vi.on_live(v, &state.vals);
+                    }
+                }
             }
             let mut term_uses = Vec::new();
             self.body.blocks[block]
@@ -740,7 +750,11 @@ impl<'a> Context<'a> {
                 .visit_uses(|u| term_uses.push(u));
             for u in term_uses {
                 for_each_local_value(self.body, self.trees, u, |v| {
-                    state.add_val(&mut inter, &self.results, v);
+                    if state.add_val(&mut inter, &self.results, v) {
+                        if let Some(vi) = vi.as_mut() {
+                            vi.on_live(v, &state.vals);
+                        }
+                    }
                 });
             }
             for &inst in self.body.blocks[block].insts.iter().rev() {
@@ -748,11 +762,19 @@ impl<'a> Context<'a> {
                     continue;
                 }
                 state.mark_against_live(&mut inter, &self.results, inst);
+                if let Some(vi) = vi.as_mut() {
+                    vi.on_live(inst, &state.vals);
+                    vi.live.remove(&inst);
+                }
                 state.del_val(&self.results, inst);
                 if let ValueDef::Operator(_, args, _) = &self.body.values[inst] {
                     for &arg in &self.body.arg_pool[*args] {
                         for_each_local_value(self.body, self.trees, arg, |v| {
-                            state.add_val(&mut inter, &self.results, v);
+                            if state.add_val(&mut inter, &self.results, v) {
+                                if let Some(vi) = vi.as_mut() {
+                                    vi.on_live(v, &state.vals);
+                                }
+                            }
                         });
                     }
                 }
@@ -765,9 +787,15 @@ impl<'a> Context<'a> {
             // it on the edge copy (pulldown-cmark cgu=1 GenericShunt::next).
             for &(_, param) in &self.body.blocks[block].params {
                 state.mark_against_live(&mut inter, &self.results, param);
+                if let Some(vi) = vi.as_mut() {
+                    vi.on_live(param, &state.vals);
+                }
             }
             for (idx, &(_, p1)) in self.body.blocks[block].params.iter().enumerate() {
                 for &(_, p2) in &self.body.blocks[block].params[idx + 1..] {
+                    if let Some(vi) = vi.as_mut() {
+                        vi.pair(p1, p2);
+                    }
                     for &l1 in &self.results.values[p1] {
                         for &l2 in &self.results.values[p2] {
                             HoleLive::mark_pair(&mut inter, l1, l2);
@@ -784,7 +812,11 @@ impl<'a> Context<'a> {
         // local of a block parameter with the local of an argument passed
         // to it when the two do not interfere, so the transfer on that
         // edge is `local.get L; local.set L` (skipped by the emitter).
-        let rep_of = self.coalesce_edge_copies(&mut inter, n_params);
+        let vi = vi.filter(|vi| !vi.over);
+        let (rep_of, moves) = self.coalesce_edge_copies(&mut inter, n_params, vi.as_ref());
+        for (v, l) in moves {
+            self.results.values[v] = smallvec![Local::new(l)];
+        }
 
         let mut mapping: Vec<Local> = (0..n).map(Local::new).collect();
         for i in 0..n {
@@ -854,6 +886,64 @@ impl<'a> Context<'a> {
     }
 }
 
+/// PLIRON (reporting, `PLIRON_WASM_COALSTATS`): edge copies whose locals
+/// interfere, split by why: the parameter's old value is still read after
+/// the argument is defined in the predecessor (`LOST`: a real conflict),
+/// it is not (`PACK`: the conflict comes from other values sharing the
+/// locals), or the argument is not defined in the predecessor (`OTHER`).
+pub static EDGE_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static EDGE_PACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static EDGE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl<'a> Context<'a> {
+    fn classify_edge_copies(&self, vpairs: &[(Block, Value, Value)], inter: &[Bitset]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for &(b, a, p) in vpairs {
+            let (Some(la), Some(lp)) = (
+                self.results.values[a].first().map(|l| l.index()),
+                self.results.values[p].first().map(|l| l.index()),
+            ) else {
+                continue;
+            };
+            if !inter[la].contains(lp as u32) && !inter[lp].contains(la as u32) {
+                continue;
+            }
+            let insts = &self.body.blocks[b].insts;
+            let Some(k) = insts.iter().position(|&iv| iv == a) else {
+                EDGE_OTHER.fetch_add(1, Relaxed);
+                continue;
+            };
+            let mut live = self
+                .cross_blocks
+                .get(p)
+                .is_some_and(|id| self.block_end_live[b].contains(id.as_u32()));
+            let reads_p = |u: Value| {
+                let mut hit = false;
+                for_each_local_value(self.body, self.trees, u, |v| hit |= v == p);
+                hit
+            };
+            for &iv in &insts[k + 1..] {
+                if live {
+                    break;
+                }
+                if is_tree_or_remat(iv, self.trees) {
+                    continue;
+                }
+                if let ValueDef::Operator(_, args, _) = &self.body.values[iv] {
+                    live |= self.body.arg_pool[*args].iter().any(|&u| reads_p(u));
+                }
+            }
+            if !live {
+                let mut uses = Vec::new();
+                self.body.blocks[b].terminator.visit_uses(|u| uses.push(u));
+                // The argument passed to `p` itself is not a read of `p`.
+                live = uses.iter().any(|&u| reads_p(u));
+            }
+            if live { &EDGE_LOST } else { &EDGE_PACK }.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// PLIRON: counters for `PLIRON_WCOAL_EDGE` (read by the backend's
 /// `PLIRON_WASM_COALSTATS` report): edge transfers whose argument and
 /// parameter sit in different locals, how many of those pairs did not
@@ -877,12 +967,18 @@ impl<'a> Context<'a> {
     /// a slot; transfers are emitted on their own edge, after the branch,
     /// reading every argument before writing any parameter. Returns each
     /// local's representative (itself when the knob is off).
-    fn coalesce_edge_copies(&self, inter: &mut [Bitset], n_params: usize) -> Vec<usize> {
+    fn coalesce_edge_copies(
+        &self,
+        inter: &mut [Bitset],
+        n_params: usize,
+        vi: Option<&VInter>,
+    ) -> (Vec<usize>, Vec<(Value, usize)>) {
         let n = inter.len();
         let mut rep: Vec<usize> = (0..n).collect();
+        let mut moved: HashMap<Value, usize> = HashMap::default();
         // PLIRON: default on since 2026-11-17 (`=0` off).
         if std::env::var_os("PLIRON_WCOAL_EDGE").is_some_and(|v| v == "0") {
-            return rep;
+            return (rep, Vec::new());
         }
         fn find(rep: &mut [usize], mut x: usize) -> usize {
             while rep[x] != x {
@@ -897,7 +993,10 @@ impl<'a> Context<'a> {
                 _ => None,
             }
         };
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut pairs: Vec<(usize, usize, Value, Value)> = Vec::new();
+        // Reporting only (`PLIRON_WASM_COALSTATS`): why pairs interfere.
+        let diag = std::env::var_os("PLIRON_WASM_COALSTATS").is_some();
+        let mut vpairs: Vec<(Block, Value, Value)> = Vec::new();
         for &block in self.cfg.rpo.values() {
             self.body.blocks[block].terminator.visit_targets(|t| {
                 for (i, &arg) in t.args.iter().enumerate() {
@@ -911,21 +1010,43 @@ impl<'a> Context<'a> {
                             && self.results.locals[Local::new(la)]
                                 == self.results.locals[Local::new(lp)]
                         {
-                            pairs.push((la, lp));
+                            pairs.push((la, lp, a, p));
+                            if diag {
+                                vpairs.push((block, a, p));
+                            }
                         }
                     }
                 }
             });
         }
+        if diag {
+            self.classify_edge_copies(&vpairs, inter);
+        }
         let (mut copies, mut nonint, mut merged) = (0u64, 0u64, 0u64);
-        for (la, lp) in pairs {
+        for (la, lp, a, p) in pairs {
             copies += 1;
+            let (la, lp) = (*moved.get(&a).unwrap_or(&la), *moved.get(&p).unwrap_or(&lp));
             let (ra, rp) = (find(&mut rep, la), find(&mut rep, lp));
             if ra == rp {
                 merged += 1; // an earlier merge already joined them
                 continue;
             }
             if inter[ra].contains(rp as u32) || inter[rp].contains(ra as u32) {
+                // PLIRON (`PLIRON_WCOAL_VAL=1`): the locals interfere, often
+                // only through other values packed into them. Move one of
+                // the two values into the other's local when no value it
+                // interferes with sits there.
+                if let Some(vi) = vi {
+                    for (x, to) in [(a, rp), (p, ra)] {
+                        if vi.can_move(x, to, n_params, &moved, &mut rep, &self.results) {
+                            vi.mark_moved(x, to, inter, &moved, &mut rep, &self.results);
+                            moved.insert(x, to);
+                            merged += 1;
+                            EDGE_VMOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
                 continue;
             }
             nonint += 1;
@@ -955,8 +1076,172 @@ impl<'a> Context<'a> {
         EDGE_COPIES.fetch_add(copies, Relaxed);
         EDGE_NONINTERF.fetch_add(nonint, Relaxed);
         EDGE_MERGED.fetch_add(merged, Relaxed);
-        rep
+        (rep, moved.into_iter().collect())
     }
+}
+
+/// PLIRON (`PLIRON_WCOAL_VAL=1`, opt-in): value-level interference for the
+/// values on edge transfers whose locals differ. `coalesce_holes` marks
+/// interference between *locals*, and a local holds every value the
+/// linear-range allocator packed into it, so an argument and its parameter
+/// usually conflict through some other value (2026-12-21: of 11,748
+/// conflicting transfers in the wasm bench build only 162 had the
+/// parameter's old value still read after the argument). `vint[x]` holds
+/// the values whose live range overlaps `x`'s, built in the same backward
+/// walk: when a value becomes live it is marked against every live value,
+/// and a definition against every value live across it.
+struct VInter {
+    cands: HashSet<Value>,
+    vint: HashMap<Value, HashSet<Value>>,
+    /// Live candidates in the block being walked.
+    live: HashSet<Value>,
+    work: usize,
+    over: bool,
+}
+
+/// Marks before `VInter` gives up on a function (nothing moves then).
+const VINTER_BUDGET: usize = 1 << 21;
+
+/// PLIRON (reporting): values `PLIRON_WCOAL_VAL` moved.
+pub static EDGE_VMOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl VInter {
+    fn new(cx: &Context) -> Option<Self> {
+        if std::env::var_os("PLIRON_WCOAL_VAL").map_or(true, |v| v != "1")
+            || std::env::var_os("PLIRON_WCOAL_EDGE").is_some_and(|v| v == "0")
+        {
+            return None;
+        }
+        let body = cx.body;
+        let entry: HashSet<Value> = body.blocks[body.entry].params.iter().map(|p| p.1).collect();
+        let single = |v: Value| -> bool {
+            matches!(body.values[v], ValueDef::Operator(..) | ValueDef::BlockParam(..))
+                && cx.results.values[v].len() == 1
+                && !entry.contains(&v)
+        };
+        let mut cands = HashSet::default();
+        for &block in cx.cfg.rpo.values() {
+            body.blocks[block].terminator.visit_targets(|t| {
+                for (i, &arg) in t.args.iter().enumerate() {
+                    let a = body.resolve_alias(arg);
+                    if is_tree_or_remat(a, cx.trees) {
+                        continue;
+                    }
+                    let p = body.blocks[t.block].params[i].1;
+                    if cx.results.values[a].as_slice() != cx.results.values[p].as_slice() {
+                        if single(a) {
+                            cands.insert(a);
+                        }
+                        if single(p) {
+                            cands.insert(p);
+                        }
+                    }
+                }
+            });
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        Some(Self { cands, vint: HashMap::default(), live: HashSet::default(), work: 0, over: false })
+    }
+
+    /// `v` became live (or is defined) with `vals` live: they overlap.
+    fn on_live(&mut self, v: Value, vals: &HashSet<Value>) {
+        if self.over {
+            return;
+        }
+        if self.cands.contains(&v) {
+            self.work += vals.len();
+            let e = self.vint.entry(v).or_default();
+            e.extend(vals.iter().copied().filter(|&w| w != v));
+            self.live.insert(v);
+        }
+        self.work += self.live.len();
+        for &w in &self.live {
+            if w != v {
+                self.vint.entry(w).or_default().insert(v);
+            }
+        }
+        if self.work > VINTER_BUDGET {
+            self.over = true;
+        }
+    }
+
+    /// Sibling block params are written at once on every edge.
+    fn pair(&mut self, p1: Value, p2: Value) {
+        if self.cands.contains(&p1) {
+            self.vint.entry(p1).or_default().insert(p2);
+        }
+        if self.cands.contains(&p2) {
+            self.vint.entry(p2).or_default().insert(p1);
+        }
+    }
+
+    fn local_of(x: Value, moved: &HashMap<Value, usize>, results: &Localifier) -> SmallVec<[usize; 2]> {
+        match moved.get(&x) {
+            Some(&l) => smallvec![l],
+            None => results.values[x].iter().map(|l| l.index()).collect(),
+        }
+    }
+
+    /// Can `x` live in local class `to`: no value overlapping it is there?
+    fn can_move(
+        &self,
+        x: Value,
+        to: usize,
+        n_params: usize,
+        moved: &HashMap<Value, usize>,
+        rep: &mut [usize],
+        results: &Localifier,
+    ) -> bool {
+        let _ = n_params;
+        if !self.cands.contains(&x) {
+            return false;
+        }
+        let Some(ws) = self.vint.get(&x) else {
+            return true;
+        };
+        for &w in ws {
+            for l in Self::local_of(w, moved, results) {
+                if uf_find(rep, l) == to {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// `x` moves to `to`: its overlaps now block `to`'s class.
+    fn mark_moved(
+        &self,
+        x: Value,
+        to: usize,
+        inter: &mut [Bitset],
+        moved: &HashMap<Value, usize>,
+        rep: &mut [usize],
+        results: &Localifier,
+    ) {
+        let Some(ws) = self.vint.get(&x) else {
+            return;
+        };
+        for &w in ws {
+            for l in Self::local_of(w, moved, results) {
+                let r = uf_find(rep, l);
+                for j in [l, r] {
+                    inter[to].insert(j as u32);
+                    inter[j].insert(to as u32);
+                }
+            }
+        }
+    }
+}
+
+fn uf_find(rep: &mut [usize], mut x: usize) -> usize {
+    while rep[x] != x {
+        rep[x] = rep[rep[x]];
+        x = rep[x];
+    }
+    x
 }
 
 /// Live-local refcounts for one block's interference walk.
@@ -996,13 +1281,14 @@ impl HoleLive {
         }
     }
 
-    fn add_val(&mut self, inter: &mut [Bitset], results: &Localifier, v: Value) {
+    fn add_val(&mut self, inter: &mut [Bitset], results: &Localifier, v: Value) -> bool {
         if !self.vals.insert(v) {
-            return;
+            return false;
         }
         for &l in &results.values[v] {
             self.add_local(inter, l);
         }
+        true
     }
 
     fn del_val(&mut self, results: &Localifier, v: Value) {

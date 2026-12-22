@@ -141,6 +141,11 @@ fn join_ref(s: u32, x: u32) -> u32 {
 type Shape = (fn(&mut Module) -> (Signature, FunctionBody), fn(u32, u32) -> u32);
 
 fn run(on: bool, shape: Shape) -> usize {
+    run_val(on, false, shape)
+}
+
+/// `val`: `PLIRON_WCOAL_VAL=1` (value-level moves) on top.
+fn run_val(on: bool, val: bool, shape: Shape) -> usize {
     let _g = ENV.lock().unwrap();
     if on {
         std::env::set_var("PLIRON_WCOAL_EDGE", "1");
@@ -148,12 +153,18 @@ fn run(on: bool, shape: Shape) -> usize {
         // Default on since 2026-11-17: off has to be asked for.
         std::env::set_var("PLIRON_WCOAL_EDGE", "0");
     }
+    if val {
+        std::env::set_var("PLIRON_WCOAL_VAL", "1");
+    } else {
+        std::env::remove_var("PLIRON_WCOAL_VAL");
+    }
     let mut module = Module::empty();
     let (sig, body) = (shape.0)(&mut module);
     body.validate().expect("valid");
     module.funcs.push(FuncDecl::Body(sig, "f".into(), body));
     let bytes = module.to_wasm_bytes().expect("compile");
     std::env::remove_var("PLIRON_WCOAL_EDGE");
+    std::env::remove_var("PLIRON_WCOAL_VAL");
     let mut m2 = Module::from_wasm_bytes(&bytes, &FrontendOptions::default()).expect("reparse");
     m2.expand_all_funcs().expect("expand");
     let f = m2.funcs.iter().next().expect("one function");
@@ -226,4 +237,71 @@ fn edge_coalescing_keeps_semantics() {
         let on = run(true, shape);
         assert!(on <= off, "edge coalescing grew the body: {} > {}", on, off);
     }
+}
+
+/// branchy(n, x): the back edge's arguments are computed in the loop body
+/// and passed from two different predecessors:
+/// `lp(i, acc): i <u n ? body : exit(acc)`;
+/// `body: i1 = i + 1; a1 = acc ^ i1; a1 & 1 ? odd : even`;
+/// `odd: lp(i1, a1)`, `even: lp(i1, a1 + x)`.
+fn branchy(module: &mut Module) -> (Signature, FunctionBody) {
+    let sig = sig2(module);
+    let mut b = FunctionBody::new(module, sig);
+    let e = b.entry;
+    let (n, x) = (b.blocks[e].params[0].1, b.blocks[e].params[1].1);
+    let z = k(&mut b, e, 0);
+    let lp = b.add_block();
+    let body = b.add_block();
+    let odd = b.add_block();
+    let even = b.add_block();
+    let exit = b.add_block();
+    let i = b.add_blockparam(lp, Type::I32);
+    let acc = b.add_blockparam(lp, Type::I32);
+    let lt = op(&mut b, lp, Operator::I32LtU, i, n);
+    let one = k(&mut b, body, 1);
+    let i1 = op(&mut b, body, Operator::I32Add, i, one);
+    let a1 = op(&mut b, body, Operator::I32Xor, acc, i1);
+    let one2 = k(&mut b, body, 1);
+    let c = op(&mut b, body, Operator::I32And, a1, one2);
+    let a2 = op(&mut b, even, Operator::I32Add, a1, x);
+    b.set_terminator(e, Terminator::Br { target: to(lp, vec![z, x]) });
+    b.set_terminator(lp, Terminator::CondBr { cond: lt, if_true: to(body, vec![]), if_false: to(exit, vec![]) });
+    b.set_terminator(body, Terminator::CondBr { cond: c, if_true: to(odd, vec![]), if_false: to(even, vec![]) });
+    b.set_terminator(odd, Terminator::Br { target: to(lp, vec![i1, a1]) });
+    b.set_terminator(even, Terminator::Br { target: to(lp, vec![i1, a2]) });
+    b.set_terminator(exit, Terminator::Return { values: vec![acc] });
+    (sig, b)
+}
+
+fn branchy_ref(n: u32, x: u32) -> u32 {
+    let mut acc = x;
+    for i in 0..n {
+        let a1 = acc ^ i.wrapping_add(1);
+        acc = if a1 & 1 != 0 { a1 } else { a1.wrapping_add(x) };
+    }
+    acc
+}
+
+/// `PLIRON_WCOAL_VAL=1` moves single values between locals when the locals
+/// interfere only through other values packed into them. Same shapes,
+/// interpreted; never larger than edge coalescing alone.
+#[test]
+fn value_level_coalescing_keeps_semantics() {
+    let mut sizes = Vec::new();
+    for shape in [
+        (fib as fn(&mut Module) -> (Signature, FunctionBody), fib_ref as fn(u32, u32) -> u32),
+        (late, late_ref),
+        (join, join_ref),
+        (dead_sibling, dead_sibling_ref),
+        (branchy, branchy_ref),
+    ] {
+        let edge = run_val(true, false, shape);
+        let val = run_val(true, true, shape);
+        assert!(val <= edge, "value-level coalescing grew the body: {} > {}", val, edge);
+        sizes.push((edge, val));
+    }
+    // branchy's back-edge arguments conflict with their parameters only
+    // through packed values (145 -> 133 bytes, 2026-12-21).
+    let (edge, val) = sizes[4];
+    assert!(val < edge, "value-level coalescing found nothing in branchy: {} vs {}", val, edge);
 }

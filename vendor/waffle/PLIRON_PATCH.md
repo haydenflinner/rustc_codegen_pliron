@@ -279,3 +279,33 @@ whose condition and arms read the entry leaf's value, and the same
 inside a loop; knob on and off through the interpreter; with the knob no
 value is parked across openers; moving the run to the end of the block
 instead fails it).
+
+## `src/backend/localify.rs` — value-level edge-copy coalescing (`PLIRON_WCOAL_VAL=1`, opt-in, 2026-12-21)
+
+`coalesce_edge_copies` merges whole *locals* and refuses a pair whose
+locals interfere. A local holds every value the linear-range freelist
+packed into it, so an argument and its parameter usually conflict through
+some other value. A counter split of the wasm bench build
+(`PLIRON_WASM_COALSTATS=<file>`, now with three more columns) found 11,748
+conflicting transfers. In only 162 of them was the parameter's old value
+still read after the argument was defined. 3,100 conflicted through
+packing. In 8,486 the argument was defined outside the predecessor.
+
+`VInter` records value-level interference for the values on such edges,
+in `coalesce_holes`'s backward walk. When a value becomes live it is
+marked against every live value, a definition against every value live
+across it, and sibling block params against each other. The walk is
+budgeted (`VINTER_BUDGET` marks, then nothing moves). For a pair whose
+locals still conflict after the local merge, `coalesce_edge_copies` then
+moves the argument into the parameter's local, or the parameter into the
+argument's, when no value overlapping it sits there. The move adds the
+value's overlaps to the target's local interference, so the recolor that
+follows stays sound.
+
+Wasm bench module 109,434 -> 108,190 B (code -1,244 B). Kernel geomean
+0.894 -> 0.893; hashmap +0.1% -> +1.5% against LLVM, repeatable (its
+probe loop has fewer ops, the profile spreads as before). Test:
+`tests/wcoal_edge.rs` `value_level_coalescing_keeps_semantics` (the edge
+shapes plus `branchy`, whose back-edge arguments come from two
+predecessors: 145 -> 133 bytes, all inputs interpreted).
+`EDGE_VMOVED` counts the moves.
