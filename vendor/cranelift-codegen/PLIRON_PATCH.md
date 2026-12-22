@@ -3970,6 +3970,16 @@ entries and is not in this bug class.
     `PLIRON_SINKCHAIN=0` restores the direct-operand test.
     Regression: `pliron-clif-opt/tests/w12_x64_density.rs` covers the fold,
     a multiply-used compare, and the no-motion-across-store case.
+    Fix (2026-12-22): the chain does not pass through an intermediate that
+    an earlier-lowered instruction already put in a register
+    (`value_lowered_uses != 0`). That intermediate is lowered on its own
+    too and reads the load from a register. `n + (*p <= x) as usize`
+    tested against zero, with `- 1` in a later block (an x64 `lea` that
+    matches through the add), sank the load into the add's `cmp; sbb`.
+    The standalone `setbe` then panicked in `put_value_in_regs`
+    (`inst_sunk`), compiling cranelift-codegen for x86-64 (hashbrown
+    `find` + `partition_point`). Test
+    `sink_chain_skips_an_intermediate_already_in_a_register`.
 
 147. x64 deferred jump tables with signed table-relative entries
     (`src/machinst/buffer.rs`, `src/isa/x64/inst/emit.rs`,

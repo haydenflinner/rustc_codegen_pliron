@@ -2347,6 +2347,17 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             if fuel == 0 || self.value_direct_uses[arg] != 1 {
                 continue;
             }
+            // An intermediate that an earlier-lowered instruction already
+            // put in a register (a rule that matched through its one
+            // user, e.g. x64's `lea` for `(uextend (icmp ..) + n) - 1`)
+            // is lowered on its own as well, and that copy reads `val`
+            // from a register: sinking `val` into `cur_inst` would leave
+            // it unemitted. Users are lowered before their defs, so every
+            // such materialization has happened by now (the same argument
+            // as the `value_lowered_uses[val] == 0` test of the caller).
+            if self.value_lowered_uses[arg] != 0 {
+                continue;
+            }
             let ValueDef::Result(def_inst, _) = self.f.dfg.value_def(arg) else {
                 continue;
             };

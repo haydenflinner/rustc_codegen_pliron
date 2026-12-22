@@ -111,3 +111,40 @@ block0(v0: i64, v1: i32):
         "load sunk across a store into the compare:\n{a}"
     );
 }
+
+/// `n + (*p <= x) as usize`, tested against zero and decremented in
+/// another block: the decrement's `lea -1(%a, %b)` rule matches through the
+/// add and puts the `uextend` in a register before the add is lowered, so
+/// the compare is lowered on its own as well. The add's `cmp; sbb` rule
+/// must not then sink the load through that chain: the standalone compare
+/// reads it from a register (it panicked in `put_value_in_regs`, compiling
+/// hashbrown's `RawTable::find` + `partition_point` in cranelift-codegen).
+#[test]
+fn sink_chain_skips_an_intermediate_already_in_a_register() {
+    let a = asm_opt(
+        "
+function %f(i64, i64, i64) -> i64 system_v {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = load.i64 notrap v0
+    v4 = icmp ule v3, v2
+    v5 = uextend.i64 v4
+    v6 = iadd v5, v1
+    v7 = iconst.i64 0
+    v8 = icmp eq v6, v7
+    brif v8, block1, block2
+
+block1:
+    return v2
+
+block2:
+    v9 = iconst.i64 -1
+    v10 = iadd v6, v9
+    return v10
+}",
+        "speed",
+    );
+    assert!(
+        inst_lines(&a, "movq").iter().any(|l| l.contains("(%rdi)")),
+        "the load the standalone compare reads was not materialized:\n{a}"
+    );
+}
