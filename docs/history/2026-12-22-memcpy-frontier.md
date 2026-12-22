@@ -123,9 +123,168 @@ It needs:
 - frameless helper bodies with no callee saves;
 - fixed-register operands at the call site in lowering.
 
+## B5: the leaf helper (`PLIRON_MEMFAST_LEAF`)
+
+Built the same afternoon. The helper itself is not the hard part. The
+sites are.
+
+**At lowering it loses.** A first version outlined at lowering time:
+every `small` site outside loops (`=1`) or every `small` site (`=2`) became
+`call __pliron_copy_leaf(d, s, n)`, a frameless leaf of 33 aarch64
+instructions (tiers `[k,2k]`, `[8,15]`, `[4,7]`, then three byte moves;
+no frame, no saves, its clobber set known to FASTCC).
+
+| | `=1` | `=2` |
+|---|---:|---:|
+| `__text`, four genus crates | -11.0 KB | -31.1 KB |
+| rust-protobuf | +6.79% | +8.49% |
+| rust-json | about +4% | +4.8% |
+
+Most "runtime-size" copies are not runtime-size after the CLIF pipeline:
+- `slotprom` and `loadfwd` forward the length out of a slot;
+- the tiers then fold to one or two moves (protobuf's `uint32::encode` is
+  one `strb`).
+
+A call made at lowering pins the site before that happens. The helper ran
+about 15 instructions where the folded site ran one or two.
+
+**After the pipeline it is a checked rewrite.**
+`pliron_clif_opt::copyleaf` runs on the optimized CLIF, so it sees only
+sites whose tiers survived. It starts from each libc `memcpy`/`memmove`
+call and checks the blocks above it rather than pattern-matching them:
+- **The interpretation.** It interprets the region for every `n` that the
+  tests dominating the entry allow (`0..=2k`, and `2k + 1`). It accepts
+  the region when:
+  - each run writes exactly `d[i] = s[i]`;
+  - each run ends where the libc call's block goes, passing what it
+    passes (tail-duplicated joins are matched by equivalence);
+  - every `n > 2k` reaches the libc call untouched.
+- **Shapes it follows:**
+  - tiers whose zero test an earlier branch folded (`n = k0 - x` with
+    `x == k0` tested above);
+  - recomputed copies of `s` and `d`;
+  - tails that tail duplication copied into every tier.
+- **The rewrite.** The entry branches `n > 2k` to libc, else to a clone of
+  the libc block that calls the helper.
+- **When the helper is defined.** The first FASTCC phase counts each
+  function's checkable sites when it parks the CLIF. A CGU with at least
+  `PLIRON_MEMFAST_LEAF_MIN` (2) sites defines the helper and seeds its
+  clobber set into the second phase, which rewrites. A helper per CGU
+  that has one or no site costs more than it saves: the first post-pipeline
+  build grew every genus crate, about 132 B a CGU.
+
+`__text` against the default:
+
+| input | `=1` | `=2` |
+|---|---:|---:|
+| serde-derive | -1,792 | -1,792 |
+| regex-syntax | 0 | -1,408 |
+| num-bigint | -784 | -784 |
+| serde-json | -460 | -460 |
+| syn | -384 | -384 |
+| kernels | 0 | -144 |
+| aho-corasick | -112 | -112 |
+| miniz-oxide, regex-automata, gimli, unicode-norm, futures-util | 0 | 0 (regex-automata -48 at `MIN=1`) |
+| **12 native inputs** | **-3,532 (-0.09%)** | **-5,084 (-0.13%)** |
+
+Wasm is not touched (no FASTCC); x86-64 has no FASTCC either.
+
+Held-out exact counts, non-`nop`:
+
+| | `=1` | `=2` |
+|---|---:|---:|
+| rust-json | +0.001% | +0.002% |
+| rust-html-rewriter | +0.012% | +0.012% |
+| regex | +0.001% | +0.010% |
+| rust-protobuf | +0.002% | -0.000% |
+| blind-sig | -0.054% | -0.140% |
+| blake3, compression, pulldown | 0 | 0 |
+
+- json does not move beyond noise. The bar holds.
+- blind-sig moves in `montgomery` and in the allocator. It has no helper
+  calls: FASTCC and allocator noise.
+- **The floor.** html runs the helper at two sites in lol_html's
+  attribute code: helper +56.3k, `set_attribute`/`try_from` -45.5k. That
+  is about two instructions a call more than the tiers inline: the `bl`,
+  the `ret`, and a zero test the inline site had folded. A helper cannot
+  get below this. The site's `n > 2k` test is the one the tiers already
+  had, and the helper's chain is the tiers' own chain.
+- regex `=2`: helper +11.2k, `Literals::cross_product` and `Vec<Literal>`
+  clone -6.7k (sites in loops).
+
+**Size classes have nothing to take.** A specialization by size class
+(`copy_16/32/64`) is for copies whose size is known. Those are already
+one or two load/store pairs inline, which is less than the call's
+argument setup.
+
+**Status.** It landed opt-in (`8bafec70`). Gate passed at the default and
+with `=2`. Tests: `copyleaf::tests` (six shapes; a wrong tier, an
+out-of-range read, or a differing tail is refused), and the stanza
+`copyleaf` (every length through five sites, overlapping moves both ways;
+a helper with a wrong byte offset fails it).
+
+**What bounds it.** Of serde-json's runtime-size libc calls, 8 have tiers
+that survive and check. The refusals are mostly sites with no tiers at
+all: non-small sites, which are bare since `BARE`. The genus's 56.7 KB is
+nearly all tiers that fold to constants at sites that run hot. The leaf
+helper takes what is left, about 0.1%.
+
+## x86-64: the two flips (big-vps, appbench at `0f22cf1a`)
+
+Exact `instructions:u` with each knob off, against the default:
+
+| | `MOVEHINT=0` | `MEMFAST_BARE=0` |
+|---|---:|---:|
+| `.text` (app + ext) | +15.9 KB | +7.6 KB |
+| syn_parse | +0.069% | -0.154% |
+| serde_json | +0.250% | +0.029% |
+| toml_roundtrip | +0.282% | -0.340% |
+| regex_search | -0.330% | 0 |
+| flate2_deflate | +0.020% | +0.096% |
+| tiny_skia_2d | +0.116% | +0.139% |
+| hashbrown_100k | +0.386% | -0.021% |
+| lz4_roundtrip | +0.077% | 0 |
+| bigint_modpow | +0.007% | **-6.487%** |
+| chacha_arx | -0.082% | 0 |
+| sha256, fft, petgraph | within 0.01% | within 0.01% |
+
+All checksums are equal.
+
+- **`MOVEHINT` holds on x86-64.** It saves 15.9 KB and wins on six
+  workloads. It costs regex_search +0.33% and chacha +0.08%. It stays a
+  default; the regex_search row is logged here as an accepted trade.
+- **`MEMFAST_BARE` is not a win on x86-64.** At `0f22cf1a` it cost
+  bigint_modpow +6.9%, toml +0.34% and syn +0.15%. It is now off there
+  (`23a2cc23`); `PLIRON_MEMFAST_BARE_X64=1` turns it on.
+- **Remeasured at `23a2cc23`.** That commit is on top of the x86-64
+  `INDUCT2_SHARED`/`LFTR_KEEP` defaults. `BARE_X64=1` against the new
+  default:
+
+  | | `BARE_X64=1` |
+  |---|---:|
+  | `.text` | -7.6 KB |
+  | toml_roundtrip | +0.341% |
+  | syn_parse | +0.154% |
+  | petgraph_alloc | +0.107% |
+  | bigint_modpow | +0.098% |
+  | hashbrown_100k | -0.626% |
+  | tiny_skia_2d | -0.139% |
+  | flate2_deflate | -0.096% |
+  | the rest | within 0.03% |
+
+  - The bigint loss was mostly an interaction with the `montgomery` loop
+    those defaults rewrote, not `memcpy`'s price.
+  - What is left is a trade, so by the no-trading rule x86-64 keeps the
+    tier.
+
 ## Knobs
 
-- `PLIRON_MEMFAST_BARE` (default on, `=0` off).
+- `PLIRON_MEMFAST_BARE` (default on, not on x86-64, `=0` off;
+  `PLIRON_MEMFAST_BARE_X64=1` on there).
+- `PLIRON_MEMFAST_LEAF=1|2` (opt-in, aarch64 with FASTCC; `=2` takes
+  sites in loops too), `PLIRON_MEMFAST_LEAF_MIN=<sites>` (2): the
+  checked leaf-helper rewrite; `PLIRON_TRACE=pliron::copyleaf=debug`
+  names each refusal, `pliron::memfast=debug` each rewrite.
 - `PLIRON_MEMFAST_DROP=<mask>` (measurement probe): at sites outside
   cycles, the compact tiers in the mask call libc (1 `[1,3]`, 2 `[4,7]`,
   4 `[8,15]`, 8 `[16,32]`).

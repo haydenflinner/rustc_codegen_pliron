@@ -109,8 +109,9 @@ pub const DEFAULT_ON: &[&str] = &[
     // of the copy-expansion frontier that costs no speed: dropping any
     // small tier outside loops costs 0.1-0.8% on json/protobuf/pulldown.
     // Off switch: `PLIRON_MEMFAST_BARE=0`. Not on x86-64 (lowering asks
-    // `PLIRON_MEMFAST_BARE_X64=1` there): appbench-ext bigint_modpow +6.9%
-    // exact instructions, toml +0.34%, syn +0.15% for `.text` -7.6 KB.
+    // `PLIRON_MEMFAST_BARE_X64=1` there): appbench exact instructions
+    // toml +0.34%, syn +0.15%, petgraph +0.11%, hashbrown -0.63% for
+    // `.text` -7.6 KB (at `0f22cf1a` also bigint_modpow +6.9%).
     "PLIRON_MEMFAST_BARE",
     // 2026-12-21 (`docs/history/2026-12-21-memstride.md`): `COUNT_SWAP`
     // also let loopvec convert the early-exit equality loops of

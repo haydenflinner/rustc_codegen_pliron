@@ -1170,16 +1170,30 @@ time, memory, code size, stack frames) in ~20 min and writes
   counts flat. `PLIRON_TRACE=pliron::memfast=debug` prints one census
   line per copy site (count, cycle, stride)
   (`docs/history/2026-12-21-memstride.md`).
-- `PLIRON_MEMFAST_BARE` (default on since 2026-12-22, `=0` off) — a
+- `PLIRON_MEMFAST_BARE` (default on since 2026-12-22 except on x86-64,
+  `=0` off, `PLIRON_MEMFAST_BARE_X64=1` on there) — a
   runtime-size copy site without the small tiers (outside loops, in a
   function over `MEMFAST_SMALLFN` ops) is the plain libc call, as LLVM
   emits, not `[16, 32]` inline ahead of it. ctime 14 inputs -9.2 KB,
-  held-out exact rust-json -0.07%, the rest within noise.
+  held-out exact rust-json -0.07%, the rest within noise. On x86-64 it
+  is mixed (appbench toml +0.34%, syn +0.15%, hashbrown -0.63%).
   `PLIRON_MEMFAST_DROP=<mask>` (measurement probe) drops compact tiers at
   sites outside cycles (1 `[1,3]`, 2 `[4,7]`, 4 `[8,15]`, 8 `[16,32]`):
-  each costs 0.1-0.8% on json/protobuf/pulldown/html, so the rest of the
-  copy genus is a speed trade until B5's helper convention
+  each costs 0.1-0.8% on json/protobuf/pulldown/html
   (`docs/history/2026-12-22-memcpy-frontier.md`).
+- `PLIRON_MEMFAST_LEAF=1|2` (opt-in, aarch64 with FASTCC, 2026-12-22;
+  B5) — after the pipeline, a copy whose inline size tiers survived
+  becomes a call to a per-CGU frameless leaf helper
+  (`__pliron_copy_leaf`, `n <= 2k`; libc above). `pliron_clif_opt::
+  copyleaf` interprets the tiers for every size and rewrites only what
+  checks; a CGU defines the helper only with `PLIRON_MEMFAST_LEAF_MIN`
+  (2) sites, counted in FASTCC's first phase. `=1` sites outside loops,
+  `=2` all. 12 native ctime inputs -3.5 KB / -5.1 KB; held-out json
+  +0.001%, html +0.012% (a call costs about two instructions more than
+  the tiers inline: the floor), blind-sig -0.05%. Outlining at lowering
+  lost 4-8% (most sites fold to constant sizes later).
+  `PLIRON_TRACE=pliron::copyleaf=debug` names each refusal. Stanza
+  `copyleaf`.
 - `PLIRON_BUNROLL_BODY=<insts>` — `bunroll` per-body inst cap
   (default 48). ~200 exposes memcpy'd chunk loops to `loadfwd`'s
   source-copy rule; costs .text on big crates.

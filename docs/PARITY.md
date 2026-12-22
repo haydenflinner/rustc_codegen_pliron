@@ -192,10 +192,14 @@ outright** (`0.9924x` before MERGEFN). Overall `104.2` with SIZ `95`.
   The `memcpy` genus's speed/size frontier
   ([`history/2026-12-22-memcpy-frontier.md`](history/2026-12-22-memcpy-frontier.md)):
   only `PLIRON_MEMFAST_BARE` is free (sites without small tiers call libc
-  plainly, -9.2 KB, default on). Every tier outside loops costs 0.1-0.8% on
-  json/protobuf/pulldown/html, so the rest waits for B5's helper
-  convention. Today's outlined helper runs about 21 instructions a call
-  (json +7.2%). The argument-register shuffles are an artifact of
+  plainly, -9.2 KB, default on; not on x86-64, where it is
+  mixed: toml +0.34%, hashbrown -0.63%). Every tier outside loops costs 0.1-0.8% on
+  json/protobuf/pulldown/html. B5's frameless leaf helper
+  (`PLIRON_MEMFAST_LEAF`, opt-in) is at its floor: rewritten after the
+  pipeline where the tiers survived (at lowering it lost 4-8%: most sites
+  fold to constants), it takes 3.5-5.1 KB on 12 inputs for about two
+  instructions a call (html +0.012%, json flat). The genus's remaining
+  bytes are tiers at hot sites. The argument-register shuffles are an artifact of
   `arg_detach`'s copy plus no copy hint, not the ABI.
   `PLIRON_RA2_MOVEHINT=2` (default on) cuts them on regex-automata
   1,378 -> 1,020 (LLVM 274): -10.5 KB, pulldown -0.57%, compression

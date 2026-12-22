@@ -12060,10 +12060,10 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     // `PLIRON_MEMFAST_BARE` (default on, not on x86-64): a
                     // site that takes no small tiers is the plain libc call,
                     // as LLVM emits, instead of `[k, 2k]` inline in front
-                    // of it. x86-64 keeps the tier: glibc's `memcpy` costs
-                    // more a call, appbench-ext bigint_modpow +6.9% exact
-                    // instructions with it (`PLIRON_MEMFAST_BARE_X64=1`
-                    // turns it on there).
+                    // of it. x86-64 keeps the tier: appbench exact
+                    // instructions with it are mixed there (toml +0.34%,
+                    // syn +0.15%, hashbrown -0.63%;
+                    // `PLIRON_MEMFAST_BARE_X64=1` turns it on).
                     let bare = !small
                         && crate::env_is("PLIRON_MEMFAST_BARE", "1")
                         && (!self.st.target.is_x64() || crate::env_is("PLIRON_MEMFAST_BARE_X64", "1"));
