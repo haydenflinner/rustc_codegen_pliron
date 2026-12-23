@@ -197,6 +197,18 @@ pub(crate) fn pliron_x64_knob(env: &std::sync::OnceLock<Option<bool>>, var: &str
     .unwrap_or_else(|| PLIRON_X64_TARGET.load(core::sync::atomic::Ordering::Relaxed))
 }
 
+/// PLIRON: a knob that is on by default for an AArch64 build
+/// (`pliron_set_aarch64_target`), where it was measured: `VAR=0` off,
+/// `VAR=1` on, on any target.
+pub(crate) fn pliron_aarch64_knob(env: &std::sync::OnceLock<Option<bool>>, var: &str) -> bool {
+    env.get_or_init(|| match std::env::var(var).as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+    .unwrap_or_else(|| PLIRON_AARCH64_TARGET.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 /// PLIRON: a knob that is on by default for native x86-64 and AArch64 builds
 /// (leaving wasm opt-in): `VAR=0` off, `VAR=1` on, on any target.
 pub(crate) fn pliron_native_knob(env: &std::sync::OnceLock<Option<bool>>, var: &str) -> bool {

@@ -6726,7 +6726,8 @@ impl Context {
         }
     }
 
-    /// PLIRON (`PLIRON_EXITPOST`, opt-in): a loop header parameter `p`
+    /// PLIRON (`PLIRON_EXITPOST`, default on for an AArch64 build, `=0` off,
+    /// `=1` on any target): a loop header parameter `p`
     /// whose every back edge passes `a = p + c` (`c` constant), read in a
     /// block outside the loop that `a`'s definition dominates, is read
     /// there as `a - c`. Without it `p` is live past `a`'s definition on
@@ -6741,8 +6742,8 @@ impl Context {
         use crate::ir::{Block, Inst, InstBuilder, InstructionData, Opcode, Value};
         use crate::FxHashMap;
 
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_EXITPOST").as_deref() == Ok("1")) {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_aarch64_knob(&ON, "PLIRON_EXITPOST") {
             return;
         }
         if self.func.layout.num_blocks() == 0 {

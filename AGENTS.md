@@ -730,13 +730,19 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_NEGNOT` (vendored egraph, default on since 2026-12-23, `=0`
   off): `-(x + 1)` is `~x` (`ptr.sub(i + 1)`): rayon 1.139x -> 1.113x,
   the other crates and the held-out programs unchanged, the wasm bench
-  module byte-identical; x86-64 hashbrown -0.38%, the rest within 0.04%. `PLIRON_EXITPOST=1` (opt-in, vendored
-  compile path, last post-egraph pass): a header parameter read in an exit
+  module byte-identical; x86-64 hashbrown -0.38%, the rest within 0.04%.
+  `PLIRON_EXITPOST` (vendored compile path, last post-egraph pass; default
+  on for an aarch64 build since 2026-12-23, `=0` off, `=1` on any target):
+  a header parameter read in an exit
   block that its incremented value `a = p + c` dominates is read as
   `a - c`, so the back edge needs no copy and no split-edge jump (rayon's
   `partition_in_blocks` swap loop 18 -> 14 instructions with both): rayon
   1.139x -> 1.118x, both 1.092x; httparse +0.66%, all of it `b`s over a
-  loop-head pad. `PLIRON_EXITPOST_DEBUG` names rewritten functions. Test
+  loop-head pad, and placement: under `PLIRON_PLACE_PHASE=36|24|12` it is
+  +0.014% each; held-out exact compression -0.32%, blind-sig -0.19%, html
+  -0.07%, json -0.02%, the rest flat. x86-64 was mixed (serde_json and
+  petgraph +0.13%, flate2 -0.27%), so it stays opt-in there.
+  `PLIRON_EXITPOST_DEBUG` names rewritten functions. Test
   `aarch64_exitpost`; `docs/history/2026-12-23-arrow-tokio-sort.md`.
 - `PLIRON_REPART_FNPTR`, `PLIRON_LICM_FROZEN_LOOP` (default on since
   2026-12-23, `=0` off each; core's sort partition). `REPART_FNPTR` (`src/repart.rs`

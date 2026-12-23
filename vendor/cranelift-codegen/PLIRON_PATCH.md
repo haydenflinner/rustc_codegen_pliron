@@ -5514,7 +5514,8 @@ qualifies. Sort repro (`(u32, i64)` by `.1`, 1<<20): 303.9M -> 286.9M
 instructions (LLVM 254.9M); popular crates: httparse 1.4094x -> 1.4281x,
 the other nine unchanged; held-out within noise. Not a default.
 
-`PLIRON_EXITPOST=1` (2026-12-23, opt-in; `context.rs`, `exit_post`, last
+`PLIRON_EXITPOST` (2026-12-23, default on for an AArch64 build the same
+day via `pliron_aarch64_knob`, `=0` off, `=1` on any target; `context.rs`, `exit_post`, last
 of the post-egraph passes, after `amode_split`, which can sink a copy of
 an in-loop value back into an exit block): a loop header parameter `p`
 whose every back edge passes `a = p + c` (`c` constant, i32/i64), read in
@@ -5526,7 +5527,10 @@ b top`, and LLVM rewrites exit values the same way. Dominance makes it
 exact: from the last header visit, every path to the block passes `a`.
 rayon 1.1388x -> 1.1179x; httparse 1.4094x -> 1.4187x, all of it
 unconditional `b`s (a loop head moved onto a 64-byte line and the
-preheader jumps over its pad), csv +0.05%. Not a default yet.
+preheader jumps over its pad; at `PLIRON_PLACE_PHASE` 36, 24 and 12 the
+delta is +0.014% each, so placement), csv +0.05%. Held-out exact:
+compression -0.32%, blind-sig -0.19%, html -0.07%, json -0.02%, none
+worse. x86-64 was mixed (serde_json, petgraph +0.13%): opt-in there.
 
 `PLIRON_NEGNOT` (2026-12-23, default on the same day, `=0` off; `opts/pliron.isle`): `-(x + 1)`
 is `~x`, one `mvn` for `ptr.sub(i + 1)`'s scaled `-(i + 1)`. Upstream
