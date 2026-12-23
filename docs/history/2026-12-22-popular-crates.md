@@ -440,6 +440,17 @@ Notes:
   read first. The `rg` crate: 868 -> 781 MiB (1.49x -> 1.34x stock's 581),
   with `debug = 2` 952 -> 877 MiB, objects byte-identical. The rest of the
   `-g` gap is `inline_at` and the CGUs in flight.
+- image's CPU, per rustc (2026-12-23, a `RUSTC_WRAPPER` summing user +
+  sys by crate name; one run each side under load average 40-80, so
+  rough): total 118 -> 209 s (1.77x). Three crates carry two thirds of the
+  difference: `image` 29.5 -> 53.3 s (1.81x), `ravif` 20.4 -> 39.8 s
+  (1.95x), `moxcms` 10.1 -> 24.9 s (2.48x), all at opt-level 3. The
+  highest ratios are proc-macro crates built at opt-level 0 (cargo's
+  `build-override` default): `syn` 3.1x, `zerocopy_derive` 2.9x,
+  `thiserror_impl` 2.6x. Alone, syn 2's compile is 0.93 -> 1.6 s of CPU
+  (1.7x); the rest is contention in a `-j 8` build. The phase-(B) function
+  pool takes no jobserver token (`default_par`), but `PLIRON_PAR=1` saves
+  syn only 0.1-0.2 s.
 - Text is every unit cargo built, build scripts and proc macros
   included. blake3 (1.42x) and tokio (1.43x) are the largest ratios.
 - These numbers are a tree build from cold, which ctime-v3 does not
