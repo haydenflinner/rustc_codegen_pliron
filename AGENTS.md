@@ -685,6 +685,26 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.071%, html +0.020%, the rest within noise; the other nine popular
   crates unchanged. Stanza `pngfilt`;
   `docs/history/2026-12-23-image-httparse.md`.
+- `PLIRON_SLP_ACC=1` and `PLIRON_A64_FRINTA=1` (opt-in, 2026-12-23;
+  image's resize and blur). `SLP_ACC` (`slp.rs`, `run_acc`): loop-header
+  params that accumulate one lane each (`t.0 += p[0] * w; .. t.3 += p[3]
+  * w`, one op, one block, adjacent operand columns) become one vector
+  param; the lanes are read with `extractlane` past the loop, the entry
+  edges pass a splat/`vconst`/built vector. Up to four groups a loop, 16 a
+  function; a lane read inside the loop (an early break on the sum)
+  refuses. Under the knob `cross_block_load_safe` also lets a `notrap`
+  load sit between a lane's load and the emission block (a bounds-checked
+  pair loads block by block). Lane order is kept, so results are bit for
+  bit the scalar ones. `A64_FRINTA` (aarch64): `f32::round`/`f64::round`
+  are the CLIF op `a64_frinta`, one `frinta`, not a libm call (which also
+  spilled the caller's float registers). image exact 1.842x -> 1.737x
+  (`SLP_ACC`) -> 1.623x (both: `horizontal_sample` 141.0M -> 105.0M,
+  `filter_symmetric_row/column` +12.1M -> +4.7M, `roundf` 6.0M -> 0);
+  held-out exact and the nine other popular crates unchanged, wasm bench
+  module byte-identical. Was not an inlining gap: LLVM inlines
+  `horizontal_sample` into `resize` but its win is vectorizing the channel
+  accumulators. Stanzas `slpacc`, `frinta`;
+  `docs/history/2026-12-23-image-resize.md`.
 - `PLIRON_UNROLL_EXITS=<n>` (default `8` since 2026-12-23, `=0` off),
   `PLIRON_UNROLL_SYM_NATIVE` (default on since 2026-12-23, `=0` off) —
   `unroll` fully unrolls a constant-trip loop with data

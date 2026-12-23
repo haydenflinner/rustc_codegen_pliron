@@ -12528,6 +12528,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 let x = self.get1(opnds[0]);
                 self.b.ins().iabs(x)
             }
+            // `PLIRON_A64_FRINTA` (`src/intrinsic.rs`, aarch64 only): C
+            // `round` as one `frinta`.
+            "pliron.a64.frinta" => {
+                let x = self.get1(opnds[0]);
+                self.b.ins().a64_frinta(x)
+            }
             "llvm.umax" | "llvm.umin" | "llvm.smax" | "llvm.smin" => {
                 let (x, y) = (self.get1(opnds[0]), self.get1(opnds[1]));
                 match name {

@@ -4987,3 +4987,6 @@
 (rule (lower (a64_sha512su0 _ x y)) (vec_crypto2 (VecCryptoOp.Sha512su0) x y))
 (rule (lower (a64_sha512su1 _ x y z)) (vec_crypto3 (VecCryptoOp.Sha512su1) x y z))
 (rule (lower (a64_pmull _ x y)) (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
+;; PLIRON: C `round` (ties away from zero) is one `frinta`.
+(rule (lower (has_type $F32 (a64_frinta _ x))) (fpu_round (FpuRoundMode.TiesAway32) x))
+(rule (lower (has_type $F64 (a64_frinta _ x))) (fpu_round (FpuRoundMode.TiesAway64) x))

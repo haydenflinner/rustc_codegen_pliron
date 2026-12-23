@@ -436,6 +436,55 @@ t_pngfilt() {
   done
 }
 
+t_frinta() {
+  # PLIRON_A64_FRINTA=1 (opt-in, 2026-12-23, aarch64): `f32::round` and
+  # `f64::round` (ties away from zero) are one `frinta` (CLIF `a64_frinta`)
+  # instead of a libm call. Output equals stock rustc's and a `trunc`-built
+  # model over a sweep of f32 bit patterns, f64 edge cases and a
+  # round-and-clamp byte loop; on aarch64 the object has `frinta` and no
+  # `round`/`roundf` call with the knob. Elsewhere the knob changes nothing.
+  rustc --edition 2021 -O tests/frinta/main.rs -o $out/frinta-stock$exe || return 1
+  local o e
+  for e in "PLIRON_A64_FRINTA=0" "PLIRON_A64_FRINTA=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/frinta/main.rs -o $out/frinta$exe || return 1
+      diff <($out/frinta-stock$exe) <($out/frinta$exe) || { echo "frinta: [$e] $o differs from stock" >&2; return 1; }
+      if $out/frinta$exe | grep -q "^mismatches [1-9]"; then echo "frinta: [$e] differs from the model" >&2; return 1; fi
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_A64_FRINTA=1 rustc $BE --edition 2021 -O --emit=obj tests/frinta/main.rs -o $out/frinta.o || return 1
+  objdump -d --no-show-raw-insn $out/frinta.o | grep -E "[[:space:]]frinta[[:space:]]" >/dev/null || { echo "frinta: no frinta" >&2; return 1; }
+  if objdump -dr --no-show-raw-insn $out/frinta.o | grep -E "_?roundf?$" >/dev/null; then echo "frinta: still calls round" >&2; return 1; fi
+}
+
+t_slpacc() {
+  # PLIRON_SLP_ACC=1 (opt-in, 2026-12-23): loop-carried lane accumulators
+  # (`t.0 += p[0] * w; .. t.3 += p[3] * w`, image's `horizontal_sample`
+  # and `filter_symmetric_row/column`) become one vector accumulator in the
+  # loop header, read lane by lane past the loop. `col16` has four groups
+  # in one loop: the second takes params the first re-created (outside
+  # uses through an alias were left on a detached param before the fix).
+  # Output equals stock rustc's and the model's, bit for bit (the lanes
+  # add in their own order), under the verifier; on aarch64 the kernels'
+  # loops are `fmul.4s`/`fadd.4s` (`.2d` for `cdot`) with the knob.
+  rustc --edition 2021 -O tests/slpacc/main.rs -o $out/slpacc-stock$exe || return 1
+  local o e k
+  for e in "PLIRON_SLP_ACC=0" "PLIRON_SLP_ACC=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/slpacc/main.rs -o $out/slpacc$exe || return 1
+      diff <($out/slpacc-stock$exe) <($out/slpacc$exe) || { echo "slpacc: [$e] $o differs from stock" >&2; return 1; }
+      if $out/slpacc$exe | grep -q "^mismatches [1-9]"; then echo "slpacc: [$e] differs from the model" >&2; return 1; fi
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_SLP_ACC=1 rustc $BE --edition 2021 -O --emit=obj tests/slpacc/main.rs -o $out/slpacc.o || return 1
+  for k in "7hsample:fadd\.4s" "6symrow:fadd\.4s|fmla\.4s" "5col16:fadd\.4s" "4cdot:fadd\.2d"; do
+    objdump -d --no-show-raw-insn $out/slpacc.o | awk -v k="4main${k%%:*}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+      | grep -E "${k#*:}" >/dev/null || { echo "slpacc: ${k%%:*} is not vector code" >&2; return 1; }
+  done
+}
+
 t_unrollexit() {
   # PLIRON_UNROLL_EXITS=<n> (default 8 since 2026-12-23, with
   # PLIRON_UNROLL_SYM_NATIVE): a constant-trip loop with data
@@ -3062,6 +3111,8 @@ want a64crypto && t_a64crypto
 want trapwarn && t_trapwarn
 want a64tbl && t_a64tbl
 want pngfilt && t_pngfilt
+want slpacc && t_slpacc
+want frinta && t_frinta
 want unrollexit && t_unrollexit
 want bcheck && t_bcheck
 want unswitch && t_unswitch

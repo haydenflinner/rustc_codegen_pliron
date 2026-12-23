@@ -53,3 +53,6 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
    CLIF ops, one instruction each in the aarch64 backend
    (`cranelift-codegen/PLIRON_PATCH.md`), semantics in
    `cranelift-interpreter/src/a64crypto.rs`.
+- `a64_frinta` (2026-12-23, `PLIRON_A64_FRINTA`; after `a64_pmull`):
+  C `round` (ties away from zero) on a 32- or 64-bit float, one `frinta`
+  in the aarch64 backend; produced only on aarch64.

@@ -5479,3 +5479,13 @@ rules next to `x64_fcmp_256`):
 (`src/isa/aarch64/lower.isle`, next to the `ty_vec128` rule): `bsl Vd.8B`.
 stdarch's `vtbx1_u8` is a `simd_select` on `uint8x8_t`; the backend had
 no rule and failed with "should be implemented in ISLE". Stanza `a64tbl`.
+
+## aarch64 `frinta` (2026-12-23, `PLIRON_A64_FRINTA`)
+
+(`src/isa/aarch64/inst.isle` `FpuRoundMode.TiesAway32/64`; `inst/emit.rs`,
+`inst/mod.rs` printing, `spec/fpu_round.isle` (rounding mode 4),
+`inst/emit_tests.rs`; rules at the end of `lower.isle`): the `a64_frinta`
+CLIF op (cranelift-codegen-meta) is one `frinta s/d`, C `round` (ties away
+from zero). The backend called libm's `roundf`/`round` for `f32::round`
+and `f64::round`, and the call spilled the caller's float registers
+(image's `clamp_rgb_luma` and `horizontal_sample`). Stanza `frinta`.

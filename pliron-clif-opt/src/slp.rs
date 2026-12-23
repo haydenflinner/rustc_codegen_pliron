@@ -28,8 +28,8 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::{
-    Block, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, StackSlot, Type,
-    Value, ValueDef,
+    Block, BlockArg, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, StackSlot,
+    Type, Value, ValueDef,
 };
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -520,12 +520,22 @@ impl Ctx<'_> {
         // collecting intermediate blocks. They must be store/call/trap-free.
         let mut chain: Vec<Block> = Vec::new();
         let mut cur = self.domtree.idom(self.block);
+        // `PLIRON_SLP_ACC`: a `notrap` load in between writes nothing (the
+        // lanes of a bounds-checked pair are loaded block by block).
+        let ntload = acc_on();
         while let Some(b) = cur {
             if b == load_block {
                 break;
             }
             for i in self.func.layout.block_insts(b) {
                 let op = self.func.dfg.insts[i].opcode();
+                if ntload
+                    && let InstructionData::Load { flags, .. } = self.func.dfg.insts[i]
+                    && self.func.dfg.mem_flags[flags].notrap()
+                    && !op.can_store()
+                {
+                    continue;
+                }
                 if op.is_call() || op.can_store() || op.other_side_effects() || op.can_trap() {
                     return false;
                 }
@@ -2624,6 +2634,14 @@ fn run_inner(
     if !simd {
         return select_chains;
     }
+    // `PLIRON_SLP_ACC`: loop-carried lane accumulators, ahead of the
+    // store-seeded packs (their exits' scalar stores become packable).
+    let acc = if acc_on() { run_acc(func, an, na, x64) } else { 0 };
+    if acc > 0 {
+        // The lanes' scalar trees (loads, multiplies) are dead now.
+        crate::jumpthread::remove_dead_insts(func, true);
+        an.invalidate(func);
+    }
     // The use index comes from `Analysis::uses` — one function walk per
     // IR version shared by every pass that wants one, fetched lazily on
     // the first candidate run (most functions have no adjacent-store
@@ -2650,6 +2668,7 @@ fn run_inner(
     // belongs to the post-mergechain store sweep; returning a nonzero count
     // makes its caller run loadfwd+dse and the now-dead scalar stores drop out.
     let mut changed = select_chains
+        + acc
         + if !do_xpack && x64 && pliron_cfg::env_is("PLIRON_AVX2_YMM", "1") {
             crate::vecsel::forward_wide_const_loads(func)
         } else {
@@ -5447,4 +5466,477 @@ mod tests {
             "expected all 4 vector loads rooted on dominating `v10` for LCSE:\n{text}"
         );
     }
+}
+
+// ---- Loop-carried lane accumulators (`PLIRON_SLP_ACC`) ----
+//
+// `t.0 += p[0] * w; t.1 += p[1] * w; t.2 += p[2] * w; t.3 += p[3] * w` in a
+// loop: four header params whose back-edge values are one lane-wise op of
+// the param and an operand tree the store-seeded packer can pack (adjacent
+// loads, a shared scalar). The group becomes one vector header param, the
+// op one vector op, and the operand trees one vector tree; uses of a lane
+// past the loop read an `extractlane` placed at the use. Each lane computes
+// exactly what it did, in the same order, so float results are bit-exact.
+// image's `horizontal_sample` and `filter_symmetric_row` (RGBA sums), as
+// LLVM's SLP vectorizer seeds from such PHIs.
+
+fn acc_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SLP_ACC", "1"));
+    *ON
+}
+
+/// Operand positions the accumulator may occupy in a lane op.
+fn acc_positions(op: Opcode) -> &'static [usize] {
+    match op {
+        Opcode::Fadd | Opcode::Iadd | Opcode::Fmul | Opcode::Band | Opcode::Bor | Opcode::Bxor => {
+            &[0, 1]
+        }
+        Opcode::Fsub | Opcode::Isub => &[0],
+        Opcode::Fma => &[2],
+        _ => &[],
+    }
+}
+
+#[derive(Clone)]
+struct AccLane {
+    /// Header param index.
+    j: usize,
+    p: Value,
+    inst: Inst,
+    op: Opcode,
+    accpos: usize,
+    ty: Type,
+    block: Block,
+}
+
+/// One loop header's shape: the single back edge, the entry edges, and the
+/// natural loop's blocks.
+struct AccLoop {
+    h: Block,
+    latch: Inst,
+    entries: Vec<Inst>,
+    body: FxHashSet<Block>,
+}
+
+fn acc_loops(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, dt: &DominatorTree) -> Vec<AccLoop> {
+    let mut out = Vec::new();
+    for h in func.layout.blocks() {
+        if func.dfg.block_params(h).len() < 2 {
+            continue;
+        }
+        let mut latch = None;
+        let mut nback = 0;
+        let mut entries = Vec::new();
+        let mut ok = true;
+        for bp in cfg.pred_iter(h) {
+            let op = func.dfg.insts[bp.inst].opcode();
+            if !matches!(op, Opcode::Jump | Opcode::Brif) {
+                ok = false;
+                break;
+            }
+            let n = func.dfg.insts[bp.inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                .iter()
+                .filter(|bc| bc.block(&func.dfg.value_lists) == h)
+                .count();
+            if n != 1 {
+                ok = false;
+                break;
+            }
+            if dt.block_dominates(h, bp.block) {
+                nback += 1;
+                latch = Some((bp.block, bp.inst));
+            } else {
+                entries.push(bp.inst);
+            }
+        }
+        let Some((lb, latch)) = latch else { continue };
+        if !ok || nback != 1 || entries.is_empty() {
+            continue;
+        }
+        // Natural loop: blocks that reach the latch without passing `h`.
+        let mut body: FxHashSet<Block> = FxHashSet::default();
+        body.insert(h);
+        let mut work = vec![lb];
+        let mut ok = true;
+        while let Some(b) = work.pop() {
+            if !body.insert(b) {
+                continue;
+            }
+            if body.len() > 4096 {
+                ok = false;
+                break;
+            }
+            for bp in cfg.pred_iter(b) {
+                if !body.contains(&bp.block) {
+                    work.push(bp.block);
+                }
+            }
+        }
+        if ok {
+            out.push(AccLoop { h, latch, entries, body });
+        }
+    }
+    out
+}
+
+/// The `slot`-th value argument of `inst`'s edge to `h`.
+fn edge_args(func: &Function, inst: Inst, h: Block) -> Option<Vec<BlockArg>> {
+    func.dfg.insts[inst]
+        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+        .iter()
+        .find(|bc| bc.block(&func.dfg.value_lists) == h)
+        .map(|bc| bc.args(&func.dfg.value_lists).collect())
+}
+
+fn set_edge_args(func: &mut Function, inst: Inst, h: Block, args: Vec<BlockArg>) {
+    let dfg = &mut func.dfg;
+    for bc in dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables) {
+        if bc.block(&dfg.value_lists) == h {
+            *bc = cranelift_codegen::ir::BlockCall::new(h, args, &mut dfg.value_lists);
+            return;
+        }
+    }
+}
+
+/// Lanes of `lp` that qualify on their own (op shape and uses).
+fn acc_lanes(func: &Function, us: &crate::uses::Uses, lp: &AccLoop) -> Vec<AccLane> {
+    let Some(bargs) = edge_args(func, lp.latch, lp.h) else { return Vec::new() };
+    let params = func.dfg.block_params(lp.h);
+    let inside = |i: Inst| func.layout.inst_block(i).is_some_and(|b| lp.body.contains(&b));
+    let mut out = Vec::new();
+    for (j, &p) in params.iter().enumerate() {
+        let ty = func.dfg.value_type(p);
+        if ty.is_vector() || !(ty.is_int() || ty.is_float()) || !matches!(ty.bytes(), 4 | 8) {
+            continue;
+        }
+        let Some(BlockArg::Value(a)) = bargs.get(j).copied() else { continue };
+        let a = func.dfg.resolve_aliases(a);
+        let Some(ValueDef::Result(inst, 0)) = func.dfg.try_value_def(a) else { continue };
+        if func.dfg.inst_results(inst).len() != 1 || !inside(inst) {
+            continue;
+        }
+        let op = func.dfg.insts[inst].opcode();
+        let args: Vec<Value> = func
+            .dfg
+            .inst_args(inst)
+            .iter()
+            .map(|&v| func.dfg.resolve_aliases(v))
+            .collect();
+        let Some(&accpos) = acc_positions(op)
+            .iter()
+            .find(|&&k| args.get(k) == Some(&p))
+        else {
+            continue;
+        };
+        if args.iter().filter(|&&v| v == p).count() != 1 {
+            continue;
+        }
+        // `p`: read by the lane op, otherwise only past the loop.
+        if us.sites(p).iter().any(|&(_, u)| u != inst && inside(u)) {
+            continue;
+        }
+        // `a`: passed once on the back edge, otherwise only past the loop.
+        let mut on_latch = 0;
+        let mut bad = false;
+        for &(_, u) in us.sites(a) {
+            if u == lp.latch {
+                on_latch += 1;
+            } else if inside(u) {
+                bad = true;
+            }
+        }
+        let n_in_latch = func
+            .dfg
+            .inst_values(lp.latch)
+            .filter(|&v| func.dfg.resolve_aliases(v) == a)
+            .count();
+        if bad || on_latch == 0 || n_in_latch != 1 {
+            continue;
+        }
+        let block = func.layout.inst_block(inst).unwrap();
+        out.push(AccLane { j, p, inst, op, accpos, ty, block });
+    }
+    out
+}
+
+/// A packed group, ready to emit.
+struct AccPlan {
+    lanes: Vec<AccLane>,
+    cols: Vec<(usize, Pack)>,
+    vt: Type,
+    emit: Inst,
+}
+
+fn acc_plan(
+    func: &Function,
+    dt: &DominatorTree,
+    an: &crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    lanes: &[AccLane],
+    x64: bool,
+) -> Option<AccPlan> {
+    let dead_set = std::cell::RefCell::new(FxHashSet::default());
+    let us = Uses {
+        shared: an.uses(func),
+        dead: &dead_set,
+        extra: FxHashMap::default(),
+        covers: FxHashMap::default(),
+        snap: func.dfg.num_insts(),
+    };
+    let mut ps_iso = None;
+    let mut s = 0;
+    while s < lanes.len() {
+        let ty = lanes[s].ty;
+        let mut done = None;
+        for &bytes in &[16u32, 8u32] {
+            if x64 && bytes != 16 {
+                continue;
+            }
+            let n = (bytes / ty.bytes()) as usize;
+            if n < 2 || s + n > lanes.len() {
+                continue;
+            }
+            let g = &lanes[s..s + n];
+            if !g.iter().all(|l| {
+                l.ty == ty && l.op == g[0].op && l.accpos == g[0].accpos && l.block == g[0].block
+            }) {
+                continue;
+            }
+            let block = g[0].block;
+            let insts: Vec<Inst> = func.layout.block_insts(block).collect();
+            let mut pos = PosMap::new(func);
+            pos.load(&insts);
+            let emit = g.iter().map(|l| pos_at(&pos, l.inst)).max().unwrap();
+            let mut ctx = Ctx {
+                func,
+                domtree: dt,
+                pos: &pos,
+                insts: &insts,
+                block,
+                emit,
+                min_load: usize::MAX,
+                uses: &us,
+                members: FxHashSet::default(),
+                tloads: Vec::new(),
+                tree: FxHashSet::default(),
+                na,
+                ps_iso: &mut ps_iso,
+            };
+            let nargs = func.dfg.inst_args(g[0].inst).len();
+            let mut cols = Vec::new();
+            let mut nops = 1;
+            let mut ngath = 0;
+            for q in 0..nargs {
+                if q == g[0].accpos {
+                    continue;
+                }
+                let col: Vec<Value> = g
+                    .iter()
+                    .map(|l| func.dfg.resolve_aliases(func.dfg.inst_args(l.inst)[q]))
+                    .collect();
+                let Some(pk) = ctx.pack(&col, 0) else {
+                    cols.clear();
+                    break;
+                };
+                if matches!(pk, Pack::Gather(_)) {
+                    cols.clear();
+                    break;
+                }
+                let (o, gth) = pack_ops_gathers(&pk);
+                nops += o;
+                ngath += gth;
+                cols.push((q, pk));
+            }
+            if cols.len() + 1 != nargs || (ngath > 0 && nops < ngath * 3) {
+                continue;
+            }
+            // The merged loads read at `emit`: nothing between the earliest
+            // packed load and there may write what they read.
+            let mut ok = true;
+            if ctx.min_load != usize::MAX {
+                let tloads = ctx.tloads.clone();
+                for pp in ctx.min_load + 1..emit {
+                    let i = insts[pp];
+                    if !writer(func, i) {
+                        continue;
+                    }
+                    let Some((il, isz, true)) = ctx.inst_lin(i) else {
+                        ok = false;
+                        break;
+                    };
+                    for &(li, lp, ref la, le) in &tloads {
+                        if lp < pp && !ctx.mem_disjoint(i, &il, isz, li, la, le) {
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let Some(vt) = ty.by(n as u32) else { continue };
+            done = Some(AccPlan { lanes: g.to_vec(), cols, vt, emit: insts[emit] });
+            break;
+        }
+        if done.is_some() {
+            return done;
+        }
+        s += 1;
+    }
+    None
+}
+
+fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: AccPlan) {
+    let AccPlan { lanes, cols, vt, emit } = plan;
+    let h = lp.h;
+    let pv = func.dfg.append_block_param(h, vt);
+    // Vector operand trees and the vector op, ahead of the last lane op.
+    let mut cur = FuncCursor::new(func).at_inst(emit);
+    let nargs = cur.func.dfg.inst_args(lanes[0].inst).len();
+    let mut ops: Vec<Value> = Vec::with_capacity(nargs);
+    let mut ci = 0;
+    for q in 0..nargs {
+        if q == lanes[0].accpos {
+            ops.push(pv);
+        } else {
+            let v = emit_pack(&mut cur, vt, &cols[ci].1, None);
+            debug_assert_eq!(cols[ci].0, q);
+            ci += 1;
+            ops.push(v);
+        }
+    }
+    let va = emit_op(&mut cur, lanes[0].op, &ops);
+    // Lane reads past the loop.
+    let mut fix = |func: &mut Function, old: Value, vec: Value, k: u8, skip: &[Inst]| {
+        let mut sites: Vec<Inst> = us.sites(old).iter().map(|&(_, u)| u).collect();
+        sites.sort();
+        sites.dedup();
+        for u in sites {
+            if skip.contains(&u) || func.layout.inst_block(u).is_none() {
+                continue;
+            }
+            let mut c = FuncCursor::new(func).at_inst(u);
+            let e = c.ins().extractlane(vec, k);
+            c.func.dfg.map_inst_values(u, |v| if v == old { e } else { v });
+        }
+    };
+    for (k, l) in lanes.iter().enumerate() {
+        let a = func.dfg.first_result(l.inst);
+        fix(func, l.p, pv, k as u8, &[l.inst]);
+        fix(func, a, va, k as u8, &[lp.latch]);
+    }
+    // Entry edges: the initial vector from the lanes' initial values.
+    for &ei in &lp.entries {
+        let Some(mut args) = edge_args(func, ei, h) else { continue };
+        let inits: Vec<Value> = lanes
+            .iter()
+            .map(|l| match args[l.j] {
+                BlockArg::Value(v) => func.dfg.resolve_aliases(v),
+                _ => unreachable!("acc lane entry arg"),
+            })
+            .collect();
+        let mut c = FuncCursor::new(func).at_inst(ei);
+        let iv = if inits.iter().all(|&v| v == inits[0]) {
+            c.ins().splat(vt, inits[0])
+        } else if let Some(bytes) = pack_vconst(c.func, &inits) {
+            let ch = c
+                .func
+                .dfg
+                .constants
+                .insert(cranelift_codegen::ir::ConstantData::from(bytes.as_slice()));
+            c.ins().vconst(vt, ch)
+        } else {
+            let mut v = c.ins().splat(vt, inits[0]);
+            for (k, &x) in inits.iter().enumerate().skip(1) {
+                v = c.ins().insertlane(v, x, k as u8);
+            }
+            v
+        };
+        args.push(BlockArg::Value(iv));
+        set_edge_args(func, ei, h, args);
+    }
+    {
+        let mut args = edge_args(func, lp.latch, h).unwrap();
+        args.push(BlockArg::Value(va));
+        set_edge_args(func, lp.latch, h, args);
+    }
+    // Drop the scalar lanes' params and edge slots, then the lane ops.
+    let drop: FxHashSet<usize> = lanes.iter().map(|l| l.j).collect();
+    let old: Vec<Value> = func.dfg.detach_block_params(h).as_slice(&func.dfg.value_lists).to_vec();
+    for (k, &v) in old.iter().enumerate() {
+        if drop.contains(&k) {
+            continue;
+        }
+        let vty = func.dfg.value_type(v);
+        let nv = func.dfg.append_block_param(h, vty);
+        func.dfg.change_to_alias(v, nv);
+    }
+    let mut edges: Vec<Inst> = lp.entries.clone();
+    edges.push(lp.latch);
+    for e in edges {
+        let args: Vec<BlockArg> = edge_args(func, e, h)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| !drop.contains(k))
+            .map(|(_, a)| a)
+            .collect();
+        set_edge_args(func, e, h, args);
+    }
+    for l in &lanes {
+        func.layout.remove_inst(l.inst);
+    }
+}
+
+/// `PLIRON_SLP_ACC`: pack loop-carried lane accumulators. At most 16 groups
+/// per function; the CFG does not change, so one CFG/domtree serves all.
+fn run_acc(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    x64: bool,
+) -> usize {
+    let loops = {
+        let (cfg, dt) = an.cfg_dt(func);
+        acc_loops(func, cfg, dt)
+    };
+    if loops.is_empty() {
+        return 0;
+    }
+    func.dfg.resolve_all_aliases();
+    let mut n = 0;
+    for lp in &loops {
+        for _ in 0..4 {
+            if n >= 16 {
+                return n;
+            }
+            let plan = {
+                an.cfg_dt(func);
+                let an_ref = &*an;
+                let us = an_ref.uses(func);
+                let lanes = acc_lanes(func, &us, lp);
+                if lanes.len() < 2 {
+                    None
+                } else {
+                    acc_plan(func, an_ref.domtree(), an_ref, na, &lanes, x64).map(|p| (p, us))
+                }
+            };
+            let Some((plan, us)) = plan else { break };
+            if pliron_cfg::env_is("PLIRON_XPACK_DEBUG", "1") {
+                tracing::debug!(target: "pliron::slp", "slpacc: {} lanes at {}", plan.lanes.len(), lp.h);
+            }
+            acc_apply(func, &us, lp, plan);
+            // The next group may take a param this one re-created as an
+            // alias: its outside uses must name the param itself.
+            func.dfg.resolve_all_aliases();
+            an.invalidate(func);
+            n += 1;
+        }
+    }
+    n
 }

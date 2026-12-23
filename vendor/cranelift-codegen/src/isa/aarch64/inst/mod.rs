@@ -2814,6 +2814,8 @@ impl Inst {
                     FpuRoundMode::Zero64 => ("frintz", ScalarSize::Size64),
                     FpuRoundMode::Nearest32 => ("frintn", ScalarSize::Size32),
                     FpuRoundMode::Nearest64 => ("frintn", ScalarSize::Size64),
+                    FpuRoundMode::TiesAway32 => ("frinta", ScalarSize::Size32),
+                    FpuRoundMode::TiesAway64 => ("frinta", ScalarSize::Size64),
                 };
                 let rd = pretty_print_vreg_scalar(rd.to_reg(), size);
                 let rn = pretty_print_vreg_scalar(rn, size);

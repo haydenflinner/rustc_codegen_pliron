@@ -226,6 +226,17 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
             };
         }
         let fty = self.float_type(ret);
+        // `PLIRON_A64_FRINTA=1`: C `round` (ties away) is aarch64's `frinta`,
+        // as LLVM emits it, instead of a libm call.
+        if matches!(
+            (n, fty),
+            ("round", Some(rustc_abi::Float::F32 | rustc_abi::Float::F64))
+                | ("roundf32" | "roundf64", _)
+        ) && self.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            && pliron_cfg::env_is("PLIRON_A64_FRINTA", "1")
+        {
+            return imm(self.intrinsic("pliron.a64.frinta", ret, &[a(0)]));
+        }
         if let Some(i) = float(n, fty) {
             let vs: Vec<_> = (0..args.len()).map(a).collect();
             return imm(self.intrinsic(i, ret, &vs));

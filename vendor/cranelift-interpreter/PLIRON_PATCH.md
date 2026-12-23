@@ -36,3 +36,5 @@ Drop this copy once those opcodes are upstream or no longer vendored.
   `step.rs`): ARM ARM pseudocode for AES, SHA-1, SHA-256, SHA-512 and
   PMULL, checked against Apple M-series hardware on 100k random inputs per
   op when written (and by the `a64crypto` stanza on every run).
+- `a64_frinta` (2026-12-23): `f32::round`/`f64::round` of the operand
+  (ties away from zero), the arm next to `Nearest` in `step.rs`.

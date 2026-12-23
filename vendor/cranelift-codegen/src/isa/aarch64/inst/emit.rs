@@ -3268,6 +3268,9 @@ impl MachInstEmit for Inst {
                     FpuRoundMode::Zero64 => 0b000_11110_01_1_001_011_10000,
                     FpuRoundMode::Nearest32 => 0b000_11110_00_1_001_000_10000,
                     FpuRoundMode::Nearest64 => 0b000_11110_01_1_001_000_10000,
+                    // PLIRON: frinta.
+                    FpuRoundMode::TiesAway32 => 0b000_11110_00_1_001_100_10000,
+                    FpuRoundMode::TiesAway64 => 0b000_11110_01_1_001_100_10000,
                 };
                 sink.put4(enc_fround(top22, rd, rn));
             }

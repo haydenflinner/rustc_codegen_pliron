@@ -4237,4 +4237,19 @@ pub(crate) fn define(
         .operands_in(&[Operand::new("x", A64D), Operand::new("y", A64D)])
         .operands_out(&[Operand::new("a", A64D)]),
     );
+    // PLIRON: C `round` on aarch64 (`llvm.round`), produced only there.
+    let A64F = &TypeVar::new(
+        "A64F",
+        "A scalar 32- or 64-bit float",
+        TypeSetBuilder::new().floats(32..64).build(),
+    );
+    ig.push(
+        Inst::new(
+            "a64_frinta",
+            "FRINTA: `x` rounded to an integral value, ties away from zero (C `round`).",
+            &formats.unary,
+        )
+        .operands_in(&[Operand::new("x", A64F)])
+        .operands_out(&[Operand::new("a", A64F)]),
+    );
 }

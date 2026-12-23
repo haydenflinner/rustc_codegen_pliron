@@ -25,6 +25,24 @@
                     )
                 )
             )
+            ((TiesAway64)
+                (with
+                    (t3)
+                    (and
+                        (= t3 (FPRoundInt! (extract 63 0 (conv_to 128 (as rn (bv 64)))) fpcr 4 false))
+                        (= (conv_to 128 (as rd (bv 64))) (zero_ext 128 t3))
+                    )
+                )
+            )
+            ((TiesAway32)
+                (with
+                    (t3)
+                    (and
+                        (= t3 (FPRoundInt! (extract 31 0 (conv_to 128 (as rn (bv 64)))) fpcr 4 false))
+                        (= (conv_to 128 (as rd (bv 64))) (zero_ext 128 t3))
+                    )
+                )
+            )
             ((Zero64)
                 (with
                     (t3)
@@ -86,6 +104,8 @@
             op
             ((Nearest64) true)
             ((Nearest32) true)
+            ((TiesAway64) true)
+            ((TiesAway32) true)
             ((Zero64) true)
             ((Zero32) true)
             ((Plus64) true)

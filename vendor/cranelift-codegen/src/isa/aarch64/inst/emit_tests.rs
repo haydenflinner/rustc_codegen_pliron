@@ -7142,6 +7142,24 @@ fn test_aarch64_binemit() {
         "1743641E",
         "frintn d23, d24",
     ));
+    insns.push((
+        Inst::FpuRound {
+            rd: writable_vreg(23),
+            rn: vreg(24),
+            op: FpuRoundMode::TiesAway32,
+        },
+        "1743261E",
+        "frinta s23, s24",
+    ));
+    insns.push((
+        Inst::FpuRound {
+            rd: writable_vreg(23),
+            rn: vreg(24),
+            op: FpuRoundMode::TiesAway64,
+        },
+        "1743661E",
+        "frinta d23, d24",
+    ));
 
     insns.push((
         Inst::AtomicRMWLoop {

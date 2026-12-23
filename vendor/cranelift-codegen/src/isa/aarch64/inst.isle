@@ -1964,6 +1964,9 @@
     (Zero64)
     (Nearest32)
     (Nearest64)
+    ;; PLIRON: `frinta` (ties away from zero, C `round`).
+    (TiesAway32)
+    (TiesAway64)
 ))
 
 ;; Type of vector element extensions.
