@@ -872,6 +872,28 @@ parity net (`read_compressed` +20M is LLVM's inlined `Decompressor::read`
 pixels an iteration), not a widening chain: our loop is unrolled and in
 registers, scalar, with three cursor null tests per pixel.
 
+2026-12-23, night (`docs/history/2026-12-23-arrow-tokio-sort.md`):
+`PLIRON_CINC` (default on) fuses `x + (a cc b) as usize` into `cmp; cinc`
+inside loops too. Its use test was transitive, so it never fired on a
+counter that the back edge passes and the exit reads (core's
+`partition_lomuto_branchless_cyclic`, under every `sort_unstable`). Exact:
+rayon **1.196x -> 1.139x**, arrow **1.348x -> 1.321x**, csv 1.102x ->
+1.096x, the rest and held-out unchanged. Opt-in and measured:
+`PLIRON_NEGNOT` (`-(x + 1)` as `~x`, rayon 1.113x, nothing else moves),
+`PLIRON_EXITPOST` (exit reads through the incremented IV, rayon 1.118x,
+httparse +0.66% in jumps over a loop pad; both together rayon 1.092x),
+`PLIRON_BUMPHOIST_CURSOR` (httparse +1.3%). Genus of the two unattributed
+crates: about half of arrow's gap is that sort (LLVM inlines the
+partition; the pivot key is reloaded every trip), and the rest is bitmap
+compare kernels (`collect_bool`, `BooleanArray::from`), null-aware
+aggregates and memchr. tokio is inlining around poll: the `catch_unwind`
+`do_call` closures, guard drop glue (`ResetGuard`, waker arrays) and the
+runtime context TLS that LLVM inlines. The `cast_pixels` stride-3 work
+is parked with a design note. The first blocker is loop shape: the
+3-trip pixel loop is not unrolled before loopvec, and `i < n / 3` does
+not discharge `3i + k < n`. The de-interleave comes second (loopvec's
+lane gathers already take stride 3).
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned
