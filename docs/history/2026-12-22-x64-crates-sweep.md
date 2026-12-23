@@ -464,9 +464,8 @@ resolves to the param. Test `pliron-clif-opt/tests/tailrec_alias.rs` (a
 list walk with an `and` accumulator reading its param through an alias;
 it fails without the fix). Latent since tailrec landed (`0b5e1d4d`,
 2026-10-11): any self-recursive function with an accumulator and an
-aliased entry param. The CLIF corpora did not show it: the interpreter
-diff runs a bounded number of steps and the corpus functions that hit it
-are not run to completion.
+aliased entry param. Why the corpus replays (`--check`) never flagged it
+was not looked into.
 
 How it was narrowed, and one trap: the first probe deleted cargo's old
 `deps/` paths, which this cargo (build-dir layout,
