@@ -2530,6 +2530,9 @@ time, memory, code size, stack frames) in ~20 min and writes
 - `clif-check bench <corpus>` (with `PLIRON_MEMCACHE=0`) also prints
   each step's time on functions it left unchanged and the repeat rounds
   that ran with nothing changed since the family's last no-effect run.
+  `CLIF_CHECK_FNTOP=<step>[,<n>]` (`*` for the whole pipeline) lists the
+  `n` functions that spent most time in the step, with the running
+  share: is a step's cost a few functions or all of them?
 - `PLIRON_VERSION=1` — print the source revision the dylib was built
   from (check it before trusting a self-host or bisect result).
 - `PLIRON_CLOSURE_HINT` (default on since 2026-12-14, `=0` off;
