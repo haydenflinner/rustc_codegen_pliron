@@ -1371,6 +1371,8 @@ pub fn run_pipeline(p: &mut Pipe) {
         }
         Some(crate::diffcheck::Mode::Whole) => run_whole_checked(p),
     }
+    // The pool only serves the passes of one function.
+    crate::bufpool::release();
 }
 
 /// Block regions for the function as it is *now*: a block's region is the

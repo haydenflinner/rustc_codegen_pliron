@@ -159,6 +159,14 @@ pub fn pliron_fnalign_looponly() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_FNALIGN_LOOPONLY").as_deref() == Ok("1"))
 }
 
+/// PLIRON: drop this thread's spare egraph tables
+/// (`scoped_hash_map::spare`). The backend calls it at the end of each
+/// function, so a spare never outlives the function that grew it
+/// (docs/history/2026-12-23-table-reuse.md).
+pub fn pliron_release_spares() {
+    egraph::release_spares();
+}
+
 /// PLIRON: the backend says once, before it compiles anything, whether the
 /// build targets x86-64. Knobs that were measured there only
 /// (`PLIRON_MASKZX`, `PLIRON_X64_MULHILO`,

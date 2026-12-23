@@ -70,6 +70,13 @@ impl<K, V> CtxHashMap<K, V> {
             raw: HashTable::with_capacity(capacity),
         }
     }
+
+    /// PLIRON: empty the map, keeping its table, with room for `capacity`
+    /// entries (`scoped_hash_map::spare`).
+    pub fn clear_reserve(&mut self, capacity: usize) {
+        self.raw.clear();
+        self.raw.reserve(capacity, |bucket| bucket.hash as u64);
+    }
 }
 
 fn compute_hash<Ctx, K>(ctx: &Ctx, k: &K) -> u32

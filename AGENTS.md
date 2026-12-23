@@ -1368,6 +1368,20 @@ time, memory, code size, stack frames) in ~20 min and writes
   jemalloc knob is a no-op there). x64 MEM 1.306x -> 1.138x on six
   inputs, CPU +4.5% geomean (minor faults 2-3x), wall +0.3%
   (`docs/history/2026-12-21-compile-mem-fix.md`, "Linux x86-64").
+- `PLIRON_BUFPOOL` (default on since 2026-12-23, `=0` off; output-neutral)
+  — `EMap`/`ESet` buffers of 32 KiB and up go to a per-thread pool on drop
+  and come back on growth, released at the end of each function
+  (`pliron-clif-opt/src/bufpool.rs`; at most `PLIRON_BUFPOOL_MB`, 64).
+  With the backend arenas purging at once (`PLIRON_JEARENA_DECAY=0`), each
+  dropped table gave its pages back and the next one faulted them in again.
+  With the spare egraph tables (vendored, unconditional) and regalloc2's
+  dense `postopt` columns: rg minor faults 2.35M -> 1.88M, insn:u -0.9%.
+  `PLIRON_JEARENA_EPOCH=1` with `PLIRON_JEARENA_DECAY=-1` (measurement
+  probe): a thread purges its own arena after each function job and CGU
+  stage, which bounds what table reuse can reach (rg 0.78M faults, CPU
+  -13%, RSS +3..9%). `clif-check`'s `PLIRON_ALLOCSTATS=1` has a column for
+  bytes in blocks over 32 KiB (`PLIRON_ALLOCSTATS_SORT=big`).
+  `docs/history/2026-12-23-table-reuse.md`.
 - `PLIRON_LOWERFREE_DBG` (default on since 2026-12-23, `=0` off; native)
   — `PLIRON_LOWERFREE` in a `-g` build too: the variables' constant pieces
   are read before the `Context` goes and each function's variable slots

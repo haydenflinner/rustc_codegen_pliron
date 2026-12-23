@@ -5550,3 +5550,15 @@ chunk was `ldrh; uxth; fmov`, because the egraph places the pure
 `scalar_to_vector` after the row's other loads and a load cannot be sunk
 past another load. Held-out flat (blind-sig +0.19%: its RNG/allocator
 pattern), csv equal.
+
+Spare egraph tables (2026-12-23, unconditional, output-neutral;
+`scoped_hash_map.rs` `reset`/`spare`, `ctxhash.rs` `clear_reserve`,
+`egraph/mod.rs` `GVN_SPARE`/`ELAB_SPARE`/`release_spares`,
+`egraph/elaborate.rs`, `lib.rs` `pliron_release_spares`): the GVN map and
+the elaborator's value map, each sized by the function's value count, come
+from a per-thread spare and go back to it, so a function's egraph runs (the
+pipeline's and the compile path's) reuse one table instead of faulting in
+fresh pages each run (the backend's arenas purge freed extents at once).
+The backend drops the spares at the end of each function job. Nothing
+iterates either map, so the table's capacity cannot reach the output.
+`docs/history/2026-12-23-table-reuse.md`.

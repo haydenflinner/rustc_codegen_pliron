@@ -47,6 +47,22 @@ impl<K: EntityRef, V> Default for EMap<K, V> {
     }
 }
 
+/// Large tables hand their buffers to the per-function pool
+/// (`bufpool`) instead of freeing them.
+impl<K: EntityRef, V> Drop for EMap<K, V> {
+    fn drop(&mut self) {
+        crate::bufpool::give(std::mem::take(&mut self.slots));
+        crate::bufpool::give(std::mem::take(&mut self.keys));
+    }
+}
+
+impl<K: EntityRef> Drop for ESet<K> {
+    fn drop(&mut self) {
+        crate::bufpool::give(std::mem::take(&mut self.slots));
+        crate::bufpool::give(std::mem::take(&mut self.keys));
+    }
+}
+
 impl<K: EntityRef, V: Clone> Clone for EMap<K, V> {
     fn clone(&self) -> Self {
         Self {
@@ -89,9 +105,7 @@ impl<K: EntityRef, V> EMap<K, V> {
     /// during dense DAG memoization.
     #[inline]
     pub fn reserve_slots(&mut self, cap: usize) {
-        if self.slots.capacity() < cap {
-            self.slots.reserve(cap - self.slots.len());
-        }
+        crate::bufpool::reserve(&mut self.slots, cap);
     }
 
     /// Grow `slots` to cover `k` and ensure its slot is in the current
@@ -101,6 +115,7 @@ impl<K: EntityRef, V> EMap<K, V> {
     fn touch(&mut self, k: K) -> usize {
         let i = k.index();
         if i >= self.slots.len() {
+            crate::bufpool::reserve(&mut self.slots, i + 1);
             self.slots.resize_with(i + 1, || Slot {
                 stamp: 0,
                 val: None,
@@ -109,6 +124,10 @@ impl<K: EntityRef, V> EMap<K, V> {
         if self.slots[i].stamp != self.stamp {
             self.slots[i].stamp = self.stamp;
             self.slots[i].val = None;
+            if self.keys.len() == self.keys.capacity() {
+                let n = self.keys.len() + 1;
+                crate::bufpool::reserve(&mut self.keys, n);
+            }
             self.keys.push(k);
         }
         i
@@ -320,12 +339,17 @@ impl<K: EntityRef> ESet<K> {
     pub fn insert(&mut self, k: K) -> bool {
         let i = k.index();
         if i >= self.slots.len() {
+            crate::bufpool::reserve(&mut self.slots, i + 1);
             self.slots.resize(i + 1, 0);
         }
         if self.slots[i] == self.stamp {
             return false;
         }
         self.slots[i] = self.stamp;
+        if self.keys.len() == self.keys.capacity() {
+            let n = self.keys.len() + 1;
+                crate::bufpool::reserve(&mut self.keys, n);
+        }
         self.keys.push(k);
         self.len += 1;
         true

@@ -6,6 +6,7 @@
 //! backend dylib.
 
 pub mod armhoist;
+pub mod bufpool;
 mod pmap;
 pub mod argtail;
 pub mod target;

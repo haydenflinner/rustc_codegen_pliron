@@ -101,6 +101,15 @@ where
         }
     }
 
+    /// PLIRON: empty the map for reuse (depth 0, nothing visible), keeping
+    /// its table, with room for `cap` entries.
+    pub fn reset(&mut self, cap: usize) {
+        self.map.clear_reserve(cap);
+        self.generation = 0;
+        self.generation_by_depth.clear();
+        self.generation_by_depth.push(0);
+    }
+
     /// Similar to `FxHashMap::entry`, gets the given key's corresponding entry in the map for
     /// in-place manipulation.
     pub fn entry<'a, C>(&'a mut self, ctx: &C, key: K) -> Entry<'a, K, V>
@@ -330,5 +339,60 @@ mod tests {
         assert_eq!(map.get(&NullCtx, &3), Some(&4));
         map.decrement_depth();
         assert_eq!(map.get(&NullCtx, &3), Some(&4));
+    }
+}
+
+/// PLIRON: a per-thread spare `ScopedHashMap`, so the egraph's GVN map and
+/// the elaborator's value map (both sized by the function's value count)
+/// reuse one table across a function's egraph runs instead of taking
+/// fresh pages each time. Nothing iterates these maps, so their capacity
+/// never shows in the output. `crate::pliron_release_spares` drops the
+/// spares at the end of each function.
+pub(crate) mod spare {
+    use super::ScopedHashMap;
+    use std::cell::RefCell;
+    use std::thread::LocalKey;
+
+    pub(crate) type Slot<K, V> = RefCell<Option<ScopedHashMap<K, V>>>;
+
+    /// A map taken from a spare slot; goes back to it on drop.
+    pub(crate) struct Spare<K: Clone + 'static, V: 'static> {
+        slot: &'static LocalKey<Slot<K, V>>,
+        map: Option<ScopedHashMap<K, V>>,
+    }
+
+    /// An empty map with room for `cap` entries, reusing the slot's spare.
+    pub(crate) fn take<K: Clone + 'static, V: 'static>(
+        slot: &'static LocalKey<Slot<K, V>>,
+        cap: usize,
+    ) -> Spare<K, V> {
+        let map = match slot.try_with(|c| c.borrow_mut().take()).ok().flatten() {
+            Some(mut m) => {
+                m.reset(cap);
+                m
+            }
+            None => ScopedHashMap::with_capacity(cap),
+        };
+        Spare { slot, map: Some(map) }
+    }
+
+    impl<K: Clone + 'static, V: 'static> core::ops::Deref for Spare<K, V> {
+        type Target = ScopedHashMap<K, V>;
+        fn deref(&self) -> &Self::Target {
+            self.map.as_ref().unwrap()
+        }
+    }
+
+    impl<K: Clone + 'static, V: 'static> core::ops::DerefMut for Spare<K, V> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.map.as_mut().unwrap()
+        }
+    }
+
+    impl<K: Clone + 'static, V: 'static> Drop for Spare<K, V> {
+        fn drop(&mut self) {
+            let m = self.map.take();
+            let _ = self.slot.try_with(|c| *c.borrow_mut() = m);
+        }
     }
 }

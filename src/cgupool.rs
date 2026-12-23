@@ -1014,7 +1014,9 @@ fn step_once_impl(prof: &SelfProfilerRef, errors: ErrSink<'_>) -> bool {
 /// thread parked on either queue can lend its core to the other.
 fn step_once(prof: &SelfProfilerRef, emitter: &SharedEmitter) -> bool {
     pliron_cfg::jearena::bind_thread();
-    step_once_impl(prof, ErrSink::Worker(emitter))
+    let r = step_once_impl(prof, ErrSink::Worker(emitter));
+    pliron_cfg::jearena::purge_epoch();
+    r
 }
 
 /// Main-thread CGU step while `submit` would otherwise park. `CGU_STEAL` is
@@ -1298,6 +1300,7 @@ pub(crate) fn finish_deferred(sess: &Session) {
             pliron_cfg::jearena::bind_thread();
             loop {
                 if step_once_impl(prof, ErrSink::Collect(&errs)) {
+                    pliron_cfg::jearena::purge_epoch();
                     continue;
                 }
                 let g = store_lock();

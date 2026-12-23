@@ -983,8 +983,8 @@ impl<'a> EgraphPass<'a> {
         // produce a value: e.g., traps on a given condition. To allow
         // for both cases, we store an `Option<Value>` as the value in
         // this map.
-        let mut gvn_map: ScopedHashMap<(Type, InstructionData), Option<Value>> =
-            ScopedHashMap::with_capacity(cursor.func.dfg.num_values());
+        // PLIRON: the table is this thread's spare (`release_spares`).
+        let mut gvn_map = crate::scoped_hash_map::spare::take(&GVN_SPARE, cursor.func.dfg.num_values());
 
         // The block in the domtree preorder traversal at each level
         // of the GVN map.
@@ -1106,7 +1106,7 @@ impl<'a> EgraphPass<'a> {
                 let mut ctx = OptimizeCtx {
                     func: cursor.func,
                     value_to_opt_value: &mut value_to_opt_value,
-                    gvn_map: &mut gvn_map,
+                    gvn_map: &mut *gvn_map,
                     gvn_map_blocks: &mut gvn_map_blocks,
                     available_block: &mut available_block,
                     orig_use_count: &mut orig_use_count,
@@ -1499,4 +1499,19 @@ pub(crate) struct Stats {
     pub(crate) elaborate_func_pre_insts: u64,
     pub(crate) elaborate_func_post_insts: u64,
     pub(crate) eclass_size_limit: u64,
+}
+
+type GvnSlot = crate::scoped_hash_map::spare::Slot<(Type, InstructionData), Option<Value>>;
+type ElabSlot = crate::scoped_hash_map::spare::Slot<Value, elaborate::ElaboratedValue>;
+
+std::thread_local! {
+    /// PLIRON: spare tables of the GVN map and the elaborator's value map.
+    static GVN_SPARE: GvnSlot = const { core::cell::RefCell::new(None) };
+    pub(crate) static ELAB_SPARE: ElabSlot = const { core::cell::RefCell::new(None) };
+}
+
+/// PLIRON: drop this thread's spare egraph tables.
+pub(crate) fn release_spares() {
+    let _ = GVN_SPARE.try_with(|c| c.borrow_mut().take());
+    let _ = ELAB_SPARE.try_with(|c| c.borrow_mut().take());
 }

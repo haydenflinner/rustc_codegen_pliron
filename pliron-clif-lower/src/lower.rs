@@ -1163,6 +1163,7 @@ fn fn_worker(p: &'static FPool) {
             run_job(&mut j, &mut wcl, &sh);
             j
         }));
+        pliron_cfg::jearena::purge_epoch();
         let _ = done.send((i, r));
     }
 }
@@ -1234,6 +1235,7 @@ pub fn steal_fnjob() -> bool {
         with_tls_clctx(|c| run_job(&mut j, c, &sh));
         j
     }));
+    pliron_cfg::jearena::purge_epoch();
     let _ = done.send((i, r));
     true
 }
@@ -1283,6 +1285,14 @@ fn copyleaf_apply(func: &mut ir::Function, fid: FuncId, sh: &JobShared, n: &str)
 }
 
 fn run_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared) {
+    run_job_inner(j, clctx, sh);
+    // Per-function scratch tables reused across this function's passes
+    // (docs/history/2026-12-23-table-reuse.md) go with the function.
+    cranelift_codegen::pliron_release_spares();
+    pliron_clif_opt::bufpool::release();
+}
+
+fn run_job_inner(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobShared) {
     // `PLIRON_DEBUG_PANIC=<substr>`: panic on any job whose name contains
     // the substring — exercises the pooled-worker panic propagation path
     // (a panic must abort the compile cleanly, never hang).

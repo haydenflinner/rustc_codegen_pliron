@@ -9,7 +9,7 @@ use crate::hash_map::Entry as HashEntry;
 use crate::inst_predicates::is_pure_for_egraph;
 use crate::ir::{Block, Function, Inst, Opcode, Value, ValueDef};
 use crate::loop_analysis::{Loop, LoopAnalysis};
-use crate::scoped_hash_map::ScopedHashMap;
+
 use crate::trace;
 use crate::{FxHashMap, FxHashSet};
 use alloc::vec::Vec;
@@ -363,7 +363,8 @@ pub(crate) struct Elaborator<'a> {
     /// of a larger eclass, it's not valid to walk towards the root of a
     /// union tree: doing so would potentially equate values that fall
     /// on different branches of the dominator tree.
-    value_to_elaborated_value: ScopedHashMap<Value, ElaboratedValue>,
+    /// PLIRON: a per-thread spare table (`super::release_spares`).
+    value_to_elaborated_value: crate::scoped_hash_map::spare::Spare<Value, ElaboratedValue>,
     /// Map from Value to the best (lowest-cost) Value in its eclass
     /// (tree of union value-nodes).
     value_to_best_value: SecondaryMap<Value, BestEntry>,
@@ -463,7 +464,7 @@ impl Ord for BestEntry {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ElaboratedValue {
+pub(crate) struct ElaboratedValue {
     in_block: Block,
     value: Value,
 }
@@ -583,7 +584,7 @@ impl<'a> Elaborator<'a> {
             domtree,
             loop_analysis,
             loop_latches,
-            value_to_elaborated_value: ScopedHashMap::with_capacity(num_values),
+            value_to_elaborated_value: crate::scoped_hash_map::spare::take(&super::ELAB_SPARE, num_values),
             value_to_best_value,
             loop_stack: smallvec![],
             active_loop_depth: 0,

@@ -294,6 +294,25 @@ pub fn thread_arena() -> Option<u32> {
     (r == 0).then_some(ind)
 }
 
+/// `PLIRON_JEARENA_EPOCH=1` (measurement probe, opt-in): purge the calling
+/// thread's arena after each function job (`lower::run_job`). With
+/// `PLIRON_JEARENA_DECAY=-1` (arenas never purge on their own) that gives
+/// reuse of freed pages inside one function and none across functions:
+/// the bound on what per-function table reuse can save
+/// (docs/history/2026-12-23-table-reuse.md).
+pub fn purge_epoch() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::env_is("PLIRON_JEARENA_EPOCH", "1")) {
+        return;
+    }
+    let (Some(ctl), Some(ind)) = (mallctl(), thread_arena()) else {
+        return;
+    };
+    let name = format!("arena.{ind}.purge\0");
+    // SAFETY: `arena.<i>.purge` takes no old or new value.
+    unsafe { ctl(name.as_ptr().cast(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+}
+
 /// `PLIRON_JEPURGE=1|2` (opt-in, measured in
 /// docs/history/2026-12-21-compile-mem-fix.md): return every jemalloc arena's
 /// freed pages to the kernel when a CGU's pliron `Context` dies. `JEARENA`
