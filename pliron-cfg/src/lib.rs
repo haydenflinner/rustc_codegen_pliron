@@ -98,6 +98,15 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_A64_FRINTA",
     // 2026-12-23: memcmpk again after loadfwd2 (ruzstd 1.265x -> 1.160x).
     "PLIRON_MEMCMPK_LATE",
+    // 2026-12-23 (`docs/history/2026-12-23-arrow-tokio-sort.md`): core's
+    // sort partition. A const fn-pointer call is a direct call for the
+    // repartitioner's cut-edge copies (`partition_lomuto_branchless_cyclic`
+    // inlines, as under LLVM), and licm trusts the inlined `&T` freeze over
+    // the loop's stores when the whole loop runs inside its region (the
+    // pivot key). arrow 1.3212x -> 1.3107x, held-out regex +0.05%. Test
+    // `licm_frozen_loop`, stanza `sortfnptr`. Off switches: `=0` each.
+    "PLIRON_REPART_FNPTR",
+    "PLIRON_LICM_FROZEN_LOOP",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`

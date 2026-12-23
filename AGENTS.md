@@ -737,8 +737,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   1.139x -> 1.118x, both 1.092x; httparse +0.66%, all of it `b`s over a
   loop-head pad. `PLIRON_EXITPOST_DEBUG` names rewritten functions. Test
   `aarch64_exitpost`; `docs/history/2026-12-23-arrow-tokio-sort.md`.
-- `PLIRON_REPART_FNPTR=1`, `PLIRON_LICM_FROZEN_LOOP=1` (opt-in,
-  2026-12-23; core's sort partition). `REPART_FNPTR` (`src/repart.rs`
+- `PLIRON_REPART_FNPTR`, `PLIRON_LICM_FROZEN_LOOP` (default on since
+  2026-12-23, `=0` off each; core's sort partition). `REPART_FNPTR` (`src/repart.rs`
   `direct_call_insts`): a call through a constant function pointer counts
   as a direct call of that function for the repartitioner's cut-edge
   copies. `quicksort::partition` calls `(const { inst_partition::<T,

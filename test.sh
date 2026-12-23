@@ -492,13 +492,14 @@ t_sortfnptr() {
   # FNPTR no lomuto symbol is left at 16 CGUs, without it some are.
   rustc --edition 2021 -O tests/sortfnptr/main.rs -o $out/sortfnptr-stock$exe || return 1
   local e n
-  for e in "X=0" "PLIRON_REPART_FNPTR=1" "PLIRON_LICM_FROZEN_LOOP=1" "PLIRON_REPART_FNPTR=1 PLIRON_LICM_FROZEN_LOOP=1"; do
+  # Both default on since 2026-12-23; each leg turns one or both off.
+  for e in "PLIRON_REPART_FNPTR=0 PLIRON_LICM_FROZEN_LOOP=0" "PLIRON_LICM_FROZEN_LOOP=0" "PLIRON_REPART_FNPTR=0" "X=0"; do
     env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O -Ccodegen-units=16 tests/sortfnptr/main.rs -o $out/sortfnptr$exe || return 1
     diff <($out/sortfnptr-stock$exe) <($out/sortfnptr$exe) || { echo "sortfnptr: [$e] differs from stock" >&2; return 1; }
-    n=$(nm $out/sortfnptr$exe | grep -c partition_lomuto)
+    n=$(nm $out/sortfnptr$exe | grep -c partition_lomuto || true)
     case "$e" in
-      *FNPTR*) [ "$n" -eq 0 ] || { echo "sortfnptr: [$e] $n lomuto symbols left" >&2; return 1; } ;;
-      *) [ "$n" -gt 0 ] || { echo "sortfnptr: [$e] no lomuto symbol: the stanza tests nothing" >&2; return 1; } ;;
+      *FNPTR=0*) [ "$n" -gt 0 ] || { echo "sortfnptr: [$e] no lomuto symbol: the stanza tests nothing" >&2; return 1; } ;;
+      *) [ "$n" -eq 0 ] || { echo "sortfnptr: [$e] $n lomuto symbols left" >&2; return 1; } ;;
     esac
   done
 }
