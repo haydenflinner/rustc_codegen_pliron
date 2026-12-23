@@ -4871,7 +4871,12 @@ fn s_esplit(p: &mut Pipe, an: &mut Analysis) -> usize {
 // decided — `edgeknown::selects`, straight after if-conversion made
 // them, so the induction-variable passes see the loop without them.
 fn s_selknown(p: &mut Pipe, an: &mut Analysis) -> usize {
-    let k = crate::edgeknown::selects(&mut p.clctx.func);
+    let mut k = crate::edgeknown::selects(&mut p.clctx.func);
+    // `PLIRON_SELKNOWN_IMPL=1` (opt-in): the header compares the folded
+    // selects decided (a chunk's length, now a constant) go too.
+    if pliron_cfg::env_is("PLIRON_SELKNOWN_IMPL", "1") {
+        k += crate::edgeknown::param_cmps(&mut p.clctx.func);
+    }
     if k > 0 {
         an.invalidate(&p.clctx.func);
         p.dump("selknown");
@@ -6376,6 +6381,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         step("revnorm", "revnorm", Gate::Env("PLIRON_REVNORM"), s_revnorm).needs(shape::LOOPS),
         // Multi-exit affine loops get a counted pre-loop of umin(trips)
         // iterations, which loopidiom/loopvec can then take.
+        // zip's if-converted `Option` joins (`PLIRON_SELKNOWN_IMPL=1`,
+        // opt-in) ahead of `mintrip`: once a `chunks_exact` chunk's length
+        // is the constant it is, its bounds checks are not exits to count.
+        step("selknown0", "edgeknown", Gate::OptIn("PLIRON_SELKNOWN_IMPL"), s_selknown).needs(shape::CONDBR),
         step("mintrip", "mintrip", Gate::Env("PLIRON_MINTRIP"), s_mintrip).needs(shape::LOOPS),
         step(
             "loopidiom",

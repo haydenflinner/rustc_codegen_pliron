@@ -647,6 +647,24 @@ time, memory, code size, stack frames) in ~20 min and writes
   evaluates `icmp`/`select`/shifts (sha2's `step_by(16)` round loop
   unrolls, instructions 1.51x -> 1.20x, but cycles +2.8%: spills).
   `docs/history/2026-12-22-a64-crypto.md`.
+- `PLIRON_SELKNOWN_IMPL=1`, `PLIRON_VEC_SHORTUNROLL=1`,
+  `PLIRON_VEC_XARGS=1` (opt-in, 2026-12-22, png filters). `IMPL`
+  (`edgeknown::selects`, also as step `selknown0` ahead of `mintrip`):
+  zip's if-converted `Option` joins give up a chunk's length:
+  `select(c, a, K) != K` implies `c`, a select arm that is its block's
+  parameter takes the argument of the edges where `c` can hold, decided
+  selects are followed through each other and through single-edge
+  params, and a header compare `p cc K` every incoming edge decides
+  folds (`param_cmps`); implies `PLIRON_SELKNOWN_COND`. `SHORTUNROLL`:
+  loopvec gives a loop whose trip is below one 64-byte group the largest
+  unroll one trip fits instead of staying scalar. `XARGS`: a post-tested
+  loop whose counting exit passes args (an inner loop into its outer
+  header) has that edge split, so the exit-skip lets the vector count
+  take the last group (32 trips were 0 vector groups). Together image
+  exact 2.428x -> 2.294x (`filter_internal` 100.2M -> 68.7M); `IMPL`
+  alone +0.6% instructions on image. Not measured on the held-out
+  programs. Stanza `pngfilt`;
+  `docs/history/2026-12-22-png-filter-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

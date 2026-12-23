@@ -29,7 +29,7 @@
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstBuilder, InstructionData, Opcode, Value};
 
 fn iconst(func: &Function, v: Value) -> Option<i64> {
@@ -698,7 +698,8 @@ pub fn selects(func: &mut Function) -> usize {
     // region root). Only selects on that same value use these.
     let mut cfacts: Vec<(Value, bool, Block)> = Vec::new();
     let mut selconds: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
-    if pliron_cfg::env_is("PLIRON_SELKNOWN_COND", "1") {
+    let implied = pliron_cfg::env_is("PLIRON_SELKNOWN_IMPL", "1");
+    if implied || pliron_cfg::env_is("PLIRON_SELKNOWN_COND", "1") {
         for &b in &blocks {
             for i in func.layout.block_insts(b) {
                 if let InstructionData::Ternary { opcode: Opcode::Select, args } = func.dfg.insts[i] {
@@ -721,7 +722,13 @@ pub fn selects(func: &mut Function) -> usize {
                     if let (Some(_), None) = (ps.next(), ps.next()) {
                         match key {
                             // `ne` true and taken: differs. `ne` false and not taken: differs.
-                            Some((x, y, ne)) => facts.push(((x, y), ne == taken, s)),
+                            Some((x, y, ne)) => {
+                                facts.push(((x, y), ne == taken, s));
+                                if implied && ne == taken {
+                                    sel_implied(func, &cfg, x, y, s, &mut cfacts, 8);
+                                    sel_implied(func, &cfg, y, x, s, &mut cfacts, 8);
+                                }
+                            }
                             None => cfacts.push((c, taken, s)),
                         }
                     }
@@ -786,6 +793,9 @@ pub fn selects(func: &mut Function) -> usize {
         return 0;
     }
     let mut n = 0;
+    if implied && !cfacts.is_empty() {
+        n += param_arms(func, &cfg, &domtree, &blocks, &cfacts);
+    }
     // If-conversion also leaves the select *above* the branch that tests
     // the same condition (`p' = select (p == end), p, p + 1; brif (p ==
     // end), exit, body`): the select itself is not in the decided region,
@@ -829,7 +839,20 @@ pub fn selects(func: &mut Function) -> usize {
             let mut rmap: Vec<(Value, Value)> = Vec::new();
             for v in func.dfg.inst_values(i) {
                 let rv = func.dfg.resolve_aliases(v);
-                if let Some(nv) = pick(rv) {
+                // Through single-edge join params (their argument dominates
+                // the join, so it dominates this use too).
+                let fv = if implied { crate::loopidiom::fwd_param(func, &cfg, rv) } else { rv };
+                if let Some(mut nv) = pick(fv) {
+                    // A decided select's arm may be another decided select
+                    // (zip of zips: one `Option` join per level).
+                    if implied {
+                        for _ in 0..8 {
+                            match pick(crate::loopidiom::fwd_param(func, &cfg, nv)) {
+                                Some(n2) => nv = n2,
+                                None => break,
+                            }
+                        }
+                    }
                     rmap.push((v, nv));
                 }
             }
@@ -860,6 +883,294 @@ pub fn selects(func: &mut Function) -> usize {
             func.dfg.change_to_alias(r, pick);
             func.layout.remove_inst(i);
             n += 1;
+        }
+    }
+    n
+}
+
+/// `a cc b` on `bits`-wide constants.
+fn eval_cc(cc: IntCC, a: i64, b: i64, bits: u32) -> bool {
+    let (ua, ub) = if bits >= 64 {
+        (a as u64, b as u64)
+    } else {
+        let m = (1u64 << bits) - 1;
+        ((a as u64) & m, (b as u64) & m)
+    };
+    let sx = |u: u64| if bits >= 64 { u as i64 } else { ((u << (64 - bits)) as i64) >> (64 - bits) };
+    let (sa, sb) = (sx(ua), sx(ub));
+    match cc {
+        IntCC::Equal => ua == ub,
+        IntCC::NotEqual => ua != ub,
+        IntCC::UnsignedLessThan => ua < ub,
+        IntCC::UnsignedLessThanOrEqual => ua <= ub,
+        IntCC::UnsignedGreaterThan => ua > ub,
+        IntCC::UnsignedGreaterThanOrEqual => ua >= ub,
+        IntCC::SignedLessThan => sa < sb,
+        IntCC::SignedLessThanOrEqual => sa <= sb,
+        IntCC::SignedGreaterThan => sa > sb,
+        IntCC::SignedGreaterThanOrEqual => sa >= sb,
+    }
+}
+
+/// `(p, cc, k)` when `v = icmp cc p, k` (or `k, p`, swapped) with `p` a
+/// block parameter and `k` a constant.
+fn param_cmp(
+    func: &Function,
+    home: &rustc_hash::FxHashMap<Value, (Block, usize)>,
+    v: Value,
+) -> Option<(Value, IntCC, i64)> {
+    let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[func.dfg.value_def(v).inst()?] else {
+        return None;
+    };
+    let (x, y) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+    if home.contains_key(&x) && let Some(k) = iconst(func, y) {
+        return Some((x, cond, k));
+    }
+    if home.contains_key(&y) && let Some(k) = iconst(func, x) {
+        return Some((y, cond.swap_args(), k));
+    }
+    None
+}
+
+/// Whether `a cc k` holds when control leaves `term` over its `then` (or
+/// else) edge: `a` a constant, or `term` a branch on that same compare.
+fn edge_cmp(func: &Function, term: Inst, then: bool, a: Value, cc: IntCC, k: i64) -> Option<bool> {
+    let a = func.dfg.resolve_aliases(a);
+    if let Some(ka) = iconst(func, a) {
+        return Some(eval_cc(cc, ka, k, func.dfg.value_type(a).bits()));
+    }
+    let InstructionData::Brif { arg, .. } = func.dfg.insts[term] else { return None };
+    let c = func.dfg.resolve_aliases(arg);
+    let InstructionData::IntCompare { cond, args, .. } = func.dfg.insts[func.dfg.value_def(c).inst()?] else {
+        return None;
+    };
+    let (x, y) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+    let (cond, other) = if x == a {
+        (cond, y)
+    } else if y == a {
+        (cond.swap_args(), x)
+    } else {
+        return None;
+    };
+    if iconst(func, other) != Some(k) {
+        return None;
+    }
+    if cond == cc {
+        Some(then)
+    } else if cond == cc.complement() {
+        Some(!then)
+    } else {
+        None
+    }
+}
+
+/// A `brif` on `p cc K` whose block parameter `p` every incoming edge
+/// already decided becomes a `jump` (`PLIRON_SELKNOWN_IMPL=1`): a rotated
+/// `for i in 0..32` enters with `0` and comes back over the latch's own
+/// `i + 1 <u 32`, so the bounds checks `i <u 32` the chunk's length became
+/// once `param_arms` folded it are dead. `run` decides zero tests only.
+pub fn param_cmps(func: &mut Function) -> usize {
+    let cfg = ControlFlowGraph::with_function(func);
+    let entry = func.layout.entry_block();
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut home: rustc_hash::FxHashMap<Value, (Block, usize)> = rustc_hash::FxHashMap::default();
+    for &b in &blocks {
+        if Some(b) == entry {
+            continue;
+        }
+        for (i, &p) in func.dfg.block_params(b).iter().enumerate() {
+            home.insert(p, (b, i));
+        }
+    }
+    let mut memo: rustc_hash::FxHashMap<(Value, IntCC, i64), Option<bool>> = rustc_hash::FxHashMap::default();
+    let mut n = 0;
+    for b in blocks {
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[t] else { continue };
+        let c = func.dfg.resolve_aliases(arg);
+        let Some((p, cc, k)) = param_cmp(func, &home, c) else { continue };
+        let (hb, pi) = home[&p];
+        let known = *memo.entry((p, cc, k)).or_insert_with(|| {
+            let mut known: Option<bool> = None;
+            for pred in cfg.pred_iter(hb) {
+                let dests =
+                    func.dfg.insts[pred.inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                let hits: Vec<usize> =
+                    (0..dests.len()).filter(|&i| dests[i].block(&func.dfg.value_lists) == hb).collect();
+                let [i] = hits[..] else { return None };
+                let Some(BlockArg::Value(a)) = dests[i].args(&func.dfg.value_lists).nth(pi) else {
+                    return None;
+                };
+                let mut fact = edge_cmp(func, pred.inst, i == 0, a, cc, k);
+                if fact.is_none()
+                    && matches!(func.dfg.insts[pred.inst], InstructionData::Jump { .. })
+                    && Some(pred.block) != entry
+                {
+                    let mut ps = cfg.pred_iter(pred.block);
+                    if let (Some(pp), None) = (ps.next(), ps.next()) {
+                        let d2 = func.dfg.insts[pp.inst]
+                            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                        let h2: Vec<usize> =
+                            (0..d2.len()).filter(|&i| d2[i].block(&func.dfg.value_lists) == pred.block).collect();
+                        if let [j] = h2[..] {
+                            fact = edge_cmp(func, pp.inst, j == 0, a, cc, k);
+                        }
+                    }
+                }
+                match (fact, known) {
+                    (Some(f), None) => known = Some(f),
+                    (Some(f), Some(g)) if f == g => {}
+                    _ => return None,
+                }
+            }
+            known
+        });
+        let Some(holds) = known else { continue };
+        if !pliron_cfg::bisect("edgeknown") {
+            continue;
+        }
+        let keep = if holds { bt } else { bf };
+        let (kb, kargs): (Block, Vec<BlockArg>) =
+            (keep.block(&func.dfg.value_lists), keep.args(&func.dfg.value_lists).collect());
+        func.layout.remove_inst(t);
+        FuncCursor::new(func).at_bottom(b).ins().jump(kb, &kargs);
+        n += 1;
+    }
+    n
+}
+
+/// Same value, or two constants with one value.
+fn same_val(func: &Function, a: Value, b: Value) -> bool {
+    a == b || matches!((iconst(func, a), iconst(func, b)), (Some(x), Some(y)) if x == y)
+}
+
+/// `x != k` holds in `root`'s region. When `x = select c, a, k` the
+/// select did not take its `k` arm: `c` holds there, and so does `a != k`
+/// (`PLIRON_SELKNOWN_IMPL=1`). zip's `Option` joins, if-converted, test
+/// `select(has_next, item, 0) == 0`, nested once per `zip`.
+fn sel_implied(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    x: Value,
+    k: Value,
+    root: Block,
+    out: &mut Vec<(Value, bool, Block)>,
+    depth: u32,
+) {
+    if depth == 0 {
+        return;
+    }
+    // Through the single-edge joins the if-converted `next` jumps to.
+    let x = crate::loopidiom::fwd_param(func, cfg, x);
+    let Some(i) = func.dfg.value_def(x).inst() else { return };
+    let InstructionData::Ternary { opcode: Opcode::Select, args } = func.dfg.insts[i] else { return };
+    let c = func.dfg.resolve_aliases(args[0]);
+    let (a, b) = (func.dfg.resolve_aliases(args[1]), func.dfg.resolve_aliases(args[2]));
+    if same_val(func, b, k) && !same_val(func, a, k) {
+        out.push((c, true, root));
+        sel_implied(func, cfg, a, k, root, out, depth - 1);
+    } else if same_val(func, a, k) && !same_val(func, b, k) {
+        out.push((c, false, root));
+        sel_implied(func, cfg, b, k, root, out, depth - 1);
+    }
+}
+
+/// `select c, p, x` in block `B` with `p` a parameter of `B`: the arm is
+/// read only when `c` holds, so only the edges into `B` on which `c` may
+/// hold matter. When they all pass the same value `v` (dominating `B`),
+/// the arm becomes `v` (`PLIRON_SELKNOWN_IMPL=1`). The `Option` join an
+/// if-converted iterator `next` leaves: `B(p) <- (32 | 0)`, `c` the test
+/// that chose the edge.
+fn param_arms(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    domtree: &cranelift_codegen::dominator_tree::DominatorTree,
+    blocks: &[Block],
+    cfacts: &[(Value, bool, Block)],
+) -> usize {
+    let conds: rustc_hash::FxHashSet<Value> = cfacts.iter().map(|f| f.0).collect();
+    let mut n = 0;
+    for &b in blocks {
+        let insts: Vec<Inst> = func.layout.block_insts(b).collect();
+        for i in insts {
+            let InstructionData::Ternary { opcode: Opcode::Select, args } = func.dfg.insts[i] else { continue };
+            let c = func.dfg.resolve_aliases(args[0]);
+            if !conds.contains(&c) {
+                continue;
+            }
+            // `c` must be computed above `b`: then its value on an edge into
+            // `b` is its value at the select.
+            let cdef = match func.dfg.value_def(c) {
+                cranelift_codegen::ir::ValueDef::Result(ci, _) => func.layout.inst_block(ci),
+                cranelift_codegen::ir::ValueDef::Param(pb, _) => Some(pb),
+                _ => None,
+            };
+            let Some(cdef) = cdef else { continue };
+            if cdef == b || !domtree.block_dominates(cdef, b) {
+                continue;
+            }
+            for (ai, want) in [(1usize, true), (2usize, false)] {
+                let p = func.dfg.resolve_aliases(args[ai]);
+                let Some(pi) = func.dfg.block_params(b).iter().position(|&q| q == p) else { continue };
+                let mut common: Option<Value> = None;
+                let mut ok = true;
+                for pred in cfg.pred_iter(b) {
+                    let term = &func.dfg.insts[pred.inst];
+                    // Is `c` decided on this edge?
+                    let mut known: Option<bool> = None;
+                    if let InstructionData::Brif { arg, blocks: [bt, bf], .. } = *term
+                        && func.dfg.resolve_aliases(arg) == c
+                    {
+                        let (tb, fb) = (bt.block(&func.dfg.value_lists), bf.block(&func.dfg.value_lists));
+                        if tb != fb {
+                            known = Some(tb == b);
+                        }
+                    }
+                    if known.is_none() {
+                        known = cfacts
+                            .iter()
+                            .find(|f| f.0 == c && domtree.block_dominates(f.2, pred.block))
+                            .map(|f| f.1);
+                    }
+                    if known == Some(!want) {
+                        continue;
+                    }
+                    let dests = term.branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                    for d in dests.iter().filter(|d| d.block(&func.dfg.value_lists) == b) {
+                        match d.args(&func.dfg.value_lists).nth(pi) {
+                            Some(BlockArg::Value(v)) => {
+                                let v = func.dfg.resolve_aliases(v);
+                                match common {
+                                    None => common = Some(v),
+                                    Some(cv) if same_val(func, cv, v) => {}
+                                    _ => ok = false,
+                                }
+                            }
+                            _ => ok = false,
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                let Some(v) = common.filter(|_| ok) else { continue };
+                if v == p {
+                    continue;
+                }
+                let vdef = match func.dfg.value_def(v) {
+                    cranelift_codegen::ir::ValueDef::Result(vi, _) => func.layout.inst_block(vi),
+                    cranelift_codegen::ir::ValueDef::Param(pb, _) => Some(pb),
+                    _ => None,
+                };
+                let Some(vdef) = vdef else { continue };
+                if vdef == b || !domtree.block_dominates(vdef, b) || !pliron_cfg::bisect("edgeknown") {
+                    continue;
+                }
+                if let InstructionData::Ternary { args, .. } = &mut func.dfg.insts[i] {
+                    args[ai] = v;
+                }
+                n += 1;
+            }
         }
     }
     n

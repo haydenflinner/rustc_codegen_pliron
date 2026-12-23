@@ -383,6 +383,33 @@ t_a64tbl() {
   done
 }
 
+t_pngfilt() {
+  # png's `filter_internal` loops: zipped `chunks_exact(32)` with a fixed
+  # inner loop. PLIRON_SELKNOWN_IMPL=1 folds the chunk length out of zip's
+  # if-converted `Option` selects (and the bounds checks it decided);
+  # PLIRON_VEC_SHORTUNROLL=1 + PLIRON_VEC_XARGS=1 vectorize the 32-trip
+  # loop (an exit-skip into the outer loop's header). Output equals stock
+  # rustc's and the model's under each knob set, and on aarch64 `up` and
+  # `sub` are vector code with all three (scalar without them).
+  rustc --edition 2021 -O tests/pngfilt/main.rs -o $out/pngfilt-stock$exe || return 1
+  local o e k
+  for e in "PLIRON_SELKNOWN_IMPL=1" "PLIRON_SELKNOWN_IMPL=1 PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1" \
+           "PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e rustc $BE --edition 2021 $o tests/pngfilt/main.rs -o $out/pngfilt$exe || return 1
+      diff <($out/pngfilt-stock$exe) <($out/pngfilt$exe) || { echo "pngfilt: [$e] $o differs from stock" >&2; return 1; }
+      if $out/pngfilt$exe | grep -q "^mismatches [1-9]"; then echo "pngfilt: [$e] differs from the model" >&2; return 1; fi
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_SELKNOWN_IMPL=1 PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1 \
+    rustc $BE --edition 2021 -O --emit=obj tests/pngfilt/main.rs -o $out/pngfilt.o || return 1
+  for k in 2up 3sub; do
+    objdump -d --no-show-raw-insn $out/pngfilt.o | awk -v k="4main$k>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+      | grep -q 'sub\.16b' || { echo "pngfilt: ${k#?} is not vector code" >&2; return 1; }
+  done
+}
+
 t_scopedna() {
   # PLIRON_SCOPED_NOALIAS=1 (opt-in): an inlined callee's `&mut` param is a
   # second name for the caller's memory inside the inlined body. A `&self`
@@ -2942,6 +2969,7 @@ want rshrn && t_rshrn
 want a64crypto && t_a64crypto
 want trapwarn && t_trapwarn
 want a64tbl && t_a64tbl
+want pngfilt && t_pngfilt
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

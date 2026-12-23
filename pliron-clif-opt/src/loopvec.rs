@@ -305,6 +305,9 @@ struct Plan {
     /// (`rem == 0`), letting a post-tested loop use the full `iters & -K`
     /// vector count instead of leaving a forced scalar group.
     exit_bare: Option<Block>,
+    /// The counting exit edge (`PLIRON_VEC_XARGS`: split when it carries
+    /// args, so `exit_bare` can take it).
+    exit_edge: Edge,
     /// `PLIRON_VRANGE` — emit `band`ed range-check compare pairs as
     /// `~((x < lo) | (x > hi))` with the sign flips explicit.
     vrange: bool,
@@ -2514,7 +2517,18 @@ fn plan(
     if let Some(m) = crate::loopidiom::count_trip_max(func, cfg, dt, info.h, &cnt)
         && m < u64::from(vf) * unroll as u64
     {
-        why!(fname; "trip <= {m} below one vector group");
+        // `PLIRON_VEC_SHORTUNROLL=1` (opt-in): a trip that holds at least
+        // one vector takes a smaller unroll (the largest power of two that
+        // fits) instead of staying scalar: png's `chunks_exact(32)` filters
+        // run a 32-trip `u8` loop per chunk, two 16-byte vectors.
+        // `m` is one above the trips.
+        let k = m.saturating_sub(1) / u64::from(vf);
+        if shortunroll_on() && k >= 1 && streams.iter().all(|s| s.stride <= 1) {
+            let c = (k as usize).min(unroll);
+            unroll = 1usize << (usize::BITS - 1 - c.leading_zeros());
+        } else {
+            why!(fname; "trip <= {m} below one vector group");
+        }
     }
     let mut preds: Vec<VPred> = extra
         .into_iter()
@@ -2743,6 +2757,7 @@ fn plan(
         iv_stream,
         iv_affines,
         exit_bare,
+        exit_edge: exit,
         vrange: pliron_cfg::pass_enabled("PLIRON_VRANGE"),
     })
 }
@@ -6173,6 +6188,33 @@ pub fn run(
         ) else {
             continue;
         };
+        // `PLIRON_VEC_XARGS=1` (opt-in): a post-tested loop whose counting
+        // exit passes args (an inner loop jumping back to its outer loop's
+        // header) gets no exit-skip, so its vector count leaves the last
+        // group to the scalar epilogue: a 32-trip `chunks_exact(32)` loop
+        // ran no vector group at all. Split the edge so the exit is
+        // arg-free and plan again; the landing block only jumps on.
+        if p.post_tested
+            && p.exit_bare.is_none()
+            && xargs_on()
+            && !edge_args(func, p.exit_edge).is_empty()
+            && crate::licm::split_edge(func, p.exit_edge.inst, p.exit_edge.slot).is_some()
+        {
+            let h = p.h;
+            let cfg2 = ControlFlowGraph::with_function(func);
+            let dt2 = DominatorTree::with_function(func, &cfg2);
+            let mut la2 = LoopAnalysis::new();
+            la2.compute(func, &cfg2, &dt2);
+            let Some(lp2) = la2.loops().find(|&l| la2.loop_header(l) == h) else { continue };
+            let facts2 = proots::facts_cfg(func, &cfg2);
+            let ps2 = proots::alias_of(&facts2);
+            let Some(p2) = plan_with_band1(
+                func, &ps2, &facts2, &cfg2, &dt2, &la2, lp2, noalias, fname, cmp64, x64, wc,
+            ) else {
+                continue;
+            };
+            p = p2;
+        }
         if p.has_rev {
             p.rev_imm = Some(func.dfg.immediates.push(rev_mask(p.vt)));
         }
@@ -6856,4 +6898,16 @@ mod tests {
         consts.sort_unstable();
         assert_eq!(consts, [1, 7, 0x20, 0xf7]);
     }
+}
+
+fn xargs_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_XARGS", "1"));
+    *ON
+}
+
+fn shortunroll_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_SHORTUNROLL", "1"));
+    *ON
 }

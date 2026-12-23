@@ -543,7 +543,7 @@ fn overlap_keeps(
 /// through a fresh block carrying the edge's arguments. Returns `nb`, or
 /// `None` when the edge carries `try_call`-only `ret`/`exn` arguments that a
 /// plain `jump` cannot take.
-fn split_edge(func: &mut Function, pinst: Inst, slot: usize) -> Option<Block> {
+pub(crate) fn split_edge(func: &mut Function, pinst: Inst, slot: usize) -> Option<Block> {
     let dst;
     let args: Vec<BlockArg>;
     {

@@ -743,7 +743,7 @@ fn aligned_pow2(func: &Function, cfg: &ControlFlowGraph, v: Value, lg: u32, dept
 
 /// `v`, or — while it is a param of a block with exactly one incoming edge
 /// that is a plain `jump`/`brif` — the value that edge passes (bounded).
-fn fwd_param(func: &Function, cfg: &ControlFlowGraph, v: Value) -> Value {
+pub(crate) fn fwd_param(func: &Function, cfg: &ControlFlowGraph, v: Value) -> Value {
     let mut v = func.dfg.resolve_aliases(v);
     for _ in 0..8 {
         let ValueDef::Param(b, idx) = func.dfg.value_def(v) else { break };
