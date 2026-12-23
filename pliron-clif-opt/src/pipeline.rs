@@ -6667,6 +6667,18 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_loadfwd2,
         )
         .needs(shape::LOAD),
+        // `memcmpk` again once the late cleanups (`ivrefold`'s param folds,
+        // `dgvn`, `loadfwd2`) made a length constant that was still a loop
+        // header parameter at the first run: ruzstd's `mismatch_chunks::<8>`
+        // passes `select(c, 8, len)` around its chunk loop, so the call kept
+        // `memcmp(p, q, 8)`. Opt-in (`PLIRON_MEMCMPK_LATE=1`).
+        step(
+            "memcmpk2",
+            "memcmpk",
+            Gate::All(&[Gate::Env("PLIRON_MEMCMPK"), Gate::OptIn("PLIRON_MEMCMPK_LATE")]),
+            s_memcmpk,
+        )
+        .needs(shape::CALL),
         step("mask01", "mask01", Gate::Env("PLIRON_MASK01"), s_mask01),
         cstep(
             "edgespec",

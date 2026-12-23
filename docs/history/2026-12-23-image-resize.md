@@ -128,3 +128,64 @@ Held-out exact (d: default, c: COLDONCE, m: COLDONCE + `MEMFAST_SMALLFN=2048`):
 - The same wrapper shape (a small `reserve` around a `#[cold]` grower)
   gains in zstd and loses in protobuf. No narrower rule found that keeps
   both.
+
+## ruzstd's constant-8 `memcmp`: `PLIRON_MEMCMPK_LATE`
+
+fdeflate and ruzstd do not share a gap (see "fdeflate" below). ruzstd's
+match finder (`MatchGenerator::next_sequence`, LLVM inlines it into
+`compress_to_vec`; the two sides' totals there are within 8M) called
+`memcmp(p, q, 8)`, `mov x2, #8; bl memcmp; cbz w0`, once per 8-byte chunk
+of `mismatch_chunks::<8>`: 18.2M instructions in libc's `memcmp`.
+`PLIRON_CLIF=next_sequence` shows why `memcmpk` (step 34) left it. There
+the length is `select(c, 8, len)` (the `chunks_exact` zip's `Option`).
+After `looprot` it is a loop header parameter that every edge passes 8,
+and only `ivrefold`'s parameter folds make it the constant. A standalone
+copy of the function expands the compare at the first run; only the big
+function's shape reaches the late form (a small program built to show it
+did not).
+
+`PLIRON_MEMCMPK_LATE=1` adds step `memcmpk2` (the same pass) after
+`loadfwd2`, ahead of `egraph2`. zstd exact **1.2651x -> 1.1598x** (the
+`memcmp` row is gone and `next_sequence` is +100.7M against LLVM's
+inlined `compress_to_vec`, from +113M). The held-out programs are
+unchanged: blind-sig read +50k, but its binary is byte-identical apart
+from the header (RNG). The other nine popular crates are unchanged, and
+std/clcg/smoke replay clean under `PLIRON_VERIFY=full`.
+
+## fdeflate
+
+Attribution only. fdeflate's decompression is at parity net:
+`read_compressed` is +20.2M, but LLVM inlines it into
+`Decompressor::read`, which reads -19.2M for us (net about +1M). Its
+compression side has `write_bits` +3.0M and `write_data` +1.9M. None of
+it is ruzstd's genus. ruzstd's rows:
+
+- `next_sequence` +113M (the hash `key()` with `% slots.len()`,
+  match_generator.rs:122/153/246);
+- `decode_sequences_without_rle` +47.3M, net -4.5M against LLVM's
+  `decode_sequences` + `update_state`;
+- `write_bits_64` +39M (the cold-callee case, `COLDONCE`);
+- the 8-byte `memcmp` above;
+- `compress_block` +12.2M;
+- `DecodeBuffer::repeat` +10.6M.
+
+## cast_pixels is a de-interleave, not a widening chain
+
+`cast_pixels_by_layout<u8, u8>` (+32M) is the Rgba -> Luma path through
+`f32` buffers (`cast_pixels_by_fallback`: expand, drop alpha,
+`clamp_rgb_luma`). In this build `clamp_rgb_luma<u8>` is already fully
+unrolled and keeps `coef` in registers; the stack round trips seen
+earlier are gone. What is left per pixel (about 22 instructions):
+
+- three null tests of the inner `rgb.iter()` cursor: `cbz x0` on the
+  chunk pointer, then `cmn x0, #4` / `cmn x0, #8` on `p + 4`/`p + 8`;
+- a reload of `coef[2]`;
+- scalar `fmadd`s.
+
+LLVM runs 16 pixels an iteration with `ld3.4s` (stride-3 de-interleave)
+and `fmla.4s` by lane. The gap is loopvec's missing interleaved loads
+(stride 3, also `cast_pixels_from_subpixels` Rgba -> Rgb, +5.4M). No u8 ->
+u16 widening chain is involved, so the narrow subset the task named would
+not move it. The null tests need a non-null proof for a pointer induction
+variable that starts at a slice parameter; `PLIRON_NN_KOFF=2` covers it
+and is measured mixed on x86-64.
