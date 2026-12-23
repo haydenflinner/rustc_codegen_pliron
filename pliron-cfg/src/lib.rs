@@ -102,6 +102,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // aarch64, where it was measured; `PLIRON_SLP_REC=1` on any target,
     // `=0` off. Test `slprec.rs`, stanza `slprec`.
     "PLIRON_SLP_REC_A64",
+    // 2026-12-23 (same note): a callee with landing pads goes into an
+    // invoke whose pad catches, the clone's invokes taking the catch action
+    // (LLVM's clause merging). tokio 1.2418x -> 1.2236x, its 2310 tests
+    // pass; held-out and the other popular crates unchanged. Read on
+    // aarch64; `PLIRON_INLINE_EHCATCH=1` any target but wasm, `=0` off.
+    // Stanza `ehcatch`.
+    "PLIRON_INLINE_EHCATCH_A64",
     // 2026-12-23: memcmpk again after loadfwd2 (ruzstd 1.265x -> 1.160x).
     "PLIRON_MEMCMPK_LATE",
     // 2026-12-23 (`docs/history/2026-12-23-arrow-tokio-sort.md`): core's

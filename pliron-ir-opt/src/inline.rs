@@ -2374,13 +2374,19 @@ pub fn run(
     let mut simp_n = 0usize;
     // EH-invoke inlining grows code ~14% (regex-syntax), so size-sensitive output skips it.
     let eh_invoke = crate::env_get("PLIRON_INLINE_EH_INVOKE").map_or(!small, |v| v != "0");
-    // `PLIRON_INLINE_EHCATCH=1` (opt-in): callees with landing pads also go
-    // into an invoke whose pad catches (`catch_unwind`'s `do_call`, every
-    // poll closure of an async runtime). LLVM's inliner appends the site's
-    // catch clauses to each inlined `landingpad` and turns `resume` into a
-    // branch to the site's pad; here the catch is a flag on each invoke, so
-    // the clone's invokes inherit it. Not on wasm (emulated EH, unmeasured).
-    let eh_catch = !st.target.is_wasm() && crate::env_is("PLIRON_INLINE_EHCATCH", "1");
+    // `PLIRON_INLINE_EHCATCH` (default on for an aarch64 build since
+    // 2026-12-23 as `PLIRON_INLINE_EHCATCH_A64`, `=0` off, `=1` on any
+    // target but wasm): callees with landing pads also go into an invoke
+    // whose pad catches (`catch_unwind`'s `do_call`, every poll closure of
+    // an async runtime). LLVM's inliner appends the site's catch clauses to
+    // each inlined `landingpad` and turns `resume` into a branch to the
+    // site's pad; here the catch is a flag on each invoke, so the clone's
+    // invokes inherit it. Not on wasm (emulated EH, unmeasured).
+    let eh_catch = !st.target.is_wasm()
+        && crate::env_get("PLIRON_INLINE_EHCATCH").map_or(
+            st.target.is_aarch64() && crate::env_is("PLIRON_INLINE_EHCATCH_A64", "1"),
+            |v| v == "1",
+        );
     let cap: usize = crate::env_get("PLIRON_INLINE_CALLER_MAX")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20_000);

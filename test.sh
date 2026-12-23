@@ -556,15 +556,16 @@ t_slprec() {
 }
 
 t_ehcatch() {
-  # PLIRON_INLINE_EHCATCH (opt-in, 2026-12-23): a callee with landing pads
+  # PLIRON_INLINE_EHCATCH (default on for aarch64 since 2026-12-23): a
+  # callee with landing pads
   # (`catch_unwind`'s `do_call`) is inlined into the invoke whose pad
   # catches; the clone's invokes take the catch action, so the unwinder's
   # search phase stops at this frame. `#![no_main]` leaves no outer catch on
   # the stack: a clone whose pads only clean up aborts ("failed to initiate
-  # panic"). Output equals stock rustc's with the knob off and on.
+  # panic"). Output equals stock rustc's with the knob off, default and on.
   rustc --edition 2021 -O tests/ehcatch/main.rs -o $out/ehcatch-stock$exe || return 1
   local e o
-  for e in "PLIRON_INLINE_EHCATCH=0" "PLIRON_INLINE_EHCATCH=1"; do
+  for e in "PLIRON_INLINE_EHCATCH=0" "X=0" "PLIRON_INLINE_EHCATCH=1"; do
     for o in "-O" "-Ccodegen-units=1 -O"; do
       env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/ehcatch/main.rs -o $out/ehcatch$exe || return 1
       diff <($out/ehcatch-stock$exe) <($out/ehcatch$exe) || { echo "ehcatch: [$e] $o differs from stock" >&2; return 1; }

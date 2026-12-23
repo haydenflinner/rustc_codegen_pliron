@@ -707,8 +707,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   `docs/history/2026-12-23-image-resize.md`.
 - `PLIRON_SLP_REC` (default on for an aarch64 build since 2026-12-23 as
   `PLIRON_SLP_REC_A64`, `=0` off, `=1` on any target), `PLIRON_LDZEXT`
-  (default on since 2026-12-23, `=0` off), `PLIRON_INLINE_EHCATCH=1`
-  (opt-in, 2026-12-23). `SLP_REC` (step `slprec` after `fuse`,
+  (default on since 2026-12-23, `=0` off), `PLIRON_INLINE_EHCATCH`
+  (default on for an aarch64 build since 2026-12-23 as
+  `PLIRON_INLINE_EHCATCH_A64`, `=0` off, `=1` any target but wasm).
+  `SLP_REC` (step `slprec` after `fuse`,
   `pliron-clif-opt/src/slprec.rs`): a loop recurrence whose lanes are
   independent (png's Paeth unfilter: each channel reads the same channel of
   the pixel just written) becomes one vector tree per trip, with the carried
@@ -719,7 +721,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   and the corpora do not fire. `INLINE_EHCATCH`: a callee with landing pads
   goes into an invoke whose pad catches (`catch_unwind`'s `do_call`); the
   clone's invokes inherit the catch action (LLVM's landingpad clause
-  merging; not on wasm). tokio 1.2418x -> 1.2236x. `LDZEXT` (vendored
+  merging; not on wasm). tokio 1.2418x -> 1.2236x, its 2310 tests pass
+  (`crates.py --deps pliron`); held-out and the other popular crates
+  unchanged; x86-64 and Windows SEH not measured. `LDZEXT` (vendored
   aarch64): no `uxtb`/`uxth` after a plain `load.i8`/`i16`. Tests
   `pliron-clif-opt/tests/slprec.rs`, stanzas `slprec`, `ehcatch`
   (`#![no_main]`: with `lang_start`'s outer catch a missing flag goes

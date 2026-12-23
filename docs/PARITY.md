@@ -918,7 +918,7 @@ not break the serial Paeth chain. It SLP-vectorizes the channels of one
 pixel and carries the left and upper-left pixels in vector registers (RGB:
 two lanes vector, one scalar). `PLIRON_SLP_REC` (default on for aarch64)
 packs all 3 to 8 lanes: image exact **1.6232x -> 1.5218x**, Paeth +19.4M ->
--5.2M against LLVM; held-out and the other crates unchanged. `PLIRON_INLINE_EHCATCH=1` (opt-in) inlines `do_call` at its catching
+-5.2M against LLVM; held-out and the other crates unchanged. `PLIRON_INLINE_EHCATCH` (default on for aarch64) inlines `do_call` at its catching
 invoke, the clone's invokes taking the catch action (clause merging is a
 per-invoke flag here, one line): tokio **1.2418x -> 1.2236x**; tokio's
 own 2310 tests pass under it. CAPSAVE's csv and regex costs are not

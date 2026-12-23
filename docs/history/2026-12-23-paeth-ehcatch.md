@@ -1,5 +1,10 @@
 # 2026-12-23: serial Paeth unfilter, EH at a catch, CAPSAVE
 
+Defaults after this round (aarch64): `PLIRON_SLP_REC`, `PLIRON_LDZEXT`,
+`PLIRON_INLINE_EHCATCH`. Board: image **1.6232x -> 1.5218x**, tokio
+**1.2418x -> 1.2236x**; the other eight popular crates and the held-out
+programs unchanged.
+
 Dispatch items from the board after the sort round: image 1.62x and
 tokio 1.24x were the biggest live numbers. All numbers are exact
 instructions (callgrind, aarch64-linux-musl) against LLVM unless marked
@@ -102,7 +107,7 @@ data-dependent counts spread over bignum helpers: montgomery -7.6k,
 `sub2` +11k, `mac::long` +2k. It is the program's known RNG/allocator
 pattern. csv is the same with `LDZEXT=0` (571.69M) and `=1` (571.67M).
 
-## 2. tokio: EH at a catch (`PLIRON_INLINE_EHCATCH`, opt-in)
+## 2. tokio: EH at a catch (`PLIRON_INLINE_EHCATCH`, default on for aarch64)
 
 `do_call` (the closure body under `catch_unwind`) was `reject (eh)`. It
 has landing pads of its own, and its call site is an invoke whose pad
@@ -139,6 +144,19 @@ missing flag goes unnoticed. `tests/ehcatch` is `#![no_main]`:
 
 tokio: **1.2418x -> 1.2236x** (-4.99M). `do_call` (-8.86M) is absorbed
 into `block_on` (+8.63M), and the glue around it goes.
+
+Default on for an aarch64 build the same day (`PLIRON_INLINE_EHCATCH_A64`
+in `DEFAULT_ON`). The evidence:
+
+- tokio's own test suite (`crates.py --tier 2 --only tokio --deps pliron`,
+  dependencies through the backend too): 2310/0, no pliron-only failure;
+- held-out exact unchanged (measured together with `SLP_REC` and
+  `LDZEXT`);
+- every other popular crate unchanged to four digits;
+- the gate is clean.
+
+x86-64 DWARF EH should behave the same, but it is not measured; Windows SEH
+`.xdata` scopes with a catch on a cleanup pad are not measured either.
 
 Not done: guard drop glue (`reject (score)` under `DROPLIM` and
 `TWOPASS_NOSAVE`, item 3) and the `Context` TLS accessor
