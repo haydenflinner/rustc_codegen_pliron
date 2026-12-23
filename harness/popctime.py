@@ -20,7 +20,7 @@ the backend under test, from a clean target dir. Per side and run:
          ctime.py)
 
 The pliron side gets the keyed dylib copy (`backend_path.py`), a fresh
-`PLIRON_STEPCACHE_DIR` per build (a cold step cache: no hits from the
+`PLIRON_CACHE_DIR` per build (a cold step cache: no hits from the
 previous run), `CARGO_INCREMENTAL=0` and no rustc wrapper on both sides.
 Runs interleave stock and pliron; the table shows the median of `--runs`
 (default 1: these builds take minutes). Crates come from crates.io at
@@ -77,7 +77,7 @@ def build(src, args, side, lib, jobs, tdir):
     if side == "pliron":
         env["RUSTFLAGS"] = f"-Zcodegen-backend={lib}"
         sc = tempfile.mkdtemp(prefix="popctime-sc-")
-        env["PLIRON_STEPCACHE_DIR"] = sc
+        env["PLIRON_CACHE_DIR"] = sc
     else:
         env["RUSTFLAGS"] = ""
     cmd = ["cargo", "build", "--release", "-j", str(jobs)] + args
