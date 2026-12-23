@@ -109,11 +109,32 @@ both. Left over: the two index `add`s, where LLVM steps `start_l` and
 was loaded as `start_r[i + 1]` one trip earlier. The reload stays because
 loadfwd has no proof that the stores to `v` miss the stack offset arrays.
 
-| crate | CINC | + EXITPOST + NEGNOT |
-|---|---:|---:|
-| rayon | 1.1388x | 1.0918x |
+| crate | CINC | + NEGNOT | + EXITPOST | both |
+|---|---:|---:|---:|---:|
+| rayon | 1.1388x | 1.1129x | 1.1179x | 1.0918x |
+| httparse | 1.4094x | 1.4094x | 1.4187x | 1.4187x |
+| csv | 1.0962x | 1.0962x | 1.0972x | 1.0972x |
 
-(The rest of this section is filled in below once the full runs are in.)
+With both, the other seven crates do not move. NEGNOT on held-out:
+within noise (protobuf -1.0k, blind-sig -0.9k in its RNG band, the rest
+±100). EXITPOST's httparse delta is all unconditional `b`: the same code
+in registers, except that a loop head moved onto a 64-byte line, so the
+preheader jumps over its pad (280k) and one more fallthrough became a
+jump. That is placement, but the popular crates have no placement
+harness to prove it.
+
+x86-64 (big-vps, 8-app + appbench-ext, exact `instructions:u`, each knob
+alone against the default):
+
+| knob | syn | serde | toml | flate2 | tiny-skia | hashbrown | petgraph | rest |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `NEGNOT=1` | +0.037% | +0.001% | -0.005% | 0 | -0.009% | -0.378% | +0.022% | 0 |
+| `EXITPOST=1` | +0.037% | +0.128% | -0.008% | -0.265% | -0.032% | +0.757% | +0.130% | 0 |
+
+(hashbrown's RandomState moves it ±0.3% between runs of one binary.)
+NEGNOT leaves both suites' `.text` the same size. Both stay opt-in. NEGNOT
+could be flipped after a wasm module check. EXITPOST needs a placement
+verdict on aarch64 and a look at serde_json and petgraph on x86-64.
 
 ## tokio (+66.5M): calls and drop glue in poll state machines
 
@@ -191,3 +212,8 @@ before step 2.
 ## Review these
 
 - `PLIRON_BUMPHOIST_CURSOR` stays opt-in: a repro win and httparse +1.3%.
+- `PLIRON_NEGNOT`: aarch64 rayon -2.3%, nothing else moves, x86-64 flat.
+  A flip candidate once the wasm bench module is checked.
+- `PLIRON_EXITPOST`: rayon -1.8%, httparse +0.66% in `b`s over a pad
+  (placement?), x86-64 mixed (hashbrown +0.76%, serde +0.13%, flate2
+  -0.27%).
