@@ -2491,18 +2491,22 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         &mut self,
         ty: Type,
         x: Value,
+        e: Value,
         y: Value,
         cc: &IntCC,
         a: Value,
         b: Value,
     ) -> InstOutput {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // The compare's *direct* uses: `value_has_multiple_uses` is the
-        // transitive mark, set on the compare whenever the sum has two uses
-        // (a counter passed on a back edge and read past the loop), so the
-        // rule never fired inside a loop.
+        // The compare's and the extension's *direct* uses:
+        // `value_has_multiple_uses` is the transitive mark, set on the
+        // compare whenever the sum has two uses (a counter passed on a back
+        // edge and read past the loop), so the rule never fired inside a
+        // loop. The extension `e` is tested too: a bool widened once and
+        // read by two adds materializes anyway.
         if *ON.get_or_init(|| std::env::var("PLIRON_CINC").as_deref() == Ok("1"))
             && self.lower_ctx.value_direct_use_count(y) <= 1
+            && self.lower_ctx.value_direct_use_count(e) <= 1
             && let CondResult::Cond {
                 flags: ProducesFlags::ProducesFlagsSideEffect { inst },
                 cond,

@@ -4376,14 +4376,16 @@
 ;; carry rules emit `cmn` against the existing add's operands. This
 ;; extern's decline path emits a plain `add`, which would otherwise
 ;; shadow them.
-(decl iadd_cinc_for (Type Value Value IntCC Value Value) InstOutput)
+;; `e` binds the add's operand (the `uextend`, or the `icmp` itself): it
+;; must have one direct use too.
+(decl iadd_cinc_for (Type Value Value Value IntCC Value Value) InstOutput)
 (extern constructor iadd_cinc_for iadd_cinc_for)
 (rule iadd_cinc_r 69 (lower (iadd (ty_32_or_64 ty) x
-        (maybe_uextend y @ (icmp _ cc a b))))
-      (iadd_cinc_for ty x y cc a b))
+        e @ (maybe_uextend y @ (icmp _ cc a b))))
+      (iadd_cinc_for ty x e y cc a b))
 (rule iadd_cinc_l 68 (lower (iadd (ty_32_or_64 ty)
-        (maybe_uextend y @ (icmp _ cc a b)) x))
-      (iadd_cinc_for ty x y cc a b))
+        e @ (maybe_uextend y @ (icmp _ cc a b)) x))
+      (iadd_cinc_for ty x e y cc a b))
 
 ;;;; Rules for `uadd_overflow` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
