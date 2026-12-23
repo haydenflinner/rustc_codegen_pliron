@@ -451,6 +451,14 @@ Notes:
   (1.7x); the rest is contention in a `-j 8` build. The phase-(B) function
   pool takes no jobserver token (`default_par`), but `PLIRON_PAR=1` saves
   syn only 0.1-0.2 s.
+- moxcms alone (its rustc rerun outside cargo): 8.5 -> 21.7 s of CPU,
+  2.6 -> 4.4 s wall. `PLIRON_TIMING` over its 16 CGUs: the CLIF pipeline
+  is 11.4 s, Cranelift's own compile 1.6 s. No step dominates: jumpthread
+  1.0 s, slp 0.8 s, loadfwd 0.8 s, `scopedfwd` 0.6 s, ifconv2 0.5 s, the
+  egraph steps 0.5 + 0.3 s, then a long tail. It is the known
+  per-instruction structure, not a pass gone quadratic. A
+  `harness/corpus.sh` recording of moxcms, timed with `clif-check bench`,
+  is the loop for pass-time work on it.
 - Text is every unit cargo built, build scripts and proc macros
   included. blake3 (1.42x) and tokio (1.43x) are the largest ratios.
 - These numbers are a tree build from cold, which ctime-v3 does not
