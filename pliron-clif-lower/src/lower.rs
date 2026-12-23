@@ -3980,6 +3980,18 @@ fn dbg_label_ranges(
     out
 }
 
+/// `-g`: the next instructions belong to location `l` (a `State::dbg` id).
+/// A CLIF function keeps its srclocs as offsets from a base, the first one
+/// set unless the base was given (`RelSourceLoc`), and the offset
+/// `0x7fff_ffff` means "none": with the default base, an instruction whose
+/// id was one less than the function's first lost its location (and its
+/// line row: `<Utf8Error as Debug>::fmt`'s call). Base 0 makes every
+/// offset the id itself.
+fn set_dbg_srcloc(b: &mut FunctionBuilder<'_>, l: u32) {
+    b.func.params.ensure_base_srcloc(ir::SourceLoc::new(0));
+    b.set_srcloc(ir::SourceLoc::new(l));
+}
+
 /// `-g`: a constant takes the source location of its first user. Lowering
 /// shares one per block and passes hoist and dedupe them, so a constant's
 /// own srcloc is that of whichever statement created it first; wherever
@@ -4409,6 +4421,35 @@ mod tests {
     /// `__cranelift_x86_pshufb` import once the helper is defined: the
     /// libcall's symbol-name lookup reuses the local definition. Runnable
     /// on any host — the call only needs a symbol reloc, not x86 codegen.
+    /// An instruction whose location id is one less than the function's
+    /// first kept no srcloc with the default base: `(820 - 821) & 0x7fff_ffff`
+    /// is the "none" offset.
+    #[test]
+    fn dbg_srcloc_one_below_the_first_is_kept() {
+        let mut f = ir::Function::new();
+        let mut fbc = FunctionBuilderContext::new();
+        let (i1, i2, i3) = {
+            let mut b = FunctionBuilder::new(&mut f, &mut fbc);
+            let block = b.create_block();
+            b.switch_to_block(block);
+            b.seal_block(block);
+            set_dbg_srcloc(&mut b, 821);
+            let v = b.ins().iconst(clt::I64, 1);
+            let i1 = b.func.dfg.value_def(v).unwrap_inst();
+            set_dbg_srcloc(&mut b, 820);
+            let w = b.ins().iadd(v, v);
+            let i2 = b.func.dfg.value_def(w).unwrap_inst();
+            set_dbg_srcloc(&mut b, 1);
+            let x = b.ins().iadd(w, v);
+            let i3 = b.func.dfg.value_def(x).unwrap_inst();
+            b.ins().return_(&[]);
+            (i1, i2, i3)
+        };
+        assert_eq!(f.srcloc(i1), ir::SourceLoc::new(821));
+        assert_eq!(f.srcloc(i2), ir::SourceLoc::new(820));
+        assert_eq!(f.srcloc(i3), ir::SourceLoc::new(1));
+    }
+
     #[test]
     fn pshufb_helper_satisfies_libcall_import() {
         let mut fb = settings::builder();
@@ -8073,7 +8114,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             // op's, as its code usually belongs to the same statement.
             let l = o.dbg_loc();
             if l != 0 {
-                self.b.set_srcloc(ir::SourceLoc::new(l));
+                set_dbg_srcloc(&mut self.b, l);
             }
             o.operand_defs_into(self.ctx, &mut opnds);
             o.successor_defs_into(self.ctx, &mut succs);
