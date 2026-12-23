@@ -2882,6 +2882,42 @@ RS
   if $llvmod -d --disassemble-symbols=lto_fold $d/xmain$exe 2>/dev/null | grep -qE "\b(call|callq|bl)\b"; then
     echo "lto: lto_fold was not inlined across crate boundary" >&2; return 1
   fi
+  # `-Clto=thin` (cargo's lto = "thin") falls back to fat LTO, but without
+  # the whole-program IR merge: nushell's `nu_plugin_polars` took one rustc
+  # past 32 GiB with it. Witness: `thin_mix` calls a private
+  # `#[inline(never)]` helper, so rustc does not inline it across crates
+  # on its own. The IR merge internalizes and inlines it (no symbol left);
+  # the native link keeps it. `PLIRON_LTO_IR_THIN=1` merges under thin too.
+  cat > $d/xt.rs <<'RS'
+#[inline(never)]
+fn noise(x: u64) -> u64 {
+    std::hint::black_box(x ^ 0x55)
+}
+pub fn thin_mix(x: u64, n: u32) -> u64 {
+    let mut a = x;
+    for _ in 0..n {
+        a = noise(a).rotate_left(7);
+    }
+    a
+}
+RS
+  cat > $d/xtmain.rs <<'RS'
+fn main() {
+    let n = std::env::args().count() as u32 + 2;
+    println!("{}", xt::thin_mix(42, n));
+}
+RS
+  $r -O --crate-type rlib --crate-name xt $d/xt.rs -o $d/libxt.rlib || return 1
+  local lt want sym
+  for lt in "-Clto=thin 1" "-Clto 0"; do
+    set -- $lt
+    $r -O $1 --extern xt=$d/libxt.rlib $d/xtmain.rs -o $d/xtmain$exe 2>/dev/null &&
+      [[ "$($d/xtmain$exe)" == "267741824" ]] ||
+      { echo "lto: thin_mix under $1 failed" >&2; return 1; }
+    sym=$($llvmnm $d/xtmain$exe 2>/dev/null | grep -c 8thin_mix || true)
+    [[ "$sym" == "$2" ]] ||
+      { echo "lto: $1 left $sym thin_mix symbols, want $2 (IR merge under thin?)" >&2; return 1; }
+  done
 }
 
 # r[verify wasm.pipeline]

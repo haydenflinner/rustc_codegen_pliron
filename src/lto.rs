@@ -6,7 +6,10 @@
 //! except `compiler_builtins` and `#![no_builtins]` crates
 //! (`ignored_for_lto`), which stay ordinary rlibs on the link line.
 //!
-//! What we "LTO" today is native code: `fat` gathers
+//! With `PLIRON_LTO_IR` (default on, no debuginfo) the pliron IR the CGUs
+//! carry is decoded, merged and optimized as one program (`lto_ir.rs`);
+//! under `-Clto=thin` it is not (see `fat`). Otherwise, and for objects
+//! without IR, what we "LTO" is native code: `fat` gathers
 //! - this crate's CGU objects (in memory, or a `serialize_module` payload
 //!   when incremental compilation saved them as pre-LTO files),
 //! - the allocator shim module (rustc hands it over as one of `modules`),
@@ -259,8 +262,17 @@ pub fn fat(
         dcx.fatal(format!("creating {}: {e}", dir.display()));
     }
 
+    // `-Clto=thin` (cargo's `lto = "thin"`) gets here only because the
+    // backend claims no ThinLTO and rustc falls back to fat (`lib.rs`).
+    // ThinLTO is the mode that scales: it never builds one module of the
+    // program. Merging the whole crate graph's IR in one rustc took
+    // nushell's `nu_plugin_polars` test binary past the 32 GiB memory cap
+    // of big-vps's slice (1.1 GiB with the native link only, 2026-12-23).
+    // So under `thin` the link stays native unless `PLIRON_LTO_IR_THIN=1`.
+    let thin_asked = sess.opts.cg.lto == rustc_session::config::LtoCli::Thin;
     let ir_lto_on = pliron_cfg::pass_enabled("PLIRON_LTO_IR")
-        && sess.opts.debuginfo == rustc_session::config::DebugInfo::None;
+        && sess.opts.debuginfo == rustc_session::config::DebugInfo::None
+        && (!thin_asked || pliron_cfg::env_is("PLIRON_LTO_IR_THIN", "1"));
     let mut ser_mods: Vec<crate::lto_ir::SerModule> = Vec::new();
     let mut native_objs: Vec<(String, Vec<u8>)> = Vec::new();
 
