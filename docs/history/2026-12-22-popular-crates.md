@@ -344,7 +344,9 @@ whose `ptrtoint` is stored into a slot that a call reads, with a drop
 glue call after it. It checks that both words of the buffer the
 `ptrtoint` names are stored before the call, and fails without the fix.
 With it, `test_transpose` passes and polars-core is 106/2, as under
-stock. This is a correctness guard, with no knob. First failing: the
+stock. This is a correctness guard, with no knob. It does not cost code: the
+pliron side's `__text` over the whole tree (popctime) is ripgrep -0.033%,
+image -0.006% and tokio unchanged against `6801e3d1`'s table. First failing: the
 `ptrtoint` rule is older than the pin spans, so likely `c58871f3`
 (2026-11-24, `PLIRON_SROA_PINFULL` default on: drop glue pins).
 
