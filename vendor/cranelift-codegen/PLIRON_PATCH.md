@@ -5502,3 +5502,34 @@ partition) gets `cinc` instead of `cset; add`: arrow exact 1.348x ->
 1.321x, rayon 1.196x -> 1.139x, csv 1.102x -> 1.096x; held-out and the
 other popular crates unchanged. Stanza `cinc` (1 `cinc` in its object
 before, 20 after).
+
+`PLIRON_BUMPHOIST_CURSOR=1` (2026-12-23, opt-in, measured mixed;
+`context.rs`, `bump_cursor_steps`): `bump_hoist`'s phase 2 picks as the
+kept value the first `iadd/isub p, k` in the header, even a plain address
+(`p - 16` for `v[i - 1]`), and then rebuilds every later use of `p` as
+`kept + 16`: two instructions a trip and no post-index fusion in core's
+`partition_lomuto_branchless_cyclic`. Under the knob only a step that an
+edge into the header passes back as an argument (the cursor's own bump)
+qualifies. Sort repro (`(u32, i64)` by `.1`, 1<<20): 303.9M -> 286.9M
+instructions (LLVM 254.9M); popular crates: httparse 1.4094x -> 1.4281x,
+the other nine unchanged; held-out within noise. Not a default.
+
+`PLIRON_EXITPOST=1` (2026-12-23, opt-in; `context.rs`, `exit_post`, last
+of the post-egraph passes, after `amode_split`, which can sink a copy of
+an in-loop value back into an exit block): a loop header parameter `p`
+whose every back edge passes `a = p + c` (`c` constant, i32/i64), read in
+a non-forwarder block outside the loop that `a`'s definition dominates,
+is read there as `a - c`. Then `p` dies at the increment and shares
+`a`'s register; before, the back edge paid a copy and the jump of its
+split edge. rayon's `partition_in_blocks` swap loop was `b.ls exit; mov;
+b top`, and LLVM rewrites exit values the same way. Dominance makes it
+exact: from the last header visit, every path to the block passes `a`.
+rayon 1.1388x -> 1.1179x; httparse 1.4094x -> 1.4187x, all of it
+unconditional `b`s (a loop head moved onto a 64-byte line and the
+preheader jumps over its pad), csv +0.05%. Not a default yet.
+
+`PLIRON_NEGNOT=1` (2026-12-23, opt-in; `opts/pliron.isle`): `-(x + 1)`
+is `~x`, one `mvn` for `ptr.sub(i + 1)`'s scaled `-(i + 1)`. Upstream
+has only the reverse rule. rayon 1.1388x -> 1.1129x (both knobs:
+1.0918x); httparse, csv and the held-out programs unchanged. Test
+`pliron-clif-opt/tests/aarch64_exitpost.rs`.

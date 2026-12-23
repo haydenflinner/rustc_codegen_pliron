@@ -338,6 +338,12 @@ impl Context {
         // on a destructive two-address op; elaboration's DFS arg order can
         // strand a later use past a `rotl`-like op, forcing a live-range
         // copy at codegen.
+        // PLIRON (`PLIRON_EXITPOST`): after the sinking passes above, which
+        // can put a copy of an in-loop value back into an exit block
+        // (`amode_split`).
+        if opt_level != OptLevel::None {
+            self.exit_post();
+        }
         self.lastuse_schedule();
         if opt_level != OptLevel::None {
             self.step_sink();
@@ -6514,6 +6520,18 @@ impl Context {
             }
             let mut kept: Option<(Inst, Value, i64, bool)> = None;
             let mut dups: Vec<Inst> = Vec::new();
+            // PLIRON (`PLIRON_BUMPHOIST_CURSOR`): the kept bump is the
+            // cursor step, one whose `(k, sub)` an edge into `h` passes as
+            // `p`'s next value. Without the test the first constant offset
+            // of `p` in `h` won, a plain address (`p - 16` for a store in
+            // core's `partition_lomuto_branchless_cyclic`): every later use
+            // of `p` became `(p - 16) + 16`, two instructions a trip and no
+            // post-index fusion to pay for them.
+            let steps: Option<Vec<(i64, bool)>> = if bump_cursor_on() {
+                Some(self.bump_cursor_steps(p, h))
+            } else {
+                None
+            };
             for i in self.func.layout.block_insts(h) {
                 let InstructionData::Binary { opcode, args } = self.func.dfg.insts[i]
                 else {
@@ -6544,6 +6562,9 @@ impl Context {
                             _ => None,
                         });
                     let Some(k) = k else { break };
+                    if steps.as_ref().is_some_and(|st| !st.contains(&(k, is_sub))) {
+                        break;
+                    }
                     if let Some((_, _, qk, qsub)) = kept {
                         if qk == k && qsub == is_sub {
                             dups.push(i);
@@ -6703,6 +6724,205 @@ impl Context {
                 self.func.name, moved, remats
             );
         }
+    }
+
+    /// PLIRON (`PLIRON_EXITPOST`, opt-in): a loop header parameter `p`
+    /// whose every back edge passes `a = p + c` (`c` constant), read in a
+    /// block outside the loop that `a`'s definition dominates, is read
+    /// there as `a - c`. Without it `p` is live past `a`'s definition on
+    /// the exit path, the two cannot share a register, and the back edge
+    /// pays a copy plus the jump of its split edge (rayon's
+    /// `partition_in_blocks` swap loop: `b.ls exit; mov x5, x7; b top`
+    /// where LLVM, rewriting exit values in terms of the incremented one,
+    /// has one `b.ne`). Runs after the egraph, which would fold
+    /// `(p + c) - c` back to `p`.
+    fn exit_post(&mut self) {
+        use crate::cursor::{Cursor, FuncCursor};
+        use crate::ir::{Block, Inst, InstBuilder, InstructionData, Opcode, Value};
+        use crate::FxHashMap;
+
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_EXITPOST").as_deref() == Ok("1")) {
+            return;
+        }
+        if self.func.layout.num_blocks() == 0 {
+            return;
+        }
+        // Uses are matched by raw value below.
+        self.func.dfg.resolve_all_aliases();
+        self.compute_cfg();
+        self.compute_domtree();
+        self.compute_loop_analysis();
+
+        // `p -> (a, c, loop, block of a)`.
+        let mut cand: FxHashMap<Value, (Value, i64, crate::loop_analysis::Loop, Block)> =
+            FxHashMap::default();
+        for lp in self.loop_analysis.loops() {
+            let h = self.loop_analysis.loop_header(lp);
+            let np = self.func.dfg.num_block_params(h);
+            if np == 0 {
+                continue;
+            }
+            let mut next: Vec<Option<Value>> = vec![None; np];
+            let mut ok: Vec<bool> = vec![true; np];
+            let mut any = false;
+            for pred in self.cfg.pred_iter(h) {
+                if !self.loop_analysis.is_in_loop(pred.block, lp) {
+                    continue;
+                }
+                any = true;
+                let dfg = &self.func.dfg;
+                for d in dfg.insts[pred.inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
+                    if d.block(&dfg.value_lists) != h {
+                        continue;
+                    }
+                    let args: Vec<_> = d.args(&dfg.value_lists).collect();
+                    for k in 0..np {
+                        let v = args.get(k).and_then(|a| a.as_value()).map(|v| dfg.resolve_aliases(v));
+                        match (v, next[k]) {
+                            (None, _) => ok[k] = false,
+                            (Some(v), None) => next[k] = Some(v),
+                            (Some(v), Some(w)) if v != w => ok[k] = false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !any {
+                continue;
+            }
+            for k in 0..np {
+                let (true, Some(a)) = (ok[k], next[k]) else { continue };
+                let p = self.func.dfg.block_params(h)[k];
+                let pty = self.func.dfg.value_type(p);
+                if pty != crate::ir::types::I32 && pty != crate::ir::types::I64 {
+                    continue;
+                }
+                let Some(ai) = self.func.dfg.value_def(a).inst() else { continue };
+                let InstructionData::Binary { opcode, args } = self.func.dfg.insts[ai] else {
+                    continue;
+                };
+                let konst = |v: Value| -> Option<i64> {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    match self.func.dfg.insts[self.func.dfg.value_def(v).inst()?] {
+                        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                        _ => None,
+                    }
+                };
+                let r = |v: Value| self.func.dfg.resolve_aliases(v);
+                let c = match opcode {
+                    Opcode::Iadd if r(args[0]) == p => konst(args[1]),
+                    Opcode::Iadd if r(args[1]) == p => konst(args[0]),
+                    Opcode::Isub if r(args[0]) == p => konst(args[1]).map(|c| c.wrapping_neg()),
+                    _ => None,
+                };
+                let (Some(c), Some(ab)) = (c, self.func.layout.inst_block(ai)) else { continue };
+                if c == 0 || !self.loop_analysis.is_in_loop(ab, lp) {
+                    continue;
+                }
+                cand.insert(p, (a, c, lp, ab));
+            }
+        }
+        if cand.is_empty() {
+            return;
+        }
+        // One walk: the uses each rewrite takes, grouped by block.
+        let mut uses: FxHashMap<(Value, Block), Vec<Inst>> = FxHashMap::default();
+        for b in self.func.layout.blocks() {
+            if !self.domtree.is_reachable(b) {
+                continue;
+            }
+            // A block that is only its terminator is a forwarder the branch
+            // folding removes; an `iadd` in it would keep the block and
+            // cost a jump on the way out (httparse +0.66% before this).
+            if self.func.layout.first_inst(b) == self.func.layout.last_inst(b) {
+                continue;
+            }
+            for i in self.func.layout.block_insts(b) {
+                for v in self.func.dfg.inst_values(i) {
+                    let v = self.func.dfg.resolve_aliases(v);
+                    let Some(&(_, _, lp, ab)) = cand.get(&v) else { continue };
+                    if self.loop_analysis.is_in_loop(b, lp) || !self.domtree.block_dominates(ab, b) {
+                        continue;
+                    }
+                    let e = uses.entry((v, b)).or_default();
+                    if e.last() != Some(&i) {
+                        e.push(i);
+                    }
+                }
+            }
+        }
+        if uses.is_empty() {
+            return;
+        }
+        let mut keys: Vec<(Value, Block)> = uses.keys().copied().collect();
+        keys.sort();
+        let mut n = 0usize;
+        for (p, b) in keys {
+            let (a, c, _, _) = cand[&p];
+            let ty = self.func.dfg.value_type(p);
+            let Some(first) = self.func.layout.first_inst(b) else { continue };
+            let mut cur = FuncCursor::new(&mut self.func).at_inst(first);
+            let mask = if ty.bits() == 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
+            let k = cur.ins().iconst(ty, (c.wrapping_neg() as u64 & mask) as i64);
+            let t = cur.ins().iadd(a, k);
+            for &u in &uses[&(p, b)] {
+                let dfg = &mut self.func.dfg;
+                dfg.insts[u].map_values(
+                    &mut dfg.value_lists,
+                    &mut dfg.jump_tables,
+                    &mut dfg.exception_tables,
+                    |v| if v == p { t } else { v },
+                );
+            }
+            n += 1;
+        }
+        if n > 0 && std::env::var_os("PLIRON_EXITPOST_DEBUG").is_some() {
+            eprintln!("exitpost {}: {} exit reads", self.func.name, n);
+        }
+    }
+
+    /// PLIRON (`PLIRON_BUMPHOIST_CURSOR`): the constant steps `(k, is_sub)`
+    /// of `p` that the edges into `h` pass as some parameter of `h`
+    /// (`iadd p, k` or `isub p, k`).
+    fn bump_cursor_steps(&self, p: crate::ir::Value, h: crate::ir::Block) -> Vec<(i64, bool)> {
+        use crate::ir::{InstructionData, Opcode};
+        let mut out: Vec<(i64, bool)> = Vec::new();
+        for pr in self.cfg.pred_iter(h) {
+            let dfg = &self.func.dfg;
+            for bc in dfg.insts[pr.inst].branch_destination(&dfg.jump_tables, &dfg.exception_tables) {
+                if bc.block(&dfg.value_lists) != h {
+                    continue;
+                }
+                for a in bc.args(&dfg.value_lists) {
+                    let Some(v) = a.as_value() else { continue };
+                    let v = dfg.resolve_aliases(v);
+                    let Some(di) = dfg.value_def(v).inst() else { continue };
+                    let InstructionData::Binary { opcode, args } = dfg.insts[di] else { continue };
+                    let is_sub = match opcode {
+                        Opcode::Iadd => false,
+                        Opcode::Isub => true,
+                        _ => continue,
+                    };
+                    for side in 0..2usize {
+                        if is_sub && side == 1 {
+                            break;
+                        }
+                        if dfg.resolve_aliases(args[side]) != p {
+                            continue;
+                        }
+                        if let Some(ci) = dfg.value_def(dfg.resolve_aliases(args[1 - side])).inst()
+                            && let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = dfg.insts[ci]
+                            && !out.contains(&(imm.bits(), is_sub))
+                        {
+                            out.push((imm.bits(), is_sub));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// PLIRON: sink rematerializable-address defs into loop use blocks.
@@ -9141,4 +9361,10 @@ impl Context {
 
         Ok(())
     }
+}
+
+/// PLIRON (`PLIRON_BUMPHOIST_CURSOR`, opt-in): see `bump_cursor_steps`.
+fn bump_cursor_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_BUMPHOIST_CURSOR").as_deref() == Ok("1"))
 }
