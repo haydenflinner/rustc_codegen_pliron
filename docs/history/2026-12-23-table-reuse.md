@@ -38,6 +38,17 @@ memprobe (median of 3; RSS spread between runs of one build is about ±10 MiB):
 | regex-syntax | 279k -> 261k (-6.5%) | 348.1 -> 349.5 |
 | syn | 579k -> 533k (-8%) | 497.9 -> 509.4 (a rerun: 496.1 -> 504.9; main's own runs span 494–504) |
 
+polars (stock dependency tree rebuilt, each crate's captured rustc command
+run alone, outputs to a scratch dir; one run per side, with other builds
+running beside them, so CPU carries some contention):
+
+| crate | faults main -> reuse | insn:u | insn:k | CPU | RSS |
+|---|---|---|---|---|---|
+| polars_arrow | 1.73M -> 1.48M (-14.5%) | 222.8G -> 220.2G | 10.8G -> 9.6G | 77.7 -> 77.1 s | 1021 -> 1038M |
+| polars_core | 20.5M -> 16.5M (-19.4%) | 2231G -> 2208G | 118.5G -> 98.0G | 754 -> 722 s | 5124 -> 4955M |
+
+polars_core under stock rustc in the same setup: insn:u 975.9G, insn:k 12.3G, 1.97M faults, 354.7 s, 2679M. CPU against stock goes from 2.13x to 2.03x, and insn:u is 2.26x. We still take 8.4x stock's faults, so the per-function tables were only a fifth of polars_core's churn. On rg the rest is per-CGU IR growth (`reserve_ir`, `compact_ir_pools`, nocapture); polars_core has not been attributed. The CPU gap is mostly user instructions, though (2.26x), not the kernel's 8x.
+
 On these mid-size crates nearly all of the saving is the regalloc2 and
 egraph changes (`PLIRON_BUFPOOL=0` leaves syn at 538k). The buffer pool
 pays on rg's large functions.
