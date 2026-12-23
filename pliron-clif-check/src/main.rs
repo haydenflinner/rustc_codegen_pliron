@@ -358,6 +358,8 @@ fn host_isa() -> std::sync::Arc<dyn TargetIsa> {
     let mut fb = cranelift_codegen::settings::builder();
     fb.set("is_pic", "true").unwrap();
     fb.set("enable_verifier", "true").unwrap();
+    // As the backend sets it: x86-64 rejects `i128` parameters without it.
+    fb.set("enable_llvm_abi_extensions", "true").unwrap();
     let flags = cranelift_codegen::settings::Flags::new(fb);
     cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
         .expect("host ISA")
@@ -733,8 +735,13 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
             });
             if let Some(func) = after {
                 let t = std::time::Instant::now();
-                let mut ctx = Context::for_function(func);
-                let ok = ctx.compile(isa, &mut cranelift_codegen::control::ControlPlane::default()).is_ok();
+                // A panic in the compile (an ABI the host flags reject) counts
+                // as a failed compile, not the end of the bench.
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut ctx = Context::for_function(func);
+                    ctx.compile(isa, &mut cranelift_codegen::control::ControlPlane::default()).is_ok()
+                }))
+                .unwrap_or(false);
                 use std::fmt::Write as _;
                 let _ = write!(dump, "\tcompile={}", if ok { t.elapsed().as_nanos() } else { 0 });
             }
