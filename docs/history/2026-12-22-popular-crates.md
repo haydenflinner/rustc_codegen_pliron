@@ -463,3 +463,79 @@ Notes:
   included. blake3 (1.42x) and tokio (1.43x) are the largest ratios.
 - These numbers are a tree build from cold, which ctime-v3 does not
   measure. They are not comparable to ctime-v3's per-rustc ratios.
+
+### Compile cost, x86-64 Linux (2026-12-23)
+
+`harness/popctime.py --runs 3 --jobs 4 --perf PERF` on big-vps (i7-7700,
+4 cores / 8 threads, NixOS; `CARGO_BUILD_JOBS=4` tenant cap). The eight
+small trees are at `80b65de2`; image and polars at `8e1373cd` (image did
+not build before `98ce96bc`, below), polars with 2 runs. Medians of
+interleaved runs; whole dependency trees from cold, build scripts and
+proc macros included. New column: `insn` is `perf stat -e instructions:u`
+over cargo and every process under it. It repeats to 1.5% (httparse's
+0.6 s stock build to 7%), while wall time moved up to 40% between runs on
+the shared host (a dsa sweep ran alongside), so it is the number to
+compare. It counts everything the build runs, so zstd (mostly zstd-sys's
+C build, the same on both sides) reads near 1.0.
+
+| crate | wall stock | wall x | cpu stock | cpu x | rss stock MiB | rss x | text stock | text x | insn stock | insn x |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ripgrep 16.0.0 (`rg`) | 25.5 s | 1.948 | 94.5 s | 2.214 | 415 | 1.497 | 8.87 MB | 1.166 | 285.7 G | 2.355 |
+| rayon 1.12.0 | 2.3 s | 1.091 | 5.5 s | 1.353 | 317 | 0.989 | 1.07 MB | 1.078 | 14.6 G | 1.481 |
+| blake3 1.8.7 | 1.7 s | 1.122 | 3.4 s | 1.214 | 237 | 1.113 | 1.81 MB | 1.488 | 10.1 G | 1.250 |
+| zstd 0.14.6 | 19.5 s | 0.994 | 64.6 s | 1.042 | 258 | 1.094 | 3.59 MB | 1.359 | 278.5 G | 1.010 |
+| image 0.25.10 | 67.9 s | 1.551 | 243.8 s | 1.746 | 594 | 1.428 | 25.17 MB | 1.398 | 626.9 G | 2.111 |
+| csv 1.4.0 | 1.8 s | 1.032 | 4.5 s | 1.233 | 285 | 1.009 | 0.36 MB | 1.118 | 14.4 G | 1.288 |
+| sha2 0.11.1 | 2.3 s | 1.004 | 4.5 s | 1.351 | 209 | 0.930 | 0.35 MB | 1.179 | 18.6 G | 1.299 |
+| httparse 1.10.1 | 0.5 s | 1.041 | 0.6 s | 1.418 | 143 | 1.079 | 0.32 MB | 1.100 | 1.7 G | 1.695 |
+| tokio 1.54.1 (`full`) | 7.7 s | 1.251 | 21.2 s | 1.580 | 511 | 1.138 | 4.48 MB | 1.391 | 61.6 G | 1.784 |
+| polars 0.55.2 | 227.4 s | 1.467 | 852.4 s | 2.031 | 2135 | 1.588 | 54.49 MB | 1.334 | 2478.4 G | 2.315 |
+| **geomean (10)** | | **1.219** | | **1.479** | | **1.168** | | **1.253** | | **1.598** |
+
+Notes:
+- Against macOS (`6801e3d1`, `-j 8`): wall 1.137 -> 1.219, CPU 1.534 ->
+  1.479, RSS 1.142 -> 1.168, text 1.206 -> 1.253. At `-j 4` the backend's
+  extra threads have fewer idle cores to hide in. The big trees carry the
+  gap: ripgrep wall 1.12x on macOS and 1.95x here, polars 1.48x and 1.47x.
+- The first run found a crash: image's tree did not build on x86-64.
+  `ravif` panicked in `unroll.rs` (`trip(..).unwrap()` on `None`) on
+  rav1e's `cdef_analyze_superblock`. `PLIRON_UNROLL_GUARD` (default on
+  x86-64) and `PLIRON_UNROLL_EXITS` (default 8 since this morning) met:
+  the probe walk spent its 64 guards and kept later branches into the same
+  trapping block as exits, `close_exits` gave that block a parameter, and
+  the emitting walk then refused the block as a guard from its first
+  branch on and decided differently. Fixed in `98ce96bc` (a block the
+  guard rule takes is never a kept exit; test `unroll_guard_exits` fails
+  without it). The x86-64 correctness pass above ran with dependencies
+  built by stock and before the flip, so it did not see this. After the
+  fix, a ravif corpus (6,915 functions) replays under `--check` with no
+  panic and no mismatch.
+- ripgrep per rustc (`RUSTC_WRAPPER` around GNU `time`, one build each
+  side, `-j 4`, at `8e1373cd`): CPU 111 -> 204 s (1.83x). The `rg` binary
+  crate is +40 of the +93 s, 26.4 -> 66.5 s (2.52x). It is also the last
+  crate, so its wall time is the tree's tail. Then come regex_automata
+  21.9 -> 37.7 s (1.72x), ignore 7.6 -> 14.8 s, regex_syntax 9.6 -> 15.5 s,
+  aho_corasick 7.5 -> 12.2 s, globset 4.5 -> 8.9 s, encoding_rs 6.3 ->
+  10.7 s. Line tables are not the reason: with
+  `CARGO_PROFILE_RELEASE_DEBUG=0` the `rg` crate is 19.0 -> 54.7 s (2.88x)
+  and the tree 81.5 -> 183.0 s. `PLIRON_TIMING` on `rg` alone has the CLIF
+  pipeline at 101.5 s summed over its CGUs and Cranelift's compile at
+  14.7 s. jumpthread is the largest step (10.4 s, 10%), then ifconv2 4.9,
+  loadfwd 3.9, scopedfwd 3.1 and egraph 2.8, then a long tail, as on
+  moxcms: per-instruction cost spread across steps. Pliron's `rg` also
+  spends 6.3 s in the kernel (2.3M minor faults; stock 0.3-0.6 s).
+  `PLIRON_JEDECAY=0` changes neither, so it is not the decay setting.
+  Open: what faults, and why the `rg` crate is 2.5-2.9x here. Without a
+  per-crate macOS figure for `rg`, I can't say whether that is x86-only.
+- `DbgInfo::inline_at` (the macOS RSS lead): `PLIRON_DBGCOMPACT` (default
+  on, `ecc529f3`) keeps after the IR passes only the locations still
+  named. The `rg` crate goes from 1,287,136 to 440,347 locations, about
+  100 -> 10 MiB of tables over its 17 CGUs. Peak RSS falls only 696 ->
+  687 MiB (macOS, debug dylib, median of four alternated pairs), because
+  the peak is in the IR passes, before the compaction. Objects are
+  byte-identical (stanza `dbgcompact`).
+- Found on the way: `-g` lost a line row wherever an op's location id was
+  one less than the first id its function had. Cranelift stores srclocs as
+  offsets from the first one, and `0x7fff_ffff` means none. That is 4 rows
+  on `tests/std`, for example the call in `<Utf8Error as Debug>::fmt`.
+  `31a523c4` puts every `-g` function on base 0; code is unchanged.
