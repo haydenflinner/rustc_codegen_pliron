@@ -420,7 +420,8 @@
       (if-let true (pliron_negnot_on))
       (bnot ty x))
 
-;; PLIRON (`PLIRON_TSTMASK=1`, opt-in): `(x >> k) as u8 == 0` is
+;; PLIRON (`PLIRON_TSTMASK`, default on for an AArch64 build since 2026-12-23,
+;; `=0` off, `=1` on any target): `(x >> k) as u8 == 0` is
 ;; `x & (0xff << k) == 0` (and `!=`; also `u16`/`u32` and an `i32` `x`):
 ;; one `tst x, #mask` on aarch64 instead of `lsr; tst #0xff`. httparse's
 ;; `offsetnz` tests the bytes of a `u64` with `to_ne_bytes()` one by one
@@ -439,7 +440,8 @@
       (if-let mask (pliron_tstmask wty nty k r s))
       (ne ty (band wty x (iconst_u wty mask)) (iconst_u wty 0)))
 
-;; PLIRON (`PLIRON_VNOT=1`, opt-in): a vector `x ^ all-ones` is `~x`, and
+;; PLIRON (`PLIRON_VNOT`, default on for an AArch64 build since 2026-12-23,
+;; `=0` off, `=1` on any target): a vector `x ^ all-ones` is `~x`, and
 ;; `~(a & b)` is `~a | ~b` (with `~~a = a` upstream). aarch64 lowers
 ;; `x | ~y` as `orn` and `x & ~y` as `bic`, so httparse's NEON predicate
 ;; `vmvnq(vbicq(r, del))` (`~(r & ~del)`, an `eor` with an all-ones

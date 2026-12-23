@@ -5562,9 +5562,8 @@ fresh pages each run (the backend's arenas purge freed extents at once).
 The backend drops the spares at the end of each function job. Nothing
 iterates either map, so the table's capacity cannot reach the output.
 `docs/history/2026-12-23-table-reuse.md`.
-||||||| parent of 49664896 (Opt-in: PLIRON_UNROLL_EXITMERGE, PLIRON_TSTMASK, PLIRON_VNOT (httparse 1.4187x -> 1.1865x))
 
-`PLIRON_TSTMASK` (2026-12-23, opt-in; `opts/pliron.isle`, `opts.rs`
+`PLIRON_TSTMASK` (2026-12-23, default on for an AArch64 build the same day, `=0` off, `=1` any target; `opts/pliron.isle`, `opts.rs`
 `pliron_tstmask`): `icmp eq|ne (ireduce.N (ushr x, k)), 0` is `icmp eq|ne
 (band x, ((1 << N) - 1) << k), 0` when the shift and the truncation have no
 other use, `x` is `i32`/`i64`, and on x86-64 the mask fits a sign-extended
@@ -5574,7 +5573,7 @@ httparse exact 1.2510x -> 1.2195x; held-out html -0.046%, blind-sig
 -0.03%, the rest within 450 instructions. Test
 `pliron-clif-opt/tests/tstmask.rs`.
 
-`PLIRON_VNOT` (2026-12-23, opt-in; `opts/pliron.isle`, `opts.rs`
+`PLIRON_VNOT` (2026-12-23, default on for an AArch64 build the same day, `=0` off, `=1` any target; `opts/pliron.isle`, `opts.rs`
 `pliron_vnot_ones`): a 128-bit vector `x ^ vconst(all-ones)` is `bnot x`,
 and `bnot (band a b)` is `bor (bnot a) (bnot b)`. Upstream turns only a
 scalar `x ^ -1` into `bnot`. httparse's `vmvnq(vbicq(r, del))` then

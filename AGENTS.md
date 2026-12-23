@@ -818,8 +818,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   byte tests: httparse exact 1.495x -> 1.409x (macOS cycles 1.142x ->
   1.105x); held-out exact within 700 instructions each. Stanza `unrollexit`;
   `docs/history/2026-12-23-image-httparse.md`.
-- `PLIRON_UNROLL_EXITMERGE`, `PLIRON_TSTMASK`, `PLIRON_VNOT` (opt-in,
-  2026-12-23; httparse). `EXITMERGE` (`unroll::exit_merge`): a loop
+- `PLIRON_UNROLL_EXITMERGE` (default on since 2026-12-23, `=0` off),
+  `PLIRON_TSTMASK`, `PLIRON_VNOT` (vendored, default on for an aarch64
+  build since 2026-12-23, `=0` off, `=1` on any target; httparse). `EXITMERGE` (`unroll::exit_merge`): a loop
   value read where a kept exit reaches but none dominates (the found and
   the exhausted exit of `clz(high)` join in `8 + clz(high)`, which passes
   the iterator's last byte on) goes through a merge parameter: edges under

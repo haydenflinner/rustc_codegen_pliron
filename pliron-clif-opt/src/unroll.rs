@@ -1178,7 +1178,7 @@ fn close_exits(
     true
 }
 
-/// `PLIRON_UNROLL_EXITMERGE` (opt-in): a use past the loop that no kept
+/// `PLIRON_UNROLL_EXITMERGE` (default on since 2026-12-23, `=0` off): a use past the loop that no kept
 /// exit dominates but a kept exit reaches (httparse's `offsetnz`: the
 /// found-a-byte exit and the scanned-all-eight exit join before the
 /// carried byte is read) goes through a merge block.

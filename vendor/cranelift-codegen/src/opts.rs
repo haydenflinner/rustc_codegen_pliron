@@ -461,8 +461,8 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     }
 
     fn pliron_tstmask(&mut self, wty: Type, nty: Type, k: u64, r: Value, s: Value) -> Option<u64> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("PLIRON_TSTMASK").as_deref() == Ok("1")) {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if !crate::pliron_aarch64_knob(&ON, "PLIRON_TSTMASK") {
             return None;
         }
         let (dfg, cnt) = (&self.ctx.func.dfg, &*self.ctx.orig_use_count);
@@ -486,8 +486,8 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
     }
 
     fn pliron_vnot_ones_on(&mut self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_VNOT").as_deref() == Ok("1"))
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        crate::pliron_aarch64_knob(&ON, "PLIRON_VNOT")
     }
 
     fn pliron_vnot_ones(&mut self, c: Constant) -> bool {

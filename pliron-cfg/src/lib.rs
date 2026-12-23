@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST` (aarch64 builds), `PLIRON_LDZEXT`, and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -87,6 +87,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_UNROLL_EXITS` (`DEFAULT_VALUES`) httparse's `offsetnz` is
     // fully unrolled. Off switch: `PLIRON_UNROLL_SYM_NATIVE=0`.
     "PLIRON_UNROLL_SYM_NATIVE",
+    // 2026-12-23 (`docs/history/2026-12-23-httparse-exitmerge.md`): a
+    // loop value read where a kept exit reaches but none dominates goes
+    // through a merge parameter, so `offsetnz`'s `clz(high)` copy unrolls
+    // too. httparse exact 1.4187x -> 1.2510x; no other popular crate,
+    // held-out program or corpus function changes. Test
+    // `unroll_exitmerge.rs`, stanza `unrollexit`. Off switch:
+    // `PLIRON_UNROLL_EXITMERGE=0`.
+    "PLIRON_UNROLL_EXITMERGE",
     // 2026-12-23 (`docs/history/2026-12-23-image-resize.md`): `SLP_ACC`
     // packs loop-carried lane accumulators (image's `horizontal_sample`,
     // `filter_symmetric_row/column`) into one vector header param;

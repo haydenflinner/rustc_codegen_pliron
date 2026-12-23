@@ -925,6 +925,19 @@ own 2310 tests pass under it. CAPSAVE's csv and regex costs are not
 placement (equal at two place phases) and stay; the winning and losing
 drop glue sites differ in what the site knows, not in shape.
 
+2026-12-23, evening (`docs/history/2026-12-23-httparse-exitmerge.md`):
+httparse exact **1.4187x -> 1.1865x**, under 1.2x. The fourth `clz` copy
+of `offsetnz` refused to unroll because its found and exhausted exits
+join before the iterator's carried byte is read; `PLIRON_UNROLL_EXITMERGE`
+gives that merge a parameter (-16.8M). `PLIRON_TSTMASK` (aarch64) tests
+each byte as `x & (0xff << 8k)` instead of `lsr; tst` (-3.2M), and
+`PLIRON_VNOT` (aarch64) folds the NEON predicate's `vmvnq(vbicq(..))` into
+one `orn`, five vector ops a block as LLVM's (-3.3M). No other popular
+crate moves (exact); held-out html -0.046%, blind-sig -0.03%
+(`TSTMASK`), the rest within 450 instructions. Left in httparse (+18.7M):
+the `HEADER_VALUE_MAP`/`TOKEN_MAP` byte walks, `Bytes` cursor
+bookkeeping, and the exit sequences out of the unrolled `clz`.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned
