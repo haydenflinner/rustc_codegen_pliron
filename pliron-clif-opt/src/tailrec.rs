@@ -79,16 +79,27 @@ fn uses(func: &Function, v: Value) -> usize {
 }
 
 /// Rewrite every use of `old` to `new` — inst args, branch args, and
-/// exception-table contexts alike.
+/// exception-table contexts alike, and uses through a value alias of
+/// `old` (`v2 -> v0`): left alone, they would keep reading the entry
+/// param inside the loop, which then re-runs its first trip forever
+/// (regex-automata's `hir_can_consume_byte` at opt-level 1/s/z).
 fn rename(func: &mut Function, old: Value, new: Value) {
     let insts: Vec<Inst> = func
         .layout
         .blocks()
         .flat_map(|b| func.layout.block_insts(b))
         .collect();
+    let mut via: Vec<Value> = Vec::new();
+    for &i in &insts {
+        for v in func.dfg.inst_values(i) {
+            if v != old && !via.contains(&v) && func.dfg.resolve_aliases(v) == old {
+                via.push(v);
+            }
+        }
+    }
     for i in insts {
         func.dfg
-            .map_inst_values(i, |v| if v == old { new } else { v });
+            .map_inst_values(i, |v| if v == old || via.contains(&v) { new } else { v });
     }
 }
 
