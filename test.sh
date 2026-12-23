@@ -482,6 +482,27 @@ t_cinc() {
   [ "$n" -ge 8 ] || { echo "cinc: only $n cinc" >&2; return 1; }
 }
 
+t_sortfnptr() {
+  # PLIRON_REPART_FNPTR / PLIRON_LICM_FROZEN_LOOP: core's quicksort calls
+  # its lomuto partition through a constant fn pointer; the repartitioner's
+  # cut-edge copies did not see the call, so every sort whose partition sat
+  # in another CGU called it (LLVM inlines it). Inlined, the pivot key (a
+  # `&T` into the slice being permuted) needs the frozen-region proof to
+  # leave the loop. Output equals stock rustc's under each knob; with
+  # FNPTR no lomuto symbol is left at 16 CGUs, without it some are.
+  rustc --edition 2021 -O tests/sortfnptr/main.rs -o $out/sortfnptr-stock$exe || return 1
+  local e n
+  for e in "X=0" "PLIRON_REPART_FNPTR=1" "PLIRON_LICM_FROZEN_LOOP=1" "PLIRON_REPART_FNPTR=1 PLIRON_LICM_FROZEN_LOOP=1"; do
+    env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O -Ccodegen-units=16 tests/sortfnptr/main.rs -o $out/sortfnptr$exe || return 1
+    diff <($out/sortfnptr-stock$exe) <($out/sortfnptr$exe) || { echo "sortfnptr: [$e] differs from stock" >&2; return 1; }
+    n=$(nm $out/sortfnptr$exe | grep -c partition_lomuto)
+    case "$e" in
+      *FNPTR*) [ "$n" -eq 0 ] || { echo "sortfnptr: [$e] $n lomuto symbols left" >&2; return 1; } ;;
+      *) [ "$n" -gt 0 ] || { echo "sortfnptr: [$e] no lomuto symbol: the stanza tests nothing" >&2; return 1; } ;;
+    esac
+  done
+}
+
 t_slpacc() {
   # PLIRON_SLP_ACC (default on since 2026-12-23): loop-carried lane accumulators
   # (`t.0 += p[0] * w; .. t.3 += p[3] * w`, image's `horizontal_sample`
@@ -3148,6 +3169,7 @@ want pngfilt && t_pngfilt
 want slpacc && t_slpacc
 want frinta && t_frinta
 want cinc && t_cinc
+want sortfnptr && t_sortfnptr
 want unrollexit && t_unrollexit
 want bcheck && t_bcheck
 want unswitch && t_unswitch

@@ -729,6 +729,12 @@ fn direct_call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> FxHashSet
         )
         .ok()
     };
+    // `PLIRON_REPART_FNPTR=1` (opt-in): a call through a constant
+    // function pointer is a direct call of that function. core's
+    // `quicksort::partition` calls `(const { inst_partition::<T, F>() })(..)`;
+    // without this the cut-edge copies never saw `partition_lomuto_*`, and
+    // it stayed a call from every sort in another CGU (LLVM inlines it).
+    let fnptr = crate::env_is("PLIRON_REPART_FNPTR", "1");
     let mut out = FxHashSet::default();
     for data in body.basic_blocks.iter() {
         let t = &data.terminator;
@@ -737,6 +743,14 @@ fn direct_call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> FxHashSet
                 let Some(fty) = mono(func.ty(body, tcx)) else {
                     continue;
                 };
+                if let ty::FnPtr(..) = fty.kind() {
+                    if fnptr
+                        && let Some(i) = const_fn_ptr(tcx, inst, func, t.source_info.span)
+                    {
+                        out.insert(i);
+                    }
+                    continue;
+                }
                 let ty::FnDef(def_id, args) = fty.kind() else {
                     continue;
                 };
@@ -760,6 +774,31 @@ fn direct_call_insts<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> FxHashSet
         }
     }
     out
+}
+
+/// The function a call's constant fn-pointer operand points at, if it
+/// evaluates to one (an inline `const` block or a promoted function item).
+fn const_fn_ptr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    inst: Instance<'tcx>,
+    func: &mir::Operand<'tcx>,
+    span: rustc_span::Span,
+) -> Option<Instance<'tcx>> {
+    use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
+    let mir::Operand::Constant(c) = func else {
+        return None;
+    };
+    let env = ty::TypingEnv::fully_monomorphized();
+    let k = inst
+        .try_instantiate_mir_and_normalize_erasing_regions(tcx, env, ty::EarlyBinder::bind(tcx, c.const_))
+        .ok()?;
+    let mir::ConstValue::Scalar(Scalar::Ptr(p, _)) = k.eval(tcx, env, span).ok()? else {
+        return None;
+    };
+    match tcx.global_alloc(p.provenance.alloc_id()) {
+        GlobalAlloc::Function { instance } => Some(instance),
+        _ => None,
+    }
 }
 
 /// Add the local-copy closure each destination slot needs. Upstream's

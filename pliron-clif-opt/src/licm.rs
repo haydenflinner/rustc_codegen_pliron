@@ -595,9 +595,10 @@ fn hoists(
     ac: &ArmBnd,
     pb: Block,
     ext_on: bool,
+    loop_regs: Option<&[Region]>,
     i: Inst,
 ) -> bool {
-    hoists_inner(func, ps, na, noalias, inv, writers, iso, shel, nw, deref, scoped_na, scoped, breg, rpar, ofz, gte, ac, pb, ext_on, i)
+    hoists_inner(func, ps, na, noalias, inv, writers, iso, shel, nw, deref, scoped_na, scoped, breg, rpar, ofz, gte, ac, pb, ext_on, loop_regs, i)
         && (!func.dfg.insts[i].opcode().can_load() || pliron_cfg::bisect("licm-load"))
 }
 
@@ -622,6 +623,7 @@ fn hoists_inner(
     ac: &ArmBnd,
     pb: Block,
     ext_on: bool,
+    loop_regs: Option<&[Region]>,
     i: Inst,
 ) -> bool {
     let dbg = pliron_cfg::tracing_on()
@@ -799,7 +801,23 @@ fn hoists_inner(
                 .any(|&w| clobbers_pre(func, ps, w, pre, iso, shel, nw, deref, scoped_na, noalias, ac)),
         )
     };
-    if nw_w == 0 && let Some(&target) = scoped.get(&i) && !own_write() {
+    // `PLIRON_LICM_FROZEN_LOOP=1`: a frozen claim also skips the writers
+    // the scan flags when the whole loop runs inside the claim's region
+    // (every loop block carries a region label nested in it, and the
+    // loop writes only through plain stores: `loop_regs`). Each of those
+    // stores then runs while the callee's `&T` freeze holds, so none can
+    // write the frozen bytes; a store through the loc's own root still
+    // refuses (`own_write`). Partition's pivot key: lomuto's pivot is
+    // `&v[0]`, the element swaps go through pointers into the same slice
+    // (`v + 16 + 16k`), which the scan cannot tell apart from `v + 8`.
+    // div_rem's tag (2026-11-06) had a loop with unlabelled blocks.
+    let loop_frozen = |reg: Region| {
+        loop_regs.is_some_and(|rs| rs.iter().all(|&r| loadfwd::in_region(r, reg, rpar)))
+    };
+    if (nw_w == 0 || scoped.get(&i).is_some_and(|&t| loop_frozen(t)))
+        && let Some(&target) = scoped.get(&i)
+        && !own_write()
+    {
         let mut r = breg.get(&pb).copied();
         let mut chain = Vec::new();
         while let Some(x) = r {
@@ -832,9 +850,9 @@ fn hoists_inner(
     // can land the load in a block whose region is the sibling's. As long
     // as the load's block and the hoist target both sit inside the
     // record's region, the hoist can't observe a write.
-    if nw_w == 0
-        && let Root::V(rv) = r
+    if let Root::V(rv) = r
         && let Some(rs) = ofz.get(&rv)
+        && (nw_w == 0 || rs.iter().any(|&(_, reg)| loop_frozen(reg)))
         && let (Some(&pbreg), Some(&breg_)) = (
             breg.get(&pb),
             func.layout.inst_block(i).and_then(|b| breg.get(&b)),
@@ -843,7 +861,8 @@ fn hoists_inner(
     {
         let off = o.wrapping_add(i64::from(i32::from(offset)));
         for &(bytes, reg) in rs {
-            if off >= 0
+            if (nw_w == 0 || loop_frozen(reg))
+                && off >= 0
                 && i128::from(off) + i128::from(ty.bytes()) <= i128::from(bytes)
                 && in_region(pbreg, reg, rpar)
                 && in_region(breg_, reg, rpar)
@@ -1139,6 +1158,19 @@ fn run_loop(
         })
         .collect();
 
+    // `PLIRON_LICM_FROZEN_LOOP=1`: the region of every loop block, when all
+    // are labelled and the loop writes only through plain stores
+    // (`hoists_inner`'s `loop_frozen`).
+    let loop_regs: Option<Vec<Region>> = (pliron_cfg::env_is("PLIRON_LICM_FROZEN_LOOP", "1")
+        && writers.iter().all(|&w| matches!(func.dfg.insts[w], InstructionData::Store { .. })))
+    .then(|| body.iter().map(|b| breg.get(b).copied()).collect::<Option<Vec<_>>>())
+    .flatten();
+    if debug && pliron_cfg::env_is("PLIRON_LICM_FROZEN_LOOP", "1") {
+        tracing::debug!(target: "pliron::licm", "licm frozen-loop {h}: regs={:?} unlabelled={:?} nonstore={}",
+            loop_regs.as_ref().map(|r| r.iter().copied().collect::<FxHashSet<_>>()),
+            body.iter().filter(|b| !breg.contains_key(b)).collect::<Vec<_>>(),
+            writers.iter().filter(|&&w| !matches!(func.dfg.insts[w], InstructionData::Store { .. })).count());
+    }
     // Insertion point: in `pblock` before its terminator when it ends in a
     // plain `jump h`; otherwise a fresh preheader block on the entry edge.
     let mut n = 0;
@@ -1342,6 +1374,7 @@ fn run_loop(
                     &ac,
                     pb,
                     ext_leaf && ext_hoisted < ext_cap,
+                    loop_regs.as_deref(),
                     i,
                 ) {
                     if debug {
@@ -2373,6 +2406,39 @@ pub fn run_spec(
     la.compute(func, cfg, dt);
     let ps_owned = an.lf_inputs(func).2.clone();
     let ps = &ps_owned;
+    // `PLIRON_LICM_FROZEN_LOOP=1`: an operand-frozen record also under the
+    // value its key stands for now. Lowering keys a record by the clone's
+    // caller-side operand; a later pass may make that operand an alias or
+    // a single-source param of the value loads root at (quicksort's
+    // second partition: the record names `v402`, the loads `v54 + 8`).
+    // Equal values: the freeze is the same claim.
+    let ofz_norm;
+    let ofz = if pliron_cfg::env_is("PLIRON_LICM_FROZEN_LOOP", "1") && !ofz.is_empty() {
+        let mut m = ofz.clone();
+        for (&k, rs) in ofz {
+            let Some(mut v) = func.dfg.try_resolve_aliases(k) else {
+                continue;
+            };
+            for _ in 0..16 {
+                match ps.get(&v).and_then(|&s| func.dfg.try_resolve_aliases(s)) {
+                    Some(s) if s != v => v = s,
+                    _ => break,
+                }
+            }
+            if v != k {
+                let e = m.entry(v).or_default();
+                for r in rs {
+                    if !e.contains(r) {
+                        e.push(*r);
+                    }
+                }
+            }
+        }
+        ofz_norm = m;
+        &ofz_norm
+    } else {
+        ofz
+    };
     let (iso, escapes, ncc) =
         loadfwd::isolated_escapes(func, noalias, ps, cfrozen, nocap, scoped_na);
     // `PLIRON_LICM_SLOTPROV=1` (opt-in): slots that escaped only by a

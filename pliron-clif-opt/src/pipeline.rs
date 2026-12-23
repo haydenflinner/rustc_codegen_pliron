@@ -5339,7 +5339,20 @@ pub(crate) fn carry_one(p: &mut Pipe, d: Value, w: Value) {
         && let Some(v) = p.operand_frozen.get(&d)
     {
         let v = v.clone();
-        p.operand_frozen.insert(w, v);
+        // `PLIRON_LICM_FROZEN_LOOP=1`: both claims hold for the merged
+        // value (quicksort's two partition clones each freeze `*v` for
+        // their own region); a replace kept only the last one carried.
+        if pliron_cfg::env_is("PLIRON_LICM_FROZEN_LOOP", "1")
+            && let Some(old) = p.operand_frozen.get_mut(&w)
+        {
+            for r in v {
+                if !old.contains(&r) {
+                    old.push(r);
+                }
+            }
+        } else {
+            p.operand_frozen.insert(w, v);
+        }
         p.fact_bits[w] |= fact_bits::OPERAND_FROZEN;
     }
 }
