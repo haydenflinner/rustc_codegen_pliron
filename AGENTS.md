@@ -760,6 +760,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   takes `from_iter_in_place`), the rest within noise. Test
   `pliron-clif-opt/tests/licm_frozen_loop.rs`, stanza `sortfnptr`;
   `docs/history/2026-12-23-arrow-tokio-sort.md`.
+- `PLIRON_INLINE_CAPSAVE=1` (opt-in, 2026-12-23, measured mixed) — under
+  `TWOPASS_NOSAVE` the threshold gives back a site's fold/mem savings only
+  where a cap since (`DROPLIM`'s 64 for drop glue, the cold ratio) has not
+  already discarded them. Without it drop glue called with a local is
+  priced against `(64 - save) * 170 / 320`, down to 12: tokio's
+  `ResetGuard` drop (7 lean ops, one call: 27) stays a call. tokio exact
+  1.2418x -> 1.2252x, but csv +0.35% (`Row::deserialize`,
+  `Reader::read_record`) and held-out regex +0.48%
+  (`CompileClass::compile`); the rest unchanged.
+  `docs/history/2026-12-23-arrow-tokio-sort.md`.
 - `PLIRON_UNROLL_EXITS=<n>` (default `8` since 2026-12-23, `=0` off),
   `PLIRON_UNROLL_SYM_NATIVE` (default on since 2026-12-23, `=0` off) —
   `unroll` fully unrolls a constant-trip loop with data

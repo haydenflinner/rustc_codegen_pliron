@@ -2931,6 +2931,13 @@ pub fn run(
     let twopass_warmcall = !crate::env_is("PLIRON_INLINE_TWOPASS_WARMCALL", "0");
     let twopass_spec = crate::env_is("PLIRON_INLINE_TWOPASS_SPEC", "1");
     let twopass_nosave = crate::env_is("PLIRON_INLINE_TWOPASS_NOSAVE", "1");
+    // `PLIRON_INLINE_CAPSAVE=1` (opt-in): `NOSAVE` takes back only the part
+    // of a site's fold/mem savings that is still in `t`. A cap applied
+    // after the savings were added (`DROPLIM`'s 64 for drop glue, the cold
+    // ratio) already discarded them; subtracting them again priced tokio's
+    // guard drops (`ResetGuard`: 7 lean ops and one call) against
+    // `(64 - 41) * 170 / 320 = 12`.
+    let capsave = crate::env_is("PLIRON_INLINE_CAPSAVE", "1");
     let twopass_keep_slotmem = crate::env_is("PLIRON_INLINE_TWOPASS_SLOTMEM", "1");
     let twopass_fanin_raw = crate::env_is("PLIRON_INLINE_TWOPASS_FANIN", "1");
     let twopass_nonoret = crate::env_is("PLIRON_INLINE_TWOPASS_NONORET", "1");
@@ -3650,6 +3657,7 @@ pub fn run(
                     };
                     let mut cost = sn;
                     let mut site_save = 0usize;
+                    let mut t_withsave = 0usize;
                     if model {
                         // `PLIRON_INLINE_WARMCALLW=1`: only calls that can run
                         // on a normal path pay `call_w`. A panic or unwind
@@ -3731,6 +3739,7 @@ pub fn run(
                         }
                         t = t.saturating_add(save);
                         site_save = save;
+                        t_withsave = t;
                         if f.cold {
                             cost = cost.saturating_mul(COLD_W);
                         }
@@ -4077,9 +4086,11 @@ pub fn run(
                         let wc = twopass_warmcall
                             || (twopass_zero_warm && ci.nwarm == 0 && ci.n <= limit);
                         let rc = twopass_score(lc.n, eff_calls, ci.nwarm, wc, twopass_callw);
+                        // What the caps since the savings took off `t`.
+                        let capped = t_withsave.saturating_sub(t);
                         let mut rt = twopass_threshold(
                             t,
-                            site_save,
+                            if capsave { site_save.saturating_sub(capped) } else { site_save },
                             limit,
                             twopass_t,
                             twopass_mode == 2 && twopass_nosave,
