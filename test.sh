@@ -1239,6 +1239,22 @@ t_lowerfree() {
   diff <($out/lowerfree-stock$exe 2>&1 | sed -E "$tid") <($out/lowerfree$exe 2>&1 | sed -E "$tid")
 }
 
+t_dbgcompact() {
+  # PLIRON_DBGCOMPACT drops the source locations nothing names after the
+  # IR passes and renumbers the rest in order: a -g build's objects (DWARF
+  # included) must be byte-identical to the off switch's, and the
+  # compaction must have dropped something.
+  local f
+  rm -rf $out/dbgcompact-off $out/dbgcompact-on
+  PLIRON_DBGCOMPACT=0 rustc $BE --edition 2024 -O -g -C codegen-units=8 --emit obj --out-dir $out/dbgcompact-off tests/std/main.rs || return 1
+  PLIRON_TRACE=pliron::dbg=debug rustc $BE --edition 2024 -O -g -C codegen-units=8 --emit obj --out-dir $out/dbgcompact-on tests/std/main.rs 2> $out/dbgcompact.log || { grep -E "error|panicked" $out/dbgcompact.log | head -5 >&2; return 1; }
+  grep -qE "dbgcompact .*: ([0-9]+) -> ([0-9]+) locations" $out/dbgcompact.log || { echo "dbgcompact: did not run" >&2; return 1; }
+  awk '/dbgcompact .* -> .* locations/ { if ($(NF-1) < $(NF-3)) d = 1 } END { exit !d }' $out/dbgcompact.log || { echo "dbgcompact: dropped nothing" >&2; return 1; }
+  for f in $out/dbgcompact-off/*.o; do
+    cmp $f $out/dbgcompact-on/${f##*/} || { echo "dbgcompact: ${f##*/} differs from PLIRON_DBGCOMPACT=0" >&2; return 1; }
+  done
+}
+
 # r[verify iropt.ircompact]
 # r[verify par.det.throttle]
 t_ircompact() {
@@ -3220,6 +3236,7 @@ want mcrdwrap && t_mcrdwrap
 want xfactsplugin && t_xfactsplugin
 want deadfree && t_deadfree
 want lowerfree && t_lowerfree
+want dbgcompact && t_dbgcompact
 want ircompact && t_ircompact
 want constinter && t_constinter
 want lowerfree-wasm && t_lowerfree_wasm

@@ -1711,6 +1711,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // take what they need first). ripgrep's rg crate, debug = 1: peak RSS
     // 868 -> 781 MiB, objects byte-identical. `PLIRON_LOWERFREE_DBG=0` off.
     "PLIRON_LOWERFREE_DBG",
+    // 2026-12-23: in a -g build the source locations nothing names after
+    // the IR passes go. ripgrep's rg crate, debug = 1: 1.29M -> 440k
+    // locations, peak RSS 696 -> 687 MiB (the peak is in the IR passes),
+    // objects byte-identical; stanza `dbgcompact`. `=0` off.
+    "PLIRON_DBGCOMPACT",
     "PLIRON_JEARENA",
     // 2026-12-21: every jemalloc arena's decay 0 once codegen starts
     // (`jearena::codegen_start`): the Contexts built on rustc's main thread
