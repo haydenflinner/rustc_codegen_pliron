@@ -792,6 +792,18 @@ pub fn set_target_x64(on: bool) {
     TARGET_X64.with(|c| c.set(on));
 }
 
+/// `b` is the trapping side `guard_trap` takes: outside `body`, no
+/// parameters, no branch, ending in `trap`.
+fn trap_only(func: &Function, body: &FxHashSet<Block>, b: Block) -> bool {
+    !body.contains(&b)
+        && func.dfg.num_block_params(b) == 0
+        && func.layout.last_inst(b).is_some_and(|l| func.dfg.insts[l].opcode() == Opcode::Trap)
+        && func.layout.block_insts(b).all(|i| {
+            let op = func.dfg.insts[i].opcode();
+            op == Opcode::Trap || !(op.is_branch() || op.is_terminator() || op.is_return())
+        })
+}
+
 /// Guards one unroll may keep.
 const MAX_GUARDS: usize = 64;
 
@@ -811,15 +823,7 @@ fn guard_trap(
         return None;
     };
     let pool = &func.dfg.value_lists;
-    let traps = |b: Block| -> bool {
-        !body.contains(&b)
-            && func.dfg.num_block_params(b) == 0
-            && func.layout.last_inst(b).is_some_and(|l| func.dfg.insts[l].opcode() == Opcode::Trap)
-            && func.layout.block_insts(b).all(|i| {
-                let op = func.dfg.insts[i].opcode();
-                op == Opcode::Trap || !(op.is_branch() || op.is_terminator() || op.is_return())
-            })
-    };
+    let traps = |b: Block| trap_only(func, body, b);
     let (tb, fb) = (blocks[0], blocks[1]);
     let (trap_side, go) = match (traps(tb.block(pool)), traps(fb.block(pool))) {
         (true, false) if tb.args(pool).next().is_none() => (0, fb),
@@ -923,6 +927,14 @@ fn keep_exit(
     let next_b = go.block(pool);
     let xb = blocks[exit_side];
     let xblock = xb.block(pool);
+    // A block the guard rule takes is never a kept exit, even once the
+    // walk has spent its guards: `close_exits` would give it a parameter
+    // between the probe and the emitting walk, which then refuses it as a
+    // guard from the first branch on and decides differently (rav1e's
+    // `cdef_analyze_superblock`: `run_round`'s `trip(..).unwrap()`).
+    if guard_on() && trap_only(func, body, xblock) {
+        return None;
+    }
     let mut xargs = Vec::new();
     for a in xb.args(pool) {
         let BlockArg::Value(v) = a else {
