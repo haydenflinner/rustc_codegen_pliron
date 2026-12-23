@@ -187,6 +187,20 @@ phase). Four instances appeared in the 24 h ending 2026-12-20:
 - `stepcache`'s contract is its own check: a hit replays bytes produced
   from the same `(key, reads, ran)`.
 
+## Open items
+
+- **polars `.text` 4 bytes short, once in five builds (2026-12-23).** Full
+  Linux x86-64 polars tree, default knobs: `.text` was 72701442 in four
+  builds and 72701438 in one (`docs/history/2026-12-23-decay-flip.md`,
+  "Output"). The per-crate sizes of that build were not kept, so the crate
+  and function are unknown; the next run's per-rlib `.text` matched the
+  default build crate for crate. If it reproduces once more, it takes
+  priority over performance work: keep per-rlib `.text` and object hashes
+  of every repeated build (`harness/detcheck.py` on the crate that differs,
+  then its function list) until it is found. Since then, 2026-12-23: eight
+  polars_core compiles of one expected output (inliner work) gave one
+  object hash.
+
 ## Toward a query system
 
 The pipeline already decomposes into queries with explicit dependencies:

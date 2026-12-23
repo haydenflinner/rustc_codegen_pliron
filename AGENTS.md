@@ -1459,6 +1459,15 @@ time, memory, code size, stack frames) in ~20 min and writes
   macOS roster RSS +1.4% (rg +8.0%). Decay 100 alone was macOS rg
   RSS +19%, the purge alone (decay -1) Linux rg +9%.
   `docs/history/2026-12-23-decay-flip.md`.
+- `PLIRON_JT_ROUNDS=<n>`, `PLIRON_JT_TAIL=<k>` (measurement probes,
+  2026-12-23, no default) — jumpthread's fixpoint at most `n` rounds
+  (default 8), or stop from the third round once a round changed fewer
+  than one thing per `k` blocks. Large functions always ran all 8 rounds,
+  one edit each, for a full rescan per round (the step's superlinearity
+  with each phase's own ~n^1.3). `ROUNDS=3`: polars_core insn:u -0.46%,
+  clcg weighted instructions +0.10%, clcg pipeline time within noise
+  (later steps absorb it); `TAIL=64` -0.29% / +0.28%.
+  `docs/history/2026-12-23-inliner-cost.md`.
 - `PLIRON_LOWERFREE_DBG` (default on since 2026-12-23, `=0` off; native)
   — `PLIRON_LOWERFREE` in a `-g` build too: the variables' constant pieces
   are read before the `Context` goes and each function's variable slots

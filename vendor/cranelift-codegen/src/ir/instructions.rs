@@ -58,6 +58,46 @@ pub struct BlockCall {
     values: entity::EntityList<Value>,
 }
 
+/// PLIRON: [`BlockCall::args`]'s iterator, O(1) `nth` and `nth_back`.
+struct BlockArgs<'a>(core::slice::Iter<'a, Value>);
+
+impl Iterator for BlockArgs<'_> {
+    type Item = BlockArg;
+    #[inline]
+    fn next(&mut self) -> Option<BlockArg> {
+        self.0.next().map(|v| BlockArg::decode_from_value(*v))
+    }
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<BlockArg> {
+        self.0.nth(n).map(|v| BlockArg::decode_from_value(*v))
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+    #[inline]
+    fn count(self) -> usize {
+        self.0.len()
+    }
+    #[inline]
+    fn last(mut self) -> Option<BlockArg> {
+        self.next_back()
+    }
+}
+
+impl DoubleEndedIterator for BlockArgs<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<BlockArg> {
+        self.0.next_back().map(|v| BlockArg::decode_from_value(*v))
+    }
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<BlockArg> {
+        self.0.nth_back(n).map(|v| BlockArg::decode_from_value(*v))
+    }
+}
+
+impl ExactSizeIterator for BlockArgs<'_> {}
+
 impl BlockCall {
     // NOTE: the only uses of this function should be internal to BlockCall. See the block comment
     // on BlockCall for more context.
@@ -117,9 +157,10 @@ impl BlockCall {
         pool: &'a ValueListPool,
     ) -> impl ExactSizeIterator<Item = BlockArg> + DoubleEndedIterator<Item = BlockArg> + use<'a>
     {
-        self.values.as_slice(pool)[1..]
-            .iter()
-            .map(|value| BlockArg::decode_from_value(*value))
+        // PLIRON: a slice iterator of our own rather than `.map(..)`: `Map`
+        // has no `nth`, so `args(..).nth(k)` (seventy pliron passes ask for
+        // one edge argument that way) stepped through `k` arguments.
+        BlockArgs(self.values.as_slice(pool)[1..].iter())
     }
 
     /// Traverse the arguments with a closure that can mutate them.

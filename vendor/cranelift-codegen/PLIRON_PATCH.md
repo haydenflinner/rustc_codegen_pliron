@@ -5585,3 +5585,13 @@ Vector `a64_frinta` (2026-12-23; `inst.isle` `VecMisc2.Frinta`, `emit.rs`,
 `mod.rs`, `lower.isle`): `frinta v.2s|4s|2d`, FRINTN's encoding with U set.
 loopvec's lanes of C `round` under `PLIRON_VEC_NARROWLD` (image's luma
 clamp). Encoding in `emit_tests.rs` (checked with llvm-mc).
+
+## `BlockCall::args` with O(1) `nth` (2026-12-23, compile time, unconditional)
+
+`ir/instructions.rs`: `args()` returns `BlockArgs`, a wrapper over the
+argument slice iterator with `nth`/`nth_back`/`count`/`last` forwarded,
+instead of `.iter().map(decode)`. std's `Map` has no `nth`, so the seventy
+`bc.args(..).nth(k)` reads in pliron-clif-opt stepped through `k`
+arguments (jumpthread's dead-param worklist was quadratic in a block's
+parameter count). Same items, same order; test
+`pliron-clif-opt/tests/blockargs_nth.rs`.

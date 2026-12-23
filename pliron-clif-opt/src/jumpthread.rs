@@ -5790,6 +5790,11 @@ fn reads_param_cone(
             sc.member_flat.truncate(lo as usize);
             return Cone::Overflow;
         }
+        // Every value on the stack is popped later, and a pop either adds a
+        // member or, on a revisit, overflows: past 256 members plus pending
+        // values the walk can only end in `Overflow`, so end it now (a join
+        // with hundreds of in-edges pushed every argument of each first).
+        let over = |sc: &ConeScratch| sc.member_flat.len() - lo as usize + sc.stack.len() > 256;
         match func.dfg.value_def(w) {
             ValueDef::Result(i, _) => sc.stack.extend(
                 func.dfg
@@ -5798,7 +5803,7 @@ fn reads_param_cone(
                     .map(|&a| func.dfg.resolve_aliases(a)),
             ),
             ValueDef::Param(b, _) => {
-                for t in cfg.pred_iter(b) {
+                'preds: for t in cfg.pred_iter(b) {
                     let i = t.inst;
                     for bc in func.dfg.insts[i].branch_destination(
                         &func.dfg.jump_tables,
@@ -5812,11 +5817,18 @@ fn reads_param_cone(
                                         _ => None,
                                     }
                                 }));
+                            if over(sc) {
+                                break 'preds;
+                            }
                         }
                     }
                 }
             }
             _ => {}
+        }
+        if over(sc) {
+            sc.member_flat.truncate(lo as usize);
+            return Cone::Overflow;
         }
     }
     Cone::Full(lo, sc.member_flat.len() as u32)
@@ -7037,7 +7049,14 @@ pub fn run_rnn_cd(
     // rescans identically until an edit lands.
     let mut deadp_stale = true;
     let mut bypass_stale = true;
-    for _ in 0..8 {
+    // `PLIRON_JT_TAIL=<k>` (opt-in): from the third round on, stop once a
+    // round changed fewer than one thing per `k` blocks. Every round
+    // rescans the function, so on large functions the tail rounds (one
+    // edit each) made the step superlinear; what they leave is the next
+    // threading step's.
+    let tail_k = crate::env_get("PLIRON_JT_TAIL").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let rounds_max = crate::env_get("PLIRON_JT_ROUNDS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+    for ri in 0..rounds_max {
         let mut tp = prof.then(std::time::Instant::now);
         let mut changed = false;
         if trivp && sh & (shape::MULTI | shape::BPARAM) == (shape::MULTI | shape::BPARAM) {
@@ -7223,7 +7242,11 @@ pub fn run_rnn_cd(
         deadp_stale |= changed || rn > 0;
         bypass_stale |= changed || rn > 0;
         total += n;
-        if n == 0 {
+        let tail_stop = tail_k > 0
+            && ri >= 1
+            && n > 0
+            && n.saturating_mul(tail_k) < func.layout.blocks().count();
+        if n == 0 || tail_stop {
             if fnn0_reusable && !mutated_since_fnn0 {
                 fnn_cur = Some(0);
             } else {
