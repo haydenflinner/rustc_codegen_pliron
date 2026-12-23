@@ -26,6 +26,7 @@ mod t {
         };
         let mut bad = BTreeMap::<&str, u32>::new();
         let mut hash = BTreeMap::<&str, u128>::new();
+        let sha3 = std::env::var_os("A64CRYPTO_NO_SHA3").is_none();
         for i in 0..n {
             let mut w = || (r() as u128) << 64 | r() as u128;
             let (a, b, c) = match i {
@@ -72,6 +73,23 @@ mod t {
                 m ^ a
             });
             chk("pmull64", vmull_p64(a as u64, b as u64), model::pmull64(a as u64, b as u64));
+            // FEAT_SHA3's bitwise ops (`brk #1` until 2026-12-22, and still
+            // with PLIRON_A64_CRYPTO=0: the stanza sets A64CRYPTO_NO_SHA3).
+            if !sha3 {
+                continue;
+            }
+            let rotl = |v: u128, k: u32| -> u128 {
+                let [x, y]: [u64; 2] = t(v);
+                t([x.rotate_left(k), y.rotate_left(k)])
+            };
+            chk("eor3", t(veor3q_u64(qa, qb, qc)), a ^ b ^ c);
+            chk("eor3s", t(veor3q_s8(t(a), t(b), t(c))), a ^ b ^ c);
+            chk("bcax", t(vbcaxq_u32(va, vb, vc)), a ^ (b & !c));
+            chk("bcaxs", t(vbcaxq_s16(t(a), t(b), t(c))), a ^ (b & !c));
+            chk("rax1", t(vrax1q_u64(qa, qb)), a ^ rotl(b, 1));
+            chk("xar0", t(vxarq_u64::<0>(qa, qb)), a ^ b);
+            chk("xar5", t(vxarq_u64::<5>(qa, qb)), rotl(a ^ b, 64 - 5));
+            chk("xar63", t(vxarq_u64::<63>(qa, qb)), rotl(a ^ b, 1));
             // Destructive operands stay live: `va` is read again after every op above.
             chk("reuse", t(va), a);
         }

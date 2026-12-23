@@ -805,6 +805,15 @@ Geomean instructions 1.533x, cycles 1.311x (without sha2 1.321x /
 Per-crate genus and fix candidates:
 `docs/history/2026-12-22-popular-crates.md`.
 
+After `PLIRON_A64_CRYPTO` and `PLIRON_A64_TBL` (both default on,
+2026-12-22, `docs/history/2026-12-22-a64-crypto.md`): sha2 **1.511x**
+instructions, **1.017x** cycles; httparse 1.480x / 1.155x; ripgrep
+1.040x / 1.032x. sha2's rest is its SHA-512 round loop `for t in
+(16..80).step_by(16)`, which LLVM unrolls (folding `rk(t)`'s bounds
+checks); `PLIRON_UNROLL_PATHVAL=1` unrolls it too (1.20x instructions)
+but spills (cycles 1.035..1.045x), so it is opt-in. Which aarch64
+intrinsics still trap or call a stub: `docs/aarch64-intrinsics.md`.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

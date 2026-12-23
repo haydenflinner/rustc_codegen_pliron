@@ -1453,6 +1453,47 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let xs: Vec<Value> = (0..args.len()).map(a).collect();
                 Some(self.intrinsic(&format!("pliron.va64.{op}"), ret, &xs))
             }
+            // FEAT_SHA3's three-way and rotating ops are bitwise: generic IR
+            // (they were `brk #1`). `s`/`u` forms are the same bits.
+            n if (n.starts_with("llvm.aarch64.crypto.eor3")
+                || n.starts_with("llvm.aarch64.crypto.bcax")
+                || n == "llvm.aarch64.crypto.rax1"
+                || n == "llvm.aarch64.crypto.xar")
+                && pliron_cfg::env_is("PLIRON_A64_CRYPTO", "1")
+                && self.exact_128(ret) =>
+            {
+                Some(match n {
+                    "llvm.aarch64.crypto.rax1" | "llvm.aarch64.crypto.xar" => {
+                        // rax1: a ^ rotl(b, 1); xar: rotr(a ^ b, imm) on 64-bit lanes.
+                        let (v, right) = if n.ends_with("rax1") {
+                            (a(1), self.const_i64(63))
+                        } else {
+                            // xar's rotate amount is an immediate, but a
+                            // runtime value at -O0: mask it either way.
+                            let x = self.xor(a(0), a(1));
+                            let k = a(2); // i64 (`IMM6 as i64`)
+                            let m = self.const_i64(63);
+                            (x, self.and(k, m))
+                        };
+                        let (c64, m) = (self.const_i64(64), self.const_i64(63));
+                        let left = self.sub(c64, right);
+                        let left = self.and(left, m);
+                        let hi = self.intrinsic("pliron.vshl", ret, &[v, left]);
+                        let lo = self.intrinsic("pliron.vshr.u", ret, &[v, right]);
+                        let rot = self.or(hi, lo);
+                        if n.ends_with("rax1") { self.xor(a(0), rot) } else { rot }
+                    }
+                    _ if n.contains(".eor3") => {
+                        let x = self.xor(a(0), a(1));
+                        self.xor(x, a(2))
+                    }
+                    _ => {
+                        let nc = self.not(a(2));
+                        let x = self.and(a(1), nc);
+                        self.xor(a(0), x)
+                    }
+                })
+            }
             // aarch64 cryptographic extension (FEAT_AES/SHA1/SHA256/SHA512/PMULL):
             // one CLIF op each (`a64_*`, vendored Cranelift), one instruction on
             // aarch64. Without `PLIRON_A64_CRYPTO` they are calls to the

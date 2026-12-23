@@ -134,6 +134,30 @@ impl<'tcx> CodegenCx<'tcx> {
     /// A few are implemented in assembly; the rest become weak stubs that
     /// trap if they're ever executed, so crates still build.
     // r[impl front.intrinsic.stub]
+    /// An LLVM intrinsic with no lowering and no stub body becomes a
+    /// trapping stub: say so at compile time, once per name per crate
+    /// (stderr, rustc's diagnostics), instead of leaving it to be found as a
+    /// SIGTRAP/SIGILL at run time. `PLIRON_INTRINSIC_FATAL=1` makes it an
+    /// error. The list of names that still trap on aarch64 is
+    /// `docs/aarch64-intrinsics.md`.
+    fn warn_trap_stub(&self, name: &str, insn: &str) {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+            std::sync::Mutex::new(None);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.get_or_insert_with(Default::default).insert(name.to_string()) {
+            return;
+        }
+        let msg = format!(
+            "rustc_codegen_pliron has no lowering for the intrinsic `{name}`: \
+             every call to it executes `{insn}` and traps at run time"
+        );
+        if pliron_cfg::env_is("PLIRON_INTRINSIC_FATAL", "1") {
+            self.tcx.sess.dcx().err(msg);
+        } else {
+            self.tcx.sess.dcx().warn(msg);
+        }
+    }
+
     pub fn llvm_intrinsic_stub(&self, name: &str) -> String {
         let mut st = self.st.borrow_mut();
         let san: String = name
@@ -233,8 +257,14 @@ impl<'tcx> CodegenCx<'tcx> {
             "llvm.x86.sse.ldmxcsr" if x86 => "    ldmxcsr dword ptr [rdi]\n    ret\n".into(),
             // A prefetch is only a hint, so doing nothing is a valid lowering.
             n if n.starts_with("llvm.prefetch") => "    ret\n".into(),
-            _ if x86 => "    ud2\n".into(),
-            _ => aarch64_stub_body(name).unwrap_or_else(|| "    brk #0x1\n".to_string()),
+            _ if x86 => {
+                self.warn_trap_stub(name, "ud2");
+                "    ud2\n".into()
+            }
+            _ => aarch64_stub_body(name).unwrap_or_else(|| {
+                self.warn_trap_stub(name, "brk #1");
+                "    brk #0x1\n".to_string()
+            }),
         };
         push_stub(&mut st.asm, fmt, x86, &sym, &body);
         sym

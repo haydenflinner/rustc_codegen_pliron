@@ -72,7 +72,7 @@ Read it before picking a task.
 | `harness/` | gate, corpus, live dashboard, bisectors, compile-time and disk tools |
 | `bench/` | runtime kernels (benchfmt/benchstat native, `bench/wasm/` node) |
 | `tests/` | `test.sh` programs (one dir per stanza) |
-| `docs/` | `PARITY.md` (start here), `miscompile-triage.md`, `test-harness.md`, `audit.md` (audited wasm rewrites), `determinism.md`, `pgo.md`, `phi-web.md`, `platforms.md` (Windows/CRT-free, cross targets, self-host), `backend-path.md` (cargo/sccache and the keyed `-Zcodegen-backend` path), `seh-design.md` (real SEH catch, opt-in `PLIRON_SEH=1`), `lutcorr.md`, `rustc-thorns.md`, `cubecl-burn.md`/`cubecl-burn-host.md`, `performance.md` (narrative history of the perf work), `history/` (dated logs) |
+| `docs/` | `PARITY.md` (start here), `miscompile-triage.md`, `test-harness.md`, `audit.md` (audited wasm rewrites), `determinism.md`, `pgo.md`, `phi-web.md`, `platforms.md` (Windows/CRT-free, cross targets, self-host), `backend-path.md` (cargo/sccache and the keyed `-Zcodegen-backend` path), `seh-design.md` (real SEH catch, opt-in `PLIRON_SEH=1`), `aarch64-intrinsics.md` (which LLVM intrinsics are inline, stubs, or traps), `lutcorr.md`, `rustc-thorns.md`, `cubecl-burn.md`/`cubecl-burn-host.md`, `performance.md` (narrative history of the perf work), `history/` (dated logs) |
 
 **Target facts.** A pass asks `Target` (`pliron-cfg/src/target.rs`):
 architecture family (`is_wasm`/`is_aarch64`/`is_x64`), pointer width
@@ -631,6 +631,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   `Big32x40` subtraction loop 1.61x -> 0.94x LLVM). Loses `sieve` at 100
   (its `vec![x; n]` fill is a small function with a long loop): not for
   default (PARITY queue item 10).
+- `PLIRON_A64_CRYPTO` and `PLIRON_A64_TBL` (default on since 2026-12-22,
+  `=0` off; aarch64) — the crypto intrinsics (AES, SHA-1, SHA-256,
+  SHA-512, PMULL) are `a64_*` CLIF ops, one instruction each, instead of
+  calls to `asm.rs` stubs; stdarch's `sha2`/`sha3` target-feature wrappers
+  inline into callers with the feature; SHA3 `eor3`/`bcax`/`rax1`/`xar`
+  are bitwise IR (were `brk #1`). `TBL`: `tbl1..4`/`tbx1..4` as CLIF
+  `swizzle` (the `.v8i8` forms trapped). sha2 5.83x -> 1.51x LLVM
+  instructions (cycles 2.45x -> 1.017x), httparse 1.60x -> 1.48x. Stanzas
+  `a64crypto`, `a64tbl`. An intrinsic with no lowering and no stub body
+  still traps, but the compile warns once per name
+  (`PLIRON_INTRINSIC_FATAL=1`: an error; stanza `trapwarn`); what still
+  traps: `docs/aarch64-intrinsics.md`. `PLIRON_UNROLL_PATHVAL=1` (opt-in,
+  measured mixed): `unroll`'s entry-value walk follows feasible edges and
+  evaluates `icmp`/`select`/shifts (sha2's `step_by(16)` round loop
+  unrolls, instructions 1.51x -> 1.20x, but cycles +2.8%: spills).
+  `docs/history/2026-12-22-a64-crypto.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

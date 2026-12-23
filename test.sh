@@ -330,9 +330,24 @@ t_rshrn() {
   $out/rshrn$exe | grep -q "mismatches 0$" || { echo "rshrn: differs from the scalar model" >&2; return 1; }
 }
 
+t_trapwarn() {
+  # An intrinsic with no lowering compiles to a trapping stub with a
+  # compile-time warning naming it (once), and fails the compile under
+  # PLIRON_INTRINSIC_FATAL=1. Until 2026-12-22 nothing was said: users met
+  # the `brk #1` as a SIGTRAP.
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  local log=$out/trapwarn.log
+  rustc $BE --edition 2021 -O tests/trapwarn/main.rs -o $out/trapwarn$exe 2> $log || { cat $log >&2; return 1; }
+  [[ $(grep -c 'no lowering for the intrinsic `llvm.aarch64.neon.uhsub.v16i8`' $log) == 1 ]] || { echo "trapwarn: no (or repeated) warning" >&2; cat $log >&2; return 1; }
+  [[ "$($out/trapwarn$exe)" == ok ]] || return 1
+  if PLIRON_INTRINSIC_FATAL=1 rustc $BE --edition 2021 -O tests/trapwarn/main.rs -o $out/trapwarn2$exe 2> $log; then
+    echo "trapwarn: PLIRON_INTRINSIC_FATAL=1 did not fail the compile" >&2; return 1
+  fi
+}
+
 t_a64crypto() {
-  # The aarch64 crypto intrinsics (AES, SHA-1, SHA-256, SHA-512, PMULL)
-  # against an ARM-pseudocode model and a SHA-256 compression loop; output
+  # The aarch64 crypto intrinsics (AES, SHA-1, SHA-256, SHA-512, PMULL,
+  # SHA3's eor3/bcax/rax1/xar) against an ARM-pseudocode model and a SHA-256 compression loop; output
   # equals stock rustc's with PLIRON_A64_CRYPTO off (`.word` stub calls) and
   # on (one `a64_*` CLIF op each), at -O and -O0. On, no stub is left.
   case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
@@ -340,9 +355,11 @@ t_a64crypto() {
   local k o
   for k in 0 1; do
     for o in "-O" "-Copt-level=0"; do
-      PLIRON_A64_CRYPTO=$k rustc $BE --edition 2021 $o tests/a64crypto/main.rs -o $out/a64crypto$k$exe || return 1
-      diff <($out/a64crypto-stock$exe) <($out/a64crypto$k$exe) || { echo "a64crypto: PLIRON_A64_CRYPTO=$k $o differs from stock" >&2; return 1; }
-      if $out/a64crypto$k$exe | grep -q "^mismatches [1-9]"; then echo "a64crypto: differs from the model" >&2; return 1; fi
+      PLIRON_A64_CRYPTO=$k rustc $BE --edition 2021 $o tests/a64crypto/main.rs -o $out/a64crypto$k$exe 2> $out/a64crypto.log || { cat $out/a64crypto.log >&2; return 1; }
+      # Off, the SHA3 ops are still `brk #1`: leave them out of that run.
+      local nosha3=; [[ $k == 0 ]] && nosha3=1
+      diff <(env ${nosha3:+A64CRYPTO_NO_SHA3=1} $out/a64crypto-stock$exe) <(env ${nosha3:+A64CRYPTO_NO_SHA3=1} $out/a64crypto$k$exe) || { echo "a64crypto: PLIRON_A64_CRYPTO=$k $o differs from stock" >&2; return 1; }
+      if env ${nosha3:+A64CRYPTO_NO_SHA3=1} $out/a64crypto$k$exe | grep -q "^mismatches [1-9]"; then echo "a64crypto: differs from the model" >&2; return 1; fi
       if [[ $k == 1 ]] && nm $out/a64crypto$k$exe | grep -q pliron_llvm_aarch64_crypto; then
         echo "a64crypto: PLIRON_A64_CRYPTO=1 $o left a stub call" >&2; return 1
       fi
@@ -2923,6 +2940,7 @@ want neonpair && t_neonpair
 want pmull && t_pmull
 want rshrn && t_rshrn
 want a64crypto && t_a64crypto
+want trapwarn && t_trapwarn
 want a64tbl && t_a64tbl
 want bcheck && t_bcheck
 want unswitch && t_unswitch
