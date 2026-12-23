@@ -62,6 +62,7 @@ enum Lin {
 }
 
 /// `idx = m * i + sum(b)` over true integers (`i` = counter value).
+#[derive(Clone)]
 struct Aff {
     m: Lin,
     b: SmallVec<[Term; 2]>,
@@ -135,6 +136,41 @@ struct Chk {
     /// own `idx < B` test bounds every in-body iteration, so the guard is
     /// `B - adj + k < len` rather than a trip-count `hi`.
     bsub: Option<i64>,
+    /// `PLIRON_BCHECK_NARROW`: a constant limit instead of `len`
+    /// (`idx <= lenk`), for a range requirement or an add-overflow test.
+    lenk: Option<u64>,
+    /// The width of the type whose range `lenk` bounds.
+    kbits: u32,
+    /// A range requirement of check group `group`'s index (it folds
+    /// nothing itself); the group's real check stands or falls with it.
+    synth: bool,
+    group: u32,
+    /// The `uextend` whose operand range a `synth` check bounds.
+    ext: Option<Value>,
+}
+
+/// `PLIRON_BCHECK_NARROW` (default off): `affine` reads through `ishl` by a
+/// constant, `ireduce` and `uextend`, and `x u> x + K` add-overflow tests
+/// are checks. Machine add, sub, multiply, shift and truncation are
+/// congruent to the true value mod `2^n`, so a check whose true index is
+/// proven inside `[0, len)` with `len < 2^n` sees the true value; a
+/// `uextend` is not congruent, and adds a requirement that its operand's
+/// true value stays in `[0, 2^n)`, checked by the same guard. image's
+/// `get_pixel(left + i as u32, y)`: `x < width` in `u32`, then
+/// `(y*w + x as usize) * 4` against the buffer's length.
+fn narrow_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_BCHECK_NARROW", "1"));
+    *ON
+}
+
+/// What `affine_r` collected beyond the affine form: the `uextend`
+/// operands whose true range the guard must bound, and whether any of the
+/// `PLIRON_BCHECK_NARROW` operations was read.
+#[derive(Default)]
+struct Narrow {
+    reqs: Vec<(Aff, u32, Value)>,
+    used: bool,
 }
 
 
@@ -323,6 +359,22 @@ fn shl_arg(func: &Function, delta: Value, log: i64) -> Option<Value> {
         } => {
             let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
             (iconst(func, b) == Some(log)).then_some(a)
+        }
+        // `n * 2^log` (`PLIRON_BCHECK_NARROW`): `Vec::as_ptr() + len`
+        // after the egraph keeps the multiply.
+        InstructionData::Binary {
+            opcode: Opcode::Imul,
+            args: [a, b],
+        } if narrow_on() => {
+            let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
+            let k = 1i64 << log;
+            if iconst(func, b) == Some(k) {
+                Some(a)
+            } else if iconst(func, a) == Some(k) {
+                Some(b)
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -615,8 +667,48 @@ fn scev_counted(
     None
 }
 
+/// `v`, or the one value every edge into its block passes for it when `v`
+/// is a block parameter (`unswitch`'s dispatch block hands the loop's entry
+/// values on as parameters, so the iterator's start pointer is no longer
+/// the base its end was computed from). A parameter fed only itself and one
+/// other value is that value. At most eight blocks back.
+fn uniform_src(func: &Function, cfg: &ControlFlowGraph, v: Value) -> Value {
+    let mut v = func.dfg.resolve_aliases(v);
+    for _ in 0..8 {
+        let cranelift_codegen::ir::ValueDef::Param(b, n) = func.dfg.value_def(v) else {
+            break;
+        };
+        let mut src: Option<Value> = None;
+        for pr in cfg.pred_iter(b) {
+            for bc in func.dfg.insts[pr.inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if bc.block(&func.dfg.value_lists) != b {
+                    continue;
+                }
+                let Some(BlockArg::Value(x)) = bc.args(&func.dfg.value_lists).nth(n) else {
+                    return v;
+                };
+                let x = func.dfg.resolve_aliases(x);
+                if x == v {
+                    continue;
+                }
+                if src.replace(x).is_some_and(|s| s != x) {
+                    return v;
+                }
+            }
+        }
+        match src {
+            Some(s) => v = s,
+            None => break,
+        }
+    }
+    v
+}
+
 fn ptr_counted(
     func: &Function,
+    cfg: &ControlFlowGraph,
     dt: &DominatorTree,
     h: Block,
     body: &FxHashSet<Block>,
@@ -650,6 +742,8 @@ fn ptr_counted(
     let p = params[i];
     let end = header_ne(func, body, h, p)?;
     let base = eargs.get(i).copied().flatten()?;
+    // `PLIRON_BCHECK_NARROW`: through uniform block parameters.
+    let base = if narrow_on() { uniform_src(func, cfg, base) } else { base };
     if !dominates_header(func, dt, body, h, base) || !dominates_header(func, dt, body, h, end) {
         return None;
     }
@@ -1121,6 +1215,20 @@ fn affine(
     depth: usize,
     v: Value,
 ) -> Option<Aff> {
+    affine_r(func, cfg, dt, info, body, depth, v, None)
+}
+
+/// `affine`, and with `nw` the `PLIRON_BCHECK_NARROW` operations.
+fn affine_r(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    info: &LoopInfo,
+    body: &FxHashSet<Block>,
+    depth: usize,
+    v: Value,
+    mut nw: Option<&mut Narrow>,
+) -> Option<Aff> {
     if depth == 0 {
         return None;
     }
@@ -1163,7 +1271,7 @@ fn affine(
         } => {
             let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
             for (x, y) in [(a, b), (b, a)] {
-                if let Some(mut af) = affine(func, cfg, dt, info, body, depth - 1, x)
+                if let Some(mut af) = affine_r(func, cfg, dt, info, body, depth - 1, x, nw.as_deref_mut())
                     && invariant_v(func, cfg, dt, info, body, y, &mut FxHashSet::default(), 8)
                 {
                     // Constants sign-extend into the wide domain; a `V` term
@@ -1184,7 +1292,7 @@ fn affine(
         } => {
             let (a, b) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
             // `affine - invariant`: subtract one b term.
-            if let Some(mut af) = affine(func, cfg, dt, info, body, depth - 1, a)
+            if let Some(mut af) = affine_r(func, cfg, dt, info, body, depth - 1, a, nw.as_deref_mut())
                 && invariant_v(func, cfg, dt, info, body, b, &mut FxHashSet::default(), 8)
             {
                 let (v, k) = match iconst(func, b) {
@@ -1198,7 +1306,7 @@ fn affine(
             // b term, then add the invariant. The index sequence decreases,
             // so the guard bounds the entry value instead of the last one.
             if invariant_v(func, cfg, dt, info, body, a, &mut FxHashSet::default(), 8)
-                && let Some(mut af) = affine(func, cfg, dt, info, body, depth - 1, b)
+                && let Some(mut af) = affine_r(func, cfg, dt, info, body, depth - 1, b, nw.as_deref_mut())
             {
                 af.m = match af.m {
                     Lin::K(k) => Lin::K(k.checked_neg()?),
@@ -1235,7 +1343,7 @@ fn affine(
                 }
                 // affine * const: scale m and every b term.
                 if let Some(k) = iconst(func, y)
-                    && let Some(mut af) = affine(func, cfg, dt, info, body, depth - 1, x)
+                    && let Some(mut af) = affine_r(func, cfg, dt, info, body, depth - 1, x, nw.as_deref_mut())
                 {
                     // A runtime m stays linear only when it scales a const.
                     if let Lin::K(c) = af.m {
@@ -1249,8 +1357,110 @@ fn affine(
             }
             None
         }
+        // `x << k`: `x * 2^k`, exact in true integers (overflow refuses).
+        InstructionData::Binary {
+            opcode: Opcode::Ishl,
+            args: [a, b],
+        } if nw.is_some() => {
+            let k = iconst(func, b)?;
+            shl_aff(func, cfg, dt, info, body, depth, a, k, nw)
+        }
+        // Truncation is congruent: the check's range proof covers it.
+        InstructionData::Unary {
+            opcode: Opcode::Ireduce,
+            arg,
+        } if nw.is_some() => {
+            let af = affine_r(func, cfg, dt, info, body, depth - 1, arg, nw.as_deref_mut())?;
+            nw.as_deref_mut()?.used = true;
+            Some(af)
+        }
+        // Zero extension is exact only on `[0, 2^n)`: a requirement.
+        InstructionData::Unary {
+            opcode: Opcode::Uextend,
+            arg,
+        } if nw.is_some() => {
+            let nb = func.dfg.value_type(func.dfg.resolve_aliases(arg)).bits();
+            let af = affine_r(func, cfg, dt, info, body, depth - 1, arg, nw.as_deref_mut())?;
+            let n = nw.as_deref_mut()?;
+            n.used = true;
+            n.reqs.push((af.clone(), nb, v));
+            Some(af)
+        }
         _ => None,
     }
+}
+
+/// `cu = uextend.W (iadd.N a, (ireduce.N q))`, `q` a `W`-typed parameter
+/// of a block (the clone's header) and `a` defined outside the original
+/// loop (or a constant): becomes `iadd.W (uextend.W a), q` in place. Only
+/// where the guard proved the narrow add's true value inside `[0, 2^N)`.
+fn widen_ext(func: &mut Function, h: Block, body: &FxHashSet<Block>, cu: Value) {
+    let Some(ui) = func.dfg.value_def(cu).inst() else { return };
+    let InstructionData::Unary { opcode: Opcode::Uextend, arg: x } = func.dfg.insts[ui] else { return };
+    let wty = func.dfg.value_type(cu);
+    let x = func.dfg.resolve_aliases(x);
+    let Some(xi) = func.dfg.value_def(x).inst() else { return };
+    let InstructionData::Binary { opcode: Opcode::Iadd, args: [p0, p1] } = func.dfg.insts[xi] else { return };
+    let _ = h;
+    let red = |func: &Function, v: Value| -> Option<Value> {
+        let v = func.dfg.resolve_aliases(v);
+        let i = func.dfg.value_def(v).inst()?;
+        let InstructionData::Unary { opcode: Opcode::Ireduce, arg } = func.dfg.insts[i] else { return None };
+        let q = func.dfg.resolve_aliases(arg);
+        (func.dfg.value_type(q) == wty && matches!(func.dfg.value_def(q), cranelift_codegen::ir::ValueDef::Param(..)))
+            .then_some(q)
+    };
+    let outside = |func: &Function, v: Value| -> bool {
+        let v = func.dfg.resolve_aliases(v);
+        iconst(func, v).is_some() || def_block(func, v).is_some_and(|b| !body.contains(&b) && !func.layout.is_cold(b))
+    };
+    let (a, q) = match (red(func, p0), red(func, p1)) {
+        (Some(q), _) if outside(func, p1) => (func.dfg.resolve_aliases(p1), q),
+        (_, Some(q)) if outside(func, p0) => (func.dfg.resolve_aliases(p0), q),
+        _ => return,
+    };
+    // A constant must read the same as the range proof read it.
+    let ka = iconst(func, a);
+    if let Some(k) = ka {
+        let nty = func.dfg.value_type(a);
+        let m = if nty.bits() >= 64 { -1i64 } else { (1i64 << nty.bits()) - 1 };
+        if k < 0 || k & m != k {
+            return;
+        }
+    }
+    let mut pos = FuncCursor::new(func).at_inst(ui);
+    let ua = match ka {
+        Some(k) => pos.ins().iconst(wty, k),
+        None => pos.ins().uextend(wty, a),
+    };
+    pos.func.replace(ui).iadd(ua, q);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shl_aff(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    info: &LoopInfo,
+    body: &FxHashSet<Block>,
+    depth: usize,
+    x: Value,
+    k: i64,
+    mut nw: Option<&mut Narrow>,
+) -> Option<Aff> {
+    let bits = func.dfg.value_type(func.dfg.resolve_aliases(x)).bits() as i64;
+    if !(0..bits.min(63)).contains(&k) {
+        return None;
+    }
+    let f = 1i64 << k;
+    let mut af = affine_r(func, cfg, dt, info, body, depth - 1, x, nw.as_deref_mut())?;
+    let Lin::K(c) = af.m else { return None };
+    af.m = Lin::K(c.checked_mul(f)?);
+    for t in af.b.iter_mut() {
+        t.k = t.k.checked_mul(f)?;
+    }
+    nw?.used = true;
+    Some(af)
 }
 
 /// Same-function remapper for cloning the loop body. Blocks inside the loop
@@ -2072,7 +2282,7 @@ fn run_loop(
             if let Some(lo) = found {
                 let iv = lo.iv;
                 (lo, Some(iv))
-            } else if let Some(lo) = ptr_counted(func, dt, h, &body, &params, &eargs, &bargs) {
+            } else if let Some(lo) = ptr_counted(func, cfg, dt, h, &body, &params, &eargs, &bargs) {
                 (lo, None)
             } else {
                 bail!("no counting iv")
@@ -2129,6 +2339,8 @@ fn run_loop(
     // counter, len invariant, and the unsafe edge is a cold (panic) block.
     let mut checks: Vec<Chk> = Vec::new();
     let mut total_checks = 0usize;
+    let narrow = narrow_on() && bsub_iv.is_none();
+    let mut groups = 0u32;
     'blk: for &b in &body {
         let Some(t) = func.layout.last_inst(b) else {
             continue;
@@ -2172,7 +2384,33 @@ fn run_loop(
                 IntCC::UnsignedGreaterThan => (false, true),
                 _ => continue,
             };
-            if !invariant_v(func, cfg, dt, &info, &body, bb, &mut FxHashSet::default(), 8) {
+            // `x u> x + K` (K > 0): the add wraps. Safe exactly when `x`
+            // stays at most `2^n - 1 - K`, a constant limit.
+            let mut lenk: Option<u64> = None;
+            let mut kbits = 0u32;
+            if narrow
+                && let Some(ai) = func.dfg.value_def(bb).inst()
+                && let InstructionData::Binary {
+                    opcode: Opcode::Iadd,
+                    args: [p0, p1],
+                } = func.dfg.insts[ai]
+                && let Some(k) = (func.dfg.resolve_aliases(p0) == a)
+                    .then(|| iconst(func, p1))
+                    .or_else(|| (func.dfg.resolve_aliases(p1) == a).then(|| iconst(func, p0)))
+                    .flatten()
+            {
+                let bits = func.dfg.value_type(a).bits();
+                let umax = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let k = k as u64 & umax;
+                if k != 0 {
+                    lenk = Some(umax - k);
+                    kbits = bits;
+                }
+            }
+            let le = if lenk.is_some() { true } else { le };
+            if lenk.is_none()
+                && !invariant_v(func, cfg, dt, &info, &body, bb, &mut FxHashSet::default(), 8)
+            {
                 if debug {
                     if pliron_cfg::tracing_on() {
                         tracing::debug!(target: "pliron::bcheck", "bcheck {name} block{}: blk{} len {bb:?} not invariant (icmp {x:?} {cc:?} {y:?})",
@@ -2185,6 +2423,7 @@ fn run_loop(
             }
             // Bound-subsumption: `a` is `iv` or `iv + k` (k >= 0) — the
             // header's bound test caps it without a trip count.
+            let mut nw = Narrow::default();
             let mut bsub = None;
             if let Some(p) = bsub_iv {
                 if a == p {
@@ -2223,6 +2462,16 @@ fn run_loop(
                         .collect(),
                     },
                     None => continue,
+                }
+            } else if narrow {
+                match affine_r(func, cfg, dt, &info, &body, MAX_AFFINE_DEPTH + 4, a, Some(&mut nw)) {
+                    Some(af) => af,
+                    None => {
+                        if debug && pliron_cfg::tracing_on() {
+                            tracing::debug!(target: "pliron::bcheck", "bcheck {name} block{}: blk{} idx {a:?} not affine", h.as_u32(), b.as_u32());
+                        }
+                        continue;
+                    }
                 }
             } else {
                 match affine(func, cfg, dt, &info, &body, MAX_AFFINE_DEPTH, a) {
@@ -2298,6 +2547,36 @@ fn run_loop(
                 }
                 continue 'blk;
             }
+            // A narrow-read index or limit is proven in the wide domain
+            // only: its compare type must be narrower than the guard's.
+            let wbits = if func.dfg.value_type(info.iv) == types::I32 { 64 } else { 128 };
+            if (nw.used || lenk.is_some())
+                && func.dfg.value_type(a).bits() >= wbits
+            {
+                continue;
+            }
+            if nw.reqs.iter().any(|&(_, nb, _)| nb >= wbits) {
+                continue;
+            }
+            groups += 1;
+            if debug && pliron_cfg::tracing_on() {
+                tracing::debug!(target: "pliron::bcheck", "bcheck {name} block{}: blk{} check {a:?} lenk={lenk:?} reqs={}", h.as_u32(), b.as_u32(), nw.reqs.len());
+            }
+            for (r, nb, ext) in nw.reqs.drain(..) {
+                checks.push(Chk {
+                    inst: t,
+                    safe_slot,
+                    aff: r,
+                    le: true,
+                    len: bb,
+                    bsub: None,
+                    lenk: Some(if nb >= 64 { u64::MAX } else { (1u64 << nb) - 1 }),
+                    kbits: nb,
+                    synth: true,
+                    group: groups,
+                    ext: Some(ext),
+                });
+            }
             checks.push(Chk {
                 inst: t,
                 safe_slot,
@@ -2305,6 +2584,11 @@ fn run_loop(
                 le,
                 len: bb,
                 bsub,
+                lenk,
+                kbits,
+                synth: false,
+                group: groups,
+                ext: None,
             });
             continue 'blk;
         }
@@ -2342,7 +2626,8 @@ fn run_loop(
     // not a correctness gate: PLIRON_BCHECK_PARTIAL overrides entirely.
     // (x64 wt note: widened the original all-stores-affine rule to this
     // store+load test — merge-flag for native's bcheck.rs.)
-    if checks.len() < total_checks && checks.len() < 2 && !crate::env_set("PLIRON_BCHECK_PARTIAL") {
+    let nreal = checks.iter().filter(|c| !c.synth).count();
+    if nreal < total_checks && nreal < 2 && !crate::env_set("PLIRON_BCHECK_PARTIAL") {
         let mut dyn_store = false;
         let mut dyn_load = false;
         for &b in &body {
@@ -2415,7 +2700,7 @@ fn run_loop(
     // accounting still treats it as residual).
     let vty = |func: &Function, v: Value| func.dfg.value_type(func.dfg.resolve_aliases(v));
     let narrowable = |func: &Function, c: &Chk| -> bool {
-        if ity == types::I128 {
+        if ity == types::I128 || c.lenk.is_some() {
             return false;
         }
         let l_ok = |l: &Lin| match l {
@@ -2463,9 +2748,18 @@ fn run_loop(
             Lin::V(v) | Lin::N(v) => fits(*v),
             Lin::P(i) => gtys[*i].is_int() && gtys[*i].bits() <= wty.bits(),
         };
-        fits(c.len) && l_fits(&c.aff.m) && c.aff.b.iter().all(|t| l_fits(&t.v))
+        (if c.lenk.is_some() { c.kbits < wty.bits() } else { fits(c.len) })
+            && l_fits(&c.aff.m)
+            && c.aff.b.iter().all(|t| l_fits(&t.v))
     };
-    checks.retain(|c| narrowable(func, c) || fits_wide(func, c));
+    // A group stands or falls whole: a real check whose range requirement
+    // cannot be emitted cannot fold.
+    let dropped: FxHashSet<u32> = checks
+        .iter()
+        .filter(|c| !(narrowable(func, c) || fits_wide(func, c)))
+        .map(|c| c.group)
+        .collect();
+    checks.retain(|c| !dropped.contains(&c.group));
     if checks.is_empty() {
         bail!("no emit-compatible checks");
     }
@@ -2629,7 +2923,11 @@ fn run_loop(
     };
     let mut ok: Option<Value> = None;
     for c in &checks {
-        let lenv = gval(&info, &gp, &body, &mut pos, c.len);
+        let lenv = if c.lenk.is_some() {
+            iconst_masked(&mut pos, ity, 0)
+        } else {
+            gval(&info, &gp, &body, &mut pos, c.len)
+        };
         let cc = if c.le {
             IntCC::UnsignedLessThanOrEqual
         } else {
@@ -2831,7 +3129,14 @@ fn run_loop(
             sum_b = pos.ins().iadd(sum_b, term);
         }
         hi = pos.ins().iadd(hi, sum_b);
-        let lenw = zext(&mut pos, lenv);
+        let lenw = match c.lenk {
+            Some(k) if k <= i64::MAX as u64 => iconst_masked(&mut pos, wty, k as i64),
+            Some(k) => {
+                let lo = pos.ins().iconst(types::I64, k as i64);
+                pos.ins().uextend(wty, lo)
+            }
+            None => zext(&mut pos, lenv),
+        };
         let (minv, maxv) = if dec { (hi, sum_b) } else { (sum_b, hi) };
         // The max over the trip range must be < len; the min must be >= 0
         // (a dip below 0 wraps to a huge machine value that would panic).
@@ -2870,10 +3175,22 @@ fn run_loop(
     // each check's brif folds to its safe slot in the clone.
     let fold: FxHashMap<Inst, usize> = checks
         .iter()
+        .filter(|c| !c.synth)
         .map(|c| (c.inst, c.safe_slot))
         .chain(revsub_folds.iter().copied())
         .collect();
-    let bmap = clone_region(func, h, &region, &fold);
+    let (bmap, cvm) = clone_region_vm(func, h, &region, &fold);
+    // The fast clone runs only where the guard proved each `uextend`'s
+    // operand in range: `uextend(a + ireduce(q))` there is `uextend(a) + q`
+    // (the add could not wrap), so the index stays affine in `q` for the
+    // later strength reduction instead of being rebuilt every trip.
+    for c in checks.iter().filter(|c| c.synth) {
+        if let Some(u) = c.ext
+            && let Some(&cu) = cvm.get(&u)
+        {
+            widen_ext(func, h, &body, cu);
+        }
+    }
     // Redirect every entry edge through the guard, keeping its args.
     retarget_entries(func, &entries, g);
     let gpargs: Vec<BlockArg> = gp.iter().map(|&v| BlockArg::from(v)).collect();

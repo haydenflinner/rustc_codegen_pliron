@@ -4357,7 +4357,7 @@ fn bypass_forwarders(
 
 /// `v` with truth-preserving casts stripped: `uextend` keeps zero-ness,
 /// and `ireduce` of a `uextend` back to the source width is the source.
-fn truth_root(func: &Function, v: Value) -> Value {
+pub(crate) fn truth_root(func: &Function, v: Value) -> Value {
     let mut v = func.dfg.resolve_aliases(v);
     for _ in 0..8 {
         let ValueDef::Result(i, 0) = func.dfg.value_def(v) else { break };
@@ -4501,6 +4501,304 @@ pub fn thread_join_tests_cd(func: &mut Function, cd: &mut Cd) -> usize {
         cd.stale();
     }
     n
+}
+
+/// A join of the two arms of `brif c` that re-tests `c` (`PLIRON_NFOLD_EARLY`,
+/// step `nfold0`): `D: brif c, T, F`, `T` and `F` each reached only from
+/// `D` and ending in `jump J(..)`, `J` reached only from them, pure, and
+/// ending in a `brif` on `c` (or a `jump` to a block that is nothing but
+/// one). Each arm takes its own copy of `J`, `select`s on `c` picking the
+/// arm's side, and jumps to the successor `c` decides there. A value of
+/// `J` read past it is read under one successor, each reached only from
+/// the test (else the join stays), and takes that arm's copy.
+/// `Enumerate<slice::Iter>::next`'s `Option` join: the header tests
+/// `p == end`, the arms join the cursor and counter, and the join tests
+/// `p == end` again for the `while let`; after the split the header ends
+/// in the exit test and the back edge passes `p + 4`, `i + 1`. Unlike
+/// the jumpthread rounds this takes nothing else (they cost png's
+/// filter loops their vectorization when run ahead of `loopvec`).
+pub fn split_rejoin_tests(func: &mut Function) -> usize {
+    const MAX_JOIN: usize = 16;
+    let mut n = 0;
+    for _ in 0..8 {
+        let mut cfg = ControlFlowGraph::new();
+        cfg.compute(func);
+        let mut dt = DominatorTree::new();
+        dt.compute(func, &cfg);
+        // (d_term, t, f, j, test_block, test_term)
+        let mut cands: Vec<(Block, Block, Block, Block, Inst)> = Vec::new();
+        let mut taken: FxHashSet<Block> = FxHashSet::default();
+        'j: for j in func.layout.blocks() {
+            if !dt.is_reachable(j) {
+                continue;
+            }
+            let preds: Vec<_> = cfg.pred_iter(j).collect();
+            if preds.len() != 2 {
+                continue;
+            }
+            let mut arms = [Block::reserved_value(); 2];
+            let mut d_term = None;
+            for e in &preds {
+                let a = e.block;
+                if a == j || func.dfg.insts[e.inst].opcode() != Opcode::Jump {
+                    continue 'j;
+                }
+                let mut ap = cfg.pred_iter(a);
+                let (Some(de), None) = (ap.next(), ap.next()) else { continue 'j };
+                let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[de.inst] else {
+                    continue 'j;
+                };
+                if d_term.replace(de.inst).is_some_and(|x| x != de.inst) {
+                    continue 'j;
+                }
+                let (bt, bf) = (blocks[0].block(&func.dfg.value_lists), blocks[1].block(&func.dfg.value_lists));
+                if bt == bf {
+                    continue 'j;
+                }
+                let _ = arg;
+                if a == bt {
+                    arms[0] = a;
+                } else if a == bf {
+                    arms[1] = a;
+                } else {
+                    continue 'j;
+                }
+            }
+            if arms.iter().any(|a| a.is_reserved_value()) {
+                continue;
+            }
+            let d_term = d_term.unwrap();
+            let InstructionData::Brif { arg: dc, .. } = func.dfg.insts[d_term] else { continue };
+            let c = truth_root(func, dc);
+            // The test: `J`'s own `brif`, or a `jump` to a bare `brif` block.
+            let Some(jt) = func.layout.last_inst(j) else { continue };
+            let (tb, tt) = match func.dfg.insts[jt] {
+                InstructionData::Brif { .. } => (j, jt),
+                InstructionData::Jump { destination, .. } => {
+                    let b = destination.block(&func.dfg.value_lists);
+                    if b == j
+                        || !func.dfg.block_params(b).is_empty()
+                        || cfg.pred_iter(b).count() != 1
+                        || func.layout.first_inst(b) != func.layout.last_inst(b)
+                    {
+                        continue;
+                    }
+                    let Some(t) = func.layout.last_inst(b) else { continue };
+                    if !matches!(func.dfg.insts[t], InstructionData::Brif { .. }) {
+                        continue;
+                    }
+                    (b, t)
+                }
+                _ => continue,
+            };
+            let InstructionData::Brif { arg: tc, blocks: tbl, .. } = func.dfg.insts[tt] else { continue };
+            if truth_root(func, tc) != c {
+                continue;
+            }
+            let succ = [tbl[0].block(&func.dfg.value_lists), tbl[1].block(&func.dfg.value_lists)];
+            let d_blk = func.layout.inst_block(d_term).unwrap();
+            let mut blocks = vec![d_blk, arms[0], arms[1], j, tb, succ[0], succ[1]];
+            blocks.dedup();
+            if succ[0] == succ[1]
+                || succ.iter().any(|&s| s == j || s == tb || arms.contains(&s) || s == d_blk)
+                || succ.iter().any(|&s| cfg.pred_iter(s).count() != 1)
+            {
+                continue;
+            }
+            let mut k = 0;
+            for i in func.layout.block_insts(j) {
+                if i == jt {
+                    continue;
+                }
+                if !pure_op(func, i) {
+                    continue 'j;
+                }
+                k += 1;
+            }
+            if k > MAX_JOIN || blocks.iter().any(|b| taken.contains(b)) {
+                continue;
+            }
+            taken.extend(blocks.iter().copied());
+            cands.push((arms[0], arms[1], j, tb, tt));
+        }
+        if cands.is_empty() {
+            break;
+        }
+        // Every value `J` defines, with its uses outside `J` and the test.
+        let mut defs: FxHashMap<Value, usize> = FxHashMap::default();
+        for (ci, &(_, _, j, _, jt)) in cands.iter().enumerate() {
+            for &p in func.dfg.block_params(j) {
+                defs.insert(p, ci);
+            }
+            for i in func.layout.block_insts(j) {
+                if i != jt {
+                    for &r in func.dfg.inst_results(i) {
+                        defs.insert(r, ci);
+                    }
+                }
+            }
+        }
+        // (inst, arg index, value, candidate, side)
+        let mut fixes: Vec<(Inst, Value, Value, usize, usize)> = Vec::new();
+        let mut bad: FxHashSet<usize> = FxHashSet::default();
+        for b in func.layout.blocks() {
+            for i in func.layout.block_insts(b) {
+                for raw in func.dfg.inst_values(i).collect::<Vec<_>>() {
+                    let a = func.dfg.resolve_aliases(raw);
+                    let Some(&ci) = defs.get(&a) else { continue };
+                    let (_, _, j, tb, tt) = cands[ci];
+                    if b == j || (b == tb && i == tt) {
+                        continue;
+                    }
+                    let succ = {
+                        let InstructionData::Brif { blocks, .. } = func.dfg.insts[tt] else { unreachable!() };
+                        [blocks[0].block(&func.dfg.value_lists), blocks[1].block(&func.dfg.value_lists)]
+                    };
+                    match succ.iter().position(|&s| dt.block_dominates(s, b)) {
+                        Some(side) => fixes.push((i, raw, a, ci, side)),
+                        None => {
+                            bad.insert(ci);
+                        }
+                    }
+                }
+            }
+        }
+        let mut done = 0;
+        let mut maps: FxHashMap<usize, [FxHashMap<Value, Value>; 2]> = FxHashMap::default();
+        for (ci, &(t, f, j, tb, tt)) in cands.iter().enumerate() {
+            if bad.contains(&ci) {
+                continue;
+            }
+            let _ = tb;
+            let jt = func.layout.last_inst(j).unwrap();
+            let body: Vec<Inst> = func.layout.block_insts(j).filter(|&i| i != jt).collect();
+            let jparams = func.dfg.block_params(j).to_vec();
+            let InstructionData::Brif { blocks: tbl, .. } = func.dfg.insts[tt] else { unreachable!() };
+            let side_calls = [tbl[0], tbl[1]];
+            let args_ok = [t, f].iter().all(|&arm| {
+                let aterm = func.layout.last_inst(arm).unwrap();
+                let InstructionData::Jump { destination, .. } = func.dfg.insts[aterm] else { return false };
+                let n = destination.args(&func.dfg.value_lists).count();
+                n == jparams.len()
+                    && destination.args(&func.dfg.value_lists).all(|a| matches!(a, BlockArg::Value(_)))
+            });
+            if !args_ok {
+                continue;
+            }
+            let mut side_maps: [FxHashMap<Value, Value>; 2] = [FxHashMap::default(), FxHashMap::default()];
+            for (side, arm) in [(0usize, t), (1usize, f)] {
+                let aterm = func.layout.last_inst(arm).unwrap();
+                let InstructionData::Jump { destination, .. } = func.dfg.insts[aterm] else { unreachable!() };
+                let args: Vec<BlockArg> = destination.args(&func.dfg.value_lists).collect();
+                let vm = &mut side_maps[side];
+                let mut ok = args.len() == jparams.len();
+                for (&p, a) in jparams.iter().zip(args.iter()) {
+                    match a {
+                        BlockArg::Value(v) => {
+                            vm.insert(p, func.dfg.resolve_aliases(*v));
+                        }
+                        _ => ok = false,
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                for &i in &body {
+                    let mv = |vm: &FxHashMap<Value, Value>, func: &Function, v: Value| {
+                        let v = func.dfg.resolve_aliases(v);
+                        *vm.get(&v).unwrap_or(&v)
+                    };
+                    if let InstructionData::Ternary { opcode: Opcode::Select, args: [sc, sa, sb] } = func.dfg.insts[i]
+                        && truth_root(func, sc) == c_of(func, tt)
+                    {
+                        let r = func.dfg.first_result(i);
+                        let pick = mv(vm, func, if side == 0 { sa } else { sb });
+                        vm.insert(r, pick);
+                        continue;
+                    }
+                    let ni = func.dfg.clone_inst(i);
+                    let nargs: Vec<Value> = func.dfg.inst_args(ni).iter().map(|&v| mv(vm, func, v)).collect();
+                    func.dfg.inst_args_mut(ni).copy_from_slice(&nargs);
+                    func.layout.insert_inst(ni, aterm);
+                    for (&r, &nr) in func.dfg.inst_results(i).to_vec().iter().zip(func.dfg.inst_results(ni).to_vec().iter()) {
+                        vm.insert(r, nr);
+                    }
+                }
+                let bc = side_calls[side];
+                let sb = bc.block(&func.dfg.value_lists);
+                let sargs: Vec<BlockArg> = bc
+                    .args(&func.dfg.value_lists)
+                    .map(|a| match a {
+                        BlockArg::Value(v) => {
+                            let v = func.dfg.resolve_aliases(v);
+                            BlockArg::Value(*vm.get(&v).unwrap_or(&v))
+                        }
+                        o => o,
+                    })
+                    .collect();
+                func.replace(aterm).jump(sb, &sargs);
+            }
+            maps.insert(ci, side_maps);
+            done += 1;
+        }
+        for (i, raw, a, ci, side) in fixes {
+            let Some(m) = maps.get(&ci) else { continue };
+            let nv = *m[side].get(&a).unwrap_or(&a);
+            func.dfg.map_inst_values(i, |v| if v == raw { nv } else { v });
+        }
+        if done == 0 {
+            break;
+        }
+        n += done;
+        remove_unreachable_blocks(func);
+    }
+    n
+}
+
+/// `select c, a, (select c, b, d)` is `select c, a, d`, and
+/// `select c, (select c, a, b), d` is `select c, a, d` (`c` compared by
+/// truth root). An if-converted `Option` join selects on the iterator's
+/// end test twice (`select(p == end, 0, select(p == end, 0, p))`), and
+/// the niche fold needs the inner arm to be the plain cursor. One pass in
+/// layout order: an operand rewritten earlier is already its final form.
+pub fn fold_same_cond_selects(func: &mut Function) -> usize {
+    let mut n = 0;
+    let mut cur = FuncCursor::new(func);
+    while let Some(_b) = cur.next_block() {
+        while let Some(i) = cur.next_inst() {
+            let InstructionData::Ternary { opcode: Opcode::Select, args: [c, a, d] } = cur.func.dfg.insts[i] else {
+                continue;
+            };
+            let rc = truth_root(cur.func, c);
+            let inner = |func: &Function, v: Value, pick_true: bool| -> Option<Value> {
+                let v = func.dfg.resolve_aliases(v);
+                let j = func.dfg.value_def(v).inst()?;
+                let InstructionData::Ternary { opcode: Opcode::Select, args: [c2, x, y] } = func.dfg.insts[j] else {
+                    return None;
+                };
+                (truth_root(func, c2) == rc).then_some(if pick_true { x } else { y })
+            };
+            let na = inner(cur.func, a, true);
+            let nd = inner(cur.func, d, false);
+            if na.is_none() && nd.is_none() {
+                continue;
+            }
+            let args = cur.func.dfg.inst_args_mut(i);
+            if let Some(x) = na {
+                args[1] = x;
+            }
+            if let Some(y) = nd {
+                args[2] = y;
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
+fn c_of(func: &Function, tt: Inst) -> Value {
+    let InstructionData::Brif { arg, .. } = func.dfg.insts[tt] else { unreachable!() };
+    truth_root(func, arg)
 }
 
 /// The icmp a branch condition tests, through `band 1` and extends of its 0/1 result.

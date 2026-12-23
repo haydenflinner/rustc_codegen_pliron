@@ -573,6 +573,29 @@ t_ehcatch() {
   done
 }
 
+t_tapsample() {
+  # PLIRON_NFOLD_EARLY + PLIRON_BCHECK_NARROW: image's horizontal_sample
+  # tap loop (`get_pixel(left + i as u32, y)` under `enumerate()`) is
+  # versioned, its checks proven through `ireduce`, a 32-bit add and
+  # `uextend`. Taps past the row, past a one-pixel-short buffer and with
+  # `left` near u32::MAX must take the checked copy: output (sums and
+  # which calls panic) equals stock rustc's. On aarch64 `row` has both
+  # copies with the knobs (8 `fmul`).
+  rustc --edition 2021 -O tests/tapsample/main.rs -o $out/tapsample-stock$exe || return 1
+  local o e
+  for e in "X=1" "PLIRON_NFOLD_EARLY=1 PLIRON_BCHECK_NARROW=1" "PLIRON_NFOLD_EARLY=1 PLIRON_BCHECK_NARROW=1 PLIRON_BCHECK_MAX_BODY=80"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e rustc $BE --edition 2021 $o tests/tapsample/main.rs -o $out/tapsample$exe || return 1
+      diff <($out/tapsample-stock$exe) <($out/tapsample$exe) || { echo "tapsample: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_NFOLD_EARLY=1 PLIRON_BCHECK_NARROW=1 \
+    rustc $BE --edition 2021 -O --emit=obj tests/tapsample/main.rs -o $out/tapsample.o || return 1
+  objdump -d --no-show-raw-insn $out/tapsample.o | awk '$2 ~ /4main3row>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f' > $out/tapsample.s
+  [ "$(grep -c fmul $out/tapsample.s)" -ge 8 ] || { echo "tapsample: row was not versioned" >&2; return 1; }
+}
+
 t_unrollexit() {
   # PLIRON_UNROLL_EXITS=<n> (default 8 since 2026-12-23, with
   # PLIRON_UNROLL_SYM_NATIVE): a constant-trip loop with data
@@ -3232,6 +3255,7 @@ want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr
 want unrollexit && t_unrollexit
+want tapsample && t_tapsample
 want slprec && t_slprec
 want ehcatch && t_ehcatch
 want bcheck && t_bcheck

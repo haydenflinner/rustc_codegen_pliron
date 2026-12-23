@@ -4420,6 +4420,48 @@ fn s_niche(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+// `PLIRON_NFOLD_EARLY` (step `nfold0`, ahead of `selknown`): the niche
+// fold (after `select c, a, (select c, b, d)` became `select c, a, d`),
+// and when it fired the split of joins that re-test the condition they
+// join on (`jumpthread::split_rejoin_tests`), a dead-instruction sweep and
+// jump-chain fusing. `Enumerate<slice::Iter>::next` returns an
+// `Option<(usize, &T)>` that the first jumpthread if-converts: the loop
+// tests `select(p == end, 0, p) == 0` in a block of its own and passes the
+// cursor and counter through `select`s, so `bcheck` sees no counted loop.
+// With the test read as `p == end` the split threads the join away and
+// the header ends in the exit test, its back edge passing `p + 4` and
+// `i + 1` (image's `horizontal_sample` tap loop).
+fn s_nfold0(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if an.shape_bits(&p.clctx.func) & shape::TESTC == 0 {
+        return 0;
+    }
+    let s = jumpthread::fold_same_cond_selects(&mut p.clctx.func);
+    if s > 0 {
+        an.invalidate(&p.clctx.func);
+    }
+    let k = {
+        let nn = jumpthread::NonNull::new(
+            &p.clctx.func,
+            an.cfg_dt(&p.clctx.func).0,
+            p.nonnull,
+            p.derived,
+        );
+        niche::run(&mut p.clctx.func, &nn)
+    };
+    if k == 0 {
+        return s;
+    }
+    an.invalidate(&p.clctx.func);
+    // Not a full jumpthread round: it if-converts png's filter loops before
+    // `loopvec` sees them (image +75M instructions).
+    let mut n = k + jumpthread::split_rejoin_tests(&mut p.clctx.func);
+    an.invalidate(&p.clctx.func);
+    n += jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+    n += clifpeep::fusechains(&mut p.clctx.func);
+    p.dump("nfold0");
+    n
+}
+
 // `PLIRON_NFOLD2`: the plain null tests webmerge exposes (regex's
 // `InstPtrs` varint loop tests its byte cursor against null per byte).
 fn s_nfold2(p: &mut Pipe, an: &mut Analysis) -> usize {
@@ -6440,6 +6482,8 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // leaves a plain multi-exit loop for loopvec's early exits.
         step("jtvec", "threaded", Gate::All(&[JT, Gate::OptIn("PLIRON_JTVEC")]), s_jtround)
             .needs(shape::LOOPS | shape::BPARAM),
+        // The niche fold ahead of `selknown`/`bcheck` (opt-in): see `s_nfold0`.
+        step("nfold0", "niche", Gate::OptIn("PLIRON_NFOLD_EARLY"), s_nfold0).needs(shape::CONDBR),
         step("selknown", "edgeknown", Gate::Env("PLIRON_SELKNOWN"), s_selknown).needs(shape::CONDBR),
         step("memcmpk", "memcmpk", Gate::Env("PLIRON_MEMCMPK"), s_memcmpk).needs(shape::CALL),
         cstep("loopversion", "loopversion", Gate::OptIn("PLIRON_LOOPVERSION"), s_loopversion)

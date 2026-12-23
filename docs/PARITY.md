@@ -938,6 +938,17 @@ crate moves (exact); held-out html -0.046%, blind-sig -0.03%
 the `HEADER_VALUE_MAP`/`TOKEN_MAP` byte walks, `Bytes` cursor
 bookkeeping, and the exit sequences out of the unrolled `clz`.
 
+2026-12-23, night (`docs/history/2026-12-23-image-taploop.md`): image's
+`horizontal_sample` tap loop is versioned under the opt-in
+`PLIRON_NFOLD_EARLY` + `PLIRON_BCHECK_NARROW` (the `enumerate` loop made
+counted, checks proven through `ireduce`/`uextend`): image exact 1.5218x
+-> 1.5106x, not flipped (blind-sig +0.19%: a short outer loop versioned).
+LLVM's loop is vectorized over taps (`ld4`), which is the real gap.
+fdeflate's `read_compressed` row is an inlining offset (about 1M net).
+tokio's guard drops: `ref_consts` cannot see the `None` a `take` stores
+through a pointer, so "the site knows the variant" needs a field-level
+walk.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

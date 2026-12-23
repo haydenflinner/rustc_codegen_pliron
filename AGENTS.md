@@ -838,6 +838,23 @@ time, memory, code size, stack frames) in ~20 min and writes
   rest within 450 instructions. Tests `pliron-clif-opt/tests/
   unroll_exitmerge.rs`, `tstmask.rs`, `vnot.rs`, stanza `unrollexit`
   (`scan16`); `docs/history/2026-12-23-httparse-exitmerge.md`.
+- `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
+  measured mixed; image's `horizontal_sample` tap loop). `NFOLD_EARLY`
+  (step `nfold0` ahead of `selknown`): `select c, a, (select c, b, d)` is
+  `select c, a, d`, the niche fold reads an if-converted
+  `Enumerate<slice::Iter>` test as `p == end`, and a join that re-tests
+  its branch's condition is copied into both arms
+  (`jumpthread::split_rejoin_tests`; a full jumpthread round there cost
+  png's filter vectorization), so the loop is counted. `NARROW`: `bcheck`'s
+  `affine` reads through `ishl` by a constant, `ireduce` and `uextend`
+  (each `uextend` a synthetic `<= 2^n - 1` check in the same group), an
+  `a u> a + K` overflow test is a check against `umax - K`, and the fast
+  copy reads `uextend(a + ireduce(i))` as `uextend(a) + i`. image exact
+  1.5218x -> 1.5106x, but held-out blind-sig +0.19% (`mac::long`'s short
+  outer `enumerate` loop versioned), regex -0.055%, html -0.08%; with
+  `PLIRON_BCHECK_TIGHT_REGION=1 PLIRON_BCHECK_MAX_BODY=80` image 1.4850x.
+  Tests `pliron-clif-opt/tests/nfold0.rs`, `bcheck_narrow.rs`, stanza
+  `tapsample`; `docs/history/2026-12-23-image-taploop.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and
