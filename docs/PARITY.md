@@ -821,6 +821,30 @@ image's png filters (default on since 2026-12-22,
 (`filter_internal` 100.2M -> 68.7M, LLVM 4.7M). Avg/Paeth and the
 adaptive score widen through `u16`/`u64`, which loopvec does not take yet.
 
+2026-12-23 (`docs/history/2026-12-23-image-httparse.md`; all default on):
+that last sentence was wrong. png 0.18's Avg and Paeth are pure `u8`, and
+`sum_buffer`'s widening sum was already a loopvec reduction; what refused
+was a mask compare, a triangle at a forwarder join, `iabs` and a
+`(p + 32) - p` trip. `PLIRON_VEC_MASKCMP`, `PLIRON_IFCONV_TRI`,
+`PLIRON_VEC_IABS`, `PLIRON_VEC_TRIPLIN`: image exact **2.298x -> 1.961x**
+(`png::filter::filter` +24.6M -> +0.9M against LLVM); macOS run.py
+2.418x -> **1.965x** instructions, 2.433x -> **1.632x** cycles. What is
+left: `horizontal_sample` (resize; LLVM inlines it, ~+105M net),
+`cast_pixels_by_layout` (+61M, the mixed-width genus), fdeflate (+20M),
+serial Paeth unfilter (+19M, LLVM SLPs over channels), `roundf` as a libm
+call (+6M). `PLIRON_UNROLL_EXITS=8` + `PLIRON_UNROLL_SYM_NATIVE`
+fully unroll httparse's `offsetnz` byte scan: exact **1.495x -> 1.409x**,
+macOS 1.479x -> **1.394x** instructions, 1.142x -> **1.105x** cycles.
+The other eight crates do not move. sha2's 1.51x instructions (1.02x
+cycles) is real work in the software SHA-512 compress both sides run
+(sha256 uses the crypto ops): per 128-byte block 3,100 instructions
+against 2,417, of which +319 stack loads/stores (241+167 against 52+37),
++80 `ch` (`(e & f) ^ (!e & g)` comes out of the egraph as
+`(e & f) ^ (e & g) ^ g`: no `bic`) and +187 adds where the crate's build
+computes the message schedule in batches ahead of the rounds; a
+standalone copy keeps the schedule interleaved and still spills 264
+against 29 (register pressure in an 80-round straight line).
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

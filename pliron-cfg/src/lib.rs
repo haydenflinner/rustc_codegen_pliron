@@ -68,6 +68,25 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_SELKNOWN_IMPL",
     "PLIRON_VEC_SHORTUNROLL",
     "PLIRON_VEC_XARGS",
+    // 2026-12-23 (`docs/history/2026-12-23-image-httparse.md`): png 0.18's
+    // Paeth and `sum_buffer` (pure `u8` work). `VEC_MASKCMP`: `icmp eq|ne`
+    // of two masks is a mask in loopvec; `IFCONV_TRI`: ifconv merges a
+    // triangle at a pure-forwarder join, under the `flat_loop` gate;
+    // `VEC_IABS`: `iabs` is a loopvec lane op; `VEC_TRIPLIN`: the
+    // constant-trip rules read `(p + 32) - p`. image exact 2.298x ->
+    // 1.961x (macOS run.py 2.418x -> 1.965x, cycles 2.433x -> 1.632x);
+    // held-out exact regex -0.071%, html +0.020%, the rest within noise;
+    // the other nine popular crates unchanged. Stanza `pngfilt`. Off
+    // switches: `=0` each.
+    "PLIRON_VEC_MASKCMP",
+    "PLIRON_IFCONV_TRI",
+    "PLIRON_VEC_IABS",
+    "PLIRON_VEC_TRIPLIN",
+    // 2026-12-23 (same note): `PLIRON_UNROLL_SYM`'s symbolic cursors on
+    // native too, which slice-iterator trips need; with
+    // `PLIRON_UNROLL_EXITS` (`DEFAULT_VALUES`) httparse's `offsetnz` is
+    // fully unrolled. Off switch: `PLIRON_UNROLL_SYM_NATIVE=0`.
+    "PLIRON_UNROLL_SYM_NATIVE",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`
@@ -2250,6 +2269,15 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // rust-compression +0.567% exact instructions, hence wasm only.
     // `PLIRON_PUNROLL_FNMAX_WASM=0` off.
     ("PLIRON_PUNROLL_FNMAX_WASM", "800"),
+    // 2026-12-23 (`docs/history/2026-12-23-image-httparse.md`): `unroll`
+    // fully unrolls a constant-trip loop with data exits, keeping up to 8
+    // of them (`keep_exit`, `close_exits`), as LLVM does. httparse's
+    // `offsetnz` (`clz` over `to_ne_bytes().iter().enumerate()`) becomes
+    // register byte tests: exact 1.495x -> 1.409x (macOS run.py 1.479x ->
+    // 1.394x, cycles 1.142x -> 1.105x); held-out exact within 700
+    // instructions each; corpora replay as before. Stanza `unrollexit`.
+    // `PLIRON_UNROLL_EXITS=0` off.
+    ("PLIRON_UNROLL_EXITS", "8"),
     // 2026-12-20: cap successful unroll/jam/peel transforms per function at 2
     // (down from 8). Evaluated across all suites (docs/history/2026-12-20-jt-
     // punroll-dwl-deadparams.md): ctime-v3 -4,686 B (SIZ 1.1879 -> 1.1829, 0

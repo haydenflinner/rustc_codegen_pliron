@@ -403,15 +403,17 @@ t_pngfilt() {
   # since 2026-12-22. Output equals stock
   # rustc's and the model's under each knob set, and on aarch64 `up` and
   # `sub` are vector code with all three (scalar without them). png 0.18's
-  # real `avg`, `paeth` and `sum_buffer` too: PLIRON_VEC_MASKCMP=1 takes
-  # Paeth's `(a < c) == (c < b)` mask compare, PLIRON_IFCONV_TRI=1 +
-  # PLIRON_VEC_IABS=1 + PLIRON_VEC_TRIPLIN=1 `sum_buffer`'s
-  # `unsigned_abs` widening sum; on aarch64 both are vector code with them.
+  # real `avg`, `paeth` and `sum_buffer` too: PLIRON_VEC_MASKCMP takes
+  # Paeth's `(a < c) == (c < b)` mask compare, PLIRON_IFCONV_TRI +
+  # PLIRON_VEC_IABS + PLIRON_VEC_TRIPLIN `sum_buffer`'s `unsigned_abs`
+  # widening sum (default on since 2026-12-23; the knob sets below turn
+  # them off); on aarch64 both are vector code with them.
   rustc --edition 2021 -O tests/pngfilt/main.rs -o $out/pngfilt-stock$exe || return 1
   local o e k
   for e in "PLIRON_SELKNOWN_IMPL=1" "PLIRON_SELKNOWN_IMPL=1 PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1" \
-           "PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1" "PLIRON_VEC_MASKCMP=1" \
-           "PLIRON_IFCONV_TRI=1" "PLIRON_IFCONV_TRI=1 PLIRON_VEC_IABS=1 PLIRON_VEC_TRIPLIN=1"; do
+           "PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1" "PLIRON_VEC_MASKCMP=0" \
+           "PLIRON_IFCONV_TRI=0" "PLIRON_VEC_IABS=0 PLIRON_VEC_TRIPLIN=0" \
+           "PLIRON_VEC_MASKCMP=0 PLIRON_IFCONV_TRI=0 PLIRON_VEC_IABS=0 PLIRON_VEC_TRIPLIN=0"; do
     for o in "-O" "-Copt-level=0"; do
       env $e rustc $BE --edition 2021 $o tests/pngfilt/main.rs -o $out/pngfilt$exe || return 1
       diff <($out/pngfilt-stock$exe) <($out/pngfilt$exe) || { echo "pngfilt: [$e] $o differs from stock" >&2; return 1; }
@@ -435,17 +437,18 @@ t_pngfilt() {
 }
 
 t_unrollexit() {
-  # PLIRON_UNROLL_EXITS=<n> (opt-in): a constant-trip loop with data
+  # PLIRON_UNROLL_EXITS=<n> (default 8 since 2026-12-23, with
+  # PLIRON_UNROLL_SYM_NATIVE): a constant-trip loop with data
   # exits unrolls fully, keeping each exit; loop values read past it go
   # through the exit edges (loop-closed form) or, read only on the
   # exhausted path, take the last trip's value. httparse's `offsetnz`
   # byte scan of a u64, an index plus running sum, two exits, `position`
   # into a join, an inner fixed loop under a runtime one and a carried
   # last byte: output equals stock rustc's and the models'; on aarch64
-  # `clz8` is register byte tests with the knob (no stack copy, no loop).
+  # `clz8` is register byte tests with the knobs (no stack copy, no loop).
   rustc --edition 2021 -O tests/unrollexit/main.rs -o $out/unrollexit-stock$exe || return 1
   local o e
-  for e in "PLIRON_UNROLL_EXITS=8" "PLIRON_UNROLL_EXITS=8 PLIRON_UNROLL_SYM_NATIVE=1"; do
+  for e in "X=1" "PLIRON_UNROLL_EXITS=0" "PLIRON_UNROLL_SYM_NATIVE=0" "PLIRON_UNROLL_EXITS=2"; do
     for o in "-O" "-Copt-level=0"; do
       env $e rustc $BE --edition 2021 $o tests/unrollexit/main.rs -o $out/unrollexit$exe || return 1
       diff <($out/unrollexit-stock$exe) <($out/unrollexit$exe) || { echo "unrollexit: [$e] $o differs from stock" >&2; return 1; }
