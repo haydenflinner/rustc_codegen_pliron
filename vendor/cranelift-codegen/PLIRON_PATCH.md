@@ -5501,7 +5501,7 @@ core's `partition_lomuto_branchless_cyclic` (the `sort_unstable`
 partition) gets `cinc` instead of `cset; add`: arrow exact 1.348x ->
 1.321x, rayon 1.196x -> 1.139x, csv 1.102x -> 1.096x; held-out and the
 other popular crates unchanged. Stanza `cinc` (1 `cinc` in its object
-before, 20 after).
+before, 20 after). Default on since 2026-12-23 (`PLIRON_CINC=0` off).
 
 `PLIRON_BUMPHOIST_CURSOR=1` (2026-12-23, opt-in, measured mixed;
 `context.rs`, `bump_cursor_steps`): `bump_hoist`'s phase 2 picks as the

@@ -2480,7 +2480,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_CARRYCINC").as_deref() != Ok("0"))
     }
 
-    /// PLIRON (`PLIRON_CINC`, opt-in): `x + (a cc b ? 1 : 0)` —
+    /// PLIRON (`PLIRON_CINC`, default on since 2026-12-23, `=0` off): `x + (a cc b ? 1 : 0)` —
     /// `cmp a, b; csinc x, x, !cc` (LLVM's `cinc`) instead of
     /// `cmp; cset; add`. Declines to the plain `add` when off, when
     /// the `icmp` has other uses (its `cset` still materializes
@@ -2504,7 +2504,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         // edge and read past the loop), so the rule never fired inside a
         // loop. The extension `e` is tested too: a bool widened once and
         // read by two adds materializes anyway.
-        if *ON.get_or_init(|| std::env::var("PLIRON_CINC").as_deref() == Ok("1"))
+        if *ON.get_or_init(|| std::env::var("PLIRON_CINC").as_deref() != Ok("0"))
             && self.lower_ctx.value_direct_use_count(y) <= 1
             && self.lower_ctx.value_direct_use_count(e) <= 1
             && let CondResult::Cond {

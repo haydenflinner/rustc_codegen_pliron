@@ -712,6 +712,31 @@ time, memory, code size, stack frames) in ~20 min and writes
   edge passes 8, and `ivrefold` folds it). zstd exact 1.2651x -> 1.1598x;
   held-out and the other nine popular crates unchanged.
   `docs/history/2026-12-23-image-resize.md`.
+- `PLIRON_CINC` (vendored aarch64 lowering, default on since 2026-12-23,
+  `=0` off) — `x + uextend(icmp a, b)` is `cmp; cinc` (LLVM's form of a
+  branchless counter: core's `partition_lomuto_branchless_cyclic`, which
+  every `sort_unstable` reaches). The rule tests the compare's *direct*
+  uses (`value_direct_use_count`): `value_has_multiple_uses` is
+  transitive, so a compare whose `add` fed a loop parameter never matched
+  (1 `cinc` in the stanza's object, 20 after); the `uextend` between them
+  needs one direct use too. Popular crates exact:
+  rayon 1.196x -> 1.139x, arrow 1.348x -> 1.321x, csv 1.102x -> 1.096x,
+  the other seven unchanged; held-out within noise. Stanza `cinc`.
+  `PLIRON_BUMPHOIST_CURSOR=1` (opt-in, vendored, measured mixed):
+  `bump_hoist`'s phase 2 keeps only an `iadd/isub p, k` whose step an edge
+  into the header passes (a plain `p - 16` address became the kept value
+  and every later `p` was `(p - 16) + 16`): the sort repro's partition
+  loop 23 -> 21 instructions, but httparse 1.409x -> 1.428x.
+  `PLIRON_NEGNOT=1` (opt-in, vendored egraph): `-(x + 1)` is `~x`
+  (`ptr.sub(i + 1)`): rayon 1.139x -> 1.113x, the other crates and the
+  held-out programs unchanged. `PLIRON_EXITPOST=1` (opt-in, vendored
+  compile path, last post-egraph pass): a header parameter read in an exit
+  block that its incremented value `a = p + c` dominates is read as
+  `a - c`, so the back edge needs no copy and no split-edge jump (rayon's
+  `partition_in_blocks` swap loop 18 -> 14 instructions with both): rayon
+  1.139x -> 1.118x, both 1.092x; httparse +0.66%, all of it `b`s over a
+  loop-head pad. `PLIRON_EXITPOST_DEBUG` names rewritten functions. Test
+  `aarch64_exitpost`; `docs/history/2026-12-23-arrow-tokio-sort.md`.
 - `PLIRON_UNROLL_EXITS=<n>` (default `8` since 2026-12-23, `=0` off),
   `PLIRON_UNROLL_SYM_NATIVE` (default on since 2026-12-23, `=0` off) —
   `unroll` fully unrolls a constant-trip loop with data

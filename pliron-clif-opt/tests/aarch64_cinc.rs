@@ -1,4 +1,4 @@
-//! aarch64 `x + (a cc b ? 1 : 0)` fusion (`PLIRON_CINC`, opt-in):
+//! aarch64 `x + (a cc b ? 1 : 0)` fusion (`PLIRON_CINC`, default on since 2026-12-23):
 //! `iadd x, uextend(icmp cc a b)` lowers to `cmp a, b; csinc x, x, !cc`
 //! (LLVM's `cinc`) instead of `cmp; cset; add`. The compare must be
 //! single-use: when the bool materializes for another consumer anyway
