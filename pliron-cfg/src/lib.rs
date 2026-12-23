@@ -1744,6 +1744,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // -> 1.008x, CPU unchanged, byte-identical
     // (docs/history/2026-12-21-compile-mem-fix.md). `=0` off.
     "PLIRON_JEDECAY",
+    // 2026-12-23: a backend thread purges its own jemalloc arena after
+    // each function job and CGU stage (`jearena::purge_epoch`), with the
+    // worker arenas' decay at 100 ms (`PLIRON_JEARENA_DECAY` in
+    // `DEFAULT_VALUES`) instead of 0. Decay 0 gave every table over 32 KiB
+    // back to the kernel on drop and the next table faulted it in again.
+    // Measured cost and gain: docs/history/2026-12-23-decay-flip.md.
+    // `=0` off (with `PLIRON_JEARENA_DECAY=0`: the old setting).
+    "PLIRON_JEARENA_EPOCH",
     // Lifetime-undef on SROA-promoted locals (2026-10-27-spills.md;
     // side-table form in 922d8f7 keeps RSS flat).
     "PLIRON_LTUNDEF",
@@ -2583,6 +2591,11 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // Single-site free inline threshold, x the inline limit (2026-11-02:
     // pulldown's `parse_line` closure, 4,594 ops, inlines; pulldown -2%).
     ("PLIRON_INLINE_FREEMUL", "12"),
+    // 2026-12-23: the backend's worker arenas keep freed pages 100 ms
+    // (was 0), with `PLIRON_JEARENA_EPOCH` purging each thread's arena
+    // between jobs (docs/history/2026-12-23-decay-flip.md). `=0` the old
+    // immediate purge.
+    ("PLIRON_JEARENA_DECAY", "100"),
 ];
 
 // r[impl par.cfg.once]

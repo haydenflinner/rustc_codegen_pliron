@@ -1447,6 +1447,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   -13%, RSS +3..9%). `clif-check`'s `PLIRON_ALLOCSTATS=1` has a column for
   bytes in blocks over 32 KiB (`PLIRON_ALLOCSTATS_SORT=big`).
   `docs/history/2026-12-23-table-reuse.md`.
+- `PLIRON_JEARENA_EPOCH` (default on since 2026-12-23, `=0` off) and
+  `PLIRON_JEARENA_DECAY=100` (default since then, was 0) — the backend's
+  worker arenas keep freed pages 100 ms and each thread purges its own
+  arena after every function job and CGU stage (`jearena::purge_epoch`):
+  pages are reused inside a job, returned between jobs.
+  `PLIRON_JEARENA_EPOCH=0 PLIRON_JEARENA_DECAY=0` is the old setting.
+  Linux x86-64 roster (9 trees, exact): insn:u unchanged, insn:k -19.0%
+  geomean (rg -40.6%, image -42.4%), minor faults -22.7% (rg -48.1%),
+  peak RSS +0.3% (rg +2.8%), `.text` identical; polars faults -46%.
+  macOS roster RSS +1.4% (rg +8.0%). Decay 100 alone was macOS rg
+  RSS +19%, the purge alone (decay -1) Linux rg +9%.
+  `docs/history/2026-12-23-decay-flip.md`.
 - `PLIRON_LOWERFREE_DBG` (default on since 2026-12-23, `=0` off; native)
   — `PLIRON_LOWERFREE` in a `-g` build too: the variables' constant pieces
   are read before the `Context` goes and each function's variable slots

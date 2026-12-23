@@ -12,7 +12,8 @@
 //!
 //! With the flag, the first backend thread to call [`bind_thread`]
 //! creates `PLIRON_JEARENA_N` (default 4) arenas with dirty and muzzy
-//! decay set to `PLIRON_JEARENA_DECAY` ms (default 0: purge at once),
+//! decay set to `PLIRON_JEARENA_DECAY` ms (default 100 since 2026-12-23,
+//! with [`purge_epoch`]; `=0` purges at once),
 //! and each backend thread (CGU workers, the phase-(B) fn pool) binds to
 //! one of them round-robin. rustc's own threads keep their arenas and
 //! their decay. Placement never reaches output (docs/determinism.md R6).
@@ -294,11 +295,13 @@ pub fn thread_arena() -> Option<u32> {
     (r == 0).then_some(ind)
 }
 
-/// `PLIRON_JEARENA_EPOCH=1` (measurement probe, opt-in): purge the calling
-/// thread's arena after each function job (`lower::run_job`). With
-/// `PLIRON_JEARENA_DECAY=-1` (arenas never purge on their own) that gives
-/// reuse of freed pages inside one function and none across functions:
-/// the bound on what per-function table reuse can save
+/// `PLIRON_JEARENA_EPOCH` (default on since 2026-12-23, `=0` off): purge
+/// the calling thread's arena after each function job (`lower::run_job`)
+/// and each CGU-pool stage job. With the arenas' decay at 100 ms
+/// (`PLIRON_JEARENA_DECAY`), freed pages are reused within a job and the
+/// pages a job leaves are returned before the next one
+/// (docs/history/2026-12-23-decay-flip.md). With `PLIRON_JEARENA_DECAY=-1`
+/// it is the bound on what per-function table reuse can save
 /// (docs/history/2026-12-23-table-reuse.md).
 pub fn purge_epoch() {
     static ON: OnceLock<bool> = OnceLock::new();
