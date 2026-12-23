@@ -1683,6 +1683,11 @@ pub struct Adj {
     /// `callers_of` itself stays exact (`PLIRON_DEADFREE` erases a body
     /// only when it is empty).
     solo: Option<FxHashMap<String, usize>>,
+    /// `callers_of[c]` as distinct callers with their site counts, kept in
+    /// step with it: `caller_fns` is asked at every candidate site, and
+    /// counting distinct entries of the vector there was quadratic in a
+    /// callee's sites (drop glue with thousands of them).
+    distinct: FxHashMap<String, FxHashMap<String, u32>>,
 }
 
 impl Adj {
@@ -1713,10 +1718,18 @@ impl Adj {
             }
             m
         });
+        let mut distinct: FxHashMap<String, FxHashMap<String, u32>> = FxHashMap::default();
+        for (c, v) in &callers_of {
+            let m = distinct.entry(c.clone()).or_default();
+            for x in v {
+                *m.entry(x.clone()).or_default() += 1;
+            }
+        }
         Adj {
             callers_of,
             taken: crate::address_taken(ctx, st),
             solo,
+            distinct,
         }
     }
 
@@ -1736,7 +1749,36 @@ impl Adj {
         // Cross-CGU copies count even when `solo` discounts them from the
         // site count: `solo` records a number of sites, not which distinct
         // copy functions own them, and overcounting is the safe side here.
-        Some(self.callers_of.get(c)?.iter().collect::<FxHashSet<_>>().len())
+        self.callers_of.get(c)?;
+        Some(self.distinct.get(c).map_or(0, |m| m.len()))
+    }
+
+    /// Remove one `caller` site from `callers_of[c]` (the first entry, as
+    /// before); whether one was there.
+    fn remove_site(&mut self, c: &str, caller: &str) -> bool {
+        let Some(v) = self.callers_of.get_mut(c) else { return false };
+        let Some(p) = v.iter().position(|x| x == caller) else { return false };
+        v.swap_remove(p);
+        if let Some(m) = self.distinct.get_mut(c)
+            && let Some(n) = m.get_mut(caller)
+        {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(caller);
+            }
+        }
+        true
+    }
+
+    /// Add one `caller` site to `callers_of[c]`.
+    fn add_site(&mut self, c: &str, caller: &str) {
+        match self.callers_of.get_mut(c) {
+            Some(v) => v.push(caller.to_string()),
+            None => {
+                self.callers_of.insert(c.to_string(), vec![caller.to_string()]);
+            }
+        }
+        *self.distinct.entry(c.to_string()).or_default().entry(caller.to_string()).or_default() += 1;
     }
 
     /// Bookkeeping for `solo`: `caller`'s entry under `c` was added (`add`)
@@ -1763,14 +1805,7 @@ impl Adj {
         cs: &str,
         call_ops: &[(Ptr<BasicBlock>, Ptr<Operation>)],
     ) {
-        let mut removed = false;
-        if let Some(v) = self.callers_of.get_mut(cs) {
-            if let Some(p) = v.iter().position(|x| x == sym) {
-                v.swap_remove(p);
-                removed = true;
-            }
-        }
-        if removed {
+        if self.remove_site(cs, sym) {
             self.solo_note(st, sym, cs, false);
         }
         for &(_, op) in call_ops {
@@ -1778,12 +1813,7 @@ impl Adj {
                 continue;
             };
             self.solo_note(st, sym, m, true);
-            match self.callers_of.get_mut(m) {
-                Some(v) => v.push(sym.to_string()),
-                None => {
-                    self.callers_of.insert(m.clone(), vec![sym.to_string()]);
-                }
-            }
+            self.add_site(m, sym);
         }
     }
 }
@@ -2102,7 +2132,12 @@ pub fn free_dead(ctx: &mut Context, st: &mut State) -> (usize, usize) {
 /// `filter` restricts both the roots and which callees the DFS descends
 /// into — a restricted run still orders its callees before their callers.
 // r[impl iropt.inline.order]
-fn post_order(ctx: &Context, st: &State, filter: Option<&FxHashSet<String>>) -> Vec<String> {
+fn post_order(
+    ctx: &Context,
+    st: &State,
+    filter: Option<&FxHashSet<String>>,
+    memo: &mut CalleeMemo,
+) -> Vec<String> {
     let mut seen = rustc_hash::FxHashSet::default();
     let mut out = Vec::new();
     let roots: Vec<&String> = match filter {
@@ -2117,7 +2152,7 @@ fn post_order(ctx: &Context, st: &State, filter: Option<&FxHashSet<String>>) -> 
         {
             continue;
         }
-        let mut stack = vec![(root.clone(), callees(ctx, st, root), 0usize)];
+        let mut stack = vec![(root.clone(), memo.get(ctx, st, root), 0usize)];
         while let Some((sym, cs, i)) = stack.last_mut() {
             if let Some(c) = cs.get(*i).cloned() {
                 *i += 1;
@@ -2126,7 +2161,7 @@ fn post_order(ctx: &Context, st: &State, filter: Option<&FxHashSet<String>>) -> 
                     && !st.dead_fns.contains(c.as_str())
                     && seen.insert(c.clone())
                 {
-                    let cc = callees(ctx, st, &c);
+                    let cc = memo.get(ctx, st, &c);
                     stack.push((c, cc, 0));
                 }
             } else {
@@ -2136,6 +2171,23 @@ fn post_order(ctx: &Context, st: &State, filter: Option<&FxHashSet<String>>) -> 
         }
     }
     out
+}
+
+/// `callees` per symbol, for the module scans `run` makes before it inlines
+/// anything (self-recursion, SCCs, the bottom-up order): each walked every
+/// body and cloned every callee name, three times per run.
+#[derive(Default)]
+struct CalleeMemo(FxHashMap<String, std::rc::Rc<[String]>>);
+
+impl CalleeMemo {
+    fn get(&mut self, ctx: &Context, st: &State, sym: &str) -> std::rc::Rc<[String]> {
+        if let Some(v) = self.0.get(sym) {
+            return v.clone();
+        }
+        let v: std::rc::Rc<[String]> = callees(ctx, st, sym).into();
+        self.0.insert(sym.to_string(), v.clone());
+        v
+    }
 }
 
 fn callees(ctx: &Context, st: &State, sym: &str) -> Vec<String> {
@@ -2737,10 +2789,12 @@ pub fn run(
     let keep_thresh: usize = WASM_COLDKEEP_THRESH;
     let mut free_used: FxHashSet<String> = FxHashSet::default();
     // Self-recursive functions (`scc` keeps only multi-function cycles).
+    // Valid until the first inline below: nothing before it changes a body.
+    let mut callee_memo = CalleeMemo::default();
     let self_rec: FxHashSet<String> = if recstack || smallscc {
         st.funcs
             .iter()
-            .filter(|(n, f)| has_body(ctx, f.op) && callees(ctx, st, n).iter().any(|c| c == *n))
+            .filter(|(n, f)| has_body(ctx, f.op) && callee_memo.get(ctx, st, n).iter().any(|c| c == *n))
             .map(|(n, _)| n.clone())
             .collect()
     } else {
@@ -2748,7 +2802,7 @@ pub fn run(
     };
     let scc_rule = crate::pass_enabled("PLIRON_INLINE_SCC");
     let scc: FxHashMap<String, u32> = if scc_rule || recstack || scc_limit || smallscc {
-        scc_ids(ctx, st)
+        scc_ids(ctx, st, &mut callee_memo)
     } else {
         FxHashMap::default()
     };
@@ -2913,6 +2967,9 @@ pub fn run(
     }
     let lean_pure = crate::cleanup::Pure::new();
     let mut lean_memo: FxHashMap<String, crate::inline_cost::SpecCost> = FxHashMap::default();
+    // Callees `lean_cost_le` proved over `(n, ncalls)` (kept with
+    // `lean_memo`: a bound is dropped when the body changes).
+    let mut lean_over: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     // `PLIRON_INLINE_TWOPASS=<cap>` (default `0` = off): two-pass refined
     // post-opt scoring (`docs/history/2026-12-21-inline-cost-model-design.md`).
     // Pass 1 keeps `callee_info` for cheap ordering/bounds (`ci.n <= limit * cap`).
@@ -3015,7 +3072,7 @@ pub fn run(
         }};
     }
     let order: Vec<String> = if bottom_up {
-        post_order(ctx, st, callers)
+        post_order(ctx, st, callers, &mut callee_memo)
     } else {
         st.funcs
             .iter()
@@ -3038,6 +3095,7 @@ pub fn run(
     let mut tagcache: FxHashMap<Ptr<Operation>, CalleeTags> = FxHashMap::default();
     // `PLIRON_DEADFREE`: ops freed since the last side-table purge, and in all.
     let (mut freed_ops, mut freed_total) = (0usize, 0usize);
+    let mut purge_at = FREE_PURGE;
     // `PLIRON_INLINE_XCGU_LATE=1` (default off): the first full round leaves
     // cross-CGU copies (`xcgu_made`) as they arrived, so a caller here takes
     // a copy small and then decides on the copy's callees with its own
@@ -3972,16 +4030,34 @@ pub fn run(
                         _ => true,
                     };
                     let lean = lean_k > 0 && !f.cold && (cost > t || lean_dn + lean_dc > 0 || fanin_bites) && {
+                        // Only `lean_n <= lean_k && lean_calls <= 1` is asked:
+                        // a walk that proves the callee over stops early and
+                        // is remembered as a bound (`lean_over`).
+                        let (nmax, cmax) = (lean_k.saturating_add(lean_dn), 1usize.saturating_add(lean_dc));
                         let lc = if let Some(&v) = lean_memo.get(cs) {
-                            v
+                            Some(v)
+                        } else if lean_over.get(cs).is_some_and(|&(n, c)| nmax <= n && cmax <= c) {
+                            None
                         } else {
-                            let v = crate::inline_cost::lean_cost(ctx, st, ci.op, &lean_pure);
-                            lean_memo.insert(cs.clone(), v);
+                            let v = crate::inline_cost::lean_cost_le(ctx, st, ci.op, &lean_pure, nmax, cmax);
+                            match v {
+                                Some(v) => {
+                                    lean_memo.insert(cs.clone(), v);
+                                }
+                                None => {
+                                    lean_over.insert(cs.clone(), (nmax, cmax));
+                                }
+                            }
                             v
                         };
-                        lean_n = lc.n.saturating_sub(lean_dn);
-                        lean_calls = lc.ncalls.saturating_sub(lean_dc);
-                        lean_n <= lean_k && lean_calls <= 1
+                        match lc {
+                            Some(lc) => {
+                                lean_n = lc.n.saturating_sub(lean_dn);
+                                lean_calls = lc.ncalls.saturating_sub(lean_dc);
+                                lean_n <= lean_k && lean_calls <= 1
+                            }
+                            None => false,
+                        }
                     };
                     if lean && cost > t {
                         t = cost;
@@ -4495,10 +4571,7 @@ pub fn run(
                             None => callees(ctx, st, &c),
                         };
                         for m in mlist {
-                            if let Some(v) = a.callers_of.get_mut(m.as_str())
-                                && let Some(p) = v.iter().position(|x| *x == c)
-                            {
-                                v.swap_remove(p);
+                            if a.remove_site(m.as_str(), c.as_str()) {
                                 a.solo_note(st, &c, &m, false);
                             }
                             work.push(m);
@@ -4509,8 +4582,13 @@ pub fn run(
                         freed_ops += erase_body(ctx, fop);
                         st.dead_fns.insert(c);
                     }
-                    if freed_ops >= FREE_PURGE {
-                        st.purge_dead(ctx);
+                    if freed_ops >= purge_at {
+                        // Sweeping is O(tables); pace it by their size so
+                        // the sweeps of one run cost O(freed + tables), not
+                        // O(freed / FREE_PURGE * tables) (7% of polars_core's
+                        // inliner). Entries are versioned keys: a stale one
+                        // never matches, so the pace changes no lookup.
+                        purge_at = FREE_PURGE.max(st.purge_dead(ctx) / 2);
                         freed_total += freed_ops;
                         freed_ops = 0;
                     }
@@ -4571,6 +4649,7 @@ pub fn run(
             twopass_memo.remove(sym.as_str());
             twopass_spec_cache.remove(sym.as_str());
             lean_memo.remove(sym.as_str());
+            lean_over.remove(sym.as_str());
             specref_cache.remove(sym.as_str());
             specref_lean_cache.remove(sym.as_str());
         }
@@ -4657,7 +4736,7 @@ pub(crate) fn doomed_blocks(ctx: &Context, st: &State, f: Ptr<Operation>) -> FxH
     bs.into_iter().filter(|b| !live.contains(b)).collect()
 }
 
-fn scc_ids(ctx: &Context, st: &State) -> FxHashMap<String, u32> {
+fn scc_ids(ctx: &Context, st: &State, memo: &mut CalleeMemo) -> FxHashMap<String, u32> {
     let names: Vec<&String> = st
         .funcs
         .iter()
@@ -4668,7 +4747,7 @@ fn scc_ids(ctx: &Context, st: &State) -> FxHashMap<String, u32> {
     let succ: Vec<Vec<usize>> = names
         .iter()
         .map(|n| {
-            callees(ctx, st, n)
+            memo.get(ctx, st, n)
                 .iter()
                 .filter_map(|c| ix.get(c.as_str()).copied())
                 .collect()
@@ -5137,15 +5216,14 @@ fn store_src(
     let Some(b) = load.deref(ctx).get_parent_block() else {
         return fail("noblock");
     };
-    let pos = b.deref(ctx).iter(ctx).position(|o| o == load);
     let mut fuel = 32;
     store_src_in(
-        ctx, st, preds, lb, ll, loff, lsz, b, pos, &mut fuel, scan, load, mem, memo,
+        ctx, st, preds, lb, ll, loff, lsz, b, Some(load), &mut fuel, scan, load, mem, memo,
     )
 }
 
 /// Find the value stored to slot `(lb,ll,loff..+lsz)` that dominates
-/// position `pos` in `b` (None = block end). Single-predecessor chains are
+/// op `pos` in `b` (None = block end). Single-predecessor chains are
 /// walked; at a merge every predecessor's chain must yield the same value
 /// (as `extract_leaf` does for block args). `fuel` bounds total work.
 #[allow(clippy::too_many_arguments)]
@@ -5158,7 +5236,7 @@ fn store_src_in(
     loff: i64,
     lsz: i64,
     mut b: Ptr<BasicBlock>,
-    mut pos: Option<usize>,
+    mut pos: Option<Ptr<Operation>>,
     fuel: &mut usize,
     scan: bool,
     load: Ptr<Operation>,
@@ -5167,15 +5245,24 @@ fn store_src_in(
 ) -> Option<Value> {
     loop {
         *fuel = fuel.checked_sub(1)?;
-        let block_ops = ops(ctx, b);
-        let start = pos.unwrap_or(block_ops.len());
         // The backward scan must see every op that could clobber the slot:
         // a truncated window would fall through to the pred walk as if the
         // block were transparent and silently skip an older same-slot store.
-        if start > 400 {
-            return None;
+        // Walked back from `pos` over the list links: collecting the whole
+        // block and finding `pos` in it was quadratic in a block's loads.
+        let mut window: smallvec::SmallVec<[Ptr<Operation>; 32]> = smallvec::SmallVec::new();
+        let mut cur = match pos {
+            Some(p) => p.get_prev(ctx),
+            None => b.deref(ctx).get_tail(),
+        };
+        while let Some(o) = cur {
+            if window.len() == 400 {
+                return None;
+            }
+            window.push(o);
+            cur = o.get_prev(ctx);
         }
-        for (oi, &o) in block_ops[..start].iter().enumerate().rev().take(400) {
+        for &o in &window {
             // `llvm.memcpy/memmove(dst, src, n)`: a load fully inside the
             // copied range reads the same bytes the *source* held just
             // before the copy — resolve the store to that source slot.
@@ -5214,7 +5301,7 @@ fn store_src_in(
                             soff2 + (loff - doff),
                             lsz,
                             b,
-                            Some(oi),
+                            Some(o),
                             fuel,
                             scan,
                             load,

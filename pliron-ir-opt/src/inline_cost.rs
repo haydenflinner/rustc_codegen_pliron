@@ -687,6 +687,23 @@ pub fn lean_cost(ctx: &Context, st: &State, callee: Ptr<Operation>, pure: &crate
     lean_cost_with(ctx, st, callee, pure, &ref_setup(ctx, st, callee, specmem))
 }
 
+/// [`lean_cost`] when only `n <= nmax && ncalls <= cmax` matters: `None`
+/// as soon as the walk shows the callee is over either, else the full
+/// [`lean_cost`]. A large callee asked whether it is a lean wrapper is
+/// refused after a few dozen ops instead of a whole-body walk.
+pub fn lean_cost_le(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    pure: &crate::cleanup::Pure,
+    nmax: usize,
+    cmax: usize,
+) -> Option<SpecCost> {
+    let specmem = crate::env_is("PLIRON_INLINE_SPECMEM", "1");
+    let setup = ref_setup(ctx, st, callee, specmem);
+    cost_of_ref_cap(ctx, st, callee, &[], Some(pure), &[], &setup, true, Some((nmax, cmax)))
+}
+
 /// [`lean_cost`] with the callee's [`RefSetup`] precomputed.
 pub fn lean_cost_with(
     ctx: &Context,
@@ -867,6 +884,38 @@ pub fn ref_setup(
     RefSetup { bs, npred, alias, escaped, specmem }
 }
 
+fn slot_bytes(wb: u32) -> i64 {
+    (i64::from(wb) + 7) / 8
+}
+
+/// `cost_of_ref`'s store-to-load forwarding state: (alloca, byte offset,
+/// bit width) -> value, kept per alloca. Every store and copy retires the
+/// entries of one slot; with one flat map each of them scanned every
+/// tracked entry of every slot, quadratic in a callee's stores.
+#[derive(Default)]
+struct SlotMem(FxHashMap<Value, FxHashMap<(i64, u32), u128>>);
+
+impl SlotMem {
+    fn get(&self, b: Value, o: i64, w: u32) -> Option<u128> {
+        self.0.get(&b)?.get(&(o, w)).copied()
+    }
+    fn insert(&mut self, b: Value, o: i64, w: u32, v: u128) {
+        self.0.entry(b).or_default().insert((o, w), v);
+    }
+    fn kill(&mut self, b: Value) {
+        self.0.remove(&b);
+    }
+    /// Retire the entries of `b` that overlap bytes `[lo, lo + len)`.
+    fn kill_range(&mut self, b: Value, lo: i64, len: i64) {
+        if let Some(m) = self.0.get_mut(&b) {
+            m.retain(|&(o, w), _| o + slot_bytes(w) <= lo || o >= lo + len);
+        }
+    }
+    fn entries(&self, b: Value) -> Vec<((i64, u32), u128)> {
+        self.0.get(&b).map_or_else(Vec::new, |m| m.iter().map(|(&k, &v)| (k, v)).collect())
+    }
+}
+
 fn cost_of_ref(
     ctx: &Context,
     st: &State,
@@ -877,9 +926,29 @@ fn cost_of_ref(
     setup: &RefSetup,
     skip_slotmem: bool,
 ) -> SpecCost {
+    cost_of_ref_cap(ctx, st, callee, actuals, lean, refs, setup, skip_slotmem, None)
+        .expect("an uncapped walk always finishes")
+}
+
+/// [`cost_of_ref`] that gives up (`None`) as soon as the result is known to
+/// exceed `cap = (n, ncalls)`: `ncalls` only grows, and the dead-op pass
+/// at the end takes back at most the pure ops counted so far, so the ops
+/// counted that are not such candidates bound the final `n` from below.
+#[allow(clippy::too_many_arguments)]
+fn cost_of_ref_cap(
+    ctx: &Context,
+    st: &State,
+    callee: Ptr<Operation>,
+    actuals: &[Value],
+    lean: Option<&crate::cleanup::Pure>,
+    refs: &[RefConst],
+    setup: &RefSetup,
+    skip_slotmem: bool,
+    cap: Option<(usize, usize)>,
+) -> Option<SpecCost> {
     let RefSetup { bs, npred, alias, escaped, specmem } = setup;
     let specmem = *specmem;
-    let Some(&entry) = bs.first() else { return SpecCost::default() };
+    let Some(&entry) = bs.first() else { return Some(SpecCost::default()) };
     let mut k = Known { st, map: FxHashMap::default() };
     for (p, a) in entry.deref(ctx).arguments(ctx).zip(actuals) {
         if let Some(v) = k.get(*a) {
@@ -908,7 +977,7 @@ fn cost_of_ref(
     // memory; post-inline SROA undoes exactly that round-trip, so the
     // branches it controls really do fold — std `hash_one`'s SipHash tail
     // machinery is ~2/3 of the raw op count and all of it dies.
-    let mut mem: FxHashMap<(Value, i64, u32), u128> = FxHashMap::default();
+    let mut mem = SlotMem::default();
     // PLIRON_INLINE_COSTTRACE=<substr>: per-callee walk counters.
     static COSTTRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let trace = COSTTRACE.get_or_init(|| crate::env_get("PLIRON_INLINE_COSTTRACE").unwrap_or_default().to_string());
@@ -989,18 +1058,15 @@ fn cost_of_ref(
                         if !escaped.contains(&db) {
                             match (len, is_set) {
                                 (Some(l), _) => {
-                                    let bytes = |wb: u32| (i64::from(wb) + 7) / 8;
-                                    let snap: Vec<((Value, i64, u32), u128)> =
-                                        mem.iter().map(|(&k, &v)| (k, v)).collect();
-                                    mem.retain(|&(b, o, w), _| {
-                                        b != db || o + bytes(w) <= doff || o >= doff + l
-                                    });
-                                    if !is_set && let Some((sb, soff)) = ss {
-                                        if !escaped.contains(&sb) {
-                                            for ((b, o, w), v) in snap {
-                                                if b == sb && o >= soff && o + bytes(w) <= soff + l {
-                                                    mem.insert((db, o - soff + doff, w), v);
-                                                }
+                                    let snap = match ss {
+                                        Some((sb, _)) if !is_set && !escaped.contains(&sb) => mem.entries(sb),
+                                        _ => Vec::new(),
+                                    };
+                                    mem.kill_range(db, doff, l);
+                                    if !is_set && let Some((_, soff)) = ss {
+                                        for ((o, w), v) in snap {
+                                            if o >= soff && o + slot_bytes(w) <= soff + l {
+                                                mem.insert(db, o - soff + doff, w, v);
                                             }
                                         }
                                         dissolved = true;
@@ -1013,7 +1079,7 @@ fn cost_of_ref(
                                         // byte for byte.
                                         for o in 0..l.min(REF_WINDOW) {
                                             if let Some(&byte) = pmem.get(&(pb, poff + o)) {
-                                                mem.insert((db, doff + o, 8), u128::from(byte));
+                                                mem.insert(db, doff + o, 8, u128::from(byte));
                                             }
                                         }
                                         dissolved = true;
@@ -1021,13 +1087,11 @@ fn cost_of_ref(
                                         dissolved = true;
                                     }
                                 }
-                                (None, _) => {
-                                    mem.retain(|&(b, _, _), _| b != db);
-                                }
+                                (None, _) => mem.kill(db),
                             }
                         }
                     } else if let Some(base) = reaches_alloca(ctx, st, d, &alias) {
-                        mem.retain(|&(b, _, _), _| b != base);
+                        mem.kill(base);
                     } else if pref && let Some(root) = reaches_root(ctx, d, &alias, &proots) {
                         pmem.retain(|&(b, _), _| b != root);
                     }
@@ -1052,7 +1116,7 @@ fn cost_of_ref(
                     if let Some((base, off)) = slot_base(ctx, st, addr, &alias) {
                         let r = op.deref(ctx).get_result(ctx, 0);
                         if let Some(wb) = width(ctx, r)
-                            && let Some(&v) = mem.get(&(base, off, wb))
+                            && let Some(v) = mem.get(base, off, wb)
                         {
                             k.map.insert(r, v);
                             n_fwd += 1;
@@ -1063,7 +1127,7 @@ fn cost_of_ref(
                             && let Some(wb) = width(ctx, r)
                             && wb % 8 == 0
                             && let Some(v) = (0..i64::from(wb / 8)).try_fold(0u128, |acc, i| {
-                                mem.get(&(base, off + i, 8)).map(|&b| acc | (b << (8 * i as u32)))
+                                mem.get(base, off + i, 8).map(|b| acc | (b << (8 * i as u32)))
                             })
                         {
                             k.map.insert(r, v);
@@ -1090,26 +1154,23 @@ fn cost_of_ref(
                 if specmem && Operation::is_op::<StoreOp>(op, ctx) && !st.volatile.contains(op) {
                     let val = op.deref(ctx).get_operand(ctx, 0);
                     let addr = op.deref(ctx).get_operand(ctx, 1);
-                    let bytes = |wb: u32| (i64::from(wb) + 7) / 8;
                     if let Some((base, off)) = slot_base(ctx, st, addr, &alias) {
                         if !escaped.contains(&base) {
                             let mine = crate::types::size_align(ctx, val.get_type(ctx)).0.max(1) as i64;
                             // A store of anything overlapping retires the
                             // entries it covers, then a known value records.
-                            mem.retain(|&(b, o, w), _| {
-                                b != base || o + bytes(w) <= off || o >= off + mine
-                            });
+                            mem.kill_range(base, off, mine);
                             if let Some(wb) = width(ctx, val)
                                 && let Some(v) = k.get(val)
                             {
-                                mem.insert((base, off, wb), v & mask(wb));
+                                mem.insert(base, off, wb, v & mask(wb));
                                 n_stored += 1;
                             }
                         }
                     } else if let Some(base) = reaches_alloca(ctx, st, addr, &alias) {
                         // A store through a variable offset of the slot:
                         // anything it holds may be clobbered.
-                        mem.retain(|&(b, _, _), _| b != base);
+                        mem.kill(base);
                     } else if pref {
                         if let Some((root, off)) = root_base(ctx, st, addr, &alias, &proots) {
                             let mine = crate::types::size_align(ctx, val.get_type(ctx)).0.max(1) as i64;
@@ -1163,6 +1224,11 @@ fn cost_of_ref(
                         cost.noret_calls += 1;
                     }
                 }
+                if let Some((nmax, cmax)) = cap
+                    && (cost.ncalls > cmax || cost.n - counted.len() > nmax)
+                {
+                    return None;
+                }
             }
         }
         if !progressed {
@@ -1186,5 +1252,5 @@ fn cost_of_ref(
             cost.n = cost.n.saturating_sub(1);
         }
     }
-    cost
+    Some(cost)
 }

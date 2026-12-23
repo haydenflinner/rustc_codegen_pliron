@@ -3150,13 +3150,9 @@ fn forward_single_store_d(
     if allocs.is_empty() {
         return 0;
     }
-    let dom = match dom_slot {
-        Some(d) => d,
-        slot @ None => match crate::domcheck::Dom::new(ctx, st, f) {
-            Some(d) => slot.insert(d),
-            None => return 0,
-        },
-    };
+    // The dominator tree is built at the first single-store candidate:
+    // most calls find none, and the tree was most of this pass's time.
+    // `Dom::new` failing gives up on the function, as before.
     // `pos` is asked per (store, same-block load) pair — a fresh
     // `ops().position()` scan each time is O(loads × block ops). Block
     // order is stable within this pass, so index each block once.
@@ -3212,6 +3208,13 @@ fn forward_single_store_d(
         }
         let Some(s) = store.filter(|_| ok && !loads.is_empty()) else {
             continue;
+        };
+        let dom = match dom_slot {
+            Some(d) => &*d,
+            None => match crate::domcheck::Dom::new(ctx, st, f) {
+                Some(d) => &*dom_slot.insert(d),
+                None => return n,
+            },
         };
         let v = s.deref(ctx).get_operand(ctx, 0);
         let vt = v.get_type(ctx);

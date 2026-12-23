@@ -958,7 +958,10 @@ impl State {
     /// Passes iterate these tables' keys (`nounwind` walks `invokes`,
     /// `address_taken` asks every `consts` value `is_used`), so a stale
     /// key would deref a freed node.
-    pub fn purge_dead(&mut self, ctx: &Context) {
+    /// Returns the entries the swept tables still hold, which callers use to
+    /// pace the next sweep (`inline::run` sweeps again only once it has
+    /// freed ops in proportion to it).
+    pub fn purge_dead(&mut self, ctx: &Context) -> usize {
         let lv = |v: &Value| v.is_live(ctx);
         let lo = |p: &Ptr<Operation>| p.is_live(ctx);
         let lb = |p: &Ptr<BasicBlock>| p.is_live(ctx);
@@ -1004,6 +1007,15 @@ impl State {
             d.alloca_decls.retain(|v, _| v.is_live(ctx));
         }
         ctx.dbg_notes.borrow_mut().retain(|v, _| v.is_live(ctx));
+        self.consts.len()
+            + self.allocas.len()
+            + self.calls.len()
+            + self.intrinsics.len()
+            + self.invokes.len()
+            + self.inbounds.len()
+            + self.inline_hist.len()
+            + self.region_blocks.len()
+            + self.region_parent.len()
     }
 
     /// Release every table phase (B)/(C) of native lowering never reads,
