@@ -49,6 +49,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // instructions, 2.45x -> 1.017x cycles. Stanza `a64crypto`. Off switch:
     // `PLIRON_A64_CRYPTO=0` (the `.word` stub calls).
     "PLIRON_A64_CRYPTO",
+    // 2026-12-22 (`docs/history/2026-12-22-a64-crypto.md`): aarch64
+    // `tbl1..4`/`tbx1..4` byte-table lookups as CLIF `swizzle`s, not stub
+    // calls (16-byte forms) or `brk #1` (8-byte forms). httparse 1.603x ->
+    // 1.480x LLVM instructions (cycles 1.245x -> 1.155x), ripgrep 1.069x ->
+    // 1.040x. Stanza `a64tbl`. Off switch: `PLIRON_A64_TBL=0`.
+    "PLIRON_A64_TBL",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`
