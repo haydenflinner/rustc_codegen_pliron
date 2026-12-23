@@ -98,7 +98,12 @@ pub(crate) struct StepEntry {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct PipeVariant {
-    reads: Vec<(String, Option<String>)>,
+    /// Digest of the `(var, value)` reads the producing run made
+    /// (`read_set_digest`); the pairs are in the `reads` file of that
+    /// digest, shared by every variant with the same reads (a crate's
+    /// ten thousand functions make a few hundred distinct sets, and the
+    /// list was most of each entry's bytes).
+    rs: [u8; 32],
     /// Step names that ran, in order. Gate flips that only change
     /// *which* steps run (`Gate::Flag` reads `p.flags`, not the env,
     /// so it isn't in `reads`) are caught by comparing this against a
@@ -1128,6 +1133,87 @@ fn reads_ok(reads: &[(String, Option<String>)]) -> bool {
         .all(|(k, v)| cur_read(k) == v.as_deref())
 }
 
+// ---------------------------------------------------------------------
+// Interned read sets of the pipe tier. A variant names its reads by the
+// digest of the sorted pairs; the pairs live once per digest, in memory
+// for sets this process made and in `reads/<digest>.bin` for the disk
+// tier. Whether a digest's reads hold is decided once per process.
+
+static RS_DIGEST: std::sync::LazyLock<std::sync::Mutex<FxHashMap<u64, [u8; 32]>>> =
+    std::sync::LazyLock::new(Default::default);
+type Pairs = std::sync::Arc<[(&'static str, Option<&'static str>)]>;
+static RS_PAIRS: std::sync::LazyLock<std::sync::Mutex<FxHashMap<[u8; 32], Pairs>>> =
+    std::sync::LazyLock::new(Default::default);
+static RS_OK: std::sync::LazyLock<std::sync::Mutex<FxHashMap<[u8; 32], bool>>> =
+    std::sync::LazyLock::new(Default::default);
+static RS_WRITTEN: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashSet<[u8; 32]>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The digest of a closed read frame: sha256 of its sorted pairs, once
+/// per distinct set.
+fn read_set_digest(set: &crate::config::ReadSet) -> [u8; 32] {
+    if let Some(d) = lock(&RS_DIGEST).get(&set.id) {
+        return *d;
+    }
+    let mut h = Sha(sha2::Sha256::new());
+    "pliron-readset-v1".hash(&mut h);
+    set.pairs.len().hash(&mut h);
+    for (k, v) in set.pairs.iter() {
+        k.hash(&mut h);
+        v.hash(&mut h);
+    }
+    let d: [u8; 32] = h.0.finalize().into();
+    lock(&RS_DIGEST).insert(set.id, d);
+    lock(&RS_PAIRS).entry(d).or_insert_with(|| set.pairs.clone());
+    d
+}
+
+/// Put a digest's pairs on disk (once per digest per process; a file
+/// already there is kept).
+fn read_set_publish(d: &[u8; 32]) {
+    if !lock(&RS_WRITTEN).insert(*d) {
+        return;
+    }
+    let Some(path) = file_path("reads", d) else { return };
+    if path.exists() {
+        touch(&path);
+        return;
+    }
+    let Some(pairs) = lock(&RS_PAIRS).get(d).cloned() else { return };
+    let owned: Vec<(String, Option<String>)> =
+        pairs.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect();
+    store(&path, &owned);
+}
+
+/// The pairs of a digest: made in this process, or read from disk.
+fn read_set_pairs(d: &[u8; 32]) -> Option<Vec<(String, Option<String>)>> {
+    if let Some(p) = lock(&RS_PAIRS).get(d) {
+        return Some(p.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect());
+    }
+    let path = file_path("reads", d)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let v = postcard::from_bytes::<Vec<(String, Option<String>)>>(&bytes).ok()?;
+    touch(&path);
+    Some(v)
+}
+
+/// Do a digest's reads equal this process's configuration? A digest whose
+/// pairs cannot be found holds nothing; that answer is not kept, since a
+/// run in this process may make the set later.
+fn read_set_ok(d: &[u8; 32]) -> bool {
+    if let Some(&ok) = lock(&RS_OK).get(d) {
+        return ok;
+    }
+    let Some(v) = read_set_pairs(d) else { return false };
+    let ok = reads_ok(&v);
+    lock(&RS_OK).insert(*d, ok);
+    ok
+}
+
 /// Apply a cached func+derived to the pipe, mirroring `clctx.clear`'s
 /// reset of the context's cached analyses.
 fn apply_func(
@@ -1212,7 +1298,7 @@ fn apply_named(
 fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
     let Some(v) = variants
         .iter()
-        .find(|v| v.ran.iter().map(String::as_str).eq(ran.iter().copied()) && reads_ok(&v.reads))
+        .find(|v| v.ran.iter().map(String::as_str).eq(ran.iter().copied()) && read_set_ok(&v.rs))
     else {
         // Measurement instrumentation (2026-12-03, hotpatch scoping): which
         // half of the variant match failed. Tracing-only, no behavior change.
@@ -1220,8 +1306,8 @@ fn pipe_apply(p: &mut Pipe, variants: &[PipeVariant], ran: &[&str]) -> bool {
             if !v0.ran.iter().map(String::as_str).eq(ran.iter().copied()) {
                 log("pipe-apply-fail-ran");
                 log_fn("pipe-apply-fail-ran", p);
-            } else if let Some((k, want, got)) = v0
-                .reads
+            } else if let Some((k, want, got)) = read_set_pairs(&v0.rs)
+                .unwrap_or_default()
                 .iter()
                 .find(|(k, v)| cur_read(k) != v.as_deref())
                 .map(|(k, v)| {
@@ -1447,7 +1533,7 @@ pub fn pipeline_store(
     claim: &mut Claim,
     p: &Pipe,
     before: &Stats,
-    reads: std::collections::BTreeMap<String, Option<String>>,
+    reads: crate::config::ReadSet,
     draws: u64,
     ran: impl Iterator<Item = &'static str>,
 ) {
@@ -1463,7 +1549,7 @@ pub fn pipeline_store(
     let _g = G(crate::config::env_is("PLIRON_MCPROF", "1").then(std::time::Instant::now));
     let k = claim.key;
     let mut variant = PipeVariant {
-        reads: reads.into_iter().collect(),
+        rs: read_set_digest(&reads),
         ran: ran.map(str::to_string).collect(),
         func: (p.clctx.func.stencil.clone(), p.clctx.func.params.clone()),
         derived: p.derived.iter().map(|(a, b)| (a, *b)).collect(),
@@ -1490,7 +1576,7 @@ pub fn pipeline_store(
             mem_ready(&k).map(|v| v.as_ref().clone()).unwrap_or_default();
         match variants
             .iter_mut()
-            .find(|v| v.reads == variant.reads && v.ran == variant.ran)
+            .find(|v| v.rs == variant.rs && v.ran == variant.ran)
         {
             Some(v) => *v = variant.clone(),
             None => variants.push(variant.clone()),
@@ -1504,10 +1590,11 @@ pub fn pipeline_store(
     if enabled()
         && let Some(path) = file_path("pipe", &k)
     {
+        read_set_publish(&variant.rs);
         let mut variants: Vec<PipeVariant> = load(&path);
         match variants
             .iter_mut()
-            .find(|v| v.reads == variant.reads && v.ran == variant.ran)
+            .find(|v| v.rs == variant.rs && v.ran == variant.ran)
         {
             Some(v) => *v = variant,
             None => variants.push(variant),
@@ -1907,6 +1994,12 @@ pub(crate) fn mcprof_line() {
         g(&HK_HASHBYTES),
         g(&HK_WRITES),
     );
+    let top: Vec<String> = pliron_cfg::record_keys_top()
+        .into_iter()
+        .take(25)
+        .map(|(k, n)| format!("{k}={n}"))
+        .collect();
+    eprintln!("mcprof-keys {} {}", std::process::id(), top.join(" "));
     eprintln!(
         "mcprof-pre {} instregion={}ms scoped={}ms entrykills={}ms",
         std::process::id(),

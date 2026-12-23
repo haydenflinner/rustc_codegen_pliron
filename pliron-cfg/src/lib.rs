@@ -2646,10 +2646,17 @@ impl PassConfig {
 // var invalidates only entries that read it. `READS` is a stack of
 // windows: a read lands in every open frame, so an outer (pipeline-
 // level) window accumulates the union of its inner (per-step) windows.
-// Reads outside a tracking window cost a TLS borrow-check.
+// A read sets one bit in the innermost frame (the id of its interned
+// `(var, value)` pair, `read_id`); closing a frame ORs it into the one
+// outside it, which is the same union. Reads outside a tracking window
+// cost a TLS borrow-check.
 thread_local! {
-    static READS: std::cell::RefCell<Vec<rustc_hash::FxHashMap<String, Option<String>>>> =
+    static READS: std::cell::RefCell<Vec<Vec<u64>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// This thread's view of `READ_IDS`: `var` -> `(value, id)` of the
+    /// last pair it interned for `var`.
+    static READ_IDS_TL: std::cell::RefCell<rustc_hash::FxHashMap<&'static str, (Option<&'static str>, u32)>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     /// Read windows open on THIS thread. A global flag would gate on
     /// other threads' windows: while any worker is inside a pipeline
     /// frame, every `config()` read on every other thread (lowering,
@@ -2681,13 +2688,21 @@ pub fn reads_open() -> bool {
 pub struct EnvMemo<T> {
     lazy: std::sync::LazyLock<T, fn() -> T>,
     init: fn() -> T,
-    /// The last window the reads went into.
+    /// The read ids the initializer makes, captured on the first window.
+    ids: std::sync::OnceLock<Vec<u32>>,
+    /// The last window the reads went into (any thread's: a stale value
+    /// only marks the ids again).
     seen: AtomicU64,
 }
 
 impl<T> EnvMemo<T> {
     pub const fn new(init: fn() -> T) -> Self {
-        Self { lazy: std::sync::LazyLock::new(init), init, seen: AtomicU64::new(0) }
+        Self {
+            lazy: std::sync::LazyLock::new(init),
+            init,
+            ids: std::sync::OnceLock::new(),
+            seen: AtomicU64::new(0),
+        }
     }
 }
 
@@ -2698,9 +2713,15 @@ impl<T> std::ops::Deref for EnvMemo<T> {
         if reads_open() {
             let w = window_id();
             if self.seen.load(Ordering::Relaxed) != w {
-                // A read lands in every open frame, so the frames around
-                // `w` have it too.
-                let _ = (self.init)();
+                // The initializer's reads, once, in a frame of their own;
+                // then each window gets their ids. A read lands in every
+                // open frame, so the frames around `w` have it too.
+                let ids = self.ids.get_or_init(|| {
+                    reads_begin();
+                    let _ = (self.init)();
+                    reads_take_ids()
+                });
+                mark_ids(ids);
                 self.seen.store(w, Ordering::Relaxed);
             }
         }
@@ -2719,13 +2740,102 @@ thread_local! {
     static WIN_IDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Every `(var, value)` pair recorded in this process, by id. The
+/// strings are leaked: there are a few hundred knobs.
+struct ReadIds {
+    /// `var` -> its values seen so far, with their ids.
+    by_key: rustc_hash::FxHashMap<&'static str, Vec<(Option<&'static str>, u32)>>,
+    pairs: Vec<(&'static str, Option<&'static str>)>,
+}
+
+static READ_IDS: std::sync::LazyLock<std::sync::RwLock<ReadIds>> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(ReadIds { by_key: Default::default(), pairs: Vec::new() })
+});
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+/// The id of `(k, v)`, interned on first sight.
+fn read_id(k: &str, v: Option<&str>) -> u32 {
+    let hit = READ_IDS_TL.with(|m| match m.borrow().get(k) {
+        Some(&(cv, id)) if cv == v => Some(id),
+        _ => None,
+    });
+    if let Some(id) = hit {
+        return id;
+    }
+    let (kk, id, vv) = {
+        let mut g = READ_IDS.write().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *g;
+        let (kk, vals) = match g.by_key.get_key_value(k) {
+            Some((&kk, vals)) => (kk, vals.clone()),
+            None => (leak(k), Vec::new()),
+        };
+        match vals.iter().find(|(b, _)| *b == v) {
+            Some(&(vv, id)) => (kk, id, vv),
+            None => {
+                let vv = v.map(leak);
+                let id = g.pairs.len() as u32;
+                g.pairs.push((kk, vv));
+                g.by_key.entry(kk).or_default().push((vv, id));
+                (kk, id, vv)
+            }
+        }
+    };
+    READ_IDS_TL.with(|m| m.borrow_mut().insert(kk, (vv, id)));
+    id
+}
+
+/// The pairs of a frame's bits, sorted by var.
+fn frame_pairs(bits: &[u64]) -> Vec<(&'static str, Option<&'static str>)> {
+    let g = READ_IDS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (w, &word) in bits.iter().enumerate() {
+        let mut x = word;
+        while x != 0 {
+            let b = x.trailing_zeros() as usize;
+            x &= x - 1;
+            out.push(g.pairs[w * 64 + b]);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// A closed frame's reads: the sorted `(var, value)` pairs and a number
+/// that is equal for equal pair lists within this process (`ReadSet::id`).
+/// Equal frames share one `Arc`, so a cache that stores many functions
+/// with the same reads keys its per-set work (digest, file) on `id`.
+#[derive(Clone)]
+pub struct ReadSet {
+    pub id: u64,
+    pub pairs: std::sync::Arc<[(&'static str, Option<&'static str>)]>,
+}
+
+static READ_SETS: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashMap<Vec<u64>, ReadSet>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn read_set_of(mut bits: Vec<u64>) -> ReadSet {
+    while bits.last() == Some(&0) {
+        bits.pop();
+    }
+    let mut g = READ_SETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = g.get(&bits) {
+        return r.clone();
+    }
+    let r = ReadSet { id: g.len() as u64, pairs: frame_pairs(&bits).into() };
+    g.insert(bits, r.clone());
+    r
+}
+
 /// Open a read-recording frame. Always succeeds — frames nest, and each
 /// frame sees only the reads that happen inside it.
 pub fn reads_begin() -> bool {
     ARMED.with(|a| a.set(a.get() + 1));
     WIN_IDS.with(|w| w.borrow_mut().push(NEXT_WIN.fetch_add(1, Ordering::Relaxed)));
     READS.with(|r| {
-        r.borrow_mut().push(Default::default());
+        r.borrow_mut().push(Vec::new());
         true
     })
 }
@@ -2733,6 +2843,49 @@ pub fn reads_begin() -> bool {
 /// Close the innermost frame and return its `(var, value)` pairs,
 /// sorted so equal read-sets compare equal.
 pub fn reads_take() -> std::collections::BTreeMap<String, Option<String>> {
+    reads_take_set()
+        .pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect()
+}
+
+/// Close the innermost frame and return the ids of its reads, without
+/// adding them to the frame outside it (`EnvMemo` marks them itself).
+fn reads_take_ids() -> Vec<u32> {
+    let m = READS.with(|r| r.borrow_mut().pop());
+    if m.is_some() {
+        ARMED.with(|a| a.set(a.get() - 1));
+        WIN_IDS.with(|w| w.borrow_mut().pop());
+    }
+    let mut out = Vec::new();
+    for (w, &word) in m.unwrap_or_default().iter().enumerate() {
+        let mut x = word;
+        while x != 0 {
+            out.push((w * 64) as u32 + x.trailing_zeros());
+            x &= x - 1;
+        }
+    }
+    out
+}
+
+/// Record the reads `ids` in the innermost open frame.
+fn mark_ids(ids: &[u32]) {
+    READS.with(|r| {
+        if let Some(m) = r.borrow_mut().last_mut() {
+            for &id in ids {
+                let w = id as usize / 64;
+                if m.len() <= w {
+                    m.resize(w + 1, 0);
+                }
+                m[w] |= 1 << (id % 64);
+            }
+        }
+    });
+}
+
+/// [`reads_take`] as an interned [`ReadSet`]: no strings are built.
+pub fn reads_take_set() -> ReadSet {
     if mcprof() {
         // Merge this thread's per-key counts — a window close is the
         // natural batch point, so the global map sees one lock per
@@ -2747,12 +2900,25 @@ pub fn reads_take() -> std::collections::BTreeMap<String, Option<String>> {
             }
         });
     }
-    let m = READS.with(|r| r.borrow_mut().pop());
+    let m = READS.with(|r| {
+        let mut r = r.borrow_mut();
+        let m = r.pop();
+        // The frame outside sees every read of this one.
+        if let (Some(m), Some(outer)) = (&m, r.last_mut()) {
+            if outer.len() < m.len() {
+                outer.resize(m.len(), 0);
+            }
+            for (o, w) in outer.iter_mut().zip(m) {
+                *o |= *w;
+            }
+        }
+        m
+    });
     if m.is_some() {
         ARMED.with(|a| a.set(a.get() - 1));
         WIN_IDS.with(|w| w.borrow_mut().pop());
     }
-    m.unwrap_or_default().into_iter().collect()
+    read_set_of(m.unwrap_or_default())
 }
 
 pub static RECORD_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -2792,13 +2958,14 @@ fn record(k: &str, v: Option<&str>) {
         RECORD_COUNT.fetch_add(1, Ordering::Relaxed);
         KEY_COUNTS.with(|m| *m.borrow_mut().entry(k.to_string()).or_default() += 1);
     }
+    let id = read_id(k, v) as usize;
     READS.with(|r| {
-        for m in r.borrow_mut().iter_mut() {
-            // Most calls re-record a key this frame already has — hash
-            // once and skip the String allocs.
-            if !m.contains_key(k) {
-                m.insert(k.to_string(), v.map(str::to_string));
+        if let Some(m) = r.borrow_mut().last_mut() {
+            let w = id / 64;
+            if m.len() <= w {
+                m.resize(w + 1, 0);
             }
+            m[w] |= 1 << (id % 64);
         }
     });
 }

@@ -21,7 +21,7 @@ use pliron::context::Ptr;
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::config::{bisect, bisect_count, config, env_set, reads_begin, reads_take, trace};
+use crate::config::{bisect, bisect_count, config, env_set, reads_begin, trace};
 use crate::*;
 
 /// Widest x64 vector register class the backend may use (128/256/512).
@@ -1855,7 +1855,7 @@ fn run_steps(p: &mut Pipe, check_each: bool) -> bool {
     for (&s, d) in sel.iter().zip(step_t) {
         *p.stats.timing.entry(s.name).or_default() += d;
     }
-    let reads = reads_take();
+    let reads = crate::config::reads_take_set();
     let draws = bisect_count() - draws0;
     // `armed` only decides whether `reads` is a real read set (disk
     // tier) or empty (mem tier, where in-process validation is
@@ -2035,10 +2035,7 @@ fn chain_stats(func: &Function) -> (usize, u64) {
 /// themselves (see `run_step`). `PLIRON_GIANT_MAX=<n>` overrides;
 /// `=0` disables the bail entirely.
 fn giant_max() -> usize {
-    if pliron_cfg::reads_open() {
-        return giant_max_env();
-    }
-    static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(giant_max_env);
+    static MAX: pliron_cfg::EnvMemo<usize> = pliron_cfg::EnvMemo::new(giant_max_env);
     *MAX
 }
 
@@ -2144,7 +2141,9 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     // `PLIRON_CHECK_REDUCIBLE=1`: name the step that first makes a
     // function's CFG irreducible (waffle's backend duplicates blocks for
     // those — docs/history/2026-10-27-wasm-size.md). Diagnostic only.
-    let check_red = crate::config::env_set("PLIRON_CHECK_REDUCIBLE");
+    static CHECK_RED: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| crate::config::env_set("PLIRON_CHECK_REDUCIBLE"));
+    let check_red = *CHECK_RED;
     let red_before = check_red && !crate::taildup::irreducible(&p.clctx.func);
     // `PLIRON_TRACE=pliron::step` prints `time.busy` per step×function on
     // span close; the step's real name is the span name (see trace.rs).
@@ -2165,27 +2164,16 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
     // (unrolled bodies seed `slp` pairs, rotations create back edges).
     // `PLIRON_NOSHAPE` disables the skip for A/B debugging;
     // `PLIRON_SHAPE_ONLY=<hex>` masks which bits gate (bisecting).
-    // These debug knobs are process-fixed; under a stepcache read window
-    // they must go through `config()` so the reads get recorded.
-    let (mask, noshape) = if pliron_cfg::reads_open() {
-        (
-            config()
-                .get("PLIRON_SHAPE_ONLY")
-                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-                .unwrap_or(u32::MAX),
-            env_set("PLIRON_NOSHAPE"),
-        )
-    } else {
-        static SHAPE_ONLY: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-            config()
-                .get("PLIRON_SHAPE_ONLY")
-                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-                .unwrap_or(u32::MAX)
-        });
-        static NOSHAPE: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| env_set("PLIRON_NOSHAPE"));
-        (*SHAPE_ONLY, *NOSHAPE)
-    };
+    // These debug knobs are process-fixed; `EnvMemo` records them in
+    // each stepcache read window.
+    static SHAPE_ONLY: pliron_cfg::EnvMemo<u32> = pliron_cfg::EnvMemo::new(|| {
+        config()
+            .get("PLIRON_SHAPE_ONLY")
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(u32::MAX)
+    });
+    static NOSHAPE: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| env_set("PLIRON_NOSHAPE"));
+    let (mask, noshape) = (*SHAPE_ONLY, *NOSHAPE);
     let req = s.shape & mask;
     let req_any = s.any & mask;
     // Only gated steps pay for the bits — `shape_bits` is version-cached,
@@ -2207,13 +2195,9 @@ fn run_step(p: &mut Pipe, s: &Step, an: &mut Analysis, slot: &mut std::time::Dur
         // changed the function — the bits are supposed to be necessary
         // conditions, so any mutation means the gate is wrong. The
         // function is restored so the pipeline keeps gated semantics.
-        let shape_check = if pliron_cfg::reads_open() {
-            env_set("PLIRON_SHAPE_CHECK")
-        } else {
-            static SHAPE_CHECK: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| env_set("PLIRON_SHAPE_CHECK"));
-            *SHAPE_CHECK
-        };
+        static SHAPE_CHECK: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| env_set("PLIRON_SHAPE_CHECK"));
+        let shape_check = *SHAPE_CHECK;
         if shape_check {
             let before = p.clctx.func.clone();
             let before_text = before.display().to_string();
