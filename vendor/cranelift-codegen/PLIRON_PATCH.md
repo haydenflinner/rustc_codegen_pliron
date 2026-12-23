@@ -5528,8 +5528,9 @@ rayon 1.1388x -> 1.1179x; httparse 1.4094x -> 1.4187x, all of it
 unconditional `b`s (a loop head moved onto a 64-byte line and the
 preheader jumps over its pad), csv +0.05%. Not a default yet.
 
-`PLIRON_NEGNOT=1` (2026-12-23, opt-in; `opts/pliron.isle`): `-(x + 1)`
+`PLIRON_NEGNOT` (2026-12-23, default on the same day, `=0` off; `opts/pliron.isle`): `-(x + 1)`
 is `~x`, one `mvn` for `ptr.sub(i + 1)`'s scaled `-(i + 1)`. Upstream
 has only the reverse rule. rayon 1.1388x -> 1.1129x (both knobs:
-1.0918x); httparse, csv and the held-out programs unchanged. Test
+1.0918x); httparse, csv and the held-out programs unchanged, the wasm
+bench module byte-identical. Test
 `pliron-clif-opt/tests/aarch64_exitpost.rs`.

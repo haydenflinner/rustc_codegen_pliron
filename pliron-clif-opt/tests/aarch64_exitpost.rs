@@ -1,5 +1,5 @@
-//! `PLIRON_EXITPOST` (vendored compile path, after the egraph) and
-//! `PLIRON_NEGNOT` (vendored egraph rule), both opt-in. Rayon's
+//! `PLIRON_EXITPOST` (vendored compile path, after the egraph, opt-in) and
+//! `PLIRON_NEGNOT` (vendored egraph rule, default on). Rayon's
 //! `partition_in_blocks` swap loop: the exit block read the counter's old
 //! value while the back edge passed the new one, so the two could not share
 //! a register (`b.ls exit; mov; b top`); and `ptr.sub(i + 1)` cost `add; neg`.

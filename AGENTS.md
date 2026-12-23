@@ -727,9 +727,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   into the header passes (a plain `p - 16` address became the kept value
   and every later `p` was `(p - 16) + 16`): the sort repro's partition
   loop 23 -> 21 instructions, but httparse 1.409x -> 1.428x.
-  `PLIRON_NEGNOT=1` (opt-in, vendored egraph): `-(x + 1)` is `~x`
-  (`ptr.sub(i + 1)`): rayon 1.139x -> 1.113x, the other crates and the
-  held-out programs unchanged. `PLIRON_EXITPOST=1` (opt-in, vendored
+  `PLIRON_NEGNOT` (vendored egraph, default on since 2026-12-23, `=0`
+  off): `-(x + 1)` is `~x` (`ptr.sub(i + 1)`): rayon 1.139x -> 1.113x,
+  the other crates and the held-out programs unchanged, the wasm bench
+  module byte-identical; x86-64 hashbrown -0.38%, the rest within 0.04%. `PLIRON_EXITPOST=1` (opt-in, vendored
   compile path, last post-egraph pass): a header parameter read in an exit
   block that its incremented value `a = p + c` dominates is read as
   `a - c`, so the back edge needs no copy and no split-edge jump (rayon's

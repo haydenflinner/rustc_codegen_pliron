@@ -878,8 +878,9 @@ inside loops too. Its use test was transitive, so it never fired on a
 counter that the back edge passes and the exit reads (core's
 `partition_lomuto_branchless_cyclic`, under every `sort_unstable`). Exact:
 rayon **1.196x -> 1.139x**, arrow **1.348x -> 1.321x**, csv 1.102x ->
-1.096x, the rest and held-out unchanged. Opt-in and measured:
-`PLIRON_NEGNOT` (`-(x + 1)` as `~x`, rayon 1.113x, nothing else moves),
+1.096x, the rest and held-out unchanged. `PLIRON_NEGNOT` (`-(x + 1)` as
+`~x`, rayon 1.113x, nothing else moves; default on since 2026-12-23).
+Opt-in and measured:
 `PLIRON_EXITPOST` (exit reads through the incremented IV, rayon 1.118x,
 httparse +0.66% in jumps over a loop pad; both together rayon 1.092x),
 `PLIRON_BUMPHOIST_CURSOR` (httparse +1.3%). Genus of the two unattributed

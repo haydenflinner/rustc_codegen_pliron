@@ -406,7 +406,7 @@
 (decl pure pliron_reduce_push_ok (Value) bool)
 (extern constructor pliron_reduce_push_ok pliron_reduce_push_ok)
 
-;; PLIRON (`PLIRON_NEGNOT`, opt-in): `-(x + 1)` is `~x`, one `mvn` instead of
+;; PLIRON (`PLIRON_NEGNOT`, default on since 2026-12-23, `=0` off): `-(x + 1)` is `~x`, one `mvn` instead of
 ;; `add; neg`. `ptr.sub(i + 1)` (rayon's `partition_in_blocks` reads
 ;; `r.sub(usize::from(*start_r) + 1)` twice a swap) scales `-(i + 1)`.
 ;; Upstream has the reverse (`-(~x)` is `x + 1`); in an e-class both stay
