@@ -87,6 +87,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // `PLIRON_UNROLL_EXITS` (`DEFAULT_VALUES`) httparse's `offsetnz` is
     // fully unrolled. Off switch: `PLIRON_UNROLL_SYM_NATIVE=0`.
     "PLIRON_UNROLL_SYM_NATIVE",
+    // 2026-12-23 (`docs/history/2026-12-23-image-resize.md`): `SLP_ACC`
+    // packs loop-carried lane accumulators (image's `horizontal_sample`,
+    // `filter_symmetric_row/column`) into one vector header param;
+    // `A64_FRINTA` makes `f32/f64::round` one aarch64 `frinta` instead of a
+    // libm call. image exact 1.842x -> 1.623x; held-out exact, the other
+    // nine popular crates and the wasm bench module unchanged. Stanzas
+    // `slpacc`, `frinta`. Off switches: `=0` each.
+    "PLIRON_SLP_ACC",
+    "PLIRON_A64_FRINTA",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`

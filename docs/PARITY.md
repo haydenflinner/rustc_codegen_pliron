@@ -845,6 +845,23 @@ computes the message schedule in batches ahead of the rounds; a
 standalone copy keeps the schedule interleaved and still spills 264
 against 29 (register pressure in an 80-round straight line).
 
+2026-12-23, later (`docs/history/2026-12-23-image-resize.md`; default on):
+`horizontal_sample` was not an inlining gap. LLVM's win is vectorizing
+the four channel accumulators (8 wide over the weights, the channels
+SLP'd in its remainder loop). `PLIRON_SLP_ACC` packs loop-carried lane
+accumulators into one vector header param, and `PLIRON_A64_FRINTA` makes
+`f32::round` one `frinta`: image exact **1.842x -> 1.623x** at db19c6ff
+(`horizontal_sample` 141.0M -> 105.0M, `filter_symmetric_row/column`
++12.1M -> +4.7M against LLVM, `roundf` gone). Held-out, the other nine
+crates and the wasm bench module are unchanged. Left: LLVM's 8-wide
+weight loop (+105M), `cast_pixels_by_layout` (+32M: Rgba -> Luma through
+`f32` buffers, scalar with per-pixel stack round trips where LLVM runs 4
+pixels a vector), fdeflate's `read_compressed` (+20M), the Paeth
+unfilter (+19M). rayon's 1.20x is pdqsort loop shape, not a cold
+callee. ruzstd's `#[cold] write_bits_64_cold`, inlined into its wrapper,
+is one: `PLIRON_INLINE_COLDONCE=1` gives zstd **1.265x -> 1.113x**, but
+costs protobuf +0.30% held-out, so it stays opt-in.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

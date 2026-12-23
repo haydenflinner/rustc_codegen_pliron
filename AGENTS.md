@@ -685,8 +685,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   -0.071%, html +0.020%, the rest within noise; the other nine popular
   crates unchanged. Stanza `pngfilt`;
   `docs/history/2026-12-23-image-httparse.md`.
-- `PLIRON_SLP_ACC=1` and `PLIRON_A64_FRINTA=1` (opt-in, 2026-12-23;
-  image's resize and blur). `SLP_ACC` (`slp.rs`, `run_acc`): loop-header
+- `PLIRON_SLP_ACC` and `PLIRON_A64_FRINTA` (default on since 2026-12-23,
+  `=0` off each; image's resize and blur). `SLP_ACC` (`slp.rs`, `run_acc`): loop-header
   params that accumulate one lane each (`t.0 += p[0] * w; .. t.3 += p[3]
   * w`, one op, one block, adjacent operand columns) become one vector
   param; the lanes are read with `extractlane` past the loop, the entry

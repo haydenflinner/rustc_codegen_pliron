@@ -437,7 +437,7 @@ t_pngfilt() {
 }
 
 t_frinta() {
-  # PLIRON_A64_FRINTA=1 (opt-in, 2026-12-23, aarch64): `f32::round` and
+  # PLIRON_A64_FRINTA (default on since 2026-12-23, aarch64): `f32::round` and
   # `f64::round` (ties away from zero) are one `frinta` (CLIF `a64_frinta`)
   # instead of a libm call. Output equals stock rustc's and a `trunc`-built
   # model over a sweep of f32 bit patterns, f64 edge cases and a
@@ -459,7 +459,7 @@ t_frinta() {
 }
 
 t_slpacc() {
-  # PLIRON_SLP_ACC=1 (opt-in, 2026-12-23): loop-carried lane accumulators
+  # PLIRON_SLP_ACC (default on since 2026-12-23): loop-carried lane accumulators
   # (`t.0 += p[0] * w; .. t.3 += p[3] * w`, image's `horizontal_sample`
   # and `filter_symmetric_row/column`) become one vector accumulator in the
   # loop header, read lane by lane past the loop. `col16` has four groups
