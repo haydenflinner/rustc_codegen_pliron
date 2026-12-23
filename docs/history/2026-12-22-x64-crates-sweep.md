@@ -35,16 +35,16 @@ that the macOS gates do not exercise x86-64 codegen broadly?
 
 37 crates in tier 3, 35 run (uiua and makepad could not be fetched).
 
-| crate | stock pass/fail | pass 1 `3c83dd8d` | pass 2 `2f8bb41b` | pass 4 `9618e961` | pass 4b `f22db40d` |
-|---|---|---|---|---|---|
+| crate | stock pass/fail | pass 1 `3c83dd8d` | pass 2 `2f8bb41b` | pass 4 `9618e961` | pass 4b `f22db40d` | pass 4d `1641d045` |
+|---|---|---|---|---|---|---|
 | 29 crates: ryu, itoa, lexical-core, memchr, aho-corasick, regex-syntax, regex-automata, regex, hashbrown, indexmap, smallvec, bytes, num-traits, num-bigint, sha2, blake3, crc32fast, miniz_oxide, unicode-normalization, rustfft, serde_json, crossbeam-{utils,epoch,deque,queue,channel}, parking_lot, rayon-core, rayon, toml | as pliron | ok, counts equal | | | |
 | libm 0.2.16 | 116/1 | ok 116/1 | | | |
 | png 0.18.1 | 77/14 | ok 77/14 | | | |
 | tokio 1.54.1 | 2330/1 | ok 2330/1 | | | |
 | lz4_flex 0.14.2 | 29/0 | ICE (A) | ok 29/0 | | |
 | prql | 543/15 | ICE (A) | ok 543/15 | | |
-| nushell | 3504/5 | ICE (A) | ICE (D) | env (OpenSSL) | OOM in `nu_plugin_polars` (H) |
-| rapier | 155/0 | ICE (B) | ICE (E) | ICE (G) | TIMEOUT, built past G |
+| nushell | 3504/5 | ICE (A) | ICE (D) | env (OpenSSL) | OOM in `nu_plugin_polars` (H) | ok 3504/5 |
+| rapier | 155/0 | ICE (B) | ICE (E) | ICE (G) | TIMEOUT, built past G | ok 155/0 |
 | rune | 608/2 | ICE (A) | ICE (E) | env (OpenSSL) | ok 608/2 |
 
 Pass 1 ran the whole tier. Passes 2 and 4 rerun only the crates that
@@ -65,6 +65,12 @@ OpenSSL.
   left".
 - nushell: one rustc was OOM-killed (H).
 
+Pass 4c (`8e3569a4`, H fixed) built all of nushell and hung in its
+`nu_command` tests (I). Pass 4d reran nushell and rapier at `1641d045`
+(I fixed, `--timeout 5400`, nushell's own 14400): both ok, counts equal
+to stock. Every crate of the tier that could be fetched now builds and
+passes as stock does.
+
 Root causes: A rangefold shared edge list, B vector `llvm.fma`, C
 non-power-of-two `Simd` (frontend, found on macOS), D x64 wide `select`,
 E lutcorr trampoline, F jumpthread repair (miscompile), G irunroll
@@ -76,8 +82,9 @@ vendored x64 backend, C in the rustc glue. F and I are the pliron-only
 test failures, both hangs. Only D is x86-64-specific; A showed only with the x86-64
 triple in the crates where it hit.
 
-**Pliron-only test failures: none in the crates.py roster.** In every
-crate that built, the pliron pass/fail counts equal stock's. Stock's own
+**Pliron-only test failures in the crates.py roster: one, fixed (I).**
+nushell's `str replace` hung in regex-automata at opt-level s. With it
+fixed, in every crate the pliron pass/fail counts equal stock's. Stock's own
 failures are environmental and appear on both sides: libm 1, png 14,
 tokio 1, prql 15.
 
@@ -96,8 +103,9 @@ fixed, pass 2 got further into nushell and rapier and hit two more (D,
 E): a crate's build stops at its first ICE, so each fix can expose the
 next crash. One more frontend crash, outside the x64 sweep, turned up
 while making B's regression test (C), and checking D's crate turned up
-a miscompile (F). All six root causes are fixed, each with a test that
-fails without its fix.
+a miscompile (F). Passes 4-4c added G (rapier, an ICE), H (nushell, a
+rustc over 32 GiB) and I (nushell, a hang). All nine root causes are
+fixed, each with a test that fails without its fix.
 
 ### A. rangefold0 left two branches sharing one argument list (4 crates)
 
@@ -486,7 +494,5 @@ then `PLIRON_CLIF=hir_can_consume_byte` before and after `tailrec`.
   verifier fails. No crate hit it.
 
 - uiua and makepad: no checkout available.
-- rapier with `--timeout 5400` (its pliron build alone takes over 30
-  minutes at 4 jobs).
-- nushell's suite with the H fix, at `--timeout` large enough for its
-  pliron build at 4 jobs (95 minutes to reach `nu_plugin_polars`).
+- Done in pass 4d: rapier (pliron 1820 s, inside `--timeout 5400`) and
+  nushell's suite (4503 s), both equal to stock.
