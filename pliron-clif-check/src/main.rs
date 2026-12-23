@@ -694,14 +694,32 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
         let (s, n) = v.split_once(',').unwrap_or((v.as_str(), "20"));
         (s.to_string(), n.parse::<usize>().unwrap_or(20))
     });
+    // `CLIF_CHECK_FNDUMP=<file>` (reporting only): after the last rep,
+    // one line per function: its file, CLIF instructions and blocks
+    // before the pipeline, then `step=ns` for every step that ran on it;
+    // with `CLIF_CHECK_COMPILE=1` also `compile=ns`, Cranelift's compile
+    // of the pipeline's output. For cost-against-size: does a step's time
+    // grow with the function, and faster than linearly?
+    let fndump = std::env::var("CLIF_CHECK_FNDUMP").ok();
+    let do_compile = std::env::var("CLIF_CHECK_COMPILE").is_ok_and(|v| v == "1");
+    let mut dump = String::new();
     for r in 0..reps {
         let t0 = std::time::Instant::now();
         let mut stats = Stats::default();
         let mut per_fn: Vec<(std::time::Duration, usize, usize)> = Vec::new();
+        let last = r + 1 == reps;
         for (i, (f, facts)) in corpus.iter().enumerate() {
             let insts = f.dfg.num_insts();
-            with_pipe(isa, f.clone(), facts, |p| {
+            let after = with_pipe(isa, f.clone(), facts, |p| {
                 pipeline::run_pipeline(p);
+                if last && fndump.is_some() {
+                    use std::fmt::Write as _;
+                    let rel = files[i].strip_prefix(dir).unwrap_or(&files[i]);
+                    let _ = write!(dump, "{}\t{insts}\t{}", rel.display(), f.layout.blocks().count());
+                    for (s, d) in p.stats.timing.iter() {
+                        let _ = write!(dump, "\t{s}={}", d.as_nanos());
+                    }
+                }
                 if let Some((s, _)) = &fntop {
                     let d = if s == "*" {
                         p.stats.timing.values().sum()
@@ -711,7 +729,18 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
                     per_fn.push((d, i, insts));
                 }
                 stats.merge(&*p.stats);
+                (do_compile && last && fndump.is_some()).then(|| p.clctx.func.clone())
             });
+            if let Some(func) = after {
+                let t = std::time::Instant::now();
+                let mut ctx = Context::for_function(func);
+                let ok = ctx.compile(isa, &mut cranelift_codegen::control::ControlPlane::default()).is_ok();
+                use std::fmt::Write as _;
+                let _ = write!(dump, "\tcompile={}", if ok { t.elapsed().as_nanos() } else { 0 });
+            }
+            if last && fndump.is_some() {
+                dump.push('\n');
+            }
         }
         let el = t0.elapsed();
         println!("rep {r}: {el:.2?} over {} fns", corpus.len());
@@ -725,6 +754,9 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
                 let pct = |x: std::time::Duration| 100.0 * x.as_secs_f64() / total.as_secs_f64().max(1e-9);
                 println!("  {d:>9.1?} {:>5.1}% {:>5.1}% {insts:>7} insts  {}", pct(*d), pct(run), files[*i].display());
             }
+        }
+        if let (Some(path), true) = (&fndump, last) {
+            let _ = std::fs::write(path, &dump);
         }
         if r + 1 == reps {
             println!(

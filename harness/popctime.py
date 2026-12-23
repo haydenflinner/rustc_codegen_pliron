@@ -16,7 +16,9 @@ the backend under test, from a clean target dir. Per side and run:
          waited-for descendants: in practice the biggest rustc)
   insn   (`--perf PERF`, Linux) user-space instructions retired by cargo
          and every process under it (`perf stat -e instructions:u`):
-         unlike cpu, not moved by other load on the host
+         unlike cpu, not moved by other load on the host; the JSON also
+         keeps `insn_k` (kernel instructions) and `faults` (minor page
+         faults), which an allocator setting moves
   text   `__text`/`.text` bytes of every rlib, dylib and binary cargo
          built (`release/deps`, or `release/build/*/*/out` in cargo's new
          layout; proc macros and build scripts included; `llvm-size`, as
@@ -87,7 +89,7 @@ def build(src, args, side, lib, jobs, tdir, perf=None):
     pf = None
     if perf:
         pf = tempfile.mktemp(prefix="popctime-perf-")
-        cmd = [perf, "stat", "-x,", "-e", "instructions:u", "-o", pf, "--"] + cmd
+        cmd = [perf, "stat", "-x,", "-e", "instructions:u,instructions:k,minor-faults", "-o", pf, "--"] + cmd
     t = time.time()
     p = subprocess.Popen(cmd, cwd=src, env=env, stdout=subprocess.DEVNULL,
                          stderr=subprocess.PIPE, text=True)
@@ -116,8 +118,13 @@ def build(src, args, side, lib, jobs, tdir, perf=None):
     if pf:
         for line in open(pf):
             f = line.strip().split(",")
-            if len(f) > 2 and f[2].startswith("instructions") and f[0].isdigit():
-                out["insn"] = int(f[0])
+            if len(f) > 2 and f[0].isdigit():
+                if f[2].startswith("instructions:u") or f[2] == "instructions":
+                    out["insn"] = int(f[0])
+                elif f[2].startswith("instructions:k"):
+                    out["insn_k"] = int(f[0])
+                elif f[2].startswith("minor-faults"):
+                    out["faults"] = int(f[0])
         os.unlink(pf)
     return out
 
@@ -160,6 +167,8 @@ def main():
                     print(f"{name} {side}: build failed\n{res['error']}")
                 else:
                     ins = f" insn {res['insn'] / 1e9:.1f}G" if "insn" in res else ""
+                    if "insn_k" in res:
+                        ins += f" insn:k {res['insn_k'] / 1e9:.2f}G faults {res.get('faults', 0)}"
                     print(f"{name} {side} run {r}: wall {res['wall']:.1f}s cpu {res['cpu']:.1f}s "
                           f"rss {res['rss'] / 2**20:.0f} MiB text {res['text']}{ins}", flush=True)
         rows[name] = {"version": ver, "runs": runs}
