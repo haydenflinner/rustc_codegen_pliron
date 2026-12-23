@@ -1176,6 +1176,16 @@ t_lowerfree() {
   for f in $out/lowerfree-off/*.o; do
     cmp $f $out/lowerfree-on/${f##*/} || { echo "lowerfree: ${f##*/} differs from the flags-off build" >&2; return 1; }
   done
+  # PLIRON_LOWERFREE_DBG: a -g build releases the Context too, having taken
+  # the variables' constant pieces and stack slots first; the objects
+  # (DWARF included) must not change.
+  rm -rf $out/lowerfree-goff $out/lowerfree-gon
+  PLIRON_LOWERFREE_DBG=0 rustc $BE --edition 2024 -O -g -C codegen-units=8 --emit obj --out-dir $out/lowerfree-goff tests/std/main.rs || return 1
+  PLIRON_LOWERFREE_DBG=1 PLIRON_TRACE=pliron::stats=info rustc $BE --edition 2024 -O -g -C codegen-units=8 --emit obj --out-dir $out/lowerfree-gon tests/std/main.rs 2> $out/lowerfree-g.log || { grep -E "error|panicked" $out/lowerfree-g.log | head -5 >&2; return 1; }
+  grep -q "lowerfree .*Context released" $out/lowerfree-g.log || { echo "lowerfree -g: nothing released" >&2; return 1; }
+  for f in $out/lowerfree-goff/*.o; do
+    cmp $f $out/lowerfree-gon/${f##*/} || { echo "lowerfree -g: ${f##*/} differs under PLIRON_LOWERFREE_DBG=1" >&2; return 1; }
+  done
   rustc $BE --edition 2024 -O -C codegen-units=8 tests/std/main.rs -o $out/lowerfree$exe || return 1
   [[ -n "$exe" ]] && return 0
   rustc --edition 2024 -O -C codegen-units=8 tests/std/main.rs -o $out/lowerfree-stock$exe || return 1

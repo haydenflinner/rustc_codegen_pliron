@@ -376,6 +376,9 @@ pub struct Lowered {
     va_asm: String,
     /// `-g`: each defined function's srcloc ranges (`State::dbg`).
     pub dbg_fns: Vec<crate::dwarf::FnLines>,
+    /// `-g` with `PLIRON_LOWERFREE_DBG`: [`dbg_const_pieces`], computed
+    /// before the `Context` it reads was released.
+    dbg_consts: Option<FxHashMap<u32, u64>>,
     /// `PLIRON_MERGEFN`: `(alias, target)`, a function whose body is
     /// identical to `target`'s, emitted as a second symbol on it
     /// (`ObjectModule::define_function_alias`, after `lower_module`).
@@ -562,6 +565,12 @@ fn lowerfree() -> bool {
     crate::env_is("PLIRON_LOWERFREE", "1")
 }
 
+/// `PLIRON_LOWERFREE_DBG` (opt-in, 2026-12-23): `LOWERFREE` in a `-g`
+/// native build too (see `lower_module`). Object bytes are unchanged.
+fn lowerfree_dbg() -> bool {
+    crate::env_is("PLIRON_LOWERFREE_DBG", "1")
+}
+
 /// `PLIRON_FMINMAX` (default on, `=0` off): `llvm.minnum`/`llvm.maxnum` on
 /// f32/f64 (and per native leaf on vectors) lower inline as `fmin`/`fmax` plus
 /// NaN selects instead of one `fminf`/`fmaxf` libcall per lane.
@@ -611,6 +620,7 @@ pub fn lower_to_object(
         verbatim_syms,
         custom_secs,
         dbg_fns,
+        dbg_consts,
         ..
     } = lw;
     // `\x01name` is LLVM's no-mangle marker: `obj_sym` already removed it at
@@ -660,7 +670,7 @@ pub fn lower_to_object(
             target_lexicon::Architecture::X86_64 => 6,
             _ => 29,
         };
-        let consts = dbg_const_pieces(ctx.get(), st);
+        let consts = dbg_consts.unwrap_or_else(|| dbg_const_pieces(ctx.get(), st));
         // Statics: their data symbols, when this object defines them.
         let gsyms: Vec<Option<object::write::SymbolId>> = d
             .globals
@@ -733,6 +743,9 @@ struct FnJob {
     id: FuncId,
     /// `-g`: variable slots' pieces, for slotprom (`dbglabel::DbgSlots`).
     dbg_slots: pliron_clif_opt::dbglabel::DbgSlots,
+    /// `-g` with `PLIRON_LOWERFREE_DBG`: [`dbg_slot_vars`], taken before
+    /// [`FnJob::shed`] drops the CLIF body it reads.
+    dbg_vars: Option<Vec<(u32, i64)>>,
     /// Minimum alignment of the definition in bytes (`State::fn_align`:
     /// `#[rustc_align]`, which rustc also applies to shims), 0 = none.
     align: u64,
@@ -841,6 +854,7 @@ impl FnJob {
             name,
             id,
             dbg_slots: Default::default(),
+            dbg_vars: None,
             align: 0,
             func,
             nonnull: FxHashSet::default(),
@@ -1720,6 +1734,11 @@ fn compile_job(j: &mut FnJob, clctx: &mut cranelift_codegen::Context, sh: &JobSh
         }
     }
     j.code = clctx.take_compiled_code();
+    if sh.shed && sh.dbg
+        && let Some(code) = &j.code
+    {
+        j.dbg_vars = Some(dbg_slot_vars(&clctx.func, code));
+    }
     if sh.shed && j.code.is_some() {
         j.shed(std::mem::replace(&mut clctx.func.params, ir::function::FunctionParameters::new()));
     } else {
@@ -3009,8 +3028,13 @@ pub fn lower_module(
         fn_names[id.index()] = d.name.clone().unwrap_or_default();
     }
     // `PLIRON_LOWERFREE`: everything below phase (A) that reads `ctx` or a
-    // job's CLIF body is `-g`-only.
-    let free_ctx = lowerfree() && st.dbg.is_none();
+    // job's CLIF body is `-g`-only: the constant pieces of variables
+    // (`dbg_const_pieces`, `ctx.dbg_notes`) and each function's variable
+    // slots (`dbg_slot_vars`, its CLIF). `PLIRON_LOWERFREE_DBG` takes both
+    // early (the pieces before the release, the slots before a job sheds
+    // its body), so a `-g` build frees the `Context` too.
+    let free_ctx = lowerfree() && (st.dbg.is_none() || lowerfree_dbg());
+    let mut dbg_consts = None;
     // `PLIRON_FASTCC` (aarch64, default on via `DEFAULT_ON`; `=0` off):
     // per-callee clobber sets, see [`fastcc_compile`]. Off under hot
     // reload (calls go through patchable thunks) and in instrumented PGO
@@ -3376,6 +3400,7 @@ pub fn lower_module(
                     name: n.clone(),
                     id,
                     dbg_slots,
+                    dbg_vars: None,
                     align: st.fn_align.get(n.as_str()).copied().unwrap_or(0),
                     func: std::mem::replace(&mut clctx.func, ir::Function::new()),
                     nonnull,
@@ -3498,6 +3523,9 @@ pub fn lower_module(
         }
     }
     if free_ctx {
+        if st.dbg.is_some() {
+            dbg_consts = Some(dbg_const_pieces(ctx_slot.get(), st));
+        }
         let t = std::time::Instant::now();
         ctx_slot.release();
         pliron_cfg::jearena::purge_at(2);
@@ -3690,7 +3718,7 @@ pub fn lower_module(
                     .filter(|r| !r.loc.as_abs().is_default())
                     .map(|r| (r.start, r.end, r.loc.as_abs().bits()))
                     .collect(),
-                vars: dbg_slot_vars(&j.func, code),
+                vars: j.dbg_vars.clone().unwrap_or_else(|| dbg_slot_vars(&j.func, code)),
                 labels: dbg_label_ranges(&**isa, code),
             });
         }
@@ -3862,6 +3890,7 @@ pub fn lower_module(
         ),
         va_asm,
         dbg_fns,
+        dbg_consts,
         aliases,
     }
 }
@@ -4856,6 +4885,7 @@ pub fn lower_clif_wasm(
                 name: n.clone(),
                 id,
                 dbg_slots: Default::default(),
+                dbg_vars: None,
                 align: st.fn_align.get(n.as_str()).copied().unwrap_or(0),
                 func: std::mem::replace(&mut clctx.func, ir::Function::new()),
                 nonnull,
