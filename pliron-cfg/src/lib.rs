@@ -42,6 +42,13 @@ pub struct PassConfig {
 /// 2026-10-28-overnight.md.
 // r[impl par.cfg.defaults]
 pub const DEFAULT_ON: &[&str] = &[
+    // 2026-12-22 (`docs/history/2026-12-22-a64-crypto.md`): the aarch64
+    // crypto intrinsics (AES, SHA-1, SHA-256, SHA-512, PMULL) as `a64_*`
+    // CLIF ops, one instruction each, and stdarch's `sha2`/`sha3` wrappers
+    // inline into callers with the feature. sha2 driver 5.83x -> 1.51x LLVM
+    // instructions, 2.45x -> 1.017x cycles. Stanza `a64crypto`. Off switch:
+    // `PLIRON_A64_CRYPTO=0` (the `.word` stub calls).
+    "PLIRON_A64_CRYPTO",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`
