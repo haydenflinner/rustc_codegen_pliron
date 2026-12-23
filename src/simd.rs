@@ -1742,6 +1742,24 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 }
                 Some(self.build_vec(ret, out))
             }
+            "llvm.x86.ssse3.pmul.hr.sw.128" | "llvm.x86.avx2.pmul.hr.sw" => {
+                // PMULHRSW: ((sext(a) * sext(b) >> 14) + 1) >> 1, the low 16
+                // bits (Intel SDM; -32768 * -32768 wraps to -32768). zune-jpeg's
+                // AVX2 IDCT; it was a `ud2` stub (image on x86-64, 2026-12-23).
+                let (i32t, i16t) = (self.type_i32(), self.type_i16());
+                let (sh14, one) = (self.const_i32(14), self.const_i32(1));
+                let (xs, ys) = (self.arg_lanes(&args[0]), self.arg_lanes(&args[1]));
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, y) in xs.into_iter().zip(ys) {
+                    let (xw, yw) = (self.sext(x, i32t), self.sext(y, i32t));
+                    let p = self.mul(xw, yw);
+                    let t = self.ashr(p, sh14);
+                    let t = self.add(t, one);
+                    let t = self.ashr(t, one);
+                    out.push(self.trunc(t, i16t));
+                }
+                Some(self.build_vec(ret, out))
+            }
             "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
                 if self.native_128(ret) {
                     return Some(self.intrinsic("pliron.vpmaddwd", ret, &[a(0), a(1)]));

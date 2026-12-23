@@ -8,7 +8,7 @@
 # Links with the pure-Rust `wild` linker when it is on PATH (cargo install wild-linker).
 # --only runs only the comma-listed test names:
 #   nostd std unwind asm unroll licm loadpre pairfuse zext128 shani atomic128 edgespec cparm celim
-#   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair pmull rshrn bcheck unswitch slotmerge bittab polsw tailrec
+#   punroll icmpfold coldargs coldcopy fastcc scopedna neonpair pmull rshrn pmulhrsw bcheck unswitch slotmerge bittab polsw tailrec
 #   sroa spills slotpromlt byvalhome inlinecm inlinelean closurehint inlinev8cap maskelimloop wasmv128 retattr facts loopalign commute xpack loopvec proc_macro lto wasm pgo
 #   o0std mcrdwrap sretnosync shrinkwrap sibcall mergefn fnalign x18 halfclob vecfma regionsplit evictspan bigtmp fragcopyout bbnn booltrunc
 #   partinline solecopy srcfwd rustfacts nopcopy pwritecut smallmem repart memstride copyleaf
@@ -328,6 +328,17 @@ t_rshrn() {
   rustc $BE --edition 2021 -O tests/rshrn/main.rs -o $out/rshrn$exe || return 1
   diff <($out/rshrn-stock$exe) <($out/rshrn$exe) || { echo "rshrn: output differs" >&2; return 1; }
   $out/rshrn$exe | grep -q "mismatches 0$" || { echo "rshrn: differs from the scalar model" >&2; return 1; }
+}
+
+t_pmulhrsw() {
+  # `_mm_mulhrs_epi16` / `_mm256_mulhrs_epi16` against a scalar model, and
+  # the output equals stock rustc's. Both were `ud2` stubs until 2026-12-23:
+  # zune-jpeg's AVX2 IDCT died with SIGILL (image on x86-64).
+  case "$(rustc -vV | sed -n 's/host: //p')" in x86_64-*) ;; *) return 0 ;; esac
+  rustc --edition 2021 -O tests/pmulhrsw/main.rs -o $out/pmulhrsw-stock$exe || return 1
+  rustc $BE --edition 2021 -O tests/pmulhrsw/main.rs -o $out/pmulhrsw$exe || return 1
+  diff <($out/pmulhrsw-stock$exe) <($out/pmulhrsw$exe) || { echo "pmulhrsw: output differs" >&2; return 1; }
+  $out/pmulhrsw$exe | grep -q "mismatches 0$" || { echo "pmulhrsw: differs from the scalar model" >&2; return 1; }
 }
 
 t_trapwarn() {
@@ -3003,6 +3014,7 @@ want scopedna && t_scopedna
 want neonpair && t_neonpair
 want pmull && t_pmull
 want rshrn && t_rshrn
+want pmulhrsw && t_pmulhrsw
 want a64crypto && t_a64crypto
 want trapwarn && t_trapwarn
 want a64tbl && t_a64tbl
