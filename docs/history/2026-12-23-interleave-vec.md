@@ -158,3 +158,47 @@ and 6 mask loads from the constant pool. That is phase 3's target.
   emission (phase 3) replaces the whole gather.
 - `horizontal_sample` (105M, which LLVM inlines into `resize`): its gap
   is the per-output epilogue and the tap loop, not `ld4` alone.
+
+## Image's own luma loop (evening)
+
+The repro vectorizes; image's `clamp_rgb_luma` loop inside
+`cast_pixels_by_layout::<u8, u8>` does not. Each blocker, peeled in
+probe builds (none landed unless said):
+
+1. The `Option<&[f32; 3]>` null test. After `unroll2` it reads
+   `select(1, p, 0) == 0`, `p` a parameter of the zip's join, which
+   re-tests the dominating `i < n` (`brif v1479`) that chose `0` or
+   `slot + 12*i`. `split_rejoin_tests` refuses it (the exit has other
+   predecessors). `brthread` inside `unroll2` threads the `None` edge to
+   the exit; then `p` is `slot + 12*i` with a deleted inbounds base, which
+   only the `ext` `NonNull` (`tomb_pair`, as `nfold2` builds it) proves:
+   `with_sites_nodt` has no `deref` map. With both the test goes.
+2. A re-test of `i < n` the header's branch already decided (a bare
+   `brif` block left once licm empties it). `brthread` again ahead of
+   loopvec removes it.
+3. The coefficients: `store.i64` of a `[f32; 2]` word into the closure's
+   slot each trip, read back as two `f32`s. A narrowing pun in `loadfwd`
+   (`f32` from one half of a wider integer store) forwards them, but it
+   costs `horizontal_sample::<Rgba<u8>>` 105.0M -> 139.4M (+34M; it broke
+   something the tap loop needed, not looked into), so it is out.
+4. A loop-carried `f32` param whose back-edge value is the coefficient
+   and whose only use is past the loop (`array::IntoIter` state):
+   `non-linear param`. Not solved.
+5. loopvec's budget: `MAX_CONV = 4` conversions per function, and the
+   function has one loop per colour layout in each `match` arm. The first
+   four arms (other layouts) took it, so the luma loop and the RGBA -> RGB
+   copy were never planned. `PLIRON_LOOPVEC_CONV=<n>` (new knob) raises
+   it: at 8 (16 gives the same) image exact 340.79M -> 337.46M
+   (**1.3944x**), `cast_pixels_from_subpixels` 3.93M -> 0.61M,
+   `horizontal_sample` unchanged. Under the default knobs `=8` changes
+   nothing in image (368.30M -> 368.35M: the copy needs `VEC_ILV`),
+   held-out within 0.03% (compression -0.031%, the rest within 2k),
+   rayon and arrow identical; 12 corpus functions change (11 are
+   `core::slice::sort` in clcg), std and clcg replay clean under
+   `PLIRON_VERIFY=full`. It stays opt-in with the interleave knobs.
+
+With 1 and 2 on and 3, 4 open, `cast_pixels_by_layout` was 16.3M ->
+17.3M (the threaded code without the vector loop), so 1 and 2 wait for
+4. The luma loop is about 9M of image's 95M gap; the remaining work is
+4 (a "last value" param: exit value `select(trips > 0, X, entry)`), then
+1-3 as knobs.

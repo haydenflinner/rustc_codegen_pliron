@@ -40,6 +40,10 @@ use crate::proots;
 /// Loops analyzed per function (`PLIRON_LOOPVEC_LOOPS` — state-machine
 /// fns like miniz's `decompress` have 40+; parents burn budget).
 const MAX_LOOPS: usize = 16;
+/// Conversions per function (`PLIRON_LOOPVEC_CONV`). image's
+/// `cast_pixels_by_layout` has one loop per colour layout in each `match`
+/// arm: the first four arms took the budget, the hot RGBA -> RGB copy
+/// (`cast_pixels_from_subpixels`) stayed scalar.
 const MAX_CONV: usize = 4;
 /// Sanity bound on insts scanned per loop.
 const MAX_OPS: usize = 64;
@@ -6712,6 +6716,9 @@ pub fn run(
     let max_loops = crate::env_get("PLIRON_LOOPVEC_LOOPS")
         .and_then(|s| s.parse().ok())
         .unwrap_or(MAX_LOOPS);
+    let max_conv = crate::env_get("PLIRON_LOOPVEC_CONV")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(MAX_CONV);
     for lp in loops.into_iter().take(max_loops) {
         // PGO: measured-dead loop — vector clones are pure code size.
         if prof.get(&la.loop_header(lp)) == Some(&0) {
@@ -6766,7 +6773,7 @@ pub fn run(
         apply(func, &p, pty, x64);
         done.push(p.h);
         n += 1;
-        if n >= MAX_CONV {
+        if n >= max_conv {
             break;
         }
     }

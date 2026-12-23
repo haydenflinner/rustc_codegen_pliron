@@ -883,7 +883,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   `ireduce`d lanes (`narrow_lanes`: one byte shuffle and a scalar store)
   and `a64_frinta` is a lane op (vendored: vector `frinta`). All five:
   image exact 1.4081x; held-out as with three (blind-sig moves 0.1-0.2%
-  between builds). Tests `pliron-clif-opt/tests/loopvec_narrowld.rs`;
+  between builds). `PLIRON_LOOPVEC_CONV=<n>` (opt-in, default 4): loopvec
+  converts up to `n` loops a function; image's `cast_pixels_by_layout`
+  has one loop per layout arm and the first four took the budget. With
+  the five knobs `=8` is image 1.4081x -> 1.3944x (the RGBA -> RGB copy
+  vectorizes); alone, and on held-out, rayon and arrow, it changes
+  nothing (12 corpus functions, 11 of them `core::slice::sort`). Tests
+  `pliron-clif-opt/tests/loopvec_narrowld.rs`;
   `docs/history/2026-12-23-interleave-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
