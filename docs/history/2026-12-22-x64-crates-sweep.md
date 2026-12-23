@@ -69,10 +69,11 @@ Root causes: A rangefold shared edge list, B vector `llvm.fma`, C
 non-power-of-two `Simd` (frontend, found on macOS), D x64 wide `select`,
 E lutcorr trampoline, F jumpthread repair (miscompile), G irunroll
 carrying a promoted slot out of a loop (found and fixed in the
-popular-crates lane, `8dcf94b0`), H whole-program IR merge under `-Clto=thin` (memory). A and E are
+popular-crates lane, `8dcf94b0`), H whole-program IR merge under `-Clto=thin` (memory), I tailrec
+missing a value alias of an entry param (a hang, `1641d045`). A and E are
 crashes in optimization passes, B in the CLIF lowering, D in the
-vendored x64 backend, C in the rustc glue. F is the one pliron-only
-test failure. Only D is x86-64-specific; A showed only with the x86-64
+vendored x64 backend, C in the rustc glue. F and I are the pliron-only
+test failures, both hangs. Only D is x86-64-specific; A showed only with the x86-64
 triple in the crates where it hit.
 
 **Pliron-only test failures: none in the crates.py roster.** In every
@@ -418,6 +419,64 @@ nothing.
 Open: a program as large as nushell built with `lto = true` would still
 merge. A budget on the decoded IR, falling back to the native link,
 would cover that.
+
+### I. tailrec kept a use of an entry param through a value alias (nushell, a hang)
+
+Pass 4c (`8e3569a4`, H fixed) built all of nushell. In its test run the
+`nu_command` unit tests stopped making progress: one worker at 100% CPU
+for over 15 minutes, where stock's whole binary takes seconds. gdb on the
+live process:
+
+```
+#0  regex_automata::meta::prefix::hir_can_consume_byte
+#1  regex_automata::meta::prefix::hir_can_consume_byte::{closure#0}
+#2  <core::slice::Iter<Hir> as Iterator>::any::<..>
+#3  regex_automata::meta::prefix::hir_can_consume_byte
+#4  regex_automata::meta::reverse_suffix::has_no_earlier_match
+#5  <regex_automata::meta::strategy::ReverseSuffix>::new
+ ...
+#9  fancy_regex::compile::compile_inner_from_hir
+ ...
+#15 <nu_command::strings::str_::replace::Matcher>::new
+```
+
+The test is `strings::str_::replace::tests::test_examples`; the pliron
+`nu` binary hangs on `'my_library.rb' | str replace -r '(.+).rb' 'x'`.
+Standalone: a binary with only regex-automata 0.4.16 calling
+`meta::Regex::new("(.+).rb")` hangs on both x86-64 and aarch64 when
+regex-automata goes through pliron at `opt-level` 1, s or z (nushell's
+profile is `s`), and passes at 2 and 3 and under stock. LTO makes no
+difference. `PLIRON_TAILREC=0` cures it.
+
+`hir_can_consume_byte` matches on `HirKind`; the `Capture` arm returns
+`hir_can_consume_byte(&capture.sub, byte)`, and-ed with 1 in the shared
+return block. tailrec makes that a loop: it moves the entry block into a
+header with an accumulator and renames the entry params to the header's.
+The rename compared operands literally, and the entry block read the
+`hir` param through an alias (`v2 -> v0`). The header kept loading the
+first call's tag, `licm` then hoisted the load as invariant, and the
+`Capture` edge became `and w19, w19, #1; b <dispatch>`. At opt-level 1/s/z
+the byte argument lives in a slot (the `any` closure takes `&byte`) and the
+call keeps the tail shape tailrec looks for; at 2/3 the code differs.
+
+Fix (`1641d045`): `tailrec::rename` also renames every operand that
+resolves to the param. Test `pliron-clif-opt/tests/tailrec_alias.rs` (a
+list walk with an `and` accumulator reading its param through an alias;
+it fails without the fix). Latent since tailrec landed (`0b5e1d4d`,
+2026-10-11): any self-recursive function with an accumulator and an
+aliased entry param. The CLIF corpora did not show it: the interpreter
+diff runs a bounded number of steps and the corpus functions that hit it
+are not run to completion.
+
+How it was narrowed, and one trap: the first probe deleted cargo's old
+`deps/` paths, which this cargo (build-dir layout,
+`release/build/<pkg>/`) does not use, so env-only changes
+(`PLIRON_OPT_FNS`, `PLIRON_TAILREC`) did not rebuild regex-automata and
+read as "no effect". Only profile changes, which change cargo's hash,
+were real. With the right path, `PLIRON_OPT_FNS=0..0` and
+`PLIRON_TAILREC=0` both pass. The hot loop came from `sample` and
+`llvm-objdump` (a jump table entry that jumps back to its own dispatch),
+then `PLIRON_CLIF=hir_can_consume_byte` before and after `tailrec`.
 
 ## What is left
 
