@@ -1329,6 +1329,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   before its CLIF body is shed, so DWARF does not hold either. ripgrep's
   `rg` crate (`debug = 1`) peak RSS 868 -> 781 MiB, objects byte-identical
   (stanza `lowerfree`, `-g` leg); `docs/history/2026-12-22-popular-crates.md`.
+- `PLIRON_DBGCOMPACT` (default on since 2026-12-23, `=0` off; `-g`) — after
+  the IR passes, `dbg::compact` keeps only the source locations an op,
+  block, decl or variable piece names (with their `inlined_at` chains),
+  renumbers them in order and drops the intern map: most of what
+  `DbgInfo::inline_at` made belongs to deleted copies. ripgrep's `rg`
+  crate: 1.29M -> 440k locations (about 100 -> 10 MiB of tables), peak
+  RSS 696 -> 687 MiB (the peak is in the IR passes), objects
+  byte-identical (stanza `dbgcompact`). Since 2026-12-23 lowering also
+  puts a `-g` function's srclocs on base 0: Cranelift stores them as
+  offsets from the first, and an id one below it was the "none" offset
+  (`lower::set_dbg_srcloc`).
 - `PLIRON_MEMFAST_STRIDE` (default on since 2026-12-21, `=0` off) — a
   runtime-size copy whose size is a known multiple of a stride (`len *
   size_of::<T>()`; `clif_stride` in `lower.rs` reads it from the size's
