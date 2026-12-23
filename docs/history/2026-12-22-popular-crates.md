@@ -352,10 +352,42 @@ image -0.006% and tokio unchanged against `6801e3d1`'s table. First failing: the
 
 ### Correctness, x86-64 Linux
 
-rayon, blake3, sha2 and tokio are in tiers 1-2 of the x86-64 crash sweep
-(`2026-12-22-x64-crates-sweep.md`), all equal to stock there. The tier-4
-crates have not run on x86-64 yet: big-vps was down from about 23:00 to
-00:17 UTC, and the sweep's own pass 4 runs first.
+big-vps (i7-7700), `harness/crates.py --tier 4 --only-tier 4 --deps
+pliron --jobs 1`, one crate at a time with `CARGO_BUILD_JOBS=4`. rayon,
+blake3, sha2 and tokio are in tiers 1-2 of the x86-64 crash sweep
+(`2026-12-22-x64-crates-sweep.md`), all equal to stock there.
+
+| crate | stock pass/fail | pliron pass/fail | verdict |
+|---|---|---|---|
+| ripgrep 16.0.0 | 1388/0 | 1388/0 | ok (`f22db40d`) |
+| zstd 0.14.6 | 104/0 | 104/0 | ok (`f22db40d`) |
+| image 0.25.10 | 361/1 | 361/1 | ok (`8e3569a4`), after the fix below |
+| polars-core 0.55.2 | 106/2 | 106/2 | ok (`f22db40d`) |
+| csv 1.4.0 | 280/41 | 280/41 | ok (`f22db40d`) |
+| httparse 1.10.1 | 369/0 | 369/0 | ok (`f22db40d`) |
+
+Test-suite wall time (build included, `--deps pliron`), stock -> pliron:
+ripgrep 233 -> 361 s, zstd 132 -> 147 s, image 1072 -> 1230 s, polars
+841 -> 1077 s, csv 37 -> 46 s, httparse 73 -> 70 s. These are crates.py
+timings on a shared host, not ctime measurements.
+
+image's one failure on both sides is `check_references`
+(`tests/reference_images.rs:310`, an `anim.webp` frame hash), with the
+same message under stock: not a backend bug.
+
+#### image on x86-64: `pmulhrsw` was a `ud2` stub (`8e3569a4`)
+
+At `f22db40d` image's unit tests, `tests/limits.rs` and
+`tests/truncate_images.rs` died with SIGILL (pliron 66/1, pliron-only 3).
+The build warned once: `no lowering for the intrinsic
+llvm.x86.avx2.pmul.hr.sw`. zune-jpeg's AVX2 IDCT uses `_mm256_mulhrs_epi16`,
+the x86 counterpart of the `rshrn` stub above. Both forms
+(`llvm.x86.ssse3.pmul.hr.sw.128`, `llvm.x86.avx2.pmul.hr.sw`) are now
+`((sext a * sext b >> 14) + 1) >> 1` per lane, truncated to `i16`.
+Stanza `pmulhrsw` (x86-64 hosts) checks both against a scalar model over
+edge values and 500 random pairs and against stock's output. With the
+`f22db40d` dylib the binary dies with SIGILL. No other `trapwarn` warning
+appears in any x86-64 crate log of the sweep or of this tier.
 
 ### Compile cost, macOS aarch64 (`6801e3d1`)
 
