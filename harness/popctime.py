@@ -14,6 +14,9 @@ the backend under test, from a clean target dir. Per side and run:
   cpu    user + system time of cargo and every rustc it ran (`wait4`)
   rss    the largest peak RSS among them (`wait4`'s `ru_maxrss` covers the
          waited-for descendants: in practice the biggest rustc)
+  insn   (`--perf PERF`, Linux) user-space instructions retired by cargo
+         and every process under it (`perf stat -e instructions:u`):
+         unlike cpu, not moved by other load on the host
   text   `__text`/`.text` bytes of every rlib, dylib and binary cargo
          built (`release/deps`, or `release/build/*/*/out` in cargo's new
          layout; proc macros and build scripts included; `llvm-size`, as
@@ -29,7 +32,7 @@ binary crate, from the git checkout `harness/crates.py` fetches.
 
 Output: a markdown table on stdout and target/popctime/popctime.json.
 """
-import argparse, json, os, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, json, math, os, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "harness"))  # `-I` leaves the script dir out
@@ -68,7 +71,7 @@ def scratch(name, ver, feats):
     return d, []
 
 
-def build(src, args, side, lib, jobs, tdir):
+def build(src, args, side, lib, jobs, tdir, perf=None):
     shutil.rmtree(tdir, ignore_errors=True)
     env = dict(os.environ, RUSTUP_TOOLCHAIN=TOOLCHAIN, CARGO_TARGET_DIR=tdir,
                CARGO_INCREMENTAL="0", RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
@@ -81,6 +84,10 @@ def build(src, args, side, lib, jobs, tdir):
     else:
         env["RUSTFLAGS"] = ""
     cmd = ["cargo", "build", "--release", "-j", str(jobs)] + args
+    pf = None
+    if perf:
+        pf = tempfile.mktemp(prefix="popctime-perf-")
+        cmd = [perf, "stat", "-x,", "-e", "instructions:u", "-o", pf, "--"] + cmd
     t = time.time()
     p = subprocess.Popen(cmd, cwd=src, env=env, stdout=subprocess.DEVNULL,
                          stderr=subprocess.PIPE, text=True)
@@ -104,8 +111,15 @@ def build(src, args, side, lib, jobs, tdir):
             if f.endswith((".rlib", ".dylib", ".so")) or \
                     ("." not in f and os.access(q, os.X_OK) and os.path.isfile(q)):
                 objs.append(q)
-    return {"wall": wall, "cpu": ru.ru_utime + ru.ru_stime, "rss": rss,
-            "text": text_bytes(objs), "units": len(objs)}
+    out = {"wall": wall, "cpu": ru.ru_utime + ru.ru_stime, "rss": rss,
+           "text": text_bytes(objs), "units": len(objs)}
+    if pf:
+        for line in open(pf):
+            f = line.strip().split(",")
+            if len(f) > 2 and f[2].startswith("instructions") and f[0].isdigit():
+                out["insn"] = int(f[0])
+        os.unlink(pf)
+    return out
 
 
 def main():
@@ -115,6 +129,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--dylib", default="")
     ap.add_argument("--json", default=os.path.join(OUT, "popctime.json"))
+    ap.add_argument("--perf", default="", help="perf binary: also count instructions:u")
     a = ap.parse_args()
     ext = "dylib" if sys.platform == "darwin" else "so"
     raw = os.path.abspath(a.dylib) if a.dylib else \
@@ -139,29 +154,45 @@ def main():
             order = ("stock", "pliron") if r % 2 == 0 else ("pliron", "stock")
             for side in order:
                 tdir = os.path.join(OUT, "target", f"{name}-{side}")
-                res = build(src, args, side, lib, a.jobs, tdir)
+                res = build(src, args, side, lib, a.jobs, tdir, a.perf or None)
                 runs[side].append(res)
                 if "error" in res:
                     print(f"{name} {side}: build failed\n{res['error']}")
                 else:
+                    ins = f" insn {res['insn'] / 1e9:.1f}G" if "insn" in res else ""
                     print(f"{name} {side} run {r}: wall {res['wall']:.1f}s cpu {res['cpu']:.1f}s "
-                          f"rss {res['rss'] / 2**20:.0f} MiB text {res['text']}", flush=True)
+                          f"rss {res['rss'] / 2**20:.0f} MiB text {res['text']}{ins}", flush=True)
         rows[name] = {"version": ver, "runs": runs}
     os.makedirs(os.path.dirname(a.json), exist_ok=True)
     json.dump({"dylib": lib, "jobs": a.jobs, "rows": rows}, open(a.json, "w"), indent=1)
     med = lambda rs, k: statistics.median(r[k] for r in rs) if rs and all(k in r for r in rs) else None
-    print("\n| crate | wall stock | wall pliron | wall x | cpu x | rss stock MiB | rss x | text stock | text x |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    keys = ["wall", "cpu", "rss", "text"] + (["insn"] if a.perf else [])
+    hdr = "| crate | wall stock | wall pliron | wall x | cpu x | rss stock MiB | rss x | text stock | text x |"
+    if a.perf:
+        hdr += " insn stock | insn x |"
+    print("\n" + hdr)
+    print("|---" * (hdr.count("|") - 1) + "|")
+    logs = {k: [] for k in keys}
     for name, row in rows.items():
         s, p = row["runs"]["stock"], row["runs"]["pliron"]
-        vals = {k: (med(s, k), med(p, k)) for k in ("wall", "cpu", "rss", "text")}
+        vals = {k: (med(s, k), med(p, k)) for k in keys}
         if any(v[0] is None or v[1] is None for v in vals.values()):
             print(f"| {name} {row['version']} | build failed |")
             continue
+        for k in keys:
+            logs[k].append(math.log(vals[k][1] / vals[k][0]))
         x = lambda k: f"{vals[k][1] / vals[k][0]:.3f}"
-        print(f"| {name} {row['version']} | {vals['wall'][0]:.1f}s | {vals['wall'][1]:.1f}s | {x('wall')} "
-              f"| {x('cpu')} | {vals['rss'][0] / 2**20:.0f} | {x('rss')} | {vals['text'][0]} | {x('text')} |")
-
+        line = (f"| {name} {row['version']} | {vals['wall'][0]:.1f}s | {vals['wall'][1]:.1f}s | {x('wall')} "
+                f"| {x('cpu')} | {vals['rss'][0] / 2**20:.0f} | {x('rss')} | {vals['text'][0]} | {x('text')} |")
+        if a.perf:
+            line += f" {vals['insn'][0] / 1e9:.1f}G | {x('insn')} |"
+        print(line)
+    if logs["wall"]:
+        g = lambda k: f"**{math.exp(sum(logs[k]) / len(logs[k])):.3f}**"
+        line = (f"| **geomean ({len(logs['wall'])})** | | | {g('wall')} | {g('cpu')} | | {g('rss')} | | {g('text')} |")
+        if a.perf:
+            line += f" | {g('insn')} |"
+        print(line)
 
 if __name__ == "__main__":
     main()
