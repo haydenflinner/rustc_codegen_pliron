@@ -102,6 +102,9 @@ vector code with all three, scalar without).
 
 ## What is left of image's filters
 
+(Corrected 2026-12-23: Avg and Paeth are pure `u8` in png 0.18 and the
+widening reduction already existed; see `2026-12-23-image-httparse.md`.)
+
 `filter_internal`'s other arms and `filter`'s adaptive scoring widen:
 Avg is `(a + b) / 2` through `u16` (LLVM `uhadd`), Paeth takes `i16`
 absolute differences (`uabd` / `cmhi` selects), `sum_buffer` sums

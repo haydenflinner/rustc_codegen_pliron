@@ -166,12 +166,23 @@ fn bool_merge(func: &Function, arms: &[&Arm]) -> bool {
 /// list into it. Each hop's pure body joins `clone` and its params join
 /// `psub`; intermediate results remap through `emit_arm`'s value map.
 fn resolve_arm(func: &Function, tgt: Block, edge: &[BlockArg]) -> Option<Arm> {
+    resolve_arm_to(func, tgt, edge, None)
+}
+
+/// `resolve_arm`, stopping the forwarder walk at `stop` (a triangle's
+/// near merge: the other arm's own target).
+fn resolve_arm_to(
+    func: &Function,
+    tgt: Block,
+    edge: &[BlockArg],
+    stop: Option<Block>,
+) -> Option<Arm> {
     let mut cur = tgt;
     let mut cur_edge: SmallVec<[BlockArg; 8]> = SmallVec::from_slice(edge);
     let mut chain = SmallVec::new();
     let mut clone = SmallVec::new();
     let mut psub = SmallVec::new();
-    while chain.len() < 8 {
+    while chain.len() < 8 && Some(cur) != stop {
         let Some(jmp) = func.layout.last_inst(cur) else {
             break;
         };
@@ -830,6 +841,14 @@ thread_local! {
 
 /// `tables`: convert `br_table`→selects. Off on wasm (V8 has a real
 /// `br_table`; `PLIRON_IFCONV_TABLE=0|1` overrides).
+/// `PLIRON_IFCONV_TRI=1`: a triangle merges at its join even when the
+/// join is a pure forwarder (see the use in `run`).
+fn tri_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_IFCONV_TRI", "1"));
+    *ON
+}
+
 pub fn run(
     func: &mut Function,
     derived: &mut VMap<Value>,
@@ -959,6 +978,36 @@ pub fn run(
             }) else {
                 continue;
             };
+            // A triangle whose join is itself a pure forwarder: both arms
+            // walk through it to a farther merge (often the loop header,
+            // where the fold is chained and `flat_loop` refuses it). Merge
+            // at the join instead: `brif c, T, J(..)` with `T -> J`.
+            let mut tri = false;
+            let (ta, ea) = if tri_on() && ta.chain.contains(&e) && !ea.chain.contains(&t) {
+                match (
+                    resolve_arm_to(func, t, &t_edge, Some(e)),
+                    resolve_arm_to(func, e, &e_edge, Some(e)),
+                ) {
+                    (Some(x), Some(y)) if x.m == e && y.m == e => {
+                        tri = true;
+                        (x, y)
+                    }
+                    _ => (ta, ea),
+                }
+            } else if tri_on() && ea.chain.contains(&t) && !ta.chain.contains(&e) {
+                match (
+                    resolve_arm_to(func, t, &t_edge, Some(t)),
+                    resolve_arm_to(func, e, &e_edge, Some(t)),
+                ) {
+                    (Some(x), Some(y)) if x.m == t && y.m == t => {
+                        tri = true;
+                        (x, y)
+                    }
+                    _ => (ta, ea),
+                }
+            } else {
+                (ta, ea)
+            };
             if ta.m != ea.m || ta.m == b {
                 continue;
             }
@@ -1012,7 +1061,10 @@ pub fn run(
             // Multi-hop arms only pay off when the fold leaves its loop
             // branch-free (see `flat_loop`). `PLIRON_IFCONV_FLATALL`
             // extends the gate to every fold.
-            if flat.all || ta.chained || ea.chained {
+            // The triangle form stands in for a chained fold the walk
+            // found first: the same gate (brotli's ASCII fast path in
+            // `is_mostly_utf8` is a predictable branch in a branchy loop).
+            if flat.all || ta.chained || ea.chained || tri {
                 nch += 1;
                 if dirty {
                     nrc += 1;

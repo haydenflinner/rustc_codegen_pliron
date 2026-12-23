@@ -402,11 +402,16 @@ t_pngfilt() {
   # loop (an exit-skip into the outer loop's header); all three default on
   # since 2026-12-22. Output equals stock
   # rustc's and the model's under each knob set, and on aarch64 `up` and
-  # `sub` are vector code with all three (scalar without them).
+  # `sub` are vector code with all three (scalar without them). png 0.18's
+  # real `avg`, `paeth` and `sum_buffer` too: PLIRON_VEC_MASKCMP=1 takes
+  # Paeth's `(a < c) == (c < b)` mask compare, PLIRON_IFCONV_TRI=1 +
+  # PLIRON_VEC_IABS=1 + PLIRON_VEC_TRIPLIN=1 `sum_buffer`'s
+  # `unsigned_abs` widening sum; on aarch64 both are vector code with them.
   rustc --edition 2021 -O tests/pngfilt/main.rs -o $out/pngfilt-stock$exe || return 1
   local o e k
   for e in "PLIRON_SELKNOWN_IMPL=1" "PLIRON_SELKNOWN_IMPL=1 PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1" \
-           "PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1"; do
+           "PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1" "PLIRON_VEC_MASKCMP=1" \
+           "PLIRON_IFCONV_TRI=1" "PLIRON_IFCONV_TRI=1 PLIRON_VEC_IABS=1 PLIRON_VEC_TRIPLIN=1"; do
     for o in "-O" "-Copt-level=0"; do
       env $e rustc $BE --edition 2021 $o tests/pngfilt/main.rs -o $out/pngfilt$exe || return 1
       diff <($out/pngfilt-stock$exe) <($out/pngfilt$exe) || { echo "pngfilt: [$e] $o differs from stock" >&2; return 1; }
@@ -418,8 +423,43 @@ t_pngfilt() {
     rustc $BE --edition 2021 -O --emit=obj tests/pngfilt/main.rs -o $out/pngfilt.o || return 1
   for k in 2up 3sub; do
     objdump -d --no-show-raw-insn $out/pngfilt.o | awk -v k="4main$k>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
-      | grep -q 'sub\.16b' || { echo "pngfilt: ${k#?} is not vector code" >&2; return 1; }
+      | grep 'sub\.16b' >/dev/null || { echo "pngfilt: ${k#?} is not vector code" >&2; return 1; }
   done
+  PLIRON_VEC_MASKCMP=1 PLIRON_IFCONV_TRI=1 PLIRON_VEC_IABS=1 PLIRON_VEC_TRIPLIN=1 \
+    rustc $BE --edition 2021 -O --emit=obj tests/pngfilt/main.rs -o $out/pngfilt2.o || return 1
+  local fk
+  for fk in "5paeth:cm[a-z]*\.16b" "10sum_buffer:abs\.16b"; do
+    objdump -d --no-show-raw-insn $out/pngfilt2.o | awk -v k="4main${fk%%:*}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+      | grep "${fk#*:}" >/dev/null || { echo "pngfilt: ${fk%%:*} is not vector code" >&2; return 1; }
+  done
+}
+
+t_unrollexit() {
+  # PLIRON_UNROLL_EXITS=<n> (opt-in): a constant-trip loop with data
+  # exits unrolls fully, keeping each exit; loop values read past it go
+  # through the exit edges (loop-closed form) or, read only on the
+  # exhausted path, take the last trip's value. httparse's `offsetnz`
+  # byte scan of a u64, an index plus running sum, two exits, `position`
+  # into a join, an inner fixed loop under a runtime one and a carried
+  # last byte: output equals stock rustc's and the models'; on aarch64
+  # `clz8` is register byte tests with the knob (no stack copy, no loop).
+  rustc --edition 2021 -O tests/unrollexit/main.rs -o $out/unrollexit-stock$exe || return 1
+  local o e
+  for e in "PLIRON_UNROLL_EXITS=8" "PLIRON_UNROLL_EXITS=8 PLIRON_UNROLL_SYM_NATIVE=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e rustc $BE --edition 2021 $o tests/unrollexit/main.rs -o $out/unrollexit$exe || return 1
+      diff <($out/unrollexit-stock$exe) <($out/unrollexit$exe) || { echo "unrollexit: [$e] $o differs from stock" >&2; return 1; }
+      if $out/unrollexit$exe | grep -q "^mismatches [1-9]"; then echo "unrollexit: [$e] differs from the model" >&2; return 1; fi
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_UNROLL_EXITS=8 PLIRON_UNROLL_SYM_NATIVE=1 \
+    rustc $BE --edition 2021 -O --emit=obj tests/unrollexit/main.rs -o $out/unrollexit.o || return 1
+  objdump -d --no-show-raw-insn $out/unrollexit.o | awk '$2 ~ /4main4clz8>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f' > $out/unrollexit.s
+  grep 'tst' $out/unrollexit.s >/dev/null || { echo "unrollexit: clz8 has no byte tests" >&2; return 1; }
+  if grep 'ldrb' $out/unrollexit.s >/dev/null; then
+    echo "unrollexit: clz8 still reloads its bytes from the stack (the loop stayed)" >&2; return 1
+  fi
 }
 
 t_scopedna() {
@@ -3019,6 +3059,7 @@ want a64crypto && t_a64crypto
 want trapwarn && t_trapwarn
 want a64tbl && t_a64tbl
 want pngfilt && t_pngfilt
+want unrollexit && t_unrollexit
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

@@ -85,8 +85,30 @@ fn vec_op_ok(op: Opcode, elem: Type) -> bool {
         // a doubled product vector — i64 lanes are out.
         Smulhi | Umulhi => elem.bits() <= 32,
         Ishl | Ushr | Sshr => true,
+        // `(b as i8).unsigned_abs()` (png's `sum_buffer`): NEON `abs`,
+        // SSSE3 `pabsb`, wasm `i8x16.abs`.
+        Iabs => elem.is_int() && iabs_on(),
         _ => false,
     }
+}
+
+/// A constant trip count; with `PLIRON_VEC_TRIPLIN=1` also a difference of
+/// two offsets of one value (`chunks_exact(32)`'s `(p + 32) - p`).
+fn trip_eval(func: &Function, iters: &Ins) -> Option<i64> {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_TRIPLIN", "1"));
+    if *ON {
+        crate::loopidiom::ins_eval_lin(func, iters)
+    } else {
+        ins_eval(func, iters)
+    }
+}
+
+/// `PLIRON_VEC_IABS=1`: `iabs` is a lane op.
+fn iabs_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_IABS", "1"));
+    *ON
 }
 
 /// One affine memory stream: `addr = base + iv*rate` in iv units (`base`
@@ -2093,6 +2115,16 @@ fn plan(
                         || (is_splat(func, &info, &kinds, &mut splat_cache, a)
                             && splat_lane_ok(func, a, elem))
                 }
+                // `(a < c) == (c < b)` (png's Paeth): equality of two masks
+                // is a mask, lane by lane (all-ones or zero on both sides).
+                InstructionData::IntCompare { cond: IntCC::Equal | IntCC::NotEqual, args, .. }
+                    if maskcmp_on()
+                        && args.iter().all(|&a| masks.contains(&func.dfg.resolve_aliases(a))) =>
+                {
+                    masks.insert(rv);
+                    grew = true;
+                    continue;
+                }
                 InstructionData::IntCompare { args, .. }
                 | InstructionData::FloatCompare { args, .. } => {
                     let ok = args.iter().all(|&a| {
@@ -2392,6 +2424,7 @@ fn plan(
             | Opcode::Sextend
             | Opcode::Ireduce
             | Opcode::Bswap
+            | Opcode::Iabs
             | Opcode::Popcnt => true,
             // No byte multiply; no qword multiply before AVX512DQ.
             Opcode::Imul => elem.bits() < 16 || elem == types::I64,
@@ -2523,7 +2556,7 @@ fn plan(
         // run a 32-trip `u8` loop per chunk, two 16-byte vectors.
         // Only a constant trip: a short runtime trip (a name under 32
         // bytes) pays the dispatch for nothing.
-        let t = ins_eval(func, &iters).filter(|&t| t >= 0).map_or(0, |t| t as u64);
+        let t = trip_eval(func, &iters).filter(|&t| t >= 0).map_or(0, |t| t as u64);
         let k = t.min(m.saturating_sub(1)) / u64::from(vf);
         if shortunroll_on() && k >= 1 && streams.iter().all(|s| s.stride <= 1) {
             let c = (k as usize).min(unroll);
@@ -3333,6 +3366,7 @@ fn emit_val(
             let a = m!(arg);
             match opcode {
                 Opcode::Ineg => pos.ins().ineg(a),
+                Opcode::Iabs => pos.ins().iabs(a),
                 Opcode::Bnot => pos.ins().bnot(a),
                 Opcode::Fneg => pos.ins().fneg(a),
                 Opcode::Fabs => pos.ins().fabs(a),
@@ -6202,7 +6236,7 @@ pub fn run(
             // A constant trip, where the last group is known to be whole
             // or not; a runtime trip pays the skip test for an exit that
             // rarely lands on a group boundary.
-            && ins_eval(func, &p.iters).is_some_and(|t| t >= p.vf * p.unroll as i64)
+            && trip_eval(func, &p.iters).is_some_and(|t| t >= p.vf * p.unroll as i64)
             && !edge_args(func, p.exit_edge).is_empty()
             && crate::licm::split_edge(func, p.exit_edge.inst, p.exit_edge.slot).is_some()
         {
@@ -6904,6 +6938,12 @@ mod tests {
         consts.sort_unstable();
         assert_eq!(consts, [1, 7, 0x20, 0xf7]);
     }
+}
+
+fn maskcmp_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_MASKCMP", "1"));
+    *ON
 }
 
 fn xargs_on() -> bool {

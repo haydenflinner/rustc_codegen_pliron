@@ -2748,8 +2748,9 @@ fn unroll_probe_on(p: &Pipe) -> bool {
 
 fn unroll_round(p: &mut Pipe, an: &mut Analysis, pure_only: bool) -> usize {
     // Symbolic cursors: wasm only, a measurement boundary (native was
-    // not timed).
-    let sym = p.target.is_wasm() && pliron_cfg::env_is("PLIRON_UNROLL_SYM", "1");
+    // not timed); `PLIRON_UNROLL_SYM_NATIVE=1` (opt-in) on native too.
+    let sym = (p.target.is_wasm() || pliron_cfg::env_is("PLIRON_UNROLL_SYM_NATIVE", "1"))
+        && pliron_cfg::env_is("PLIRON_UNROLL_SYM", "1");
     let probe = if unroll_probe_on(p) {
         Some(loopvec::VecProbe {
             noalias: p.noalias,

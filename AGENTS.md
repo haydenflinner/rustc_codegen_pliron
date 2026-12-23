@@ -667,6 +667,36 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`PLIRON_SELKNOWN_COND=1`, which `plain` zips need, is blind-sig +9.6%).
   Stanza `pngfilt`;
   `docs/history/2026-12-22-png-filter-vec.md`.
+- `PLIRON_VEC_MASKCMP`, `PLIRON_IFCONV_TRI`, `PLIRON_VEC_IABS`,
+  `PLIRON_VEC_TRIPLIN` (opt-in, 2026-12-23; png 0.18's Paeth and
+  `sum_buffer`, both pure `u8` work, not mixed-width). `MASKCMP`: in
+  loopvec an `icmp eq|ne` of two masks is a mask (Paeth's
+  `(a < c) == (c < b)`). `IFCONV_TRI`: ifconv merges a triangle at its
+  join when the join is itself a pure forwarder (the walk went through
+  it to the loop header, a chained fold `flat_loop` refused), under the
+  same `flat_loop` gate (without it brotli's `is_mostly_utf8` ASCII path
+  became selects: rust-compression +0.93%). `IABS`: `iabs` is a loopvec
+  lane op (`(b as i8).unsigned_abs()`: NEON `abs`, SSSE3 `pabsb`, wasm
+  `i8x16.abs`). `TRIPLIN`: loopvec's constant-trip rules (`SHORTUNROLL`,
+  `XARGS`) also read `(p + 32) - p` (`loopidiom::ins_eval_lin`). Together
+  image exact 2.298x -> 1.961x (`png::filter::filter` +24.6M -> +0.9M
+  against LLVM); held-out exact regex -0.071%, html +0.020%, the rest
+  within noise. Stanza `pngfilt`;
+  `docs/history/2026-12-23-image-httparse.md`.
+- `PLIRON_UNROLL_EXITS=<n>`, `PLIRON_UNROLL_SYM_NATIVE=1` (opt-in,
+  2026-12-23) — `unroll` fully unrolls a constant-trip loop with data
+  exits, keeping up to `n` of them (`keep_exit`), as LLVM does; loop
+  values read past the loop go through the exit edges (`close_exits`:
+  loop-closed parameters on dedicated exits, a value every exit sees as
+  one outside value is that value, a use no kept exit reaches takes the
+  last trip's). `SYM_NATIVE`: `PLIRON_UNROLL_SYM`'s symbolic cursors
+  (`p == end` decided by offsets of one base) on native too, which
+  slice-iterator trips need. httparse's `offsetnz` (`clz` over
+  `u64::to_ne_bytes().iter().copied().enumerate()`) becomes register
+  byte tests: httparse exact 1.495x -> 1.409x. Three of its loops still
+  refuse (a carried byte read at a merge of a kept exit and the final
+  path: SSA repair through the merge). Stanza `unrollexit`;
+  `docs/history/2026-12-23-image-httparse.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

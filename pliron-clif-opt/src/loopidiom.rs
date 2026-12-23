@@ -394,6 +394,89 @@ pub fn ins_eval(func: &Function, e: &Ins) -> Option<i64> {
     })
 }
 
+/// `e` as `base + k` with `base` one SSA value (or none): constants fold,
+/// `iadd v, K` / `isub v, K` peel into the offset, so `(p + 32) - p` is
+/// the constant 32 that [`ins_eval`] cannot see. Wrapping arithmetic.
+fn ins_lin(func: &Function, e: &Ins, depth: u32) -> Option<(Option<Value>, i64)> {
+    if depth == 0 {
+        return None;
+    }
+    Some(match e {
+        Ins::K(k) => (None, *k),
+        Ins::Val(v) => {
+            let mut v = func.dfg.resolve_aliases(*v);
+            let mut k = 0i64;
+            for _ in 0..8 {
+                if let Some(c) = iconst(func, v) {
+                    return Some((None, k.wrapping_add(c)));
+                }
+                let Some(i) = func.dfg.value_def(v).inst() else { break };
+                match func.dfg.insts[i] {
+                    InstructionData::Binary { opcode: Opcode::Iadd, args } => {
+                        let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+                        if let Some(c) = iconst(func, b) {
+                            k = k.wrapping_add(c);
+                            v = a;
+                        } else if let Some(c) = iconst(func, a) {
+                            k = k.wrapping_add(c);
+                            v = b;
+                        } else {
+                            break;
+                        }
+                    }
+                    InstructionData::Binary { opcode: Opcode::Isub, args } => {
+                        let Some(c) = iconst(func, func.dfg.resolve_aliases(args[1])) else { break };
+                        k = k.wrapping_sub(c);
+                        v = func.dfg.resolve_aliases(args[0]);
+                    }
+                    _ => break,
+                }
+            }
+            (Some(v), k)
+        }
+        Ins::Add(a, b) => {
+            let (x, i) = ins_lin(func, a, depth - 1)?;
+            let (y, j) = ins_lin(func, b, depth - 1)?;
+            match (x, y) {
+                (Some(_), Some(_)) => return None,
+                (x, None) | (None, x) => (x, i.wrapping_add(j)),
+            }
+        }
+        Ins::Sub(a, b) => {
+            let (x, i) = ins_lin(func, a, depth - 1)?;
+            let (y, j) = ins_lin(func, b, depth - 1)?;
+            match (x, y) {
+                (x, None) => (x, i.wrapping_sub(j)),
+                (Some(x), Some(y)) if x == y => (None, i.wrapping_sub(j)),
+                _ => return None,
+            }
+        }
+        Ins::SatSub(a, b) | Ins::Mul(a, b) | Ins::And(a, b) | Ins::Div(a, b) => {
+            let (None, x) = ins_lin(func, a, depth - 1)? else { return None };
+            let (None, y) = ins_lin(func, b, depth - 1)? else { return None };
+            (
+                None,
+                match e {
+                    Ins::SatSub(..) => x.saturating_sub(y),
+                    Ins::Mul(..) => x.wrapping_mul(y),
+                    Ins::And(..) => x & y,
+                    _ => (x as u64).checked_div(y as u64)? as i64,
+                },
+            )
+        }
+        Ins::Load(..) => return None,
+    })
+}
+
+/// [`ins_eval`], also folding a difference of two offsets of one value
+/// (see [`ins_lin`]).
+pub fn ins_eval_lin(func: &Function, e: &Ins) -> Option<i64> {
+    ins_eval(func, e).or_else(|| match ins_lin(func, e, 8)? {
+        (None, k) => Some(k),
+        _ => None,
+    })
+}
+
 /// Unsigned upper bounds on values that a block's dominating guards prove:
 /// each dominator ending in `brif (icmp cc x, K)` whose successor on the
 /// way to `b` has that dominator as its only predecessor bounds `x` on that

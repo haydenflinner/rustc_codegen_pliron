@@ -239,8 +239,14 @@ fn run_round(
                 };
             }
             let nn = nn.get_or_insert_with(|| NonNull::new(func, cfg, loads, derived));
-            match trip(func, nn, &body, h, entry.clone(), None, symon) {
-                Some((_, _, map, _)) if used_out.iter().all(|v| map.contains_key(v)) => {}
+            let mut kept: Vec<(Inst, Block, FxHashMap<Value, Value>)> = Vec::new();
+            let mut last_map = FxHashMap::default();
+            match trip(func, nn, &body, h, entry.clone(), None, symon, &mut kept) {
+                Some((_, _, map, _)) if used_out.iter().all(|v| map.contains_key(v)) => {
+                    if !kept.is_empty() {
+                        last_map = map;
+                    }
+                }
                 _ => {
                     if pliron_cfg::tracing_on()
                         && tracing::enabled!(target: "pliron::unroll", tracing::Level::TRACE)
@@ -266,9 +272,21 @@ fn run_round(
                     continue;
                 }
             }
+            // Kept exits: loop values used past the loop go through the
+            // exit edges (the last step before anything is emitted).
+            if !kept.is_empty()
+                && !used_out.is_empty()
+                && !close_exits(func, cfg, dt, &u, &body, &kept, &used_out, &last_map)
+            {
+                if pliron_cfg::tracing_on() {
+                    tracing::debug!(target: "pliron::unroll", "unroll: no: kept exit with a loop value used elsewhere {h}");
+                }
+                continue;
+            }
             let nb = func.dfg.make_block();
             func.layout.insert_block_after(nb, pred);
-            let (exit, out, map, last) = trip(func, &nn, &body, h, entry, Some(nb), symon).unwrap();
+            let (exit, out, map, last) =
+                trip(func, &nn, &body, h, entry, Some(nb), symon, &mut kept).unwrap();
             let last = last.unwrap_or(nb);
             // Uses past the loop see the last trip's definitions (the loop is
             // only entered via `pred`, so `nb` dominates them now).
@@ -435,11 +453,14 @@ fn trip(
     entry: Vec<Value>,
     nb: Option<Block>,
     symon: bool,
+    kept: &mut Vec<(Inst, Block, FxHashMap<Value, Value>)>,
 ) -> Option<(Block, Vec<Value>, FxHashMap<Value, Value>, Option<Block>)> {
     // With `PLIRON_UNROLL_GUARD`, emission moves on to a new block after
     // each guard it keeps (`guard_trap`): `nb` is the block being filled.
     let mut nb = nb;
     let mut guards = 0usize;
+    kept.clear();
+    let max_exits = max_exits();
     let mut env: FxHashMap<Value, u64> = FxHashMap::default();
     // Nothing below mutates `func` until the walk: one predecessor index
     // serves every query.
@@ -729,6 +750,13 @@ fn trip(
                 d = Some(g);
             }
         }
+        if d.is_none() && kept.len() < max_exits {
+            if let Some((g, next, xb)) = keep_exit(func, body, &map, t, nb) {
+                kept.push((t, xb, map.clone()));
+                nb = next;
+                d = Some(g);
+            }
+        }
         let Some(d) = d else {
             return why(&format!("undecided {b} {}", func.dfg.display_inst(t)));
         };
@@ -847,6 +875,230 @@ fn guard_trap(
         pos.ins().brif(c, next, &[], cold, &[]);
     }
     Some(((next_b, args), Some(next)))
+}
+
+/// `PLIRON_UNROLL_EXITS=<n>` (opt-in, off by default): a full unroll may
+/// keep up to `n` branches the trip cannot decide whose other side leaves
+/// the loop (a search loop's data exit: httparse's `offsetnz` scans the
+/// eight bytes of a `u64` with `iter().copied().enumerate()` and returns
+/// at the first non-zero one). LLVM unrolls such loops fully and keeps
+/// the exits; the copies fold to one `tst` a byte. Taken only when no
+/// loop value is used past the loop except through exit edge arguments
+/// (`run_round` checks `used_out`).
+fn max_exits() -> usize {
+    static V: pliron_cfg::EnvMemo<usize> = pliron_cfg::EnvMemo::new(|| {
+        crate::env_get("PLIRON_UNROLL_EXITS").and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    *V
+}
+
+/// The kept exit for `PLIRON_UNROLL_EXITS`: `t` is `brif` with exactly one
+/// successor outside `body`. Returns the in-loop side and, when emitting,
+/// the block emission continues in (`nb` ends in `brif c', exit(args'),
+/// next`, the exit's arguments mapped to this trip's values).
+fn keep_exit(
+    func: &mut Function,
+    body: &FxHashSet<Block>,
+    map: &FxHashMap<Value, Value>,
+    t: Inst,
+    nb: Option<Block>,
+) -> Option<((Block, Vec<Value>), Option<Block>, Block)> {
+    let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else {
+        return None;
+    };
+    let pool = &func.dfg.value_lists;
+    let (tb, fb) = (blocks[0], blocks[1]);
+    let (exit_side, go) = match (body.contains(&tb.block(pool)), body.contains(&fb.block(pool))) {
+        (false, true) => (0, fb),
+        (true, false) => (1, tb),
+        _ => return None,
+    };
+    let mut args = Vec::new();
+    for a in go.args(pool) {
+        let BlockArg::Value(v) = a else {
+            return None;
+        };
+        args.push(func.dfg.resolve_aliases(v));
+    }
+    let next_b = go.block(pool);
+    let xb = blocks[exit_side];
+    let xblock = xb.block(pool);
+    let mut xargs = Vec::new();
+    for a in xb.args(pool) {
+        let BlockArg::Value(v) = a else {
+            return None;
+        };
+        xargs.push(func.dfg.resolve_aliases(v));
+    }
+    let Some(cur) = nb else {
+        return Some(((next_b, args), None, xblock));
+    };
+    let mapv = |v: Value| *map.get(&v).unwrap_or(&v);
+    let xargs: Vec<BlockArg> = xargs.into_iter().map(|v| BlockArg::Value(mapv(v))).collect();
+    let next = func.dfg.make_block();
+    func.layout.insert_block_after(next, cur);
+    let c = mapv(func.dfg.resolve_aliases(arg));
+    let mut pos = FuncCursor::new(func).at_bottom(cur);
+    if exit_side == 0 {
+        pos.ins().brif(c, xblock, &xargs, next, &[]);
+    } else {
+        pos.ins().brif(c, next, &[], xblock, &xargs);
+    }
+    Some(((next_b, args), Some(next), xblock))
+}
+
+/// Loop-closed form for the exits `PLIRON_UNROLL_EXITS` keeps: every use
+/// past the loop of a loop value must lie under one kept exit block `X`
+/// whose only predecessor is the loop branch that leaves to it; `X` then
+/// takes the value as a new parameter (the original edge passes it), so
+/// each unrolled copy's exit edge passes its own. `false` (nothing
+/// changed) when a use is elsewhere.
+fn close_exits(
+    func: &mut Function,
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    uses: &crate::uses::Uses,
+    body: &FxHashSet<Block>,
+    kept: &[(Inst, Block, FxHashMap<Value, Value>)],
+    used_out: &FxHashSet<Value>,
+    last: &FxHashMap<Value, Value>,
+) -> bool {
+    // A value every exit sees as one value from outside the loop (a
+    // parameter the loop passes along unchanged) is that value past the
+    // loop, whichever exit was taken.
+    let outside = |w: Value| match func.dfg.value_def(w) {
+        cranelift_codegen::ir::ValueDef::Result(i, _) => {
+            func.layout.inst_block(i).is_some_and(|b| !body.contains(&b))
+        }
+        cranelift_codegen::ir::ValueDef::Param(b, _) => !body.contains(&b),
+        _ => false,
+    };
+    let mut same: Vec<(Value, Value)> = Vec::new();
+    for &v in used_out {
+        let Some(&w) = last.get(&v) else { continue };
+        if outside(w) && kept.iter().all(|(_, _, m)| m.get(&v) == Some(&w)) {
+            same.push((v, w));
+        }
+    }
+    let mut xs: Vec<(Inst, Block)> = Vec::new();
+    for &(t, x, _) in kept {
+        if xs.iter().any(|&(_, y)| y == x) {
+            continue;
+        }
+        // Every edge into `x` leaves the loop (a dedicated exit): each
+        // passes its own value of what `x`'s region reads.
+        if !cfg.pred_iter(x).all(|p| {
+            body.contains(&p.block)
+                && matches!(func.dfg.insts[p.inst], InstructionData::Jump { .. } | InstructionData::Brif { .. })
+        }) {
+            if pliron_cfg::tracing_on() {
+                tracing::debug!(target: "pliron::unroll", "close_exits: exit {x} is also entered from outside the loop");
+            }
+            return false;
+        }
+        xs.push((t, x));
+    }
+    // Blocks a kept exit reaches without re-entering the loop: a use
+    // outside them sees only the last trip (the rewrite in `run_round`).
+    let mut reach: Option<FxHashSet<Block>> = None;
+    let reach_of = |func: &Function| -> Option<FxHashSet<Block>> {
+        let mut seen: FxHashSet<Block> = FxHashSet::default();
+        let mut stack: Vec<Block> = xs.iter().map(|&(_, x)| x).collect();
+        while let Some(b) = stack.pop() {
+            if body.contains(&b) || !seen.insert(b) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return None;
+            }
+            if let Some(t) = func.layout.last_inst(b) {
+                for bc in func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+                    stack.push(bc.block(&func.dfg.value_lists));
+                }
+            }
+        }
+        Some(seen)
+    };
+    // (exit, value, use sites), decided before anything changes.
+    let mut plan: Vec<(usize, Value, Vec<Inst>)> = Vec::new();
+    let mut vals: Vec<Value> =
+        used_out.iter().copied().filter(|v| !same.iter().any(|(s, _)| s == v)).collect();
+    vals.sort();
+    for v in vals {
+        for &(b, i) in uses.sites(v) {
+            if body.contains(&b) {
+                continue;
+            }
+            let Some(k) = xs.iter().position(|&(_, x)| dt.block_dominates(x, b)) else {
+                if reach.is_none() {
+                    match reach_of(func) {
+                        Some(r) => reach = Some(r),
+                        None => return false,
+                    }
+                }
+                if reach.as_ref().is_some_and(|r| !r.contains(&b)) {
+                    continue;
+                }
+                if pliron_cfg::tracing_on() {
+                    tracing::debug!(target: "pliron::unroll", "close_exits: {v} used in {b} under no kept exit");
+                }
+                return false;
+            };
+            match plan.iter_mut().find(|(j, w, _)| *j == k && *w == v) {
+                Some((_, _, is)) => {
+                    if !is.contains(&i) {
+                        is.push(i);
+                    }
+                }
+                None => plan.push((k, v, vec![i])),
+            }
+        }
+    }
+    for &(v, w) in &same {
+        let sites: Vec<Inst> = uses
+            .sites(v)
+            .iter()
+            .filter(|(b, _)| !body.contains(b))
+            .map(|&(_, i)| i)
+            .collect();
+        for i in sites {
+            let vals: Vec<Value> = func
+                .dfg
+                .inst_values(i)
+                .map(|a| if func.dfg.resolve_aliases(a) == v { w } else { a })
+                .collect();
+            func.dfg.overwrite_inst_values(i, vals.into_iter());
+        }
+    }
+    for (k, v, is) in plan {
+        let (t, x) = xs[k];
+        let ty = func.dfg.value_type(v);
+        let p = func.dfg.append_block_param(x, ty);
+        for i in is {
+            let vals: Vec<Value> = func
+                .dfg
+                .inst_values(i)
+                .map(|a| if func.dfg.resolve_aliases(a) == v { p } else { a })
+                .collect();
+            func.dfg.overwrite_inst_values(i, vals.into_iter());
+        }
+        let _ = t;
+        let pis: Vec<Inst> = cfg.pred_iter(x).map(|p| p.inst).collect();
+        let mut done: Vec<Inst> = Vec::new();
+        for pi in pis {
+            if done.contains(&pi) {
+                continue;
+            }
+            done.push(pi);
+            let dfg = &mut func.dfg;
+            for bc in dfg.insts[pi].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables) {
+                if bc.block(&dfg.value_lists) == x {
+                    bc.append_argument(v, &mut dfg.value_lists);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// `brif c, B(t_args), B(f_args)` whose arms reconverge on one block: the
