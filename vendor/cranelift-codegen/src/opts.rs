@@ -460,6 +460,41 @@ impl<'a, 'b, 'c> generated_code::Context for IsleContext<'a, 'b, 'c> {
         !(hoisted(x, y, bx, by) || hoisted(y, x, by, bx))
     }
 
+    fn pliron_tstmask(&mut self, wty: Type, nty: Type, k: u64, r: Value, s: Value) -> Option<u64> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PLIRON_TSTMASK").as_deref() == Ok("1")) {
+            return None;
+        }
+        let (dfg, cnt) = (&self.ctx.func.dfg, &*self.ctx.orig_use_count);
+        if !pliron_eclass_single_use(dfg, cnt, r) || !pliron_eclass_single_use(dfg, cnt, s) {
+            return None;
+        }
+        if !wty.is_int() || !nty.is_int() || !matches!(wty.bits(), 32 | 64) {
+            return None;
+        }
+        let (wb, nb) = (u64::from(wty.bits()), u64::from(nty.bits()));
+        if nb >= wb || k >= wb {
+            return None;
+        }
+        let low = (1u64 << nb) - 1;
+        let wmask = if wb == 64 { u64::MAX } else { (1u64 << wb) - 1 };
+        let mask = (low << k) & wmask;
+        if crate::pliron_x64_target() && wb == 64 && mask > 0x7fff_ffff {
+            return None;
+        }
+        Some(mask)
+    }
+
+    fn pliron_vnot_ones_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_VNOT").as_deref() == Ok("1"))
+    }
+
+    fn pliron_vnot_ones(&mut self, c: Constant) -> bool {
+        self.pliron_vnot_ones_on()
+            && self.ctx.func.dfg.constants.get(c).as_slice().iter().all(|&b| b == 0xff)
+    }
+
     fn pliron_negnot_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("PLIRON_NEGNOT").as_deref() != Ok("0"))

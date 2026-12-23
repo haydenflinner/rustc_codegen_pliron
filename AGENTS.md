@@ -816,10 +816,27 @@ time, memory, code size, stack frames) in ~20 min and writes
   slice-iterator trips need. httparse's `offsetnz` (`clz` over
   `u64::to_ne_bytes().iter().copied().enumerate()`) becomes register
   byte tests: httparse exact 1.495x -> 1.409x (macOS cycles 1.142x ->
-  1.105x); held-out exact within 700 instructions each. Three of its loops still
-  refuse (a carried byte read at a merge of a kept exit and the final
-  path: SSA repair through the merge). Stanza `unrollexit`;
+  1.105x); held-out exact within 700 instructions each. Stanza `unrollexit`;
   `docs/history/2026-12-23-image-httparse.md`.
+- `PLIRON_UNROLL_EXITMERGE`, `PLIRON_TSTMASK`, `PLIRON_VNOT` (opt-in,
+  2026-12-23; httparse). `EXITMERGE` (`unroll::exit_merge`): a loop
+  value read where a kept exit reaches but none dominates (the found and
+  the exhausted exit of `clz(high)` join in `8 + clz(high)`, which passes
+  the iterator's last byte on) goes through a merge parameter: edges under
+  kept exit `k` pass `k`'s loop-closed parameter, the last trip's way out
+  passes the last trip's value; was `close_exits: v used in B under no
+  kept exit`. `TSTMASK` (vendored egraph): `(x >> k) as u8 == 0` is `x &
+  (0xff << k) == 0` when the shift and the truncation have no other use
+  (aarch64 `and; cbnz` instead of `lsr; tst; b.eq`; on x86-64 only a mask
+  that fits an imm32). `VNOT` (vendored egraph): a vector `x ^ all-ones` is
+  `~x` and `~(a & b)` is `~a | ~b`, so `vmvnq(vbicq(r, del))` is one
+  aarch64 `orn`. httparse exact 1.4187x -> 1.2510x (`EXITMERGE`) ->
+  1.2195x (`TSTMASK`) -> **1.1865x** (`VNOT`). `EXITMERGE` and `VNOT`
+  change no other popular crate or held-out program and no corpus
+  function; `TSTMASK` moves held-out html -0.046%, blind-sig -0.03%, the
+  rest within 450 instructions. Tests `pliron-clif-opt/tests/
+  unroll_exitmerge.rs`, `tstmask.rs`, `vnot.rs`, stanza `unrollexit`
+  (`scan16`); `docs/history/2026-12-23-httparse-exitmerge.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

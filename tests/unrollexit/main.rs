@@ -96,6 +96,94 @@ fn last_or_hit(x: u64) -> (u32, u8) {
     (100, last)
 }
 
+// `PLIRON_UNROLL_EXITMERGE`: the found and the exhausted exits join
+// before the carried value is read (httparse's `8 + clz(high)` in
+// `offsetnz`, which passes the iterator's last byte on).
+#[inline(never)]
+fn merge_carried(x: u64) -> u64 {
+    let b = x.to_ne_bytes();
+    let mut it = b.iter().copied();
+    let mut last = 0u8;
+    let mut i = 0u32;
+    let pos = loop {
+        match it.next() {
+            None => break 8,
+            Some(c) => {
+                if c > 0xc0 {
+                    break i;
+                }
+                last = c ^ (i as u8);
+                i += 1;
+            }
+        }
+    };
+    u64::from(pos) << 8 | u64::from(last)
+}
+
+fn m_merge_carried(x: u64) -> u64 {
+    let b = x.to_ne_bytes();
+    let pos = b.iter().position(|&c| c > 0xc0).unwrap_or(8);
+    let last = if pos == 0 { 0 } else { b[pos - 1] ^ (pos as u8 - 1) };
+    (pos as u64) << 8 | u64::from(last)
+}
+
+// The same through an outer loop, as httparse's
+// `match_header_value_vectored` calls `offsetnz`: the found and the
+// exhausted exits of `clz(high)` meet in `8 + clz(high)`, and the copied
+// iterator's last byte rides on into the outer loop's parameters.
+#[inline]
+fn clz_s(x: u64) -> u32 {
+    for (i, b) in x.to_ne_bytes().iter().copied().enumerate() {
+        if b != 0 {
+            return i as u32;
+        }
+    }
+    8
+}
+
+#[inline]
+fn stop16(p: &[u8]) -> usize {
+    let mut w = [0u64; 2];
+    for k in 0..2 {
+        let mut x = 0u64;
+        for j in 0..8 {
+            let c = p[8 * k + j];
+            let ok = c >= b' ' && c != 0x7f || c == b'\t';
+            x |= u64::from(!ok as u8) << (8 * j);
+        }
+        w[k] = x;
+    }
+    let (low, high) = (w[0], w[1]);
+    (if low != 0 { clz_s(low) } else if high != 0 { 8 + clz_s(high) } else { 16 }) as usize
+}
+
+#[inline(never)]
+fn scan16(mut b: &[u8]) -> usize {
+    let mut n = 0;
+    while b.len() >= 16 {
+        let a = stop16(b);
+        n += a;
+        b = &b[a..];
+        if a != 16 {
+            b = &b[1..];
+        }
+    }
+    n
+}
+
+fn m_scan16(mut b: &[u8]) -> usize {
+    let mut n = 0;
+    while b.len() >= 16 {
+        let a = b[..16].iter().position(|&c| !(c >= b' ' && c != 0x7f || c == b'\t')).unwrap_or(16);
+        n += a;
+        b = &b[a..];
+        if a != 16 {
+            b = &b[1..];
+        }
+    }
+    n
+}
+
 fn m_clz8(x: u64) -> u32 {
     let b = x.to_ne_bytes();
     (0..8).find(|&i| b[i] != 0).map_or(8, |i| i as u32)
@@ -134,6 +222,19 @@ fn main() {
         mix(u64::from(c));
         let lh = last_or_hit(black_box(x ^ r.next() & 0x8080_8080_8080_8080));
         mix(u64::from(lh.0) << 8 | u64::from(lh.1));
+        let xm = x ^ r.next() & 0x8080_8080_8080_8080;
+        let mc = merge_carried(black_box(xm));
+        if mc != m_merge_carried(xm) {
+            bad += 1;
+        }
+        mix(mc);
+        let len = (r.next() % 80) as usize;
+        let sb: Vec<u8> = (0..len).map(|_| match r.next() % 24 { 0 => b'\n', 1 => 0x7f, 2 => b'\t', v => b'a' + v as u8 }).collect();
+        let sc = scan16(black_box(&sb));
+        if sc != m_scan16(&sb) {
+            bad += 1;
+        }
+        mix(sc as u64);
         let y = r.next() & r.next();
         let o = offsetnz(black_box(x), black_box(y));
         let mo = if x != 0 { m_clz8(x) } else if y != 0 { 8 + m_clz8(y) } else { 16 };

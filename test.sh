@@ -581,11 +581,13 @@ t_unrollexit() {
   # exhausted path, take the last trip's value. httparse's `offsetnz`
   # byte scan of a u64, an index plus running sum, two exits, `position`
   # into a join, an inner fixed loop under a runtime one and a carried
-  # last byte: output equals stock rustc's and the models'; on aarch64
+  # last byte, the found and exhausted exits joining before the carried
+  # value is read (PLIRON_UNROLL_EXITMERGE): output equals stock rustc's
+  # and the models'; on aarch64
   # `clz8` is register byte tests with the knobs (no stack copy, no loop).
   rustc --edition 2021 -O tests/unrollexit/main.rs -o $out/unrollexit-stock$exe || return 1
   local o e
-  for e in "X=1" "PLIRON_UNROLL_EXITS=0" "PLIRON_UNROLL_SYM_NATIVE=0" "PLIRON_UNROLL_EXITS=2"; do
+  for e in "X=1" "PLIRON_UNROLL_EXITS=0" "PLIRON_UNROLL_SYM_NATIVE=0" "PLIRON_UNROLL_EXITS=2" "PLIRON_UNROLL_EXITMERGE=1" "PLIRON_UNROLL_EXITMERGE=0"; do
     for o in "-O" "-Copt-level=0"; do
       env $e rustc $BE --edition 2021 $o tests/unrollexit/main.rs -o $out/unrollexit$exe || return 1
       diff <($out/unrollexit-stock$exe) <($out/unrollexit$exe) || { echo "unrollexit: [$e] $o differs from stock" >&2; return 1; }

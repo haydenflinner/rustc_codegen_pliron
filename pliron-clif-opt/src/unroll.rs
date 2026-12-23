@@ -276,7 +276,7 @@ fn run_round(
             // exit edges (the last step before anything is emitted).
             if !kept.is_empty()
                 && !used_out.is_empty()
-                && !close_exits(func, cfg, dt, &u, &body, &kept, &used_out, &last_map)
+                && !close_exits(func, cfg, dt, &u, h, &body, &kept, &used_out, &last_map)
             {
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::unroll", "unroll: no: kept exit with a loop value used elsewhere {h}");
@@ -970,6 +970,7 @@ fn close_exits(
     cfg: &ControlFlowGraph,
     dt: &DominatorTree,
     uses: &crate::uses::Uses,
+    h: Block,
     body: &FxHashSet<Block>,
     kept: &[(Inst, Block, FxHashMap<Value, Value>)],
     used_out: &FxHashSet<Value>,
@@ -1033,6 +1034,9 @@ fn close_exits(
     };
     // (exit, value, use sites), decided before anything changes.
     let mut plan: Vec<(usize, Value, Vec<Inst>)> = Vec::new();
+    // (merge, value, use sites): `PLIRON_UNROLL_EXITMERGE`.
+    let mut merges: Vec<(Block, Value, Vec<Inst>)> = Vec::new();
+    let exitmerge = exitmerge_on();
     let mut vals: Vec<Value> =
         used_out.iter().copied().filter(|v| !same.iter().any(|(s, _)| s == v)).collect();
     vals.sort();
@@ -1051,6 +1055,20 @@ fn close_exits(
                 if reach.as_ref().is_some_and(|r| !r.contains(&b)) {
                     continue;
                 }
+                if exitmerge {
+                    let r = reach.as_ref().unwrap();
+                    if let Some(m) = exit_merge(cfg, dt, h, body, &xs, r, b) {
+                        match merges.iter_mut().find(|(n, w, _)| *n == m && *w == v) {
+                            Some((_, _, is)) => {
+                                if !is.contains(&i) {
+                                    is.push(i);
+                                }
+                            }
+                            None => merges.push((m, v, vec![i])),
+                        }
+                        continue;
+                    }
+                }
                 if pliron_cfg::tracing_on() {
                     tracing::debug!(target: "pliron::unroll", "close_exits: {v} used in {b} under no kept exit");
                 }
@@ -1063,6 +1081,17 @@ fn close_exits(
                     }
                 }
                 None => plan.push((k, v, vec![i])),
+            }
+        }
+    }
+    // A merge's edge from under kept exit `k` passes `k`'s parameter for
+    // the value: make sure that parameter exists.
+    for (m, v, _) in &merges {
+        for p in cfg.pred_iter(*m) {
+            if let Some(k) = xs.iter().position(|&(_, x)| dt.block_dominates(x, p.block)) {
+                if !plan.iter().any(|(j, w, _)| *j == k && w == v) {
+                    plan.push((k, *v, Vec::new()));
+                }
             }
         }
     }
@@ -1082,10 +1111,12 @@ fn close_exits(
             func.dfg.overwrite_inst_values(i, vals.into_iter());
         }
     }
+    let mut params: FxHashMap<(usize, Value), Value> = FxHashMap::default();
     for (k, v, is) in plan {
         let (t, x) = xs[k];
         let ty = func.dfg.value_type(v);
         let p = func.dfg.append_block_param(x, ty);
+        params.insert((k, v), p);
         for i in is {
             let vals: Vec<Value> = func
                 .dfg
@@ -1110,7 +1141,105 @@ fn close_exits(
             }
         }
     }
+    // SSA repair at a merge of kept exits and the final path: the merge
+    // takes the value as a parameter; an edge from under kept exit `k`
+    // passes `k`'s parameter, any other edge (the path out of the last
+    // trip) passes `v`, which `run_round` then reads as the last trip's.
+    for (m, v, is) in merges {
+        let ty = func.dfg.value_type(v);
+        let q = func.dfg.append_block_param(m, ty);
+        for i in is {
+            let vals: Vec<Value> = func
+                .dfg
+                .inst_values(i)
+                .map(|a| if func.dfg.resolve_aliases(a) == v { q } else { a })
+                .collect();
+            func.dfg.overwrite_inst_values(i, vals.into_iter());
+        }
+        let preds: Vec<(Block, Inst)> = cfg.pred_iter(m).map(|p| (p.block, p.inst)).collect();
+        let mut done: Vec<Inst> = Vec::new();
+        for (pb, pi) in preds {
+            if done.contains(&pi) {
+                continue;
+            }
+            done.push(pi);
+            let arg = match xs.iter().position(|&(_, x)| dt.block_dominates(x, pb)) {
+                Some(k) => params[&(k, v)],
+                None => v,
+            };
+            let dfg = &mut func.dfg;
+            for bc in dfg.insts[pi].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables) {
+                if bc.block(&dfg.value_lists) == m {
+                    bc.append_argument(arg, &mut dfg.value_lists);
+                }
+            }
+        }
+    }
     true
+}
+
+/// `PLIRON_UNROLL_EXITMERGE` (opt-in): a use past the loop that no kept
+/// exit dominates but a kept exit reaches (httparse's `offsetnz`: the
+/// found-a-byte exit and the scanned-all-eight exit join before the
+/// carried byte is read) goes through a merge block.
+fn exitmerge_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_EXITMERGE", "1"));
+    *ON
+}
+
+/// The merge for a use in `b` (`close_exits`): `b` or a dominator of it,
+/// outside the loop, whose every predecessor lies under one kept exit or
+/// under the loop header but where no kept exit reaches (the last trip's
+/// way out). `None` when there is no such block within a few steps.
+#[allow(clippy::too_many_arguments)]
+fn exit_merge(
+    cfg: &ControlFlowGraph,
+    dt: &DominatorTree,
+    h: Block,
+    body: &FxHashSet<Block>,
+    xs: &[(Inst, Block)],
+    reach: &FxHashSet<Block>,
+    b: Block,
+) -> Option<Block> {
+    let mut m = b;
+    for _ in 0..16 {
+        if body.contains(&m) || !reach.contains(&m) {
+            return None;
+        }
+        let mut any_x = false;
+        let ok = cfg.pred_iter(m).all(|p| {
+            if body.contains(&p.block) {
+                return false;
+            }
+            if xs.iter().any(|&(_, x)| dt.block_dominates(x, p.block)) {
+                any_x = true;
+                return true;
+            }
+            !reach.contains(&p.block) && dt.block_dominates(h, p.block)
+        });
+        if ok && any_x {
+            return Some(m);
+        }
+        if pliron_cfg::tracing_on() {
+            let ps: Vec<String> = cfg
+                .pred_iter(m)
+                .map(|p| {
+                    format!(
+                        "{}(body={} x={} reach={} h={})",
+                        p.block,
+                        body.contains(&p.block),
+                        xs.iter().any(|&(_, x)| dt.block_dominates(x, p.block)),
+                        reach.contains(&p.block),
+                        dt.block_dominates(h, p.block)
+                    )
+                })
+                .collect();
+            tracing::trace!(target: "pliron::unroll", "exit_merge: {m} no: {}", ps.join(" "));
+        }
+        m = dt.idom(m)?;
+    }
+    None
 }
 
 /// `brif c, B(t_args), B(f_args)` whose arms reconverge on one block: the
