@@ -1938,6 +1938,14 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         self.value_lowered_uses[val] == 0
     }
 
+    /// PLIRON: the number of direct uses of `val` in the input IR (0, 1,
+    /// or 2 for two or more), without the transitive `Multiple` mark that
+    /// `value_ir_uses` gives every producer under a multiply-used
+    /// consumer (a loop accumulator passed on the back edge and returned).
+    pub fn value_direct_use_count(&self, val: Value) -> u8 {
+        self.value_direct_uses[self.f.dfg.resolve_aliases(val)]
+    }
+
     /// Does this value still have uses to serve at the current point in the
     /// lowering scan? If not, a lowering may be elided.
     pub(crate) fn value_lowered_used(&self, val: Value) -> bool {

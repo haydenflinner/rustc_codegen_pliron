@@ -5489,3 +5489,16 @@ CLIF op (cranelift-codegen-meta) is one `frinta s/d`, C `round` (ties away
 from zero). The backend called libm's `roundf`/`round` for `f32::round`
 and `f64::round`, and the call spilled the caller's float registers
 (image's `clamp_rgb_luma` and `horizontal_sample`). Stanza `frinta`.
+
+`PLIRON_CINC` in loops (2026-12-23; item 117, `machinst/lower.rs`
+`value_direct_use_count`): `iadd_cinc_for` tested the compare with
+`value_has_multiple_uses`, the transitive use state, which marks every
+producer under a multiply-used consumer. A loop counter `c += (a < b) as
+usize` is passed on the back edge and read past the loop, so its compare
+counted as multi-use and the rule never fired in a loop: that is why item
+117 measured "no change". The test now counts the compare's direct uses.
+core's `partition_lomuto_branchless_cyclic` (the `sort_unstable`
+partition) gets `cinc` instead of `cset; add`: arrow exact 1.348x ->
+1.321x, rayon 1.196x -> 1.139x, csv 1.102x -> 1.096x; held-out and the
+other popular crates unchanged. Stanza `cinc` (1 `cinc` in its object
+before, 20 after).

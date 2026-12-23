@@ -458,6 +458,30 @@ t_frinta() {
   if objdump -dr --no-show-raw-insn $out/frinta.o | grep -E "_?roundf?$" >/dev/null; then echo "frinta: still calls round" >&2; return 1; fi
 }
 
+t_cinc() {
+  # PLIRON_CINC (aarch64): `x + (a cc b) as usize` is `cmp; cinc` instead of
+  # `cmp; cset; add`, also for a loop counter the back edge passes and the
+  # exit returns. The rule tested the compare's transitive use state, which
+  # a two-use counter sets, so it never fired in a loop (core's
+  # `partition_lomuto_branchless_cyclic`). Output equals stock rustc's and a
+  # branchy model for every predicate; on aarch64 the counting loops have a
+  # `cinc` with the knob (1 before the fix, 20 after).
+  rustc --edition 2021 -O tests/cinc/main.rs -o $out/cinc-stock$exe || return 1
+  local o e
+  for e in "PLIRON_CINC=0" "PLIRON_CINC=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/cinc/main.rs -o $out/cinc$exe || return 1
+      diff <($out/cinc-stock$exe) <($out/cinc$exe) || { echo "cinc: [$e] $o differs from stock" >&2; return 1; }
+      if $out/cinc$exe | grep -q "^mismatches [1-9]"; then echo "cinc: [$e] differs from the model" >&2; return 1; fi
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_CINC=1 rustc $BE --edition 2021 -O --emit=obj tests/cinc/main.rs -o $out/cinc.o || return 1
+  local n
+  n=$(objdump -d --no-show-raw-insn $out/cinc.o | grep -cE "[[:space:]]cinc[[:space:]]")
+  [ "$n" -ge 8 ] || { echo "cinc: only $n cinc" >&2; return 1; }
+}
+
 t_slpacc() {
   # PLIRON_SLP_ACC (default on since 2026-12-23): loop-carried lane accumulators
   # (`t.0 += p[0] * w; .. t.3 += p[3] * w`, image's `horizontal_sample`
@@ -3123,6 +3147,7 @@ want a64tbl && t_a64tbl
 want pngfilt && t_pngfilt
 want slpacc && t_slpacc
 want frinta && t_frinta
+want cinc && t_cinc
 want unrollexit && t_unrollexit
 want bcheck && t_bcheck
 want unswitch && t_unswitch
