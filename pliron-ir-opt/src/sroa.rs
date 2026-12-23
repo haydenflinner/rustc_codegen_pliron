@@ -211,6 +211,50 @@ fn copyable_arg(ctx: &Context, st: &State, op: Ptr<Operation>, _p: Value, idx: u
 /// `CallInfo::arg_extent`), the callee may legally touch `(size, align)`
 /// bytes from `p`. The slices covering them must stay memory; anything
 /// else in the alloca can still promote.
+/// Whether an integer that holds a pointer (a `ptrtoint` result, an integer
+/// load of pointer bytes) can become a pointer again where this pass does not
+/// see it. Compares and integer arithmetic and casts whose results stay so
+/// are the only safe uses; a store, call, block argument or return hands the
+/// number on unseen. polars' `numeric_transpose` stores `&mut values_buf as
+/// usize` into a closure's capture, and the closure, run under
+/// `RAYON.install`, writes through it: with only a direct `inttoptr` counted
+/// as a round trip, sroa split `values_buf` and the closure read a `Vec`
+/// header nobody had written (2026-12-22).
+fn int_may_repoint(ctx: &Context, v: Value) -> bool {
+    const BUDGET: usize = 64;
+    let mut work = vec![v];
+    let mut seen = FxHashSet::default();
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > BUDGET {
+            return true;
+        }
+        for u in v.uses_iter(ctx) {
+            let op = u.user_op();
+            if Operation::is_op::<ICmpOp>(op, ctx) {
+                continue;
+            }
+            if Operation::is_op::<IntToPtrOp>(op, ctx) {
+                return true;
+            }
+            let o = Operation::get_op_dyn(op, ctx);
+            let arith = pliron::op::op_impls::<dyn BinArithOp>(&*o)
+                || pliron::op::op_impls::<dyn CastOpInterface>(&*o);
+            if !arith || op.deref(ctx).get_num_results() != 1 {
+                return true;
+            }
+            let r = op.deref(ctx).get_result(ctx, 0);
+            if !matches!(classify(ctx, r.get_type(ctx)), TyK::Int(_)) {
+                return true;
+            }
+            work.push(r);
+        }
+    }
+    false
+}
+
 fn pin_extent(ctx: &Context, st: &State, op: Ptr<Operation>, idx: usize) -> Option<(u64, u64)> {
     if !crate::pass_enabled("PLIRON_SROA_PIN") {
         return None;
@@ -703,10 +747,7 @@ fn slot_loads_inner(
                 };
                 if matches!(classify(ctx, r.get_type(ctx)), TyK::Ptr) || overlaps() {
                     loads.push(r);
-                } else if r
-                    .uses_iter(ctx)
-                    .any(|u| Operation::is_op::<IntToPtrOp>(u.user_op(), ctx))
-                {
+                } else if int_may_repoint(ctx, r) {
                     // A load of the pointer bytes as an integer fed to
                     // inttoptr would re-materialize the pointer unseen.
                     return None;
@@ -867,11 +908,7 @@ fn accesses_inner(
                     });
                 }
                 if Operation::is_op::<PtrToIntOp>(op, ctx)
-                    && op
-                        .deref(ctx)
-                        .get_result(ctx, 0)
-                        .uses_iter(ctx)
-                        .any(|u| Operation::is_op::<IntToPtrOp>(u.user_op(), ctx))
+                    && int_may_repoint(ctx, op.deref(ctx).get_result(ctx, 0))
                 {
                     return None;
                 }
@@ -2985,12 +3022,7 @@ fn why(ctx: &Context, st: &State, a: Value) -> String {
                     None => return "store-ptr escapes".into(),
                 }
             } else if Operation::is_op::<PtrToIntOp>(op, ctx) {
-                if op
-                    .deref(ctx)
-                    .get_result(ctx, 0)
-                    .uses_iter(ctx)
-                    .any(|u| Operation::is_op::<IntToPtrOp>(u.user_op(), ctx))
-                {
+                if int_may_repoint(ctx, op.deref(ctx).get_result(ctx, 0)) {
                     return "ptrtoint roundtrip".into();
                 }
                 uses.push("ptrtoint");
@@ -3381,6 +3413,90 @@ mod tests {
     use pliron::parsable::parse_from_str;
     use pliron_llvm::ops::FuncOp;
     use pliron_llvm::types::{PointerType, VoidType};
+
+    /// polars' `numeric_transpose`: `&mut values_buf as usize` is stored
+    /// into a slot a call reads, and the callee writes through the number.
+    /// The `ptrtoint` has no `inttoptr` user here, so the alloca was split:
+    /// the `ptrtoint` moved to a fresh copy that nothing wrote before the
+    /// call, and the callee read a `Vec` header of zeros (pliron-only
+    /// SIGSEGV in polars-core's `test_transpose`, 2026-12-22; the drop
+    /// glue call is what gave the split a pin span to move the `ptrtoint`
+    /// into). The buffer must keep its stores ahead of the call.
+    #[test]
+    fn ptrtoint_through_memory_keeps_the_alloca() {
+        let src = r#"
+builtin.module @m {
+^block_0_0():
+  llvm.func @consume: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [];
+  llvm.func @x4core3ptr9drop_glue: llvm.func <llvm.void (llvm.ptr (0)) variadic = false> [];
+  llvm.func @t: llvm.func <builtin.integer i64 (builtin.integer i64, builtin.integer i64) variadic = false> [] {
+  ^entry(x: builtin.integer i64, y: builtin.integer i64):
+    one = llvm.constant <builtin.integer <1: i64>> : builtin.integer i64;
+    eight = llvm.constant <builtin.integer <8: i64>> : builtin.integer i64;
+    buf = llvm.alloca [llvm.array [16 x builtin.integer i8] x one] : llvm.ptr (0);
+    cap = llvm.alloca [llvm.array [8 x builtin.integer i8] x one] : llvm.ptr (0);
+    llvm.store *buf <- x;
+    hi = llvm.gep <builtin.integer i8> (buf, eight)[OperandIdx(1)] : llvm.ptr (0);
+    llvm.store *hi <- y;
+    n = llvm.ptrtoint buf to builtin.integer i64;
+    llvm.store *cap <- n;
+    c = llvm.call @consume (cap) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;
+    hi2 = llvm.gep <builtin.integer i8> (buf, eight)[OperandIdx(1)] : llvm.ptr (0);
+    r = llvm.load hi2 : builtin.integer i64;
+    d = llvm.call @x4core3ptr9drop_glue (buf) : llvm.func <llvm.void (llvm.ptr (0)) variadic = false>;
+    llvm.return r
+  }
+}
+"#;
+        let ctx = &mut Context::new();
+        let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, src).expect("parse");
+        let mop = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+        let f = blocks(ctx, mop)
+            .into_iter()
+            .flat_map(|b| ops(ctx, b))
+            .filter(|&o| Operation::is_op::<FuncOp>(o, ctx))
+            .last()
+            .unwrap();
+        let mut st = State::default();
+        let eops = ops(ctx, blocks(ctx, f)[0]);
+        st.consts.insert(eops[0].deref(ctx).get_result(ctx, 0), ConstVal::Bits(1));
+        st.consts.insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(8));
+        st.allocas.insert(eops[2].deref(ctx).get_result(ctx, 0), (16, 8));
+        st.allocas.insert(eops[3].deref(ctx).get_result(ctx, 0), (8, 8));
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        split(ctx, &mut st, eops[2], &mut made, &mut dirty, &mut ld);
+
+        // Whatever `ptrtoint` names now, both of its words are stored
+        // before the call that can read them.
+        let body = ops(ctx, blocks(ctx, f)[0]);
+        let pti = body
+            .iter()
+            .copied()
+            .find(|&o| Operation::is_op::<PtrToIntOp>(o, ctx))
+            .expect("ptrtoint");
+        let p = pti.deref(ctx).get_operand(ctx, 0);
+        let call = body
+            .iter()
+            .position(|&o| Operation::is_op::<CallOp>(o, ctx))
+            .expect("call");
+        let mut offs = FxHashSet::default();
+        for &o in &body[..call] {
+            if !Operation::is_op::<StoreOp>(o, ctx) {
+                continue;
+            }
+            let addr = o.deref(ctx).get_operand(ctx, 1);
+            if addr == p {
+                offs.insert(0);
+            } else if let Some(g) = addr.defining_op()
+                && Operation::is_op::<GetElementPtrOp>(g, ctx)
+                && g.deref(ctx).get_operand(ctx, 0) == p
+            {
+                offs.insert(8);
+            }
+        }
+        assert_eq!(offs.len(), 2, "the buffer the call can reach was not written");
+        assert!(int_may_repoint(ctx, pti.deref(ctx).get_result(ctx, 0)));
+    }
 
     /// Parse `input`, register the `llvm.lifetime.start` ops in
     /// `st.intrinsics` (builder-side state the parser doesn't populate),
