@@ -1696,6 +1696,10 @@ pub const DEFAULT_ON: &[&str] = &[
     // Memory (2026-10-26-memory.md, 2026-10-27-memory2.md, memory3.md).
     "PLIRON_DEADFREE",
     "PLIRON_LOWERFREE",
+    // 2026-12-23: LOWERFREE in -g native builds too (the late DWARF readers
+    // take what they need first). ripgrep's rg crate, debug = 1: peak RSS
+    // 868 -> 781 MiB, objects byte-identical. `PLIRON_LOWERFREE_DBG=0` off.
+    "PLIRON_LOWERFREE_DBG",
     "PLIRON_JEARENA",
     // 2026-12-21: every jemalloc arena's decay 0 once codegen starts
     // (`jearena::codegen_start`): the Contexts built on rustc's main thread

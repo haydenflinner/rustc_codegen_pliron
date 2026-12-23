@@ -565,8 +565,9 @@ fn lowerfree() -> bool {
     crate::env_is("PLIRON_LOWERFREE", "1")
 }
 
-/// `PLIRON_LOWERFREE_DBG` (opt-in, 2026-12-23): `LOWERFREE` in a `-g`
-/// native build too (see `lower_module`). Object bytes are unchanged.
+/// `PLIRON_LOWERFREE_DBG` (default on since 2026-12-23, `=0` off):
+/// `LOWERFREE` in a `-g` native build too (see `lower_module`). Object
+/// bytes are unchanged.
 fn lowerfree_dbg() -> bool {
     crate::env_is("PLIRON_LOWERFREE_DBG", "1")
 }
