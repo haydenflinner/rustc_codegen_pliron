@@ -4061,6 +4061,13 @@ fn s_coldarg(p: &mut Pipe, _an: &mut Analysis) -> usize {
 // hot loops broken into several blocks by cold-edge branches lose
 // the per-edge register-allocation copy shuffle.
 fn s_slprec(p: &mut Pipe, an: &mut Analysis) -> usize {
+    // `=1` on any target; by default on aarch64 (`PLIRON_SLP_REC_A64`, where
+    // it was measured); `PLIRON_SLP_REC=0` off everywhere (the step gate).
+    if !(pliron_cfg::env_is("PLIRON_SLP_REC", "1")
+        || (p.target.is_aarch64() && pliron_cfg::env_is("PLIRON_SLP_REC_A64", "1")))
+    {
+        return 0;
+    }
     let k = crate::slprec::run(&mut p.clctx.func, an, p.noalias, p.simd);
     if k > 0 && p.dump {
         p.dump("slprec");
@@ -6649,10 +6656,11 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             alloc_site: std::sync::OnceLock::new(),
         },
         step("fuse", "fuse", Gate::Env("PLIRON_FUSE"), s_fuse).needs(shape::MULTI),
-        // `PLIRON_SLP_REC=1` (opt-in): SLP across the lanes of a loop
-        // recurrence (png's Paeth unfilter), while the body is one block and
-        // the rows are still separate induction pointers.
-        step("slprec", "slprec", Gate::OptIn("PLIRON_SLP_REC"), s_slprec),
+        // `PLIRON_SLP_REC` (default on for aarch64 since 2026-12-23, `=0`
+        // off, `=1` any target): SLP across the lanes of a loop recurrence
+        // (png's Paeth unfilter), while the body is one block and the rows
+        // are still separate induction pointers.
+        step("slprec", "slprec", Gate::Env("PLIRON_SLP_REC"), s_slprec),
         cstep("edgefwd", "edgefwd", Gate::Env("PLIRON_EDGEFWD"), s_edgefwd)
             .needs_any(shape::MULTI | shape::BLOCKS2),
         step("foldf", "foldf", Gate::Env("PLIRON_FOLDF"), s_foldf).needs(shape::JUMP),

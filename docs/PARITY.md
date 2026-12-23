@@ -910,17 +910,20 @@ callee:
 - Guard drops are `reject (score)` against thresholds of 12 to 34: the
   `DROPLIM` cap and `TWOPASS_NOSAVE` both take the site's savings.
   `PLIRON_INLINE_CAPSAVE=1` (opt-in) gets tokio 1.242x -> 1.225x for csv
-  +0.35% and regex +0.48%.
+  +0.35% and regex +0.48% (real, not placement; stays opt-in).
 - `Context` TLS is `reject (external)`.
 
 2026-12-23, late (`docs/history/2026-12-23-paeth-ehcatch.md`): LLVM does
 not break the serial Paeth chain. It SLP-vectorizes the channels of one
 pixel and carries the left and upper-left pixels in vector registers (RGB:
-two lanes vector, one scalar). `PLIRON_SLP_REC=1` (opt-in) packs all 3 to 8
-lanes: image exact **1.6232x -> 1.5218x**, Paeth +19.4M -> -5.2M against
-LLVM. `PLIRON_INLINE_EHCATCH=1` (opt-in) inlines `do_call` at its catching
+two lanes vector, one scalar). `PLIRON_SLP_REC` (default on for aarch64)
+packs all 3 to 8 lanes: image exact **1.6232x -> 1.5218x**, Paeth +19.4M ->
+-5.2M against LLVM; held-out and the other crates unchanged. `PLIRON_INLINE_EHCATCH=1` (opt-in) inlines `do_call` at its catching
 invoke, the clone's invokes taking the catch action (clause merging is a
-per-invoke flag here, one line): tokio **1.2418x -> 1.2236x**.
+per-invoke flag here, one line): tokio **1.2418x -> 1.2236x**; tokio's
+own 2310 tests pass under it. CAPSAVE's csv and regex costs are not
+placement (equal at two place phases) and stay; the winning and losing
+drop glue sites differ in what the site knows, not in shape.
 
 ### Held-out runtime (not in the card)
 

@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST` (aarch64 builds), and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST` (aarch64 builds), `PLIRON_LDZEXT`, and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -96,6 +96,12 @@ pub const DEFAULT_ON: &[&str] = &[
     // `slpacc`, `frinta`. Off switches: `=0` each.
     "PLIRON_SLP_ACC",
     "PLIRON_A64_FRINTA",
+    // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
+    // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
+    // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on
+    // aarch64, where it was measured; `PLIRON_SLP_REC=1` on any target,
+    // `=0` off. Test `slprec.rs`, stanza `slprec`.
+    "PLIRON_SLP_REC_A64",
     // 2026-12-23: memcmpk again after loadfwd2 (ruzstd 1.265x -> 1.160x).
     "PLIRON_MEMCMPK_LATE",
     // 2026-12-23 (`docs/history/2026-12-23-arrow-tokio-sort.md`): core's

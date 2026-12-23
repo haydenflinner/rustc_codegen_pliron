@@ -4352,7 +4352,7 @@
 ;; 32/64-bit passthrough.
 (rule (put_in_reg_zext32 val @ (value_type $I32)) val)
 (rule (put_in_reg_zext32 val @ (value_type $I64)) val)
-;; PLIRON (`PLIRON_LDZEXT=1`): a plain `load.i8`/`load.i16` is
+;; PLIRON (`PLIRON_LDZEXT=0` off): a plain `load.i8`/`load.i16` is
 ;; `ldrb`/`ldrh`, which zero the register above the loaded width
 ;; (`slprec`'s two-byte row chunk: `ldrh; uxth; fmov`).
 (decl pure ldzext_on () bool)

@@ -5539,11 +5539,11 @@ has only the reverse rule. rayon 1.1388x -> 1.1129x (both knobs:
 bench module byte-identical. Test
 `pliron-clif-opt/tests/aarch64_exitpost.rs`.
 
-`scalar_to_vector` of a load, and `PLIRON_LDZEXT` (2026-12-23;
+`scalar_to_vector` of a load, and `PLIRON_LDZEXT` (2026-12-23, default on the same day, `=0` off;
 `isa/aarch64/lower.isle`, `inst.isle`, `lower/isle.rs` `ldzext_on`):
 `scalar_to_vector.f32x4/f64x2/i16x8` of a sinkable little-endian
 `load.f32/f64/i16` is `ldr s/d/h`, which zeroes the lanes above (was `ldr;
-fmov`), for `slprec`'s row loads. Under `PLIRON_LDZEXT=1`,
+fmov`), for `slprec`'s row loads. Under `PLIRON_LDZEXT`,
 `put_in_reg_zext32` of a plain `load.i8/i16` (lowered as `ldrb/ldrh`, which
 zero-extend) is the loaded register, with no `uxtb/uxth`: the two-byte row
 chunk was `ldrh; uxth; fmov`, because the egraph places the pure

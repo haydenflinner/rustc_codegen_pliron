@@ -145,6 +145,47 @@ Not done: guard drop glue (`reject (score)` under `DROPLIM` and
 (`reject (external)`: the body is in std, and `XCRATE_BODY` does not reach
 it).
 
+## 3. CAPSAVE verdict: real, a speed-for-speed trade, stays opt-in
+
+`PLIRON_INLINE_CAPSAVE=1` measured tokio -1.35% against csv +0.35% and
+held-out regex +0.48%. Under placement phases (`PLIRON_PLACE_PHASE`) the
+cost does not move:
+
+| | phase 24 | phase 12 |
+|---|---:|---:|
+| csv, CAPSAVE off -> on | 572.23M -> 574.10M (+0.33%) | same, to the instruction |
+| regex, off -> on | 45,487,857 -> 45,694,236 (+0.45%) | 45,487,951 -> 45,693,971 |
+
+So it is code, not layout (size-speed.md §6).
+
+Remarks (`PLIRON_REMARKS`) name the sites that leave the refusal list:
+
+- regex: `drop_glue::<Hole>` into the `Compiler::c_*` methods (102 sites)
+  and `CompileClass::compile`, plus regex-syntax AST drops.
+- csv: `drop_glue::<Option<String>>` into `Row::deserialize`, and
+  `drop_glue::<Result<bool, csv::Error>>` into `read_record`.
+- tokio (245 sites): `Option<Waker>` drops in `Notified::poll`, the oneshot
+  `Sender` drop and `JoinHandle`'s `Result<Poll<..>>` drops.
+
+The narrow predicate of size-speed.md §5 is not in the inliner's own
+fields. Winners and losers are the same shape: n = 8 to 11 ops, one warm
+call, lean 7 or 8, cost 27 or 28 against t = 23. In each case a wrapper
+tests the variant and calls the payload's glue. What differs is the site:
+
+- tokio's `Option<Waker>` is usually `None` just after a `take`, so the
+  inlined test folds;
+- regex's `Hole` and csv's `Option<String>` hold an unknown variant, so
+  inlining adds the test and keeps the call, and the hot `Compiler` and
+  `read_record` bodies grow.
+
+The predicate that would separate them is "the site knows the
+discriminant": `inline_cost::ref_consts` already tracks the constant bytes
+a site stores into a slot it passes by reference (`SPECREF`). Give the
+savings back only where that folds the glue's guard. Not done: CAPSAVE
+stays opt-in. In size-speed.md terms it is not a size trade at all, but a
+speed-for-speed one with the cost and benefit in different site contexts,
+not in different callee shapes.
+
 ## Review these
 
 - blind-sig +0.19% under `LDZEXT` (RNG/allocator pattern, accepted).

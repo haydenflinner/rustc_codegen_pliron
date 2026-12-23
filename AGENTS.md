@@ -705,7 +705,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   `horizontal_sample` into `resize` but its win is vectorizing the channel
   accumulators. Stanzas `slpacc`, `frinta`;
   `docs/history/2026-12-23-image-resize.md`.
-- `PLIRON_SLP_REC=1`, `PLIRON_INLINE_EHCATCH=1`, `PLIRON_LDZEXT=1`
+- `PLIRON_SLP_REC` (default on for an aarch64 build since 2026-12-23 as
+  `PLIRON_SLP_REC_A64`, `=0` off, `=1` on any target), `PLIRON_LDZEXT`
+  (default on since 2026-12-23, `=0` off), `PLIRON_INLINE_EHCATCH=1`
   (opt-in, 2026-12-23). `SLP_REC` (step `slprec` after `fuse`,
   `pliron-clif-opt/src/slprec.rs`): a loop recurrence whose lanes are
   independent (png's Paeth unfilter: each channel reads the same channel of
@@ -791,8 +793,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   `ResetGuard` drop (7 lean ops, one call: 27) stays a call. tokio exact
   1.2418x -> 1.2252x, but csv +0.35% (`Row::deserialize`,
   `Reader::read_record`) and held-out regex +0.48%
-  (`CompileClass::compile`); the rest unchanged.
-  `docs/history/2026-12-23-arrow-tokio-sort.md`.
+  (`CompileClass::compile`); the rest unchanged. Not placement: both
+  costs are the same to the instruction at place phases 24 and 12. The
+  winning and losing drop glue sites have one shape (8 to 11 ops, one
+  warm call, cost 27 against t = 23); what differs is whether the site
+  knows the variant (next step: gate on `ref_consts` folding the guard).
+  `docs/history/2026-12-23-arrow-tokio-sort.md`,
+  `docs/history/2026-12-23-paeth-ehcatch.md` §3.
 - `PLIRON_UNROLL_EXITS=<n>` (default `8` since 2026-12-23, `=0` off),
   `PLIRON_UNROLL_SYM_NATIVE` (default on since 2026-12-23, `=0` off) —
   `unroll` fully unrolls a constant-trip loop with data

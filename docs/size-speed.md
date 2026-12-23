@@ -95,6 +95,13 @@ narrower predicate that captured the speed without the bytes:
 - `WBRIF=lean` instead of `=exit`/off: the byte-positive shapes kept, the
   byte-negative shapes excluded.
 
+- `INLINE_CAPSAVE` (2026-12-23) is the counterexample in callee terms: the
+  drop glue it inlines is one shape (8 to 11 ops, one warm call, cost 27
+  against t = 23) in tokio, where it wins, and in csv and regex, where it
+  loses. The predicate lives in the *site*: whether it knows the dropped
+  value's variant. It stays opt-in until that predicate exists
+  (`history/2026-12-23-paeth-ehcatch.md` §3).
+
 When a measurement says "this optimization trades X for Y," the next
 question is always: *in which functions does it pay, and can a predicate
 name them?* The answer is yes surprisingly often — the cost and the

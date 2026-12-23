@@ -532,21 +532,22 @@ t_slpacc() {
 }
 
 t_slprec() {
-  # PLIRON_SLP_REC (opt-in, 2026-12-23): png's Paeth unfilter reads the
+  # PLIRON_SLP_REC (default on for aarch64 since 2026-12-23, `=1` any
+  # target): png's Paeth unfilter reads the
   # pixel it just wrote, so it cannot be vectorized across pixels; the
   # bytes of one pixel are independent and become one vector tree a pixel,
   # the left and upper-left pixels carried in vector registers (what LLVM's
-  # SLP vectorizer does). Widths 1-8 bytes, rows of every remainder.
-  # Output equals stock rustc's under the verifier with the knob off and
-  # on; on aarch64 the 3- and 4-byte loops are `abs.8h` vector code.
+  # SLP vectorizer does). Widths 3, 4, 6 and 8 bytes, rows of every
+  # remainder. Output equals stock rustc's under the verifier with the knob
+  # off, default and forced on; on aarch64 each loop is `abs.8h` vector code.
   rustc --edition 2021 -O tests/slprec/main.rs -o $out/slprec-stock$exe || return 1
   local e
-  for e in "PLIRON_SLP_REC=0" "PLIRON_SLP_REC=1"; do
+  for e in "PLIRON_SLP_REC=0" "X=0" "PLIRON_SLP_REC=1"; do
     env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/slprec/main.rs -o $out/slprec$exe || return 1
     diff <($out/slprec-stock$exe) <($out/slprec$exe) || { echo "slprec: [$e] differs from stock" >&2; return 1; }
   done
   case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
-  PLIRON_SLP_REC=1 rustc $BE --edition 2021 -O --emit=obj tests/slprec/main.rs -o $out/slprec.o || return 1
+  rustc $BE --edition 2021 -O --emit=obj tests/slprec/main.rs -o $out/slprec.o || return 1
   local k
   for k in 3 4 6 8; do
     objdump -d --no-show-raw-insn $out/slprec.o | awk -v k="unfilter${k}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
