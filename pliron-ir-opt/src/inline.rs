@@ -2374,6 +2374,13 @@ pub fn run(
     let mut simp_n = 0usize;
     // EH-invoke inlining grows code ~14% (regex-syntax), so size-sensitive output skips it.
     let eh_invoke = crate::env_get("PLIRON_INLINE_EH_INVOKE").map_or(!small, |v| v != "0");
+    // `PLIRON_INLINE_EHCATCH=1` (opt-in): callees with landing pads also go
+    // into an invoke whose pad catches (`catch_unwind`'s `do_call`, every
+    // poll closure of an async runtime). LLVM's inliner appends the site's
+    // catch clauses to each inlined `landingpad` and turns `resume` into a
+    // branch to the site's pad; here the catch is a flag on each invoke, so
+    // the clone's invokes inherit it. Not on wasm (emulated EH, unmeasured).
+    let eh_catch = !st.target.is_wasm() && crate::env_is("PLIRON_INLINE_EHCATCH", "1");
     let cap: usize = crate::env_get("PLIRON_INLINE_CALLER_MAX")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20_000);
@@ -3839,12 +3846,14 @@ pub fn run(
                         t = t.max(limit);
                     }
                     // A callee with landing pads may go into an invoke whose pad is a
-                    // cleanup: its `_Unwind_Resume` becomes an invoke of that pad. Not
-                    // into a catch pad: unwinder phase 1 would never see that catch.
+                    // cleanup: its `_Unwind_Resume` becomes an invoke of that pad. Into
+                    // a catch pad only under `PLIRON_INLINE_EHCATCH`: unwinder phase 1
+                    // must see the catch from the callee's own pads, so the clone's
+                    // invokes take the site's catch action (`inline_call_impl`).
                     let eh_block = ci.eh
                         && st
                             .invokes.get(op)
-                            .is_some_and(|&(_, catch)| catch || !eh_invoke);
+                            .is_some_and(|&(_, catch)| if catch { !(eh_catch && eh_invoke) } else { !eh_invoke });
                     // `PLIRON_INLINE_LOOPYHINT=1` (opt-in): the `loopy`
                     // gate also covers `#[inline]` callees. core's
                     // `eq_ignore_ascii_case_simple` is `#[inline]` +
@@ -6494,6 +6503,12 @@ fn inline_call_impl(
                 st.icp_calls.insert(new, r);
             }
             if let Some(&(lp, catch)) = st.invokes.get(op) {
+                // Inlined under a catch invoke (`PLIRON_INLINE_EHCATCH`), the
+                // body's own pads catch too: the unwinder's search phase stops
+                // at this frame, the pad runs its cleanup, and its
+                // `_Unwind_Resume`, now an invoke of the site's pad, lands in
+                // the catch (LLVM's landingpad clause merging).
+                let catch = catch || unwind.is_some_and(|u| u.1);
                 st.invokes
                     .insert(new, (map.lookup_block(lp).unwrap(), catch));
             } else if let Some(u) = unwind {

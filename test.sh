@@ -531,6 +531,46 @@ t_slpacc() {
   done
 }
 
+t_slprec() {
+  # PLIRON_SLP_REC (opt-in, 2026-12-23): png's Paeth unfilter reads the
+  # pixel it just wrote, so it cannot be vectorized across pixels; the
+  # bytes of one pixel are independent and become one vector tree a pixel,
+  # the left and upper-left pixels carried in vector registers (what LLVM's
+  # SLP vectorizer does). Widths 1-8 bytes, rows of every remainder.
+  # Output equals stock rustc's under the verifier with the knob off and
+  # on; on aarch64 the 3- and 4-byte loops are `abs.8h` vector code.
+  rustc --edition 2021 -O tests/slprec/main.rs -o $out/slprec-stock$exe || return 1
+  local e
+  for e in "PLIRON_SLP_REC=0" "PLIRON_SLP_REC=1"; do
+    env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/slprec/main.rs -o $out/slprec$exe || return 1
+    diff <($out/slprec-stock$exe) <($out/slprec$exe) || { echo "slprec: [$e] differs from stock" >&2; return 1; }
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_SLP_REC=1 rustc $BE --edition 2021 -O --emit=obj tests/slprec/main.rs -o $out/slprec.o || return 1
+  local k
+  for k in 3 4 6 8; do
+    objdump -d --no-show-raw-insn $out/slprec.o | awk -v k="unfilter${k}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+      | grep -E "abs\.8h" >/dev/null || { echo "slprec: the ${k}-byte loop is not vector code" >&2; return 1; }
+  done
+}
+
+t_ehcatch() {
+  # PLIRON_INLINE_EHCATCH (opt-in, 2026-12-23): a callee with landing pads
+  # (`catch_unwind`'s `do_call`) is inlined into the invoke whose pad
+  # catches; the clone's invokes take the catch action, so the unwinder's
+  # search phase stops at this frame. `#![no_main]` leaves no outer catch on
+  # the stack: a clone whose pads only clean up aborts ("failed to initiate
+  # panic"). Output equals stock rustc's with the knob off and on.
+  rustc --edition 2021 -O tests/ehcatch/main.rs -o $out/ehcatch-stock$exe || return 1
+  local e o
+  for e in "PLIRON_INLINE_EHCATCH=0" "PLIRON_INLINE_EHCATCH=1"; do
+    for o in "-O" "-Ccodegen-units=1 -O"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/ehcatch/main.rs -o $out/ehcatch$exe || return 1
+      diff <($out/ehcatch-stock$exe) <($out/ehcatch$exe) || { echo "ehcatch: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+}
+
 t_unrollexit() {
   # PLIRON_UNROLL_EXITS=<n> (default 8 since 2026-12-23, with
   # PLIRON_UNROLL_SYM_NATIVE): a constant-trip loop with data
@@ -3188,6 +3228,8 @@ want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr
 want unrollexit && t_unrollexit
+want slprec && t_slprec
+want ehcatch && t_ehcatch
 want bcheck && t_bcheck
 want unswitch && t_unswitch
 want slotmerge && t_slotmerge

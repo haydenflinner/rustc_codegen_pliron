@@ -4060,6 +4060,14 @@ fn s_coldarg(p: &mut Pipe, _an: &mut Analysis) -> usize {
 // Splice single-predecessor successors into their predecessor so
 // hot loops broken into several blocks by cold-edge branches lose
 // the per-edge register-allocation copy shuffle.
+fn s_slprec(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = crate::slprec::run(&mut p.clctx.func, an, p.noalias, p.simd);
+    if k > 0 && p.dump {
+        p.dump("slprec");
+    }
+    k
+}
+
 fn s_fuse(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = clifpeep::fusechains(&mut p.clctx.func);
     if k > 0 && p.dump {
@@ -6641,6 +6649,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             alloc_site: std::sync::OnceLock::new(),
         },
         step("fuse", "fuse", Gate::Env("PLIRON_FUSE"), s_fuse).needs(shape::MULTI),
+        // `PLIRON_SLP_REC=1` (opt-in): SLP across the lanes of a loop
+        // recurrence (png's Paeth unfilter), while the body is one block and
+        // the rows are still separate induction pointers.
+        step("slprec", "slprec", Gate::OptIn("PLIRON_SLP_REC"), s_slprec),
         cstep("edgefwd", "edgefwd", Gate::Env("PLIRON_EDGEFWD"), s_edgefwd)
             .needs_any(shape::MULTI | shape::BLOCKS2),
         step("foldf", "foldf", Gate::Env("PLIRON_FOLDF"), s_foldf).needs(shape::JUMP),

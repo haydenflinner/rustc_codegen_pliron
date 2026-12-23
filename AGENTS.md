@@ -705,6 +705,23 @@ time, memory, code size, stack frames) in ~20 min and writes
   `horizontal_sample` into `resize` but its win is vectorizing the channel
   accumulators. Stanzas `slpacc`, `frinta`;
   `docs/history/2026-12-23-image-resize.md`.
+- `PLIRON_SLP_REC=1`, `PLIRON_INLINE_EHCATCH=1`, `PLIRON_LDZEXT=1`
+  (opt-in, 2026-12-23). `SLP_REC` (step `slprec` after `fuse`,
+  `pliron-clif-opt/src/slprec.rs`): a loop recurrence whose lanes are
+  independent (png's Paeth unfilter: each channel reads the same channel of
+  the pixel just written) becomes one vector tree per trip, with the carried
+  lanes as one vector header param. That is LLVM's SLP across channels; the
+  serial chain stays. 3 to 8 byte lanes, rows read and written in
+  power-of-two chunks (RGB `ldr h` + `ins b[2]`). image exact 1.6232x ->
+  1.5218x (Paeth +19.4M -> -5.2M against LLVM); the other crates, held-out
+  and the corpora do not fire. `INLINE_EHCATCH`: a callee with landing pads
+  goes into an invoke whose pad catches (`catch_unwind`'s `do_call`); the
+  clone's invokes inherit the catch action (LLVM's landingpad clause
+  merging; not on wasm). tokio 1.2418x -> 1.2236x. `LDZEXT` (vendored
+  aarch64): no `uxtb`/`uxth` after a plain `load.i8`/`i16`. Tests
+  `pliron-clif-opt/tests/slprec.rs`, stanzas `slprec`, `ehcatch`
+  (`#![no_main]`: with `lang_start`'s outer catch a missing flag goes
+  unnoticed); `docs/history/2026-12-23-paeth-ehcatch.md`.
 - `PLIRON_MEMCMPK_LATE` (default on since 2026-12-23, `=0` off) — step `memcmpk2` after
   `loadfwd2`: `memcmpk` again, for a `memcmp` whose length the late cleanups
   made constant (ruzstd's `mismatch_chunks::<8>` passes `select(c, 8, len)`

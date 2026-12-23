@@ -2775,6 +2775,14 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         wideclean_load()
     }
 
+    /// PLIRON (`PLIRON_LDZEXT=1`, opt-in): a
+    /// plain narrow integer load is `ldrb`/`ldrh`, already zero-extended,
+    /// so `put_in_reg_zext32` needs no `uxtb`/`uxth` after it.
+    fn ldzext_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_LDZEXT").as_deref() == Ok("1"))
+    }
+
     /// PLIRON (`PLIRON_CMN`, default on): `cmp x, -c` -> `cmn x, c`.
     fn cmn_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

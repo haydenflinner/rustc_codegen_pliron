@@ -5512,14 +5512,14 @@ struct AccLane {
 
 /// One loop header's shape: the single back edge, the entry edges, and the
 /// natural loop's blocks.
-struct AccLoop {
-    h: Block,
-    latch: Inst,
-    entries: Vec<Inst>,
-    body: FxHashSet<Block>,
+pub(crate) struct AccLoop {
+    pub(crate) h: Block,
+    pub(crate) latch: Inst,
+    pub(crate) entries: Vec<Inst>,
+    pub(crate) body: FxHashSet<Block>,
 }
 
-fn acc_loops(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, dt: &DominatorTree) -> Vec<AccLoop> {
+pub(crate) fn acc_loops(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph, dt: &DominatorTree) -> Vec<AccLoop> {
     let mut out = Vec::new();
     for h in func.layout.blocks() {
         if func.dfg.block_params(h).len() < 2 {
@@ -5582,7 +5582,7 @@ fn acc_loops(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGra
 }
 
 /// The `slot`-th value argument of `inst`'s edge to `h`.
-fn edge_args(func: &Function, inst: Inst, h: Block) -> Option<Vec<BlockArg>> {
+pub(crate) fn edge_args(func: &Function, inst: Inst, h: Block) -> Option<Vec<BlockArg>> {
     func.dfg.insts[inst]
         .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
         .iter()
@@ -5590,7 +5590,7 @@ fn edge_args(func: &Function, inst: Inst, h: Block) -> Option<Vec<BlockArg>> {
         .map(|bc| bc.args(&func.dfg.value_lists).collect())
 }
 
-fn set_edge_args(func: &mut Function, inst: Inst, h: Block, args: Vec<BlockArg>) {
+pub(crate) fn set_edge_args(func: &mut Function, inst: Inst, h: Block, args: Vec<BlockArg>) {
     let dfg = &mut func.dfg;
     for bc in dfg.insts[inst].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables) {
         if bc.block(&dfg.value_lists) == h {

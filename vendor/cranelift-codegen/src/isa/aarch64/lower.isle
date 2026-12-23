@@ -483,6 +483,23 @@
 
 ;;;; Rules for `scalar_to_vector` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; PLIRON: `ldr s` / `ldr d` already zero the lanes above the loaded one, so a
+;; load that only feeds `scalar_to_vector` needs no `fmov` (`slprec`'s row loads).
+(rule 1 (lower (scalar_to_vector $F32X4 x @ (load $F32 (little_or_native_endian flags) address offset)))
+      (if-let inst (is_sinkable_inst x))
+      (let ((_ Unit (sink_inst inst)))
+        (aarch64_fpuload32 (amode $F32 address offset) flags)))
+(rule 1 (lower (scalar_to_vector $F64X2 x @ (load $F64 (little_or_native_endian flags) address offset)))
+      (if-let inst (is_sinkable_inst x))
+      (let ((_ Unit (sink_inst inst)))
+        (aarch64_fpuload64 (amode $F64 address offset) flags)))
+
+;; PLIRON: the same for two bytes: `ldr h` (`slprec`'s three-byte rows).
+(rule 1 (lower (scalar_to_vector $I16X8 x @ (load $I16 (little_or_native_endian flags) address offset)))
+      (if-let inst (is_sinkable_inst x))
+      (let ((_ Unit (sink_inst inst)))
+        (aarch64_fpuload16 (amode $I16 address offset) flags)))
+
 (rule (lower (scalar_to_vector $F32X4 x))
       (fpu_extend x (ScalarSize.Size32)))
 

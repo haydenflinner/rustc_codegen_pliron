@@ -913,6 +913,15 @@ callee:
   +0.35% and regex +0.48%.
 - `Context` TLS is `reject (external)`.
 
+2026-12-23, late (`docs/history/2026-12-23-paeth-ehcatch.md`): LLVM does
+not break the serial Paeth chain. It SLP-vectorizes the channels of one
+pixel and carries the left and upper-left pixels in vector registers (RGB:
+two lanes vector, one scalar). `PLIRON_SLP_REC=1` (opt-in) packs all 3 to 8
+lanes: image exact **1.6232x -> 1.5218x**, Paeth +19.4M -> -5.2M against
+LLVM. `PLIRON_INLINE_EHCATCH=1` (opt-in) inlines `do_call` at its catching
+invoke, the clone's invokes taking the catch action (clause merging is a
+per-invoke flag here, one line): tokio **1.2418x -> 1.2236x**.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned
