@@ -676,17 +676,46 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
     files.sort();
     let corpus: Vec<(Function, OwnedFacts)> = files.iter().map(|f| load(f)).collect();
     eprintln!("bench: {} functions, {reps} rep(s)", corpus.len());
+    // `CLIF_CHECK_FNTOP=<step>[,<n>]` (reporting only): after the last
+    // rep, the `n` (default 20) functions that spent most time in `step`
+    // (a step name, or `*` for the whole pipeline), with their share and
+    // the running share: is a step's cost a few functions or all of them?
+    let fntop = std::env::var("CLIF_CHECK_FNTOP").ok().map(|v| {
+        let (s, n) = v.split_once(',').unwrap_or((v.as_str(), "20"));
+        (s.to_string(), n.parse::<usize>().unwrap_or(20))
+    });
     for r in 0..reps {
         let t0 = std::time::Instant::now();
         let mut stats = Stats::default();
-        for (f, facts) in &corpus {
+        let mut per_fn: Vec<(std::time::Duration, usize, usize)> = Vec::new();
+        for (i, (f, facts)) in corpus.iter().enumerate() {
+            let insts = f.dfg.num_insts();
             with_pipe(isa, f.clone(), facts, |p| {
                 pipeline::run_pipeline(p);
+                if let Some((s, _)) = &fntop {
+                    let d = if s == "*" {
+                        p.stats.timing.values().sum()
+                    } else {
+                        p.stats.timing.get(s.as_str()).copied().unwrap_or_default()
+                    };
+                    per_fn.push((d, i, insts));
+                }
                 stats.merge(&*p.stats);
             });
         }
         let el = t0.elapsed();
         println!("rep {r}: {el:.2?} over {} fns", corpus.len());
+        if let (Some((s, n)), true) = (&fntop, r + 1 == reps) {
+            let total: std::time::Duration = per_fn.iter().map(|x| x.0).sum();
+            per_fn.sort_by_key(|x| std::cmp::Reverse(x.0));
+            println!("  {s}: {total:.1?} over {} fns; top {n}:", per_fn.len());
+            let mut run = std::time::Duration::ZERO;
+            for (d, i, insts) in per_fn.iter().take(*n) {
+                run += *d;
+                let pct = |x: std::time::Duration| 100.0 * x.as_secs_f64() / total.as_secs_f64().max(1e-9);
+                println!("  {d:>9.1?} {:>5.1}% {:>5.1}% {insts:>7} insts  {}", pct(*d), pct(run), files[*i].display());
+            }
+        }
         if r + 1 == reps {
             println!(
                 "  analysis builds: cfg={} dt={} la={} ({:.1?}+{:.1?}+{:.1?})",
