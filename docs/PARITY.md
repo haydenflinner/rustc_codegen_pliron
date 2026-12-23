@@ -896,6 +896,23 @@ is parked with a design note. The first blocker is loop shape: the
 not discharge `3i + k < n`. The de-interleave comes second (loopvec's
 lane gathers already take stride 3).
 
+Second round, same note: core's partition now inlines and its pivot stays
+in a register (`PLIRON_REPART_FNPTR`, `PLIRON_LICM_FROZEN_LOOP`, default
+on). The repartitioner did not see `quicksort::partition`'s call through
+a constant fn pointer, and licm ignored the inlined `&T` freeze whenever
+its clobber scan flagged the loop's stores. arrow **1.321x -> 1.311x**
+(its partition loop is LLVM's 19 instructions). rayon does not move: its
+pdqsort is its own code. Held-out regex +0.05%. tokio's refusals, by
+callee:
+
+- `do_call` is `reject (eh)`: an EH callee at a catching invoke. That
+  needs LLVM's clause merging, not a threshold.
+- Guard drops are `reject (score)` against thresholds of 12 to 34: the
+  `DROPLIM` cap and `TWOPASS_NOSAVE` both take the site's savings.
+  `PLIRON_INLINE_CAPSAVE=1` (opt-in) gets tokio 1.242x -> 1.225x for csv
+  +0.35% and regex +0.48%.
+- `Context` TLS is `reject (external)`.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

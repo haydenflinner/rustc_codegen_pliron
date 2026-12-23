@@ -136,6 +136,85 @@ NEGNOT leaves both suites' `.text` the same size. Both stay opt-in. NEGNOT
 could be flipped after a wasm module check. EXITPOST needs a placement
 verdict on aarch64 and a look at serde_json and petgraph on x86-64.
 
+## The partition call and the pivot reload (second round)
+
+Two halves, both now default on (`PLIRON_REPART_FNPTR`,
+`PLIRON_LICM_FROZEN_LOOP`).
+
+**Why the partition did not inline.** `quicksort::partition` does not call
+`partition_lomuto_branchless_cyclic` by name. It calls
+`(const { inst_partition::<T, F>() })(v, pivot, is_less)`: a call through a
+constant function pointer. In one CGU the IR inliner sees the constant and
+inlines it. But the repartitioner (`src/repart.rs`) cuts sort instances
+away from their callers, and it gives a callee a cut-edge copy only if
+`direct_call_insts` lists the call. That function took `FnDef` callees
+only, so the partition was never copied and stayed a call in every CGU
+that sorts. `PLIRON_REPART_WHY=lomuto` shows it. `REPART_FNPTR` evaluates
+the operand (`const_fn_ptr`: instantiate, `eval`, a pointer whose
+allocation is `GlobalAlloc::Function`) and lists the instance.
+
+**Why the pivot reloads once inlined.** The ask was whether this is
+scoped noalias or trivial escape analysis. It is neither, quite. The pivot
+is `&v[0]`, not a local copy: lomuto swaps it into the slice's first
+element and passes `&v[0]` and `&mut v[1..]`. So nothing about a local
+escaping applies. The proof is the `&T` freeze. rustc marks `pivot:
+&T` noalias readonly, and the inliner already records it
+(`inline::frozen_args`, the `region_frozen_op` record, `ofz` in licm).
+That record says no one writes those bytes while the inlined body runs.
+licm ignored the record whenever its clobber scan flagged a writer
+(`nw_w == 0`), a guard added after blind-sig's `div_rem` livelock
+(2026-11-06). Every store in the partition loop shares the pivot's root
+(`v + 16 + 16k` against `v + 8`), so the scan always flagged them, and the
+record never helped where it mattered. `ArmBnd` proves `base + 16 + 16k`
+disjoint from `base + 8`, but not a shifted counter.
+
+`LICM_FROZEN_LOOP` trusts the record despite flagged writers when two
+things hold:
+
+- every block of the loop carries a region label nested in the record's
+  region, so the whole loop runs while the freeze holds (div_rem's loop
+  had unlabelled blocks), and
+- the loop writes only through plain stores.
+
+A store through the load's own root still refuses. Two more pieces were
+needed:
+
+- **Fact transfer.** When the pipeline merges two values, the fact
+  transfer replaced the survivor's `operand_frozen` records instead of
+  uniting them. quicksort inlines partition twice, so only one instance
+  kept a record.
+- **Record keys.** licm now also reads a record under the alias or
+  single-source parameter its key became.
+
+Test `pliron-clif-opt/tests/licm_frozen_loop.rs` (the positive case fails
+with the knob off; an unlabelled or foreign-region latch keeps the load).
+Stanza `sortfnptr`: three sort instances at 16 CGUs, the output equals
+stock under every knob combination, and no `partition_lomuto` symbol is
+left with `REPART_FNPTR` (6 without).
+
+The 16-CGU repro, three sorts (instructions): LLVM 558.8M, before 615.7M,
+`REPART_FNPTR` alone 701M (inlined, pivot reloaded every trip), both
+643M. With both, the inner partition loops are 19/19/15 instructions, as
+when they were out of line.
+
+| | arrow | rayon | held-out |
+|---|---:|---:|---|
+| before | 1.3212x | 1.1388x | |
+| both | **1.3107x** | 1.1388x | regex +0.05%, the rest within noise |
+
+arrow's hot partition loop is now exactly LLVM's: 19 instructions, 3.67M
+trips on both sides. rayon does not move, so the premise that "rayon and
+arrow move together" did not hold. rayon's pdqsort is its own code
+(`partition_in_blocks`) and already kept its pivot in a register. Its gap
+is the cyclic swap loop (`NEGNOT`, `EXITPOST` above). `FROZEN_LOOP` alone
+changes none of the ten popular crates; it needs the inlined partition.
+The regex +22.9k is `REPART_FNPTR` alone: `Compiler::compile_finish` now
+takes `from_iter_in_place` (+337k against -281k), a compile-phase function
+that runs once per regex. Logged in "Review these". arrow's remaining sort
+gap is the small-sort path: LLVM's `small_sort_general` (9.1M) against our
+inlined insertion loop plus `bidirectional_merge` +4.1M, `sort4_stable`
++2.0M and `sort_primitive` +3.4M.
+
 ## tokio (+66.5M): calls and drop glue in poll state machines
 
 tokio's driver runs a ping-pong of tasks on the current-thread runtime
@@ -167,6 +246,80 @@ next step is an inliner remark run (`PLIRON_REMARKS`,
 `harness/remarks.py --callee do_call`) to see which threshold refuses the
 `do_call` closures, and why `ResetGuard`'s drop (two stores to a TLS
 cell) is not lean. No fix this round.
+
+### Inliner remarks (second round)
+
+The run: `PLIRON_REMARKS` over a tokio build, then `harness/remarks.py
+--callee`. The callees fall into three groups. Each has a different
+reason, and none of the reasons is the plain size score.
+
+**`catch_unwind`'s `do_call`: `reject (eh)`, a structural rule.** 88 of
+the 96 refusals with a body. Their costs (42 to 644) are far under the
+threshold (3,860, the single-caller bonus), so the size model would take
+them. The refusal is `eh_block` in `inline.rs`. The callee has EH of its
+own (the task's drops), and the site is the `try` intrinsic's invoke,
+whose pad catches. The inliner never inlines an EH callee at a catching
+invoke. The reason is the unwinder, not the cost. The callee's own cleanup
+pads would become this frame's pads. Phase 1 of the unwinder would see
+them as cleanup only, so it would not find the catch, and the panic would
+abort. LLVM appends the outer landing pad's clauses to every inlined
+landing pad. That is the fix here too: inlined invokes take `catch =
+true`, and the callee's `resume` becomes a branch to the outer pad. It is
+an EH change with its own tests, not a cost-model knob.
+
+The four 1,411-op `poll_future` `do_call`s at `poll_inner` are the
+exception: `reject (score)`, 2,651 against 680. The `eh` rule would refuse
+them too, because the score is tested first.
+
+**Guard drop glue: `reject (score)`, from caps that compound.** The table
+shows the refusals for each guard type. "Lean" is `inline_cost::lean_cost`
+(ops), and "cost" adds 20 for each warm call. "t" is the threshold.
+
+| callee | lean | cost | t |
+|---|---:|---:|---:|
+| `Result<ResetGuard, AccessError>` | 7 | 27 | 12 |
+| `Result<RestoreOnPending, AccessError>` | 13 | 33 | 23 |
+| `[Waker]` | 13 | 33 | 12 |
+| `SetCurrentGuard` | 37 | 137 | 34 |
+| `MutexGuard` | 22 | 22 | 34 (`reject (fanin)`) |
+
+A drop glue site's threshold starts at 320 plus the site's fold/mem
+savings. A local argument always has savings. Then three steps lower it:
+
+1. `DROPLIM` caps it at 64.
+2. `TWOPASS_NOSAVE` subtracts the savings again, although the cap had
+   already discarded them.
+3. The two-pass rescale multiplies by 170/320.
+
+For `ResetGuard` that is `(64 - 41) * 170 / 320 = 12`.
+
+`PLIRON_INLINE_CAPSAVE=1` (opt-in, committed) subtracts only the savings
+still in `t`:
+
+| | before | after |
+|---|---:|---:|
+| tokio | 1.2418x | 1.2252x (-4.56M) |
+| csv | 1.0962x | 1.0996x (+1.81M: `Row::deserialize` +0.74M, `Reader::read_record` +1.07M) |
+| held-out regex | | +0.48% (`CompileClass::compile` +227k) |
+
+The rest of the popular crates and of the held-out programs did not
+move. It is a trade, so it stays opt-in. The next step is to find what
+csv's and regex's newly inlined glue costs. My guess is spills in the
+callers they grow, not the call removal.
+
+`MutexGuard` is `fanin`: its six calls are all cold (`warm=0`), but many
+functions call it.
+
+**`Context::enter` and TLS: `reject (external)`.** These are
+`Context::get_or_init_slow` (93 sites), `defer` (29), `set_current` (25)
+and `thread_rng_n`. They have no body in the calling CGU.
+`PLIRON_XCRATE_BODY=1` leaves tokio's count identical (341.55M), so they
+are not `cross_crate_inlinable` imports either. Where LLVM's -16.4M
+`Context::enter` row inlines is still open.
+
+So the cost model is not uniformly too stingy. One group is an EH rule,
+one is two caps that compound, and one is bodies that are not there.
+
 
 ## cast_pixels (image): what stride-3 vectorization needs first
 
@@ -209,11 +362,49 @@ cheap "stride-3 only" subset, because the gather streams already cover
 the cheap part. Parked as a documented follow-up. Step 1 should come
 before step 2.
 
+## Housekeeping (second round)
+
+**NEGNOT, wasm.** The bench module (`bench/wasm`, `-Zbuild-std`) is
+99,982 B and byte-identical with `PLIRON_NEGNOT=0` and `=1`, under two
+backend keys, and the knob is in `VENDOR_KNOBS`. Default on.
+
+**EXITPOST, placement verdict.** I built httparse at four layouts,
+`PLIRON_PLACE_PHASE` 0 (off) and 36, 24, 12, base against `EXITPOST=1`:
+
+| phase | base | EXITPOST | delta |
+|---:|---:|---:|---:|
+| 0 | 141.50M | 142.44M | +0.94M |
+| 36 | 142.94M | 142.96M | +0.02M |
+| 24 | 142.94M | 142.96M | +0.02M |
+| 12 | 142.88M | 142.90M | +0.02M |
+
+The +0.66% exists only at the unpadded layout: it is a loop head landing
+on a 64-byte line. rayon's -1.8% is code, the loop going from 18 to 16
+instructions. Held-out exact with it:
+
+- compression -123k (-0.32%)
+- blind-sig -58k (-0.19%)
+- html -62k (-0.07%)
+- json -10k
+- the other four within 500
+
+So this is not the hmget case, where all of the change was placement.
+The knob stays and is on by default for aarch64 builds
+(`pliron_aarch64_knob`). x86-64 keeps it opt-in: serde_json and petgraph
+were +0.13% there and were not placement-checked.
+
 ## Review these
+
+- `PLIRON_REPART_FNPTR` (default on): held-out regex +22.9k (+0.05%),
+  `compile_finish` takes `from_iter_in_place`, once per regex; accepted
+  for arrow -0.8%.
+- `PLIRON_INLINE_CAPSAVE` stays opt-in: tokio -1.35% against csv +0.35%
+  and regex +0.48%.
 
 - `PLIRON_BUMPHOIST_CURSOR` stays opt-in: a repro win and httparse +1.3%.
 - `PLIRON_NEGNOT`: aarch64 rayon -2.3%, nothing else moves, x86-64 flat.
-  A flip candidate once the wasm bench module is checked.
-- `PLIRON_EXITPOST`: rayon -1.8%, httparse +0.66% in `b`s over a pad
-  (placement?), x86-64 mixed (hashbrown +0.76%, serde +0.13%, flate2
-  -0.27%).
+  Flipped (second round): the wasm bench module is byte-identical with
+  and without it.
+- `PLIRON_EXITPOST`: rayon -1.8%, httparse +0.66% in `b`s over a pad.
+  Flipped for aarch64 only (second round, below); x86-64 stays opt-in
+  (hashbrown +0.76%, serde +0.13%, flate2 -0.27%).
