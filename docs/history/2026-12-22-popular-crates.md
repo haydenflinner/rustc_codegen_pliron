@@ -433,6 +433,13 @@ Notes:
   the open lead. The peak also moves from the IR passes (2.0 s) to the
   CLIF pipeline (4.2 s), so the per-subsystem split of the remainder is
   not like for like.
+- The bigger `-g` cost was not the locations: `PLIRON_LOWERFREE` skipped
+  every `-g` build, so each CGU kept its pliron `Context` and every
+  compiled function's CLIF body to the end of lowering, for two late DWARF
+  readers. `PLIRON_LOWERFREE_DBG` (default on, `ae36c78f`) takes what they
+  read first. The `rg` crate: 868 -> 781 MiB (1.49x -> 1.34x stock's 581),
+  with `debug = 2` 952 -> 877 MiB, objects byte-identical. The rest of the
+  `-g` gap is `inline_at` and the CGUs in flight.
 - Text is every unit cargo built, build scripts and proc macros
   included. blake3 (1.42x) and tokio (1.43x) are the largest ratios.
 - These numbers are a tree build from cold, which ctime-v3 does not

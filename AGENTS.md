@@ -1269,6 +1269,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   jemalloc knob is a no-op there). x64 MEM 1.306x -> 1.138x on six
   inputs, CPU +4.5% geomean (minor faults 2-3x), wall +0.3%
   (`docs/history/2026-12-21-compile-mem-fix.md`, "Linux x86-64").
+- `PLIRON_LOWERFREE_DBG` (default on since 2026-12-23, `=0` off; native)
+  — `PLIRON_LOWERFREE` in a `-g` build too: the variables' constant pieces
+  are read before the `Context` goes and each function's variable slots
+  before its CLIF body is shed, so DWARF does not hold either. ripgrep's
+  `rg` crate (`debug = 1`) peak RSS 868 -> 781 MiB, objects byte-identical
+  (stanza `lowerfree`, `-g` leg); `docs/history/2026-12-22-popular-crates.md`.
 - `PLIRON_MEMFAST_STRIDE` (default on since 2026-12-21, `=0` off) — a
   runtime-size copy whose size is a known multiple of a stride (`len *
   size_of::<T>()`; `clif_stride` in `lower.rs` reads it from the size's
