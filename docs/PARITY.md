@@ -855,12 +855,22 @@ accumulators into one vector header param, and `PLIRON_A64_FRINTA` makes
 +12.1M -> +4.7M against LLVM, `roundf` gone). Held-out, the other nine
 crates and the wasm bench module are unchanged. Left: LLVM's 8-wide
 weight loop (+105M), `cast_pixels_by_layout` (+32M: Rgba -> Luma through
-`f32` buffers, scalar with per-pixel stack round trips where LLVM runs 4
-pixels a vector), fdeflate's `read_compressed` (+20M), the Paeth
+`f32` buffers, scalar where LLVM de-interleaves 16 pixels with `ld3`), fdeflate's `read_compressed` (+20M), the Paeth
 unfilter (+19M). rayon's 1.20x is pdqsort loop shape, not a cold
 callee. ruzstd's `#[cold] write_bits_64_cold`, inlined into its wrapper,
 is one: `PLIRON_INLINE_COLDONCE=1` gives zstd **1.265x -> 1.113x**, but
 costs protobuf +0.30% held-out, so it stays opt-in.
+
+2026-12-23, evening (same note): `PLIRON_MEMCMPK_LATE` (default on) runs
+`memcmpk` again after `loadfwd2`, where ruzstd's `mismatch_chunks::<8>`
+length has become the constant 8 (a loop header parameter until
+`ivrefold`): zstd exact **1.265x -> 1.160x**, the 18.2M of libc `memcmp`
+gone; held-out, the other nine crates and the wasm bench module
+unchanged. fdeflate does not share ruzstd's gap: its decompression is at
+parity net (`read_compressed` +20M is LLVM's inlined `Decompressor::read`
+-19M). `cast_pixels` is a stride-3 de-interleave (LLVM `ld3.4s`, 16
+pixels an iteration), not a widening chain: our loop is unrolled and in
+registers, scalar, with three cursor null tests per pixel.
 
 ### Held-out runtime (not in the card)
 

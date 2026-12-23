@@ -189,3 +189,27 @@ u16 widening chain is involved, so the narrow subset the task named would
 not move it. The null tests need a non-null proof for a pointer induction
 variable that starts at a slice parameter; `PLIRON_NN_KOFF=2` covers it
 and is measured mixed on x86-64.
+
+## x86-64: the 2026-12-23 defaults
+
+Measured on big-vps at b50fa3a6 (release `.so`), 8-app appbench,
+`perf stat` `instructions:u`, min of 3, each knob turned off alone
+against the default. `.text` compares mark knobs that never fire there.
+
+| off | `.text` | syn | serde | toml | regex | flate2 | sha256 | tiny-skia |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| all seven | differs | +0.02% | +0.02% | -0.005% | 0 | +0.17% | 0 | 0 |
+| `IFCONV_TRI` | differs | +0.02% | +0.02% | -0.005% | 0 | +0.01% | 0 | 0 |
+| `UNROLL_EXITS` | differs | -0.01% | 0 | 0 | 0 | +0.17% | 0 | 0 |
+| `UNROLL_SYM_NATIVE` | differs | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `SLP_ACC` | differs | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `VEC_MASKCMP` | identical | | | | | | | |
+| `VEC_IABS` | identical | | | | | | | |
+| `VEC_TRIPLIN` | identical | | | | | | | |
+
+hashbrown_100k (RandomState: its count moves ±0.3% between runs of one
+binary) is left out. So on x86-64 the defaults are flat to slightly
+helpful (flate2 -0.17% from `UNROLL_EXITS`) and nothing gets worse.
+appbench-ext (lz4, fft, petgraph, bigint, chacha), all seven off against
+the default: every workload within 0.02% of instructions. No x86-64
+scoping needed.
