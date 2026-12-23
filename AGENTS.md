@@ -705,7 +705,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   `horizontal_sample` into `resize` but its win is vectorizing the channel
   accumulators. Stanzas `slpacc`, `frinta`;
   `docs/history/2026-12-23-image-resize.md`.
-- `PLIRON_MEMCMPK_LATE` (opt-in, 2026-12-23) — step `memcmpk2` after
+- `PLIRON_MEMCMPK_LATE` (default on since 2026-12-23, `=0` off) — step `memcmpk2` after
   `loadfwd2`: `memcmpk` again, for a `memcmp` whose length the late cleanups
   made constant (ruzstd's `mismatch_chunks::<8>` passes `select(c, 8, len)`
   around its chunk loop; after `looprot` it is a header parameter every

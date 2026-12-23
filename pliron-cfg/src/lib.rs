@@ -96,6 +96,8 @@ pub const DEFAULT_ON: &[&str] = &[
     // `slpacc`, `frinta`. Off switches: `=0` each.
     "PLIRON_SLP_ACC",
     "PLIRON_A64_FRINTA",
+    // 2026-12-23: memcmpk again after loadfwd2 (ruzstd 1.265x -> 1.160x).
+    "PLIRON_MEMCMPK_LATE",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`
