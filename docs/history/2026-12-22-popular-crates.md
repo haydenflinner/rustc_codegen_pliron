@@ -155,3 +155,235 @@ The serde row path is +8.7M net after inlining splits.
 5. Loop shape in multi-exit loops: rotation, pointer IVs, count-down,
    and `ineg(iadd x, 1) -> bnot` (rayon, csv).
 6. `roundf` -> `frinta` inline (image).
+
+## Correctness and compile cost (the correctness lane)
+
+The sections above are the runtime lane's (`bench/popular/`). This one
+covers each crate's own test suite under pliron against stock LLVM, and
+the cost of compiling the crate's whole dependency tree.
+
+### Method
+
+**Correctness.** `harness/crates.py --deps pliron` runs a crate's own
+suite with `cargo test --release`, once under stock rustc and once with
+the keyed backend copy. Every dependency, build script, proc macro and
+doc test goes through the backend. It reports:
+- tests that pass under stock and fail under pliron;
+- test binaries that crash;
+- builds that panic.
+
+The six roster crates not in tiers 1-2 are tier 4 (`8ee149a6`). The
+published package lacks test data in most of them, so the repo at the
+release tag is used:
+
+| crate | version | source | `cargo test` args |
+|---|---|---|---|
+| ripgrep | 16.0.0 | git `16.0.0` | `--workspace` |
+| rayon | 1.12.0 | crates.io (tier 2) | |
+| blake3 | 1.8.7 | git `1.8.7` (tier 1) | |
+| zstd | 0.14.6 | git `v0.14.6`, with submodules | |
+| image | 0.25.10 | git `v0.25.10` | |
+| polars | 0.55.2 | git `rs-0.55.2` | `-p polars-core --lib --features object` |
+| csv | 1.4.0 | git `1.4.0` | |
+| sha2 | 0.11.1 | crates.io (tier 1) | |
+| httparse | 1.10.1 | git `v1.10.1` | |
+| tokio | 1.54.1 | git (tier 2) | `--features full,test-util` |
+
+Two harness fixes were needed:
+- zstd's package has neither its test assets nor the
+  `zstd-sys/src/bindings_zstd.rs` its tests include. zstd now comes from
+  the repo, and `fetch_git` clones submodules (zstd's C sources).
+- polars-core's lib tests do not build without `object`
+  (`datatypes/proptest.rs` imports `PolarsObjectSafe` unconditionally).
+
+**Compile cost.** `harness/popctime.py` (`ae2a5000`, `f2b32133`) measures
+`cargo build --release` of the whole tree: every dependency, build script
+and proc macro through the backend under test. Each build starts from a
+clean target dir, with `CARGO_INCREMENTAL=0` and no rustc wrapper; the
+pliron side also gets a fresh `PLIRON_CACHE_DIR` (a cold step cache).
+`harness/ctime.py` instead times one rustc with its dependencies
+prebuilt by stock. popctime reports:
+
+- **wall**: cargo's wall time;
+- **cpu**: user + system time of cargo and every rustc (`wait4`);
+- **rss**: the largest peak RSS of any one process;
+- **text**: `__text` bytes of every rlib, dylib and binary cargo built.
+
+The first version set `PLIRON_STEPCACHE_DIR`, which no code reads, so its
+pliron builds hit the shared warm `~/.cache/pliron-steps`. ripgrep's
+pliron CPU read 51 s there and 92 s cold: numbers from before `f2b32133`
+are not valid.
+
+### Correctness, macOS aarch64
+
+| crate | stock pass/fail | pliron pass/fail | verdict |
+|---|---|---|---|
+| ripgrep 16.0.0 | 1377/0 | 1377/0 | ok (`9618e961`) |
+| rayon 1.12.0 | 578/0 | 578/0 | ok (`8ee149a6`) |
+| blake3 1.8.7 | 50/0 | 50/0 | ok (`8ee149a6`) |
+| zstd 0.14.6 | 104/0 | 104/0 | ok (`8ee149a6`) |
+| image 0.25.10 | 361/1 | 361/1 | ok (`6801e3d1`), after three fixes below |
+| polars-core 0.55.2 | 106/2 | 106/2 | ok after the sroa fix below; the 2 (proptest `scalar_cast`) fail under stock too |
+| csv 1.4.0 | 280/41 | 280/41 | ok (`9618e961`); the 41 fail under stock too |
+| sha2 0.11.1 | 16/0 | 16/0 | ok (`8ee149a6`) |
+| httparse 1.10.1 | 368/0 | 368/0 | ok (`9618e961`) |
+| tokio 1.54.1 | 2310/0 | 2310/0 | ok (`8ee149a6`) |
+
+**No pliron-only test failure left.** image found three pliron-only bugs,
+two compiler panics and a trap at run time. polars-core found one
+miscompile. Each is fixed with a test that fails without the fix.
+
+#### image 1: aarch64 `CMN_NARROW` sinks a load that min/max reads again (`08e21c21`)
+
+zune-jpeg 0.5.17's `headers::validate_progression` panicked in the
+Cranelift lowering:
+
+```
+vendor/cranelift-codegen/src/machinst/lower.rs:2519
+assertion failed: !self.inst_sunk.contains(&inst)
+  put_value_in_regs <- put_in_reg <- constructor_lower_select_cond <- constructor_lower
+```
+
+The final CLIF has `smax (load.i8 notrap ..), 0`. aarch64 lowers scalar
+`smax x, y` as `lower_select (emit_icmp sgt x y) x y`. `emit_icmp`'s
+`CMN_NARROW` rule 12 (8/16-bit signed compare against a constant) puts
+its operand in a register through `put_in_reg_sext32_sink`, which sinks a
+single-use narrow load into `ldrsb`. The load has one CLIF use, but the
+`smax` lowering reads it twice: the `csel` then read the sunk load.
+
+Fix: the sink happens only when the root instruction being lowered does
+not read the value itself (`sext_sink_ok`, `Lower::root_rereads`). An
+`icmp`, or a `brif`/`select` that merges it, does not read it again; a
+`smax` does. Test `minmax_of_a_narrow_load_keeps_the_load`
+(`pliron-clif-opt/tests/aarch64_cmn_narrow.rs`) compiles and runs
+`smax`/`smin` of an `i8` load against four constants for all 256 values,
+and panics without the check. `PLIRON_CMN_NARROW=0` avoided the bug.
+First failing: `CMN_NARROW` default on (2026-11-23).
+
+#### image 2: `irunroll` carried a promoted slot out of a loop (`8dcf94b0`)
+
+image-webp 0.2.5's `lossy::prediction::predict_4x4` panicked in pliron's
+lowering:
+
+```
+pliron-clif-lower/src/lower.rs:6253
+value used before its definition was lowered in ..predict_4x4: defined by
+`llvm.alloca` in block .. (known block: true)
+  FnLower::get <- block_args <- lower_op_inner
+```
+
+These avoided it: `PLIRON_SROA=0`, `PLIRON_INLINE=0`. These did not:
+`PLIRON_LUTCORR=0`, `PLIRON_DEADFN=0`, eight sroa sub-knobs. A dominance
+check over the `PLIRON_DUMPFN` dumps of every IR-opt phase found no use
+before a def. What the `sroa` phase changed: a panic block shared by a
+loop's exits (`slice_index_fail`, reading an inlined callee's two `usize`
+slots) gained two pointer parameters, and each copy of the unrolled loop
+passed its own slots.
+
+`irunroll` (inside `sroa::run`) unrolled the loop. Its LCSSA repair
+carries values defined in the body to uses outside it through new block
+parameters. The slots were promoted (`st.promoted`), and lowering keeps a
+promoted alloca as SSA variables with no address, so the branch argument
+had no value.
+
+Fix: `plan_lcssa_repair` refuses a loop when a value it would carry out
+is a promoted slot. Test `irunroll_keeps_promoted_slots_out_of_exit_block_args`
+(`pliron-ir-opt/tests/carbon_toml_syn.rs`) builds a 3-trip counted loop
+whose body holds a promoted slot that a cold exit reads. It checks that
+every use of a promoted slot left is a load or store address, and fails
+without the fix (`promoted slot used by llvm.cond_br`).
+
+#### image 3: `llvm.aarch64.neon.rshrn` was a `brk #1` stub (`6801e3d1`)
+
+With both panics fixed, image's unit tests, `tests/limits.rs` and
+`tests/truncate_images.rs` died with SIGTRAP in
+`__pliron_llvm_aarch64_neon_rshrn_v4i16`. That is `vrshrn_n_s32` in
+zune-jpeg's NEON IDCT, the same fallback as the `pmull` stubs above.
+`rshrn` joins the shift-narrow table as `urshl` by the negated count,
+then `xtn`: the rounded shift in full precision, then the low half of
+each lane, as in Arm's `RShrN`. Stanza `rshrn` checks
+`vrshrn_n_u16/u32/u64` at three shift counts each against a scalar model
+and stock's output, and traps without the stub. A scan of every test
+binary in image's pliron build (every `__pliron_llvm_*` symbol whose
+first instruction is `brk`) found no other.
+
+#### polars: sroa split an alloca whose address left as an integer
+
+polars-core's unit-test binary died with SIGSEGV under pliron, every run,
+in `frame::row::transpose::test::test_transpose`. It fails alone too. The
+fault is on a rayon worker, in the fold of `numeric_transpose::<Int32Type>`'s
+no-null branch:
+
+```rust
+let values_buf_ptr = &mut values_buf as *mut Vec<Vec<T::Native>> as usize;
+RAYON.install(|| { .. *(values_buf_ptr as *mut Vec<Vec<T>>) .. });
+```
+
+```
+ldr x1, [x23]      ; values_buf_ptr, from the closure's capture
+ldr x1, [x1, #8]   ; values_buf.ptr: 0
+ldr x1, [x1, #8]   ; fault at 0x8
+```
+
+The `Vec` header at `&values_buf` had never been written. In the
+`PLIRON_DUMPFN` dumps the `sroa` phase split `values_buf` into three
+scalars. The `ptrtoint` moved to a fresh 24-byte copy, written back only
+ahead of the drop glue on the unwind path. sroa takes a `ptrtoint` as
+harmless when the integer never becomes a pointer again, but it checked
+only for a direct `inttoptr` user. Here the integer is stored into the
+slot the closure captures, and the closure turns it back into a pointer
+in another function. The drop glue's full pin is what gave the split a
+pin span to move the `ptrtoint` into.
+
+Fix (`int_may_repoint`): the integer of a `ptrtoint`, and an integer load
+of pointer bytes, may only reach compares and integer arithmetic and
+casts (a budget of 64 values). A store, call, block argument or return
+counts as a way back to a pointer. Test
+`sroa::tests::ptrtoint_through_memory_keeps_the_alloca` splits a buffer
+whose `ptrtoint` is stored into a slot that a call reads, with a drop
+glue call after it. It checks that both words of the buffer the
+`ptrtoint` names are stored before the call, and fails without the fix.
+With it, `test_transpose` passes and polars-core is 106/2, as under
+stock. This is a correctness guard, with no knob. First failing: the
+`ptrtoint` rule is older than the pin spans, so likely `c58871f3`
+(2026-11-24, `PLIRON_SROA_PINFULL` default on: drop glue pins).
+
+### Correctness, x86-64 Linux
+
+rayon, blake3, sha2 and tokio are in tiers 1-2 of the x86-64 crash sweep
+(`2026-12-22-x64-crates-sweep.md`), all equal to stock there. The tier-4
+crates have not run on x86-64 yet: big-vps was down from about 23:00 to
+00:17 UTC, and the sweep's own pass 4 runs first.
+
+### Compile cost, macOS aarch64 (`6801e3d1`)
+
+Median of 3 interleaved runs, `-j 8`, on a shared machine (load average
+15-40: wall time is noisy, CPU less so, RSS and text not at all).
+
+| crate | wall stock | wall x | cpu stock | cpu x | rss stock MiB | rss x | text stock | text x |
+|---|---|---|---|---|---|---|---|---|
+| ripgrep 16.0.0 (`rg`) | 15.4 s | 1.117 | 59.1 s | 1.558 | 592 | 1.472 | 7.84 MB | 1.121 |
+| rayon 1.12.0 | 3.0 s | 1.092 | 4.3 s | 1.212 | 320 | 0.956 | 0.99 MB | 1.056 |
+| blake3 1.8.7 | 2.1 s | 1.168 | 2.6 s | 2.150 | 220 | 1.265 | 1.25 MB | 1.421 |
+| zstd 0.14.6 | 5.9 s | 1.029 | 15.2 s | 1.321 | 240 | 1.254 | 2.92 MB | 1.268 |
+| image 0.25.10 | 15.1 s | 1.308 | 102.9 s | 1.681 | 717 | 1.353 | 19.33 MB | 1.378 |
+| csv 1.4.0 | 1.3 s | 1.008 | 2.6 s | 1.146 | 290 | 0.980 | 0.31 MB | 1.087 |
+| sha2 0.11.1 | 1.3 s | 0.908 | 3.0 s | 1.373 | 199 | 0.947 | 0.59 MB | 1.117 |
+| httparse 1.10.1 | 0.6 s | 1.076 | 0.5 s | 1.714 | 130 | 1.003 | 0.28 MB | 1.049 |
+| tokio 1.54.1 (`full`) | 4.8 s | 1.284 | 13.4 s | 1.819 | 556 | 1.145 | 3.87 MB | 1.426 |
+| polars 0.55.2 | 78.0 s | 1.482 | 467.9 s | 1.629 | 3256 | 1.167 | 47.26 MB | 1.225 |
+| **geomean (10)** | | **1.137** | | **1.534** | | **1.142** | | **1.206** |
+
+Notes:
+- CPU is 1.53x stock while wall time is 1.14x: the backend's CGU pool
+  runs IR-opt and lowering on more threads than LLVM keeps busy, which
+  hides part of the work in a `-j 8` build. On a loaded or small machine
+  the CPU ratio is the one that shows.
+- Peak RSS is the largest single process. ripgrep (1.47x) and image
+  (1.35x) are the outliers. Which rustc is the peak on each side has not
+  been attributed; on big crates the known cost is in-flight CGU IR
+  (`2026-12-21-compile-mem-attrib.md`).
+- Text is every unit cargo built, build scripts and proc macros
+  included. blake3 (1.42x) and tokio (1.43x) are the largest ratios.
+- These numbers are a tree build from cold, which ctime-v3 does not
+  measure. They are not comparable to ctime-v3's per-rustc ratios.
