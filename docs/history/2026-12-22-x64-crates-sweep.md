@@ -479,6 +479,12 @@ then `PLIRON_CLIF=hir_can_consume_byte` before and after `tailrec`.
 
 ## What is left
 
+- The same shape as I, not fixed: `slp.rs`'s lane-read `fix` takes its
+  sites from `Uses` (which resolves aliases) and then replaces `v == old`
+  literally, so a site reading `old` through an alias keeps the scalar. If
+  the scalar lane survives, that is only slower; if slp removes it, the
+  verifier fails. No crate hit it.
+
 - uiua and makepad: no checkout available.
 - rapier with `--timeout 5400` (its pliron build alone takes over 30
   minutes at 4 jobs).
