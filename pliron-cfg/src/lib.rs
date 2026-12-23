@@ -55,6 +55,19 @@ pub const DEFAULT_ON: &[&str] = &[
     // 1.480x LLVM instructions (cycles 1.245x -> 1.155x), ripgrep 1.069x ->
     // 1.040x. Stanza `a64tbl`. Off switch: `PLIRON_A64_TBL=0`.
     "PLIRON_A64_TBL",
+    // 2026-12-22 (`docs/history/2026-12-22-png-filter-vec.md`): png's
+    // zipped `chunks_exact(32)` filters. `SELKNOWN_IMPL` folds the chunk
+    // length out of zip's if-converted `Option` selects (and the bounds
+    // checks it decided, also as step `selknown0` ahead of `mintrip`);
+    // `VEC_SHORTUNROLL` vectorizes a constant trip below one 64-byte group
+    // at a smaller unroll; `VEC_XARGS` splits a post-tested constant-trip
+    // loop's arg-carrying exit so the vector count takes the last group.
+    // image exact 2.428x -> 2.298x; held-out exact blind-sig +0.049%,
+    // regex -0.068%, the rest flat; wasm bench module the same size; x86-64
+    // not measured. Stanza `pngfilt`. Off switches: `=0` each.
+    "PLIRON_SELKNOWN_IMPL",
+    "PLIRON_VEC_SHORTUNROLL",
+    "PLIRON_VEC_XARGS",
     // 2026-12-22 (`docs/history/2026-12-22-native-siz-attack.md`): LLVM's
     // `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`),
     // only where rustc runs the LLVM pass (`State::merge_fns`). `__text`

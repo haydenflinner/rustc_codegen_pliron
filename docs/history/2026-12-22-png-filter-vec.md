@@ -4,7 +4,8 @@ Item 4 of the popular-crate fix list: image is 2.43x LLVM's exact
 instructions, and the png filters were 11.3M -> 131.4M of it (sweep note:
 `2026-12-22-popular-crates.md`). LLVM's `filter_internal` arms are 32-byte
 `ldp q; sub|uhadd; stp q` loops over zipped row slices; ours were scalar.
-Three opt-in knobs, each `=1` (default off; no flip yet).
+Three knobs, landed opt-in (`868edb0f`, `15db3d53`) and default on since
+the flip that follows them (`=0` off each).
 
 ## The shape
 
@@ -115,3 +116,10 @@ libm call, LLVM `frinta`), `CicpRgb::cast_pixels_by_layout` (+62M) and
 `fdeflate` `read_compressed` (+20M). Also two `uaddlp` stubs
 (`__pliron_llvm_aarch64_neon_uaddlp_*`, simd-adler32, 0.3M): a NEON op
 with a CLIF form, like the pairwise ops.
+
+## Flip
+
+Default on (`DEFAULT_ON`) after the held-out exact counts above and:
+popular crates' macOS instructions within +-0.2% (arrow -0.5%); the wasm
+bench module the same size (one function's locals renumbered). x86-64 was
+not measured.

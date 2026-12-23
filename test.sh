@@ -388,7 +388,8 @@ t_pngfilt() {
   # inner loop. PLIRON_SELKNOWN_IMPL=1 folds the chunk length out of zip's
   # if-converted `Option` selects (and the bounds checks it decided);
   # PLIRON_VEC_SHORTUNROLL=1 + PLIRON_VEC_XARGS=1 vectorize the 32-trip
-  # loop (an exit-skip into the outer loop's header). Output equals stock
+  # loop (an exit-skip into the outer loop's header); all three default on
+  # since 2026-12-22. Output equals stock
   # rustc's and the model's under each knob set, and on aarch64 `up` and
   # `sub` are vector code with all three (scalar without them).
   rustc --edition 2021 -O tests/pngfilt/main.rs -o $out/pngfilt-stock$exe || return 1

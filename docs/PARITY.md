@@ -814,9 +814,9 @@ checks); `PLIRON_UNROLL_PATHVAL=1` unrolls it too (1.20x instructions)
 but spills (cycles 1.035..1.045x), so it is opt-in. Which aarch64
 intrinsics still trap or call a stub: `docs/aarch64-intrinsics.md`.
 
-image's png filters (opt-in, 2026-12-22,
-`docs/history/2026-12-22-png-filter-vec.md`): `PLIRON_SELKNOWN_IMPL=1
-PLIRON_VEC_SHORTUNROLL=1 PLIRON_VEC_XARGS=1` vectorize the zipped
+image's png filters (default on since 2026-12-22,
+`docs/history/2026-12-22-png-filter-vec.md`): `PLIRON_SELKNOWN_IMPL`,
+`PLIRON_VEC_SHORTUNROLL` and `PLIRON_VEC_XARGS` vectorize the zipped
 `chunks_exact(32)` Sub/Up arms: exact **2.428x -> 2.298x**
 (`filter_internal` 100.2M -> 68.7M, LLVM 4.7M). Avg/Paeth and the
 adaptive score widen through `u16`/`u64`, which loopvec does not take yet.

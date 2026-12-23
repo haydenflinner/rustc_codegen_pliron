@@ -647,8 +647,9 @@ time, memory, code size, stack frames) in ~20 min and writes
   evaluates `icmp`/`select`/shifts (sha2's `step_by(16)` round loop
   unrolls, instructions 1.51x -> 1.20x, but cycles +2.8%: spills).
   `docs/history/2026-12-22-a64-crypto.md`.
-- `PLIRON_SELKNOWN_IMPL=1`, `PLIRON_VEC_SHORTUNROLL=1`,
-  `PLIRON_VEC_XARGS=1` (opt-in, 2026-12-22, png filters). `IMPL`
+- `PLIRON_SELKNOWN_IMPL`, `PLIRON_VEC_SHORTUNROLL`, `PLIRON_VEC_XARGS`
+  (default on since 2026-12-22, `=0` off each; png filters; x86-64 not
+  measured). `IMPL`
   (`edgeknown::selects`, also as step `selknown0` ahead of `mintrip`):
   zip's if-converted `Option` joins give up a chunk's length:
   `select(c, a, K) != K` implies `c`, a select arm that is its block's
