@@ -2701,6 +2701,16 @@ fn transfer(
                 {
                     rw.push((i, Fwd::Bitcast(v)));
                     av.insert(loc, res);
+                } else if pun_on()
+                    && let Some(ot) = pun_twin(ty)
+                    && let Some(rw) = rw.as_deref_mut()
+                    && let Some(&v) = av.get(&(r, off, ot))
+                    && func.dfg.value_type(v) == ot
+                {
+                    // `PLIRON_LDFWD_PUN`: an `i32` store read back as `f32`
+                    // (`array::IntoIter` copies `[f32; 3]` as words).
+                    rw.push((i, Fwd::Bitcast(v)));
+                    av.insert(loc, res);
                 } else if *NARROW
                     && !ty.is_vector()
                     && (ty.is_int() || ty == types::F32 || ty == types::F64)
@@ -5732,5 +5742,22 @@ mod tests {
         let text = format!("{func}");
         assert!(!text.contains("load.i32"), "load.i32 should be synthesized:\n{text}");
         assert!(text.contains("bor"), "expected shift-or synthesis:\n{text}");
+    }
+}
+
+/// `PLIRON_LDFWD_PUN=1` (opt-in): a scalar load forwards from a same-size
+/// store of the other kind (`f32`/`i32`, `f64`/`i64`) through a `bitcast`.
+fn pun_on() -> bool {
+    static M: pliron_cfg::EnvMemo<bool> = pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_LDFWD_PUN", "1"));
+    *M
+}
+
+fn pun_twin(t: Type) -> Option<Type> {
+    match t {
+        types::F32 => Some(types::I32),
+        types::I32 => Some(types::F32),
+        types::F64 => Some(types::I64),
+        types::I64 => Some(types::F64),
+        _ => None,
     }
 }

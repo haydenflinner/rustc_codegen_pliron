@@ -2995,6 +2995,15 @@ impl MachInstEmit for Inst {
                         );
                         (0b0, 0b11000, enc_size)
                     }
+                    // PLIRON: FRINTA (vector) is FRINTN with U set.
+                    VecMisc2::Frinta => {
+                        debug_assert!(
+                            size == VectorSize::Size32x2
+                                || size == VectorSize::Size32x4
+                                || size == VectorSize::Size64x2
+                        );
+                        (0b1, 0b11000, enc_size & 0b01)
+                    }
                     VecMisc2::Cnt => {
                         debug_assert!(size == VectorSize::Size8x8 || size == VectorSize::Size8x16);
                         (0b0, 0b00101, enc_size)

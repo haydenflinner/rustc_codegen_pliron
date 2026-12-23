@@ -56,3 +56,5 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
 - `a64_frinta` (2026-12-23, `PLIRON_A64_FRINTA`; after `a64_pmull`):
   C `round` (ties away from zero) on a 32- or 64-bit float, one `frinta`
   in the aarch64 backend; produced only on aarch64.
+- `a64_frinta` on vectors (2026-12-23): the `A64F` type set takes 2 and 4
+  lanes too (`f32x2`, `f32x4`, `f64x2`), for loopvec.

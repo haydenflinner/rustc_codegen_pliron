@@ -5008,4 +5008,7 @@
 (rule (lower (a64_pmull _ x y)) (vec_crypto_pure (VecCryptoOp.Pmull64) x y))
 ;; PLIRON: C `round` (ties away from zero) is one `frinta`.
 (rule (lower (has_type $F32 (a64_frinta _ x))) (fpu_round (FpuRoundMode.TiesAway32) x))
+;; PLIRON: `frinta` on a vector (loopvec's lanes of C `round`).
+(rule -1 (lower (has_type ty @ (multi_lane _ _) (a64_frinta _ x)))
+      (vec_misc (VecMisc2.Frinta) x (vector_size ty)))
 (rule (lower (has_type $F64 (a64_frinta _ x))) (fpu_round (FpuRoundMode.TiesAway64) x))

@@ -2148,6 +2148,8 @@
     (Frintm)
     ;; Floating point round to integral, rounding towards plus infinity
     (Frintp)
+    ;; PLIRON: floating point round to integral, ties away from zero
+    (Frinta)
     ;; Population count per byte
     (Cnt)
     ;; Compare bitwise equal to 0

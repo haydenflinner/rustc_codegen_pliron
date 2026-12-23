@@ -38,3 +38,5 @@ Drop this copy once those opcodes are upstream or no longer vendored.
   op when written (and by the `a64crypto` stanza on every run).
 - `a64_frinta` (2026-12-23): `f32::round`/`f64::round` of the operand
   (ties away from zero), the arm next to `Nearest` in `step.rs`.
+- `a64_frinta` on vectors (2026-12-23): the arm goes lane by lane
+  (`unary`).

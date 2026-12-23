@@ -958,8 +958,13 @@ folded in lane loops, their dead webs dropped, `mintrip2`),
 shuffles, not yet `ld3`/`ld4`). image exact **1.5218x -> 1.4225x**
 (`cast_pixels_by_layout` 40.0M -> 20.1M, LLVM 7.6M); held-out blind-sig
 -0.27%, pulldown -0.27%, regex -0.07%, compression +0.30% (register
-placement in one brotli function after the web sweep). Next: the luma
-loop (narrow stores, vector round), `ld3`/`ld4`/`st3` emission.
+placement in one brotli function after the web sweep). With
+`PLIRON_UNROLL_NULLFOLD` and `PLIRON_LDFWD_PUN` (also opt-in) the luma
+loop vectorizes too (top-page null-test fold, punned store forwarding,
+narrow `u8` stores, vector `frinta`): image exact **1.4081x**
+(`cast_pixels_by_layout` 16.6M). Next: `ld3`/`ld4`/`st3` emission (the
+shuffle gather is 3 loads, 6 `tbl2`, about 12 `mov`s and 6 mask loads a
+group).
 
 ### Held-out runtime (not in the card)
 

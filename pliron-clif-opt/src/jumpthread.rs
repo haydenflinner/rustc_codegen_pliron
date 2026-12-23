@@ -4796,6 +4796,107 @@ pub fn fold_same_cond_selects(func: &mut Function) -> usize {
     n
 }
 
+/// `select K, a, b` with an integer constant `K` is `a` (`K != 0`) or `b`:
+/// the selects `unroll` leaves once a copy's exit test is decided. The
+/// result becomes an alias; the select itself dies. Returns the count.
+pub fn fold_const_selects(func: &mut Function) -> usize {
+    let mut hits: Vec<(Inst, Value)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            let InstructionData::Ternary { opcode: Opcode::Select, args: [c, a, d] } = func.dfg.insts[i] else {
+                continue;
+            };
+            let c = func.dfg.resolve_aliases(c);
+            let Some(ci) = func.dfg.value_def(c).inst() else { continue };
+            let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = func.dfg.insts[ci] else {
+                continue;
+            };
+            let bits = func.dfg.value_type(c).bits();
+            let k = imm.bits() as u64;
+            let k = if bits >= 64 { k } else { k & ((1u64 << bits) - 1) };
+            hits.push((i, if k != 0 { a } else { d }));
+        }
+    }
+    for &(i, v) in &hits {
+        let r = func.dfg.first_result(i);
+        let v = func.dfg.resolve_aliases(v);
+        if v == r {
+            continue;
+        }
+        func.dfg.clear_results(i);
+        func.layout.remove_inst(i);
+        func.dfg.change_to_alias(r, v);
+    }
+    hits.len()
+}
+
+/// `p == K` (or `!=`) on an `i64` with `K` in the top page of the address
+/// space (`-4096 <= K < 0`) is false (true) where an access through `p`
+/// at an offset that keeps `K + off` in that page dominates the compare:
+/// the access ran, so `p + off` was mapped, and no user process on a
+/// 64-bit native target (aarch64, x86-64; Linux, macOS, Windows) maps the
+/// top page. An unrolled slice iterator tests its next element `p + 4`
+/// against null after reading `p`; the egraph turned the test into
+/// `p == -4`. Not for wasm32 (its pointers are `i32`, the whole 4 GiB
+/// can be memory). Returns the compares folded.
+pub fn fold_top_page_tests(func: &mut Function, cfg: &ControlFlowGraph) -> usize {
+    const PAGE: i64 = 4096;
+    let mut acc: FxHashMap<Value, Vec<(Inst, i64)>> = FxHashMap::default();
+    let mut cands: Vec<(Inst, Value, i64, bool)> = Vec::new();
+    for b in func.layout.blocks() {
+        for i in func.layout.block_insts(b) {
+            match func.dfg.insts[i] {
+                InstructionData::Load { arg, offset, .. } => {
+                    acc.entry(func.dfg.resolve_aliases(arg)).or_default().push((i, i64::from(i32::from(offset))));
+                }
+                InstructionData::Store { args, offset, .. } => {
+                    acc.entry(func.dfg.resolve_aliases(args[1])).or_default().push((i, i64::from(i32::from(offset))));
+                }
+                InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args }
+                    if matches!(cond, IntCC::Equal | IntCC::NotEqual)
+                        && func.dfg.value_type(args[0]) == types::I64 =>
+                {
+                    let k = |v: Value| -> Option<i64> {
+                        let v = func.dfg.resolve_aliases(v);
+                        let d = func.dfg.value_def(v).inst()?;
+                        match func.dfg.insts[d] {
+                            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                            _ => None,
+                        }
+                    };
+                    let (x, c) = match (k(args[0]), k(args[1])) {
+                        (None, Some(c)) => (args[0], c),
+                        (Some(c), None) => (args[1], c),
+                        _ => continue,
+                    };
+                    if (-PAGE..0).contains(&c) {
+                        cands.push((i, func.dfg.resolve_aliases(x), c, cond == IntCC::NotEqual));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
+    let dt = DominatorTree::with_function(func, cfg);
+    let mut n = 0;
+    for (i, x, c, ne) in cands {
+        let Some(list) = acc.get(&x) else { continue };
+        let hit = list.iter().any(|&(a, off)| {
+            (-PAGE..0).contains(&(c + off)) && dt.dominates(a, i, &func.layout)
+        });
+        if !hit {
+            continue;
+        }
+        let ty = func.dfg.value_type(func.dfg.first_result(i));
+        func.replace(i).iconst(ty, i64::from(ne));
+        n += 1;
+    }
+    n
+}
+
 fn c_of(func: &Function, tt: Inst) -> Value {
     let InstructionData::Brif { arg, .. } = func.dfg.insts[tt] else { unreachable!() };
     truth_root(func, arg)

@@ -5580,3 +5580,8 @@ scalar `x ^ -1` into `bnot`. httparse's `vmvnq(vbicq(r, del))` then
 extracts as `del | ~r`, one `orn`: five vector ops a 16-byte block as
 LLVM's, was seven. httparse exact 1.2195x -> 1.1865x. Test
 `pliron-clif-opt/tests/vnot.rs`.
+
+Vector `a64_frinta` (2026-12-23; `inst.isle` `VecMisc2.Frinta`, `emit.rs`,
+`mod.rs`, `lower.isle`): `frinta v.2s|4s|2d`, FRINTN's encoding with U set.
+loopvec's lanes of C `round` under `PLIRON_VEC_NARROWLD` (image's luma
+clamp). Encoding in `emit_tests.rs` (checked with llvm-mc).

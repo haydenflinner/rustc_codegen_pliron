@@ -909,11 +909,16 @@ where
         Opcode::Trunc => unary(DataValueExt::trunc, arg(0))?,
         Opcode::Nearest => unary(DataValueExt::nearest, arg(0))?,
         // PLIRON: aarch64 `frinta`, C `round` (ties away from zero).
-        Opcode::A64Frinta => assign(match arg(0) {
-            DataValue::F32(x) => DataValue::F32(Ieee32::with_float(x.as_f32().round())),
-            DataValue::F64(x) => DataValue::F64(Ieee64::with_float(x.as_f64().round())),
-            _ => unreachable!("a64_frinta on a non-float"),
-        }),
+        Opcode::A64Frinta => unary(
+            |x| {
+                Ok(match x {
+                    DataValue::F32(x) => DataValue::F32(Ieee32::with_float(x.as_f32().round())),
+                    DataValue::F64(x) => DataValue::F64(Ieee64::with_float(x.as_f64().round())),
+                    _ => unreachable!("a64_frinta on a non-float"),
+                })
+            },
+            arg(0),
+        )?,
         // PLIRON PATCH: upstream maps scalar<->vector bitcasts lane by lane, so
         // `bitcast.i64x2 (i128)` came back as one i64 scalar. Reinterpret the bytes.
         Opcode::Bitcast

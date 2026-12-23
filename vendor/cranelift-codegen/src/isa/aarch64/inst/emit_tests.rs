@@ -5068,6 +5068,18 @@ fn test_aarch64_binemit() {
         "frintn v11.4s, v18.4s",
     ));
 
+    // PLIRON: vector FRINTA (loopvec's lanes of C `round`).
+    insns.push((
+        Inst::VecMisc {
+            op: VecMisc2::Frinta,
+            rd: writable_vreg(11),
+            rn: vreg(18),
+            size: VectorSize::Size32x4,
+        },
+        "4B8A216E",
+        "frinta v11.4s, v18.4s",
+    ));
+
     insns.push((
         Inst::VecMisc {
             op: VecMisc2::Frintn,

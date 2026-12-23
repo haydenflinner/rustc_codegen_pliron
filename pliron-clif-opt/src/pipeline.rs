@@ -2882,6 +2882,32 @@ fn s_unroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
         return 0;
     }
     an.bump(&p.clctx.func, shape::CREATED);
+    // `PLIRON_UNROLL_NULLFOLD=1` (opt-in): the copies' `p + k` null tests
+    // (an unrolled slice iterator's `Some` arm) fold where `NonNull` can
+    // prove them, after the constant selects `unroll` left go; the rest
+    // (the egraph rewrites `p + 4 == 0` to `p == -4`) fold below by the
+    // top-page rule.
+    if unroll2_nullfold() {
+        if jumpthread::fold_const_selects(&mut p.clctx.func) > 0 {
+            an.invalidate(&p.clctx.func);
+        }
+        let mut cd = an.take_cd(&p.clctx.func);
+        let n = jumpthread::fold_nulls_late_cd(
+            &mut p.clctx.func,
+            p.nonnull,
+            p.derived,
+            &p.site_facts,
+            &mut cd,
+        );
+        an.restore_cd(&p.clctx.func, cd);
+        if n > 0 {
+            an.invalidate(&p.clctx.func);
+            k += n;
+            if p.dump {
+                p.dump("unroll2-nullfold");
+            }
+        }
+    }
     if p.flags.get(FlagId::Loadfwd) {
         s_loadfwd(p, an);
         an.bump(&p.clctx.func, shape::CREATED);
@@ -2896,6 +2922,26 @@ fn s_unroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
     }
     if config().enabled("PLIRON_EGRAPH") {
         s_egraph(p, an);
+    }
+    // The tests the egraph rewrote to `p == -k` (see above) fold here.
+    if unroll2_nullfold() && !p.target.is_wasm() {
+        let cfg = ControlFlowGraph::with_function(&p.clctx.func);
+        let n = jumpthread::fold_top_page_tests(&mut p.clctx.func, &cfg);
+        if n > 0 {
+            jumpthread::fold_const_branches(&mut p.clctx.func);
+            jumpthread::remove_unreachable_blocks(&mut p.clctx.func);
+            an.invalidate(&p.clctx.func);
+            k += n;
+            if p.dump {
+                p.dump("unroll2-toppage");
+            }
+        }
+        // Loads the first `loadfwd` rewrote through a copy (an
+        // `array::IntoIter`'s words) forward from the original stores now.
+        if p.flags.get(FlagId::Loadfwd) {
+            s_loadfwd(p, an);
+            an.bump(&p.clctx.func, shape::CREATED);
+        }
     }
     k
 }
@@ -7939,4 +7985,10 @@ block6:
             let _ = v6;
         });
     }
+}
+
+fn unroll2_nullfold() -> bool {
+    static M: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UNROLL_NULLFOLD", "1"));
+    *M
 }

@@ -88,6 +88,8 @@ fn vec_op_ok(op: Opcode, elem: Type) -> bool {
         // `(b as i8).unsigned_abs()` (png's `sum_buffer`): NEON `abs`,
         // SSSE3 `pabsb`, wasm `i8x16.abs`.
         Iabs => elem.is_int() && iabs_on(),
+        // aarch64 `frinta` (C `round`), `PLIRON_VEC_NARROWLD`: one vector op.
+        A64Frinta => elem.is_float() && narrowld_on(),
         _ => false,
     }
 }
@@ -144,6 +146,46 @@ fn is_lane_cvt(op: Opcode) -> bool {
         op,
         Opcode::FcvtFromUint | Opcode::FcvtFromSint | Opcode::FcvtToUintSat | Opcode::FcvtToSintSat
     )
+}
+
+/// `store (ireduce x)` in a mixed loop: the lanes are `x`'s, the access
+/// narrower (image's `f32 -> u8` clamp: `ireduce.i8 (umin (umax ..))`).
+/// Returns `x`.
+fn narrow_store_src(func: &Function, v: Value) -> Option<Value> {
+    let v = func.dfg.resolve_aliases(v);
+    let d = func.dfg.value_def(v).inst()?;
+    let InstructionData::Unary { opcode: Opcode::Ireduce, arg } = func.dfg.insts[d] else {
+        return None;
+    };
+    let x = func.dfg.resolve_aliases(arg);
+    let (xt, vt) = (func.dfg.value_type(x), func.dfg.value_type(v));
+    (xt.is_int() && !xt.is_vector() && xt.bits() > vt.bits() && xt.bits() <= 64).then_some(x)
+}
+
+/// The low `eb` bytes of each of `v`'s first `vf` lanes, packed: one
+/// shuffle, then the low `vf * eb` bytes as a scalar (or the vector when
+/// that is all 16). Truncation, as `ireduce` lane by lane.
+fn narrow_lanes(pos: &mut FuncCursor, v: Value, eb: i64, vf: i64) -> Value {
+    let vt = pos.func.dfg.value_type(v);
+    let lb = i64::from(vt.lane_bits() / 8);
+    let le = MemFlagsData::new().with_endianness(Endianness::Little);
+    let b8 = if vt == types::I8X16 { v } else { pos.ins().bitcast(types::I8X16, le, v) };
+    let mut m = vec![0u8; 16];
+    for k in 0..vf {
+        for j in 0..eb {
+            m[(k * eb + j) as usize] = (k * lb + j) as u8;
+        }
+    }
+    let imm = pos.func.dfg.immediates.push(ConstantData::from(m.as_slice()));
+    let sh = pos.ins().shuffle(b8, b8, imm);
+    let bytes = vf * eb;
+    if bytes == 16 {
+        return sh;
+    }
+    let it = Type::int((bytes * 8) as u16).unwrap();
+    let wt = it.by((16 / bytes) as u32).unwrap();
+    let w = pos.ins().bitcast(wt, le, sh);
+    pos.ins().extractlane(w, 0)
 }
 
 /// `PLIRON_VEC_IABS=1`: `iabs` is a lane op.
@@ -2070,6 +2112,12 @@ fn plan(
                     func.dfg.value_type(func.dfg.first_result(i)),
                     matches!(opcode, Opcode::Sload8 | Opcode::Sload16 | Opcode::Sload32),
                 ),
+                InstructionData::Store { args, .. } if narrowld => {
+                    match narrow_store_src(func, args[0]) {
+                        Some(x) => (func.dfg.value_type(x), false),
+                        None => (t, false),
+                    }
+                }
                 _ => (t, false),
             };
             macc.push((t, lt, sx));
@@ -2094,9 +2142,10 @@ fn plan(
         })
             && reducs.is_empty()
             && early.is_empty()
-            // Only loads widen; a narrow store would need a narrowing.
-            && mems.iter().zip(&macc).all(|(&i, &(a, l, _))| {
-                !matches!(func.dfg.insts[i], InstructionData::Store { .. }) || a == l
+            // Loads widen; a store narrows only an `ireduce`d lane.
+            && mems.iter().zip(&macc).all(|(&i, &(a, l, _))| match func.dfg.insts[i] {
+                InstructionData::Store { args, .. } => a == l || narrow_store_src(func, args[0]).is_some(),
+                _ => true,
             });
         if !ok {
             why!(fname; "mixed elem types (narrow loads)");
@@ -2294,6 +2343,14 @@ fn plan(
     if iv_stream && func.dfg.value_type(cnt.iv) == elem {
         can_vec.insert(cnt.iv);
     }
+    // A mixed loop splats any scalar of the lane width at its own type
+    // (`emit_val`): an `i32` clamp bound next to `f32` lanes.
+    let splat_lane_ok = |func: &Function, v: Value, elem: Type| {
+        splat_lane_ok(func, v, elem) || (mixed && {
+            let t = func.dfg.value_type(v);
+            !t.is_vector() && t.bits() == elem.bits()
+        })
+    };
     loop {
         let mut grew = false;
         for &i in &other {
@@ -2613,7 +2670,10 @@ fn plan(
         let InstructionData::Store { args, .. } = func.dfg.insts[s] else {
             unreachable!()
         };
-        let v = func.dfg.resolve_aliases(args[0]);
+        let mut v = func.dfg.resolve_aliases(args[0]);
+        if mixed && let Some(x) = narrow_store_src(func, v) {
+            v = x;
+        }
         if !can_vec.contains(&v)
             && !(is_splat(func, &info, &kinds, &mut splat_cache, v)
                 && func.dfg.value_type(func.dfg.resolve_aliases(v)) == elem)
@@ -3768,6 +3828,7 @@ fn emit_val(
                 Opcode::Fneg => pos.ins().fneg(a),
                 Opcode::Fabs => pos.ins().fabs(a),
                 Opcode::Sqrt => pos.ins().sqrt(a),
+                Opcode::A64Frinta => pos.ins().a64_frinta(a),
                 // Casts drop at element lanes — `cond_data` only
                 // admits ones where trunc-evaluation commutes.
                 Opcode::Uextend | Opcode::Sextend | Opcode::Ireduce => a,
@@ -5917,6 +5978,9 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                     }
                 }
                 InstructionData::Store { args, .. } => {
+                    let narrow = (p.mixed && p.streams[j].eb < i64::from(p.elem.bytes()))
+                        .then(|| narrow_store_src(pos.func, args[0]))
+                        .flatten();
                     let mut vv = emit_val(
                         &mut pos,
                         p,
@@ -5924,9 +5988,12 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                         &mut splats,
                         &mut smemo,
                         &addrs,
-                        args[0],
+                        narrow.unwrap_or(args[0]),
                         0,
                     );
+                    if narrow.is_some() {
+                        vv = narrow_lanes(&mut pos, vv, p.streams[j].eb, p.vf);
+                    }
                     if p.streams[j].neg {
                         vv = vreverse(&mut pos, p, vv);
                     }

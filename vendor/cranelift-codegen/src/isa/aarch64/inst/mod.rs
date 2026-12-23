@@ -3368,6 +3368,7 @@ impl Inst {
                     VecMisc2::Frintz => ("frintz", size, ""),
                     VecMisc2::Frintm => ("frintm", size, ""),
                     VecMisc2::Frintp => ("frintp", size, ""),
+                    VecMisc2::Frinta => ("frinta", size, ""),
                     VecMisc2::Cnt => ("cnt", size, ""),
                     VecMisc2::Cmeq0 => ("cmeq", size, ", #0"),
                     VecMisc2::Cmge0 => ("cmge", size, ", #0"),

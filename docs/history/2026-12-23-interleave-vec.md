@@ -94,6 +94,56 @@ and the RGBA -> RGB group each fail with their knob off.
 `dead_select_web_params_go` shows `remove_dead_params` leaving the web
 that `remove_dead_webs` drops.
 
+## The luma loop (later the same day)
+
+`for (rgb, pix) in obuffer.as_chunks::<3>().0.iter().zip(out) { luma =
+rgb.iter().zip(coef).fold(..mul_add..); *pix = clampu8(luma) }`: after
+the above, 13.9M of `cast_pixels`' 20.1M, 29 instructions a pixel. What
+kept it scalar, and what took it:
+
+- The inner zip unrolls, and its `Some` arms test `p == 0`, `p + 4 == 0`
+  and `p + 8 == 0`, where `p` is the outer zip's `Option` join param. The
+  tested values are `select 1, (p + 4), 0` (unroll decides the
+  iterator's `p == end` but leaves the select), and the egraph then
+  writes `p + 4 == 0` as `p == -4`. `derived` could not help: lowering
+  marks rustc's own inbounds GEPs only under `PLIRON_INBOUNDSNN`, and
+  the base recorded for the step is the iterator pointer slotprom later
+  replaces. `PLIRON_UNROLL_NULLFOLD` (inside `unroll2`):
+  `fold_const_selects`, then `fold_nulls_late` (takes `p == 0` through
+  the join), and after unroll2's egraph `fold_top_page_tests`. That
+  rule: an `i64` `p == K` with `-4096 <= K < 0` is false where a load or
+  store through `p + off` (`K + off` still in the top page) dominates the
+  compare. The access ran, so `p + off` was mapped, and no user process
+  on aarch64 or x86-64 maps the top page of the address space (not
+  wasm32: its pointers are `i32`). cp.rs 2.774G -> 2.406G.
+- `coef` goes through `array::IntoIter`: per pixel `store.i32 coef[2]`
+  into a stack slot and reload it as `f32` (copied in 8-byte words, so
+  the first reload is an `i64` that covers padding).
+  `PLIRON_LDFWD_PUN`: a scalar load forwards from a same-size store of
+  the other kind through a `bitcast`. The `f32` load that the first
+  `loadfwd` rewrote through the copy needs a second `loadfwd`, which
+  `UNROLL_NULLFOLD` runs at the end of `unroll2`. 2.406G -> 2.344G.
+- loopvec: under `NARROWLD` a mixed loop stores `ireduce.iN x` with `x`
+  a lane value (`narrow_lanes`: one shuffle packs each lane's low bytes,
+  then a scalar store of `vf * N/8` bytes), a lane-width scalar of either
+  kind splats at its own type (the `i32` clamp bounds next to `f32`
+  lanes), and `a64_frinta` is a lane op. Vendored: vector `frinta`
+  (FRINTN with U set), the meta type set, the interpreter lane by lane.
+  2.344G -> 1.835G (LLVM 1.124G); output equals LLVM's at 13 sizes
+  from 1 to 4097 pixels, with coefficients that overflow and go negative.
+
+image exact with all five knobs: 344.28M -> 340.79M (**1.4081x**),
+`cast_pixels_by_layout` 20.1M -> 16.6M. Held-out as with three. Over
+eight probe builds blind-sig moved between -0.03% and -0.30% (its
+allocator and RNG noise). std, clcg (every 4th) and smoke replay clean.
+Tests: `clamp_to_byte_store_*`, `top_page_test_after_an_access_folds`,
+`int_store_forwards_to_a_float_load`. The first and last fail without
+their code.
+
+The gather is now the cost: per group of 4 pixels, 3 loads, 6 `tbl2`
+(each needs its two sources in consecutive registers: about 12 `mov`s),
+and 6 mask loads from the constant pool. That is phase 3's target.
+
 ## What is left in cast_pixels (by line, nl1 build)
 
 - The luma loop (`cicp.rs:1272/951/948/955`, `f32.rs:2029` round, about

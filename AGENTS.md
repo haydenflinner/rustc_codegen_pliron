@@ -870,7 +870,20 @@ time, memory, code size, stack frames) in ~20 min and writes
   scalar. Not `ld3`/`ld4` yet. Together image exact 1.5218x -> 1.4225x;
   held-out blind-sig -0.27%, pulldown -0.27%, compression +0.30%
   (`BrotliCreateHqZopfliBackwardReferences`, register placement after the
-  web sweep). Tests `pliron-clif-opt/tests/loopvec_narrowld.rs`;
+  web sweep). `PLIRON_UNROLL_NULLFOLD=1` and `PLIRON_LDFWD_PUN=1` (opt-in,
+  same day) take image's luma loop: inside `unroll2` the constant selects
+  `unroll` leaves fold (`jumpthread::fold_const_selects`), then null tests
+  (`fold_nulls_late`), and after its egraph an `i64` `p == K` with `K` in
+  the top page of the address space folds where an access through `p`
+  dominates it (`fold_top_page_tests`: an unrolled slice iterator's
+  `p + 4 == 0` after reading `p`; no 64-bit user process maps that page;
+  not wasm), then `loadfwd` again. `LDFWD_PUN`: a scalar load forwards
+  from a same-size store of the other kind (`array::IntoIter` copies
+  `[f32; 3]` as words). Under `NARROWLD` a mixed loop also stores
+  `ireduce`d lanes (`narrow_lanes`: one byte shuffle and a scalar store)
+  and `a64_frinta` is a lane op (vendored: vector `frinta`). All five:
+  image exact 1.4081x; held-out as with three (blind-sig moves 0.1-0.2%
+  between builds). Tests `pliron-clif-opt/tests/loopvec_narrowld.rs`;
   `docs/history/2026-12-23-interleave-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a

@@ -347,3 +347,169 @@ fn rgb_sum_with_a_gap_matches_the_interpreter() {
         }
     }
 }
+
+/// Luma clamp: `dst[i] = clamp(round(src[i] * 255.0)) as u8`, `src` an
+/// `f32` slot and `dst` a byte slot (image's `f32 -> u8` luma store). Under
+/// `PLIRON_VEC_NARROWLD` the `ireduce.i8` store narrows the `i32` lanes
+/// (`narrow_lanes`) and `a64_frinta` is a lane op.
+fn clamp_store(n: u32, mask: Option<u32>) -> String {
+    let bound = match mask {
+        Some(m) => format!("v30 = iconst.i64 {m}\n    v2 = band v0, v30"),
+        None => format!("v2 = iconst.i64 {n}"),
+    };
+    format!(
+        "function %f(i64) {{
+    ss0 = explicit_slot 1024, align = 16
+    ss1 = explicit_slot 256, align = 16
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v40 = stack_addr.i64 ss1
+    {bound}
+    v3 = iconst.i64 0
+    jump block1(v3)
+block1(v4: i64):
+    v5 = icmp ult v4, v2
+    brif v5, block2, block3
+block2:
+    v6 = iconst.i64 4
+    v7 = imul v4, v6
+    v8 = iadd v1, v7
+    v9 = load.f32 notrap v8
+    v10 = f32const 0x1.fe0000p7
+    v11 = fmul v9, v10
+    v12 = a64_frinta v11
+    v13 = fcvt_to_uint_sat.i32 v12
+    v14 = iconst.i32 0
+    v15 = iconst.i32 255
+    v16 = umax v13, v14
+    v17 = umin v16, v15
+    v18 = ireduce.i8 v17
+    v19 = iadd v40, v4
+    store notrap v18, v19
+    v20 = iconst.i64 1
+    v21 = iadd v4, v20
+    jump block1(v21)
+block3:
+    return
+}}"
+    )
+}
+
+#[test]
+fn clamp_to_byte_store_is_vectorized() {
+    let before = cranelift_reader::parse_functions(&clamp_store(0, Some(255))).unwrap().remove(0);
+    let mut after = before.clone();
+    let k = run_vec(&mut after);
+    assert!(k >= 1, "not vectorized\n{}", after.display());
+    let vfr = after
+        .layout
+        .blocks()
+        .flat_map(|b| after.layout.block_insts(b))
+        .filter(|&i| {
+            after.dfg.insts[i].opcode() == Opcode::A64Frinta
+                && after.dfg.value_type(after.dfg.first_result(i)).is_vector()
+        })
+        .count();
+    assert!(vfr >= 1, "no vector frinta\n{}", after.display());
+}
+
+#[test]
+fn clamp_to_byte_store_matches_the_interpreter() {
+    for n in [0, 1, 3, 4, 5, 15, 16, 17, 31, 63, 64, 65, 200, 255] {
+        let before = cranelift_reader::parse_functions(&clamp_store(n, None)).unwrap().remove(0);
+        let mut after = before.clone();
+        run_vec(&mut after);
+        let cfg = Config { trials: 4, ..Config::default() };
+        if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+            panic!("n={n}: {m}\n---- after\n{}", after.display());
+        }
+    }
+    let before = cranelift_reader::parse_functions(&clamp_store(0, Some(255))).unwrap().remove(0);
+    let mut after = before.clone();
+    run_vec(&mut after);
+    let cfg = Config { trials: 64, ..Config::default() };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("masked n: {m}\n---- after\n{}", after.display());
+    }
+}
+
+/// `PLIRON_UNROLL_NULLFOLD`'s top-page rule: after `load [p]`, `p == -4`
+/// (an unrolled slice iterator's `p + 4 == 0`) is false. Without the
+/// dominating access, or with a constant outside the top page, it stays.
+const TOP_PAGE: &str = "function %f(i64, i64) -> i32 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 -4
+    v3 = icmp eq v1, v2
+    brif v3, block3, block1
+block1:
+    v4 = load.i32 notrap v0
+    v5 = icmp eq v0, v2
+    brif v5, block3, block2
+block2:
+    v6 = iconst.i64 -8192
+    v7 = icmp ne v0, v6
+    v8 = uextend.i32 v7
+    v9 = iadd v4, v8
+    return v9
+block3:
+    v10 = iconst.i32 7
+    return v10
+}";
+
+#[test]
+fn top_page_test_after_an_access_folds() {
+    let before = cranelift_reader::parse_functions(TOP_PAGE).unwrap().remove(0);
+    let mut after = before.clone();
+    let cfg = ControlFlowGraph::with_function(&after);
+    // `v5` only: `v3` tests a value nothing loads, `v7` a constant two
+    // pages down.
+    assert_eq!(pliron_clif_opt::jumpthread::fold_top_page_tests(&mut after, &cfg), 1, "{}", after.display());
+    let s = after.display().to_string();
+    assert!(s.contains("v3 = icmp eq v1, v2") && s.contains("v7 = icmp.i64 ne v0, v6"), "{s}");
+    assert!(!s.contains("v5 = icmp"), "{s}");
+}
+
+/// `PLIRON_LDFWD_PUN`: an `i32` store read back as `f32` forwards
+/// through a `bitcast` (an `array::IntoIter` copies `[f32; 3]` as words).
+const PUN: &str = "function %f(i64) -> f32 {
+    ss0 = explicit_slot 16, align = 16
+block0(v0: i64):
+    v1 = load.i32 notrap v0
+    v2 = stack_addr.i64 ss0
+    store notrap v1, v2+8
+    v3 = load.f32 notrap v2+8
+    return v3
+}";
+
+#[test]
+fn int_store_forwards_to_a_float_load() {
+    unsafe { std::env::set_var("PLIRON_LDFWD_PUN", "1") };
+    let before = cranelift_reader::parse_functions(PUN).unwrap().remove(0);
+    let mut after = before.clone();
+    let cfg = ControlFlowGraph::with_function(&after);
+    let pf = pliron_clif_opt::proots::facts_cfg(&after, &cfg);
+    let ps = pliron_clif_opt::proots::alias_of(&pf);
+    let n = pliron_clif_opt::loadfwd::run(
+        &mut after,
+        &cfg,
+        &pf,
+        &ps,
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &FxHashSet::default(),
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &pliron::cols::ColMap::default(),
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &FxHashSet::default(),
+    );
+    assert!(n >= 1, "{}", after.display());
+    let s = after.display().to_string();
+    assert!(s.contains("bitcast.f32") && !s.contains("load.f32"), "{s}");
+    let cfg = Config { trials: 16, ..Config::default() };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("{m}\n---- after\n{}", after.display());
+    }
+}
