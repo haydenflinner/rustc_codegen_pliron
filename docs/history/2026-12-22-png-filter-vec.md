@@ -47,19 +47,24 @@ loopvec's refusals: `plain` and `avg` "non-linear param", `up`'s inner loop
    - `selknown` also runs as `selknown0` ahead of `mintrip`: with the
      checks still there, `mintrip` split the inner loop into a 31-trip
      counted pre-loop and one checked trip.
-   `IMPL` implies `COND`'s branch-condition facts.
+   `IMPL` does not need `COND`: `param_arms` reads the side of a branch on
+   `c` that an edge's landing block hangs off. (A first version turned
+   `COND` on with it, which costs blind-sig +9.6% instructions, `COND`
+   alone the same; `plain` needs `COND`, the chunked loops do not.)
 2. **A trip below one vector group.** loopvec's group is 64 bytes for
    `u8` (unroll 4); `count_trip_max` says 33 (one above the trips).
-   `PLIRON_VEC_SHORTUNROLL=1`: such a loop takes the largest power-of-two
-   unroll that one trip fits (two 16-byte vectors) instead of staying
-   scalar.
+   `PLIRON_VEC_SHORTUNROLL=1`: such a loop, when its trip is a constant,
+   takes the largest power-of-two unroll that one trip fits (two 16-byte
+   vectors) instead of staying scalar. With runtime trips too it cost
+   html-rewriter +0.6% (macOS instructions; short names).
 3. **The last group of a post-tested loop.** A do-while loop's vector count
    is `(iters - 1) & -G` so that the scalar epilogue, which runs its body
    before its test, gets at least one trip, unless `exit_bare` lets the
    epilogue skip to the exit when nothing remains. `exit_bare` needs an
    arg-free exit, and the inner loop's exit is the outer loop's header
    with its args: 32 trips gave 0 vector groups and 32 scalar trips.
-   `PLIRON_VEC_XARGS=1`: split that exit edge and plan again.
+   `PLIRON_VEC_XARGS=1`: split that exit edge and plan again, for a
+   constant trip of at least one group (a runtime trip pays the skip test).
 
 ## Numbers
 
@@ -80,7 +85,13 @@ iteration): 587.7M -> 555.2M, **2.428x -> 2.294x**; `filter_internal`
 100.2M -> 68.7M (LLVM 4.7M), no other function moves by more than noise.
 macOS `run.py`: 2.546x -> 2.419x instructions, 2.515x -> 2.429x cycles.
 `IMPL` alone is 2.562x there (+0.6%): its folds without the vector loop
-cost a little.
+cost a little. With the constant-trip rules and without `COND`: exact
+2.298x (`filter_internal` the same 68.7M).
+
+Held-out, all three on (final form), callgrind exact: rust-html-rewriter
+92,790,276 -> 92,790,337 (+61), blind-sig 30,776,108 -> 30,791,128
+(+0.049%), regex 45,344,499 -> 45,313,690 (-0.068%); blake3, pulldown,
+compression, json and protobuf within 170 instructions of the default.
 
 Corpus replays with all three on (`clif-check report --check`,
 `PLIRON_VERIFY=full`): std 3,661 ok / 468 inconclusive, clcg every 4th

@@ -699,7 +699,7 @@ pub fn selects(func: &mut Function) -> usize {
     let mut cfacts: Vec<(Value, bool, Block)> = Vec::new();
     let mut selconds: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
     let implied = pliron_cfg::env_is("PLIRON_SELKNOWN_IMPL", "1");
-    if implied || pliron_cfg::env_is("PLIRON_SELKNOWN_COND", "1") {
+    if pliron_cfg::env_is("PLIRON_SELKNOWN_COND", "1") {
         for &b in &blocks {
             for i in func.layout.block_insts(b) {
                 if let InstructionData::Ternary { opcode: Opcode::Select, args } = func.dfg.insts[i] {
@@ -1124,6 +1124,20 @@ fn param_arms(
                         let (tb, fb) = (bt.block(&func.dfg.value_lists), bf.block(&func.dfg.value_lists));
                         if tb != fb {
                             known = Some(tb == b);
+                        }
+                    }
+                    // A jump out of a block whose only way in is one side of
+                    // a branch on `c` (the if-converted arm's landing block).
+                    if known.is_none() && matches!(*term, InstructionData::Jump { .. }) {
+                        let mut ps = cfg.pred_iter(pred.block);
+                        if let (Some(pp), None) = (ps.next(), ps.next())
+                            && let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[pp.inst]
+                            && func.dfg.resolve_aliases(arg) == c
+                        {
+                            let (tb, fb) = (bt.block(&func.dfg.value_lists), bf.block(&func.dfg.value_lists));
+                            if tb != fb {
+                                known = Some(tb == pred.block);
+                            }
                         }
                     }
                     if known.is_none() {

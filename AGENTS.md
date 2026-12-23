@@ -655,15 +655,16 @@ time, memory, code size, stack frames) in ~20 min and writes
   parameter takes the argument of the edges where `c` can hold, decided
   selects are followed through each other and through single-edge
   params, and a header compare `p cc K` every incoming edge decides
-  folds (`param_cmps`); implies `PLIRON_SELKNOWN_COND`. `SHORTUNROLL`:
-  loopvec gives a loop whose trip is below one 64-byte group the largest
-  unroll one trip fits instead of staying scalar. `XARGS`: a post-tested
-  loop whose counting exit passes args (an inner loop into its outer
-  header) has that edge split, so the exit-skip lets the vector count
-  take the last group (32 trips were 0 vector groups). Together image
-  exact 2.428x -> 2.294x (`filter_internal` 100.2M -> 68.7M); `IMPL`
-  alone +0.6% instructions on image. Not measured on the held-out
-  programs. Stanza `pngfilt`;
+  folds (`param_cmps`). `SHORTUNROLL`: loopvec gives a loop whose
+  constant trip is below one 64-byte group the largest unroll one trip
+  fits instead of staying scalar. `XARGS`: a post-tested loop with a
+  constant trip whose counting exit passes args (an inner loop into its
+  outer header) has that edge split, so the exit-skip lets the vector
+  count take the last group (32 trips were 0 vector groups). Together
+  image exact 2.428x -> 2.298x (`filter_internal` 100.2M -> 68.7M);
+  held-out exact blind-sig +0.049%, regex -0.068%, the rest flat
+  (`PLIRON_SELKNOWN_COND=1`, which `plain` zips need, is blind-sig +9.6%).
+  Stanza `pngfilt`;
   `docs/history/2026-12-22-png-filter-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a

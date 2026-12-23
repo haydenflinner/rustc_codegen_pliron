@@ -2521,8 +2521,10 @@ fn plan(
         // one vector takes a smaller unroll (the largest power of two that
         // fits) instead of staying scalar: png's `chunks_exact(32)` filters
         // run a 32-trip `u8` loop per chunk, two 16-byte vectors.
-        // `m` is one above the trips.
-        let k = m.saturating_sub(1) / u64::from(vf);
+        // Only a constant trip: a short runtime trip (a name under 32
+        // bytes) pays the dispatch for nothing.
+        let t = ins_eval(func, &iters).filter(|&t| t >= 0).map_or(0, |t| t as u64);
+        let k = t.min(m.saturating_sub(1)) / u64::from(vf);
         if shortunroll_on() && k >= 1 && streams.iter().all(|s| s.stride <= 1) {
             let c = (k as usize).min(unroll);
             unroll = 1usize << (usize::BITS - 1 - c.leading_zeros());
@@ -6197,6 +6199,10 @@ pub fn run(
         if p.post_tested
             && p.exit_bare.is_none()
             && xargs_on()
+            // A constant trip, where the last group is known to be whole
+            // or not; a runtime trip pays the skip test for an exit that
+            // rarely lands on a group boundary.
+            && ins_eval(func, &p.iters).is_some_and(|t| t >= p.vf * p.unroll as i64)
             && !edge_args(func, p.exit_edge).is_empty()
             && crate::licm::split_edge(func, p.exit_edge.inst, p.exit_edge.slot).is_some()
         {
