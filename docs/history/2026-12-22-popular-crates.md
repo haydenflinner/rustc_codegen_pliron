@@ -414,9 +414,25 @@ Notes:
   hides part of the work in a `-j 8` build. On a loaded or small machine
   the CPU ratio is the one that shows.
 - Peak RSS is the largest single process. ripgrep (1.47x) and image
-  (1.35x) are the outliers. Which rustc is the peak on each side has not
-  been attributed; on big crates the known cost is in-flight CGU IR
-  (`2026-12-21-compile-mem-attrib.md`).
+  (1.35x) are the outliers. On big crates the known cost is in-flight CGU
+  IR (`2026-12-21-compile-mem-attrib.md`).
+- ripgrep, attributed (2026-12-23, `65ed52ee`, a `RUSTC_WRAPPER` logging
+  `/usr/bin/time -l` per rustc). The peak is the `rg` binary crate on
+  both sides: 581 -> 868 MiB (1.49x). Its release profile has `debug = 1`
+  (line tables). With `CARGO_PROFILE_RELEASE_DEBUG=0` it is 506 -> 679 MiB
+  (1.34x), so line tables cost stock 75 MiB and pliron 189 MiB.
+  `PLIRON_CGU_INFLIGHT=2` gives 589 MiB at 1.8x the crate's wall time:
+  the rest of the gap is CGUs in flight, the known trade.
+  `libhprof` on the `rg` rustc, `debug = 1` against 0: the one
+  debuginfo-only site that is large is `DbgInfo::inline_at`, 52 MiB at the
+  peak. Each inline site interns a `Loc` (24 bytes plus its `loc_ids`
+  entry) for every location of the clone with a longer `inlined_at` chain,
+  as LLVM's `DILocation`s do. Neither the per-CGU table nor its map ever
+  shrinks, so the locations of clones that later passes delete stay. A
+  compaction to the locations still referenced, after the IR passes, is
+  the open lead. The peak also moves from the IR passes (2.0 s) to the
+  CLIF pipeline (4.2 s), so the per-subsystem split of the remainder is
+  not like for like.
 - Text is every unit cargo built, build scripts and proc macros
   included. blake3 (1.42x) and tokio (1.43x) are the largest ratios.
 - These numbers are a tree build from cold, which ctime-v3 does not
