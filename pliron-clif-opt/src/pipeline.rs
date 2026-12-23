@@ -4915,11 +4915,26 @@ fn s_esplit(p: &mut Pipe, an: &mut Analysis) -> usize {
 // decided — `edgeknown::selects`, straight after if-conversion made
 // them, so the induction-variable passes see the loop without them.
 fn s_selknown(p: &mut Pipe, an: &mut Analysis) -> usize {
+    // `PLIRON_SELKNOWN_VEC`: the loops whose exit selects fold here (read
+    // before they fold).
+    let hdrs = if crate::edgeknown::selknown_vec() {
+        crate::edgeknown::lane_loop_headers(&p.clctx.func)
+    } else {
+        Default::default()
+    };
     let mut k = crate::edgeknown::selects(&mut p.clctx.func);
     // `PLIRON_SELKNOWN_IMPL=1` (opt-in): the header compares the folded
     // selects decided (a chunk's length, now a constant) go too.
     if pliron_cfg::env_is("PLIRON_SELKNOWN_IMPL", "1") {
         k += crate::edgeknown::param_cmps(&mut p.clctx.func);
+    }
+    // `PLIRON_SELKNOWN_VEC`: the folded selects' unfolded twins (the
+    // header's `select c, p + 1, p` once the stay side reads `p + 1`) are
+    // dead, and keep alive the carried `p` param loopvec cannot read.
+    if k > 0 && !hdrs.is_empty() {
+        crate::jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+        let cfg = ControlFlowGraph::with_function(&p.clctx.func);
+        crate::jumpthread::remove_dead_webs(&mut p.clctx.func, &cfg, Some(&hdrs));
     }
     if k > 0 {
         an.invalidate(&p.clctx.func);
@@ -6485,6 +6500,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // The niche fold ahead of `selknown`/`bcheck` (opt-in): see `s_nfold0`.
         step("nfold0", "niche", Gate::OptIn("PLIRON_NFOLD_EARLY"), s_nfold0).needs(shape::CONDBR),
         step("selknown", "edgeknown", Gate::Env("PLIRON_SELKNOWN"), s_selknown).needs(shape::CONDBR),
+        // `PLIRON_SELKNOWN_VEC` (opt-in): the exits `selknown` just made
+        // affine (`zip(..).take(n)`'s two counters) get `mintrip`'s counted
+        // pre-loop, which loopvec can take.
+        step("mintrip2", "mintrip", Gate::OptIn("PLIRON_SELKNOWN_VEC"), s_mintrip).needs(shape::LOOPS),
         step("memcmpk", "memcmpk", Gate::Env("PLIRON_MEMCMPK"), s_memcmpk).needs(shape::CALL),
         cstep("loopversion", "loopversion", Gate::OptIn("PLIRON_LOOPVERSION"), s_loopversion)
             .needs(shape::LOOPS | shape::CONDBR | shape::MEM),

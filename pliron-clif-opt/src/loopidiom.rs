@@ -1086,7 +1086,7 @@ pub fn emit(pos: &mut FuncCursor, ty: Type, e: &Ins) -> Value {
             // remat may have moved the def into a loop block that does not
             // dominate this emission point) — clone them at the cursor.
             let v = if let ValueDef::Result(i, _) = pos.func.dfg.value_def(v)
-                && matches!(
+                && (matches!(
                     pos.func.dfg.insts[i].opcode(),
                     Opcode::Iconst
                         | Opcode::F32const
@@ -1094,7 +1094,9 @@ pub fn emit(pos: &mut FuncCursor, ty: Type, e: &Ins) -> Value {
                         | Opcode::Vconst
                         | Opcode::SymbolValue
                         | Opcode::FuncAddr
-                ) {
+                ) || (pos.func.dfg.insts[i].opcode() == Opcode::StackAddr
+                    && crate::loopvec::narrowld_on()))
+            {
                 let ni = pos.func.dfg.clone_inst(i);
                 // `-g`: the copy is the same source operation.
                 pos.func.set_srcloc(ni, pos.func.srcloc(i));

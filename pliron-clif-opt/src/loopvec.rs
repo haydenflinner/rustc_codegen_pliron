@@ -104,6 +104,48 @@ fn trip_eval(func: &Function, iters: &Ins) -> Option<i64> {
     }
 }
 
+/// `PLIRON_VEC_NARROWLD=1`: a loop whose lane values share one width but
+/// whose accesses differ (an extending `uload8.i32` next to a `store.f32`,
+/// image's `u8 -> f32` channel expansion) vectorizes at that width: narrow
+/// streams load `vf` elements into one register and widen, and the int/float
+/// conversions between same-width lanes are lane ops.
+pub(crate) fn narrowld_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_NARROWLD", "1"));
+    *ON
+}
+
+/// `PLIRON_VEC_ILV=1`: strided streams of one stride whose fields sit side
+/// by side (`rgb[0..3] = rgba[0..3]`, a pixel's channels) form an
+/// interleave group: `S` contiguous vector loads deinterleaved by shuffles,
+/// field vectors interleaved by shuffles into `S` contiguous stores (LLVM's
+/// interleaved access groups, `ld3`/`st3` on aarch64).
+pub(crate) fn ilv_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_ILV", "1"));
+    *ON
+}
+
+/// Interleave group (`PLIRON_VEC_ILV`): streams `S` elements apart per
+/// iteration whose addresses differ by whole elements, field `f` at
+/// `f * eb` bytes past field 0's.
+#[derive(Clone, Debug)]
+struct IGroup {
+    s: i64,
+    /// `(stream, field)`; field 0 is always a member.
+    fields: Vec<(usize, i64)>,
+    /// Some member is stored (then every field `0..S` is a member).
+    store: bool,
+}
+
+/// Same-width int/float conversions: lane ops of a mixed loop.
+fn is_lane_cvt(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::FcvtFromUint | Opcode::FcvtFromSint | Opcode::FcvtToUintSat | Opcode::FcvtToSintSat
+    )
+}
+
 /// `PLIRON_VEC_IABS=1`: `iabs` is a lane op.
 fn iabs_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
@@ -127,6 +169,12 @@ struct Stream {
     /// scalar loads `stride*ebytes` apart joined by `insertlane` — LLVM's
     /// `movd`+`pinsrd` idiom for column/strided streams (matmul's `b[k][j]`).
     stride: i64,
+    /// Access bytes per element. `elem`'s size, except for a narrow stream
+    /// of a `PLIRON_VEC_NARROWLD` loop: an extending load (`uload8.i32`)
+    /// whose lanes are widened to `elem` after a `vf * eb`-byte load.
+    eb: i64,
+    /// Sign-extending narrow load (`sload*`).
+    sext: bool,
 }
 
 enum VPred {
@@ -136,6 +184,7 @@ enum VPred {
     /// bools mark descending streams: their touched range ends at `a(iv0)`
     /// rather than starting there. The i64s carry each stream's element
     /// stride: a strided (lane-gather) stream's hull is `iters*stride` wide.
+    /// (Byte stride per iteration: element stride times access bytes.)
     Pair(Ins, bool, i64, Ins, bool, i64),
 }
 
@@ -333,6 +382,22 @@ struct Plan {
     /// `PLIRON_VRANGE` — emit `band`ed range-check compare pairs as
     /// `~((x < lo) | (x > hi))` with the sign flips explicit.
     vrange: bool,
+    /// `PLIRON_VEC_NARROWLD` loop: lane values share `elem`'s width but
+    /// not its type (an `i32` load widened next to `f32` math).
+    mixed: bool,
+    /// `PLIRON_VEC_ILV` interleave groups, and each stream's
+    /// `(group, field)`.
+    igroups: Vec<IGroup>,
+    ig_of: Vec<Option<(usize, i64)>>,
+    /// The vector count leaves at least one iteration to the scalar loop:
+    /// a load group without its last fields reads past the last
+    /// iteration's accesses, up to the next iteration's first.
+    keep_last: bool,
+    /// Emission state: a load group's wide vectors per `(group, base,
+    /// offset)`, and the source lanes of every vector built by shuffling
+    /// loaded vectors (stores compose through them).
+    icache: core::cell::RefCell<FxHashMap<(usize, Value, i64), Vec<Value>>>,
+    lanemap: core::cell::RefCell<FxHashMap<Value, Vec<(Value, u8)>>>,
 }
 
 /// `v` as `coeff*iv + off`, with `off` lifted to an `Ins` expr over values
@@ -373,6 +438,14 @@ fn affine(
                 | Opcode::SymbolValue
                 | Opcode::FuncAddr
         )
+    {
+        return Some((0, Ins::Val(v)));
+    }
+    // So is a `stack_addr` sunk into the body (a stack buffer's base, as
+    // `cast_pixels`' `[f32; 1024]`): `loopidiom::emit` clones it too.
+    if narrowld_on()
+        && let ValueDef::Result(i, _) = func.dfg.value_def(v)
+        && func.dfg.insts[i].opcode() == Opcode::StackAddr
     {
         return Some((0, Ins::Val(v)));
     }
@@ -508,6 +581,103 @@ fn root_leaf(e: &Ins, iv: Value) -> Option<Value> {
         | Ins::Div(a, b) => root_leaf(a, iv).or_else(|| root_leaf(b, iv)),
         _ => None,
     }
+}
+
+/// `addr` as `root + c` through constant `iadd`s.
+fn split_const(func: &Function, addr: Value) -> (Value, i64) {
+    let mut v = func.dfg.resolve_aliases(addr);
+    let mut c = 0i64;
+    for _ in 0..4 {
+        let ValueDef::Result(i, _) = func.dfg.value_def(v) else { break };
+        let InstructionData::Binary { opcode: Opcode::Iadd, args } = func.dfg.insts[i] else { break };
+        let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+        if let Some(k) = iconst(func, b) {
+            c = c.wrapping_add(k);
+            v = a;
+        } else if let Some(k) = iconst(func, a) {
+            c = c.wrapping_add(k);
+            v = b;
+        } else {
+            break;
+        }
+    }
+    (v, c)
+}
+
+/// `PLIRON_VEC_ILV`: the interleave groups of a loop's strided streams,
+/// each stream's `(group, field)`, and whether the vector count must leave
+/// the last iteration to the scalar loop. A strided stream outside a group
+/// keeps the lane gather when that applies (a load of 4+ byte elements),
+/// else the loop is refused.
+#[allow(clippy::type_complexity)]
+fn interleave_groups(
+    func: &Function,
+    streams: &[Stream],
+    saddr: &[Value],
+    loads: &[(Inst, usize)],
+    stores: &[(Inst, usize)],
+    mems: &[(Inst, usize)],
+    ebytes: i64,
+) -> Result<(Vec<IGroup>, Vec<Option<(usize, i64)>>, bool), &'static str> {
+    let mut ig_of: Vec<Option<(usize, i64)>> = vec![None; streams.len()];
+    let mut groups: Vec<IGroup> = Vec::new();
+    let mut keep_last = false;
+    // (root, stride) -> members (stream, byte offset)
+    let mut by: Vec<((Value, i64), Vec<(usize, i64)>)> = Vec::new();
+    for (j, st) in streams.iter().enumerate() {
+        if st.stride <= 1 {
+            continue;
+        }
+        if st.neg || st.eb != ebytes {
+            return Err("descending or narrow strided stream");
+        }
+        let (r, c) = split_const(func, saddr[j]);
+        match by.iter_mut().find(|(k, _)| *k == (r, st.stride)) {
+            Some((_, m)) => m.push((j, c)),
+            None => by.push(((r, st.stride), vec![(j, c)])),
+        }
+    }
+    let stored: FxHashSet<usize> = stores.iter().map(|&(_, j)| j).collect();
+    let loaded: FxHashSet<usize> = loads.iter().map(|&(_, j)| j).collect();
+    for ((_, sx), mut m) in by {
+        m.sort_by_key(|&(_, c)| c);
+        let c0 = m[0].1;
+        let is_store = m.iter().any(|(j, _)| stored.contains(j));
+        let ok = (2..=4).contains(&sx)
+            && m.iter().all(|&(_, c)| (c - c0) % ebytes == 0 && (c - c0) / ebytes < sx)
+            && m.windows(2).all(|w| w[0].1 != w[1].1);
+        if !ok {
+            // A lone strided load the lane gather takes.
+            if !is_store && m.len() == 1 && ebytes >= 4 {
+                continue;
+            }
+            return Err("fields do not fit one stride");
+        }
+        let fields: Vec<(usize, i64)> = m.iter().map(|&(j, c)| (j, (c - c0) / ebytes)).collect();
+        if is_store {
+            // Every field written (a gap would clobber it with junk), and
+            // nothing read back after a store: the group stores at its last
+            // member's place.
+            if fields.len() as i64 != sx || !fields.iter().all(|(j, _)| stored.contains(j)) {
+                return Err("store group with a gap");
+            }
+            if fields.iter().any(|(j, _)| loaded.contains(j)) {
+                return Err("store group read in place");
+            }
+        } else if fields.last().unwrap().1 < sx - 1 {
+            keep_last = true;
+        }
+        let gi = groups.len();
+        for &(j, f) in &fields {
+            ig_of[j] = Some((gi, f));
+        }
+        groups.push(IGroup { s: sx, fields, store: is_store });
+    }
+    // A store group stores at its last member's place; the loads it then
+    // passes are of other streams, which loopvec proves disjoint (in-place
+    // groups are refused above).
+    let _ = mems;
+    Ok((groups, ig_of, keep_last))
 }
 
 /// `addr` as a stream: (base expr mentioning `Val(cnt.iv)`, entry-side root
@@ -1830,6 +2000,12 @@ fn plan(
     let mut elem: Option<Type> = None;
     let mut mems: Vec<Inst> = Vec::new();
     let mut other: Vec<Inst> = Vec::new();
+    // `PLIRON_VEC_NARROWLD`: per memory inst (access type, lane type,
+    // sign-extending) — the lane type is the loaded result's or the stored
+    // value's type.
+    let narrowld = narrowld_on();
+    let mut macc: Vec<(Type, Type, bool)> = Vec::new();
+    let mut mixed_seen = false;
     for b in func
         .layout
         .blocks()
@@ -1889,14 +2065,50 @@ fn plan(
             if vf_of(t).is_none() {
                 why!(fname; "elem type {t}");
             }
+            let (lt, sx) = match func.dfg.insts[i] {
+                InstructionData::Load { opcode, .. } => (
+                    func.dfg.value_type(func.dfg.first_result(i)),
+                    matches!(opcode, Opcode::Sload8 | Opcode::Sload16 | Opcode::Sload32),
+                ),
+                _ => (t, false),
+            };
+            macc.push((t, lt, sx));
             match elem {
                 None => elem = Some(t),
                 Some(e) if e == t => {}
+                _ if narrowld => mixed_seen = true,
                 _ => why!(fname; "mixed elem types {}", func.dfg.display_inst(i)),
             }
             mems.push(i);
         }
     }
+    // A mixed loop under `PLIRON_VEC_NARROWLD`: every lane value one width
+    // `W` (i32 and f32 lanes together are fine), accesses at most `W` wide.
+    // `elem` becomes the lane type of a full-width access (an integer of
+    // width `W` if every access is narrow); narrow streams widen on load.
+    let mixed = mixed_seen && {
+        let w = macc[0].1.bits();
+        let full = macc.iter().find(|&&(a, l, _)| a == l).map(|&(_, l, _)| l);
+        let ok = macc.iter().all(|&(a, l, _)| {
+            l.bits() == w && a.bits() <= w && vf_of(l).is_some() && (a != l || Some(l) == full)
+        })
+            && reducs.is_empty()
+            && early.is_empty()
+            // Only loads widen; a narrow store would need a narrowing.
+            && mems.iter().zip(&macc).all(|(&i, &(a, l, _))| {
+                !matches!(func.dfg.insts[i], InstructionData::Store { .. }) || a == l
+            });
+        if !ok {
+            why!(fname; "mixed elem types (narrow loads)");
+        }
+        elem = Some(
+            macc.iter()
+                .find(|&&(a, l, _)| a == l)
+                .map(|&(_, l, _)| l)
+                .unwrap_or_else(|| Type::int(w as u16).unwrap()),
+        );
+        true
+    };
     let iv_ty = func.dfg.value_type(cnt.iv);
     let Some(elem) = elem.or_else(|| {
         // IV-as-stream: `count(lo <= i && i <= hi)`-style loops need no
@@ -1922,7 +2134,16 @@ fn plan(
     let mut loads: Vec<(Inst, usize)> = Vec::new();
     let mut stores: Vec<(Inst, usize)> = Vec::new();
     let mut mems2: Vec<(Inst, usize)> = Vec::new();
-    for &i in &mems {
+    let ilv = ilv_on() && early.is_empty();
+    let mut saddr: Vec<Value> = Vec::new();
+    for (mi, &i) in mems.iter().enumerate() {
+        // Per-stream access width (only differs from `ebytes` in a mixed
+        // `PLIRON_VEC_NARROWLD` loop).
+        let (seb, ssx) = if mixed {
+            (i64::from(macc[mi].0.bytes()), macc[mi].2)
+        } else {
+            (ebytes, false)
+        };
         let (arg, is_store) = match func.dfg.insts[i] {
             InstructionData::Load { arg, .. } => (arg, false),
             InstructionData::Store { args, .. } => (args[1], true),
@@ -1930,24 +2151,36 @@ fn plan(
         };
         let a = func.dfg.resolve_aliases(arg);
         let idx = match by_addr.get(&a) {
-            Some(&j) => j,
+            Some(&j) => {
+                if streams[j].eb != seb || streams[j].sext != ssx {
+                    why!(fname; "mixed access widths on one address {}", func.dfg.display_inst(i));
+                }
+                j
+            }
             None => {
                 // Lane-gather (strided) streams are loads-only and pay
-                // ~2 insts/lane — only worthwhile at vf ≤ 4 lanes.
-                let gather = !is_store && ebytes >= 4;
+                // ~2 insts/lane — only worthwhile at vf ≤ 4 lanes. Not in a
+                // mixed loop (one access width per stream, contiguous).
+                let gather = (!is_store && ebytes >= 4 && !mixed) || ilv;
                 let Some((base, rootv, direct, neg, stride)) =
-                    stream_base(func, &info, &kinds, &cnt, a, ebytes, gather)
+                    stream_base(func, &info, &kinds, &cnt, a, seb, gather)
                 else {
                     why!(fname; "addr {}", func.dfg.display_inst(i));
                 };
+                if mixed && neg {
+                    why!(fname; "descending stream in a mixed loop");
+                }
                 streams.push(Stream {
                     base,
                     root_val: rootv,
                     direct,
                     neg,
                     stride,
+                    eb: seb,
+                    sext: ssx,
                 });
                 by_addr.insert(a, streams.len() - 1);
+                saddr.push(a);
                 streams.len() - 1
             }
         };
@@ -1960,6 +2193,14 @@ fn plan(
     if stores.is_empty() && reducs.is_empty() && early.is_empty() {
         why!(fname; "no stores");
     }
+    let (igroups, ig_of, keep_last) = if ilv && streams.iter().any(|s| s.stride > 1) {
+        match interleave_groups(func, &streams, &saddr, &loads, &stores, &mems2, ebytes) {
+            Ok(g) => g,
+            Err(m) => why!(fname; "interleave group: {m}"),
+        }
+    } else {
+        (Vec::new(), vec![None; streams.len()], false)
+    };
     // Disjointness: for every (load,store) and (store,store) pair on distinct
     // streams, prove non-overlap on roots or emit a runtime range check.
     // Same-stream pairs are per-iteration same-address — safe in groups.
@@ -1973,6 +2214,11 @@ fn plan(
             // a split load/store pair on one access (`c[i] += x`) — safe as
             // same-stream even though two SSA addr values made two streams.
             if streams[li].base == streams[si].base {
+                continue;
+            }
+            // Two fields of one interleave group: distinct elements of one
+            // stride by construction.
+            if ig_of[li].is_some() && ig_of[li].map(|x| x.0) == ig_of[si].map(|x| x.0) {
                 continue;
             }
             // Normalized roots: a `noalias` scope name over a stack_addr
@@ -2060,6 +2306,22 @@ fn plan(
                 continue;
             }
             let data = &func.dfg.insts[i];
+            if mixed {
+                // Every lane value of a mixed loop is `elem`-wide.
+                if func.dfg.value_type(rv).bits() != elem.bits() || func.dfg.value_type(rv).is_vector() {
+                    continue;
+                }
+                if let InstructionData::Unary { opcode, arg } = *data
+                    && is_lane_cvt(opcode)
+                {
+                    let a = func.dfg.resolve_aliases(arg);
+                    if func.dfg.value_type(a).bits() == elem.bits() && can_vec.contains(&a) {
+                        can_vec.insert(rv);
+                        grew = true;
+                    }
+                    continue;
+                }
+            }
             if !vec_op_ok(data.opcode(), elem) {
                 continue;
             }
@@ -2394,11 +2656,13 @@ fn plan(
         }
     }
     // Trip count in scalar iterations, plus its order/divisibility preds.
-    let (iters, it_preds) = if streams.iter().any(|s| s.direct) {
-        let Some((len, ps)) = trips_ptr(&cnt, ebytes) else {
+    let (iters, it_preds) = if let Some(ds) = streams.iter().find(|s| s.direct) {
+        // The pointer iv steps one element of its own stream.
+        let deb = ds.eb;
+        let Some((len, ps)) = trips_ptr(&cnt, deb) else {
             why!(fname; "trips_ptr {:?} {} {:?} {}", info.h, cnt.stay, cnt.post_tested, cnt.on_next);
         };
-        (Ins::Div(Box::new(len), Box::new(Ins::K(ebytes))), ps)
+        (Ins::Div(Box::new(len), Box::new(Ins::K(deb))), ps)
     } else {
         let Some(t) = trips_idx(&cnt) else {
             why!(fname; "trips_idx {:?} {} {:?} {}", info.h, cnt.stay, cnt.post_tested, cnt.on_next);
@@ -2452,7 +2716,9 @@ fn plan(
             // Lane reversal lowers via `vswizzle`: dword lanes at 256,
             // qword lanes only at 512 (vpermq ymm is imm8-only under
             // AVX2); byte/word lanes aren't permutable at all.
-            || streams.iter().any(|s| s.neg) && (ebytes < 4 || (ebytes == 8 && vb < 512));
+            || streams.iter().any(|s| s.neg) && (ebytes < 4 || (ebytes == 8 && vb < 512))
+            // Interleave shuffles are `i8x16` shuffles.
+            || !igroups.is_empty();
         if bad {
             vb = 128;
         }
@@ -2587,10 +2853,10 @@ fn plan(
         preds.push(VPred::Pair(
             streams[a].base.clone(),
             streams[a].neg,
-            streams[a].stride,
+            streams[a].stride * streams[a].eb,
             streams[b].base.clone(),
             streams[b].neg,
-            streams[b].stride,
+            streams[b].stride * streams[b].eb,
         ));
     }
     let Some(iv_idx) = func
@@ -2794,6 +3060,12 @@ fn plan(
         exit_bare,
         exit_edge: exit,
         vrange: pliron_cfg::pass_enabled("PLIRON_VRANGE"),
+        mixed,
+        igroups,
+        ig_of,
+        keep_last,
+        icache: Default::default(),
+        lanemap: Default::default(),
     })
 }
 
@@ -2976,6 +3248,77 @@ fn emit_deferred(
 /// bytes apart joined by `insertlane` for a lane-gather stream (LLVM's
 /// `movd`+`pinsrd` column idiom — x64 sinks each scalar load into the
 /// `vpinsr*` operand, so a lane costs ~1 fused inst after the splat).
+/// A `vt` vector whose lane `k` is lane `lanes[k].1` of `lanes[k].0`: one
+/// two-input `shuffle` per source past the first (an identity is free).
+fn build_lanes(pos: &mut FuncCursor, vt: Type, lanes: &[(Value, u8)]) -> Value {
+    let (s0, _) = lanes[0];
+    if lanes.iter().enumerate().all(|(k, &(v, l))| v == s0 && usize::from(l) == k) {
+        return s0;
+    }
+    let eb = (vt.lane_bits() / 8) as usize;
+    let le = MemFlagsData::new().with_endianness(Endianness::Little);
+    let mut srcs: Vec<Value> = Vec::new();
+    for &(v, _) in lanes {
+        if !srcs.contains(&v) {
+            srcs.push(v);
+        }
+    }
+    let b8 = |pos: &mut FuncCursor, v: Value| {
+        if vt == types::I8X16 { v } else { pos.ins().bitcast(types::I8X16, le, v) }
+    };
+    fn mask(
+        pos: &mut FuncCursor,
+        lanes: &[(Value, u8)],
+        eb: usize,
+        pick: &dyn Fn(usize, Value, u8) -> Option<u8>,
+    ) -> Immediate {
+        let mut m = vec![0u8; 16];
+        for (k, &(v, l)) in lanes.iter().enumerate() {
+            if let Some(base) = pick(k, v, l) {
+                for b in 0..eb {
+                    m[k * eb + b] = base + b as u8;
+                }
+            }
+        }
+        pos.func.dfg.immediates.push(ConstantData::from(m.as_slice()))
+    }
+    let first = srcs[0];
+    let second = srcs.get(1).copied();
+    let m0 = mask(pos, lanes, eb, &|_, v, l| {
+        if v == first {
+            Some(l * eb as u8)
+        } else if Some(v) == second {
+            Some(16 + l * eb as u8)
+        } else {
+            None
+        }
+    });
+    let a = b8(pos, first);
+    let b = match second {
+        Some(v) => b8(pos, v),
+        None => a,
+    };
+    let mut acc = pos.ins().shuffle(a, b, m0);
+    for &src in srcs.iter().skip(2) {
+        let done: Vec<bool> = lanes
+            .iter()
+            .map(|&(v, _)| srcs.iter().take_while(|&&x| x != src).any(|&x| x == v))
+            .collect();
+        let mk = mask(pos, lanes, eb, &|k, v, l| {
+            if v == src {
+                Some(16 + l * eb as u8)
+            } else if done[k] {
+                Some((k * eb) as u8)
+            } else {
+                None
+            }
+        });
+        let sb = b8(pos, src);
+        acc = pos.ins().shuffle(acc, sb, mk);
+    }
+    if vt == types::I8X16 { acc } else { pos.ins().bitcast(vt, le, acc) }
+}
+
 fn emit_vload(
     pos: &mut FuncCursor,
     p: &Plan,
@@ -2986,6 +3329,56 @@ fn emit_vload(
     let s = &p.streams[j];
     let (a, off) = addrs[j];
     let flags = MemFlagsData::new().with_notrap();
+    if let Some((gi, f)) = p.ig_of[j] {
+        // Interleave group: `S` contiguous vectors from field 0's address
+        // (shared by the group's members), field `f` of lane `k` is
+        // element `k*S + f` of them.
+        let _ = f;
+        let sx = p.igroups[gi].s;
+        // Field 0's own carried pointer: every member strength-reduced a
+        // pointer of its own.
+        let j0 = p.igroups[gi].fields[0].0;
+        let (a, off) = addrs[j0];
+        let key = (gi, a, off);
+        let wide = p.icache.borrow().get(&key).cloned();
+        let wide = match wide {
+            Some(w) => w,
+            None => {
+                let w: Vec<Value> = (0..sx)
+                    .map(|m| pos.ins().load(p.vt, flags, a, (off + m * 16) as i32))
+                    .collect();
+                p.icache.borrow_mut().insert(key, w.clone());
+                w
+            }
+        };
+        let lanes: Vec<(Value, u8)> = (0..p.vf)
+            .map(|k| {
+                let e = k * sx + f;
+                (wide[(e / p.vf) as usize], (e % p.vf) as u8)
+            })
+            .collect();
+        let v = build_lanes(pos, p.vt, &lanes);
+        p.lanemap.borrow_mut().insert(v, lanes);
+        return v;
+    }
+    if s.stride == 1 && s.eb < i64::from(p.elem.bytes()) {
+        // `PLIRON_VEC_NARROWLD`: `vf` lanes of `eb` bytes as one scalar
+        // load into lane 0, then widened (low halves) up to the lane width.
+        let bytes = s.eb * p.vf;
+        let lty = Type::int((bytes * 8) as u16).expect("narrow load width");
+        let x = pos.ins().load(lty, flags, a, off as i32);
+        let wide = lty.by((128 / lty.bits()) as u32).unwrap();
+        let v = pos.ins().scalar_to_vector(wide, x);
+        let le = MemFlagsData::new().with_endianness(Endianness::Little);
+        let nt = Type::int((s.eb * 8) as u16).unwrap().by((16 / s.eb) as u32).unwrap();
+        let mut v = pos.ins().bitcast(nt, le, v);
+        while pos.func.dfg.value_type(v).lane_bits() < p.elem.bits() {
+            v = if s.sext { pos.ins().swiden_low(v) } else { pos.ins().uwiden_low(v) };
+        }
+        // Integer lanes of the lane width; a float `elem` never loads narrow
+        // (narrow loads are integer extending loads).
+        return v;
+    }
     if s.stride == 1 {
         let v = pos.ins().load(p.vt, flags, a, off as i32);
         return if s.neg && !raw {
@@ -3240,7 +3633,11 @@ fn emit_val(
     if depth > 64 {
         panic!("loopvec emit cycle");
     }
-    let vt = p.vt;
+    let vt = match pos.func.dfg.value_type(v) {
+        // A mixed loop's lanes have one width and several types.
+        t if p.mixed && !t.is_vector() && t.bits() == p.elem.bits() => t.by(p.vf as u32).unwrap(),
+        _ => p.vt,
+    };
     // Not lane-replicable: an invariant or constant operand — splat it.
     let extra = matches!(
         pos.func.dfg.value_def(v),
@@ -3374,6 +3771,10 @@ fn emit_val(
                 // Casts drop at element lanes — `cond_data` only
                 // admits ones where trunc-evaluation commutes.
                 Opcode::Uextend | Opcode::Sextend | Opcode::Ireduce => a,
+                Opcode::FcvtFromUint => pos.ins().fcvt_from_uint(vt, a),
+                Opcode::FcvtFromSint => pos.ins().fcvt_from_sint(vt, a),
+                Opcode::FcvtToUintSat => pos.ins().fcvt_to_uint_sat(vt, a),
+                Opcode::FcvtToSintSat => pos.ins().fcvt_to_sint_sat(vt, a),
                 _ => unreachable!(),
             }
         }
@@ -4807,7 +5208,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         let mut pos = FuncCursor::new(func).at_bottom(pre);
         let iters = emit(&mut pos, iv_ty, &p.iters);
         // One group, plus the iteration a body-first epilogue keeps.
-        let full_floor = !p.post_tested || p.exit_bare.is_some();
+        let full_floor = (!p.post_tested || p.exit_bare.is_some()) && !p.keep_last;
         let need = p.vf * unroll as i64 + i64::from(!full_floor);
         let k = pos.ins().iconst(iv_ty, need);
         let c = pos.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, iters, k);
@@ -4834,7 +5235,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     // safe to cover the final group (`iters & -K`); otherwise drop the
     // count by one so ≥1 scalar iteration remains for the body-first
     // epilogue.
-    let full_floor = !p.post_tested || p.exit_bare.is_some();
+    let full_floor = (!p.post_tested || p.exit_bare.is_some()) && !p.keep_last;
     let nmv = {
         let base = if full_floor {
             iters
@@ -4881,10 +5282,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             }
             VPred::Pair(a, a_neg, a_str, b, b_neg, b_str) => {
                 let len_of = |str_: i64| {
-                    Ins::Mul(
-                        Box::new(p.iters.clone()),
-                        Box::new(Ins::K(i64::from(p.elem.bytes()) * str_)),
-                    )
+                    Ins::Mul(Box::new(p.iters.clone()), Box::new(Ins::K(str_)))
                 };
                 let lena = emit(&mut pos, pty, &len_of(*a_str));
                 if !a_neg && !b_neg && a_str == b_str {
@@ -4986,7 +5384,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
             srbases.push(None);
             continue;
         }
-        let e = i64::from(p.elem.bytes());
+        let e = s.eb;
         // Evaluate the stream base at the iv whose address is group 0's
         // lowest byte — for a descending stream its last lane.
         let adj = if s.neg { (p.vf - 1) * p.step } else { 0 };
@@ -5364,8 +5762,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         .enumerate()
         .map(|(k, _)| vaccs[k][0])
         .collect();
-    let gb = i64::from(p.elem.bytes()) * p.vf;
-    // Loads that precede the group's first store hoist into a shared
+        // Loads that precede the group's first store hoist into a shared
     // pass: batching `ldr`s across groups lets the CPU overlap their
     // latency (and pairs them for ldp fusion). A load behind a store on
     // the same stream reads back the stored vector — keep its position.
@@ -5383,7 +5780,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         // rides the load/store's immediate operand.
         let mut addrs = Vec::new();
         for (j, s) in p.streams.iter().enumerate() {
-            let e = i64::from(p.elem.bytes());
+            let e = s.eb;
             let (a, off) = if s.direct {
                 if s.neg {
                     // Descending pointer iv: the contiguous block ends at
@@ -5391,7 +5788,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                     let c = pos.ins().iconst(iv_ty, -(p.vf - 1) * e);
                     (pos.ins().iadd(ivv, c), -(g as i64) * p.vf * e)
                 } else {
-                    (ivv, gb * g as i64)
+                    (ivv, e * p.vf * g as i64)
                 }
             } else {
                 // Strength-reduced carried base: the group shift rides
@@ -5478,6 +5875,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     let mut exact = !p.early.is_empty() && crate::env_is("PLIRON_VEC_EXACT", "1");
     for g in 0..unroll {
         let (addrs, mut vmap) = core::mem::take(&mut groups[g]);
+        let mut ig_pend: FxHashMap<usize, Vec<Option<Value>>> = FxHashMap::default();
         let mut pos = FuncCursor::new(pos.func).at_bottom(vbs[g.min(vbs.len() - 1)]);
         // iv-stream lanes: the group's first scalar iv is `ivv +
         // g*vf*step`; lane k adds `k*step` via the iota vconst. Carried
@@ -5532,7 +5930,42 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                     if p.streams[j].neg {
                         vv = vreverse(&mut pos, p, vv);
                     }
-                    if batch_stores {
+                    if let Some((gi, f)) = p.ig_of[j]
+                        && p.igroups[gi].store
+                    {
+                        // Interleave group: hold the field vector until the
+                        // group has all `S`, then store `S` vectors whose lane
+                        // `k` of vector `m` is element `m*vf + k`: field
+                        // `(m*vf + k) % S` of lane `(m*vf + k) / S`.
+                        let g = &p.igroups[gi];
+                        let pend = ig_pend.entry(gi).or_insert_with(|| vec![None; g.s as usize]);
+                        pend[f as usize] = Some(vv);
+                        if pend.iter().all(Option::is_some) {
+                            let fv: Vec<Value> = pend.iter().map(|v| v.unwrap()).collect();
+                            ig_pend.remove(&gi);
+                            let vt = pos.func.dfg.value_type(fv[0]);
+                            let j0 = g.fields[0].0;
+                            let (a, off) = addrs[j0];
+                            for m in 0..g.s {
+                                let lanes: Vec<(Value, u8)> = (0..p.vf)
+                                    .map(|k| {
+                                        let e = m * p.vf + k;
+                                        let (src, l) = (fv[(e % g.s) as usize], (e / g.s) as u8);
+                                        match p.lanemap.borrow().get(&src) {
+                                            Some(ls) => ls[usize::from(l)],
+                                            None => (src, l),
+                                        }
+                                    })
+                                    .collect();
+                                let ov = build_lanes(&mut pos, vt, &lanes);
+                                if batch_stores {
+                                    pending_stores.push((j0, ov, a, off + m * 16));
+                                } else {
+                                    pos.ins().store(MemFlagsData::new().with_notrap(), ov, a, (off + m * 16) as i32);
+                                }
+                            }
+                        }
+                    } else if batch_stores {
                         pending_stores.push((j, vv, addrs[j].0, addrs[j].1));
                     } else {
                         pos.ins().store(
@@ -5799,7 +6232,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         {
             let mut addrs = Vec::new();
             for (j, s) in p.streams.iter().enumerate() {
-                let e = i64::from(p.elem.bytes());
+                let e = s.eb;
                 let (a, off) = if s.direct {
                     if s.neg {
                         let c = pos.ins().iconst(iv_ty, -(p.vf - 1) * e);

@@ -707,6 +707,8 @@ pub fn selects(func: &mut Function) -> usize {
                 }
             }
         }
+    } else if selknown_vec() {
+        vec_loop_conds(func, &cfg, &domtree, &mut selconds);
     }
     for &b in &blocks {
         // Dominating branch: its single-predecessor successors.
@@ -886,6 +888,130 @@ pub fn selects(func: &mut Function) -> usize {
         }
     }
     n
+}
+
+/// `PLIRON_SELKNOWN_VEC=1`: `PLIRON_SELKNOWN_COND`'s fold, only for loop
+/// exit conditions of loops loopvec could take.
+pub(crate) fn selknown_vec() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SELKNOWN_VEC", "1"));
+    *ON
+}
+
+/// Exit conditions that `selects` may treat as decided facts under
+/// `PLIRON_SELKNOWN_VEC`: a loop block ending in an exit test `brif c` with
+/// a select on `c` in the block (if-conversion's `Option` join of `zip`/`enumerate`:
+/// `p' = select c, p + 1, p`), in a loop whose body is lane-typed: no
+/// call, no value wider than 64 bits, no vector. That is the shape loopvec
+/// converts, and it cannot see through the selects (their back-edge
+/// arguments are not affine). The fold is exact anywhere; the gate is a
+/// cost rule: with every exit select folded, `indvars` and `ivrefold` pick
+/// other induction variables than the select form leads to, and on a
+/// bignum limb loop (`u128` products, num-bigint-dig's `montgomery`) that
+/// was 13 instructions a limb instead of 11 (blind-sig +14%).
+fn vec_loop_conds(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    domtree: &cranelift_codegen::dominator_tree::DominatorTree,
+    out: &mut rustc_hash::FxHashSet<Value>,
+) {
+    let (la, bad) = lane_loops(func, cfg, domtree);
+    for b in func.layout.blocks() {
+        let Some(l) = la.innermost_loop(b) else { continue };
+        if bad.contains(&l) {
+            continue;
+        }
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else { continue };
+        // An exit test: one side leaves the loop (the header's own, or a
+        // `take(n)` loop's second test in the body).
+        let exits = blocks.iter().any(|bc| !la.is_in_loop(bc.block(&func.dfg.value_lists), l));
+        if !exits {
+            continue;
+        }
+        let c = func.dfg.resolve_aliases(arg);
+        let has_sel = func.layout.block_insts(b).any(|i| {
+            matches!(func.dfg.insts[i], InstructionData::Ternary { opcode: Opcode::Select, args }
+                if func.dfg.resolve_aliases(args[0]) == c)
+        });
+        if has_sel {
+            out.insert(c);
+        }
+    }
+}
+
+/// Headers of the loops `vec_loop_conds` took an exit condition of (at
+/// least one exit test with a select on it).
+pub(crate) fn lane_loop_headers(func: &Function) -> rustc_hash::FxHashSet<Block> {
+    let cfg = ControlFlowGraph::with_function(func);
+    let dt = cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+    let (la, bad) = lane_loops(func, &cfg, &dt);
+    let mut out = rustc_hash::FxHashSet::default();
+    for b in func.layout.blocks() {
+        let Some(l) = la.innermost_loop(b) else { continue };
+        if bad.contains(&l) {
+            continue;
+        }
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[t] else { continue };
+        if !blocks.iter().any(|bc| !la.is_in_loop(bc.block(&func.dfg.value_lists), l)) {
+            continue;
+        }
+        let c = func.dfg.resolve_aliases(arg);
+        if func.layout.block_insts(b).any(|i| {
+            matches!(func.dfg.insts[i], InstructionData::Ternary { opcode: Opcode::Select, args }
+                if func.dfg.resolve_aliases(args[0]) == c)
+        }) {
+            out.insert(la.loop_header(l));
+        }
+    }
+    out
+}
+
+/// Loop analysis and its loops that are not lane-typed.
+fn lane_loops(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    domtree: &cranelift_codegen::dominator_tree::DominatorTree,
+) -> (
+    cranelift_codegen::loop_analysis::LoopAnalysis,
+    rustc_hash::FxHashSet<cranelift_codegen::loop_analysis::Loop>,
+) {
+    use cranelift_codegen::loop_analysis::LoopAnalysis;
+    let mut la = LoopAnalysis::new();
+    la.compute(func, cfg, domtree);
+    let mut bad: rustc_hash::FxHashSet<cranelift_codegen::loop_analysis::Loop> = rustc_hash::FxHashSet::default();
+    for b in func.layout.blocks() {
+        let Some(l) = la.innermost_loop(b) else { continue };
+        let mut nok = false;
+        for i in func.layout.block_insts(b) {
+            let d = &func.dfg.insts[i];
+            if d.opcode().is_call() {
+                nok = true;
+                break;
+            }
+            for &r in func.dfg.inst_results(i) {
+                let t = func.dfg.value_type(r);
+                if t.is_vector() || t.bits() > 64 {
+                    nok = true;
+                }
+            }
+            if nok {
+                break;
+            }
+        }
+        if nok {
+            // A loop contains its inner loops' blocks.
+            let mut cur = Some(l);
+            while let Some(c) = cur {
+                if !bad.insert(c) {
+                    break;
+                }
+                cur = la.loop_parent(c);
+            }
+        }
+    }
+    (la, bad)
 }
 
 /// `a cc b` on `bits`-wide constants.

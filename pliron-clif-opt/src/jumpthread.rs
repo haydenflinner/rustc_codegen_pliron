@@ -6220,12 +6220,26 @@ pub(crate) fn remove_dead_params_bl(
         }
     }
 
+    drop_params(func, &blocks, &poff, &live, &protected, touched)
+}
+
+/// Remove the params `live` (indexed through `poff`) leaves false, and
+/// their arguments on every in-edge; `protected` blocks keep theirs.
+fn drop_params(
+    func: &mut Function,
+    blocks: &[Block],
+    poff: &SecondaryMap<Block, u32>,
+    live: &[bool],
+    protected: &SecondaryMap<Block, bool>,
+    touched: Option<&mut FxHashSet<Block>>,
+) -> usize {
+    let mut touched = touched;
     if live.iter().all(|&b| b) {
         return 0;
     }
 
     let mut dead: FxHashMap<Block, Vec<usize>> = FxHashMap::default();
-    for &block in &blocks {
+    for &block in blocks {
         if protected[block] {
             continue;
         }
@@ -6274,6 +6288,216 @@ pub(crate) fn remove_dead_params_bl(
         t.extend(dead.keys().copied());
     }
     removed
+}
+
+/// `remove_dead_params` over webs of params *and* `select`s: a value is
+/// live only when an instruction other than a `select`, a branch condition
+/// or a protected block needs it, through any chain of selects and edges. A loop-carried `p` whose only reader is
+/// `select c, q, p` passed back around the loop (and out to an outer
+/// loop's param that feeds it again) is dead here, not in
+/// `remove_dead_params`, which counts the select as a use. Dead params
+/// and their edge arguments go; the pure instructions left unused go
+/// with `remove_dead_insts`. Linear: one scan, one worklist.
+///
+/// `only`: drop a web (a connected set of dead params and selects) only
+/// when one of its params belongs to one of these blocks.
+pub fn remove_dead_webs(func: &mut Function, cfg: &ControlFlowGraph, only: Option<&FxHashSet<Block>>) -> usize {
+    let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut poff: SecondaryMap<Block, u32> = SecondaryMap::new();
+    let mut nparams = 0usize;
+    for &b in &blocks {
+        poff[b] = nparams as u32;
+        nparams += func.dfg.num_block_params(b);
+    }
+    if nparams == 0 {
+        return 0;
+    }
+    let mut protected: SecondaryMap<Block, bool> = SecondaryMap::new();
+    if let Some(entry) = func.layout.entry_block() {
+        protected[entry] = true;
+    }
+    let mut lv: SecondaryMap<Value, bool> = SecondaryMap::new();
+    let mut work: Vec<Value> = Vec::new();
+    fn mark(func: &Function, v: Value, lv: &mut SecondaryMap<Value, bool>, work: &mut Vec<Value>) {
+        let v = func.dfg.resolve_aliases(v);
+        if !lv[v] {
+            lv[v] = true;
+            work.push(v);
+        }
+    }
+    for &block in &blocks {
+        for inst in func.layout.block_insts(block) {
+            let data = &func.dfg.insts[inst];
+            for call in
+                data.branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if call
+                    .args(&func.dfg.value_lists)
+                    .any(|arg| !matches!(arg, BlockArg::Value(_)))
+                {
+                    protected[call.block(&func.dfg.value_lists)] = true;
+                }
+            }
+            if let Some(table) = data.exception_table() {
+                for target in func.dfg.exception_tables[table].all_branches() {
+                    protected[target.block(&func.dfg.value_lists)] = true;
+                }
+                for item in func.dfg.exception_tables[table].items() {
+                    if let ExceptionTableItem::Context(value) = item {
+                        mark(func, value, &mut lv, &mut work);
+                    }
+                }
+            }
+            // Only a `select` is transparent: a web of params and selects
+            // (if-conversion's `Option` carries). Widening this to every pure
+            // instruction (dead counters too) moved brotli's register
+            // assignment: rust-compression +0.31% exact.
+            if func.dfg.insts[inst].opcode() == Opcode::Select {
+                continue;
+            }
+            for &value in func.dfg.inst_args(inst) {
+                mark(func, value, &mut lv, &mut work);
+            }
+        }
+    }
+    for &block in &blocks {
+        if protected[block] {
+            for &p in func.dfg.block_params(block) {
+                mark(func, p, &mut lv, &mut work);
+            }
+        }
+    }
+    while let Some(v) = work.pop() {
+        match func.dfg.value_def(v) {
+            ValueDef::Result(i, _) => {
+                for &a in func.dfg.inst_args(i) {
+                    mark(func, a, &mut lv, &mut work);
+                }
+            }
+            ValueDef::Param(target, index) => {
+                for pred in cfg.pred_iter(target) {
+                    for bc in func.dfg.insts[pred.inst].branch_destination(
+                        &func.dfg.jump_tables,
+                        &func.dfg.exception_tables,
+                    ) {
+                        if bc.block(&func.dfg.value_lists) != target {
+                            continue;
+                        }
+                        if let Some(BlockArg::Value(a)) = bc.args(&func.dfg.value_lists).nth(index) {
+                            mark(func, a, &mut lv, &mut work);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(only) = only {
+        // Union the dead webs: a dead param with its dead edge arguments,
+        // a dead select with its dead operands.
+        let mut parent: FxHashMap<Value, Value> = FxHashMap::default();
+        fn find(parent: &mut FxHashMap<Value, Value>, v: Value) -> Value {
+            let mut r = v;
+            while let Some(&p) = parent.get(&r) {
+                if p == r {
+                    break;
+                }
+                r = p;
+            }
+            parent.insert(v, r);
+            r
+        }
+        let mut union = |parent: &mut FxHashMap<Value, Value>, a: Value, b: Value| {
+            let (ra, rb) = (find(parent, a), find(parent, b));
+            if ra != rb {
+                parent.insert(ra, rb);
+            }
+        };
+        let mut work: Vec<Value> = Vec::new();
+        for &b in &blocks {
+            for &p in func.dfg.block_params(b) {
+                if !lv[p] && !protected[b] {
+                    work.push(p);
+                }
+            }
+        }
+        let mut seen: FxHashSet<Value> = FxHashSet::default();
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            match func.dfg.value_def(v) {
+                ValueDef::Param(target, index) => {
+                    for pred in cfg.pred_iter(target) {
+                        for bc in func.dfg.insts[pred.inst]
+                            .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        {
+                            if bc.block(&func.dfg.value_lists) != target {
+                                continue;
+                            }
+                            if let Some(BlockArg::Value(a)) = bc.args(&func.dfg.value_lists).nth(index) {
+                                let a = func.dfg.resolve_aliases(a);
+                                if !lv[a] {
+                                    union(&mut parent, v, a);
+                                    work.push(a);
+                                }
+                            }
+                        }
+                    }
+                }
+                ValueDef::Result(i, _) => {
+                    for &a in func.dfg.inst_args(i) {
+                        let a = func.dfg.resolve_aliases(a);
+                        if !lv[a] {
+                            union(&mut parent, v, a);
+                            work.push(a);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut hit: FxHashSet<Value> = FxHashSet::default();
+        for &b in only {
+            if func.layout.is_block_inserted(b) && !protected[b] {
+                for &p in func.dfg.block_params(b) {
+                    if !lv[p] {
+                        hit.insert(find(&mut parent, p));
+                    }
+                }
+            }
+        }
+        for &b in &blocks {
+            for &p in func.dfg.block_params(b) {
+                if !lv[p] && !hit.contains(&find(&mut parent, p)) {
+                    lv[p] = true;
+                }
+            }
+        }
+    }
+    let mut live = vec![false; nparams];
+    for &b in &blocks {
+        let s = poff[b] as usize;
+        for (j, &p) in func.dfg.block_params(b).iter().enumerate() {
+            live[s + j] = lv[p];
+        }
+    }
+    if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::deadwebs", tracing::Level::DEBUG) {
+        let dead: Vec<Value> = blocks
+            .iter()
+            .filter(|&&b| !protected[b])
+            .flat_map(|&b| func.dfg.block_params(b).iter().copied())
+            .filter(|&p| !lv[p])
+            .collect();
+        if !dead.is_empty() {
+            tracing::debug!(target: "pliron::deadwebs", "{}: {dead:?}", func.name);
+        }
+    }
+    let n = drop_params(func, &blocks, &poff, &live, &protected, None);
+    if n > 0 {
+        remove_dead_insts(func, true);
+    }
+    n
 }
 
 fn remove_unused_notrap_loads(func: &mut Function) {

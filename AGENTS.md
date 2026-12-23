@@ -855,6 +855,23 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_BCHECK_TIGHT_REGION=1 PLIRON_BCHECK_MAX_BODY=80` image 1.4850x.
   Tests `pliron-clif-opt/tests/nfold0.rs`, `bcheck_narrow.rs`, stanza
   `tapsample`; `docs/history/2026-12-23-image-taploop.md`.
+- `PLIRON_SELKNOWN_VEC=1`, `PLIRON_VEC_NARROWLD=1`, `PLIRON_VEC_ILV=1`
+  (opt-in, 2026-12-23; interleaved vectorization phases 1 and 2).
+  `SELKNOWN_VEC` (`edgeknown::vec_loop_conds`): `selknown` folds a select
+  on a loop's exit condition in a lane loop (innermost, no call, no
+  vector or >64-bit value), `jumpthread::remove_dead_webs` drops the dead
+  param/select webs left at those headers, and step `mintrip2` counts a
+  `take(n)` loop's second exit. `NARROWLD`: loopvec mixes element widths
+  (a `u8` load widened into `f32` lanes, `fcvt_*` as lane ops, an in-body
+  `stack_addr` invariant). `ILV` (`loopvec::interleave_groups`): strided
+  accesses of one root, stride 2..=4 elements, are a group. Loads are S
+  wide vectors plus `shuffle`s; a store group needs every field stored and
+  none read; a group missing its last field keeps the last vector trip
+  scalar. Not `ld3`/`ld4` yet. Together image exact 1.5218x -> 1.4225x;
+  held-out blind-sig -0.27%, pulldown -0.27%, compression +0.30%
+  (`BrotliCreateHqZopfliBackwardReferences`, register placement after the
+  web sweep). Tests `pliron-clif-opt/tests/loopvec_narrowld.rs`;
+  `docs/history/2026-12-23-interleave-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

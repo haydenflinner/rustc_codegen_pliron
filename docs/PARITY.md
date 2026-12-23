@@ -949,6 +949,18 @@ tokio's guard drops: `ref_consts` cannot see the `None` a `take` stores
 through a pointer, so "the site knows the variant" needs a field-level
 walk.
 
+2026-12-23, late (`docs/history/2026-12-23-interleave-vec.md`): interleaved
+vectorization, phases 1 and 2, all opt-in. `PLIRON_SELKNOWN_VEC` (a
+`zip(chunks(4), chunks_mut(3)).take(n)` loop reaches loopvec: exit selects
+folded in lane loops, their dead webs dropped, `mintrip2`),
+`PLIRON_VEC_NARROWLD` (`u8` loads widened into `f32` lanes) and
+`PLIRON_VEC_ILV` (stride-2..4 load/store groups as wide loads plus
+shuffles, not yet `ld3`/`ld4`). image exact **1.5218x -> 1.4225x**
+(`cast_pixels_by_layout` 40.0M -> 20.1M, LLVM 7.6M); held-out blind-sig
+-0.27%, pulldown -0.27%, regex -0.07%, compression +0.30% (register
+placement in one brotli function after the web sweep). Next: the luma
+loop (narrow stores, vector round), `ld3`/`ld4`/`st3` emission.
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned
