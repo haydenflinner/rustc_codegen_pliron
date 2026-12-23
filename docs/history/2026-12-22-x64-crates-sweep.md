@@ -487,11 +487,13 @@ then `PLIRON_CLIF=hir_can_consume_byte` before and after `tailrec`.
 
 ## What is left
 
-- The same shape as I, not fixed: `slp.rs`'s lane-read `fix` takes its
-  sites from `Uses` (which resolves aliases) and then replaces `v == old`
-  literally, so a site reading `old` through an alias keeps the scalar. If
-  the scalar lane survives, that is only slower; if slp removes it, the
-  verifier fails. No crate hit it.
+- Checked 2026-12-23, not a bug: `slp.rs`'s lane-read `fix` in
+  `acc_apply` takes its sites from `Uses` (which resolves aliases) and then
+  replaces `v == old` literally, the shape of I. But `run_acc` calls
+  `dfg.resolve_all_aliases()` before the first group and after each one
+  (block-call and exception-table arguments included), and `acc_apply`
+  makes its own aliases only after the lane reads are fixed, so no operand
+  `fix` sees is an alias.
 
 - uiua and makepad: no checkout available.
 - Done in pass 4d: rapier (pliron 1820 s, inside `--timeout 5400`) and
