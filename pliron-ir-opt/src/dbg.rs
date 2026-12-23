@@ -8,7 +8,10 @@
 //! `pliron-clif-lower`'s DWARF writer turns into line rows and inlined
 //! subroutine trees. Id 0 means "no location" in every table.
 
-use pliron::context::Context;
+use pliron::basic_block::BasicBlock;
+use pliron::context::{Context, Ptr};
+use pliron::linked_list::ContainsLinkedList;
+use pliron::location::Located;
 use pliron::operation::Operation;
 use pliron::r#type::Typed;
 use pliron::value::Value;
@@ -330,6 +333,113 @@ impl DbgInfo {
         let r = self.loc(loc);
         memo.insert(l, r);
         r
+    }
+}
+
+/// `PLIRON_DBGCOMPACT=1`, after the IR passes: keep only the locations
+/// something still names, in their old order, and drop the intern map.
+/// Inlining makes a location per (callee location, call site) through
+/// [`DbgInfo::inline_at`], and most of them belong to copies that later
+/// passes deleted, or to bodies that were inlined again (each level makes
+/// a new chain). The roots are the ops' and blocks' `Location::Dbg`, the
+/// decls and the variable pieces; a kept location keeps its `inlined_at`
+/// chain. Ids are renumbered in increasing order, so every comparison
+/// lowering and the DWARF writer make between ids (equality, and the
+/// order of `srcloc`s) comes out the same and the object does not change.
+/// Nothing interns a location after this; a later [`DbgInfo::loc`] would
+/// still be correct, only without sharing an older equal entry. Returns
+/// (before, after).
+pub fn compact(ctx: &Context, st: &mut State, module: Ptr<Operation>) -> (usize, usize) {
+    let Some(d) = st.dbg.as_mut() else {
+        return (0, 0);
+    };
+    let n = d.locs.len();
+    let mut live = vec![false; n];
+    live[0] = true;
+    let mut stack: Vec<u32> = Vec::new();
+    let mut mark = |l: u32, live: &mut [bool], stack: &mut Vec<u32>| {
+        if let Some(x) = live.get_mut(l as usize)
+            && !*x
+        {
+            *x = true;
+            stack.push(l);
+        }
+    };
+    // Every op and block under the module, nested regions included.
+    let mut ops: Vec<Ptr<Operation>> = vec![module];
+    let mut all_ops: Vec<Ptr<Operation>> = Vec::new();
+    let mut all_blocks: Vec<Ptr<BasicBlock>> = Vec::new();
+    while let Some(op) = ops.pop() {
+        all_ops.push(op);
+        for r in op.deref(ctx).regions(ctx) {
+            for b in r.deref(ctx).iter(ctx) {
+                all_blocks.push(b);
+                ops.extend(b.deref(ctx).iter(ctx));
+            }
+        }
+    }
+    for &op in &all_ops {
+        mark(op.deref(ctx).dbg_loc(), &mut live, &mut stack);
+    }
+    for &b in &all_blocks {
+        mark(block_dbg(ctx, b), &mut live, &mut stack);
+    }
+    for dc in &d.decls {
+        mark(dc.loc, &mut live, &mut stack);
+    }
+    let tab = d.pieces.get_mut().unwrap();
+    for pc in &tab.list {
+        mark(pc.loc, &mut live, &mut stack);
+    }
+    while let Some(l) = stack.pop() {
+        mark(d.locs[l as usize].inlined_at, &mut live, &mut stack);
+    }
+    // Old id -> new id; an id past the table (none expected) becomes 0,
+    // which lowering treats as "no location" as it treated a dangling one.
+    let mut map = vec![0u32; n];
+    let mut locs = Vec::with_capacity(live.iter().filter(|&&x| x).count());
+    for (i, &x) in live.iter().enumerate() {
+        if x {
+            map[i] = locs.len() as u32;
+            locs.push(d.locs[i]);
+        }
+    }
+    let re = |l: u32| map.get(l as usize).copied().unwrap_or(0);
+    for l in &mut locs {
+        l.inlined_at = re(l.inlined_at);
+    }
+    let after = locs.len();
+    d.locs = locs;
+    d.loc_ids = FxHashMap::default();
+    for &op in &all_ops {
+        let l = op.deref(ctx).dbg_loc();
+        if l != 0 && re(l) != l {
+            op.deref_mut(ctx).set_loc(pliron::location::Location::Dbg(re(l)));
+        }
+    }
+    for &b in &all_blocks {
+        let l = block_dbg(ctx, b);
+        if l != 0 && re(l) != l {
+            b.deref_mut(ctx).set_loc(pliron::location::Location::Dbg(re(l)));
+        }
+    }
+    for dc in &mut d.decls {
+        dc.loc = re(dc.loc);
+    }
+    // Piece ids stay (values carry them in `dbg_notes`); their keys change.
+    let tab = d.pieces.get_mut().unwrap();
+    tab.ids.clear();
+    for (i, pc) in tab.list.iter_mut().enumerate() {
+        pc.loc = re(pc.loc);
+        tab.ids.insert(*pc, i as u32);
+    }
+    (n, after)
+}
+
+fn block_dbg(ctx: &Context, b: Ptr<BasicBlock>) -> u32 {
+    match b.deref(ctx).loc() {
+        pliron::location::Location::Dbg(l) => l,
+        _ => 0,
     }
 }
 

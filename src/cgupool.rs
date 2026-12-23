@@ -2533,6 +2533,15 @@ pub(crate) fn finish_b(
     iropt: std::time::Duration,
 ) -> Finished {
     pliron_cfg::trace("*iropt*", iropt.as_secs_f64() * 1e3, name);
+    // `PLIRON_DBGCOMPACT=1` (`-g`): drop the source locations that no op,
+    // decl or piece names any more (most of what inlining made) before
+    // lowering holds the table for the rest of the CGU's life.
+    if st.dbg.is_some() && env_is("PLIRON_DBGCOMPACT", "1") {
+        let (a, b) = pliron_ir_opt::dbg::compact(ctx.get(), st, module);
+        if pliron_cfg::tracing_on() {
+            tracing::debug!(target: "pliron::dbg", "dbgcompact {name}: {a} -> {b} locations");
+        }
+    }
     if env_set("PLIRON_DUMP_OPT") && pliron_cfg::tracing_on() {
         tracing::info!(target: "pliron::dump", "==== {name} (optimized) ====\n{}", print_ir(ctx.get(), module))
     }
