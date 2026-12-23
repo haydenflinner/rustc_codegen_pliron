@@ -93,36 +93,43 @@ static ALLOC_CNT: [AtomicU64; ALLOC_SITES_MAX] =
 static ALLOC_BYTES: [AtomicU64; ALLOC_SITES_MAX] =
     [const { AtomicU64::new(0) }; ALLOC_SITES_MAX];
 static ALLOC_STATS_ON: AtomicBool = AtomicBool::new(false);
+/// Bytes in blocks over jemalloc's default thread-cache limit (32 KiB):
+/// rustc's jemalloc returns those to the arena on free, and under
+/// `PLIRON_JEARENA_DECAY=0` purges their pages at once, so the next
+/// one faults every page in again. The best proxy here for the
+/// backend's minor faults.
+static ALLOC_BIG: [AtomicU64; ALLOC_SITES_MAX] = [const { AtomicU64::new(0) }; ALLOC_SITES_MAX];
+const ALLOC_BIG_MIN: usize = 32 << 10;
+
+#[inline(always)]
+fn alloc_count(n: usize) {
+    if ALLOC_STATS_ON.load(Ordering::Relaxed) {
+        let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
+        ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES[s].fetch_add(n as u64, Ordering::Relaxed);
+        if n > ALLOC_BIG_MIN {
+            ALLOC_BIG[s].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+}
 
 #[global_allocator]
 static GLOBAL: CountAlloc = CountAlloc;
 
 unsafe impl std::alloc::GlobalAlloc for CountAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        if ALLOC_STATS_ON.load(Ordering::Relaxed) {
-            let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
-            ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES[s].fetch_add(l.size() as u64, Ordering::Relaxed);
-        }
+        alloc_count(l.size());
         unsafe { std::alloc::GlobalAlloc::alloc(&mimalloc::MiMalloc, l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         unsafe { std::alloc::GlobalAlloc::dealloc(&mimalloc::MiMalloc, p, l) }
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        if ALLOC_STATS_ON.load(Ordering::Relaxed) {
-            let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
-            ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES[s].fetch_add(l.size() as u64, Ordering::Relaxed);
-        }
+        alloc_count(l.size());
         unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&mimalloc::MiMalloc, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
-        if ALLOC_STATS_ON.load(Ordering::Relaxed) {
-            let s = pliron_cfg::alloc_site() as usize % ALLOC_SITES_MAX;
-            ALLOC_CNT[s].fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES[s].fetch_add(n as u64, Ordering::Relaxed);
-        }
+        alloc_count(n);
         unsafe { std::alloc::GlobalAlloc::realloc(&mimalloc::MiMalloc, p, l, n) }
     }
 }
@@ -132,23 +139,26 @@ fn alloc_stats_dump() {
         return;
     }
     let names = pliron_cfg::alloc_site_names();
-    let mut rows: Vec<(&'static str, u64, u64)> = Vec::with_capacity(names.len() + 1);
+    let mut rows: Vec<(&'static str, u64, u64, u64)> = Vec::with_capacity(names.len() + 1);
+    let row = |i: usize| {
+        (
+            ALLOC_CNT[i].load(Ordering::Relaxed),
+            ALLOC_BYTES[i].load(Ordering::Relaxed),
+            ALLOC_BIG[i].load(Ordering::Relaxed),
+        )
+    };
     for (i, &n) in names.iter().enumerate() {
-        rows.push((
-            n,
-            ALLOC_CNT[i + 1].load(Ordering::Relaxed),
-            ALLOC_BYTES[i + 1].load(Ordering::Relaxed),
-        ));
+        let (c, b, g) = row(i + 1);
+        rows.push((n, c, b, g));
     }
-    rows.push((
-        "(outside-steps)",
-        ALLOC_CNT[0].load(Ordering::Relaxed),
-        ALLOC_BYTES[0].load(Ordering::Relaxed),
-    ));
-    rows.sort_by_key(|r| std::cmp::Reverse(r.2));
-    eprintln!("allocstats: {:>12} {:>12}  site", "bytes", "blocks");
-    for (n, c, b) in &rows {
-        eprintln!("  {b:>12} {c:>12}  {n}");
+    let (c, b, g) = row(0);
+    rows.push(("(outside-steps)", c, b, g));
+    // `PLIRON_ALLOCSTATS_SORT=big`: rank by bytes in blocks over 32 KiB.
+    let by_big = pliron_cfg::env_is("PLIRON_ALLOCSTATS_SORT", "big");
+    rows.sort_by_key(|r| std::cmp::Reverse(if by_big { r.3 } else { r.2 }));
+    eprintln!("allocstats: {:>12} {:>12} {:>12}  site", "bytes", "blocks", ">32KiB");
+    for (n, c, b, g) in &rows {
+        eprintln!("  {b:>12} {c:>12} {g:>12}  {n}");
     }
 }
 
@@ -762,6 +772,7 @@ fn bench_corpus(isa: &dyn TargetIsa, dir: &Path, reps: usize) -> bool {
             }
         }
         alloc_stats_dump();
+
     }
     true
 }
