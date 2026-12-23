@@ -48,6 +48,8 @@ type Slot = (u32, u32);
 const NONE: Slot = (u32::MAX, 0);
 /// Not computed yet (the optimistic start value): meets as the identity.
 const TOP: Slot = (u32::MAX, 1);
+/// PLIRON: `transfer`'s column of a preg no edit names.
+const NO_COL: u16 = u16::MAX;
 
 fn overlaps(a: Slot, b: Slot) -> bool {
     a.0 < b.0 + b.1 && b.0 < a.0 + a.1
@@ -73,9 +75,15 @@ fn transfer<F: Function>(
     offsets: &[u32],
     block: Block,
     first_edit: usize,
+    pix: &[u16],
     state: &mut [Slot],
     mut on_edit: impl FnMut(usize, &[Slot]),
 ) -> usize {
+    // PLIRON: `state` holds only the pregs some edit names, densely in
+    // preg-index order (`pix[preg] = column`, `NO_COL` for the others):
+    // no other preg ever mirrors a slot, so a def or clobber of one
+    // changes nothing (`run_inner`).
+    let col = |r: PReg| pix[r.index()] as usize;
     let kill_slot = |state: &mut [Slot], s: Slot| {
         for m in state.iter_mut() {
             if *m != NONE && overlaps(*m, s) {
@@ -89,15 +97,15 @@ fn transfer<F: Function>(
         let Edit::Move { from, to } = edits[e].1;
         match (from.as_reg(), from.as_stack(), to.as_reg(), to.as_stack()) {
             (_, Some(s), Some(r), _) => {
-                state[r.index()] = (s.index() as u32, size_of(func, r.class()));
+                state[col(r)] = (s.index() as u32, size_of(func, r.class()));
             }
             (Some(r), _, _, Some(s)) => {
                 let slot = (s.index() as u32, size_of(func, r.class()));
                 kill_slot(state, slot);
-                state[r.index()] = slot;
+                state[col(r)] = slot;
             }
-            (Some(r1), _, Some(r2), _) => state[r2.index()] = state[r1.index()],
-            (_, _, Some(r), _) => state[r.index()] = NONE,
+            (Some(r1), _, Some(r2), _) => state[col(r2)] = state[col(r1)],
+            (_, _, Some(r), _) => state[col(r)] = NONE,
             (_, _, _, Some(s)) => {
                 // Slot to slot: the extent is unknown here, clear widely.
                 kill_slot(state, (s.index() as u32, 4));
@@ -118,13 +126,17 @@ fn transfer<F: Function>(
             }
             let a = allocs[base + i];
             if let Some(r) = a.as_reg() {
-                state[r.index()] = NONE;
+                if let Some(m) = state.get_mut(col(r)) {
+                    *m = NONE;
+                }
             } else if let Some(s) = a.as_stack() {
                 kill_slot(state, (s.index() as u32, size_of(func, op.class())));
             }
         }
         for r in func.inst_clobbers(inst) {
-            state[r.index()] = NONE;
+            if let Some(m) = state.get_mut(col(r)) {
+                *m = NONE;
+            }
         }
         while e < edits.len() && edits[e].0 <= ProgPoint::new(inst, InstPosition::After) {
             apply(state, e);
@@ -162,7 +174,6 @@ fn run_inner<F: Function>(
     stats_on: bool,
 ) {
     let nb = func.num_blocks();
-    let np = PReg::NUM_INDEX;
     let mut stats = Stats { reload: 0, fwd: 0, store: 0, dead: 0 };
 
     // First edit of each block (edits are sorted by program point, and
@@ -190,6 +201,24 @@ fn run_inner<F: Function>(
     }
 
     if bits & 7 != 0 {
+        // PLIRON: the dataflow's columns are the pregs the edits name, in
+        // preg-index order (see `transfer`), not all `PReg::NUM_INDEX`:
+        // `ins`/`outs` were 4 KiB a block each, fresh pages every function.
+        let mut pix = [NO_COL; PReg::NUM_INDEX];
+        for (_, Edit::Move { from, to }) in &out.edits {
+            for r in [from.as_reg(), to.as_reg()].into_iter().flatten() {
+                pix[r.index()] = 0;
+            }
+        }
+        let mut pregs: Vec<PReg> = Vec::new();
+        for (i, c) in pix.iter_mut().enumerate() {
+            if *c == 0 {
+                *c = pregs.len() as u16;
+                pregs.push(PReg::from_index(i));
+            }
+        }
+        let np = pregs.len();
+        let pix = &pix[..];
         // Forward dataflow. `ins[b]` is `TOP` until a predecessor reached it.
         let mut ins = vec![TOP; nb * np];
         let mut outs = vec![TOP; nb * np];
@@ -226,7 +255,7 @@ fn run_inner<F: Function>(
             for b in 0..nb {
                 meet_into(&mut ins, &outs, b, false);
                 state.copy_from_slice(&ins[b * np..(b + 1) * np]);
-                transfer(func, &out.edits, &out.allocs, &out.inst_alloc_offsets, Block::new(b), first[b], &mut state, |_, _| {});
+                transfer(func, &out.edits, &out.allocs, &out.inst_alloc_offsets, Block::new(b), first[b], pix, &mut state, |_, _| {});
                 let o = &mut outs[b * np..(b + 1) * np];
                 if o != &state[..] {
                     o.copy_from_slice(&state);
@@ -245,7 +274,7 @@ fn run_inner<F: Function>(
             for b in 0..nb {
                 meet_into(&mut ins, &outs, b, true);
                 state.copy_from_slice(&ins[b * np..(b + 1) * np]);
-                transfer(func, &out.edits, &out.allocs, &out.inst_alloc_offsets, Block::new(b), first[b], &mut state, |_, _| {});
+                transfer(func, &out.edits, &out.allocs, &out.inst_alloc_offsets, Block::new(b), first[b], pix, &mut state, |_, _| {});
                 outs[b * np..(b + 1) * np].copy_from_slice(&state);
             }
             // `ins` of a block with a later predecessor used `TOP -> NONE`
@@ -267,11 +296,11 @@ fn run_inner<F: Function>(
         for b in 0..nb {
             state.copy_from_slice(&ins[b * np..(b + 1) * np]);
             let edits = &out.edits;
-            transfer(func, edits, &out.allocs, &out.inst_alloc_offsets, Block::new(b), first[b], &mut state, |e, st| {
+            transfer(func, edits, &out.allocs, &out.inst_alloc_offsets, Block::new(b), first[b], pix, &mut state, |e, st| {
                 let Edit::Move { from, to } = edits[e].1;
                 if let (Some(s), Some(r)) = (from.as_stack(), to.as_reg()) {
                     let slot = (s.index() as u32, size_of(func, r.class()));
-                    if st[r.index()] == slot {
+                    if st[pix[r.index()] as usize] == slot {
                         if bits & 1 != 0 {
                             acts[e] = Act::Drop;
                             stats.reload += 1;
@@ -280,7 +309,7 @@ fn run_inner<F: Function>(
                         // Any register of the same class that mirrors the slot.
                         for (i, &m) in st.iter().enumerate() {
                             if m == slot {
-                                let r1 = PReg::from_index(i);
+                                let r1 = pregs[i];
                                 if r1.class() == r.class() {
                                     acts[e] = Act::From(r1);
                                     stats.fwd += 1;
@@ -290,7 +319,7 @@ fn run_inner<F: Function>(
                         }
                     }
                 } else if let (Some(r), Some(s)) = (from.as_reg(), to.as_stack()) {
-                    if bits & 4 != 0 && st[r.index()] == (s.index() as u32, size_of(func, r.class())) {
+                    if bits & 4 != 0 && st[pix[r.index()] as usize] == (s.index() as u32, size_of(func, r.class())) {
                         acts[e] = Act::Drop;
                         stats.store += 1;
                     }

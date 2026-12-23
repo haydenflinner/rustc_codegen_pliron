@@ -1155,3 +1155,12 @@ use. Linear in edits plus blocks. Size on four genus crates -3,036 B
 (regex-automata -1,932, num-bigint -800); held-out exact non-nop within
 -0.054%..+0.007%. Test `pliron-clif-opt/tests/aarch64_edgesink.rs`
 (under `PLIRON_RA_CHECK=1`); `docs/history/2026-12-22-siz-ra-moves.md`.
+
+`postopt` dataflow columns (2026-12-23, unconditional, output-identical;
+`ion/postopt.rs` `run_inner`, `transfer`): the mirror state holds only the
+pregs some edit names, in preg-index order, not all `PReg::NUM_INDEX`
+(256). Only an edit makes a preg mirror a slot, so a def or clobber of
+another preg changed nothing, and the forwarding search's first match is
+the same in the same order. `ins`/`outs` were 4 KiB per block each, every
+function: ripgrep's `rg` crate 2.0G fewer instructions (-0.9%) and fewer
+page faults (`docs/history/2026-12-23-table-reuse.md`).
