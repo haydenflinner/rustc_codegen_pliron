@@ -451,53 +451,70 @@ fn mem_addr_uses(
 /// hypothetically removed.
 fn base_live(
     func: &Function,
+    lx: &LiveIdx,
     body: &FxHashSet<Block>,
     insts: &[Inst],
     base: Value,
 ) -> (bool, bool) {
-    let instset: FxHashSet<Inst> = insts.iter().copied().collect();
     // Anything appearing as an operand (inst args or branch args). A result
     // outside this set is dead: its def can't keep `base` live past the
     // next dead-inst sweep, so it doesn't block eviction.
-    let used: FxHashSet<Value> = func
-        .layout
-        .blocks()
-        .flat_map(|b| func.layout.block_insts(b))
-        .flat_map(|i| func.dfg.inst_values(i))
-        .map(|v| func.dfg.resolve_aliases(v))
-        .collect();
     let base = func.dfg.resolve_aliases(base);
     let mut outside = false;
-    for b in func.layout.blocks() {
-        let in_body = body.contains(&b);
-        for i in func.layout.block_insts(b) {
-            if instset.contains(&i)
-                || !func
-                    .dfg
-                    .inst_values(i)
-                    .any(|v| func.dfg.resolve_aliases(v) == base)
-            {
-                continue;
-            }
-            let op = func.dfg.insts[i].opcode();
-            let dead = func.dfg.inst_results(i).iter().all(|&r| !used.contains(&r))
-                && !(op.can_load()
-                    || op.can_store()
-                    || op.can_trap()
-                    || op.is_call()
-                    || op.is_branch()
-                    || op.is_terminator()
-                    || op.other_side_effects());
-            if dead {
-                continue;
-            }
-            if in_body {
-                return (true, outside);
-            }
-            outside = true;
+    for &(i, b) in lx.users.get(&base).map_or(&[][..], |v| &v[..]) {
+        if insts.contains(&i) {
+            continue;
         }
+        let op = func.dfg.insts[i].opcode();
+        let dead = func.dfg.inst_results(i).iter().all(|&r| !lx.used.contains(&r))
+            && !(op.can_load()
+                || op.can_store()
+                || op.can_trap()
+                || op.is_call()
+                || op.is_branch()
+                || op.is_terminator()
+                || op.other_side_effects());
+        if dead {
+            continue;
+        }
+        if body.contains(&b) {
+            return (true, outside);
+        }
+        outside = true;
     }
     (false, outside)
+}
+
+/// What `base_live` reads of the whole function: every value used as an
+/// operand (args and branch args, aliases resolved) and, per value, the
+/// instructions using it with their blocks, in layout order. Built once
+/// per state of the function: `run_loop` drops it when a conversion
+/// mutates the function, and every check between two conversions reads
+/// the same snapshot. The answers are those of the two whole-function
+/// scans `base_live` made per call (an instruction reading `base` twice is
+/// listed twice, which changes no answer).
+struct LiveIdx {
+    used: FxHashSet<Value>,
+    users: FxHashMap<Value, Vec<(Inst, Block)>>,
+}
+
+impl LiveIdx {
+    fn get<'a>(func: &Function, slot: &'a mut Option<LiveIdx>) -> &'a LiveIdx {
+        slot.get_or_insert_with(|| {
+            let mut used = FxHashSet::default();
+            let mut users: FxHashMap<Value, Vec<(Inst, Block)>> = FxHashMap::default();
+            for b in func.layout.blocks() {
+                for i in func.layout.block_insts(b) {
+                    for v in func.dfg.inst_values(i) {
+                        let v = func.dfg.resolve_aliases(v);
+                        used.insert(v);
+                        users.entry(v).or_default().push((i, b));
+                    }
+                }
+            }
+            LiveIdx { used, users }
+        })
+    }
 }
 
 /// `PLIRON_INDUCT2_SHARED=1` (opt-in): on a target with scaled addressing,
@@ -532,6 +549,7 @@ fn shared_on(target: &crate::target::Target) -> bool {
 
 fn shared_index(
     func: &Function,
+    lx: &mut Option<LiveIdx>,
     body: &FxHashSet<Block>,
     targets: &FxHashMap<(Option<Value>, Mul, bool), Vec<Inst>>,
     order: &[(Option<Value>, Mul, bool)],
@@ -549,7 +567,7 @@ fn shared_index(
             // Not one an earlier key of this round already turned into a param.
             && insts.iter().all(|&i| func.layout.inst_block(i).is_some())
             && mem_addr_only(func, body, insts, false)
-            && !evicts_base(func, body, insts, b2)
+            && !evicts_base(func, LiveIdx::get(func, lx), body, insts, b2)
     })
 }
 
@@ -560,8 +578,14 @@ fn shared_index(
 /// liverange so it no longer spans the whole loop, which both frees a
 /// register inside and avoids the per-iteration copies regalloc emits when
 /// reconciling such a range's in-loop/out-of-loop assignments.
-fn evicts_base(func: &Function, body: &FxHashSet<Block>, insts: &[Inst], base: Value) -> bool {
-    let (in_loop, outside) = base_live(func, body, insts, base);
+fn evicts_base(
+    func: &Function,
+    lx: &LiveIdx,
+    body: &FxHashSet<Block>,
+    insts: &[Inst],
+    base: Value,
+) -> bool {
+    let (in_loop, outside) = base_live(func, lx, body, insts, base);
     !in_loop && outside
 }
 
@@ -569,8 +593,14 @@ fn evicts_base(func: &Function, body: &FxHashSet<Block>, insts: &[Inst], base: V
 /// stays live below the loop (`evicts_base`) or dies outright: either way
 /// its live range no longer reaches into the loop, freeing a register
 /// inside it.
-fn frees_base(func: &Function, body: &FxHashSet<Block>, insts: &[Inst], base: Value) -> bool {
-    !base_live(func, body, insts, base).0
+fn frees_base(
+    func: &Function,
+    lx: &LiveIdx,
+    body: &FxHashSet<Block>,
+    insts: &[Inst],
+    base: Value,
+) -> bool {
+    !base_live(func, lx, body, insts, base).0
 }
 
 /// How `pend`'s `bound` is known on entry edges: an `iconst` re-materialized
@@ -1558,6 +1588,7 @@ fn run_loop(
     // Pointer params created for live-out bases may fully shadow their
     // index: (iv param, np, base, e) for `elim_shadowed` below.
     let mut cands: Vec<(Value, Value, Option<Value>, i64)> = vec![];
+    let mut lx: Option<LiveIdx> = None;
     // Every `iv*K` in the loop, and every `invariant + iv*K`, is a candidate.
     for (idx, &iv) in params.iter().enumerate() {
         if n >= MAX_PARAMS {
@@ -1665,7 +1696,7 @@ fn run_loop(
                 // range inside the loop. A constant base is left for
                 // the load-offset fold on that path.
                 if iconst(func, b).is_none()
-                    && frees_base(func, &body, insts, b)
+                    && frees_base(func, LiveIdx::get(func, &mut lx), &body, insts, b)
                     && iv_only_affine(func, &body, h, iv, idx, insts)
                 {
                     return true;
@@ -1693,14 +1724,14 @@ fn run_loop(
             if amode_scale
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && mem_addr_only(func, &body, insts, false)
-                && !base.is_some_and(|b| evicts_base(func, &body, insts, b))
+                && !base.is_some_and(|b| evicts_base(func, LiveIdx::get(func, &mut lx), &body, insts, b))
             {
                 continue;
             }
             if shared
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && base.is_some()
-                && shared_index(func, &body, &targets, &target_order, *key)
+                && shared_index(func, &mut lx, &body, &targets, &target_order, *key)
                 && mem_addr_uses(func, &body, insts, true, true)
             {
                 continue;
@@ -1718,6 +1749,9 @@ fn run_loop(
                 continue;
             };
             // Compute the new param's argument on every edge into `h`.
+            // The conversion mutates the function: `base_live`'s snapshot
+            // goes.
+            lx = None;
             let np = func.dfg.append_block_param(h, ty);
             // The replaced adds' derived base (inbounds mark), carried
             // onto the param and the fresh edge values.
