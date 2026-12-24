@@ -40,3 +40,7 @@ Drop this copy once those opcodes are upstream or no longer vendored.
   (ties away from zero), the arm next to `Nearest` in `step.rs`.
 - `a64_frinta` on vectors (2026-12-23): the arm goes lane by lane
   (`unary`).
+- `a64_ld3`/`a64_ld4`/`a64_st3`/`a64_st4` (2026-12-23, `step.rs`, ahead of
+  `ExtractVector`): element `e` of the interleaved memory goes to (comes
+  from) field `e % N`, lane `e / N`; the store reads the vector type with
+  `type_of` (a raw `V128` argument reports `I8X16`).

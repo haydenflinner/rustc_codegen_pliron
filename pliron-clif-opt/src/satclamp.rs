@@ -105,6 +105,25 @@ fn bounded(func: &Function, cfg: &ControlFlowGraph, dt: &DominatorTree, mut b: B
     false
 }
 
+fn vec_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SATCLAMP_VEC", "1"));
+    *ON
+}
+
+/// A vector of zeros: `splat 0` or an all-zero `vconst`.
+fn vzero(func: &Function, v: Value) -> bool {
+    let v = func.dfg.resolve_aliases(v);
+    let Some(ValueDef::Result(i, 0)) = func.dfg.try_value_def(v) else { return false };
+    match func.dfg.insts[i] {
+        InstructionData::Unary { opcode: Opcode::Splat, arg } => iconst(func, arg) == Some(0),
+        InstructionData::UnaryConst { opcode: Opcode::Vconst, constant_handle } => {
+            func.dfg.constants.get(constant_handle).as_slice().iter().all(|&b| b == 0)
+        }
+        _ => false,
+    }
+}
+
 pub fn run(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree) -> usize {
     let mut rewrites = Vec::new();
     for b in func.layout.blocks() {
@@ -116,6 +135,16 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree) -> u
             };
             let ty = func.dfg.value_type(func.dfg.first_result(i));
             if ty.is_vector() {
+                // `PLIRON_SATCLAMP_VEC`: a vector `umax v, 0` is `v` (loopvec
+                // runs ahead of this step and keeps the scalar clamp's
+                // `umax`).
+                if op == Opcode::Umax && vec_on() {
+                    if vzero(func, q) {
+                        rewrites.push((i, func.dfg.resolve_aliases(p)));
+                    } else if vzero(func, p) {
+                        rewrites.push((i, func.dfg.resolve_aliases(q)));
+                    }
+                }
                 continue;
             }
             let (v, k) = match (iconst(func, p), iconst(func, q)) {

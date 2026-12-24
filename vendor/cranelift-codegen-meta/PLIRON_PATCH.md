@@ -58,3 +58,9 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
   in the aarch64 backend; produced only on aarch64.
 - `a64_frinta` on vectors (2026-12-23): the `A64F` type set takes 2 and 4
   lanes too (`f32x2`, `f32x4`, `f64x2`), for loopvec.
+- `a64_ld3`/`a64_ld4`/`a64_st3`/`a64_st4` (2026-12-23, `PLIRON_A64_LDN`;
+  after `a64_frinta`): aarch64 multiple-structure loads and stores on
+  128-bit vectors (`A64V`: 8- to 64-bit lanes). `a64_ldN.T flags p`
+  returns N vectors, field `f` lane `k` being element `k*N + f` at `p`;
+  `a64_stN a1, .., aN, p` writes the inverse. Produced only by
+  pliron-clif-opt's late `ldn` step on aarch64.

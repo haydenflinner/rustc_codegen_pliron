@@ -2955,6 +2955,11 @@ impl MachInstEmit for Inst {
                         );
                         (0b1, 0b11011, enc_size)
                     }
+                    // PLIRON: FCVTAU (vector): U=1, size<1>=0, opcode 11100.
+                    VecMisc2::Fcvtau => {
+                        debug_assert!(size == VectorSize::Size32x4 || size == VectorSize::Size64x2);
+                        (0b1, 0b11100, enc_size & 0b1)
+                    }
                     VecMisc2::Scvtf => {
                         debug_assert!(size == VectorSize::Size32x4 || size == VectorSize::Size64x2);
                         (0b0, 0b11101, enc_size & 0b1)
@@ -3939,6 +3944,45 @@ impl MachInstEmit for Inst {
                 let top11 = 0b000_011111_00 | (q << 9) | (size.enc_float_size() << 1) | l;
                 let bit15_10 = 0b100100 | (h << 1);
                 sink.put4(enc_vec_rrr(top11, rm, bit15_10, rn, rd));
+            }
+            // PLIRON: LD3/LD4/ST3/ST4 (multiple structures, no offset):
+            // `0 Q 0011000 L 000000 opcode size Rn Rt`, opcode 0100 for
+            // three registers and 0000 for four.
+            &Inst::VecLd3 { rd1, rd2, rd3, rn, size, flags, .. } => {
+                let (q, sz) = size.enc_size();
+                let t = machreg_to_vec(rd1.to_reg());
+                assert_eq!(machreg_to_vec(rd2.to_reg()), (t + 1) % 32);
+                assert_eq!(machreg_to_vec(rd3.to_reg()), (t + 2) % 32);
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+                sink.put4(0x0C40_0000 | q << 30 | 0b0100 << 12 | sz << 10 | machreg_to_gpr(rn) << 5 | t);
+            }
+            &Inst::VecLd4 { rd1, rd2, rd3, rd4, rn, size, flags, .. } => {
+                let (q, sz) = size.enc_size();
+                let t = machreg_to_vec(rd1.to_reg());
+                assert_eq!(machreg_to_vec(rd2.to_reg()), (t + 1) % 32);
+                assert_eq!(machreg_to_vec(rd3.to_reg()), (t + 2) % 32);
+                assert_eq!(machreg_to_vec(rd4.to_reg()), (t + 3) % 32);
+                if let Some(trap_code) = flags.trap_code() {
+                    sink.add_trap(trap_code);
+                }
+                sink.put4(0x0C40_0000 | q << 30 | sz << 10 | machreg_to_gpr(rn) << 5 | t);
+            }
+            &Inst::VecSt3 { rt1, rt2, rt3, rn, size, .. } => {
+                let (q, sz) = size.enc_size();
+                let t = machreg_to_vec(rt1);
+                assert_eq!(machreg_to_vec(rt2), (t + 1) % 32);
+                assert_eq!(machreg_to_vec(rt3), (t + 2) % 32);
+                sink.put4(0x0C00_0000 | q << 30 | 0b0100 << 12 | sz << 10 | machreg_to_gpr(rn) << 5 | t);
+            }
+            &Inst::VecSt4 { rt1, rt2, rt3, rt4, rn, size, .. } => {
+                let (q, sz) = size.enc_size();
+                let t = machreg_to_vec(rt1);
+                assert_eq!(machreg_to_vec(rt2), (t + 1) % 32);
+                assert_eq!(machreg_to_vec(rt3), (t + 2) % 32);
+                assert_eq!(machreg_to_vec(rt4), (t + 3) % 32);
+                sink.put4(0x0C00_0000 | q << 30 | sz << 10 | machreg_to_gpr(rn) << 5 | t);
             }
             &Inst::VecLoadReplicate {
                 rd,

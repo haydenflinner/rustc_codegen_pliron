@@ -951,6 +951,43 @@
         (rn2 Reg)
         (rm Reg))
 
+       ;; PLIRON: `ld3`/`ld4` (multiple structures, one 128-bit register a
+       ;; field). The results are fixed to `v{base}..` (the instruction needs
+       ;; consecutive registers).
+       (VecLd3
+        (rd1 WritableReg)
+        (rd2 WritableReg)
+        (rd3 WritableReg)
+        (rn Reg)
+        (size VectorSize)
+        (flags MemFlagsData)
+        (base u8))
+       (VecLd4
+        (rd1 WritableReg)
+        (rd2 WritableReg)
+        (rd3 WritableReg)
+        (rd4 WritableReg)
+        (rn Reg)
+        (size VectorSize)
+        (flags MemFlagsData)
+        (base u8))
+       ;; PLIRON: `st3`/`st4`, sources fixed to `v{base}..`.
+       (VecSt3
+        (rt1 Reg)
+        (rt2 Reg)
+        (rt3 Reg)
+        (rn Reg)
+        (size VectorSize)
+        (base u8))
+       (VecSt4
+        (rt1 Reg)
+        (rt2 Reg)
+        (rt3 Reg)
+        (rt4 Reg)
+        (rn Reg)
+        (size VectorSize)
+        (base u8))
+
        ;; Load an element and replicate to all lanes of a vector.
        (VecLoadReplicate
         (rd WritableReg)
@@ -2138,6 +2175,9 @@
     (Fcvtzs)
     ;; Floating-point convert to unsigned integer, rounding toward zero
     (Fcvtzu)
+    ;; PLIRON: floating-point convert to unsigned integer, rounding to
+    ;; nearest with ties away from zero
+    (Fcvtau)
     ;; Signed integer convert to floating-point
     (Scvtf)
     ;; Unsigned integer convert to floating-point
@@ -6873,6 +6913,10 @@
 (attr MInst.VecTbl2 (tag vector))
 (attr MInst.VecTbl2Ext (tag vector))
 (attr MInst.VecLoadReplicate (tag vector))
+(attr MInst.VecLd3 (tag vector))
+(attr MInst.VecLd4 (tag vector))
+(attr MInst.VecSt3 (tag vector))
+(attr MInst.VecSt4 (tag vector))
 (attr MInst.VecCSel (tag vector))
 (attr MInst.LoadAcquire (tag atomics))
 (attr MInst.LoadAcquire128 (tag atomics))

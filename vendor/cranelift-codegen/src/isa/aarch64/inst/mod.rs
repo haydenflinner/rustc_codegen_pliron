@@ -846,6 +846,36 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             collector.reg_def(rd);
             collector.reg_use(rn);
         }
+        Inst::VecLd3 { rd1, rd2, rd3, rn, base, .. } => {
+            let b = *base;
+            collector.reg_use(rn);
+            collector.reg_fixed_def(rd1, vreg(b));
+            collector.reg_fixed_def(rd2, vreg(b + 1));
+            collector.reg_fixed_def(rd3, vreg(b + 2));
+        }
+        Inst::VecLd4 { rd1, rd2, rd3, rd4, rn, base, .. } => {
+            let b = *base;
+            collector.reg_use(rn);
+            collector.reg_fixed_def(rd1, vreg(b));
+            collector.reg_fixed_def(rd2, vreg(b + 1));
+            collector.reg_fixed_def(rd3, vreg(b + 2));
+            collector.reg_fixed_def(rd4, vreg(b + 3));
+        }
+        Inst::VecSt3 { rt1, rt2, rt3, rn, base, .. } => {
+            let b = *base;
+            collector.reg_use(rn);
+            collector.reg_fixed_use(rt1, vreg(b));
+            collector.reg_fixed_use(rt2, vreg(b + 1));
+            collector.reg_fixed_use(rt3, vreg(b + 2));
+        }
+        Inst::VecSt4 { rt1, rt2, rt3, rt4, rn, base, .. } => {
+            let b = *base;
+            collector.reg_use(rn);
+            collector.reg_fixed_use(rt1, vreg(b));
+            collector.reg_fixed_use(rt2, vreg(b + 1));
+            collector.reg_fixed_use(rt3, vreg(b + 2));
+            collector.reg_fixed_use(rt4, vreg(b + 3));
+        }
         Inst::VecCSel { rd, rn, rm, .. } => {
             collector.reg_def(rd);
             collector.reg_use(rn);
@@ -3363,6 +3393,7 @@ impl Inst {
                     VecMisc2::Rev64 => ("rev64", size, ""),
                     VecMisc2::Fcvtzs => ("fcvtzs", size, ""),
                     VecMisc2::Fcvtzu => ("fcvtzu", size, ""),
+                    VecMisc2::Fcvtau => ("fcvtau", size, ""),
                     VecMisc2::Scvtf => ("scvtf", size, ""),
                     VecMisc2::Ucvtf => ("ucvtf", size, ""),
                     VecMisc2::Frintn => ("frintn", size, ""),
@@ -3494,6 +3525,30 @@ impl Inst {
                 let rd = pretty_print_vreg_vector(rd.to_reg(), VectorSize::Size8x16);
                 let ri = pretty_print_vreg_vector(ri, VectorSize::Size8x16);
                 format!("tbx {rd}, {ri}, {{ {rn}, {rn2} }}, {rm}")
+            }
+            &Inst::VecLd3 { rd1, rd2, rd3, rn, size, .. } => {
+                let r: Vec<String> = [rd1, rd2, rd3]
+                    .iter()
+                    .map(|r| pretty_print_vreg_vector(r.to_reg(), size))
+                    .collect();
+                format!("ld3 {{ {} }}, [{}]", r.join(", "), pretty_print_reg(rn))
+            }
+            &Inst::VecLd4 { rd1, rd2, rd3, rd4, rn, size, .. } => {
+                let r: Vec<String> = [rd1, rd2, rd3, rd4]
+                    .iter()
+                    .map(|r| pretty_print_vreg_vector(r.to_reg(), size))
+                    .collect();
+                format!("ld4 {{ {} }}, [{}]", r.join(", "), pretty_print_reg(rn))
+            }
+            &Inst::VecSt3 { rt1, rt2, rt3, rn, size, .. } => {
+                let r: Vec<String> =
+                    [rt1, rt2, rt3].iter().map(|&r| pretty_print_vreg_vector(r, size)).collect();
+                format!("st3 {{ {} }}, [{}]", r.join(", "), pretty_print_reg(rn))
+            }
+            &Inst::VecSt4 { rt1, rt2, rt3, rt4, rn, size, .. } => {
+                let r: Vec<String> =
+                    [rt1, rt2, rt3, rt4].iter().map(|&r| pretty_print_vreg_vector(r, size)).collect();
+                format!("st4 {{ {} }}, [{}]", r.join(", "), pretty_print_reg(rn))
             }
             &Inst::VecLoadReplicate { rd, rn, size, .. } => {
                 let rd = pretty_print_vreg_vector(rd.to_reg(), size);

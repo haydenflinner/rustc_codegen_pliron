@@ -5625,3 +5625,33 @@ overflow-free average `(a + b) / 2` that png's Avg filter writes as
 `((a as u16 + b as u16) >> 1) as u8` and loopvec narrows to that form.
 `a64_uhadd_on` reads `PLIRON_A64_UHADD != "0"` (lowering, not a step: not
 in `stepcache::VENDOR_KNOBS`). Stanza `pngchunk` checks the instruction.
+
+## aarch64 `ld3`/`ld4`/`st3`/`st4` (2026-12-23, `PLIRON_A64_LDN`)
+
+`inst.isle`: `VecLd3`/`VecLd4` (`rd1..rd4`, `rn`, `size`, `flags`, `base`)
+and `VecSt3`/`VecSt4` (`rt1..rt4`, `rn`, `size`, `base`). `emit.rs`: the
+multiple-structure encodings (`0x0C40_0000` load / `0x0C00_0000` store,
+opcode `0b0100` for three registers and `0b0000` for four, `Q` = 1),
+with a trap site for the load's flags. The registers must be consecutive,
+which regalloc2 cannot ask for, so `get_operands` pins them:
+`reg_fixed_def`/`reg_fixed_use` on `v{base}..v{base+n-1}`, `base` one of
+16, 20, 24, 28 (caller-saved, no ABI argument). `lower/isle.rs`
+`a64_ldn_base` ranks the structure op among those earlier in its block
+(`16 + 4 * (k % 4)`), so neighbouring ops do not share a base and fight
+over it; a store whose sources are consecutive results of one load, in
+order (an RGBA -> RGB copy: `ld4` then `st3` of its first three), takes
+that load's base and needs no move. Lowered by `a64_ld_n`/`a64_st_n`
+(rules at the end of `lower.isle`) from the CLIF ops `a64_ld3` ..
+`a64_st4`, which only pliron-clif-opt's late `ldn` step emits. The
+alias analysis sees an op without the usual load/store format as a
+fence, which is conservative.
+
+## aarch64 vector `fcvtau` (2026-12-23, `PLIRON_A64_FCVTAU`)
+
+`VecMisc2::Fcvtau` (`fcvtau`, round to nearest with ties away from zero,
+then convert unsigned with saturation). `lower.isle`: a vector
+`fcvt_to_uint_sat` of a vector `a64_frinta` (32- or 64-bit lanes,
+priority 2) is one `fcvtau` (`(x.round()) as u8` per lane in image's
+luma conversion; NaN gives 0 either way). `a64_fcvtau_on` reads
+`PLIRON_A64_FCVTAU == "1"` (lowering, not a step: not in
+`stepcache::VENDOR_KNOBS`). Stanza `ldn` checks the instruction.

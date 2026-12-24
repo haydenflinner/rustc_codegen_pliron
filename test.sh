@@ -560,6 +560,35 @@ t_pngchunk() {
   if echo "$body" | sed '/uhadd/q' | grep -q ccmp; then echo "pngchunk: avg's chunk loop keeps a runtime overlap test" >&2; return 1; fi
 }
 
+t_ldn() {
+  # Interleaved pixel loops (image's `cicp` conversions): PLIRON_A64_LDN
+  # makes loopvec's shuffled interleave groups `ld3`/`ld4`/`st3`/`st4`
+  # (an RGBA -> RGB copy is `ld4` then `st3`), PLIRON_A64_NSTMERGE merges
+  # the per-group `u32 -> u8` lane stores into one 16-byte `uzp1` store,
+  # PLIRON_A64_FCVTAU is `round() as u8`, PLIRON_SATCLAMP_VEC drops the
+  # clamp's vector `umax v, 0`. NaN, negatives, past-255 values, `.5` ties,
+  # every length to 70, unaligned slices: output equals stock's with the
+  # knobs off and on, under the verifier; on aarch64 the structure accesses
+  # are in the code.
+  rustc --edition 2021 -O tests/ldn/main.rs -o $out/ldn-stock$exe || return 1
+  local e o
+  local on="PLIRON_A64_LDN=1 PLIRON_A64_NSTMERGE=1 PLIRON_A64_FCVTAU=1 PLIRON_SATCLAMP_VEC=1"
+  for e in "X=0" "$on"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/ldn/main.rs -o $out/ldn$exe || return 1
+      diff <($out/ldn-stock$exe) <($out/ldn$exe) || { echo "ldn: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  env $on rustc $BE --edition 2021 -O --emit=obj tests/ldn/main.rs -o $out/ldn.o || return 1
+  local dis f
+  # Prefixed with the function label; no `grep -q` (pipefail + SIGPIPE).
+  dis=$(objdump -d --no-show-raw-insn $out/ldn.o | awk '/^[0-9a-f]+ </{fn=$2} {print fn, $0}')
+  for f in "4luma>:.*ld3" "10drop_alpha>:.*ld4" "10drop_alpha>:.*st3" "9add_alpha>:.*st4" "4luma>:.*fcvtau" "4luma>:.*uzp1"; do
+    [ -n "$(grep -E "$f" <<<"$dis" || true)" ] || { echo "ldn: no match for $f" >&2; return 1; }
+  done
+}
+
 t_slpbytes() {
   # PLIRON_SLP_BYTES: image's `vertical_sample` accumulates the four
   # channels of an RGBA8 pixel read as one word (`channels4`'s `[255; 4]`
@@ -3307,6 +3336,7 @@ want pngfilt && t_pngfilt
 want slpacc && t_slpacc
 want slpbytes && t_slpbytes
 want pngchunk && t_pngchunk
+want ldn && t_ldn
 want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr

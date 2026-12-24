@@ -969,6 +969,23 @@ time, memory, code size, stack frames) in ~20 min and writes
   constants-only rule and with a `vrp` ahead of `mintrip`, json +1.8%.
   Tests `pliron-clif-opt/tests/selknown_param.rs`, stanza `pngchunk`;
   `docs/history/2026-12-23-png-chunk-vec.md`.
+- `PLIRON_A64_LDN`, `PLIRON_A64_NSTMERGE`, `PLIRON_SATCLAMP_VEC`,
+  `PLIRON_A64_FCVTAU` (opt-in, 2026-12-23; image's RGB(A) f32 -> u8
+  conversions). `LDN` (step `ldn` after `vstpair`,
+  `pliron-clif-opt/src/ldn.rs`): three or four 16-byte loads whose users
+  are all shuffles reading one field each (loopvec's interleave groups)
+  are one `a64_ld3`/`a64_ld4`, and three or four stores of fields one
+  `a64_st3`/`a64_st4` (vendored CLIF ops with interpreter semantics; the
+  aarch64 lowering pins the consecutive registers at `v16`/`v20`/`v24`/
+  `v28`, a store fed by one load's results reuses its base: RGBA -> RGB
+  is `ld4` + `st3` with no moves). `NSTMERGE` (step `nstmerge`): the
+  per-group narrow word stores are one 16-byte store of a `uzp1` tree.
+  `SATCLAMP_VEC`: `satclamp` drops a vector `umax v, 0`. `FCVTAU`
+  (vendored lowering): vector `fcvt_to_uint_sat(a64_frinta x)` is one
+  `fcvtau`. Together image exact 1.0941x -> 1.0726x
+  (`cast_pixels_by_layout` 11.42M -> 6.59M, LLVM 6.57M). Tests
+  `pliron-clif-opt/tests/ldn.rs`, `satclamp_vec.rs`, stanza `ldn`;
+  `docs/history/2026-12-23-image-ldn.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

@@ -1468,6 +1468,53 @@ where
             }
             ControlFlow::Continue
         }
+        // PLIRON: aarch64 `ld3`/`ld4`: lane `k` of result `f` is element
+        // `k * N + f` of the `N * 16` bytes at `p`.
+        Opcode::A64Ld3 | Opcode::A64Ld4 => {
+            let n = if inst.opcode() == Opcode::A64Ld3 { 3 } else { 4 };
+            let lane_ty = ctrl_ty.lane_type();
+            let lanes = ctrl_ty.lane_count() as usize;
+            let eb = u64::from(lane_ty.bytes());
+            let mem_flags = resolve_memflags();
+            let base = arg(0).into_int_unsigned()? as u64;
+            let mut outs: Vec<SimdVec<DataValue>> = vec![SmallVec::new(); n];
+            for e in 0..n * lanes {
+                let ea = base.wrapping_add(e as u64 * eb);
+                match Address::try_from(ea)
+                    .and_then(|addr| state.checked_load(addr, lane_ty, mem_flags))
+                {
+                    Ok(v) => outs[e % n].push(v),
+                    Err(e) => return Ok(ControlFlow::Trap(memerror_to_trap(e))),
+                }
+            }
+            let vals = outs
+                .iter()
+                .map(|o| vectorizelanes(o, ctrl_ty))
+                .collect::<ValueResult<Vec<DataValue>>>()?;
+            assign_multiple(&vals)
+        }
+        // PLIRON: aarch64 `st3`/`st4 x, y, z, [w,] p`: element `k * N + f` of
+        // the `N * 16` bytes at `p` is lane `k` of the `f`th vector.
+        Opcode::A64St3 | Opcode::A64St4 => {
+            let n = if inst.opcode() == Opcode::A64St3 { 3 } else { 4 };
+            let vty = inst_context.type_of(inst_context.args()[0]).unwrap();
+            let base = arg(n).into_int_unsigned()? as u64;
+            let eb = u64::from(vty.lane_type().bytes());
+            let fields: Vec<SimdVec<DataValue>> = (0..n)
+                .map(|f| extractlanes(&arg(f), vty))
+                .collect::<ValueResult<Vec<_>>>()?;
+            let lanes = vty.lane_count() as usize;
+            for e in 0..n * lanes {
+                let ea = base.wrapping_add(e as u64 * eb);
+                let x = fields[e % n][e / n].clone();
+                if let Err(err) = Address::try_from(ea)
+                    .and_then(|addr| state.checked_store(addr, x, cranelift_codegen::ir::MemFlagsData::new()))
+                {
+                    return Ok(ControlFlow::Trap(memerror_to_trap(err)));
+                }
+            }
+            ControlFlow::Continue
+        }
         Opcode::ExtractVector => {
             unimplemented!("ExtractVector not supported");
         }

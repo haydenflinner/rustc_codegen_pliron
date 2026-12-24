@@ -71,6 +71,7 @@ pub mod constsink;
 pub mod copyleaf;
 pub mod copypair;
 pub mod vstpair;
+pub mod ldn;
 pub mod diffcheck;
 pub mod divconst;
 pub mod dse;

@@ -4252,4 +4252,44 @@ pub(crate) fn define(
         .operands_in(&[Operand::new("x", A64F)])
         .operands_out(&[Operand::new("a", A64F)]),
     );
+    // PLIRON: aarch64 structure loads/stores (`ld3`/`ld4`/`st3`/`st4`, one
+    // 128-bit register per field), produced only there, by the late `ldn`
+    // step: interleaved RGB/RGBA lanes.
+    let A64V = &TypeVar::new(
+        "A64V",
+        "A 128-bit SIMD vector",
+        TypeSetBuilder::new()
+            .ints(8..64)
+            .floats(32..64)
+            .simd_lanes(2..16)
+            .includes_scalars(false)
+            .build(),
+    );
+    for (name, n) in [("a64_ld3", 3usize), ("a64_ld4", 4)] {
+        let outs: Vec<Operand> = ["a", "b", "c", "d"][..n]
+            .iter()
+            .map(|r| Operand::new(r, A64V))
+            .collect();
+        ig.push(
+            Inst::new(
+                name,
+                "LD3/LD4 (multiple structures): `N` vectors from `N * 16` bytes at `p`; lane `k` of result `f` is element `k * N + f`.",
+                &formats.load_no_offset,
+            )
+            .operands_in(&[Operand::new("MemFlags", &imm.memflags), Operand::new("p", iAddr)])
+            .operands_out(&outs)
+            .can_load(),
+        );
+    }
+    for name in ["a64_st3", "a64_st4"] {
+        ig.push(
+            Inst::new(
+                name,
+                "ST3/ST4 (multiple structures): `args` are `N` vectors of one type then the address `p`; element `k * N + f` of the `N * 16` bytes at `p` is lane `k` of vector `f`.",
+                &formats.multiary,
+            )
+            .operands_in(&[Operand::new("args", &entities.varargs)])
+            .can_store(),
+        );
+    }
 }

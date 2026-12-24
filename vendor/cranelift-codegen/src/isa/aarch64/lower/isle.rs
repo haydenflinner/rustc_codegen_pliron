@@ -2783,6 +2783,65 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_LDZEXT").as_deref() != Ok("0"))
     }
 
+    /// PLIRON (`PLIRON_A64_FCVTAU=1`, opt-in): `fcvt_to_uint_sat (a64_frinta x)`
+    /// on vector lanes is `fcvtau`.
+    fn a64_fcvtau_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_FCVTAU").as_deref() == Ok("1"))
+    }
+
+    /// PLIRON: `a64_ld3`/`a64_ld4`: one `ld3`/`ld4` into consecutive
+    /// registers, which rotate with the instruction's number so neighbouring
+    /// structure loads do not all claim the same four.
+    fn a64_ld_n(&mut self, inst: Inst, n: u8, ty: Type, flags: MemFlags, p: Value) -> InstOutput {
+        let flags = self.lower_ctx.dfg().mem_flags[flags];
+        let rn = self.put_in_reg(p);
+        let size = a64_ldn_size(ty);
+        let rd: Vec<Writable<Reg>> =
+            (0..n).map(|_| self.lower_ctx.alloc_tmp(ty).only_reg().unwrap()).collect();
+        let base = a64_ldn_base(self.lower_ctx.f, inst);
+        let inst = if n == 3 {
+            MInst::VecLd3 { rd1: rd[0], rd2: rd[1], rd3: rd[2], rn, size, flags, base }
+        } else {
+            MInst::VecLd4 { rd1: rd[0], rd2: rd[1], rd3: rd[2], rd4: rd[3], rn, size, flags, base }
+        };
+        self.lower_ctx.emit(inst);
+        rd.iter().map(|r| ValueRegs::one(r.to_reg())).collect()
+    }
+
+    /// PLIRON: `a64_st3`/`a64_st4 x, y, z, [w,] p`. Sources that are
+    /// consecutive results of one structure load take that load's registers
+    /// (no moves between them).
+    fn a64_st_n(&mut self, inst: Inst, n: u8, args: ValueSlice) -> InstOutput {
+        let (list, off) = args;
+        let vals: Vec<Value> = list.as_slice(&self.lower_ctx.dfg().value_lists)[off..].to_vec();
+        let ty = self.lower_ctx.dfg().value_type(vals[0]);
+        let rt: Vec<Reg> = vals[..usize::from(n)].iter().map(|&v| self.put_in_reg(v)).collect();
+        let rn = self.put_in_reg(vals[usize::from(n)]);
+        let size = a64_ldn_size(ty);
+        let dfg = self.lower_ctx.dfg();
+        let from_ld = match dfg.value_def(vals[0]) {
+            ValueDef::Result(ld, f)
+                if matches!(dfg.insts[ld].opcode(), Opcode::A64Ld3 | Opcode::A64Ld4)
+                    && vals[..usize::from(n)]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &v)| dfg.inst_results(ld).get(f + i) == Some(&v)) =>
+            {
+                Some(a64_ldn_base(self.lower_ctx.f, ld) + f as u8)
+            }
+            _ => None,
+        };
+        let base = from_ld.unwrap_or_else(|| a64_ldn_base(self.lower_ctx.f, inst));
+        let inst = if n == 3 {
+            MInst::VecSt3 { rt1: rt[0], rt2: rt[1], rt3: rt[2], rn, size, base }
+        } else {
+            MInst::VecSt4 { rt1: rt[0], rt2: rt[1], rt3: rt[2], rt4: rt[3], rn, size, base }
+        };
+        self.lower_ctx.emit(inst);
+        smallvec::smallvec![]
+    }
+
     /// PLIRON (`PLIRON_A64_UHADD`, default on, `=0` off): `(a & b) + ((a ^ b) >> 1)`
     /// on vector lanes of at most 32 bits is `uhadd`.
     fn a64_uhadd_on(&mut self) -> bool {
@@ -3356,4 +3415,33 @@ mod immsynth_tests {
             );
         }
     }
+}
+
+/// PLIRON: the arrangement of a 128-bit structure access.
+fn a64_ldn_size(ty: Type) -> VectorSize {
+    match ty.lane_bits() {
+        8 => VectorSize::Size8x16,
+        16 => VectorSize::Size16x8,
+        32 => VectorSize::Size32x4,
+        _ => VectorSize::Size64x2,
+    }
+}
+
+/// PLIRON: first of the consecutive vector registers of a structure access,
+/// `v16`, `v20`, `v24` or `v28` (caller-saved, no ABI role): by the number of
+/// structure accesses ahead of it in its block, so up to four of them in a
+/// row (an unrolled loop body loads them all first) each have their own.
+fn a64_ldn_base(f: &Function, inst: Inst) -> u8 {
+    let mut k = 0u32;
+    let mut cur = f.layout.prev_inst(inst);
+    while let Some(i) = cur {
+        if matches!(
+            f.dfg.insts[i].opcode(),
+            Opcode::A64Ld3 | Opcode::A64Ld4 | Opcode::A64St3 | Opcode::A64St4
+        ) {
+            k += 1;
+        }
+        cur = f.layout.prev_inst(i);
+    }
+    16 + 4 * (k % 4) as u8
 }

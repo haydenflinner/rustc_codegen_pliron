@@ -5775,6 +5775,24 @@ fn s_vstpair(p: &mut Pipe, _an: &mut Analysis) -> usize {
     k
 }
 
+fn s_nstmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if !p.simd || !p.target.is_aarch64() {
+        return 0;
+    }
+    crate::ldn::run_narrow(&mut p.clctx.func)
+}
+
+fn s_ldn(p: &mut Pipe, _an: &mut Analysis) -> usize {
+    if !p.simd || !p.target.is_aarch64() {
+        return 0;
+    }
+    let k = crate::ldn::run(&mut p.clctx.func);
+    if k > 0 && p.dump {
+        p.dump("ldn");
+    }
+    k
+}
+
 fn s_ldmerge(p: &mut Pipe, _an: &mut Analysis) -> usize {
     let k = ldmerge::run(&mut p.clctx.func);
     p.stats.merged += k;
@@ -7734,6 +7752,15 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // nothing later rewrites memory shapes. Opt-in: `PLIRON_VSTPAIR=1`.
         step("vstpair", "vstpair", Gate::OptIn("PLIRON_VSTPAIR"), s_vstpair)
             .needs(shape::LOAD | shape::STORE),
+        // Interleaved vector accesses (loopvec's interleave groups, SLP)
+        // as aarch64 structure loads/stores: `S` contiguous vectors pulled
+        // apart or put together by byte shuffles become one `ld3`/`ld4`/
+        // `st3`/`st4`. Last of the memory steps: nothing after reasons
+        // about these ops. Opt-in: `PLIRON_A64_LDN=1`.
+        step("ldn", "ldn", Gate::OptIn("PLIRON_A64_LDN"), s_ldn).needs_any(shape::LOAD | shape::STORE),
+        // Lane-narrowing stores of each unrolled group (`u32 -> u8`) as one
+        // 16-byte store of a `uzp1` tree. Opt-in: `PLIRON_A64_NSTMERGE=1`.
+        step("nstmerge", "ldn", Gate::OptIn("PLIRON_A64_NSTMERGE"), s_nstmerge).needs(shape::STORE),
 
         // armmerge's `change_to_alias` and the late edge/thread steps
         // leave uniform-input params (every in-edge arg resolving to one

@@ -1327,6 +1327,17 @@
 (rule 1 (lower (fcvt_to_uint_sat $I64 x @ (value_type $F64)))
       (fpu_to_int_cvt_sat (FpuToIntOp.F64ToU64) x false $I64))
 
+;; PLIRON (`PLIRON_A64_FCVTAU`, opt-in): `round(x) as uN` on lanes of the
+;; float's width is one `fcvtau` (the conversion saturates either way).
+(decl pure a64_fcvtau_on () bool)
+(extern constructor a64_fcvtau_on a64_fcvtau_on)
+(rule 2 (lower (fcvt_to_uint_sat ty @ (ty_vec128 (multi_lane 32 _)) (a64_frinta _ x @ (value_type (multi_lane 32 _)))))
+      (if-let true (a64_fcvtau_on))
+      (vec_misc (VecMisc2.Fcvtau) x (vector_size ty)))
+(rule 2 (lower (fcvt_to_uint_sat ty @ (ty_vec128 (multi_lane 64 _)) (a64_frinta _ x @ (value_type (multi_lane 64 _)))))
+      (if-let true (a64_fcvtau_on))
+      (vec_misc (VecMisc2.Fcvtau) x (vector_size ty)))
+
 ;;;; Rules for `fcvt_to_sint_sat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule -1 (lower (fcvt_to_sint_sat ty @ (multi_lane 32 _) x @ (value_type (multi_lane 32 _))))
@@ -5034,3 +5045,14 @@
 (rule -1 (lower (has_type ty @ (multi_lane _ _) (a64_frinta _ x)))
       (vec_misc (VecMisc2.Frinta) x (vector_size ty)))
 (rule (lower (has_type $F64 (a64_frinta _ x))) (fpu_round (FpuRoundMode.TiesAway64) x))
+
+;;;; PLIRON: structure loads and stores (`a64_ld3`.., the `ldn` step) ;;;;;;;;;;
+
+(decl a64_ld_n (Inst u8 Type MemFlags Value) InstOutput)
+(extern constructor a64_ld_n a64_ld_n)
+(decl a64_st_n (Inst u8 ValueSlice) InstOutput)
+(extern constructor a64_st_n a64_st_n)
+(rule (lower inst @ (a64_ld3 ty flags p)) (a64_ld_n inst 3 ty flags p))
+(rule (lower inst @ (a64_ld4 ty flags p)) (a64_ld_n inst 4 ty flags p))
+(rule (lower inst @ (a64_st3 args)) (a64_st_n inst 3 args))
+(rule (lower inst @ (a64_st4 args)) (a64_st_n inst 4 args))
