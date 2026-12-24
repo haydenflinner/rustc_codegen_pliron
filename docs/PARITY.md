@@ -987,7 +987,7 @@ callgrind, aarch64-linux-musl):
 | rayon (1 worker) | 1.104x | 1.050x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
 | ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
-| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`) |
+| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`, 1.218x after `SLP_BYTES`) |
 | arrow (polars slot) | 1.348x | 0.976x | 1.311x |
 | csv | 1.092x | 0.984x | 1.097x |
 | sha2 | 1.512x | 1.022x | 1.250x |
@@ -1006,6 +1006,13 @@ loop vectorizes: image exact **1.3944x -> 1.3741x**
 (`cast_pixels_by_layout` 17.25M -> 11.63M, LLVM 7.58M). Held-out exact:
 json -0.51%, regex -0.46%, pulldown -0.24%, blind-sig -0.05%, html
 +0.04% (accepted), the rest within 0.015%.
+
+2026-12-23, late (`docs/history/2026-12-23-image-resample.md`; default
+on): `PLIRON_SLP_BYTES`. The resize residual was mostly `vertical_sample`
+(+45M; LLVM SLP-vectorizes the four `u8` channels of one pixel word),
+not `horizontal_sample` (+27M). slp now packs `fcvt_from_uint` of the
+four bytes of one `i32` word: image exact **1.3741x -> 1.2177x**
+(`resize` 105.3M -> 67.4M); held-out unchanged.
 
 ### Held-out runtime (not in the card)
 

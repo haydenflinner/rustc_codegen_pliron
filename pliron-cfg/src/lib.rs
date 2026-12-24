@@ -133,6 +133,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // -0.24%, html +0.041% (accepted). Off switches: `=0` each.
     "PLIRON_VEC_NNTHREAD",
     "PLIRON_MEMCALL_PARAM",
+    // 2026-12-23, late (`docs/history/2026-12-23-image-resample.md`): slp
+    // packs the four bytes of one `i32` pixel word converted to `f32`, so
+    // image's `vertical_sample` channel sums are one `f32x4` accumulator
+    // (image exact 1.3741x -> 1.2177x; held-out unchanged). `=0` off.
+    "PLIRON_SLP_BYTES",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

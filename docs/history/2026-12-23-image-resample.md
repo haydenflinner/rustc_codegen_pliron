@@ -46,3 +46,5 @@ apart (LLVM: one `(i | 3) >= len`, `i` a multiple of 4), the row `left +
 i` is rebuilt from the enumerate counter each trip (and the weight
 pointer from it too), and `uextend(y) * w + x` is `mov; madd`, not
 `umaddl`.
+
+Flipped default on after a clean gate (186 jobs).
