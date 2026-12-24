@@ -1095,10 +1095,10 @@ pub fn khash_m(k: &Key, memo: &mut KHash) -> u64 {
 /// param bisimulation hypothesis a leaf referencing slot `i` becomes
 /// its class leader's leaf, so per-edge signatures compare structurally
 /// (a back-edge arg `p_j` keys as `V(rep)` just like `p_i`'s does).
-pub fn key_rep(k: &Key, ps: &[Value], rep: &dyn Fn(Value) -> Value) -> Key {
-    fn go(k: &Key, ps: &[Value], rep: &dyn Fn(Value) -> Value) -> Option<Key> {
+pub fn key_rep(k: &Key, is_p: &dyn Fn(Value) -> bool, rep: &dyn Fn(Value) -> Value) -> Key {
+    fn go(k: &Key, ps: &dyn Fn(Value) -> bool, rep: &dyn Fn(Value) -> Value) -> Option<Key> {
         match k {
-            Key::V(w) if ps.contains(w) => Some(Key::V(rep(*w))),
+            Key::V(w) if ps(*w) => Some(Key::V(rep(*w))),
             Key::A(t, rk, o) => go(rk, ps, rep).map(|nk| Key::A(*t, std::rc::Rc::new(nk), *o)),
             Key::N(op, t, args, x) => {
                 let mut news: Option<Vec<Key>> = None;
@@ -1119,7 +1119,7 @@ pub fn key_rep(k: &Key, ps: &[Value], rep: &dyn Fn(Value) -> Value) -> Key {
             _ => None,
         }
     }
-    go(k, ps, rep).unwrap_or_else(|| k.clone())
+    go(k, is_p, rep).unwrap_or_else(|| k.clone())
 }
 
 /// Peel an `A`-chain to (base, total offset). Non-`A` keys peel to

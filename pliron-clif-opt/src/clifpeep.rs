@@ -6367,21 +6367,35 @@ pub fn webmerge_ctx(
                         .map(|&l| ps[l])
                         .unwrap_or(w)
                 };
-                let sigs: FxHashMap<usize, Vec<Key>> = surv
+                // Refinement only splits classes (signatures equal under
+                // a finer partition are equal under the coarser one), so
+                // a singleton class stays one and no other slot can join
+                // it: only members of larger classes need signatures.
+                let mut csize: FxHashMap<usize, u32> = FxHashMap::default();
+                for &l in cls.values() {
+                    *csize.entry(l).or_default() += 1;
+                }
+                let active: Vec<usize> =
+                    surv.iter().copied().filter(|i| csize[&cls[i]] >= 2).collect();
+                if active.is_empty() {
+                    break;
+                }
+                let is_p = |w: Value| vmap.contains_key(&w);
+                let sigs: FxHashMap<usize, Vec<Key>> = active
                     .iter()
                     .map(|&i| {
                         (
                             i,
                             (0..es.len())
-                                .map(|e| crate::proots::key_rep(skey_of(e, i), &ps, &leaf))
+                                .map(|e| crate::proots::key_rep(skey_of(e, i), &is_p, &leaf))
                                 .collect(),
                         )
                     })
                     .collect();
-                let mut next: FxHashMap<usize, usize> = FxHashMap::default();
+                let mut next: FxHashMap<usize, usize> = cls.clone();
                 let mut first_of: FxHashMap<(cranelift_codegen::ir::Type, &Vec<Key>), usize> =
                     FxHashMap::default();
-                for &i in &surv {
+                for &i in &active {
                     let ty = func.dfg.value_type(ps[i]);
                     let leader = *first_of.entry((ty, &sigs[&i])).or_insert(i);
                     next.insert(i, leader);
