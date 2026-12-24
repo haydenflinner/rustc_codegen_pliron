@@ -2666,6 +2666,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   (instruction-neutral on the 8 apps); the specleaf waiver for `sret`
   callees given a constant or slot argument (toml -0.45% instructions, but
   hashbrown +1.5..6% and regex +1% cycles in three runs).
+- `PLIRON_INLINE_CARRY` (default on since 2026-12-24, `=0` off; compile
+  time only, objects identical) — the full inliner run hands its cost-model
+  memos (`callee_info`, `callee_tags`, `ref_setup`, the spec/lean/specref/
+  twopass memos) to the touched run (`inline2`) that directly follows it;
+  each memo is carried only where its own in-run invalidation keeps it
+  exact (`inline::InlineCarry`). No IR pass may run between the two runs.
+  syn's touched round was 98% repeated cost walks. polars_core insn:u
+  -0.97%. `PLIRON_INLINE_QSTATS=1` (observability, with
+  `PLIRON_TRACE=pliron::stats`) prints one `qstats` line per inliner run:
+  calls, ops walked and repeats (same function, key and body fingerprint)
+  per query kind. `docs/history/2026-12-24-inline-carry.md`.
 - `PLIRON_INLINE_WARMCALLW` (default `3` since 2026-11-22, `=0` off) — the inliner's
   per-call charge (`call_w`, 20 per nested call) is waived for a callee's
   cold calls (panic and unwind paths) when the callee has no warm call

@@ -619,6 +619,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // polars_core insn:u -2.0%, regex-syntax -1.3%, syn -1.0%.
     // Off switch: `PLIRON_INLINE_MOVE=0`.
     "PLIRON_INLINE_MOVE",
+    // 2026-12-24: `PLIRON_INLINE_CARRY`: the full inliner run's cost-model
+    // memos carried into the touched run (`inline2`), each under its own
+    // in-run invalidation rule. Compile time only, objects identical
+    // (regex-syntax native and wasm32, syn, syn -g, regex-automata,
+    // polars_core). polars_core insn:u -0.97%, syn -1.2%.
+    // Off switch: `PLIRON_INLINE_CARRY=0`.
+    "PLIRON_INLINE_CARRY",
     // 2026-12-20: `PLIRON_INLINE_SWITCHSHAPE`: prevent bottom-up self-blinding
     // on large-enum `derive(Clone)` bodies (`Token::clone` <- `CowRcStr::clone`).
     // (1) `param_uses` takes `max` instead of `sum` across mutually-exclusive
