@@ -151,9 +151,22 @@ fn run_fn_with(ctx: &mut Context, st: &State, f: Ptr<Operation>, landing: &FxHas
             preds.entry(s).or_default().push((t, si));
         }
     }
+    // A block's folds depend only on the values its predecessors pass it
+    // (and on facts no fold changes; a block `scoped_hold` held, or one
+    // that folded an arg, stays marked), and a fold changes those values only
+    // for the successors of the terminators that use the folded argument.
+    // So a round visits, in the same order, only the blocks marked since
+    // their last visit: an unmarked block would find nothing, and the folds
+    // happen in the same sequence as with every block rescanned each round.
+    let bidx: FxHashMap<Ptr<BasicBlock>, usize> =
+        bs.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+    let mut dirty = vec![true; bs.len()];
     loop {
         let mut changed = false;
-        for &b in &bs[1..] {
+        for (k, &b) in bs.iter().enumerate().skip(1) {
+            if !std::mem::replace(&mut dirty[k], false) {
+                continue;
+            }
             let Some(ps) = preds.get(&b).filter(|_| !landing.contains(&b)) else {
                 continue;
             };
@@ -243,7 +256,17 @@ fn run_fn_with(ctx: &mut Context, st: &State, f: Ptr<Operation>, landing: &FxHas
                 // `PLIRON_SCOPED_PHI=0` folds them all (then few candidates
                 // reach lowering).
                 if pin_na && st.region_noalias.contains(arg) && !st.allocas.contains(v) && (pin_all || scoped_hold(ctx, st, arg, v, pin_ro)) {
+                    // `scoped_hold` follows `v`'s address chain, which a
+                    // fold elsewhere can rewrite: visit `b` every round.
+                    dirty[k] = true;
                     continue;
+                }
+                for u in arg.uses_iter(ctx) {
+                    for sb in u.user_op().deref(ctx).successors(ctx) {
+                        if let Some(&j) = bidx.get(&sb) {
+                            dirty[j] = true;
+                        }
+                    }
                 }
                 arg.replace_all_uses_with(ctx, &v);
                 for &(t, si) in ps {
@@ -253,6 +276,9 @@ fn run_fn_with(ctx: &mut Context, st: &State, f: Ptr<Operation>, landing: &FxHas
                         .remove_successor_operand(ctx, si, i);
                 }
                 BasicBlock::remove_argument(b, ctx, i);
+                // `na` is stale for the rest of this visit: the remaining
+                // args see no matching operand list until the next round.
+                dirty[k] = true;
                 n += 1;
                 changed = true;
             }
