@@ -163,6 +163,12 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_A64_LDN",
     "PLIRON_A64_NSTMERGE",
     "PLIRON_SATCLAMP_VEC",
+    // 2026-12-24 (same note): `vpaddlq`/`vpadalq` inline as one `uaddlp`
+    // (simd-adler32; image exact 1.0726x -> 1.0679x), and loopvec takes a
+    // loop whose header carries a value read only past the loop (held-out
+    // blind-sig -0.067%). `=0` off each.
+    "PLIRON_NEON_ADDLP",
+    "PLIRON_VEC_LAST",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

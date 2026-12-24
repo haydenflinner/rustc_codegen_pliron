@@ -986,7 +986,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`cast_pixels_by_layout` 11.42M -> 6.59M, LLVM 6.57M). Tests
   `pliron-clif-opt/tests/ldn.rs`, `satclamp_vec.rs`, stanza `ldn`;
   `docs/history/2026-12-23-image-ldn.md`.
-- `PLIRON_NEON_ADDLP`, `PLIRON_VEC_LAST` (opt-in, 2026-12-24). `ADDLP`
+- `PLIRON_NEON_ADDLP`, `PLIRON_VEC_LAST` (default on since 2026-12-24, `=0`
+  off each). `ADDLP`
   (lowering, `neon_addlp`): `llvm.aarch64.neon.{u,s}addlp` and
   `{u,s}adalp` are `iadd_pairwise(widen_low x, widen_high x)` (plus the
   accumulator), one `uaddlp`, not a call to the asm stub (simd-adler32's

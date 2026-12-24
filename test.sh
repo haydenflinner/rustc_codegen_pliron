@@ -567,7 +567,7 @@ t_veclast() {
   # stock with the knob off and on, at -O under the verifier.
   rustc --edition 2021 -O tests/veclast/main.rs -o $out/veclast-stock$exe || return 1
   local e
-  for e in "PLIRON_VEC_LAST=0" "PLIRON_VEC_LAST=1"; do
+  for e in "PLIRON_VEC_LAST=0" "X=0"; do
     env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/veclast/main.rs -o $out/veclast$exe || return 1
     diff <($out/veclast-stock$exe) <($out/veclast$exe) || { echo "veclast: [$e] differs from stock" >&2; return 1; }
   done
@@ -580,12 +580,12 @@ t_addlp() {
   # verifier; on aarch64 no call to an `addlp` stub is left.
   rustc --edition 2021 -O tests/addlp/main.rs -o $out/addlp-stock$exe || return 1
   local e
-  for e in "PLIRON_NEON_ADDLP=0" "PLIRON_NEON_ADDLP=1"; do
+  for e in "PLIRON_NEON_ADDLP=0" "X=0"; do
     env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/addlp/main.rs -o $out/addlp$exe || return 1
     diff <($out/addlp-stock$exe) <($out/addlp$exe) || { echo "addlp: [$e] differs from stock" >&2; return 1; }
   done
   case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-apple-*) ;; *) return 0 ;; esac
-  PLIRON_NEON_ADDLP=1 rustc $BE --edition 2021 -O --emit=obj tests/addlp/main.rs -o $out/addlp.o || return 1
+  rustc $BE --edition 2021 -O --emit=obj tests/addlp/main.rs -o $out/addlp.o || return 1
   local calls
   calls=$(objdump -dr --no-show-raw-insn $out/addlp.o | grep -cE "BRANCH26.*(addlp|adalp)" || true)
   [ "$calls" = 0 ] || { echo "addlp: $calls stub calls left" >&2; return 1; }
