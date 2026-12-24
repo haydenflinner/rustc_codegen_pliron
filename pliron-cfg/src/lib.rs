@@ -124,6 +124,15 @@ pub const DEFAULT_ON: &[&str] = &[
     "PLIRON_VEC_ILV",
     "PLIRON_UNROLL_NULLFOLD",
     "PLIRON_LDFWD_PUN",
+    // 2026-12-23, night (`docs/history/2026-12-23-interleave-vec.md`,
+    // "Items 1-3"): image's luma loop reaches loopvec (the zip re-test and
+    // the `Option` null test fold, the closure's coefficient slot is
+    // forwarded), and memcall takes a constant block-param length (the
+    // threading left serde_json's one-byte copies as calls). image exact
+    // 1.3944x -> 1.3741x; held-out regex -0.46%, json -0.51%, pulldown
+    // -0.24%, html +0.041% (accepted). Off switches: `=0` each.
+    "PLIRON_VEC_NNTHREAD",
+    "PLIRON_MEMCALL_PARAM",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

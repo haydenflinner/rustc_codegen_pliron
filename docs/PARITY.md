@@ -987,7 +987,7 @@ callgrind, aarch64-linux-musl):
 | rayon (1 worker) | 1.104x | 1.050x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
 | ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
-| image (png) | 1.460x | 1.451x | 1.394x |
+| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`) |
 | arrow (polars slot) | 1.348x | 0.976x | 1.311x |
 | csv | 1.092x | 0.984x | 1.097x |
 | sha2 | 1.512x | 1.022x | 1.250x |
@@ -996,6 +996,16 @@ callgrind, aarch64-linux-musl):
 
 Geomean instructions **1.199x** (was 1.533x on 2026-12-22), cycles
 **1.082x** (was 1.311x).
+
+2026-12-23, later that night (`docs/history/2026-12-23-interleave-vec.md`,
+"Items 1-3"; default on): `PLIRON_VEC_NNTHREAD` (inside `unroll2`
+`brthread` folds the zip join's dominated `i < n` re-test and `nfold2`
+the `Option<&[f32; 3]>` null test; step `vecprep` forwards the closure's
+coefficient slot, `slotpun.rs`) and `PLIRON_MEMCALL_PARAM`. image's luma
+loop vectorizes: image exact **1.3944x -> 1.3741x**
+(`cast_pixels_by_layout` 17.25M -> 11.63M, LLVM 7.58M). Held-out exact:
+json -0.51%, regex -0.46%, pulldown -0.24%, blind-sig -0.05%, html
++0.04% (accepted), the rest within 0.015%.
 
 ### Held-out runtime (not in the card)
 

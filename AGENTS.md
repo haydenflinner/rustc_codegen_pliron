@@ -896,8 +896,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   nothing (12 corpus functions, 11 of them `core::slice::sort`). Tests
   `pliron-clif-opt/tests/loopvec_narrowld.rs`;
   `docs/history/2026-12-23-interleave-vec.md`.
-- `PLIRON_VEC_NNTHREAD=1`, `PLIRON_MEMCALL_PARAM=1` (opt-in, 2026-12-23;
-  image's own luma loop). `NNTHREAD`: inside `unroll2` (with
+- `PLIRON_VEC_NNTHREAD`, `PLIRON_MEMCALL_PARAM` (default on since
+  2026-12-23, `=0` off each; image's own luma loop). `NNTHREAD`: inside `unroll2` (with
   `UNROLL_NULLFOLD`) `brthread` threads a zip join that re-tests the
   dominating `i < n`, then `nfold2`'s `ext` `NonNull` proof folds the
   `Option<&[f32; 3]>` null test; step `vecprep` ahead of loopvec runs

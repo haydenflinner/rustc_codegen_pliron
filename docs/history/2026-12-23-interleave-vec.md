@@ -270,6 +270,6 @@ Image exact 337.46M (1.3944x) -> 332.55M (**1.3741x**),
 both knobs against the flipped defaults: regex -0.458%, json -0.509%,
 pulldown -0.244%, blind-sig -0.052%, html +0.041% (accepted),
 compression +0.014%, protobuf +0.004%, blake3 0. Gate clean with both in
-`DEFAULT_ON`. Left: item 4 (a loop value read past the loop: the luma
-loop's tail still runs scalar for the last pixel of a row) and phase 3
+`DEFAULT_ON`. Left: item 4 (a loop value read past the loop, which
+other pixel loops need) and phase 3
 (`ld3`/`st3` instead of wide loads and shuffles).
