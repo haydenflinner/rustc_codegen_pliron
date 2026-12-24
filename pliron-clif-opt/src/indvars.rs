@@ -461,12 +461,12 @@ fn base_live(
     // next dead-inst sweep, so it doesn't block eviction.
     let base = func.dfg.resolve_aliases(base);
     let mut outside = false;
-    for &(i, b) in lx.users.get(&base).map_or(&[][..], |v| &v[..]) {
+    for &(i, b) in lx.users(base) {
         if insts.contains(&i) {
             continue;
         }
         let op = func.dfg.insts[i].opcode();
-        let dead = func.dfg.inst_results(i).iter().all(|&r| !lx.used.contains(&r))
+        let dead = func.dfg.inst_results(i).iter().all(|&r| !lx.used(r))
             && !(op.can_load()
                 || op.can_store()
                 || op.can_trap()
@@ -488,32 +488,61 @@ fn base_live(
 /// What `base_live` reads of the whole function: every value used as an
 /// operand (args and branch args, aliases resolved) and, per value, the
 /// instructions using it with their blocks, in layout order. Built once
-/// per state of the function: `run_loop` drops it when a conversion
-/// mutates the function, and every check between two conversions reads
-/// the same snapshot. The answers are those of the two whole-function
+/// per state of the function and shared by `run`'s loops: it goes when a
+/// conversion (or any change a loop reports) mutates the function, and
+/// every check between two changes reads the same snapshot. The answers are those of the two whole-function
 /// scans `base_live` made per call (an instruction reading `base` twice is
 /// listed twice, which changes no answer).
 struct LiveIdx {
-    used: FxHashSet<Value>,
-    users: FxHashMap<Value, Vec<(Inst, Block)>>,
+    /// Indexed by value number.
+    used: Vec<bool>,
+    /// The users of value `v` are `users[start[v]..start[v + 1]]`.
+    start: Vec<u32>,
+    users: Vec<(Inst, Block)>,
 }
 
 impl LiveIdx {
     fn get<'a>(func: &Function, slot: &'a mut Option<LiveIdx>) -> &'a LiveIdx {
         slot.get_or_insert_with(|| {
-            let mut used = FxHashSet::default();
-            let mut users: FxHashMap<Value, Vec<(Inst, Block)>> = FxHashMap::default();
+            let nv = func.dfg.num_values();
+            let mut used = vec![false; nv];
+            let mut start = vec![0u32; nv + 1];
             for b in func.layout.blocks() {
                 for i in func.layout.block_insts(b) {
                     for v in func.dfg.inst_values(i) {
-                        let v = func.dfg.resolve_aliases(v);
-                        used.insert(v);
-                        users.entry(v).or_default().push((i, b));
+                        let v = func.dfg.resolve_aliases(v).as_u32() as usize;
+                        used[v] = true;
+                        start[v + 1] += 1;
                     }
                 }
             }
-            LiveIdx { used, users }
+            for k in 1..=nv {
+                start[k] += start[k - 1];
+            }
+            let mut fill = start.clone();
+            let mut users = vec![(Inst::from_u32(0), Block::from_u32(0)); start[nv] as usize];
+            for b in func.layout.blocks() {
+                for i in func.layout.block_insts(b) {
+                    for v in func.dfg.inst_values(i) {
+                        let v = func.dfg.resolve_aliases(v).as_u32() as usize;
+                        users[fill[v] as usize] = (i, b);
+                        fill[v] += 1;
+                    }
+                }
+            }
+            LiveIdx { used, start, users }
         })
+    }
+
+    fn used(&self, v: Value) -> bool {
+        self.used.get(v.as_u32() as usize).copied().unwrap_or(false)
+    }
+
+    fn users(&self, v: Value) -> &[(Inst, Block)] {
+        match (self.start.get(v.as_u32() as usize), self.start.get(v.as_u32() as usize + 1)) {
+            (Some(&a), Some(&b)) => &self.users[a as usize..b as usize],
+            _ => &[],
+        }
     }
 }
 
@@ -1564,6 +1593,7 @@ fn run_loop(
     amode_scale: bool,
     shared: bool,
     derived: &mut crate::vmap::VMap<Value>,
+    lx: &mut Option<LiveIdx>,
 ) -> usize {
     let h = la.loop_header(lp);
     if !dt.is_reachable(h) {
@@ -1588,7 +1618,11 @@ fn run_loop(
     // Pointer params created for live-out bases may fully shadow their
     // index: (iv param, np, base, e) for `elim_shadowed` below.
     let mut cands: Vec<(Value, Value, Option<Value>, i64)> = vec![];
-    let mut lx: Option<LiveIdx> = None;
+    // `base_live`'s snapshot of the function, shared with the loops `run`
+    // handled before this one while none of them changed it.
+    if n_rev > 0 {
+        *lx = None;
+    }
     // Every `iv*K` in the loop, and every `invariant + iv*K`, is a candidate.
     for (idx, &iv) in params.iter().enumerate() {
         if n >= MAX_PARAMS {
@@ -1696,7 +1730,7 @@ fn run_loop(
                 // range inside the loop. A constant base is left for
                 // the load-offset fold on that path.
                 if iconst(func, b).is_none()
-                    && frees_base(func, LiveIdx::get(func, &mut lx), &body, insts, b)
+                    && frees_base(func, LiveIdx::get(func, lx), &body, insts, b)
                     && iv_only_affine(func, &body, h, iv, idx, insts)
                 {
                     return true;
@@ -1724,14 +1758,14 @@ fn run_loop(
             if amode_scale
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && mem_addr_only(func, &body, insts, false)
-                && !base.is_some_and(|b| evicts_base(func, LiveIdx::get(func, &mut lx), &body, insts, b))
+                && !base.is_some_and(|b| evicts_base(func, LiveIdx::get(func, lx), &body, insts, b))
             {
                 continue;
             }
             if shared
                 && matches!(mul, Mul::K(1 | 2 | 4 | 8))
                 && base.is_some()
-                && shared_index(func, &mut lx, &body, &targets, &target_order, *key)
+                && shared_index(func, lx, &body, &targets, &target_order, *key)
                 && mem_addr_uses(func, &body, insts, true, true)
             {
                 continue;
@@ -1751,7 +1785,7 @@ fn run_loop(
             // Compute the new param's argument on every edge into `h`.
             // The conversion mutates the function: `base_live`'s snapshot
             // goes.
-            lx = None;
+            *lx = None;
             let np = func.dfg.append_block_param(h, ty);
             // The replaced adds' derived base (inbounds mark), carried
             // onto the param and the fresh edge values.
@@ -2150,6 +2184,9 @@ pub fn run(
         && tracing::enabled!(target: "pliron::indvars", tracing::Level::DEBUG);
     let mut n = 0;
     let mut done: FxHashSet<Block> = FxHashSet::default();
+    // One `base_live` index for every loop until one of them changes the
+    // function (`m > 0`, which also invalidates the analyses).
+    let mut lx: Option<LiveIdx> = None;
     // `elim_shadowed`'s exit shims create edges into headers processed
     // later, so a stale `edges_to` snapshot would append/remove args on
     // only some of a header's preds. `Loop` entities don't survive a
@@ -2165,9 +2202,10 @@ pub fn run(
             break;
         };
         done.insert(la.loop_header(lp));
-        let m = run_loop(func, cfg, dt, la, lp, debug, amode_scale, shared, derived);
+        let m = run_loop(func, cfg, dt, la, lp, debug, amode_scale, shared, derived, &mut lx);
         n += m;
         if m > 0 {
+            lx = None;
             an.invalidate(func);
         }
     }
