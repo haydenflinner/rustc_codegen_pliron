@@ -1111,6 +1111,17 @@ impl Analysis {
         slot.as_ref().unwrap().2.clone()
     }
 
+    /// The shared `Uses` index if one is already built for the current
+    /// `(ver, num_insts)`; never builds (for a step that wants the map
+    /// only on some paths and must not pay for it on the others).
+    pub fn uses_cached(&self, func: &Function) -> Option<std::rc::Rc<crate::uses::Uses>> {
+        let slot = self.uses.borrow();
+        let shape = func.dfg.num_insts();
+        slot.as_ref()
+            .filter(|&&(v, s, _)| v == self.ver && s == shape)
+            .map(|(_, _, u)| u.clone())
+    }
+
     /// Rebuild `uses` after in-step mutation (the keyed shape may not
     /// have changed for pure value edits).
     pub fn refresh_uses(&self, func: &Function) -> std::rc::Rc<crate::uses::Uses> {
@@ -3166,6 +3177,7 @@ fn s_loadfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
         loadfwd::LF_SYM.with(|n| *n.borrow_mut() = p.fname.to_string());
         loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
         let breg_now = live_block_region(p);
+        let uses = an.uses_cached(&p.clctx.func);
         let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
         p.stats.forwarded += loadfwd::run_deref(
             &mut p.clctx.func,
@@ -3183,6 +3195,7 @@ fn s_loadfwd(p: &mut Pipe, an: &mut Analysis) -> usize {
             p.nocap,
             p.wclean,
             p.deref,
+            uses,
         );
     }
     if let Some(t) = t {
@@ -4715,6 +4728,7 @@ fn vec_loadfwd_target(p: &Pipe) -> bool {
 fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
     loadfwd::LF_VEC.with(|c| c.set(vec_loadfwd_target(p)));
     let breg_now = live_block_region(p);
+    let uses = an.uses_cached(&p.clctx.func);
     let (cfg, pf, ps) = an.lf_inputs(&p.clctx.func);
     // After `slotmerge` reuses a physical `StackSlot` for distinct-lifetime
     // locals, pre-merge `!invariant.load` and `operand_frozen` facts can
@@ -4744,6 +4758,7 @@ fn s_loadfwd2(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.nocap,
         p.wclean,
         p.deref,
+        uses,
     );
     if k > 0 && p.dump {
         p.dump("loadfwd2");

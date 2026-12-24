@@ -546,7 +546,7 @@ pub fn run_stepsink(
             None
         } else {
             let (_cfg, pf, _ps) = an.lf_inputs(func);
-            crate::loadfwd::provescapes(func, &cands, pf, nocap)
+            crate::loadfwd::provescapes(func, &cands, pf, nocap, None)
         }
     };
     let CfgDtLa { cfg, dt, la } = an.cfg_dt_la(func);

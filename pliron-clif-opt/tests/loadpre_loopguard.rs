@@ -68,6 +68,7 @@ fn no_back_edge_reload_for_a_load_after_the_loop() {
         &FxHashMap::default(),
         &FxHashSet::default(),
         &deref,
+        None,
     );
     let blocks: Vec<Block> = field_loads(&f).iter().map(|&(b, _)| b).collect();
     assert!(!blocks.contains(&Block::from_u32(2)), "reload in the loop: {blocks:?}\n{}", f.display());

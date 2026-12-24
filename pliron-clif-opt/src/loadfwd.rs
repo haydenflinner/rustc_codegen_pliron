@@ -1974,6 +1974,8 @@ pub fn provescapes(
     cands: &FxHashSet<Value>,
     pf: &crate::proots::Facts,
     nocap: &FxHashMap<(Inst, u32), u64>,
+    // The caller's `Uses` of `func` as it is, when it has one.
+    uses: Option<&crate::uses::Uses>,
 ) -> Option<ProvEsc> {
     if cands.is_empty() {
         return Some(ProvEsc::default());
@@ -2003,7 +2005,14 @@ pub fn provescapes(
     for &(p, a) in &pf.edge {
         feeds.entry(a).or_default().push(p);
     }
-    let uses = crate::uses::Uses::new(func);
+    let own;
+    let uses = match uses {
+        Some(u) => u,
+        None => {
+            own = crate::uses::Uses::new(func);
+            &own
+        }
+    };
     let mut taint: FxHashMap<Value, u64> = FxHashMap::default();
     for (&v, &m) in &bit {
         // Two `noalias` names can alias-resolve to one value.
@@ -3239,7 +3248,7 @@ pub fn run(
     nocap: &FxHashMap<(Inst, u32), u64>,
     wclean: &FxHashSet<(Inst, u32)>,
 ) -> usize {
-    run_deref(func, cfg, pf, ps, noalias, scoped_na, inv_insts, ofrozen, breg, rpar, nw, cfrozen, nocap, wclean, &FxHashMap::default())
+    run_deref(func, cfg, pf, ps, noalias, scoped_na, inv_insts, ofrozen, breg, rpar, nw, cfrozen, nocap, wclean, &FxHashMap::default(), None)
 }
 
 /// `run` with the dereferenceable-parameter facts (`Pipe::deref`), which
@@ -3261,6 +3270,10 @@ pub fn run_deref(
     nocap: &FxHashMap<(Inst, u32), u64>,
     wclean: &FxHashSet<(Inst, u32)>,
     deref: &FxHashMap<Value, (u64, bool)>,
+    // The pipeline's `Uses` index for this IR version, when one is
+    // already built (`Analysis::uses_cached`). `canon_nonneg_iv_compares`
+    // below changes condition codes only, so it still holds after it.
+    uses: Option<std::rc::Rc<crate::uses::Uses>>,
 ) -> usize {
     // Expose small checked range-loop counters to `bunroll` before the
     // early loop rotates their shape. This rewrite only changes a compare
@@ -3384,8 +3397,10 @@ pub fn run_deref(
         if crate::env_is("PLIRON_LOADFWD_SLOTPROV", "1")
             && _escapes.keys().any(|r| matches!(r, Root::S(_)))
         {
-            let uses = crate::uses::Uses::new(func);
-            crate::slotprov::compute(func, &uses)
+            match &uses {
+                Some(u) => crate::slotprov::compute(func, u),
+                None => crate::slotprov::compute(func, &crate::uses::Uses::new(func)),
+            }
         } else {
             None
         };

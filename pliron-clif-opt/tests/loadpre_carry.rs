@@ -90,6 +90,7 @@ fn field_load_carried_around_the_loop() {
         &nocap,
         &FxHashSet::default(),
         &deref,
+        None,
     );
     let loads = field_loads(&f);
     let blocks: Vec<Block> = loads.iter().map(|&(b, _)| b).collect();
@@ -169,6 +170,7 @@ fn load_before_clobbering_call_in_reentered_block_stays() {
         &nocap,
         &FxHashSet::default(),
         &deref,
+        None,
     );
     let in_b4 = f
         .layout

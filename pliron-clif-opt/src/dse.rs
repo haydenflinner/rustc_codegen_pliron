@@ -701,6 +701,10 @@ pub fn run(
     }
     // Shared per-`ver` inputs: the three pipeline runs (and any other
     // pass wired to `Analysis`) build these at most once per IR state.
+    // The pipeline's `Uses` if already built for this IR state (`func` is
+    // unchanged since the step began); taken before `dse_inputs` borrows
+    // `an`.
+    let uses = an.uses_cached(func);
     let (cfg, ps, iso, t_ps, t_iso) = an.dse_inputs(func, noalias, scoped_na, cfrozen);
     // `PLIRON_DSE_SLOTPROV=1`: keep contained stack slots isolated in DSE
     // when their only non-benign uses are dynamic-offset loads/stores.
@@ -708,8 +712,10 @@ pub fn run(
         if crate::env_is("PLIRON_DSE_SLOTPROV", "1")
             && func.sized_stack_slots.keys().any(|s| !iso.contains(&Root::S(s)))
         {
-            let uses = crate::uses::Uses::new(func);
-            crate::slotprov::compute(func, &uses)
+            match &uses {
+                Some(u) => crate::slotprov::compute(func, u),
+                None => crate::slotprov::compute(func, &crate::uses::Uses::new(func)),
+            }
         } else {
             None
         };

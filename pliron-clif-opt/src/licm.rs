@@ -2465,8 +2465,10 @@ pub fn run_spec(
             .copied()
             .filter(|v| !scoped_na.contains(v))
             .collect();
+        // Nothing has changed `func` since the step began.
+        let uses = an.uses(func);
         let (_cfg, pf, _ps) = an.lf_inputs(func);
-        loadfwd::provescapes(func, &cands, pf, nocap)
+        loadfwd::provescapes(func, &cands, pf, nocap, Some(&uses))
     } else {
         None
     };

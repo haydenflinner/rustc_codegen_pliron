@@ -67,6 +67,7 @@ fn run(deref: bool) -> (Function, Function) {
         &nocap,
         &FxHashSet::default(),
         &dm,
+        None,
     );
     (before, f)
 }

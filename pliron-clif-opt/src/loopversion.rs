@@ -382,7 +382,7 @@ fn sheltered_obj_prov(
     nocap: &FxHashMap<(Inst, u32), u64>,
 ) -> Option<loadfwd::ProvEsc> {
     let cands: FxHashSet<Value> = [obj].into_iter().collect();
-    let pe = loadfwd::provescapes(func, &cands, pf, nocap)?;
+    let pe = loadfwd::provescapes(func, &cands, pf, nocap, None)?;
     let &bit = pe.bit.get(&obj)?;
     // Only an escape that can reach the loop header can make a load inside
     // the loop a covert copy. This is licm's shelter reachability rule: the

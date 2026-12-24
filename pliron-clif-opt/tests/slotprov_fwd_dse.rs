@@ -125,6 +125,7 @@ fn run_fwd_and_dse(func: &mut Function) -> (usize, usize) {
     let ps = loadfwd::param_src(func);
     let nfwd = loadfwd::run_deref(
         func, &cfg, &pf, &ps, &na, &scoped, &inv, &ofz, &breg, &rpar, &nw, &cf, &nc, &wc, &deref,
+        None,
     );
     let mut an = Analysis::default();
     let ndse = dse::run(func, &na, &scoped, &nw, &cf, &nu, &mut an, "dse", "test");
