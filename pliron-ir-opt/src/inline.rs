@@ -856,6 +856,11 @@ struct CalleeTags {
     vb: (usize, usize, usize),
     ob: (usize, usize, usize),
     bb: (usize, usize, usize),
+    /// `PLIRON_INLINE_MOVE`: the body may be spliced into its last caller
+    /// instead of cloned (`move_blocks_into`): no debug info to rewrite,
+    /// no nested regions, no funclet rethrow (the one rewrite that erases
+    /// a call op `Adj::inlined` still reads).
+    movable: bool,
 }
 
 fn tag_value(tags: &mut CalleeTags, st: &State, notes: Option<&FxHashMap<Value, NoteIds>>, v: Value) {
@@ -899,6 +904,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
     let notes_ref = ctx.dbg_notes.borrow();
     let notes = (!notes_ref.is_empty()).then_some(&*notes_ref);
     let mut tags = CalleeTags::default();
+    let mut movable = st.dbg.is_none() && notes.is_none();
     let (mut vlo, mut vhi, mut nv) = (usize::MAX, 0usize, 0usize);
     let (mut olo, mut ohi, mut no) = (usize::MAX, 0usize, 0usize);
     let (mut blo, mut bhi) = (usize::MAX, 0usize);
@@ -939,8 +945,14 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
                 tags.call_ops.push((b, op));
                 tags.call_pos.push((no - 1) as u32);
             }
-            if st.intrinsics.contains(op) {
+            if let Some(n) = st.intrinsics.get(op) {
                 m |= OP_INTRINSICS;
+                if n == "pliron.eh.rethrow" {
+                    movable = false;
+                }
+            }
+            if op.deref(ctx).num_regions() != 0 {
+                movable = false;
             }
             if st.rmw.contains(op) {
                 m |= OP_RMW;
@@ -985,6 +997,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
     tags.ob = (olo.min(ohi), ohi, no);
     tags.bb = (blo.min(bhi), bhi, src.len());
     tags.src = src;
+    tags.movable = movable;
     tags
 }
 
@@ -2853,6 +2866,12 @@ pub fn run(
     } else {
         0
     };
+    // `PLIRON_INLINE_MOVE=1`: a callee's last site takes its body instead of
+    // a clone (`erased_after_inline`, `move_blocks_into`); compile time
+    // only, the output is the clone's. `PLIRON_INLINE_MOVE_CHECK=1`
+    // (observability) recomputes the callee's tags before each move.
+    let inline_move = crate::env_is("PLIRON_INLINE_MOVE", "1");
+    let inline_move_check = inline_move && crate::env_is("PLIRON_INLINE_MOVE_CHECK", "1");
     let verbose = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::inline", tracing::Level::DEBUG);
     // Non-free ops a single caller may absorb (`PLIRON_INLINE_GROWTH`; the
@@ -4532,8 +4551,28 @@ pub fn run(
                 let tags = tagcache
                     .entry(callee)
                     .or_insert_with(|| callee_tags(&*ctx, st, callee));
+                // `PLIRON_INLINE_MOVE`: the sweep below erases `cs` right
+                // after this inline, so its body moves here instead of
+                // being cloned and freed.
+                let mv = inline_move
+                    && st.deadfree
+                    && tags.movable
+                    && adj.as_ref().is_some_and(|a| erased_after_inline(ctx, st, a, &sym, &cs, tags))
+                    && blocks(ctx, callee) == tags.src;
+                if mv && inline_move_check {
+                    let fresh = callee_tags(&*ctx, st, callee);
+                    assert!(
+                        fresh.src == tags.src && fresh.ops == tags.ops && fresh.vals == tags.vals
+                            && fresh.blocks == tags.blocks && fresh.call_ops == tags.call_ops,
+                        "PLIRON_INLINE_MOVE_CHECK: stale tags for {cs} in {sym}"
+                    );
+                }
+                let moved = mv.then_some((callee, tags.ob.2));
+                if mv && verbose {
+                    tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: move {} ops", st.cgu, tags.ob.2);
+                }
                 let (b, mut news) =
-                    inline_call(ctx, st, &mut rw, call, callee, &cs, &sym, tags);
+                    inline_call(ctx, st, &mut rw, call, callee, &cs, &sym, tags, mv);
                 // `news[0]` is the split continuation (follows `b` in region
                 // order); the rest are callee clones appended at region end.
                 pending.or_default(b).push(news.remove(0).0);
@@ -4561,6 +4600,7 @@ pub fn run(
                     && let Some(a) = adj.as_mut()
                 {
                     let mut work = vec![cs.clone()];
+                    let mut erased_moved = moved.is_none();
                     while let Some(c) = work.pop() {
                         if c == sym
                             || a.taken.contains(c.as_str())
@@ -4570,7 +4610,8 @@ pub fn run(
                             continue;
                         }
                         let Some(f) = st.funcs.get(c.as_str()) else { continue };
-                        if f.linkage != Linkage::Local || !has_body(ctx, f.op) {
+                        let was_moved = moved.is_some_and(|m| m.0 == f.op);
+                        if f.linkage != Linkage::Local || !(was_moved || has_body(ctx, f.op)) {
                             continue;
                         }
                         let fop = f.op;
@@ -4591,9 +4632,20 @@ pub fn run(
                         tagcache.remove(&fop);
                         refsetups.borrow_mut().remove(&(fop, specmem_env));
                         refsetups.borrow_mut().remove(&(fop, true));
+                        if verbose && c == cs && !was_moved {
+                            let t = tagcache.get(&fop);
+                            tracing::debug!(target: "pliron::inline", "inline {}: {sym} -> {cs}: cloned-then-erased movable={:?} n={}",
+                                st.cgu, t.map(|t| t.movable), t.map_or(0, |t| t.ob.2));
+                        }
                         freed_ops += erase_body(ctx, fop);
+                        if was_moved {
+                            // The ops `erase_body` would have counted.
+                            freed_ops += moved.unwrap().1;
+                            erased_moved = true;
+                        }
                         st.dead_fns.insert(c);
                     }
+                    assert!(erased_moved, "PLIRON_INLINE_MOVE: moved callee {cs} was not erased");
                     if freed_ops >= purge_at {
                         // Sweeping is O(tables); pace it by their size so
                         // the sweeps of one run cost O(freed + tables), not
@@ -6309,8 +6361,100 @@ fn inline_call(
     cs: &str,
     caller: &str,
     tags: &CalleeTags,
+    mv: bool,
 ) -> (Ptr<BasicBlock>, Vec<(Ptr<BasicBlock>, Option<Vec<Ptr<Operation>>>)>) {
-    inline_call_impl(ctx, st, rw, call, callee, cs, caller, tags, None)
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, tags, None, mv)
+}
+
+/// `PLIRON_INLINE_MOVE`: whether the inliner's dead-callee sweep (the
+/// `deadfree` loop after each inline in `run`) will erase `cs` once this
+/// site of `sym` is inlined, so that its body may move instead of being
+/// cloned. The same tests as that loop, evaluated as `Adj::inlined` will
+/// leave the call graph: this site gone, a site of `sym` added for each
+/// call of the body (a body that calls itself keeps a caller).
+fn erased_after_inline(ctx: &Context, st: &State, a: &Adj, sym: &str, cs: &str, tags: &CalleeTags) -> bool {
+    if cs == sym || a.taken.contains(cs) || st.dead_fns.contains(cs) {
+        return false;
+    }
+    let Some(f) = st.funcs.get(cs) else { return false };
+    if f.linkage != Linkage::Local || !has_body(ctx, f.op) {
+        return false;
+    }
+    let left = a.callers_of.get(cs).map_or(0, |v| v.len() - usize::from(v.iter().any(|x| x == sym)));
+    left == 0 && !tags.call_ops.iter().any(|&(_, op)| direct_callee(ctx, st, op).is_some_and(|m| m == cs))
+}
+
+/// `PLIRON_INLINE_MOVE`: the body of a callee its last caller inlines is
+/// spliced into the caller's region instead of cloned, leaving the state a
+/// clone followed by the callee's erasure leaves. Blocks go to the region's
+/// end in `src` order, as clones would; `map` and `pairs` are the identity
+/// over the body, so every side-table copy `inline_call_impl` makes from a
+/// callee entity to its clone rewrites the entry in place. Entries a clone
+/// would not have received (tables `callee_tags` does not list, and the
+/// conditional copies below) are dropped: after a clone they would sit on
+/// a dead callee entity.
+fn move_blocks_into(
+    ctx: &mut Context,
+    st: &mut State,
+    src: &[Ptr<BasicBlock>],
+    region: Ptr<pliron::region::Region>,
+    map: &mut IrMapping,
+    pairs: &mut Vec<(Ptr<Operation>, Ptr<Operation>)>,
+) {
+    pairs.clear();
+    let vals = !(st.lt_root.is_empty()
+        && st.escape_copies.is_empty()
+        && st.homes.is_empty()
+        && st.sroa_defer.is_empty()
+        && st.sroa_why.is_empty()
+        && st.frozen.is_empty()
+        && st.noalias.is_empty()
+        && st.region_nn_op.is_empty()
+        && st.nnargs.is_empty());
+    let drop_val = |st: &mut State, v: Value| {
+        if vals {
+            st.lt_root.remove(v);
+            st.escape_copies.remove(v);
+            st.homes.remove(v);
+            st.sroa_defer.remove(v);
+            st.sroa_why.remove(v);
+            st.frozen.remove(v);
+            st.noalias.remove(v);
+            st.region_nn_op.remove(v);
+            st.nnargs.remove(v);
+        }
+    };
+    for &b in src {
+        b.unlink(ctx);
+        b.insert_at_back(region, ctx);
+        map.map_block(b, b);
+        for a in b.deref(ctx).arguments(ctx) {
+            map.map_value(a, a);
+            drop_val(st, a);
+        }
+        for op in b.deref(ctx).iter(ctx) {
+            pairs.push((op, op));
+            for r in op.deref(ctx).results(ctx) {
+                map.map_value(r, r);
+                drop_val(st, r);
+            }
+            // Copied only from a call (`calls`) / an intrinsic.
+            if !st.calls.contains(op) {
+                st.invokes.remove(op);
+                st.icp_calls.remove(&op);
+                st.inline_hist.remove(op);
+            }
+            if !st.intrinsics.contains(op) {
+                st.memop_hints.remove(op);
+            }
+            st.fmtfast_sites.remove(op);
+            st.ne_null.remove(op);
+            st.eq_null.remove(op);
+            st.invariant.remove(op);
+            st.icall_sites.remove(op);
+            st.dead_unopt_ops.remove(&op);
+        }
+    }
 }
 
 /// Partial inlining for `fastpath`: the blocks `part` of `callee` are
@@ -6352,7 +6496,7 @@ pub(crate) fn inline_prefix(
     cut: &[(Ptr<BasicBlock>, usize)],
 ) -> Vec<Ptr<BasicBlock>> {
     let tags = callee_tags(ctx, st, callee);
-    inline_call_impl(ctx, st, rw, call, callee, cs, caller, &tags, Some((part, cut)))
+    inline_call_impl(ctx, st, rw, call, callee, cs, caller, &tags, Some((part, cut)), false)
         .1
         .into_iter()
         .map(|(b, _)| b)
@@ -6369,6 +6513,7 @@ fn inline_call_impl(
     caller: &str,
     tags: &CalleeTags,
     part: Option<(&[Ptr<BasicBlock>], &[(Ptr<BasicBlock>, usize)])>,
+    mv: bool,
 ) -> (
     Ptr<BasicBlock>,
     Vec<(Ptr<BasicBlock>, Option<Vec<Ptr<Operation>>>)>,
@@ -6445,7 +6590,11 @@ fn inline_call_impl(
     if part.is_none() {
         map.skip_top_ops();
     }
-    clone_blocks_into_pairs(src, region, ctx, rw, &mut map, &mut pairs);
+    if mv && part.is_none() {
+        move_blocks_into(ctx, st, src, region, &mut map, &mut pairs);
+    } else {
+        clone_blocks_into_pairs(src, region, ctx, rw, &mut map, &mut pairs);
+    }
     // (Tags out of step with the body fall back to a search of `pairs`:
     // the same answer the op map gave.)
     let clone_of = |k: usize, op: Ptr<Operation>, pos: &[u32]| -> Option<Ptr<Operation>> {
