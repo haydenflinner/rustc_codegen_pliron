@@ -501,6 +501,13 @@ struct W<'a> {
 struct Cones {
     cones: FxHashMap<Block, Cone>,
     blk: FxHashMap<Block, Vec<ConeDef>>,
+    /// `compute_cone`'s scratch sets, stamped with a per-cone counter so each
+    /// starts empty without clearing: a block's `(stamp, order index)`,
+    /// and the defs (param blocks, result insts) already kept.
+    bmark: SecondaryMap<Block, (u32, u32)>,
+    dparam: SecondaryMap<Block, u32>,
+    dres: SecondaryMap<Inst, u32>,
+    stamp: u32,
 }
 
 impl<'a> W<'a> {
@@ -592,7 +599,7 @@ impl<'a> W<'a> {
         {
             let mut m = self.cones.borrow_mut();
             if !m.cones.contains_key(&d) {
-                let c = self.compute_cone(d, &mut m.blk);
+                let c = self.compute_cone(d, &mut m);
                 m.cones.insert(d, c);
             }
         }
@@ -633,10 +640,13 @@ impl<'a> W<'a> {
         out
     }
 
-    fn compute_cone(&self, d: Block, blk: &mut FxHashMap<Block, Vec<ConeDef>>) -> Cone {
+    fn compute_cone(&self, d: Block, m: &mut Cones) -> Cone {
         const MAX_CONE: usize = 64;
+        m.stamp += 1;
+        let Cones { blk, bmark, dparam, dres, stamp, .. } = m;
+        let stamp = *stamp;
         let mut order = vec![d];
-        let mut seen: FxHashSet<Block> = [d].into_iter().collect();
+        bmark[d] = (stamp, 0);
         let mut i = 0;
         let mut over = false;
         while i < order.len() {
@@ -653,7 +663,8 @@ impl<'a> W<'a> {
                 .branch_destination(&self.func.dfg.jump_tables, &self.func.dfg.exception_tables)
             {
                 let s = bc.block(&self.func.dfg.value_lists);
-                if seen.insert(s) {
+                if bmark[s].0 != stamp {
+                    bmark[s] = (stamp, order.len() as u32);
                     order.push(s);
                 }
             }
@@ -668,10 +679,10 @@ impl<'a> W<'a> {
             };
         }
         let n = order.len();
-        let mut midx: FxHashMap<Block, u32> = FxHashMap::default();
-        for (k, &b) in order.iter().enumerate() {
-            midx.insert(b, k as u32);
-        }
+        let midx = |b: Block| -> Option<u32> {
+            let (g, k) = bmark[b];
+            (g == stamp).then_some(k)
+        };
         // Local dominators (bit k set <=> order[k] on every d→u cone path).
         let full = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         let mut cdom = vec![full; n];
@@ -683,7 +694,7 @@ impl<'a> W<'a> {
                 let mut m = full;
                 let mut any = false;
                 for pr in self.cfg.pred_iter(u) {
-                    if let Some(&j) = midx.get(&pr.block) {
+                    if let Some(j) = midx(pr.block) {
                         m &= cdom[j as usize];
                         any = true;
                     }
@@ -707,23 +718,26 @@ impl<'a> W<'a> {
         // the scan, so nothing after the first is kept. Alias/def
         // resolution is stable for the whole plans phase, so each block's
         // uses are decoded once (`block_uses`).
-        let mut seen_def: FxHashSet<(bool, u32)> = FxHashSet::default();
         let mut kept = Vec::new();
         'cone: for (k, &u) in order.iter().enumerate() {
             let bu = blk.entry(u).or_insert_with(|| self.block_uses(u));
             for &def in bu.iter() {
-                let (db, key) = match def {
-                    ConeDef::Param(b) => (b, (false, b.as_u32())),
-                    ConeDef::Res(di, b) => (b, (true, di.as_u32())),
+                let db = match def {
+                    ConeDef::Param(b) | ConeDef::Res(_, b) => b,
                     ConeDef::Bad => {
                         kept.push(ConeUse { k: k as u32, def });
                         break 'cone;
                     }
                 };
-                if midx.get(&db).is_some_and(|&j| cdom[k] & (1 << j) != 0) {
+                if midx(db).is_some_and(|j| cdom[k] & (1 << j) != 0) {
                     continue;
                 }
-                if seen_def.insert(key) {
+                let first = match def {
+                    ConeDef::Param(b) => std::mem::replace(&mut dparam[b], stamp) != stamp,
+                    ConeDef::Res(di, _) => std::mem::replace(&mut dres[di], stamp) != stamp,
+                    ConeDef::Bad => unreachable!(),
+                };
+                if first {
                     kept.push(ConeUse { k: k as u32, def });
                 }
             }
