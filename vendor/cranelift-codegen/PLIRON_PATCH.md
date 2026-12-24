@@ -5595,3 +5595,13 @@ instead of `.iter().map(decode)`. std's `Map` has no `nth`, so the seventy
 arguments (jumpthread's dead-param worklist was quadratic in a block's
 parameter count). Same items, same order; test
 `pliron-clif-opt/tests/blockargs_nth.rs`.
+
+## aarch64 `movi` of a single-byte 32-bit lane: LSL before MSL (2026-12-23, unconditional)
+
+`ASIMDMovModImm::maybe_from_u64` tried the shifting-ones (MSL) forms
+first, so a 32-bit lane of `0x000000FF` (`splat 255`, a saturating
+`f32 -> u8` clamp) became `movi v.4s, #0, msl #8`. Same value as
+`movi v.4s, #0xff`, which LLVM emits, but valgrind's aarch64 decoder
+raises SIGILL on it: image's vectorized luma loop could not be measured
+under callgrind. A single non-zero byte now takes the LSL form; values
+only MSL can encode (`0x0000MMFF`, `0x00MMFFFF` with `MM != 0`) still use it.

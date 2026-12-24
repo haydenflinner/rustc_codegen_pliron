@@ -684,6 +684,21 @@ impl ASIMDMovModImm {
             ScalarSize::Size32 => {
                 let value = value as u32;
 
+                // PLIRON: a single non-zero byte takes the plain LSL form
+                // first, as LLVM does. `0x000000FF` also matches the MSL
+                // pattern below (`#0, msl #8`), which valgrind's aarch64
+                // decoder rejects (SIGILL), so every callgrind measurement
+                // of a loop splatting 255 died there.
+                for shift in (0..32).step_by(8) {
+                    if value != 0 && value & (0xFF << shift) == value {
+                        return Some(ASIMDMovModImm {
+                            imm: (value >> shift) as u8,
+                            shift,
+                            is_64bit: false,
+                            shift_ones: false,
+                        });
+                    }
+                }
                 // Value is of the form 0x00MMFFFF.
                 if value & 0xFF00FFFF == 0x0000FFFF {
                     let imm = (value >> 16) as u8;
@@ -1260,6 +1275,16 @@ mod test {
                 shift_ones: true,
             }),
             ASIMDMovModImm::maybe_from_u64(4390911, ScalarSize::Size32)
+        );
+        // PLIRON: `0xFF` is `#0xff, lsl #0`, not `#0, msl #8` (valgrind).
+        assert_eq!(
+            Some(ASIMDMovModImm {
+                imm: 0xff,
+                shift: 0,
+                is_64bit: false,
+                shift_ones: false,
+            }),
+            ASIMDMovModImm::maybe_from_u64(0xff, ScalarSize::Size32)
         );
     }
 }
