@@ -110,17 +110,23 @@ impl Uses {
 
     /// One histogram pass plus direct CSR scatter into `flat` — avoids
     /// allocating and repeatedly growing a 12-byte/use `(u32, Block, Inst)`
-    /// staging buffer.
+    /// staging buffer. The histogram pass records each use's resolved
+    /// index (4 bytes a use, `u32::MAX` closing each inst) so the scatter
+    /// replays them instead of walking `inst_values` and resolving
+    /// aliases a second time.
     pub fn build(func: &Function, mut extra: impl FnMut(Value, Block, Inst)) -> Self {
         let n = func.dfg.num_values();
         let mut off = vec![0u32; n + 1];
+        let mut seq: Vec<u32> = Vec::with_capacity(func.dfg.num_insts() * 3);
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
                 for v in func.dfg.inst_values(i) {
                     let v = func.dfg.resolve_aliases(v);
                     off[v.index() + 1] += 1;
                     extra(v, b, i);
+                    seq.push(v.index() as u32);
                 }
+                seq.push(u32::MAX);
             }
         }
         for i in 1..=n {
@@ -134,11 +140,16 @@ impl Uses {
             };
         }
         let mut flat = vec![(Block::new(0), Inst::new(0)); total];
+        let mut k = 0usize;
         for b in func.layout.blocks() {
             for i in func.layout.block_insts(b) {
-                for v in func.dfg.inst_values(i) {
-                    let idx = func.dfg.resolve_aliases(v).index();
-                    let p = &mut off[idx];
+                loop {
+                    let idx = seq[k];
+                    k += 1;
+                    if idx == u32::MAX {
+                        break;
+                    }
+                    let p = &mut off[idx as usize];
                     flat[*p as usize] = (b, i);
                     *p += 1;
                 }
