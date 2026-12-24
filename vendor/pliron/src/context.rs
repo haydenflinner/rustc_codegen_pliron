@@ -121,6 +121,10 @@ pub struct Context {
     /// PLIRON: per-`Context` intern table for operation attribute keys.
     pub(crate) attr_keys: RefCell<Vec<Identifier>>,
     pub(crate) attr_key_ids: RefCell<HMap<Identifier, u32>>,
+    /// PLIRON: `attr_key_ids` keyed on a static key's text address
+    /// ([Identifier::static_key]): the derived `get_attr_*` getters look up
+    /// the same `dict_key!` statics on every call.
+    pub(crate) attr_key_ptrs: RefCell<HMap<(usize, usize), u32>>,
     /// Registered [Dialect]s.
     pub(crate) dialects: HMap<DialectName, Dialect>,
     /// Storage for uniqued [TypeObj]s.
@@ -442,7 +446,7 @@ impl Context {
 
     /// PLIRON: intern an operation attribute key to a per-`Context` `u32`.
     pub(crate) fn intern_attr_key(&self, k: &Identifier) -> u32 {
-        if let Some(&id) = self.attr_key_ids.borrow().get(k) {
+        if let Some(id) = self.attr_key_id(k) {
             return id;
         }
         let mut keys = self.attr_keys.borrow_mut();
@@ -455,7 +459,15 @@ impl Context {
     /// PLIRON: look up an already-interned attribute key id without allocating.
     #[inline]
     pub(crate) fn attr_key_id(&self, k: &Identifier) -> Option<u32> {
-        self.attr_key_ids.borrow().get(k).copied()
+        let Some(sk) = k.static_key() else {
+            return self.attr_key_ids.borrow().get(k).copied();
+        };
+        if let Some(&id) = self.attr_key_ptrs.borrow().get(&sk) {
+            return Some(id);
+        }
+        let id = self.attr_key_ids.borrow().get(k).copied()?;
+        self.attr_key_ptrs.borrow_mut().insert(sk, id);
+        Some(id)
     }
 
     // PLIRON: `get_new_use_uid`/`use_counter` removed — use uids now
@@ -485,6 +497,7 @@ impl Default for Context {
             op_attr_pool: RefCell::new(Vec::new()),
             attr_keys: RefCell::new(Vec::new()),
             attr_key_ids: RefCell::new(HMap::default()),
+            attr_key_ptrs: RefCell::new(HMap::default()),
             dialects: HMap::default(),
             type_store: UniqueStore::default(),
             uniqued_any_store: UniqueStore::default(),

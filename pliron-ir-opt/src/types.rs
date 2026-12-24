@@ -164,6 +164,45 @@ pub fn struct_offsets(ctx: &Context, fields: &[TypeHandle], packed: bool) -> (Ve
     (offs, align_to(off, align), align)
 }
 
+/// One non-leading GEP index step on `ty`, without allocating.
+pub enum GepStep {
+    /// A struct field at this byte offset.
+    Field(u64),
+    /// An array or vector element of this size (the caller scales).
+    Elem(u64),
+}
+
+/// `ty` indexed by `c` as a GEP's second and later indices do: a struct's
+/// field `c` (its offset as `struct_offsets` lays it out; `None` when `c`
+/// is out of range), an array's or vector's element; `None` for any other
+/// type. The same answers as `classify` + `struct_offsets`.
+pub fn gep_step(ctx: &Context, ty: TypeHandle, c: i64) -> Option<(GepStep, TypeHandle)> {
+    let t = ty.deref(ctx);
+    if let Some(s) = t.downcast_ref::<StructType>() {
+        let packed = matches!(s.layout(), StructLayout::Packed);
+        let ci = c as usize;
+        let mut off = 0;
+        for (j, f) in s.fields().enumerate() {
+            let (sz, a) = size_align(ctx, f);
+            off = align_to(off, if packed { 1 } else { a });
+            if j == ci {
+                return Some((GepStep::Field(off), f));
+            }
+            off += sz;
+        }
+        return None;
+    }
+    if let Some(a) = t.downcast_ref::<ArrayType>() {
+        let e = a.elem_type();
+        return Some((GepStep::Elem(size_align(ctx, e).0), e));
+    }
+    if let Some(v) = t.downcast_ref::<VectorType>() {
+        let e = v.elem_type();
+        return Some((GepStep::Elem(size_align(ctx, e).0), e));
+    }
+    None
+}
+
 pub fn int_cl(w: u32) -> ClType {
     match w {
         0..=8 => clt::I8,

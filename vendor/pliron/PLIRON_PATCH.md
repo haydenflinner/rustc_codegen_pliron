@@ -139,3 +139,25 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   element size, not capacity) per arena and pool, divided by the live op
   count. `PLIRON_MEM_MARK`'s `ctxlen` marks in `src/cgupool.rs` print it
   (`docs/history/2026-12-21-compile-mem-fix.md`, item 3). Reporting only.
+- **Cheaper body cloning** (`src/irbuild/cloning.rs`, `src/operation.rs`,
+  `src/linked_list.rs`, `src/irbuild/{inserter,rewriter}.rs`, `src/value.rs`;
+  `docs/history/2026-12-23-clone-jt-cost.md`), all output-neutral:
+  - `IrMapping`'s hash tables hash only the key's ordinal (`ByOrd`), and the
+    dense table's hash fallback reserves for the expected count.
+  - `clone_blocks_into_pairs` returns `(source, clone)` op pairs in body
+    order; with `IrMapping::skip_top_ops` it does not record top-level ops
+    in the op map at all (the inliner finds its clones by position).
+  - `Operation::new_kid` takes an already interned kind id (a clone copies
+    its source's, `kind_id_in`); a region-less op gets an empty region span
+    without allocating; `rewrite_operands` skips `drop_operand_uses` when
+    the op has no operands.
+  - `linked_list::append_chain` and `Inserter::append_operations` link a
+    block's cloned ops in one pass (one container update, one link-table
+    borrow) instead of one `insert_after` each.
+  - `Value`'s `get_defnode_ref`/`get_defnode_mut` take one deref and one
+    pool borrow.
+- **Attribute key ids by static address** (`src/context.rs`,
+  `src/identifier.rs`): `attr_key_id` first looks up an `Identifier` built
+  from a `&'static str` (every `dict_key!` key the derived `get_attr_*`
+  getters pass) by its text's address and length, before hashing the
+  string. `Identifier::static_key`.

@@ -903,11 +903,11 @@ fn plan_lcssa_repair(
     f: Ptr<Operation>,
     body: &[Ptr<BasicBlock>],
     bset: &FxHashSet<Ptr<BasicBlock>>,
+    landing: &FxHashSet<Ptr<BasicBlock>>,
 ) -> Option<(
     Vec<(Ptr<BasicBlock>, Vec<Value>)>,
     Vec<(Ptr<Operation>, usize, Ptr<BasicBlock>)>,
 )> {
-    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(b, _)| b).collect();
     let mut uses: FxHashMap<Ptr<BasicBlock>, FxHashSet<Value>> = FxHashMap::default();
     let mut preds_map: FxHashMap<Ptr<BasicBlock>, Vec<(Ptr<BasicBlock>, Ptr<Operation>, usize)>> =
         FxHashMap::default();
@@ -1235,6 +1235,7 @@ fn detect_one_loop(
     st: &State,
     pure: &Pure,
     f: Ptr<Operation>,
+    landing: &FxHashSet<Ptr<BasicBlock>>,
 ) -> Option<LoopPlan> {
     let bs = blocks(ctx, f);
     let &entry = bs.first()?;
@@ -1249,7 +1250,6 @@ fn detect_one_loop(
             preds_map.entry(s).or_default().push(b);
         }
     }
-    let landing: FxHashSet<Ptr<BasicBlock>> = st.invokes.values_unordered().map(|&(b, _)| b).collect();
 
     // Process headers bottom-up in reverse RPO so innermost loops unroll first.
     for &h in dom.order.iter().rev() {
@@ -1442,7 +1442,7 @@ fn detect_one_loop(
             continue;
         }
 
-        let Some((repair, repair_edges)) = plan_lcssa_repair(ctx, st, &dom, f, &body, &bset) else {
+        let Some((repair, repair_edges)) = plan_lcssa_repair(ctx, st, &dom, f, &body, &bset, landing) else {
             continue;
         };
 
@@ -1796,15 +1796,34 @@ pub fn run_fn(
     images: &mut crate::constload::ImageCache,
     f: Ptr<Operation>,
 ) -> usize {
+    run_fn_with(ctx, st, pure, images, f, &mut None)
+}
+
+/// [`run_fn`] with the caller's landing-block set.
+/// `landing`: every invoke's landing block (`st.invokes`' values), the
+/// set the loop scan refuses. It was collected per scan, a pass over all
+/// of the CGU's invokes for each function with a loop; now the caller
+/// keeps it while `st` is unchanged and `run_fn` drops it once it has
+/// rewritten anything (an unroll and its cleanups).
+pub fn run_fn_with(
+    ctx: &mut Context,
+    st: &mut State,
+    pure: &Pure,
+    images: &mut crate::constload::ImageCache,
+    f: Ptr<Operation>,
+    landing: &mut Option<FxHashSet<Ptr<BasicBlock>>>,
+) -> usize {
     if !crate::cleanup::has_loop(ctx, f) {
         return 0;
     }
     let bname = crate::bisect_name(st, f);
     let mut unrolled = 0usize;
     for _ in 0..MAX_LOOPS_PER_FN {
-        let Some(plan) = detect_one_loop(ctx, st, pure, f) else {
+        let land = landing.get_or_insert_with(|| st.invokes.values_unordered().map(|&(b, _)| b).collect());
+        let Some(plan) = detect_one_loop(ctx, st, pure, f, land) else {
             break;
         };
+        *landing = None;
         if !crate::bisect_in("irunroll", &bname) {
             break;
         }
@@ -1846,8 +1865,9 @@ pub fn run(ctx: &mut Context, st: &mut State) -> usize {
     let pure = Pure::new();
     let mut images = crate::constload::ImageCache::default();
     let mut total = 0usize;
+    let mut landing = None;
     for f in funcs {
-        total += run_fn(ctx, st, &pure, &mut images, f);
+        total += run_fn_with(ctx, st, &pure, &mut images, f, &mut landing);
     }
     if total > 0
         && pliron_cfg::tracing_on()

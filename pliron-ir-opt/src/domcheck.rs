@@ -55,10 +55,18 @@ pub(crate) fn succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<Ba
     // live only on the terminator. Checking just the terminator left every
     // pad "unreachable": sroa-fwd then forwarded a store into cleanup code
     // the unwind edge reaches around it (scraper/selectors, 2026-10-22).
-    for op in b.deref(ctx).iter(ctx) {
-        v.extend(st.invokes.get(op).map(|&(l, _)| l));
+    // `push`, not `extend(Option)` (a `reserve` call per op); no walk at
+    // all when the CGU has no invokes; the terminator is the list's tail,
+    // not a second walk.
+    let bb = b.deref(ctx);
+    if !st.invokes.is_empty() {
+        for op in bb.iter(ctx) {
+            if let Some(&(l, _)) = st.invokes.get(op) {
+                v.push(l);
+            }
+        }
     }
-    if let Some(t) = b.deref(ctx).iter(ctx).last() {
+    if let Some(t) = bb.get_tail() {
         v.extend(t.deref(ctx).successors(ctx));
     }
     v
@@ -184,12 +192,33 @@ impl Dom {
         for (i, &o) in post.iter().enumerate() {
             rpo_of[o] = i;
         }
-        let mut preds = vec![Vec::new(); post.len()];
-        for (i, &o) in post.iter().enumerate() {
+        // Predecessors in one flat array (CSR), each block's in the order
+        // the per-block `Vec`s got them: no allocation per block.
+        let n = post.len();
+        let mut tgt: Vec<usize> = Vec::new();
+        let mut pstart = vec![0usize; n + 1];
+        for &o in &post {
             for &s in &smap[o] {
-                preds[rpo_of[ord[&s]]].push(i);
+                let t = rpo_of[ord[&s]];
+                tgt.push(t);
+                pstart[t + 1] += 1;
             }
         }
+        for b in 0..n {
+            pstart[b + 1] += pstart[b];
+        }
+        let mut fill = pstart.clone();
+        let mut pflat = vec![0usize; tgt.len()];
+        let mut e = 0;
+        for (i, &o) in post.iter().enumerate() {
+            for _ in 0..smap[o].len() {
+                let t = tgt[e];
+                e += 1;
+                pflat[fill[t]] = i;
+                fill[t] += 1;
+            }
+        }
+        let preds = |b: usize| &pflat[pstart[b]..pstart[b + 1]];
         let order: Vec<Ptr<BasicBlock>> = post.iter().map(|&o| bs[o]).collect();
         let mut idom = vec![usize::MAX; post.len()];
         idom[0] = 0;
@@ -198,7 +227,7 @@ impl Dom {
             changed = false;
             for b in 1..post.len() {
                 let mut new = usize::MAX;
-                for &p in &preds[b] {
+                for &p in preds(b) {
                     if idom[p] == usize::MAX {
                         continue;
                     }

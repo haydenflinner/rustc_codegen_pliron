@@ -46,6 +46,18 @@ impl Identifier {
         true
     }
 
+    /// PLIRON: `(address, length)` of the text of an identifier built from a
+    /// `&'static str` (every `ident!`/`dict_key!` key), `None` for an owned
+    /// one. Static text never moves or dies, so equal pairs mean equal text:
+    /// a lookup keyed on it skips hashing and comparing the string.
+    #[inline]
+    pub(crate) fn static_key(&self) -> Option<(usize, usize)> {
+        match &self.0 {
+            Cow::Borrowed(s) => Some((s.as_ptr() as usize, s.len())),
+            Cow::Owned(_) => None,
+        }
+    }
+
     /// Attempt to construct a new [Identifier] from a [String].
     /// Examples:
     /// ```

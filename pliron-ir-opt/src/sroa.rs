@@ -15,7 +15,7 @@ use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed, TypedHandle};
 use pliron::value::Value;
-use pliron_llvm::attributes::IntegerOverflowFlagsAttr;
+use pliron_llvm::attributes::{GepIndexAttr, IntegerOverflowFlagsAttr};
 use pliron_llvm::op_interfaces::{
     BinArithOp, CastOpInterface, CastOpWithNNegInterface, IntBinArithOpWithOverflowFlag,
 };
@@ -29,7 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::has_body;
 use crate::state::{ConstVal, State, mask};
-use crate::types::{TyK, classify, leaves, size_align, struct_offsets};
+use crate::types::{TyK, classify, leaves, size_align};
 
 /// The largest alloca sroa scalarizes (memcpyopt's `BIGTMP` rule reads it).
 pub(crate) const MAX_SIZE: u64 = 512;
@@ -122,30 +122,29 @@ pub fn const_int(ctx: &Context, st: &State, v: Value) -> Option<i128> {
 
 /// Constant byte offset of a GEP, if all indices are constant.
 pub fn gep_offset(ctx: &Context, st: &State, op: Ptr<Operation>) -> Option<i64> {
+    // Reads the index attribute in place (no `indices()` Vec) and a struct
+    // step's one field offset (no `classify` field Vec, no
+    // `struct_offsets` Vec): ~20 passes call this per GEP visit.
     let gep = Operation::get_op::<GetElementPtrOp>(op, ctx)?;
     let mut cur = gep.src_elem_type(ctx);
     let mut off: i64 = 0;
-    for (k, idx) in gep.indices(ctx).iter().enumerate() {
-        let c = match idx {
-            GepIndex::Constant(c) => *c as i128,
-            GepIndex::Value(v) => const_int(ctx, st, *v)?,
+    let ixs = gep.get_attr_llvm_gep_indices(ctx)?;
+    let opr = op.deref(ctx);
+    for (k, idx) in ixs.0.iter().enumerate() {
+        let c = match *idx {
+            GepIndexAttr::Constant(c) => c as i128,
+            GepIndexAttr::OperandIdx(i) => const_int(ctx, st, opr.get_operand(ctx, i))?,
         } as i64;
         if k == 0 {
             off = off.wrapping_add(c.wrapping_mul(size_align(ctx, cur).0 as i64));
             continue;
         }
-        match classify(ctx, cur) {
-            TyK::Struct(fs, packed) => {
-                let offs = struct_offsets(ctx, &fs, packed).0;
-                off += *offs.get(c as usize)? as i64;
-                cur = fs[c as usize];
-            }
-            TyK::Array(e, _) | TyK::Vector(e, _) => {
-                cur = e;
-                off = off.wrapping_add(c.wrapping_mul(size_align(ctx, e).0 as i64));
-            }
-            _ => return None,
-        }
+        let (step, next) = crate::types::gep_step(ctx, cur, c)?;
+        off = match step {
+            crate::types::GepStep::Field(fo) => off + fo as i64,
+            crate::types::GepStep::Elem(es) => off.wrapping_add(c.wrapping_mul(es as i64)),
+        };
+        cur = next;
     }
     Some(off)
 }
