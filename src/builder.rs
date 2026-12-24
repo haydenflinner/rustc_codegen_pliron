@@ -404,7 +404,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             let v = bx.call(llty, None, Some(abi), callee, return_slot, args, funclet, inst);
             let last = bx.st.borrow_mut().last_call.take();
             if let (Some(catch), Some(op)) = (catch, last) {
-                bx.st.borrow_mut().invokes.insert(op, (catch, false));
+                bx.st.borrow_mut().invokes.insert(&bx.cx.pctx.borrow(), op, (catch, false));
             }
             bx.mk_op(|c| BrOp::new(c, merge, if void { vec![] } else { vec![v] }));
         };
@@ -659,7 +659,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'tcx> {
         );
         let last = self.st.borrow_mut().last_call.take();
         if let Some(op) = last {
-            self.st.borrow_mut().invokes.insert(op, (catch, false));
+            self.st.borrow_mut().invokes.insert(&self.cx.pctx.borrow(), op, (catch, false));
         }
         self.br(then);
         r

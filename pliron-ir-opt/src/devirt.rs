@@ -418,7 +418,7 @@ fn guard(
             );
         }
         if let Some(u) = unwind {
-            st.invokes.insert(call, u);
+            st.invokes.insert(ctx, call, u);
         }
         leave(ctx, hit, call);
         if site_c.is_some() || st.prof.get(region.deref(ctx).get_parent_op()).is_some() {

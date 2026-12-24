@@ -148,6 +148,43 @@ impl Named for BasicBlock {
 }
 
 impl BasicBlock {
+    /// PLIRON: whether a tagged op ([Operation::tag]) may be linked in
+    /// `ptr`. `false` is exact: no tagged op is in the block. `true` may
+    /// be stale only on the safe side.
+    #[inline]
+    pub fn may_hold_tagged(ptr: Ptr<Self>, ctx: &Context) -> bool {
+        let c = ctx.block_tag_count.borrow();
+        if c.is_empty() {
+            return false;
+        }
+        let hi = (ptr.idx.ffi() >> 32) as u32;
+        matches!(c.get(crate::linked_list::links_index(ptr)), Some(&(h, n)) if h == hi && n != 0)
+    }
+
+    /// PLIRON: one tagged op linked into (`add`) or unlinked from `ptr`.
+    /// A count that would go below zero (an op unlinked from a block it
+    /// was never counted in: cannot happen) turns sticky instead.
+    pub(crate) fn tag_count_add(ptr: Ptr<Self>, ctx: &Context, add: bool) {
+        let i = crate::linked_list::links_index(ptr);
+        let hi = (ptr.idx.ffi() >> 32) as u32;
+        let mut c = ctx.block_tag_count.borrow_mut();
+        if c.len() <= i {
+            c.resize(i + 1, (0, 0));
+        }
+        let e = &mut c[i];
+        if e.0 != hi {
+            *e = (hi, 0);
+        }
+        if e.1 == u32::MAX {
+            return;
+        }
+        e.1 = if add {
+            e.1 + 1
+        } else {
+            e.1.checked_sub(1).unwrap_or(u32::MAX)
+        };
+    }
+
     /// Create a new Basic Block.
     pub fn new(
         ctx: &mut Context,

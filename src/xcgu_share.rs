@@ -814,7 +814,7 @@ fn mirror_state(
         }
         if let Some(&(catch, b)) = tst.invokes.get(sop) {
             let nc = *xc.bmap.get(&catch).unwrap_or(&catch);
-            dst_st.invokes.insert(dop, (nc, b));
+            dst_st.invokes.insert(dctx, dop, (nc, b));
         }
         if let Some(&x) = tst.ne_null.get(sop) {
             if let Some(&nx) = xc.vmap.get(&x) {

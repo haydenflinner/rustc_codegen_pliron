@@ -159,6 +159,53 @@ impl private::LinkedList for Operation {
     fn set_container(&mut self, container: Option<Ptr<BasicBlock>>) {
         self.block_links.parent_block = container;
     }
+    #[inline]
+    fn on_link(ctx: &Context, node: Ptr<Self>, container: Ptr<BasicBlock>) {
+        if Operation::is_tagged(node, ctx) {
+            BasicBlock::tag_count_add(container, ctx, true);
+        }
+    }
+    #[inline]
+    fn on_unlink(ctx: &Context, node: Ptr<Self>, container: Ptr<BasicBlock>) {
+        if Operation::is_tagged(node, ctx) {
+            BasicBlock::tag_count_add(container, ctx, false);
+        }
+    }
+}
+
+impl Operation {
+    /// PLIRON: tag `ptr` for the rest of its life. Every block keeps a
+    /// count of the tagged ops linked in it ([BasicBlock::may_hold_tagged]),
+    /// so a client that tags the ops it looks up per op (the backend tags
+    /// every invoke) can skip blocks that hold none. A tag is never
+    /// removed; an op allocated in the slot later starts untagged.
+    pub fn tag(ptr: Ptr<Self>, ctx: &Context) {
+        if Self::is_tagged(ptr, ctx) {
+            return;
+        }
+        {
+            let i = crate::linked_list::links_index(ptr);
+            let mut t = ctx.op_tag.borrow_mut();
+            if t.len() <= i {
+                t.resize(i + 1, 0);
+            }
+            t[i] = ptr.idx.ffi();
+        }
+        let container = crate::linked_list::LinkedList::get_container(&*ptr.deref(ctx));
+        if let Some(b) = container {
+            BasicBlock::tag_count_add(b, ctx, true);
+        }
+    }
+
+    /// PLIRON: whether [Operation::tag] was called on `ptr`.
+    #[inline]
+    pub fn is_tagged(ptr: Ptr<Self>, ctx: &Context) -> bool {
+        let t = ctx.op_tag.borrow();
+        if t.is_empty() {
+            return false;
+        }
+        t.get(crate::linked_list::links_index(ptr)) == Some(&ptr.idx.ffi())
+    }
 }
 
 impl LinkedList for Operation {

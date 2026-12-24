@@ -823,7 +823,7 @@ fn replace_call(
         old.replace_all_uses_with(ctx, &new);
     }
     if let Some(u) = st.invokes.remove(call) {
-        st.invokes.insert(nc, u);
+        st.invokes.insert(ctx, nc, u);
     }
     if let Some(e) = st.expect.remove(call) {
         st.expect.insert(nc, e);
@@ -1036,7 +1036,7 @@ fn replace_indirect_call(
     let new = nc.deref(ctx).get_result(ctx, 0);
     old.replace_all_uses_with(ctx, &new);
     if let Some(u) = st.invokes.remove(call) {
-        st.invokes.insert(nc, u);
+        st.invokes.insert(ctx, nc, u);
     }
     if let Some(e) = st.expect.remove(call) {
         st.expect.insert(nc, e);
@@ -1092,7 +1092,7 @@ fn replace_sequence(
             return false;
         };
         if let Some(u) = unwind {
-            st.invokes.insert(nc, u);
+            st.invokes.insert(ctx, nc, u);
         }
         created.push(nc);
     }

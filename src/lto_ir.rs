@@ -2361,7 +2361,7 @@ fn decode_body(
                 let lp = *blocks
                     .get(lp_idx as usize)
                     .ok_or_else(|| format!("bad invoke lp {lp_idx}"))?;
-                st.invokes.insert(op, (lp, is_catch));
+                st.invokes.insert(ctx, op, (lp, is_catch));
             }
             if so.flags & 1 != 0 {
                 st.volatile.insert(op);

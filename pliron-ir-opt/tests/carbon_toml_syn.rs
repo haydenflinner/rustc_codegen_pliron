@@ -2158,7 +2158,7 @@ builtin.module @m {
             .into_iter()
             .find(|&o| Operation::is_op::<CallOp>(o, ctx))
             .unwrap();
-        st.invokes.insert(inv_call, (inv_bbs[1], false));
+        st.invokes.insert(ctx, inv_call, (inv_bbs[1], false));
 
         let dyn_f = st.funcs["caller_dyn_rre"].op;
         let dyn_entry = blocks(ctx, dyn_f)[0];

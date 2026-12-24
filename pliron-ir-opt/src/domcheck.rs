@@ -33,6 +33,12 @@ fn mid_invoke(ctx: &Context, st: &State, f: Ptr<Operation>) -> Option<String> {
     for b in blocks(ctx, f) {
         let os = ops(ctx, b);
         for (i, &op) in os.iter().enumerate() {
+            if st.invokes.get(op).is_some() && !st.invokes.may_be_in(ctx, b) {
+                return Some(format!(
+                    "invoke {} in a block whose tag count says it holds none",
+                    pliron::operation::OpDbg { op, ctx }
+                ));
+            }
             if st.invokes.get(op).is_some() && i + 2 != os.len() {
                 return Some(format!(
                     "invoke {} has {} ops after it before the terminator; next: {}",
@@ -56,10 +62,10 @@ pub(crate) fn succs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<Ba
     // pad "unreachable": sroa-fwd then forwarded a store into cleanup code
     // the unwind edge reaches around it (scraper/selectors, 2026-10-22).
     // `push`, not `extend(Option)` (a `reserve` call per op); no walk at
-    // all when the CGU has no invokes; the terminator is the list's tail,
+    // all when the block holds no invoke (`Invokes::may_be_in`); the terminator is the list's tail,
     // not a second walk.
     let bb = b.deref(ctx);
-    if !st.invokes.is_empty() {
+    if st.invokes.may_be_in(ctx, b) {
         for op in bb.iter(ctx) {
             if let Some(&(l, _)) = st.invokes.get(op) {
                 v.push(l);
@@ -440,7 +446,7 @@ mod tests {
             .find(|&o| Operation::is_op::<CallOp>(o, ctx))
             .unwrap();
         let mut st = State::default();
-        st.invokes.insert(call, (pad, false));
+        st.invokes.insert(ctx, call, (pad, false));
         let dom = Dom::new(ctx, &st, f).unwrap();
         assert!(dom.contains(pad), "landing pad of a non-terminator invoke is unreachable");
         assert!(dom.dominates(entry, pad));

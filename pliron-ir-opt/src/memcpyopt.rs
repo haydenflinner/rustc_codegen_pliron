@@ -2860,6 +2860,7 @@ fn dead_after(
         };
         let mut stopped = false;
         let mut last = None;
+        let binv = st.invokes.may_be_in(ctx, b);
         while let Some(op) = cur {
             ops_seen += 1;
             if ops_seen > MAX_OPS {
@@ -2880,7 +2881,7 @@ fn dead_after(
                     break;
                 }
             }
-            if let Some(&(pad, _)) = st.invokes.get(op) {
+            if binv && let Some(&(pad, _)) = st.invokes.get(op) {
                 work.push((pad, None));
             }
             cur = op.get_next(ctx);
@@ -5094,6 +5095,7 @@ fn reached_after(
         };
         let mut last = None;
         let mut stopped = false;
+        let binv = st.invokes.may_be_in(ctx, b);
         while let Some(op) = cur {
             seen += 1;
             if seen > MAX_OPS {
@@ -5107,7 +5109,7 @@ fn reached_after(
                 stopped = true;
                 break;
             }
-            if let Some(&(pad, _)) = st.invokes.get(op) {
+            if binv && let Some(&(pad, _)) = st.invokes.get(op) {
                 work.push((pad, None));
             }
             cur = op.get_next(ctx);

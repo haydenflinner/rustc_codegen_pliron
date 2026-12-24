@@ -187,6 +187,50 @@ impl Extend<String> for SymSet {
     }
 }
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// `State::invokes`: call op -> (landing block, is catch_unwind catch-all).
+/// Reads go through `Deref` to the map. `insert` tags the key in its
+/// `Context` (`Operation::tag`), so `may_be_in` can answer "can block `b`
+/// hold an invoke" from the block's tag count instead of a probe per op.
+/// Nothing else tags ops; a removed key stays tagged, so `may_be_in`
+/// errs only toward a scan.
+#[derive(Clone, Debug, Default)]
+pub struct Invokes(ColMap<Ptr<Operation>, (Ptr<BasicBlock>, bool)>);
+
+impl Invokes {
+    /// Wrap an empty map (its dense or compact layout is kept).
+    pub fn with_map(m: ColMap<Ptr<Operation>, (Ptr<BasicBlock>, bool)>) -> Self {
+        assert!(m.is_empty(), "Invokes::with_map: keys would be untagged");
+        Invokes(m)
+    }
+    pub fn insert(
+        &mut self,
+        ctx: &Context,
+        k: Ptr<Operation>,
+        v: (Ptr<BasicBlock>, bool),
+    ) -> Option<(Ptr<BasicBlock>, bool)> {
+        Operation::tag(k, ctx);
+        self.0.insert(k, v)
+    }
+    pub fn remove(&mut self, k: Ptr<Operation>) -> Option<(Ptr<BasicBlock>, bool)> {
+        self.0.remove(k)
+    }
+    pub fn retain(&mut self, f: impl FnMut(&Ptr<Operation>) -> bool) {
+        self.0.retain(f)
+    }
+    /// Whether an op of `b` may be a key: `false` means none is.
+    #[inline]
+    pub fn may_be_in(&self, ctx: &Context, b: Ptr<BasicBlock>) -> bool {
+        !self.0.is_empty() && BasicBlock::may_hold_tagged(b, ctx)
+    }
+}
+
+impl core::ops::Deref for Invokes {
+    type Target = ColMap<Ptr<Operation>, (Ptr<BasicBlock>, bool)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 use smallvec::SmallVec;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -638,7 +682,7 @@ pub struct State {
     /// EII symbol aliases: (alias, aliasee, weak); emitted as extra object symbols.
     pub aliases: Vec<(String, String, bool)>,
     /// call op → (landing block, is catch_unwind catch-all)
-    pub invokes: ColMap<Ptr<Operation>, (Ptr<BasicBlock>, bool)>,
+    pub invokes: Invokes,
     /// Direct `write_str` calls fmtfast substituted for an indirect
     /// `core::fmt::write` expansion. `inline::devirt` seeds the following
     /// devirt-inline round with them: semantically they are freshly

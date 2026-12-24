@@ -176,7 +176,7 @@ fn constbr_erases_constant_decided_panic_blocks() {
         .find(|&op| Operation::is_op::<pliron_llvm::ops::CallOp>(op, ctx))
         .unwrap();
     let pad = pliron_ir_opt::inline::blocks(ctx, cop)[1];
-    st.invokes.insert(call, (pad, false));
+    st.invokes.insert(ctx, call, (pad, false));
     // Before the sweep: the dead panic call keeps `callee` may-unwind and
     // the invoke edge stays.
     pliron_ir_opt::nounwind::run(ctx, &mut st);
@@ -190,4 +190,38 @@ fn constbr_erases_constant_decided_panic_blocks() {
     pliron_ir_opt::nounwind::run(ctx, &mut st);
     assert!(st.funcs["callee"].nounwind, "clean body must prove nounwind");
     assert!(st.invokes.get(call).is_none(), "invoke of a nounwind callee must convert");
+}
+
+/// `Invokes::may_be_in` follows an invoke's op through unlink and relink:
+/// `false` must mean no key is linked in the block (the block walks of
+/// `domcheck::succs`, `inline::bsuccs` and memcpyopt skip such blocks).
+#[test]
+fn invoke_tags_follow_the_op_between_blocks() {
+    let ctx = &mut Context::new();
+    let m = parse_from_str(spaced(Operation::top_level_parser()), ctx, NOUNWIND_SRC).expect("parse");
+    let m = Operation::get_op::<ModuleOp>(m, ctx).unwrap().get_operation();
+    let mut st = populate(ctx, m);
+    let cop = st.funcs["caller"].op;
+    let bs = pliron_ir_opt::inline::blocks(ctx, cop);
+    let call = bs
+        .iter()
+        .flat_map(|&b| pliron_ir_opt::inline::ops(ctx, b))
+        .find(|&op| Operation::is_op::<pliron_llvm::ops::CallOp>(op, ctx))
+        .unwrap();
+    let home = call.deref(ctx).get_parent_block().unwrap();
+    let other = *bs.iter().find(|&&b| b != home).unwrap();
+    assert!(bs.iter().all(|&b| !st.invokes.may_be_in(ctx, b)), "nothing tagged yet");
+    st.invokes.insert(ctx, call, (other, false));
+    assert!(st.invokes.may_be_in(ctx, home), "tagged while linked counts at once");
+    assert!(!st.invokes.may_be_in(ctx, other));
+    call.unlink(ctx);
+    assert!(!st.invokes.may_be_in(ctx, home), "unlink drops the count");
+    let t = pliron_ir_opt::inline::ops(ctx, other).last().copied().unwrap();
+    call.insert_before(ctx, t);
+    assert!(st.invokes.may_be_in(ctx, other), "relink counts in the new block");
+    assert!(!st.invokes.may_be_in(ctx, home));
+    // A removed key stays tagged: `may_be_in` errs toward a scan.
+    st.invokes.remove(call);
+    st.invokes.insert(ctx, call, (home, false));
+    assert!(st.invokes.may_be_in(ctx, other));
 }

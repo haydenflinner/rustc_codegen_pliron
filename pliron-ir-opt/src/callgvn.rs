@@ -821,7 +821,7 @@ mod tests {
             !writes_impl(&ctx, &st, op, &FxHashSet::default()),
             "plain call to nowrite=false does not write on normal continuation"
         );
-        st.invokes.insert(op, (pad, false));
+        st.invokes.insert(&ctx, op, (pad, false));
         assert!(
             writes_impl(&ctx, &st, op, &FxHashSet::default()),
             "invoke of nowrite=false may write before landing pad"

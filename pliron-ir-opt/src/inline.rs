@@ -647,6 +647,7 @@ fn callee_info(
     let condbr_tid = <CondBrOp as Op>::get_concrete_op_info().1;
     let switch_tid = <SwitchOp as Op>::get_concrete_op_info().1;
     for b in blocks_iter(ctx, f.op) {
+        let binv = st.invokes.may_be_in(ctx, b);
         let mut bn = 0usize;
         let mut panic_block = false;
         for op in b.deref(ctx).iter(ctx) {
@@ -685,7 +686,7 @@ fn callee_info(
             {
                 return None;
             }
-            eh |= st.invokes.contains(op) || intr.is_some_and(|s| s.starts_with("pliron.eh"));
+            eh |= (binv && st.invokes.contains(op)) || intr.is_some_and(|s| s.starts_with("pliron.eh"));
             if tid == call_tid {
                 let c = CallOp::from_operation(op);
                 ncalls += 1;
@@ -1433,8 +1434,12 @@ fn bsuccs(ctx: &Context, st: &State, b: Ptr<BasicBlock>) -> Vec<Ptr<BasicBlock>>
     let mut v = Vec::new();
     // Invokes are non-terminator CallOps — they need the whole block scan;
     // successor lists live only on the terminator (`iter().last()` is O(1)).
-    for op in b.deref(ctx).iter(ctx) {
-        v.extend(st.invokes.get(op).map(|&(l, _)| l));
+    if st.invokes.may_be_in(ctx, b) {
+        for op in b.deref(ctx).iter(ctx) {
+            if let Some(&(l, _)) = st.invokes.get(op) {
+                v.push(l);
+            }
+        }
     }
     if let Some(t) = b.deref(ctx).iter(ctx).last() {
         v.extend(t.deref(ctx).successors(ctx));
@@ -4904,7 +4909,7 @@ pub fn devirt(ctx: &mut Context, st: &mut State) -> (FxHashSet<Ptr<Operation>>, 
                     st.inline_hist.insert(nc, h);
                 }
                 if let Some(u) = st.invokes.remove(c) {
-                    st.invokes.insert(nc, u);
+                    st.invokes.insert(ctx, nc, u);
                 }
                 if let Some(e) = st.expect.remove(c) {
                     st.expect.insert(nc, e);
@@ -6627,9 +6632,9 @@ fn inline_call_impl(
                 // the catch (LLVM's landingpad clause merging).
                 let catch = catch || unwind.is_some_and(|u| u.1);
                 st.invokes
-                    .insert(new, (map.lookup_block(lp).unwrap(), catch));
+                    .insert(ctx, new, (map.lookup_block(lp).unwrap(), catch));
             } else if let Some(u) = unwind {
-                st.invokes.insert(new, u);
+                st.invokes.insert(ctx, new, u);
                 fresh_invokes.push(new);
             }
         }

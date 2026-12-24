@@ -498,7 +498,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
                     self.st.borrow_mut().last_call = None;
                     self.call_raw(fty, try_fn, &[data], Default::default());
                     let op = self.st.borrow_mut().last_call.take().unwrap();
-                    self.st.borrow_mut().invokes.insert(op, (catch, true));
+                    self.st.borrow_mut().invokes.insert(&self.cx.pctx.borrow(), op, (catch, true));
                     self.br(then);
                     self.switch_to_block(then);
                     let z = self.const_i32(0);

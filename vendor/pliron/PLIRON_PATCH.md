@@ -161,3 +161,15 @@ compile time and peak memory. Each is marked `PLIRON:` in the source
   from a `&'static str` (every `dict_key!` key the derived `get_attr_*`
   getters pass) by its text's address and length, before hashing the
   string. `Identifier::static_key`.
+- **Tagged ops and per-block tag counts** (`src/linked_list.rs`,
+  `src/context.rs`, `src/operation.rs`, `src/basic_block.rs`): an op can be
+  tagged (`Operation::tag`, `Operation::is_tagged`), and each block counts
+  the tagged ops linked in it (`BasicBlock::may_hold_tagged`). The count
+  follows the op through the `LinkedList` hooks `on_link`/`on_unlink`
+  (default no-ops, called by every container change in `linked_list.rs`).
+  The op tag stores the op's full pointer, so a reused arena slot is not
+  tagged; the block count is keyed by the block's pointer the same way and
+  goes sticky (always "may hold") on an underflow. A tag is never cleared,
+  so the count is an upper bound. pliron-ir-opt's `state::Invokes` tags
+  every invoke key, so block walks probe the invoke map only in blocks that
+  may hold one (`docs/history/2026-12-23-invoke-tags-jtdirty-census.md`).

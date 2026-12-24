@@ -193,7 +193,7 @@ pub fn dead_args(ctx: &mut Context, st: &mut State) {
             }
             st.calls.insert(nc, info);
             if let Some(u) = st.invokes.remove(c) {
-                st.invokes.insert(nc, u);
+                st.invokes.insert(ctx, nc, u);
             }
             if st.last_call == Some(c) {
                 st.last_call = Some(nc);
@@ -399,7 +399,7 @@ fn rewrite(
         }
         st.calls.insert(nc, info);
         if let Some(u) = st.invokes.remove(c) {
-            st.invokes.insert(nc, u);
+            st.invokes.insert(ctx, nc, u);
         }
         if st.last_call == Some(c) {
             st.last_call = Some(nc);

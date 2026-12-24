@@ -32,6 +32,22 @@ pub(crate) mod private {
         fn set_container(&mut self, container: Option<Ptr<Self::ContainerType>>)
         where
             Self: super::LinkedList;
+        /// PLIRON: `node` was just linked into `container`. Every link
+        /// path (`insert_*`, `append_chain`) calls it; nothing else sets
+        /// a container.
+        #[inline]
+        fn on_link(_ctx: &Context, _node: Ptr<Self>, _container: Ptr<Self::ContainerType>)
+        where
+            Self: super::LinkedList,
+        {
+        }
+        /// PLIRON: `node` was just unlinked from `container`.
+        #[inline]
+        fn on_unlink(_ctx: &Context, _node: Ptr<Self>, _container: Ptr<Self::ContainerType>)
+        where
+            Self: super::LinkedList,
+        {
+        }
     }
 }
 
@@ -345,6 +361,7 @@ pub fn append_chain<T: LinkedList>(container: Ptr<T::ContainerType>, ctx: &Conte
     }
     for n in nodes {
         n.deref_mut(ctx).set_container(Some(container));
+        T::on_link(ctx, *n, container);
     }
 }
 
@@ -419,6 +436,7 @@ where
             links.set_prev(Some(mark));
         });
         self.deref_mut(ctx).set_container(Some(container));
+        T::on_link(ctx, *self, container);
     }
 
     /// Insert self before mark.
@@ -448,6 +466,7 @@ where
             links.set_next(Some(mark));
         });
         self.deref_mut(ctx).set_container(Some(container));
+        T::on_link(ctx, *self, container);
     }
 
     /// Insert self as the head of the list.
@@ -467,6 +486,7 @@ where
         update_links(ctx, *self, |links| links.set_next(head));
         private::ContainsLinkedList::set_head(&mut (*container_ref), Some(*self));
         self.deref_mut(ctx).set_container(Some(container));
+        T::on_link(ctx, *self, container);
     }
 
     /// Insert self as the tail of the list.
@@ -486,6 +506,7 @@ where
         update_links(ctx, *self, |links| links.set_prev(tail));
         private::ContainsLinkedList::set_tail(&mut (*container_ref), Some(*self));
         self.deref_mut(ctx).set_container(Some(container));
+        T::on_link(ctx, *self, container);
     }
 
     /// Is this node part of a linked list?
@@ -531,6 +552,7 @@ where
             l.set_prev(None);
         });
         self.deref_mut(ctx).set_container(None);
+        T::on_unlink(ctx, *self, container);
     }
 }
 

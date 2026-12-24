@@ -151,14 +151,13 @@ impl<'tcx> CodegenCx<'tcx> {
                 } else {
                     pliron::cols::ColMap::new_dense()
                 },
-                invokes: if matches!(
-                    pliron_cfg::env_get("PLIRON_COLMAP_HASH_HOT"),
-                    Some("1" | "2" | "3")
-                ) {
-                    pliron::cols::ColMap::default()
-                } else {
-                    pliron::cols::ColMap::new_dense()
-                },
+                invokes: pliron_ir_opt::state::Invokes::with_map(
+                    if matches!(pliron_cfg::env_get("PLIRON_COLMAP_HASH_HOT"), Some("1" | "2" | "3")) {
+                        pliron::cols::ColMap::default()
+                    } else {
+                        pliron::cols::ColMap::new_dense()
+                    },
+                ),
                 ..State::default()
             }),
             const_allocs: Default::default(),

@@ -91,6 +91,12 @@ pub struct Context {
     /// See [crate::linked_list::NodeLinks].
     pub(crate) op_links: RefCell<Vec<crate::linked_list::NodeLinks<Operation>>>,
     pub(crate) block_links: RefCell<Vec<crate::linked_list::NodeLinks<BasicBlock>>>,
+    /// PLIRON: tagged operations ([Operation::tag]): slot `i` holds the
+    /// tagged op's full `ArenaIndex` bits, so a reused slot reads untagged.
+    pub(crate) op_tag: RefCell<Vec<u64>>,
+    /// PLIRON: per block slot `(version bits, tagged ops linked in it)`
+    /// ([BasicBlock::may_hold_tagged]); `u32::MAX` is a sticky "unknown".
+    pub(crate) block_tag_count: RefCell<Vec<(u32, u32)>>,
     /// PLIRON: dense dispatch table for [Operation] — `tag` is
     /// `ArenaIndex::ffi()` (0 = vacant), `kind_id` indexes `op_kind_table`
     /// (parallel `Vec<u64>` + `Vec<u16>` = 10 B/slot vs 32 B/slot inline
@@ -485,6 +491,8 @@ impl Default for Context {
             regions: Arena::default(),
             op_links: RefCell::new(Vec::new()),
             block_links: RefCell::new(Vec::new()),
+            op_tag: RefCell::new(Vec::new()),
+            block_tag_count: RefCell::new(Vec::new()),
             op_kind_tags: Vec::new(),
             op_kind_ids: Vec::new(),
             op_kind_table: Vec::new(),
