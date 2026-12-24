@@ -931,6 +931,22 @@ time, memory, code size, stack frames) in ~20 min and writes
   aarch64 `fcvtzu; cmp; csel; cmp; csel` -> `fcvtzu`. image exact 1.2177x
   -> 1.1681x (`horizontal_sample` -10.6M); held-out blind-sig -0.18%, the
   rest within 1k. Tests `pliron-clif-opt/tests/satclamp.rs`.
+- `PLIRON_ELABKEEP_FC=1` (opt-in, vendored elaborator, 2026-12-23) —
+  `ELABKEEP_C2` for float constants: an `f32const`/`f64const` that is not
+  zero or an aarch64 `fmov` immediate (255.0: `mov w, #imm; fmov s, w`)
+  keeps the pipeline's hoist instead of being rematerialized at each use
+  (image's per-pixel clamp and `< 256.0` test, four times a pixel). image
+  exact 1.1681x -> 1.1549x; held-out compression -0.03%, the rest within
+  3k.
+- `PLIRON_RANGECHK=1` (opt-in, 2026-12-23) — step `rangechk` after
+  `satclamp`: `&v[s..s + K]`'s `s > s + K` and `s + K > len` checks, both
+  to the panic (or to identical cold blocks: edge sinking copies the
+  panic's stores), are one `(s | (K - 1)) >= len` when `K` is a power of
+  two and `s` a multiple of `K` (exact, the wrapping `s` included; LLVM's
+  `bfi`/`orr` form). `K` may be a parameter every edge passes the same
+  constant. image's `get_pixel`/`put_pixel` on every resampler tap: image
+  exact 1.1549x -> 1.1077x; held-out within noise. Tests
+  `pliron-clif-opt/tests/rangechk.rs`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

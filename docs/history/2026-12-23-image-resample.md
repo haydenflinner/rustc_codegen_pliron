@@ -72,3 +72,28 @@ Still in that tail: the float constants 255.0 and 256.0 are
 rematerialized (`mov w, #imm; fmov s, w`) at every use, four times a
 pixel; LLVM keeps them in registers. And `clamp`'s `t < 0` stays a branch
 (LLVM: `fcsel` twice, the select on `t < 0` after `frinta`).
+
+## `PLIRON_ELABKEEP_FC` and `PLIRON_RANGECHK`
+
+The constants: the elaborator rematerializes a constant at each use and
+`ELABKEEP_C2` (integers) keeps a two-instruction one hoisted; floats had no
+such rule. `PLIRON_ELABKEEP_FC` prices `f32const`/`f64const` (zero and
+`fmov` immediates cost one) and keeps the rest where the pipeline hoisted
+them. Tail repro 131.7M -> 123.7M (LLVM 120.8M); image exact 1.1681x ->
+1.1549x (`horizontal_sample` 94.4M -> 91.1M). Held-out compression
+-0.032%, the rest within 3k.
+
+The slice checks: `get_pixel`'s `&data[i..i + 4]` is `i > i + 4` (the end
+wrapped) and then `i + 4 > len`, two compares and branches to one panic;
+LLVM emits `(i | 3) >= len`. That is exact whenever `K` is a power of two
+and `i` a multiple of `K`: without wrap `i | (K - 1)` is `i + K - 1`, and
+the one `i` whose end wraps, `2^64 - K`, has `i | (K - 1)` all ones. Step
+`rangechk` merges the two when the second check's block is reached from
+the first only, does nothing else, and fails the same way (the same block,
+or identical cold blocks: edge sinking had copied the panic message's two
+stores onto each failing edge). Loop rotation had left the `4` a header
+parameter every edge passes the same constant; the step reads through
+that. Vertical repro 1.075G -> 1.006G (LLVM 0.946G); image exact 1.1549x
+-> **1.1077x** (`horizontal_sample` 91.1M -> 85.4M, `resize` 67.4M ->
+62.7M, `filter_symmetric_row` 9.1M -> 8.2M). Held-out: blind-sig +0.097%
+(allocator and ChaCha paths, `sub2`), the rest within 1.1k.
