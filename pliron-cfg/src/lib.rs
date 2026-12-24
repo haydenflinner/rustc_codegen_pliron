@@ -612,6 +612,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // `heldout` 8-app non-PGO: `ins 1.0002x`, `wall 0.9700x`, `cyc 1.0044x`.
     // Off switch: `PLIRON_INLINE_LOOPCOMB=0`.
     "PLIRON_INLINE_LOOPCOMB",
+    // 2026-12-24: `PLIRON_INLINE_MOVE`: the body of a callee whose last site
+    // is being inlined (the deadfree sweep erases it next) moves into the
+    // caller instead of being cloned. Compile time only, objects identical
+    // (regex-syntax native and wasm32, regex-automata, syn, polars_core).
+    // polars_core insn:u -2.0%, regex-syntax -1.3%, syn -1.0%.
+    // Off switch: `PLIRON_INLINE_MOVE=0`.
+    "PLIRON_INLINE_MOVE",
     // 2026-12-20: `PLIRON_INLINE_SWITCHSHAPE`: prevent bottom-up self-blinding
     // on large-enum `derive(Clone)` bodies (`Token::clone` <- `CowRcStr::clone`).
     // (1) `param_uses` takes `max` instead of `sum` across mutually-exclusive
