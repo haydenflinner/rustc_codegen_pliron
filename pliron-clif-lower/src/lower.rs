@@ -8001,6 +8001,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
     /// (`tests/parity/umaxp.rs`). `PLIRON_NEON_PAIRWISE=0` keeps the call.
     fn neon_pairwise(&mut self, sym: &str, args: &[ir::Value]) -> Option<ir::Value> {
         let (opn, ty) = sym.strip_prefix("__pliron_llvm_aarch64_neon_")?.split_once('_')?;
+        if matches!(opn, "uaddlp" | "saddlp" | "uadalp" | "sadalp") {
+            return self.neon_addlp(opn, ty, args);
+        }
         let (lane_ty, lb) = match ty {
             "v16i8" => (clt::I8X16, 1usize),
             "v8i16" => (clt::I16X8, 2),
@@ -8038,6 +8041,46 @@ impl<'a, 'b> FnLower<'a, 'b> {
             "sminp" => self.b.ins().smin(e, o),
             _ => self.b.ins().iadd(e, o),
         })
+    }
+
+    /// `llvm.aarch64.neon.{u,s}addlp` (pairwise add long: lane `j` of the
+    /// result is `x[2j] + x[2j+1]` widened) and `{u,s}adalp` (the same
+    /// added to an accumulator), on 128-bit vectors, inline as
+    /// `iadd_pairwise(widen_low x, widen_high x)`, which the aarch64 backend
+    /// lowers to one `uaddlp`/`saddlp`. simd-adler32's NEON `update` called
+    /// the stubs once per 16 bytes (`PLIRON_NEON_ADDLP=0` keeps the call).
+    fn neon_addlp(&mut self, opn: &str, ty: &str, args: &[ir::Value]) -> Option<ir::Value> {
+        static ON: pliron_cfg::EnvMemo<bool> =
+            pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_NEON_ADDLP", "1"));
+        if self.wasm || !*ON {
+            return None;
+        }
+        let (wide, narrow) = match ty {
+            "v8i16_v16i8" => (clt::I16X8, clt::I8X16),
+            "v4i32_v8i16" => (clt::I32X4, clt::I16X8),
+            _ => return None,
+        };
+        let acc = opn.ends_with("alp");
+        let x = match (acc, args) {
+            (false, &[x]) => x,
+            (true, &[_, x]) => x,
+            _ => return None,
+        };
+        if self.b.func.dfg.value_type(x) != narrow
+            || (acc && self.b.func.dfg.value_type(args[0]) != wide)
+        {
+            return None;
+        }
+        let (lo, hi) = if opn.starts_with('u') {
+            (self.b.ins().uwiden_low(x), self.b.ins().uwiden_high(x))
+        } else {
+            (self.b.ins().swiden_low(x), self.b.ins().swiden_high(x))
+        };
+        let p = self.b.ins().iadd_pairwise(lo, hi);
+        if !acc {
+            return Some(p);
+        }
+        Some(self.b.ins().iadd(args[0], p))
     }
 
     fn set(&mut self, op: Ptr<Operation>, vals: Vals) {

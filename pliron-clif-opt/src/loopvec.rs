@@ -98,6 +98,54 @@ fn vec_op_ok(op: Opcode, elem: Type) -> bool {
     }
 }
 
+/// `PLIRON_VEC_LAST`: header param `p` (index `j`) is a "last value": every
+/// latch passes the same value `x`, defined by an instruction of the loop
+/// body whose block dominates every latch (computed on every trip), and no
+/// instruction of the loop reads `p`. Returns `x` and its definition.
+fn last_value(func: &Function, dt: &DominatorTree, info: &Info, p: Value, j: usize) -> Option<(Value, Inst)> {
+    let mut x = None;
+    for &e in &info.latches {
+        let a = *edge_args(func, e).get(j)?;
+        if a == p || x.is_some_and(|y| y != a) {
+            return None;
+        }
+        x = Some(a);
+    }
+    let x = x?;
+    let ValueDef::Result(xi, _) = func.dfg.value_def(x) else { return None };
+    let xb = func.layout.inst_block(xi)?;
+    if !info.body.contains(&xb) || func.dfg.value_type(x) != func.dfg.value_type(p) {
+        return None;
+    }
+    // Computed on every trip that reaches a latch: `x`'s block dominates
+    // them (a path from the header to a latch around it, prefixed by the
+    // loop's entry, would be a path from the function entry).
+    for &e in &info.latches {
+        if !dt.block_dominates(xb, func.layout.inst_block(e.inst)?) {
+            return None;
+        }
+    }
+    for &b in &info.body {
+        for i in func.layout.block_insts(b) {
+            if func.dfg.inst_args(i).iter().any(|&a| func.dfg.resolve_aliases(a) == p) {
+                return None;
+            }
+            let n = func.dfg.insts[i]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                .len();
+            for slot in 0..n {
+                let e = Edge { inst: i, slot };
+                let to = edge_dest(func, e);
+                // Only the latches pass `p`, back into its own slot.
+                if edge_args(func, e).iter().enumerate().any(|(k, &a)| a == p && !(to == info.h && k == j)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((x, xi))
+}
+
 /// A constant trip count; with `PLIRON_VEC_TRIPLIN=1` also a difference of
 /// two offsets of one value (`chunks_exact(32)`'s `(p + 32) - p`).
 fn trip_eval(func: &Function, iters: &Ins) -> Option<i64> {
@@ -115,6 +163,15 @@ fn trip_eval(func: &Function, iters: &Ins) -> Option<i64> {
 fn phiroot_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_PHIROOT", "1"));
+    *ON
+}
+
+/// `PLIRON_VEC_LAST=1`: a header parameter that every latch sets to one
+/// lane value and that nothing in the loop reads (the loop's last element,
+/// read past the loop) is carried as the last lane of that value.
+fn last_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_LAST", "1"));
     *ON
 }
 
@@ -357,6 +414,9 @@ struct Reduc {
     /// `Some(k)` for `band(band(acc, k), d)` (`PLIRON_LOOPVEC_BAND1=1`): the
     /// constant mask commutes to the final scalar reduction fold.
     post_mask: Option<i64>,
+    /// `PLIRON_VEC_LAST`: the parameter is the last iteration's `delta`
+    /// (`ordered`; each vector group takes its last lane, `op` unused).
+    last: bool,
 }
 
 /// A conditional-update predicate, planned to evaluate per lane: `insts` are
@@ -1626,6 +1686,23 @@ fn plan(
         // — `filter`-style folds, masked lane-wise). `aux` is an extra inst
         // allowed to read `acc`; `cond` carries (predicate, invert) for the
         // conditional form.
+        if last_on() && let Some((x, xi)) = last_value(func, dt, &info, p, j) {
+            reducs.push(Reduc {
+                idx: j,
+                op: Opcode::Nop,
+                delta: x,
+                aty: func.dfg.value_type(p),
+                widen: None,
+                vb: 128,
+                cond: None,
+                upd: xi,
+                aux: Vec::new(),
+                ordered: true,
+                post_mask: None,
+                last: true,
+            });
+            continue;
+        }
         let mut cx = AccCx::new(func, facts, &info, p);
         let mut upd: Option<(Inst, Opcode, Value, Vec<Inst>, Vec<(Value, bool)>)> = None;
         // Leaf arms of the value fed back on every latch: `(src, passes
@@ -1877,7 +1954,7 @@ fn plan(
                         .iter()
                         .all(|&r| !used.contains(&func.dfg.resolve_aliases(r))))
             });
-        if bad_use || reducs.len() >= 2 {
+        if bad_use || reducs.iter().filter(|r| !r.last).count() >= 2 {
             if pliron_cfg::tracing_on()
                 && tracing::enabled!(target: "pliron::loopvec", tracing::Level::DEBUG)
             {
@@ -1992,6 +2069,7 @@ fn plan(
             aux,
             ordered,
             post_mask,
+            last: false,
         });
     }
     if !other_ok {
@@ -6211,6 +6289,11 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
                     r.delta,
                     0,
                 );
+                if r.last {
+                    // The group's last element is the newest value.
+                    ord_accs[k] = pos.ins().extractlane(vd, (p.vf - 1) as u8);
+                    continue;
+                }
                 let mut acc = ord_accs[k];
                 for l in 0..p.vf {
                     let lane = pos.ins().extractlane(vd, l as u8);

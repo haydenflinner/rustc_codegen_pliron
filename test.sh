@@ -560,6 +560,37 @@ t_pngchunk() {
   if echo "$body" | sed '/uhadd/q' | grep -q ccmp; then echo "pngchunk: avg's chunk loop keeps a runtime overlap test" >&2; return 1; fi
 }
 
+t_veclast() {
+  # PLIRON_VEC_LAST: loopvec takes loops with a value read past the loop
+  # (a header param every latch sets to one lane value, read by nothing in
+  # the loop) and carries the last lane of each vector group. Output equals
+  # stock with the knob off and on, at -O under the verifier.
+  rustc --edition 2021 -O tests/veclast/main.rs -o $out/veclast-stock$exe || return 1
+  local e
+  for e in "PLIRON_VEC_LAST=0" "PLIRON_VEC_LAST=1"; do
+    env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/veclast/main.rs -o $out/veclast$exe || return 1
+    diff <($out/veclast-stock$exe) <($out/veclast$exe) || { echo "veclast: [$e] differs from stock" >&2; return 1; }
+  done
+}
+
+t_addlp() {
+  # PLIRON_NEON_ADDLP: `vpaddlq_*`/`vpadalq_*` (simd-adler32's NEON update)
+  # are `iadd_pairwise` of the widened halves, one `uaddlp`/`saddlp`, not a
+  # call to the stub. Output equals stock with the knob off and on, under the
+  # verifier; on aarch64 no call to an `addlp` stub is left.
+  rustc --edition 2021 -O tests/addlp/main.rs -o $out/addlp-stock$exe || return 1
+  local e
+  for e in "PLIRON_NEON_ADDLP=0" "PLIRON_NEON_ADDLP=1"; do
+    env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/addlp/main.rs -o $out/addlp$exe || return 1
+    diff <($out/addlp-stock$exe) <($out/addlp$exe) || { echo "addlp: [$e] differs from stock" >&2; return 1; }
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-apple-*) ;; *) return 0 ;; esac
+  PLIRON_NEON_ADDLP=1 rustc $BE --edition 2021 -O --emit=obj tests/addlp/main.rs -o $out/addlp.o || return 1
+  local calls
+  calls=$(objdump -dr --no-show-raw-insn $out/addlp.o | grep -cE "BRANCH26.*(addlp|adalp)" || true)
+  [ "$calls" = 0 ] || { echo "addlp: $calls stub calls left" >&2; return 1; }
+}
+
 t_ldn() {
   # Interleaved pixel loops (image's `cicp` conversions): PLIRON_A64_LDN
   # makes loopvec's shuffled interleave groups `ld3`/`ld4`/`st3`/`st4`
@@ -3337,6 +3368,8 @@ want slpacc && t_slpacc
 want slpbytes && t_slpbytes
 want pngchunk && t_pngchunk
 want ldn && t_ldn
+want addlp && t_addlp
+want veclast && t_veclast
 want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr

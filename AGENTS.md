@@ -986,6 +986,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`cast_pixels_by_layout` 11.42M -> 6.59M, LLVM 6.57M). Tests
   `pliron-clif-opt/tests/ldn.rs`, `satclamp_vec.rs`, stanza `ldn`;
   `docs/history/2026-12-23-image-ldn.md`.
+- `PLIRON_NEON_ADDLP`, `PLIRON_VEC_LAST` (opt-in, 2026-12-24). `ADDLP`
+  (lowering, `neon_addlp`): `llvm.aarch64.neon.{u,s}addlp` and
+  `{u,s}adalp` are `iadd_pairwise(widen_low x, widen_high x)` (plus the
+  accumulator), one `uaddlp`, not a call to the asm stub (simd-adler32's
+  NEON `update`: image exact 1.0726x -> 1.0679x). `VEC_LAST` (loopvec): a
+  header parameter that every latch sets to one lane value and that nothing
+  in the loop reads (a value read past the loop) is an ordered reduction
+  whose fold is the group's last lane; before, the loop was refused as a
+  "non-linear param". Image unchanged (its loop of that shape was taken by
+  other means), held-out blind-sig -0.067%. Tests
+  `pliron-clif-opt/tests/loopvec_last.rs` (a wrong lane fails it), stanzas
+  `addlp`, `veclast`; `docs/history/2026-12-23-image-ldn.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and
