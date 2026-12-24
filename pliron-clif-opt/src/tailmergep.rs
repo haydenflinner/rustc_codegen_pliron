@@ -226,13 +226,104 @@ pub fn run(func: &mut Function) -> usize {
 /// [`run`], with `dedup`: external operands that agree member by member
 /// share one param.
 pub fn run_with(func: &mut Function, dedup: bool) -> usize {
+    // The text keys cost one `display_inst` per inst of every block, and
+    // nearly every block is alone in its group. `coarse_key` is a function
+    // of the text key, so a block alone under it is alone under the text
+    // key too: only blocks that share a coarse key are keyed for real.
+    // That gives the same groups of two or more, but iterated in another
+    // order, and the order is the order the merges are applied in (block
+    // and value numbering). One merge or none is the same either way;
+    // with two or more, key every block as before.
+    let mut coarse: FxHashMap<u64, u32> = FxHashMap::default();
+    let ck: Vec<(Block, Option<u64>)> = func
+        .layout
+        .blocks()
+        .map(|b| (b, coarse_key(func, b)))
+        .collect();
+    for &(_, k) in &ck {
+        if let Some(k) = k {
+            *coarse.entry(k).or_default() += 1;
+        }
+    }
+    let cand: Vec<Block> = ck
+        .iter()
+        .filter(|&&(_, k)| k.is_some_and(|k| coarse[&k] >= 2))
+        .map(|&(b, _)| b)
+        .collect();
+    if cand.is_empty() {
+        return 0;
+    }
+    let uses = use_blocks(func);
     let mut groups: FxHashMap<String, Vec<Member>> = FxHashMap::default();
-    for b in func.layout.blocks() {
+    for &b in &cand {
         if let Some((k, m)) = key_of(func, b) {
             groups.entry(k).or_default().push(m);
         }
     }
-    let uses = use_blocks(func);
+    let mut merges = plan_merges(func, groups, &uses);
+    if merges.len() >= 2 {
+        let mut groups: FxHashMap<String, Vec<Member>> = FxHashMap::default();
+        for b in func.layout.blocks() {
+            if let Some((k, m)) = key_of(func, b) {
+                groups.entry(k).or_default().push(m);
+            }
+        }
+        merges = plan_merges(func, groups, &uses);
+    }
+    apply_merges(func, merges, dedup)
+}
+
+/// A hash of what `key_of`'s text spells out for certain: coldness, the
+/// inst count, each inst's opcode (a local constant: its type), and a
+/// `jump`/`brif`'s destination blocks. Two blocks with one text key have
+/// one coarse key; `None` where `key_of` is `None` up front.
+fn coarse_key(func: &Function, b: Block) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if Some(b) == func.layout.entry_block() {
+        return None;
+    }
+    let last = func.layout.last_inst(b)?;
+    if !func.dfg.insts[last].opcode().is_terminator() {
+        return None;
+    }
+    let mut h = rustc_hash::FxHasher::default();
+    func.layout.is_cold(b).hash(&mut h);
+    let mut n = 0usize;
+    for i in func.layout.block_insts(b) {
+        n += 1;
+        if n > MAX_INSTS {
+            return None;
+        }
+        if is_const(func, i) {
+            0u8.hash(&mut h);
+            if let Some(&r) = func.dfg.inst_results(i).first() {
+                func.dfg.value_type(r).hash(&mut h);
+            }
+            continue;
+        }
+        1u8.hash(&mut h);
+        func.dfg.insts[i].opcode().hash(&mut h);
+        match func.dfg.insts[i] {
+            InstructionData::Jump { destination, .. } => {
+                destination.block(&func.dfg.value_lists).hash(&mut h);
+            }
+            InstructionData::Brif { blocks, .. } => {
+                for bc in blocks {
+                    bc.block(&func.dfg.value_lists).hash(&mut h);
+                }
+            }
+            _ => {}
+        }
+    }
+    n.hash(&mut h);
+    Some(h.finish())
+}
+
+fn plan_merges(
+    func: &Function,
+    groups: FxHashMap<String, Vec<Member>>,
+    uses: &FxHashMap<Value, Option<Block>>,
+) -> Vec<(Vec<Member>, Vec<Slot>)> {
     let mut merges: Vec<(Vec<Member>, Vec<Slot>)> = vec![];
     'grp: for members in groups.into_values() {
         if members.len() < 2 {
@@ -339,6 +430,10 @@ pub fn run_with(func: &mut Function, dedup: bool) -> usize {
         }
         merges.push((members, slots));
     }
+    merges
+}
+
+fn apply_merges(func: &mut Function, merges: Vec<(Vec<Member>, Vec<Slot>)>, dedup: bool) -> usize {
     if merges.is_empty() {
         return 0;
     }
