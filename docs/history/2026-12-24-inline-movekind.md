@@ -78,3 +78,31 @@ agree.
 
 `MOVEKIND` is -13.0G (-0.70%) and `FROZENLA` another -1.5G (-0.08%). syn
 moves -0.24G (-0.15%) with both. Both knobs were gated on together.
+
+## What is left in `inline_call_impl`
+
+This is a profile with both knobs on (line tables, frame pointers, polars_core
+1896.0G). `inline_call_impl` is 59.9G inclusive, down from 73.2G.
+
+| frame | G |
+|---|---|
+| `ptr_base_memo` (`frozen_args`) | 13.07 |
+| `clone_blocks_into_pairs` (`clone_op_shell_buf` self 3.57: allocating the ops) | 12.88 |
+| self | 9.79 |
+| `drop_val` closure (mostly `region_nn_op`, which keys any value kind) | 2.38 |
+| `IrMapping::map_value` (the move path's identity map included) | 2.15 |
+| `IrMapping::lookup_block` | 1.75 |
+| `ColSet<Op>::remove` (`invariant`) | 1.27 |
+
+By source line, the self time is the inlined `move_blocks_into` (4.62G)
+and the inlined `frozen_args` (2.66G).
+
+`invariant` is not gated by kind: `set_invariant_load` keys whatever op
+defines the value our `load` returned, which need not be a `LoadOp`.
+
+`ptr_base_memo`'s memo lasts for one clone. A memo that outlives a clone
+would have to be keyed by the callee: a chain that stays inside the callee
+body walks the same way in every clone of it. Proving that is not easy. The
+clone's entry block has preds the callee's entry lacks, and nested clone
+entries carry `region_frozen` records. That is the next candidate if this
+territory is revisited.
