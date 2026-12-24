@@ -2685,6 +2685,17 @@ time, memory, code size, stack frames) in ~20 min and writes
   budget bail falls back to the per-writer walks). Cleared on each
   forward. polars_core insn:u -0.23%.
   `docs/history/2026-12-24-memcpyopt-walks.md`.
+- `PLIRON_INLINE_MOVEKIND`, `PLIRON_INLINE_FROZENLA` (default on since
+  2026-12-24, `=0` off each; compile time only, objects identical).
+  `MOVEKIND`: `PLIRON_INLINE_MOVE`'s body move drops moved entities from
+  the side tables a clone would not have copied to, one hash probe per
+  table per op or value; it now skips a table on an entity of a kind the
+  table never keys (call tables on non-calls, `ne_null`/`eq_null` on
+  non-`icmp`s, alloca tables on non-allocas, parameter tables on op
+  results; a debug assertion checks each skip). `FROZENLA`: `frozen_of`'s
+  fallback maps the caller's frozen params to entry args once per
+  `frozen_args` call, not once per clone load. polars_core insn:u -0.70%
+  and -0.08%. `docs/history/2026-12-24-inline-movekind.md`.
 - `PLIRON_INLINE_WARMCALLW` (default `3` since 2026-11-22, `=0` off) — the inliner's
   per-call charge (`call_w`, 20 per nested call) is waived for a callee's
   cold calls (panic and unwind paths) when the callee has no warm call
