@@ -241,17 +241,6 @@ struct ArmBnd<'a> {
     cfg: &'a ControlFlowGraph,
     dt: &'a DominatorTree,
     rs: std::cell::RefCell<Option<crate::ranges::Ranges>>,
-    /// `clobbers_pre`'s `addr_arms` of a store, by (store, resolved
-    /// address, block): the hoist scan tests every candidate location
-    /// against every writer and recomputed the same arms each time. The
-    /// arms read value definitions, `ps`, `pf` and `bound`, whose answers
-    /// `Ranges` memoizes per (value, block); moving instructions changes
-    /// none of them, so a recomputation would give the same arms. Cleared
-    /// when a hoist rewrites an operand (`forget`), and off from store
-    /// sinking on (`stop_memo`: sinking removes a store, promote rewrites
-    /// uses).
-    arms: std::cell::RefCell<FxHashMap<(Inst, Value, Option<Block>), std::rc::Rc<Vec<(Root, i64, i64)>>>>,
-    memo: std::cell::Cell<bool>,
 }
 
 impl ArmBnd<'_> {
@@ -272,15 +261,6 @@ impl ArmBnd<'_> {
     /// skipped without changing the output.
     fn settled(&self) -> bool {
         self.rs.borrow().is_some()
-    }
-
-    fn forget(&self) {
-        self.arms.borrow_mut().clear();
-    }
-
-    fn stop_memo(&self) {
-        self.memo.set(false);
-        self.forget();
     }
 }
 
@@ -430,21 +410,7 @@ fn clobbers_pre(
             }
             let wb = func.layout.inst_block(w);
             let pf = ac.pf;
-            let compute = || loadfwd::addr_arms(func, ps, pf, &mut |f, v| ac.bound(f, v, wb), args[1]);
-            let arms = if ac.memo.get() {
-                let key = (w, addr_v, wb);
-                let hit = ac.arms.borrow().get(&key).cloned();
-                match hit {
-                    Some(a) => a,
-                    None => {
-                        let a = std::rc::Rc::new(compute());
-                        ac.arms.borrow_mut().insert(key, a.clone());
-                        a
-                    }
-                }
-            } else {
-                std::rc::Rc::new(compute())
-            };
+            let arms = loadfwd::addr_arms(func, ps, pf, &mut |f, v| ac.bound(f, v, wb), args[1]);
             let l = i128::from(cloc.1);
             let lhi = l + i128::from(cloc.2.bytes());
             let res = arms.iter().any(|&(r2, alo, ahi)| {
@@ -1082,8 +1048,6 @@ fn run_loop(
         cfg,
         dt,
         rs: std::cell::RefCell::new(None),
-        arms: std::cell::RefCell::new(FxHashMap::default()),
-        memo: std::cell::Cell::new(true),
     };
     // Exactly one branch destination in from outside.
     let mut entry: Option<(Inst, usize)> = None;
@@ -1443,9 +1407,6 @@ fn run_loop(
                         .map(|&a| loadfwd::psrc(ps, na, func, a))
                         .collect();
                     for (a, r) in func.dfg.inst_args_mut(i).iter_mut().zip(args) {
-                        if *a != r {
-                            ac.forget();
-                        }
                         *a = r;
                     }
                     if !gte_all.contains(&i)
@@ -1479,7 +1440,6 @@ fn run_loop(
         }
     }
 
-    ac.stop_memo();
     // Store sinking: exactly one store, invariant address and value, no calls,
     // all loads provably disjoint, and the store dominates every exit edge.
     let stores: Vec<Inst> = body
