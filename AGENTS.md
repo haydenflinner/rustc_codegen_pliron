@@ -1551,7 +1551,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   with each phase's own ~n^1.3). `ROUNDS=3`: polars_core insn:u -0.46%,
   clcg weighted instructions +0.10%, clcg pipeline time within noise
   (later steps absorb it); `TAIL=64` -0.29% / +0.28%.
-  `docs/history/2026-12-23-inliner-cost.md`.
+  `docs/history/2026-12-23-inliner-cost.md`. `PLIRON_JT_DIRTY=1`
+  (opt-in, measured, no default): after the first round, jumpthread's
+  `round` scans only the blocks next to an edit since its last call. Not
+  exact (a fold elsewhere can open a thread it no longer sees): std 31,
+  clcg 88 functions change, weighted +0.41% / +0.14%; polars_core insn:u
+  -0.17%; clcg pipeline time within noise (the later rounds' cost is in
+  domcond, ifconv, deadp and bypass, not the scan).
+  `docs/history/2026-12-23-invoke-tags-jtdirty-census.md`.
 - `PLIRON_LOWERFREE_DBG` (default on since 2026-12-23, `=0` off; native)
   — `PLIRON_LOWERFREE` in a `-g` build too: the variables' constant pieces
   are read before the `Context` goes and each function's variable slots

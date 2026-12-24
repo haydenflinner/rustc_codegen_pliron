@@ -2920,6 +2920,36 @@ pub(crate) fn round<'a>(
         domtree,
         evict,
         pliron_cfg::env_is("PLIRON_JT_REUSE_PARAM", "1"),
+        None,
+    )
+}
+
+/// `round` over the candidate blocks in `only` (`PLIRON_JT_DIRTY`).
+#[allow(clippy::too_many_arguments)]
+fn round_only<'a>(
+    func: &mut Function,
+    loads: &'a FxHashSet<Value>,
+    derived: &'a VMap<Value>,
+    sites: &'a SiteFacts,
+    nn: &mut Option<NonNull<'a>>,
+    domcond: bool,
+    cfg: &ControlFlowGraph,
+    domtree: &DominatorTree,
+    evict: Option<&mut FxHashSet<Block>>,
+    only: Option<&FxHashSet<Block>>,
+) -> usize {
+    round_reuse(
+        func,
+        loads,
+        derived,
+        sites,
+        nn,
+        domcond,
+        cfg,
+        domtree,
+        evict,
+        pliron_cfg::env_is("PLIRON_JT_REUSE_PARAM", "1"),
+        only,
     )
 }
 
@@ -2935,6 +2965,7 @@ fn round_reuse<'a>(
     domtree: &DominatorTree,
     mut evict: Option<&mut FxHashSet<Block>>,
     reuse_param: bool,
+    only: Option<&FxHashSet<Block>>,
 ) -> usize {
     // Both whole-function indexes are consulted only once a candidate
     // edge actually threads — lazy so a no-work round is a linear scan.
@@ -2986,7 +3017,7 @@ fn round_reuse<'a>(
     let (mut n_blk, mut n_gate, mut n_edge, mut n_eval) = (0usize, 0usize, 0usize, 0usize);
     for b in func.layout.blocks() {
         n_blk += 1;
-        if Some(b) == entry || locked.contains(&b) {
+        if Some(b) == entry || locked.contains(&b) || only.is_some_and(|o| !o.contains(&b)) {
             continue;
         }
         let Some(term) = func.layout.last_inst(b) else {
@@ -5942,6 +5973,8 @@ pub(crate) struct TrivpInc {
     /// Carrier → its operand cone, memoized for the call. Cleared per
     /// call: a round's param/edge rewrites change what a cone contains.
     cones: FxHashMap<Value, Cone>,
+    /// Blocks that lost params in the last call (`PLIRON_JT_DIRTY`).
+    touched: Vec<Block>,
 }
 
 impl TrivpInc {
@@ -6010,8 +6043,10 @@ fn remove_trivial_params_inc(
         dirty,
         cone_sc,
         cones,
+        touched,
     } = inc;
     cones.clear();
+    touched.clear();
     let entry = func.layout.entry_block();
     let prof = pliron_cfg::tracing_on()
         && tracing::enabled!(target: "pliron::jumpthread", tracing::Level::INFO);
@@ -6267,6 +6302,7 @@ fn remove_trivial_params_inc(
     // above already follows those.
     for &b in idx.keys() {
         inc.remove(&b);
+        touched.push(b);
     }
     pliron_cfg::alloc_site_set(aprev);
     aliases
@@ -7123,6 +7159,16 @@ pub fn run_rnn_cd(
     // threading step's.
     let tail_k = crate::env_get("PLIRON_JT_TAIL").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let rounds_max = crate::env_get("PLIRON_JT_ROUNDS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+    // `PLIRON_JT_DIRTY=1` (opt-in, measured transform): after the first
+    // round, `round` scans only the blocks next to an edit since its last
+    // call (`jd`: blocks that lost params, folded a compare, or had an
+    // in-edge retargeted; their preds and succs too). An ifconv conversion
+    // rescans everything. Not exact: a param alias or a dominance change
+    // can enable a thread farther away, which the next threading step
+    // then takes.
+    let jt_dirty = crate::env_is("PLIRON_JT_DIRTY", "1");
+    let mut jd: FxHashSet<Block> = FxHashSet::default();
+    let mut jd_all = true;
     for ri in 0..rounds_max {
         let mut tp = prof.then(std::time::Instant::now);
         let mut changed = false;
@@ -7141,6 +7187,9 @@ pub fn run_rnn_cd(
                 nn_params = None;
             }
             changed = !v.is_empty();
+            if jt_dirty {
+                jd.extend(trivp_inc.touched.iter().copied());
+            }
             pmap.extend(v);
             check(func, "trivp");
         }
@@ -7157,6 +7206,11 @@ pub fn run_rnn_cd(
                     remove_dead_params_bl(func, c, Some(&mut trivp_dirty))
                 })
             };
+            if jt_dirty && removed != 0 {
+                // A superset of the blocks deadp touched: `trivp_dirty`
+                // also holds earlier marks not yet drained.
+                jd.extend(trivp_dirty.iter().copied());
+            }
             dead_params += removed;
             deadp_stale = removed != 0;
             if removed != 0 {
@@ -7173,7 +7227,21 @@ pub fn run_rnn_cd(
         }
         let dc = if domcond && sh & shape::CONDBR != 0 {
             let (c, d) = cd.get(func);
-            asite!("jt::domcond", || fold_dominated_conds_at(func, c, d))
+            if jt_dirty {
+                asite!("jt::domcond", || {
+                    let folds = dominated_conds(func, c, d);
+                    for &(i, k) in &folds {
+                        if let Some(b) = func.layout.inst_block(i) {
+                            jd.insert(b);
+                        }
+                        let ty = func.dfg.value_type(func.dfg.first_result(i));
+                        func.replace(i).iconst(ty, i64::from(k));
+                    }
+                    folds.len()
+                })
+            } else {
+                asite!("jt::domcond", || fold_dominated_conds_at(func, c, d))
+            }
         } else {
             0
         };
@@ -7218,6 +7286,7 @@ pub fn run_rnn_cd(
             nn_params = None;
             trivp_inc.clear();
             trivp_dirty.clear();
+            jd_all = true;
         }
         check(func, "unreach");
         let bpn = if bypass_stale && sh & shape::MULTI != 0 {
@@ -7235,6 +7304,9 @@ pub fn run_rnn_cd(
                 });
             }
             trivp_dirty.extend(ev.iter().copied());
+            if jt_dirty {
+                jd.extend(ev.iter().copied());
+            }
             k
         } else {
             0
@@ -7266,8 +7338,25 @@ pub fn run_rnn_cd(
                     FxHashSet::default(),
                 )
             });
+            // The candidates `jd` reaches: its blocks, their preds (an
+            // edge into an edited block changed) and succs (an edited
+            // block's out-edge or args changed).
+            let only = (jt_dirty && !jd_all).then(|| {
+                let mut o: FxHashSet<Block> = FxHashSet::default();
+                for &b in &jd {
+                    if !func.layout.is_block_inserted(b) {
+                        continue;
+                    }
+                    o.insert(b);
+                    o.extend(c.pred_iter(b).map(|p| p.block));
+                    o.extend(c.succ_iter(b));
+                }
+                o
+            });
+            jd.clear();
+            jd_all = false;
             let rn = asite!("jt::round", || {
-                round(
+                round_only(
                     func,
                     loads,
                     derived,
@@ -7277,6 +7366,7 @@ pub fn run_rnn_cd(
                     c,
                     d,
                     Some(&mut evict),
+                    only.as_ref(),
                 )
             });
             // `round`'s retargets handed each `evict` block a new or
@@ -7291,6 +7381,9 @@ pub fn run_rnn_cd(
                 });
             }
             trivp_dirty.extend(evict.iter().copied());
+            if jt_dirty {
+                jd.extend(evict.iter().copied());
+            }
             rn
         };
         round_quiet = rn == 0;
@@ -7946,7 +8039,7 @@ mod tests {
             let mut nn = None;
             let cfg = ControlFlowGraph::with_function(&func);
             let dt = cranelift_codegen::dominator_tree::DominatorTree::with_function(&func, &cfg);
-            let n = super::round_reuse(&mut func, &loads, &derived, &sites, &mut nn, false, &cfg, &dt, None, reuse);
+            let n = super::round_reuse(&mut func, &loads, &derived, &sites, &mut nn, false, &cfg, &dt, None, reuse, None);
             cranelift_codegen::verify_function(
                 &func,
                 &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
