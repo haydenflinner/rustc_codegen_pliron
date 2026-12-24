@@ -199,6 +199,47 @@ pub(crate) fn elab_keep_c2_on() -> bool {
     *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_C2").as_deref() == Ok("1"))
 }
 
+/// PLIRON (`PLIRON_ELABKEEP_FC`, opt-in): `PLIRON_ELABKEEP_C2` for float
+/// constants. An `f32const`/`f64const` that is neither zero (`movi`) nor an
+/// `fmov` immediate costs a `movz` (+`movk`s) and an `fmov` wherever it is
+/// rematerialized: image's per-pixel `clamp(t, 0.0, 255.0)` and `t < 256.0`
+/// rebuilt 255.0 four times a pixel, where LLVM keeps it in a register.
+pub(crate) fn elab_keep_fc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_FC").as_deref() == Ok("1"))
+}
+
+/// Materialization cost of a float constant on aarch64 (0 for anything
+/// else): 1 for zero and `fmov` immediates, else the integer chunks plus
+/// the `fmov`.
+pub(crate) fn fconst_cost(func: &Function, inst: Inst) -> usize {
+    use crate::ir::{InstructionData, Opcode};
+    let (bits, wide) = match func.dfg.insts[inst] {
+        InstructionData::UnaryIeee32 { opcode: Opcode::F32const, imm } => (u64::from(imm.bits()), false),
+        InstructionData::UnaryIeee64 { opcode: Opcode::F64const, imm } => (imm.bits(), true),
+        _ => return 0,
+    };
+    if bits == 0 {
+        return 1;
+    }
+    #[cfg(feature = "arm64")]
+    {
+        use crate::isa::aarch64::inst::{ASIMDFPModImm, ScalarSize};
+        let size = if wide { ScalarSize::Size64 } else { ScalarSize::Size32 };
+        if ASIMDFPModImm::maybe_from_u64(bits, size).is_some() {
+            return 1;
+        }
+    }
+    let chunks = (0..if wide { 4 } else { 2 }).filter(|i| (bits >> (16 * i)) & 0xffff != 0).count();
+    chunks.max(1) + 1
+}
+
+/// `PLIRON_ELABKEEP_C2` / `PLIRON_ELABKEEP_FC`: a constant whose remat
+/// costs two or more instructions keeps the pipeline's hoist.
+pub(crate) fn keep_c2(func: &Function, inst: Inst) -> bool {
+    (elab_keep_c2_on() && const_cost(func, inst) >= 2) || (elab_keep_fc_on() && fconst_cost(func, inst) >= 2)
+}
+
 /// PLIRON (`PLIRON_ELABKEEP_LD`, opt-in): a `readonly can_move notrap`
 /// load of i8/i16 keeps the hoist the pipeline gave it even when its
 /// address operand is used inside the loop. Such a load is pure over
@@ -1196,12 +1237,11 @@ impl<'a> Elaborator<'a> {
             // two or more instructions (a bit-test mask's `movz`+`movk`)
             // costs more per iteration rematerialized than reloaded, so
             // the loop rules apply to it even in a calling loop.
-            let expensive_const = elab_keep_c2_on()
-                && func
-                    .dfg
-                    .value_def(arg.value)
-                    .inst()
-                    .is_some_and(|d| const_cost(func, d) >= 2);
+            let expensive_const = func
+                .dfg
+                .value_def(arg.value)
+                .inst()
+                .is_some_and(|d| keep_c2(func, d));
             let callful = !expensive_const
                 && loop_analysis
                     .innermost_loop(insert_block)
@@ -1504,7 +1544,7 @@ impl<'a> Elaborator<'a> {
                         insert_block,
                         arg_values,
                         wide_const(self.func, inst).then(|| self.func.dfg.first_result(inst)),
-                        elab_keep_c2_on() && const_cost(self.func, inst) >= 2,
+                        keep_c2(self.func, inst),
                         keep_sym_inst(self.func, inst),
                         keep_ld_inst(self.func, inst),
                     ) {

@@ -5605,3 +5605,12 @@ first, so a 32-bit lane of `0x000000FF` (`splat 255`, a saturating
 raises SIGILL on it: image's vectorized luma loop could not be measured
 under callgrind. A single non-zero byte now takes the LSL form; values
 only MSL can encode (`0x0000MMFF`, `0x00MMFFFF` with `MM != 0`) still use it.
+
+## `PLIRON_ELABKEEP_FC`: float constants keep their hoist (2026-12-23, opt-in)
+
+`egraph/elaborate.rs`: `fconst_cost` prices an `f32const`/`f64const` on
+aarch64 (1 for zero and `fmov` immediates, else the `movz`/`movk` chunks
+plus the `fmov`), and `keep_c2` lets one of two or more instructions keep
+the pipeline's out-of-loop placement under the knob, as `ELABKEEP_C2`
+does for integer constants (`egraph/mod.rs` records its block). image's
+per-pixel `clamp(t, 0.0, 255.0)` rebuilt 255.0 four times a pixel.

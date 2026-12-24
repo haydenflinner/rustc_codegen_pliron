@@ -1138,7 +1138,7 @@ impl<'a> EgraphPass<'a> {
                     // never a free remat).
                     if !kept_ops.is_empty()
                         || elaborate::wide_const(ctx.func, inst)
-                        || (elaborate::elab_keep_c2_on() && elaborate::const_cost(ctx.func, inst) >= 2)
+                        || elaborate::keep_c2(ctx.func, inst)
                         || elaborate::keep_sym_inst(ctx.func, inst)
                     {
                         self.orig_block.insert(inst, (block, kept_ops));
