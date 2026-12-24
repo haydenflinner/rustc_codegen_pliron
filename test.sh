@@ -531,6 +531,31 @@ t_slpacc() {
   done
 }
 
+t_slpbytes() {
+  # PLIRON_SLP_BYTES: image's `vertical_sample` accumulates the four
+  # channels of an RGBA8 pixel read as one word (`channels4`'s `[255; 4]`
+  # copy in between); the lanes are bytes 0..3 of that word, packed as
+  # `uwiden_low(uwiden_low(scalar_to_vector(w)))` into one `f32x4`
+  # accumulator. `bgra` (lane k is not byte k) and `rgb3` (lane 3 is the
+  # constant 255) stay scalar. Output equals stock rustc's and the scalar
+  # model's bit for bit, under the verifier, -O and opt-level 0.
+  rustc --edition 2021 -O tests/slpbytes/main.rs -o $out/slpbytes-stock$exe || return 1
+  local o e k
+  for e in "PLIRON_SLP_BYTES=0" "PLIRON_SLP_BYTES=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/slpbytes/main.rs -o $out/slpbytes$exe || return 1
+      diff <($out/slpbytes-stock$exe) <($out/slpbytes$exe) || { echo "slpbytes: [$e] $o differs from stock" >&2; return 1; }
+      if $out/slpbytes$exe | grep -q "^mismatches [1-9]"; then echo "slpbytes: [$e] differs from the model" >&2; return 1; fi
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_SLP_BYTES=1 rustc $BE --edition 2021 -O --emit=obj tests/slpbytes/main.rs -o $out/slpbytes.o || return 1
+  for k in 7vsample 5words; do
+    objdump -d --no-show-raw-insn $out/slpbytes.o | awk -v k="4main${k}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+      | grep -E "ucvtf\.4s" >/dev/null || { echo "slpbytes: $k is not vector code" >&2; return 1; }
+  done
+}
+
 t_slprec() {
   # PLIRON_SLP_REC (default on for aarch64 since 2026-12-23, `=1` any
   # target): png's Paeth unfilter reads the
@@ -3251,6 +3276,7 @@ want trapwarn && t_trapwarn
 want a64tbl && t_a64tbl
 want pngfilt && t_pngfilt
 want slpacc && t_slpacc
+want slpbytes && t_slpbytes
 want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr

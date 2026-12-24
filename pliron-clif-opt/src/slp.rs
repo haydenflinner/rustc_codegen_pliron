@@ -224,6 +224,11 @@ enum Pack {
     /// form of tiny-skia's RGBA tail unpack, where the words are block params
     /// and the memory-only stride-4 pack cannot see their provenance.
     U32ByteToU16x8 { vals: Vec<Value>, chan: u8 },
+    /// `PLIRON_SLP_BYTES`: 4 `f32` lanes, lane `k` the unsigned conversion of
+    /// byte `k` of one `i32` word (an RGBA pixel loaded whole, its channels
+    /// taken apart by shifts, masks and truncations): `scalar_to_vector`,
+    /// two `uwiden_low`s and one vector `fcvt_from_uint`.
+    WordBytesF32 { word: Value },
     /// Lanes are isomorphic insts of `op`. `row` indexes the xpack member
     /// table so extracts can find each pair's emitted vector.
     Op {
@@ -467,6 +472,12 @@ impl Ctx<'_> {
                 self.tree = snap.1.clone();
                 self.min_load = snap.2;
                 self.pack_fcvt_u32x4_to_u16x8(&vals)
+            })
+            .or_else(|| {
+                self.tloads.truncate(snap.0);
+                self.tree = snap.1.clone();
+                self.min_load = snap.2;
+                self.pack_word_bytes_f32(&vals)
             })
             .or_else(|| {
                 self.tloads.truncate(snap.0);
@@ -1081,6 +1092,135 @@ impl Ctx<'_> {
     /// `ireduce.i16(umin(umax(fcvt_to_uint_sat.i32(load.f32), 0), 0xffff))`.
     /// Returns the same load tuple shape as `load_lane`, plus every consumed
     /// scalar inst in `extra` so the dead-tree check can remove them.
+    /// Byte `b` of `v`, followed through `ireduce`, `uextend`, shifts by
+    /// whole bytes, and `band`/`bor` with constants whose byte `b` is all
+    /// ones or zero: `Some(None)` a known zero byte, `Some(Some((w, k)))`
+    /// byte `k` of the leaf `w`.
+    fn byte_src(&self, v: Value, b: u32, depth: usize) -> Option<Option<(Value, u32)>> {
+        let budget = std::cell::Cell::new(64u32);
+        self.byte_src_in(v, b, depth, &budget)
+    }
+
+    fn byte_src_in(
+        &self,
+        v: Value,
+        b: u32,
+        depth: usize,
+        budget: &std::cell::Cell<u32>,
+    ) -> Option<Option<(Value, u32)>> {
+        let v = self.func.dfg.resolve_aliases(v);
+        let ty = self.func.dfg.value_type(v);
+        if !ty.is_int() || ty.is_vector() || b >= ty.bytes() {
+            return Some(None);
+        }
+        let leaf = Some(Some((v, b)));
+        if depth > 24 || budget.get() == 0 {
+            return leaf;
+        }
+        budget.set(budget.get() - 1);
+        let Some(ValueDef::Result(i, 0)) = self.func.dfg.try_value_def(v) else {
+            return leaf;
+        };
+        match self.func.dfg.insts[i] {
+            InstructionData::Unary { opcode: Opcode::Ireduce, arg } => self.byte_src_in(arg, b, depth + 1, budget),
+            InstructionData::Unary { opcode: Opcode::Uextend, arg } => {
+                if b >= self.func.dfg.value_type(arg).bytes() {
+                    Some(None)
+                } else {
+                    self.byte_src_in(arg, b, depth + 1, budget)
+                }
+            }
+            InstructionData::Binary { opcode: op @ (Opcode::Ushr | Opcode::Ishl), args: [x, k] } => {
+                let k = iconst_val(self.func, k)?;
+                if k < 0 || k % 8 != 0 || k >= i64::from(ty.bits()) {
+                    return leaf;
+                }
+                let m = (k / 8) as u32;
+                if op == Opcode::Ushr {
+                    if b + m >= ty.bytes() { Some(None) } else { self.byte_src_in(x, b + m, depth + 1, budget) }
+                } else if b < m {
+                    Some(None)
+                } else {
+                    self.byte_src_in(x, b - m, depth + 1, budget)
+                }
+            }
+            InstructionData::Binary { opcode: op @ (Opcode::Band | Opcode::Bor), args: [x, y] } => {
+                let (x, c) = if let Some(c) = const_int(self.func, y, 4) {
+                    (x, Some(c))
+                } else if let Some(c) = const_int(self.func, x, 4) {
+                    (y, Some(c))
+                } else {
+                    (x, None)
+                };
+                match (op, c) {
+                    (Opcode::Band, Some(c)) => match (c >> (8 * b)) & 0xff {
+                        0xff => self.byte_src_in(x, b, depth + 1, budget),
+                        0 => Some(None),
+                        _ => leaf,
+                    },
+                    (Opcode::Bor, Some(c)) => match (c >> (8 * b)) & 0xff {
+                        0 => self.byte_src_in(x, b, depth + 1, budget),
+                        _ => leaf,
+                    },
+                    (Opcode::Bor, None) => {
+                        let ys = self.func.dfg.inst_args(i)[1];
+                        match (self.byte_src_in(x, b, depth + 1, budget)?, self.byte_src_in(ys, b, depth + 1, budget)?) {
+                            (None, r) | (r, None) => Some(r),
+                            _ => leaf,
+                        }
+                    }
+                    _ => leaf,
+                }
+            }
+            _ => leaf,
+        }
+    }
+
+    /// `PLIRON_SLP_BYTES`: a column of `fcvt_from_uint.f32(x_k)` where
+    /// `x_k` is byte `k` of one `i32` word (its other bytes known zero).
+    fn pack_word_bytes_f32(&mut self, vals: &[Value]) -> Option<Pack> {
+        use cranelift_codegen::ir::types;
+        if !slp_bytes_on() || vals.len() != 4 {
+            return None;
+        }
+        let mut word = None;
+        let mut insts = SmallVec::<[Inst; 4]>::new();
+        for (k, &v) in vals.iter().enumerate() {
+            if self.func.dfg.value_type(v) != types::F32 {
+                return None;
+            }
+            let (ci, _) = self.inst_in_block(v)?;
+            let InstructionData::Unary { opcode: Opcode::FcvtFromUint, arg } = self.func.dfg.insts[ci] else {
+                return None;
+            };
+            let aty = self.func.dfg.value_type(arg);
+            if !aty.is_int() || aty.is_vector() || aty.bytes() > 4 {
+                return None;
+            }
+            let Some((w, kb)) = self.byte_src(arg, 0, 0)? else { return None };
+            if kb != k as u32 || self.func.dfg.value_type(w) != types::I32 {
+                return None;
+            }
+            for b in 1..aty.bytes() {
+                if self.byte_src(arg, b, 0)?.is_some() {
+                    return None;
+                }
+            }
+            match word {
+                None => word = Some(w),
+                Some(w0) if w0 == w => {}
+                _ => return None,
+            }
+            insts.push(ci);
+        }
+        let word = word?;
+        if !self.avail(word) {
+            return None;
+        }
+        self.tree.extend(insts);
+        Some(Pack::WordBytesF32 { word })
+    }
+
     fn fcvt_u32_to_u16_lane(
         &self,
         v: Value,
@@ -1920,6 +2060,15 @@ fn emit_pack(pos: &mut FuncCursor, vt: Type, p: &Pack, mut rows: Option<&mut Vec
             // All lanes are in 0..=255, so baseline-SSE2 `snarrow` (`packssdw`)
             // narrows identically to `unarrow` without needing SSE4.1 `packusdw`.
             pos.ins().snarrow(lo, hi)
+        }
+        Pack::WordBytesF32 { word } => {
+            use cranelift_codegen::ir::types;
+            let v = pos.ins().scalar_to_vector(types::I32X4, *word);
+            let fl = MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little);
+            let b = pos.ins().bitcast(types::I8X16, fl, v);
+            let h = pos.ins().uwiden_low(b);
+            let w = pos.ins().uwiden_low(h);
+            pos.ins().fcvt_from_uint(vt, w)
         }
         Pack::U32ByteToU16x8 { vals, chan } => {
             use cranelift_codegen::ir::types;
@@ -3836,6 +3985,7 @@ impl X<'_> {
             Pack::Stride4U8ToU16 { .. } => (5, 0),
             Pack::FcvtU32x4ToU16x8 { .. } => (7, 0),
             Pack::U32ByteToU16x8 { .. } => (7, 0),
+            Pack::WordBytesF32 { .. } => (5, 0),
             Pack::Gather(_) => (2, 0),
             Pack::Vec(_) | Pack::Scalar(_) => (0, 0),
             Pack::Store2 { data, .. } => {
@@ -4179,6 +4329,11 @@ fn finish_plan(
                     if let Some(d) = x.def(v) {
                         leaf_defs.insert(d);
                     }
+                }
+            }
+            Pack::WordBytesF32 { word } => {
+                if let Some(d) = x.def(*word) {
+                    leaf_defs.insert(d);
                 }
             }
             Pack::Op { args, .. } => {
@@ -4924,6 +5079,9 @@ fn pack_vals(p: &Pack, func: &Function, out: &mut FxHashSet<Value>) {
                 out.insert(func.dfg.resolve_aliases(v));
             }
         }
+        Pack::WordBytesF32 { word } => {
+            out.insert(func.dfg.resolve_aliases(*word));
+        }
         Pack::Dup(_) => {}
         Pack::Store2 { data, base, .. } => {
             pack_vals(data, func, out);
@@ -5479,6 +5637,12 @@ mod tests {
 // exactly what it did, in the same order, so float results are bit-exact.
 // image's `horizontal_sample` and `filter_symmetric_row` (RGBA sums), as
 // LLVM's SLP vectorizer seeds from such PHIs.
+
+fn slp_bytes_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SLP_BYTES", "1"));
+    *ON
+}
 
 fn acc_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =

@@ -914,6 +914,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   (`cast_pixels_by_layout` 17.3M -> 11.6M, LLVM 7.6M). Tests
   `loopvec_narrowld.rs` (`slot_pun_*`);
   `docs/history/2026-12-23-interleave-vec.md`.
+- `PLIRON_SLP_BYTES=1` (opt-in, 2026-12-23; image's `vertical_sample`) —
+  slp packs a column of four `fcvt_from_uint.f32(x_k)`, `x_k` byte `k` of
+  one `i32` word (followed through `ireduce`/`uextend`, byte shifts and
+  `band`/`bor`: slotprom's `channels4` inserts), as `scalar_to_vector`,
+  two `uwiden_low`s and a vector `fcvt_from_uint`, so `PLIRON_SLP_ACC`
+  takes RGBA8 channel sums. image exact 1.3741x -> 1.2177x (`resize`
+  105.3M -> 67.4M); held-out unchanged. Stanza `slpbytes`;
+  `docs/history/2026-12-23-image-resample.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and
