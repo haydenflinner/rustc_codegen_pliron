@@ -948,7 +948,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   exact 1.1549x -> 1.1077x; held-out within noise. Tests
   `pliron-clif-opt/tests/rangechk.rs`.
 - `PLIRON_SELKNOWN_PARAM`, `PLIRON_VEC_PHIROOT`, `PLIRON_VEC_ONETRIP`,
-  `PLIRON_A64_UHADD` (opt-in, 2026-12-23; png 0.17's `chunks_exact(32)`
+  `PLIRON_A64_UHADD` (default on since 2026-12-23, `=0` off each; png's `chunks_exact(32)`
   unfilter loops). `SELKNOWN_PARAM` (`edgeknown::param_known`, inside
   `selknown`'s implied mode): a join parameter whose incoming edges, but
   for those a fact live at the use contradicts (each edge's guard a `brif`

@@ -790,7 +790,7 @@ column, later flips each named in the notes below the table):
 | rayon (1 worker) | 1.104x | 1.050x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
 | ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
-| image (png) | 1.460x | 1.451x | 1.394x at `81ff714a`, **1.108x** now |
+| image (png) | 1.460x | 1.451x | 1.394x at `81ff714a`, **1.094x** now |
 | arrow (polars slot) | 1.348x | 0.976x | 1.311x |
 | csv | 1.092x | 0.984x | 1.097x |
 | sha2 | 1.512x | 1.022x | 1.250x |
@@ -799,7 +799,7 @@ column, later flips each named in the notes below the table):
 
 Geomean instructions **1.199x**, cycles **1.082x** at `81ff714a` (image's
 instr/cycles columns are not re-measured since; its exact went 1.394x ->
-1.108x).
+1.094x).
 
 The first baseline, `bench/popular/run.py` (2026-12-22, `de1b2aa0`,
 macOS, per iteration, pliron/LLVM):
@@ -1010,7 +1010,7 @@ callgrind, aarch64-linux-musl):
 | rayon (1 worker) | 1.104x | 1.050x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
 | ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
-| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`, 1.218x after `SLP_BYTES`, 1.108x after `SATCLAMP`/`ELABKEEP_FC`/`RANGECHK`) |
+| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`, 1.218x after `SLP_BYTES`, 1.108x after `SATCLAMP`/`ELABKEEP_FC`/`RANGECHK`, 1.094x after the png chunk knobs) |
 | arrow (polars slot) | 1.348x | 0.976x | 1.311x |
 | csv | 1.092x | 0.984x | 1.097x |
 | sha2 | 1.512x | 1.022x | 1.250x |
@@ -1049,6 +1049,16 @@ within noise. Left in image: the tap loops' cursor and row-index upkeep
 `ld4` horizontal loop, `cast_pixels` `ld3` (at most about 4M),
 fdeflate's `read_compressed` (+20M, parity net with LLVM's inlined
 `Decompressor::read`).
+
+2026-12-23, night (`docs/history/2026-12-23-png-chunk-vec.md`; default
+on): png's `chunks_exact(32)` unfilter loops vectorize.
+`PLIRON_SELKNOWN_PARAM` reads zip's `phi(0, 32)` chunk length as 32 where
+the exit fact kills the `None` edge, `PLIRON_VEC_PHIROOT` proves the row
+pointers disjoint through outer-loop header params (no alias check),
+`PLIRON_VEC_ONETRIP` runs a one-group vector loop straight, and
+`PLIRON_A64_UHADD` (vendored) is Avg's `uhadd`. Repro 724M -> 354M (LLVM
+347M); image exact **1.1077x -> 1.0941x** (`filter_internal` 10.6M ->
+7.5M, LLVM 4.7M); held-out flat.
 
 ### Held-out runtime (not in the card)
 

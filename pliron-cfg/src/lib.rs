@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, `PLIRON_A64_UHADD` (aarch64), and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -146,6 +146,15 @@ pub const DEFAULT_ON: &[&str] = &[
     // held-out within noise. `=0` off each.
     "PLIRON_SATCLAMP",
     "PLIRON_RANGECHK",
+    // 2026-12-23 (`docs/history/2026-12-23-png-chunk-vec.md`): png's
+    // `chunks_exact(32)` unfilter loops vectorize. `param_known` reads zip's
+    // `phi(0, 32)` chunk length as 32, loopvec proves the row pointers
+    // disjoint through outer header params and runs a one-group loop
+    // straight; with the vendored `PLIRON_A64_UHADD`: image exact 1.1077x
+    // -> 1.0941x; held-out flat. `=0` off each.
+    "PLIRON_SELKNOWN_PARAM",
+    "PLIRON_VEC_PHIROOT",
+    "PLIRON_VEC_ONETRIP",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

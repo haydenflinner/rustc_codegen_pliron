@@ -5615,7 +5615,7 @@ the pipeline's out-of-loop placement under the knob, as `ELABKEEP_C2`
 does for integer constants (`egraph/mod.rs` records its block). image's
 per-pixel `clamp(t, 0.0, 255.0)` rebuilt 255.0 four times a pixel.
 
-## aarch64 `uhadd` (2026-12-23, `PLIRON_A64_UHADD`, opt-in)
+## aarch64 `uhadd` (2026-12-23, `PLIRON_A64_UHADD`, default on since then, `=0` off)
 
 `inst.isle`/`emit.rs`/`mod.rs`: `VecALUOp::Uhadd` (`uhadd`, the halving
 add with no rounding). `lower.isle`: `(a & b) + ((a ^ b) >> 1)` on a
@@ -5623,5 +5623,5 @@ add with no rounding). `lower.isle`: `(a & b) + ((a ^ b) >> 1)` on a
 `iadd` and the `bxor`, priorities 90-93) is one `uhadd a, b`: the
 overflow-free average `(a + b) / 2` that png's Avg filter writes as
 `((a as u16 + b as u16) >> 1) as u8` and loopvec narrows to that form.
-`a64_uhadd_on` reads `PLIRON_A64_UHADD == "1"` (lowering, not a step: not
+`a64_uhadd_on` reads `PLIRON_A64_UHADD != "0"` (lowering, not a step: not
 in `stepcache::VENDOR_KNOBS`). Stanza `pngchunk` checks the instruction.

@@ -104,3 +104,9 @@ function must contain `uhadd` with no `ccmp` ahead of it).
 
 `cast_pixels_by_layout` needs `ld3`/`st3` (LLVM 7.6M, ours 11.6M: at most
 about 4M); fdeflate's `compress`, `filter_1d` and adler/crc are the rest.
+
+## Flip
+
+Default on the same night (`DEFAULT_ON` for the three pliron-clif-opt
+knobs, the vendored `a64_uhadd_on` reads `!= "0"`), after `harness/gate.py`
+passed with them on. Numbers as above: image exact 1.0941x, held-out flat.
