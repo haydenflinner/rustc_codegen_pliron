@@ -1228,19 +1228,20 @@ pub fn root_pair(
 /// pointer repeats its ≤16-hop chain walk once per phase, not once
 /// per load/store/fixpoint round. `pair` also serves `norm_root`
 /// (it's `root_pair`'s `.1`); `n0` covers the `na0` name; `rm` is
-/// `ms_of`'s bounded `root_min`.
+/// `ms_of`'s bounded `root_min`. Dense (`VMap`): `transfer` probes
+/// them for every address it meets, fixpoint round after round.
 #[derive(Default)]
 struct NrMemo {
     /// [`lin_form`] per address value.
-    lin: std::cell::RefCell<FxHashMap<Value, Option<Lin>>>,
-    pair: std::cell::RefCell<FxHashMap<Value, ((Root, i64), (Root, i64))>>,
-    n0: std::cell::RefCell<FxHashMap<Value, (Root, i64)>>,
-    rm: std::cell::RefCell<FxHashMap<Value, (Root, i64)>>,
+    lin: std::cell::RefCell<VMap<Option<Lin>>>,
+    pair: std::cell::RefCell<VMap<((Root, i64), (Root, i64))>>,
+    n0: std::cell::RefCell<VMap<(Root, i64)>>,
+    rm: std::cell::RefCell<VMap<(Root, i64)>>,
 }
 
 impl NrMemo {
     fn lin(&self, func: &Function, v: Value) -> Option<Lin> {
-        *self.lin.borrow_mut().entry(v).or_insert_with(|| lin_form(func, v))
+        *self.lin.borrow_mut().or_insert_with(v, || lin_form(func, v))
     }
 
     fn pair(
@@ -1250,11 +1251,7 @@ impl NrMemo {
         na: &FxHashSet<Value>,
         v: Value,
     ) -> ((Root, i64), (Root, i64)) {
-        *self
-            .pair
-            .borrow_mut()
-            .entry(v)
-            .or_insert_with(|| root_pair(func, ps, na, v))
+        *self.pair.borrow_mut().or_insert_with(v, || root_pair(func, ps, na, v))
     }
 
     fn n0(
@@ -1264,11 +1261,7 @@ impl NrMemo {
         na0: &FxHashSet<Value>,
         v: Value,
     ) -> (Root, i64) {
-        *self
-            .n0
-            .borrow_mut()
-            .entry(v)
-            .or_insert_with(|| norm_root(func, ps, na0, v))
+        *self.n0.borrow_mut().or_insert_with(v, || norm_root(func, ps, na0, v))
     }
 
     fn rm(
@@ -1279,11 +1272,7 @@ impl NrMemo {
         bnd: &VMap<u64>,
         v: Value,
     ) -> (Root, i64) {
-        *self
-            .rm
-            .borrow_mut()
-            .entry(v)
-            .or_insert_with(|| root_min(func, ps, na, Some(bnd), v))
+        *self.rm.borrow_mut().or_insert_with(v, || root_min(func, ps, na, Some(bnd), v))
     }
 }
 
@@ -1560,12 +1549,23 @@ fn kill_inner(
     let r_is_slot = matches!(r, Root::S(_));
     let invs_nonempty = !invs.is_empty();
     let cur = cur.filter(|_| !invreg.is_empty());
+    // `sp.apart(func, r, r2)` with the store's side looked up once.
+    let r_slot = sp.map(|(func, sp)| sp.slot_of(func, r));
     av.retain(|&(r2, o2, t2), _| {
         if r == r2 {
             // Same-root overlap is always killed; disjoint always survives.
             return o2 >= hi || o >= o2.saturating_add(i64::from(t2.bytes()));
         }
         if r_is_slot && matches!(r2, Root::S(_)) {
+            return true;
+        }
+        // The rest is one disjunction of pure tests: take the cheap ones
+        // first (an offset compare, two set probes) so a sheltered entry
+        // skips the `own_roots` scan and `slotprov`'s walk.
+        if ms.is_some_and(|(mr, mo)| mr == r2 && mo >= o2.saturating_add(i64::from(t2.bytes())))
+            || iso.contains(&r2)
+            || ncc.contains(&r2)
+        {
             return true;
         }
         // Both immunities below are about stores through *other*
@@ -1575,7 +1575,14 @@ fn kill_inner(
         // Contained stack slots (`slotprov`): a dynamic-offset access
         // derived from a slot stays inside that slot, and no external
         // pointer can reach it.
-        if !own && sp.is_some_and(|(func, sp)| sp.apart(func, r, r2)) {
+        if !own
+            && let (Some((func, sp)), Some(rs)) = (sp, r_slot)
+            && match (rs, sp.slot_of(func, r2)) {
+                (Some(x), Some(y)) => x != y,
+                (None, None) => false,
+                _ => true,
+            }
+        {
             return true;
         }
         // An `!invariant.load` location holds the same value for the
@@ -1596,9 +1603,7 @@ fn kill_inner(
         {
             return true;
         }
-        iso.contains(&r2)
-            || ncc.contains(&r2)
-            || ms.is_some_and(|(mr, mo)| mr == r2 && mo >= o2.saturating_add(i64::from(t2.bytes())))
+        false
     });
 }
 
@@ -1754,6 +1759,11 @@ thread_local! {
     pub static LF_VEC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// `PLIRON_RSE` (opt-in): `transfer` removes a store of the value its
+/// location already holds.
+static RSE: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_RSE", "1"));
+
 fn lf_dump() -> bool {
     LF_DUMP.with(|c| c.get())
 }
@@ -1794,11 +1804,15 @@ pub fn isolated_escapes_x(
     // rooted through it key under `S(slot)` — an escape recorded under
     // the scope name `V(v)` would leave `S(slot)` isolated while its
     // memory is reachable through the stashed pointer.
-    let mut rmemo: FxHashMap<Value, (Root, i64)> = FxHashMap::default();
+    // Dense (`VMap`): every operand of every instruction probes it.
+    let mut rmemo: VMap<(Root, i64)> = VMap::default();
     let mut rt = |func: &Function, v: Value| {
-        *rmemo
-            .entry(v)
-            .or_insert_with(|| norm_root(func, ps, noalias, v))
+        if let Some(&x) = rmemo.get(&v) {
+            return x;
+        }
+        let x = norm_root(func, ps, noalias, v);
+        rmemo.insert(v, x);
+        x
     };
     // Blocks no path from the entry reaches can't escape anything: a pass
     // that folds a branch (looprot, licm2) leaves the dead arm in the layout
@@ -1859,15 +1873,10 @@ pub fn isolated_escapes_x(
                 if !cand.contains(&r) {
                     return;
                 }
-                let fwd = |j: usize| {
+                // `norm_root` of the fed param's source, through the memo.
+                let mut fwd = |j: usize| {
                     fwd_arg(func, i, j).is_some_and(|(dst, pos)| {
-                        norm_root(
-                            func,
-                            ps,
-                            noalias,
-                            psrc(ps, noalias, func, func.dfg.block_params(dst)[pos]),
-                        )
-                        .0 == r
+                        rt(func, psrc(ps, noalias, func, func.dfg.block_params(dst)[pos])).0 == r
                     })
                 };
                 let ok = match data {
@@ -2909,10 +2918,12 @@ fn transfer(
                 // test: same root, offset, type and SSA value. (`writefx`
                 // keeping a drop temp's `av` entries across a glue call is
                 // what makes the drain loop's re-build stores redundant.)
-                static RSE: pliron_cfg::EnvMemo<bool> =
-                    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_RSE", "1"));
-                let redundant = *RSE
-                    && av.get(&(r, o, ty)) == Some(&val);
+                // The map probe first: it is cheaper than the knob read
+                // (thread-local read-window bookkeeping, 1.6G on
+                // polars_core), and a step that never meets an exact match
+                // does not depend on the knob, so not recording it there
+                // is what the step cache wants anyway.
+                let redundant = av.get(&(r, o, ty)) == Some(&val) && *RSE;
                 if redundant {
                     if let Some(rw) = rw.as_deref_mut() {
                         rw.push((i, Fwd::Remove));
@@ -3259,6 +3270,20 @@ pub fn run_deref(
     let Some(entry) = func.layout.entry_block() else {
         return 0;
     };
+    // Every rewrite below replaces a `Load`-format instruction (PRE's and
+    // the fixpoint's forwards) or, under `PLIRON_RSE`, removes a store: a
+    // function with no load has nothing to give, so skip the setup, PRE
+    // and the fixpoint. Not while probing (`PROBE` wants the hit count).
+    if PROBE.with(|c| c.get()).is_none()
+        && !func
+            .layout
+            .blocks()
+            .flat_map(|b| func.layout.block_insts(b))
+            .any(|i| matches!(func.dfg.insts[i], InstructionData::Load { .. }))
+        && !*RSE
+    {
+        return 0;
+    }
     let rpo_of = |cfg: &ControlFlowGraph| {
         // Reverse postorder.
         let mut post = Vec::new();
@@ -3547,6 +3572,14 @@ pub fn run_deref(
     let _g_apply = pliron_cfg::asite_guard!("lf::apply");
     let mut fwd: Vec<(Inst, Fwd)> = Vec::new();
     for &b in &rpo {
+        // This sweep keeps only the rewrites, and `transfer` makes those,
+        // and grows `invs`/`invreg`, only at `Load`/`Store`-format insts:
+        // a block with none of them has nothing to give.
+        if !func.layout.block_insts(b).any(|i| {
+            matches!(func.dfg.insts[i], InstructionData::Load { .. } | InstructionData::Store { .. })
+        }) {
+            continue;
+        }
         if let Some(mut av) = input(&out, b) {
             transfer(
                 func,
@@ -4702,15 +4735,6 @@ fn pre(
     if !(stable && work.is_empty()) {
         return 0;
     }
-    let ins: FxHashMap<Block, FxHashSet<Loc>> = rpo
-        .iter()
-        .map(|&b| {
-            let ks = input(&out, b)
-                .map(|m| m.into_keys().collect())
-                .unwrap_or_default();
-            (b, ks)
-        })
-        .collect();
     let mut pre = Pre {
         cfg,
         end: FxHashMap::default(),
@@ -4810,7 +4834,14 @@ fn pre(
     // `nm` covers the apply scan too — `func` mutates only through
     // `edge_pre`'s add-only inserts and the `fwd` rewrites below.
     for &b in rpo {
-        let mut st: FxHashMap<Loc, St> = ins[&b].iter().map(|&l| (l, St::In)).collect();
+        // The block-entry key set, met here rather than up front: `out`,
+        // `cfg` and `reach` are fixed for the scan (edge_pre only inserts
+        // instructions), and `st` is only ever filtered or probed, never
+        // walked in order.
+        let mut st: FxHashMap<Loc, St> = match input(&out, b) {
+            Some(m) => m.into_keys().map(|l| (l, St::In)).collect(),
+            None => FxHashMap::default(),
+        };
         // May-write footprints since block start plus a cleared-state flag,
         // so a load miss can tell "never tracked — it still reads
         // block-start memory" from "clobbered on the way" (edge PRE would

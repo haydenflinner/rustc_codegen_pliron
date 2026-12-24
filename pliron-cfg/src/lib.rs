@@ -2942,20 +2942,21 @@ impl<T> std::ops::Deref for EnvMemo<T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        if reads_open() {
-            let w = window_id();
-            if self.seen.load(Ordering::Relaxed) != w {
-                // The initializer's reads, once, in a frame of their own;
-                // then each window gets their ids. A read lands in every
-                // open frame, so the frames around `w` have it too.
-                let ids = self.ids.get_or_init(|| {
-                    reads_begin();
-                    let _ = (self.init)();
-                    reads_take_ids()
-                });
-                mark_ids(ids);
-                self.seen.store(w, Ordering::Relaxed);
-            }
+        // One thread-local read: a window is open exactly when `ARMED`
+        // is non-zero (they are pushed and popped together, ids start at
+        // 1), so `window_id() != 0` is `reads_open()`.
+        let w = window_id();
+        if w != 0 && self.seen.load(Ordering::Relaxed) != w {
+            // The initializer's reads, once, in a frame of their own;
+            // then each window gets their ids. A read lands in every
+            // open frame, so the frames around `w` have it too.
+            let ids = self.ids.get_or_init(|| {
+                reads_begin();
+                let _ = (self.init)();
+                reads_take_ids()
+            });
+            mark_ids(ids);
+            self.seen.store(w, Ordering::Relaxed);
         }
         &self.lazy
     }
@@ -2963,13 +2964,27 @@ impl<T> std::ops::Deref for EnvMemo<T> {
 
 /// The innermost read window open on this thread: unique in the process,
 /// 0 when none is open.
+#[inline]
 pub fn window_id() -> u64 {
-    WIN_IDS.with(|w| w.borrow().last().copied().unwrap_or(0))
+    CUR_WIN.with(|c| c.get())
 }
 
 static NEXT_WIN: AtomicU64 = AtomicU64::new(1);
+
+fn win_pop() {
+    let top = WIN_IDS.with(|w| {
+        let mut w = w.borrow_mut();
+        w.pop();
+        w.last().copied().unwrap_or(0)
+    });
+    CUR_WIN.with(|c| c.set(top));
+}
 thread_local! {
     static WIN_IDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `WIN_IDS`' top (0 when empty), kept beside it: `EnvMemo` reads it
+    /// on every deref, and a `RefCell<Vec>` borrow there cost 2.6G of
+    /// polars_core's compile.
+    static CUR_WIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Every `(var, value)` pair recorded in this process, by id. The
@@ -3065,7 +3080,9 @@ fn read_set_of(mut bits: Vec<u64>) -> ReadSet {
 /// frame sees only the reads that happen inside it.
 pub fn reads_begin() -> bool {
     ARMED.with(|a| a.set(a.get() + 1));
-    WIN_IDS.with(|w| w.borrow_mut().push(NEXT_WIN.fetch_add(1, Ordering::Relaxed)));
+    let id = NEXT_WIN.fetch_add(1, Ordering::Relaxed);
+    WIN_IDS.with(|w| w.borrow_mut().push(id));
+    CUR_WIN.with(|c| c.set(id));
     READS.with(|r| {
         r.borrow_mut().push(Vec::new());
         true
@@ -3088,7 +3105,7 @@ fn reads_take_ids() -> Vec<u32> {
     let m = READS.with(|r| r.borrow_mut().pop());
     if m.is_some() {
         ARMED.with(|a| a.set(a.get() - 1));
-        WIN_IDS.with(|w| w.borrow_mut().pop());
+        win_pop();
     }
     let mut out = Vec::new();
     for (w, &word) in m.unwrap_or_default().iter().enumerate() {
@@ -3148,7 +3165,7 @@ pub fn reads_take_set() -> ReadSet {
     });
     if m.is_some() {
         ARMED.with(|a| a.set(a.get() - 1));
-        WIN_IDS.with(|w| w.borrow_mut().pop());
+        win_pop();
     }
     read_set_of(m.unwrap_or_default())
 }
