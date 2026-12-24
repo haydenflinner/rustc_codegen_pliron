@@ -1810,6 +1810,22 @@ pub fn isolated_escapes_x(
         if let Some(&x) = rmemo.get(&v) {
             return x;
         }
+        // A value `root_min` cannot peel (not a stop, no param source,
+        // not `stack_addr`/`black_box`/`iadd`) is its own root under both
+        // of `norm_root`'s walks: `(V(v), 0)`, as `norm_root` returns,
+        // without the walks or a memo slot. Most operands are such values
+        // (arithmetic, loads, call results), and none is a candidate.
+        if !noalias.contains(&v) {
+            let r = func.dfg.resolve_aliases(v);
+            if !noalias.contains(&r)
+                && ps.get(&r).is_none()
+                && func.dfg.value_def(r).inst().is_none_or(|i| {
+                    !matches!(func.dfg.insts[i].opcode(), Opcode::StackAddr | Opcode::BlackBox | Opcode::Iadd)
+                })
+            {
+                return (Root::V(r), 0);
+            }
+        }
         let x = norm_root(func, ps, noalias, v);
         rmemo.insert(v, x);
         x
@@ -3340,6 +3356,12 @@ pub fn run_deref(
     // fwd half stays behind a flag for now.
     let pre_ms = crate::pass_enabled("PLIRON_MINROOT_PRE");
     let fwd_ms = crate::env_set("PLIRON_MINROOT_FWD");
+    // `pre` runs below exactly when this holds; without it (a scopedfwd
+    // probe, `PLIRON_SCOPEDFWD_PRE=0`) `pre_ms` has no reader, and the
+    // bounds and param roots are only `pre`'s.
+    let probing = PROBE.with(|c| c.get()).is_some();
+    let will_pre = crate::pass_enabled("PLIRON_LOADPRE") && !NO_PRE.with(|c| c.get()) && !probing;
+    let pre_ms = pre_ms && will_pre;
     let bnd = if pre_ms || fwd_ms {
         pliron_cfg::asite!("lf::bounds", || crate::proots::bounds(func, pf))
     } else {
@@ -3424,8 +3446,7 @@ pub fn run_deref(
         }
     };
     drop(_g_setup);
-    let probing = PROBE.with(|c| c.get()).is_some();
-    if crate::pass_enabled("PLIRON_LOADPRE") && !NO_PRE.with(|c| c.get()) && !probing {
+    if will_pre {
         let _g_pre = pliron_cfg::asite_guard!("lf::pre");
         let t0 = prof2.then(std::time::Instant::now);
         // `pre` needs the real `iso`: its loc-set dataflow runs `kill`,
