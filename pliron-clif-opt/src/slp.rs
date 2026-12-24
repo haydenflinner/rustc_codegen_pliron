@@ -3602,12 +3602,25 @@ fn res_of(func: &Function, i: Inst) -> Option<Value> {
     (r.len() == 1).then(|| func.dfg.resolve_aliases(r[0]))
 }
 
+type PsIso = (VMap<Value>, FxHashSet<crate::loadfwd::Root>);
+
+/// `(param_src, isolated roots)`, built on first use. xpack forces it
+/// before its first apply, so it always sees the function as it was when
+/// the pass started, as when it was built on the first plan tried.
+fn ps_iso<'c>(lz: &'c std::cell::OnceCell<PsIso>, func: &Function, na: &FxHashSet<Value>) -> &'c PsIso {
+    lz.get_or_init(|| {
+        let m = crate::loadfwd::param_src(func);
+        let iso = crate::loadfwd::isolated(func, na, &m, &FxHashMap::default(), &FxHashSet::default());
+        (m, iso)
+    })
+}
+
 struct X<'a> {
     func: &'a Function,
-    ps: &'a VMap<Value>,
     na: &'a FxHashSet<Value>,
-    /// Roots whose address never escapes (`loadfwd::isolated`).
-    iso: &'a FxHashSet<crate::loadfwd::Root>,
+    /// `param_src` and the roots whose address never escapes
+    /// (`loadfwd::isolated`), see `ps_iso`.
+    lz: &'a std::cell::OnceCell<PsIso>,
     domtree: &'a DominatorTree,
     pos: &'a PosMap,
     insts: &'a [Inst],
@@ -3634,7 +3647,13 @@ struct X<'a> {
     dbg: bool,
 }
 
-impl X<'_> {
+impl<'a> X<'a> {
+    fn ps(&self) -> &'a VMap<Value> {
+        &ps_iso(self.lz, self.func, self.na).0
+    }
+    fn iso(&self) -> &'a FxHashSet<crate::loadfwd::Root> {
+        &ps_iso(self.lz, self.func, self.na).1
+    }
     fn def(&self, v: Value) -> Option<Inst> {
         let ValueDef::Result(inst, 0) = self.func.dfg.resolved_value_def(v) else {
             return None;
@@ -3787,8 +3806,8 @@ impl X<'_> {
         // merge, otherwise the lanes are an unrelated gather.
         if let (Some(ia), Some(ib)) = (self.before_emit(a), self.before_emit(b))
             && let (Some(ra), Some(rb)) = (
-                mem_range(self.func, self.ps, self.na, ia),
-                mem_range(self.func, self.ps, self.na, ib),
+                mem_range(self.func, self.ps(), self.na, ia),
+                mem_range(self.func, self.ps(), self.na, ib),
             )
             && matches!(
                 self.func.dfg.insts[ia],
@@ -4062,13 +4081,13 @@ fn sinkable(x: &X<'_>, u: Inst, dead: &FxHashSet<Inst>, sink: &FxHashSet<Inst>) 
     if op != Opcode::Store {
         return None;
     }
-    let ur = mem_range(x.func, x.ps, x.na, u)?;
+    let ur = mem_range(x.func, x.ps(), x.na, u)?;
     if store_dead(x, u, ur, dead) {
         return Some(false); // dead store: drop, don't sink
     }
     // The merged vector loads execute at the emit point; `u` must not write
     // their bytes after they've been read.
-    if x.loads.iter().any(|&lr| may_overlap(ur, lr, x.iso)) {
+    if x.loads.iter().any(|&lr| may_overlap(ur, lr, x.iso())) {
         return None;
     }
     let pu = pos_at(x.pos, u);
@@ -4081,13 +4100,13 @@ fn sinkable(x: &X<'_>, u: Inst, dead: &FxHashSet<Inst>, sink: &FxHashSet<Inst>) 
         if o2.is_call() || o2.is_terminator() || o2.is_branch() {
             return None;
         }
-        if let Some(r2) = mem_range(x.func, x.ps, x.na, i2)
-            && may_overlap(ur, r2, x.iso)
+        if let Some(r2) = mem_range(x.func, x.ps(), x.na, i2)
+            && may_overlap(ur, r2, x.iso())
         {
             return None;
         }
         if (o2.can_load() || o2.can_store() || o2.other_side_effects())
-            && mem_range(x.func, x.ps, x.na, i2).is_none()
+            && mem_range(x.func, x.ps(), x.na, i2).is_none()
         {
             return None;
         }
@@ -4116,13 +4135,13 @@ fn store_dead(
         // An access `mem_range` can't describe (a narrow `uload32`, an
         // atomic) may read the bytes, so the store stays live — the same
         // hole `plan_store` had (fuzz seed 4940).
-        let Some(r2) = mem_range(x.func, x.ps, x.na, i2) else {
+        let Some(r2) = mem_range(x.func, x.ps(), x.na, i2) else {
             if o2.can_load() || o2.can_store() || o2.other_side_effects() {
                 return false;
             }
             continue;
         };
-        if !may_overlap(ur, r2, x.iso) {
+        if !may_overlap(ur, r2, x.iso()) {
             continue;
         }
         if o2 == Opcode::Store
@@ -4148,9 +4167,8 @@ fn store_dead(
 /// edits are applied by [`apply_pair`].
 fn plan_pair(
     func: &Function,
-    ps: &VMap<Value>,
+    lz: &std::cell::OnceCell<PsIso>,
     na: &FxHashSet<Value>,
-    iso: &FxHashSet<crate::loadfwd::Root>,
     domtree: &DominatorTree,
     uses: &Uses,
     insts: &[Inst],
@@ -4203,9 +4221,8 @@ fn plan_pair(
     let vt = ty.by(2).filter(|v| !x64 || v.bits() == 128)?;
     let mut x = X {
         func,
-        ps: &ps,
         na,
-        iso,
+        lz,
         domtree,
         pos,
         insts,
@@ -4415,8 +4432,8 @@ fn finish_plan(
                 bail!("ld-order");
             }
             if o2.can_store() || o2.other_side_effects() || o2.can_trap() {
-                match mem_range(x.func, x.ps, x.na, i2) {
-                    Some(r2) if x.loads.iter().all(|&lr| !may_overlap(lr, r2, x.iso)) => {}
+                match mem_range(x.func, x.ps(), x.na, i2) {
+                    Some(r2) if x.loads.iter().all(|&lr| !may_overlap(lr, r2, x.iso())) => {}
                     _ => bail!("ld-order"),
                 }
             }
@@ -4547,9 +4564,8 @@ fn ra_fix(func: &Function, v: Value) -> Value {
 /// layout, unlike op pairs which can swap.
 fn plan_store(
     func: &Function,
-    ps: &VMap<Value>,
+    lz: &std::cell::OnceCell<PsIso>,
     na: &FxHashSet<Value>,
-    iso: &FxHashSet<crate::loadfwd::Root>,
     domtree: &DominatorTree,
     uses: &Uses,
     insts: &[Inst],
@@ -4585,6 +4601,10 @@ fn plan_store(
     ) = (func.dfg.insts[i1], func.dfg.insts[i2])
     else {
         return None;
+    };
+    let (ps, iso) = {
+        let e = ps_iso(lz, func, na);
+        (&e.0, &e.1)
     };
     let (r1, r2) = (mem_range(func, ps, na, i1)?, mem_range(func, ps, na, i2)?);
     let (sa, sb) = if r1.0 == r2.0
@@ -4645,9 +4665,8 @@ fn plan_store(
     }
     let mut x = X {
         func,
-        ps: &ps,
         na,
-        iso,
+        lz,
         domtree,
         pos,
         insts,
@@ -4755,7 +4774,29 @@ fn xpack_block<'d>(
     block: Block,
     uses: &mut Option<Uses<'d>>,
     dead_set: &'d std::cell::RefCell<FxHashSet<Inst>>,
-    ps: &mut Option<(VMap<Value>, FxHashSet<crate::loadfwd::Root>)>,
+    ps: &mut Option<PsIso>,
+    x64: bool,
+    pos: &mut PosMap,
+    taken: &mut TakenMap,
+) -> usize {
+    let lz = std::cell::OnceCell::new();
+    if let Some(v) = ps.take() {
+        let _ = lz.set(v);
+    }
+    let n = xpack_block_in(func, domtree, an, na, block, uses, dead_set, &lz, x64, pos, taken);
+    *ps = lz.into_inner();
+    n
+}
+
+fn xpack_block_in<'d>(
+    func: &mut Function,
+    domtree: &DominatorTree,
+    an: &crate::pipeline::Analysis,
+    na: &FxHashSet<Value>,
+    block: Block,
+    uses: &mut Option<Uses<'d>>,
+    dead_set: &'d std::cell::RefCell<FxHashSet<Inst>>,
+    lz: &std::cell::OnceCell<PsIso>,
     x64: bool,
     pos: &mut PosMap,
     taken: &mut TakenMap,
@@ -4879,28 +4920,10 @@ fn xpack_block<'d>(
                         return None;
                     }
                     tried += 1;
-                    let (ps, iso) = {
-                        let e = ps.get_or_insert_with(|| {
-                            let m = crate::loadfwd::param_src(func);
-                            let iso = crate::loadfwd::isolated(
-                                func,
-                                na,
-                                &m,
-                                &FxHashMap::default(),
-                                &FxHashSet::default(),
-                            );
-                            (m, iso)
-                        });
-                        (&e.0, &e.1)
-                    };
                     let plan = if is_store {
-                        plan_store(
-                            func, ps, na, iso, domtree, us, &insts, pos, block, taken, a, b, x64,
-                        )
+                        plan_store(func, lz, na, domtree, us, &insts, pos, block, taken, a, b, x64)
                     } else {
-                        plan_pair(
-                            func, ps, na, iso, domtree, us, &insts, pos, block, taken, a, b, x64,
-                        )
+                        plan_pair(func, lz, na, domtree, us, &insts, pos, block, taken, a, b, x64)
                     };
                     if plan.is_none() && !is_store {
                         if let (Some(a1), Some(b1)) = (pos_get(pos, a), pos_get(pos, b)) {
@@ -4973,6 +4996,8 @@ fn xpack_block<'d>(
         {
             return total;
         }
+        // Build the lazy maps from the function as it is before any apply.
+        ps_iso(lz, func, na);
         let n = apply_pair(
             func, &insts, emit_at, &root, vt, &kept, n_rows, &sink, &dead, &extracts, &keep,
         );
