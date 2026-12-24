@@ -752,7 +752,10 @@ fn indirect_callees(ctx: &Context, st: &State, c: Value) -> Option<Vec<String>> 
 fn alloc_shim(sym: &str) -> bool {
     ["__rust_alloc", "__rust_alloc_zeroed", "__rust_realloc", "__rust_dealloc"]
         .iter()
-        .any(|n| sym == *n || sym.ends_with(&format!("_{n}")))
+        .any(|n| {
+            sym == *n
+                || sym.strip_suffix(n).is_some_and(|p| p.ends_with('_'))
+        })
 }
 
 /// `PLIRON_NOCAP_FIELDS`: (may hold a pointer, may hold an integer) for a

@@ -415,7 +415,9 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>, images: &mut
             // global whose bytes are all identical (e.g. `core::fmt`'s 64-byte
             // `ZEROES` string). Turns `ZEROES.is_char_boundary(n)` constant
             // true and lets the linker strip `slice_error_fail_rt` and friends.
-            if pliron_cfg::env_is("PLIRON_CONSTLOAD_UNIFORM", "1")
+            static UNIFORM: pliron_cfg::EnvMemo<bool> =
+                pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_CONSTLOAD_UNIFORM", "1"));
+            if *UNIFORM
                 && !st.volatile.contains(op)
             {
                 let (r, ptr, rty) = {

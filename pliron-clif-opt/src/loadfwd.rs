@@ -2871,7 +2871,9 @@ fn transfer(
                 // test: same root, offset, type and SSA value. (`writefx`
                 // keeping a drop temp's `av` entries across a glue call is
                 // what makes the drain loop's re-build stores redundant.)
-                let redundant = pliron_cfg::env_is("PLIRON_RSE", "1")
+                static RSE: pliron_cfg::EnvMemo<bool> =
+                    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_RSE", "1"));
+                let redundant = *RSE
                     && av.get(&(r, o, ty)) == Some(&val);
                 if redundant {
                     if let Some(rw) = rw.as_deref_mut() {

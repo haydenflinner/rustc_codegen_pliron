@@ -86,6 +86,20 @@ pub(crate) fn key(func: &Function, b: Block) -> Option<String> {
     Some(s)
 }
 
+/// A hash of what two blocks with equal [`key`]s must share: the cold
+/// mark and the opcode of every instruction in order (each prints as its
+/// own token on its own line). Equal keys imply equal shapes, so a block
+/// whose shape no other block has cannot share its key.
+pub(crate) fn shape(func: &Function, b: Block) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    func.layout.is_cold(b).hash(&mut h);
+    for i in func.layout.block_insts(b) {
+        func.dfg.insts[i].opcode().hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Argument-free pure definitions (constants, symbol addresses) compare by
 /// their text, so copies materialized in different blocks still match.
 fn constant(func: &Function, v: Value) -> Option<String> {
@@ -154,6 +168,7 @@ pub fn run(func: &mut Function) -> usize {
     let mut map: FxHashMap<Block, Block> = FxHashMap::default();
     let uses = use_blocks(func);
     let blocks: Vec<Block> = func.layout.blocks().collect();
+    let mut cands: Vec<Block> = Vec::new();
     for &b in &blocks {
         if Some(b) == entry {
             continue;
@@ -207,6 +222,21 @@ pub fn run(func: &mut Function) -> usize {
             {
                 continue;
             }
+        }
+        cands.push(b);
+    }
+    // Only a block whose shape matches another candidate's can have its
+    // key: the printed key is the expensive part (2026-12-23 census:
+    // `display_inst` and the tokenizer were most of the step), and a key
+    // no other block shares changes nothing.
+    let fps: Vec<u64> = cands.iter().map(|&b| shape(func, b)).collect();
+    let mut fp_n: FxHashMap<u64, u32> = FxHashMap::default();
+    for &f in &fps {
+        *fp_n.entry(f).or_default() += 1;
+    }
+    for (&b, f) in cands.iter().zip(&fps) {
+        if fp_n[f] < 2 {
+            continue;
         }
         if let Some(k) = key(func, b) {
             match canon.get(&k) {

@@ -2695,26 +2695,57 @@ impl PassConfig {
     }
 
     /// `PLIRON_X` unset or `!= "0"` — the default-on pass gate.
-    pub fn enabled(&self, var: &str) -> bool {
-        record(var, self.values.get(var).map(String::as_str));
-        self.values.get(var).map_or(true, |v| v != "0")
+    pub fn enabled(&'static self, var: &str) -> bool {
+        self.lookup(var).map_or(true, |v| v != "0")
     }
 
     /// `PLIRON_X` present at all — presence-flag debug knobs.
-    pub fn set(&self, var: &str) -> bool {
-        record(var, self.values.get(var).map(String::as_str));
-        self.values.contains_key(var)
+    pub fn set(&'static self, var: &str) -> bool {
+        self.lookup(var).is_some()
     }
 
     /// `PLIRON_X == v` — opt-in gates (`=1` and model selects).
-    pub fn is(&self, var: &str, v: &str) -> bool {
-        record(var, self.values.get(var).map(String::as_str));
-        self.values.get(var).is_some_and(|x| x == v)
+    pub fn is(&'static self, var: &str, v: &str) -> bool {
+        self.lookup(var) == Some(v)
     }
 
-    pub fn get(&self, var: &str) -> Option<&str> {
-        record(var, self.values.get(var).map(String::as_str));
-        self.values.get(var).map(String::as_str)
+    pub fn get(&'static self, var: &str) -> Option<&'static str> {
+        self.lookup(var)
+    }
+
+    /// `var`'s value, recorded in the open read windows. Knobs are read
+    /// inside per-instruction loops (2026-12-23 census: 18.5G of
+    /// polars_core's compile went to these lookups, three string hashes
+    /// each), so a per-thread table remembers the last lookups by the
+    /// address and length of `var`, checked against its text, with the
+    /// interned read id. The answer and the recorded pair are the same as
+    /// the map's: only the cost changes.
+    #[inline]
+    fn lookup(&'static self, var: &str) -> Option<&'static str> {
+        let p = var.as_ptr() as usize;
+        let l = var.len();
+        let h = ((p >> 3) ^ (p >> 12) ^ l) & (HOT_N - 1);
+        let hit = HOT.with(|c| {
+            let mut c = c.borrow_mut();
+            match &mut c[h] {
+                Some(e) if e.ptr == p && e.len == l && e.key.as_bytes() == var.as_bytes() => {
+                    record_hot(e);
+                    Some(e.val)
+                }
+                _ => None,
+            }
+        });
+        if let Some(v) = hit {
+            return v;
+        }
+        let (key, val) = match self.values.get_key_value(var) {
+            Some((k, v)) => (k.as_str(), Some(v.as_str())),
+            None => (absent_name(var), None),
+        };
+        let mut e = Hot { ptr: p, len: l, key, val, skip: unrecorded(key), id: u32::MAX };
+        record_hot(&mut e);
+        HOT.with(|c| c.borrow_mut()[h] = Some(e));
+        val
     }
 
     /// One-line summary for `PLIRON_STATS` headers: explicit pipeline or
@@ -2732,6 +2763,82 @@ impl PassConfig {
             None => format!("default, off: {}", off.join(",")),
         }
     }
+}
+
+/// One remembered `config()` lookup (`PassConfig::lookup`).
+#[derive(Clone, Copy)]
+struct Hot {
+    /// Address and length of the `var` the caller passed.
+    ptr: usize,
+    len: usize,
+    /// The knob's name, to check a hit against.
+    key: &'static str,
+    val: Option<&'static str>,
+    /// A cache-machinery knob `record` never records.
+    skip: bool,
+    /// `read_id(key, val)`, `u32::MAX` until the first armed read.
+    id: u32,
+}
+
+const HOT_N: usize = 256;
+
+thread_local! {
+    static HOT: std::cell::RefCell<[Option<Hot>; HOT_N]> =
+        const { std::cell::RefCell::new([None; HOT_N]) };
+}
+
+/// A `'static` copy of an unset knob's name, one per name for the process.
+fn absent_name(var: &str) -> &'static str {
+    static NAMES: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashSet<&'static str>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    match g.get(var) {
+        Some(&k) => k,
+        None => {
+            let k = leak(var);
+            g.insert(k);
+            k
+        }
+    }
+}
+
+/// `record` for a remembered lookup: the same pair lands in the same
+/// windows, without hashing the name.
+#[inline]
+fn record_hot(e: &mut Hot) {
+    if e.skip || ARMED.with(|a| a.get() == 0) {
+        return;
+    }
+    if mcprof() {
+        record(e.key, e.val);
+        return;
+    }
+    if e.id == u32::MAX {
+        e.id = read_id(e.key, e.val);
+    }
+    let id = e.id as usize;
+    READS.with(|r| {
+        if let Some(m) = r.borrow_mut().last_mut() {
+            let w = id / 64;
+            if m.len() <= w {
+                m.resize(w + 1, 0);
+            }
+            m[w] |= 1 << (id % 64);
+        }
+    });
+}
+
+/// Cache-machinery knobs: inputs to the cache itself, never recorded.
+fn unrecorded(k: &str) -> bool {
+    matches!(
+        k,
+        "PLIRON_STEPCACHE"
+            | "PLIRON_STEPCACHE_MB"
+            | "PLIRON_CACHE_KEYDBG"
+            | "PLIRON_CACHE_DIR"
+            | "PLIRON_CACHE_LOG"
+            | "PLIRON_MCPROF"
+    )
 }
 
 // Cache read tracking: a cached entry's validity depends only on the
@@ -3033,15 +3140,7 @@ fn record(k: &str, v: Option<&str>) {
     // Cache-machinery knobs are inputs to the cache itself, not to the
     // computation — recording them would tie variants to the cache dir
     // or profiling flags rather than to the work performed.
-    if matches!(
-        k,
-        "PLIRON_STEPCACHE"
-            | "PLIRON_STEPCACHE_MB"
-            | "PLIRON_CACHE_KEYDBG"
-            | "PLIRON_CACHE_DIR"
-            | "PLIRON_CACHE_LOG"
-            | "PLIRON_MCPROF"
-    ) {
+    if unrecorded(k) {
         return;
     }
     if ARMED.with(|a| a.get() == 0) {

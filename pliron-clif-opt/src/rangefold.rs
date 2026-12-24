@@ -168,6 +168,7 @@ fn miss_twin(func: &Function, a: BlockCall, b: BlockCall) -> bool {
         && bare(b)
         && func.dfg.block_params(da).is_empty()
         && func.dfg.block_params(db).is_empty()
+        && crate::tailmerge::shape(func, da) == crate::tailmerge::shape(func, db)
         && crate::tailmerge::key(func, da) == crate::tailmerge::key(func, db)
         && crate::tailmerge::key(func, da).is_some()
 }

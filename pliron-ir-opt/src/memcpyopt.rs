@@ -6355,16 +6355,26 @@ fn may_write_nonlocal(ctx: &Context, st: &State, op: Ptr<Operation>) -> bool {
         let callee = st.calls.get(op).and_then(|i| i.callee.as_deref());
         return !callee.is_some_and(|c| st.nowrite.get(c) == Some(&true) || alloc_shim(c));
     }
-    if op.deref(ctx).num_regions() == 0 && op.deref(ctx).get_num_results() > 0 {
-        let id = Operation::get_opid(op, ctx).to_string();
-        if crate::irstat::is_pure(&id)
-            || matches!(id.as_str(), "llvm.gep" | "llvm.extract_value" | "llvm.insert_value" | "llvm.undef" | "llvm.constant" | "llvm.zero")
-        {
-            return false;
-        }
+    // The two name tests depend on the op's kind alone: answered once per
+    // kind (the `OpId` string was built twice per op, 1.2G on polars_core).
+    thread_local! {
+        static KIND: std::cell::RefCell<FxHashMap<core::any::TypeId, (bool, bool)>> =
+            Default::default();
     }
-    let id = Operation::get_opid(op, ctx).to_string();
-    !matches!(id.as_str(), "llvm.br" | "llvm.cond_br" | "llvm.switch" | "llvm.return" | "llvm.unreachable")
+    let tid = Operation::op_type_id(op, ctx);
+    let (pure, ctl) = KIND.with(|m| {
+        *m.borrow_mut().entry(tid).or_insert_with(|| {
+            let id = Operation::get_opid(op, ctx).to_string();
+            let pure = crate::irstat::is_pure(&id)
+                || matches!(id.as_str(), "llvm.gep" | "llvm.extract_value" | "llvm.insert_value" | "llvm.undef" | "llvm.constant" | "llvm.zero");
+            let ctl = matches!(id.as_str(), "llvm.br" | "llvm.cond_br" | "llvm.switch" | "llvm.return" | "llvm.unreachable");
+            (pure, ctl)
+        })
+    });
+    if pure && op.deref(ctx).num_regions() == 0 && op.deref(ctx).get_num_results() > 0 {
+        return false;
+    }
+    !ctl
 }
 
 /// The allocator entry points that hand out fresh memory and write none

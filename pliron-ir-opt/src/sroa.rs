@@ -1251,7 +1251,9 @@ fn mk_const_raw(ctx: &mut Context, st: &mut State, ty: TypeHandle, cv: ConstVal)
 /// side-table constant an SSA `Value`, so sharing it is representation
 /// reuse, not a rewrite of any use.
 pub fn mk_const(ctx: &mut Context, st: &mut State, ty: TypeHandle, cv: ConstVal) -> Value {
-    if !crate::env_is("PLIRON_CONSTINTER", "1") {
+    static CONSTINTER: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_CONSTINTER", "1"));
+    if !*CONSTINTER {
         return mk_const_raw(ctx, st, ty, cv);
     }
     use core::hash::{Hash, Hasher};

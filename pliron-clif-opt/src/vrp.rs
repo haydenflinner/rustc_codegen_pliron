@@ -85,6 +85,12 @@ pub fn run_facts_only(func: &mut Function, an: &mut Analysis, facts: &crate::vfa
     apply(func, an, fixes)
 }
 
+// Knobs `collect` reads per instruction (`EnvMemo`: recorded as a read).
+static UREMCMP: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_UREMCMP", "1"));
+static SUBXOR: pliron_cfg::EnvMemo<bool> =
+    pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SUBXOR", "1"));
+
 fn collect(
     func: &Function,
     cfg: &cranelift_codegen::flowgraph::ControlFlowGraph,
@@ -166,7 +172,7 @@ fn collect(
                         // known nonzero here, or the `urem` value read
                         // by another use: folding the compare must not
                         // dead-code the trap.
-                        if pliron_cfg::env_is("PLIRON_UREMCMP", "1") {
+                        if *UREMCMP {
                             let urem_div = |v: Value| -> Option<Value> {
                                 let ValueDef::Result(si, _) = func.dfg.value_def(v) else {
                                     return None;
@@ -274,7 +280,7 @@ fn collect(
                             // through every set bit) — `63 - clz` for a
                             // `NonZero`'s `ilog2`, `eor` with the mask
                             // as an immediate instead of `movz` + `sub`.
-                            Opcode::Isub if pliron_cfg::env_is("PLIRON_SUBXOR", "1") => {
+                            Opcode::Isub if *SUBXOR => {
                                 let Some(k) = crate::loopidiom::iconst(func, x) else { continue };
                                 let k = k as u64 & wmask;
                                 if k.count_ones() != k.trailing_ones() {

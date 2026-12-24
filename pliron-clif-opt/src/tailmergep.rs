@@ -145,19 +145,23 @@ fn key_of(func: &Function, b: Block) -> Option<(String, Member)> {
                 return None;
             };
             m.locals.push((ii, i));
-            s.push_str(&format!("%{} = CONST {:?}\n", local[&r], func.dfg.value_type(r)));
+            {
+                use std::fmt::Write as _;
+                let _ = writeln!(s, "%{} = CONST {:?}", local[&r], func.dfg.value_type(r));
+            }
             continue;
         }
         // `display_inst` appends `; vN = K` resolved-const comments —
         // they reintroduce the masked immediates, so cut them first.
-        let text = func.dfg.display_inst(i).to_string();
-        let text = text.split(';').next().unwrap_or("").to_string();
+        let full = func.dfg.display_inst(i).to_string();
+        let text = full.split(';').next().unwrap_or("");
         let mut tok = String::new();
         let flush = |tok: &mut String, s: &mut String| {
             if let Some(n) = tok.strip_prefix('v').and_then(|d| d.parse::<u32>().ok()) {
                 let v = func.dfg.resolve_aliases(Value::from_u32(n));
-                if local.contains_key(&v) {
-                    s.push_str(&format!("%{}", local[&v]));
+                if let Some(&k) = local.get(&v) {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "%{k}");
                 } else {
                     s.push_str("{V}");
                 }

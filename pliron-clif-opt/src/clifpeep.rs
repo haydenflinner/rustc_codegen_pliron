@@ -3153,7 +3153,9 @@ fn un_not_chain(
     arg: Value,
     mut chain: Option<&mut Vec<(Value, bool)>>,
 ) -> (Value, bool) {
-    let eq01 = crate::pass_enabled("PLIRON_EQ01");
+    static EQ01: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::pass_enabled("PLIRON_EQ01"));
+    let eq01 = *EQ01;
     let (mut v, mut neg) = (func.dfg.resolve_aliases(arg), false);
     for _ in 0..8 {
         if let Some(c) = chain.as_deref_mut() {
