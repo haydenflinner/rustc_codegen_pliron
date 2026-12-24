@@ -1370,17 +1370,51 @@ fn refuse(st: &mut State, a: Value, r: &'static str) -> bool {
     false
 }
 
+/// `split`'s dominator tree and loop depths for one function: built at
+/// the first split that needs them, then kept for the rest of the
+/// function's splits, trampoline splices or not (the depths only weigh a
+/// heuristic). `seed` is a tree the caller built that no splice has
+/// touched since: taken instead of building, when the split asking has
+/// not spliced either. `fresh`: no splice since `ld`'s tree was made, so
+/// the caller may take it back (`run_fn` clears it after a split that
+/// sets `cfg_dirty`).
+#[derive(Default)]
+pub(crate) struct SplitDom {
+    #[allow(clippy::type_complexity)]
+    ld: Option<(crate::domcheck::Dom, FxHashMap<Ptr<BasicBlock>, u32>)>,
+    seed: Option<crate::domcheck::Dom>,
+    fresh: bool,
+}
+
+impl SplitDom {
+    fn ensure(&mut self, ctx: &Context, st: &State, fop: Ptr<Operation>, dirty_now: bool) {
+        if self.ld.is_some() {
+            return;
+        }
+        let d = match self.seed.take() {
+            Some(d) if !dirty_now => Some(d),
+            _ => crate::domcheck::Dom::new(ctx, st, fop),
+        };
+        self.ld = d.map(|d| {
+            let ld = d.loop_depths(ctx, st);
+            (d, ld)
+        });
+        self.fresh = true;
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn as_ref(&self) -> Option<&(crate::domcheck::Dom, FxHashMap<Ptr<BasicBlock>, u32>)> {
+        self.ld.as_ref()
+    }
+}
+
 fn split(
     ctx: &mut Context,
     st: &mut State,
     alloca: Ptr<Operation>,
     made: &mut Vec<Ptr<Operation>>,
     cfg_dirty: &mut bool,
-    #[allow(clippy::type_complexity)]
-    loopdepths: &mut Option<(
-        crate::domcheck::Dom,
-        FxHashMap<Ptr<BasicBlock>, u32>,
-    )>,
+    loopdepths: &mut SplitDom,
 ) -> bool {
     let a = alloca.deref(ctx).get_result(ctx, 0);
     let Some(&(size, align)) = st.allocas.get(a) else {
@@ -1670,13 +1704,7 @@ fn split(
             let mut fheat = 0;
             if base > 1 || cwmode > 0 || pliron_cfg::tracing_on() {
                 let fop = alloca_fn(ctx, alloca);
-                if loopdepths.is_none() {
-                    *loopdepths = crate::domcheck::Dom::new(ctx, st, fop)
-                        .map(|d| {
-                            let ld = d.loop_depths(ctx, st);
-                            (d, ld)
-                        });
-                }
+                loopdepths.ensure(ctx, st, fop, *cfg_dirty);
                 // `PLIRON_IPOHEAT=1` (opt-in): entry heat propagated over
                 // the CGU-local direct call graph adds to the access's own
                 // loop depth. A loop-free parser helper invoked once per
@@ -2000,13 +2028,7 @@ fn split(
         // only when a candidate survives — one memoized domtree per function.
         if keepmem.iter().any(|&k| k) {
             let fop = alloca_fn(ctx, alloca);
-            if loopdepths.is_none() {
-                *loopdepths = crate::domcheck::Dom::new(ctx, st, fop)
-                    .map(|d| {
-                        let ld = d.loop_depths(ctx, st);
-                        (d, ld)
-                    });
-            }
+            loopdepths.ensure(ctx, st, fop, *cfg_dirty);
             let ld = &loopdepths.as_ref().unwrap().1;
             for x in &acc {
                 if x.flow || matches!(x.kind, Kind::Flow { .. } | Kind::Pin { .. }) {
@@ -2068,13 +2090,7 @@ fn split(
         // population whose SSA values ride block params.
         if keepmem.iter().any(|&k| k) {
             let fop = alloca_fn(ctx, alloca);
-            if loopdepths.is_none() {
-                *loopdepths = crate::domcheck::Dom::new(ctx, st, fop)
-                    .map(|d| {
-                        let ld = d.loop_depths(ctx, st);
-                        (d, ld)
-                    });
-            }
+            loopdepths.ensure(ctx, st, fop, *cfg_dirty);
             if let Some((dom, _)) = loopdepths.as_ref() {
                 let op_dom = |a: Ptr<Operation>, b: Ptr<Operation>| {
                     if a == b {
@@ -2607,16 +2623,18 @@ fn validate(ctx: &Context, st: &mut State, a: Value) {
 
 /// Allocas anywhere in `f` (inlined callees' allocas live outside the entry block).
 pub fn allocas(ctx: &Context, f: Ptr<Operation>) -> Vec<Ptr<Operation>> {
+    // One output vector, no per-block one: this scans every op of the
+    // function and runs twice per `run_fn`.
     let r = f.deref(ctx).get_region(ctx, 0);
-    r.deref(ctx)
-        .iter(ctx)
-        .flat_map(|b| {
-            b.deref(ctx)
-                .iter(ctx)
-                .filter(|&op| Operation::is_op::<AllocaOp>(op, ctx))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    let mut out = Vec::new();
+    for b in r.deref(ctx).iter(ctx) {
+        for op in b.deref(ctx).iter(ctx) {
+            if Operation::is_op::<AllocaOp>(op, ctx) {
+                out.push(op);
+            }
+        }
+    }
+    out
 }
 
 // r[impl iropt.bisect]
@@ -2629,7 +2647,9 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
     // blocking promotion (`phisimp` can't fold them: the unique value is
     // only known-non-dominating dead code). bench/sieve's `Vec` alloca
     // escaped this way, reloading ptr+len every inner-loop iteration.
-    if crate::env_is("PLIRON_SROA_DCEPAD", "1") {
+    if crate::env_is("PLIRON_SROA_DCEPAD", "1")
+        && !crate::helpers::all_reachable(ctx, st, f)
+    {
         let bs = crate::inline::blocks(ctx, f);
         let all: FxHashMap<Ptr<pliron::basic_block::BasicBlock>, Vec<Ptr<Operation>>> = bs
             .iter()
@@ -2651,7 +2671,7 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
     // Again after `phisimp`: loads that went through trivial block args
     // now name the slot directly.
     if crate::pass_enabled("PLIRON_SROA_FWD") {
-        forward_single_store_d(ctx, st, f, &mut dom);
+        forward_single_store_d(ctx, st, f, &mut dom, Some(wl.clone()));
     }
     // Retry worklist instead of rescanning the body each round:
     // `split` erases its alloca only when the rewrite left it
@@ -2664,7 +2684,12 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
     // at most once per function, on the first firing candidate. Not
     // invalidated by `cfg_dirty` splices — it feeds a profitability
     // heuristic only.
-    let mut loopdepths = None;
+    let mut loopdepths = SplitDom::default();
+    // The first `forward_single_store`'s tree is exact until a split
+    // splices: `split` may take it rather than build its own.
+    if !dom_stale {
+        loopdepths.seed = dom.take();
+    }
     for _round in 0..3 {
         let mut changed = false;
         let mut retry = Vec::new();
@@ -2676,6 +2701,10 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
             changed |= crate::bisect_in("sroa", &bname)
                 && split(ctx, st, op, &mut made, &mut cfg_dirty, &mut loopdepths);
             dom_stale |= cfg_dirty;
+            if cfg_dirty {
+                loopdepths.seed = None;
+                loopdepths.fresh = false;
+            }
             retry.extend(made.drain(..));
             if st.allocas.contains(a) {
                 retry.push(op);
@@ -2686,14 +2715,26 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
         }
         wl = retry;
     }
-    // And after splitting: a slice left holding one stored value.
+    // And after splitting: a slice left holding one stored value. It
+    // erases loads, stores and geps but no alloca, so the list it scans
+    // is also the cleanup's.
+    let fin = allocas(ctx, f);
     if crate::pass_enabled("PLIRON_SROA_FWD") {
         if dom_stale {
             dom = None;
         }
-        forward_single_store_d(ctx, st, f, &mut dom);
+        // A tree no splice has touched since it was built is the one
+        // `forward_single_store` would build: the unused seed, or
+        // `split`'s.
+        if dom.is_none() {
+            dom = loopdepths.seed.take();
+        }
+        if dom.is_none() && loopdepths.fresh {
+            dom = loopdepths.ld.take().map(|(d, _)| d);
+        }
+        forward_single_store_d(ctx, st, f, &mut dom, Some(fin.clone()));
     }
-    for op in allocas(ctx, f) {
+    for op in fin {
         let a = op.deref(ctx).get_result(ctx, 0);
         if !a.is_used(ctx) {
             st.allocas.remove(a);
@@ -2725,7 +2766,7 @@ pub fn retry_deferred(ctx: &mut Context, st: &mut State) -> usize {
         .collect::<Vec<_>>()
     {
         let bname = crate::bisect_name(st, f);
-        let mut loopdepths = None;
+        let mut loopdepths = SplitDom::default();
         for op in allocas(ctx, f) {
             let a = op.deref(ctx).get_result(ctx, 0);
             if !st.sroa_defer.contains(a) || !st.allocas.contains(a) {
@@ -3133,7 +3174,7 @@ fn forward_impl(ctx: &mut Context, st: &State, filt: Option<&FxHashSet<String>>)
 /// can promote them too.
 pub(crate) fn forward_single_store(ctx: &mut Context, st: &State, f: Ptr<Operation>) -> usize {
     let mut dom = None;
-    forward_single_store_d(ctx, st, f, &mut dom)
+    forward_single_store_d(ctx, st, f, &mut dom, None)
 }
 
 /// `forward_single_store` over a caller-held `Dom` — `sroa::run` calls
@@ -3145,8 +3186,10 @@ fn forward_single_store_d(
     st: &State,
     f: Ptr<Operation>,
     dom_slot: &mut Option<crate::domcheck::Dom>,
+    // `allocas(ctx, f)` when the caller already has it.
+    allocs: Option<Vec<Ptr<Operation>>>,
 ) -> usize {
-    let allocs = allocas(ctx, f);
+    let allocs = allocs.unwrap_or_else(|| allocas(ctx, f));
     // No alloca → no single-store pattern anywhere; skip the domtree.
     if allocs.is_empty() {
         return 0;
@@ -3467,7 +3510,7 @@ builtin.module @m {
         st.consts.insert(eops[1].deref(ctx).get_result(ctx, 0), ConstVal::Bits(8));
         st.allocas.insert(eops[2].deref(ctx).get_result(ctx, 0), (16, 8));
         st.allocas.insert(eops[3].deref(ctx).get_result(ctx, 0), (8, 8));
-        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, SplitDom::default());
         split(ctx, &mut st, eops[2], &mut made, &mut dirty, &mut ld);
 
         // Whatever `ptrtoint` names now, both of its words are stored
@@ -3682,7 +3725,7 @@ builtin.module @m {
         let ctx = &mut Context::new();
         let st = &mut State::default();
         let pa = build(st, ctx);
-        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, SplitDom::default());
         TEST_PERSLICE.with(|c| c.set(Some(false)));
         assert!(split(ctx, st, pa, &mut made, &mut dirty, &mut ld));
         TEST_PERSLICE.with(|c| c.set(None));
@@ -3692,7 +3735,7 @@ builtin.module @m {
         let ctx = &mut Context::new();
         let st = &mut State::default();
         let pa = build(st, ctx);
-        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, SplitDom::default());
         TEST_PERSLICE.with(|c| c.set(Some(true)));
         assert!(split(ctx, st, pa, &mut made, &mut dirty, &mut ld));
         TEST_PERSLICE.with(|c| c.set(None));
@@ -3774,7 +3817,7 @@ builtin.module @m {
                 }
             }
         }
-        let (mut made, mut dirty, mut ld) = (Vec::new(), false, None);
+        let (mut made, mut dirty, mut ld) = (Vec::new(), false, SplitDom::default());
         TEST_PERSLICE.with(|c| c.set(Some(true)));
         assert!(split(ctx, st, allocs[0], &mut made, &mut dirty, &mut ld));
         TEST_PERSLICE.with(|c| c.set(None));

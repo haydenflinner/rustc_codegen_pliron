@@ -165,6 +165,32 @@ impl Syms {
 /// cleans op-keyed side tables, then erases the blocks. Dead blocks' results
 /// can't be used by live code (dominance), so after the use drop `erase`
 /// is safe.
+/// Would `erase_unreachable` over `f`'s blocks find nothing to erase?
+/// The same liveness (real successors plus invoke pads of live ops),
+/// read in place with no per-block op lists.
+pub fn all_reachable(ctx: &Context, st: &State, f: Ptr<Operation>) -> bool {
+    let Some(r) = f.deref(ctx).regions(ctx).next() else {
+        return true;
+    };
+    let Some(entry) = r.deref(ctx).iter(ctx).next() else {
+        return true;
+    };
+    let mut live = rustc_hash::FxHashSet::default();
+    let mut wl = vec![entry];
+    while let Some(b) = wl.pop() {
+        if !live.insert(b) {
+            continue;
+        }
+        for op in b.deref(ctx).iter(ctx) {
+            wl.extend(op.deref(ctx).successors(ctx));
+            if let Some(&(l, _)) = st.invokes.get(op) {
+                wl.push(l);
+            }
+        }
+    }
+    r.deref(ctx).iter(ctx).all(|b| live.contains(&b))
+}
+
 pub fn erase_unreachable(
     ctx: &mut Context,
     st: &mut State,
