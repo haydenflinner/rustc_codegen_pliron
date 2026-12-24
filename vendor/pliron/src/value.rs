@@ -617,34 +617,53 @@ impl Printable for Value {
 }
 
 impl DefTrait for Value {
+    // PLIRON: one deref of the definer and one pool borrow — the index
+    // is found in the same slice the node is read from (was
+    // `find_index`'s deref + borrow, then a second of each).
     fn get_defnode_ref<'a>(&self, ctx: &'a Context) -> Ref<'a, DefNode<Self>> {
-        let index = self.find_index(ctx);
+        const MISSING: &str = "Value is not currently defined by its defining entity";
+        let uid = self.val_uid;
         match self.defining_entity {
             DefiningEntity::Op(op) => {
                 let span = op.deref(ctx).results;
                 let pool = ctx.op_result_pool.borrow();
-                Ref::map(pool, |p| &p[span.range()][index].def)
+                Ref::map(pool, |p| {
+                    let s = &p[span.range()];
+                    &s[s.iter().position(|r| r.val_uid == uid).expect(MISSING)].def
+                })
             }
             DefiningEntity::Block(block) => {
                 let span = block.deref(ctx).args;
                 let pool = ctx.block_arg_pool.borrow();
-                Ref::map(pool, |p| &p[span.range()][index].def)
+                Ref::map(pool, |p| {
+                    let s = &p[span.range()];
+                    &s[s.iter().position(|a| a.val_uid == uid).expect(MISSING)].def
+                })
             }
         }
     }
 
     fn get_defnode_mut<'a>(&self, ctx: &'a Context) -> RefMut<'a, DefNode<Self>> {
-        let index = self.find_index(ctx);
+        const MISSING: &str = "Value is not currently defined by its defining entity";
+        let uid = self.val_uid;
         match self.defining_entity {
             DefiningEntity::Op(op) => {
                 let span = op.deref(ctx).results;
                 let pool = ctx.op_result_pool.borrow_mut();
-                RefMut::map(pool, |p| &mut p[span.range()][index].def)
+                RefMut::map(pool, |p| {
+                    let s = &mut p[span.range()];
+                    let i = s.iter().position(|r| r.val_uid == uid).expect(MISSING);
+                    &mut s[i].def
+                })
             }
             DefiningEntity::Block(block) => {
                 let span = block.deref(ctx).args;
                 let pool = ctx.block_arg_pool.borrow_mut();
-                RefMut::map(pool, |p| &mut p[span.range()][index].def)
+                RefMut::map(pool, |p| {
+                    let s = &mut p[span.range()];
+                    let i = s.iter().position(|a| a.val_uid == uid).expect(MISSING);
+                    &mut s[i].def
+                })
             }
         }
     }

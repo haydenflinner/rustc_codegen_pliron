@@ -294,6 +294,60 @@ pub trait LinkedList: private::LinkedList {
     fn get_container(&self) -> Option<Ptr<Self::ContainerType>>;
 }
 
+/// PLIRON: link `nodes`, in order, at the back of `container`: the same
+/// list as `insert_at_back` on each in turn, with one borrow of the link
+/// table and one of the container for the whole chain. Every node must be
+/// unlinked.
+pub fn append_chain<T: LinkedList>(container: Ptr<T::ContainerType>, ctx: &Context, nodes: &[Ptr<T>]) {
+    let (Some(&first), Some(&last)) = (nodes.first(), nodes.last()) else {
+        return;
+    };
+    for n in nodes {
+        n.assert_unlinked(ctx);
+    }
+    let tail = {
+        let mut c = container.deref_mut(ctx);
+        let tail = c.get_tail();
+        if tail.is_none() {
+            private::ContainsLinkedList::set_head(&mut *c, Some(first));
+        }
+        private::ContainsLinkedList::set_tail(&mut *c, Some(last));
+        tail
+    };
+    {
+        let mut links = T::links_store(ctx).borrow_mut();
+        let links = &mut *links;
+        fn slot<T: LinkedList>(links: &mut alloc::vec::Vec<NodeLinks<T>>, p: Ptr<T>) -> &mut NodeLinks<T> {
+            let i = links_index(p);
+            if links.len() <= i {
+                links.resize(i + 1, NodeLinks::default());
+            }
+            let hi = (p.idx.ffi() >> 32) as u32;
+            let l = &mut links[i];
+            if l.tag_hi != hi {
+                *l = NodeLinks::default();
+                l.tag_hi = hi;
+            }
+            l
+        }
+        if let Some(t) = tail {
+            let l = slot(links, t);
+            assert!(l.next().is_none());
+            l.set_next(Some(first));
+        }
+        let mut prev = tail;
+        for (k, &n) in nodes.iter().enumerate() {
+            let l = slot(links, n);
+            l.set_prev(prev);
+            l.set_next(nodes.get(k + 1).copied());
+            prev = Some(n);
+        }
+    }
+    for n in nodes {
+        n.deref_mut(ctx).set_container(Some(container));
+    }
+}
+
 /// Append all nodes from `donor` to the back of `donee`, leaving `donor` empty.
 pub fn append_linked_list<C: ContainsLinkedList<U> + ArenaObj, U: LinkedList<ContainerType = C>>(
     donee: Ptr<C>,

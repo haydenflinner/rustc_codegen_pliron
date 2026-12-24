@@ -162,6 +162,10 @@ impl<L: RewriteListener> Inserter for IRRewriter<L> {
         self.inserter.append_operation(ctx, operation)
     }
 
+    fn append_operations(&mut self, ctx: &Context, ops: &[Ptr<Operation>]) {
+        self.inserter.append_operations(ctx, ops)
+    }
+
     fn append_op(&mut self, ctx: &Context, op: &dyn Op) {
         self.inserter.append_op(ctx, op)
     }
@@ -477,6 +481,10 @@ impl<'a> Drop for ScopedRewriter<'a> {
 impl<'a> Inserter for ScopedRewriter<'a> {
     fn append_operation(&mut self, ctx: &Context, operation: Ptr<Operation>) {
         self.rewriter.append_operation(ctx, operation)
+    }
+
+    fn append_operations(&mut self, ctx: &Context, ops: &[Ptr<Operation>]) {
+        self.rewriter.append_operations(ctx, ops)
     }
 
     fn append_op(&mut self, ctx: &Context, op: &dyn Op) {

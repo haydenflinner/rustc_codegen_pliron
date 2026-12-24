@@ -149,6 +149,14 @@ pub trait Inserter {
     /// The insertion point is updated to be after this newly inserted [Operation].
     fn append_operation(&mut self, ctx: &Context, operation: Ptr<Operation>);
 
+    /// PLIRON: [append_operation](Self::append_operation) on each of `ops`
+    /// in order.
+    fn append_operations(&mut self, ctx: &Context, ops: &[Ptr<Operation>]) {
+        for &op in ops {
+            self.append_operation(ctx, op);
+        }
+    }
+
     /// Appends an [Op] at the current insertion point.
     /// The insertion point is updated to be after this newly inserted [Op].
     fn append_op(&mut self, ctx: &Context, op: &dyn Op);
@@ -328,6 +336,30 @@ impl<L: InsertionListener> Inserter for IRInserter<L> {
         self.op_insertion_point = OpInsertionPoint::AfterOperation(operation);
     }
 
+    fn append_operations(&mut self, ctx: &Context, ops: &[Ptr<Operation>]) {
+        let Some(&last) = ops.last() else {
+            return;
+        };
+        // PLIRON: at a block's end, link the whole chain at once.
+        let block = match self.op_insertion_point {
+            OpInsertionPoint::AtBlockEnd(b) => Some(b),
+            OpInsertionPoint::AfterOperation(op) if op.get_next(ctx).is_none() => crate::linked_list::LinkedList::get_container(&*op.deref(ctx)),
+            _ => None,
+        };
+        let Some(block) = block else {
+            for &op in ops {
+                self.append_operation(ctx, op);
+            }
+            return;
+        };
+        crate::linked_list::append_chain(block, ctx, ops);
+        for &op in ops {
+            self.listener.notify_operation_inserted(ctx, op);
+        }
+        self.mark_modified();
+        self.op_insertion_point = OpInsertionPoint::AfterOperation(last);
+    }
+
     fn append_op(&mut self, ctx: &Context, op: &dyn Op) {
         let operation = op.get_operation();
         self.append_operation(ctx, operation);
@@ -466,6 +498,10 @@ impl<'a> Drop for ScopedInserter<'a> {
 impl<'a> Inserter for ScopedInserter<'a> {
     fn append_operation(&mut self, ctx: &Context, operation: Ptr<Operation>) {
         self.inserter.append_operation(ctx, operation);
+    }
+
+    fn append_operations(&mut self, ctx: &Context, ops: &[Ptr<Operation>]) {
+        self.inserter.append_operations(ctx, ops);
     }
 
     fn append_op(&mut self, ctx: &Context, op: &dyn Op) {

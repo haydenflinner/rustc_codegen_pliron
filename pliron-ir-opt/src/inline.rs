@@ -12,7 +12,7 @@ use cranelift_module::Linkage;
 use pliron::basic_block::BasicBlock;
 use pliron::builtin::op_interfaces::{BranchOpInterface, CallOpCallable, CallOpInterface};
 use pliron::context::{Context, Ptr};
-use pliron::irbuild::cloning::{IrMapping, clone_blocks_into};
+use pliron::irbuild::cloning::{IrMapping, clone_blocks_into_pairs};
 use pliron::irbuild::inserter::OpInsertionPoint;
 use pliron::irbuild::listener::DummyListener;
 use pliron::irbuild::rewriter::{IRRewriter, Rewriter};
@@ -843,6 +843,11 @@ struct CalleeTags {
     call_ops: Vec<(Ptr<BasicBlock>, Ptr<Operation>)>,
     blocks: Vec<(Ptr<BasicBlock>, u8)>,
     ops: Vec<(Ptr<Operation>, u16)>,
+    /// Body-order position (blocks in `src` order, then ops in block
+    /// order) of each `call_ops` / `ops` entry: its index in the pairs a
+    /// whole-body clone returns, so the clone records no op map.
+    call_pos: Vec<u32>,
+    ops_pos: Vec<u32>,
     vals: Vec<(Value, u8)>,
     /// Min/max/count of value uids, op ords and block ords in the region-0
     /// walk — bounds for the dense `IrMapping` (out-of-range keys spill to
@@ -931,6 +936,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             }
             if m & OP_CALLS != 0 || tid == call_tid {
                 tags.call_ops.push((b, op));
+                tags.call_pos.push((no - 1) as u32);
             }
             if st.intrinsics.contains(op) {
                 m |= OP_INTRINSICS;
@@ -961,6 +967,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             }
             if m != 0 {
                 tags.ops.push((op, m));
+                tags.ops_pos.push((no - 1) as u32);
             }
             for v in op.deref(ctx).results(ctx) {
                 let u = v.uid() as usize;
@@ -6427,7 +6434,24 @@ fn inline_call_impl(
         }
         slow
     });
-    clone_blocks_into(src, region, ctx, rw, &mut map);
+    // A whole-body clone reads its ops back from `pairs` by body position
+    // (`ops_pos`, `call_pos`); a partial one (`part`) from the op map.
+    let mut pairs: Vec<(Ptr<Operation>, Ptr<Operation>)> = Vec::new();
+    if part.is_none() {
+        map.skip_top_ops();
+    }
+    clone_blocks_into_pairs(src, region, ctx, rw, &mut map, &mut pairs);
+    // (Tags out of step with the body fall back to a search of `pairs`:
+    // the same answer the op map gave.)
+    let clone_of = |k: usize, op: Ptr<Operation>, pos: &[u32]| -> Option<Ptr<Operation>> {
+        if part.is_some() {
+            return map.lookup_op(op);
+        }
+        match pairs.get(pos[k] as usize) {
+            Some(&(s, n)) if s == op => Some(n),
+            _ => pairs.iter().find(|p| p.0 == op).map(|p| p.1),
+        }
+    };
     // `cut` edges join two clones: send each to `slow` instead.
     if let Some(slow) = slow {
         for &(b, i) in cut {
@@ -6578,8 +6602,8 @@ fn inline_call_impl(
     let mut hist_node = None;
     // Plain calls of the body that become invokes to this callsite's pad.
     let mut fresh_invokes: Vec<Ptr<Operation>> = Vec::new();
-    for &(op, m) in &tags.ops {
-        let Some(new) = map.lookup_op(op) else {
+    for (k, &(op, m)) in tags.ops.iter().enumerate() {
+        let Some(new) = clone_of(k, op, &tags.ops_pos) else {
             continue;
         };
         if m & OP_CALLS != 0 {
@@ -6685,12 +6709,12 @@ fn inline_call_impl(
         // `call_ops` is in `tags.src` order and `src` is `tags.src`: a
         // monotonic merge, no per-call hash lookup.
         let mut i = 0usize;
-        for &(sb, op) in &tags.call_ops {
+        for (k, &(sb, op)) in tags.call_ops.iter().enumerate() {
             while i < src.len() && src[i] != sb {
                 i += 1;
             }
             if i < src.len()
-                && let Some(new) = map.lookup_op(op)
+                && let Some(new) = clone_of(k, op, &tags.call_pos)
             {
                 clone_calls[i].push(new);
             }

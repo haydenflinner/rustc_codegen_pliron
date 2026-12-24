@@ -61,16 +61,28 @@ impl<T: ArenaObj + 'static> OrdKey for Ptr<T> {
 /// PLIRON: a key span wider than this pays more zeroing than hashing.
 const MAX_DENSE: usize = 1 << 18;
 
+/// PLIRON: a hash key that hashes only its ordinal ([`OrdKey`]) and
+/// compares whole: the same map as keying on `K`, one multiply to hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByOrd<K>(K);
+
+impl<K: OrdKey> core::hash::Hash for ByOrd<K> {
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
+        h.write_usize(self.0.ord_key());
+    }
+}
+
 /// PLIRON: backing store for one `IrMapping` key space. `Dense` covers a
 /// caller-provided ordinal range with a `Vec` and routes out-of-range keys
-/// to `spill`; `Hash` is the upstream behavior for unbounded maps.
+/// to `spill`; `Hash` is the upstream behavior for unbounded maps (sized
+/// up front from the expected key count when there is one).
 #[derive(Debug)]
 enum Tab<K: OrdKey, V: Copy> {
-    Hash(HMap<K, V>),
+    Hash(HMap<ByOrd<K>, V>),
     Dense {
         lo: usize,
         slots: Vec<Option<V>>,
-        spill: HMap<K, V>,
+        spill: HMap<ByOrd<K>, V>,
     },
 }
 
@@ -85,7 +97,7 @@ impl<K: OrdKey, V: Copy> Tab<K, V> {
         let span = hi.saturating_sub(lo) + 1;
         // Wide-sparse spans zero far more than they hold: hash instead.
         if span > MAX_DENSE || span > count.saturating_mul(8) + 256 {
-            return Tab::Hash(HMap::default());
+            return Tab::Hash(HMap::with_capacity(count));
         }
         Tab::Dense {
             lo,
@@ -97,12 +109,12 @@ impl<K: OrdKey, V: Copy> Tab<K, V> {
     fn insert(&mut self, k: K, v: V) {
         match self {
             Tab::Hash(h) => {
-                h.insert(k, v);
+                h.insert(ByOrd(k), v);
             }
             Tab::Dense { lo, slots, spill } => match slots.get_mut(k.ord_key().wrapping_sub(*lo)) {
                 Some(s) => *s = Some(v),
                 None => {
-                    spill.insert(k, v);
+                    spill.insert(ByOrd(k), v);
                 }
             },
         }
@@ -110,10 +122,10 @@ impl<K: OrdKey, V: Copy> Tab<K, V> {
 
     fn get(&self, k: K) -> Option<V> {
         match self {
-            Tab::Hash(h) => h.get(&k).copied(),
+            Tab::Hash(h) => h.get(&ByOrd(k)).copied(),
             Tab::Dense { lo, slots, spill } => match slots.get(k.ord_key().wrapping_sub(*lo)) {
                 Some(&s) => s,
-                None => spill.get(&k).copied(),
+                None => spill.get(&ByOrd(k)).copied(),
             },
         }
     }
@@ -125,6 +137,8 @@ pub struct IrMapping {
     values: Tab<Value, Value>,
     blocks: Tab<Ptr<BasicBlock>, Ptr<BasicBlock>>,
     ops: Tab<Ptr<Operation>, Ptr<Operation>>,
+    /// PLIRON: see [`IrMapping::skip_top_ops`].
+    skip_ops: bool,
 }
 
 impl IrMapping {
@@ -147,7 +161,16 @@ impl IrMapping {
             values: Tab::dense(v.0, v.1, v.2),
             blocks: Tab::dense(b.0, b.1, b.2),
             ops: Tab::dense(o.0, o.1, o.2),
+            skip_ops: false,
         }
+    }
+
+    /// PLIRON: the next [`clone_blocks_into_pairs`] does not record the
+    /// ops of the blocks it is given (ops of nested regions still are);
+    /// the caller reads them from the pairs it returns. A caller that
+    /// looks up only a few ops saves an insert per cloned op.
+    pub fn skip_top_ops(&mut self) {
+        self.skip_ops = true;
     }
 
     /// Record that `from` maps to `to`. Overwrites any existing entry.
@@ -223,7 +246,7 @@ pub fn clone_operation(
 fn clone_op_shell(op: Ptr<Operation>, ctx: &mut Context, mapper: &mut IrMapping) -> Ptr<Operation> {
     let mut rty = Vec::new();
     let mut succ = Vec::new();
-    clone_op_shell_buf(op, ctx, mapper, &mut rty, &mut succ)
+    clone_op_shell_buf(op, ctx, mapper, &mut rty, &mut succ, true)
 }
 
 /// `clone_op_shell` reusing caller-owned `result_types`/`successors`
@@ -236,6 +259,7 @@ fn clone_op_shell_buf(
     mapper: &mut IrMapping,
     result_types: &mut Vec<crate::r#type::TypeHandle>,
     successors: &mut Vec<Ptr<BasicBlock>>,
+    rec_op: bool,
 ) -> Ptr<Operation> {
     let (concrete_op, num_regions, src_attrs, loc) = {
         let op_ref = op.deref(ctx);
@@ -248,7 +272,7 @@ fn clone_op_shell_buf(
                 .map(|b| mapper.lookup_block_or_default(b)),
         );
         (
-            Operation::concrete_op_info_in(op, ctx),
+            Operation::kind_id_in(op, ctx),
             op_ref.num_regions(),
             op_ref.attrs,
             op_ref.loc(),
@@ -258,7 +282,7 @@ fn clone_op_shell_buf(
     // No operands yet: they are pushed, remapped, in `fill_operation`.
     // PLIRON: empty slice `&[]` — `Operation::new` reads it as a slice
     // only, paying no per-op intermediate allocation.
-    let new_op = Operation::new(
+    let new_op = Operation::new_kid(
         ctx,
         concrete_op,
         result_types.as_slice(),
@@ -281,7 +305,9 @@ fn clone_op_shell_buf(
     }
 
     // Record the op and its results for later use.
-    mapper.map_op(op, new_op);
+    if rec_op {
+        mapper.map_op(op, new_op);
+    }
     let old_ref = op.deref(ctx);
     let new_ref = new_op.deref(ctx);
     for (old, new) in old_ref.results(ctx).zip(new_ref.results(ctx)) {
@@ -367,6 +393,23 @@ pub fn clone_blocks_into(
     rewriter: &mut dyn Rewriter,
     mapper: &mut IrMapping,
 ) {
+    let mut op_pairs = Vec::new();
+    clone_blocks_into_pairs(blocks, dest_region, ctx, rewriter, mapper, &mut op_pairs);
+}
+
+/// PLIRON: [`clone_blocks_into`] that also returns every `(source op,
+/// clone)` pair of `blocks`, in block order then op order (nested
+/// regions' ops not included).
+pub fn clone_blocks_into_pairs(
+    blocks: &[Ptr<BasicBlock>],
+    dest_region: Ptr<Region>,
+    ctx: &mut Context,
+    rewriter: &mut dyn Rewriter,
+    mapper: &mut IrMapping,
+    op_pairs: &mut Vec<(Ptr<Operation>, Ptr<Operation>)>,
+) {
+    let rec_op = !core::mem::take(&mut mapper.skip_ops);
+    op_pairs.clear();
     let mut rewriter = ScopedRewriter::new(rewriter, OpInsertionPoint::Unset);
     let mut arg_types: Vec<crate::r#type::TypeHandle> = Vec::new();
 
@@ -408,10 +451,10 @@ pub fn clone_blocks_into(
     // record their results, so later phases can refer to them in any order.
     // All `(src_op, new_op)` pairs are stored flat and reused by phase 3,
     // avoiding per-block Vec allocations and phase-3 `lookup_op` calls.
-    let mut op_pairs: Vec<(Ptr<Operation>, Ptr<Operation>)> = Vec::new();
     let mut block_ops: Vec<Ptr<Operation>> = Vec::new();
     let mut result_types: Vec<crate::r#type::TypeHandle> = Vec::new();
     let mut successors: Vec<Ptr<BasicBlock>> = Vec::new();
+    let mut shells: Vec<Ptr<Operation>> = Vec::new();
     for &src_block in blocks {
         let new_block = mapper
             .lookup_block(src_block)
@@ -420,18 +463,21 @@ pub fn clone_blocks_into(
         block_ops.clear();
         src_block.deref(ctx).extend_vec(ctx, &mut block_ops);
         op_pairs.reserve(block_ops.len());
+        shells.clear();
         for &src_op in &block_ops {
             let shell =
-                clone_op_shell_buf(src_op, ctx, mapper, &mut result_types, &mut successors);
-            rewriter.append_operation(ctx, shell);
+                clone_op_shell_buf(src_op, ctx, mapper, &mut result_types, &mut successors, rec_op);
+            shells.push(shell);
             op_pairs.push((src_op, shell));
         }
+        // PLIRON: the block's shells linked as one chain.
+        rewriter.append_operations(ctx, &shells);
     }
 
     // Phase 3: add operands and clone nested regions, now that every op result
     // in `blocks` is recorded.
     let mut operands: Vec<Value> = Vec::new();
-    for (src_op, new_op) in op_pairs {
+    for &(src_op, new_op) in op_pairs.iter() {
         fill_operation_buf(src_op, new_op, ctx, &mut rewriter, mapper, &mut operands);
     }
 }
