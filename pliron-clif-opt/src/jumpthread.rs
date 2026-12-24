@@ -7195,7 +7195,7 @@ pub fn run_rnn_cd(
         }
         if prof {
             if pliron_cfg::tracing_on() {
-                tracing::info!(target: "pliron::jumpthread", "  trivp {:?}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+                tracing::info!(target: "pliron::jumpthread", "  trivp {:?} n={}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()), u8::from(changed))
             };
             tp = Some(std::time::Instant::now());
         }
@@ -7221,7 +7221,7 @@ pub fn run_rnn_cd(
         }
         if prof {
             if pliron_cfg::tracing_on() {
-                tracing::info!(target: "pliron::jumpthread", "  deadp {:?}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+                tracing::info!(target: "pliron::jumpthread", "  deadp {:?} n={}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()), dead_params)
             };
             tp = Some(std::time::Instant::now());
         }
@@ -7255,7 +7255,7 @@ pub fn run_rnn_cd(
         check(func, "domcond");
         if prof {
             if pliron_cfg::tracing_on() {
-                tracing::info!(target: "pliron::jumpthread", "  domcond {:?}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+                tracing::info!(target: "pliron::jumpthread", "  domcond {:?} n={}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()), dc)
             };
             tp = Some(std::time::Instant::now());
         }
@@ -7321,7 +7321,7 @@ pub fn run_rnn_cd(
         }
         if prof {
             if pliron_cfg::tracing_on() {
-                tracing::info!(target: "pliron::jumpthread", "  ifconv+bypass {:?}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+                tracing::info!(target: "pliron::jumpthread", "  ifconv+bypass {:?} n={} bp={}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()), ic, bpn)
             };
             tp = Some(std::time::Instant::now());
         }
@@ -7390,7 +7390,7 @@ pub fn run_rnn_cd(
         check(func, "round");
         if prof {
             if pliron_cfg::tracing_on() {
-                tracing::info!(target: "pliron::jumpthread", "  nn+round {:?}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+                tracing::info!(target: "pliron::jumpthread", "  nn+round {:?} n={}", tp.map_or(std::time::Duration::ZERO, |t| t.elapsed()), rn)
             };
         }
         if rn > 0 {
