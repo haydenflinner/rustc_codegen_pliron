@@ -2886,7 +2886,11 @@ fn cover(func: &Function, v: Value, depth: usize) -> u64 {
     } else {
         (1u64 << ty.bits()) - 1
     };
-    if !ty.is_int() || ty.is_vector() || depth == 0 {
+    // A mask of 64 bits says nothing about a wider value: an `i128`
+    // shifted right by 64 or more would shift the mask by that much
+    // (an overflow, or `>> 0` once wrapped, keeping the low word's bits for
+    // what are the high word's).
+    if !ty.is_int() || ty.is_vector() || ty.bits() > 64 || depth == 0 {
         return all;
     }
     let Some(d) = func.dfg.value_def(v).inst() else {
