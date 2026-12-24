@@ -626,6 +626,13 @@ pub const DEFAULT_ON: &[&str] = &[
     // polars_core). polars_core insn:u -0.97%, syn -1.2%.
     // Off switch: `PLIRON_INLINE_CARRY=0`.
     "PLIRON_INLINE_CARRY",
+    // 2026-12-24: `PLIRON_MEMCPYOPT_WALKMEMO`: memcpyopt's per-candidate
+    // walks share what is per function between two forwards (a
+    // destination's `base_walk`, the nonlocal writer list, one
+    // `reached_after` per writer range). Compile time only, objects
+    // identical (regex-syntax, regex-automata, syn, polars_core).
+    // polars_core insn:u -0.23%. Off switch: `PLIRON_MEMCPYOPT_WALKMEMO=0`.
+    "PLIRON_MEMCPYOPT_WALKMEMO",
     // 2026-12-20: `PLIRON_INLINE_SWITCHSHAPE`: prevent bottom-up self-blinding
     // on large-enum `derive(Clone)` bodies (`Token::clone` <- `CowRcStr::clone`).
     // (1) `param_uses` takes `max` instead of `sum` across mutually-exclusive

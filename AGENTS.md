@@ -2677,6 +2677,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_TRACE=pliron::stats`) prints one `qstats` line per inliner run:
   calls, ops walked and repeats (same function, key and body fingerprint)
   per query kind. `docs/history/2026-12-24-inline-carry.md`.
+- `PLIRON_MEMCPYOPT_WALKMEMO` (default on since 2026-12-24, `=0` off;
+  compile time only, objects identical) — memcpyopt's per-candidate walks
+  share what does not change between two forwards: a destination's
+  `base_walk` in `try_forward_sret`, the function's `may_write_nonlocal`
+  list and one `reached_after` per writer range in `srcfwd_one` (a
+  budget bail falls back to the per-writer walks). Cleared on each
+  forward. polars_core insn:u -0.23%.
+  `docs/history/2026-12-24-memcpyopt-walks.md`.
 - `PLIRON_INLINE_WARMCALLW` (default `3` since 2026-11-22, `=0` off) — the inliner's
   per-call charge (`call_w`, 20 per nested call) is waived for a callee's
   cold calls (panic and unwind paths) when the callee has no warm call
