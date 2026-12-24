@@ -1006,7 +1006,8 @@ time, memory, code size, stack frames) in ~20 min and writes
   fpnge Paeth filter: 25 -> 15 instructions per 16 bytes, LLVM's count).
   image exact 1.0679x -> 1.0648x; held-out within blind-sig's build noise.
   Stanza `uabd`.
-- `PLIRON_A64_STMERGE`, `PLIRON_SLP_ACC_INIT` (opt-in, 2026-12-24; image's
+- `PLIRON_A64_STMERGE`, `PLIRON_SLP_ACC_INIT` (default on since 2026-12-24,
+  `=0` off each; image's
   `filter_symmetric_row` and `resize` accumulators). `STMERGE` (in
   `nstmerge`, `ldn::run_narrow`): lane stores (`extractlane`) that write one
   vector's bytes in order are one store of the vector, the store bases

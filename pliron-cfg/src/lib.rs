@@ -169,6 +169,11 @@ pub const DEFAULT_ON: &[&str] = &[
     // blind-sig -0.067%). `=0` off each.
     "PLIRON_NEON_ADDLP",
     "PLIRON_VEC_LAST",
+    // 2026-12-24 (same note): SLP_ACC's lanes stored back as one vector
+    // store, and its initial vector built as a vector tree (image exact
+    // 1.0648x -> 1.0453x, held-out flat). `=0` off each.
+    "PLIRON_A64_STMERGE",
+    "PLIRON_SLP_ACC_INIT",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on
