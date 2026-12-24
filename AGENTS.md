@@ -970,7 +970,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   Tests `pliron-clif-opt/tests/selknown_param.rs`, stanza `pngchunk`;
   `docs/history/2026-12-23-png-chunk-vec.md`.
 - `PLIRON_A64_LDN`, `PLIRON_A64_NSTMERGE`, `PLIRON_SATCLAMP_VEC`,
-  `PLIRON_A64_FCVTAU` (opt-in, 2026-12-23; image's RGB(A) f32 -> u8
+  `PLIRON_A64_FCVTAU` (default on since 2026-12-23, `=0` off each; image's RGB(A) f32 -> u8
   conversions). `LDN` (step `ldn` after `vstpair`,
   `pliron-clif-opt/src/ldn.rs`): three or four 16-byte loads whose users
   are all shuffles reading one field each (loopvec's interleave groups)

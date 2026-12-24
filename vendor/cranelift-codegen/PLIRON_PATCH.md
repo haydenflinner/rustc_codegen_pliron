@@ -5626,7 +5626,7 @@ overflow-free average `(a + b) / 2` that png's Avg filter writes as
 `a64_uhadd_on` reads `PLIRON_A64_UHADD != "0"` (lowering, not a step: not
 in `stepcache::VENDOR_KNOBS`). Stanza `pngchunk` checks the instruction.
 
-## aarch64 `ld3`/`ld4`/`st3`/`st4` (2026-12-23, `PLIRON_A64_LDN`)
+## aarch64 `ld3`/`ld4`/`st3`/`st4` (2026-12-23, `PLIRON_A64_LDN`, default on since then)
 
 `inst.isle`: `VecLd3`/`VecLd4` (`rd1..rd4`, `rn`, `size`, `flags`, `base`)
 and `VecSt3`/`VecSt4` (`rt1..rt4`, `rn`, `size`, `base`). `emit.rs`: the
@@ -5646,12 +5646,12 @@ that load's base and needs no move. Lowered by `a64_ld_n`/`a64_st_n`
 alias analysis sees an op without the usual load/store format as a
 fence, which is conservative.
 
-## aarch64 vector `fcvtau` (2026-12-23, `PLIRON_A64_FCVTAU`)
+## aarch64 vector `fcvtau` (2026-12-23, `PLIRON_A64_FCVTAU`, default on since then, `=0` off)
 
 `VecMisc2::Fcvtau` (`fcvtau`, round to nearest with ties away from zero,
 then convert unsigned with saturation). `lower.isle`: a vector
 `fcvt_to_uint_sat` of a vector `a64_frinta` (32- or 64-bit lanes,
 priority 2) is one `fcvtau` (`(x.round()) as u8` per lane in image's
 luma conversion; NaN gives 0 either way). `a64_fcvtau_on` reads
-`PLIRON_A64_FCVTAU == "1"` (lowering, not a step: not in
+`PLIRON_A64_FCVTAU != "0"` (lowering, not a step: not in
 `stepcache::VENDOR_KNOBS`). Stanza `ldn` checks the instruction.

@@ -572,8 +572,8 @@ t_ldn() {
   # are in the code.
   rustc --edition 2021 -O tests/ldn/main.rs -o $out/ldn-stock$exe || return 1
   local e o
-  local on="PLIRON_A64_LDN=1 PLIRON_A64_NSTMERGE=1 PLIRON_A64_FCVTAU=1 PLIRON_SATCLAMP_VEC=1"
-  for e in "X=0" "$on"; do
+  local on="X=0" off="PLIRON_A64_LDN=0 PLIRON_A64_NSTMERGE=0 PLIRON_A64_FCVTAU=0 PLIRON_SATCLAMP_VEC=0"
+  for e in "$off" "$on"; do
     for o in "-O" "-Copt-level=0"; do
       env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/ldn/main.rs -o $out/ldn$exe || return 1
       diff <($out/ldn-stock$exe) <($out/ldn$exe) || { echo "ldn: [$e] $o differs from stock" >&2; return 1; }

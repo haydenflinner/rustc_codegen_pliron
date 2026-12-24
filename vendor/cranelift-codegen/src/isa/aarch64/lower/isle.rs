@@ -2787,7 +2787,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// on vector lanes is `fcvtau`.
     fn a64_fcvtau_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("PLIRON_A64_FCVTAU").as_deref() == Ok("1"))
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_FCVTAU").as_deref() != Ok("0"))
     }
 
     /// PLIRON: `a64_ld3`/`a64_ld4`: one `ld3`/`ld4` into consecutive
