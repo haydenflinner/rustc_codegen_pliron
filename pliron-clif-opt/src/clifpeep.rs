@@ -5335,6 +5335,9 @@ pub fn webmerge_ctx(
     let vhnmemo = std::cell::RefCell::new(VMap::<(u64, usize)>::default());
     let mut pmap: FxHashMap<Value, Value> = FxHashMap::default();
     let mut param_drops: Vec<Value> = vec![];
+    // `param_drops` as a set: the scan asks membership per slot of every
+    // block, and the list grows over the whole function.
+    let mut drop_set: FxHashSet<Value> = FxHashSet::default();
     let mut drop_ixs: FxHashMap<(Inst, usize), Vec<usize>> = FxHashMap::default();
     let mut nblk = 0usize;
     let mut tkeys_sum = std::time::Duration::ZERO;
@@ -5729,6 +5732,7 @@ pub fn webmerge_ctx(
                     }
                 }
                 param_drops.push(p);
+                drop_set.insert(p);
                 for e in 0..es.len() {
                     drop_ixs.entry((es[e].0, es[e].1)).or_default().push(ix);
                 }
@@ -6232,7 +6236,7 @@ pub fn webmerge_ctx(
                     || ti.bits() >= tj.bits()
                     || pmap.contains_key(&ps[i])
                     || pend.contains_key(&i)
-                    || param_drops.contains(&ps[i])
+                    || drop_set.contains(&ps[i])
                     || cands.iter().any(|&(x, _)| x == i)
                 {
                     continue;
@@ -6258,7 +6262,7 @@ pub fn webmerge_ctx(
         }
         for (ix, rk) in cands {
             let p = ps[ix];
-            if pmap.contains_key(&p) || param_drops.contains(&p) {
+            if pmap.contains_key(&p) || drop_set.contains(&p) {
                 continue;
             }
             let resolved = crate::proots::resolve_p(
@@ -6282,6 +6286,7 @@ pub fn webmerge_ctx(
             pend.insert(ix, k2.clone());
             inserts.push((b, k2, p));
             param_drops.push(p);
+            drop_set.insert(p);
             for e in 0..es.len() {
                 drop_ixs.entry((es[e].0, es[e].1)).or_default().push(ix);
             }
@@ -6321,7 +6326,7 @@ pub fn webmerge_ctx(
         let surv: Vec<usize> = (0..ps.len())
             .filter(|&i| {
                 !pmap.contains_key(&ps[i])
-                    && !param_drops.contains(&ps[i])
+                    && !drop_set.contains(&ps[i])
                     && (0..es.len()).all(|e| {
                         eargs[e][i].is_some_and(|v| {
                             crate::proots::vhn(func, &nf, &canon, &mut vhnmemo.borrow_mut(), v).1
@@ -6333,13 +6338,14 @@ pub fn webmerge_ctx(
         if surv.len() >= 2 {
             let tbis = wmprof.then(std::time::Instant::now);
             // Initial partition: one class per value type.
+            // `surv` is ascending, so the first member seen of a class is
+            // its least index, the leader.
             let mut cls: FxHashMap<usize, usize> = FxHashMap::default();
+            let mut first_of_ty: FxHashMap<cranelift_codegen::ir::Type, usize> =
+                FxHashMap::default();
             for &i in &surv {
                 let ty = func.dfg.value_type(ps[i]);
-                let leader = *surv
-                    .iter()
-                    .find(|&&j| func.dfg.value_type(ps[j]) == ty)
-                    .unwrap();
+                let leader = *first_of_ty.entry(ty).or_insert(i);
                 cls.insert(i, leader);
             }
             let mut rounds = 0;
@@ -6373,14 +6379,11 @@ pub fn webmerge_ctx(
                     })
                     .collect();
                 let mut next: FxHashMap<usize, usize> = FxHashMap::default();
+                let mut first_of: FxHashMap<(cranelift_codegen::ir::Type, &Vec<Key>), usize> =
+                    FxHashMap::default();
                 for &i in &surv {
                     let ty = func.dfg.value_type(ps[i]);
-                    let leader = surv
-                        .iter()
-                        .filter(|&&j| func.dfg.value_type(ps[j]) == ty && sigs[&j] == sigs[&i])
-                        .min()
-                        .copied()
-                        .unwrap();
+                    let leader = *first_of.entry((ty, &sigs[&i])).or_insert(i);
                     next.insert(i, leader);
                 }
                 if next == cls {
@@ -6412,6 +6415,7 @@ pub fn webmerge_ctx(
                 }
                 pmap.insert(ps[i], ps[l]);
                 param_drops.push(ps[i]);
+                drop_set.insert(ps[i]);
                 for e in 0..es.len() {
                     drop_ixs.entry((es[e].0, es[e].1)).or_default().push(i);
                 }
