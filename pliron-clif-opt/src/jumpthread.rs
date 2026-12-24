@@ -472,6 +472,70 @@ impl Users {
     }
 }
 
+/// `Users` answered block by block until the scans cost what one
+/// `Users::build` would (the function's instruction count), then built:
+/// `round`'s queries in a late round touch a few region blocks, not the
+/// whole function. Same answers as `Users::contains`.
+struct UsersLazy {
+    full: Option<Users>,
+    memo: FxHashMap<(Block, Block), bool>,
+    work: usize,
+}
+
+impl UsersLazy {
+    fn new() -> Self {
+        UsersLazy { full: None, memo: FxHashMap::default(), work: 0 }
+    }
+
+    /// Does `use_b` read a value defined in `def_b` (another block)?
+    fn contains(&mut self, func: &Function, def_b: Block, use_b: Block) -> bool {
+        if let Some(u) = &self.full {
+            return u.contains(def_b, use_b);
+        }
+        if def_b == use_b {
+            return false;
+        }
+        if let Some(&r) = self.memo.get(&(def_b, use_b)) {
+            return r;
+        }
+        if self.work > func.dfg.num_insts() {
+            let u = Users::build(func);
+            let r = u.contains(def_b, use_b);
+            self.full = Some(u);
+            return r;
+        }
+        let def_block = |v: Value| match func.dfg.value_def(v) {
+            ValueDef::Result(i, _) => func.layout.inst_block(i),
+            ValueDef::Param(b, _) => Some(b),
+            _ => None,
+        };
+        let mut r = false;
+        'scan: for inst in func.layout.block_insts(use_b) {
+            self.work += 1;
+            for &v in func.dfg.inst_args(inst) {
+                if def_block(v) == Some(def_b) {
+                    r = true;
+                    break 'scan;
+                }
+            }
+            for bc in func.dfg.insts[inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                for a in bc.args(&func.dfg.value_lists) {
+                    if let BlockArg::Value(v) = a
+                        && def_block(v) == Some(def_b)
+                    {
+                        r = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        self.memo.insert((def_b, use_b), r);
+        r
+    }
+}
+
 const MAX_WALK: usize = 4096;
 
 /// Values known non-null: `!nonnull` loads, inbounds offsets of non-null
@@ -670,14 +734,13 @@ impl<'a> NonNull<'a> {
             t: Inst,
             ei: usize,
             v: Value,
-            deps: Vec<Value>,
         }
         let mut checks: Vec<Chk> = Vec::new();
         let mut dependents: FxHashMap<Value, Vec<usize>> = FxHashMap::default();
         let mut evict: Vec<Value> = Vec::new();
-        // Reused proof-scratch set — `Chk` keeps a Vec copy, so the set
-        // itself is per-(param, edge) scratch, not a fresh alloc.
-        let mut deps = FxHashSet::default();
+        // Reused proof scratch: the params a proof relied on (repeats
+        // allowed; `dependents_entry` dedups per check).
+        let mut deps: Vec<Value> = Vec::new();
         // `is_deps` results are stable while `params` is frozen — memoize
         // so a value feeding many edges is proven once. Cleared before the
         // eviction pass, which re-proves against the shrinking set.
@@ -714,13 +777,7 @@ impl<'a> NonNull<'a> {
                         deps.clear();
                         if nn.edge_aux_deps(func, t, ei, v, 0, &mut deps, &mut memo) {
                             dependents_entry(&mut dependents, &deps, checks.len());
-                            checks.push(Chk {
-                                p,
-                                t,
-                                ei,
-                                v,
-                                deps: deps.iter().copied().collect(),
-                            });
+                            checks.push(Chk { p, t, ei, v });
                         } else {
                             if pliron_cfg::tracing_on() {
                                 tracing::trace!(target: "pliron::jumpthread", "nn evict0 {p}: edge {t}:{ei} arg {v} derived={:?}", nn.derived.get(&v))
@@ -739,13 +796,11 @@ impl<'a> NonNull<'a> {
             };
             nn.params.remove(&q);
             dead.insert(q);
-            for ci in dependents
-                .get(&q)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect::<Vec<_>>()
-            {
+            // `q` is out of `params` from here on, so no later proof can
+            // list it: its dependents are taken once (a repeat pop of `q`
+            // finds none, and those checks re-run when a param their
+            // current proof relies on goes).
+            for ci in dependents.get_mut(&q).map(core::mem::take).unwrap_or_default() {
                 let c = &mut checks[ci];
                 if dead.contains(&c.p) {
                     continue;
@@ -753,8 +808,7 @@ impl<'a> NonNull<'a> {
                 deps.clear();
                 if nn.edge_aux_deps(func, c.t, c.ei, c.v, 0, &mut deps, &mut memo) {
                     // Still proven — the dep set may have moved, so
-                    // re-point the check at what it now relies on.
-                    c.deps = deps.iter().copied().collect();
+                    // register the check with what it now relies on.
                     dependents_entry(&mut dependents, &deps, ci);
                 } else {
                     dead.insert(c.p);
@@ -920,13 +974,13 @@ impl<'a> NonNull<'a> {
         if let Some(&r) = memo.get(&k) {
             return r;
         }
-        let r = self.is_deps_at(func, v, Some(at), dt_ext, &mut FxHashSet::default());
+        let r = self.is_deps_at(func, v, Some(at), dt_ext, &mut NoDeps);
         memo.insert(k, r);
         r
     }
 
     pub fn is(&self, func: &Function, v: Value) -> bool {
-        self.is_deps(func, v, &mut FxHashSet::default())
+        self.is_deps(func, v, &mut NoDeps)
     }
 
     /// `is` behind a caller-owned memo. Answers depend on `func` as it
@@ -951,7 +1005,7 @@ impl<'a> NonNull<'a> {
         &self,
         func: &Function,
         v: Value,
-        deps: &mut FxHashSet<Value>,
+        deps: &mut Vec<Value>,
         memo: Option<&mut FxHashMap<Value, (bool, Vec<Value>)>>,
     ) -> bool {
         let Some(m) = memo else {
@@ -962,24 +1016,24 @@ impl<'a> NonNull<'a> {
             deps.extend(ds.iter().copied());
             return *r;
         }
-        let mut d2 = FxHashSet::default();
-        let r = self.is_deps(func, v, &mut d2);
-        deps.extend(d2.iter().copied());
-        m.insert(v, (r, d2.into_iter().collect()));
+        // The walk appends to `deps`; what it added is this value's entry.
+        let start = deps.len();
+        let r = self.is_deps(func, v, deps);
+        m.insert(v, (r, deps[start..].to_vec()));
         r
     }
 
-    fn is_deps(&self, func: &Function, v: Value, deps: &mut FxHashSet<Value>) -> bool {
+    fn is_deps<D: DepSink>(&self, func: &Function, v: Value, deps: &mut D) -> bool {
         self.is_deps_at(func, v, None, None, deps)
     }
 
-    fn is_deps_at(
+    fn is_deps_at<D: DepSink>(
         &self,
         func: &Function,
         v: Value,
         at: Option<ProgramPoint>,
         dt_ext: Option<&DominatorTree>,
-        deps: &mut FxHashSet<Value>,
+        deps: &mut D,
     ) -> bool {
         // `select c, a, b` is non-null iff both arms are; every term on
         // the worklist must justify itself (a `!nonnull` load, a param
@@ -1003,7 +1057,7 @@ impl<'a> NonNull<'a> {
                     continue 'terms;
                 }
                 if self.params.contains(&v) {
-                    deps.insert(v);
+                    deps.add(v);
                     continue 'terms;
                 }
                 if self.nn_koff >= 2 && self.const_offset_of_base(func, v) {
@@ -1072,9 +1126,29 @@ impl<'a> NonNull<'a> {
     }
 }
 
+/// Where a `NonNull` proof walk reports the params it relied on.
+trait DepSink {
+    fn add(&mut self, v: Value);
+}
+
+impl DepSink for Vec<Value> {
+    #[inline]
+    fn add(&mut self, v: Value) {
+        self.push(v);
+    }
+}
+
+/// A query that needs only the answer.
+struct NoDeps;
+
+impl DepSink for NoDeps {
+    #[inline]
+    fn add(&mut self, _: Value) {}
+}
+
 fn dependents_entry(
     dependents: &mut FxHashMap<Value, Vec<usize>>,
-    deps: &FxHashSet<Value>,
+    deps: &[Value],
     ci: usize,
 ) {
     for &q in deps {
@@ -1239,7 +1313,7 @@ impl NonNull<'_> {
             ei,
             func.dfg.resolve_aliases(v),
             0,
-            &mut FxHashSet::default(),
+            &mut Vec::new(),
             &mut memo,
         )
     }
@@ -1251,7 +1325,7 @@ impl NonNull<'_> {
         ei: usize,
         v: Value,
         d: usize,
-        deps: &mut FxHashSet<Value>,
+        deps: &mut Vec<Value>,
         memo: &mut Option<FxHashMap<Value, (bool, Vec<Value>)>>,
     ) -> bool {
         if self.is_deps_m(func, v, deps, memo.as_mut()) {
@@ -2864,7 +2938,7 @@ fn round_reuse<'a>(
 ) -> usize {
     // Both whole-function indexes are consulted only once a candidate
     // edge actually threads — lazy so a no-work round is a linear scan.
-    let mut users_l: Option<Users> = None;
+    let mut users_l = UsersLazy::new();
     let mut facts_l: Option<FxHashMap<Block, Cmp>> = None;
     let entry = func.layout.entry_block();
     let kb_on = crate::pass_enabled("PLIRON_KBITS");
@@ -3137,10 +3211,9 @@ fn round_reuse<'a>(
                 let b_has_defs = !func.dfg.block_params(b).is_empty()
                     || body().any(|i| !func.dfg.inst_results(i).is_empty());
                 if b_has_defs {
-                    let umap = users_l.get_or_insert_with(|| Users::build(func));
-                    if reg.iter().any(|&x| umap.contains(b, x)) {
+                    if reg.iter().any(|&x| users_l.contains(func, b, x)) {
                         for &x in reg {
-                            if !umap.contains(b, x) {
+                            if !users_l.contains(func, b, x) {
                                 continue;
                             }
                             for inst in func.layout.block_insts(x) {
@@ -3211,9 +3284,7 @@ fn round_reuse<'a>(
                         || reg.iter().any(|x| seen.contains(x))
                         || !reg
                             .iter()
-                            .filter(|&&x| {
-                                users_l.get_or_insert_with(|| Users::build(func)).contains(b, x)
-                            })
+                            .filter(|&&x| users_l.contains(func, b, x))
                             .all(|&x| domtree.block_dominates(s, x)))
                 {
                     if dbg {
@@ -3225,11 +3296,7 @@ fn round_reuse<'a>(
                                 seen.contains(&pblock),
                                 reg.iter().any(|x| seen.contains(x)),
                                 reg.iter()
-                                    .filter(|&&x| {
-                                        users_l
-                                            .get_or_insert_with(|| Users::build(func))
-                                            .contains(b, x)
-                                    })
+                                    .filter(|&&x| users_l.contains(func, b, x))
                                     .all(|&x| domtree.block_dominates(s, x))
                             )
                         };
@@ -6849,7 +6916,7 @@ fn fnn_keep<'a>(
     rnn: Option<&RegionNN>,
     keep: bool,
 ) -> (usize, Option<FxHashSet<Value>>) {
-    if crate::pipeline::shape_of(func) & crate::pipeline::shape::TESTC == 0 {
+    if !crate::pipeline::has_testc(func) {
         return (0, None);
     }
     let (c, d) = cd.get(func);
@@ -6889,7 +6956,7 @@ pub fn fold_nulls_late_cd(
     sites: &SiteFacts,
     cd: &mut Cd,
 ) -> usize {
-    if crate::pipeline::shape_of(func) & crate::pipeline::shape::TESTC == 0 {
+    if !crate::pipeline::has_testc(func) {
         return 0;
     }
     let (c, d) = cd.get(func);

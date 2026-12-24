@@ -567,6 +567,16 @@ fn note_i128_mint(p: &Pipe, an: &mut Analysis, fired: bool) {
     }
 }
 
+/// `shape_of(func) & shape::TESTC != 0` (an `icmp` in the layout),
+/// stopping at the first one instead of computing every bit.
+pub(crate) fn has_testc(func: &Function) -> bool {
+    func.layout.blocks().any(|b| {
+        func.layout
+            .block_insts(b)
+            .any(|i| func.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Icmp)
+    })
+}
+
 /// Computes the `shape` bits in one pass over the function.
 pub(crate) fn shape_of(func: &Function) -> u32 {
     use cranelift_codegen::ir::Opcode as Op;

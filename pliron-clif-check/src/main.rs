@@ -15,6 +15,7 @@
 //!   clif-check codegen <dir> <out.json>    pipeline + Cranelift (aarch64-apple,
 //!                                          the backend's flags) over the corpus;
 //!                                          per-fn instructions and stack accesses,
+//!                                          a hash of the machine code (`code`),
 //!                                          also weighted 8^loop-depth (the
 //!                                          register-allocation score)
 //!                                          (--check: also diffcheck each fn,
@@ -1197,6 +1198,10 @@ struct CgRow {
     wspill: u64,
     /// A failed row: the panic or compile error.
     msg: String,
+    /// FNV-1a of the machine code bytes: two builds' rows with equal
+    /// hashes emitted the same code (the output-neutrality check of a
+    /// compile-time change).
+    code: u64,
     /// `--vcode`: the allocated vcode with depth labels.
     vtext: String,
     /// Register-to-register copies (`mov`/`fmov` between registers), plain
@@ -1417,8 +1422,11 @@ fn codegen_one(isa: &dyn TargetIsa, root: &Path, file: &Path, keep_vcode: bool) 
         });
         let mut ctx = Context::for_function(after);
         ctx.set_disasm(true);
-        let v = match ctx.compile(isa, &mut cranelift_codegen::control::ControlPlane::default()) {
-            Ok(c) => c.vcode.clone().unwrap_or_default(),
+        let (v, code) = match ctx.compile(isa, &mut cranelift_codegen::control::ControlPlane::default()) {
+            Ok(c) => {
+                let h = c.code_buffer().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+                (c.vcode.clone().unwrap_or_default(), h)
+            }
             Err(e) => return Err(format!("{:?}", e.inner)),
         };
         // Loop depth per CLIF block of the function as compiled.
@@ -1432,10 +1440,11 @@ fn codegen_one(isa: &dyn TargetIsa, root: &Path, file: &Path, keep_vcode: bool) 
             .blocks()
             .map(|b| (b.to_string(), la.loop_level(b).level() as u32))
             .collect();
-        Ok((v, depths))
+        Ok((v, depths, code))
     }));
     match r {
-        Ok(Ok((v, depths))) => {
+        Ok(Ok((v, depths, code))) => {
+            row.code = code;
             let [slots, spills, _, out, _] = cranelift_codegen::pliron_last_frame();
             (row.slots, row.spills) = (slots, spills);
             let depth = |b: &str| depths.get(b).copied().unwrap_or(0);
@@ -1498,6 +1507,7 @@ fn codegen_corpus(dir: &Path, out: &Path, o: &Opts) -> bool {
                 "file": r.file, "status": r.status, "insts": r.insts, "stack": r.stack,
                 "winsts": r.winsts, "wstack": r.wstack, "slots": r.slots, "spills": r.spills, "wspill": r.wspill,
                 "movs": r.movs, "wmov": r.wmov, "mv": r.mv, "deadmov": r.deadmov, "ext": r.ext,
+                "code": format!("{:016x}", r.code),
             });
             if !r.msg.is_empty() {
                 j["msg"] = r.msg.chars().take(4000).collect::<String>().into();

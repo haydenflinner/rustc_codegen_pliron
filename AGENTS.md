@@ -2675,6 +2675,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   `CLIF_CHECK_FNTOP=<step>[,<n>]` (`*` for the whole pipeline) lists the
   `n` functions that spent most time in the step, with the running
   share: is a step's cost a few functions or all of them?
+- `clif-check codegen <corpus>` rows carry `code`, a hash of each
+  function's machine code: two builds' JSONs compared by `code` say
+  whether a compile-time change left every function's output alone
+  (`docs/history/2026-12-23-clone-jt-cost.md`).
 - `PLIRON_VERSION=1` — print the source revision the dylib was built
   from (check it before trusting a self-host or bisect result).
 - `PLIRON_CLOSURE_HINT` (default on since 2026-12-14, `=0` off;
