@@ -1006,6 +1006,18 @@ time, memory, code size, stack frames) in ~20 min and writes
   fpnge Paeth filter: 25 -> 15 instructions per 16 bytes, LLVM's count).
   image exact 1.0679x -> 1.0648x; held-out within blind-sig's build noise.
   Stanza `uabd`.
+- `PLIRON_A64_STMERGE`, `PLIRON_SLP_ACC_INIT` (opt-in, 2026-12-24; image's
+  `filter_symmetric_row` and `resize` accumulators). `STMERGE` (in
+  `nstmerge`, `ldn::run_narrow`): lane stores (`extractlane`) that write one
+  vector's bytes in order are one store of the vector, the store bases
+  followed through constant adds (`p`, `(p + 16) - 12`). `SLP_ACC_INIT`
+  (`slp::init_tree`): an `SLP_ACC` group's initial vector whose lanes are
+  one tree of lane-wise ops over adjacent loads (one block, no writer
+  between) and shared scalars is that tree on vectors (`ldr q; fmul v, v,
+  s[0]`), not `splat` + `insertlane`. image exact 1.0648x -> 1.0523x
+  (`STMERGE`) -> 1.0453x (both); held-out flat. Tests
+  `pliron-clif-opt/tests/stmerge.rs`, `slp_acc_init.rs`, stanza `slpacc`;
+  `docs/history/2026-12-23-image-ldn.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

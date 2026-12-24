@@ -6014,6 +6014,12 @@ fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: Ac
                 .constants
                 .insert(cranelift_codegen::ir::ConstantData::from(bytes.as_slice()));
             c.ins().vconst(vt, ch)
+        } else if let Some(t) = (acc_init_on() && inits.len() == vt.lane_count() as usize)
+            .then(|| init_tree(c.func, &inits, 3))
+            .flatten()
+            .filter(|t| !matches!(t, ITree::Splat(_)))
+        {
+            emit_itree(c.func, ei, vt, &t)
         } else {
             let mut v = c.ins().splat(vt, inits[0]);
             for (k, &x) in inits.iter().enumerate().skip(1) {
@@ -6059,6 +6065,133 @@ fn acc_apply(func: &mut Function, us: &crate::uses::Uses, lp: &AccLoop, plan: Ac
 
 /// `PLIRON_SLP_ACC`: pack loop-carried lane accumulators. At most 16 groups
 /// per function; the CFG does not change, so one CFG/domtree serves all.
+/// `PLIRON_SLP_ACC_INIT`: the initial vector of an accumulator group whose
+/// lanes are one tree of lane-wise ops over adjacent loads and shared
+/// scalars (`c[k] * hc`, image's `filter_symmetric_row`) is that tree on
+/// vectors (`ldr q; fmul v, v, s[0]`), not `splat` + `insertlane` of the
+/// scalar results.
+fn acc_init_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SLP_ACC_INIT", "1"));
+    *ON
+}
+
+enum ITree {
+    Splat(Value),
+    /// Adjacent loads `base + off + k * w`; the vector load goes ahead of
+    /// `at`, the last of them, with no writer between the first and `at`.
+    Load { at: Inst, base: Value, off: i64, flags: MemFlagsData },
+    Op(Opcode, Vec<ITree>),
+}
+
+/// `base + k` through up to four constant adds.
+fn split_const_addr(func: &Function, mut v: Value, mut off: i64) -> Option<(Value, i64)> {
+    for _ in 0..4 {
+        let Some(d) = func.dfg.value_def(v).inst() else { break };
+        let InstructionData::Binary { opcode: Opcode::Iadd, args } = func.dfg.insts[d] else { break };
+        let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+        let (r, k) = match (iconst_val(func, a), iconst_val(func, b)) {
+            (_, Some(k)) => (a, k),
+            (Some(k), None) => (b, k),
+            _ => break,
+        };
+        off = off.checked_add(k)?;
+        v = r;
+    }
+    i32::try_from(off).is_ok().then_some((v, off))
+}
+
+fn init_tree(func: &Function, vals: &[Value], depth: u32) -> Option<ITree> {
+    if vals.iter().all(|&v| v == vals[0]) {
+        return Some(ITree::Splat(vals[0]));
+    }
+    if depth == 0 {
+        return None;
+    }
+    let defs: Vec<Inst> = vals.iter().map(|&v| func.dfg.value_def(v).inst()).collect::<Option<_>>()?;
+    let op = func.dfg.insts[defs[0]].opcode();
+    if defs.iter().any(|&d| func.dfg.insts[d].opcode() != op || func.dfg.inst_results(d).len() != 1) {
+        return None;
+    }
+    let lt = func.dfg.value_type(vals[0]);
+    match op {
+        Opcode::Load => {
+            let w = i64::from(lt.bytes());
+            let mut acc: Vec<(Value, i64, MemFlagsData)> = Vec::new();
+            for &d in &defs {
+                let InstructionData::Load { arg, offset, flags, .. } = func.dfg.insts[d] else { return None };
+                let fl = func.dfg.mem_flags[flags];
+                if fl.explicit_endianness() == Some(cranelift_codegen::ir::Endianness::Big) {
+                    return None;
+                }
+                let (b, o) = split_const_addr(func, func.dfg.resolve_aliases(arg), i64::from(i32::from(offset)))?;
+                acc.push((b, o, fl));
+            }
+            let (base, off, flags) = acc[0];
+            if acc.iter().enumerate().any(|(k, a)| a.0 != base || a.1 != off + k as i64 * w || a.2 != flags) {
+                return None;
+            }
+            let blk = func.layout.inst_block(defs[0])?;
+            if defs.iter().any(|&d| func.layout.inst_block(d) != Some(blk)) {
+                return None;
+            }
+            let first = *defs.iter().min_by(|a, b| func.layout.pp_cmp(**a, **b))?;
+            let last = *defs.iter().max_by(|a, b| func.layout.pp_cmp(**a, **b))?;
+            let mut i = first;
+            let mut steps = 0;
+            while i != last {
+                if writer(func, i) {
+                    return None;
+                }
+                steps += 1;
+                if steps > 64 {
+                    return None;
+                }
+                i = func.layout.next_inst(i)?;
+            }
+            Some(ITree::Load { at: last, base, off, flags })
+        }
+        Opcode::Fadd | Opcode::Fsub | Opcode::Fmul | Opcode::Iadd | Opcode::Isub | Opcode::Imul
+        | Opcode::Band | Opcode::Bor | Opcode::Bxor => {
+            let mut kids = Vec::with_capacity(2);
+            for j in 0..2 {
+                let col: Vec<Value> = defs
+                    .iter()
+                    .map(|&d| func.dfg.resolve_aliases(func.dfg.inst_args(d)[j]))
+                    .collect();
+                kids.push(init_tree(func, &col, depth - 1)?);
+            }
+            Some(ITree::Op(op, kids))
+        }
+        _ => None,
+    }
+}
+
+fn emit_itree(func: &mut Function, ei: Inst, vt: Type, t: &ITree) -> Value {
+    match t {
+        ITree::Splat(v) => FuncCursor::new(func).at_inst(ei).ins().splat(vt, *v),
+        ITree::Load { at, base, off, flags } => {
+            FuncCursor::new(func).at_inst(*at).ins().load(vt, wide_flags(*flags), *base, *off as i32)
+        }
+        ITree::Op(op, kids) => {
+            let a = emit_itree(func, ei, vt, &kids[0]);
+            let b = emit_itree(func, ei, vt, &kids[1]);
+            let mut c = FuncCursor::new(func).at_inst(ei);
+            match op {
+                Opcode::Fadd => c.ins().fadd(a, b),
+                Opcode::Fsub => c.ins().fsub(a, b),
+                Opcode::Fmul => c.ins().fmul(a, b),
+                Opcode::Iadd => c.ins().iadd(a, b),
+                Opcode::Isub => c.ins().isub(a, b),
+                Opcode::Imul => c.ins().imul(a, b),
+                Opcode::Band => c.ins().band(a, b),
+                Opcode::Bor => c.ins().bor(a, b),
+                _ => c.ins().bxor(a, b),
+            }
+        }
+    }
+}
+
 fn run_acc(
     func: &mut Function,
     an: &mut crate::pipeline::Analysis,

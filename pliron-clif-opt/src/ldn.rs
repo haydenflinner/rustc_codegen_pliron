@@ -671,13 +671,49 @@ pub fn run(func: &mut Function) -> usize {
     n + m
 }
 
+/// `PLIRON_A64_STMERGE`: lane stores that write one vector's bytes in
+/// order (SLP_ACC's sums stored back lane by lane) are one store of it.
+fn stmerge_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_A64_STMERGE", "1"));
+    *ON
+}
+
+/// `base + k` with `k` a constant, followed through up to four adds: the
+/// root and the summed offset, so stores through `p` and `p + 16` group.
+fn split_const(func: &Function, mut v: Value, mut off: i64) -> (Value, i64) {
+    for _ in 0..4 {
+        let Some(d) = func.dfg.value_def(v).inst() else { break };
+        let InstructionData::Binary { opcode: Opcode::Iadd, args } = func.dfg.insts[d] else { break };
+        let (a, b) = (func.dfg.resolve_aliases(args[0]), func.dfg.resolve_aliases(args[1]));
+        let k = |x: Value| {
+            let i = func.dfg.value_def(x).inst()?;
+            match func.dfg.insts[i] {
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+                _ => None,
+            }
+        };
+        let (r, c) = match (k(a), k(b)) {
+            (_, Some(c)) => (a, c),
+            (Some(c), None) => (b, c),
+            _ => break,
+        };
+        let Some(o) = off.checked_add(c).filter(|o| i32::try_from(*o).is_ok()) else { break };
+        v = r;
+        off = o;
+    }
+    (v, off)
+}
+
 /// `nstmerge` (`PLIRON_A64_NSTMERGE`): `16 / w` stores of `w` bytes at
 /// consecutive addresses, each the low byte of every lane of one vector
 /// (loopvec's `narrow_lanes`: a `u32 -> u8` lane store of each unrolled
 /// group), are one 16-byte store of a `uzp1` tree over those vectors, as
 /// LLVM emits (`uzp1.8h; uzp1.8h; uzp1.16b; str q`). Taken when the `lb`
 /// sources each give byte 0 of their `lb`-byte lanes in order, with no other
-/// access between the first and the last store.
+/// access between the first and the last store. Under `PLIRON_A64_STMERGE`
+/// the stores may also be one vector's lanes in order (`srcs` is that
+/// vector), and their bases are followed through constant adds.
 pub fn run_narrow(func: &mut Function) -> usize {
     let blocks: Vec<Block> = func.layout.blocks().collect();
     let mut n = 0;
@@ -709,10 +745,15 @@ pub fn run_narrow(func: &mut Function) -> usize {
             if fl.explicit_endianness() == Some(Endianness::Big) {
                 continue;
             }
+            let (base, off) = if stmerge_on() {
+                split_const(func, func.dfg.resolve_aliases(args[1]), i64::from(i32::from(offset)))
+            } else {
+                (func.dfg.resolve_aliases(args[1]), i64::from(i32::from(offset)))
+            };
             sts.push((
                 i,
-                func.dfg.resolve_aliases(args[1]),
-                i64::from(i32::from(offset)),
+                base,
+                off,
                 w,
                 fl,
                 pos,
@@ -734,6 +775,14 @@ pub fn run_narrow(func: &mut Function) -> usize {
                 let t: Vec<Option<(Value, u8)>> = (0..cnt).flat_map(|j| sts[k + j].6.clone()).collect();
                 // Source `i` gives byte `q * lb` of itself at `i * (16 / lb) + q`.
                 let per = 16 / lb;
+                // `PLIRON_A64_STMERGE`: the stores write one vector's bytes
+                // in order (SLP_ACC's lanes stored back one by one).
+                if stmerge_on()
+                    && let Some((v, 0)) = t[0]
+                    && (0..16).all(|i| t[i] == Some((v, i as u8)))
+                {
+                    return Some(vec![v]);
+                }
                 let srcs: Option<Vec<Value>> = (0..lb)
                     .map(|i| {
                         let (v, _) = t[i * per]?;
@@ -752,7 +801,7 @@ pub fn run_narrow(func: &mut Function) -> usize {
             let first = group.iter().map(|s| s.5).min().unwrap();
             let last = group.iter().map(|s| s.5).max().unwrap();
             let skip: FxHashSet<Inst> = group.iter().map(|s| s.0).collect();
-            if lb < 2 || !clear_between(func, &insts, first, last, &skip, accesses) {
+            if (lb < 2 && srcs.len() > 1) || !clear_between(func, &insts, first, last, &skip, accesses) {
                 k += 1;
                 continue;
             }

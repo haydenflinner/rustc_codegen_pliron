@@ -516,7 +516,10 @@ t_slpacc() {
   # loops are `fmul.4s`/`fadd.4s` (`.2d` for `cdot`) with the knob.
   rustc --edition 2021 -O tests/slpacc/main.rs -o $out/slpacc-stock$exe || return 1
   local o e k
-  for e in "PLIRON_SLP_ACC=0" "PLIRON_SLP_ACC=1"; do
+  # PLIRON_A64_STMERGE / PLIRON_SLP_ACC_INIT: the group's initial vector is
+  # a vector load times a splat and the lanes are stored back as one vector
+  # (`symrow`: no lane moves left).
+  for e in "PLIRON_SLP_ACC=0" "PLIRON_SLP_ACC=1" "PLIRON_A64_STMERGE=0 PLIRON_SLP_ACC_INIT=0" "PLIRON_A64_STMERGE=1 PLIRON_SLP_ACC_INIT=1"; do
     for o in "-O" "-Copt-level=0"; do
       env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/slpacc/main.rs -o $out/slpacc$exe || return 1
       diff <($out/slpacc-stock$exe) <($out/slpacc$exe) || { echo "slpacc: [$e] $o differs from stock" >&2; return 1; }
@@ -529,6 +532,11 @@ t_slpacc() {
     objdump -d --no-show-raw-insn $out/slpacc.o | awk -v k="4main${k%%:*}>:" '$2 ~ k {f=1; next} /^[0-9a-f]+ </{f=0} f' \
       | grep -E "${k#*:}" >/dev/null || { echo "slpacc: ${k%%:*} is not vector code" >&2; return 1; }
   done
+  PLIRON_A64_STMERGE=1 PLIRON_SLP_ACC_INIT=1 rustc $BE --edition 2021 -O --emit=obj tests/slpacc/main.rs -o $out/slpacc2.o || return 1
+  local mv
+  mv=$(objdump -d --no-show-raw-insn $out/slpacc2.o | awk '$2 ~ /4main6symrow.*>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f' \
+    | grep -cE "mov\.s|mov[[:space:]]+s[0-9]+, v" || true)
+  [ "$mv" = 0 ] || { echo "slpacc: symrow still moves $mv lanes" >&2; return 1; }
 }
 
 t_pngchunk() {
