@@ -896,6 +896,24 @@ time, memory, code size, stack frames) in ~20 min and writes
   nothing (12 corpus functions, 11 of them `core::slice::sort`). Tests
   `pliron-clif-opt/tests/loopvec_narrowld.rs`;
   `docs/history/2026-12-23-interleave-vec.md`.
+- `PLIRON_VEC_NNTHREAD=1`, `PLIRON_MEMCALL_PARAM=1` (opt-in, 2026-12-23;
+  image's own luma loop). `NNTHREAD`: inside `unroll2` (with
+  `UNROLL_NULLFOLD`) `brthread` threads a zip join that re-tests the
+  dominating `i < n`, then `nfold2`'s `ext` `NonNull` proof folds the
+  `Option<&[f32; 3]>` null test; step `vecprep` ahead of loopvec runs
+  `brthread` again (a bare re-test licm left), drops dead header params of
+  every lane-typed innermost loop (`remove_dead_webs`,
+  `edgeknown::lane_typed_headers`) and forwards loads of a non-escaping
+  stack slot from a covering store in the same block, a little-endian
+  narrowing pun included, then deletes stores to slots nothing reads
+  (`slotpun.rs`: the `[f32; 2]` coefficient pair stored as one `i64` each
+  trip). `MEMCALL_PARAM`: `memcall` also inlines a `memcpy`/`memset` whose
+  length is a block param every edge passes the same constant (the
+  threading left serde_json's one-byte literal copies as calls: json
+  +0.99% without it). image exact 1.3944x -> 1.3741x
+  (`cast_pixels_by_layout` 17.3M -> 11.6M, LLVM 7.6M). Tests
+  `loopvec_narrowld.rs` (`slot_pun_*`);
+  `docs/history/2026-12-23-interleave-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

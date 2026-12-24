@@ -63,6 +63,7 @@ pub mod exnconst;
 pub mod guardsink;
 pub mod wide128;
 pub mod slotconst;
+pub mod slotpun;
 pub mod constdedup;
 pub mod constsink;
 pub mod copyleaf;

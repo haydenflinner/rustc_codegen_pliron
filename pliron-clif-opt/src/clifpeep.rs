@@ -14114,6 +14114,42 @@ pub fn vecslot(func: &mut Function) -> usize {
     n
 }
 
+/// `PLIRON_MEMCALL_PARAM=1` (opt-in): `memcall` also takes a length that is
+/// a block param every incoming edge passes the same constant.
+fn memcall_param() -> bool {
+    static M: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_MEMCALL_PARAM", "1"));
+    *M
+}
+
+/// Per block param, the integer constant every incoming edge passes it
+/// (`None`: some edge passes something else). Entry params and params of
+/// blocks reached only through exception tables or `br_table`s with
+/// non-value arguments get no entry.
+fn param_consts(func: &Function) -> FxHashMap<(Block, usize), Option<i64>> {
+    let mut m: FxHashMap<(Block, usize), Option<i64>> = FxHashMap::default();
+    for b in func.layout.blocks() {
+        let Some(t) = func.layout.last_inst(b) else { continue };
+        for bc in func.dfg.insts[t].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
+            let dst = bc.block(&func.dfg.value_lists);
+            for (j, a) in bc.args(&func.dfg.value_lists).enumerate() {
+                let k = match a {
+                    cranelift_codegen::ir::BlockArg::Value(v) => iconst(func, func.dfg.resolve_aliases(v)),
+                    _ => None,
+                };
+                let e = m.entry((dst, j)).or_insert(k);
+                if *e != k {
+                    *e = None;
+                }
+            }
+        }
+    }
+    if let Some(entry) = func.layout.entry_block() {
+        m.retain(|&(b, _), _| b != entry);
+    }
+    m
+}
+
 /// `call %Mem{cpy,move,set}(dst, src, iconst n)` for small `n` expands into
 /// unaligned load/store chunks — a few `movq`-scale ops instead of a libc
 /// call inside a hot loop (rustc emits `ptr::copy_nonoverlapping(_, _, 1)`
@@ -14129,6 +14165,7 @@ pub fn memcall(func: &mut Function) -> usize {
     /// 8-byte chunks plus remainders.
     const MAX: u64 = 64;
     let mut done = 0;
+    let mut pconst: Option<FxHashMap<(Block, usize), Option<i64>>> = None;
     for b in func.layout.blocks().collect::<Vec<_>>() {
         for i in func.layout.block_insts(b).collect::<Vec<_>>() {
             if func.dfg.insts[i].opcode() != Opcode::Call {
@@ -14147,7 +14184,18 @@ pub fn memcall(func: &mut Function) -> usize {
             if args.len() != 3 {
                 continue;
             }
-            let Some(n) = iconst(func, args[2]).and_then(|k| u64::try_from(k).ok()) else {
+            let len = iconst(func, args[2]).or_else(|| {
+                if !memcall_param() {
+                    return None;
+                }
+                // A block param every incoming edge passes the same
+                // constant (a threaded join left `memcpy(d, s, p)` with
+                // `p` = 1 on its only edge). One map, built on first need.
+                let ValueDef::Param(pb, j) = func.dfg.value_def(args[2]) else { return None };
+                let m = pconst.get_or_insert_with(|| param_consts(func));
+                m.get(&(pb, j)).copied().flatten()
+            });
+            let Some(n) = len.and_then(|k| u64::try_from(k).ok()) else {
                 continue;
             };
             if n > MAX {

@@ -513,3 +513,109 @@ fn int_store_forwards_to_a_float_load() {
         panic!("{m}\n---- after\n{}", after.display());
     }
 }
+
+/// `PLIRON_VEC_NNTHREAD`'s slot pun (`slotpun`, in `vecprep`): image's luma
+/// loop stores its `[f32; 2]` coefficient pair (`v0`, one `i64`) into a
+/// closure slot every trip and reads it back as two `f32`s, then
+/// `dst[i] = clamp(round(src[i] * c0 + c1)) as u8`. `escape` also stores
+/// the slot's address, so its bytes could be named elsewhere.
+fn coef_slot(n: u32, escape: bool) -> String {
+    let esc = if escape { "store notrap v50, v1" } else { "" };
+    format!(
+        "function %f(i64) {{
+    ss0 = explicit_slot 1024, align = 16
+    ss1 = explicit_slot 256, align = 16
+    ss2 = explicit_slot 16, align = 8
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v40 = stack_addr.i64 ss1
+    v2 = iconst.i64 {n}
+    v3 = iconst.i64 0
+    jump block1(v3)
+block1(v4: i64):
+    v5 = icmp ult v4, v2
+    brif v5, block2, block3
+block2:
+    v50 = stack_addr.i64 ss2
+    store.i64 notrap v0, v50
+    {esc}
+    v51 = load.f32 notrap v50
+    v52 = load.f32 notrap v50+4
+    v6 = iconst.i64 4
+    v7 = imul v4, v6
+    v8 = iadd v1, v7
+    v9 = load.f32 notrap v8
+    v53 = fmul v9, v51
+    v54 = fadd v53, v52
+    v10 = f32const 0x1.fe0000p7
+    v11 = fmul v54, v10
+    v12 = a64_frinta v11
+    v13 = fcvt_to_uint_sat.i32 v12
+    v14 = iconst.i32 0
+    v15 = iconst.i32 255
+    v16 = umax v13, v14
+    v17 = umin v16, v15
+    v18 = ireduce.i8 v17
+    v19 = iadd v40, v4
+    store notrap v18, v19
+    v20 = iconst.i64 1
+    v21 = iadd v4, v20
+    jump block1(v21)
+block3:
+    return
+}}"
+    )
+}
+
+fn all_blocks(f: &Function) -> FxHashSet<cranelift_codegen::ir::Block> {
+    f.layout.blocks().collect()
+}
+
+fn slot_accesses(f: &Function) -> usize {
+    let s = f.display().to_string();
+    s.lines().filter(|l| (l.contains("load") || l.contains("store")) && l.contains("v50")).count()
+}
+
+#[test]
+fn slot_pun_forwards_the_coefficient_pair_and_drops_its_store() {
+    for n in [0, 1, 5, 17, 64, 200] {
+        let before = cranelift_reader::parse_functions(&coef_slot(n, false)).unwrap().remove(0);
+        let mut after = before.clone();
+        let k = { let bs = all_blocks(&after); pliron_clif_opt::slotpun::run(&mut after, &bs, true) };
+        // Two loads forwarded, the store dropped.
+        assert_eq!(k, 3, "n={n}\n{}", after.display());
+        assert_eq!(slot_accesses(&after), 0, "n={n}\n{}", after.display());
+        let s = after.display().to_string();
+        assert!(s.contains("ushr") && s.contains("bitcast.f32"), "{s}");
+        let cfg = Config { trials: 8, ..Config::default() };
+        if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+            panic!("n={n}: {m}\n---- after\n{}", after.display());
+        }
+    }
+}
+
+#[test]
+fn slot_pun_lets_loopvec_take_the_luma_loop() {
+    let before = cranelift_reader::parse_functions(&coef_slot(200, false)).unwrap().remove(0);
+    let mut plain = before.clone();
+    assert_eq!(run_vec(&mut plain), 0, "the slot round trip is an `addr` bail\n{}", plain.display());
+    let mut after = before.clone();
+    { let bs = all_blocks(&after); pliron_clif_opt::slotpun::run(&mut after, &bs, true) };
+    pliron_clif_opt::jumpthread::remove_dead_insts(&mut after, true);
+    assert!(run_vec(&mut after) >= 1, "not vectorized\n{}", after.display());
+    let cfg = Config { trials: 8, ..Config::default() };
+    if let Err(m) = check(&before, &after, &Facts::default(), &cfg) {
+        panic!("{m}\n---- after\n{}", after.display());
+    }
+}
+
+#[test]
+fn slot_pun_leaves_an_escaping_slot_and_a_big_endian_target() {
+    let before = cranelift_reader::parse_functions(&coef_slot(17, true)).unwrap().remove(0);
+    let mut after = before.clone();
+    assert_eq!({ let bs = all_blocks(&after); pliron_clif_opt::slotpun::run(&mut after, &bs, true) }, 0, "{}", after.display());
+    let before = cranelift_reader::parse_functions(&coef_slot(17, false)).unwrap().remove(0);
+    let mut after = before.clone();
+    // Only the narrowing pun needs little-endian; both loads are narrower.
+    assert_eq!({ let bs = all_blocks(&after); pliron_clif_opt::slotpun::run(&mut after, &bs, false) }, 0, "{}", after.display());
+}

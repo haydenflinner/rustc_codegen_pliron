@@ -226,3 +226,50 @@ into the later loops). The second alone gives the same +120k, so the
 line is a register lottery in an 1,800-instruction function. Accepted
 and logged; all six flipped (`DEFAULT_ON`, `PLIRON_LOOPVEC_CONV=8` in
 `DEFAULT_VALUES`). Popular table at the flip: PARITY.md.
+
+## Items 1-3: the null test, the re-test, the closure slot (night)
+
+Order as planned: the `Option<&[f32; 3]>` null test and the dominated
+re-test first, without the carried "last value" param (item 4).
+
+- **Re-test and null test** (`PLIRON_VEC_NNTHREAD=1`). Inside `unroll2`,
+  after `UNROLL_NULLFOLD`'s `fold_const_selects`, `brthread` runs once:
+  the zip join's second `i < n` test is decided by the dominating one,
+  so the edge goes straight to the body, and `nfold2` then folds the
+  null test with its `ext` `NonNull` proof (the pointer is `base + 12i`
+  of a non-null base). A step `vecprep` ahead of `loopvec` runs
+  `brthread` again (licm leaves a bare re-test in the preheader) and
+  drops the dead header params of every lane-typed innermost loop
+  (`edgeknown::lane_typed_headers`: no call, no vector, nothing wider
+  than 64 bits; `lane_loop_headers` wanted an exit-condition select the
+  threading had already removed). The luma loop reached loopvec with
+  kinds `[S12, S1]` and failed on `addr load.f32`.
+- **The closure slot** (`slotpun.rs`, in `vecprep`). The loop stored the
+  `[f32; 2]` coefficient pair into a non-escaping stack slot as one
+  `i64` each trip and read it back as two `f32`s. Within a block, a load
+  wholly covered by an earlier store to the same non-escaping slot reads
+  the stored value: same type an alias, same size a `bitcast`, a wider
+  integer store `ushr`/`ireduce`(/`bitcast`) on a little-endian target.
+  Stores to slots no load reads then go. The luma loop vectorizes
+  (4 x f32).
+- **json +0.99%** with that alone: the threading left serde_json's
+  one-byte literal `memcpy(d, lit, n)` with `n` a block param every edge
+  passes 1, and `memcall` inlined only `iconst` lengths.
+  `PLIRON_MEMCALL_PARAM=1` takes a param every incoming edge passes the
+  same constant (entry params excluded). Alone: json -0.277%, blind-sig
+  -0.031%, the rest within 0.008%.
+- **valgrind** SIGILLed on image under callgrind: the aarch64 `movi`
+  encoder picked `movi v.4s, #0, msl #8` for a lane of `0xff`, an
+  encoding valgrind's decoder does not know (the native run was right).
+  `ASIMDMovModImm` now tries the single-byte `LSL` form first, as LLVM
+  does (unconditional, `PLIRON_PATCH.md`).
+
+Image exact 337.46M (1.3944x) -> 332.55M (**1.3741x**),
+`cast_pixels_by_layout` 17.25M -> 11.63M (LLVM 7.58M); the repro
+`cp2.rs` 2.18G -> 1.68G instructions (LLVM 0.94G). Held-out exact with
+both knobs against the flipped defaults: regex -0.458%, json -0.509%,
+pulldown -0.244%, blind-sig -0.052%, html +0.041% (accepted),
+compression +0.014%, protobuf +0.004%, blake3 0. Gate clean with both in
+`DEFAULT_ON`. Left: item 4 (a loop value read past the loop: the luma
+loop's tail still runs scalar for the last pixel of a row) and phase 3
+(`ld3`/`st3` instead of wide loads and shuffles).

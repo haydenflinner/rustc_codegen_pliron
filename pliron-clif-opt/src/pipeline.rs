@@ -2891,6 +2891,17 @@ fn s_unroll2(p: &mut Pipe, an: &mut Analysis) -> usize {
         if jumpthread::fold_const_selects(&mut p.clctx.func) > 0 {
             an.invalidate(&p.clctx.func);
         }
+        // `PLIRON_VEC_NNTHREAD=1` (opt-in): a zip's join that re-tests the
+        // dominating `i < n` (`Some(p)` or `None`) is threaded first, so the
+        // copy's `Option` test reads `base + k*i`, which the `ext` null
+        // proof takes from its (deleted) inbounds base.
+        if vec_nnthread() {
+            let (cfg, dt) = an.cfg_dt(&p.clctx.func);
+            if crate::brthread::run(&mut p.clctx.func, cfg, dt) > 0 {
+                an.invalidate(&p.clctx.func);
+            }
+            k += s_nfold2(p, an);
+        }
         let mut cd = an.take_cd(&p.clctx.func);
         let n = jumpthread::fold_nulls_late_cd(
             &mut p.clctx.func,
@@ -4238,6 +4249,40 @@ fn s_brthread(p: &mut Pipe, an: &mut Analysis) -> usize {
         p.dump("brthread");
     }
     total
+}
+
+// `PLIRON_VEC_NNTHREAD` (opt-in), right ahead of loopvec: a bare `brif`
+// re-testing what its predecessor decided goes (`brthread`), and a lane
+// loop's header params nothing reads (an `array::IntoIter` element the
+// unrolled inner loop passed around, now unused) are dropped: loopvec takes
+// every header param for a lane or an accumulator.
+fn s_vecprep(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let mut k = if an.shape_bits(&p.clctx.func) & shape::CONDBR != 0 { s_brthread(p, an) } else { 0 };
+    let (hdrs, lblocks) = crate::edgeknown::lane_typed_headers(&p.clctx.func);
+    if !lblocks.is_empty() {
+        // A slot round trip of a loop-invariant value (image's coefficient
+        // pair stored as one `i64`, read as two `f32`s) is an `addr` bail.
+        let le = p.target.is_aarch64() || p.target.is_x64() || p.target.is_wasm();
+        let n = crate::slotpun::run(&mut p.clctx.func, &lblocks, le);
+        if n > 0 {
+            crate::jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+            an.invalidate(&p.clctx.func);
+            k += n;
+        }
+    }
+    if !hdrs.is_empty() {
+        let cfg = ControlFlowGraph::with_function(&p.clctx.func);
+        let n = crate::jumpthread::remove_dead_webs(&mut p.clctx.func, &cfg, Some(&hdrs));
+        if n > 0 {
+            crate::jumpthread::remove_dead_insts(&mut p.clctx.func, true);
+            an.invalidate(&p.clctx.func);
+            k += n;
+        }
+    }
+    if k > 0 && p.dump {
+        p.dump("vecprep");
+    }
+    k
 }
 
 // Edges through a small merge every incoming edge decides with a constant,
@@ -6592,6 +6637,10 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
             s_divconst,
         )
         .needs(shape::DIVREM),
+        // `PLIRON_VEC_NNTHREAD` (opt-in): a bare `brif` block that re-tests
+        // a condition its predecessor's branch decided (a zip's join, emptied
+        // by licm) is a second exit loopvec cannot take.
+        step("vecprep", "", Gate::OptIn("PLIRON_VEC_NNTHREAD"), s_vecprep).needs(shape::LOOPS),
         cstep("loopvec", "loopvec", Gate::Flag(FlagId::Loopvec), s_loopvec)
             .needs(shape::LOOPS)
             .creates_all(),
@@ -7985,6 +8034,12 @@ block6:
             let _ = v6;
         });
     }
+}
+
+fn vec_nnthread() -> bool {
+    static M: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_NNTHREAD", "1"));
+    *M
 }
 
 fn unroll2_nullfold() -> bool {

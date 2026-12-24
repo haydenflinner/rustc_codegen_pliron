@@ -968,6 +968,27 @@ pub(crate) fn lane_loop_headers(func: &Function) -> rustc_hash::FxHashSet<Block>
     out
 }
 
+/// Headers of every innermost lane-typed loop (no call, no vector, no
+/// value wider than 64 bits), with or without an exit select: what
+/// `PLIRON_VEC_NNTHREAD`'s sweep ahead of loopvec takes.
+/// Second set: every block of those loops.
+pub(crate) fn lane_typed_headers(
+    func: &Function,
+) -> (rustc_hash::FxHashSet<Block>, rustc_hash::FxHashSet<Block>) {
+    let cfg = ControlFlowGraph::with_function(func);
+    let dt = cranelift_codegen::dominator_tree::DominatorTree::with_function(func, &cfg);
+    let (la, bad) = lane_loops(func, &cfg, &dt);
+    let parents: rustc_hash::FxHashSet<_> = la.loops().filter_map(|l| la.loop_parent(l)).collect();
+    let ok = |l| !bad.contains(&l) && !parents.contains(&l);
+    let hdrs = la.loops().filter(|&l| ok(l)).map(|l| la.loop_header(l)).collect();
+    let blocks = func
+        .layout
+        .blocks()
+        .filter(|&b| la.innermost_loop(b).is_some_and(ok))
+        .collect();
+    (hdrs, blocks)
+}
+
 /// Loop analysis and its loops that are not lane-typed.
 fn lane_loops(
     func: &Function,
