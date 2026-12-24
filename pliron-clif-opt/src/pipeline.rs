@@ -5994,6 +5994,18 @@ fn s_demanded(p: &mut Pipe, an: &mut Analysis) -> usize {
     k
 }
 
+fn s_satclamp(p: &mut Pipe, an: &mut Analysis) -> usize {
+    let k = {
+        let (cfg, dt) = an.cfg_dt(&p.clctx.func);
+        crate::satclamp::run(&mut p.clctx.func, cfg, dt)
+    };
+    if k > 0 {
+        an.invalidate(&p.clctx.func);
+        p.dump("satclamp");
+    }
+    k
+}
+
 fn s_demshift(p: &mut Pipe, _an: &mut Analysis) -> usize {
     // The rewrite is a mask move unless the selector folds the new
     // truncate-before-shift into the shift. aarch64 does (`ubfiz`);
@@ -7434,6 +7446,7 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // `PLIRON_LUCARRY` (also default on) or regex's varint loop
         // pays a back-edge copy.
         step("demanded", "demanded", Gate::OptIn("PLIRON_DEMANDED"), s_demanded),
+        step("satclamp", "satclamp", Gate::OptIn("PLIRON_SATCLAMP"), s_satclamp),
         // Clone a small merge block for the pred edge whose arm fact +
         // arg ranges decide insts the join cannot (UTF-8 decode `c <
         // 128` on the ASCII edge): `icmp`/`uextend`/`iadd` -> `+1`.

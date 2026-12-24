@@ -48,3 +48,27 @@ pointer from it too), and `uextend(y) * w + x` is `mov; madd`, not
 `umaddl`.
 
 Flipped default on after a clean gate (186 jobs).
+
+## `PLIRON_SATCLAMP`: the per-pixel conversion
+
+`horizontal_sample`'s per-pixel tail (556,800 outputs) ran about 114
+instructions against LLVM's 82. Per channel `NumCast::from(FloatNearest(
+clamp(t, 0.0, 255.0)))` is `f > -1.0 && f < 256.0` then `f as u8`, which
+lowering makes `ireduce.i8(umin(umax(fcvt_to_uint_sat.i32 f, 0), 255))`.
+No pass folded `umax v, 0` (an identity on unsigned values; the egraph
+has no such rule), and the `umin` is redundant under the dominating
+`f < 256.0`. Step `satclamp` (after `demanded`) removes both: the `umin`
+when a dominating edge implies `f < C` (or `f <= C`, or the complement
+on an else edge) with `C <= K + 1`; NaN converts to 0, so unordered
+outcomes do not matter. `fcvtzu; cmp; csel; cmp; csel` is one `fcvtzu`.
+
+Repro (`clamp; round; as u8` on four floats): 151.8M -> 131.7M
+instructions (LLVM 120.8M). image exact 294.70M -> 282.71M (**1.2177x ->
+1.1681x**): `horizontal_sample` 105.0M -> 94.4M, `gaussian_blur` and
+`cast_pixels_by_layout` a little smaller too. Held-out: blind-sig
+-0.176%, the other seven within 1k.
+
+Still in that tail: the float constants 255.0 and 256.0 are
+rematerialized (`mov w, #imm; fmov s, w`) at every use, four times a
+pixel; LLVM keeps them in registers. And `clamp`'s `t < 0` stays a branch
+(LLVM: `fcsel` twice, the select on `t < 0` after `frinta`).

@@ -923,6 +923,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   takes RGBA8 channel sums. image exact 1.3741x -> 1.2177x (`resize`
   105.3M -> 67.4M); held-out unchanged. Stanza `slpbytes`;
   `docs/history/2026-12-23-image-resample.md`.
+- `PLIRON_SATCLAMP=1` (opt-in, 2026-12-23; image's per-pixel `as u8`) —
+  step `satclamp` after `demanded`: `umax v, 0` (unsigned) is `v`, and the
+  `umin(fcvt_to_uint_sat f, K)` of a narrow `as` cast goes where a
+  dominating edge bounds `f < C` with `C <= K + 1` (num-traits' `NumCast`
+  tests `f > -1.0 && f < 256.0` first; NaN converts to 0 either way).
+  aarch64 `fcvtzu; cmp; csel; cmp; csel` -> `fcvtzu`. image exact 1.2177x
+  -> 1.1681x (`horizontal_sample` -10.6M); held-out blind-sig -0.18%, the
+  rest within 1k. Tests `pliron-clif-opt/tests/satclamp.rs`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and
