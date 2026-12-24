@@ -7174,6 +7174,17 @@ pub fn run_rnn_cd(
     // can enable a thread farther away, which the next threading step
     // then takes.
     let jt_dirty = crate::env_is("PLIRON_JT_DIRTY", "1");
+    // `PLIRON_JT_BATCH=<k>` (opt-in, measured transform): a round that
+    // threads something threads again, up to `k` passes, before the
+    // support phases (trivp, deadp, domcond, ifconv, bypass) run again.
+    // A repair thread locks its region for the rest of its pass, so a
+    // chain of threads through one region took one round each, and
+    // every round paid the whole-function support work.
+    let jt_batch = crate::env_get("PLIRON_JT_BATCH")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let jt_batch_bp = crate::env_is("PLIRON_JT_BATCH_BP", "1");
     let mut jd: FxHashSet<Block> = FxHashSet::default();
     let mut jd_all = true;
     for ri in 0..rounds_max {
@@ -7336,62 +7347,93 @@ pub fn run_rnn_cd(
             round_skips += 1;
             0
         } else {
-            let (c, d) = cd.get(func);
-            let (mut nn_opt, mut evict) = asite!("jt::round", || {
-                (
-                    nn_params
-                        .take()
-                        .map(|ps| NonNull::from_params(loads, derived, ps)),
-                    FxHashSet::default(),
-                )
-            });
-            // The candidates `jd` reaches: its blocks, their preds (an
-            // edge into an edited block changed) and succs (an edited
-            // block's out-edge or args changed).
-            let only = (jt_dirty && !jd_all).then(|| {
-                let mut o: FxHashSet<Block> = FxHashSet::default();
-                for &b in &jd {
-                    if !func.layout.is_block_inserted(b) {
-                        continue;
+            let mut rn_sum = 0usize;
+            for bi in 0..jt_batch {
+                if bi > 0 {
+                    // The previous pass retargeted edges: thread again on a
+                    // fresh graph before paying for the support phases.
+                    cd.stale();
+                    if jt_batch_bp && sh & shape::MULTI != 0 {
+                        // Collapse the forwarders the pass left first:
+                        // a thread into one copies it.
+                        let mut ev = FxHashSet::default();
+                        let k = bypass_forwarders(func, cd.as_ref(), Some(&mut ev));
+                        if let Some(ps) = &mut nn_params {
+                            ps.retain(|&p| {
+                                !matches!(
+                                    func.dfg.value_def(p),
+                                    ValueDef::Param(b, _) if ev.contains(&b)
+                                )
+                            });
+                        }
+                        trivp_dirty.extend(ev.iter().copied());
+                        if k > 0 {
+                            cd.stale();
+                            changed = true;
+                        }
                     }
-                    o.insert(b);
-                    o.extend(c.pred_iter(b).map(|p| p.block));
-                    o.extend(c.succ_iter(b));
                 }
-                o
-            });
-            jd.clear();
-            jd_all = false;
-            let rn = asite!("jt::round", || {
-                round_only(
-                    func,
-                    loads,
-                    derived,
-                    sites,
-                    &mut nn_opt,
-                    domcond,
-                    c,
-                    d,
-                    Some(&mut evict),
-                    only.as_ref(),
-                )
-            });
-            // `round`'s retargets handed each `evict` block a new or
-            // rewritten in-edge — drop those params' stale proofs.
-            nn_params = nn_opt.map(|n| n.params);
-            if let Some(ps) = &mut nn_params {
-                ps.retain(|&p| {
-                    !matches!(
-                        func.dfg.value_def(p),
-                        ValueDef::Param(b, _) if evict.contains(&b)
+                let (c, d) = cd.get(func);
+                let (mut nn_opt, mut evict) = asite!("jt::round", || {
+                    (
+                        nn_params
+                            .take()
+                            .map(|ps| NonNull::from_params(loads, derived, ps)),
+                        FxHashSet::default(),
                     )
                 });
+                // The candidates `jd` reaches: its blocks, their preds (an
+                // edge into an edited block changed) and succs (an edited
+                // block's out-edge or args changed).
+                let only = (jt_dirty && !jd_all).then(|| {
+                    let mut o: FxHashSet<Block> = FxHashSet::default();
+                    for &b in &jd {
+                        if !func.layout.is_block_inserted(b) {
+                            continue;
+                        }
+                        o.insert(b);
+                        o.extend(c.pred_iter(b).map(|p| p.block));
+                        o.extend(c.succ_iter(b));
+                    }
+                    o
+                });
+                jd.clear();
+                jd_all = false;
+                let rn = asite!("jt::round", || {
+                    round_only(
+                        func,
+                        loads,
+                        derived,
+                        sites,
+                        &mut nn_opt,
+                        domcond,
+                        c,
+                        d,
+                        Some(&mut evict),
+                        only.as_ref(),
+                    )
+                });
+                // `round`'s retargets handed each `evict` block a new or
+                // rewritten in-edge — drop those params' stale proofs.
+                nn_params = nn_opt.map(|n| n.params);
+                if let Some(ps) = &mut nn_params {
+                    ps.retain(|&p| {
+                        !matches!(
+                            func.dfg.value_def(p),
+                            ValueDef::Param(b, _) if evict.contains(&b)
+                        )
+                    });
+                }
+                trivp_dirty.extend(evict.iter().copied());
+                if jt_dirty {
+                    jd.extend(evict.iter().copied());
+                }
+                rn_sum += rn;
+                if rn == 0 {
+                    break;
+                }
             }
-            trivp_dirty.extend(evict.iter().copied());
-            if jt_dirty {
-                jd.extend(evict.iter().copied());
-            }
-            rn
+            rn_sum
         };
         round_quiet = rn == 0;
         check(func, "round");

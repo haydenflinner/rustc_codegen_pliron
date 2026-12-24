@@ -134,3 +134,52 @@ domtree updated per edit) is exact in principle but a rewrite of each.
 The lever with the most behind it changes output: fewer jumpthread
 rounds by applying non-overlapping repair threads together, which the
 coordinator kept opt-in for later.
+
+## `PLIRON_JT_BATCH` (opt-in, measured, held)
+
+`PLIRON_JT_BATCH=<k>`: a jumpthread round whose threading changed
+something threads again, up to `k` passes on a fresh CFG and domtree,
+before the support phases (trivp, deadp, domcond, ifconv, bypass) run
+again. `PLIRON_JT_BATCH_BP=1` runs `bypass_forwarders` between the
+passes. Round_reuse already applies every non-overlapping thread of a
+pass together; what serializes a chain is that each thread locks its
+region, so a chain of threads through one region takes one pass per
+link. Unset or `1` is byte-identical (std/clcg codegen hashes, polars
+hash `5d67f82f`).
+
+Compile time, polars_core insn:u (no `_BP`, same build):
+
+| k | insn:u | |
+|---|---|---|
+| 1 | 2031.76G | |
+| 2 | 2024.79G | -0.34% |
+| 4 | 2024.99G | -0.33% |
+| 8 | 2022.45G | -0.46% |
+
+clcg pipeline (`clif-check bench`, local): 566.70G -> 566.82G at `k=2`
+with `_BP`, jumpthread 3.8 s either way. The saving is small because
+each extra pass still pays the full round scan and a CFG/domtree
+rebuild; only the support phases are skipped, and threading then stops
+one pass later anyway.
+
+Output, `clif-check codegen` (static instructions, and the weighted
+8^depth score), against the same tree with the knob unset:
+
+| k | std insts | std weighted | clcg insts | clcg weighted |
+|---|---|---|---|---|
+| 2 | -0.211% | +0.960% | -0.060% | +0.369% |
+| 4 | -0.327% | +4.792% | -0.102% | +0.318% |
+| 8 | -0.342% | +5.508% | -0.138% | +0.215% |
+| 2, `_BP` | -0.240% | -0.129% | -0.062% | +0.556% |
+| 4, `_BP` | -0.359% | +4.999% | -0.113% | +0.308% |
+
+Fewer instructions, but the weighted score moves in a few dozen
+functions by 2x-17x either way (`default_read_to_end` 3.1k -> 56k,
+regalloc2's `regionsplit` 176k -> 395k, `buf_read::default_read_until`
+16k -> 2k): threads taken before `bypass`/`deadp` have cleaned up
+copy blocks into loops, and the loop nest deepens (`default_read_to_end`
+at `k=4`: 11 blocks at depth 2 become 18 at depth 3 and 11 at depth 4).
+`_BP` fixes that function in isolation but not across the corpus.
+Popular-crates runtime was not measured: for -0.3..-0.5% of compile
+time the structural risk is not worth a default, so the knob stays
+opt-in.
