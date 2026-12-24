@@ -586,13 +586,35 @@ fn log_fn(what: &str, p: &Pipe) {
     }
 }
 
-/// `Hasher` over `Sha256`: strong collision resistance is correctness —
-/// a wrong hit silently substitutes a different function's output.
-struct Sha(sha2::Sha256);
+/// The cache-key hasher: 256 bits from two xxh3-128 streams with
+/// different seeds. A collision is correctness (a wrong hit substitutes
+/// another function's output), so the key stays wide; it need not resist
+/// an adversary, because every hashed byte is the compiler's own
+/// function state, never input crafted to collide. Two 128-bit streams
+/// cost about 0.3 instructions a byte. SHA-256 cost about 20 on a host
+/// without SHA instructions (i7-7700: 15.3G of polars_core's
+/// 2,022G was its software rounds). Lengths are framed by the callers,
+/// as before (`stencil_hash` writes the buffer's length ahead of it).
+struct Sha(xxhash_rust::xxh3::Xxh3, xxhash_rust::xxh3::Xxh3);
+
+impl Sha {
+    fn new() -> Self {
+        Sha(
+            xxhash_rust::xxh3::Xxh3::with_seed(0x9e37_79b9_7f4a_7c15),
+            xxhash_rust::xxh3::Xxh3::with_seed(0xc2b2_ae3d_27d4_eb4f),
+        )
+    }
+    fn finish32(&self) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[..16].copy_from_slice(&self.0.digest128().to_le_bytes());
+        r[16..].copy_from_slice(&self.1.digest128().to_le_bytes());
+        r
+    }
+}
 
 impl Hasher for Sha {
     fn finish(&self) -> u64 {
-        unreachable!("Sha256Hasher doesn't support finish!")
+        unreachable!("the key hasher has no 64-bit finish")
     }
     fn write(&mut self, bytes: &[u8]) {
         // Counting gated on PLIRON_MCPROF through a once-read latch —
@@ -604,6 +626,7 @@ impl Hasher for Sha {
             HK_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.0.update(bytes);
+        self.1.update(bytes);
     }
 }
 
@@ -676,7 +699,7 @@ fn stencil_hash(h: &mut Sha, st: &FunctionStencil) {
 /// function — downstream steps must not hit a variant produced for
 /// different facts.
 fn state_hash(p: &Pipe) -> [u8; 32] {
-    let mut h = Sha(sha2::Sha256::new());
+    let mut h = Sha::new();
     stencil_hash(&mut h, &p.clctx.func.stencil);
     let params = &p.clctx.func.params;
     params.base_srcloc().hash(&mut h);
@@ -685,18 +708,18 @@ fn state_hash(p: &Pipe) -> [u8; 32] {
         uen_key(name, p, &canon).hash(&mut h);
     }
     seq_hash(&mut h, p.derived.iter().map(|(a, b)| (a, *b)));
-    let r = h.0.finalize().into();
+    let r = h.finish32();
     if crate::config::env_is("PLIRON_CACHE_KEYDBG", "1") {
-        let mut hs = Sha(sha2::Sha256::new());
+        let mut hs = Sha::new();
         p.clctx.func.stencil.hash(&mut hs);
-        let sh: [u8; 32] = hs.0.finalize().into();
+        let sh: [u8; 32] = hs.finish32();
         // Component-wise stencil decomposition: which part moves across
         // codegen-unit shapes (cross-shape hit-rate hunt 2026-12-16).
         let st = &p.clctx.func.stencil;
         let comp = |name: &str, f: &dyn Fn(&mut Sha)| {
-            let mut h = Sha(sha2::Sha256::new());
+            let mut h = Sha::new();
             f(&mut h);
-            let b: [u8; 32] = h.0.finalize().into();
+            let b: [u8; 32] = h.finish32();
             format!(
                 "{name}{}",
                 b.iter()
@@ -715,7 +738,7 @@ fn state_hash(p: &Pipe) -> [u8; 32] {
         ]
         .join(" ");
         log(&format!("stencildbg {} {}", p.fname, parts));
-        let mut hu = Sha(sha2::Sha256::new());
+        let mut hu = Sha::new();
         let mut urows = Vec::new();
         for name in params.user_named_funcs().values() {
             let k = uen_key(name, p, &canon);
@@ -735,10 +758,10 @@ fn state_hash(p: &Pipe) -> [u8; 32] {
         if !urows.is_empty() {
             log(&format!("uendbg {} [{}]", p.fname, urows.join(" ")));
         }
-        let uh: [u8; 32] = hu.0.finalize().into();
-        let mut hd = Sha(sha2::Sha256::new());
+        let uh: [u8; 32] = hu.finish32();
+        let mut hd = Sha::new();
         seq_hash(&mut hd, p.derived.iter().map(|(a, b)| (a, *b)));
-        let dh: [u8; 32] = hd.0.finalize().into();
+        let dh: [u8; 32] = hd.finish32();
         let hx = |b: &[u8; 32]| {
             b.iter()
                 .take(8)
@@ -899,7 +922,7 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     let rep_of = |r: &pliron::context::Ptr<pliron::basic_block::BasicBlock>| -> u64 {
         reps.get(r).copied().unwrap_or(1 << 63 | r.ord() as u64)
     };
-    let mut h = Sha(sha2::Sha256::new());
+    let mut h = Sha::new();
     // `vfacts` and the six mutable `Pipe` fact tables are hashed via a
     // shared helper so `fn_inputs` and `step_state_hash` never drift.
     hash_mutable_facts(&mut h, p, &rep_of);
@@ -980,7 +1003,7 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     // has `const_tables` bytes, positionally. (Pinned there 2026-12-16:
     // keying them here *by index* made every key in the module move when
     // an unrelated edit shifted data-object numbering.)
-    let r = h.0.finalize().into();
+    let r = h.finish32();
     an.fnh = Some(r);
     r
 }
@@ -1159,14 +1182,14 @@ fn read_set_digest(set: &crate::config::ReadSet) -> [u8; 32] {
     if let Some(d) = lock(&RS_DIGEST).get(&set.id) {
         return *d;
     }
-    let mut h = Sha(sha2::Sha256::new());
+    let mut h = Sha::new();
     "pliron-readset-v1".hash(&mut h);
     set.pairs.len().hash(&mut h);
     for (k, v) in set.pairs.iter() {
         k.hash(&mut h);
         v.hash(&mut h);
     }
-    let d: [u8; 32] = h.0.finalize().into();
+    let d: [u8; 32] = h.finish32();
     lock(&RS_DIGEST).insert(set.id, d);
     lock(&RS_PAIRS).entry(d).or_insert_with(|| set.pairs.clone());
     d
@@ -1242,7 +1265,7 @@ fn apply_func(
 /// Also addresses the function's step file.
 // r[impl par.cache.key]
 fn pipe_key(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
-    let mut h = Sha(sha2::Sha256::new());
+    let mut h = Sha::new();
     env!("PLIRON_BUILD_ID").hash(&mut h);
     let t0 = crate::pipeline::hk_t0();
     let fnh = fn_inputs(p, an);
@@ -1253,7 +1276,7 @@ fn pipe_key(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     fnh.hash(&mut h);
     cur.hash(&mut h);
     config().pipeline.hash(&mut h);
-    let key = h.0.finalize().into();
+    let key = h.finish32();
     // `PLIRON_CACHE_KEYDBG=1` (measurement-only): per-component key
     // rows, so a surprise invalidation diffs to the component that
     // moved instead of being guessed at.
@@ -1632,7 +1655,7 @@ fn step_entries_on() -> bool {
 /// `slots_merged`, `since_reap`, `lifetimes`, `edge_kills`) that an
 /// earlier step's variant flip can alter even when the stencil matches.
 fn step_state_hash(p: &Pipe) -> [u8; 32] {
-    let mut h = Sha(sha2::Sha256::new());
+    let mut h = Sha::new();
     state_hash(p).hash(&mut h);
     (p.slots_merged, p.since_reap).hash(&mut h);
     seq_hash(
@@ -1680,7 +1703,7 @@ fn step_state_hash(p: &Pipe) -> [u8; 32] {
         reps.get(r).copied().unwrap_or(1 << 63 | r.ord() as u64)
     };
     hash_mutable_facts(&mut h, p, &rep_of);
-    h.0.finalize().into()
+    h.finish32()
 }
 
 pub fn lookup(p: &mut Pipe, s: &Step, an: &mut Analysis) -> Option<usize> {
