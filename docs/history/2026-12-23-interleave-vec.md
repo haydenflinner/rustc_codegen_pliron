@@ -202,3 +202,27 @@ With 1 and 2 on and 3, 4 open, `cast_pixels_by_layout` was 16.3M ->
 4. The luma loop is about 9M of image's 95M gap; the remaining work is
 4 (a "last value" param: exit value `select(trips > 0, X, entry)`), then
 1-3 as knobs.
+
+## The flip (night)
+
+The placement verdict (four phase copies, flip0 against flip0 with the
+six knobs) called both held-out moves real: rust-compression +0.270%
+non-nop (+119k loads, all in `BrotliCreateHqZopfliBackwardReferences`)
+and pulldown -0.257% (`scan_code_fence` -102k). Bisected on compression:
+`SELKNOWN_VEC` alone +0.312% (and all of pulldown's win), `VEC_NARROWLD`
+alone +0.313%, `UNROLL_NULLFOLD`, `LDFWD_PUN` 0, `VEC_ILV` -0.011%,
+`LOOPVEC_CONV=8` -0.031%. Each of the first two lets loopvec take one
+loop in that function: a `[u32; 38]` fill of `0x0fffffff` (two unrolled
+vector trips and a 6-trip scalar tail instead of 38 scalar stores). The
+pre-regalloc CLIF differs only there. The loss is at `hq.rs:429`
+(`ComputeDistanceShortcut`, inlined): `max_backward + gap` lived in x28
+and is now reloaded from the stack once a call, because x28 went to
+another value. Two attempted cures did not move it: restricting the
+post-loopvec `indvars` round to the loops loopvec built (the first
+suspect; the CLIF diff showed it was innocent), and rematerializing a
+`stack_addr` at the hoist point of the use's loop instead of keeping the
+egraph's one merged copy (`stack_addr ss40` lives from the fill block
+into the later loops). The second alone gives the same +120k, so the
+line is a register lottery in an 1,800-instruction function. Accepted
+and logged; all six flipped (`DEFAULT_ON`, `PLIRON_LOOPVEC_CONV=8` in
+`DEFAULT_VALUES`). Popular table at the flip: PARITY.md.

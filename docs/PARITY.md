@@ -971,6 +971,32 @@ changes nothing. Next: the last-value param, then `ld3`/`ld4`/`st3`
 emission (the shuffle gather is 3 loads, 6 `tbl2`, about 12 `mov`s and 6
 mask loads a group).
 
+2026-12-23, flip (same note): the five interleave knobs are default on
+and `PLIRON_LOOPVEC_CONV` defaults to 8. Held-out exact: blind-sig
+-0.27%, pulldown -0.26%, regex -0.07%, rust-compression +0.31%
+(accepted: one 38-element fill in `BrotliCreateHqZopfliBackwardReferences`
+vectorizes and a callee-saved register goes to another value, so
+`max_backward + gap` is reloaded per `ComputeDistanceShortcut`; an
+unrelated `stack_addr` remat change gives the same reload). The popular
+table re-measured at the flip (macOS `run.py` 5 rounds; exact is
+callgrind, aarch64-linux-musl):
+
+| crate | instr | cycles | exact |
+|---|---:|---:|---:|
+| ripgrep | 1.033x | 1.016x | 1.093x |
+| rayon (1 worker) | 1.104x | 1.050x | 1.103x |
+| blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
+| ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
+| image (png) | 1.460x | 1.451x | 1.394x |
+| arrow (polars slot) | 1.348x | 0.976x | 1.311x |
+| csv | 1.092x | 0.984x | 1.097x |
+| sha2 | 1.512x | 1.022x | 1.250x |
+| httparse | 1.172x | 0.955x | 1.187x |
+| tokio | 1.228x | 1.316x | 1.224x |
+
+Geomean instructions **1.199x** (was 1.533x on 2026-12-22), cycles
+**1.082x** (was 1.311x).
+
 ### Held-out runtime (not in the card)
 
 SPD is measured on the kernels above, which the backend has been tuned

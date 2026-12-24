@@ -104,6 +104,26 @@ pub const DEFAULT_ON: &[&str] = &[
     // `slpacc`, `frinta`. Off switches: `=0` each.
     "PLIRON_SLP_ACC",
     "PLIRON_A64_FRINTA",
+    // 2026-12-23 (`docs/history/2026-12-23-interleave-vec.md`): interleaved
+    // vectorization. `SELKNOWN_VEC` folds selects on a lane loop's exit
+    // condition and counts a `take(n)` loop's second exit; `VEC_NARROWLD`
+    // mixes element widths in one loopvec loop (u8 -> f32 lanes, narrow
+    // stores); `VEC_ILV` takes strided groups of stride 2..=4 as wide loads
+    // plus shuffles; `UNROLL_NULLFOLD` folds the constant selects and null
+    // tests `unroll2` leaves (and an access-dominated top-page `p == K`);
+    // `LDFWD_PUN` forwards a scalar load from a same-size store of the other
+    // kind. With `PLIRON_LOOPVEC_CONV=8` (`DEFAULT_VALUES`): image exact
+    // 1.5218x -> 1.3944x; held-out blind-sig -0.27%, pulldown -0.26%, but
+    // rust-compression +0.31% (accepted: one callee-saved register in
+    // `BrotliCreateHqZopfliBackwardReferences` goes to another value and
+    // `max_backward + gap` is reloaded per `ComputeDistanceShortcut`; an
+    // unrelated `stack_addr` remat change gives the same reload). Off
+    // switches: `=0` each.
+    "PLIRON_SELKNOWN_VEC",
+    "PLIRON_VEC_NARROWLD",
+    "PLIRON_VEC_ILV",
+    "PLIRON_UNROLL_NULLFOLD",
+    "PLIRON_LDFWD_PUN",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on
@@ -2336,6 +2356,12 @@ pub const DEFAULT_VALUES: &[(&str, &str)] = &[
     // instructions each; corpora replay as before. Stanza `unrollexit`.
     // `PLIRON_UNROLL_EXITS=0` off.
     ("PLIRON_UNROLL_EXITS", "8"),
+    // 2026-12-23 (`docs/history/2026-12-23-interleave-vec.md`): loopvec
+    // converts up to 8 loops a function (was 4: image's
+    // `cast_pixels_by_layout` has one loop per layout arm). Alone it
+    // changes no popular crate or held-out program; with the interleave
+    // knobs image's RGBA -> RGB copy vectorizes. `=4` the old cap.
+    ("PLIRON_LOOPVEC_CONV", "8"),
     // 2026-12-20: cap successful unroll/jam/peel transforms per function at 2
     // (down from 8). Evaluated across all suites (docs/history/2026-12-20-jt-
     // punroll-dwl-deadparams.md): ctime-v3 -4,686 B (SIZ 1.1879 -> 1.1829, 0

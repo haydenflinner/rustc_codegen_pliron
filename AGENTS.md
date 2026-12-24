@@ -855,8 +855,10 @@ time, memory, code size, stack frames) in ~20 min and writes
   `PLIRON_BCHECK_TIGHT_REGION=1 PLIRON_BCHECK_MAX_BODY=80` image 1.4850x.
   Tests `pliron-clif-opt/tests/nfold0.rs`, `bcheck_narrow.rs`, stanza
   `tapsample`; `docs/history/2026-12-23-image-taploop.md`.
-- `PLIRON_SELKNOWN_VEC=1`, `PLIRON_VEC_NARROWLD=1`, `PLIRON_VEC_ILV=1`
-  (opt-in, 2026-12-23; interleaved vectorization phases 1 and 2).
+- `PLIRON_SELKNOWN_VEC`, `PLIRON_VEC_NARROWLD`, `PLIRON_VEC_ILV`,
+  `PLIRON_UNROLL_NULLFOLD`, `PLIRON_LDFWD_PUN` (default on since
+  2026-12-23, `=0` off each) and `PLIRON_LOOPVEC_CONV` (default `8` since
+  then, `=4` the old cap; interleaved vectorization phases 1 and 2).
   `SELKNOWN_VEC` (`edgeknown::vec_loop_conds`): `selknown` folds a select
   on a loop's exit condition in a lane loop (innermost, no call, no
   vector or >64-bit value), `jumpthread::remove_dead_webs` drops the dead
@@ -869,9 +871,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   none read; a group missing its last field keeps the last vector trip
   scalar. Not `ld3`/`ld4` yet. Together image exact 1.5218x -> 1.4225x;
   held-out blind-sig -0.27%, pulldown -0.27%, compression +0.30%
-  (`BrotliCreateHqZopfliBackwardReferences`, register placement after the
-  web sweep). `PLIRON_UNROLL_NULLFOLD=1` and `PLIRON_LDFWD_PUN=1` (opt-in,
-  same day) take image's luma loop: inside `unroll2` the constant selects
+  (accepted: one 38-element fill in
+  `BrotliCreateHqZopfliBackwardReferences` vectorizes and a callee-saved
+  register goes to another value, so `max_backward + gap` is reloaded per
+  `ComputeDistanceShortcut`; an unrelated `stack_addr` remat change gives
+  the same reload). `PLIRON_UNROLL_NULLFOLD` and `PLIRON_LDFWD_PUN` (same
+  day) take image's luma loop: inside `unroll2` the constant selects
   `unroll` leaves fold (`jumpthread::fold_const_selects`), then null tests
   (`fold_nulls_late`), and after its egraph an `i64` `p == K` with `K` in
   the top page of the address space folds where an access through `p`
@@ -883,7 +888,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   `ireduce`d lanes (`narrow_lanes`: one byte shuffle and a scalar store)
   and `a64_frinta` is a lane op (vendored: vector `frinta`). All five:
   image exact 1.4081x; held-out as with three (blind-sig moves 0.1-0.2%
-  between builds). `PLIRON_LOOPVEC_CONV=<n>` (opt-in, default 4): loopvec
+  between builds). `PLIRON_LOOPVEC_CONV=<n>`: loopvec
   converts up to `n` loops a function; image's `cast_pixels_by_layout`
   has one loop per layout arm and the first four took the budget. With
   the five knobs `=8` is image 1.4081x -> 1.3944x (the RGBA -> RGB copy
