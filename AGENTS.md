@@ -999,6 +999,12 @@ time, memory, code size, stack frames) in ~20 min and writes
   other means), held-out blind-sig -0.067%. Tests
   `pliron-clif-opt/tests/loopvec_last.rs` (a wrong lane fails it), stanzas
   `addlp`, `veclast`; `docs/history/2026-12-23-image-ldn.md`.
+- `PLIRON_A64_UABD` (opt-in, vendored aarch64 lowering, 2026-12-24) —
+  `max(a, b) - min(a, b)` on 8/16/32-bit vector lanes, and the select form
+  loopvec emits for `pa.max(pb) - pa.min(pb)`, are one `uabd`/`sabd` (png's
+  fpnge Paeth filter: 25 -> 15 instructions per 16 bytes, LLVM's count).
+  image exact 1.0679x -> 1.0648x; held-out within blind-sig's build noise.
+  Stanza `uabd`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

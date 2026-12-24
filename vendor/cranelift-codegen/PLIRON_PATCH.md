@@ -5655,3 +5655,16 @@ priority 2) is one `fcvtau` (`(x.round()) as u8` per lane in image's
 luma conversion; NaN gives 0 either way). `a64_fcvtau_on` reads
 `PLIRON_A64_FCVTAU != "0"` (lowering, not a step: not in
 `stepcache::VENDOR_KNOBS`). Stanza `ldn` checks the instruction.
+
+## aarch64 `uabd`/`sabd` (2026-12-24, `PLIRON_A64_UABD`)
+
+`inst.isle`/`emit.rs`/`mod.rs`: `VecALUOp::Uabd`/`Sabd` (three-same,
+opcode `01110`, `U` = 1 / 0). `lower.isle`: on 128-bit vectors of 8-, 16-
+or 32-bit lanes, `isub (umax a b) (umin a b)` (either operand order of the
+`umin`; `smax`/`smin` for `sabd`, priorities 94-95) and the select form
+`bitselect (a <u b | b >u a) (m - a) (m - b)` with `m = umax a b` (either
+operand order, priorities 96-99: what loopvec emits for
+`pa.max(pb) - pa.min(pb)` once the `min` became a select) are one
+absolute difference. png's fpnge Paeth filter: 25 -> 15 instructions per
+16 bytes, as LLVM's. `a64_uabd_on` reads `PLIRON_A64_UABD == "1"`
+(lowering, not a step: not in `stepcache::VENDOR_KNOBS`). Stanza `uabd`.

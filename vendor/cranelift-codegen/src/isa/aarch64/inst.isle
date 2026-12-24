@@ -2076,6 +2076,9 @@
     (Urhadd)
     ;; PLIRON: unsigned halving add (`PLIRON_A64_UHADD`)
     (Uhadd)
+    ;; PLIRON: absolute differences (`PLIRON_A64_UABD`)
+    (Uabd)
+    (Sabd)
     ;; Floating-point add
     (Fadd)
     ;; Floating-point subtract

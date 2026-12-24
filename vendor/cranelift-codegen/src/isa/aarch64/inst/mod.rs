@@ -3110,6 +3110,8 @@ impl Inst {
                     VecALUOp::Smax => ("smax", size),
                     VecALUOp::Urhadd => ("urhadd", size),
                     VecALUOp::Uhadd => ("uhadd", size),
+                    VecALUOp::Uabd => ("uabd", size),
+                    VecALUOp::Sabd => ("sabd", size),
                     VecALUOp::Fadd => ("fadd", size),
                     VecALUOp::Fsub => ("fsub", size),
                     VecALUOp::Fdiv => ("fdiv", size),

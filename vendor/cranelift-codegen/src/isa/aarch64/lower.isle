@@ -903,6 +903,49 @@
       (if-let true (a64_uhadd_on))
       (vec_rrr (VecALUOp.Uhadd) a b (vector_size ty)))
 
+;; PLIRON (`PLIRON_A64_UABD=1`, opt-in): `max(a, b) - min(a, b)` on
+;; 8/16/32-bit lanes is the absolute difference, one `uabd`/`sabd` (png's
+;; fpnge Paeth filter: `b.max(c) - c.min(b)`), either operand order of the
+;; `min`.
+(decl pure a64_uabd_on () bool)
+(extern constructor a64_uabd_on a64_uabd_on)
+(rule 95 (lower (isub (ty_vec128 ty @ (lane_fits_in_32 _)) (umax _ a b) (umin _ a b)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
+(rule 94 (lower (isub (ty_vec128 ty @ (lane_fits_in_32 _)) (umax _ a b) (umin _ b a)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
+(rule 95 (lower (isub (ty_vec128 ty @ (lane_fits_in_32 _)) (smax _ a b) (smin _ a b)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Sabd) a b (vector_size ty)))
+(rule 94 (lower (isub (ty_vec128 ty @ (lane_fits_in_32 _)) (smax _ a b) (smin _ b a)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Sabd) a b (vector_size ty)))
+
+;; The same difference after the min became a select: `a < b ? max - a :
+;; max - b` with `max = umax(a, b)` (fpnge's `pa.max(pb) - pa.min(pb)` as
+;; loopvec emits it).
+(rule 99 (lower (bitselect (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (icmp _ (IntCC.UnsignedLessThan) a b)
+                 (isub _ m @ (umax _ a b) a) (isub _ m b)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
+(rule 98 (lower (bitselect (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (icmp _ (IntCC.UnsignedLessThan) a b)
+                 (isub _ m @ (umax _ b a) a) (isub _ m b)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
+(rule 97 (lower (bitselect (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (icmp _ (IntCC.UnsignedGreaterThan) b a)
+                 (isub _ m @ (umax _ a b) a) (isub _ m b)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
+(rule 96 (lower (bitselect (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (icmp _ (IntCC.UnsignedGreaterThan) b a)
+                 (isub _ m @ (umax _ b a) a) (isub _ m b)))
+      (if-let true (a64_uabd_on))
+      (vec_rrr (VecALUOp.Uabd) a b (vector_size ty)))
+
 ;;;; Rules for `sqmul_round_sat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (sqmul_round_sat ty @ (multi_lane _ _) x y))

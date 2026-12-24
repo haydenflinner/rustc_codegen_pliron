@@ -560,6 +560,25 @@ t_pngchunk() {
   if echo "$body" | sed '/uhadd/q' | grep -q ccmp; then echo "pngchunk: avg's chunk loop keeps a runtime overlap test" >&2; return 1; fi
 }
 
+t_uabd() {
+  # PLIRON_A64_UABD (vendored aarch64 lowering): `max(a, b) - min(a, b)` on
+  # vector lanes and loopvec's select form of it are one `uabd`/`sabd` (png's
+  # fpnge Paeth filter). Output equals stock with the knob off and on, under
+  # the verifier; on aarch64 the paeth kernel uses `uabd`.
+  rustc --edition 2021 -O tests/uabd/main.rs -o $out/uabd-stock$exe || return 1
+  local e
+  for e in "PLIRON_A64_UABD=0" "PLIRON_A64_UABD=1"; do
+    env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/uabd/main.rs -o $out/uabd$exe || return 1
+    diff <($out/uabd-stock$exe) <($out/uabd$exe) || { echo "uabd: [$e] differs from stock" >&2; return 1; }
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_A64_UABD=1 rustc $BE --edition 2021 -O --emit=obj tests/uabd/main.rs -o $out/uabd.o || return 1
+  local dis
+  dis=$(objdump -d --no-show-raw-insn $out/uabd.o | awk '/^[0-9a-f]+ </{fn=$2} {print fn, $0}')
+  [ -n "$(grep -E "5paeth>:.*uabd" <<<"$dis" || true)" ] || { echo "uabd: no uabd in paeth" >&2; return 1; }
+  [ -n "$(grep -E "7absd_i8>:.*sabd" <<<"$dis" || true)" ] || { echo "uabd: no sabd in absd_i8" >&2; return 1; }
+}
+
 t_veclast() {
   # PLIRON_VEC_LAST: loopvec takes loops with a value read past the loop
   # (a header param every latch sets to one lane value, read by nothing in
@@ -3370,6 +3389,7 @@ want pngchunk && t_pngchunk
 want ldn && t_ldn
 want addlp && t_addlp
 want veclast && t_veclast
+want uabd && t_uabd
 want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr
