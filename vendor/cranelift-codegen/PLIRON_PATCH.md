@@ -5606,7 +5606,7 @@ raises SIGILL on it: image's vectorized luma loop could not be measured
 under callgrind. A single non-zero byte now takes the LSL form; values
 only MSL can encode (`0x0000MMFF`, `0x00MMFFFF` with `MM != 0`) still use it.
 
-## `PLIRON_ELABKEEP_FC`: float constants keep their hoist (2026-12-23, opt-in)
+## `PLIRON_ELABKEEP_FC`: float constants keep their hoist (2026-12-23, default on since then, `=0` off)
 
 `egraph/elaborate.rs`: `fconst_cost` prices an `f32const`/`f64const` on
 aarch64 (1 for zero and `fmov` immediates, else the `movz`/`movk` chunks

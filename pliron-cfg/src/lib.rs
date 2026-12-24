@@ -31,7 +31,7 @@ pub struct PassConfig {
 /// `PLIRON_EDITPAIR`, `PLIRON_MCP`, `PLIRON_MCPBB`, `PLIRON_CCMP` and
 /// `PLIRON_JT_NARROW`, `PLIRON_SIBCALL`, `PLIRON_A64_HALFCLOB`,
 /// `PLIRON_BUMPHOIST_INLOOP`, `PLIRON_X64_ANYMEM`, `PLIRON_X64_FMADDSUB`,
-/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, and the vendored
+/// `PLIRON_EGSAFE_I128`, `PLIRON_MULHI_ONEUSE`, `PLIRON_CINC`, `PLIRON_NEGNOT`, `PLIRON_EXITPOST`, `PLIRON_TSTMASK` and `PLIRON_VNOT` (aarch64 builds), `PLIRON_LDZEXT`, `PLIRON_ELABKEEP_FC`, and the vendored
 /// waffle `PLIRON_WASM_MAXSSA_CUTALIAS`, `PLIRON_WCOAL_VAL`, `PLIRON_WBACKBRIF`, `PLIRON_WTHREAD`,
 /// `PLIRON_WTREE_EFFECT`, `PLIRON_WDCE`, `PLIRON_WIVREBASE`
 /// (and `PLIRON_WBRIF`, whose unset value is the `lean` mode), and
@@ -138,6 +138,14 @@ pub const DEFAULT_ON: &[&str] = &[
     // image's `vertical_sample` channel sums are one `f32x4` accumulator
     // (image exact 1.3741x -> 1.2177x; held-out unchanged). `=0` off.
     "PLIRON_SLP_BYTES",
+    // 2026-12-23, late (same note): image's per-pixel `as u8` tail and its
+    // `get_pixel`/`put_pixel` slice checks. `satclamp` drops the clamp an
+    // `f < 256.0` edge already decides; `rangechk` folds `&v[s..s + K]`'s two
+    // checks into `(s | K-1) >= len` for `s` a multiple of `K`. With the
+    // vendored `PLIRON_ELABKEEP_FC`: image exact 1.2177x -> 1.1077x;
+    // held-out within noise. `=0` off each.
+    "PLIRON_SATCLAMP",
+    "PLIRON_RANGECHK",
     // 2026-12-23 (`docs/history/2026-12-23-paeth-ehcatch.md`): `slprec`
     // packs png's serial Paeth unfilter across channels, as LLVM's SLP does
     // (image exact 1.6232x -> 1.5218x; nothing else fires). Read only on

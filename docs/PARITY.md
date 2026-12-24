@@ -778,8 +778,31 @@ found and what moved the numbers.
 
 ### Popular crates runtime (not in the card)
 
-`bench/popular/run.py` (2026-12-22, `de1b2aa0`, macOS, per iteration,
-pliron/LLVM; workloads and pins in `bench/popular/README.md`):
+**Current baseline: 2026-12-23, `81ff714a`** (`bench/popular/run.py`,
+macOS, 5 rounds, per iteration, pliron/LLVM; exact is callgrind,
+aarch64-linux-musl; workloads and pins in `bench/popular/README.md`). It
+is the table at "2026-12-23, flip" below. Only image moved since (exact
+column, later flips each named in the notes below the table):
+
+| crate | instr | cycles | exact (callgrind) |
+|---|---:|---:|---:|
+| ripgrep | 1.033x | 1.016x | 1.093x |
+| rayon (1 worker) | 1.104x | 1.050x | 1.103x |
+| blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
+| ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
+| image (png) | 1.460x | 1.451x | 1.394x at `81ff714a`, **1.108x** now |
+| arrow (polars slot) | 1.348x | 0.976x | 1.311x |
+| csv | 1.092x | 0.984x | 1.097x |
+| sha2 | 1.512x | 1.022x | 1.250x |
+| httparse | 1.172x | 0.955x | 1.187x |
+| tokio | 1.228x | 1.316x | 1.224x |
+
+Geomean instructions **1.199x**, cycles **1.082x** at `81ff714a` (image's
+instr/cycles columns are not re-measured since; its exact went 1.394x ->
+1.108x).
+
+The first baseline, `bench/popular/run.py` (2026-12-22, `de1b2aa0`,
+macOS, per iteration, pliron/LLVM):
 
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
@@ -987,7 +1010,7 @@ callgrind, aarch64-linux-musl):
 | rayon (1 worker) | 1.104x | 1.050x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
 | ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
-| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`, 1.218x after `SLP_BYTES`) |
+| image (png) | 1.460x | 1.451x | 1.394x (1.374x after `VEC_NNTHREAD`, 1.218x after `SLP_BYTES`, 1.108x after `SATCLAMP`/`ELABKEEP_FC`/`RANGECHK`) |
 | arrow (polars slot) | 1.348x | 0.976x | 1.311x |
 | csv | 1.092x | 0.984x | 1.097x |
 | sha2 | 1.512x | 1.022x | 1.250x |
@@ -1013,6 +1036,19 @@ on): `PLIRON_SLP_BYTES`. The resize residual was mostly `vertical_sample`
 not `horizontal_sample` (+27M). slp now packs `fcvt_from_uint` of the
 four bytes of one `i32` word: image exact **1.3741x -> 1.2177x**
 (`resize` 105.3M -> 67.4M); held-out unchanged.
+
+2026-12-23, late (same note; default on): `PLIRON_SATCLAMP` (the
+`as u8` clamp that an `f < 256.0` edge already decides goes),
+`PLIRON_ELABKEEP_FC` (vendored: a float constant costing two
+instructions keeps its loop hoist) and `PLIRON_RANGECHK`
+(`&v[s..s + K]`'s two checks are one `(s | K-1) >= len` for `s` a
+multiple of `K`): image exact **1.2177x -> 1.1077x**
+(`horizontal_sample` 105.0M -> 85.4M, `resize` 67.4M -> 62.7M); held-out
+within noise. Left in image: the tap loops' cursor and row-index upkeep
+(a strength reduction of a truncated induction variable), LLVM's 8-wide
+`ld4` horizontal loop, `cast_pixels` `ld3` (at most about 4M),
+fdeflate's `read_compressed` (+20M, parity net with LLVM's inlined
+`Decompressor::read`).
 
 ### Held-out runtime (not in the card)
 

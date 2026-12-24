@@ -97,3 +97,13 @@ that. Vertical repro 1.075G -> 1.006G (LLVM 0.946G); image exact 1.1549x
 -> **1.1077x** (`horizontal_sample` 91.1M -> 85.4M, `resize` 67.4M ->
 62.7M, `filter_symmetric_row` 9.1M -> 8.2M). Held-out: blind-sig +0.097%
 (allocator and ChaCha paths, `sub2`), the rest within 1.1k.
+
+## Flip
+
+`PLIRON_SATCLAMP`, `PLIRON_ELABKEEP_FC` (vendored default) and
+`PLIRON_RANGECHK` are default on after a clean `harness/gate.py`. Together
+on top of `SLP_BYTES`: image exact 1.2177x -> 1.1077x; held-out exact
+within noise against the previous tag at each step (blind-sig -0.18%,
+then +0.10%, both in its allocator/ChaCha paths). PARITY's popular section
+now opens with the `81ff714a` table as the current baseline, image's exact
+column updated.

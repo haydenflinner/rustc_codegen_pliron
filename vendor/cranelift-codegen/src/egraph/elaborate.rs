@@ -206,7 +206,7 @@ pub(crate) fn elab_keep_c2_on() -> bool {
 /// rebuilt 255.0 four times a pixel, where LLVM keeps it in a register.
 pub(crate) fn elab_keep_fc_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_FC").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("PLIRON_ELABKEEP_FC").as_deref() != Ok("0"))
 }
 
 /// Materialization cost of a float constant on aarch64 (0 for anything

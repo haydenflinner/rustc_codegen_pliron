@@ -923,7 +923,7 @@ time, memory, code size, stack frames) in ~20 min and writes
   takes RGBA8 channel sums. image exact 1.3741x -> 1.2177x (`resize`
   105.3M -> 67.4M); held-out unchanged. Stanza `slpbytes`;
   `docs/history/2026-12-23-image-resample.md`.
-- `PLIRON_SATCLAMP=1` (opt-in, 2026-12-23; image's per-pixel `as u8`) —
+- `PLIRON_SATCLAMP` (default on since 2026-12-23, `=0` off; image's per-pixel `as u8`) —
   step `satclamp` after `demanded`: `umax v, 0` (unsigned) is `v`, and the
   `umin(fcvt_to_uint_sat f, K)` of a narrow `as` cast goes where a
   dominating edge bounds `f < C` with `C <= K + 1` (num-traits' `NumCast`
@@ -931,14 +931,14 @@ time, memory, code size, stack frames) in ~20 min and writes
   aarch64 `fcvtzu; cmp; csel; cmp; csel` -> `fcvtzu`. image exact 1.2177x
   -> 1.1681x (`horizontal_sample` -10.6M); held-out blind-sig -0.18%, the
   rest within 1k. Tests `pliron-clif-opt/tests/satclamp.rs`.
-- `PLIRON_ELABKEEP_FC=1` (opt-in, vendored elaborator, 2026-12-23) —
+- `PLIRON_ELABKEEP_FC` (vendored elaborator, default on since 2026-12-23, `=0` off) —
   `ELABKEEP_C2` for float constants: an `f32const`/`f64const` that is not
   zero or an aarch64 `fmov` immediate (255.0: `mov w, #imm; fmov s, w`)
   keeps the pipeline's hoist instead of being rematerialized at each use
   (image's per-pixel clamp and `< 256.0` test, four times a pixel). image
   exact 1.1681x -> 1.1549x; held-out compression -0.03%, the rest within
   3k.
-- `PLIRON_RANGECHK=1` (opt-in, 2026-12-23) — step `rangechk` after
+- `PLIRON_RANGECHK` (default on since 2026-12-23, `=0` off) — step `rangechk` after
   `satclamp`: `&v[s..s + K]`'s `s > s + K` and `s + K > len` checks, both
   to the panic (or to identical cold blocks: edge sinking copies the
   panic's stores), are one `(s | (K - 1)) >= len` when `K` is a power of
