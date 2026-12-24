@@ -5998,6 +5998,7 @@ fn frozen_of(
     entry: Ptr<BasicBlock>,
     base: Value,
     bl: Option<usize>,
+    caller_la: Option<&[Option<(Value, usize)>]>,
 ) -> Option<(u64, Ptr<BasicBlock>)> {
     let mut best: Option<(u64, Ptr<BasicBlock>)> = None;
     let mut pick = |st: &State, bytes: u64, r: Ptr<BasicBlock>| {
@@ -6023,6 +6024,14 @@ fn frozen_of(
         return best;
     }
     let fe = fentry?;
+    // `caller_la[k]`: `leaf_arg(fe, caller_frz[k].0)`, computed once per
+    // `frozen_args` call (`PLIRON_INLINE_FROZENLA`).
+    if let Some(la) = caller_la {
+        return caller_frz.iter().zip(la).find_map(|(&(_, bytes), &r)| {
+            let (a, s) = r?;
+            (a == base && bl.unwrap_or(0) == s).then_some((bytes, fe))
+        });
+    }
     caller_frz.iter().find_map(|&(leaf, bytes)| {
         let (a, s) = leaf_arg(ctx, fe, leaf)?;
         (a == base && bl.unwrap_or(0) == s).then_some((bytes, fe))
@@ -6171,6 +6180,12 @@ fn frozen_args(
     // `inline_call` branches to `entry` with `args` positionally, so the
     // entry arg at index k is bound to `call_args[k]`.
     let eargs: Vec<Value> = entry.deref(ctx).arguments(ctx).collect();
+    // `PLIRON_INLINE_FROZENLA`: the containing function's frozen leaves as
+    // entry args, for `frozen_of`; nothing below changes the IR.
+    let frozenla = crate::env_is("PLIRON_INLINE_FROZENLA", "1");
+    let caller_la_v: Option<Vec<Option<(Value, usize)>>> = (frozenla && !caller_frz.is_empty())
+        .then(|| caller_frz.iter().map(|&(leaf, _)| fentry.and_then(|fe| leaf_arg(ctx, fe, leaf))).collect());
+    let caller_la = if frozenla { Some(caller_la_v.as_deref().unwrap_or(&[])) } else { None };
     // `PLIRON_SCOPED_NOALIAS=1` turns the records below into alias facts
     // loadfwd acts on (`pliron-clif-opt` `loadfwd::ScopedNa`: inside this
     // clone a `noalias` param's pointee is not touched through pointers
@@ -6208,7 +6223,7 @@ fn frozen_args(
         // The clone-entry region is always valid: `a`'s own `readonly`
         // contract holds for this call regardless.
         let inh = rb.and_then(|(b, l, off)| {
-            frozen_of(ctx, st, &caller_frz, fentry, entry, b, l)
+            frozen_of(ctx, st, &caller_frz, fentry, entry, b, l, caller_la)
                 .filter(|&(rb_, _)| off.is_some_and(|o| o >= 0 && o + bytes as i64 <= rb_ as i64))
                 .map(|(_, r)| r)
         });
@@ -6289,7 +6304,7 @@ fn frozen_args(
                     continue;
                 };
                 let Some((bytes, region)) =
-                    frozen_of(ctx, st, &caller_frz, fentry, entry, base, bl)
+                    frozen_of(ctx, st, &caller_frz, fentry, entry, base, bl, caller_la)
                 else {
                     if dbg
                         && pliron_cfg::tracing_on()
@@ -6636,48 +6651,109 @@ fn move_blocks_into(
         && st.noalias.is_empty()
         && st.region_nn_op.is_empty()
         && st.nnargs.is_empty());
-    let drop_val = |st: &mut State, v: Value| {
+    // `PLIRON_INLINE_MOVEKIND`: `lt_root`, `escape_copies`, `homes`,
+    // `sroa_defer` and `sroa_why` key allocas (SROA's slices and copies,
+    // memcpyopt's homes); `frozen`, `noalias` and `nnargs` key block
+    // parameters (entry params, an inlined call's continuation param). A
+    // value never changes kind, so the other removes find nothing.
+    let kind = crate::env_is("PLIRON_INLINE_MOVEKIND", "1");
+    // `alloca`: `Some(true)` an alloca result, `Some(false)` another op's
+    // result, `None` a block parameter.
+    let drop_val = |st: &mut State, v: Value, alloca: Option<bool>| {
         if vals {
-            st.lt_root.remove(v);
-            st.escape_copies.remove(v);
-            st.homes.remove(v);
-            st.sroa_defer.remove(v);
-            st.sroa_why.remove(v);
-            st.frozen.remove(v);
-            st.noalias.remove(v);
+            let (a, p) = if kind { (alloca == Some(true), alloca.is_none()) } else { (true, true) };
+            if a {
+                st.lt_root.remove(v);
+                st.escape_copies.remove(v);
+                st.homes.remove(v);
+                st.sroa_defer.remove(v);
+                st.sroa_why.remove(v);
+            } else {
+                debug_assert!(
+                    !st.lt_root.contains(v)
+                        && !st.escape_copies.contains(v)
+                        && !st.homes.contains(v)
+                        && !st.sroa_defer.contains(v)
+                        && !st.sroa_why.contains(v),
+                    "move_blocks_into: alloca table keys a non-alloca value"
+                );
+            }
+            if p {
+                st.frozen.remove(v);
+                st.noalias.remove(v);
+                st.nnargs.remove(v);
+            } else {
+                debug_assert!(
+                    !st.frozen.contains(v) && !st.noalias.contains(v) && !st.nnargs.contains(v),
+                    "move_blocks_into: parameter table keys an op result"
+                );
+            }
             st.region_nn_op.remove(v);
-            st.nnargs.remove(v);
         }
     };
+    let call_tid = <CallOp as Op>::get_concrete_op_info().1;
+    let icall_tid = <CallIntrinsicOp as Op>::get_concrete_op_info().1;
+    let icmp_tid = <pliron_llvm::ops::ICmpOp as Op>::get_concrete_op_info().1;
+    let func_tid = <FuncOp as Op>::get_concrete_op_info().1;
+    let alloca_tid = <AllocaOp as Op>::get_concrete_op_info().1;
     for &b in src {
         b.unlink(ctx);
         b.insert_at_back(region, ctx);
         map.map_block(b, b);
         for a in b.deref(ctx).arguments(ctx) {
             map.map_value(a, a);
-            drop_val(st, a);
+            drop_val(st, a, None);
         }
         for op in b.deref(ctx).iter(ctx) {
             pairs.push((op, op));
+            // `PLIRON_INLINE_MOVEKIND`: these tables key only ops of one
+            // kind (calls; the builder's `icmp`s for `ne_null`/`eq_null`;
+            // `FuncOp`s for `dead_unopt_ops`), and an op never changes
+            // kind, so on any other op each remove finds nothing.
+            let tid = Operation::op_type_id(op, ctx);
+            let alloca = Some(tid == alloca_tid);
             for r in op.deref(ctx).results(ctx) {
                 map.map_value(r, r);
-                drop_val(st, r);
+                drop_val(st, r, alloca);
             }
-            // Copied only from a call (`calls`) / an intrinsic.
-            if !st.calls.contains(op) {
-                st.invokes.remove(op);
-                st.icp_calls.remove(&op);
-                st.inline_hist.remove(op);
+            let call = !kind || tid == call_tid || tid == icall_tid;
+            if !call {
+                debug_assert!(
+                    !st.invokes.contains(op)
+                        && !st.icp_calls.contains_key(&op)
+                        && !st.inline_hist.contains(op)
+                        && !st.memop_hints.contains(op)
+                        && !st.fmtfast_sites.contains(op)
+                        && !st.icall_sites.contains(op),
+                    "move_blocks_into: call table keys a non-call op"
+                );
             }
-            if !st.intrinsics.contains(op) {
-                st.memop_hints.remove(op);
+            if call {
+                // Copied only from a call (`calls`) / an intrinsic.
+                if !st.calls.contains(op) {
+                    st.invokes.remove(op);
+                    st.icp_calls.remove(&op);
+                    st.inline_hist.remove(op);
+                }
+                if !st.intrinsics.contains(op) {
+                    st.memop_hints.remove(op);
+                }
+                st.fmtfast_sites.remove(op);
+                st.icall_sites.remove(op);
             }
-            st.fmtfast_sites.remove(op);
-            st.ne_null.remove(op);
-            st.eq_null.remove(op);
+            if !kind || tid == icmp_tid {
+                st.ne_null.remove(op);
+                st.eq_null.remove(op);
+            } else {
+                debug_assert!(
+                    !st.ne_null.contains(op) && !st.eq_null.contains(op),
+                    "move_blocks_into: null-compare table keys a non-icmp op"
+                );
+            }
             st.invariant.remove(op);
-            st.icall_sites.remove(op);
-            st.dead_unopt_ops.remove(&op);
+            if !kind || tid == func_tid {
+                st.dead_unopt_ops.remove(&op);
+            }
         }
     }
 }
