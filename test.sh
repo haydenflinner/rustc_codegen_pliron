@@ -567,12 +567,12 @@ t_uabd() {
   # the verifier; on aarch64 the paeth kernel uses `uabd`.
   rustc --edition 2021 -O tests/uabd/main.rs -o $out/uabd-stock$exe || return 1
   local e
-  for e in "PLIRON_A64_UABD=0" "PLIRON_A64_UABD=1"; do
+  for e in "PLIRON_A64_UABD=0" "X=0"; do
     env $e PLIRON_VERIFY=full rustc $BE --edition 2021 -O tests/uabd/main.rs -o $out/uabd$exe || return 1
     diff <($out/uabd-stock$exe) <($out/uabd$exe) || { echo "uabd: [$e] differs from stock" >&2; return 1; }
   done
   case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
-  PLIRON_A64_UABD=1 rustc $BE --edition 2021 -O --emit=obj tests/uabd/main.rs -o $out/uabd.o || return 1
+  rustc $BE --edition 2021 -O --emit=obj tests/uabd/main.rs -o $out/uabd.o || return 1
   local dis
   dis=$(objdump -d --no-show-raw-insn $out/uabd.o | awk '/^[0-9a-f]+ </{fn=$2} {print fn, $0}')
   [ -n "$(grep -E "5paeth>:.*uabd" <<<"$dis" || true)" ] || { echo "uabd: no uabd in paeth" >&2; return 1; }
