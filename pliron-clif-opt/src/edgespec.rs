@@ -450,15 +450,16 @@ enum Edge {
     Br(A, Box<Edge>, Box<Edge>),
 }
 
-/// The forward cone reachable from `d` (≤64 blocks) plus a local
-/// dominator bitset over it: bit `j` in `cdom[k]` means `order[j]` lies
-/// on every `d → order[k]` path inside the cone. CFG-only — reusable
+/// The forward cone reachable from `d` (≤64 blocks) and its upward-exposed
+/// uses, filtered by a local dominator bitset over it (bit `j` in
+/// `cdom[k]`: `order[j]` lies on every `d → order[k]` path inside the
+/// cone). CFG-only — reusable
 /// across every landing attempt on `d` for the whole `plans` phase.
 struct Cone {
     order: Vec<Block>,
-    midx: FxHashMap<Block, u32>,
-    cdom: Vec<u64>,
-    /// Upward-exposed uses: (index of the using block in `order`, def).
+    /// Upward-exposed uses: (index of the using block in `order`, def),
+    /// without those whose def block cone-dominates them (bit `j` of the
+    /// local dominator set, computed once here) and one per def.
     /// Alias/def resolution is plan-invariant, so each use is decoded once
     /// per cone rather than once per landing attempt.
     uses: Vec<ConeUse>,
@@ -470,6 +471,7 @@ struct ConeUse {
     def: ConeDef,
 }
 
+#[derive(Clone, Copy)]
 enum ConeDef {
     Param(Block),
     /// Result def: (def inst, def block).
@@ -489,7 +491,16 @@ struct W<'a> {
     pure_blocks: &'a SecondaryMap<Block, bool>,
     /// `cone` results are CFG-invariant during planning; landing checks
     /// hit the same `d` from many preds.
-    cones: &'a std::cell::RefCell<FxHashMap<Block, Cone>>,
+    cones: &'a std::cell::RefCell<Cones>,
+}
+
+/// `W::cone` results, and the decoded upward-exposed uses of each block
+/// they were built from: one block sits in the cones of many `d`s, and
+/// what it reads does not depend on which.
+#[derive(Default)]
+struct Cones {
+    cones: FxHashMap<Block, Cone>,
+    blk: FxHashMap<Block, Vec<ConeDef>>,
 }
 
 impl<'a> W<'a> {
@@ -580,14 +591,49 @@ impl<'a> W<'a> {
     fn cone(&self, d: Block) -> std::cell::Ref<'_, Cone> {
         {
             let mut m = self.cones.borrow_mut();
-            if !m.contains_key(&d) {
-                m.insert(d, self.compute_cone(d));
+            if !m.cones.contains_key(&d) {
+                let c = self.compute_cone(d, &mut m.blk);
+                m.cones.insert(d, c);
             }
         }
-        std::cell::Ref::map(self.cones.borrow(), |m| &m[&d])
+        std::cell::Ref::map(self.cones.borrow(), |m| &m.cones[&d])
     }
 
-    fn compute_cone(&self, d: Block) -> Cone {
+    /// `u`'s upward-exposed uses as defs, in inst order, the first of each
+    /// def only, and nothing after a `Bad` one (`cone_ok` stops there).
+    fn block_uses(&self, u: Block) -> Vec<ConeDef> {
+        let mut out = Vec::new();
+        let mut seen: FxHashSet<(bool, u32)> = FxHashSet::default();
+        for inst in self.func.layout.block_insts(u) {
+            for v in self.func.dfg.inst_values(inst) {
+                let v = self.func.dfg.resolve_aliases(v);
+                let def = match self.func.dfg.value_def(v) {
+                    ValueDef::Param(b, _) if b == u => continue,
+                    ValueDef::Param(b, _) => ConeDef::Param(b),
+                    ValueDef::Result(di, _) => match self.func.layout.inst_block(di) {
+                        Some(b) if b == u => continue,
+                        None => ConeDef::Bad,
+                        Some(b) => ConeDef::Res(di, b),
+                    },
+                    _ => ConeDef::Bad,
+                };
+                let key = match def {
+                    ConeDef::Param(b) => (false, b.as_u32()),
+                    ConeDef::Res(di, _) => (true, di.as_u32()),
+                    ConeDef::Bad => {
+                        out.push(def);
+                        return out;
+                    }
+                };
+                if seen.insert(key) {
+                    out.push(def);
+                }
+            }
+        }
+        out
+    }
+
+    fn compute_cone(&self, d: Block, blk: &mut FxHashMap<Block, Vec<ConeDef>>) -> Cone {
         const MAX_CONE: usize = 64;
         let mut order = vec![d];
         let mut seen: FxHashSet<Block> = [d].into_iter().collect();
@@ -618,8 +664,6 @@ impl<'a> W<'a> {
             // cone and let `cone_ok` reject it up front.
             return Cone {
                 order: Vec::new(),
-                midx: FxHashMap::default(),
-                cdom: Vec::new(),
                 uses: Vec::new(),
             };
         }
@@ -654,33 +698,38 @@ impl<'a> W<'a> {
                 break;
             }
         }
-        // Decode each upward-exposed use once: alias/def resolution is
-        // stable for the whole plans phase.
-        let mut uses = Vec::new();
-        for (k, &u) in order.iter().enumerate() {
-            for inst in self.func.layout.block_insts(u) {
-                for v in self.func.dfg.inst_values(inst) {
-                    let v = self.func.dfg.resolve_aliases(v);
-                    let def = match self.func.dfg.value_def(v) {
-                        ValueDef::Param(b, _) if b == u => continue,
-                        ValueDef::Param(b, _) => ConeDef::Param(b),
-                        ValueDef::Result(di, _) => match self.func.layout.inst_block(di) {
-                            Some(b) if b == u => continue,
-                            None => ConeDef::Bad,
-                            Some(b) => ConeDef::Res(di, b),
-                        },
-                        _ => ConeDef::Bad,
-                    };
-                    uses.push(ConeUse { k: k as u32, def });
+        // What `cone_ok` asks of a use splits into a part fixed for the
+        // cone (is the def block a cone dominator of the use? then the use
+        // passes) and a part that depends only on the def (skipped, and
+        // dominance over the pred's tail). Drop the uses that always pass
+        // and keep the first use of each other def: `cone_ok` gives the
+        // same answer, and fails at the same first use. A `Bad` use ends
+        // the scan, so nothing after the first is kept. Alias/def
+        // resolution is stable for the whole plans phase, so each block's
+        // uses are decoded once (`block_uses`).
+        let mut seen_def: FxHashSet<(bool, u32)> = FxHashSet::default();
+        let mut kept = Vec::new();
+        'cone: for (k, &u) in order.iter().enumerate() {
+            let bu = blk.entry(u).or_insert_with(|| self.block_uses(u));
+            for &def in bu.iter() {
+                let (db, key) = match def {
+                    ConeDef::Param(b) => (b, (false, b.as_u32())),
+                    ConeDef::Res(di, b) => (b, (true, di.as_u32())),
+                    ConeDef::Bad => {
+                        kept.push(ConeUse { k: k as u32, def });
+                        break 'cone;
+                    }
+                };
+                if midx.get(&db).is_some_and(|&j| cdom[k] & (1 << j) != 0) {
+                    continue;
+                }
+                if seen_def.insert(key) {
+                    kept.push(ConeUse { k: k as u32, def });
                 }
             }
         }
-        Cone {
-            order,
-            midx,
-            cdom,
-            uses,
-        }
+        let uses = kept;
+        Cone { order, uses }
     }
 
     fn cone_ok(&self, d: Block, skipped: &Skip) -> bool {
@@ -715,13 +764,11 @@ impl<'a> W<'a> {
             // path to `u`; a param/block dominating `p` stays above
             // the new edge — unless it is skipped: the walked edge
             // would have re-bound it, so the use would see stale.
-            if cone
-                .midx
-                .get(&db)
-                .is_some_and(|&j| cone.cdom[cu.k as usize] & (1 << j) != 0)
-                || (!skipped.contains(&db)
-                    && self.func.layout.is_block_inserted(db)
-                    && self.dom.block_dominates(db, self.p))
+            // (`compute_cone` dropped the uses whose def block
+            // cone-dominates them.)
+            if !skipped.contains(&db)
+                && self.func.layout.is_block_inserted(db)
+                && self.dom.block_dominates(db, self.p)
             {
                 continue;
             }
@@ -979,7 +1026,7 @@ fn plan(
     cfg: &ControlFlowGraph,
     dom: &DominatorTree,
     pure_blocks: &SecondaryMap<Block, bool>,
-    cones: &std::cell::RefCell<FxHashMap<Block, Cone>>,
+    cones: &std::cell::RefCell<Cones>,
     p: Block,
     pterm: Inst,
 ) -> Option<NewTerm> {
@@ -1215,7 +1262,7 @@ pub fn run(func: &mut Function, cd: &mut crate::jumpthread::Cd) -> usize {
     let tp = prof.then(std::time::Instant::now);
     // Cones are CFG-invariant for the whole plans phase (no mutation until
     // apply); many preds land on the same dispatch blocks, so memoize.
-    let cones = std::cell::RefCell::new(FxHashMap::default());
+    let cones = std::cell::RefCell::new(Cones::default());
     let mut plans = Vec::new();
     for p in func.layout.blocks() {
         if !dom.is_reachable(p) {
