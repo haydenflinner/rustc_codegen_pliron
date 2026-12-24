@@ -9654,39 +9654,23 @@ pub(crate) fn entry_b(
                 let pe = end_b(func, cfg, ememo, memo, visiting, preds[0].block, depth - 1);
                 m = pe;
             }
-            // Each pred's end map, matching edges and edge fact, built on
-            // the first int param and shared by the rest: a repeated
-            // `end_b` returns what the first call did (a memo hit, or the
-            // same empty map for a block still on the `visiting` stack).
-            let mut per_pred: Option<Vec<(Rc<BoundsMap>, Vec<(usize, &BlockCall)>, BoundsMap)>> =
-                None;
             for (pix, p) in func.dfg.block_params(b).iter().enumerate() {
                 let pty = func.dfg.value_type(*p);
                 if !pty.is_int() || pty.is_vector() || pty.bits() > 64 {
                     continue;
                 }
-                let pp = per_pred.get_or_insert_with(|| {
-                    preds
-                        .iter()
-                        .map(|pred| {
-                            let (pb, pi) = (pred.block, pred.inst);
-                            let pe = end_b(func, cfg, ememo, memo, visiting, pb, depth - 1);
-                            let dests = func.dfg.insts[pi].branch_destination(
-                                &func.dfg.jump_tables,
-                                &func.dfg.exception_tables,
-                            );
-                            let matches: Vec<(usize, &BlockCall)> = dests
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, bc)| bc.block(&func.dfg.value_lists) == b)
-                                .collect();
-                            let fact = edge_fact(func, pi, &matches);
-                            (pe, matches, fact)
-                        })
-                        .collect()
-                });
                 let mut bv = Some(0u64);
-                for (pe, matches, fact) in pp.iter() {
+                for pred in &preds {
+                    let (pb, pi) = (pred.block, pred.inst);
+                    let pe = end_b(func, cfg, ememo, memo, visiting, pb, depth - 1);
+                    let dests = func.dfg.insts[pi]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+                    let matches: Vec<(usize, &BlockCall)> = dests
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, bc)| bc.block(&func.dfg.value_lists) == b)
+                        .collect();
+                    let fact = edge_fact(func, pi, &matches);
                     let eb = matches
                         .iter()
                         .filter_map(|(_, bc)| {
@@ -9697,7 +9681,7 @@ pub(crate) fn entry_b(
                                     _ => None,
                                 })
                         })
-                        .map(|v| ebnd(pe, fact, v))
+                        .map(|v| ebnd(&pe, &fact, v))
                         .max();
                     bv = match (bv, eb) {
                         (Some(a), Some(e)) => Some(a.max(e)),
