@@ -4201,6 +4201,9 @@ fn plan_pair(
     // x64 lowers only 128-bit vectors: i32/f32 pairs (i32x2/f32x2) are
     // legal CLIF but reach ISLE as `unimplemented`.
     let vt = ty.by(2).filter(|v| !x64 || v.bits() == 128)?;
+    if doomed_pair(func, op, ia, ib) {
+        bail!("cost-bound (no packable column)");
+    }
     let mut x = X {
         func,
         ps: &ps,
@@ -4237,6 +4240,38 @@ fn plan_pair(
     }
     let root = Pack::Op { op, args, row: 0 };
     finish_plan(&mut x, root, vt, uses, (ia, ib))
+}
+
+/// A seed pair `finish_plan`'s cost bound must reject, decided without
+/// building the plan. `X::col` adds a row only for a column whose two
+/// values are results of insts of one vecable opcode, and returns a
+/// cost-0 pack only for two `extractlane`s (`Vec`) or a repeat of an
+/// earlier column (`Dup`, never the first). If no column can become a
+/// row, `kept` is the seed row alone and the bound needs
+/// `2 - emit_cost >= 1`, with `emit_cost` 1 for the op plus each column's
+/// cost; a first column that is not two `extractlane`s costs at least 1.
+/// `sqrt`/`fdiv` score 5 more and are left to the plan.
+fn doomed_pair(func: &Function, op: Opcode, ia: Inst, ib: Inst) -> bool {
+    if matches!(op, Opcode::Sqrt | Opcode::Fdiv) {
+        return false;
+    }
+    let def_op = |v: Value| {
+        func.dfg
+            .value_def(func.dfg.resolve_aliases(v))
+            .inst()
+            .map(|i| func.dfg.insts[i].opcode())
+    };
+    let (aa, ab) = (func.dfg.inst_args(ia), func.dfg.inst_args(ib));
+    for (j, (&ca, &cb)) in aa.iter().zip(ab).enumerate() {
+        let (oa, ob) = (def_op(ca), def_op(cb));
+        if let (Some(oa), Some(ob)) = (oa, ob)
+            && oa == ob
+            && (vecable(oa) || (j == 0 && oa == Opcode::Extractlane))
+        {
+            return false;
+        }
+    }
+    !aa.is_empty()
 }
 
 /// Shared legality/profitability tail for pack plans: prune unprofitable
