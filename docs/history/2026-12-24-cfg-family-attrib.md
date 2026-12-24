@@ -91,7 +91,9 @@ is one run each (noise about +-3.5G):
 | `33eab4d8` diff_b | the param-pair chase walks predecessor edges in place (no `edges_to` Vec per node, one branch decode per edge) | 2044.37G |
 | `8c439af4` webmerge_ctx | no `apply_param_drops` when nothing is dropped; reverted in `50528b6b`: dead code (`webmerge_ctx` returns earlier when nothing is dropped) | 2044.96G |
 | `9a873200` jumpthread | jumpthread's lazy users index scans a use block once for all def blocks | 2045.44G |
-| `e290c519` edgespec | `compute_cone`'s three per-cone hash tables become stamped `SecondaryMap`s | 2039.29G |
+| `e290c519` edgespec | `compute_cone`'s three per-cone hash tables become stamped `SecondaryMap`s | 2039.29G, 2036.60G |
+| `66b3c20a` webmerge_ctx | phase C computes signatures only for members of classes with two or more slots (refinement only splits), `key_rep`'s slot test through the slot map | 2034.96G, 2035.38G |
+| fold_const_branches | its second eval pass only when some arg is defined after its use in layout | 2031.66G, 2030.75G |
 
 Base reran at 2066.24G and 2068.59G (mean of three 2067.0G), es2 at
 2052.23G: one polars run is good to about +-1.5G, so the UsersLazy
@@ -99,7 +101,7 @@ change is within noise there; its profile delta is real
 (UsersLazy::contains 6.06G -> 4.63G, round_reuse 27.2G -> 25.3G). The
 local `clif-check bench` on three functions moves about +-1% between
 identical runs, which is how `8c439af4` looked like -1.0%. Total 2067.0G ->
-2039.3G, -1.34%, output hash unchanged throughout.
+2031.2G, -1.73%, output hash unchanged throughout.
 
 Locally: clcg tailmergep step 626 -> 419 ms; the three heaviest polars
 webmerge functions 5.55G -> 5.33G (webmerge_ctx) -> 5.21G (diff_b)
