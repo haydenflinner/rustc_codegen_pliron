@@ -778,11 +778,38 @@ found and what moved the numbers.
 
 ### Popular crates runtime (not in the card)
 
-**Current baseline: 2026-12-23, `81ff714a`** (`bench/popular/run.py`,
+**Current baseline: 2026-12-24, `6857fa0a`** (`bench/popular/run.py`,
 macOS, 5 rounds, per iteration, pliron/LLVM; exact is callgrind,
-aarch64-linux-musl; workloads and pins in `bench/popular/README.md`). It
-is the table at "2026-12-23, flip" below. Only image moved since (exact
-column, later flips each named in the notes below the table):
+aarch64-linux-musl, `irdiff.py --iters 1 --sub`; workloads and pins in
+`bench/popular/README.md`). The end of the image arc: every image knob
+named below through `PLIRON_SLP_ACC_INIT` is default on. The machine was
+loaded (load average 14-21, other agents), so cycles are the noisier
+column; instructions take the minimum over rounds.
+
+| crate | instr | cycles | exact (callgrind) |
+|---|---:|---:|---:|
+| ripgrep | 1.032x | 0.991x | 1.093x |
+| rayon (1 worker) | 1.102x | 1.043x | 1.103x |
+| blake3 (`pure`) | 1.009x | 1.041x | 1.011x |
+| ruzstd (zstd slot) | 1.127x | 1.076x | 1.137x |
+| image (png) | 1.106x | 1.182x | **1.045x** |
+| arrow (polars slot) | 1.355x | 1.010x | 1.311x |
+| csv | 1.093x | 0.984x | 1.097x |
+| sha2 | 1.511x | 1.016x | 1.250x |
+| httparse | 1.173x | 0.943x | 1.187x |
+| tokio | 1.221x | 1.309x | 1.224x |
+
+Geomean instructions **1.165x** (1.199x at `81ff714a`), cycles **1.055x**
+(1.082x), exact **1.142x** (1.177x). Only image's code moved (exact
+1.394x -> 1.045x, macOS instructions 1.460x -> 1.106x, cycles 1.451x ->
+1.182x); zstd's exact 1.146x -> 1.137x is `PLIRON_MEMCMPK_LATE`'s, which
+landed after that table. image's cycles stay above its instruction ratio:
+`resize` + `horizontal_sample` are 47% of our samples and 36% of LLVM's
+(`harness/prof.py`), LLVM's tap loop being 8 wide over the weights with
+`ld4`. That loop, fdeflate's `write_bits` inlining (the caller's growth
+budget) and png's `chunks_exact` iteration are what is left in image.
+
+The table at `81ff714a` (2026-12-23, the interleave flip):
 
 | crate | instr | cycles | exact (callgrind) |
 |---|---:|---:|---:|
@@ -790,16 +817,14 @@ column, later flips each named in the notes below the table):
 | rayon (1 worker) | 1.104x | 1.050x | 1.103x |
 | blake3 (`pure`) | 1.009x | 1.052x | 1.011x |
 | ruzstd (zstd slot) | 1.140x | 1.093x | 1.146x |
-| image (png) | 1.460x | 1.451x | 1.394x at `81ff714a`, **1.094x** now |
+| image (png) | 1.460x | 1.451x | 1.394x |
 | arrow (polars slot) | 1.348x | 0.976x | 1.311x |
 | csv | 1.092x | 0.984x | 1.097x |
 | sha2 | 1.512x | 1.022x | 1.250x |
 | httparse | 1.172x | 0.955x | 1.187x |
 | tokio | 1.228x | 1.316x | 1.224x |
 
-Geomean instructions **1.199x**, cycles **1.082x** at `81ff714a` (image's
-instr/cycles columns are not re-measured since; its exact went 1.394x ->
-1.094x).
+Geomean instructions 1.199x, cycles 1.082x.
 
 The first baseline, `bench/popular/run.py` (2026-12-22, `de1b2aa0`,
 macOS, per iteration, pliron/LLVM):
@@ -1059,6 +1084,29 @@ pointers disjoint through outer-loop header params (no alias check),
 `PLIRON_A64_UHADD` (vendored) is Avg's `uhadd`. Repro 724M -> 354M (LLVM
 347M); image exact **1.1077x -> 1.0941x** (`filter_internal` 10.6M ->
 7.5M, LLVM 4.7M); held-out flat.
+
+2026-12-23/24, the end of the image arc
+(`docs/history/2026-12-23-image-ldn.md`; all default on). `PLIRON_A64_LDN`
+(three or four 16-byte loads of an interleave group are one `ld3`/`ld4`,
+field stores one `st3`/`st4`: vendored CLIF ops with interpreter
+semantics), `PLIRON_A64_NSTMERGE`, `PLIRON_SATCLAMP_VEC`,
+`PLIRON_A64_FCVTAU`: image exact **1.0941x -> 1.0726x**
+(`cast_pixels_by_layout` 11.42M -> 6.59M, LLVM 6.57M).
+`PLIRON_NEON_ADDLP` (`uaddlp`/`uadalp` inline, not stub calls: simd-adler32)
+-> 1.0679x; `PLIRON_VEC_LAST` (item 4: a loop value read only past the
+loop is an ordered last-lane reduction) moves no image function, held-out
+blind-sig -0.067%; `PLIRON_A64_UABD` (png's Paeth encoder, 15 instructions
+per 16 bytes as LLVM's) -> 1.0648x; `PLIRON_A64_STMERGE` and
+`PLIRON_SLP_ACC_INIT` (SLP_ACC's sums stored as one vector, its initial
+vector a vector load times a splat) -> **1.0453x**. Held-out flat
+throughout (blind-sig moves within its build noise). What is left of
+image's +11.0M: `resize` + `horizontal_sample` +5.1M (LLVM's 8-wide `ld4`
+tap loop), fdeflate's `write_bits`/`write_data` +4.9M (refused by the
+caller's growth budget, not its score), png `filter_internal` + `filter`
++3.0M (the `chunks_exact` iteration: three length tests a trip),
+`crc32fast`'s pmull +1.0M, fdeflate `read` +1.1M net, adler's
+`reduce_add_blocks` +0.8M, the 1-D blur filters +1.2M; the Paeth unfilter
+is -5.2M in our favour.
 
 ### Held-out runtime (not in the card)
 
