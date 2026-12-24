@@ -863,31 +863,74 @@ struct CalleeTags {
     movable: bool,
 }
 
-fn tag_value(tags: &mut CalleeTags, st: &State, notes: Option<&FxHashMap<Value, NoteIds>>, v: Value) {
+/// Which value-keyed tables `callee_tags` must probe: an empty table is
+/// skipped for the whole body (most are empty in most builds).
+#[derive(Clone, Copy)]
+struct ValTabs {
+    any: bool,
+    allocas: bool,
+    promoted: bool,
+    consts: bool,
+    lt_slices: bool,
+    region_frozen: bool,
+    region_noalias: bool,
+    region_frozen_op: bool,
+}
+
+impl ValTabs {
+    fn of(st: &State, notes: bool) -> Self {
+        let t = ValTabs {
+            any: false,
+            allocas: !st.allocas.is_empty(),
+            promoted: !st.promoted.is_empty(),
+            consts: !st.consts.is_empty(),
+            lt_slices: !st.lt_slices.is_empty(),
+            region_frozen: !st.region_frozen.is_empty(),
+            region_noalias: !st.region_noalias.is_empty(),
+            region_frozen_op: !st.region_frozen_op.is_empty(),
+        };
+        ValTabs {
+            any: notes
+                || t.allocas
+                || t.promoted
+                || t.consts
+                || t.lt_slices
+                || t.region_frozen
+                || t.region_noalias
+                || t.region_frozen_op,
+            ..t
+        }
+    }
+}
+
+fn tag_value(tags: &mut CalleeTags, st: &State, notes: Option<&FxHashMap<Value, NoteIds>>, vt: ValTabs, v: Value) {
     // (`notes`: `Context::dbg_notes`, when there are any.)
+    if !vt.any {
+        return;
+    }
     let mut m = 0;
     if notes.is_some_and(|n| n.contains_key(&v)) {
         m |= V_DBGNOTE;
     }
-    if st.allocas.contains(v) {
+    if vt.allocas && st.allocas.contains(v) {
         m |= V_ALLOCAS;
     }
-    if st.promoted.contains(v) {
+    if vt.promoted && st.promoted.contains(v) {
         m |= V_PROMOTED;
     }
-    if st.consts.contains(v) {
+    if vt.consts && st.consts.contains(v) {
         m |= V_CONSTS;
     }
-    if st.lt_slices.contains(v) {
+    if vt.lt_slices && st.lt_slices.contains(v) {
         m |= V_LTSLICES;
     }
-    if st.region_frozen.contains(v) {
+    if vt.region_frozen && st.region_frozen.contains(v) {
         m |= V_RFROZEN;
     }
-    if st.region_noalias.contains(v) {
+    if vt.region_noalias && st.region_noalias.contains(v) {
         m |= V_RNOALIAS;
     }
-    if st.region_frozen_op.contains(v) {
+    if vt.region_frozen_op && st.region_frozen_op.contains(v) {
         m |= V_RFROZEN_OP;
     }
     if m != 0 {
@@ -905,6 +948,20 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
     let notes = (!notes_ref.is_empty()).then_some(&*notes_ref);
     let mut tags = CalleeTags::default();
     let mut movable = st.dbg.is_none() && notes.is_none();
+    let vt = ValTabs::of(st, notes.is_some());
+    let (has_calls, has_intr, has_rmw, has_expect, has_pedges, has_vol, has_nn, has_inb, has_frz) = (
+        !st.calls.is_empty(),
+        !st.intrinsics.is_empty(),
+        !st.rmw.is_empty(),
+        !st.expect.is_empty(),
+        !st.prof_edges.is_empty(),
+        !st.volatile.is_empty(),
+        !st.nonnull.is_empty(),
+        !st.inbounds.is_empty(),
+        !st.frozen_loads.is_empty(),
+    );
+    let (has_region, has_parent, has_bcount) =
+        (!st.region_blocks.is_empty(), !st.region_parent.is_empty(), !st.prof_bcount.is_empty());
     let (mut vlo, mut vhi, mut nv) = (usize::MAX, 0usize, 0usize);
     let (mut olo, mut ohi, mut no) = (usize::MAX, 0usize, 0usize);
     let (mut blo, mut bhi) = (usize::MAX, 0usize);
@@ -912,13 +969,13 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
         blo = blo.min(b.ord());
         bhi = bhi.max(b.ord());
         let mut bm = 0;
-        if st.region_blocks.contains(b) {
+        if has_region && st.region_blocks.contains(b) {
             bm |= B_REGION;
         }
-        if st.region_parent.contains(b) {
+        if has_parent && st.region_parent.contains(b) {
             bm |= B_PARENT;
         }
-        if st.prof_bcount.contains(b) {
+        if has_bcount && st.prof_bcount.contains(b) {
             bm |= B_BCOUNT;
         }
         if bm != 0 {
@@ -929,7 +986,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             vlo = vlo.min(u);
             vhi = vhi.max(u);
             nv += 1;
-            tag_value(&mut tags, st, notes, a);
+            tag_value(&mut tags, st, notes, vt, a);
         }
         for op in b.deref(ctx).iter(ctx) {
             let o = op.ord();
@@ -938,14 +995,16 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             no += 1;
             let tid = Operation::op_type_id(op, ctx);
             let mut m = 0;
-            if st.calls.contains(op) {
+            if has_calls && st.calls.contains(op) {
                 m |= OP_CALLS;
             }
             if m & OP_CALLS != 0 || tid == call_tid {
                 tags.call_ops.push((b, op));
                 tags.call_pos.push((no - 1) as u32);
             }
-            if let Some(n) = st.intrinsics.get(op) {
+            if has_intr
+                && let Some(n) = st.intrinsics.get(op)
+            {
                 m |= OP_INTRINSICS;
                 if n == "pliron.eh.rethrow" {
                     movable = false;
@@ -954,25 +1013,25 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
             if op.deref(ctx).num_regions() != 0 {
                 movable = false;
             }
-            if st.rmw.contains(op) {
+            if has_rmw && st.rmw.contains(op) {
                 m |= OP_RMW;
             }
-            if st.expect.contains(op) {
+            if has_expect && st.expect.contains(op) {
                 m |= OP_EXPECT;
             }
-            if st.prof_edges.contains(op) {
+            if has_pedges && st.prof_edges.contains(op) {
                 m |= OP_PROF_EDGES;
             }
-            if st.volatile.contains(op) {
+            if has_vol && st.volatile.contains(op) {
                 m |= OP_VOLATILE;
             }
-            if st.nonnull.contains(op) {
+            if has_nn && st.nonnull.contains(op) {
                 m |= OP_NONNULL;
             }
-            if st.inbounds.contains(op) {
+            if has_inb && st.inbounds.contains(op) {
                 m |= OP_INBOUNDS;
             }
-            if st.frozen_loads.contains(op) {
+            if has_frz && st.frozen_loads.contains(op) {
                 m |= OP_FROZEN_LOADS;
             }
             if tid == ret_tid {
@@ -987,7 +1046,7 @@ fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags 
                 vlo = vlo.min(u);
                 vhi = vhi.max(u);
                 nv += 1;
-                tag_value(&mut tags, st, notes, v);
+                tag_value(&mut tags, st, notes, vt, v);
             }
         }
     }

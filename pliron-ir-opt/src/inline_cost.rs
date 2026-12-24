@@ -813,11 +813,12 @@ pub fn ref_setup(
     let bs = blocks(ctx, callee);
     let mut npred: FxHashMap<Ptr<BasicBlock>, usize> = FxHashMap::default();
     for &b in &bs {
+        let binv = st.invokes.may_be_in(ctx, b);
         for op in b.deref(ctx).iter(ctx) {
             for s in op.deref(ctx).successors(ctx) {
                 *npred.entry(s).or_default() += 1;
             }
-            if let Some(&(l, _)) = st.invokes.get(op) {
+            if binv && let Some(&(l, _)) = st.invokes.get(op) {
                 *npred.entry(l).or_default() += 1;
             }
         }
@@ -846,11 +847,8 @@ pub fn ref_setup(
         }
     }
     let mut escaped: FxHashSet<Value> = FxHashSet::default();
-    for &b in &bs {
+    for &b in bs.iter().filter(|_| specmem) {
         for op in b.deref(ctx).iter(ctx) {
-            if !specmem {
-                continue;
-            }
             // Control-flow ops hand values to successor blocks as params;
             // the hand-off itself escapes nothing — every downstream use
             // of the param is scanned through `alias` (this is exactly the
@@ -1004,8 +1002,9 @@ fn cost_of_ref_cap(
             }
             done.insert(b);
             progressed = true;
+            let binv = st.invokes.may_be_in(ctx, b);
             for op in b.deref(ctx).iter(ctx) {
-                if let Some(&(l, _)) = st.invokes.get(op) {
+                if binv && let Some(&(l, _)) = st.invokes.get(op) {
                     live.insert(l);
                 }
                 let is_term = op.deref(ctx).get_num_successors() > 0
