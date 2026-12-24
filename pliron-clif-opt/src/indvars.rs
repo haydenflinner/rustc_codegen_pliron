@@ -3937,46 +3937,63 @@ fn diff_b_inner(
         let mut bound = None;
         let mut head = false;
         let mut hit = Some(q) == hb;
-        for e2 in &edges_to(func, cfg, q) {
-            let (Some(a2), Some(b2)) = (edge_arg(func, e2, ix2), edge_arg(func, e2, jx2)) else {
-                if dbg {
-                    if pliron_cfg::tracing_on() {
-                        tracing::debug!(target: "pliron::indvars", "  diff_b {x}/{y} @{q}: e{} no args@{ix2},{jx2}", e2.inst)
-                    };
+        // `edges_to` + `edge_arg` without the per-node Vec and the
+        // second branch decode: same edges in the same order (nothing
+        // below mutates `func`), so the same memo history.
+        let arg_at = |bc: &cranelift_codegen::ir::BlockCall, idx: usize| match bc
+            .args(&func.dfg.value_lists)
+            .nth(idx)?
+        {
+            BlockArg::Value(v) => Some(func.dfg.resolve_aliases(v)),
+            _ => None,
+        };
+        for pe in cfg.pred_iter(q) {
+            for bc in func.dfg.insts[pe.inst]
+                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+            {
+                if bc.block(&func.dfg.value_lists) != q {
+                    continue;
                 }
-                return (None, hit);
-            };
-            match diff_b_h(func, cfg, pi, pj, a2, b2, depth - 1, memo, dbg) {
-                (Some(Diff::Lit(bv)), h) => {
-                    hit |= h;
-                    match bound {
-                        None => bound = Some(bv),
-                        Some(p) if p == bv => {}
-                        _ => {
-                            if dbg {
-                                if pliron_cfg::tracing_on() {
-                                    tracing::debug!(target: "pliron::indvars", "  diff_b {x}/{y} @{q}: e{} B {bv}!={bound:?}",
-                                        e2.inst
-                                    )
-                                };
-                            }
-                            return (None, hit);
-                        }
-                    }
-                }
-                (Some(Diff::Head), _) => {
-                    hit = true;
-                    head = true;
-                }
-                (None, h) => {
+                let (Some(a2), Some(b2)) = (arg_at(bc, ix2), arg_at(bc, jx2)) else {
                     if dbg {
                         if pliron_cfg::tracing_on() {
-                            tracing::debug!(target: "pliron::indvars", "  diff_b {x}/{y} @{q}: e{} args {a2}/{b2} fail",
-                                e2.inst
-                            )
+                            tracing::debug!(target: "pliron::indvars", "  diff_b {x}/{y} @{q}: e{} no args@{ix2},{jx2}", pe.inst)
                         };
                     }
-                    return (None, hit | h);
+                    return (None, hit);
+                };
+                match diff_b_h(func, cfg, pi, pj, a2, b2, depth - 1, memo, dbg) {
+                    (Some(Diff::Lit(bv)), h) => {
+                        hit |= h;
+                        match bound {
+                            None => bound = Some(bv),
+                            Some(p) if p == bv => {}
+                            _ => {
+                                if dbg {
+                                    if pliron_cfg::tracing_on() {
+                                        tracing::debug!(target: "pliron::indvars", "  diff_b {x}/{y} @{q}: e{} B {bv}!={bound:?}",
+                                            pe.inst
+                                        )
+                                    };
+                                }
+                                return (None, hit);
+                            }
+                        }
+                    }
+                    (Some(Diff::Head), _) => {
+                        hit = true;
+                        head = true;
+                    }
+                    (None, h) => {
+                        if dbg {
+                            if pliron_cfg::tracing_on() {
+                                tracing::debug!(target: "pliron::indvars", "  diff_b {x}/{y} @{q}: e{} args {a2}/{b2} fail",
+                                    pe.inst
+                                )
+                            };
+                        }
+                        return (None, hit | h);
+                    }
                 }
             }
         }
