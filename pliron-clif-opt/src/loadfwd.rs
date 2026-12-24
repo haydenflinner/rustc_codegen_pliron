@@ -94,7 +94,8 @@ enum Fwd {
 /// wider store: `(value, bit shift)`. regex's `cached_state` stored an
 /// `ip: usize` to a stack slot and reloaded its low half (`u32::try_from`).
 fn narrow_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Option<(Value, u32)> {
-    av.iter().find_map(|(&(r2, o2, t2), &v)| {
+    // Narrowest covering store first.
+    min_match(av, |l| (l.2.bytes(), loc_key(l)), |&(r2, o2, t2), v| {
         (r2 == r
             && t2.is_int()
             && !t2.is_vector()
@@ -182,7 +183,7 @@ fn vconst_src(func: &Function, av: &Avail, r: Root, off: i64, bytes: u32) -> Opt
     if !matches!(bytes, 1 | 2 | 4 | 8) {
         return None;
     }
-    av.iter().find_map(|(&(r2, o2, t2), &v)| {
+    min_match(av, loc_key, |&(r2, o2, t2), v| {
         if r2 != r || !t2.is_vector() || func.dfg.value_type(v) != t2 || o2 > off {
             return None;
         }
@@ -289,7 +290,7 @@ fn vec_extract_src(
     vec_canon_type(mty)?;
     let bytes = i64::from(mty.bytes());
     let end = off.checked_add(bytes)?;
-    av.iter().find_map(|(&(r2, o2, vty), &v)| {
+    min_match(av, loc_key, |&(r2, o2, vty), v| {
         if r2 != r
             || !vty.is_vector()
             || vty.bytes() != 16
@@ -344,7 +345,7 @@ fn vec_build_src(
             lanes.push(VecLaneSrc::Scalar(v));
             continue;
         }
-        let sub = av.iter().find_map(|(&(r2, o2, svty), &v)| {
+        let sub = min_match(av, loc_key, |&(r2, o2, svty), v| {
             if r2 != r
                 || !svty.is_vector()
                 || svty.bytes() >= 16
@@ -578,7 +579,7 @@ fn copy_src_join(
     let mut endian = None;
     let mut pieces = 0usize;
     while pos < end {
-        let mut best: Option<(Value, Type)> = None;
+        let mut best: Option<((std::cmp::Reverse<u32>, (u8, u32, i64, usize)), Value, Type)> = None;
         for (l, &v) in av.iter() {
             let (r2, o2, t2) = *l;
             let tb = i64::from(t2.bytes());
@@ -591,11 +592,14 @@ fn copy_src_join(
             {
                 continue;
             }
-            if best.is_none_or(|(_, bt)| t2.bytes() > bt.bytes()) {
-                best = Some((v, t2));
+            // Widest piece first, then the smallest location: not the
+            // table's order (see `min_match`).
+            let k = (std::cmp::Reverse(t2.bytes()), loc_key(l));
+            if best.is_none_or(|(bk, _, _)| k < bk) {
+                best = Some((k, v, t2));
             }
         }
-        let (v, t2) = best?;
+        let (_, v, t2) = best?;
         let ValueDef::Result(si, _) = func.dfg.value_def(func.dfg.resolve_aliases(v)) else {
             return None;
         };
@@ -652,6 +656,40 @@ pub enum Root {
 
 pub type Loc = (Root, i64, Type);
 type Avail = FxHashMap<Loc, Value>;
+
+/// A total order on locations that does not depend on the hash table:
+/// value roots before slot roots, then entity number, offset, type.
+fn loc_key(&(r, o, t): &Loc) -> (u8, u32, i64, usize) {
+    match r {
+        Root::V(v) => (0, v.as_u32(), o, t.index()),
+        Root::S(s) => (1, s.as_u32(), o, t.index()),
+    }
+}
+
+/// The match of `f` at the location `rank` puts first. A first-match scan
+/// (`av.iter().find_map`) answers by the table's iteration order, which
+/// follows its insert/remove history and the hashbrown version, not the
+/// IR: when two available values both match (`narrow_src`: an `i64` and
+/// an `i32` store covering the same byte), the pick must not move when
+/// the table is rebuilt or filtered in another order. `rank` must be
+/// injective (end it with [`loc_key`]).
+fn min_match<K: Ord, T>(
+    av: &Avail,
+    rank: impl Fn(&Loc) -> K,
+    mut f: impl FnMut(&Loc, Value) -> Option<T>,
+) -> Option<T> {
+    let mut best: Option<(K, T)> = None;
+    for (l, &v) in av {
+        let k = rank(l);
+        if best.as_ref().is_some_and(|(bk, _)| *bk <= k) {
+            continue;
+        }
+        if let Some(x) = f(l, v) {
+            best = Some((k, x));
+        }
+    }
+    best.map(|(_, x)| x)
+}
 
 type Region = pliron::context::Ptr<pliron::basic_block::BasicBlock>;
 
@@ -2690,12 +2728,12 @@ fn transfer(
                     }
                 } else if ty.is_vector()
                     && let Some(rw) = rw.as_deref_mut()
-                    && let Some(&v) = av.iter().find_map(|(&(r2, o2, t2), v)| {
+                    && let Some(v) = min_match(av, loc_key, |&(r2, o2, t2), v| {
                         (r2 == r
                             && o2 == off
                             && t2.is_vector()
                             && t2.bytes() == ty.bytes()
-                            && func.dfg.value_type(*v) == t2)
+                            && func.dfg.value_type(v) == t2)
                             .then_some(v)
                     })
                 {
@@ -5439,6 +5477,47 @@ mod tests {
     use cranelift_codegen::ir::types;
     use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName};
     use cranelift_codegen::isa::CallConv;
+
+    /// Two available stores cover the byte a narrow load reads (an `i64`
+    /// and an `i32` at the same offset). The pick must be the same
+    /// however the table was filled: the narrowest store. A first-match
+    /// scan answers by hashbrown's iteration order instead, which the
+    /// insertion order and filler entries below move.
+    #[test]
+    fn narrow_src_pick_is_independent_of_table_order() {
+        let mut sig = Signature::new(CallConv::Fast);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I32));
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
+        let entry = func.dfg.make_block();
+        func.layout.append_block(entry);
+        let base = func.dfg.append_block_param(entry, types::I64);
+        let wide = func.dfg.append_block_param(entry, types::I64);
+        let narrow = func.dfg.append_block_param(entry, types::I32);
+        FuncCursor::new(&mut func).at_bottom(entry).ins().return_(&[]);
+        let r = Root::V(base);
+        let mut picks = FxHashSet::default();
+        for fill in 0..48i64 {
+            for wide_first in [false, true] {
+                let mut av: Avail = FxHashMap::default();
+                for k in 0..fill {
+                    av.insert((Root::V(wide), 64 + 8 * k, types::I64), wide);
+                }
+                let es = [((r, 0, types::I64), wide), ((r, 0, types::I32), narrow)];
+                let order: [usize; 2] = if wide_first { [0, 1] } else { [1, 0] };
+                for &j in &order {
+                    av.insert(es[j].0, es[j].1);
+                }
+                for k in 0..fill / 2 {
+                    av.remove(&(Root::V(wide), 64 + 8 * k, types::I64));
+                }
+                picks.insert(narrow_src(&func, &av, r, 0, 1));
+            }
+        }
+        assert_eq!(picks.len(), 1, "{picks:?}");
+        assert!(picks.contains(&Some((narrow, 0))));
+    }
 
     /// `p` fed `base + 8` on the entry edge and `p + 16` on the back
     /// edge bounds as `≥ base + 8` (the self-feed only raises the
