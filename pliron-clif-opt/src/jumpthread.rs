@@ -8141,14 +8141,31 @@ mod tests {
 pub fn fold_const_branches(func: &mut Function) -> usize {
     let mut env: FxHashMap<Value, u64> = FxHashMap::default();
     let blocks: Vec<Block> = func.layout.blocks().collect();
-    for _ in 0..2 {
+    // `eval` reads `env` only for an inst's own args, so the second pass
+    // can only learn something when an arg's def comes later in layout
+    // than its use (`fwd`); without one it repeats the first exactly.
+    let mut seen: SecondaryMap<Inst, bool> = SecondaryMap::new();
+    let mut fwd = false;
+    for pass in 0..2 {
+        if pass == 1 && !fwd {
+            break;
+        }
         for &b in &blocks {
             for i in func.layout.block_insts(b) {
-                if func.dfg.inst_results(i).len() == 1
-                    && let Some(c) = eval(func, &env, &|_| false, &|_| None, i)
-                {
-                    env.insert(func.dfg.first_result(i), c);
+                if func.dfg.inst_results(i).len() == 1 {
+                    if pass == 0 && !fwd {
+                        fwd = func.dfg.inst_args(i).iter().any(|&a| {
+                            matches!(
+                                func.dfg.value_def(func.dfg.resolve_aliases(a)),
+                                ValueDef::Result(d, _) if !seen[d]
+                            )
+                        });
+                    }
+                    if let Some(c) = eval(func, &env, &|_| false, &|_| None, i) {
+                        env.insert(func.dfg.first_result(i), c);
+                    }
                 }
+                seen[i] = true;
             }
         }
     }
