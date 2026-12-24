@@ -634,6 +634,10 @@ fn callee_info(
         };
         return None;
     }
+    if crate::qstats::on() {
+        let key = crate::qstats::key(&(model, limit, bonus, fold, count_fp, no_scaffold, dvirt_always));
+        crate::qstats::note(ctx, crate::qstats::INFO, f.op, key);
+    }
     let (mut n, mut ncalls, mut nwarm, mut nwarm_ops, mut eh, mut fp) =
         (0usize, 0usize, 0usize, 0usize, false, 0usize);
     let mut dvirt_tgt = Vec::new();
@@ -941,6 +945,9 @@ fn tag_value(tags: &mut CalleeTags, st: &State, notes: Option<&FxHashMap<Value, 
 type NoteIds = smallvec::SmallVec<[u32; 2]>;
 
 fn callee_tags(ctx: &Context, st: &State, callee: Ptr<Operation>) -> CalleeTags {
+    if crate::qstats::on() {
+        crate::qstats::note(ctx, crate::qstats::TAGS, callee, 0);
+    }
     let src = blocks(ctx, callee);
     let call_tid = <CallOp as Op>::get_concrete_op_info().1;
     let ret_tid = <ReturnOp as Op>::get_concrete_op_info().1;
@@ -1922,6 +1929,49 @@ pub fn late_copies(ctx: &Context, st: &State, adj: &Option<Adj>) -> FxHashSet<St
         .collect()
 }
 
+/// `PLIRON_INLINE_CARRY`: a full `run`'s per-callee memos, handed to the
+/// touched-callers `run` that follows it directly (`inline2`; no IR pass
+/// may run between the two). The memos read only the callee's own body and
+/// its per-op/per-value side tables (plus `cold` of the functions it
+/// calls, which inlining never changes), so an entry stays exact while its
+/// function's body does. Each memo keeps the in-run invalidation it already
+/// has, and an entry is carried only where that rule makes it exact:
+/// - `tagcache`, `refsetups`: dropped for a caller at its fixpoint end,
+///   whatever happened, so whatever is left at the end of the full run was
+///   computed from the final body; carried for every live function.
+/// - the twopass/lean/specref memos: dropped at the fixpoint end of a
+///   caller that received code (`PLIRON_INLINE_TWOPASS_INVAL`); carried
+///   for every live function under it, else only for unchanged ones.
+/// - `infos`: `add_info!` overwrites a caller's entry at its fixpoint end
+///   (bottom-up), from the body *before* `clean_fn`; so a caller that took
+///   code is carried only when the cleanup erased nothing (`stale_info`).
+///   The receiving run takes the entries of the callers it processes only
+///   bottom-up (where it overwrites them the same way), and `carried_info`
+///   keeps `caller_shape_checked` what it would have been without them.
+/// - `spec_cache`: never invalidated in a run (a later query reads what
+///   the first one saw), so carried only for unchanged functions and taken
+///   only for those the receiving run does not process.
+/// "Live": still bodied and not freed (moved and erased callees are not).
+/// Every `run` takes `st.inline_carry`, so any other run discards it.
+#[derive(Default)]
+pub struct InlineCarry {
+    params: u64,
+    infos: FxHashMap<String, Option<CInfo>>,
+    tagcache: FxHashMap<Ptr<Operation>, CalleeTags>,
+    refsetups: FxHashMap<(Ptr<Operation>, bool), crate::inline_cost::RefSetup>,
+    spec_cache: FxHashMap<String, FxHashMap<Vec<Option<u128>>, crate::inline_cost::SpecCost>>,
+    specref_cache: FxHashMap<
+        String,
+        FxHashMap<Vec<Option<u128>>, FxHashMap<Vec<crate::inline_cost::RefConst>, crate::inline_cost::SpecCost>>,
+    >,
+    specref_lean_cache:
+        FxHashMap<String, FxHashMap<Vec<Option<u128>>, FxHashMap<Vec<crate::inline_cost::RefConst>, usize>>>,
+    lean_memo: FxHashMap<String, crate::inline_cost::SpecCost>,
+    lean_over: FxHashMap<String, (usize, usize)>,
+    twopass_memo: FxHashMap<String, crate::inline_cost::SpecCost>,
+    twopass_spec_cache: FxHashMap<String, FxHashMap<Vec<Option<u128>>, crate::inline_cost::SpecCost>>,
+}
+
 /// What a `run` changed, for driving the next round's caller filter.
 #[derive(Default)]
 pub struct Delta {
@@ -2331,11 +2381,28 @@ pub fn run(
     callers: Option<&FxHashSet<String>>,
     adj: &mut Option<Adj>,
 ) -> Delta {
+    let _qstats = crate::qstats::begin(
+        &st.cgu,
+        if always_only {
+            "always"
+        } else if only.is_some() {
+            "sites"
+        } else if callers.is_some() {
+            "touched"
+        } else {
+            "full"
+        },
+    );
     let Mode {
         small,
         small_limit,
         hot,
     } = mode;
+    let carry_on = crate::env_is("PLIRON_INLINE_CARRY", "1");
+    let carried = st
+        .inline_carry
+        .take()
+        .filter(|_| carry_on && !always_only && only.is_none() && callers.is_some());
     let limit = crate::env_get("PLIRON_INLINE")
         .and_then(|s| s.parse().ok())
         .unwrap_or(if small { small_limit } else { DEFAULT_LIMIT });
@@ -3183,6 +3250,57 @@ pub fn run(
     // entry is dropped when that function's own body is rewritten below
     // (it may be inlined again afterwards with the new body).
     let mut tagcache: FxHashMap<Ptr<Operation>, CalleeTags> = FxHashMap::default();
+    // Everything the memos' values depend on besides the bodies: a carry
+    // made under other parameters is dropped.
+    let carry_params = {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        (
+            (small, small_limit, hot, model, limit, bonus, fold, leancost_fp),
+            (no_scaffold, once_devirt, specmem_env, bottom_up, twopass_inval, simp_late, switchshape),
+        )
+            .hash(&mut h);
+        h.finish()
+    };
+    // `PLIRON_INLINE_CARRY`: carried `infos` entries no query of this run
+    // has read yet (see `caller_shape_checked`).
+    let mut carried_info: FxHashSet<String> = FxHashSet::default();
+    // Callers whose body changed after `add_info!` scored it (`clean_fn`
+    // erased something, or `simplify_fn` ran): their `infos` entry is not
+    // carried.
+    let mut stale_info: FxHashSet<String> = FxHashSet::default();
+    if let Some(c) = carried.filter(|c| c.params == carry_params) {
+        let skip = callers.unwrap();
+        let InlineCarry {
+            params: _,
+            infos: c_infos,
+            tagcache: c_tags,
+            refsetups: c_setups,
+            spec_cache: c_spec,
+            specref_cache: c_specref,
+            specref_lean_cache: c_specref_lean,
+            lean_memo: c_lean,
+            lean_over: c_over,
+            twopass_memo: c_tp,
+            twopass_spec_cache: c_tps,
+        } = *c;
+        let tp_ok = |k: &String| twopass_inval || !skip.contains(k);
+        for (k, v) in c_infos {
+            if bottom_up || !skip.contains(&k) {
+                carried_info.insert(k.clone());
+                infos.insert(k, v);
+            }
+        }
+        tagcache.extend(c_tags);
+        refsetups.borrow_mut().extend(c_setups);
+        spec_cache.extend(c_spec.into_iter().filter(|(k, _)| !skip.contains(k)));
+        specref_cache.extend(c_specref.into_iter().filter(|(k, _)| tp_ok(k)));
+        specref_lean_cache.extend(c_specref_lean.into_iter().filter(|(k, _)| tp_ok(k)));
+        lean_memo.extend(c_lean.into_iter().filter(|(k, _)| tp_ok(k)));
+        lean_over.extend(c_over.into_iter().filter(|(k, _)| tp_ok(k)));
+        twopass_memo.extend(c_tp.into_iter().filter(|(k, _)| tp_ok(k)));
+        twopass_spec_cache.extend(c_tps.into_iter().filter(|(k, _)| tp_ok(k)));
+    }
     // `PLIRON_DEADFREE`: ops freed since the last side-table purge, and in all.
     let (mut freed_ops, mut freed_total) = (0usize, 0usize);
     let mut purge_at = FREE_PURGE;
@@ -3256,7 +3374,7 @@ pub fn run(
         // `PLIRON_INLINE_ONCE=3`: this caller already took a single-caller
         // callee that has a loop.
         let mut took_loop = false;
-        let mut caller_shape_checked = !switchshape || infos.contains_key(&sym);
+        let mut caller_shape_checked = !switchshape || (infos.contains_key(&sym) && !carried_info.contains(&sym));
         for _round in 0..32 {
             let mut sites = Vec::new();
             let mut lean_add: Vec<[usize; 5]> = Vec::new();
@@ -3341,6 +3459,10 @@ pub fn run(
                             );
                         }
                         continue;
+                    }
+                    if !carried_info.is_empty() {
+                        // Without the carry this query would have computed it.
+                        carried_info.remove(cs);
                     }
                     if !infos.contains_key(cs) {
                         let ti = std::time::Instant::now();
@@ -4734,7 +4856,10 @@ pub fn run(
         // `PLIRON_INLINE_SIMP=1`: simplify a caller that received code
         // before scoring it as a callee (`cleanup::simplify_fn`); `=2`
         // simplifies after scoring (same verdicts, isolates the rewrite).
-        if simp_late && bottom_up && (!always_only || st.funcs[&sym].always_inline) {
+        // `PLIRON_INLINE_CARRY`: a caller that took nothing keeps the entry a
+        // query (or the carry) made from this same body, shape bits included.
+        let info_fresh = carry_on && !delta.callers.contains(&sym) && infos.contains_key(&sym);
+        if simp_late && bottom_up && !info_fresh && (!always_only || st.funcs[&sym].always_inline) {
             add_info!(&sym);
         }
         if let Some((p, images)) = &mut simp
@@ -4747,12 +4872,13 @@ pub fn run(
                 tracing::info!(target: "pliron::dump", "==== pre-simp {sym} ====\n{}", pliron::printable::Printable::disp(&*caller.deref(ctx), ctx));
             }
             crate::cleanup::simplify_fn(ctx, st, p, images, caller);
+            stale_info.insert(sym.clone());
             if dump {
                 tracing::info!(target: "pliron::dump", "==== post-simp {sym} ====\n{}", pliron::printable::Printable::disp(&*caller.deref(ctx), ctx));
             }
             simp_n += 1;
         }
-        if bottom_up && !simp_late && (!always_only || st.funcs[&sym].always_inline) {
+        if bottom_up && !simp_late && !info_fresh && (!always_only || st.funcs[&sym].always_inline) {
             add_info!(&sym);
         }
         // Clean a caller that received code, before its own callers clone
@@ -4762,6 +4888,9 @@ pub fn run(
             && delta.callers.contains(&sym)
         {
             let c = crate::cleanup::clean_fn(ctx, st, p, caller);
+            if carry_on && (c.ops > 0 || c.blocks > 0) {
+                stale_info.insert(sym.clone());
+            }
             cleaned.ops += c.ops;
             cleaned.blocks += c.blocks;
         }
@@ -4823,7 +4952,44 @@ pub fn run(
     if switchshape {
         st.comb_shape = comb_shape;
     }
+    if carry_on && !always_only && only.is_none() && callers.is_none() {
+        // Per memo, the entries its in-run invalidation left exact (see
+        // `InlineCarry`); never a freed or moved callee's.
+        let live =
+            |s: &String| !st.dead_fns.contains(s.as_str()) && st.funcs.get(s).is_some_and(|f| has_body(ctx, f.op));
+        let same = |s: &String| live(s) && !delta.callers.contains(s);
+        let tp = |s: &String| live(s) && (twopass_inval || !delta.callers.contains(s));
+        let live_ops: FxHashSet<Ptr<Operation>> =
+            st.funcs.iter().filter(|(s, _)| live(s)).map(|(_, f)| f.op).collect();
+        let mut c = InlineCarry { params: carry_params, ..Default::default() };
+        c.infos = infos;
+        let info_ok = |s: &String| live(s) && (bottom_up || !delta.callers.contains(s)) && !stale_info.contains(s);
+        keep_s(&mut c.infos, &info_ok);
+        c.tagcache = tagcache;
+        c.tagcache.retain(|k, _| live_ops.contains(k));
+        c.refsetups = refsetups.into_inner();
+        c.refsetups.retain(|k, _| live_ops.contains(&k.0));
+        c.spec_cache = spec_cache;
+        keep_s(&mut c.spec_cache, &same);
+        c.specref_cache = specref_cache;
+        keep_s(&mut c.specref_cache, &tp);
+        c.specref_lean_cache = specref_lean_cache;
+        keep_s(&mut c.specref_lean_cache, &tp);
+        c.lean_memo = lean_memo;
+        keep_s(&mut c.lean_memo, &tp);
+        c.lean_over = lean_over;
+        keep_s(&mut c.lean_over, &tp);
+        c.twopass_memo = twopass_memo;
+        keep_s(&mut c.twopass_memo, &tp);
+        c.twopass_spec_cache = twopass_spec_cache;
+        keep_s(&mut c.twopass_spec_cache, &tp);
+        st.inline_carry = Some(Box::new(c));
+    }
     delta
+}
+
+fn keep_s<V>(m: &mut FxHashMap<String, V>, live: &impl Fn(&String) -> bool) {
+    m.retain(|k, _| live(k));
 }
 
 /// Call-graph SCC id of every bodied function in a nontrivial SCC (two

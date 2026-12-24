@@ -810,6 +810,9 @@ pub fn ref_setup(
     callee: Ptr<Operation>,
     specmem: bool,
 ) -> RefSetup {
+    if crate::qstats::on() {
+        crate::qstats::note(ctx, crate::qstats::SETUP, callee, specmem as u64);
+    }
     let bs = blocks(ctx, callee);
     let mut npred: FxHashMap<Ptr<BasicBlock>, usize> = FxHashMap::default();
     for &b in &bs {
@@ -968,6 +971,11 @@ fn cost_of_ref_cap(
         }
     }
     let pref = !pmem.is_empty();
+    if crate::qstats::on() {
+        let pk: Vec<Option<u128>> = entry.deref(ctx).arguments(ctx).map(|p| k.map.get(&p).copied()).collect();
+        let key = crate::qstats::key(&(pk, refs, lean.is_some(), skip_slotmem, specmem, cap));
+        crate::qstats::note(ctx, crate::qstats::COST, callee, key);
+    }
     // Store-to-load forwarding through untracked-escape local slots:
     // (alloca, byte offset, bit width) -> value. The callee's own constant
     // initialization (a fresh hasher's `len = 0`, a tag, a discriminant)

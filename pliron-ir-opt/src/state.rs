@@ -824,6 +824,9 @@ pub struct State {
     /// bottom-up inlining cannot erase the shape guardrail by dropping `nwarm`
     /// to zero (`Token::clone` <- `CowRcStr::clone`).
     pub comb_shape: rustc_hash::FxHashMap<Ptr<Operation>, u8>,
+    /// `PLIRON_INLINE_CARRY`: the last full inliner run's memos for the
+    /// touched-callers run that follows it (`inline::InlineCarry`).
+    pub inline_carry: Option<Box<crate::inline::InlineCarry>>,
     /// `PLIRON_INLINE_HOTCAP`: copies of a callee (second) each caller
     /// (first) took only because of the wasm loop-site bonus, over every
     /// inliner round of this CGU, so the cap holds across rounds.

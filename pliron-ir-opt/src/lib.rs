@@ -16,6 +16,7 @@ pub use helpers::{Syms, address_taken, address_taken_ex, bisect_name, bodied, du
 pub mod callgvn;
 pub mod cleanup;
 pub mod constload;
+pub mod qstats;
 pub mod dbg;
 pub mod devirt;
 pub mod fmtfast;
