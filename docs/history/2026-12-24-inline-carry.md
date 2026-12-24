@@ -161,7 +161,53 @@ Such a change should be measured against that ceiling: about 17-42G on
 polars_core (the 55-80G bound less the 38G the move took). It should not be
 measured against the inliner's whole bucket.
 
-## 5. What's next
+## 5. Census re-check (polars_core, after this note)
 
-A census re-check of polars_core with this in. See §3 and the dispatch
-report.
+The profile was taken on big-vps from b15be369's code (051801ee + the carry),
+using a frame-pointer backend, `perf record -e instructions:u -c 2000000
+--call-graph fp`, and `harness/census/census.py`. Under perf the total is
+1925.6G (the perf stat number is 1877.5G).
+
+Phases:
+
+| phase | G | share |
+|---|---|---|
+| CLIF pipeline | 922.3 | 47.9% |
+| IR passes | 555.1 | 28.8% |
+| Cranelift compile | 181.7 | 9.4% |
+| frontend | 129.0 | 6.7% |
+| lowering | 90.5 | 4.7% |
+| MIR -> pliron | 45.4 | 2.4% |
+
+Largest buckets:
+
+| bucket | G | what is in it |
+|---|---|---|
+| `inline` | 230.7 (inclusive under `inline::run`: 198.2, was 217.3) | `inline_call_impl` 72.0, of which `ptr_base_memo` 12.9 and `clone_blocks_into_pairs` 12.8 (most of the rest is side-table `ColMap::remove`s of moved or freed ops); `callee_info` 21.4; `callee_tags` 18.3; `cost_of_ref_cap` 14.9; `clean_cost_ref_with` 9.6; `loop_blocks` 9.9; `HashMap<String>` extend 7.3; `Adj::build` 6.6 |
+| CLIF `loadfwd` family | 101.9 | `loadfwd` 54.3 + `loadfwd2` 47.6 |
+| CLIF `jumpthread` family | 100.7 | |
+| regalloc2 | 81.5 | |
+| memcpyopt | 71.8 | `try_forward_sret` 32.2 and `srcfwd_one` 21.5: per-candidate walks (`reached_after` 10.5, `base_touches_in` 9.4, `base_walk` 8.4, `dst_reader_scan` 7.5, `alloca_base_d` 5.3, `Dom::new` 4.7); `memset_fwd_fn_inner` 9.3 |
+| sroa | 58.2 (all `sroa::` frames: 82.5) | `run_fn` 44.4, `irunroll::run` 7.3, `accesses_m` 5.8, `forward_single_store_d` 5.8 |
+| `lower::FnLower` | 56.2 (inclusive 70.8) | `lower_op_inner` 30.1, self 23.1, `rpo_split` 4.4, `seal_all_blocks` 3.9, `pliron_cfg::env_is` 0.4 (knob reads per op) |
+| CLIF `ifconv2` | 54.3 | |
+
+Corrections to the stale map in the dispatch:
+
+- irunroll is 7.3G, not 116G.
+- sroa is 58G of its own and 82G counting its helpers that other passes
+  call (`gep_offset` from memcpyopt).
+- FnLower is 56G self and 71G inclusive.
+
+By size, the next fronts that are not the inliner are:
+
+1. memcpyopt's per-candidate walks, 54G in two functions. Its leaf mix is
+   36% `memcpy`, so this looks like per-copy rescans or clones and may be a
+   linearity problem.
+2. The CLIF `loadfwd` and `jumpthread` families, about 100G each, diffuse
+   over several steps.
+3. sroa, about 58-82G.
+4. FnLower, about 56-71G.
+
+Inside the inliner, the largest single exact candidate left is
+`ptr_base_memo` (12.9G inside `inline_call_impl`).
