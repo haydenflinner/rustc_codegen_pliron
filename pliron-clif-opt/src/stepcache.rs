@@ -995,7 +995,20 @@ fn fn_inputs(p: &Pipe, an: &mut Analysis) -> [u8; 32] {
     );
     // Steps invoke `p.isa` directly (`egraph_pass`, `eliminate_unreachable_code`,
     // `memcmpk` endianness): pin both ISA-independent and ISA-dependent flags.
-    p.isa.flags().to_string().hash(&mut h);
+    // The flags' text is the same for every function of an ISA: format
+    // it once a thread, keyed on the flags' own bytes (`PartialEq`).
+    thread_local! {
+        static FLAGS_TXT: std::cell::RefCell<Option<(cranelift_codegen::settings::Flags, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    FLAGS_TXT.with(|c| {
+        let mut c = c.borrow_mut();
+        let f = p.isa.flags();
+        if c.as_ref().is_none_or(|(k, _)| k != f) {
+            *c = Some((f.clone(), f.to_string()));
+        }
+        c.as_ref().unwrap().1.hash(&mut h);
+    });
     p.isa.isa_flags_hash_key().hash(&mut h);
     (p.isa.endianness() == cranelift_codegen::ir::Endianness::Little).hash(&mut h);
     // Data-object bytes a step can fold from are pinned in `cur_hash`

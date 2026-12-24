@@ -78,3 +78,25 @@ That is -9.8G. Profile: `s_slp` 41.0 -> 33.5G, `xpack_block` 21.7 ->
 
 Since fc (2031.4G mean): licm, indvars, phisimp, the xxh3 keys and the
 doomed pairs together give 1991.7G, -39.7G (-2.0%).
+
+## Serialization: a faster postcard flavor (dropped)
+
+After the xxh3 keys, the largest leaf under the stencil serialization was
+`memmove` at 4.3G. Most of it is called directly from the serializers,
+chiefly `ListPool`'s on the store path: `extend_from_slice` of each
+varint, a few bytes at a time.
+
+A postcard `Flavor` that pushed slices of up to 16 bytes one at a time
+wrote the same bytes; a unit test compared it with `to_allocvec` and
+`to_extend` on a parsed function. polars_core went 1990.30/1993.14 ->
+1995.45/1997.60G, +4.8G. It was not committed. The cause was not
+profiled; the ceiling there is about 3G.
+
+## ISA flags text, once a thread
+
+`fn_inputs` formatted the shared ISA flags into a string for every
+function's key (`Flags as Display`, 0.37G). The text is now memoized per
+thread, keyed on the flags' own 12 bytes (`PartialEq`), so the keys are
+unchanged. Profile: `Flags::fmt` 0.37 -> 0G, `fn_inputs` 3.11 -> 2.98G.
+The stat pair (1993.55, 1991.04G) is within noise of the doomed-pairs
+pair.
