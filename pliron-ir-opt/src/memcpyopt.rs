@@ -864,6 +864,30 @@ fn dst_reader_scan(
 /// the same check); no op touches `dst`'s copy range between a writer
 /// and `m` (it would see the write early); and `tmp`'s use-cone is only
 /// reads and writes inside `[0, n)` through constant GEPs.
+/// `PLIRON_MEMCPYOPT_WALKMEMO`: per-function walks the candidates of one
+/// function would otherwise each redo. Every entry is a pure function of
+/// the IR, and `try_forward_sret`/`srcfwd_one` change the IR only on the
+/// way to `true` (`kill_nopcopy` included), so the callers clear the memo
+/// then and an entry is the walk a candidate would make itself.
+#[derive(Default)]
+struct WalkMemo {
+    on: bool,
+    /// `base_walk(dbase, size)` of a forward's destination.
+    dst: FxHashMap<(Value, u64), Option<Option<BaseWalk>>>,
+    /// The function's ops `may_write_nonlocal` accepts.
+    nonlocal: Option<Vec<Ptr<Operation>>>,
+}
+
+impl WalkMemo {
+    fn new() -> Self {
+        WalkMemo { on: pliron_cfg::env_is("PLIRON_MEMCPYOPT_WALKMEMO", "1"), ..Default::default() }
+    }
+    fn clear(&mut self) {
+        self.dst.clear();
+        self.nonlocal = None;
+    }
+}
+
 #[cfg(test)]
 fn try_forward(
     ctx: &mut Context,
@@ -874,7 +898,7 @@ fn try_forward(
     sret_args: &[Value],
     m: Ptr<Operation>,
 ) -> bool {
-    try_forward_sret(ctx, st, f, dom, pin, &mut None, sret_args, 0, 1, m)
+    try_forward_sret(ctx, st, f, dom, pin, &mut None, &mut WalkMemo::default(), sret_args, 0, 1, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -885,6 +909,7 @@ fn try_forward_sret(
     dom: &mut Option<Dom>,
     pin: &mut Option<IncMap>,
     loops: &mut Option<FxHashMap<Ptr<BasicBlock>, u32>>,
+    memo: &mut WalkMemo,
     sret_args: &[Value],
     sret_size: u64,
     sret_align: u64,
@@ -1072,8 +1097,12 @@ fn try_forward_sret(
     }
     let size = st.allocas.get(dbase).map(|x| x.0).or(param_dst).unwrap_or(u64::MAX);
     // `dst`'s use-cone, walked once for every range asked about below
-    // (nothing changes the IR until the forward commits).
-    let mut dwalk: Option<Option<BaseWalk>> = None;
+    // (nothing changes the IR until the forward commits), and with
+    // `PLIRON_MEMCPYOPT_WALKMEMO` once for every candidate into the same
+    // `(dbase, size)` until a forward commits.
+    let mut dwalk_own: Option<Option<BaseWalk>> = None;
+    let dwalk: &mut Option<Option<BaseWalk>> =
+        if memo.on { memo.dst.entry((dbase, size)).or_default() } else { &mut dwalk_own };
     // The caller sees a `noalias` parameter's pointee when the function
     // returns or unwinds, which a local slot it cannot reach is not: the
     // rewritten writers must not become visible before the copy would
@@ -1103,7 +1132,7 @@ fn try_forward_sret(
     // the home — `sret` and the byval arg can't share `dst`. Keep the
     // copy so `try_byval` fires (it only runs under PLIRON_BYVALHOME).
     if pliron_cfg::env_is("PLIRON_BYVALHOME", "1") {
-        let Some(t) = base_touches_in(ctx, st, &mut dwalk, dbase, size, 0, size) else {
+        let Some(t) = base_touches_in(ctx, st, dwalk, dbase, size, 0, size) else {
             why!("dst use-cone not fully walkable");
         };
         let home_src = t.keys().any(|&c| {
@@ -1209,7 +1238,7 @@ fn try_forward_sret(
         if !tmp_esc {
             let t = match all_touch {
                 Some(t) => t,
-                None => match base_touches_in(ctx, st, &mut dwalk, dbase, size, 0, size) {
+                None => match base_touches_in(ctx, st, dwalk, dbase, size, 0, size) {
                     Some(t) => t,
                     None => {
                         why!("dst use-cone not fully walkable");
@@ -1223,7 +1252,7 @@ fn try_forward_sret(
                 why!("tmp could promote; dst escapes to a call");
             }
         }
-        let Some(touch) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff, n) else {
+        let Some(touch) = base_touches_in(ctx, st, dwalk, dbase, size, doff, n) else {
             why!("dst use-cone not fully walkable");
         };
         let wset: FxHashSet<Ptr<Operation>> = writers.iter().map(|&(w, _, _)| w).collect();
@@ -1352,7 +1381,7 @@ fn try_forward_sret(
         // clobbered the accepted payload). The scan is over the whole
         // copy range, so it needs the range's own touch set — the
         // per-writer windows below only cover each writer's bytes.
-        let Some(dtouch) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff, n) else {
+        let Some(dtouch) = base_touches_in(ctx, st, dwalk, dbase, size, doff, n) else {
             why!("dst use-cone not fully walkable");
         };
         if let Some(e) = dst_reader_scan(ctx, &dtouch, &writers, m, n) {
@@ -1363,7 +1392,7 @@ fn try_forward_sret(
         // the range keep reading `dst`'s old bytes, which is what they saw
         // before `m` ran anyway.
         for &(w, lo, hi) in &writers {
-            let Some(t) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff + lo, hi - lo) else {
+            let Some(t) = base_touches_in(ctx, st, dwalk, dbase, size, doff + lo, hi - lo) else {
                 why!("dst use-cone not fully walkable");
             };
             let mut set: FxHashSet<Ptr<Operation>> = t.keys().copied().collect();
@@ -1485,7 +1514,7 @@ fn try_forward_sret(
         if !op_dominates(ctx, st, dom, f, m, r) {
             why!("post-copy read not dominated by the copy");
         }
-        let Some(t) = base_touches_in(ctx, st, &mut dwalk, dbase, size, doff + ro, rh - ro) else {
+        let Some(t) = base_touches_in(ctx, st, dwalk, dbase, size, doff + ro, rh - ro) else {
             why!("dst use-cone not fully walkable");
         };
         let mut set: FxHashSet<Ptr<Operation>> = t.keys().copied().collect();
@@ -3102,6 +3131,7 @@ pub fn run(ctx: &mut Context, st: &mut State) {
         let mut dom = None;
         let mut pin = None;
         let mut loops = None;
+        let mut memo = WalkMemo::new();
         for b in blocks {
             let ops: Vec<_> = b.deref(ctx).collect_vec(ctx);
             for op in ops {
@@ -3113,18 +3143,23 @@ pub fn run(ctx: &mut Context, st: &mut State) {
                 {
                     continue;
                 }
-                n += try_forward_sret(
+                let did = try_forward_sret(
                     ctx,
                     st,
                     f,
                     &mut dom,
                     &mut pin,
                     &mut loops,
+                    &mut memo,
                     &sret_args,
                     sret_size,
                     sret_align,
                     op,
-                ) as usize;
+                );
+                if did {
+                    memo.clear();
+                }
+                n += did as usize;
             }
         }
     }
@@ -4023,7 +4058,7 @@ mod tests {
             }
             let entry = f.deref(ctx).get_region(ctx, 0).deref(ctx).get_head().unwrap();
             let p = entry.deref(ctx).get_argument(ctx, 0);
-            try_forward_sret(ctx, st, f, &mut None, &mut None, &mut None, &[p], sret_size, sret_align, m)
+            try_forward_sret(ctx, st, f, &mut None, &mut None, &mut None, &mut WalkMemo::default(), &[p], sret_size, sret_align, m)
         };
         // Aligned + in-bounds (e.g. enum payload at sret + 8): forwarded even across may-unwind call.
         assert!(run_case(8, 16, 8, 8));
@@ -4208,7 +4243,7 @@ mod tests {
             .map(|o| o.deref(ctx).get_result(ctx, 0))
             .unwrap();
         TEST_ALLOCA.with(|c| c.set(Some(on)));
-        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, &mut WalkMemo::default(), None, "");
         TEST_ALLOCA.with(|c| c.set(None));
         ok
     }
@@ -4289,7 +4324,7 @@ mod tests {
         }
         TEST_ALLOCA.with(|c| c.set(Some(true)));
         TEST_WFX.with(|c| c.set(Some(on)));
-        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, &mut WalkMemo::default(), None, "");
         TEST_WFX.with(|c| c.set(None));
         TEST_ALLOCA.with(|c| c.set(None));
         ok
@@ -4347,7 +4382,7 @@ mod tests {
             .unwrap();
         let prev_a = TEST_ALLOCA.with(|c| c.replace(Some(true)));
         let prev_b = TEST_BPSRC.with(|c| c.replace(Some(on)));
-        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, &mut WalkMemo::default(), None, "");
         TEST_BPSRC.with(|c| c.set(prev_b));
         TEST_ALLOCA.with(|c| c.set(prev_a));
         ok
@@ -4427,7 +4462,7 @@ mod tests {
             .unwrap();
         TEST_ALLOCA.with(|c| c.set(Some(true)));
         TEST_WSTORE.with(|c| c.set(Some(on)));
-        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, &mut WalkMemo::default(), None, "");
         TEST_WSTORE.with(|c| c.set(None));
         TEST_ALLOCA.with(|c| c.set(None));
         ok
@@ -4524,7 +4559,7 @@ mod tests {
             .map(|o| o.deref(ctx).get_result(ctx, 0))
             .unwrap();
         TEST_WSTORE.with(|c| c.set(Some(true)));
-        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, &mut WalkMemo::default(), None, "");
         TEST_WSTORE.with(|c| c.set(None));
         assert!(!ok);
     }
@@ -4545,7 +4580,7 @@ mod tests {
         let prev_a = TEST_ALLOCA.with(|c| c.replace(Some(true)));
         let prev_b = TEST_BPSRC.with(|c| c.replace(Some(true)));
         let prev_w = TEST_WSTORE.with(|c| c.replace(Some(on)));
-        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, None, "");
+        let ok = srcfwd_one(ctx, st, entry, f, tmp, &mut None, &mut None, &mut WalkMemo::default(), None, "");
         TEST_WSTORE.with(|c| c.set(prev_w));
         TEST_BPSRC.with(|c| c.set(prev_b));
         TEST_ALLOCA.with(|c| c.set(prev_a));
@@ -4696,8 +4731,11 @@ pub fn run_srcfwd(ctx: &mut Context, st: &mut State) {
         let bname = crate::bisect_name(st, f);
         let mut inc_slot: Option<IncMap> = None;
         let mut dom_slot: Option<Dom> = None;
+        let mut memo = WalkMemo::new();
         // Rounds: a temp copied from a rewritten temp is a candidate next.
         for _ in 0..4 {
+            // The scan below may erase self-copies.
+            memo.clear();
             let mut cands: Vec<Value> = Vec::new();
             let mut seen: FxHashSet<Value> = FxHashSet::default();
             for b in crate::inline::blocks(ctx, f) {
@@ -4738,7 +4776,8 @@ pub fn run_srcfwd(ctx: &mut Context, st: &mut State) {
             }
             let mut did = 0;
             for t in cands {
-                if srcfwd_one(ctx, st, entry, f, t, &mut inc_slot, &mut dom_slot, name.as_deref(), &bname) {
+                if srcfwd_one(ctx, st, entry, f, t, &mut inc_slot, &mut dom_slot, &mut memo, name.as_deref(), &bname) {
+                    memo.clear();
                     did += 1;
                 }
             }
@@ -5164,6 +5203,7 @@ fn srcfwd_one(
     t: Value,
     inc_slot: &mut Option<IncMap>,
     dom_slot: &mut Option<Dom>,
+    memo: &mut WalkMemo,
     name: Option<&str>,
     bname: &str,
 ) -> bool {
@@ -5622,10 +5662,21 @@ fn srcfwd_one(
                 sfno!(name, "a read of the temp copies into memory the source may share");
             }
             let f = entry.deref(ctx).get_parent_region().unwrap().deref(ctx).get_parent_op();
-            for b in crate::inline::blocks(ctx, f) {
-                for op in crate::inline::ops(ctx, b) {
-                    if may_write_nonlocal(ctx, st, op) {
-                        writes.insert(op);
+            if memo.on {
+                let nl = memo.nonlocal.get_or_insert_with(|| {
+                    crate::inline::blocks(ctx, f)
+                        .into_iter()
+                        .flat_map(|b| crate::inline::ops(ctx, b))
+                        .filter(|&op| may_write_nonlocal(ctx, st, op))
+                        .collect()
+                });
+                writes.extend(nl.iter().copied());
+            } else {
+                for b in crate::inline::blocks(ctx, f) {
+                    for op in crate::inline::ops(ctx, b) {
+                        if may_write_nonlocal(ctx, st, op) {
+                            writes.insert(op);
+                        }
                     }
                 }
             }
@@ -5674,14 +5725,36 @@ fn srcfwd_one(
                         (a < b).then(|| (a as i64 - off as i64, b as i64 - off as i64))
                     };
                     let mut bad: FxHashSet<Ptr<Operation>> = FxHashSet::default();
+                    // `PLIRON_MEMCPYOPT_WALKMEMO`: writes with one range
+                    // share one walk. `reached_after` is reachability, so
+                    // a walk from several starts reaches what the walks
+                    // from each reach; and each single walk scans a
+                    // subset of the shared one's ops, so only a shared
+                    // walk over budget falls back to the single ones.
+                    let mut groups: Vec<(Option<(i64, i64)>, Vec<Ptr<Operation>>)> = Vec::new();
                     for &w in &hit {
                         let w_r = wr(w);
-                        let Some(after) = reached_after(ctx, st, &[w], &rs, cset.as_ref()) else {
-                            sfno!(name, "walk budget");
-                        };
-                        for r in after {
+                        match groups.iter_mut().find(|g| memo.on && g.0 == w_r) {
+                            Some(g) => g.1.push(w),
+                            None => groups.push((w_r, vec![w])),
+                        }
+                    }
+                    for (w_r, ws) in &groups {
+                        let mut afters: Vec<FxHashSet<Ptr<Operation>>> = Vec::new();
+                        match (ws.len() > 1).then(|| reached_after(ctx, st, ws, &rs, cset.as_ref())).flatten() {
+                            Some(a) => afters.push(a),
+                            None => {
+                                for &w in ws {
+                                    let Some(after) = reached_after(ctx, st, &[w], &rs, cset.as_ref()) else {
+                                        sfno!(name, "walk budget");
+                                    };
+                                    afters.push(after);
+                                }
+                            }
+                        }
+                        for r in afters.into_iter().flatten() {
                             let r_r = temp_access(ctx, st, t, r);
-                            let disjoint = matches!((w_r, r_r), (Some((a, b)), Some((c, d))) if b <= c || d <= a);
+                            let disjoint = matches!((*w_r, r_r), (Some((a, b)), Some((c, d))) if b <= c || d <= a);
                             if !disjoint {
                                 bad.insert(r);
                             }
