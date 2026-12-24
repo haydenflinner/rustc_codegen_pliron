@@ -881,6 +881,28 @@
 (rule -1 (lower (avg_round (lane_fits_in_32 ty) x y))
       (vec_rrr (VecALUOp.Urhadd) x y (vector_size ty)))
 
+;; PLIRON (`PLIRON_A64_UHADD=1`, opt-in): `(a & b) + ((a ^ b) >> 1)`, the
+;; overflow-free floor average of unsigned lanes (png's Avg filter), is one
+;; `uhadd` (LLVM's form) instead of `and; eor; ushr; add`.
+(decl pure a64_uhadd_on () bool)
+(extern constructor a64_uhadd_on a64_uhadd_on)
+(rule 93 (lower (iadd (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (band _ a b) (ushr _ (bxor _ a b) (u64_from_iconst 1))))
+      (if-let true (a64_uhadd_on))
+      (vec_rrr (VecALUOp.Uhadd) a b (vector_size ty)))
+(rule 92 (lower (iadd (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (band _ a b) (ushr _ (bxor _ b a) (u64_from_iconst 1))))
+      (if-let true (a64_uhadd_on))
+      (vec_rrr (VecALUOp.Uhadd) a b (vector_size ty)))
+(rule 91 (lower (iadd (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (ushr _ (bxor _ a b) (u64_from_iconst 1)) (band _ a b)))
+      (if-let true (a64_uhadd_on))
+      (vec_rrr (VecALUOp.Uhadd) a b (vector_size ty)))
+(rule 90 (lower (iadd (ty_vec128 ty @ (lane_fits_in_32 _))
+                 (ushr _ (bxor _ b a) (u64_from_iconst 1)) (band _ a b)))
+      (if-let true (a64_uhadd_on))
+      (vec_rrr (VecALUOp.Uhadd) a b (vector_size ty)))
+
 ;;;; Rules for `sqmul_round_sat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (sqmul_round_sat ty @ (multi_lane _ _) x y))

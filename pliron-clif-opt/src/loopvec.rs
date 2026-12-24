@@ -110,6 +110,100 @@ fn trip_eval(func: &Function, iters: &Ins) -> Option<i64> {
     }
 }
 
+/// `PLIRON_VEC_PHIROOT=1`: stream roots that are loop or join parameters are
+/// followed to the object every incoming value is based on.
+fn phiroot_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_PHIROOT", "1"));
+    *ON
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Based {
+    Obj(Root),
+    /// A parameter on the walk's stack: agrees with whatever the others say.
+    Cyc,
+    Unknown,
+}
+
+/// The object `v` is based on: a `noalias` value or a stack slot, through
+/// `iadd` (the one operand that is based on an object; an add of two based
+/// values is unknown), `isub` of a non-pointer, and block parameters whose
+/// every incoming value is based on the same object or carries the
+/// parameter itself. `chunks_exact_mut(32)` keeps its chunk pointer in an
+/// outer loop's parameter, `output + bpp` on entry and `p + 32` on the back
+/// edge: the parameter is still `output`'s memory, and a `&mut [u8]`
+/// parameter is `noalias`, so it is disjoint from `current`'s.
+fn based_obj(
+    func: &Function,
+    facts: &proots::Facts,
+    na: &FxHashSet<Value>,
+    v: Value,
+    stack: &mut Vec<Value>,
+    budget: &mut u32,
+) -> Based {
+    if na.contains(&v) {
+        return Based::Obj(Root::V(v));
+    }
+    let v = func.dfg.resolve_aliases(v);
+    if na.contains(&v) {
+        return Based::Obj(Root::V(v));
+    }
+    if *budget == 0 {
+        return Based::Unknown;
+    }
+    *budget -= 1;
+    match func.dfg.value_def(v) {
+        ValueDef::Result(i, _) => match func.dfg.insts[i] {
+            InstructionData::StackAddr { stack_slot, .. } => Based::Obj(Root::S(stack_slot)),
+            InstructionData::Binary { opcode: Opcode::Iadd, args } => {
+                let a = based_obj(func, facts, na, args[0], stack, budget);
+                let b = based_obj(func, facts, na, args[1], stack, budget);
+                match (a, b) {
+                    (Based::Obj(r), Based::Unknown) | (Based::Unknown, Based::Obj(r)) => Based::Obj(r),
+                    (Based::Cyc, Based::Unknown) | (Based::Unknown, Based::Cyc) => Based::Cyc,
+                    _ => Based::Unknown,
+                }
+            }
+            InstructionData::Binary { opcode: Opcode::Isub, args } => {
+                match based_obj(func, facts, na, args[1], stack, budget) {
+                    Based::Unknown => based_obj(func, facts, na, args[0], stack, budget),
+                    _ => Based::Unknown,
+                }
+            }
+            _ => Based::Unknown,
+        },
+        ValueDef::Param(b, _) => {
+            if Some(b) == func.layout.entry_block() || facts.blocked.contains(&v) {
+                return Based::Unknown;
+            }
+            if stack.contains(&v) {
+                return Based::Cyc;
+            }
+            let Some(ins) = facts.detail.get(&v) else { return Based::Unknown };
+            stack.push(v);
+            let mut out = Based::Cyc;
+            for &(_, _, _, a) in ins {
+                if func.dfg.resolve_aliases(a) == v {
+                    continue;
+                }
+                match (based_obj(func, facts, na, a, stack, budget), out) {
+                    (Based::Cyc, _) => {}
+                    (Based::Obj(r), Based::Cyc) => out = Based::Obj(r),
+                    (Based::Obj(r), Based::Obj(o)) if r == o => {}
+                    _ => {
+                        out = Based::Unknown;
+                        break;
+                    }
+                }
+            }
+            stack.pop();
+            out
+        }
+        _ => Based::Unknown,
+    }
+}
+
 /// `PLIRON_VEC_NARROWLD=1`: a loop whose lane values share one width but
 /// whose accesses differ (an extending `uload8.i32` next to a `store.f32`,
 /// image's `u8 -> f32` channel expansion) vectorizes at that width: narrow
@@ -2280,7 +2374,7 @@ fn plan(
             let (lr, _) = loadfwd::norm_root(func, ps, noalias, streams[li].root_val);
             let (sr, _) = loadfwd::norm_root(func, ps, noalias, streams[si].root_val);
             let na = |r: Root| matches!(r, Root::V(v) if noalias.contains(&v));
-            let proven = match (lr, sr) {
+            let disjoint = |lr: Root, sr: Root| match (lr, sr) {
                 (Root::S(a), Root::S(b)) => a != b,
                 _ => {
                     lr != sr
@@ -2288,6 +2382,26 @@ fn plan(
                             || (na(sr) && matches!(lr, Root::S(_))))
                 }
             };
+            let mut proven = disjoint(lr, sr);
+            if !proven && phiroot_on() {
+                let mut budget = 64;
+                let mut st = Vec::new();
+                let bl = based_obj(func, facts, noalias, streams[li].root_val, &mut st, &mut budget);
+                let bs = based_obj(func, facts, noalias, streams[si].root_val, &mut st, &mut budget);
+                if let (Based::Obj(a), Based::Obj(b)) = (bl, bs) {
+                    proven = disjoint(a, b);
+                }
+                if pliron_cfg::tracing_on() {
+                    let show = |b: Based| match b {
+                        Based::Obj(Root::V(v)) => format!("{v}"),
+                        Based::Obj(r) => format!("{r:?}"),
+                        Based::Cyc => "cyc".into(),
+                        Based::Unknown => "?".into(),
+                    };
+                    tracing::debug!(target: "pliron::loopvec", "phiroot {fname}: {} -> {}, {} -> {}: {proven}",
+                        streams[li].root_val, show(bl), streams[si].root_val, show(bs));
+                }
+            }
             if !proven && !pairs.contains(&(li, si)) {
                 pairs.push((li, si));
             }
@@ -5556,7 +5670,7 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
     } else {
         pos.ins().icmp(IntCC::UnsignedLessThan, ivv, endv)
     };
-    pos.ins().brif(c, vb, &[], ve, &[]);
+    let vh_br = pos.ins().brif(c, vb, &[], ve, &[]);
     // ve: scalar epilogue entry — resume at iv_v with stepping params advanced
     // by s*nm and each reduction acc = acc0 ⊕ fold(vacc).
     let params = pos.func.dfg.block_params(p.h).to_vec();
@@ -6267,7 +6381,44 @@ fn apply(func: &mut Function, p: &Plan, pty: Type, x64: bool) {
         back.push(pos.ins().iadd(wparams[ai], aff_bstep[ai]));
     }
     let bargs: Vec<BlockArg> = back.iter().map(|&v| BlockArg::Value(v)).collect();
-    pos.ins().jump(vh, &bargs);
+    let latch = pos.ins().jump(vh, &bargs);
+    // `PLIRON_VEC_ONETRIP=1`: a constant trip that is exactly one vector
+    // iteration (png's `chunks_exact(32)` filters: 32 bytes, two 16-byte
+    // vectors) runs the body once, straight from `vh` to `ve`, instead of
+    // keeping a loop whose second header visit always exits. Only when
+    // nothing past the body reads a header param the back edge changes
+    // (no reductions, no early-exit resume, no carried vectors).
+    if onetrip_on()
+        && countdown
+        && p.reducs.is_empty()
+        && resume.is_none()
+        && p.iv_affines.is_empty()
+        && let Some(t) = trip_eval(pos.func, &p.iters)
+        && t > 0
+    {
+        let k = p.vf * unroll as i64;
+        let full_floor = (!p.post_tested || p.exit_bare.is_some()) && !p.keep_last;
+        let base = if full_floor { t } else { t - 1 };
+        let changed: Vec<Value> = pos
+            .func
+            .dfg
+            .block_params(vh)
+            .iter()
+            .zip(&back)
+            .filter(|(pv, bv)| pos.func.dfg.resolve_aliases(**bv) != **pv)
+            .map(|(pv, _)| *pv)
+            .collect();
+        let inside: FxHashSet<Block> = vbs.iter().copied().chain([vh]).collect();
+        let outside_use = pos.func.layout.blocks().filter(|b| !inside.contains(b)).any(|b| {
+            pos.func.layout.block_insts(b).any(|i| {
+                pos.func.dfg.inst_values(i).any(|v| changed.contains(&pos.func.dfg.resolve_aliases(v)))
+            })
+        });
+        if base & -k == k && !outside_use {
+            pos.func.replace(vh_br).jump(vb, &[]);
+            pos.func.replace(latch).jump(ve, &[]);
+        }
+    }
     // Resume block: re-enter the scalar loop at the iteration's first
     // lane (`ivv`). `Step` params advance s per elapsed iteration —
     // `iters = (ivv - iv0) / step` (`ivv` is in iv units; for a pointer iv
@@ -7456,6 +7607,12 @@ fn maskcmp_on() -> bool {
 fn xargs_on() -> bool {
     static ON: pliron_cfg::EnvMemo<bool> =
         pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_XARGS", "1"));
+    *ON
+}
+
+fn onetrip_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_VEC_ONETRIP", "1"));
     *ON
 }
 

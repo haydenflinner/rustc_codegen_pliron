@@ -531,6 +531,35 @@ t_slpacc() {
   done
 }
 
+t_pngchunk() {
+  # png 0.18's encoder filters (`chunks_exact(32)`, a 32-iteration inner
+  # loop per chunk). PLIRON_SELKNOWN_PARAM gives the chunk its constant
+  # length through zip's `Option` join and folds its bounds checks ahead of
+  # `mintrip`, so loopvec sees a 32-trip loop; PLIRON_VEC_PHIROOT proves the
+  # output chunk (an outer loop's pointer into the `&mut [u8]`) disjoint from
+  # the inputs; PLIRON_VEC_ONETRIP drops the vector loop that runs once;
+  # PLIRON_A64_UHADD makes the Avg filter's floor average `uhadd`. Output
+  # equals stock rustc's and the model's (every bpp, every remainder, all
+  # 65536 Avg byte pairs) under the verifier with the knobs off and on; on
+  # aarch64 `avg`'s chunk loop is `uhadd` code without a runtime overlap test.
+  rustc --edition 2021 -O tests/pngchunk/main.rs -o $out/pngchunk-stock$exe || return 1
+  local e o
+  local on="PLIRON_SELKNOWN_PARAM=1 PLIRON_VEC_PHIROOT=1 PLIRON_VEC_ONETRIP=1 PLIRON_A64_UHADD=1"
+  for e in "X=0" "$on"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/pngchunk/main.rs -o $out/pngchunk$exe || return 1
+      diff <($out/pngchunk-stock$exe) <($out/pngchunk$exe) || { echo "pngchunk: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  env $on rustc $BE --edition 2021 -O --emit=obj tests/pngchunk/main.rs -o $out/pngchunk.o || return 1
+  local body
+  body=$(objdump -d --no-show-raw-insn $out/pngchunk.o | awk '$2 ~ /4main3avg>:/ {f=1; next} /^[0-9a-f]+ </{f=0} f')
+  echo "$body" | grep -q uhadd || { echo "pngchunk: avg has no uhadd" >&2; return 1; }
+  # The chunk loop comes first; the remainder loop after it may keep its own.
+  if echo "$body" | sed '/uhadd/q' | grep -q ccmp; then echo "pngchunk: avg's chunk loop keeps a runtime overlap test" >&2; return 1; fi
+}
+
 t_slpbytes() {
   # PLIRON_SLP_BYTES: image's `vertical_sample` accumulates the four
   # channels of an RGBA8 pixel read as one word (`channels4`'s `[255; 4]`
@@ -3277,6 +3306,7 @@ want a64tbl && t_a64tbl
 want pngfilt && t_pngfilt
 want slpacc && t_slpacc
 want slpbytes && t_slpbytes
+want pngchunk && t_pngchunk
 want frinta && t_frinta
 want cinc && t_cinc
 want sortfnptr && t_sortfnptr

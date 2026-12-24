@@ -5614,3 +5614,14 @@ plus the `fmov`), and `keep_c2` lets one of two or more instructions keep
 the pipeline's out-of-loop placement under the knob, as `ELABKEEP_C2`
 does for integer constants (`egraph/mod.rs` records its block). image's
 per-pixel `clamp(t, 0.0, 255.0)` rebuilt 255.0 four times a pixel.
+
+## aarch64 `uhadd` (2026-12-23, `PLIRON_A64_UHADD`, opt-in)
+
+`inst.isle`/`emit.rs`/`mod.rs`: `VecALUOp::Uhadd` (`uhadd`, the halving
+add with no rounding). `lower.isle`: `(a & b) + ((a ^ b) >> 1)` on a
+128-bit vector of 8-, 16- or 32-bit lanes (either operand order of the
+`iadd` and the `bxor`, priorities 90-93) is one `uhadd a, b`: the
+overflow-free average `(a + b) / 2` that png's Avg filter writes as
+`((a as u16 + b as u16) >> 1) as u8` and loopvec narrows to that form.
+`a64_uhadd_on` reads `PLIRON_A64_UHADD == "1"` (lowering, not a step: not
+in `stepcache::VENDOR_KNOBS`). Stanza `pngchunk` checks the instruction.

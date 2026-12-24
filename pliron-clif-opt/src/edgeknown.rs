@@ -699,6 +699,7 @@ pub fn selects(func: &mut Function) -> usize {
     let mut cfacts: Vec<(Value, bool, Block)> = Vec::new();
     let mut selconds: rustc_hash::FxHashSet<Value> = rustc_hash::FxHashSet::default();
     let implied = pliron_cfg::env_is("PLIRON_SELKNOWN_IMPL", "1");
+    let kparam = implied && selknown_param();
     if pliron_cfg::env_is("PLIRON_SELKNOWN_COND", "1") {
         for &b in &blocks {
             for i in func.layout.block_insts(b) {
@@ -844,6 +845,12 @@ pub fn selects(func: &mut Function) -> usize {
                 // Through single-edge join params (their argument dominates
                 // the join, so it dominates this use too).
                 let fv = if implied { crate::loopidiom::fwd_param(func, &cfg, rv) } else { rv };
+                if kparam
+                    && let Some(nv) = param_known(func, &cfg, &domtree, b, rv, &live, &clive)
+                {
+                    rmap.push((v, nv));
+                    continue;
+                }
                 if let Some(mut nv) = pick(fv) {
                     // A decided select's arm may be another decided select
                     // (zip of zips: one `Option` join per level).
@@ -888,6 +895,114 @@ pub fn selects(func: &mut Function) -> usize {
         }
     }
     n
+}
+
+/// `PLIRON_SELKNOWN_PARAM=1`: join parameters the facts of a region decide.
+fn selknown_param() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_SELKNOWN_PARAM", "1"));
+    *ON
+}
+
+/// The constant a join parameter `v` has wherever the condition facts
+/// `clive` (and the equality facts `live`) hold in `b`: every incoming edge
+/// of its block `j` whose guard does not contradict a fact passes the same
+/// constant `a`.
+/// A guard is the `brif` side that leads to the edge, directly or through
+/// up to four single-predecessor blocks. zip's `Option` join of
+/// `chunks_exact(32)`: `len = phi(0, 32)` on the iterator's `has_next`,
+/// which the loop body's region already knows, so the chunk's bounds checks
+/// read `i <u 32`.
+///
+/// Facts and the edge's guard must be about the same dynamic instance of a
+/// condition, and `a` must still be the value it was on the edge: each
+/// guard's condition and `a` are defined in blocks that strictly dominate
+/// `j`, and `j` dominates `b`. Then between the last entry to `j` and `b`
+/// neither is evaluated again (a path from `j` back to their block and on to
+/// `b` would give a path from the entry to `b` that skips `j`).
+fn param_known(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    domtree: &cranelift_codegen::dominator_tree::DominatorTree,
+    b: Block,
+    v: Value,
+    live: &[&((Value, Value), bool, Block)],
+    clive: &[&(Value, bool, Block)],
+) -> Option<Value> {
+    let cranelift_codegen::ir::ValueDef::Param(j, pi) = func.dfg.value_def(v) else { return None };
+    if Some(j) == func.layout.entry_block() || !domtree.block_dominates(j, b) {
+        return None;
+    }
+    let def_block = |x: Value| -> Option<Block> {
+        match func.dfg.value_def(x) {
+            cranelift_codegen::ir::ValueDef::Result(i, _) => func.layout.inst_block(i),
+            cranelift_codegen::ir::ValueDef::Param(bb, _) => Some(bb),
+            _ => None,
+        }
+    };
+    let sdom = |x: Value| def_block(x).is_some_and(|d| d != j && domtree.block_dominates(d, j));
+    // Whether the guard `(c, side)` contradicts a fact, `None` if `c` is
+    // defined where its instance could differ.
+    let dead = |c: Value, side: bool| -> Option<bool> {
+        let hit_c = clive.iter().any(|f| f.0 == c && f.1 != side);
+        let hit_e = eq_key(func, c).is_some_and(|(x, y, ne)| live.iter().any(|f| f.0 == (x, y) && f.1 != (ne == side)));
+        if hit_c || hit_e {
+            return Some(sdom(c)).filter(|&o| o).map(|_| true);
+        }
+        Some(false)
+    };
+    let mut common: Option<Value> = None;
+    let mut preds = 0;
+    let mut killed = 0;
+    for pred in cfg.pred_iter(j) {
+        preds += 1;
+        let dests = func.dfg.insts[pred.inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        for (di, d) in dests.iter().enumerate() {
+            if d.block(&func.dfg.value_lists) != j {
+                continue;
+            }
+            // The guard: this edge's own `brif` side, else the side of the
+            // `brif` the single-predecessor chain above `pred` hangs from.
+            let mut is_dead = false;
+            if let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[pred.inst] {
+                if bt.block(&func.dfg.value_lists) != bf.block(&func.dfg.value_lists) {
+                    is_dead = dead(func.dfg.resolve_aliases(arg), di == 0) == Some(true);
+                }
+            } else {
+                let mut cur = pred.block;
+                for _ in 0..4 {
+                    let mut ps = cfg.pred_iter(cur);
+                    let (Some(up), None) = (ps.next(), ps.next()) else { break };
+                    if let InstructionData::Brif { arg, blocks: [bt, bf], .. } = func.dfg.insts[up.inst] {
+                        let (tb, fb) = (bt.block(&func.dfg.value_lists), bf.block(&func.dfg.value_lists));
+                        if tb != fb {
+                            is_dead = dead(func.dfg.resolve_aliases(arg), tb == cur) == Some(true);
+                        }
+                        break;
+                    }
+                    cur = up.block;
+                }
+            }
+            if is_dead {
+                killed += 1;
+                continue;
+            }
+            let BlockArg::Value(a) = d.args(&func.dfg.value_lists).nth(pi as usize)? else { return None };
+            let a = func.dfg.resolve_aliases(a);
+            match common {
+                None => common = Some(a),
+                Some(c) if same_val(func, c, a) => {}
+                _ => return None,
+            }
+        }
+    }
+    let a = common?;
+    // Constants only: any other argument would be live across the join
+    // next to the parameter its other uses keep.
+    if preds < 2 || killed == 0 || a == v || !sdom(a) || iconst(func, a).is_none() {
+        return None;
+    }
+    Some(a)
 }
 
 /// `PLIRON_SELKNOWN_VEC=1`: `PLIRON_SELKNOWN_COND`'s fold, only for loop

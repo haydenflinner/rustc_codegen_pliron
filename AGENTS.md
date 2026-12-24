@@ -947,6 +947,28 @@ time, memory, code size, stack frames) in ~20 min and writes
   constant. image's `get_pixel`/`put_pixel` on every resampler tap: image
   exact 1.1549x -> 1.1077x; held-out within noise. Tests
   `pliron-clif-opt/tests/rangechk.rs`.
+- `PLIRON_SELKNOWN_PARAM`, `PLIRON_VEC_PHIROOT`, `PLIRON_VEC_ONETRIP`,
+  `PLIRON_A64_UHADD` (opt-in, 2026-12-23; png 0.17's `chunks_exact(32)`
+  unfilter loops). `SELKNOWN_PARAM` (`edgeknown::param_known`, inside
+  `selknown`'s implied mode): a join parameter whose incoming edges, but
+  for those a fact live at the use contradicts (each edge's guard a `brif`
+  side found at most four single-predecessor blocks up, its condition
+  defined strictly above the join), all pass one constant is that constant
+  (zip's `Option` join gives a chunk length `phi(0, 32)`; mintrip split the
+  32-trip loop 31+1 and loopvec refused it). `PHIROOT`: loopvec's
+  disjointness test also follows a stream's root through outer-loop header
+  parameters to the one object every entry and back edge is based on
+  (`based_obj`: the current and previous row pointers, both stepped from
+  their own slices), so no runtime alias check. `ONETRIP`: a countdown
+  vector loop with a constant trip of exactly one vector group runs its
+  body once with no header test or back edge. `A64_UHADD` (vendored
+  aarch64 lowering): `(a & b) + ((a ^ b) >> 1)` on 8/16/32-bit lanes is one
+  `uhadd` (Avg). Repro (sub + avg, 20k rows): 724M -> 354M instructions,
+  LLVM 347M; image exact 1.1077x -> 1.0941x; held-out flat (compression
+  -0.018%, blind-sig -0.014%, the rest within 0.002%). Without the
+  constants-only rule and with a `vrp` ahead of `mintrip`, json +1.8%.
+  Tests `pliron-clif-opt/tests/selknown_param.rs`, stanza `pngchunk`;
+  `docs/history/2026-12-23-png-chunk-vec.md`.
 - `PLIRON_MERGEFN` (default on since 2026-12-22, `=0` off; ELF and Mach-O) — LLVM's
   `MergeFunctions` with aliases at emission (`lower.rs` `merge_plan`): a
   function whose bytes, relocations, alignment, unwind instructions and

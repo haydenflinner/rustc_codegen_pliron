@@ -2783,6 +2783,13 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
         *ON.get_or_init(|| std::env::var("PLIRON_LDZEXT").as_deref() != Ok("0"))
     }
 
+    /// PLIRON (`PLIRON_A64_UHADD=1`, opt-in): `(a & b) + ((a ^ b) >> 1)`
+    /// on vector lanes of at most 32 bits is `uhadd`.
+    fn a64_uhadd_on(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("PLIRON_A64_UHADD").as_deref() == Ok("1"))
+    }
+
     /// PLIRON (`PLIRON_CMN`, default on): `cmp x, -c` -> `cmn x, c`.
     fn cmn_on(&mut self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -2037,6 +2037,8 @@
     (Smax)
     ;; Unsigned rounding halving add
     (Urhadd)
+    ;; PLIRON: unsigned halving add (`PLIRON_A64_UHADD`)
+    (Uhadd)
     ;; Floating-point add
     (Fadd)
     ;; Floating-point subtract
