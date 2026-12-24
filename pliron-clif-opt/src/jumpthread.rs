@@ -475,10 +475,13 @@ impl Users {
 /// `Users` answered block by block until the scans cost what one
 /// `Users::build` would (the function's instruction count), then built:
 /// `round`'s queries in a late round touch a few region blocks, not the
-/// whole function. Same answers as `Users::contains`.
+/// whole function. Same answers as `Users::contains`. A use block is
+/// scanned once for every block it reads from (`round_reuse` asks about
+/// one region block for many candidate blocks, and `func` does not
+/// change while it asks).
 struct UsersLazy {
     full: Option<Users>,
-    memo: FxHashMap<(Block, Block), bool>,
+    memo: FxHashMap<Block, Vec<Block>>,
     work: usize,
 }
 
@@ -495,8 +498,8 @@ impl UsersLazy {
         if def_b == use_b {
             return false;
         }
-        if let Some(&r) = self.memo.get(&(def_b, use_b)) {
-            return r;
+        if let Some(r) = self.memo.get(&use_b) {
+            return r.binary_search_by_key(&def_b.as_u32(), |x| x.as_u32()).is_ok();
         }
         if self.work > func.dfg.num_insts() {
             let u = Users::build(func);
@@ -509,29 +512,33 @@ impl UsersLazy {
             ValueDef::Param(b, _) => Some(b),
             _ => None,
         };
-        let mut r = false;
-        'scan: for inst in func.layout.block_insts(use_b) {
+        let mut defs: Vec<Block> = Vec::new();
+        let mut note = |v: Value| {
+            if let Some(d) = def_block(v)
+                && d != use_b
+            {
+                defs.push(d);
+            }
+        };
+        for inst in func.layout.block_insts(use_b) {
             self.work += 1;
             for &v in func.dfg.inst_args(inst) {
-                if def_block(v) == Some(def_b) {
-                    r = true;
-                    break 'scan;
-                }
+                note(v);
             }
             for bc in func.dfg.insts[inst]
                 .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
             {
                 for a in bc.args(&func.dfg.value_lists) {
-                    if let BlockArg::Value(v) = a
-                        && def_block(v) == Some(def_b)
-                    {
-                        r = true;
-                        break 'scan;
+                    if let BlockArg::Value(v) = a {
+                        note(v);
                     }
                 }
             }
         }
-        self.memo.insert((def_b, use_b), r);
+        defs.sort_unstable_by_key(|x| x.as_u32());
+        defs.dedup();
+        let r = defs.binary_search_by_key(&def_b.as_u32(), |x| x.as_u32()).is_ok();
+        self.memo.insert(use_b, defs);
         r
     }
 }
