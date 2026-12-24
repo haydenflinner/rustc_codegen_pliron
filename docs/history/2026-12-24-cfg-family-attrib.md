@@ -89,15 +89,16 @@ is one run each (noise about +-3.5G):
 | `304783a5` edgespec | a cone keeps only uses whose def block is not a cone dominator, one per def; each block's uses decoded once | 2051.23G |
 | `b4a4c94b` webmerge_ctx | `param_drops` as a set; phase C class leaders by hash (was O(surv^2)) | 2047.69G, 2045.48G |
 | `33eab4d8` diff_b | the param-pair chase walks predecessor edges in place (no `edges_to` Vec per node, one branch decode per edge) | 2044.37G |
-| `8c439af4` webmerge_ctx | no `apply_param_drops` (alias flattening and a whole-function use rewrite) when nothing is dropped | 2044.96G |
+| `8c439af4` webmerge_ctx | no `apply_param_drops` when nothing is dropped; reverted in `50528b6b`: dead code (`webmerge_ctx` returns earlier when nothing is dropped) | 2044.96G |
 | `9a873200` jumpthread | jumpthread's lazy users index scans a use block once for all def blocks | 2045.44G |
 | `e290c519` edgespec | `compute_cone`'s three per-cone hash tables become stamped `SecondaryMap`s | 2039.29G |
 
 Base reran at 2066.24G and 2068.59G (mean of three 2067.0G), es2 at
-2052.23G: one polars run is good to about +-1.5G, so `8c439af4` and the
-UsersLazy change are within noise there; their profile deltas are real
-(UsersLazy::contains 6.06G -> 4.63G, round_reuse 27.2G -> 25.3G) and
-`8c439af4` is -1.0% on the local heavy-webmerge trio. Total 2067.0G ->
+2052.23G: one polars run is good to about +-1.5G, so the UsersLazy
+change is within noise there; its profile delta is real
+(UsersLazy::contains 6.06G -> 4.63G, round_reuse 27.2G -> 25.3G). The
+local `clif-check bench` on three functions moves about +-1% between
+identical runs, which is how `8c439af4` looked like -1.0%. Total 2067.0G ->
 2039.3G, -1.34%, output hash unchanged throughout.
 
 Locally: clcg tailmergep step 626 -> 419 ms; the three heaviest polars
