@@ -89,11 +89,11 @@ is one run each (noise about +-3.5G):
 | `304783a5` edgespec | a cone keeps only uses whose def block is not a cone dominator, one per def; each block's uses decoded once | 2051.23G |
 | `b4a4c94b` webmerge_ctx | `param_drops` as a set; phase C class leaders by hash (was O(surv^2)) | 2047.69G, 2045.48G |
 | `33eab4d8` diff_b | the param-pair chase walks predecessor edges in place (no `edges_to` Vec per node, one branch decode per edge) | 2044.37G |
-| `8c439af4` webmerge_ctx | no `apply_param_drops` when nothing is dropped; reverted in `50528b6b`: dead code (`webmerge_ctx` returns earlier when nothing is dropped) | 2044.96G |
+| `8c439af4` webmerge_ctx | no `apply_param_drops` when nothing is dropped; reverted in `5ed5b8f0`: dead code (`webmerge_ctx` returns earlier when nothing is dropped) | 2044.96G |
 | `9a873200` jumpthread | jumpthread's lazy users index scans a use block once for all def blocks | 2045.44G |
 | `e290c519` edgespec | `compute_cone`'s three per-cone hash tables become stamped `SecondaryMap`s | 2039.29G, 2036.60G |
-| `66b3c20a` webmerge_ctx | phase C computes signatures only for members of classes with two or more slots (refinement only splits), `key_rep`'s slot test through the slot map | 2034.96G, 2035.38G |
-| fold_const_branches | its second eval pass only when some arg is defined after its use in layout | 2031.66G, 2030.75G |
+| `a95c8e01` webmerge_ctx | phase C computes signatures only for members of classes with two or more slots (refinement only splits), `key_rep`'s slot test through the slot map | 2034.96G, 2035.38G |
+| `0a27ed78` fold_const_branches | its second eval pass only when some arg is defined after its use in layout | 2031.66G, 2030.75G |
 
 Base reran at 2066.24G and 2068.59G (mean of three 2067.0G), es2 at
 2052.23G: one polars run is good to about +-1.5G, so the UsersLazy
@@ -107,12 +107,30 @@ Locally: clcg tailmergep step 626 -> 419 ms; the three heaviest polars
 webmerge functions 5.55G -> 5.33G (webmerge_ctx) -> 5.21G (diff_b)
 instructions.
 
-Profile at `e290c519` (polars, same method) against the base:
+Profile (polars, same method) against the base:
 
-| item | base | now |
-|---|---|---|
-| jumpthread::run_rnn_cd | 93.7G | 90.4G |
-| webmerge_ctx | 81.3G | 74.3G |
-| of it `diff_b` | 14.1G | 11.3G |
-| edgespec::run | 34.7G | 21.2G |
-| tailmergep | 16.1G | 9.3G |
+| item | base | `e290c519` | `0a27ed78` |
+|---|---|---|---|
+| jumpthread::run_rnn_cd | 93.7G | 90.4G | 91.3G |
+| webmerge_ctx | 81.3G | 74.3G | 72.6G |
+| of it `diff_b` | 14.1G | 11.3G | |
+| edgespec::run | 34.7G | 21.2G | 21.8G |
+| tailmergep | 16.1G | 9.3G | 9.2G |
+| const_sweep (cparm, sameargs) | 12.3G | | 10.2G |
+
+## What is left without changing output
+
+The remaining cost is whole-function work repeated per round, each
+pass already linear and already skipping what its staleness flags
+allow: jumpthread's `remove_dead_params_bl` (5.4G self), trivp's
+operand cones (4.0G), `dominated_conds` (3.2G), the per-round CFG and
+domtree (`Cd::get`, about 9G), NonNull's seed fixpoint (3.3G self);
+webmerge_ctx's per-call `facts_cfg`/`web_nf_facts`/`canon_map_facts`
+(about 10G, whole-function even on a dirty round) and its
+`resolve_all_aliases` + use rewrite on every committing call (about
+4G). None of these has a constant-factor fix left of the size of the
+ones above; making them incremental (facts per dirty region, CFG and
+domtree updated per edit) is exact in principle but a rewrite of each.
+The lever with the most behind it changes output: fewer jumpthread
+rounds by applying non-overlapping repair threads together, which the
+coordinator kept opt-in for later.
