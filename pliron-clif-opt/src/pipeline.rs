@@ -3503,6 +3503,13 @@ fn s_licm(p: &mut Pipe, an: &mut Analysis) -> usize {
             an.invalidate(&p.clctx.func);
         }
     }
+    // No loop, nothing to hoist: `run_spec` would build the function-wide
+    // escape and provenance analyses (and this step the live regions)
+    // before finding the loop list empty and returning 0. 71% of
+    // polars_core's functions have no loop.
+    if an.cfg_dt_la(&p.clctx.func).la.loops().next().is_none() {
+        return 0;
+    }
     let breg_now = live_block_region(p);
     let no_nocap = FxHashMap::default();
     let mut speculated: FxHashMap<Inst, (Block, bool)> = FxHashMap::default();
