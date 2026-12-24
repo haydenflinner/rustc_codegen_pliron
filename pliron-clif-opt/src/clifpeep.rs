@@ -6493,7 +6493,11 @@ pub fn webmerge_ctx(
     }
     let n = param_drops.len();
     let temit = wmprof.then(std::time::Instant::now);
-    apply_param_drops(func, pmap.clone(), arg_drops, param_drops);
+    // Nothing to commit: `apply_param_drops` would only flatten alias
+    // chains and rewrite every use to itself.
+    if !(pmap.is_empty() && arg_drops.is_empty() && param_drops.is_empty()) {
+        apply_param_drops(func, pmap.clone(), arg_drops, param_drops);
+    }
     let demit = temit.map_or(std::time::Duration::ZERO, |t| t.elapsed());
     if wmprof {
         if pliron_cfg::tracing_on() {
