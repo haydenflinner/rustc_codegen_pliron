@@ -136,7 +136,8 @@ fn compare(func: &Function, i: Inst) -> Option<(IntCC, Op, Op, u32)> {
 }
 
 /// Decide `cc a b` from the edge's facts (`own` first, then the chain).
-fn decide(func: &Function, facts: &[Fact], own: Option<(Value, bool)>, at: u32, cc: IntCC, a: Op, b: Op, bits: u32) -> Option<bool> {
+#[allow(clippy::too_many_arguments)]
+fn decide(func: &Function, facts: &[Fact], own: Option<(Value, bool)>, at: u32, cc: IntCC, a: Op, b: Op, bits: u32, strict: bool) -> Option<bool> {
     if let Some(r) = direct(cc, a, b, bits) {
         return Some(r);
     }
@@ -177,12 +178,30 @@ fn decide(func: &Function, facts: &[Fact], own: Option<(Value, bool)>, at: u32, 
                 return Some(!val);
             }
         }
+        let same = (x, y) == (a, b) || (x, y) == (b, a);
+        // `strict` (`joincmp2`): a known strict order of the pair (`x <u y`
+        // true, or `x u>= y` false) says the two differ.
+        if strict && same && matches!(cc, IntCC::Equal | IntCC::NotEqual) {
+            let lt = matches!(
+                cc2,
+                IntCC::UnsignedLessThan | IntCC::UnsignedGreaterThan | IntCC::SignedLessThan | IntCC::SignedGreaterThan
+            );
+            let ge = matches!(
+                cc2,
+                IntCC::UnsignedLessThanOrEqual
+                    | IntCC::UnsignedGreaterThanOrEqual
+                    | IntCC::SignedLessThanOrEqual
+                    | IntCC::SignedGreaterThanOrEqual
+            );
+            if (lt && val) || (ge && !val) {
+                return Some(cc == IntCC::NotEqual);
+            }
+        }
         let eq = match (cc2, val) {
             (IntCC::Equal, true) | (IntCC::NotEqual, false) => true,
             (IntCC::Equal, false) | (IntCC::NotEqual, true) => false,
             _ => continue,
         };
-        let same = (x, y) == (a, b) || (x, y) == (b, a);
         if same {
             if eq {
                 return Some(on_equal(cc));
@@ -212,6 +231,13 @@ fn decide(func: &Function, facts: &[Fact], own: Option<(Value, bool)>, at: u32, 
 }
 
 pub fn run(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree) -> usize {
+    run_with(func, cfg, dt, false)
+}
+
+/// `run`, and with `strict` a known strict order of a compare's operands
+/// (`i <u n` on the edge) also decides `i == n` (step `joincmp2`,
+/// `PLIRON_JOINCMP_LATE`).
+pub fn run_with(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree, strict: bool) -> usize {
     // Candidates: compares on a block parameter.
     let mut cands: Vec<(Inst, Block)> = Vec::new();
     for b in func.layout.blocks() {
@@ -309,7 +335,7 @@ pub fn run(func: &mut Function, cfg: &ControlFlowGraph, dt: &DominatorTree) -> u
                 };
                 // A `brif` naming `j` on both sides decides nothing.
                 let own = own_arg.filter(|_| dests.iter().filter(|x| x.block(&func.dfg.value_lists) == j).count() == 1).map(|c| (c, d == 0));
-                match decide(func, &facts, own, at, cc, a2, o2, bits) {
+                match decide(func, &facts, own, at, cc, a2, o2, bits, strict) {
                     Some(r) if verdict.is_none_or(|v| v == r) => verdict = Some(r),
                     _ => {
                         ok = false;

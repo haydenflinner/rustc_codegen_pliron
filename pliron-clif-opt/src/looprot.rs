@@ -8,7 +8,7 @@
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::CondCode;
-use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Value};
+use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Value, ValueDef};
 use cranelift_codegen::loop_analysis::LoopAnalysis;
 use crate::vmap::VMap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -18,18 +18,39 @@ const MAX_ROTATIONS: usize = 256;
 /// Loop blocks walked to find calls before a multi-latch rotation.
 const MAX_BODY_WALK: usize = 256;
 
+/// The two header-chain rules, which the pipeline decides per target
+/// (`PLIRON_LOOPROT_XPRED` / `PLIRON_LOOPROT_SUCCSINK`, `=1` any target,
+/// `_A64=1` aarch64): see `rotate` and `sink_to_succ`.
+#[derive(Clone, Copy, Default)]
+pub struct Chain {
+    pub xpred: bool,
+    pub succsink: bool,
+}
+
+impl Chain {
+    /// The knobs as set (`=1`; filetests and `run_with`).
+    pub fn from_env() -> Self {
+        Chain {
+            xpred: pliron_cfg::env_is("PLIRON_LOOPROT_XPRED", "1"),
+            succsink: pliron_cfg::env_is("PLIRON_LOOPROT_SUCCSINK", "1"),
+        }
+    }
+}
+
 pub fn run(
     func: &mut Function,
     an: &mut crate::pipeline::Analysis,
     derived: &mut VMap<Value>,
     prof: &FxHashMap<Block, u64>,
+    chain: Chain,
 ) -> usize {
-    run_with(
+    run_chain(
         func,
         an,
         derived,
         pliron_cfg::env_is("PLIRON_LOOPROT_SINK", "1"),
         prof,
+        chain,
     )
 }
 
@@ -42,6 +63,17 @@ pub fn run_with(
     derived: &mut VMap<Value>,
     sink: bool,
     prof: &FxHashMap<Block, u64>,
+) -> usize {
+    run_chain(func, an, derived, sink, prof, Chain::from_env())
+}
+
+fn run_chain(
+    func: &mut Function,
+    an: &mut crate::pipeline::Analysis,
+    derived: &mut VMap<Value>,
+    sink: bool,
+    prof: &FxHashMap<Block, u64>,
+    chain: Chain,
 ) -> usize {
     // Each block is evaluated once, in layout order: re-scanning let cloned
     // headers created by earlier rotations starve late-layout loops (e.g.
@@ -62,6 +94,7 @@ pub fn run_with(
     // the pipeline; nested loops keep their own innermost loop and
     // remain candidates (`PLIRON_LOOPROT_ONCE=0` restores the cascade).
     let once = pliron_cfg::env_is("PLIRON_LOOPROT_ONCE", "1");
+    let succsink = chain.succsink;
     let mut n = 0;
     let blocks: Vec<Block> = func.layout.blocks().collect();
     for h in blocks {
@@ -133,9 +166,12 @@ pub fn run_with(
             if sink && sink_to_latch(func, an, h) > 0 {
                 an.invalidate(func);
             }
+            if succsink && sink_to_succ(func, an, h) > 0 {
+                an.invalidate(func);
+            }
             let u = an.uses(func);
             let (cfg, domtree) = an.cfg_dt(func);
-            if rotate(func, cfg, domtree, h, derived, &u) {
+            if rotate(func, cfg, domtree, h, derived, &u, chain.xpred) {
                 n += 1;
                 if once && let Some(members) = members {
                     an.looprot_body.extend(members);
@@ -373,6 +409,142 @@ fn sink_to_latch(func: &mut Function, an: &mut crate::pipeline::Analysis, h: Blo
     for &i in &moves {
         func.layout.remove_inst(i);
         func.layout.insert_inst(i, li);
+    }
+    moves.len()
+}
+
+/// `PLIRON_LOOPROT_SUCCSINK` (opt-in): before rotating, a pure header
+/// instruction whose every use lies in the region of one successor that
+/// only `h` enters moves to the top of that successor. Left in `h`, the
+/// rotation makes it a carried parameter recomputed in every latch copy:
+/// the slice offset `s = i * 4` behind `&src[s..s + 4]` became a param that
+/// `rangechk` no longer reads as a multiple of 4, and the two-compare check
+/// stayed (`filter_symmetric_row`).
+fn sink_to_succ(func: &mut Function, an: &mut crate::pipeline::Analysis, h: Block) -> usize {
+    let Some(t) = func.layout.last_inst(h) else {
+        return 0;
+    };
+    let InstructionData::Brif { blocks, .. } = &func.dfg.insts[t] else {
+        return 0;
+    };
+    let pool = &func.dfg.value_lists;
+    let succ = [blocks[0].block(pool), blocks[1].block(pool)];
+    let mut moving: FxHashMap<Inst, usize> = FxHashMap::default();
+    {
+        let u = an.uses(func);
+        let (cfg, domtree) = an.cfg_dt(func);
+        // One latch only: a multi-latch loop rotates only when its header
+        // has no live-out work (see `rotate`), and sinking that work would
+        // lift the guard (core's `Decimal` shift loops: std weighted +4.7k
+        // in each `f32`/`f64` `FromStr`).
+        if cfg.pred_iter(h).filter(|p| domtree.block_dominates(h, p.block)).count() != 1 {
+            return 0;
+        }
+        // Only a successor with `h` as its single predecessor (once, not
+        // both `brif` arms) can take the instruction at its top.
+        let sole: [bool; 2] = [0, 1].map(|s| {
+            succ[s] != h
+                && succ[0] != succ[1]
+                && cfg.pred_iter(succ[s]).count() == 1
+                && func.dfg.block_params(succ[s]).is_empty()
+        });
+        if !sole[0] && !sole[1] {
+            return 0;
+        }
+        // Only toward a successor that also leads into the other one (the
+        // cross-predecessor exit `PLIRON_LOOPROT_XPRED` rotates around): a
+        // loop that rotates anyway gets nothing from the move, and moved
+        // operands' longer lifetimes cost spills in brotli's literal-cost
+        // and zopfli loops (rust-compression +0.33%, then +0.15% with any
+        // multi-predecessor exit).
+        let sole: [bool; 2] = [0, 1].map(|s| {
+            sole[s] && cfg.pred_iter(succ[1 - s]).any(|p| p.block != h && domtree.block_dominates(succ[s], p.block))
+        });
+        if !sole[0] && !sole[1] {
+            return 0;
+        }
+        // What the back edge carries: the latch's arguments to `h`. The
+        // iterator advance (`i + 1`, a zip's `select`s, which are refused
+        // below) stays in `h`, where the rotation turns it into the latch
+        // copy's next state; num-bigint-dig's `montgomery` limb loop lost
+        // its post-incremented pointer when it moved (blind-sig +28%).
+        let carried: FxHashSet<Value> = {
+            let l = cfg.pred_iter(h).find(|p| domtree.block_dominates(h, p.block)).unwrap();
+            func.dfg.inst_values(l.inst).map(|v| func.dfg.resolve_aliases(v)).collect()
+        };
+        let insts: Vec<Inst> = func.layout.block_insts(h).collect();
+        for &i in insts.iter().rev() {
+            let op = func.dfg.insts[i].opcode();
+            if op.is_branch()
+                || op.is_terminator()
+                || op.is_call()
+                || op.can_load()
+                || op.can_store()
+                || op.can_trap()
+                || op.other_side_effects()
+                || op == Opcode::Select
+            {
+                continue;
+            }
+            let rs = func.dfg.inst_results(i);
+            if rs.is_empty() || rs.iter().any(|r| carried.contains(&func.dfg.resolve_aliases(*r))) {
+                continue;
+            }
+            // The side every use is on: a use in a moving instruction counts
+            // as that instruction's side, any other use must be in a block
+            // `succ[s]` dominates (not `h`, not the terminator).
+            let mut side: Option<usize> = None;
+            let mut ok = true;
+            'r: for &r in rs {
+                let s = u.sites(r);
+                if s.is_empty() {
+                    ok = false;
+                    break;
+                }
+                for &(b, j) in s {
+                    let js = if let Some(&k) = moving.get(&j) {
+                        Some(k)
+                    } else if b == h {
+                        None
+                    } else {
+                        (0..2).find(|&k| sole[k] && domtree.block_dominates(succ[k], b))
+                    };
+                    match (js, side) {
+                        (None, _) => {
+                            ok = false;
+                            break 'r;
+                        }
+                        (Some(k), None) => side = Some(k),
+                        (Some(k), Some(s0)) if k != s0 => {
+                            ok = false;
+                            break 'r;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if ok && let Some(k) = side {
+                moving.insert(i, k);
+            }
+        }
+    }
+    if moving.is_empty() {
+        return 0;
+    }
+    // Each goes before the successor's original first instruction, so the
+    // moved ones keep their header order.
+    let anchor = succ.map(|s| func.layout.first_inst(s));
+    let moves: Vec<Inst> = func.layout.block_insts(h).filter(|i| moving.contains_key(i)).collect();
+    for &i in &moves {
+        let k = moving[&i];
+        if pliron_cfg::tracing_on() && tracing::enabled!(target: "pliron::looprot", tracing::Level::DEBUG) {
+            tracing::debug!(target: "pliron::looprot", "looprot {h}: succsink to {}: {}", succ[k], func.dfg.display_inst(i));
+        }
+        func.layout.remove_inst(i);
+        match anchor[k] {
+            Some(f) => func.layout.insert_inst(i, f),
+            None => func.layout.append_inst(i, succ[k]),
+        }
     }
     moves.len()
 }
@@ -624,6 +796,7 @@ fn rotate(
     h: Block,
     derived: &mut VMap<Value>,
     useidx: &crate::uses::Uses,
+    xpred: bool,
 ) -> bool {
     let t = func.layout.last_inst(h).unwrap();
     let InstructionData::Brif { blocks, .. } = func.dfg.insts[t] else {
@@ -736,6 +909,56 @@ fn rotate(
         }
     }
 
+    // `PLIRON_LOOPROT_XPRED` (opt-in): a pred of `succ[side]` inside the
+    // other successor's region, neither `h` nor a latch: the second test of
+    // a header chain. `take(n)` over a slice iterator, once `jtr0` threads
+    // its `Option` join, is `h: n == 0 -> E` and `succ1: p == end -> E`, both
+    // to the exit `E`, which reads the loop's accumulators. Such an edge
+    // passes the other region's copy of each needed value: every path from
+    // the last entry into `succ[other]` to the pred runs no copy of `h` (a
+    // path through a latch copy re-enters `succ[0]` or `succ[1]`, and one
+    // into `succ[side]` would reach the pred around `succ[other]`), so the
+    // value that region's param holds is the current one. The other region
+    // gets a param for each need the edge cannot reuse a slot for.
+    let mut cross: [Vec<Inst>; 2] = [Vec::new(), Vec::new()];
+    if xpred {
+        for side in 0..2 {
+            let other = 1 - side;
+            for p in cfg.pred_iter(succ[side]) {
+                if p.block == h
+                    || ls.iter().any(|l| l.block == p.block)
+                    || !domtree.is_reachable(p.block)
+                    || !domtree.block_dominates(succ[other], p.block)
+                    || !matches!(
+                        func.dfg.insts[p.inst],
+                        InstructionData::Jump { .. } | InstructionData::Brif { .. }
+                    )
+                {
+                    continue;
+                }
+                if !cross[side].contains(&p.inst) {
+                    cross[side].push(p.inst);
+                }
+            }
+        }
+        // A need moved into `need[other]` may in turn have to reach the
+        // other side's cross preds: at most a few rounds (two sides).
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for side in 0..2 {
+                if cross[side].is_empty() {
+                    continue;
+                }
+                let add: Vec<Value> =
+                    need[side].iter().copied().filter(|v| !harm[side].contains_key(v)).collect();
+                for v in add {
+                    changed |= need[1 - side].insert(v);
+                }
+            }
+        }
+    }
+
     // Every non-`h` edge into `succ[side]` survives rotation: latch
     // clones carry each `v` by construction (they clone `h`'s arm), a
     // dead residual `brif` arm takes an appended arg, and anything else —
@@ -774,6 +997,24 @@ fn rotate(
             && cfg.pred_iter(succ[side]).all(|p| {
                 if p.block == h || ls.iter().any(|l| l.block == p.block) {
                     return true;
+                }
+                // A cross pred takes an appended arg for a new param; a
+                // reused slot must already carry `v` (its use in the pred's
+                // branch is then rewritten to the other region's copy).
+                if cross[side].contains(&p.inst) {
+                    return func.dfg.insts[p.inst]
+                        .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+                        .iter()
+                        .filter(|b| b.block(&func.dfg.value_lists) == succ[side])
+                        .all(|b| {
+                            need[side].iter().all(|&v| match harm[side].get(&v) {
+                                Some(&r) => b.args(&func.dfg.value_lists).nth(r).is_some_and(|a| {
+                                    matches!(a, BlockArg::Value(x)
+                                        if func.dfg.resolve_aliases(x) == func.dfg.resolve_aliases(v))
+                                }),
+                                None => true,
+                            })
+                        });
                 }
                 func.dfg
                     .insts[p.inst]
@@ -841,6 +1082,22 @@ fn rotate(
                     }
                 }
             }
+        }
+    }
+    // Cross preds pass the other region's copy of each appended need.
+    for side in 0..2 {
+        for &pi in &cross[side] {
+            let vals: Vec<Value> = order[side].iter().map(|v| repl[1 - side][v]).collect();
+            let dfg = &mut func.dfg;
+            let mut data = dfg.insts[pi];
+            for b in data.branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables) {
+                if b.block(&dfg.value_lists) == succ[side] {
+                    for &x in &vals {
+                        b.append_argument(x, &mut dfg.value_lists);
+                    }
+                }
+            }
+            dfg.insts[pi] = data;
         }
     }
     for (i, side) in users {

@@ -402,6 +402,37 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Like `collect` but accepts any `*.clif` — `PLIRON_CORPUS` dumps use a
 /// flat `<name>.<n>.clif` layout rather than per-fn `before.clif` dirs.
+/// `CLIF_CHECK_TABLES=<index>:<hex>[,<index>:<hex>..]`: the bytes of
+/// immutable globals `u1:<index>` (as the corpus file's `diffcheck-syms`
+/// line names them), for steps that read constant tables
+/// (`Pipe::const_tables`: `bytescan`, `memcmpk`). The backend passes them;
+/// a corpus does not record them, so without this those steps do nothing
+/// here. A byte list may be `idx:z256;34=1;38=2` (256 zeros, then sets).
+static CHECK_TABLES: std::sync::LazyLock<rustc_hash::FxHashMap<u32, std::sync::Arc<[u8]>>> =
+    std::sync::LazyLock::new(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        let Ok(s) = std::env::var("CLIF_CHECK_TABLES") else { return m };
+        for ent in s.split(',').filter(|e| !e.is_empty()) {
+            let (idx, body) = ent.split_once(':').expect("CLIF_CHECK_TABLES: index:bytes");
+            let idx: u32 = idx.parse().expect("CLIF_CHECK_TABLES: index");
+            let mut bytes: Vec<u8> = Vec::new();
+            for part in body.split(';') {
+                if let Some(n) = part.strip_prefix('z') {
+                    bytes.resize(n.parse().expect("CLIF_CHECK_TABLES: zN"), 0);
+                } else if let Some((at, v)) = part.split_once('=') {
+                    let at: usize = at.parse().expect("CLIF_CHECK_TABLES: at");
+                    bytes[at] = v.parse().expect("CLIF_CHECK_TABLES: value");
+                } else {
+                    for k in (0..part.len()).step_by(2) {
+                        bytes.push(u8::from_str_radix(&part[k..k + 2], 16).expect("CLIF_CHECK_TABLES: hex"));
+                    }
+                }
+            }
+            m.insert(idx, bytes.into());
+        }
+        m
+    });
+
 fn collect_clif(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -568,7 +599,7 @@ fn with_pipe_lts<R>(
     let wasm_mode = pliron_cfg::env_is("PLIRON_CLIF_WASM", "1");
     pliron_clif_opt::diffcheck::set_ptr32(wasm_mode);
     let mut p = Pipe {
-        const_tables: &pipeline::EMPTY_TABLES,
+        const_tables: &CHECK_TABLES,
         region_nn: &region_nn,
         fact_bits: &mut fact_bits,
         clctx: &mut clctx,

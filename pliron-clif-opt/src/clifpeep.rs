@@ -4210,6 +4210,113 @@ pub fn coldargs(func: &mut Function, copy: bool) -> usize {
     n
 }
 
+/// `PLIRON_COLDREMAT` (opt-in, step `coldremat` ahead of `panicstub`): a
+/// cold block's operand `a = op x, K` defined in a hot block (a slice
+/// bound's `i * 4` or `i * 4 + 4` that the panic reports) is rebuilt in the
+/// cold block from a disguised copy of `x`, so a hot `a` whose other uses
+/// fold into a shifted operand or an addressing mode dies: image's
+/// `filter_symmetric_row` ran `lsl x20, x21, #2` per tap for the panic's
+/// start index only. The copy is `iadd x, umulhi(0, 1)` as in `coldargs`
+/// (no egraph rule folds it, so the late egraph does not merge the rebuilt
+/// `a` with the hot one; aarch64 emits a register copy at most). One level
+/// only: `x` stays live in the hot code anyway.
+pub fn cold_remat(func: &mut Function) -> usize {
+    // Only where the hot def can then die: no hot use is left, or the def
+    // is a constant shift whose hot uses all take a shifted operand on
+    // aarch64 (`orr x, y, z, lsl #2`, `[x, z, lsl #2]` through the add).
+    // Otherwise the cold copy is only code size.
+    let uses = crate::uses::Uses::new(func);
+    let worth = |func: &Function, v: Value, op: Opcode| {
+        uses.sites(v).iter().filter(|&&(b, _)| !func.layout.is_cold(b)).all(|&(_, j)| {
+            op == Opcode::Ishl
+                && matches!(
+                    func.dfg.insts[j].opcode(),
+                    Opcode::Iadd | Opcode::Isub | Opcode::Bor | Opcode::Band | Opcode::Bxor | Opcode::Icmp
+                )
+        })
+    };
+    let mut n = 0;
+    for b in func.layout.blocks().collect::<Vec<_>>() {
+        if !func.layout.is_cold(b) {
+            continue;
+        }
+        let mut done: FxHashMap<Value, Value> = FxHashMap::default();
+        let mut zeros: FxHashMap<cranelift_codegen::ir::Type, Value> = FxHashMap::default();
+        for i in func.layout.block_insts(b).collect::<Vec<_>>() {
+            let vals: Vec<Value> = func.dfg.inst_values(i).collect();
+            let mut changed = false;
+            let mut new = Vec::with_capacity(vals.len());
+            for v in vals {
+                let v = func.dfg.resolve_aliases(v);
+                if let Some(&w) = done.get(&v) {
+                    new.push(w);
+                    changed = true;
+                    continue;
+                }
+                let ty = func.dfg.value_type(v);
+                let hot = matches!(func.dfg.value_def(v), ValueDef::Result(di, _)
+                    if func.layout.inst_block(di).is_some_and(|db| !func.layout.is_cold(db)));
+                let rm = if hot && ty.is_int() && ty.bits() <= 64 { cold_remat_op(func, v) } else { None };
+                let rm = rm.filter(|&(op, ..)| worth(func, v, op));
+                let Some((op, xi, x, k)) = rm else {
+                    new.push(v);
+                    continue;
+                };
+                let mut pos = FuncCursor::new(func).at_inst(i);
+                let z = match zeros.get(&ty) {
+                    Some(&z) => z,
+                    None => {
+                        let c0 = pos.ins().iconst(ty, 0);
+                        let c1 = pos.ins().iconst(ty, 1);
+                        let z = pos.ins().umulhi(c0, c1);
+                        zeros.insert(ty, z);
+                        z
+                    }
+                };
+                let x2 = pos.ins().iadd(x, z);
+                let (l, r) = if xi == 0 { (x2, k) } else { (k, x2) };
+                let (ni, dfg) = pos.ins().Binary(op, ty, l, r);
+                let w = dfg.first_result(ni);
+                done.insert(v, w);
+                new.push(w);
+                changed = true;
+                n += 1;
+            }
+            if changed {
+                func.dfg.overwrite_inst_values(i, new.into_iter());
+            }
+        }
+    }
+    n
+}
+
+/// `PLIRON_COLDREMAT`: `a = op x, K` or `op K, x` with `K` an `iconst`,
+/// `op` a cheap integer op: `(op, position of x, x, K)`.
+fn cold_remat_op(func: &Function, a: Value) -> Option<(Opcode, usize, Value, Value)> {
+    let ValueDef::Result(di, 0) = func.dfg.value_def(a) else {
+        return None;
+    };
+    let InstructionData::Binary { opcode, args } = func.dfg.insts[di] else {
+        return None;
+    };
+    if !matches!(
+        opcode,
+        Opcode::Ishl | Opcode::Ushr | Opcode::Sshr | Opcode::Iadd | Opcode::Isub | Opcode::Band | Opcode::Bor | Opcode::Bxor
+    ) {
+        return None;
+    }
+    let is_k = |v: Value| {
+        matches!(func.dfg.value_def(v), ValueDef::Result(ki, _)
+            if func.dfg.insts[ki].opcode() == Opcode::Iconst)
+    };
+    let ty = func.dfg.value_type(a);
+    match (is_k(args[0]), is_k(args[1])) {
+        (false, true) if func.dfg.value_type(args[0]) == ty => Some((opcode, 0, args[0], args[1])),
+        (true, false) if func.dfg.value_type(args[1]) == ty => Some((opcode, 1, args[1], args[0])),
+        _ => None,
+    }
+}
+
 /// Fold multi-pred forwarder blocks edgefwd leaves behind.
 ///
 /// edgefwd retargets edges past `jump`-only forwarders but skips a block
