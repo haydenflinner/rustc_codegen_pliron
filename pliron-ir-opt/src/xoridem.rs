@@ -239,8 +239,45 @@ fn is_load_of(ctx: &Context, st: &State, v: Value, p: Value) -> bool {
     })
 }
 
+/// `h` passes the loop below's first tests: it ends in `cond_br` on an
+/// `icmp ult` of a plain alloca load against a constant, both in `h`, and
+/// takes no arguments. A function with no such block folds nothing, so
+/// `run_fn` returns before building its block tables and domtree.
+fn header_candidate(ctx: &Context, st: &State, h: Ptr<BasicBlock>) -> bool {
+    let Some(term) = pliron::linked_list::ContainsLinkedList::get_tail(&*h.deref(ctx)) else {
+        return false;
+    };
+    if !Operation::is_op::<CondBrOp>(term, ctx) {
+        return false;
+    }
+    let Some(ci) = term.deref(ctx).get_operand(ctx, 0).defining_op() else {
+        return false;
+    };
+    let Some(icmp) = Operation::get_op::<ICmpOp>(ci, ctx) else {
+        return false;
+    };
+    if icmp.predicate(ctx) != P::ULT || parent(ctx, ci) != Some(h) {
+        return false;
+    }
+    let (x, y) = (ci.deref(ctx).get_operand(ctx, 0), ci.deref(ctx).get_operand(ctx, 1));
+    if crate::sroa::const_int(ctx, st, y).is_none() {
+        return false;
+    }
+    let Some(cl) = x.defining_op() else {
+        return false;
+    };
+    Operation::is_op::<LoadOp>(cl, ctx)
+        && !st.volatile.contains(cl)
+        && parent(ctx, cl) == Some(h)
+        && is_alloca(ctx, cl.deref(ctx).get_operand(ctx, 0))
+        && h.deref(ctx).get_num_arguments() == 0
+}
+
 fn run_fn(ctx: &mut Context, st: &State, fop: Ptr<Operation>) -> usize {
     let bs = blocks(ctx, fop);
+    if !bs.iter().any(|&h| header_candidate(ctx, st, h)) {
+        return 0;
+    }
     let bops: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<Operation>>> =
         bs.iter().map(|&b| (b, ops(ctx, b))).collect();
     let mut preds: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> = FxHashMap::default();
