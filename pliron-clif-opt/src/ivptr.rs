@@ -65,7 +65,51 @@ fn iconst_of(func: &Function, v: Value) -> Option<i64> {
 }
 
 pub(crate) fn lin(func: &Function, v: Value, depth: u32) -> Lin {
-    let v = func.dfg.resolve_aliases(v);
+    lin_sp(func, None, v, depth)
+}
+
+/// The parameters of blocks with exactly one incoming edge, mapped to that
+/// edge's argument (`PLIRON_IVPTR_PARAM`): the parameter is the argument,
+/// and the argument dominates the block. Jump threading leaves such blocks
+/// (blind-sig's `mac::long` under `PLIRON_NFOLD_EARLY`: the inner loop's
+/// base `acc + 8i + 8` arrives as a parameter of the block ahead of it).
+fn single_pred_params(func: &Function, cfg: &cranelift_codegen::flowgraph::ControlFlowGraph) -> FxHashMap<Value, Value> {
+    let mut m = FxHashMap::default();
+    for b in func.layout.blocks() {
+        let params = func.dfg.block_params(b);
+        if params.is_empty() {
+            continue;
+        }
+        let mut preds = cfg.pred_iter(b);
+        let (Some(pred), None) = (preds.next(), preds.next()) else { continue };
+        let dests = func.dfg.insts[pred.inst].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
+        let mut to_b = dests.iter().filter(|bc| bc.block(&func.dfg.value_lists) == b);
+        let (Some(bc), None) = (to_b.next(), to_b.next()) else { continue };
+        for (k, a) in bc.args(&func.dfg.value_lists).enumerate() {
+            if let (BlockArg::Value(a), Some(&p)) = (a, params.get(k)) {
+                if a != p {
+                    m.insert(p, a);
+                }
+            }
+        }
+    }
+    m
+}
+
+fn lin_sp(func: &Function, sp: Option<&FxHashMap<Value, Value>>, v: Value, depth: u32) -> Lin {
+    let mut v = func.dfg.resolve_aliases(v);
+    if let Some(sp) = sp {
+        // Bounded by `depth` below: a chain of such parameters ends at a
+        // value defined by an instruction or an entry parameter.
+        let mut n = 0;
+        while let Some(&a) = sp.get(&v) {
+            v = func.dfg.resolve_aliases(a);
+            n += 1;
+            if n > 8 {
+                break;
+            }
+        }
+    }
     let leaf = Lin { k: 0, t: vec![(v, 1)] };
     if let Some(k) = iconst_of(func, v) {
         return Lin { k, t: vec![] };
@@ -75,15 +119,15 @@ pub(crate) fn lin(func: &Function, v: Value, depth: u32) -> Lin {
     }
     let Some(i) = func.dfg.value_def(v).inst() else { return leaf };
     match func.dfg.insts[i] {
-        InstructionData::Binary { opcode: Opcode::Iadd, args } => lin(func, args[0], depth + 1).add(&lin(func, args[1], depth + 1), 1),
-        InstructionData::Binary { opcode: Opcode::Isub, args } => lin(func, args[0], depth + 1).add(&lin(func, args[1], depth + 1), -1),
+        InstructionData::Binary { opcode: Opcode::Iadd, args } => lin_sp(func, sp, args[0], depth + 1).add(&lin_sp(func, sp, args[1], depth + 1), 1),
+        InstructionData::Binary { opcode: Opcode::Isub, args } => lin_sp(func, sp, args[0], depth + 1).add(&lin_sp(func, sp, args[1], depth + 1), -1),
         InstructionData::Binary { opcode: Opcode::Imul, args } => match (iconst_of(func, args[0]), iconst_of(func, args[1])) {
-            (_, Some(c)) => lin(func, args[0], depth + 1).scale(c),
-            (Some(c), _) => lin(func, args[1], depth + 1).scale(c),
+            (_, Some(c)) => lin_sp(func, sp, args[0], depth + 1).scale(c),
+            (Some(c), _) => lin_sp(func, sp, args[1], depth + 1).scale(c),
             _ => leaf,
         },
         InstructionData::Binary { opcode: Opcode::Ishl, args } => match iconst_of(func, args[1]) {
-            Some(c) if (0..63).contains(&c) => lin(func, args[0], depth + 1).scale(1 << c),
+            Some(c) if (0..63).contains(&c) => lin_sp(func, sp, args[0], depth + 1).scale(1 << c),
             _ => leaf,
         },
         _ => leaf,
@@ -123,9 +167,12 @@ struct Cand {
     single_entry: bool,
 }
 
-fn find(func: &Function, an: &mut Analysis) -> Vec<Cand> {
+fn find(func: &Function, an: &mut Analysis, param: bool) -> Vec<Cand> {
     let mut out = Vec::new();
     let CfgDtLa { cfg, la, .. } = an.cfg_dt_la(func);
+    let spm = (param && la.loops().next().is_some()).then(|| single_pred_params(func, cfg));
+    let sp = spm.as_ref();
+    let lin = |func: &Function, v: Value, depth: u32| lin_sp(func, sp, v, depth);
     for lp in la.loops() {
         let h = la.loop_header(lp);
         let params: Vec<Value> = func.dfg.block_params(h).to_vec();
@@ -177,8 +224,15 @@ fn find(func: &Function, an: &mut Analysis) -> Vec<Cand> {
     out
 }
 
+/// `run_with` with `PLIRON_IVPTR_PARAM=1` read here (tests).
 pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
-    let edits: Vec<Cand> = find(func, an).into_iter().filter(|_| pliron_cfg::bisect("ivptr")).collect();
+    run_with(func, an, pliron_cfg::env_is("PLIRON_IVPTR_PARAM", "1"))
+}
+
+/// `param`: linear forms read through the parameters of blocks with one
+/// incoming edge (`PLIRON_IVPTR_PARAM`, see `single_pred_params`).
+pub fn run_with(func: &mut Function, an: &mut Analysis, param: bool) -> usize {
+    let edits: Vec<Cand> = find(func, an, param).into_iter().filter(|_| pliron_cfg::bisect("ivptr")).collect();
     let n = edits.len();
     for Cand { latch: inst, di, kp, p, s, .. } in edits {
         let mut cur = FuncCursor::new(func).at_inst(inst);
@@ -205,7 +259,7 @@ pub fn run(func: &mut Function, an: &mut Analysis) -> usize {
 /// `[B + i * s + d]` access. Runs ahead of `run`, which then bumps the
 /// pointers of the loops left over.
 pub fn run_index(func: &mut Function, an: &mut Analysis) -> usize {
-    let cands = find(func, an);
+    let cands = find(func, an, false);
     // Group by (header, index slot).
     let mut groups: Vec<((Block, usize), Vec<Cand>)> = Vec::new();
     for c in cands {

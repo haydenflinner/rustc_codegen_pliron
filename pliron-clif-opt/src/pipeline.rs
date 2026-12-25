@@ -4582,7 +4582,16 @@ fn s_niche(p: &mut Pipe, an: &mut Analysis) -> usize {
 // With the test read as `p == end` the split threads the join away and
 // the header ends in the exit test, its back edge passing `p + 4` and
 // `i + 1` (image's `horizontal_sample` tap loop).
+//
+// `PLIRON_NFOLD_EARLY=1` on any target; on aarch64 by default
+// (`PLIRON_NFOLD_EARLY_A64`, where it was measured); `=0` off everywhere
+// (the step gate).
 fn s_nfold0(p: &mut Pipe, an: &mut Analysis) -> usize {
+    if !(pliron_cfg::env_is("PLIRON_NFOLD_EARLY", "1")
+        || (p.target.is_aarch64() && pliron_cfg::env_is("PLIRON_NFOLD_EARLY_A64", "1")))
+    {
+        return 0;
+    }
     if an.shape_bits(&p.clctx.func) & shape::TESTC == 0 {
         return 0;
     }
@@ -4597,7 +4606,13 @@ fn s_nfold0(p: &mut Pipe, an: &mut Analysis) -> usize {
             p.nonnull,
             p.derived,
         );
-        niche::run(&mut p.clctx.func, &nn)
+        // Pointer niches only (`select c, 0, p == 0`): the discriminant
+        // form (`PLIRON_NICHE_DISCR`, both select arms constant) waits for
+        // `vrp`. Folded this early it decided regex's `Utf8Sequences::next`
+        // `&start[..n]` checks (`n = select c, 3, 4` against 5) before
+        // `jtr` could copy the `encode_utf8` stores per length: +9% there,
+        // regex +0.20%, image unchanged.
+        niche::run_with_niche_discr(&mut p.clctx.func, &nn, false, false)
     };
     if k == 0 {
         return s;
@@ -6218,7 +6233,12 @@ fn s_ivptr(p: &mut Pipe, an: &mut Analysis) -> usize {
     if p.target.is_x64() && pliron_cfg::env_is("PLIRON_IVPTR_X64IDX", "1") {
         k += crate::ivptr::run_index(&mut p.clctx.func, an);
     }
-    let k = k + crate::ivptr::run(&mut p.clctx.func, an);
+    // `PLIRON_IVPTR_PARAM=1` any target; on aarch64 by default
+    // (`PLIRON_IVPTR_PARAM_A64`, where it was measured); `=0` off everywhere.
+    let param = !pliron_cfg::env_is("PLIRON_IVPTR_PARAM", "0")
+        && (pliron_cfg::env_is("PLIRON_IVPTR_PARAM", "1")
+            || (p.target.is_aarch64() && pliron_cfg::env_is("PLIRON_IVPTR_PARAM_A64", "1")));
+    let k = k + crate::ivptr::run_with(&mut p.clctx.func, an, param);
     if k > 0 {
         p.dump("ivptr");
     }
@@ -6692,8 +6712,9 @@ pub static DEFAULT: std::sync::LazyLock<Vec<Step>> = std::sync::LazyLock::new(||
         // leaves a plain multi-exit loop for loopvec's early exits.
         step("jtvec", "threaded", Gate::All(&[JT, Gate::OptIn("PLIRON_JTVEC")]), s_jtround)
             .needs(shape::LOOPS | shape::BPARAM),
-        // The niche fold ahead of `selknown`/`bcheck` (opt-in): see `s_nfold0`.
-        step("nfold0", "niche", Gate::OptIn("PLIRON_NFOLD_EARLY"), s_nfold0).needs(shape::CONDBR),
+        // The niche fold ahead of `selknown`/`bcheck`: see `s_nfold0` (which
+        // reads `PLIRON_NFOLD_EARLY`/`_A64`; this gate is the `=0` switch).
+        step("nfold0", "niche", Gate::Env("PLIRON_NFOLD_EARLY"), s_nfold0).needs(shape::CONDBR),
         step("selknown", "edgeknown", Gate::Env("PLIRON_SELKNOWN"), s_selknown).needs(shape::CONDBR),
         // `PLIRON_SELKNOWN_VEC` (opt-in): the exits `selknown` just made
         // affine (`zip(..).take(n)`'s two counters) get `mintrip`'s counted

@@ -164,6 +164,14 @@ fn narrow_on() -> bool {
     *ON
 }
 
+/// `PLIRON_BCHECK_NESTONE` (see `run_loop`): a loop inside another loop
+/// is not versioned for a single real check.
+fn nestone_on() -> bool {
+    static ON: pliron_cfg::EnvMemo<bool> =
+        pliron_cfg::EnvMemo::new(|| pliron_cfg::env_is("PLIRON_BCHECK_NESTONE", "1"));
+    *ON
+}
+
 /// What `affine_r` collected beyond the affine form: the `uextend`
 /// operands whose true range the guard must bound, and whether any of the
 /// `PLIRON_BCHECK_NARROW` operations was read.
@@ -2627,6 +2635,17 @@ fn run_loop(
     // (x64 wt note: widened the original all-stores-affine rule to this
     // store+load test — merge-flag for native's bcheck.rs.)
     let nreal = checks.iter().filter(|c| !c.synth).count();
+    // `PLIRON_BCHECK_NESTONE`: in a loop nested in another the guard runs
+    // on every outer trip (its operands are usually the outer counter:
+    // `ret[i + j]`), with an overflow test per term, about a dozen
+    // instructions, to save one compare and branch per inner trip, and
+    // the inner trip count is not known. core's bignum `mul_digits`
+    // (`for (j, &b) in bb.iter().enumerate()`, 4 to 10 trips), counted
+    // once `PLIRON_NFOLD_EARLY` folds its `Enumerate` niche: +1.8%
+    // instructions, +12% cycles versioned.
+    if nreal < 2 && nestone_on() && la.loop_parent(lp).is_some() {
+        bail!("one check in a nested loop");
+    }
     if nreal < total_checks && nreal < 2 && !crate::env_set("PLIRON_BCHECK_PARTIAL") {
         let mut dyn_store = false;
         let mut dyn_load = false;
