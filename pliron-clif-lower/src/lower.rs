@@ -555,6 +555,8 @@ static RETNN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env
 /// rustc's facts (`pliron_ir_opt::facts`), each consumer opt-in.
 static DISJOINT_ADD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_DISJOINT_ADD", "1"));
 static EXACT_DIV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_EXACT_DIV", "1"));
+// `PLIRON_A64_ISB=1`: `llvm.aarch64.isb` is the CLIF op `a64_isb`.
+static A64_ISB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_A64_ISB", "1"));
 static COLD_SWITCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_COLD_SWITCH", "1"));
 static TRUNC_FLAGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::env_is("PLIRON_TRUNC_FLAGS", "1"));
 /// Record rustc's load ranges and no-wrap flags for `ranges::Ranges`
@@ -10829,6 +10831,18 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 .and_then(|s| self.neon_pairwise(&s, &cargs))
         {
             self.set1(op, r);
+            return;
+        }
+        // `PLIRON_A64_ISB`: `core::hint::spin_loop` on aarch64 is one `isb
+        // sy` instead of a call to its stub (the call made the function a
+        // non-leaf: tokio's `list::Rx::pop` saved ten registers on every
+        // call for a spin it rarely takes). The barrier argument is always
+        // SY (15) from Rust; the stub ignored it too.
+        if *A64_ISB
+            && let CallOpCallable::Direct(id) = call.callee(ctx)
+            && self.st.ident_to_sym.get(&id.to_string()).is_some_and(|s| s == "__pliron_llvm_aarch64_isb")
+        {
+            self.b.ins().a64_isb();
             return;
         }
         // C variadic: fn_ty only has the fixed params. Foreign callees get the

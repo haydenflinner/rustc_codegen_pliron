@@ -3801,6 +3801,10 @@
 (rule (lower (fence))
       (side_effect (aarch64_fence)))
 
+;; PLIRON: `isb sy` (`PLIRON_A64_ISB`).
+(rule (lower (a64_isb))
+      (side_effect (aarch64_isb)))
+
 ;;;; Rules for `Debugtrap` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (debugtrap))

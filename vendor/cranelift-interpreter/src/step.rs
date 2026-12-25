@@ -1310,7 +1310,8 @@ where
                 Address::try_from(addr).and_then(|addr| state.checked_store(addr, val, mem_flags)),
             )
         }
-        Opcode::Fence => {
+        // PLIRON: `isb sy`, no effect a single thread can see.
+        Opcode::Fence | Opcode::A64Isb => {
             // The interpreter always runs in a single threaded context, so we don't
             // actually need to emit a fence here.
             ControlFlow::Continue

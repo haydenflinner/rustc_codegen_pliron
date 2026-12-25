@@ -28,6 +28,7 @@ intrinsics (`link_name`s, 2026-12-22). A call to one goes, in order, to:
 | PMULL `neon.pmull64` | 1 | 2026-12-22, `PLIRON_A64_CRYPTO` |
 | SHA3 `eor3s/u`, `bcaxs/u` (4 types each), `rax1`, `xar` | 18 | 2026-12-22, `PLIRON_A64_CRYPTO` (were `brk #1`) |
 | `neon.tbl1..4`, `neon.tbx1..4`, `.v16i8` and `.v8i8` | 16 | 2026-12-22, `PLIRON_A64_TBL` (the `.v8i8` ones were `brk #1`) |
+| `isb` (`core::hint::spin_loop`) | 1 | 2026-12-25, `PLIRON_A64_ISB` (CLIF `a64_isb`, turned back from the stub call in `lower.rs`) |
 
 The crypto ops are `a64_*` CLIF ops (vendored cranelift-codegen-meta),
 one instruction each on aarch64; tbl/tbx are CLIF `swizzle` (`tbl1` is one
@@ -36,7 +37,7 @@ one instruction each on aarch64; tbl/tbx are CLIF `swizzle` (`tbl1` is one
 ## Stubs (a call each)
 
 About 380 NEON names (`neon.umaxp`, `neon.uqxtn`, `neon.pmull.v8i16`,
-`neon.rshrn`, ...), the eight `crc32*` and `dmb`/`dsb`/`isb`: see the
+`neon.rshrn`, ...), the eight `crc32*` and `dmb`/`dsb` (`isb` without `PLIRON_A64_ISB`): see the
 match in `aarch64_stub_body`. Each costs a call and its argument moves;
 the hot ones are worth an inline lowering (as tbl was for httparse).
 

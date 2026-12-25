@@ -296,3 +296,32 @@ Measured on the popular crates, against the §12 default:
 
 That is a trade (no trading gains), so `PLIRON_LOADSINK` stays opt-in,
 measured mixed. Tests in `loadsink.rs`: the pair rule and the loop rule.
+
+## 14. `isb` inline (`PLIRON_A64_ISB`)
+
+`core::hint::spin_loop` on aarch64 is `llvm.aarch64.isb`. It went to the
+asm stub `__pliron_llvm_aarch64_isb` (`isb; ret`), so a function that might
+spin was a non-leaf. A spin-wait (`while a.load() < n { spin_loop() }`)
+saved x19-x21 and a frame record around it. `PLIRON_A64_ISB=1`: the call
+is the CLIF op `a64_isb` (vendored: nullary, `other_side_effects` like
+`fence`, a memory fence for alias analysis, one `isb` on aarch64). The
+repro's `wait` is now a 13-instruction leaf (was 22 with the frame).
+
+tokio's `list::Rx::pop` was the motive: 150k calls per copy, ten registers
+saved on each, and its only calls looked like the `isb` stubs. It turns
+out not to be a leaf even so: the block-reclaim path also calls
+`drop_glue::<Box<Block>>`, inside the same loop as the fast path, so the
+loop's values stay in callee-saved registers (nine now). tokio
+322.94M -> 322.83M (1.1741x -> **1.1737x**). The other seven popular crates
+are equal. Every held-out program's `.text` is byte-identical: their spin
+loops are in the stock-built std. Stanza `a64isb`, which fails with the
+knob off: `spin_n` keeps its call.
+
+The per-function table makes Rx::pop look worse than it is. LLVM's single
+copy runs 300k calls at 29 instructions each. Ours runs as two copies at
+about 44, and the difference is mostly the prologue (9 saves against 4).
+
+Measured but not taken: `drop_glue::<ResetGuard>`, 20 instructions per
+call against LLVM's 18 (its `Drop::drop` also saves three registers for
+the cold dtor-registration call). The +3.26M row is a naming difference:
+LLVM's symbol is `<ResetGuard as Drop>::drop`.

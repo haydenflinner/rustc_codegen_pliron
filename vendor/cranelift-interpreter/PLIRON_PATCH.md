@@ -44,3 +44,5 @@ Drop this copy once those opcodes are upstream or no longer vendored.
   `ExtractVector`): element `e` of the interleaved memory goes to (comes
   from) field `e % N`, lane `e / N`; the store reads the vector type with
   `type_of` (a raw `V128` argument reports `I8X16`).
+- `a64_isb` (2026-12-25, `step.rs`, the `Fence` arm): no effect a single
+  thread can see.

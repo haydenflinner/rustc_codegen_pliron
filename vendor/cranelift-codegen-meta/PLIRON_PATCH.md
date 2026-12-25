@@ -64,3 +64,6 @@ opcodes can be declared. Changes, all in `src/shared/instructions.rs`:
   returns N vectors, field `f` lane `k` being element `k*N + f` at `p`;
   `a64_stN a1, .., aN, p` writes the inverse. Produced only by
   pliron-clif-opt's late `ldn` step on aarch64.
+- `a64_isb` (2026-12-25, `PLIRON_A64_ISB`; the last op, after
+  `a64_st4`): `isb sy`, nullary with `other_side_effects` like `fence`
+  (`core::hint::spin_loop` on aarch64); produced only on aarch64.

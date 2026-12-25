@@ -5856,3 +5856,14 @@ consumer (vendored cranelift-object, `pliron_const_relocs`) places the pool
 in `.rodata` and emits `R_X86_64_PC32`. `.text` -36.6 KB on the x86-64
 8-app bench, with no instruction changed
 (`docs/history/2026-12-25-x64-num-bigint.md` §10).
+
+## `isb` inline (2026-12-25, `PLIRON_A64_ISB`)
+
+`isa/aarch64/inst.isle` (`MInst.Isb`, `aarch64_isb`), `inst/emit.rs`
+(`0xd5033fdf`), `inst/mod.rs` (no operands, `isb`), `lower.isle` (`(lower
+(a64_isb))`), `alias_analysis.rs` (a memory fence, as the call it replaces
+was). The CLIF op `a64_isb` is what pliron-clif-lower emits for
+`llvm.aarch64.isb` (`core::hint::spin_loop`); it was a call to the
+`__pliron_llvm_aarch64_isb` asm stub, so a function that might spin was a
+non-leaf (tokio's `list::Rx::pop` saved ten registers on each of its 150k
+calls for a spin it took 1.5k times).

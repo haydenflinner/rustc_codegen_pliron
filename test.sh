@@ -458,6 +458,28 @@ t_frinta() {
   if objdump -dr --no-show-raw-insn $out/frinta.o | grep -E "_?roundf?$" >/dev/null; then echo "frinta: still calls round" >&2; return 1; fi
 }
 
+t_a64isb() {
+  # PLIRON_A64_ISB (aarch64): `core::hint::spin_loop` is one `isb` (CLIF
+  # `a64_isb`) instead of a call to the `__pliron_llvm_aarch64_isb` stub,
+  # which made every spinning function a non-leaf. Output equals stock
+  # rustc's with the knob off and on; on aarch64 the object has `isb` and
+  # `spin_n` makes no call with the knob.
+  rustc --edition 2021 -O tests/a64isb/main.rs -o $out/a64isb-stock$exe || return 1
+  local o e
+  for e in "PLIRON_A64_ISB=0" "PLIRON_A64_ISB=1"; do
+    for o in "-O" "-Copt-level=0"; do
+      env $e PLIRON_VERIFY=full rustc $BE --edition 2021 $o tests/a64isb/main.rs -o $out/a64isb$exe || return 1
+      diff <($out/a64isb-stock$exe) <($out/a64isb$exe) || { echo "a64isb: [$e] $o differs from stock" >&2; return 1; }
+    done
+  done
+  case "$(rustc -vV | sed -n 's/host: //p')" in aarch64-*) ;; *) return 0 ;; esac
+  PLIRON_A64_ISB=1 rustc $BE --edition 2021 -O --emit=obj tests/a64isb/main.rs -o $out/a64isb.o || return 1
+  local d
+  d=$(objdump -d --no-show-raw-insn $out/a64isb.o | awk '/spin_n.*>:$/{p=1;next} p&&/^$/{p=0} p')
+  echo "$d" | grep -E "[[:space:]]isb([[:space:]]|$)" >/dev/null || { echo "a64isb: no isb in spin_n" >&2; return 1; }
+  if echo "$d" | grep -E "[[:space:]]bl[[:space:]]" >/dev/null; then echo "a64isb: spin_n still calls" >&2; return 1; fi
+}
+
 t_undefmemset() {
   # PLIRON_UNDEFMEMSET: rustc writes an all-uninit repeat
   # (`[MaybeUninit::uninit(); N]`, tokio's `WakeList::new()`) as a memset
@@ -3828,6 +3850,7 @@ want uabd && t_uabd
 want frinta && t_frinta
 want cinc && t_cinc
 want undefmemset && t_undefmemset
+want a64isb && t_a64isb
 want sortfnptr && t_sortfnptr
 want unrollexit && t_unrollexit
 want tapsample && t_tapsample

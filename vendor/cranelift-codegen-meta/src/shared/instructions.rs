@@ -4292,4 +4292,15 @@ pub(crate) fn define(
             .can_store(),
         );
     }
+    // PLIRON: aarch64 `isb sy` (`llvm.aarch64.isb`: `core::hint::spin_loop`),
+    // produced only there (`PLIRON_A64_ISB`). Was a call to an asm stub,
+    // which made every spinning function a non-leaf. Ordered like `fence`.
+    ig.push(
+        Inst::new(
+            "a64_isb",
+            "ISB SY: instruction synchronization barrier (the aarch64 spin-loop hint).",
+            &formats.nullary,
+        )
+        .other_side_effects(),
+    );
 }

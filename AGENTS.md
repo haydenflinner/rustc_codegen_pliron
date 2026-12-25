@@ -1099,6 +1099,13 @@ time, memory, code size, stack frames) in ~20 min and writes
   `mov x20, x0`). tokio exact 1.1889x -> 1.1860x; the other popular crates
   and held-out flat. Test `aarch64_tlsout.rs`;
   `docs/history/2026-12-25-tokio-undefmemset.md` §8.
+- `PLIRON_A64_ISB=1` (opt-in, 2026-12-25; aarch64, vendored op `a64_isb`)
+  — `core::hint::spin_loop` (`llvm.aarch64.isb`) is one inline `isb`
+  instead of a call to its asm stub, so a function that spins can be a
+  leaf. tokio exact 1.1741x -> 1.1737x (`list::Rx::pop` keeps another call,
+  so it is still a non-leaf); the other popular crates are equal and the
+  held-out `.text` is byte-identical. Stanza `a64isb`;
+  `docs/history/2026-12-25-tokio-undefmemset.md` §14.
 - `PLIRON_NFOLD_EARLY=1`, `PLIRON_BCHECK_NARROW=1` (opt-in, 2026-12-23,
   measured mixed; image's `horizontal_sample` tap loop; `NFOLD_EARLY` is
   default on for aarch64 as `_A64` since 2026-12-25, see above). `NFOLD_EARLY`

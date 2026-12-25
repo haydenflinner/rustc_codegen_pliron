@@ -470,6 +470,9 @@
        ;; Consumption of speculative data barrier.
        (Csdb)
 
+       ;; PLIRON: instruction synchronization barrier, `isb sy`.
+       (Isb)
+
        ;; FPU 32-bit move.
        (FpuMove32
          (rd WritableReg)
@@ -3713,6 +3716,11 @@
 (decl csdb () SideEffectNoResult)
 (rule (csdb)
       (SideEffectNoResult.Inst (MInst.Csdb)))
+
+;; PLIRON: helper for generating `isb sy`.
+(decl aarch64_isb () SideEffectNoResult)
+(rule (aarch64_isb)
+      (SideEffectNoResult.Inst (MInst.Isb)))
 
 ;; Helper for generating `brk` instructions, hinted as being debug traps.
 (decl brk () SideEffectNoResult)
