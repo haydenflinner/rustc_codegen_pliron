@@ -2647,15 +2647,8 @@ pub fn run_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
     // blocking promotion (`phisimp` can't fold them: the unique value is
     // only known-non-dominating dead code). bench/sieve's `Vec` alloca
     // escaped this way, reloading ptr+len every inner-loop iteration.
-    if crate::env_is("PLIRON_SROA_DCEPAD", "1")
-        && !crate::helpers::all_reachable(ctx, st, f)
-    {
-        let bs = crate::inline::blocks(ctx, f);
-        let all: FxHashMap<Ptr<pliron::basic_block::BasicBlock>, Vec<Ptr<Operation>>> = bs
-            .iter()
-            .map(|&b| (b, b.deref(ctx).collect_vec(ctx)))
-            .collect();
-        crate::helpers::erase_unreachable(ctx, st, &bs, &|b| all[&b].clone());
+    if crate::env_is("PLIRON_SROA_DCEPAD", "1") {
+        crate::helpers::erase_unreachable_fn(ctx, st, f);
     }
     // No alloca anywhere: `forward_single_store`, the split rounds
     // and the trailing cleanup all have nothing to do.

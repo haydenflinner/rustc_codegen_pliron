@@ -159,21 +159,18 @@ impl Syms {
     }
 }
 
-/// Erase every block no longer reachable from the entry (over CFG + invoke
-/// edges) after an edge-removing transform: drops every dead block's held
-/// uses first (killing dead→dead and dead→live edges and operand uses),
-/// cleans op-keyed side tables, then erases the blocks. Dead blocks' results
-/// can't be used by live code (dominance), so after the use drop `erase`
-/// is safe.
-/// Would `erase_unreachable` over `f`'s blocks find nothing to erase?
-/// The same liveness (real successors plus invoke pads of live ops),
-/// read in place with no per-block op lists.
-pub fn all_reachable(ctx: &Context, st: &State, f: Ptr<Operation>) -> bool {
+/// `erase_unreachable` over `f`'s body with one liveness walk over the
+/// ops in place: nothing is collected unless a block is dead, and then
+/// only the dead blocks' ops (sroa's `PLIRON_SROA_DCEPAD`, where most
+/// bodies have no dead block). Same liveness, same erase order (the
+/// region's block order) and the same op snapshot per dead block as
+/// `erase_unreachable` with `ops_of` read before any erase.
+pub fn erase_unreachable_fn(ctx: &mut Context, st: &mut State, f: Ptr<Operation>) {
     let Some(r) = f.deref(ctx).regions(ctx).next() else {
-        return true;
+        return;
     };
     let Some(entry) = r.deref(ctx).iter(ctx).next() else {
-        return true;
+        return;
     };
     let mut live = rustc_hash::FxHashSet::default();
     let mut wl = vec![entry];
@@ -188,9 +185,39 @@ pub fn all_reachable(ctx: &Context, st: &State, f: Ptr<Operation>) -> bool {
             }
         }
     }
-    r.deref(ctx).iter(ctx).all(|b| live.contains(&b))
+    let dead: Vec<(Ptr<BasicBlock>, Vec<Ptr<Operation>>)> = r
+        .deref(ctx)
+        .iter(ctx)
+        .filter(|b| !live.contains(b))
+        .map(|b| (b, b.deref(ctx).collect_vec(ctx)))
+        .collect();
+    for (b, ops) in &dead {
+        for &op in ops {
+            st.calls.remove(op);
+            st.invokes.remove(op);
+            st.intrinsics.remove(op);
+            st.volatile.remove(op);
+            st.rmw.remove(op);
+            st.nonnull.remove(op);
+            if op.deref(ctx).get_num_results() == 1 {
+                let r = op.deref(ctx).get_result(ctx, 0);
+                st.allocas.remove(r);
+                st.promoted.remove(r);
+            }
+        }
+        BasicBlock::drop_all_uses(*b, ctx);
+    }
+    for (b, _) in dead {
+        BasicBlock::erase(b, ctx);
+    }
 }
 
+/// Erase every block no longer reachable from the entry (over CFG + invoke
+/// edges) after an edge-removing transform: drops every dead block's held
+/// uses first (killing dead→dead and dead→live edges and operand uses),
+/// cleans op-keyed side tables, then erases the blocks. Dead blocks' results
+/// can't be used by live code (dominance), so after the use drop `erase`
+/// is safe.
 pub fn erase_unreachable(
     ctx: &mut Context,
     st: &mut State,
