@@ -33,9 +33,12 @@ This note closes the compile-cost campaign that began with the census
     (108G) have no LLVM counterpart. Two whole IRs' worth of memory
     forwarding and CFG cleanup run, one per IR. 156 CLIF steps each pay a
     fixed per-function and per-instruction cost.
-  - **Deferred structural items: about 100-150G of exact ceilings.** These
+  - **Deferred structural items: about 100-150G of exact ceilings**
+    *(corrected 2026-12-25: about 70G, with jumpthread's rounds and the
+    inliner's cascade death both measured out, see section 3)*. These
     need rewrites that change output or the pass structure:
-    - jumpthread's round structure (its support phases, about 55G);
+    - jumpthread's round structure (its support phases, about 55G;
+      *2026-12-25: not a ceiling, inherent serialization, see section 3*);
     - the inliner's cascade-death ceiling (17-42G; measured on 2026-12-25 at
       about 1k ops, so effectively zero: see below);
     - per-region incremental facts in the CFG family (about 14G);
@@ -297,6 +300,18 @@ structure, which the coordinator kept out of this byte-identical campaign.
   - The ceiling, about 55G, needs dominator-tree and facts updates per
     edit instead of per round, which is a rewrite of the step
     (`2026-12-24-cfg-family-attrib.md`).
+  - *Correction (2026-12-25): this is inherent serialization, not a
+    recoverable ceiling. The rewrite was built and measured
+    (`PLIRON_JT_INC`, `2026-12-25-jt-incremental.md`; the code was
+    dropped). 44% of the round loop is single-edit rounds after round 0,
+    and each is one repair thread whose lock covers most of a loop: every
+    other candidate in the loop waits for the next round. A region round
+    that keeps output equal must rescan those blocked candidates, so it
+    costs a full round: polars_core insn:u unchanged (+0.07G). Leaving
+    them out saves 4.1G (-0.23%) and moves the weighted output against us
+    (std +2.04%, polars corpus +0.025%). What sets the round count is the
+    repair lock, i.e. what is threaded per round, so the support phases
+    are a price of this threader, not a deferred item.*
 - **The inliner's cascade-death ceiling, 17-42G.** *Correction
   (2026-12-25): measured directly, it is empty. On polars_core 1,110 of
   31.5M inlined ops are a last clone whose callee dies later, all of them
@@ -326,7 +341,10 @@ structure, which the coordinator kept out of this byte-identical campaign.
   memcpyopt and loadfwd have the same pattern on a smaller scale.
 
 Estimate: about 100-150G of exact ceilings. None can be had without
-changing output, and the large ones need a rewrite.
+changing output, and the large ones need a rewrite. *Corrected
+2026-12-25: about 70G (CFG-family regional facts about 14G, loops and
+function-wide analyses about 56G, both upper bounds); jumpthread's 55G
+and the inliner's 17-42G are measured out.*
 
 ### 4. The rest
 
@@ -353,7 +371,9 @@ polars_core is 1.86x stock in user instructions.
   - roughly a third is the cost of having two IRs and a long CLIF
     pipeline;
   - roughly a sixth is structural work with known ceilings, deferred
-    because it changes output;
+    because it changes output (*2026-12-25: about a twelfth, after
+    jumpthread's rounds and the inliner's cascade death were measured
+    out*);
   - the rest is spread thin over areas already near LLVM's cost.
 - Constant-factor and linearity waste is no longer a large term.
   - The campaign removed about 438G (19.5%) of it with output unchanged.
